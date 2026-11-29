@@ -18,7 +18,7 @@
 const crypto = require("crypto");
 const { KINDS, fail, getPublicKey, finalizeEvent, verifyEvent, tagsNamed, BoardError } = require("./note");
 const nip44 = require("./nip44");
-const { checkPow, mine, difficultyOf } = require("./pow");
+const { checkPow, mine, mineAsync, difficultyOf } = require("./pow");
 const { normalizeRelayUrl } = require("./relay");
 const priv = require("./privboard");
 const { PROFILES } = require("../swapform");
@@ -165,6 +165,37 @@ function buildOffer(o) {
   return finalizeEvent(template, o.secret);
 }
 
+/** Async non-blocking variant of buildOffer using chunked proof-of-work mining. */
+async function buildOfferAsync(o) {
+  const policy = o.policy;
+  const terms = { status: "open", app: APP_VERSION, ...o.terms, d: o.terms.d || newOfferId() };
+  const why = termsProblem(terms, policy);
+  if (why) fail("bad_offer", why);
+  const expiry = o.expirySeconds ?? policy.maxExpirySeconds;
+  if (!(expiry > 0 && expiry <= policy.maxExpirySeconds)) fail("bad_offer", "expiry over the maximum");
+  const board = o.board || { mode: "public" };
+  const pub = getPublicKey(o.secret);
+  let tags;
+  let content = "";
+  if (board.mode === "private") {
+    const first = priv.boardTags(board.inviteSecret, o.now)[1];
+    tags = [["d", terms.d], ["t", first], ["expiration", String(o.now + expiry)], ["alt", ALT_TEXT], ["enc", "1"]];
+    const conv = nip44.getConversationKey(o.secret, priv.groupPublicKey(board.inviteSecret));
+    try {
+      content = nip44.encrypt(JSON.stringify(toTags(terms)), conv);
+    } finally {
+      conv.fill(0);
+    }
+  } else if (board.mode === "public") {
+    tags = [["d", terms.d], ["t", PUBLIC_TAG], ["expiration", String(o.now + expiry)], ["alt", ALT_TEXT], ...toTags(terms)];
+  } else fail("bad_offer", "unknown board mode");
+  let template = { kind: KINDS.OFFER, created_at: o.now, tags, content };
+  const powBits = o.powBits ?? policy.minPowBits;
+  if (powBits > 0) template = await mineAsync(template, pub, powBits);
+  else template = { ...template, tags: [...tags, ["nonce", "0", "0"]] };
+  return finalizeEvent(template, o.secret);
+}
+
 /**
  * Checks a note from a relay (untrusted) as an offer.
  * @param {object} ev
@@ -261,6 +292,11 @@ function refreshOffer(prev, o) {
   return buildOffer({ ...o, terms: { ...prev.terms, status: o.status || "open" } });
 }
 
+async function refreshOfferAsync(prev, o) {
+  if (getPublicKey(o.secret) !== prev.pubkey) fail("bad_offer", "another key than the offer's author");
+  return buildOfferAsync({ ...o, terms: { ...prev.terms, status: o.status || "open" } });
+}
+
 /**
  * Withdrawing: a replacement note with status "closed" (relays that keep addressable notes serve it instead of the open one) and a deletion request
  * (NIP-09, which relays MAY honour). The closed note expires soon.
@@ -281,4 +317,4 @@ function boardFilters(ctx) {
   return [{ kinds: [KINDS.OFFER], "#t": tags, since: ctx.now - ctx.policy.maxExpirySeconds - ctx.policy.clockSkewS - 600 }];
 }
 
-module.exports = { PUBLIC_TAG, ALT_TEXT, APP_VERSION, SIDES, STATUSES, makePolicy, termsProblem, termsKey, priceWeiPerNoid, newOfferId, buildOffer, parseOffer, filterOffers, refreshOffer, withdrawOffer, boardFilters, BoardError };
+module.exports = { PUBLIC_TAG, ALT_TEXT, APP_VERSION, SIDES, STATUSES, makePolicy, termsProblem, termsKey, priceWeiPerNoid, newOfferId, buildOffer, buildOfferAsync, parseOffer, filterOffers, refreshOffer, refreshOfferAsync, withdrawOffer, boardFilters, BoardError };

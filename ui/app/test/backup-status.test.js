@@ -123,3 +123,106 @@ test("S2 + S3: refresh throttles to 1 minute, bypasses immediately on new record
   // Ended + swept -> not_needed
   assert.equal(mgr.statusOf(swap, { endedAndSwept: true }).state, "not_needed");
 });
+
+test("F-07: 0-conf NOID sweep submission keeps backups active until confirmed final", async () => {
+  const { swap, writeSwap } = makeSwap("done", 2);
+  let writes = 0;
+  let clock = 1_700_000_000_000;
+  const program = {
+    version: "0.2.1",
+    vaultReady: () => ({ ok: true }),
+    sealBackup: (_id, p) => Buffer.from(JSON.stringify(p)),
+    saveBackup: async () => ({ status: "saved", target: "/fake/usb/backup.no1dbackup" }),
+    writeBackupTarget: async () => {
+      writes++;
+      return "saved";
+    },
+  };
+  const mgr = createBackupManager({ program, now: () => clock, refreshMinMs: 60_000 });
+  await mgr.save(swap, { keepUpdated: true });
+
+  // 0-conf submission marker: status submitted (NOT confirmed)
+  fs.writeFileSync(path.join(swap.dir, "wallet-swept-noid.marker"), "2026-11-28T00:00:00Z\ntxid " + "ab".repeat(32) + "\nstatus submitted\n");
+  assert.equal(BS.isNoidSweepConfirmed(swap.dir), false);
+  assert.equal(BS.hasUnconfirmedNoidSweep(swap.dir), true);
+  // Even if caller passes endedAndSwept: true, unconfirmed NOID sweep keeps backup state != not_needed and allows refresh
+  assert.notEqual(mgr.statusOf(swap, { endedAndSwept: true }).state, "not_needed");
+  clock += 70_000;
+  writeSwap("done", 3);
+  const res = await mgr.maybeRefresh(swap, { endedAndSwept: true });
+  assert.equal(res, "saved");
+  assert.equal(writes, 1);
+
+  // Confirmed sweep marker: now final -> not_needed and refresh skips
+  fs.writeFileSync(path.join(swap.dir, "wallet-swept-noid-confirmed.marker"), "2026-11-28T00:05:00Z\ntxid " + "ab".repeat(32) + "\n");
+  assert.equal(BS.isNoidSweepConfirmed(swap.dir), true);
+  assert.equal(BS.hasUnconfirmedNoidSweep(swap.dir), false);
+  assert.equal(mgr.statusOf(swap, { endedAndSwept: true }).state, "not_needed");
+  clock += 70_000;
+  writeSwap("done", 4);
+  assert.equal(mgr.maybeRefresh(swap, { endedAndSwept: true }), null);
+});
+
+test("F-35: per-swap generation counter prevents in-flight refresh/update from overwriting concurrent save(), and distinguishes refused vs cannot_write", async () => {
+  const { swap, writeSwap } = makeSwap("created", 1);
+  let clock = 1_700_000_000_000;
+  let releaseTarget = null;
+  let nextWriteResult = "saved";
+  let saveTarget = "/fake/usb/old.no1dbackup";
+
+  const program = {
+    version: "0.2.1",
+    vaultReady: () => ({ ok: true }),
+    sealBackup: (_id, p) => Buffer.from(JSON.stringify(p)),
+    saveBackup: async () => ({ status: "saved", target: saveTarget }),
+    writeBackupTarget: async () => {
+      if (releaseTarget === "HOLD") {
+        await new Promise((r) => {
+          releaseTarget = r;
+        });
+      }
+      return nextWriteResult;
+    },
+  };
+  const mgr = createBackupManager({ program, now: () => clock, refreshMinMs: 60_000 });
+  await mgr.save(swap, { keepUpdated: true });
+  assert.equal(BS.readBackupState(swap.dir).target, "/fake/usb/old.no1dbackup");
+
+  // Start a slow background refresh against the old target
+  clock += 70_000;
+  writeSwap("funded", 2);
+  releaseTarget = "HOLD";
+  const inflightRefresh = mgr.maybeRefresh(swap);
+  assert.ok(inflightRefresh);
+
+  // While refresh is in flight, user runs save() to a NEW target
+  saveTarget = "/fake/usb/new.no1dbackup";
+  const savedNew = await mgr.save(swap, { keepUpdated: false });
+  assert.equal(savedNew.status, 200);
+  assert.equal(BS.readBackupState(swap.dir).target, "/fake/usb/new.no1dbackup");
+  assert.equal(BS.readBackupState(swap.dir).keep_updated, false);
+
+  // Now the old in-flight refresh finishes (even with failure!) -> MUST NOT overwrite new backup-state.json
+  nextWriteResult = "cannot_write";
+  releaseTarget();
+  const refreshOutcome = await inflightRefresh;
+  assert.equal(refreshOutcome, "stale");
+  const after = BS.readBackupState(swap.dir);
+  assert.equal(after.target, "/fake/usb/new.no1dbackup", "newer save target preserved");
+  assert.equal(after.keep_updated, false, "newer keep_updated preserved");
+  assert.equal(after.last_error, null, "stale refresh error did not overwrite newer save");
+
+  // Distinguish refused vs cannot_write in update() and maybeRefresh()
+  releaseTarget = null;
+  nextWriteResult = "refused";
+  const updRefused = await mgr.update(swap);
+  assert.equal(updRefused.status, 409);
+  assert.match(updRefused.body.error, /outside No1d Swap's data folder/);
+  assert.equal(BS.readBackupState(swap.dir).last_error, "refused");
+
+  nextWriteResult = "cannot_write";
+  const updCant = await mgr.update(swap);
+  assert.equal(updCant.status, 409);
+  assert.match(updCant.body.error, /USB stick/);
+  assert.equal(BS.readBackupState(swap.dir).last_error, "cannot_write");
+});

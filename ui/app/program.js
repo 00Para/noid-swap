@@ -598,7 +598,7 @@
     const invCodeBtn = el("button", { type: "button", class: "btn sm", id: "ns-paste-invitation", disabled: !H.state.token ? true : null }, "Use code");
     const invCodeRow = el("div", { class: "invite-code-row" }, invCodeLabel, invCodeInput, invCodeBtn);
     // the message of "Use code" sits right under the box, not in the far general line
-    const invCodeMsg = el("p", { class: "attn", id: "ns-inv-code-msg", role: "alert", style: "flex: 1 0 100%; margin: 0;" });
+    const invCodeMsg = el("p", { class: "attn invite-code-msg", id: "ns-inv-code-msg", role: "alert" });
     const inviteBox = el("div", { class: "invite-open" }, ic("open"), el("div", { class: "invite-text" }, invNote, invHint), invButton, invCodeRow, invCodeMsg);
 
     let curRole = "alice";
@@ -817,9 +817,10 @@
       syncGo();
       setErrors(null);
       try {
-        const r = await request("POST", "/api/newswap", collect());
+        const collected = collect();
+        const r = await request("POST", "/api/newswap", collected);
         if (r.ok && r.json && r.json.ok === true && typeof r.json.swap === "string") {
-          if (h && h.created) await h.created(r.json.swap);
+          if (h && h.created) await h.created(r.json.swap, collected.fields);
           return r;
         }
         if (r.json && r.json.errors) {
@@ -1361,7 +1362,13 @@
   };
   const offerPreview = (swap, note, markTaken) => offerCall("/api/offerpost/preview", { swap, note, mark_taken: markTaken === true });
   const offerPost = (swap, note, markTaken, digest) => offerCall("/api/offerpost/post", { swap, note, mark_taken: markTaken === true, digest });
-  const offerStatus = (swap, status, withdraw) => offerCall("/api/offerpost/status", withdraw === true ? { swap, status, withdraw: true } : { swap, status });
+  const offerStatus = (swap, status, withdraw, d) =>
+    offerCall("/api/offerpost/status", {
+      swap,
+      status,
+      ...(withdraw === true ? { withdraw: true } : {}),
+      ...(typeof d === "string" && d ? { d } : {}),
+    });
   // swaps begun with "Post an offer": their card puts the offers-board block first until an offer is posted (a memory of this page, kept for the session)
   const offerFirst = new Set();
   const OFFER_KEY = "no1d.offerFirst";

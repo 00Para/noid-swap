@@ -47,17 +47,17 @@ const OTHER_INCLUDED_FILES = Object.freeze([
   "new-alice.err",
   "wallet-funded.marker",
   "wallet-swept-noid.marker",
+  "wallet-swept-noid-confirmed.marker",
   "wallet-swept-eth-alice.marker",
   "wallet-swept-eth-bob.marker",
   "settlement.json",
   "passphrase.sealed",
   "pub/ui-audit.jsonl",
-  "offer-post.json",
 ]);
 
 const SWAP_FILES = Object.freeze(["alice.swap.json", "bob/bob.swap.json"]);
 
-const INCLUDED_FILES = Object.freeze([...RECORD_FILES, ...OTHER_INCLUDED_FILES, "run.json", ...SWAP_FILES]);
+const INCLUDED_FILES = Object.freeze([...SWAP_FILES, "run.json", ...OTHER_INCLUDED_FILES, ...RECORD_FILES]);
 const INCLUDED_SET = new Set(INCLUDED_FILES);
 const RECORD_SET = new Set(RECORD_FILES);
 
@@ -74,6 +74,7 @@ const EXCLUDED_EXACT = new Set([
   "env.local.sh",
   "board-keys.json",
   "handover.json",
+  "offer-post.json",
   "alice.swap.json.lock",
   "alice.swap.json.lock-lock",
   "alice.swap.json.claim-lock",
@@ -174,33 +175,46 @@ function publicMetaFromSwap(swapObj) {
   };
 }
 
+const ALICE_ONLY_FILES = new Set([
+  "new-alice.err",
+  "wallet-funded.marker",
+  "wallet-swept-noid.marker",
+  "wallet-swept-noid-confirmed.marker",
+  "wallet-swept-eth-alice.marker",
+]);
+const BOB_ONLY_FILES = new Set([
+  "join-new-bob.out",
+  "wallet-swept-eth-bob.marker",
+]);
+
 /**
- * Reads a consistent backup snapshot from `runDir` (record files FIRST, swap file LAST).
+ * Reads a consistent backup snapshot from `runDir` (swap file FIRST, record files & home lock-sent LAST
+ * to preserve the happens-before invariant: a record written after a swap phase is never missed).
  * Returns `{ runId, role, profile, chainId, phase, registry, files, home, safetyDigest, recordHash }`, or null when not ready.
  */
 function readSnapshot(runDir, role, { homeDir, tick, fs: fsm = fs } = {}) {
   const sfRel = swapFileRel(role);
   if (!sfRel) return null;
 
-  // Read record files FIRST, then other included files, then run.json, then the swap file LAST.
   const files = [];
   const otherHashes = [];
   const recordHashes = [];
 
-  const order = [...RECORD_FILES, ...OTHER_INCLUDED_FILES];
-  for (const rel of order) {
-    // Only include the current role's swap sidecars
-    if (role === "alice" && rel.startsWith("bob/")) continue;
-    if (role === "bob" && rel.startsWith("alice.swap.json.")) continue;
-    const abs = path.join(runDir, ...rel.split("/"));
-    const bytes = readPlainIfExists(abs, 512 * 1024, fsm);
-    if (bytes === null) continue;
-    const sha = sha256Hex(bytes);
-    files.push({ path: rel, sha256: sha, b64: bytes.toString("base64"), bytes });
-    otherHashes.push([rel, sha]);
-    if (RECORD_SET.has(rel)) recordHashes.push([rel, sha]);
+  // 1. Read the swap file FIRST to preserve the happens-before invariant with record files read after it.
+  const swapBytes = readPlainIfExists(path.join(runDir, ...sfRel.split("/")), 512 * 1024, fsm);
+  if (swapBytes === null) return null;
+  let swapObj;
+  try {
+    swapObj = JSON.parse(swapBytes.toString("utf8"));
+  } catch {
+    return null;
   }
+  const meta = publicMetaFromSwap(swapObj);
+  if (!meta || meta.role !== role || !meta.hashlock || !meta.phase) return null;
+  const swapSha = sha256Hex(swapBytes);
+  files.push({ path: sfRel, sha256: swapSha, b64: swapBytes.toString("base64"), bytes: swapBytes });
 
+  // 2. Read run.json.
   const runBytes = readPlainIfExists(path.join(runDir, "run.json"), 65536, fsm);
   if (runBytes === null) return null;
   let runObj;
@@ -212,22 +226,25 @@ function readSnapshot(runDir, role, { homeDir, tick, fs: fsm = fs } = {}) {
   const runSha = sha256Hex(runBytes);
   files.push({ path: "run.json", sha256: runSha, b64: runBytes.toString("base64"), bytes: runBytes });
 
-  // Swap file is read LAST so its phase cannot get ahead of the records read above.
-  const swapBytes = readPlainIfExists(path.join(runDir, ...sfRel.split("/")), 512 * 1024, fsm);
-  if (swapBytes === null) return null;
-  let swapObj;
-  try {
-    swapObj = JSON.parse(swapBytes.toString("utf8"));
-  } catch {
-    return null;
+  // 3. Read other included files, then RECORD_FILES LAST.
+  const order = [...OTHER_INCLUDED_FILES, ...RECORD_FILES];
+  for (const rel of order) {
+    // Only include the current role's swap sidecars and role-scoped files (F-29 alignment)
+    if (role === "alice" && (rel.startsWith("bob/") || BOB_ONLY_FILES.has(rel))) continue;
+    if (role === "bob" && (rel.startsWith("alice.swap.json.") || ALICE_ONLY_FILES.has(rel))) continue;
+    const abs = path.join(runDir, ...rel.split("/"));
+    const bytes = readPlainIfExists(abs, 512 * 1024, fsm);
+    if (bytes === null) continue;
+    const sha = sha256Hex(bytes);
+    files.push({ path: rel, sha256: sha, b64: bytes.toString("base64"), bytes });
+    otherHashes.push([rel, sha]);
+    if (RECORD_SET.has(rel)) recordHashes.push([rel, sha]);
   }
-  const meta = publicMetaFromSwap(swapObj);
-  if (!meta || meta.role !== role || !meta.hashlock || !meta.phase) return null;
-  files.push({ path: sfRel, sha256: sha256Hex(swapBytes), b64: swapBytes.toString("base64"), bytes: swapBytes });
 
+  // 4. Read per-user home lock-sent record LAST (Bob only; F-29 forbids lock-sent entries in Alice backups).
   const chainId = meta.chainId || Number(runObj.chain_id) || (runObj.profile === "production" ? 1 : 11155111);
   const home = [];
-  if (meta.bobSender && meta.hashlock) {
+  if (role === "bob" && meta.bobSender && meta.hashlock) {
     const lockName = `${chainId}-${meta.bobSender}-${meta.hashlock}.json`;
     const homeRel = `lock-sent/${lockName}`;
     const homeAbs = path.join(realHomeDir(homeDir), ".noid-swap", "lock-sent", lockName);
@@ -240,14 +257,23 @@ function readSnapshot(runDir, role, { homeDir, tick, fs: fsm = fs } = {}) {
     }
   }
 
-  // Compute safety digest from tick (when matching) or swap file's public fields + run.json + other files (zero child spawn).
-  const phase = (tick && typeof tick.phase_after === "string" && tick.phase_after) || meta.phase;
-  const pendingIntent =
-    tick && tick.pending_intent && typeof tick.pending_intent === "object"
-      ? tick.pending_intent.action || null
-      : meta.pendingIntent;
-  const historyCount =
-    tick && Number.isSafeInteger(tick.history_count) ? tick.history_count : meta.historyCount;
+  // Compute safety digest from the archived swap file itself (`meta` + `swapSha`); only consult `tick`
+  // when its events were actually applied to the swap file (`events_applied_to_file === true && observe_only !== true`).
+  const appliedTick = !!(tick && tick.events_applied_to_file === true && tick.observe_only !== true);
+  let phase = meta.phase;
+  let pendingIntent = meta.pendingIntent;
+  let historyCount = meta.historyCount;
+  if (appliedTick) {
+    if (!phase && typeof tick.phase_after === "string" && tick.phase_after) phase = tick.phase_after;
+    if (pendingIntent === null && tick.intent && typeof tick.intent === "object") {
+      if (tick.intent.intent && typeof tick.intent.intent === "object" && typeof tick.intent.intent.action === "string") {
+        pendingIntent = tick.intent.intent.action;
+      } else if (typeof tick.intent.action === "string") {
+        pendingIntent = tick.intent.action;
+      }
+    }
+    if (historyCount === 0 && Number.isSafeInteger(tick.history_count)) historyCount = tick.history_count;
+  }
 
   otherHashes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   recordHashes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -258,6 +284,7 @@ function readSnapshot(runDir, role, { homeDir, tick, fs: fsm = fs } = {}) {
     pending_action: meta.pendingAction,
     pending_intent: pendingIntent,
     history_count: historyCount,
+    swap_sha: swapSha,
     run_sha: runSha,
     files: otherHashes,
   });
@@ -332,10 +359,33 @@ function writeBackupState(runDir, state, fsm = fs) {
   }
 }
 
+/** True only when Alice's NOID sweep has been confirmed final (not merely 0-conf submitted). */
+function isNoidSweepConfirmed(runDir, fsm = fs) {
+  try {
+    if (readPlainIfExists(path.join(runDir, "wallet-swept-noid-confirmed.marker"), 4096, fsm) !== null) return true;
+    const raw = readPlainIfExists(path.join(runDir, "wallet-swept-noid.marker"), 4096, fsm);
+    if (raw === null) return false;
+    return /^status confirmed$/m.test(raw.toString("utf8"));
+  } catch {
+    return false;
+  }
+}
+
+/** True when a 0-conf NOID sweep marker exists without a confirmed sweep marker. */
+function hasUnconfirmedNoidSweep(runDir, fsm = fs) {
+  try {
+    if (isNoidSweepConfirmed(runDir, fsm)) return false;
+    return readPlainIfExists(path.join(runDir, "wallet-swept-noid.marker"), 4096, fsm) !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** Public backup status for `/api/run` (never exposes the filesystem target path). */
 function backupStatus(runDir, role, { tick, endedAndSwept = false, homeDir, fs: fsm = fs } = {}) {
   const st = readBackupState(runDir, fsm);
-  if (endedAndSwept) {
+  const effectiveEndedAndSwept = endedAndSwept && !(role === "alice" && hasUnconfirmedNoidSweep(runDir, fsm));
+  if (effectiveEndedAndSwept) {
     return {
       state: "not_needed",
       saved_at: st ? st.saved_at || null : null,
@@ -346,7 +396,7 @@ function backupStatus(runDir, role, { tick, endedAndSwept = false, homeDir, fs: 
   if (!st || !st.saved_at) {
     return { state: "none", saved_at: null, phase_at_save: null, keep_updated: false };
   }
-  if (st.last_error === "cannot_write") {
+  if (st.last_error === "cannot_write" || st.last_error === "refused") {
     return {
       state: "cannot_write",
       saved_at: st.saved_at,
@@ -375,6 +425,8 @@ module.exports = {
   computeSafetyDigest,
   readBackupState,
   writeBackupState,
+  isNoidSweepConfirmed,
+  hasUnconfirmedNoidSweep,
   backupStatus,
   realHomeDir,
   publicMetaFromSwap,

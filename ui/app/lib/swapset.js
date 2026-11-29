@@ -41,6 +41,7 @@ const payoutHistory = require("./payouthistory");
 const { createSettlement } = require("./settlement");
 const { unstarted, candidate } = require("./unstarted");
 const { createBackupManager } = require("./backupmgr");
+const BS = require("./backupset");
 const { createRestorer, readRestoredMarker, writeRestoredMarker } = require("./restore");
 const { createDefaultReadChainTick } = require("./restorechain");
 
@@ -712,7 +713,8 @@ class SwapSet {
     if (role !== "alice" && role !== "bob") return false;
     if (!(ENDED_PHASES[role] || []).includes(tick.phase_after)) return false;
     const ethSwept = !!swap.runner.walletMarker(`wallet-swept-eth-${role}.marker`);
-    const noidSwept = role === "bob" || !!swap.runner.walletMarker("wallet-swept-noid.marker");
+    // A 0-confirmation NOID sweep submission does not halt backups; require confirmed final NOID sweep.
+    const noidSwept = role === "bob" || BS.isNoidSweepConfirmed(swap.dir);
     return ethSwept && noidSwept;
   }
 

@@ -108,10 +108,12 @@ function parse(text) {
   if (o.contract_version !== 1 && o.contract_version !== 2) return no(WORDS.value("contract_version"));
   for (const k of ["contract", "noid_micronoid", "eth_wei", "bob_noid", "bob_eth"]) if (typeof o[k] !== "string") return no(WORDS.value(k));
   if (ethAddressProblem(o.contract)) return no(WORDS.value("contract"));
+  if (/^0x0{40}$/i.test(o.contract)) return no(WORDS.value("contract"));
   if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
   if (!ETH_WEI.test(o.eth_wei)) return no(WORDS.value("eth_wei"));
   if (noidAddressProblem(o.bob_noid)) return no(WORDS.value("bob_noid"));
   if (ethAddressProblem(o.bob_eth)) return no(WORDS.value("bob_eth"));
+  if (/^0x0{40}$/i.test(o.bob_eth) || o.bob_eth.toLowerCase() === o.contract.toLowerCase()) return no(WORDS.value("bob_eth"));
   if (profile === "production" && o.contract_version !== 1) return no(WORDS.VERSION);
   const caps = PROGRAM_PROFILES[profile];
   if (BigInt(o.noid_micronoid) > caps.max_noid_micro || BigInt(o.eth_wei) > caps.max_eth_wei) return no(WORDS.CAPS);

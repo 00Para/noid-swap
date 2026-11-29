@@ -2362,7 +2362,7 @@
     const line = H.el("p", { class: n.error ? "attn" : "plain", role: n.error ? "alert" : "status", text: n.text });
     if (typeof n.code !== "string" || !n.code) return line;
     // the public invitation code, shown in a wrapping, read-only box to select by hand
-    const ta = H.el("textarea", { class: "invite-code-show", readonly: "true", rows: 4, spellcheck: "false", "aria-label": "Invitation code", style: "width: 100%; font-family: var(--mono); font-size: 12px; word-break: break-all; overflow-wrap: anywhere; resize: none;" });
+    const ta = H.el("textarea", { class: "invite-code-show", readonly: "true", rows: 4, spellcheck: "false", "aria-label": "Invitation code" });
     ta.value = n.code;
     return H.el("div", {}, line, ta);
   }

@@ -53,16 +53,19 @@ function mkRun(role = "alice") {
   fs.writeFileSync(path.join(d, "restored.json"), '{"v":1}\n');
   fs.writeFileSync(path.join(d, "last-tick-alice.json"), "{}\n");
   fs.writeFileSync(path.join(d, "passphrase.txt"), "never\n");
+  fs.writeFileSync(path.join(d, "offer-post.json"), '{"v":1,"secret":"' + "cc".repeat(32) + '"}\n');
   return d;
 }
 
-test("T-B1 + S4: Alice and Bob snapshots include all required files and pub/ui-audit.jsonl, and omit every excluded file", () => {
+test("T-B1 + S4 + M-01 + F-13 + F-29: Alice and Bob snapshots include all required files and pub/ui-audit.jsonl, omit offer-post.json and excluded files, read swap file FIRST, and gate home lock-sent on Bob", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-home-"));
   cleanup.push(home);
   const lockDir = path.join(home, ".noid-swap", "lock-sent");
   fs.mkdirSync(lockDir, { recursive: true });
   const lockFile = `11155111-${BOB_ETH}-${HASHLOCK}.json`;
   fs.writeFileSync(path.join(lockDir, lockFile), '{"sent":true}\n');
+
+  assert.equal(BS.classifyPath("offer-post.json"), "exclude", "M-01: offer-post.json must be excluded");
 
   for (const role of ["alice", "bob"]) {
     const dir = mkRun(role);
@@ -73,32 +76,66 @@ test("T-B1 + S4: Alice and Bob snapshots include all required files and pub/ui-a
     assert.ok(paths.includes(role === "alice" ? "alice.swap.json" : "bob/bob.swap.json"));
     assert.ok(paths.includes("pub/ui-audit.jsonl"), "S4: audit log must be included");
     assert.ok(!paths.includes("pub/eth-lock.json"), "other pub/ files must be excluded");
-    for (const forbidden of ["autopilot-alice.json", "autopilot-bob.json", "ui-console.lock", "written-by.json", "vault-check.json", "backup-state.json", "restored.json", "last-tick-alice.json", "passphrase.txt"]) {
+    for (const forbidden of ["autopilot-alice.json", "autopilot-bob.json", "ui-console.lock", "written-by.json", "vault-check.json", "backup-state.json", "restored.json", "last-tick-alice.json", "passphrase.txt", "offer-post.json"]) {
       assert.ok(!paths.includes(forbidden), `${forbidden} must not be backed up`);
     }
-    assert.equal(snap.home.length, 1);
-    assert.equal(snap.home[0].path, `lock-sent/${lockFile}`);
-    // S2: swap file must be the LAST file read
-    assert.equal(paths[paths.length - 1], role === "alice" ? "alice.swap.json" : "bob/bob.swap.json");
+    if (role === "bob") {
+      assert.equal(snap.home.length, 1);
+      assert.equal(snap.home[0].path, `lock-sent/${lockFile}`);
+    } else {
+      assert.equal(snap.home.length, 0, "F-29: Alice backups must never include lock-sent home entries");
+    }
+    // F-13: swap file must be the FIRST file read
+    assert.equal(paths[0], role === "alice" ? "alice.swap.json" : "bob/bob.swap.json");
   }
 });
 
-test("S2: readSnapshot reads record files BEFORE the swap file", () => {
-  const dir = mkRun("alice");
+test("F-13: readSnapshot reads swap file FIRST and record files (+ home lock-sent) LAST", () => {
+  const dir = mkRun("bob");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-home-ord-"));
+  cleanup.push(home);
+  const lockDir = path.join(home, ".noid-swap", "lock-sent");
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockFile = `11155111-${BOB_ETH}-${HASHLOCK}.json`;
+  fs.writeFileSync(path.join(lockDir, lockFile), '{"sent":true}\n');
   const readOrder = [];
   const spyFs = {
     ...fs,
     readFileSync(p, ...rest) {
-      readOrder.push(path.relative(dir, p).replace(/\\/g, "/"));
+      readOrder.push(p.startsWith(home) ? "home:lock-sent" : path.relative(dir, p).replace(/\\/g, "/"));
       return fs.readFileSync(p, ...rest);
     },
   };
-  BS.readSnapshot(dir, "alice", { fs: spyFs, homeDir: dir });
-  const idxRecord = readOrder.indexOf("alice.swap.json.reveal-sent");
-  const idxFund = readOrder.indexOf("alice.swap.json.wallet-fund.json");
-  const idxSwap = readOrder.indexOf("alice.swap.json");
-  assert.ok(idxRecord >= 0 && idxFund >= 0 && idxSwap >= 0);
-  assert.ok(idxRecord < idxSwap && idxFund < idxSwap, `records must be read before swap file: ${readOrder.join(", ")}`);
+  BS.readSnapshot(dir, "bob", { fs: spyFs, homeDir: home });
+  const idxSwap = readOrder.indexOf("bob/bob.swap.json");
+  const idxRecord = readOrder.indexOf("bob/bob.swap.json.lock-sent");
+  const idxHome = readOrder.indexOf("home:lock-sent");
+  assert.ok(idxSwap >= 0 && idxRecord >= 0 && idxHome >= 0, readOrder.join(", "));
+  assert.ok(idxSwap < idxRecord && idxRecord < idxHome, `swap file must be read before records and home lock-sent: ${readOrder.join(", ")}`);
+});
+
+test("F-13: computeSafetyDigest includes swap file bytes hash and ignores unapplied/observe_only ticks", () => {
+  const dir = mkRun("alice");
+  const dBase = BS.computeSafetyDigest(dir, "alice");
+  // Unapplied / observe-only ticks must NOT alter safetyDigest or phase
+  const dObs = BS.computeSafetyDigest(dir, "alice", {
+    tick: { phase_after: "done", events_applied_to_file: false, observe_only: true, intent: { status: "recorded", intent: { action: "reveal_eth" } }, history_count: 99 },
+  });
+  assert.equal(dObs.digest, dBase.digest);
+  assert.equal(dObs.phase, "lock_final");
+
+  // Applied tick with tick.intent (when swap file has no pending_intent) changes digest vs no-intent
+  const dApplied = BS.computeSafetyDigest(dir, "alice", {
+    tick: { phase_after: "lock_final", events_applied_to_file: true, observe_only: false, intent: { status: "recorded", intent: { action: "reveal_eth" } }, history_count: 1 },
+  });
+  assert.notEqual(dApplied.digest, dBase.digest, "applied tick.intent is reflected in safetyDigest");
+
+  // Modifying swap file bytes (even with same phase/history count) changes safetyDigest because sha256(swapBytes) is included
+  const swapFile = path.join(dir, "alice.swap.json");
+  const cur = JSON.parse(fs.readFileSync(swapFile, "utf8"));
+  fs.writeFileSync(swapFile, JSON.stringify({ ...cur, extra_sealed_state: "changed" }) + "\n");
+  const dMutated = BS.computeSafetyDigest(dir, "alice");
+  assert.notEqual(dMutated.digest, dBase.digest, "swap file byte change must change safetyDigest");
 });
 
 test("T-B2: every file written by ui/app/lib/steps/*.js is classified by backupset.classifyPath", () => {

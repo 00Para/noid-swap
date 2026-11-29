@@ -123,3 +123,50 @@ test("first-start guide: one line says where offers are posted and seen", async 
   assert.match(t, /Only the one who sells ETH \(Bob\) posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
   assert.match(t, /The one who sells NOID \(Alice\) copies a code from the board and pastes it into New swap\./);
 });
+
+test("L-LOW-8: Post an offer does not call markOfferFirst when switched to Alice or rehearsal before submit", async () => {
+  const formWithRehearsal = {
+    profiles: {
+      sepolia: { chain: 11155111, max_noid: 20, max_eth: 0.01, contract: PIN },
+      rehearsal: { chain: 31337, max_noid: 20, max_eth: 0.01, contract: null },
+    },
+    roles: ["alice", "bob"],
+  };
+  // 1. Switched to Alice
+  const pageAlice = await startPage(
+    { "POST /api/newswap": () => ({ status: 200, body: { ok: true, swap: F.SWAP_A } }) },
+    { form: formWithRehearsal },
+  );
+  await pageAlice.byId("pg-post-offer").click();
+  await pageAlice.flush();
+  const gA = (id) => pageAlice.byId("pg-root").all((n) => n.attrs.id === id)[0];
+  gA("ns-role").value = "alice";
+  await gA("ns-role").fire("change");
+  gA("ns-noid_amount").value = "5";
+  gA("ns-eth_amount").value = "0.001";
+  gA("ns-bob_noid").value = MY_NOID;
+  gA("ns-bob_eth").value = BOB_ETH;
+  gA("ns-noid_payout").value = MY_NOID;
+  gA("ns-eth_payout").value = MY_ETH;
+  await gA("ns-go").click();
+  await pageAlice.flush();
+  assert.equal(pageAlice.window.NoidProgram.isOfferFirst(F.SWAP_A), false, "Alice swap must not be marked offerFirst");
+
+  // 2. Switched to rehearsal
+  const pageReh = await startPage(
+    { "POST /api/newswap": () => ({ status: 200, body: { ok: true, swap: F.SWAP_B } }) },
+    { form: formWithRehearsal },
+  );
+  await pageReh.byId("pg-post-offer").click();
+  await pageReh.flush();
+  const gR = (id) => pageReh.byId("pg-root").all((n) => n.attrs.id === id)[0];
+  gR("ns-profile").value = "rehearsal";
+  await gR("ns-profile").fire("change");
+  gR("ns-noid_amount").value = "5";
+  gR("ns-eth_amount").value = "0.001";
+  gR("ns-bob_noid").value = MY_NOID;
+  gR("ns-eth_payout").value = BOB_ETH;
+  await gR("ns-go").click();
+  await pageReh.flush();
+  assert.equal(pageReh.window.NoidProgram.isOfferFirst(F.SWAP_B), false, "rehearsal swap must not be marked offerFirst");
+});

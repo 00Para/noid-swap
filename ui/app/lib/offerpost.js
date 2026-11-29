@@ -23,7 +23,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const note = require("./board/note");
-const { mine } = require("./board/pow");
+const { mine, mineAsync } = require("./board/pow");
 const { RelayPool } = require("./board/relay");
 const invitation = require("./invitation");
 const { PINNED_CONTRACT } = require("./swapform");
@@ -171,10 +171,27 @@ function buildEvent({ secret, d, status, code, note: cleanNoteText, now, expires
   return ev;
 }
 
-/** The NIP-09 deletion of this offer: kind 5, an "e" tag for every note id recorded and the "a" tag of the addressable offer, signed with the same posting key. Asks; a relay may keep copies. */
+/** Async non-blocking variant of buildEvent using chunked proof-of-work mining so the console event loop never freezes. */
+async function buildEventAsync({ secret, d, status, code, note: cleanNoteText, now, expiresAt, powBits = MIN_POW_BITS }) {
+  if (!STATUSES.includes(status)) no(400, "unknown offer status");
+  if (!/^[0-9a-f]{32}$/.test(d)) no(500, "the offer's id is not 32 hex characters");
+  if (!(Number.isInteger(expiresAt) && expiresAt > now && expiresAt <= now + EXPIRY_S)) no(500, "the offer's expiry is outside the board's window");
+  const tags = [["d", d], ["t", BOARD_TAG], ["expiration", String(expiresAt)], ["status", status]];
+  if (status === "open") {
+    tags.push(["invite", code]);
+    if (cleanNoteText) tags.push(["note", cleanNoteText]);
+  }
+  const pub = note.getPublicKey(secret);
+  const template = await mineAsync({ kind: OFFER_KIND, created_at: now, tags, content: "" }, pub, powBits, { maxIterations: 2 ** 26 });
+  const ev = note.finalizeEvent(template, secret);
+  if (Buffer.byteLength(JSON.stringify(ev), "utf8") > EVENT_MAX_BYTES) no(500, "the offer is larger than expected");
+  return ev;
+}
+
+/** The NIP-09 deletion of this offer: kind 5, an "e" tag for every prior non-closed note id, the "a" tag of the addressable offer and the "k" kind tag, signed with the same posting key. Asks; a relay may keep copies. */
 function buildDeleteEvent({ secret, pub, d, ids, now }) {
   if (!/^[0-9a-f]{32}$/.test(d)) no(500, "the offer's id is not 32 hex characters");
-  const tags = [...ids.filter((x) => /^[0-9a-f]{64}$/.test(x)).map((x) => ["e", x]), ["a", `${OFFER_KIND}:${pub}:${d}`]];
+  const tags = [...ids.filter((x) => /^[0-9a-f]{64}$/.test(x)).map((x) => ["e", x]), ["a", `${OFFER_KIND}:${pub}:${d}`], ["k", String(OFFER_KIND)]];
   const ev = note.finalizeEvent({ kind: DELETE_KIND, created_at: now, tags, content: "withdrawn" }, secret);
   if (Buffer.byteLength(JSON.stringify(ev), "utf8") > EVENT_MAX_BYTES) no(500, "the deletion is larger than expected");
   return ev;
@@ -225,6 +242,7 @@ function deleteLine(st) {
 function viewOf(st, now) {
   if (!st) return null;
   return {
+    d: st.d,
     status: st.status,
     published_status: st.published_status || null,
     accepted: st.accepted || 0,
@@ -236,6 +254,8 @@ function viewOf(st, now) {
     error: st.error || null,
     note: st.note || "",
     pending: st.status !== (st.published_status || null),
+    withdraw_requested: st.withdraw_requested === true,
+    delete_error: st.status === "closed" ? st.delete_error || null : null,
     delete_line: st.status === "closed" ? deleteLine(st) : null,
   };
 }
@@ -261,7 +281,9 @@ function createPoster(o) {
       err = (e && e.message ? String(e.message) : "the relays could not be reached").slice(0, 120);
     }
     const accepted = res && Number.isInteger(res.accepted) ? res.accepted : 0;
-    const ids = [...(Array.isArray(st.ids) ? st.ids : []).filter((x) => typeof x === "string"), ...(typeof ev.id === "string" ? [ev.id] : [])].filter((x, i, a) => a.indexOf(x) === i).slice(-MAX_IDS);
+    // Closed tombstones are never added to `ids` so NIP-09 deletion never asks relays to delete the closed tombstone itself.
+    const priorIds = (Array.isArray(st.ids) ? st.ids : []).filter((x) => typeof x === "string");
+    const ids = (st.status !== "closed" && typeof ev.id === "string" ? [...priorIds, ev.id] : priorIds).filter((x, i, a) => a.indexOf(x) === i).slice(-MAX_IDS);
     const next = { ...st, ids, last_created_at: ev.created_at, accepted, error: accepted > 0 ? null : err || "No relay accepted the offer.", attempted_at: nowS() };
     if (accepted > 0) next.published_status = st.status;
     writeState(dir, next);
@@ -286,11 +308,15 @@ function createPoster(o) {
       if (old && old.status === "open" && old.expires_at > now) no(409, "This swap's offer is already up. Withdraw it first if you want to post it again.");
       if (old && old.status !== "open" && old.expires_at > now) no(409, "This swap's offer was withdrawn or taken. It is not posted again.");
       const secret = note.generateSecretKey(); // a fresh key for this offer: nothing of the swap or the vault is used
-      const st = { v: 1, d: newId(), secret: secret.toString("hex"), pub: note.getPublicKey(secret), status: "open", published_status: null, created_at: now, expires_at: now + EXPIRY_S, last_created_at: 0, mark_taken: prev.mark_taken, note: prev.note, accepted: 0, error: null };
-      writeState(dir, st); // the key is kept before anything is sent
-      const ev = buildEvent({ secret, d: st.d, status: "open", code, note: prev.note, now, expiresAt: st.expires_at });
-      const out = await send(dir, st, ev);
-      return viewOf(out, nowS());
+      try {
+        const st = { v: 1, d: newId(), secret: secret.toString("hex"), pub: note.getPublicKey(secret), status: "open", published_status: null, created_at: now, expires_at: now + EXPIRY_S, last_created_at: 0, mark_taken: prev.mark_taken, note: prev.note, accepted: 0, error: null };
+        writeState(dir, st); // the key is kept before anything is sent
+        const ev = await buildEventAsync({ secret, d: st.d, status: "open", code, note: prev.note, now, expiresAt: st.expires_at });
+        const out = await send(dir, st, ev);
+        return viewOf(out, nowS());
+      } finally {
+        secret.fill(0);
+      }
     });
   }
 
@@ -304,30 +330,35 @@ function createPoster(o) {
       const now = nowS();
       const createdAt = Math.max(now, (old.last_created_at || old.created_at) + 1); // newer than the one before, or the board keeps the old one
       const expiresAt = Math.min(Math.max(old.expires_at, createdAt + 600), createdAt + EXPIRY_S);
-      const st = { ...old, status }; // the shown life stays the open note's: a status note never extends it
+      const withdrawRequested = status === "closed" && (withdraw === true || old.withdraw_requested === true);
+      const st = { ...old, status, ...(withdrawRequested ? { withdraw_requested: true } : {}) }; // the shown life stays the open note's: a status note never extends it
       const secret = Buffer.from(old.secret, "hex");
-      const ev = buildEvent({ secret, d: old.d, status, now: createdAt, expiresAt });
-      let out = await send(dir, st, ev);
-      // an explicit withdrawal (the person's click, never "taken", never automatic) also asks the relays to delete the offer; a failure here touches nothing else
-      if (status === "closed" && withdraw === true) {
-        try {
-          const del = buildDeleteEvent({ secret, pub: old.pub, d: old.d, ids: out.ids || [], now: Math.max(nowS(), createdAt) });
-          let res = null;
-          let derr = null;
+      try {
+        const ev = await buildEventAsync({ secret, d: old.d, status, now: createdAt, expiresAt });
+        let out = await send(dir, st, ev);
+        // an explicit withdrawal (the person's click, never "taken", never automatic) also asks the relays to delete the prior open/taken notes (never the closed tombstone itself); a failure here touches nothing else
+        if (status === "closed" && withdraw === true) {
           try {
-            res = await publish(del);
-          } catch (e) {
-            derr = (e && e.message ? String(e.message) : "the relays could not be reached").slice(0, 120);
+            const del = buildDeleteEvent({ secret, pub: old.pub, d: old.d, ids: Array.isArray(old.ids) ? old.ids : [], now: Math.max(nowS(), createdAt) });
+            let res = null;
+            let derr = null;
+            try {
+              res = await publish(del);
+            } catch (e) {
+              derr = (e && e.message ? String(e.message) : "the relays could not be reached").slice(0, 120);
+            }
+            const dacc = res && Number.isInteger(res.accepted) ? res.accepted : 0;
+            const next = { ...out, delete_accepted: dacc, delete_error: dacc > 0 ? null : derr || "No relay accepted the deletion." };
+            writeState(dir, next);
+            out = next;
+          } catch {
+            /* the deletion is a courtesy: the closed note stands */
           }
-          const dacc = res && Number.isInteger(res.accepted) ? res.accepted : 0;
-          const next = { ...out, delete_accepted: dacc, delete_error: dacc > 0 ? null : derr || "No relay accepted the deletion." };
-          writeState(dir, next);
-          out = next;
-        } catch {
-          /* the deletion is a courtesy: the closed note stands */
         }
+        return viewOf(out, nowS());
+      } finally {
+        secret.fill(0);
       }
-      return viewOf(out, nowS());
     });
   }
 
@@ -340,8 +371,14 @@ function createPoster(o) {
       if (old.expires_at <= now) no(409, "This offer has expired by itself. Post a new one.");
       termsOf(code);
       const createdAt = Math.max(now, (old.last_created_at || old.created_at) + 1);
-      const ev = buildEvent({ secret: Buffer.from(old.secret, "hex"), d: old.d, status: "open", code, note: old.note || "", now: createdAt, expiresAt: Math.min(old.expires_at, createdAt + EXPIRY_S) });
-      return viewOf(await send(dir, old, ev), nowS());
+      if (old.expires_at <= createdAt) no(409, "This offer has expired by itself. Post a new one.");
+      const secret = Buffer.from(old.secret, "hex");
+      try {
+        const ev = await buildEventAsync({ secret, d: old.d, status: "open", code, note: old.note || "", now: createdAt, expiresAt: Math.min(old.expires_at, createdAt + EXPIRY_S) });
+        return viewOf(await send(dir, old, ev), nowS());
+      } finally {
+        secret.fill(0);
+      }
     });
   }
 
@@ -366,11 +403,12 @@ function createPoster(o) {
     }
   }
 
-  /** The automatic "closed": for an offer listed as open on the board while its swap has ended (aborted). Never throws; same retry rule as autoTaken. Returns true when it started a send. */
+  /** The automatic "closed": for an offer listed as open on the board while its swap has ended (aborted), or a pending close that no relay accepted yet. Never throws; same retry rule as autoTaken. Returns true when it started a send. */
   function autoClose({ dir }) {
     try {
       const st = readState(dir);
-      if (!st || st.status !== "open" || st.published_status !== "open" || st.expires_at <= nowS() || busy.has(dir)) return false;
+      const wants = st && ((st.status === "open" && st.published_status === "open") || (st.status === "closed" && st.published_status !== "closed"));
+      if (!st || !wants || st.expires_at <= nowS() || busy.has(dir)) return false;
       const a = auto.get("close:" + dir) || { tries: 0, next: 0 };
       if (a.tries >= AUTO_TRIES || nowS() < a.next) return false;
       auto.set("close:" + dir, { tries: a.tries + 1, next: nowS() + RETRY_AFTER_S });
@@ -399,4 +437,4 @@ function relayPublisher(deps = {}) {
   };
 }
 
-module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher };
+module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher };

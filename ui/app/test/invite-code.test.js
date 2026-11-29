@@ -188,7 +188,9 @@ test("F6: when both ways fail the code shows in a read-only wrapping box and a l
   assert.ok(ta, "a code box");
   assert.equal(ta.value, code);
   assert.ok(String(ta.attrs.readonly).length > 0);
-  assert.match(String(ta.attrs.style), /break-all/);
+  // L-LOW-7: styling moved from CSP-blocked inline style attribute to CSS class .invite-code-show
+  assert.equal(ta.attrs.style, undefined, "no inline style attribute (CSP)");
+  assert.ok(ta.className.split(/\s+/).includes("invite-code-show"));
   assert.ok(code.startsWith("no1dinv1:"));
 });
 
@@ -202,7 +204,20 @@ test("F7: Use code with an empty box says what to do right under the box and foc
   await g("ns-paste-invitation").click();
   await page.flush();
   assert.equal(textOf(g("ns-inv-code-msg")), "Paste Bob's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.");
+  assert.equal(g("ns-inv-code-msg").attrs.style, undefined, "L-LOW-7: no inline style attribute (CSP)");
+  assert.ok(g("ns-inv-code-msg").className.split(/\s+/).includes("invite-code-msg"));
   assert.equal(textOf(g("ns-general")), "");
   assert.equal(page.document.activeElement, g("ns-inv-code"));
   assert.match(g("ns-inv-code").attrs.placeholder, /Ctrl\+V/);
+});
+
+test("F-32: invitation rejects zero bob_eth, zero contract, and bob_eth === contract (case-insensitive)", () => {
+  const ZERO = "0x0000000000000000000000000000000000000000";
+  const base = JSON.parse(inv.build(BOB, BOB_ETH));
+  assert.deepEqual(inv.parse(JSON.stringify({ ...base, bob_eth: ZERO })), { ok: false, why: inv.WORDS.value("bob_eth") });
+  assert.deepEqual(inv.parse(JSON.stringify({ ...base, contract: ZERO })), { ok: false, why: inv.WORDS.value("contract") });
+  assert.deepEqual(inv.parse(JSON.stringify({ ...base, bob_eth: CONTRACT })), { ok: false, why: inv.WORDS.value("bob_eth") });
+  assert.deepEqual(inv.parse(JSON.stringify({ ...base, bob_eth: CONTRACT.toLowerCase() })), { ok: false, why: inv.WORDS.value("bob_eth") });
+  assert.throws(() => inv.build(BOB, ZERO), /bob_eth/);
+  assert.throws(() => inv.encodeCode(BOB, CONTRACT), /bob_eth/);
 });

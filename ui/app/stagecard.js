@@ -698,7 +698,7 @@
       own = true;
     }
     const row = rid ? rowOf(rid) : null;
-    const secs = t ? t.unix - now : null;
+    const secs = row && typeof row.seconds_left === "number" && Number.isFinite(row.seconds_left) ? row.seconds_left : t ? t.unix - now : null;
     const open = t && !t.passed && label && !bobPassed;
     // the person's own deadline (Alice's reveal, Bob's claim) has passed: say so, never "On track" (audit of 0.2.0, L-2)
     const ownPassed = !!(own && t && t.passed && label);
@@ -711,6 +711,8 @@
     else if (ownPassed) out.zone = "passed";
     else if (open && own && secs !== null && secs <= 1800) out.zone = "danger";
     if (on) out.keep = a && a.busy && typeof a.busy === "object" ? "sending" : "waiting";
+    // a finished swap with a leftover leg has no active deadline: never show "On track" even while autopilot is on (audit of 0.2.0, F-26)
+    if (view.leftover === true && !out.label) return null;
     // nothing is running and no deadline is shown (a finished swap with a leftover leg): no "On track" chip (audit of 0.2.0, F-26)
     if (!out.label && !out.keep) return null;
     return out;
@@ -1197,10 +1199,17 @@
         if (p.pending) {
           const again = H.el("button", { type: "button", class: "btn sm primary", id: "offer-again", disabled: noKey || st.busy ? true : null }, "Try again");
           again.addEventListener("click", async () => {
-            await run(() => PG.offerStatus(swapId, p.status));
+            await run(() => PG.offerStatus(swapId, p.status, p.status === "closed" && p.withdraw_requested === true, p.d));
             await after();
           });
           row.appendChild(again);
+        } else if (p.status === "closed" && p.delete_error) {
+          const delAgain = H.el("button", { type: "button", class: "btn sm primary", id: "offer-delete-again", disabled: noKey || st.busy ? true : null }, "Try deletion again");
+          delAgain.addEventListener("click", async () => {
+            await run(() => PG.offerStatus(swapId, "closed", true, p.d));
+            await after();
+          });
+          row.appendChild(delAgain);
         }
         const openBranch = p.status === "open" || (p.pending && p.status !== "closed");
         if (!openBranch) st.confirmWithdraw = false;
@@ -1210,7 +1219,7 @@
             const yes = H.el("button", { type: "button", class: "btn sm primary", id: "offer-withdraw-confirm", disabled: noKey || st.busy ? true : null }, "Withdraw offer");
             yes.addEventListener("click", async () => {
               st.confirmWithdraw = false;
-              await run(() => PG.offerStatus(swapId, "closed", true));
+              await run(() => PG.offerStatus(swapId, "closed", true, p.d));
               await after();
             });
             const back = H.el("button", { type: "button", class: "btn sm ghost", id: "offer-withdraw-back", disabled: st.busy ? true : null }, "Back");

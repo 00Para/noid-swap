@@ -4,7 +4,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const N = require("../lib/board/note");
-const { RelayPool, normalizeRelayUrl, matchesFilter, filterProblem } = require("../lib/board/relay");
+const { RelayPool, normalizeRelayUrl, isPrivateOrReservedIp, assertPublicRelayHost, defaultFetchInfo, matchesFilter, filterProblem } = require("../lib/board/relay");
 const { FakeNetwork, until, settle } = require("./board-fake-relay");
 
 const URL_A = "wss://a.relays.net";
@@ -336,5 +336,131 @@ test("a note for a subscription that does not exist (or no longer) is ignored", 
   await settle(60);
   assert.equal(events.length, 0);
   assert.equal(pool.status()[0].violations, 0);
+  pool.stop();
+});
+
+// ---------------------------------------------------------------------------------------------- Audit regressions (L-07, M-05)
+test("L-07: DNS public-IP guard rejects loopback, RFC1918, link-local, unspecified and ULA addresses; allows public IPs and allowLocalTest", async () => {
+  for (const ip of ["127.0.0.1", "127.255.0.1", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "224.0.0.1", "::1", "::", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "2001:db8::1", "not-an-ip", ""]) {
+    assert.equal(isPrivateOrReservedIp(ip), true, `expected private/reserved: ${ip}`);
+  }
+  for (const ip of ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "2001:4860:4860::8888"]) {
+    assert.equal(isPrivateOrReservedIp(ip), false, `expected public: ${ip}`);
+  }
+
+  // assertPublicRelayHost rejects if ANY resolved IP is private/reserved
+  const bad = await assertPublicRelayHost(URL_A, { lookup: async () => [{ address: "1.1.1.1" }, { address: "169.254.169.254" }] });
+  assert.equal(bad.ok, false);
+  const ok = await assertPublicRelayHost(URL_A, { lookup: async () => [{ address: "1.1.1.1" }] });
+  assert.equal(ok.ok, true);
+  const localOk = await assertPublicRelayHost("ws://127.0.0.1:7777", { allowLocalTest: true, lookup: async () => { throw new Error("should not lookup"); } });
+  assert.equal(localOk.ok, true);
+
+  // defaultFetchInfo refuses private DNS without calling fetch, and enforces redirect: "error"
+  let fetchCalls = 0;
+  let seenInit = null;
+  const blocked = await defaultFetchInfo(URL_A, 1000, {
+    lookup: async () => [{ address: "127.0.0.1" }],
+    fetchImpl: async () => {
+      fetchCalls++;
+      return { ok: true, text: async () => "{}" };
+    },
+  });
+  assert.equal(blocked, null);
+  assert.equal(fetchCalls, 0, "fetch must not be called when DNS resolves to private IP");
+
+  const allowed = await defaultFetchInfo(URL_A, 1000, {
+    lookup: async () => [{ address: "1.1.1.1" }],
+    fetchImpl: async (_u, init) => {
+      fetchCalls++;
+      seenInit = init;
+      return { ok: true, text: async () => JSON.stringify({ limitation: { max_message_length: 4096 } }) };
+    },
+  });
+  assert.equal(fetchCalls, 1);
+  assert.equal(seenInit.redirect, "error");
+  assert.equal(allowed.limitation.max_message_length, 4096);
+
+  // RelayPool with lookup blocks dialing private-IP hosts and passes maxPayload to WebSocket constructor
+  let wsCalls = [];
+  class SpyWS {
+    constructor(url, opts) {
+      wsCalls.push({ url, opts });
+    }
+    close() {}
+  }
+  const pBad = new RelayPool({ urls: [URL_A], WebSocket: SpyWS, fetchInfo: null, lookup: async () => [{ address: "10.0.0.5" }], ...FAST });
+  pBad.start();
+  await settle(30);
+  assert.equal(wsCalls.length, 0, "WebSocket must not be opened for private IP resolution");
+  pBad.stop();
+
+  const pGood = new RelayPool({ urls: [URL_A], WebSocket: SpyWS, fetchInfo: null, maxFrameBytes: 4096, lookup: async () => [{ address: "1.1.1.1" }], ...FAST });
+  pGood.start();
+  await settle(30);
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].opts.maxPayload, 4096, "framing-layer maxPayload cap passed to WebSocket");
+  pGood.stop();
+});
+
+test("M-05: backoff attempts do not reset on NOTICE; reset only after sustained clean open interval", async () => {
+  const { pool, relays } = setup([URL_A], { pool: { cleanOpenMs: 80 } });
+  const r = pool.relays.get(URL_A);
+  r.attempts = 4;
+  pool.start();
+  await pool.ready(1);
+  relays[0].raw(JSON.stringify(["NOTICE", "hello"]));
+  await settle(25);
+  assert.equal(r.attempts, 4, "a NOTICE frame must NOT reset backoff attempts");
+  await settle(90);
+  assert.equal(r.attempts, 0, "sustained clean open interval resets attempts to 0");
+  pool.stop();
+
+  // A violation during the clean window prevents resetting attempts
+  const s2 = setup([URL_A], { pool: { cleanOpenMs: 80, maxViolations: 5 } });
+  const r2 = s2.pool.relays.get(URL_A);
+  r2.attempts = 3;
+  s2.pool.start();
+  await s2.pool.ready(1);
+  s2.relays[0].raw("not-json");
+  await settle(110);
+  assert.equal(r2.attempts, 3, "a violation during the clean window prevents attempts reset");
+  s2.pool.stop();
+});
+
+test("M-05: per-relay seen partitioning prevents hostile relay flood from evicting honest relay dedup IDs", async () => {
+  const { pool, relays, events } = setup([URL_A, URL_B], { pool: { dedupeMax: 5 } });
+  pool.start();
+  const sub = pool.subscribe([{ kinds: [1] }]);
+  await pool.ready(2);
+  const honest = note({ content: "honest-offer" });
+  relays[0].raw(JSON.stringify(["EVENT", sub.id, honest]));
+  await until(() => events.length === 1, 2000);
+
+  // Hostile relay B floods 20 unique valid events (> dedupeMax=5)
+  for (let i = 0; i < 20; i++) {
+    relays[1].raw(JSON.stringify(["EVENT", sub.id, note({ content: `spam-${i}` })]));
+  }
+  await until(() => events.length === 21, 2000);
+
+  // Replaying `honest` from either relay MUST still be deduplicated because relay A's seen set was untouched
+  relays[0].raw(JSON.stringify(["EVENT", sub.id, honest]));
+  relays[1].raw(JSON.stringify(["EVENT", sub.id, honest]));
+  await settle(50);
+  assert.equal(events.filter((e) => e.ev.id === honest.id).length, 1, "honest event ID was not evicted by hostile relay B");
+  pool.stop();
+});
+
+test("M-05: concurrent duplicate publish() for the same ev.id chains waiters instead of overwriting r.pending", async () => {
+  const { pool, relays } = setup([URL_A]);
+  relays[0].delayMs = 40;
+  pool.start();
+  await pool.ready(1);
+  const ev = note({ content: "dup-inflight" });
+  const [r1, r2] = await Promise.all([pool.publish(ev, { timeoutMs: 500 }), pool.publish(ev, { timeoutMs: 500 })]);
+  assert.equal(r1.accepted, 1);
+  assert.equal(r2.accepted, 1);
+  // Only one EVENT frame was sent on the wire while in flight
+  assert.equal(relays[0].received.filter((m) => m[0] === "EVENT" && m[1].id === ev.id).length, 1);
   pool.stop();
 });

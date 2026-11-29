@@ -562,7 +562,7 @@ function createServer(opts) {
         if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
         let body;
         try {
-          body = JSON.parse((await readBody(req)) || "{}");
+          body = parseJsonBody(await readBody(req));
         } catch (e) {
           return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
         }
@@ -582,7 +582,7 @@ function createServer(opts) {
         if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
         let body;
         try {
-          body = JSON.parse((await readBody(req, p === "/api/newswap" ? 4096 : 512)) || "{}");
+          body = parseJsonBody(await readBody(req, p === "/api/newswap" ? 4096 : 512));
         } catch (e) {
           return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
         }
@@ -730,6 +730,14 @@ function main() {
 }
 
 // ====================================================================================================================================================
+function parseJsonBody(text) {
+  return JSON.parse(text || "{}", (k, v) => {
+    // a key that names an object's prototype is refused anywhere in the body (it could change every object of the server)
+    if (k === "__proto__" || k === "constructor" || k === "prototype") throw Object.assign(new Error("the body names a reserved key"), { status: 400 });
+    return v;
+  });
+}
+
 /**
  * POST /api/record-close {"swap", "txid"}: "Record a close made elsewhere" (batch D). The request carries the swap and one transaction id and nothing else (any other key is a 400): the executor
  * runs one tick of the swap's own role with `--apply --closed-by TXID` and no other flag (lib/stepexec.js recordClose). It sends nothing, so it has no gate, typed amount or latch, but it
@@ -739,8 +747,13 @@ function main() {
 async function recordCloseRoute(swap, body) {
   for (const k of Object.keys(body)) if (k !== "swap" && k !== "txid") return { status: 400, body: { error: "the request carries the swap and the transaction id only" } };
   if (typeof body.txid !== "string" || !recordCloseTxid(body.txid)) return { status: 400, body: { error: "A transaction id is 64 characters, 0 to 9 and a to f, in lower case (it may start with 0x)." } };
-  if (!swap.runner || !swap.executor || typeof swap.executor.recordClose !== "function") return { status: 409, body: { error: swap.refused || "this folder is not open" } };
+  if (!swap.runner || swap.readOnly || !swap.executor || typeof swap.executor.recordClose !== "function") return { status: 409, body: { error: swap.refused || "this folder is not open" } };
   const runner = swap.runner;
+  try {
+    if (typeof runner.assertLock === "function") runner.assertLock(RECORD_CLOSE_ID);
+  } catch (e) {
+    return { status: (e && e.status) || 409, body: { error: (e && e.message) || "this folder's lock is not held", recorded: false } };
+  }
   if (runner.busy) return { status: 409, body: { error: "Another step of this swap is running. Try again when it has ended.", recorded: false } };
   const mine = { id: RECORD_CLOSE_ID, job: -1, started_ms: Date.now() };
   runner.busy = mine;
@@ -1347,8 +1360,15 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
     if (p === "/api/offerpost/status") {
       // withdrawing never waits on a notice or a check: it only needs this swap's own offer
       if (!swap.runner || swap.readOnly) return refuse(409, swap.refused || "this folder is not open");
+      if (typeof swap.runner.assertLock === "function") swap.runner.assertLock("offer-status");
       const status = ["closed", "taken", "open"].includes(body.status) ? body.status : null;
       if (!status) return refuse(400, "status must be open (send it again), taken or closed");
+      if (body.d !== undefined && body.d !== null) {
+        const active = offerpost.readState(dir);
+        if (typeof body.d !== "string" || !active || active.d !== body.d) {
+          return refuse(409, "This offer is no longer the active offer for this swap.");
+        }
+      }
       let v;
       if (status === "open") {
         const seenNow = fundingSeenOf(swapSet, swap);
@@ -1371,6 +1391,8 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
     const code = invitation.encodeCode(pre.settings, pre.key);
     const args = { code, note: body.note, markTaken: body.mark_taken !== false };
     if (p === "/api/offerpost/preview") return { status: 200, body: { ok: true, preview: offerpost.previewOf(args) } };
+    if (!swap.runner || swap.readOnly) return refuse(409, swap.refused || "this folder is not open");
+    if (typeof swap.runner.assertLock === "function") swap.runner.assertLock("offer-post");
     const v = await offers.post({ dir, ...args, confirm: body.digest });
     try {
       swap.audit.append({ action: "offer-post", role: "bob", phase: "note", result: `offer posted: ${v.accepted} of ${v.total} relays took it` });
@@ -1380,6 +1402,7 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
     return { status: 200, body: { ok: true, offer: v } };
   } catch (e) {
     if (e instanceof offerpost.OfferPostError) return refuse(e.status, e.message);
+    if (e && Number.isInteger(e.status) && e.status >= 400 && e.status < 500) return refuse(e.status, e.message);
     return refuse(500, OFFER_WORDS_FAIL);
   }
 }
@@ -1426,11 +1449,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
         let body;
         try {
-          body = JSON.parse((await readBody(req, PROGRAM_BODY_MAX[p] || 512)) || "{}", (k, v) => {
-            // a key that names an object's prototype is refused anywhere in the body (it could change every object of the server)
-            if (k === "__proto__" || k === "constructor" || k === "prototype") throw Object.assign(new Error("the body names a reserved key"), { status: 400 });
-            return v;
-          });
+          body = parseJsonBody(await readBody(req, PROGRAM_BODY_MAX[p] || 512));
         } catch (e) {
           return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
         }

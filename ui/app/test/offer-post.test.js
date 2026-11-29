@@ -205,8 +205,8 @@ test("the board's caps and pins are kept: the caps exactly, one unit over refuse
   assert.throws(() => op.termsOf(inv.encodeCode({ ...BOB_MAIN(), contract: SEPOLIA }, BOB_ETH)), /pinned contract/);
   assert.throws(() => op.termsOf(CODE.slice(0, -2) + "xx"), /./);
   assert.throws(() => op.termsOf("not a code"), /./);
-  // Bob's ETH address cannot be the contract
-  assert.throws(() => op.termsOf(inv.encodeCode(BOB, SEPOLIA)), /cannot be offered/);
+  // Bob's ETH address cannot be the contract (refused at the invitation level too — F-32)
+  assert.throws(() => inv.encodeCode(BOB, SEPOLIA), /bob_eth/);
   // the program's own caps and the board's are the same numbers
   assert.equal(op.SPECS.production.maxNoidMicro, WEB.mainnet.maxNoid);
   assert.equal(op.SPECS.production.maxEthWei, WEB.mainnet.maxEth);
@@ -360,8 +360,12 @@ test("a state file that cannot be written posts nothing", async () => {
 });
 
 // ------------------------------------------------------------------------------------------------ the automatic "taken"
+async function waitUntil(pred, ms = 4000) {
+  const end = Date.now() + ms;
+  while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 15));
+}
+
 test("taken is sent by itself only when the choice was ticked and Alice's funding is seen; failures are retried at most every five minutes, six times", async () => {
-  const wait = () => new Promise((r) => setTimeout(r, 20));
   for (const [mark, seen, want] of [[true, true, 1], [true, false, 0], [false, true, 0], [false, false, 0]]) {
     const pub = stub();
     const dir = tmpDir();
@@ -370,7 +374,8 @@ test("taken is sent by itself only when the choice was ticked and Alice's fundin
     await p.post({ dir, ...o, confirm: confirmFor(o) });
     pub.sent.length = 0;
     assert.equal(p.autoTaken({ dir, fundingSeen: seen }), want === 1, `mark ${mark} seen ${seen}`);
-    await wait();
+    if (want) await waitUntil(() => pub.sent.length >= want);
+    else await new Promise((r) => setTimeout(r, 30));
     assert.equal(pub.sent.length, want);
     if (want) assert.equal(one(pub.sent[0], "status"), "taken");
   }
@@ -387,8 +392,10 @@ test("taken is sent by itself only when the choice was ticked and Alice's fundin
   const flaky = poster(down, clock).p;
   let sends = 0;
   for (let i = 0; i < 40; i++) {
-    if (flaky.autoTaken({ dir, fundingSeen: true })) sends++;
-    await wait();
+    if (flaky.autoTaken({ dir, fundingSeen: true })) {
+      sends++;
+      await waitUntil(() => down.sent.length >= sends);
+    }
     clock.now += 60;
   }
   assert.equal(sends, 6, "six tries, five minutes apart, then it waits for the person's button");
@@ -699,12 +706,15 @@ test("withdraw: after the closed note a kind 5 deletion is sent, signed with the
   assert.equal(del.content, "withdrawn");
   assert.equal(del.pubkey, open.pubkey, "the same posting key");
   assert.ok(note.verifyEvent(del), "the signature verifies");
-  assert.deepEqual(tagsOf(del, "e").map((x) => x[1]).sort(), [open.id, taken.id, closed.id].sort());
+  // L-01: NIP-09 deletion names prior open/taken IDs (NEVER the closed tombstone itself) plus `a` and `k` tags
+  assert.deepEqual(tagsOf(del, "e").map((x) => x[1]).sort(), [open.id, taken.id].sort());
+  assert.ok(!tagsOf(del, "e").some((x) => x[1] === closed.id), "closed tombstone must never be in e tags");
   assert.deepEqual(tagsOf(del, "a"), [["a", "32871:" + open.pubkey + ":" + one(open, "d")]]);
+  assert.deepEqual(tagsOf(del, "k"), [["k", "32871"]]);
   assert.equal(del.tags.length, 4);
   assert.match(v.delete_line, /asked to delete the offer \(3 of 3 took the request\)\. They may keep copies\./);
   const st = op.readState(dir);
-  assert.equal(st.ids.length, 3);
+  assert.equal(st.ids.length, 2);
   assert.equal(fs.statSync(path.join(dir, op.FILE)).size < 8192, true);
 });
 
@@ -721,7 +731,7 @@ test("withdraw: the deletion is sent only on an explicit withdrawal, never with 
   const dir2 = tmpDir();
   await p.post({ dir: dir2, ...o, confirm: confirmFor(o) });
   assert.equal(p.autoClose({ dir: dir2 }), true);
-  await new Promise((r) => setTimeout(r, 50));
+  await waitUntil(() => pub.sent.filter((e) => e.kind === 32871 && one(e, "status") === "closed").length >= 1);
   assert.equal(pub.sent.filter((e) => e.kind === 5).length, 0, "the automatic close sends no deletion");
   assert.equal(pub.sent.filter((e) => e.kind === 32871 && one(e, "status") === "closed").length, 1);
   // the list of ids is capped
@@ -867,4 +877,137 @@ test("the card: the confirm line goes with its buttons when the offer stops bein
   await page.flush();
   assert.doesNotMatch(text(), /asks the three public relays to delete it/);
   assert.ok(page.byId("pg-card").all((n) => n.attrs.id === "offer-withdraw")[0], "the plain button is back");
+});
+
+// ------------------------------------------------------------------------------------------------ Audit regressions (L-01, M-02, M-04, L-LOW-8)
+test("L-01 + M-02: withdraw persists withdraw_requested, excludes closed tombstone even on retry, exposes delete_error, and card retries withdrawal & deletion", async () => {
+  // 1. Failed withdraw (closed fails and deletion fails): withdraw_requested persisted, delete_error exposed
+  let failAll = true;
+  const sent = [];
+  const publish = async (ev) => {
+    sent.push(ev);
+    if (failAll) return { accepted: 0, total: 3 };
+    return { accepted: 3, total: 3 };
+  };
+  const clock = { now: NOW };
+  const p = op.createPoster({ publish, now: () => clock.now });
+  const dir = tmpDir();
+  const o = { code: CODE, note: "", markTaken: false };
+  failAll = false;
+  await p.post({ dir, ...o, confirm: confirmFor(o) });
+  const openId = sent[0].id;
+  failAll = true;
+  clock.now = NOW + 10;
+  const vFail = await p.setStatus({ dir, status: "closed", withdraw: true });
+  assert.equal(vFail.pending, true);
+  assert.equal(vFail.withdraw_requested, true);
+  assert.ok(vFail.delete_error);
+  const firstClosedId = sent[1].id;
+  assert.equal(op.readState(dir).withdraw_requested, true);
+
+  // Retry withdrawal when relays come back: closed tombstone IDs are still excluded from kind 5 e tags
+  failAll = false;
+  clock.now = NOW + 20;
+  const vOk = await p.setStatus({ dir, status: "closed", withdraw: true });
+  assert.equal(vOk.pending, false);
+  assert.equal(vOk.delete_error, null);
+  const del = sent.at(-1);
+  assert.equal(del.kind, 5);
+  assert.deepEqual(tagsOf(del, "k"), [["k", "32871"]]);
+  assert.deepEqual(tagsOf(del, "e"), [["e", openId]]);
+  assert.ok(!tagsOf(del, "e").some((t) => t[1] === firstClosedId));
+
+  // 2. Stagecard: pending withdrawal with withdraw_requested=true forwards withdraw:true; closed with delete_error shows retry deletion button
+  const calls = [];
+  let posted = { d: "a".repeat(32), status: "closed", published_status: "open", pending: true, withdraw_requested: true, delete_error: "No relay accepted the deletion.", expired: false, accepted: 0, total: 3, expires_at: 2_000_000_000, mark_taken: false, delete_line: null, error: "x" };
+  const page = await offerCardPage(() => posted, calls);
+  const btn = (id) => page.byId("pg-card").all((n) => n.attrs.id === id)[0];
+  await btn("offer-again").click();
+  await page.flush();
+  assert.deepEqual(calls[0], { swap: F.SWAP_B, status: "closed", withdraw: true, d: "a".repeat(32) });
+
+  posted = { ...posted, published_status: "closed", pending: false, accepted: 3, error: null, delete_error: "No relay accepted the deletion." };
+  await page.intervals[0].f();
+  await page.flush();
+  const delBtn = btn("offer-delete-again");
+  assert.ok(delBtn, "retry deletion button renders when closed succeeded but deletion failed");
+  await delBtn.click();
+  await page.flush();
+  assert.deepEqual(calls[1], { swap: F.SWAP_B, status: "closed", withdraw: true, d: "a".repeat(32) });
+});
+
+test("M-02: autoClose retries failed closes up to AUTO_TRIES times like autoTaken", async () => {
+  const clock = { now: NOW };
+  const dir = tmpDir();
+  const o = { code: CODE, note: "", markTaken: false };
+  await poster(stub(), clock).p.post({ dir, ...o, confirm: confirmFor(o) });
+  const down = stub({ accepted: 0 });
+  const flaky = poster(down, clock).p;
+  let sends = 0;
+  for (let i = 0; i < 40; i++) {
+    if (flaky.autoClose({ dir })) {
+      sends++;
+      await waitUntil(() => down.sent.length >= sends);
+    }
+    clock.now += 60;
+  }
+  assert.equal(sends, 6, "autoClose retries failed close six times");
+  assert.equal(down.sent.length, 6);
+  assert.ok(down.sent.every((e) => one(e, "status") === "closed"));
+});
+
+test("M-04: offerpost routes verify runner.assertLock() and /status binds body.d to active offer", async () => {
+  const env = makeEnv();
+  try {
+    const pub = stub();
+    const b = bobWithKey(env);
+    const { srv, api } = await env.start({ offerPublisher: pub });
+    const swap = srv.swapSet.get(b.id);
+    const pv = (await api("POST", "/api/offerpost/preview", { swap: b.id, note: "", mark_taken: false })).body.preview;
+    // Lose the run lock before posting -> refused with 409, nothing sent
+    fs.writeFileSync(path.join(b.dir, "ui-console.lock"), JSON.stringify({ pid: 999999, started: "2020-01-01T00:00:00Z", proc: "other" }) + "\n");
+    const rLocked = await api("POST", "/api/offerpost/post", { swap: b.id, note: "", mark_taken: false, digest: pv.digest });
+    assert.equal(rLocked.status, 409);
+    assert.equal(pub.sent.length, 0);
+
+    // Restore lock, post offer, then check body.d mismatch and lock loss on /status
+    swap.runner.runLock = { verify: () => ({ ok: true }) };
+    const rPost = await api("POST", "/api/offerpost/post", { swap: b.id, note: "", mark_taken: false, digest: pv.digest });
+    assert.equal(rPost.status, 200);
+    const activeD = rPost.body.offer.d;
+    assert.match(activeD, /^[0-9a-f]{32}$/);
+
+    const rWrongD = await api("POST", "/api/offerpost/status", { swap: b.id, status: "closed", d: "0".repeat(32) });
+    assert.equal(rWrongD.status, 409);
+    assert.match(rWrongD.body.error, /no longer the active offer/);
+    assert.equal(pub.sent.length, 1);
+
+    // Lock lost on /status -> 409
+    swap.runner.runLock = { file: "ui-console.lock", verify: () => ({ ok: false, why: "another pid" }) };
+    const rStatusLocked = await api("POST", "/api/offerpost/status", { swap: b.id, status: "closed", d: activeD });
+    assert.equal(rStatusLocked.status, 409);
+    assert.equal(pub.sent.length, 1);
+
+    // Lock restored + matching d -> 200
+    swap.runner.runLock = { verify: () => ({ ok: true }) };
+    const rOk = await api("POST", "/api/offerpost/status", { swap: b.id, status: "closed", d: activeD });
+    assert.equal(rOk.status, 200);
+    assert.equal(pub.sent.length, 2);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("L-LOW-8: republish near expiry (old.expires_at <= createdAt) returns 409 instead of 500", async () => {
+  const clock = { now: NOW };
+  const dir = tmpDir();
+  const down = stub({ accepted: 0 });
+  const { p } = poster(down, clock);
+  const o = { code: CODE, note: "", markTaken: false };
+  await p.post({ dir, ...o, confirm: confirmFor(o) });
+  const st = op.readState(dir);
+  // Set last_created_at = expires_at - 1 and clock.now = expires_at - 1 -> createdAt = expires_at === old.expires_at
+  clock.now = st.expires_at - 1;
+  fs.writeFileSync(path.join(dir, op.FILE), JSON.stringify({ ...st, last_created_at: st.expires_at - 1 }) + "\n", { mode: 0o600 });
+  await assert.rejects(() => p.republish({ dir, code: CODE }), (e) => e.status === 409 && /expired/.test(e.message));
 });

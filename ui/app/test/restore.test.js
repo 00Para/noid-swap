@@ -105,12 +105,14 @@ async function buildSealedBackup({ role = "bob", profile = "sepolia", chainId = 
     }) + "\n",
   );
   fs.writeFileSync(path.join(runDir, "pub", "ui-audit.jsonl"), '{"v":1,"action":"lock"}\n');
-  fs.writeFileSync(path.join(runDir, "bob", "bob.swap.json.lock-sent"), '{"tx":"0xabc"}\n');
-
-  const lockSentDir = path.join(srcHome, ".noid-swap", "lock-sent");
-  fs.mkdirSync(lockSentDir, { recursive: true });
+  if (role === "bob") {
+    fs.writeFileSync(path.join(runDir, "bob", "bob.swap.json.lock-sent"), '{"tx":"0xabc"}\n');
+    const lockSentDir = path.join(srcHome, ".noid-swap", "lock-sent");
+    fs.mkdirSync(lockSentDir, { recursive: true });
+    const lockName = `${chainId}-${BOB_ETH}-${HASHLOCK}.json`;
+    fs.writeFileSync(path.join(lockSentDir, lockName), '{"from_backup":true}\n');
+  }
   const lockName = `${chainId}-${BOB_ETH}-${HASHLOCK}.json`;
-  fs.writeFileSync(path.join(lockSentDir, lockName), '{"from_backup":true}\n');
 
   const snap = BS.readSnapshot(runDir, role, { homeDir: srcHome });
   const bytes = instA.program.sealBackup(RUN_ID, {
@@ -438,4 +440,121 @@ test("audit L-1: a backup whose run.json breaks the settings rules is refused as
   const prod = defaultRunObj("bob", "production", 1);
   const b = await mk(prod, { nodeOverrides: { noid_rpc: "http://localhost:9601" } }, { profile: "production", chainId: 1 });
   assert.equal(b.res.code, "invalid_node");
+});
+
+test("F-06: restore uses runsettings.parse() (rejects BOM & duplicate keys) and wires two-phase deferAdopt (commit only after verifySwap + readChainTick, discard on failure)", async () => {
+  // 1. BOM and duplicate keys in run.json are rejected by runsettings.parse() before adoption
+  const baseRunText = JSON.stringify(defaultRunObj("bob", "sepolia", 11155111));
+  const dupKeyText = baseRunText.replace('"v":1,', '"v":1,"v":1,');
+  const bomText = "\ufeff" + baseRunText;
+  for (const [label, badRunText] of [["BOM", bomText], ["duplicate JSON key", dupKeyText]]) {
+    const badBytes = Buffer.from(badRunText, "utf8");
+    let committed = false;
+    const fakeProgram = {
+      runsDir: mkDir("no1d-f06-bad-"),
+      version: "0.2.1",
+      inspectBackupFile: () => ({ runId: RUN_ID }),
+      openBackupFile: async (_file, opts) => {
+        assert.equal(opts.deferAdopt, true, "restore passes deferAdopt: true");
+        opts.validateParsed({
+          run_id: RUN_ID,
+          role: "bob",
+          profile: "sepolia",
+          files: [{ path: "run.json", bytes: badBytes, sha256: "" }],
+        });
+        committed = true;
+        return { parsed: null, adopted: false, pendingAdopt: null };
+      },
+    };
+    const r = await createRestorer({ program: fakeProgram }).restore({ filePath: "/fake.no1dbackup" });
+    assert.equal(r.ok, false, label);
+    assert.equal(r.code, "damaged", label);
+    assert.equal(committed, false, `${label}: never adopts on rejected run.json`);
+  }
+
+  // 2. Two-phase pendingAdopt: failure in verifySwap or readChainTick calls discard() and NEVER calls commit()
+  const { backupFile, codeA, checkA } = await buildSealedBackup({ role: "bob" });
+  const dstDataFail = mkDir("no1d-f06-fail-");
+  const dstHomeFail = mkDir("no1d-f06-fail-home-");
+  const instFail = await makeInstall(dstDataFail, { codeToType: codeA });
+  const origCheck = instFail.vault.keyCheck();
+
+  const events = [];
+  const wrapProgramWithPendingAdopt = (inst) => {
+    const origOpen = inst.program.openBackupFile.bind(inst.program);
+    return {
+      ...inst.program,
+      async openBackupFile(fp, opts) {
+        assert.equal(opts && opts.deferAdopt, true);
+        const res = await origOpen(fp, opts);
+        if (res.pendingAdopt) {
+          const pa = res.pendingAdopt;
+          return {
+            ...res,
+            pendingAdopt: {
+              keyCheck: () => (events.push("keyCheck"), pa.keyCheck()),
+              passphraseFor: (d, id) => (events.push("passphraseFor"), pa.passphraseFor(d, id)),
+              commit: async () => {
+                events.push("commit");
+                return pa.commit();
+              },
+              discard: () => {
+                events.push("discard");
+                return pa.discard();
+              },
+            },
+          };
+        }
+        return res;
+      },
+    };
+  };
+
+  const failRestorer = createRestorer({
+    program: wrapProgramWithPendingAdopt(instFail),
+    verifySwap: async (_stage, _parsed, opts) => {
+      events.push("verifySwap");
+      if (opts && opts.passphraseFor) opts.passphraseFor(_stage, RUN_ID);
+      return { ok: false, why: "bad sealed key" };
+    },
+    readChainTick: async () => {
+      events.push("readChainTick");
+      return { ok: true, noid_tip: 1, eth_block: 1 };
+    },
+    homeDir: dstHomeFail,
+  });
+  const rFail = await failRestorer.restore({ filePath: backupFile });
+  assert.equal(rFail.ok, false);
+  assert.equal(rFail.code, "verify_failed");
+  assert.equal(instFail.vault.keyCheck(), origCheck, "vault secret NOT adopted when verifySwap fails");
+  assert.ok(!events.includes("commit"), "commit must NOT be called on failure");
+  assert.ok(events.includes("discard"), "discard MUST be called in finally");
+
+  // 3. Two-phase pendingAdopt on success: verifySwap -> readChainTick -> commit (right before rename) -> discard
+  events.length = 0;
+  const dstDataOk = mkDir("no1d-f06-ok-");
+  const dstHomeOk = mkDir("no1d-f06-ok-home-");
+  const instOk = await makeInstall(dstDataOk, { codeToType: codeA });
+  const okRestorer = createRestorer({
+    program: wrapProgramWithPendingAdopt(instOk),
+    verifySwap: async (_stage, _parsed, opts) => {
+      events.push("verifySwap");
+      if (opts && opts.passphraseFor) {
+        const p = opts.passphraseFor(_stage, RUN_ID);
+        assert.ok(typeof p === "string" && p.length > 0);
+      }
+      return { ok: true };
+    },
+    readChainTick: async () => {
+      events.push("readChainTick");
+      return { ok: true, noid_tip: 100, eth_block: 200, summary: "locked" };
+    },
+    homeDir: dstHomeOk,
+  });
+  const rOk = await okRestorer.restore({ filePath: backupFile });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.adopted, true);
+  assert.equal(instOk.vault.keyCheck(), checkA, "vault secret adopted on success");
+  assert.ok(events.indexOf("verifySwap") < events.indexOf("readChainTick"));
+  assert.ok(events.indexOf("readChainTick") < events.indexOf("commit"), "commit runs ONLY after verifySwap and readChainTick succeed");
 });

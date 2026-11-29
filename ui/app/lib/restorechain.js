@@ -89,7 +89,7 @@ function createDefaultReadChainTick(program, { steps, timeoutMs = DEFAULT_TIMEOU
   if (!tools || !Array.isArray(tools.swapCli) || !tools.swapCli.length) return null;
   const vault = program.vault;
 
-  return async function readChainTick(stageDir, parsed, stagedRunObj) {
+  return async function readChainTick(stageDir, parsed, stagedRunObj, opts = {}) {
     const S = steps || require("./steps/tick"); // the read-only tick step alone, never the steps index (program-static.test.js)
     let settings;
     try {
@@ -106,11 +106,12 @@ function createDefaultReadChainTick(program, { steps, timeoutMs = DEFAULT_TIMEOU
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs + 5000);
     if (typeof timer.unref === "function") timer.unref();
+    const passFn = (opts && typeof opts.passphraseFor === "function" && opts.passphraseFor) || ((d, id) => vault.passphraseFor(d, id));
     const ctx = {
       runDir: stageDir,
       settings,
       tools,
-      getPassphrase: () => vault.passphraseFor(stageDir, settings.run_id || (parsed && parsed.run_id)),
+      getPassphrase: () => passFn(stageDir, settings.run_id || (parsed && parsed.run_id)),
       home: stageHome,
       now,
       runNumber: String((parsed && parsed.run_id) || settings.run_id || "restore").slice(0, 8),

@@ -351,11 +351,17 @@ class BoardHost {
     if (this.offerSub || !this.pool) return;
     const ctx = { policy: this.policy, now: this.nowS(), board: this.board() };
     this.offerSub = this.pool.subscribe(O.boardFilters(ctx));
-    this.pool.on("event", (ev) => {
+    this.pool.on("event", (ev, relayUrl) => {
       try {
         if (ev.kind !== KINDS.OFFER) return;
-        if (this.offerEvents.size >= 500) this.offerEvents.delete(this.offerEvents.keys().next().value);
-        this.offerEvents.set(ev.id, ev);
+        const key = typeof relayUrl === "string" && this.settings.relays.includes(relayUrl) ? relayUrl : "__other__";
+        let bucket = this.offerEvents.get(key);
+        if (!bucket) {
+          bucket = new Map();
+          this.offerEvents.set(key, bucket);
+        }
+        if (!bucket.has(ev.id) && bucket.size >= 500) bucket.delete(bucket.keys().next().value);
+        bucket.set(ev.id, ev);
       } catch (e) {
         this.recordError(e, "offer note");
       }
@@ -366,7 +372,11 @@ class BoardHost {
   offers() {
     if (this.settings.allow_public !== true && !this.keys.invite()) return [];
     const hide = this.role === "bob" ? ["buy-noid"] : ["sell-noid"]; // a Bob takes sell-noid offers (an Alice posted them); an Alice takes buy-noid offers
-    return O.filterOffers([...this.offerEvents.values()], { policy: this.policy, now: this.nowS(), board: this.board(), hideSides: hide }).shown;
+    const all = new Map();
+    for (const bucket of this.offerEvents.values()) {
+      for (const [id, ev] of bucket) if (!all.has(id)) all.set(id, ev);
+    }
+    return O.filterOffers([...all.values()], { policy: this.policy, now: this.nowS(), board: this.board(), hideSides: hide }).shown;
   }
 
   // ------------------------------------------------------------------------------------------------ one swap per console
@@ -415,9 +425,22 @@ class BoardHost {
     );
   }
 
+  /** Intersects candidate relay URLs with our configured/allowlisted pool so untrusted maker-supplied relay domains are never dialed. */
+  allowlistedSwapRelays(urls) {
+    const allowed = new Set(this.settings.relays);
+    const matched = [];
+    for (const raw of Array.isArray(urls) ? urls : []) {
+      const n = normalizeRelayUrl(raw, { allowLocalTest: this.settings.allow_local_test });
+      if (n.ok && allowed.has(n.url) && !matched.includes(n.url)) matched.push(n.url);
+    }
+    return matched;
+  }
+
   openSwapPool(urls) {
     if (this.swapPool) this.swapPool.stop();
-    this.swapPool = this.makePool(urls);
+    const matched = this.allowlistedSwapRelays(urls);
+    const useUrls = matched.length > 0 ? matched : this.settings.relays;
+    this.swapPool = this.makePool(useUrls);
     this.swapPool.start();
     const ourPub = this.hs.our_pub;
     this.sub = this.swapPool.subscribe([{ kinds: [KINDS.WRAP], "#p": [ourPub], since: this.nowS() - BACKDATE_S - 3600 }]);
@@ -467,13 +490,15 @@ class BoardHost {
     if (!offer) throw Object.assign(new Error("that offer is not on the board (any more)"), { status: 404 });
     const want = this.role === "bob" ? "sell-noid" : "buy-noid";
     if (offer.terms.side !== want) throw Object.assign(new Error(`a ${this.role} takes ${want} offers`), { status: 409 });
+    const swapRelays = this.allowlistedSwapRelays(offer.terms.relays);
+    if (!swapRelays.length) throw Object.assign(new Error("this offer names no relay from your configured relay list"), { status: 409 });
     const { pub } = this.keys.newKey();
     this.hs = this.newState({ maker: false, offer, ourPub: pub });
     const inv = this.keys.invite();
     this.m = this.makeMachine({ role: this.role, maker: false, offer: this.offerOf(offer), ourKey: pub, ...(inv ? { takeProof: priv.takeProof(inv, offer.id, pub) } : {}) });
     this.persist();
     this.note("offer taken", `${offer.terms.side}`);
-    this.openSwapPool(offer.terms.relays);
+    this.openSwapPool(swapRelays);
     this.apply(this.m.start(this.nowS()));
     return this.view();
   }
@@ -706,7 +731,7 @@ class BoardHost {
     const secret = this.keys.secretFor(this.hs.offer.pubkey);
     if (!secret) return;
     const prev = { pubkey: this.hs.offer.pubkey, terms: this.hs.offer.terms };
-    const ev = O.refreshOffer(prev, { secret, policy: this.policy, now: this.nowS(), board: this.board(), status, powBits: this.settings.min_pow_bits });
+    const ev = await O.refreshOfferAsync(prev, { secret, policy: this.policy, now: this.nowS(), board: this.board(), status, powBits: this.settings.min_pow_bits });
     const parsed = O.parseOffer(ev, { policy: this.policy, now: this.nowS() + 1, board: this.board() });
     if (!parsed.ok) return;
     this.hs.offer = this.offerOf(parsed.offer);
@@ -1073,7 +1098,10 @@ class BoardHost {
     for (const c of pathCandidates(this.dir)) {
       let text;
       try {
-        text = fs.readFileSync(path.join(c, "wallet-addresses.txt"), "utf8");
+        const file = path.join(c, "wallet-addresses.txt");
+        const st = fs.lstatSync(file);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 4096) continue;
+        text = fs.readFileSync(file, "utf8");
       } catch {
         continue;
       }
@@ -1621,12 +1649,40 @@ class BoardHost {
   }
 }
 
+const MAX_TIP_BYTES = 1024 * 1024;
+
 /** The console's own node's tip, over JSON-RPC (loopback only; checked in normalizeSettings). */
-async function defaultReadTip(url) {
-  const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "paranoid_blockCount", params: [] }), signal: AbortSignal.timeout(10000), redirect: "error" });
-  const j = JSON.parse(await res.text());
+async function defaultReadTip(url, { fetchImpl = fetch } = {}) {
+  const res = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "paranoid_blockCount", params: [] }), signal: AbortSignal.timeout(10000), redirect: "error" });
+  if (!res.ok) throw new Error("no tip");
+  let text;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.length;
+        if (total > MAX_TIP_BYTES) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          throw new Error("tip reply too large");
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    text = Buffer.concat(chunks, total).toString("utf8");
+  } else {
+    text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > MAX_TIP_BYTES) throw new Error("tip reply too large");
+  }
+  const j = JSON.parse(text);
   if (!Number.isSafeInteger(j.result) || j.result < 0) throw new Error("no tip");
   return j.result;
 }
 
-module.exports = { BoardHost, BoardStop, normalizeSettings, reasonCode, microToDec, weiToDec, PHASE_WAIT };
+module.exports = { BoardHost, BoardStop, normalizeSettings, reasonCode, microToDec, weiToDec, PHASE_WAIT, defaultReadTip, MAX_TIP_BYTES };

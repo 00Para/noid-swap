@@ -67,8 +67,11 @@ function walletSweep(ctx, kind, role, opts = {}) {
       if (payout !== ctx.settings.noid_payout) throw new Refusal(3, "noid_payout in run.json is not the payout address sealed in the swap file; nothing was built or sent");
       const w = await S.runWalletStep(pctx, st, out, "wallet-sweep", "sweep", base, dry);
       if (dry && w.rc === 0 && w.kv) out.say(`dry run: would sweep ${w.kv.amount_micronoid} micro-NOID once to the payout address; nothing was written or sent`);
-      if (!dry && ((w.outcome === "sent" && w.rc === 0) || (w.outcome === "done" && w.rc === 4))) {
-        if (S.writeMarker(pctx, path.join(ctx.runDir, "wallet-swept-noid.marker"), `${S.isoSeconds(ctx)}\ntxid ${w.kv.txid}\n`)) out.file("wallet-swept-noid.marker");
+      if (!dry && w.outcome === "sent" && w.rc === 0) {
+        if (S.writeMarker(pctx, path.join(ctx.runDir, "wallet-swept-noid.marker"), `${S.isoSeconds(ctx)}\ntxid ${w.kv.txid}\nstatus submitted\n`)) out.file("wallet-swept-noid.marker");
+      } else if (!dry && w.outcome === "done" && w.rc === 4) {
+        if (S.writeMarker(pctx, path.join(ctx.runDir, "wallet-swept-noid.marker"), `${S.isoSeconds(ctx)}\ntxid ${w.kv.txid}\nstatus confirmed\n`)) out.file("wallet-swept-noid.marker");
+        if (S.writeMarker(pctx, path.join(ctx.runDir, "wallet-swept-noid-confirmed.marker"), `${S.isoSeconds(ctx)}\ntxid ${w.kv.txid}\n`)) out.file("wallet-swept-noid-confirmed.marker");
       }
       if (w.rc === 6) out.say("THE SWEEP MAY HAVE BEEN SENT: run this again; it sends the same recorded bytes (never a second sweep)");
       out.say(`== end ${C.clock(C.nowMs(ctx), true)}`);

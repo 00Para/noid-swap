@@ -36,11 +36,17 @@ function hkdfExpand(prk, info, length) {
   if (length > 255 * 32) fail("nip44", "hkdf output too long");
   const out = [];
   let t = Buffer.alloc(0);
-  for (let i = 1; Buffer.concat(out).length < length; i++) {
-    t = hmac(prk, t, info, Buffer.from([i]));
-    out.push(t);
+  let total = 0;
+  try {
+    for (let i = 1; total < length; i++) {
+      t = hmac(prk, t, info, Buffer.from([i]));
+      out.push(t);
+      total += t.length;
+    }
+    return Buffer.from(Buffer.concat(out, total).subarray(0, length));
+  } finally {
+    for (const buf of out) buf.fill(0);
   }
-  return Buffer.concat(out).subarray(0, length);
 }
 
 /**
@@ -51,14 +57,19 @@ function hkdfExpand(prk, info, length) {
  */
 function getConversationKey(secret, pubHex) {
   const sk = secretBytes(secret);
-  if (typeof pubHex !== "string" || !/^[0-9a-f]{64}$/.test(pubHex)) fail("nip44", "a public key is 64 lower-case hex characters");
-  let shared;
+  let shared = null;
   try {
-    shared = Buffer.from(secp256k1.getSharedSecret(sk, "02" + pubHex, true)); // 33 bytes: prefix + x
-  } catch {
-    fail("nip44", "the public key is not a valid point");
+    if (typeof pubHex !== "string" || !/^[0-9a-f]{64}$/.test(pubHex)) fail("nip44", "a public key is 64 lower-case hex characters");
+    try {
+      shared = Buffer.from(secp256k1.getSharedSecret(sk, "02" + pubHex, true)); // 33 bytes: prefix + x
+    } catch {
+      fail("nip44", "the public key is not a valid point");
+    }
+    return hkdfExtract(shared.subarray(1, 33), SALT);
+  } finally {
+    sk.fill(0);
+    if (shared) shared.fill(0);
   }
-  return hkdfExtract(shared.subarray(1, 33), SALT);
 }
 
 function getMessageKeys(conversationKey, nonce) {
@@ -115,9 +126,18 @@ function chacha20(key, nonce12, data) {
  */
 function encrypt(plaintext, conversationKey, nonce = crypto.randomBytes(32)) {
   const { chachaKey, chachaNonce, hmacKey } = getMessageKeys(conversationKey, nonce);
-  const ciphertext = chacha20(chachaKey, chachaNonce, pad(plaintext));
-  const mac = hmac(hmacKey, nonce, ciphertext);
-  return Buffer.concat([Buffer.from([2]), nonce, ciphertext, mac]).toString("base64");
+  let padded = null;
+  try {
+    padded = pad(plaintext);
+    const ciphertext = chacha20(chachaKey, chachaNonce, padded);
+    const mac = hmac(hmacKey, nonce, ciphertext);
+    return Buffer.concat([Buffer.from([2]), nonce, ciphertext, mac]).toString("base64");
+  } finally {
+    chachaKey.fill(0);
+    chachaNonce.fill(0);
+    hmacKey.fill(0);
+    if (padded) padded.fill(0);
+  }
 }
 
 function decodePayload(payload) {
@@ -134,9 +154,18 @@ function decodePayload(payload) {
 function decrypt(payload, conversationKey) {
   const { nonce, ciphertext, mac } = decodePayload(payload);
   const { chachaKey, chachaNonce, hmacKey } = getMessageKeys(conversationKey, nonce);
-  const calculated = hmac(hmacKey, nonce, ciphertext);
-  if (!crypto.timingSafeEqual(calculated, mac)) fail("nip44", "invalid MAC");
-  return unpad(chacha20(chachaKey, chachaNonce, ciphertext));
+  let decrypted = null;
+  try {
+    const calculated = hmac(hmacKey, nonce, ciphertext);
+    if (!crypto.timingSafeEqual(calculated, mac)) fail("nip44", "invalid MAC");
+    decrypted = chacha20(chachaKey, chachaNonce, ciphertext);
+    return unpad(decrypted);
+  } finally {
+    chachaKey.fill(0);
+    chachaNonce.fill(0);
+    hmacKey.fill(0);
+    if (decrypted) decrypted.fill(0);
+  }
 }
 
 module.exports = { getConversationKey, getMessageKeys, calcPaddedLen, pad, unpad, encrypt, decrypt, hkdfExtract, hkdfExpand, MAX_PLAINTEXT };

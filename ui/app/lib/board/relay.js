@@ -19,6 +19,8 @@
 
 const { EventEmitter } = require("events");
 const crypto = require("crypto");
+const dns = require("dns");
+const net = require("net");
 const { verifyEvent, isHex64 } = require("./note");
 const { difficultyOf } = require("./pow");
 
@@ -28,10 +30,124 @@ const DEFAULTS = Object.freeze({
   connectTimeoutMs: 10000,
   publishTimeoutMs: 10000,
   infoTimeoutMs: 5000,
+  cleanOpenMs: 30000,
   backoff: { baseMs: 1000, maxMs: 60000, factor: 2, jitter: 0.2 },
   dedupeMax: 20000,
   maxViolations: 5,
 });
+
+// ---------------------------------------------------------------------------------------------- public-IP guard (SSRF)
+function isPrivateOrReservedIpv4(ip) {
+  const parts = String(ip).split(".");
+  if (parts.length !== 4) return true;
+  const nums = parts.map((p) => (/^(0|[1-9]\d{0,2})$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return true;
+  const [a, b, c] = nums;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function parseIpv6Groups(ip) {
+  let s = String(ip).toLowerCase();
+  const zone = s.indexOf("%");
+  if (zone !== -1) s = s.slice(0, zone);
+  // Handle embedded dotted-quad IPv4 suffix (e.g. ::ffff:127.0.0.1)
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = s.slice(lastColon + 1);
+    if (net.isIP(v4) !== 4) return null;
+    const p = v4.split(".").map(Number);
+    const hi = ((p[0] << 8) | p[1]).toString(16);
+    const lo = ((p[2] << 8) | p[3]).toString(16);
+    s = `${s.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const all = [...left, ...Array(missing).fill("0"), ...right];
+  if (all.length !== 8) return null;
+  const groups = [];
+  for (const h of all) {
+    if (!/^[0-9a-f]{1,4}$/.test(h)) return null;
+    groups.push(parseInt(h, 16));
+  }
+  return groups;
+}
+
+function isPrivateOrReservedIpv6(ip) {
+  const g = parseIpv6Groups(ip);
+  if (!g) return true;
+  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  // ::/128 unspecified or ::1/128 loopback
+  if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+  // ::ffff:0:0/96 IPv4-mapped or ::/96 IPv4-compatible or 64:ff9b::/96 NAT64
+  const isV4Mapped = allZeroPrefix && g[5] === 0xffff;
+  const isV4Compat = allZeroPrefix && g[5] === 0;
+  const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+  if (isV4Mapped || isV4Compat || isNat64) {
+    const v4 = `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
+    return isPrivateOrReservedIpv4(v4);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+  if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // 100::/64 discard
+  return false;
+}
+
+function isPrivateOrReservedIp(ip) {
+  if (typeof ip !== "string" || !ip) return true;
+  const clean = ip.replace(/^\[|\]$/g, "");
+  const kind = net.isIP(clean);
+  if (kind === 4) return isPrivateOrReservedIpv4(clean);
+  if (kind === 6) return isPrivateOrReservedIpv6(clean);
+  return true;
+}
+
+/** Resolves a relay URL's hostname via DNS and rejects loopback, RFC1918, link-local, unspecified, ULA, and other non-public IPs. */
+async function assertPublicRelayHost(url, { allowLocalTest = false, lookup = dns.promises.lookup } = {}) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return { ok: false, reason: "not a URL" };
+  }
+  if (allowLocalTest && u.protocol === "ws:" && u.hostname === "127.0.0.1") {
+    return { ok: true, addresses: ["127.0.0.1"] };
+  }
+  let res;
+  try {
+    res = await lookup(u.hostname, { all: true, verbatim: true });
+  } catch {
+    return { ok: false, reason: "DNS lookup failed" };
+  }
+  const list = Array.isArray(res) ? res : res && typeof res === "object" && typeof res.address === "string" ? [res] : [];
+  if (list.length === 0) return { ok: false, reason: "DNS returned no address" };
+  const addresses = [];
+  for (const entry of list) {
+    const addr = entry && typeof entry.address === "string" ? entry.address : null;
+    if (!addr || isPrivateOrReservedIp(addr)) return { ok: false, reason: "relay resolved to a non-public address" };
+    addresses.push(addr);
+  }
+  return { ok: true, addresses };
+}
 
 // ---------------------------------------------------------------------------------------------- URL rules (amendment H)
 const BLOCKED_SUFFIXES = ["localhost", "local", "internal", "lan", "home", "corp", "intranet", "private", "test", "example", "invalid", "onion", "arpa", "localdomain", "home.arpa"];
@@ -107,9 +223,11 @@ function filterProblem(filters) {
   return null;
 }
 
-async function defaultFetchInfo(url, timeoutMs) {
+async function defaultFetchInfo(url, timeoutMs, { allowLocalTest = false, lookup = dns.promises.lookup, fetchImpl = fetch } = {}) {
+  const pub = await assertPublicRelayHost(url, { allowLocalTest, lookup });
+  if (!pub.ok) return null;
   const http = url.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
-  const res = await fetch(http, { headers: { Accept: "application/nostr+json" }, signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
+  const res = await fetchImpl(http, { headers: { Accept: "application/nostr+json" }, signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
   if (!res.ok) return null;
   let text;
   if (res.body && typeof res.body.getReader === "function") {
@@ -164,10 +282,15 @@ class RelayPool extends EventEmitter {
     this.WS = o.WebSocket || globalThis.WebSocket;
     if (typeof this.WS !== "function") throw new Error("no WebSocket available: Node 22 or newer has one built in, or pass one in");
     this.random = o.random || Math.random;
-    this.fetchInfo = o.fetchInfo === null ? null : o.fetchInfo || ((u) => defaultFetchInfo(u, this.cfg.infoTimeoutMs));
+    // Enforce DNS public-IP resolution whenever dialing real sockets (or when a lookup function is explicitly supplied).
+    this.lookup = typeof o.lookup === "function" ? o.lookup : o.WebSocket ? null : dns.promises.lookup;
+    this.fetchInfo =
+      o.fetchInfo === null
+        ? null
+        : o.fetchInfo ||
+          ((u) => defaultFetchInfo(u, this.cfg.infoTimeoutMs, { allowLocalTest: o.allowLocalTest === true, lookup: this.lookup || dns.promises.lookup }));
     this.relays = new Map();
     this.subs = new Map();
-    this.seen = new Set();
     this.stopped = true;
     this.listenerErrors = 0;
     this.rejected = [];
@@ -193,7 +316,7 @@ class RelayPool extends EventEmitter {
   }
 
   newRelay(url) {
-    return { url, ws: null, state: "idle", attempts: 0, timer: null, connectTimer: null, limits: {}, infoDone: false, eose: new Set(), closedSubs: new Set(), pending: new Map(), waiters: [], violations: 0, authRequested: false, messages: 0 };
+    return { url, ws: null, state: "idle", attempts: 0, timer: null, connectTimer: null, cleanTimer: null, violationsAtOpen: 0, connectSeq: 0, limits: {}, infoDone: false, eose: new Set(), closedSubs: new Set(), seen: new Set(), pending: new Map(), waiters: [], violations: 0, authRequested: false, messages: 0 };
   }
 
   start() {
@@ -204,8 +327,10 @@ class RelayPool extends EventEmitter {
   stop() {
     this.stopped = true;
     for (const r of this.relays.values()) {
+      r.connectSeq++;
       clearTimeout(r.timer);
       clearTimeout(r.connectTimer);
+      clearTimeout(r.cleanTimer);
       this.failPending(r, "stopped");
       const waiting = r.waiters;
       r.waiters = [];
@@ -259,9 +384,36 @@ class RelayPool extends EventEmitter {
     r.state = "connecting";
     r.eose.clear();
     r.closedSubs.clear();
+    clearTimeout(r.cleanTimer);
+    const seq = ++r.connectSeq;
+    if (this.lookup) {
+      assertPublicRelayHost(r.url, { allowLocalTest: this.cfg.allowLocalTest === true, lookup: this.lookup })
+        .then((res) => {
+          if (this.stopped || r.connectSeq !== seq) return;
+          if (!res.ok) {
+            this.scheduleReconnect(r, res.reason);
+            return;
+          }
+          this.openSocket(r, seq);
+        })
+        .catch(() => {
+          if (this.stopped || r.connectSeq !== seq) return;
+          this.scheduleReconnect(r, "DNS lookup failed");
+        });
+      return;
+    }
+    this.openSocket(r, seq);
+  }
+
+  openSocket(r, seq) {
+    if (this.stopped || r.connectSeq !== seq) return;
     let ws;
     try {
-      ws = new this.WS(r.url);
+      try {
+        ws = new this.WS(r.url, { maxPayload: this.cfg.maxFrameBytes });
+      } catch {
+        ws = new this.WS(r.url);
+      }
     } catch {
       this.scheduleReconnect(r, "could not start");
       return;
@@ -273,6 +425,12 @@ class RelayPool extends EventEmitter {
       if (r.ws !== ws) return;
       clearTimeout(r.connectTimer);
       r.state = "open";
+      r.violationsAtOpen = r.violations;
+      clearTimeout(r.cleanTimer);
+      r.cleanTimer = setTimeout(() => {
+        if (r.ws === ws && r.state === "open" && r.violations === r.violationsAtOpen) r.attempts = 0;
+      }, this.cfg.cleanOpenMs);
+      r.cleanTimer.unref?.();
       this.emit("status", { url: r.url, state: "open" });
       if (this.fetchInfo && !r.infoDone) this.readInfo(r).catch(() => {});
       else r.infoDone = true;
@@ -306,7 +464,9 @@ class RelayPool extends EventEmitter {
   }
 
   lost(r, why) {
+    r.connectSeq++;
     clearTimeout(r.connectTimer);
+    clearTimeout(r.cleanTimer);
     this.detach(r);
     this.failPending(r, "connection lost");
     if (this.stopped) {
@@ -329,23 +489,37 @@ class RelayPool extends EventEmitter {
   }
 
   failPending(r, reason) {
-    for (const [id, p] of r.pending) {
-      clearTimeout(p.timer);
-      p.resolve({ url: r.url, accepted: false, message: reason });
+    for (const [id, entry] of r.pending) {
       r.pending.delete(id);
+      for (const fn of entry.waiters) fn({ url: r.url, accepted: false, message: reason });
     }
   }
 
   // ---- incoming
   violation(r, why) {
+    clearTimeout(r.cleanTimer);
     r.violations++;
     this.emit("status", { url: r.url, state: "violation", why });
     if (r.violations >= this.cfg.maxViolations) this.lost(r, "too many bad frames");
   }
 
   onFrame(r, data) {
-    if (typeof data !== "string") return this.violation(r, "a frame that is not text");
-    if (Buffer.byteLength(data, "utf8") > this.cfg.maxFrameBytes) {
+    if (typeof data !== "string") {
+      const bytes =
+        data && typeof data === "object"
+          ? typeof data.byteLength === "number"
+            ? data.byteLength
+            : typeof data.size === "number"
+              ? data.size
+              : 0
+          : 0;
+      if (bytes > this.cfg.maxFrameBytes) {
+        this.violation(r, "a frame over the size cap");
+        return this.lost(r, "oversize frame");
+      }
+      return this.violation(r, "a frame that is not text");
+    }
+    if (data.length > this.cfg.maxFrameBytes || Buffer.byteLength(data, "utf8") > this.cfg.maxFrameBytes) {
       this.violation(r, "a frame over the size cap");
       return this.lost(r, "oversize frame");
     }
@@ -357,18 +531,17 @@ class RelayPool extends EventEmitter {
     }
     if (!Array.isArray(msg) || typeof msg[0] !== "string") return this.violation(r, "a frame that is not a message");
     r.messages++;
-    r.attempts = 0; // a relay that talks sensibly is forgiven earlier failures
     switch (msg[0]) {
       case "EVENT":
         return this.onEvent(r, msg[1], msg[2]);
       case "OK": {
-        const p = typeof msg[1] === "string" ? r.pending.get(msg[1]) : null;
-        if (!p || typeof msg[2] !== "boolean") return undefined;
-        clearTimeout(p.timer);
+        const entry = typeof msg[1] === "string" ? r.pending.get(msg[1]) : null;
+        if (!entry || typeof msg[2] !== "boolean") return undefined;
         r.pending.delete(msg[1]);
         const text = typeof msg[3] === "string" ? msg[3].slice(0, 200) : "";
         // "duplicate:" means the relay already holds the note: the aim of publishing is met
-        p.resolve({ url: r.url, accepted: msg[2] || text.startsWith("duplicate:"), message: text });
+        const res = { url: r.url, accepted: msg[2] || text.startsWith("duplicate:"), message: text };
+        for (const fn of entry.waiters) fn(res);
         return undefined;
       }
       case "EOSE":
@@ -396,15 +569,21 @@ class RelayPool extends EventEmitter {
     }
   }
 
+  hasSeen(id) {
+    for (const other of this.relays.values()) if (other.seen.has(id)) return true;
+    return false;
+  }
+
   onEvent(r, subId, ev) {
     const sub = typeof subId === "string" ? this.subs.get(subId) : null;
     if (!sub) return; // for a subscription we never made (or closed)
-    if (ev && typeof ev.id === "string" && this.seen.has(ev.id)) return;
+    if (ev && typeof ev.id === "string" && this.hasSeen(ev.id)) return;
     if (!verifyEvent(ev)) return this.violation(r, "a note whose id or signature is not valid");
     if (JSON.stringify(ev).length > this.cfg.maxEventBytes) return;
     if (!matchesAny(ev, sub.filters)) return this.violation(r, "a note that does not match the subscription");
-    this.seen.add(ev.id);
-    if (this.seen.size > this.cfg.dedupeMax) this.seen.delete(this.seen.values().next().value);
+    // Partition seen IDs per relay so one hostile relay cannot evict legitimate IDs from honest relays.
+    r.seen.add(ev.id);
+    if (r.seen.size > this.cfg.dedupeMax) r.seen.delete(r.seen.values().next().value);
     this.emit("event", ev, r.url, subId);
   }
 
@@ -482,7 +661,11 @@ class RelayPool extends EventEmitter {
         resolve({ url: r.url, accepted: res.accepted, message: res.message });
       };
       const overall = setTimeout(() => {
-        r.pending.delete(ev.id);
+        const entry = r.pending.get(ev.id);
+        if (entry) {
+          entry.waiters.delete(finish);
+          if (entry.waiters.size === 0) r.pending.delete(ev.id);
+        }
         r.waiters = r.waiters.filter((w) => w !== waiter);
         finish({ accepted: false, message: "timeout" });
       }, timeoutMs);
@@ -498,12 +681,19 @@ class RelayPool extends EventEmitter {
             r.waiters.push(waiter);
             return undefined;
           }
-          r.pending.set(ev.id, { resolve: finish, timer: null });
+          // Duplicate concurrent publish for the same ev.id chains onto the existing in-flight waiter set instead of overwriting it.
+          const existing = r.pending.get(ev.id);
+          if (existing) {
+            existing.waiters.add(finish);
+            return undefined;
+          }
+          const entry = { waiters: new Set([finish]) };
+          r.pending.set(ev.id, entry);
           try {
             r.ws.send(frame);
           } catch {
             r.pending.delete(ev.id);
-            finish({ accepted: false, message: "send failed" });
+            for (const fn of entry.waiters) fn({ accepted: false, message: "send failed" });
           }
           return undefined;
         },
@@ -514,4 +704,4 @@ class RelayPool extends EventEmitter {
   }
 }
 
-module.exports = { RelayPool, normalizeRelayUrl, matchesFilter, matchesAny, filterProblem, readLimits, DEFAULTS };
+module.exports = { RelayPool, normalizeRelayUrl, isPrivateOrReservedIp, assertPublicRelayHost, defaultFetchInfo, matchesFilter, matchesAny, filterProblem, readLimits, DEFAULTS };

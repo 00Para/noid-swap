@@ -37,6 +37,17 @@ test("schema: a good snapshot is read, unknown keys are ignored, and the numbers
   assert.deepEqual(r.ref, { eth_usd: 3200, noid_usd: 0.64, venue: "SmallEx", volume: 25000, generated_ms: NOW - 12 * MIN, noid_ts_ms: NOW - 12 * MIN, noid_stale: false });
 });
 
+test("L-02: real SafeTrade NOID/USDT and NOID/USD venue names with slash parse and render cleanly", () => {
+  for (const venue of ["SafeTrade NOID/USDT", "SafeTrade NOID/USD"]) {
+    const r = M.parse(JSON.stringify(snap({ noid_usd_venue: venue })), NOW);
+    assert.equal(r.ok, true, `${venue}: ${JSON.stringify(r)}`);
+    assert.equal(r.ref.venue, venue);
+    const v = M.view(r.ref, NOW, 5000);
+    assert.equal(v.state, "ok");
+    assert.ok(v.ref_line.includes(venue), v.ref_line);
+  }
+});
+
 test("schema: bad, oversized and sample data are refused (the whole read fails, never a partial one)", () => {
   const bad = (o, why) => assert.deepEqual(M.parse(typeof o === "string" ? o : JSON.stringify(o), NOW), { ok: false, why });
   bad("not json", "bad_json");

@@ -23,7 +23,6 @@ const BS = require("./backupset");
 
 const RESTORED_FILE = "restored.json";
 const HASHLOCK_LINE_RE = /^([0-9a-f]{64})(?:[ \t]+(alice|bob)(?:[ \t]+\S+)?)?[ \t]*$/;
-const LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|\[::1\]|localhost)(?::\d{1,5})?(?:\/|$)/i;
 
 function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -103,7 +102,7 @@ function writeHomeLockRecords(homeDir, homeEntries, fsm = fs) {
 
 /** Default offline verification using swap-cli status + swap-cli verify-sealed (passphrase via env, never argv). */
 function defaultVerifySwap(program) {
-  return async function verifySwap(stageDir, parsed) {
+  return async function verifySwap(stageDir, parsed, opts = {}) {
     if (!program || !program.tools || !Array.isArray(program.tools.swapCli) || !program.tools.swapCli.length) {
       return { ok: true };
     }
@@ -140,10 +139,14 @@ function defaultVerifySwap(program) {
     }
 
     // 2. swap-cli verify-sealed (opens every sealed field with passphrase derived for this run)
-    if (program.vault && typeof program.vault.passphraseFor === "function") {
+    const passFn =
+      (opts && typeof opts.passphraseFor === "function" && opts.passphraseFor) ||
+      (program.vault && typeof program.vault.passphraseFor === "function" && ((dir, id) => program.vault.passphraseFor(dir, id))) ||
+      null;
+    if (passFn) {
       let pass;
       try {
-        pass = program.vault.passphraseFor(stageDir, parsed.run_id);
+        pass = passFn(stageDir, parsed.run_id);
       } catch {
         return { ok: false, why: "This installation's recovery code cannot derive the swap passphrase." };
       }
@@ -237,15 +240,16 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       return { ok: false, status: 409, code: "already_here", error: "This swap is already on this computer." };
     }
 
-    // 3. Decrypt and run offline validation BEFORE adopting the vault secret
+    // 3. Decrypt and run offline validation BEFORE adopting the vault secret (two-phase adoption via deferAdopt)
     let opened;
     try {
       opened = await program.openBackupFile(chosen, {
+        deferAdopt: true,
         validateParsed: (parsed) => {
           const runEnt = parsed.files.find((f) => f.path === "run.json");
           let runObj;
           try {
-            runObj = JSON.parse(runEnt.bytes.toString("utf8"));
+            runObj = runsettings.parse(runEnt.bytes.toString("utf8"));
           } catch {
             const err = new Error("This file is damaged. Try another copy.");
             err.code = "damaged";
@@ -280,7 +284,8 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       return { ok: false, status, code, error: (e && e.message) || "This backup could not be opened." };
     }
 
-    const { parsed, adopted } = opened;
+    const { parsed, pendingAdopt = null } = opened;
+    let adopted = opened.adopted === true;
     const runId = parsed.run_id;
     const runsDir = program.runsDir;
     const importRoot = path.join(runsDir, ".importing");
@@ -296,6 +301,11 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       }
     };
 
+    const pendingPassOpts =
+      pendingAdopt && typeof pendingAdopt.passphraseFor === "function"
+        ? { passphraseFor: (dir, id) => pendingAdopt.passphraseFor(dir, id) }
+        : undefined;
+
     let chainSummary = null;
     try {
       // 4. Stage files with mode 0600 and compare every SHA-256
@@ -307,7 +317,7 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
         const dst = path.join(stageDir, ...ent.path.split("/"));
         let bytes = ent.bytes;
         if (ent.path === "run.json") {
-          const parsedRun = JSON.parse(bytes.toString("utf8"));
+          const parsedRun = runsettings.parse(bytes.toString("utf8"));
           const ov = applyNodeOverrides(parsedRun, nodeOverrides);
           if (!ov.ok) throw Object.assign(new Error(ov.why), { code: "invalid_node" });
           stagedRunObj = ov.runObj;
@@ -327,7 +337,12 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       }
 
       // Write vault-check.json & written-by.json into stageDir so verify-sealed / passphraseFor work
-      const check = program.vault && typeof program.vault.keyCheck === "function" ? program.vault.keyCheck() : null;
+      const check =
+        pendingAdopt && typeof pendingAdopt.keyCheck === "function"
+          ? pendingAdopt.keyCheck()
+          : program.vault && typeof program.vault.keyCheck === "function"
+            ? program.vault.keyCheck()
+            : null;
       if (check) {
         writeAtomicMode(path.join(stageDir, "vault-check.json"), Buffer.from(`${JSON.stringify({ v: 1, check })}\n`, "utf8"), fsm);
       }
@@ -345,7 +360,7 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       }
 
       // 5. Offline swap-cli verification (status + verify-sealed)
-      const vres = await verifyFn(stageDir, parsed);
+      const vres = pendingPassOpts ? await verifyFn(stageDir, parsed, pendingPassOpts) : await verifyFn(stageDir, parsed);
       if (!vres || !vres.ok) {
         cleanupStage();
         return { ok: false, status: 422, code: "verify_failed", error: (vres && vres.why) || "The swap file inside this backup could not be verified." };
@@ -354,7 +369,7 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       // 6. Optional read-only chain check (no --apply): if node is unreachable, stop and leave nothing behind
       let firstRead = null;
       if (typeof readChainTick === "function") {
-        const cr = await readChainTick(stageDir, parsed, stagedRunObj);
+        const cr = pendingPassOpts ? await readChainTick(stageDir, parsed, stagedRunObj, pendingPassOpts) : await readChainTick(stageDir, parsed, stagedRunObj);
         if (!cr || !cr.ok) {
           cleanupStage();
           if (cr && cr.what === "other") {
@@ -389,15 +404,29 @@ function createRestorer({ program, swapSet, verifySwap, readChainTick, homeDir, 
       };
       writeRestoredMarker(stageDir, restoredMarker, fsm);
 
-      // Re-check finalDir does not exist right before atomic rename
+      // Re-check finalDir does not exist right before committing vault adoption and atomic rename
       if (alreadyOnComputer(runId)) {
         cleanupStage();
         return { ok: false, status: 409, code: "already_here", error: "This swap is already on this computer." };
       }
+      if (pendingAdopt && typeof pendingAdopt.commit === "function") {
+        await pendingAdopt.commit();
+        adopted = true;
+      }
       fsm.renameSync(stageDir, finalDir);
     } catch (e) {
       cleanupStage();
-      return { ok: false, status: 422, code: (e && e.code) || "restore_failed", error: (e && e.message) || "The backup could not be restored." };
+      const code = (e && e.code) || "restore_failed";
+      const status = code === "other-install" ? 409 : 422;
+      return { ok: false, status, code, error: (e && e.message) || "The backup could not be restored." };
+    } finally {
+      if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+        try {
+          pendingAdopt.discard();
+        } catch {
+          /* ignore */
+        }
+      }
     }
 
     // 8. Post-rename home-folder records (always uses the real user home directory; never overwrites an existing lock record).

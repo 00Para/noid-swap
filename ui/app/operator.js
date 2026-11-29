@@ -1375,8 +1375,9 @@
         const fromOffer = !!(opts && opts.offer === true);
         state.pgForm = PG.newSwapForm(state.program, st.ok ? st.settings : null, {
           offer: fromOffer,
-          created: async (id) => {
-            if (fromOffer && typeof PG.markOfferFirst === "function") PG.markOfferFirst(id);
+          created: async (id, fields) => {
+            const offerEligible = !fields || (fields.role === "bob" && fields.profile !== "rehearsal");
+            if (fromOffer && offerEligible && typeof PG.markOfferFirst === "function") PG.markOfferFirst(id);
             await load(true);
             await openSwap(id);
           },

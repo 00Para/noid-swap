@@ -475,3 +475,39 @@ test("the page code: the one request is the record-close route with the swap and
   assert.match(body, /JSON\.stringify\(\{ swap: swapId, txid \}\)/);
   assert.equal(TXT.length, 66);
 });
+
+test("F-12: POST /api/record-close rejects readOnly swaps with 409 and verifies runner.assertLock() before setting busy", async () => {
+  const env = makeEnv();
+  try {
+    const sw = env.addSwap({ role: "bob" });
+    env.swapFile(sw, "bob");
+    const { srv, api } = await env.start();
+    const swap = srv.swapSet.get(sw.id);
+    const post = (body) => api("POST", "/api/record-close", body);
+
+    // 1. readOnly swap -> 409 without touching busy or running step
+    swap.readOnly = true;
+    const rRo = await post({ swap: sw.id, txid: TX });
+    assert.equal(rRo.status, 409);
+    assert.equal(swap.runner.busy, null);
+    assert.equal(env.steps.calls.filter((c) => c.name === "tick" && c.args[1] && c.args[1].args).length, 0);
+    swap.readOnly = false;
+
+    // 2. Lost run lock -> assertLock rejects with 409 BEFORE setting runner.busy
+    let busyDuringAssert = "not-called";
+    const origAssert = swap.runner.assertLock.bind(swap.runner);
+    swap.runner.assertLock = (id) => {
+      busyDuringAssert = swap.runner.busy;
+      throw Object.assign(new Error(`lock lost for ${id}`), { status: 409 });
+    };
+    const rLock = await post({ swap: sw.id, txid: TX });
+    assert.equal(rLock.status, 409);
+    assert.match(rLock.body.error, /lock lost for record-close/);
+    assert.equal(busyDuringAssert, null, "assertLock must run BEFORE runner.busy is set");
+    assert.equal(swap.runner.busy, null);
+    assert.equal(env.steps.calls.filter((c) => c.name === "tick" && c.args[1] && c.args[1].args).length, 0);
+    swap.runner.assertLock = origAssert;
+  } finally {
+    await env.cleanup();
+  }
+});

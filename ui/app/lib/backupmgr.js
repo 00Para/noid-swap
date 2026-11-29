@@ -18,6 +18,13 @@ const PRACTICE_RE = /^practice-[0-9a-f]{16}$/;
 function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refreshMinMs = REFRESH_MIN_MS, refreshTimeoutMs = REFRESH_TIMEOUT_MS } = {}) {
   const inFlight = new Set(); // swap ids currently refreshing asynchronously
   const lastAttemptMs = new Map(); // swap id -> ms of last auto-refresh attempt
+  const gen = new Map(); // swap id -> monotonic mutation generation counter (prevents stale in-flight refresh/update from clobbering newer save)
+  const getGen = (id) => gen.get(id) || 0;
+  const bumpGen = (id) => {
+    const next = getGen(id) + 1;
+    gen.set(id, next);
+    return next;
+  };
 
   function precheck(swap) {
     if (!swap || typeof swap.id !== "string" || PRACTICE_RE.test(swap.id)) {
@@ -109,6 +116,7 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
     if (res.status !== "saved" || !res.target) {
       return { status: 409, body: { ok: false, error: "Choose a folder outside No1d Swap's data folder." } };
     }
+    bumpGen(swap.id);
     BS.writeBackupState(
       swap.dir,
       {
@@ -146,6 +154,7 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
     if (!prev || !prev.target) {
       return { status: 409, body: { ok: false, error: "No backup location saved yet. Choose Save a backup first." } };
     }
+    const myGen = getGen(swap.id);
     const nextSeq = Number.isSafeInteger(prev.seq) ? prev.seq + 1 : 1;
     const built = buildPayload(swap, pc.role, nextSeq, tick);
     if (!built) {
@@ -158,17 +167,35 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
       return { status: 409, body: { ok: false, error: (e && e.message) || "The backup could not be sealed." } };
     }
     const wr = await program.writeBackupTarget(prev.target, bytes, { timeoutMs: refreshTimeoutMs });
-    if (wr !== "saved") {
-      BS.writeBackupState(swap.dir, { ...prev, last_error: "cannot_write" }, fsm);
+    if (getGen(swap.id) !== myGen) {
+      // A newer save() or update() already superseded this state; never clobber backup-state.json.
       return {
-        status: 409,
+        status: wr === "saved" ? 200 : 409,
         body: {
-          ok: false,
-          error: "Could not update your backup: the folder is not there (a USB stick taken out?).",
+          ok: wr === "saved",
+          saved: wr === "saved",
+          ...(wr !== "saved" ? { error: wr === "refused" ? "This backup location was refused. Choose a folder outside No1d Swap's data folder." : "Could not update your backup: the folder is not there (a USB stick taken out?)." } : {}),
           backup: BS.backupStatus(swap.dir, pc.role, { tick, homeDir, fs: fsm }),
         },
       };
     }
+    if (wr !== "saved") {
+      const errCode = wr === "refused" ? "refused" : "cannot_write";
+      bumpGen(swap.id);
+      BS.writeBackupState(swap.dir, { ...prev, last_error: errCode }, fsm);
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error:
+            errCode === "refused"
+              ? "This backup location was refused. Choose a folder outside No1d Swap's data folder."
+              : "Could not update your backup: the folder is not there (a USB stick taken out?).",
+          backup: BS.backupStatus(swap.dir, pc.role, { tick, homeDir, fs: fsm }),
+        },
+      };
+    }
+    bumpGen(swap.id);
     BS.writeBackupState(
       swap.dir,
       {
@@ -199,9 +226,10 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
    * Called from SwapSet.tick() WITHOUT await. Returns a Promise for tests, or null if skipped.
    */
   function maybeRefresh(swap, { tick = null, endedAndSwept = false } = {}) {
-    if (!swap || inFlight.has(swap.id) || endedAndSwept) return null;
+    if (!swap || inFlight.has(swap.id)) return null;
     const pc = precheck(swap);
     if (!pc.ok) return null;
+    if (endedAndSwept && !(pc.role === "alice" && BS.hasUnconfirmedNoidSweep(swap.dir, fsm))) return null;
     if (!program || typeof program.sealBackup !== "function" || typeof program.writeBackupTarget !== "function") return null;
     const prev = BS.readBackupState(swap.dir, fsm);
     if (!prev || prev.keep_updated !== true || !prev.target) return null;
@@ -215,6 +243,7 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
     const nowMs = now();
     if (!recordChanged && nowMs - lastMs < refreshMinMs) return null;
 
+    const myGen = getGen(swap.id);
     inFlight.add(swap.id);
     lastAttemptMs.set(swap.id, nowMs);
 
@@ -225,7 +254,9 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
         if (!built) return "skipped";
         const bytes = program.sealBackup(built.snap.runId, built.payload);
         const wr = await program.writeBackupTarget(prev.target, bytes, { timeoutMs: refreshTimeoutMs });
+        if (getGen(swap.id) !== myGen) return "stale";
         if (wr === "saved") {
+          bumpGen(swap.id);
           BS.writeBackupState(
             swap.dir,
             {
@@ -242,13 +273,18 @@ function createBackupManager({ program, now = Date.now, homeDir, fs: fsm, refres
           );
           return "saved";
         }
-        BS.writeBackupState(swap.dir, { ...prev, last_error: "cannot_write" }, fsm);
-        return "cannot_write";
+        const errCode = wr === "refused" ? "refused" : "cannot_write";
+        bumpGen(swap.id);
+        BS.writeBackupState(swap.dir, { ...prev, last_error: errCode }, fsm);
+        return errCode;
       } catch {
-        try {
-          BS.writeBackupState(swap.dir, { ...prev, last_error: "cannot_write" }, fsm);
-        } catch {
-          /* ignore */
+        if (getGen(swap.id) === myGen) {
+          try {
+            bumpGen(swap.id);
+            BS.writeBackupState(swap.dir, { ...prev, last_error: "cannot_write" }, fsm);
+          } catch {
+            /* ignore */
+          }
         }
         return "cannot_write";
       } finally {

@@ -23,7 +23,7 @@
   const MAX_USD = 1e9;
   const MAX_VOLUME = 1e15;
   const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-  const VENUE = /^[A-Za-z0-9][A-Za-z0-9 .,()&'+-]{0,59}$/;
+  const VENUE = /^[A-Za-z0-9][A-Za-z0-9 .,()&'+/-]{0,59}$/;
 
   const isObj = (o) => o !== null && typeof o === "object" && !Array.isArray(o) && Object.getPrototypeOf(o) === Object.prototype;
   const posNum = (v, max) => typeof v === "number" && Number.isFinite(v) && v >= MIN_POSITIVE && v <= max;

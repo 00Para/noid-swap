@@ -67,4 +67,29 @@ function mine(template, pubkey, bits, { maxIterations = 2 ** 32 } = {}) {
   return fail("pow", "no nonce found within the iteration limit");
 }
 
-module.exports = { countLeadingZeroBits, difficultyOf, committedTarget, checkPow, mine };
+/**
+ * Non-blocking proof-of-work mining: runs in chunks yielding to the event loop via setImmediate
+ * so timers and HTTP requests never freeze, with a wall-clock timeout cap.
+ */
+async function mineAsync(template, pubkey, bits, { maxIterations = 2 ** 32, chunkSize = 4096, timeoutMs = 60000 } = {}) {
+  if (!Number.isInteger(bits) || bits < 0 || bits > 40) fail("pow", "difficulty must be 0 to 40 bits");
+  const base = template.tags.filter((t) => t[0] !== "nonce");
+  const make = (n) => ({ ...template, tags: [...base, ["nonce", String(n), String(bits)]] });
+  if (bits === 0) return make(0);
+  const step = Number.isInteger(chunkSize) && chunkSize > 0 ? chunkSize : 4096;
+  const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+  let n = 0;
+  while (n < maxIterations) {
+    const end = Math.min(n + step, maxIterations);
+    for (; n < end; n++) {
+      const cand = make(n);
+      const id = idOf({ pubkey, created_at: cand.created_at, kind: cand.kind, tags: cand.tags, content: cand.content });
+      if (countLeadingZeroBits(id) >= bits) return cand;
+    }
+    if (Date.now() > deadline) fail("pow", "proof of work timed out");
+    if (n < maxIterations) await new Promise((r) => setImmediate(r));
+  }
+  return fail("pow", "no nonce found within the iteration limit");
+}
+
+module.exports = { countLeadingZeroBits, difficultyOf, committedTarget, checkPow, mine, mineAsync };

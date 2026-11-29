@@ -215,3 +215,20 @@ test("no On track chip without a deadline or action", async () => {
   assert.equal(clockEl(p), null);
   assert.doesNotMatch(card(p), /On track/);
 });
+
+test("F-26: done swap with leftover leg hides clock strip even when autopilot is ON, and clockOf prefers row.seconds_left over local wall clock", async () => {
+  // 1. Leftover leg with autopilot ON -> still returns null (no misleading "On track" chip)
+  const p = await bob("done", { autopilot: B_ON, tick: { lock: mkLock() } });
+  assert.match(card(p), /one step is left/);
+  assert.equal(clockEl(p), null, "F-26: leftover swap without active deadline must not render clock strip even with autopilot ON");
+  assert.doesNotMatch(card(p), /On track/);
+
+  // 2. clockOf prefers row.seconds_left (chain clock) over local t.unix - now
+  // Local server_now is NOW, cutoff is NOW + 2400 (reveal_start_by = NOW + 2280 -> 38 min by local clock, would be "track"),
+  // while Ethereum block timestamp ethTime is NOW + 1500 (so chain-derived row.seconds_left = 780s = 13 min -> "danger"!).
+  const skewed = await alice("lock_final", {
+    tick: { lock: mkLock({ timelock: NOW + 9000 }), intent: intentOf(NOW + 2400), ethTime: NOW + 1500 },
+  });
+  assert.equal(chip(skewed), "danger", "row.seconds_left <= 1800 triggers danger zone even when local t.unix - now > 1800");
+  assert.match(clock(skewed), /^Under 30 minutes · Reveal must start by · about \d\d:\d\d · 13 min left/);
+});
