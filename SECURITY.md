@@ -14,7 +14,7 @@ and its secrets, the simpler-swap flow, the page's new look), and two independen
 screens, each followed by one round of fixes.
 `REVIEW-7` lists what it wanted done before a stranger uses the swap tool; read it and `TASKS.md` for the state of each item. Nobody
 has reviewed the hashlock's preimage resistance for this use: the lock is only as strong as Parano1d's address function
-(Poseidon2b). Two limits are stated in the README: one address mines about half of Parano1d's blocks, which exposes the ETH seller
+(Poseidon2b). Two limits are stated in the README: one address mines roughly 76–82% of recent Parano1d blocks (measured ~76% in run 23 and ~82% on 2026-11-27), which exposes the ETH seller
 to a mining majority that is also the NOID seller, and after the reveal the ETH seller's program has about 75 minutes to claim the
 NOID, so that computer must be on and online then. Do not use amounts you cannot lose.
 

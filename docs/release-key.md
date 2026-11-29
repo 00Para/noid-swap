@@ -25,8 +25,8 @@ Not the installers themselves (they are large and differ by platform) but a smal
   "oldest_safe_version": "0.1.5",
   "note": "One sentence for people who run an older version.",
   "sha256": {
-    "No1d-Swap-Setup-0.2.0.exe": "<64 lower-case hex characters>",
-    "No1d-Swap-0.2.0-arm64.dmg": "<64 lower-case hex characters>"
+    "No1d-Swap-0.2.0-win-x64.exe": "<64 lower-case hex characters>",
+    "No1d-Swap-0.2.0-mac-arm64.dmg": "<64 lower-case hex characters>"
   }
 }
 ```

@@ -3,7 +3,7 @@
 Short version: a GitHub workflow (`.github/workflows/build.yml`) builds `swap-cli` for Windows, macOS and Linux on
 GitHub's own machines, runs the offline tests, prints the sha256 of each program and attaches the programs as build
 artifacts. Since step 4.8 it also packs the desktop program (an installer for Windows x64 and a disk image for macOS Apple
-Silicon, both unsigned) and starts each on a clean machine (see "The desktop program" below; that part has not run yet). The point is that you can get a program whose build you can read, instead of trusting one built on a private
+Silicon, both unsigned) and starts each on a clean machine (see "The desktop program" below). The point is that you can get a program whose build you can read, instead of trusting one built on a private
 machine.
 
 **Status: the workflow ran three times (run 1 at the public commit `111f72d`, run 2 at `fed3c64`, run 3 at `cbb1bf5`).**
@@ -133,10 +133,11 @@ GitHub's machines and the toolchain they download. A program you build yourself 
   downloaded program"); the digest GitHub lists for each artifact is that of the zip archive, not of the program.
 - After this run the Windows test step was made strict (`tests_may_fail: false`).
 
-## The desktop program (step 4.8; written, not run yet)
+## The desktop program (step 4.8; hosted runs completed, `v0.2.0` published)
 
-Written 2026-11-18 from the build specification and tested offline only (`node --test "desktop/test/*.test.js"`). **No hosted run
-has executed these two jobs.** The first run will show what the notes under "Not verified" could not.
+Written 2026-11-18 from the build specification; both desktop jobs have since run on GitHub Actions, verified the packed manifests,
+fuses, and clean-machine self-tests, and produced the published `v0.2.0` Windows and macOS installers (see the run notes under "Not
+verified" below for the issues caught and fixed along the way).
 
 Two jobs, each on Windows (`windows-latest`, x64) and macOS (`macos-latest`, Apple Silicon; `macos-14` was dropped by the hosted runners). Nothing is signed, notarized or
 published: the jobs use no secret and upload build artifacts only; the build-provenance step is the one place with write
@@ -294,12 +295,10 @@ lock it made as the artifact `desktop-lock-<platform>`. Commit that file (either
   three files), the fuse stays off, and the self-test loads the page in a hidden window of that kind and requires its script, its
   stylesheet and its preload's bridge (`secret_page: true`). Both ways were run in Electron 45.2.3 with the build's fuses and the
   page inside an archive: `file://` failed as on the installed programs, the private scheme loaded.
-- The two desktop jobs (above) have not run to the end. Only a hosted run can show: that `electron-builder` 26.18.0 accepts
-  `electron-builder.yml` (the `electronFuses` keys, `publish: null`); that the packed tree matches the manifest; that the fuses are
-  flipped as asked and the asar integrity check passes; that the contracts compile to the recorded code hashes on every system; that the
-  program starts on a clean machine; that the Windows binary (a GUI-subsystem program) shows its output to `Start-Process` redirection
-  and passes its stdin and stdout pipes under `ELECTRON_RUN_AS_NODE`; that the macOS app starts after the fuses change (a build by
-  hand on a Mac showed it does with the ad-hoc signature above); and that the uninstaller behaves as written.
+- The hosted desktop packaging and clean-machine start-up jobs have since run through packaging, manifest/fuse verification,
+  `ELECTRON_RUN_AS_NODE` parity, clean-machine self-test, uninstaller verification, and the published `v0.2.0` release. The remaining
+  unverified items above still apply (notably, the native Windows binary has not been run against a live node or chain, and
+  installers remain unsigned/unnotarized for Windows and macOS).
 
 ### Code that only works on Unix, and what the tool does on Windows
 
