@@ -1619,6 +1619,53 @@ impl HashlockRegistry {
         self.append_unlocked(hashlock)
     }
 
+    /// M-10: atomically check and record `hashlock` across all `registries` while holding
+    /// canonical-path-ordered `SwapLock`s on every distinct registry path, preventing TOCTOU
+    /// races across concurrent runs. Returns `Err((index, err))` identifying the failing registry.
+    pub fn register_all(registries: &[&HashlockRegistry], hashlock: &[u8; 32]) -> Result<(), (usize, SwapFileError)> {
+        if registries.is_empty() {
+            return Ok(());
+        }
+        for (i, reg) in registries.iter().enumerate() {
+            reg.ensure_dir().map_err(|e| (i, e))?;
+        }
+        let canonical_key = |p: &Path| -> PathBuf {
+            let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            match p.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+            }
+        };
+        let mut keyed: Vec<(PathBuf, usize)> = registries
+            .iter()
+            .enumerate()
+            .map(|(i, reg)| (canonical_key(&reg.path), i))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut locks: Vec<SwapLock> = Vec::with_capacity(keyed.len());
+        let mut last_key: Option<PathBuf> = None;
+        for (key, idx) in &keyed {
+            if last_key.as_ref() == Some(key) {
+                continue;
+            }
+            let lock = SwapLock::acquire(&registries[*idx].path, std::time::Duration::from_secs(5))
+                .map_err(|e| (*idx, e))?;
+            locks.push(lock);
+            last_key = Some(key.clone());
+        }
+        for (i, reg) in registries.iter().enumerate() {
+            if reg.contains(hashlock).map_err(|e| (i, e))? {
+                return Err((i, SwapFileError::HashlockReused));
+            }
+        }
+        for (i, reg) in registries.iter().enumerate() {
+            reg.append_unlocked(hashlock).map_err(|e| (i, e))?;
+        }
+        drop(locks);
+        Ok(())
+    }
+
     fn ensure_dir(&self) -> Result<(), SwapFileError> {
         if self.create_dir {
             if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
@@ -2315,5 +2362,58 @@ mod tests {
         assert!(!HashlockRegistry::for_machine(path.clone(), "alice").contains(&h).unwrap());
         assert_eq!(bob.register(&h).unwrap_err(), SwapFileError::HashlockReused);
         assert!(HashlockRegistry::new(path).contains(&h).unwrap());
+    }
+
+    /// M-10: `HashlockRegistry::register_all` holds canonical-path-ordered `SwapLock`s across all registries
+    /// so concurrent callers racing on the same hashlock (even with opposite registry orderings) never both
+    /// succeed and never deadlock, and identical canonical paths never self-deadlock.
+    #[test]
+    fn register_all_prevents_toctou_race_and_canonical_order_prevents_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("machine").join("hashlocks.txt");
+        let p2 = dir.path().join("run").join("hashlocks.txt");
+        std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        let h = fresh().hashlock();
+
+        // Same canonical path twice does not self-deadlock.
+        let dup_a = HashlockRegistry::for_machine(p1.clone(), "alice");
+        let dup_b = HashlockRegistry::new(p1.clone());
+        let h_dup = fresh().hashlock();
+        HashlockRegistry::register_all(&[&dup_a, &dup_b], &h_dup).unwrap();
+        assert!(dup_a.contains(&h_dup).unwrap());
+
+        // 8 threads racing on the same hashlock across two registries in alternating order.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let b = barrier.clone();
+            let p1 = p1.clone();
+            let p2 = p2.clone();
+            handles.push(std::thread::spawn(move || {
+                let r1 = HashlockRegistry::for_machine(p1, "alice");
+                let r2 = HashlockRegistry::new(p2);
+                b.wait();
+                if i % 2 == 0 {
+                    HashlockRegistry::register_all(&[&r1, &r2], &h)
+                } else {
+                    HashlockRegistry::register_all(&[&r2, &r1], &h)
+                }
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut reused_count = 0usize;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(()) => ok_count += 1,
+                Err((_, SwapFileError::HashlockReused)) => reused_count += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1, "exactly one concurrent caller must win");
+        assert_eq!(reused_count, 7, "all other callers must see HashlockReused");
+        let hex_h = hex::encode(h);
+        let c1 = std::fs::read_to_string(&p1).unwrap().lines().filter(|l| l.starts_with(&hex_h)).count();
+        let c2 = std::fs::read_to_string(&p2).unwrap().lines().filter(|l| l.starts_with(&hex_h)).count();
+        assert_eq!((c1, c2), (1, 1), "each registry must contain exactly one entry for the hashlock");
     }
 }

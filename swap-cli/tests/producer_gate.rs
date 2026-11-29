@@ -217,9 +217,15 @@ fn the_top_two_rule_is_a_warning_in_every_profile_never_a_refusal() {
 fn an_unreadable_share_warns_in_every_profile_and_a_second_node_problem_still_holds_production() {
     type Mutator = fn(&mut NoidObservation);
     let cases: Vec<(&str, Mutator, &str, &str)> = vec![
-        ("no summary", |n| n.producers = None, "producer concentration cannot be checked", "no producer summary was read in this poll"),
+        ("no summary (single-node loopback waived)", |n| {
+            n.second = None;
+            n.single_node_ok = true;
+            n.single_node_loopback = true;
+            n.acknowledge_producer_share = Some(500);
+            n.producers = None;
+        }, "producer concentration cannot be checked", "no producer summary was read in this poll"),
         (
-            "headers incomplete",
+            "headers incomplete (second node already cross-checked)",
             |n| {
                 let at = n.observed_at.unwrap();
                 let mut p = ProducerSummary::synthetic(n.tip, 2_880, 720, at, 300, 450);
@@ -227,6 +233,7 @@ fn an_unreadable_share_warns_in_every_profile_and_a_second_node_problem_still_ho
                 p.long = None;
                 p.short = None;
                 p.have = 1_420;
+                p.second = SecondCheck::Agrees { height: n.tip.saturating_sub(3), sampled: 64 };
                 n.producers = Some(p);
             },
             "producer concentration cannot be checked",
@@ -313,7 +320,13 @@ fn an_unreadable_share_warns_in_every_profile_and_a_second_node_problem_still_ho
     for (name, mutate, headline, detail) in cases {
         let soft = matches!(
             name,
-            "no summary" | "headers incomplete" | "a header failed" | "other windows" | "tip three blocks ahead of the headers" | "read 121 s ago" | "read time unknown"
+            "no summary (single-node loopback waived)"
+                | "headers incomplete (second node already cross-checked)"
+                | "a header failed"
+                | "other windows"
+                | "tip three blocks ahead of the headers"
+                | "read 121 s ago"
+                | "read time unknown"
         );
         if soft {
             for profile in [ProfileName::Production, ProfileName::Sepolia, ProfileName::Rehearsal] {
@@ -409,6 +422,7 @@ fn tweak_none(n: &mut NoidObservation) {
     p.long = None;
     p.short = None;
     p.have = 1_420;
+    p.second = SecondCheck::Agrees { height: n.tip.saturating_sub(3), sampled: 64 };
     n.producers = Some(p);
 }
 
@@ -457,20 +471,21 @@ fn the_override_waives_the_production_refusals_prints_every_tick_and_writes_one_
 
 #[test]
 fn the_override_has_nothing_to_waive_for_the_share_and_writes_no_entry_for_it() {
-    // A high share and an unreadable share both offer the lock without the flag, and with the flag print no OVERRIDDEN text and write no history entry.
-    for absent in [false, true] {
+    // A high share and an unreadable share (where the second node still cross-checked) both offer the lock without the flag,
+    // and with the flag print no OVERRIDDEN text and write no history entry.
+    for unreadable in [false, true] {
         let mut s = scenario(ProfileName::Production);
         s.world.borrow_mut().accept_producer_concentration = true;
         let r = s.tick_bob_with(|n, _| {
-            if absent {
-                n.producers = None;
+            if unreadable {
+                tweak_none(n);
             } else {
                 shape(n, 2_000, 700, 2_100, 710);
             }
         });
         assert_eq!(r.action.kind(), "lock_eth", "{:?}", r.notes);
-        assert!(note_starting(&r, "WARNING: producer concentration gate OVERRIDDEN").is_empty(), "absent {absent}: {:?}", r.notes);
-        assert!(s.bob.file.history.iter().all(|h| !h.event.starts_with(OVERRIDE_HISTORY)), "absent {absent}: {:?}", s.bob.file.history);
+        assert!(note_starting(&r, "WARNING: producer concentration gate OVERRIDDEN").is_empty(), "unreadable {unreadable}: {:?}", r.notes);
+        assert!(s.bob.file.history.iter().all(|h| !h.event.starts_with(OVERRIDE_HISTORY)), "unreadable {unreadable}: {:?}", s.bob.file.history);
     }
 }
 
@@ -595,9 +610,10 @@ fn guard_every_decision_of_a_whole_swap_is_the_same_with_the_screen_healthy_abse
         let base = trace(ProfileName::Production, variant, SimProducers::Healthy, false);
         assert_eq!(base, trace(ProfileName::Production, variant, SimProducers::Absent, true), "{variant:?}: override, no data");
         assert_eq!(base, trace(ProfileName::Production, variant, SimProducers::Healthy, true), "{variant:?}: flag, healthy");
-        // Since 0.2.0 an unreadable share does not hold Bob back under production either: the trace without data is the healthy one.
+        // L-04: under production with a configured second node, absent producer data means the second-node cross-check
+        // never ran, so the gate MUST hold Bob back (no lock_eth) until cross-checked or overridden.
         let blocked = trace(ProfileName::Production, variant, SimProducers::Absent, false);
-        assert_eq!(base, blocked, "{variant:?}: no data, the share is unknown and only warns");
+        assert!(!blocked.iter().any(|(_, a, _)| a == "lock_eth"), "{variant:?}: absent producer check must block production lock: {blocked:?}");
     }
 }
 
@@ -2339,7 +2355,7 @@ fn the_override_entry_is_written_again_only_when_the_last_detection_is_newer_tha
         ("detection only: written (the first one)", vec![detection(5)], true, true),
     ];
     for (name, history, remembers, expect_new) in cases {
-        let mut s = scenario(ProfileName::Production);
+        let s = scenario(ProfileName::Production);
         s.world.borrow_mut().accept_producer_concentration = true;
         let (noid, eth, now) = {
             let w = s.world.borrow();
@@ -2906,21 +2922,23 @@ fn no_alert_once_the_lock_is_seen_the_intent_is_cancelled_or_nothing_was_read() 
     assert!(out_notes(&out, "ALERT:").is_empty(), "{:?}", out.decision.notes);
     assert_eq!(bob.phase.name(), "locked");
     // A cancelled intent: nothing is pending, so nothing to alert about.
-    let (s, mut bob, n, e, now) = with_recorded_lock(ProfileName::Production);
-    cancel_intent(&mut bob, &n, &e, now + MIN_CANCEL_AGE_S).unwrap();
+    let (s, mut bob, _n, _e, _now) = with_recorded_lock(ProfileName::Production);
+    s.world.borrow_mut().eth_time += MIN_CANCEL_AGE_S;
+    let (n, e, now) = obs_of(&s);
+    cancel_intent(&mut bob, &n, &e, now).unwrap();
     assert!(bob.pending_intent.is_none());
     let mut n3 = n.clone();
     n3.producer_marker = detection();
     let (_, e3, now3) = obs_of(&s);
     let out = tick_apply(&mut bob, &n3, &e3, now3, true).unwrap();
     assert!(out_notes(&out, "ALERT:").is_empty(), "{:?}", out.decision.notes);
-    // A tick that read neither a summary nor a marker: since 0.2.0 the share is unknown and only warns, so the pending lock is not alerted and nothing is
-    // latched under any profile.
+    // L-04: under production with a second node configured, `n.producers = None` means the second-node cross-check
+    // did not run, so it DOES alert and latch; under Sepolia (non-enforced) it stays a warning with no alert.
     let (_s, mut bob, mut n, e, now) = with_recorded_lock(ProfileName::Production);
     n.producers = None;
     let out = tick_apply(&mut bob, &n, &e, now, true).unwrap();
-    assert!(out_notes(&out, "ALERT:").is_empty(), "{:?}", out.decision.notes);
-    assert!(latches(&bob).is_empty());
+    assert!(!out_notes(&out, "ALERT:").is_empty(), "{:?}", out.decision.notes);
+    assert!(!latches(&bob).is_empty());
     let (_s, mut bob, mut n, e, now) = with_recorded_lock(ProfileName::Sepolia);
     n.producers = None;
     let out = tick_apply(&mut bob, &n, &e, now, true).unwrap();
@@ -2991,7 +3009,7 @@ fn a_share_finding_of_any_kind_raises_no_alert_and_writes_no_latch_for_a_pending
         ("share over the limit", |n| shape(n, 1_009, 252, 1_500, 380)),
         ("share above 65 %", |n| shape(n, 2_000, 700, 2_100, 710)),
         (
-            "headers incomplete",
+            "headers incomplete (second node agreed)",
             |n| {
                 let at = n.observed_at.unwrap();
                 let mut p = ProducerSummary::synthetic(n.tip, 2_880, 720, at, 300, 450);
@@ -2999,6 +3017,7 @@ fn a_share_finding_of_any_kind_raises_no_alert_and_writes_no_latch_for_a_pending
                 p.long = None;
                 p.short = None;
                 p.have = 1_420;
+                p.second = SecondCheck::Agrees { height: n.tip.saturating_sub(3), sampled: 64 };
                 n.producers = Some(p);
             },
         ),
@@ -3409,10 +3428,40 @@ fn the_structured_report_says_what_the_ack_can_and_cannot_waive() {
     let (n, now) = now_noid(&|n| n.producer_marker = MarkerState::Remembered { at: 4 });
     let r = report(g, &n, now);
     assert_eq!((r.state, r.second_node, r.waivable_by_acknowledgement), ("remembered", "remembered", false));
+    // L-04 & M-11: with a second node configured (`now_noid`) and `n.producers = None`, the second-node cross-check
+    // did not run, so `report()` fails closed to `cannot_check` (not waivable by acknowledgement).
     let (n, now) = now_noid(&|n| n.producers = None);
     let r = report(g, &n, now);
-    assert_eq!((r.state, r.waivable_by_acknowledgement, r.share_permille_long, r.share_known), ("share_unknown", true, None, false));
+    assert_eq!((r.state, r.waivable_by_acknowledgement, r.share_permille_long, r.share_known), ("cannot_check", false, None, false));
     assert!(r.warning.as_deref().is_some_and(|w| w.contains("unknown")), "{r:?}");
+    // M-11: with >35% concentration and a missing or unreadable second node on production, `report()` must classify
+    // the second-node failure (`one_node` / `cannot_check`), not `concentrated`.
+    let (n, now) = now_noid(&|n| {
+        shape(n, 2_400, 600, 2_600, 650);
+        n.second = None;
+        tweak(n, |p| p.second = SecondCheck::NotConfigured);
+    });
+    let r = report(g, &n, now);
+    assert_eq!((r.state, r.second_node, r.waivable_by_acknowledgement), ("one_node", "missing", false), "{r:?}");
+    let (n, now) = now_noid(&|n| {
+        shape(n, 2_400, 600, 2_600, 650);
+        n.second = None;
+        n.second_error = Some("timeout".into());
+        tweak(n, |p| p.second = SecondCheck::NotConfigured);
+    });
+    let r = report(g, &n, now);
+    assert_eq!((r.state, r.second_node, r.waivable_by_acknowledgement), ("cannot_check", "unreadable", false), "{r:?}");
+    // M-11: single loopback node + unknown share + acknowledgement records `ack_history_entry` and `waived_by_acknowledgement`.
+    let (n, now) = now_noid(&|n| {
+        n.second = None;
+        n.producers = None;
+        n.single_node_loopback = true;
+        n.acknowledge_producer_share = Some(500);
+    });
+    let r = report(g, &n, now);
+    assert_eq!((r.state, r.waivable_by_acknowledgement, r.waived_by_acknowledgement), ("one_node", true, true), "{r:?}");
+    let hist = swap_cli::producer_gate::ack_history_entry(g, &n, now);
+    assert!(hist.as_deref().is_some_and(|h| h.contains("share unknown") && h.contains("ceiling 500")), "{hist:?}");
     let (n, now) = now_noid(&|n| tweak(n, |p| p.read_at = Some(p.read_at.unwrap() - 1_000)));
     let r = report(g, &n, now);
     assert_eq!((r.state, r.share_known, r.waivable_by_acknowledgement), ("share_unknown", false, true));
@@ -3529,4 +3578,74 @@ fn production_a_stale_share_read_with_a_second_node_that_differs_is_refused_for_
     assert_ne!(r.action.kind(), "lock_eth", "{r:?}");
     assert!(wait_reason(&r).contains(DIFFERS_HEADLINE), "{}", wait_reason(&r));
     assert_eq!(s.bob.executor.count("lock_eth"), 0);
+}
+
+/// L-04: an incomplete header read (e.g. primary RPC errors on historical heights `h < anchor`) must still run the
+/// anchor cross-check against node 2 (catching hash or producer disagreements immediately) and must NEVER fall
+/// through to a soft `Finding::Unknown` under `production` while the second node cross-check has not completed.
+#[test]
+fn l04_incomplete_headers_still_cross_check_anchor_and_never_bypass_production_gate() {
+    use swap_cli::watch::ScriptedRpc;
+    let tip = 10_000u64;
+    let anchor = tip - 3; // SECOND_ANCHOR_BACK == 3
+    let hdr = |h: u64, hash_prefix: &str, miner: &str| {
+        json!({
+            "height": h,
+            "hash": format!("{hash_prefix}{h:056x}"),
+            "prev_hash": format!("{hash_prefix}{:056x}", h.saturating_sub(1)),
+            "timestamp": 1_700_000_000u64 + h,
+            "miner": miner,
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: lying primary fails historical heights (h < anchor) so summary.complete == false, while answering anchor
+    // with a DIFFERENT producer than node 2 under the same hash -> ProducerDiffers is STILL caught!
+    let first = ScriptedRpc(|m, p| {
+        assert_eq!(m, "paranoid_getBlockHeader");
+        let h = p[0].as_u64().unwrap();
+        if h == anchor {
+            Ok(hdr(h, "aaaaaaaa", "miner-primary"))
+        } else {
+            Err(RpcError::Remote { code: -32000, message: "historical header unavailable".into() })
+        }
+    });
+    let second = ScriptedRpc(|m, p| {
+        assert_eq!(m, "paranoid_getBlockHeader");
+        let h = p[0].as_u64().unwrap();
+        Ok(hdr(h, "aaaaaaaa", "miner-honest"))
+    });
+    let cfg = ReaderConfig::new(2_880, 720);
+    let sum = read_producers(&first, Some((&second, Some(tip))), &dir.path().join("c1.producers"), tip, &cfg);
+    assert!(!sum.complete);
+    assert_eq!(sum.second, SecondCheck::ProducerDiffers { height: anchor }, "{sum:?}");
+
+    // Case 2: anchor hashes differ while historical heights fail -> Differs is caught!
+    let second_fork = ScriptedRpc(|m, p| {
+        assert_eq!(m, "paranoid_getBlockHeader");
+        let h = p[0].as_u64().unwrap();
+        Ok(hdr(h, "bbbbbbbb", "miner-honest"))
+    });
+    let sum_fork = read_producers(&first, Some((&second_fork, Some(tip))), &dir.path().join("c2.producers"), tip, &cfg);
+    assert!(!sum_fork.complete);
+    assert!(matches!(sum_fork.second, SecondCheck::Differs { height, .. } if height == anchor), "{sum_fork:?}");
+
+    // Case 3: anchor matches on both nodes while historical headers are incomplete -> SecondCheck::Unreadable,
+    // and under production `producer_gate` fails closed (ALARM / wait, not lock_eth!).
+    let second_same = ScriptedRpc(|m, p| {
+        assert_eq!(m, "paranoid_getBlockHeader");
+        let h = p[0].as_u64().unwrap();
+        Ok(hdr(h, "aaaaaaaa", "miner-primary"))
+    });
+    let sum_inc = read_producers(&first, Some((&second_same, Some(tip))), &dir.path().join("c3.producers"), tip, &cfg);
+    assert!(!sum_inc.complete);
+    assert!(matches!(sum_inc.second, SecondCheck::Unreadable { .. }), "{sum_inc:?}");
+    let mut s = scenario(ProfileName::Production);
+    let r = s.tick_bob_with(|n, _| {
+        let mut p = sum_inc.clone();
+        p.read_at = n.observed_at;
+        n.producers = Some(p);
+    });
+    assert_ne!(r.action.kind(), "lock_eth", "incomplete cross-check must fail closed on production: {r:?}");
+    assert!(wait_reason(&r).contains("ALARM: producer concentration cannot be checked"), "{}", wait_reason(&r));
 }

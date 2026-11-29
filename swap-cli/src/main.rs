@@ -156,7 +156,7 @@ const USAGE: &str = "usage:
   or is missing (under production --single-node-ok does not relax the second-node part of this check) or after a remembered disagreement; under sepolia and rehearsal that check only warns.
   The two largest addresses together above 50 % always only warn. --accept-producer-concentration (tick) waives those production refusals: it
   prints a warning on every tick and writes one history entry; it is never implied by a profile. --acknowledge-producer-share PERMILLE (1 to 650; tick and the other commands that read the nodes) is kept for compatibility: production only,
-  it waives 'no second Parano1d node' when the one --noid-rpc is a loopback node (127.0.0.1, localhost, [::1]) and nothing about the share (the share part is a no-op since 0.2.0); it never waives a second node
+  it waives 'no second Parano1d node' when the one --noid-rpc is a literal loopback node (127.0.0.1 or [::1], not localhost) and nothing about the share (the share part is a no-op since 0.2.0); it never waives a second node
   that disagrees, a remembered disagreement or the alert latch; the tick prints an ACKNOWLEDGED line and the history records producer_share_acknowledged. The tick JSON carries the structured `producer_screen` object (state, share_known, warning). A detection that cannot come from two honest nodes (another producer for a
   block with equal hashes, confirmed by a second ask; or another block below an anchor they agree on) is kept in FILE.producer-differs and, with `tick --apply`, in the history
   of FILE, and refuses the lock for the rest of that swap file under production: once a `tick --apply` has run, removing the marker does not clear it (the swap file's history keeps it); the ways on are the flag above or a new swap file.
@@ -586,10 +586,14 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
     // REVIEW-2 F5: a second Parano1d node, polled in the same tick. It answers a different question (do you agree?), so it
     // tracks no txid; if it fails, the first node's reading stands and the reason is attached for the engine to weigh.
     let mut noid = noid;
+    let skip_second_mempool = noid.pending_calls.is_empty()
+        && !noid.mempool_scan_truncated
+        && !file.pending_intent.as_ref().is_some_and(|i| i.action == "refund_noid");
     if let Some((rpc2, _)) = &noid_second {
         match NoidWatcher::new(rpc2, file.public.opening_hex.clone())
             .with_agreed_amount(agreed_amount)
             .with_tracked_slot(tracked_slot, allow_truncated)
+            .with_skip_mempool_scan(skip_second_mempool)
             .observe(None)
         {
             Ok(o) => noid.second = Some(Box::new(o)),
@@ -601,18 +605,20 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
     noid.second_label = flags.get("noid-rpc").and_then(|v| v.get(1)).map(|u| redact(u));
     // T21: the operator accepts the producer-concentration risk (never implied by a profile).
     noid.accept_producer_concentration = flags.contains_key("accept-producer-concentration");
-    // D2: the narrow acknowledgement (production only; refused at parse time above 650 or below 1). A loopback node is a single `--noid-rpc` whose host is local.
+    // D2 / F-19: the narrow acknowledgement (production only; refused at parse time above 650 or below 1).
+    // A loopback node is a single `--noid-rpc` whose host is a literal loopback IP (`127.0.0.1` or `[::1]`, never `localhost`).
     if let Some(v) = flags.get("acknowledge-producer-share") {
         noid.acknowledge_producer_share = Some(swap_cli::producer_gate::parse_ack_value(v.last().map(String::as_str).unwrap_or(""))?);
     }
     noid.single_node_loopback = match flags.get("noid-rpc") {
-        Some(urls) if urls.len() == 1 => swap_cli::watch::http::is_loopback_http(&urls[0]),
+        Some(urls) if urls.len() == 1 => swap_cli::watch::http::is_literal_loopback_http(&urls[0]),
         _ => false,
     };
     // T21: who produced the recent blocks, from Bob's own node's headers. Bob only, before his lock, and only against a live node.
     if let (Some(path), true) = (producer_cache, swap_cli::engine::producer_scan_wanted(file)) {
         let mut detected: Option<(u64, swap_cli::producer_marker::MarkerKind)> = None;
         if let Some(urls) = flags.get("noid-rpc") {
+            let producer_started = std::time::Instant::now();
             let summary = read_producers_for(path, file, &net, urls, &noid);
             // T21-13: evidence that cannot come from two honest nodes (equal hashes with different producers, the second node having named
             // another producer again when asked once more; or a different hash at a sampled height below an anchor block the second node named
@@ -643,6 +649,40 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
                         )
                     });
                 }
+            }
+            // L-05: if header sync took significant wall-clock time (e.g. cold producer cache up to 40 s),
+            // refresh Parano1d observations so `noid.observed_at` does not age out against `MAX_OBSERVATION_AGE_S`.
+            if producer_started.elapsed() >= Duration::from_secs(10) {
+                let fresh = NoidWatcher::new(&noid_rpc, file.public.opening_hex.clone())
+                    .with_agreed_amount(agreed_amount)
+                    .with_tracked_slot(tracked_slot, allow_truncated)
+                    .observe(tracked.as_deref())
+                    .map_err(|e| format!("parano1d watcher: {e}"))?;
+                let second_label = noid.second_label.take();
+                let single_ok = noid.single_node_ok;
+                let accept = noid.accept_producer_concentration;
+                let ack = noid.acknowledge_producer_share;
+                let loopback = noid.single_node_loopback;
+                noid = fresh;
+                let skip_second = noid.pending_calls.is_empty()
+                    && !noid.mempool_scan_truncated
+                    && !file.pending_intent.as_ref().is_some_and(|i| i.action == "refund_noid");
+                if let Some((rpc2, _)) = &noid_second {
+                    match NoidWatcher::new(rpc2, file.public.opening_hex.clone())
+                        .with_agreed_amount(agreed_amount)
+                        .with_tracked_slot(tracked_slot, allow_truncated)
+                        .with_skip_mempool_scan(skip_second)
+                        .observe(None)
+                    {
+                        Ok(o) => noid.second = Some(Box::new(o)),
+                        Err(e) => noid.second_error = Some(format!("parano1d watcher (second node): {e}")),
+                    }
+                }
+                noid.second_label = second_label;
+                noid.single_node_ok = single_ok;
+                noid.accept_producer_concentration = accept;
+                noid.acknowledge_producer_share = ack;
+                noid.single_node_loopback = loopback;
             }
             noid.producers = Some(summary);
         }
@@ -839,7 +879,7 @@ fn tick(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
         store_eth_from_block(&mut work, obs.eth_from_block_flag, now);
     }
     // T21-11: a reveal sidecar of this lock beside the file counts like a claim seen in the pool; read first, so this decision uses it.
-    let sidecar_notes = swap_cli::reveal_sidecar::note_sidecar(&mut work, &path, now);
+    let mut sidecar_notes = swap_cli::reveal_sidecar::note_sidecar(&mut work, &path, now);
     // T21-13: a detection (a producer-differs marker beside Bob's file, readable or not, or one made on this tick) is recorded once in the
     // history (saved with `--apply`, in memory otherwise); once recorded it keeps the screen closed without the marker file.
     swap_cli::producer_marker::note_marker(&mut work, &noid.producer_marker, now);
@@ -852,6 +892,14 @@ fn tick(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
     }
     // Observe-only: the same events and facts as `--apply`, saved; no intent, no recorded abort (`tick_observe`).
     let outcome = if observe_only { tick_observe(&mut work, noid, eth, now)? } else { tick_apply(&mut work, noid, eth, now, apply).map_err(|e| e.to_string())? };
+    // L-LOW-6: if this tick just advanced Alice into a phase that knows the lock id (e.g. FundingFinal -> LockSeen/LockFinal),
+    // re-check the reveal sidecar post-apply so `REVEAL_SIDECAR_SEEN` is recorded on this very tick.
+    if swap_cli::engine::alice_lock_id(&file).is_none() && swap_cli::engine::alice_lock_id(&work).is_some() {
+        let post_notes = swap_cli::reveal_sidecar::note_sidecar(&mut work, &path, now);
+        if !post_notes.is_empty() {
+            sidecar_notes = post_notes;
+        }
+    }
     if apply {
         work.save(&path).map_err(|e| e.to_string())?;
     }
@@ -1154,22 +1202,28 @@ fn register_hashlock(flags: &HashMap<String, Vec<String>>, out: &Path, hashlock:
         );
     }
     let shown = swap_cli::swapfile::machine_registry_display();
-    let mut to_write = Vec::new();
-    for (reg, is_machine) in machine.iter().map(|m| (m, true)).chain(std::iter::once((&folder, false))) {
-        let name = if is_machine { shown.to_string() } else { reg.path().display().to_string() };
-        match reg.contains(hashlock) {
-            Ok(false) => to_write.push(reg),
-            Ok(true) => {
-                return Err(format!(
-                    "hashlock already used by another swap (T9): it is in {name}; if an earlier run died before saving its swap file, pass --registry FILE or remove that line yourself"
-                ))
-            }
-            Err(e) => return Err(format!("the hashlock registry {name} cannot be read ({e}); fix it or pass --registry FILE")),
-        }
+    let mut regs: Vec<&HashlockRegistry> = Vec::new();
+    if let Some(m) = &machine {
+        regs.push(m);
     }
-    for reg in to_write {
+    regs.push(&folder);
+    // M-10: hold canonical-path-ordered SwapLocks across both registries while checking `contains()` and appending.
+    if let Err((idx, err)) = HashlockRegistry::register_all(&regs, hashlock) {
+        let reg = regs[idx];
         let name = if reg.is_machine() { shown.to_string() } else { reg.path().display().to_string() };
-        reg.append(hashlock).map_err(|e| format!("the hashlock registry {name} cannot be written ({e}); fix it or pass --registry FILE"))?;
+        return Err(match err {
+            swap_cli::swapfile::SwapFileError::HashlockReused => format!(
+                "hashlock already used by another swap (T9): it is in {name}; if an earlier run died before saving its swap file, pass --registry FILE or remove that line yourself"
+            ),
+            e => {
+                let mut detail = e.to_string();
+                if reg.is_machine() {
+                    let raw = reg.path().to_string_lossy();
+                    detail = detail.replace(raw.as_ref(), shown);
+                }
+                format!("the hashlock registry {name} cannot be accessed ({detail}); fix it or pass --registry FILE")
+            }
+        });
     }
     if machine.is_some() {
         eprintln!("hashlock registry: recorded in {shown} (per machine) and {} (this run folder)", folder.path().display());
@@ -1709,15 +1763,28 @@ fn self_test(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
     if file.role != Role::Bob || file.public.params.eth.lock_kind != LockKind::Poseidon {
         return Err("self-test is for Bob's file of a poseidon swap (--eth-lock-kind poseidon): only there does Bob depend on client R alone".into());
     }
-    // The height whose owner-authorization version the proof is made for: the live tip + 1 when a node is given, else just before D
-    // (where Bob's claim will be built).
+    // F-05: reject conflicting `--call-height` and `--noid-rpc`; when `--noid-rpc` is given, auto-select `curl`
+    // for `https://` unless `--transport` was explicitly specified, and query lightweight `paranoid_blockCount`
+    // instead of a full `NoidWatcher::observe(None)` (which is vulnerable to root/mempool floods).
+    if flags.contains_key("call-height") && flags.contains_key("noid-rpc") {
+        return Err("self-test: give at most one of --call-height or --noid-rpc, not both".into());
+    }
     let (call_height, from) = if let Some(h) = flags.get("call-height").and_then(|v| v.first()) {
         (h.replace('_', "").parse::<u64>().map_err(|e| format!("--call-height: {e}"))?, "--call-height".to_string())
     } else if flags.contains_key("noid-rpc") {
-        let net = net(flags)?;
+        let mut net = net(flags)?;
+        if !flags.contains_key("transport")
+            && flags
+                .get("noid-rpc")
+                .is_some_and(|urls| urls.iter().any(|u| u.trim().to_ascii_lowercase().starts_with("https://")))
+        {
+            net.curl = true;
+        }
         let ((rpc, label), _second, _notes) = chain_source(flags, "noid", &net)?;
-        let obs = NoidWatcher::new(&rpc, file.public.opening_hex.clone()).observe(None).map_err(|e| format!("parano1d watcher: {e}"))?;
-        (obs.tip + 1, format!("the tip of {label} + 1"))
+        let tip_val = rpc.call("paranoid_blockCount", serde_json::json!([])).map_err(|e| format!("parano1d watcher: {e}"))?;
+        let tip: u64 = serde_json::from_value(tip_val).map_err(|e| format!("parano1d watcher: decode: paranoid_blockCount: {e}"))?;
+        let next = tip.checked_add(1).ok_or_else(|| "parano1d watcher: decode: paranoid_blockCount: height overflows u64".to_string())?;
+        (next, format!("the tip of {label} + 1"))
     } else {
         (file.public.params.deadline_height.saturating_sub(1), "D - 1 (no node given)".to_string())
     };

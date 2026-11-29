@@ -273,7 +273,7 @@ impl<R: JsonRpc> EthWatcher<R> {
         // uint256 timelock in the future, so one such lock to Alice's receiver could otherwise stop every poll). It can never be the agreed
         // lock; each skip is reported in `ignored_logs`.
         let (discovered, mut ignored_logs, ignored_total): (Vec<[u8; 32]>, Vec<String>, usize) = match &self.discover {
-            Some(rule) => self.discover_lock_ids(rule)?,
+            Some(rule) => self.discover_lock_ids(rule, latest_block)?,
             None => (Vec::new(), Vec::new(), 0),
         };
         if ignored_total > ignored_logs.len() {
@@ -300,7 +300,7 @@ impl<R: JsonRpc> EthWatcher<R> {
                 lock_count += 1;
                 continue;
             }
-            let (l, c, r) = self.read_logs(id)?;
+            let (l, c, r) = self.read_logs(id, latest_block)?;
             match l {
                 Some(mut l) => {
                     // REVIEW-3 F7: a claimed/refunded record without its log is accepted (the secret comes from the record).
@@ -423,24 +423,65 @@ impl<R: JsonRpc> EthWatcher<R> {
         }
     }
 
+    /// L-LOW-5 / REVIEW-7 R7-1: run `eth_getLogs` over `[self.from_block, "latest"]` with a bounded
+    /// `self.log_range_max`-block (default 10,000) chunking fallback when the node refuses the full range
+    /// with a JSON-RPC error (e.g. a provider block-range limit). A transport error is never retried this way.
+    fn get_logs_chunked(&self, topics: Value, latest_block: u64) -> Result<Vec<Value>, RpcError> {
+        const M: &str = "eth_getLogs";
+        let query = |from: &str, to: &str| -> Result<Vec<Value>, RpcError> {
+            let filter = json!([{
+                "address": hex0x(&self.contract),
+                "fromBlock": from,
+                "toBlock": to,
+                "topics": topics,
+            }]);
+            let logs = self.rpc.call(M, filter)?;
+            logs.as_array().cloned().ok_or_else(|| dec(M, "result is not an array"))
+        };
+        match query(&format!("0x{:x}", self.from_block), "latest") {
+            Ok(l) => Ok(l),
+            Err(RpcError::Remote { .. }) => {
+                if self.from_block > latest_block {
+                    return Err(RpcError::Decode(format!(
+                        "eth_getLogs: from_block {} is ahead of latest_block {latest_block}",
+                        self.from_block
+                    )));
+                }
+                const MAX_CHUNKS: usize = 512;
+                let step = self.log_range_max.max(1);
+                let mut all = Vec::new();
+                let mut start = self.from_block;
+                let mut chunks: usize = 0;
+                while start <= latest_block {
+                    chunks += 1;
+                    if chunks > MAX_CHUNKS {
+                        return Err(RpcError::Decode(format!("eth_getLogs: scan exceeded {MAX_CHUNKS} chunks")));
+                    }
+                    let end = start.saturating_add(step - 1).min(latest_block);
+                    all.extend(query(&format!("0x{start:x}"), &format!("0x{end:x}"))?);
+                    if end == u64::MAX {
+                        break;
+                    }
+                    start = end + 1;
+                }
+                Ok(all)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Alice's lookup: EVERY `Locked(_, sender, receiver, ...)` of our contract whose `hashlock` is ours, in log
     /// order (REVIEW-2 F10: the first is not necessarily the right one). Each id must recompute from its own terms.
     /// Returns the lock ids, then at most [`MAX_IGNORED_LOGS`] lines on the logs skipped because their amount or timelock does not fit,
     /// and how many were skipped in all.
-    fn discover_lock_ids(&self, rule: &LockDiscovery) -> Result<(Vec<[u8; 32]>, Vec<String>, usize), RpcError> {
+    fn discover_lock_ids(&self, rule: &LockDiscovery, latest_block: u64) -> Result<(Vec<[u8; 32]>, Vec<String>, usize), RpcError> {
         const M: &str = "eth_getLogs";
-        let filter = json!([{
-            "address": hex0x(&self.contract),
-            "fromBlock": format!("0x{:x}", self.from_block),
-            "toBlock": "latest",
-            "topics": [hex0x(&TOPIC_LOCKED), Value::Null, hex0x(&pad32(&rule.sender)), hex0x(&pad32(&rule.receiver))],
-        }]);
-        let logs = self.rpc.call(M, filter)?;
-        let logs = logs.as_array().ok_or_else(|| dec(M, "result is not an array"))?;
+        let topics = json!([hex0x(&TOPIC_LOCKED), Value::Null, hex0x(&pad32(&rule.sender)), hex0x(&pad32(&rule.receiver))]);
+        let logs = self.get_logs_chunked(topics, latest_block)?;
         let mut found: Vec<[u8; 32]> = Vec::new();
         let mut ignored: Vec<String> = Vec::new();
         let mut ignored_total = 0usize;
-        for log in logs {
+        for log in &logs {
             if log.get("removed").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -506,48 +547,8 @@ impl<R: JsonRpc> EthWatcher<R> {
         let sender_topic = pad32(&rule.sender);
         // `HTLCPoseidonV2.sol`: `Locked(bytes32 indexed lockId, address indexed sender, address indexed receiver, uint256 amount, bytes32 lockAddr,
         // uint256 timelock)` (checked in the contract source, REVIEW-7 R7-1): the sender is an indexed topic, topic2, the lock word is in the data.
-        let query = |from: &str, to: &str| -> Result<Vec<Value>, RpcError> {
-            let filter = json!([{
-                "address": hex0x(&self.contract),
-                "fromBlock": from,
-                "toBlock": to,
-                "topics": [hex0x(&TOPIC_LOCKED), Value::Null, hex0x(&sender_topic)],
-            }]);
-            let logs = self.rpc.call(M, filter)?;
-            logs.as_array().cloned().ok_or_else(|| dec(M, "result is not an array"))
-        };
-        // One call over the whole range first. A node that limits the block range answers it with a JSON-RPC error; only then is the range
-        // cut into chunks of `log_range_max` blocks (a transport error is not retried this way). A chunk that still fails fails the scan.
-        let logs: Vec<Value> = match query(&format!("0x{:x}", self.from_block), "latest") {
-            Ok(l) => l,
-            Err(RpcError::Remote { .. }) => {
-                if self.from_block > latest_block {
-                    return Err(RpcError::Decode(format!(
-                        "eth_getLogs: from_block {} is ahead of latest_block {latest_block}",
-                        self.from_block
-                    )));
-                }
-                const MAX_CHUNKS: usize = 512;
-                let step = self.log_range_max.max(1);
-                let mut all = Vec::new();
-                let mut start = self.from_block;
-                let mut chunks: usize = 0;
-                while start <= latest_block {
-                    chunks += 1;
-                    if chunks > MAX_CHUNKS {
-                        return Err(RpcError::Decode(format!("eth_getLogs: scan exceeded {MAX_CHUNKS} chunks")));
-                    }
-                    let end = start.saturating_add(step - 1).min(latest_block);
-                    all.extend(query(&format!("0x{start:x}"), &format!("0x{end:x}"))?);
-                    if end == u64::MAX {
-                        break;
-                    }
-                    start = end + 1;
-                }
-                all
-            }
-            Err(e) => return Err(e),
-        };
+        let topics = json!([hex0x(&TOPIC_LOCKED), Value::Null, hex0x(&sender_topic)]);
+        let logs = self.get_logs_chunked(topics, latest_block)?;
         // Every log is checked again here, so a provider that ignores the topic filter cannot slip another sender's lock in.
         let mut all: Vec<WordLock> = Vec::new();
         for log in logs {
@@ -592,20 +593,14 @@ impl<R: JsonRpc> EthWatcher<R> {
         bytes(M, &code)
     }
 
-    /// One `eth_getLogs`, decoded into at most one event of each kind for OUR lock id.
+    /// One `eth_getLogs` (with bounded range-chunking fallback), decoded into at most one event of each kind for OUR lock id.
     #[allow(clippy::type_complexity)]
-    fn read_logs(&self, lock_id: [u8; 32]) -> Result<(Option<EthLock>, Option<EthClaimed>, Option<EthRefunded>), RpcError> {
+    fn read_logs(&self, lock_id: [u8; 32], latest_block: u64) -> Result<(Option<EthLock>, Option<EthClaimed>, Option<EthRefunded>), RpcError> {
         const M: &str = "eth_getLogs";
-        let filter = json!([{
-            "address": hex0x(&self.contract),
-            "fromBlock": format!("0x{:x}", self.from_block),
-            "toBlock": "latest",
-            "topics": [[hex0x(&TOPIC_LOCKED), hex0x(&TOPIC_CLAIMED), hex0x(&TOPIC_REFUNDED)], hex0x(&lock_id)],
-        }]);
-        let logs = self.rpc.call(M, filter)?;
-        let logs = logs.as_array().ok_or_else(|| dec(M, "result is not an array"))?;
+        let topics = json!([[hex0x(&TOPIC_LOCKED), hex0x(&TOPIC_CLAIMED), hex0x(&TOPIC_REFUNDED)], hex0x(&lock_id)]);
+        let logs = self.get_logs_chunked(topics, latest_block)?;
         let (mut locked, mut claimed, mut refunded) = (None, None, None);
-        for log in logs {
+        for log in &logs {
             if log.get("removed").and_then(Value::as_bool) == Some(true) {
                 continue; // dropped by a reorg
             }

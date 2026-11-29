@@ -322,3 +322,34 @@ fn raw_executor_drives_a_v2_claim_with_the_fixed_fee_and_refuses_a_version_mix_u
     let err = swap_cli::engine::Executor::execute(&mut e2, &mixed, &fee_action, 1).unwrap_err();
     assert!(err.message.contains("contract v2") && !err.maybe_sent, "{err}");
 }
+
+/// L-LOW-6: `RawClaimExecutor::slot_hint` calls `paranoid_getSlotHintsSalted` with a 48-byte salt
+/// (32-byte claim recipient + 16 random bytes) before falling back to unsalted `paranoid_getSlotHints`.
+#[test]
+fn l_low_6_raw_claim_executor_uses_salted_slot_hints() {
+    let s = Secret::from_bytes(swap_cli::htlc_harness::seq_bytes(0x73));
+    let public = example_public(&s, Variant::Raw);
+    let mut file = swap_cli::swapfile::example_bob_file(public, 1).unwrap();
+    let inst = NoidInstance { slot_index: 5, creation_id: 1, amount_micronoid: file.public.params.amount_micronoid };
+    file.apply(&Event::NoidInstanceSeen { instance: inst.clone(), tip: 300_005 }, 1).unwrap();
+    file.apply(&Event::NoidFundingFinal { tip: 300_023 }, 2).unwrap();
+    let rpc = FixtureRpc::from_results(
+        "salted-node",
+        vec![
+            ("paranoid_getEpochAnchor", serde_json::json!(hex::encode(ANCHOR))),
+            ("paranoid_getSlotHintsSalted", serde_json::json!([42])),
+        ],
+    );
+    let exec = RawClaimExecutor::new(rpc, Vec::new());
+    let action = Action::ClaimNoid { call_height: 300_050, fee_micronoid: 6_000, preimage: *s.bytes() };
+    let plan = exec.plan(&file, &action).unwrap();
+    assert_eq!(plan.page.body.outputs[0].slot_index, 42);
+    let calls = exec.rpc.calls_made();
+    let salted = calls.iter().find(|(m, _)| m == "paranoid_getSlotHintsSalted").expect("must call paranoid_getSlotHintsSalted");
+    assert_eq!(salted.1[0], serde_json::json!(1));
+    let salt_bytes = hex::decode(salted.1[1].as_str().unwrap()).unwrap();
+    assert_eq!(salt_bytes.len(), 48, "salt must be 32-byte recipient + 16 random bytes");
+    let opening = file.public.opening().unwrap();
+    assert_eq!(&salt_bytes[..32], &opening.claim_recipient.0);
+    assert!(!calls.iter().any(|(m, _)| m == "paranoid_getSlotHints"), "must not fall back when salted succeeds");
+}

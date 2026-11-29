@@ -932,3 +932,74 @@ fn export_gives_the_master_secret_that_derives_the_wallets_address_and_the_openi
     // a wrong passphrase gives nothing
     assert!(flow::export(&fx.file, &swap_cli::swapfile::Passphrase::new("not the passphrase at all")).is_err());
 }
+
+/// F-30: `wallet::flow::fund` enforces `engine::funding_opens_at(file)` and returns `Outcome::Hold` when
+/// `tip.saturating_add(1) < opens_at`.
+#[test]
+fn f30_fund_holds_before_funding_opens_at() {
+    let fx = Fx::new(TIP);
+    let (opens_at, _) = swap_cli::engine::funding_opens_at(&fx.file);
+    assert!(opens_at > 2, "test requires opens_at > 2");
+    fx.node.seed(5, &fx.key.address(), AMOUNT + 100_000);
+    // Set tip below opens_at - 1 so tip + 1 < opens_at.
+    fx.node.state().tip = opens_at - 2;
+    let rep = fx.fund(false);
+    assert_eq!(rep.outcome, Outcome::Hold, "{rep:?}");
+    assert!(rep.summary.contains("too early to fund"), "{}", rep.summary);
+    assert!(!record_path(&fx.path, SendKind::Fund).exists());
+}
+
+/// F-10: `wallet::flow::sweep` in `Next::Judge` checks `select_for_sweep` and, if spendable coins above the
+/// fee-share rule remain (e.g. late deposit or >1,020 UTXOs), archives the completed `.wallet-sweep.json` on
+/// `--submit` and sweeps the remainder (emitting a note when `left_over > 0`), and only returns `Outcome::Done`
+/// once no spendable coins remain.
+#[test]
+fn f10_sweep_in_judge_retires_completed_record_and_sweeps_remaining_coins() {
+    let mut fx = Fx::new(TIP);
+    // Settle the swap as Aborted so sweep is unblocked.
+    fx.file.apply(&Event::Abort { reason: "settled".into() }, 10).unwrap();
+    // Deposit first coin and complete the first sweep.
+    fx.node.seed(10, &fx.key.address(), 500_000);
+    let r1 = sweep(&fx, true);
+    assert_eq!(r1.outcome, Outcome::Sent, "{r1:?}");
+    let first_txid = r1.txid.clone().unwrap();
+    let rpath = record_path(&fx.path, SendKind::Sweep);
+    assert!(rpath.exists());
+    // Mine the first sweep and advance past final_after_tip so next_step == Next::Judge.
+    fx.node.mine(1);
+    let rec1 = record(&fx, SendKind::Sweep);
+    let need_blocks = rec1.final_after_tip().saturating_sub(fx.node.state().tip);
+    fx.node.mine(need_blocks);
+
+    // With no remaining coins, sweep reports Done.
+    let done = sweep(&fx, true);
+    assert_eq!(done.outcome, Outcome::Done, "{done:?}");
+
+    // Now a late deposit arrives after the first sweep became final!
+    fx.node.seed(20, &fx.key.address(), 250_000);
+    // Dry run builds the second sweep without retiring or mutating `.wallet-sweep.json`.
+    let dry = sweep(&fx, false);
+    assert_eq!(dry.outcome, Outcome::DryRun, "{dry:?}");
+    assert!(dry.notes.iter().any(|n| n.contains("previous sweep") && n.contains("sweeping the remainder")), "{:?}", dry.notes);
+    let still_rec1 = record(&fx, SendKind::Sweep);
+    assert_eq!(still_rec1.txid, first_txid, "dry run must not touch .wallet-sweep.json");
+
+    // Submit retires `.wallet-sweep.json` to an archive file and records & submits the second sweep.
+    let r2 = sweep(&fx, true);
+    assert_eq!(r2.outcome, Outcome::Sent, "{r2:?}");
+    let second_txid = r2.txid.clone().unwrap();
+    assert_ne!(second_txid, first_txid);
+    let rec2 = record(&fx, SendKind::Sweep);
+    assert_eq!(rec2.txid, second_txid);
+    // Verify the archived record file exists beside the swap file.
+    let short = &first_txid[..8];
+    let archive_name = format!("{}.wallet-sweep.{short}.done.json", fx.path.file_name().unwrap().to_string_lossy());
+    assert!(fx.path.parent().unwrap().join(archive_name).exists(), "completed sweep record must be archived");
+
+    // Mine the second sweep and advance to final -> now sweep returns Done!
+    fx.node.mine(1);
+    let need_blocks2 = rec2.final_after_tip().saturating_sub(fx.node.state().tip);
+    fx.node.mine(need_blocks2);
+    let final_done = sweep(&fx, true);
+    assert_eq!(final_done.outcome, Outcome::Done, "{final_done:?}");
+}

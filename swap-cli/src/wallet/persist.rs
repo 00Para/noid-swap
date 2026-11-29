@@ -61,6 +61,43 @@ pub fn record_path(swap_file: &std::path::Path, kind: SendKind) -> std::path::Pa
     std::path::PathBuf::from(s)
 }
 
+/// F-10: archive/retire a completed record file (e.g. `.wallet-sweep.json`) by renaming it beside the swap
+/// file (`<record>.<txid8>.done.json`, never overwriting an earlier archive) so a subsequent sweep can record
+/// its own bytes cleanly.
+pub fn archive_record(path: &std::path::Path, txid: &str) -> Result<std::path::PathBuf, WalletError> {
+    let short: String = txid
+        .trim()
+        .trim_start_matches("0x")
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let tag = if short.is_empty() { "done".to_string() } else { short };
+    let stem = path.to_string_lossy();
+    let base = stem.strip_suffix(".json").unwrap_or(&stem);
+    let mut n: u64 = 0;
+    let dest = loop {
+        let candidate = if n == 0 {
+            std::path::PathBuf::from(format!("{base}.{tag}.done.json"))
+        } else {
+            std::path::PathBuf::from(format!("{base}.{tag}.{n}.done.json"))
+        };
+        if !candidate.exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    std::fs::rename(path, &dest).map_err(|e| WalletError::Persist(format!("archive {} -> {}: {e}", path.display(), dest.display())))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(dest)
+}
+
 /// The persisted transaction. It holds no secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRecord {

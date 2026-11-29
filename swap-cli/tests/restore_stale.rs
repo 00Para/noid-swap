@@ -286,13 +286,20 @@ fn f1_watcher_pending_nonce_1_records_reveal_maybe_pending_before_and_after_m_a_
     let mut node_before = MockEthNode::from_swap(&backup, lock_id, t_reveal, lock_block, now_before - 60, lock_block + 4, now_before, lock_block + 2);
     node_before.alice_nonce_latest = 0;
     node_before.alice_nonce_pending = 1;
-    let eth_before = observe_with_clock(node_before, backup.public.params.eth.contract, lock_id, backup.public.params.eth.alice_receiver, now_before);
+    let mut eth_before = observe_with_clock(node_before, backup.public.params.eth.contract, lock_id, backup.public.params.eth.alice_receiver, now_before);
     assert!(eth_before.pending_preimage.is_none(), "watcher did not see pending_preimage");
     assert_eq!((eth_before.signer_nonce_latest, eth_before.signer_nonce_pending), (Some(0), Some(1)));
 
+    // L-06: on production with no second Ethereum node and no `--single-node-ok`, a single untrusted node must NOT poison history.
+    let mut single_untrusted = clone_file(&backup);
+    let noid = s.world.borrow().noid_obs(None);
+    tick_apply(&mut single_untrusted, &noid, &eth_before, now_before, true).unwrap();
+    assert!(!secret_may_be_public(&single_untrusted), "single untrusted ETH node on production must not record REVEAL_MAYBE_PENDING");
+    // Attach an agreeing second node for the agreed watcher-level cases below.
+    eth_before.second = Some(Box::new(eth_before.clone()));
+
     // Case A: BEFORE M_A cutoff in lock_final -> records reveal_maybe_pending, late cutoff applies, waits with --replace note (no new reveal intent).
     let mut before = clone_file(&backup);
-    let noid = s.world.borrow().noid_obs(None);
     let out_before = tick_apply(&mut before, &noid, &eth_before, now_before, true).unwrap();
     assert!(before.history.iter().any(|h| h.event == REVEAL_MAYBE_PENDING), "must record reveal_maybe_pending: {:?}", before.history);
     assert!(secret_may_be_public(&before));
@@ -307,7 +314,8 @@ fn f1_watcher_pending_nonce_1_records_reveal_maybe_pending_before_and_after_m_a_
     let mut node_after = MockEthNode::from_swap(&backup, lock_id, t_reveal, lock_block, now_before - 60, lock_block + 10, past_ma_now, lock_block + 8);
     node_after.alice_nonce_latest = 0;
     node_after.alice_nonce_pending = 1;
-    let eth_after = observe_with_clock(node_after, backup.public.params.eth.contract, lock_id, backup.public.params.eth.alice_receiver, past_ma_now);
+    let mut eth_after = observe_with_clock(node_after, backup.public.params.eth.contract, lock_id, backup.public.params.eth.alice_receiver, past_ma_now);
+    eth_after.second = Some(Box::new(eth_after.clone()));
     let mut noid_after = s.world.borrow().noid_obs(None);
     noid_after.observed_at = Some(past_ma_now);
     noid_after.tip_time = Some(past_ma_now);
@@ -359,7 +367,8 @@ fn f1_watcher_pending_nonce_1_records_reveal_maybe_pending_before_and_after_m_a_
     let mut node_seen = MockEthNode::from_swap(&in_lock_seen, lock_id, t_reveal, lock_block, now_before - 60, lock_block + 1, now_before, lock_block - 1);
     node_seen.alice_nonce_latest = 0;
     node_seen.alice_nonce_pending = 1;
-    let eth_seen = observe_with_clock(node_seen, in_lock_seen.public.params.eth.contract, lock_id, in_lock_seen.public.params.eth.alice_receiver, now_before);
+    let mut eth_seen = observe_with_clock(node_seen, in_lock_seen.public.params.eth.contract, lock_id, in_lock_seen.public.params.eth.alice_receiver, now_before);
+    eth_seen.second = Some(Box::new(eth_seen.clone()));
     let _ = tick_apply(&mut in_lock_seen, &noid, &eth_seen, now_before, true).unwrap();
     assert!(in_lock_seen.history.iter().any(|h| h.event == REVEAL_MAYBE_PENDING), "must also record in lock_seen");
 
@@ -977,6 +986,73 @@ fn t_s1_bob_row08_before_sweep_old_copy_swept_stays_done() {
     let out = bob_obs_and_tick(&s, &mut restored);
     assert!(matches!(restored.phase, Phase::Bob(BobPhase::Done { .. })));
     assert_eq!(out.decision.action.kind(), "wait");
+}
+
+/// F-08 & L-06 regression:
+/// 1. Single-tick restored Alice starting in `LockSeen` (backup predates `EthLockFinal` and `REVEAL_REVERTED_SEEN`)
+///    past `M_A` (before `T_reveal - DE`) with live agreed `eth_mined_reveal_lock_still_open` (`latest=1`, lock still
+///    open on both ETH nodes) records `REVEAL_REVERTED_SEEN` post-apply and offers `RevealEth` under the late cutoff
+///    `T_reveal - DE` on that very tick.
+/// 2. L-06: on production with no second ETH node and `single_node_ok = false`, a held `reveal_eth` intent with
+///    `pending > latest` does NOT poison history with `REVEAL_PENDING_SEEN`.
+#[test]
+fn f08_single_tick_restored_alice_records_reverted_reveal_post_apply_and_l06_blocks_single_node_pending_seen() {
+    let (s, lock_final_backup, lock_id, t_reveal, lock_block) = setup_alice_at_lock_final_with_eth_key();
+    let g = lock_final_backup.public.params.profile.gates();
+    let now_before = s.now();
+
+    // Construct a restored backup still in LockSeen (lock accepted before M_A, before EthLockFinal was applied).
+    let mut restored_ls = clone_file(&lock_final_backup);
+    let (inst, lock) = match &lock_final_backup.phase {
+        Phase::Alice(AlicePhase::LockFinal { instance, lock }) => (instance.clone(), lock.clone()),
+        other => panic!("expected LockFinal, got {other:?}"),
+    };
+    restored_ls.phase = Phase::Alice(AlicePhase::LockSeen { instance: inst, lock });
+    restored_ls.history.retain(|h| !h.event.contains("eth_lock_final") && !h.event.contains("reveal"));
+
+    // Move past M_A cutoff (still before T_reveal - DE) and report agreed latest nonce 1 with lock still open.
+    let past_ma_now = t_reveal - g.m_a_s + 60;
+    assert!(past_ma_now + g.de_s < t_reveal);
+    let mut node = MockEthNode::from_swap(&restored_ls, lock_id, t_reveal, lock_block, now_before - 60, lock_block + 10, past_ma_now, lock_block + 8);
+    node.alice_nonce_latest = 1;
+    node.alice_nonce_pending = 1;
+    let mut eth = observe_with_clock(node, restored_ls.public.params.eth.contract, lock_id, restored_ls.public.params.eth.alice_receiver, past_ma_now);
+    eth.second = Some(Box::new(eth.clone()));
+    let mut noid = s.world.borrow().noid_obs(None);
+    noid.observed_at = Some(past_ma_now);
+    noid.tip_time = Some(past_ma_now);
+    if let Some(sec) = noid.second.as_deref_mut() {
+        sec.observed_at = Some(past_ma_now);
+        sec.tip_time = Some(past_ma_now);
+    }
+
+    let out = tick_apply(&mut restored_ls, &noid, &eth, past_ma_now, true).unwrap();
+    assert_eq!(restored_ls.phase.name(), "lock_final", "single tick must advance LockSeen -> LockFinal");
+    assert!(restored_ls.history.iter().any(|h| h.event == REVEAL_REVERTED_SEEN), "F-08: post-apply must record REVEAL_REVERTED_SEEN: {:?}", restored_ls.history);
+    assert_eq!(out.decision.action.kind(), "reveal_eth", "F-08: must not wrongly refuse under M_A: {:?}", out.decision);
+    assert_eq!(
+        restored_ls.pending_intent.as_ref().unwrap().params["cutoff"],
+        serde_json::json!(t_reveal - g.de_s),
+        "frozen intent cutoff must use late cutoff T_reveal - DE"
+    );
+
+    // L-06: single untrusted ETH node on production must not write REVEAL_PENDING_SEEN even with a held reveal_eth intent.
+    let mut single_file = clone_file(&lock_final_backup);
+    single_file.pending_intent = Some(swap_cli::swapfile::PendingIntent {
+        action: "reveal_eth".into(),
+        params: serde_json::json!({"lock_id": format!("0x{}", hex::encode(lock_id))}),
+        decided_at: now_before,
+        phase_at_decision: "lock_final".into(),
+        noid_tip: s.world.borrow().tip,
+        eth_block: lock_block + 4,
+    });
+    let mut node_single = MockEthNode::from_swap(&single_file, lock_id, t_reveal, lock_block, now_before - 60, lock_block + 4, now_before, lock_block + 2);
+    node_single.alice_nonce_latest = 0;
+    node_single.alice_nonce_pending = 1;
+    let eth_single = observe_with_clock(node_single, single_file.public.params.eth.contract, lock_id, single_file.public.params.eth.alice_receiver, now_before);
+    assert!(eth_single.second.is_none() && !eth_single.single_node_ok);
+    tick_apply(&mut single_file, &s.world.borrow().noid_obs(None), &eth_single, now_before, true).unwrap();
+    assert!(!secret_may_be_public(&single_file), "L-06: single untrusted ETH node must not record REVEAL_PENDING_SEEN: {:?}", single_file.history);
 }
 
 trait ActionReasonExt {

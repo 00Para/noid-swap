@@ -344,8 +344,21 @@ impl<R: JsonRpc> RawClaimExecutor<R> {
         bytes.try_into().map_err(|_| ClaimError::Rpc("getEpochAnchor: not 32 bytes".into()))
     }
 
-    fn slot_hint(&self) -> Result<u32, ClaimError> {
-        let v = self.rpc.call("paranoid_getSlotHints", serde_json::json!([1])).map_err(|e| ClaimError::Rpc(e.to_string()))?;
+    fn slot_hint(&self, recipient_bytes: &[u8; 32]) -> Result<u32, ClaimError> {
+        // L-LOW-6: request salted slot hints (recipient + 16 fresh random bytes) so concurrent or retried
+        // claims do not collide on identical unsalted hints. Fall back to unsalted `paranoid_getSlotHints`
+        // only when an older node reports Method Not Found (-32601) or a legacy fixture omits the salted method.
+        let mut salt = recipient_bytes.to_vec();
+        let mut rnd = [0u8; 16];
+        getrandom::getrandom(&mut rnd).map_err(|e| ClaimError::Rpc(format!("slot hint entropy: {e}")))?;
+        salt.extend_from_slice(&rnd);
+        let v = match self.rpc.call("paranoid_getSlotHintsSalted", serde_json::json!([1, hex::encode(salt)])) {
+            Ok(v) => v,
+            Err(RpcError::Remote { code: -32601, .. } | RpcError::Fixture(_)) => {
+                self.rpc.call("paranoid_getSlotHints", serde_json::json!([1])).map_err(|e| ClaimError::Rpc(e.to_string()))?
+            }
+            Err(e) => return Err(ClaimError::Rpc(e.to_string())),
+        };
         v.as_array()
             .and_then(|a| a.first())
             .and_then(Value::as_u64)
@@ -388,7 +401,7 @@ impl<R: JsonRpc> RawClaimExecutor<R> {
         build_claim(ClaimInputs {
             opening: &opening,
             instance: &instance,
-            output_slot: self.slot_hint().map_err(|e| ExecError::not_sent(e.to_string()))?,
+            output_slot: self.slot_hint(&opening.claim_recipient.0).map_err(|e| ExecError::not_sent(e.to_string()))?,
             fee_micronoid: fee,
             epoch_anchor: self.epoch_anchor().map_err(|e| ExecError::not_sent(e.to_string()))?,
             call_height,

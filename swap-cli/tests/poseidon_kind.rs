@@ -947,8 +947,16 @@ fn alices_file_learns_from_a_reverted_claim_that_the_secret_is_public_and_judges
         let w = s.world.borrow();
         (w.noid_obs(None), w.eth_obs(), w.eth_time)
     };
-    // The simulator attaches an agreeing second node to every observation; the first part is the single-node case, the second node comes back below.
+    // L-06: on production without a second node and without `--single-node-ok`, a single untrusted Ethereum node must NOT poison history.
     eth.second = None;
+    eth.single_node_ok = false;
+    eth.reverted_claim = Some(RevertedClaim { lock_id: lock.lock_id, preimage: *s.secret.bytes(), tx_hash: [9; 32], block_number: 5 });
+    let mut unverified = s.alice.file.clone();
+    swap_cli::engine::tick_apply(&mut unverified, &noid, &eth, now, true).unwrap();
+    assert!(!swap_cli::engine::secret_may_be_public(&unverified), "single untrusted node on production must not record REVEAL_REVERTED_SEEN");
+    // With `--single-node-ok` explicitly set, the single-node case proceeds; the two-node case comes back below.
+    eth.single_node_ok = true;
+    eth.reverted_claim = None;
     let mut file = s.alice.file.clone();
     let before = swap_cli::engine::reveal_cutoff_for(&file, lock.timelock);
     assert!(!swap_cli::engine::secret_may_be_public(&file));

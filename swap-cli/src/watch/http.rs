@@ -19,7 +19,7 @@
 //! when a server carries it on a non-200 status; an unparsable body is `Decode`.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,13 @@ pub struct HttpUrl {
 impl HttpUrl {
     pub fn parse(url: &str) -> Result<Self, RpcError> {
         let bad = |why: &str| RpcError::Transport(format!("unsupported url {url:?}: {why}"));
+        if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(bad("url contains control bytes"));
+        }
         let url = url.trim();
+        if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(bad("url contains whitespace or control bytes"));
+        }
         let lower = url.to_ascii_lowercase();
         if lower.starts_with("https://") {
             return Err(bad("https is not supported by the built-in client; use --transport curl"));
@@ -104,34 +110,49 @@ impl HttpUrl {
     }
 }
 
-/// REVIEW-2 F5: is this `http://` URL's host the local machine (`127.0.0.1`, `localhost` or `[::1]`, any port)? Plain
-/// HTTP to anything else can be read and rewritten in transit. Anything that is not an `http://` URL, has credentials in
-/// the authority (`http://127.0.0.1@evil.example/` has the host `evil.example`) or has no host is not loopback.
-pub fn is_loopback_http(url: &str) -> bool {
+fn http_host_lowercase(url: &str) -> Option<String> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let url = url.trim();
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     if !url.to_ascii_lowercase().starts_with("http://") {
-        return false;
+        return None;
     }
     let rest = &url["http://".len()..];
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     if authority.contains('@') {
-        return false;
+        return None;
     }
     let host = match authority.strip_prefix('[') {
         Some(inner) => match inner.split_once(']') {
             Some((h, after)) if after.is_empty() || after.starts_with(':') => format!("[{h}]"),
-            _ => return false,
+            _ => return None,
         },
         None => authority.split(':').next().unwrap_or("").to_string(),
     };
-    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
+    Some(host.to_ascii_lowercase())
+}
+
+/// REVIEW-2 F5: is this `http://` URL's host the local machine (`127.0.0.1`, `localhost` or `[::1]`, any port)? Plain
+/// HTTP to anything else can be read and rewritten in transit. Anything that is not an `http://` URL, has credentials in
+/// the authority (`http://127.0.0.1@evil.example/` has the host `evil.example`) or has no host is not loopback.
+pub fn is_loopback_http(url: &str) -> bool {
+    http_host_lowercase(url).is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// F-19: strict literal loopback check for `single_node_loopback` (`127.0.0.1` or `[::1]` only, never hostname `localhost`).
+pub fn is_literal_loopback_http(url: &str) -> bool {
+    http_host_lowercase(url).is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "[::1]"))
 }
 
 /// REVIEW-3 G3: where a node URL points, for telling two `--noid-rpc` / `--eth-rpc` values apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     /// `scheme://host:port`: scheme and host in lower case, the default port (80 / 443) made explicit, the loopback
-    /// spellings (`127.0.0.1`, `localhost`, `[::1]`) written as `localhost`, a trailing dot of the host dropped.
+    /// spellings (`127.0.0.1`, `127.x.y.z`, `localhost`, `[::1]`, `[0:0:0:0:0:0:0:1]`, `[::ffff:127.0.0.1]`) written as `localhost`, a trailing dot of the host dropped.
     /// Credentials, path and query are not part of it: a provider's API key in the path does not make a second node.
     pub origin: String,
     /// The host alone, normalized as above (what "the same machine" means).
@@ -170,7 +191,27 @@ pub fn normalize_endpoint(url: &str) -> Option<Endpoint> {
     if host.is_empty() {
         return None;
     }
-    let host = if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") { "localhost".to_string() } else { host };
+    let host = if host == "localhost" {
+        "localhost".to_string()
+    } else if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        if v4.is_loopback() {
+            "localhost".to_string()
+        } else {
+            v4.to_string()
+        }
+    } else if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(v6) = inner.parse::<Ipv6Addr>() {
+            if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) {
+                "localhost".to_string()
+            } else {
+                format!("[{v6}]")
+            }
+        } else {
+            host
+        }
+    } else {
+        host
+    };
     Some(Endpoint { origin: format!("{scheme}://{host}:{port}"), host })
 }
 
@@ -192,9 +233,13 @@ impl HttpJsonRpc {
     }
 
     /// Send `Authorization: Bearer <token>` (a node with credentials configured needs it off-box).
-    pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
-        self.bearer = Some(token.into());
-        self
+    pub fn with_bearer(mut self, token: impl Into<String>) -> Result<Self, RpcError> {
+        let token = token.into();
+        if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x7f) {
+            return Err(RpcError::Transport("bearer token contains forbidden control bytes".into()));
+        }
+        self.bearer = Some(token);
+        Ok(self)
     }
 
     pub fn url(&self) -> &HttpUrl {
@@ -495,6 +540,10 @@ mod tests {
         // The loopback spellings are one machine and, on one port, one node.
         assert_eq!(key("http://127.0.0.1:9601"), key("http://localhost:9601/rpc"));
         assert_eq!(key("http://[::1]:9601"), key("HTTP://LOCALHOST:9601"));
+        assert_eq!(key("http://127.0.0.2:9601"), key("http://localhost:9601"));
+        assert_eq!(key("http://[0:0:0:0:0:0:0:1]:9601"), key("http://localhost:9601"));
+        assert_eq!(key("http://[::ffff:127.0.0.1]:9601"), key("http://localhost:9601"));
+        assert_eq!(key("http://[::ffff:127.0.0.2]:9601"), key("http://localhost:9601"));
         // Different port, scheme or host: different.
         assert_ne!(key("http://127.0.0.1:9601"), key("http://127.0.0.1:9602"));
         assert_ne!(key("http://node.example.org"), key("https://node.example.org"));
@@ -597,9 +646,43 @@ mod tests {
         assert_eq!(u.host_header(), "[::1]:8545");
         let e = HttpUrl::parse("https://x.example/").unwrap_err().to_string();
         assert!(e.contains("--transport curl"), "{e}");
-        for bad in ["ftp://x", "x:80", "http://", "http://h:99999", "http://u:p@h/", "http://[::1"] {
-            assert!(HttpUrl::parse(bad).is_err(), "{bad}");
+        for bad in [
+            "ftp://x",
+            "x:80",
+            "http://",
+            "http://h:99999",
+            "http://u:p@h/",
+            "http://[::1",
+            "http://127.0.0.1:9601/a b",
+            "http://127.0.0.1:9601/\r\nX-Injected: 1",
+            "http://127.0.0.1:9601/\n",
+            "http://127.0.0.1:9601/\0",
+            "http://127.0.0.1:9601/\x7f",
+            "http://127.0.0.1:9601\r\n",
+        ] {
+            assert!(HttpUrl::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn literal_loopback_rejects_localhost_and_bearer_rejects_crlf() {
+        for ok in ["http://127.0.0.1", "http://127.0.0.1:9601/rpc", "http://[::1]", "http://[::1]:9601/x"] {
+            assert!(is_literal_loopback_http(ok), "{ok}");
+        }
+        for bad in [
+            "http://localhost",
+            "http://localhost:9601",
+            "HTTP://LocalHost:8545",
+            "http://127.0.0.2:9601",
+            "https://127.0.0.1:9601",
+            "http://127.0.0.1@evil.example/",
+        ] {
+            assert!(!is_literal_loopback_http(bad), "{bad}");
+        }
+        for bad_tok in ["tok\r\nX-Injected: 1", "tok\n", "tok\r", "tok\0", "tok\x7f"] {
+            assert!(HttpJsonRpc::new("http://127.0.0.1:9601").unwrap().with_bearer(bad_tok).is_err(), "{bad_tok:?}");
+        }
+        assert!(HttpJsonRpc::new("http://127.0.0.1:9601").unwrap().with_bearer("valid-token_123").is_ok());
     }
 
     #[test]
@@ -723,7 +806,7 @@ mod tests {
             let b = ok_body(1, "1");
             s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{b}", b.len()).as_bytes()).unwrap()
         });
-        let rpc = HttpJsonRpc::new(&url).unwrap().with_bearer("tok");
+        let rpc = HttpJsonRpc::new(&url).unwrap().with_bearer("tok").unwrap();
         rpc.call("m", json!([])).unwrap();
         assert!(h.join().unwrap().contains("Authorization: Bearer tok\r\n"));
         assert_eq!(rpc.next_id.load(Ordering::Relaxed), 2);

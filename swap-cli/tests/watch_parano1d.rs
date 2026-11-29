@@ -1155,3 +1155,178 @@ fn f10_empty_slots_are_not_instances_and_no_slot_is_an_empty_list() {
     assert!(obs.instance.is_none() && obs.instances.is_empty() && obs.instance_count == 0);
     assert!(!methods(&w).contains(&"getObjectStatus".to_string()), "no status call without an instance");
 }
+
+/// L-05: `NoidWatcher::observe` batches `paranoid_getMempoolEntry` via `call_batch` (with single-call fallback),
+/// enforces `mempool_max_entries` & `mempool_budget` (setting `mempool_scan_truncated`), supports `skip_mempool_scan`,
+/// and `engine::decide` warns without stalling `ClaimNoid`/`RefundNoid` when `mempool_scan_truncated` is true.
+#[test]
+fn l05_mempool_scan_batches_bounds_truncates_and_skips_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct BatchCountingRpc {
+        opening_hex: String,
+        tx_count: usize,
+        fail_batch: bool,
+        batch_calls: AtomicUsize,
+        single_entry_calls: AtomicUsize,
+        mempool_info_calls: AtomicUsize,
+    }
+    impl JsonRpc for BatchCountingRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+            match method {
+                "paranoid_blockCount" => Ok(json!(300_000)),
+                "paranoid_getEpochAnchor" => Ok(json!("07".repeat(32))),
+                "paranoid_estimateFeeDetailed" => Ok(json!({"fee_micronoid": 5800})),
+                "paranoid_getMempoolStats" => Ok(json!({"fee_floor": 5800})),
+                "paranoid_getObjectInstances" => Ok(json!({"height": 300_000, "slots": [], "next_slot": null})),
+                "paranoid_getMempoolInfo" => {
+                    self.mempool_info_calls.fetch_add(1, Ordering::Relaxed);
+                    let txs: Vec<Value> = (0..self.tx_count)
+                        .map(|i| json!({"tx_hash": format!("{i:064x}"), "page_count": 1}))
+                        .collect();
+                    Ok(json!({"txs": txs}))
+                }
+                "paranoid_getMempoolEntry" => {
+                    self.single_entry_calls.fetch_add(1, Ordering::Relaxed);
+                    let h = params[0].as_str().unwrap();
+                    let opening = if h.ends_with("0001") { Some(self.opening_hex.as_str()) } else { None };
+                    Ok(json!({"tx_hash": h, "fee_micronoid": 6000, "admitted_height": 300_000, "contract_opening_hex": opening}))
+                }
+                "paranoid_getBlockHeader" => Ok(json!({"height": 300_000, "timestamp": OBSERVED_AT})),
+                other => Err(RpcError::Remote { code: -32601, message: other.into() }),
+            }
+        }
+        fn call_batch(&self, method: &str, params: &[Value]) -> Result<Vec<Result<Value, RpcError>>, RpcError> {
+            if method == "paranoid_getMempoolEntry" {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail_batch {
+                    return Err(RpcError::Decode("batch unsupported".into()));
+                }
+                return Ok(params
+                    .iter()
+                    .map(|p| {
+                        let h = p[0].as_str().unwrap();
+                        let opening = if h.ends_with("0001") { Some(self.opening_hex.as_str()) } else { None };
+                        Ok(json!({"tx_hash": h, "fee_micronoid": 6000, "admitted_height": 300_000, "contract_opening_hex": opening}))
+                    })
+                    .collect());
+            }
+            Ok(params.iter().map(|p| self.call(method, p.clone())).collect())
+        }
+    }
+
+    let opening = opening_for("idle");
+    // 1. Batched scan with 10 entries capped at 4 -> 1 batch call, 0 single calls, truncated == true, matching entry found.
+    let rpc = BatchCountingRpc {
+        opening_hex: opening.clone(),
+        tx_count: 10,
+        fail_batch: false,
+        batch_calls: AtomicUsize::new(0),
+        single_entry_calls: AtomicUsize::new(0),
+        mempool_info_calls: AtomicUsize::new(0),
+    };
+    let obs = NoidWatcher::new(&rpc, opening.clone())
+        .with_clock(pinned_clock)
+        .with_mempool_limits(4, Duration::from_secs(5))
+        .observe(None)
+        .unwrap();
+    assert!(obs.mempool_scan_truncated, "10 txs capped at 4 must record truncation");
+    assert_eq!(obs.pending_calls.len(), 1);
+    assert_eq!(rpc.batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rpc.single_entry_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Batch refusal falls back cleanly to single calls and respects the entry cap.
+    let rpc_fb = BatchCountingRpc {
+        opening_hex: opening.clone(),
+        tx_count: 5,
+        fail_batch: true,
+        batch_calls: AtomicUsize::new(0),
+        single_entry_calls: AtomicUsize::new(0),
+        mempool_info_calls: AtomicUsize::new(0),
+    };
+    let obs_fb = NoidWatcher::new(&rpc_fb, opening.clone())
+        .with_clock(pinned_clock)
+        .with_mempool_limits(3, Duration::from_secs(5))
+        .observe(None)
+        .unwrap();
+    assert!(obs_fb.mempool_scan_truncated);
+    assert_eq!(rpc_fb.batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rpc_fb.single_entry_calls.load(Ordering::Relaxed), 3);
+
+    // 3. Zero time budget truncates immediately without issuing entry calls.
+    let rpc_to = BatchCountingRpc {
+        opening_hex: opening.clone(),
+        tx_count: 10,
+        fail_batch: false,
+        batch_calls: AtomicUsize::new(0),
+        single_entry_calls: AtomicUsize::new(0),
+        mempool_info_calls: AtomicUsize::new(0),
+    };
+    let obs_to = NoidWatcher::new(&rpc_to, opening.clone())
+        .with_clock(pinned_clock)
+        .with_mempool_limits(10, Duration::ZERO)
+        .observe(None)
+        .unwrap();
+    assert!(obs_to.mempool_scan_truncated);
+    assert_eq!(rpc_to.batch_calls.load(Ordering::Relaxed), 0);
+
+    // 4. `with_skip_mempool_scan(true)` skips `paranoid_getMempoolInfo` and entry lookups entirely.
+    let rpc_skip = BatchCountingRpc {
+        opening_hex: opening.clone(),
+        tx_count: 50,
+        fail_batch: false,
+        batch_calls: AtomicUsize::new(0),
+        single_entry_calls: AtomicUsize::new(0),
+        mempool_info_calls: AtomicUsize::new(0),
+    };
+    let obs_skip = NoidWatcher::new(&rpc_skip, opening)
+        .with_clock(pinned_clock)
+        .with_skip_mempool_scan(true)
+        .observe(None)
+        .unwrap();
+    assert!(!obs_skip.mempool_scan_truncated);
+    assert_eq!(rpc_skip.mempool_info_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(rpc_skip.batch_calls.load(Ordering::Relaxed), 0);
+
+    // 5. `engine::decide` warns rather than stalls `ClaimNoid` when `mempool_scan_truncated == true`.
+    let secret = swap_cli::secret::Secret::from_bytes(swap_cli::htlc_harness::seq_bytes(0x51));
+    let public = swap_cli::swapfile::example_public(&secret, swap_cli::secret::Variant::Raw);
+    let mut bob = swap_cli::swapfile::example_bob_file(public, 1).unwrap();
+    let inst = NoidInstance { slot_index: 5, creation_id: 1, amount_micronoid: bob.public.params.amount_micronoid };
+    bob.apply(&swap_cli::state::Event::NoidInstanceSeen { instance: inst.clone(), tip: 300_005 }, 1).unwrap();
+    bob.apply(&swap_cli::state::Event::NoidFundingFinal { tip: 300_023 }, 2).unwrap();
+    bob.apply(
+        &swap_cli::state::Event::EthLockSeen {
+            lock: swap_cli::state::LockSummary {
+                lock_id: [1; 32],
+                sender: bob.public.params.eth.bob_sender,
+                receiver: bob.public.params.eth.alice_receiver,
+                t_reveal: 1_800_000_000,
+                block_number: 2,
+                amount_wei: bob.public.params.eth.amount_wei,
+            },
+        },
+        3,
+    )
+    .unwrap();
+    bob.apply(&swap_cli::state::Event::EthPreimageSeen { preimage: *secret.bytes(), tip: 300_030, time: 1_000 }, 4).unwrap();
+    let noid = swap_cli::watch::NoidObservation {
+        observed_at: Some(1_000),
+        tip: 300_030,
+        next_call_height: 300_031,
+        epoch_anchor: Some([7; 32]),
+        fee_floor: Some(5_800),
+        fee_estimate_1_1: Some(6_000),
+        instance: Some(inst),
+        instance_matches_opening: Some(true),
+        active_authority: Some(bob.public.claim_authority.clone()),
+        mempool_scan_truncated: true,
+        tip_time: Some(1_000),
+        ..Default::default()
+    };
+    let eth = swap_cli::watch::EthObservation { observed_at: Some(1_000), latest_block: 10, latest_timestamp: 1_000, ..Default::default() };
+    let dec = swap_cli::engine::decide(&bob, &noid, &eth, 1_000);
+    assert_eq!(dec.action.kind(), "claim_noid", "{:?}", dec.notes);
+    assert!(dec.notes.iter().any(|n| n.contains("mempool scan") && n.contains("truncated")), "{:?}", dec.notes);
+}

@@ -147,3 +147,19 @@ fn guard_rejects_an_opening_with_another_program() {
         other => panic!("expected the program to be refused, got {other:?}"),
     }
 }
+
+/// F-31: a non-zero initial state in `ObjectOpening` must be refused by `check_opening`.
+#[test]
+fn guard_rejects_nonzero_initial_state() {
+    use noid_core::{Block128, TowerField as _};
+    let c = Cast::new();
+    let good = standard_opening(&c);
+    assert_eq!(check_opening(&good), Ok(()));
+    let mut bad = good.clone();
+    bad.state = Block128::from(1u128);
+    assert_ne!(bad.state, Block128::ZERO);
+    match check_opening(&bad) {
+        Err(GuardError::BadParams(m)) => assert!(m.contains("state"), "{m}"),
+        other => panic!("expected non-zero state to be refused, got {other:?}"),
+    }
+}

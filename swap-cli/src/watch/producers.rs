@@ -833,12 +833,25 @@ pub fn read_producers(
     // 6. The second node: the same block at the anchor height means the same chain below it, producers included, if each node reports the real
     // hash of its header. The reader does not recompute a hash, so a first node could report true hashes beside false producers: the anchor
     // block and a fresh sample of other heights of the window are therefore compared on the producer too (`sample_check`).
+    // L-04: even when `!summary.complete` (e.g. cold cache hit budget or historical heights errored), run the anchor cross-check against
+    // node 2 so a hash or producer disagreement at the anchor is caught immediately (and never bypassed).
     if let Some((rpc2, tip2)) = second {
-        summary.second = if !summary.complete {
-            SecondCheck::Unreadable { reason: "not checked: the first node's headers are not complete".into() }
-        } else if let Some(tip2) = tip2 {
+        summary.second = if let Some(tip2) = tip2 {
             let anchor = tip.min(tip2).saturating_sub(SECOND_ANCHOR_BACK);
-            match entries.iter().find(|h| h.height == anchor) {
+            let anchor_mine: Option<Header> = entries.iter().find(|h| h.height == anchor).cloned().or_else(|| {
+                if !summary.complete {
+                    let mut f1 = Fetcher { rpc: first, deadline, fetched: 0 };
+                    let (g, st) = f1.fetch(&[anchor]);
+                    if st.is_none() && g.len() == 1 {
+                        return g.into_iter().next();
+                    }
+                }
+                None
+            });
+            match anchor_mine {
+                None if !summary.complete => {
+                    SecondCheck::Unreadable { reason: "not checked: the first node's headers are not complete".into() }
+                }
                 None => SecondCheck::Unreadable { reason: format!("the anchor height {anchor} is not in the first node's headers") },
                 Some(mine) => {
                     let mut f2 = Fetcher { rpc: rpc2, deadline, fetched: 0 };
@@ -847,7 +860,11 @@ pub fn read_producers(
                             if g[0].hash != mine.hash {
                                 SecondCheck::Differs { height: anchor, first: short_hash(&mine.hash), second: short_hash(&g[0].hash) }
                             } else if g[0].miner != mine.miner {
-                                confirm_producer_differs(rpc2, &entries, anchor)
+                                let mine_slice = [mine];
+                                let check_entries = if summary.complete { entries.as_slice() } else { &mine_slice };
+                                confirm_producer_differs(rpc2, check_entries, anchor)
+                            } else if !summary.complete {
+                                SecondCheck::Unreadable { reason: "not checked: the first node's headers are not complete".into() }
                             } else {
                                 sample_check(&mut f2, &entries, lo, tip + 1 - cfg.window_short, anchor, cfg)
                             }

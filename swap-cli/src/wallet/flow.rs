@@ -17,7 +17,7 @@ use super::chain::{NodeReads, SlotView, WalletSlot};
 use super::contract::{build_recovery, RecoveryInputs};
 use super::key::WalletKey;
 use super::persist::{
-    all_unspent, instance_unspent, next_step, record_path, submit_bytes, Next, SendKind, SendRecord, SubmitReport, SubmitVerdict,
+    all_unspent, archive_record, instance_unspent, next_step, record_path, submit_bytes, Next, SendKind, SendRecord, SubmitReport, SubmitVerdict,
 };
 use super::send::{build_send, check_sweep_fee, select_for_payment, select_for_sweep, shape_for_inputs, SendInputs, SendPlan};
 use super::WalletError;
@@ -138,6 +138,7 @@ struct Built {
     target: String,
     inputs: usize,
     child_height: u64,
+    left_over: usize,
 }
 
 fn refuse<T>(m: impl Into<String>) -> Result<T, WalletError> {
@@ -268,6 +269,13 @@ fn drive(
         rep.target = Some(built.target.clone());
         rep.inputs = Some(built.inputs);
         rep.child_height = Some(built.child_height);
+        if built.left_over > 0 {
+            rep.notes.push(format!(
+                "{} spendable coin(s) remain for another sweep (a single transaction spends at most {} coins); run `wallet sweep` again after this sweep is final",
+                built.left_over,
+                super::MAX_INPUTS
+            ));
+        }
         if !env.submit {
             rep.summary = format!("dry run: the {} transaction {} is built, proved and verified; nothing was written or sent", kind.name(), built.record.txid);
             return Ok(rep);
@@ -347,6 +355,7 @@ fn built_from_send(kind: SendKind, digest: [u8; 32], plan: &SendPlan, target: &A
         target: target.to_bech32(),
         inputs: plan.inputs.len(),
         child_height: plan.child_height,
+        left_over: 0,
     }
 }
 
@@ -363,7 +372,15 @@ fn fund_stop(file: &SwapFile, tip: u64) -> Option<String> {
         return Some("the swap file is aborted".into());
     }
     let last = last_funding_tip(file);
-    (tip > last).then(|| format!("the last funding height has passed (tip {tip}, last funding tip {last})"))
+    if tip > last {
+        return Some(format!("the last funding height has passed (tip {tip}, last funding tip {last})"));
+    }
+    // F-30: enforce the engine's earliest funding height (`funding_opens_at`) so the wallet never locks NOID early.
+    let (opens_at, trial_bound) = crate::engine::funding_opens_at(file);
+    if tip.saturating_add(1) < opens_at {
+        return Some(crate::engine::too_early_to_fund_text(file, tip, opens_at, trial_bound));
+    }
+    None
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -438,8 +455,9 @@ pub fn fund(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
     }
     // Read the wallet's confirmed coins BEFORE the contract's instances so a funding mined between the two reads
     // cannot hide the spent coin while leaving the remaining coins selectable.
+    // L-LOW-6: pass `existing.output_slot` as `tracked_slot` so a dust flood cannot hide a recorded funding output.
     let view = reads.slots_by_owner(&own)?;
-    let (instances, _) = reads.root_instances(&file.public.opening_hex)?;
+    let (instances, _) = reads.root_instances_for_slot(&file.public.opening_hex, existing.as_ref().and_then(|r| r.output_slot))?;
 
     if !instances.is_empty() {
         let landed = existing.as_ref().is_some_and(|r| !all_unspent(r, &view.plain));
@@ -584,7 +602,7 @@ pub fn recover(env: &FlowEnv<'_>, fee: u64) -> Result<StepReport, WalletError> {
         let slots = reads.output_slots(&own, 1)?;
         let plan = build_recovery(RecoveryInputs { opening: &opening, instance: &instance, key: env.key, output_slot: slots[0], fee, epoch_anchor: anchor, call_height: child })?;
         let rec = SendRecord::from_recovery(digest, &plan, env.now);
-        Ok(Built { amount: plan.amount_out, fee: plan.fee, change: 0, target: plan.recipient.to_bech32(), inputs: 1, child_height: plan.call_height, record: rec })
+        Ok(Built { amount: plan.amount_out, fee: plan.fee, change: 0, target: plan.recipient.to_bech32(), inputs: 1, child_height: plan.call_height, record: rec, left_over: 0 })
     };
     drive(env, SendKind::Recover, &rpath, existing, tip, unspent, None, judge, build)
 }
@@ -650,25 +668,24 @@ pub fn sweep(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
         return Ok(StepReport::new(SendKind::Sweep, Outcome::Hold, why));
     }
     let unspent = existing.as_ref().is_some_and(|r| all_unspent(r, &view.plain));
-    let judge = || Ok((Outcome::Done, "the recorded sweep's coins are spent and final: the payout address has them".to_string()));
     let build = |fixed: Option<&SendRecord>| -> Result<Built, WalletError> {
         let (child, anchor) = height_and_anchor(&reads)?;
         if let Some(why) = rotation_hold(file, child) {
             return refuse(why);
         }
         let mut fee_for = |i: usize, o: usize| reads.fee_for(i, o);
-        let (inputs, fee, amount) = match fixed {
+        let (inputs, fee, amount, left_over) = match fixed {
             Some(rec) => {
                 let n = rec.inputs.len();
                 let total = rec.inputs.iter().try_fold(0u64, |a, s| a.checked_add(s.amount)).ok_or_else(|| WalletError::Refused("overflow".into()))?;
                 let fee = fee_for(n, 1)?;
                 let amount = total.checked_sub(fee).filter(|a| *a > 0).ok_or(WalletError::Funds { need: fee.saturating_add(1), have: total })?;
                 check_sweep_fee(fee, total)?;
-                (rec.inputs.clone(), fee, amount)
+                (rec.inputs.clone(), fee, amount, 0usize)
             }
             None => {
                 let s = select_for_sweep(&view.plain, &mut fee_for)?;
-                (s.inputs, s.fee, s.amount)
+                (s.inputs, s.fee, s.amount, s.left_over)
             }
         };
         let slots = reads.output_slots(&own, 1)?;
@@ -676,9 +693,79 @@ pub fn sweep(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
         if plan.change != 0 || plan.outputs.len() != 1 || plan.outputs[0].owner != payout {
             return Err(WalletError::Build("the built sweep is not one output to the payout address".into()));
         }
-        Ok(built_from_send(SendKind::Sweep, digest, &plan, &payout, env.now))
+        let mut built = built_from_send(SendKind::Sweep, digest, &plan, &payout, env.now);
+        built.left_over = left_over;
+        Ok(built)
     };
+    // F-10: when an earlier sweep record is spent and final (`Next::Judge`), check whether more spendable coins
+    // above the fee-share rule remain (e.g. >1,020 UTXOs or a late deposit). If so, retire the completed record
+    // (on submit) and sweep the remainder instead of stranding coins behind `Outcome::Done`.
+    let mut retired_note: Option<String> = None;
+    let mut existing = existing;
+    if let Some(rec) = &existing {
+        if next_step(rec, tip, unspent, None) == Next::Judge {
+            let mut fee_for = |i: usize, o: usize| reads.fee_for(i, o);
+            match select_for_sweep(&view.plain, &mut fee_for) {
+                Ok(_) => {
+                    let prev_txid = rec.txid.clone();
+                    let built = build(None)?;
+                    if env.submit {
+                        archive_record(&rpath, &prev_txid)?;
+                    }
+                    let mut rep = StepReport::new(SendKind::Sweep, Outcome::DryRun, "");
+                    rep.txid = Some(built.record.txid.clone());
+                    rep.built_now = true;
+                    rep.amount = Some(built.amount);
+                    rep.fee = Some(built.fee);
+                    rep.change = Some(built.change);
+                    rep.target = Some(built.target.clone());
+                    rep.inputs = Some(built.inputs);
+                    rep.child_height = Some(built.child_height);
+                    rep.notes.push(format!(
+                        "the previous sweep {prev_txid} is final and more spendable coins remain in the wallet: sweeping the remainder"
+                    ));
+                    if built.left_over > 0 {
+                        rep.notes.push(format!(
+                            "{} spendable coin(s) remain for another sweep (a single transaction spends at most {} coins); run `wallet sweep` again after this sweep is final",
+                            built.left_over,
+                            super::MAX_INPUTS
+                        ));
+                    }
+                    if !env.submit {
+                        rep.summary = format!(
+                            "dry run: the sweep transaction {} is built, proved and verified; nothing was written or sent",
+                            built.record.txid
+                        );
+                    } else {
+                        built.record.save(&rpath)?;
+                        let sub = submit_bytes(&built.record.txid, &built.record.intent_hex, env.nodes);
+                        rep.outcome = verdict_outcome(&sub);
+                        rep.summary = sub.describe();
+                        rep.submit = Some(sub);
+                    }
+                    if view.carriers > 0 {
+                        rep.notes.push(format!("{} native-asset carrier(s) are left in the wallet: the tool never spends them (import the wallet secret into the stock wallet to move them)", view.carriers));
+                    }
+                    return Ok(rep);
+                }
+                Err(e @ (WalletError::Rpc(_) | WalletError::Decode(_))) => return Err(e),
+                Err(_) => {
+                    if !view.plain.is_empty() {
+                        retired_note = Some(format!(
+                            "{} dust plain coin(s) remain in the wallet below the fee-share rule and are left unswept",
+                            view.plain.len()
+                        ));
+                    }
+                    existing = Some(rec.clone());
+                }
+            }
+        }
+    }
+    let judge = || Ok((Outcome::Done, "the recorded sweep's coins are spent and final: the payout address has them".to_string()));
     let mut rep = drive(env, SendKind::Sweep, &rpath, existing, tip, unspent, None, judge, build)?;
+    if let Some(note) = retired_note {
+        rep.notes.push(note);
+    }
     if view.carriers > 0 {
         rep.notes.push(format!("{} native-asset carrier(s) are left in the wallet: the tool never spends them (import the wallet secret into the stock wallet to move them)", view.carriers));
     }

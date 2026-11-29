@@ -388,7 +388,7 @@ fn alice_instance_problem_text(file: &SwapFile, noid: &NoidObservation) -> Optio
 /// The first Parano1d height at which Alice's `created` file offers the funding (`tip + 1 >=` it), and whether the trial start sets it.
 /// `H_create - D_offset`, so the NOID is never locked for more than `2 * D_offset` blocks (`D = H_create + D_offset`); and never below the trial
 /// start height, which `check_i5` enforces for `H_create` itself. Saturating: an `H_create` below `D_offset` gives the trial start.
-fn funding_opens_at(file: &SwapFile) -> (u64, bool) {
+pub fn funding_opens_at(file: &SwapFile) -> (u64, bool) {
     let by_window = file.public.params.h_create.saturating_sub(file.public.params.profile.gates().d_offset);
     if by_window >= params::TRIAL_START_HEIGHT {
         (by_window, false)
@@ -398,7 +398,7 @@ fn funding_opens_at(file: &SwapFile) -> (u64, bool) {
 }
 
 /// The wait reason of a `created` Alice file before the funding opens.
-fn too_early_to_fund_text(file: &SwapFile, tip: u64, opens_at: u64, trial_bound: bool) -> String {
+pub(crate) fn too_early_to_fund_text(file: &SwapFile, tip: u64, opens_at: u64, trial_bound: bool) -> String {
     let p = &file.public.params;
     if trial_bound {
         format!("too early to fund: the funding opens at height {opens_at} (tip {tip}), the trial start; no swap starts before it")
@@ -574,7 +574,7 @@ pub fn decide(file: &SwapFile, noid: &NoidObservation, eth: &EthObservation, now
     }
     // REVIEW-7 R7-5: say so when a reverted claim is reported by one node but the evidence (two nodes, when two are configured) is not enough.
     if file.role == Role::Alice {
-        if let Err(why) = reverted_claim_evidence(eth, alice_lock_id(file)) {
+        if let Err(why) = reverted_claim_evidence(file, eth, alice_lock_id(file)) {
             if !notes.contains(&why) {
                 notes.push(why);
             }
@@ -786,6 +786,13 @@ pub fn decide(file: &SwapFile, noid: &NoidObservation, eth: &EthObservation, now
                 group_thousands(floor),
                 group_thousands(file.public.params.max_fee_micronoid)
             ));
+        }
+        // L-05: warn when the Parano1d mempool scan was bounded/truncated so ClaimNoid/RefundNoid warn rather than stall.
+        if noid.mempool_scan_truncated {
+            notes.push(
+                "WARNING: the Parano1d mempool scan reached its entry or time budget and was truncated; not all pending contract calls may be visible (claim_noid and refund_noid are not stalled by this)"
+                    .to_string(),
+            );
         }
     }
     // The one choke point: nothing that spends or commits leaves here on guesswork.
@@ -1067,7 +1074,15 @@ fn spend_blocker(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: 
     };
     let (fresh_noid, fresh_eth, known): (bool, bool, Vec<(&str, bool)>) = match action {
         Action::Wait { .. } | Action::Abort { .. } => return None,
-        Action::FundNoid { .. } => (true, false, vec![("noid.epoch_anchor", noid.epoch_anchor.is_some())]),
+        Action::FundNoid { .. } => {
+            // F-03: fail closed on missing/unverified Ethereum state before Alice funds NOID.
+            let mut fields = vec![("noid.epoch_anchor", noid.epoch_anchor.is_some())];
+            if file.eth_key.is_some() {
+                fields.push(("eth.signer_nonce_latest", eth.signer_nonce_latest.is_some()));
+                fields.push(("eth.signer_nonce_pending", eth.signer_nonce_pending.is_some()));
+            }
+            (true, true, eth_common(fields))
+        }
         Action::RefundNoid { .. } | Action::ClaimNoid { .. } => (
             true,
             false,
@@ -1120,7 +1135,7 @@ fn spend_blocker(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: 
     if let Some((field, _)) = known.iter().find(|(_, ok)| !ok) {
         return Some(format!("{field} unknown"));
     }
-    if matches!(action, Action::LockEth { .. } | Action::RevealEth { .. } | Action::RefundEth { .. }) {
+    if matches!(action, Action::FundNoid { .. } | Action::LockEth { .. } | Action::RevealEth { .. } | Action::RefundEth { .. }) {
         if let Some(id) = eth.chain_id.filter(|id| *id != p.chain_id) {
             return Some(format!("eth.chain_id {id} is not the pinned chain {}", p.chain_id));
         }
@@ -1130,6 +1145,36 @@ fn spend_blocker(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: 
                 return Some("eth.contract_code_hash differs from the pinned one (T17)".into());
             }
             _ => {}
+        }
+    }
+    if matches!(action, Action::FundNoid { .. }) {
+        if let Some(err) = eth.second_error.as_deref() {
+            return Some(format!("the second Ethereum node could not be read ({err}): not funding until it can be checked (F-03)"));
+        }
+        if let Some(second) = eth.second.as_deref() {
+            if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
+                return Some(why);
+            }
+            match second.chain_id {
+                Some(id) if id == p.chain_id => {}
+                Some(id) => return Some(format!("the second eth node is on chain {id}, the swap is on {} (F-03)", p.chain_id)),
+                None => return Some("second eth node: chain_id unknown (F-03)".into()),
+            }
+            match (p.code_hash, second.contract_code_hash) {
+                (Some(pinned), Some(seen)) if pinned == seen => {}
+                (Some(_), Some(_)) => return Some("the second eth node shows other code at the contract address than the pinned one (F-03)".into()),
+                (_, None) => return Some("second eth node: contract_code_hash unknown (F-03)".into()),
+                (None, _) => return Some("no HTLC code hash is pinned in the swap file (T17)".into()),
+            }
+            if second.latest_timestamp == 0 {
+                return Some("second eth node: latest_timestamp unknown (F-03)".into());
+            }
+            if file.eth_key.is_some() && (second.signer_nonce_latest.is_none() || second.signer_nonce_pending.is_none()) {
+                return Some("second eth node: signer nonces unknown (F-03)".into());
+            }
+        }
+        if let Some(why) = eth_shows_swap_used_text(file, eth) {
+            return Some(why);
         }
     }
     // F7: the lock the action names must be visible in this very observation.
@@ -1451,12 +1496,21 @@ fn f5_gate(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: &EthOb
             return Some(why);
         }
     }
-    let eth_side = matches!(action, Action::LockEth { .. } | Action::RevealEth { .. });
+    let eth_side = matches!(action, Action::FundNoid { .. } | Action::LockEth { .. } | Action::RevealEth { .. });
     if eth_side {
         if file.public.params.profile == params::ProfileName::Rehearsal {
             notes.push("rehearsal: the eth head-time rule is skipped (a local automine chain makes no blocks while idle) (F5)".to_string());
-        } else if let Some(why) = eth_head_time_blocker(eth.latest_timestamp, now) {
-            return Some(why);
+        } else {
+            if let Some(why) = eth_head_time_blocker(eth.latest_timestamp, now) {
+                return Some(why);
+            }
+            if matches!(action, Action::FundNoid { .. }) {
+                if let Some(second) = eth.second.as_deref() {
+                    if let Some(why) = eth_head_time_blocker(second.latest_timestamp, now) {
+                        return Some(format!("second eth node: {why}"));
+                    }
+                }
+            }
         }
     }
     match action {
@@ -1701,17 +1755,27 @@ pub fn secret_may_be_public(file: &SwapFile) -> bool {
 /// late cutoff `T_reveal - DE`, not by the first-publication cutoff. `live.js` reads the same name.
 pub const REVEAL_REVERTED_SEEN: &str = "reveal_reverted_seen";
 
+/// L-06: when no second Ethereum observation is present, may the single primary node alone establish
+/// permanent reveal-evidence markers? Not when the profile requires a second node and `--single-node-ok` was not passed.
+fn single_eth_node_allowed(file: &SwapFile, eth: &EthObservation) -> bool {
+    !(file.public.params.profile.requires_second_node() && !eth.single_node_ok)
+}
+
 /// REVIEW-7 R7-5: is a reverted claim (`--reveal-tx`) established well enough to record [`REVEAL_REVERTED_SEEN`]? Each node's reading already
 /// passed the watcher's checks (our contract, the lock's receiver, the claim selector and lock id, a preimage that opens the lock word, a block that
 /// is on that node's canonical chain). On top of that, when a SECOND Ethereum node is configured (it answered, or it is `second_error`), both nodes
-/// must report the same reverted claim: one node alone cannot flip the late-cutoff switch. `Ok(true)` = record it; `Ok(false)` = no node reports
+/// must report the same reverted claim: one node alone cannot flip the late-cutoff switch. Under a profile that requires a second node (`production`,
+/// `sepolia`) without `--single-node-ok`, a single primary node alone cannot flip it either (L-06). `Ok(true)` = record it; `Ok(false)` = no node reports
 /// one; `Err(why)` = at least one node reports one but the evidence is not enough (said in the notes; it is re-read on every poll).
-fn reverted_claim_evidence(eth: &EthObservation, lock_id: Option<[u8; 32]>) -> Result<bool, String> {
+fn reverted_claim_evidence(file: &SwapFile, eth: &EthObservation, lock_id: Option<[u8; 32]>) -> Result<bool, String> {
     fn seen(e: &EthObservation, lock_id: Option<[u8; 32]>) -> Option<&crate::watch::RevertedClaim> {
         e.reverted_claim.as_ref().filter(|r| lock_id.is_none_or(|id| id == r.lock_id))
     }
     let first = seen(eth, lock_id);
     if eth.second.is_none() && eth.second_error.is_none() {
+        if first.is_some() && !single_eth_node_allowed(file, eth) {
+            return Err("--reveal-tx: the first Ethereum node reports a mined, reverted claim, but this profile requires a second Ethereum node (pass --eth-rpc twice, or --single-node-ok); not recording until confirmed".to_string());
+        }
         return Ok(first.is_some());
     }
     let second = eth.second.as_deref().and_then(|e| seen(e, lock_id));
@@ -1731,7 +1795,7 @@ fn reverted_claim_evidence(eth: &EthObservation, lock_id: Option<[u8; 32]>) -> R
 }
 
 /// Alice's lock id as far as her phase knows it.
-pub(crate) fn alice_lock_id(file: &SwapFile) -> Option<[u8; 32]> {
+pub fn alice_lock_id(file: &SwapFile) -> Option<[u8; 32]> {
     match &file.phase {
         Phase::Alice(p) => p.lock().map(|l| l.lock_id),
         Phase::Bob(_) => None,
@@ -1746,7 +1810,7 @@ fn note_reverted_reveal(file: &mut SwapFile, eth: &EthObservation, now: u64) {
     if file.role != Role::Alice || last_history(file, REVEAL_REVERTED_SEEN).is_some() {
         return;
     }
-    if reverted_claim_evidence(eth, alice_lock_id(file)) == Ok(true) {
+    if reverted_claim_evidence(file, eth, alice_lock_id(file)) == Ok(true) {
         file.log(REVEAL_REVERTED_SEEN, now);
         return;
     }
@@ -1822,7 +1886,7 @@ fn eth_pending_at_zero_agreed(file: &SwapFile, eth: &EthObservation, now: u64) -
                 && s.chain_id == Some(file.public.params.eth.chain_id)
                 && matches!((s.signer_nonce_latest, s.signer_nonce_pending), (Some(0), Some(p)) if p > 0)
         }
-        None => true,
+        None => single_eth_node_allowed(file, eth),
     };
     p1 && p2
 }
@@ -1855,7 +1919,7 @@ fn eth_mined_reveal_lock_still_open(file: &SwapFile, eth: &EthObservation, lock_
     }
     match eth.second.as_deref() {
         Some(s) => node_shows_reverted(s),
-        None => true,
+        None => single_eth_node_allowed(file, eth),
     }
 }
 
@@ -1876,8 +1940,9 @@ fn note_reveal_pending(file: &mut SwapFile, eth: &EthObservation, now: u64) {
     if eth.chain_id != Some(file.public.params.eth.chain_id) {
         return;
     }
-    // When a second Ethereum node is configured, a single primary node alone cannot flip the pending-reveal markers.
-    if eth.second_error.is_some() {
+    // When a second Ethereum node is configured, or required by the profile without `--single-node-ok` (L-06),
+    // a single primary node alone cannot flip the permanent pending-reveal markers.
+    if eth.second_error.is_some() || (eth.second.is_none() && !single_eth_node_allowed(file, eth)) {
         return;
     }
     let second_ok = eth.second.as_deref().map(|s| {
@@ -2527,11 +2592,15 @@ fn alice_action(
                     "a pending reveal of this lock carrying the secret is already in the Ethereum mempool; re-send with --replace at a higher fee cap instead of a plain second send".into(),
                 );
             }
-            // Review H1: once the secret may already be public (a reveal that was sent, mined, reorged or dropped), the reason for the
-            // `M_A` cutoff is gone (it protects a first publication that has no time to be final); what is left is to get a claim mined
-            // before `T_reveal`, so a re-send is allowed until `T_reveal - DE`.
+            // Review H1 / F-08: once the secret may already be public (a reveal that was sent, mined, reorged or dropped,
+            // or live agreed evidence of a reverted/pending reveal on this very tick before post-apply writes history),
+            // the reason for the `M_A` cutoff is gone (it protects a first publication that has no time to be final);
+            // what is left is to get a claim mined before `T_reveal`, so a re-send is allowed until `T_reveal - DE`.
+            let live_reveal_evidence = eth_mined_reveal_lock_still_open(file, eth, &lock.lock_id, now)
+                || reverted_claim_evidence(file, eth, Some(lock.lock_id)) == Ok(true)
+                || (file.eth_key.is_some() && eth.claimed.is_none() && eth_pending_at_zero_agreed(file, eth, now));
             let i2 = g.check_i2_eth(t_now, lock.t_reveal, true).or_else(|e| {
-                if reveal_may_have_been_sent(file) && t_now.saturating_add(g.de_s) <= lock.t_reveal {
+                if (reveal_may_have_been_sent(file) || live_reveal_evidence) && t_now.saturating_add(g.de_s) <= lock.t_reveal {
                     notes.push(format!(
                         "re-sending the reveal past the M_A cutoff: the secret may already be public, so only DE {} s before T_reveal {} count ({e})",
                         g.de_s, lock.t_reveal
@@ -4182,6 +4251,9 @@ fn eth_shows_swap_used_text(file: &SwapFile, eth: &EthObservation) -> Option<Str
     let seen = |o: &EthObservation| {
         o.claimed.is_some()
             || !o.other_claims.is_empty()
+            || o.pending_preimage.is_some()
+            || o.overlong_claim.is_some()
+            || o.reverted_claim.is_some()
             || (file.eth_key.is_some() && (o.signer_nonce_latest.is_some_and(|n| n > 0) || o.signer_nonce_pending.is_some_and(|n| n > 0)))
     };
     if seen(eth) || eth.second.as_deref().is_some_and(seen) {
@@ -4301,6 +4373,8 @@ fn tick_core(file: &mut SwapFile, noid: &NoidObservation, eth: &EthObservation, 
         file.log(entry.clone(), now);
     }
     let mut status = IntentStatus::None;
+    // F-08: also record reverted reveal evidence post-apply (when this tick advanced Alice into LockSeen/LockFinal).
+    note_reverted_reveal(file, eth, now);
     note_reveal_pending(file, eth, now);
     note_record_only_close(file, eth, now);
     if let Some(intent) = file.pending_intent.clone() {
@@ -4636,30 +4710,79 @@ pub fn cancel_intent_checked(
             }
         }
     }
+    let intent_lock_id = intent
+        .params
+        .get("lock_id")
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .or_else(|| match &file.phase {
+            Phase::Alice(p) => p.lock().map(|l| l.lock_id),
+            Phase::Bob(p) => p.lock().map(|l| l.lock_id),
+        });
     match intent.action.as_str() {
         "lock_eth" | "refund_eth" | "reveal_eth" => {
+            // F-09: observation staleness and head-time lag fail closed.
+            match eth.observed_at {
+                None => return Err("not cancelling: Ethereum observation time is unknown".into()),
+                Some(t) if t.abs_diff(now) > MAX_OBSERVATION_AGE_S => {
+                    return Err(format!(
+                        "not cancelling: Ethereum observation is stale (taken at {t}, now {now}, limit {MAX_OBSERVATION_AGE_S} s)"
+                    ));
+                }
+                Some(_) => {}
+            }
+            if file.public.params.profile != params::ProfileName::Rehearsal {
+                if eth.latest_timestamp == 0 {
+                    return Err("not cancelling: Ethereum latest block timestamp is unknown".into());
+                }
+                if let Some(why) = eth_head_time_blocker(eth.latest_timestamp, now) {
+                    return Err(format!("not cancelling: {why}"));
+                }
+            }
             if eth.chain_id != Some(file.public.params.eth.chain_id) {
                 return Err(format!(
                     "not cancelling: Ethereum chain id mismatch (observed {:?}, expected {})",
                     eth.chain_id, file.public.params.eth.chain_id
                 ));
             }
-            if let (Some(pinned), Some(seen)) = (file.public.params.eth.code_hash, eth.contract_code_hash) {
-                if pinned != seen {
+            match (file.public.params.eth.code_hash, eth.contract_code_hash) {
+                (Some(pinned), Some(seen)) if pinned == seen => {}
+                (Some(_), Some(_)) => {
                     return Err("not cancelling: Ethereum contract code hash does not match the pinned contract".into());
                 }
+                (Some(_), None) => {
+                    return Err("not cancelling: Ethereum contract code hash is unknown (cannot verify the pinned contract)".into());
+                }
+                (None, _) => {}
             }
             if let Some(err) = &eth.second_error {
                 return Err(format!("not cancelling: the second Ethereum node could not be read ({err})"));
             }
+            if eth.second.is_none() && file.public.params.profile.requires_second_node() && !eth.single_node_ok {
+                return Err(
+                    "not cancelling: a second Ethereum node is required before cancelling this intent (F5); pass --eth-rpc twice, or --single-node-ok to accept the risk"
+                        .into(),
+                );
+            }
             if let Some(second) = eth.second.as_deref() {
-                // Both nodes were read in the same poll: a second reading that is missing its time, or is far from the first one's, proves nothing.
+                // Both nodes were read in the same poll: a second reading that is missing its time, stale, or far from the first one's proves nothing.
+                if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
+                    return Err(format!("not cancelling: {why}"));
+                }
                 match (eth.observed_at, second.observed_at) {
-                    (_, None) => return Err("not cancelling: the second Ethereum node's observation has no time".into()),
                     (Some(a), Some(b)) if a.abs_diff(b) > MAX_OBSERVATION_AGE_S => {
                         return Err(format!("not cancelling: the two Ethereum nodes were read {} s apart (limit {MAX_OBSERVATION_AGE_S} s)", a.abs_diff(b)))
                     }
                     _ => {}
+                }
+                if file.public.params.profile != params::ProfileName::Rehearsal {
+                    if second.latest_timestamp == 0 {
+                        return Err("not cancelling: second Ethereum node latest block timestamp is unknown".into());
+                    }
+                    if let Some(why) = eth_head_time_blocker(second.latest_timestamp, now) {
+                        return Err(format!("not cancelling: second Ethereum node: {why}"));
+                    }
                 }
                 if second.chain_id != Some(file.public.params.eth.chain_id) {
                     return Err(format!(
@@ -4667,15 +4790,42 @@ pub fn cancel_intent_checked(
                         second.chain_id, file.public.params.eth.chain_id
                     ));
                 }
-                if let (Some(pinned), Some(seen)) = (file.public.params.eth.code_hash, second.contract_code_hash) {
-                    if pinned != seen {
+                match (file.public.params.eth.code_hash, second.contract_code_hash) {
+                    (Some(pinned), Some(seen)) if pinned == seen => {}
+                    (Some(_), Some(_)) => {
                         return Err("not cancelling: second Ethereum node contract code hash does not match the pinned contract".into());
                     }
+                    (Some(_), None) => {
+                        return Err("not cancelling: second Ethereum node contract code hash is unknown (cannot verify the pinned contract)".into());
+                    }
+                    (None, _) => {}
                 }
                 if intent.action == "lock_eth" {
                     if let Some(id) = expected_lock_id(file) {
                         if second.find_lock(&id).is_some() {
                             return Err(format!("not cancelling: the second Ethereum node shows lock {} on chain", short_id(&id)));
+                        }
+                    }
+                } else if intent.action == "reveal_eth" {
+                    if let Some(id) = intent_lock_id {
+                        let claimed_or_closed = second.claimed.as_ref().is_some_and(|c| c.lock_id == id)
+                            || second.find_lock(&id).is_some_and(|l| l.claimed || l.refunded);
+                        if claimed_or_closed {
+                            return Err(format!(
+                                "not cancelling: the second Ethereum node shows reveal/lock {} already claimed or refunded",
+                                short_id(&id)
+                            ));
+                        }
+                    }
+                } else if intent.action == "refund_eth" {
+                    if let Some(id) = intent_lock_id {
+                        let closed = second.refunded.as_ref().is_some_and(|r| r.lock_id == id)
+                            || second.find_lock(&id).is_some_and(|l| l.refunded || l.claimed);
+                        if closed {
+                            return Err(format!(
+                                "not cancelling: the second Ethereum node shows lock {} already refunded or claimed",
+                                short_id(&id)
+                            ));
                         }
                     }
                 }
@@ -4691,6 +4841,16 @@ pub fn cancel_intent_checked(
                         return Err(format!(
                             "not cancelling: the second Ethereum node's signer nonces are unknown (latest {latest:?}, pending {pending:?}), so a pending send cannot be ruled out"
                         ))
+                    }
+                }
+                if intent.action == "reveal_eth" {
+                    if let Some(id) = intent_lock_id {
+                        if second.pending_preimage.as_ref().is_some_and(|p| p.lock_id == id) {
+                            return Err(format!(
+                                "not cancelling: the second Ethereum node shows a pending reveal for lock {}",
+                                short_id(&id)
+                            ));
+                        }
                     }
                 }
             }
@@ -4709,30 +4869,125 @@ pub fn cancel_intent_checked(
                 }
             }
         }
-        // CHAOS F-15: a funding that sits in the mempool (or that a reorg put back there) is not an instance yet; cancelling would let
-        // the next tick print a SECOND funding.
-        "fund_noid" => match noid.funding_pending {
-            Some(true) => {
-                return Err(
-                    "not cancelling: a funding transaction for our contract root is in the Parano1d mempool; that may be this intent's send. Wait until it is included or dropped (CHAOS F-15)"
-                        .into(),
-                )
+        // CHAOS F-15 / F-09: a funding that sits in the mempool (or that a reorg put back there) is not an instance yet; cancelling would let
+        // the next tick print a SECOND funding. Check freshness, tip lag, and second Parano1d node agreement as well.
+        "fund_noid" | "refund_noid" => {
+            match noid.observed_at {
+                None => return Err("not cancelling: Parano1d observation time is unknown".into()),
+                Some(t) if t.abs_diff(now) > MAX_OBSERVATION_AGE_S => {
+                    return Err(format!(
+                        "not cancelling: Parano1d observation is stale (taken at {t}, now {now}, limit {MAX_OBSERVATION_AGE_S} s)"
+                    ));
+                }
+                Some(_) => {}
             }
-            Some(false) => {}
-            None if wallet_checked => {}
-            None => {
-                return Err(
-                    "not cancelling: the node cannot say whether a funding for our contract root is waiting in its mempool (it lists the opening only for calls on an existing instance). Look at the wallet's pending transactions; if nothing is pending, run again with --i-checked-the-wallet (CHAOS F-15)"
-                        .into(),
-                )
+            if let Some(why) = noid_tip_time_blocker(noid.tip_time, now) {
+                return Err(format!("not cancelling: {why}"));
             }
-        },
-        "refund_noid" if !noid.pending_calls.is_empty() => {
-            return Err(format!(
-                "not cancelling: {} call(s) on our instance sit in the Parano1d mempool ({}); that may be this refund. Wait until it is included or evicted (REVIEW-3 F3)",
-                noid.pending_calls.len(),
-                noid.pending_calls.iter().map(|c| c.txid.as_str()).collect::<Vec<_>>().join(", ")
-            ))
+            if let Some(err) = &noid.second_error {
+                return Err(format!("not cancelling: the second Parano1d node could not be read ({err})"));
+            }
+            if noid.second.is_none() && file.public.params.profile.requires_second_node() && !noid.single_node_ok {
+                return Err(
+                    "not cancelling: a second Parano1d node is required before cancelling this intent (F5); pass --noid-rpc twice, or --single-node-ok to accept the risk"
+                        .into(),
+                );
+            }
+            if let Some(second) = noid.second.as_deref() {
+                if let Some(why) = second_stale("noid (second node)", second.observed_at, now) {
+                    return Err(format!("not cancelling: {why}"));
+                }
+                match (noid.observed_at, second.observed_at) {
+                    (Some(a), Some(b)) if a.abs_diff(b) > MAX_OBSERVATION_AGE_S => {
+                        return Err(format!("not cancelling: the two Parano1d nodes were read {} s apart (limit {MAX_OBSERVATION_AGE_S} s)", a.abs_diff(b)))
+                    }
+                    _ => {}
+                }
+                if let Some(why) = noid_tip_time_blocker(second.tip_time, now) {
+                    return Err(format!("not cancelling: second Parano1d node: {why}"));
+                }
+            }
+            if intent.action == "fund_noid" {
+                if noid.instances_truncated {
+                    return Err("not cancelling: the Parano1d contract root instance list was truncated, so a funded instance cannot be ruled out".into());
+                }
+                if let Some(second) = noid.second.as_deref() {
+                    if second.instances_truncated {
+                        return Err("not cancelling: the second Parano1d node's contract root instance list was truncated, so a funded instance cannot be ruled out".into());
+                    }
+                    if second.instance.is_some() || !second.all_instances().is_empty() {
+                        return Err("not cancelling: the second Parano1d node already shows an instance at our contract root".into());
+                    }
+                    match second.funding_pending {
+                        Some(true) => {
+                            return Err(
+                                "not cancelling: the second Parano1d node shows a funding transaction for our contract root in its mempool"
+                                    .into(),
+                            );
+                        }
+                        Some(false) => {}
+                        None if wallet_checked => {}
+                        None => {
+                            return Err(
+                                "not cancelling: the second Parano1d node cannot say whether a funding is waiting in its mempool; run again with --i-checked-the-wallet (CHAOS F-15)"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                match noid.funding_pending {
+                    Some(true) => {
+                        return Err(
+                            "not cancelling: a funding transaction for our contract root is in the Parano1d mempool; that may be this intent's send. Wait until it is included or dropped (CHAOS F-15)"
+                                .into(),
+                        )
+                    }
+                    Some(false) => {}
+                    None if wallet_checked => {}
+                    None => {
+                        return Err(
+                            "not cancelling: the node cannot say whether a funding for our contract root is waiting in its mempool (it lists the opening only for calls on an existing instance). Look at the wallet's pending transactions; if nothing is pending, run again with --i-checked-the-wallet (CHAOS F-15)"
+                                .into(),
+                        )
+                    }
+                }
+            } else {
+                // refund_noid
+                if noid.mempool_scan_truncated {
+                    return Err("not cancelling: the Parano1d mempool scan was truncated, so a pending refund call cannot be ruled out".into());
+                }
+                if !noid.pending_calls.is_empty() {
+                    return Err(format!(
+                        "not cancelling: {} call(s) on our instance sit in the Parano1d mempool ({}); that may be this refund. Wait until it is included or evicted (REVIEW-3 F3)",
+                        noid.pending_calls.len(),
+                        noid.pending_calls.iter().map(|c| c.txid.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                if let Some(second) = noid.second.as_deref() {
+                    if second.mempool_scan_truncated {
+                        return Err("not cancelling: the second Parano1d node's mempool scan was truncated, so a pending refund call cannot be ruled out".into());
+                    }
+                    if !second.pending_calls.is_empty() {
+                        return Err(format!(
+                            "not cancelling: the second Parano1d node shows {} pending call(s) on our instance in its mempool ({})",
+                            second.pending_calls.len(),
+                            second.pending_calls.iter().map(|c| c.txid.as_str()).collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                    let gone_on_second = if let Some(r) = intent.params.get("recovery_instance") {
+                        let (slot, creation) = (r.get("slot_index").and_then(Value::as_u64), r.get("creation_id").and_then(Value::as_u64));
+                        !second
+                            .all_instances()
+                            .iter()
+                            .any(|v| Some(u64::from(v.instance.slot_index)) == slot && Some(v.instance.creation_id) == creation)
+                    } else {
+                        our_instance_gone(file, second)
+                    };
+                    if gone_on_second {
+                        return Err("not cancelling: the second Parano1d node shows the instance is already gone (the refund may have landed)".into());
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -5267,9 +5522,17 @@ mod tests {
         let file = alice_file(&s);
         let tip = file.public.params.h_create;
         let n = noid_at(tip);
+        let clean_eth = |file: &SwapFile| {
+            let mut e = eth_at(1, 1_000);
+            if file.eth_key.is_some() {
+                e.signer_nonce_latest = Some(0);
+                e.signer_nonce_pending = Some(0);
+            }
+            e
+        };
         let guarded = |file: &SwapFile, eth: &EthObservation| {
-            // `decide` gives the funding its phase leads to; the guard is what reads the Ethereum observation.
-            let mut d = decide(file, &n, &eth_at(1, 1_000), 1_000);
+            // `decide` gives the funding its phase leads to on a clean ETH observation; the guard is what reads `eth`.
+            let mut d = decide(file, &n, &clean_eth(file), 1_000);
             assert_eq!(d.action, FUND);
             guard_fund_noid(file, &n, eth, &mut d);
             d.action
@@ -5285,6 +5548,16 @@ mod tests {
         let mut eth = eth_at(1, 1_000);
         eth.claimed = Some(EthClaimed { lock_id: [3; 32], preimage: [2; 32], block_number: 1, tx_hash: [1; 32] });
         assert!(is_wait(&guarded(&file, &eth)), "claimed");
+        // F-03: pending_preimage, overlong_claim, and reverted_claim also block funding.
+        let mut eth = eth_at(1, 1_000);
+        eth.pending_preimage = Some(crate::watch::PendingPreimage { lock_id: [3; 32], preimage: [2; 32], tx_hash: [1; 32] });
+        assert!(is_wait(&guarded(&file, &eth)), "pending_preimage");
+        let mut eth = eth_at(1, 1_000);
+        eth.overlong_claim = Some(crate::watch::PendingPreimage { lock_id: [3; 32], preimage: [2; 32], tx_hash: [1; 32] });
+        assert!(is_wait(&guarded(&file, &eth)), "overlong_claim");
+        let mut eth = eth_at(1, 1_000);
+        eth.reverted_claim = Some(crate::watch::RevertedClaim { lock_id: [3; 32], preimage: [2; 32], tx_hash: [1; 32], block_number: 1 });
+        assert!(is_wait(&guarded(&file, &eth)), "reverted_claim");
         // a nonce above 0 of the swap key, latest or pending, on the first node or the second one, counts only for a file with a swap key
         let mut with_key = alice_file(&s);
         with_key.eth_key = Some(crate::swapfile::EthKeyRecord { address: String::new(), secret: with_key.secret.clone().unwrap(), payout: String::new() });
@@ -5296,6 +5569,20 @@ mod tests {
         eth.signer_nonce_latest = Some(0);
         eth.signer_nonce_pending = Some(1);
         assert!(is_wait(&guarded(&with_key, &eth)), "pending nonce 1");
+        // F-03: direct `decide` fails closed on missing nonces (when eth_key is set), wrong chain_id, wrong/missing code_hash, second_error, and head lag.
+        assert!(matches!(decide(&with_key, &n, &eth_at(1, 1_000), 1_000).action, Action::Wait { reason } if reason.contains("signer_nonce_latest")), "missing signer nonce");
+        let mut wrong_chain = clean_eth(&file);
+        wrong_chain.chain_id = Some(999);
+        assert!(matches!(decide(&file, &n, &wrong_chain, 1_000).action, Action::Wait { reason } if reason.contains("chain_id")));
+        let mut wrong_code = clean_eth(&file);
+        wrong_code.contract_code_hash = Some([0xff; 32]);
+        assert!(matches!(decide(&file, &n, &wrong_code, 1_000).action, Action::Wait { reason } if reason.contains("contract_code_hash")));
+        let mut sec_err = clean_eth(&file);
+        sec_err.second_error = Some("timeout".into());
+        assert!(matches!(decide(&file, &n, &sec_err, 1_000).action, Action::Wait { reason } if reason.contains("second Ethereum node")));
+        let mut lag_eth = clean_eth(&file);
+        lag_eth.latest_timestamp = 1_000 - MAX_ETH_HEAD_LAG_S - 1;
+        assert!(matches!(decide(&file, &n, &lag_eth, 1_000).action, Action::Wait { reason } if reason.contains("trails the clock")));
         let mut eth = eth_at(1, 1_000);
         let mut second = eth_at(1, 1_000);
         second.signer_nonce_latest = Some(1);
@@ -5560,21 +5847,28 @@ mod tests {
         let d = super::decide(&file, &noid_at(300_001), &eth_at(1, 1_000), 1_000);
         assert_eq!(d.action, Action::Wait { reason: "noid.observed_at unknown".into() });
         assert!(d.notes.iter().any(|n| n.contains("not fund_noid") && n.contains("fail closed")), "{:?}", d.notes);
-        // Fresh but with the anchor missing: named.
+        // Fresh noid but raw eth: F-03 fails closed on missing eth.observed_at.
         let mut n = noid_at(300_001);
         n.observed_at = Some(1_000);
         n.tip_time = Some(1_000); // REVIEW-3 F5: an unknown header time would block the spend; this test is about the others
         let d = super::decide(&file, &n, &eth_at(1, 1_000), 1_000);
+        assert_eq!(d.action, Action::Wait { reason: "eth.observed_at unknown".into() });
+        // With fresh, pinned eth and missing anchor: named.
+        let mut good_eth = eth_at(1, 1_000);
+        good_eth.observed_at = Some(1_000);
+        good_eth.chain_id = Some(file.public.params.eth.chain_id);
+        good_eth.contract_code_hash = file.public.params.eth.code_hash;
+        let d = super::decide(&file, &n, &good_eth, 1_000);
         assert_eq!(d.action, Action::Wait { reason: "noid.epoch_anchor unknown".into() });
         n.epoch_anchor = Some([7; 32]);
-        assert_eq!(super::decide(&file, &n, &eth_at(1, 1_000), 1_000).action, Action::FundNoid { amount_micronoid: 10_000_000 });
+        assert_eq!(super::decide(&file, &n, &good_eth, 1_000).action, Action::FundNoid { amount_micronoid: 10_000_000 });
         // 121 s old (or 121 s in the future) is stale; 120 s is not.
         n.observed_at = Some(1_000 - MAX_OBSERVATION_AGE_S - 1);
-        assert!(matches!(super::decide(&file, &n, &eth_at(1, 1_000), 1_000).action, Action::Wait { reason } if reason.contains("stale")));
+        assert!(matches!(super::decide(&file, &n, &good_eth, 1_000).action, Action::Wait { reason } if reason.contains("stale")));
         n.observed_at = Some(1_000 + MAX_OBSERVATION_AGE_S + 1);
-        assert!(matches!(super::decide(&file, &n, &eth_at(1, 1_000), 1_000).action, Action::Wait { reason } if reason.contains("stale")));
+        assert!(matches!(super::decide(&file, &n, &good_eth, 1_000).action, Action::Wait { reason } if reason.contains("stale")));
         n.observed_at = Some(1_000 - MAX_OBSERVATION_AGE_S);
-        assert_eq!(super::decide(&file, &n, &eth_at(1, 1_000), 1_000).action.kind(), "fund_noid");
+        assert_eq!(super::decide(&file, &n, &good_eth, 1_000).action.kind(), "fund_noid");
         // An abort is not held back by a missing timestamp (nothing is spent).
         let late = noid_at(300_080);
         assert!(matches!(super::decide(&file, &late, &eth_at(1, 1_000), 1_000).action, Action::Abort { .. }));

@@ -484,6 +484,10 @@ pub struct NoidObservation {
     /// Mempool entries whose `contract_opening_hex` equals our opening.
     #[serde(default)]
     pub pending_calls: Vec<PendingCall>,
+    /// L-05: the mempool entry scan reached its entry cap or wall-clock time budget before inspecting every
+    /// single-page mempool transaction, so `pending_calls` may be partial. `ClaimNoid`/`RefundNoid` warn rather than stall.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mempool_scan_truncated: bool,
     /// `getTx` for the txid the engine is tracking (our own claim or refund), if confirmed.
     pub confirmed_tx: Option<ConfirmedTx>,
     /// Whether the tracked txid is still in the mempool (`getMempoolEntry` non-null).
@@ -527,7 +531,7 @@ pub struct NoidObservation {
     /// Never a disagreement, a remembered detection or the alert latch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledge_producer_share: Option<u64>,
-    /// Exactly one `--noid-rpc` was given and its host is loopback (`127.0.0.1`, `localhost`, `[::1]`): the person's own node. Read only by the acknowledgement.
+    /// Exactly one `--noid-rpc` was given and its host is a literal loopback IP (`127.0.0.1` or `[::1]`): the person's own node. Read only by the acknowledgement.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_node_loopback: bool,
     /// T21-13: the producer-differs marker beside Bob's swap file (`crate::producer_marker`): an earlier tick saw the two nodes name different

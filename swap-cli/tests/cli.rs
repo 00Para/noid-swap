@@ -314,9 +314,15 @@ fn intent_command_shows_and_cancels_through_the_binary() {
     let (ok, _, err) = run(bin().args(["intent", b.to_str().unwrap(), "--cancel"]));
     assert!(!ok && err.contains("exactly one of --noid-fixture"), "{err}");
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/");
-    // REVIEW-3 F3: a recording that cannot say what the signer has pending (no eth_getTransactionCount) refuses the cancel.
+    // F-09: under production, cancelling an ETH intent with a single node without `--single-node-ok` is refused.
     let (ok, _, err) = run(bin().args([
         "intent", b.to_str().unwrap(), "--cancel",
+        "--noid-fixture", &format!("{root}parano1d/idle.json"), "--eth-fixture", &format!("{root}eth/locked.json"), "--now", "1794312000",
+    ]));
+    assert!(!ok && err.contains("second Ethereum node is required"), "{err}");
+    // REVIEW-3 F3: a recording that cannot say what the signer has pending (no eth_getTransactionCount) refuses the cancel.
+    let (ok, _, err) = run(bin().args([
+        "intent", b.to_str().unwrap(), "--cancel", "--single-node-ok",
         "--noid-fixture", &format!("{root}parano1d/idle.json"), "--eth-fixture", &format!("{root}eth/locked.json"), "--now", "1794312000",
     ]));
     assert!(!ok && err.contains("nonces are unknown"), "{err}");
@@ -335,14 +341,14 @@ fn intent_command_shows_and_cancels_through_the_binary() {
     };
     let busy = with_nonces("eth-busy.json", "0x5", "0x6");
     let (ok, _, err) = run(bin().args([
-        "intent", b.to_str().unwrap(), "--cancel",
+        "intent", b.to_str().unwrap(), "--cancel", "--single-node-ok",
         "--noid-fixture", &format!("{root}parano1d/idle.json"), "--eth-fixture", busy.to_str().unwrap(), "--now", "1794312000",
     ]));
     assert!(!ok && err.contains("pending nonce 6 > latest nonce 5"), "{err}");
     assert!(SwapFile::load(&b).unwrap().pending_intent.is_some());
     let quiet = with_nonces("eth-quiet.json", "0x5", "0x5");
     let (ok, out, err) = run(bin().args([
-        "intent", b.to_str().unwrap(), "--cancel",
+        "intent", b.to_str().unwrap(), "--cancel", "--single-node-ok",
         "--noid-fixture", &format!("{root}parano1d/idle.json"), "--eth-fixture", quiet.to_str().unwrap(), "--now", "1794312000",
     ]));
     assert!(ok, "{err}");
@@ -352,7 +358,7 @@ fn intent_command_shows_and_cancels_through_the_binary() {
     // The lock file sits next to the swap file and a second cancel has nothing to cancel.
     assert!(dir.path().join("b.swap.json.lock").exists());
     let (ok, _, err) = run(bin().args([
-        "intent", b.to_str().unwrap(), "--cancel",
+        "intent", b.to_str().unwrap(), "--cancel", "--single-node-ok",
         "--noid-fixture", &format!("{root}parano1d/idle.json"), "--eth-fixture", quiet.to_str().unwrap(), "--now", "1794312000",
     ]));
     assert!(!ok && err.contains("no pending intent"), "{err}");
@@ -541,4 +547,171 @@ fn tick_apply_before_h_create_records_the_funding_intent_and_the_next_tick_holds
         assert_eq!(v["intent"]["status"], "held", "{out}");
         assert!(v["action"]["reason"].as_str().unwrap().contains("intent fund_noid pending"), "{out}");
     }
+}
+
+/// F-05 residual: `self-test` rejects passing both `--call-height` and `--noid-rpc`, auto-selects `curl` for
+/// `https://` when `--transport` is not explicitly given, and fetches tip height via lightweight `paranoid_blockCount`.
+#[cfg(unix)]
+#[test]
+fn f05_self_test_rejects_conflicting_flags_and_auto_uses_curl_block_count_for_https() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().join("bob-pos.swap.json");
+    let secret = Secret::from_bytes(swap_cli::htlc_harness::seq_bytes(0x61));
+    let cast = swap_cli::htlc_harness::Cast::new();
+    let mut eth = example_public(&secret, Variant::Raw).params.eth;
+    eth.lock_kind = swap_cli::secret::LockKind::Poseidon;
+    eth.code_hash = Some(swap_cli::params::HTLC_POSEIDON_V2_CODE_HASH);
+    let public = swap_cli::swapfile::SwapPublic::build(
+        &secret,
+        Variant::Raw,
+        &cast.alice,
+        &cast.bob,
+        10_000_000,
+        5_800,
+        300_000,
+        eth,
+    )
+    .unwrap();
+    let file = swap_cli::swapfile::example_bob_file(public, 1).unwrap();
+    file.save(&b).unwrap();
+
+    // 1. Reject both --call-height and --noid-rpc.
+    let (ok, _, err) = run(bin().args([
+        "self-test",
+        b.to_str().unwrap(),
+        "--call-height",
+        "300010",
+        "--noid-rpc",
+        "https://node.example/rpc",
+    ]));
+    assert!(!ok && err.contains("not both"), "{err}");
+
+    // 2. With --noid-rpc https://... and NO --transport flag, auto-selects curl and calls ONLY paranoid_blockCount.
+    let log_file = dir.path().join("curl-body.log");
+    let fake_curl = dir.path().join("fake-curl.sh");
+    let script = format!(
+        "#!/bin/sh\ncat > '{}'\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":300041}}\\n'\n",
+        log_file.display()
+    );
+    std::fs::write(&fake_curl, script).unwrap();
+    std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (ok, out, err) = run(bin().args([
+        "self-test",
+        b.to_str().unwrap(),
+        "--noid-rpc",
+        "https://node.example/rpc",
+        "--curl-path",
+        fake_curl.to_str().unwrap(),
+    ]));
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["client_r_selftest"], "passed", "{out}");
+    assert_eq!(v["call_height"], 300_042, "tip 300041 + 1 = 300042: {out}");
+    let req_body = std::fs::read_to_string(&log_file).unwrap();
+    assert!(req_body.contains("paranoid_blockCount"), "{req_body}");
+}
+
+/// L-LOW-6: `tick --apply` runs `reveal_sidecar::note_sidecar` post-apply as well as pre-apply so a tick that
+/// advances Alice from `FundingFinal` into `LockSeen`/`LockFinal` records `REVEAL_SIDECAR_SEEN` on that very tick.
+#[test]
+fn l_low_6_tick_apply_records_reveal_sidecar_post_apply_when_lock_is_first_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/");
+    let secret = Secret::from_bytes(swap_cli::htlc_harness::seq_bytes(0x77));
+    let cast = swap_cli::htlc_harness::Cast::new();
+    let bob_sender: [u8; 20] = hex::decode("70997970c51812dc3a010c7d01b50e0d17dc79c8").unwrap().try_into().unwrap();
+    let alice_receiver: [u8; 20] = hex::decode("3c44cdddb6a900fa2b585dd299e03d12fa4293bc").unwrap().try_into().unwrap();
+    let amount_wei: u128 = 10_000_000_000_000_000;
+    let eth_params = swap_cli::swapfile::EthParams {
+        chain_id: 1,
+        contract: hex::decode("5fbdb2315678afecb367f032d93f642f64180aa3").unwrap().try_into().unwrap(),
+        code_hash: Some(swap_cli::params::HTLC_CODE_HASH),
+        lock_kind: swap_cli::secret::LockKind::Sha256,
+        amount_wei,
+        alice_receiver,
+        bob_sender,
+    };
+    let public = swap_cli::swapfile::SwapPublic::build(
+        &secret,
+        Variant::Raw,
+        &cast.alice,
+        &cast.bob,
+        10_000_000,
+        5_800,
+        300_000,
+        eth_params,
+    )
+    .unwrap();
+    let lock_id = swap_cli::watch::eth::compute_lock_id(&bob_sender, &alice_receiver, amount_wei, &public.hashlock, 1_893_463_200);
+    let lock_id_hex = hex::encode(lock_id);
+    let hashlock_hex = hex::encode(public.hashlock);
+
+    // Customize fixtures/eth/locked.json with this swap's non-test-vector hashlock and lockId.
+    let raw_eth_fixture = std::fs::read_to_string(format!("{root}eth/locked.json")).unwrap();
+    let custom_eth_fixture = raw_eth_fixture
+        .replace("630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd", &hashlock_hex)
+        .replace("d767c0233cc9e31683a3cf13d5d4d3217d51e5a6c9624aa50daa7f23e795bb50", &lock_id_hex);
+    let eth_fixture_path = dir.path().join("eth-locked.json");
+    std::fs::write(&eth_fixture_path, custom_eth_fixture).unwrap();
+
+    let mut alice = swap_cli::swapfile::SwapFile::new_alice(
+        public,
+        &secret,
+        &swap_cli::swapfile::Passphrase::new("test-passphrase-1234"),
+        &swap_cli::swapfile::KdfParams::fast_for_tests(),
+        1,
+    )
+    .unwrap();
+    let inst = swap_cli::watch::NoidInstance { slot_index: 1, creation_id: 1, amount_micronoid: alice.public.params.amount_micronoid };
+    alice.apply(&swap_cli::state::Event::NoidInstanceSeen { instance: inst.clone(), tip: 300_005 }, 2).unwrap();
+    alice.apply(&swap_cli::state::Event::NoidFundingFinal { tip: 300_023 }, 3).unwrap();
+    assert_eq!(alice.phase.name(), "funding_final");
+    let a_path = dir.path().join("alice.swap.json");
+    alice.save(&a_path).unwrap();
+
+    // Place a matching reveal sidecar beside alice.swap.json BEFORE the tick that discovers the lock.
+    let sidecar_path = swap_cli::reveal_sidecar::path_for(&a_path);
+    std::fs::write(
+        &sidecar_path,
+        format!(r#"{{"version":1,"lock_id":"{lock_id_hex}","tx_hash":null,"at":1893456060}}"#),
+    )
+    .unwrap();
+
+    // Build a matching Parano1d fixture at tip 300025 with fresh header timestamp.
+    let noid_fixture_path = dir.path().join("noid-funded.json");
+    let mut noid_fx: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}parano1d/idle.json")).unwrap()).unwrap();
+    let calls = noid_fx["calls"].as_array_mut().unwrap();
+    for c in calls.iter_mut() {
+        if c["method"] == "paranoid_blockCount" {
+            c["result"] = serde_json::json!(300_025);
+        }
+        if c["method"] == "paranoid_getObjectInstances" {
+            c.as_object_mut().unwrap().remove("params");
+            c["result"]["height"] = serde_json::json!(300_025);
+        }
+    }
+    calls.push(serde_json::json!({"method": "paranoid_getBlockHeader", "result": {"height": 300_025, "timestamp": 1_893_456_090}}));
+    std::fs::write(&noid_fixture_path, noid_fx.to_string()).unwrap();
+
+    let (ok, out, err) = run(bin().args([
+        "tick",
+        a_path.to_str().unwrap(),
+        "--apply",
+        "--single-node-ok",
+        "--noid-fixture",
+        noid_fixture_path.to_str().unwrap(),
+        "--eth-fixture",
+        eth_fixture_path.to_str().unwrap(),
+        "--now",
+        "1893456100",
+    ]));
+    assert!(ok, "{err}\n{out}");
+    let saved = SwapFile::load(&a_path).unwrap();
+    assert!(matches!(saved.phase, swap_cli::state::Phase::Alice(swap_cli::state::AlicePhase::LockSeen { .. } | swap_cli::state::AlicePhase::LockFinal { .. })), "{}", saved.phase.name());
+    assert!(
+        saved.history.iter().any(|h| h.event == swap_cli::engine::REVEAL_SIDECAR_SEEN),
+        "post-apply note_sidecar must record REVEAL_SIDECAR_SEEN on the first tick that sees the lock: {:?}",
+        saved.history
+    );
 }

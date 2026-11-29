@@ -682,6 +682,7 @@ fn f15_a_fund_noid_intent_cannot_be_cancelled_while_a_funding_sits_in_the_mempoo
     let out = tick_apply(&mut alice, &n, &e, now, true).unwrap();
     assert_eq!(out.decision.action.kind(), "fund_noid");
     let later = now + 3_600;
+    s.world.borrow_mut().eth_time = later;
     // The funding is in the node's mempool (a reorg put it back): the node says so.
     s.world.borrow_mut().funding_pending = Some(s.public.params.amount_micronoid);
     let (n, e, _) = observe(&s);
@@ -696,6 +697,9 @@ fn f15_a_fund_noid_intent_cannot_be_cancelled_while_a_funding_sits_in_the_mempoo
     // A node that cannot say (every real one): refused, unless the operator vouches for the wallet.
     let mut blind = n.clone();
     blind.funding_pending = None;
+    if let Some(sec) = blind.second.as_deref_mut() {
+        sec.funding_pending = None;
+    }
     let err = cancel_intent(&mut alice.clone(), &blind, &e, later).unwrap_err();
     assert!(err.contains("--i-checked-the-wallet"), "{err}");
     cancel_intent_checked(&mut alice, &blind, &e, later, true).unwrap();

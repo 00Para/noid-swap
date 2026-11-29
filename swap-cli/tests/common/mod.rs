@@ -306,6 +306,7 @@ impl World {
                 .iter()
                 .map(|t| PendingCall { txid: t.txid.clone(), fee_micronoid: t.fee, admitted_height: t.admitted })
                 .collect(),
+            mempool_scan_truncated: false,
             confirmed_tx: tracked.and_then(|t| {
                 self.confirmed.get(t).map(|h| swap_cli::watch::ConfirmedTx { txid: t.to_string(), height: *h })
             }),

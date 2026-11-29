@@ -315,6 +315,7 @@ pub fn check_swap_params(
 /// The same guard applied to a compiled opening (defence in depth: checks what
 /// will actually be committed, not what was typed).
 pub fn check_opening(opening: &ObjectOpening) -> Result<(), GuardError> {
+    use noid_core::{Block128, TowerField as _};
     use noid_tx::experimental_object::policy::{CLAIM_CLOSE, RECOVERY_CLOSE};
     check_swap_params(&opening.claim_authority, &opening.claim_recipient, opening.rules.max_fee)?;
     if opening.recovery_authority == opening.claim_authority || opening.recovery_recipient == opening.claim_authority {
@@ -336,8 +337,12 @@ pub fn check_opening(opening: &ObjectOpening) -> Result<(), GuardError> {
     if opening.rules.max_payout != 0 || opening.rules.min_retained != 0 {
         return Err(GuardError::BadParams("close-only HTLC must have max_payout == 0 and min_retained == 0".into()));
     }
-    // The program itself: an opening that carries the right authorities, modes and rules but another instruction list is not this HTLC.
-    // It is compared with the program `contracts/htlc.pruv` (or `htlc_v2.pruv`) compiles to for the opening's own parameters.
+    if opening.state != Block128::ZERO {
+        return Err(GuardError::BadParams("initial contract state must be zero".into()));
+    }
+    // The program itself (and every field of the opening): an opening that carries the right authorities, modes and rules
+    // but another instruction list or non-zero initial state is not this HTLC.
+    // It is compared whole with what `contracts/htlc.pruv` (or `htlc_v2.pruv`) compiles to for the opening's own parameters.
     let params = serde_json::json!({
         "hashlock_authority": opening.claim_authority.to_bech32(),
         "receiver": opening.claim_recipient.to_bech32(),
@@ -345,8 +350,8 @@ pub fn check_opening(opening: &ObjectOpening) -> Result<(), GuardError> {
         "timeout_height": opening.deadline.to_string(),
         "max_fee": opening.rules.max_fee.to_string(),
     });
-    let is_program_of = |source: &str| noid_pruv::compile(source, &params).is_ok_and(|c| c.opening().program == opening.program);
-    if !is_program_of(HTLC_SOURCE) && !is_program_of(HTLC_V2_SOURCE) {
+    let is_opening_of = |source: &str| noid_pruv::compile(source, &params).is_ok_and(|c| c.opening() == opening);
+    if !is_opening_of(HTLC_SOURCE) && !is_opening_of(HTLC_V2_SOURCE) {
         return Err(GuardError::BadParams("the opening's program is neither the compiled htlc.pruv nor htlc_v2.pruv program".into()));
     }
     Ok(())

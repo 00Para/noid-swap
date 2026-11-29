@@ -267,8 +267,9 @@ fn once_an_intent_was_decided_observe_only_is_refused_even_after_it_was_cancelle
     assert!(matches!(out.intent, IntentStatus::Recorded(_)));
 
     // Cancelled (nothing was sent): no intent is held any more, the history still shows the decision.
+    s.world.borrow_mut().eth_time += MIN_CANCEL_AGE_S;
     let (n, e, now) = observe(&s);
-    cancel_intent(&mut bob, &n, &e, now + MIN_CANCEL_AGE_S).unwrap();
+    cancel_intent(&mut bob, &n, &e, now).unwrap();
     assert!(bob.pending_intent.is_none());
     let why = observe_only_refusal(&bob).expect("a decided intent is in the history");
     assert!(why.contains("holds a decided intent (lock_eth)") && why.contains("only a full `tick --apply` writes the file"), "{why}");

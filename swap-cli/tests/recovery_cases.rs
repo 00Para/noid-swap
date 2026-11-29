@@ -54,6 +54,8 @@ fn x2_the_abort_note_before_any_cancel_says_never_cancelled_and_after_a_cancel_s
     assert!(notes_with(&out.decision.notes, "cancelled at").is_empty(), "{:?}", out.decision.notes);
     // The operator cancels (nothing visible, nothing pending, old enough).
     let tc = t0 + MIN_CANCEL_AGE_S + 1;
+    s.world.borrow_mut().eth_time = tc;
+    let (noid, eth, _) = observe(&s);
     cancel_intent(&mut file, &noid, &eth, tc).unwrap();
     // Inside the hold: the second form, with the cancel time and the time left; still not recorded.
     let out = tick_apply(&mut file, &noid, &eth, tc + 60, true).unwrap();
@@ -89,8 +91,9 @@ fn x2_the_cancelled_funding_note_is_not_printed_for_an_abort_that_has_no_such_hi
 #[test]
 fn x2_the_cancelled_funding_note_is_not_printed_when_an_instance_is_visible() {
     let (s, mut file, t0) = alice_with_a_decided_funding_after_the_window();
-    let (noid, eth, _) = observe(&s);
     let tc = t0 + MIN_CANCEL_AGE_S + 1;
+    s.world.borrow_mut().eth_time = tc;
+    let (noid, eth, _) = observe(&s);
     cancel_intent(&mut file, &noid, &eth, tc).unwrap();
     // A dust instance sits at the root (it does not fit; the abandoned-instances note speaks for it).
     s.world.borrow_mut().instances_after.push(NoidInstance { slot_index: 21, creation_id: 701, amount_micronoid: 1 });

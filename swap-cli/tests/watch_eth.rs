@@ -636,3 +636,71 @@ fn f3_signer_nonces_are_read_last_for_the_named_signer_and_are_unknown_without_t
     let obs = watcher(&fx, id).with_signer(a20(BOB)).observe().unwrap();
     assert_eq!((obs.signer_nonce_latest, obs.signer_nonce_pending), (Some(7), None));
 }
+
+/// L-LOW-5: `discover_lock_ids` and `read_logs` fall back to bounded `log_range_max` chunks when a node refuses
+/// the full `[from_block, "latest"]` range with a JSON-RPC error (e.g. public RPC 10,000-block limit).
+#[test]
+fn l_low_5_discover_lock_ids_and_read_logs_chunk_on_range_limit_error() {
+    use std::sync::Mutex;
+    use swap_cli::watch::eth::LockDiscovery;
+    use swap_cli::watch::ScriptedRpc;
+
+    let mut fx = fixture("locked.json");
+    let id = emitted_lock_id(&mut fx);
+    let calls = fx["calls"].as_array().unwrap();
+    let get_code_result = calls.iter().find(|c| c["method"] == "eth_getCode").unwrap()["result"].clone();
+    let locked_log = calls.iter().find(|c| c["method"] == "eth_getLogs").unwrap()["result"][0].clone();
+    let get_lock_result = calls.iter().find(|c| c["method"] == "eth_call").unwrap()["result"].clone();
+    let latest_block_obj = calls.iter().find(|c| c["method"] == "eth_getBlockByNumber").unwrap()["result"].clone();
+
+    let log_ranges: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let rpc = ScriptedRpc(|method, params| match method {
+        "eth_blockNumber" => Ok(json!("0x61a8")), // 25,000
+        "eth_getBlockByNumber" => Ok(latest_block_obj.clone()),
+        "eth_chainId" => Ok(json!("0x1")),
+        "eth_getCode" => {
+            let addr = params[0].as_str().unwrap();
+            if addr.eq_ignore_ascii_case(&format!("0x{CONTRACT}")) {
+                Ok(get_code_result.clone())
+            } else {
+                Ok(json!("0x"))
+            }
+        }
+        "eth_getLogs" => {
+            let f = &params[0];
+            let from = f["fromBlock"].as_str().unwrap().to_string();
+            let to = f["toBlock"].as_str().unwrap().to_string();
+            log_ranges.lock().unwrap().push((from.clone(), to.clone()));
+            if to == "latest" {
+                return Err(RpcError::Remote { code: -32005, message: "query returned more than 10000 blocks".into() });
+            }
+            let start = u64::from_str_radix(from.trim_start_matches("0x"), 16).unwrap();
+            let end = u64::from_str_radix(to.trim_start_matches("0x"), 16).unwrap();
+            assert!(end - start < 10_000, "chunk span exceeded 10,000: {start}..={end}");
+            // Return the Locked log in the first chunk (block 0x2).
+            if start <= 2 && 2 <= end {
+                Ok(json!([locked_log.clone()]))
+            } else {
+                Ok(json!([]))
+            }
+        }
+        "eth_call" => Ok(get_lock_result.clone()),
+        other => Err(RpcError::Remote { code: -32601, message: other.into() }),
+    });
+
+    let obs = EthWatcher::new(&rpc, a20(CONTRACT), [0u8; 32])
+        .with_discovery(LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock: hashlock() })
+        .with_from_block(0)
+        .with_clock(|| BASE_TS)
+        .observe()
+        .unwrap();
+    assert_eq!(obs.lock.as_ref().map(|l| l.lock_id), Some(id));
+    let ranges = log_ranges.lock().unwrap();
+    // Both `discover_lock_ids` and `read_logs` tried "latest" then chunked 0..=9999, 10000..=19999, 20000..=25000 (4 calls each = 8 total).
+    assert_eq!(ranges.len(), 8, "expected 2*(1 full + 3 chunks): {ranges:?}");
+    assert_eq!(ranges[0].1, "latest");
+    assert_eq!(ranges[1], ("0x0".into(), "0x270f".into()));
+    assert_eq!(ranges[2], ("0x2710".into(), "0x4e1f".into()));
+    assert_eq!(ranges[3], ("0x4e20".into(), "0x61a8".into()));
+    assert_eq!(ranges[4].1, "latest");
+}

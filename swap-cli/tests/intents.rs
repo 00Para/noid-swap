@@ -118,8 +118,8 @@ fn cancel_then_re_decide_works_but_cancel_is_refused_once_the_chain_shows_the_ef
     assert!(matches!(out1.intent, IntentStatus::Recorded(_)));
     // Nothing was sent: cancel (the chain shows nothing, the signer has nothing pending, the intent is old enough),
     // history records it, the next tick decides afresh.
+    s.world.borrow_mut().eth_time += MIN_CANCEL_AGE_S;
     let (n, e, now) = observe(&s);
-    let now = now + MIN_CANCEL_AGE_S;
     let cancelled = cancel_intent(&mut bob, &n, &e, now).unwrap();
     assert_eq!(cancelled.action, "lock_eth");
     assert!(bob.pending_intent.is_none());
@@ -132,8 +132,9 @@ fn cancel_then_re_decide_works_but_cancel_is_refused_once_the_chain_shows_the_ef
     let now = s.now();
     s.bob.executor.execute(&bob, &out2.decision.action, now).unwrap();
     s.world.borrow_mut().advance_eth(1);
+    s.world.borrow_mut().eth_time += MIN_CANCEL_AGE_S;
     let (n, e, now) = observe(&s);
-    let err = cancel_intent(&mut bob, &n, &e, now + MIN_CANCEL_AGE_S).unwrap_err();
+    let err = cancel_intent(&mut bob, &n, &e, now).unwrap_err();
     assert!(err.contains("already shows the effect"), "{err}");
     assert!(bob.pending_intent.is_some(), "a refused cancel leaves the intent alone");
 }
@@ -360,8 +361,10 @@ fn f3_cancel_is_refused_while_the_intent_is_younger_than_the_minimum_age() {
         assert!(err.contains("younger than 600 s") && err.contains(&format!("{age} s old")) && err.contains("REVIEW-3 F3"), "{err}");
         assert!(bob.pending_intent.is_some(), "a refused cancel leaves the intent alone");
     }
-    // At the minimum age, with nothing pending and the nonces known, the cancel goes through.
-    cancel_intent(&mut bob, &n, &e, intent.decided_at + MIN_CANCEL_AGE_S).unwrap();
+    // At the minimum age, with a fresh observation, nothing pending and the nonces known, the cancel goes through.
+    s.world.borrow_mut().eth_time = intent.decided_at + MIN_CANCEL_AGE_S;
+    let (n, e, now) = observe(&s);
+    cancel_intent(&mut bob, &n, &e, now).unwrap();
     assert!(bob.pending_intent.is_none());
 }
 
@@ -376,19 +379,20 @@ fn f3_cancel_is_refused_while_the_signers_lock_sits_in_the_ethereum_mempool() {
     let now = s.now();
     s.bob.executor.execute(&bob, &out1.decision.action, now).unwrap();
     assert_eq!(s.world.borrow().lock_count, 0);
-    let (n, e, now) = observe(&s);
+    s.world.borrow_mut().eth_time = now + 3600;
+    let (n, e, late) = observe(&s);
     assert_eq!((e.signer_nonce_latest, e.signer_nonce_pending), (Some(7), Some(8)));
     // An hour later (old enough), the chain shows no lock and no effect: the OLD rule alone would let this cancel through,
     // and the next tick would decide a second lock_eth with a new T_reveal.
-    let err = cancel_intent(&mut bob, &n, &e, now + 3600).unwrap_err();
+    let err = cancel_intent(&mut bob, &n, &e, late).unwrap_err();
     assert!(err.contains("pending nonce 8 > latest nonce 7") && err.contains("lock_eth"), "{err}");
     assert!(bob.pending_intent.is_some());
     assert!(!bob.history.iter().any(|h| h.event.starts_with("intent_cancelled")));
     // Once the lock is mined the effect is on chain, which is the older rule's refusal.
     s.world.borrow_mut().advance_eth(1);
-    let (n, e, now) = observe(&s);
+    let (n, e, late2) = observe(&s);
     assert_eq!(e.signer_nonce_latest, e.signer_nonce_pending);
-    let err = cancel_intent(&mut bob, &n, &e, now + 3600).unwrap_err();
+    let err = cancel_intent(&mut bob, &n, &e, late2).unwrap_err();
     assert!(err.contains("already shows the effect"), "{err}");
 }
 
@@ -398,8 +402,9 @@ fn f3_cancel_is_refused_when_the_signers_nonces_are_unknown() {
     let path = s.dir.path().join("bob-ops.swap.json");
     let mut bob = s.bob.file.clone();
     apply(&s, &mut bob, &path);
-    let (n, e, now) = observe(&s);
-    let late = now + 3600;
+    let late = s.now() + 3600;
+    s.world.borrow_mut().eth_time = late;
+    let (n, e, _) = observe(&s);
     let mut gaps = vec![e.clone(), e.clone(), e.clone()];
     gaps[0].signer_nonce_latest = None;
     gaps[1].signer_nonce_pending = None;
@@ -432,8 +437,9 @@ fn f3_cancel_of_a_reveal_or_a_refund_eth_is_refused_while_the_signers_transactio
     assert_eq!(intent.params["cutoff"], t_reveal - swap_cli::params::M_A_S);
     let now = s.now();
     s.alice.executor.execute(&alice, &out1.decision.action, now).unwrap();
-    let (n, e, now) = observe(&s);
-    let err = cancel_intent(&mut alice, &n, &e, now + 3600).unwrap_err();
+    s.world.borrow_mut().eth_time = now + 3600;
+    let (n, e, late) = observe(&s);
+    let err = cancel_intent(&mut alice, &n, &e, late).unwrap_err();
     assert!(err.contains("reveal_eth") && err.contains("pending nonce 8 > latest nonce 7"), "{err}");
 
     // Bob's refund, sent and not mined.
@@ -447,8 +453,9 @@ fn f3_cancel_of_a_reveal_or_a_refund_eth_is_refused_while_the_signers_transactio
     assert_eq!(out1.decision.action.kind(), "refund_eth", "{:?}", out1.decision);
     let now = s.now();
     s.bob.executor.execute(&bob, &out1.decision.action, now).unwrap();
-    let (n, e, now) = observe(&s);
-    let err = cancel_intent(&mut bob, &n, &e, now + 3600).unwrap_err();
+    s.world.borrow_mut().eth_time = now + 3600;
+    let (n, e, late) = observe(&s);
+    let err = cancel_intent(&mut bob, &n, &e, late).unwrap_err();
     assert!(err.contains("refund_eth") && err.contains("pending nonce 8 > latest nonce 7"), "{err}");
     assert!(bob.pending_intent.is_some());
 }
@@ -470,14 +477,95 @@ fn f3_cancel_of_a_refund_noid_is_refused_while_a_call_sits_in_the_parano1d_mempo
     let now = s.now();
     s.alice.executor.execute(&alice, &out1.decision.action, now).unwrap();
     // The recovery close sits in the mempool: not included, instance still there.
-    let (n, e, now) = observe(&s);
+    s.world.borrow_mut().eth_time = now + 3600;
+    let (n, e, late) = observe(&s);
     assert!(!n.pending_calls.is_empty());
-    let err = cancel_intent(&mut alice, &n, &e, now + 3600).unwrap_err();
+    let err = cancel_intent(&mut alice, &n, &e, late).unwrap_err();
     assert!(err.contains("Parano1d mempool") && err.contains(&n.pending_calls[0].txid), "{err}");
     assert!(alice.pending_intent.is_some());
     // Evicted: nothing pending any more, the instance is still funded, so the cancel is allowed.
     s.world.borrow_mut().evict_all();
-    let (n, e, now) = observe(&s);
+    let (n, e, late) = observe(&s);
     assert!(n.pending_calls.is_empty());
-    cancel_intent(&mut alice, &n, &e, now + 3600).unwrap();
+    cancel_intent(&mut alice, &n, &e, late).unwrap();
+}
+
+/// F-09 regression: `cancel_intent_checked` fails closed on missing `contract_code_hash`, missing second node on
+/// production, stale observations, head-time lag, second-node mined reveal/refund, and `noid.second` / `noid.second_error`.
+#[test]
+fn f09_cancel_intent_fails_closed_on_code_hash_second_node_staleness_lag_and_noid_second() {
+    let s = bob_ready_to_lock();
+    let path = s.dir.path().join("bob-f09.swap.json");
+    let mut bob = s.bob.file.clone();
+    apply(&s, &mut bob, &path);
+    let late = s.now() + 3600;
+    s.world.borrow_mut().eth_time = late;
+    let (n, e, _) = observe(&s);
+
+    // 1. Missing contract_code_hash when pinned.
+    let mut no_code = e.clone();
+    no_code.contract_code_hash = None;
+    let err = cancel_intent(&mut bob.clone(), &n, &no_code, late).unwrap_err();
+    assert!(err.contains("contract code hash is unknown"), "{err}");
+
+    // 2. Missing second ETH node on production without --single-node-ok.
+    let mut one_eth = e.clone();
+    one_eth.second = None;
+    one_eth.single_node_ok = false;
+    let err = cancel_intent(&mut bob.clone(), &n, &one_eth, late).unwrap_err();
+    assert!(err.contains("second Ethereum node is required"), "{err}");
+
+    // 3. Stale ETH observation.
+    let mut stale_eth = e.clone();
+    stale_eth.observed_at = Some(late - 300);
+    let err = cancel_intent(&mut bob.clone(), &n, &stale_eth, late).unwrap_err();
+    assert!(err.contains("stale"), "{err}");
+
+    // 4. Lagging ETH head timestamp.
+    let mut lag_eth = e.clone();
+    lag_eth.latest_timestamp = late - swap_cli::engine::MAX_ETH_HEAD_LAG_S - 1;
+    let err = cancel_intent(&mut bob.clone(), &n, &lag_eth, late).unwrap_err();
+    assert!(err.contains("trails the clock"), "{err}");
+
+    // 5. Second ETH node shows mined reveal_eth or refund_eth.
+    let mut s_rev = Scenario::new(Variant::Raw);
+    s_rev.run_to_lock_final();
+    let mut alice = s_rev.alice.file.clone();
+    let p_rev = s_rev.dir.path().join("alice-f09.swap.json");
+    let out = apply(&s_rev, &mut alice, &p_rev);
+    let _ = if out.decision.action.kind() == "reveal_eth" { out } else { apply(&s_rev, &mut alice, &p_rev) };
+    let t_rev = s_rev.now() + 3600;
+    s_rev.world.borrow_mut().eth_time = t_rev;
+    let (n_rev, mut e_rev, _) = observe(&s_rev);
+    let lock_id = s_rev.world.borrow().lock.as_ref().unwrap().lock_id;
+    e_rev.second.as_deref_mut().unwrap().claimed = Some(swap_cli::watch::EthClaimed {
+        lock_id,
+        preimage: [0x11; 32],
+        block_number: 10,
+        tx_hash: [0x22; 32],
+    });
+    let err = cancel_intent(&mut alice.clone(), &n_rev, &e_rev, t_rev).unwrap_err();
+    assert!(err.contains("second Ethereum node shows reveal/lock"), "{err}");
+
+    // 6. Second Parano1d node error / missing / instance-present blocks fund_noid cancel.
+    let s_fund = Scenario::new(Variant::Raw);
+    let mut af = s_fund.alice.file.clone();
+    let (nf, ef, t0) = observe(&s_fund);
+    tick_apply(&mut af, &nf, &ef, t0, true).unwrap();
+    let t1 = t0 + 3600;
+    s_fund.world.borrow_mut().eth_time = t1;
+    let (nf, ef, _) = observe(&s_fund);
+    let mut nf_err = nf.clone();
+    nf_err.second = None;
+    nf_err.second_error = Some("timeout".into());
+    let err = cancel_intent(&mut af.clone(), &nf_err, &ef, t1).unwrap_err();
+    assert!(err.contains("second Parano1d node could not be read"), "{err}");
+    let mut nf_seen = nf.clone();
+    nf_seen.second.as_deref_mut().unwrap().instance = Some(swap_cli::watch::NoidInstance { slot_index: 7, creation_id: 1, amount_micronoid: 10_000_000 });
+    let err = cancel_intent(&mut af.clone(), &nf_seen, &ef, t1).unwrap_err();
+    assert!(err.contains("second Parano1d node already shows an instance"), "{err}");
+    let mut nf_lag = nf.clone();
+    nf_lag.tip_time = Some(t1 - swap_cli::engine::MAX_NOID_TIP_LAG_S - 1);
+    let err = cancel_intent(&mut af.clone(), &nf_lag, &ef, t1).unwrap_err();
+    assert!(err.contains("trails the clock"), "{err}");
 }

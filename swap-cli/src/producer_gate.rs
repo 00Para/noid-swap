@@ -305,11 +305,17 @@ fn evaluate_with(g: &Gates, noid: &NoidObservation, now: u64, waive_single_loopb
                     ),
                 });
             }
-            SecondCheck::Unreadable { .. } if summary_incomplete => "the second node's cross-check waits for complete headers".to_string(),
+            // L-04: under an enforced profile (`production`), an incomplete header read must NOT bypass
+            // the configured second-node cross-check and fall through to a soft `Finding::Unknown`.
+            SecondCheck::Unreadable { .. } if !g.producer_gate_enforced && summary_incomplete => {
+                "the second node's cross-check waits for complete headers".to_string()
+            }
             SecondCheck::Unreadable { reason } => {
                 return cannot(format!("the second Parano1d node could not be read for the producer cross-check ({reason})"));
             }
-            SecondCheck::NotConfigured if summary_incomplete => "the second node's cross-check waits for a producer read".to_string(),
+            SecondCheck::NotConfigured if !g.producer_gate_enforced && summary_incomplete => {
+                "the second node's cross-check waits for a producer read".to_string()
+            }
             SecondCheck::NotConfigured => {
                 return cannot("a second Parano1d node is configured but the producer cross-check did not run".into());
             }
@@ -475,20 +481,25 @@ fn measured(noid: &NoidObservation) -> Option<(u64, u64, u64, u64)> {
 
 /// Is the acknowledgement the reason a lock is offered on a passing screen: the second-node waiver was used (one loopback node, no cross-check)?
 fn ack_used(g: &Gates, noid: &NoidObservation, finding: &Finding) -> bool {
-    matches!(finding, Finding::Pass | Finding::Concentrated { .. })
+    is_soft(finding)
         && ack_waives_single_node(g, noid)
         && noid.second.is_none()
         && noid.second_error.is_none()
-        && matches!(noid.producers.as_ref().map(|p| &p.second), Some(SecondCheck::NotConfigured))
+        && matches!(noid.producers.as_ref().map(|p| &p.second), None | Some(SecondCheck::NotConfigured))
 }
 
 fn acknowledged_note(noid: &NoidObservation, ceiling: u64) -> String {
-    let (l, s, ln, sn) = measured(noid).unwrap_or((0, 0, 0, 0));
+    let share = match measured(noid) {
+        Some((l, s, ln, sn)) => format!(
+            "producer share {} permille ({l} permille of the last {} blocks and {s} permille of the last {})",
+            l.max(s),
+            group(ln),
+            group(sn)
+        ),
+        None => "producer share unknown".to_string(),
+    };
     format!(
-        "ACKNOWLEDGED ({ACK_FLAG} {ceiling}): producer share {} permille ({l} permille of the last {} blocks and {s} permille of the last {}){}. A miner who is Alice can take both legs; Bob accepted this risk for this swap. This is a screen, not a defence",
-        l.max(s),
-        group(ln),
-        group(sn),
+        "ACKNOWLEDGED ({ACK_FLAG} {ceiling}): {share}{}. A miner who is Alice can take both legs; Bob accepted this risk for this swap. This is a screen, not a defence",
         if noid.single_node_loopback && noid.second.is_none() { "; one loopback Parano1d node, no second node" } else { "" }
     )
 }
@@ -651,15 +662,13 @@ pub fn ack_history_entry(g: &Gates, noid: &NoidObservation, now: u64) -> Option<
     }
     let c = noid.acknowledge_producer_share?;
     let screen = evaluate(g, noid, now);
-    let used = match &screen.finding {
-        Finding::Pass | Finding::Concentrated { .. } => ack_used(g, noid, &screen.finding),
-        Finding::Unknown { .. } | Finding::Unverifiable { .. } => false,
-    };
-    if !used {
+    if !ack_used(g, noid, &screen.finding) {
         return None;
     }
-    let (l, s, ln, sn) = measured(noid)?;
-    Some(format!("{ACK_HISTORY}: largest {l} permille of {ln} and {s} permille of {sn}, ceiling {c} permille, at {now}"))
+    match measured(noid) {
+        Some((l, s, ln, sn)) => Some(format!("{ACK_HISTORY}: largest {l} permille of {ln} and {s} permille of {sn}, ceiling {c} permille, at {now}")),
+        None => Some(format!("{ACK_HISTORY}: share unknown, ceiling {c} permille, at {now}")),
+    }
 }
 
 /// The structured form of the screen for the page (`producer_screen` in the tick JSON).
@@ -708,10 +717,12 @@ pub fn report(g: &Gates, noid: &NoidObservation, now: u64) -> ProducerScreenRepo
             _ => "unreadable",
         }
     };
+    // M-11: under an enforced profile, a missing or unreadable second node overrides ALL soft findings
+    // (`Pass`, `Concentrated`, `Unknown`), not only `Pass`.
     let state = match &raw.finding {
+        f if is_soft(f) && g.producer_gate_enforced && second_node == "unreadable" => "cannot_check",
+        f if is_soft(f) && g.producer_gate_enforced && second_node == "missing" => "one_node",
         Finding::Unknown { .. } => "share_unknown",
-        Finding::Pass if g.producer_gate_enforced && second_node == "unreadable" => "cannot_check",
-        Finding::Pass if g.producer_gate_enforced && second_node == "missing" => "one_node",
         Finding::Pass => "pass",
         Finding::Concentrated { .. } => "concentrated",
         Finding::Unverifiable { headline, .. } => match kind_of(headline) {
