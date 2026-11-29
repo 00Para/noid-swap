@@ -85,6 +85,7 @@ const ALLOWED_BACKUP_PATHS = Object.freeze([
   "new-alice.err",
   "wallet-funded.marker",
   "wallet-swept-noid.marker",
+  "wallet-swept-noid-confirmed.marker",
   "wallet-swept-eth-alice.marker",
   "wallet-swept-eth-bob.marker",
   "settlement.json",
@@ -93,6 +94,30 @@ const ALLOWED_BACKUP_PATHS = Object.freeze([
   "offer-post.json",
 ]);
 const ALLOWED_SET = new Set(ALLOWED_BACKUP_PATHS);
+const ALICE_ONLY_PATHS = new Set([
+  "alice.swap.json",
+  "alice.swap.json.wallet-fund.json",
+  "alice.swap.json.wallet-recover.json",
+  "alice.swap.json.wallet-sweep.json",
+  "alice.swap.json.reveal-sent",
+  "alice.swap.json.reveal-fees",
+  "new-alice.err",
+  "wallet-funded.marker",
+  "wallet-swept-noid.marker",
+  "wallet-swept-noid-confirmed.marker",
+  "wallet-swept-eth-alice.marker",
+]);
+const BOB_ONLY_PATHS = new Set([
+  "bob/bob.swap.json",
+  "bob/bob.swap.json.lock-sent",
+  "bob/bob.swap.json.producer-differs",
+  "bob/bob.swap.json.wallet-fund.json",
+  "bob/bob.swap.json.wallet-recover.json",
+  "bob/bob.swap.json.wallet-sweep.json",
+  "join-new-bob.out",
+  "wallet-swept-eth-bob.marker",
+  "offer-post.json",
+]);
 
 const WORDS = Object.freeze({
   NOT_BACKUP: "This is not a No1d Swap backup.",
@@ -333,8 +358,10 @@ function parsePlain(input, opts = {}) {
 
   const seenFiles = new Set();
   const files = [];
+  const forbiddenRolePaths = o.role === "alice" ? BOB_ONLY_PATHS : ALICE_ONLY_PATHS;
   for (const raw of o.files) {
     const ent = checkEntry(raw, isAllowedBackupPath);
+    if (forbiddenRolePaths.has(ent.path)) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
     if (seenFiles.has(ent.path)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
     seenFiles.add(ent.path);
     files.push(ent);
@@ -360,7 +387,10 @@ function parsePlain(input, opts = {}) {
     throw new BackupFileError(WORDS.MISMATCH, "mismatch");
   }
 
-  // Strict home entries: only lock-sent/<chain>-<40 hex>-<64 hex>.json matching chain_id, lock word, and optional bobSender
+  // Strict home entries: Bob only; only lock-sent/<chain>-<40 hex>-<64 hex>.json matching canonical chain_id, lock word, and optional bobSender
+  if (o.role === "alice" && o.home.length > 0) {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
   const seenHome = new Set();
   const home = [];
   const wantSender = typeof opts.bobSender === "string" ? opts.bobSender.replace(/^0x/i, "").toLowerCase() : null;
@@ -369,7 +399,7 @@ function parsePlain(input, opts = {}) {
     if (seenHome.has(ent.path)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
     seenHome.add(ent.path);
     const m = HOME_LOCK_RE.exec(ent.path);
-    if (Number(m[1]) !== o.chain_id) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+    if (m[1] !== String(o.chain_id)) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
     if (m[3] !== o.registry.hashlock) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
     if (wantSender && m[2] !== wantSender) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
     home.push(ent);

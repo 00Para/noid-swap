@@ -108,15 +108,15 @@ const relOf = (tag, withAssets, ids) => ({
 });
 const unsignedTags = (from, n) => Array.from({ length: n }, (_, i) => relOf(`v${99 - from - i}.0.0`, false));
 
-test("ten unsigned tags do not hide a signed oldest_safe_version: the next pages are read, and the search stops at the first signed notice", async () => {
+test("ten unsigned tags do not hide a signed oldest_safe_version: the next pages are read, and a non-full page ends pagination", async () => {
   const body = F.noticeText("0.2.0", { oldest: "0.2.0", note: "Critical fix." });
   const sig = F.sign(body);
   const asked = [];
   const fetchJson = async (url) => {
     asked.push(url);
     if (url.endsWith("/releases?per_page=10")) return unsignedTags(0, 10);
-    if (url.endsWith("/releases?per_page=10&page=2")) return [...unsignedTags(10, 9), relOf("v0.2.0", true, [10, 11])];
-    if (url.includes("&page=")) throw new Error("no page past the one that holds the signed notice");
+    if (url.endsWith("/releases?per_page=10&page=2")) return [...unsignedTags(10, 5), relOf("v0.2.0", true, [10, 11])];
+    if (url.includes("&page=")) throw new Error("no page past a non-full page");
     if (url.endsWith("/assets/10")) return body;
     if (url.endsWith("/assets/11")) return sig;
     throw new Error(`unexpected url ${url}`);

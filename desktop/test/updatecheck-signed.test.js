@@ -183,3 +183,47 @@ test("a tampered record: a note over 280 characters is never shown, and a bad fl
     w.cleanup();
   }
 });
+
+test("F-16 + L-LOW-2: update checker finds newer version and unsafe floor on page 2 behind full page 1 of prereleases/backport", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "updsigned-p2-"));
+  try {
+    const nBackport = F.noticeText("0.1.9", { oldest: "0.0.1", note: "Old backport." });
+    const nNew = F.noticeText("0.4.0", { oldest: "0.3.0", note: "Upgrade required." });
+    const page1 = [
+      { tag_name: "v0.1.9", draft: false, prerelease: false, html_url: `https://github.com/${REPO}/releases/tag/v0.1.9`, assets: [{ name: "release.json", id: 10 }, { name: "release.json.sig", id: 11 }] },
+      ...Array.from({ length: 9 }, (_, i) => ({ tag_name: `v0.1.${i}-rc1`, draft: false, prerelease: true, html_url: `https://github.com/${REPO}/releases/tag/v0.1.${i}-rc1`, assets: [] })),
+    ];
+    const page2 = [
+      { tag_name: "v0.4.0", draft: false, prerelease: false, html_url: `https://github.com/${REPO}/releases/tag/v0.4.0`, assets: [{ name: "release.json", id: 20 }, { name: "release.json.sig", id: 21 }] },
+    ];
+    const checker = createUpdateChecker({
+      fetchJson: async (url) => {
+        if (url.endsWith("/releases?per_page=10")) return page1;
+        if (url.endsWith("/releases?per_page=10&page=2")) return page2;
+        if (url.endsWith("/assets/10")) return nBackport;
+        if (url.endsWith("/assets/11")) return F.sign(nBackport);
+        if (url.endsWith("/assets/20")) return nNew;
+        if (url.endsWith("/assets/21")) return F.sign(nNew);
+        throw new Error(`unexpected ${url}`);
+      },
+      publicKey: F.PUB,
+      currentVersion: "0.2.0",
+      repo: REPO,
+      anyActive: () => false,
+      setting: () => "daily",
+      saveSetting: () => {},
+      ask: async () => "daily",
+      fs,
+      stateFile: path.join(dir, "state.json"),
+      now: () => 10 * DAY,
+    });
+    await checker.checkNow();
+    const st = checker.status();
+    assert.equal(st.state, "newer");
+    assert.equal(st.latest, "0.4.0");
+    assert.equal(st.unsafeForNewSwaps, true);
+    assert.equal(st.unsafeNote, "Upgrade required.");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

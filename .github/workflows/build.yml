@@ -323,14 +323,32 @@ jobs:
           body="${body//'%'/'%25'}"; body="${body//$'\r'/}"; body="${body//$'\n'/'%0A'}"
           echo "::error title=eth tests (linux)::$body"
 
+      - name: Check the compiled contract code hashes
+        run: node desktop/scripts/codehash-check.js --artifacts eth/artifacts --params swap-cli/src/params.rs
+
+      - name: Collect the compiled contract artifacts
+        run: |
+          mkdir -p eth-artifacts-dist/contracts/HTLC.sol eth-artifacts-dist/contracts/HTLCPoseidonV2.sol
+          cp eth/artifacts/contracts/HTLC.sol/HTLC.json eth-artifacts-dist/contracts/HTLC.sol/HTLC.json
+          cp eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json eth-artifacts-dist/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json
+
+      # TO PIN: actions/upload-artifact v4 (same pin as above)
+      - name: Upload the compiled contract artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: eth-artifacts
+          path: eth-artifacts-dist/
+          if-no-files-found: error
+          retention-days: 30
+
   # ---------------------------------------------------------------------------------------------------------------------------------
   # Step 4.8: the desktop program. One installer per platform, built from this commit only: Windows x64 (NSIS, installed for the current
   # user, no administrator rights) and macOS Apple Silicon (a disk image). Neither is signed or notarized. The program ships this run's
-  # swap-cli, the compiled contracts (whose code hash is compared with the constants compiled into swap-cli), and the runtime package
-  # `ethers` installed from a lock file made offline from eth/package-lock.json (desktop/runtime/).
+  # swap-cli, the compiled contracts from the eth job (whose code hash is compared with the constants compiled into swap-cli), and the
+  # runtime package `ethers` installed from a lock file made offline from eth/package-lock.json (desktop/runtime/).
   #
-  # Nothing is published and nothing is signed: this job uploads build artifacts and a build provenance statement, nothing else, and
-  # uses no secret of the repository. The permissions below are for this job only (the provenance statement needs the two writes).
+  # Nothing is published and nothing is signed: this job keeps read-only permissions and uploads build artifacts only; provenance
+  # attestation runs in the separate minimal desktop-attest job below.
   # ---------------------------------------------------------------------------------------------------------------------------------
   desktop:
     name: desktop program (${{ matrix.platform }})
@@ -342,10 +360,6 @@ jobs:
     if: ${{ !cancelled() && needs.eth.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -396,16 +410,13 @@ jobs:
       - name: Read the program's version
         run: echo "VERSION=$(node -p "require('./desktop/package.json').version")" >> "$GITHUB_ENV"
 
-      # eth/'s locked packages are needed for two things only: compiling the contracts (hardhat) and the tests that run live.js. The program
-      # itself gets its own, smaller install of `ethers` below.
-      - name: Install eth/'s locked packages
-        working-directory: eth
-        run: npm ci --no-audit --no-fund
-
-      # If the native solc download is blocked, hardhat.config.js falls back to the npm solc package (same version).
-      - name: Compile the contracts (solc 0.8.24)
-        working-directory: eth
-        run: npx hardhat compile
+      # TO PIN: actions/download-artifact v4. Compiled contracts from this run's eth job (checked against swap-cli's constants below):
+      # this job never runs eth/'s install scripts or downloads a native solc binary.
+      - name: Download this run's compiled contracts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: eth-artifacts
+          path: eth/artifacts
 
       # The logic of the desktop program, with a fake Electron (no window is opened here), and the scripts of this job. Strict.
       - name: Test the desktop program's modules and scripts
@@ -530,13 +541,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "installer=desktop/dist/$name" >> "$GITHUB_OUTPUT"
 
-      # TO PIN: actions/attest-build-provenance (full commit id, checked before the first run). It ties the installer's bytes to this
-      # workflow run and this commit; no personal identity is involved.
-      - name: Build provenance of the installer
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.collect.outputs.installer }}
-
       # TO PIN: actions/upload-artifact v4 (same pin as above)
       - name: Upload the installer, its sha256 file, the build info and the manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -549,6 +553,63 @@ jobs:
             desktop/dist/runtime-manifest.json
           if-no-files-found: error
           retention-days: 30
+
+  # ---------------------------------------------------------------------------------------------------------------------------------
+  # Dedicated minimal provenance attestation job: the only job granted id-token: write and attestations: write. It checks out no code
+  # and runs no package manager or compiler; it only downloads the built desktop artifact, verifies SHA256SUMS.txt, and attests it.
+  # ---------------------------------------------------------------------------------------------------------------------------------
+  desktop-attest:
+    name: desktop provenance (${{ matrix.platform }})
+    needs: desktop
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            installer_glob: "No1d-Swap-*-win-x64.exe"
+          - platform: macos-aarch64
+            installer_glob: "No1d-Swap-*-mac-arm64.dmg"
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # TO PIN: actions/download-artifact v4 (same pin as in the desktop job)
+      - name: Download the installer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: pkg
+
+      - name: Check the installer against its sha256 file
+        id: verify
+        env:
+          INSTALLER_GLOB: ${{ matrix.installer_glob }}
+        run: |
+          cd pkg
+          sha256sum -c SHA256SUMS.txt
+          shopt -s nullglob
+          found=($INSTALLER_GLOB)
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one installer matching $INSTALLER_GLOB, found ${#found[@]}"
+            ls -la
+            exit 1
+          fi
+          echo "installer=pkg/${found[0]}" >> "$GITHUB_OUTPUT"
+
+      # TO PIN: actions/attest-build-provenance (full commit id, checked before the first run). It ties the installer's bytes to this
+      # workflow run and this commit; no personal identity is involved.
+      - name: Build provenance of the installer
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.verify.outputs.installer }}
 
   # ---------------------------------------------------------------------------------------------------------------------------------
   # Step 4.8: the start-up test. A fresh machine of each kind installs the program the desktop job made and starts it with --self-test

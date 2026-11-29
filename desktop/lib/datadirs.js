@@ -76,13 +76,23 @@ function dataDirFor({ platform, env = {}, homedir, knownFolder } = {}) {
   throw new DataDirError("this system is not supported");
 }
 
-/** Makes the data folder owner-only (through the injected function) and the three folders inside it (plain folders, not links). Throws. */
+/** Makes the data folder and its three subfolders (runs/, vault/, electron/) owner-only (plain folders, not links). Throws. */
 function ensureDataDirs(dataDir, { makeOwnerOnlyDir, fs = nodeFs } = {}) {
   if (typeof makeOwnerOnlyDir !== "function") throw new DataDirError("no way to make the data folder owner-only");
   makeOwnerOnlyDir(dataDir);
   for (const d of SUBDIRS) {
     const p = path.join(dataDir, d);
-    fs.mkdirSync(p, { recursive: true, mode: 0o700 });
+    let existing = null;
+    try {
+      existing = fs.lstatSync(p);
+    } catch (e) {
+      if (!e || e.code !== "ENOENT") throw e;
+    }
+    if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+      throw new DataDirError(`${d} in the data folder is not a plain folder`);
+    }
+    if (!existing) fs.mkdirSync(p, { recursive: true, mode: 0o700 });
+    makeOwnerOnlyDir(p);
     const st = fs.lstatSync(p);
     if (st.isSymbolicLink() || !st.isDirectory()) throw new DataDirError(`${d} in the data folder is not a plain folder`);
   }

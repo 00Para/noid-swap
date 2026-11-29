@@ -199,7 +199,34 @@ async function checkForUpdate({ fetchJson, currentVersion, anyActive, repo, publ
       const headers = { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json" };
       const answer = await fetchJson(listUrl, { headers, timeoutMs, maxBytes, signal: controller.signal });
       const firstList = readAnswer(answer, maxBytes);
-      const candidates = listCandidateReleases(firstList, repo);
+      const firstCandidates = listCandidateReleases(firstList, repo);
+
+      // Collect candidate releases across the bounded page window whenever a page is full, so:
+      //  - a full page of drafts/prereleases/non-semver tags does not stop the check early, and
+      //  - an older backport or unsigned tags on page 1 cannot shadow a higher verified version
+      //    or higher verified oldest_safe_version on later pages.
+      // A subsequent page that cannot be read ends pagination fail-safe (keeping what was already read).
+      const byTag = new Map();
+      const addCandidates = (list) => {
+        for (const c of list) {
+          if (!byTag.has(c.latest)) byTag.set(c.latest, c);
+        }
+      };
+      addCandidates(firstCandidates);
+      let pageFull = Array.isArray(firstList) && firstList.length >= PAGE_SIZE;
+      for (let page = 2; pageFull && page < 2 + MAX_EXTRA_PAGES; page += 1) {
+        let more;
+        try {
+          const next = readAnswer(await fetchJson(`${listUrl}&page=${page}`, { headers, timeoutMs, maxBytes, signal: controller.signal }), maxBytes);
+          pageFull = Array.isArray(next) && next.length >= PAGE_SIZE;
+          more = listCandidateReleases(next, repo);
+        } catch {
+          break;
+        }
+        addCandidates(more);
+      }
+
+      const candidates = [...byTag.values()].sort((a, b) => compareVersions(b.version, a.version));
       const release = candidates.length ? candidates[0] : null;
       if (release === null) return { state: "none", unsafeForNewSwaps: false, unsafeNote: null };
       let notice = null;
@@ -210,64 +237,43 @@ async function checkForUpdate({ fetchJson, currentVersion, anyActive, repo, publ
         topError = e; // an asset that cannot be read says nothing about the signature: the older signed notices still count
       }
       const newer = compareVersions(release.version, current) > 0;
-      if (notice === null) {
-        // An unsigned higher tag must not shadow a lower release's signed oldest_safe_version floor.
-        let fallbackNotice = null;
-        let fallbackOldest = null;
-        const seen = new Set([release.latest]);
-        const scan = async (list) => {
-          for (const lower of list) {
-            if (seen.has(lower.latest)) continue;
-            seen.add(lower.latest);
-            let n = null;
-            try {
-              n = await verifiedNotice(lower, { fetchJson, repo, publicKey, timeoutMs, signal: controller.signal });
-            } catch {
-              n = null;
-            }
-            if (n === null) continue;
-            const parts = releaseFile.versionParts(n.oldest_safe_version);
-            if (fallbackOldest === null || releaseFile.compareParts(parts, fallbackOldest) > 0) {
-              fallbackOldest = parts;
-              fallbackNotice = n;
-            }
-          }
-        };
-        await scan(candidates.slice(1));
-        // Ten unsigned tags must not push a signed notice out of view either: while none has been found and the last page was full, a few more pages are read.
-        // A page that cannot be read ends the search (fail safe: the floor the program already remembers stays).
-        let pageFull = Array.isArray(firstList) && firstList.length >= PAGE_SIZE;
-        for (let page = 2; fallbackNotice === null && pageFull && page < 2 + MAX_EXTRA_PAGES; page += 1) {
-          let more;
-          try {
-            const next = readAnswer(await fetchJson(`${listUrl}&page=${page}`, { headers, timeoutMs, maxBytes, signal: controller.signal }), maxBytes);
-            pageFull = Array.isArray(next) && next.length >= PAGE_SIZE;
-            more = listCandidateReleases(next, repo);
-          } catch {
-            break;
-          }
-          await scan(more);
+      // Keep the highest verified oldest_safe_version across all inspected candidates. Since candidates are sorted
+      // descending and every verified notice enforces oldest_safe_version <= version, we can stop once lower.version <= bestOldest.
+      let bestOldest = notice !== null ? releaseFile.versionParts(notice.oldest_safe_version) : null;
+      let bestOldestNotice = notice;
+      for (const lower of candidates.slice(1)) {
+        if (bestOldest !== null && compareVersions(lower.version, bestOldest) <= 0) break;
+        let n = null;
+        try {
+          n = await verifiedNotice(lower, { fetchJson, repo, publicKey, timeoutMs, signal: controller.signal });
+        } catch {
+          n = null;
         }
-        const fallbackFlags = fallbackNotice
-          ? (() => {
-              const unsafe = releaseFile.compareParts(current, fallbackOldest) < 0;
-              return {
-                unsafeForNewSwaps: unsafe,
-                unsafeNote: unsafe ? fallbackNotice.note : null,
-                signedOldest: { version: fallbackNotice.oldest_safe_version, note: fallbackNotice.note },
-              };
-            })()
-          : null;
-        if (topError !== null) return fallbackFlags ? { state: "error", reason: reasonOf(topError), ...fallbackFlags } : { state: "error", reason: reasonOf(topError) };
-        if (newer) return fallbackFlags ? { state: "unverified", latest: release.latest, url: release.url, ...fallbackFlags } : { state: "unverified", latest: release.latest, url: release.url };
-        return fallbackFlags ? { state: "none", ...fallbackFlags } : { state: "none", unsafeForNewSwaps: false, unsafeNote: null };
+        if (n === null) continue;
+        const parts = releaseFile.versionParts(n.oldest_safe_version);
+        if (bestOldest === null || releaseFile.compareParts(parts, bestOldest) > 0) {
+          bestOldest = parts;
+          bestOldestNotice = n;
+        }
       }
-      const oldest = releaseFile.versionParts(notice.oldest_safe_version);
-      const unsafe = releaseFile.compareParts(current, oldest) < 0;
       // signedOldest: what only a valid signature can say; the checker keeps the highest one it ever saw (updatecheck.js)
-      const flags = { unsafeForNewSwaps: unsafe, unsafeNote: unsafe ? notice.note : null, signedOldest: { version: notice.oldest_safe_version, note: notice.note } };
-      if (newer) return { state: "newer", latest: release.latest, url: release.url, note: notice.note, sha256: notice.sha256, ...flags };
-      return { state: "none", ...flags };
+      const signedFlags = bestOldestNotice
+        ? (() => {
+            const unsafe = releaseFile.compareParts(current, bestOldest) < 0;
+            return {
+              unsafeForNewSwaps: unsafe,
+              unsafeNote: unsafe ? bestOldestNotice.note : null,
+              signedOldest: { version: bestOldestNotice.oldest_safe_version, note: bestOldestNotice.note },
+            };
+          })()
+        : null;
+      if (notice === null) {
+        if (topError !== null) return signedFlags ? { state: "error", reason: reasonOf(topError), ...signedFlags } : { state: "error", reason: reasonOf(topError) };
+        if (newer) return signedFlags ? { state: "unverified", latest: release.latest, url: release.url, ...signedFlags } : { state: "unverified", latest: release.latest, url: release.url };
+        return signedFlags ? { state: "none", ...signedFlags } : { state: "none", unsafeForNewSwaps: false, unsafeNote: null };
+      }
+      if (newer) return { state: "newer", latest: release.latest, url: release.url, note: notice.note, sha256: notice.sha256, ...signedFlags };
+      return { state: "none", ...signedFlags };
     };
     return await Promise.race([Promise.resolve().then(work), deadline]);
   } catch (e) {

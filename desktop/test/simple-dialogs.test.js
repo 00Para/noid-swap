@@ -214,6 +214,19 @@ test("saveCopy refuses a place reached through a linked parent folder, and a des
     e.state.saveAnswer = path.join(e.out, "soft.json");
     assert.equal(await e.program.saveCopy("bundle", BYTES), "refused");
     dataUntouched(e);
+    // F-17: a dangling symlink pointing to a non-existent path inside dataDir is refused
+    const danglingTarget = path.join(e.dataDir, "runs", "swap1", "dangling-created.json");
+    nodefs.symlinkSync(danglingTarget, path.join(e.out, "dangling.json"), "file");
+    e.state.saveAnswer = path.join(e.out, "dangling.json");
+    assert.equal(await e.program.saveCopy("bundle", BYTES), "refused");
+    assert.equal(nodefs.existsSync(danglingTarget), false, "dangling symlink must not create a file in dataDir");
+    // M-07: a live symlink pointing to an external hardlink of a dataDir file is refused
+    nodefs.symlinkSync(path.join(e.out, "hard.json"), path.join(e.out, "sym-to-hard.json"), "file");
+    e.state.saveAnswer = path.join(e.out, "sym-to-hard.json");
+    assert.equal(await e.program.saveCopy("bundle", BYTES), "refused");
+    dataUntouched(e);
+    // no leftover .tmp files
+    assert.deepEqual(nodefs.readdirSync(e.out).filter((n) => n.endsWith(".tmp")), []);
   } finally {
     e.cleanup();
   }

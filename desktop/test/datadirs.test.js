@@ -96,16 +96,18 @@ test("defaultKnownFolder asks PowerShell for the LocalApplicationData folder wit
   assert.throws(() => dd.defaultKnownFolder({ env: {}, exec: () => "x" }), dd.DataDirError);
 });
 
-test("ensureDataDirs: the data folder is made owner-only through the injected function, then runs, vault and electron inside it", () => {
+test("ensureDataDirs: the data folder and its runs, vault and electron subfolders are made owner-only through the injected function", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-dd-"));
   try {
     const data = path.join(root, "No1d Swap");
     const seen = [];
     dd.ensureDataDirs(data, { makeOwnerOnlyDir: (d) => (seen.push(d), fs.mkdirSync(d, { recursive: true })) });
-    assert.deepEqual(seen, [data]);
+    assert.deepEqual(seen, [data, path.join(data, "runs"), path.join(data, "vault"), path.join(data, "electron")]);
     assert.deepEqual(fs.readdirSync(data).sort(), ["electron", "runs", "vault"]);
-    // a second call changes nothing
-    dd.ensureDataDirs(data, { makeOwnerOnlyDir: (d) => fs.mkdirSync(d, { recursive: true }) });
+    // a second call re-hardens every folder (M-08: pre-existing permissive vault/ ACLs are repaired)
+    const seen2 = [];
+    dd.ensureDataDirs(data, { makeOwnerOnlyDir: (d) => (seen2.push(d), fs.mkdirSync(d, { recursive: true })) });
+    assert.deepEqual(seen2, [data, path.join(data, "runs"), path.join(data, "vault"), path.join(data, "electron")]);
     assert.deepEqual(fs.readdirSync(data).sort(), ["electron", "runs", "vault"]);
     // the injected function failing stops everything
     const other = path.join(root, "Other");
@@ -113,9 +115,11 @@ test("ensureDataDirs: the data folder is made owner-only through the injected fu
     assert.ok(!fs.existsSync(other));
     // no function at all
     assert.throws(() => dd.ensureDataDirs(other, {}), dd.DataDirError);
-    // a link where a folder belongs is refused
+    // a link where a folder belongs is refused BEFORE makeOwnerOnlyDir is called on it
+    const linkSeen = [];
     const linkFs = { ...fs, lstatSync: (p) => (String(p).endsWith("vault") ? { isSymbolicLink: () => true, isDirectory: () => false } : fs.lstatSync(p)) };
-    assert.throws(() => dd.ensureDataDirs(data, { makeOwnerOnlyDir: () => {}, fs: linkFs }), /vault in the data folder is not a plain folder/);
+    assert.throws(() => dd.ensureDataDirs(data, { makeOwnerOnlyDir: (d) => linkSeen.push(d), fs: linkFs }), /vault in the data folder is not a plain folder/);
+    assert.ok(!linkSeen.includes(path.join(data, "vault")), "must never run makeOwnerOnlyDir on a symlink");
     // a file where a folder belongs is refused
     const fileData = path.join(root, "FileData");
     fs.mkdirSync(fileData);

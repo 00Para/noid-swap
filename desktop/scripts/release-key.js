@@ -134,39 +134,51 @@ function encryptSeed(seed, pubRaw, passphrase) {
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
   const key = crypto.scryptSync(passphrase, salt, 32, KDF);
-  const c = crypto.createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
-  c.setAAD(pubRaw);
-  const ct = Buffer.concat([c.update(seed), c.final()]);
-  return {
-    format: FORMAT,
-    public_key: pubRaw.toString("base64"),
-    kdf: { name: "scrypt", N: KDF.N, r: KDF.r, p: KDF.p, salt: salt.toString("base64") },
-    cipher: { name: "aes-256-gcm", iv: iv.toString("base64"), tag: c.getAuthTag().toString("base64"), ciphertext: ct.toString("base64") },
-  };
+  try {
+    const c = crypto.createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+    c.setAAD(pubRaw);
+    const ct = Buffer.concat([c.update(seed), c.final()]);
+    return {
+      format: FORMAT,
+      public_key: pubRaw.toString("base64"),
+      kdf: { name: "scrypt", N: KDF.N, r: KDF.r, p: KDF.p, salt: salt.toString("base64") },
+      cipher: { name: "aes-256-gcm", iv: iv.toString("base64"), tag: c.getAuthTag().toString("base64"), ciphertext: ct.toString("base64") },
+    };
+  } finally {
+    key.fill(0);
+  }
 }
 
 function decryptKeyFile(text, passphrase) {
+  let key = null;
+  let seed = null;
+  let pkcs8 = null;
   try {
     const f = JSON.parse(text);
     if (f.format !== FORMAT || f.kdf.name !== "scrypt" || f.cipher.name !== "aes-256-gcm") throw new Error("shape");
     const pubRaw = Buffer.from(f.public_key, "base64");
     // the work factors come from this program, never from the file: a file cannot ask for a cheaper or a huge derivation
     if (f.kdf.N !== KDF.N || f.kdf.r !== KDF.r || f.kdf.p !== KDF.p || pubRaw.length !== 32) throw new Error("params");
-    const key = crypto.scryptSync(passphrase, Buffer.from(f.kdf.salt, "base64"), 32, KDF);
+    key = crypto.scryptSync(passphrase, Buffer.from(f.kdf.salt, "base64"), 32, KDF);
     const tag = Buffer.from(f.cipher.tag, "base64");
     const iv = Buffer.from(f.cipher.iv, "base64");
     if (tag.length !== 16 || iv.length !== 12) throw new Error("tag");
     const d = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
     d.setAAD(pubRaw);
     d.setAuthTag(tag);
-    const seed = Buffer.concat([d.update(Buffer.from(f.cipher.ciphertext, "base64")), d.final()]);
+    seed = Buffer.concat([d.update(Buffer.from(f.cipher.ciphertext, "base64")), d.final()]);
     if (seed.length !== 32) throw new Error("len");
-    const priv = crypto.createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, seed]), format: "der", type: "pkcs8" });
+    pkcs8 = Buffer.concat([PKCS8_PREFIX, seed]);
+    const priv = crypto.createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
     const derived = crypto.createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(SPKI_PREFIX.length);
     if (!derived.equals(pubRaw)) throw new Error("mismatch");
     return { priv, pubB64: f.public_key };
   } catch {
     throw new UsageError("the key file could not be opened: wrong passphrase or not a release key file");
+  } finally {
+    if (key) key.fill(0);
+    if (seed) seed.fill(0);
+    if (pkcs8) pkcs8.fill(0);
   }
 }
 
@@ -190,12 +202,18 @@ async function main(argv, io) {
       const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
       const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
       const spki = publicKey.export({ format: "der", type: "spki" });
-      if (pkcs8.length !== PKCS8_PREFIX.length + 32 || !pkcs8.subarray(0, PKCS8_PREFIX.length).equals(PKCS8_PREFIX) || spki.length !== SPKI_PREFIX.length + 32 || !spki.subarray(0, SPKI_PREFIX.length).equals(SPKI_PREFIX)) {
-        throw new UsageError("this runtime exports Ed25519 keys in an unexpected layout: nothing was written");
+      let enc;
+      let pubRaw;
+      try {
+        if (pkcs8.length !== PKCS8_PREFIX.length + 32 || !pkcs8.subarray(0, PKCS8_PREFIX.length).equals(PKCS8_PREFIX) || spki.length !== SPKI_PREFIX.length + 32 || !spki.subarray(0, SPKI_PREFIX.length).equals(SPKI_PREFIX)) {
+          throw new UsageError("this runtime exports Ed25519 keys in an unexpected layout: nothing was written");
+        }
+        const seed = pkcs8.subarray(PKCS8_PREFIX.length);
+        pubRaw = spki.subarray(SPKI_PREFIX.length);
+        enc = encryptSeed(seed, pubRaw, p1);
+      } finally {
+        pkcs8.fill(0);
       }
-      const seed = pkcs8.subarray(PKCS8_PREFIX.length);
-      const pubRaw = spki.subarray(SPKI_PREFIX.length);
-      const enc = encryptSeed(seed, pubRaw, p1);
       // before anything is written: the file must open with the passphrase and sign something the public key verifies
       const back = decryptKeyFile(JSON.stringify(enc), p1);
       const probe = Buffer.from("release-key round trip");

@@ -57,8 +57,15 @@ function base32(buf) {
 function encodeRaw(S) {
   if (!Buffer.isBuffer(S) || S.length !== 32) throw new RecoveryCodeError("the install secret is not 32 bytes");
   const body = Buffer.concat([Buffer.from([VERSION]), S]);
-  const crc = crc16(body);
-  return base32(Buffer.concat([body, Buffer.from([crc >> 8, crc & 0xff])]));
+  let full = null;
+  try {
+    const crc = crc16(body);
+    full = Buffer.concat([body, Buffer.from([crc >> 8, crc & 0xff])]);
+    return base32(full);
+  } finally {
+    body.fill(0);
+    if (full) full.fill(0);
+  }
 }
 
 /** The code as shown: 14 groups of 4, joined by "-". */

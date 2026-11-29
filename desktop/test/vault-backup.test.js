@@ -305,3 +305,175 @@ test("secret.js supports backup-code (text) and backup-adopt (confirm) models cl
   assert.equal(mAdopt.cancel, "Cancel");
   assert.deepEqual(secretPage.collect(mAdopt, {}), { ack: true });
 });
+
+test("F-06 deferAdopt: same install returns pendingAdopt: null with no prompt", async () => {
+  const dir = mkDir();
+  const ui = makeUi();
+  const vault = createVault({ dataDir: dir, keyStore: fakeKeyStore(), secretUi: ui });
+  await vault.open();
+  const envText = vault.backupSealer(RUN_ID).seal(Buffer.from(CANARY, "utf8"));
+  const callsBefore = ui.calls.length;
+
+  const res = await vault.openBackup(envText, RUN_ID, { deferAdopt: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.adopted, false);
+  assert.equal(res.pendingAdopt, null);
+  assert.equal(res.plain.toString("utf8"), CANARY);
+  assert.equal(ui.calls.length, callsBefore);
+});
+
+test("F-06 deferAdopt: cross-install discard() leaves install secret untouched; commit() adopts cleanly and zeroes S", async () => {
+  const dirA = mkDir();
+  const uiA = makeUi();
+  const vaultA = createVault({ dataDir: dirA, keyStore: fakeKeyStore(), secretUi: uiA });
+  await vaultA.open();
+  const codeA = uiA.shownGroups().join("-");
+  const checkA = vaultA.keyCheck();
+  const envText = vaultA.backupSealer(RUN_ID).seal(Buffer.from(CANARY, "utf8"));
+  const runDirA = path.join(dirA, "runs", RUN_ID);
+  fs.mkdirSync(runDirA, { recursive: true });
+  fs.writeFileSync(path.join(runDirA, "vault-check.json"), JSON.stringify({ v: 1, check: checkA }) + "\n");
+  const expectedPass = vaultA.passphraseFor(runDirA, RUN_ID);
+
+  // Case 1: failed restore calls discard() -> Install B's secret & key-check are untouched
+  const dirB = mkDir();
+  const uiB = makeUi({ askText: () => codeA, askConfirm: () => true });
+  const vaultB = createVault({ dataDir: dirB, keyStore: fakeKeyStore(), secretUi: uiB });
+  await vaultB.open();
+  const checkB = vaultB.keyCheck();
+  const secretBefore = fs.readFileSync(path.join(dirB, "vault", "install-secret.v1"));
+  const keyCheckBefore = fs.readFileSync(path.join(dirB, "vault", "key-check.json"), "utf8");
+
+  const opened1 = await vaultB.openBackup(envText, RUN_ID, { deferAdopt: true });
+  assert.equal(opened1.ok, true);
+  assert.equal(opened1.adopted, false);
+  assert.ok(opened1.pendingAdopt, "cross-install returns pendingAdopt handle");
+  assert.equal(opened1.pendingAdopt.keyCheck(), checkA);
+  assert.equal(opened1.pendingAdopt.passphraseFor(RUN_ID), expectedPass);
+  // Disk must NOT have been mutated yet!
+  assert.equal(vaultB.keyCheck(), checkB);
+  assert.ok(fs.readFileSync(path.join(dirB, "vault", "install-secret.v1")).equals(secretBefore));
+  assert.equal(fs.readFileSync(path.join(dirB, "vault", "key-check.json"), "utf8"), keyCheckBefore);
+  assert.equal(fs.readdirSync(path.join(dirB, "vault")).some((f) => f.endsWith(".old")), false);
+
+  // Discard (and verify idempotency + post-discard throws)
+  opened1.pendingAdopt.discard();
+  opened1.pendingAdopt.discard();
+  assert.throws(() => opened1.pendingAdopt.passphraseFor(RUN_ID), VaultError);
+  await assert.rejects(() => opened1.pendingAdopt.commit(), VaultError);
+  assert.equal(vaultB.keyCheck(), checkB);
+  assert.ok(fs.readFileSync(path.join(dirB, "vault", "install-secret.v1")).equals(secretBefore));
+  assert.equal(fs.readFileSync(path.join(dirB, "vault", "key-check.json"), "utf8"), keyCheckBefore);
+
+  // Case 2: successful restore calls commit() -> adopts A's secret, zeroes S, post-commit throws, discard() is safe no-op
+  const opened2 = await vaultB.openBackup(envText, RUN_ID, { deferAdopt: true });
+  assert.equal(opened2.pendingAdopt.passphraseFor(RUN_ID), expectedPass);
+  await opened2.pendingAdopt.commit();
+  assert.equal(vaultB.keyCheck(), checkA);
+  assert.equal(vaultB.state().state, "ready");
+  assert.equal(vaultB.recoveryConfirmed(), true);
+  assert.ok(fs.readdirSync(path.join(dirB, "vault")).some((f) => f.startsWith("install-secret.v1.") && f.endsWith(".old")));
+  assert.throws(() => opened2.pendingAdopt.passphraseFor(RUN_ID), VaultError);
+  await assert.rejects(() => opened2.pendingAdopt.commit(), VaultError);
+  // Safe to call discard() in finally after commit()
+  assert.doesNotThrow(() => opened2.pendingAdopt.discard());
+});
+
+test("F-29: openBackup zero-fills plain buffer when validatePlain or adoption fails", async () => {
+  const dirA = mkDir();
+  const uiA = makeUi();
+  const vaultA = createVault({ dataDir: dirA, keyStore: fakeKeyStore(), secretUi: uiA });
+  await vaultA.open();
+  const codeA = uiA.shownGroups().join("-");
+  const envText = vaultA.backupSealer(RUN_ID).seal(Buffer.from(CANARY, "utf8"));
+
+  // Same-install validatePlain failure zeroes samePlain
+  let capturedSame = null;
+  await assert.rejects(
+    () =>
+      vaultA.openBackup(envText, RUN_ID, {
+        validatePlain: (buf) => {
+          capturedSame = buf;
+          throw new Error("bad payload");
+        },
+      }),
+    /bad payload/,
+  );
+  assert.ok(capturedSame && capturedSame.every((b) => b === 0), "samePlain must be zero-filled on error");
+
+  // Cross-install validatePlain failure zeroes plain
+  const dirB = mkDir();
+  const uiB = makeUi({ askText: () => codeA, askConfirm: () => true });
+  const vaultB = createVault({ dataDir: dirB, keyStore: fakeKeyStore(), secretUi: uiB });
+  await vaultB.open();
+  let capturedCross = null;
+  await assert.rejects(
+    () =>
+      vaultB.openBackup(envText, RUN_ID, {
+        validatePlain: (buf) => {
+          capturedCross = buf;
+          throw new Error("bad cross payload");
+        },
+      }),
+    /bad cross payload/,
+  );
+  assert.ok(capturedCross && capturedCross.every((b) => b === 0), "cross-install plain must be zero-filled on error");
+
+  // Cross-install cancelled confirm zeroes plain
+  const uiCancel = makeUi({ askText: () => codeA, askConfirm: () => false });
+  const vaultCancel = createVault({ dataDir: dirB, keyStore: fakeKeyStore(), secretUi: uiCancel });
+  await vaultCancel.open();
+  let capturedCancel = null;
+  await assert.rejects(
+    () =>
+      vaultCancel.openBackup(envText, RUN_ID, {
+        validatePlain: (buf) => {
+          capturedCancel = buf;
+        },
+      }),
+    (e) => e instanceof VaultError && e.code === "cancelled",
+  );
+  assert.ok(capturedCancel && capturedCancel.every((b) => b === 0), "plain must be zero-filled when confirm is cancelled");
+});
+
+test("L-LOW-3: vault refuses symlink at install-secret.v1 without reading its target", async (t) => {
+  const dir = mkDir();
+  const ui = makeUi();
+  const ks = fakeKeyStore();
+  const v1 = createVault({ dataDir: dir, keyStore: ks, secretUi: ui });
+  await v1.open();
+
+  const secretPath = path.join(dir, "vault", "install-secret.v1");
+  const outside = path.join(dir, "outside-secret.bin");
+  fs.renameSync(secretPath, outside);
+  try {
+    fs.symlinkSync(outside, secretPath);
+  } catch {
+    t.skip("symlinks not permitted here");
+    return;
+  }
+
+  let openCalls = 0;
+  const spyKs = { ...ks, open: (b) => ((openCalls += 1), ks.open(b)) };
+  const v2 = createVault({ dataDir: dir, keyStore: spyKs, secretUi: makeUi() });
+  const state = await v2.open();
+  assert.equal(state.state, "locked");
+  assert.equal(openCalls, 0, "symlink target must never be read or passed to keyStore.open");
+});
+
+test("L-LOW-1: failed afterOpen in fallback mode locks vault and does not leave fallback mode active", async () => {
+  const dir = mkDir();
+  const PASS = "long-fallback-passphrase-1234";
+  const ui1 = makeUi({ askText: () => PASS });
+  const v1 = createVault({ dataDir: dir, keyStore: fakeKeyStore(false), secretUi: ui1 });
+  await v1.open();
+  assert.equal(v1.mode(), "fallback");
+  // Corrupt key-check.json so afterOpen throws
+  fs.writeFileSync(path.join(dir, "vault", "key-check.json"), JSON.stringify({ v: 1, check: "0000000000000000" }) + "\n");
+
+  const ui2 = makeUi({ askText: () => PASS });
+  const v2 = createVault({ dataDir: dir, keyStore: fakeKeyStore(false), secretUi: ui2 });
+  const state = await v2.open();
+  assert.equal(state.state, "locked");
+  assert.equal(v2.mode(), null);
+});

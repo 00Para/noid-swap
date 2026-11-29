@@ -262,3 +262,104 @@ test("parseVersion and compareVersions are strict", () => {
   assert.equal(U.compareVersions([1, 10, 0], [1, 9, 9]), 1);
   assert.equal(U.compareVersions([0, 9, 9], [1, 0, 0]), -1);
 });
+
+test("F-16: full page 1 of only drafts/prereleases does not return early; scans page 2 and finds signed release and oldest_safe_version", async () => {
+  const drafts = Array.from({ length: 10 }, (_, i) => ({
+    tag_name: `v9.0.${i}-rc1`,
+    draft: i % 2 === 0,
+    prerelease: i % 2 === 1,
+    html_url: `https://github.com/${REPO}/releases/tag/v9.0.${i}-rc1`,
+    assets: [],
+  }));
+  const signedRel = {
+    tag_name: "v0.3.0",
+    draft: false,
+    prerelease: false,
+    html_url: `https://github.com/${REPO}/releases/tag/v0.3.0`,
+    assets: [
+      { name: "release.json", id: 30 },
+      { name: "release.json.sig", id: 31 },
+    ],
+  };
+  const notice = F.noticeText("0.3.0", { oldest: "0.2.0", note: "Security update." });
+  const sig = F.sign(notice);
+  const fetchJson = async (url) => {
+    if (url.endsWith("/releases?per_page=10")) return drafts;
+    if (url.endsWith("/releases?per_page=10&page=2")) return [signedRel];
+    if (url.endsWith("/assets/30")) return notice;
+    if (url.endsWith("/assets/31")) return sig;
+    throw new Error(`unexpected url ${url}`);
+  };
+  const r = await U.checkForUpdate({ fetchJson, currentVersion: "0.1.0", anyActive: false, repo: REPO, publicKey: F.PUB });
+  assert.equal(r.state, "newer");
+  assert.equal(r.latest, "0.3.0");
+  assert.equal(r.unsafeForNewSwaps, true);
+  assert.equal(r.unsafeNote, "Security update.");
+  assert.deepEqual(r.signedOldest, { version: "0.2.0", note: "Security update." });
+});
+
+test("L-LOW-2: older signed backport on full page 1 cannot shadow a higher verified version or higher oldest_safe_version on page 2", async () => {
+  const mkRel = (tag, ids) => ({
+    tag_name: tag,
+    draft: false,
+    prerelease: false,
+    html_url: `https://github.com/${REPO}/releases/tag/${tag}`,
+    assets: ids ? [{ name: "release.json", id: ids[0] }, { name: "release.json.sig", id: ids[1] }] : [],
+  });
+  // Page 1 is full: 1 signed older backport v0.1.9 (oldest 0.1.0) + 9 prereleases
+  const page1 = [
+    mkRel("v0.1.9", [10, 11]),
+    ...Array.from({ length: 9 }, (_, i) => ({ tag_name: `v0.1.${i}`, draft: false, prerelease: true, html_url: `https://github.com/${REPO}/releases/tag/v0.1.${i}`, assets: [] })),
+  ];
+  // Page 2 holds the newer signed v0.2.0 with higher oldest_safe_version 0.2.0
+  const page2 = [mkRel("v0.2.0", [20, 21])];
+  const n19 = F.noticeText("0.1.9", { oldest: "0.1.0", note: "Backport." });
+  const n20 = F.noticeText("0.2.0", { oldest: "0.2.0", note: "Must upgrade." });
+  const fetchJson = async (url) => {
+    if (url.endsWith("/releases?per_page=10")) return page1;
+    if (url.endsWith("/releases?per_page=10&page=2")) return page2;
+    if (url.endsWith("/assets/10")) return n19;
+    if (url.endsWith("/assets/11")) return F.sign(n19);
+    if (url.endsWith("/assets/20")) return n20;
+    if (url.endsWith("/assets/21")) return F.sign(n20);
+    throw new Error(`unexpected url ${url}`);
+  };
+  const r = await U.checkForUpdate({ fetchJson, currentVersion: "0.1.5", anyActive: false, repo: REPO, publicKey: F.PUB });
+  assert.equal(r.state, "newer");
+  assert.equal(r.latest, "0.2.0");
+  assert.equal(r.unsafeForNewSwaps, true);
+  assert.equal(r.unsafeNote, "Must upgrade.");
+  assert.deepEqual(r.signedOldest, { version: "0.2.0", note: "Must upgrade." });
+});
+
+test("L-LOW-2: highest verified oldest_safe_version across inspected pages is kept even when top version has a lower floor", async () => {
+  const mkRel = (tag, ids) => ({
+    tag_name: tag,
+    draft: false,
+    prerelease: false,
+    html_url: `https://github.com/${REPO}/releases/tag/${tag}`,
+    assets: [{ name: "release.json", id: ids[0] }, { name: "release.json.sig", id: ids[1] }],
+  });
+  const page1 = [
+    mkRel("v0.3.0", [30, 31]),
+    ...Array.from({ length: 9 }, (_, i) => ({ tag_name: `v0.0.${i}`, draft: true, prerelease: false, html_url: `https://github.com/${REPO}/releases/tag/v0.0.${i}`, assets: [] })),
+  ];
+  const page2 = [mkRel("v0.2.5", [25, 26])];
+  const n30 = F.noticeText("0.3.0", { oldest: "0.1.0", note: "Minor update." });
+  const n25 = F.noticeText("0.2.5", { oldest: "0.2.5", note: "Critical floor." });
+  const fetchJson = async (url) => {
+    if (url.endsWith("/releases?per_page=10")) return page1;
+    if (url.endsWith("/releases?per_page=10&page=2")) return page2;
+    if (url.endsWith("/assets/30")) return n30;
+    if (url.endsWith("/assets/31")) return F.sign(n30);
+    if (url.endsWith("/assets/25")) return n25;
+    if (url.endsWith("/assets/26")) return F.sign(n25);
+    throw new Error(`unexpected url ${url}`);
+  };
+  const r = await U.checkForUpdate({ fetchJson, currentVersion: "0.2.0", anyActive: false, repo: REPO, publicKey: F.PUB });
+  assert.equal(r.state, "newer");
+  assert.equal(r.latest, "0.3.0");
+  assert.equal(r.unsafeForNewSwaps, true);
+  assert.equal(r.unsafeNote, "Critical floor.");
+  assert.deepEqual(r.signedOldest, { version: "0.2.5", note: "Critical floor." });
+});

@@ -240,20 +240,27 @@ function createMigrator(deps) {
     // before the newline (a file edited on Windows) was therefore PART of the passphrase. This import cannot tell whether the swap file was sealed with it, and a
     // wrong guess would delete the only exact copy: so such a file is refused, and so is a NUL or text that is not valid UTF-8 (swap-cli takes Unicode only).
     const raw = fs.readFileSync(p);
-    let text;
+    let checkBuf = null;
     try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
-    } catch {
-      throw new ImportRefused("passphrase.txt is not valid UTF-8 text: check it by hand. Nothing was changed");
+      let text;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+      } catch {
+        throw new ImportRefused("passphrase.txt is not valid UTF-8 text: check it by hand. Nothing was changed");
+      }
+      if (text.includes("\r")) throw new ImportRefused("passphrase.txt has a carriage return (a Windows line end): the bash helpers passed it on as part of the passphrase, so check the file by hand. Nothing was changed");
+      if (text.includes("\0")) throw new ImportRefused("passphrase.txt holds a NUL character: check it by hand. Nothing was changed");
+      const t = text.replace(/\n+$/, "");
+      if (!t) throw new ImportRefused("passphrase.txt is empty or not usable");
+      let end = raw.length;
+      while (end > 0 && raw[end - 1] === 0x0a) end--;
+      checkBuf = Buffer.from(t, "utf8");
+      if (!checkBuf.equals(raw.subarray(0, end))) throw new ImportRefused("passphrase.txt did not read exactly. Nothing was changed");
+      return t;
+    } finally {
+      raw.fill(0);
+      if (checkBuf) checkBuf.fill(0);
     }
-    if (text.includes("\r")) throw new ImportRefused("passphrase.txt has a carriage return (a Windows line end): the bash helpers passed it on as part of the passphrase, so check the file by hand. Nothing was changed");
-    if (text.includes("\0")) throw new ImportRefused("passphrase.txt holds a NUL character: check it by hand. Nothing was changed");
-    const t = text.replace(/\n+$/, "");
-    if (!t) throw new ImportRefused("passphrase.txt is empty or not usable");
-    let end = raw.length;
-    while (end > 0 && raw[end - 1] === 0x0a) end--;
-    if (!Buffer.from(t, "utf8").equals(raw.subarray(0, end))) throw new ImportRefused("passphrase.txt did not read exactly. Nothing was changed");
-    return t;
   }
 
   async function importHomeRecords() {
@@ -350,11 +357,10 @@ function createMigrator(deps) {
       role = answer;
     }
 
-    // staging
+    // staging: create only this import's own subdirectory under runs/.importing/ so concurrent restore-* staging directories stay intact
     fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
-    rmTree(importingDir);
     fs.mkdirSync(importingDir, { recursive: true, mode: 0o700 });
-    const staging = path.join(importingDir, randomBytes(8).toString("hex"));
+    const staging = path.join(importingDir, `migrate-${randomBytes(8).toString("hex")}`);
     fs.mkdirSync(staging, { mode: 0o700 });
     let finalDir = null;
     let renamed = false;
@@ -378,7 +384,12 @@ function createMigrator(deps) {
         const back = vault.passphraseFor(staging, id);
         const a = Buffer.from(back, "utf8");
         const b = Buffer.from(oldPass, "utf8");
-        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw new ImportRefused("the sealed passphrase did not read back: nothing was changed");
+        try {
+          if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw new ImportRefused("the sealed passphrase did not read back: nothing was changed");
+        } finally {
+          a.fill(0);
+          b.fill(0);
+        }
       }
       // the board's keys
       const bk = path.join(staging, "board-keys.json");

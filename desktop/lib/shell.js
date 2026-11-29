@@ -371,13 +371,16 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       fail(`The program's data folder cannot be made private: ${e && e.message ? e.message : "unknown reason"}${selfTestDetail(e)}`);
     }
     const folderGuard = winacl.createFolderGuard({ dataDir });
-    let g;
-    try {
-      g = folderGuard(dataDir, { fresh: true });
-    } catch {
-      g = null;
+    const subdirs = Array.isArray(datadirs.SUBDIRS) ? datadirs.SUBDIRS : ["runs", "vault", "electron"];
+    for (const dirToCheck of [dataDir, ...subdirs.map((d) => path.join(dataDir, d))]) {
+      let g;
+      try {
+        g = folderGuard(dirToCheck, { fresh: true });
+      } catch {
+        g = null;
+      }
+      if (!g || g.ok !== true) fail(`The program's data folder is not private to you: ${(g && g.why) || "its access could not be checked"}${selfTestDetail(g)}`);
     }
-    if (!g || g.ok !== true) fail(`The program's data folder is not private to you: ${(g && g.why) || "its access could not be checked"}${selfTestDetail(g)}`);
 
     await app.whenReady();
     if (!startHidden && platform === "darwin" && startedAtLogin(app)) startHidden = true;

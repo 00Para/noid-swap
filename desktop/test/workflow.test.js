@@ -14,10 +14,13 @@ const text = fs.readFileSync(WORKFLOW, "utf8");
 const builderText = fs.readFileSync(BUILDER, "utf8");
 
 let yaml = null;
-try {
-  yaml = require(path.join(REPO, "eth", "node_modules", "js-yaml"));
-} catch {
-  /* structure checks are skipped without it */
+for (const p of [path.join(REPO, "eth", "node_modules", "js-yaml"), path.join(REPO, "desktop", "node_modules", "js-yaml")]) {
+  try {
+    yaml = require(p);
+    break;
+  } catch {
+    /* try next */
+  }
 }
 const doc = yaml ? yaml.load(text) : null;
 const builder = yaml ? yaml.load(builderText) : null;
@@ -64,35 +67,43 @@ test("the tests stay strict: tests_may_fail is false everywhere and nothing may 
   assert.ok(!/\|\|\s*true\b/.test(noComments), "no failure is swallowed with || true");
 });
 
-test("the workflow keeps read-only contents at the top; only the desktop job may write an attestation", (ctx) => {
+test("the workflow keeps read-only contents at the top; only the minimal desktop-attest job may write an attestation (M-06)", (ctx) => {
   assert.match(text, /^permissions:\n {2}contents: read\n/m);
   if (needYaml(ctx)) return;
   assert.deepEqual(doc.permissions, { contents: "read" });
   for (const [name, job] of Object.entries(doc.jobs)) {
-    if (name === "desktop") assert.deepEqual(job.permissions, { contents: "read", "id-token": "write", attestations: "write" });
-    else assert.equal(job.permissions, undefined, `${name} keeps the top-level permissions`);
+    if (name === "desktop-attest") assert.deepEqual(job.permissions, { contents: "read", "id-token": "write", attestations: "write" });
+    else assert.equal(job.permissions, undefined, `${name} keeps the top-level read-only permissions`);
   }
 });
 
-test("job order: desktop needs the swap-cli and eth jobs, the start-up test needs desktop", (ctx) => {
+test("job order: desktop needs swap-cli and eth; desktop-attest and desktop-startup need desktop", (ctx) => {
   if (needYaml(ctx)) return;
-  assert.deepEqual(Object.keys(doc.jobs), ["swap-cli", "eth", "desktop", "desktop-startup"]);
+  assert.deepEqual(Object.keys(doc.jobs), ["swap-cli", "eth", "desktop", "desktop-attest", "desktop-startup"]);
   assert.deepEqual([...doc.jobs.desktop.needs].sort(), ["eth", "swap-cli"]);
+  assert.equal(doc.jobs["desktop-attest"].needs, "desktop");
   assert.equal(doc.jobs["desktop-startup"].needs, "desktop");
   // each platform goes ahead without the other: not after a cancelled run, and the eth job is still required
   assert.equal(doc.jobs.desktop.if, "${{ !cancelled() && needs.eth.result == 'success' }}");
+  assert.equal(doc.jobs["desktop-attest"].if, "${{ !cancelled() }}");
   assert.equal(doc.jobs["desktop-startup"].if, "${{ !cancelled() }}");
   // which is safe only while each artifact is uploaded after every step of its job (no condition on the upload steps) and each job
   // downloads its own platform's artifact
   const upload = (job, re) => doc.jobs[job].steps.find((s) => re.test(s.name || ""));
   assert.equal(upload("swap-cli", /^Upload the program/).if, undefined);
+  assert.equal(upload("eth", /^Upload the compiled contract artifacts/).if, undefined);
   assert.equal(upload("desktop", /^Upload the installer/).if, undefined);
   const download = (job) => doc.jobs[job].steps.filter((s) => /download-artifact/.test(s.uses || "")).map((s) => s.with.name);
-  assert.deepEqual(download("desktop"), ["swap-cli-${{ matrix.platform }}"]);
+  assert.deepEqual(download("desktop"), ["eth-artifacts", "swap-cli-${{ matrix.platform }}"]);
+  assert.deepEqual(download("desktop-attest"), ["desktop-${{ matrix.platform }}"]);
   assert.deepEqual(download("desktop-startup"), ["desktop-${{ matrix.platform }}"]);
   const platforms = (j) => j.strategy.matrix.include.map((i) => i.os);
   assert.deepEqual(platforms(doc.jobs.desktop), ["windows-latest", "macos-latest"]);
   assert.deepEqual(platforms(doc.jobs["desktop-startup"]), ["windows-latest", "macos-latest"]);
+  assert.deepEqual(
+    doc.jobs["desktop-attest"].strategy.matrix.include.map((i) => i.platform),
+    ["windows-x86_64", "macos-aarch64"],
+  );
 });
 
 test("swap-cli job: the contracts are compiled before cargo test, and a step fails the job when a code-hash test was skipped", (ctx) => {
@@ -151,7 +162,7 @@ test("desktop job: a failing test is named in an annotation (readable without a 
   assert.ok(!/continue-on-error/.test(JSON.stringify(steps[i])), "the test step still fails the job");
 });
 
-test("desktop job: the checks come in the order that protects the package", (ctx) => {
+test("desktop job: the checks come in the order that protects the package, with no lifecycle-script npm ci, no solc/hardhat, and no attestation privilege (M-06)", (ctx) => {
   if (needYaml(ctx)) return;
   const steps = doc.jobs.desktop.steps;
   const idx = (re) => {
@@ -160,7 +171,7 @@ test("desktop job: the checks come in the order that protects the package", (ctx
     return i;
   };
   const order = [
-    idx(/Compile the contracts/),
+    idx(/Download this run's compiled contracts/),
     idx(/modules and scripts/),
     idx(/Download this run's swap-cli/),
     idx(/make-runtime-lock\.js --check/),
@@ -174,7 +185,6 @@ test("desktop job: the checks come in the order that protects the package", (ctx
     idx(/pass 2/),
     idx(/stage\.js verify-packed .*--asar/),
     idx(/Collect the installer/),
-    idx(/Build provenance/),
     idx(/Upload the installer/),
   ];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
@@ -184,10 +194,39 @@ test("desktop job: the checks come in the order that protects the package", (ctx
   const packed = steps[idx(/stage\.js verify-packed .*--asar/)].run;
   assert.match(packed, /fuses-check\.js --binary "desktop\/\$\{\{ matrix\.binary \}\}"/);
   assert.match(packed, /codehash-check\.js --artifacts "desktop\/\$\{\{ matrix\.resources \}\}\/app\.asar\.unpacked\/eth\/artifacts"/);
-  const attest = steps[idx(/Build provenance/)];
-  assert.equal(attest.uses.split("@")[0], "actions/attest-build-provenance");
-  assert.equal(attest.with["subject-path"], "${{ steps.collect.outputs.installer }}");
+  assert.equal(steps[idx(/Download this run's compiled contracts/)].with.name, "eth-artifacts");
   assert.equal(steps[idx(/Download this run's swap-cli/)].with.name, "swap-cli-${{ matrix.platform }}");
+  // M-06: desktop job must never run npm ci without --ignore-scripts, never compile with hardhat/solc, and never attest provenance itself
+  for (const s of steps) {
+    const run = s.run || "";
+    if (/\bnpm ci\b/.test(run)) assert.match(run, /--ignore-scripts/, `desktop step "${s.name}" must pass --ignore-scripts`);
+    assert.ok(!/\bhardhat\b|\bsolc\b/i.test(run), `desktop step "${s.name}" must not run hardhat/solc`);
+    assert.ok(!(s.uses || "").startsWith("actions/attest-build-provenance"), "desktop job must not run attest-build-provenance directly");
+  }
+});
+
+test("desktop-attest job: minimal privilege-separated provenance attestation only downloads artifact, checks sha256, and attests (M-06)", (ctx) => {
+  if (needYaml(ctx)) return;
+  const job = doc.jobs["desktop-attest"];
+  assert.ok(job, "desktop-attest job exists");
+  assert.equal(job["runs-on"], "ubuntu-latest");
+  assert.deepEqual(job.permissions, { contents: "read", "id-token": "write", attestations: "write" });
+  const steps = job.steps;
+  assert.equal(steps.length, 3, "only download, verify sha256, and attest");
+  assert.equal(steps[0].uses.split("@")[0], "actions/download-artifact");
+  assert.equal(steps[0].with.name, "desktop-${{ matrix.platform }}");
+  assert.match(steps[1].run, /sha256sum -c SHA256SUMS\.txt/);
+  assert.equal(steps[2].uses.split("@")[0], "actions/attest-build-provenance");
+  assert.equal(steps[2].with["subject-path"], "${{ steps.verify.outputs.installer }}");
+  for (const s of steps) {
+    assert.ok(!(s.uses || "").startsWith("actions/checkout"), "desktop-attest must not check out repository code");
+    assert.ok(!/\bnpm\b|\bhardhat\b|\belectron-builder\b/.test(s.run || ""), "desktop-attest must not run npm/hardhat/electron-builder");
+  }
+  // eth job verifies contract code hashes before uploading eth-artifacts
+  const ethSteps = doc.jobs.eth.steps;
+  const checkIdx = ethSteps.findIndex((s) => /codehash-check\.js/.test(s.run || ""));
+  const upIdx = ethSteps.findIndex((s) => (s.uses || "").startsWith("actions/upload-artifact") && s.with && s.with.name === "eth-artifacts");
+  assert.ok(checkIdx >= 0 && upIdx > checkIdx, "eth job checks code hashes before uploading eth-artifacts");
 });
 
 test("desktop job: the sha256 file, the build info and the manifest are uploaded with the installer, and nothing else is published", (ctx) => {

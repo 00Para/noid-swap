@@ -825,3 +825,35 @@ test("macOS: a start at login (the system says so, known only after ready) start
     h.cleanup();
   }
 });
+
+test("M-08: startup verifies dataDir, runs/, vault/, and electron/ with folderGuard({ fresh: true }) and refuses startup if vault/ is not owner-only", async () => {
+  // 1. Happy path checks dataDir and all three subdirectories fresh
+  const okEnv = makeEnv();
+  try {
+    assert.equal((await okEnv.shell.start()).state, "running");
+    for (const sub of ["", "runs", "vault", "electron"]) {
+      const target = sub ? path.join(okEnv.dataDir, sub) : okEnv.dataDir;
+      assert.ok(okEnv.rec.includes(`folderGuard:${target}:fresh`), `must verify ${target} fresh at startup`);
+    }
+  } finally {
+    okEnv.cleanup();
+  }
+
+  // 2. Permissive vault/ (while dataDir itself passes!) aborts startup before vault or server opens
+  const badVault = makeEnv({
+    guardCheck: (dir) => {
+      if (path.basename(dir) === "vault") return { ok: false, why: "the folder is open to someone other than you, SYSTEM and Administrators" };
+      return { ok: true, why: null };
+    },
+  });
+  try {
+    const r = await badVault.shell.start();
+    assert.equal(r.state, "aborted");
+    assert.match(badVault.electron.dialog.errorBoxes[0].text, /not private to you: the folder is open to someone other than you/);
+    assert.equal(badVault.electron.app.exitCode, 1);
+    assert.ok(!badVault.rec.includes("createVault"), "must refuse before opening vault");
+    assert.ok(!badVault.rec.includes("startProgramServer"), "must refuse before starting server");
+  } finally {
+    badVault.cleanup();
+  }
+});

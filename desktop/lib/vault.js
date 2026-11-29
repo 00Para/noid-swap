@@ -49,7 +49,17 @@ class VaultError extends Error {}
 
 function scryptKey(passphrase, salt) {
   return new Promise((resolve, reject) => {
-    crypto.scrypt(Buffer.from(String(passphrase).normalize("NFC"), "utf8"), salt, 32, { ...SCRYPT, maxmem: SCRYPT_MAXMEM }, (e, k) => (e ? reject(e) : resolve(k)));
+    const pwBuf = Buffer.from(String(passphrase).normalize("NFC"), "utf8");
+    try {
+      crypto.scrypt(pwBuf, salt, 32, { ...SCRYPT, maxmem: SCRYPT_MAXMEM }, (e, k) => {
+        pwBuf.fill(0);
+        if (e) reject(e);
+        else resolve(k);
+      });
+    } catch (e) {
+      pwBuf.fill(0);
+      reject(e);
+    }
   });
 }
 
@@ -114,7 +124,9 @@ function createVault(deps) {
     } catch {
       return null;
     }
-    if (!s.isFile() || s.size > max) throw new VaultError("a vault file is not a plain small file");
+    if ((typeof s.isSymbolicLink === "function" && s.isSymbolicLink()) || !s.isFile() || s.size > max) {
+      throw new VaultError("a vault file is not a plain small file");
+    }
     return fs.readFileSync(p);
   };
   const jsonFile = (p, shape) => {
@@ -142,17 +154,24 @@ function createVault(deps) {
     if (!st.ready) throw new VaultError(st.why || "the vault is not open");
     try {
       if (st.mode === "keystore") {
-        const raw = fs.readFileSync(file(F_SECRET));
+        const raw = readSmall(file(F_SECRET), 65536);
+        if (raw === null) throw new Error("missing");
         const got = keyStore.open(raw);
-        const S = Buffer.from(got);
-        if (Buffer.isBuffer(got)) got.fill(0);
+        let S;
+        try {
+          S = Buffer.from(got);
+        } finally {
+          if (Buffer.isBuffer(got)) got.fill(0);
+        }
         if (S.length !== 32) {
           S.fill(0);
           throw new Error("length");
         }
         return S;
       }
-      const parts = parsePw(fs.readFileSync(file(F_SECRET_PW), "utf8"));
+      const rawPw = readSmall(file(F_SECRET_PW), 65536);
+      if (rawPw === null) throw new Error("missing");
+      const parts = parsePw(rawPw.toString("utf8"));
       const S = openPw(st.sessionKey, parts);
       if (S.length !== 32) {
         S.fill(0);
@@ -276,14 +295,19 @@ function createVault(deps) {
         throw new VaultError("the install secret could not be written");
       }
       // read back and open it once (6.2)
+      let got = null;
       let back = null;
       try {
-        back = Buffer.from(keyStore.open(fs.readFileSync(file(F_SECRET))));
+        const raw = readSmall(file(F_SECRET), 65536);
+        if (raw === null) throw new Error("missing");
+        got = keyStore.open(raw);
+        back = Buffer.from(got);
         if (back.length !== 32 || !crypto.timingSafeEqual(back, S)) throw new Error("differs");
       } catch {
         putBack(aside, file(F_SECRET));
         throw new VaultError("the install secret did not read back from the key store");
       } finally {
+        if (Buffer.isBuffer(got)) got.fill(0);
         if (back) back.fill(0);
       }
       if (!exclusive) {
@@ -293,6 +317,7 @@ function createVault(deps) {
           /* it stays where it is: the next start says "two install secrets" */
         }
       }
+      if (st.sessionKey) st.sessionKey.fill(0);
       st.mode = "keystore";
       st.sessionKey = null;
       return;
@@ -302,7 +327,13 @@ function createVault(deps) {
     if (pass === null) throw new VaultError("no passphrase was chosen: there is no usable key store, so a passphrase is needed");
     const salt = randomBytes(16);
     const key = await scryptKey(pass, salt);
-    const body = Buffer.from(`${JSON.stringify(sealPw(key, S, salt))}\n`, "utf8");
+    let body;
+    try {
+      body = Buffer.from(`${JSON.stringify(sealPw(key, S, salt))}\n`, "utf8");
+    } catch {
+      key.fill(0);
+      throw new VaultError("the install secret could not be sealed");
+    }
     let aside = null;
     try {
       aside = exclusive ? null : setAside(F_SECRET_PW); // a failed move throws here and leaves the old file where it is
@@ -321,7 +352,9 @@ function createVault(deps) {
     }
     let back = null;
     try {
-      back = openPw(key, parsePw(fs.readFileSync(file(F_SECRET_PW), "utf8")));
+      const rawPw = readSmall(file(F_SECRET_PW), 65536);
+      if (rawPw === null) throw new Error("missing");
+      back = openPw(key, parsePw(rawPw.toString("utf8")));
       if (back.length !== 32 || !crypto.timingSafeEqual(back, S)) throw new Error("differs");
     } catch {
       key.fill(0);
@@ -425,21 +458,27 @@ function createVault(deps) {
         if (pass === null || typeof pass !== "string") return lock("no passphrase was given");
         let parts;
         try {
-          parts = parsePw(fs.readFileSync(file(F_SECRET_PW), "utf8"));
+          const rawPw = readSmall(file(F_SECRET_PW), 65536);
+          if (rawPw === null) throw new Error("missing");
+          parts = parsePw(rawPw.toString("utf8"));
         } catch {
           return lock("the passphrase-sealed install secret is not readable");
         }
         const key = await scryptKey(pass, parts.salt);
         let S = null;
+        let check;
         try {
           S = openPw(key, parts);
+          if (S.length !== 32) throw new Error("length");
+          check = derive.keyCheck(S);
         } catch {
           key.fill(0);
           await tell("say", { kind: "wrong-passphrase" });
           continue;
+        } finally {
+          if (S) S.fill(0);
         }
-        const check = derive.keyCheck(S);
-        S.fill(0);
+        if (st.sessionKey) st.sessionKey.fill(0);
         st.mode = "fallback";
         st.sessionKey = key;
         st.ready = true;
@@ -447,6 +486,11 @@ function createVault(deps) {
           return await afterOpen(check);
         } catch (e) {
           st.ready = false;
+          if (st.sessionKey) {
+            st.sessionKey.fill(0);
+            st.sessionKey = null;
+          }
+          st.mode = null;
           return lock(e instanceof VaultError ? e.message : "the vault could not be read");
         }
       }
@@ -757,10 +801,12 @@ function createVault(deps) {
      * Opens a sealed swap backup envelope.
      * Tries the current install secret first (no prompt when it matches). Otherwise prompts the secret window for the recovery code,
      * verifies the GCM tag before touching the vault, optionally runs `validatePlain(plain)` before adoption, asks confirmation
-     * (`backup-adopt`), and adopts via the shared `adoptSecret(S)` routine.
-     * Returns `{ plain: Buffer, adopted: boolean }`. Throws VaultError with `code` on refusal.
+     * (`backup-adopt`), and adopts via the shared `adoptSecret(S)` routine (or defers adoption via `pendingAdopt` when `opts.deferAdopt === true`).
+     * Returns `{ plain: Buffer, adopted: boolean }` (or `{ ok: true, plain: Buffer, adopted: false, pendingAdopt }` when `deferAdopt: true`).
+     * Throws VaultError with `code` on refusal.
      */
     async openBackup(envelopeText, runId, opts = {}) {
+      const deferAdopt = !!(opts && opts.deferAdopt === true);
       const fail = (msg, code) => {
         const e = new VaultError(msg);
         e.code = code;
@@ -789,7 +835,15 @@ function createVault(deps) {
           samePlain = null;
         }
         if (samePlain !== null) {
-          if (typeof opts.validatePlain === "function") await opts.validatePlain(samePlain);
+          if (typeof opts.validatePlain === "function") {
+            try {
+              await opts.validatePlain(samePlain);
+            } catch (e) {
+              samePlain.fill(0);
+              throw e;
+            }
+          }
+          if (deferAdopt) return { ok: true, plain: samePlain, adopted: false, pendingAdopt: null };
           return { plain: samePlain, adopted: false };
         }
       }
@@ -798,6 +852,9 @@ function createVault(deps) {
       const text = await ask("askText", { kind: "backup-code" });
       if (text === null || typeof text !== "string") fail("cancelled", "cancelled");
       let S = null;
+      let keepS = false;
+      let plain = null;
+      let returnedPlain = false;
       try {
         try {
           S = rc.decode(text.replace(/[\r\n\t]+/g, " "));
@@ -805,7 +862,6 @@ function createVault(deps) {
           await tell("say", { kind: "backup-wrong-code" });
           fail("This code does not open this backup. Check each group and try again.", "wrong-code");
         }
-        let plain = null;
         const key = derive.backupKey(S, runId);
         try {
           plain = sealed.open({ key, label: "swap-backup", runId, fileName: "swap-backup", envelope: envelopeText });
@@ -827,6 +883,8 @@ function createVault(deps) {
             writeRecovery(new Date(now()).toISOString());
             st.confirmed = true;
           }
+          returnedPlain = true;
+          if (deferAdopt) return { ok: true, plain, adopted: false, pendingAdopt: null };
           return { plain, adopted: false };
         }
         if (!elig.ok) {
@@ -840,15 +898,89 @@ function createVault(deps) {
           if (ok !== true) fail("cancelled", "cancelled");
         }
 
+        if (deferAdopt) {
+          let held = S;
+          let state = "pending"; // "pending" | "committed" | "discarded"
+          const pendingAdopt = {
+            keyCheck() {
+              if (state !== "pending" || !held) throw new VaultError("pending adoption is no longer active");
+              return derive.keyCheck(held);
+            },
+            passphraseFor(a, b) {
+              if (state !== "pending" || !held) throw new VaultError("pending adoption is no longer active");
+              let rId = a;
+              let runDir = b;
+              if (!derive.isRunId(rId) && derive.isRunId(b)) {
+                runDir = a;
+                rId = b;
+              }
+              if (!derive.isRunId(rId)) throw new VaultError("the run id is not valid");
+              if (typeof runDir === "string" && runDir) {
+                const sp = path.join(runDir, F_MIGRATED);
+                if (exists(sp)) {
+                  const mkey = derive.migratedKey(held, rId);
+                  let mplain = null;
+                  try {
+                    mplain = sealed.readSealedFile(sp, { key: mkey, label: "migrated-passphrase", runId: rId }, fs);
+                    return mplain.toString("utf8");
+                  } catch {
+                    throw new VaultError("passphrase.sealed cannot be opened with this installation's secret");
+                  } finally {
+                    mkey.fill(0);
+                    if (mplain) mplain.fill(0);
+                  }
+                }
+              }
+              return derive.passphrase(held, rId);
+            },
+            async commit() {
+              if (state !== "pending" || !held) throw new VaultError("pending adoption is no longer active");
+              const secretBuf = held;
+              held = null;
+              state = "committed";
+              try {
+                const recheck = canAdoptCheck(derive.keyCheck(secretBuf));
+                if (!recheck.ok) {
+                  await tell("say", { kind: "backup-other-install" });
+                  fail("This computer already has swaps under another recovery code (finished ones count too), so it cannot switch codes. Restore in a fresh user account on this computer, on another computer, or with the recovery tool.", "other-install");
+                }
+                if (!recheck.same) {
+                  await adoptSecret(secretBuf);
+                } else if (!st.confirmed) {
+                  writeRecovery(new Date(now()).toISOString());
+                  st.confirmed = true;
+                }
+              } catch (e) {
+                if (e instanceof VaultError && e.code) throw e;
+                fail(e instanceof VaultError ? e.message : "the secret could not be stored", "store-failed");
+              } finally {
+                secretBuf.fill(0);
+              }
+            },
+            discard() {
+              if (held) {
+                held.fill(0);
+                held = null;
+              }
+              if (state === "pending") state = "discarded";
+            },
+          };
+          keepS = true;
+          returnedPlain = true;
+          return { ok: true, plain, adopted: false, pendingAdopt };
+        }
+
         // Adopt through the shared adoptSecret(S) routine
         try {
           await adoptSecret(S);
         } catch (e) {
           fail(e instanceof VaultError ? e.message : "the secret could not be stored", "store-failed");
         }
+        returnedPlain = true;
         return { plain, adopted: true };
       } finally {
-        if (S) S.fill(0);
+        if (S && !keepS) S.fill(0);
+        if (plain && !returnedPlain) plain.fill(0);
       }
     },
     inviteSecret() {

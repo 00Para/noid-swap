@@ -35,16 +35,14 @@ function sampleInner(overrides = {}) {
       { path: swapPath, bytes: swapBytes },
       { path: "pub/ui-audit.jsonl", bytes: Buffer.from('{"v":1}\n') },
     ],
-    home: [
-      { path: `lock-sent/${chainId}-${SENDER}-${HASHLOCK}.json`, bytes: Buffer.from('{"ok":true}\n') },
-    ],
+    home: role === "bob" ? [{ path: `lock-sent/${chainId}-${SENDER}-${HASHLOCK}.json`, bytes: Buffer.from('{"ok":true}\n') }] : [],
     ...overrides,
   };
 }
 
 test("outer + inner round trip succeeds, and a renamed copy keeps opening", () => {
   assert.equal(bf.defaultBackupName(RUN_ID), "no1d-swap-backup-01234567.no1dbackup");
-  const plain = bf.buildPlain(sampleInner());
+  const plain = bf.buildPlain(sampleInner({ role: "bob" }));
   const env = sealed.seal({ key: KEY, label: "swap-backup", runId: RUN_ID, fileName: "swap-backup", plain });
   const outerText = bf.formatOuter({ runId: RUN_ID, sealedEnvelope: env });
 
@@ -53,7 +51,7 @@ test("outer + inner round trip succeeds, and a renamed copy keeps opening", () =
   const opened = sealed.open({ key: KEY, label: "swap-backup", runId: RUN_ID, fileName: "swap-backup", envelope: outer.sealed });
   const parsed = bf.parsePlain(opened, { expectedRunId: RUN_ID, currentVersion: "0.1.8", bobSender: "0x" + SENDER });
   assert.equal(parsed.run_id, RUN_ID);
-  assert.equal(parsed.role, "alice");
+  assert.equal(parsed.role, "bob");
   assert.equal(parsed.files.length, 3);
   assert.equal(parsed.home.length, 1);
   assert.equal(parsed.files[0].bytes.toString("utf8").includes(RUN_ID), true);
@@ -115,24 +113,84 @@ test("inner refusals: unknown path, traversal, absolute path, duplicate path, ex
   const huge = Buffer.alloc(bf.MAX_PLAIN_BYTES + 10, 0x20);
   assert.throws(() => bf.parsePlain(huge), (e) => e instanceof bf.BackupFileError && e.code === "too_large");
 
-  // L5: home entry wrong chain, wrong hashlock, wrong sender, or bad path
-  const badHomeChain = structuredClone(validObj);
+  // L5: home entry wrong chain, wrong hashlock, wrong sender, leading-zero chain, or Alice with home entry
+  const validBobObj = JSON.parse(bf.buildPlain(sampleInner({ role: "bob" })).toString("utf8"));
+  const badHomeChain = structuredClone(validBobObj);
   badHomeChain.home = [{ path: `lock-sent/1-${SENDER}-${HASHLOCK}.json`, sha256: bf.sha256Hex(Buffer.from("{}")), b64: Buffer.from("{}").toString("base64") }];
   assert.throws(() => bf.parsePlain(JSON.stringify(badHomeChain)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch");
 
-  const badHomeHash = structuredClone(validObj);
+  const badHomeHash = structuredClone(validBobObj);
   badHomeHash.home = [{ path: `lock-sent/11155111-${SENDER}-${"c".repeat(64)}.json`, sha256: bf.sha256Hex(Buffer.from("{}")), b64: Buffer.from("{}").toString("base64") }];
   assert.throws(() => bf.parsePlain(JSON.stringify(badHomeHash)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch");
 
   assert.throws(
-    () => bf.parsePlain(JSON.stringify(validObj), { bobSender: "0x" + "9".repeat(40) }),
+    () => bf.parsePlain(JSON.stringify(validBobObj), { bobSender: "0x" + "9".repeat(40) }),
     (e) => e instanceof bf.BackupFileError && e.code === "mismatch",
   );
+
+  // F-29: leading-zero chain_id in home entry rejected (both sepolia 011155111 and mainnet 01)
+  const leadingZeroSep = structuredClone(validBobObj);
+  leadingZeroSep.home = [{ path: `lock-sent/011155111-${SENDER}-${HASHLOCK}.json`, sha256: bf.sha256Hex(Buffer.from("{}")), b64: Buffer.from("{}").toString("base64") }];
+  assert.throws(() => bf.parsePlain(JSON.stringify(leadingZeroSep)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch");
+
+  const validBobMainnet = JSON.parse(bf.buildPlain(sampleInner({ role: "bob", profile: "production", chainId: 1 })).toString("utf8"));
+  validBobMainnet.home = [{ path: `lock-sent/01-${SENDER}-${HASHLOCK}.json`, sha256: bf.sha256Hex(Buffer.from("{}")), b64: Buffer.from("{}").toString("base64") }];
+  assert.throws(() => bf.parsePlain(JSON.stringify(validBobMainnet)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch");
+
+  // F-29: Alice backups must not contain any home lock-sent entries
+  const aliceWithHome = structuredClone(validObj);
+  aliceWithHome.home = [{ path: `lock-sent/11155111-${SENDER}-${HASHLOCK}.json`, sha256: bf.sha256Hex(Buffer.from("{}")), b64: Buffer.from("{}").toString("base64") }];
+  assert.throws(() => bf.parsePlain(JSON.stringify(aliceWithHome)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch");
 
   // profile vs chain_id mismatch
   const badChain = structuredClone(validObj);
   badChain.profile = "production";
   assert.throws(() => bf.parsePlain(JSON.stringify(badChain)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch");
+});
+
+test("F-29: parsePlain forbids opposite-role files/sidecars while keeping offer-post.json allowed for Bob compatibility", () => {
+  const mkEnt = (p) => ({ path: p, sha256: bf.sha256Hex(Buffer.from("{}")), b64: Buffer.from("{}").toString("base64") });
+  const aliceObj = JSON.parse(bf.buildPlain(sampleInner({ role: "alice" })).toString("utf8"));
+  for (const bobPath of [
+    "bob/bob.swap.json",
+    "bob/bob.swap.json.lock-sent",
+    "bob/bob.swap.json.producer-differs",
+    "bob/bob.swap.json.wallet-fund.json",
+    "bob/bob.swap.json.wallet-recover.json",
+    "bob/bob.swap.json.wallet-sweep.json",
+    "join-new-bob.out",
+    "wallet-swept-eth-bob.marker",
+    "offer-post.json",
+  ]) {
+    const o = structuredClone(aliceObj);
+    o.files.push(mkEnt(bobPath));
+    assert.throws(() => bf.parsePlain(JSON.stringify(o)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch", `alice must reject ${bobPath}`);
+  }
+
+  const bobObj = JSON.parse(bf.buildPlain(sampleInner({ role: "bob" })).toString("utf8"));
+  for (const alicePath of [
+    "alice.swap.json",
+    "alice.swap.json.reveal-sent",
+    "alice.swap.json.reveal-fees",
+    "alice.swap.json.wallet-fund.json",
+    "alice.swap.json.wallet-recover.json",
+    "alice.swap.json.wallet-sweep.json",
+    "new-alice.err",
+    "wallet-funded.marker",
+    "wallet-swept-noid.marker",
+    "wallet-swept-noid-confirmed.marker",
+    "wallet-swept-eth-alice.marker",
+  ]) {
+    const o = structuredClone(bobObj);
+    o.files.push(mkEnt(alicePath));
+    assert.throws(() => bf.parsePlain(JSON.stringify(o)), (e) => e instanceof bf.BackupFileError && e.code === "mismatch", `bob must reject ${alicePath}`);
+  }
+
+  // Bob backup with offer-post.json remains accepted for backward compatibility with older backups
+  const bobWithOfferPost = structuredClone(bobObj);
+  bobWithOfferPost.files.push(mkEnt("offer-post.json"));
+  const parsed = bf.parsePlain(JSON.stringify(bobWithOfferPost));
+  assert.ok(parsed.files.some((f) => f.path === "offer-post.json"));
 });
 
 test("every file the console backs up is allowed by the desktop backup file (reveal-fees included)", () => {
@@ -143,8 +201,6 @@ test("every file the console backs up is allowed by the desktop backup file (rev
   assert.ok(allowed.has("alice.swap.json.reveal-fees"));
 });
 
-test("the offer posting key file is backed up, so a restored copy can still withdraw or close its offer", () => {
-  const BS = require("../../ui/app/lib/backupset");
-  assert.ok(BS.INCLUDED_FILES.includes("offer-post.json"));
+test("offer-post.json stays in ALLOWED_BACKUP_PATHS for backward compatibility with existing Bob backups", () => {
   assert.ok(bf.ALLOWED_BACKUP_PATHS.includes("offer-post.json"));
 });

@@ -544,3 +544,30 @@ test("LOW 12: when the system reports an error but the old passphrase.txt is alr
   assert.match(res.warnings.join(" "), /only one/);
   assert.equal(r.vault.passphraseFor(path.join(r.runs, res.swapId), res.swapId), OLD_PASS);
 });
+
+test("F-28: migrate.js creates and cleans only its own migrate-* staging directory, leaving sibling restore-* directories untouched", async () => {
+  // 1. Successful import leaves concurrent restore-* staging directory intact
+  const src1 = legacyRun();
+  const r1 = await rig({ uiAnswers: ask(src1) });
+  const restoreStage1 = path.join(r1.runs, ".importing", "restore-abcdef0123456789");
+  fs.mkdirSync(restoreStage1, { recursive: true });
+  fs.writeFileSync(path.join(restoreStage1, "alice.swap.json"), '{"keep":true}\n');
+  const res1 = await r1.migrator.importRun();
+  assert.equal(res1.ok, true, res1.why);
+  assert.equal(fs.readFileSync(path.join(restoreStage1, "alice.swap.json"), "utf8"), '{"keep":true}\n');
+  assert.deepEqual(fs.readdirSync(path.join(r1.runs, ".importing")), ["restore-abcdef0123456789"]);
+
+  // 2. Failed import cleans only its own migrate-* directory and leaves restore-* intact
+  const src2 = legacyRun();
+  const made = makeVault();
+  await made.vault.open();
+  const failingVault = { ...made.vault, writeMigratedPassphrase: () => { throw new Error("seal failed"); } };
+  const r2 = await rig({ vault: failingVault, uiAnswers: ask(src2) });
+  const restoreStage2 = path.join(r2.runs, ".importing", "restore-1122334455667788");
+  fs.mkdirSync(restoreStage2, { recursive: true });
+  fs.writeFileSync(path.join(restoreStage2, "bob.swap.json"), '{"keep":2}\n');
+  const res2 = await r2.migrator.importRun();
+  assert.equal(res2.ok, false);
+  assert.equal(fs.readFileSync(path.join(restoreStage2, "bob.swap.json"), "utf8"), '{"keep":2}\n');
+  assert.deepEqual(fs.readdirSync(path.join(r2.runs, ".importing")), ["restore-1122334455667788"]);
+});

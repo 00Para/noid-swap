@@ -194,17 +194,49 @@ function createProgram(o) {
     try {
       const resolved = P.resolve(chosen);
       const parent = realPath(P.dirname(resolved));
-      let target = P.join(parent, P.basename(resolved));
-      // a destination that already exists is judged by where it really is (a link to a file of the data folder is refused)
+      if (insideDataDir(parent)) return "refused";
+      const target = P.join(parent, P.basename(resolved));
+      if (insideDataDir(target)) return "refused";
+      // a destination that already exists must be a plain unlinked regular file outside the data folder
+      let st = null;
       try {
-        const st = fs.lstatSync(target);
-        if (st.nlink > 1) return "refused"; // a second name of a file somewhere else (the data folder's own files included)
-        target = realPath(target);
+        st = fs.lstatSync(target);
       } catch (e) {
         if (!e || e.code !== "ENOENT") return "refused";
       }
-      if (insideDataDir(parent) || insideDataDir(target)) return "refused";
-      fs.writeFileSync(target, bytes);
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) return "refused";
+        const realTarget = realPath(target);
+        if (insideDataDir(realTarget)) return "refused";
+      }
+      // Atomic write via temp file (wx) + renameSync so symlinks/hardlinks can never be overwritten in place
+      const tmp = P.join(parent, `.${P.basename(target)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+      let fd = null;
+      try {
+        fd = fs.openSync(tmp, "wx", 0o600);
+        let off = 0;
+        while (off < bytes.length) {
+          off += fs.writeSync(fd, bytes, off, bytes.length - off);
+        }
+        if (typeof fs.fsyncSync === "function") fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = null;
+        fs.renameSync(tmp, target);
+      } catch (e) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+        }
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          /* ignore */
+        }
+        throw e;
+      }
     } catch {
       return "refused";
     }
@@ -226,11 +258,19 @@ function createProgram(o) {
   }
 
   // ---- swap backup sealing and atomic file writes
-  // Track unsettled backup writes (including timed-out ones still blocked in the OS) so a hung
-  // network drive cannot freeze the main thread or pile up libuv worker threads and stall other I/O.
-  const MAX_HUNG_BACKUP_WRITES = 1;
+  // Track unsettled backup writes (including timed-out ones still blocked in the OS) per parent directory
+  // with separate bounded slots for background auto-refreshes and manual Save Backup, so a dead NAS/USB mount
+  // stops retrying that mount and cannot pile up worker threads, yet NEVER blocks manual saveBackup to a healthy folder.
+  const MAX_HUNG_AUTO_WRITES = 1;
+  const MAX_HUNG_MANUAL_WRITES = 1;
   const activeBackupTargets = new Set();
-  let hungBackupWrites = 0;
+  const hungBackupDirs = new Map();
+  let hungAutoBackupWrites = 0;
+  let hungManualBackupWrites = 0;
+  const backupDirKey = (p) => {
+    const d = P.dirname(P.resolve(p));
+    return win || o.platform === "darwin" ? d.toLowerCase() : d;
+  };
 
   async function validateBackupTargetAsync(chosen, fsp) {
     if (typeof chosen !== "string" || !chosen || !P.isAbsolute(chosen)) return { ok: false, status: "refused" };
@@ -243,16 +283,20 @@ function createProgram(o) {
       } catch (e) {
         return { ok: false, status: e && e.code === "ENOENT" ? "cannot_write" : "refused" };
       }
-      let target = P.join(parent, P.basename(resolved));
+      if (insideDataDir(parent)) return { ok: false, status: "refused" };
+      const target = P.join(parent, P.basename(resolved));
+      if (insideDataDir(target)) return { ok: false, status: "refused" };
+      let st = null;
       try {
-        const st = typeof fsp.lstat === "function" ? await fsp.lstat(target) : fs.lstatSync(target);
-        if (st.isDirectory()) return { ok: false, status: "refused" };
-        if (st.nlink > 1) return { ok: false, status: "refused" };
-        target = typeof fsp.realpath === "function" ? await fsp.realpath(target) : realPath(target);
+        st = typeof fsp.lstat === "function" ? await fsp.lstat(target) : fs.lstatSync(target);
       } catch (e) {
         if (!e || e.code !== "ENOENT") return { ok: false, status: "refused" };
       }
-      if (insideDataDir(parent) || insideDataDir(target)) return { ok: false, status: "refused" };
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) return { ok: false, status: "refused" };
+        const realTarget = typeof fsp.realpath === "function" ? await fsp.realpath(target) : realPath(target);
+        if (insideDataDir(realTarget)) return { ok: false, status: "refused" };
+      }
       return { ok: true, target };
     } catch {
       return { ok: false, status: "refused" };
@@ -262,13 +306,15 @@ function createProgram(o) {
   /**
    * Async target check + atomic temp + rename write with timeout and concurrency/hung-write cap.
    * Never performs synchronous I/O on the target folder (so an unresponsive network drive cannot
-   * freeze the 3 s timer) and refuses new writes while an earlier write to the same target
-   * or any timed-out OS write is still unsettled (so hung writes cannot exhaust the thread pool).
+   * freeze the 3 s timer) and refuses new writes to a currently-hung parent directory or when the
+   * caller's bounded hung-write slot (background vs manual) is already occupied.
    */
-  function validateAndWriteBackupAsync(chosen, bytes, timeoutMs = 10000) {
+  function validateAndWriteBackupAsync(chosen, bytes, timeoutMs = 10000, { manual = false } = {}) {
     if (typeof chosen !== "string" || !chosen || !P.isAbsolute(chosen)) return Promise.resolve({ status: "refused", target: null });
     const normTarget = P.resolve(chosen);
-    if (activeBackupTargets.has(normTarget) || hungBackupWrites >= MAX_HUNG_BACKUP_WRITES) {
+    const parentKey = backupDirKey(normTarget);
+    const hungAtCap = manual ? hungManualBackupWrites >= MAX_HUNG_MANUAL_WRITES : hungAutoBackupWrites >= MAX_HUNG_AUTO_WRITES;
+    if (activeBackupTargets.has(normTarget) || hungBackupDirs.has(parentKey) || hungAtCap) {
       return Promise.resolve({ status: "cannot_write", target: null });
     }
     const fsp = fs.promises || nodefs.promises;
@@ -327,7 +373,16 @@ function createProgram(o) {
         return { status: "cannot_write", target: null };
       } finally {
         activeBackupTargets.delete(normTarget);
-        if (timedOut && hungBackupWrites > 0) hungBackupWrites -= 1;
+        if (timedOut) {
+          const n = (hungBackupDirs.get(parentKey) || 0) - 1;
+          if (n <= 0) hungBackupDirs.delete(parentKey);
+          else hungBackupDirs.set(parentKey, n);
+          if (manual) {
+            if (hungManualBackupWrites > 0) hungManualBackupWrites -= 1;
+          } else if (hungAutoBackupWrites > 0) {
+            hungAutoBackupWrites -= 1;
+          }
+        }
       }
     })();
 
@@ -338,7 +393,9 @@ function createProgram(o) {
         if (!settled) {
           settled = true;
           timedOut = true;
-          hungBackupWrites += 1;
+          hungBackupDirs.set(parentKey, (hungBackupDirs.get(parentKey) || 0) + 1);
+          if (manual) hungManualBackupWrites += 1;
+          else hungAutoBackupWrites += 1;
           resolve({ status: "cannot_write", target: null });
         }
       }, timeoutMs);
@@ -392,12 +449,12 @@ function createProgram(o) {
       dialogOpen = false;
     }
     if (typeof chosen !== "string" || chosen === "") return { status: "cancelled", target: null };
-    return validateAndWriteBackupAsync(chosen, bytes);
+    return validateAndWriteBackupAsync(chosen, bytes, 10000, { manual: true });
   }
 
   async function writeBackupTarget(targetPath, bytes, { timeoutMs = 10000 } = {}) {
     if (!Buffer.isBuffer(bytes) || bytes.length < 1 || bytes.length > backupfile.MAX_OUTER_BYTES) return "refused";
-    const res = await validateAndWriteBackupAsync(targetPath, bytes, timeoutMs);
+    const res = await validateAndWriteBackupAsync(targetPath, bytes, timeoutMs, { manual: false });
     return res.status;
   }
 
@@ -433,17 +490,34 @@ function createProgram(o) {
     return backupfile.parseOuter(raw);
   }
 
-  async function openBackupFile(filePath, { validateParsed } = {}) {
+  async function openBackupFile(filePath, opts = {}) {
+    const { validateParsed } = opts || {};
+    const deferAdopt = !!(opts && opts.deferAdopt === true);
     const outer = inspectBackupFile(filePath);
     if (!o.vault || typeof o.vault.openBackup !== "function") throw new ProgramError("the vault is not available");
     let parsed = null;
     const res = await o.vault.openBackup(outer.sealedText, outer.runId, {
+      deferAdopt,
       validatePlain: async (plainBuf) => {
         parsed = backupfile.parsePlain(plainBuf, { expectedRunId: outer.runId, currentVersion: o.version });
         if (typeof validateParsed === "function") await validateParsed(parsed);
       },
     });
-    return { runId: outer.runId, parsed, adopted: res.adopted };
+    try {
+      if (deferAdopt) {
+        return {
+          ok: true,
+          runId: outer.runId,
+          parsed,
+          payload: parsed,
+          adopted: res.adopted,
+          pendingAdopt: res.pendingAdopt || null,
+        };
+      }
+      return { runId: outer.runId, parsed, adopted: res.adopted };
+    } finally {
+      if (res && Buffer.isBuffer(res.plain)) res.plain.fill(0);
+    }
   }
 
   // ---- the history of payout addresses (launch spec 4.2). Sealed file <dataDir>/payout-history.sealed, AES-256-GCM under the key K(S, "payout-history", "install").
