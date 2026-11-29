@@ -26,7 +26,7 @@ describe("two copies running real live.lock on Hardhat (fresh swap key nonce che
   this.timeout(120000);
 
   let provider, funder, htlcAddr, codeHash, tmpRoot;
-  const amount = ethers.parseEther("0.2");
+  const amount = ethers.parseEther("0.01");
 
   before(async function () {
     provider = hre.ethers.provider;

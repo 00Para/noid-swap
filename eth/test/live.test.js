@@ -2424,13 +2424,14 @@ describe("live.js --swap FILE (REVIEW-3 F3)", function () {
       });
 
       it("(d) under sepolia and rehearsal the same evidence only warns on stderr, and the lock goes through", async () => {
+        const testCap = ethers.parseEther("0.01");
         for (const profile of ["sepolia", "rehearsal"]) {
           const tReveal = (await latestTs()) + 2 * HOUR;
-          const swap = swapFile({ intent: lockIntent(tReveal), profile, history: SEEN });
+          const swap = swapFile({ intent: lockIntent(tReveal, { amount_wei: testCap.toString() }), eth: { amount_wei: testCap.toString() }, profile, history: SEEN });
           fs.writeFileSync(swap + MARKER, "{}");
           const n = await nonce(bobAddr);
           const { result, written } = await stderrOf(() => lockApproved(provider, bob, { swap }));
-          expect(result.lockId).to.equal(live.computeLockIdLocal(bobAddr, aliceAddr, amount, hashlock, BigInt(tReveal)));
+          expect(result.lockId).to.equal(live.computeLockIdLocal(bobAddr, aliceAddr, testCap, hashlock, BigInt(tReveal)));
           expect(await nonce(bobAddr)).to.equal(n + 1);
           expect(written).to.match(new RegExp(`^WARNING: the producer screen of swap-cli remembers .*under the ${profile} profile this only warns\\. A screen, not a defence\\.\\n`, "m"));
           expect(written).to.include("the marker file").and.to.include("producer_differs_seen");
@@ -2618,10 +2619,11 @@ describe("live.js --swap FILE (REVIEW-3 F3)", function () {
       });
 
       it("(i5) under sepolia and rehearsal the latch only warns, and the lock goes through", async () => {
+        const testCap = ethers.parseEther("0.01");
         for (const profile of ["sepolia", "rehearsal"]) {
           hashlock = sha256Raw(rand32());
           const tReveal = (await latestTs()) + 2 * HOUR;
-          const swap = swapFile({ intent: lockIntent(tReveal), profile, history: LATCH("1:concentration") });
+          const swap = swapFile({ intent: lockIntent(tReveal, { amount_wei: testCap.toString() }), eth: { amount_wei: testCap.toString() }, profile, history: LATCH("1:concentration") });
           const n = await nonce(bobAddr);
           const { result, written } = await stderrOf(() => lockApproved(provider, bob, { swap }));
           expect(result.lockId).to.be.a("string");
@@ -2869,9 +2871,64 @@ describe("live.js --swap FILE (REVIEW-3 F3)", function () {
         await expect(live.lock(node, bob, { swap: file })).to.be.rejectedWith(/Ethereum mainnet \(chainId 1\) without --mainnet/);
       }
       expect(await nonce(bobAddr)).to.equal(n);
-      // a file of another profile on a test chain runs as before (profile is only a mainnet check)
-      const ok = await live.lock(provider, bob, { swap: lockSwap(tReveal, { profile: "sepolia" }), dryRun: true });
+      // a file of another profile on a test chain runs as before (within its profile ETH cap)
+      const sepAmt = ethers.parseEther("0.01").toString();
+      const ok = await live.lock(provider, bob, {
+        swap: swapFile({ intent: lockIntent(tReveal, { amount_wei: sepAmt }), eth: { amount_wei: sepAmt }, profile: "sepolia" }),
+        dryRun: true,
+      });
       expect(ok.chainId).to.equal("31337");
+    });
+
+    it("L-LOW-4: enforces PROFILE_MAX_ETH_WEI caps in bindSwap / lockChecked and stays in parity with swap-cli/src/params.rs", async () => {
+      // 1. Parity check against swap-cli/src/params.rs (PRODUCTION, SEPOLIA, REHEARSAL).
+      expect(live.PROFILE_MAX_ETH_WEI).to.deep.equal({
+        production: 1_000_000_000_000_000_000n,
+        sepolia: 10_000_000_000_000_000n,
+        rehearsal: 10_000_000_000_000_000n,
+      });
+      const paramsPath = path.join(__dirname, "..", "..", "swap-cli", "src", "params.rs");
+      expect(fs.existsSync(paramsPath), "swap-cli/src/params.rs must exist").to.equal(true);
+      const rs = fs.readFileSync(paramsPath, "utf8");
+      const readRustCap = (constName) => {
+        const blockRe = new RegExp(`pub const ${constName}: Gates = Gates \\{[\\s\\S]*?max_eth_wei:\\s*Some\\(([0-9_]+)\\)`);
+        const m = blockRe.exec(rs);
+        expect(m, `${constName}.max_eth_wei in params.rs`).to.not.equal(null);
+        return BigInt(m[1].replace(/_/g, ""));
+      };
+      expect(live.PROFILE_MAX_ETH_WEI.production).to.equal(readRustCap("PRODUCTION"));
+      expect(live.PROFILE_MAX_ETH_WEI.sepolia).to.equal(readRustCap("SEPOLIA"));
+      expect(live.PROFILE_MAX_ETH_WEI.rehearsal).to.equal(readRustCap("REHEARSAL"));
+
+      // 2. Enforcement in bindSwap across all profiles (cap + 1 wei refused; exact cap accepted) for lock, claim, refund.
+      const net = asMainnet();
+      const tReveal = (await latestTs()) + 2 * HOUR;
+      const n = await nonce(bobAddr);
+      for (const [profile, cap, chainId, useMainnet] of [
+        ["production", live.PROFILE_MAX_ETH_WEI.production, 1, true],
+        ["sepolia", live.PROFILE_MAX_ETH_WEI.sepolia, 31337, false],
+        ["rehearsal", live.PROFILE_MAX_ETH_WEI.rehearsal, 31337, false],
+      ]) {
+        const over = (cap + 1n).toString();
+        const atCap = cap.toString();
+        const node = useMainnet ? net : provider;
+        const extra = useMainnet ? FEE : {};
+        const overRe = new RegExp(`amount_wei ${over} .* exceeds the ${profile} profile cap of ${cap} wei`);
+        const overLock = swapFile({ intent: lockIntent(tReveal, { amount_wei: over }), eth: { chain_id: chainId, amount_wei: over }, profile });
+        const overClaim = swapFile({ intent: revealIntent(rand32(), tReveal, tReveal - 1800), eth: { chain_id: chainId, amount_wei: over }, profile });
+        const overRefund = swapFile({ intent: refundIntent(rand32()), eth: { chain_id: chainId, amount_wei: over }, profile });
+        for (const dryRun of [true, false]) {
+          await expect(live.lock(node, bob, { swap: overLock, dryRun, ...extra }), `lock ${profile} dry=${dryRun}`).to.be.rejectedWith(overRe);
+          await expect(live.claim(node, alice, { swap: overClaim, secret: preimage, dryRun, ...extra }), `claim ${profile} dry=${dryRun}`).to.be.rejectedWith(overRe);
+          await expect(live.refund(node, bob, { swap: overRefund, dryRun, ...extra }), `refund ${profile} dry=${dryRun}`).to.be.rejectedWith(overRe);
+        }
+        // Exact cap passes bindSwap and lockChecked dry-run.
+        const atCapLock = swapFile({ intent: lockIntent(tReveal, { amount_wei: atCap }), eth: { chain_id: chainId, amount_wei: atCap }, profile });
+        const ok = await live.lock(node, bob, { swap: atCapLock, dryRun: true, ...extra });
+        expect(ok.dryRun).to.equal(true);
+        expect(ok.valueWei).to.equal(atCap);
+      }
+      expect(await nonce(bobAddr)).to.equal(n);
     });
   });
 

@@ -32,7 +32,7 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
   this.timeout(120000);
 
   let provider, funder, htlcAddr, codeHash, tmpRoot, nFile = 0;
-  const amount = ethers.parseEther("0.15");
+  const amount = ethers.parseEther("0.01");
 
   before(async function () {
     provider = hre.ethers.provider;
@@ -97,6 +97,7 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
     pendingAction = null,
     history = [],
     profile = "rehearsal",
+    chainId = 31337,
   }) {
     const file = path.join(tmpRoot, `alice-${nFile++}.swap.json`);
     const j = {
@@ -112,7 +113,7 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
         params: {
           profile,
           eth: {
-            chain_id: 31337,
+            chain_id: chainId,
             contract: htlcAddr.toLowerCase(),
             code_hash: codeHash,
             lock_kind: "sha256",
@@ -143,9 +144,12 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
    * (returns empty pending block and rejects txpool_content), while allowing controlled
    * (latest, pending) nonces for `aliceAddr` when specified.
    */
-  function makeHiddenPendingProvider(aliceAddr, { latestNonce, pendingNonce, overrideSend } = {}) {
+  function makeHiddenPendingProvider(aliceAddr, { latestNonce, pendingNonce, overrideSend, chainIdOverride, baseFeeWei } = {}) {
     return new Proxy(provider, {
       get(target, prop) {
+        if (prop === "getNetwork" && chainIdOverride !== undefined) {
+          return async () => ({ chainId: BigInt(chainIdOverride) });
+        }
         if (prop === "getTransactionCount") {
           return async (addr, tag) => {
             if (addr.toLowerCase() === aliceAddr.toLowerCase()) {
@@ -158,11 +162,18 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
         if (prop === "getBlock") {
           return async (tag, prefetch) => {
             if (tag === "pending") return { number: 0, transactions: [], prefetchedTransactions: [] };
-            return target.getBlock(tag, prefetch);
+            const blk = await target.getBlock(tag, prefetch);
+            if (blk && tag === "latest" && baseFeeWei !== undefined) {
+              return Object.assign(Object.create(Object.getPrototypeOf(blk)), blk, { baseFeePerGas: BigInt(baseFeeWei) });
+            }
+            return blk;
           };
         }
         if (prop === "send") {
           return async (method, params) => {
+            if (method === "eth_chainId" && chainIdOverride !== undefined) {
+              return "0x" + BigInt(chainIdOverride).toString(16);
+            }
             if (method === "txpool_content" || method === "txpool_contentFrom") {
               throw new Error("txpool_content unsupported");
             }
@@ -244,24 +255,115 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
     expect(await provider.getTransactionCount(s.alice.address, "latest")).to.equal(1);
   });
 
-  it("applies the late cutoff T_reveal - DE past the M_A cutoff", async function () {
+  it("M-09: bare RPC pendingN = 1 without local/corroborated reveal evidence does NOT waive M_A, whereas history/sidecar/fee-record evidence applies T_reveal - DE", async function () {
     const s = await setupLock({ ttl: 7200 });
-    const swap = writeAliceSwapFile(s);
     // Advance past M_A (default 1800 s before timelock) to 600 s before timelock (still well before T_reveal - 60 s).
     await provider.send("evm_setNextBlockTimestamp", [s.tReveal - 600]);
     await provider.send("evm_mine", []);
 
     const hidden = makeHiddenPendingProvider(s.alice.address, { latestNonce: 0, pendingNonce: 1 });
     const signer = new ethers.Wallet(s.aliceKey, hidden);
-    const dry = await live.claim(hidden, signer, {
-      swap,
-      keyStdin: true,
-      replace: true,
-      gasPriceGwei: "25",
-      dryRun: true,
+
+    // 1. Bare uncorroborated RPC pendingN = 1 (no history, no .reveal-sent, no .reveal-fees): must refuse past M_A.
+    const bareSwap = writeAliceSwapFile(s);
+    let err = null;
+    try {
+      await live.claim(hidden, signer, { swap: bareSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    } catch (e) {
+      err = e;
+    }
+    expect(err, "uncorroborated pendingN=1 must not waive M_A").to.be.an("error");
+    expect(err.message).to.match(/past the reveal cutoff/i);
+
+    // Also refuses past M_A when a reveal_eth intent is present without corroborating reveal evidence.
+    const bareWithIntent = writeAliceSwapFile({
+      ...s,
+      intent: {
+        action: "reveal_eth",
+        decided_at: 1,
+        params: { lock_id: s.lockId, t_reveal: s.tReveal, cutoff: s.tReveal - 1800, late_cutoff: s.tReveal - 60 },
+      },
     });
-    expect(dry.dryRun).to.equal(true);
-    expect(BigInt(dry.revealCutoff)).to.equal(BigInt(s.tReveal) - 60n);
+    let errIntent = null;
+    try {
+      await live.claim(hidden, signer, { swap: bareWithIntent, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    } catch (e) {
+      errIntent = e;
+    }
+    expect(errIntent, "uncorroborated pendingN=1 with intent must not waive M_A").to.be.an("error");
+    expect(errIntent.message).to.match(/past the reveal cutoff/i);
+
+    // Foreign sidecar / foreign fee record (for another lockId) must NOT corroborate.
+    const foreignSwap = writeAliceSwapFile(s);
+    live.writeRevealSidecar(foreignSwap, rand32(), rand32());
+    live.appendRevealFee(foreignSwap, rand32(), rand32(), { maxFeePerGas: 10n * GWEI, maxPriorityFeePerGas: GWEI });
+    let errForeign = null;
+    try {
+      await live.claim(hidden, signer, { swap: foreignSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    } catch (e) {
+      errForeign = e;
+    }
+    expect(errForeign, "foreign sidecar/fee-record must not waive M_A").to.be.an("error");
+    expect(errForeign.message).to.match(/past the reveal cutoff/i);
+
+    // 2. With reveal_maybe_pending in swap history: late cutoff T_reveal - DE applies cleanly.
+    const historySwap = writeAliceSwapFile({ ...s, history: ["reveal_maybe_pending"] });
+    const dryHistory = await live.claim(hidden, signer, { swap: historySwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    expect(dryHistory.dryRun).to.equal(true);
+    expect(BigInt(dryHistory.revealCutoff)).to.equal(BigInt(s.tReveal) - 60n);
+
+    // 3. With matching .reveal-sent sidecar: late cutoff T_reveal - DE applies cleanly.
+    const sidecarSwap = writeAliceSwapFile(s);
+    live.writeRevealSidecar(sidecarSwap, s.lockId, rand32());
+    const drySidecar = await live.claim(hidden, signer, { swap: sidecarSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    expect(drySidecar.dryRun).to.equal(true);
+    expect(BigInt(drySidecar.revealCutoff)).to.equal(BigInt(s.tReveal) - 60n);
+
+    // 4. With matching .reveal-fees entry (count > 0): late cutoff T_reveal - DE applies cleanly.
+    const feesSwap = writeAliceSwapFile(s);
+    live.appendRevealFee(feesSwap, s.lockId, rand32(), { maxFeePerGas: 10n * GWEI, maxPriorityFeePerGas: GWEI });
+    const dryFees = await live.claim(hidden, signer, { swap: feesSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    expect(dryFees.dryRun).to.equal(true);
+    expect(BigInt(dryFees.revealCutoff)).to.equal(BigInt(s.tReveal) - 60n);
+  });
+
+  it("M-09: bare RPC pendingN = 1 without local/corroborated reveal evidence does NOT waive receiver-code refusal, whereas history/sidecar/fee-record evidence downgrades to a warning", async function () {
+    const s = await setupLock({ ttl: 7200 });
+    // Put an EIP-7702 delegation designator on Alice's receiver address.
+    await provider.send("hardhat_setCode", [s.alice.address, "0xef0100" + "ab".repeat(20)]);
+    const hidden = makeHiddenPendingProvider(s.alice.address, { latestNonce: 0, pendingNonce: 1 });
+    const signer = new ethers.Wallet(s.aliceKey, hidden);
+
+    // 1. Bare uncorroborated pendingN = 1: must REFUSE receiver with code (not downgrade to warning).
+    const bareSwap = writeAliceSwapFile(s);
+    let err = null;
+    try {
+      await live.claim(hidden, signer, { swap: bareSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    } catch (e) {
+      err = e;
+    }
+    expect(err, "uncorroborated pendingN=1 must not waive receiver-code refusal").to.be.an("error");
+    expect(err.message).to.match(/has code on chain.*could revert with the secret public/i);
+
+    // 2. With reveal_maybe_pending in history: downgrades to receiverCodeWarning.
+    const historySwap = writeAliceSwapFile({ ...s, history: ["reveal_maybe_pending"] });
+    const dryHistory = await live.claim(hidden, signer, { swap: historySwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    expect(dryHistory.dryRun).to.equal(true);
+    expect(dryHistory.receiverCodeWarning).to.match(/has code on chain/i);
+
+    // 3. With matching .reveal-sent sidecar: downgrades to receiverCodeWarning.
+    const sidecarSwap = writeAliceSwapFile(s);
+    live.writeRevealSidecar(sidecarSwap, s.lockId, rand32());
+    const drySidecar = await live.claim(hidden, signer, { swap: sidecarSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    expect(drySidecar.dryRun).to.equal(true);
+    expect(drySidecar.receiverCodeWarning).to.match(/has code on chain/i);
+
+    // 4. With matching .reveal-fees entry: downgrades to receiverCodeWarning.
+    const feesSwap = writeAliceSwapFile(s);
+    live.appendRevealFee(feesSwap, s.lockId, rand32(), { maxFeePerGas: 10n * GWEI, maxPriorityFeePerGas: GWEI });
+    const dryFees = await live.claim(hidden, signer, { swap: feesSwap, keyStdin: true, replace: true, gasPriceGwei: "25", dryRun: true });
+    expect(dryFees.dryRun).to.equal(true);
+    expect(dryFees.receiverCodeWarning).to.match(/has code on chain/i);
   });
 
   it("reports under-priced with the tip words when the node refuses the replacement as under-priced", async function () {
@@ -578,7 +680,8 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
     }
     expect(err).to.be.an("error");
     expect(err.message).to.match(/at least 33.75 gwei/);
-    expect(err.message).to.match(/--max-fee-gwei/);
+    expect(err.message).to.match(/--gas-price-gwei/);
+    expect(err.message).to.not.match(/--max-fee-gwei/);
     expect((await dryAt(s, swap, "34")).replace.newTipGwei).to.equal("1.423828125");
     // without a cap on a test network, with a record, the command asks for one instead of letting the node price a send it would refuse
     const hidden = makeHiddenPendingProvider(s.alice.address, { latestNonce: 0, pendingNonce: 1 });
@@ -588,7 +691,159 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
     } catch (e) {
       err2 = e;
     }
-    expect(err2 && err2.message).to.match(/give --max-fee-gwei of at least 33.75/);
+    expect(err2 && err2.message).to.match(/give --gas-price-gwei of at least 33.75/);
+    expect(err2 && err2.message).to.not.match(/--max-fee-gwei/);
+  });
+
+  it("L-03: sub-1-gwei, 1.0-1.124 gwei, and cap==priority-fee mainnet nonce-0 replacements succeed after .reveal-fees exists, and refusal flags match mainnet vs non-mainnet", async function () {
+    const s = await setupLock();
+    const mainnetSwap = writeAliceSwapFile({ ...s, profile: "production", chainId: 1 });
+    const milliGwei = 1_000_000n; // 0.001 gwei
+
+    // (a) Sub-1-gwei mainnet replacement: initial 0.2 gwei cap / 0.01 gwei tip -> replace at 0.5 gwei succeeds without moving-goalpost refusal.
+    live.appendRevealFee(mainnetSwap, s.lockId, rand32(), { maxFeePerGas: 200n * milliGwei, maxPriorityFeePerGas: 10n * milliGwei });
+    const hiddenSub1 = makeHiddenPendingProvider(s.alice.address, {
+      latestNonce: 0,
+      pendingNonce: 1,
+      chainIdOverride: 1,
+      baseFeeWei: 210n * milliGwei, // 0.21 gwei -> 2x base = 0.42 <= 0.5
+    });
+    const signerSub1 = new ethers.Wallet(s.aliceKey, hiddenSub1);
+    const drySub1 = await live.claim(hiddenSub1, signerSub1, {
+      swap: mainnetSwap,
+      keyStdin: true,
+      replace: true,
+      mainnet: true,
+      maxFeeGwei: "0.5",
+      dryRun: true,
+    });
+    expect(drySub1.dryRun).to.equal(true);
+    expect(drySub1.replace.nonceZeroFreshKey).to.equal(true);
+    expect(drySub1.replace.newMaxFeeGwei).to.equal("0.5");
+    expect(drySub1.replace.newTipGwei).to.equal("0.5");
+
+    // Also when initial tip equaled the sub-1-gwei cap (0.2 gwei cap / 0.2 gwei tip): floorTip = 0.225 <= 0.5, succeeds!
+    const mainnetSwapSub1Eq = writeAliceSwapFile({ ...s, profile: "production", chainId: 1 });
+    live.appendRevealFee(mainnetSwapSub1Eq, s.lockId, rand32(), { maxFeePerGas: 200n * milliGwei, maxPriorityFeePerGas: 200n * milliGwei });
+    const drySub1Eq = await live.claim(hiddenSub1, signerSub1, {
+      swap: mainnetSwapSub1Eq,
+      keyStdin: true,
+      replace: true,
+      mainnet: true,
+      maxFeeGwei: "0.5",
+      dryRun: true,
+    });
+    expect(drySub1Eq.replace.newMaxFeeGwei).to.equal("0.5");
+    expect(drySub1Eq.replace.newTipGwei).to.equal("0.5");
+
+    // Mainnet refusal when cap is genuinely below floorCap (0.225 gwei) names --max-fee-gwei.
+    let errMain = null;
+    try {
+      await live.claim(hiddenSub1, signerSub1, {
+        swap: mainnetSwapSub1Eq,
+        keyStdin: true,
+        replace: true,
+        mainnet: true,
+        maxFeeGwei: "0.22",
+        dryRun: true,
+      });
+    } catch (e) {
+      errMain = e;
+    }
+    expect(errMain).to.be.an("error");
+    expect(errMain.message).to.match(/Give --max-fee-gwei of at least 0\.225/);
+
+    // (b) 1.0-1.124 gwei cap replacement after .reveal-fees exists (e.g., initial 0.5 gwei -> replace at 1.05 gwei).
+    const mainnetSwapMid = writeAliceSwapFile({ ...s, profile: "production", chainId: 1 });
+    live.appendRevealFee(mainnetSwapMid, s.lockId, rand32(), { maxFeePerGas: 500n * milliGwei, maxPriorityFeePerGas: 500n * milliGwei });
+    const hiddenMid = makeHiddenPendingProvider(s.alice.address, {
+      latestNonce: 0,
+      pendingNonce: 1,
+      chainIdOverride: 1,
+      baseFeeWei: 500n * milliGwei, // 0.5 gwei -> 2x base = 1.0 <= 1.05
+    });
+    const dryMid = await live.claim(hiddenMid, new ethers.Wallet(s.aliceKey, hiddenMid), {
+      swap: mainnetSwapMid,
+      keyStdin: true,
+      replace: true,
+      mainnet: true,
+      maxFeeGwei: "1.05",
+      dryRun: true,
+    });
+    expect(dryMid.dryRun).to.equal(true);
+    expect(dryMid.replace.newMaxFeeGwei).to.equal("1.05");
+    expect(dryMid.replace.newTipGwei).to.equal("1.0");
+
+    // (c) --max-fee-gwei 5 --priority-fee-gwei 5 replacement after .reveal-fees exists (initial 2 gwei cap / 1 gwei tip).
+    const mainnetSwapEqTip = writeAliceSwapFile({ ...s, profile: "production", chainId: 1 });
+    live.appendRevealFee(mainnetSwapEqTip, s.lockId, rand32(), { maxFeePerGas: 2n * GWEI, maxPriorityFeePerGas: GWEI });
+    const hiddenEqTip = makeHiddenPendingProvider(s.alice.address, {
+      latestNonce: 0,
+      pendingNonce: 1,
+      chainIdOverride: 1,
+      baseFeeWei: 2n * GWEI, // 2 gwei -> 2x base = 4 <= 5
+    });
+    const dryEqTip = await live.claim(hiddenEqTip, new ethers.Wallet(s.aliceKey, hiddenEqTip), {
+      swap: mainnetSwapEqTip,
+      keyStdin: true,
+      replace: true,
+      mainnet: true,
+      maxFeeGwei: "5",
+      priorityFeeGwei: "5",
+      dryRun: true,
+    });
+    expect(dryEqTip.dryRun).to.equal(true);
+    expect(dryEqTip.replace.newMaxFeeGwei).to.equal("5.0");
+    expect(dryEqTip.replace.newTipGwei).to.equal("5.0");
+
+    // (d) Non-mainnet refusal message names --gas-price-gwei in both nonceZeroFreshKey and old !== null (tip > cap) paths.
+    const testSwap = writeAliceSwapFile(s);
+    live.appendRevealFee(testSwap, s.lockId, rand32(), { maxFeePerGas: 20n * GWEI, maxPriorityFeePerGas: 20n * GWEI });
+    const hiddenTest = makeHiddenPendingProvider(s.alice.address, { latestNonce: 0, pendingNonce: 1 });
+    let errTestCap = null;
+    try {
+      await live.claim(hiddenTest, new ethers.Wallet(s.aliceKey, hiddenTest), {
+        swap: testSwap,
+        keyStdin: true,
+        replace: true,
+        gasPriceGwei: "22",
+        dryRun: true,
+      });
+    } catch (e) {
+      errTestCap = e;
+    }
+    expect(errTestCap).to.be.an("error");
+    expect(errTestCap.message).to.match(/Give --gas-price-gwei of at least 22\.5/);
+    expect(errTestCap.message).to.not.match(/--max-fee-gwei/);
+
+    // old !== null safeguard (tip > cap) on non-mainnet also names --gas-price-gwei.
+    const sOld = await setupLock();
+    const testSwapOld = writeAliceSwapFile(sOld);
+    try {
+      const first = await firstResend(sOld, { capGwei: 25n, tipWei: GWEI });
+      // Record with maxFee null and a high recorded tip (26 gwei -> floorTip = 29.25 gwei > cap 28.5 gwei >= minCap 28.125 gwei).
+      live.appendRevealFee(testSwapOld, sOld.lockId, first.hash, { maxFeePerGas: null, maxPriorityFeePerGas: 26n * GWEI });
+      const hiddenOld = makeHiddenPendingProvider(sOld.alice.address);
+      let errOldTip = null;
+      try {
+        await live.claim(hiddenOld, new ethers.Wallet(sOld.aliceKey, hiddenOld), {
+          swap: testSwapOld,
+          keyStdin: true,
+          replace: true,
+          replaceTx: first.hash,
+          gasPriceGwei: "28.5",
+          dryRun: true,
+        });
+      } catch (e) {
+        errOldTip = e;
+      }
+      expect(errOldTip).to.be.an("error");
+      expect(errOldTip.message).to.match(/give --gas-price-gwei of at least 29\.25/);
+      expect(errOldTip.message).to.not.match(/--max-fee-gwei/);
+    } finally {
+      await provider.send("evm_mine", []);
+      await provider.send("evm_setAutomine", [true]);
+    }
   });
 
   it("an unreadable fee record refuses the re-send, and an unknown hash plus the record still replaces at nonce 0 over the recorded fees", async function () {

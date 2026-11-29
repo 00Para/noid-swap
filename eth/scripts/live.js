@@ -261,7 +261,7 @@ const TRANSFER_GAS = 21_000n; // a plain ETH transfer to an address that already
 // The sweep asks the node what its transfer costs. Fixed 21,000 gas was wrong on Sepolia: a plain transfer to an address that had never held anything cost about
 // 207,391 gas there (eth_estimateGas; 21,000 to a funded address), so a sweep signed with 21,000 was mined out of gas, status 0, and only the fee was spent. No code runs for it
 // (read-only check of a mined sweep of run 24: type 2, empty input, no authorization list, the payout had no code before and after): the newer fork Sepolia runs charges the
-// creation of a new account inside a plain transfer. The cost depends on whether the recipient is empty, not on the amount, so the estimate is taken with the real (affordable) value. The signed limit is the estimate plus 20 %, but never more
+// creation of a new account inside a plain transfer. The cost depends on whether the recipient is empty and value > 0, not on the amount, so the estimate is taken with a 1-wei probe value (leaving full balance headroom for eth_estimateGas). The signed limit is the estimate plus 20 %, but never more
 // than SWEEP_GAS_CAP; an estimate above the cap is refused (a payout that needs that much is probably a contract, and the program pays plain addresses only).
 const SWEEP_GAS_CAP = 300_000n;
 const SWEEP_GAS_MARGIN_NUM = 120n; // +20 %, rounded up: (x * 120 + 99) / 100
@@ -292,6 +292,13 @@ const UNDERPRICED_REPLACE_RE = /replacement transaction underpriced|transaction 
 // REVIEW-5 R5-1: DE (Ethereum inclusion delay, seconds) per swap-cli profile (params.rs `de_s`): the late cutoff is T_reveal - DE. Only the
 // fallback for a --replace of a reveal_eth intent recorded before REVIEW-5, which carries no `late_cutoff` of its own.
 const PROFILE_DE_S = { production: 120n, sepolia: 120n, rehearsal: 60n };
+// L-LOW-4: defense-in-depth per-swap ETH caps matching swap-cli/src/params.rs (`max_eth_wei`):
+// 1 ETH on production, 0.01 ETH on sepolia and rehearsal.
+const PROFILE_MAX_ETH_WEI = {
+  production: 1_000_000_000_000_000_000n,
+  sepolia: 10_000_000_000_000_000n,
+  rehearsal: 10_000_000_000_000_000n,
+};
 // REVIEW-4 R4-1: a same-nonce replacement must raise both fee fields by at least 12.5 % (geth requires 10 %).
 const bumped = (v) => (v * 1125n + 999n) / 1000n;
 
@@ -617,7 +624,7 @@ async function resolveReplaced(provider, signer, args, { name, contractAddr, loc
   const recordFloor = record !== null && (record.maxFee !== null || record.maxTip !== null) ? { maxFee: record.maxFee, maxTip: record.maxTip, file: record.file } : null;
   if (!old) {
     if (name === "claim" && latestN === 0 && pendingN === 1 && isNonceZeroFreshKeyEligible(sw, args)) {
-      return { from, nonce: 0, old: null, nonceZeroFreshKey: true, recordFloor };
+      return { from, nonce: 0, old: null, nonceZeroFreshKey: true, recordFloor, recordCount: record !== null ? record.count : 0 };
     }
     throw new UserError(
       `--replace: the pending transaction of ${from} at nonce ${nonce} could not be shown by this node (one priced under the base fee is often missing from its pending block), ` +
@@ -645,6 +652,7 @@ async function resolveReplaced(provider, signer, args, { name, contractAddr, loc
  */
 async function replacePlan(provider, signer, args, ctx, resolved) {
   const { mainnet } = mainnetFlags(args);
+  const capFlag = mainnet ? "--max-fee-gwei" : "--gas-price-gwei";
   const res = resolved || (await resolveReplaced(provider, signer, args, ctx));
   const { nonce, old } = res;
   const blk = await latestBlock(provider);
@@ -662,7 +670,7 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
     if (given.maxFeePerGas === undefined && floor !== null) {
       const needTip = floorTip > bumped(GWEI) ? floorTip : bumped(GWEI);
       const needCap = floorCap > needTip ? floorCap : needTip;
-      throw new UserError(`--replace: ${floorWords()}; a replacement must raise both by 12.5 %: give --max-fee-gwei of at least ${g(needCap)} (the tip will be ${g(needTip)} gwei); refusing`);
+      throw new UserError(`--replace: ${floorWords()}; a replacement must raise both by 12.5 %: give ${capFlag} of at least ${g(needCap)} (the tip will be ${g(needTip)} gwei); refusing`);
     }
     if (given.maxFeePerGas === undefined) {
       // No cap given (never on mainnet: --mainnet always needs --max-fee-gwei): the same as a claim without a cap, the node prices it.
@@ -677,18 +685,18 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
     }
     const cap = given.maxFeePerGas;
     // The old send's fees cannot be read here. It was priced by the same rule as a first send: the tip min(cap, 1 gwei), or the
-    // given tip when larger. So the asked tip is raised by 12.5 % (a replacement must raise the tip too, or the node refuses it as
-    // under-priced), and kept at or under the cap.
+    // given tip when larger. Without a fee record, the asked tip is raised by 12.5 % and kept at or under the cap; with a fee
+    // record (L-03), floorTip already applies the 12.5 % bump over the recorded tip, so compare floorTip against asked (matching old !== null).
     const rule = cap < GWEI ? cap : GWEI;
     const flagTip = mainnetFlags(args).tipWei;
     const asked = flagTip !== null && flagTip > rule ? flagTip : rule;
     let tip = bumped(asked) < cap ? bumped(asked) : cap;
     if (floor !== null) {
-      const needTip = floorTip > bumped(asked) ? floorTip : bumped(asked);
+      const needTip = floorTip > asked ? floorTip : asked;
       const needCap = floorCap > needTip ? floorCap : needTip;
       if (cap < needCap) {
         throw new UserError(
-          `--replace: ${floorWords()}; a replacement must raise both by 12.5 % (the tip is ${g(needTip)} gwei): the fee cap must be at least ${g(needCap)} gwei, you gave ${g(cap)}. Give --max-fee-gwei of at least ${g(needCap)}; refusing`
+          `--replace: ${floorWords()}; a replacement must raise both by 12.5 % (the tip is ${g(needTip)} gwei): the fee cap must be at least ${g(needCap)} gwei, you gave ${g(cap)}. Give ${capFlag} of at least ${g(needCap)}; refusing`
         );
       }
       tip = needTip;
@@ -736,7 +744,7 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
           `(the larger of 2 x the latest base fee ${ethers.formatUnits(base || 0n, "gwei")} gwei and the old cap ${oldCap === null ? "unknown" : ethers.formatUnits(oldCap, "gwei") + " gwei"} + 12.5 %); refusing`
       );
     }
-    if (tip > cap) throw new UserError(`--replace: the replacement tip ${ethers.formatUnits(tip, "gwei")} gwei (the larger of min(cap, 1 gwei), the given tip and the old or recorded tip + 12.5 %) is above the fee cap ${ethers.formatUnits(cap, "gwei")} gwei; give --max-fee-gwei of at least ${ethers.formatUnits(tip, "gwei")}; refusing`);
+    if (tip > cap) throw new UserError(`--replace: the replacement tip ${ethers.formatUnits(tip, "gwei")} gwei (the larger of min(cap, 1 gwei), the given tip and the old or recorded tip + 12.5 %) is above the fee cap ${ethers.formatUnits(cap, "gwei")} gwei; give ${capFlag} of at least ${ethers.formatUnits(tip, "gwei")}; refusing`);
   } else {
     tip = minTip > GWEI ? minTip : GWEI;
     cap = minCap > minByBase + tip ? minCap : minByBase + tip;
@@ -2679,6 +2687,12 @@ function bindSwap(args, want) {
     if (sw.chainId !== 1n) throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not 1; refusing`);
     if (sw.profile !== "production") throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not production; refusing`);
   }
+  const maxEthWei = Object.prototype.hasOwnProperty.call(PROFILE_MAX_ETH_WEI, sw.profile) ? PROFILE_MAX_ETH_WEI[sw.profile] : null;
+  if (maxEthWei !== null && sw.amountWei > maxEthWei) {
+    throw new UserError(
+      `--swap ${sw.file}: amount_wei ${sw.amountWei} (${ethers.formatEther(sw.amountWei)} ETH) exceeds the ${sw.profile} profile cap of ${maxEthWei} wei (${ethers.formatEther(maxEthWei)} ETH); refusing`
+    );
+  }
   merged.chainId = agree("--chain-id", args.chainId, sw.chainId.toString(), sameUint);
   merged.contract = agree("--contract", args.contract, sw.contract, sameAddr);
   // REVIEW-3 F1: the file must pin the code of this repo's artifact; a given --code-hash must agree with the file (and so with the artifact).
@@ -3119,6 +3133,11 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   if (sameAddr(receiver, contractAddr)) throw new UserError("--receiver cannot be the HTLC contract address itself; refusing");
   const amount = uint("--amount-wei", need(args, "amountWei", "amount-wei"));
   if (amount === 0n) throw new UserError("--amount-wei must be > 0");
+  if (args.mainnet === true && amount > PROFILE_MAX_ETH_WEI.production) {
+    throw new UserError(
+      `--mainnet: --amount-wei ${amount} (${ethers.formatEther(amount)} ETH) exceeds the production profile cap of ${PROFILE_MAX_ETH_WEI.production} wei (${ethers.formatEther(PROFILE_MAX_ETH_WEI.production)} ETH); refusing`
+    );
+  }
   if (tReveal > 4102444800n) throw new UserError("--t-reveal looks like milliseconds; it is a UNIX timestamp in seconds");
   targetFlags(args); // fail on a missing --chain-id, a wrong --code-hash or a missing artifact before touching the network
   const target = await verifyTarget(provider, args, contractAddr);
@@ -3607,7 +3626,15 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   // T5: the pending claim is evidence that THIS secret is public only when its own preimage argument is this lock's secret. That is decided from the LOCK WORD, locally
   // (sha256, or the local Addr; nothing is sent anywhere), so a dry run without --secret and the real run agree. Computed once; the late cutoff and the receiver-code
   // rule below both rest on it. Another preimage is judged as a first reveal (the nonce and fee rules still replace the pending transaction).
+  // T21-11: a reveal sidecar of THIS lock beside the file (written just before an earlier claim was broadcast) is the same kind of evidence.
+  const sidecar = sw ? readRevealSidecarOf(sw, lockId) : null;
+  const sidecarEvidence = sidecar !== null && sidecar.state === "matching";
+  const tmpLeft = sw ? [...new Set([...leftoverSidecarTmpFiles(sw.realFile), ...(sw.file !== sw.realFile ? leftoverSidecarTmpFiles(sw.file) : [])])] : [];
   const nonceZeroPending = replaced !== null && replaced.nonceZeroFreshKey === true;
+  // M-09: a single uncorroborated RPC reporting latest=0, pending=1 with no inspectable pending transaction must not by itself relax M_A or downgrade
+  // receiver-code refusal; require local or two-node-corroborated reveal evidence (swap history, reveal sidecar, or reveal fee record).
+  const nonceZeroCorroborated =
+    nonceZeroPending && (!!(sw && sw.secretMayBePublic) || sidecarEvidence || (replaced.recordCount || 0) > 0);
   const pendingPreimage = replaced !== null && replaced.old !== null ? pendingPreimageOf(kind, replaced.old) : null;
   let carriesSecret = false;
   if (pendingPreimage !== null) {
@@ -3622,7 +3649,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
       `refusing: the given secret is not the preimage in the pending claim ${replaced.old.hash || "(its hash was not shown by the node)"}, although that preimage hashes to the lock's word; the given secret is wrong; nothing was signed, nothing was sent`
     );
   }
-  const replacedForCode = carriesSecret || nonceZeroPending ? replaced : null;
+  const replacedForCode = carriesSecret || nonceZeroCorroborated ? replaced : null;
   const replaceJudgedFirst = replaced !== null && !carriesSecret && !nonceZeroPending;
   let otherPreimageNote = null;
   if (replaceJudgedFirst) {
@@ -3630,17 +3657,13 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     otherPreimageNote = `the pending transaction ${pendingHash} is a claim of this lock with a different preimage, so it does not publish this secret; this run is judged as a first reveal (the strict cutoff and the receiver-code refusal apply unless the swap file or the reveal sidecar show an earlier send); it is still replaced (same nonce, same fee rules)`;
     process.stderr.write(`NOTE: ${otherPreimageNote}\n`);
   }
-  if ((carriesSecret || nonceZeroPending) && intentLateCutoff === null && sw && PROFILE_DE_S[sw.profile] !== undefined) {
+  if ((carriesSecret || nonceZeroCorroborated) && intentLateCutoff === null && sw && PROFILE_DE_S[sw.profile] !== undefined) {
     intentLateCutoff = l.timelock - PROFILE_DE_S[sw.profile]; // an intent from before REVIEW-5: the profile's DE gives the same number
   }
   // REVIEW-4 R4-3: once the file shows the secret may already be public (swap-cli's late re-send, review H1), a re-send
   // publishes nothing new and the cutoff the intent froze (T_reveal - DE) is the authority, not the stricter default margin.
   // An explicit --margin-s still tightens it. Without that evidence the earlier of the two stays the rule.
-  // T21-11: a reveal sidecar of THIS lock beside the file (written just before an earlier claim was broadcast) is the same kind of evidence.
-  const sidecar = sw ? readRevealSidecarOf(sw, lockId) : null;
-  const sidecarEvidence = sidecar !== null && sidecar.state === "matching";
-  const tmpLeft = sw ? [...new Set([...leftoverSidecarTmpFiles(sw.realFile), ...(sw.file !== sw.realFile ? leftoverSidecarTmpFiles(sw.file) : [])])] : [];
-  const lateResend = intentCutoff !== null && (sw.secretMayBePublic || carriesSecret || nonceZeroPending || sidecarEvidence) && !marginGiven;
+  const lateResend = intentCutoff !== null && (sw.secretMayBePublic || carriesSecret || nonceZeroCorroborated || sidecarEvidence) && !marginGiven;
   if (lateResend) {
     // The cutoff the intent froze, or the later T_reveal - DE it froze for exactly this case (a secret that is public already).
     const late = intentLateCutoff !== null && intentLateCutoff > intentCutoff ? intentLateCutoff : intentCutoff;
@@ -3648,8 +3671,8 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     cutoffRule =
       carriesSecret
         ? "T_reveal - DE: the pending claim of this lock at the signer's oldest nonce carries this secret, so it is already public (REVIEW-5 R5-1)"
-        : nonceZeroPending
-          ? "T_reveal - DE: Alice's fresh swap key has a pending send at nonce 0, so the reveal may already be pending and the secret may be public"
+        : nonceZeroCorroborated
+          ? "T_reveal - DE: Alice's fresh swap key has a pending send at nonce 0 with local reveal evidence, so the reveal may already be pending and the secret may be public"
           : late === intentCutoff
             ? sw.secretMayBePublic
               ? "the swap file's frozen cutoff (the file shows the secret may already be public)"
@@ -3678,7 +3701,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   }
   // R7-7, early: the receiver's code, before the long scans (also in a dry run, which then shows what the real run would do). A first claim to a receiver
   // with code is refused here; in replace mode the read only warns (see receiverCodeVerdict). The read is made again immediately before signing.
-  const mayBePublic = !!(sw && sw.secretMayBePublic) || sidecarEvidence || nonceZeroPending;
+  const mayBePublic = !!(sw && sw.secretMayBePublic) || sidecarEvidence || nonceZeroCorroborated;
   // The replace rule of the receiver-code check (a warning, not a refusal) rests on the secret being public in the pending claim: see carriesSecret above.
   const earlyReceiverWarning = receiverCodeVerdict(await readReceiverCode(provider, l.receiver), { receiver: l.receiver, replaced: replacedForCode, replaceJudgedFirst, mayBePublic, when: "before the long checks" });
   if (earlyReceiverWarning !== null && args.dryRun) process.stderr.write(`WARNING: ${earlyReceiverWarning}\n`);
@@ -4241,11 +4264,12 @@ async function sweep(provider, signer, args0) {
   const balanceWei = await provider.getBalance(me);
   const nothingToSweep = (gas, feeWei) =>
     new UserError(`refusing: the key holds ${ethers.formatEther(balanceWei)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`);
-  // The least a transfer can cost must be covered before the node is asked anything; the amount of this first look is only what the estimate is taken with (it must be > 0
-  // and affordable: the node refuses an estimate for an amount the key does not hold).
+  // The least a transfer can cost must be covered before the node is asked anything; since toRead.state === "none" has already been verified (the payout
+  // has no code, so gas depends only on value > 0 and whether the recipient is empty), probe eth_estimateGas with 1 wei ("0x1") to leave full balance
+  // headroom for the node's gas allowance ((balance - value) / baseFee) on empty payout addresses (~207,391 gas) and at 1x baseFee caps (F-11).
   const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
   if (balanceWei <= leastFeeWei) throw nothingToSweep(TRANSFER_GAS, leastFeeWei);
-  const gasEstimate = await estimateSweepGas(provider, me, to, balanceWei - leastFeeWei);
+  const gasEstimate = await estimateSweepGas(provider, me, to, 1n);
   const gasLimit = sweepGasLimit(gasEstimate);
   const feeWei = gasLimit * fees.maxFeePerGas;
   if (balanceWei <= feeWei) throw nothingToSweep(gasLimit, feeWei);
@@ -4263,7 +4287,7 @@ async function sweep(provider, signer, args0) {
 }
 
 /**
- * The gas the node says the sweep's own transfer costs (eth_estimateGas, from the key to the payout, with the value the sweep would send). Refuses, and never falls back to a
+ * The gas the node says the sweep's own transfer costs (eth_estimateGas, from the key to the payout, with a 1-wei probe value; the payout has no code so gas depends only on value > 0 and empty-account creation). Refuses, and never falls back to a
  * fixed number, when the node errors, answers nothing usable, or the estimate is above SWEEP_GAS_CAP. A transfer cannot cost less than 21,000: a lower answer is refused as a lying node.
  */
 async function estimateSweepGas(provider, from, to, valueWei) {
@@ -4607,7 +4631,7 @@ async function main(argv) {
 module.exports = {
   keygen, keygenStdout, balance, keyAddress, signMessage, verifyMessage, MESSAGE_DOMAIN, deploy, lock, claim, refund, send, sweep, reserve, status,
   loadSigner, checkKeyFileMode, receiverCodeVerdict, readReceiverCode, signerFromKeyText, readKeyStdin, LOCK_GAS_RESERVE, REFUND_GAS_RESERVE, TRANSFER_GAS, SWEEP_GAS_CAP, sweepGasLimit, RESERVE_FLOOR_WEI, lockedEventsFor, withMargin, computeLockIdLocal, parseArgs, UserError, explain, ALLOWED_CHAIN_IDS, MAINNET_WARNING,
-  getLogsChunked, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, DEFAULT_MARGIN_S,
+  getLogsChunked, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, DEFAULT_MARGIN_S, PROFILE_MAX_ETH_WEI,
   appendRevealFee, readRevealFees, revealFeesPath, readRevealSidecar, readRevealSidecarOf, leftoverSidecarTmpFiles, writeRevealSidecar, revealSidecarPath, REVEAL_SIDECAR_SUFFIX, claimLockPath, CLAIM_LOCK_SUFFIX, execute, makeProvider, sendGuard,
   pidLiveness, checkProducerMemory, NO_SWAP_LOCK_WARNING,
   approvalText, approvalTermsHash, checkApproval, MAX_OBSERVATION_AGE_S, APPROVAL_FUTURE_SKEW_S, lockLockPath, LOCK_LOCK_SUFFIX, lockSentPath, LOCK_SENT_SUFFIX,

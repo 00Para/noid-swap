@@ -1059,6 +1059,66 @@ describe("the swap's own Ethereum key (live.js, piece 2b)", function () {
         expect(r.gasEstimateNote).to.match(/estimated by the node/);
         expect(r.sweep.gasEstimate).to.equal("21001");
       });
+
+      it("F-11: probes eth_estimateGas with 1 wei so allowance-enforcing nodes succeed for a 207,391-gas empty payout at 2x baseFee and a 21,001-gas sweep at 1x baseFee", async () => {
+        // Case 1: empty payout requiring 207,391 gas at 2x baseFee (baseFee = 5 gwei, cap = 10 gwei).
+        // With the old probe value (balance - 21000 * cap), allowance = (balance - value) / baseFee = 42,000 < 207,391.
+        await setBase(5);
+        const s1 = await bobSwap();
+        const bal1 = await bal(s1.bob.address);
+        const asked1 = [];
+        const restore1 = estimateOf(async (params) => {
+          const req = params[0];
+          asked1.push(req);
+          const b = await bal(req.from);
+          const v = BigInt(req.value || "0x0");
+          const base = (await provider.getBlock("latest")).baseFeePerGas;
+          const allowance = b > v ? (b - v) / base : 0n;
+          const need = 207_391n;
+          if (need > allowance) throw Object.assign(new Error(`gas required exceeds allowance (${allowance})`), { error: { code: -32000, message: `gas required exceeds allowance (${allowance})` } });
+          return "0x" + need.toString(16);
+        });
+        try {
+          const dry1 = await live.sweep(provider, s1.bob.w, sweepArgs(s1.file, s1.payout.address, { gasPriceGwei: "10", dryRun: true }));
+          expect(asked1[0].value).to.equal("0x1");
+          expect(dry1.gasEstimate).to.equal("207391");
+          expect(dry1.gasLimit).to.equal("248870");
+          const real1 = await live.sweep(provider, s1.bob.w, sweepArgs(s1.file, s1.payout.address, { gasPriceGwei: "10" }));
+          expect(real1.valueWei).to.equal((bal1 - 248_870n * 10n * GWEI).toString());
+          expect((await provider.getTransactionReceipt(real1.txHash)).status).to.equal(1);
+        } finally {
+          restore1();
+        }
+
+        // Case 2: 21,001-gas sweep at 1x baseFee (baseFee = 10 gwei, cap = 10 gwei).
+        // With the old probe value (balance - 21000 * cap), allowance = 21,000 < 21,001.
+        await setBase(10);
+        const s2 = await bobSwap();
+        const bal2 = await bal(s2.bob.address);
+        const asked2 = [];
+        const restore2 = estimateOf(async (params) => {
+          const req = params[0];
+          asked2.push(req);
+          const b = await bal(req.from);
+          const v = BigInt(req.value || "0x0");
+          const base = (await provider.getBlock("latest")).baseFeePerGas;
+          const allowance = b > v ? (b - v) / base : 0n;
+          const need = 21_001n;
+          if (need > allowance) throw Object.assign(new Error(`gas required exceeds allowance (${allowance})`), { error: { code: -32000, message: `gas required exceeds allowance (${allowance})` } });
+          return "0x" + need.toString(16);
+        });
+        try {
+          const dry2 = await live.sweep(provider, s2.bob.w, sweepArgs(s2.file, s2.payout.address, { gasPriceGwei: "10", dryRun: true }));
+          expect(asked2[0].value).to.equal("0x1");
+          expect(dry2.gasEstimate).to.equal("21001");
+          expect(dry2.gasLimit).to.equal(SWEEP_LIMIT.toString());
+          const real2 = await live.sweep(provider, s2.bob.w, sweepArgs(s2.file, s2.payout.address, { gasPriceGwei: "10" }));
+          expect(real2.valueWei).to.equal((bal2 - SWEEP_LIMIT * 10n * GWEI).toString());
+          expect((await provider.getTransactionReceipt(real2.txHash)).status).to.equal(1);
+        } finally {
+          restore2();
+        }
+      });
     });
 
     it("an unresolved lock record beside the swap file refuses; one that names a refunded or claimed lock does not", async () => {
