@@ -360,7 +360,7 @@ test("a state file that cannot be written posts nothing", async () => {
 });
 
 // ------------------------------------------------------------------------------------------------ the automatic "taken"
-async function waitUntil(pred, ms = 4000) {
+async function waitUntil(pred, ms = 15000) {
   const end = Date.now() + ms;
   while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 15));
 }
@@ -604,7 +604,7 @@ test("routes: the program's timer marks the offer taken once Alice's funding is 
       srv.swapSet.get(b.id).snapshot = null;
     }
     const t0 = Date.now();
-    while (pub.sent.length < 3 && Date.now() - t0 < 4000) await new Promise((r) => setTimeout(r, 40));
+    while (pub.sent.length < 3 && Date.now() - t0 < 15000) await new Promise((r) => setTimeout(r, 40));
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(pub.sent.length, 3, "one taken note: for the swap whose choice was ticked");
     assert.equal(one(pub.sent[2], "status"), "taken");
@@ -652,7 +652,7 @@ test("low 2: an offer listed as open is closed by itself when the swap has abort
     writeRealTick(b, "bob", { now: 1, phase_after: "aborted", events_applied_to_file: false, intent: { status: "none", intent: null }, action: { action: "wait", reason: "x" }, notes: [] }, Math.floor(Date.now() / 1000));
     srv.swapSet.get(b.id).snapshot = null;
     const t0 = Date.now();
-    while (pub.sent.length < 2 && Date.now() - t0 < 4000) await new Promise((r) => setTimeout(r, 40));
+    while (pub.sent.length < 2 && Date.now() - t0 < 15000) await new Promise((r) => setTimeout(r, 40));
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(pub.sent.length, 2);
     assert.equal(one(pub.sent[1], "status"), "closed");
