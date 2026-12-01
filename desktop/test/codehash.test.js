@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { check, parseParamsRs, artifactCodeHash, buildInfoCommit, POSEIDON_V2_PIN } = require("../scripts/codehash-check.js");
+const { check, parseParamsRs, artifactCodeHash, buildInfoCommit, POSEIDON_V2_PIN, POSEIDON_ERC20_PIN } = require("../scripts/codehash-check.js");
 const { keccak256 } = require("../../ui/app/lib/keccak.js");
 
 const REPO = path.join(__dirname, "..", "..");
@@ -17,12 +17,16 @@ function tmp() {
 }
 
 const rustBytes = (hex) => hex.match(/../g).map((b) => `0x${b}`).join(", ");
-const paramsText = (a, b) =>
-  `/// doc\npub const HTLC_CODE_HASH: [u8; 32] = [\n    ${rustBytes(a)},\n];\n\n/// doc\npub const HTLC_POSEIDON_V2_CODE_HASH: [u8; 32] = [\n    ${rustBytes(b)},\n];\n`;
+const paramsText = (a, b, c) =>
+  `/// doc\npub const HTLC_CODE_HASH: [u8; 32] = [\n    ${rustBytes(a)},\n];\n\n/// doc\npub const HTLC_POSEIDON_V2_CODE_HASH: [u8; 32] = [\n    ${rustBytes(b)},\n];\n\n/// doc\npub const HTLC_POSEIDON_ERC20_CODE_HASH: [u8; 32] = [\n    ${rustBytes(c)},\n];\n`;
 const hashHex = (bytes) => keccak256(Buffer.from(bytes)).toString("hex");
 
-function writeArtifacts(dir, a, b) {
-  for (const [rel, code] of [["contracts/HTLC.sol/HTLC.json", a], ["contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json", b]]) {
+function writeArtifacts(dir, a, b, c) {
+  for (const [rel, code] of [
+    ["contracts/HTLC.sol/HTLC.json", a],
+    ["contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json", b],
+    ["contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json", c],
+  ]) {
     const file = path.join(dir, ...rel.split("/"));
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ abi: [], bytecode: "0x00", deployedBytecode: "0x" + Buffer.from(code).toString("hex") }));
@@ -31,33 +35,40 @@ function writeArtifacts(dir, a, b) {
 
 const CODE_A = [0x60, 0x80, 0x60, 0x40, 0x52];
 const CODE_B = [0x60, 0x80, 0x60, 0x40, 0x52, 0x34, 0x80];
+const CODE_C = [0x60, 0x80, 0x60, 0x40, 0x52, 0x34, 0x80, 0x15];
 
-test("parseParamsRs reads both constants from the real params.rs, and the poseidon one is the recorded value", () => {
+test("parseParamsRs reads all three constants from the real params.rs, and the poseidon ones are the pinned values", () => {
   const c = parseParamsRs(fs.readFileSync(REAL_PARAMS, "utf8"));
   assert.match(c.HTLC_CODE_HASH, /^[0-9a-f]{64}$/);
   assert.equal(c.HTLC_POSEIDON_V2_CODE_HASH, POSEIDON_V2_PIN);
   assert.equal(POSEIDON_V2_PIN, "f510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3");
-  assert.notEqual(c.HTLC_CODE_HASH, c.HTLC_POSEIDON_V2_CODE_HASH);
+  assert.equal(c.HTLC_POSEIDON_ERC20_CODE_HASH, POSEIDON_ERC20_PIN);
+  assert.equal(POSEIDON_ERC20_PIN, "8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f");
+  assert.equal(new Set([c.HTLC_CODE_HASH, c.HTLC_POSEIDON_V2_CODE_HASH, c.HTLC_POSEIDON_ERC20_CODE_HASH]).size, 3);
 });
 
 test("parseParamsRs refuses a constant that is missing, short or not hex", () => {
-  const good = paramsText(hashHex(CODE_A), hashHex(CODE_B));
+  const good = paramsText(hashHex(CODE_A), hashHex(CODE_B), hashHex(CODE_C));
   assert.throws(() => parseParamsRs(good.replace("HTLC_POSEIDON_V2_CODE_HASH", "OTHER")), /HTLC_POSEIDON_V2_CODE_HASH not found/);
+  assert.throws(() => parseParamsRs(good.replace("HTLC_POSEIDON_ERC20_CODE_HASH", "OTHER")), /HTLC_POSEIDON_ERC20_CODE_HASH not found/);
   assert.throws(() => parseParamsRs(good.replace("0x", "0y")), /not 32 bytes/);
-  assert.throws(() => parseParamsRs(good.replace(/, 0x[0-9a-f]{2},\n\];\n\n\/\/\/ doc\npub const HTLC_POSEIDON/, ",\n];\n\n/// doc\npub const HTLC_POSEIDON")), /not 32 bytes/);
+  assert.throws(() => parseParamsRs(good.replace(/, 0x[0-9a-f]{2},\n\];\n\n\/\/\/ doc\npub const HTLC_POSEIDON_V2/, ",\n];\n\n/// doc\npub const HTLC_POSEIDON_V2")), /not 32 bytes/);
 });
 
-test("a matching artifact passes (a made-up pin stands in for the recorded poseidon value)", () => {
+test("a matching artifact passes (made-up pins stand in for the recorded poseidon values)", () => {
   const t = tmp();
   try {
     const a = hashHex(CODE_A);
     const b = hashHex(CODE_B);
-    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b));
-    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B);
-    const r = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b });
+    const c = hashHex(CODE_C);
+    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b, c));
+    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B, CODE_C);
+    const r = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b, poseidonErc20Pin: c });
     assert.deepEqual(r.problems, []);
     assert.equal(r.ok, true);
     assert.equal(r.hashes.HTLC_CODE_HASH, a);
+    assert.equal(r.hashes.HTLC_POSEIDON_V2_CODE_HASH, b);
+    assert.equal(r.hashes.HTLC_POSEIDON_ERC20_CODE_HASH, c);
   } finally {
     t.done();
   }
@@ -68,32 +79,49 @@ test("a stale artifact (other code than the constant) fails and names the contra
   try {
     const a = hashHex(CODE_A);
     const b = hashHex(CODE_B);
-    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b));
-    writeArtifacts(path.join(t.dir, "art"), [...CODE_A, 0x00], CODE_B);
-    const r = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b });
+    const c = hashHex(CODE_C);
+    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b, c));
+    writeArtifacts(path.join(t.dir, "art"), [...CODE_A, 0x00], CODE_B, CODE_C);
+    const r = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b, poseidonErc20Pin: c });
     assert.equal(r.ok, false);
     assert.equal(r.problems.length, 1);
     assert.match(r.problems[0], /^HTLC: the compiled code hashes to/);
+    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B, [...CODE_C, 0x00]);
+    const rErc20 = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b, poseidonErc20Pin: c });
+    assert.equal(rErc20.ok, false);
+    assert.equal(rErc20.problems.length, 1);
+    assert.match(rErc20.problems[0], /^HTLCPoseidonERC20: the compiled code hashes to/);
   } finally {
     t.done();
   }
 });
 
-test("the poseidon constant must be the recorded value; two equal constants fail; a missing artifact fails", () => {
+test("the poseidon constants must be the pinned values; equal constants fail; missing artifacts fail", () => {
   const t = tmp();
   try {
     const a = hashHex(CODE_A);
     const b = hashHex(CODE_B);
-    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b));
-    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B);
-    // the default pin is the real recorded value, which this fixture's constant is not
+    const c = hashHex(CODE_C);
+    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b, c));
+    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B, CODE_C);
+    // the default pins are the real recorded values, which this fixture's constants are not
     const wrongPin = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs") });
     assert.ok(wrongPin.problems.some((p) => p.includes(POSEIDON_V2_PIN)));
-    fs.writeFileSync(path.join(t.dir, "same.rs"), paramsText(a, a));
-    const same = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "same.rs"), poseidonPin: a });
-    assert.ok(same.problems.some((p) => /never be interchangeable/.test(p)));
-    const missing = check({ artifactsDir: path.join(t.dir, "nothing"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b });
-    assert.equal(missing.problems.filter((p) => /is missing/.test(p)).length, 2);
+    assert.ok(wrongPin.problems.some((p) => p.includes(POSEIDON_ERC20_PIN)));
+    const wrongErc20Pin = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b });
+    assert.equal(wrongErc20Pin.ok, false);
+    assert.ok(wrongErc20Pin.problems.some((p) => p.includes("HTLC_POSEIDON_ERC20_CODE_HASH") && p.includes(POSEIDON_ERC20_PIN)));
+    fs.writeFileSync(path.join(t.dir, "same-ab.rs"), paramsText(a, a, c));
+    const sameAB = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "same-ab.rs"), poseidonPin: a, poseidonErc20Pin: c });
+    assert.ok(sameAB.problems.some((p) => /never be interchangeable/.test(p)));
+    fs.writeFileSync(path.join(t.dir, "same-bc.rs"), paramsText(a, b, b));
+    const sameBC = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "same-bc.rs"), poseidonPin: b, poseidonErc20Pin: b });
+    assert.ok(sameBC.problems.some((p) => /never be interchangeable/.test(p)));
+    fs.writeFileSync(path.join(t.dir, "same-ac.rs"), paramsText(a, b, a));
+    const sameAC = check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "same-ac.rs"), poseidonPin: b, poseidonErc20Pin: a });
+    assert.ok(sameAC.problems.some((p) => /never be interchangeable/.test(p)));
+    const missing = check({ artifactsDir: path.join(t.dir, "nothing"), paramsRs: path.join(t.dir, "params.rs"), poseidonPin: b, poseidonErc20Pin: c });
+    assert.equal(missing.problems.filter((p) => /is missing/.test(p)).length, 3);
   } finally {
     t.done();
   }
@@ -119,10 +147,11 @@ test("BUILD-INFO: the commit it names must be the commit being packaged", () => 
     const other = "b".repeat(40);
     const a = hashHex(CODE_A);
     const b = hashHex(CODE_B);
-    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b));
-    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B);
+    const c = hashHex(CODE_C);
+    fs.writeFileSync(path.join(t.dir, "params.rs"), paramsText(a, b, c));
+    writeArtifacts(path.join(t.dir, "art"), CODE_A, CODE_B, CODE_C);
     const info = path.join(t.dir, "BUILD-INFO.txt");
-    const run = (expectCommit) => check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), buildInfo: info, expectCommit, poseidonPin: b });
+    const run = (expectCommit) => check({ artifactsDir: path.join(t.dir, "art"), paramsRs: path.join(t.dir, "params.rs"), buildInfo: info, expectCommit, poseidonPin: b, poseidonErc20Pin: c });
     fs.writeFileSync(info, `platform: windows-x86_64\ncommit: ${sha}\nrun: 1 attempt 1\n`);
     assert.equal(run(sha).ok, true);
     assert.match(run(other).problems[0], /names commit a+, this build is of b+/);
@@ -140,10 +169,16 @@ test("BUILD-INFO: the commit it names must be the commit being packaged", () => 
 
 test("the real compiled contracts match the real constants (skipped when eth/ has not been compiled here)", (ctx) => {
   const art = path.join(REPO, "eth", "artifacts");
-  if (!fs.existsSync(path.join(art, "contracts", "HTLC.sol", "HTLC.json")) || !fs.existsSync(path.join(art, "contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json"))) {
+  if (
+    !fs.existsSync(path.join(art, "contracts", "HTLC.sol", "HTLC.json")) ||
+    !fs.existsSync(path.join(art, "contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json")) ||
+    !fs.existsSync(path.join(art, "contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"))
+  ) {
     ctx.skip("eth/artifacts is not compiled on this machine");
     return;
   }
   const r = check({ artifactsDir: art, paramsRs: REAL_PARAMS });
   assert.deepEqual(r.problems, []);
+  assert.equal(r.hashes.HTLC_POSEIDON_V2_CODE_HASH, POSEIDON_V2_PIN);
+  assert.equal(r.hashes.HTLC_POSEIDON_ERC20_CODE_HASH, POSEIDON_ERC20_PIN);
 });

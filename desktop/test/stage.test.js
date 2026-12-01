@@ -69,7 +69,9 @@ function makeRepo(root, { liveJs = LIVE_JS, poseidonJs = POSEIDON_JS, pkg } = {}
   put(repo, "eth/scripts/record-fixtures.js");
   put(repo, "eth/artifacts/contracts/HTLC.sol/HTLC.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json", "{}");
+  put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLC.sol/HTLC.dbg.json", "{}");
+  put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.dbg.json", "{}");
   put(repo, "eth/package.json", "{}");
   for (const f of ["basis_tables.rs", "constants.rs", "lib.rs", "sha256.rs"]) put(repo, `equiv/portable/src/${f}`);
   const exe = Buffer.from("swap-cli program bytes");
@@ -107,6 +109,7 @@ test("stage lays out exactly what ships, and leaves out tests, scripts, mocks an
       "equiv/portable/src/constants.rs",
       "equiv/portable/src/lib.rs",
       "eth/artifacts/contracts/HTLC.sol/HTLC.json",
+      "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
       "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
       "eth/package-lock.json",
       "eth/package.json",
@@ -199,6 +202,7 @@ test("every required input missing stops the stage, and the output is not writte
     "eth/scripts/live.js",
     "eth/artifacts/contracts/HTLC.sol/HTLC.json",
     "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
+    "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
     "equiv/portable/src/basis_tables.rs",
     "equiv/portable/src/constants.rs",
     "equiv/portable/src/lib.rs",
