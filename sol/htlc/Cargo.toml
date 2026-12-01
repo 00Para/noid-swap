@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "sol-htlc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Zero-dependency, no_std, sBPF-ready Solana HTLC atomic swap escrow (Native SOL + SPL USDT/USDC) using Poseidon2b/ADDRFIX_"
+
+[dependencies]
+sol-poseidon2b = { path = "../poseidon2b" }
+
+[dev-dependencies]
+equiv-portable = { path = "../../equiv/portable", features = ["std"] }
