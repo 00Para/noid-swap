@@ -167,3 +167,185 @@ test('selectUtxos is largest-first', () => {
   assert.equal(total, 170000n);
   assert.throws(() => fund.selectUtxos(UTXOS, 200000n), /insufficient/);
 });
+
+test('minEconomicLockSats: prevents unclaimable micro-locks above 330-sat dust (P2WSH/P2TR safe)', () => {
+  assert.equal(fund.EST_CLAIM_VSIZE, 155);
+  assert.equal(fund.DUST_P2WSH, 330);
+  assert.equal(fund.minEconomicLockSats(), 640);
+  assert.equal(fund.minEconomicLockSats(1), 640);
+  assert.equal(fund.minEconomicLockSats(2), 640);
+  assert.equal(fund.minEconomicLockSats(3), 155 * 3 + 330);
+  assert.equal(fund.minEconomicLockSats(10), 155 * 10 + 330);
+  assert.equal(fund.minEconomicLockSats(50), 155 * 50 + 330);
+  assert.equal(fund.minEconomicLockSats(2.1), 155 * 3 + 330);
+  assert.throws(() => fund.minEconomicLockSats(-1), /non-negative finite/);
+  assert.throws(() => fund.minEconomicLockSats(NaN), /non-negative finite/);
+});
+
+test('buildFundingReplacementTx: raises fee via change, folds dust change, or pulls extra confirmed UTXOs', () => {
+  const base = build({ feeRate: 2 });
+  // Case 1: bump from 2 -> 10 sat/vB using change from baseInputs alone
+  const rep1 = fund.buildFundingReplacementTx({
+    keyPair: H.bob,
+    baseInputs: base.inputs,
+    witnessScript: H.redeemScript(),
+    amount: AMOUNT,
+    feeRate: 10,
+    network: 'signet',
+  });
+  assert.notEqual(rep1.txid, base.txid);
+  assert.equal(rep1.inputs.length, 1);
+  assert.equal(rep1.inputs[0].txid, base.inputs[0].txid);
+  assert.equal(rep1.amount, AMOUNT);
+  assert.ok(rep1.fee > base.fee);
+  assert.equal(rep1.change, 120000 - AMOUNT - rep1.fee);
+  assert.deepEqual(fund.checkFundingTx(rep1.hex, { pubkey: H.bob.publicKey, inputValues: [120000] }), { ok: true, errors: [] });
+
+  // Case 2: dust change folded into fee when remaining < 294
+  const tightInputs = [{ txid: '44'.repeat(32), vout: 0, value: 101000 }];
+  const repFold = fund.buildFundingReplacementTx({
+    keyPair: H.bob,
+    baseInputs: tightInputs,
+    witnessScript: H.redeemScript(),
+    amount: AMOUNT,
+    feeRate: 6, // 6 * 153 = 918 -> change 82 < 294 -> fold all 1000 into fee
+    network: 'signet',
+  });
+  assert.equal(repFold.change, 0);
+  assert.equal(repFold.changeAddress, null);
+  assert.equal(repFold.fee, 1000);
+  assert.equal(repFold.tx.outs.length, 1);
+  assert.deepEqual(fund.checkFundingTx(repFold.hex, { pubkey: H.bob.publicKey, inputValues: [101000] }), { ok: true, errors: [] });
+
+  // Case 3: baseInputs alone have no spare balance for high fee -> pulls in extraUtxos
+  const repExtra = fund.buildFundingReplacementTx({
+    keyPair: H.bob,
+    baseInputs: [{ txid: '55'.repeat(32), vout: 0, value: 100400 }],
+    extraUtxos: [{ txid: '66'.repeat(32), vout: 1, value: 20000 }],
+    witnessScript: H.redeemScript(),
+    amount: AMOUNT,
+    feeRate: 10,
+    network: 'signet',
+  });
+  assert.equal(repExtra.inputs.length, 2);
+  assert.equal(repExtra.amount, AMOUNT);
+  assert.ok(repExtra.change >= fund.DUST_P2WPKH);
+  assert.deepEqual(fund.checkFundingTx(repExtra.hex, { pubkey: H.bob.publicKey, inputValues: repExtra.inputs.map((i) => i.value) }), { ok: true, errors: [] });
+});
+
+test('buildSweepTx: sweeps all UTXOs cleanly with RBF and refuses dust output', () => {
+  const s = fund.buildSweepTx({ keyPair: H.bob, utxos: UTXOS, destination: H.DEST, feeRate: 3, network: 'signet' });
+  assert.equal(s.inputs.length, 3);
+  assert.equal(s.inputSats, 171000);
+  assert.equal(s.outputValue + s.fee, 171000);
+  assert.ok(s.fee >= s.vsize * 3);
+  assert.equal(s.tx.outs.length, 1);
+  for (const inp of s.tx.ins) assert.equal(inp.sequence, fund.SEQUENCE_RBF);
+  assert.deepEqual(fund.checkFundingTx(s.hex, { pubkey: H.bob.publicKey, inputValues: s.inputs.map((i) => i.value) }), { ok: true, errors: [] });
+
+  // Dust payout refused
+  assert.throws(
+    () => fund.buildSweepTx({ keyPair: H.bob, utxos: [{ txid: '77'.repeat(32), vout: 0, value: 500 }], destination: H.DEST, feeRate: 3, network: 'signet' }),
+    /below the dust threshold/
+  );
+  assert.throws(() => fund.buildSweepTx({ keyPair: H.bob, utxos: [], destination: H.DEST, feeRate: 3, network: 'signet' }), /no spendable utxos/);
+});
+
+test('audit regressions MEDIUM-6 & LOW-6: duplicate outpoints, checkFundingTx strictness, narrow changeless band, uneconomic sweep skip', () => {
+  // MEDIUM-6: duplicate txid:vout rejected in buildFundingTx and buildFundingReplacementTx
+  const dupUtxos = [
+    { txid: '11'.repeat(32), vout: 0, value: 120000 },
+    { txid: '11'.repeat(32).toUpperCase(), vout: 0, value: 120000 },
+  ];
+  assert.throws(() => build({ utxos: dupUtxos }), /duplicate utxo/);
+  assert.throws(
+    () =>
+      fund.buildFundingReplacementTx({
+        keyPair: H.bob,
+        baseInputs: [{ txid: '11'.repeat(32), vout: 0, value: 100400 }],
+        extraUtxos: [{ txid: '11'.repeat(32), vout: 0, value: 100400 }],
+        witnessScript: H.redeemScript(),
+        amount: AMOUNT,
+        feeRate: 5,
+        network: 'signet',
+      }),
+    /duplicate input/
+  );
+  assert.throws(
+    () =>
+      fund.buildFundingReplacementTx({
+        keyPair: H.bob,
+        baseInputs: [{ txid: '11'.repeat(32), vout: 0, value: 100400 }],
+        extraUtxos: [
+          { txid: '22'.repeat(32), vout: 0, value: 20000 },
+          { txid: '22'.repeat(32), vout: 0, value: 20000 },
+        ],
+        witnessScript: H.redeemScript(),
+        amount: AMOUNT,
+        feeRate: 5,
+        network: 'signet',
+      }),
+    /duplicate input/
+  );
+
+  // MEDIUM-6: checkFundingTx rejects empty inputs, mismatched inputValues length, and non-empty scriptSig
+  const emptyTx = new bitcoin.Transaction();
+  const emptyChk = fund.checkFundingTx(emptyTx, { pubkey: H.bob.publicKey, inputValues: [] });
+  assert.equal(emptyChk.ok, false);
+  assert.match(emptyChk.errors[0], /no inputs/);
+
+  const validFunding = build();
+  const mismatchLen = fund.checkFundingTx(validFunding.tx, { pubkey: H.bob.publicKey, inputValues: [120000, 50000] });
+  assert.equal(mismatchLen.ok, false);
+  assert.match(mismatchLen.errors[0], /inputValues length/);
+
+  const withScriptSig = bitcoin.Transaction.fromHex(validFunding.hex);
+  withScriptSig.ins[0].script = Buffer.from('00', 'hex');
+  const sigScriptChk = fund.checkFundingTx(withScriptSig, { pubkey: H.bob.publicKey, inputValues: [120000] });
+  assert.equal(sigScriptChk.ok, false);
+  assert.match(sigScriptChk.errors[0], /scriptSig must be empty/);
+
+  // LOW-6: buildFundingTx handles narrow changeless band ([100000, 500] at 2 sat/vB for 100000 lock)
+  // Previously jumped needed to amt + feeWith + changeDust = 100600 and threw insufficient funds!
+  const narrow = fund.buildFundingTx({
+    keyPair: H.bob,
+    utxos: [
+      { txid: '88'.repeat(32), vout: 0, value: 100000 },
+      { txid: '99'.repeat(32), vout: 0, value: 500 },
+    ],
+    witnessScript: H.redeemScript(),
+    amount: 100000,
+    feeRate: 2,
+    network: 'signet',
+  });
+  assert.equal(narrow.inputs.length, 2);
+  assert.equal(narrow.change, 0);
+  assert.equal(narrow.fee, 500);
+  assert.ok(narrow.fee >= narrow.vsize * 2);
+  assert.deepEqual(fund.checkFundingTx(narrow.hex, { pubkey: H.bob.publicKey, inputValues: [100000, 500] }), { ok: true, errors: [] });
+
+  // LOW-6: buildSweepTx skips uneconomic UTXOs (value <= 68 * feeRate) with warning and refuses if all uneconomic
+  const withDustUtxo = [
+    { txid: 'aa'.repeat(32), vout: 0, value: 50000 },
+    { txid: 'bb'.repeat(32), vout: 1, value: 340 }, // exactly 68 * 5 -> uneconomic at 5 sat/vB
+    { txid: 'cc'.repeat(32), vout: 2, value: 100 }, // < 340 -> uneconomic
+  ];
+  const sw = fund.buildSweepTx({ keyPair: H.bob, utxos: withDustUtxo, destination: H.DEST, feeRate: 5, network: 'signet' });
+  assert.equal(sw.inputs.length, 1);
+  assert.equal(sw.inputs[0].value, 50000);
+  assert.equal(sw.skippedUneconomic.length, 2);
+  assert.match(sw.warnings[0], /skipped 2 uneconomic/);
+  assert.deepEqual(fund.checkFundingTx(sw.hex, { pubkey: H.bob.publicKey, inputValues: [50000] }), { ok: true, errors: [] });
+
+  assert.throws(
+    () =>
+      fund.buildSweepTx({
+        keyPair: H.bob,
+        utxos: [{ txid: 'dd'.repeat(32), vout: 0, value: 300 }],
+        destination: H.DEST,
+        feeRate: 5,
+        network: 'signet',
+      }),
+    /no economic utxos to sweep/
+  );
+});
