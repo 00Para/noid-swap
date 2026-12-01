@@ -1,8 +1,9 @@
 /* noid-swap operator console. Dark only. The palette and the type are the design tokens (amber = your move, now; mint = safe or done;
    each coin has its own colour; nothing else is coloured). One token is added: --alarm, for the engine's loud notes, the alarms section
    and the lost / danger states. Stale or missing data is neither amber nor red: a strong hairline edge and the plain word.
-   The two typefaces are files of this server (ui/app/fonts/, served at /fonts/): no external link. No inline styles (CSP style-src 'self'). */
+   The three typefaces are files of this server (ui/app/fonts/, served at /fonts/): no external link. No inline styles (CSP style-src 'self'). */
 
+@font-face { font-family: "Inter"; src: url("/fonts/InterVariable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
 @font-face { font-family: "Space Grotesk"; src: url("/fonts/SpaceGrotesk-wght.woff2") format("woff2"); font-weight: 300 700; font-style: normal; font-display: swap; }
 @font-face { font-family: "JetBrains Mono"; src: url("/fonts/JetBrainsMono-wght.woff2") format("woff2"); font-weight: 100 800; font-style: normal; font-display: swap; }
 
@@ -21,7 +22,8 @@
   --noid: #9fe870; --eth: #93a8ff;
   --usdt: #2ec497; --usdt-bg: #082019; --usdt-rule: #1b5946;
   --usdc: #5ca4ff; --usdc-bg: #0a1a2e; --usdc-rule: #21497a;
-  --sans: "Space Grotesk", system-ui, "Segoe UI", sans-serif;
+  --sans: "Inter", system-ui, "Segoe UI", sans-serif;
+  --display: "Space Grotesk", var(--sans);
   --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px; --s8: 64px;
   --r-ctl: 6px; --r-btn: var(--r-ctl); --r-panel: 10px;
@@ -33,7 +35,7 @@
 html { -webkit-text-size-adjust: 100%; background: var(--bg); }
 html, body { margin: 0; padding: 0; }
 body { background: var(--bg); color: var(--text); font: 400 15px/1.5 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; min-height: 100vh; overflow-wrap: break-word; }
-h1, h2, h3, h4 { margin: 0; font-weight: 600; line-height: 1.2; }
+h1, h2, h3, h4 { margin: 0; font-family: var(--display); font-weight: 600; line-height: 1.2; }
 h1 { font-size: 24px; line-height: 1.2; letter-spacing: -.015em; }
 h2 { font-size: 13px; }
 h3 { font-size: 14px; }
@@ -66,7 +68,7 @@ h1[tabindex="-1"]:focus, h1[tabindex="-1"]:focus-visible, h2[tabindex="-1"]:focu
 .top-in { display: grid; gap: var(--s3); padding-top: var(--s3); padding-bottom: var(--s3); }
 .top-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
 .mark { display: block; flex: none; }
-.wordmark { font-weight: 600; font-size: 16px; letter-spacing: -.02em; display: inline-flex; align-items: center; white-space: nowrap; }
+.wordmark { font-family: var(--display); font-weight: 600; font-size: 16px; letter-spacing: -.02em; display: inline-flex; align-items: center; white-space: nowrap; }
 /* the diamond between the two words of the name: the one secret both locks share (the mark's centre) */
 .wordmark .dia { display: inline-block; width: .23em; height: .23em; background: currentColor; transform: rotate(45deg); margin: .12em .2em 0; border-radius: .03em; }
 .strip-tools { margin-left: auto; display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
@@ -617,7 +619,7 @@ body.program .wrap, body.program .foot { max-width: 1040px; }
 .pg-bar-in { display: flex; align-items: center; gap: var(--s5); height: 56px; padding-top: 0; padding-bottom: 0; }
 .pg-brand { display: flex; align-items: center; gap: var(--s2); flex: none; }
 .pg-brand .mark { width: 22px; height: 22px; }
-.pg-brand .wordmark { display: inline-flex; align-items: center; gap: 5px; font: 600 16px/1 var(--sans); letter-spacing: -.01em; }
+.pg-brand .wordmark { display: inline-flex; align-items: center; gap: 5px; font: 600 16px/1 var(--display); letter-spacing: -.01em; }
 .pg-brand .wordmark .dia { width: 6px; height: 6px; margin: 0; border-radius: 1px; background: var(--text); transform: rotate(45deg); }
 .pg-swaps-btn { white-space: nowrap; position: relative; display: inline-flex; align-items: center; gap: var(--s2); height: 56px; padding: 0 var(--s1); background: none; border: 0; color: var(--quiet); font: 500 14px/1 var(--sans); cursor: pointer; transition: color var(--t-fast) var(--ease); }
 .pg-swaps-btn:hover { color: var(--text); }
@@ -805,7 +807,7 @@ body.program.on-swap .foot { display: none; }
 @keyframes breathe { 0%, 100% { box-shadow: 0 0 0 3px rgba(230, 237, 234, .08); } 50% { box-shadow: 0 0 0 6px rgba(230, 237, 234, .18); } }
 @media (max-width: 559px) { .sc-progress { margin-bottom: var(--s5); } .sc-progress li { font-size: 11px; } }
 /* the headline: 24 px, the coin names in it keep the headline's colour (a coin is coloured where it is data), a mint tick before it once the swap is done */
-.sc-head { margin: 0; font: 600 24px/1.2 var(--sans); letter-spacing: -.015em; text-wrap: balance; }
+.sc-head { margin: 0; font: 600 24px/1.2 var(--display); letter-spacing: -.015em; text-wrap: balance; }
 .sc-head .c-noid, .sc-head .c-eth { color: inherit; }
 .sc-head .ic { display: inline-block; width: 22px; height: 22px; margin-right: var(--s3); vertical-align: -3px; color: var(--safe); stroke-width: 2; }
 @media (max-width: 559px) { .sc-head { font-size: 21px; } }
@@ -836,7 +838,7 @@ body.program.on-swap .foot { display: none; }
 .sc-act .wallet-funding { gap: var(--s4); }
 .sc-part { display: grid; gap: var(--s3); min-width: 0; padding-top: var(--s4); border-top: 1px solid var(--rule); }
 .sc-part:first-child { padding-top: 0; border-top: 0; }
-.sc-part h3 { display: flex; align-items: center; gap: var(--s3); font: 600 15px/1.4 var(--sans); }
+.sc-part h3 { display: flex; align-items: center; gap: var(--s3); font: 600 15px/1.4 var(--display); }
 .sc-part h3 .n { display: grid; place-items: center; flex: none; width: 22px; height: 22px; border: 1px solid var(--rule-2); border-radius: 50%; font: 500 12px/1 var(--mono); color: var(--quiet); }
 .sc-part h3 .chip { margin-left: var(--s1); font-weight: 500; }
 /* a file to hand over, or to choose */
@@ -990,7 +992,7 @@ body.program.on-swap main > * { min-width: 0; }
 .pg-details-body .block { margin-top: var(--s6); }
 /* a section: a 13.5 px heading with its hint on the right, and one strong hairline under it */
 .pg-details-body .card-head { margin: 0; padding-bottom: var(--s2); border-bottom: 1px solid var(--rule-2); align-items: baseline; }
-.pg-details-body .card-head h2, .pg-details-body .due h2, .pg-details-body .fold > summary h2 { font: 600 13.5px/1.3 var(--sans); letter-spacing: 0; }
+.pg-details-body .card-head h2, .pg-details-body .due h2, .pg-details-body .fold > summary h2 { font: 600 13.5px/1.3 var(--display); letter-spacing: 0; }
 .pg-details-body .card-head .right { font-size: 12.5px; color: var(--faint); }
 .pg-details-body .card-head .right .chip { font-weight: 400; color: var(--faint); }
 .pg-details-body .card-head .right .chip::before { display: none; }
@@ -1176,7 +1178,7 @@ body.program.on-practice .foot { display: none; }
 .pr-wait .left { font-family: var(--mono); }
 .sc-offer-first { margin-top: 0; margin-bottom: var(--s3); padding: var(--s3); border: 1px solid var(--rule-2); border-left: 3px solid var(--accent, currentColor); border-radius: 6px; }
 .sc-backup { margin-top: var(--s4); padding-top: var(--s3); border-top: 1px solid var(--rule); display: grid; gap: var(--s2); }
-.sc-backup-head { font-size: 14px; font-weight: 600; margin: 0; }
+.sc-backup-head { font-family: var(--display); font-size: 14px; font-weight: 600; margin: 0; }
 .sc-backup-msg { font-size: 13px; color: var(--warn); }
 .pg-restore { display: grid; gap: var(--s3); }
 

@@ -1,6 +1,8 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("crypto");
+const fs = require("fs");
 const http = require("http");
 const path = require("path");
 const { createServer, parseArgs, runnerConfig, hostOk } = require("../server");
@@ -113,19 +115,19 @@ test("static files: the page and its three modules; nothing else from the app fo
       const t = (await raw(port, { path: p })).text;
       assert.ok(!/(^|[^a-z])(https?:)?\/\/(?!127\.0\.0\.1|localhost)[a-z0-9.-]+\.[a-z]{2,}/i.test(t.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "")), `${p}: no external request`);
     }
-    // the two typefaces come from this server and from nowhere else; nothing else of the fonts folder is served
+    // the three typefaces come from this server and from nowhere else; nothing else of the fonts folder is served
     {
       const r = await raw(port, { path: "/mark.svg" });
       assert.equal(r.status, 200, "/mark.svg");
       assert.match(r.headers["content-type"], /^image\/svg\+xml$/);
       assert.ok(!/<script|\son[a-z]+=|href=/i.test(r.text), "the mark is a plain drawing: no script, no handler, no link");
     }
-    for (const p of ["/fonts/SpaceGrotesk-wght.woff2", "/fonts/JetBrainsMono-wght.woff2"]) {
+    for (const p of ["/fonts/InterVariable.woff2", "/fonts/SpaceGrotesk-wght.woff2", "/fonts/JetBrainsMono-wght.woff2"]) {
       const r = await raw(port, { path: p });
       assert.equal(r.status, 200, p);
       assert.match(r.headers["content-type"], /^font\/woff2$/, p);
     }
-    for (const p of ["/fonts/", "/fonts/README.md", "/fonts/SpaceGrotesk-OFL.txt", "/fonts/..%2Fserver.js"]) assert.equal((await raw(port, { path: p })).status, 404, p);
+    for (const p of ["/fonts/", "/fonts/README.md", "/fonts/Inter-OFL.txt", "/fonts/SpaceGrotesk-OFL.txt", "/fonts/JetBrainsMono-OFL.txt", "/fonts/..%2Fserver.js"]) assert.equal((await raw(port, { path: p })).status, 404, p);
     for (const p of ["/server.js", "/lib/runner.js", "/lib/secrets.js", "/test/helpers.js", "/swaps.json", "/..%2Fserver.js", "/mock/run-1.json"]) assert.equal((await raw(port, { path: p })).status, 404, p);
   });
 });
@@ -230,4 +232,32 @@ test("the read-only runner is told the run number (from the folder name, or --ru
   assert.equal(b.runner.cfg.runNumber, 12);
   // no run number can be derived: no silent fallback to the helpers' default run (4); the runner is not started
   assert.throws(() => createServer({ ...BASE, runDirs: ["//wsl.localhost/Ubuntu-24.04/home/u/copy"], allowRunReadonly: true }), /no run number can be derived/);
+});
+
+test("static typography integrity: all three woff2 fonts referenced in operator.css exist with pinned SHA-256 digests and Inter/--display split", () => {
+  const css = fs.readFileSync(path.join(APP, "operator.css"), "utf8");
+  const pinnedWoff2 = {
+    "InterVariable.woff2": "693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3",
+    "SpaceGrotesk-wght.woff2": "8e085aa438094f11487a836652edd5c054fa6a96f63fc7c282105ee3a4b08c07",
+    "JetBrainsMono-wght.woff2": "31ec365b93e4bad6f202ce23352a56d01ca4462b2afc782ed2cf6fa42ca9ac0e",
+  };
+  const refs = [...css.matchAll(/url\("\/fonts\/([^"]+)"\)/g)].map((m) => m[1]);
+  assert.deepEqual([...refs].sort(), Object.keys(pinnedWoff2).sort(), "operator.css must reference exactly the 3 pinned woff2 font files");
+  const sha256 = (file) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  for (const [name, want] of Object.entries(pinnedWoff2)) {
+    const file = path.join(APP, "fonts", name);
+    assert.equal(fs.existsSync(file), true, `${name} must exist in ui/app/fonts/`);
+    assert.equal(sha256(file), want, `${name} SHA-256 must match pinned digest`);
+  }
+  const interOfl = path.join(APP, "fonts", "Inter-OFL.txt");
+  assert.equal(fs.existsSync(interOfl), true, "Inter-OFL.txt must exist in ui/app/fonts/");
+  assert.equal(sha256(interOfl), "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a", "Inter-OFL.txt SHA-256 must match pinned digest");
+  assert.match(css, /@font-face\s*\{\s*font-family:\s*"Inter";\s*src:\s*url\("\/fonts\/InterVariable\.woff2"\)\s*format\("woff2"\);/);
+  assert.match(css, /--sans:\s*"Inter",\s*system-ui,\s*"Segoe UI",\s*sans-serif;/);
+  assert.match(css, /--display:\s*"Space Grotesk",\s*var\(--sans\);/);
+  assert.match(css, /--mono:\s*"JetBrains Mono",/);
+  assert.match(css, /h1,\s*h2,\s*h3(?:,\s*h4)?\s*\{[^}]*font-family:\s*var\(--display\);/);
+  assert.match(css, /\.wordmark\s*\{[^}]*font-family:\s*var\(--display\);/);
+  assert.match(css, /\.pg-brand \.wordmark\s*\{[^}]*var\(--display\)/);
+  assert.match(css, /\.sc-head\s*\{[^}]*var\(--display\)/);
 });

@@ -97,8 +97,9 @@ const STATIC = {
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
-  // the operator page's two typefaces, served from here because the content policy allows no other origin (ui/app/fonts/README.md)
+  // the operator page's three typefaces, served from here because the content policy allows no other origin (ui/app/fonts/README.md)
   "/mark.svg": ["mark.svg", "image/svg+xml"],
+  "/fonts/InterVariable.woff2": ["fonts/InterVariable.woff2", "font/woff2"],
   "/fonts/SpaceGrotesk-wght.woff2": ["fonts/SpaceGrotesk-wght.woff2", "font/woff2"],
   "/fonts/JetBrainsMono-wght.woff2": ["fonts/JetBrainsMono-wght.woff2", "font/woff2"],
 };
