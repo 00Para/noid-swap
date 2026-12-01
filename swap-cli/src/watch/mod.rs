@@ -11,6 +11,7 @@
 //! which also reaches `https://`), and `record::RecordingRpc` (wraps any of them and
 //! writes what was exchanged as a fixture file that `FixtureRpc` replays).
 
+pub mod btc;
 pub mod eth;
 pub mod exec;
 pub mod http;

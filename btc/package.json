@@ -6,6 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
+    "test:regtest": "node scripts/regtest-e2e.js",
     "demo": "node scripts/demo.js",
     "secret": "node src/secret.js"
   },

@@ -41,6 +41,61 @@ pub struct HttpUrl {
     pub path: String,
 }
 
+/// Redact credentials, path, query, fragment, and control bytes from a URL before placing it in an error message.
+pub(crate) fn redact_url_for_error(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return "<redacted-url>".into();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted-url>".into();
+    };
+    if scheme.is_empty()
+        || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return "<redacted-url>".into();
+    }
+    // Fail closed if `@` appears after any path/query/fragment/backslash delimiter (e.g. `#`/`?`/`/` inside a password).
+    let first_delim = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    if rest[first_delim..].contains('@') {
+        return "<redacted-url>".into();
+    }
+    let authority = &rest[..first_delim];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return "<redacted-url>".into();
+    }
+    // Validate host[:port] syntax strictly so malformed `user:SECRET/path` or `host:APIKEY`
+    // never echoes a secret in place of a hostname/port.
+    let valid_host_port = if let Some(inner) = host_port.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((h, after)) if h.parse::<Ipv6Addr>().is_ok() => {
+                after.is_empty()
+                    || after
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            }
+            _ => false,
+        }
+    } else if host_port.contains(['[', ']']) {
+        false
+    } else {
+        let (h, p_ok) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            None => (host_port, true),
+        };
+        !h.is_empty()
+            && p_ok
+            && !h.contains(':')
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    if !valid_host_port {
+        return "<redacted-url>".into();
+    }
+    format!("{}://{host_port}", scheme.to_ascii_lowercase())
+}
+
 impl HttpUrl {
     /// Parse an `http://host[:port][/path]` URL for the built-in plain-HTTP client.
     pub fn parse(url: &str) -> Result<Self, RpcError> {
@@ -54,7 +109,8 @@ impl HttpUrl {
     }
 
     fn parse_inner(url: &str, allow_https: bool) -> Result<Self, RpcError> {
-        let bad = |why: &str| RpcError::Transport(format!("unsupported url {url:?}: {why}"));
+        let safe = redact_url_for_error(url);
+        let bad = |why: &str| RpcError::Transport(format!("unsupported url {safe:?}: {why}"));
         if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(bad("url contains control bytes"));
         }
@@ -91,6 +147,9 @@ impl HttpUrl {
         };
         if authority.contains('@') {
             return Err(bad("credentials in the url are not supported"));
+        }
+        if authority.contains('\\') {
+            return Err(bad("backslash in url authority is not supported"));
         }
         let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
             let (host, after) = inner.split_once(']').ok_or_else(|| bad("unterminated [ipv6]"))?;
@@ -720,6 +779,41 @@ mod tests {
         ] {
             assert!(HttpUrl::parse_web(bad).is_err(), "parse_web must reject {bad:?}");
         }
+        // MEDIUM-5: parse errors must redact userinfo, path, and query tokens.
+        for secret_url in [
+            "http://alice:SUPERSECRET@127.0.0.1:8545/api?token=TOK999",
+            "https://rpc.example.com/v2/APIKEY12345?key=SECRETQUERY",
+            "http://127.0.0.1:99999/SECRET_PATH?auth=SECRET_Q",
+        ] {
+            let err = HttpUrl::parse(secret_url).unwrap_err().to_string();
+            assert!(!err.contains("SUPERSECRET"), "{err}");
+            assert!(!err.contains("TOK999"), "{err}");
+            assert!(!err.contains("APIKEY12345"), "{err}");
+            assert!(!err.contains("SECRETQUERY"), "{err}");
+            assert!(!err.contains("SECRET_PATH"), "{err}");
+            assert!(!err.contains("SECRET_Q"), "{err}");
+        }
+        // Also confirm `parse_web` & `redact_url_for_error` redact malformed userinfo, empty scheme, backslash paths, and empty host!
+        for secret_url in [
+            "https://alice:SUPERSECRET@rpc.example.com/v2/KEY123?tok=TOK",
+            "https://alice:SUPERSECRET#1@rpc.example.com/",
+            "https://alice:SUPERSECRET?x=1@rpc.example.com/",
+            "https://alice:SUPERSECRET/api",
+            "https://host:APIKEY123/api",
+            "://SECRET_TOKEN/path",
+            "https://rpc.example.com\\v2\\APIKEY123",
+        ] {
+            let err = HttpUrl::parse_web(secret_url).unwrap_err().to_string();
+            assert!(!err.contains("SUPERSECRET"), "{err}");
+            assert!(!err.contains("KEY123"), "{err}");
+            assert!(!err.contains("TOK"), "{err}");
+            assert!(!err.contains("APIKEY123"), "{err}");
+            assert!(!err.contains("SECRET_TOKEN"), "{err}");
+        }
+        assert_eq!(redact_url_for_error("https:///"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://user:pass@/"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("://SECRET/path"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://rpc.example.com\\v2\\APIKEY"), "https://rpc.example.com");
     }
 
     #[test]

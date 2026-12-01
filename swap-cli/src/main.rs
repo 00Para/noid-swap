@@ -166,6 +166,7 @@ const USAGE: &str = "usage:
   swap-cli proof-pool status|add|pop-check|prune [...]                     (encrypted pre-proved equivalence proof pool with T9 anti-reuse; run with -h for flags)
   swap-cli noid-mempool-diag [...]                                         (secondary non-authoritative contract mempool propagation diagnostic; run with -h for flags)
   swap-cli maker init|check|tick|run|status [...]                          (headless automated market maker daemon; dry-run by default; run with -h for flags)
+  swap-cli btc gates|new-alice|new-bob|verify-equiv|btckey|secret|intent|tick|claim [...] (Bitcoin <-> NOID swaps; run with -h for flags)
   --transport tcp   built-in http:// client (default; no TLS)
   --transport curl  spawn curl (default /mnt/c/Windows/System32/curl.exe in WSL, else `curl`); also https://
   Plain http:// is accepted only to 127.0.0.1, localhost or [::1]; any other host needs https:// with --transport curl, or --allow-plain-http.
@@ -228,6 +229,9 @@ fn run(args: &[String]) -> Res<()> {
     }
     if cmd == "maker" {
         return swap_cli::maker::cli::run_maker_cmd(&args[1..]);
+    }
+    if cmd == "btc" {
+        return swap_cli::btc_cli::run(&args[1..]);
     }
     let (positional, flags) = parse_flags(&args[1..])?;
     match cmd.as_str() {
