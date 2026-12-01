@@ -30,13 +30,14 @@ use crate::watch::{FixtureRpc, JsonRpc};
 
 use super::config::{MakerAsset, MakerChain, MakerConfig, MakerMode};
 use super::daemon::{
-    ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs, MakerTickReport,
+    format_active_swap_checks, ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs,
+    MakerTickReport,
 };
 use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed, QuoteLevel};
 use super::state::MakerState;
 use super::watchers::{
-    normalize_eth_address, poll_eth_chain_health, poll_sol_chain_health,
-    PINNED_ETH_MAINNET_HTLC_ADDR,
+    normalize_eth_address, poll_eth_chain_health_for_plan, poll_sol_chain_health, EthHtlcCheckPlan,
+    PINNED_ETH_MAINNET_ERC20_HTLC_ADDR, PINNED_ETH_MAINNET_HTLC_ADDR,
 };
 use super::{MAX_NOID_DUAL_TIP_DIFF, MIN_NOID_DUST_MICRO};
 
@@ -70,7 +71,7 @@ const MAKER_USAGE: &str = "usage:
   swap-cli maker tick --config FILE --state STATE
                       (--price-fixture FILE | --price-url URL)
                       (--noid-fixture FILE [--noid-fixture-2 FILE] | --noid-rpc URL [--noid-rpc-2 URL])
-                      [--eth-rpc URL [--eth-rpc-2 URL] [--eth-rpc2-is-remote] [--eth-htlc-addr 0x...]]
+                      [--eth-rpc URL [--eth-rpc-2 URL] [--eth-rpc2-is-remote] [--eth-htlc-addr 0x...] [--eth-erc20-htlc-addr 0x...]]
                       [--sol-rpc URL [--sol-rpc-2 URL] [--sol-rpc2-is-remote] [--sol-program-id BASE58] [--sol-genesis-hash BASE58]]
                       [--preflight-fixture FILE (fixtures only)] [--chain-health-fixture FILE (fixtures only)]
                       [--quotes-out FILE] [--t21-share-bps N] [--t21-marker-tripped] [--proof-pool-ready N]
@@ -878,6 +879,7 @@ struct TickSources {
     eth_rpc: Option<String>,
     eth_rpc_2: Option<String>,
     eth_htlc_addr: Option<String>,
+    eth_erc20_htlc_addr: Option<String>,
     sol_rpc: Option<String>,
     sol_rpc_2: Option<String>,
     sol_program_id: Option<String>,
@@ -950,6 +952,7 @@ const TICK_VALUE_FLAGS: &[&str] = &[
     "eth-rpc",
     "eth-rpc-2",
     "eth-htlc-addr",
+    "eth-erc20-htlc-addr",
     "sol-rpc",
     "sol-rpc-2",
     "sol-program-id",
@@ -1027,6 +1030,17 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         Some(raw) => Some(normalize_eth_address("--eth-htlc-addr", raw)?),
         None => None,
     };
+    let eth_erc20_htlc_addr = match opt_flag(flags, "eth-erc20-htlc-addr") {
+        Some(raw) => Some(normalize_eth_address("--eth-erc20-htlc-addr", raw)?),
+        None => None,
+    };
+    if let (Some(nat), Some(erc)) = (&eth_htlc_addr, &eth_erc20_htlc_addr) {
+        if nat == erc {
+            return Err(format!(
+                "--eth-htlc-addr and --eth-erc20-htlc-addr must refer to distinct contracts (both set to {nat})"
+            ));
+        }
+    }
     let sol_rpc = opt_flag(flags, "sol-rpc").map(str::to_string);
     let sol_rpc_2 = opt_flag(flags, "sol-rpc-2").map(str::to_string);
     let sol_program_id = match opt_flag(flags, "sol-program-id") {
@@ -1216,6 +1230,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         eth_rpc,
         eth_rpc_2,
         eth_htlc_addr,
+        eth_erc20_htlc_addr,
         sol_rpc,
         sol_rpc_2,
         sol_program_id,
@@ -1315,6 +1330,20 @@ fn validate_sources_against_config(src: &TickSources, config: &MakerConfig) -> R
         }
     }
 
+    if let (Some(pinned), Some(given)) = (
+        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
+        &src.eth_erc20_htlc_addr,
+    ) {
+        if enabled.contains(&MakerChain::EthMainnet) {
+            let p_norm = normalize_eth_address("pinned_eth_mainnet_erc20_htlc_addr", pinned)?;
+            if given != &p_norm {
+                return Err(format!(
+                    "--eth-erc20-htlc-addr {given} cannot override pinned eth-mainnet ERC-20 HTLC address {p_norm}"
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1364,11 +1393,17 @@ fn gather_tick_inputs(
                         Some(u2) => Some(open_json_rpc(&src.net, "Ethereum", u2)?),
                         None => None,
                     };
-                    let ch = poll_eth_chain_health(
+                    let (check_native, check_erc20) = config.eth_chain_asset_modes(chain);
+                    let ch = poll_eth_chain_health_for_plan(
                         chain,
                         rpc1.as_ref(),
                         rpc2.as_deref(),
-                        src.eth_htlc_addr.as_deref(),
+                        EthHtlcCheckPlan {
+                            check_native,
+                            native_htlc_addr: src.eth_htlc_addr.as_deref(),
+                            check_erc20,
+                            erc20_htlc_addr: src.eth_erc20_htlc_addr.as_deref(),
+                        },
                         now_unix,
                         require_dual,
                         &raw_eth_urls,
@@ -1580,6 +1615,46 @@ fn compare_noid_dual(
     (issues.is_empty(), issues)
 }
 
+/// Persist `MakerState` (if `--write`) and export `--quotes-out` (if configured).
+///
+/// Safety invariant (`[M-4]`): whenever `report.halted` is `true`, the halted withdrawal
+/// snapshot is ALWAYS attempted on `--quotes-out` before (and regardless of) `state.save`
+/// failing, combining errors if both fail so a transient state-file I/O error never leaves
+/// stale `halted: false` live quotes on disk.
+fn persist_tick_outputs(
+    src: &TickSources,
+    state: &MakerState,
+    report: &MakerTickReport,
+    generated_at: u64,
+) -> Res<()> {
+    if report.halted {
+        let quotes_res = match &src.quotes_out {
+            Some(qpath) => write_quotes_snapshot(qpath, report, generated_at),
+            None => Ok(()),
+        };
+        let state_res = if src.write {
+            state.save(&src.state_path)
+        } else {
+            Ok(())
+        };
+        return match (state_res, quotes_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(se), Ok(())) => Err(se),
+            (Ok(()), Err(qe)) => Err(qe),
+            (Err(se), Err(qe)) => Err(format!(
+                "{se}; additionally failed to write halted --quotes-out snapshot: {qe}"
+            )),
+        };
+    }
+    if src.write {
+        state.save(&src.state_path)?;
+    }
+    if let Some(qpath) = &src.quotes_out {
+        write_quotes_snapshot(qpath, report, generated_at)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- maker tick
 
 fn cmd_tick(args: &[String]) -> Res<()> {
@@ -1616,12 +1691,7 @@ fn cmd_tick(args: &[String]) -> Res<()> {
         }
     };
     let report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
-    if src.write {
-        state.save(&src.state_path)?;
-    }
-    if let Some(qpath) = &src.quotes_out {
-        write_quotes_snapshot(qpath, &report, inputs.now_unix)?;
-    }
+    persist_tick_outputs(&src, &state, &report, inputs.now_unix)?;
     print_json(&report)
 }
 
@@ -1643,6 +1713,7 @@ fn synthetic_error_report(
     state: &mut MakerState,
     err: String,
 ) -> MakerTickReport {
+    let active_swap_checks = format_active_swap_checks(state);
     let mut seen = HashSet::with_capacity(state.active_quotes.len());
     let mut withdraw_quote_ids = Vec::with_capacity(state.active_quotes.len());
     for q in &state.active_quotes {
@@ -1670,7 +1741,7 @@ fn synthetic_error_report(
         open_noid_micro: state.open_noid_micro().unwrap_or(u64::MAX),
         planned_quotes: Vec::new(),
         withdraw_quote_ids,
-        active_swap_checks: Vec::new(),
+        active_swap_checks,
         simulated: true,
     }
 }
@@ -1729,9 +1800,11 @@ fn cmd_run(args: &[String]) -> Res<()> {
 
     loop {
         let (report, generated_at, kill_hit) = match gather_tick_inputs(&src, &config, &state) {
-            Ok(inputs) => {
-                let kill = config.kill_switch_file_present() || inputs.kill_switch_active;
+            Ok(mut inputs) => {
+                let kill_before = config.kill_switch_file_present() || inputs.kill_switch_active;
+                inputs.kill_switch_active = kill_before;
                 let rep = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+                let kill = kill_before || (rep.halted && config.kill_switch_file_present());
                 (rep, inputs.now_unix, kill)
             }
             Err(e) => {
@@ -1741,12 +1814,7 @@ fn cmd_run(args: &[String]) -> Res<()> {
                 (rep, src.now_override.unwrap_or_else(system_now_unix), kill)
             }
         };
-        if src.write {
-            state.save(&src.state_path)?;
-        }
-        if let Some(qpath) = &src.quotes_out {
-            write_quotes_snapshot(qpath, &report, generated_at)?;
-        }
+        persist_tick_outputs(&src, &state, &report, generated_at)?;
         ticks_executed += 1;
         if report.halted {
             halted_ticks += 1;
@@ -1769,6 +1837,19 @@ fn cmd_run(args: &[String]) -> Res<()> {
             break;
         }
         if interval_secs > 0 && sleep_watching_kill_switch(&config, interval_secs) {
+            let rep = synthetic_error_report(
+                &config,
+                &mut state,
+                "kill switch file present on disk: quoting and new locks halted".to_string(),
+            );
+            let generated_at = src.now_override.unwrap_or_else(system_now_unix);
+            persist_tick_outputs(&src, &state, &rep, generated_at)?;
+            ticks_executed += 1;
+            halted_ticks += 1;
+            if recent_reports.len() == MAX_RETAINED_RUN_REPORTS {
+                recent_reports.pop_front();
+            }
+            recent_reports.push_back(rep);
             stopped_reason = "kill_switch".to_string();
             break;
         }

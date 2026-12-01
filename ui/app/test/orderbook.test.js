@@ -442,11 +442,10 @@ test("5. Solana v3 cross-checked invite, Mainnet fail-closed, Devnet USDT refusa
     );
   }
 
-  // USDT strictly refused on sol/devnet, sol/localnet, eth/sepolia.
+  // USDT strictly refused on sol/devnet and sol/localnet (Solana USDT is mainnet-only).
   for (const [chain, network, addr] of [
     ["sol", "devnet", SOL_MAKER_BOB],
     ["sol", "localnet", SOL_MAKER_BOB],
-    ["eth", "sepolia", ETH_BOB_CHECK],
   ]) {
     assert.throws(
       () =>
@@ -1704,4 +1703,148 @@ test("14. [LOW-1..3] & [INFO-2] normalized busy guard, uniform Promise rejection
     (e) => e instanceof ob.OrderbookError && e.code === "PARTIAL_FILL_WITH_FIXED_INVITE",
   );
   assert.ok(ob.previewOrder(makeOrderParams({ invite: ethCode, min_noid_micro: "10000000" })).digest);
+});
+
+// ------------------------------------------------------------------ 15. Step 3B Audit (H-1, L-1, L-2, I-5)
+
+test("15. [H-1, L-1, L-2, I-5] eth/sepolia USDT alignment, multi-pair grouping & spread suppression, allowReplaceClosed & atomic expectedD", async () => {
+  const SEPOLIA_USDT = "0x1adE36a1905c705CE492c4889c0509D4F2e64467";
+
+  // [H-1] eth/sepolia USDT matches swapform.js & params.rs (SepoliaMockUSDT, 6 dec, cap 25_000_000n, USDT before USDC).
+  const sepAssets = Object.keys(ob.CHAIN_SPECS.eth.networks.sepolia.assets);
+  assert.deepEqual(sepAssets, ["ETH", "USDT", "USDC"]);
+  assert.equal(ob.CHAIN_SPECS.eth.networks.sepolia.assets.USDT.tokenAddress, SEPOLIA_USDT);
+  assert.equal(ob.CHAIN_SPECS.eth.networks.sepolia.assets.USDT.maxQuoteUnits, 25_000_000n);
+  const sepUsdtPreview = ob.previewOrder(
+    makeOrderParams({
+      chain: "eth",
+      network: "sepolia",
+      asset: "USDT",
+      noid_micro: "10000000",
+      quote_units: "25000000",
+    }),
+  );
+  assert.equal(sepUsdtPreview.asset, "USDT");
+  assert.equal(sepUsdtPreview.quote_amount, "25");
+  assert.ok(sepUsdtPreview.warnings.some((w) => /Tether/i.test(w)));
+
+  // Collision with SepoliaMockUSDT token address is refused (ADDRESS_COLLISION).
+  assert.throws(
+    () =>
+      ob.previewOrder(
+        makeOrderParams({
+          chain: "eth",
+          network: "sepolia",
+          asset: "USDT",
+          quote_units: "1000000",
+          maker_quote_addr: SEPOLIA_USDT,
+        }),
+      ),
+    (e) => e instanceof ob.OrderbookError && e.code === "ADDRESS_COLLISION",
+  );
+
+  // [L-1] Multi-pair snapshot groups by (chain, network, asset) before sorting and suppresses mid/spread/crossed.
+  const ethBid = ob.buildOrderEvent({
+    ...makeOrderParams({ chain: "eth", network: "sepolia", asset: "ETH", noid_micro: "10000000", quote_units: "1000000000000000" }),
+    secret: note.generateSecretKey(),
+    now: NOW,
+    powBits: 4,
+  });
+  const usdcBid = ob.buildOrderEvent({
+    ...makeOrderParams({ chain: "eth", network: "sepolia", asset: "USDC", noid_micro: "10000000", quote_units: "500000" }),
+    secret: note.generateSecretKey(),
+    now: NOW,
+    powBits: 4,
+  });
+  const ethAsk = ob.buildOrderEvent({
+    ...makeOrderParams({
+      side: "sell-noid",
+      chain: "eth",
+      network: "sepolia",
+      asset: "ETH",
+      noid_micro: "10000000",
+      quote_units: "1000000000000000",
+      maker_noid: ALICE_NOID,
+      maker_quote_addr: ETH_ALICE_CHECK,
+    }),
+    secret: note.generateSecretKey(),
+    now: NOW,
+    powBits: 4,
+  });
+  const multiSnap = ob.aggregateOrderbook([usdcBid, ethBid, ethAsk], { now: NOW + 10, minPowBits: 4 });
+  // Grouped deterministically by (chain, network, asset): ETH before USDC (never comparing 10^15 wei against 5e5 micro-USDC!)
+  assert.deepEqual(
+    multiSnap.bids.map((b) => b.asset),
+    ["ETH", "USDC"],
+  );
+  assert.equal(multiSnap.midPriceScaled, null);
+  assert.equal(multiSnap.spreadBps, null);
+  assert.equal(multiSnap.crossed, false);
+
+  // Single-pair snapshot (filtered) still computes exact mid/spread/crossed.
+  const singleSnap = ob.aggregateOrderbook([usdcBid, ethBid, ethAsk], {
+    chain: "eth",
+    network: "sepolia",
+    asset: "ETH",
+    now: NOW + 10,
+    minPowBits: 4,
+  });
+  assert.equal(singleSnap.crossed, true);
+  assert.equal(singleSnap.spreadBps, 0);
+  assert.ok(singleSnap.midPriceScaled > 0n);
+
+  // [L-2] allowReplaceClosed: true permits replacing confirmed closed sidecar, still refuses pending-close or open;
+  // default allowReplaceClosed: false keeps refusing closed sidecar replacement.
+  let clock = NOW;
+  let relayAccepted = 3;
+  const dirStrict = tmpDir();
+  const dirGlobal = tmpDir();
+  const makePoster = (allowReplaceClosed) =>
+    ob.createOrderbookPoster({
+      publish: async () => ({ accepted: relayAccepted, total: 3 }),
+      now: () => clock,
+      powBits: 4,
+      allowReplaceClosed,
+    });
+  const pStrict = makePoster(false);
+  const pGlobal = makePoster(true);
+  const order = makeOrderParams({ chain: "eth", network: "sepolia", asset: "USDT", noid_micro: "10000000", quote_units: "1000000" });
+  const pv = ob.previewOrder(order);
+
+  // Strict poster refuses replacing closed sidecar before expiry
+  const s1 = await pStrict.post({ dir: dirStrict, order, confirm: pv.digest });
+  clock += 30;
+  await pStrict.setStatus({ dir: dirStrict, status: "closed", withdraw: true, expectedD: s1.d });
+  await assert.rejects(
+    () => pStrict.post({ dir: dirStrict, order, confirm: pv.digest }),
+    (e) => e instanceof ob.OrderbookError && e.code === "ALREADY_CLOSED",
+  );
+
+  // Global poster (allowReplaceClosed: true):
+  const g1 = await pGlobal.post({ dir: dirGlobal, order, confirm: pv.digest });
+  // [I-5] Wrong expectedD inside setStatus is rejected 409 ORDER_MISMATCH inside the per-directory lock
+  await assert.rejects(
+    () => pGlobal.setStatus({ dir: dirGlobal, status: "closed", withdraw: true, expectedD: "0".repeat(32) }),
+    (e) => e instanceof ob.OrderbookError && e.code === "ORDER_MISMATCH",
+  );
+  // Pending close (0 relays accepted -> published_status !== "closed") still blocks replacement!
+  relayAccepted = 0;
+  clock += 30;
+  const pendingClose = await pGlobal.setStatus({ dir: dirGlobal, status: "closed", withdraw: true, expectedD: g1.d });
+  assert.equal(pendingClose.pending, true);
+  assert.equal(pendingClose.accepted, 0);
+  await assert.rejects(
+    () => pGlobal.post({ dir: dirGlobal, order, confirm: pv.digest }),
+    (e) => e instanceof ob.OrderbookError && e.code === "ALREADY_CLOSED",
+  );
+  // Confirmed close (accepted > 0 -> published_status === "closed") allows posting a fresh order!
+  relayAccepted = 3;
+  clock += 30;
+  const confirmedClose = await pGlobal.setStatus({ dir: dirGlobal, status: "closed", withdraw: true, expectedD: g1.d });
+  assert.equal(confirmedClose.pending, false);
+  assert.equal(confirmedClose.published_status, "closed");
+  clock += 30;
+  const g2 = await pGlobal.post({ dir: dirGlobal, order, confirm: pv.digest });
+  assert.equal(g2.status, "open");
+  assert.notEqual(g2.d, g1.d);
 });

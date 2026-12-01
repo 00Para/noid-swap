@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,10 +31,12 @@ use swap_cli::maker::state::{
     ActiveQuoteRecord, MakerState, OpenMakerSwap, MAKER_STATE_VERSION, MAX_STATE_FILE_BYTES,
 };
 use swap_cli::maker::{
-    is_pinned_eth_htlc_code_hash_for_chain, poll_eth_chain_health, poll_sol_chain_health,
-    DEFAULT_ETH_SEPOLIA_HTLC_ADDR, MIN_NOID_DUST_MICRO, PINNED_ETH_MAINNET_HTLC_ADDR, PRICE_SCALE,
+    is_pinned_eth_erc20_htlc_code_hash, is_pinned_eth_htlc_code_hash_for_chain,
+    poll_eth_chain_health, poll_eth_chain_health_for_plan, poll_sol_chain_health, EthHtlcCheckPlan,
+    DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR, DEFAULT_ETH_SEPOLIA_HTLC_ADDR, MIN_NOID_DUST_MICRO,
+    PINNED_ETH_MAINNET_ERC20_HTLC_ADDR, PINNED_ETH_MAINNET_HTLC_ADDR, PRICE_SCALE,
 };
-use swap_cli::params::{HTLC_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
+use swap_cli::params::{HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
 use swap_cli::sol_params::{
     BPF_LOADER_UPGRADEABLE_ID, BPF_LOADER_UPGRADEABLE_ID_B58, DEVNET_GENESIS_HASH,
     MAINNET_GENESIS_HASH, SOLANA_RENT_EXEMPT_ZERO_BYTES,
@@ -326,16 +329,28 @@ fn config_asset_chain_allowlists_and_solana_mainnet_fail_closed() {
         "{err}"
     );
 
-    for chain in [
-        MakerChain::SolDevnet,
-        MakerChain::SolRehearsal,
-        MakerChain::EthSepolia,
-    ] {
+    for chain in [MakerChain::SolDevnet, MakerChain::SolRehearsal] {
         let mut cfg = sample_config(MakerChain::EthRehearsal, MakerAsset::Eth);
         cfg.markets[0].chain = chain;
         cfg.markets[0].asset = MakerAsset::Usdt;
         let err = cfg.validate().unwrap_err();
         assert!(err.contains("USDT"), "expected USDT refusal on {chain}: {err}");
+    }
+
+    // v0.3.0 allowlists USDT and USDC on EthMainnet, EthSepolia, and EthRehearsal.
+    for eth_chain in [
+        MakerChain::EthMainnet,
+        MakerChain::EthSepolia,
+        MakerChain::EthRehearsal,
+    ] {
+        for asset in [MakerAsset::Usdt, MakerAsset::Usdc] {
+            let mut cfg = sample_config(eth_chain, asset);
+            cfg.risk.require_dual_rpc = true;
+            assert!(
+                cfg.validate().is_ok(),
+                "v0.3.0 must allow {asset} on {eth_chain}"
+            );
+        }
     }
 
     for eth_chain in [
@@ -4251,4 +4266,1204 @@ fn stage3_audit_info1_info2_unconditional_sol_mainnet_genesis_and_tick_error_wit
             .any(|r| r.as_str().is_some_and(|s| s.contains("--noid-fixture"))),
         "{qv}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Step 3A: v0.3.0 HTLCPoseidonERC20 Pin Parity + 4-Tick Live Maker Run Soak
+// ---------------------------------------------------------------------------
+
+fn load_eth_artifact_deployed_bytecode(rel_path: &str, expected_hash: &[u8; 32]) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "expected compiled Hardhat artifact at {} (run `npx hardhat compile` in eth/): {e}",
+            path.display()
+        )
+    });
+    let artifact: Value = serde_json::from_str(&text).expect("valid Hardhat artifact JSON");
+    let code = artifact["deployedBytecode"]
+        .as_str()
+        .expect("artifact has deployedBytecode")
+        .to_string();
+    let bytes = hex::decode(code.trim_start_matches("0x")).expect("deployedBytecode is hex");
+    assert_eq!(
+        swap_cli::watch::eth::keccak256(&bytes),
+        *expected_hash,
+        "artifact bytecode keccak256 mismatch for {rel_path}"
+    );
+    code
+}
+
+#[test]
+fn stage3_v030_erc20_dual_rpc_and_multitick_live_run_soak() {
+    let v2_code = load_eth_artifact_deployed_bytecode(
+        "../eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
+        &HTLC_POSEIDON_V2_CODE_HASH,
+    );
+    let erc20_code = load_eth_artifact_deployed_bytecode(
+        "../eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
+        &HTLC_POSEIDON_ERC20_CODE_HASH,
+    );
+
+    // =========================================================================
+    // Part (a): v0.3.0 HTLCPoseidonERC20 pin parity (Mainnet & Sepolia)
+    // =========================================================================
+    assert_eq!(
+        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
+        Some("0x921f6A054D99cAf681D74Ca1508476B914F98507")
+    );
+    assert_eq!(
+        DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR,
+        "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33"
+    );
+    assert!(is_pinned_eth_erc20_htlc_code_hash(&HTLC_POSEIDON_ERC20_CODE_HASH));
+    assert!(!is_pinned_eth_erc20_htlc_code_hash(&HTLC_POSEIDON_V2_CODE_HASH));
+    assert!(!is_pinned_eth_erc20_htlc_code_hash(&HTLC_CODE_HASH));
+
+    let h_100 = format!("0x{}", "ab".repeat(32));
+    let fresh_ts = format!("0x{:x}", NOW_UNIX - 25);
+
+    let make_routed_eth_rpc = |chain_hex: &'static str,
+                               native_addr: String,
+                               native_code: String,
+                               erc20_addr: String,
+                               erc20_code_val: String,
+                               seen: Arc<Mutex<Vec<String>>>| {
+        let h_100 = h_100.clone();
+        let fresh_ts = fresh_ts.clone();
+        ScriptedRpc(move |method: &str, params: &Value| match method {
+            "eth_chainId" => Ok(json!(chain_hex)),
+            "eth_getBlockByNumber" => Ok(json!({
+                "number": "0x64",
+                "hash": h_100,
+                "timestamp": fresh_ts
+            })),
+            "eth_getCode" => {
+                let addr = params.get(0).and_then(Value::as_str).unwrap_or("");
+                seen.lock().unwrap().push(addr.to_string());
+                if addr.eq_ignore_ascii_case(&native_addr) {
+                    Ok(json!(native_code))
+                } else if addr.eq_ignore_ascii_case(&erc20_addr) {
+                    Ok(json!(erc20_code_val))
+                } else {
+                    Ok(json!("0x"))
+                }
+            }
+            _ => Err(swap_cli::watch::RpcError::Remote {
+                code: -32601,
+                message: "unknown".into(),
+            }),
+        })
+    };
+
+    // 1. EthMainnet ERC-20 ONLY passes with real HTLCPoseidonERC20 bytecode on pinned 0x921f6A...
+    let seen_m = Arc::new(Mutex::new(Vec::new()));
+    let r_main_good = make_routed_eth_rpc(
+        "0x1",
+        PINNED_ETH_MAINNET_HTLC_ADDR.unwrap().to_string(),
+        v2_code.clone(),
+        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR.unwrap().to_string(),
+        erc20_code.clone(),
+        Arc::clone(&seen_m),
+    );
+    let ch_m_erc20 = poll_eth_chain_health_for_plan(
+        MakerChain::EthMainnet,
+        &r_main_good,
+        Some(&r_main_good),
+        EthHtlcCheckPlan {
+            check_native: false,
+            native_htlc_addr: None,
+            check_erc20: true,
+            erc20_htlc_addr: None,
+        },
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(
+        ch_m_erc20.dual_rpc_ok && ch_m_erc20.program_immutable_ok,
+        "EthMainnet ERC-20 must pass with pinned HTLCPoseidonERC20 bytecode: {ch_m_erc20:?}"
+    );
+    assert_eq!(seen_m.lock().unwrap().len(), 2);
+    assert!(seen_m
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|a| a.eq_ignore_ascii_case(PINNED_ETH_MAINNET_ERC20_HTLC_ADDR.unwrap())));
+
+    // 2. EthMainnet BOTH native ETH + ERC-20 USDT verifies BOTH contracts on BOTH RPCs!
+    seen_m.lock().unwrap().clear();
+    let ch_m_both = poll_eth_chain_health_for_plan(
+        MakerChain::EthMainnet,
+        &r_main_good,
+        Some(&r_main_good),
+        EthHtlcCheckPlan {
+            check_native: true,
+            native_htlc_addr: None,
+            check_erc20: true,
+            erc20_htlc_addr: None,
+        },
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(
+        ch_m_both.dual_rpc_ok && ch_m_both.program_immutable_ok,
+        "EthMainnet native+ERC20 must pass when both pinned contracts match: {ch_m_both:?}"
+    );
+    assert_eq!(seen_m.lock().unwrap().len(), 4);
+
+    // 3. EthMainnet ERC-20 serving HTLCPoseidonV2 (native ETH) bytecode on ERC-20 address -> FAIL CLOSED!
+    let r_main_swapped = make_routed_eth_rpc(
+        "0x1",
+        PINNED_ETH_MAINNET_HTLC_ADDR.unwrap().to_string(),
+        v2_code.clone(),
+        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR.unwrap().to_string(),
+        v2_code.clone(), // WRONG: native V2 bytecode at ERC-20 address!
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let ch_swapped = poll_eth_chain_health_for_plan(
+        MakerChain::EthMainnet,
+        &r_main_swapped,
+        Some(&r_main_swapped),
+        EthHtlcCheckPlan {
+            check_native: true,
+            native_htlc_addr: None,
+            check_erc20: true,
+            erc20_htlc_addr: None,
+        },
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_swapped.dual_rpc_ok && !ch_swapped.program_immutable_ok);
+    assert!(
+        ch_swapped
+            .issues
+            .iter()
+            .any(|i| i.contains("HTLC_POSEIDON_ERC20_CODE_HASH")),
+        "{ch_swapped:?}"
+    );
+
+    // 4. EthMainnet ERC-20 mismatch on second RPC (garbage bytecode) -> FAIL CLOSED!
+    let r_main_bad2 = make_routed_eth_rpc(
+        "0x1",
+        PINNED_ETH_MAINNET_HTLC_ADDR.unwrap().to_string(),
+        v2_code.clone(),
+        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR.unwrap().to_string(),
+        "0x6080604052".to_string(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let ch_bad2 = poll_eth_chain_health_for_plan(
+        MakerChain::EthMainnet,
+        &r_main_good,
+        Some(&r_main_bad2),
+        EthHtlcCheckPlan {
+            check_native: false,
+            native_htlc_addr: None,
+            check_erc20: true,
+            erc20_htlc_addr: None,
+        },
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_bad2.dual_rpc_ok && !ch_bad2.program_immutable_ok);
+
+    // 5. EthMainnet refuses overriding PINNED_ETH_MAINNET_ERC20_HTLC_ADDR in watcher AND CLI!
+    let ch_erc20_override = poll_eth_chain_health_for_plan(
+        MakerChain::EthMainnet,
+        &r_main_good,
+        Some(&r_main_good),
+        EthHtlcCheckPlan {
+            check_native: false,
+            native_htlc_addr: None,
+            check_erc20: true,
+            erc20_htlc_addr: Some("0x2222222222222222222222222222222222222222"),
+        },
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_erc20_override.dual_rpc_ok && !ch_erc20_override.program_immutable_ok);
+    assert!(
+        ch_erc20_override
+            .issues
+            .iter()
+            .any(|i| i.contains("cannot override pinned eth-mainnet ERC-20 HTLC address")),
+        "{ch_erc20_override:?}"
+    );
+
+    // 6. EthSepolia ERC-20 defaults to DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR when omitted.
+    let seen_sep_erc20 = Arc::new(Mutex::new(Vec::new()));
+    let r_sep_erc20 = make_routed_eth_rpc(
+        "0xaa36a7",
+        DEFAULT_ETH_SEPOLIA_HTLC_ADDR.to_string(),
+        v2_code.clone(),
+        DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR.to_string(),
+        erc20_code.clone(),
+        Arc::clone(&seen_sep_erc20),
+    );
+    let ch_sep = poll_eth_chain_health_for_plan(
+        MakerChain::EthSepolia,
+        &r_sep_erc20,
+        Some(&r_sep_erc20),
+        EthHtlcCheckPlan {
+            check_native: false,
+            native_htlc_addr: None,
+            check_erc20: true,
+            erc20_htlc_addr: None,
+        },
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(ch_sep.dual_rpc_ok && ch_sep.program_immutable_ok, "{ch_sep:?}");
+    assert_eq!(seen_sep_erc20.lock().unwrap().len(), 2);
+    assert!(seen_sep_erc20
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|a| a.eq_ignore_ascii_case(DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR)));
+
+    let dir = TempDir::new().unwrap();
+
+    // CLI refuses --eth-erc20-htlc-addr override on EthMainnet AND identical native/ERC20 addrs.
+    let main_cfg_path = dir.path().join("eth-main-usdt.json");
+    let main_state_path = dir.path().join("eth-main-usdt-state.json");
+    let dummy_price_path = dir.path().join("dummy-prices.json");
+    let dummy_noid_path = dir.path().join("dummy-noid.json");
+    let cfg_main_usdt = sample_config(MakerChain::EthMainnet, MakerAsset::Usdt);
+    let p_main_usdt = cfg_main_usdt.validate().unwrap();
+    cfg_main_usdt.save(&main_cfg_path, true).unwrap();
+    MakerState::new(&p_main_usdt, 11_000_000_000)
+        .unwrap()
+        .save(&main_state_path)
+        .unwrap();
+    write_price_fixture(&dummy_price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+    write_noid_fixture(&dummy_noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        main_cfg_path.to_str().unwrap(),
+        "--state",
+        main_state_path.to_str().unwrap(),
+        "--price-fixture",
+        dummy_price_path.to_str().unwrap(),
+        "--noid-fixture",
+        dummy_noid_path.to_str().unwrap(),
+        "--eth-erc20-htlc-addr",
+        "0x2222222222222222222222222222222222222222",
+    ]);
+    assert!(!ok);
+    assert!(
+        err.contains("cannot override pinned eth-mainnet ERC-20 HTLC address"),
+        "{err}"
+    );
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        main_cfg_path.to_str().unwrap(),
+        "--state",
+        main_state_path.to_str().unwrap(),
+        "--price-fixture",
+        dummy_price_path.to_str().unwrap(),
+        "--noid-fixture",
+        dummy_noid_path.to_str().unwrap(),
+        "--eth-htlc-addr",
+        "0x3333333333333333333333333333333333333333",
+        "--eth-erc20-htlc-addr",
+        "0x3333333333333333333333333333333333333333",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("must refer to distinct contracts"), "{err}");
+
+    // =========================================================================
+    // Part (b): Real 4-Tick Live Dual-RPC Maker Run Soak (ETH + ERC-20 USDT)
+    // =========================================================================
+    let cfg_path = dir.path().join("soak-maker.json");
+    let state_path = dir.path().join("soak-state.json");
+    let quotes_path = dir.path().join("soak-quotes.json");
+    let ks_path = dir.path().join("SOAK_KILL_SWITCH");
+
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.markets.push(MarketConfig::default_for(
+        MakerChain::EthSepolia,
+        MakerAsset::Usdt,
+        10_000_000_000,
+    ));
+    cfg.risk.require_dual_rpc = true;
+    cfg.risk.kill_switch_file = Some(ks_path.clone());
+    assert_eq!(cfg.eth_chain_asset_modes(MakerChain::EthSepolia), (true, true));
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    MakerState::new(&params, 11_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+
+    let noid_hash = "ab".repeat(32);
+    let make_noid_srv = || {
+        let hash = noid_hash.clone();
+        MockHttpServer::spawn_rpc(move |method, _| match method {
+            "paranoid_blockCount" => Ok(json!(300_500u64)),
+            "paranoid_getContractProtocol" => Ok(json!({
+                "tip_height": 300_500u64,
+                "activation_height": 279_370u64,
+                "active_at_next_block": true,
+                "runtime_available": true,
+                "next_block_time_seconds": 30u64,
+                "abi_version": 3u16,
+                "instructions": 16usize,
+                "persistent_registers": 2usize,
+                "classes": [
+                    { "class": "default", "pages": 1usize, "live_inputs": 1usize, "contract_calls": 1usize }
+                ]
+            })),
+            "paranoid_getPeerCount" => Ok(json!(6u64)),
+            "paranoid_getNodeStatus" => Ok(json!({
+                "synced": true,
+                "testnet": false,
+                "isolated_mining": false,
+                "p2p_healthy": true,
+                "p2p_connected_peers": 6usize,
+                "p2p_dispatchable_peers": 6usize
+            })),
+            "paranoid_getChainInfo" => Ok(json!({
+                "height": 300_500u64,
+                "best_hash": hash,
+                "active_slot_count": 1000u64,
+                "log_slots": 24u32
+            })),
+            _ => Err((-32601, "method not found".to_string())),
+        })
+    };
+    let noid1 = make_noid_srv();
+    let noid2 = make_noid_srv();
+
+    // Dual-RPC ETH Sepolia servers serving BOTH HTLCPoseidonV2 and HTLCPoseidonERC20 bytecodes!
+    let eth1_seen = Arc::new(Mutex::new(Vec::new()));
+    let eth2_seen = Arc::new(Mutex::new(Vec::new()));
+    let make_eth_srv = |block_num: u64, seen: Arc<Mutex<Vec<String>>>| {
+        let v2 = v2_code.clone();
+        let erc20 = erc20_code.clone();
+        let h100 = format!("0x{}", "cc".repeat(32));
+        let h101 = format!("0x{}", "dd".repeat(32));
+        MockHttpServer::spawn_rpc(move |method, params| match method {
+            "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_getBlockByNumber" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let ts = format!("0x{:x}", now.saturating_sub(15));
+                let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
+                match tag {
+                    "finalized" => Ok(json!({
+                        "number": format!("0x{block_num:x}"),
+                        "hash": if block_num == 100 { &h100 } else { &h101 },
+                        "timestamp": ts
+                    })),
+                    "0x64" => Ok(json!({
+                        "number": "0x64",
+                        "hash": h100,
+                        "timestamp": ts
+                    })),
+                    _ => Ok(Value::Null),
+                }
+            }
+            "eth_getCode" => {
+                let addr = params.get(0).and_then(Value::as_str).unwrap_or("");
+                seen.lock().unwrap().push(addr.to_string());
+                if addr.eq_ignore_ascii_case(DEFAULT_ETH_SEPOLIA_HTLC_ADDR) {
+                    Ok(json!(v2))
+                } else if addr.eq_ignore_ascii_case(DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR) {
+                    Ok(json!(erc20))
+                } else {
+                    Ok(json!("0x"))
+                }
+            }
+            other => Err((-32601, format!("unknown {other}"))),
+        })
+    };
+    let eth1 = make_eth_srv(100, Arc::clone(&eth1_seen));
+    let eth2 = make_eth_srv(101, Arc::clone(&eth2_seen));
+
+    // Mutable SafeTrade loopback price server that transitions across ticks 1..=4
+    // and captures on-disk --quotes-out snapshots right after Tick 1 and Tick 2!
+    let tick_calls = Arc::new(AtomicUsize::new(0));
+    let captured_snaps: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let price_srv = MockHttpServer::spawn({
+        let tick_calls = Arc::clone(&tick_calls);
+        let captured_snaps = Arc::clone(&captured_snaps);
+        let quotes_path = quotes_path.clone();
+        let ks_path = ks_path.clone();
+        move |_verb, _body| {
+            let call_num = tick_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            if call_num == 2 {
+                // Tick 1 has completed and written --quotes-out atomically.
+                let snap = std::fs::read_to_string(&quotes_path)
+                    .expect("Tick 1 must have written --quotes-out");
+                captured_snaps.lock().unwrap().push((1, snap));
+            } else if call_num == 3 {
+                // Tick 2 has completed and written --quotes-out atomically; now drop kill switch
+                // BEFORE Tick 3 evaluates so Tick 3 halts and withdraws Tick 2's quotes!
+                let snap = std::fs::read_to_string(&quotes_path)
+                    .expect("Tick 2 must have written --quotes-out");
+                captured_snaps.lock().unwrap().push((2, snap));
+                std::fs::write(&ks_path, b"SOAK_HALT\n").expect("create kill switch");
+            }
+            let (bid, ask) = match call_num {
+                1 => ("0.1200", "0.1204"),
+                2 | 3 => ("0.1240", "0.1244"), // +3.3% shift: well inside 15% jump limit, re-prices all quotes
+                _ => ("0.1260", "0.1264"),     // Tick 4 recovery after kill switch removed
+            };
+            serde_json::to_string(&json!({
+                "observed_at": now.saturating_sub(2),
+                "venue": "safetrade",
+                "noid_usd": { "bid": bid, "ask": ask },
+                "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+                "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+                "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+            }))
+            .unwrap()
+        }
+    });
+
+    // Embed secret tokens in every URL to verify zero leakage in stdout, state, and --quotes-out!
+    let price_url = format!("{}/v2/SOAK_PRICE_SECRET?api_key=PRICE_KEY_777", price_srv.url);
+    let noid1_url = format!("{}/v2/SOAK_NOID1_SECRET?token=NOID_TOK_111", noid1.url);
+    let noid2_url = format!("{}/v2/SOAK_NOID2_SECRET?token=NOID_TOK_222", noid2.url);
+    let eth1_url = format!("{}/v2/SOAK_ETH1_SECRET?api_key=ETH_KEY_333", eth1.url);
+    let eth2_url = format!("{}/v2/SOAK_ETH2_SECRET?api_key=ETH_KEY_444", eth2.url);
+
+    // Safety guard sanity: `--live` STILL refuses `--interval-secs 0`!
+    let (ok_zero, _, err_zero) = run_cli(&[
+        "maker",
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_url,
+        "--noid-rpc",
+        &noid1_url,
+        "--noid-rpc-2",
+        &noid2_url,
+        "--eth-rpc",
+        &eth1_url,
+        "--eth-rpc-2",
+        &eth2_url,
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--interval-secs",
+        "0",
+        "--max-ticks",
+        "4",
+        "--live",
+        "--i-understand-live-maker",
+        "--allow-plain-http",
+    ]);
+    assert!(!ok_zero && err_zero.contains("--interval-secs must be >= 1 in --live mode"), "{err_zero}");
+    assert_eq!(tick_calls.load(Ordering::SeqCst), 0, "must fail before any network tick");
+
+    // Phase 1 (Ticks 1 -> 2 -> 3 kill-switch halt): real live `maker run` loop!
+    let (ok_run1, out_run1, err_run1) = run_cli(&[
+        "maker",
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_url,
+        "--noid-rpc",
+        &noid1_url,
+        "--noid-rpc-2",
+        &noid2_url,
+        "--eth-rpc",
+        &eth1_url,
+        "--eth-rpc-2",
+        &eth2_url,
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--interval-secs",
+        "1",
+        "--max-ticks",
+        "4",
+        "--write",
+        "--live",
+        "--i-understand-live-maker",
+        "--allow-plain-http",
+    ]);
+    assert!(ok_run1, "live maker run soak phase 1 failed: {err_run1}");
+    let sum1: Value = serde_json::from_str(&out_run1).unwrap();
+    assert_eq!(sum1["ticks_executed"], 3, "{sum1}");
+    assert_eq!(sum1["halted_ticks"], 1, "{sum1}");
+    assert_eq!(sum1["stopped_reason"], "kill_switch", "{sum1}");
+    assert_eq!(sum1["mode"], "dry-run");
+    assert_eq!(sum1["consecutive_errors"], 1);
+
+    // Inspect captured Tick 1 and Tick 2 on-disk --quotes-out snapshots!
+    let snaps = captured_snaps.lock().unwrap().clone();
+    assert_eq!(snaps.len(), 2, "expected captured Tick 1 and Tick 2 snapshots");
+    assert_eq!(snaps[0].0, 1);
+    assert_eq!(snaps[1].0, 2);
+
+    let q1: Value = serde_json::from_str(&snaps[0].1).unwrap();
+    assert_eq!(q1["version"], 1);
+    assert_eq!(q1["mode"], "live");
+    assert_eq!(q1["simulated"], false);
+    assert_eq!(q1["halted"], false);
+    let q1_quotes = q1["quotes"].as_array().unwrap();
+    assert!(q1_quotes.iter().any(|q| q["chain"] == "eth" && q["network"] == "sepolia" && q["asset"] == "ETH"));
+    assert!(q1_quotes.iter().any(|q| q["chain"] == "eth" && q["network"] == "sepolia" && q["asset"] == "USDT"));
+    let q1_ids: HashSet<String> = q1_quotes
+        .iter()
+        .map(|q| q["quote_id"].as_str().unwrap().to_string())
+        .collect();
+
+    let q2: Value = serde_json::from_str(&snaps[1].1).unwrap();
+    assert_eq!(q2["mode"], "live");
+    assert_eq!(q2["simulated"], false);
+    assert_eq!(q2["halted"], false);
+    let q2_quotes = q2["quotes"].as_array().unwrap();
+    assert!(q2_quotes.iter().any(|q| q["asset"] == "ETH"));
+    assert!(q2_quotes.iter().any(|q| q["asset"] == "USDT"));
+    let q2_ids: HashSet<String> = q2_quotes
+        .iter()
+        .map(|q| q["quote_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        q1_ids.is_disjoint(&q2_ids),
+        "shifted SafeTrade mid-price on Tick 2 must re-price to fresh quote IDs: q1={q1_ids:?} q2={q2_ids:?}"
+    );
+    let q2_withdrawn: HashSet<String> = q2["withdraw_quote_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(q2_withdrawn, q1_ids, "Tick 2 must withdraw replaced Tick 1 quote IDs");
+
+    // Inspect Tick 3 on-disk --quotes-out snapshot (kill switch active -> halted + Tick 2 withdrawn)!
+    let q3_raw = std::fs::read_to_string(&quotes_path).unwrap();
+    let q3: Value = serde_json::from_str(&q3_raw).unwrap();
+    assert_eq!(q3["mode"], "dry-run");
+    assert_eq!(q3["simulated"], true);
+    assert_eq!(q3["halted"], true);
+    assert_eq!(q3["quotes"], json!([]));
+    let q3_withdrawn: HashSet<String> = q3["withdraw_quote_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        q3_withdrawn, q2_ids,
+        "Tick 3 kill switch must withdraw all Tick 2 active quote IDs"
+    );
+
+    // Verify 0600 file permissions on --quotes-out and persisted MakerState (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let q_mode = std::fs::metadata(&quotes_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(q_mode, 0o600, "--quotes-out must be 0600, got {:04o}", q_mode);
+        let st_mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(st_mode, 0o600, "state file must be 0600, got {:04o}", st_mode);
+    }
+
+    // Phase 2 (Tick 4): remove kill switch and verify clean recovery back to `--live` quotes!
+    std::fs::remove_file(&ks_path).unwrap();
+    let (ok_run2, out_run2, err_run2) = run_cli(&[
+        "maker",
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_url,
+        "--noid-rpc",
+        &noid1_url,
+        "--noid-rpc-2",
+        &noid2_url,
+        "--eth-rpc",
+        &eth1_url,
+        "--eth-rpc-2",
+        &eth2_url,
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--interval-secs",
+        "1",
+        "--max-ticks",
+        "1",
+        "--write",
+        "--live",
+        "--i-understand-live-maker",
+        "--allow-plain-http",
+    ]);
+    assert!(ok_run2, "live maker run soak Tick 4 recovery failed: {err_run2}");
+    let sum2: Value = serde_json::from_str(&out_run2).unwrap();
+    assert_eq!(sum2["ticks_executed"], 1);
+    assert_eq!(sum2["halted_ticks"], 0);
+    assert_eq!(sum2["stopped_reason"], "max_ticks");
+    assert_eq!(sum2["mode"], "live");
+    assert_eq!(sum2["consecutive_errors"], 0);
+
+    let q4_raw = std::fs::read_to_string(&quotes_path).unwrap();
+    let q4: Value = serde_json::from_str(&q4_raw).unwrap();
+    assert_eq!(q4["mode"], "live");
+    assert_eq!(q4["simulated"], false);
+    assert_eq!(q4["halted"], false);
+    let q4_quotes = q4["quotes"].as_array().unwrap();
+    assert!(q4_quotes.iter().any(|q| q["chain"] == "eth" && q["network"] == "sepolia" && q["asset"] == "ETH"));
+    assert!(q4_quotes.iter().any(|q| q["chain"] == "eth" && q["network"] == "sepolia" && q["asset"] == "USDT"));
+
+    // Verify BOTH ETH RPCs queried BOTH native HTLC and ERC-20 HTLC contracts on every tick (4 ticks x 2 addrs = 8 calls each)!
+    for (label, seen) in [("eth1", eth1_seen), ("eth2", eth2_seen)] {
+        let addrs = seen.lock().unwrap();
+        let nat_cnt = addrs
+            .iter()
+            .filter(|a| a.eq_ignore_ascii_case(DEFAULT_ETH_SEPOLIA_HTLC_ADDR))
+            .count();
+        let erc_cnt = addrs
+            .iter()
+            .filter(|a| a.eq_ignore_ascii_case(DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR))
+            .count();
+        assert_eq!(nat_cnt, 4, "{label} must verify native ETH HTLC on all 4 ticks");
+        assert_eq!(erc_cnt, 4, "{label} must verify ERC-20 HTLC on all 4 ticks");
+    }
+
+    // Verify persisted MakerState on disk reflects all 4 ticks accurately.
+    let persisted = MakerState::load(&state_path).unwrap();
+    assert_eq!(persisted.consecutive_errors, 0);
+    assert_eq!(persisted.last_halt_reason, None);
+    assert_eq!(persisted.vault_state.last_noid_tip, 300_500);
+    assert_eq!(persisted.active_quotes.len(), q4_quotes.len());
+    assert_eq!(persisted.last_noid_mid_e8, Some(12_620_000)); // mid(0.1260, 0.1264) = 0.1262e8
+
+    // Confirm ZERO secret/API-key leakage in stdout, stderr, persisted state, or --quotes-out!
+    let state_raw = std::fs::read_to_string(&state_path).unwrap();
+    for secret in [
+        "SOAK_PRICE_SECRET",
+        "PRICE_KEY_777",
+        "SOAK_NOID1_SECRET",
+        "NOID_TOK_111",
+        "SOAK_NOID2_SECRET",
+        "NOID_TOK_222",
+        "SOAK_ETH1_SECRET",
+        "ETH_KEY_333",
+        "SOAK_ETH2_SECRET",
+        "ETH_KEY_444",
+    ] {
+        assert!(!out_run1.contains(secret), "run1 stdout leaked {secret}");
+        assert!(!err_run1.contains(secret), "run1 stderr leaked {secret}");
+        assert!(!out_run2.contains(secret), "run2 stdout leaked {secret}");
+        assert!(!err_run2.contains(secret), "run2 stderr leaked {secret}");
+        assert!(!state_raw.contains(secret), "state file leaked {secret}");
+        assert!(!q3_raw.contains(secret), "Tick 3 quotes-out leaked {secret}");
+        assert!(!q4_raw.contains(secret), "Tick 4 quotes-out leaked {secret}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 3A Independent Adversarial Audit Regression Tests (a3b83671: M-3, M-4, I-1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stage3a_audit_m3_i1_kill_switch_toctou_and_sleep_halt_active_swap_checks() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("maker.json");
+    let state_path = dir.path().join("maker-state.json");
+    let quotes_path = dir.path().join("quotes.json");
+    let ks_path = dir.path().join("KS_M3");
+    let noid_path = dir.path().join("noid.json");
+    let noid2_path = dir.path().join("noid2.json");
+
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.risk.require_dual_rpc = false;
+    cfg.risk.kill_switch_file = Some(ks_path.clone());
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+
+    let open_swap = OpenMakerSwap {
+        swap_id: "swap-open-i1".to_string(),
+        side: QuoteSide::SellNoid,
+        chain: MakerChain::EthSepolia,
+        asset: MakerAsset::Eth,
+        noid_micro: 1_000_000,
+        quote_units: 50_000_000_000_000_000,
+        hashlock_hex: "ab".repeat(32),
+        created_at: NOW_UNIX - 120,
+        phase: "locked".to_string(),
+        swap_file: None,
+    };
+    let expected_swap_line = "monitor open swap swap-open-i1 (sell-noid eth-sepolia/eth noid_micro=1000000 quote_units=50000000000000000 phase=locked)";
+
+    let mut st = MakerState::new(&params, 11_000_000_000).unwrap();
+    st.register_open_swap(open_swap.clone()).unwrap();
+    st.save(&state_path).unwrap();
+
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+    write_noid_fixture(&noid2_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let price_srv = MockHttpServer::spawn(move |_v, _b| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        serde_json::to_string(&json!({
+            "observed_at": now.saturating_sub(2),
+            "venue": "safetrade",
+            "noid_usd": { "bid": "0.1200", "ask": "0.1204" },
+            "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+            "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+            "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+        }))
+        .unwrap()
+    });
+
+    // Subtest A: Drop kill switch DURING sleep_watching_kill_switch -> immediate halted withdrawal
+    //            snapshot preserving Tick 1's withdrawn IDs AND [I-1] active_swap_checks!
+    let child = Command::new(bin())
+        .args([
+            "maker",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--price-url",
+            &price_srv.url,
+            "--noid-fixture",
+            noid_path.to_str().unwrap(),
+            "--noid-fixture-2",
+            noid2_path.to_str().unwrap(),
+            "--quotes-out",
+            quotes_path.to_str().unwrap(),
+            "--interval-secs",
+            "2",
+            "--max-ticks",
+            "5",
+            "--write",
+            "--allow-plain-http",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn maker run");
+
+    // Wait up to 5s for Tick 1 to write healthy quotes to --quotes-out, then drop kill switch mid-sleep.
+    let mut tick1_ids: HashSet<String> = HashSet::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(&quotes_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v["halted"] == false {
+                    if let Some(arr) = v["quotes"].as_array() {
+                        if !arr.is_empty() {
+                            tick1_ids = arr
+                                .iter()
+                                .map(|q| q["quote_id"].as_str().unwrap().to_string())
+                                .collect();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!tick1_ids.is_empty(), "Tick 1 must write active quotes before sleep");
+    std::fs::write(&ks_path, b"HALT_IN_SLEEP\n").unwrap();
+
+    let out = child.wait_with_output().expect("wait maker run");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "sleep kill-switch run failed: {stderr}");
+
+    let sum: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(sum["stopped_reason"], "kill_switch", "{sum}");
+    assert_eq!(sum["ticks_executed"], 2, "{sum}");
+    assert_eq!(sum["halted_ticks"], 1, "{sum}");
+
+    // [I-1]: sleep-interrupted synthetic_error_report MUST preserve open-swap monitoring lines!
+    let checks: Vec<&str> = sum["final_report"]["active_swap_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(checks, vec![expected_swap_line], "{sum}");
+
+    let q_halted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_halted["halted"], true);
+    assert_eq!(q_halted["quotes"], json!([]));
+    let withdrawn: HashSet<String> = q_halted["withdraw_quote_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(withdrawn, tick1_ids, "sleep kill-switch must withdraw Tick 1 active quotes");
+
+    // Subtest B: [M-3] --interval-secs 0 with kill switch dropped before Tick 2 stops on Tick 2
+    //            with stopped_reason="kill_switch" and never overwrites withdrawn IDs on Tick 3!
+    std::fs::remove_file(&ks_path).unwrap();
+    let mut st2 = MakerState::new(&params, 11_000_000_000).unwrap();
+    st2.register_open_swap(open_swap.clone()).unwrap();
+    st2.save(&state_path).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let t1_ids_slot = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let price_srv_zero = MockHttpServer::spawn({
+        let calls = Arc::clone(&calls);
+        let ks_path = ks_path.clone();
+        let quotes_path = quotes_path.clone();
+        let t1_ids_slot = Arc::clone(&t1_ids_slot);
+        move |_v, _b| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                let raw = std::fs::read_to_string(&quotes_path).unwrap();
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                let ids: HashSet<String> = v["quotes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| q["quote_id"].as_str().unwrap().to_string())
+                    .collect();
+                *t1_ids_slot.lock().unwrap() = ids;
+                std::fs::write(&ks_path, b"HALT_BEFORE_T2\n").unwrap();
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            serde_json::to_string(&json!({
+                "observed_at": now.saturating_sub(2),
+                "venue": "safetrade",
+                "noid_usd": { "bid": "0.1200", "ask": "0.1204" },
+                "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+                "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+                "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+            }))
+            .unwrap()
+        }
+    });
+
+    let (ok_z, out_z, err_z) = run_cli(&[
+        "maker",
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_srv_zero.url,
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--noid-fixture-2",
+        noid2_path.to_str().unwrap(),
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--interval-secs",
+        "0",
+        "--max-ticks",
+        "5",
+        "--write",
+        "--allow-plain-http",
+    ]);
+    assert!(ok_z, "interval=0 kill-switch run failed: {err_z}");
+    let sum_z: Value = serde_json::from_str(&out_z).unwrap();
+    assert_eq!(sum_z["stopped_reason"], "kill_switch", "{sum_z}");
+    assert_eq!(sum_z["ticks_executed"], 2, "{sum_z}");
+    assert_eq!(sum_z["halted_ticks"], 1, "{sum_z}");
+    let q_z: Value = serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_z["halted"], true);
+    assert_eq!(q_z["quotes"], json!([]));
+    let withdrawn_z: HashSet<String> = q_z["withdraw_quote_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(withdrawn_z, *t1_ids_slot.lock().unwrap());
+
+    // Subtest C: [I-1] gather_tick_inputs error path in cmd_run also populates active_swap_checks!
+    std::fs::remove_file(&ks_path).unwrap();
+    let missing_noid = dir.path().join("missing-noid.json");
+    let price_fix = dir.path().join("prices.json");
+    write_price_fixture(&price_fix, NOW_UNIX - 5, "0.1200", "0.1204");
+    let (ok_err, out_err, err_err) = run_cli(&[
+        "maker",
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_fix.to_str().unwrap(),
+        "--noid-fixture",
+        missing_noid.to_str().unwrap(),
+        "--now",
+        &NOW_UNIX.to_string(),
+        "--interval-secs",
+        "0",
+        "--max-ticks",
+        "1",
+    ]);
+    assert!(ok_err, "transient error run must emit JSON summary: {err_err}");
+    let sum_err: Value = serde_json::from_str(&out_err).unwrap();
+    let err_checks: Vec<&str> = sum_err["final_report"]["active_swap_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(err_checks, vec![expected_swap_line], "{sum_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3a_audit_m4_halted_quotes_out_written_even_when_state_save_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestoreDirPerms(PathBuf);
+    impl Drop for RestoreDirPerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state-dir");
+    let quotes_dir = dir.path().join("quotes-dir");
+    std::fs::create_dir(&state_dir).unwrap();
+    std::fs::create_dir(&quotes_dir).unwrap();
+    let _restore = RestoreDirPerms(state_dir.clone());
+
+    let cfg_path = dir.path().join("maker.json");
+    let state_path = state_dir.join("maker-state.json");
+    let quotes_path = quotes_dir.join("quotes.json");
+    let ks_path = dir.path().join("KS_M4");
+    let noid_path = dir.path().join("noid.json");
+    let noid2_path = dir.path().join("noid2.json");
+
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.risk.require_dual_rpc = false;
+    cfg.risk.kill_switch_file = Some(ks_path.clone());
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+    write_noid_fixture(&noid2_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let seed_state_and_stale_live_quotes = || {
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut st = MakerState::new(&params, 11_000_000_000).unwrap();
+        st.active_quotes = vec![
+            ActiveQuoteRecord::from_quote(
+                &sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 1),
+                NOW_UNIX - 20,
+            ),
+            ActiveQuoteRecord::from_quote(
+                &sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 2),
+                NOW_UNIX - 20,
+            ),
+        ];
+        st.save(&state_path).unwrap();
+        let mut live_rep = empty_tick_report(MakerMode::Live, false);
+        live_rep.planned_quotes = vec![
+            sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 1),
+            sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 2),
+        ];
+        write_quotes_snapshot(&quotes_path, &live_rep, NOW_UNIX - 20).unwrap();
+    };
+
+    // Price server that makes state_dir read-only (0o500) AFTER SwapLock::acquire & MakerState::load,
+    // and returns a stale price so MakerEngine::tick halts while state.save fails!
+    let stale_price_srv = MockHttpServer::spawn({
+        let state_dir = state_dir.clone();
+        move |_v, _b| {
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            serde_json::to_string(&json!({
+                "observed_at": now.saturating_sub(600), // triggers stale-price halt!
+                "venue": "safetrade",
+                "noid_usd": { "bid": "0.1200", "ask": "0.1204" },
+                "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+                "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+                "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+            }))
+            .unwrap()
+        }
+    });
+
+    // 1. cmd_tick --write: state.save fails, MUST STILL write halted withdrawal snapshot to --quotes-out!
+    seed_state_and_stale_live_quotes();
+    let (ok_t, _, err_t) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &stale_price_srv.url,
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--noid-fixture-2",
+        noid2_path.to_str().unwrap(),
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--write",
+        "--allow-plain-http",
+    ]);
+    assert!(!ok_t, "state.save failure in cmd_tick must return non-zero");
+    assert!(
+        err_t.contains("Permission denied") || err_t.contains("create temp"),
+        "{err_t}"
+    );
+    let q_t: Value = serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_t["halted"], true, "cmd_tick must overwrite stale live quotes on halt");
+    assert_eq!(q_t["mode"], "dry-run");
+    assert_eq!(q_t["simulated"], true);
+    assert_eq!(q_t["quotes"], json!([]));
+    assert_eq!(q_t["withdraw_quote_ids"], json!(["q-1", "q-2"]));
+
+    // 2. cmd_run --write tick loop: state.save fails, MUST STILL write halted withdrawal snapshot!
+    seed_state_and_stale_live_quotes();
+    let (ok_r, _, err_r) = run_cli(&[
+        "maker",
+        "run",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &stale_price_srv.url,
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--noid-fixture-2",
+        noid2_path.to_str().unwrap(),
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--interval-secs",
+        "0",
+        "--max-ticks",
+        "2",
+        "--write",
+        "--allow-plain-http",
+    ]);
+    assert!(!ok_r, "state.save failure in cmd_run must return non-zero");
+    assert!(
+        err_r.contains("Permission denied") || err_r.contains("create temp"),
+        "{err_r}"
+    );
+    let q_r: Value = serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_r["halted"], true, "cmd_run must overwrite stale live quotes on halt");
+    assert_eq!(q_r["quotes"], json!([]));
+    assert_eq!(q_r["withdraw_quote_ids"], json!(["q-1", "q-2"]));
+
+    // 3. cmd_run --write kill-switch-during-sleep branch: state.save fails, MUST STILL write halted snapshot!
+    seed_state_and_stale_live_quotes();
+    let healthy_price_srv = MockHttpServer::spawn(move |_v, _b| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        serde_json::to_string(&json!({
+            "observed_at": now.saturating_sub(2),
+            "venue": "safetrade",
+            "noid_usd": { "bid": "0.1200", "ask": "0.1204" },
+            "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+            "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+            "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+        }))
+        .unwrap()
+    });
+    let child = Command::new(bin())
+        .args([
+            "maker",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--price-url",
+            &healthy_price_srv.url,
+            "--noid-fixture",
+            noid_path.to_str().unwrap(),
+            "--noid-fixture-2",
+            noid2_path.to_str().unwrap(),
+            "--quotes-out",
+            quotes_path.to_str().unwrap(),
+            "--interval-secs",
+            "2",
+            "--max-ticks",
+            "5",
+            "--write",
+            "--allow-plain-http",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn maker run");
+
+    let mut t1_ids: HashSet<String> = HashSet::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(&quotes_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v["halted"] == false && v["mode"] == "dry-run" {
+                    if let Some(arr) = v["quotes"].as_array() {
+                        if !arr.is_empty() {
+                            t1_ids = arr
+                                .iter()
+                                .map(|q| q["quote_id"].as_str().unwrap().to_string())
+                                .collect();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!t1_ids.is_empty(), "Tick 1 must write active quotes before sleep");
+    // Lock state_dir read-only AND drop kill switch during sleep!
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(&ks_path, b"HALT_M4_SLEEP\n").unwrap();
+
+    let out_s = child.wait_with_output().expect("wait maker run");
+    let err_s = String::from_utf8_lossy(&out_s.stderr).to_string();
+    assert!(!out_s.status.success(), "state.save failure during sleep halt must return non-zero");
+    assert!(
+        err_s.contains("Permission denied") || err_s.contains("create temp"),
+        "{err_s}"
+    );
+    let q_s: Value = serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_s["halted"], true, "sleep halt must still write halted --quotes-out when state.save fails");
+    assert_eq!(q_s["quotes"], json!([]));
+    let withdrawn_s: HashSet<String> = q_s["withdraw_quote_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(withdrawn_s, t1_ids);
 }

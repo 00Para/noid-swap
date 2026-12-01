@@ -110,22 +110,7 @@ impl MakerEngine {
 
         // Always emit active-swap monitoring lines regardless of halt status so in-flight
         // swaps continue to be watched/claimed/refunded.
-        let active_swap_checks: Vec<String> = state
-            .open_swaps
-            .iter()
-            .map(|s| {
-                format!(
-                    "monitor open swap {} ({} {}/{} noid_micro={} quote_units={} phase={})",
-                    s.swap_id,
-                    s.side.as_str(),
-                    s.chain.as_str(),
-                    s.asset.as_str(),
-                    s.noid_micro,
-                    s.quote_units,
-                    s.phase
-                )
-            })
-            .collect();
+        let active_swap_checks = format_active_swap_checks(state);
         let open_swaps_count = state.open_swaps.len();
         let open_noid_micro = match state.open_noid_micro() {
             Ok(v) => v,
@@ -501,6 +486,25 @@ impl MakerEngine {
             simulated,
         }
     }
+}
+
+pub(crate) fn format_active_swap_checks(state: &MakerState) -> Vec<String> {
+    state
+        .open_swaps
+        .iter()
+        .map(|s| {
+            format!(
+                "monitor open swap {} ({} {}/{} noid_micro={} quote_units={} phase={})",
+                s.swap_id,
+                s.side.as_str(),
+                s.chain.as_str(),
+                s.asset.as_str(),
+                s.noid_micro,
+                s.quote_units,
+                s.phase
+            )
+        })
+        .collect()
 }
 
 fn collect_all_active_quote_ids(state: &MakerState) -> Vec<String> {

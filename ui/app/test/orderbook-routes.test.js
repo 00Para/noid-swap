@@ -381,8 +381,8 @@ test("3. parseMakerQuotesJson & parseMakerQuotesFile: valid round-trip + fail-cl
     "MAINNET_NOT_DEPLOYED",
   );
 
-  // Devnet / localnet / sepolia USDT refusal
-  for (const [chain, network] of [["sol", "devnet"], ["sol", "localnet"], ["eth", "sepolia"]]) {
+  // Solana devnet / localnet USDT refusal (Solana USDT is mainnet-only)
+  for (const [chain, network] of [["sol", "devnet"], ["sol", "localnet"]]) {
     const usdtBad = makeMakerQuotesDoc({
       quotes: [{ ...doc.quotes[0], chain, network, asset: "USDT", quote_units: "1000000" }],
     });
@@ -390,6 +390,13 @@ test("3. parseMakerQuotesJson & parseMakerQuotesFile: valid round-trip + fail-cl
     assert.equal(r.ok, false);
     assert.equal(r.code, "UNSUPPORTED_ASSET");
   }
+  // Ethereum Sepolia USDT (SepoliaMockUSDT) is supported in v0.3.0!
+  const sepUsdtDoc = makeMakerQuotesDoc({
+    quotes: [{ ...doc.quotes[0], chain: "eth", network: "sepolia", asset: "USDT", quote_units: "1000000" }],
+  });
+  const sepUsdtRes = obView.parseMakerQuotesJson(JSON.stringify(sepUsdtDoc));
+  assert.equal(sepUsdtRes.ok, true, sepUsdtRes.reason);
+  assert.equal(sepUsdtRes.data.quotes[0].asset, "USDT");
 
   // Native SOL < 890,880 lamports rent-floor refusal
   const lowSol = makeMakerQuotesDoc({
@@ -1297,4 +1304,160 @@ test("10. [LOW-1, LOW-2 & INFO-3] sanitizeErrorMessage path redaction, rejected 
   );
   assert.equal(dupWarn.status, 400);
   assert.match(dupWarn.body.error, /Duplicate query parameter/i);
+});
+
+// ------------------------------------------------------------------ 11. Step 3B Audit [H-1], [M-1], [L-2] & [I-5]
+
+test("11. [H-1, M-1, L-2, I-5] eth/sepolia USDT snapshot, strict normalizeMakerSnapshot adapter, active_order rehydration & program-mode closed replacement", async () => {
+  // [M-1] normalizeMakerSnapshot unwraps { ok: true, data }, filters pair + expired, computes stale, and blocks leaks!
+  const validMaker = obView.parseMakerQuotesJson(
+    JSON.stringify(
+      makeMakerQuotesDoc({
+        mode: "live",
+        simulated: false,
+        generated_at: NOW,
+        quotes: [
+          {
+            quote_id: "q-sep-usdt",
+            side: "buy-noid",
+            chain: "eth",
+            network: "sepolia",
+            asset: "USDT",
+            noid_micro: "10000000",
+            quote_units: "1000000",
+            tier_index: 0,
+            tier_usd_cents: 10000,
+            eff_price_e8: "5000000",
+            expires_at: NOW + 300,
+          },
+          {
+            quote_id: "q-expired",
+            side: "sell-noid",
+            chain: "eth",
+            network: "sepolia",
+            asset: "USDT",
+            noid_micro: "10000000",
+            quote_units: "1000000",
+            tier_index: 1,
+            tier_usd_cents: 10000,
+            eff_price_e8: "5000000",
+            expires_at: NOW + 60,
+          },
+          {
+            quote_id: "q-sol-dev",
+            side: "sell-noid",
+            chain: "sol",
+            network: "devnet",
+            asset: "SOL",
+            noid_micro: "10000000",
+            quote_units: "890880",
+            tier_index: 0,
+            tier_usd_cents: 10000,
+            eff_price_e8: "5000000",
+            expires_at: NOW + 300,
+          },
+        ],
+      }),
+    ),
+  );
+  assert.equal(validMaker.ok, true, validMaker.reason);
+
+  // Filter to eth/sepolia/USDT at NOW + 100 -> drops q-expired (60 <= 100) and q-sol-dev, keeps q-sep-usdt, not stale!
+  const normOk = obRoutes.normalizeMakerSnapshot(validMaker, {
+    now: NOW + 100,
+    chain: "eth",
+    network: "sepolia",
+    asset: "USDT",
+  });
+  assert.equal(normOk.mode, "live");
+  assert.equal(normOk.stale, false);
+  assert.deepEqual(
+    normOk.quotes.map((q) => q.quote_id),
+    ["q-sep-usdt"],
+  );
+
+  // All quotes expired (NOW + 400 > 300) -> marks stale: true even though age < 600s!
+  const normAllExpired = obRoutes.normalizeMakerSnapshot(validMaker, { now: NOW + 400 });
+  assert.equal(normAllExpired.quotes.length, 0);
+  assert.equal(normAllExpired.stale, true);
+
+  // Age > 600s (NOW + 700) -> marks stale: true!
+  const normOld = obRoutes.normalizeMakerSnapshot({ version: 1, mode: "live", simulated: false, generated_at: NOW, halted: false, quotes: [], withdraw_quote_ids: [], halt_reasons: [] }, { now: NOW + 700 });
+  assert.equal(normOld.stale, true);
+
+  // { ok: false, error: "ENOENT '/Users/secret/maker.json'" } -> halted/stale with path redacted!
+  const normErr = obRoutes.normalizeMakerSnapshot(
+    { ok: false, error: "ENOENT: open '/Users/cash/secret/maker-quotes.json'" },
+    { now: NOW },
+  );
+  assert.equal(normErr.halted, true);
+  assert.equal(normErr.stale, true);
+  assert.equal(normErr.halt_reasons[0].includes("/Users/cash"), false);
+
+  // Rejects secret keys, prototype-pollution keys, BigInt values, and arrays cleanly (never leaks or throws on JSON.stringify!)
+  for (const unsafe of [
+    ["not-an-object"],
+    { mode: "live", private_key: "deadbeef", quotes: [] },
+    JSON.parse('{"mode":"live","__proto__":{"pollutedMakerSnap":true},"quotes":[]}'),
+    { mode: "live", amount: 123n, quotes: [] },
+  ]) {
+    const res = obRoutes.normalizeMakerSnapshot(unsafe, { now: NOW });
+    assert.equal(res.halted, true);
+    assert.equal(res.stale, true);
+    assert.equal(JSON.stringify(res).includes("deadbeef"), false);
+  }
+  assert.equal(({}).pollutedMakerSnap, undefined);
+
+  // [H-1, L-2, I-5] Program mode: eth/sepolia USDT snapshot works, active_order returned secret-free,
+  // and after confirmed withdrawal program mode allows posting a second order (allowReplaceClosed: true)!
+  const env = makeEnv();
+  const clock = { nowMs: (NOW + 100) * 1000 };
+  try {
+    const { api } = await env.start({
+      now: () => clock.nowMs,
+      orderbookMinPowBits: 4,
+      orderbookPowBits: 4,
+      orderbookMakerQuotes: () => validMaker,
+      orderbookPublisher: async () => ({ accepted: 3, total: 3 }),
+    });
+
+    const usdtSnap = await api("GET", "/api/orderbook/snapshot?chain=eth&network=sepolia&asset=USDT");
+    assert.equal(usdtSnap.status, 200);
+    assert.equal(usdtSnap.body.view.pair.asset, "USDT");
+    assert.equal(usdtSnap.body.active_order, null);
+    assert.equal(usdtSnap.body.maker.quotes.length, 1);
+    assert.equal(usdtSnap.body.maker.quotes[0].quote_id, "q-sep-usdt");
+
+    const sepUsdtOrder = makeOrder({
+      chain: "eth",
+      network: "sepolia",
+      asset: "USDT",
+      noid_micro: "10000000",
+      quote_units: "1000000",
+    });
+    const pv = await api("POST", "/api/orderbook/preview", sepUsdtOrder);
+    assert.equal(pv.status, 200);
+
+    const p1 = await api("POST", "/api/orderbook/post", { order: sepUsdtOrder, confirm: pv.body.preview.digest });
+    assert.equal(p1.status, 200);
+
+    // Snapshot returns secret-free active_order for UI re-hydration!
+    const snapAfterPost = await api("GET", "/api/orderbook/snapshot");
+    assert.equal(snapAfterPost.status, 200);
+    assert.ok(snapAfterPost.body.active_order);
+    assert.equal(snapAfterPost.body.active_order.d, p1.body.posted.d);
+    assert.equal(snapAfterPost.body.active_order.secret, undefined);
+
+    // Withdraw first order -> program mode allows posting a replacement order immediately!
+    clock.nowMs = (NOW + 60) * 1000;
+    const w1 = await api("POST", "/api/orderbook/status", { order_id: p1.body.posted.d, status: "withdrawn" });
+    assert.equal(w1.status, 200);
+
+    clock.nowMs = (NOW + 120) * 1000;
+    const p2 = await api("POST", "/api/orderbook/post", { order: sepUsdtOrder, confirm: pv.body.preview.digest });
+    assert.equal(p2.status, 200, JSON.stringify(p2.body));
+    assert.notEqual(p2.body.posted.d, p1.body.posted.d);
+  } finally {
+    await env.cleanup();
+  }
 });

@@ -40,6 +40,9 @@ const RAW_PATH_RE = /(?:^|[\s(['":;])(?:\/[^\s)'"\]]{2,}|\\\\[^\s)'"\]]+|[A-Za-z
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
 
 const SNAPSHOT_QUERY_KEYS = new Set(["chain", "network", "asset", "warn_bps"]);
+const SNAPSHOT_CHAINS = new Set(["eth", "sol"]);
+const SNAPSHOT_NETWORKS = new Set(["mainnet", "sepolia", "devnet", "localnet"]);
+const SNAPSHOT_ASSETS = new Set(["ETH", "USDT", "USDC", "SOL"]);
 const INGEST_BODY_KEYS = new Set(["event", "events"]);
 const PREVIEW_BODY_KEYS = new Set([
   "side",
@@ -58,7 +61,7 @@ const PREVIEW_BODY_KEYS = new Set([
 ]);
 const POST_FLAT_BODY_KEYS = new Set([...PREVIEW_BODY_KEYS, "dir", "confirm"]);
 const POST_NESTED_BODY_KEYS = new Set(["dir", "confirm", "order"]);
-const STATUS_BODY_KEYS = new Set(["dir", "status", "withdraw", "d"]);
+const STATUS_BODY_KEYS = new Set(["dir", "status", "withdraw", "d", "order_id"]);
 
 function isPlainObject(value) {
   return (
@@ -251,6 +254,174 @@ async function resolveSnapshotRefPrice(marketRef, { chain, network, asset, now }
   return computed.refPriceScaled;
 }
 
+// ------------------------------------------------------------------ Strict Maker Snapshot Adapter
+
+const MAKER_STALE_AFTER_S = 600;
+const MAKER_MAX_QUOTES = 256;
+const MAKER_MAX_WITHDRAWS = 256;
+const MAKER_MAX_HALT_REASONS = 64;
+const MAKER_FORBIDDEN_SECRET_KEY_RE =
+  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key/i;
+
+function hasUnsafeMakerValueDeep(value, depth = 0) {
+  if (depth > 12) return true;
+  if (typeof value === "bigint" || typeof value === "function" || typeof value === "symbol") return true;
+  if (value === null || typeof value !== "object") return false;
+  if (Object.getOwnPropertySymbols(value).length > 0) return true;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasUnsafeMakerValueDeep(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (!isPlainObject(value)) return true;
+  for (const k of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_PROTO_KEY_SET.has(k) || MAKER_FORBIDDEN_SECRET_KEY_RE.test(k)) return true;
+    if (hasUnsafeMakerValueDeep(value[k], depth + 1)) return true;
+  }
+  return false;
+}
+
+function makeUnavailableMakerSnapshot(reason) {
+  return {
+    version: 1,
+    mode: "dry-run",
+    simulated: true,
+    halted: true,
+    stale: true,
+    generated_at: null,
+    quotes: [],
+    withdraw_quote_ids: [],
+    halt_reasons: [sanitizeErrorMessage(reason || "Maker quotes unavailable.")],
+  };
+}
+
+function projectMakerQuote(q) {
+  if (!isPlainObject(q)) return null;
+  const quoteId = typeof q.quote_id === "string" ? ob.sanitizeDisplayText(q.quote_id, 128) : "";
+  const side = q.side === "buy-noid" || q.side === "sell-noid" ? q.side : null;
+  const chain = typeof q.chain === "string" && SNAPSHOT_CHAINS.has(q.chain) ? q.chain : null;
+  const network = typeof q.network === "string" && SNAPSHOT_NETWORKS.has(q.network) ? q.network : null;
+  const rawAsset = typeof q.asset === "string" ? q.asset.trim().toUpperCase() : "";
+  const asset = SNAPSHOT_ASSETS.has(rawAsset) ? rawAsset : null;
+  if (!quoteId || !side || !chain || !network || !asset) return null;
+  const out = {
+    quote_id: quoteId,
+    side,
+    chain,
+    network,
+    asset,
+  };
+  if (typeof q.noid_micro === "string") out.noid_micro = ob.sanitizeDisplayText(q.noid_micro, 40);
+  if (typeof q.quote_units === "string") out.quote_units = ob.sanitizeDisplayText(q.quote_units, 40);
+  if (typeof q.noid_display === "string") out.noid_display = ob.sanitizeDisplayText(q.noid_display, 48);
+  if (typeof q.quote_display === "string") out.quote_display = ob.sanitizeDisplayText(q.quote_display, 48);
+  if (typeof q.price_scaled === "string") out.price_scaled = ob.sanitizeDisplayText(q.price_scaled, 48);
+  if (typeof q.price_display === "string") out.price_display = ob.sanitizeDisplayText(q.price_display, 64);
+  if (typeof q.tier_index === "number" && Number.isInteger(q.tier_index) && q.tier_index >= 0 && q.tier_index < 32) {
+    out.tier_index = q.tier_index;
+  }
+  if (typeof q.tier_usd_cents === "string") out.tier_usd_cents = ob.sanitizeDisplayText(q.tier_usd_cents, 32);
+  else if (typeof q.tier_usd_cents === "number" && Number.isSafeInteger(q.tier_usd_cents) && q.tier_usd_cents > 0) {
+    out.tier_usd_cents = String(q.tier_usd_cents);
+  }
+  if (typeof q.eff_price_e8 === "string") out.eff_price_e8 = ob.sanitizeDisplayText(q.eff_price_e8, 32);
+  else if (typeof q.eff_price_e8 === "number" && Number.isSafeInteger(q.eff_price_e8) && q.eff_price_e8 > 0) {
+    out.eff_price_e8 = String(q.eff_price_e8);
+  }
+  if (typeof q.expires_at === "number" && Number.isSafeInteger(q.expires_at) && q.expires_at > 0) {
+    out.expires_at = q.expires_at;
+  }
+  return out;
+}
+
+/**
+ * Strictly sanitize, filter, and project an untrusted or file-read maker quotes snapshot
+ * before exposing it on `GET /api/orderbook/snapshot`.
+ *
+ * - Unwraps `{ ok: true, data }` (from `parseMakerQuotesFile`/`parseMakerQuotesJson`) or accepts a plain object.
+ * - Converts `{ ok: false, error/reason }` into a path-redacted halted/stale maker status object.
+ * - Rejects arrays, non-plain objects, prototype-pollution keys, secret keys, and BigInt values.
+ * - Filters expired quotes (`expires_at <= now`) and filters quotes to `(chain, network, asset)`.
+ * - Marks `stale: true` if `raw.stale === true`, `now - generated_at > 600`, or all quotes expired.
+ */
+function normalizeMakerSnapshot(raw, { now, chain = null, network = null, asset = null } = {}) {
+  if (raw === null || raw === undefined) return null;
+  if (!isPlainObject(raw)) {
+    return makeUnavailableMakerSnapshot("Maker quotes unavailable.");
+  }
+  if (raw.ok === false) {
+    return makeUnavailableMakerSnapshot(raw.error || raw.reason || "Maker quotes unavailable.");
+  }
+  const doc = raw.ok === true && isPlainObject(raw.data) ? raw.data : raw;
+  if (hasUnsafeMakerValueDeep(doc)) {
+    return makeUnavailableMakerSnapshot("Maker quotes snapshot rejected.");
+  }
+
+  const ts = typeof now === "number" && Number.isSafeInteger(now) ? now : Math.floor(Date.now() / 1000);
+  const mode = doc.mode === "live" ? "live" : "dry-run";
+  const simulated = typeof doc.simulated === "boolean" ? doc.simulated : mode !== "live";
+  const halted = doc.halted === true;
+  const generatedAt =
+    typeof doc.generated_at === "number" && Number.isSafeInteger(doc.generated_at) && doc.generated_at > 0
+      ? doc.generated_at
+      : null;
+
+  const rawQuotes = Array.isArray(doc.quotes) ? doc.quotes.slice(0, MAKER_MAX_QUOTES) : [];
+  const unexpiredQuotes = [];
+  for (const rawQ of rawQuotes) {
+    const q = projectMakerQuote(rawQ);
+    if (!q) continue;
+    if (q.expires_at !== undefined && q.expires_at <= ts) continue;
+    unexpiredQuotes.push(q);
+  }
+
+  const filteredQuotes = unexpiredQuotes.filter((q) => {
+    if (chain && q.chain !== chain) return false;
+    if (network && q.network !== network) return false;
+    if (asset && q.asset !== asset) return false;
+    return true;
+  });
+
+  const withdrawIds = [];
+  if (Array.isArray(doc.withdraw_quote_ids)) {
+    const seen = new Set();
+    for (const rawId of doc.withdraw_quote_ids.slice(0, MAKER_MAX_WITHDRAWS)) {
+      if (typeof rawId !== "string") continue;
+      const cleanId = ob.sanitizeDisplayText(rawId, 128);
+      if (cleanId && !seen.has(cleanId)) {
+        seen.add(cleanId);
+        withdrawIds.push(cleanId);
+      }
+    }
+  }
+
+  const haltReasons = [];
+  if (Array.isArray(doc.halt_reasons)) {
+    for (const r of doc.halt_reasons.slice(0, MAKER_MAX_HALT_REASONS)) {
+      if (typeof r !== "string") continue;
+      const clean = sanitizeErrorMessage(r);
+      if (clean) haltReasons.push(clean);
+    }
+  }
+
+  const allExpired = rawQuotes.length > 0 && unexpiredQuotes.length === 0;
+  const ageStale = generatedAt !== null && ts - generatedAt > MAKER_STALE_AFTER_S;
+  const stale = doc.stale === true || ageStale || allExpired;
+
+  return {
+    version: 1,
+    mode,
+    simulated,
+    halted,
+    stale,
+    generated_at: generatedAt,
+    quotes: filteredQuotes,
+    withdraw_quote_ids: withdrawIds,
+    halt_reasons: haltReasons,
+  };
+}
+
 // ------------------------------------------------------------------ Route Handler Factory
 
 /**
@@ -288,12 +459,15 @@ function createOrderbookRoutes(opts = {}) {
       now: nowS,
       ...(opts.powBits !== undefined ? { powBits: opts.powBits } : {}),
       ...(opts.pinnedPrograms !== undefined ? { pinnedPrograms: opts.pinnedPrograms } : {}),
+      ...(opts.allowReplaceClosed === true ? { allowReplaceClosed: true } : {}),
     });
 
   const marketRef = typeof opts.marketRef === "function" ? opts.marketRef : null;
+  const makerQuotes = typeof opts.makerQuotes === "function" ? opts.makerQuotes : null;
   const assertLock = typeof opts.assertLock === "function" ? opts.assertLock : null;
   const auditLog = typeof opts.auditLog === "function" ? opts.auditLog : null;
   const defaultDataDir = opts.defaultDataDir ?? null;
+  const previewPowBits = opts.powBits !== undefined ? opts.powBits : ob.MIN_POW_BITS;
 
   function emitAudit(entry) {
     if (!auditLog) return;
@@ -328,22 +502,44 @@ function createOrderbookRoutes(opts = {}) {
         seenParams.add(k);
       }
 
-      const chain = params.get("chain");
-      const network = params.get("network");
-      const asset = params.get("asset");
-      if (!chain || !network || !asset) {
-        return {
-          status: 400,
-          body: { ok: false, error: "Query parameters chain, network, and asset are required." },
-        };
+      const chain = params.get("chain") || null;
+      const network = params.get("network") || null;
+      const asset = params.get("asset") || null;
+
+      if (chain && !SNAPSHOT_CHAINS.has(chain)) {
+        return { status: 400, body: { ok: false, error: "Unsupported chain filter." } };
+      }
+      if (network && !SNAPSHOT_NETWORKS.has(network)) {
+        return { status: 400, body: { ok: false, error: "Unsupported network filter." } };
+      }
+      if (asset && !SNAPSHOT_ASSETS.has(asset)) {
+        return { status: 400, body: { ok: false, error: "Unsupported asset filter." } };
       }
 
-      const specRes = ob.resolveOrderSpec(chain, network, asset, policyOpts);
-      if (!specRes.ok) {
-        return {
-          status: 409,
-          body: { ok: false, error: sanitizeErrorMessage(specRes.why), code: specRes.code },
-        };
+      if (chain && network && asset) {
+        const specRes = ob.resolveOrderSpec(chain, network, asset, policyOpts);
+        if (!specRes.ok) {
+          return {
+            status: 409,
+            body: { ok: false, error: sanitizeErrorMessage(specRes.why), code: specRes.code },
+          };
+        }
+      } else if (chain === "sol" && network === "mainnet") {
+        const specRes = ob.resolveOrderSpec("sol", "mainnet", "SOL", policyOpts);
+        if (!specRes.ok) {
+          return {
+            status: 409,
+            body: { ok: false, error: sanitizeErrorMessage(specRes.why), code: specRes.code },
+          };
+        }
+      } else if (chain && network) {
+        const chainSpec = ob.CHAIN_SPECS[chain];
+        if (!chainSpec || !(network in chainSpec.networks)) {
+          return {
+            status: 409,
+            body: { ok: false, error: `Unsupported network "${network}" for chain "${chain}".`, code: "UNSUPPORTED_NETWORK" },
+          };
+        }
       }
 
       let warnBps = ob.DEFAULT_WARN_DEVIATION_BPS;
@@ -359,18 +555,46 @@ function createOrderbookRoutes(opts = {}) {
       const ts = nowS();
       book.prune(ts);
 
-      const refPriceScaled = await resolveSnapshotRefPrice(marketRef, { chain, network, asset, now: ts });
+      const refPriceScaled =
+        chain && network && asset
+          ? await resolveSnapshotRefPrice(marketRef, { chain, network, asset, now: ts })
+          : null;
       const snap = book.snapshot({
-        chain,
-        network,
-        asset,
+        ...(chain ? { chain } : {}),
+        ...(network ? { network } : {}),
+        ...(asset ? { asset } : {}),
         now: ts,
         ...(refPriceScaled !== null ? { refPriceScaled } : {}),
         warnDeviationBps: warnBps,
       });
 
       const view = buildOrderbookView(snap, { now: ts });
-      return { status: 200, body: { ok: true, view } };
+      let maker = null;
+      if (makerQuotes) {
+        try {
+          const m = await makerQuotes({ chain, network, asset, now: ts });
+          maker = normalizeMakerSnapshot(m, { now: ts, chain, network, asset });
+        } catch (err) {
+          maker = makeUnavailableMakerSnapshot(err && err.message ? err.message : "Maker quotes unavailable.");
+        }
+      }
+
+      // Secret-free view of the active sidecar (if any) so the UI panel can re-hydrate Withdraw controls across reloads.
+      let activeOrder = null;
+      const primaryDir = Array.isArray(defaultDataDir) ? defaultDataDir[0] : defaultDataDir;
+      if (typeof primaryDir === "string" && primaryDir && typeof poster.view === "function") {
+        try {
+          const check = resolveContainedDir(undefined, primaryDir);
+          if (check.ok) {
+            const v = poster.view(check.dir);
+            if (v && !v.expired) activeOrder = v;
+          }
+        } catch {
+          activeOrder = null;
+        }
+      }
+
+      return { status: 200, body: { ok: true, view, active_order: activeOrder, ...(maker ? { maker } : {}) } };
     } catch (e) {
       return errorResponse(e);
     }
@@ -441,6 +665,7 @@ function createOrderbookRoutes(opts = {}) {
         const pv = ob.previewOrder(body, policyOpts);
         const safePreview = {
           ...pv,
+          pow_bits: previewPowBits,
           priceQuoteUnitsPerNoidScaled: pv.priceQuoteUnitsPerNoidScaled.toString(),
         };
         return { status: 200, body: { ok: true, preview: safePreview } };
@@ -507,28 +732,36 @@ function createOrderbookRoutes(opts = {}) {
         const dirCheck = resolveContainedDir(body.dir, defaultDataDir);
         if (!dirCheck.ok) return { status: dirCheck.status, body: { ok: false, error: dirCheck.error } };
 
-        if (body.status !== "taken" && body.status !== "closed") {
-          return { status: 400, body: { ok: false, error: 'status must be "taken" or "closed".' } };
+        if (body.status !== "taken" && body.status !== "closed" && body.status !== "withdrawn") {
+          return { status: 400, body: { ok: false, error: 'status must be "taken", "closed", or "withdrawn".' } };
         }
         if (body.withdraw !== undefined && typeof body.withdraw !== "boolean") {
           return { status: 400, body: { ok: false, error: "withdraw must be a boolean." } };
         }
 
-        // Bind optional `d` strictly to the active sidecar's `d` (prevents stale/wrong-order cancellation).
-        if (body.d !== undefined && body.d !== null) {
-          const active = ob.readOrderbookState(dirCheck.dir);
-          if (typeof body.d !== "string" || !HEX32_RE.test(body.d) || !active || active.d !== body.d) {
-            return {
-              status: 409,
-              body: { ok: false, error: "This order is no longer the active order for this directory." },
-            };
-          }
+        const hasD = body.d !== undefined && body.d !== null;
+        const hasOrderId = body.order_id !== undefined && body.order_id !== null;
+        if (hasD && hasOrderId && body.d !== body.order_id) {
+          return { status: 400, body: { ok: false, error: "d and order_id must match when both are provided." } };
         }
+        const targetD = hasD ? body.d : hasOrderId ? body.order_id : null;
+
+        // Fast format validation; atomic `old.d === expectedD` check executes inside poster.setStatus's per-dir lock.
+        if (targetD !== null && (typeof targetD !== "string" || !HEX32_RE.test(targetD))) {
+          return {
+            status: 409,
+            body: { ok: false, error: "This order is no longer the active order for this directory." },
+          };
+        }
+
+        const resolvedStatus = body.status === "withdrawn" ? "closed" : body.status;
+        const doWithdraw = body.status === "withdrawn" || (resolvedStatus === "closed" && body.withdraw === true);
 
         const posted = await poster.setStatus({
           dir: dirCheck.dir,
-          status: body.status,
-          withdraw: body.status === "closed" && body.withdraw === true,
+          status: resolvedStatus,
+          withdraw: doWithdraw,
+          ...(targetD !== null ? { expectedD: targetD } : {}),
         });
 
         emitAudit({
@@ -539,7 +772,7 @@ function createOrderbookRoutes(opts = {}) {
           network: posted.network,
           asset: posted.asset,
           status: posted.status,
-          withdraw: body.status === "closed" && body.withdraw === true,
+          withdraw: doWithdraw,
           accepted: posted.accepted,
           total: posted.total,
         });
@@ -567,7 +800,9 @@ module.exports = {
   MAX_INGEST_BATCH,
   WARN_BPS_MIN,
   WARN_BPS_MAX,
+  MAKER_STALE_AFTER_S,
   sanitizeErrorMessage,
+  normalizeMakerSnapshot,
   resolveContainedDir,
   createOrderbookRoutes,
 };

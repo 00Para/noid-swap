@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/operator.css">
   <link rel="stylesheet" href="/launch.css">
   <link rel="stylesheet" href="/board.css">
+  <link rel="stylesheet" href="/orderbook.css">
 </head>
 <body>
   <a id="skip-link" class="skip" href="#next-action">Skip to the next action</a>
@@ -22,6 +23,7 @@
         <span id="mode-chip" class="chip quiet">…</span>
         <div class="strip-tools">
           <div id="role-switch" class="seg" role="group" aria-label="Which side you are on"></div>
+          <button id="orderbook-toggle" type="button" class="btn ghost sm">Orderbook</button>
           <button id="refresh" type="button" class="btn ghost sm">Refresh</button>
         </div>
       </div>
@@ -33,6 +35,7 @@
   <section id="demo-bar" class="demo-bar" aria-label="Demo controls" hidden></section>
 
   <main id="main" class="wrap">
+    <section id="ob-root" class="ob" aria-label="Two-sided orderbook" hidden></section>
     <div id="pg-root" class="pg" hidden></div>
     <div id="bd-root" class="bd" hidden></div>
     <section id="pg-card" class="sc-card" tabindex="-1" aria-label="This swap, step by step" hidden></section>
@@ -88,6 +91,7 @@
   <script src="/boardview.js"></script>
   <script src="/board.js"></script>
   <script src="/programwords.js"></script>
+  <script src="/orderbook-panel.js"></script>
   <script src="/operator.js"></script>
 </body>
 </html>
