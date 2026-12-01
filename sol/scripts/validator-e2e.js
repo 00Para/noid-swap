@@ -10,7 +10,8 @@
  *
  * Exercises live on-chain execution against the compiled sBPF `.so` binary:
  *  (a) Native SOL InitLock -> `swap-cli sol tick` -> Claim -> `swap-cli sol tick` (verified revealed
- *      secret matches Alice's sealed secret) -> Close (100% rent reclaimed).
+ *      secret matches Alice's sealed secret) + `swap-cli sol claim --dry-run` (real `noid_gkr`
+ *      SNARK intent proof) -> Close (100% rent reclaimed).
  *  (b) Native SOL pre-funded `escrow_pda` -> InitLock -> wrong secret (`0x6038`) -> premature Refund
  *      (`0x6037`) -> wait past timelock -> `Refund --and-close` (reclaims principal + pre-funded + rent).
  *  (c) SPL USDC (`4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`) InitLock -> 1 micro-USDC dust
@@ -18,7 +19,8 @@
  *      readonly `receiver` signer) -> `amount + 1` received, vault closed into escrow (`4,517,040`),
  *      Bob Close reclaims all `4,517,040` lamports.
  *  (d) SPL USDC InitLock -> wait past timelock -> `Refund --and-close`.
- *  (e) `solana program set-upgrade-authority --final` -> `live.js check-program` reports `immutable: true`.
+ *  (e) `solana program set-upgrade-authority --final` -> `live.js check-program` reports `immutable: true`
+ *      -> `pin-program.js` verifies on-chain `ProgramData` ELF bytes SHA-256 against local `.so`.
  */
 
 "use strict";
@@ -57,6 +59,7 @@ const {
   signTransaction,
 } = require("../src/index");
 const live = require("./live");
+const { runPinProgram } = require("./pin-program");
 
 const DEFAULT_SOLANA_BIN_DIR = "/Users/cash/.local/share/solana/install/active_release/bin";
 const DEFAULT_V3_SO = path.resolve(__dirname, "../program/target/deploy-devnet/sol_htlc_program.so");
@@ -534,10 +537,10 @@ function makeNoidFixture(tip, nowUnix) {
     observed_at: nowUnix,
     tip,
     next_call_height: tip + 1,
-    epoch_anchor: null,
-    fee_floor: 1000,
-    fee_estimate_1_1: 1000,
-    relay_floor: 1000,
+    epoch_anchor: "11".repeat(32),
+    fee_floor: 5_800,
+    fee_estimate_1_1: 10_000,
+    relay_floor: 5_800,
     instance: inst,
     instance_matches_opening: true,
     active_authority: ALICE_NOID_TEST,
@@ -550,6 +553,51 @@ function makeNoidFixture(tip, nowUnix) {
     tracked_tx_pending: false,
     funding_pending: false,
     tip_time: nowUnix,
+  };
+}
+
+function makeNoidClaimRpcFixture({
+  activeAuthority,
+  slotIndex,
+  creationId,
+  amountMicronoid,
+  tip,
+  nowUnix,
+}) {
+  const anchor = "11".repeat(32);
+  const slotObj = {
+    slot_index: slotIndex,
+    value: Number(amountMicronoid),
+    creation_id: creationId,
+    owner: "",
+    empty: false,
+  };
+  return {
+    description: "Recorded Parano1d HashTimeLockV2 RPC fixture for live sol claim proof",
+    calls: [
+      { method: "paranoid_blockCount", result: tip },
+      { method: "paranoid_getEpochAnchor", result: anchor },
+      { method: "paranoid_estimateFeeDetailed", result: { fee_micronoid: 10_000 } },
+      { method: "paranoid_getMempoolStats", result: { fee_floor: 5_800 } },
+      { method: "paranoid_getBlockHeader", result: { height: tip, timestamp: nowUnix } },
+      {
+        method: "paranoid_getObjectInstances",
+        result: { height: tip, slots: [slotObj], next_slot: null },
+      },
+      {
+        method: "paranoid_getObjectStatus",
+        result: {
+          matches_opening: true,
+          active_authority: activeAuthority,
+          tip_height: tip,
+          slot: slotObj,
+        },
+      },
+      { method: "paranoid_getMempoolInfo", result: { txs: [] } },
+      { method: "paranoid_getMempoolEntry", result: null },
+      { method: "paranoid_getTx", result: null },
+      { method: "paranoid_getSlotHintsSalted", result: [19] },
+    ],
   };
 }
 
@@ -947,9 +995,61 @@ async function runScenarioA({
       secretHex,
       "swap-cli revealed_secret_hex does not match Alice secret!"
     );
+
+    // Prove and locally self-verify a real Parano1d `HashTimeLockV2` (`noid_gkr`) claim tx using
+    // Bob's learned Solana secret (`swap-cli sol claim --dry-run --intent-out ...`).
+    const [slotIndex, creationId] = bobAfterClaim.noid_funded_slot || [1, 1];
+    const claimFixturePath = path.join(dirA, "claim-rpc-fixture.json");
+    const bobIntentPath = path.join(dirA, "bob-noid-claim.hex");
+    fs.writeFileSync(
+      claimFixturePath,
+      JSON.stringify(
+        makeNoidClaimRpcFixture({
+          activeAuthority: ALICE_NOID_TEST,
+          slotIndex,
+          creationId,
+          amountMicronoid: bobAfterClaim.public.amount_micronoid,
+          tip: 300_026,
+          nowUnix: Math.floor(Date.now() / 1000),
+        })
+      )
+    );
+    const noidClaimOut = JSON.parse(
+      runCmd(
+        swapCliBin,
+        [
+          "sol",
+          "claim",
+          "--swap",
+          bobSwapPath,
+          "--noid-fixture",
+          claimFixturePath,
+          "--dry-run",
+          "--intent-out",
+          bobIntentPath,
+        ],
+        { env: bobEnv }
+      )
+    );
+    assert.strictEqual(noidClaimOut.role, "bob");
+    assert.strictEqual(noidClaimOut.action, "claim_noid");
+    assert.strictEqual(noidClaimOut.mode, "dry_run");
+    assert.strictEqual(noidClaimOut.submitted, false);
+    assert.strictEqual(noidClaimOut.recipient, BOB_NOID_TEST);
+    assert.strictEqual(noidClaimOut.self_verified, true);
+    assert.ok(Number.isInteger(noidClaimOut.intent_bytes) && noidClaimOut.intent_bytes > 0);
+    assert.match(noidClaimOut.tx_hash, /^[0-9a-f]{64}$/);
+    const intentHex = fs.readFileSync(bobIntentPath, "utf8").trim();
+    assert.match(intentHex, /^[0-9a-f]+$/i, "bob-noid-claim.hex must be lowercase/uppercase hex");
+    assert.ok(intentHex.length % 2 === 0, "bob-noid-claim.hex must have even hex length");
+    assert.strictEqual(intentHex.length / 2, noidClaimOut.intent_bytes);
+
     swapCliReport.postClaimPhase = tickPostClaim.next_phase;
     swapCliReport.secretLearned = true;
     swapCliReport.revealedSecretMatchesAlice = true;
+    swapCliReport.noidGkrClaimVerified = true;
+    swapCliReport.noidClaimTxid = noidClaimOut.tx_hash;
+    swapCliReport.noidClaimIntentBytes = noidClaimOut.intent_bytes;
 
     runCmd(
       swapCliBin,
@@ -1629,9 +1729,10 @@ async function runScenarioE({
   rpc2,
   genesisHash,
   programIdB58,
+  activeSoPath,
   payer,
 }) {
-  logStep("Scenario (e): Finalize upgrade authority -> check-program immutable: true");
+  logStep("Scenario (e): Finalize upgrade authority -> check-program immutable: true -> pin-program ELF verification");
   runCmd(
     solanaBin,
     [
@@ -1669,7 +1770,44 @@ async function runScenarioE({
   assert.strictEqual(checkRes.immutable, true, "check-program must report immutable: true");
   assert.strictEqual(checkRes.upgradeAuthority, null);
   assert.strictEqual(checkRes.commitment, "finalized");
-  return checkRes;
+
+  const pinRes = await runPinProgram(
+    [
+      "--program-id",
+      programIdB58,
+      "--so",
+      activeSoPath,
+      "--cluster",
+      "devnet",
+      "--genesis-hash",
+      genesisHash,
+      "--rpc",
+      rpc1,
+      "--rpc",
+      rpc2,
+    ],
+    { stdout: { write: () => {} } }
+  );
+  assert.strictEqual(pinRes.ok, true, "pin-program must pass on finalized program");
+  assert.strictEqual(pinRes.commitment, "finalized", "pin-program must report finalized commitment");
+  assert.strictEqual(pinRes.immutable, true, "pin-program must report immutable: true");
+  assert.strictEqual(pinRes.upgradeAuthority, null, "pin-program must report null upgradeAuthority");
+  assert.strictEqual(pinRes.elfVerified, true, "pin-program must report elfVerified: true");
+  assert.strictEqual(pinRes.pinSnippets, null, "pin-program must omit mainnet pinSnippets on devnet");
+  const expectedLocalSha256 = crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(activeSoPath))
+    .digest("hex");
+  assert.strictEqual(pinRes.elfSha256, expectedLocalSha256, "pin-program ELF SHA-256 mismatch");
+
+  return {
+    ...checkRes,
+    elfSha256: pinRes.elfSha256,
+    elfVerified: pinRes.elfVerified,
+    localSoBytes: pinRes.localSoBytes,
+    onChainElfSlotBytes: pinRes.onChainElfSlotBytes,
+    trailingZeroPaddingBytes: pinRes.trailingZeroPaddingBytes,
+  };
 }
 
 async function main() {
@@ -1943,12 +2081,15 @@ async function main() {
     }
 
     let activeProg = null;
+    let activeSoPath = null;
     if (deployStatus.v3.ok) {
       deployStatus.activeArch = "v3";
       activeProg = progV3;
+      activeSoPath = opts.programSo;
     } else if (deployStatus.v0.ok) {
       deployStatus.activeArch = "v0 (fallback; v3 deploy failed)";
       activeProg = progV0;
+      activeSoPath = opts.v0So;
     } else {
       throw new Error(
         `Neither v3 (${deployStatus.v3.error}) nor v0 (${deployStatus.v0.error}) could deploy`
@@ -2058,6 +2199,7 @@ async function main() {
       rpc2,
       genesisHash,
       programIdB58: activeProg.pubkey,
+      activeSoPath,
       payer,
     });
 
@@ -2103,6 +2245,11 @@ async function main() {
           immutable: scenarioE.immutable,
           upgradeAuthority: scenarioE.upgradeAuthority,
           commitment: scenarioE.commitment,
+          elfVerified: scenarioE.elfVerified,
+          elfSha256: scenarioE.elfSha256,
+          localSoBytes: scenarioE.localSoBytes,
+          onChainElfSlotBytes: scenarioE.onChainElfSlotBytes,
+          trailingZeroPaddingBytes: scenarioE.trailingZeroPaddingBytes,
         },
       },
     };

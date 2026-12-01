@@ -1,0 +1,176 @@
+# No1d Swap Solana HTLC Deployment Runbook
+
+Zero-fluff operator guide for compiling `sol/program/`, verifying sBPF ELF compatibility, running local validator soak tests, deploying to Devnet / Mainnet-Beta, revoking upgrade authority, cryptographically verifying on-chain ELF SHA-256 via `pin-program.js`, and pinning the immutable Mainnet program ID across the codebase.
+
+---
+
+## 1. Prerequisites & Toolchain
+
+- Solana CLI `4.4.2` (`Agave`) + platform-tools `v1.57`:
+  ```sh
+  export PATH="$HOME/.cache/solana/v1.57/platform-tools/rust/bin:$HOME/.local/share/solana/install/active_release/bin:$PATH"
+  ```
+- Note on `cu-check-syscall`: `sol_remaining_compute_units` is gated behind the opt-in `cu-check-syscall` feature and **must remain disabled** in both `default` (Mainnet) and `devnet` builds because feature `5TuppMutoyzhUSfuYdhgzD47F92GL1g89KpCZQKqedxP` (SIMD-0049) is inactive on live clusters.
+
+---
+
+## 2. Deterministic `.so` Builds (`v3` primary, `v0` compatibility fallback)
+
+Run inside `/Users/cash/noid-swap`:
+
+```sh
+# 1. Mainnet-Beta v3 (default features -> ClusterPolicy::Mainnet: SOL + USDT + USDC)
+cargo-build-sbf --offline --skip-tools-install --no-rustup-override \
+  --sbf-out-dir sol/program/target/deploy \
+  --manifest-path sol/program/Cargo.toml
+
+# 2. Devnet v3 (--features devnet -> ClusterPolicy::Devnet: SOL + Devnet USDC)
+cargo-build-sbf --offline --skip-tools-install --no-rustup-override \
+  --features devnet \
+  --sbf-out-dir sol/program/target/deploy-devnet \
+  --manifest-path sol/program/Cargo.toml
+
+# 3. Optional sBPF v0 fallback binaries
+cargo-build-sbf --offline --skip-tools-install --no-rustup-override \
+  --arch v0 \
+  --sbf-out-dir sol/program/target/deploy-v0 \
+  --manifest-path sol/program/Cargo.toml
+
+cargo-build-sbf --offline --skip-tools-install --no-rustup-override \
+  --features devnet --arch v0 \
+  --sbf-out-dir sol/program/target/deploy-devnet-v0 \
+  --manifest-path sol/program/Cargo.toml
+```
+
+Verified artifact sizes & local SHA-256 check:
+
+| Binary | Features / Arch | Observed Size |
+|---|---|---|
+| `sol/program/target/deploy/sol_htlc_program.so` | `default` (`Mainnet`, `v3`) | `111,512 B` |
+| `sol/program/target/deploy-devnet/sol_htlc_program.so` | `devnet` (`v3`) | `111,432 B` |
+| `sol/program/target/deploy-v0/sol_htlc_program.so` | `default` (`Mainnet`, `v0`) | `114,208 B` |
+| `sol/program/target/deploy-devnet-v0/sol_htlc_program.so` | `devnet` (`v0`) | `114,128 B` |
+
+```sh
+shasum -a 256 sol/program/target/deploy/sol_htlc_program.so \
+              sol/program/target/deploy-devnet/sol_htlc_program.so
+```
+
+Verify Rust host tests with warnings denied across all 4 feature sets:
+
+```sh
+for f in "" "devnet" "cu-check-syscall" "devnet,cu-check-syscall"; do
+  RUSTFLAGS="-D warnings" cargo test --manifest-path sol/program/Cargo.toml --offline ${f:+--features="$f"}
+done
+```
+
+---
+
+## 3. Compute Unit Budgets (Measured Live on Agave 4.4.2)
+
+- Observed live `Claim` execution:
+  - Native SOL `Claim`: `437,103` CUs
+  - SPL USDC `Claim` (auto-creating ATA): `455,871` CUs
+- Off-chain clients request `RECOMMENDED_CLAIM_COMPUTE_UNITS = 700_000` (enforced bounds `[600_000, 1_400_000]`) so Poseidon2b + ATA creation always complete comfortably within transaction limits while default 200k-CU attempts fail atomically at the VM compute meter without mutating state.
+
+---
+
+## 4. Local Validator Soak (`validator-e2e.js`) & Devnet Verification
+
+1. Build `swap-cli` without `--features dev` (required for the live validator E2E harness) and run the live `solana-test-validator 4.4.2` suite (deactivates `5TuppMutoyzhUSfuYdhgzD47F92GL1g89KpCZQKqedxP`, exercises Native SOL & SPL USDC lifecycles, pre-funded PDA anti-griefing, error codes `0x6038`/`0x6037`, `swap-cli sol tick` + real `noid_gkr` `sol claim --dry-run` proof, finalizes authority, and verifies on-chain ELF via `pin-program.js`):
+   ```sh
+   cargo build --manifest-path swap-cli/Cargo.toml --offline
+   npm --prefix sol run test:validator
+   ```
+2. Deploy to Solana Devnet and test pre-finalization (`--allow-mutable` only before revoking authority):
+   ```sh
+   solana program deploy sol/program/target/deploy-devnet/sol_htlc_program.so \
+     --program-id <DEVNET_PROGRAM_KEYPAIR> \
+     --keypair <AUTHORITY_KEYPAIR> \
+     --upgrade-authority <AUTHORITY_KEYPAIR> \
+     --url devnet --commitment finalized
+
+   node sol/scripts/pin-program.js \
+     --program-id <DEVNET_PROGRAM_ID> \
+     --so sol/program/target/deploy-devnet/sol_htlc_program.so \
+     --cluster devnet \
+     --rpc https://api.devnet.solana.com \
+     --rpc <SECOND_DEVNET_RPC> \
+     --allow-mutable
+
+   # Once Devnet soak passes, finalize upgrade authority and re-verify without --allow-mutable:
+   solana program set-upgrade-authority <DEVNET_PROGRAM_ID> --final \
+     --commitment finalized \
+     --keypair <AUTHORITY_KEYPAIR> \
+     --upgrade-authority <AUTHORITY_KEYPAIR> \
+     --url devnet
+
+   node sol/scripts/pin-program.js \
+     --program-id <DEVNET_PROGRAM_ID> \
+     --so sol/program/target/deploy-devnet/sol_htlc_program.so \
+     --cluster devnet \
+     --rpc https://api.devnet.solana.com \
+     --rpc <SECOND_DEVNET_RPC>
+   ```
+
+---
+
+## 5. Mainnet-Beta Deploy, Authority Revocation & Cryptographic Pin
+
+1. **Deploy Mainnet-Beta `v3` binary** (using a dedicated, freshly generated program keypair):
+   ```sh
+   solana program deploy sol/program/target/deploy/sol_htlc_program.so \
+     --program-id <MAINNET_PROGRAM_KEYPAIR> \
+     --keypair <DEPLOY_PAYER_KEYPAIR> \
+     --upgrade-authority <UPGRADE_AUTHORITY_KEYPAIR> \
+     --url <MAINNET_RPC_1> \
+     --commitment finalized
+   ```
+2. **Revoke upgrade authority permanently (`--final`)** — Mainnet clients (`swap-cli`, `live.js`, `pin-program.js`) fail closed on any upgradeable Mainnet program:
+   ```sh
+   solana program set-upgrade-authority <MAINNET_PROGRAM_ID> --final \
+     --commitment finalized \
+     --keypair <DEPLOY_PAYER_KEYPAIR> \
+     --upgrade-authority <UPGRADE_AUTHORITY_KEYPAIR> \
+     --url <MAINNET_RPC_1>
+   ```
+   Confirm upgrade authority is revoked at `finalized` commitment (~32 slots).
+3. **Verify immutability + exact on-chain ELF SHA-256 across 2 independent Mainnet RPCs**:
+   ```sh
+   node sol/scripts/pin-program.js \
+     --program-id <MAINNET_PROGRAM_ID> \
+     --so sol/program/target/deploy/sol_htlc_program.so \
+     --cluster mainnet-beta \
+     --rpc <MAINNET_RPC_1> \
+     --rpc <MAINNET_RPC_2>
+   ```
+   Confirm output shows:
+   - `"immutable": true`
+   - `"upgradeAuthority": null`
+   - `"commitment": "finalized"`
+   - `"elfVerified": true` and `"elfSha256"` matching `shasum -a 256 sol/program/target/deploy/sol_htlc_program.so`.
+   - Also double-check `node sol/scripts/live.js check-program --cluster mainnet-beta --program-id <MAINNET_PROGRAM_ID> --rpc <MAINNET_RPC_1> --rpc <MAINNET_RPC_2>`.
+
+---
+
+## 6. Files to Update When Pinning Mainnet & Post-Pin Verification
+
+Copy the `pinSnippets` emitted by `pin-program.js` (emitted only when `--cluster mainnet-beta` and `immutable === true`) into the exact 3 locations below:
+
+1. **`swap-cli/src/sol_params.rs`** (`SOL_MAINNET.pinned_program_id`):
+   Replace `pinned_program_id: None,` with `pinSnippets.swapCliSolParamsRs` (`pinned_program_id: Some([...]),`).
+2. **`ui/app/lib/sol-invitation.js`** (`SOL_PINNED_PROGRAMS.mainnet`):
+   Replace `mainnet: null,` with `pinSnippets.uiSolInvitationJs` (`mainnet: "<MAINNET_PROGRAM_ID>",`).
+3. **`sol/src/codec.js`** (optional JS default constant if pinning default Mainnet ID):
+   Add `pinSnippets.solCodecJs` (`const MAINNET_HTLC_PROGRAM_ID_B58 = "<MAINNET_PROGRAM_ID>";` and `const MAINNET_HTLC_PROGRAM_ID = decodePubkey(MAINNET_HTLC_PROGRAM_ID_B58);`) and export via `module.exports` (automatically re-exported by `sol/src/index.js`).
+
+Then run all post-pin regression suites (note: update any `pinned_program_id == None` Mainnet refusal assertions in `swap-cli` / `ui/app/test/sol-invitation.test.js` only to match the newly pinned ID if they explicitly tested the pre-launch `None` state):
+
+```sh
+cargo test --manifest-path sol/poseidon2b/Cargo.toml --offline
+cargo test --manifest-path sol/htlc/Cargo.toml --offline
+cargo test --manifest-path sol/program/Cargo.toml --offline
+cargo test --manifest-path swap-cli/Cargo.toml --offline
+node --test sol/test/*.test.js
+node --test ui/app/test/sol-invitation.test.js
+```
