@@ -788,18 +788,34 @@ function requireParties(settings, addrs = {}) {
 /** A refusal text naming every term of Bob that is empty or not a whole number (env.sh `require_bob_terms`), else null. Nothing of Alice's is needed. */
 function requireBobTerms(settings, addrs = {}) {
   const p = parties(settings, addrs);
-  const val = { bob_noid: p.bob_noid, bob_eth: p.bob_eth, contract: settings.contract, amount_micronoid: settings.amount_micronoid, amount_wei: settings.amount_wei, chain_id: settings.chain_id, profile: settings.profile, contract_version: settings.contract_version };
+  const isErc20 = settings.v === 2 || settings.eth_asset === "USDT" || settings.eth_asset === "USDC";
+  const val = {
+    bob_noid: p.bob_noid,
+    bob_eth: p.bob_eth,
+    contract: settings.contract,
+    amount_micronoid: settings.amount_micronoid,
+    amount_wei: settings.amount_wei,
+    chain_id: settings.chain_id,
+    profile: settings.profile,
+    contract_version: settings.contract_version,
+    ...(isErc20 ? { eth_asset: settings.eth_asset, eth_token: settings.eth_token, eth_token_amount: settings.eth_token_amount } : {}),
+  };
   const bad = [];
   for (const [k, v] of Object.entries(val)) {
     if (v === null || v === undefined || v === "") bad.push(`${k} (empty)`);
   }
-  for (const k of ["amount_micronoid", "amount_wei", "chain_id", "contract_version"]) {
+  for (const k of ["amount_micronoid", "amount_wei", "chain_id", "contract_version", ...(isErc20 ? ["eth_token_amount"] : [])]) {
     const v = val[k];
     if (v === null || v === undefined || v === "") continue;
     if (!/^[0-9]+$/.test(String(v))) bad.push(`${k} (not a whole number: '${v}')`);
   }
+  if (isErc20) {
+    if (settings.eth_asset !== "USDT" && settings.eth_asset !== "USDC") bad.push(`eth_asset (not USDT or USDC)`);
+    if (typeof settings.eth_token === "string" && !ETH_RE.test(settings.eth_token)) bad.push(`eth_token (not an Ethereum address)`);
+    if (settings.amount_wei !== undefined && settings.amount_wei !== null && String(settings.amount_wei) !== "0") bad.push(`amount_wei (must be 0 for ERC-20)`);
+  }
   if (!bad.length) return null;
-  return `Bob's terms are not complete in run.json: ${bad.join(" ")}. new-bob needs bob_noid, bob_eth, contract, amount_micronoid, amount_wei, chain_id, profile and contract_version (nothing of Alice's)`;
+  return `Bob's terms are not complete in run.json: ${bad.join(" ")}. new-bob needs bob_noid, bob_eth, contract, amount_micronoid, ${isErc20 ? "eth_asset, eth_token, eth_token_amount" : "amount_wei"}, chain_id, profile and contract_version (nothing of Alice's)`;
 }
 
 /** A refusal text when a payout address is not set in the right shape (env.sh `require_payout_settings`); kind is "noid", "eth" or "both". */
@@ -863,6 +879,19 @@ function walletParse(kind, text) {
     let r = need(str(v.address) && E0.test(v.address), "address");
     for (const k of ["requiredWei", "reserveWei", "balanceWei", "shortfallWei"]) r = r || need(str(v[k]) && DEC.test(v[k]), k);
     r = check(r, need(typeof v.covered === "boolean", "covered"), need(v.keyChecked === true, "keyChecked"), need(v.amountWei === undefined || v.amountWei === null || (str(v.amountWei) && DEC.test(v.amountWei)), "amountWei"));
+    const isErc20Res = v.lockKind === "poseidon_erc20" || (v.token !== undefined && v.token !== null);
+    if (isErc20Res) {
+      r = check(
+        r,
+        need(str(v.token) && E0.test(v.token), "token"),
+        need(str(v.asset) && /^(usdt|usdc)$/i.test(v.asset), "asset"),
+        need(v.ethCovered === undefined || typeof v.ethCovered === "boolean", "ethCovered"),
+      );
+      if (v.tokenRequired !== undefined) {
+        for (const k of ["tokenRequired", "tokenBalance", "tokenShortfall"]) r = r || need(str(v[k]) && DEC.test(v[k]), k);
+        r = check(r, need(typeof v.tokenCovered === "boolean", "tokenCovered"));
+      }
+    }
     if (r) return r;
     out("address", v.address);
     out("required_wei", v.requiredWei);
@@ -872,6 +901,17 @@ function walletParse(kind, text) {
     out("shortfall_wei", v.shortfallWei);
     out("covered", v.covered);
     out("key_checked", true);
+    if (isErc20Res) {
+      out("asset", String(v.asset).toUpperCase());
+      out("token", String(v.token).toLowerCase());
+      if (typeof v.ethCovered === "boolean") out("eth_covered", v.ethCovered);
+      if (v.tokenRequired !== undefined) {
+        out("token_required", v.tokenRequired);
+        out("token_balance", v.tokenBalance);
+        out("token_shortfall", v.tokenShortfall);
+        out("token_covered", v.tokenCovered);
+      }
+    }
   } else if (kind === "step") {
     let r = check(
       need(["fund", "recover", "sweep"].includes(v.step), "step"),

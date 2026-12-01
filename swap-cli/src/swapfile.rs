@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::params::{self, ContractVersion, ProfileName};
+use crate::params::{self, ContractVersion, EthAsset, ProfileName};
 use crate::secret::{sha256, LockKind, Secret, Variant};
 use crate::state::{transition, Event, InvalidTransition, Phase, Role};
 use crate::watch::{hexbytes, hexbytes_opt, u128dec};
@@ -130,17 +130,26 @@ pub struct EthParams {
     /// Pinned HTLC deployment address.
     #[serde(with = "hexbytes")]
     pub contract: [u8; 20],
-    /// `keccak256(eth_getCode(contract))`. REVIEW-3 F1: always the constant of the file's lock kind (`params::HTLC_CODE_HASH` for
-    /// `sha256`, `params::HTLC_POSEIDON_V2_CODE_HASH` for `poseidon`) in a file this build accepts (`check` refuses anything else,
-    /// `None` included; the field stays optional only so an old file still parses).
+    /// `keccak256(eth_getCode(contract))`. REVIEW-3 F1: always the constant of the file's `(lock_kind, asset)` pair
+    /// (`params::HTLC_CODE_HASH` for `(sha256, eth)`, `params::HTLC_POSEIDON_V2_CODE_HASH` for `(poseidon, eth)`,
+    /// `params::HTLC_POSEIDON_ERC20_CODE_HASH` for `(poseidon, usdt|usdc)`) in a file this build accepts (`check` refuses
+    /// anything else, `None` included; the field stays optional only so an old file still parses).
     #[serde(default, with = "hexbytes_opt")]
     pub code_hash: Option<[u8; 32]>,
     /// Which Ethereum lock the swap uses (`secret::LockKind`): `sha256` (`HTLC.sol`, the default, not written, so a file without
-    /// the field keeps its digest) or `poseidon` (`HTLCPoseidonV2.sol`, locked on `A = Addr(s)`; raw variant only; no equivalence
+    /// the field keeps its digest) or `poseidon` (`HTLCPoseidonV2.sol` / `HTLCPoseidonERC20.sol`, locked on `A = Addr(s)`; raw variant only; no equivalence
     /// proof). Part of the digested public section: changing or dropping it breaks the digest, like `contract_version`.
     #[serde(default, skip_serializing_if = "LockKind::is_sha256")]
     pub lock_kind: LockKind,
-    /// The ETH amount Bob locks (JSON: decimal string).
+    /// Ethereum-side asset (`params::EthAsset`): `eth` (default, omitted on wire for v0.2.x backwards compatibility)
+    /// or an allowlisted 6-decimal ERC-20 (`usdt`, `usdc`). Part of the digested public section.
+    #[serde(default, skip_serializing_if = "EthAsset::is_eth")]
+    pub asset: EthAsset,
+    /// Allowlisted ERC-20 token contract address (`None` for native ETH, `Some(addr)` for `usdt`/`usdc`).
+    /// Omitted on wire when `None` so native ETH swaps serialize identically to v0.2.x.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hexbytes_opt")]
+    pub token: Option<[u8; 20]>,
+    /// The Ethereum-side amount Bob locks in base units (`10^-18` wei for ETH, `10^-6` micro-units for USDT/USDC; JSON: decimal string).
     #[serde(with = "u128dec")]
     pub amount_wei: u128,
     /// `A_eth`: Alice's receiving EOA.
@@ -149,6 +158,58 @@ pub struct EthParams {
     /// `B_eth`: Bob's sending EOA (the lock's `sender`).
     #[serde(with = "hexbytes")]
     pub bob_sender: [u8; 20],
+}
+
+impl EthParams {
+    /// The locked amount in base units (`10^-18` wei for ETH, `10^-6` base units for USDT/USDC).
+    pub fn amount_units(&self) -> u128 {
+        self.amount_wei
+    }
+}
+
+/// Validate `(asset, token, lock_kind)` invariants against `profile` and the other Ethereum addresses.
+fn validate_eth_asset(profile: ProfileName, eth: &EthParams) -> Result<(), SwapFileError> {
+    let inv = SwapFileError::Invalid;
+    match eth.asset {
+        EthAsset::Eth => {
+            if eth.token.is_some() {
+                return Err(inv("eth.token must not be set for native ETH".into()));
+            }
+        }
+        EthAsset::Usdt | EthAsset::Usdc => {
+            if eth.lock_kind != LockKind::Poseidon {
+                return Err(inv(format!(
+                    "ERC-20 asset `{}` requires --eth-lock-kind poseidon (HTLCPoseidonERC20); the sha256 lock kind supports native ETH only",
+                    eth.asset
+                )));
+            }
+            let Some(tok) = eth.token else {
+                return Err(inv(format!("eth.token is required for ERC-20 asset `{}`", eth.asset)));
+            };
+            if tok == [0u8; 20] {
+                return Err(inv("eth.token is the zero address".into()));
+            }
+            let expected = params::allowed_token_address(profile, eth.asset);
+            if expected != Some(tok) {
+                return Err(inv(format!(
+                    "eth.token 0x{} is not the allowlisted {} token for the {profile} profile (expected {})",
+                    hex::encode(tok),
+                    eth.asset.ticker(),
+                    expected.map_or_else(|| "none".to_string(), |e| format!("0x{}", hex::encode(e)))
+                )));
+            }
+            if tok == eth.contract {
+                return Err(inv("eth.token equals eth.contract".into()));
+            }
+            if tok == eth.alice_receiver {
+                return Err(inv("eth.token equals A_eth (alice_receiver)".into()));
+            }
+            if tok == eth.bob_sender {
+                return Err(inv("eth.token equals B_eth (bob_sender)".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Negotiated and derived swap parameters.
@@ -268,7 +329,9 @@ impl SwapPublic {
     ) -> Result<Self, SwapFileError> {
         let g = profile.gates();
         g.validate().map_err(|e| SwapFileError::Invalid(e.to_string()))?;
-        g.check_caps(amount_micronoid, eth.amount_wei, eth.chain_id).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
+        validate_eth_asset(profile, &eth)?;
+        g.check_caps_for_asset(amount_micronoid, eth.asset, eth.amount_wei, eth.chain_id)
+            .map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         if secret.is_public_test_vector() {
             return Err(SwapFileError::PublicTestVector);
         }
@@ -279,11 +342,11 @@ impl SwapPublic {
         if kind == LockKind::Poseidon && variant != Variant::Raw {
             return Err(SwapFileError::Invalid(poseidon_raw_only_message()));
         }
-        let pin = params::code_hash_for(kind);
+        let pin = params::code_hash_for_asset(kind, eth.asset).map_err(SwapFileError::Invalid)?;
         match eth.code_hash {
             None => eth.code_hash = Some(pin),
             Some(h) if h == pin => {}
-            Some(h) => return Err(SwapFileError::Invalid(other_contract_message_for(kind, "eth.code_hash", &h))),
+            Some(h) => return Err(SwapFileError::Invalid(other_contract_message_for(kind, eth.asset, "eth.code_hash", &h))),
         }
         let d = g.alice_deadline_eth(h_create).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         g.check_i5(h_create, d).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
@@ -381,7 +444,9 @@ impl SwapPublic {
         // Every gate number comes from the profile the file names (never from a global).
         let g = p.profile.gates();
         g.validate().map_err(|e| inv(e.to_string()))?;
-        g.check_caps(p.amount_micronoid, p.eth.amount_wei, p.eth.chain_id).map_err(|e| inv(e.to_string()))?;
+        validate_eth_asset(p.profile, &p.eth)?;
+        g.check_caps_for_asset(p.amount_micronoid, p.eth.asset, p.eth.amount_wei, p.eth.chain_id)
+            .map_err(|e| inv(e.to_string()))?;
         // REVIEW-2 F13: bundle data, so a checked add.
         if p.h_create.checked_add(g.d_offset) != Some(p.deadline_height) {
             return Err(inv(format!(
@@ -424,11 +489,11 @@ impl SwapPublic {
         // REVIEW-3 F1: one contract only. The pin must be the code hash compiled into this build (a missing pin included),
         // so a bundle or a file from a counterparty or another build that names a look-alike HTLC is refused here, on
         // `build`, `new-bob` and `load` alike.
-        let pin = params::code_hash_for(kind);
+        let pin = params::code_hash_for_asset(kind, p.eth.asset).map_err(inv)?;
         match p.eth.code_hash {
             Some(h) if h == pin => {}
-            Some(h) => return Err(inv(other_contract_message_for(kind, "eth.code_hash", &h))),
-            None => return Err(inv(format!("eth.code_hash is not pinned; this build pins 0x{} for the {kind} lock kind (REVIEW-3 F1)", hex::encode(pin)))),
+            Some(h) => return Err(inv(other_contract_message_for(kind, p.eth.asset, "eth.code_hash", &h))),
+            None => return Err(inv(format!("eth.code_hash is not pinned; this build pins 0x{} for lock kind {kind} / asset {} (REVIEW-3 F1)", hex::encode(pin), p.eth.asset))),
         }
         if p.eth.alice_receiver == p.eth.bob_sender {
             return Err(inv("A_eth equals B_eth".into()));
@@ -467,6 +532,25 @@ impl SwapPublic {
                 p.eth.lock_kind, terms.lock_kind
             )));
         }
+        if p.eth.asset != terms.eth_asset {
+            return Err(SwapFileError::Invalid(format!(
+                "bundle disagrees with your terms: the bundle locks Ethereum asset `{}`, you asked for `{}` (--eth-asset)",
+                p.eth.asset, terms.eth_asset
+            )));
+        }
+        if p.eth.token != terms.eth_token {
+            return Err(bad("eth.token (ERC-20 token contract address)"));
+        }
+        if terms.eth_asset.is_eth() && terms.eth_token.is_some() {
+            return Err(SwapFileError::Invalid("your terms set eth.token for native ETH".into()));
+        }
+        if terms.eth_asset.is_erc20() && terms.eth_token != params::allowed_token_address(terms.profile, terms.eth_asset) {
+            return Err(SwapFileError::Invalid(format!(
+                "your eth.token is not the allowlisted {} token for the {} profile",
+                terms.eth_asset.ticker(),
+                terms.profile
+            )));
+        }
         if p.eth.lock_kind == LockKind::Poseidon {
             // The word Bob will pass as `lockAddr` is the `claim_authority` of the opening HE rebuilt (docs/poseidon-leg.md section 6, step 2),
             // never a value taken on trust from the bundle's other fields.
@@ -493,8 +577,14 @@ impl SwapPublic {
             return Err(bad("eth.contract (pinned HTLC deployment)"));
         }
         // REVIEW-3 F1: Bob's own terms must name the contract compiled into this build, and the bundle must pin the same.
-        if terms.eth_code_hash != params::code_hash_for(p.eth.lock_kind) {
-            return Err(SwapFileError::Invalid(other_contract_message_for(p.eth.lock_kind, "your eth.code_hash", &terms.eth_code_hash)));
+        let expected_pin = params::code_hash_for_asset(p.eth.lock_kind, p.eth.asset).map_err(SwapFileError::Invalid)?;
+        if terms.eth_code_hash != expected_pin {
+            return Err(SwapFileError::Invalid(other_contract_message_for(
+                p.eth.lock_kind,
+                p.eth.asset,
+                "your eth.code_hash",
+                &terms.eth_code_hash,
+            )));
         }
         if p.eth.code_hash != Some(terms.eth_code_hash) {
             return Err(bad("eth.code_hash (the bundle pins another contract than the HTLC compiled into this build)"));
@@ -538,20 +628,36 @@ impl SwapPublic {
 
 /// REVIEW-3 F1: the refusal for a code hash other than the one compiled into this build.
 pub fn other_contract_message(what: &str, got: &[u8; 32]) -> String {
-    other_contract_message_for(LockKind::Sha256, what, got)
+    other_contract_message_for(LockKind::Sha256, EthAsset::Eth, what, got)
 }
 
-/// [`other_contract_message`] for the code hash of a given lock kind. A poseidon file refuses `HTLC_CODE_HASH` and the reverse.
-pub fn other_contract_message_for(kind: LockKind, what: &str, got: &[u8; 32]) -> String {
-    let (name, pin) = match kind {
-        LockKind::Sha256 => ("HTLC", params::HTLC_CODE_HASH),
-        LockKind::Poseidon => ("HTLCPoseidonV2", params::HTLC_POSEIDON_V2_CODE_HASH),
+/// [`other_contract_message`] for the code hash of a given `(lock_kind, asset)` pair.
+/// The three contracts (`HTLC`, `HTLCPoseidonV2`, `HTLCPoseidonERC20`) are never interchangeable.
+pub fn other_contract_message_for(kind: LockKind, asset: EthAsset, what: &str, got: &[u8; 32]) -> String {
+    let (name, pin) = match (kind, asset) {
+        (LockKind::Sha256, EthAsset::Eth) => ("HTLC", params::HTLC_CODE_HASH),
+        (LockKind::Poseidon, EthAsset::Eth) => ("HTLCPoseidonV2", params::HTLC_POSEIDON_V2_CODE_HASH),
+        (LockKind::Poseidon, EthAsset::Usdt | EthAsset::Usdc) => ("HTLCPoseidonERC20", params::HTLC_POSEIDON_ERC20_CODE_HASH),
+        (LockKind::Sha256, EthAsset::Usdt | EthAsset::Usdc) => {
+            return format!(
+                "{what} 0x{}: ERC-20 asset `{asset}` requires --eth-lock-kind poseidon (HTLCPoseidonERC20); the sha256 lock kind supports native ETH only",
+                hex::encode(got)
+            );
+        }
     };
-    format!(
-        "{what} 0x{} is not the {name} code hash compiled into this build, 0x{}: a different value means a different contract, and no option accepts one (REVIEW-3 F1; the lock kind of this swap is {kind})",
-        hex::encode(got),
-        hex::encode(pin)
-    )
+    if asset.is_eth() {
+        format!(
+            "{what} 0x{} is not the {name} code hash compiled into this build, 0x{}: a different value means a different contract, and no option accepts one (REVIEW-3 F1; the lock kind of this swap is {kind})",
+            hex::encode(got),
+            hex::encode(pin)
+        )
+    } else {
+        format!(
+            "{what} 0x{} is not the {name} code hash compiled into this build, 0x{}: a different value means a different contract, and no option accepts one (REVIEW-3 F1; lock kind {kind}, asset {asset})",
+            hex::encode(got),
+            hex::encode(pin)
+        )
+    }
 }
 
 /// Why the `poseidon` kind is refused for the stock-wallet variant (docs/poseidon-leg.md section 4).
@@ -583,12 +689,16 @@ pub struct BobTerms {
     pub contract_version: ContractVersion,
     /// The Ethereum lock kind Bob expects (`--eth-lock-kind`, default `sha256`); the bundle must carry the same one.
     pub lock_kind: LockKind,
+    /// The Ethereum-side asset Bob expects (`--eth-asset`, default `eth`); the bundle must carry the same one.
+    pub eth_asset: EthAsset,
+    /// The ERC-20 token contract address Bob expects (`None` for native ETH, `Some(addr)` for `usdt`/`usdc`).
+    pub eth_token: Option<[u8; 20]>,
     pub bob_noid: Address,
     pub amount_micronoid: u64,
     pub eth_chain_id: u64,
     pub eth_contract: [u8; 20],
-    /// REVIEW-3 F1: the keccak256 of the HTLC runtime code, never read from the bundle; it must equal the constant of the lock kind
-    /// (`params::HTLC_CODE_HASH`, or `params::HTLC_POSEIDON_V2_CODE_HASH`; the CLI fills it in when `--eth-code-hash` is omitted).
+    /// REVIEW-3 F1: the keccak256 of the HTLC runtime code, never read from the bundle; it must equal the constant of `(lock_kind, eth_asset)`
+    /// (`params::HTLC_CODE_HASH`, `params::HTLC_POSEIDON_V2_CODE_HASH`, or `params::HTLC_POSEIDON_ERC20_CODE_HASH`; the CLI fills it in when `--eth-code-hash` is omitted).
     pub eth_code_hash: [u8; 32],
     pub eth_amount_wei: u128,
     pub bob_sender: [u8; 20],
@@ -1176,8 +1286,8 @@ impl SwapFile {
         if key.address() != own {
             return Err(SwapFileError::Invalid(format!("the Ethereum key's address is not the swap's {who}: the swap's Ethereum account for this role must be the key's own")));
         }
-        if *payout == [0u8; 20] || *payout == own || *payout == other || *payout == eth.contract {
-            return Err(SwapFileError::Invalid("the Ethereum payout address must be the user's own address: not the zero address, not this key's address, not the other party's account, not the HTLC contract".into()));
+        if *payout == [0u8; 20] || *payout == own || *payout == other || *payout == eth.contract || Some(*payout) == eth.token {
+            return Err(SwapFileError::Invalid("the Ethereum payout address must be the user's own address: not the zero address, not this key's address, not the other party's account, not the HTLC contract, and not the ERC-20 token contract".into()));
         }
         if self.role == Role::Alice {
             let claim = self.decrypt_secret(pass)?;
@@ -1293,8 +1403,8 @@ impl SwapFile {
                 return Err(SwapFileError::Invalid("the Ethereum key's address is not this role's account in the swap's terms (alice_receiver for Alice, bob_sender for Bob)".into()));
             }
             let eth = &file.public.params.eth;
-            if payout == [0u8; 20] || payout == address || payout == eth.contract {
-                return Err(SwapFileError::Invalid("the Ethereum payout address is the zero address, the key's own address or the HTLC contract".into()));
+            if payout == [0u8; 20] || payout == address || payout == eth.contract || Some(payout) == eth.token {
+                return Err(SwapFileError::Invalid("the Ethereum payout address is the zero address, the key's own address, the HTLC contract, or the ERC-20 token contract".into()));
             }
         }
         if file.client_r_selftest.is_some() && !(file.role == Role::Bob && file.public.params.eth.lock_kind == LockKind::Poseidon) {
@@ -1788,6 +1898,8 @@ pub fn example_public_with(secret: &Secret, variant: Variant, profile: ProfileNa
             contract: [0x11; 20],
             code_hash: Some(params::code_hash_for(lock_kind)),
             lock_kind,
+            asset: EthAsset::Eth,
+            token: None,
             amount_wei: 10u128.pow(16),
             alice_receiver: [0xa1; 20],
             bob_sender: [0xb0; 20],
@@ -1828,12 +1940,47 @@ pub fn example_public_kind(secret: &Secret, variant: Variant, profile: ProfileNa
             contract: [0x11; 20],
             code_hash: Some(params::code_hash_for(lock_kind)),
             lock_kind,
+            asset: EthAsset::Eth,
+            token: None,
             amount_wei: 10u128.pow(16),
             alice_receiver: [0xa1; 20],
             bob_sender: [0xb0; 20],
         },
     )
     .expect("example public section builds")
+}
+
+/// Example ERC-20 (`usdt` or `usdc`, `poseidon` lock kind, raw variant) public section for tests: 10 USDT/USDC (`10_000_000` 6-decimal units).
+pub fn example_public_erc20(secret: &Secret, profile: ProfileName, contract_version: ContractVersion, asset: EthAsset) -> SwapPublic {
+    let cast = htlc_harness::Cast::new();
+    let token = params::allowed_token_address(profile, asset);
+    SwapPublic::build_with_options(
+        secret,
+        Variant::Raw,
+        profile,
+        contract_version,
+        &cast.alice,
+        &cast.bob,
+        10_000_000,
+        5_800,
+        300_000,
+        EthParams {
+            chain_id: match profile {
+                ProfileName::Rehearsal => 31_337,
+                ProfileName::Production => 1,
+                ProfileName::Sepolia => 11_155_111,
+            },
+            contract: [0x11; 20],
+            code_hash: Some(params::code_hash_for_asset(LockKind::Poseidon, asset).expect("erc20 poseidon code hash")),
+            lock_kind: LockKind::Poseidon,
+            asset,
+            token,
+            amount_wei: 10_000_000,
+            alice_receiver: [0xa1; 20],
+            bob_sender: [0xb0; 20],
+        },
+    )
+    .expect("example ERC-20 public section builds")
 }
 
 /// Bob's terms matching [`example_public`].
@@ -1843,6 +1990,8 @@ pub fn example_bob_terms(public: &SwapPublic) -> BobTerms {
         profile: public.params.profile,
         contract_version: public.params.contract_version,
         lock_kind: public.params.eth.lock_kind,
+        eth_asset: public.params.eth.asset,
+        eth_token: public.params.eth.token,
         bob_noid: Address::parse(&public.params.bob_noid).expect("bob address"),
         amount_micronoid: public.params.amount_micronoid,
         eth_chain_id: public.params.eth.chain_id,

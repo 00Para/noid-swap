@@ -100,11 +100,15 @@ function prepare(ctx) {
 
     const bundleFile = path.join(ctx.runDir, "alice.bundle.json");
     const errFile = path.join(ctx.runDir, "new-alice.err");
+    const isErc20 = s.v === 2 || s.eth_asset === "USDT" || s.eth_asset === "USDC";
+    const ethAssetArgs = isErc20
+      ? ["--eth-asset", s.eth_asset.toLowerCase(), "--eth-token", s.eth_token, "--eth-amount-units", s.eth_token_amount]
+      : ["--eth-amount-wei", s.amount_wei];
     const args = [
       "new-alice", "--out", F,
       "--wallet", NW, "--payout", s.noid_payout, "--eth-key", EK, "--eth-payout", s.eth_payout,
       "--bob", P.bob_noid, "--amount", s.amount_micronoid, "--fee-estimate", String(fee),
-      "--h-create", String(hc), "--eth-contract", s.contract, "--eth-chain-id", String(s.chain_id), "--eth-amount-wei", s.amount_wei,
+      "--h-create", String(hc), "--eth-contract", s.contract, "--eth-chain-id", String(s.chain_id), ...ethAssetArgs,
       "--eth-receiver", P.alice_eth, "--eth-sender", P.bob_eth, "--profile", s.profile, "--variant", s.variant, "--contract-version", String(s.contract_version),
       "--eth-lock-kind", s.lock_kind,
     ];

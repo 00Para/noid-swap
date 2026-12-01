@@ -359,6 +359,7 @@ fn claim_world() -> ClaimWorld {
         block_number: 5,
         sender: public.params.eth.bob_sender,
         receiver: public.params.eth.alice_receiver,
+        token: None,
     };
     for e in [
         Event::NoidInstanceSeen { instance: inst.clone(), tip: 300_005 },

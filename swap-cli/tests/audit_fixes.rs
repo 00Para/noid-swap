@@ -177,6 +177,7 @@ fn eth_nodes_agree_refuses_reveal_when_second_node_reports_unfinalized_block_or_
         lock_id,
         sender: pub_.params.eth.bob_sender,
         receiver: pub_.params.eth.alice_receiver,
+        token: None,
         amount_wei: pub_.params.eth.amount_wei,
         hashlock: pub_.hashlock,
         timelock: t_reveal,
@@ -272,7 +273,7 @@ fn eth_watcher_discovery_skips_overlarge_timelock_log_without_bricking() {
 
     let rpc = FixtureRpc::from_fixture("poisoned-locked", fx);
     let obs = EthWatcher::new(&rpc, contract, [0u8; 32])
-        .with_discovery(LockDiscovery { sender: bob, receiver: alice, hashlock })
+        .with_discovery(LockDiscovery { sender: bob, receiver: alice, hashlock, token: None })
         .observe()
         .expect("watcher must skip timelock >= 2^64 log instead of bricking");
     assert!(obs.lock.is_some(), "valid lock must still be discovered");
@@ -371,7 +372,7 @@ fn oversize_locked_logs_beside_the_real_lock_are_skipped_and_reported() {
     huge_amount[15] = 1; // 2^128 wei
     let junk = vec![([0x11; 32], word_u128(1), huge_timelock), ([0x12; 32], huge_amount, word_u128(u128::from(timelock))), ([0x13; 32], huge_amount, huge_timelock)];
     let rpc = eth_node(hashlock, (real_id, timelock, amount), junk);
-    let rule = LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock };
+    let rule = LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock, token: None };
     let obs = EthWatcher::new(&rpc, a20(SKIP_CONTRACT), [0u8; 32]).with_discovery(rule).observe().expect("the poll does not fail on them");
     let lock = obs.lock.expect("the real lock is found");
     assert_eq!(lock.lock_id, real_id);
@@ -392,7 +393,7 @@ fn a_flood_of_oversize_logs_is_listed_up_to_the_cap_and_counted() {
     huge[0] = 0xff;
     let junk: Vec<_> = (0..20u8).map(|i| ([i; 32], word_u128(1), huge)).collect();
     let rpc = eth_node(hashlock, (real_id, timelock, amount), junk);
-    let rule = LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock };
+    let rule = LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock, token: None };
     let obs = EthWatcher::new(&rpc, a20(SKIP_CONTRACT), [0u8; 32]).with_discovery(rule).observe().unwrap();
     assert_eq!(obs.lock.map(|l| l.lock_id), Some(real_id));
     assert_eq!(obs.ignored_logs.len(), MAX_IGNORED_LOGS + 1);

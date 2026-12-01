@@ -60,9 +60,29 @@ const SCENARIOS = Object.freeze([
 ]);
 
 const ROLES = Object.freeze({ alice: "You sell NOID", bob: "You sell ETH" });
+const ASSETS = Object.freeze(["ETH", "USDT", "USDC"]);
+const ISSUER = Object.freeze({ USDT: "Tether", USDC: "Circle" });
 
-// ------------------------------------------------------------------ the figures of the practice swap (the demo's terms: 10 NOID for 0.001 ETH)
+// ------------------------------------------------------------------ the figures of the practice swap (the demo's terms: 10 NOID for 0.001 ETH, or 25 USDT / 25 USDC)
 const FIG = Object.freeze({ noid: "10 NOID", eth: "0.001 ETH", typed: { alice: "10 NOID", bob: "0.001 ETH" }, line: "1234 5678 9abc def0" });
+
+function normalizeAsset(a) {
+  const s = typeof a === "string" ? a.trim().toUpperCase() : "";
+  return s === "USDT" || s === "USDC" ? s : "ETH";
+}
+function figFor(asset = "ETH") {
+  const a = normalizeAsset(asset);
+  if (a === "ETH") return { ...FIG, asset: "ETH", quote: FIG.eth, quote_num: "0.001" };
+  return { noid: FIG.noid, eth: `25 ${a}`, asset: a, quote: `25 ${a}`, quote_num: "25", typed: { alice: FIG.noid, bob: `25 ${a}` }, line: FIG.line };
+}
+function rolesFor(asset = "ETH") {
+  const a = normalizeAsset(asset);
+  return a === "ETH" ? ROLES : { alice: ROLES.alice, bob: `You sell ${a}` };
+}
+function swapAssetWords(s, asset) {
+  if (typeof s !== "string" || (asset !== "USDT" && asset !== "USDC")) return s;
+  return s.replace(/0\.001 ETH/g, `25 ${asset}`).replace(/\bETH\b/g, asset);
+}
 
 // ------------------------------------------------------------------ the stages that come before the engine runs (the person's own moves)
 const PRE = {
@@ -203,13 +223,41 @@ const SUMMARY = {
   },
 };
 
-/** The card, the action's words and the panel of one entry of the script. `entry` = { kind: "pre"|"step", id, role, scenario }. null for an unknown entry. */
+/** The card, the action's words and the panel of one entry of the script. `entry` = { kind: "pre"|"step", id, role, scenario, asset? }. null for an unknown entry. */
 function entryText(entry) {
   const role = entry.role === "bob" ? "bob" : "alice";
   const base = entry.kind === "pre" ? PRE[role][entry.id] : STEP[role][entry.id];
   if (!base) return null;
   const ov = (OVERRIDE[entry.scenario] && OVERRIDE[entry.scenario][role] && OVERRIDE[entry.scenario][role][entry.id]) || {};
-  return { ...base, ...ov };
+  const merged = { ...base, ...ov };
+  const asset = normalizeAsset(entry.asset);
+  if (asset === "ETH") return merged;
+  const out = { ...merged };
+  for (const k of ["headline", "status", "happened", "real", "time"]) {
+    if (typeof out[k] === "string") out[k] = swapAssetWords(out[k], asset);
+  }
+  return out;
+}
+
+function summaryFor(scenario, role, asset = "ETH") {
+  const r = role === "bob" ? "bob" : "alice";
+  const lines = SUMMARY[scenario] && SUMMARY[scenario][r] ? SUMMARY[scenario][r] : [];
+  const a = normalizeAsset(asset);
+  return a === "ETH" ? lines : lines.map((l) => swapAssetWords(l, a));
+}
+
+function statementsFor(role, asset = "ETH") {
+  const r = role === "bob" ? "bob" : "alice";
+  const base = STATEMENTS[r] || [];
+  const a = normalizeAsset(asset);
+  if (a === "ETH") return base;
+  return [
+    ...base,
+    {
+      id: "stablecoin_issuer_risk",
+      text: `In practice: the swap contract has no admin key, but ${ISSUER[a]} controls ${a} (it can freeze or blacklist addresses, and ${a} can lose its $1 peg). In a real ${a} swap you tick that you understand this risk.`,
+    },
+  ];
 }
 
 /** Whether a scenario, role and entry id have a text (the drift tests walk every entry). */
@@ -245,4 +293,4 @@ const HOW_TEXT = Object.freeze({
   ],
 });
 
-module.exports = { BACK, BOB_ONLINE_MIN, BOB_STAY, HALF_WARNING, BANNER, BANNER_LONG, SCENARIOS, ROLES, FIG, PRE, STEP, OVERRIDE, SUMMARY, STATEMENTS, CHECK_SAY, HOW_TEXT, entryText, hasText, T: { NOID_FINAL: T_NOID_FINAL, ETH_FINAL: T_ETH_FINAL, USUAL: T_USUAL, DEADLINE: T_DEADLINE } };
+module.exports = { BACK, BOB_ONLINE_MIN, BOB_STAY, HALF_WARNING, BANNER, BANNER_LONG, SCENARIOS, ROLES, ASSETS, ISSUER, FIG, PRE, STEP, OVERRIDE, SUMMARY, STATEMENTS, CHECK_SAY, HOW_TEXT, figFor, rolesFor, summaryFor, statementsFor, entryText, hasText, T: { NOID_FINAL: T_NOID_FINAL, ETH_FINAL: T_ETH_FINAL, USUAL: T_USUAL, DEADLINE: T_DEADLINE } };

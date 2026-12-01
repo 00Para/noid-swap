@@ -2912,6 +2912,8 @@ fn no_alert_once_the_lock_is_seen_the_intent_is_cancelled_or_nothing_was_read() 
         t_reveal: bob.pending_intent.as_ref().unwrap().params["t_reveal"].as_u64().unwrap(),
         receiver: bob.public.params.eth.alice_receiver,
         amount_wei: bob.public.params.eth.amount_wei,
+        asset: bob.public.params.eth.asset,
+        token: bob.public.params.eth.token,
     };
     s.bob.executor.execute(&bob, &action, now).unwrap();
     s.world.borrow_mut().advance_eth(1);

@@ -44,8 +44,35 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// `lockId`:
+/// - Native ETH (`token == None`, `HTLC.sol` / `HTLCPoseidonV2.sol`):
+///   `keccak256(abi.encodePacked(sender, receiver, amount, hashlock, timelock))` (136 bytes).
+/// - ERC-20 (`token == Some(tok)`, `HTLCPoseidonERC20.sol`):
+///   `keccak256(abi.encodePacked(sender, receiver, token, amount, lockAddr, timelock))` (156 bytes).
+pub fn compute_lock_id_for(
+    token: Option<&[u8; 20]>,
+    sender: &[u8; 20],
+    receiver: &[u8; 20],
+    amount_units: u128,
+    hashlock: &[u8; 32],
+    timelock: u64,
+) -> [u8; 32] {
+    let mut packed = Vec::with_capacity(if token.is_some() { 156 } else { 136 });
+    packed.extend_from_slice(sender);
+    packed.extend_from_slice(receiver);
+    if let Some(tok) = token {
+        packed.extend_from_slice(tok);
+    }
+    packed.extend_from_slice(&[0u8; 16]);
+    packed.extend_from_slice(&amount_units.to_be_bytes());
+    packed.extend_from_slice(hashlock);
+    packed.extend_from_slice(&[0u8; 24]);
+    packed.extend_from_slice(&timelock.to_be_bytes());
+    keccak256(&packed)
+}
+
 /// `lockId = keccak256(abi.encodePacked(sender, receiver, amount, hashlock, timelock))`
-/// (`eth/contracts/HTLC.sol::computeLockId`): 20 + 20 + 32 + 32 + 32 bytes.
+/// (`eth/contracts/HTLC.sol::computeLockId`): 20 + 20 + 32 + 32 + 32 bytes (native ETH).
 pub fn compute_lock_id(
     sender: &[u8; 20],
     receiver: &[u8; 20],
@@ -53,21 +80,17 @@ pub fn compute_lock_id(
     hashlock: &[u8; 32],
     timelock: u64,
 ) -> [u8; 32] {
-    let mut packed = Vec::with_capacity(136);
-    packed.extend_from_slice(sender);
-    packed.extend_from_slice(receiver);
-    packed.extend_from_slice(&[0u8; 16]);
-    packed.extend_from_slice(&amount_wei.to_be_bytes());
-    packed.extend_from_slice(hashlock);
-    packed.extend_from_slice(&[0u8; 24]);
-    packed.extend_from_slice(&timelock.to_be_bytes());
-    keccak256(&packed)
+    compute_lock_id_for(None, sender, receiver, amount_wei, hashlock, timelock)
 }
 
-/// Event topics and function selectors of `HTLC.sol` (keccak256 of the signatures,
-/// cross-checked with ethers `id()` on 2026-11-04).
+/// Event topics and function selectors of `HTLC.sol`, `HTLCPoseidonV2.sol` and `HTLCPoseidonERC20.sol`
+/// (keccak256 of the signatures, cross-checked with ethers `id()`).
 pub const TOPIC_LOCKED: [u8; 32] = hex_literal(
     "578af4d125bb96ec89cd1ade591cb196f35d15047d5b096c478e45e311d84263",
+);
+/// `Locked(bytes32,address,address,address,uint256,bytes32,uint256)` (`HTLCPoseidonERC20.sol`).
+pub const TOPIC_LOCKED_ERC20: [u8; 32] = hex_literal(
+    "14442dbf5e9aa943f3b7681bdf4e57c3256930c69ccc137263150f7e01bd51cf",
 );
 pub const TOPIC_CLAIMED: [u8; 32] = hex_literal(
     "38d6042dbdae8e73a7f6afbabd3fbe0873f9f5ed3cd71294591c3908c2e65fee",
@@ -81,6 +104,8 @@ pub const SELECTOR_CLAIM: [u8; 4] = [0x84, 0xcc, 0x9d, 0xfb];
 pub const SELECTOR_REFUND: [u8; 4] = [0x72, 0x49, 0xfb, 0xb6];
 /// `newLock(bytes32,uint256,address)`.
 pub const SELECTOR_NEW_LOCK: [u8; 4] = [0x5f, 0xa3, 0xd0, 0x50];
+/// `newLock(bytes32,uint256,address,address,uint256)` (`HTLCPoseidonERC20.sol`).
+pub const SELECTOR_NEW_LOCK_ERC20: [u8; 4] = [0xe3, 0x99, 0x48, 0xb1];
 /// `getLock(bytes32)`.
 pub const SELECTOR_GET_LOCK: [u8; 4] = [0xd6, 0xf2, 0x7b, 0x58];
 
@@ -106,12 +131,14 @@ const fn nibble(c: u8) -> u8 {
 
 /// How Alice finds Bob's lock before she knows its id: the `Locked` event of
 /// our contract whose indexed `sender`/`receiver` are the agreed parties and
-/// whose `hashlock` is ours (the id is then recomputed from the terms).
+/// whose `hashlock` (and ERC-20 `token`, if any) is ours (the id is then recomputed from the terms).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockDiscovery {
     pub sender: [u8; 20],
     pub receiver: [u8; 20],
     pub hashlock: [u8; 32],
+    /// ERC-20 token contract address (`None` for native ETH).
+    pub token: Option<[u8; 20]>,
 }
 
 /// The word an Ethereum lock of kind `kind` is keyed on for a given preimage: `SHA-256(x)` (`HTLC.sol`) or `Addr(x)`
@@ -162,9 +189,10 @@ pub struct EthWatcher<R: JsonRpc> {
     /// `eth_newPendingTransactionFilter` / `eth_getFilterChanges`).
     pub pending_txs: Vec<[u8; 32]>,
     pub discover: Option<LockDiscovery>,
-    /// Which Ethereum contract this watcher reads (`sha256`: `HTLC.sol`, the default; `poseidon`: `HTLCPoseidonV2.sol`). The ABI shape is the
-    /// same, so the kind changes only what a preimage is tested against and how the lock word is scanned.
+    /// Which Ethereum contract this watcher reads (`sha256`: `HTLC.sol`, the default; `poseidon`: `HTLCPoseidonV2.sol` or `HTLCPoseidonERC20.sol`).
     pub lock_kind: LockKind,
+    /// ERC-20 token contract address (`None` = native ETH; `Some(tok)` = `HTLCPoseidonERC20.sol` for `tok`).
+    pub token: Option<[u8; 20]>,
     /// `poseidon` kind (REVIEW-6 R6-1, REVIEW-7 R7-1): also read the `Locked` logs of Bob's own sender (the "has this word been locked before from
     /// Bob's address" check). Set by the
     /// caller only while Bob has not locked yet; off, the poll uses the indexed sender/receiver query alone, exactly as the `sha256` kind does,
@@ -184,7 +212,13 @@ pub struct EthWatcher<R: JsonRpc> {
 
 impl<R: JsonRpc> EthWatcher<R> {
     pub fn new(rpc: R, contract: [u8; 20], lock_id: [u8; 32]) -> Self {
-        Self { rpc, contract, lock_id, from_block: 0, pending_txs: Vec::new(), discover: None, lock_kind: LockKind::Sha256, word_scan: false, log_range_max: DEFAULT_LOG_RANGE_MAX, reveal_tx: None, signer: None, clock: super::system_now }
+        Self { rpc, contract, lock_id, from_block: 0, pending_txs: Vec::new(), discover: None, lock_kind: LockKind::Sha256, token: None, word_scan: false, log_range_max: DEFAULT_LOG_RANGE_MAX, reveal_tx: None, signer: None, clock: super::system_now }
+    }
+
+    /// Configure this watcher for an ERC-20 `HTLCPoseidonERC20` swap (`Some(token)`) or native ETH (`None`).
+    pub fn with_token(mut self, token: Option<[u8; 20]>) -> Self {
+        self.token = token;
+        self
     }
 
     /// REVIEW-7 R7-1: the block span of one request of the sender query when a node limits the range (default [`DEFAULT_LOG_RANGE_MAX`]).
@@ -264,6 +298,14 @@ impl<R: JsonRpc> EthWatcher<R> {
         // A node that cannot answer either makes the whole poll fail: unknown is never a pass.
         let chain_id = quantity("eth_chainId", &self.rpc.call("eth_chainId", json!([]))?)?;
         let contract_code_hash = Some(keccak256(&self.code(&self.contract)?));
+        if let Some(tok) = self.token {
+            if self.code(&tok)?.is_empty() {
+                return Err(dec(
+                    "eth_getCode",
+                    format!("ERC-20 token contract {} has no deployed code on this chain", hex0x(&tok)),
+                ));
+            }
+        }
 
         // REVIEW-2 F10: every matching `Locked` event is found, even when the lock id is already known, so a second
         // lock is never hidden behind the first. The pinned lock (or, without a pin, the first match) comes first.
@@ -470,13 +512,19 @@ impl<R: JsonRpc> EthWatcher<R> {
         }
     }
 
-    /// Alice's lookup: EVERY `Locked(_, sender, receiver, ...)` of our contract whose `hashlock` is ours, in log
-    /// order (REVIEW-2 F10: the first is not necessarily the right one). Each id must recompute from its own terms.
+    /// Alice's lookup: EVERY `Locked(_, sender, receiver, ...)` of our contract whose `hashlock` (and ERC-20 `token`, if any)
+    /// is ours, in log order (REVIEW-2 F10: the first is not necessarily the right one). Each id must recompute from its own terms.
     /// Returns the lock ids, then at most [`MAX_IGNORED_LOGS`] lines on the logs skipped because their amount or timelock does not fit,
     /// and how many were skipped in all.
     fn discover_lock_ids(&self, rule: &LockDiscovery, latest_block: u64) -> Result<(Vec<[u8; 32]>, Vec<String>, usize), RpcError> {
         const M: &str = "eth_getLogs";
-        let topics = json!([hex0x(&TOPIC_LOCKED), Value::Null, hex0x(&pad32(&rule.sender)), hex0x(&pad32(&rule.receiver))]);
+        match (self.token, rule.token) {
+            (None, Some(_)) => return Err(dec(M, "discovery rule specifies an ERC-20 token for a native-ETH watcher")),
+            (Some(a), Some(b)) if a != b => return Err(dec(M, "discovery token disagrees with watcher token")),
+            _ => {}
+        }
+        let locked_topic = if self.token.is_some() { TOPIC_LOCKED_ERC20 } else { TOPIC_LOCKED };
+        let topics = json!([hex0x(&locked_topic), Value::Null, hex0x(&pad32(&rule.sender)), hex0x(&pad32(&rule.receiver))]);
         let logs = self.get_logs_chunked(topics, latest_block)?;
         let mut found: Vec<[u8; 32]> = Vec::new();
         let mut ignored: Vec<String> = Vec::new();
@@ -494,17 +542,31 @@ impl<R: JsonRpc> EthWatcher<R> {
             let addr = bytes(M, field(M, log, "address")?)?;
             if addr != self.contract
                 || topics.len() != 4
-                || topics[0] != TOPIC_LOCKED
+                || topics[0] != locked_topic
                 || topics[2] != pad32(&rule.sender)
                 || topics[3] != pad32(&rule.receiver)
             {
                 continue;
             }
             let data = bytes(M, field(M, log, "data")?)?;
-            if data.len() != 96 || word_at(M, &data, 1)? != rule.hashlock {
-                continue;
-            }
-            let (amount_wei, timelock) = match (u128_word(M, &word_at(M, &data, 0)?), u64_word(M, &word_at(M, &data, 2)?)) {
+            let (amount_word, timelock_word) = if let Some(want) = self.token {
+                // ERC-20 Locked data: word[0]=token, word[1]=amount, word[2]=lockAddr, word[3]=timelock (128 bytes).
+                // Check token FIRST so fake-token spam with huge amounts/timelocks cannot pollute `ignored_logs`.
+                if data.len() != 128
+                    || word_at(M, &data, 0)? != pad32(&want)
+                    || word_at(M, &data, 2)? != rule.hashlock
+                {
+                    continue;
+                }
+                (word_at(M, &data, 1)?, word_at(M, &data, 3)?)
+            } else {
+                // Native ETH Locked data: word[0]=amount, word[1]=hashlock, word[2]=timelock (96 bytes).
+                if data.len() != 96 || word_at(M, &data, 1)? != rule.hashlock {
+                    continue;
+                }
+                (word_at(M, &data, 0)?, word_at(M, &data, 2)?)
+            };
+            let (amount_wei, timelock) = match (u128_word(M, &amount_word), u64_word(M, &timelock_word)) {
                 (Ok(a), Ok(t)) => (a, t),
                 (a, t) => {
                     ignored_total += 1;
@@ -523,7 +585,7 @@ impl<R: JsonRpc> EthWatcher<R> {
                     continue;
                 }
             };
-            if compute_lock_id(&rule.sender, &rule.receiver, amount_wei, &rule.hashlock, timelock) != topics[1] {
+            if compute_lock_id_for(self.token.as_ref(), &rule.sender, &rule.receiver, amount_wei, &rule.hashlock, timelock) != topics[1] {
                 return Err(dec(M, "Locked event: lockId does not recompute from its own fields"));
             }
             if !found.contains(&topics[1]) {
@@ -538,16 +600,18 @@ impl<R: JsonRpc> EthWatcher<R> {
     /// REVIEW-6 R6-2), and the sender IS an indexed topic. So the node is asked for `[Locked, any lockId, Bob's sender]` only, from
     /// `from_block`: the answer is bounded by Bob's own activity, not by how busy the shared contract is, and nobody else can pad it (the sender
     /// topic is `msg.sender`). The lock word is compared here, and every log is re-checked locally (contract, event, sender, lock id
-    /// recomputed). A range-limited node is asked in chunks of [`EthWatcher::log_range_max`] blocks. There is NO "exact provider cap size" rule
-    /// any more: the result does not grow with other people's locks. A node error, a malformed log and a lock id that does not recompute are
-    /// errors (never "no earlier lock" by silence). The CALLER turns an error into [`WordScan::Failed`] (it never fails the poll) and runs
-    /// the check only while Bob is deciding to lock.
+    /// recomputed). For ERC-20 (`HTLCPoseidonERC20`), ALL tokens locked by Bob's sender on `hashlock == A` are returned (never filtered by
+    /// `self.token`), because reusing `A` across tokens is still a T9 reuse hazard. A range-limited node is asked in chunks of
+    /// [`EthWatcher::log_range_max`] blocks. There is NO "exact provider cap size" rule any more: the result does not grow with other people's
+    /// locks. A node error, a malformed log and a lock id that does not recompute are errors (never "no earlier lock" by silence). The CALLER
+    /// turns an error into [`WordScan::Failed`] (it never fails the poll) and runs the check only while Bob is deciding to lock.
     fn locked_by_own_sender(&self, rule: &LockDiscovery, latest_block: u64) -> Result<Vec<WordLock>, RpcError> {
         const M: &str = "eth_getLogs";
         let sender_topic = pad32(&rule.sender);
-        // `HTLCPoseidonV2.sol`: `Locked(bytes32 indexed lockId, address indexed sender, address indexed receiver, uint256 amount, bytes32 lockAddr,
-        // uint256 timelock)` (checked in the contract source, REVIEW-7 R7-1): the sender is an indexed topic, topic2, the lock word is in the data.
-        let topics = json!([hex0x(&TOPIC_LOCKED), Value::Null, hex0x(&sender_topic)]);
+        let is_erc20 = self.token.is_some();
+        let locked_topic = if is_erc20 { TOPIC_LOCKED_ERC20 } else { TOPIC_LOCKED };
+        // `HTLCPoseidonV2.sol` / `HTLCPoseidonERC20.sol`: sender is indexed topic2, lockAddr is in the data.
+        let topics = json!([hex0x(&locked_topic), Value::Null, hex0x(&sender_topic)]);
         let logs = self.get_logs_chunked(topics, latest_block)?;
         // Every log is checked again here, so a provider that ignores the topic filter cannot slip another sender's lock in.
         let mut all: Vec<WordLock> = Vec::new();
@@ -562,26 +626,41 @@ impl<R: JsonRpc> EthWatcher<R> {
                 .map(|t| word32(M, t))
                 .collect::<Result<_, _>>()?;
             let addr = bytes(M, field(M, &log, "address")?)?;
-            if addr != self.contract || topics.len() != 4 || topics[0] != TOPIC_LOCKED || topics[2] != sender_topic {
+            if addr != self.contract || topics.len() != 4 || topics[0] != locked_topic || topics[2] != sender_topic {
                 continue;
             }
             let data = bytes(M, field(M, &log, "data")?)?;
-            if data.len() != 96 {
-                return Err(dec(M, "malformed Locked event"));
-            }
-            if word_at(M, &data, 1)? != rule.hashlock {
-                continue;
-            }
+            let (token, amount_wei, timelock) = if is_erc20 {
+                if data.len() != 128 {
+                    return Err(dec(M, "malformed Locked event"));
+                }
+                if word_at(M, &data, 2)? != rule.hashlock {
+                    continue;
+                }
+                // Intentionally do NOT filter out other tokens: any token locked by bob_sender on hashlock == A is a T9 reuse hazard.
+                let tok = addr_word(M, &word_at(M, &data, 0)?)?;
+                let amt = u128_word(M, &word_at(M, &data, 1)?)?;
+                let tl = u64_word(M, &word_at(M, &data, 3)?)?;
+                (Some(tok), amt, tl)
+            } else {
+                if data.len() != 96 {
+                    return Err(dec(M, "malformed Locked event"));
+                }
+                if word_at(M, &data, 1)? != rule.hashlock {
+                    continue;
+                }
+                let amt = u128_word(M, &word_at(M, &data, 0)?)?;
+                let tl = u64_word(M, &word_at(M, &data, 2)?)?;
+                (None, amt, tl)
+            };
             let sender = addr_word(M, &topics[2])?;
             let receiver = addr_word(M, &topics[3])?;
-            let amount_wei = u128_word(M, &word_at(M, &data, 0)?)?;
-            let timelock = u64_word(M, &word_at(M, &data, 2)?)?;
-            if compute_lock_id(&sender, &receiver, amount_wei, &rule.hashlock, timelock) != topics[1] {
+            if compute_lock_id_for(token.as_ref(), &sender, &receiver, amount_wei, &rule.hashlock, timelock) != topics[1] {
                 return Err(dec(M, "Locked event: lockId does not recompute from its own fields"));
             }
             let block_number = quantity(M, field(M, &log, "blockNumber")?)?;
             if !all.iter().any(|w| w.lock_id == topics[1]) {
-                all.push(WordLock { lock_id: topics[1], sender, receiver, amount_wei, timelock, block_number });
+                all.push(WordLock { lock_id: topics[1], sender, receiver, token, amount_wei, timelock, block_number });
             }
         }
         Ok(all)
@@ -597,7 +676,8 @@ impl<R: JsonRpc> EthWatcher<R> {
     #[allow(clippy::type_complexity)]
     fn read_logs(&self, lock_id: [u8; 32], latest_block: u64) -> Result<(Option<EthLock>, Option<EthClaimed>, Option<EthRefunded>), RpcError> {
         const M: &str = "eth_getLogs";
-        let topics = json!([[hex0x(&TOPIC_LOCKED), hex0x(&TOPIC_CLAIMED), hex0x(&TOPIC_REFUNDED)], hex0x(&lock_id)]);
+        let locked_topic = if self.token.is_some() { TOPIC_LOCKED_ERC20 } else { TOPIC_LOCKED };
+        let topics = json!([[hex0x(&locked_topic), hex0x(&TOPIC_CLAIMED), hex0x(&TOPIC_REFUNDED)], hex0x(&lock_id)]);
         let logs = self.get_logs_chunked(topics, latest_block)?;
         let (mut locked, mut claimed, mut refunded) = (None, None, None);
         for log in &logs {
@@ -619,7 +699,7 @@ impl<R: JsonRpc> EthWatcher<R> {
             let block_number = quantity(M, field(M, log, "blockNumber")?)?;
             let tx_hash = word32(M, field(M, log, "transactionHash")?)?;
             match topics.first() {
-                Some(t) if *t == TOPIC_LOCKED => {
+                Some(t) if *t == locked_topic => {
                     if locked.is_some() {
                         return Err(dec(M, "two Locked events for our lock id"));
                     }
@@ -644,25 +724,41 @@ impl<R: JsonRpc> EthWatcher<R> {
         Ok((locked, claimed, refunded))
     }
 
-    /// `Locked(lockId indexed, sender indexed, receiver indexed, amount, hashlock, timelock)`.
+    /// Native ETH: `Locked(lockId indexed, sender indexed, receiver indexed, amount, hashlock, timelock)` (96 data bytes).
+    /// ERC-20: `Locked(lockId indexed, sender indexed, receiver indexed, token, amount, lockAddr, timelock)` (128 data bytes).
     fn decode_locked(&self, lock_id: [u8; 32], topics: &[[u8; 32]], data: &[u8], block_number: u64, tx_hash: [u8; 32]) -> Result<EthLock, RpcError> {
         const M: &str = "eth_getLogs";
-        if topics.len() != 4 || data.len() != 96 {
+        let is_erc20 = self.token.is_some();
+        let expected_len = if is_erc20 { 128 } else { 96 };
+        if topics.len() != 4 || data.len() != expected_len {
             return Err(dec(M, "malformed Locked event"));
         }
         let sender = addr_word(M, &topics[2])?;
         let receiver = addr_word(M, &topics[3])?;
-        let amount_wei = u128_word(M, &word_at(M, data, 0)?)?;
-        let hashlock = word_at(M, data, 1)?;
-        let timelock = u64_word(M, &word_at(M, data, 2)?)?;
+        let (token, amount_wei, hashlock, timelock) = if is_erc20 {
+            (
+                Some(addr_word(M, &word_at(M, data, 0)?)?),
+                u128_word(M, &word_at(M, data, 1)?)?,
+                word_at(M, data, 2)?,
+                u64_word(M, &word_at(M, data, 3)?)?,
+            )
+        } else {
+            (
+                None,
+                u128_word(M, &word_at(M, data, 0)?)?,
+                word_at(M, data, 1)?,
+                u64_word(M, &word_at(M, data, 2)?)?,
+            )
+        };
         // The lock id is a hash of the terms: an event whose id does not recompute is a lie.
-        if compute_lock_id(&sender, &receiver, amount_wei, &hashlock, timelock) != lock_id {
+        if compute_lock_id_for(token.as_ref(), &sender, &receiver, amount_wei, &hashlock, timelock) != lock_id {
             return Err(dec(M, "Locked event: lockId does not recompute from its own fields"));
         }
         Ok(EthLock {
             lock_id,
             sender,
             receiver,
+            token,
             amount_wei,
             hashlock,
             timelock,
@@ -676,12 +772,14 @@ impl<R: JsonRpc> EthWatcher<R> {
         })
     }
 
-    /// `getLock(lockId)` returns 8 static words: sender, receiver, amount, hashlock, timelock,
-    /// claimed, refunded, preimage. Fill the flags and refuse any contradiction with the events.
+    /// `getLock(lockId)` returns:
+    /// - Native ETH (8 static words, 256 bytes): sender, receiver, amount, hashlock, timelock, claimed, refunded, preimage.
+    /// - ERC-20 (9 static words, 288 bytes): sender, receiver, token, amount, hashlock, timelock, claimed, refunded, preimage.
+    /// Fill the flags and refuse any contradiction with the events.
     ///
     /// REVIEW-3 F7: a record that says claimed (or refunded) while the logs show no such event is NOT an error: a log index
     /// may lag, or the range may be capped. The secret is then taken from the record's stored preimage, after
-    /// `sha256(preimage) == hashlock`. The returned `EthClaimed`/`EthRefunded` is then synthesized (`tx_hash` zero,
+    /// verifying against the lock word. The returned `EthClaimed`/`EthRefunded` is then synthesized (`tx_hash` zero,
     /// `block_number` = `latest_block`, an upper bound) and the third value is `true`. Still an error: a log that says
     /// claimed/refunded while the record does not, two different preimages, a record refunded while a `Claimed` log exists.
     #[allow(clippy::type_complexity)]
@@ -703,20 +801,39 @@ impl<R: JsonRpc> EthWatcher<R> {
             other => other?,
         };
         let out = bytes(M, &out)?;
-        if out.len() != 256 {
-            return Err(dec(M, format!("getLock returned {} bytes, expected 256", out.len())));
-        }
-        let same = addr_word(M, &word_at(M, &out, 0)?)? == lock.sender
-            && addr_word(M, &word_at(M, &out, 1)?)? == lock.receiver
-            && u128_word(M, &word_at(M, &out, 2)?)? == lock.amount_wei
-            && word_at(M, &out, 3)? == lock.hashlock
-            && u64_word(M, &word_at(M, &out, 4)?)? == lock.timelock;
-        if !same {
-            return Err(dec(M, "getLock record disagrees with the Locked event"));
-        }
-        lock.claimed = bool_word(M, &word_at(M, &out, 5)?)?;
-        lock.refunded = bool_word(M, &word_at(M, &out, 6)?)?;
-        let stored_preimage = word_at(M, &out, 7)?;
+        let stored_preimage = if self.token.is_some() {
+            if out.len() != 288 {
+                return Err(dec(M, format!("getLock returned {} bytes, expected 288", out.len())));
+            }
+            let expected_token = lock.token.ok_or_else(|| dec(M, "ERC-20 lock missing token address"))?;
+            let same = addr_word(M, &word_at(M, &out, 0)?)? == lock.sender
+                && addr_word(M, &word_at(M, &out, 1)?)? == lock.receiver
+                && addr_word(M, &word_at(M, &out, 2)?)? == expected_token
+                && u128_word(M, &word_at(M, &out, 3)?)? == lock.amount_wei
+                && word_at(M, &out, 4)? == lock.hashlock
+                && u64_word(M, &word_at(M, &out, 5)?)? == lock.timelock;
+            if !same {
+                return Err(dec(M, "getLock record disagrees with the Locked event"));
+            }
+            lock.claimed = bool_word(M, &word_at(M, &out, 6)?)?;
+            lock.refunded = bool_word(M, &word_at(M, &out, 7)?)?;
+            word_at(M, &out, 8)?
+        } else {
+            if out.len() != 256 {
+                return Err(dec(M, format!("getLock returned {} bytes, expected 256", out.len())));
+            }
+            let same = addr_word(M, &word_at(M, &out, 0)?)? == lock.sender
+                && addr_word(M, &word_at(M, &out, 1)?)? == lock.receiver
+                && u128_word(M, &word_at(M, &out, 2)?)? == lock.amount_wei
+                && word_at(M, &out, 3)? == lock.hashlock
+                && u64_word(M, &word_at(M, &out, 4)?)? == lock.timelock;
+            if !same {
+                return Err(dec(M, "getLock record disagrees with the Locked event"));
+            }
+            lock.claimed = bool_word(M, &word_at(M, &out, 5)?)?;
+            lock.refunded = bool_word(M, &word_at(M, &out, 6)?)?;
+            word_at(M, &out, 7)?
+        };
         let inconsistent = || {
             dec(
                 M,
@@ -997,10 +1114,49 @@ mod tests {
             keccak256(b"Locked(bytes32,address,address,uint256,bytes32,uint256)"),
             TOPIC_LOCKED
         );
+        assert_eq!(
+            keccak256(b"Locked(bytes32,address,address,address,uint256,bytes32,uint256)"),
+            TOPIC_LOCKED_ERC20
+        );
+        assert_ne!(TOPIC_LOCKED_ERC20, TOPIC_LOCKED);
         assert_eq!(keccak256(b"Refunded(bytes32)"), TOPIC_REFUNDED);
         assert_eq!(keccak256(b"claim(bytes32,bytes32)")[..4], SELECTOR_CLAIM);
         assert_eq!(keccak256(b"refund(bytes32)")[..4], SELECTOR_REFUND);
         assert_eq!(keccak256(b"newLock(bytes32,uint256,address)")[..4], SELECTOR_NEW_LOCK);
+        assert_eq!(keccak256(b"newLock(bytes32,uint256,address,address,uint256)")[..4], SELECTOR_NEW_LOCK_ERC20);
         assert_eq!(keccak256(b"getLock(bytes32)")[..4], SELECTOR_GET_LOCK);
+    }
+
+    #[test]
+    fn compute_lock_id_for_erc20_uses_156_byte_packed_preimage() {
+        let sender = [0x11u8; 20];
+        let receiver = [0x22u8; 20];
+        let token = crate::params::MAINNET_USDT;
+        let amount = 10_000_000u128;
+        let hashlock = [0x33u8; 32];
+        let timelock = 1_800_000_000u64;
+
+        let eth_id = compute_lock_id(&sender, &receiver, amount, &hashlock, timelock);
+        assert_eq!(eth_id, compute_lock_id_for(None, &sender, &receiver, amount, &hashlock, timelock));
+
+        let erc20_id = compute_lock_id_for(Some(&token), &sender, &receiver, amount, &hashlock, timelock);
+        assert_ne!(erc20_id, eth_id);
+
+        // Manual 156-byte packed preimage check: sender(20) || receiver(20) || token(20) || uint256(amount)(32) || hashlock(32) || uint256(timelock)(32)
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&sender);
+        expected.extend_from_slice(&receiver);
+        expected.extend_from_slice(&token);
+        expected.extend_from_slice(&[0u8; 16]);
+        expected.extend_from_slice(&amount.to_be_bytes());
+        expected.extend_from_slice(&hashlock);
+        expected.extend_from_slice(&[0u8; 24]);
+        expected.extend_from_slice(&timelock.to_be_bytes());
+        assert_eq!(expected.len(), 156);
+        assert_eq!(erc20_id, keccak256(&expected));
+
+        // Different token produces a different lockId.
+        let usdc_id = compute_lock_id_for(Some(&crate::params::MAINNET_USDC), &sender, &receiver, amount, &hashlock, timelock);
+        assert_ne!(usdc_id, erc20_id);
     }
 }

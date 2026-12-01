@@ -99,30 +99,36 @@
   }
 
   /**
-   * What to draw. `ref`: parse()'s `ref` (or null: the read failed). `swapEthInNoid`: the swap's rate, NOID for one ETH, a positive number or null (nothing typed yet).
+   * What to draw. `ref`: parse()'s `ref` (or null: the read failed). `swapRate`: the swap's rate, NOID for one unit of quote asset (ETH, USDT, or USDC), a positive number or null (nothing typed yet).
+   * `opts`: `{ asset?: "ETH"|"USDT"|"USDC" }` (default `"ETH"`). For `"USDT"` / `"USDC"`, only a fresh, unmuted `ref.noid_usd` is required (`ref.eth_usd` may be null) and the $1 peg assumption is stated.
    * @returns {{state:"ok"|"stale"|"unavailable", grey:boolean, far:boolean, ref_line:string, swap_line:string|null, pct:number|null, reason:string|null}}
    */
-  function view(ref, nowMs, swapEthInNoid) {
+  function view(ref, nowMs, swapRate, opts = {}) {
     const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
+    const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
+    const isStable = asset === "USDT" || asset === "USDC";
     const none = (reason) => ({ state: "unavailable", grey: true, far: false, ref_line: reason ? `Reference rate unavailable (${reason}).` : "Reference rate unavailable.", swap_line: null, pct: null, reason: reason || null });
     if (!ref || typeof ref !== "object") return none(null);
-    if (!posNum(ref.eth_usd, MAX_USD)) return none("no ETH price");
+    if (!isStable && !posNum(ref.eth_usd, MAX_USD)) return none("no ETH price");
     if (!posNum(ref.noid_usd, MAX_USD)) return none("no NOID price");
     const age = Math.max(Math.max(0, now - ref.generated_ms), ref.noid_ts_ms === null ? 0 : Math.max(0, now - ref.noid_ts_ms));
     if (age > EXPIRE_MS) return none("too old");
     if (ref.noid_stale === true) return none("the NOID price is stale at its source");
     if (typeof ref.volume !== "number" || ref.volume < LOW_VOLUME_USD) return none("the NOID volume is too low to trust");
-    const rate = ref.eth_usd / ref.noid_usd;
+    const rate = isStable ? 1 / ref.noid_usd : ref.eth_usd / ref.noid_usd;
     const stale = age > STALE_MS;
     const venue = typeof ref.venue === "string" && VENUE.test(ref.venue) ? ref.venue : "an exchange";
-    const refLine = `Market reference${stale ? " (stale)" : ""}: 1 ETH ≈ ${fmtRate(rate, 4)} NOID (${ageText(age)} old; NOID price from one small exchange, ${venue}).`;
+    const refLine = isStable
+      ? `Market reference${stale ? " (stale)" : ""}: 1 ${asset} ≈ ${fmtRate(rate, 4)} NOID ($1 peg assumed; ${ageText(age)} old; NOID price from one small exchange, ${venue}).`
+      : `Market reference${stale ? " (stale)" : ""}: 1 ETH ≈ ${fmtRate(rate, 4)} NOID (${ageText(age)} old; NOID price from one small exchange, ${venue}).`;
     if (stale) return { state: "stale", grey: true, far: false, ref_line: refLine, swap_line: null, pct: null, reason: null };
-    if (!(typeof swapEthInNoid === "number" && Number.isFinite(swapEthInNoid) && swapEthInNoid > 0)) return { state: "ok", grey: false, far: false, ref_line: refLine, swap_line: null, pct: null, reason: null };
-    const pct = (swapEthInNoid / rate - 1) * 100;
+    if (!(typeof swapRate === "number" && Number.isFinite(swapRate) && swapRate > 0)) return { state: "ok", grey: false, far: false, ref_line: refLine, swap_line: null, pct: null, reason: null };
+    const pct = (swapRate / rate - 1) * 100;
     const whole = Math.round(Math.abs(pct));
     const far = whole > FAR_PCT;
     const gap = whole === 0 ? "at the reference" : `${whole} % ${pct > 0 ? "above" : "below"} the reference`;
-    return { state: "ok", grey: false, far, ref_line: refLine, swap_line: `This swap: 1 ETH = ${fmtRate(swapEthInNoid, 6)} NOID, ${gap}.${far ? " Far from the reference." : ""}`, pct, reason: null };
+    return { state: "ok", grey: false, far, ref_line: refLine, swap_line: `This swap: 1 ${asset} = ${fmtRate(swapRate, 6)} NOID, ${gap}.${far ? " Far from the reference." : ""}`, pct, reason: null };
   }
 
   /** The decimal string of an amount (digits and at most one dot) as a number; anything else is null. */

@@ -107,6 +107,7 @@ function createProgram(o) {
     poseidon2b_js: P.join(ethDir, "scripts", "poseidon", "poseidon2b.js"),
     htlc_json: P.join(ethDir, "artifacts", "contracts", "HTLC.sol", "HTLC.json"),
     htlc_poseidon_v2_json: P.join(ethDir, "artifacts", "contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json"),
+    htlc_poseidon_erc20_json: P.join(ethDir, "artifacts", "contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"),
     lib_rs: P.join(unpacked, "equiv", "portable", "src", "lib.rs"),
     constants_rs: P.join(unpacked, "equiv", "portable", "src", "constants.rs"),
     basis_tables_rs: P.join(unpacked, "equiv", "portable", "src", "basis_tables.rs"),

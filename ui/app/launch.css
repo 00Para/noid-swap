@@ -39,7 +39,7 @@ svg.coin.solid .cut { fill: none; stroke: var(--panel); stroke-width: 1.6; strok
 
 /* R6: the "Limits and risks" card */
 .limits { background: var(--panel); border: 1px solid var(--rule); border-radius: var(--r-panel); padding: var(--s5); }
-.limits .lim-h { margin: 0 0 var(--s4); font-size: 20px; font-weight: 600; color: var(--text); }
+.limits .lim-h { margin: 0 0 var(--s4); font-family: var(--display); font-size: 20px; font-weight: 600; color: var(--text); }
 .limits .lim-row { padding: var(--s3) 0; border-top: 1px solid var(--rule); }
 .limits .lim-row:first-of-type { border-top: 0; padding-top: 0; }
 .limits .lim-t { margin: 0 0 var(--s1); font-size: 13px; font-weight: 500; color: var(--faint); }

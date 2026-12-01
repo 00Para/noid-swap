@@ -46,6 +46,9 @@ pub struct LockSummary {
     pub sender: [u8; 20],
     #[serde(with = "hexbytes")]
     pub receiver: [u8; 20],
+    /// ERC-20 token contract address (`None` for native ETH; omitted in JSON for v0.2.x wire compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hexbytes_opt")]
+    pub token: Option<[u8; 20]>,
 }
 
 /// Alice's phases, in protocol order (design section 2.2 steps 3, 6, 7, 8, 9, 10, 14
@@ -776,6 +779,7 @@ mod tests {
             block_number: 100,
             sender: [2; 20],
             receiver: [3; 20],
+            token: None,
         }
     }
 

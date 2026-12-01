@@ -494,6 +494,8 @@ impl Fx {
                 contract: [0x11; 20],
                 code_hash: Some(params::code_hash_for(LockKind::Sha256)),
                 lock_kind: LockKind::Sha256,
+                asset: params::EthAsset::Eth,
+                token: None,
                 amount_wei: 10u128.pow(16),
                 alice_receiver: [0xa1; 20],
                 bob_sender: [0xb0; 20],

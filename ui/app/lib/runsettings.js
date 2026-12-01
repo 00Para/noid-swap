@@ -20,7 +20,16 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { PROGRAM_PROFILES: PROFILES, decimalToInt } = require("./swapform");
+const {
+  PROGRAM_PROFILES: PROFILES,
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  ERC20_MAINNET_UNDEPLOYED_MSG,
+  ERC20_ASSETS,
+  assetSpecFor,
+  isErc20Asset,
+  decimalToInt,
+} = require("./swapform");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
 const { PRODUCTION_TEXT } = require("./viewmodel");
 
@@ -29,13 +38,21 @@ const MAX_BYTES = 64 * 1024;
 const MAX_URL = 2048;
 const MAX_DEPTH = 16;
 
-// the keys in the order of the table (canonicalBytes writes them in this order)
+// the keys in the order of the table (canonicalBytes writes them in this order); v: 1 stays exact 33 keys for native ETH.
 const ORDER = [
   "v", "run_id", "role", "profile", "chain_id", "contract", "lock_kind", "variant", "contract_version", "amount_micronoid", "amount_wei",
   "alice_noid", "bob_noid", "alice_eth", "bob_eth", "noid_payout", "eth_payout", "noid_rpc", "noid_rpc2", "noid_rpc2_remote",
   "eth_rpc2_remote", "single_node_ok", "eth_rpc", "eth_rpc2", "rpc_timeout_s", "gas_price_gwei", "priority_fee_gwei", "deploy_block",
   "eth_start_margin", "hc_lead", "lock_precheck_timeout_s", "handover", "alert_url",
 ];
+const ERC20_KEYS = ["eth_asset", "eth_token", "eth_token_amount"];
+const ORDER_V2 = [...ORDER, ...ERC20_KEYS];
+
+/** Asset ticker for a settings object (`"ETH"` for v: 1, `"USDT"` | `"USDC"` for v: 2). */
+function assetOf(s) {
+  if (s && s.v === 2 && isErc20Asset(s.eth_asset)) return s.eth_asset;
+  return "ETH";
+}
 
 // what env.sh uses when a setting is not assigned (newSettings does not apply them; a caller that wants them takes them from here)
 const DEFAULTS = Object.freeze({
@@ -157,6 +174,10 @@ function productionRules(o, p, create) {
   if (o.single_node_ok !== false) p("single_node_ok", "must be false on Ethereum mainnet");
   if (o.handover !== null) p("handover", "must be null on Ethereum mainnet: the board does not run there");
   if (o.role === "bob" && o.noid_rpc2 === null && !isLoopbackUrl(o.noid_rpc)) p("noid_rpc2", "required for Bob on Ethereum mainnet unless his Parano1d node is on this machine, written as http://127.0.0.1 or http://[::1]: the producer check needs a second node");
+  if (o.v === 2) {
+    if (!PINNED_ERC20_CONTRACT.production) p("contract", ERC20_MAINNET_UNDEPLOYED_MSG);
+    else if (typeof o.contract === "string" && o.contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) p("contract", "must be the pinned mainnet ERC-20 HTLC contract");
+  }
 }
 
 /** Problems (an empty list = valid) of a settings object. Messages name the key and the rule, never a value. */
@@ -164,9 +185,12 @@ function validate(obj, { create = false } = {}) {
   const probs = [];
   const p = (k, why) => probs.push(`${k}: ${why}`);
   if (!plain(obj)) return ["the settings are not an object"];
+  const isV2 = obj.v === 2 && Object.prototype.hasOwnProperty.call(obj, "eth_asset");
+  if (obj.v === 2 && !isV2) p("v", "version 2 is only for ERC-20 swaps (eth_asset required)");
+  const expectedOrder = obj.v === 2 ? ORDER_V2 : ORDER;
   const keys = Object.keys(obj);
-  for (const k of keys) if (!ORDER.includes(k)) probs.push(`${printable(k)}: not a setting of this version`);
-  for (const k of ORDER) if (!Object.prototype.hasOwnProperty.call(obj, k)) p(k, "missing");
+  for (const k of keys) if (!expectedOrder.includes(k)) probs.push(`${printable(k)}: not a setting of this version`);
+  for (const k of expectedOrder) if (!Object.prototype.hasOwnProperty.call(obj, k)) p(k, "missing");
   if (probs.length) return probs;
   const o = obj;
   const addr = (k, { nullable }) => {
@@ -207,7 +231,7 @@ function validate(obj, { create = false } = {}) {
     if (why) p(k, why);
   };
 
-  if (o.v !== 1) p("v", "must be 1");
+  if (o.v !== 1 && o.v !== 2) p("v", "must be 1 or 2");
   if (typeof o.run_id !== "string" || !RUN_ID.test(o.run_id)) p("run_id", "32 lower-case hexadecimal characters");
   if (o.role !== "alice" && o.role !== "bob") p("role", "alice or bob");
   const prof = typeof o.profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, o.profile) ? PROFILES[o.profile] : null;
@@ -227,7 +251,16 @@ function validate(obj, { create = false } = {}) {
     else if (!prof && n > 10n ** 19n) p(k, "too large");
   };
   amount("amount_micronoid", prof ? prof.max_noid_micro : 0n, "micro-NOID");
-  amount("amount_wei", prof ? prof.max_eth_wei : 0n, "wei");
+  if (isV2) {
+    if (o.amount_wei !== "0") p("amount_wei", "must be \"0\" for an ERC-20 swap");
+    if (typeof o.eth_asset !== "string" || !ERC20_ASSETS.includes(o.eth_asset)) p("eth_asset", `one of ${ERC20_ASSETS.join(", ")}`);
+    const spec = prof && ERC20_ASSETS.includes(o.eth_asset) ? assetSpecFor(o.profile, o.eth_asset) : null;
+    if (typeof o.eth_token !== "string" || !ETH_ADDR.test(o.eth_token) || ethAddressProblem(o.eth_token)) p("eth_token", "must be an EIP-55 allowlisted ERC-20 token address");
+    else if (spec && o.eth_token !== spec.token) p("eth_token", "must be the allowlisted EIP-55 token address for this asset and profile");
+    amount("eth_token_amount", spec ? spec.maxBaseUnits : 0n, spec ? `${spec.symbol} base units` : "token base units");
+  } else {
+    amount("amount_wei", prof ? prof.max_eth_wei : 0n, "wei");
+  }
 
   addr("alice_noid", { nullable: true });
   addr("bob_noid", { nullable: true });
@@ -252,6 +285,13 @@ function validate(obj, { create = false } = {}) {
   if (o.role === "alice" && same(o.noid_payout, o.bob_noid)) p("noid_payout", "is Bob's address: use your own");
   if (same(o.eth_payout, o.contract, true)) p("eth_payout", "is the swap's contract address: use your own");
   if (o.role === "alice" && same(o.eth_payout, o.bob_eth, true)) p("eth_payout", "is Bob's address: use your own");
+  if (isV2) {
+    if (same(o.contract, o.eth_token, true)) p("contract", "cannot be the ERC-20 token address");
+    if (prof && PINNED_CONTRACT[o.profile] && same(o.contract, PINNED_CONTRACT[o.profile], true)) p("contract", "cannot be the native ETH HTLC contract for an ERC-20 swap");
+    if (same(o.eth_payout, o.eth_token, true)) p("eth_payout", "is the ERC-20 token address: use your own");
+    if (same(o.bob_eth, o.eth_token, true)) p("bob_eth", "cannot be the ERC-20 token address");
+    if (same(o.alice_eth, o.eth_token, true)) p("alice_eth", "cannot be the ERC-20 token address");
+  }
 
   url("noid_rpc", { nullable: false });
   url("noid_rpc2", { nullable: true });
@@ -416,9 +456,10 @@ function parse(text) {
   if (Buffer.byteLength(text, "utf8") > MAX_BYTES) throw new RunSettingsError(`run.json is refused: larger than ${MAX_BYTES} bytes`);
   if (text.charCodeAt(0) === 0xfeff) throw new RunSettingsError("run.json is refused: it starts with a byte order mark");
   const raw = strictJson(text);
+  const allowed = raw.v === 2 ? ORDER_V2 : ORDER;
   const out = {};
   for (const k of Object.keys(raw)) {
-    if (!ORDER.includes(k)) throw new RunSettingsError(`run.json is refused: ${printable(k)} is not a setting of this version`);
+    if (!allowed.includes(k)) throw new RunSettingsError(`run.json is refused: ${printable(k)} is not a setting of this version`);
     const x = raw[k];
     if (x !== null && typeof x !== "string" && typeof x !== "boolean" && !isInt(x)) throw new RunSettingsError(`run.json is refused: ${k} must be a string, a whole number, true, false or null`);
     out[k] = x;
@@ -426,9 +467,10 @@ function parse(text) {
   return out;
 }
 
+const orderOf = (o) => (o && o.v === 2 ? ORDER_V2 : ORDER);
 const ordered = (o) => {
   const r = {};
-  for (const k of ORDER) r[k] = o[k];
+  for (const k of orderOf(o)) r[k] = o[k];
   return r;
 };
 
@@ -480,11 +522,11 @@ function load(runDir) {
 /** The bytes the autopilot approval binds: the keys in the table's order, two-space indent, one final newline. Refuses an invalid object. */
 function canonicalBytes(obj, create = false) {
   refuseIfInvalid(obj, create);
-  return Buffer.from(JSON.stringify(obj, ORDER, 2) + "\n", "utf8");
+  return Buffer.from(JSON.stringify(obj, orderOf(obj), 2) + "\n", "utf8");
 }
 
 // the keys of a run.json that an update (write without `create`) must leave as they are
-const FIXED_AFTER_CREATE = ["run_id", "role", "profile", "noid_payout", "eth_payout"];
+const FIXED_AFTER_CREATE = ["v", "run_id", "role", "profile", "noid_payout", "eth_payout", "eth_asset", "eth_token", "eth_token_amount"];
 
 /**
  * Writes <runDir>/run.json: validates first, then writes beside and renames over. With `create: true` an existing run.json (or a link of that name)
@@ -566,7 +608,10 @@ function newSettings(fields, { runId } = {}) {
   if (Object.prototype.hasOwnProperty.call(fields, "v") || Object.prototype.hasOwnProperty.call(fields, "run_id")) throw new RunSettingsError("v and run_id are filled by the program, not given");
   // `runId` (the program's own option, never a field): the id the run folder was already named by (the offer board makes the folder first). Same shape as a made one.
   if (runId !== undefined && (typeof runId !== "string" || !RUN_ID.test(runId))) throw new RunSettingsError("runId: 32 lower-case hexadecimal characters");
-  const o = { v: 1, run_id: runId !== undefined ? runId : crypto.randomBytes(16).toString("hex"), ...fields };
+  const isErc20 = Object.prototype.hasOwnProperty.call(fields, "eth_asset") && isErc20Asset(fields.eth_asset);
+  const o = isErc20
+    ? { v: 2, run_id: runId !== undefined ? runId : crypto.randomBytes(16).toString("hex"), amount_wei: "0", ...fields }
+    : { v: 1, run_id: runId !== undefined ? runId : crypto.randomBytes(16).toString("hex"), ...fields };
   refuseIfInvalid(o, true);
   return Object.freeze(ordered(o));
 }
@@ -829,6 +874,10 @@ function migrateFromEnvLocal(runDir, { role } = {}) {
 
 module.exports = {
   ORDER,
+  ORDER_V2,
+  ERC20_KEYS,
+  FIXED_AFTER_CREATE,
+  assetOf,
   DEFAULTS,
   FILE,
   MAX_BYTES,

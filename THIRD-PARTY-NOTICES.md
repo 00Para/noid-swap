@@ -58,12 +58,13 @@ Modifications copyright 2026 Succinct Labs, Benedikt Bunz, William Wang
 
 ## Typefaces in `ui/app/fonts/` (SIL Open Font License 1.1)
 
-Two variable-weight typefaces, unmodified (only the file names were changed), served by the operator console from its own
-folder. The licence texts sit beside the files and travel with them; sources, commits and checksums are in
+Three variable-weight typefaces, unmodified (only file names were changed where noted in `ui/app/fonts/README.md`), served by the operator console from its own
+folder. The licence texts sit beside the files and travel with them; sources, commits, releases and checksums are in
 `ui/app/fonts/README.md`.
 
-| Typeface | File | Copyright | Source (commit) | Licence text |
+| Typeface | File | Copyright | Source (commit / release) | Licence text |
 |---|---|---|---|---|
+| Inter v4.1 (variable weight) | `ui/app/fonts/InterVariable.woff2` | Copyright (c) 2016 The Inter Project Authors | `https://github.com/rsms/inter` (`v4.1`, `Inter-4.1.zip` SHA-256 `9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`) | `ui/app/fonts/Inter-OFL.txt` |
 | Space Grotesk (variable weight) | `ui/app/fonts/SpaceGrotesk-wght.woff2` | Copyright 2020 The Space Grotesk Project Authors | `https://github.com/floriankarsten/space-grotesk` (`03507d024a01282884232081fc6011c09ff4e849`) | `ui/app/fonts/SpaceGrotesk-OFL.txt` |
 | JetBrains Mono (variable weight) | `ui/app/fonts/JetBrainsMono-wght.woff2` | Copyright 2020 The JetBrains Mono Project Authors | `https://github.com/JetBrains/JetBrainsMono` (`19371302b95d218af43299bce79ddbddd0bc364d`) | `ui/app/fonts/JetBrainsMono-OFL.txt` |
 
