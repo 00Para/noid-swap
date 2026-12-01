@@ -241,11 +241,49 @@ const bsend = require("./bounded-send.js");
 const ARTIFACT_PATHS = {
   sha256: path.join(__dirname, "..", "artifacts", "contracts", "HTLC.sol", "HTLC.json"),
   poseidon: path.join(__dirname, "..", "artifacts", "contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json"),
+  poseidon_erc20: path.join(__dirname, "..", "artifacts", "contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"),
 };
 const LOCK_KINDS = Object.keys(ARTIFACT_PATHS);
+const isPoseidonKind = (k) => k === "poseidon" || k === "poseidon_erc20";
+const isErc20Kind = (k) => k === "poseidon_erc20";
+
+// Minimal ERC-20 ABI for allowlisted USDT/USDC swaps: approve/transfer omit `returns (bool)` so void-return USDT
+// never fails ABI decoding; read-only views support secret-free pre-reveal pause & blacklist checks (USDC `isBlacklisted`
+// and USDT `isBlackListed` with capital L).
+const ERC20_IFACE = new ethers.Interface([
+  "function balanceOf(address account) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function approve(address spender, uint256 amount)",
+  "function transfer(address to, uint256 amount)",
+  "function paused() view returns (bool)",
+  "function isBlacklisted(address account) view returns (bool)",
+  "function isBlackListed(address account) view returns (bool)",
+]);
+const ERC20_DECIMALS = 6;
+// Compile-time chain-dispatched token allowlist mirroring HTLCPoseidonERC20.sol byte-for-byte.
+const ALLOWED_ERC20_TOKENS = {
+  "1": {
+    usdt: ethers.getAddress("0xdAC17F958D2ee523a2206206994597C13D831ec7"),
+    usdc: ethers.getAddress("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+  },
+  "11155111": {
+    usdt: ethers.getAddress("0x5E9011a000000000000000000000000000005D70"),
+    usdc: ethers.getAddress("0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"),
+  },
+  "31337": {
+    usdt: ethers.getAddress("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+    usdc: ethers.getAddress("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"),
+  },
+  "1337": {
+    usdt: ethers.getAddress("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+    usdc: ethers.getAddress("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"),
+  },
+};
 // Review V2-6: HTLCPoseidonV2.claim needs about 0.50 - 0.55 M gas and refuses below MIN_CLAIM_GAS = 540,000; the tool sends it with a limit well above
 // both, and never estimates (an estimate would send the secret to the node). Unused gas is not charged: only limit x maxFee must be in the balance.
 const POSEIDON_CLAIM_GAS_LIMIT = 1_000_000n;
+// HTLCPoseidonERC20.claim: MIN_CLAIM_GAS = 650,000, RECOMMENDED_CLAIM_GAS_LIMIT = 800,000; fixed limit gives wide margin for proxied cold ERC-20 transfer.
+const POSEIDON_ERC20_CLAIM_GAS_LIMIT = 1_200_000n;
 // Review V2-7: claim(bytes32,bytes32) calldata = 4 + 32 + 32 bytes; the contract refuses (and the secret is already out) anything longer.
 const POSEIDON_CLAIM_CALLDATA_BYTES = 68;
 // REVIEW-6 R6-8: the sha256 claim is sent with a fixed gas limit too, and never estimated (an estimate would send the secret to the node before the claim
@@ -255,8 +293,11 @@ const SHA256_CLAIM_GAS_LIMIT = 200_000n;
 // Swap wallet, piece 2b (amendment C): the gas CEILINGS the reserve of Bob's key is computed from. The lock and the refund are estimated, not fixed, so these are not limits
 // of a transaction: they sit above what the live runs measured (poseidon lock 600,174 estimated, 583,853 mined; poseidon refund 158,608; sha256 lock 149,197 and refund 66,577
 // on the local chain) so the reserve covers them with room. The claim's gas is the fixed limit above.
-const LOCK_GAS_RESERVE = { sha256: 250_000n, poseidon: 700_000n };
-const REFUND_GAS_RESERVE = { sha256: 100_000n, poseidon: 200_000n };
+const APPROVE_GAS_RESERVE = 100_000n;
+const LOCK_GAS_RESERVE = { sha256: 250_000n, poseidon: 700_000n, poseidon_erc20: 300_000n };
+const REFUND_GAS_RESERVE = { sha256: 100_000n, poseidon: 200_000n, poseidon_erc20: 200_000n };
+const ERC20_SWEEP_GAS_CAP = 200_000n;
+const ETH_SWEEP_GAS_RESERVE = 30_000n;
 const TRANSFER_GAS = 21_000n; // a plain ETH transfer to an address that already exists: the least a transfer can cost, never the amount a sweep signs
 // The sweep asks the node what its transfer costs. Fixed 21,000 gas was wrong on Sepolia: a plain transfer to an address that had never held anything cost about
 // 207,391 gas there (eth_estimateGas; 21,000 to a funded address), so a sweep signed with 21,000 was mined out of gas, status 0, and only the fee was spent. No code runs for it
@@ -298,6 +339,13 @@ const PROFILE_MAX_ETH_WEI = {
   production: 1_000_000_000_000_000_000n,
   sepolia: 10_000_000_000_000_000n,
   rehearsal: 10_000_000_000_000_000n,
+};
+// Per-profile caps for allowlisted 6-decimal ERC-20 stablecoins (USDT / USDC):
+// 2,500 USDT/USDC on production, 25 USDT/USDC on sepolia and rehearsal.
+const PROFILE_MAX_ERC20_UNITS = {
+  production: 2_500_000_000n,
+  sepolia: 25_000_000n,
+  rehearsal: 25_000_000n,
 };
 // REVIEW-4 R4-1: a same-nonce replacement must raise both fee fields by at least 12.5 % (geth requires 10 %).
 const bumped = (v) => (v * 1125n + 999n) / 1000n;
@@ -342,7 +390,8 @@ function loadArtifact(kind = "sha256") {
   const p = ARTIFACT_PATHS[kind];
   if (!p) throw new UserError(`unknown lock kind "${kind}" (${LOCK_KINDS.join(" or ")})`);
   if (!fs.existsSync(p)) {
-    throw new UserError(`${kind === "poseidon" ? "HTLCPoseidonV2" : "HTLC"} artifact not found at ${p}; run "npx hardhat compile" in eth/ first`);
+    const name = kind === "poseidon_erc20" ? "HTLCPoseidonERC20" : kind === "poseidon" ? "HTLCPoseidonV2" : "HTLC";
+    throw new UserError(`${name} artifact not found at ${p}; run "npx hardhat compile" in eth/ first`);
   }
   return JSON.parse(fs.readFileSync(p, "utf8"));
 }
@@ -351,8 +400,8 @@ const htlcInterface = (kind = "sha256") => new ethers.Interface(loadArtifact(kin
 function artifactCodeHash(kind = "sha256") {
   return ethers.keccak256(loadArtifact(kind).deployedBytecode);
 }
-/** The lock word of a decoded Locked event / getLock record: `lockAddr` for HTLCPoseidonV2, `hashlock` for HTLC.sol. */
-const lockWordOf = (kind, obj) => (kind === "poseidon" ? obj.lockAddr : obj.hashlock);
+/** The lock word of a decoded Locked event / getLock record: `lockAddr` for HTLCPoseidonV2 / HTLCPoseidonERC20, `hashlock` for HTLC.sol. */
+const lockWordOf = (kind, obj) => (isPoseidonKind(kind) ? obj.lockAddr : obj.hashlock);
 /** Addr(secret) as the 0x bytes32 the poseidon contract compares: computed LOCALLY with the JavaScript port (tied to the vendor crate by the vectors test). */
 function localAddr(secretHex) {
   const { addr } = require("./poseidon/poseidon2b.js");
@@ -360,7 +409,153 @@ function localAddr(secretHex) {
 }
 /** The word a preimage must produce for a lock of this kind (SHA-256, or Addr). */
 function localLockWord(kind, secretHex) {
-  return kind === "poseidon" ? localAddr(secretHex) : ethers.sha256(secretHex).toLowerCase();
+  return isPoseidonKind(kind) ? localAddr(secretHex) : ethers.sha256(secretHex).toLowerCase();
+}
+/** Allowlisted 6-decimal ERC-20 tokens for `chainId` as `{ usdt, usdc }` (checksummed), or null if none exist on that chain. */
+function allowedErc20Tokens(chainId) {
+  const entry = ALLOWED_ERC20_TOKENS[String(chainId)];
+  return entry ? { ...entry } : null;
+}
+/** Canonical lowercase asset symbol (`"usdt"` | `"usdc"`) for an allowlisted ERC-20 token on `chainId`, or null if not allowlisted. */
+function tokenSymbolFor(chainId, addr) {
+  if (!addr) return null;
+  const allowed = allowedErc20Tokens(chainId);
+  if (!allowed) return null;
+  let norm;
+  try {
+    norm = ethers.getAddress(addr);
+  } catch {
+    return null;
+  }
+  if (sameAddr(norm, allowed.usdt)) return "usdt";
+  if (sameAddr(norm, allowed.usdc)) return "usdc";
+  return null;
+}
+/** Format 6-decimal ERC-20 base units as a human-readable decimal string. */
+function formatErc20Units(v) {
+  return ethers.formatUnits(BigInt(v), ERC20_DECIMALS);
+}
+/** Validate that `tokenAddr` is allowlisted on `chainId` (and matches `expectedAsset` when provided). Rejects locally before any RPC call. */
+function assertAllowedErc20Token(chainId, tokenAddr, expectedAsset = null, flagName = "--token") {
+  const token = address(flagName, tokenAddr);
+  const allowed = allowedErc20Tokens(chainId);
+  if (!allowed) {
+    throw new UserError(`refusing: no ERC-20 tokens are allowlisted on chain ${chainId}`);
+  }
+  const asset = tokenSymbolFor(chainId, token);
+  if (!asset) {
+    throw new UserError(
+      `refusing: token ${token} is not an allowlisted ERC-20 token on chain ${chainId} (allowed: usdt=${allowed.usdt}, usdc=${allowed.usdc})`
+    );
+  }
+  if (expectedAsset !== null && expectedAsset !== undefined && String(expectedAsset).toLowerCase() !== asset) {
+    throw new UserError(`refusing: token ${token} is ${asset} on chain ${chainId}, which disagrees with asset "${expectedAsset}"`);
+  }
+  return { token, asset };
+}
+/** Low-level ERC-20 uint256 view call (requires an exact 32-byte return, matching HTLCPoseidonERC20._balanceOf). */
+async function readErc20Uint(provider, tokenAddr, fnName, fnArgs, blockTag = undefined) {
+  const data = ERC20_IFACE.encodeFunctionData(fnName, fnArgs);
+  const callReq = blockTag === undefined ? { to: tokenAddr, data } : { to: tokenAddr, data, blockTag };
+  let raw;
+  try {
+    raw = await provider.call(callReq);
+  } catch (e) {
+    if (isRedirectAnswer(e)) throw e;
+    throw new UserError(`ERC-20 ${fnName}() call on token ${tokenAddr} failed (${explain(e)})`);
+  }
+  if (typeof raw !== "string" || raw.length !== 66) {
+    throw new UserError(`ERC-20 ${fnName}() on token ${tokenAddr} returned invalid data (expected 32 bytes)`);
+  }
+  return ERC20_IFACE.decodeFunctionResult(fnName, raw)[0];
+}
+const erc20BalanceOf = (provider, tokenAddr, account, blockTag = undefined) =>
+  readErc20Uint(provider, tokenAddr, "balanceOf", [account], blockTag);
+const erc20Allowance = (provider, tokenAddr, owner, spender, blockTag = undefined) =>
+  readErc20Uint(provider, tokenAddr, "allowance", [owner, spender], blockTag);
+/**
+ * Best-effort public view check (`paused()`, `isBlacklisted(address)`, `isBlackListed(address)`).
+ * Returns `true` / `false` when the token implements the view and returns a valid ABI bool, or `null` when
+ * the token does not expose the view (CALL_EXCEPTION / empty return / non-bool return). Never sends any secret.
+ */
+async function readErc20BoolView(provider, tokenAddr, fnName, fnArgs = []) {
+  const data = ERC20_IFACE.encodeFunctionData(fnName, fnArgs);
+  let raw;
+  try {
+    raw = await provider.call({ to: tokenAddr, data });
+  } catch (e) {
+    if (isRedirectAnswer(e)) throw e;
+    return null;
+  }
+  if (typeof raw !== "string" || raw === "0x" || raw.length !== 66) return null;
+  try {
+    const val = BigInt(raw);
+    if (val !== 0n && val !== 1n) return null;
+    return val === 1n;
+  } catch {
+    return null;
+  }
+}
+/**
+ * Secret-free pre-reveal ERC-20 safety pre-flight before broadcasting `claim` on HTLCPoseidonERC20:
+ * checks contract token balance >= lock amount, `paused()`, USDC `isBlacklisted(receiver|contract)`,
+ * and USDT `isBlackListed(receiver|contract)` (capital L). Never carries the preimage.
+ */
+async function readErc20ClaimPreflight(provider, tokenAddr, contractAddr, receiver, amount) {
+  const [contractBalance, paused, receiverBlUsdc, receiverBlUsdt, contractBlUsdc, contractBlUsdt] = await Promise.all([
+    erc20BalanceOf(provider, tokenAddr, contractAddr),
+    readErc20BoolView(provider, tokenAddr, "paused", []),
+    readErc20BoolView(provider, tokenAddr, "isBlacklisted", [receiver]),
+    readErc20BoolView(provider, tokenAddr, "isBlackListed", [receiver]),
+    readErc20BoolView(provider, tokenAddr, "isBlacklisted", [contractAddr]),
+    readErc20BoolView(provider, tokenAddr, "isBlackListed", [contractAddr]),
+  ]);
+  const issues = [];
+  if (contractBalance < amount) {
+    issues.push(`HTLC contract ${contractAddr} holds ${contractBalance} units of token ${tokenAddr}, less than lock amount ${amount}`);
+  }
+  if (paused === true) {
+    issues.push(`token ${tokenAddr} is paused (paused() == true)`);
+  }
+  if (receiverBlUsdc === true) {
+    issues.push(`receiver ${receiver} is blacklisted on token ${tokenAddr} (isBlacklisted == true)`);
+  }
+  if (receiverBlUsdt === true) {
+    issues.push(`receiver ${receiver} is blacklisted on token ${tokenAddr} (isBlackListed == true)`);
+  }
+  if (contractBlUsdc === true) {
+    issues.push(`HTLC contract ${contractAddr} is blacklisted on token ${tokenAddr} (isBlacklisted == true)`);
+  }
+  if (contractBlUsdt === true) {
+    issues.push(`HTLC contract ${contractAddr} is blacklisted on token ${tokenAddr} (isBlackListed == true)`);
+  }
+  return {
+    contractBalance,
+    paused,
+    receiverBlacklisted: receiverBlUsdc === true || receiverBlUsdt === true,
+    contractBlacklisted: contractBlUsdc === true || contractBlUsdt === true,
+    issues,
+  };
+}
+function erc20ClaimPreflightVerdict(pf, { replaced, when }) {
+  if (pf.issues.length === 0) return null;
+  const detail = pf.issues.join("; ");
+  if (replaced !== null) {
+    const hash = replaced.old && replaced.old.hash ? replaced.old.hash : "(its hash was not shown by the node)";
+    return `ERC-20 pre-reveal safety check (${when}): ${detail}; the secret is already public in the pending claim ${hash}, so this replacement proceeds anyway (it may revert)`;
+  }
+  throw new UserError(
+    `refusing: ERC-20 pre-reveal safety check failed (${when}): ${detail}; broadcasting claim would leak the secret into a reverting transaction; nothing was signed, nothing was sent`
+  );
+}
+/** Fee cap used for balance headroom checks: explicit cap from `fees`, else node suggestion. */
+async function effectiveFeeCap(provider, fees) {
+  let cap = fees && fees.maxFeePerGas !== undefined ? fees.maxFeePerGas : fees && fees.gasPrice !== undefined ? fees.gasPrice : null;
+  if (cap === null) {
+    const fd = await provider.getFeeData();
+    cap = fd.maxFeePerGas !== null && fd.maxFeePerGas !== undefined ? fd.maxFeePerGas : fd.gasPrice;
+  }
+  return cap === undefined ? null : cap;
 }
 function isLoopbackUrl(url) {
   try {
@@ -779,12 +974,27 @@ async function feePlan(provider, signer, args, { name, contractAddr, lockId }, r
   return { fees, report: feeCheck ? { feeCheck } : {} };
 }
 
-/** Same packing as HTLC.computeLockId. */
+/** Same packing as HTLC.computeLockId and HTLCPoseidonV2.computeLockId. */
 function computeLockIdLocal(sender, receiver, amount, hashlock, timelock) {
   return ethers.solidityPackedKeccak256(
     ["address", "address", "uint256", "bytes32", "uint256"],
     [sender, receiver, amount, hashlock, timelock]
   );
+}
+
+/** Same packing as HTLCPoseidonERC20.computeLockId (6 args, including `token`). */
+function computeLockIdErc20Local(sender, receiver, token, amount, lockWord, timelock) {
+  return ethers.solidityPackedKeccak256(
+    ["address", "address", "address", "uint256", "bytes32", "uint256"],
+    [sender, receiver, token, amount, lockWord, timelock]
+  );
+}
+
+/** Recompute the deterministic lockId from a decoded Locked event's fields for `kind`. */
+function recomputeLockId(kind, args, word) {
+  return isErc20Kind(kind)
+    ? computeLockIdErc20Local(args.sender, args.receiver, args.token, args.amount, word, args.timelock)
+    : computeLockIdLocal(args.sender, args.receiver, args.amount, word, args.timelock);
 }
 
 async function latestBlock(provider) {
@@ -856,9 +1066,9 @@ const SECRET_MAY_BE_OUT = new Set(["BadCalldataLength", "InsufficientGas", "Time
 function explain(e) {
   // A redirect answer refused by makeProvider: its message is complete and carries no part of the configured URL.
   if (isRedirectAnswer(e)) return e.message;
-  // HTLCPoseidonV2's errors are those of HTLC.sol plus two, so its interface reads both; HTLC.sol's is the fallback.
+  // HTLCPoseidonERC20's errors are a superset of HTLCPoseidonV2 and HTLC.sol; try all three in order.
   const ifaces = [];
-  for (const kind of ["poseidon", "sha256"]) {
+  for (const kind of ["poseidon_erc20", "poseidon", "sha256"]) {
     try {
       ifaces.push(htlcInterface(kind));
     } catch {
@@ -1595,21 +1805,51 @@ function readSwapFile(file, want = null) {
   const eth = j && j.public && j.public.params && j.public.params.eth;
   if (!eth || j.public.hashlock === undefined) throw new UserError(`--swap: ${abs} has no public.params.eth / public.hashlock; is it a swap-cli swap file?`);
   try {
+    const chainId = uint("swap file chain_id", eth.chain_id);
+    const amountWei = uint("swap file amount_wei", eth.amount_wei);
+    // As swap-cli stores it: `public.params.eth.lock_kind`, absent for `sha256` (the default is not written).
+    // For ERC-20 swaps, swap-cli writes `lock_kind = "poseidon"`, `asset = "usdt" | "usdc"`, `token = "0x..."`,
+    // `amount_wei = "<6-dec base units>"`, which maps to live.js lockKind `"poseidon_erc20"`.
+    const rawLockKind = eth.lock_kind === undefined ? "sha256" : String(eth.lock_kind);
+    const rawAsset = eth.asset === undefined || eth.asset === null ? null : String(eth.asset).toLowerCase();
+    const rawToken = eth.token === undefined || eth.token === null ? null : address("swap file token", eth.token);
+    let lockKind = rawLockKind;
+    let asset = null;
+    let token = null;
+    if (rawToken !== null || (rawAsset !== null && rawAsset !== "eth")) {
+      if (rawAsset !== null && rawAsset !== "usdt" && rawAsset !== "usdc") {
+        throw new UserError(`unknown eth.asset "${eth.asset}" (expected "usdt" or "usdc")`);
+      }
+      if (rawToken === null) {
+        throw new UserError(`eth.asset "${rawAsset}" requires eth.token`);
+      }
+      if (rawLockKind !== "poseidon" && rawLockKind !== "poseidon_erc20") {
+        throw new UserError(`ERC-20 token requires lock_kind "poseidon" (or "poseidon_erc20"), got "${rawLockKind}"`);
+      }
+      const checked = assertAllowedErc20Token(chainId, rawToken, rawAsset, "swap file token");
+      lockKind = "poseidon_erc20";
+      token = checked.token;
+      asset = checked.asset;
+    } else if (rawLockKind === "poseidon_erc20") {
+      throw new UserError(`lock_kind "poseidon_erc20" requires eth.token`);
+    }
     return {
       file: abs,
       // Where the claim lock and the reveal sidecar live (their names are this plus a suffix). Equal to `file` unless the file is reached through a link.
       realFile: real,
-      chainId: uint("swap file chain_id", eth.chain_id),
+      chainId,
       // As swap-cli stores it: `public.params.profile`, absent for `production` (the default is not written).
       profile: profileOf(j.public.params.profile),
       contract: address("swap file contract", eth.contract),
       codeHash: eth.code_hash ? hex32("swap file code_hash", eth.code_hash) : null,
-      amountWei: uint("swap file amount_wei", eth.amount_wei),
+      amountWei,
+      amountUnits: isErc20Kind(lockKind) ? amountWei : null,
+      asset,
+      token,
       aliceReceiver: address("swap file alice_receiver", eth.alice_receiver),
       bobSender: address("swap file bob_sender", eth.bob_sender),
       hashlock: hex32("swap file hashlock", j.public.hashlock),
-      // As swap-cli stores it: `public.params.eth.lock_kind`, absent for `sha256` (the default is not written).
-      lockKind: eth.lock_kind === undefined ? "sha256" : String(eth.lock_kind),
+      lockKind,
       intent: j.pending_intent || null,
       // Swap wallet, piece 2b (sweep and reserve only; lock, claim and refund never look at these): the file's role ("alice" or "bob", else null), the phase's name, the kind of
       // a pending action, and the `eth_key` record (the address of the party's own Ethereum account and the payout address the sweep goes to; `{ invalid: true }` when the
@@ -2110,9 +2350,18 @@ function writeRecordExclusive(target, body, what, kind) {
   return { file: target, bytes: body };
 }
 
-/** The fields of the record beside the swap file, in this order (the bytes of an earlier version of this tool are unchanged). `rec.at` is the time the record gets. */
+/** The fields of the record beside the swap file, in this order (the bytes of an earlier version of this tool are unchanged for native ETH). `rec.at` is the time the record gets. */
 function lockSentFields(rec) {
-  return { version: 1, lock_word: rec.lockWord, lock_id: rec.lockId, sender: rec.sender, nonce: rec.nonce, tx_hash: rec.txHash, at: rec.at === undefined ? Math.floor(Date.now() / 1000) : rec.at };
+  return {
+    version: 1,
+    lock_word: rec.lockWord,
+    lock_id: rec.lockId,
+    sender: rec.sender,
+    nonce: rec.nonce,
+    tx_hash: rec.txHash,
+    ...(rec.token ? { token: rec.token } : {}),
+    at: rec.at === undefined ? Math.floor(Date.now() / 1000) : rec.at,
+  };
 }
 
 /** The lock record beside the swap file (`swapFile` is its real path). Returns { file, bytes }. */
@@ -2141,7 +2390,14 @@ function writeUserLockSent(rec) {
     throw new UserError(`refusing: the directory ${dir} of the per-user lock records could not be made (${codeOf(e)}); the record is written before the lock is broadcast so that a lock that may be in flight stays on record whatever the swap file is called; nothing was sent. Fix the directory and retry`);
   }
   const body = Buffer.from(
-    JSON.stringify({ ...lockSentFields(rec), chain_id: String(rec.chainId), contract: rec.contract, lock_kind: rec.lockKind, swap_file: rec.swapFile === undefined ? null : rec.swapFile }) + "\n",
+    JSON.stringify({
+      ...lockSentFields(rec),
+      chain_id: String(rec.chainId),
+      contract: rec.contract,
+      lock_kind: rec.lockKind,
+      ...(rec.asset ? { asset: rec.asset } : {}),
+      swap_file: rec.swapFile === undefined ? null : rec.swapFile,
+    }) + "\n",
     "utf8"
   );
   return writeRecordExclusive(target, body, "per-user lock record", "user");
@@ -2561,6 +2817,7 @@ const sameUint = (a, b) => {
 const MAX_OBSERVATION_AGE_S = 120;
 const APPROVAL_FUTURE_SKEW_S = 5;
 const APPROVAL_FIRST_LINE = "noid-swap lock approval v1";
+const APPROVAL_V2_FIRST_LINE = "noid-swap lock approval v2";
 const CLOCK_HINT =
   " (the helpers run in WSL and live.js on Windows, with two clocks: a WSL clock that has drifted, for instance after the PC slept, refuses every lock; compare `date +%s` in WSL with the Windows clock, resync, for example with `wsl --shutdown`, and run lock.sh again)";
 
@@ -2580,16 +2837,43 @@ const decimalOf = (name, v) => {
 /**
  * The fixed, documented encoding the approval's hash is taken over: UTF-8 text, one `name=value` line each in this order, every line ended by "\n",
  * after a first line that names the version. Hex is lower case with 0x, numbers are decimal with no sign, no leading zero, no spaces.
+ * Native ETH (sha256, poseidon) uses v1 (byte-identical to v0.2.x):
  *   noid-swap lock approval v1
  *   chain_id=<decimal>          contract=<0x, 20 bytes>       lock_kind=<sha256|poseidon>   code_hash=<0x, 32 bytes>
  *   bob_sender=<0x, 20 bytes>   receiver=<0x, 20 bytes>       amount_wei=<decimal>
  *   lock_word=<0x, 32 bytes>    t_reveal=<decimal>            decided_at=<decimal>
- * (one field per line in the text itself). `lock_word` is the hashlock (sha256 kind) or the lock address Addr(s) (poseidon). scripts/live/env.sh
- * (lock_precheck) builds the same text from the tick's output; a shared test vector in eth/test and scripts/live/selftest.sh keeps the two in step.
+ * ERC-20 (poseidon_erc20) uses v2 and additionally binds `asset` (`usdt`|`usdc`) and `token` (20-byte lowercase hex):
+ *   noid-swap lock approval v2
+ *   chain_id=<decimal>          contract=<0x, 20 bytes>       lock_kind=poseidon_erc20      code_hash=<0x, 32 bytes>
+ *   asset=<usdt|usdc>           token=<0x, 20 bytes>
+ *   bob_sender=<0x, 20 bytes>   receiver=<0x, 20 bytes>       amount_wei=<decimal>
+ *   lock_word=<0x, 32 bytes>    t_reveal=<decimal>            decided_at=<decimal>
+ * (one field per line in the text itself). `lock_word` is the hashlock (sha256 kind) or the lock address Addr(s) (poseidon / poseidon_erc20).
  */
 function approvalText(t) {
   const kind = String(t.lockKind);
   if (!LOCK_KINDS.includes(kind)) throw new UserError(`approval: lock_kind ${kind} is not one of ${LOCK_KINDS.join(", ")}`);
+  if (isErc20Kind(kind)) {
+    const asset = String(t.asset === undefined || t.asset === null ? "" : t.asset).toLowerCase();
+    if (asset !== "usdt" && asset !== "usdc") throw new UserError(`approval: asset "${t.asset}" is not usdt or usdc`);
+    return (
+      [
+        APPROVAL_V2_FIRST_LINE,
+        `chain_id=${decimalOf("chain_id", t.chainId)}`,
+        `contract=${lowerHex("contract", t.contract, 20)}`,
+        `lock_kind=${kind}`,
+        `code_hash=${lowerHex("code_hash", t.codeHash, 32)}`,
+        `asset=${asset}`,
+        `token=${lowerHex("token", t.token, 20)}`,
+        `bob_sender=${lowerHex("bob_sender", t.bobSender, 20)}`,
+        `receiver=${lowerHex("receiver", t.receiver, 20)}`,
+        `amount_wei=${decimalOf("amount_wei", t.amountWei)}`,
+        `lock_word=${lowerHex("lock_word", t.lockWord, 32)}`,
+        `t_reveal=${decimalOf("t_reveal", t.tReveal)}`,
+        `decided_at=${decimalOf("decided_at", t.decidedAt)}`,
+      ].join("\n") + "\n"
+    );
+  }
   return (
     [
       APPROVAL_FIRST_LINE,
@@ -2682,24 +2966,41 @@ function bindSwap(args, want) {
   }
   merged.lockKind = sw.lockKind;
   const kind = sw.lockKind;
+  const erc20 = isErc20Kind(kind);
   if (args.mainnet === true) {
     // Mainnet: the file must be a mainnet production swap, whatever the flags say.
     if (sw.chainId !== 1n) throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not 1; refusing`);
     if (sw.profile !== "production") throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not production; refusing`);
   }
-  const maxEthWei = Object.prototype.hasOwnProperty.call(PROFILE_MAX_ETH_WEI, sw.profile) ? PROFILE_MAX_ETH_WEI[sw.profile] : null;
-  if (maxEthWei !== null && sw.amountWei > maxEthWei) {
-    throw new UserError(
-      `--swap ${sw.file}: amount_wei ${sw.amountWei} (${ethers.formatEther(sw.amountWei)} ETH) exceeds the ${sw.profile} profile cap of ${maxEthWei} wei (${ethers.formatEther(maxEthWei)} ETH); refusing`
-    );
+  if (erc20) {
+    const maxUnits = Object.prototype.hasOwnProperty.call(PROFILE_MAX_ERC20_UNITS, sw.profile) ? PROFILE_MAX_ERC20_UNITS[sw.profile] : null;
+    if (maxUnits !== null && sw.amountWei > maxUnits) {
+      const sym = (sw.asset || "ERC20").toUpperCase();
+      throw new UserError(
+        `--swap ${sw.file}: amount_wei ${sw.amountWei} (${formatErc20Units(sw.amountWei)} ${sym}) exceeds the ${sw.profile} profile cap of ${maxUnits} units (${formatErc20Units(maxUnits)} ${sym}); refusing`
+      );
+    }
+    assertAllowedErc20Token(sw.chainId, sw.token, sw.asset, "swap file token");
+    merged.token = agree("--token", args.token, sw.token, sameAddr);
+  } else {
+    if (args.token !== undefined) {
+      throw new UserError(`--token belongs to a poseidon_erc20 swap; this file is a ${kind} native ETH swap; refusing`);
+    }
+    const maxEthWei = Object.prototype.hasOwnProperty.call(PROFILE_MAX_ETH_WEI, sw.profile) ? PROFILE_MAX_ETH_WEI[sw.profile] : null;
+    if (maxEthWei !== null && sw.amountWei > maxEthWei) {
+      throw new UserError(
+        `--swap ${sw.file}: amount_wei ${sw.amountWei} (${ethers.formatEther(sw.amountWei)} ETH) exceeds the ${sw.profile} profile cap of ${maxEthWei} wei (${ethers.formatEther(maxEthWei)} ETH); refusing`
+      );
+    }
   }
   merged.chainId = agree("--chain-id", args.chainId, sw.chainId.toString(), sameUint);
   merged.contract = agree("--contract", args.contract, sw.contract, sameAddr);
   // REVIEW-3 F1: the file must pin the code of this repo's artifact; a given --code-hash must agree with the file (and so with the artifact).
   if (sw.codeHash === null) throw new UserError(`--swap ${sw.file}: the file pins no code_hash; refusing`);
   if (sw.codeHash !== artifactCodeHash(kind)) {
+    const label = kind === "poseidon_erc20" ? "HTLCPoseidonERC20 " : kind === "poseidon" ? "HTLCPoseidonV2 " : "";
     throw new UserError(
-      `the swap file pins code_hash ${sw.codeHash}, which is not the local ${kind === "poseidon" ? "HTLCPoseidonV2 " : ""}artifact's ${artifactCodeHash(kind)} (a different value means a different contract); refusing`
+      `the swap file pins code_hash ${sw.codeHash}, which is not the local ${label}artifact's ${artifactCodeHash(kind)} (a different value means a different contract); refusing`
     );
   }
   merged.codeHash = agree("--code-hash", args.codeHash, sw.codeHash, sameAddr);
@@ -2722,8 +3023,12 @@ function bindSwap(args, want) {
     if (ip.hashlock !== undefined && !sameAddr(ip.hashlock, sw.hashlock)) throw new UserError(`the intent's hashlock ${ip.hashlock} differs from the file's hashlock ${sw.hashlock}; refusing`);
     if (ip.receiver !== undefined && !sameAddr(ip.receiver, sw.aliceReceiver)) throw new UserError(`the intent's receiver ${ip.receiver} differs from the file's alice_receiver ${sw.aliceReceiver}; refusing`);
     if (ip.amount_wei !== undefined && !sameUint(ip.amount_wei, sw.amountWei)) throw new UserError(`the intent's amount_wei ${ip.amount_wei} differs from the file's amount_wei ${sw.amountWei}; refusing`);
+    if (erc20) {
+      if (ip.token !== undefined && !sameAddr(ip.token, sw.token)) throw new UserError(`the intent's token ${ip.token} differs from the file's token ${sw.token}; refusing`);
+      if (ip.asset !== undefined && String(ip.asset).toLowerCase() !== sw.asset) throw new UserError(`the intent's asset ${ip.asset} differs from the file's asset ${sw.asset}; refusing`);
+    }
     if (ip.t_reveal === undefined) throw new UserError("the lock_eth intent carries no t_reveal; refusing");
-    if (kind === "poseidon") {
+    if (isPoseidonKind(kind)) {
       if (args.hashlock !== undefined) throw new UserError("a poseidon swap locks on a lockAddr: give --lock-addr (or nothing, it is taken from the file), not --hashlock; refusing");
       merged.lockAddr = agree("--lock-addr", args.lockAddr, sw.hashlock, sameAddr);
     } else {
@@ -2740,13 +3045,14 @@ function bindSwap(args, want) {
   return { args: merged, sw };
 }
 
-/** The lock on chain must be the swap file's lock: receiver, sender, amount and hashlock. */
+/** The lock on chain must be the swap file's lock: receiver, sender, amount, hashlock (and token for poseidon_erc20). */
 function checkLockAgainstSwap(l, sw) {
   const pairs = [
     ["receiver", l.receiver, sw.aliceReceiver, sameAddr, "alice_receiver"],
     ["sender", l.sender, sw.bobSender, sameAddr, "bob_sender"],
     ["amount", l.amount.toString(), sw.amountWei.toString(), sameUint, "amount_wei"],
     ["hashlock", l.hashlock, sw.hashlock, sameAddr, "hashlock"],
+    ...(isErc20Kind(sw.lockKind) ? [["token", l.token, sw.token, sameAddr, "token"]] : []),
   ];
   for (const [what, onChain, inFile, same, fileKey] of pairs) {
     if (!same(onChain, inFile)) throw new UserError(`the lock's ${what} on chain is ${onChain} but the swap file's ${fileKey} is ${inFile}; refusing`);
@@ -2862,19 +3168,18 @@ async function lockedEvents(provider, contractAddr, lockId, fromBlock, toBlock, 
     if (!parsed) continue;
     const args = parsed.args;
     const word = lockWordOf(kind, args);
-    const id = computeLockIdLocal(args.sender, args.receiver, args.amount, word, args.timelock);
+    const id = recomputeLockId(kind, args, word);
     if (id.toLowerCase() !== String(args.lockId).toLowerCase()) {
       throw new UserError(`refusing: a Locked event (lockId ${args.lockId}, block ${log.blockNumber}) does not recompute its lock id from its own fields; do not trust this node`);
     }
-    out.push({ log, args, word });
+    out.push({ log, args, word, ...(isErc20Kind(kind) ? { token: args.token } : {}) });
   }
   return out;
 }
 
 /**
  * REVIEW-7 R7-1: the Locked events of ONE sender (all words, all receivers), from the indexed sender topic, in 50,000-block chunks. In
- * `HTLCPoseidonV2.sol` (and `HTLC.sol`) the event is `Locked(bytes32 indexed lockId, address indexed sender, address indexed receiver, uint256 amount,
- * bytes32 lockAddr, uint256 timelock)`, so the sender is topic2; the lock word is in the data and is compared by the caller. The answer is bounded by
+ * `HTLCPoseidonV2.sol`, `HTLCPoseidonERC20.sol`, and `HTLC.sol`, the sender is topic2; the lock word is in the data and is compared by the caller. The answer is bounded by
  * that sender's own activity, so there is no "exact provider cap size" rule here (the old scan of every Locked log had one, and anyone could trip it
  * by padding the contract). Every log is checked again locally (contract, event, sender topic, lock id recomputed from its own fields), so a
  * provider that ignores the topic filter cannot slip another sender's lock in.
@@ -2891,11 +3196,11 @@ async function lockedEventsBySender(provider, contractAddr, sender, fromBlock, t
     if (String(log.address).toLowerCase() !== String(contractAddr).toLowerCase() || t.length !== 4 || t[0] !== topic0 || t[2] !== senderTopic) continue;
     const args = iface.parseLog(log).args;
     const word = lockWordOf(kind, args);
-    const id = computeLockIdLocal(args.sender, args.receiver, args.amount, word, args.timelock);
+    const id = recomputeLockId(kind, args, word);
     if (id.toLowerCase() !== String(args.lockId).toLowerCase()) {
       throw new UserError(`refusing: a Locked event (lockId ${args.lockId}, block ${log.blockNumber}) does not recompute its lock id from its own fields; do not trust this node`);
     }
-    out.push({ log, args, word });
+    out.push({ log, args, word, ...(isErc20Kind(kind) ? { token: args.token } : {}) });
   }
   return out;
 }
@@ -2921,11 +3226,11 @@ async function lockedEventsFor(provider, contractAddr, who, fromBlock, toBlock, 
     if (receiverTopic !== null && t[3] !== receiverTopic) continue;
     const args = iface.parseLog(log).args;
     const word = lockWordOf(kind, args);
-    const id = computeLockIdLocal(args.sender, args.receiver, args.amount, word, args.timelock);
+    const id = recomputeLockId(kind, args, word);
     if (id.toLowerCase() !== String(args.lockId).toLowerCase()) {
       throw new UserError(`refusing: a Locked event (lockId ${args.lockId}, block ${log.blockNumber}) does not recompute its lock id from its own fields; do not trust this node`);
     }
-    out.push({ log, args, word });
+    out.push({ log, args, word, ...(isErc20Kind(kind) ? { token: args.token } : {}) });
   }
   return out;
 }
@@ -3015,6 +3320,7 @@ function loadSigner(provider, keyFile) {
 
 async function balance(provider, _signer, args) {
   const a = address("ADDRESS", need(args, "address", "ADDRESS"));
+  const tokenArg = args.token !== undefined && args.token !== null && args.token !== "" ? address("--token", args.token) : null;
   const [bal, net, blockNumber, nonceLatest, noncePending] = await Promise.all([
     provider.getBalance(a),
     provider.getNetwork(),
@@ -3022,7 +3328,26 @@ async function balance(provider, _signer, args) {
     provider.getTransactionCount(a, "latest"),
     provider.getTransactionCount(a, "pending"),
   ]);
-  return { address: a, balanceWei: bal.toString(), balanceEth: ethers.formatEther(bal), chainId: net.chainId.toString(), blockNumber, nonceLatest, noncePending };
+  const out = {
+    address: a,
+    balanceWei: bal.toString(),
+    balanceEth: ethers.formatEther(bal),
+    chainId: net.chainId.toString(),
+    blockNumber,
+    nonceLatest,
+    noncePending,
+  };
+  if (tokenArg !== null) {
+    const { token, asset } = assertAllowedErc20Token(net.chainId, tokenArg);
+    const code = await provider.getCode(token);
+    if (code === "0x") throw new UserError(`no contract code at token ${token} on chain ${net.chainId}; refusing`);
+    const tokBal = await erc20BalanceOf(provider, token, a);
+    out.token = token;
+    out.asset = asset;
+    out.tokenBalance = tokBal.toString();
+    out.tokenFormatted = formatErc20Units(tokBal);
+  }
+  return out;
 }
 
 /** address: the address of the key (--key-file or --key-stdin), read-only and offline. With --expect ADDRESS it refuses when the key's address is another one. */
@@ -3123,24 +3448,47 @@ async function lock(provider, signer, args0) {
 
 async function lockChecked(provider, signer, args, sw, lockLock) {
   const kind = kindOf(args);
+  const poseidon = isPoseidonKind(kind);
+  const erc20 = isErc20Kind(kind);
   const contractAddr = address("--contract", need(args, "contract"));
-  // The lock word: --hashlock (SHA-256 of the secret) for sha256, --lock-addr (A = Addr(s), the NOID claim authority) for poseidon.
-  if (kind === "poseidon" && args.hashlock !== undefined) throw new UserError("a poseidon lock is keyed on a lockAddr: give --lock-addr, not --hashlock; refusing");
-  if (kind !== "poseidon" && args.lockAddr !== undefined) throw new UserError("--lock-addr belongs to the poseidon lock kind (--lock-kind poseidon); refusing");
-  const hashlock = kind === "poseidon" ? hex32("--lock-addr", need(args, "lockAddr", "lock-addr")) : hex32("--hashlock", need(args, "hashlock"));
+  // The lock word: --hashlock (SHA-256 of the secret) for sha256, --lock-addr (A = Addr(s), the NOID claim authority) for poseidon / poseidon_erc20.
+  if (poseidon && args.hashlock !== undefined) throw new UserError("a poseidon lock is keyed on a lockAddr: give --lock-addr, not --hashlock; refusing");
+  if (!poseidon && args.lockAddr !== undefined) throw new UserError("--lock-addr belongs to the poseidon lock kind (--lock-kind poseidon); refusing");
+  const hashlock = poseidon ? hex32("--lock-addr", need(args, "lockAddr", "lock-addr")) : hex32("--hashlock", need(args, "hashlock"));
   const tReveal = uint("--t-reveal", need(args, "tReveal", "t-reveal"));
   const receiver = address("--receiver", need(args, "receiver"));
   if (sameAddr(receiver, contractAddr)) throw new UserError("--receiver cannot be the HTLC contract address itself; refusing");
   const amount = uint("--amount-wei", need(args, "amountWei", "amount-wei"));
   if (amount === 0n) throw new UserError("--amount-wei must be > 0");
-  if (args.mainnet === true && amount > PROFILE_MAX_ETH_WEI.production) {
-    throw new UserError(
-      `--mainnet: --amount-wei ${amount} (${ethers.formatEther(amount)} ETH) exceeds the production profile cap of ${PROFILE_MAX_ETH_WEI.production} wei (${ethers.formatEther(PROFILE_MAX_ETH_WEI.production)} ETH); refusing`
-    );
-  }
   if (tReveal > 4102444800n) throw new UserError("--t-reveal looks like milliseconds; it is a UNIX timestamp in seconds");
-  targetFlags(args); // fail on a missing --chain-id, a wrong --code-hash or a missing artifact before touching the network
+  const wantTarget = targetFlags(args); // fail on a missing --chain-id, a wrong --code-hash or a missing artifact before touching the network
+  let tokenAddr = null;
+  let asset = null;
+  if (erc20) {
+    // Reject non-allowlisted tokens locally before touching RPCs.
+    const checked = assertAllowedErc20Token(wantTarget.chainId, need(args, "token"), sw ? sw.asset : null);
+    tokenAddr = checked.token;
+    asset = checked.asset;
+    if (sameAddr(receiver, tokenAddr)) throw new UserError("--receiver cannot be the ERC-20 token contract address itself; refusing");
+    if (args.mainnet === true && amount > PROFILE_MAX_ERC20_UNITS.production) {
+      const sym = asset.toUpperCase();
+      throw new UserError(
+        `--mainnet: --amount-wei ${amount} (${formatErc20Units(amount)} ${sym}) exceeds the production profile cap of ${PROFILE_MAX_ERC20_UNITS.production} units (${formatErc20Units(PROFILE_MAX_ERC20_UNITS.production)} ${sym}); refusing`
+      );
+    }
+  } else {
+    if (args.token !== undefined) throw new UserError("--token belongs to the poseidon_erc20 lock kind (--lock-kind poseidon_erc20); refusing");
+    if (args.mainnet === true && amount > PROFILE_MAX_ETH_WEI.production) {
+      throw new UserError(
+        `--mainnet: --amount-wei ${amount} (${ethers.formatEther(amount)} ETH) exceeds the production profile cap of ${PROFILE_MAX_ETH_WEI.production} wei (${ethers.formatEther(PROFILE_MAX_ETH_WEI.production)} ETH); refusing`
+      );
+    }
+  }
   const target = await verifyTarget(provider, args, contractAddr);
+  if (erc20) {
+    const tokenCode = await provider.getCode(tokenAddr);
+    if (tokenCode === "0x") throw new UserError(`no contract code at token ${tokenAddr} on chain ${target.chainId}; refusing`);
+  }
   const blk = await latestBlock(provider);
   if (tReveal <= BigInt(blk.timestamp)) {
     throw new UserError(`--t-reveal ${tReveal} is not after the latest block timestamp ${blk.timestamp}`);
@@ -3150,7 +3498,9 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   if (sw && !sameAddr(sender, sw.bobSender)) {
     throw new UserError(`this key is ${sender} but the swap file's bob_sender is ${sw.bobSender}; refusing`);
   }
-  const expectedLockId = computeLockIdLocal(sender, receiver, amount, hashlock, tReveal);
+  const expectedLockId = erc20
+    ? computeLockIdErc20Local(sender, receiver, tokenAddr, amount, hashlock, tReveal)
+    : computeLockIdLocal(sender, receiver, amount, hashlock, tReveal);
   // T11 (EOAs only): the receiver's code is read before the lock (also in a dry run, which then shows what the real run would do) and again right before signing. A receiver with
   // code (a contract, or an EIP-7702 delegation) that rejects ETH makes the claim revert, so the lock could only be refunded; a receiver whose code cannot be read is refused too.
   const receiverCodeCheck = async (when) => receiverCodeVerdict(await readReceiverCode(provider, receiver), { receiver, replaced: null, mayBePublic: false, when, forLock: true });
@@ -3162,14 +3512,13 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   // then the state of the exact lockId.
   const fromBlock = await resolveFromBlock(provider, contractAddr, args, blk.number);
   if (fromBlock > blk.number) throw new UserError(`--from-block ${fromBlock} is beyond the latest block ${blk.number}`);
-  // REVIEW-7 R7-1: the poseidon kind asks the node for the Locked logs of THIS sender only (indexed topic2 of HTLCPoseidonV2's Locked event) and
-  // compares the lock word here. The old scan of every Locked log of the shared contract could be stopped by anyone padding it to a provider cap
+  // REVIEW-7 R7-1: poseidon kinds ask the node for the Locked logs of THIS sender only (indexed topic2) and
+  // compare the lock word here. The old scan of every Locked log of the shared contract could be stopped by anyone padding it to a provider cap
   // count, without knowing the address; and the only thing it still guarded was "an earlier lock of this sender". Locks of other senders are
-  // therefore not read for this kind (`foreignLocksSameHashlock` stays empty; they cannot hurt: the lock pays only the fixed receiver).
-  const events =
-    kind === "poseidon"
-      ? await lockedEventsBySender(provider, contractAddr, sender, fromBlock, blk.number, kind)
-      : await lockedEvents(provider, contractAddr, null, fromBlock, blk.number, kind);
+  // therefore not read for poseidon kinds (`foreignLocksSameHashlock` stays empty; they cannot hurt: the lock pays only the fixed receiver).
+  const events = poseidon
+    ? await lockedEventsBySender(provider, contractAddr, sender, fromBlock, blk.number, kind)
+    : await lockedEvents(provider, contractAddr, null, fromBlock, blk.number, kind);
   const same = events.filter((e) => String(e.word).toLowerCase() === hashlock);
   const own = same.filter((e) => String(e.args.sender).toLowerCase() === sender.toLowerCase());
   const foreignLocksSameHashlock = same
@@ -3197,29 +3546,37 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     );
   }
 
-  // `lockedEventsScanned` counts the logs the query returned: every Locked log (sha256), or this sender's Locked logs only (poseidon,
-  // `lockedEventsQuery: "sender"`); for that kind `foreignLocksSameHashlock` is always empty because other senders' locks are not read.
+  // `lockedEventsScanned` counts the logs the query returned: every Locked log (sha256), or this sender's Locked logs only (poseidon / poseidon_erc20,
+  // `lockedEventsQuery: "sender"`); for poseidon kinds `foreignLocksSameHashlock` is always empty because other senders' locks are not read.
   const checks = {
     lockKind: kind,
     codeHash: target.codeHash,
+    ...(erc20 ? { asset, token: tokenAddr } : {}),
     scannedFromBlock: fromBlock,
     lockedEventsScanned: events.length,
-    ...(kind === "poseidon" ? { lockedEventsQuery: "sender" } : {}),
+    ...(poseidon ? { lockedEventsQuery: "sender" } : {}),
     foreignLocksSameHashlock,
   };
-  const tx = { to: contractAddr, data: iface.encodeFunctionData("newLock", [hashlock, tReveal, receiver]), value: amount };
+  const tx = erc20
+    ? { to: contractAddr, data: iface.encodeFunctionData("newLock", [hashlock, tReveal, receiver, tokenAddr, amount]), value: 0n }
+    : { to: contractAddr, data: iface.encodeFunctionData("newLock", [hashlock, tReveal, receiver]), value: amount };
   // REVIEW-4 R4-1: the fee cap must clear the latest base fee (also in --dry-run); --replace does not exist for lock.
   const fp = await feePlan(provider, signer, args, { name: "newLock", contractAddr, lockId: expectedLockId });
-  if (args.dryRun) {
-    // Local read, stderr only: the dry run otherwise looks clean while the real send would refuse on the lock record of an earlier send.
+  const warnLockRecords = () => {
     const earlier = sw ? findLockSent(sw) : null;
     if (earlier !== null) process.stderr.write(`WARNING: the lock record ${earlier.file} exists (${earlier.why}); a real lock for this swap file would refuse (see the section "${CLEARING_NAME}" of scripts/live/README.md)\n`);
     const earlierUser = findUserLockSent(target.chainId, sender, hashlock);
     if (earlierUser !== null && earlierUser.placeError) process.stderr.write(`WARNING: a real lock would refuse: ${earlierUser.placeError.message}\n`);
     else if (earlierUser !== null) process.stderr.write(`WARNING: the per-user lock record ${earlierUser.file} exists (${earlierUser.why}); a real lock of this sender under this lock word would refuse, whatever the swap file is called (see the section "${CLEARING_NAME}" of scripts/live/README.md)\n`);
+  };
+  if (args.dryRun && !erc20) {
+    // Local read, stderr only: the dry run otherwise looks clean while the real send would refuse on the lock record of an earlier send.
+    warnLockRecords();
     return (await execute(provider, signer, args, tx, { expectedLockId, ...checks, ...fp.report }, { fees: fp.fees })).out;
   }
   let r;
+  let approveTxHash = null;
+  let approveResetTxHash = null;
   let written = null; // the lock record this call made (a real lock with a swap file)
   let writtenUser = null; // the per-user lock record this call made (every real lock)
   // What both records say: the lock word, the lock id, the sender, the nonce of the transaction (read from the node when the signer does not put one in) and the signed
@@ -3227,9 +3584,236 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   const recordOf = async (populated) => {
     const nonce = populated.nonce !== undefined && populated.nonce !== null ? populated.nonce : await provider.getTransactionCount(sender, "pending");
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new UserError("refusing: the transaction has no nonce to put in the lock record; nothing was sent");
-    return { lockWord: hashlock, lockId: expectedLockId, sender, nonce, txHash: await presignedHash(signer, populated), at: Math.floor(Date.now() / 1000) };
+    return {
+      lockWord: hashlock,
+      lockId: expectedLockId,
+      sender,
+      nonce,
+      txHash: await presignedHash(signer, populated),
+      ...(erc20 ? { token: tokenAddr } : {}),
+      at: Math.floor(Date.now() / 1000),
+    };
   };
-  if (sw === null) {
+  if (erc20) {
+    // ERC-20 lock (2-tx approve + newLock): pre-check token balance, current allowance, and combined ETH gas BEFORE any tx.
+    const [tokenBalance, currentAllowance, ethBalance] = await Promise.all([
+      erc20BalanceOf(provider, tokenAddr, sender),
+      erc20Allowance(provider, tokenAddr, sender, contractAddr),
+      provider.getBalance(sender),
+    ]);
+    if (tokenBalance < amount) {
+      const sym = asset.toUpperCase();
+      throw new UserError(
+        `refusing: sender ${sender} holds ${formatErc20Units(tokenBalance)} ${sym} (${tokenBalance} units) of token ${tokenAddr}, but ${formatErc20Units(amount)} ${sym} (${amount} units) is needed; nothing was sent`
+      );
+    }
+    const isFreshKey = Boolean((sw && sw.ethKey && !sw.ethKey.invalid) || args.keyStdin);
+    const needsReset = currentAllowance > 0n && currentAllowance !== amount;
+    const needsApprove = currentAllowance !== amount;
+    if (isFreshKey && needsReset) {
+      throw new UserError(
+        `refusing: this swap's fresh Ethereum key ${sender} has unexpected allowance ${currentAllowance} for ${contractAddr} on token ${tokenAddr} ` +
+          `(expected 0 or exact swap amount ${amount}); refusing so no extra approval is left or sent; nothing was sent`
+      );
+    }
+    const resetApproveTx = needsReset ? { to: tokenAddr, data: ERC20_IFACE.encodeFunctionData("approve", [contractAddr, 0n]), value: 0n } : null;
+    const approveTx = needsApprove ? { to: tokenAddr, data: ERC20_IFACE.encodeFunctionData("approve", [contractAddr, amount]), value: 0n } : null;
+    const estimateCombinedGas = async () => {
+      if (currentAllowance === amount) {
+        const newLockGas = await signer.estimateGas({ ...tx, ...fp.fees });
+        return { approveGas: 0n, newLockGas, combinedGas: newLockGas };
+      }
+      if (needsReset) {
+        // Simulating approve(amount) before approve(0) reverts on real USDT, so estimate approve(0) and reserve APPROVE_GAS_RESERVE for approve(amount).
+        const resetGas = await signer.estimateGas({ ...resetApproveTx, ...fp.fees });
+        const approveGas = resetGas + APPROVE_GAS_RESERVE;
+        const newLockGas = LOCK_GAS_RESERVE.poseidon_erc20;
+        return { approveGas, newLockGas, combinedGas: approveGas + newLockGas };
+      }
+      // currentAllowance === 0n: estimate approve(amount) and use LOCK_GAS_RESERVE.poseidon_erc20 for newLock (eth_estimateGas on unapproved newLock reverts).
+      const approveGas = await signer.estimateGas({ ...approveTx, ...fp.fees });
+      const newLockGas = LOCK_GAS_RESERVE.poseidon_erc20;
+      return { approveGas, newLockGas, combinedGas: approveGas + newLockGas };
+    };
+    const checkCombinedEth = async (combinedGas) => {
+      const { mainnet, capWei } = mainnetFlags(args);
+      if (mainnet) {
+        const cap = fp.fees.maxFeePerGas === undefined ? capWei : fp.fees.maxFeePerGas;
+        return mainnetCosts(provider, sender, { value: 0n, maxPriorityFeePerGas: fp.fees.maxPriorityFeePerGas }, combinedGas, cap);
+      }
+      const feeCap = await effectiveFeeCap(provider, fp.fees);
+      if (feeCap !== null) {
+        const worstWei = combinedGas * feeCap;
+        if (ethBalance < worstWei) {
+          throw new UserError(
+            `refusing: sender ${sender} holds ${ethers.formatEther(ethBalance)} ETH, which does not cover worst-case combined gas ` +
+              `${combinedGas} x ${ethers.formatUnits(feeCap, "gwei")} gwei = ${ethers.formatEther(worstWei)} ETH ` +
+              `(${needsApprove ? "approve + newLock" : "newLock"}); nothing was sent`
+          );
+        }
+      }
+      return {};
+    };
+    if (args.dryRun) {
+      warnLockRecords();
+      const { approveGas, newLockGas, combinedGas } = await estimateCombinedGas();
+      const costs = await checkCombinedEth(combinedGas);
+      return {
+        dryRun: true,
+        sent: false,
+        chainId: target.chainId.toString(),
+        from: sender,
+        to: contractAddr,
+        valueWei: "0",
+        tokenAmount: amount.toString(),
+        tokenBalance: tokenBalance.toString(),
+        currentAllowance: currentAllowance.toString(),
+        needsApprove,
+        ...(needsReset ? { needsAllowanceReset: true } : {}),
+        approveGasEstimate: approveGas.toString(),
+        newLockGasEstimate: newLockGas.toString(),
+        gasEstimate: combinedGas.toString(),
+        ...(needsApprove
+          ? {
+              gasEstimateNote:
+                `approve estimated by the node; newLock uses LOCK_GAS_RESERVE.poseidon_erc20 (${LOCK_GAS_RESERVE.poseidon_erc20}) ` +
+                "because eth_estimateGas on newLock reverts before approve is mined",
+            }
+          : {}),
+        ...costs,
+        expectedLockId,
+        ...checks,
+        ...fp.report,
+        data: tx.data,
+      };
+    }
+    // ---- Real ERC-20 lock: verify ALL pre-flight guards BEFORE sending approve (no lock records written before approve!)
+    const approvedTerms = sw
+      ? {
+          chainId: target.chainId,
+          contract: contractAddr,
+          lockKind: kind,
+          codeHash: target.codeHash,
+          asset,
+          token: tokenAddr,
+          bobSender: sender,
+          receiver,
+          amountWei: amount,
+          lockWord: hashlock,
+          tReveal,
+        }
+      : null;
+    if (sw !== null) {
+      checkApproval(approvedTerms, sw.intent.decided_at, args);
+      const stuck = findLockSent(sw);
+      if (stuck !== null) throw lockSentRefusal(stuck);
+    }
+    const stuckUser = findUserLockSent(target.chainId, sender, hashlock);
+    if (stuckUser !== null) throw lockSentRefusal(stuckUser);
+    await receiverCodeCheck("before approve");
+    if (sw !== null || isFreshKey) {
+      const [nonceLatest, noncePending] = await Promise.all([
+        provider.getTransactionCount(sender, "latest"),
+        provider.getTransactionCount(sender, "pending"),
+      ]);
+      if (noncePending !== nonceLatest) {
+        throw new UserError(
+          `refusing: the sender ${sender} has a transaction pending on this node (pending nonce ${noncePending}, latest nonce ${nonceLatest}); ` +
+            `an earlier send of this swap's approve or lock may still be mined. Nothing was sent. ` +
+            `Wait until it is mined or dropped, then check the contract and lock record (the section "${CLEARING_NAME}" of scripts/live/README.md)`
+        );
+      }
+      if (isFreshKey) {
+        if (currentAllowance === 0n && nonceLatest !== 0) {
+          throw new UserError(
+            `refusing: this swap's fresh Ethereum key ${sender} already has latest nonce ${nonceLatest} (expected 0 with 0 allowance); ` +
+              "the key has sent a transaction the swap file does not account for, so sending a lock could lock funds twice. Nothing was sent."
+          );
+        }
+        if (currentAllowance === amount && nonceLatest !== 1) {
+          throw new UserError(
+            `refusing: this swap's fresh Ethereum key ${sender} has latest nonce ${nonceLatest} with exact allowance ${amount} (expected nonce 1 right after mined approve); ` +
+              "the key has sent another transaction the swap file does not account for, so sending a lock could lock funds twice. Nothing was sent."
+          );
+        }
+      }
+    }
+    const { combinedGas } = await estimateCombinedGas();
+    await checkCombinedEth(combinedGas);
+    // Phase 1: approve (exact amount; on manual non-fresh key with non-zero mismatch, reset to 0 first for USDT safety).
+    // Deliberately does NOT write FILE.lock-sent or per-user lock record before approve!
+    if (needsReset) {
+      const resetRes = await execute(provider, signer, args, resetApproveTx, {}, { fees: fp.fees });
+      approveResetTxHash = resetRes.receipt.hash;
+      const midAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr);
+      if (midAllowance !== 0n) {
+        throw new UserError(
+          `refusing: after approve(0) reset tx ${approveResetTxHash}, token ${tokenAddr} allowance(${sender}, ${contractAddr}) is ${midAllowance} (expected 0); newLock was NOT sent`
+        );
+      }
+    }
+    if (needsApprove) {
+      const approveRes = await execute(provider, signer, args, approveTx, {}, { fees: fp.fees });
+      approveTxHash = approveRes.receipt.hash;
+      const postAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr);
+      if (postAllowance !== amount) {
+        throw new UserError(
+          `refusing: after approve tx ${approveTxHash}, token ${tokenAddr} allowance(${sender}, ${contractAddr}) is ${postAllowance} (expected ${amount}); newLock was NOT sent`
+        );
+      }
+    }
+    // Phase 2: newLock (value: 0n). Allowance === amount is now confirmed on chain, so estimateGas succeeds.
+    const gasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    let reachedBroadcast = false;
+    const preSend = async (populated) => {
+      if (sw !== null) checkApproval(approvedTerms, sw.intent.decided_at, args);
+      await receiverCodeCheck("just before signing");
+      const rec = await recordOf(populated);
+      if (sw !== null) written = writeLockSent(sw.realFile, rec);
+      writtenUser = writeUserLockSent({
+        ...rec,
+        chainId: target.chainId,
+        contract: contractAddr,
+        lockKind: kind,
+        asset,
+        swapFile: sw !== null ? sw.realFile : null,
+      });
+    };
+    const lastCheck = () => {
+      reachedBroadcast = true;
+    };
+    try {
+      r = await execute(provider, signer, args, tx, {}, {
+        fees: fp.fees,
+        fixedGas: gasLimit,
+        preSend,
+        lastCheck,
+        ...(sw !== null ? { afterSend: () => lockLock.release() } : {}),
+      });
+    } catch (e) {
+      if (written === null && writtenUser === null) throw e;
+      const base = e instanceof UserError ? redact(e.message) : explain(e);
+      if (!reachedBroadcast) {
+        const fates = [];
+        if (written !== null) fates.push(lockSentFate(removeLockSentIfOurs(written.file, written.bytes), written.file));
+        if (writtenUser !== null) fates.push(lockSentFate(removeLockSentIfOurs(writtenUser.file, writtenUser.bytes), writtenUser.file, "per-user lock record"));
+        throw new UserError(`${base}; ${fates.join(" ")}`);
+      }
+      if (written !== null) {
+        throw new UserError(
+          `${base} (the lock record ${written.file} was written before the send and STAYS: the lock may have reached the network, so every later lock for this swap file refuses until you have looked at it; ` +
+            `see the section "${CLEARING_NAME}" of scripts/live/README.md)` +
+            (writtenUser !== null
+              ? ` The per-user lock record ${writtenUser.file} was written too and STAYS: every later lock of this sender under this lock word refuses until you have looked at it, whatever the swap file is called.`
+              : "")
+        );
+      }
+      throw new UserError(
+        `${base} (the per-user lock record ${writtenUser.file} was written before the send and STAYS: the lock may have reached the network, so every later lock of this sender under this lock word refuses until you have looked at it, whatever the swap file is called; ` +
+          `see the section "${CLEARING_NAME}" of scripts/live/README.md)`
+      );
+    }
+  } else if (sw === null) {
     // No swap file: no record beside it, no approval, no lock lock and no pending-nonce check. The per-user record of an earlier real lock refuses (found by chain, sender
     // and lock word), and this lock writes the per-user record itself, by the same rules as one with a swap file: the very last step before the broadcast, so the gas is
     // estimated here and the record is written in the pre-send step.
@@ -3314,7 +3898,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
         if (writtenUser !== null) fates.push(lockSentFate(removeLockSentIfOurs(writtenUser.file, writtenUser.bytes), writtenUser.file, "per-user lock record"));
         throw new UserError(`${base}; ${fates.join(" ")}`);
       }
-      // The records stay whatever happens now (a timeout, an error, a revert): the bytes may have left. This tool never clears them.
+      // The records stay whatever happens now (a timeout, an error, a revert): the bytes may have left. This tool never clears it.
       throw new UserError(
         `${base} (the lock record ${written.file} was written before the send and STAYS: the lock may have reached the network, so every later lock for this swap file refuses until you have looked at it; ` +
           `see the section "${CLEARING_NAME}" of scripts/live/README.md)` +
@@ -3325,6 +3909,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     }
   }
   let eventLockId = null;
+  let eventToken = null;
   for (const log of r.receipt.logs) {
     if (log.address.toLowerCase() !== contractAddr.toLowerCase()) continue;
     let parsed;
@@ -3333,16 +3918,23 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     } catch {
       continue;
     }
-    if (parsed && parsed.name === "Locked") eventLockId = parsed.args.lockId;
+    if (parsed && parsed.name === "Locked") {
+      eventLockId = parsed.args.lockId;
+      if (erc20) eventToken = parsed.args.token;
+    }
   }
   if (!eventLockId) throw new UserError(`no Locked event in receipt of ${r.receipt.hash}`);
   if (eventLockId.toLowerCase() !== expectedLockId.toLowerCase()) {
     throw new UserError(`lockId mismatch: event ${eventLockId} != locally recomputed ${expectedLockId}`);
   }
+  if (erc20 && (!eventToken || !sameAddr(eventToken, tokenAddr))) {
+    throw new UserError(`token mismatch in Locked event: event ${eventToken} != ${tokenAddr}`);
+  }
   const bt = await readBlockTimestamp(provider, r.receipt.blockNumber, { delayMs: args.blockRetryMs });
   return {
     lockId: eventLockId,
     txHash: r.receipt.hash,
+    ...(erc20 ? { approveTxHash, ...(approveResetTxHash !== null ? { approveResetTxHash } : {}) } : {}),
     blockNumber: r.receipt.blockNumber,
     blockTimestamp: bt.timestamp,
     ...(bt.note ? { blockTimestampNote: bt.note } : {}),
@@ -3355,7 +3947,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   };
 }
 
-/** getLock as a plain record; `hashlock` is the lock word of either kind (HTLCPoseidonV2 names the field lockAddr). */
+/** getLock as a plain record; `hashlock` is the lock word of any kind (HTLCPoseidonV2 / HTLCPoseidonERC20 name the field lockAddr). */
 async function fetchLock(provider, contractAddr, lockId, kind = "sha256", blockTag = undefined) {
   const c = new ethers.Contract(contractAddr, htlcInterface(kind), provider);
   try {
@@ -3364,6 +3956,7 @@ async function fetchLock(provider, contractAddr, lockId, kind = "sha256", blockT
     return {
       sender: r.sender,
       receiver: r.receiver,
+      ...(isErc20Kind(kind) ? { token: r.token } : {}),
       amount: r.amount,
       hashlock: lockWordOf(kind, r),
       timelock: r.timelock,
@@ -3475,7 +4068,11 @@ async function claim(provider, signer, args0) {
   const lockId = hex32("--lock-id", need(args, "lockId", "lock-id"));
   const margin = marginOf(args);
   const marginGiven = args.marginS !== undefined;
-  targetFlags(args);
+  const wantTarget = targetFlags(args);
+  if (args.token !== undefined) {
+    if (!isErc20Kind(kindOf(args))) throw new UserError("--token belongs to the poseidon_erc20 lock kind; refusing");
+    assertAllowedErc20Token(wantTarget.chainId, args.token, sw ? sw.asset : null);
+  }
   const secret = await readSecret(args);
   if (secret === null && !args.dryRun) {
     throw new UserError("claim needs the secret: pipe it to --secret-stdin or pass --secret-file PATH (it is never accepted on the command line)");
@@ -3549,6 +4146,8 @@ function assertPoseidonClaimCalldata(iface, data, lockId, secret) {
 
 async function claimChecked(provider, signer, args, { contractAddr, lockId, margin, marginGiven, secret, sw, claimLock = null, boundedSend = false }) {
   const kind = kindOf(args);
+  const poseidon = isPoseidonKind(kind);
+  const erc20 = isErc20Kind(kind);
   // The send budget S (answer window + guard, bounded-send.js): the last moment to START the send is the cutoff minus S, so every cutoff test below is
   // "now + S > cutoff". Only where the claim goes through the bounded sender; the in-process test path has no bound and S = 0 (its tests keep their meaning).
   const sendTime = bsend.sendTiming();
@@ -3558,6 +4157,14 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   const target = await verifyTarget(provider, args, contractAddr);
   const l = await fetchLock(provider, contractAddr, lockId, kind);
   if (!l) throw new UserError(`no such lock ${lockId} at ${contractAddr}`);
+  let lockAsset = null;
+  if (erc20) {
+    const checkedToken = assertAllowedErc20Token(target.chainId, l.token, sw ? sw.asset : null, "lock token");
+    lockAsset = checkedToken.asset;
+    if (args.token !== undefined && !sameAddr(args.token, checkedToken.token)) {
+      throw new UserError(`--token ${args.token} disagrees with the lock's token ${checkedToken.token}; refusing`);
+    }
+  }
   // REVIEW-3 F3: the lock must be the swap file's, and the cutoff the file froze (M_A) can only tighten the flag's.
   let intentCutoff = null;
   let intentLateCutoff = null; // REVIEW-5 R5-1: T_reveal - DE as the intent froze it (swap-cli records it for every reveal_eth intent)
@@ -3582,18 +4189,28 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     }
   }
   if (secret !== null) {
-    // sha256: ethers treats a hex string as the raw bytes. poseidon: Addr(secret) computed LOCALLY (nothing is sent anywhere).
+    // sha256: ethers treats a hex string as the raw bytes. poseidon / poseidon_erc20: Addr(secret) computed LOCALLY (nothing is sent anywhere).
     const word = localLockWord(kind, secret);
     if (word.toLowerCase() !== l.hashlock.toLowerCase()) {
       throw new UserError(
-        kind === "poseidon"
+        poseidon
           ? `refusing: Addr(secret) = ${word} but the lock's lockAddr is ${l.hashlock}`
           : `refusing: sha256(secret) = ${word} but the lock's hashlock is ${l.hashlock}`
       );
     }
   }
   let claimGas = null;
-  if (kind === "poseidon") {
+  if (kind === "poseidon_erc20") {
+    // HTLCPoseidonERC20 states its own floor (650k) and recommendation (800k) as secret-free views. Fixed limit is 1,200,000.
+    const c = new ethers.Contract(contractAddr, htlcInterface(kind), provider);
+    const [minGas, recGas] = await Promise.all([c.MIN_CLAIM_GAS(), c.RECOMMENDED_CLAIM_GAS_LIMIT()]);
+    if (minGas > 650_000n || recGas < 800_000n || recGas > POSEIDON_ERC20_CLAIM_GAS_LIMIT) {
+      throw new UserError(
+        `refusing: the contract states MIN_CLAIM_GAS ${minGas} and RECOMMENDED_CLAIM_GAS_LIMIT ${recGas}; this tool expects a floor of at most 650000 and a recommendation between 800000 and ${POSEIDON_ERC20_CLAIM_GAS_LIMIT} (its fixed gas limit)`
+      );
+    }
+    claimGas = POSEIDON_ERC20_CLAIM_GAS_LIMIT;
+  } else if (kind === "poseidon") {
     // The contract states its own floor and recommendation (views without the secret). The fixed limit must clear both.
     const c = new ethers.Contract(contractAddr, htlcInterface(kind), provider);
     const [minGas, recGas] = await Promise.all([c.MIN_CLAIM_GAS(), c.RECOMMENDED_CLAIM_GAS_LIMIT()]);
@@ -3705,6 +4322,14 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   // The replace rule of the receiver-code check (a warning, not a refusal) rests on the secret being public in the pending claim: see carriesSecret above.
   const earlyReceiverWarning = receiverCodeVerdict(await readReceiverCode(provider, l.receiver), { receiver: l.receiver, replaced: replacedForCode, replaceJudgedFirst, mayBePublic, when: "before the long checks" });
   if (earlyReceiverWarning !== null && args.dryRun) process.stderr.write(`WARNING: ${earlyReceiverWarning}\n`);
+  // Secret-free pre-reveal ERC-20 safety pre-flight (never sends the preimage): verify contract token balance >= lock amount,
+  // and check paused(), USDC isBlacklisted(receiver|contract), and USDT isBlackListed(receiver|contract).
+  let earlyTokenPreflightWarning = null;
+  if (erc20) {
+    const pf = await readErc20ClaimPreflight(provider, l.token, contractAddr, l.receiver, l.amount);
+    earlyTokenPreflightWarning = erc20ClaimPreflightVerdict(pf, { replaced: replacedForCode, when: "before the long checks" });
+    if (earlyTokenPreflightWarning !== null && args.dryRun) process.stderr.write(`WARNING: ${earlyTokenPreflightWarning}\n`);
+  }
   // F3: the lock must be final. Find its Locked event and compare its block with the `finalized` block.
   const fromBlock = await resolveFromBlock(provider, contractAddr, args, blk.number);
   const events = await lockedEvents(provider, contractAddr, lockId, fromBlock, blk.number, kind);
@@ -3718,10 +4343,11 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   const ev = events[0];
   if (
     String(ev.word).toLowerCase() !== l.hashlock.toLowerCase() ||
-    ev.args.receiver !== l.receiver ||
-    ev.args.sender !== l.sender ||
+    !sameAddr(ev.args.receiver, l.receiver) ||
+    !sameAddr(ev.args.sender, l.sender) ||
     ev.args.amount !== l.amount ||
-    ev.args.timelock !== l.timelock
+    ev.args.timelock !== l.timelock ||
+    (erc20 && !sameAddr(ev.args.token, l.token))
   ) {
     throw new UserError(`refusing: the Locked event for ${lockId} disagrees with getLock(); do not trust this node`);
   }
@@ -3742,6 +4368,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     lockKind: kind,
     ...(claimGas !== null ? { gasLimit: claimGas.toString() } : {}),
     lockId,
+    ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
     receiver: l.receiver,
     amountWei: l.amount.toString(),
     hashlock: l.hashlock,
@@ -3774,6 +4401,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
         }
       : {}),
     ...(earlyReceiverWarning !== null ? { receiverCodeWarning: earlyReceiverWarning } : {}),
+    ...(earlyTokenPreflightWarning !== null ? { tokenPreflightWarning: earlyTokenPreflightWarning } : {}),
     ...(otherPreimageNote !== null ? { replacePreimageNote: otherPreimageNote } : {}),
     ...(replaceSidecarNote(sw, replaced, null, sidecar) !== null ? { replaceSidecarNote: replaceSidecarNote(sw, replaced, null, sidecar) } : {}),
   };
@@ -3797,10 +4425,11 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   }
   const iface = htlcInterface(kind);
   const tx = { to: contractAddr, data: iface.encodeFunctionData("claim", [lockId, secret]) };
-  if (kind === "poseidon") assertPoseidonClaimCalldata(iface, tx.data, lockId, secret);
+  if (poseidon) assertPoseidonClaimCalldata(iface, tx.data, lockId, secret);
   let r;
   let sidecarWritten = null;
   let lastReceiverWarning = null; // replace mode only: what the read of the receiver's code just before signing found
+  let lastTokenPreflightWarning = null; // replace mode only: what the ERC-20 pre-reveal safety check just before signing found
   let lockLeft = false; // the claim lock was left on disk because the sender's socket could not be confirmed closed
   let lastBlockRead = null; // { ts, mono }: the latest block's time and the monotonic clock when it was read (preSend), for the synchronous check
   try {
@@ -3808,13 +4437,20 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     // (wall clock and latest block, the later one) immediately before the claim is signed, against the same cutoff the early check ended with.
     const preSend = async (populated) => {
       // R7-7: the claim is never estimated, so a receiver that has gained code since the early checks (a contract, or an EIP-7702 delegation, which
-      // shows as code starting 0xef0100) would make the claim revert with the secret already public. The receiver's code (at "latest" and "pending") and
-      // the latest block are read in ONE round, so the window between the code read and the broadcast is one round trip shorter; the code is judged first
-      // (a first claim to a receiver with code, or whose code cannot be read, is refused; in replace mode the finding is only a warning), then the cutoff
-      // is evaluated from the block just read, and the sidecar is written last. Applies with and without --swap and to a --replace re-send alike.
-      const [receiverRead, lateRead] = await Promise.all([readReceiverCode(provider, l.receiver), latestBlock(provider).then((b) => ({ b }), (e) => ({ e }))]);
+      // shows as code starting 0xef0100) would make the claim revert with the secret already public. The receiver's code (at "latest" and "pending"),
+      // the latest block, and (for ERC-20) the secret-free token safety preflight are read in ONE round, so the window between the reads and the broadcast
+      // is one round trip shorter; the verdicts run first, then the cutoff is evaluated from the block just read, and the sidecar is written last.
+      const [receiverRead, lateRead, pfRead] = await Promise.all([
+        readReceiverCode(provider, l.receiver),
+        latestBlock(provider).then((b) => ({ b }), (e) => ({ e })),
+        erc20 ? readErc20ClaimPreflight(provider, l.token, contractAddr, l.receiver, l.amount) : Promise.resolve(null),
+      ]);
       lastReceiverWarning = receiverCodeVerdict(receiverRead, { receiver: l.receiver, replaced: replacedForCode, replaceJudgedFirst, mayBePublic, when: "just before signing" });
       if (lastReceiverWarning !== null) process.stderr.write(`WARNING: ${lastReceiverWarning}\n`);
+      if (erc20 && pfRead !== null) {
+        lastTokenPreflightWarning = erc20ClaimPreflightVerdict(pfRead, { replaced: replacedForCode, when: "just before signing" });
+        if (lastTokenPreflightWarning !== null) process.stderr.write(`WARNING: ${lastTokenPreflightWarning}\n`);
+      }
       if (lateRead.e !== undefined) {
         const e = lateRead.e;
         throw new UserError(
@@ -3922,12 +4558,14 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
         blockNumber: e.blockNumber,
         lockId,
         lockKind: kind,
+        ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
         note:
           "the claim was mined and REVERTED: it paid nothing, but its calldata is now on chain and the SECRET IS PUBLIC (the counterparty can take the NOID from it). " +
           `Tell swap-cli: tick FILE ... --reveal-tx ${e.hash} --apply (it checks the transaction on the node, then judges a re-send by the late cutoff T_reveal - DE). ` +
           "Do not assume the swap is safe; if the lock is still open and the late cutoff has not passed, the claim can be re-sent (live.js claim --swap FILE after that tick)",
         swapCliFlag: `--reveal-tx ${e.hash}`,
         ...(lastReceiverWarning !== null ? { receiverCodeWarning: lastReceiverWarning } : {}),
+        ...(lastTokenPreflightWarning !== null ? { tokenPreflightWarning: lastTokenPreflightWarning } : {}),
         ...(otherPreimageNote !== null ? { replacePreimageNote: otherPreimageNote } : {}),
         ...(sidecarWritten ? { revealSidecar: sidecarWritten.state, revealSidecarFile: sidecarWritten.file } : {}),
         ...(replaceSidecarNote(sw, replaced, sidecarWritten, sidecar) !== null ? { replaceSidecarNote: replaceSidecarNote(sw, replaced, sidecarWritten, sidecar) } : {}),
@@ -3975,9 +4613,11 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   return {
     txHash: r.receipt.hash,
     blockNumber: r.receipt.blockNumber,
+    ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
     ...(sidecarWritten ? { revealSidecar: sidecarWritten.state, revealSidecarFile: sidecarWritten.file } : {}),
     ...(plan.revealSidecarTmpFiles ? { revealSidecarTmpFiles: plan.revealSidecarTmpFiles, revealSidecarTmpNote: plan.revealSidecarTmpNote } : {}),
     ...(lastReceiverWarning !== null ? { receiverCodeWarning: lastReceiverWarning } : {}),
+    ...(lastTokenPreflightWarning !== null ? { tokenPreflightWarning: lastTokenPreflightWarning } : {}),
     ...(otherPreimageNote !== null ? { replacePreimageNote: otherPreimageNote } : {}),
     ...(replaceSidecarNote(sw, replaced, sidecarWritten, sidecar) !== null ? { replaceSidecarNote: replaceSidecarNote(sw, replaced, sidecarWritten, sidecar) } : {}),
     ...fp.report,
@@ -3990,6 +4630,7 @@ async function refund(provider, signer, args0) {
   requireSwapOnMainnet(args0);
   const { args, sw } = bindSwap(args0, "refund_eth");
   const kind = kindOf(args);
+  const erc20 = isErc20Kind(kind);
   // REVIEW-4 R4-5: the refund is Bob's; the key must be the swap file's bob_sender (checked before the network is touched).
   if (sw) {
     const me = await signer.getAddress();
@@ -3997,11 +4638,23 @@ async function refund(provider, signer, args0) {
   }
   const contractAddr = address("--contract", need(args, "contract"));
   const lockId = hex32("--lock-id", need(args, "lockId", "lock-id"));
-  targetFlags(args);
+  const wantTarget = targetFlags(args);
+  if (args.token !== undefined) {
+    if (!erc20) throw new UserError("--token belongs to the poseidon_erc20 lock kind; refusing");
+    assertAllowedErc20Token(wantTarget.chainId, args.token, sw ? sw.asset : null);
+  }
   const target = await verifyTarget(provider, args, contractAddr);
   const l = await fetchLock(provider, contractAddr, lockId, kind);
   if (!l) throw new UserError(`no such lock ${lockId} at ${contractAddr}`);
   if (sw) checkLockAgainstSwap(l, sw);
+  let lockAsset = null;
+  if (erc20) {
+    const checked = assertAllowedErc20Token(target.chainId, l.token, sw ? sw.asset : null, "lock token");
+    lockAsset = checked.asset;
+    if (args.token !== undefined && !sameAddr(args.token, checked.token)) {
+      throw new UserError(`--token ${args.token} disagrees with the lock's token ${checked.token}; refusing`);
+    }
+  }
   const me = await signer.getAddress();
   if (me.toLowerCase() !== l.sender.toLowerCase()) throw new UserError(`only the lock's sender ${l.sender} can refund (this key is ${me})`);
   if (l.claimed) throw new UserError("lock is already claimed; nothing to refund");
@@ -4015,9 +4668,21 @@ async function refund(provider, signer, args0) {
   }
   const tx = { to: contractAddr, data: htlcInterface(kind).encodeFunctionData("refund", [lockId]) };
   const fp = await feePlan(provider, signer, args, { name: "refund", contractAddr, lockId });
-  const r = await execute(provider, signer, args, tx, { lockId, amountWei: l.amount.toString(), codeHash: target.codeHash, ...fp.report }, { fees: fp.fees });
+  const extra = {
+    lockId,
+    amountWei: l.amount.toString(),
+    codeHash: target.codeHash,
+    ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
+    ...fp.report,
+  };
+  const r = await execute(provider, signer, args, tx, extra, { fees: fp.fees });
   if (r.dry) return r.out;
-  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, ...fp.report };
+  return {
+    txHash: r.receipt.hash,
+    blockNumber: r.receipt.blockNumber,
+    ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
+    ...fp.report,
+  };
 }
 
 async function send(provider, signer, args) {
@@ -4096,10 +4761,37 @@ async function reserve(provider, signer, args) {
   }
   const chainId = await requireSwapChain(provider, args, sw);
   const ceiling = await feeCeiling(provider, args);
-  const claimGas = kind === "poseidon" ? POSEIDON_CLAIM_GAS_LIMIT : SHA256_CLAIM_GAS_LIMIT;
-  const parts = role === "alice" ? { claimGasLimit: claimGas } : { lockGasCeiling: LOCK_GAS_RESERVE[kind], refundGasCeiling: REFUND_GAS_RESERVE[kind] };
-  const gas = role === "alice" ? claimGas : LOCK_GAS_RESERVE[kind] + REFUND_GAS_RESERVE[kind];
-  const amountWei = role === "bob" ? sw.amountWei : 0n;
+  const erc20 = isErc20Kind(kind);
+  let parts;
+  let gas;
+  let amountWei;
+  if (erc20) {
+    // For ERC-20 swaps, claim() delivers tokens rather than ETH, so both parties reserve gas for ERC-20 sweep + ETH sweep.
+    // amountWei is 0 for both Alice and Bob (Bob's principal is checked in ERC-20 base units below).
+    if (role === "alice") {
+      parts = {
+        claimGasLimit: POSEIDON_ERC20_CLAIM_GAS_LIMIT,
+        erc20SweepGasCeiling: ERC20_SWEEP_GAS_CAP,
+        ethSweepGasReserve: ETH_SWEEP_GAS_RESERVE,
+      };
+      gas = POSEIDON_ERC20_CLAIM_GAS_LIMIT + ERC20_SWEEP_GAS_CAP + ETH_SWEEP_GAS_RESERVE;
+    } else {
+      parts = {
+        approveGasCeiling: APPROVE_GAS_RESERVE,
+        lockGasCeiling: LOCK_GAS_RESERVE[kind],
+        refundGasCeiling: REFUND_GAS_RESERVE[kind],
+        erc20SweepGasCeiling: ERC20_SWEEP_GAS_CAP,
+        ethSweepGasReserve: ETH_SWEEP_GAS_RESERVE,
+      };
+      gas = APPROVE_GAS_RESERVE + LOCK_GAS_RESERVE[kind] + REFUND_GAS_RESERVE[kind] + ERC20_SWEEP_GAS_CAP + ETH_SWEEP_GAS_RESERVE;
+    }
+    amountWei = 0n;
+  } else {
+    const claimGas = kind === "poseidon" ? POSEIDON_CLAIM_GAS_LIMIT : SHA256_CLAIM_GAS_LIMIT;
+    parts = role === "alice" ? { claimGasLimit: claimGas } : { lockGasCeiling: LOCK_GAS_RESERVE[kind], refundGasCeiling: REFUND_GAS_RESERVE[kind] };
+    gas = role === "alice" ? claimGas : LOCK_GAS_RESERVE[kind] + REFUND_GAS_RESERVE[kind];
+    amountWei = role === "bob" ? sw.amountWei : 0n;
+  }
   // The floor applies to the node's suggestion only; reserve = the larger of gas x ceiling x 1.25 and gas x floor.
   const floorApplies = ceiling.source === "the node's fee suggestion";
   const floorWei = floorApplies ? gas * RESERVE_FLOOR_WEI : 0n;
@@ -4107,7 +4799,28 @@ async function reserve(provider, signer, args) {
   const reserveWei = marginWei > floorWei ? marginWei : floorWei;
   const requiredWei = amountWei + reserveWei;
   const balanceWei = await provider.getBalance(key);
-  const covered = balanceWei >= requiredWei;
+  const ethCovered = balanceWei >= requiredWei;
+  let tokenFields = {};
+  let covered = ethCovered;
+  if (erc20) {
+    tokenFields = { token: sw.token, asset: sw.asset, ethCovered };
+    if (role === "bob") {
+      const tokenCode = await provider.getCode(sw.token);
+      if (tokenCode === "0x") throw new UserError(`no contract code at token ${sw.token} on chain ${chainId}; refusing`);
+      const tokenRequired = sw.amountUnits;
+      const tokenBalance = await erc20BalanceOf(provider, sw.token, key);
+      const tokenShortfall = tokenBalance >= tokenRequired ? 0n : tokenRequired - tokenBalance;
+      const tokenCovered = tokenBalance >= tokenRequired;
+      covered = ethCovered && tokenCovered;
+      tokenFields = {
+        ...tokenFields,
+        tokenRequired: tokenRequired.toString(),
+        tokenBalance: tokenBalance.toString(),
+        tokenShortfall: tokenShortfall.toString(),
+        tokenCovered,
+      };
+    }
+  }
   const str = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v.toString()]));
   return {
     role,
@@ -4127,6 +4840,7 @@ async function reserve(provider, signer, args) {
     requiredWei: requiredWei.toString(),
     balanceWei: balanceWei.toString(),
     shortfallWei: (balanceWei >= requiredWei ? 0n : requiredWei - balanceWei).toString(),
+    ...tokenFields,
     covered,
     keyChecked: true,
   };
@@ -4172,6 +4886,9 @@ const SWEEP_BLOCKING_ACTIONS = new Set(["lock_eth", "refund_eth", "reveal_eth"])
 async function sweep(provider, signer, args0) {
   requireSigner(signer);
   mainnetFlags(args0);
+  if (args0.tokenOnly !== undefined && args0.tokenOnly !== true && args0.tokenOnly !== false) {
+    throw new UserError("--token-only is a flag without a value");
+  }
   if (args0.swap === undefined || args0.swap === null || args0.swap === "") {
     throw new UserError("sweep needs --swap FILE (the payout address, the role and the intents are read from it); refusing");
   }
@@ -4198,6 +4915,12 @@ async function sweep(provider, signer, args0) {
   // ---- the file's terms against the node (chain, contract, code)
   const kind = sw.lockKind;
   if (!LOCK_KINDS.includes(kind)) throw new UserError(`--swap ${sw.file}: unknown lock_kind "${kind}"; refusing`);
+  const erc20 = isErc20Kind(kind);
+  const tokenOnly = args0.tokenOnly === true;
+  if (tokenOnly && !erc20) throw new UserError("--token-only is only valid for poseidon_erc20 swaps; refusing");
+  if (erc20 && sameAddr(to, sw.token)) {
+    throw new UserError(`--to ${to} is the ERC-20 token contract address itself (${sw.token}): sweeping tokens into the token contract would burn them; refusing`);
+  }
   const merged = { ...args0, lockKind: kind };
   if (args0.mainnet === true) {
     if (sw.chainId !== 1n) throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not 1; refusing`);
@@ -4210,6 +4933,10 @@ async function sweep(provider, signer, args0) {
   if ((args0.fromBlock === undefined || args0.fromBlock === null || args0.fromBlock === "") && sw.ethFromBlock !== null) merged.fromBlock = sw.ethFromBlock.toString();
   const contractAddr = sw.contract;
   const target = await verifyTarget(provider, merged, contractAddr);
+  if (erc20) {
+    const tokenCode = await provider.getCode(sw.token);
+    if (tokenCode === "0x") throw new UserError(`no contract code at token ${sw.token} on chain ${target.chainId}; refusing`);
+  }
   // ---- the payout has no code (amendment M): a contract, or an EIP-7702 delegation, may refuse or redirect a plain transfer
   // read at "latest" (it must be readable) and at "pending" (when the node answers it): code at either tag refuses, and so does a "latest" answer that cannot be read;
   // a "pending" answer that fails or is not hex is ignored and the "latest" answer decides (readReceiverCode)
@@ -4236,7 +4963,11 @@ async function sweep(provider, signer, args0) {
     if (state === "open") {
       throw new UserError(
         `refusing: lock ${e.args.lockId} of this swap is still open on chain (not claimed, not refunded; timelock ${l.timelock}): ` +
-          (sw.role === "bob" ? "it is Bob's ETH until it is claimed or refunded" : "Alice's reveal still needs this key's gas") +
+          (sw.role === "bob"
+            ? erc20
+              ? `it is Bob's ${(sw.asset || "ERC20").toUpperCase()} until it is claimed or refunded`
+              : "it is Bob's ETH until it is claimed or refunded"
+            : "Alice's reveal still needs this key's gas") +
           "; sweep when it is claimed or refunded"
       );
     }
@@ -4261,6 +4992,325 @@ async function sweep(provider, signer, args0) {
   }
   const { mainnet, tipWei } = mainnetFlags(args0);
   const feeCheck = await checkFeeCap(provider, fees, 1n, mainnet, FEE_WHY.other, tipWei);
+  if (erc20) {
+    // ---- strict ERC-20-first sweep: Phase 1 ERC-20 transfer -> confirm balanceOf == 0 -> Phase 2 native ETH sweep (unless --token-only)
+    const [tokenBalance, balanceWei] = await Promise.all([erc20BalanceOf(provider, sw.token, me), provider.getBalance(me)]);
+    const sym = (sw.asset || "ERC20").toUpperCase();
+    if (tokenOnly) {
+      if (tokenBalance === 0n) {
+        throw new UserError(`refusing: the key ${me} holds 0 ${sym} of token ${sw.token}: nothing to sweep`);
+      }
+      const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance);
+      const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate);
+      const tokenFeeWei = tokenGasLimit * fees.maxFeePerGas;
+      if (balanceWei < tokenFeeWei) {
+        throw new UserError(
+          `refusing: the key ${me} holds ${ethers.formatEther(balanceWei)} ETH, which does not cover the ERC-20 sweep fee at the cap ` +
+            `(${tokenGasLimit} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(tokenFeeWei)} ETH); nothing was sent`
+        );
+      }
+      const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
+      const extra = {
+        gasEstimate: tokenGasEstimate.toString(),
+        gasEstimateNote: `estimated by the node for this ERC-20 transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${ERC20_SWEEP_GAS_CAP}`,
+        lockKind: kind,
+        tokenOnly: true,
+        token: sw.token,
+        asset: sw.asset,
+        tokenAmount: tokenBalance.toString(),
+        tokenSweep: {
+          skipped: false,
+          token: sw.token,
+          asset: sw.asset,
+          amount: tokenBalance.toString(),
+          gasEstimate: tokenGasEstimate.toString(),
+          gasLimit: tokenGasLimit.toString(),
+          feeWei: tokenFeeWei.toString(),
+        },
+        ethSweep: { skipped: true, reason: "--token-only" },
+        sweep: {
+          role: sw.role,
+          key: me,
+          payout: to,
+          token: sw.token,
+          asset: sw.asset,
+          tokenBalance: tokenBalance.toString(),
+          balanceWei: balanceWei.toString(),
+          locksSeen: seen,
+          recordsResolved: records.length,
+          phase: sw.phaseName,
+        },
+        ...(feeCheck ? { feeCheck } : {}),
+      };
+      const tr = await execute(provider, signer, args0, tokenTx, extra, { fees, fixedGas: tokenGasLimit });
+      if (tr.dry) return tr.out;
+      const postTokenBal = await erc20BalanceOf(provider, sw.token, me);
+      if (postTokenBal !== 0n) {
+        throw new UserError(
+          `refusing: after ERC-20 sweep tx ${tr.receipt.hash}, key ${me} still holds ${postTokenBal} units of token ${sw.token} (expected 0)`
+        );
+      }
+      return {
+        txHash: tr.receipt.hash,
+        blockNumber: tr.receipt.blockNumber,
+        from: tr.from,
+        to,
+        role: sw.role,
+        lockKind: kind,
+        tokenOnly: true,
+        token: sw.token,
+        asset: sw.asset,
+        tokenAmount: tokenBalance.toString(),
+        tokenSweep: {
+          skipped: false,
+          txHash: tr.receipt.hash,
+          blockNumber: tr.receipt.blockNumber,
+          token: sw.token,
+          asset: sw.asset,
+          amount: tokenBalance.toString(),
+          gasLimit: tokenGasLimit.toString(),
+          feeCapWei: fees.maxFeePerGas.toString(),
+          remainingTokenBalance: "0",
+        },
+        ethSweep: { skipped: true, reason: "--token-only" },
+        ...(feeCheck ? { feeCheck } : {}),
+      };
+    }
+
+    // Default ERC-20-first sweep: Phase 1 (if tokenBalance > 0) -> confirm balanceOf == 0 -> Phase 2 (native ETH)
+    let tokenSweepResult = null;
+    if (tokenBalance > 0n) {
+      const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance);
+      const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate);
+      const tokenFeeWei = tokenGasLimit * fees.maxFeePerGas;
+      if (balanceWei < tokenFeeWei) {
+        throw new UserError(
+          `refusing: the key ${me} holds ${ethers.formatEther(balanceWei)} ETH, which does not cover the ERC-20 sweep fee at the cap ` +
+            `(${tokenGasLimit} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(tokenFeeWei)} ETH); nothing was sent`
+        );
+      }
+      const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
+      if (args0.dryRun) {
+        const projectedRemainingWei = balanceWei - tokenFeeWei;
+        const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
+        let ethSweepPlan;
+        if (projectedRemainingWei <= leastFeeWei) {
+          ethSweepPlan = {
+            skipped: true,
+            reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
+            remainingBalanceWei: projectedRemainingWei.toString(),
+            requiredFeeWei: leastFeeWei.toString(),
+          };
+        } else {
+          let ethGasEstimate = null;
+          try {
+            ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
+          } catch (e) {
+            if (e instanceof UserError && /insufficient funds/i.test(e.message)) {
+              ethSweepPlan = {
+                skipped: true,
+                reason: "remaining ETH after ERC-20 sweep cannot cover native ETH sweep gas (dust)",
+                remainingBalanceWei: projectedRemainingWei.toString(),
+              };
+            } else {
+              throw e;
+            }
+          }
+          if (ethGasEstimate !== null) {
+            const ethGasLimit = sweepGasLimit(ethGasEstimate);
+            const ethFeeWei = ethGasLimit * fees.maxFeePerGas;
+            if (projectedRemainingWei <= ethFeeWei) {
+              ethSweepPlan = {
+                skipped: true,
+                reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
+                remainingBalanceWei: projectedRemainingWei.toString(),
+                requiredFeeWei: ethFeeWei.toString(),
+                gasEstimate: ethGasEstimate.toString(),
+                gasLimit: ethGasLimit.toString(),
+              };
+            } else {
+              ethSweepPlan = {
+                skipped: false,
+                valueWei: (projectedRemainingWei - ethFeeWei).toString(),
+                feeWei: ethFeeWei.toString(),
+                gasEstimate: ethGasEstimate.toString(),
+                gasLimit: ethGasLimit.toString(),
+              };
+            }
+          }
+        }
+        const extra = {
+          gasEstimate: tokenGasEstimate.toString(),
+          gasEstimateNote: `estimated by the node for Phase 1 ERC-20 transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${ERC20_SWEEP_GAS_CAP}`,
+          lockKind: kind,
+          token: sw.token,
+          asset: sw.asset,
+          tokenAmount: tokenBalance.toString(),
+          tokenSweep: {
+            skipped: false,
+            token: sw.token,
+            asset: sw.asset,
+            amount: tokenBalance.toString(),
+            gasEstimate: tokenGasEstimate.toString(),
+            gasLimit: tokenGasLimit.toString(),
+            feeWei: tokenFeeWei.toString(),
+          },
+          ethSweep: ethSweepPlan,
+          sweep: {
+            role: sw.role,
+            key: me,
+            payout: to,
+            token: sw.token,
+            asset: sw.asset,
+            tokenBalance: tokenBalance.toString(),
+            balanceWei: balanceWei.toString(),
+            locksSeen: seen,
+            recordsResolved: records.length,
+            phase: sw.phaseName,
+          },
+          ...(feeCheck ? { feeCheck } : {}),
+        };
+        return (await execute(provider, signer, args0, tokenTx, extra, { fees, fixedGas: tokenGasLimit })).out;
+      }
+      // Phase 1 real send: ERC-20 transfer first, then confirm post-balance == 0 before touching ETH!
+      const tr = await execute(provider, signer, args0, tokenTx, {}, { fees, fixedGas: tokenGasLimit });
+      const postTokenBal = await erc20BalanceOf(provider, sw.token, me);
+      if (postTokenBal !== 0n) {
+        throw new UserError(
+          `refusing Phase 2 native ETH sweep: after ERC-20 sweep tx ${tr.receipt.hash}, key ${me} still holds ${postTokenBal} units of token ${sw.token} (expected 0); native ETH was left untouched so tokens are not stranded`
+        );
+      }
+      tokenSweepResult = {
+        skipped: false,
+        txHash: tr.receipt.hash,
+        blockNumber: tr.receipt.blockNumber,
+        token: sw.token,
+        asset: sw.asset,
+        amount: tokenBalance.toString(),
+        gasLimit: tokenGasLimit.toString(),
+        feeCapWei: fees.maxFeePerGas.toString(),
+        remainingTokenBalance: "0",
+      };
+    }
+
+    // Phase 2: native ETH sweep (ERC-20 balance is guaranteed 0 here).
+    const ethBalanceNow = tokenSweepResult !== null ? await provider.getBalance(me) : balanceWei;
+    const nothingToSweepEth = (gas, feeWei) =>
+      new UserError(
+        `refusing: the key holds ${ethers.formatEther(ethBalanceNow)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`
+      );
+    const dustSuccess = (ethSweep) => ({
+      txHash: tokenSweepResult.txHash,
+      blockNumber: tokenSweepResult.blockNumber,
+      from: me,
+      to,
+      valueWei: "0",
+      role: sw.role,
+      lockKind: kind,
+      token: sw.token,
+      asset: sw.asset,
+      tokenAmount: tokenSweepResult.amount,
+      tokenSweep: tokenSweepResult,
+      ethSweep,
+      ...(feeCheck ? { feeCheck } : {}),
+    });
+    const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
+    if (ethBalanceNow <= leastFeeWei) {
+      if (tokenSweepResult !== null) {
+        return dustSuccess({
+          skipped: true,
+          reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
+          remainingBalanceWei: ethBalanceNow.toString(),
+          requiredFeeWei: leastFeeWei.toString(),
+        });
+      }
+      throw nothingToSweepEth(TRANSFER_GAS, leastFeeWei);
+    }
+    let ethGasEstimate;
+    try {
+      ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
+    } catch (e) {
+      if (tokenSweepResult !== null && e instanceof UserError && /insufficient funds/i.test(e.message)) {
+        return dustSuccess({
+          skipped: true,
+          reason: "remaining ETH after ERC-20 sweep cannot cover native ETH sweep gas (dust)",
+          remainingBalanceWei: ethBalanceNow.toString(),
+        });
+      }
+      throw e;
+    }
+    const ethGasLimit = sweepGasLimit(ethGasEstimate);
+    const ethFeeWei = ethGasLimit * fees.maxFeePerGas;
+    if (ethBalanceNow <= ethFeeWei) {
+      if (tokenSweepResult !== null) {
+        return dustSuccess({
+          skipped: true,
+          reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
+          remainingBalanceWei: ethBalanceNow.toString(),
+          requiredFeeWei: ethFeeWei.toString(),
+          gasEstimate: ethGasEstimate.toString(),
+          gasLimit: ethGasLimit.toString(),
+        });
+      }
+      throw nothingToSweepEth(ethGasLimit, ethFeeWei);
+    }
+    const valueWei = ethBalanceNow - ethFeeWei;
+    const ethExtra = {
+      gasEstimate: ethGasEstimate.toString(),
+      gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${SWEEP_GAS_CAP}`,
+      lockKind: kind,
+      token: sw.token,
+      asset: sw.asset,
+      tokenAmount: "0",
+      tokenSweep: { skipped: true, reason: "zero token balance" },
+      sweep: {
+        role: sw.role,
+        key: me,
+        payout: to,
+        token: sw.token,
+        asset: sw.asset,
+        tokenBalance: "0",
+        balanceWei: ethBalanceNow.toString(),
+        feeWei: ethFeeWei.toString(),
+        valueWei: valueWei.toString(),
+        gasEstimate: ethGasEstimate.toString(),
+        gasLimit: ethGasLimit.toString(),
+        locksSeen: seen,
+        recordsResolved: records.length,
+        phase: sw.phaseName,
+      },
+      ...(feeCheck ? { feeCheck } : {}),
+    };
+    const er = await execute(provider, signer, args0, { to, value: valueWei }, ethExtra, { fees, fixedGas: ethGasLimit });
+    if (er.dry) return er.out;
+    const ethSweepResult = {
+      skipped: false,
+      txHash: er.receipt.hash,
+      blockNumber: er.receipt.blockNumber,
+      valueWei: valueWei.toString(),
+      feeCapWei: fees.maxFeePerGas.toString(),
+      gasLimit: ethGasLimit.toString(),
+      balanceBeforeWei: ethBalanceNow.toString(),
+    };
+    return {
+      txHash: er.receipt.hash,
+      blockNumber: er.receipt.blockNumber,
+      from: er.from,
+      to,
+      valueWei: valueWei.toString(),
+      feeCapWei: fees.maxFeePerGas.toString(),
+      gasLimit: ethGasLimit.toString(),
+      balanceBeforeWei: ethBalanceNow.toString(),
+      role: sw.role,
+      lockKind: kind,
+      token: sw.token,
+      asset: sw.asset,
+      tokenAmount: tokenSweepResult ? tokenSweepResult.amount : "0",
+      tokenSweep: tokenSweepResult || { skipped: true, reason: "zero token balance" },
+      ethSweep: ethSweepResult,
+      ...(feeCheck ? { feeCheck } : {}),
+    };
+  }
   const balanceWei = await provider.getBalance(me);
   const nothingToSweep = (gas, feeWei) =>
     new UserError(`refusing: the key holds ${ethers.formatEther(balanceWei)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`);
@@ -4284,6 +5334,37 @@ async function sweep(provider, signer, args0) {
   const r = await execute(provider, signer, args0, { to, value: valueWei }, extra, { fees, fixedGas: gasLimit });
   if (r.dry) return r.out;
   return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, from: r.from, to, valueWei: valueWei.toString(), feeCapWei: fees.maxFeePerGas.toString(), gasLimit: gasLimit.toString(), balanceBeforeWei: balanceWei.toString(), role: sw.role, ...(feeCheck ? { feeCheck } : {}) };
+}
+
+/** Gas estimate for an ERC-20 `transfer(to, amount)` sweep, capped at `ERC20_SWEEP_GAS_CAP` (200,000). */
+async function estimateErc20SweepGas(provider, tokenAddr, from, to, amount) {
+  const data = ERC20_IFACE.encodeFunctionData("transfer", [to, amount]);
+  let raw;
+  try {
+    raw = await provider.send("eth_estimateGas", [{ from, to: tokenAddr, data }, "latest"]);
+  } catch (e) {
+    const inner = (e && e.error) || (e && e.info && e.info.error) || null;
+    const text = inner && typeof inner.message === "string" && inner.message !== "" ? inner.message : (e && (e.shortMessage || e.message)) || String(e);
+    throw new UserError(`refusing: the node could not estimate the gas of the ERC-20 sweep transfer (${plainNodeText(String(text).split("\n")[0]).slice(0, 300)}); nothing was sent. Try again, or use another node`);
+  }
+  let gas;
+  try {
+    if (typeof raw !== "string" || !/^0x[0-9a-fA-F]+$/.test(raw)) throw new Error("not a quantity");
+    gas = BigInt(raw);
+  } catch {
+    throw new UserError("refusing: the node's answer to the gas estimate of the ERC-20 sweep transfer is not a number; nothing was sent");
+  }
+  if (gas < TRANSFER_GAS) throw new UserError(`refusing: the node estimates ${gas} gas for the ERC-20 sweep transfer, below 21,000; nothing was sent`);
+  if (gas > ERC20_SWEEP_GAS_CAP) {
+    throw new UserError(`refusing: the node estimates ${gas} gas for the ERC-20 sweep transfer, above the limit of ${ERC20_SWEEP_GAS_CAP}; nothing was sent`);
+  }
+  return gas;
+}
+
+/** Signed gas limit for ERC-20 sweep: estimate + 20% (rounded up), capped at `ERC20_SWEEP_GAS_CAP`. */
+function erc20SweepGasLimit(estimate) {
+  const padded = (estimate * SWEEP_GAS_MARGIN_NUM + SWEEP_GAS_MARGIN_DEN - 1n) / SWEEP_GAS_MARGIN_DEN;
+  return padded > ERC20_SWEEP_GAS_CAP ? ERC20_SWEEP_GAS_CAP : padded;
 }
 
 /**
@@ -4412,6 +5493,7 @@ async function status(provider, _signer, args) {
       Object.assign(ev, {
         sender: p.args.sender,
         receiver: p.args.receiver,
+        ...(isErc20Kind(kind) ? { token: p.args.token } : {}),
         amountWei: p.args.amount.toString(),
         hashlock: lockWordOf(kind, p.args),
         timelock: p.args.timelock.toString(),
@@ -4479,6 +5561,7 @@ async function status(provider, _signer, args) {
     out.lock = {
       sender: l.sender,
       receiver: l.receiver,
+      ...(isErc20Kind(kind) ? { token: l.token, asset: tokenSymbolFor(chainId, l.token) } : {}),
       amountWei: l.amount.toString(),
       hashlock: l.hashlock,
       timelock: l.timelock.toString(),
@@ -4497,26 +5580,26 @@ async function status(provider, _signer, args) {
 // ------------------------------------------------------------------- CLI
 const COMMON = { "confirmations": "v", "dry-run": "b", "gas-price-gwei": "v", "allow-chain-id": "v", "mainnet": "b", "max-fee-gwei": "v", "priority-fee-gwei": "v" };
 const TARGET = { "chain-id": "v", "code-hash": "v", "from-block": "v" };
-// The Ethereum contract of the swap: `sha256` (HTLC.sol, default) or `poseidon` (HTLCPoseidonV2.sol); with --swap it is the file's.
+// The Ethereum contract of the swap: `sha256` (HTLC.sol, default), `poseidon` (HTLCPoseidonV2.sol), or `poseidon_erc20` (HTLCPoseidonERC20.sol); with --swap it is the file's.
 const KIND = { "lock-kind": "v", "contract-kind": "v" };
 const SPECS = {
   keygen: { flags: { out: "v", stdout: "b" }, signer: false },
-  balance: { flags: { address: "v" }, positional: "address", signer: false },
+  balance: { flags: { address: "v", token: "v" }, positional: "address", signer: false },
   address: { flags: { "key-file": "v", "key-stdin": "b", expect: "v" }, signer: true },
   "sign-message": { flags: { "key-file": "v", "key-stdin": "b", "message-hex": "v" }, signer: true },
   "verify-message": { flags: { address: "v", "message-hex": "v", signature: "v" }, signer: false },
   deploy: { flags: { ...COMMON, ...KIND, "key-file": "v" }, signer: true },
   lock: {
-    flags: { ...COMMON, ...TARGET, ...KIND, "key-file": "v", "key-stdin": "b", contract: "v", hashlock: "v", "lock-addr": "v", "t-reveal": "v", receiver: "v", "amount-wei": "v", swap: "v", "approved-intent": "v", "approved-terms": "v", "approved-at": "v" },
+    flags: { ...COMMON, ...TARGET, ...KIND, "key-file": "v", "key-stdin": "b", contract: "v", token: "v", hashlock: "v", "lock-addr": "v", "t-reveal": "v", receiver: "v", "amount-wei": "v", swap: "v", "approved-intent": "v", "approved-terms": "v", "approved-at": "v" },
     signer: true,
   },
   claim: {
-    flags: { ...COMMON, ...TARGET, ...KIND, "key-file": "v", "key-stdin": "b", contract: "v", "lock-id": "v", "margin-s": "v", "secret-stdin": "b", "secret-file": "v", swap: "v", replace: "b", "replace-tx": "v" },
+    flags: { ...COMMON, ...TARGET, ...KIND, "key-file": "v", "key-stdin": "b", contract: "v", token: "v", "lock-id": "v", "margin-s": "v", "secret-stdin": "b", "secret-file": "v", swap: "v", replace: "b", "replace-tx": "v" },
     signer: true,
   },
-  refund: { flags: { ...COMMON, ...KIND, "chain-id": "v", "code-hash": "v", "key-file": "v", "key-stdin": "b", contract: "v", "lock-id": "v", swap: "v", replace: "b", "replace-tx": "v" }, signer: true },
+  refund: { flags: { ...COMMON, ...KIND, "chain-id": "v", "code-hash": "v", "key-file": "v", "key-stdin": "b", contract: "v", token: "v", "lock-id": "v", swap: "v", replace: "b", "replace-tx": "v" }, signer: true },
   send: { flags: { ...COMMON, "key-file": "v", to: "v", "amount-wei": "v" }, signer: true },
-  sweep: { flags: { ...COMMON, ...TARGET, "key-file": "v", "key-stdin": "b", swap: "v", to: "v" }, signer: true },
+  sweep: { flags: { ...COMMON, ...TARGET, "key-file": "v", "key-stdin": "b", swap: "v", to: "v", "token-only": "b" }, signer: true },
   reserve: { flags: { role: "v", swap: "v", mainnet: "b", "max-fee-gwei": "v", "gas-price-gwei": "v", "allow-chain-id": "v", "key-file": "v", "key-stdin": "b" }, signer: true },
   status: { flags: { ...KIND, contract: "v", "lock-id": "v", "from-block": "v", "chain-id": "v", "code-hash": "v" }, signer: false },
 };
@@ -4620,7 +5703,17 @@ async function main(argv) {
     // verify-message: the answer is the result; "not valid" is exit status 3 (0 when valid).
     if (command === "verify-message" && result && result.valid === false) process.exitCode = 3;
     if (command === "reserve" && result && result.covered === false) {
-      process.stderr.write(`the key ${result.address} holds less than the reserve: ${result.balanceWei} wei of ${result.requiredWei} wei needed (short by ${result.shortfallWei} wei)\n`);
+      if (result.tokenCovered === false && result.ethCovered !== false) {
+        process.stderr.write(
+          `the key ${result.address} holds less than the required ${(result.asset || "ERC20").toUpperCase()}: ${result.tokenBalance} of ${result.tokenRequired} units needed (short by ${result.tokenShortfall} units)\n`
+        );
+      } else if (result.tokenCovered === false && result.ethCovered === false) {
+        process.stderr.write(
+          `the key ${result.address} holds less than the reserve: ${result.balanceWei} wei of ${result.requiredWei} wei ETH needed (short by ${result.shortfallWei} wei), and ${result.tokenBalance} of ${result.tokenRequired} ${(result.asset || "ERC20").toUpperCase()} units needed (short by ${result.tokenShortfall} units)\n`
+        );
+      } else {
+        process.stderr.write(`the key ${result.address} holds less than the reserve: ${result.balanceWei} wei of ${result.requiredWei} wei needed (short by ${result.shortfallWei} wei)\n`);
+      }
       process.exitCode = 3;
     }
   } finally {
@@ -4630,14 +5723,17 @@ async function main(argv) {
 
 module.exports = {
   keygen, keygenStdout, balance, keyAddress, signMessage, verifyMessage, MESSAGE_DOMAIN, deploy, lock, claim, refund, send, sweep, reserve, status,
-  loadSigner, checkKeyFileMode, receiverCodeVerdict, readReceiverCode, signerFromKeyText, readKeyStdin, LOCK_GAS_RESERVE, REFUND_GAS_RESERVE, TRANSFER_GAS, SWEEP_GAS_CAP, sweepGasLimit, RESERVE_FLOOR_WEI, lockedEventsFor, withMargin, computeLockIdLocal, parseArgs, UserError, explain, ALLOWED_CHAIN_IDS, MAINNET_WARNING,
-  getLogsChunked, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, DEFAULT_MARGIN_S, PROFILE_MAX_ETH_WEI,
+  loadSigner, checkKeyFileMode, receiverCodeVerdict, readReceiverCode, signerFromKeyText, readKeyStdin, LOCK_GAS_RESERVE, REFUND_GAS_RESERVE, TRANSFER_GAS, SWEEP_GAS_CAP, sweepGasLimit, RESERVE_FLOOR_WEI, lockedEventsFor, withMargin, computeLockIdLocal, computeLockIdErc20Local, parseArgs, UserError, explain, ALLOWED_CHAIN_IDS, MAINNET_WARNING,
+  getLogsChunked, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, DEFAULT_MARGIN_S, PROFILE_MAX_ETH_WEI, PROFILE_MAX_ERC20_UNITS,
   appendRevealFee, readRevealFees, revealFeesPath, readRevealSidecar, readRevealSidecarOf, leftoverSidecarTmpFiles, writeRevealSidecar, revealSidecarPath, REVEAL_SIDECAR_SUFFIX, claimLockPath, CLAIM_LOCK_SUFFIX, execute, makeProvider, sendGuard,
   pidLiveness, checkProducerMemory, NO_SWAP_LOCK_WARNING,
-  approvalText, approvalTermsHash, checkApproval, MAX_OBSERVATION_AGE_S, APPROVAL_FUTURE_SKEW_S, lockLockPath, LOCK_LOCK_SUFFIX, lockSentPath, LOCK_SENT_SUFFIX,
+  approvalText, approvalTermsHash, checkApproval, MAX_OBSERVATION_AGE_S, APPROVAL_FUTURE_SKEW_S, APPROVAL_FIRST_LINE, APPROVAL_V2_FIRST_LINE, lockLockPath, LOCK_LOCK_SUFFIX, lockSentPath, LOCK_SENT_SUFFIX,
   userLockSentDir, userLockSentPath, setUserLockSentHomeForTests,
   SendOutcomeError, sendOutcomeText, envProxyRefusal, boundedUrlOf,
-  POSEIDON_CLAIM_GAS_LIMIT, SHA256_CLAIM_GAS_LIMIT, RevertedTx, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, kindOf, assertPoseidonClaimCalldata, htlcInterface,
+  POSEIDON_CLAIM_GAS_LIMIT, POSEIDON_ERC20_CLAIM_GAS_LIMIT, SHA256_CLAIM_GAS_LIMIT, APPROVE_GAS_RESERVE, ERC20_SWEEP_GAS_CAP, ETH_SWEEP_GAS_RESERVE, ERC20_DECIMALS,
+  ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, erc20SweepGasLimit, readErc20ClaimPreflight,
+  isPoseidonKind, isErc20Kind, LOCK_KINDS,
+  RevertedTx, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, kindOf, assertPoseidonClaimCalldata, htlcInterface,
 };
 
 if (require.main === module) {
