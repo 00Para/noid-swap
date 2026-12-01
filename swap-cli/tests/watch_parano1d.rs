@@ -1302,6 +1302,7 @@ fn l05_mempool_scan_batches_bounds_truncates_and_skips_cleanly() {
                 lock_id: [1; 32],
                 sender: bob.public.params.eth.bob_sender,
                 receiver: bob.public.params.eth.alice_receiver,
+                token: None,
                 t_reveal: 1_800_000_000,
                 block_number: 2,
                 amount_wei: bob.public.params.eth.amount_wei,

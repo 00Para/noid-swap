@@ -135,7 +135,7 @@ fn raw_executor_drives_bobs_claim_through_the_runner() {
     let path = dir.path().join("bob.swap.json");
     // Bob already saw the secret on Ethereum.
     let mut file = swap_cli::swapfile::example_bob_file(p.clone(), 1).unwrap();
-    let lock = LockSummary { lock_id: [1; 32], t_reveal: 2_000_000, amount_wei: p.params.eth.amount_wei, block_number: 5, sender: p.params.eth.bob_sender, receiver: p.params.eth.alice_receiver };
+    let lock = LockSummary { lock_id: [1; 32], t_reveal: 2_000_000, amount_wei: p.params.eth.amount_wei, block_number: 5, sender: p.params.eth.bob_sender, receiver: p.params.eth.alice_receiver, token: None };
     for e in [
         Event::NoidInstanceSeen { instance: inst.clone(), tip: 300_005 },
         Event::NoidFundingFinal { tip: 300_022 },
@@ -270,7 +270,7 @@ fn raw_executor_drives_a_v2_claim_with_the_fixed_fee_and_refuses_a_version_mix_u
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bob.swap.json");
     let mut file = swap_cli::swapfile::example_bob_file(p.clone(), 1).unwrap();
-    let lock = LockSummary { lock_id: [1; 32], t_reveal: 2_000_000, amount_wei: p.params.eth.amount_wei, block_number: 5, sender: p.params.eth.bob_sender, receiver: p.params.eth.alice_receiver };
+    let lock = LockSummary { lock_id: [1; 32], t_reveal: 2_000_000, amount_wei: p.params.eth.amount_wei, block_number: 5, sender: p.params.eth.bob_sender, receiver: p.params.eth.alice_receiver, token: None };
     for e in [
         Event::NoidInstanceSeen { instance: inst.clone(), tip: 300_005 },
         Event::NoidFundingFinal { tip: 300_022 },

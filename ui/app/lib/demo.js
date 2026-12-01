@@ -33,9 +33,19 @@ const NOID_TX = (b) => b.repeat(32);
 const FAKE_SECRET = "0x" + "5e".repeat(32); // marker; stripped by redactDeep
 const AMOUNT = 10000000;
 const WEI = "1000000000000000";
+const TOKEN_UNITS = "25000000"; // 25 USDT or 25 USDC (6 decimals, matches Sepolia cap)
+const ASSETS = Object.freeze(["ETH", "USDT", "USDC"]);
 const ETH_LATEST = 12345678;
 const CHAIN_ID = 11155111;
 const W_A = 4200;
+
+function normalizeDemoAsset(a) {
+  const s = typeof a === "string" ? a.trim().toUpperCase() : "";
+  return s === "USDT" || s === "USDC" ? s : "ETH";
+}
+function tokenPlaceholder(asset) {
+  return `practice label, not an address (${asset} token)`;
+}
 
 const TERMS = {
   profile: "sepolia",
@@ -55,6 +65,22 @@ const TERMS = {
   consistent: true,
   checks: [],
 };
+
+function termsFor(asset = "ETH") {
+  const a = normalizeDemoAsset(asset);
+  if (a === "ETH") return TERMS;
+  return {
+    ...TERMS,
+    eth: {
+      ...TERMS.eth,
+      asset: a,
+      token: tokenPlaceholder(a),
+      token_decimals: 6,
+      token_amount: TOKEN_UNITS,
+      amount_wei: TOKEN_UNITS,
+    },
+  };
+}
 
 // ------------------------------------------------------------ step tables
 // w: the world at that step. tipToD blocks to D; trIn seconds to T_reveal (null = no lock yet);
@@ -160,7 +186,9 @@ function coveredPhases(role) {
 // ------------------------------------------------------------ the tick builder
 const FLAGS = ["stale", "single", "lag", "anomaly", "held", "withheld", "reorg"];
 
-function buildTick(role, step, now, flags) {
+function buildTick(role, step, now, flags, opts) {
+  const asset = normalizeDemoAsset(opts && opts.asset);
+  const isErc20 = asset === "USDT" || asset === "USDC";
   const w = step.w;
   const tip = D - w.tipToD;
   let tickNow = now - 3;
@@ -180,7 +208,8 @@ function buildTick(role, step, now, flags) {
           lock_id: LOCK_ID,
           sender: BOB_ETH,
           receiver: ALICE_ETH,
-          amount_wei: WEI,
+          amount_wei: isErc20 ? TOKEN_UNITS : WEI,
+          ...(isErc20 ? { asset, token: tokenPlaceholder(asset) } : {}),
           hashlock: HASHLOCK,
           timelock: tReveal,
           block_number: lockBlock,
@@ -235,6 +264,11 @@ function buildTick(role, step, now, flags) {
     eth.second = { observed_at: obsAt, latest_block: ETH_LATEST, latest_timestamp: ethTime };
   }
   let action = JSON.parse(JSON.stringify(step.action));
+  if (isErc20 && action.action === "lock_eth") {
+    action.amount_wei = TOKEN_UNITS;
+    action.asset = asset;
+    action.token = tokenPlaceholder(asset);
+  }
   if (action.t_reveal === "T_REVEAL") action.t_reveal = now + 4800;
   if (action.call_height === "CALL") action.call_height = tip + 1;
   const fill = (t) => (typeof t === "string" ? t.replace(/\{TIP\}/g, String(tip)).replace(/\{LOCK_BY\}/g, String(LOCK_BY)).replace(/\{LAST_FUND\}/g, String(LOCK_BY - 24)).replace(/\{BEYOND\}/g, String(tip - LOCK_BY)).replace(/\{T_NOW\}/g, String(ethTime)).replace(/\{CUTOFF\}/g, String(tReveal === null ? 0 : tReveal - 1800)) : t);
@@ -292,15 +326,18 @@ function demoPayload(q) {
   const now = q.now || Math.floor(Date.now() / 1000);
   const sc = findScenario(q.scenario) || SCENARIOS[0];
   const role = q.role === "bob" ? "bob" : "alice";
+  const asset = normalizeDemoAsset(q.asset);
   const steps = sc[role];
   let idx = typeof q.step === "number" ? q.step : steps.findIndex((s) => s.id === q.step);
   if (!Number.isInteger(idx) || idx < 0) idx = 0;
   if (idx >= steps.length) idx = steps.length - 1;
-  const p = payloadFromSteps({ role, steps, idx, now, flags: q.flags });
+  const p = payloadFromSteps({ role, steps, idx, now, flags: q.flags, asset });
   p.demo = {
     scenarios: scenarioList(),
     scenario: sc.id,
     role,
+    asset,
+    available_assets: [...ASSETS],
     step: idx,
     steps: steps.map((s) => ({ id: s.id, label: s.label, phase: s.phase })),
     flags: p.demo_flags,
@@ -313,21 +350,23 @@ function demoPayload(q) {
 /**
  * The payload of one step of any list of steps (a scenario's list, or one the practice swap composes from the scenarios' steps): the same shape `/api/run` serves, with `mode: "demo"`. The loop
  * history is the up to seven steps before `idx`. `demo_flags` is the list of flags that were applied (demoPayload moves it under `demo`).
- * @param {{role:string, steps:object[], idx:number, now:number, flags?:string[]}} q
+ * @param {{role:string, steps:object[], idx:number, now:number, flags?:string[], asset?:string}} q
  */
 function payloadFromSteps(q) {
   const now = q.now || Math.floor(Date.now() / 1000);
   const role = q.role === "bob" ? "bob" : "alice";
+  const asset = normalizeDemoAsset(q.asset);
+  const tickOpts = asset === "ETH" ? undefined : { asset };
   const steps = q.steps;
   const idx = q.idx;
   const flagSet = {};
   for (const f of q.flags || []) if (FLAGS.includes(f)) flagSet[f] = true;
   const step = steps[idx];
-  const { tick, tickNow } = buildTick(role, step, now, flagSet);
+  const { tick, tickNow } = buildTick(role, step, now, flagSet, tickOpts);
   const entries = [];
   for (let i = Math.max(0, idx - 7); i <= idx; i++) {
     const s = steps[i];
-    const t = buildTick(role, s, now, {}).tick;
+    const t = buildTick(role, s, now, {}, tickOpts).tick;
     const a = t.action;
     entries.push({
       time: clock(now - (idx - i) * 90),
@@ -361,7 +400,7 @@ function payloadFromSteps(q) {
     withheld: 0,
     errors: [],
     roles,
-    terms: TERMS,
+    terms: termsFor(asset),
     helpers: [],
     verify: { file: "verify.out", mtime: now - 3600, ok: true, text: "OK: exists m with sha256(m) = H and Addr(m) = A (demo)" },
     commands: { bin: "~/live-run-DEMO/bin", linux_run: "~/live-run-DEMO" },
@@ -375,4 +414,4 @@ function clock(unix) {
   return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
-module.exports = { demoPayload, payloadFromSteps, scenarioList, coveredPhases, SCENARIOS, FLAGS, TERMS, FAKE_SECRET, buildTick, phaseCatalogue: P.PHASES, STEP_TABLES: { ALICE_HAPPY, BOB_HAPPY, ALICE_ABORT_A, BOB_ABORT_A, ALICE_ABORT_B, BOB_ABORT_B } };
+module.exports = { demoPayload, payloadFromSteps, scenarioList, coveredPhases, SCENARIOS, FLAGS, ASSETS, TERMS, termsFor, FAKE_SECRET, buildTick, phaseCatalogue: P.PHASES, STEP_TABLES: { ALICE_HAPPY, BOB_HAPPY, ALICE_ABORT_A, BOB_ABORT_A, ALICE_ABORT_B, BOB_ABORT_B } };

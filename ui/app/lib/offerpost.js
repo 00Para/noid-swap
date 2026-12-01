@@ -26,7 +26,13 @@ const note = require("./board/note");
 const { mine, mineAsync } = require("./board/pow");
 const { RelayPool } = require("./board/relay");
 const invitation = require("./invitation");
-const { PINNED_CONTRACT } = require("./swapform");
+const {
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  ERC20_MAINNET_UNDEPLOYED_MSG,
+  assetSpecFor,
+  isErc20Asset,
+} = require("./swapform");
 const {
   UNSAFE_DISPLAY_CHARS_RE,
   sanitizeDisplayText,
@@ -95,16 +101,29 @@ function termsOf(code) {
   const f = r.fields;
   const spec = SPECS[f.profile];
   if (!spec) no(409, "Offers are posted for Sepolia and Ethereum mainnet swaps only.");
-  const pin = PINNED_CONTRACT[f.profile];
-  if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned contract: the board would not show it.");
+  const asset = f.eth_asset || "ETH";
+  const isErc20 = isErc20Asset(asset);
   if (!spec.versions.includes(Number(f.contract_version))) no(409, "This contract version is not used on the board.");
   if (f.bob_eth.toLowerCase() === f.contract.toLowerCase() || /^0x0{40}$/i.test(f.bob_eth)) no(409, "The ETH address of this invitation cannot be offered.");
-  // the caps in whole units, from the exact decimals (no float): micro-NOID and wei
   const micro = decimalToInt(f.noid_amount, 6);
-  const wei = decimalToInt(f.eth_amount, 18);
   if (micro <= 0n || micro > spec.maxNoidMicro) no(409, "The NOID amount is over the board's limit for this network.");
+  if (isErc20) {
+    const pin = PINNED_ERC20_CONTRACT[f.profile];
+    if (f.profile === "production" && !pin) no(409, ERC20_MAINNET_UNDEPLOYED_MSG);
+    if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned ERC-20 contract: the board would not show it.");
+    const assetSpec = assetSpecFor(f.profile, asset);
+    if (!assetSpec || f.eth_token !== assetSpec.token) no(409, "This swap does not use an allowlisted ERC-20 token: the board would not show it.");
+    if (f.bob_eth.toLowerCase() === f.eth_token.toLowerCase()) no(409, "The ETH address of this invitation cannot be offered.");
+    const units = decimalToInt(f.token_amount, 6);
+    if (units <= 0n || units > assetSpec.maxBaseUnits) no(409, `The ${asset} amount is over the board's limit for this network.`);
+    return { fields: f, spec, asset, assetSpec };
+  }
+  const pin = PINNED_CONTRACT[f.profile];
+  if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned contract: the board would not show it.");
+  // the caps in whole units, from the exact decimals (no float): micro-NOID and wei
+  const wei = decimalToInt(f.eth_amount, 18);
   if (wei <= 0n || wei > spec.maxEthWei) no(409, "The ETH amount is over the board's limit for this network.");
-  return { fields: f, spec };
+  return { fields: f, spec, asset: "ETH", assetSpec: assetSpecFor(f.profile, "ETH") };
 }
 
 function decimalToInt(text, places) {
@@ -117,12 +136,14 @@ const newId = () => crypto.randomBytes(16).toString("hex");
 /** The preview: exactly what will be published, as lines the page shows, and the digest that the confirm must carry. */
 function previewOf({ code, note: rawNote, markTaken }) {
   const clean = cleanNote(rawNote);
-  const { fields: f, spec } = termsOf(code);
+  const { fields: f, spec, asset } = termsOf(code);
+  const isErc20 = isErc20Asset(asset);
   const digest = digestOf(code, clean, markTaken === true);
   const lines = [
     { k: "Network", v: spec.label },
-    { k: "You give", v: `${f.eth_amount} ETH` },
+    { k: "You give", v: isErc20 ? `${f.token_amount} ${asset}` : `${f.eth_amount} ETH` },
     { k: "You get", v: `${f.noid_amount} NOID` },
+    ...(isErc20 ? [{ k: "Token", v: `${asset} (${f.eth_token})` }] : []),
     { k: "Contract", v: f.contract },
     { k: "Your ETH address", v: f.bob_eth },
     { k: "Your Parano1d address", v: f.bob_noid },
@@ -130,7 +151,17 @@ function previewOf({ code, note: rawNote, markTaken }) {
     { k: "Stays up", v: "24 hours, then it disappears by itself" },
     { k: "Marked taken", v: markTaken === true ? "by the program, when Alice's funding is seen" : "not automatically (you can withdraw it yourself)" },
   ];
-  return { lines, note: clean, network: spec.network, label: spec.label, relays: [...RELAYS], expiry_hours: 24, mark_taken: markTaken === true, digest };
+  return {
+    lines,
+    note: clean,
+    network: spec.network,
+    label: spec.label,
+    ...(isErc20 ? { asset, token: f.eth_token } : {}),
+    relays: [...RELAYS],
+    expiry_hours: 24,
+    mark_taken: markTaken === true,
+    digest,
+  };
 }
 
 const digestOf = (code, clean, markTaken) => crypto.createHash("sha256").update(["no1d-offer-post-v1", code, clean, markTaken ? "1" : "0"].join("\n")).digest("hex").slice(0, 32);

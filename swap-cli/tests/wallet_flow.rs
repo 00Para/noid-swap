@@ -616,7 +616,7 @@ fn the_sweep_waits_for_the_swap_to_be_over_and_for_the_recorded_instance_to_be_c
     // over (done), but our own instance is still at the contract
     let inst = fx.instance_at_root(40, AMOUNT);
     fx.file.phase = Phase::Alice(AlicePhase::Done {
-        lock: swap_cli::state::LockSummary { lock_id: [1; 32], t_reveal: 5, amount_wei: 1, block_number: 1, sender: [0xb0; 20], receiver: [0xa1; 20] },
+        lock: swap_cli::state::LockSummary { lock_id: [1; 32], t_reveal: 5, amount_wei: 1, block_number: 1, sender: [0xb0; 20], receiver: [0xa1; 20], token: None },
         block_number: 9,
         instance: Some(inst.clone()),
     });
@@ -633,7 +633,7 @@ fn the_sweep_waits_for_the_swap_to_be_over_and_for_the_recorded_instance_to_be_c
     let mut old = Fx::new(300_900);
     old.node.seed(1, &old.key.address(), 3_000_000);
     old.file.phase = Phase::Alice(AlicePhase::Done {
-        lock: swap_cli::state::LockSummary { lock_id: [1; 32], t_reveal: 5, amount_wei: 1, block_number: 1, sender: [0xb0; 20], receiver: [0xa1; 20] },
+        lock: swap_cli::state::LockSummary { lock_id: [1; 32], t_reveal: 5, amount_wei: 1, block_number: 1, sender: [0xb0; 20], receiver: [0xa1; 20], token: None },
         block_number: 9,
         instance: None,
     });

@@ -48,6 +48,8 @@ const OTHER_INCLUDED_FILES = Object.freeze([
   "wallet-funded.marker",
   "wallet-swept-noid.marker",
   "wallet-swept-noid-confirmed.marker",
+  "wallet-swept-token-alice.marker",
+  "wallet-swept-token-bob.marker",
   "wallet-swept-eth-alice.marker",
   "wallet-swept-eth-bob.marker",
   "settlement.json",
@@ -94,7 +96,7 @@ const EXCLUDED_PATTERNS = Object.freeze([
   /\.producers$/,
   /^last-tick-/,
   /^loop-/,
-  /^(?:wallet-fund|wallet-recover|wallet-sweep|eth-lock|eth-reveal|eth-refund|lock-precheck|reveal-precheck|claim|dry|setup|prepare|join|tick|self-test|selftest|watch|wallet-status|reserve|sweep|recover|refund|reveal|fund)[^/]*\.(?:json|err|out|txt)$/,
+  /^(?:wallet-fund|wallet-recover|wallet-sweep|eth-lock|eth-reveal|eth-refund|eth-sweep|token-sweep|lock-precheck|reveal-precheck|claim|dry|setup|prepare|join|tick|self-test|selftest|watch|wallet-status|reserve|sweep|recover|refund|reveal|fund)[^/]*\.(?:json|err|out|txt)$/,
   /^deposit-seen/,
   /^wallet-setup\//,
   /^bin\//,
@@ -180,10 +182,12 @@ const ALICE_ONLY_FILES = new Set([
   "wallet-funded.marker",
   "wallet-swept-noid.marker",
   "wallet-swept-noid-confirmed.marker",
+  "wallet-swept-token-alice.marker",
   "wallet-swept-eth-alice.marker",
 ]);
 const BOB_ONLY_FILES = new Set([
   "join-new-bob.out",
+  "wallet-swept-token-bob.marker",
   "wallet-swept-eth-bob.marker",
 ]);
 

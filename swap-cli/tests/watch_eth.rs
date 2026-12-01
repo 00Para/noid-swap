@@ -689,7 +689,7 @@ fn l_low_5_discover_lock_ids_and_read_logs_chunk_on_range_limit_error() {
     });
 
     let obs = EthWatcher::new(&rpc, a20(CONTRACT), [0u8; 32])
-        .with_discovery(LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock: hashlock() })
+        .with_discovery(LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock: hashlock(), token: None })
         .with_from_block(0)
         .with_clock(|| BASE_TS)
         .observe()

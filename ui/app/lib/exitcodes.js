@@ -117,12 +117,12 @@ const STEP_ROWS = {
   boardSign: { 0: "ok", 2: "R", 3: "Rm", null: "may" }, // code 1 is not a code of the step: it reads as may-have-sent like any code without a row
 };
 // the files of a REAL send of a step: a result file that a dry run never leaves ("-dry-" names are not these)
-const SEND_FILE = /^(?:eth-lock-\d+\.json|eth-claim\.json|eth-refund-\d+\.json|eth-sweep-(?:alice|bob)-\d+\.json)$/;
+const SEND_FILE = /^(?:eth-lock-\d+\.json|eth-claim\.json|eth-refund-\d+\.json|eth-sweep-(?:alice|bob)-\d+\.json|token-sweep-(?:alice|bob)-\d+\.json)$/;
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * @param {string} step "lock" | "reveal" | "claim" | "refundEth" | "walletFund" | "walletRecover" | "walletSweep" | "boardSign"
- * @param {{code:number|null, stdout?:string, files?:string[], kind?:string}} o  kind: "noid" | "eth" for walletSweep
+ * @param {{code:number|null, stdout?:string, files?:string[], kind?:string}} o  kind: "noid" | "eth" | "token" for walletSweep
  * @returns {{outcome:string, nothing_sent:boolean, secret_may_be_public:boolean, why:string, source:null, waiting?:boolean, rerun_safe?:boolean}}
  */
 function classifyStepExit(step, o) {
@@ -130,7 +130,7 @@ function classifyStepExit(step, o) {
   const may = (why) => ({ outcome: MAY_HAVE_SENT, nothing_sent: false, secret_may_be_public: secret, why, source: null });
   if (!Object.prototype.hasOwnProperty.call(STEP_LABELS, step) || !o || typeof o !== "object") return may("no outcome was read");
   const label = STEP_LABELS[step];
-  const table = step === "walletSweep" && o.kind === "eth" ? STEP_ROWS.walletSweepEth : STEP_ROWS[step];
+  const table = step === "walletSweep" && (o.kind === "eth" || o.kind === "token") ? STEP_ROWS.walletSweepEth : STEP_ROWS[step];
   const code = Number.isInteger(o.code) ? o.code : null;
   if (code === null) return may("the step ended without a code (killed, timed out, could not be started, or it failed after it started the command that sends)");
   const rowKey = String(code);

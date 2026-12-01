@@ -47,24 +47,30 @@ const FUNDING_WINDOW_MS = 300 * 1000; // amendment B: the funding statements are
 const WATCH_DEAD_S = 180; // amendment K: no loop file updated for this long
 const REFUSAL_LIMIT = 3;
 
-// The steps the autopilot runs, in the page's own order, and the re-sends it never runs (it stops and asks).
-const AUTO_ORDER = ["send-fund", "send-lock", "send-reveal", "send-claim", "send-refund-eth", "send-recover", "send-sweep-noid", "send-sweep-eth-alice", "send-sweep-eth-bob"];
+// The steps the autopilot runs, in the page's own order (strictly ERC-20 token sweeps BEFORE ETH sweeps), and the re-sends it never runs (it stops and asks).
+const AUTO_ORDER = ["send-fund", "send-lock", "send-reveal", "send-claim", "send-refund-eth", "send-recover", "send-sweep-noid", "send-sweep-token-alice", "send-sweep-token-bob", "send-sweep-eth-alice", "send-sweep-eth-bob"];
 // A wallet run's steps whose helper, run again after an unknown outcome, sends the SAME recorded bytes (the tool's own rule): they are run again on a later tick instead of stopping.
 const RERUN_KINDS = new Set(["fund_noid", "refund_noid", "sweep_noid"]);
-const SWEEP_IDS = new Set(["send-sweep-noid", "send-sweep-eth-alice", "send-sweep-eth-bob"]);
+const SWEEP_IDS = new Set(["send-sweep-noid", "send-sweep-token-alice", "send-sweep-token-bob", "send-sweep-eth-alice", "send-sweep-eth-bob"]);
 const SWEEP_RETRY_MS = 5 * 60 * 1000; // a refused sweep ("lock still open", "instance not closed") is a wait, tried again at most this often
 const FRESH_LOOK_MS = 60 * 1000; // program mode: the view and the loop read every input of an approval again (no cache) this often, so a tool file changed with its metadata kept does not show "on" until the next spend
 const HEARTBEAT_MS = 60 * 1000; // how often the approval file's last_alive_at is refreshed while the program runs
 const RECORD_RETRY_MS = 60 * 1000; // the recording of the recovery close (tick --closed-by) is tried again about once a minute until the tool takes it
 const REPLACE_ORDER = ["send-reveal-replace", "send-refund-eth-replace"];
-const NOTHING_LEFT_TEXT = { "send-sweep-noid": "Nothing is left in the swap wallet to send back." }; // the page's finished line for a sweep that ended as "nothing left"
+const NOTHING_LEFT_TEXT = {
+  "send-sweep-noid": "Nothing is left in the swap wallet to send back.",
+  "send-sweep-token-alice": "No ERC-20 tokens are left in this swap's Ethereum key to send back.",
+  "send-sweep-token-bob": "No ERC-20 tokens are left in this swap's Ethereum key to send back.",
+  "send-sweep-eth-alice": "Only dust ETH is left in this swap's Ethereum key (too small to cover the transfer fee).",
+  "send-sweep-eth-bob": "Only dust ETH is left in this swap's Ethereum key (too small to cover the transfer fee).",
+}; // the page's finished line for a sweep that ended as "nothing left"
 const SWAP_FINISHED_TEXT = "This swap is finished: nothing more is left for the autopilot to do.";
 const FIRST_SPEND = { alice: "send-fund", bob: "send-lock" }; // the step whose amount the approval's typed text is compared with
 
 // What a refusal for one of these reasons means: the tick or the dry run was not fresh enough at that moment, not that anything is wrong with the step.
 const FRESHNESS = new Set(["tick_writing", "tick_stale", "tick_clock", "tick_missing", "dry_stale", "dry_missing", "reserve_stale", "reserve_missing"]);
 // What a wallet run's deposit and sweep rules mean: the step is not ready, nothing is wrong (a deposit that has not arrived, a swap that is not over).
-const WAIT_REASONS = new Set(["deposit_short", "reserve_short", "sweep_not_ready", "restore_quiet", "restore_selftest", "backup_missing"]);
+const WAIT_REASONS = new Set(["deposit_short", "reserve_short", "sweep_not_ready", "token_sweep_first", "restore_quiet", "restore_selftest", "backup_missing"]);
 // Reasons that stop the step for the person: the engine itself says not to send, or it raises an alarm.
 const STOP_REASONS = new Set(["engine_do_not_send", "engine_cutoff", "engine_alarm", "engine_alert", "statement_alice_check", "restore_quiet_refuse"]);
 // The open case of rule W (the program has no step for it): an abort the engine does not record because a funding or a lock was decided and never cancelled (swap-cli engine.rs tick_apply).
@@ -83,14 +89,18 @@ const STATEMENTS = {
   producer_share_ack: "I read the producer warning. {SHARE} If the miner behind Alice holds most of the blocks, no time window protects my ETH and she can take both sides. I accept that risk for this swap.",
   // Restored swap: confirms the old computer is off or its autopilot is off before running on this computer
   one_computer: RG.ONE_COMPUTER_TEXT,
+  // ERC-20 stablecoin swaps (USDT / USDC), required for BOTH Alice and Bob: distinguishes the admin-free HTLC swap contract from issuer control & peg risk
+  stablecoin_issuer_risk: "I understand that while the swap HTLC contracts have no admin key, {ISSUER} holds freeze, blacklist and upgrade keys on {ASSET} and can freeze addresses mid-swap, and {ASSET} can lose its $1 peg.",
 };
 // A wallet run's funding statements: only Bob's check line remains (the wallet holds one funding and the tool refuses a funding submitted by another path, so "no pending funding" is not asked).
 // A BOARD run (piece 3): Alice's "Bob's check line matches mine" is NOT asked, and is not accepted in its place anywhere: the funding needs the board's verified handover check (lib/gate.js boardReasons).
 // In the program (outside a board run) Bob also confirms that Alice's check line matches his, as Alice confirms Bob's.
-// `producer_share_ack` is asked ONLY while Bob's lock is not yet made (`coinsIn !== false`). Restored swaps add `one_computer`.
+// `producer_share_ack` is asked ONLY while Bob's lock is not yet made (`coinsIn !== false`). Restored swaps add `one_computer`. ERC-20 swaps add `stablecoin_issuer_risk` for both roles.
 const requiredStatements = (role, wallet = false, board = false, program = false, mainnet = false, opts = {}) => {
   const coinsIn = opts && opts.coinsIn !== undefined ? opts.coinsIn === true : true;
   const restored = !!(opts && opts.restored === true);
+  const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
+  const isErc20 = rawAsset === "USDT" || rawAsset === "USDC";
   let list;
   if (role === "bob" && mainnet && program && wallet && !board && coinsIn) {
     list = ["stay_on", "no_manual_steps", "alice_check_matches", "producer_share_ack"];
@@ -105,12 +115,21 @@ const requiredStatements = (role, wallet = false, board = false, program = false
   } else {
     list = ["stay_on", "no_manual_steps"];
   }
+  if (isErc20) list = [...list, "stablecoin_issuer_risk"];
   return restored ? [...list, "one_computer"] : list;
 };
 
-/** The text of a statement for the page and the audit: {SHARE} is the plain sentence about the measured share, or the one that says it is unknown. */
+/** The text of a statement for the page and the audit: {SHARE} is filled with the measured share, {ASSET}/{ISSUER} with the stablecoin's ticker and issuer. */
 const shareOf = (sc) => (sc && sc.ok ? sc.sentence : null);
-const statementText = (id, share) => String(STATEMENTS[id]).replace("{SHARE}", share === null || share === undefined ? SHARE_UNKNOWN_SENTENCE : share);
+const statementText = (id, share, opts = {}) => {
+  const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "USDT";
+  const asset = rawAsset === "USDC" ? "USDC" : "USDT";
+  const issuer = asset === "USDC" ? "Circle" : "Tether";
+  return String(STATEMENTS[id])
+    .replace("{SHARE}", share === null || share === undefined ? SHARE_UNKNOWN_SENTENCE : share)
+    .replace(/\{ASSET\}/g, asset)
+    .replace(/\{ISSUER\}/g, issuer);
+};
 
 const sha256 = (x) => crypto.createHash("sha256").update(x).digest("hex");
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -139,6 +158,15 @@ function ethPlain(wei) {
   try {
     const v = BigInt(wei);
     return v < 0n ? null : trimFrac(v / 10n ** 18n, String(v % 10n ** 18n).padStart(18, "0"));
+  } catch {
+    return null;
+  }
+}
+/** 6-decimal ERC-20 base units (USDT / USDC) as decimal string, exact ("500", "25.5"); null otherwise. */
+function tokenPlain(units) {
+  try {
+    const v = BigInt(units);
+    return v < 0n ? null : trimFrac(v / 1000000n, String(v % 1000000n).padStart(6, "0"));
   } catch {
     return null;
   }
@@ -397,6 +425,9 @@ class Autopilot {
       ["profile", t.profile ?? null],
       ["contract_version", t.contract_version ?? null],
       ["lock_kind", eth.lock_kind ?? null],
+      ["eth_asset", eth.asset || "ETH"],
+      ["eth_token", eth.token ?? null],
+      ["eth_token_amount", eth.token_amount ?? null],
       ["variant", t.variant ?? null],
       ["claim_authority", t.claim_authority ?? null],
       ["max_fee_micronoid", t.max_fee_micronoid ?? null],
@@ -450,6 +481,9 @@ class Autopilot {
       ["profile", t.profile ?? null],
       ["contract_version", t.contract_version ?? null],
       ["lock_kind", eth.lock_kind ?? null],
+      ["eth_asset", eth.asset || "ETH"],
+      ["eth_token", eth.token ?? null],
+      ["eth_token_amount", eth.token_amount ?? null],
       ["variant", t.variant ?? null],
       ["claim_authority", t.claim_authority ?? null],
       ["max_fee_micronoid", t.max_fee_micronoid ?? null],
@@ -726,7 +760,7 @@ class Autopilot {
         if (/^failed, mined with status 0:/.test(res)) {
           const n = (minedFails.get(sp.id) || 0) + 1;
           minedFails.set(sp.id, n);
-          if (/^send-sweep-eth-/.test(sp.id) && n < 2) out.delete(sp.id);
+          if (/^send-sweep-(?:eth|token)-/.test(sp.id) && n < 2) out.delete(sp.id);
           else out.set(sp.id, { reason: `${sp.label}: it was mined and FAILED (status 0): nothing moved, only the fee was spent. The autopilot does not try it again by itself: look at the transaction and the audit log first.`, at: Date.parse(r.t) });
           continue;
         }
@@ -836,11 +870,12 @@ class Autopilot {
     const exp = expectedAmount(spend, run.terms);
     if (!exp) this.refuse(role, 422, "amount_unknown", "The terms do not state the amount to confirm.");
     if (!typedMatches(spend, run.terms, typed)) this.refuse(role, 422, "typed", `The typed amount does not match (type ${exp.text}).`);
-    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored });
+    const asset = this.assetOf(run);
+    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset });
     const missing = reqStmts.filter((k) => statements[k] !== true);
     if (missing.length) {
       this.note(role, "refused: statements");
-      throw bad(422, "a statement was not confirmed", { reasons: missing.map((k) => ({ code: `statement_${k}`, text: `The statement was not confirmed: "${statementText(k, shareSentenceText)}"` })) });
+      throw bad(422, "a statement was not confirmed", { reasons: missing.map((k) => ({ code: `statement_${k}`, text: `The statement was not confirmed: "${statementText(k, shareSentenceText, { asset })}"` })) });
     }
     if (role === "alice" && !wallet) {
       const ctx = a.spendContext(spend, run, nowMs);
@@ -1125,6 +1160,24 @@ class Autopilot {
     return { note: note ? note.trim() : null, level: !note ? "quiet" : allowed ? "warn" : E.lockByLevel(note), seconds, tickNow: tick.now, over, overText: note ? note.trim() : isAbort && typeof act.reason === "string" ? act.reason.slice(0, 160) : null, unsure: isAbort && !heightAbort };
   }
 
+  /** The quote asset of this swap (`"ETH"`, `"USDT"`, or `"USDC"`). */
+  assetOf(run) {
+    const eth = run && run.terms && run.terms.eth;
+    if (eth && (eth.asset === "USDT" || eth.asset === "USDC")) return eth.asset;
+    if (this.programMode() && this.actions.settingsSource) {
+      const l = this.actions.settingsSource.load();
+      if (l.ok && l.settings && (l.settings.eth_asset === "USDT" || l.settings.eth_asset === "USDC")) return l.settings.eth_asset;
+    }
+    return "ETH";
+  }
+
+  /** Dynamic deposit coins for one role (`[asset, "ETH"]` for ERC-20 Bob, `["ETH"]` for native ETH Bob, `["NOID", "ETH"]` for Alice). */
+  depositCoinsFor(role, run) {
+    if (role === "alice") return DEPOSIT_COINS.alice;
+    const asset = this.assetOf(run);
+    return asset === "USDT" || asset === "USDC" ? [asset, "ETH"] : DEPOSIT_COINS.bob;
+  }
+
   /**
    * The state of one coin of one role: `{state: "covered"}`, `{state: "keep"}` (nothing is known well enough to say or to take back anything), `{state: "over"}` (the engine gave up) or
    * `{state: "entry", entry}`. `ws` is a clean, fresh wallet status. A coin with nothing deposited gets an entry only when the engine's note is short.
@@ -1139,6 +1192,10 @@ class Autopilot {
       if (!ws.noid) return { state: "keep" };
       if (ws.noid.covers === true) return { state: "covered" };
       [held, need, address, holder, fig] = [ws.noid.plain_micronoid, ws.noid.need_micronoid, ws.noid.address, "wallet", noidPlain];
+    } else if (coin === "USDT" || coin === "USDC") {
+      if (!ws.token) return { state: "keep" };
+      if (ws.token.covered === true) return { state: "covered" };
+      [held, need, address, holder, fig] = [ws.token.balance, ws.token.required, ws.token.address, "key", tokenPlain];
     } else {
       if (!ws.eth) return { state: "keep" };
       if (ws.eth.covered === true) return { state: "covered" };
@@ -1233,7 +1290,7 @@ class Autopilot {
           if (!margin) continue;
           this.clearDeposit(role, CLOSED_ID, "the engine no longer says it is too late");
         }
-        for (const coin of DEPOSIT_COINS[role]) {
+        for (const coin of this.depositCoinsFor(role, run)) {
           const id = `deposit-${coin.toLowerCase()}`;
           const i = this.deposit[role].findIndex((e) => e.spend === id);
           const r = this.depositEntry(role, coin, ws, margin, nowMs);
@@ -1320,7 +1377,7 @@ class Autopilot {
           needs_you: ap.exists || this.needs[role].length ? this.needViews(role, !!ap.in_force) : [],
           funding_statements_valid_until: role === "alice" && !wallet && this.fundingStatementsValid(nowMs) ? Math.floor((this.fundingStatements.at_ms + FUNDING_WINDOW_MS) / 1000) : null,
           expected_typed: exp ? exp.text : null,
-          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null) })),
+          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run) }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run) }) })),
           ...(role === "bob" && this.programMode() ? { late_claim: this.lateClaim() } : {}),
           ...(role === "bob" && this.mainnetSettings() !== null && run ? { producer_screen: (({ ok, why, share_text, known, level, warning }) => ({ ok, why: why || null, share_text: share_text || null, known: known === true, level: level || null, warning: warning || null }))(this.bobScreen(run, nowMs)) } : {}),
           // a restored copy whose own coins are already in: the page asks for no deposit (rehearsal F4); false for every swap that was not restored
@@ -1374,6 +1431,20 @@ class Autopilot {
     }
     const spend = SPEND_TABLE[id];
     const st = this.actions.walletStatus && spend ? this.actions.walletStatus[spend.role] : null;
+    if (spend && spend.kind === "sweep_token") {
+      if (st && st.ok === true && st.token && typeof st.at_ms === "number" && st.at_ms > m.at_ms && typeof st.token.balance === "string" && /^[0-9]{1,40}$/.test(st.token.balance) && BigInt(st.token.balance) > 0n) {
+        this.nothingLeft.delete(id);
+        return false;
+      }
+      return true;
+    }
+    if (spend && spend.kind === "sweep_eth") {
+      if (st && st.ok === true && st.eth && typeof st.at_ms === "number" && st.at_ms > m.at_ms && typeof st.eth.balance_wei === "string" && /^[0-9]{1,40}$/.test(st.eth.balance_wei) && BigInt(st.eth.balance_wei) > 0n) {
+        this.nothingLeft.delete(id);
+        return false;
+      }
+      return true;
+    }
     if (st && st.ok === true && st.noid && typeof st.at_ms === "number" && st.at_ms > m.at_ms && typeof st.noid.plain_micronoid === "string" && /^[0-9]{1,18}$/.test(st.noid.plain_micronoid) && BigInt(st.noid.plain_micronoid) > 0n) {
       this.nothingLeft.delete(id);
       return false;
@@ -1765,7 +1836,7 @@ class Autopilot {
    */
   minedFailed(role, spend, rec) {
     const tx = typeof rec.tx === "string" ? rec.tx : "unknown";
-    const sweep = rec.outcome === "mined_failed" && /^send-sweep-eth-/.test(spend.id);
+    const sweep = rec.outcome === "mined_failed" && /^send-sweep-(?:eth|token)-/.test(spend.id);
     if (sweep && !this.minedFailRetried.has(spend.id)) {
       this.minedFailRetried.add(spend.id);
       this.timedWait.set(spend.id, this.now() + SWEEP_RETRY_MS);
@@ -1786,4 +1857,4 @@ class Autopilot {
   }
 }
 
-module.exports = { Autopilot, ROLES, STEP_MS, STOP_REASONS, CANNOT_END_TEXT, FUNDING_WINDOW_MS, AUTO_ORDER, REPLACE_ORDER, STATEMENTS, FRESHNESS, WAIT_REASONS, RERUN_KINDS, SWEEP_IDS, SWEEP_RETRY_MS, RECORD_RETRY_MS, requiredStatements, fileOf, FILE_VERSION };
+module.exports = { Autopilot, ROLES, STEP_MS, STOP_REASONS, CANNOT_END_TEXT, FUNDING_WINDOW_MS, AUTO_ORDER, REPLACE_ORDER, STATEMENTS, FRESHNESS, WAIT_REASONS, RERUN_KINDS, SWEEP_IDS, SWEEP_RETRY_MS, RECORD_RETRY_MS, requiredStatements, statementText, fileOf, FILE_VERSION };

@@ -21,15 +21,19 @@
 
 const crypto = require("crypto");
 const { redactDeep } = require("./secrets");
-const { lockIdOf, selectorOf } = require("./keccak");
+const { lockIdOf, erc20LockIdOf, selectorOf } = require("./keccak");
 const { decodeBech32m } = require("./bech32");
 const { samePath } = require("./paths");
 
 const SEL_NEWLOCK = selectorOf("newLock(bytes32,uint256,address)");
+const SEL_NEWLOCK_ERC20 = selectorOf("newLock(bytes32,uint256,address,address,uint256)");
+const SEL_ERC20_TRANSFER = selectorOf("transfer(address,uint256)");
 const SEL_REFUND = selectorOf("refund(bytes32)");
 const MIN_CLAIM_FEE = 5800;
 const MIN_T_REVEAL_LEFT_S = 300;
 const MIN_CUTOFF_LEFT_S = 60;
+
+const isErc20Terms = (eth) => Boolean(eth && (eth.asset === "USDT" || eth.asset === "USDC" || eth.token));
 
 const lc = (v) => (v === null || v === undefined ? null : String(v).toLowerCase());
 const eq = (a, b) => a !== null && a !== undefined && b !== null && b !== undefined && lc(a) === lc(b);
@@ -101,6 +105,37 @@ function build(kind, j, ctx) {
   const eth = (terms && terms.eth) || {};
   const ep = engineParams(tick, kind);
 
+  if (kind === "sweep_token") {
+    const isErc20 = isErc20Terms(eth);
+    const own = ctx.role === "bob" ? eth.bob_sender : eth.alice_receiver;
+    const sw = j.sweep && typeof j.sweep === "object" ? j.sweep : {};
+    add("Swap is an ERC-20 swap with a token address", "ERC-20 token address", eth.token || "none", isErc20 && !!eth.token);
+    add("A dry run, nothing sent", "dryRun true, sent false", `dryRun ${j.dryRun}, sent ${j.sent}`, j.dryRun === true && j.sent === false);
+    add("Ethereum chain id", eth.chain_id, j.chainId, eq(j.chainId, eth.chain_id));
+    add("Lock kind", "poseidon_erc20", j.lockKind, eq(j.lockKind, "poseidon_erc20"));
+    add("Token-only sweep flag", "true", j.tokenOnly, j.tokenOnly === true);
+    add(`Sender (the swap's own Ethereum key, ${ctx.role === "bob" ? "bob_sender" : "alice_receiver"})`, own, j.from, eq(j.from, own));
+    add("Token contract called = terms.eth.token", eth.token, j.to, eq(j.to, eth.token) && eq(j.token, eth.token));
+    add("Native ETH value sent (wei)", "0", j.valueWei, eq(j.valueWei, "0"));
+    add("Payout target = ETH_PAYOUT of the settings", ctx.ethPayout, sw.payout, eq(sw.payout, ctx.ethPayout));
+    add("Payout target is not the key, HTLC contract or token contract", "none of them", eq(ctx.ethPayout, j.from) || eq(ctx.ethPayout, eth.contract) || eq(ctx.ethPayout, eth.token) ? "matches one" : "none of them", !eq(ctx.ethPayout, j.from) && !eq(ctx.ethPayout, eth.contract) && !eq(ctx.ethPayout, eth.token));
+    const w = decodeWords(j.data, SEL_ERC20_TRANSFER, 2);
+    add("Call is ERC-20 transfer(payout, amount)", SEL_ERC20_TRANSFER, w ? SEL_ERC20_TRANSFER : lc(j.data) && String(j.data).slice(0, 10), !!w);
+    const toCall = w && /^0{24}/.test(w[0]) ? "0x" + w[0].slice(24) : null;
+    const amtCall = w ? BigInt("0x" + w[1]) : null;
+    add("Recipient in transfer() calldata = ETH_PAYOUT", ctx.ethPayout, toCall, !!toCall && eq(toCall, ctx.ethPayout));
+    let tokAmt = null;
+    try {
+      tokAmt = BigInt(j.tokenAmount);
+    } catch {
+      tokAmt = null;
+    }
+    add("Token amount in transfer() calldata > 0 and matches tokenAmount", "> 0", amtCall === null ? null : amtCall.toString(), amtCall !== null && tokAmt !== null && amtCall > 0n && amtCall === tokAmt);
+    if (j.asset !== undefined) info("Token asset", j.asset);
+    feeRows(j, add, info);
+    return { rows };
+  }
+
   if (kind === "sweep_eth") {
     // live.js sweep --dry-run: the key's whole balance minus the fee goes to the payout address. The sender must be this swap's own Ethereum account, the target the user's own
     // payout address from the settings (live.js itself refuses any other than the one sealed in the swap file), and never the key itself or the HTLC contract.
@@ -111,7 +146,8 @@ function build(kind, j, ctx) {
     add("Target = the payout address of the settings (ETH_PAYOUT)", ctx.ethPayout, j.to, eq(j.to, ctx.ethPayout));
     const sw = j.sweep && typeof j.sweep === "object" ? j.sweep : {};
     add("The payout live.js read for this sweep = the target (live.js refuses unless it is the one sealed in the swap file; wallet-sweep.sh refuses before it if ETH_PAYOUT is not either)", j.to, sw.payout, eq(sw.payout, j.to));
-    add("Target is not the key itself and not the HTLC contract", "neither", eq(j.to, j.from) || eq(j.to, eth.contract) ? "one of them" : "neither", !eq(j.to, j.from) && !eq(j.to, eth.contract));
+    const badTarget = eq(j.to, j.from) || eq(j.to, eth.contract) || (eth.token && eq(j.to, eth.token));
+    add("Target is not the key itself and not the HTLC contract", "neither", badTarget ? "one of them" : "neither", !badTarget);
     let v = null;
     try {
       v = BigInt(j.valueWei);
@@ -142,54 +178,102 @@ function build(kind, j, ctx) {
     return { rows };
   }
 
+  const isErc20 = isErc20Terms(eth);
+  const expectedLockKind = isErc20 ? "poseidon_erc20" : eth.lock_kind || "sha256";
+  const wantTokenAmt = isErc20 ? (eth.token_amount ?? eth.amount_wei) : null;
   const dryOk = j.dryRun === true && j.sent === false;
   add("A dry run, nothing sent", "dryRun true, sent false", `dryRun ${j.dryRun}, sent ${j.sent}`, dryOk);
   add("Ethereum chain id", eth.chain_id, j.chainId, eq(j.chainId, eth.chain_id));
   add("Contract called", eth.contract, j.to, eq(j.to, eth.contract));
   // the kind the bundle was made for, not the kind the helper says (a helper that says "poseidon" would skip the hashlock comparison below)
-  if (kind !== "refund_eth") add("Lock kind (from the bundle)", eth.lock_kind || "sha256", j.lockKind || "sha256", eq(j.lockKind || "sha256", eth.lock_kind || "sha256"));
+  if (kind !== "refund_eth" || isErc20) add("Lock kind (from the bundle)", expectedLockKind, j.lockKind || "sha256", eq(j.lockKind || "sha256", expectedLockKind));
 
   if (kind === "lock_eth") {
     add("Sender (Bob's Ethereum address)", eth.bob_sender, j.from, eq(j.from, eth.bob_sender));
-    const wantWei = ep.amount_wei !== undefined ? String(ep.amount_wei) : null;
-    add("Amount locked (wei)", eth.amount_wei, j.valueWei, eq(j.valueWei, eth.amount_wei) && (wantWei === null || eq(j.valueWei, wantWei)));
-    const w = decodeWords(j.data, SEL_NEWLOCK, 3);
-    add("Call is newLock(hashlock, T_reveal, receiver)", SEL_NEWLOCK, w ? SEL_NEWLOCK : lc(j.data) && String(j.data).slice(0, 10), !!w);
-    const word = w ? "0x" + w[0] : null;
-    const tRevealCall = w ? BigInt("0x" + w[1]) : null;
-    const recvCall = w && /^0{24}/.test(w[2]) ? "0x" + w[2].slice(24) : null;
-    // sha256 lock: the word is H (bundle). poseidon lock: the word is the claim authority A, which only the engine's intent names here.
-    const wantWord = ep.hashlock !== undefined ? ep.hashlock : j.lockKind === "poseidon" ? null : terms && terms.hashlock;
-    let wordOk = eq(word, wantWord);
-    if (j.lockKind !== "poseidon" && terms && terms.hashlock && ep.hashlock !== undefined && !eq(ep.hashlock, terms.hashlock)) wordOk = false;
-    add(j.lockKind === "poseidon" ? "Lock word in the call (the NOID claim authority A)" : "Hashlock H in the call", wantWord, word, wordOk);
-    if ((eth.lock_kind || "sha256") === "poseidon") {
+    if (isErc20) {
+      add("Native ETH value sent (wei)", "0", j.valueWei, eq(j.valueWei, "0"));
+      add("ERC-20 token address", eth.token, j.token, eq(j.token, eth.token));
+      const wantAmt = ep.amount_wei !== undefined ? String(ep.amount_wei) : null;
+      add("Token amount locked (base units)", wantTokenAmt, j.tokenAmount, eq(j.tokenAmount, wantTokenAmt) && (wantAmt === null || eq(j.tokenAmount, wantAmt)));
+      const w = decodeWords(j.data, SEL_NEWLOCK_ERC20, 5);
+      add("Call is newLock(lockAddr, T_reveal, receiver, token, amount)", SEL_NEWLOCK_ERC20, w ? SEL_NEWLOCK_ERC20 : lc(j.data) && String(j.data).slice(0, 10), !!w);
+      const word = w ? "0x" + w[0] : null;
+      const tRevealCall = w ? BigInt("0x" + w[1]) : null;
+      const recvCall = w && /^0{24}/.test(w[2]) ? "0x" + w[2].slice(24) : null;
+      const tokenCall = w && /^0{24}/.test(w[3]) ? "0x" + w[3].slice(24) : null;
+      const amtCall = w ? BigInt("0x" + w[4]) : null;
+      const wantWord = ep.hashlock !== undefined ? ep.hashlock : null;
+      add("Lock word in the call (the NOID claim authority A)", wantWord, word, eq(word, wantWord));
       const a = authorityWord(terms);
-      add("Lock word in the call = the NOID claim authority A of the bundle (poseidon)", a, word, eq(word, a));
+      add("Lock word in the call = the NOID claim authority A of the bundle (poseidon_erc20)", a, word, eq(word, a));
+      const wantRecv = eth.alice_receiver;
+      add("Receiver in the call (Alice's Ethereum address)", wantRecv, recvCall, eq(recvCall, wantRecv) && (ep.receiver === undefined || eq(ep.receiver, wantRecv)));
+      add("Token in the call = terms.eth.token", eth.token, tokenCall, eq(tokenCall, eth.token));
+      add("Amount in the call = terms.eth.token_amount", wantTokenAmt, amtCall === null ? null : amtCall.toString(), amtCall !== null && eq(amtCall.toString(), wantTokenAmt) && (wantAmt === null || eq(amtCall.toString(), wantAmt)));
+      const wantT = ep.t_reveal !== undefined ? String(ep.t_reveal) : null;
+      add("T_reveal in the call (UNIX seconds)", wantT, tRevealCall === null ? null : tRevealCall.toString(), tRevealCall !== null && wantT !== null && tRevealCall.toString() === wantT);
+      let recomputed = null;
+      try {
+        if (w && recvCall && tokenCall && word && amtCall !== null) recomputed = erc20LockIdOf(j.from, recvCall, tokenCall, amtCall, word, tRevealCall);
+      } catch {
+        recomputed = null;
+      }
+      add("Lock id (recomputed independently, ERC-20)", recomputed, j.expectedLockId, eq(recomputed, j.expectedLockId));
+      const left = tRevealCall === null ? null : Number(tRevealCall) - now;
+      add(`T_reveal is at least ${MIN_T_REVEAL_LEFT_S / 60} min away`, `>= ${MIN_T_REVEAL_LEFT_S} s`, left === null ? null : `${left} s`, left !== null && left >= MIN_T_REVEAL_LEFT_S);
+      if (j.needsApprove !== undefined) info("ERC-20 approve needed", j.needsApprove);
+      if (j.approveGasEstimate !== undefined) info("Approve gas estimate", j.approveGasEstimate);
+      if (j.newLockGasEstimate !== undefined) info("newLock gas estimate", j.newLockGasEstimate);
+      info("Gas estimate", j.gasEstimate);
+      if (j.gasLimit !== undefined) info("Gas limit (fixed)", j.gasLimit);
+      feeRows(j, add, info);
+      if (Array.isArray(j.foreignLocksSameHashlock)) add("Locks by other senders under this hashlock", "0", j.foreignLocksSameHashlock.length, j.foreignLocksSameHashlock.length === 0);
+    } else {
+      const wantWei = ep.amount_wei !== undefined ? String(ep.amount_wei) : null;
+      add("Amount locked (wei)", eth.amount_wei, j.valueWei, eq(j.valueWei, eth.amount_wei) && (wantWei === null || eq(j.valueWei, wantWei)));
+      const w = decodeWords(j.data, SEL_NEWLOCK, 3);
+      add("Call is newLock(hashlock, T_reveal, receiver)", SEL_NEWLOCK, w ? SEL_NEWLOCK : lc(j.data) && String(j.data).slice(0, 10), !!w);
+      const word = w ? "0x" + w[0] : null;
+      const tRevealCall = w ? BigInt("0x" + w[1]) : null;
+      const recvCall = w && /^0{24}/.test(w[2]) ? "0x" + w[2].slice(24) : null;
+      // sha256 lock: the word is H (bundle). poseidon lock: the word is the claim authority A, which only the engine's intent names here.
+      const wantWord = ep.hashlock !== undefined ? ep.hashlock : j.lockKind === "poseidon" ? null : terms && terms.hashlock;
+      let wordOk = eq(word, wantWord);
+      if (j.lockKind !== "poseidon" && terms && terms.hashlock && ep.hashlock !== undefined && !eq(ep.hashlock, terms.hashlock)) wordOk = false;
+      add(j.lockKind === "poseidon" ? "Lock word in the call (the NOID claim authority A)" : "Hashlock H in the call", wantWord, word, wordOk);
+      if ((eth.lock_kind || "sha256") === "poseidon") {
+        const a = authorityWord(terms);
+        add("Lock word in the call = the NOID claim authority A of the bundle (poseidon)", a, word, eq(word, a));
+      }
+      const wantRecv = eth.alice_receiver;
+      add("Receiver in the call (Alice's Ethereum address)", wantRecv, recvCall, eq(recvCall, wantRecv) && (ep.receiver === undefined || eq(ep.receiver, wantRecv)));
+      const wantT = ep.t_reveal !== undefined ? String(ep.t_reveal) : null;
+      add("T_reveal in the call (UNIX seconds)", wantT, tRevealCall === null ? null : tRevealCall.toString(), tRevealCall !== null && wantT !== null && tRevealCall.toString() === wantT);
+      let recomputed = null;
+      try {
+        if (w && recvCall && word) recomputed = lockIdOf(j.from, recvCall, j.valueWei, word, tRevealCall);
+      } catch {
+        recomputed = null;
+      }
+      add("Lock id (recomputed independently)", recomputed, j.expectedLockId, eq(recomputed, j.expectedLockId));
+      const left = tRevealCall === null ? null : Number(tRevealCall) - now;
+      add(`T_reveal is at least ${MIN_T_REVEAL_LEFT_S / 60} min away`, `>= ${MIN_T_REVEAL_LEFT_S} s`, left === null ? null : `${left} s`, left !== null && left >= MIN_T_REVEAL_LEFT_S);
+      info("Gas estimate", j.gasEstimate);
+      if (j.gasLimit !== undefined) info("Gas limit (fixed)", j.gasLimit);
+      feeRows(j, add, info);
+      if (Array.isArray(j.foreignLocksSameHashlock)) add("Locks by other senders under this hashlock", "0", j.foreignLocksSameHashlock.length, j.foreignLocksSameHashlock.length === 0);
     }
-    const wantRecv = eth.alice_receiver;
-    add("Receiver in the call (Alice's Ethereum address)", wantRecv, recvCall, eq(recvCall, wantRecv) && (ep.receiver === undefined || eq(ep.receiver, wantRecv)));
-    const wantT = ep.t_reveal !== undefined ? String(ep.t_reveal) : null;
-    add("T_reveal in the call (UNIX seconds)", wantT, tRevealCall === null ? null : tRevealCall.toString(), tRevealCall !== null && wantT !== null && tRevealCall.toString() === wantT);
-    let recomputed = null;
-    try {
-      if (w && recvCall && word) recomputed = lockIdOf(j.from, recvCall, j.valueWei, word, tRevealCall);
-    } catch {
-      recomputed = null;
-    }
-    add("Lock id (recomputed independently)", recomputed, j.expectedLockId, eq(recomputed, j.expectedLockId));
-    const left = tRevealCall === null ? null : Number(tRevealCall) - now;
-    add(`T_reveal is at least ${MIN_T_REVEAL_LEFT_S / 60} min away`, `>= ${MIN_T_REVEAL_LEFT_S} s`, left === null ? null : `${left} s`, left !== null && left >= MIN_T_REVEAL_LEFT_S);
-    info("Gas estimate", j.gasEstimate);
-    if (j.gasLimit !== undefined) info("Gas limit (fixed)", j.gasLimit);
-    feeRows(j, add, info);
-    if (Array.isArray(j.foreignLocksSameHashlock)) add("Locks by other senders under this hashlock", "0", j.foreignLocksSameHashlock.length, j.foreignLocksSameHashlock.length === 0);
   } else if (kind === "reveal_eth") {
     add("Signer (Alice's Ethereum address)", eth.alice_receiver, j.from, eq(j.from, eth.alice_receiver));
     const wantLockId = ep.lock_id !== undefined ? ep.lock_id : ctx.replace && tick && tick.eth && tick.eth.lock ? tick.eth.lock.lock_id : undefined;
     add("Lock id", wantLockId, j.lockId, wantLockId !== undefined && eq(j.lockId, wantLockId));
-    add("Receiver of the ETH (Alice)", eth.alice_receiver, j.receiver, eq(j.receiver, eth.alice_receiver));
-    add("Amount claimed (wei)", eth.amount_wei, j.amountWei, eq(j.amountWei, eth.amount_wei));
+    add(isErc20 ? `Receiver of the ${eth.asset || "tokens"} (Alice)` : "Receiver of the ETH (Alice)", eth.alice_receiver, j.receiver, eq(j.receiver, eth.alice_receiver));
+    if (isErc20) {
+      add("ERC-20 token address", eth.token, j.token, eq(j.token, eth.token));
+      add("Amount claimed (token base units)", wantTokenAmt, j.amountWei, eq(j.amountWei, wantTokenAmt));
+    } else {
+      add("Amount claimed (wei)", eth.amount_wei, j.amountWei, eq(j.amountWei, eth.amount_wei));
+    }
     if ((j.lockKind || "sha256") === "sha256") add("Hashlock H of the lock", terms && terms.hashlock, j.hashlock, eq(j.hashlock, terms && terms.hashlock));
     else {
       // the poseidon lock word IS the NOID claim authority A: compare it with the bundle's address, decoded here (a bundle that does not decode fails)
@@ -207,7 +291,12 @@ function build(kind, j, ctx) {
   } else if (kind === "refund_eth") {
     add("Sender (Bob's Ethereum address)", eth.bob_sender, j.from, eq(j.from, eth.bob_sender));
     add("Lock id", ep.lock_id, j.lockId, ep.lock_id !== undefined && eq(j.lockId, ep.lock_id));
-    add("Amount refunded (wei)", eth.amount_wei, j.amountWei, eq(j.amountWei, eth.amount_wei));
+    if (isErc20) {
+      add("ERC-20 token address", eth.token, j.token, eq(j.token, eth.token));
+      add("Amount refunded (token base units)", wantTokenAmt, j.amountWei, eq(j.amountWei, wantTokenAmt));
+    } else {
+      add("Amount refunded (wei)", eth.amount_wei, j.amountWei, eq(j.amountWei, eth.amount_wei));
+    }
     const w = decodeWords(j.data, SEL_REFUND, 1);
     add("Call is refund(lockId) with that lock id", SEL_REFUND + (j.lockId ? String(j.lockId).slice(2) : ""), w ? SEL_REFUND + w[0] : null, !!w && eq("0x" + w[0], j.lockId));
     info("Gas estimate", j.gasEstimate);
@@ -445,4 +534,4 @@ function checkDryRun(kind, bytes, ctx) {
   return { kind, hash, rows, all_ok: allOk, parse_error: false, shown: shown(redactDeep(j)) };
 }
 
-module.exports = { checkDryRun, engineParams, decodeWords, SEL_NEWLOCK, SEL_REFUND, MIN_CUTOFF_LEFT_S, MIN_T_REVEAL_LEFT_S, shortOf };
+module.exports = { checkDryRun, engineParams, decodeWords, SEL_NEWLOCK, SEL_NEWLOCK_ERC20, SEL_ERC20_TRANSFER, SEL_REFUND, MIN_CUTOFF_LEFT_S, MIN_T_REVEAL_LEFT_S, shortOf };

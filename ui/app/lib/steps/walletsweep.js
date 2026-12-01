@@ -28,25 +28,30 @@ const { Refusal } = C;
 
 /**
  * @param {object} ctx the step context (README.md)
- * @param {"noid"|"eth"} kind
- * @param {"alice"|"bob"} [role] eth: the party whose key is swept; noid: Alice (omit it or give "alice")
- * @param {{dryRun?: boolean}} [opts]
+ * @param {"noid"|"eth"|"token"} kind
+ * @param {"alice"|"bob"} [role] eth/token: the party whose key is swept; noid: Alice (omit it or give "alice")
+ * @param {{dryRun?: boolean, tokenBalanceZero?: boolean}} [opts]
  * @returns {Promise<{code:number|null, stdout:string, stderr:string, files:string[]}>}
  */
 function walletSweep(ctx, kind, role, opts = {}) {
   return S.spendGuard("wallet-sweep", async (out, st) => {
-    S.checkOpts(opts, { dryRun: "boolean" });
-    if (kind !== "noid" && kind !== "eth") throw new Refusal(2, "usage: walletSweep(ctx, 'noid' | 'eth', role, opts)");
+    S.checkOpts(opts, { dryRun: "boolean", tokenBalanceZero: "boolean" });
+    if (kind !== "noid" && kind !== "eth" && kind !== "token") throw new Refusal(2, "usage: walletSweep(ctx, 'noid' | 'eth' | 'token', role, opts)");
     const ROLE = kind === "noid" ? "alice" : role;
     if (kind === "noid" && role !== undefined && role !== "alice") throw new Refusal(2, "the NOID sweep is Alice's");
-    if (ROLE !== "alice" && ROLE !== "bob") throw new Refusal(2, "usage: the eth sweep takes the role alice or bob");
+    if (ROLE !== "alice" && ROLE !== "bob") throw new Refusal(2, `usage: the ${kind} sweep takes the role alice or bob`);
     C.checkRole(ctx, ROLE);
-    const payMsg = C.requirePayoutSettings(ctx.settings, kind);
+    const isErc20 = ctx.settings.v === 2 || ctx.settings.eth_asset === "USDT" || ctx.settings.eth_asset === "USDC";
+    if (kind === "token" && !isErc20) throw new Refusal(2, "token sweep is only valid for an ERC-20 (USDT/USDC) swap");
+    const payMsg = C.requirePayoutSettings(ctx.settings, kind === "noid" ? "noid" : "eth");
     if (payMsg) throw new Refusal(2, payMsg);
+    if (kind === "token" && ctx.settings.eth_token && ctx.settings.eth_payout.toLowerCase() === ctx.settings.eth_token.toLowerCase()) {
+      throw new Refusal(2, "eth_payout cannot be the ERC-20 token address");
+    }
     const { ctx: pctx, pass } = S.pinPassphrase(ctx);
     C.checkTool(ctx, "swapCli");
     const F = S.requireSwapFile(ctx, ROLE, ROLE === "alice" ? "prepare" : "join");
-    if (kind === "eth") {
+    if (kind === "eth" || kind === "token") {
       C.checkTool(ctx, "liveJs");
       const feeMsg = C.checkFeeSettings(ctx.settings);
       if (feeMsg) throw new Refusal(2, feeMsg);
@@ -78,7 +83,22 @@ function walletSweep(ctx, kind, role, opts = {}) {
       return out.done(w.rc);
     }
 
-    // ---- eth: the key's address file says the payout and the role (the tool's own words)
+    // ---- strict ERC-20-before-ETH ordering guard: on ERC-20 swaps, never sweep native ETH until ERC-20 tokens are swept (marker exists) or confirmed 0
+    if (kind === "eth" && isErc20 && !dry) {
+      const tokMarker = path.join(ctx.runDir, `wallet-swept-token-${ROLE}.marker`);
+      let markerOk = false;
+      try {
+        const mst = S.io(ctx).lstatSync(tokMarker);
+        markerOk = mst.isFile() && !mst.isSymbolicLink();
+      } catch {
+        markerOk = false;
+      }
+      if (!markerOk && opts.tokenBalanceZero !== true) {
+        throw new Refusal(3, `wallet-swept-token-${ROLE}.marker is missing: sweep ERC-20 tokens first (or confirm zero token balance) before sweeping native ETH. Nothing was sent`);
+      }
+    }
+
+    // ---- eth / token: the key's address file says the payout and the role (the tool's own words)
     const ar = await C.runChild(pctx, { tool: "swapCli", args: ["ethkey", "address", F] });
     const payout = S.jsonString(ar.stdout, "payout");
     const erole = S.jsonString(ar.stdout, "role");
@@ -89,7 +109,8 @@ function walletSweep(ctx, kind, role, opts = {}) {
     out.say(`wallet-sweep: payout_swap_file ${payout}`);
     out.say(`wallet-sweep: payout_settings ${ctx.settings.eth_payout}`);
     if (payout.toLowerCase() !== ctx.settings.eth_payout.toLowerCase()) throw new Refusal(3, "eth_payout in run.json is not the payout address sealed in the swap file; nothing was sent");
-    const stem = `eth-sweep-${ROLE}-${dry ? "dry-" : ""}${N}`;
+    const prefix = kind === "token" ? "token-sweep" : "eth-sweep";
+    const stem = `${prefix}-${ROLE}-${dry ? "dry-" : ""}${N}`;
     const outName = `${stem}.json`;
     const errName = `${stem}.err`;
     const outPath = path.join(ctx.runDir, outName);
@@ -100,6 +121,7 @@ function walletSweep(ctx, kind, role, opts = {}) {
     S.emptyFile(ctx, errPath);
     S.emptyFile(ctx, emitErr);
     const args = ["sweep", "--swap", F, "--to", ctx.settings.eth_payout, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...C.feeFlags(ctx.settings)];
+    if (kind === "token") args.push("--token-only");
     if (dry) args.push("--dry-run");
     st.sender = !dry;
     const res = await C.runPipeline(pctx, {
@@ -136,7 +158,8 @@ function walletSweep(ctx, kind, role, opts = {}) {
       }
       if (!dry) {
         const m = /^[ \t]*"txHash"[ \t]*:[ \t]*"(0x[0-9a-fA-F]{64})"/m.exec(S.readText(ctx, outPath, 1024 * 1024) || "");
-        if (S.writeMarker(pctx, path.join(ctx.runDir, `wallet-swept-eth-${ROLE}.marker`), `${S.isoSeconds(ctx)}\ntxid ${m ? m[1] : "unknown"}\n`)) out.file(`wallet-swept-eth-${ROLE}.marker`);
+        const markerName = kind === "token" ? `wallet-swept-token-${ROLE}.marker` : `wallet-swept-eth-${ROLE}.marker`;
+        if (S.writeMarker(pctx, path.join(ctx.runDir, markerName), `${S.isoSeconds(ctx)}\ntxid ${m ? m[1] : "unknown"}\n`)) out.file(markerName);
       }
       out.say(`== end ${C.clock(C.nowMs(ctx), true)}`);
       return out.done(0);

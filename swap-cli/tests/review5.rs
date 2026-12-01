@@ -355,6 +355,7 @@ fn r5_4_a_second_node_that_shows_the_cancelled_lock_stops_the_abort() {
         lock_id,
         sender: p.bob_sender,
         receiver: p.alice_receiver,
+        token: None,
         amount_wei: p.amount_wei,
         hashlock: bob.public.hashlock,
         timelock: t_reveal,

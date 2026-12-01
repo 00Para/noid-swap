@@ -22,10 +22,12 @@ const { phaseChanges } = require("./looptext");
 
 const TX = /^0x[0-9a-f]{64}$/;
 const OWN_ETH_STEPS = {
-  alice: new Set(["send-reveal", "send-reveal-replace", "send-sweep-eth-alice"]),
-  bob: new Set(["send-lock", "send-refund-eth", "send-refund-eth-replace", "send-sweep-eth-bob"]),
+  alice: new Set(["send-reveal", "send-reveal-replace", "send-sweep-token-alice", "send-sweep-eth-alice"]),
+  bob: new Set(["send-lock", "send-refund-eth", "send-refund-eth-replace", "send-sweep-token-bob", "send-sweep-eth-bob"]),
 };
 const SWEEP_ID = { alice: "send-sweep-eth-alice", bob: "send-sweep-eth-bob" };
+const DRY_SWEEP_ID = { alice: "dry-sweep-eth-alice", bob: "dry-sweep-eth-bob" };
+const TOKEN_SWEEP_ID = { alice: "send-sweep-token-alice", bob: "send-sweep-token-bob" };
 const FIRST_STEP = { alice: "send-fund", bob: "send-lock" };
 const SETTLED_RE = /^settled at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/;
 const SETTLED_UNKNOWN = "settled at: time not known";
@@ -126,8 +128,40 @@ function ethTxs(records, role) {
   for (const r of records) {
     if (!r || r.phase !== "end" || !OWN_ETH_STEPS[role].has(r.action) || typeof r.tx !== "string" || !TX.test(r.tx)) continue;
     if (!/^ok \(exit 0\)/.test(String(r.result || ""))) continue;
-    if (!out.some((x) => x.hash === r.tx)) out.push({ hash: r.tx, sweep: r.action === SWEEP_ID[role], at: r.t });
+    if (!out.some((x) => x.hash === r.tx)) out.push({ hash: r.tx, sweep: r.action === SWEEP_ID[role] || r.action === TOKEN_SWEEP_ID[role], at: r.t });
   }
+  return out;
+}
+
+/** Bob's ERC-20 approve (and optional USDT reset-to-zero) transaction hashes from sent lock reports (`eth-lock-*.json`, excluding dry runs, plus `pub/eth-lock.json`). */
+function approveTxsOf(dir) {
+  const out = [];
+  if (typeof dir !== "string" || !dir) return out;
+  const seen = new Set();
+  const addFile = (file) => {
+    const j = readJson(file);
+    if (!j || typeof j !== "object" || j.dryRun === true) return;
+    for (const key of ["approveResetTxHash", "approveTxHash"]) {
+      const h = typeof j[key] === "string" ? j[key].toLowerCase() : null;
+      if (h && TX.test(h) && !seen.has(h)) {
+        seen.add(h);
+        out.push({ hash: h, sweep: false, approve: true, at: null });
+      }
+    }
+  };
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).slice(0, 5000);
+  } catch {
+    names = [];
+  }
+  let n = 0;
+  for (const name of names.sort()) {
+    if (!/^eth-lock-(?!dry-)[0-9A-Za-z]+\.json$/.test(name)) continue;
+    if (++n > MAX_FILES) break;
+    addFile(path.join(dir, name));
+  }
+  addFile(path.join(dir, "pub", "eth-lock.json"));
   return out;
 }
 
@@ -250,17 +284,27 @@ function createSettlement(o = {}) {
   }
 
   function view(i) {
-    const out = { state: "none", complete: false, sweep_done: false, sweep_sent: false, fees: null, receipts_pending: 0, receipts_failed: false, time_min: null, settled_at: null, left_wei: null };
+    const out = { state: "none", complete: false, sweep_done: false, token_sweep_done: false, eth_sweep_dust: false, sweep_sent: false, fees: null, receipts_pending: 0, receipts_failed: false, time_min: null, settled_at: null, left_wei: null };
     try {
       const role = i.role;
       if (role !== "alice" && role !== "bob") return out;
       const records = i.audit.all();
+      const s = i.settings;
+      const isErc20 = !!(s && (s.v === 2 || s.eth_asset === "USDT" || s.eth_asset === "USDC"));
       const markerName = `wallet-swept-eth-${role}.marker`;
       out.sweep_done = !!(i.marker && i.marker(markerName));
+      out.token_sweep_done = isErc20 && !!(i.marker && i.marker(`wallet-swept-token-${role}.marker`));
+      const ethSweepAll = records.filter((r) => r && (r.action === SWEEP_ID[role] || r.action === DRY_SWEEP_ID[role]));
+      const lastEth = ethSweepAll[ethSweepAll.length - 1] || null;
+      out.eth_sweep_dust = !out.sweep_done && !!lastEth && lastEth.phase === "end" && /^nothing to sweep\b/.test(String(lastEth.result || ""));
+      // On ERC-20 swaps where principal is USDT/USDC, confirmed dust ETH after token sweep (or for Bob) finishes the sweep phase.
+      // Native ETH behavior stays untouched: native ETH Alice holds her swap principal in ETH and is never complete on dust.
+      const erc20EthDustSettled = isErc20 && out.eth_sweep_dust && (role === "bob" || out.token_sweep_done);
+      const ethSweepSatisfied = out.sweep_done || erc20EthDustSettled;
       // the sweep is started and has no clean end yet: "sending to your own address now"
-      const sweepRecs = records.filter((r) => r && r.action === SWEEP_ID[role]);
+      const sweepRecs = records.filter((r) => r && (r.action === SWEEP_ID[role] || (isErc20 && !out.token_sweep_done && r.action === TOKEN_SWEEP_ID[role])));
       const last = sweepRecs[sweepRecs.length - 1];
-      out.sweep_sent = !out.sweep_done && !!last && (last.phase === "start" || (last.phase === "end" && !/^refused, nothing sent\b/.test(String(last.result || ""))));
+      out.sweep_sent = !ethSweepSatisfied && !!last && (last.phase === "start" || (last.phase === "end" && !/^(?:refused, nothing sent|nothing to sweep)\b/.test(String(last.result || ""))));
       // time: from the first deposit step to the settled note
       const start = records.find((r) => r && r.action === FIRST_STEP[role] && r.phase === "start");
       let settledMs = null;
@@ -274,10 +318,12 @@ function createSettlement(o = {}) {
       const phase = i.run && i.run.roles && i.run.roles[role] && i.run.roles[role].tick ? i.run.roles[role].tick.phase_after : null;
       if (phase !== "done") return out;
       out.state = "reading";
-      out.complete = role === "bob" ? true : out.sweep_done;
-      // fees
-      const s = i.settings;
+      out.complete = role === "bob" ? true : isErc20 ? out.token_sweep_done && ethSweepSatisfied : out.sweep_done;
+      // fees (include ERC-20 approve / reset txs for Bob and token sweep tx for either role)
       const txs = ethTxs(records, role);
+      if (role === "bob" && typeof i.dir === "string" && i.dir) {
+        for (const a of approveTxsOf(i.dir)) if (!txs.some((x) => x.hash === a.hash)) txs.push(a);
+      }
       const rpc = s && s.eth_rpc;
       let pending = 0;
       let ethFee = 0n;
@@ -291,17 +337,21 @@ function createSettlement(o = {}) {
       }
       out.receipts_pending = pending;
       const noid = noidFeeOf(i.dir, role);
-      // every part known: the receipts are read, the NOID fee is known and, for the role's own sweep, it has been made
-      if (pending === 0 && noid.known && out.sweep_done && s) {
-        const bp = L.share(ethFee, s.amount_wei, noid.micro, s.amount_micronoid);
+      // every part known: the receipts are read, the NOID fee is known and, for the role's own sweep, it has been made (or confirmed dust ETH after ERC-20 token sweep)
+      const sweepReadyForFees = isErc20 ? (role === "bob" ? ethSweepSatisfied : out.token_sweep_done && ethSweepSatisfied) : out.sweep_done;
+      if (pending === 0 && noid.known && sweepReadyForFees && s) {
+        const bp = L.share(ethFee, s.amount_wei, noid.micro, s.amount_micronoid, { asset: (s && s.eth_asset) || "ETH" });
         out.fees = { eth_wei: ethFee.toString(), noid_micro: noid.micro.toString(), share_bp: bp };
         out.state = "ready";
       }
       // what is left in the swap's key after the sweep: only from a wallet status read after it
       const ws = i.walletStatus || null;
-      const sweepEnd = sweepRecs.filter((r) => r.phase === "end" && /^ok \(exit 0\)/.test(String(r.result || ""))).pop();
+      const ethSweepRecs = records.filter((r) => r && r.action === SWEEP_ID[role]);
+      const sweepEnd = ethSweepRecs.filter((r) => r.phase === "end" && /^ok \(exit 0\)/.test(String(r.result || ""))).pop();
       const sweepAt = sweepEnd ? parseT(sweepEnd.t) : null;
-      if (out.sweep_done && ws && ws.ok === true && ws.eth && typeof ws.at_ms === "number" && sweepAt !== null && ws.at_ms > sweepAt && /^[0-9]{1,40}$/.test(String(ws.eth.balance_wei)) && BigInt(ws.eth.balance_wei) > 0n) out.left_wei = String(ws.eth.balance_wei);
+      const dustAt = erc20EthDustSettled && lastEth ? parseT(lastEth.t) : null;
+      const refAt = out.sweep_done ? sweepAt : dustAt;
+      if ((out.sweep_done || erc20EthDustSettled) && ws && ws.ok === true && ws.eth && typeof ws.at_ms === "number" && refAt !== null && ws.at_ms > refAt && /^[0-9]{1,40}$/.test(String(ws.eth.balance_wei)) && BigInt(ws.eth.balance_wei) > 0n) out.left_wei = String(ws.eth.balance_wei);
     } catch {
       /* what could not be read stays out of the answer */
     }
@@ -326,4 +376,4 @@ function createSettlement(o = {}) {
   return { view, settledNote, receipts };
 }
 
-module.exports = { createSettlement, ethTxs, noidFeeOf, doneTimeFromLoop, fetchReceipt, readLimited, readCache, CACHE_FILE, SETTLED_UNKNOWN };
+module.exports = { createSettlement, ethTxs, approveTxsOf, noidFeeOf, doneTimeFromLoop, fetchReceipt, readLimited, readCache, CACHE_FILE, SETTLED_UNKNOWN };

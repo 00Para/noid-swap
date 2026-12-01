@@ -18,8 +18,11 @@
   const V = () => window.NoidView;
   const A = () => window.NoidActions;
   const ic = (name) => (H && H.icon ? H.icon(name) : null);
+  const ASSET_LABELS = { ETH: "ETH (native Ether)", USDT: "USDT (Tether ERC-20)", USDC: "USDC (Circle ERC-20)" };
   const trimFrac = (s) => (String(s).includes(".") ? String(s).replace(/0+$/, "").replace(/\.$/, "") : String(s));
-  const coinText = (s) => String(s).split(/\b(NOID|ETH)\b/).map((p) => (p === "NOID" ? H.el("span", { class: "c-noid", text: p }) : p === "ETH" ? H.el("span", { class: "c-eth", text: p }) : p));
+  const coinClass = (p) => (p === "NOID" ? "c-noid" : p === "USDT" ? "c-usdt" : p === "USDC" ? "c-usdc" : "c-eth");
+  const coinText = (s) => String(s).split(/\b(NOID|ETH|USDT|USDC)\b/).map((p) => (p === "NOID" || p === "ETH" || p === "USDT" || p === "USDC" ? H.el("span", { class: coinClass(p), text: p }) : p));
+  const swapAssetWords = (s, asset) => (asset === "USDT" || asset === "USDC" ? String(s).replace(/0\.001 ETH/g, `25 ${asset}`).replace(/\bETH\b/g, asset) : String(s));
   const btn = (label, onclick, o = {}) => H.el("button", { type: "button", class: (o.big ? "btn" : "btn sm") + (o.primary ? " primary" : "") + (o.ghost ? " ghost" : ""), disabled: o.disabled ? true : null, title: o.title || null, onclick }, label);
 
   // ------------------------------------------------------------------ transport (the practice routes only)
@@ -33,7 +36,7 @@
   const errorText = (r) => (r.json && typeof r.json.error === "string" && r.json.error) || `HTTP ${r.status}`;
 
   // what the person last pressed went wrong: shown once, under the card's move, until the next redraw that is not a poll
-  let ui = { msg: null, role: "alice", scenario: "settled", ticks: {}, typed: "", matched: false, key: "" };
+  let ui = { msg: null, role: "alice", scenario: "settled", asset: "ETH", ticks: {}, typed: "", matched: false, key: "" };
 
   async function post(path, body) {
     const r = await request("POST", path, body);
@@ -41,7 +44,7 @@
     if (typeof H.reload === "function") await H.reload(true);
     return r;
   }
-  const startRun = (scenario, role) => post("/api/practice/start", { scenario, role });
+  const startRun = (scenario, role, asset) => post("/api/practice/start", asset && asset !== "ETH" ? { scenario, role, asset } : { scenario, role });
   const act = (id, move, extra) => post("/api/practice/act", { id, act: move, ...(extra || {}) });
   const skip = (id) => post("/api/practice/skip", { id });
   const endRun = (id) => request("POST", "/api/practice/end", { id });
@@ -61,29 +64,53 @@
     const roleBox = el("fieldset", { class: "pr-fs" }, el("legend", { text: "Which side do you play?" }));
     const scBox = el("fieldset", { class: "pr-fs" }, el("legend", { text: "Which scenario?" }));
     const descs = {};
+    const bobLabel = { node: null, base: "You sell ETH" };
     const sync = () => {
-      for (const s of data.scenarios || []) if (descs[s.id]) descs[s.id].textContent = s[ui.role] || "";
+      if (bobLabel.node) bobLabel.node.textContent = ui.asset === "USDT" || ui.asset === "USDC" ? `You sell ${ui.asset}` : bobLabel.base;
+      for (const s of data.scenarios || []) if (descs[s.id]) descs[s.id].textContent = swapAssetWords(s[ui.role] || "", ui.asset);
     };
+    let assetField = null;
+    if (Array.isArray(data.assets) && data.assets.length > 1) {
+      if (!data.assets.includes(ui.asset)) ui.asset = data.assets[0];
+      const sel = el(
+        "select",
+        { id: "pr-asset", name: "pr-asset", "aria-label": "Ethereum asset" },
+        ...data.assets.map((a) => el("option", { value: a, selected: ui.asset === a ? true : null, text: ASSET_LABELS[a] || a }))
+      );
+      sel.value = ui.asset;
+      sel.addEventListener("change", () => {
+        ui.asset = sel.value;
+        sync();
+      });
+      assetField = el("div", { class: "field pr-asset" }, el("label", { for: "pr-asset", text: "Ethereum asset" }), sel);
+    }
     for (const r of data.roles || []) {
       const input = el("input", { type: "radio", name: "pr-role", id: `pr-role-${r.id}`, value: r.id, checked: ui.role === r.id ? true : null });
       input.addEventListener("change", () => {
         ui.role = r.id;
         sync();
       });
-      roleBox.appendChild(el("label", { class: "pr-opt", for: `pr-role-${r.id}` }, input, el("span", { class: "t" }, el("strong", { text: r.label }))));
+      const strong = el("strong", { text: r.label });
+      if (r.id === "bob") {
+        bobLabel.node = strong;
+        bobLabel.base = r.label;
+      }
+      roleBox.appendChild(el("label", { class: "pr-opt", for: `pr-role-${r.id}` }, input, el("span", { class: "t" }, strong)));
     }
     for (const s of data.scenarios || []) {
       const input = el("input", { type: "radio", name: "pr-scenario", id: `pr-sc-${s.id}`, value: s.id, checked: ui.scenario === s.id ? true : null });
       input.addEventListener("change", () => {
         ui.scenario = s.id;
       });
-      const d = el("span", { class: "d dim", text: s[ui.role] || "" });
+      const d = el("span", { class: "d dim", text: swapAssetWords(s[ui.role] || "", ui.asset) });
       descs[s.id] = d;
       scBox.appendChild(el("label", { class: "pr-opt", for: `pr-sc-${s.id}` }, input, el("span", { class: "t" }, el("strong", { text: s.title }), d)));
     }
+    sync();
+    if (assetField) root.appendChild(assetField);
     root.appendChild(roleBox);
     root.appendChild(scBox);
-    root.appendChild(el("div", { class: "row" }, btn("Start the practice", () => h.start(ui.scenario, ui.role), { primary: true, big: true })));
+    root.appendChild(el("div", { class: "row" }, btn("Start the practice", () => h.start(ui.scenario, ui.role, ui.asset), { primary: true, big: true })));
     if (ui.msg) root.appendChild(el("p", { class: "attn", role: "alert", text: ui.msg }));
     return root;
   }
@@ -190,7 +217,7 @@
   /** The plan the real card's `draw` takes, from the practice's own card (data only). */
   function planOf(d, view) {
     const c = d.card;
-    return { drawn: true, kind: c.kind, tone: c.tone, stage: c.stage, headline: c.headline, status: c.status, reasons: [], action: { kind: "none" }, safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false, lockBy: null, late: null, noticeInfo: false }, timesNote: null, statusAddr: null, bobLock: null, claims: {}, foot: c.foot, done: c.done || null, picture: null, forceOpen: false, lookSig: "", view, role: d.role, recordClose: false, sweepPending: false };
+    return { drawn: true, kind: c.kind, tone: c.tone, stage: c.stage, asset: d.asset || "ETH", headline: c.headline, status: c.status, reasons: [], action: { kind: "none" }, safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false, lockBy: null, late: null, noticeInfo: false }, timesNote: null, statusAddr: null, bobLock: null, claims: {}, foot: c.foot, done: c.done || null, picture: null, forceOpen: false, lookSig: "", view, role: d.role, recordClose: false, sweepPending: false };
   }
 
   function cardNode(d, view) {
@@ -227,12 +254,22 @@
     const L = V().legsFor ? V().legsFor(view, d.role, { about: () => null }) : null;
     if (!L) return [];
     const t = (d.payload && d.payload.terms) || {};
+    const asset = (d && (d.asset === "USDT" || d.asset === "USDC") ? d.asset : null) || (t.eth && (t.eth.asset === "USDT" || t.eth.asset === "USDC") ? t.eth.asset : "ETH");
+    const isErc20 = asset === "USDT" || asset === "USDC";
     const noid = t.amount_micronoid !== undefined ? trimFrac(V().noidText(t.amount_micronoid)) : null;
-    const eth = t.eth && t.eth.amount_wei !== undefined ? trimFrac(V().ethText(t.eth.amount_wei)) : null;
+    const quote = isErc20
+      ? t.eth && t.eth.token_amount !== undefined && V().tokenText
+        ? trimFrac(V().tokenText(t.eth.token_amount, t.eth.token_decimals || 6))
+        : null
+      : t.eth && t.eth.amount_wei !== undefined
+        ? trimFrac(V().ethText(t.eth.amount_wei))
+        : null;
     const leg = (l, caption) => {
-      const c = l.coin;
-      const num = c === "noid" ? noid : eth;
-      return el("div", { class: `tk-leg ${c}` }, el("p", { class: "k" }, el("span", { text: caption }), el("span", { text: c === "noid" ? "on Parano1d" : "on Ethereum" })), num ? el("p", { class: "v" }, H.coinGlyph ? H.coinGlyph(c) : null, el("span", { class: "num", text: num }), el("span", { class: "tic", text: c === "noid" ? "NOID" : "ETH" })) : null, el("div", { class: `lockline ${LINE_OF[l.state] || "none"}`, "aria-hidden": "true" }), el("p", { class: "st" }, l.state === "closed" ? ic("check") : null, el("span", { text: l.words })), l.note ? el("p", { class: "note", text: l.note }) : null);
+      const isNoid = l.coin === "noid";
+      const c = isNoid ? "noid" : asset.toLowerCase();
+      const num = isNoid ? noid : quote;
+      const tic = isNoid ? "NOID" : asset;
+      return el("div", { class: `tk-leg ${c}` }, el("p", { class: "k" }, el("span", { text: caption }), el("span", { text: isNoid ? "on Parano1d" : "on Ethereum" })), num ? el("p", { class: "v" }, H.coinGlyph ? H.coinGlyph(c) : null, el("span", { class: "num", text: num }), el("span", { class: "tic", text: tic })) : null, el("div", { class: `lockline ${LINE_OF[l.state] || "none"}`, "aria-hidden": "true" }), el("p", { class: "st" }, l.state === "closed" ? ic("check") : null, el("span", { text: l.words })), l.note ? el("p", { class: "note", text: l.note }) : null);
     };
     return [leg(L.give, "You give"), el("div", { class: "tk-key" + (L.public ? " public" : "") }, el("i", { "aria-hidden": "true" }), L.public ? el("span", { text: "secret revealed" }) : null), leg(L.get, "You get"), el("p", { class: "tk-trust", text: "Practice: the amounts are made up and nothing is locked anywhere." })];
   }
@@ -255,7 +292,7 @@
       el("p", { class: "plain", text: s.title }),
       el("ul", { class: "fold-list" }, ...s.lines.map((l) => el("li", { text: l }))),
       el("p", { class: "plain dim", text: s.more }),
-      el("div", { class: "row" }, btn("Practice again", () => h.start(d.scenario.id, d.role), { primary: true }), btn("Another scenario", () => h.chooser()), btn("Leave practice", () => h.leave(), { ghost: true })),
+      el("div", { class: "row" }, btn("Practice again", () => h.start(d.scenario.id, d.role, d.asset || "ETH"), { primary: true }), btn("Another scenario", () => h.chooser()), btn("Leave practice", () => h.leave(), { ghost: true })),
       ui.msg ? el("p", { class: "attn", role: "alert", text: ui.msg }) : null
     );
   }
@@ -299,7 +336,7 @@
   function signature(data) {
     if (!data) return "none";
     const d = data.session;
-    return JSON.stringify(d ? { id: d.id, e: d.entry, p: d.position, f: d.finished, a: d.action, c: d.card, w: d.wait ? d.wait.real_text : null, m: ui.msg } : { s: data.scenarios, m: ui.msg });
+    return JSON.stringify(d ? { id: d.id, asset: d.asset || "ETH", e: d.entry, p: d.position, f: d.finished, a: d.action, c: d.card, w: d.wait ? d.wait.real_text : null, m: ui.msg } : { s: data.scenarios, assets: data.assets, m: ui.msg });
   }
 
   /** Once a second: the wait's count, from the server's own figure and the page's clock; at zero the page asks again (the server ends the wait). */
@@ -320,7 +357,7 @@
 
   /** The player's choice goes back to the first scenario after a run. */
   function reset() {
-    ui = { msg: null, role: "alice", scenario: "settled", ticks: {}, typed: "", matched: false, key: "" };
+    ui = { msg: null, role: "alice", scenario: "settled", asset: "ETH", ticks: {}, typed: "", matched: false, key: "" };
   }
 
   window.NoidPractice = {
