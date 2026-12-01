@@ -23,7 +23,7 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const ARTIFACTS_DIR = path.resolve(__dirname, "..", "artifacts");
 const SCRIPT_PATH = path.resolve(__dirname, "..", "scripts", "deploy-erc20.js");
 
-const PINNED_ERC20_CODE_HASH = "0x65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804";
+const PINNED_ERC20_CODE_HASH = "0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
 const LOCAL_USDT = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 const LOCAL_USDC = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 

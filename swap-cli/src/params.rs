@@ -655,12 +655,12 @@ pub const HTLC_POSEIDON_V2_CODE_HASH: [u8; 32] = [
 ];
 
 /// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20.sol` (the artifact's `deployedBytecode`, 16,944 bytes, Hardhat with
-/// solc 0.8.24, optimizer 200, `cancun`), `0x65d50070..a7804`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
+/// solc 0.8.24, optimizer 200, `cancun`), `0xb9237752..dd624`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
 /// kind (zero constructor args and zero immutables, so runtime bytecode is identical across mainnet, Sepolia and local Hardhat).
 /// A unit test compares it with the local artifact whenever `eth/artifacts` has been compiled.
 pub const HTLC_POSEIDON_ERC20_CODE_HASH: [u8; 32] = [
-    0x65, 0xd5, 0x00, 0x70, 0x1b, 0xc7, 0x0b, 0x5d, 0xeb, 0xdc, 0xf4, 0x16, 0xe7, 0x17, 0x14, 0x54,
-    0x62, 0x12, 0x0e, 0x62, 0xc6, 0x44, 0x3e, 0xa1, 0x3d, 0xb4, 0x7e, 0xd3, 0xa6, 0x5a, 0x78, 0x04,
+    0xb9, 0x23, 0x77, 0x52, 0xa1, 0xea, 0xca, 0x85, 0xe0, 0xd0, 0x7a, 0x24, 0xd9, 0x86, 0x1a, 0x63,
+    0x52, 0x2b, 0x74, 0xac, 0xeb, 0x02, 0x11, 0x26, 0x81, 0x23, 0xde, 0x1f, 0x84, 0x0d, 0xd6, 0x24,
 ];
 
 /// The code hash a swap file of this `(lock_kind, asset)` pair must pin.
@@ -1303,7 +1303,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH),
-            "65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804"
+            "b9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624"
         );
         assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_CODE_HASH);
         assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH);

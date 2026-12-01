@@ -30,7 +30,7 @@
   const ERC20_GAS = Object.freeze({
     approve: Object.freeze({ measured: 128275n, ceiling: 200000n }),
     lock: Object.freeze({ measured: 811022n, ceiling: 1000000n }),
-    reveal: Object.freeze({ measured: 811095n, ceiling: 1200000n }),
+    reveal: Object.freeze({ measured: 811095n, ceiling: 1500000n }),
     refund: Object.freeze({ measured: 160000n, ceiling: 300000n }),
     erc20Sweep: Object.freeze({ measured: 130000n, ceiling: 300000n }),
     ethSweep: Object.freeze({ measured: 25202n, ceiling: 300000n }),

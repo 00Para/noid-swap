@@ -75,15 +75,17 @@ contract HTLCPoseidonERC20 {
     address public constant LOCAL_USDC = 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512;
 
     /// @notice Minimum gas that must remain when claim() reaches the Poseidon2b permutation
-    ///         (checked after the cheap validations). Covers the permutation (~430k), storage
-    ///         writes and event (~50k), and a cold proxied ERC-20 transfer to a zero-balance
-    ///         receiver (~65k-80k on mainnet USDC/USDT) with ample margin for 63/64 forwarding
-    ///         and future proxy/gas repricing.
-    uint256 public constant MIN_CLAIM_GAS = 650_000;
+    ///         (checked after the cheap validations). Covers the permutation, storage writes and
+    ///         event (including EIP-8037 state-creation repricing on `l.preimage`), and a cold
+    ///         proxied ERC-20 transfer to a zero-balance receiver (~811k-827k measured on Sepolia
+    ///         under EIP-8037 with direct USDT; ~900k-1.0M worst-case with proxied USDC/USDT) plus
+    ///         63/64 subcall forwarding margin so claim() fails fast with InsufficientGas() instead
+    ///         of reverting inside _safeTransfer after publishing the secret in calldata.
+    uint256 public constant MIN_CLAIM_GAS = 1_050_000;
 
     /// @notice Recommended transaction gas limit for claim(): MIN_CLAIM_GAS plus intrinsic cost,
-    ///         worst-case 0xff calldata, cold lock/reentrancy storage reads (~36k), plus margin.
-    uint256 public constant RECOMMENDED_CLAIM_GAS_LIMIT = 800_000;
+    ///         worst-case 0xff calldata, cold lock/reentrancy storage reads (~40k), plus margin.
+    uint256 public constant RECOMMENDED_CLAIM_GAS_LIMIT = 1_250_000;
 
     mapping(bytes32 => Lock) private _locks;
 

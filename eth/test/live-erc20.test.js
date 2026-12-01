@@ -9,7 +9,7 @@
  * On each fresh Hardhat chain (after hardhat_reset):
  *   - Account #0 nonce 0 deploys NoReturnToken -> LOCAL_USDT (0x5FbDB2315678afecb367f032d93F642f64180aa3)
  *   - Account #0 nonce 1 deploys MockERC20     -> LOCAL_USDC (0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512)
- *   - Account #0 nonce 2 deploys HTLCPoseidonERC20 (codeHash 0x65d50070...5a7804)
+ *   - Account #0 nonce 2 deploys HTLCPoseidonERC20 (codeHash 0xb9237752...0dd624)
  */
 const chai = require("chai");
 chai.config.truncateThreshold = 0;
@@ -30,7 +30,7 @@ const { live } = require("./helpers/live-module");
 const HOUR = 3600;
 const GWEI = 10n ** 9n;
 const SCRIPT = path.join(__dirname, "..", "scripts", "live.js");
-const PINNED_ERC20_HASH = "0x65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804";
+const PINNED_ERC20_HASH = "0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
 const LOCAL_USDT = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 const LOCAL_USDC = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 
@@ -291,7 +291,7 @@ describe("live.js with the poseidon_erc20 lock kind (HTLCPoseidonERC20: USDT + U
   describe("constants, allowlist, lockId, parseArgs, explain, and approvalText v2", () => {
     it("exports frozen constants, allowlist, and code hash matching HTLCPoseidonERC20.sol byte-for-byte", async () => {
       expect(live.artifactCodeHash("poseidon_erc20")).to.equal(PINNED_ERC20_HASH);
-      expect(live.POSEIDON_ERC20_CLAIM_GAS_LIMIT).to.equal(1_200_000n);
+      expect(live.POSEIDON_ERC20_CLAIM_GAS_LIMIT).to.equal(1_500_000n);
       expect(live.APPROVE_GAS_RESERVE).to.equal(200_000n);
       expect(live.LOCK_GAS_RESERVE.poseidon_erc20).to.equal(1_000_000n);
       expect(live.REFUND_GAS_RESERVE.poseidon_erc20).to.equal(300_000n);
@@ -560,10 +560,10 @@ describe("live.js with the poseidon_erc20 lock kind (HTLCPoseidonERC20: USDT + U
       });
       const rAlice0 = await live.reserve(provider, alice.w, { role: "alice", swap: aliceSwapClaim, gasPriceGwei: "10" });
       expect(rAlice0.lockKind).to.equal("poseidon_erc20");
-      expect(rAlice0.claimGasLimit).to.equal("1200000");
+      expect(rAlice0.claimGasLimit).to.equal("1500000");
       expect(rAlice0.erc20SweepGasCeiling).to.equal("300000");
       expect(rAlice0.ethSweepGasReserve).to.equal("30000");
-      expect(rAlice0.gasTotal).to.equal("1530000");
+      expect(rAlice0.gasTotal).to.equal("1830000");
       expect(rAlice0.token).to.equal(LOCAL_USDT);
       expect(rAlice0.asset).to.equal("usdt");
       expect(rAlice0.covered).to.equal(false);
@@ -576,7 +576,7 @@ describe("live.js with the poseidon_erc20 lock kind (HTLCPoseidonERC20: USDT + U
       // Alice claim --dry-run (no secret)
       const dryClaim = await live.claim(provider, alice.w, { swap: aliceSwapClaim, dryRun: true, gasPriceGwei: "10" });
       expect(dryClaim.dryRun).to.equal(true);
-      expect(dryClaim.gasLimit).to.equal("1200000");
+      expect(dryClaim.gasLimit).to.equal("1500000");
       expect(dryClaim.token).to.equal(LOCAL_USDT);
       expect(dryClaim.asset).to.equal("usdt");
 

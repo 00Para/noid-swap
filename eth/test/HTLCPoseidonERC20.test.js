@@ -32,7 +32,7 @@ const V_PUBLISHED = vec(2); // 00 01 .. 1f -> o1lqvrmv...9xw2
 const V_OTHER = vec(5000);
 
 const PINNED_V2_CODE_HASH = "0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3";
-const PINNED_ERC20_CODE_HASH = "0x65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804";
+const PINNED_ERC20_CODE_HASH = "0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
 
 const EXPECTED_CONSTANTS = {
   MAINNET_USDT: "0xdAC17F958D2ee523a2206206994597C13D831ec7",
@@ -376,7 +376,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
 
       // Third-party claim pays fixed receiver bob
       const bobBefore = await usdt.balanceOf(bob.address);
-      const claimTx = await htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 800_000 });
+      const claimTx = await htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 1_250_000 });
       await expect(claimTx).to.emit(htlc, "Claimed").withArgs(lockId, V_PUBLISHED.secret);
       expect(await usdt.balanceOf(bob.address)).to.equal(bobBefore + amount);
       expect(await usdt.balanceOf(htlcAddr)).to.equal(0n);
@@ -415,7 +415,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       const { lockId } = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDC, V_PUBLISHED.addr, bob.address);
       expect(await usdc.balanceOf(htlcAddr)).to.equal(amount);
 
-      const tx = await htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 800_000 });
+      const tx = await htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 1_250_000 });
       await expect(tx).to.emit(htlc, "Claimed").withArgs(lockId, V_PUBLISHED.secret);
       expect(await usdc.balanceOf(bob.address)).to.equal(bobBefore + amount);
       expect(await usdc.balanceOf(htlcAddr)).to.equal(0n);
@@ -595,7 +595,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       const { lockId } = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDC, V_PUBLISHED.addr, bob.address, { delta: HOUR });
       await weird.setMode(1);
       await expect(
-        htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 800_000 })
+        htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 1_250_000 })
       ).to.be.revertedWithCustomError(htlc, "TransferFailed");
       expect((await htlc.getLock(lockId)).claimed).to.equal(false);
 
@@ -616,22 +616,22 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       const a = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDC, V_OTHER.addr, bob.address);
       const b = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDC, sha, bob.address);
 
-      await expect(htlc.connect(bob).claim(a.lockId, V_ONES.secret, { gasLimit: 800_000 })).to.be.revertedWithCustomError(
+      await expect(htlc.connect(bob).claim(a.lockId, V_ONES.secret, { gasLimit: 1_250_000 })).to.be.revertedWithCustomError(
         htlc,
         "InvalidPreimage"
       );
-      await expect(htlc.connect(bob).claim(b.lockId, V_OTHER.secret, { gasLimit: 800_000 })).to.be.revertedWithCustomError(
+      await expect(htlc.connect(bob).claim(b.lockId, V_OTHER.secret, { gasLimit: 1_250_000 })).to.be.revertedWithCustomError(
         htlc,
         "InvalidPreimage"
       );
-      await expect(htlc.claim(ethers.id("nope"), V_OTHER.secret, { gasLimit: 800_000 })).to.be.revertedWithCustomError(
+      await expect(htlc.claim(ethers.id("nope"), V_OTHER.secret, { gasLimit: 1_250_000 })).to.be.revertedWithCustomError(
         htlc,
         "LockNotFound"
       );
       expect((await htlc.getLock(a.lockId)).claimed).to.equal(false);
 
-      await htlc.connect(bob).claim(a.lockId, V_OTHER.secret, { gasLimit: 800_000 });
-      await expect(htlc.connect(bob).claim(a.lockId, V_OTHER.secret, { gasLimit: 800_000 })).to.be.revertedWithCustomError(
+      await htlc.connect(bob).claim(a.lockId, V_OTHER.secret, { gasLimit: 1_250_000 });
+      await expect(htlc.connect(bob).claim(a.lockId, V_OTHER.secret, { gasLimit: 1_250_000 })).to.be.revertedWithCustomError(
         htlc,
         "AlreadyClaimed"
       );
@@ -641,12 +641,12 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       await need(2);
       const a = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDT, V_ZERO.addr, bob.address);
       await setNextTimestamp(a.timelock - 1);
-      await htlc.connect(bob).claim(a.lockId, V_ZERO.secret, { gasLimit: 800_000 });
+      await htlc.connect(bob).claim(a.lockId, V_ZERO.secret, { gasLimit: 1_250_000 });
       expect((await htlc.getLock(a.lockId)).claimed).to.equal(true);
 
       const b = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDC, V_ONES.addr, bob.address, { delta: HOUR });
       await setNextTimestamp(b.timelock);
-      await expect(htlc.connect(bob).claim(b.lockId, V_ZERO.secret, { gasLimit: 800_000 })).to.be.revertedWithCustomError(
+      await expect(htlc.connect(bob).claim(b.lockId, V_ZERO.secret, { gasLimit: 1_250_000 })).to.be.revertedWithCustomError(
         htlc,
         "TimelockExpired"
       );
@@ -669,7 +669,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
 
       await expect(htlc.connect(alice).refund(a.lockId)).to.emit(htlc, "Refunded").withArgs(a.lockId);
       await expect(htlc.connect(alice).refund(a.lockId)).to.be.revertedWithCustomError(htlc, "AlreadyRefunded");
-      await expect(htlc.connect(bob).claim(a.lockId, V_OTHER.secret, { gasLimit: 800_000 })).to.be.revertedWithCustomError(
+      await expect(htlc.connect(bob).claim(a.lockId, V_OTHER.secret, { gasLimit: 1_250_000 })).to.be.revertedWithCustomError(
         htlc,
         "AlreadyRefunded"
       );
@@ -677,7 +677,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
 
       // Refund after claim -> AlreadyClaimed
       const b = await lockToken(EXPECTED_CONSTANTS.LOCAL_USDT, V_PUBLISHED.addr, bob.address, { delta: HOUR });
-      await htlc.connect(bob).claim(b.lockId, V_PUBLISHED.secret, { gasLimit: 800_000 });
+      await htlc.connect(bob).claim(b.lockId, V_PUBLISHED.secret, { gasLimit: 1_250_000 });
       await increaseTime(HOUR + 1);
       await expect(htlc.connect(alice).refund(b.lockId)).to.be.revertedWithCustomError(htlc, "AlreadyClaimed");
     });
@@ -689,7 +689,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       const to = await htlc.getAddress();
       const send = async (data) => {
         try {
-          const tx = await carol.sendTransaction({ to, data, gasLimit: 800_000 });
+          const tx = await carol.sendTransaction({ to, data, gasLimit: 1_250_000 });
           await tx.wait();
           return "ok";
         } catch (e) {
@@ -739,7 +739,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       // 2. Re-enter claim() during claim's transfer -> rejected with Reentrancy(), paid exactly once
       const bobBefore = await reTok.balanceOf(bob.address);
       await reTok.arm(htlcAddr, claimData1, false, true, false);
-      await htlc.connect(carol).claim(id1, V_PUBLISHED.secret, { gasLimit: 800_000 });
+      await htlc.connect(carol).claim(id1, V_PUBLISHED.secret, { gasLimit: 1_250_000 });
       expect(await reTok.attempts()).to.equal(1n);
       expect(await reTok.successes()).to.equal(0n);
       expect(await reTok.lastRevertData()).to.equal(reentrancySelector);
@@ -791,7 +791,7 @@ describe("HTLCPoseidonERC20 (ERC-20 USDT/USDC locked on a Parano1d address)", fu
       await pUsdc.setBlacklisted(bob.address, true);
 
       await expect(
-        htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 800_000 })
+        htlc.connect(carol).claim(lockId, V_PUBLISHED.secret, { gasLimit: 1_250_000 })
       ).to.be.revertedWithCustomError(htlc, "TransferFailed");
       expect((await htlc.getLock(lockId)).claimed).to.equal(false);
 

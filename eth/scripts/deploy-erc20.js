@@ -50,7 +50,7 @@ const CANONICAL_TOKENS = Object.freeze({
   LOCAL_USDC: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
 });
 
-const CANARY_CLAIM_GAS_LIMIT = 1_200_000n; // matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT (clears EIP-8037 state-creation repricing)
+const CANARY_CLAIM_GAS_LIMIT = 1_500_000n; // matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT (clears EIP-8037 + MIN_CLAIM_GAS=1,050,000)
 const CANARY_PREAPPROVE_NEWLOCK_GAS_EST = 1_000_000n; // clears EIP-8037 7-slot newLock (~811k measured on Sepolia)
 const CANARY_APPROVE_FALLBACK_GAS_EST = 180_000n; // clears EIP-8037 cold approve (~128k measured on Sepolia)
 const DEFAULT_CANARY_AMOUNT = 1_000_000n; // 1.000000 USDT/USDC (6 decimals)
@@ -1560,14 +1560,54 @@ async function runCanary({
   const lockAddrBuf = poseidon2b.addr(secretBuf);
   const lockAddrHex = `0x${lockAddrBuf.toString("hex")}`;
 
+  // Wait briefly on load-balanced public RPCs until "latest" reaches a mined receipt's blockNumber.
+  const isRemoteChain = !isLocalChain(chainId);
+  const waitForBlockVisible = async (targetBlock) => {
+    if (!isRemoteChain || typeof targetBlock !== "number" || targetBlock <= 0) return;
+    if (typeof provider.getBlockNumber !== "function") return;
+    for (let i = 0; i < 12; i++) {
+      try {
+        const cur = await provider.getBlockNumber();
+        if (cur >= targetBlock) return;
+      } catch {
+        // retry on transient RPC error
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  };
+  const pollUntil = async (fn, maxAttempts = 12, delayMs = 1500) => {
+    const attempts = isRemoteChain ? maxAttempts : 1;
+    let lastVal;
+    let lastErr = null;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const res = await fn();
+        lastErr = null;
+        lastVal = res;
+        if (res.ok) return res.value;
+      } catch (err) {
+        lastErr = err;
+      }
+      if (i + 1 < attempts) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    if (lastErr) throw lastErr;
+    return lastVal ? lastVal.value : undefined;
+  };
+
   let mintTxHash = null;
   if (mint) {
     const mintTx = await tokenContract.mint(deployer, amountBig);
     const mintReceipt = assertTxReceipt(await mintTx.wait(), "canary mint()");
     mintTxHash = mintReceipt.hash;
+    await waitForBlockVisible(mintReceipt.blockNumber);
   }
 
-  const balanceBefore = await tokenContract.balanceOf(deployer);
+  const balanceBefore = await pollUntil(async () => {
+    const bal = await tokenContract.balanceOf(deployer);
+    return { ok: bal >= amountBig, value: bal };
+  });
   if (balanceBefore < amountBig) {
     throw new Error(
       `Insufficient token balance for canary: have ${balanceBefore}, need ${amountBig} (pass --mint on MockUSDT if owner)`
@@ -1605,21 +1645,38 @@ async function runCanary({
     const resetTx = await tokenContract.approve(htlcAddr, 0n);
     const resetReceipt = assertTxReceipt(await resetTx.wait(), "canary approve(0)");
     resetApproveTxHash = resetReceipt.hash;
+    await waitForBlockVisible(resetReceipt.blockNumber);
+    await pollUntil(async () => {
+      const a = await tokenContract.allowance(deployer, htlcAddr);
+      return { ok: a === 0n, value: a };
+    });
   }
-  const approveTx = await tokenContract.approve(htlcAddr, amountBig);
+  const approveGasEst = await pollUntil(async () => {
+    const est = await tokenContract.approve.estimateGas(htlcAddr, amountBig);
+    return { ok: true, value: est };
+  });
+  const approveTx = await tokenContract.approve(htlcAddr, amountBig, {
+    gasLimit: approveGasEst + approveGasEst / 5n + 30_000n,
+  });
   const approveReceipt = assertTxReceipt(await approveTx.wait(), "canary approve()");
+  await waitForBlockVisible(approveReceipt.blockNumber);
+  await pollUntil(async () => {
+    const a = await tokenContract.allowance(deployer, htlcAddr);
+    return { ok: a >= amountBig, value: a };
+  });
 
   const latestBlock = await provider.getBlock("latest");
   const timelock = BigInt(latestBlock.timestamp) + BigInt(timelockSecsInt);
   const lockId = await htlcContract.computeLockId(deployer, deployer, tokenAddr, amountBig, lockAddrHex, timelock);
 
-  // H-3 ETH pre-check (stage 2, right before newLock with live allowance): exact newLock.estimateGas + 800k claim gas.
+  // H-3 ETH pre-check (stage 2, right before newLock with live allowance): exact newLock.estimateGas + claim gas.
+  let newLockGasEst;
   {
-    const [newLockGasEst, feeData, ethBalance] = await Promise.all([
-      htlcContract.newLock.estimateGas(lockAddrHex, timelock, deployer, tokenAddr, amountBig),
-      provider.getFeeData(),
-      provider.getBalance(deployer),
-    ]);
+    newLockGasEst = await pollUntil(async () => {
+      const est = await htlcContract.newLock.estimateGas(lockAddrHex, timelock, deployer, tokenAddr, amountBig);
+      return { ok: true, value: est };
+    });
+    const [feeData, ethBalance] = await Promise.all([provider.getFeeData(), provider.getBalance(deployer)]);
     const gasPrice = feeData.maxFeePerGas ?? feeData.gasPrice ?? 0n;
     if (gasPrice > 0n) {
       const requiredWei = (newLockGasEst + CANARY_CLAIM_GAS_LIMIT) * gasPrice;
@@ -1631,13 +1688,21 @@ async function runCanary({
     }
   }
 
-  const lockTx = await htlcContract.newLock(lockAddrHex, timelock, deployer, tokenAddr, amountBig);
+  // Pass explicit gasLimit from newLockGasEst (+20% + 50k headroom) to avoid redundant estimateGas on lagging replicas.
+  const newLockGasLimit = newLockGasEst + newLockGasEst / 5n + 50_000n;
+  const lockTx = await htlcContract.newLock(lockAddrHex, timelock, deployer, tokenAddr, amountBig, {
+    gasLimit: newLockGasLimit,
+  });
   const lockReceipt = assertTxReceipt(await lockTx.wait(), "canary newLock()");
+  await waitForBlockVisible(lockReceipt.blockNumber);
 
   // H-3: Any failure after newLock emits structured JSON recovery info (NEVER secretHex) before rethrowing.
   try {
-    // Verify lock state on-chain before claiming.
-    const lockState = await htlcContract.getLock(lockId);
+    // Verify lock state on-chain before claiming (poll on public RPCs for replica convergence).
+    const lockState = await pollUntil(async () => {
+      const st = await htlcContract.getLock(lockId);
+      return { ok: st.amount === amountBig, value: st };
+    });
     if (
       ethers.getAddress(lockState.sender) !== deployer ||
       ethers.getAddress(lockState.receiver) !== deployer ||
@@ -1651,16 +1716,20 @@ async function runCanary({
       throw new Error(`getLock(${lockId}) state mismatch after newLock`);
     }
 
-    const balanceAfterLock = await tokenContract.balanceOf(deployer);
+    const balanceAfterLock = await pollUntil(async () => {
+      const bal = await tokenContract.balanceOf(deployer);
+      return { ok: bal === balanceBefore - amountBig, value: bal };
+    });
     if (balanceAfterLock !== balanceBefore - amountBig) {
       throw new Error(
         `Unexpected deployer token balance after newLock: expected ${balanceBefore - amountBig}, got ${balanceAfterLock}`
       );
     }
 
-    // Claim with explicit gasLimit = 1,200,000n (matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT).
+    // Claim with explicit gasLimit = 1,500,000n (matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT).
     const claimTx = await htlcContract.claim(lockId, secretHex, { gasLimit: CANARY_CLAIM_GAS_LIMIT });
     const claimReceipt = assertTxReceipt(await claimTx.wait(), "canary claim()");
+    await waitForBlockVisible(claimReceipt.blockNumber);
 
     // Verify Claimed event with matching lockId and preimage === secret.
     let claimedEvent = null;
@@ -1692,12 +1761,18 @@ async function runCanary({
       );
     }
 
-    const postLockState = await htlcContract.getLock(lockId);
+    const postLockState = await pollUntil(async () => {
+      const st = await htlcContract.getLock(lockId);
+      return { ok: st.claimed === true, value: st };
+    });
     if (postLockState.claimed !== true || postLockState.preimage.toLowerCase() !== secretHex.toLowerCase()) {
       throw new Error(`getLock(${lockId}) did not record claimed=true and preimage after claim`);
     }
 
-    const balanceAfterClaim = await tokenContract.balanceOf(deployer);
+    const balanceAfterClaim = await pollUntil(async () => {
+      const bal = await tokenContract.balanceOf(deployer);
+      return { ok: bal === balanceBefore, value: bal };
+    });
     if (balanceAfterClaim !== balanceBefore) {
       throw new Error(
         `Balance conservation failed for self-swap canary: before=${balanceBefore}, after=${balanceAfterClaim}`

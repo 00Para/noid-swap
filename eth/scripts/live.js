@@ -282,8 +282,8 @@ const ALLOWED_ERC20_TOKENS = {
 // Review V2-6: HTLCPoseidonV2.claim needs about 0.50 - 0.55 M gas and refuses below MIN_CLAIM_GAS = 540,000; the tool sends it with a limit well above
 // both, and never estimates (an estimate would send the secret to the node). Unused gas is not charged: only limit x maxFee must be in the balance.
 const POSEIDON_CLAIM_GAS_LIMIT = 1_000_000n;
-// HTLCPoseidonERC20.claim: MIN_CLAIM_GAS = 650,000, RECOMMENDED_CLAIM_GAS_LIMIT = 800,000; fixed limit gives wide margin for proxied cold ERC-20 transfer.
-const POSEIDON_ERC20_CLAIM_GAS_LIMIT = 1_200_000n;
+// HTLCPoseidonERC20.claim: MIN_CLAIM_GAS = 1,050,000, RECOMMENDED_CLAIM_GAS_LIMIT = 1,250,000; fixed 1.5M limit gives wide margin under EIP-8037 state-creation repricing for proxied cold ERC-20 transfer (unused gas is not charged).
+const POSEIDON_ERC20_CLAIM_GAS_LIMIT = 1_500_000n;
 // Review V2-7: claim(bytes32,bytes32) calldata = 4 + 32 + 32 bytes; the contract refuses (and the secret is already out) anything longer.
 const POSEIDON_CLAIM_CALLDATA_BYTES = 68;
 // REVIEW-6 R6-8: the sha256 claim is sent with a fixed gas limit too, and never estimated (an estimate would send the secret to the node before the claim
@@ -4313,12 +4313,12 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   }
   let claimGas = null;
   if (kind === "poseidon_erc20") {
-    // HTLCPoseidonERC20 states its own floor (650k) and recommendation (800k) as secret-free views. Fixed limit is 1,200,000.
+    // HTLCPoseidonERC20 states its own floor (1,050k) and recommendation (1,250k) as secret-free views. Fixed limit is 1,500,000.
     const c = new ethers.Contract(contractAddr, htlcInterface(kind), provider);
     const [minGas, recGas] = await Promise.all([c.MIN_CLAIM_GAS(), c.RECOMMENDED_CLAIM_GAS_LIMIT()]);
-    if (minGas > 650_000n || recGas < 800_000n || recGas > POSEIDON_ERC20_CLAIM_GAS_LIMIT) {
+    if (minGas > 1_050_000n || recGas < 1_050_000n || recGas > POSEIDON_ERC20_CLAIM_GAS_LIMIT) {
       throw new UserError(
-        `refusing: the contract states MIN_CLAIM_GAS ${minGas} and RECOMMENDED_CLAIM_GAS_LIMIT ${recGas}; this tool expects a floor of at most 650000 and a recommendation between 800000 and ${POSEIDON_ERC20_CLAIM_GAS_LIMIT} (its fixed gas limit)`
+        `refusing: the contract states MIN_CLAIM_GAS ${minGas} and RECOMMENDED_CLAIM_GAS_LIMIT ${recGas}; this tool expects a floor of at most 1050000 and a recommendation between 1050000 and ${POSEIDON_ERC20_CLAIM_GAS_LIMIT} (its fixed gas limit)`
       );
     }
     claimGas = POSEIDON_ERC20_CLAIM_GAS_LIMIT;
