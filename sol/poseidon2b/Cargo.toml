@@ -1,0 +1,12 @@
+[package]
+name = "sol-poseidon2b"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency, no_std, sBPF-optimized Poseidon2b/ADDRFIX_ for Solana HTLC atomic swaps"
+
+[dependencies]
+# Intentionally empty: zero runtime dependencies for Solana sBPF on-chain execution.
+
+[dev-dependencies]
+equiv-portable = { path = "../../equiv/portable", features = ["std"] }
