@@ -1794,5 +1794,76 @@ describe("Sepolia ERC-20 Deployment & Re-pinning Toolkit", function () {
       const testSource = fs.readFileSync(__filename, "utf8");
       expect(testSource).to.not.include("/Users/" + "cash/" + "No1dSwap.github.io");
     });
+
+    it("repin-mainnet: dry-run, atomic --write across repo + site-repo, idempotency, and forbidden-address refusals", function () {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "noid-repin-mainnet-"));
+      try {
+        const tmpRepo = path.join(tmpRoot, "repo");
+        const tmpSite = path.join(tmpRoot, "site");
+        fs.mkdirSync(path.join(tmpRepo, "ui", "app", "lib"), { recursive: true });
+        fs.mkdirSync(path.join(tmpSite, "js"), { recursive: true });
+
+        const swapformSrc = fs.readFileSync(path.join(REPO_ROOT, "ui", "app", "lib", "swapform.js"), "utf8");
+        fs.writeFileSync(path.join(tmpRepo, "ui", "app", "lib", "swapform.js"), swapformSrc, "utf8");
+
+        const syntheticCodec = [
+          "export const NETWORK_SPECS = Object.freeze({",
+          "  mainnet: Object.freeze({",
+          '    network: "mainnet",',
+          '    pinnedContract: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70",',
+          "    // Mainnet HTLCPoseidonERC20 is not deployed yet — fail closed until pinned.",
+          "    pinnedErc20Contract: null,",
+          "  }),",
+          "});",
+          "",
+        ].join("\n");
+        fs.writeFileSync(path.join(tmpSite, "js", "invite-codec.js"), syntheticCodec, "utf8");
+
+        const newMainnetHtlc = ethers.getAddress("0x111111111111111111111111111111111111aa22");
+
+        // Refuses forbidden addresses (canonical tokens, native ETH HTLC, Sepolia HTLC, placeholders, zero)
+        const forbidden = [
+          ethers.ZeroAddress,
+          deployTool.PLACEHOLDER_SEPOLIA_ERC20_HTLC,
+          deployTool.CANONICAL_TOKENS.MAINNET_USDT,
+          deployTool.CANONICAL_TOKENS.MAINNET_USDC,
+          deployTool.CANONICAL_TOKENS.SEPOLIA_USDC,
+          "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70", // HTLCPoseidonV2
+          "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33", // live Sepolia HTLC currently in swapform.js
+          newMainnetHtlc.toLowerCase(), // bad checksum
+        ];
+        for (const bad of forbidden) {
+          expect(() =>
+            deployTool.repinMainnet({ htlc: bad, repoDir: tmpRepo, siteRepoDir: tmpSite, write: false })
+          ).to.throw();
+        }
+        expect(() =>
+          deployTool.parseCliArgs(["repin-mainnet", "--htlc", newMainnetHtlc, "--dry-run", "--write"])
+        ).to.throw(/Conflicting flags/);
+
+        // Dry-run plans 2 edits without modifying disk
+        const dry = deployTool.repinMainnet({ htlc: newMainnetHtlc, repoDir: tmpRepo, siteRepoDir: tmpSite, write: false });
+        expect(dry.mode).to.equal("dry-run");
+        expect(dry.updatedCount).to.equal(2);
+        expect(fs.readFileSync(path.join(tmpRepo, "ui", "app", "lib", "swapform.js"), "utf8")).to.equal(swapformSrc);
+
+        // Live --write updates both files atomically
+        const written = deployTool.repinMainnet({ htlc: newMainnetHtlc, repoDir: tmpRepo, siteRepoDir: tmpSite, write: true });
+        expect(written.mode).to.equal("write");
+        expect(written.updatedCount).to.equal(2);
+        const updatedSwapform = fs.readFileSync(path.join(tmpRepo, "ui", "app", "lib", "swapform.js"), "utf8");
+        const updatedCodec = fs.readFileSync(path.join(tmpSite, "js", "invite-codec.js"), "utf8");
+        expect(updatedSwapform).to.include(`production: "${newMainnetHtlc}",`);
+        expect(updatedCodec).to.include(`pinnedErc20Contract: "${newMainnetHtlc}",`);
+        expect(updatedCodec).to.not.include("not deployed yet");
+
+        // Second write with same address is idempotent (0 changes)
+        const again = deployTool.repinMainnet({ htlc: newMainnetHtlc, repoDir: tmpRepo, siteRepoDir: tmpSite, write: true });
+        expect(again.updatedCount).to.equal(0);
+        expect(again.unchangedCount).to.equal(2);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
   });
 });

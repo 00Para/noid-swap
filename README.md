@@ -11,6 +11,13 @@ logs of every real run.
 
 Documentation: https://00para.github.io/noid-swap-docs/
 
+**What's new in 0.3.0:**
+
+- Bridge-free **NOID ↔ USDT** and **NOID ↔ USDC** ERC-20 atomic swaps alongside **NOID ↔ ETH**, backed by the immutable `HTLCPoseidonERC20` contract (allowlisted USDT/USDC only, no HTLC admin key, pinned runtime code hash `0xb9237752…d624`, EIP-8037/Glamsterdam claim gas ceilings).
+- Deployed and Sourcify exact-matched on **Sepolia** (`0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`, MockUSDT `0x1adE36a1905c705CE492c4889c0509D4F2e64467`, live end-to-end canary verified); **Ethereum mainnet ERC-20 stays fail-closed** until `HTLCPoseidonERC20` is deployed and pinned on mainnet.
+- Per-swap ERC-20 caps: up to **2,500 USDT** or **2,500 USDC** on mainnet (once deployed), and **25 USDT** or **25 USDC** on Sepolia; explicit Tether/Circle issuer freeze/blacklist/upgrade & depeg risk disclosure, Bob dual-funding (tokens + ETH gas), and strict ERC-20-before-ETH sweeps.
+- Self-hosted Inter body + Space Grotesk display typography split in the desktop UI.
+
 **What's new in 0.2.1:** a "Post an offer" button on the start page, and Withdraw offer now asks the relays to delete the offer.
 
 **What's new in 0.2.0:**

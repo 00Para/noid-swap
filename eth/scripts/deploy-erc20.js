@@ -18,6 +18,7 @@
  *                    [--chain-id <id>] [--dry-run]
  *   repin-sepolia    [--usdt <EIP55>] [--htlc <EIP55>] [--code-hash <0x64hex>] [--code-bytes <N>]
  *                    --repo <dir> [--site-repo <dir>] [--artifacts <dir>] [--write | --dry-run]
+ *   repin-mainnet    --htlc <EIP55> --repo <dir> [--site-repo <dir>] [--write | --dry-run]
  *   deploy-htlc      --rpc <url> [--key-stdin] [--from <EIP55>] [--artifacts <dir>]
  *                    [--repo <dir>] [--params <file>] [--chain-id <id>] [--dry-run] [--mainnet]
  *                    [--allow-placeholder]
@@ -49,6 +50,7 @@ const CANONICAL_TOKENS = Object.freeze({
   LOCAL_USDT: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
   LOCAL_USDC: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
 });
+const MAINNET_NATIVE_ETH_HTLC = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
 
 const CANARY_CLAIM_GAS_LIMIT = 1_500_000n; // matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT (clears EIP-8037 + MIN_CLAIM_GAS=1,050,000)
 const CANARY_PREAPPROVE_NEWLOCK_GAS_EST = 1_000_000n; // clears EIP-8037 7-slot newLock (~811k measured on Sepolia)
@@ -1280,6 +1282,141 @@ function repinSepolia({
 }
 
 // =================================================================================================
+// Subcommand 2b: repin-mainnet
+// =================================================================================================
+
+function repinMainnet({ htlc = null, repoDir = DEFAULT_REPO_DIR, siteRepoDir = null, write = false }) {
+  if (!htlc) {
+    throw new Error("repin-mainnet requires --htlc <EIP55>");
+  }
+  const validHtlc = assertStrictEip55Address(htlc, "--htlc", {
+    rejectPlaceholders: true,
+    rejectSepoliaUsdc: true,
+  });
+  const forbiddenMainnetHtlc = new Set([
+    CANONICAL_TOKENS.MAINNET_USDT.toLowerCase(),
+    CANONICAL_TOKENS.MAINNET_USDC.toLowerCase(),
+    CANONICAL_TOKENS.LOCAL_USDT.toLowerCase(),
+    CANONICAL_TOKENS.LOCAL_USDC.toLowerCase(),
+    MAINNET_NATIVE_ETH_HTLC.toLowerCase(),
+  ]);
+  if (forbiddenMainnetHtlc.has(validHtlc.toLowerCase())) {
+    throw new Error(`--htlc: refuses canonical token or native ETH HTLC address ${validHtlc}`);
+  }
+
+  const resolvedRepo = path.resolve(repoDir);
+  if (!fs.existsSync(resolvedRepo) || !fs.statSync(resolvedRepo).isDirectory()) {
+    throw new Error(`--repo directory does not exist: ${resolvedRepo}`);
+  }
+  const resolvedSiteRepo = siteRepoDir ? path.resolve(siteRepoDir) : null;
+  if (resolvedSiteRepo && (!fs.existsSync(resolvedSiteRepo) || !fs.statSync(resolvedSiteRepo).isDirectory())) {
+    throw new Error(`--site-repo directory does not exist: ${resolvedSiteRepo}`);
+  }
+
+  const planned = [];
+  const openOne = (root, relPath, repoLabel) => {
+    const absPath = path.join(root, relPath);
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`Expected ${repoLabel} file not found: ${absPath}`);
+    }
+    const original = fs.readFileSync(absPath, "utf8");
+    const entry = { repo: repoLabel, relPath, absPath, original, current: original, edits: [] };
+    planned.push(entry);
+    return entry;
+  };
+
+  // 1. ui/app/lib/swapform.js
+  {
+    const f = openOne(resolvedRepo, path.join("ui", "app", "lib", "swapform.js"), "repo");
+    const sepoliaMatch = /const PINNED_ERC20_CONTRACT = Object\.freeze\(\{\r?\n[ \t]*sepolia:\s*"(0x[0-9a-fA-F]{40})",/.exec(
+      f.current
+    );
+    if (sepoliaMatch && sepoliaMatch[1].toLowerCase() === validHtlc.toLowerCase()) {
+      throw new Error(`--htlc: refuses Sepolia ERC-20 HTLC address (${validHtlc}) as Ethereum mainnet pin`);
+    }
+    f.current = f.current.replace(
+      /production stays null \(fail-closed\) until mainnet deployment;/,
+      "production is pinned to the deployed Ethereum mainnet HTLCPoseidonERC20;"
+    );
+    f.current = replaceExact(
+      f.current,
+      /(const PINNED_ERC20_CONTRACT = Object\.freeze\(\{[\s\S]{0,200}?production:\s*)(?:null|"0x[0-9a-fA-F]{40}")(,)/g,
+      (_, p1, p2) => `${p1}"${validHtlc}"${p2}`,
+      1,
+      "ui/app/lib/swapform.js PINNED_ERC20_CONTRACT.production"
+    );
+    f.edits.push(`PINNED_ERC20_CONTRACT.production -> ${validHtlc}`);
+  }
+
+  // 2. Optional --site-repo js/invite-codec.js
+  if (resolvedSiteRepo) {
+    const codec = openOne(resolvedSiteRepo, path.join("js", "invite-codec.js"), "site-repo");
+    codec.current = codec.current.replace(
+      /[ \t]*\/\/ Mainnet HTLCPoseidonERC20 is not deployed yet[^\r\n]*\r?\n(?=[ \t]*pinnedErc20Contract:)/,
+      ""
+    );
+    codec.current = replaceExact(
+      codec.current,
+      /(mainnet:\s*Object\.freeze\(\{[\s\S]{0,400}?pinnedErc20Contract:\s*)(?:null|"0x[0-9a-fA-F]{40}")(,)/g,
+      (_, p1, p2) => `${p1}"${validHtlc}"${p2}`,
+      1,
+      "site-repo js/invite-codec.js NETWORK_SPECS.mainnet.pinnedErc20Contract"
+    );
+    codec.edits.push(`NETWORK_SPECS.mainnet.pinnedErc20Contract -> ${validHtlc}`);
+  }
+
+  const summaryFiles = [];
+  const toWrite = [];
+  let updatedCount = 0;
+  let unchangedCount = 0;
+  for (const entry of planned) {
+    const changed = entry.current !== entry.original;
+    if (changed) {
+      updatedCount += 1;
+      toWrite.push(entry);
+    } else {
+      unchangedCount += 1;
+    }
+    summaryFiles.push({ repo: entry.repo, path: entry.relPath, changed, edits: entry.edits });
+  }
+
+  if (write && toWrite.length > 0) {
+    const staged = [];
+    try {
+      for (const entry of toWrite) {
+        const tmpPath = writeFileStagedTemp(entry.absPath, entry.current);
+        staged.push({ tmpPath, targetPath: entry.absPath, renamed: false });
+      }
+      for (const item of staged) {
+        fs.renameSync(item.tmpPath, item.targetPath);
+        item.renamed = true;
+      }
+    } catch (err) {
+      for (const item of staged) {
+        if (!item.renamed) {
+          try {
+            fs.unlinkSync(item.tmpPath);
+          } catch {
+            // best-effort cleanup
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
+  return {
+    mode: write ? "write" : "dry-run",
+    htlc: validHtlc,
+    repoDir: resolvedRepo,
+    siteRepoDir: resolvedSiteRepo,
+    updatedCount,
+    unchangedCount,
+    files: summaryFiles,
+  };
+}
+
+// =================================================================================================
 // Subcommand 3: deploy-htlc
 // =================================================================================================
 
@@ -1470,7 +1607,9 @@ async function deployHtlc({
     nextStep:
       chainId === CHAIN_SEPOLIA
         ? `node eth/scripts/deploy-erc20.js repin-sepolia --htlc ${address} --repo . --write`
-        : null,
+        : chainId === CHAIN_MAINNET
+          ? `node eth/scripts/deploy-erc20.js repin-mainnet --htlc ${address} --repo . --write`
+          : null,
   };
 }
 
@@ -1864,6 +2003,7 @@ const SUBCOMMAND_FLAGS = Object.freeze({
     "--help",
     "-h",
   ]),
+  "repin-mainnet": new Set(["--htlc", "--repo", "--site-repo", "--write", "--dry-run", "--help", "-h"]),
   "deploy-htlc": new Set([
     "--rpc",
     "--key-stdin",
@@ -1910,8 +2050,8 @@ function validateSubcommandFlags(command, flags) {
       throw new Error(`Flag ${flag} is not valid for subcommand '${command}'`);
     }
   }
-  if (command === "repin-sepolia" && flags["--dry-run"] && flags["--write"]) {
-    throw new Error("Conflicting flags on 'repin-sepolia': cannot combine --dry-run and --write");
+  if ((command === "repin-sepolia" || command === "repin-mainnet") && flags["--dry-run"] && flags["--write"]) {
+    throw new Error(`Conflicting flags on '${command}': cannot combine --dry-run and --write`);
   }
   if (command === "repin-sepolia" && flags["--code-bytes"] && !flags["--code-hash"]) {
     throw new Error("--code-bytes requires --code-hash");
@@ -1976,6 +2116,7 @@ function usageText() {
     "Subcommands:",
     "  deploy-mock-usdt   Deploy SepoliaMockUSDT (testnet/local only; refuses mainnet unconditionally)",
     "  repin-sepolia      Preview or update pinned SEPOLIA_USDT, HTLC_POSEIDON_ERC20_CODE_HASH, SEPOLIA_ERC20_HTLC",
+    "  repin-mainnet      Preview or update pinned Ethereum mainnet HTLCPoseidonERC20 address",
     "  deploy-htlc        Deploy HTLCPoseidonERC20 with placeholder guard and post-deploy verification",
     "  canary             Run an on-chain micro self-swap (approve + newLock + claim) on testnet/local",
     "",
@@ -2056,6 +2197,13 @@ async function runCli(argv, { env = process.env, stdin = process.stdin, stdout =
         repoDir: flags["--repo"] || DEFAULT_REPO_DIR,
         siteRepoDir: flags["--site-repo"] || null,
         artifactsDir: flags["--artifacts"] || null,
+        write: Boolean(flags["--write"]),
+      });
+    } else if (command === "repin-mainnet") {
+      result = repinMainnet({
+        htlc: flags["--htlc"] || null,
+        repoDir: flags["--repo"] || DEFAULT_REPO_DIR,
+        siteRepoDir: flags["--site-repo"] || null,
         write: Boolean(flags["--write"]),
       });
     } else if (command === "deploy-mock-usdt") {
@@ -2176,6 +2324,7 @@ module.exports = {
   detectSepoliaPlaceholder,
   deployMockUsdt,
   repinSepolia,
+  repinMainnet,
   deployHtlc,
   runCanary,
   parseCliArgs,
