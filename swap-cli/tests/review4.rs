@@ -518,6 +518,7 @@ fn a_done_file_whose_noid_close_was_reorged_does_not_adopt_another_lock_and_reve
         lock_id: compute_lock_id(&p.bob_sender, &p.alice_receiver, p.amount_wei, &s.public.hashlock, t_reveal),
         sender: p.bob_sender,
         receiver: p.alice_receiver,
+        token: None,
         amount_wei: p.amount_wei,
         hashlock: s.public.hashlock,
         timelock: t_reveal,

@@ -1836,6 +1836,7 @@ fn side_lock(s: &Scenario, t_reveal: u64, amount_wei: u128) -> swap_cli::watch::
         lock_id: swap_cli::watch::eth::compute_lock_id(&p.bob_sender, &p.alice_receiver, amount_wei, &s.public.hashlock, t_reveal),
         sender: p.bob_sender,
         receiver: p.alice_receiver,
+        token: None,
         amount_wei,
         hashlock: s.public.hashlock,
         timelock: t_reveal,

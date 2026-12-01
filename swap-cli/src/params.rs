@@ -169,6 +169,118 @@ impl FromStr for ProfileName {
     }
 }
 
+// ---------------------------------------------------------------- Ethereum assets & token allowlist
+
+/// Which Ethereum-side asset is locked in the HTLC: native ETH (default, omitted from serialized
+/// swap files and bundles so v0.2.x files keep identical bytes and digests) or an allowlisted
+/// 6-decimal ERC-20 stablecoin (`usdt`, `usdc`) locked in `HTLCPoseidonERC20.sol`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EthAsset {
+    #[default]
+    Eth,
+    Usdt,
+    Usdc,
+}
+
+impl EthAsset {
+    pub fn is_eth(&self) -> bool {
+        matches!(self, EthAsset::Eth)
+    }
+
+    pub fn is_erc20(&self) -> bool {
+        !self.is_eth()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EthAsset::Eth => "eth",
+            EthAsset::Usdt => "usdt",
+            EthAsset::Usdc => "usdc",
+        }
+    }
+
+    pub fn ticker(self) -> &'static str {
+        match self {
+            EthAsset::Eth => "ETH",
+            EthAsset::Usdt => "USDT",
+            EthAsset::Usdc => "USDC",
+        }
+    }
+
+    pub fn decimals(self) -> u8 {
+        match self {
+            EthAsset::Eth => 18,
+            EthAsset::Usdt | EthAsset::Usdc => 6,
+        }
+    }
+
+    pub fn unit_name(self) -> &'static str {
+        match self {
+            EthAsset::Eth => "wei",
+            EthAsset::Usdt => "micro-USDT",
+            EthAsset::Usdc => "micro-USDC",
+        }
+    }
+}
+
+impl fmt::Display for EthAsset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EthAsset {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "eth" => Ok(EthAsset::Eth),
+            "usdt" => Ok(EthAsset::Usdt),
+            "usdc" => Ok(EthAsset::Usdc),
+            other => Err(format!("unknown Ethereum asset {other:?} (expected eth, usdt or usdc)")),
+        }
+    }
+}
+
+/// Canonical Ethereum Mainnet Tether USD (USDT, 6 decimals, void-return ERC-20): `0xdAC17F958D2ee523a2206206994597C13D831ec7`.
+pub const MAINNET_USDT: [u8; 20] = [
+    0xda, 0xc1, 0x7f, 0x95, 0x8d, 0x2e, 0xe5, 0x23, 0xa2, 0x20, 0x62, 0x06, 0x99, 0x45, 0x97, 0xc1, 0x3d, 0x83, 0x1e, 0xc7,
+];
+/// Canonical Ethereum Mainnet Circle USD Coin (USDC, 6 decimals): `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`.
+pub const MAINNET_USDC: [u8; 20] = [
+    0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1, 0x9d, 0x4a, 0x2e, 0x9e, 0xb0, 0xce, 0x36, 0x06, 0xeb, 0x48,
+];
+// TODO(sepolia-deploy): replace with deployed Sepolia MockUSDT address and re-pin HTLC_POSEIDON_ERC20_CODE_HASH before Sepolia/mainnet deploy
+/// Sepolia Tether USD (USDT, 6 decimals): `0x5E9011a000000000000000000000000000005D70`.
+pub const SEPOLIA_USDT: [u8; 20] = [
+    0x5e, 0x90, 0x11, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5d, 0x70,
+];
+/// Canonical Sepolia Circle USD Coin (USDC, 6 decimals): `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`.
+pub const SEPOLIA_USDC: [u8; 20] = [
+    0x1c, 0x7d, 0x4b, 0x19, 0x6c, 0xb0, 0xc7, 0xb0, 0x1d, 0x74, 0x3f, 0xbc, 0x61, 0x16, 0xa9, 0x02, 0x37, 0x9c, 0x72, 0x38,
+];
+/// Local Hardhat / rehearsal USDT (Hardhat Account #0, nonce 0): `0x5FbDB2315678afecb367f032d93F642f64180aa3`.
+pub const LOCAL_USDT: [u8; 20] = [
+    0x5f, 0xbd, 0xb2, 0x31, 0x56, 0x78, 0xaf, 0xec, 0xb3, 0x67, 0xf0, 0x32, 0xd9, 0x3f, 0x64, 0x2f, 0x64, 0x18, 0x0a, 0xa3,
+];
+/// Local Hardhat / rehearsal USDC (Hardhat Account #0, nonce 1): `0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512`.
+pub const LOCAL_USDC: [u8; 20] = [
+    0xe7, 0xf1, 0x72, 0x5e, 0x77, 0x34, 0xce, 0x28, 0x8f, 0x83, 0x67, 0xe1, 0xbb, 0x14, 0x3e, 0x90, 0xbb, 0x3f, 0x05, 0x12,
+];
+
+/// Allowlisted ERC-20 token contract address for `(profile, asset)`, or `None` for native ETH.
+pub fn allowed_token_address(profile: ProfileName, asset: EthAsset) -> Option<[u8; 20]> {
+    match (profile, asset) {
+        (_, EthAsset::Eth) => None,
+        (ProfileName::Production, EthAsset::Usdt) => Some(MAINNET_USDT),
+        (ProfileName::Production, EthAsset::Usdc) => Some(MAINNET_USDC),
+        (ProfileName::Sepolia, EthAsset::Usdt) => Some(SEPOLIA_USDT),
+        (ProfileName::Sepolia, EthAsset::Usdc) => Some(SEPOLIA_USDC),
+        (ProfileName::Rehearsal, EthAsset::Usdt) => Some(LOCAL_USDT),
+        (ProfileName::Rehearsal, EthAsset::Usdc) => Some(LOCAL_USDC),
+    }
+}
+
 // ---------------------------------------------------------------- the contract version
 
 /// Which Parano1d contract the NOID is locked in. Like [`ProfileName`], the default (`1`) is NOT written
@@ -330,6 +442,10 @@ pub struct Gates {
     pub max_noid_micro: Option<u64>,
     /// Refuse a swap of more than this many wei (`None` = no cap).
     pub max_eth_wei: Option<u128>,
+    /// Refuse an ERC-20 USDT swap of more than this many 6-decimal base units (`None` = no cap).
+    pub max_usdt_units: Option<u128>,
+    /// Refuse an ERC-20 USDC swap of more than this many 6-decimal base units (`None` = no cap).
+    pub max_usdc_units: Option<u128>,
     /// Refuse any Ethereum chain id not in this list (`None` = any).
     pub eth_chain_ids: Option<&'static [u64]>,
     /// Producer-concentration screen (threat T21, `docs/bob-concentration-gate.md`): the long window, in Parano1d blocks (about 24 hours).
@@ -370,6 +486,8 @@ pub const PRODUCTION: Gates = Gates {
     d_offset: 738,
     max_noid_micro: Some(20_000_000_000),
     max_eth_wei: Some(1_000_000_000_000_000_000),
+    max_usdt_units: Some(2_500_000_000),
+    max_usdc_units: Some(2_500_000_000),
     eth_chain_ids: Some(&[1]),
     producer_window_long: 2_880,
     producer_window_short: 720,
@@ -378,7 +496,7 @@ pub const PRODUCTION: Gates = Gates {
     producer_gate_enforced: true,
 };
 
-/// The rehearsal profile: derivation in the module documentation. At most 20 NOID, 0.01 ETH, chain 31337.
+/// The rehearsal profile: derivation in the module documentation. At most 20 NOID, 0.01 ETH, 25 USDT/USDC, chain 31337.
 pub const REHEARSAL: Gates = Gates {
     name: ProfileName::Rehearsal,
     tau_fast_s: 20,
@@ -403,6 +521,8 @@ pub const REHEARSAL: Gates = Gates {
     d_offset: 122,
     max_noid_micro: Some(20_000_000),
     max_eth_wei: Some(10_000_000_000_000_000),
+    max_usdt_units: Some(25_000_000),
+    max_usdc_units: Some(25_000_000),
     eth_chain_ids: Some(&[31_337]),
     producer_window_long: 2_880,
     producer_window_short: 720,
@@ -412,7 +532,7 @@ pub const REHEARSAL: Gates = Gates {
 };
 
 /// The sepolia profile: rehearsal budgets with the real Ethereum finality (1,140 s) and the production
-/// M_A (1,800 s = live.js's default --margin-s). At most 20 NOID, 0.01 ETH, chain 11155111 only.
+/// M_A (1,800 s = live.js's default --margin-s). At most 20 NOID, 0.01 ETH, 25 USDT/USDC, chain 11155111 only.
 pub const SEPOLIA: Gates = Gates {
     name: ProfileName::Sepolia,
     tau_fast_s: 20,
@@ -437,6 +557,8 @@ pub const SEPOLIA: Gates = Gates {
     d_offset: 302,
     max_noid_micro: Some(20_000_000),
     max_eth_wei: Some(10_000_000_000_000_000),
+    max_usdt_units: Some(25_000_000),
+    max_usdc_units: Some(25_000_000),
     eth_chain_ids: Some(&[11_155_111]),
     producer_window_long: 2_880,
     producer_window_short: 720,
@@ -533,12 +655,31 @@ pub const HTLC_POSEIDON_V2_CODE_HASH: [u8; 32] = [
     0x29, 0xd5, 0x73, 0x27, 0x93, 0xf0, 0x43, 0xe0, 0x30, 0x25, 0x78, 0x0b, 0xb7, 0x04, 0x3f, 0xf3,
 ];
 
-/// The code hash a swap file of this lock kind must pin.
-pub fn code_hash_for(kind: crate::secret::LockKind) -> [u8; 32] {
-    match kind {
-        crate::secret::LockKind::Sha256 => HTLC_CODE_HASH,
-        crate::secret::LockKind::Poseidon => HTLC_POSEIDON_V2_CODE_HASH,
+/// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20.sol` (the artifact's `deployedBytecode`, 16,876 bytes, Hardhat with
+/// solc 0.8.24, optimizer 200, `cancun`), `0x8826b200..72c4f`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
+/// kind (zero constructor args and zero immutables, so runtime bytecode is identical across mainnet, Sepolia and local Hardhat).
+/// A unit test compares it with the local artifact whenever `eth/artifacts` has been compiled.
+pub const HTLC_POSEIDON_ERC20_CODE_HASH: [u8; 32] = [
+    0x88, 0x26, 0xb2, 0x00, 0xd2, 0x8d, 0xae, 0x31, 0x4d, 0x1f, 0x1c, 0x0b, 0x8c, 0x67, 0x55, 0x0d,
+    0x38, 0x29, 0x12, 0x69, 0x90, 0x66, 0xf4, 0x5b, 0x76, 0xed, 0x7b, 0x3c, 0xe3, 0xf7, 0x2c, 0x4f,
+];
+
+/// The code hash a swap file of this `(lock_kind, asset)` pair must pin.
+/// ERC-20 (`usdt` / `usdc`) is supported only with `LockKind::Poseidon` (`HTLCPoseidonERC20`).
+pub fn code_hash_for_asset(kind: crate::secret::LockKind, asset: EthAsset) -> Result<[u8; 32], String> {
+    match (kind, asset) {
+        (crate::secret::LockKind::Sha256, EthAsset::Eth) => Ok(HTLC_CODE_HASH),
+        (crate::secret::LockKind::Poseidon, EthAsset::Eth) => Ok(HTLC_POSEIDON_V2_CODE_HASH),
+        (crate::secret::LockKind::Poseidon, EthAsset::Usdt | EthAsset::Usdc) => Ok(HTLC_POSEIDON_ERC20_CODE_HASH),
+        (crate::secret::LockKind::Sha256, EthAsset::Usdt | EthAsset::Usdc) => Err(format!(
+            "ERC-20 asset `{asset}` requires --eth-lock-kind poseidon (HTLCPoseidonERC20); the sha256 lock kind supports native ETH only"
+        )),
     }
+}
+
+/// The code hash a native ETH swap file of this lock kind must pin.
+pub fn code_hash_for(kind: crate::secret::LockKind) -> [u8; 32] {
+    code_hash_for_asset(kind, EthAsset::Eth).expect("native ETH has a pinned code hash for every lock kind")
 }
 
 /// REVIEW-3 F2: the image id of the equivalence-proof guest (`equiv/zkvm/methods/guest`), `7e9d8477..6187`: the id of the LOCAL
@@ -583,6 +724,8 @@ pub enum GateError {
     NoidAmountAboveCap { profile: ProfileName, amount: u64, cap: u64 },
     /// The profile caps the ETH amount.
     EthAmountAboveCap { profile: ProfileName, wei: u128, cap: u128 },
+    /// The profile caps the ERC-20 asset amount (in 6-decimal base units).
+    AssetAmountAboveCap { profile: ProfileName, asset: EthAsset, units: u128, cap: u128 },
     /// The profile only runs on certain Ethereum chains.
     ChainNotAllowed { profile: ProfileName, chain_id: u64, allowed: Vec<u64> },
 }
@@ -635,6 +778,14 @@ impl fmt::Display for GateError {
             GateError::EthAmountAboveCap { profile, wei, cap } => {
                 write!(f, "the {profile} profile refuses {wei} wei: its cap is {cap} wei")
             }
+            GateError::AssetAmountAboveCap { profile, asset, units, cap } => write!(
+                f,
+                "the {profile} profile refuses {units} {}: its cap is {cap} {} ({} {})",
+                asset.unit_name(),
+                asset.unit_name(),
+                cap / 10u128.pow(u32::from(asset.decimals())),
+                asset.ticker()
+            ),
             GateError::ChainNotAllowed { profile, chain_id, allowed } => {
                 write!(f, "the {profile} profile only runs on Ethereum chain id(s) {allowed:?}, not {chain_id}")
             }
@@ -798,16 +949,40 @@ impl Gates {
         self.b_fund + self.b_final + self.b_bob + self.rhs_i1_eth_for_window(self.w_a_s) + self.margin
     }
 
-    /// The caps of a profile on one swap: NOID amount, ETH amount, Ethereum chain id.
-    pub fn check_caps(&self, amount_micronoid: u64, amount_wei: u128, chain_id: u64) -> Result<(), GateError> {
+    /// The per-swap amount cap for `asset` in its base units (`10^-18` wei for ETH, `10^-6` base units for USDT/USDC).
+    pub fn max_eth_asset_units(&self, asset: EthAsset) -> Option<u128> {
+        match asset {
+            EthAsset::Eth => self.max_eth_wei,
+            EthAsset::Usdt => self.max_usdt_units,
+            EthAsset::Usdc => self.max_usdc_units,
+        }
+    }
+
+    /// The caps of a profile on one swap: NOID amount, Ethereum-side asset amount (in base units),
+    /// and Ethereum chain id.
+    pub fn check_caps_for_asset(
+        &self,
+        amount_micronoid: u64,
+        asset: EthAsset,
+        amount_units: u128,
+        chain_id: u64,
+    ) -> Result<(), GateError> {
         if let Some(cap) = self.max_noid_micro {
             if amount_micronoid > cap {
                 return Err(GateError::NoidAmountAboveCap { profile: self.name, amount: amount_micronoid, cap });
             }
         }
-        if let Some(cap) = self.max_eth_wei {
-            if amount_wei > cap {
-                return Err(GateError::EthAmountAboveCap { profile: self.name, wei: amount_wei, cap });
+        if let Some(cap) = self.max_eth_asset_units(asset) {
+            if amount_units > cap {
+                return Err(match asset {
+                    EthAsset::Eth => GateError::EthAmountAboveCap { profile: self.name, wei: amount_units, cap },
+                    EthAsset::Usdt | EthAsset::Usdc => GateError::AssetAmountAboveCap {
+                        profile: self.name,
+                        asset,
+                        units: amount_units,
+                        cap,
+                    },
+                });
             }
         }
         if let Some(allowed) = self.eth_chain_ids {
@@ -816,6 +991,11 @@ impl Gates {
             }
         }
         Ok(())
+    }
+
+    /// The caps of a profile on one native ETH swap: NOID amount, ETH amount, Ethereum chain id.
+    pub fn check_caps(&self, amount_micronoid: u64, amount_wei: u128, chain_id: u64) -> Result<(), GateError> {
+        self.check_caps_for_asset(amount_micronoid, EthAsset::Eth, amount_wei, chain_id)
     }
 
     /// The section 4.2/4.3 relations between a profile's numbers. The production, rehearsal and
@@ -941,10 +1121,14 @@ impl Gates {
         if self.producer_gate_enforced != (self.name == ProfileName::Production) {
             return bad("the producer screen is enforced under the production profile and warns under every other one".into());
         }
-        // Every profile carries all three caps (the production profile too, since 2026-11-20).
-        let capped = self.max_noid_micro.is_some() && self.max_eth_wei.is_some() && self.eth_chain_ids.is_some();
+        // Every profile carries all caps (NOID, ETH, USDT, USDC, and chain id).
+        let capped = self.max_noid_micro.is_some()
+            && self.max_eth_wei.is_some()
+            && self.max_usdt_units.is_some()
+            && self.max_usdc_units.is_some()
+            && self.eth_chain_ids.is_some();
         if !capped {
-            return bad("every profile (production, rehearsal, sepolia) must cap the NOID amount, the ETH amount and the chain".into());
+            return bad("every profile (production, rehearsal, sepolia) must cap the NOID amount, the ETH/USDT/USDC amounts and the chain".into());
         }
         Ok(())
     }
@@ -1097,6 +1281,99 @@ mod tests {
         assert_ne!(HTLC_POSEIDON_V2_CODE_HASH, HTLC_CODE_HASH);
         assert_eq!(code_hash_for(crate::secret::LockKind::Sha256), HTLC_CODE_HASH);
         assert_eq!(code_hash_for(crate::secret::LockKind::Poseidon), HTLC_POSEIDON_V2_CODE_HASH);
+    }
+
+    /// The compiled-in code hash of `HTLCPoseidonERC20.sol` is the keccak256 of the local artifact's `deployedBytecode`.
+    /// Skipped (with a note) when `eth/artifacts` has not been compiled on this machine.
+    #[test]
+    fn htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("SKIPPED: {} does not exist (run `npx hardhat compile` in eth/)", path.display());
+            return;
+        };
+        let artifact: serde_json::Value = serde_json::from_str(&text).expect("artifact is JSON");
+        let code = artifact["deployedBytecode"].as_str().expect("artifact has deployedBytecode");
+        let bytes = hex::decode(code.trim_start_matches("0x")).expect("deployedBytecode is hex");
+        assert_eq!(bytes.len(), 16_876);
+        assert_eq!(
+            crate::watch::eth::keccak256(&bytes),
+            HTLC_POSEIDON_ERC20_CODE_HASH,
+            "HTLC_POSEIDON_ERC20_CODE_HASH is stale: eth/contracts/HTLCPoseidonERC20.sol (or Poseidon2b.sol) was recompiled to other code"
+        );
+        assert_eq!(
+            hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH),
+            "8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f"
+        );
+        assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_CODE_HASH);
+        assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH);
+        assert_ne!(HTLC_POSEIDON_V2_CODE_HASH, HTLC_CODE_HASH);
+        assert_eq!(code_hash_for_asset(crate::secret::LockKind::Sha256, EthAsset::Eth).unwrap(), HTLC_CODE_HASH);
+        assert_eq!(code_hash_for_asset(crate::secret::LockKind::Poseidon, EthAsset::Eth).unwrap(), HTLC_POSEIDON_V2_CODE_HASH);
+        assert_eq!(code_hash_for_asset(crate::secret::LockKind::Poseidon, EthAsset::Usdt).unwrap(), HTLC_POSEIDON_ERC20_CODE_HASH);
+        assert_eq!(code_hash_for_asset(crate::secret::LockKind::Poseidon, EthAsset::Usdc).unwrap(), HTLC_POSEIDON_ERC20_CODE_HASH);
+        assert!(code_hash_for_asset(crate::secret::LockKind::Sha256, EthAsset::Usdt).is_err());
+        assert!(code_hash_for_asset(crate::secret::LockKind::Sha256, EthAsset::Usdc).is_err());
+    }
+
+    #[test]
+    fn erc20_allowlist_and_caps_are_pinned() {
+        let hex20 = |s: &str| -> [u8; 20] {
+            hex::decode(s.trim_start_matches("0x")).unwrap().try_into().unwrap()
+        };
+        assert_eq!(MAINNET_USDT, hex20("0xdAC17F958D2ee523a2206206994597C13D831ec7"));
+        assert_eq!(MAINNET_USDC, hex20("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"));
+        assert_eq!(SEPOLIA_USDT, hex20("0x5E9011a000000000000000000000000000005D70"));
+        assert_eq!(SEPOLIA_USDC, hex20("0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"));
+        assert_eq!(LOCAL_USDT, hex20("0x5FbDB2315678afecb367f032d93F642f64180aa3"));
+        assert_eq!(LOCAL_USDC, hex20("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"));
+
+        for profile in [ProfileName::Production, ProfileName::Sepolia, ProfileName::Rehearsal] {
+            assert_eq!(allowed_token_address(profile, EthAsset::Eth), None);
+        }
+        assert_eq!(allowed_token_address(ProfileName::Production, EthAsset::Usdt), Some(MAINNET_USDT));
+        assert_eq!(allowed_token_address(ProfileName::Production, EthAsset::Usdc), Some(MAINNET_USDC));
+        assert_eq!(allowed_token_address(ProfileName::Sepolia, EthAsset::Usdt), Some(SEPOLIA_USDT));
+        assert_eq!(allowed_token_address(ProfileName::Sepolia, EthAsset::Usdc), Some(SEPOLIA_USDC));
+        assert_eq!(allowed_token_address(ProfileName::Rehearsal, EthAsset::Usdt), Some(LOCAL_USDT));
+        assert_eq!(allowed_token_address(ProfileName::Rehearsal, EthAsset::Usdc), Some(LOCAL_USDC));
+
+        // EthAsset parsing & serialization
+        assert_eq!(EthAsset::default(), EthAsset::Eth);
+        assert_eq!("eth".parse::<EthAsset>(), Ok(EthAsset::Eth));
+        assert_eq!("usdt".parse::<EthAsset>(), Ok(EthAsset::Usdt));
+        assert_eq!("usdc".parse::<EthAsset>(), Ok(EthAsset::Usdc));
+        assert!("dai".parse::<EthAsset>().is_err());
+        assert_eq!(serde_json::to_string(&EthAsset::Usdt).unwrap(), "\"usdt\"");
+        assert_eq!(serde_json::to_string(&EthAsset::Usdc).unwrap(), "\"usdc\"");
+
+        // Caps: 2,500 USDT/USDC on production, 25 USDT/USDC on sepolia & rehearsal.
+        for asset in [EthAsset::Usdt, EthAsset::Usdc] {
+            assert_eq!(P.max_eth_asset_units(asset), Some(2_500_000_000));
+            assert_eq!(P.check_caps_for_asset(10_000_000, asset, 2_500_000_000, 1), Ok(()));
+            assert_eq!(
+                P.check_caps_for_asset(10_000_000, asset, 2_500_000_001, 1),
+                Err(GateError::AssetAmountAboveCap { profile: ProfileName::Production, asset, units: 2_500_000_001, cap: 2_500_000_000 })
+            );
+            assert_eq!(S.max_eth_asset_units(asset), Some(25_000_000));
+            assert_eq!(S.check_caps_for_asset(10_000_000, asset, 25_000_000, 11_155_111), Ok(()));
+            assert_eq!(
+                S.check_caps_for_asset(10_000_000, asset, 25_000_001, 11_155_111),
+                Err(GateError::AssetAmountAboveCap { profile: ProfileName::Sepolia, asset, units: 25_000_001, cap: 25_000_000 })
+            );
+            assert_eq!(R.max_eth_asset_units(asset), Some(25_000_000));
+            assert_eq!(R.check_caps_for_asset(10_000_000, asset, 25_000_000, 31_337), Ok(()));
+            assert_eq!(
+                R.check_caps_for_asset(10_000_000, asset, 25_000_001, 31_337),
+                Err(GateError::AssetAmountAboveCap { profile: ProfileName::Rehearsal, asset, units: 25_000_001, cap: 25_000_000 })
+            );
+        }
+        // Broken profiles missing USDT/USDC cap are rejected by validate().
+        assert!(matches!(Gates { max_usdt_units: None, ..PRODUCTION }.validate(), Err(GateError::BadProfile(_))));
+        assert!(matches!(Gates { max_usdc_units: None, ..PRODUCTION }.validate(), Err(GateError::BadProfile(_))));
+        assert!(matches!(Gates { max_usdt_units: None, ..SEPOLIA }.validate(), Err(GateError::BadProfile(_))));
+        assert!(matches!(Gates { max_usdc_units: None, ..REHEARSAL }.validate(), Err(GateError::BadProfile(_))));
     }
 
     #[test]
