@@ -60,6 +60,7 @@ const { BoardHost } = require("./lib/board/host");
 const { SwapSet, ID_RE: SWAP_ID_RE, barNetwork } = require("./lib/swapset");
 const practice = require("./lib/practice");
 const offerpost = require("./lib/offerpost");
+const { createOrderbookRoutes, ORDERBOOK_BODY_MAX, ORDERBOOK_POST_PATHS } = require("./lib/orderbook-routes");
 const { recordCloseTxid, RECORD_CLOSE_ID } = require("./lib/stepexec");
 const programsettings = require("./lib/programsettings");
 const newSwapNotice = require("./lib/newswapnotice");
@@ -469,6 +470,36 @@ function runPayload(opts, runner, actions, board) {
   };
 }
 
+/** Adapter writing sanitized, path-free, secret-free orderbook mutations into an append-only AuditLog. */
+function makeOrderbookAuditAdapter(auditInstance, role) {
+  if (!auditInstance || typeof auditInstance.append !== "function") return undefined;
+  return (entry) => {
+    if (!entry || typeof entry !== "object") return;
+    const action = entry.action === "orderbook-status" ? "orderbook-status" : "orderbook-post";
+    const pair =
+      typeof entry.chain === "string" && typeof entry.network === "string" && typeof entry.asset === "string"
+        ? `${entry.chain}/${entry.network}/${entry.asset}`
+        : null;
+    const summary = [
+      typeof entry.side === "string" ? entry.side : null,
+      pair,
+      typeof entry.status === "string" ? `status=${entry.status}` : null,
+      entry.withdraw === true ? "withdraw=true" : null,
+      Number.isInteger(entry.accepted) && Number.isInteger(entry.total) ? `relays=${entry.accepted}/${entry.total}` : null,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const detail = typeof entry.d === "string" && /^[0-9a-f]{32}$/.test(entry.d) ? `d=${entry.d}` : null;
+    auditInstance.append({
+      action,
+      role: role || null,
+      phase: "note",
+      result: summary || action,
+      detail,
+    });
+  };
+}
+
 function createServer(opts) {
   const swaps = loadConfig(opts.config);
   const sources = opts.mock ? new MockSources(swaps, opts.mockDir) : new LiveSources(swaps);
@@ -480,6 +511,7 @@ function createServer(opts) {
   // One random key per start, in every mode: every /api/ request (GET too) must carry it, so another local account cannot read the run through the port.
   const runToken = crypto.randomBytes(24).toString("hex");
   let actions = null;
+  let audit = null;
   let autopilot = null;
   let boardHost = null;
   let autopilotTimer = null;
@@ -526,7 +558,7 @@ function createServer(opts) {
       }
     }
     try {
-      const audit = opts.auditOverride || new AuditLog(resolveDir(auditDir), { role: opts.role || "both" });
+      audit = opts.auditOverride || new AuditLog(resolveDir(auditDir), { role: opts.role || "both" });
       actions = new ActionRunner(ac, { audit, runLock, ...(opts.actionsDeps || {}) });
       autopilot = new Autopilot(actions);
     } catch (e) {
@@ -547,6 +579,42 @@ function createServer(opts) {
       throw new Error(`--board: ${e.message}`);
     }
   }
+  const obDeps = opts.orderbookDeps && typeof opts.orderbookDeps === "object" ? opts.orderbookDeps : {};
+  const orderbookRoutes =
+    opts.orderbookRoutes ||
+    createOrderbookRoutes({
+      book: opts.orderbookBook !== undefined ? opts.orderbookBook : obDeps.book,
+      poster: opts.orderbookPoster !== undefined ? opts.orderbookPoster : obDeps.poster,
+      publish: opts.orderbookPublisher !== undefined ? opts.orderbookPublisher : obDeps.publish,
+      marketRef: opts.orderbookMarketRef !== undefined ? opts.orderbookMarketRef : obDeps.marketRef,
+      assertLock:
+        opts.orderbookAssertLock ||
+        obDeps.assertLock ||
+        (runLock
+          ? () => {
+              const v = runLock.verify();
+              if (!v || !v.ok) {
+                throw Object.assign(new Error("The run folder's lock is no longer held."), { status: 409 });
+              }
+            }
+          : undefined),
+      auditLog:
+        opts.orderbookAuditLog ||
+        obDeps.auditLog ||
+        (audit ? makeOrderbookAuditAdapter(audit, opts.role || "both") : undefined),
+      now: opts.orderbookNow !== undefined ? opts.orderbookNow : obDeps.now,
+      defaultDataDir:
+        opts.orderbookDataDir !== undefined
+          ? opts.orderbookDataDir
+          : obDeps.defaultDataDir !== undefined
+            ? obDeps.defaultDataDir
+            : opts.runDirs && opts.runDirs.length
+              ? resolveDir(opts.runDirs[0])
+              : null,
+      pinnedPrograms: opts.orderbookPinnedPrograms !== undefined ? opts.orderbookPinnedPrograms : obDeps.pinnedPrograms,
+      powBits: opts.orderbookPowBits !== undefined ? opts.orderbookPowBits : obDeps.powBits,
+      minPowBits: opts.orderbookMinPowBits !== undefined ? opts.orderbookMinPowBits : obDeps.minPowBits,
+    });
   // The request function of terminal mode, a plain (req, res) handler. Program mode has its own, programRequestHandler below, for the private scheme.
   const requestHandler = async (req, res) => {
     try {
@@ -595,8 +663,25 @@ function createServer(opts) {
         }
       }
 
+      if (req.method === "POST" && ORDERBOOK_POST_PATHS.has(p)) {
+        if (!actions) return send(res, 403, { error: "the actions mode is off (start with --allow-actions)" });
+        if (crossSiteRead(req)) return send(res, 403, { error: "cross-site request refused" });
+        if (!originOk(req)) return send(res, 403, { error: "cross-origin or missing Origin" });
+        if (!tokenOk(server, req)) return send(res, 401, { error: "missing or wrong token" });
+        if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
+        let body;
+        try {
+          body = parseJsonBody(await readBody(req, ORDERBOOK_BODY_MAX[p] || 1024));
+        } catch (e) {
+          return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
+        const out = await orderbookRoutes.handlePost(p, body);
+        return send(res, out.status, out.body);
+      }
+
       if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { error: "read-only console: GET only" });
-      if (actions && p.startsWith("/api/") && crossSiteRead(req)) return send(res, 403, { error: "cross-site read refused" });
+      if ((actions || p.startsWith("/api/orderbook/")) && p.startsWith("/api/") && crossSiteRead(req)) return send(res, 403, { error: "cross-site read refused" });
       // The token on every API read, whatever the mode: not a page-level secret (it is in the start URL) but the thing another local account does not have.
       if (p.startsWith("/api/") && !tokenOk(server, req)) return send(res, 401, { error: "missing or wrong token: open the start URL printed in the console's terminal (it ends in #token=...)" });
 
@@ -637,6 +722,10 @@ function createServer(opts) {
         return send(res, 200, demoPayload({ scenario: q.get("scenario") || "happy", role: q.get("role") || "alice", step: /^\d+$/.test(step || "") ? Number(step) : step || 0, flags }));
       }
       if (p === "/api/demo/scenarios") return send(res, 200, { scenarios: scenarioList(), flags: DEMO_FLAGS });
+      if (p === "/api/orderbook/snapshot") {
+        const out = await orderbookRoutes.handleGet(p, url.searchParams);
+        return send(res, out.status, out.body);
+      }
       if (p === "/api/swaps") return send(res, 200, { mode: opts.mock ? "mock" : "live", ...(await collectAll(sources)) });
       const m = /^\/api\/swaps\/([a-z0-9-]+)$/.exec(p);
       if (m) {
@@ -658,6 +747,7 @@ function createServer(opts) {
   server.actions = actions;
   server.autopilot = autopilot;
   server.boardHost = boardHost;
+  server.orderbookRoutes = orderbookRoutes;
   // The autopilot's timer exists only in the actions mode: one step every 3 s (it does nothing without an approval file, and nothing while an action runs).
   if (autopilot && opts.autopilotIntervalMs !== 0) {
     // each tick: the wallet run's read-only deposit check first (it starts nothing in a classic run and at most one status per role every 40 s), then the autopilot's step
@@ -775,7 +865,7 @@ async function recordCloseRoute(swap, body) {
 // The operator page and what it loads: the same files as terminal mode, without the old chain console (/console, app.js, styles.css) and its API.
 const PROGRAM_STATIC = Object.fromEntries(Object.entries(STATIC).filter(([p]) => !["/console", "/app.js", "/styles.css"].includes(p)));
 const OPEN_WHAT = new Set(["recovery-code", "restore", "import", "invite", "help", "update-check"]);
-const PROGRAM_BODY_MAX = { "/api/newswap": 4096, "/api/settings": 16384, "/api/invitation/parse": 16384, "/api/offerpost/preview": 2048, "/api/offerpost/post": 2048 };
+const PROGRAM_BODY_MAX = { "/api/newswap": 4096, "/api/settings": 16384, "/api/invitation/parse": 16384, "/api/offerpost/preview": 2048, "/api/offerpost/post": 2048, ...ORDERBOOK_BODY_MAX };
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). */
 const formProfileView = (settings) => Object.fromEntries(Object.entries(PROGRAM_PROFILES).map(([k, v]) => [k, { chain: v.chain, max_noid: Number(v.max_noid_micro) / 1e6, max_eth: Number(v.max_eth_wei) / 1e18, contract: programPinFor(k, settings) || null, ...(k === "production" ? { mainnet: true, fee_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei, tip_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei } : { estimate_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei }) }]));
 
@@ -1408,7 +1498,7 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
 }
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
-function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers) {
+function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
   const practiceHost = (practiceCtx && practiceCtx.host) || practice.createHost();
   const practiceNow = () => Math.floor((practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now() : Date.now()) / 1000);
@@ -1560,6 +1650,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const out = await offerPostRoute(program, swap, offers, p, body, swapSet);
             return send(res, out.status, out.body);
           }
+          if (orderbookRoutes && ORDERBOOK_POST_PATHS.has(p)) {
+            const out = await orderbookRoutes.handlePost(p, body);
+            return send(res, out.status, out.body);
+          }
           if (p === "/api/board/slot") {
             const id = swapSet.createBoardSlot(body.role);
             return send(res, 200, { ok: true, swap: id });
@@ -1619,6 +1713,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         if (!market || !marketAllowed(program)) return send(res, 200, { state: "off", ref: null });
         return send(res, 200, await market.get());
       }
+      if (orderbookRoutes && p === "/api/orderbook/snapshot") {
+        const out = await orderbookRoutes.handleGet(p, url.searchParams);
+        return send(res, out.status, out.body);
+      }
       if (p === "/api/run") {
         const swap = swapOf(url.searchParams.get("swap"), res);
         if (!swap) return;
@@ -1652,7 +1750,125 @@ async function startProgramServer(program, deps = {}) {
   const state = { runToken: token, stopped: false };
   const market = deps.market || marketfetch.createMarketFetcher();
   const offers = offerpost.createPoster({ publish: deps.offerPublisher || offerpost.relayPublisher(), now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers);
+  const orderbookDir =
+    deps.orderbookDataDir !== undefined
+      ? deps.orderbookDataDir
+      : typeof program.dataDir === "string" && program.dataDir.length > 0
+        ? path.join(program.dataDir, "orderbook")
+        : null;
+  const primaryOrderbookDir = Array.isArray(orderbookDir) ? orderbookDir[0] : orderbookDir;
+  let orderbookLock = null;
+  let orderbookAudit = null;
+  const releaseOrderbookLock = () => {
+    if (orderbookLock) {
+      const lock = orderbookLock;
+      orderbookLock = null;
+      lock.release();
+    }
+  };
+  process.on("exit", releaseOrderbookLock);
+
+  const ensureProgramOrderbookReady = () => {
+    if (typeof primaryOrderbookDir !== "string" || !primaryOrderbookDir) {
+      throw Object.assign(new Error("Orderbook posting directory is not configured."), { status: 409 });
+    }
+    let exists = false;
+    try {
+      const st = fs.lstatSync(primaryOrderbookDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw Object.assign(new Error("Orderbook directory must be a regular folder."), { status: 403 });
+      }
+      exists = true;
+    } catch (e) {
+      if (e && e.status) throw e;
+      if (!e || e.code !== "ENOENT") {
+        throw Object.assign(new Error("Orderbook directory could not be verified."), { status: 409 });
+      }
+    }
+    if (!exists) {
+      if (typeof program.makeOwnerOnlyDir === "function") {
+        program.makeOwnerOnlyDir(primaryOrderbookDir);
+      } else {
+        fs.mkdirSync(primaryOrderbookDir, { recursive: true, mode: 0o700 });
+      }
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(primaryOrderbookDir, 0o700);
+        } catch {
+          /* ignore */
+        }
+      }
+      const stAfter = fs.lstatSync(primaryOrderbookDir);
+      if (stAfter.isSymbolicLink() || !stAfter.isDirectory()) {
+        throw Object.assign(new Error("Orderbook directory must be a regular folder."), { status: 403 });
+      }
+    }
+    if (!orderbookLock) {
+      try {
+        orderbookLock = RunLock.acquire(primaryOrderbookDir, {
+          role: "orderbook",
+          ...(deps.now ? { now: deps.now } : {}),
+        });
+      } catch {
+        throw Object.assign(new Error("Another console holds the orderbook lock."), { status: 409 });
+      }
+    } else {
+      const v = orderbookLock.verify();
+      if (!v || !v.ok) {
+        throw Object.assign(new Error("The orderbook lock is no longer held."), { status: 409 });
+      }
+    }
+    if (!orderbookAudit) {
+      orderbookAudit = new AuditLog(primaryOrderbookDir, {
+        role: "orderbook",
+        ...(deps.now ? { now: deps.now } : {}),
+      });
+    }
+  };
+
+  const obDeps = deps.orderbookDeps && typeof deps.orderbookDeps === "object" ? deps.orderbookDeps : {};
+  const programOrderbookAssertLock = (action) => {
+    if (action === "orderbook-post") {
+      // R2: refuse new public offers while a signed emergency pause notice is active; withdrawals (/status) remain allowed.
+      const notice = newSwapNotice.read(program);
+      if (notice.unsafe) {
+        throw Object.assign(
+          new Error(notice.why || "New swaps are paused in this version by a signed security notice."),
+          { status: 409 },
+        );
+      }
+    }
+    if (typeof deps.orderbookAssertLock === "function") deps.orderbookAssertLock(action);
+    if (typeof obDeps.assertLock === "function") obDeps.assertLock(action);
+    ensureProgramOrderbookReady();
+  };
+  const programOrderbookAuditLog = (entry) => {
+    if (orderbookAudit) {
+      makeOrderbookAuditAdapter(orderbookAudit, "orderbook")(entry);
+    }
+    if (typeof deps.orderbookAuditLog === "function") deps.orderbookAuditLog(entry);
+    if (typeof obDeps.auditLog === "function") obDeps.auditLog(entry);
+  };
+
+  const orderbookRoutes =
+    deps.orderbookRoutes ||
+    createOrderbookRoutes({
+      book: deps.orderbookBook !== undefined ? deps.orderbookBook : obDeps.book,
+      poster: deps.orderbookPoster !== undefined ? deps.orderbookPoster : obDeps.poster,
+      publish: deps.orderbookPublisher !== undefined ? deps.orderbookPublisher : obDeps.publish,
+      marketRef:
+        deps.orderbookMarketRef ||
+        obDeps.marketRef ||
+        (market ? () => (marketAllowed(program) ? market.peek() : null) : undefined),
+      assertLock: programOrderbookAssertLock,
+      auditLog: programOrderbookAuditLog,
+      now: deps.now ? () => Math.floor(deps.now() / 1000) : obDeps.now,
+      defaultDataDir: orderbookDir,
+      pinnedPrograms: deps.orderbookPinnedPrograms !== undefined ? deps.orderbookPinnedPrograms : obDeps.pinnedPrograms,
+      powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
+      minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
+    });
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;
@@ -1669,6 +1885,8 @@ async function startProgramServer(program, deps = {}) {
       state.stopped = true;
       stopped = (async () => {
         if (timer) clearInterval(timer);
+        process.removeListener("exit", releaseOrderbookLock);
+        releaseOrderbookLock();
         await swapSet.stopAll();
       })();
     }

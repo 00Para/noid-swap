@@ -7,30 +7,41 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use htlc_harness::mm_vault::{build_mm_vault, MIN_CONTINUING_PAYMENT_FEE_BASE};
 use noid_poseidon2b::primitives::Address;
 use serde_json::{json, Value};
-use swap_cli::maker::cli::scrub_sensitive_urls;
+use swap_cli::maker::cli::{scrub_sensitive_urls, write_quotes_snapshot};
 use swap_cli::maker::config::{
     MakerAsset, MakerChain, MakerConfig, MakerMode, MakerRiskLimits, MarketConfig, MmVaultConfig,
     MAKER_CONFIG_VERSION,
 };
 use swap_cli::maker::daemon::{
-    ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs,
+    ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs, MakerTickReport,
 };
 use swap_cli::maker::pricing::{
     compute_quote_ladder, compute_quote_ladder_detailed, mul_div_u128, parse_decimal_e8,
     parse_safetrade_prices_json, validate_price_breakers, HttpPriceFeed, LadderContext, PriceFeed,
-    PricePair, QuoteSide, ReferencePrices,
+    PricePair, QuoteLevel, QuoteSide, ReferencePrices,
 };
 use swap_cli::maker::state::{
-    MakerState, OpenMakerSwap, MAKER_STATE_VERSION, MAX_STATE_FILE_BYTES,
+    ActiveQuoteRecord, MakerState, OpenMakerSwap, MAKER_STATE_VERSION, MAX_STATE_FILE_BYTES,
 };
-use swap_cli::maker::{MIN_NOID_DUST_MICRO, PRICE_SCALE};
-use swap_cli::sol_params::SOLANA_RENT_EXEMPT_ZERO_BYTES;
+use swap_cli::maker::{
+    is_pinned_eth_htlc_code_hash_for_chain, poll_eth_chain_health, poll_sol_chain_health,
+    DEFAULT_ETH_SEPOLIA_HTLC_ADDR, MIN_NOID_DUST_MICRO, PINNED_ETH_MAINNET_HTLC_ADDR, PRICE_SCALE,
+};
+use swap_cli::params::{HTLC_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
+use swap_cli::sol_params::{
+    BPF_LOADER_UPGRADEABLE_ID, BPF_LOADER_UPGRADEABLE_ID_B58, DEVNET_GENESIS_HASH,
+    MAINNET_GENESIS_HASH, SOLANA_RENT_EXEMPT_ZERO_BYTES,
+};
+use swap_cli::solkey::pubkey_b58;
 use swap_cli::swapfile::SwapLock;
+use swap_cli::watch::sol::encode_base64;
+use swap_cli::watch::ScriptedRpc;
 use tempfile::TempDir;
 
 const SPENDING_KEY_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -2289,4 +2300,1955 @@ fn cli_same_height_hash_fork_unsynced_preflight_and_transient_run_errors() {
     assert_eq!(run_v["halted_ticks"], 5);
     assert_eq!(run_v["stopped_reason"], "max_consecutive_errors");
     assert_eq!(run_v["consecutive_errors"], 5);
+}
+
+// =========================================================================
+// 6. Stage 3A: Live Dual-RPC ETH + SOL Watchers & --quotes-out Export Tests
+// =========================================================================
+
+const REAL_ETH_CODE_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/eth/locked.json");
+
+fn real_htlc_bytecode_hex() -> String {
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(REAL_ETH_CODE_FIXTURE).unwrap()).unwrap();
+    recorded["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["method"] == "eth_getCode")
+        .unwrap()["result"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn system_now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Minimal loopback HTTP/1.1 mock server for JSON-RPC POST and price GET endpoints.
+struct MockHttpServer {
+    url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    fn spawn<F>(handler: F) -> Self
+    where
+        F: Fn(&str, &[u8]) -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos);
+                            }
+                            match sock.read(&mut tmp) {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let Some(hend) = header_end else { continue };
+                        let header_str = String::from_utf8_lossy(&buf[..hend]).to_string();
+                        let first_line = header_str.lines().next().unwrap_or("");
+                        let method_verb = first_line.split_whitespace().next().unwrap_or("GET");
+                        let content_len: usize = header_str
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        let mut body = buf[hend + 4..].to_vec();
+                        while body.len() < content_len {
+                            match sock.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        body.truncate(content_len);
+                        let resp_body = handler(method_verb, &body);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn spawn_rpc<F>(handler: F) -> Self
+    where
+        F: Fn(&str, &Value) -> Result<Value, (i64, String)> + Send + Sync + 'static,
+    {
+        Self::spawn(move |_verb, body| {
+            let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let id = req.get("id").cloned().unwrap_or(json!(1));
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = req.get("params").cloned().unwrap_or(json!([]));
+            let reply = match handler(method, &params) {
+                Ok(res) => json!({"jsonrpc": "2.0", "id": id, "result": res}),
+                Err((code, msg)) => {
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
+                }
+            };
+            serde_json::to_string(&reply).unwrap()
+        })
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn make_sol_program_accounts(
+    program_id: &[u8; 32],
+    upgrade_authority: Option<[u8; 32]>,
+) -> (String, String, String, String) {
+    let (pd_pda, _) =
+        sol_htlc::crypto::find_program_address(&[program_id], &BPF_LOADER_UPGRADEABLE_ID)
+            .expect("canonical programdata PDA");
+    let mut prog_data = Vec::with_capacity(36);
+    prog_data.extend_from_slice(&2u32.to_le_bytes()); // UPGRADEABLE_TAG_PROGRAM
+    prog_data.extend_from_slice(&pd_pda);
+
+    let mut pd_bytes = Vec::with_capacity(64);
+    pd_bytes.extend_from_slice(&3u32.to_le_bytes()); // UPGRADEABLE_TAG_PROGRAMDATA
+    pd_bytes.extend_from_slice(&100u64.to_le_bytes()); // slot
+    match upgrade_authority {
+        None => {
+            pd_bytes.push(0u8);
+            pd_bytes.extend_from_slice(&[0u8; 32]);
+        }
+        Some(auth) => {
+            pd_bytes.push(1u8);
+            pd_bytes.extend_from_slice(&auth);
+        }
+    }
+    pd_bytes.extend_from_slice(b"\x7fELF");
+    pd_bytes.extend_from_slice(&[0u8; 16]);
+
+    (
+        pubkey_b58(program_id),
+        encode_base64(&prog_data),
+        pubkey_b58(&pd_pda),
+        encode_base64(&pd_bytes),
+    )
+}
+
+fn make_sol_rpc_handler(
+    genesis_hash: String,
+    slot: u64,
+    block_time: i64,
+    program_id: [u8; 32],
+    upgrade_authority: Option<[u8; 32]>,
+) -> impl Fn(&str, &Value) -> Result<Value, (i64, String)> + Send + Sync + 'static {
+    let (prog_b58, prog_b64, pd_b58, pd_b64) =
+        make_sol_program_accounts(&program_id, upgrade_authority);
+    move |method: &str, params: &Value| match method {
+        "getGenesisHash" => Ok(json!(genesis_hash)),
+        "getSlot" => Ok(json!(slot)),
+        "getBlockTime" => Ok(json!(block_time)),
+        "getBalance" => Ok(json!({"context": {"slot": slot}, "value": 5_000_000u64})),
+        "getAccountInfo" => {
+            let pk = params.get(0).and_then(Value::as_str).unwrap_or("");
+            if pk == prog_b58 {
+                Ok(json!({
+                    "context": {"slot": slot},
+                    "value": {
+                        "lamports": 1_000_000u64,
+                        "owner": BPF_LOADER_UPGRADEABLE_ID_B58,
+                        "executable": true,
+                        "data": [prog_b64, "base64"]
+                    }
+                }))
+            } else if pk == pd_b58 {
+                Ok(json!({
+                    "context": {"slot": slot},
+                    "value": {
+                        "lamports": 10_000_000u64,
+                        "owner": BPF_LOADER_UPGRADEABLE_ID_B58,
+                        "executable": false,
+                        "data": [pd_b64, "base64"]
+                    }
+                }))
+            } else {
+                Ok(json!({"context": {"slot": slot}, "value": null}))
+            }
+        }
+        other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+#[test]
+fn stage3a_live_dual_rpc_end_to_end_noid_eth_sol_prices_and_quotes_out() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("maker.json");
+    let state_path = dir.path().join("maker-state.json");
+    let quotes_path = dir.path().join("quotes.json");
+
+    let now = system_now_unix();
+    let noid_hash = "ab".repeat(32);
+    let eth_htlc_addr = "0x1234567890abcdef1234567890abcdef12345678";
+    let real_code = real_htlc_bytecode_hex();
+    let sol_program_id = [0x42u8; 32];
+    let sol_program_b58 = pubkey_b58(&sol_program_id);
+    let custom_sol_genesis = pubkey_b58(&[0x77u8; 32]);
+
+    // 1. Live dual Parano1d servers
+    let make_noid_srv = || {
+        let hash = noid_hash.clone();
+        MockHttpServer::spawn_rpc(move |method, _| match method {
+            "paranoid_blockCount" => Ok(json!(300_500u64)),
+            "paranoid_getContractProtocol" => Ok(json!({
+                "tip_height": 300_500u64,
+                "activation_height": 279_370u64,
+                "active_at_next_block": true,
+                "runtime_available": true,
+                "next_block_time_seconds": 30u64,
+                "abi_version": 3u16,
+                "instructions": 16usize,
+                "persistent_registers": 2usize,
+                "classes": [
+                    { "class": "default", "pages": 1usize, "live_inputs": 1usize, "contract_calls": 1usize }
+                ]
+            })),
+            "paranoid_getPeerCount" => Ok(json!(6u64)),
+            "paranoid_getNodeStatus" => Ok(json!({
+                "synced": true,
+                "testnet": false,
+                "isolated_mining": false,
+                "p2p_healthy": true,
+                "p2p_connected_peers": 6usize,
+                "p2p_dispatchable_peers": 6usize
+            })),
+            "paranoid_getChainInfo" => Ok(json!({
+                "height": 300_500u64,
+                "best_hash": hash,
+                "active_slot_count": 1000u64,
+                "log_slots": 24u32
+            })),
+            _ => Err((-32601, "method not found".to_string())),
+        })
+    };
+    let noid1 = make_noid_srv();
+    let noid2 = make_noid_srv();
+
+    // 2. Live dual ETH Sepolia servers (serving real pinned HTLC bytecode)
+    let make_eth_srv = |block_num: u64| {
+        let code = real_code.clone();
+        let h_100 = format!("0x{}", "cc".repeat(32));
+        let h_101 = format!("0x{}", "dd".repeat(32));
+        let ts = format!("0x{:x}", now.saturating_sub(15));
+        MockHttpServer::spawn_rpc(move |method, params| match method {
+            "eth_chainId" => Ok(json!("0xaa36a7")), // 11155111 Sepolia
+            "eth_getBlockByNumber" => {
+                let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
+                match tag {
+                    "finalized" => Ok(json!({
+                        "number": format!("0x{block_num:x}"),
+                        "hash": if block_num == 100 { &h_100 } else { &h_101 },
+                        "timestamp": ts
+                    })),
+                    "0x64" => Ok(json!({
+                        "number": "0x64",
+                        "hash": h_100,
+                        "timestamp": ts
+                    })),
+                    _ => Ok(Value::Null),
+                }
+            }
+            "eth_getCode" => Ok(json!(code)),
+            other => Err((-32601, format!("unknown {other}"))),
+        })
+    };
+    let eth1 = make_eth_srv(100);
+    let eth2 = make_eth_srv(101); // 1 block ahead, agreeing at common block 100!
+
+    // 3. Live dual SOL Devnet servers (immutable program, custom genesis override)
+    let sol1 = MockHttpServer::spawn_rpc(make_sol_rpc_handler(
+        custom_sol_genesis.clone(),
+        500_000,
+        (now.saturating_sub(5)) as i64,
+        sol_program_id,
+        None,
+    ));
+    let sol2 = MockHttpServer::spawn_rpc(make_sol_rpc_handler(
+        custom_sol_genesis.clone(),
+        500_004,
+        (now.saturating_sub(4)) as i64,
+        sol_program_id,
+        None,
+    ));
+
+    // 4. Live SafeTrade price server
+    let price_body = serde_json::to_string(&json!({
+        "observed_at": now.saturating_sub(3),
+        "venue": "safetrade",
+        "noid_usd": { "bid": "0.1200", "ask": "0.1204" },
+        "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+        "sol_usd": { "bid": "150.00", "ask": "150.50" },
+        "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+        "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+    }))
+    .unwrap();
+    let price_srv = MockHttpServer::spawn(move |_verb, _body| price_body.clone());
+
+    // 5. Dual-market config (EthSepolia + SolDevnet, require_dual_rpc = true)
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.markets.push(MarketConfig::default_for(
+        MakerChain::SolDevnet,
+        MakerAsset::Sol,
+        10_000_000_000,
+    ));
+    cfg.risk.require_dual_rpc = true;
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    let st = MakerState::new(&params, 11_000_000_000).unwrap();
+    st.save(&state_path).unwrap();
+
+    // 6. Execute live dual-RPC tick with --live --i-understand-live-maker --write --quotes-out!
+    let (ok, out, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_srv.url,
+        "--noid-rpc",
+        &noid1.url,
+        "--noid-rpc-2",
+        &noid2.url,
+        "--eth-rpc",
+        &eth1.url,
+        "--eth-rpc-2",
+        &eth2.url,
+        "--eth-htlc-addr",
+        eth_htlc_addr,
+        "--sol-rpc",
+        &sol1.url,
+        "--sol-rpc-2",
+        &sol2.url,
+        "--sol-program-id",
+        &sol_program_b58,
+        "--sol-genesis-hash",
+        &custom_sol_genesis,
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--write",
+        "--live",
+        "--i-understand-live-maker",
+    ]);
+    assert!(ok, "live dual-RPC tick failed: {err}");
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["halted"], false, "unexpected halt: {rep}");
+    assert_eq!(rep["mode"], "live");
+    assert_eq!(rep["live_authorized"], true);
+    assert_eq!(rep["simulated"], false);
+
+    // Verify atomic 0600 --quotes-out JSON matches orderbook.js schema exactly!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&quotes_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "--quotes-out must be 0600, got {:04o}", mode);
+    }
+    let exported: Value =
+        serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(exported["version"], 1);
+    assert_eq!(exported["mode"], "live");
+    assert_eq!(exported["simulated"], false);
+    assert_eq!(exported["halted"], false);
+    assert_eq!(exported["halt_reasons"], json!([]));
+    assert!(exported["generated_at"].as_u64().unwrap() >= now.saturating_sub(5));
+
+    let quotes = exported["quotes"].as_array().unwrap();
+    assert!(quotes.iter().any(|q| q["chain"] == "eth" && q["network"] == "sepolia" && q["asset"] == "ETH"));
+    assert!(quotes.iter().any(|q| q["chain"] == "sol" && q["network"] == "devnet" && q["asset"] == "SOL"));
+    for q in quotes {
+        // Base-10 decimal strings for JS BigInt precision!
+        let nm = q["noid_micro"].as_str().expect("noid_micro must be string");
+        let qu = q["quote_units"].as_str().expect("quote_units must be string");
+        let ep = q["eff_price_e8"].as_str().expect("eff_price_e8 must be string");
+        assert!(nm.parse::<u64>().unwrap() >= MIN_NOID_DUST_MICRO);
+        assert!(qu.parse::<u128>().unwrap() > 0);
+        assert!(ep.parse::<u128>().unwrap() > 0);
+        assert!(q["quote_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(matches!(q["side"].as_str(), Some("buy-noid" | "sell-noid")));
+        assert!(q["expires_at"].as_u64().unwrap() > now);
+    }
+}
+
+#[test]
+fn stage3a_eth_watcher_fail_closed_single_node_wrong_chain_fork_stale_and_bad_bytecode() {
+    let real_code = real_htlc_bytecode_hex();
+    let htlc_addr = "0x1234567890abcdef1234567890abcdef12345678";
+    let h_100 = format!("0x{}", "aa".repeat(32));
+    let h_100_fork = format!("0x{}", "ff".repeat(32));
+    let h_101 = format!("0x{}", "bb".repeat(32));
+    let fresh_ts = format!("0x{:x}", NOW_UNIX - 30);
+    let pos_ok_ts = format!("0x{:x}", NOW_UNIX - 1_000); // Real PoS finality lag (<= 1,740s on Sepolia/Mainnet)
+    let stale_pos_ts = format!("0x{:x}", NOW_UNIX - 1_800); // Exceeds 1,740s on Sepolia/Mainnet
+    let stale_reh_ts = format!("0x{:x}", NOW_UNIX - 700); // Exceeds 600s on Rehearsal
+
+    let make_eth_rpc = |chain_hex: &'static str,
+                        block_num: u64,
+                        block_hash: String,
+                        common_hash: String,
+                        ts: String,
+                        code: String,
+                        null_finalized: bool| {
+        ScriptedRpc(move |method: &str, params: &Value| match method {
+            "eth_chainId" => Ok(json!(chain_hex)),
+            "eth_getBlockByNumber" => {
+                let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
+                match tag {
+                    "finalized" if null_finalized => Ok(Value::Null),
+                    "finalized" | "latest" => Ok(json!({
+                        "number": format!("0x{block_num:x}"),
+                        "hash": block_hash,
+                        "timestamp": ts
+                    })),
+                    "0x64" => Ok(json!({
+                        "number": "0x64",
+                        "hash": common_hash,
+                        "timestamp": ts
+                    })),
+                    _ => Ok(Value::Null),
+                }
+            }
+            "eth_getCode" => Ok(json!(code)),
+            _ => Err(swap_cli::watch::RpcError::Remote {
+                code: -32601,
+                message: "unknown".into(),
+            }),
+        })
+    };
+
+    // 1. Single-node when require_dual = true -> FAIL CLOSED!
+    let r1 = make_eth_rpc(
+        "0xaa36a7",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        fresh_ts.clone(),
+        real_code.clone(),
+        false,
+    );
+    let ch_single = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r1,
+        None,
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_single.dual_rpc_ok);
+    assert!(!ch_single.program_immutable_ok);
+
+    // 2. Wrong chain_id (Mainnet 0x1 on EthSepolia) -> FAIL CLOSED!
+    let r_wrong_cid = make_eth_rpc(
+        "0x1",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        fresh_ts.clone(),
+        real_code.clone(),
+        false,
+    );
+    let ch_cid = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r1,
+        Some(&r_wrong_cid),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_cid.dual_rpc_ok);
+    assert!(ch_cid.issues.iter().any(|i| i.contains("chain_id")));
+
+    // 3. 1-block fork hash mismatch at common height 100 -> FAIL CLOSED!
+    let r2_fork = make_eth_rpc(
+        "0xaa36a7",
+        101,
+        h_101.clone(),
+        h_100_fork,
+        fresh_ts.clone(),
+        real_code.clone(),
+        false,
+    );
+    let ch_fork = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r1,
+        Some(&r2_fork),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_fork.dual_rpc_ok);
+    assert!(ch_fork
+        .issues
+        .iter()
+        .any(|i| i.contains("fork detected at common block 100")));
+
+    // 4. 1-block non-fork agreement -> PASSES BOTH dual_rpc_ok & program_immutable_ok!
+    let r2_ok = make_eth_rpc(
+        "0xaa36a7",
+        101,
+        h_101,
+        h_100.clone(),
+        fresh_ts.clone(),
+        real_code.clone(),
+        false,
+    );
+    let ch_ok = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r1,
+        Some(&r2_ok),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(ch_ok.dual_rpc_ok && ch_ok.program_immutable_ok, "{ch_ok:?}");
+
+    // 5. Empty bytecode ("0x") -> FAIL CLOSED!
+    let r_empty = make_eth_rpc(
+        "0xaa36a7",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        fresh_ts.clone(),
+        "0x".to_string(),
+        false,
+    );
+    let ch_empty = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r_empty,
+        Some(&r_empty),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_empty.program_immutable_ok && !ch_empty.dual_rpc_ok);
+    assert!(ch_empty.issues.iter().any(|i| i.contains("empty bytecode")));
+
+    // 6. Wrong bytecode hash -> FAIL CLOSED!
+    let r_wrong_code = make_eth_rpc(
+        "0xaa36a7",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        fresh_ts.clone(),
+        "0x6080604052".to_string(),
+        false,
+    );
+    let ch_bad_code = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r_wrong_code,
+        Some(&r_wrong_code),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_bad_code.program_immutable_ok && !ch_bad_code.dual_rpc_ok);
+    assert!(ch_bad_code
+        .issues
+        .iter()
+        .any(|i| i.contains("HTLC_CODE_HASH")));
+
+    // 7. [MEDIUM-5] PoS finality lag: 1,000s accepted on Sepolia (<= 1,740s),
+    //    1,800s rejected on Sepolia (> 1,740s), and 700s rejected on Rehearsal (> 600s)!
+    let r_pos_ok = make_eth_rpc(
+        "0xaa36a7",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        pos_ok_ts,
+        real_code.clone(),
+        false,
+    );
+    let ch_pos_ok = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r_pos_ok,
+        Some(&r_pos_ok),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(
+        ch_pos_ok.dual_rpc_ok && ch_pos_ok.program_immutable_ok,
+        "real 1,000s PoS finalized lag must be accepted on Sepolia: {ch_pos_ok:?}"
+    );
+
+    let r_stale = make_eth_rpc(
+        "0xaa36a7",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        stale_pos_ts,
+        real_code.clone(),
+        false,
+    );
+    let ch_stale = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r_stale,
+        Some(&r_stale),
+        Some(htlc_addr),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_stale.dual_rpc_ok);
+    assert!(ch_stale.issues.iter().any(|i| i.contains("stale Ethereum")));
+
+    let r_reh_stale = make_eth_rpc(
+        "0x7a69",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        stale_reh_ts,
+        real_code.clone(),
+        false,
+    );
+    let ch_reh_stale = poll_eth_chain_health(
+        MakerChain::EthRehearsal,
+        &r_reh_stale,
+        None,
+        Some(htlc_addr),
+        NOW_UNIX,
+        false,
+        &[],
+    );
+    assert!(!ch_reh_stale.dual_rpc_ok);
+    assert!(ch_reh_stale
+        .issues
+        .iter()
+        .any(|i| i.contains("stale Ethereum")));
+
+    // 8. EthMainnet refuses fallback when "finalized" is null; EthRehearsal falls back to "latest"!
+    let r_main_null = make_eth_rpc(
+        "0x1",
+        100,
+        h_100.clone(),
+        h_100.clone(),
+        fresh_ts.clone(),
+        real_code.clone(),
+        true,
+    );
+    let ch_main_null = poll_eth_chain_health(
+        MakerChain::EthMainnet,
+        &r_main_null,
+        Some(&r_main_null),
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_main_null.dual_rpc_ok);
+    assert!(ch_main_null
+        .issues
+        .iter()
+        .any(|i| i.contains("fallback to latest is forbidden")));
+
+    let r_reh_null = make_eth_rpc(
+        "0x7a69", // 31337
+        100,
+        h_100.clone(),
+        h_100,
+        fresh_ts,
+        real_code,
+        true,
+    );
+    let ch_reh = poll_eth_chain_health(
+        MakerChain::EthRehearsal,
+        &r_reh_null,
+        None,
+        Some(htlc_addr),
+        NOW_UNIX,
+        false,
+        &[],
+    );
+    assert!(ch_reh.dual_rpc_ok && ch_reh.program_immutable_ok, "{ch_reh:?}");
+}
+
+#[test]
+fn stage3a_sol_watcher_fail_closed_mutable_skew_genesis_and_mainnet_override() {
+    let prog_id = [0x55u8; 32];
+    let prog_b58 = pubkey_b58(&prog_id);
+    let fresh_bt = (NOW_UNIX - 10) as i64;
+    let stale_bt = (NOW_UNIX - 400) as i64;
+
+    let make_rpc = |genesis: &str, slot: u64, bt: i64, auth: Option<[u8; 32]>| {
+        let handler = make_sol_rpc_handler(genesis.to_string(), slot, bt, prog_id, auth);
+        ScriptedRpc(move |m: &str, p: &Value| {
+            handler(m, p).map_err(|(code, message)| swap_cli::watch::RpcError::Remote {
+                code,
+                message,
+            })
+        })
+    };
+
+    // 1. Mutable program detected on SolDevnet (program_immutable_ok == false) AND fails closed on SolMainnet!
+    let r_mut_dev = make_rpc(DEVNET_GENESIS_HASH, 500_000, fresh_bt, Some([0x99u8; 32]));
+    let ch_mut_dev = poll_sol_chain_health(
+        MakerChain::SolDevnet,
+        &r_mut_dev,
+        Some(&r_mut_dev),
+        &prog_b58,
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_mut_dev.program_immutable_ok);
+    assert!(ch_mut_dev.issues.iter().any(|i| i.contains("mutable")));
+
+    let r_mut_main = make_rpc(MAINNET_GENESIS_HASH, 500_000, fresh_bt, Some([0x99u8; 32]));
+    let ch_mut_main = poll_sol_chain_health(
+        MakerChain::SolMainnet,
+        &r_mut_main,
+        Some(&r_mut_main),
+        &prog_b58,
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_mut_main.program_immutable_ok && !ch_mut_main.dual_rpc_ok);
+
+    // 2. Slot skew > 50 fails closed!
+    let r_ok = make_rpc(DEVNET_GENESIS_HASH, 500_000, fresh_bt, None);
+    let r_skew = make_rpc(DEVNET_GENESIS_HASH, 500_060, fresh_bt, None);
+    let ch_skew = poll_sol_chain_health(
+        MakerChain::SolDevnet,
+        &r_ok,
+        Some(&r_skew),
+        &prog_b58,
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_skew.dual_rpc_ok);
+    assert!(ch_skew.issues.iter().any(|i| i.contains("max_slot_skew")));
+
+    // 3. Wrong genesis hash fails closed!
+    let r_wrong_gen = make_rpc(&pubkey_b58(&[0x33u8; 32]), 500_000, fresh_bt, None);
+    let ch_gen = poll_sol_chain_health(
+        MakerChain::SolDevnet,
+        &r_wrong_gen,
+        Some(&r_wrong_gen),
+        &prog_b58,
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_gen.dual_rpc_ok);
+    assert!(ch_gen
+        .issues
+        .iter()
+        .any(|i| i.contains("genesis hash mismatch")));
+
+    // 4. Stale Solana blockTime (> 300s) fails closed!
+    let r_stale = make_rpc(DEVNET_GENESIS_HASH, 500_000, stale_bt, None);
+    let ch_stale = poll_sol_chain_health(
+        MakerChain::SolDevnet,
+        &r_stale,
+        Some(&r_stale),
+        &prog_b58,
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_stale.dual_rpc_ok);
+    assert!(ch_stale.issues.iter().any(|i| i.contains("stale Solana")));
+
+    // 5. --sol-genesis-hash MAINNET_GENESIS_HASH on SolDevnet refused by BOTH watcher AND CLI!
+    let ch_mm_on_dev = poll_sol_chain_health(
+        MakerChain::SolDevnet,
+        &r_ok,
+        Some(&r_ok),
+        &prog_b58,
+        Some(MAINNET_GENESIS_HASH),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_mm_on_dev.dual_rpc_ok);
+    assert!(ch_mm_on_dev
+        .issues
+        .iter()
+        .any(|i| i.contains("MAINNET_GENESIS_HASH")));
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("sol.json");
+    let state_path = dir.path().join("sol-state.json");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+    let cfg = sample_config(MakerChain::SolDevnet, MakerAsset::Sol);
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    MakerState::new(&params, 5_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+    write_price_fixture(&price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--sol-rpc",
+        "http://127.0.0.1:18899",
+        "--sol-program-id",
+        &prog_b58,
+        "--sol-genesis-hash",
+        MAINNET_GENESIS_HASH,
+    ]);
+    assert!(!ok);
+    assert!(err.contains("MAINNET_GENESIS_HASH"), "{err}");
+}
+
+#[test]
+fn stage3a_eth_and_sol_api_key_url_redaction_and_quotes_out_hygiene() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("maker.json");
+    let state_path = dir.path().join("maker-state.json");
+    let quotes_path = dir.path().join("quotes.json");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+    let ch_path = dir.path().join("ch.json");
+
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.markets.push(MarketConfig::default_for(
+        MakerChain::SolDevnet,
+        MakerAsset::Sol,
+        10_000_000_000,
+    ));
+    cfg.risk.require_dual_rpc = true;
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    MakerState::new(&params, 5_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+
+    let now = system_now_unix();
+    write_price_fixture(&price_path, now.saturating_sub(5), "0.1200", "0.1204");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+    write_chain_health_fixture(&ch_path, &[]);
+
+    let sol_prog_b58 = pubkey_b58(&[0x61u8; 32]);
+
+    // 1. Dead loopback ports with secret API keys in ETH and SOL URLs must NEVER leak!
+    let closed_eth = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_eth_port = closed_eth.local_addr().unwrap().port();
+    drop(closed_eth);
+    let closed_sol = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_sol_port = closed_sol.local_addr().unwrap().port();
+    drop(closed_sol);
+
+    let eth_secret_url =
+        format!("http://127.0.0.1:{dead_eth_port}/v2/ETH_SECRET_PATH?api_key=ETH_KEY_999");
+    let sol_secret_url =
+        format!("http://127.0.0.1:{dead_sol_port}/v2/SOL_SECRET_PATH?api_key=SOL_KEY_888");
+
+    let (ok, out, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--eth-rpc",
+        &eth_secret_url,
+        "--sol-rpc",
+        &sol_secret_url,
+        "--sol-program-id",
+        &sol_prog_b58,
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--write",
+        "--rpc-timeout",
+        "1",
+    ]);
+    assert!(ok, "halted tick should return JSON report cleanly: {err}");
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["halted"], true);
+
+    let persisted_state = std::fs::read_to_string(&state_path).unwrap();
+    let exported_quotes = std::fs::read_to_string(&quotes_path).unwrap();
+    for secret in ["ETH_SECRET_PATH", "ETH_KEY_999", "SOL_SECRET_PATH", "SOL_KEY_888"] {
+        assert!(!out.contains(secret), "stdout leaked {secret}: {out}");
+        assert!(!err.contains(secret), "stderr leaked {secret}: {err}");
+        assert!(
+            !persisted_state.contains(secret),
+            "state leaked {secret}: {persisted_state}"
+        );
+        assert!(
+            !exported_quotes.contains(secret),
+            "quotes-out leaked {secret}: {exported_quotes}"
+        );
+    }
+
+    // Halted --quotes-out snapshot reflects halted=true, empty quotes, "dry-run" mode!
+    let qv: Value = serde_json::from_str(&exported_quotes).unwrap();
+    assert_eq!(qv["version"], 1);
+    assert_eq!(qv["mode"], "dry-run");
+    assert_eq!(qv["simulated"], true);
+    assert_eq!(qv["halted"], true);
+    assert_eq!(qv["quotes"], json!([]));
+
+    // 2. --quotes-out refuses colliding with --config or --state!
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--quotes-out",
+        cfg_path.to_str().unwrap(),
+    ]);
+    assert!(!ok && err.contains("must not point to --config"), "{err}");
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--quotes-out",
+        state_path.to_str().unwrap(),
+    ]);
+    assert!(!ok && err.contains("must not point to --state"), "{err}");
+
+    // 3. --quotes-out refuses symlink target!
+    #[cfg(unix)]
+    {
+        let link_q = dir.path().join("quotes-link.json");
+        std::os::unix::fs::symlink(&quotes_path, &link_q).unwrap();
+        let (ok, _, err) = run_cli(&[
+            "maker",
+            "tick",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--price-fixture",
+            price_path.to_str().unwrap(),
+            "--noid-fixture",
+            noid_path.to_str().unwrap(),
+            "--quotes-out",
+            link_q.to_str().unwrap(),
+        ]);
+        assert!(!ok && err.contains("symlink"), "{err}");
+    }
+
+    // 4. --now and --chain-health-fixture refused with --eth-rpc or --sol-rpc!
+    let now_str = now.to_string();
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--eth-rpc",
+        "http://127.0.0.1:18545",
+        "--now",
+        &now_str,
+    ]);
+    assert!(!ok && err.contains("--now"), "{err}");
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--sol-rpc",
+        "http://127.0.0.1:18899",
+        "--chain-health-fixture",
+        ch_path.to_str().unwrap(),
+    ]);
+    assert!(!ok && err.contains("--chain-health-fixture"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 Independent Adversarial Audit Regression Tests (1c9a523d)
+// ---------------------------------------------------------------------------
+
+fn sample_quote_level(chain: MakerChain, asset: MakerAsset, idx: usize) -> QuoteLevel {
+    QuoteLevel {
+        quote_id: format!("q-{idx}"),
+        chain,
+        asset,
+        side: QuoteSide::BuyNoid,
+        tier_index: 0,
+        tier_usd_cents: 10_000,
+        noid_usd_price_e8: 12_000_000,
+        spread_bps: 100,
+        skew_bps: 0,
+        noid_micro: 1_000_000,
+        quote_units: 100_000_000_000_000_000,
+        clamped: false,
+        expires_at: NOW_UNIX + 300,
+    }
+}
+
+fn empty_tick_report(mode: MakerMode, halted: bool) -> MakerTickReport {
+    MakerTickReport {
+        mode,
+        live_authorized: mode == MakerMode::Live && !halted,
+        halted,
+        halt_reasons: Vec::new(),
+        warnings: Vec::new(),
+        noid_tip: 300_500,
+        vault_remaining_budget_micronoid: 100_000_000,
+        vault_balance_micronoid: 5_000_000_000,
+        open_swaps_count: 0,
+        open_noid_micro: 0,
+        planned_quotes: Vec::new(),
+        withdraw_quote_ids: Vec::new(),
+        active_swap_checks: Vec::new(),
+        simulated: mode != MakerMode::Live,
+    }
+}
+
+#[test]
+fn stage3_audit_high3_quotes_out_schema_caps_utf8_and_eth_rehearsal_refusal() {
+    let dir = TempDir::new().unwrap();
+    let q_path = dir.path().join("quotes.json");
+
+    // 1. DryRun -> mode == "dry-run", simulated == true; caps quotes & withdraw_quote_ids <= 256.
+    let mut rep_dry = empty_tick_report(MakerMode::DryRun, false);
+    rep_dry.planned_quotes = (0..300)
+        .map(|i| sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, i))
+        .collect();
+    rep_dry.withdraw_quote_ids = (0..300).map(|i| format!("w-{i}")).collect();
+    write_quotes_snapshot(&q_path, &rep_dry, NOW_UNIX).unwrap();
+    let v_dry: Value = serde_json::from_str(&std::fs::read_to_string(&q_path).unwrap()).unwrap();
+    assert_eq!(v_dry["mode"], "dry-run");
+    assert_eq!(v_dry["simulated"], true);
+    assert_eq!(v_dry["halted"], false);
+    assert_eq!(v_dry["quotes"].as_array().unwrap().len(), 256);
+    assert_eq!(v_dry["withdraw_quote_ids"].as_array().unwrap().len(), 256);
+
+    // 2. Live (not halted) -> mode == "live", simulated == false.
+    let mut rep_live = empty_tick_report(MakerMode::Live, false);
+    rep_live.planned_quotes = vec![sample_quote_level(MakerChain::SolDevnet, MakerAsset::Sol, 0)];
+    write_quotes_snapshot(&q_path, &rep_live, NOW_UNIX).unwrap();
+    let v_live: Value = serde_json::from_str(&std::fs::read_to_string(&q_path).unwrap()).unwrap();
+    assert_eq!(v_live["mode"], "live");
+    assert_eq!(v_live["simulated"], false);
+    assert_eq!(v_live["quotes"].as_array().unwrap().len(), 1);
+    assert_eq!(v_live["quotes"][0]["chain"], "sol");
+    assert_eq!(v_live["quotes"][0]["network"], "devnet");
+
+    // 3. Halted report with non-empty planned_quotes + >64 multi-byte UTF-8 halt_reasons:
+    //    quotes MUST be empty, halt_reasons capped to 64, each <= 512 bytes AND <= 512 UTF-16 units!
+    let mut rep_halted = empty_tick_report(MakerMode::DryRun, true);
+    rep_halted.simulated = false; // deliberately inconsistent: exporter must derive simulated from mode
+    rep_halted.planned_quotes = vec![sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 1)];
+    rep_halted.halt_reasons = (0..80)
+        .map(|i| {
+            if i == 0 {
+                "é".repeat(300) // 600 UTF-8 bytes, 300 chars
+            } else if i == 1 {
+                "🚀".repeat(200) // 800 UTF-8 bytes, 400 UTF-16 code units, 200 chars
+            } else {
+                format!("halt reason #{i}: {}", "x".repeat(700))
+            }
+        })
+        .collect();
+    write_quotes_snapshot(&q_path, &rep_halted, NOW_UNIX).unwrap();
+    let v_halted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&q_path).unwrap()).unwrap();
+    assert_eq!(v_halted["mode"], "dry-run");
+    assert_eq!(v_halted["simulated"], true);
+    assert_eq!(v_halted["halted"], true);
+    assert_eq!(v_halted["quotes"], json!([]));
+    let reasons = v_halted["halt_reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 64);
+    for r in reasons {
+        let s = r.as_str().unwrap();
+        assert!(s.len() <= 512, "UTF-8 byte length {} > 512", s.len());
+        assert!(s.chars().count() <= 512);
+        assert!(s.encode_utf16().count() <= 512);
+    }
+    // Verify multi-byte truncation preserved valid characters without panicking or overrunning.
+    assert!(reasons[0].as_str().unwrap().starts_with("ééé"));
+    assert_eq!(reasons[0].as_str().unwrap().len(), 512); // 256 * 2 bytes
+    assert!(reasons[1].as_str().unwrap().starts_with("🚀🚀🚀"));
+    assert_eq!(reasons[1].as_str().unwrap().len(), 512); // 128 * 4 bytes
+
+    // 4. Direct write_quotes_snapshot refuses EthRehearsal quote (eth/localnet unsupported).
+    let mut rep_reh = empty_tick_report(MakerMode::DryRun, false);
+    rep_reh.planned_quotes = vec![sample_quote_level(
+        MakerChain::EthRehearsal,
+        MakerAsset::Eth,
+        0,
+    )];
+    let err_reh = write_quotes_snapshot(&q_path, &rep_reh, NOW_UNIX).unwrap_err();
+    assert!(err_reh.contains("eth-rehearsal"), "{err_reh}");
+
+    // 5. CLI refuses --quotes-out when EthRehearsal is enabled in config.
+    let cfg_path = dir.path().join("eth-reh.json");
+    let state_path = dir.path().join("eth-reh-state.json");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+    let cfg = sample_config(MakerChain::EthRehearsal, MakerAsset::Eth);
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    MakerState::new(&params, 5_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+    write_price_fixture(&price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--quotes-out",
+        q_path.to_str().unwrap(),
+    ]);
+    assert!(!ok);
+    assert!(err.contains("eth-rehearsal"), "{err}");
+}
+
+#[test]
+fn stage3_audit_high4_live_dual_rpc_non_mainnet_and_failing_second_rpc() {
+    let real_code = real_htlc_bytecode_hex();
+    let htlc_addr = "0x1234567890abcdef1234567890abcdef12345678";
+    let sol_prog_id = [0x5au8; 32];
+    let sol_prog_b58 = pubkey_b58(&sol_prog_id);
+    let custom_genesis = pubkey_b58(&[0x7au8; 32]);
+    let now = system_now_unix();
+
+    // 1. Failing second RPC on SolRehearsal & SolDevnet with require_dual = false:
+    //    MUST set dual_rpc_ok == false, program_immutable_ok == false, and include second error!
+    let sol_ok_handler = make_sol_rpc_handler(
+        custom_genesis.clone(),
+        500_000,
+        (NOW_UNIX - 10) as i64,
+        sol_prog_id,
+        None,
+    );
+    let sol_primary = ScriptedRpc(move |m: &str, p: &Value| {
+        sol_ok_handler(m, p).map_err(|(code, message)| swap_cli::watch::RpcError::Remote {
+            code,
+            message,
+        })
+    });
+    let sol_failing_second = ScriptedRpc(|_m: &str, _p: &Value| {
+        Err(swap_cli::watch::RpcError::Transport(
+            "second sol node connection refused".to_string(),
+        ))
+    });
+
+    for chain in [MakerChain::SolRehearsal, MakerChain::SolDevnet] {
+        let ch = poll_sol_chain_health(
+            chain,
+            &sol_primary,
+            Some(&sol_failing_second),
+            &sol_prog_b58,
+            Some(&custom_genesis),
+            NOW_UNIX,
+            false,
+            &[],
+        );
+        assert!(!ch.dual_rpc_ok, "{chain} must fail dual_rpc_ok on failing second RPC: {ch:?}");
+        assert!(
+            !ch.program_immutable_ok,
+            "{chain} must NOT grant single-node program_immutable_ok when second RPC failed: {ch:?}"
+        );
+        assert!(
+            ch.issues
+                .iter()
+                .any(|i| i.contains("connection refused") || i.contains("second Solana RPC")),
+            "{ch:?}"
+        );
+    }
+
+    // 2. Failing second RPC on EthSepolia with require_dual = false:
+    //    MUST set dual_rpc_ok == false AND program_immutable_ok == false!
+    let eth_primary = ScriptedRpc({
+        let code = real_code.clone();
+        let h_100 = format!("0x{}", "aa".repeat(32));
+        let ts = format!("0x{:x}", NOW_UNIX - 20);
+        move |method: &str, _params: &Value| match method {
+            "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_getBlockByNumber" => Ok(json!({
+                "number": "0x64",
+                "hash": h_100,
+                "timestamp": ts
+            })),
+            "eth_getCode" => Ok(json!(code)),
+            _ => Err(swap_cli::watch::RpcError::Remote {
+                code: -32601,
+                message: "unknown".into(),
+            }),
+        }
+    });
+    let eth_failing_second = ScriptedRpc(|_m: &str, _p: &Value| {
+        Err(swap_cli::watch::RpcError::Transport(
+            "second eth node timeout".to_string(),
+        ))
+    });
+    let ch_eth = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &eth_primary,
+        Some(&eth_failing_second),
+        Some(htlc_addr),
+        NOW_UNIX,
+        false,
+        &[],
+    );
+    assert!(!ch_eth.dual_rpc_ok, "{ch_eth:?}");
+    assert!(
+        !ch_eth.program_immutable_ok,
+        "ETH must NOT grant single-node program_immutable_ok when second RPC failed: {ch_eth:?}"
+    );
+
+    // 3. CLI `--live --i-understand-live-maker` on non-mainnet config with `require_dual_rpc: false`
+    //    and ONLY single ETH & SOL RPCs (no --eth-rpc-2, no --sol-rpc-2) MUST HALT!
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("live-single.json");
+    let state_path = dir.path().join("live-single-state.json");
+    let noid_hash = "ab".repeat(32);
+
+    let make_noid_srv = || {
+        let hash = noid_hash.clone();
+        MockHttpServer::spawn_rpc(move |method, _| match method {
+            "paranoid_blockCount" => Ok(json!(300_500u64)),
+            "paranoid_getContractProtocol" => Ok(json!({
+                "tip_height": 300_500u64,
+                "activation_height": 279_370u64,
+                "active_at_next_block": true,
+                "runtime_available": true,
+                "next_block_time_seconds": 30u64,
+                "abi_version": 3u16,
+                "instructions": 16usize,
+                "persistent_registers": 2usize,
+                "classes": [
+                    { "class": "default", "pages": 1usize, "live_inputs": 1usize, "contract_calls": 1usize }
+                ]
+            })),
+            "paranoid_getPeerCount" => Ok(json!(6u64)),
+            "paranoid_getNodeStatus" => Ok(json!({
+                "synced": true,
+                "testnet": false,
+                "isolated_mining": false,
+                "p2p_healthy": true,
+                "p2p_connected_peers": 6usize,
+                "p2p_dispatchable_peers": 6usize
+            })),
+            "paranoid_getChainInfo" => Ok(json!({
+                "height": 300_500u64,
+                "best_hash": hash,
+                "active_slot_count": 1000u64,
+                "log_slots": 24u32
+            })),
+            _ => Err((-32601, "method not found".to_string())),
+        })
+    };
+    let noid1 = make_noid_srv();
+    let noid2 = make_noid_srv();
+    let eth1 = MockHttpServer::spawn_rpc({
+        let code = real_code.clone();
+        let h_100 = format!("0x{}", "cc".repeat(32));
+        let ts = format!("0x{:x}", now.saturating_sub(15));
+        move |method, _| match method {
+            "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_getBlockByNumber" => Ok(json!({
+                "number": "0x64",
+                "hash": h_100,
+                "timestamp": ts
+            })),
+            "eth_getCode" => Ok(json!(code)),
+            other => Err((-32601, format!("unknown {other}"))),
+        }
+    });
+    let sol1 = MockHttpServer::spawn_rpc(make_sol_rpc_handler(
+        custom_genesis.clone(),
+        500_000,
+        (now.saturating_sub(5)) as i64,
+        sol_prog_id,
+        None,
+    ));
+    let price_body = serde_json::to_string(&json!({
+        "observed_at": now.saturating_sub(3),
+        "venue": "safetrade",
+        "noid_usd": { "bid": "0.1200", "ask": "0.1204" },
+        "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+        "sol_usd": { "bid": "150.00", "ask": "150.50" },
+        "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+        "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+    }))
+    .unwrap();
+    let price_srv = MockHttpServer::spawn(move |_v, _b| price_body.clone());
+
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.markets.push(MarketConfig::default_for(
+        MakerChain::SolDevnet,
+        MakerAsset::Sol,
+        10_000_000_000,
+    ));
+    cfg.risk.require_dual_rpc = false; // non-mainnet config without require_dual_rpc
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    MakerState::new(&params, 11_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+
+    let (ok, out, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_srv.url,
+        "--noid-rpc",
+        &noid1.url,
+        "--noid-rpc-2",
+        &noid2.url,
+        "--eth-rpc",
+        &eth1.url,
+        "--sol-rpc",
+        &sol1.url,
+        "--sol-program-id",
+        &sol_prog_b58,
+        "--sol-genesis-hash",
+        &custom_genesis,
+        "--live",
+        "--i-understand-live-maker",
+        "--allow-plain-http",
+    ]);
+    assert!(ok, "halted tick exits 0 with JSON report: {err}");
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["halted"], true, "single-RPC --live must halt: {rep}");
+    assert_eq!(rep["live_authorized"], false);
+    assert_eq!(rep["mode"], "dry-run");
+    assert_eq!(rep["simulated"], true);
+    let reasons: Vec<&str> = rep["halt_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.contains("eth-sepolia") && r.contains("second independent")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|r| r.contains("sol-devnet") && r.contains("second independent")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn stage3_audit_high5_eth_mainnet_sepolia_pins_and_eth_live_immutability() {
+    assert_eq!(
+        PINNED_ETH_MAINNET_HTLC_ADDR,
+        Some("0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70")
+    );
+    assert!(is_pinned_eth_htlc_code_hash_for_chain(
+        MakerChain::EthMainnet,
+        &HTLC_POSEIDON_V2_CODE_HASH
+    ));
+    assert!(!is_pinned_eth_htlc_code_hash_for_chain(
+        MakerChain::EthMainnet,
+        &HTLC_CODE_HASH
+    ));
+    assert!(is_pinned_eth_htlc_code_hash_for_chain(
+        MakerChain::EthSepolia,
+        &HTLC_CODE_HASH
+    ));
+    assert!(is_pinned_eth_htlc_code_hash_for_chain(
+        MakerChain::EthSepolia,
+        &HTLC_POSEIDON_V2_CODE_HASH
+    ));
+
+    let real_v1_code = real_htlc_bytecode_hex();
+    let h_100 = format!("0x{}", "ab".repeat(32));
+    let fresh_ts = format!("0x{:x}", NOW_UNIX - 20);
+
+    // 1. EthMainnet rejects mismatching --eth-htlc-addr override in watcher AND CLI.
+    let seen_main_addrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let r_main = ScriptedRpc({
+        let code = real_v1_code.clone();
+        let h_100 = h_100.clone();
+        let fresh_ts = fresh_ts.clone();
+        let seen = Arc::clone(&seen_main_addrs);
+        move |method: &str, params: &Value| match method {
+            "eth_chainId" => Ok(json!("0x1")),
+            "eth_getBlockByNumber" => Ok(json!({
+                "number": "0x64",
+                "hash": h_100,
+                "timestamp": fresh_ts
+            })),
+            "eth_getCode" => {
+                if let Some(addr) = params.get(0).and_then(Value::as_str) {
+                    seen.lock().unwrap().push(addr.to_string());
+                }
+                Ok(json!(code))
+            }
+            _ => Err(swap_cli::watch::RpcError::Remote {
+                code: -32601,
+                message: "unknown".into(),
+            }),
+        }
+    });
+
+    let ch_override = poll_eth_chain_health(
+        MakerChain::EthMainnet,
+        &r_main,
+        Some(&r_main),
+        Some("0x1111111111111111111111111111111111111111"),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_override.dual_rpc_ok);
+    assert!(!ch_override.program_immutable_ok);
+    assert!(
+        ch_override
+            .issues
+            .iter()
+            .any(|i| i.contains("cannot override pinned eth-mainnet HTLC address")),
+        "{ch_override:?}"
+    );
+
+    // 2. EthMainnet with None resolves to PINNED_ETH_MAINNET_HTLC_ADDR and REJECTS HTLC.sol
+    //    (HTLC_CODE_HASH) because EthMainnet strictly requires HTLC_POSEIDON_V2_CODE_HASH!
+    seen_main_addrs.lock().unwrap().clear();
+    let ch_v1_on_main = poll_eth_chain_health(
+        MakerChain::EthMainnet,
+        &r_main,
+        Some(&r_main),
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_v1_on_main.dual_rpc_ok);
+    assert!(!ch_v1_on_main.program_immutable_ok);
+    assert!(
+        ch_v1_on_main
+            .issues
+            .iter()
+            .any(|i| i.contains("HTLC_POSEIDON_V2_CODE_HASH")),
+        "{ch_v1_on_main:?}"
+    );
+    let queried_main = seen_main_addrs.lock().unwrap().clone();
+    assert_eq!(queried_main.len(), 2);
+    assert!(queried_main
+        .iter()
+        .all(|a| a.eq_ignore_ascii_case("0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70")));
+
+    // 3. EthSepolia with expected_htlc_addr = None STILL calls eth_getCode against
+    //    DEFAULT_ETH_SEPOLIA_HTLC_ADDR (never skips bytecode check)!
+    let seen_sep_addrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let r_sep = ScriptedRpc({
+        let code = real_v1_code.clone();
+        let h_100 = h_100.clone();
+        let fresh_ts = fresh_ts.clone();
+        let seen = Arc::clone(&seen_sep_addrs);
+        move |method: &str, params: &Value| match method {
+            "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_getBlockByNumber" => Ok(json!({
+                "number": "0x64",
+                "hash": h_100,
+                "timestamp": fresh_ts
+            })),
+            "eth_getCode" => {
+                if let Some(addr) = params.get(0).and_then(Value::as_str) {
+                    seen.lock().unwrap().push(addr.to_string());
+                }
+                Ok(json!(code))
+            }
+            _ => Err(swap_cli::watch::RpcError::Remote {
+                code: -32601,
+                message: "unknown".into(),
+            }),
+        }
+    });
+    let ch_sep_default = poll_eth_chain_health(
+        MakerChain::EthSepolia,
+        &r_sep,
+        Some(&r_sep),
+        None,
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(
+        ch_sep_default.dual_rpc_ok && ch_sep_default.program_immutable_ok,
+        "{ch_sep_default:?}"
+    );
+    let queried_sep = seen_sep_addrs.lock().unwrap().clone();
+    assert_eq!(queried_sep.len(), 2);
+    assert!(queried_sep
+        .iter()
+        .all(|a| a.eq_ignore_ascii_case(DEFAULT_ETH_SEPOLIA_HTLC_ADDR)));
+
+    // 4. MakerEngine::tick enforces program_immutable_ok on ETH chains when auth.live_flag == true
+    //    (even on non-mainnet EthSepolia with dual_rpc_ok == true)!
+    let cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    let params = cfg.validate().unwrap();
+    let mut state = MakerState::new(&params, 11_000_000_000).unwrap();
+    let mut inp = healthy_tick_inputs(MakerChain::EthSepolia, 300_500);
+    inp.chain_health = vec![ChainHealth {
+        chain: MakerChain::EthSepolia,
+        dual_rpc_ok: true,
+        program_immutable_ok: false,
+        issues: vec!["unverified bytecode".to_string()],
+    }];
+    let rep_live = MakerEngine::tick(&cfg, &mut state, &inp, LiveAuthorization::full_live());
+    assert!(rep_live.halted, "ETH --live must halt when program_immutable_ok is false");
+    assert!(!rep_live.live_authorized);
+    assert!(
+        rep_live
+            .halt_reasons
+            .iter()
+            .any(|r| r.contains("program immutability")),
+        "{:?}",
+        rep_live.halt_reasons
+    );
+
+    // 5. CLI rejects overriding PINNED_ETH_MAINNET_HTLC_ADDR before contacting RPC.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("eth-main.json");
+    let state_path = dir.path().join("eth-main-state.json");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+    let cfg_main = sample_config(MakerChain::EthMainnet, MakerAsset::Eth);
+    let params_main = cfg_main.validate().unwrap();
+    cfg_main.save(&cfg_path, true).unwrap();
+    MakerState::new(&params_main, 11_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+    write_price_fixture(&price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--eth-htlc-addr",
+        "0x1111111111111111111111111111111111111111",
+    ]);
+    assert!(!ok);
+    assert!(
+        err.contains("cannot override pinned eth-mainnet HTLC address"),
+        "{err}"
+    );
+}
+
+#[test]
+fn stage3_audit_medium3_scrub_sensitive_urls_mixed_case_utf8_paths_and_queries() {
+    let url1 = "https://rpc.vendor.example/v2/SUPERSECRETKEY99?api_key=MYSECRET123&mode=fast";
+    let msg = "érror — failed HTTP://user:pass@first.example:8545/v2/LEAKED_FIRST_KEY?tok=FIRSTTOK99 before HTTPS://second.example/v3/LEAKED_SECOND_KEY?k=SECTOK88; echo SUPERSECRETKEY99 and MYSECRET123 and /v2/SUPERSECRETKEY99";
+    let clean = scrub_sensitive_urls(msg, &[url1]);
+    for secret in [
+        "user:pass",
+        "LEAKED_FIRST_KEY",
+        "FIRSTTOK99",
+        "LEAKED_SECOND_KEY",
+        "SECTOK88",
+        "SUPERSECRETKEY99",
+        "MYSECRET123",
+    ] {
+        assert!(!clean.contains(secret), "leaked {secret:?} in {clean:?}");
+    }
+    assert!(clean.starts_with("érror — "), "{clean:?}");
+    assert!(clean.contains("http://first.example:8545"), "{clean:?}");
+    assert!(clean.contains("https://second.example"), "{clean:?}");
+}
+
+#[test]
+fn stage3_audit_medium4_multi_chain_single_rpc_and_sol_program_id_conflict() {
+    let dir = TempDir::new().unwrap();
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+    write_price_fixture(&price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    // 1. Multiple enabled ETH chains + --eth-rpc -> refused!
+    let cfg_multi_eth = dir.path().join("multi-eth.json");
+    let st_multi_eth = dir.path().join("multi-eth-state.json");
+    let mut c_eth = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    c_eth.markets.push(MarketConfig::default_for(
+        MakerChain::EthRehearsal,
+        MakerAsset::Eth,
+        10_000_000_000,
+    ));
+    let p_eth = c_eth.validate().unwrap();
+    c_eth.save(&cfg_multi_eth, true).unwrap();
+    MakerState::new(&p_eth, 5_000_000_000)
+        .unwrap()
+        .save(&st_multi_eth)
+        .unwrap();
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_multi_eth.to_str().unwrap(),
+        "--state",
+        st_multi_eth.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--eth-rpc",
+        "http://127.0.0.1:18545",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("multiple Ethereum chains"), "{err}");
+
+    // 2. Multiple enabled SOL chains + --sol-rpc -> refused!
+    let cfg_multi_sol = dir.path().join("multi-sol.json");
+    let st_multi_sol = dir.path().join("multi-sol-state.json");
+    let mut c_sol = sample_config(MakerChain::SolDevnet, MakerAsset::Sol);
+    c_sol.markets.push(MarketConfig::default_for(
+        MakerChain::SolRehearsal,
+        MakerAsset::Sol,
+        10_000_000_000,
+    ));
+    let p_sol = c_sol.validate().unwrap();
+    c_sol.save(&cfg_multi_sol, true).unwrap();
+    MakerState::new(&p_sol, 5_000_000_000)
+        .unwrap()
+        .save(&st_multi_sol)
+        .unwrap();
+
+    let prog_a = pubkey_b58(&[0x41u8; 32]);
+    let prog_b = pubkey_b58(&[0x42u8; 32]);
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_multi_sol.to_str().unwrap(),
+        "--state",
+        st_multi_sol.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--sol-rpc",
+        "http://127.0.0.1:18899",
+        "--sol-program-id",
+        &prog_a,
+    ]);
+    assert!(!ok);
+    assert!(err.contains("multiple Solana chains"), "{err}");
+
+    // 3. Conflicting --sol-program-id vs config.risk.sol_pinned_program_id -> refused!
+    let cfg_pin = dir.path().join("sol-pin.json");
+    let st_pin = dir.path().join("sol-pin-state.json");
+    let mut c_pin = sample_config(MakerChain::SolDevnet, MakerAsset::Sol);
+    c_pin.risk.sol_pinned_program_id = Some(prog_a.clone());
+    let p_pin = c_pin.validate().unwrap();
+    c_pin.save(&cfg_pin, true).unwrap();
+    MakerState::new(&p_pin, 5_000_000_000)
+        .unwrap()
+        .save(&st_pin)
+        .unwrap();
+
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_pin.to_str().unwrap(),
+        "--state",
+        st_pin.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--sol-program-id",
+        &prog_b,
+    ]);
+    assert!(!ok);
+    assert!(
+        err.contains("conflicts with config.risk.sol_pinned_program_id"),
+        "{err}"
+    );
+}
+
+#[test]
+fn stage3_audit_medium6_quotes_out_parent_symlink_lock_and_kill_switch_collisions() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("maker.json");
+    let state_path = dir.path().join("maker-state.json");
+    let ks_path = dir.path().join("KILL_SWITCH");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+
+    let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    cfg.risk.kill_switch_file = Some(ks_path.clone());
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    MakerState::new(&params, 5_000_000_000)
+        .unwrap()
+        .save(&state_path)
+        .unwrap();
+    write_price_fixture(&price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    // 1. --quotes-out colliding with <state>.lock -> refused!
+    let mut lock_os = state_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--quotes-out",
+        lock_path.to_str().unwrap(),
+    ]);
+    assert!(!ok);
+    assert!(err.contains("state lock file"), "{err}");
+
+    // 2. --quotes-out colliding with config.risk.kill_switch_file -> refused!
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--quotes-out",
+        ks_path.to_str().unwrap(),
+    ]);
+    assert!(!ok);
+    assert!(err.contains("kill_switch_file"), "{err}");
+
+    // 3. Symlinked parent directory refused by BOTH CLI precheck AND direct atomic_write_0600!
+    #[cfg(unix)]
+    {
+        let real_sub = dir.path().join("real-sub");
+        std::fs::create_dir(&real_sub).unwrap();
+        let sym_sub = dir.path().join("sym-sub");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        let q_under_sym = sym_sub.join("quotes.json");
+
+        let (ok, _, err) = run_cli(&[
+            "maker",
+            "tick",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--price-fixture",
+            price_path.to_str().unwrap(),
+            "--noid-fixture",
+            noid_path.to_str().unwrap(),
+            "--quotes-out",
+            q_under_sym.to_str().unwrap(),
+        ]);
+        assert!(!ok);
+        assert!(err.contains("symlink"), "{err}");
+
+        let rep = empty_tick_report(MakerMode::DryRun, true);
+        let direct_err = write_quotes_snapshot(&q_under_sym, &rep, NOW_UNIX).unwrap_err();
+        assert!(direct_err.contains("symlink"), "{direct_err}");
+    }
+}
+
+#[test]
+fn stage3_audit_info1_info2_unconditional_sol_mainnet_genesis_and_tick_error_withdrawal() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("eth-only.json");
+    let state_path = dir.path().join("eth-only-state.json");
+    let quotes_path = dir.path().join("quotes.json");
+    let price_path = dir.path().join("prices.json");
+    let missing_noid_path = dir.path().join("missing-noid.json");
+
+    let cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+
+    // Seed state with active quotes so [INFO-2] verifies they are withdrawn on gather_tick_inputs error!
+    let mut state = MakerState::new(&params, 5_000_000_000).unwrap();
+    state.active_quotes = vec![
+        ActiveQuoteRecord::from_quote(
+            &sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 10),
+            NOW_UNIX - 30,
+        ),
+        ActiveQuoteRecord::from_quote(
+            &sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 11),
+            NOW_UNIX - 30,
+        ),
+    ];
+    state.save(&state_path).unwrap();
+    write_price_fixture(&price_path, NOW_UNIX - 5, "0.1200", "0.1204");
+
+    // 1. [INFO-1] --sol-genesis-hash MAINNET_GENESIS_HASH rejected unconditionally even on ETH-only config!
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        missing_noid_path.to_str().unwrap(),
+        "--sol-rpc",
+        "http://127.0.0.1:18899",
+        "--sol-genesis-hash",
+        MAINNET_GENESIS_HASH,
+    ]);
+    assert!(!ok);
+    assert!(err.contains("MAINNET_GENESIS_HASH"), "{err}");
+
+    // 2. [INFO-2] When gather_tick_inputs fails AFTER validate_sources_against_config succeeds
+    //    and --quotes-out is set, cmd_tick writes a halted withdrawal snapshot before exiting non-zero!
+    let (ok, _, err) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        missing_noid_path.to_str().unwrap(),
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--now",
+        &NOW_UNIX.to_string(),
+    ]);
+    assert!(!ok, "missing --noid-fixture must exit non-zero");
+    assert!(err.contains("--noid-fixture"), "{err}");
+
+    let exported = std::fs::read_to_string(&quotes_path)
+        .expect("cmd_tick must write halted withdrawal snapshot on gather_tick_inputs failure");
+    let qv: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(qv["version"], 1);
+    assert_eq!(qv["mode"], "dry-run");
+    assert_eq!(qv["simulated"], true);
+    assert_eq!(qv["halted"], true);
+    assert_eq!(qv["generated_at"], NOW_UNIX);
+    assert_eq!(qv["quotes"], json!([]));
+    assert_eq!(qv["withdraw_quote_ids"], json!(["q-10", "q-11"]));
+    assert!(
+        qv["halt_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().is_some_and(|s| s.contains("--noid-fixture"))),
+        "{qv}"
+    );
 }

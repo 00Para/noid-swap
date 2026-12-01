@@ -484,16 +484,30 @@ pub(crate) fn precheck_new_output_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically replace `path` with `bytes`: create uniquely-named temp file (`0600` on Unix),
-/// write + `fsync`, atomic `rename`, and `fsync` parent directory.
+/// Atomically replace `path` with `bytes`: verify non-symlink regular parent directory and
+/// target (failing closed on stat errors other than `NotFound`), create uniquely-named temp
+/// file (`0600` on Unix), write + `fsync`, atomic `rename`, and `fsync` parent directory.
 pub(crate) fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "{}: refusing to overwrite symlink or non-regular file",
-                path.display()
-            ));
+    let parent = parent_dir(path);
+    let pmeta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("parent directory {}: {e}", parent.display()))?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!(
+            "parent directory {} is not a regular directory (refusing symlink or non-directory)",
+            parent.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "{}: refusing to overwrite symlink or non-regular file",
+                    path.display()
+                ));
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat {}: {e}", path.display())),
     }
     let tmp = unique_tmp_path(path)?;
     let write_res = (|| -> Result<(), String> {

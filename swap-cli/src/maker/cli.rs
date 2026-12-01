@@ -7,7 +7,7 @@
 //! - `swap-cli maker run`
 //! - `swap-cli maker status`
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -18,8 +18,11 @@ use serde_json::json;
 
 use crate::parano1d_ext::preflight::{evaluate_preflight, NodeStatusInfo, PreflightOptions};
 use crate::parano1d_ext::{
-    normalize_fixed_hex, read_regular_file_bounded, redact_url, system_now_unix,
+    atomic_write_0600, normalize_fixed_hex, parent_dir, read_regular_file_bounded, redact_url,
+    system_now_unix,
 };
+use crate::sol_params::{is_reserved_program_id, MAINNET_GENESIS_HASH};
+use crate::solkey::parse_pubkey_strict;
 use crate::swapfile::SwapLock;
 use crate::watch::exec::ExecJsonRpc;
 use crate::watch::http::{is_loopback_http, normalize_endpoint, HttpJsonRpc, HttpUrl};
@@ -29,8 +32,12 @@ use super::config::{MakerAsset, MakerChain, MakerConfig, MakerMode};
 use super::daemon::{
     ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs, MakerTickReport,
 };
-use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed};
+use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed, QuoteLevel};
 use super::state::MakerState;
+use super::watchers::{
+    normalize_eth_address, poll_eth_chain_health, poll_sol_chain_health,
+    PINNED_ETH_MAINNET_HTLC_ADDR,
+};
 use super::{MAX_NOID_DUAL_TIP_DIFF, MIN_NOID_DUST_MICRO};
 
 type Res<T> = Result<T, String>;
@@ -40,6 +47,11 @@ const MAX_LOCK_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 10;
 const MAX_CHAIN_HEALTH_FIXTURE_BYTES: usize = 256 * 1024;
 const MAX_RETAINED_RUN_REPORTS: usize = 16;
+const QUOTES_FEED_VERSION: u32 = 1;
+const MAX_EXPORTED_HALT_REASONS: usize = 64;
+const MAX_EXPORTED_HALT_REASON_LEN: usize = 512;
+const MAX_EXPORTED_QUOTES: usize = 256;
+const MAX_EXPORTED_WITHDRAW_IDS: usize = 256;
 const DEFAULT_START_HEIGHT: u64 = 300_000;
 const DEFAULT_PERIOD_BLOCKS: u64 = 2_880;
 const DEFAULT_BUDGET_MICRONOID: u64 = 100_000_000;
@@ -58,8 +70,10 @@ const MAKER_USAGE: &str = "usage:
   swap-cli maker tick --config FILE --state STATE
                       (--price-fixture FILE | --price-url URL)
                       (--noid-fixture FILE [--noid-fixture-2 FILE] | --noid-rpc URL [--noid-rpc-2 URL])
+                      [--eth-rpc URL [--eth-rpc-2 URL] [--eth-rpc2-is-remote] [--eth-htlc-addr 0x...]]
+                      [--sol-rpc URL [--sol-rpc-2 URL] [--sol-rpc2-is-remote] [--sol-program-id BASE58] [--sol-genesis-hash BASE58]]
                       [--preflight-fixture FILE (fixtures only)] [--chain-health-fixture FILE (fixtures only)]
-                      [--t21-share-bps N] [--t21-marker-tripped] [--proof-pool-ready N]
+                      [--quotes-out FILE] [--t21-share-bps N] [--t21-marker-tripped] [--proof-pool-ready N]
                       [--now UNIX (fixtures only)] [--write] [--lock-timeout-secs 1..=60]
                       [--live --i-understand-live-maker (live RPC/price feeds only)]
                       [--allow-zero-peers] [--allow-testnet] [--allow-pre-v2-1]
@@ -210,8 +224,9 @@ fn print_json<T: Serialize>(value: &T) -> Res<()> {
     Ok(())
 }
 
-/// Scrub raw URLs (credentials, paths, query strings, and any inline `http(s)://...` tokens)
-/// from runtime error strings so secrets/API keys never reach stdout, stderr, or persisted state.
+/// Scrub raw URLs (credentials, paths, opaque path segments, query strings, query values,
+/// and any case-insensitive inline `http(s)://...` tokens) from runtime error strings so
+/// secrets/API keys never reach stdout, stderr, `--quotes-out`, or persisted state.
 pub fn scrub_sensitive_urls(msg: &str, urls: &[&str]) -> String {
     let mut out = msg.to_string();
     for &raw in urls {
@@ -240,19 +255,48 @@ pub fn scrub_sensitive_urls(msg: &str, urls: &[&str]) -> String {
                     out = out.replace(&format!("{host}{suffix}"), host);
                     out = out.replace(suffix, "");
                 }
-                if let Some((_, q)) = suffix.split_once('?') {
+                let (path_only, query_opt) = match suffix.split_once('?') {
+                    Some((p, q)) => (p, Some(q.split('#').next().unwrap_or(q))),
+                    None => (suffix.split('#').next().unwrap_or(suffix), None),
+                };
+                if path_only.len() > 1 {
+                    out = out.replace(path_only, "");
+                }
+                for seg in path_only.split('/').filter(|s| s.len() >= 12) {
+                    out = out.replace(seg, "<redacted>");
+                }
+                if let Some(q) = query_opt {
                     if !q.is_empty() {
                         out = out.replace(&format!("?{q}"), "");
                         out = out.replace(q, "<redacted>");
+                        for pair in q.split('&') {
+                            if let Some((_, v)) = pair.split_once('=') {
+                                if v.len() >= 6 {
+                                    out = out.replace(v, "<redacted>");
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    // Redact any remaining inline http(s)://... token with path/query/credentials.
+    // Redact any remaining inline http(s)://... token case-insensitively, picking the earliest
+    // match across both schemes (ASCII lowercasing preserves exact UTF-8 byte offsets).
     let mut scrubbed = String::with_capacity(out.len());
     let mut rest = out.as_str();
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let next_pos = match (lower.find("https://"), lower.find("http://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(pos) = next_pos else {
+            scrubbed.push_str(rest);
+            break;
+        };
         scrubbed.push_str(&rest[..pos]);
         let tail = &rest[pos..];
         let end = tail
@@ -262,7 +306,6 @@ pub fn scrub_sensitive_urls(msg: &str, urls: &[&str]) -> String {
         scrubbed.push_str(&redact_url(candidate));
         rest = &tail[end..];
     }
-    scrubbed.push_str(rest);
     scrubbed
 }
 
@@ -283,6 +326,176 @@ fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
         Some(cparent.join(name))
     };
     matches!((norm(a), norm(b)), (Some(na), Some(nb)) if na == nb)
+}
+
+fn check_quotes_out_target(path: &Path) -> Res<()> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    if name.is_none() {
+        return Err(format!(
+            "--quotes-out {}: invalid target filename",
+            path.display()
+        ));
+    }
+    let parent = parent_dir(path);
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
+        format!(
+            "--quotes-out {}: parent directory {} stat failed: {e}",
+            path.display(),
+            parent.display()
+        )
+    })?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!(
+            "--quotes-out {}: parent directory {} is not a regular directory (refusing symlink or non-directory)",
+            path.display(),
+            parent.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "--quotes-out {}: refusing symlink or non-regular file target",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("--quotes-out {}: stat failed: {e}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- --quotes-out orderbook feed export
+
+#[derive(Serialize)]
+struct ExportedQuoteItem {
+    quote_id: String,
+    side: &'static str,
+    chain: &'static str,
+    network: &'static str,
+    asset: &'static str,
+    noid_micro: String,
+    quote_units: String,
+    tier_index: usize,
+    tier_usd_cents: u64,
+    eff_price_e8: String,
+    expires_at: u64,
+}
+
+#[derive(Serialize)]
+struct ExportedQuotesSnapshot {
+    version: u32,
+    mode: &'static str,
+    simulated: bool,
+    generated_at: u64,
+    halted: bool,
+    halt_reasons: Vec<String>,
+    quotes: Vec<ExportedQuoteItem>,
+    withdraw_quote_ids: Vec<String>,
+}
+
+/// Safely truncate a halt reason on a UTF-8 char boundary so the result is at most
+/// [`MAX_EXPORTED_HALT_REASON_LEN`] UTF-8 bytes, Unicode scalar values, and UTF-16 code units
+/// (matching JS `String.prototype.length <= 512`).
+fn truncate_reason_512(s: &str) -> String {
+    if s.len() <= MAX_EXPORTED_HALT_REASON_LEN {
+        return s.to_string();
+    }
+    let mut byte_end = 0usize;
+    let mut utf16_len = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next_bytes = idx + ch.len_utf8();
+        let next_utf16 = utf16_len + ch.len_utf16();
+        if next_bytes > MAX_EXPORTED_HALT_REASON_LEN || next_utf16 > MAX_EXPORTED_HALT_REASON_LEN {
+            break;
+        }
+        byte_end = next_bytes;
+        utf16_len = next_utf16;
+    }
+    s[..byte_end].to_string()
+}
+
+fn chain_to_orderbook_network(chain: MakerChain) -> Res<(&'static str, &'static str)> {
+    match chain {
+        MakerChain::EthMainnet => Ok(("eth", "mainnet")),
+        MakerChain::EthSepolia => Ok(("eth", "sepolia")),
+        MakerChain::EthRehearsal => Err(
+            "--quotes-out refuses eth-rehearsal (eth/localnet is not supported on the public orderbook)"
+                .to_string(),
+        ),
+        MakerChain::SolMainnet => Ok(("sol", "mainnet")),
+        MakerChain::SolDevnet => Ok(("sol", "devnet")),
+        MakerChain::SolRehearsal => Ok(("sol", "localnet")),
+    }
+}
+
+fn quote_to_exported_item(q: &QuoteLevel) -> Res<ExportedQuoteItem> {
+    let (chain, network) = chain_to_orderbook_network(q.chain)?;
+    Ok(ExportedQuoteItem {
+        quote_id: q.quote_id.clone(),
+        side: q.side.as_str(),
+        chain,
+        network,
+        asset: q.asset.symbol(),
+        noid_micro: q.noid_micro.to_string(),
+        quote_units: q.quote_units.to_string(),
+        tier_index: q.tier_index,
+        tier_usd_cents: q.tier_usd_cents,
+        eff_price_e8: q.noid_usd_price_e8.to_string(),
+        expires_at: q.expires_at,
+    })
+}
+
+/// Atomically export a schema-validated `MakerTickReport` snapshot to `--quotes-out`
+/// matching the UI `orderbook-view.js` schema and caps.
+pub fn write_quotes_snapshot(path: &Path, report: &MakerTickReport, generated_at: u64) -> Res<()> {
+    let mode_str = report.mode.as_str();
+    let simulated = report.mode != MakerMode::Live;
+    let mut quotes = if report.halted {
+        Vec::new()
+    } else {
+        report
+            .planned_quotes
+            .iter()
+            .take(MAX_EXPORTED_QUOTES)
+            .map(quote_to_exported_item)
+            .collect::<Res<Vec<_>>>()?
+    };
+    if report.halted {
+        quotes.clear();
+    }
+    let halt_reasons: Vec<String> = report
+        .halt_reasons
+        .iter()
+        .take(MAX_EXPORTED_HALT_REASONS)
+        .map(|r| truncate_reason_512(r))
+        .collect();
+    let withdraw_quote_ids: Vec<String> = report
+        .withdraw_quote_ids
+        .iter()
+        .take(MAX_EXPORTED_WITHDRAW_IDS)
+        .cloned()
+        .collect();
+    let snapshot = ExportedQuotesSnapshot {
+        version: QUOTES_FEED_VERSION,
+        mode: mode_str,
+        simulated,
+        generated_at,
+        halted: report.halted,
+        halt_reasons,
+        quotes,
+        withdraw_quote_ids,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|e| format!("serialize --quotes-out snapshot: {e}"))?;
+    bytes.push(b'\n');
+    atomic_write_0600(path, &bytes)
 }
 
 // ---------------------------------------------------------------- maker init
@@ -481,10 +694,10 @@ fn parse_net_opts(flags: &HashMap<String, String>) -> Res<NetOpts> {
     })
 }
 
-fn open_noid_rpc(net: &NetOpts, url: &str) -> Res<Box<dyn JsonRpc>> {
+fn open_json_rpc(net: &NetOpts, kind: &str, url: &str) -> Res<Box<dyn JsonRpc>> {
     let trimmed = url.trim();
     let redacted = redact_url(trimmed);
-    HttpUrl::parse_web(trimmed).map_err(|_| format!("{redacted}: invalid Parano1d RPC URL"))?;
+    HttpUrl::parse_web(trimmed).map_err(|_| format!("{redacted}: invalid {kind} RPC URL"))?;
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") && !net.allow_plain_http && !is_loopback_http(trimmed) {
         return Err(format!(
@@ -519,18 +732,18 @@ fn check_distinct_fixtures(a: &Path, b: &Path) -> Res<()> {
 
 /// Enforce distinct independent RPC endpoints (matching `sol_check_distinct_endpoints` in `main.rs`):
 /// refuses identical origins AND refuses two different ports on the same non-localhost host.
-fn check_distinct_rpc_urls(a: &str, b: &str) -> Res<()> {
+fn check_distinct_rpc_urls(kind: &str, a: &str, b: &str) -> Res<()> {
     match (normalize_endpoint(a), normalize_endpoint(b)) {
         (Some(ea), Some(eb)) if ea.origin == eb.origin => Err(format!(
-            "--noid-rpc-2 must be a distinct endpoint from --noid-rpc (both are {})",
+            "--{kind}-rpc-2 must be a distinct endpoint from --{kind}-rpc (both are {})",
             redact_url(a)
         )),
         (Some(ea), Some(eb)) if ea.host == eb.host && ea.host != "localhost" => Err(format!(
-            "--noid-rpc-2 must be on a different host from --noid-rpc (both point to {}; use two independent RPC providers)",
+            "--{kind}-rpc-2 must be on a different host from --{kind}-rpc (both point to {}; use two independent RPC providers)",
             ea.host
         )),
         (None, _) | (_, None) if a.trim().eq_ignore_ascii_case(b.trim()) => Err(format!(
-            "--noid-rpc-2 must be a distinct endpoint from --noid-rpc (both are {})",
+            "--{kind}-rpc-2 must be a distinct endpoint from --{kind}-rpc (both are {})",
             redact_url(a)
         )),
         _ => Ok(()),
@@ -597,9 +810,9 @@ fn read_noid_header_hash(
                 sensitive_urls,
             )
         })?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| format!("{label} paranoid_getBlockHeader({height}) returned null/non-object"))?;
+    let obj = val.as_object().ok_or_else(|| {
+        format!("{label} paranoid_getBlockHeader({height}) returned null/non-object")
+    })?;
     let got_h = obj
         .get("height")
         .and_then(serde_json::Value::as_u64)
@@ -638,7 +851,10 @@ fn check_secondary_node_status(
         return Err("second Parano1d node reports isolated_mining = true".to_string());
     }
     if !opts.allow_testnet && st.testnet == Some(true) {
-        return Err("second Parano1d node reports testnet = true (pass --allow-testnet only for testnets)".to_string());
+        return Err(
+            "second Parano1d node reports testnet = true (pass --allow-testnet only for testnets)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -652,12 +868,20 @@ fn load_chain_health_fixture(path: &Path) -> Res<Vec<ChainHealth>> {
 struct TickSources {
     config_path: PathBuf,
     state_path: PathBuf,
+    quotes_out: Option<PathBuf>,
     price_fixture: Option<PathBuf>,
     price_url: Option<String>,
     noid_fixture: Option<PathBuf>,
     noid_fixture_2: Option<PathBuf>,
     noid_rpc: Option<String>,
     noid_rpc_2: Option<String>,
+    eth_rpc: Option<String>,
+    eth_rpc_2: Option<String>,
+    eth_htlc_addr: Option<String>,
+    sol_rpc: Option<String>,
+    sol_rpc_2: Option<String>,
+    sol_program_id: Option<String>,
+    sol_genesis_hash: Option<String>,
     preflight_fixture: Option<PathBuf>,
     chain_health_fixture: Option<PathBuf>,
     t21_share_bps: Option<u32>,
@@ -674,28 +898,62 @@ struct TickSources {
 impl TickSources {
     fn sensitive_urls(&self) -> Vec<&str> {
         let mut urls = Vec::new();
-        if let Some(u) = &self.price_url {
-            urls.push(u.as_str());
-        }
-        if let Some(u) = &self.noid_rpc {
-            urls.push(u.as_str());
-        }
-        if let Some(u) = &self.noid_rpc_2 {
-            urls.push(u.as_str());
+        for opt in [
+            &self.price_url,
+            &self.noid_rpc,
+            &self.noid_rpc_2,
+            &self.eth_rpc,
+            &self.eth_rpc_2,
+            &self.sol_rpc,
+            &self.sol_rpc_2,
+        ] {
+            if let Some(u) = opt {
+                urls.push(u.as_str());
+            }
         }
         urls
+    }
+
+    fn raw_eth_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(u) = &self.eth_rpc {
+            out.push(u.clone());
+        }
+        if let Some(u) = &self.eth_rpc_2 {
+            out.push(u.clone());
+        }
+        out
+    }
+
+    fn raw_sol_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(u) = &self.sol_rpc {
+            out.push(u.clone());
+        }
+        if let Some(u) = &self.sol_rpc_2 {
+            out.push(u.clone());
+        }
+        out
     }
 }
 
 const TICK_VALUE_FLAGS: &[&str] = &[
     "config",
     "state",
+    "quotes-out",
     "price-fixture",
     "price-url",
     "noid-fixture",
     "noid-fixture-2",
     "noid-rpc",
     "noid-rpc-2",
+    "eth-rpc",
+    "eth-rpc-2",
+    "eth-htlc-addr",
+    "sol-rpc",
+    "sol-rpc-2",
+    "sol-program-id",
+    "sol-genesis-hash",
     "preflight-fixture",
     "chain-health-fixture",
     "t21-share-bps",
@@ -708,6 +966,8 @@ const TICK_VALUE_FLAGS: &[&str] = &[
 ];
 
 const TICK_BOOL_FLAGS: &[&str] = &[
+    "eth-rpc2-is-remote",
+    "sol-rpc2-is-remote",
     "t21-marker-tripped",
     "write",
     "live",
@@ -721,6 +981,35 @@ const TICK_BOOL_FLAGS: &[&str] = &[
 fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     let config_path = PathBuf::from(req_flag(flags, "config")?);
     let state_path = PathBuf::from(req_flag(flags, "state")?);
+    let quotes_out = opt_flag(flags, "quotes-out").map(PathBuf::from);
+
+    if let Some(qpath) = &quotes_out {
+        if paths_refer_to_same_target(qpath, &config_path) {
+            return Err(format!(
+                "--quotes-out ({}) must not point to --config ({})",
+                qpath.display(),
+                config_path.display()
+            ));
+        }
+        if paths_refer_to_same_target(qpath, &state_path) {
+            return Err(format!(
+                "--quotes-out ({}) must not point to --state ({})",
+                qpath.display(),
+                state_path.display()
+            ));
+        }
+        let mut lock_os = state_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let state_lock_path = PathBuf::from(lock_os);
+        if paths_refer_to_same_target(qpath, &state_lock_path) {
+            return Err(format!(
+                "--quotes-out ({}) must not point to state lock file ({})",
+                qpath.display(),
+                state_lock_path.display()
+            ));
+        }
+        check_quotes_out_target(qpath)?;
+    }
 
     let price_fixture = opt_flag(flags, "price-fixture").map(PathBuf::from);
     let price_url = opt_flag(flags, "price-url").map(str::to_string);
@@ -732,6 +1021,42 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     let noid_fixture_2 = opt_flag(flags, "noid-fixture-2").map(PathBuf::from);
     let noid_rpc = opt_flag(flags, "noid-rpc").map(str::to_string);
     let noid_rpc_2 = opt_flag(flags, "noid-rpc-2").map(str::to_string);
+    let eth_rpc = opt_flag(flags, "eth-rpc").map(str::to_string);
+    let eth_rpc_2 = opt_flag(flags, "eth-rpc-2").map(str::to_string);
+    let eth_htlc_addr = match opt_flag(flags, "eth-htlc-addr") {
+        Some(raw) => Some(normalize_eth_address("--eth-htlc-addr", raw)?),
+        None => None,
+    };
+    let sol_rpc = opt_flag(flags, "sol-rpc").map(str::to_string);
+    let sol_rpc_2 = opt_flag(flags, "sol-rpc-2").map(str::to_string);
+    let sol_program_id = match opt_flag(flags, "sol-program-id") {
+        Some(raw) => {
+            let pk = parse_pubkey_strict(raw)
+                .map_err(|e| format!("--sol-program-id: invalid Base58 pubkey: {e}"))?;
+            if is_reserved_program_id(&pk) {
+                return Err(format!(
+                    "--sol-program-id refuses reserved Solana system/token/mint pubkey: {raw}"
+                ));
+            }
+            Some(raw.trim().to_string())
+        }
+        None => None,
+    };
+    let sol_genesis_hash = match opt_flag(flags, "sol-genesis-hash") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            parse_pubkey_strict(trimmed)
+                .map_err(|e| format!("--sol-genesis-hash: invalid Base58 genesis hash: {e}"))?;
+            if trimmed == MAINNET_GENESIS_HASH {
+                return Err(
+                    "--sol-genesis-hash cannot be set to MAINNET_GENESIS_HASH (mainnet genesis is strictly pinned and forbidden on non-mainnet chains)"
+                        .to_string(),
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     let preflight_fixture = opt_flag(flags, "preflight-fixture").map(PathBuf::from);
     let chain_health_fixture = opt_flag(flags, "chain-health-fixture").map(PathBuf::from);
 
@@ -744,22 +1069,45 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     if noid_rpc_2.is_some() && noid_rpc.is_none() {
         return Err("--noid-rpc-2 requires --noid-rpc".to_string());
     }
+    if eth_rpc_2.is_some() && eth_rpc.is_none() {
+        return Err("--eth-rpc-2 requires --eth-rpc".to_string());
+    }
+    if flags.contains_key("eth-rpc2-is-remote") && eth_rpc_2.is_none() {
+        return Err("--eth-rpc2-is-remote requires --eth-rpc-2".to_string());
+    }
+    if sol_rpc_2.is_some() && sol_rpc.is_none() {
+        return Err("--sol-rpc-2 requires --sol-rpc".to_string());
+    }
+    if flags.contains_key("sol-rpc2-is-remote") && sol_rpc_2.is_none() {
+        return Err("--sol-rpc2-is-remote requires --sol-rpc-2".to_string());
+    }
+    if sol_genesis_hash.is_some() && sol_rpc.is_none() {
+        return Err("--sol-genesis-hash requires --sol-rpc".to_string());
+    }
+
     if let (Some(a), Some(b)) = (&noid_fixture, &noid_fixture_2) {
         check_distinct_fixtures(a, b)?;
     }
     if let (Some(a), Some(b)) = (&noid_rpc, &noid_rpc_2) {
-        check_distinct_rpc_urls(a, b)?;
+        check_distinct_rpc_urls("noid", a, b)?;
+    }
+    if let (Some(a), Some(b)) = (&eth_rpc, &eth_rpc_2) {
+        check_distinct_rpc_urls("eth", a, b)?;
+    }
+    if let (Some(a), Some(b)) = (&sol_rpc, &sol_rpc_2) {
+        check_distinct_rpc_urls("sol", a, b)?;
     }
 
+    let any_live_network =
+        price_url.is_some() || noid_rpc.is_some() || eth_rpc.is_some() || sol_rpc.is_some();
     let now_override = parse_u64_flag(flags, "now")?;
-    if now_override.is_some() && (price_url.is_some() || noid_rpc.is_some()) {
+    if now_override.is_some() && any_live_network {
         return Err(
-            "--now is for offline recorded fixtures only: refused together with --price-url or --noid-rpc"
+            "--now is for offline recorded fixtures only: refused together with --price-url, --noid-rpc, --eth-rpc, or --sol-rpc"
                 .to_string(),
         );
     }
 
-    // [HIGH-4]: Forbid --preflight-fixture alongside live --noid-rpc.
     if preflight_fixture.is_some() && noid_rpc.is_some() {
         return Err(
             "--preflight-fixture is for offline fixture runs only: refused together with --noid-rpc"
@@ -767,10 +1115,9 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         );
     }
 
-    // [HIGH-2 / HIGH-4]: Forbid --chain-health-fixture alongside live RPC/URLs.
-    if chain_health_fixture.is_some() && (noid_rpc.is_some() || price_url.is_some()) {
+    if chain_health_fixture.is_some() && any_live_network {
         return Err(
-            "--chain-health-fixture is for offline fixture runs only: refused together with --noid-rpc or --price-url"
+            "--chain-health-fixture is for offline fixture runs only: refused together with --price-url, --noid-rpc, --eth-rpc, or --sol-rpc"
                 .to_string(),
         );
     }
@@ -787,7 +1134,6 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         return Err("--i-understand-live-maker requires --live".to_string());
     }
 
-    // [HIGH-4]: Forbid --live with ANY offline fixture or --now override!
     if live_flag
         && (now_override.is_some()
             || preflight_fixture.is_some()
@@ -820,7 +1166,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
 
     let net = parse_net_opts(flags)?;
 
-    // Validate live URLs up front before running any tick (enforces plain-HTTP loopback guard).
+    // Validate all live URLs up front before running any tick (enforces plain-HTTP loopback guard).
     if let Some(u) = &price_url {
         let price_timeout = net.timeout.min(Duration::from_secs(60));
         let _ = HttpPriceFeed::new(
@@ -832,10 +1178,22 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         )?;
     }
     if let Some(u) = &noid_rpc {
-        let _ = open_noid_rpc(&net, u)?;
+        let _ = open_json_rpc(&net, "Parano1d", u)?;
     }
     if let Some(u) = &noid_rpc_2 {
-        let _ = open_noid_rpc(&net, u)?;
+        let _ = open_json_rpc(&net, "Parano1d", u)?;
+    }
+    if let Some(u) = &eth_rpc {
+        let _ = open_json_rpc(&net, "Ethereum", u)?;
+    }
+    if let Some(u) = &eth_rpc_2 {
+        let _ = open_json_rpc(&net, "Ethereum", u)?;
+    }
+    if let Some(u) = &sol_rpc {
+        let _ = open_json_rpc(&net, "Solana", u)?;
+    }
+    if let Some(u) = &sol_rpc_2 {
+        let _ = open_json_rpc(&net, "Solana", u)?;
     }
 
     let preflight_opts = PreflightOptions {
@@ -848,12 +1206,20 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     Ok(TickSources {
         config_path,
         state_path,
+        quotes_out,
         price_fixture,
         price_url,
         noid_fixture,
         noid_fixture_2,
         noid_rpc,
         noid_rpc_2,
+        eth_rpc,
+        eth_rpc_2,
+        eth_htlc_addr,
+        sol_rpc,
+        sol_rpc_2,
+        sol_program_id,
+        sol_genesis_hash,
         preflight_fixture,
         chain_health_fixture,
         t21_share_bps,
@@ -871,7 +1237,92 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     })
 }
 
-fn gather_tick_inputs(src: &TickSources, state: &MakerState) -> Res<MakerTickInputs> {
+/// Enforce config-dependent CLI safety guards before contacting any remote RPC.
+fn validate_sources_against_config(src: &TickSources, config: &MakerConfig) -> Res<()> {
+    let enabled = config.enabled_chains();
+
+    if let Some(qpath) = &src.quotes_out {
+        if enabled.contains(&MakerChain::EthRehearsal) {
+            return Err(
+                "--quotes-out is not supported when eth-rehearsal is enabled (eth/localnet is not supported on the public orderbook)"
+                    .to_string(),
+            );
+        }
+        if let Some(ks_path) = &config.risk.kill_switch_file {
+            if paths_refer_to_same_target(qpath, ks_path) {
+                return Err(format!(
+                    "--quotes-out ({}) must not point to config.risk.kill_switch_file ({})",
+                    qpath.display(),
+                    ks_path.display()
+                ));
+            }
+        }
+    }
+
+    if src.eth_rpc.is_some() && enabled.iter().filter(|c| c.is_eth()).count() > 1 {
+        return Err(
+            "multiple Ethereum chains are enabled in config while only one --eth-rpc endpoint pair is supported; enable at most one Ethereum chain per daemon"
+                .to_string(),
+        );
+    }
+    if src.sol_rpc.is_some() && enabled.iter().filter(|c| c.is_sol()).count() > 1 {
+        return Err(
+            "multiple Solana chains are enabled in config while only one --sol-rpc endpoint pair is supported; enable at most one Solana chain per daemon"
+                .to_string(),
+        );
+    }
+
+    if let (Some(cli_prog), Some(cfg_prog)) =
+        (&src.sol_program_id, &config.risk.sol_pinned_program_id)
+    {
+        let cli_pk = parse_pubkey_strict(cli_prog)
+            .map_err(|e| format!("--sol-program-id: invalid Base58 pubkey: {e}"))?;
+        let cfg_pk = parse_pubkey_strict(cfg_prog)
+            .map_err(|e| format!("config.risk.sol_pinned_program_id: invalid Base58 pubkey: {e}"))?;
+        if cli_pk != cfg_pk {
+            return Err(format!(
+                "--sol-program-id ({cli_prog}) conflicts with config.risk.sol_pinned_program_id ({cfg_prog})"
+            ));
+        }
+    }
+
+    if let Some(gen_hash) = &src.sol_genesis_hash {
+        if enabled.contains(&MakerChain::SolMainnet) {
+            return Err(
+                "--sol-genesis-hash is forbidden on sol-mainnet: Mainnet genesis hash is strictly pinned"
+                    .to_string(),
+            );
+        }
+        if gen_hash == MAINNET_GENESIS_HASH
+            && (enabled.contains(&MakerChain::SolDevnet)
+                || enabled.contains(&MakerChain::SolRehearsal))
+        {
+            return Err(
+                "--sol-genesis-hash cannot be set to MAINNET_GENESIS_HASH on non-mainnet Solana chains"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let (Some(pinned), Some(given)) = (PINNED_ETH_MAINNET_HTLC_ADDR, &src.eth_htlc_addr) {
+        if enabled.contains(&MakerChain::EthMainnet) {
+            let p_norm = normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned)?;
+            if given != &p_norm {
+                return Err(format!(
+                    "--eth-htlc-addr {given} cannot override pinned eth-mainnet HTLC address {p_norm}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn gather_tick_inputs(
+    src: &TickSources,
+    config: &MakerConfig,
+    state: &MakerState,
+) -> Res<MakerTickInputs> {
     let now_unix = src.now_override.unwrap_or_else(system_now_unix);
     let sensitive_urls = src.sensitive_urls();
 
@@ -896,10 +1347,71 @@ fn gather_tick_inputs(src: &TickSources, state: &MakerState) -> Res<MakerTickInp
         _ => Err("no price source configured".to_string()),
     };
 
-    // 2. Optional offline counterparty chain_health fixture.
-    let chain_health = match &src.chain_health_fixture {
-        Some(path) => load_chain_health_fixture(path)?,
-        None => Vec::new(),
+    // 2. Counterparty chain health: offline fixture OR live dual-RPC ETH/SOL watchers.
+    let chain_health = if let Some(path) = &src.chain_health_fixture {
+        load_chain_health_fixture(path)?
+    } else {
+        let mut health_list = Vec::new();
+        let raw_eth_urls = src.raw_eth_urls();
+        let raw_sol_urls = src.raw_sol_urls();
+        let require_dual = config.risk.require_dual_rpc || src.auth.live_flag;
+
+        for chain in config.enabled_chains() {
+            if chain.is_eth() {
+                if let Some(eth_url1) = &src.eth_rpc {
+                    let rpc1 = open_json_rpc(&src.net, "Ethereum", eth_url1)?;
+                    let rpc2 = match &src.eth_rpc_2 {
+                        Some(u2) => Some(open_json_rpc(&src.net, "Ethereum", u2)?),
+                        None => None,
+                    };
+                    let ch = poll_eth_chain_health(
+                        chain,
+                        rpc1.as_ref(),
+                        rpc2.as_deref(),
+                        src.eth_htlc_addr.as_deref(),
+                        now_unix,
+                        require_dual,
+                        &raw_eth_urls,
+                    );
+                    health_list.push(ch);
+                }
+            } else if chain.is_sol() {
+                if let Some(sol_url1) = &src.sol_rpc {
+                    let program_id = src
+                        .sol_program_id
+                        .as_deref()
+                        .or(config.risk.sol_pinned_program_id.as_deref());
+                    let Some(prog_b58) = program_id else {
+                        health_list.push(ChainHealth {
+                            chain,
+                            dual_rpc_ok: false,
+                            program_immutable_ok: false,
+                            issues: vec![format!(
+                                "--sol-program-id (or config.risk.sol_pinned_program_id) is required to watch {chain}"
+                            )],
+                        });
+                        continue;
+                    };
+                    let rpc1 = open_json_rpc(&src.net, "Solana", sol_url1)?;
+                    let rpc2 = match &src.sol_rpc_2 {
+                        Some(u2) => Some(open_json_rpc(&src.net, "Solana", u2)?),
+                        None => None,
+                    };
+                    let ch = poll_sol_chain_health(
+                        chain,
+                        rpc1.as_ref(),
+                        rpc2.as_deref(),
+                        prog_b58,
+                        src.sol_genesis_hash.as_deref(),
+                        now_unix,
+                        require_dual,
+                        &raw_sol_urls,
+                    );
+                    health_list.push(ch);
+                }
+            }
+        }
+        health_list
     };
 
     // 3. Primary Parano1d source.
@@ -907,7 +1419,7 @@ fn gather_tick_inputs(src: &TickSources, state: &MakerState) -> Res<MakerTickInp
         (Some(path), None) => {
             Box::new(FixtureRpc::from_file(path).map_err(|e| format!("--noid-fixture: {e}"))?)
         }
-        (None, Some(url)) => open_noid_rpc(&src.net, url)?,
+        (None, Some(url)) => open_json_rpc(&src.net, "Parano1d", url)?,
         _ => return Err("no Parano1d source configured".to_string()),
     };
 
@@ -970,7 +1482,7 @@ fn gather_tick_inputs(src: &TickSources, state: &MakerState) -> Res<MakerTickInp
             &sensitive_urls,
         )
     } else if let Some(sec_url) = &src.noid_rpc_2 {
-        let sec_rpc = open_noid_rpc(&src.net, sec_url)?;
+        let sec_rpc = open_json_rpc(&src.net, "Parano1d", sec_url)?;
         compare_noid_dual(
             &primary_rpc,
             noid_tip,
@@ -1039,8 +1551,6 @@ fn compare_noid_dual(
             ));
         }
     } else {
-        // Tips differ by 1..=MAX_NOID_DUAL_TIP_DIFF: verify exact common ancestor block header
-        // hash on BOTH nodes fail-closed!
         let common_h = tip1.min(tip2);
         let h1_common = read_noid_header_hash(primary_rpc, common_h, "node1", sensitive_urls);
         let h2_common = read_noid_header_hash(sec_rpc, common_h, "node2", sensitive_urls);
@@ -1077,6 +1587,7 @@ fn cmd_tick(args: &[String]) -> Res<()> {
     let src = parse_tick_sources(&flags)?;
     let sensitive_urls = src.sensitive_urls();
     let config = MakerConfig::load(&src.config_path)?;
+    validate_sources_against_config(&src, &config)?;
 
     let _lock = if src.write {
         Some(
@@ -1088,11 +1599,28 @@ fn cmd_tick(args: &[String]) -> Res<()> {
     };
 
     let mut state = MakerState::load(&src.state_path)?;
-    let inputs = gather_tick_inputs(&src, &state)
-        .map_err(|e| scrub_sensitive_urls(&e, &sensitive_urls))?;
+    let inputs = match gather_tick_inputs(&src, &config, &state) {
+        Ok(inp) => inp,
+        Err(e) => {
+            let clean = scrub_sensitive_urls(&e, &sensitive_urls);
+            if let Some(qpath) = &src.quotes_out {
+                let generated_at = src.now_override.unwrap_or_else(system_now_unix);
+                let rep = synthetic_error_report(&config, &mut state, clean.clone());
+                if let Err(we) = write_quotes_snapshot(qpath, &rep, generated_at) {
+                    return Err(format!(
+                        "{clean}; additionally failed to write halted --quotes-out snapshot: {we}"
+                    ));
+                }
+            }
+            return Err(clean);
+        }
+    };
     let report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
     if src.write {
         state.save(&src.state_path)?;
+    }
+    if let Some(qpath) = &src.quotes_out {
+        write_quotes_snapshot(qpath, &report, inputs.now_unix)?;
     }
     print_json(&report)
 }
@@ -1115,11 +1643,13 @@ fn synthetic_error_report(
     state: &mut MakerState,
     err: String,
 ) -> MakerTickReport {
-    let withdraw_quote_ids: Vec<String> = state
-        .active_quotes
-        .iter()
-        .map(|q| q.quote_id.clone())
-        .collect();
+    let mut seen = HashSet::with_capacity(state.active_quotes.len());
+    let mut withdraw_quote_ids = Vec::with_capacity(state.active_quotes.len());
+    for q in &state.active_quotes {
+        if seen.insert(q.quote_id.clone()) {
+            withdraw_quote_ids.push(q.quote_id.clone());
+        }
+    }
     state.active_quotes.clear();
     state.consecutive_errors = state.consecutive_errors.saturating_add(1);
     state.last_halt_reason = Some(err.clone());
@@ -1179,6 +1709,8 @@ fn cmd_run(args: &[String]) -> Res<()> {
     }
 
     let config = MakerConfig::load(&src.config_path)?;
+    validate_sources_against_config(&src, &config)?;
+
     let _lock = if src.write {
         Some(
             SwapLock::acquire(&src.state_path, src.lock_timeout)
@@ -1196,21 +1728,24 @@ fn cmd_run(args: &[String]) -> Res<()> {
     let stopped_reason;
 
     loop {
-        let (report, kill_hit) = match gather_tick_inputs(&src, &state) {
+        let (report, generated_at, kill_hit) = match gather_tick_inputs(&src, &config, &state) {
             Ok(inputs) => {
                 let kill = config.kill_switch_file_present() || inputs.kill_switch_active;
                 let rep = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
-                (rep, kill)
+                (rep, inputs.now_unix, kill)
             }
             Err(e) => {
                 let clean_err = scrub_sensitive_urls(&e, &sensitive_urls);
                 let kill = config.kill_switch_file_present();
                 let rep = synthetic_error_report(&config, &mut state, clean_err);
-                (rep, kill)
+                (rep, src.now_override.unwrap_or_else(system_now_unix), kill)
             }
         };
         if src.write {
             state.save(&src.state_path)?;
+        }
+        if let Some(qpath) = &src.quotes_out {
+            write_quotes_snapshot(qpath, &report, generated_at)?;
         }
         ticks_executed += 1;
         if report.halted {

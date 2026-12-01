@@ -26,6 +26,7 @@ pub mod config;
 pub mod daemon;
 pub mod pricing;
 pub mod state;
+pub mod watchers;
 
 use std::io::Read as _;
 use std::path::Path;
@@ -148,4 +149,9 @@ pub use pricing::{
 pub use state::{
     ActiveQuoteRecord, MakerState, OpenMakerSwap, VaultAccountingState, MAKER_STATE_VERSION,
     MAX_STATE_FILE_BYTES,
+};
+pub use watchers::{
+    is_pinned_eth_htlc_code_hash, is_pinned_eth_htlc_code_hash_for_chain, normalize_eth_address,
+    poll_eth_chain_health, poll_sol_chain_health, DEFAULT_ETH_SEPOLIA_HTLC_ADDR,
+    MAX_SOL_BLOCK_TIME_LAG_S, PINNED_ETH_MAINNET_HTLC_ADDR,
 };

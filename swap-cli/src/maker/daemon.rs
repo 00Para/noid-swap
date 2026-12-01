@@ -230,10 +230,11 @@ impl MakerEngine {
         }
 
         // 6. Dual-RPC F5 consensus on Parano1d.
-        if config.risk.require_dual_rpc && !inputs.noid_dual_ok {
+        if (config.risk.require_dual_rpc || auth.live_flag) && !inputs.noid_dual_ok {
             if inputs.noid_dual_issues.is_empty() {
                 halt_reasons.push(
-                    "dual-RPC F5 consensus failed on Parano1d (require_dual_rpc=true)".to_string(),
+                    "dual-RPC F5 consensus failed on Parano1d (require_dual_rpc=true or --live)"
+                        .to_string(),
                 );
             } else {
                 for issue in &inputs.noid_dual_issues {
@@ -279,7 +280,9 @@ impl MakerEngine {
                             "dual-RPC F5 consensus failed on {chain}: {detail}"
                         ));
                     }
-                    if chain.is_mainnet() && !ch.program_immutable_ok {
+                    let require_immutable =
+                        chain.is_mainnet() || (chain.is_eth() && auth.live_flag);
+                    if require_immutable && !ch.program_immutable_ok {
                         chain_bad = true;
                         let detail = if ch.issues.is_empty() {
                             "program/contract immutability not verified".to_string()
@@ -287,7 +290,7 @@ impl MakerEngine {
                             ch.issues.join("; ")
                         };
                         chain_disable_reasons.push(format!(
-                            "mainnet program immutability check failed on {chain}: {detail}"
+                            "program immutability check failed on {chain}: {detail}"
                         ));
                     }
                     if chain_bad {
