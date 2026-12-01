@@ -463,17 +463,17 @@
   function paramRows(a) {
     const rows = [];
     const p = a.params || {};
+    const rawAsset = typeof p.asset === "string" ? p.asset.trim().toUpperCase() : "";
+    const pAsset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : null;
     const add = (k, v, node) => rows.push([k, node || String(v)]);
     for (const [k, v] of Object.entries(p)) {
       if (v === "[withheld]") continue;
       if (k === "amount_micronoid") add("amount", "", el("span", {}, coin(`${V.noidText(v)} NOID`)));
       else if (k === "amount_wei") {
-        const pAsset = p.asset === "USDT" || p.asset === "USDC" ? p.asset : null;
         if (pAsset && V.tokenText) add("amount", "", el("span", {}, coin(`${V.tokenText(v, 6)} ${pAsset}`)));
         else add("amount", "", el("span", {}, coin(`${V.ethText(v)} ETH`)));
       } else if (k === "token_amount") {
-        const pAsset = p.asset === "USDT" || p.asset === "USDC" ? p.asset : "USDT";
-        add("amount", "", el("span", {}, coin(`${V.tokenText ? V.tokenText(v, 6) : v} ${pAsset}`)));
+        add("amount", "", el("span", {}, coin(`${V.tokenText ? V.tokenText(v, 6) : v} ${pAsset || "USDT"}`)));
       }
       else if (k === "t_reveal") add("T_reveal", "", el("span", {}, `${v} `, el("span", { class: "dim", text: `(${dayClock(v)})` })));
       else if (/hash|lock_id|receiver|txid/.test(k) && typeof v === "string") add(k.replace(/_/g, " "), "", copyButton(v, k));

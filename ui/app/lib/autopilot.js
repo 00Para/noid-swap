@@ -61,6 +61,8 @@ const NOTHING_LEFT_TEXT = {
   "send-sweep-noid": "Nothing is left in the swap wallet to send back.",
   "send-sweep-token-alice": "No ERC-20 tokens are left in this swap's Ethereum key to send back.",
   "send-sweep-token-bob": "No ERC-20 tokens are left in this swap's Ethereum key to send back.",
+  "send-sweep-eth-alice": "Only dust ETH is left in this swap's Ethereum key (too small to cover the transfer fee).",
+  "send-sweep-eth-bob": "Only dust ETH is left in this swap's Ethereum key (too small to cover the transfer fee).",
 }; // the page's finished line for a sweep that ended as "nothing left"
 const SWAP_FINISHED_TEXT = "This swap is finished: nothing more is left for the autopilot to do.";
 const FIRST_SPEND = { alice: "send-fund", bob: "send-lock" }; // the step whose amount the approval's typed text is compared with
@@ -758,7 +760,7 @@ class Autopilot {
         if (/^failed, mined with status 0:/.test(res)) {
           const n = (minedFails.get(sp.id) || 0) + 1;
           minedFails.set(sp.id, n);
-          if (/^send-sweep-eth-/.test(sp.id) && n < 2) out.delete(sp.id);
+          if (/^send-sweep-(?:eth|token)-/.test(sp.id) && n < 2) out.delete(sp.id);
           else out.set(sp.id, { reason: `${sp.label}: it was mined and FAILED (status 0): nothing moved, only the fee was spent. The autopilot does not try it again by itself: look at the transaction and the audit log first.`, at: Date.parse(r.t) });
           continue;
         }
@@ -1436,6 +1438,13 @@ class Autopilot {
       }
       return true;
     }
+    if (spend && spend.kind === "sweep_eth") {
+      if (st && st.ok === true && st.eth && typeof st.at_ms === "number" && st.at_ms > m.at_ms && typeof st.eth.balance_wei === "string" && /^[0-9]{1,40}$/.test(st.eth.balance_wei) && BigInt(st.eth.balance_wei) > 0n) {
+        this.nothingLeft.delete(id);
+        return false;
+      }
+      return true;
+    }
     if (st && st.ok === true && st.noid && typeof st.at_ms === "number" && st.at_ms > m.at_ms && typeof st.noid.plain_micronoid === "string" && /^[0-9]{1,18}$/.test(st.noid.plain_micronoid) && BigInt(st.noid.plain_micronoid) > 0n) {
       this.nothingLeft.delete(id);
       return false;
@@ -1827,7 +1836,7 @@ class Autopilot {
    */
   minedFailed(role, spend, rec) {
     const tx = typeof rec.tx === "string" ? rec.tx : "unknown";
-    const sweep = rec.outcome === "mined_failed" && /^send-sweep-eth-/.test(spend.id);
+    const sweep = rec.outcome === "mined_failed" && /^send-sweep-(?:eth|token)-/.test(spend.id);
     if (sweep && !this.minedFailRetried.has(spend.id)) {
       this.minedFailRetried.add(spend.id);
       this.timedWait.set(spend.id, this.now() + SWEEP_RETRY_MS);

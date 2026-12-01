@@ -1559,4 +1559,943 @@ describe("live.js with the poseidon_erc20 lock kind (HTLCPoseidonERC20: USDT + U
       await (await tok.setPaused(false)).wait();
     });
   });
+
+  describe("audit fixes F1 (A3-#1, A1-#1..A1-#6)", () => {
+    before(async () => {
+      await resetAndDeployAll();
+    });
+
+    it("[A3-#1] refund() emits lockKind in both --dry-run and real-send outputs", async () => {
+      const bob = freshParty();
+      const alice = freshParty();
+      const bobPayout = freshParty();
+      const lockAddr = live.localAddr(rand32());
+      const amountUnits = 3_000_000n;
+      const tReveal = (await latestTs()) + HOUR;
+
+      await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdt.mint(bob.address, amountUnits)).wait();
+
+      const bobSwapLock = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "funding_final",
+        intent: wrapIntent("lock_eth", {
+          hashlock: lockAddr,
+          receiver: alice.address.toLowerCase(),
+          amount_wei: amountUnits.toString(),
+          t_reveal: tReveal,
+        }),
+      });
+      const locked = await live.lock(provider, bob.w, {
+        swap: bobSwapLock,
+        keyStdin: true,
+        gasPriceGwei: "10",
+        ...approvalV2For(bobSwapLock),
+      });
+
+      await increaseTime(HOUR + 10);
+
+      const bobSwapRefund = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "lock_final",
+        intent: wrapIntent("refund_eth", { lock_id: locked.lockId }),
+      });
+
+      const dryRefund = await live.refund(provider, bob.w, { swap: bobSwapRefund, dryRun: true, gasPriceGwei: "10" });
+      expect(dryRefund.dryRun).to.equal(true);
+      expect(dryRefund.lockKind).to.equal("poseidon_erc20");
+      expect(dryRefund.token).to.equal(LOCAL_USDT);
+      expect(dryRefund.asset).to.equal("usdt");
+
+      const realRefund = await live.refund(provider, bob.w, { swap: bobSwapRefund, gasPriceGwei: "10" });
+      expect(realRefund.txHash).to.match(/^0x[0-9a-f]{64}$/i);
+      expect(realRefund.lockKind).to.equal("poseidon_erc20");
+      expect(realRefund.token).to.equal(LOCAL_USDT);
+      expect(realRefund.asset).to.equal("usdt");
+    });
+
+    it("[A1-#1] readErc20BoolView distinguishes ok/unsupported/unreadable/malformed, rethrows RedirectRefused, and readErc20ClaimPreflight fails closed", async () => {
+      const MAINNET_USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+      const SEPOLIA_USDC = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
+      const MAINNET_USDT = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+      const WORD_0 = "0x" + "00".repeat(32);
+      const WORD_1 = "0x" + "00".repeat(31) + "01";
+      const WORD_2 = "0x" + "00".repeat(31) + "02";
+      const SEL_BAL = live.ERC20_IFACE.getFunction("balanceOf").selector.toLowerCase();
+      const SEL_PAUSED = live.ERC20_IFACE.getFunction("paused").selector.toLowerCase();
+      const SEL_BL_USDC = live.ERC20_IFACE.getFunction("isBlacklisted").selector.toLowerCase();
+      const SEL_BL_USDT = live.ERC20_IFACE.getFunction("isBlackListed").selector.toLowerCase();
+
+      const makeRevertErr = () => Object.assign(new Error("execution reverted"), { code: "CALL_EXCEPTION", data: "0x", shortMessage: "execution reverted" });
+      const makeRateLimitCallExc = () =>
+        Object.assign(new Error("missing revert data"), {
+          code: "CALL_EXCEPTION",
+          data: null,
+          shortMessage: "missing revert data",
+          info: { error: { code: -32005, message: "Too Many Requests" } },
+        });
+      const makeHttp429Err = () => Object.assign(new Error("server response 429 Too Many Requests"), { code: "SERVER_ERROR" });
+      const makeRedirectErr = () => Object.assign(new Error("endpoint answered HTTP 302 redirect; refusing"), { code: "REDIRECT_REFUSED" });
+
+      // 1. Direct unit checks on readErc20BoolView
+      expect(await live.readErc20BoolView({ call: async () => WORD_0 }, LOCAL_USDT, "paused")).to.deep.equal({ state: "ok", value: false });
+      expect(await live.readErc20BoolView({ call: async () => WORD_1 }, LOCAL_USDT, "paused")).to.deep.equal({ state: "ok", value: true });
+      expect(await live.readErc20BoolView({ call: async () => { throw makeRevertErr(); } }, LOCAL_USDT, "paused")).to.deep.equal({ state: "unsupported" });
+
+      const unrd429 = await live.readErc20BoolView({ call: async () => { throw makeHttp429Err(); } }, LOCAL_USDT, "paused");
+      expect(unrd429.state).to.equal("unreadable");
+      expect(unrd429.detail).to.match(/429/);
+
+      // Ethers v6 wraps JSON-RPC -32005 on eth_call into CALL_EXCEPTION with data:null -> MUST be unreadable, NOT unsupported!
+      const unrdWrapped = await live.readErc20BoolView({ call: async () => { throw makeRateLimitCallExc(); } }, LOCAL_USDT, "paused");
+      expect(unrdWrapped.state).to.equal("unreadable");
+
+      // Malformed return payloads: empty "0x", short hex, non-0/1 32-byte word
+      expect(await live.readErc20BoolView({ call: async () => "0x" }, LOCAL_USDT, "paused")).to.deep.equal({ state: "malformed" });
+      expect(await live.readErc20BoolView({ call: async () => "0x1234" }, LOCAL_USDT, "paused")).to.deep.equal({ state: "malformed" });
+      expect(await live.readErc20BoolView({ call: async () => WORD_2 }, LOCAL_USDT, "paused")).to.deep.equal({ state: "malformed" });
+
+      // RedirectRefused MUST re-throw immediately!
+      await expect(
+        live.readErc20BoolView({ call: async () => { throw makeRedirectErr(); } }, LOCAL_USDT, "paused")
+      ).to.be.rejected.then((err) => {
+        expect(err.code).to.equal("REDIRECT_REFUSED");
+      });
+
+      // 2. Pinned known-ABI tokens: MAINNET_USDC, SEPOLIA_USDC, MAINNET_USDT
+      const rcv = freshParty().address;
+      const amt = 10_000_000n;
+      const amtWord = ethers.zeroPadValue(ethers.toBeHex(amt), 32);
+
+      // MAINNET_USDC clean: paused=false, isBlacklisted=false -> 0 issues (isBlackListed not needed)
+      const usdcCleanProvider = {
+        call: async ({ data }) => {
+          const sel = data.slice(0, 10).toLowerCase();
+          if (sel === SEL_BAL) return amtWord;
+          if (sel === SEL_PAUSED || sel === SEL_BL_USDC) return WORD_0;
+          throw makeRevertErr();
+        },
+      };
+      const pfMainUsdcOk = await live.readErc20ClaimPreflight(usdcCleanProvider, MAINNET_USDC, htlcAddr, rcv, amt, { chainId: 1n, asset: "usdc" });
+      expect(pfMainUsdcOk.issues).to.deep.equal([]);
+
+      // MAINNET_USDC & SEPOLIA_USDC: unsupported (revert), unreadable (429), OR malformed ("0x") on required views ALL fail closed!
+      for (const [label, cid, tok] of [
+        ["MAINNET_USDC", 1n, MAINNET_USDC],
+        ["SEPOLIA_USDC", 11155111n, SEPOLIA_USDC],
+      ]) {
+        const revertProvider = {
+          call: async ({ data }) => (data.slice(0, 10).toLowerCase() === SEL_BAL ? amtWord : (() => { throw makeRevertErr(); })()),
+        };
+        const pfUnsup = await live.readErc20ClaimPreflight(revertProvider, tok, htlcAddr, rcv, amt, { chainId: cid, asset: "usdc" });
+        expect(pfUnsup.issues.length, `${label} unsupported must refuse`).to.equal(3);
+        expect(pfUnsup.issues.join("; ")).to.match(/required safety view paused\(\).*unsupported/);
+        expect(pfUnsup.issues.join("; ")).to.match(/required safety view isBlacklisted\(.*unsupported/);
+
+        const unrdProvider = {
+          call: async ({ data }) => (data.slice(0, 10).toLowerCase() === SEL_BAL ? amtWord : (() => { throw makeRateLimitCallExc(); })()),
+        };
+        const pfUnrd = await live.readErc20ClaimPreflight(unrdProvider, tok, htlcAddr, rcv, amt, { chainId: cid, asset: "usdc" });
+        expect(pfUnrd.issues.length, `${label} unreadable must refuse`).to.equal(3);
+        expect(pfUnrd.issues.join("; ")).to.match(/could not read paused\(\)/);
+
+        const malProvider = {
+          call: async ({ data }) => (data.slice(0, 10).toLowerCase() === SEL_BAL ? amtWord : "0x"),
+        };
+        const pfMal = await live.readErc20ClaimPreflight(malProvider, tok, htlcAddr, rcv, amt, { chainId: cid, asset: "usdc" });
+        expect(pfMal.issues.length, `${label} malformed must refuse`).to.equal(3);
+        expect(pfMal.issues.join("; ")).to.match(/malformed non-boolean data/);
+      }
+
+      // MAINNET_USDT: paused + isBlackListed(receiver) + isBlackListed(contract) MUST answer!
+      const usdtCleanProvider = {
+        call: async ({ data }) => {
+          const sel = data.slice(0, 10).toLowerCase();
+          if (sel === SEL_BAL) return amtWord;
+          if (sel === SEL_PAUSED || sel === SEL_BL_USDT) return WORD_0;
+          throw makeRevertErr();
+        },
+      };
+      const pfMainUsdtOk = await live.readErc20ClaimPreflight(usdtCleanProvider, MAINNET_USDT, htlcAddr, rcv, amt, { chainId: 1n, asset: "usdt" });
+      expect(pfMainUsdtOk.issues).to.deep.equal([]);
+
+      const usdtBlRevertProvider = {
+        call: async ({ data }) => {
+          const sel = data.slice(0, 10).toLowerCase();
+          if (sel === SEL_BAL) return amtWord;
+          if (sel === SEL_PAUSED) return WORD_0;
+          throw makeRevertErr();
+        },
+      };
+      const pfMainUsdtFail = await live.readErc20ClaimPreflight(usdtBlRevertProvider, MAINNET_USDT, htlcAddr, rcv, amt, { chainId: 1n, asset: "usdt" });
+      expect(pfMainUsdtFail.issues.length).to.equal(2);
+      expect(pfMainUsdtFail.issues.join("; ")).to.match(/required safety view isBlackListed\(/);
+
+      // Local mock (31337): permits genuine unsupported, STILL fails closed on unreadable and malformed!
+      const localUnsup = await live.readErc20ClaimPreflight(
+        { call: async ({ data }) => (data.slice(0, 10).toLowerCase() === SEL_BAL ? amtWord : (() => { throw makeRevertErr(); })()) },
+        LOCAL_USDT,
+        htlcAddr,
+        rcv,
+        amt,
+        { chainId: 31337n, asset: "usdt" }
+      );
+      expect(localUnsup.issues).to.deep.equal([]);
+
+      const localUnrd = await live.readErc20ClaimPreflight(
+        {
+          call: async ({ data }) => {
+            const sel = data.slice(0, 10).toLowerCase();
+            if (sel === SEL_BAL) return amtWord;
+            if (sel === SEL_PAUSED) throw makeHttp429Err();
+            throw makeRevertErr();
+          },
+        },
+        LOCAL_USDT,
+        htlcAddr,
+        rcv,
+        amt,
+        { chainId: 31337n, asset: "usdt" }
+      );
+      expect(localUnrd.issues).to.have.lengthOf(1);
+      expect(localUnrd.issues[0]).to.match(/could not read paused\(\)/);
+
+      const localMal = await live.readErc20ClaimPreflight(
+        {
+          call: async ({ data }) => {
+            const sel = data.slice(0, 10).toLowerCase();
+            if (sel === SEL_BAL) return amtWord;
+            if (sel === SEL_PAUSED) return WORD_2;
+            throw makeRevertErr();
+          },
+        },
+        LOCAL_USDT,
+        htlcAddr,
+        rcv,
+        amt,
+        { chainId: 31337n, asset: "usdt" }
+      );
+      expect(localMal.issues).to.have.lengthOf(1);
+      expect(localMal.issues[0]).to.match(/malformed non-boolean data/);
+
+      // 3. End-to-end live.claim() integration: HTTP 429 & empty "0x" on paused() refuse first claim; RedirectRefused re-throws!
+      const bob = freshParty();
+      const alice = freshParty();
+      const bobPayout = freshParty();
+      const alicePayout = freshParty();
+      const secret = rand32();
+      const lockAddr = live.localAddr(secret);
+      const tReveal = (await latestTs()) + 2 * HOUR;
+      await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+      await (await funder.sendTransaction({ to: alice.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdt.mint(bob.address, amt)).wait();
+      const bobSwap = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits: amt,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "funding_final",
+        intent: wrapIntent("lock_eth", { hashlock: lockAddr, receiver: alice.address.toLowerCase(), amount_wei: amt.toString(), t_reveal: tReveal }),
+      });
+      const locked = await live.lock(provider, bob.w, { swap: bobSwap, keyStdin: true, gasPriceGwei: "10", ...approvalV2For(bobSwap) });
+      const aliceSwap = writeSwapFile({
+        role: "alice",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits: amt,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: alicePayout.address,
+        phase: "lock_final",
+        intent: wrapIntent("reveal_eth", { lock_id: locked.lockId, t_reveal: tReveal, cutoff: tReveal - 1800, late_cutoff: tReveal - 60 }),
+      });
+
+      const wrapPaused = (behavior) =>
+        new Proxy(provider, {
+          get(target, prop) {
+            if (prop === "call") {
+              return async (req) => {
+                if (req && req.to && req.to.toLowerCase() === LOCAL_USDT.toLowerCase() && typeof req.data === "string" && req.data.slice(0, 10).toLowerCase() === SEL_PAUSED) {
+                  return behavior();
+                }
+                return target.call(req);
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+
+      const p429 = wrapPaused(() => { throw makeHttp429Err(); });
+      await expect(
+        live.claim(p429, new ethers.Wallet(alice.privateKey, p429), { swap: aliceSwap, secret, gasPriceGwei: "10" })
+      ).to.be.rejectedWith(/ERC-20 pre-reveal safety check failed.*could not read paused\(\)/);
+
+      const pMal = wrapPaused(() => "0x");
+      await expect(
+        live.claim(pMal, new ethers.Wallet(alice.privateKey, pMal), { swap: aliceSwap, secret, gasPriceGwei: "10" })
+      ).to.be.rejectedWith(/ERC-20 pre-reveal safety check failed.*malformed non-boolean data/);
+
+      const pRedir = wrapPaused(() => { throw makeRedirectErr(); });
+      await expect(
+        live.claim(pRedir, new ethers.Wallet(alice.privateKey, pRedir), { swap: aliceSwap, secret, gasPriceGwei: "10" })
+      ).to.be.rejectedWith(/endpoint answered HTTP 302 redirect; refusing/);
+      expect(await provider.getTransactionCount(alice.address, "latest")).to.equal(0);
+      expect(fs.existsSync(live.revealSidecarPath(aliceSwap))).to.equal(false);
+    });
+
+    it("[A1-#5] readErc20ClaimPreflight catches erc20BalanceOf RPC failure (first claim refuses, corroborated --replace warns, RedirectRefused rethrows)", async () => {
+      const SEL_BAL = live.ERC20_IFACE.getFunction("balanceOf").selector.toLowerCase();
+      const makeRedirectErr = () => Object.assign(new Error("endpoint answered HTTP 302 redirect; refusing"), { code: "REDIRECT_REFUSED" });
+
+      // 1. Unit check: balanceOf failure -> contractBalance: null, issue recorded, does not throw uncaught
+      const balFailProv = new Proxy(provider, {
+        get(target, prop) {
+          if (prop === "call") {
+            return async (req) => {
+              if (req && typeof req.data === "string" && req.data.slice(0, 10).toLowerCase() === SEL_BAL) {
+                throw new Error("RPC node timeout on balanceOf");
+              }
+              return target.call(req);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const pf = await live.readErc20ClaimPreflight(balFailProv, LOCAL_USDT, htlcAddr, freshParty().address, 1_000_000n, { chainId: 31337n, asset: "usdt" });
+      expect(pf.contractBalance).to.equal(null);
+      expect(pf.issues.some((s) => /could not read HTLC contract token balance/.test(s))).to.equal(true);
+
+      // RedirectRefused on balanceOf still re-throws!
+      const balRedirProv = {
+        call: async () => { throw makeRedirectErr(); },
+      };
+      await expect(
+        live.readErc20ClaimPreflight(balRedirProv, LOCAL_USDT, htlcAddr, freshParty().address, 1_000_000n, { chainId: 31337n, asset: "usdt" })
+      ).to.be.rejected.then((err) => {
+        expect(err.code).to.equal("REDIRECT_REFUSED");
+      });
+
+      // 2. Integration via live.claim(): first claim refuses cleanly, corroborated --replace warns and proceeds!
+      const bob = freshParty();
+      const alice = freshParty();
+      const bobPayout = freshParty();
+      const alicePayout = freshParty();
+      const secret = rand32();
+      const lockAddr = live.localAddr(secret);
+      const amountUnits = 4_000_000n;
+      const tReveal = (await latestTs()) + 2 * HOUR;
+      await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+      await (await funder.sendTransaction({ to: alice.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdt.mint(bob.address, amountUnits)).wait();
+
+      const bobSwap = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "funding_final",
+        intent: wrapIntent("lock_eth", { hashlock: lockAddr, receiver: alice.address.toLowerCase(), amount_wei: amountUnits.toString(), t_reveal: tReveal }),
+      });
+      const locked = await live.lock(provider, bob.w, { swap: bobSwap, keyStdin: true, gasPriceGwei: "10", ...approvalV2For(bobSwap) });
+
+      const aliceSwap = writeSwapFile({
+        role: "alice",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: alicePayout.address,
+        phase: "lock_final",
+        intent: wrapIntent("reveal_eth", { lock_id: locked.lockId, t_reveal: tReveal, cutoff: tReveal - 1800, late_cutoff: tReveal - 60 }),
+      });
+
+      // First claim refuses via erc20ClaimPreflightVerdict
+      await expect(
+        live.claim(balFailProv, new ethers.Wallet(alice.privateKey, balFailProv), { swap: aliceSwap, secret, gasPriceGwei: "10" })
+      ).to.be.rejectedWith(/ERC-20 pre-reveal safety check failed.*could not read HTLC contract token balance/);
+      expect(await provider.getTransactionCount(alice.address, "latest")).to.equal(0);
+
+      // Corroborated --replace warns instead of throwing uncaught!
+      const pendingHash = rand32();
+      const pendingClaimData = live.htlcInterface("poseidon_erc20").encodeFunctionData("claim", [locked.lockId, secret]);
+      const replaceBalFailProv = new Proxy(balFailProv, {
+        get(target, prop) {
+          if (prop === "getTransactionCount") {
+            return async (addr, tag) => {
+              if (addr.toLowerCase() === alice.address.toLowerCase() && tag === "pending") return 1;
+              return target.getTransactionCount(addr, tag);
+            };
+          }
+          if (prop === "getTransaction") {
+            return async (h) => {
+              if (h.toLowerCase() === pendingHash.toLowerCase()) {
+                return {
+                  hash: pendingHash,
+                  from: alice.address,
+                  to: htlcAddr,
+                  nonce: 0,
+                  data: pendingClaimData,
+                  maxFeePerGas: 10n * GWEI,
+                  maxPriorityFeePerGas: 1n * GWEI,
+                  blockNumber: null,
+                };
+              }
+              return target.getTransaction(h);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const dryRep = await live.claim(replaceBalFailProv, new ethers.Wallet(alice.privateKey, replaceBalFailProv), {
+        swap: aliceSwap,
+        dryRun: true,
+        replace: true,
+        replaceTx: pendingHash,
+        gasPriceGwei: "20",
+      });
+      expect(dryRep.dryRun).to.equal(true);
+      expect(dryRep.tokenPreflightWarning).to.match(/could not read HTLC contract token balance/);
+      expect(dryRep.tokenPreflightWarning).to.match(/secret is already public/);
+    });
+
+    it("[A1-#3] Phase 2 ERC-20 newLock pads raw estimateGas (max(+20%, +35,000), capped at LOCK_GAS_RESERVE unless estimate exceeds it)", async () => {
+      // Unit checks for erc20NewLockGasLimit
+      expect(live.erc20NewLockGasLimit(150_000n)).to.equal(185_000n); // +35,000 floor > +20% (180,000)
+      expect(live.erc20NewLockGasLimit(200_000n)).to.equal(240_000n); // +20% (240,000) > +35,000 (235,000)
+      expect(live.erc20NewLockGasLimit(270_000n)).to.equal(300_000n); // capped at LOCK_GAS_RESERVE.poseidon_erc20
+      expect(live.erc20NewLockGasLimit(320_000n)).to.equal(384_000n); // estimate > 300k -> still padded +20%
+
+      // Integration check: capture raw Phase 2 estimateGas and assert mined tx.gasLimit === erc20NewLockGasLimit(rawEst)
+      const bob = freshParty();
+      const alice = freshParty();
+      const bobPayout = freshParty();
+      const lockAddr = live.localAddr(rand32());
+      const amountUnits = 2_000_000n;
+      const tReveal = (await latestTs()) + 2 * HOUR;
+      await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdc.mint(bob.address, amountUnits)).wait();
+
+      const bobSwap = writeSwapFile({
+        role: "bob",
+        asset: "usdc",
+        token: LOCAL_USDC,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "funding_final",
+        intent: wrapIntent("lock_eth", { hashlock: lockAddr, receiver: alice.address.toLowerCase(), amount_wei: amountUnits.toString(), t_reveal: tReveal }),
+      });
+
+      const newLockSel = live.htlcInterface("poseidon_erc20").getFunction("newLock").selector.toLowerCase();
+      let capturedRawNewLockGas = null;
+      const spySigner = new Proxy(bob.w, {
+        get(target, prop) {
+          if (prop === "estimateGas") {
+            return async (txReq) => {
+              const est = await target.estimateGas(txReq);
+              if (txReq && typeof txReq.data === "string" && txReq.data.slice(0, 10).toLowerCase() === newLockSel) {
+                capturedRawNewLockGas = est;
+              }
+              return est;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+
+      const locked = await live.lock(provider, spySigner, {
+        swap: bobSwap,
+        keyStdin: true,
+        gasPriceGwei: "10",
+        ...approvalV2For(bobSwap),
+      });
+      expect(capturedRawNewLockGas).to.be.a("bigint");
+      const minedNewLock = await provider.getTransaction(locked.txHash);
+      const expectedGas = live.erc20NewLockGasLimit(capturedRawNewLockGas);
+      expect(minedNewLock.gasLimit).to.equal(expectedGas);
+      expect(minedNewLock.gasLimit).to.be.gt(capturedRawNewLockGas);
+    });
+
+    it("[A1-#6] pins post-reset/post-approve allowance blockTag, approve nonce after reset, Phase 2 newLock nonce, and verifies populated.nonce in preSend", async () => {
+      const SEL_ALLOWANCE = live.ERC20_IFACE.getFunction("allowance").selector.toLowerCase();
+
+      // 1. 3-tx USDT reset path (approve(0) -> approve(amount) -> newLock): verify allowance blockTags & pinned nonces even under stale getTransactionCount
+      const bob = freshParty();
+      const alice = freshParty();
+      const lockAddr = live.localAddr(rand32());
+      const amountUnits = 5_000_000n;
+      const tReveal = (await latestTs()) + 2 * HOUR;
+      await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdt.mint(bob.address, amountUnits)).wait();
+      // Nonce 0: stale non-zero allowance (1 USDT != 5 USDT)
+      await (await bob.w.sendTransaction({ to: LOCAL_USDT, data: live.ERC20_IFACE.encodeFunctionData("approve", [htlcAddr, 1_000_000n]) })).wait();
+
+      const allowanceBlockTags = [];
+      let staleNonceAfterTx = false;
+      const spyProvider = new Proxy(provider, {
+        get(target, prop) {
+          if (prop === "call") {
+            return async (req) => {
+              if (req && req.to && req.to.toLowerCase() === LOCAL_USDT.toLowerCase() && typeof req.data === "string" && req.data.slice(0, 10).toLowerCase() === SEL_ALLOWANCE) {
+                allowanceBlockTags.push(req.blockTag);
+              }
+              return target.call(req);
+            };
+          }
+          if (prop === "getTransactionCount") {
+            return async (addr, tag) => {
+              // Simulate lagging replica stuck at nonce 1 once reset tx has been mined!
+              if (staleNonceAfterTx && addr.toLowerCase() === bob.address.toLowerCase()) return 1;
+              const n = await target.getTransactionCount(addr, tag);
+              if (addr.toLowerCase() === bob.address.toLowerCase() && n >= 2) staleNonceAfterTx = true;
+              return n;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const bobSpyWallet = new ethers.Wallet(bob.privateKey, spyProvider);
+      const res3 = await live.lock(spyProvider, bobSpyWallet, {
+        lockKind: "poseidon_erc20",
+        chainId: "31337",
+        contract: htlcAddr,
+        codeHash,
+        token: LOCAL_USDT,
+        lockAddr,
+        receiver: alice.address,
+        amountWei: amountUnits.toString(),
+        tReveal: String(tReveal),
+        gasPriceGwei: "10",
+      });
+      const resetRec = await provider.getTransactionReceipt(res3.approveResetTxHash);
+      const approveRec = await provider.getTransactionReceipt(res3.approveTxHash);
+      const resetTx = await provider.getTransaction(res3.approveResetTxHash);
+      const approveTx = await provider.getTransaction(res3.approveTxHash);
+      const newLockTx = await provider.getTransaction(res3.txHash);
+
+      // Post-reset and post-approve allowance reads MUST be pinned to each tx's mined blockNumber!
+      expect(allowanceBlockTags).to.have.lengthOf(3); // initial read (undefined), post-reset, post-approve
+      expect(allowanceBlockTags[1]).to.equal(resetRec.blockNumber);
+      expect(allowanceBlockTags[2]).to.equal(approveRec.blockNumber);
+      // Strict monotonic pinned nonces (1 -> 2 -> 3) despite simulated stale replica!
+      expect(resetTx.nonce).to.equal(1);
+      expect(approveTx.nonce).to.equal(2);
+      expect(newLockTx.nonce).to.equal(3);
+
+      // 2. Fresh-key preSend nonce-mismatch refusal BEFORE writing lock records or sending!
+      const bob2 = freshParty();
+      const payout2 = freshParty();
+      const lockAddr2 = live.localAddr(rand32());
+      await (await funder.sendTransaction({ to: bob2.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdt.mint(bob2.address, amountUnits)).wait();
+      // Pre-mine approve(amountUnits) at nonce 0 (crash-resume state: isFreshKey=true, currentAllowance===amount -> phase2Nonce=1)
+      await (await bob2.w.sendTransaction({ to: LOCAL_USDT, data: live.ERC20_IFACE.encodeFunctionData("approve", [htlcAddr, amountUnits]) })).wait();
+      const bobSwap2 = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr: lockAddr2,
+        aliceAddr: alice.address,
+        bobAddr: bob2.address,
+        payoutAddr: payout2.address,
+        phase: "funding_final",
+        intent: wrapIntent("lock_eth", { hashlock: lockAddr2, receiver: alice.address.toLowerCase(), amount_wei: amountUnits.toString(), t_reveal: tReveal }),
+      });
+
+      const tamperedSigner = new Proxy(bob2.w, {
+        get(target, prop) {
+          if (prop === "populateTransaction") {
+            return async (txReq) => {
+              const pop = await target.populateTransaction(txReq);
+              expect(Number(pop.nonce), "phase2Fees must pin nonce 1").to.equal(1);
+              return { ...pop, nonce: 0 }; // tamper populated.nonce to test preSend guard
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      await expect(
+        live.lock(provider, tamperedSigner, {
+          swap: bobSwap2,
+          keyStdin: true,
+          gasPriceGwei: "10",
+          ...approvalV2For(bobSwap2),
+        })
+      ).to.be.rejectedWith(/populated with nonce 0 instead of expected pinned nonce 1/);
+      // No lock record left on disk and nonce stayed at 1!
+      expect(fs.existsSync(live.lockSentPath(bobSwap2))).to.equal(false);
+      expect(await provider.getTransactionCount(bob2.address, "latest")).to.equal(1);
+    });
+
+    it("[A1-#2] sweep() pins blk.number / tr.receipt.blockNumber on reads, pins Phase 2 nonce, and refuses Alice nonce-0 + 0-token inconsistency", async () => {
+      const SEL_GET_LOCK = live.htlcInterface("poseidon_erc20").getFunction("getLock").selector.toLowerCase();
+      const SEL_BAL = live.ERC20_IFACE.getFunction("balanceOf").selector.toLowerCase();
+
+      const bob = freshParty();
+      const alice = freshParty();
+      const bobPayout = freshParty();
+      const alicePayout = freshParty();
+      const secret = rand32();
+      const lockAddr = live.localAddr(secret);
+      const amountUnits = 6_000_000n;
+      const tReveal = (await latestTs()) + 2 * HOUR;
+
+      await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+      await (await funder.sendTransaction({ to: alice.address, value: ethers.parseEther("0.05") })).wait();
+      await (await usdt.mint(bob.address, amountUnits)).wait();
+
+      const bobSwapLock = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "funding_final",
+        intent: wrapIntent("lock_eth", { hashlock: lockAddr, receiver: alice.address.toLowerCase(), amount_wei: amountUnits.toString(), t_reveal: tReveal }),
+      });
+      const locked = await live.lock(provider, bob.w, { swap: bobSwapLock, keyStdin: true, gasPriceGwei: "10", ...approvalV2For(bobSwapLock) });
+
+      const aliceSwapClaim = writeSwapFile({
+        role: "alice",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: alicePayout.address,
+        phase: "lock_final",
+        intent: wrapIntent("reveal_eth", { lock_id: locked.lockId, t_reveal: tReveal, cutoff: tReveal - 1800, late_cutoff: tReveal - 60 }),
+      });
+      await live.claim(provider, alice.w, { swap: aliceSwapClaim, secret, gasPriceGwei: "10" });
+
+      const aliceSwapDone = writeSwapFile({
+        role: "alice",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: alicePayout.address,
+        phase: "done",
+      });
+
+      // 1. Defense in depth: Alice claimed lock + lagging replica reports nonceLatest === 0 AND tokenBalance === 0n -> MUST refuse!
+      const staleAliceProv = new Proxy(provider, {
+        get(target, prop) {
+          if (prop === "getTransactionCount") {
+            return async (addr, tag) => {
+              if (addr.toLowerCase() === alice.address.toLowerCase()) return 0;
+              return target.getTransactionCount(addr, tag);
+            };
+          }
+          if (prop === "call") {
+            return async (req) => {
+              if (req && req.to && req.to.toLowerCase() === LOCAL_USDT.toLowerCase() && typeof req.data === "string" && req.data.slice(0, 10).toLowerCase() === SEL_BAL) {
+                return "0x" + "00".repeat(32);
+              }
+              return target.call(req);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      await expect(
+        live.sweep(staleAliceProv, new ethers.Wallet(alice.privateKey, staleAliceProv), { swap: aliceSwapDone, to: alicePayout.address, gasPriceGwei: "10" })
+      ).to.be.rejectedWith(/latest nonce is 0 and USDT balance is 0/);
+      expect(await provider.getBalance(alicePayout.address)).to.equal(0n);
+
+      // 2. Pinned blockTags & Phase 2 nonce pinning across full 2-phase ERC-20 sweep!
+      const preBlock = (await provider.getBlock("latest")).number;
+      const getLockTags = [];
+      const tokBalTags = [];
+      const ethBalTags = [];
+      let simulateStaleNonceForPhase2 = false;
+      const sweepSpyProv = new Proxy(provider, {
+        get(target, prop) {
+          if (prop === "call") {
+            return async (req) => {
+              if (req && typeof req.data === "string") {
+                const sel = req.data.slice(0, 10).toLowerCase();
+                if (req.to && req.to.toLowerCase() === htlcAddr.toLowerCase() && sel === SEL_GET_LOCK) {
+                  getLockTags.push(req.blockTag);
+                }
+                if (req.to && req.to.toLowerCase() === LOCAL_USDT.toLowerCase() && sel === SEL_BAL) {
+                  tokBalTags.push(req.blockTag);
+                }
+              }
+              return target.call(req);
+            };
+          }
+          if (prop === "getBalance") {
+            return async (addr, blockTag) => {
+              if (addr.toLowerCase() === alice.address.toLowerCase()) ethBalTags.push(blockTag);
+              return target.getBalance(addr, blockTag);
+            };
+          }
+          if (prop === "getTransactionCount") {
+            return async (addr, tag) => {
+              if (simulateStaleNonceForPhase2 && addr.toLowerCase() === alice.address.toLowerCase()) return 1; // stale pre-Phase-1 nonce!
+              const n = await target.getTransactionCount(addr, tag);
+              if (addr.toLowerCase() === alice.address.toLowerCase() && n >= 2) simulateStaleNonceForPhase2 = true;
+              return n;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      // Also test lockRecordResolution pinning by sweeping Bob (who has FILE.lock-sent + per-user record!)
+      const bobSwapDone = writeSwapFile({
+        role: "bob",
+        asset: "usdt",
+        token: LOCAL_USDT,
+        amountUnits,
+        lockAddr,
+        aliceAddr: alice.address,
+        bobAddr: bob.address,
+        payoutAddr: bobPayout.address,
+        phase: "done",
+      });
+      // Copy Bob's lock-sent record next to bobSwapDone so lockRecordResolution runs too
+      fs.copyFileSync(live.lockSentPath(bobSwapLock), live.lockSentPath(bobSwapDone));
+      const bobLockTags = [];
+      const bobSpyProv = new Proxy(provider, {
+        get(target, prop) {
+          if (prop === "call") {
+            return async (req) => {
+              if (req && req.to && req.to.toLowerCase() === htlcAddr.toLowerCase() && typeof req.data === "string" && req.data.slice(0, 10).toLowerCase() === SEL_GET_LOCK) {
+                bobLockTags.push(req.blockTag);
+              }
+              return target.call(req);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      await live.sweep(bobSpyProv, new ethers.Wallet(bob.privateKey, bobSpyProv), { swap: bobSwapDone, to: bobPayout.address, dryRun: true, gasPriceGwei: "10" });
+      expect(bobLockTags.length).to.be.gte(2); // event fetchLock + lockRecordResolution fetchLock(s)
+      for (const tag of bobLockTags) expect(tag).to.equal(preBlock);
+
+      // Now run Alice's real 2-phase sweep under sweepSpyProv
+      const swept = await live.sweep(sweepSpyProv, new ethers.Wallet(alice.privateKey, sweepSpyProv), {
+        swap: aliceSwapDone,
+        to: alicePayout.address,
+        gasPriceGwei: "10",
+      });
+      expect(swept.tokenSweep.skipped).to.equal(false);
+      expect(swept.ethSweep.skipped).to.equal(false);
+      const phase1Block = swept.tokenSweep.blockNumber;
+      expect(getLockTags).to.deep.equal([preBlock]);
+      expect(tokBalTags).to.deep.equal([preBlock, phase1Block]);
+      // Initial balance read pinned to preBlock; post-Phase-1 balance read pinned to phase1Block (plus requireFundsFor inside execute)
+      expect(ethBalTags[0]).to.equal(preBlock);
+      expect(ethBalTags).to.include(phase1Block);
+      const t1 = await provider.getTransaction(swept.tokenSweep.txHash);
+      const t2 = await provider.getTransaction(swept.ethSweep.txHash);
+      expect(t1.nonce).to.equal(1);
+      expect(t2.nonce).to.equal(2);
+
+      // 3. Also verify --token-only pins initial blk.number and post-sweep tr.receipt.blockNumber on balanceOf
+      await (await usdt.mint(bob.address, 1_000_000n)).wait();
+      const preTokOnlyBlock = (await provider.getBlock("latest")).number;
+      const tokOnlyBalTags = [];
+      const tokOnlySpyProv = new Proxy(provider, {
+        get(target, prop) {
+          if (prop === "call") {
+            return async (req) => {
+              if (req && req.to && req.to.toLowerCase() === LOCAL_USDT.toLowerCase() && typeof req.data === "string" && req.data.slice(0, 10).toLowerCase() === SEL_BAL) {
+                tokOnlyBalTags.push(req.blockTag);
+              }
+              return target.call(req);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const tokOnlyRes = await live.sweep(tokOnlySpyProv, new ethers.Wallet(bob.privateKey, tokOnlySpyProv), {
+        swap: bobSwapDone,
+        to: bobPayout.address,
+        tokenOnly: true,
+        gasPriceGwei: "10",
+      });
+      expect(tokOnlyRes.tokenOnly).to.equal(true);
+      expect(tokOnlyBalTags).to.deep.equal([preTokOnlyBlock, tokOnlyRes.blockNumber]);
+    });
+
+    it("[A1-#4] sweep() recognizes broadened dust errors and includes Phase 1 txHash when Phase 2 fails unexpectedly", async () => {
+      // Helper to set up a claimed Alice with tokens + ETH ready to sweep
+      const setupClaimedAlice = async (amountUnits = 2_000_000n) => {
+        const bob = freshParty();
+        const alice = freshParty();
+        const bobPayout = freshParty();
+        const alicePayout = freshParty();
+        const secret = rand32();
+        const lockAddr = live.localAddr(secret);
+        const tReveal = (await latestTs()) + 2 * HOUR;
+        await (await funder.sendTransaction({ to: bob.address, value: ethers.parseEther("0.05") })).wait();
+        await (await funder.sendTransaction({ to: alice.address, value: ethers.parseEther("0.05") })).wait();
+        await (await usdc.mint(bob.address, amountUnits)).wait();
+        const bobSwap = writeSwapFile({
+          role: "bob",
+          asset: "usdc",
+          token: LOCAL_USDC,
+          amountUnits,
+          lockAddr,
+          aliceAddr: alice.address,
+          bobAddr: bob.address,
+          payoutAddr: bobPayout.address,
+          phase: "funding_final",
+          intent: wrapIntent("lock_eth", { hashlock: lockAddr, receiver: alice.address.toLowerCase(), amount_wei: amountUnits.toString(), t_reveal: tReveal }),
+        });
+        const locked = await live.lock(provider, bob.w, { swap: bobSwap, keyStdin: true, gasPriceGwei: "10", ...approvalV2For(bobSwap) });
+        const aliceClaim = writeSwapFile({
+          role: "alice",
+          asset: "usdc",
+          token: LOCAL_USDC,
+          amountUnits,
+          lockAddr,
+          aliceAddr: alice.address,
+          bobAddr: bob.address,
+          payoutAddr: alicePayout.address,
+          phase: "lock_final",
+          intent: wrapIntent("reveal_eth", { lock_id: locked.lockId, t_reveal: tReveal, cutoff: tReveal - 1800, late_cutoff: tReveal - 60 }),
+        });
+        await live.claim(provider, alice.w, { swap: aliceClaim, secret, gasPriceGwei: "10" });
+        const aliceDone = writeSwapFile({
+          role: "alice",
+          asset: "usdc",
+          token: LOCAL_USDC,
+          amountUnits,
+          lockAddr,
+          aliceAddr: alice.address,
+          bobAddr: bob.address,
+          payoutAddr: alicePayout.address,
+          phase: "done",
+        });
+        return { alice, alicePayout, aliceDone, amountUnits };
+      };
+
+      const wrapEthSweepEstimateError = (baseProv, payoutAddr, errMsg) =>
+        new Proxy(baseProv, {
+          get(target, prop) {
+            if (prop === "send") {
+              return async (method, params) => {
+                if (
+                  method === "eth_estimateGas" &&
+                  Array.isArray(params) &&
+                  params[0] &&
+                  params[0].to &&
+                  params[0].to.toLowerCase() === payoutAddr.toLowerCase() &&
+                  params[0].value === "0x1"
+                ) {
+                  throw new Error(errMsg);
+                }
+                return target.send(method, params);
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+
+      // 1. All broadened dust error variants handled cleanly in --dry-run and real Phase 2
+      const dustErrors = [
+        "gas required exceeds allowance (12345)",
+        "Sender doesn't have enough funds to send tx",
+        "not enough funds for intrinsic transaction cost",
+      ];
+      const s1 = await setupClaimedAlice();
+      for (const msg of dustErrors) {
+        const dp = wrapEthSweepEstimateError(provider, s1.alicePayout.address, msg);
+        const dry = await live.sweep(dp, new ethers.Wallet(s1.alice.privateKey, dp), {
+          swap: s1.aliceDone,
+          to: s1.alicePayout.address,
+          dryRun: true,
+          gasPriceGwei: "10",
+        });
+        expect(dry.tokenSweep.skipped, `dry-run ${msg}`).to.equal(false);
+        expect(dry.ethSweep.skipped, `dry-run ${msg}`).to.equal(true);
+        expect(dry.ethSweep.reason).to.match(/dust/);
+      }
+      // Real Phase 2 with "gas required exceeds allowance" -> clean dustSuccess (tokens swept!)
+      const dpReal = wrapEthSweepEstimateError(provider, s1.alicePayout.address, "gas required exceeds allowance (9000)");
+      const sweptDust = await live.sweep(dpReal, new ethers.Wallet(s1.alice.privateKey, dpReal), {
+        swap: s1.aliceDone,
+        to: s1.alicePayout.address,
+        gasPriceGwei: "10",
+      });
+      expect(sweptDust.tokenSweep.skipped).to.equal(false);
+      expect(sweptDust.ethSweep.skipped).to.equal(true);
+      expect(sweptDust.ethSweep.reason).to.match(/dust/);
+      expect(await usdc.balanceOf(s1.alicePayout.address)).to.equal(s1.amountUnits);
+      expect(await usdc.balanceOf(s1.alice.address)).to.equal(0n);
+
+      // 2. Unexpected Phase 2 error after Phase 1 succeeded MUST include Phase 1 tokenSweepResult.txHash!
+      const s2 = await setupClaimedAlice();
+      const errProv = wrapEthSweepEstimateError(provider, s2.alicePayout.address, "upstream RPC 502 bad gateway");
+      let caught = null;
+      try {
+        await live.sweep(errProv, new ethers.Wallet(s2.alice.privateKey, errProv), {
+          swap: s2.aliceDone,
+          to: s2.alicePayout.address,
+          gasPriceGwei: "10",
+        });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).to.be.an("error");
+      expect(caught.message).to.match(/Phase 2 native ETH sweep failed after Phase 1 ERC-20 sweep already succeeded/);
+      expect(caught.message).to.match(/ERC-20 sweep tx 0x[0-9a-f]{64}/i);
+      expect(caught.message).to.match(/upstream RPC 502 bad gateway/);
+      // Confirm the tx hash cited in the error is indeed the mined Phase 1 ERC-20 sweep tx!
+      const citedHash = caught.message.match(/ERC-20 sweep tx (0x[0-9a-f]{64})/i)[1];
+      const phase1Receipt = await provider.getTransactionReceipt(citedHash);
+      expect(phase1Receipt).to.not.equal(null);
+      expect(phase1Receipt.status).to.equal(1);
+      expect(await usdc.balanceOf(s2.alicePayout.address)).to.equal(s2.amountUnits);
+      expect(await usdc.balanceOf(s2.alice.address)).to.equal(0n);
+    });
+  });
 });

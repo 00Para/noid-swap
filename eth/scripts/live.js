@@ -474,66 +474,167 @@ const erc20BalanceOf = (provider, tokenAddr, account, blockTag = undefined) =>
 const erc20Allowance = (provider, tokenAddr, owner, spender, blockTag = undefined) =>
   readErc20Uint(provider, tokenAddr, "allowance", [owner, spender], blockTag);
 /**
- * Best-effort public view check (`paused()`, `isBlacklisted(address)`, `isBlackListed(address)`).
- * Returns `true` / `false` when the token implements the view and returns a valid ABI bool, or `null` when
- * the token does not expose the view (CALL_EXCEPTION / empty return / non-bool return). Never sends any secret.
+ * True ONLY when `provider.call()` failed due to a genuine EVM execution revert (e.g. a local/mock token
+ * that does not implement `paused()` / `isBlacklisted()`). Ethers v6 turns EVERY JSON-RPC error on
+ * `eth_call` (including -32005 rate limits, -32603 internal errors, and missing trie node) into a
+ * `CALL_EXCEPTION` with `data: null` and `shortMessage: "missing revert data"`, so `e.code === "CALL_EXCEPTION"`
+ * alone is NOT sufficient: when an inner JSON-RPC error is present we require EIP-1474 code 3, hex revert
+ * `data`, or an explicit EVM revert message.
  */
-async function readErc20BoolView(provider, tokenAddr, fnName, fnArgs = []) {
+function isEvmRevertError(e) {
+  if (!e || typeof e !== "object" || isRedirectAnswer(e)) return false;
+  const inner = (e.info && e.info.error) || e.error || null;
+  const revertMsgRe = /\bexecution reverted\b|function selector was not recognized|invalid opcode|vm exception.*revert|transaction reverted/i;
+  if (e.code === 3 || (inner && inner.code === 3)) return true;
+  if (typeof e.data === "string" && /^0x[0-9a-fA-F]*$/.test(e.data) && e.code === "CALL_EXCEPTION") return true;
+  if (inner) {
+    return typeof inner.message === "string" && revertMsgRe.test(inner.message);
+  }
+  if (e.code === "CALL_EXCEPTION" && e.shortMessage !== "missing revert data") return true;
+  const msgs = [e.shortMessage, e.reason, e.message].filter((m) => typeof m === "string");
+  return msgs.some((m) => revertMsgRe.test(m));
+}
+/**
+ * Secret-free public view check (`paused()`, `isBlacklisted(address)`, `isBlackListed(address)`).
+ * Distinguishes:
+ *   - `{ state: "ok", value: boolean }` (strict 32-byte ABI word equal to 0 or 1)
+ *   - `{ state: "unsupported" }` (ONLY genuine EVM execution revert)
+ *   - `{ state: "unreadable", detail }` (any transport/HTTP 429/timeout/network/node RPC error; re-throws RedirectRefused)
+ *   - `{ state: "malformed" }` (empty "0x" on non-reverting call or non-32-byte / non-0-or-1 return data)
+ * Never carries any secret.
+ */
+async function readErc20BoolView(provider, tokenAddr, fnName, fnArgs = [], blockTag = undefined) {
   const data = ERC20_IFACE.encodeFunctionData(fnName, fnArgs);
+  const callReq = blockTag === undefined ? { to: tokenAddr, data } : { to: tokenAddr, data, blockTag };
   let raw;
   try {
-    raw = await provider.call({ to: tokenAddr, data });
+    raw = await provider.call(callReq);
   } catch (e) {
     if (isRedirectAnswer(e)) throw e;
-    return null;
+    if (isEvmRevertError(e)) return { state: "unsupported" };
+    return { state: "unreadable", detail: e instanceof UserError ? e.message : explain(e) };
   }
-  if (typeof raw !== "string" || raw === "0x" || raw.length !== 66) return null;
-  try {
-    const val = BigInt(raw);
-    if (val !== 0n && val !== 1n) return null;
-    return val === 1n;
-  } catch {
-    return null;
+  if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(raw)) return { state: "malformed" };
+  const val = BigInt(raw);
+  if (val !== 0n && val !== 1n) return { state: "malformed" };
+  return { state: "ok", value: val === 1n };
+}
+/**
+ * Required safety views for pinned known-ABI allowlisted tokens:
+ *   - Mainnet USDC & Sepolia USDC (Circle FiatTokenV2_2): paused(), isBlacklisted(receiver), isBlacklisted(contract)
+ *   - Mainnet USDT (TetherToken): paused(), isBlackListed(receiver), isBlackListed(contract)
+ * Returns null for local/mock tokens (31337/1337, Sepolia test USDT, or unspecified), where genuine EVM
+ * `unsupported` is permitted while `unreadable` and `malformed` still fail closed.
+ */
+function requiredErc20SafetyViews(chainId, asset) {
+  if (chainId === null || chainId === undefined || !asset) return null;
+  const cid = String(chainId);
+  const sym = String(asset).toLowerCase();
+  if ((cid === "1" || cid === "11155111") && sym === "usdc") {
+    return { paused: true, usdc: true, usdt: false };
   }
+  if (cid === "1" && sym === "usdt") {
+    return { paused: true, usdc: false, usdt: true };
+  }
+  return null;
 }
 /**
  * Secret-free pre-reveal ERC-20 safety pre-flight before broadcasting `claim` on HTLCPoseidonERC20:
  * checks contract token balance >= lock amount, `paused()`, USDC `isBlacklisted(receiver|contract)`,
  * and USDT `isBlackListed(receiver|contract)` (capital L). Never carries the preimage.
+ * Fails closed on unreadable/malformed views and on balanceOf errors (re-throwing only RedirectRefused);
+ * for pinned known-ABI tokens (mainnet USDC/USDT, Sepolia USDC), also fails closed on unsupported views.
  */
-async function readErc20ClaimPreflight(provider, tokenAddr, contractAddr, receiver, amount) {
-  const [contractBalance, paused, receiverBlUsdc, receiverBlUsdt, contractBlUsdc, contractBlUsdt] = await Promise.all([
-    erc20BalanceOf(provider, tokenAddr, contractAddr),
+async function readErc20ClaimPreflight(provider, tokenAddr, contractAddr, receiver, amount, { chainId = null, asset = null } = {}) {
+  const effectiveAsset = asset || (chainId !== null && chainId !== undefined ? tokenSymbolFor(chainId, tokenAddr) : null);
+  const reqViews = requiredErc20SafetyViews(chainId, effectiveAsset);
+  const queryUsdc = reqViews === null || reqViews.usdc;
+  const queryUsdt = reqViews === null || reqViews.usdt;
+  const skipped = { state: "unsupported" };
+  const balPromise = (async () => {
+    try {
+      return { ok: true, value: await erc20BalanceOf(provider, tokenAddr, contractAddr) };
+    } catch (e) {
+      if (isRedirectAnswer(e)) throw e;
+      return { ok: false, detail: e instanceof UserError ? e.message : explain(e) };
+    }
+  })();
+  const [balRead, pausedRead, receiverBlUsdc, receiverBlUsdt, contractBlUsdc, contractBlUsdt] = await Promise.all([
+    balPromise,
     readErc20BoolView(provider, tokenAddr, "paused", []),
-    readErc20BoolView(provider, tokenAddr, "isBlacklisted", [receiver]),
-    readErc20BoolView(provider, tokenAddr, "isBlackListed", [receiver]),
-    readErc20BoolView(provider, tokenAddr, "isBlacklisted", [contractAddr]),
-    readErc20BoolView(provider, tokenAddr, "isBlackListed", [contractAddr]),
+    queryUsdc ? readErc20BoolView(provider, tokenAddr, "isBlacklisted", [receiver]) : Promise.resolve(skipped),
+    queryUsdt ? readErc20BoolView(provider, tokenAddr, "isBlackListed", [receiver]) : Promise.resolve(skipped),
+    queryUsdc ? readErc20BoolView(provider, tokenAddr, "isBlacklisted", [contractAddr]) : Promise.resolve(skipped),
+    queryUsdt ? readErc20BoolView(provider, tokenAddr, "isBlackListed", [contractAddr]) : Promise.resolve(skipped),
   ]);
   const issues = [];
-  if (contractBalance < amount) {
-    issues.push(`HTLC contract ${contractAddr} holds ${contractBalance} units of token ${tokenAddr}, less than lock amount ${amount}`);
+  let contractBalance = null;
+  if (!balRead.ok) {
+    issues.push(`could not read HTLC contract token balance (${balRead.detail})`);
+  } else {
+    contractBalance = balRead.value;
+    if (contractBalance < amount) {
+      issues.push(`HTLC contract ${contractAddr} holds ${contractBalance} units of token ${tokenAddr}, less than lock amount ${amount}`);
+    }
   }
-  if (paused === true) {
-    issues.push(`token ${tokenAddr} is paused (paused() == true)`);
+  const judgeBoolView = (res, { label, required, trueMsg }) => {
+    if (res.state === "ok") {
+      if (res.value) issues.push(trueMsg);
+      return;
+    }
+    if (res.state === "unreadable") {
+      issues.push(`could not read ${label} on token ${tokenAddr} (${res.detail})`);
+      return;
+    }
+    if (res.state === "malformed") {
+      issues.push(`${label} on token ${tokenAddr} returned malformed non-boolean data`);
+      return;
+    }
+    if (res.state === "unsupported" && required) {
+      issues.push(`required safety view ${label} on token ${tokenAddr} reverted / is unsupported`);
+    }
+  };
+  judgeBoolView(pausedRead, {
+    label: "paused()",
+    required: Boolean(reqViews && reqViews.paused),
+    trueMsg: `token ${tokenAddr} is paused (paused() == true)`,
+  });
+  if (queryUsdc) {
+    judgeBoolView(receiverBlUsdc, {
+      label: `isBlacklisted(${receiver})`,
+      required: Boolean(reqViews && reqViews.usdc),
+      trueMsg: `receiver ${receiver} is blacklisted on token ${tokenAddr} (isBlacklisted == true)`,
+    });
+    judgeBoolView(contractBlUsdc, {
+      label: `isBlacklisted(${contractAddr})`,
+      required: Boolean(reqViews && reqViews.usdc),
+      trueMsg: `HTLC contract ${contractAddr} is blacklisted on token ${tokenAddr} (isBlacklisted == true)`,
+    });
   }
-  if (receiverBlUsdc === true) {
-    issues.push(`receiver ${receiver} is blacklisted on token ${tokenAddr} (isBlacklisted == true)`);
-  }
-  if (receiverBlUsdt === true) {
-    issues.push(`receiver ${receiver} is blacklisted on token ${tokenAddr} (isBlackListed == true)`);
-  }
-  if (contractBlUsdc === true) {
-    issues.push(`HTLC contract ${contractAddr} is blacklisted on token ${tokenAddr} (isBlacklisted == true)`);
-  }
-  if (contractBlUsdt === true) {
-    issues.push(`HTLC contract ${contractAddr} is blacklisted on token ${tokenAddr} (isBlackListed == true)`);
+  if (queryUsdt) {
+    judgeBoolView(receiverBlUsdt, {
+      label: `isBlackListed(${receiver})`,
+      required: Boolean(reqViews && reqViews.usdt),
+      trueMsg: `receiver ${receiver} is blacklisted on token ${tokenAddr} (isBlackListed == true)`,
+    });
+    judgeBoolView(contractBlUsdt, {
+      label: `isBlackListed(${contractAddr})`,
+      required: Boolean(reqViews && reqViews.usdt),
+      trueMsg: `HTLC contract ${contractAddr} is blacklisted on token ${tokenAddr} (isBlackListed == true)`,
+    });
   }
   return {
     contractBalance,
-    paused,
-    receiverBlacklisted: receiverBlUsdc === true || receiverBlUsdt === true,
-    contractBlacklisted: contractBlUsdc === true || contractBlUsdt === true,
+    paused: pausedRead.state === "ok" ? pausedRead.value : null,
+    receiverBlacklisted: (receiverBlUsdc.state === "ok" && receiverBlUsdc.value) || (receiverBlUsdt.state === "ok" && receiverBlUsdt.value),
+    contractBlacklisted: (contractBlUsdc.state === "ok" && contractBlUsdc.value) || (contractBlUsdt.state === "ok" && contractBlUsdt.value),
+    views: {
+      paused: pausedRead,
+      receiverBlacklistedUsdc: receiverBlUsdc,
+      receiverBlacklistedUsdt: receiverBlUsdt,
+      contractBlacklistedUsdc: contractBlUsdc,
+      contractBlacklistedUsdt: contractBlUsdt,
+    },
     issues,
   };
 }
@@ -3742,10 +3843,12 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     await checkCombinedEth(combinedGas);
     // Phase 1: approve (exact amount; on manual non-fresh key with non-zero mismatch, reset to 0 first for USDT safety).
     // Deliberately does NOT write FILE.lock-sent or per-user lock record before approve!
+    let resetRes = null;
+    let approveRes = null;
     if (needsReset) {
-      const resetRes = await execute(provider, signer, args, resetApproveTx, {}, { fees: fp.fees });
+      resetRes = await execute(provider, signer, args, resetApproveTx, {}, { fees: fp.fees });
       approveResetTxHash = resetRes.receipt.hash;
-      const midAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr);
+      const midAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr, resetRes.receipt.blockNumber);
       if (midAllowance !== 0n) {
         throw new UserError(
           `refusing: after approve(0) reset tx ${approveResetTxHash}, token ${tokenAddr} allowance(${sender}, ${contractAddr}) is ${midAllowance} (expected 0); newLock was NOT sent`
@@ -3753,9 +3856,10 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
       }
     }
     if (needsApprove) {
-      const approveRes = await execute(provider, signer, args, approveTx, {}, { fees: fp.fees });
+      const approveFees = resetRes !== null ? { ...fp.fees, nonce: resetRes.resp.nonce + 1 } : fp.fees;
+      approveRes = await execute(provider, signer, args, approveTx, {}, { fees: approveFees });
       approveTxHash = approveRes.receipt.hash;
-      const postAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr);
+      const postAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr, approveRes.receipt.blockNumber);
       if (postAllowance !== amount) {
         throw new UserError(
           `refusing: after approve tx ${approveTxHash}, token ${tokenAddr} allowance(${sender}, ${contractAddr}) is ${postAllowance} (expected ${amount}); newLock was NOT sent`
@@ -3763,10 +3867,18 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
       }
     }
     // Phase 2: newLock (value: 0n). Allowance === amount is now confirmed on chain, so estimateGas succeeds.
-    const gasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    const phase2Nonce = approveRes !== null ? approveRes.resp.nonce + 1 : isFreshKey && currentAllowance === amount ? 1 : undefined;
+    const phase2Fees = phase2Nonce !== undefined ? { ...fp.fees, nonce: phase2Nonce } : fp.fees;
+    const rawGasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    const finalGas = erc20NewLockGasLimit(rawGasLimit);
     let reachedBroadcast = false;
     const preSend = async (populated) => {
       if (sw !== null) checkApproval(approvedTerms, sw.intent.decided_at, args);
+      if (phase2Nonce !== undefined && (!Number.isSafeInteger(Number(populated.nonce)) || Number(populated.nonce) !== phase2Nonce)) {
+        throw new UserError(
+          `refusing: Phase 2 ERC-20 newLock populated with nonce ${populated.nonce} instead of expected pinned nonce ${phase2Nonce}; nothing was sent`
+        );
+      }
       await receiverCodeCheck("just before signing");
       const rec = await recordOf(populated);
       if (sw !== null) written = writeLockSent(sw.realFile, rec);
@@ -3784,8 +3896,8 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     };
     try {
       r = await execute(provider, signer, args, tx, {}, {
-        fees: fp.fees,
-        fixedGas: gasLimit,
+        fees: phase2Fees,
+        fixedGas: finalGas,
         preSend,
         lastCheck,
         ...(sw !== null ? { afterSend: () => lockLock.release() } : {}),
@@ -4326,7 +4438,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   // and check paused(), USDC isBlacklisted(receiver|contract), and USDT isBlackListed(receiver|contract).
   let earlyTokenPreflightWarning = null;
   if (erc20) {
-    const pf = await readErc20ClaimPreflight(provider, l.token, contractAddr, l.receiver, l.amount);
+    const pf = await readErc20ClaimPreflight(provider, l.token, contractAddr, l.receiver, l.amount, { chainId: target.chainId, asset: lockAsset });
     earlyTokenPreflightWarning = erc20ClaimPreflightVerdict(pf, { replaced: replacedForCode, when: "before the long checks" });
     if (earlyTokenPreflightWarning !== null && args.dryRun) process.stderr.write(`WARNING: ${earlyTokenPreflightWarning}\n`);
   }
@@ -4443,7 +4555,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
       const [receiverRead, lateRead, pfRead] = await Promise.all([
         readReceiverCode(provider, l.receiver),
         latestBlock(provider).then((b) => ({ b }), (e) => ({ e })),
-        erc20 ? readErc20ClaimPreflight(provider, l.token, contractAddr, l.receiver, l.amount) : Promise.resolve(null),
+        erc20 ? readErc20ClaimPreflight(provider, l.token, contractAddr, l.receiver, l.amount, { chainId: target.chainId, asset: lockAsset }) : Promise.resolve(null),
       ]);
       lastReceiverWarning = receiverCodeVerdict(receiverRead, { receiver: l.receiver, replaced: replacedForCode, replaceJudgedFirst, mayBePublic, when: "just before signing" });
       if (lastReceiverWarning !== null) process.stderr.write(`WARNING: ${lastReceiverWarning}\n`);
@@ -4670,6 +4782,7 @@ async function refund(provider, signer, args0) {
   const fp = await feePlan(provider, signer, args, { name: "refund", contractAddr, lockId });
   const extra = {
     lockId,
+    lockKind: kind,
     amountWei: l.amount.toString(),
     codeHash: target.codeHash,
     ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
@@ -4680,6 +4793,7 @@ async function refund(provider, signer, args0) {
   return {
     txHash: r.receipt.hash,
     blockNumber: r.receipt.blockNumber,
+    lockKind: kind,
     ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
     ...fp.report,
   };
@@ -4847,7 +4961,7 @@ async function reserve(provider, signer, args) {
 }
 
 /** A lock record (beside the swap file, or the per-user one) is resolved only when the lock it names shows claimed or refunded on chain. { resolved, detail }; never throws except for a node error. */
-async function lockRecordResolution(provider, contractAddr, kind, found, keyAddr) {
+async function lockRecordResolution(provider, contractAddr, kind, found, keyAddr, blockTag = undefined) {
   if (found.placeError) return { resolved: false, detail: found.placeError.message };
   let rec;
   try {
@@ -4861,7 +4975,7 @@ async function lockRecordResolution(provider, contractAddr, kind, found, keyAddr
     return { resolved: false, detail: "it is not a record this tool wrote" };
   }
   if (!sameAddr(rec.sender, keyAddr)) return { resolved: false, detail: `it names another sender (${rec.sender})` };
-  const l = await fetchLock(provider, contractAddr, rec.lock_id, kind);
+  const l = await fetchLock(provider, contractAddr, rec.lock_id, kind, blockTag);
   if (!l) return { resolved: false, detail: `the lock ${rec.lock_id} it names is not on chain (it may be pending, dropped or never mined)` };
   if (l.claimed || l.refunded) return { resolved: true, detail: `the lock ${rec.lock_id} is ${l.claimed ? "claimed" : "refunded"}` };
   return { resolved: false, detail: `the lock ${rec.lock_id} it names is still open` };
@@ -4877,6 +4991,7 @@ function sweepRecordRefusal(found, why) {
 
 const ENDED_PHASES = new Set(["aborted", "refunded", "lost", "done"]);
 const SWEEP_BLOCKING_ACTIONS = new Set(["lock_eth", "refund_eth", "reveal_eth"]);
+const INSUFFICIENT_FUNDS_RE = /insufficient funds|gas required exceeds allowance|doesn't have enough funds|not enough funds/i;
 
 /**
  * sweep: send the key's whole balance minus the fee (the node's gas estimate of the transfer, plus 20 %, x the capped fee; 21,000 gas at least, 300,000 at most) to the payout address stored in the swap file. Refuses unless everything in the header's
@@ -4956,7 +5071,7 @@ async function sweep(provider, signer, args0) {
   const events = (await lockedEventsFor(provider, contractAddr, who, fromBlock, blk.number, kind)).filter((e) => String(e.word).toLowerCase() === sw.hashlock);
   const seen = [];
   for (const e of events) {
-    const l = await fetchLock(provider, contractAddr, e.args.lockId, kind);
+    const l = await fetchLock(provider, contractAddr, e.args.lockId, kind, blk.number);
     if (!l) throw new UserError(`refusing: a Locked event shows lock ${e.args.lockId} but the contract has no such lock; the node contradicts itself`);
     const state = l.claimed ? "claimed" : l.refunded ? "refunded" : "open";
     seen.push({ lockId: e.args.lockId, state });
@@ -4980,7 +5095,7 @@ async function sweep(provider, signer, args0) {
   // ---- no unresolved lock record (beside the file, and the per-user one)
   const records = [findLockSent(sw), findUserLockSent(target.chainId, me, sw.hashlock)].filter((r) => r !== null);
   for (const found of records) {
-    const res = await lockRecordResolution(provider, contractAddr, kind, found, me);
+    const res = await lockRecordResolution(provider, contractAddr, kind, found, me, blk.number);
     if (!res.resolved) throw sweepRecordRefusal(found, res.detail);
   }
   // ---- the fee: pinned here, so that the amount is exactly the balance minus what the transaction may cost
@@ -4994,8 +5109,19 @@ async function sweep(provider, signer, args0) {
   const feeCheck = await checkFeeCap(provider, fees, 1n, mainnet, FEE_WHY.other, tipWei);
   if (erc20) {
     // ---- strict ERC-20-first sweep: Phase 1 ERC-20 transfer -> confirm balanceOf == 0 -> Phase 2 native ETH sweep (unless --token-only)
-    const [tokenBalance, balanceWei] = await Promise.all([erc20BalanceOf(provider, sw.token, me), provider.getBalance(me)]);
+    const [tokenBalance, balanceWei] = await Promise.all([
+      erc20BalanceOf(provider, sw.token, me, blk.number),
+      provider.getBalance(me, blk.number),
+    ]);
     const sym = (sw.asset || "ERC20").toUpperCase();
+    // Defense in depth against lagging / inconsistent RPC replicas: a fresh Alice key with nonce 0 cannot have swept claimed tokens.
+    if (sw.role === "alice" && seen.some((s) => s.state === "claimed") && nonceLatest === 0 && tokenBalance === 0n) {
+      throw new UserError(
+        `refusing: a lock of this swap shows claimed on chain to Alice's key ${me}, but latest nonce is 0 and ${sym} balance is 0 ` +
+          "(a fresh Alice key with nonce 0 cannot have swept claimed tokens; the node may be lagging or inconsistent); " +
+          "refusing to sweep ETH so tokens are not stranded; nothing was sent"
+      );
+    }
     if (tokenOnly) {
       if (tokenBalance === 0n) {
         throw new UserError(`refusing: the key ${me} holds 0 ${sym} of token ${sw.token}: nothing to sweep`);
@@ -5044,7 +5170,7 @@ async function sweep(provider, signer, args0) {
       };
       const tr = await execute(provider, signer, args0, tokenTx, extra, { fees, fixedGas: tokenGasLimit });
       if (tr.dry) return tr.out;
-      const postTokenBal = await erc20BalanceOf(provider, sw.token, me);
+      const postTokenBal = await erc20BalanceOf(provider, sw.token, me, tr.receipt.blockNumber);
       if (postTokenBal !== 0n) {
         throw new UserError(
           `refusing: after ERC-20 sweep tx ${tr.receipt.hash}, key ${me} still holds ${postTokenBal} units of token ${sw.token} (expected 0)`
@@ -5079,6 +5205,8 @@ async function sweep(provider, signer, args0) {
 
     // Default ERC-20-first sweep: Phase 1 (if tokenBalance > 0) -> confirm balanceOf == 0 -> Phase 2 (native ETH)
     let tokenSweepResult = null;
+    let tokenSweepNonce = null;
+    let tokenSweepBlock = null;
     if (tokenBalance > 0n) {
       const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance);
       const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate);
@@ -5106,7 +5234,7 @@ async function sweep(provider, signer, args0) {
           try {
             ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
           } catch (e) {
-            if (e instanceof UserError && /insufficient funds/i.test(e.message)) {
+            if (e instanceof UserError && INSUFFICIENT_FUNDS_RE.test(e.message)) {
               ethSweepPlan = {
                 skipped: true,
                 reason: "remaining ETH after ERC-20 sweep cannot cover native ETH sweep gas (dust)",
@@ -5174,12 +5302,14 @@ async function sweep(provider, signer, args0) {
       }
       // Phase 1 real send: ERC-20 transfer first, then confirm post-balance == 0 before touching ETH!
       const tr = await execute(provider, signer, args0, tokenTx, {}, { fees, fixedGas: tokenGasLimit });
-      const postTokenBal = await erc20BalanceOf(provider, sw.token, me);
+      const postTokenBal = await erc20BalanceOf(provider, sw.token, me, tr.receipt.blockNumber);
       if (postTokenBal !== 0n) {
         throw new UserError(
           `refusing Phase 2 native ETH sweep: after ERC-20 sweep tx ${tr.receipt.hash}, key ${me} still holds ${postTokenBal} units of token ${sw.token} (expected 0); native ETH was left untouched so tokens are not stranded`
         );
       }
+      tokenSweepNonce = tr.resp.nonce;
+      tokenSweepBlock = tr.receipt.blockNumber;
       tokenSweepResult = {
         skipped: false,
         txHash: tr.receipt.hash,
@@ -5194,122 +5324,138 @@ async function sweep(provider, signer, args0) {
     }
 
     // Phase 2: native ETH sweep (ERC-20 balance is guaranteed 0 here).
-    const ethBalanceNow = tokenSweepResult !== null ? await provider.getBalance(me) : balanceWei;
-    const nothingToSweepEth = (gas, feeWei) =>
-      new UserError(
-        `refusing: the key holds ${ethers.formatEther(ethBalanceNow)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`
-      );
-    const dustSuccess = (ethSweep) => ({
-      txHash: tokenSweepResult.txHash,
-      blockNumber: tokenSweepResult.blockNumber,
-      from: me,
-      to,
-      valueWei: "0",
-      role: sw.role,
-      lockKind: kind,
-      token: sw.token,
-      asset: sw.asset,
-      tokenAmount: tokenSweepResult.amount,
-      tokenSweep: tokenSweepResult,
-      ethSweep,
-      ...(feeCheck ? { feeCheck } : {}),
-    });
-    const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
-    if (ethBalanceNow <= leastFeeWei) {
-      if (tokenSweepResult !== null) {
-        return dustSuccess({
-          skipped: true,
-          reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
-          remainingBalanceWei: ethBalanceNow.toString(),
-          requiredFeeWei: leastFeeWei.toString(),
-        });
-      }
-      throw nothingToSweepEth(TRANSFER_GAS, leastFeeWei);
-    }
-    let ethGasEstimate;
     try {
-      ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
-    } catch (e) {
-      if (tokenSweepResult !== null && e instanceof UserError && /insufficient funds/i.test(e.message)) {
-        return dustSuccess({
-          skipped: true,
-          reason: "remaining ETH after ERC-20 sweep cannot cover native ETH sweep gas (dust)",
-          remainingBalanceWei: ethBalanceNow.toString(),
-        });
-      }
-      throw e;
-    }
-    const ethGasLimit = sweepGasLimit(ethGasEstimate);
-    const ethFeeWei = ethGasLimit * fees.maxFeePerGas;
-    if (ethBalanceNow <= ethFeeWei) {
-      if (tokenSweepResult !== null) {
-        return dustSuccess({
-          skipped: true,
-          reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
-          remainingBalanceWei: ethBalanceNow.toString(),
-          requiredFeeWei: ethFeeWei.toString(),
-          gasEstimate: ethGasEstimate.toString(),
-          gasLimit: ethGasLimit.toString(),
-        });
-      }
-      throw nothingToSweepEth(ethGasLimit, ethFeeWei);
-    }
-    const valueWei = ethBalanceNow - ethFeeWei;
-    const ethExtra = {
-      gasEstimate: ethGasEstimate.toString(),
-      gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${SWEEP_GAS_CAP}`,
-      lockKind: kind,
-      token: sw.token,
-      asset: sw.asset,
-      tokenAmount: "0",
-      tokenSweep: { skipped: true, reason: "zero token balance" },
-      sweep: {
+      const ethBalanceNow = tokenSweepResult !== null ? await provider.getBalance(me, tokenSweepBlock) : balanceWei;
+      const phase2Fees = tokenSweepNonce !== null ? { ...fees, nonce: tokenSweepNonce + 1 } : fees;
+      const nothingToSweepEth = (gas, feeWei) =>
+        new UserError(
+          `refusing: the key holds ${ethers.formatEther(ethBalanceNow)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`
+        );
+      const dustSuccess = (ethSweep) => ({
+        txHash: tokenSweepResult.txHash,
+        blockNumber: tokenSweepResult.blockNumber,
+        from: me,
+        to,
+        valueWei: "0",
         role: sw.role,
-        key: me,
-        payout: to,
+        lockKind: kind,
         token: sw.token,
         asset: sw.asset,
-        tokenBalance: "0",
-        balanceWei: ethBalanceNow.toString(),
-        feeWei: ethFeeWei.toString(),
-        valueWei: valueWei.toString(),
+        tokenAmount: tokenSweepResult.amount,
+        tokenSweep: tokenSweepResult,
+        ethSweep,
+        ...(feeCheck ? { feeCheck } : {}),
+      });
+      const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
+      if (ethBalanceNow <= leastFeeWei) {
+        if (tokenSweepResult !== null) {
+          return dustSuccess({
+            skipped: true,
+            reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
+            remainingBalanceWei: ethBalanceNow.toString(),
+            requiredFeeWei: leastFeeWei.toString(),
+          });
+        }
+        throw nothingToSweepEth(TRANSFER_GAS, leastFeeWei);
+      }
+      let ethGasEstimate;
+      try {
+        ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
+      } catch (e) {
+        if (tokenSweepResult !== null && e instanceof UserError && INSUFFICIENT_FUNDS_RE.test(e.message)) {
+          return dustSuccess({
+            skipped: true,
+            reason: "remaining ETH after ERC-20 sweep cannot cover native ETH sweep gas (dust)",
+            remainingBalanceWei: ethBalanceNow.toString(),
+          });
+        }
+        throw e;
+      }
+      const ethGasLimit = sweepGasLimit(ethGasEstimate);
+      const ethFeeWei = ethGasLimit * fees.maxFeePerGas;
+      if (ethBalanceNow <= ethFeeWei) {
+        if (tokenSweepResult !== null) {
+          return dustSuccess({
+            skipped: true,
+            reason: "remaining ETH after ERC-20 sweep does not exceed transfer fee at cap (dust)",
+            remainingBalanceWei: ethBalanceNow.toString(),
+            requiredFeeWei: ethFeeWei.toString(),
+            gasEstimate: ethGasEstimate.toString(),
+            gasLimit: ethGasLimit.toString(),
+          });
+        }
+        throw nothingToSweepEth(ethGasLimit, ethFeeWei);
+      }
+      const valueWei = ethBalanceNow - ethFeeWei;
+      const ethExtra = {
         gasEstimate: ethGasEstimate.toString(),
+        gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${SWEEP_GAS_CAP}`,
+        lockKind: kind,
+        token: sw.token,
+        asset: sw.asset,
+        tokenAmount: "0",
+        tokenSweep: { skipped: true, reason: "zero token balance" },
+        sweep: {
+          role: sw.role,
+          key: me,
+          payout: to,
+          token: sw.token,
+          asset: sw.asset,
+          tokenBalance: "0",
+          balanceWei: ethBalanceNow.toString(),
+          feeWei: ethFeeWei.toString(),
+          valueWei: valueWei.toString(),
+          gasEstimate: ethGasEstimate.toString(),
+          gasLimit: ethGasLimit.toString(),
+          locksSeen: seen,
+          recordsResolved: records.length,
+          phase: sw.phaseName,
+        },
+        ...(feeCheck ? { feeCheck } : {}),
+      };
+      const er = await execute(provider, signer, args0, { to, value: valueWei }, ethExtra, { fees: phase2Fees, fixedGas: ethGasLimit });
+      if (er.dry) return er.out;
+      const ethSweepResult = {
+        skipped: false,
+        txHash: er.receipt.hash,
+        blockNumber: er.receipt.blockNumber,
+        valueWei: valueWei.toString(),
+        feeCapWei: fees.maxFeePerGas.toString(),
         gasLimit: ethGasLimit.toString(),
-        locksSeen: seen,
-        recordsResolved: records.length,
-        phase: sw.phaseName,
-      },
-      ...(feeCheck ? { feeCheck } : {}),
-    };
-    const er = await execute(provider, signer, args0, { to, value: valueWei }, ethExtra, { fees, fixedGas: ethGasLimit });
-    if (er.dry) return er.out;
-    const ethSweepResult = {
-      skipped: false,
-      txHash: er.receipt.hash,
-      blockNumber: er.receipt.blockNumber,
-      valueWei: valueWei.toString(),
-      feeCapWei: fees.maxFeePerGas.toString(),
-      gasLimit: ethGasLimit.toString(),
-      balanceBeforeWei: ethBalanceNow.toString(),
-    };
-    return {
-      txHash: er.receipt.hash,
-      blockNumber: er.receipt.blockNumber,
-      from: er.from,
-      to,
-      valueWei: valueWei.toString(),
-      feeCapWei: fees.maxFeePerGas.toString(),
-      gasLimit: ethGasLimit.toString(),
-      balanceBeforeWei: ethBalanceNow.toString(),
-      role: sw.role,
-      lockKind: kind,
-      token: sw.token,
-      asset: sw.asset,
-      tokenAmount: tokenSweepResult ? tokenSweepResult.amount : "0",
-      tokenSweep: tokenSweepResult || { skipped: true, reason: "zero token balance" },
-      ethSweep: ethSweepResult,
-      ...(feeCheck ? { feeCheck } : {}),
-    };
+        balanceBeforeWei: ethBalanceNow.toString(),
+      };
+      return {
+        txHash: er.receipt.hash,
+        blockNumber: er.receipt.blockNumber,
+        from: er.from,
+        to,
+        valueWei: valueWei.toString(),
+        feeCapWei: fees.maxFeePerGas.toString(),
+        gasLimit: ethGasLimit.toString(),
+        balanceBeforeWei: ethBalanceNow.toString(),
+        role: sw.role,
+        lockKind: kind,
+        token: sw.token,
+        asset: sw.asset,
+        tokenAmount: tokenSweepResult ? tokenSweepResult.amount : "0",
+        tokenSweep: tokenSweepResult || { skipped: true, reason: "zero token balance" },
+        ethSweep: ethSweepResult,
+        ...(feeCheck ? { feeCheck } : {}),
+      };
+    } catch (e) {
+      if (tokenSweepResult === null) throw e;
+      if (isRedirectAnswer(e)) {
+        const err = new Error(
+          `${e.message} (Phase 1 ERC-20 sweep already succeeded in tx ${tokenSweepResult.txHash} for ${tokenSweepResult.amount} ${sym}; only Phase 2 native ETH sweep failed)`
+        );
+        err.code = e.code;
+        throw err;
+      }
+      const base = e instanceof UserError ? redact(e.message) : explain(e);
+      throw new UserError(
+        `Phase 2 native ETH sweep failed after Phase 1 ERC-20 sweep already succeeded (ERC-20 sweep tx ${tokenSweepResult.txHash} swept all ${tokenSweepResult.amount} ${sym}; run sweep again to collect remaining ETH): ${base}`
+      );
+    }
   }
   const balanceWei = await provider.getBalance(me);
   const nothingToSweep = (gas, feeWei) =>
@@ -5359,6 +5505,16 @@ async function estimateErc20SweepGas(provider, tokenAddr, from, to, amount) {
     throw new UserError(`refusing: the node estimates ${gas} gas for the ERC-20 sweep transfer, above the limit of ${ERC20_SWEEP_GAS_CAP}; nothing was sent`);
   }
   return gas;
+}
+
+/** Signed gas limit for Phase 2 ERC-20 `newLock`: max(estimate + 20%, estimate + 35,000), capped at `LOCK_GAS_RESERVE.poseidon_erc20` unless `estimate` itself exceeds it. */
+function erc20NewLockGasLimit(estimate) {
+  const padded = (estimate * 120n + 99n) / 100n;
+  const withFloor = padded > estimate + 35_000n ? padded : estimate + 35_000n;
+  if (estimate <= LOCK_GAS_RESERVE.poseidon_erc20 && withFloor > LOCK_GAS_RESERVE.poseidon_erc20) {
+    return LOCK_GAS_RESERVE.poseidon_erc20;
+  }
+  return withFloor;
 }
 
 /** Signed gas limit for ERC-20 sweep: estimate + 20% (rounded up), capped at `ERC20_SWEEP_GAS_CAP`. */
@@ -5731,7 +5887,7 @@ module.exports = {
   userLockSentDir, userLockSentPath, setUserLockSentHomeForTests,
   SendOutcomeError, sendOutcomeText, envProxyRefusal, boundedUrlOf,
   POSEIDON_CLAIM_GAS_LIMIT, POSEIDON_ERC20_CLAIM_GAS_LIMIT, SHA256_CLAIM_GAS_LIMIT, APPROVE_GAS_RESERVE, ERC20_SWEEP_GAS_CAP, ETH_SWEEP_GAS_RESERVE, ERC20_DECIMALS,
-  ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, erc20SweepGasLimit, readErc20ClaimPreflight,
+  ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, erc20NewLockGasLimit, erc20SweepGasLimit, readErc20BoolView, readErc20ClaimPreflight,
   isPoseidonKind, isErc20Kind, LOCK_KINDS,
   RevertedTx, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, kindOf, assertPoseidonClaimCalldata, htlcInterface,
 };

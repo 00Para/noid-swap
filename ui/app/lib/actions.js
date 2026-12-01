@@ -27,7 +27,7 @@ const { scrubText, readRun, pathCandidates, wslParts } = require("./runfolder");
 const { samePath } = require("./paths");
 const { redactDeep } = require("./secrets");
 const { checkDryRun } = require("./dryrun");
-const { ALL_SPENDS: SPEND_TABLE, evaluateSpend, describeSpend, relevantFor, revealMaybePending, expectedAmount, isNothingToSweep, isNothingTokenToSweep } = require("./gate");
+const { ALL_SPENDS: SPEND_TABLE, evaluateSpend, describeSpend, relevantFor, revealMaybePending, expectedAmount, isNothingToSweep, isNothingTokenToSweep, isNothingEthToSweep } = require("./gate");
 const { envLocalWallet, parseWalletStatus } = require("./walletrun");
 const { classifySpendExit, classifyStepExit, NOT_SENT } = require("./exitcodes");
 const { productionReason, programNetworkReason } = require("./production");
@@ -1859,6 +1859,14 @@ class ActionRunner {
     ) {
       rec.nothing_left = true;
       if (e.role === "alice" || e.role === "bob") this.tokenZero.set(e.role, { at_ms: this.now(), dir: this.runFolder() });
+    }
+    // an Ethereum key with only dust ETH left (does not exceed the transfer fee at the cap): mark ETH sweep as nothing_left so autopilot stops retrying and ERC-20 settlement can complete
+    if (
+      (/^dry-sweep-eth-(alice|bob)$/.test(e.id) || (/^send-sweep-eth-(alice|bob)$/.test(e.id) && rec.nothing_sent === true)) &&
+      rec.ok === false &&
+      isNothingEthToSweep(`${stdout || ""}\n${stderr || ""}`)
+    ) {
+      rec.nothing_left = true;
     }
     if (/^wallet-status-(alice|bob)$/.test(e.id)) {
       // the deposit status: kept only as a fact of this process (a restart forgets it, and the gate then refuses until a new one is read)

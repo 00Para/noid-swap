@@ -59,7 +59,7 @@ const USAGE: &str = "usage:
                      [--eth-code-hash 0x..] [--profile production|rehearsal|sepolia] [--contract-version 1|2]
                      [--floor-seen MICRONOID] [--passphrase-env VAR] [--registry FILE] [--eth-lock-kind sha256|poseidon]
                      (the bundle printed on stdout carries a `bundle_check`; hand it to Bob as a file and compare the `bundle check:` line on stderr on both machines; the line `bundle digest: <64 hex>` after it is the whole digest, for a program)
-                     (--eth-asset: eth (default, 18 decimals, --eth-amount-wei or --eth-amount-units) or an allowlisted 6-decimal ERC-20 stablecoin
+                     (--eth-asset: eth (default, 18 decimals, --eth-amount-wei; or --eth-amount-units when --eth-asset eth is explicit) or an allowlisted 6-decimal ERC-20 stablecoin
                       usdt|usdc (--eth-lock-kind poseidon, --variant raw, --eth-amount-units required, --eth-amount-wei refused; --eth-token defaults
                       to the profile's allowlisted token address and must match if given, refused for eth))
                      (--eth-lock-kind: the Ethereum lock. sha256 (default) = HTLC.sol keyed on SHA-256(s), native ETH only, Bob needs the equivalence proof; poseidon =
@@ -1327,13 +1327,18 @@ fn parse_eth_token(flags: &HashMap<String, Vec<String>>, profile: ProfileName, a
 }
 
 /// Ethereum-side amount in base units (`10^-18` wei for ETH, `10^-6` micro-units for USDT/USDC).
-/// Refuses passing both `--eth-amount-wei` and `--eth-amount-units`, and refuses `--eth-amount-wei`
-/// for ERC-20 assets so 18-decimal wei can never be passed for 6-decimal USDT/USDC.
+/// Refuses passing both `--eth-amount-wei` and `--eth-amount-units`, refuses `--eth-amount-wei`
+/// for ERC-20 assets so 18-decimal wei can never be passed for 6-decimal USDT/USDC, and refuses
+/// `--eth-amount-units` unless `--eth-asset` was explicitly passed so forgetting `--eth-asset usdt`
+/// cannot silently create a native ETH swap in wei.
 fn parse_eth_amount(flags: &HashMap<String, Vec<String>>, asset: EthAsset) -> Res<u128> {
     let wei = flags.get("eth-amount-wei").and_then(|v| v.first());
     let units = flags.get("eth-amount-units").and_then(|v| v.first());
     if wei.is_some() && units.is_some() {
         return Err("give either --eth-amount-wei or --eth-amount-units, not both".into());
+    }
+    if units.is_some() && !flags.contains_key("eth-asset") {
+        return Err("--eth-amount-units requires an explicit --eth-asset (eth|usdt|usdc) so forgetting --eth-asset cannot silently create a native ETH swap in wei".into());
     }
     if asset.is_erc20() {
         if wei.is_some() {

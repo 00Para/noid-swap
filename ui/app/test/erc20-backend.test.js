@@ -1440,3 +1440,321 @@ test("practice.js + demo.js support optional USDT and USDC runs end-to-end with 
   assert.equal(d.terms.eth.asset, "USDC");
   assert.equal(d.terms.eth.token_amount, "25000000");
 });
+
+// =================================================================================================
+// 13. Audit Fix Track F3 regressions (A3-#3, A3-#5a, A3-#7, and ERC-20 refund_eth dryrun)
+// =================================================================================================
+
+test("F3 [A3-#5a]: invitation.parse() and parseCode() fail closed on mainnet v: 2 with ERC20_MAINNET_UNDEPLOYED_MSG", () => {
+  for (const [asset, token] of [["USDT", MAINNET_USDT], ["USDC", MAINNET_USDC]]) {
+    const obj = {
+      kind: "no1d-swap-invitation",
+      v: 2,
+      network: "mainnet",
+      asset,
+      token,
+      contract: MAINNET_FAKE_CONTRACT,
+      contract_version: 1,
+      noid_micronoid: "10000000",
+      token_amount: "100000000",
+      bob_noid: BOB_NOID,
+      bob_eth: BOB_ETH,
+    };
+    const jsonText = JSON.stringify(obj);
+    const rJson = invitation.parse(jsonText);
+    assert.equal(rJson.ok, false, `mainnet v: 2 ${asset} parse() must fail closed`);
+    assert.equal(rJson.why, swapform.ERC20_MAINNET_UNDEPLOYED_MSG);
+
+    // Compact no1dinv1: code with valid 4-byte checksum must also fail closed with the same message
+    const payload = Buffer.from(jsonText, "utf8");
+    const csum = crypto.createHash("sha256").update(payload).digest().subarray(0, 4);
+    const code = "no1dinv1:" + Buffer.concat([payload, csum]).toString("base64url");
+    const rCode = invitation.parseCode(code);
+    assert.equal(rCode.ok, false, `mainnet v: 2 ${asset} parseCode() must fail closed`);
+    assert.equal(rCode.why, swapform.ERC20_MAINNET_UNDEPLOYED_MSG);
+  }
+
+  // Native ETH v: 1 mainnet invitation continues to parse cleanly
+  const nativeMainnet = JSON.stringify({
+    kind: "no1d-swap-invitation",
+    v: 1,
+    network: "mainnet",
+    contract: MAINNET_NATIVE_HTLC,
+    contract_version: 1,
+    noid_micronoid: "10000000",
+    eth_wei: "10000000000000000",
+    bob_noid: BOB_NOID,
+    bob_eth: BOB_ETH,
+  });
+  const rNative = invitation.parse(nativeMainnet);
+  assert.equal(rNative.ok, true, JSON.stringify(rNative));
+  assert.equal(rNative.fields.profile, "production");
+});
+
+test("F3 [A3-#3]: dust-ETH after ERC-20 token sweep marks nothing_left, stops autopilot retries, and completes ERC-20 Alice settlement (native ETH untouched)", async () => {
+  const { ActionRunner, BY_ID } = require("../lib/actions");
+
+  const dustLine =
+    "error: refusing: the key holds 0.00001 ETH, which does not exceed the fee of the transfer at the cap (25200 gas x 2 gwei = 0.0000504 ETH): nothing to sweep";
+  assert.equal(gate.isNothingEthToSweep(dustLine), true);
+  assert.equal(gate.isNothingEthToSweep("refusing: the key 0x11 holds 0 USDT of token 0x5E: nothing to sweep"), false);
+  assert.equal(gate.isNothingEthToSweep("refusing: lock is still open"), false);
+  assert.equal(
+    gate.isNothingEthToSweep("refusing: the key 0x11 holds 0.00001 ETH, which does not cover the ERC-20 sweep fee at the cap (78000 gas x 2 gwei = 0.000156 ETH); nothing was sent"),
+    false,
+  );
+
+  // 1. ActionRunner sets rec.nothing_left = true and logs "nothing to sweep" for dry-sweep-eth-* and clean send-sweep-eth-*
+  const runDir = tmp();
+  const auditEntries = [];
+  const fakeSettings = runsettings.newSettings(
+    baseSepoliaErc20Run({
+      role: "alice",
+      eth_asset: "USDT",
+      eth_token: SEPOLIA_USDT,
+      eth_token_amount: "25000000",
+      bob_eth: BOB_ETH,
+      noid_payout: ALICE_NOID,
+      eth_payout: ALICE_ETH,
+    }),
+  );
+  let nowMs = 1_800_000_000_000;
+  const runner = new ActionRunner(
+    { runDirs: [runDir, path.join(runDir, "pub")] },
+    {
+      executor: { run: async () => ({ code: 3, stdout: `${dustLine}\n`, stderr: "", files: [] }) },
+      settingsSource: { load: () => ({ ok: true, settings: fakeSettings }), role: () => "alice" },
+      audit: { append: (e) => auditEntries.push({ t: new Date(nowMs).toISOString(), ...e }), all: () => auditEntries, tail: () => auditEntries, verify: () => ({ ok: true }) },
+      now: () => nowMs,
+      readRunFn: () => ({ terms: null, roles: { alice: null, bob: null } }),
+    },
+  );
+  for (const id of ["dry-sweep-eth-alice", "dry-sweep-eth-bob"]) {
+    const rec = { id, ok: false, exit_code: 3, files: [] };
+    const role = id.endsWith("alice") ? "alice" : "bob";
+    runner.collect(BY_ID.get(id), rec, new Map(), nowMs, { role }, `${dustLine}\n`, "");
+    assert.equal(rec.nothing_left, true, `${id} should set nothing_left = true`);
+  }
+  // send-sweep-eth-alice sets nothing_left ONLY when nothing_sent === true (never on an uncertain outcome)
+  const recSentUncertain = { id: "send-sweep-eth-alice", ok: false, exit_code: 1, files: [] };
+  runner.collect(BY_ID.get("send-sweep-eth-alice"), recSentUncertain, new Map(), nowMs, { role: "alice" }, `${dustLine}\n`, "");
+  assert.equal(recSentUncertain.nothing_left, undefined, "uncertain real send must never be marked nothing_left");
+
+  const recSentRefused = { id: "send-sweep-eth-alice", ok: false, exit_code: 3, files: [] };
+  runner.collect(
+    BY_ID.get("send-sweep-eth-alice"),
+    recSentRefused,
+    new Map(),
+    nowMs,
+    { role: "alice" },
+    `${dustLine}\nwallet-sweep REFUSED, nothing sent: refused\n`,
+    "",
+  );
+  assert.equal(recSentRefused.nothing_sent, true);
+  assert.equal(recSentRefused.nothing_left, true, "cleanly refused real ETH sweep with dust sets nothing_left = true");
+
+  // 2. Autopilot: NOTHING_LEFT_TEXT, nothingLeftNow(sweep_eth) using st.eth.balance_wei, and swapFinished === true
+  const ap = new Autopilot({
+    settingsSource: { load: () => ({ ok: true, settings: fakeSettings }) },
+    runFolder: () => runDir,
+    audit: { append: () => {}, all: () => [] },
+    walletRun: () => ({ use_swap_wallet: true }),
+    boardRun: () => ({ on: false }),
+    walletStatus: { alice: null, bob: null },
+    cfg: { role: "alice", runDirs: [runDir] },
+    now: () => nowMs,
+  });
+  ap.markNothingLeft("send-sweep-eth-alice");
+  assert.equal(ap.nothingLeftNow("send-sweep-eth-alice"), true);
+  const notes = ap.finishedNotes("alice");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /dust ETH/i);
+
+  // swapFinished returns true once NOID & token sweeps are irrelevant/done and ETH sweep is nothingLeftNow
+  const doneRun = { roles: { alice: { tick: { phase_after: "done", action: { action: "wait", reason: "done" } } } } };
+  const ctxs = new Map(AUTO_ORDER.map((id) => [id, { relevant: id === "send-sweep-eth-alice" }]));
+  assert.equal(ap.swapFinished("alice", doneRun, ctxs), true, "swapFinished must be true when only dust ETH remains");
+
+  // Older walletStatus or 0-wei walletStatus does NOT re-trigger ETH sweep
+  ap.actions.walletStatus.alice = { at_ms: nowMs - 1000, ok: true, eth: { balance_wei: "5000000000000000" } };
+  assert.equal(ap.nothingLeftNow("send-sweep-eth-alice"), true, "older status keeps nothingLeftNow true");
+  ap.actions.walletStatus.alice = { at_ms: nowMs + 5000, ok: true, eth: { balance_wei: "0" } };
+  assert.equal(ap.nothingLeftNow("send-sweep-eth-alice"), true, "0 balance keeps nothingLeftNow true");
+  // Newer walletStatus with non-zero ETH clears nothingLeftNow so a top-up can be swept
+  ap.actions.walletStatus.alice = { at_ms: nowMs + 10000, ok: true, eth: { balance_wei: "1000000000000000" } };
+  assert.equal(ap.nothingLeftNow("send-sweep-eth-alice"), false, "newer non-zero ETH balance clears nothingLeftNow");
+
+  // 3. settlement.js: ERC-20 Alice transitions to complete + ready fees on token_sweep_done + ETH dust
+  const dir = tmp();
+  const H_REV = "0x" + "66".repeat(32);
+  const H_TOK = "0x" + "77".repeat(32);
+  fs.writeFileSync(path.join(dir, "wallet-fund-100.json"), JSON.stringify({ outcome: "sent", txid: "b".repeat(64), fee_micronoid: 9000 }));
+  const aliceRecs = [
+    { t: "2026-11-30T10:00:00Z", action: "send-fund", phase: "start", result: "started" },
+    { t: "2026-11-30T10:10:00Z", action: "send-reveal", phase: "end", result: "ok (exit 0)", tx: H_REV },
+    { t: "2026-11-30T10:12:00Z", action: "send-sweep-token-alice", phase: "end", result: "ok (exit 0)", tx: H_TOK },
+    { t: "2026-11-30T10:13:00Z", action: "dry-sweep-eth-alice", phase: "end", result: "nothing to sweep (exit 3)" },
+    { t: "2026-11-30T10:11:00Z", action: "settlement", phase: "note", result: "settled at 2026-11-30T10:11:00Z" },
+  ];
+  const st = settlement.createSettlement({ readReceipt: async (_rpc, h) => ({ fee_wei: h === H_REV ? "50000" : "40000" }) });
+  const erc20Input = {
+    dir,
+    role: "alice",
+    settings: fakeSettings,
+    audit: { all: () => aliceRecs },
+    run: { roles: { alice: { tick: { phase_after: "done" } } } },
+    marker: (n) => (n === "wallet-swept-token-alice.marker" ? "2026-11-30T10:12:00Z" : null),
+    walletStatus: { ok: true, at_ms: Date.parse("2026-11-30T10:14:00Z"), eth: { balance_wei: "10000000000000" } },
+  };
+  st.view(erc20Input);
+  for (let i = 0; i < 50 && ![...st.receipts.values()].every((e) => e.state === "ok"); i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+  const vDust = st.view(erc20Input);
+  assert.equal(vDust.token_sweep_done, true);
+  assert.equal(vDust.sweep_done, false);
+  assert.equal(vDust.eth_sweep_dust, true);
+  assert.equal(vDust.sweep_sent, false);
+  assert.equal(vDust.complete, true, "ERC-20 Alice is complete when token swept + ETH is confirmed dust");
+  assert.equal(vDust.state, "ready");
+  assert.deepEqual(vDust.fees, { eth_wei: "90000", noid_micro: "9000", share_bp: null });
+  assert.equal(vDust.left_wei, "10000000000000");
+
+  // ERC-20 Alice WITHOUT token_sweep_done is NOT complete even if ETH is dust
+  const vNoTok = st.view({ ...erc20Input, marker: () => null });
+  assert.equal(vNoTok.complete, false, "ERC-20 Alice must NOT be complete before token sweep marker exists");
+  assert.equal(vNoTok.fees, null);
+
+  // Native ETH Alice is NEVER complete on ETH dust (principal is ETH!)
+  const nativeSettings = { ...fakeSettings, v: 1, eth_asset: undefined, eth_token: undefined, eth_token_amount: undefined, amount_wei: "1000000000000000" };
+  const vNative = st.view({
+    dir,
+    role: "alice",
+    settings: nativeSettings,
+    audit: { all: () => aliceRecs },
+    run: { roles: { alice: { tick: { phase_after: "done" } } } },
+    marker: () => null,
+  });
+  assert.equal(vNative.complete, false, "native ETH Alice must NOT be marked complete on dust");
+  assert.equal(vNative.fees, null);
+});
+
+test("F3 [A3-#7]: autopilot minedFailed() and rebuildFromAudit() allow one automatic gas-re-estimated retry for reverted ERC-20 token sweeps", () => {
+  const dir = tmp();
+  const fakeSettings = runsettings.newSettings(
+    baseSepoliaErc20Run({
+      role: "alice",
+      eth_asset: "USDT",
+      eth_token: SEPOLIA_USDT,
+      eth_token_amount: "25000000",
+      bob_eth: BOB_ETH,
+      noid_payout: ALICE_NOID,
+      eth_payout: ALICE_ETH,
+    }),
+  );
+  const auditNotes = [];
+  let nowMs = 1_800_000_000_000;
+  const ap = new Autopilot({
+    settingsSource: { load: () => ({ ok: true, settings: fakeSettings }) },
+    runFolder: () => dir,
+    audit: { append: (e) => auditNotes.push(e), all: () => [] },
+    walletRun: () => ({ use_swap_wallet: true }),
+    boardRun: () => ({ on: false }),
+    cfg: { role: "alice", runDirs: [dir] },
+    now: () => nowMs,
+  });
+  ap.persist = () => {};
+
+  const spend = gate.WALLET_SPENDS["send-sweep-token-alice"];
+  const rec = { outcome: "mined_failed", mined_failed: true, tx: "0x" + "de".repeat(32) };
+
+  // First revert -> schedules one retry via timedWait, no needs_you stop
+  ap.minedFailed("alice", spend, rec);
+  assert.equal(ap.needs.alice.length, 0, "first ERC-20 token sweep revert must retry once without stopping");
+  assert.equal(ap.minedFailRetried.has("send-sweep-token-alice"), true);
+  assert.ok(ap.timedWait.get("send-sweep-token-alice") > nowMs);
+  assert.ok(auditNotes.some((n) => /retry: send-sweep-token-alice/.test(String(n.result || ""))));
+
+  // Second revert -> stops in needs_you with explicit message
+  ap.minedFailed("alice", spend, rec);
+  assert.equal(ap.needs.alice.length, 1, "second ERC-20 token sweep revert must stop in needs_you");
+  assert.match(ap.needs.alice[0].reason, /already failed once after a new gas estimate/);
+
+  // rebuildFromAudit agrees across restart (1 fail -> retryable; 2 fails -> needs_you)
+  const failed = "failed, mined with status 0: nothing moved, only the fee was spent (exit 1)";
+  const mk = (phase, result, t) => ({ action: "send-sweep-token-alice", role: "alice", phase, result, t: new Date(t).toISOString() });
+  ap.actions.audit = { all: () => [mk("start", "started", 1000), mk("end", failed, 2000)] };
+  assert.deepEqual(ap.rebuildFromAudit("alice"), [], "one reverted token sweep clears on restart so one retry stays allowed");
+  ap.actions.audit = { all: () => [mk("start", "started", 1000), mk("end", failed, 2000), mk("start", "started", 3000), mk("end", failed, 4000)] };
+  const rebuilt = ap.rebuildFromAudit("alice");
+  assert.equal(rebuilt.length, 1);
+  assert.equal(rebuilt[0].spend, "send-sweep-token-alice");
+  assert.match(rebuilt[0].reason, /mined and FAILED \(status 0\)/);
+});
+
+test("F3: dryrun.checkDryRun('refund_eth') verifies live.js exact ERC-20 refund --dry-run shape (with lockKind: poseidon_erc20) and catches tampering", () => {
+  const lockId = "0x" + "ab".repeat(32);
+  const amount = "25000000";
+  const nowS = 1_800_000_000;
+  for (const [asset, token] of [["USDT", SEPOLIA_USDT], ["USDC", SEPOLIA_USDC]]) {
+    const terms = {
+      eth: {
+        chain_id: 11155111,
+        contract: SEPOLIA_ERC20_HTLC,
+        lock_kind: "poseidon_erc20",
+        asset,
+        token,
+        token_decimals: 6,
+        token_amount: amount,
+        amount_wei: amount,
+        alice_receiver: ALICE_ETH,
+        bob_sender: BOB_ETH,
+      },
+    };
+    const tick = {
+      now: nowS,
+      action: {
+        action: "refund_eth",
+        lock_id: lockId,
+      },
+      eth: { chain_id: 11155111 },
+    };
+    // Exact JSON shape emitted by eth/scripts/live.js refund --dry-run (execute() + extra)
+    const liveRefundDry = {
+      dryRun: true,
+      sent: false,
+      chainId: "11155111",
+      from: BOB_ETH,
+      to: SEPOLIA_ERC20_HTLC,
+      valueWei: "0",
+      gasEstimate: "65000",
+      lockId,
+      lockKind: "poseidon_erc20",
+      amountWei: amount,
+      codeHash: ERC20_CODE_HASH,
+      token,
+      asset: asset.toLowerCase(),
+      feeCheck: { maxFeeGwei: "2", baseFeeGwei: "1", ratio: "2", minRatio: "1.5" },
+      data: dryrun.SEL_REFUND + pad32(lockId),
+    };
+    const res = dryrun.checkDryRun("refund_eth", JSON.stringify(liveRefundDry), { terms, tick, now: nowS });
+    assert.equal(res.all_ok, true, `${asset} ERC-20 refund dry-run must pass: ${JSON.stringify(res.rows.filter((r) => r.ok === false))}`);
+
+    // Missing lockKind (regresses to "sha256") must fail
+    const noKind = { ...liveRefundDry };
+    delete noKind.lockKind;
+    assert.equal(dryrun.checkDryRun("refund_eth", JSON.stringify(noKind), { terms, tick, now: nowS }).all_ok, false, `${asset}: missing lockKind must fail`);
+
+    // Wrong lockKind must fail
+    assert.equal(dryrun.checkDryRun("refund_eth", JSON.stringify({ ...liveRefundDry, lockKind: "poseidon" }), { terms, tick, now: nowS }).all_ok, false);
+
+    // Tampered token, amountWei, or calldata lockId must fail
+    const otherToken = asset === "USDT" ? SEPOLIA_USDC : SEPOLIA_USDT;
+    assert.equal(dryrun.checkDryRun("refund_eth", JSON.stringify({ ...liveRefundDry, token: otherToken }), { terms, tick, now: nowS }).all_ok, false);
+    assert.equal(dryrun.checkDryRun("refund_eth", JSON.stringify({ ...liveRefundDry, amountWei: "99999999" }), { terms, tick, now: nowS }).all_ok, false);
+    assert.equal(
+      dryrun.checkDryRun("refund_eth", JSON.stringify({ ...liveRefundDry, data: dryrun.SEL_REFUND + pad32("0x" + "ff".repeat(32)) }), { terms, tick, now: nowS }).all_ok,
+      false,
+    );
+  }
+});

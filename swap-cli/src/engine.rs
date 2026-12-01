@@ -3770,7 +3770,8 @@ fn bob_with_eth_left(base: Action, left: EthLeft, notes: &mut Vec<String>) -> Ac
 /// `poseidon` kind, Bob, before a lock transaction goes out (`None` for the `sha256` kind and when everything holds):
 /// - (only `first`, i.e. the first lock, not a re-send) his client R passed its self-test on this machine for the owner-authorization
 ///   version of the next block (review V2-10: with a lock on `Addr(s)` the stock wallet import cannot claim, only client R can);
-/// - a second Ethereum node that is configured answered (REVIEW-7 R7-4: its failed poll is a wait, not a scan on one node);
+/// - a second Ethereum node that is configured answered (REVIEW-7 R7-4: its failed poll is a wait, not a scan on one node), and its
+///   observation is fresh, on the pinned `chain_id` and `contract_code_hash`, and (outside `rehearsal`) its head block is not lagging;
 /// - the query for `Locked` logs of Bob's own sender (indexed topic; REVIEW-7 R7-1) ran and is complete on every node asked (review V2-8,
 ///   REVIEW-6 R6-1: the check is a state of the observation, and a failed or absent one holds the lock back; it never fails a poll). A check
 ///   that cannot be trusted is "wait", not "go";
@@ -3791,6 +3792,31 @@ fn poseidon_prelock_blocker(file: &SwapFile, noid: &NoidObservation, eth: &EthOb
     // on one node, which can hide an earlier lock of Bob's own sender. Without a second node configured (`--single-node-ok`) nothing changes.
     if let Some(e) = eth.second_error.as_deref() {
         return Some(format!("the second Ethereum node could not be read ({e}): it must agree before this step (F5)"));
+    }
+    if let Some(second) = eth.second.as_deref() {
+        let p = &file.public.params.eth;
+        if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
+            return Some(why);
+        }
+        match second.chain_id {
+            Some(id) if id == p.chain_id => {}
+            Some(id) => return Some(format!("the second eth node is on chain {id}, the swap is on {} (F5)", p.chain_id)),
+            None => return Some("second eth node: chain_id unknown (F5)".into()),
+        }
+        match (p.code_hash, second.contract_code_hash) {
+            (Some(pinned), Some(seen)) if pinned == seen => {}
+            (Some(_), Some(_)) => return Some("the second eth node shows other code at the contract address than the pinned one (F5)".into()),
+            (None, _) => return Some("no HTLC code hash is pinned in the swap file (T17)".into()),
+            (_, None) => return Some("second eth node: contract_code_hash unknown (F5)".into()),
+        }
+        if file.public.params.profile != params::ProfileName::Rehearsal {
+            if second.latest_timestamp == 0 {
+                return Some("second eth node: latest_timestamp unknown (F5)".into());
+            }
+            if let Some(why) = eth_head_time_blocker(second.latest_timestamp, now) {
+                return Some(format!("second eth node: {why}"));
+            }
+        }
     }
     let nodes: Vec<(&str, &EthObservation)> = std::iter::once(("first", eth)).chain(eth.second.as_deref().map(|s| ("second", s))).collect();
     for (name, e) in &nodes {
@@ -4643,8 +4669,9 @@ fn spend_may_be_in_flight(file: &SwapFile, now: u64) -> Option<(&'static str, Op
 /// yet ends the watch loop with the abort, so it must know that no lock of his is on its way up the chain:
 /// - the Ethereum head time must be fresh on every node read (the `lock_eth` limit, not under `rehearsal`): a stalled node shows no lock because it
 ///   shows nothing;
-/// - where the profile asks for a second node (and `--single-node-ok` was not given) it must be there, readable and fresh, and
-///   - no node, the second one included, shows a lock under the id of any cancelled `lock_eth` intent.
+/// - where the profile asks for a second node (and `--single-node-ok` was not given) it must be there, readable and fresh;
+/// - every node read must report the swap's pinned `chain_id` and `contract_code_hash` (otherwise its empty answer proves nothing; CHAOS M4);
+/// - no node, the second one included, shows a lock under the id of any cancelled `lock_eth` intent.
 /// Returns why the abort must wait, or `None`.
 fn abort_eth_blocker(file: &SwapFile, eth: &EthObservation, now: u64) -> Option<String> {
     let Phase::Bob(p) = &file.phase else { return None };
@@ -4654,7 +4681,41 @@ fn abort_eth_blocker(file: &SwapFile, eth: &EthObservation, now: u64) -> Option<
     if let Some(alarm) = eth_lag_alarm(file, eth, now) {
         return Some(format!("the Ethereum node lags, so its empty answer proves nothing about a lock of ours: {alarm}"));
     }
+    // A second node that was configured but could not be read blocks whatever --single-node-ok says (as for the other steps of F5).
+    if let Some(e) = eth.second_error.as_deref() {
+        return Some(format!("the second Ethereum node could not be read ({e}): it must confirm that no lock of ours exists (REVIEW-5 R5-4)"));
+    }
+    let mut nodes: Vec<(&str, &EthObservation)> = vec![("first", eth)];
+    match eth.second.as_deref() {
+        None if file.public.params.profile.requires_second_node() && !eth.single_node_ok => {
+            return Some(
+                "a second Ethereum node is required to confirm that no lock of ours exists before the file says aborted (REVIEW-5 R5-4); pass --eth-rpc twice, or --single-node-ok to accept the risk"
+                    .to_string(),
+            );
+        }
+        None => {}
+        Some(second) => {
+            if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
+                return Some(why);
+            }
+            nodes.push(("second", second));
+        }
+    }
+    // CHAOS M4: a node on another chain, or with other code at the contract address, answers "no such lock" for the wrong reasons.
     let eth_params = &file.public.params.eth;
+    for (name, e) in &nodes {
+        match e.chain_id {
+            Some(id) if id == eth_params.chain_id => {}
+            Some(id) => return Some(format!("the {name} Ethereum node is on chain {id}, the swap is on {}", eth_params.chain_id)),
+            None => return Some(format!("the {name} Ethereum node's chain id is unknown")),
+        }
+        match (eth_params.code_hash, e.contract_code_hash) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => return Some(format!("the {name} Ethereum node shows other code at the contract address than the pinned one")),
+            (None, _) => return Some("no HTLC code hash is pinned in the swap file".to_string()),
+            (_, None) => return Some(format!("the {name} Ethereum node's contract code hash is unknown")),
+        }
+    }
     let ids: Vec<[u8; 32]> = file
         .cancelled_intents
         .iter()
@@ -4665,23 +4726,12 @@ fn abort_eth_blocker(file: &SwapFile, eth: &EthObservation, now: u64) -> Option<
     if let Some(id) = ids.iter().find(|id| eth.find_lock(id).is_some()) {
         return Some(format!("a lock {} of a cancelled lock_eth intent is on the chain", short_id(id)));
     }
-    // A second node that was configured but could not be read blocks whatever --single-node-ok says (as for the other steps of F5).
-    if let Some(e) = eth.second_error.as_deref() {
-        return Some(format!("the second Ethereum node could not be read ({e}): it must confirm that no lock of ours exists (REVIEW-5 R5-4)"));
-    }
-    match eth.second.as_deref() {
-        None if file.public.params.profile.requires_second_node() && !eth.single_node_ok => Some(
-            "a second Ethereum node is required to confirm that no lock of ours exists before the file says aborted (REVIEW-5 R5-4); pass --eth-rpc twice, or --single-node-ok to accept the risk"
-                .to_string(),
-        ),
-        None => None,
-        Some(second) => {
-            if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
-                return Some(why);
-            }
-            ids.iter().find(|id| second.find_lock(id).is_some()).map(|id| format!("the second Ethereum node shows the lock {} of a cancelled lock_eth intent", short_id(id)))
+    if let Some(second) = eth.second.as_deref() {
+        if let Some(id) = ids.iter().find(|id| second.find_lock(id).is_some()) {
+            return Some(format!("the second Ethereum node shows the lock {} of a cancelled lock_eth intent", short_id(id)));
         }
     }
+    None
 }
 
 /// X2: the note beside a recorded Alice `aborted` whose history shows a `fund_noid` that was decided and then cancelled.

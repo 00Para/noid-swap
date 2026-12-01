@@ -360,7 +360,9 @@
           if (role === "alice") {
             if (isErc20) {
               const tokenSwept = !!(swept.token_alice || (st && st.token_sweep_done));
-              const ethSwept = !!(swept.eth_alice || (st && st.sweep_done));
+              const lastEthJob = (a.jobs || []).filter((j) => j && (j.id === "dry-sweep-eth-alice" || j.id === "send-sweep-eth-alice")).slice(-1)[0] || null;
+              const ethDust = st && typeof st.eth_sweep_dust === "boolean" ? st.eth_sweep_dust : !!(lastEthJob && lastEthJob.state === "done" && lastEthJob.nothing_left === true);
+              const ethSwept = !!(swept.eth_alice || (st && st.sweep_done) || ethDust);
               if (!tokenSwept) {
                 m.sweepPending = true;
                 const sent = !!(st && st.sweep_sent);
@@ -632,16 +634,17 @@
     const G = AMOUNT_RE.exec(String((role === "alice" ? amt.noid : amt.eth) || ""));
     const T = AMOUNT_RE.exec(String((role === "alice" ? amt.eth : amt.noid) || ""));
     if (!G || !T) return null;
-    const on = role === "alice" ? ["for Bob, on Parano1d", (isErc20 ? swept.token_alice : swept.eth_alice) ? "sent to your own Ethereum address" : "in this swap's own Ethereum key"] : ["paid to Alice on Ethereum", own ? "sent to your own Parano1d address" : "on Parano1d"];
     const rows = [];
     const Ac = A();
     const L = LF();
     const prg = payload && payload.program && typeof payload.program === "object" ? payload.program : null;
     const lp = Ac.launch && Ac.launch.launchOf ? Ac.launch.launchOf(payload) : null;
+    const st = prg && prg.settlement && typeof prg.settlement === "object" ? prg.settlement : null;
+    const aliceOwnReached = isErc20 ? !!(swept.token_alice || (st && st.token_sweep_done)) : !!(swept.eth_alice || (st && st.sweep_done));
+    const on = role === "alice" ? ["for Bob, on Parano1d", aliceOwnReached ? "sent to your own Ethereum address" : "in this swap's own Ethereum key"] : ["paid to Alice on Ethereum", own ? "sent to your own Parano1d address" : "on Parano1d"];
     // R7: the rate, the total fees, the time (from lib/settlement.js, read-only facts; a row with no data is not made)
     const rp = lp && L ? L.rateParts(lp.rate) : null;
     if (rp) rows.push({ label: "Rate", value: rp.join("; ") });
-    const st = prg && prg.settlement && typeof prg.settlement === "object" ? prg.settlement : null;
     if (st && st.fees && Ac.launch) {
       const e = Ac.launch.ethTxt(st.fees.eth_wei);
       const n = Ac.launch.noidTxt(st.fees.noid_micro);
@@ -659,7 +662,7 @@
     const sw = ethSweepOf(a, role);
     if (sw) {
       const left = ethOf(sw.valueWei);
-      const fee = ethOf(sw.feeWei);
+      const fee = sw.feeWei ? ethOf(sw.feeWei) : null;
       // Alice's native ETH sweep carries the swap's own ETH with the rest of her key; for ERC-20 swaps (and for Bob) the ETH sweep carries only leftover gas
       if (left) rows.push({ label: role === "alice" && !isErc20 ? "Reached your address" : "Left over, sent to you", value: sw.payout ? `${left} to ${H.short(sw.payout)}` : left });
       if (fee) rows.push({ label: tsw ? "Network fee of the ETH transfer" : "Network fee of that transfer", value: fee });
@@ -672,13 +675,12 @@
       if (left) rows.push({ label: sw ? "Left over NOID, sent to you (confirming)" : "Left over, sent to you (confirming)", value: ns.payout ? `${left} to ${H.short(ns.payout)}` : left });
       if (fee) rows.push({ label: sw ? "Network fee of the NOID transfer" : "Network fee of that transfer", value: fee });
     }
-    // Bob's leftover ETH is swept by the program after the swap: until its marker exists the row says so (the amount is not known)
-    if (role === "bob" && !swept.eth_bob && !sw) rows.push({ label: "Left over ETH, sending to you (confirming)", value: "to your own Ethereum address" });
-    // what the sweep could not send (too small to pay its own fee), from a wallet status read after the sweep
-    if (st && st.left_wei && Ac.launch) {
-      const left = ethExactOf(st.left_wei);
-      if (left) rows.push({ label: "Left in this swap's key", value: `${left} ETH, too small to send back` });
-    }
+    // Bob's leftover ETH is swept by the program after the swap: until its marker exists (or ERC-20 dust is confirmed) the row says so (the amount is not known)
+    if (role === "bob" && !swept.eth_bob && !sw && !(isErc20 && st && st.eth_sweep_dust)) rows.push({ label: "Left over ETH, sending to you (confirming)", value: "to your own Ethereum address" });
+    // what the sweep could not send (too small to pay its own fee), from a wallet status read after the sweep (or confirmed ERC-20 ETH dust)
+    const leftWeiRow = st && st.left_wei && Ac.launch ? ethExactOf(st.left_wei) : null;
+    if (leftWeiRow) rows.push({ label: "Left in this swap's key", value: `${leftWeiRow} ETH, too small to send back` });
+    else if (isErc20 && st && st.eth_sweep_dust && !sw) rows.push({ label: "Left in this swap's key", value: "dust ETH, too small to send back" });
     // the two blocks are the swap itself, the approval's "after fees" figure is not counted again: this line says where the fees were taken from, with no figure of its own
     const note = role === "alice" ? (sw ? "The amounts above are the swap itself. What reached your address, after the fee of the last transfer, is below." : "The amounts above are the swap itself. Network fees were paid from the fee deposit.") : "The amounts above are the swap itself, before the Parano1d fee of your claim.";
     return { gave: { text: G[0], num: G[1], tic: G[2], on: on[0] }, got: { text: T[0], num: T[1], tic: T[2], on: on[1] }, rows, note };
@@ -703,10 +705,18 @@
     const jobs = ((a && a.jobs) || []).filter((j) => j && j.id === `send-sweep-token-${role}` && j.state === "done" && j.ok === true);
     for (let i = jobs.length - 1; i >= 0; i--) {
       const f = Array.isArray(jobs[i].files) ? jobs[i].files[0] : null;
-      const sw = f && f.summary && f.summary.sweep;
-      const amt = sw && (sw.amount !== undefined ? sw.amount : sw.value);
-      if (sw && /^[0-9]+$/.test(String(amt))) {
-        return { amount: String(amt), feeWei: /^[0-9]+$/.test(String(sw.feeWei || "")) ? String(sw.feeWei) : null, payout: typeof sw.payout === "string" ? sw.payout : null };
+      const s = f && f.summary && typeof f.summary === "object" ? f.summary : null;
+      if (!s) continue;
+      const ts = s.tokenSweep && typeof s.tokenSweep === "object" ? s.tokenSweep : null;
+      if (ts && ts.skipped === true) continue;
+      const sw = s.sweep && typeof s.sweep === "object" ? s.sweep : null;
+      const amt = ts && ts.amount !== undefined ? ts.amount : s.tokenAmount !== undefined ? s.tokenAmount : sw && (sw.amount !== undefined ? sw.amount : sw.value);
+      if (amt !== null && amt !== undefined && /^[0-9]+$/.test(String(amt)) && BigInt(amt) > 0n) {
+        const feeRaw = ts && ts.feeWei !== undefined ? ts.feeWei : s.feeWei !== undefined ? s.feeWei : sw && sw.feeWei !== undefined ? sw.feeWei : null;
+        const feeWei = feeRaw !== null && /^[0-9]+$/.test(String(feeRaw)) ? String(feeRaw) : null;
+        const rawTo = typeof s.to === "string" && (!s.token || s.to.toLowerCase() !== String(s.token).toLowerCase()) ? s.to : null;
+        const payout = (ts && typeof ts.payout === "string" ? ts.payout : null) || rawTo || (sw && typeof sw.payout === "string" ? sw.payout : null);
+        return { amount: String(amt), feeWei, payout };
       }
     }
     return null;
@@ -717,8 +727,18 @@
     const jobs = ((a && a.jobs) || []).filter((j) => j && j.id === `send-sweep-eth-${role}` && j.state === "done" && j.ok === true);
     for (let i = jobs.length - 1; i >= 0; i--) {
       const f = Array.isArray(jobs[i].files) ? jobs[i].files[0] : null;
-      const sw = f && f.summary && f.summary.sweep;
-      if (sw && /^[0-9]+$/.test(String(sw.valueWei)) && /^[0-9]+$/.test(String(sw.feeWei))) return { valueWei: sw.valueWei, feeWei: sw.feeWei, payout: typeof sw.payout === "string" ? sw.payout : null };
+      const s = f && f.summary && typeof f.summary === "object" ? f.summary : null;
+      if (!s) continue;
+      const es = s.ethSweep && typeof s.ethSweep === "object" ? s.ethSweep : null;
+      if (es && es.skipped === true) continue;
+      const sw = s.sweep && typeof s.sweep === "object" ? s.sweep : null;
+      const valRaw = es && es.valueWei !== undefined ? es.valueWei : s.valueWei !== undefined ? s.valueWei : sw && sw.valueWei !== undefined ? sw.valueWei : null;
+      if (valRaw !== null && /^[0-9]+$/.test(String(valRaw)) && BigInt(valRaw) > 0n) {
+        const feeRaw = es && es.feeWei !== undefined ? es.feeWei : s.feeWei !== undefined ? s.feeWei : sw && sw.feeWei !== undefined ? sw.feeWei : null;
+        const feeWei = feeRaw !== null && /^[0-9]+$/.test(String(feeRaw)) ? String(feeRaw) : null;
+        const payout = (es && typeof es.payout === "string" ? es.payout : null) || (typeof s.to === "string" ? s.to : null) || (sw && typeof sw.payout === "string" ? sw.payout : null);
+        return { valueWei: String(valRaw), feeWei, payout };
+      }
     }
     return null;
   }

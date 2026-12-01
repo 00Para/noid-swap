@@ -142,6 +142,9 @@ function parse(text) {
   const profile = NETWORKS[o.network];
   if (o.contract_version !== 1 && o.contract_version !== 2) return no(WORDS.value("contract_version"));
   if (o.v === 2) {
+    if (profile === "production" && !PINNED_ERC20_CONTRACT.production) {
+      return no(ERC20_MAINNET_UNDEPLOYED_MSG);
+    }
     for (const k of ["asset", "token", "contract", "noid_micronoid", "token_amount", "bob_noid", "bob_eth"]) {
       if (typeof o[k] !== "string") return no(WORDS.value(k));
     }

@@ -101,6 +101,11 @@ const NOTHING_TOKEN_TO_SWEEP_RE = /\bholds 0 (?:USDT|USDC) of token\b/i;
 function isNothingTokenToSweep(text) {
   return NOTHING_TOKEN_TO_SWEEP_RE.test(String(text || ""));
 }
+// The words live.js prints when an Ethereum sweep finds only dust that does not exceed the transfer fee at the cap.
+const NOTHING_ETH_TO_SWEEP_RE = /\bdoes not exceed the fee of the transfer at the cap\b.*\bnothing to sweep\b/i;
+function isNothingEthToSweep(text) {
+  return NOTHING_ETH_TO_SWEEP_RE.test(String(text || ""));
+}
 // The newest wallet status (the deposit and the Ethereum reserve) must be younger than this to let a funding or a lock go (amendment C of the swap wallet design).
 const RESERVE_FRESH_S = 120;
 
@@ -606,4 +611,4 @@ function factsReady(spend, ctx) {
   return { ok: reasons.length === 0, reasons, ignored, notices: g.notices || [], expected_typed: g.expected_typed };
 }
 
-module.exports = { isNothingToSweep, NOTHING_TO_SWEEP_RE, isNothingTokenToSweep, NOTHING_TOKEN_TO_SWEEP_RE, ethAssetOf, tokenText, BOARD_FRESH_S, BOARD_REVOKABLE, boardReasons, WALLET_SPENDS, ALL_SPENDS, SWEEP_KINDS, ENDED_PHASES, sweepReady, RESERVE_FRESH_S, walletDepositReasons, ALARM_REFUSES, ALARM_TOLERATED, ALERT_REFUSES, STATEMENT_NO_PENDING, STATEMENT_BOB_CHECK, STATEMENT_ALICE_CHECK, LINE_MATCH_MISSING, SPENDS, evaluateSpend, factsReady, relevantFor, revealMaybePending, tickEvidence, describeSpend, expectedAmount, typedMatches, TICK_FRESH_S, DRY_MAX_AGE_S, NEXT, ethText, noidText };
+module.exports = { isNothingToSweep, NOTHING_TO_SWEEP_RE, isNothingTokenToSweep, NOTHING_TOKEN_TO_SWEEP_RE, isNothingEthToSweep, NOTHING_ETH_TO_SWEEP_RE, ethAssetOf, tokenText, BOARD_FRESH_S, BOARD_REVOKABLE, boardReasons, WALLET_SPENDS, ALL_SPENDS, SWEEP_KINDS, ENDED_PHASES, sweepReady, RESERVE_FRESH_S, walletDepositReasons, ALARM_REFUSES, ALARM_TOLERATED, ALERT_REFUSES, STATEMENT_NO_PENDING, STATEMENT_BOB_CHECK, STATEMENT_ALICE_CHECK, LINE_MATCH_MISSING, SPENDS, evaluateSpend, factsReady, relevantFor, revealMaybePending, tickEvidence, describeSpend, expectedAmount, typedMatches, TICK_FRESH_S, DRY_MAX_AGE_S, NEXT, ethText, noidText };

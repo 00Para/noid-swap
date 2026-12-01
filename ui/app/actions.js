@@ -2137,10 +2137,11 @@
   const JOIN_IMPLIED_WALLET = { install: ["setup", "wallet", "check"], terms: ["wallet", "check"], setup: ["wallet", "check"], wallet: ["check"], file: ["check"] };
 
   const TERM_LABELS = ["your Parano1d address", "your Ethereum address", "the contract", "the NOID amount", "the ETH amount", "the chain", "the profile", "the contract version", "the lock kind", "the variant"];
+  const TERM_LABELS_ERC20 = ["your Parano1d address", "your Ethereum address", "the contract", "the NOID amount", "the ERC-20 asset", "the ERC-20 token", "the token amount", "the chain", "the profile", "the contract version", "the lock kind", "the variant"];
   const TERMS_HEAD = "Your terms, as this machine will state them (check them against what you agreed):";
 
   /** The "Your terms" block and the one `bundle check:` line of the newest `join` record, when that record is clean: exactly as the helper printed them. The check line must be a
-   *  whole line `bundle check: <16 hex> ok` and the only one, else null; the terms must be the ten lines in the helper's order, else null. */
+   *  whole line `bundle check: <16 hex> ok` and the only one, else null; the terms must be the ten native ETH lines or the twelve ERC-20 lines in the helper's order, else null. */
   function joinResult(jobs) {
     const j = (jobs || []).filter((x) => x && x.id === "join").slice(-1)[0];
     if (!j || j.state !== "done" || j.ok !== true) return null;
@@ -2149,16 +2150,21 @@
     const at = lines.indexOf(TERMS_HEAD);
     let terms = null;
     if (at >= 0) {
-      const rows = [];
-      for (let i = 0; i < TERM_LABELS.length; i++) {
-        const m = /^ {2}([^:]+):\s+(\S.*)$/.exec(lines[at + 1 + i] || "");
-        if (!m || m[1] !== TERM_LABELS[i]) {
-          rows.length = 0;
+      for (const labels of [TERM_LABELS, TERM_LABELS_ERC20]) {
+        const rows = [];
+        for (let i = 0; i < labels.length; i++) {
+          const m = /^ {2}([^:]+):\s+(\S.*)$/.exec(lines[at + 1 + i] || "");
+          if (!m || m[1] !== labels[i]) {
+            rows.length = 0;
+            break;
+          }
+          rows.push({ label: m[1], value: m[2] });
+        }
+        if (rows.length === labels.length) {
+          terms = rows;
           break;
         }
-        rows.push({ label: m[1], value: m[2] });
       }
-      if (rows.length === TERM_LABELS.length) terms = rows;
     }
     return { line: checks.length === 1 ? checks[0] : null, terms, finished_at: typeof j.finished_at === "number" ? j.finished_at : null };
   }

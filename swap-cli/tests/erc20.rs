@@ -10,12 +10,18 @@
 //!   rejection, T9 cross-token reuse blocker, and `abort_eth_blocker` ERC-20 lock ID detection
 //! - `SwapFile::with_eth_key` and `SwapFile::load` rejecting `payout == eth.token`
 //! - CLI `new-alice`, `new-bob`, `status`, and `tick` ERC-20 flows + refusal matrix
+//! - Audit Fix Track F2 regressions (A2-#1 `poseidon_prelock_blocker` second ETH node validation,
+//!   A2-#3 `abort_eth_blocker` chain_id/code_hash verification on primary & second ETH nodes,
+//!   A2-#4 CLI refusal of `--eth-amount-units` without explicit `--eth-asset`)
 
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use swap_cli::engine::{cancel_intent_checked, decide, expected_lock_id, tick_apply, Action, IntentStatus};
+use swap_cli::engine::{
+    cancel_intent_checked, decide, expected_lock_id, tick_apply, Action, IntentStatus, MAX_ETH_HEAD_LAG_S,
+    MAX_OBSERVATION_AGE_S,
+};
 use swap_cli::ethkey::EthKey;
 use swap_cli::htlc_harness::{seq_bytes, Cast};
 use swap_cli::params::{
@@ -33,6 +39,7 @@ use swap_cli::watch::eth::{
     compute_lock_id, compute_lock_id_for, keccak256, EthWatcher, LockDiscovery, SELECTOR_NEW_LOCK_ERC20,
     TOPIC_CLAIMED, TOPIC_LOCKED_ERC20, TOPIC_REFUNDED,
 };
+use swap_cli::watch::producers::{ProducerSummary, SecondCheck};
 use swap_cli::watch::{
     EthLock, EthObservation, NoidInstance, NoidInstanceStatus, NoidObservation, RpcError, ScriptedRpc,
     WordLock, WordScan,
@@ -1410,5 +1417,373 @@ fn reuse_pending_and_dropped_erc20_lock_resend_preserve_asset_and_token() {
         },
         "dropped LockSubmitted resend must preserve ERC-20 asset and token: {dec2:?}"
     );
+}
+
+// =========================================================================
+// 7. Audit Fix Track F2 Regressions (A2-#1, A2-#3, A2-#4)
+// =========================================================================
+
+#[test]
+fn poseidon_prelock_blocker_rejects_stale_wrong_chain_wrong_codehash_and_lagging_second_eth_node() {
+    let secret = Secret::from_bytes(seq_bytes(50));
+    let now = 1_700_000_000u64;
+
+    // --- Production profile (chain_id = 1, MAINNET_USDT) ---
+    let pub_prod = example_public_erc20(&secret, ProfileName::Production, ContractVersion::V1, EthAsset::Usdt);
+    let mut bob = example_bob_file(pub_prod.clone(), now).unwrap();
+    bob.record_client_r_selftest(example_selftest(&pub_prod, now), now).unwrap();
+    let inst = NoidInstance { slot_index: 5, creation_id: 1, amount_micronoid: pub_prod.params.amount_micronoid };
+    bob.phase = Phase::Bob(BobPhase::FundingFinal { instance: inst.clone(), final_at_tip: 300_020 });
+
+    let make_noid = |p: &SwapPublic| {
+        let g = p.params.profile.gates();
+        let mut prod = ProducerSummary::synthetic(300_025, g.producer_window_long, g.producer_window_short, now, 300, 450);
+        prod.second = SecondCheck::Agrees { height: 300_022, sampled: 64 };
+        let one = NoidObservation {
+            observed_at: Some(now),
+            tip: 300_025,
+            next_call_height: 300_026,
+            tip_time: Some(now),
+            epoch_anchor: Some([0x77; 32]),
+            fee_estimate_1_1: Some(6_000),
+            fee_floor: Some(5_800),
+            instance: Some(inst.clone()),
+            instance_matches_opening: Some(true),
+            active_authority: Some(p.claim_authority.clone()),
+            instances: vec![NoidInstanceStatus {
+                instance: inst.clone(),
+                matches_opening: Some(true),
+                active_authority: Some(p.claim_authority.clone()),
+            }],
+            instance_count: 1,
+            ..Default::default()
+        };
+        let mut n = one.clone();
+        n.producers = Some(prod);
+        n.second = Some(Box::new(one));
+        n
+    };
+    let make_eth_one = |chain_id: u64| EthObservation {
+        observed_at: Some(now),
+        chain_id: Some(chain_id),
+        contract_code_hash: Some(HTLC_POSEIDON_ERC20_CODE_HASH),
+        latest_block: 100,
+        latest_timestamp: now,
+        finalized_block: Some(90),
+        finalized_timestamp: Some(now),
+        word_scan: WordScan::Complete,
+        signer_nonce_latest: Some(0),
+        signer_nonce_pending: Some(0),
+        ..Default::default()
+    };
+
+    let noid = make_noid(&pub_prod);
+    let eth_healthy = || {
+        let mut e = make_eth_one(1);
+        e.second = Some(Box::new(make_eth_one(1)));
+        e
+    };
+
+    // Baseline: healthy primary + healthy second -> LockEth offered.
+    let dec = decide(&bob, &noid, &eth_healthy(), now);
+    let t_reveal = match dec.action {
+        Action::LockEth { asset: EthAsset::Usdt, token: Some(tok), t_reveal, .. } if tok == MAINNET_USDT => t_reveal,
+        other => panic!("expected baseline LockEth on healthy second eth node, got {other:?}"),
+    };
+
+    // Helper asserting that mutating eth.second blocks LockEth on BOTH initial lock (FundingFinal)
+    // and dropped-lock re-send (LockSubmitted + EthLockDropped).
+    let mut bob_resend = bob.clone();
+    bob_resend.phase = Phase::Bob(BobPhase::LockSubmitted {
+        instance: inst.clone(),
+        t_reveal,
+        amount_wei: pub_prod.params.eth.amount_wei,
+        tx_hash: None,
+        submitted_at: now.saturating_sub(ProfileName::Production.gates().tx_grace_s + 20),
+    });
+    bob_resend.apply(&swap_cli::state::Event::EthLockDropped, now).unwrap();
+
+    let assert_second_blocks = |label: &str, mutate: fn(&mut EthObservation), needle: &str| {
+        let mut e = eth_healthy();
+        mutate(e.second.as_mut().unwrap());
+        let d1 = decide(&bob, &noid, &e, now);
+        assert!(
+            matches!(&d1.action, Action::Wait { reason } if reason.contains(needle)),
+            "initial lock ({label}) must Wait containing {needle:?}, got {:?}",
+            d1.action
+        );
+        let d2 = decide(&bob_resend, &noid, &e, now);
+        assert!(
+            matches!(&d2.action, Action::Wait { reason } if reason.contains(needle)),
+            "dropped-lock resend ({label}) must Wait containing {needle:?}, got {:?}",
+            d2.action
+        );
+    };
+
+    // 1. Stale or missing observed_at on eth.second.
+    assert_second_blocks("observed_at None", |s| s.observed_at = None, "observed_at unknown");
+    assert_second_blocks(
+        "observed_at stale",
+        |s| s.observed_at = Some(1_700_000_000u64 - MAX_OBSERVATION_AGE_S - 1),
+        "stale",
+    );
+    // 2. Wrong or missing chain_id on eth.second.
+    assert_second_blocks("chain_id None", |s| s.chain_id = None, "chain_id unknown");
+    assert_second_blocks("chain_id wrong", |s| s.chain_id = Some(11_155_111), "chain 11155111");
+    // 3. Wrong or missing contract_code_hash on eth.second.
+    assert_second_blocks("code_hash None", |s| s.contract_code_hash = None, "contract_code_hash unknown");
+    assert_second_blocks(
+        "code_hash wrong",
+        |s| s.contract_code_hash = Some(HTLC_POSEIDON_V2_CODE_HASH),
+        "other code",
+    );
+    // 4. Non-rehearsal: missing (0) or lagging latest_timestamp on eth.second.
+    assert_second_blocks("latest_timestamp 0", |s| s.latest_timestamp = 0, "latest_timestamp unknown");
+    assert_second_blocks(
+        "latest_timestamp lagging",
+        |s| s.latest_timestamp = 1_700_000_000u64 - MAX_ETH_HEAD_LAG_S - 1,
+        "lags",
+    );
+
+    // 5. Swap file with unpinned code_hash (None) is rejected in poseidon_prelock_blocker as well.
+    let mut bob_unpinned = bob.clone();
+    bob_unpinned.public.params.eth.code_hash = None;
+    let d_unpinned = decide(&bob_unpinned, &noid, &eth_healthy(), now);
+    assert!(
+        matches!(&d_unpinned.action, Action::Wait { reason } if reason.contains("no HTLC code hash is pinned")),
+        "unpinned swap file must block in poseidon_prelock_blocker: {:?}",
+        d_unpinned.action
+    );
+
+    // --- Rehearsal profile: head-time lag is skipped (local automine), but stale/chain/code_hash still block ---
+    let pub_reh = example_public_erc20(&secret, ProfileName::Rehearsal, ContractVersion::V1, EthAsset::Usdt);
+    let mut bob_reh = example_bob_file(pub_reh.clone(), now).unwrap();
+    bob_reh.record_client_r_selftest(example_selftest(&pub_reh, now), now).unwrap();
+    bob_reh.phase = Phase::Bob(BobPhase::FundingFinal { instance: inst.clone(), final_at_tip: 300_020 });
+    let noid_reh = make_noid(&pub_reh);
+    let mut eth_reh = make_eth_one(31_337);
+    let mut sec_reh = make_eth_one(31_337);
+    sec_reh.latest_timestamp = now - MAX_ETH_HEAD_LAG_S - 100; // idle local automine
+    eth_reh.second = Some(Box::new(sec_reh));
+    assert_eq!(
+        decide(&bob_reh, &noid_reh, &eth_reh, now).action.kind(),
+        "lock_eth",
+        "rehearsal must skip second node head-lag check"
+    );
+    eth_reh.second.as_mut().unwrap().latest_timestamp = 0;
+    assert_eq!(
+        decide(&bob_reh, &noid_reh, &eth_reh, now).action.kind(),
+        "lock_eth",
+        "rehearsal must skip second node latest_timestamp == 0 check"
+    );
+    // Yet wrong chain_id or wrong code_hash on second node MUST still block under rehearsal!
+    eth_reh.second.as_mut().unwrap().chain_id = Some(1);
+    assert!(
+        matches!(&decide(&bob_reh, &noid_reh, &eth_reh, now).action, Action::Wait { reason } if reason.contains("chain 1")),
+        "rehearsal must still reject wrong chain_id on eth.second"
+    );
+    eth_reh.second.as_mut().unwrap().chain_id = Some(31_337);
+    eth_reh.second.as_mut().unwrap().contract_code_hash = Some(HTLC_CODE_HASH);
+    assert!(
+        matches!(&decide(&bob_reh, &noid_reh, &eth_reh, now).action, Action::Wait { reason } if reason.contains("other code")),
+        "rehearsal must still reject wrong contract_code_hash on eth.second"
+    );
+}
+
+#[test]
+fn abort_eth_blocker_verifies_chain_id_and_code_hash_on_primary_and_second_eth_nodes() {
+    let secret = Secret::from_bytes(seq_bytes(51));
+    let pub_usdt = example_public_erc20(&secret, ProfileName::Production, ContractVersion::V1, EthAsset::Usdt);
+    let now = 1_700_000_000u64;
+
+    let mut bob = example_bob_file(pub_usdt.clone(), now).unwrap();
+    bob.record_client_r_selftest(example_selftest(&pub_usdt, now), now).unwrap();
+    let inst = NoidInstance { slot_index: 5, creation_id: 1, amount_micronoid: pub_usdt.params.amount_micronoid };
+    bob.phase = Phase::Bob(BobPhase::FundingFinal { instance: inst.clone(), final_at_tip: 300_020 });
+
+    let make_noid = |tip: u64, t: u64| {
+        let g = ProfileName::Production.gates();
+        let mut prod = ProducerSummary::synthetic(tip, g.producer_window_long, g.producer_window_short, t, 300, 450);
+        prod.second = SecondCheck::Agrees { height: tip.saturating_sub(3), sampled: 64 };
+        let one = NoidObservation {
+            observed_at: Some(t),
+            tip,
+            next_call_height: tip + 1,
+            tip_time: Some(t),
+            epoch_anchor: Some([0x77; 32]),
+            fee_estimate_1_1: Some(6_000),
+            fee_floor: Some(5_800),
+            instance: Some(inst.clone()),
+            instance_matches_opening: Some(true),
+            active_authority: Some(pub_usdt.claim_authority.clone()),
+            instances: vec![NoidInstanceStatus {
+                instance: inst.clone(),
+                matches_opening: Some(true),
+                active_authority: Some(pub_usdt.claim_authority.clone()),
+            }],
+            instance_count: 1,
+            ..Default::default()
+        };
+        let mut n = one.clone();
+        n.producers = Some(prod);
+        n.second = Some(Box::new(one));
+        n
+    };
+    let make_eth_one = |t: u64| EthObservation {
+        observed_at: Some(t),
+        chain_id: Some(1),
+        contract_code_hash: Some(HTLC_POSEIDON_ERC20_CODE_HASH),
+        latest_block: 100,
+        latest_timestamp: t,
+        finalized_block: Some(90),
+        finalized_timestamp: Some(t),
+        word_scan: WordScan::Complete,
+        signer_nonce_latest: Some(0),
+        signer_nonce_pending: Some(0),
+        ..Default::default()
+    };
+    let make_eth = |t: u64| {
+        let mut e = make_eth_one(t);
+        e.second = Some(Box::new(make_eth_one(t)));
+        e
+    };
+
+    // 1. Decide lock_eth, cancel it after min_cancel_age_s, then advance past abort_after_cancel_s and past lock-by.
+    let out = tick_apply(&mut bob, &make_noid(300_025, now), &make_eth(now), now, true).unwrap();
+    assert_eq!(out.decision.action.kind(), "lock_eth", "{out:?}");
+    let cancel_t = now + ProfileName::Production.gates().min_cancel_age_s + 5;
+    cancel_intent_checked(&mut bob, &make_noid(300_026, cancel_t), &make_eth(cancel_t), cancel_t, true).unwrap();
+
+    let late_t = cancel_t + ProfileName::Production.gates().abort_after_cancel_s + 10;
+    let late_tip = pub_usdt.params.deadline_height - 1;
+    let noid_late = make_noid(late_tip, late_t);
+
+    // 2. Every primary or second node chain_id / contract_code_hash anomaly MUST block recording Aborted!
+    let cases: &[(&str, fn(&mut EthObservation), &str)] = &[
+        ("primary chain_id None", |e| e.chain_id = None, "first Ethereum node's chain id is unknown"),
+        ("primary chain_id wrong", |e| e.chain_id = Some(11_155_111), "first Ethereum node is on chain 11155111"),
+        ("primary code_hash None", |e| e.contract_code_hash = None, "first Ethereum node's contract code hash is unknown"),
+        ("primary code_hash wrong", |e| e.contract_code_hash = Some(HTLC_POSEIDON_V2_CODE_HASH), "first Ethereum node shows other code"),
+        ("second chain_id None", |e| e.second.as_mut().unwrap().chain_id = None, "second Ethereum node's chain id is unknown"),
+        ("second chain_id wrong", |e| e.second.as_mut().unwrap().chain_id = Some(31_337), "second Ethereum node is on chain 31337"),
+        ("second code_hash None", |e| e.second.as_mut().unwrap().contract_code_hash = None, "second Ethereum node's contract code hash is unknown"),
+        ("second code_hash wrong", |e| e.second.as_mut().unwrap().contract_code_hash = Some(HTLC_CODE_HASH), "second Ethereum node shows other code"),
+    ];
+    for (label, mutate, needle) in cases {
+        let mut bob_try = bob.clone();
+        let mut eth_bad = make_eth(late_t);
+        mutate(&mut eth_bad);
+        let out = tick_apply(&mut bob_try, &noid_late, &eth_bad, late_t, true).unwrap();
+        assert_eq!(bob_try.phase.name(), "funding_final", "{label}: must NOT abort: {out:?}");
+        assert!(
+            matches!(&out.decision.action, Action::Wait { reason } if reason.contains(needle)),
+            "{label}: expected Wait containing {needle:?}, got {:?}",
+            out.decision.action
+        );
+        assert!(
+            out.decision.notes.iter().any(|n| n.contains("abort not recorded") && n.contains(needle)),
+            "{label}: expected note containing {needle:?}, got {:?}",
+            out.decision.notes
+        );
+    }
+
+    // 3. Unpinned swap file (eth.code_hash == None) also blocks abort.
+    let mut bob_unpinned = bob.clone();
+    bob_unpinned.public.params.eth.code_hash = None;
+    let out_unpinned = tick_apply(&mut bob_unpinned, &noid_late, &make_eth(late_t), late_t, true).unwrap();
+    assert_eq!(bob_unpinned.phase.name(), "funding_final", "unpinned code_hash must block abort: {out_unpinned:?}");
+    assert!(
+        matches!(&out_unpinned.decision.action, Action::Wait { reason } if reason.contains("no HTLC code hash is pinned")),
+        "unpinned code_hash Wait mismatch: {:?}",
+        out_unpinned.decision.action
+    );
+
+    // 4. Both nodes report pinned chain_id and contract_code_hash and empty locks -> abort cleanly recorded.
+    let mut bob_ok = bob;
+    let out_ok = tick_apply(&mut bob_ok, &noid_late, &make_eth(late_t), late_t, true).unwrap();
+    assert_eq!(bob_ok.phase.name(), "aborted", "healthy dual nodes with no lock must allow abort: {out_ok:?}");
+}
+
+#[test]
+fn cli_refuses_eth_amount_units_without_explicit_eth_asset() {
+    let dir = tempfile::tempdir().unwrap();
+    let cast = Cast::new();
+    let pass = "correct horse battery staple";
+    let contract_hex = hex0x(&CONTRACT_ADDR);
+    let alice_eth_hex = hex0x(&ALICE_ETH);
+    let bob_eth_hex = hex0x(&BOB_ETH);
+    let reg = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+
+    let base_alice = [
+        "--profile", "rehearsal",
+        "--alice", &cast.alice.to_bech32(),
+        "--bob", &cast.bob.to_bech32(),
+        "--amount", "10000000",
+        "--fee-estimate", "5800",
+        "--h-create", "300000",
+        "--eth-contract", &contract_hex,
+        "--eth-chain-id", "31337",
+        "--eth-receiver", &alice_eth_hex,
+        "--eth-sender", &bob_eth_hex,
+        "--fast-kdf",
+    ];
+
+    // 1. new-alice with --eth-amount-units 25000000 and NO --eth-asset MUST be refused
+    //    (prevents silently creating a native ETH swap for 25,000,000 wei when operator forgets --eth-asset usdt).
+    let a_bad = dir.path().join("alice-missing-asset.swap.json");
+    let (ok, _, err) = run(bin()
+        .args(["new-alice", "--out", a_bad.to_str().unwrap(), "--registry", &reg("a-bad.txt"), "--eth-lock-kind", "poseidon", "--eth-amount-units", "25000000"])
+        .args(base_alice)
+        .env("SWAP_PASSPHRASE", pass));
+    assert!(!ok, "new-alice --eth-amount-units without --eth-asset must fail");
+    assert!(
+        err.contains("--eth-amount-units") && err.contains("--eth-asset"),
+        "expected error naming --eth-amount-units and --eth-asset: {err}"
+    );
+    assert!(!a_bad.exists(), "refused new-alice must not write swap file");
+
+    // 2. Positive control: explicit --eth-asset eth with --eth-amount-units 10000000000000000 succeeds.
+    let a_explicit_eth = dir.path().join("alice-explicit-eth.swap.json");
+    let (ok, eth_bundle_str, err) = run(bin()
+        .args(["new-alice", "--out", a_explicit_eth.to_str().unwrap(), "--registry", &reg("a-eth.txt"), "--eth-lock-kind", "poseidon", "--eth-asset", "eth", "--eth-amount-units", "10000000000000000"])
+        .args(base_alice)
+        .env("SWAP_PASSPHRASE", pass));
+    assert!(ok, "new-alice with explicit --eth-asset eth --eth-amount-units should succeed: {err}");
+    let eth_pub: SwapPublic = serde_json::from_str(&eth_bundle_str).unwrap();
+    assert_eq!(eth_pub.params.eth.asset, EthAsset::Eth);
+    assert_eq!(eth_pub.params.eth.amount_wei, 10_000_000_000_000_000);
+
+    // 3. new-bob with --eth-amount-units and NO --eth-asset MUST also be refused.
+    let bundle_path = dir.path().join("eth-bundle.json");
+    std::fs::write(&bundle_path, &eth_bundle_str).unwrap();
+    let b_bad = dir.path().join("bob-missing-asset.swap.json");
+    let (ok, _, err) = run(bin().args([
+        "new-bob",
+        "--bundle", bundle_path.to_str().unwrap(),
+        "--out", b_bad.to_str().unwrap(),
+        "--registry", &reg("b-bad.txt"),
+        "--profile", "rehearsal",
+        "--bob", &cast.bob.to_bech32(),
+        "--amount", "10000000",
+        "--eth-chain-id", "31337",
+        "--eth-contract", &contract_hex,
+        "--eth-lock-kind", "poseidon",
+        "--eth-amount-units", "25000000",
+        "--eth-sender", &bob_eth_hex,
+    ]));
+    assert!(!ok, "new-bob --eth-amount-units without --eth-asset must fail");
+    assert!(
+        err.contains("--eth-amount-units") && err.contains("--eth-asset"),
+        "expected new-bob error naming --eth-amount-units and --eth-asset: {err}"
+    );
+    assert!(!b_bad.exists(), "refused new-bob must not write swap file");
+
+    // 4. Legacy v0.2.x native ETH invocation (--eth-amount-wei without --eth-asset) still succeeds.
+    let a_legacy = dir.path().join("alice-legacy-wei.swap.json");
+    let (ok, _, err) = run(bin()
+        .args(["new-alice", "--out", a_legacy.to_str().unwrap(), "--registry", &reg("a-legacy.txt"), "--eth-lock-kind", "poseidon", "--eth-amount-wei", "10000000000000000"])
+        .args(base_alice)
+        .env("SWAP_PASSPHRASE", pass));
+    assert!(ok, "legacy --eth-amount-wei without --eth-asset must remain backwards-compatible: {err}");
 }
 

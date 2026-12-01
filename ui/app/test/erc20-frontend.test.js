@@ -881,6 +881,308 @@ test("practice mode: supports selecting ETH, USDT, or USDC (defaulting to ETH), 
 });
 
 // ====================================================================
+// 12. Audit Fix Track F3 regressions (A3-#2, A3-#3, A3-#4, A3-#6)
+// ====================================================================
+
+test("F3 [A3-#2]: operator.js paramRows() normalizes lowercase/mixed p.asset ('usdt'/'usdc') so amount_wei renders 6-dec token units (never 0.000000000025 ETH)", async () => {
+  for (const [rawAsset, upper] of [["usdt", "USDT"], [" usdc ", "USDC"]]) {
+    const payload = erc20RunPayload("bob", upper, {
+      phase: "funding_final",
+      line_match: H.LM,
+      tick: {
+        action: {
+          action: "lock_eth",
+          reason: `Ready to lock 25 ${upper}.`,
+          asset: rawAsset,
+          amount_wei: "25000000",
+          token_amount: "25000000",
+        },
+      },
+      apBob: { on: false },
+    });
+    const page = await loadPage({
+      fetch: F.router({
+        "GET /api/program": () => ({ status: 200, body: erc20Prog() }),
+        "GET /api/run": () => ({ status: 200, body: payload }),
+      }),
+    });
+    await page.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"))[2].click();
+    await page.flush();
+    const naText = squash(textOf(page.byId("next-action")));
+    assert.match(naText, new RegExp(`25 ${upper}`), `expected 25 ${upper} in next-action, got: ${naText}`);
+    assert.ok(!naText.includes("0.000000000025 ETH"), `must NOT format 6-dec ${upper} as ETH: ${naText}`);
+  }
+
+  // Native ETH (no ERC-20 asset) still formats amount_wei as 18-dec ETH
+  const ethPage = await H.openSwap(F.SWAP_A, (r) =>
+    H.cardPayload(r, {
+      phase: "funding_final",
+      line_match: H.LM,
+      tick: { action: { action: "lock_eth", reason: "Ready to lock ETH.", amount_wei: "1000000000000000" } },
+      autopilot: { alice: H.AP("alice"), bob: H.AP("bob") },
+    }),
+  );
+  assert.match(squash(textOf(ethPage.byId("next-action"))), /0\.001 ETH/);
+});
+
+test("F3 [A3-#3]: stagecard.js transitions ERC-20 Alice to 'Swap complete' when token swept + ETH confirmed dust (native ETH stays 'Swap settled')", async () => {
+  const doneTick = { instance: null, action: "done" };
+  // Case 1: ERC-20 Alice with token_sweep_done + eth_sweep_dust from program.settlement -> Swap complete + total fees + dust row
+  const pDust = erc20RunPayload("alice", "USDT", {
+    phase: "done",
+    tick: doneTick,
+    line_match: H.LM,
+    wallet: { swept: { noid: true, token_alice: true, eth_alice: false } },
+    apAlice: { on: true, doing: "Done." },
+    program: {
+      settlement: {
+        state: "ready",
+        complete: true,
+        sweep_done: false,
+        token_sweep_done: true,
+        eth_sweep_dust: true,
+        sweep_sent: false,
+        fees: { eth_wei: "90000000000000", noid_micro: "9000", share_bp: null },
+        receipts_pending: 0,
+        receipts_failed: false,
+        time_min: 14,
+        settled_at: "2026-11-30T10:15:00Z",
+        left_wei: null,
+      },
+    },
+  });
+  const pgDust = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: erc20Prog() }),
+      "GET /api/run": () => ({ status: 200, body: pDust }),
+    }),
+  });
+  await pgDust.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"))[1].click();
+  await pgDust.flush();
+  assert.equal(squash(textOf(pgDust.byId("pg-headline"))), "Swap complete");
+  const cardTxt = squash(textOf(pgDust.byId("pg-card")));
+  assert.match(cardTxt, /Network fees, total 0\.00009 ETH and 0\.009 NOID/);
+  assert.match(cardTxt, /Left in this swap's key dust ETH, too small to send back/);
+
+  // Case 2: Fallback via jobs (dry-sweep-eth-alice nothing_left: true) when program.settlement is absent -> Swap complete
+  const pJobDust = erc20RunPayload("alice", "USDT", {
+    phase: "done",
+    tick: doneTick,
+    line_match: H.LM,
+    wallet: { swept: { noid: true, token_alice: true, eth_alice: false } },
+    jobs: [
+      F.job("setup"),
+      F.job("wallet-setup-alice"),
+      { ...F.job("dry-sweep-eth-alice"), ok: false, exit_code: 3, nothing_left: true },
+    ],
+    apAlice: { on: true, doing: "Done." },
+  });
+  const pgJobDust = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: erc20Prog() }),
+      "GET /api/run": () => ({ status: 200, body: pJobDust }),
+    }),
+  });
+  await pgJobDust.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"))[1].click();
+  await pgJobDust.flush();
+  assert.equal(squash(textOf(pgJobDust.byId("pg-headline"))), "Swap complete");
+
+  // Case 3: Native ETH Alice stays "Swap settled" even if eth_sweep_dust is true
+  const ethPage = await H.openSwap(F.SWAP_A, (r) =>
+    H.cardPayload(r, {
+      phase: "done",
+      tick: doneTick,
+      line_match: H.LM,
+      wallet: { swept: { noid: true, eth_alice: false } },
+      autopilot: { alice: H.ON("alice"), bob: H.AP("bob") },
+      prog: {
+        settlement: {
+          state: "reading",
+          complete: false,
+          sweep_done: false,
+          token_sweep_done: false,
+          eth_sweep_dust: true,
+          sweep_sent: false,
+          fees: null,
+          receipts_pending: 0,
+          receipts_failed: false,
+          time_min: null,
+          settled_at: null,
+          left_wei: null,
+        },
+      },
+    }),
+  );
+  assert.equal(squash(textOf(ethPage.byId("pg-headline"))), "Swap settled");
+});
+
+test("F3 [A3-#4]: stagecard.js tokenSweepOf() and ethSweepOf() read real live.js send JSON shapes (without legacy summary.sweep)", async () => {
+  const doneTick = { instance: null, action: "done" };
+  const tokTx = "0x" + "3c".repeat(32);
+  const ethTx = "0x" + "4d".repeat(32);
+  const payload = erc20RunPayload("alice", "USDT", {
+    phase: "done",
+    tick: doneTick,
+    line_match: H.LM,
+    wallet: { swept: { noid: true, token_alice: true, eth_alice: true } },
+    jobs: [
+      F.job("setup"),
+      F.job("wallet-setup-alice"),
+      F.job("send-sweep-token-alice", {
+        files: [
+          {
+            name: "token-sweep-alice-1.json",
+            summary: {
+              txHash: tokTx,
+              blockNumber: 123,
+              from: "0x" + "a1".repeat(20),
+              to: PAYOUT_ETH,
+              role: "alice",
+              lockKind: "poseidon_erc20",
+              tokenOnly: true,
+              token: SEP_USDT,
+              asset: "USDT",
+              tokenAmount: "25000000",
+              tokenSweep: {
+                skipped: false,
+                txHash: tokTx,
+                blockNumber: 123,
+                token: SEP_USDT,
+                asset: "USDT",
+                amount: "25000000",
+                gasLimit: "78000",
+                feeCapWei: "2000000000",
+                remainingTokenBalance: "0",
+              },
+              ethSweep: { skipped: true, reason: "--token-only" },
+            },
+          },
+        ],
+      }),
+      F.job("send-sweep-eth-alice", {
+        files: [
+          {
+            name: "eth-sweep-alice-1.json",
+            summary: {
+              txHash: ethTx,
+              blockNumber: 124,
+              from: "0x" + "a1".repeat(20),
+              to: PAYOUT_ETH,
+              valueWei: "800000000000000",
+              feeCapWei: "2000000000",
+              gasLimit: "25200",
+              balanceBeforeWei: "850400000000000",
+              role: "alice",
+              lockKind: "poseidon_erc20",
+              token: SEP_USDT,
+              asset: "USDT",
+              tokenAmount: "0",
+              tokenSweep: { skipped: true, reason: "zero token balance" },
+              ethSweep: {
+                skipped: false,
+                txHash: ethTx,
+                blockNumber: 124,
+                valueWei: "800000000000000",
+                feeCapWei: "2000000000",
+                gasLimit: "25200",
+                balanceBeforeWei: "850400000000000",
+              },
+            },
+          },
+        ],
+      }),
+    ],
+    apAlice: { on: true, doing: "Done." },
+  });
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: erc20Prog() }),
+      "GET /api/run": () => ({ status: 200, body: payload }),
+    }),
+  });
+  await page.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"))[1].click();
+  await page.flush();
+  const txt = squash(textOf(page.byId("pg-card")));
+  assert.match(txt, /USDT reached your address 25 USDT to 0x3c3c3c3c/);
+  assert.match(txt, /Left over, sent to you 0\.0008 ETH to 0x3c3c3c3c/);
+
+  // Real native ETH live.js send shape (top-level valueWei + to, no summary.sweep, no summary.ethSweep)
+  const nativePage = await H.openSwap(F.SWAP_A, (r) =>
+    H.cardPayload(r, {
+      phase: "done",
+      tick: doneTick,
+      line_match: H.LM,
+      wallet: { swept: { noid: true, eth_alice: true } },
+      jobs: [
+        F.job("setup"),
+        F.job("wallet-setup-alice"),
+        F.job("send-sweep-eth-alice", {
+          files: [{ name: "eth-sweep-alice-2.json", summary: { txHash: ethTx, blockNumber: 125, from: "0x" + "a1".repeat(20), to: PAYOUT_ETH, valueWei: "916000000000000", feeCapWei: "2000000000", gasLimit: "25200", role: "alice" } }],
+        }),
+      ],
+      autopilot: { alice: H.ON("alice"), bob: H.AP("bob") },
+    }),
+  );
+  assert.match(squash(textOf(nativePage.byId("pg-card"))), /Reached your address 0\.000916 ETH to 0x3c3c3c3c/);
+});
+
+test("F3 [A3-#6]: actions.js joinResult() supports both 10-line native ETH and 12-line ERC-20 terms blocks", async () => {
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: erc20Prog({ swaps: [] }) }),
+    }),
+  });
+  const J = page.window.NoidActions.join;
+  const HEAD = "Your terms, as this machine will state them (check them against what you agreed):";
+  const CHECK = "bundle check: 0123456789abcdef ok";
+
+  const erc20Lines = [
+    `  your Parano1d address:  ${BOB_NOID}`,
+    `  your Ethereum address:  ${BOB_ETH_KEY}`,
+    `  the contract:           ${SEP_ERC20_HTLC}`,
+    "  the NOID amount:        10000000 micro-NOID",
+    "  the ERC-20 asset:       USDT",
+    `  the ERC-20 token:       ${SEP_USDT}`,
+    "  the token amount:       25000000 base units",
+    "  the chain:              11155111",
+    "  the profile:            sepolia",
+    "  the contract version:   1",
+    "  the lock kind:          poseidon",
+    "  the variant:            raw",
+  ];
+  const rErc20 = J.joinResult([F.job("join", { stdout: [HEAD, ...erc20Lines, CHECK].join("\n") })]);
+  assert.equal(rErc20.line, CHECK);
+  assert.equal(rErc20.terms.length, 12);
+  assert.equal(rErc20.terms[4].label, "the ERC-20 asset");
+  assert.equal(rErc20.terms[4].value, "USDT");
+  assert.equal(rErc20.terms[5].label, "the ERC-20 token");
+  assert.equal(rErc20.terms[5].value, SEP_USDT);
+  assert.equal(rErc20.terms[6].label, "the token amount");
+  assert.equal(rErc20.terms[6].value, "25000000 base units");
+
+  // Native ETH 10-line block remains accepted
+  const ethLines = [
+    `  your Parano1d address:  ${BOB_NOID}`,
+    `  your Ethereum address:  ${BOB_ETH_KEY}`,
+    `  the contract:           ${SEP_ETH_HTLC}`,
+    "  the NOID amount:        10000000 micro-NOID",
+    "  the ETH amount:         1000000000000000 wei",
+    "  the chain:              11155111",
+    "  the profile:            sepolia",
+    "  the contract version:   1",
+    "  the lock kind:          poseidon",
+    "  the variant:            raw",
+  ];
+  const rEth = J.joinResult([F.job("join", { stdout: [HEAD, ...ethLines, CHECK].join("\n") })]);
+  assert.equal(rEth.line, CHECK);
+  assert.equal(rEth.terms.length, 10);
+
+  // Truncated / malformed ERC-20 block is rejected cleanly
+  const rBad = J.joinResult([F.job("join", { stdout: [HEAD, ...erc20Lines.slice(0, 11), CHECK].join("\n") })]);
+  assert.equal(rBad.terms, null);
+});
+
+// ====================================================================
 // 11. Static CSP & XSS security audit on all frontend files
 // ====================================================================
 test("static security audit: zero innerHTML/outerHTML/insertAdjacentHTML/eval/Function and zero inline style= across frontend files", () => {
