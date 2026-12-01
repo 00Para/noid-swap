@@ -17,6 +17,7 @@ pub mod http;
 pub mod parano1d;
 pub mod producers;
 pub mod record;
+pub mod sol;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

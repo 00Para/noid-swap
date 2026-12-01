@@ -88,6 +88,7 @@ const {
   generateKeypair,
   isOnEd25519Curve,
   isPublicTestVectorLockAddr,
+  keypairFromSeed,
   keypairFromSolanaJson,
   poseidon2bAddrRaw,
   redactEndpointUrl,
@@ -120,6 +121,70 @@ const DEFAULT_CONFIRM_POLL_MS = 1_000;
 const ATA_RENT_LAMPORTS = VAULT_RENT_LAMPORTS; // 2_039_280n (165-byte SPL Token v1 account)
 const BASE_TX_FEE_LAMPORTS = 5_000n;
 const MAX_STDIN_SECRET_BYTES = 4096;
+const MAX_STDIN_KEY_BYTES = 4096;
+
+const SOL_SWAP_FILE_VERSION = 1;
+const SOL_SWAP_FILE_CHAIN = "solana";
+const NO_SWAP_WARNING = "no --swap FILE given; terms are not bound to a swap-cli swap file";
+
+const SOL_PHASES = Object.freeze(
+  new Set([
+    "created",
+    "noid_funded",
+    "sol_locked",
+    "sol_claimed",
+    "settled",
+    "refunded",
+    "aborted",
+    "lost",
+  ])
+);
+
+const SOL_INTENT_KINDS = Object.freeze(
+  new Set(["lock_sol", "reveal_sol", "refund_sol", "close_sol"])
+);
+
+const SOL_PROFILE_CLUSTER = nullProtoMap({
+  "sol-mainnet": "mainnet-beta",
+  "sol-devnet": "devnet",
+  "sol-rehearsal": "devnet",
+});
+
+// Exact parity with `swap-cli/src/sol_params.rs` (`m_a_s` per SolProfileName).
+const SOL_PROFILE_CLAIM_CUTOFF_SECS = nullProtoMap({
+  "sol-mainnet": 300,
+  "sol-devnet": 300,
+  "sol-rehearsal": 180,
+});
+
+const SWAP_REQUIRED_ROLE = nullProtoMap({
+  lock: "bob",
+  claim: "alice",
+  refund: "bob",
+  close: "bob",
+  status: null,
+  watch: null,
+});
+
+const SWAP_REFUSED_PHASES = nullProtoMap({
+  lock: Object.freeze(
+    new Set(["created", "settled", "refunded", "aborted", "lost", "sol_locked", "sol_claimed"])
+  ),
+  claim: Object.freeze(new Set(["settled", "refunded", "aborted", "lost"])),
+  refund: Object.freeze(new Set(["settled", "refunded", "sol_claimed"])),
+  close: Object.freeze(new Set(["created", "noid_funded", "sol_locked"])),
+  status: Object.freeze(new Set()),
+  watch: Object.freeze(new Set()),
+});
+
+const SWAP_EXPECTED_INTENT = nullProtoMap({
+  lock: "lock_sol",
+  claim: "reveal_sol",
+  refund: "refund_sol",
+  close: "close_sol",
+  status: null,
+  watch: null,
+});
 
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_I64 = (1n << 63n) - 1n;
@@ -142,6 +207,13 @@ const RESERVED_PROGRAM_IDS = Object.freeze([
   ASSOCIATED_TOKEN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
   BPF_LOADER_UPGRADEABLE_ID,
+]);
+
+const RESERVED_PARTY_PUBKEYS = Object.freeze([
+  ...RESERVED_PROGRAM_IDS,
+  MAINNET_USDT_MINT,
+  MAINNET_USDC_MINT,
+  DEVNET_USDC_MINT,
 ]);
 
 const CLUSTER_ASSETS = nullProtoMap({
@@ -388,8 +460,14 @@ function resolveKeyPathArg(args) {
     }
   }
   const raw = args.key !== undefined ? args.key : args.keyFile;
-  if (!raw) throw new UserError("missing required --key FILE");
+  if (!raw) throw new UserError("missing required --key FILE (or pass --key-stdin)");
   return path.resolve(raw);
+}
+
+function zeroizeKeypair(kp) {
+  if (!kp || typeof kp !== "object") return;
+  if (kp.secretKey32 instanceof Uint8Array) kp.secretKey32.fill(0);
+  if (kp.keypair64 instanceof Uint8Array) kp.keypair64.fill(0);
 }
 
 /**
@@ -436,18 +514,100 @@ function loadKeypair(keyPath, fsMod = nodeFs) {
   } catch {
     throw new UserError(`invalid Solana JSON keypair file (${resolved}): malformed JSON`);
   }
+  let kp;
   try {
-    return keypairFromSolanaJson(parsed);
-  } catch {
+    kp = keypairFromSolanaJson(parsed);
+  } catch (e) {
+    if (e && /all-zero/i.test(String(e.message || ""))) {
+      throw new UserError(
+        `invalid Solana JSON keypair file (${resolved}): all-zero Ed25519 seed refused`
+      );
+    }
     throw new UserError(
       `invalid Solana JSON keypair file (${resolved}): must be a 64-byte [u8; 64] array whose pubkey bytes [32..64] match seed [0..32]`
     );
+  } finally {
+    if (Array.isArray(parsed)) parsed.fill(0);
+  }
+  if (kp.secretKey32.every((b) => b === 0)) {
+    zeroizeKeypair(kp);
+    throw new UserError(
+      `invalid Solana JSON keypair file (${resolved}): all-zero Ed25519 seed refused`
+    );
+  }
+  return kp;
+}
+
+/**
+ * Parse a Solana Ed25519 keypair from piped text (`--key-stdin`).
+ * Accepts EITHER:
+ *   - 64-hex Ed25519 seed (optional `0x` prefix — exact output of `swap-cli sol solkey emit`), OR
+ *   - standard 64-byte Solana CLI JSON array `[b0, ..., b63]`.
+ * Refuses all-zero seeds, zeroizes temporary buffers, and NEVER echoes key text on error.
+ */
+function parseKeypairText(rawText, label = "--key-stdin") {
+  const trimmed = String(rawText || "").trim();
+  if (trimmed.length === 0) {
+    throw new UserError(
+      `invalid Solana key from ${label}: empty input (expected 64-hex Ed25519 seed or 64-byte Solana JSON array; key text not shown)`
+    );
+  }
+
+  if (trimmed.startsWith("[")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new UserError(
+        `invalid Solana key from ${label}: malformed JSON keypair array (key text not shown)`
+      );
+    }
+    let kp;
+    try {
+      kp = keypairFromSolanaJson(parsed);
+    } catch (e) {
+      if (e && /all-zero/i.test(String(e.message || ""))) {
+        throw new UserError(
+          `invalid Solana key from ${label}: all-zero Ed25519 seed refused (key text not shown)`
+        );
+      }
+      throw new UserError(
+        `invalid Solana key from ${label}: must be a valid 64-byte [u8; 64] Solana CLI JSON keypair array (key text not shown)`
+      );
+    } finally {
+      if (Array.isArray(parsed)) parsed.fill(0);
+    }
+    if (kp.secretKey32.every((b) => b === 0)) {
+      zeroizeKeypair(kp);
+      throw new UserError(
+        `invalid Solana key from ${label}: all-zero Ed25519 seed refused (key text not shown)`
+      );
+    }
+    return kp;
+  }
+
+  const hex = trimmed.replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+    throw new UserError(
+      `invalid Solana key from ${label}: must be a 64-hex Ed25519 seed (optional 0x) or 64-byte Solana CLI JSON array (key text not shown)`
+    );
+  }
+  const seed32 = Buffer.from(hex, "hex");
+  try {
+    if (seed32.every((b) => b === 0)) {
+      throw new UserError(
+        `invalid Solana key from ${label}: all-zero Ed25519 seed refused (key text not shown)`
+      );
+    }
+    return keypairFromSeed(seed32);
+  } finally {
+    seed32.fill(0);
   }
 }
 
 /**
  * Fail-closed check asserting stdout is verified NOT to be a regular file (shell redirection).
- * Used for `--print-secret` and `--emit-signed-tx` on `claim`.
+ * Used for `--print-secret`, `--emit-signed-tx` on `claim`, and `keygen --stdout`.
  */
 function assertStdoutNotFile(stat, what) {
   if (!stat || typeof stat.isFile !== "function") {
@@ -477,63 +637,113 @@ function resolveStdoutStat(ctx) {
   }
 }
 
-async function readStdinSecret(ctx) {
+async function readStdinLimited(ctx, { maxBytes, label, ttyMessage }) {
   if (ctx && ctx.stdinIsTTY === true) {
-    throw new UserError(
-      "refusing interactive TTY stdin for secret: pass --secret-file FILE or pipe secret on non-TTY stdin (never on argv)"
-    );
+    throw new UserError(ttyMessage);
   }
   if (ctx && ctx.stdin !== undefined) {
     const raw = typeof ctx.stdin === "function" ? await ctx.stdin() : String(ctx.stdin);
-    if (Buffer.byteLength(raw, "utf8") > MAX_STDIN_SECRET_BYTES) {
-      throw new UserError(
-        `stdin secret input exceeds maximum allowed ${MAX_STDIN_SECRET_BYTES} bytes`
-      );
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+      throw new UserError(`stdin ${label} input exceeds maximum allowed ${maxBytes} bytes`);
     }
     return raw;
   }
+  const stream = (ctx && ctx.stdinStream) || process.stdin;
   const isTTY =
-    ctx && ctx.stdinIsTTY !== undefined ? Boolean(ctx.stdinIsTTY) : Boolean(process.stdin.isTTY);
+    ctx && ctx.stdinIsTTY !== undefined ? Boolean(ctx.stdinIsTTY) : Boolean(stream.isTTY);
   if (isTTY) {
-    throw new UserError(
-      "refusing interactive TTY stdin for secret: pass --secret-file FILE or pipe secret on non-TTY stdin (never on argv)"
-    );
+    throw new UserError(ttyMessage);
   }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
+    const zeroChunks = () => {
+      for (const c of chunks) {
+        if (c instanceof Uint8Array) c.fill(0);
+      }
+      chunks.length = 0;
+    };
+    const cleanup = () => {
+      stream.removeListener("data", onData);
+      stream.removeListener("end", onEnd);
+      stream.removeListener("error", onError);
+    };
     const onData = (chunk) => {
       if (settled) return;
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
       totalBytes += b.length;
-      if (totalBytes > MAX_STDIN_SECRET_BYTES) {
+      if (totalBytes > maxBytes) {
         settled = true;
-        if (typeof process.stdin.pause === "function") process.stdin.pause();
-        process.stdin.removeListener("data", onData);
-        reject(
-          new UserError(
-            `stdin secret input exceeds maximum allowed ${MAX_STDIN_SECRET_BYTES} bytes`
-          )
-        );
+        cleanup();
+        if (typeof stream.pause === "function") stream.pause();
+        b.fill(0);
+        zeroChunks();
+        reject(new UserError(`stdin ${label} input exceeds maximum allowed ${maxBytes} bytes`));
         return;
       }
       chunks.push(b);
     };
-    process.stdin.on("data", onData);
-    process.stdin.once("end", () => {
-      if (!settled) {
-        settled = true;
-        resolve(Buffer.concat(chunks).toString("utf8"));
-      }
-    });
-    process.stdin.once("error", () => {
-      if (!settled) {
-        settled = true;
-        reject(new UserError("failed to read secret from stdin"));
-      }
-    });
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const combined = Buffer.concat(chunks);
+      zeroChunks();
+      const text = combined.toString("utf8");
+      combined.fill(0);
+      resolve(text);
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      zeroChunks();
+      reject(new UserError(`failed to read ${label} from stdin`));
+    };
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
   });
+}
+
+async function readStdinSecret(ctx) {
+  return readStdinLimited(ctx, {
+    maxBytes: MAX_STDIN_SECRET_BYTES,
+    label: "secret",
+    ttyMessage:
+      "refusing interactive TTY stdin for secret: pass --secret-file FILE or pipe secret on non-TTY stdin (never on argv)",
+  });
+}
+
+async function readStdinKey(ctx) {
+  return readStdinLimited(ctx, {
+    maxBytes: MAX_STDIN_KEY_BYTES,
+    label: "key",
+    ttyMessage:
+      "refusing interactive TTY stdin for --key-stdin: pipe key from `swap-cli sol solkey emit` on non-TTY stdin or pass --key FILE",
+  });
+}
+
+/**
+ * Resolve signing keypair from either `--key`/`--key-file` OR `--key-stdin` (mutually exclusive).
+ */
+async function resolveKeypair(ctx, args, fsMod = nodeFs) {
+  const hasKeyFile = args.key !== undefined || args.keyFile !== undefined;
+  const hasKeyStdin = Boolean(args.keyStdin);
+  if (hasKeyStdin && hasKeyFile) {
+    throw new UserError(
+      "refusing both --key/--key-file and --key-stdin: provide exactly one key source"
+    );
+  }
+  if (hasKeyStdin) {
+    const raw = await readStdinKey(ctx);
+    const kp = parseKeypairText(raw, "--key-stdin");
+    return { kp, source: "stdin", keyPath: null, keyLabel: "--key-stdin" };
+  }
+  const keyPath = resolveKeyPathArg(args);
+  const kp = loadKeypair(keyPath, fsMod);
+  return { kp, source: "file", keyPath, keyLabel: "--key" };
 }
 
 /**
@@ -564,6 +774,601 @@ async function readSecret(ctx, args) {
     throw new UserError("invalid secret: must be exactly 64 hex characters (32 bytes)");
   }
   return Buffer.from(hex, "hex");
+}
+
+// ------------------------------------------------------------------ Read-Only --swap FILE Binding
+
+function parseSwapU64(name, raw) {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 1) {
+      throw new UserError(`${name} must be a positive safe integer (got ${String(raw)})`);
+    }
+    return BigInt(raw);
+  }
+  if (typeof raw === "string") {
+    return parseU64Arg(name, raw, { min: 1n });
+  }
+  throw new UserError(`${name} must be a positive integer`);
+}
+
+function parseSwapPositiveI64(name, raw) {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw <= 0) {
+      throw new UserError(`${name} must be a positive Unix timestamp integer (got ${String(raw)})`);
+    }
+    const v = BigInt(raw);
+    if (v > MAX_I64) {
+      throw new UserError(`${name} out of positive i64 range`);
+    }
+    return v;
+  }
+  if (typeof raw === "string") {
+    return parsePositiveI64Arg(name, raw);
+  }
+  throw new UserError(`${name} must be a positive Unix timestamp integer`);
+}
+
+function isReservedPartyPubkey(buf) {
+  return RESERVED_PARTY_PUBKEYS.some((r) => buf.equals(r));
+}
+
+/**
+ * Read and strictly validate a `swap-cli sol` persisted swap file (`version = 1`, `chain = "solana"`).
+ * Strictly read-only: NEVER writes to `filePath`, NEVER reads `sealed_secret`, `revealed_secret_hex`,
+ * or `sol_key.sealed`.
+ */
+function readSolSwapFile(filePath, fsMod = nodeFs) {
+  const abs = path.resolve(String(filePath));
+  if (!fsMod.existsSync(abs)) {
+    throw new UserError(`--swap: swap file not found: ${abs}`);
+  }
+  let raw;
+  try {
+    raw = fsMod.readFileSync(abs, "utf8");
+  } catch {
+    throw new UserError(`--swap: unable to read swap file: ${abs}`);
+  }
+  let j;
+  try {
+    j = JSON.parse(raw);
+  } catch (e) {
+    throw new UserError(`--swap: ${abs} is not valid JSON (${e.message})`);
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j)) {
+    throw new UserError(`--swap: ${abs} must be a JSON object`);
+  }
+
+  if (j.version !== SOL_SWAP_FILE_VERSION) {
+    throw new UserError(
+      `--swap: ${abs} has unsupported version ${JSON.stringify(j.version)}, expected ${SOL_SWAP_FILE_VERSION}`
+    );
+  }
+  if (j.chain !== SOL_SWAP_FILE_CHAIN) {
+    throw new UserError(
+      `--swap: ${abs} has chain ${JSON.stringify(j.chain)}, expected "${SOL_SWAP_FILE_CHAIN}" (refusing non-Solana / Ethereum swap file)`
+    );
+  }
+  if (j.role !== "alice" && j.role !== "bob") {
+    throw new UserError(
+      `--swap: ${abs} has invalid role ${JSON.stringify(j.role)}, expected "alice" or "bob"`
+    );
+  }
+  if (typeof j.phase !== "string" || !SOL_PHASES.has(j.phase)) {
+    throw new UserError(
+      `--swap: ${abs} has unknown Solana phase ${JSON.stringify(j.phase)}`
+    );
+  }
+
+  if (!j.public || typeof j.public !== "object" || Array.isArray(j.public)) {
+    throw new UserError(`--swap: ${abs} is missing "public" object`);
+  }
+  if (!j.public.sol || typeof j.public.sol !== "object" || Array.isArray(j.public.sol)) {
+    throw new UserError(`--swap: ${abs} is missing "public.sol" object`);
+  }
+
+  const pub = j.public;
+  const solParams = pub.sol;
+
+  const hashlockBuf = parseHex32(`--swap ${abs} public.hashlock`, pub.hashlock);
+  if (isPublicTestVectorLockAddr(hashlockBuf)) {
+    throw new UserError(
+      `--swap ${abs}: refusing PUBLIC TEST-VECTOR public.hashlock`
+    );
+  }
+  const hashlockHex = hashlockBuf.toString("hex");
+
+  if (
+    typeof solParams.profile !== "string" ||
+    !Object.prototype.hasOwnProperty.call(SOL_PROFILE_CLUSTER, solParams.profile)
+  ) {
+    throw new UserError(
+      `--swap ${abs}: unknown public.sol.profile ${JSON.stringify(solParams.profile)} (expected sol-mainnet, sol-devnet, or sol-rehearsal)`
+    );
+  }
+  const profile = solParams.profile;
+  const cluster = SOL_PROFILE_CLUSTER[profile];
+
+  if (typeof solParams.asset !== "string") {
+    throw new UserError(`--swap ${abs}: missing public.sol.asset`);
+  }
+  const assetInfo = resolveAsset(cluster, solParams.asset);
+
+  const mintBuf = parsePubkeyArg(`--swap ${abs} public.sol.mint`, solParams.mint);
+  if (!mintBuf.equals(assetInfo.mint)) {
+    throw new UserError(
+      `--swap ${abs}: public.sol.mint ${encodePubkey(mintBuf)} does not match allowlisted mint ${assetInfo.mintB58} for ${assetInfo.asset} on ${cluster}`
+    );
+  }
+
+  const amountUnits = parseSwapU64(`--swap ${abs} public.sol.amount_units`, solParams.amount_units);
+
+  const programIdBuf = parsePubkeyArg(`--swap ${abs} public.sol.program_id`, solParams.program_id);
+  if (isReservedPartyPubkey(programIdBuf)) {
+    throw new UserError(
+      `--swap ${abs}: refusing reserved Solana system/token/mint ID as public.sol.program_id (${encodePubkey(programIdBuf)})`
+    );
+  }
+  const programIdB58 = encodePubkey(programIdBuf);
+
+  const aliceReceiverBuf = parsePubkeyArg(
+    `--swap ${abs} public.sol.alice_receiver`,
+    solParams.alice_receiver
+  );
+  const bobSenderBuf = parsePubkeyArg(
+    `--swap ${abs} public.sol.bob_sender`,
+    solParams.bob_sender
+  );
+  if (isReservedPartyPubkey(aliceReceiverBuf) || isReservedPartyPubkey(bobSenderBuf)) {
+    throw new UserError(
+      `--swap ${abs}: refusing reserved Solana pubkey as alice_receiver or bob_sender`
+    );
+  }
+  if (aliceReceiverBuf.equals(bobSenderBuf)) {
+    throw new UserError(
+      `--swap ${abs}: public.sol.alice_receiver and public.sol.bob_sender must be distinct`
+    );
+  }
+  if (aliceReceiverBuf.equals(programIdBuf) || bobSenderBuf.equals(programIdBuf)) {
+    throw new UserError(
+      `--swap ${abs}: party pubkey must not equal public.sol.program_id`
+    );
+  }
+  const aliceReceiverB58 = encodePubkey(aliceReceiverBuf);
+  const bobSenderB58 = encodePubkey(bobSenderBuf);
+
+  let agreedTimelock = null;
+  if (solParams.timelock !== undefined && solParams.timelock !== null) {
+    agreedTimelock = parseSwapPositiveI64(`--swap ${abs} public.sol.timelock`, solParams.timelock);
+  }
+
+  // Optional sol_key record: read ONLY `sol_key.pubkey` (NEVER touch `sol_key.sealed`!).
+  let solKeyPubkeyBuf = null;
+  let solKeyPubkeyB58 = null;
+  if (j.sol_key !== undefined && j.sol_key !== null) {
+    if (typeof j.sol_key !== "object" || Array.isArray(j.sol_key)) {
+      throw new UserError(`--swap ${abs}: invalid sol_key record`);
+    }
+    solKeyPubkeyBuf = parsePubkeyArg(`--swap ${abs} sol_key.pubkey`, j.sol_key.pubkey);
+    solKeyPubkeyB58 = encodePubkey(solKeyPubkeyBuf);
+    const expectedRolePk = j.role === "alice" ? aliceReceiverBuf : bobSenderBuf;
+    if (!solKeyPubkeyBuf.equals(expectedRolePk)) {
+      throw new UserError(
+        `--swap ${abs}: sol_key.pubkey ${solKeyPubkeyB58} does not match ${j.role} party pubkey ${encodePubkey(expectedRolePk)}`
+      );
+    }
+  }
+
+  let observedLockIdBuf = null;
+  let observedLockIdHex = null;
+  if (j.observed_lock_id !== undefined && j.observed_lock_id !== null) {
+    observedLockIdBuf = parseHex32(`--swap ${abs} observed_lock_id`, j.observed_lock_id);
+    observedLockIdHex = observedLockIdBuf.toString("hex");
+  }
+
+  let observedTimelock = null;
+  if (j.observed_timelock !== undefined && j.observed_timelock !== null) {
+    observedTimelock = parseSwapPositiveI64(
+      `--swap ${abs} observed_timelock`,
+      j.observed_timelock
+    );
+    if (agreedTimelock !== null && observedTimelock !== agreedTimelock) {
+      throw new UserError(
+        `--swap ${abs}: observed_timelock (${observedTimelock}) disagrees with public.sol.timelock (${agreedTimelock})`
+      );
+    }
+  }
+
+  let pendingIntent = null;
+  if (j.pending_intent !== undefined && j.pending_intent !== null) {
+    const pi = j.pending_intent;
+    if (typeof pi !== "object" || Array.isArray(pi)) {
+      throw new UserError(`--swap ${abs}: invalid pending_intent object`);
+    }
+    if (typeof pi.kind !== "string" || !SOL_INTENT_KINDS.has(pi.kind)) {
+      throw new UserError(
+        `--swap ${abs}: unknown pending_intent.kind ${JSON.stringify(pi.kind)}`
+      );
+    }
+    const intentLockIdBuf = parseHex32(
+      `--swap ${abs} pending_intent.lock_id_hex`,
+      pi.lock_id_hex
+    );
+    const intentEscrowPdaBuf = parsePubkeyArg(
+      `--swap ${abs} pending_intent.escrow_pda`,
+      pi.escrow_pda
+    );
+    const intentTimelock = parseSwapPositiveI64(
+      `--swap ${abs} pending_intent.timelock`,
+      pi.timelock
+    );
+    pendingIntent = {
+      kind: pi.kind,
+      lockIdBuf: intentLockIdBuf,
+      lockIdHex: intentLockIdBuf.toString("hex"),
+      escrowPdaBuf: intentEscrowPdaBuf,
+      escrowPdaB58: encodePubkey(intentEscrowPdaBuf),
+      timelock: intentTimelock,
+    };
+  }
+
+  return {
+    file: abs,
+    version: j.version,
+    chain: j.chain,
+    role: j.role,
+    phase: j.phase,
+    profile,
+    cluster,
+    asset: assetInfo.asset,
+    assetInfo,
+    mintBuf,
+    mintB58: assetInfo.mintB58,
+    amountUnits,
+    programIdBuf,
+    programIdB58,
+    aliceReceiverBuf,
+    aliceReceiverB58,
+    bobSenderBuf,
+    bobSenderB58,
+    hashlockBuf,
+    hashlockHex,
+    agreedTimelock,
+    solKeyPubkeyBuf,
+    solKeyPubkeyB58,
+    observedLockIdBuf,
+    observedLockIdHex,
+    observedTimelock,
+    pendingIntent,
+  };
+}
+
+/**
+ * Bind a command (`status`, `watch`, `lock`, `claim`, `refund`, `close`) to `--swap FILE`.
+ * Enforces cluster, role, phase, pending_intent kind (on spend commands), fills omitted terms,
+ * and strictly refuses ANY explicit CLI flag that disagrees with `FILE`.
+ */
+function bindSwap(args, command, { env = {}, fsMod = nodeFs } = {}) {
+  if (args.swap === undefined) {
+    const cluster = normalizeCluster(args.cluster, env);
+    return { args, sw: null, cluster };
+  }
+
+  const sw = readSolSwapFile(args.swap, fsMod);
+
+  // 1. Cluster consistency against swap file profile.
+  if (args.cluster !== undefined) {
+    const givenCluster = normalizeCluster(args.cluster, {});
+    if (givenCluster !== sw.cluster) {
+      throw new UserError(
+        `--cluster ${givenCluster} disagrees with --swap profile "${sw.profile}" (expected cluster "${sw.cluster}"); refusing`
+      );
+    }
+  } else if (env.SOL_CLUSTER !== undefined && String(env.SOL_CLUSTER).trim().length > 0) {
+    const envCluster = normalizeCluster(env.SOL_CLUSTER, {});
+    if (envCluster !== sw.cluster) {
+      throw new UserError(
+        `SOL_CLUSTER=${envCluster} disagrees with --swap profile "${sw.profile}" (expected cluster "${sw.cluster}"); refusing`
+      );
+    }
+  }
+  const cluster = sw.cluster;
+
+  // 2. Role consistency.
+  const requiredRole = SWAP_REQUIRED_ROLE[command];
+  if (requiredRole !== null && sw.role !== requiredRole) {
+    throw new UserError(
+      `--swap ${sw.file}: "${command}" requires a "${requiredRole}" swap file, but file role is "${sw.role}"; refusing`
+    );
+  }
+
+  // 3. Phase consistency.
+  const refusedPhases = SWAP_REFUSED_PHASES[command];
+  if (refusedPhases && refusedPhases.has(sw.phase)) {
+    throw new UserError(
+      `--swap ${sw.file}: refusing "${command}" in swap phase "${sw.phase}"`
+    );
+  }
+
+  // 4. Fail-fast pending_intent.kind check on spending commands before merging intent-derived fields.
+  const expectedIntentKind = SWAP_EXPECTED_INTENT[command];
+  if (expectedIntentKind !== null && sw.pendingIntent !== null) {
+    if (sw.pendingIntent.kind !== expectedIntentKind) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.kind is "${sw.pendingIntent.kind}", expected "${expectedIntentKind}" for ${command}; refusing`
+      );
+    }
+  }
+
+  const merged = { ...args, cluster };
+
+  // --program-id
+  if (args.programId !== undefined) {
+    const givenProg = parsePubkeyArg("--program-id", String(args.programId));
+    if (!givenProg.equals(sw.programIdBuf)) {
+      throw new UserError(
+        `--program-id ${encodePubkey(givenProg)} disagrees with --swap public.sol.program_id ${sw.programIdB58}; refusing`
+      );
+    }
+  } else if (
+    env.SOL_HTLC_PROGRAM_ID !== undefined &&
+    String(env.SOL_HTLC_PROGRAM_ID).trim().length > 0
+  ) {
+    const envProg = parsePubkeyArg("SOL_HTLC_PROGRAM_ID", String(env.SOL_HTLC_PROGRAM_ID));
+    if (!envProg.equals(sw.programIdBuf)) {
+      throw new UserError(
+        `SOL_HTLC_PROGRAM_ID ${encodePubkey(envProg)} disagrees with --swap public.sol.program_id ${sw.programIdB58}; refusing`
+      );
+    }
+  }
+  merged.programId = sw.programIdB58;
+
+  // --asset
+  if (args.asset !== undefined) {
+    const givenAsset = resolveAsset(cluster, args.asset);
+    if (givenAsset.asset !== sw.asset) {
+      throw new UserError(
+        `--asset ${givenAsset.asset} disagrees with --swap public.sol.asset ${sw.asset}; refusing`
+      );
+    }
+  }
+  merged.asset = sw.asset;
+
+  // --amount-units
+  if (args.amountUnits !== undefined) {
+    const givenAmt = parseU64Arg("--amount-units", args.amountUnits, { min: 1n });
+    if (givenAmt !== sw.amountUnits) {
+      throw new UserError(
+        `--amount-units ${givenAmt} disagrees with --swap public.sol.amount_units ${sw.amountUnits}; refusing`
+      );
+    }
+  }
+  merged.amountUnits = sw.amountUnits.toString();
+
+  // --lock-addr (from public.hashlock)
+  if (args.lockAddr !== undefined) {
+    const givenLockAddr = parseHex32("--lock-addr", args.lockAddr);
+    if (!crypto.timingSafeEqual(givenLockAddr, sw.hashlockBuf)) {
+      throw new UserError(
+        `--lock-addr ${givenLockAddr.toString("hex")} disagrees with --swap public.hashlock ${sw.hashlockHex}; refusing`
+      );
+    }
+  }
+  merged.lockAddr = sw.hashlockHex;
+
+  // --receiver (public.sol.alice_receiver)
+  if (args.receiver !== undefined) {
+    const givenReceiver = parsePubkeyArg("--receiver", args.receiver);
+    if (!givenReceiver.equals(sw.aliceReceiverBuf)) {
+      throw new UserError(
+        `--receiver ${encodePubkey(givenReceiver)} disagrees with --swap public.sol.alice_receiver ${sw.aliceReceiverB58}; refusing`
+      );
+    }
+  }
+  merged.receiver = sw.aliceReceiverB58;
+
+  // --sender (public.sol.bob_sender; applicable to status/watch/claim/refund/close)
+  if (command !== "lock") {
+    if (args.sender !== undefined) {
+      const givenSender = parsePubkeyArg("--sender", args.sender);
+      if (!givenSender.equals(sw.bobSenderBuf)) {
+        throw new UserError(
+          `--sender ${encodePubkey(givenSender)} disagrees with --swap public.sol.bob_sender ${sw.bobSenderB58}; refusing`
+        );
+      }
+    }
+    merged.sender = sw.bobSenderB58;
+  }
+
+  // Internal consistency check between pending_intent and agreed/observed fields on spend commands
+  if (expectedIntentKind !== null && sw.pendingIntent !== null) {
+    if (sw.agreedTimelock !== null && sw.pendingIntent.timelock !== sw.agreedTimelock) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.timelock (${sw.pendingIntent.timelock}) disagrees with public.sol.timelock (${sw.agreedTimelock}); refusing`
+      );
+    }
+    if (sw.observedTimelock !== null && sw.pendingIntent.timelock !== sw.observedTimelock) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.timelock (${sw.pendingIntent.timelock}) disagrees with observed_timelock (${sw.observedTimelock}); refusing`
+      );
+    }
+    if (
+      sw.observedLockIdBuf !== null &&
+      !sw.pendingIntent.lockIdBuf.equals(sw.observedLockIdBuf)
+    ) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.lock_id_hex (${sw.pendingIntent.lockIdHex}) disagrees with observed_lock_id (${sw.observedLockIdHex}); refusing`
+      );
+    }
+  }
+
+  // --timelock
+  if (args.timelock !== undefined) {
+    const givenTl = parsePositiveI64Arg("--timelock", args.timelock);
+    if (sw.agreedTimelock !== null && givenTl !== sw.agreedTimelock) {
+      throw new UserError(
+        `--timelock ${givenTl} disagrees with --swap public.sol.timelock ${sw.agreedTimelock}; refusing`
+      );
+    }
+    if (sw.observedTimelock !== null && givenTl !== sw.observedTimelock) {
+      throw new UserError(
+        `--timelock ${givenTl} disagrees with --swap observed_timelock ${sw.observedTimelock}; refusing`
+      );
+    }
+    if (sw.pendingIntent !== null && givenTl !== sw.pendingIntent.timelock) {
+      throw new UserError(
+        `--timelock ${givenTl} disagrees with --swap pending_intent.timelock ${sw.pendingIntent.timelock}; refusing`
+      );
+    }
+    merged.timelock = givenTl.toString();
+  } else {
+    const swapTl =
+      sw.agreedTimelock !== null
+        ? sw.agreedTimelock
+        : sw.observedTimelock !== null
+          ? sw.observedTimelock
+          : sw.pendingIntent !== null
+            ? sw.pendingIntent.timelock
+            : null;
+    if (swapTl !== null) {
+      merged.timelock = swapTl.toString();
+    }
+  }
+
+  // --lock-id (applicable to status/watch/claim/refund/close)
+  if (command !== "lock") {
+    if (args.lockId !== undefined) {
+      const givenLockId = parseHex32("--lock-id", args.lockId);
+      if (sw.observedLockIdBuf !== null && !givenLockId.equals(sw.observedLockIdBuf)) {
+        throw new UserError(
+          `--lock-id ${givenLockId.toString("hex")} disagrees with --swap observed_lock_id ${sw.observedLockIdHex}; refusing`
+        );
+      }
+      if (sw.pendingIntent !== null && !givenLockId.equals(sw.pendingIntent.lockIdBuf)) {
+        throw new UserError(
+          `--lock-id ${givenLockId.toString("hex")} disagrees with --swap pending_intent.lock_id_hex ${sw.pendingIntent.lockIdHex}; refusing`
+        );
+      }
+      merged.lockId = givenLockId.toString("hex");
+    } else {
+      const swapLockIdHex =
+        sw.observedLockIdHex !== null
+          ? sw.observedLockIdHex
+          : sw.pendingIntent !== null
+            ? sw.pendingIntent.lockIdHex
+            : null;
+      if (swapLockIdHex !== null) {
+        merged.lockId = swapLockIdHex;
+      }
+    }
+  }
+
+  return { args: merged, sw, cluster };
+}
+
+/**
+ * Verify signing keypair pubkey equals the swap file's role pubkey (`bob_sender` for lock/refund/close,
+ * `alice_receiver` for claim) AND `sol_key.pubkey` when present.
+ */
+function assertSignerMatchesSwap(sw, command, signerBuf, keyLabel = "--key") {
+  if (!sw) return;
+  const signerB58 = encodePubkey(signerBuf);
+  if (command === "claim") {
+    if (!signerBuf.equals(sw.aliceReceiverBuf)) {
+      throw new UserError(
+        `--swap ${sw.file}: ${keyLabel} pubkey ${signerB58} does not match public.sol.alice_receiver ${sw.aliceReceiverB58}; refusing`
+      );
+    }
+  } else if (command === "lock" || command === "refund" || command === "close") {
+    if (!signerBuf.equals(sw.bobSenderBuf)) {
+      throw new UserError(
+        `--swap ${sw.file}: ${keyLabel} pubkey ${signerB58} does not match public.sol.bob_sender ${sw.bobSenderB58}; refusing`
+      );
+    }
+  }
+  if (sw.solKeyPubkeyBuf !== null && !signerBuf.equals(sw.solKeyPubkeyBuf)) {
+    throw new UserError(
+      `--swap ${sw.file}: ${keyLabel} pubkey ${signerB58} does not match sol_key.pubkey ${sw.solKeyPubkeyB58}; refusing`
+    );
+  }
+}
+
+/**
+ * Enforce `pending_intent` binding when `--swap FILE` is used on `lock`/`claim`/`refund`/`close`:
+ * - If `pending_intent` exists in `FILE`: ALWAYS enforce exact `kind`, `lock_id_hex`, `escrow_pda`,
+ *   and (when known) `timelock` match (both dry-run and `--send`).
+ * - If `pending_intent` is absent AND `--send` is set: REFUSE unless `--allow-no-intent` is passed.
+ */
+function assertSwapPendingIntent(
+  sw,
+  command,
+  { lockId, escrowPdaBuf, timelock = null, send = false, allowNoIntent = false, warnings = null }
+) {
+  if (!sw) return;
+  const expectedKind = SWAP_EXPECTED_INTENT[command];
+  if (!expectedKind) return;
+
+  if (sw.pendingIntent !== null) {
+    const pi = sw.pendingIntent;
+    if (pi.kind !== expectedKind) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.kind is "${pi.kind}", expected "${expectedKind}" for ${command}; refusing`
+      );
+    }
+    if (!pi.lockIdBuf.equals(lockId)) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.lock_id_hex (${pi.lockIdHex}) disagrees with computed lock_id (${lockId.toString("hex")}); refusing`
+      );
+    }
+    if (!pi.escrowPdaBuf.equals(escrowPdaBuf)) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.escrow_pda (${pi.escrowPdaB58}) disagrees with derived escrow_pda (${encodePubkey(escrowPdaBuf)}); refusing`
+      );
+    }
+    if (timelock !== null && timelock !== undefined && pi.timelock !== timelock) {
+      throw new UserError(
+        `--swap ${sw.file}: pending_intent.timelock (${pi.timelock}) disagrees with timelock (${timelock}); refusing`
+      );
+    }
+    return;
+  }
+
+  if (send) {
+    if (!allowNoIntent) {
+      throw new UserError(
+        `--swap ${sw.file}: refusing ${command} --send without a matching pending_intent (kind "${expectedKind}") in swap file; run \`swap-cli sol intent set\` first or pass --allow-no-intent`
+      );
+    }
+    if (Array.isArray(warnings)) {
+      warnings.push(
+        `WARNING [--allow-no-intent]: proceeding with ${command} --send without pending_intent recorded in ${sw.file}`
+      );
+    }
+  }
+}
+
+function resolveClaimCutoffSecs(args, sw) {
+  const defaultSecs =
+    sw && Object.prototype.hasOwnProperty.call(SOL_PROFILE_CLAIM_CUTOFF_SECS, sw.profile)
+      ? SOL_PROFILE_CLAIM_CUTOFF_SECS[sw.profile]
+      : DEFAULT_CLAIM_CUTOFF_SECS;
+  return parseSafeUint(
+    "--claim-cutoff-secs",
+    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : defaultSecs,
+    { min: 0, max: 86_400 * 30 }
+  );
+}
+
+function formatSwapSummary(sw) {
+  if (!sw) return null;
+  return {
+    file: sw.file,
+    role: sw.role,
+    phase: sw.phase,
+    profile: sw.profile,
+    cluster: sw.cluster,
+    asset: sw.asset,
+    pendingIntentKind: sw.pendingIntent ? sw.pendingIntent.kind : null,
+  };
 }
 
 function estimateTxFeeLamports(computeUnits, priorityFeeMicroLamports, numSigners = 1) {
@@ -1417,13 +2222,51 @@ function buildStatusSnapshot({
 // ------------------------------------------------------------------ Commands
 
 /**
- * 1. `keygen`: generate a fresh Ed25519 Solana CLI 64-byte JSON keypair with mode 0600.
+ * 1. `keygen`: generate a fresh Ed25519 Solana CLI 64-byte JSON keypair with mode 0600 (`--out FILE`),
+ * or emit `{ address, seedHex }` over a non-TTY non-file pipe (`--stdout`) for `swap-cli sol solkey new`.
  * Refuses to overwrite existing file unless `--force`; with `--force`, writes to a `0600` temp
  * file in the same directory and `renameSync`s atomically (zero POSIX `0644` TOCTOU window).
- * NEVER prints private key bytes.
+ * NEVER prints private key bytes when using `--out`.
  */
 async function keygen(ctx, args) {
   const fsMod = (ctx && ctx.fs) || nodeFs;
+  const stderr = (ctx && ctx.stderr) || process.stderr;
+
+  if (args.stdout) {
+    if (args.out !== undefined) {
+      throw new UserError("refusing both --out and --stdout on keygen: choose one");
+    }
+    if (args.force) {
+      throw new UserError("--force is only valid with --out FILE, not --stdout");
+    }
+    const stdoutObj = (ctx && ctx.stdout) || process.stdout;
+    const stdoutIsTTY =
+      ctx && ctx.stdoutIsTTY !== undefined ? Boolean(ctx.stdoutIsTTY) : Boolean(stdoutObj.isTTY);
+    if (stdoutIsTTY) {
+      throw new UserError(
+        "keygen --stdout contains sensitive Ed25519 private seed and stdout is a terminal; pipe it (refusing to print raw key to a terminal)"
+      );
+    }
+    assertStdoutNotFile(
+      resolveStdoutStat(ctx),
+      "keygen --stdout output (contains Ed25519 private seed)"
+    );
+    const kp = generateKeypair();
+    try {
+      const addressB58 = encodePubkey(kp.publicKey32);
+      const seedHex = kp.secretKey32.toString("hex");
+      stderr.write(
+        "warning: keygen --stdout writes a raw Ed25519 seed to stdout; pipe it into swap-cli sol solkey new and never log or redirect it\n"
+      );
+      return {
+        address: addressB58,
+        seedHex,
+      };
+    } finally {
+      zeroizeKeypair(kp);
+    }
+  }
+
   const outPath = path.resolve(need(args, "out"));
   const force = Boolean(args.force);
 
@@ -1434,63 +2277,93 @@ async function keygen(ctx, args) {
   }
 
   const kp = generateKeypair();
-  const payload = JSON.stringify(Array.from(kp.keypair64)) + "\n";
+  let addressB58;
+  try {
+    addressB58 = encodePubkey(kp.publicKey32);
+    const payload = JSON.stringify(Array.from(kp.keypair64)) + "\n";
 
-  const dir = path.dirname(outPath);
-  fsMod.mkdirSync(dir, { recursive: true });
+    const dir = path.dirname(outPath);
+    fsMod.mkdirSync(dir, { recursive: true });
 
-  if (force) {
-    const tmpName = `.${path.basename(outPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
-    const tmpPath = path.join(dir, tmpName);
-    try {
-      fsMod.writeFileSync(tmpPath, payload, { flag: "wx", mode: 0o600 });
-      if (typeof fsMod.chmodSync === "function") {
-        fsMod.chmodSync(tmpPath, 0o600);
-      }
-      fsMod.renameSync(tmpPath, outPath);
-    } catch (e) {
+    if (force) {
+      const tmpName = `.${path.basename(outPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+      const tmpPath = path.join(dir, tmpName);
       try {
-        if (typeof fsMod.unlinkSync === "function" && fsMod.existsSync(tmpPath)) {
-          fsMod.unlinkSync(tmpPath);
+        fsMod.writeFileSync(tmpPath, payload, { flag: "wx", mode: 0o600 });
+        if (typeof fsMod.chmodSync === "function") {
+          fsMod.chmodSync(tmpPath, 0o600);
         }
-      } catch {
-        // best-effort temp cleanup
+        fsMod.renameSync(tmpPath, outPath);
+      } catch (e) {
+        try {
+          if (typeof fsMod.unlinkSync === "function" && fsMod.existsSync(tmpPath)) {
+            fsMod.unlinkSync(tmpPath);
+          }
+        } catch {
+          // best-effort temp cleanup
+        }
+        throw e;
       }
-      throw e;
-    }
-  } else {
-    try {
-      fsMod.writeFileSync(outPath, payload, { flag: "wx", mode: 0o600 });
-    } catch (e) {
-      if (e && e.code === "EEXIST") {
-        throw new UserError(
-          `refusing to overwrite existing key file ${outPath} (pass --force to overwrite)`
-        );
+    } else {
+      try {
+        fsMod.writeFileSync(outPath, payload, { flag: "wx", mode: 0o600 });
+      } catch (e) {
+        if (e && e.code === "EEXIST") {
+          throw new UserError(
+            `refusing to overwrite existing key file ${outPath} (pass --force to overwrite)`
+          );
+        }
+        throw e;
       }
-      throw e;
+      if (typeof fsMod.chmodSync === "function") {
+        fsMod.chmodSync(outPath, 0o600);
+      }
     }
-    if (typeof fsMod.chmodSync === "function") {
-      fsMod.chmodSync(outPath, 0o600);
-    }
+  } finally {
+    zeroizeKeypair(kp);
   }
 
   return {
-    address: encodePubkey(kp.publicKey32),
+    address: addressB58,
     outPath,
   };
 }
 
 /**
- * 2. `address`: validate 64-byte Solana JSON keypair and return Base58 public key.
+ * 2. `address`: validate Solana keypair (`--key FILE` or `--key-stdin`) and return Base58 public key,
+ * optionally asserting exact equality with `--expect BASE58`.
  */
 async function address(ctx, args) {
   const fsMod = (ctx && ctx.fs) || nodeFs;
-  const keyPath = resolveKeyPathArg(args);
-  const kp = loadKeypair(keyPath, fsMod);
-  return {
-    address: encodePubkey(kp.publicKey32),
-    keyPath,
-  };
+  let expectedBuf = null;
+  let expectedB58 = null;
+  if (args.expect !== undefined) {
+    expectedBuf = parsePubkeyArg("--expect", args.expect);
+    expectedB58 = encodePubkey(expectedBuf);
+  }
+
+  const { kp, source, keyPath } = await resolveKeypair(ctx, args, fsMod);
+  let derivedB58;
+  try {
+    derivedB58 = encodePubkey(kp.publicKey32);
+    if (expectedBuf !== null && !crypto.timingSafeEqual(kp.publicKey32, expectedBuf)) {
+      throw new UserError(
+        `address mismatch: derived pubkey ${derivedB58} does not match --expect ${expectedB58}`
+      );
+    }
+  } finally {
+    zeroizeKeypair(kp);
+  }
+
+  const out =
+    source === "file"
+      ? { address: derivedB58, keyPath }
+      : { address: derivedB58, keySource: "stdin" };
+  if (expectedB58 !== null) {
+    out.expected = expectedB58;
+    out.matched = true;
+  }
+  return out;
 }
 
 /**
@@ -1508,7 +2381,11 @@ async function balance(ctx, args) {
     targetBuf = parsePubkeyArg("--address", args.address);
   } else if (args.key !== undefined || args.keyFile !== undefined) {
     const kp = loadKeypair(resolveKeyPathArg(args), fsMod);
-    targetBuf = kp.publicKey32;
+    try {
+      targetBuf = Buffer.from(kp.publicKey32);
+    } finally {
+      zeroizeKeypair(kp);
+    }
   } else {
     throw new UserError("provide --address BASE58 (or positional address or --key FILE)");
   }
@@ -1574,16 +2451,13 @@ async function balance(ctx, args) {
  * mint freeze authority, timing gates, and verified `revealed_secret` hash (raw secret NEVER
  * printed unless `--print-secret` on verified non-file stdout).
  */
-async function status(ctx, args) {
+async function status(ctx, rawArgs) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
   const env = (ctx && ctx.env) || process.env;
-  const cluster = normalizeCluster(args.cluster, env);
+  const { args, sw, cluster } = bindSwap(rawArgs, "status", { env, fsMod });
   const warnings = [];
   const commitment = resolveCommitment(cluster, args.commitment, warnings);
-  const claimCutoffSecs = parseSafeUint(
-    "--claim-cutoff-secs",
-    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : DEFAULT_CLAIM_CUTOFF_SECS,
-    { min: 0, max: 86_400 * 30 }
-  );
+  const claimCutoffSecs = resolveClaimCutoffSecs(args, sw);
 
   if (args.printSecret) {
     assertStdoutNotFile(resolveStdoutStat(ctx), "--print-secret output");
@@ -1641,7 +2515,7 @@ async function status(ctx, args) {
     }
   }
 
-  return buildStatusSnapshot({
+  const snap = buildStatusSnapshot({
     cluster,
     commitment,
     claimCutoffSecs,
@@ -1656,6 +2530,8 @@ async function status(ctx, args) {
     printSecret: Boolean(args.printSecret),
     stderr: (ctx && ctx.stderr) || process.stderr,
   });
+  if (sw) snap.swap = formatSwapSummary(sw);
+  return snap;
 }
 
 /**
@@ -1664,20 +2540,17 @@ async function status(ctx, args) {
  * `Claimed` (verifying `poseidon2bAddrRaw`), `Refunded`, or `--timeout-secs` / `--max-polls`.
  * Tolerates up to `maxConsecutiveErrors` (default 5) transient RPC/429 errors before aborting.
  */
-async function watch(ctx, args) {
-  if (args.printSecret) {
+async function watch(ctx, rawArgs) {
+  if (rawArgs.printSecret) {
     assertStdoutNotFile(resolveStdoutStat(ctx), "--print-secret output");
   }
 
+  const fsMod = (ctx && ctx.fs) || nodeFs;
   const env = (ctx && ctx.env) || process.env;
-  const cluster = normalizeCluster(args.cluster, env);
+  const { args, sw, cluster } = bindSwap(rawArgs, "watch", { env, fsMod });
   const baseWarnings = [];
   const commitment = resolveCommitment(cluster, args.commitment, baseWarnings);
-  const claimCutoffSecs = parseSafeUint(
-    "--claim-cutoff-secs",
-    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : DEFAULT_CLAIM_CUTOFF_SECS,
-    { min: 0, max: 86_400 * 30 }
-  );
+  const claimCutoffSecs = resolveClaimCutoffSecs(args, sw);
 
   const intervalMs =
     args.pollMs !== undefined
@@ -1802,6 +2675,7 @@ async function watch(ctx, args) {
         printSecret: Boolean(args.printSecret),
         stderr,
       });
+      if (sw) snap.swap = formatSwapSummary(sw);
       consecutiveErrors = 0;
     } catch (err) {
       // Never swallow integrity / validation failures (e.g. corrupt revealed_secret or param mismatch).
@@ -1893,13 +2767,15 @@ async function watch(ctx, args) {
  * 6. `lock`: build, simulate (dummy-signed on dry-run; live-signed on `--send`), and
  * (only with `--send`) broadcast `InitLock`.
  */
-async function lock(ctx, args) {
+async function lock(ctx, rawArgs) {
   const fsMod = (ctx && ctx.fs) || nodeFs;
   const env = (ctx && ctx.env) || process.env;
-  const cluster = normalizeCluster(args.cluster, env);
+  const { args, sw, cluster } = bindSwap(rawArgs, "lock", { env, fsMod });
   const warnings = [];
+  if (!sw) warnings.push(NO_SWAP_WARNING);
   const commitment = resolveCommitment(cluster, args.commitment, warnings);
   const send = Boolean(args.send);
+  const allowNoIntent = Boolean(args.allowNoIntent);
   const minLockSecs = parseSafeUint(
     "--min-lock-secs",
     args.minLockSecs !== undefined ? args.minLockSecs : MIN_LOCK_SECS,
@@ -1915,278 +2791,298 @@ async function lock(ctx, args) {
   const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
   const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
   const assetInfo = resolveAsset(cluster, need(args, "asset"));
-  const senderKp = loadKeypair(resolveKeyPathArg(args), fsMod);
-  const senderBuf = senderKp.publicKey32;
-  const senderB58 = encodePubkey(senderBuf);
+  const { kp: senderKp, keyLabel } = await resolveKeypair(ctx, args, fsMod);
+  try {
+    const senderBuf = senderKp.publicKey32;
+    const senderB58 = encodePubkey(senderBuf);
 
-  const receiverBuf = parsePubkeyArg("--receiver", need(args, "receiver"));
-  const receiverB58 = encodePubkey(receiverBuf);
-  const amount = parseU64Arg("--amount-units", need(args, "amountUnits", "amount-units"), {
-    min: 1n,
-  });
-  const lockAddrBuf = parseHex32("--lock-addr", need(args, "lockAddr", "lock-addr"));
-  const timelock = parsePositiveI64Arg("--timelock", need(args, "timelock"));
+    assertSignerMatchesSwap(sw, "lock", senderBuf, keyLabel);
 
-  if (isPublicTestVectorLockAddr(lockAddrBuf)) {
-    throw new UserError(
-      "refusing PUBLIC TEST-VECTOR lock_addr (all-zero or published KAT digest); never lock funds under a known test secret"
-    );
-  }
+    const receiverBuf = parsePubkeyArg("--receiver", need(args, "receiver"));
+    const receiverB58 = encodePubkey(receiverBuf);
+    const amount = parseU64Arg("--amount-units", need(args, "amountUnits", "amount-units"), {
+      min: 1n,
+    });
+    const lockAddrBuf = parseHex32("--lock-addr", need(args, "lockAddr", "lock-addr"));
+    const timelock = parsePositiveI64Arg("--timelock", need(args, "timelock"));
 
-  if (senderBuf.equals(receiverBuf)) {
-    throw new UserError("refusing self-swap: sender and receiver must be distinct accounts");
-  }
-  if (
-    receiverBuf.equals(programIdBuf) ||
-    receiverBuf.equals(assetInfo.mint) ||
-    RESERVED_PROGRAM_IDS.some((reserved) => receiverBuf.equals(reserved))
-  ) {
-    throw new UserError(`refusing invalid receiver pubkey ${receiverB58}`);
-  }
-  if (!isOnEd25519Curve(receiverBuf)) {
-    throw new UserError(
-      `refusing off-curve receiver pubkey ${receiverB58}: a PDA cannot sign Claim, which would permanently strand locked funds`
-    );
-  }
-
-  if (assetInfo.isNative && args.senderAta !== undefined) {
-    throw new UserError("--sender-ata must not be provided for Native SOL lock");
-  }
-
-  const lockId = computeLockId({
-    sender: senderBuf,
-    receiver: receiverBuf,
-    mint: assetInfo.mint,
-    amount,
-    lockAddr: lockAddrBuf,
-    timelock,
-  });
-  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
-  const escrowPdaB58 = encodePubkey(escrowPdaBuf);
-  const vaultPdaBuf = assetInfo.isNative ? null : deriveVaultPda(programIdBuf, lockId).pubkey;
-  const vaultPdaB58 = vaultPdaBuf ? encodePubkey(vaultPdaBuf) : null;
-
-  const client = buildRpcClient(ctx, args, cluster, {
-    maxPriorityFeeMicroLamports: maxPriorityFee,
-  });
-
-  // Chain identity + Program Immutability Gate.
-  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
-  if (programInfo.warning) warnings.push(programInfo.warning);
-
-  // Timelock sanity gate against dual-RPC consensus maxUnixTimestamp (conservative!).
-  const clock = await client.getConsensusClock({ commitment });
-  const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
-  if (timelock <= maxNow) {
-    throw new UserError(
-      `timelock ${timelock} must be strictly greater than consensus blockTime ${maxNow} (maxUnixTimestamp)`
-    );
-  }
-  const lockWindowSecs = timelock - maxNow;
-  if (lockWindowSecs < BigInt(minLockSecs)) {
-    throw new UserError(
-      `timelock window ${lockWindowSecs}s is shorter than minimum required ${minLockSecs}s (use --min-lock-secs to lower for rehearsal)`
-    );
-  }
-
-  // No double-lock gate.
-  const existing = await client.getEscrowLock(programIdB58, lockId, { commitment });
-  if (existing !== null) {
-    throw new UserError(
-      `lock ${lockId.toString("hex")} already exists on-chain at escrow PDA ${existing.escrowPdaB58} with status ${existing.statusName}; refusing double-lock`
-    );
-  }
-
-  // Asset-specific funding, rent-floor, executable receiver, and SPL freeze checks.
-  let senderAtaB58 = null;
-  let stablecoinIssuerFreezeRisk = false;
-  let mintFreezeAuthority = null;
-  const priorityAccounts = [programIdB58, escrowPdaB58];
-
-  const feeChoice = await resolveInitialPriorityFee(
-    client,
-    explicitPriorityFee,
-    maxPriorityFee,
-    priorityAccounts
-  );
-  const estFee = estimateTxFeeLamports(DEFAULT_LOCK_CU_ESTIMATE, feeChoice.microLamports, 1);
-
-  const senderSol = await client.getBalance(senderB58, { commitment });
-
-  if (assetInfo.isNative) {
-    const [receiverSol, receiverAcctInfo] = await Promise.all([
-      client.getBalance(receiverB58, { commitment }),
-      client.getAccountInfo(receiverB58, { commitment }),
-    ]);
-    if (receiverAcctInfo !== null && receiverAcctInfo.executable) {
+    if (isPublicTestVectorLockAddr(lockAddrBuf)) {
       throw new UserError(
-        `refusing executable account ${receiverB58} as Native SOL receiver (program accounts cannot receive SOL via HTLC Claim)`
-      );
-    }
-    if (receiverSol.lamports === 0n && amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
-      throw new UserError(
-        `Native SOL amount < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports for zero-balance receiver ${receiverB58} (got ${amount}); Claim would fail Solana rent-exemption rules`
-      );
-    }
-    if (receiverSol.lamports + amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
-      throw new UserError(
-        `receiver post-claim SOL balance (${receiverSol.lamports + amount}) would be below Solana rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports`
-      );
-    }
-    assertFeePayerRentSafe(
-      senderSol.lamports,
-      amount + ESCROW_RENT_LAMPORTS,
-      estFee,
-      "sender"
-    );
-  } else {
-    const derivedAta = findAssociatedTokenAddressSync(senderBuf, assetInfo.mint).pubkey;
-    const senderAtaBuf = args.senderAta ? parsePubkeyArg("--sender-ata", args.senderAta) : derivedAta;
-    senderAtaB58 = encodePubkey(senderAtaBuf);
-
-    const [mintState, senderTa] = await Promise.all([
-      client.getSplMintState(assetInfo.mintB58, { commitment }),
-      client.getSplAccountState(senderAtaB58, { commitment }),
-    ]);
-
-    if (mintState === null || !mintState.isInitialized) {
-      throw new UserError(`SPL mint ${assetInfo.mintB58} does not exist or is uninitialized`);
-    }
-    if (mintState.hasFreezeAuthority) {
-      stablecoinIssuerFreezeRisk = true;
-      mintFreezeAuthority = mintState.freezeAuthorityB58;
-      warnings.push(
-        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+        "refusing PUBLIC TEST-VECTOR lock_addr (all-zero or published KAT digest); never lock funds under a known test secret"
       );
     }
 
-    if (senderTa === null) {
-      throw new UserError(`sender ${assetInfo.symbol} token account ${senderAtaB58} does not exist`);
+    if (senderBuf.equals(receiverBuf)) {
+      throw new UserError("refusing self-swap: sender and receiver must be distinct accounts");
     }
-    if (senderTa.isFrozen) {
-      throw new UserError(
-        `refusing lock: sender ${assetInfo.symbol} token account ${senderAtaB58} is FROZEN`
-      );
+    if (
+      receiverBuf.equals(programIdBuf) ||
+      receiverBuf.equals(assetInfo.mint) ||
+      RESERVED_PROGRAM_IDS.some((reserved) => receiverBuf.equals(reserved))
+    ) {
+      throw new UserError(`refusing invalid receiver pubkey ${receiverB58}`);
     }
-    if (senderTa.state !== SplAccountState.Initialized) {
+    if (!isOnEd25519Curve(receiverBuf)) {
       throw new UserError(
-        `refusing lock: sender ${assetInfo.symbol} token account ${senderAtaB58} state is ${senderTa.stateName}, expected Initialized`
-      );
-    }
-    if (!senderTa.mint.equals(assetInfo.mint)) {
-      throw new UserError(
-        `sender token account ${senderAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(senderTa.mint)}`
-      );
-    }
-    if (!senderTa.owner.equals(senderBuf)) {
-      throw new UserError(
-        `sender token account ${senderAtaB58} owner mismatch: expected ${senderB58}, got ${encodePubkey(senderTa.owner)}`
-      );
-    }
-    if (senderTa.amount < amount) {
-      throw new UserError(
-        `insufficient sender ${assetInfo.symbol} balance in ${senderAtaB58}: have ${senderTa.amount}, need ${amount}`
+        `refusing off-curve receiver pubkey ${receiverB58}: a PDA cannot sign Claim, which would permanently strand locked funds`
       );
     }
 
-    assertFeePayerRentSafe(
-      senderSol.lamports,
-      ESCROW_RENT_LAMPORTS + VAULT_RENT_LAMPORTS,
-      estFee,
-      "sender"
-    );
-  }
+    if (assetInfo.isNative && args.senderAta !== undefined) {
+      throw new UserError("--sender-ata must not be provided for Native SOL lock");
+    }
 
-  const initIx = buildInitLockIx({
-    programId: programIdBuf,
-    sender: senderBuf,
-    receiver: receiverBuf,
-    mint: assetInfo.mint,
-    amount,
-    lockAddr: lockAddrBuf,
-    timelock,
-    senderTokenAccount: assetInfo.isNative ? undefined : senderAtaB58,
-  });
+    const lockId = computeLockId({
+      sender: senderBuf,
+      receiver: receiverBuf,
+      mint: assetInfo.mint,
+      amount,
+      lockAddr: lockAddrBuf,
+      timelock,
+    });
+    const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
+    const escrowPdaB58 = encodePubkey(escrowPdaBuf);
+    const vaultPdaBuf = assetInfo.isNative ? null : deriveVaultPda(programIdBuf, lockId).pubkey;
+    const vaultPdaB58 = vaultPdaBuf ? encodePubkey(vaultPdaBuf) : null;
 
-  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
-  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
-
-  const exec = await executeSignedTransaction(ctx, {
-    client,
-    send,
-    feePayer: senderBuf,
-    signers: [senderKp],
-    initialPriorityFee: feeChoice.microLamports,
-    maxPriorityFee,
-    maxAttempts,
-    confirmCommitment: commitment,
-    confirmTimeoutMs,
-    confirmPollMs,
-    buildInstructions: ({ priorityFeeMicroLamports }) => [
-      buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
-      initIx,
-    ],
-    checkSettledOnRetry: makeSettledChecker({
-      client,
-      programIdB58,
+    assertSwapPendingIntent(sw, "lock", {
       lockId,
-      targetCommitment: commitment,
-      evalState: (current) => ({ settled: current !== null }),
+      escrowPdaBuf,
+      timelock,
+      send,
+      allowNoIntent,
+      warnings,
+    });
+
+    const client = buildRpcClient(ctx, args, cluster, {
+      maxPriorityFeeMicroLamports: maxPriorityFee,
+    });
+
+    // Chain identity + Program Immutability Gate.
+    const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+    if (programInfo.warning) warnings.push(programInfo.warning);
+
+    // Timelock sanity gate against dual-RPC consensus maxUnixTimestamp (conservative!).
+    const clock = await client.getConsensusClock({ commitment });
+    const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
+    if (timelock <= maxNow) {
+      throw new UserError(
+        `timelock ${timelock} must be strictly greater than consensus blockTime ${maxNow} (maxUnixTimestamp)`
+      );
+    }
+    const lockWindowSecs = timelock - maxNow;
+    if (lockWindowSecs < BigInt(minLockSecs)) {
+      throw new UserError(
+        `timelock window ${lockWindowSecs}s is shorter than minimum required ${minLockSecs}s (use --min-lock-secs to lower for rehearsal)`
+      );
+    }
+
+    // No double-lock gate.
+    const existing = await client.getEscrowLock(programIdB58, lockId, { commitment });
+    if (existing !== null) {
+      throw new UserError(
+        `lock ${lockId.toString("hex")} already exists on-chain at escrow PDA ${existing.escrowPdaB58} with status ${existing.statusName}; refusing double-lock`
+      );
+    }
+
+    // Asset-specific funding, rent-floor, executable receiver, and SPL freeze checks.
+    let senderAtaB58 = null;
+    let stablecoinIssuerFreezeRisk = false;
+    let mintFreezeAuthority = null;
+    const priorityAccounts = [programIdB58, escrowPdaB58];
+
+    const feeChoice = await resolveInitialPriorityFee(
+      client,
+      explicitPriorityFee,
+      maxPriorityFee,
+      priorityAccounts
+    );
+    const estFee = estimateTxFeeLamports(DEFAULT_LOCK_CU_ESTIMATE, feeChoice.microLamports, 1);
+
+    const senderSol = await client.getBalance(senderB58, { commitment });
+
+    if (assetInfo.isNative) {
+      const [receiverSol, receiverAcctInfo] = await Promise.all([
+        client.getBalance(receiverB58, { commitment }),
+        client.getAccountInfo(receiverB58, { commitment }),
+      ]);
+      if (receiverAcctInfo !== null && receiverAcctInfo.executable) {
+        throw new UserError(
+          `refusing executable account ${receiverB58} as Native SOL receiver (program accounts cannot receive SOL via HTLC Claim)`
+        );
+      }
+      if (receiverSol.lamports === 0n && amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+        throw new UserError(
+          `Native SOL amount < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports for zero-balance receiver ${receiverB58} (got ${amount}); Claim would fail Solana rent-exemption rules`
+        );
+      }
+      if (receiverSol.lamports + amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+        throw new UserError(
+          `receiver post-claim SOL balance (${receiverSol.lamports + amount}) would be below Solana rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports`
+        );
+      }
+      assertFeePayerRentSafe(
+        senderSol.lamports,
+        amount + ESCROW_RENT_LAMPORTS,
+        estFee,
+        "sender"
+      );
+    } else {
+      const derivedAta = findAssociatedTokenAddressSync(senderBuf, assetInfo.mint).pubkey;
+      const senderAtaBuf = args.senderAta
+        ? parsePubkeyArg("--sender-ata", args.senderAta)
+        : derivedAta;
+      senderAtaB58 = encodePubkey(senderAtaBuf);
+
+      const [mintState, senderTa] = await Promise.all([
+        client.getSplMintState(assetInfo.mintB58, { commitment }),
+        client.getSplAccountState(senderAtaB58, { commitment }),
+      ]);
+
+      if (mintState === null || !mintState.isInitialized) {
+        throw new UserError(`SPL mint ${assetInfo.mintB58} does not exist or is uninitialized`);
+      }
+      if (mintState.hasFreezeAuthority) {
+        stablecoinIssuerFreezeRisk = true;
+        mintFreezeAuthority = mintState.freezeAuthorityB58;
+        warnings.push(
+          `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+        );
+      }
+
+      if (senderTa === null) {
+        throw new UserError(
+          `sender ${assetInfo.symbol} token account ${senderAtaB58} does not exist`
+        );
+      }
+      if (senderTa.isFrozen) {
+        throw new UserError(
+          `refusing lock: sender ${assetInfo.symbol} token account ${senderAtaB58} is FROZEN`
+        );
+      }
+      if (senderTa.state !== SplAccountState.Initialized) {
+        throw new UserError(
+          `refusing lock: sender ${assetInfo.symbol} token account ${senderAtaB58} state is ${senderTa.stateName}, expected Initialized`
+        );
+      }
+      if (!senderTa.mint.equals(assetInfo.mint)) {
+        throw new UserError(
+          `sender token account ${senderAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(senderTa.mint)}`
+        );
+      }
+      if (!senderTa.owner.equals(senderBuf)) {
+        throw new UserError(
+          `sender token account ${senderAtaB58} owner mismatch: expected ${senderB58}, got ${encodePubkey(senderTa.owner)}`
+        );
+      }
+      if (senderTa.amount < amount) {
+        throw new UserError(
+          `insufficient sender ${assetInfo.symbol} balance in ${senderAtaB58}: have ${senderTa.amount}, need ${amount}`
+        );
+      }
+
+      assertFeePayerRentSafe(
+        senderSol.lamports,
+        ESCROW_RENT_LAMPORTS + VAULT_RENT_LAMPORTS,
+        estFee,
+        "sender"
+      );
+    }
+
+    const initIx = buildInitLockIx({
+      programId: programIdBuf,
+      sender: senderBuf,
+      receiver: receiverBuf,
+      mint: assetInfo.mint,
+      amount,
+      lockAddr: lockAddrBuf,
+      timelock,
+      senderTokenAccount: assetInfo.isNative ? undefined : senderAtaB58,
+    });
+
+    const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+    const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+    const exec = await executeSignedTransaction(ctx, {
+      client,
+      send,
+      feePayer: senderBuf,
+      signers: [senderKp],
+      initialPriorityFee: feeChoice.microLamports,
+      maxPriorityFee,
+      maxAttempts,
+      confirmCommitment: commitment,
       confirmTimeoutMs,
       confirmPollMs,
-      sleepFn,
-    }),
-    onBeforeRetry: async () => {
-      const retryClock = await client.getConsensusClock({ commitment });
-      const retryMaxNow = BigInt(retryClock.maxUnixTimestamp ?? retryClock.unixTimestamp);
-      if (timelock <= retryMaxNow) {
-        throw new UserError("timelock expired while retrying InitLock; aborting");
-      }
-    },
-  });
+      buildInstructions: ({ priorityFeeMicroLamports }) => [
+        buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+        initIx,
+      ],
+      checkSettledOnRetry: makeSettledChecker({
+        client,
+        programIdB58,
+        lockId,
+        targetCommitment: commitment,
+        evalState: (current) => ({ settled: current !== null }),
+        confirmTimeoutMs,
+        confirmPollMs,
+        sleepFn,
+      }),
+      onBeforeRetry: async () => {
+        const retryClock = await client.getConsensusClock({ commitment });
+        const retryMaxNow = BigInt(retryClock.maxUnixTimestamp ?? retryClock.unixTimestamp);
+        if (timelock <= retryMaxNow) {
+          throw new UserError("timelock expired while retrying InitLock; aborting");
+        }
+      },
+    });
 
-  const out = {
-    dryRun: exec.dryRun,
-    sent: exec.sent,
-    confirmed: exec.confirmed,
-    cluster,
-    action: "lock",
-    program: formatProgramInfo(programInfo),
-    consensusClock: formatClock(clock),
-    lockId: lockId.toString("hex"),
-    escrowPda: escrowPdaB58,
-    vaultPda: vaultPdaB58,
-    asset: assetInfo.asset,
-    symbol: assetInfo.symbol,
-    mint: assetInfo.mintB58,
-    sender: senderB58,
-    senderAta: senderAtaB58,
-    receiver: receiverB58,
-    lockAddr: lockAddrBuf.toString("hex"),
-    amountUnits: amount.toString(),
-    amount: formatUnits(amount, assetInfo.decimals),
-    timelock: timelock.toString(),
-    lockWindowSecs: lockWindowSecs.toString(),
-    signature: exec.signature,
-    txBase64: exec.signed ? exec.signed.base64 : null,
-    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
-    recentBlockhash: exec.recentBlockhash,
-    lastValidBlockHeight: exec.lastValidBlockHeight,
-    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
-    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
-    priorityFeeSource: feeChoice.source,
-    simulation: exec.simulation,
-    attempts: exec.attempts,
-    attemptHistory: exec.attemptHistory,
-    stablecoinIssuerFreezeRisk,
-    mintFreezeAuthority,
-    warnings,
-  };
-  if (exec.settledViaStateCheck) {
-    out.settledViaStateCheck = true;
-    out.confirmationCommitment = exec.confirmationCommitment;
+    const out = {
+      dryRun: exec.dryRun,
+      sent: exec.sent,
+      confirmed: exec.confirmed,
+      cluster,
+      action: "lock",
+      program: formatProgramInfo(programInfo),
+      consensusClock: formatClock(clock),
+      lockId: lockId.toString("hex"),
+      escrowPda: escrowPdaB58,
+      vaultPda: vaultPdaB58,
+      asset: assetInfo.asset,
+      symbol: assetInfo.symbol,
+      mint: assetInfo.mintB58,
+      sender: senderB58,
+      senderAta: senderAtaB58,
+      receiver: receiverB58,
+      lockAddr: lockAddrBuf.toString("hex"),
+      amountUnits: amount.toString(),
+      amount: formatUnits(amount, assetInfo.decimals),
+      timelock: timelock.toString(),
+      lockWindowSecs: lockWindowSecs.toString(),
+      signature: exec.signature,
+      txBase64: exec.signed ? exec.signed.base64 : null,
+      txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+      recentBlockhash: exec.recentBlockhash,
+      lastValidBlockHeight: exec.lastValidBlockHeight,
+      priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+      maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+      priorityFeeSource: feeChoice.source,
+      simulation: exec.simulation,
+      attempts: exec.attempts,
+      attemptHistory: exec.attemptHistory,
+      stablecoinIssuerFreezeRisk,
+      mintFreezeAuthority,
+      warnings,
+    };
+    if (sw) out.swap = formatSwapSummary(sw);
+    if (exec.settledViaStateCheck) {
+      out.settledViaStateCheck = true;
+      out.confirmationCommitment = exec.confirmationCommitment;
+    }
+    return out;
+  } finally {
+    zeroizeKeypair(senderKp);
   }
-  return out;
 }
 
 /**
@@ -2200,22 +3096,37 @@ async function lock(ctx, args) {
  *   `simulateTransaction` veto gate (so one malicious RPC can never read `secret` AND veto broadcast).
  * - Any `"Program data:"` lines are stripped/redacted from output/error logs.
  */
-async function claim(ctx, args) {
+async function claim(ctx, rawArgs) {
   const fsMod = (ctx && ctx.fs) || nodeFs;
   const env = (ctx && ctx.env) || process.env;
-  const cluster = normalizeCluster(args.cluster, env);
-  const warnings = [];
-  const commitment = resolveCommitment(cluster, args.commitment, warnings);
-  const send = Boolean(args.send);
-  const emitSignedTx = Boolean(args.emitSignedTx);
-  const ignoreCutoff = Boolean(args.ignoreCutoff);
 
+  // NEVER read both key AND secret from stdin on claim!
+  if (rawArgs.keyStdin && rawArgs.secretFile === undefined) {
+    throw new UserError(
+      "refusing --key-stdin on claim without --secret-file FILE: key and swap secret must NEVER both be read from stdin"
+    );
+  }
+  if (rawArgs.keyStdin && (rawArgs.key !== undefined || rawArgs.keyFile !== undefined)) {
+    throw new UserError(
+      "refusing both --key/--key-file and --key-stdin: provide exactly one key source"
+    );
+  }
+
+  const emitSignedTx = Boolean(rawArgs.emitSignedTx);
   if (emitSignedTx) {
     assertStdoutNotFile(
       resolveStdoutStat(ctx),
       "signed Claim transaction (--emit-signed-tx, contains swap secret)"
     );
   }
+
+  const { args, sw, cluster } = bindSwap(rawArgs, "claim", { env, fsMod });
+  const warnings = [];
+  if (!sw) warnings.push(NO_SWAP_WARNING);
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const send = Boolean(args.send);
+  const allowNoIntent = Boolean(args.allowNoIntent);
+  const ignoreCutoff = Boolean(args.ignoreCutoff);
 
   // Local gates BEFORE any RPC call or secret exposure.
   const computeUnits = parseSafeUint(
@@ -2229,11 +3140,7 @@ async function claim(ctx, args) {
     );
   }
 
-  const claimCutoffSecs = parseSafeUint(
-    "--claim-cutoff-secs",
-    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : DEFAULT_CLAIM_CUTOFF_SECS,
-    { min: 0, max: 86_400 * 30 }
-  );
+  const claimCutoffSecs = resolveClaimCutoffSecs(args, sw);
   const maxAttempts = parseSafeUint(
     "--max-attempts",
     args.maxAttempts !== undefined ? args.maxAttempts : DEFAULT_MAX_SEND_ATTEMPTS,
@@ -2242,386 +3149,423 @@ async function claim(ctx, args) {
   const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
   const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
   const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
 
-  const receiverKp = loadKeypair(resolveKeyPathArg(args), fsMod);
-  const receiverBuf = receiverKp.publicKey32;
-  const receiverB58 = encodePubkey(receiverBuf);
-
-  const feePayerKp =
-    args.feePayerKey !== undefined ? loadKeypair(args.feePayerKey, fsMod) : receiverKp;
-  const feePayerBuf = feePayerKp.publicKey32;
-  const feePayerB58 = encodePubkey(feePayerBuf);
-  const separateFeePayer = !feePayerBuf.equals(receiverBuf);
-
-  // Read secret from --secret-file or non-TTY stdin, and compute Poseidon2b locally FIRST!
-  const secretBuf = await readSecret(ctx, args);
-  const derivedLockAddr = poseidon2bAddrRaw(secretBuf);
-  const secretHash = sha256Hex(secretBuf);
-
-  // If --lock-addr was supplied on CLI, reject mismatch locally BEFORE making any RPC calls!
-  if (parsedParams && parsedParams.lockAddr) {
-    if (!crypto.timingSafeEqual(derivedLockAddr, parsedParams.lockAddr)) {
-      throw new UserError(
-        "secret does not match --lock-addr (local Poseidon2b verification failed before RPC)"
-      );
-    }
-  }
-
-  const client = buildRpcClient(ctx, args, cluster, {
-    maxPriorityFeeMicroLamports: maxPriorityFee,
+  assertSwapPendingIntent(sw, "claim", {
+    lockId,
+    escrowPdaBuf,
+    timelock: parsedParams && parsedParams.timelock !== undefined ? parsedParams.timelock : null,
+    send,
+    allowNoIntent,
+    warnings,
   });
 
-  // Chain identity + Program Immutability Gate.
-  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
-  if (programInfo.warning) warnings.push(programInfo.warning);
+  const { kp: receiverKp, keyLabel } = await resolveKeypair(ctx, args, fsMod);
+  let feePayerKp = null;
+  let secretBuf = null;
+  try {
+    const receiverBuf = receiverKp.publicKey32;
+    const receiverB58 = encodePubkey(receiverBuf);
 
-  // Fetch escrow lock & verify state + local Poseidon2b match + role BEFORE signing/broadcasting!
-  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
-  if (lock === null) {
-    throw new UserError(`escrow lock ${lockIdHex} does not exist on-chain`);
-  }
-  assertLockMatchesParams(lock, parsedParams);
+    assertSignerMatchesSwap(sw, "claim", receiverBuf, keyLabel);
 
-  if (!crypto.timingSafeEqual(derivedLockAddr, lock.lockAddr)) {
-    throw new UserError(
-      "secret does not match on-chain lock.lockAddr (local Poseidon2b verification failed; refusing to sign or broadcast)"
-    );
-  }
-  if (!receiverBuf.equals(lock.receiver)) {
-    throw new UserError(
-      `key mismatch: --key pubkey ${receiverB58} is not lock.receiver (${encodePubkey(lock.receiver)})`
-    );
-  }
-  if (lock.status !== LockStatus.Open) {
-    throw new UserError(
-      `refusing claim: lock ${lockIdHex} status is ${lock.statusName}, expected Open`
-    );
-  }
+    feePayerKp =
+      args.feePayerKey !== undefined ? loadKeypair(args.feePayerKey, fsMod) : receiverKp;
+    const feePayerBuf = feePayerKp.publicKey32;
+    const feePayerB58 = encodePubkey(feePayerBuf);
+    const separateFeePayer = !feePayerBuf.equals(receiverBuf);
 
-  // Consensus clock + claim cutoff gate using conservative maxUnixTimestamp!
-  const clock = await client.getConsensusClock({ commitment });
-  const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
-  if (maxNow >= lock.timelock) {
-    throw new UserError(
-      `lock expired: consensus max blockTime ${maxNow} >= timelock ${lock.timelock} (refusing to broadcast claim and leak secret)`
-    );
-  }
-  const cutoffTs = lock.timelock - BigInt(claimCutoffSecs);
-  if (maxNow > cutoffTs) {
-    const msg = `past claim cutoff: consensus max blockTime ${maxNow} > timelock - ${claimCutoffSecs}s (${cutoffTs})`;
-    if (!ignoreCutoff) {
-      throw new UserError(
-        `${msg}; refusing to reveal secret near refund deadline (pass --ignore-cutoff only for emergency retry after secret is already exposed)`
-      );
-    }
-    warnings.push(`WARNING [--ignore-cutoff]: ${msg}`);
-  }
+    // Read secret from --secret-file or non-TTY stdin, and compute Poseidon2b locally FIRST!
+    secretBuf = await readSecret(ctx, args);
+    const derivedLockAddr = poseidon2bAddrRaw(secretBuf);
+    const secretHash = sha256Hex(secretBuf);
 
-  // Priority fee estimation.
-  const priorityAccounts = [programIdB58, lock.escrowPdaB58];
-  const feeChoice = await resolveInitialPriorityFee(
-    client,
-    explicitPriorityFee,
-    maxPriorityFee,
-    priorityAccounts
-  );
-  const estFee = estimateTxFeeLamports(
-    computeUnits,
-    feeChoice.microLamports,
-    separateFeePayer ? 2 : 1
-  );
-
-  // Asset-specific pre-reveal checks (SPL freeze guard, ATA auto-create, Native SOL rent + escrow solvency).
-  const assetInfo = lookupAssetByMint(cluster, lock.mint);
-  let receiverAtaB58 = null;
-  let createAtaIx = null;
-  let vaultPdaB58 = null;
-  let stablecoinIssuerFreezeRisk = false;
-  let mintFreezeAuthority = null;
-
-  const feePayerSol = await client.getBalance(feePayerB58, { commitment });
-
-  if (lock.isNative) {
-    if (args.receiverAta !== undefined) {
-      throw new UserError("--receiver-ata must not be provided for Native SOL claim");
-    }
-    // Pre-reveal escrow_pda lamport solvency check!
-    if (
-      lock.lamports < lock.amount + lock.rentLamports ||
-      lock.lamports < lock.amount + ESCROW_RENT_LAMPORTS
-    ) {
-      throw new UserError(
-        `Native SOL escrow_pda lamports (${lock.lamports}) below amount (${lock.amount}) + escrow rent (rentLamports=${lock.rentLamports}, min=${ESCROW_RENT_LAMPORTS}); refusing before revealing secret`
-      );
-    }
-
-    const receiverSol = separateFeePayer
-      ? await client.getBalance(receiverB58, { commitment })
-      : feePayerSol;
-    if (receiverSol.lamports === 0n && lock.amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
-      throw new UserError(
-        `Native SOL claim amount ${lock.amount} < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports rent-exemption floor for zero-balance receiver ${receiverB58}; refusing before revealing secret`
-      );
-    }
-    assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
-
-    const receiverPostBalance =
-      (separateFeePayer ? receiverSol.lamports : feePayerSol.lamports - estFee) + lock.amount;
-    if (receiverPostBalance < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
-      throw new UserError(
-        `receiver post-claim SOL balance (${receiverPostBalance}) would be below ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports; refusing before revealing secret`
-      );
-    }
-  } else {
-    if (!assetInfo) {
-      throw new UserError(
-        `refusing claim: on-chain lock.mint ${encodePubkey(lock.mint)} is not allowlisted on ${cluster}`
-      );
-    }
-    const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdBuf, lockId);
-    vaultPdaB58 = encodePubkey(vaultPdaBuf);
-
-    const canonicalAta = findAssociatedTokenAddressSync(lock.receiver, lock.mint).pubkey;
-    const receiverTaBuf = args.receiverAta
-      ? parsePubkeyArg("--receiver-ata", args.receiverAta)
-      : canonicalAta;
-    receiverAtaB58 = encodePubkey(receiverTaBuf);
-
-    const [mintState, vaultState, receiverTaState] = await Promise.all([
-      client.getSplMintState(lock.mint, { commitment }),
-      client.getSplAccountState(vaultPdaB58, { commitment }),
-      client.getSplAccountState(receiverAtaB58, { commitment }),
-    ]);
-
-    if (mintState === null || !mintState.isInitialized) {
-      throw new UserError(
-        `SPL mint ${encodePubkey(lock.mint)} missing or uninitialized; refusing before revealing secret`
-      );
-    }
-    if (mintState.hasFreezeAuthority) {
-      stablecoinIssuerFreezeRisk = true;
-      mintFreezeAuthority = mintState.freezeAuthorityB58;
-      warnings.push(
-        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
-      );
-    }
-
-    if (vaultState === null) {
-      throw new UserError(
-        `SPL vault PDA ${vaultPdaB58} does not exist; refusing before revealing secret`
-      );
-    }
-    if (vaultState.isFrozen) {
-      throw new UserError(
-        `refusing claim BEFORE revealing secret: SPL vault PDA ${vaultPdaB58} is FROZEN`
-      );
-    }
-    if (vaultState.state !== SplAccountState.Initialized) {
-      throw new UserError(
-        `refusing claim BEFORE revealing secret: SPL vault PDA ${vaultPdaB58} state is ${vaultState.stateName}, expected Initialized`
-      );
-    }
-    if (!vaultState.mint.equals(lock.mint) || !vaultState.owner.equals(lock.escrowPda)) {
-      throw new UserError(
-        `SPL vault PDA ${vaultPdaB58} mint/owner mismatch; refusing before revealing secret`
-      );
-    }
-    if (vaultState.amount < lock.amount) {
-      throw new UserError(
-        `SPL vault PDA ${vaultPdaB58} balance ${vaultState.amount} < lock.amount ${lock.amount}; refusing before revealing secret`
-      );
-    }
-
-    if (receiverTaState !== null) {
-      if (receiverTaState.isFrozen) {
+    // If --lock-addr was supplied (or filled from --swap), reject mismatch locally BEFORE making any RPC calls!
+    if (parsedParams && parsedParams.lockAddr) {
+      if (!crypto.timingSafeEqual(derivedLockAddr, parsedParams.lockAddr)) {
         throw new UserError(
-          `refusing claim BEFORE revealing secret: receiver token account ${receiverAtaB58} is FROZEN`
+          "secret does not match --lock-addr (local Poseidon2b verification failed before RPC)"
         );
       }
-      if (receiverTaState.state !== SplAccountState.Initialized) {
+    }
+
+    const client = buildRpcClient(ctx, args, cluster, {
+      maxPriorityFeeMicroLamports: maxPriorityFee,
+    });
+
+    // Chain identity + Program Immutability Gate.
+    const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+    if (programInfo.warning) warnings.push(programInfo.warning);
+
+    // Fetch escrow lock & verify state + local Poseidon2b match + role BEFORE signing/broadcasting!
+    const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+    if (lock === null) {
+      throw new UserError(`escrow lock ${lockIdHex} does not exist on-chain`);
+    }
+    assertLockMatchesParams(lock, parsedParams);
+    assertSwapPendingIntent(sw, "claim", {
+      lockId,
+      escrowPdaBuf,
+      timelock: lock.timelock,
+      send,
+      allowNoIntent,
+      warnings: null,
+    });
+
+    if (!crypto.timingSafeEqual(derivedLockAddr, lock.lockAddr)) {
+      throw new UserError(
+        "secret does not match on-chain lock.lockAddr (local Poseidon2b verification failed; refusing to sign or broadcast)"
+      );
+    }
+    if (!receiverBuf.equals(lock.receiver)) {
+      throw new UserError(
+        `key mismatch: ${keyLabel} pubkey ${receiverB58} is not lock.receiver (${encodePubkey(lock.receiver)})`
+      );
+    }
+    if (lock.status !== LockStatus.Open) {
+      throw new UserError(
+        `refusing claim: lock ${lockIdHex} status is ${lock.statusName}, expected Open`
+      );
+    }
+
+    // Consensus clock + claim cutoff gate using conservative maxUnixTimestamp!
+    const clock = await client.getConsensusClock({ commitment });
+    const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
+    if (maxNow >= lock.timelock) {
+      throw new UserError(
+        `lock expired: consensus max blockTime ${maxNow} >= timelock ${lock.timelock} (refusing to broadcast claim and leak secret)`
+      );
+    }
+    const cutoffTs = lock.timelock - BigInt(claimCutoffSecs);
+    if (maxNow > cutoffTs) {
+      const msg = `past claim cutoff: consensus max blockTime ${maxNow} > timelock - ${claimCutoffSecs}s (${cutoffTs})`;
+      if (!ignoreCutoff) {
         throw new UserError(
-          `refusing claim BEFORE revealing secret: receiver token account ${receiverAtaB58} state is ${receiverTaState.stateName}, expected Initialized`
+          `${msg}; refusing to reveal secret near refund deadline (pass --ignore-cutoff only for emergency retry after secret is already exposed)`
         );
       }
-      if (!receiverTaState.owner.equals(lock.receiver)) {
+      warnings.push(`WARNING [--ignore-cutoff]: ${msg}`);
+    }
+
+    // Priority fee estimation.
+    const priorityAccounts = [programIdB58, lock.escrowPdaB58];
+    const feeChoice = await resolveInitialPriorityFee(
+      client,
+      explicitPriorityFee,
+      maxPriorityFee,
+      priorityAccounts
+    );
+    const estFee = estimateTxFeeLamports(
+      computeUnits,
+      feeChoice.microLamports,
+      separateFeePayer ? 2 : 1
+    );
+
+    // Asset-specific pre-reveal checks (SPL freeze guard, ATA auto-create, Native SOL rent + escrow solvency).
+    const assetInfo = lookupAssetByMint(cluster, lock.mint);
+    let receiverAtaB58 = null;
+    let createAtaIx = null;
+    let vaultPdaB58 = null;
+    let stablecoinIssuerFreezeRisk = false;
+    let mintFreezeAuthority = null;
+
+    const feePayerSol = await client.getBalance(feePayerB58, { commitment });
+
+    if (lock.isNative) {
+      if (args.receiverAta !== undefined) {
+        throw new UserError("--receiver-ata must not be provided for Native SOL claim");
+      }
+      // Pre-reveal escrow_pda lamport solvency check!
+      if (
+        lock.lamports < lock.amount + lock.rentLamports ||
+        lock.lamports < lock.amount + ESCROW_RENT_LAMPORTS
+      ) {
         throw new UserError(
-          `receiver token account ${receiverAtaB58} owner mismatch: expected ${receiverB58}, got ${encodePubkey(receiverTaState.owner)}`
+          `Native SOL escrow_pda lamports (${lock.lamports}) below amount (${lock.amount}) + escrow rent (rentLamports=${lock.rentLamports}, min=${ESCROW_RENT_LAMPORTS}); refusing before revealing secret`
         );
       }
-      if (!receiverTaState.mint.equals(lock.mint)) {
+
+      const receiverSol = separateFeePayer
+        ? await client.getBalance(receiverB58, { commitment })
+        : feePayerSol;
+      if (receiverSol.lamports === 0n && lock.amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
         throw new UserError(
-          `receiver token account ${receiverAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(receiverTaState.mint)}`
+          `Native SOL claim amount ${lock.amount} < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports rent-exemption floor for zero-balance receiver ${receiverB58}; refusing before revealing secret`
         );
       }
       assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
+
+      const receiverPostBalance =
+        (separateFeePayer ? receiverSol.lamports : feePayerSol.lamports - estFee) + lock.amount;
+      if (receiverPostBalance < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+        throw new UserError(
+          `receiver post-claim SOL balance (${receiverPostBalance}) would be below ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports; refusing before revealing secret`
+        );
+      }
     } else {
-      if (!receiverTaBuf.equals(canonicalAta)) {
+      if (!assetInfo) {
         throw new UserError(
-          `custom --receiver-ata ${receiverAtaB58} does not exist (only canonical ATA ${encodePubkey(canonicalAta)} can be auto-created); refusing before revealing secret`
+          `refusing claim: on-chain lock.mint ${encodePubkey(lock.mint)} is not allowlisted on ${cluster}`
         );
       }
-      const neededSol = ATA_RENT_LAMPORTS + estFee;
-      if (feePayerSol.lamports < neededSol) {
+      const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdBuf, lockId);
+      vaultPdaB58 = encodePubkey(vaultPdaBuf);
+
+      const canonicalAta = findAssociatedTokenAddressSync(lock.receiver, lock.mint).pubkey;
+      const receiverTaBuf = args.receiverAta
+        ? parsePubkeyArg("--receiver-ata", args.receiverAta)
+        : canonicalAta;
+      receiverAtaB58 = encodePubkey(receiverTaBuf);
+
+      const [mintState, vaultState, receiverTaState] = await Promise.all([
+        client.getSplMintState(lock.mint, { commitment }),
+        client.getSplAccountState(vaultPdaB58, { commitment }),
+        client.getSplAccountState(receiverAtaB58, { commitment }),
+      ]);
+
+      if (mintState === null || !mintState.isInitialized) {
         throw new UserError(
-          `receiver ATA ${receiverAtaB58} does not exist and fee payer lacks SOL for ATA rent + tx fee: have ${feePayerSol.lamports}, need at least ${neededSol} (ATA rent ${ATA_RENT_LAMPORTS} + fee ${estFee}); refusing before revealing secret`
+          `SPL mint ${encodePubkey(lock.mint)} missing or uninitialized; refusing before revealing secret`
         );
       }
-      assertFeePayerRentSafe(feePayerSol.lamports, ATA_RENT_LAMPORTS, estFee, "fee payer");
-      createAtaIx = buildCreateAtaIdempotentIx({
-        payer: feePayerBuf,
-        owner: lock.receiver,
-        mint: lock.mint,
-      });
-    }
-  }
+      if (mintState.hasFreezeAuthority) {
+        stablecoinIssuerFreezeRisk = true;
+        mintFreezeAuthority = mintState.freezeAuthorityB58;
+        warnings.push(
+          `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+        );
+      }
 
-  const claimIx = buildClaimIx({
-    programId: programIdBuf,
-    lockId,
-    secret: secretBuf,
-    receiver: lock.receiver,
-    mint: lock.mint,
-    receiverTokenAccount: lock.isNative ? undefined : receiverAtaB58,
-    receiverWritable: lock.isNative ? true : false,
-  });
+      if (vaultState === null) {
+        throw new UserError(
+          `SPL vault PDA ${vaultPdaB58} does not exist; refusing before revealing secret`
+        );
+      }
+      if (vaultState.isFrozen) {
+        throw new UserError(
+          `refusing claim BEFORE revealing secret: SPL vault PDA ${vaultPdaB58} is FROZEN`
+        );
+      }
+      if (vaultState.state !== SplAccountState.Initialized) {
+        throw new UserError(
+          `refusing claim BEFORE revealing secret: SPL vault PDA ${vaultPdaB58} state is ${vaultState.stateName}, expected Initialized`
+        );
+      }
+      if (!vaultState.mint.equals(lock.mint) || !vaultState.owner.equals(lock.escrowPda)) {
+        throw new UserError(
+          `SPL vault PDA ${vaultPdaB58} mint/owner mismatch; refusing before revealing secret`
+        );
+      }
+      if (vaultState.amount < lock.amount) {
+        throw new UserError(
+          `SPL vault PDA ${vaultPdaB58} balance ${vaultState.amount} < lock.amount ${lock.amount}; refusing before revealing secret`
+        );
+      }
 
-  const signers = separateFeePayer ? [feePayerKp, receiverKp] : [receiverKp];
-  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
-  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
-
-  const exec = await executeSignedTransaction(ctx, {
-    client,
-    send,
-    feePayer: feePayerBuf,
-    signers,
-    skipRemoteSimulation: true, // NEVER simulate Claim remotely (dry-run zero leak + --send no single-RPC veto)!
-    redactSecretLogs: true,
-    emitSignedTxOnDryRun: emitSignedTx,
-    initialPriorityFee: feeChoice.microLamports,
-    maxPriorityFee,
-    maxAttempts,
-    confirmCommitment: commitment,
-    confirmTimeoutMs,
-    confirmPollMs,
-    buildInstructions: ({ priorityFeeMicroLamports }) => {
-      const instructions = [
-        buildSetComputeUnitLimitIx(computeUnits),
-        buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
-      ];
-      if (createAtaIx) instructions.push(createAtaIx);
-      instructions.push(claimIx);
-      return instructions;
-    },
-    checkSettledOnRetry: makeSettledChecker({
-      client,
-      programIdB58,
-      lockId,
-      targetCommitment: commitment,
-      evalState: (current) => {
-        if (current === null) return { settled: false };
-        if (current.status === LockStatus.Claimed) return { settled: true };
-        if (current.status === LockStatus.Refunded) {
-          throw new UserError("lock was refunded on-chain while retrying Claim");
+      if (receiverTaState !== null) {
+        if (receiverTaState.isFrozen) {
+          throw new UserError(
+            `refusing claim BEFORE revealing secret: receiver token account ${receiverAtaB58} is FROZEN`
+          );
         }
-        return { settled: false };
-      },
+        if (receiverTaState.state !== SplAccountState.Initialized) {
+          throw new UserError(
+            `refusing claim BEFORE revealing secret: receiver token account ${receiverAtaB58} state is ${receiverTaState.stateName}, expected Initialized`
+          );
+        }
+        if (!receiverTaState.owner.equals(lock.receiver)) {
+          throw new UserError(
+            `receiver token account ${receiverAtaB58} owner mismatch: expected ${receiverB58}, got ${encodePubkey(receiverTaState.owner)}`
+          );
+        }
+        if (!receiverTaState.mint.equals(lock.mint)) {
+          throw new UserError(
+            `receiver token account ${receiverAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(receiverTaState.mint)}`
+          );
+        }
+        assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
+      } else {
+        if (!receiverTaBuf.equals(canonicalAta)) {
+          throw new UserError(
+            `custom --receiver-ata ${receiverAtaB58} does not exist (only canonical ATA ${encodePubkey(canonicalAta)} can be auto-created); refusing before revealing secret`
+          );
+        }
+        const neededSol = ATA_RENT_LAMPORTS + estFee;
+        if (feePayerSol.lamports < neededSol) {
+          throw new UserError(
+            `receiver ATA ${receiverAtaB58} does not exist and fee payer lacks SOL for ATA rent + tx fee: have ${feePayerSol.lamports}, need at least ${neededSol} (ATA rent ${ATA_RENT_LAMPORTS} + fee ${estFee}); refusing before revealing secret`
+          );
+        }
+        assertFeePayerRentSafe(feePayerSol.lamports, ATA_RENT_LAMPORTS, estFee, "fee payer");
+        createAtaIx = buildCreateAtaIdempotentIx({
+          payer: feePayerBuf,
+          owner: lock.receiver,
+          mint: lock.mint,
+        });
+      }
+    }
+
+    const claimIx = buildClaimIx({
+      programId: programIdBuf,
+      lockId,
+      secret: secretBuf,
+      receiver: lock.receiver,
+      mint: lock.mint,
+      receiverTokenAccount: lock.isNative ? undefined : receiverAtaB58,
+      receiverWritable: lock.isNative ? true : false,
+    });
+
+    const signers = separateFeePayer ? [feePayerKp, receiverKp] : [receiverKp];
+    const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+    const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+    const exec = await executeSignedTransaction(ctx, {
+      client,
+      send,
+      feePayer: feePayerBuf,
+      signers,
+      skipRemoteSimulation: true, // NEVER simulate Claim remotely (dry-run zero leak + --send no single-RPC veto)!
+      redactSecretLogs: true,
+      emitSignedTxOnDryRun: emitSignedTx,
+      initialPriorityFee: feeChoice.microLamports,
+      maxPriorityFee,
+      maxAttempts,
+      confirmCommitment: commitment,
       confirmTimeoutMs,
       confirmPollMs,
-      sleepFn,
-    }),
-    onBeforeRetry: async () => {
-      const retryClock = await client.getConsensusClock({ commitment });
-      const retryMaxNow = BigInt(retryClock.maxUnixTimestamp ?? retryClock.unixTimestamp);
-      if (retryMaxNow >= lock.timelock) {
-        throw new UserError("lock expired while retrying Claim; aborting");
-      }
-      if (!ignoreCutoff && retryMaxNow > cutoffTs) {
-        throw new UserError(
-          `past claim cutoff while retrying Claim: consensus max blockTime ${retryMaxNow} > ${cutoffTs}; aborting`
-        );
-      }
-    },
-  });
+      buildInstructions: ({ priorityFeeMicroLamports }) => {
+        const instructions = [
+          buildSetComputeUnitLimitIx(computeUnits),
+          buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+        ];
+        if (createAtaIx) instructions.push(createAtaIx);
+        instructions.push(claimIx);
+        return instructions;
+      },
+      checkSettledOnRetry: makeSettledChecker({
+        client,
+        programIdB58,
+        lockId,
+        targetCommitment: commitment,
+        evalState: (current) => {
+          if (current === null) return { settled: false };
+          if (current.status === LockStatus.Claimed) return { settled: true };
+          if (current.status === LockStatus.Refunded) {
+            throw new UserError("lock was refunded on-chain while retrying Claim");
+          }
+          return { settled: false };
+        },
+        confirmTimeoutMs,
+        confirmPollMs,
+        sleepFn,
+      }),
+      onBeforeRetry: async () => {
+        const retryClock = await client.getConsensusClock({ commitment });
+        const retryMaxNow = BigInt(retryClock.maxUnixTimestamp ?? retryClock.unixTimestamp);
+        if (retryMaxNow >= lock.timelock) {
+          throw new UserError("lock expired while retrying Claim; aborting");
+        }
+        if (!ignoreCutoff && retryMaxNow > cutoffTs) {
+          throw new UserError(
+            `past claim cutoff while retrying Claim: consensus max blockTime ${retryMaxNow} > ${cutoffTs}; aborting`
+          );
+        }
+      },
+    });
 
-  if (emitSignedTx) {
-    const stderr = (ctx && ctx.stderr) || process.stderr;
-    stderr.write(
-      "warning: --emit-signed-tx writes the signed Claim tx (containing the swap secret) to stdout; do not log or redirect it\n"
-    );
+    if (emitSignedTx) {
+      const stderr = (ctx && ctx.stderr) || process.stderr;
+      stderr.write(
+        "warning: --emit-signed-tx writes the signed Claim tx (containing the swap secret) to stdout; do not log or redirect it\n"
+      );
+    }
+
+    const sanitizedSimulation =
+      exec.simulation && Array.isArray(exec.simulation.logs)
+        ? { ...exec.simulation, logs: redactProgramDataLogs(exec.simulation.logs) }
+        : exec.simulation;
+
+    const out = {
+      dryRun: exec.dryRun,
+      sent: exec.sent,
+      confirmed: exec.confirmed,
+      cluster,
+      action: "claim",
+      program: formatProgramInfo(programInfo),
+      consensusClock: formatClock(clock),
+      lockId: lockIdHex,
+      escrowPda: lock.escrowPdaB58,
+      vaultPda: vaultPdaB58,
+      asset: assetInfo ? assetInfo.asset : "sol",
+      symbol: assetInfo ? assetInfo.symbol : "SOL",
+      mint: encodePubkey(lock.mint),
+      receiver: receiverB58,
+      feePayer: feePayerB58,
+      receiverReadonlySigner: !lock.isNative && separateFeePayer,
+      receiverAta: receiverAtaB58,
+      autoCreateAta: createAtaIx !== null,
+      amountUnits: lock.amount.toString(),
+      amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
+      timelock: lock.timelock.toString(),
+      claimCutoffSecs,
+      lockAddr: lock.lockAddr.toString("hex"),
+      secretHash,
+      computeUnits,
+      signature: exec.signature,
+      txBase64: emitSignedTx && exec.signed ? exec.signed.base64 : null,
+      txBase64Redacted: !emitSignedTx,
+      txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+      instructionCount: createAtaIx ? 4 : 3,
+      recentBlockhash: exec.recentBlockhash,
+      lastValidBlockHeight: exec.lastValidBlockHeight,
+      priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+      maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+      priorityFeeSource: feeChoice.source,
+      simulation: sanitizedSimulation,
+      attempts: exec.attempts,
+      attemptHistory: exec.attemptHistory,
+      stablecoinIssuerFreezeRisk,
+      mintFreezeAuthority,
+      warnings,
+    };
+
+    if (sw) out.swap = formatSwapSummary(sw);
+
+    if (exec.settledViaStateCheck) {
+      out.settledViaStateCheck = true;
+      out.confirmationCommitment = exec.confirmationCommitment;
+    }
+
+    if (!emitSignedTx) {
+      out.note =
+        "txBase64 is redacted because a signed Claim tx carries the swap secret in cleartext; pass --emit-signed-tx on non-file stdout if needed";
+    }
+
+    return out;
+  } finally {
+    zeroizeKeypair(receiverKp);
+    if (feePayerKp && feePayerKp !== receiverKp) {
+      zeroizeKeypair(feePayerKp);
+    }
+    if (secretBuf instanceof Uint8Array) {
+      secretBuf.fill(0);
+    }
   }
-
-  const sanitizedSimulation =
-    exec.simulation && Array.isArray(exec.simulation.logs)
-      ? { ...exec.simulation, logs: redactProgramDataLogs(exec.simulation.logs) }
-      : exec.simulation;
-
-  const out = {
-    dryRun: exec.dryRun,
-    sent: exec.sent,
-    confirmed: exec.confirmed,
-    cluster,
-    action: "claim",
-    program: formatProgramInfo(programInfo),
-    consensusClock: formatClock(clock),
-    lockId: lockIdHex,
-    escrowPda: lock.escrowPdaB58,
-    vaultPda: vaultPdaB58,
-    asset: assetInfo ? assetInfo.asset : "sol",
-    symbol: assetInfo ? assetInfo.symbol : "SOL",
-    mint: encodePubkey(lock.mint),
-    receiver: receiverB58,
-    feePayer: feePayerB58,
-    receiverReadonlySigner: !lock.isNative && separateFeePayer,
-    receiverAta: receiverAtaB58,
-    autoCreateAta: createAtaIx !== null,
-    amountUnits: lock.amount.toString(),
-    amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
-    timelock: lock.timelock.toString(),
-    lockAddr: lock.lockAddr.toString("hex"),
-    secretHash,
-    computeUnits,
-    signature: exec.signature,
-    txBase64: emitSignedTx && exec.signed ? exec.signed.base64 : null,
-    txBase64Redacted: !emitSignedTx,
-    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
-    instructionCount: createAtaIx ? 4 : 3,
-    recentBlockhash: exec.recentBlockhash,
-    lastValidBlockHeight: exec.lastValidBlockHeight,
-    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
-    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
-    priorityFeeSource: feeChoice.source,
-    simulation: sanitizedSimulation,
-    attempts: exec.attempts,
-    attemptHistory: exec.attemptHistory,
-    stablecoinIssuerFreezeRisk,
-    mintFreezeAuthority,
-    warnings,
-  };
-
-  if (exec.settledViaStateCheck) {
-    out.settledViaStateCheck = true;
-    out.confirmationCommitment = exec.confirmationCommitment;
-  }
-
-  if (!emitSignedTx) {
-    out.note =
-      "txBase64 is redacted because a signed Claim tx carries the swap secret in cleartext; pass --emit-signed-tx on non-file stdout if needed";
-  }
-
-  return out;
 }
 
 /**
  * 8. `refund`: build, simulate (dummy-signed on dry-run; live-signed on `--send`), and
  * (only with `--send`) broadcast `[SetComputeUnitPrice, Refund, (optional Close if --and-close)]`.
  */
-async function refund(ctx, args) {
+async function refund(ctx, rawArgs) {
   const fsMod = (ctx && ctx.fs) || nodeFs;
   const env = (ctx && ctx.env) || process.env;
-  const cluster = normalizeCluster(args.cluster, env);
+  const { args, sw, cluster } = bindSwap(rawArgs, "refund", { env, fsMod });
   const warnings = [];
+  if (!sw) warnings.push(NO_SWAP_WARNING);
   const commitment = resolveCommitment(cluster, args.commitment, warnings);
   const send = Boolean(args.send);
+  const allowNoIntent = Boolean(args.allowNoIntent);
   const andClose = Boolean(args.andClose);
   const maxAttempts = parseSafeUint(
     "--max-attempts",
@@ -2632,246 +3576,271 @@ async function refund(ctx, args) {
   const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
   const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
   const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
 
-  const senderKp = loadKeypair(resolveKeyPathArg(args), fsMod);
-  const senderBuf = senderKp.publicKey32;
-  const senderB58 = encodePubkey(senderBuf);
-
-  const client = buildRpcClient(ctx, args, cluster, {
-    maxPriorityFeeMicroLamports: maxPriorityFee,
+  assertSwapPendingIntent(sw, "refund", {
+    lockId,
+    escrowPdaBuf,
+    timelock: parsedParams && parsedParams.timelock !== undefined ? parsedParams.timelock : null,
+    send,
+    allowNoIntent,
+    warnings,
   });
 
-  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
-  if (programInfo.warning) warnings.push(programInfo.warning);
+  const { kp: senderKp, keyLabel } = await resolveKeypair(ctx, args, fsMod);
+  try {
+    const senderBuf = senderKp.publicKey32;
+    const senderB58 = encodePubkey(senderBuf);
 
-  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
-  if (lock === null) {
-    throw new UserError(`escrow lock ${lockIdHex} does not exist on-chain`);
-  }
-  assertLockMatchesParams(lock, parsedParams);
+    assertSignerMatchesSwap(sw, "refund", senderBuf, keyLabel);
 
-  if (!senderBuf.equals(lock.sender)) {
-    throw new UserError(
-      `key mismatch: --key pubkey ${senderB58} is not lock.sender (${encodePubkey(lock.sender)})`
-    );
-  }
-  if (lock.status !== LockStatus.Open) {
-    throw new UserError(
-      `refusing refund: lock ${lockIdHex} status is ${lock.statusName}, expected Open`
-    );
-  }
+    const client = buildRpcClient(ctx, args, cluster, {
+      maxPriorityFeeMicroLamports: maxPriorityFee,
+    });
 
-  // Maturity gate using conservative minUnixTimestamp: minNow >= lock.timelock
-  const clock = await client.getConsensusClock({ commitment });
-  const minNow = BigInt(clock.minUnixTimestamp ?? clock.unixTimestamp);
-  if (minNow < lock.timelock) {
-    throw new UserError(
-      `too early to refund: consensus min blockTime ${minNow} < timelock ${lock.timelock} (${lock.timelock - minNow}s remaining)`
-    );
-  }
+    const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+    if (programInfo.warning) warnings.push(programInfo.warning);
 
-  const assetInfo = lookupAssetByMint(cluster, lock.mint);
-  let senderAtaB58 = null;
-  let vaultPdaB58 = null;
-  let stablecoinIssuerFreezeRisk = false;
-  let mintFreezeAuthority = null;
-
-  if (lock.isNative) {
-    if (args.senderAta !== undefined) {
-      throw new UserError("--sender-ata must not be provided for Native SOL refund");
+    const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+    if (lock === null) {
+      throw new UserError(`escrow lock ${lockIdHex} does not exist on-chain`);
     }
-  } else {
-    if (!assetInfo) {
+    assertLockMatchesParams(lock, parsedParams);
+    assertSwapPendingIntent(sw, "refund", {
+      lockId,
+      escrowPdaBuf,
+      timelock: lock.timelock,
+      send,
+      allowNoIntent,
+      warnings: null,
+    });
+
+    if (!senderBuf.equals(lock.sender)) {
       throw new UserError(
-        `refusing refund: on-chain lock.mint ${encodePubkey(lock.mint)} is not allowlisted on ${cluster}`
+        `key mismatch: ${keyLabel} pubkey ${senderB58} is not lock.sender (${encodePubkey(lock.sender)})`
       );
     }
-    const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdBuf, lockId);
-    vaultPdaB58 = encodePubkey(vaultPdaBuf);
+    if (lock.status !== LockStatus.Open) {
+      throw new UserError(
+        `refusing refund: lock ${lockIdHex} status is ${lock.statusName}, expected Open`
+      );
+    }
 
-    const derivedAta = findAssociatedTokenAddressSync(lock.sender, lock.mint).pubkey;
-    const senderTaBuf = args.senderAta
-      ? parsePubkeyArg("--sender-ata", args.senderAta)
-      : derivedAta;
-    senderAtaB58 = encodePubkey(senderTaBuf);
+    // Maturity gate using conservative minUnixTimestamp: minNow >= lock.timelock
+    const clock = await client.getConsensusClock({ commitment });
+    const minNow = BigInt(clock.minUnixTimestamp ?? clock.unixTimestamp);
+    if (minNow < lock.timelock) {
+      throw new UserError(
+        `too early to refund: consensus min blockTime ${minNow} < timelock ${lock.timelock} (${lock.timelock - minNow}s remaining)`
+      );
+    }
 
-    const [mintState, vaultState, senderTaState] = await Promise.all([
-      client.getSplMintState(lock.mint, { commitment }),
-      client.getSplAccountState(vaultPdaB58, { commitment }),
-      client.getSplAccountState(senderAtaB58, { commitment }),
+    const assetInfo = lookupAssetByMint(cluster, lock.mint);
+    let senderAtaB58 = null;
+    let vaultPdaB58 = null;
+    let stablecoinIssuerFreezeRisk = false;
+    let mintFreezeAuthority = null;
+
+    if (lock.isNative) {
+      if (args.senderAta !== undefined) {
+        throw new UserError("--sender-ata must not be provided for Native SOL refund");
+      }
+    } else {
+      if (!assetInfo) {
+        throw new UserError(
+          `refusing refund: on-chain lock.mint ${encodePubkey(lock.mint)} is not allowlisted on ${cluster}`
+        );
+      }
+      const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdBuf, lockId);
+      vaultPdaB58 = encodePubkey(vaultPdaBuf);
+
+      const derivedAta = findAssociatedTokenAddressSync(lock.sender, lock.mint).pubkey;
+      const senderTaBuf = args.senderAta
+        ? parsePubkeyArg("--sender-ata", args.senderAta)
+        : derivedAta;
+      senderAtaB58 = encodePubkey(senderTaBuf);
+
+      const [mintState, vaultState, senderTaState] = await Promise.all([
+        client.getSplMintState(lock.mint, { commitment }),
+        client.getSplAccountState(vaultPdaB58, { commitment }),
+        client.getSplAccountState(senderAtaB58, { commitment }),
+      ]);
+
+      if (mintState === null || !mintState.isInitialized) {
+        throw new UserError(`SPL mint ${encodePubkey(lock.mint)} missing or uninitialized`);
+      }
+      if (mintState.hasFreezeAuthority) {
+        stablecoinIssuerFreezeRisk = true;
+        mintFreezeAuthority = mintState.freezeAuthorityB58;
+        warnings.push(
+          `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+        );
+      }
+      if (vaultState === null) {
+        throw new UserError(`SPL vault PDA ${vaultPdaB58} does not exist`);
+      }
+      if (vaultState.isFrozen) {
+        throw new UserError(`refusing refund: SPL vault PDA ${vaultPdaB58} is FROZEN`);
+      }
+      if (vaultState.state !== SplAccountState.Initialized) {
+        throw new UserError(
+          `refusing refund: SPL vault PDA ${vaultPdaB58} state is ${vaultState.stateName}, expected Initialized`
+        );
+      }
+      if (!vaultState.mint.equals(lock.mint) || !vaultState.owner.equals(lock.escrowPda)) {
+        throw new UserError(
+          `refusing refund: SPL vault PDA ${vaultPdaB58} mint/owner mismatch`
+        );
+      }
+      if (vaultState.amount < lock.amount) {
+        throw new UserError(
+          `refusing refund: SPL vault PDA ${vaultPdaB58} balance ${vaultState.amount} < lock.amount ${lock.amount}`
+        );
+      }
+      if (senderTaState === null) {
+        throw new UserError(`sender token account ${senderAtaB58} does not exist`);
+      }
+      if (senderTaState.isFrozen) {
+        throw new UserError(`refusing refund: sender token account ${senderAtaB58} is FROZEN`);
+      }
+      if (senderTaState.state !== SplAccountState.Initialized) {
+        throw new UserError(
+          `refusing refund: sender token account ${senderAtaB58} state is ${senderTaState.stateName}, expected Initialized`
+        );
+      }
+      if (!senderTaState.owner.equals(lock.sender)) {
+        throw new UserError(
+          `sender token account ${senderAtaB58} owner mismatch: expected ${senderB58}, got ${encodePubkey(senderTaState.owner)}`
+        );
+      }
+      if (!senderTaState.mint.equals(lock.mint)) {
+        throw new UserError(
+          `sender token account ${senderAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(senderTaState.mint)}`
+        );
+      }
+    }
+
+    const [feeChoice, senderSol] = await Promise.all([
+      resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
+        programIdB58,
+        lock.escrowPdaB58,
+      ]),
+      client.getBalance(senderB58, { commitment }),
     ]);
 
-    if (mintState === null || !mintState.isInitialized) {
-      throw new UserError(`SPL mint ${encodePubkey(lock.mint)} missing or uninitialized`);
-    }
-    if (mintState.hasFreezeAuthority) {
-      stablecoinIssuerFreezeRisk = true;
-      mintFreezeAuthority = mintState.freezeAuthorityB58;
-      warnings.push(
-        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
-      );
-    }
-    if (vaultState === null) {
-      throw new UserError(`SPL vault PDA ${vaultPdaB58} does not exist`);
-    }
-    if (vaultState.isFrozen) {
-      throw new UserError(`refusing refund: SPL vault PDA ${vaultPdaB58} is FROZEN`);
-    }
-    if (vaultState.state !== SplAccountState.Initialized) {
-      throw new UserError(
-        `refusing refund: SPL vault PDA ${vaultPdaB58} state is ${vaultState.stateName}, expected Initialized`
-      );
-    }
-    if (!vaultState.mint.equals(lock.mint) || !vaultState.owner.equals(lock.escrowPda)) {
-      throw new UserError(
-        `refusing refund: SPL vault PDA ${vaultPdaB58} mint/owner mismatch`
-      );
-    }
-    if (vaultState.amount < lock.amount) {
-      throw new UserError(
-        `refusing refund: SPL vault PDA ${vaultPdaB58} balance ${vaultState.amount} < lock.amount ${lock.amount}`
-      );
-    }
-    if (senderTaState === null) {
-      throw new UserError(`sender token account ${senderAtaB58} does not exist`);
-    }
-    if (senderTaState.isFrozen) {
-      throw new UserError(`refusing refund: sender token account ${senderAtaB58} is FROZEN`);
-    }
-    if (senderTaState.state !== SplAccountState.Initialized) {
-      throw new UserError(
-        `refusing refund: sender token account ${senderAtaB58} state is ${senderTaState.stateName}, expected Initialized`
-      );
-    }
-    if (!senderTaState.owner.equals(lock.sender)) {
-      throw new UserError(
-        `sender token account ${senderAtaB58} owner mismatch: expected ${senderB58}, got ${encodePubkey(senderTaState.owner)}`
-      );
-    }
-    if (!senderTaState.mint.equals(lock.mint)) {
-      throw new UserError(
-        `sender token account ${senderAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(senderTaState.mint)}`
-      );
-    }
-  }
+    const estFee = estimateTxFeeLamports(
+      andClose ? DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE : DEFAULT_REFUND_CU_ESTIMATE,
+      feeChoice.microLamports,
+      1
+    );
+    assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
 
-  const [feeChoice, senderSol] = await Promise.all([
-    resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
-      programIdB58,
-      lock.escrowPdaB58,
-    ]),
-    client.getBalance(senderB58, { commitment }),
-  ]);
-
-  const estFee = estimateTxFeeLamports(
-    andClose ? DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE : DEFAULT_REFUND_CU_ESTIMATE,
-    feeChoice.microLamports,
-    1
-  );
-  assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
-
-  const refundIx = buildRefundIx({
-    programId: programIdBuf,
-    lockId,
-    sender: lock.sender,
-    mint: lock.mint,
-    senderTokenAccount: lock.isNative ? undefined : senderAtaB58,
-  });
-  const closeIx = andClose
-    ? buildCloseIx({ programId: programIdBuf, lockId, sender: lock.sender })
-    : null;
-
-  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
-  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
-  const stderr = (ctx && ctx.stderr) || process.stderr;
-
-  const exec = await executeSignedTransaction(ctx, {
-    client,
-    send,
-    feePayer: senderBuf,
-    signers: [senderKp],
-    initialPriorityFee: feeChoice.microLamports,
-    maxPriorityFee,
-    maxAttempts,
-    confirmCommitment: commitment,
-    confirmTimeoutMs,
-    confirmPollMs,
-    buildInstructions: ({ priorityFeeMicroLamports }) => {
-      const instructions = [buildSetComputeUnitPriceIx(priorityFeeMicroLamports), refundIx];
-      if (closeIx) instructions.push(closeIx);
-      return instructions;
-    },
-    checkSettledOnRetry: makeSettledChecker({
-      client,
-      programIdB58,
+    const refundIx = buildRefundIx({
+      programId: programIdBuf,
       lockId,
-      targetCommitment: commitment,
-      evalState: (current) => {
-        if (current === null) {
-          return { settled: andClose };
-        }
-        if (current.status === LockStatus.Refunded) {
-          if (andClose) {
-            const msg =
-              "WARNING: lock is already Refunded on-chain, but escrow_pda is NOT yet Closed (--and-close incomplete); run `close` to reclaim rent";
-            warnings.push(msg);
-            stderr.write(msg + "\n");
-            throw new UserError(msg);
-          }
-          return { settled: true };
-        }
-        if (current.status === LockStatus.Claimed) {
-          throw new UserError("lock was claimed on-chain while retrying Refund");
-        }
-        return { settled: false };
-      },
+      sender: lock.sender,
+      mint: lock.mint,
+      senderTokenAccount: lock.isNative ? undefined : senderAtaB58,
+    });
+    const closeIx = andClose
+      ? buildCloseIx({ programId: programIdBuf, lockId, sender: lock.sender })
+      : null;
+
+    const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+    const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+    const stderr = (ctx && ctx.stderr) || process.stderr;
+
+    const exec = await executeSignedTransaction(ctx, {
+      client,
+      send,
+      feePayer: senderBuf,
+      signers: [senderKp],
+      initialPriorityFee: feeChoice.microLamports,
+      maxPriorityFee,
+      maxAttempts,
+      confirmCommitment: commitment,
       confirmTimeoutMs,
       confirmPollMs,
-      sleepFn,
-    }),
-  });
+      buildInstructions: ({ priorityFeeMicroLamports }) => {
+        const instructions = [buildSetComputeUnitPriceIx(priorityFeeMicroLamports), refundIx];
+        if (closeIx) instructions.push(closeIx);
+        return instructions;
+      },
+      checkSettledOnRetry: makeSettledChecker({
+        client,
+        programIdB58,
+        lockId,
+        targetCommitment: commitment,
+        evalState: (current) => {
+          if (current === null) {
+            return { settled: andClose };
+          }
+          if (current.status === LockStatus.Refunded) {
+            if (andClose) {
+              const msg =
+                "WARNING: lock is already Refunded on-chain, but escrow_pda is NOT yet Closed (--and-close incomplete); run `close` to reclaim rent";
+              warnings.push(msg);
+              stderr.write(msg + "\n");
+              throw new UserError(msg);
+            }
+            return { settled: true };
+          }
+          if (current.status === LockStatus.Claimed) {
+            throw new UserError("lock was claimed on-chain while retrying Refund");
+          }
+          return { settled: false };
+        },
+        confirmTimeoutMs,
+        confirmPollMs,
+        sleepFn,
+      }),
+    });
 
-  const out = {
-    dryRun: exec.dryRun,
-    sent: exec.sent,
-    confirmed: exec.confirmed,
-    cluster,
-    action: "refund",
-    andClose,
-    instructionCount: closeIx ? 3 : 2,
-    program: formatProgramInfo(programInfo),
-    consensusClock: formatClock(clock),
-    lockId: lockIdHex,
-    escrowPda: lock.escrowPdaB58,
-    vaultPda: vaultPdaB58,
-    asset: assetInfo ? assetInfo.asset : "sol",
-    symbol: assetInfo ? assetInfo.symbol : "SOL",
-    mint: encodePubkey(lock.mint),
-    sender: senderB58,
-    senderAta: senderAtaB58,
-    amountUnits: lock.amount.toString(),
-    amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
-    timelock: lock.timelock.toString(),
-    signature: exec.signature,
-    txBase64: exec.signed ? exec.signed.base64 : null,
-    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
-    recentBlockhash: exec.recentBlockhash,
-    lastValidBlockHeight: exec.lastValidBlockHeight,
-    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
-    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
-    priorityFeeSource: feeChoice.source,
-    simulation: exec.simulation,
-    attempts: exec.attempts,
-    attemptHistory: exec.attemptHistory,
-    stablecoinIssuerFreezeRisk,
-    mintFreezeAuthority,
-    warnings,
-  };
-  if (exec.settledViaStateCheck) {
-    out.settledViaStateCheck = true;
-    out.confirmationCommitment = exec.confirmationCommitment;
+    const out = {
+      dryRun: exec.dryRun,
+      sent: exec.sent,
+      confirmed: exec.confirmed,
+      cluster,
+      action: "refund",
+      andClose,
+      instructionCount: closeIx ? 3 : 2,
+      program: formatProgramInfo(programInfo),
+      consensusClock: formatClock(clock),
+      lockId: lockIdHex,
+      escrowPda: lock.escrowPdaB58,
+      vaultPda: vaultPdaB58,
+      asset: assetInfo ? assetInfo.asset : "sol",
+      symbol: assetInfo ? assetInfo.symbol : "SOL",
+      mint: encodePubkey(lock.mint),
+      sender: senderB58,
+      senderAta: senderAtaB58,
+      amountUnits: lock.amount.toString(),
+      amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
+      timelock: lock.timelock.toString(),
+      signature: exec.signature,
+      txBase64: exec.signed ? exec.signed.base64 : null,
+      txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+      recentBlockhash: exec.recentBlockhash,
+      lastValidBlockHeight: exec.lastValidBlockHeight,
+      priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+      maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+      priorityFeeSource: feeChoice.source,
+      simulation: exec.simulation,
+      attempts: exec.attempts,
+      attemptHistory: exec.attemptHistory,
+      stablecoinIssuerFreezeRisk,
+      mintFreezeAuthority,
+      warnings,
+    };
+    if (sw) out.swap = formatSwapSummary(sw);
+    if (exec.settledViaStateCheck) {
+      out.settledViaStateCheck = true;
+      out.confirmationCommitment = exec.confirmationCommitment;
+    }
+    return out;
+  } finally {
+    zeroizeKeypair(senderKp);
   }
-  return out;
 }
 
 /**
@@ -2879,13 +3848,15 @@ async function refund(ctx, args) {
  * (only with `--send`) broadcast `[SetComputeUnitPrice, Close]`, reclaiming 100% of remaining
  * `escrow_pda` lamports to `sender`.
  */
-async function close(ctx, args) {
+async function close(ctx, rawArgs) {
   const fsMod = (ctx && ctx.fs) || nodeFs;
   const env = (ctx && ctx.env) || process.env;
-  const cluster = normalizeCluster(args.cluster, env);
+  const { args, sw, cluster } = bindSwap(rawArgs, "close", { env, fsMod });
   const warnings = [];
+  if (!sw) warnings.push(NO_SWAP_WARNING);
   const commitment = resolveCommitment(cluster, args.commitment, warnings);
   const send = Boolean(args.send);
+  const allowNoIntent = Boolean(args.allowNoIntent);
   const maxAttempts = parseSafeUint(
     "--max-attempts",
     args.maxAttempts !== undefined ? args.maxAttempts : DEFAULT_MAX_SEND_ATTEMPTS,
@@ -2895,114 +3866,139 @@ async function close(ctx, args) {
   const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
   const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
   const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
 
-  const senderKp = loadKeypair(resolveKeyPathArg(args), fsMod);
-  const senderBuf = senderKp.publicKey32;
-  const senderB58 = encodePubkey(senderBuf);
-
-  const client = buildRpcClient(ctx, args, cluster, {
-    maxPriorityFeeMicroLamports: maxPriorityFee,
-  });
-
-  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
-  if (programInfo.warning) warnings.push(programInfo.warning);
-
-  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
-  if (lock === null) {
-    throw new UserError(
-      `escrow lock ${lockIdHex} does not exist on-chain (already closed or never initialized)`
-    );
-  }
-  assertLockMatchesParams(lock, parsedParams);
-
-  if (!senderBuf.equals(lock.sender)) {
-    throw new UserError(
-      `key mismatch: --key pubkey ${senderB58} is not lock.sender (${encodePubkey(lock.sender)}); only sender can close escrow_pda`
-    );
-  }
-  if (lock.status !== LockStatus.Claimed && lock.status !== LockStatus.Refunded) {
-    throw new UserError(
-      `refusing close: lock ${lockIdHex} status is ${lock.statusName} (must be Claimed or Refunded; never close an Open lock)`
-    );
-  }
-
-  const [feeChoice, senderSol] = await Promise.all([
-    resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
-      programIdB58,
-      lock.escrowPdaB58,
-    ]),
-    client.getBalance(senderB58, { commitment }),
-  ]);
-
-  const estFee = estimateTxFeeLamports(DEFAULT_CLOSE_CU_ESTIMATE, feeChoice.microLamports, 1);
-  assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
-
-  const closeIx = buildCloseIx({
-    programId: programIdBuf,
+  assertSwapPendingIntent(sw, "close", {
     lockId,
-    sender: lock.sender,
+    escrowPdaBuf,
+    timelock: parsedParams && parsedParams.timelock !== undefined ? parsedParams.timelock : null,
+    send,
+    allowNoIntent,
+    warnings,
   });
 
-  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
-  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+  const { kp: senderKp, keyLabel } = await resolveKeypair(ctx, args, fsMod);
+  try {
+    const senderBuf = senderKp.publicKey32;
+    const senderB58 = encodePubkey(senderBuf);
 
-  const exec = await executeSignedTransaction(ctx, {
-    client,
-    send,
-    feePayer: senderBuf,
-    signers: [senderKp],
-    initialPriorityFee: feeChoice.microLamports,
-    maxPriorityFee,
-    maxAttempts,
-    confirmCommitment: commitment,
-    confirmTimeoutMs,
-    confirmPollMs,
-    buildInstructions: ({ priorityFeeMicroLamports }) => [
-      buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
-      closeIx,
-    ],
-    checkSettledOnRetry: makeSettledChecker({
-      client,
-      programIdB58,
+    assertSignerMatchesSwap(sw, "close", senderBuf, keyLabel);
+
+    const client = buildRpcClient(ctx, args, cluster, {
+      maxPriorityFeeMicroLamports: maxPriorityFee,
+    });
+
+    const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+    if (programInfo.warning) warnings.push(programInfo.warning);
+
+    const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+    if (lock === null) {
+      throw new UserError(
+        `escrow lock ${lockIdHex} does not exist on-chain (already closed or never initialized)`
+      );
+    }
+    assertLockMatchesParams(lock, parsedParams);
+    assertSwapPendingIntent(sw, "close", {
       lockId,
-      targetCommitment: commitment,
-      evalState: (current) => ({ settled: current === null }),
+      escrowPdaBuf,
+      timelock: lock.timelock,
+      send,
+      allowNoIntent,
+      warnings: null,
+    });
+
+    if (!senderBuf.equals(lock.sender)) {
+      throw new UserError(
+        `key mismatch: ${keyLabel} pubkey ${senderB58} is not lock.sender (${encodePubkey(lock.sender)}); only sender can close escrow_pda`
+      );
+    }
+    if (lock.status !== LockStatus.Claimed && lock.status !== LockStatus.Refunded) {
+      throw new UserError(
+        `refusing close: lock ${lockIdHex} status is ${lock.statusName} (must be Claimed or Refunded; never close an Open lock)`
+      );
+    }
+
+    const [feeChoice, senderSol] = await Promise.all([
+      resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
+        programIdB58,
+        lock.escrowPdaB58,
+      ]),
+      client.getBalance(senderB58, { commitment }),
+    ]);
+
+    const estFee = estimateTxFeeLamports(DEFAULT_CLOSE_CU_ESTIMATE, feeChoice.microLamports, 1);
+    assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
+
+    const closeIx = buildCloseIx({
+      programId: programIdBuf,
+      lockId,
+      sender: lock.sender,
+    });
+
+    const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+    const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+    const exec = await executeSignedTransaction(ctx, {
+      client,
+      send,
+      feePayer: senderBuf,
+      signers: [senderKp],
+      initialPriorityFee: feeChoice.microLamports,
+      maxPriorityFee,
+      maxAttempts,
+      confirmCommitment: commitment,
       confirmTimeoutMs,
       confirmPollMs,
-      sleepFn,
-    }),
-  });
+      buildInstructions: ({ priorityFeeMicroLamports }) => [
+        buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+        closeIx,
+      ],
+      checkSettledOnRetry: makeSettledChecker({
+        client,
+        programIdB58,
+        lockId,
+        targetCommitment: commitment,
+        evalState: (current) => ({ settled: current === null }),
+        confirmTimeoutMs,
+        confirmPollMs,
+        sleepFn,
+      }),
+    });
 
-  const out = {
-    dryRun: exec.dryRun,
-    sent: exec.sent,
-    confirmed: exec.confirmed,
-    cluster,
-    action: "close",
-    program: formatProgramInfo(programInfo),
-    lockId: lockIdHex,
-    escrowPda: lock.escrowPdaB58,
-    previousStatus: lock.statusName,
-    sender: senderB58,
-    escrowLamportsReclaimed: lock.lamports.toString(),
-    signature: exec.signature,
-    txBase64: exec.signed ? exec.signed.base64 : null,
-    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
-    recentBlockhash: exec.recentBlockhash,
-    lastValidBlockHeight: exec.lastValidBlockHeight,
-    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
-    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
-    priorityFeeSource: feeChoice.source,
-    simulation: exec.simulation,
-    attempts: exec.attempts,
-    attemptHistory: exec.attemptHistory,
-    warnings,
-  };
-  if (exec.settledViaStateCheck) {
-    out.settledViaStateCheck = true;
-    out.confirmationCommitment = exec.confirmationCommitment;
+    const out = {
+      dryRun: exec.dryRun,
+      sent: exec.sent,
+      confirmed: exec.confirmed,
+      cluster,
+      action: "close",
+      program: formatProgramInfo(programInfo),
+      lockId: lockIdHex,
+      escrowPda: lock.escrowPdaB58,
+      previousStatus: lock.statusName,
+      sender: senderB58,
+      escrowLamportsReclaimed: lock.lamports.toString(),
+      signature: exec.signature,
+      txBase64: exec.signed ? exec.signed.base64 : null,
+      txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+      recentBlockhash: exec.recentBlockhash,
+      lastValidBlockHeight: exec.lastValidBlockHeight,
+      priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+      maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+      priorityFeeSource: feeChoice.source,
+      simulation: exec.simulation,
+      attempts: exec.attempts,
+      attemptHistory: exec.attemptHistory,
+      warnings,
+    };
+    if (sw) out.swap = formatSwapSummary(sw);
+    if (exec.settledViaStateCheck) {
+      out.settledViaStateCheck = true;
+      out.confirmationCommitment = exec.confirmationCommitment;
+    }
+    return out;
+  } finally {
+    zeroizeKeypair(senderKp);
   }
-  return out;
 }
 
 /**
@@ -3062,8 +4058,10 @@ const TX_SEND_FLAGS = {
 };
 
 const SPECS = nullProtoMap({
-  keygen: Object.freeze({ flags: nullProtoMap({ out: "v", force: "b" }) }),
-  address: Object.freeze({ flags: nullProtoMap({ key: "v", "key-file": "v" }) }),
+  keygen: Object.freeze({ flags: nullProtoMap({ out: "v", force: "b", stdout: "b" }) }),
+  address: Object.freeze({
+    flags: nullProtoMap({ key: "v", "key-file": "v", "key-stdin": "b", expect: "v" }),
+  }),
   balance: Object.freeze({
     flags: nullProtoMap({ ...RPC_FLAGS, address: "v", key: "v", "key-file": "v", asset: "v" }),
     positional: "address",
@@ -3072,6 +4070,7 @@ const SPECS = nullProtoMap({
     flags: nullProtoMap({
       ...RPC_FLAGS,
       ...LOCK_QUERY_FLAGS,
+      swap: "v",
       "claim-cutoff-secs": "v",
       "print-secret": "b",
     }),
@@ -3080,6 +4079,7 @@ const SPECS = nullProtoMap({
     flags: nullProtoMap({
       ...RPC_FLAGS,
       ...LOCK_QUERY_FLAGS,
+      swap: "v",
       "claim-cutoff-secs": "v",
       "print-secret": "b",
       "interval-secs": "v",
@@ -3093,8 +4093,11 @@ const SPECS = nullProtoMap({
     flags: nullProtoMap({
       ...RPC_FLAGS,
       ...TX_SEND_FLAGS,
+      swap: "v",
+      "allow-no-intent": "b",
       key: "v",
       "key-file": "v",
+      "key-stdin": "b",
       "program-id": "v",
       receiver: "v",
       asset: "v",
@@ -3110,8 +4113,11 @@ const SPECS = nullProtoMap({
       ...RPC_FLAGS,
       ...LOCK_QUERY_FLAGS,
       ...TX_SEND_FLAGS,
+      swap: "v",
+      "allow-no-intent": "b",
       key: "v",
       "key-file": "v",
+      "key-stdin": "b",
       "fee-payer-key": "v",
       "secret-file": "v",
       "receiver-ata": "v",
@@ -3126,8 +4132,11 @@ const SPECS = nullProtoMap({
       ...RPC_FLAGS,
       ...LOCK_QUERY_FLAGS,
       ...TX_SEND_FLAGS,
+      swap: "v",
+      "allow-no-intent": "b",
       key: "v",
       "key-file": "v",
+      "key-stdin": "b",
       "sender-ata": "v",
       "and-close": "b",
     }),
@@ -3137,8 +4146,11 @@ const SPECS = nullProtoMap({
       ...RPC_FLAGS,
       ...LOCK_QUERY_FLAGS,
       ...TX_SEND_FLAGS,
+      swap: "v",
+      "allow-no-intent": "b",
       key: "v",
       "key-file": "v",
+      "key-stdin": "b",
     }),
   }),
   "check-program": Object.freeze({
@@ -3169,8 +4181,8 @@ function formatHelp() {
     "  node sol/scripts/live.js <command> [flags]",
     "",
     "Commands:",
-    "  keygen          Generate a fresh Ed25519 Solana JSON keypair (mode 0600, atomic --force overwrite)",
-    "  address         Print canonical Base58 public key for --key FILE",
+    "  keygen          Generate a fresh Ed25519 Solana keypair (--out FILE mode 0600, or --stdout pipe)",
+    "  address         Print canonical Base58 public key for --key FILE or --key-stdin [--expect BASE58]",
     "  balance         Dual-RPC SOL balance (+ optional --asset usdt|usdc ATA balance & frozen status)",
     "  status          Dual-RPC consensus clock, program immutability, escrow lock, SPL vault & reveal status",
     "  watch           Poll dual-RPC getEscrowLock until Claimed (Poseidon2b-verified), Refunded, or timeout",
@@ -3181,6 +4193,9 @@ function formatHelp() {
     "  check-program   Verify dual-RPC cluster genesis hash and HTLC program immutability",
     "",
     "Common flags:",
+    "  --swap FILE                     Bind read-only to a swap-cli Solana swap file (never modified)",
+    "  --key-stdin                     Read Ed25519 key (64-hex seed or 64-byte JSON array) from non-TTY stdin",
+    "  --allow-no-intent               Permit --send with --swap FILE when pending_intent is absent",
     "  --cluster devnet|mainnet-beta   Target Solana cluster (default: devnet)",
     "  --rpc URL [--rpc URL2]          Dual-RPC endpoints (or SOL_RPC_URL / SOL_RPC_URL_2 / SOL_RPC_URLS)",
     "  --program-id BASE58             HTLC program ID (or SOL_HTLC_PROGRAM_ID; required on mainnet-beta)",
@@ -3189,6 +4204,7 @@ function formatHelp() {
     "",
     "Safety rules:",
     "  - NEVER pass swap secrets on argv (--secret/--preimage/--s/--x are refused); use --secret-file or stdin.",
+    "  - On claim with --key-stdin, secret MUST come from --secret-file (never both on stdin).",
     "  - Dry-run claim NEVER transmits secret or live-signed tx to any remote RPC.",
     "  - Dry-run lock/refund/close simulate only non-broadcastable dummy-signed transactions.",
     "  - Durable nonces (--durable-nonce / --nonce-account) are forbidden (audit INFO-1).",
@@ -3325,7 +4341,9 @@ async function runCli(argv, opts = {}) {
     fetchFn: opts.fetchFn,
     rpcClient: opts.rpcClient,
     stdin: opts.stdin,
+    stdinStream: opts.stdinStream,
     stdinIsTTY: opts.stdinIsTTY,
+    stdoutIsTTY: opts.stdoutIsTTY,
     stdout,
     stderr,
     env: opts.env || process.env,
@@ -3372,7 +4390,16 @@ module.exports = {
   // Guards & helpers
   UserError,
   loadKeypair,
+  parseKeypairText,
+  resolveKeypair,
+  readStdinLimited,
+  readStdinKey,
   readSecret,
+  readSolSwapFile,
+  bindSwap,
+  resolveClaimCutoffSecs,
+  assertSignerMatchesSwap,
+  assertSwapPendingIntent,
   resolveAsset,
   lookupAssetByMint,
   assertStdoutNotFile,
@@ -3401,6 +4428,15 @@ module.exports = {
   ATA_RENT_LAMPORTS,
   BASE_TX_FEE_LAMPORTS,
   MAX_STDIN_SECRET_BYTES,
+  MAX_STDIN_KEY_BYTES,
+  SOL_SWAP_FILE_VERSION,
+  SOL_SWAP_FILE_CHAIN,
+  NO_SWAP_WARNING,
+  SOL_PHASES,
+  SOL_INTENT_KINDS,
+  SOL_PROFILE_CLUSTER,
+  SOL_PROFILE_CLAIM_CUTOFF_SECS,
+  SWAP_REFUSED_PHASES,
   DEFAULT_RPC_ENDPOINTS,
   CLUSTER_ASSETS,
 };

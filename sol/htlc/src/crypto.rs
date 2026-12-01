@@ -3,7 +3,10 @@
 //! `sha256_slices` hashes the concatenation of arbitrarily many byte slices in streaming mode,
 //! matching Solana's `sol_sha256` syscall byte-for-byte.
 
-use crate::constants::{Pubkey, LOCK_ID_DOMAIN};
+use crate::constants::{
+    Pubkey, ASSOCIATED_TOKEN_PROGRAM_ID, LOCK_ID_DOMAIN, MAX_PDA_SEEDS, MAX_PDA_SEED_LEN,
+    PDA_MARKER, SPL_TOKEN_PROGRAM_ID,
+};
 
 /// Exact byte length of the `lock_id` SHA-256 preimage:
 /// `16 (domain) + 32 (sender) + 32 (receiver) + 32 (mint) + 8 (amount LE) + 32 (lock_addr) + 8 (timelock LE) = 160`.
@@ -217,5 +220,322 @@ pub fn compute_lock_id(
         amount,
         lock_addr,
         timelock,
+    )
+}
+
+// ------------------------------------------------------------------ Ed25519 Curve Check & PDA/ATA
+
+/// 51-bit limb mask for radix-2^51 arithmetic modulo `p = 2^255 - 19`.
+const MASK51: u64 = (1u64 << 51) - 1;
+
+/// Twisted Edwards constant `d = -121665 * 121666^(-1) mod (2^255 - 19)` in little-endian bytes.
+/// Big-endian hex: `0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3`.
+const EDWARDS_D_BYTES: [u8; 32] = [
+    0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00,
+    0x98, 0xe8, 0x79, 0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52,
+];
+
+/// Field element in `F_p`, `p = 2^255 - 19`, represented in radix-2^51 canonical form `[u64; 5]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fe([u64; 5]);
+
+impl Fe {
+    const ZERO: Self = Self([0, 0, 0, 0, 0]);
+    const ONE: Self = Self([1, 0, 0, 0, 0]);
+
+    #[inline]
+    const fn load8_le(bytes: &[u8; 32], off: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    }
+
+    /// Decode a little-endian 32-byte coordinate clearing bit 255 and reducing canonically `mod p`,
+    /// matching `curve25519-dalek` `FieldElement51::from_bytes`.
+    #[inline]
+    const fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let h0 = Self::load8_le(bytes, 0) & MASK51;
+        let h1 = (Self::load8_le(bytes, 6) >> 3) & MASK51;
+        let h2 = (Self::load8_le(bytes, 12) >> 6) & MASK51;
+        let h3 = (Self::load8_le(bytes, 19) >> 1) & MASK51;
+        // Bits 204..255; `& MASK51` clears bit 255 identically to `bytes[31] & 0x7f`.
+        let h4 = (Self::load8_le(bytes, 24) >> 12) & MASK51;
+        Self([h0, h1, h2, h3, h4]).reduce()
+    }
+
+    /// Canonical reduction into `[0, p - 1]` (all limbs `< 2^51`, value `< 2^255 - 19`).
+    #[inline]
+    const fn reduce(self) -> Self {
+        let mut h = self.0;
+        let c0 = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c0;
+        let c1 = h[1] >> 51;
+        h[1] &= MASK51;
+        h[2] += c1;
+        let c2 = h[2] >> 51;
+        h[2] &= MASK51;
+        h[3] += c2;
+        let c3 = h[3] >> 51;
+        h[3] &= MASK51;
+        h[4] += c3;
+        let c4 = h[4] >> 51;
+        h[4] &= MASK51;
+        h[0] += c4 * 19;
+
+        let c0 = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c0;
+        let c1 = h[1] >> 51;
+        h[1] &= MASK51;
+        h[2] += c1;
+        let c2 = h[2] >> 51;
+        h[2] &= MASK51;
+        h[3] += c2;
+        let c3 = h[3] >> 51;
+        h[3] &= MASK51;
+        h[4] += c3;
+        let c4 = h[4] >> 51;
+        h[4] &= MASK51;
+        h[0] += c4 * 19;
+
+        // Constant-time subtraction of `p` iff `h >= p` (i.e., `h + 19 >= 2^255`).
+        let mut q = (h[0] + 19) >> 51;
+        q = (h[1] + q) >> 51;
+        q = (h[2] + q) >> 51;
+        q = (h[3] + q) >> 51;
+        q = (h[4] + q) >> 51;
+
+        h[0] += 19 * q;
+        let c0 = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c0;
+        let c1 = h[1] >> 51;
+        h[1] &= MASK51;
+        h[2] += c1;
+        let c2 = h[2] >> 51;
+        h[2] &= MASK51;
+        h[3] += c2;
+        let c3 = h[3] >> 51;
+        h[3] &= MASK51;
+        h[4] += c3;
+        h[4] &= MASK51;
+
+        Self(h)
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] + rhs.0[0],
+            self.0[1] + rhs.0[1],
+            self.0[2] + rhs.0[2],
+            self.0[3] + rhs.0[3],
+            self.0[4] + rhs.0[4],
+        ])
+        .reduce()
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        // Add 2*p limb-wise so every difference is strictly positive without underflow.
+        const TWO_P0: u64 = 2 * (MASK51 - 18);
+        const TWO_PN: u64 = 2 * MASK51;
+        Self([
+            self.0[0] + TWO_P0 - rhs.0[0],
+            self.0[1] + TWO_PN - rhs.0[1],
+            self.0[2] + TWO_PN - rhs.0[2],
+            self.0[3] + TWO_PN - rhs.0[3],
+            self.0[4] + TWO_PN - rhs.0[4],
+        ])
+        .reduce()
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self::ZERO.sub(self)
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        let a = self.0;
+        let b = rhs.0;
+
+        let a0 = a[0] as u128;
+        let a1 = a[1] as u128;
+        let a2 = a[2] as u128;
+        let a3 = a[3] as u128;
+        let a4 = a[4] as u128;
+
+        let b0 = b[0] as u128;
+        let b1 = b[1] as u128;
+        let b2 = b[2] as u128;
+        let b3 = b[3] as u128;
+        let b4 = b[4] as u128;
+
+        let b1_19 = b1 * 19;
+        let b2_19 = b2 * 19;
+        let b3_19 = b3 * 19;
+        let b4_19 = b4 * 19;
+
+        let mut t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
+        let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
+        let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
+        let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
+        let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+
+        let mask = MASK51 as u128;
+        t1 += t0 >> 51;
+        t0 &= mask;
+        t2 += t1 >> 51;
+        t1 &= mask;
+        t3 += t2 >> 51;
+        t2 &= mask;
+        t4 += t3 >> 51;
+        t3 &= mask;
+        t0 += (t4 >> 51) * 19;
+        t4 &= mask;
+        t1 += t0 >> 51;
+        t0 &= mask;
+
+        Self([t0 as u64, t1 as u64, t2 as u64, t3 as u64, t4 as u64]).reduce()
+    }
+
+    #[inline]
+    fn square(self) -> Self {
+        self.mul(self)
+    }
+
+    /// Compute `self^((p - 5) / 8) = self^(2^252 - 3) mod p`.
+    /// Binary expansion of `2^252 - 3` has 252 bits: all `1` except bit 1 which is `0`.
+    fn pow_p58(self) -> Self {
+        let mut acc = Self::ONE;
+        let mut bit: i32 = 251;
+        while bit >= 0 {
+            acc = acc.square();
+            if bit != 1 {
+                acc = acc.mul(self);
+            }
+            bit -= 1;
+        }
+        acc
+    }
+
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> bool {
+        let diff = (self.0[0] ^ rhs.0[0])
+            | (self.0[1] ^ rhs.0[1])
+            | (self.0[2] ^ rhs.0[2])
+            | (self.0[3] ^ rhs.0[3])
+            | (self.0[4] ^ rhs.0[4]);
+        core::hint::black_box(diff) == 0
+    }
+}
+
+const EDWARDS_D: Fe = Fe::from_bytes(&EDWARDS_D_BYTES);
+
+/// Exact `curve25519-dalek` `CompressedEdwardsY::decompress().is_some()` parity check
+/// (identical to Solana's `Pubkey::is_on_curve` / `bytes_are_curve_point` and `sol/src/ed25519.js`).
+///
+/// Clears bit 255, reduces `y mod p`, computes `u = y^2 - 1` and `v = d*y^2 + 1`,
+/// computes `x_0 = u * v^3 * (u * v^7)^((p - 5) / 8) mod p`, and returns `true` iff
+/// `v * x_0^2 == u (mod p)` or `v * x_0^2 == -u (mod p)`.
+pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
+    let y = Fe::from_bytes(bytes);
+    let y2 = y.square();
+    let u = y2.sub(Fe::ONE);
+    let v = EDWARDS_D.mul(y2).add(Fe::ONE);
+
+    let v2 = v.square();
+    let v3 = v2.mul(v);
+    let v6 = v3.square();
+    let v7 = v6.mul(v);
+
+    let uv3 = u.mul(v3);
+    let uv7 = u.mul(v7);
+    let x0 = uv3.mul(uv7.pow_p58());
+
+    let check = v.mul(x0.square());
+    check.ct_eq(u) || check.ct_eq(u.neg())
+}
+
+/// Derive a Solana Program Derived Address from complete seeds (including bump).
+///
+/// Enforces Solana's exact limits (`seeds.len() <= 16`, each seed `<= 32` bytes), computes
+/// `sha256(seeds... || program_id || b"ProgramDerivedAddress")`, and returns `Some(pubkey)`
+/// iff the resulting 32-byte digest does NOT lie on the Ed25519 curve.
+pub fn create_program_address(seeds: &[&[u8]], program_id: &Pubkey) -> Option<Pubkey> {
+    if seeds.len() > MAX_PDA_SEEDS {
+        return None;
+    }
+    let mut slices: [&[u8]; MAX_PDA_SEEDS + 2] = [&[]; MAX_PDA_SEEDS + 2];
+    let mut i = 0;
+    while i < seeds.len() {
+        if seeds[i].len() > MAX_PDA_SEED_LEN {
+            return None;
+        }
+        slices[i] = seeds[i];
+        i += 1;
+    }
+    slices[seeds.len()] = program_id.as_slice();
+    slices[seeds.len() + 1] = PDA_MARKER;
+
+    let candidate = sha256_slices(&slices[..seeds.len() + 2]);
+    if is_on_ed25519_curve(&candidate) {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// Find the canonical Solana Program Derived Address by searching `bump` from `255` down to `0`.
+///
+/// Rejects `seeds.len() >= 16` or any seed longer than 32 bytes immediately.
+pub fn find_program_address(seeds: &[&[u8]], program_id: &Pubkey) -> Option<(Pubkey, u8)> {
+    if seeds.len() >= MAX_PDA_SEEDS {
+        return None;
+    }
+    let mut i = 0;
+    while i < seeds.len() {
+        if seeds[i].len() > MAX_PDA_SEED_LEN {
+            return None;
+        }
+        i += 1;
+    }
+
+    let mut bump: u8 = 255;
+    loop {
+        let bump_seed = [bump];
+        let mut full_seeds: [&[u8]; MAX_PDA_SEEDS] = [&[]; MAX_PDA_SEEDS];
+        let mut j = 0;
+        while j < seeds.len() {
+            full_seeds[j] = seeds[j];
+            j += 1;
+        }
+        full_seeds[seeds.len()] = &bump_seed;
+        if let Some(pda) = create_program_address(&full_seeds[..seeds.len() + 1], program_id) {
+            return Some((pda, bump));
+        }
+        if bump == 0 {
+            return None;
+        }
+        bump -= 1;
+    }
+}
+
+/// Derive the canonical SPL Token v1 Associated Token Account (ATA) PDA:
+/// `find_program_address(&[owner, &SPL_TOKEN_PROGRAM_ID, mint], &ASSOCIATED_TOKEN_PROGRAM_ID)`.
+#[inline]
+pub fn find_associated_token_address(owner: &Pubkey, mint: &Pubkey) -> Option<(Pubkey, u8)> {
+    find_program_address(
+        &[owner.as_slice(), SPL_TOKEN_PROGRAM_ID.as_slice(), mint.as_slice()],
+        &ASSOCIATED_TOKEN_PROGRAM_ID,
     )
 }

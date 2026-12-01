@@ -210,9 +210,39 @@ pub fn build_claim(inp: ClaimInputs<'_>) -> Result<ClaimPlan, ClaimError> {
 /// built by the same `build_claim`, the intent is hex-encoded as `submit_claim` sends it, a mock node decodes it, re-verifies the proof and
 /// answers its txid, and the answer must be the txid we computed.
 pub fn client_r_selftest(call_height: u64, now: u64, public: &SwapPublic) -> Result<ClientRSelfTest, ClaimError> {
+    client_r_selftest_for(
+        call_height,
+        now,
+        public.params.contract_version,
+        public.params.max_fee_micronoid,
+        public.hashlock,
+    )
+}
+
+/// Client-R self-test bound to a Solana swap's `SolSwapPublic` (`MEDIUM-8`).
+/// Runs the identical throwaway `HashTimeLockV2` build + prove + verify + mock submit pipeline.
+pub fn sol_client_r_selftest(
+    call_height: u64,
+    now: u64,
+    public: &crate::sol_swapfile::SolSwapPublic,
+) -> Result<ClientRSelfTest, ClaimError> {
+    client_r_selftest_for(
+        call_height,
+        now,
+        public.contract_version,
+        public.max_fee_micronoid,
+        public.hashlock,
+    )
+}
+
+fn client_r_selftest_for(
+    call_height: u64,
+    now: u64,
+    version: ContractVersion,
+    max_fee: u64,
+    hashlock: [u8; 32],
+) -> Result<ClientRSelfTest, ClaimError> {
     let started = std::time::Instant::now();
-    let version = public.params.contract_version;
-    let max_fee = public.params.max_fee_micronoid;
     let secret = Secret::generate().map_err(|e| ClaimError::Guard(e.to_string()))?;
     let authority = secret.authority(Variant::Raw);
     let cast = h::Cast::new();
@@ -260,7 +290,7 @@ pub fn client_r_selftest(call_height: u64, now: u64, public: &SwapPublic) -> Res
         auth_version: format!("{:?}", plan.version),
         call_height,
         proof_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        lock_word: hex::encode(public.hashlock),
+        lock_word: hex::encode(hashlock),
         contract_version: version.number(),
         build_id: crate::build_id(),
     })

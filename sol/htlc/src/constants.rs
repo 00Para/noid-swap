@@ -254,6 +254,24 @@ pub const SPL_TOKEN_PROGRAM_ID: Pubkey =
 pub const SPL_TOKEN_2022_PROGRAM_ID: Pubkey =
     decode_pubkey_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
+/// Solana BPF Loader Upgradeable Program (`BPFLoaderUpgradeab1e11111111111111111111111`).
+pub const BPF_LOADER_UPGRADEABLE_ID: Pubkey =
+    decode_pubkey_const("BPFLoaderUpgradeab1e11111111111111111111111");
+
+/// Solana Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`).
+pub const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
+    decode_pubkey_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+
+/// Solana Compute Budget Program (`ComputeBudget111111111111111111111111111111`).
+pub const COMPUTE_BUDGET_PROGRAM_ID: Pubkey =
+    decode_pubkey_const("ComputeBudget111111111111111111111111111111");
+
+/// Maximum number of seeds permitted in Solana `create_program_address`.
+pub const MAX_PDA_SEEDS: usize = 16;
+
+/// Maximum byte length of a single Solana PDA seed.
+pub const MAX_PDA_SEED_LEN: usize = 32;
+
 /// Solana Mainnet-Beta USDT mint (`Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB`, 6 decimals).
 pub const MAINNET_USDT_MINT: Pubkey =
     decode_pubkey_const("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");

@@ -3337,3 +3337,1768 @@ test("52. LOW-5 & LOW-7: lock rejects reserved/PDA/executable receivers; SPL ref
   assert.equal(live.DEFAULT_LOCK_CU_ESTIMATE, 203_000);
   assert.equal(live.DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE, 403_000);
 });
+
+// ================================================================== --key-stdin, --expect, keygen --stdout, --swap FILE & Cross-Language Integration
+
+const SWAP_CLI_BIN = path.resolve(__dirname, "../../swap-cli/target/debug/swap-cli");
+const ALICE_NOID_TEST = "o1qjnr505ua8gg63enxsjq9a4rsvlfg3nkx7zy5pfsdudy9ktuajlq786367";
+const BOB_NOID_TEST = "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg";
+
+function fileSha256(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function makeSolSwapJson({
+  role = "bob",
+  phase = "noid_funded",
+  profile = "sol-devnet",
+  asset = "sol",
+  amountUnits = 5_000_000,
+  mint,
+  programId = PROGRAM_ID_B58,
+  aliceReceiver = RECEIVER_B58,
+  bobSender = SENDER_B58,
+  hashlock = "0x" + TEST_LOCK_ADDR.toString("hex"),
+  timelock = null,
+  solKeyPubkey = null,
+  observedLockId = null,
+  observedTimelock = null,
+  pendingIntent = null,
+  sealedSecret = undefined,
+} = {}) {
+  const defaultMint =
+    asset === "sol"
+      ? encodePubkey(NATIVE_SOL_MINT)
+      : asset === "usdc"
+        ? profile === "sol-mainnet"
+          ? MAINNET_USDC_MINT_B58
+          : DEVNET_USDC_MINT_B58
+        : MAINNET_USDT_MINT_B58;
+  const obj = {
+    version: 1,
+    chain: "solana",
+    role,
+    phase,
+    public: {
+      hashlock,
+      claim_authority: ALICE_NOID_TEST,
+      opening_hex: "00".repeat(32),
+      contract_root: BOB_NOID_TEST,
+      contract_version: 2,
+      amount_micronoid: 10_000_000,
+      max_fee_micronoid: 10_000,
+      h_create: 300_000,
+      deadline_height: 300_150,
+      lock_by_height: 300_051,
+      w_a_s: 1_200,
+      alice_noid: ALICE_NOID_TEST,
+      bob_noid: BOB_NOID_TEST,
+      sol: {
+        profile,
+        asset,
+        amount_units: amountUnits,
+        mint: mint ?? defaultMint,
+        program_id: programId,
+        alice_receiver: aliceReceiver,
+        bob_sender: bobSender,
+      },
+    },
+    created_at: 1_750_000_000,
+  };
+  if (timelock !== null) obj.public.sol.timelock = timelock;
+  if (sealedSecret !== undefined) {
+    obj.sealed_secret = sealedSecret;
+  } else if (role === "alice") {
+    obj.sealed_secret = { untouchable_opaque: "DO_NOT_READ_OR_MODIFY" };
+  }
+  if (solKeyPubkey !== null) {
+    obj.sol_key = {
+      pubkey: solKeyPubkey,
+      sealed: { untouchable_opaque: "DO_NOT_READ_SOL_KEY_SEALED" },
+    };
+  }
+  if (observedLockId !== null) obj.observed_lock_id = observedLockId;
+  if (observedTimelock !== null) obj.observed_timelock = observedTimelock;
+  if (pendingIntent !== null) obj.pending_intent = pendingIntent;
+  return obj;
+}
+
+function writeSwapJson(dir, name, obj) {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
+  return p;
+}
+
+test("53. --key-stdin, address --expect, and keygen --stdout: 64-hex & JSON array parsing, TTY/size/conflict/leak guards", async () => {
+  const dir = makeTmpDir();
+  const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
+  const seedHex = SENDER_KP.secretKey32.toString("hex");
+  const jsonArr = JSON.stringify(Array.from(SENDER_KP.keypair64));
+
+  // 1. address --key-stdin accepts 64-hex seed (with newline), 0x-prefixed uppercase hex, and 64-byte Solana JSON array
+  for (const input of [`${seedHex}\n`, `  0x${seedHex.toUpperCase()}  \r\n`, `${jsonArr}\n`]) {
+    const res = await live.runCli(["address", "--key-stdin", "--expect", SENDER_B58], {
+      stdin: input,
+      stdinIsTTY: false,
+      stdout: makeCaptureStream(),
+      stderr: makeCaptureStream(),
+      env: {},
+    });
+    assert.equal(res.address, SENDER_B58);
+    assert.equal(res.keySource, "stdin");
+    assert.equal(res.expected, SENDER_B58);
+    assert.equal(res.matched, true);
+  }
+
+  // 2. address --expect fails closed on mismatch (both --key-stdin and --key FILE)
+  await assert.rejects(
+    () =>
+      live.runCli(["address", "--key-stdin", "--expect", RECEIVER_B58], {
+        stdin: seedHex + "\n",
+        stdinIsTTY: false,
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    /address mismatch/i
+  );
+  await assert.rejects(
+    () =>
+      live.runCli(["address", "--key", senderKey, "--expect", RECEIVER_B58], {
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    /address mismatch/i
+  );
+
+  // 3. Refuses --key AND --key-stdin together (and --key-file AND --key-stdin)
+  await assert.rejects(
+    () =>
+      live.runCli(["address", "--key", senderKey, "--key-stdin"], {
+        stdin: seedHex,
+        stdinIsTTY: false,
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    /refusing both --key\/--key-file and --key-stdin/i
+  );
+  await assert.rejects(
+    () =>
+      live.runCli(["address", "--key-file", senderKey, "--key-stdin"], {
+        stdin: seedHex,
+        stdinIsTTY: false,
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    /refusing both --key\/--key-file and --key-stdin/i
+  );
+
+  // 4. Refuses interactive TTY stdin on --key-stdin
+  await assert.rejects(
+    () =>
+      live.runCli(["address", "--key-stdin"], {
+        stdin: seedHex,
+        stdinIsTTY: true,
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    /refusing interactive TTY stdin for --key-stdin/i
+  );
+
+  // 5. Caps --key-stdin at 4096 bytes
+  await assert.rejects(
+    () =>
+      live.runCli(["address", "--key-stdin"], {
+        stdin: "a".repeat(4097),
+        stdinIsTTY: false,
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    /exceeds maximum allowed 4096 bytes/i
+  );
+
+  // 6. Rejects empty, all-zero seed, malformed JSON, mismatched JSON pubkey, and NEVER leaks sentinel in errors
+  const sentinel = "DEAD_SECRET_SEED_MARKER_999";
+  const zeroKp = keypairFromSeed(Buffer.alloc(32, 0));
+  const zeroJson = JSON.stringify(Array.from(zeroKp.keypair64));
+  const badPubArr = Array.from(SENDER_KP.keypair64);
+  badPubArr[63] ^= 0xff;
+
+  for (const badInput of [
+    "",
+    "   \n",
+    "00".repeat(32),
+    "0x" + "00".repeat(32),
+    zeroJson,
+    `[${sentinel}`,
+    `${seedHex} ${sentinel}`,
+    sentinel,
+    JSON.stringify(badPubArr),
+  ]) {
+    await assert.rejects(
+      () =>
+        live.runCli(["address", "--key-stdin"], {
+          stdin: badInput,
+          stdinIsTTY: false,
+          stdout: makeCaptureStream(),
+          stderr: makeCaptureStream(),
+          env: {},
+        }),
+      (err) => {
+        assert.match(err.message, /key text not shown/i);
+        assert.equal(err.message.includes(sentinel), false);
+        assert.equal(err.message.includes(seedHex), false);
+        return true;
+      }
+    );
+  }
+
+  // 7. claim refuses --key-stdin when --secret-file is omitted (NEVER both key and secret on stdin!)
+  const cluster = new MockDualCluster({ cluster: "devnet" });
+  const fakeLockId = "ab".repeat(32);
+  await assert.rejects(
+    () =>
+      runWithMock(
+        ["claim", "--program-id", PROGRAM_ID_B58, "--lock-id", fakeLockId, "--key-stdin"],
+        cluster,
+        { stdin: seedHex + "\n", stdinIsTTY: false }
+      ),
+    /refusing --key-stdin on claim without --secret-file/i
+  );
+
+  // 8. keygen --stdout emits { address, seedHex } over non-TTY non-file pipe and fails closed on file/TTY/--out/--force
+  const stdoutCap = makeCaptureStream();
+  const stderrCap = makeCaptureStream();
+  const kgOut = await live.runCli(["keygen", "--stdout"], {
+    stdout: stdoutCap,
+    stderr: stderrCap,
+    stdoutIsTTY: false,
+    stdoutStat: { isFile: () => false },
+    env: {},
+  });
+  assert.match(kgOut.seedHex, /^[0-9a-f]{64}$/);
+  assert.equal(encodePubkey(keypairFromSeed(Buffer.from(kgOut.seedHex, "hex")).publicKey32), kgOut.address);
+  assert.match(stderrCap.text(), /warning: keygen --stdout/i);
+
+  await assert.rejects(
+    () =>
+      live.runCli(["keygen", "--stdout"], {
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        stdoutIsTTY: false,
+        stdoutStat: { isFile: () => true },
+        env: {},
+      }),
+    /stdout is a regular file/i
+  );
+  await assert.rejects(
+    () =>
+      live.runCli(["keygen", "--stdout"], {
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        stdoutIsTTY: false,
+        stdoutStat: null,
+        env: {},
+      }),
+    /stdout type could not be verified/i
+  );
+  await assert.rejects(
+    () =>
+      live.runCli(["keygen", "--stdout"], {
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        stdoutIsTTY: true,
+        stdoutStat: { isFile: () => false },
+        env: {},
+      }),
+    /stdout is a terminal/i
+  );
+  await assert.rejects(
+    () =>
+      live.runCli(["keygen", "--stdout", "--out", path.join(dir, "x.json")], {
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        stdoutIsTTY: false,
+        stdoutStat: { isFile: () => false },
+        env: {},
+      }),
+    /refusing both --out and --stdout/i
+  );
+
+  // 9. Real subprocess pipe smoke test: `live.js address --key-stdin --expect`
+  const subOk = spawnSync(
+    process.execPath,
+    [LIVE_JS, "address", "--key-stdin", "--expect", SENDER_B58],
+    { input: `${seedHex}\n`, encoding: "utf8" }
+  );
+  assert.equal(subOk.status, 0, subOk.stderr);
+  assert.equal(JSON.parse(subOk.stdout).address, SENDER_B58);
+
+  const subBad = spawnSync(
+    process.execPath,
+    [LIVE_JS, "address", "--key-stdin", "--expect", RECEIVER_B58],
+    { input: `${seedHex}\n`, encoding: "utf8" }
+  );
+  assert.equal(subBad.status, 1);
+  assert.match(subBad.stderr, /address mismatch/i);
+  assert.equal(subBad.stderr.includes(seedHex), false);
+});
+
+test("54. --key-stdin works end-to-end on lock, claim (with --secret-file), refund, and close", async () => {
+  const dir = makeTmpDir();
+  const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
+  const senderSeedHex = SENDER_KP.secretKey32.toString("hex");
+  const receiverSeedHex = RECEIVER_KP.secretKey32.toString("hex");
+  const senderJsonArr = JSON.stringify(Array.from(SENDER_KP.keypair64));
+  const timelock = 1_750_003_600n;
+
+  // 1. lock --key-stdin --send (64-hex seed)
+  const cLock = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_000 });
+  const { result: lockRes } = await runWithMock(
+    [
+      "lock",
+      "--key-stdin",
+      "--program-id", PROGRAM_ID_B58,
+      "--receiver", RECEIVER_B58,
+      "--asset", "sol",
+      "--amount-units", "5000000",
+      "--lock-addr", TEST_LOCK_ADDR.toString("hex"),
+      "--timelock", timelock.toString(),
+      "--send",
+    ],
+    cLock,
+    { stdin: `${senderSeedHex}\n`, stdinIsTTY: false }
+  );
+  assert.equal(lockRes.sent, true);
+  assert.equal(lockRes.confirmed, true);
+  assert.equal(lockRes.sender, SENDER_B58);
+  assert.equal(cLock.sentTxs[0].signaturesValid, true);
+  assert.ok(lockRes.warnings.includes(live.NO_SWAP_WARNING));
+
+  // 2. claim --key-stdin --secret-file --send (64-hex seed on stdin + secret from --secret-file)
+  const cClaim = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_100 });
+  const { lockIdHex } = cClaim.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock,
+  });
+  const { result: claimRes } = await runWithMock(
+    [
+      "claim",
+      "--key-stdin",
+      "--secret-file", secretFile,
+      "--program-id", PROGRAM_ID_B58,
+      "--lock-id", lockIdHex,
+      "--send",
+    ],
+    cClaim,
+    { stdin: `${receiverSeedHex}\n`, stdinIsTTY: false }
+  );
+  assert.equal(claimRes.sent, true);
+  assert.equal(claimRes.confirmed, true);
+  assert.equal(claimRes.receiver, RECEIVER_B58);
+  assert.equal(cClaim.sentTxs[0].signaturesValid, true);
+  assert.ok(claimRes.warnings.includes(live.NO_SWAP_WARNING));
+
+  // 3. refund --key-stdin --send (64-byte JSON array on stdin)
+  const cRef = new MockDualCluster({ cluster: "devnet", blockTime: Number(timelock) });
+  cRef.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock,
+  });
+  const { result: refRes } = await runWithMock(
+    [
+      "refund",
+      "--key-stdin",
+      "--program-id", PROGRAM_ID_B58,
+      "--lock-id", lockIdHex,
+      "--send",
+    ],
+    cRef,
+    { stdin: senderJsonArr, stdinIsTTY: false }
+  );
+  assert.equal(refRes.sent, true);
+  assert.equal(refRes.sender, SENDER_B58);
+  assert.equal(cRef.sentTxs[0].signaturesValid, true);
+  assert.ok(refRes.warnings.includes(live.NO_SWAP_WARNING));
+
+  // 4. close --key-stdin --send (64-hex seed on stdin)
+  const cClose = new MockDualCluster({ cluster: "devnet", blockTime: Number(timelock) });
+  cClose.setEscrowLock({
+    status: LockStatus.Claimed,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock,
+    revealedSecret: TEST_SECRET,
+  });
+  const { result: closeRes } = await runWithMock(
+    [
+      "close",
+      "--key-stdin",
+      "--program-id", PROGRAM_ID_B58,
+      "--lock-id", lockIdHex,
+      "--send",
+    ],
+    cClose,
+    { stdin: `${senderSeedHex}\n`, stdinIsTTY: false }
+  );
+  assert.equal(closeRes.sent, true);
+  assert.equal(closeRes.sender, SENDER_B58);
+  assert.equal(cClose.sentTxs[0].signaturesValid, true);
+  assert.ok(closeRes.warnings.includes(live.NO_SWAP_WARNING));
+});
+
+test("55. --swap FILE strict validation: rejects ETH swap files, bad versions/chains/mints/profiles/cluster mismatches, and never touches sealed_secret", async () => {
+  const dir = makeTmpDir();
+  const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
+
+  // 1. ETH v1 swap file (no `chain`, object `phase`) is strictly rejected
+  const ethSwapPath = writeSwapJson(dir, "eth.swap.json", {
+    version: 1,
+    role: "bob",
+    phase: { role: "bob", phase: "funding_final" },
+    public: {
+      hashlock: "0x" + TEST_LOCK_ADDR.toString("hex"),
+      params: { profile: "production", eth: { chain_id: 1 } },
+    },
+  });
+  assert.throws(() => live.readSolSwapFile(ethSwapPath), /expected "solana"/i);
+
+  // 2. Wrong chain ("ethereum"), wrong version (2), unknown phase, KAT hashlock, Devnet USDT, tampered mint, tampered sol_key
+  const badCases = [
+    ["wrong-chain.json", { ...makeSolSwapJson(), chain: "ethereum" }, /expected "solana"/i],
+    ["wrong-ver.json", { ...makeSolSwapJson(), version: 2 }, /unsupported version/i],
+    ["bad-role.json", { ...makeSolSwapJson(), role: "carol" }, /invalid role/i],
+    ["bad-phase.json", { ...makeSolSwapJson(), phase: "funding_final" }, /unknown Solana phase/i],
+    ["kat-hashlock.json", makeSolSwapJson({ hashlock: "0x" + KAT_LOCK_ADDRS[0].toString("hex") }), /PUBLIC TEST-VECTOR/i],
+    ["devnet-usdt.json", makeSolSwapJson({ profile: "sol-devnet", asset: "usdt" }), /not allowlisted on devnet/i],
+    ["bad-mint.json", makeSolSwapJson({ profile: "sol-devnet", asset: "usdc", mint: MAINNET_USDC_MINT_B58 }), /does not match allowlisted mint/i],
+    ["reserved-prog.json", makeSolSwapJson({ programId: SYSTEM_PROGRAM_ID_B58 }), /refusing reserved Solana/i],
+    ["self-swap.json", makeSolSwapJson({ aliceReceiver: SENDER_B58, bobSender: SENDER_B58 }), /must be distinct/i],
+    ["bad-solkey.json", makeSolSwapJson({ role: "bob", solKeyPubkey: RECEIVER_B58 }), /sol_key\.pubkey.*does not match bob/i],
+  ];
+  for (const [fname, obj, re] of badCases) {
+    const p = writeSwapJson(dir, fname, obj);
+    assert.throws(() => live.readSolSwapFile(p), re, `expected ${fname} to fail ${re}`);
+  }
+
+  // 3. Profile -> cluster mapping & fail-closed --cluster disagreement
+  const devSwap = writeSwapJson(dir, "dev.swap.json", makeSolSwapJson({ profile: "sol-devnet" }));
+  const rehSwap = writeSwapJson(dir, "reh.swap.json", makeSolSwapJson({ profile: "sol-rehearsal" }));
+  const mainSwap = writeSwapJson(dir, "main.swap.json", makeSolSwapJson({ profile: "sol-mainnet", asset: "usdt" }));
+
+  const cDev = new MockDualCluster({ cluster: "devnet" });
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", devSwap, "--cluster", "mainnet-beta", "--key", senderKey, "--timelock", "1750003600"], cDev),
+    /--cluster mainnet-beta disagrees with --swap profile "sol-devnet"/i
+  );
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", rehSwap, "--cluster", "mainnet-beta", "--key", senderKey, "--timelock", "1750003600"], cDev),
+    /--cluster mainnet-beta disagrees with --swap profile "sol-rehearsal"/i
+  );
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", mainSwap, "--cluster", "devnet", "--key", senderKey, "--timelock", "1750003600"], cDev),
+    /--cluster devnet disagrees with --swap profile "sol-mainnet"/i
+  );
+
+  // 4. sol-mainnet swap file auto-selects mainnet-beta and enforces immutable Mainnet program gate!
+  const cMainMut = new MockDualCluster({ cluster: "mainnet-beta", immutable: false });
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", mainSwap, "--key", senderKey, "--timelock", "1750003600"], cMainMut),
+    /mutable program/i
+  );
+
+  // 5. Swap file is strictly read-only and sealed_secret/sol_key.sealed are NEVER read or modified
+  const aliceSwapWithOpaque = writeSwapJson(
+    dir,
+    "alice-opaque.swap.json",
+    makeSolSwapJson({
+      role: "alice",
+      phase: "sol_locked",
+      solKeyPubkey: RECEIVER_B58,
+      timelock: 1_750_003_600,
+      sealedSecret: { garbage_never_touched: [1, 2, 3] },
+    })
+  );
+  const shaBefore = fileSha256(aliceSwapWithOpaque);
+  const parsed = live.readSolSwapFile(aliceSwapWithOpaque);
+  assert.equal(parsed.role, "alice");
+  assert.equal(parsed.solKeyPubkeyB58, RECEIVER_B58);
+  assert.equal("sealed_secret" in parsed, false);
+  assert.equal(fileSha256(aliceSwapWithOpaque), shaBefore);
+});
+
+test("56. --swap FILE role & phase consistency across lock, claim, refund, close, status, watch", async () => {
+  const dir = makeTmpDir();
+  const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
+  const receiverKey = writeKeyFile(dir, "receiver.json", RECEIVER_KP);
+  const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
+  const timelock = 1_750_003_600;
+  const lockId = computeLockId({
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  const lockIdHex = lockId.toString("hex");
+
+  const cOpen = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_000 });
+  cOpen.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+
+  // Role mismatches
+  const aliceSwap = writeSwapJson(dir, "a.json", makeSolSwapJson({ role: "alice", phase: "noid_funded", timelock }));
+  const bobSwap = writeSwapJson(dir, "b.json", makeSolSwapJson({ role: "bob", phase: "sol_locked", timelock, observedLockId: lockIdHex }));
+
+  await assert.rejects(() => runWithMock(["lock", "--swap", aliceSwap, "--key", senderKey], cOpen), /requires a "bob" swap file/i);
+  await assert.rejects(() => runWithMock(["refund", "--swap", aliceSwap, "--key", senderKey], cOpen), /requires a "bob" swap file/i);
+  await assert.rejects(() => runWithMock(["close", "--swap", aliceSwap, "--key", senderKey], cOpen), /requires a "bob" swap file/i);
+  await assert.rejects(
+    () => runWithMock(["claim", "--swap", bobSwap, "--key", receiverKey, "--secret-file", secretFile], cOpen),
+    /requires a "alice" swap file/i
+  );
+
+  // status & watch allow BOTH alice and bob swap files
+  const { result: stA } = await runWithMock(["status", "--swap", aliceSwap], cOpen);
+  assert.equal(stA.exists, true);
+  assert.equal(stA.swap.role, "alice");
+  const { result: stB } = await runWithMock(["status", "--swap", bobSwap], cOpen);
+  assert.equal(stB.exists, true);
+  assert.equal(stB.swap.role, "bob");
+  const { result: wA } = await runWithMock(["watch", "--swap", aliceSwap, "--max-polls", "1", "--poll-ms", "0"], cOpen, {
+    sleepFn: async () => {},
+  });
+  assert.equal(wA.swap.role, "alice");
+
+  // lock refuses created (LOW-3: before NOID funding observed!), settled, refunded, aborted, lost, sol_locked, sol_claimed
+  for (const ph of ["created", "settled", "refunded", "aborted", "lost", "sol_locked", "sol_claimed"]) {
+    const p = writeSwapJson(dir, `lock-${ph}.json`, makeSolSwapJson({ role: "bob", phase: ph, timelock }));
+    await assert.rejects(() => runWithMock(["lock", "--swap", p, "--key", senderKey], cOpen), new RegExp(`refusing "lock" in swap phase "${ph}"`));
+  }
+  // lock allows phase: "noid_funded"
+  const cLockOk = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_000 });
+  const lockOkPath = writeSwapJson(dir, "lock-noid_funded.json", makeSolSwapJson({ role: "bob", phase: "noid_funded", timelock }));
+  const { result: lockOkRes } = await runWithMock(["lock", "--swap", lockOkPath, "--key", senderKey], cLockOk);
+  assert.equal(lockOkRes.dryRun, true);
+  assert.equal(lockOkRes.swap.phase, "noid_funded");
+
+  // claim refuses settled, refunded, aborted, lost
+  for (const ph of ["settled", "refunded", "aborted", "lost"]) {
+    const p = writeSwapJson(dir, `claim-${ph}.json`, makeSolSwapJson({ role: "alice", phase: ph, timelock }));
+    await assert.rejects(
+      () => runWithMock(["claim", "--swap", p, "--key", receiverKey, "--secret-file", secretFile], cOpen),
+      new RegExp(`refusing "claim" in swap phase "${ph}"`)
+    );
+  }
+
+  // refund refuses settled, refunded, sol_claimed — AND ALLOWS aborted!
+  const cMature = new MockDualCluster({ cluster: "devnet", blockTime: timelock });
+  cMature.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  for (const ph of ["settled", "refunded", "sol_claimed"]) {
+    const p = writeSwapJson(dir, `ref-${ph}.json`, makeSolSwapJson({ role: "bob", phase: ph, timelock }));
+    await assert.rejects(() => runWithMock(["refund", "--swap", p, "--key", senderKey], cMature), new RegExp(`refusing "refund" in swap phase "${ph}"`));
+  }
+  const refAbortedPath = writeSwapJson(dir, "ref-aborted.json", makeSolSwapJson({ role: "bob", phase: "aborted", timelock }));
+  const { result: refAborted } = await runWithMock(["refund", "--swap", refAbortedPath, "--key", senderKey], cMature);
+  assert.equal(refAborted.dryRun, true);
+  assert.equal(refAborted.swap.phase, "aborted");
+
+  // close refuses created, noid_funded, sol_locked — AND ALLOWS sol_claimed, settled, refunded, aborted, lost
+  const cClaimed = new MockDualCluster({ cluster: "devnet", blockTime: timelock });
+  cClaimed.setEscrowLock({
+    status: LockStatus.Claimed,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+    revealedSecret: TEST_SECRET,
+  });
+  for (const ph of ["created", "noid_funded", "sol_locked"]) {
+    const p = writeSwapJson(dir, `close-${ph}.json`, makeSolSwapJson({ role: "bob", phase: ph, timelock }));
+    await assert.rejects(() => runWithMock(["close", "--swap", p, "--key", senderKey], cClaimed), new RegExp(`refusing "close" in swap phase "${ph}"`));
+  }
+  for (const ph of ["sol_claimed", "settled", "refunded", "aborted", "lost"]) {
+    const p = writeSwapJson(dir, `close-ok-${ph}.json`, makeSolSwapJson({ role: "bob", phase: ph, timelock }));
+    const { result: cl } = await runWithMock(["close", "--swap", p, "--key", senderKey], cClaimed);
+    assert.equal(cl.dryRun, true);
+    assert.equal(cl.swap.phase, ph);
+  }
+});
+
+test("57. --swap FILE flag-vs-swapfile disagreement refusal, signer pubkey check, and pending_intent enforcement", async () => {
+  const dir = makeTmpDir();
+  const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
+  const receiverKey = writeKeyFile(dir, "receiver.json", RECEIVER_KP);
+  const otherKey = writeKeyFile(dir, "other.json", FEE_PAYER_KP);
+  const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
+  const timelock = 1_750_003_600;
+
+  const lockId = computeLockId({
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  const lockIdHex = lockId.toString("hex");
+  const escrowPdaB58 = encodePubkey(deriveEscrowPda(PROGRAM_ID_B58, lockId).pubkey);
+  const otherEscrowPdaB58 = encodePubkey(deriveEscrowPda(PROGRAM_ID_B58, Buffer.alloc(32, 0x55)).pubkey);
+
+  const bobNoIntent = writeSwapJson(
+    dir,
+    "bob-no-intent.json",
+    makeSolSwapJson({ role: "bob", phase: "noid_funded", timelock, solKeyPubkey: SENDER_B58 })
+  );
+  const cEmpty = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_000 });
+
+  // 1. Explicit CLI flag disagreements with swap file MUST fail closed before RPC
+  const disagreeCases = [
+    ["--program-id", FEE_PAYER_B58, /--program-id.*disagrees with --swap/i],
+    ["--asset", "usdc", /--asset.*disagrees with --swap/i],
+    ["--amount-units", "9999999", /--amount-units.*disagrees with --swap/i],
+    ["--lock-addr", "12".repeat(32), /--lock-addr.*disagrees with --swap/i],
+    ["--receiver", FEE_PAYER_B58, /--receiver.*disagrees with --swap/i],
+    ["--timelock", "1750009999", /--timelock.*disagrees with --swap/i],
+  ];
+  for (const [flag, val, re] of disagreeCases) {
+    await assert.rejects(
+      () => runWithMock(["lock", "--swap", bobNoIntent, "--key", senderKey, flag, val], cEmpty),
+      re
+    );
+  }
+  // --sender & --lock-id disagreements on status
+  const bobObserved = writeSwapJson(
+    dir,
+    "bob-obs.json",
+    makeSolSwapJson({ role: "bob", phase: "sol_locked", timelock, observedLockId: lockIdHex })
+  );
+  await assert.rejects(
+    () => runWithMock(["status", "--swap", bobObserved, "--sender", FEE_PAYER_B58], cEmpty),
+    /--sender.*disagrees with --swap/i
+  );
+  await assert.rejects(
+    () => runWithMock(["status", "--swap", bobObserved, "--lock-id", "ee".repeat(32)], cEmpty),
+    /--lock-id.*disagrees with --swap/i
+  );
+
+  // 2. Signer pubkey mismatch against swap file refused BEFORE RPC
+  const callsBefore = cEmpty.calls.length;
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", bobNoIntent, "--key", otherKey], cEmpty),
+    /does not match public\.sol\.bob_sender/i
+  );
+  assert.equal(cEmpty.calls.length, callsBefore);
+
+  const aliceNoIntent = writeSwapJson(
+    dir,
+    "alice-no-intent.json",
+    makeSolSwapJson({ role: "alice", phase: "sol_locked", timelock, solKeyPubkey: RECEIVER_B58 })
+  );
+  await assert.rejects(
+    () => runWithMock(["claim", "--swap", aliceNoIntent, "--key", otherKey, "--secret-file", secretFile], cEmpty),
+    /does not match public\.sol\.alice_receiver/i
+  );
+  assert.equal(cEmpty.calls.length, callsBefore);
+
+  // 3. Pending intent enforcement on lock:
+  //    (a) dry-run allowed without pending_intent (and NO "no --swap FILE" warning)
+  const { result: dryOk } = await runWithMock(["lock", "--swap", bobNoIntent, "--key", senderKey], cEmpty);
+  assert.equal(dryOk.dryRun, true);
+  assert.equal(dryOk.lockId, lockIdHex);
+  assert.equal(dryOk.warnings.includes(live.NO_SWAP_WARNING), false);
+
+  //    (b) --send refused without pending_intent unless --allow-no-intent
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", bobNoIntent, "--key", senderKey, "--send"], cEmpty),
+    /refusing lock --send without a matching pending_intent/i
+  );
+  const { result: allowNoIntentRes } = await runWithMock(
+    ["lock", "--swap", bobNoIntent, "--key", senderKey, "--send", "--allow-no-intent"],
+    cEmpty
+  );
+  assert.equal(allowNoIntentRes.sent, true);
+  assert.ok(allowNoIntentRes.warnings.some((w) => /WARNING \[--allow-no-intent\]/i.test(w)));
+
+  //    (c) wrong pending_intent.kind, wrong lock_id_hex, wrong escrow_pda refused in BOTH dry-run and --send!
+  const wrongKindSwap = writeSwapJson(
+    dir,
+    "bob-wrong-kind.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "noid_funded",
+      pendingIntent: { kind: "refund_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  await assert.rejects(() => runWithMock(["lock", "--swap", wrongKindSwap, "--key", senderKey], cEmpty), /pending_intent\.kind is "refund_sol", expected "lock_sol"/i);
+  await assert.rejects(() => runWithMock(["lock", "--swap", wrongKindSwap, "--key", senderKey, "--send"], cEmpty), /pending_intent\.kind is "refund_sol", expected "lock_sol"/i);
+
+  const wrongLockIdSwap = writeSwapJson(
+    dir,
+    "bob-wrong-lid.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "noid_funded",
+      pendingIntent: { kind: "lock_sol", lock_id_hex: "dd".repeat(32), escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  await assert.rejects(() => runWithMock(["lock", "--swap", wrongLockIdSwap, "--key", senderKey], cEmpty), /pending_intent\.lock_id_hex.*disagrees/i);
+
+  const wrongPdaSwap = writeSwapJson(
+    dir,
+    "bob-wrong-pda.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "noid_funded",
+      pendingIntent: { kind: "lock_sol", lock_id_hex: lockIdHex, escrow_pda: otherEscrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  await assert.rejects(() => runWithMock(["lock", "--swap", wrongPdaSwap, "--key", senderKey, "--send"], cEmpty), /pending_intent\.escrow_pda.*disagrees/i);
+
+  // 4. Pending intent enforcement on claim, refund, close
+  const cOpen = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_100 });
+  cOpen.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  await assert.rejects(
+    () => runWithMock(["claim", "--swap", aliceNoIntent, "--key", receiverKey, "--secret-file", secretFile, "--send"], cOpen),
+    /refusing claim --send without a matching pending_intent/i
+  );
+  const aliceWrongKind = writeSwapJson(
+    dir,
+    "alice-wk.json",
+    makeSolSwapJson({
+      role: "alice",
+      phase: "sol_locked",
+      pendingIntent: { kind: "lock_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  await assert.rejects(
+    () => runWithMock(["claim", "--swap", aliceWrongKind, "--key", receiverKey, "--secret-file", secretFile, "--send"], cOpen),
+    /pending_intent\.kind is "lock_sol", expected "reveal_sol"/i
+  );
+  const aliceGoodIntent = writeSwapJson(
+    dir,
+    "alice-ok.json",
+    makeSolSwapJson({
+      role: "alice",
+      phase: "sol_locked",
+      pendingIntent: { kind: "reveal_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  const { result: claimOk } = await runWithMock(
+    ["claim", "--swap", aliceGoodIntent, "--key", receiverKey, "--secret-file", secretFile, "--send"],
+    cOpen
+  );
+  assert.equal(claimOk.sent, true);
+  assert.equal(claimOk.swap.pendingIntentKind, "reveal_sol");
+
+  // refund & close pending_intent enforcement
+  const cMature = new MockDualCluster({ cluster: "devnet", blockTime: timelock });
+  cMature.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  const bobRefundBad = writeSwapJson(
+    dir,
+    "bob-ref-bad.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "sol_locked",
+      pendingIntent: { kind: "close_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  await assert.rejects(
+    () => runWithMock(["refund", "--swap", bobRefundBad, "--key", senderKey, "--send"], cMature),
+    /pending_intent\.kind is "close_sol", expected "refund_sol"/i
+  );
+  const bobRefundGood = writeSwapJson(
+    dir,
+    "bob-ref-good.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "sol_locked",
+      pendingIntent: { kind: "refund_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  const { result: refOk } = await runWithMock(["refund", "--swap", bobRefundGood, "--key", senderKey, "--send"], cMature);
+  assert.equal(refOk.sent, true);
+  assert.equal(refOk.swap.pendingIntentKind, "refund_sol");
+
+  const cClaimed = new MockDualCluster({ cluster: "devnet", blockTime: timelock });
+  cClaimed.setEscrowLock({
+    status: LockStatus.Claimed,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+    revealedSecret: TEST_SECRET,
+  });
+  const bobCloseBad = writeSwapJson(
+    dir,
+    "bob-close-bad.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "sol_claimed",
+      pendingIntent: { kind: "refund_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  await assert.rejects(
+    () => runWithMock(["close", "--swap", bobCloseBad, "--key", senderKey, "--send"], cClaimed),
+    /pending_intent\.kind is "refund_sol", expected "close_sol"/i
+  );
+  const bobCloseGood = writeSwapJson(
+    dir,
+    "bob-close-good.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "sol_claimed",
+      pendingIntent: { kind: "close_sol", lock_id_hex: lockIdHex, escrow_pda: escrowPdaB58, timelock, created_at: 1_750_000_000 },
+    })
+  );
+  const { result: closeOk } = await runWithMock(["close", "--swap", bobCloseGood, "--key", senderKey, "--send"], cClaimed);
+  assert.equal(closeOk.sent, true);
+  assert.equal(closeOk.swap.pendingIntentKind, "close_sol");
+});
+
+test("58. Cross-language integration (Rust swap-cli sol <-> Node live.js): Devnet SPL USDC & Native SOL full lifecycle, byte-for-byte parity & zero swapfile mutation", async () => {
+  assert.equal(
+    fs.existsSync(SWAP_CLI_BIN),
+    true,
+    `compiled swap-cli binary not found at ${SWAP_CLI_BIN}; build with cargo build --manifest-path swap-cli/Cargo.toml --features dev --offline`
+  );
+
+  function runSwapCli(cliArgs, { input, homeDir } = {}) {
+    const env = { ...process.env };
+    if (homeDir) {
+      env.NOID_SWAP_HOME = homeDir;
+    }
+    const res = spawnSync(SWAP_CLI_BIN, cliArgs, {
+      input,
+      encoding: "utf8",
+      env,
+      stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+    assert.equal(
+      res.status,
+      0,
+      `swap-cli ${cliArgs.join(" ")} failed (status ${res.status}):\nstderr: ${res.stderr}\nstdout: ${res.stdout}`
+    );
+    return res.stdout;
+  }
+
+  for (const asset of ["usdc", "sol"]) {
+    const dir = makeTmpDir();
+    // Separate per-party swap dirs & NOID_SWAP_HOME dirs so T9 HashlockRegistry (HIGH-9) isolates Alice & Bob cleanly.
+    const aliceDir = path.join(dir, "alice");
+    const bobDir = path.join(dir, "bob");
+    const aliceHome = path.join(dir, "alice-home");
+    const bobHome = path.join(dir, "bob-home");
+    for (const d of [aliceDir, bobDir, aliceHome, bobHome]) {
+      fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    }
+    const passFile = path.join(dir, "pass.txt");
+    fs.writeFileSync(passFile, "cross-lang-solana-passphrase-2026\n", { mode: 0o600 });
+    fs.chmodSync(passFile, 0o600);
+
+    // 1. Seamless pipe flow (MEDIUM-3):
+    //    `live.js keygen --stdout` -> `swap-cli sol solkey new --out keyfile --pubkey <PK> --seed-stdin`
+    //    -> `swap-cli sol new-alice --sol-key keyfile`!
+    const aliceKgSub = spawnSync(process.execPath, [LIVE_JS, "keygen", "--stdout"], {
+      encoding: "utf8",
+    });
+    assert.equal(aliceKgSub.status, 0, aliceKgSub.stderr);
+    const aliceKg = JSON.parse(aliceKgSub.stdout);
+    const aliceB58 = aliceKg.address;
+    const aliceSeedHex = aliceKg.seedHex;
+    const aliceKp = keypairFromSeed(Buffer.from(aliceSeedHex, "hex"));
+    assert.equal(encodePubkey(aliceKp.publicKey32), aliceB58);
+
+    const aliceKeyFile = path.join(aliceDir, `alice-${asset}.solkey.json`);
+    const aliceKeySealed = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "solkey", "new",
+          "--out", aliceKeyFile,
+          "--pubkey", aliceB58,
+          "--seed-stdin",
+          "--passphrase-file", passFile,
+          "--fast-kdf",
+        ],
+        { input: aliceKgSub.stdout, homeDir: aliceHome }
+      )
+    );
+    assert.equal(aliceKeySealed.pubkey, aliceB58);
+    assert.equal(aliceKeySealed.sol_key_file, aliceKeyFile);
+
+    // Bob generates a standard 64-byte Solana CLI JSON keypair via `live.js keygen --out`.
+    const bobKeyFile = path.join(bobDir, "bob.json");
+    const bobKg = await live.runCli(["keygen", "--out", bobKeyFile], {
+      stdout: makeCaptureStream(),
+      stderr: makeCaptureStream(),
+      env: {},
+    });
+    const bobB58 = bobKg.address;
+    const bobJsonRaw = fs.readFileSync(bobKeyFile, "utf8");
+    const bobKp = keypairFromSolanaJson(JSON.parse(bobJsonRaw));
+    assert.equal(encodePubkey(bobKp.publicKey32), bobB58);
+
+    // 2. Run `swap-cli sol new-alice --sol-key <aliceKeyFile>` (--fast-kdf, --profile sol-devnet, --asset usdc|sol)
+    const aliceSwap = path.join(aliceDir, `alice-${asset}.swap.json`);
+    const bundleFile = path.join(dir, `alice-${asset}.bundle.json`);
+    const amountUnits = asset === "sol" ? 5_000_000 : 12_500_000;
+
+    const aliceCreated = JSON.parse(
+      runSwapCli(
+        [
+          "sol",
+          "new-alice",
+          "--out", aliceSwap,
+          "--bundle", bundleFile,
+          "--profile", "sol-devnet",
+          "--asset", asset,
+          "--sol-amount-units", String(amountUnits),
+          "--program-id", PROGRAM_ID_B58,
+          "--alice-receiver", aliceB58,
+          "--bob-sender", bobB58,
+          "--alice-noid", ALICE_NOID_TEST,
+          "--bob-noid", BOB_NOID_TEST,
+          "--amount-micronoid", "10000000",
+          "--fee-estimate", "10000",
+          "--h-create", "300000",
+          "--sol-key", aliceKeyFile,
+          "--passphrase-file", passFile,
+          "--fast-kdf",
+        ],
+        { homeDir: aliceHome }
+      )
+    );
+    assert.equal(aliceCreated.role, "alice");
+    assert.equal(aliceCreated.chain, "solana");
+    assert.equal(aliceCreated.asset, asset);
+    assert.equal(aliceCreated.sol_key_attached, true);
+    const rustHashlockHex = aliceCreated.hashlock.replace(/^0x/i, "");
+
+    // 3. Run hardened `swap-cli sol new-bob` with Bob's required off-chain agreed terms (CRITICAL-5)
+    //    and isolated NOID_SWAP_HOME (HIGH-9)!
+    const bobSwap = path.join(bobDir, `bob-${asset}.swap.json`);
+    const bobCreated = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "new-bob",
+          "--bundle", bundleFile,
+          "--out", bobSwap,
+          "--profile", "sol-devnet",
+          "--asset", asset,
+          "--sol-amount-units", String(amountUnits),
+          "--amount-micronoid", "10000000",
+          "--program-id", PROGRAM_ID_B58,
+          "--bob-noid", BOB_NOID_TEST,
+          "--bob-sender", bobB58,
+          "--alice-receiver", aliceB58,
+        ],
+        { homeDir: bobHome }
+      )
+    );
+    assert.equal(bobCreated.role, "bob");
+    assert.equal(bobCreated.phase, "created");
+    assert.equal(bobCreated.hashlock, aliceCreated.hashlock);
+
+    // 4. Attach Bob's 64-byte Solana CLI JSON key via `swap-cli sol solkey new --swap`,
+    //    then pipe `swap-cli sol solkey emit` for BOTH Alice & Bob into `live.js address --key-stdin --expect <pubkey>`!
+    runSwapCli(
+      [
+        "sol", "solkey", "new",
+        "--swap", bobSwap,
+        "--pubkey", bobB58,
+        "--seed-stdin",
+        "--passphrase-file", passFile,
+        "--fast-kdf",
+      ],
+      { input: bobJsonRaw, homeDir: bobHome }
+    );
+
+    const emittedAliceSeed = runSwapCli(
+      ["sol", "solkey", "emit", "--swap", aliceSwap, "--passphrase-file", passFile],
+      { homeDir: aliceHome }
+    );
+    const emittedBobSeed = runSwapCli(
+      ["sol", "solkey", "emit", "--swap", bobSwap, "--passphrase-file", passFile],
+      { homeDir: bobHome }
+    );
+    assert.equal(emittedAliceSeed.trim(), aliceSeedHex);
+    assert.equal(emittedBobSeed.trim(), bobKp.secretKey32.toString("hex"));
+
+    const aliceAddrCheck = spawnSync(
+      process.execPath,
+      [LIVE_JS, "address", "--key-stdin", "--expect", aliceB58],
+      { input: emittedAliceSeed, encoding: "utf8" }
+    );
+    assert.equal(aliceAddrCheck.status, 0, aliceAddrCheck.stderr);
+    assert.equal(JSON.parse(aliceAddrCheck.stdout).matched, true);
+
+    const bobAddrCheck = spawnSync(
+      process.execPath,
+      [LIVE_JS, "address", "--key-stdin", "--expect", bobB58],
+      { input: emittedBobSeed, encoding: "utf8" }
+    );
+    assert.equal(bobAddrCheck.status, 0, bobAddrCheck.stderr);
+    assert.equal(JSON.parse(bobAddrCheck.stdout).matched, true);
+
+    // 5. LOW-3: `live.js lock --swap bob.swap.json` MUST refuse while Bob is still in `phase: "created"`!
+    const t0 = Math.floor(Date.now() / 1000);
+    const cluster = new MockDualCluster({ cluster: "devnet", blockTime: t0 });
+    cluster.setBalance(bobB58, 10_000_000_000n);
+    cluster.setBalance(aliceB58, 5_000_000_000n);
+
+    const mintBuf = asset === "sol" ? NATIVE_SOL_MINT : DEVNET_USDC_MINT;
+    let bobUsdcAta = null;
+    let aliceUsdcAta = null;
+    if (asset === "usdc") {
+      bobUsdcAta = encodePubkey(findAssociatedTokenAddressSync(bobKp.publicKey32, DEVNET_USDC_MINT).pubkey);
+      aliceUsdcAta = encodePubkey(findAssociatedTokenAddressSync(aliceKp.publicKey32, DEVNET_USDC_MINT).pubkey);
+      cluster.setSplTokenAccount(bobUsdcAta, {
+        mint: DEVNET_USDC_MINT,
+        owner: bobKp.publicKey32,
+        amount: 50_000_000n,
+      });
+    }
+
+    await assert.rejects(
+      () =>
+        runWithMock(
+          ["lock", "--swap", bobSwap, "--key-stdin", "--timelock", String(t0 + 1_200)],
+          cluster,
+          { stdin: emittedBobSeed, stdinIsTTY: false }
+        ),
+      /refusing "lock" in swap phase "created"/i
+    );
+
+    // Helper generating canonical Rust `swap-cli sol tick` Solana fixtures.
+    // Exact canonical SPL `getAccountInfo` order:
+    //   [program_id, program_data_address, (escrow_pda, vault_pda when lock_id known), receiver_ta, sender_ta, mint] + getBalance(receiver)
+    const progResp = cluster.accountsA.get(PROGRAM_ID_B58).value;
+    const pdResp = cluster.accountsA.get(PROGRAM_DATA_B58).value;
+    const mintResp = asset === "usdc" ? cluster.accountsA.get(DEVNET_USDC_MINT_B58).value : null;
+    const makeRustSolFixture = ({
+      slot,
+      blockTime,
+      includeLock = false,
+      escrowValue = null,
+      vaultValue = null,
+      receiverTaValue = null,
+      senderTaValue = null,
+      receiverBalance = 5_000_000_000,
+    }) => {
+      const calls = [
+        { method: "getGenesisHash", result: DEVNET_GENESIS_HASH },
+        { method: "getSlot", result: slot },
+        { method: "getBlockTime", result: blockTime },
+        { method: "getAccountInfo", result: { context: { slot }, value: progResp } },
+        { method: "getAccountInfo", result: { context: { slot }, value: pdResp } },
+      ];
+      if (includeLock) {
+        calls.push({ method: "getAccountInfo", result: { context: { slot }, value: escrowValue } });
+      }
+      if (asset === "usdc") {
+        if (includeLock) {
+          calls.push({ method: "getAccountInfo", result: { context: { slot }, value: vaultValue } });
+        }
+        calls.push({ method: "getAccountInfo", result: { context: { slot }, value: receiverTaValue } });
+        calls.push({ method: "getAccountInfo", result: { context: { slot }, value: senderTaValue } });
+        calls.push({ method: "getAccountInfo", result: { context: { slot }, value: mintResp } });
+      }
+      calls.push({ method: "getBalance", result: { context: { slot }, value: receiverBalance } });
+      return { description: `cross-lang ${asset} fixture`, calls };
+    };
+    const writeDualNoidObs = (tag, tip, observedAt) => {
+      const obs = {
+        observed_at: observedAt,
+        tip,
+        next_call_height: tip + 1,
+        instances: [
+          {
+            instance: { slot_index: 0, creation_id: 1, amount_micronoid: 10_000_000 },
+            matches_opening: true,
+            active_authority: null,
+          },
+        ],
+      };
+      const f1 = path.join(bobDir, `noid1-${tag}.obs.json`);
+      const f2 = path.join(bobDir, `noid2-${tag}.obs.json`);
+      fs.writeFileSync(f1, JSON.stringify(obs));
+      fs.writeFileSync(f2, JSON.stringify(obs));
+      return [f1, f2];
+    };
+
+    const bobAtaResp = asset === "usdc" ? cluster.accountsA.get(bobUsdcAta).value : null;
+
+    // 6. Real Rust Bob flow: Tick 1 (observe NOID funding at tip 300_005 -> `noid_funded`) ->
+    //    `swap-cli sol selftest` -> Tick 2 (finalized NOID at tip 300_023 -> Rust emits `lock_sol`!) ->
+    //    `swap-cli sol intent set --kind lock_sol` -> `live.js lock --swap bob.swap.json --key-stdin --send`!
+    const [noidT1a, noidT1b] = writeDualNoidObs("t1", 300_005, t0);
+    const solT1a = path.join(bobDir, "sol1-t1.fixture.json");
+    const solT1b = path.join(bobDir, "sol2-t1.fixture.json");
+    fs.writeFileSync(
+      solT1a,
+      JSON.stringify(makeRustSolFixture({ slot: 300_000_001, blockTime: t0, senderTaValue: bobAtaResp }))
+    );
+    fs.writeFileSync(
+      solT1b,
+      JSON.stringify(makeRustSolFixture({ slot: 300_000_003, blockTime: t0 + 2, senderTaValue: bobAtaResp }))
+    );
+
+    const tick1Out = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "tick",
+          "--swap", bobSwap,
+          "--noid-fixture", noidT1a,
+          "--noid-fixture", noidT1b,
+          "--sol-fixture", solT1a,
+          "--sol-fixture-2", solT1b,
+          "--now", String(t0 + 2),
+          "--write",
+        ],
+        { homeDir: bobHome }
+      )
+    );
+    assert.equal(tick1Out.next_phase, "noid_funded");
+    assert.equal(tick1Out.action.kind, "wait");
+    assert.equal(tick1Out.written, true);
+
+    // Run real Bob client-R self-test (`swap-cli sol selftest`, MEDIUM-8)
+    const selftestOut = JSON.parse(
+      runSwapCli(
+        ["sol", "selftest", "--swap", bobSwap, "--call-height", "300024"],
+        { homeDir: bobHome }
+      )
+    );
+    assert.equal(selftestOut.client_r_selftest, "passed");
+
+    // Tick 2 at tip 300_023 (300_023 - 300_005 = 18 >= NOID_FINALITY_DEPTH): finalized NOID + selftest passed -> Rust `lock_sol`!
+    const t1 = Math.max(t0 + 5, Math.floor(Date.now() / 1000));
+    cluster.blockTime = { [RPC_A]: t1, [RPC_B]: t1 + 2 };
+
+    const [noidT2a, noidT2b] = writeDualNoidObs("t2", 300_023, t1 + 2);
+    const solT2a = path.join(bobDir, "sol1-t2.fixture.json");
+    const solT2b = path.join(bobDir, "sol2-t2.fixture.json");
+    fs.writeFileSync(
+      solT2a,
+      JSON.stringify(makeRustSolFixture({ slot: 300_000_005, blockTime: t1, senderTaValue: bobAtaResp }))
+    );
+    fs.writeFileSync(
+      solT2b,
+      JSON.stringify(makeRustSolFixture({ slot: 300_000_007, blockTime: t1 + 2, senderTaValue: bobAtaResp }))
+    );
+
+    const tick2Out = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "tick",
+          "--swap", bobSwap,
+          "--noid-fixture", noidT2a,
+          "--noid-fixture", noidT2b,
+          "--sol-fixture", solT2a,
+          "--sol-fixture-2", solT2b,
+          "--now", String(t1 + 2),
+          "--write",
+        ],
+        { homeDir: bobHome }
+      )
+    );
+    assert.equal(tick2Out.next_phase, "noid_funded");
+    assert.equal(tick2Out.action.kind, "lock_sol", `expected lock_sol, got: ${JSON.stringify(tick2Out)}`);
+    assert.equal(tick2Out.written, true);
+    const rustLockIdHex = tick2Out.action.lock_id_hex;
+    const timelock = tick2Out.action.timelock;
+
+    // Cross-check JS dry-run lock produces the EXACT SAME lock_id byte-for-byte as Rust `sol tick`!
+    const { result: dryLock } = await runWithMock(
+      ["lock", "--swap", bobSwap, "--key-stdin", "--timelock", String(timelock)],
+      cluster,
+      { stdin: emittedBobSeed, stdinIsTTY: false }
+    );
+    assert.equal(dryLock.dryRun, true);
+    assert.equal(dryLock.lockAddr, rustHashlockHex);
+    assert.equal(dryLock.lockId, rustLockIdHex);
+
+    // Set Bob's `lock_sol` intent in Rust swap-cli
+    const bobIntentOut = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "intent", "set",
+          "--swap", bobSwap,
+          "--kind", "lock_sol",
+          "--lock-id", dryLock.lockId,
+          "--escrow-pda", dryLock.escrowPda,
+          "--timelock", String(timelock),
+        ],
+        { homeDir: bobHome }
+      )
+    );
+    assert.equal(bobIntentOut.pending_intent.kind, "lock_sol");
+    assert.equal(bobIntentOut.pending_intent.lock_id_hex, dryLock.lockId);
+    assert.equal(bobIntentOut.pending_intent.escrow_pda, dryLock.escrowPda);
+
+    const bobShaBefore = fileSha256(bobSwap);
+
+    // Broadcast Bob's lock using ONLY `--swap bob.swap.json --key-stdin --send` (all terms + timelock from Rust swapfile!)
+    const { result: liveLock } = await runWithMock(
+      ["lock", "--swap", bobSwap, "--key-stdin", "--send"],
+      cluster,
+      { stdin: emittedBobSeed, stdinIsTTY: false }
+    );
+    assert.equal(liveLock.sent, true);
+    assert.equal(liveLock.confirmed, true);
+    assert.equal(liveLock.lockId, bobIntentOut.pending_intent.lock_id_hex);
+    assert.equal(liveLock.escrowPda, bobIntentOut.pending_intent.escrow_pda);
+    assert.equal(liveLock.lockAddr, rustHashlockHex);
+    assert.equal(liveLock.sender, bobB58);
+    assert.equal(liveLock.receiver, aliceB58);
+    assert.equal(liveLock.amountUnits, String(amountUnits));
+    assert.equal(liveLock.warnings.includes(live.NO_SWAP_WARNING), false);
+    assert.equal(fileSha256(bobSwap), bobShaBefore, "live.js MUST NOT modify bob.swap.json");
+
+    // 7. Seed on-chain Open LockAccount (+ SPL vault for USDC) -> Alice `intent set (reveal_sol)` ->
+    //    `swap-cli sol secret` + piped `solkey emit` -> `live.js claim --swap alice.swap.json --secret-file ... --key-stdin --send`
+    const lockInfo = cluster.setEscrowLock({
+      status: LockStatus.Open,
+      sender: bobKp.publicKey32,
+      receiver: aliceKp.publicKey32,
+      mint: mintBuf,
+      amount: BigInt(amountUnits),
+      lockAddr: Buffer.from(rustHashlockHex, "hex"),
+      timelock: BigInt(timelock),
+    });
+    assert.equal(lockInfo.lockIdHex, liveLock.lockId);
+    assert.equal(lockInfo.escrowPdaB58, liveLock.escrowPda);
+    if (asset === "usdc") {
+      cluster.setSplTokenAccount(lockInfo.vaultPdaB58, {
+        mint: DEVNET_USDC_MINT,
+        owner: lockInfo.escrowPda,
+        amount: BigInt(amountUnits),
+      });
+    }
+
+    // Set Alice's `reveal_sol` intent in Rust swap-cli
+    const aliceIntentOut = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "intent", "set",
+          "--swap", aliceSwap,
+          "--kind", "reveal_sol",
+          "--lock-id", liveLock.lockId,
+          "--escrow-pda", liveLock.escrowPda,
+          "--timelock", String(timelock),
+        ],
+        { homeDir: aliceHome }
+      )
+    );
+    assert.equal(aliceIntentOut.pending_intent.kind, "reveal_sol");
+
+    // Extract Alice's sealed claim secret from Rust swap-cli over stdout pipe
+    const rustSecretHex = runSwapCli(
+      ["sol", "secret", "--swap", aliceSwap, "--passphrase-file", passFile],
+      { homeDir: aliceHome }
+    ).trim();
+    assert.match(rustSecretHex, /^[0-9a-f]{64}$/);
+    const rustSecretBuf = Buffer.from(rustSecretHex, "hex");
+    // Cross-language Poseidon2b parity check: JS poseidon2bAddrRaw(Rust secret) === Rust public.hashlock!
+    assert.equal(poseidon2bAddrRaw(rustSecretBuf).toString("hex"), rustHashlockHex);
+
+    const secretFile = path.join(aliceDir, `alice-${asset}.secret.hex`);
+    fs.writeFileSync(secretFile, `${rustSecretHex}\n`, { mode: 0o600 });
+    fs.chmodSync(secretFile, 0o600);
+
+    const aliceShaBefore = fileSha256(aliceSwap);
+
+    // Status read-only check on Alice's swap file (MEDIUM-2: sol-devnet default claimCutoffSecs = 300)
+    const { result: stAlice } = await runWithMock(["status", "--swap", aliceSwap], cluster);
+    assert.equal(stAlice.exists, true);
+    assert.equal(stAlice.lockId, liveLock.lockId);
+    assert.equal(stAlice.lockAddr, rustHashlockHex);
+    assert.equal(stAlice.claimCutoffSecs, 300);
+
+    // Broadcast Alice's claim using ONLY `--swap alice.swap.json --secret-file ... --key-stdin --send`!
+    const { result: liveClaim } = await runWithMock(
+      ["claim", "--swap", aliceSwap, "--secret-file", secretFile, "--key-stdin", "--send"],
+      cluster,
+      { stdin: emittedAliceSeed, stdinIsTTY: false }
+    );
+    assert.equal(liveClaim.sent, true);
+    assert.equal(liveClaim.confirmed, true);
+    assert.equal(liveClaim.lockId, liveLock.lockId);
+    assert.equal(liveClaim.lockAddr, rustHashlockHex);
+    assert.equal(liveClaim.receiver, aliceB58);
+    assert.equal(liveClaim.autoCreateAta, asset === "usdc");
+    assert.equal(liveClaim.claimCutoffSecs, 300);
+    assert.equal(liveClaim.warnings.includes(live.NO_SWAP_WARNING), false);
+
+    // Decode broadcast Claim instruction and verify preimage matches Rust hashlock 100% byte-for-byte
+    const claimTx = cluster.sentTxs[cluster.sentTxs.length - 1];
+    assert.equal(claimTx.signaturesValid, true);
+    const claimIxDecoded = decodeInstructionData(claimTx.instructions[claimTx.instructions.length - 1].data);
+    assert.equal(claimIxDecoded.tag, InstructionTag.Claim);
+    assert.equal(claimIxDecoded.secret.toString("hex"), rustSecretHex);
+    assert.equal(poseidon2bAddrRaw(claimIxDecoded.secret).toString("hex"), rustHashlockHex);
+
+    // 8. Verify neither alice.swap.json nor bob.swap.json was modified by live.js (SHA-256 identical!)
+    assert.equal(fileSha256(aliceSwap), aliceShaBefore, "live.js MUST NOT modify alice.swap.json");
+    assert.equal(fileSha256(bobSwap), bobShaBefore, "live.js MUST NOT modify bob.swap.json");
+
+    // 9. Bidirectional Rust verification: feed JS-encoded Claimed LockAccount (with Alice's revealed secret)
+    //    into real Rust `swap-cli sol tick --write` (dual-RPC fixtures with canonical SPL getAccountInfo order:
+    //    [program_id, program_data_address, escrow_pda, vault_pda, receiver_ta, sender_ta, mint] + getBalance(receiver))
+    //    so Rust independently recomputes `compute_lock_id`, validates `LockAccount::decode`, verifies
+    //    `sol_poseidon2b::addr_raw`, transitions Bob to `sol_claimed` -> then Bob runs `live.js close --swap --send`!
+    const claimedLockInfo = cluster.setEscrowLock({
+      status: LockStatus.Claimed,
+      sender: bobKp.publicKey32,
+      receiver: aliceKp.publicKey32,
+      mint: mintBuf,
+      amount: BigInt(amountUnits),
+      lockAddr: Buffer.from(rustHashlockHex, "hex"),
+      timelock: BigInt(timelock),
+      revealedSecret: claimIxDecoded.secret,
+    });
+    assert.equal(claimedLockInfo.lockIdHex, liveLock.lockId);
+    assert.equal(claimedLockInfo.escrowPdaB58, liveLock.escrowPda);
+
+    let aliceAtaResp = null;
+    if (asset === "usdc") {
+      cluster.setSplTokenAccount(aliceUsdcAta, {
+        mint: DEVNET_USDC_MINT,
+        owner: aliceKp.publicKey32,
+        amount: BigInt(amountUnits),
+      });
+      aliceAtaResp = cluster.accountsA.get(aliceUsdcAta).value;
+    }
+
+    const escrowResp = cluster.accountsA.get(claimedLockInfo.escrowPdaB58).value;
+    const t2 = t1 + 10;
+    const solFix1 = path.join(bobDir, `sol1-${asset}-claimed.fixture.json`);
+    const solFix2 = path.join(bobDir, `sol2-${asset}-claimed.fixture.json`);
+    fs.writeFileSync(
+      solFix1,
+      JSON.stringify(
+        makeRustSolFixture({
+          slot: 300_000_010,
+          blockTime: t2,
+          includeLock: true,
+          escrowValue: escrowResp,
+          vaultValue: null, // vault_pda closed on Claim
+          receiverTaValue: aliceAtaResp,
+          senderTaValue: bobAtaResp,
+        })
+      )
+    );
+    fs.writeFileSync(
+      solFix2,
+      JSON.stringify(
+        makeRustSolFixture({
+          slot: 300_000_012,
+          blockTime: t2 + 2,
+          includeLock: true,
+          escrowValue: escrowResp,
+          vaultValue: null,
+          receiverTaValue: aliceAtaResp,
+          senderTaValue: bobAtaResp,
+        })
+      )
+    );
+    const [noidT3a, noidT3b] = writeDualNoidObs("t3", 300_025, t2 + 2);
+
+    const rustTickOut = JSON.parse(
+      runSwapCli(
+        [
+          "sol", "tick",
+          "--swap", bobSwap,
+          "--noid-fixture", noidT3a,
+          "--noid-fixture", noidT3b,
+          "--sol-fixture", solFix1,
+          "--sol-fixture-2", solFix2,
+          "--now", String(t2 + 2),
+          "--write",
+        ],
+        { homeDir: bobHome }
+      )
+    );
+    assert.equal(rustTickOut.next_phase, "sol_claimed");
+    assert.equal(rustTickOut.action.kind, "claim_noid");
+    assert.equal(rustTickOut.secret_learned, true);
+    assert.equal(rustTickOut.written, true);
+
+    const bobAfterTick = JSON.parse(fs.readFileSync(bobSwap, "utf8"));
+    assert.equal(bobAfterTick.phase, "sol_claimed");
+    assert.equal(bobAfterTick.observed_lock_id, liveLock.lockId);
+    assert.equal(bobAfterTick.observed_timelock, timelock);
+    assert.equal(bobAfterTick.revealed_secret_hex, rustSecretHex);
+
+    // Record `close_sol` intent in Rust and execute `live.js close --swap bob.swap.json --key-stdin --send`
+    runSwapCli(
+      [
+        "sol", "intent", "set",
+        "--swap", bobSwap,
+        "--kind", "close_sol",
+        "--lock-id", liveLock.lockId,
+        "--escrow-pda", liveLock.escrowPda,
+        "--timelock", String(timelock),
+      ],
+      { homeDir: bobHome }
+    );
+    const bobCloseShaBefore = fileSha256(bobSwap);
+    const { result: liveClose } = await runWithMock(
+      ["close", "--swap", bobSwap, "--key-stdin", "--send"],
+      cluster,
+      { stdin: emittedBobSeed, stdinIsTTY: false }
+    );
+    assert.equal(liveClose.sent, true);
+    assert.equal(liveClose.confirmed, true);
+    assert.equal(liveClose.lockId, liveLock.lockId);
+    assert.equal(liveClose.escrowPda, liveLock.escrowPda);
+    assert.equal(liveClose.swap.phase, "sol_claimed");
+    assert.equal(liveClose.swap.pendingIntentKind, "close_sol");
+    assert.equal(fileSha256(bobSwap), bobCloseShaBefore, "live.js close MUST NOT modify bob.swap.json");
+  }
+});
+
+test("59. JS audit regressions (LOW-1, LOW-2, LOW-3, MEDIUM-2, INFO-4): all-zero seed rejection, parsed JSON zeroing, balance --key zeroization, lock phase created refusal, profile-aware claimCutoffSecs, and readStdinLimited listener cleanup", async () => {
+  const { EventEmitter } = require("node:events");
+  const dir = makeTmpDir();
+
+  // 1. LOW-1: loadKeypair rejects all-zero 32-byte Ed25519 seed JSON files (matching derived pubkey AND all-64 zeros)
+  const zeroSeedKp = keypairFromSeed(Buffer.alloc(32, 0));
+  const zeroKeyValidPubFile = path.join(dir, "zero-valid-pub.json");
+  fs.writeFileSync(zeroKeyValidPubFile, JSON.stringify(Array.from(zeroSeedKp.keypair64)) + "\n", {
+    mode: 0o600,
+  });
+  const zeroKeyAll64File = path.join(dir, "zero-all-64.json");
+  fs.writeFileSync(zeroKeyAll64File, JSON.stringify(new Array(64).fill(0)) + "\n", {
+    mode: 0o600,
+  });
+  assert.throws(() => live.loadKeypair(zeroKeyValidPubFile), /all-zero Ed25519 seed refused/i);
+  assert.throws(() => live.loadKeypair(zeroKeyAll64File), /all-zero Ed25519 seed refused/i);
+
+  //    parseKeypairText zeroes parsed 64-byte JSON array inside `finally` on BOTH valid and failing parses
+  const origJsonParse = JSON.parse;
+  const capturedParsedArrays = [];
+  JSON.parse = function patchedParse(text, reviver) {
+    const res = origJsonParse.call(JSON, text, reviver);
+    if (Array.isArray(res) && res.length === 64) {
+      capturedParsedArrays.push(res);
+    }
+    return res;
+  };
+  try {
+    const validArrStr = JSON.stringify(Array.from(SENDER_KP.keypair64));
+    const parsedKp = live.parseKeypairText(validArrStr, "--key-stdin");
+    assert.deepEqual(parsedKp.publicKey32, SENDER_KP.publicKey32);
+    parsedKp.secretKey32.fill(0);
+    parsedKp.keypair64.fill(0);
+
+    const badPubArr = Array.from(SENDER_KP.keypair64);
+    badPubArr[63] ^= 1;
+    assert.throws(() => live.parseKeypairText(JSON.stringify(badPubArr), "--key-stdin"), /key text not shown/i);
+
+    assert.throws(
+      () => live.parseKeypairText(JSON.stringify(Array.from(zeroSeedKp.keypair64)), "--key-stdin"),
+      /all-zero Ed25519 seed refused.*key text not shown/i
+    );
+  } finally {
+    JSON.parse = origJsonParse;
+  }
+  assert.equal(capturedParsedArrays.length, 3, "expected 3 captured 64-byte JSON arrays");
+  for (const arr of capturedParsedArrays) {
+    assert.equal(
+      arr.every((b) => b === 0),
+      true,
+      "parsed 64-byte JSON array MUST be zeroed in finally"
+    );
+  }
+
+  // 2. LOW-2: `balance --key FILE` copies `Buffer.from(kp.publicKey32)` and zeroizes private key bytes in `finally`
+  const senderKeyFile = writeKeyFile(dir, "sender-bal.json", SENDER_KP);
+  const cBal = new MockDualCluster({ cluster: "devnet" });
+  const capturedKeypairs64 = [];
+  const origConcat = Buffer.concat;
+  Buffer.concat = function patchedConcat(list, totalLength) {
+    const res = origConcat.call(Buffer, list, totalLength);
+    if (res.length === 64 && res.subarray(0, 32).equals(SENDER_KP.secretKey32)) {
+      capturedKeypairs64.push(res);
+    }
+    return res;
+  };
+  let balRes;
+  try {
+    ({ result: balRes } = await runWithMock(["balance", "--key", senderKeyFile], cBal));
+  } finally {
+    Buffer.concat = origConcat;
+  }
+  assert.equal(balRes.address, SENDER_B58);
+  assert.equal(balRes.solLamports, "10000000000");
+  assert.ok(capturedKeypairs64.length >= 1, "expected keypair64 buffer capture during balance --key");
+  for (const buf64 of capturedKeypairs64) {
+    assert.deepEqual(
+      buf64,
+      Buffer.alloc(64, 0),
+      "balance --key MUST zeroize keypair64 bytes inside finally"
+    );
+  }
+
+  // 3. LOW-3: `SWAP_REFUSED_PHASES.lock` explicitly includes `"created"` and refuses lock before NOID funding
+  assert.equal(live.SWAP_REFUSED_PHASES.lock.has("created"), true);
+  const timelock = 1_750_003_600;
+  const createdBobSwap = writeSwapJson(
+    dir,
+    "bob-created.swap.json",
+    makeSolSwapJson({ role: "bob", phase: "created", timelock })
+  );
+  const cEmpty = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_000 });
+  const callsBeforeCreated = cEmpty.calls.length;
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", createdBobSwap, "--key", senderKeyFile], cEmpty),
+    /refusing "lock" in swap phase "created"/i
+  );
+  assert.equal(cEmpty.calls.length, callsBeforeCreated, "refusal must occur before any RPC call");
+
+  // 4. MEDIUM-2: profile-aware default `claimCutoffSecs` when `--swap FILE` is passed without `--claim-cutoff-secs`
+  //    sol-rehearsal -> 180, sol-devnet -> 300, sol-mainnet -> 300 (exact parity with swap-cli/src/sol_params.rs)
+  assert.equal(live.SOL_PROFILE_CLAIM_CUTOFF_SECS["sol-rehearsal"], 180);
+  assert.equal(live.SOL_PROFILE_CLAIM_CUTOFF_SECS["sol-devnet"], 300);
+  assert.equal(live.SOL_PROFILE_CLAIM_CUTOFF_SECS["sol-mainnet"], 300);
+
+  const receiverKeyFile = writeKeyFile(dir, "receiver.json", RECEIVER_KP);
+  const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
+
+  // Set blockTime = timelock - 250 (strictly inside 300s cutoff, strictly outside 180s cutoff!)
+  const blockTimeMid = timelock - 250;
+  const cMidDev = new MockDualCluster({ cluster: "devnet", blockTime: blockTimeMid });
+  cMidDev.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  const cMidMain = new MockDualCluster({ cluster: "mainnet-beta", immutable: true, blockTime: blockTimeMid });
+  cMidMain.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+
+  const rehAliceSwap = writeSwapJson(
+    dir,
+    "alice-rehearsal.swap.json",
+    makeSolSwapJson({ role: "alice", phase: "sol_locked", profile: "sol-rehearsal", timelock })
+  );
+  const devAliceSwap = writeSwapJson(
+    dir,
+    "alice-devnet.swap.json",
+    makeSolSwapJson({ role: "alice", phase: "sol_locked", profile: "sol-devnet", timelock })
+  );
+  const mainAliceSwap = writeSwapJson(
+    dir,
+    "alice-mainnet.swap.json",
+    makeSolSwapJson({ role: "alice", phase: "sol_locked", profile: "sol-mainnet", timelock })
+  );
+
+  // status & watch: sol-rehearsal -> 180 (cutoff NOT reached at -250s), sol-devnet/sol-mainnet -> 300 (cutoff REACHED at -250s)
+  const { result: stReh } = await runWithMock(["status", "--swap", rehAliceSwap], cMidDev);
+  assert.equal(stReh.claimCutoffSecs, 180);
+  assert.equal(stReh.claimCutoffReached, false);
+
+  const { result: wReh } = await runWithMock(
+    ["watch", "--swap", rehAliceSwap, "--max-polls", "1", "--poll-ms", "0"],
+    cMidDev,
+    { sleepFn: async () => {} }
+  );
+  assert.equal(wReh.claimCutoffSecs, 180);
+  assert.equal(wReh.claimCutoffReached, false);
+
+  const { result: stDev } = await runWithMock(["status", "--swap", devAliceSwap], cMidDev);
+  assert.equal(stDev.claimCutoffSecs, 300);
+  assert.equal(stDev.claimCutoffReached, true);
+
+  const { result: wDev } = await runWithMock(
+    ["watch", "--swap", devAliceSwap, "--max-polls", "1", "--poll-ms", "0"],
+    cMidDev,
+    { sleepFn: async () => {} }
+  );
+  assert.equal(wDev.claimCutoffSecs, 300);
+  assert.equal(wDev.claimCutoffReached, true);
+
+  const { result: stMain } = await runWithMock(["status", "--swap", mainAliceSwap], cMidMain);
+  assert.equal(stMain.claimCutoffSecs, 300);
+  assert.equal(stMain.claimCutoffReached, true);
+
+  // claim at timelock - 250: sol-rehearsal (180s) ALLOWED; sol-devnet (300s) & sol-mainnet (300s) REFUSED!
+  const { result: claimRehOk } = await runWithMock(
+    ["claim", "--swap", rehAliceSwap, "--key", receiverKeyFile, "--secret-file", secretFile],
+    cMidDev
+  );
+  assert.equal(claimRehOk.dryRun, true);
+  assert.equal(claimRehOk.claimCutoffSecs, 180);
+
+  await assert.rejects(
+    () =>
+      runWithMock(
+        ["claim", "--swap", devAliceSwap, "--key", receiverKeyFile, "--secret-file", secretFile],
+        cMidDev
+      ),
+    /past claim cutoff:.*timelock - 300s/i
+  );
+  await assert.rejects(
+    () =>
+      runWithMock(
+        ["claim", "--swap", mainAliceSwap, "--key", receiverKeyFile, "--secret-file", secretFile],
+        cMidMain
+      ),
+    /past claim cutoff:.*timelock - 300s/i
+  );
+
+  // Explicit --claim-cutoff-secs overrides profile default on claim & status
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "claim",
+          "--swap", rehAliceSwap,
+          "--key", receiverKeyFile,
+          "--secret-file", secretFile,
+          "--claim-cutoff-secs", "300",
+        ],
+        cMidDev
+      ),
+    /past claim cutoff:.*timelock - 300s/i
+  );
+  const { result: stRehOverride } = await runWithMock(
+    ["status", "--swap", rehAliceSwap, "--claim-cutoff-secs", "260"],
+    cMidDev
+  );
+  assert.equal(stRehOverride.claimCutoffSecs, 260);
+  assert.equal(stRehOverride.claimCutoffReached, true);
+
+  // sol-rehearsal refuses claim once past 180s cutoff (timelock - 179)
+  const cPastReh = new MockDualCluster({ cluster: "devnet", blockTime: timelock - 179 });
+  cPastReh.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: BigInt(timelock),
+  });
+  await assert.rejects(
+    () =>
+      runWithMock(
+        ["claim", "--swap", rehAliceSwap, "--key", receiverKeyFile, "--secret-file", secretFile],
+        cPastReh
+      ),
+    /past claim cutoff:.*timelock - 180s/i
+  );
+
+  // 5. INFO-4: `readStdinLimited` removes ALL 3 listeners (`data`, `end`, `error`) on every settlement path
+  //    so repeated in-process `runCli` calls never leak listeners.
+  const mockStream = new EventEmitter();
+  mockStream.isTTY = false;
+  mockStream.pause = () => {};
+
+  const assertZeroListeners = (stage) => {
+    assert.equal(mockStream.listenerCount("data"), 0, `leaked data listener after ${stage}`);
+    assert.equal(mockStream.listenerCount("end"), 0, `leaked end listener after ${stage}`);
+    assert.equal(mockStream.listenerCount("error"), 0, `leaked error listener after ${stage}`);
+  };
+
+  // (a) 15 repeated normal `end` settlements (exceeding default EventEmitter maxListeners=10 if leaked!)
+  const seedHex = SENDER_KP.secretKey32.toString("hex");
+  for (let i = 0; i < 15; i++) {
+    const p = live.runCli(["address", "--key-stdin", "--expect", SENDER_B58], {
+      stdinStream: mockStream,
+      stdinIsTTY: false,
+      stdout: makeCaptureStream(),
+      stderr: makeCaptureStream(),
+      env: {},
+    });
+    mockStream.emit("data", Buffer.from(seedHex + "\n"));
+    mockStream.emit("end");
+    const out = await p;
+    assert.equal(out.matched, true);
+    assertZeroListeners(`normal end #${i}`);
+  }
+
+  // (b) maxBytes overflow settlement cleans up `data`, `end`, AND `error`
+  const pOverflow = live.readStdinLimited(
+    { stdinStream: mockStream, stdinIsTTY: false },
+    { maxBytes: 16, label: "key", ttyMessage: "no tty" }
+  );
+  mockStream.emit("data", Buffer.alloc(32, 0x41));
+  await assert.rejects(() => pOverflow, /exceeds maximum allowed 16 bytes/i);
+  assertZeroListeners("maxBytes overflow");
+
+  // (c) `error` settlement cleans up `data`, `end`, AND `error`
+  const pErr = live.readStdinLimited(
+    { stdinStream: mockStream, stdinIsTTY: false },
+    { maxBytes: 64, label: "key", ttyMessage: "no tty" }
+  );
+  mockStream.emit("error", new Error("synthetic EIO"));
+  await assert.rejects(() => pErr, /failed to read key from stdin/i);
+  assertZeroListeners("error event");
+});

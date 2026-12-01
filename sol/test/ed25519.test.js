@@ -342,6 +342,12 @@ test("keypairFromSolanaJson strictly validates bytes and pubkey consistency", ()
   const withStr = jsonArr.slice();
   withStr[12] = "12";
   assert.throws(() => keypairFromSolanaJson(withStr));
+
+  // LOW-1: Explicitly reject all-zero 32-byte Ed25519 seed (both with matching derived pubkey and all-64 zeros)
+  const zeroSeedKp = keypairFromSeed(Buffer.alloc(32, 0));
+  const zeroSeedWithValidPub = Array.from(zeroSeedKp.keypair64);
+  assert.throws(() => keypairFromSolanaJson(zeroSeedWithValidPub), /all-zero Ed25519 seed refused/i);
+  assert.throws(() => keypairFromSolanaJson(new Array(64).fill(0)), /all-zero Ed25519 seed refused/i);
 });
 
 test("LOW-7/INFO-3: createPrivateKeyObject zeroes temporary PKCS#8 DER buffer after key creation", () => {

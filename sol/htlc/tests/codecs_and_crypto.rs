@@ -1,11 +1,13 @@
 use sol_htlc::{
-    compute_lock_id, ct_eq32, decode_base58_32, encode_base58_32, encode_spl_mint,
-    encode_spl_token_account, is_public_test_vector_lock_addr, parse_spl_mint,
-    parse_spl_token_account, sha256, sha256_slices, ClusterPolicy, HtlcError, HtlcInstruction,
-    LockAccount, LockStatus, SplAccountState, SplMintView, SplTokenAccountView, DEVNET_USDC_MINT,
-    KAT_ADDR_ALL_80, KAT_ADDR_ALL_FF, KAT_ADDR_ALL_ZERO, KAT_ADDR_SEQ_00_1F, LOCK_ACCOUNT_MAGIC,
-    LOCK_ACCOUNT_SIZE, LOCK_ACCOUNT_VERSION, LOCK_ID_DOMAIN, MAINNET_USDC_MINT, MAINNET_USDT_MINT,
-    NATIVE_SOL_MINT, SPL_MINT_SIZE, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_ACCOUNT_SIZE,
+    compute_lock_id, create_program_address, ct_eq32, decode_base58_32, encode_base58_32,
+    encode_spl_mint, encode_spl_token_account, find_associated_token_address, find_program_address,
+    is_on_ed25519_curve, is_public_test_vector_lock_addr, parse_spl_mint, parse_spl_token_account,
+    sha256, sha256_slices, ClusterPolicy, HtlcError, HtlcInstruction, LockAccount, LockStatus,
+    SplAccountState, SplMintView, SplTokenAccountView, ASSOCIATED_TOKEN_PROGRAM_ID,
+    BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, DEVNET_USDC_MINT, KAT_ADDR_ALL_80,
+    KAT_ADDR_ALL_FF, KAT_ADDR_ALL_ZERO, KAT_ADDR_SEQ_00_1F, LOCK_ACCOUNT_MAGIC, LOCK_ACCOUNT_SIZE,
+    LOCK_ACCOUNT_VERSION, LOCK_ID_DOMAIN, MAINNET_USDC_MINT, MAINNET_USDT_MINT, NATIVE_SOL_MINT,
+    PDA_MARKER, SPL_MINT_SIZE, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_ACCOUNT_SIZE,
     SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
 };
 
@@ -629,4 +631,142 @@ fn htlc_error_codes_are_unique_and_stable() {
         assert!(formatted.contains("0x60"));
     }
     assert_eq!(codes.len(), all.len());
+}
+
+#[test]
+fn ed25519_curve_and_official_solana_sdk_pda_vectors() {
+    // Exported pinned Solana program IDs round-trip cleanly.
+    assert_eq!(
+        encode_base58_32(&BPF_LOADER_UPGRADEABLE_ID),
+        "BPFLoaderUpgradeab1e11111111111111111111111"
+    );
+    assert_eq!(
+        encode_base58_32(&ASSOCIATED_TOKEN_PROGRAM_ID),
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    );
+    assert_eq!(
+        encode_base58_32(&COMPUTE_BUDGET_PROGRAM_ID),
+        "ComputeBudget111111111111111111111111111111"
+    );
+
+    // Known Ed25519 curve points & non-curve edge cases:
+    // Identity (0, 1): y = 1 => u = 0 => on curve (both sign bits).
+    let mut id_pos = [0u8; 32];
+    id_pos[0] = 1;
+    let mut id_neg = id_pos;
+    id_neg[31] = 0x80;
+    assert!(is_on_ed25519_curve(&id_pos));
+    assert!(is_on_ed25519_curve(&id_neg));
+    // y = 0: u = -1, v = 1, x^2 = -1 has square root in F_p => on curve.
+    assert!(is_on_ed25519_curve(&[0u8; 32]));
+    // Ed25519 basepoint B (y = 4/5 mod p): 58666666...66666666 in LE.
+    let basepoint_b = hex_to_32("5866666666666666666666666666666666666666666666666666666666666666");
+    assert!(is_on_ed25519_curve(&basepoint_b));
+    // Non-canonical y = p (= 2^255 - 19 -> reduces to 0 mod p -> on curve).
+    let mut y_eq_p = [0xffu8; 32];
+    y_eq_p[0] = 0xed;
+    y_eq_p[31] = 0x7f;
+    assert!(is_on_ed25519_curve(&y_eq_p));
+    // Non-canonical y = p + 1 (= 2^255 - 18 -> reduces to 1 mod p -> on curve).
+    let mut y_eq_p1 = [0xffu8; 32];
+    y_eq_p1[0] = 0xee;
+    y_eq_p1[31] = 0x7f;
+    assert!(is_on_ed25519_curve(&y_eq_p1));
+
+    // Exact curve parity bitmask for y = 0..32 (verified against curve25519-dalek & sol/src/ed25519.js),
+    // including sign-bit (bit 255) invariance and non-canonical y = p + k reduction!
+    let expected_y_0_31 = b"11011110011000111011010111111110";
+    for (i, &ch) in expected_y_0_31.iter().enumerate() {
+        let want = ch == b'1';
+        let mut pt = [0u8; 32];
+        pt[0] = i as u8;
+        assert_eq!(is_on_ed25519_curve(&pt), want, "y={i} curve parity mismatch");
+        pt[31] = 0x80; // flip sign bit
+        assert_eq!(is_on_ed25519_curve(&pt), want, "y={i} (neg) curve parity mismatch");
+    }
+    // Non-canonical y = p + 2 (= 2^255 - 17 -> reduces to 2 mod p -> OFF curve) vs p + 3 (ON curve).
+    let mut y_eq_p2 = [0xffu8; 32];
+    y_eq_p2[0] = 0xef;
+    y_eq_p2[31] = 0x7f;
+    assert!(!is_on_ed25519_curve(&y_eq_p2));
+    y_eq_p2[0] = 0xf0;
+    assert!(is_on_ed25519_curve(&y_eq_p2));
+
+    // Official `solana-sdk` PDA test vectors (`agave/sdk/pubkey/src/lib.rs::tests::test_create_program_address`).
+    let bpf_loader = decode_base58_32("BPFLoader1111111111111111111111111111111111").unwrap();
+
+    // `[b"", &[0]]` hashes onto the Ed25519 curve -> MUST be rejected (`None`)!
+    assert_eq!(create_program_address(&[b"", &[0u8]], &bpf_loader), None);
+    let on_curve_hash = sha256_slices(&[b"", &[0u8], &bpf_loader, PDA_MARKER]);
+    assert!(is_on_ed25519_curve(&on_curve_hash));
+
+    // Exact official off-curve vectors:
+    let pda1 = create_program_address(&[b"", &[1u8]], &bpf_loader).expect("off-curve PDA 1");
+    assert_eq!(
+        encode_base58_32(&pda1),
+        "3gF2KMe9KiC6FNVBmfg9i267aMPvK37FewCip4eGBFcT"
+    );
+    assert!(!is_on_ed25519_curve(&pda1));
+
+    let pda2 = create_program_address(&["☉".as_bytes()], &bpf_loader).expect("off-curve PDA 2");
+    assert_eq!(
+        encode_base58_32(&pda2),
+        "7ytmC1nT1xY4RfxCV2ZgyA7UakC93do5ZdyhdF3EtPj7"
+    );
+    assert!(!is_on_ed25519_curve(&pda2));
+
+    let pda3 = create_program_address(&[b"Talking", b"Squirrels"], &bpf_loader)
+        .expect("off-curve PDA 3");
+    assert_eq!(
+        encode_base58_32(&pda3),
+        "HwRVBufQ4haG5XSgpspwKtNd3PC9GM9m1196uJW36vds"
+    );
+    assert!(!is_on_ed25519_curve(&pda3));
+
+    // Seed limit enforcement:
+    assert_eq!(create_program_address(&[&[0u8; 33]], &bpf_loader), None);
+    let seventeen: [&[u8]; 17] = [b"a"; 17];
+    assert_eq!(create_program_address(&seventeen, &bpf_loader), None);
+    let sixteen: [&[u8]; 16] = [b"a"; 16];
+    assert_eq!(find_program_address(&sixteen, &bpf_loader), None);
+
+    // `find_program_address` finds the highest off-curve bump and skips only on-curve bumps.
+    let mut saw_255 = false;
+    let mut saw_lower = false;
+    for i in 0u8..30 {
+        let seed = format!("htlc_v1_test_{i}");
+        let (pda, bump) = find_program_address(&[seed.as_bytes()], &bpf_loader).unwrap();
+        if bump == 255 {
+            saw_255 = true;
+        } else {
+            saw_lower = true;
+        }
+        assert_eq!(
+            create_program_address(&[seed.as_bytes(), &[bump]], &bpf_loader),
+            Some(pda)
+        );
+        assert!(!is_on_ed25519_curve(&pda));
+        for higher in (bump as u16 + 1)..=255 {
+            let hb = higher as u8;
+            assert_eq!(
+                create_program_address(&[seed.as_bytes(), &[hb]], &bpf_loader),
+                None
+            );
+            let h = sha256_slices(&[seed.as_bytes(), &[hb], &bpf_loader, PDA_MARKER]);
+            assert!(is_on_ed25519_curve(&h));
+        }
+    }
+    assert!(saw_255 && saw_lower);
+
+    // `find_associated_token_address` matches standard ATA derivation and is off-curve.
+    let owner = [0x22u8; 32];
+    let (ata, ata_bump) = find_associated_token_address(&owner, &MAINNET_USDC_MINT).unwrap();
+    assert!(!is_on_ed25519_curve(&ata));
+    assert_eq!(
+        find_program_address(
+            &[&owner, &SPL_TOKEN_PROGRAM_ID, &MAINNET_USDC_MINT],
+            &ASSOCIATED_TOKEN_PROGRAM_ID
+        ),
+        Some((ata, ata_bump))
+    );
 }

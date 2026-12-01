@@ -268,6 +268,9 @@ function keypairFromSolanaJson(arr64) {
   const claimedPubkey32 = Buffer.from(arr64.slice(32, 64));
   let kp;
   try {
+    if (seed32.every((b) => b === 0)) {
+      throw new Error("Solana JSON keypair all-zero Ed25519 seed refused");
+    }
     kp = keypairFromSeed(seed32);
   } finally {
     seed32.fill(0);

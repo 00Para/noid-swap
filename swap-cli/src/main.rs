@@ -143,6 +143,17 @@ const USAGE: &str = "usage:
   swap-cli wallet export FILE --i-understand-this-is-the-key [--passphrase-env VAR]
                 (prints the wallet's master secret and the 699-byte opening ONCE, on stdout, for a backup. To use them without this tool: import the master secret into a
                  FRESH stock-wallet data folder with `parano1d --import-wallet-secret`; the first address that wallet shows is the swap wallet's.)
+  swap-cli sol gates [--profile sol-mainnet|sol-devnet|sol-rehearsal]
+  swap-cli sol new-alice --out FILE --bundle BUNDLE --profile ... --asset sol|usdt|usdc --sol-amount-units N
+                         --program-id PK --alice-receiver PK --bob-sender PK --alice-noid ADDR --bob-noid ADDR
+                         --amount-micronoid N --fee-estimate N --h-create N [--timelock N]
+                         [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol new-bob --bundle BUNDLE --out FILE [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol solkey new|address|emit --swap FILE [--pubkey PK] [--seed-stdin] [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol secret --swap FILE [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol intent set|clear --swap FILE [--kind lock_sol|reveal_sol|refund_sol|close_sol --lock-id HEX --escrow-pda PK --timelock N --signature SIG]
+  swap-cli sol tick --swap FILE --noid-fixture FILE --sol-fixture FILE [--sol-fixture-2 FILE] [--single-node-ok] [--write]
+                    [--escrow-pda PK] [--vault-pda PK] [--receiver-ta PK] [--sender-ta PK] [--lock-id HEX]
   --transport tcp   built-in http:// client (default; no TLS)
   --transport curl  spawn curl (default /mnt/c/Windows/System32/curl.exe in WSL, else `curl`); also https://
   Plain http:// is accepted only to 127.0.0.1, localhost or [::1]; any other host needs https:// with --transport curl, or --allow-plain-http.
@@ -163,7 +174,7 @@ const USAGE: &str = "usage:
   It is a screen, not a defence.";
 
 /// Flags that never take a value, so `claim --submit FILE` cannot swallow FILE.
-const BOOL_FLAGS: [&str; 15] = [
+const BOOL_FLAGS: &[&str] = &[
     "dry-run",
     "i-understand-this-is-the-key",
     "apply",
@@ -179,6 +190,9 @@ const BOOL_FLAGS: [&str; 15] = [
     "allow-unchecked-bundle",
     "noid-rpc2-is-remote",
     "eth-rpc2-is-remote",
+    "seed-stdin",
+    "write",
+    "force",
 ];
 
 fn main() {
@@ -211,6 +225,7 @@ fn run(args: &[String]) -> Res<()> {
         "gates" => gates(&flags),
         "wallet" => wallet_cmd(&positional, &flags),
         "ethkey" => ethkey_cmd(&positional, &flags),
+        "sol" => sol_cmd(&positional, &flags),
         _ => Err(USAGE.into()),
     }
 }
@@ -220,11 +235,17 @@ const KNOWN_FLAGS: &[&str] = &[
     "accept-producer-concentration",
     "acknowledge-producer-share",
     "alice",
+    "alice-noid",
+    "alice-receiver",
     "allow-plain-http",
     "allow-unchecked-bundle",
     "amount",
+    "amount-micronoid",
     "apply",
+    "asset",
     "bob",
+    "bob-noid",
+    "bob-sender",
     "bundle",
     "call-height",
     "cancel",
@@ -240,6 +261,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "equiv-h",
     "equiv-image-id",
     "equiv-prove",
+    "escrow-pda",
     "eth",
     "eth-amount-wei",
     "eth-chain-id",
@@ -259,6 +281,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "fee-estimate",
     "flag",
     "floor-seen",
+    "force",
     "h-create",
     "h-final",
     "h-now",
@@ -268,6 +291,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "intent-out",
     "key",
     "key-stdin",
+    "kind",
+    "lock-id",
     "noid",
     "noid-fixture",
     "noid-rpc",
@@ -277,11 +302,15 @@ const KNOWN_FLAGS: &[&str] = &[
     "out",
     "params-out",
     "passphrase-env",
+    "passphrase-file",
     "payout",
     "pending-tx",
     "pinned-image-id",
     "profile",
+    "program-id",
+    "pubkey",
     "receipt",
+    "receiver-ta",
     "record",
     "record-eth",
     "record-noid",
@@ -290,16 +319,26 @@ const KNOWN_FLAGS: &[&str] = &[
     "role",
     "rpc-timeout",
     "secret-stdin",
+    "seed-stdin",
+    "sender-ta",
     "show",
+    "signature",
     "single-node-ok",
+    "sol-amount-units",
+    "sol-fixture",
+    "sol-fixture-2",
+    "sol-key",
     "stdout",
     "submit",
     "submit-rpc",
     "swap",
     "t-now",
+    "timelock",
     "transport",
     "variant",
+    "vault-pda",
     "wallet",
+    "write",
 ];
 
 /// `--key value` and bare `--flag`; repeated keys accumulate. A flag that is not in [`KNOWN_FLAGS`] is refused, and a token that starts with
@@ -2057,6 +2096,1154 @@ fn wallet_export(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
     eprintln!("WARNING: the next lines hold the wallet's master secret. Whoever has it can spend the wallet. Write it down offline; do not paste it anywhere.");
     eprintln!("To use the wallet without this tool: start a FRESH stock-wallet data folder and run `parano1d --import-wallet-secret` with the master secret; the first address the wallet shows is {}. The opening below is what a contract call needs (`contract call` takes the opening from the object file); keep it with the secret.", e.address);
     print_json(&serde_json::json!({"address": e.address, "master_secret": e.master_secret_hex.as_str(), "contract_opening_hex": e.opening_hex}))
+}
+
+// ---------------------------------------------------------------- Solana (`swap-cli sol <subcommand>`)
+
+/// LOW-6: Validate that every CLI flag passed to a `sol` subcommand is applicable to it so
+/// mistyped or cross-mode flags (such as `--apply` on `sol tick`) fail loudly instead of being ignored.
+fn check_allowed_flags(cmd: &str, flags: &HashMap<String, Vec<String>>, allowed: &[&str]) -> Res<()> {
+    let mut bad: Vec<&str> = flags
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !bad.is_empty() {
+        bad.sort_unstable();
+        let list = bad.iter().map(|k| format!("--{k}")).collect::<Vec<_>>().join(", ");
+        return Err(format!("`swap-cli {cmd}` does not accept {list}"));
+    }
+    Ok(())
+}
+
+/// MEDIUM-4: Refuse printing sensitive secret material to a terminal OR to a regular file
+/// (shell redirection to disk). Uses safe zero-unsafe POSIX `/dev/stdout` metadata inspection.
+fn check_stdout_not_terminal_or_file(cmd: &str) -> Res<()> {
+    use std::io::IsTerminal as _;
+    if std::io::stdout().is_terminal() {
+        return Err(format!(
+            "`{cmd}` writes sensitive secret material: pipe it; refusing to print to a terminal"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata("/dev/stdout")
+            .or_else(|_| std::fs::metadata("/dev/fd/1"))
+            .map_err(|e| {
+                format!(
+                    "`{cmd}` writes sensitive secret material and stdout type could not be verified ({e}); refusing"
+                )
+            })?;
+        if meta.file_type().is_file() {
+            return Err(format!(
+                "`{cmd}` writes sensitive secret material and stdout is a regular file; pipe it instead of redirecting to disk"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sol_passphrase(flags: &HashMap<String, Vec<String>>) -> Res<Passphrase> {
+    let has_file = flags.contains_key("passphrase-file");
+    let has_env = flags.contains_key("passphrase-env");
+    if has_file && has_env {
+        return Err("give at most one of --passphrase-file or --passphrase-env, not both".into());
+    }
+    if let Some(p) = flags.get("passphrase-file").and_then(|v| v.first()) {
+        // MEDIUM-6: refuse group/world-readable passphrase files on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::metadata(p).map_err(|e| format!("--passphrase-file {p}: {e}"))?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "--passphrase-file {p}: insecure permissions {mode:04o} (group/world-readable); run `chmod 600 {p}`"
+                ));
+            }
+        }
+        let raw = zeroize::Zeroizing::new(
+            std::fs::read_to_string(p).map_err(|e| format!("--passphrase-file {p}: {e}"))?,
+        );
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.len() < 12 {
+            return Err("passphrase must be at least 12 characters".into());
+        }
+        return Ok(Passphrase::new(trimmed.to_string()));
+    }
+    passphrase(flags)
+}
+
+fn sol_flag_i64(flags: &HashMap<String, Vec<String>>, key: &str) -> Res<i64> {
+    flag(flags, key)?
+        .replace('_', "")
+        .parse::<i64>()
+        .map_err(|e| format!("--{key}: {e}"))
+}
+
+fn sol_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    let sub = positional.first().ok_or(USAGE)?.as_str();
+    match sub {
+        "gates" => sol_gates_cmd(flags),
+        "new-alice" => sol_new_alice_cmd(flags),
+        "new-bob" => sol_new_bob_cmd(flags),
+        "solkey" => sol_solkey_cmd(&positional[1..], flags),
+        "secret" => sol_secret_cmd(&positional[1..], flags),
+        "intent" => sol_intent_cmd(&positional[1..], flags),
+        "selftest" | "self-test" => sol_selftest_cmd(flags),
+        "tick" => sol_tick_cmd(flags),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn sol_gates_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags("sol gates", flags, &["profile"])?;
+    let profile: swap_cli::sol_params::SolProfileName = match flags.get("profile").and_then(|v| v.first()) {
+        Some(p) => p.parse().map_err(|e: String| format!("--profile: {e}"))?,
+        None => swap_cli::sol_params::SolProfileName::SolMainnet,
+    };
+    let g = profile.gates();
+    g.validate().map_err(|e| e.to_string())?;
+    print_json(&serde_json::json!({
+        "profile": g.name.as_str(),
+        "cluster": g.cluster.as_str(),
+        "genesis_hash": g.cluster.genesis_hash(),
+        "tau_fast_s": g.tau_fast_s,
+        "w_a_s": g.w_a_s,
+        "w_a_min_s": g.w_a_min_s,
+        "m_a_s": g.m_a_s,
+        "sol_finality_s": g.sol_finality_s,
+        "de_s": g.de_s,
+        "ra_s": g.ra_s,
+        "delta_detect_s": g.delta_detect_s,
+        "two_p_auth_s": g.two_p_auth_s,
+        "b_epoch": g.b_epoch,
+        "b_fee": g.b_fee,
+        "b_final": g.b_final,
+        "b_safety": g.b_safety,
+        "b_post": g.b_post(),
+        "rhs_i1": g.rhs_i1,
+        "b_fund": g.b_fund,
+        "b_bob": g.b_bob,
+        "margin": g.margin,
+        "d_offset": g.d_offset,
+        "requires_second_node": g.requires_second_node,
+        "requires_immutable_program": g.requires_immutable_program,
+        "pinned_program_id": g.pinned_program_id.map(|pk| swap_cli::solkey::pubkey_b58(&pk)),
+        "max_noid_micro": g.max_noid_micro,
+        "max_sol_lamports": g.max_sol_lamports,
+        "max_spl_units": g.max_spl_units,
+        "min_native_sol_lamports": g.min_native_sol_lamports,
+        "max_slot_skew": g.max_slot_skew,
+        "max_time_skew_s": g.max_time_skew_s,
+    }))
+}
+
+fn sol_new_alice_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags(
+        "sol new-alice",
+        flags,
+        &[
+            "out",
+            "bundle",
+            "profile",
+            "asset",
+            "sol-amount-units",
+            "program-id",
+            "alice-receiver",
+            "bob-sender",
+            "timelock",
+            "alice-noid",
+            "bob-noid",
+            "amount-micronoid",
+            "fee-estimate",
+            "h-create",
+            "passphrase-file",
+            "passphrase-env",
+            "fast-kdf",
+            "registry",
+            "sol-key",
+        ],
+    )?;
+    let out = PathBuf::from(flag(flags, "out")?);
+    let bundle_path = PathBuf::from(flag(flags, "bundle")?);
+    if out.exists() {
+        return Err(format!("{} already exists; never overwrite a Solana swap file", out.display()));
+    }
+    if bundle_path.exists() {
+        return Err(format!("{} already exists; never overwrite a Solana bundle file", bundle_path.display()));
+    }
+    let profile: swap_cli::sol_params::SolProfileName =
+        flag(flags, "profile")?.parse().map_err(|e: String| format!("--profile: {e}"))?;
+    let asset: swap_cli::sol_params::SolAsset =
+        flag(flags, "asset")?.parse().map_err(|e: String| format!("--asset: {e}"))?;
+    let sol_amount_units = flag_u64(flags, "sol-amount-units")?;
+    let program_id = flag(flags, "program-id")?;
+    let alice_receiver = flag(flags, "alice-receiver")?;
+    let bob_sender = flag(flags, "bob-sender")?;
+    let timelock = if flags.contains_key("timelock") {
+        Some(sol_flag_i64(flags, "timelock")?)
+    } else {
+        None
+    };
+    let alice_noid = Address::parse(flag(flags, "alice-noid")?).map_err(|e| format!("--alice-noid: {e}"))?;
+    let bob_noid = Address::parse(flag(flags, "bob-noid")?).map_err(|e| format!("--bob-noid: {e}"))?;
+    let amount_micronoid = flag_u64(flags, "amount-micronoid")?;
+    let fee_estimate = flag_u64(flags, "fee-estimate")?;
+    let h_create = flag_u64(flags, "h-create")?;
+
+    let pass = sol_passphrase(flags)?;
+    let kdf = kdf_params(flags)?;
+    let secret = Secret::generate().map_err(|e| e.to_string())?;
+
+    let public = swap_cli::sol_swapfile::SolSwapPublic::build_alice(
+        &secret,
+        profile,
+        asset,
+        sol_amount_units,
+        program_id,
+        alice_receiver,
+        bob_sender,
+        timelock,
+        &alice_noid,
+        &bob_noid,
+        amount_micronoid,
+        fee_estimate,
+        h_create,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut file = swap_cli::sol_swapfile::SolSwapFile::new_alice(
+        public.clone(),
+        &secret,
+        &pass,
+        &kdf,
+        now_unix(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // MEDIUM-3: optionally attach a pre-created standalone SolKeyFile on `sol new-alice --sol-key KEYFILE`.
+    if let Some(key_path) = flags.get("sol-key").and_then(|v| v.first()) {
+        let key = swap_cli::solkey::SolKeyFile::load(Path::new(key_path))
+            .and_then(|kf| kf.open(&pass))
+            .map_err(|e| format!("--sol-key {key_path}: {e}"))?;
+        file.attach_sol_key(&key, &pass, &kdf).map_err(|e| e.to_string())?;
+    }
+
+    // HIGH-9 (T9): record hashlock in registry BEFORE writing the swap file!
+    register_hashlock(flags, &out, &public.hashlock, "alice")?;
+
+    let bundle_bytes = serde_json::to_vec_pretty(&public).map_err(|e| e.to_string())?;
+    file.save_new(&out).map_err(|e| e.to_string())?;
+    write_new(&bundle_path, &bundle_bytes)?;
+
+    print_json(&serde_json::json!({
+        "role": "alice",
+        "chain": swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN,
+        "phase": file.phase.as_str(),
+        "out": out.display().to_string(),
+        "bundle": bundle_path.display().to_string(),
+        "profile": public.sol.profile.as_str(),
+        "asset": public.sol.asset.as_str(),
+        "mint": public.sol.mint,
+        "sol_amount_units": public.sol.amount_units,
+        "amount_micronoid": public.amount_micronoid,
+        "max_fee_micronoid": public.max_fee_micronoid,
+        "deadline_height": public.deadline_height,
+        "lock_by_height": public.lock_by_height,
+        "contract_root": public.contract_root,
+        "claim_authority": public.claim_authority,
+        "hashlock": format!("0x{}", hex::encode(public.hashlock)),
+        "public_digest": format!("0x{}", hex::encode(public.digest())),
+        "sol_key_attached": file.sol_key.is_some(),
+    }))
+}
+
+fn sol_new_bob_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags(
+        "sol new-bob",
+        flags,
+        &[
+            "out",
+            "bundle",
+            "profile",
+            "asset",
+            "sol-amount-units",
+            "amount-micronoid",
+            "program-id",
+            "bob-noid",
+            "bob-sender",
+            "alice-receiver",
+            "timelock",
+            "registry",
+            "sol-key",
+            "passphrase-file",
+            "passphrase-env",
+            "fast-kdf",
+        ],
+    )?;
+    let out = PathBuf::from(flag(flags, "out")?);
+    if out.exists() {
+        return Err(format!("{} already exists; never overwrite a Solana swap file", out.display()));
+    }
+    let bundle_path = flag(flags, "bundle")?;
+    let raw = std::fs::read(bundle_path).map_err(|e| format!("--bundle {bundle_path}: {e}"))?;
+    let public: swap_cli::sol_swapfile::SolSwapPublic =
+        serde_json::from_slice(&raw).map_err(|e| format!("--bundle {bundle_path}: invalid Solana bundle JSON: {e}"))?;
+
+    // CRITICAL-5: Require Bob's off-chain agreed terms and verify Alice's bundle against `Some(&terms)`!
+    let profile: swap_cli::sol_params::SolProfileName = required(
+        flags,
+        "profile",
+        "Bob must specify the agreed Solana profile (sol-mainnet, sol-devnet, or sol-rehearsal)",
+    )?
+    .parse()
+    .map_err(|e: String| format!("--profile: {e}"))?;
+    let asset: swap_cli::sol_params::SolAsset = required(
+        flags,
+        "asset",
+        "Bob must specify the agreed Solana asset (sol, usdt, or usdc)",
+    )?
+    .parse()
+    .map_err(|e: String| format!("--asset: {e}"))?;
+    let sol_amount_units = required_u64(
+        flags,
+        "sol-amount-units",
+        "Bob must specify the agreed Solana leg amount in base units",
+    )?;
+    let amount_micronoid = required_u64(
+        flags,
+        "amount-micronoid",
+        "Bob must specify the agreed Parano1d NOID amount in micro-NOID",
+    )?;
+    let prog_raw = required(
+        flags,
+        "program-id",
+        "Bob must specify the agreed Solana HTLC program ID",
+    )?;
+    let prog_bytes = sol_htlc::decode_base58_32(prog_raw.trim())
+        .map_err(|_| "--program-id: invalid canonical Base58 Solana pubkey".to_string())?;
+    let bob_noid = Address::parse(required(
+        flags,
+        "bob-noid",
+        "Bob must specify his own Parano1d recipient address",
+    )?)
+    .map_err(|e| format!("--bob-noid: {e}"))?;
+    let bob_sender_pk = swap_cli::solkey::parse_pubkey(required(
+        flags,
+        "bob-sender",
+        "Bob must specify his own Solana sender pubkey",
+    )?)
+    .map_err(|e| format!("--bob-sender: {e}"))?;
+    let alice_receiver = match flags.get("alice-receiver").and_then(|v| v.first()) {
+        Some(s) => {
+            let pk = swap_cli::solkey::parse_pubkey(s)
+                .map_err(|e| format!("--alice-receiver: {e}"))?;
+            Some(swap_cli::solkey::pubkey_b58(&pk))
+        }
+        None => None,
+    };
+    let timelock = if flags.contains_key("timelock") {
+        Some(sol_flag_i64(flags, "timelock")?)
+    } else {
+        None
+    };
+
+    let terms = swap_cli::sol_swapfile::SolBobTerms {
+        profile,
+        asset,
+        amount_units: sol_amount_units,
+        amount_micronoid,
+        program_id: sol_htlc::encode_base58_32(&prog_bytes).as_str().to_string(),
+        bob_noid,
+        bob_sender: swap_cli::solkey::pubkey_b58(&bob_sender_pk),
+        alice_receiver,
+        timelock,
+    };
+
+    let mut file =
+        swap_cli::sol_swapfile::SolSwapFile::new_bob(public.clone(), Some(&terms), now_unix())
+            .map_err(|e| e.to_string())?;
+
+    // MEDIUM-3: optionally attach a pre-created standalone SolKeyFile on `sol new-bob --sol-key KEYFILE`.
+    if let Some(key_path) = flags.get("sol-key").and_then(|v| v.first()) {
+        let pass = sol_passphrase(flags)?;
+        let kdf = kdf_params(flags)?;
+        let key = swap_cli::solkey::SolKeyFile::load(Path::new(key_path))
+            .and_then(|kf| kf.open(&pass))
+            .map_err(|e| format!("--sol-key {key_path}: {e}"))?;
+        file.attach_sol_key(&key, &pass, &kdf).map_err(|e| e.to_string())?;
+    }
+
+    // HIGH-9 (T9): record hashlock in registry BEFORE writing the swap file!
+    register_hashlock(flags, &out, &public.hashlock, "bob")?;
+
+    file.save_new(&out).map_err(|e| e.to_string())?;
+
+    print_json(&serde_json::json!({
+        "role": "bob",
+        "chain": swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN,
+        "phase": file.phase.as_str(),
+        "out": out.display().to_string(),
+        "profile": public.sol.profile.as_str(),
+        "asset": public.sol.asset.as_str(),
+        "mint": public.sol.mint,
+        "sol_amount_units": public.sol.amount_units,
+        "amount_micronoid": public.amount_micronoid,
+        "max_fee_micronoid": public.max_fee_micronoid,
+        "deadline_height": public.deadline_height,
+        "lock_by_height": public.lock_by_height,
+        "contract_root": public.contract_root,
+        "claim_authority": public.claim_authority,
+        "hashlock": format!("0x{}", hex::encode(public.hashlock)),
+        "public_digest": format!("0x{}", hex::encode(public.digest())),
+        "sol_key_attached": file.sol_key.is_some(),
+    }))
+}
+
+fn sol_solkey_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    use std::io::{IsTerminal as _, Write as _};
+    let sub = positional.first().ok_or(USAGE)?.as_str();
+    match sub {
+        "new" => {
+            check_allowed_flags(
+                "sol solkey new",
+                flags,
+                &[
+                    "swap",
+                    "out",
+                    "pubkey",
+                    "seed-stdin",
+                    "passphrase-file",
+                    "passphrase-env",
+                    "fast-kdf",
+                ],
+            )?;
+            let swap_opt = flags.get("swap").and_then(|v| v.first());
+            let out_opt = flags.get("out").and_then(|v| v.first());
+            if swap_opt.is_some() == out_opt.is_some() {
+                return Err("`sol solkey new` requires exactly one of --swap FILE or --out KEYFILE".into());
+            }
+            if std::io::stdin().is_terminal() {
+                return Err("`sol solkey new` reads the Ed25519 seed from a pipe (stdin is a terminal; refusing to read raw key interactively)".into());
+            }
+            let pk_str = flag(flags, "pubkey")?;
+            let pk = swap_cli::solkey::parse_pubkey(pk_str).map_err(|e| format!("--pubkey: {e}"))?;
+            let pass = sol_passphrase(flags)?;
+            let kdf = kdf_params(flags)?;
+            let seed_text = read_stdin_limited(4096)?;
+            // MEDIUM-3: verify pubkey binding against 64-byte Solana CLI JSON [32..64] and `live.js keygen --stdout` JSON!
+            let seed = swap_cli::solkey::parse_seed_for_pubkey(&seed_text, &pk)
+                .map_err(|e| e.to_string())?;
+            let key = swap_cli::solkey::SolKey::new(seed, pk).map_err(|e| e.to_string())?;
+
+            if let Some(out_p) = out_opt {
+                let out_path = PathBuf::from(out_p);
+                swap_cli::solkey::SolKeyFile::create(&key, &pass, &kdf)
+                    .and_then(|kf| kf.save_new(&out_path))
+                    .map_err(|e| e.to_string())?;
+                return print_json(&serde_json::json!({
+                    "pubkey": key.pubkey_b58(),
+                    "sol_key_file": out_path.display().to_string(),
+                }));
+            }
+
+            let swap_path = PathBuf::from(swap_opt.unwrap());
+            let _lock = lock_swap_file(&swap_path)?;
+            let mut file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
+            file.attach_sol_key(&key, &pass, &kdf).map_err(|e| e.to_string())?;
+            file.save(&swap_path).map_err(|e| e.to_string())?;
+
+            print_json(&serde_json::json!({
+                "pubkey": key.pubkey_b58(),
+                "role": file.role.to_string(),
+                "swap": swap_path.display().to_string(),
+            }))
+        }
+        "address" => {
+            check_allowed_flags("sol solkey address", flags, &["swap", "out"])?;
+            let target = flags
+                .get("swap")
+                .or_else(|| flags.get("out"))
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .or_else(|| positional.get(1).map(String::as_str))
+                .ok_or(USAGE)?;
+            let v = read_json_file(target)?;
+            if v.get("public").is_some() {
+                let file = swap_cli::sol_swapfile::SolSwapFile::load(Path::new(target))
+                    .map_err(|e| e.to_string())?;
+                print_json(&serde_json::json!({
+                    "role": file.role.to_string(),
+                    "pubkey": file.sol_key.as_ref().map(|k| k.pubkey.clone()),
+                    "alice_receiver": file.public.sol.alice_receiver,
+                    "bob_sender": file.public.sol.bob_sender,
+                    "sealed": file.sol_key.is_some(),
+                }))
+            } else {
+                let kf = swap_cli::solkey::SolKeyFile::load(Path::new(target))
+                    .map_err(|e| e.to_string())?;
+                kf.pubkey().map_err(|e| e.to_string())?;
+                print_json(&serde_json::json!({
+                    "pubkey": kf.pubkey,
+                    "sealed": true,
+                }))
+            }
+        }
+        "emit" => {
+            check_allowed_flags(
+                "sol solkey emit",
+                flags,
+                &["swap", "passphrase-file", "passphrase-env"],
+            )?;
+            // MEDIUM-4: refuse terminal AND regular-file stdout!
+            check_stdout_not_terminal_or_file("sol solkey emit")?;
+            let target = match flags.get("swap").and_then(|v| v.first()) {
+                Some(p) => p.as_str(),
+                None => positional.get(1).map(String::as_str).ok_or(USAGE)?,
+            };
+            let pass = sol_passphrase(flags)?;
+            let v = read_json_file(target)?;
+            let key = if v.get("public").is_some() {
+                swap_cli::sol_swapfile::SolSwapFile::load(Path::new(target))
+                    .map_err(|e| e.to_string())?
+                    .decrypt_sol_key(&pass)
+                    .map_err(|e| e.to_string())?
+            } else {
+                swap_cli::solkey::SolKeyFile::load(Path::new(target))
+                    .and_then(|kf| kf.open(&pass))
+                    .map_err(|e| e.to_string())?
+            };
+            let hex = key.emit_hex();
+            let line = zeroize::Zeroizing::new(format!("{}\n", hex.as_str()));
+            let mut out = std::io::stdout().lock();
+            out.write_all(line.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("stdout: {e}"))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn sol_secret_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    use std::io::Write as _;
+    check_allowed_flags(
+        "sol secret",
+        flags,
+        &["swap", "passphrase-file", "passphrase-env"],
+    )?;
+    // MEDIUM-4: refuse terminal AND regular-file stdout!
+    check_stdout_not_terminal_or_file("sol secret")?;
+    let swap_path = match flags.get("swap").and_then(|v| v.first()) {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(positional.first().ok_or(USAGE)?),
+    };
+    let pass = sol_passphrase(flags)?;
+    let file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
+    let secret = file.decrypt_secret(&pass).map_err(|e| e.to_string())?;
+    // MEDIUM-4: wrap hex::encode in Zeroizing before formatting output line.
+    let hex_secret = zeroize::Zeroizing::new(hex::encode(secret.bytes()));
+    let line = zeroize::Zeroizing::new(format!("{}\n", hex_secret.as_str()));
+    let mut out = std::io::stdout().lock();
+    out.write_all(line.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("stdout: {e}"))
+}
+
+fn sol_intent_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    let sub = positional.first().ok_or(USAGE)?.as_str();
+    match sub {
+        "set" => {
+            check_allowed_flags(
+                "sol intent set",
+                flags,
+                &["swap", "kind", "lock-id", "escrow-pda", "timelock", "signature"],
+            )?;
+            let swap_path = PathBuf::from(flag(flags, "swap")?);
+            let _lock = lock_swap_file(&swap_path)?;
+            let mut file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
+            let kind = flag(flags, "kind")?.to_string();
+            let lock_id_hex = flag(flags, "lock-id")?.to_string();
+            let escrow_pda = flag(flags, "escrow-pda")?.to_string();
+            let timelock = sol_flag_i64(flags, "timelock")?;
+            let tx_signature = flags.get("signature").and_then(|v| v.first()).cloned();
+            let intent = swap_cli::sol_swapfile::SolPendingIntent {
+                kind,
+                lock_id_hex,
+                escrow_pda,
+                timelock,
+                created_at: now_unix(),
+                tx_signature,
+            };
+            file.set_pending_intent(intent).map_err(|e| e.to_string())?;
+            file.save(&swap_path).map_err(|e| e.to_string())?;
+            print_json(&serde_json::json!({
+                "swap": swap_path.display().to_string(),
+                "pending_intent": file.pending_intent,
+            }))
+        }
+        "clear" => {
+            check_allowed_flags("sol intent clear", flags, &["swap", "force"])?;
+            let swap_path = PathBuf::from(flag(flags, "swap")?);
+            let _lock = lock_swap_file(&swap_path)?;
+            let mut file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
+            // HIGH-9: refuse dropping an active `lock_sol` or `reveal_sol` intent unless `--force` is passed.
+            if let Some(intent) = &file.pending_intent {
+                if matches!(intent.kind.as_str(), "lock_sol" | "reveal_sol")
+                    && !flags.contains_key("force")
+                {
+                    return Err(format!(
+                        "refusing to clear active {:?} pending intent without --force: wait for chain confirmation via `swap-cli sol tick --write`, or pass --force only after verifying on-chain that the transaction was never broadcast (clearing an in-flight lock_sol risks double-locking)",
+                        intent.kind
+                    ));
+                }
+            }
+            file.clear_pending_intent();
+            file.save(&swap_path).map_err(|e| e.to_string())?;
+            print_json(&serde_json::json!({
+                "swap": swap_path.display().to_string(),
+                "pending_intent": file.pending_intent,
+            }))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// MEDIUM-8: `swap-cli sol selftest --swap FILE [--call-height H | --noid-rpc URL]`.
+/// Proves and verifies a throwaway Parano1d `HashTimeLockV2` claim via client R and persists the
+/// build-bound record into Bob's Solana swap file (required before `LockSol` on Mainnet & Devnet).
+fn sol_selftest_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags(
+        "sol selftest",
+        flags,
+        &[
+            "swap",
+            "call-height",
+            "noid-rpc",
+            "transport",
+            "curl-path",
+            "rpc-timeout",
+            "allow-plain-http",
+        ],
+    )?;
+    let swap_path = PathBuf::from(flag(flags, "swap")?);
+    let _lock = lock_swap_file(&swap_path)?;
+    let mut file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
+    if file.role != Role::Bob {
+        return Err("`sol selftest` is for Bob's Solana swap file only".into());
+    }
+    if flags.contains_key("call-height") && flags.contains_key("noid-rpc") {
+        return Err("sol selftest: give at most one of --call-height or --noid-rpc, not both".into());
+    }
+    let call_height = if let Some(h) = flags.get("call-height").and_then(|v| v.first()) {
+        h.replace('_', "")
+            .parse::<u64>()
+            .map_err(|e| format!("--call-height: {e}"))?
+    } else if flags.contains_key("noid-rpc") {
+        let mut net = net(flags)?;
+        if !flags.contains_key("transport")
+            && flags
+                .get("noid-rpc")
+                .is_some_and(|urls| urls.iter().any(|u| u.trim().to_ascii_lowercase().starts_with("https://")))
+        {
+            net.curl = true;
+        }
+        let ((rpc, _label), _second, _notes) = chain_source(flags, "noid", &net)?;
+        let tip_val = rpc
+            .call("paranoid_blockCount", serde_json::json!([]))
+            .map_err(|e| format!("parano1d watcher: {e}"))?;
+        let tip: u64 = serde_json::from_value(tip_val)
+            .map_err(|e| format!("parano1d watcher: decode: paranoid_blockCount: {e}"))?;
+        tip.checked_add(1)
+            .ok_or_else(|| "parano1d watcher: decode: paranoid_blockCount: height overflows u64".to_string())?
+    } else {
+        file.public.deadline_height.saturating_sub(1)
+    };
+
+    // Clear earlier record and persist BEFORE proving (mirroring REVIEW-7 R7-2).
+    if file.clear_client_r_selftest() {
+        file.save(&swap_path)
+            .map_err(|e| format!("could not clear earlier self-test record before proving: {e}"))?;
+    }
+
+    let rec = swap_cli::client::raw::sol_client_r_selftest(call_height, now_unix(), &file.public)
+        .map_err(|e| format!("client R self-test FAILED, so Bob must not lock Solana: {e}"))?;
+    file.record_client_r_selftest(rec.clone()).map_err(|e| e.to_string())?;
+    file.save(&swap_path).map_err(|e| e.to_string())?;
+
+    print_json(&serde_json::json!({
+        "client_r_selftest": "passed",
+        "auth_version": rec.auth_version,
+        "call_height": rec.call_height,
+        "proof_ms": rec.proof_ms,
+        "build_id": rec.build_id,
+        "recorded_in": swap_path.display().to_string(),
+    }))
+}
+
+/// LOW-5: Withhold spend-action parameters (`lock_id_hex`, `timelock`, etc.) on read-only
+/// `sol tick` (without `--write`), matching ETH `tick` REVIEW-3 F3.
+fn sol_printable_action(
+    action: &swap_cli::sol_engine::SolAction,
+    write: bool,
+) -> Res<serde_json::Value> {
+    use swap_cli::sol_engine::SolAction;
+    if !write {
+        let withheld_kind = match action {
+            SolAction::LockSol { .. } => Some("lock_sol"),
+            SolAction::RevealSol { .. } => Some("reveal_sol"),
+            SolAction::RefundSol { .. } => Some("refund_sol"),
+            SolAction::CloseSol { .. } => Some("close_sol"),
+            _ => None,
+        };
+        if let Some(kind) = withheld_kind {
+            return Ok(serde_json::json!({
+                "kind": kind,
+                "parameters": "withheld",
+                "note": "a read-only `sol tick` records nothing; pass --write to persist state and print spend parameters",
+            }));
+        }
+    }
+    serde_json::to_value(action).map_err(|e| e.to_string())
+}
+
+fn load_sol_noid_fixture(
+    path: &str,
+    file: &swap_cli::sol_swapfile::SolSwapFile,
+    closed_by: Option<&str>,
+    skip_mempool_scan: bool,
+) -> Res<NoidObservation> {
+    let raw = read_json_file(path)?;
+    if raw.get("calls").is_some() {
+        let rpc = FixtureRpc::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+        NoidWatcher::new(&rpc, file.public.opening_hex.clone())
+            .with_agreed_amount(file.public.amount_micronoid)
+            .with_tracked_slot(
+                file.noid_funded_slot.map(|(s, _)| s),
+                file.noid_funded_final,
+            )
+            .with_skip_mempool_scan(skip_mempool_scan)
+            .observe(closed_by)
+            .map_err(|e| format!("parano1d watcher: {e}"))
+    } else {
+        let obs: NoidObservation =
+            serde_json::from_value(raw).map_err(|e| format!("--noid-fixture {path}: {e}"))?;
+        if let Some(cb) = closed_by {
+            match &obs.confirmed_tx {
+                Some(tx) if tx.txid.eq_ignore_ascii_case(cb) => {}
+                Some(tx) => {
+                    return Err(format!(
+                        "--closed-by {cb} conflicts with confirmed_tx.txid {} in --noid-fixture {path}",
+                        tx.txid
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "--closed-by {cb} requires a recorded Parano1d RPC fixture ({{\"calls\": [...]}}) or a fixture with matching confirmed_tx"
+                    ));
+                }
+            }
+        }
+        Ok(obs)
+    }
+}
+
+fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags(
+        "sol tick",
+        flags,
+        &[
+            "swap",
+            "noid-fixture",
+            "sol-fixture",
+            "sol-fixture-2",
+            "lock-id",
+            "escrow-pda",
+            "vault-pda",
+            "receiver-ta",
+            "sender-ta",
+            "closed-by",
+            "single-node-ok",
+            "write",
+            "now",
+        ],
+    )?;
+    let swap_path = PathBuf::from(flag(flags, "swap")?);
+    let write = flags.contains_key("write");
+    // HIGH-8: Acquire exclusive swap-file lock whenever persisting via `--write`.
+    let _lock = if write { Some(lock_swap_file(&swap_path)?) } else { None };
+    let mut file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
+
+    // HIGH-5: Optional `--closed-by TXID` passed to `NoidWatcher::observe(closed_by)`.
+    let closed_by = match flags.get("closed-by").and_then(|v| v.first()) {
+        Some(tx) => Some(normalize_txid(tx)?),
+        None => None,
+    };
+
+    let single_node_ok = flags.contains_key("single-node-ok");
+
+    // Parano1d observation (supports 1 or 2 distinct `--noid-fixture` paths).
+    let noid_fixtures = flags
+        .get("noid-fixture")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("missing --noid-fixture\n{USAGE}"))?;
+    if noid_fixtures.len() > 2 {
+        return Err("at most two --noid-fixture files are supported".into());
+    }
+    if noid_fixtures.len() == 2 {
+        check_distinct_fixtures("noid", noid_fixtures)?;
+    }
+    let mut noid_obs = load_sol_noid_fixture(&noid_fixtures[0], &file, closed_by.as_deref(), false)?;
+    if noid_fixtures.len() == 2 {
+        match load_sol_noid_fixture(&noid_fixtures[1], &file, closed_by.as_deref(), true) {
+            Ok(obs2) => noid_obs.second = Some(Box::new(obs2)),
+            Err(e) => noid_obs.second_error = Some(e),
+        }
+    }
+    noid_obs.single_node_ok = single_node_ok;
+
+    // Wall clock: `--now UNIX_SECS` for deterministic recorded fixture replay, else real clock.
+    let now = match flags.get("now").and_then(|v| v.first()) {
+        Some(t) => {
+            let t = t.replace('_', "").parse::<u64>().map_err(|e| format!("--now: {e}"))?;
+            noid_obs.observed_at = Some(t);
+            if let Some(s2) = noid_obs.second.as_mut() {
+                s2.observed_at = Some(t);
+            }
+            t
+        }
+        None => now_unix(),
+    };
+
+    // Solana observation via FixtureRpc (primary + optional independent second fixture).
+    let sol_fixture_1 = flag(flags, "sol-fixture")?.to_string();
+    let sol_fixture_2 = flags.get("sol-fixture-2").and_then(|v| v.first()).cloned();
+    if let Some(ref f2) = sol_fixture_2 {
+        check_distinct_fixtures("sol", &[sol_fixture_1.clone(), f2.clone()])?;
+    }
+    let rpc1 = FixtureRpc::from_file(Path::new(&sol_fixture_1)).map_err(|e| e.to_string())?;
+    let rpc2 = match &sol_fixture_2 {
+        Some(f2) => Some(FixtureRpc::from_file(Path::new(f2)).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
+    let decode_b58 = |s: &str, name: &str| -> Res<[u8; 32]> {
+        sol_htlc::decode_base58_32(s).map_err(|_| format!("{name}: invalid Base58 pubkey"))
+    };
+    let opt_b58 = |key: &str| -> Res<Option<[u8; 32]>> {
+        match flags.get(key).and_then(|v| v.first()) {
+            Some(s) => Ok(Some(decode_b58(s, key)?)),
+            None => Ok(None),
+        }
+    };
+
+    let program_id = decode_b58(&file.public.sol.program_id, "sol.program_id")?;
+    let mint = decode_b58(&file.public.sol.mint, "sol.mint")?;
+    let alice_receiver = decode_b58(&file.public.sol.alice_receiver, "sol.alice_receiver")?;
+    let bob_sender = decode_b58(&file.public.sol.bob_sender, "sol.bob_sender")?;
+
+    // CRITICAL-2, HIGH-1, HIGH-8: Strict conflict checks against persisted state AND canonical PDA/ATA derivation!
+    let pending_lid = match &file.pending_intent {
+        Some(i) => Some(parse_hex32(&i.lock_id_hex).map_err(|e| format!("pending_intent.lock_id_hex: {e}"))?),
+        None => None,
+    };
+    let obs_lid = match &file.observed_lock_id {
+        Some(h) => Some(parse_hex32(h).map_err(|e| format!("observed_lock_id: {e}"))?),
+        None => None,
+    };
+    let flag_lid = match flags.get("lock-id").and_then(|v| v.first()) {
+        Some(h) => {
+            let parsed = parse_hex32(h).map_err(|e| format!("--lock-id: {e}"))?;
+            if let Some(pl) = pending_lid {
+                if parsed != pl {
+                    return Err("--lock-id conflicts with swap file's pending_intent.lock_id_hex".into());
+                }
+            }
+            if let Some(ol) = obs_lid {
+                if parsed != ol {
+                    return Err("--lock-id conflicts with swap file's observed_lock_id".into());
+                }
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let expected_lock_id = flag_lid.or(pending_lid).or(obs_lid);
+
+    // Derive canonical escrow_pda deterministically whenever lock_id is known (`CRITICAL-2`, `HIGH-1`).
+    let canonical_escrow = match expected_lock_id {
+        Some(lid) => Some(
+            sol_htlc::crypto::find_program_address(
+                &[sol_htlc::constants::ESCROW_PDA_SEED, &lid],
+                &program_id,
+            )
+            .ok_or("failed to derive canonical escrow_pda")?
+            .0,
+        ),
+        None => None,
+    };
+    let pending_escrow = match &file.pending_intent {
+        Some(i) => Some(decode_b58(&i.escrow_pda, "pending_intent.escrow_pda")?),
+        None => None,
+    };
+    let obs_escrow = match &file.observed_escrow_pda {
+        Some(s) => Some(decode_b58(s, "observed_escrow_pda")?),
+        None => None,
+    };
+    let flag_escrow = match opt_b58("escrow-pda")? {
+        Some(pk) => {
+            if let Some(ce) = canonical_escrow {
+                if pk != ce {
+                    return Err(format!(
+                        "--escrow-pda disagrees with canonical escrow PDA {}",
+                        sol_htlc::encode_base58_32(&ce)
+                    ));
+                }
+            }
+            if let Some(pe) = pending_escrow {
+                if pk != pe {
+                    return Err("--escrow-pda conflicts with swap file's pending_intent.escrow_pda".into());
+                }
+            }
+            if let Some(oe) = obs_escrow {
+                if pk != oe {
+                    return Err("--escrow-pda conflicts with swap file's observed_escrow_pda".into());
+                }
+            }
+            Some(pk)
+        }
+        None => None,
+    };
+    let escrow_pda = flag_escrow.or(canonical_escrow).or(pending_escrow).or(obs_escrow);
+
+    // Canonical SPL accounts (`vault_pda`, `receiver_ta`, `sender_ta`) — `HIGH-1` & `HIGH-8`.
+    let (vault_pda, receiver_ta, sender_ta) = if mint == sol_htlc::constants::NATIVE_SOL_MINT {
+        if flags.contains_key("vault-pda")
+            || flags.contains_key("receiver-ta")
+            || flags.contains_key("sender-ta")
+        {
+            return Err(
+                "--vault-pda, --receiver-ta, and --sender-ta are only valid for SPL token swaps, not native SOL"
+                    .into(),
+            );
+        }
+        (None, None, None)
+    } else {
+        let canonical_vault = match expected_lock_id {
+            Some(lid) => Some(
+                sol_htlc::crypto::find_program_address(
+                    &[sol_htlc::constants::VAULT_PDA_SEED, &lid],
+                    &program_id,
+                )
+                .ok_or("failed to derive canonical vault_pda")?
+                .0,
+            ),
+            None => None,
+        };
+        let flag_vault = match opt_b58("vault-pda")? {
+            Some(pk) => {
+                if let Some(cv) = canonical_vault {
+                    if pk != cv {
+                        return Err(format!(
+                            "--vault-pda disagrees with canonical vault PDA {}",
+                            sol_htlc::encode_base58_32(&cv)
+                        ));
+                    }
+                }
+                Some(pk)
+            }
+            None => None,
+        };
+        let vault = flag_vault.or(canonical_vault);
+
+        let canonical_rta = sol_htlc::crypto::find_associated_token_address(&alice_receiver, &mint)
+            .ok_or("failed to derive canonical receiver ATA")?
+            .0;
+        if let Some(pk) = opt_b58("receiver-ta")? {
+            if pk != canonical_rta {
+                return Err(format!(
+                    "--receiver-ta disagrees with canonical receiver ATA {}",
+                    sol_htlc::encode_base58_32(&canonical_rta)
+                ));
+            }
+        }
+        let canonical_sta = sol_htlc::crypto::find_associated_token_address(&bob_sender, &mint)
+            .ok_or("failed to derive canonical sender ATA")?
+            .0;
+        if let Some(pk) = opt_b58("sender-ta")? {
+            if pk != canonical_sta {
+                return Err(format!(
+                    "--sender-ta disagrees with canonical sender ATA {}",
+                    sol_htlc::encode_base58_32(&canonical_sta)
+                ));
+            }
+        }
+        (vault, Some(canonical_rta), Some(canonical_sta))
+    };
+
+    let query = swap_cli::watch::sol::SolWatchQuery {
+        program_id,
+        mint,
+        receiver: alice_receiver,
+        expected_lock_id,
+        escrow_pda,
+        vault_pda,
+        receiver_ta,
+        sender_ta,
+    };
+
+    let sol_obs = swap_cli::watch::sol::poll_sol_dual(
+        &rpc1,
+        rpc2.as_ref().map(|r| r as &dyn JsonRpc),
+        &query,
+        now,
+        single_node_ok,
+    )
+    .map_err(|e| format!("solana watcher: {e}"))?;
+
+    let decision = swap_cli::sol_engine::decide(&file, &noid_obs, &sol_obs, now);
+    let gates = file.public.sol.profile.gates();
+    let sol_dual_clean = sol_obs.dual_node_issues(gates).is_empty();
+
+    if write {
+        file.phase = decision.next_phase;
+
+        // CRITICAL-3: track NOID funding slot & finality strictly; clear on Created; reset on slot/creation_id change!
+        if decision.next_phase == swap_cli::sol_swapfile::SolPhase::Created {
+            file.noid_funded_at_height = None;
+            file.noid_funded_slot = None;
+            file.noid_funded_final = false;
+        } else {
+            let matching_noid: Vec<_> = noid_obs
+                .all_instances()
+                .into_iter()
+                .filter(|i| {
+                    i.instance.amount_micronoid == file.public.amount_micronoid
+                        && i.matches_opening == Some(true)
+                })
+                .collect();
+            if matching_noid.len() == 1 {
+                let new_id = (
+                    matching_noid[0].instance.slot_index,
+                    matching_noid[0].instance.creation_id,
+                );
+                if file.noid_funded_slot != Some(new_id) || file.noid_funded_at_height.is_none() {
+                    file.noid_funded_at_height = Some(noid_obs.tip);
+                    file.noid_funded_slot = Some(new_id);
+                    file.noid_funded_final = false;
+                } else if let Some(fh) = file.noid_funded_at_height {
+                    if params::noid_final(noid_obs.tip, fh) {
+                        file.noid_funded_final = true;
+                    }
+                }
+            }
+        }
+
+        // CRITICAL-2 & HIGH-8: only persist observed_lock_id / observed_timelock / observed_escrow_pda
+        // when `lock_matches_swap` passes AND (dual-RPC clean OR Bob verified revealed secret),
+        // and NEVER overwrite an already-recorded differing lock ID!
+        let verified_lock = sol_obs
+            .primary
+            .lock
+            .as_ref()
+            .filter(|l| {
+                swap_cli::sol_engine::lock_matches_swap_for_file(&file, l).is_ok()
+                    && (sol_dual_clean || (file.role == Role::Bob && l.revealed_secret_valid))
+            })
+            .or_else(|| {
+                if file.role == Role::Bob {
+                    sol_obs
+                        .second
+                        .as_ref()
+                        .and_then(|s| s.lock.as_ref())
+                        .filter(|l| {
+                            l.revealed_secret_valid
+                                && swap_cli::sol_engine::lock_matches_swap_for_file(&file, l).is_ok()
+                        })
+                } else {
+                    None
+                }
+            });
+        if let Some(l) = verified_lock {
+            let lid_hex = hex::encode(l.account.lock_id);
+            let pda_b58 = sol_htlc::encode_base58_32(&l.escrow_pda).as_str().to_string();
+            let tl = l.account.timelock;
+            let conflicts_existing = file
+                .observed_lock_id
+                .as_deref()
+                .is_some_and(|prev| prev != lid_hex)
+                || file.observed_timelock.is_some_and(|prev| prev != tl)
+                || file
+                    .observed_escrow_pda
+                    .as_deref()
+                    .is_some_and(|prev| prev != pda_b58);
+            if conflicts_existing {
+                return Err(
+                    "refusing to overwrite already-recorded observed_lock_id / observed_escrow_pda with a different lock"
+                        .into(),
+                );
+            }
+            file.observed_lock_id = Some(lid_hex);
+            file.observed_timelock = Some(tl);
+            file.observed_escrow_pda = Some(pda_b58);
+        }
+
+        // CRITICAL-1: always persist Bob's verified learned secret immediately on `--write`.
+        if file.role == Role::Bob {
+            if let Some(secret) = decision.learned_secret {
+                file.record_revealed_secret(&secret).map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Auto-resolve confirmed `pending_intent` once the chain confirms its effect.
+        let clear_intent = match &file.pending_intent {
+            None => false,
+            Some(pi) => match pi.kind.as_str() {
+                "lock_sol" => file.observed_lock_id.as_deref() == Some(pi.lock_id_hex.as_str()),
+                "reveal_sol" => matches!(
+                    decision.next_phase,
+                    swap_cli::sol_swapfile::SolPhase::SolClaimed
+                        | swap_cli::sol_swapfile::SolPhase::Settled
+                        | swap_cli::sol_swapfile::SolPhase::Refunded
+                        | swap_cli::sol_swapfile::SolPhase::Aborted
+                        | swap_cli::sol_swapfile::SolPhase::Lost
+                ),
+                "refund_sol" => {
+                    sol_dual_clean
+                        && sol_obs.primary.lock.as_ref().is_some_and(|l| {
+                            l.account.status == sol_htlc::state::LockStatus::Refunded
+                                && hex::encode(l.account.lock_id) == pi.lock_id_hex
+                        })
+                }
+                "close_sol" => sol_dual_clean && sol_obs.primary.lock.is_none(),
+                _ => false,
+            },
+        };
+        if clear_intent
+            || (decision.next_phase.is_terminal()
+                && file
+                    .pending_intent
+                    .as_ref()
+                    .is_some_and(|i| i.kind != "close_sol"))
+        {
+            file.clear_pending_intent();
+        }
+
+        file.save(&swap_path).map_err(|e| e.to_string())?;
+    }
+
+    let action_json = sol_printable_action(&decision.action, write)?;
+
+    print_json(&serde_json::json!({
+        "role": file.role.to_string(),
+        "action": action_json,
+        "next_phase": decision.next_phase.as_str(),
+        "blockers": decision.blockers,
+        "warnings": decision.warnings,
+        "secret_learned": decision.learned_secret.is_some(),
+        "written": write,
+        "noid_tip": noid_obs.tip,
+        "sol_slot": sol_obs.primary.slot,
+        "sol_min_block_time": sol_obs.consensus_min_block_time(),
+        "sol_max_block_time": sol_obs.consensus_max_block_time(),
+        "program_immutable": sol_obs.primary.program_status.immutable,
+    }))
 }
 
 fn now_unix() -> u64 {
