@@ -6,7 +6,7 @@
 //!   2. `ObjectOpening::check_call` + integer program execution (start height, fee-inclusive
 //!      period budget, boundary reset, reserve floor, per-call payout/fee caps, recipient pin,
 //!      mode bits, successor commitment).
-//!   3. Real `noid_gkr` V4 proving & verification (`prove_continuing_spend`,
+//!   3. Real `noid_gkr` height-aware (V3/V4) proving & verification (`prove_continuing_spend`,
 //!      `prove_recovery_close`, `verify_mm_vault_call`).
 
 use std::collections::BTreeSet;
@@ -15,22 +15,27 @@ use htlc_harness::mm_vault::{
     build_continuing_noop, build_continuing_spend, build_mm_vault, build_recovery_close,
     check_mm_vault_opening, check_mm_vault_params, prove_continuing_spend, prove_recovery_close,
     state_counters, verify_mm_vault_call, MmVaultCallError, MmVaultGuardError, MmVaultParams,
-    MM_VAULT_KIND, MM_VAULT_OPENING_BYTES,
+    MIN_CONTINUING_PAYMENT_FEE_BASE, MIN_CONTINUING_PAYMENT_FEE_MAX_OCCUPANCY, MM_VAULT_KIND,
+    MM_VAULT_OPENING_BYTES,
 };
-use htlc_harness::{addr, prove, seq_bytes, verify, with_body, EPOCH_ANCHOR, MIN_CLOSE_FEE};
+use htlc_harness::{
+    addr, auth_version_at, prove_v, seq_bytes, verify_v, with_body, EPOCH_ANCHOR, MIN_CLOSE_FEE,
+    V2_1_ACTIVATION_HEIGHT,
+};
 use noid_gkr::wallet_authorization::{ProveAuthorizationError, VerifyAuthorizationError};
 use noid_poseidon2b::primitives::Address;
 use noid_tx::experimental_object::integer_program::ProgramError;
 use noid_tx::experimental_object::{policy, ObjectError, ObjectOpening};
-use noid_tx::TxInput;
+use noid_tx::{OwnerAuthorizationVersion, TxInput};
 
-const START_HEIGHT: u64 = 1_000;
+// Post-v2.1 mainnet heights (V4 owner-authorization).
+const START_HEIGHT: u64 = 280_000;
 const PERIOD_BLOCKS: u64 = 100;
-const RECOVER_AT: u64 = 2_000;
+const RECOVER_AT: u64 = 281_000;
 const BUDGET: u64 = 500_000;
 const MAX_PAYOUT: u64 = 400_000;
 const MIN_RETAINED: u64 = 1_000_000;
-const VAULT_MAX_FEE: u64 = 20_000;
+const VAULT_MAX_FEE: u64 = 30_000;
 const CALL_FEE: u64 = 10_000;
 const INITIAL_BALANCE: u64 = 10_000_000;
 
@@ -95,17 +100,43 @@ fn initial_input(amount: u64) -> TxInput {
     }
 }
 
-fn assertion(step: usize) -> ObjectError {
-    ObjectError::Program(ProgramError::Assertion { step })
+fn obj_assertion(step: usize) -> MmVaultCallError {
+    MmVaultCallError::Object(ObjectError::Program(ProgramError::Assertion { step }))
 }
 
 // ---------------------------------------------------------------- Guard unit tests
 
 #[test]
 fn mm_vault_guard_rejects_every_invalid_parameter() {
+    assert_eq!(MIN_CONTINUING_PAYMENT_FEE_BASE, 9_000);
+    assert_eq!(MIN_CONTINUING_PAYMENT_FEE_MAX_OCCUPANCY, 26_500);
+
     let c = VaultCast::new();
     let base = c.flexible_params();
     assert_eq!(check_mm_vault_params(&base), Ok(()));
+
+    // 0. Zero addresses rejected (M-7)
+    assert_eq!(
+        check_mm_vault_params(&MmVaultParams {
+            spending_key: Address([0u8; 32]),
+            ..base
+        }),
+        Err(MmVaultGuardError::ZeroAddress("spending_key"))
+    );
+    assert_eq!(
+        check_mm_vault_params(&MmVaultParams {
+            recovery_key: Address([0u8; 32]),
+            ..base
+        }),
+        Err(MmVaultGuardError::ZeroAddress("recovery_key"))
+    );
+    assert_eq!(
+        check_mm_vault_params(&MmVaultParams {
+            payout_recipient: Some(Address([0u8; 32])),
+            ..base
+        }),
+        Err(MmVaultGuardError::ZeroAddress("payout_recipient"))
+    );
 
     // 1. spending_key == recovery_key
     let same_key = MmVaultParams {
@@ -163,7 +194,7 @@ fn mm_vault_guard_rejects_every_invalid_parameter() {
         Err(MmVaultGuardError::ZeroBudget)
     );
 
-    // 5. max_payout_micronoid == 0
+    // 5. max_payout_micronoid == 0 or > budget_micronoid (L-1)
     let zero_payout = MmVaultParams {
         max_payout_micronoid: 0,
         ..base
@@ -176,16 +207,27 @@ fn mm_vault_guard_rejects_every_invalid_parameter() {
         build_mm_vault(&zero_payout),
         Err(MmVaultGuardError::ZeroMaxPayout)
     );
+    let payout_over_budget = MmVaultParams {
+        max_payout_micronoid: base.budget_micronoid + 1,
+        ..base
+    };
+    assert_eq!(
+        check_mm_vault_params(&payout_over_budget),
+        Err(MmVaultGuardError::MaxPayoutExceedsBudget {
+            max_payout: base.budget_micronoid + 1,
+            budget: base.budget_micronoid,
+        })
+    );
 
-    // 6. max_fee_micronoid < MIN_CLOSE_FEE (5,800)
-    for bad_fee in [0u64, 1, MIN_CLOSE_FEE - 1] {
+    // 6. max_fee_micronoid < MIN_CONTINUING_PAYMENT_FEE_BASE (9,000) (H-8)
+    for bad_fee in [0u64, 1, MIN_CLOSE_FEE, MIN_CONTINUING_PAYMENT_FEE_BASE - 1] {
         let p = MmVaultParams {
             max_fee_micronoid: bad_fee,
             ..base
         };
-        let want = MmVaultGuardError::MaxFeeBelowMinimumCloseFee {
+        let want = MmVaultGuardError::MaxFeeBelowMinimumContinuingFee {
             max_fee: bad_fee,
-            minimum: MIN_CLOSE_FEE,
+            minimum: MIN_CONTINUING_PAYMENT_FEE_BASE,
         };
         assert_eq!(check_mm_vault_params(&p).err(), Some(want.clone()), "max_fee={bad_fee}");
         assert_eq!(build_mm_vault(&p).err(), Some(want), "build max_fee={bad_fee}");
@@ -195,7 +237,7 @@ fn mm_vault_guard_rejects_every_invalid_parameter() {
     for bad_fee in [base.budget_micronoid, base.budget_micronoid + 1] {
         let p = MmVaultParams {
             max_fee_micronoid: bad_fee,
-            min_retained_micronoid: bad_fee,
+            min_retained_micronoid: bad_fee + 1,
             ..base
         };
         let want = MmVaultGuardError::MaxFeeExceedsOrEqualsBudget {
@@ -206,13 +248,13 @@ fn mm_vault_guard_rejects_every_invalid_parameter() {
         assert_eq!(build_mm_vault(&p).err(), Some(want), "build max_fee={bad_fee}");
     }
 
-    // 8. min_retained_micronoid < max_fee_micronoid
-    for bad_reserve in [0u64, base.max_fee_micronoid - 1] {
+    // 8. min_retained_micronoid <= max_fee_micronoid (H-9: equality must also fail!)
+    for bad_reserve in [0u64, base.max_fee_micronoid - 1, base.max_fee_micronoid] {
         let p = MmVaultParams {
             min_retained_micronoid: bad_reserve,
             ..base
         };
-        let want = MmVaultGuardError::ReserveBelowMaxFee {
+        let want = MmVaultGuardError::ReserveNotAboveMaxFee {
             min_retained: bad_reserve,
             max_fee: base.max_fee_micronoid,
         };
@@ -280,18 +322,18 @@ fn mm_vault_guard_accepts_safe_boundaries_and_checks_opening_invariants() {
         payout_recipient: None,
         start_height: 0,
         period_blocks: 1,
-        budget_micronoid: MIN_CLOSE_FEE + 1,
+        budget_micronoid: MIN_CONTINUING_PAYMENT_FEE_BASE + 1,
         max_payout_micronoid: 1,
-        min_retained_micronoid: MIN_CLOSE_FEE,
+        min_retained_micronoid: MIN_CONTINUING_PAYMENT_FEE_BASE + 1,
         recover_at: 1,
-        max_fee_micronoid: MIN_CLOSE_FEE,
+        max_fee_micronoid: MIN_CONTINUING_PAYMENT_FEE_BASE,
     };
     let compiled = build_mm_vault(&tight).expect("tight boundary passes guard");
     assert_eq!(compiled.opening_bytes().len(), MM_VAULT_OPENING_BYTES);
     assert_eq!(MM_VAULT_OPENING_BYTES, 699);
     assert_eq!(compiled.opening_hex().len(), 699 * 2);
     assert_eq!(compiled.root_address(), compiled.opening().root());
-    assert_eq!(compiled.state_counters(), [MIN_CLOSE_FEE + 1, 1]);
+    assert_eq!(compiled.state_counters(), [MIN_CONTINUING_PAYMENT_FEE_BASE + 1, 1]);
 
     // Roundtrip the 699-byte binary opening.
     let decoded = ObjectOpening::from_bytes(compiled.opening_bytes()).expect("valid 699-byte opening");
@@ -328,12 +370,27 @@ fn mm_vault_guard_accepts_safe_boundaries_and_checks_opening_invariants() {
         Err(MmVaultGuardError::PayoutRecipientIsSpendingKey)
     );
 
+    // H-8: tampered max_fee below MIN_CONTINUING_PAYMENT_FEE_BASE caught in check_mm_vault_opening
+    let mut bad_fee = compiled.opening().clone();
+    bad_fee.rules.max_fee = MIN_CLOSE_FEE;
+    assert_eq!(
+        check_mm_vault_opening(&bad_fee),
+        Err(MmVaultGuardError::MaxFeeBelowMinimumContinuingFee {
+            max_fee: MIN_CLOSE_FEE,
+            minimum: MIN_CONTINUING_PAYMENT_FEE_BASE,
+        })
+    );
+
+    // H-9: min_retained == max_fee caught in check_mm_vault_opening
     let mut bad_reserve = compiled.opening().clone();
-    bad_reserve.rules.min_retained = bad_reserve.rules.max_fee - 1;
-    assert!(matches!(
+    bad_reserve.rules.min_retained = bad_reserve.rules.max_fee;
+    assert_eq!(
         check_mm_vault_opening(&bad_reserve),
-        Err(MmVaultGuardError::ReserveBelowMaxFee { .. })
-    ));
+        Err(MmVaultGuardError::ReserveNotAboveMaxFee {
+            min_retained: bad_reserve.rules.max_fee,
+            max_fee: bad_reserve.rules.max_fee,
+        })
+    );
 
     // An `allowance_wallet` (all-Keep program, no period budget) must be rejected.
     let raw_allowance = noid_tx::experimental_object::applications::allowance_wallet(
@@ -368,6 +425,265 @@ fn mm_vault_guard_accepts_safe_boundaries_and_checks_opening_invariants() {
         check_mm_vault_opening(&inflated_state),
         Err(MmVaultGuardError::OpeningError(_))
     ));
+
+    // M-7: A forged state whose next_boundary exceeds `(deadline - 1) + period_blocks` must be rejected!
+    let vault_flex = build_mm_vault(&c.flexible_params()).unwrap();
+    let max_reachable = (RECOVER_AT - 1) + PERIOD_BLOCKS;
+    let mut at_max_boundary = vault_flex.opening().clone();
+    at_max_boundary.state = noid_tx::experimental_object::integer_program::pack_state([
+        0,
+        max_reachable,
+    ]);
+    assert_eq!(check_mm_vault_opening(&at_max_boundary), Ok(()));
+
+    let mut past_max_boundary = vault_flex.opening().clone();
+    past_max_boundary.state = noid_tx::experimental_object::integer_program::pack_state([
+        0,
+        max_reachable + 1,
+    ]);
+    assert!(matches!(
+        check_mm_vault_opening(&past_max_boundary),
+        Err(MmVaultGuardError::OpeningError(msg)) if msg.contains("maximum reachable boundary")
+    ));
+}
+
+// ---------------------------------------------------------------- H-9 / H-10 / L-1 regression tests
+
+#[test]
+fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_and_min_fees() {
+    let c = VaultCast::new();
+    let vault = build_mm_vault(&c.flexible_params()).unwrap();
+    let opening = vault.opening();
+    let coin = initial_input(INITIAL_BALANCE);
+
+    // H-10: non-vault opening (`allowance_wallet`) rejected in EVERY builder, prover, and verifier!
+    let raw_allowance = noid_tx::experimental_object::applications::allowance_wallet(
+        c.hot_key,
+        c.cold_key,
+        None,
+        RECOVER_AT,
+        VAULT_MAX_FEE,
+        MAX_PAYOUT,
+        MIN_RETAINED,
+    );
+    assert!(matches!(
+        build_continuing_spend(
+            &raw_allowance,
+            coin,
+            2,
+            3,
+            c.swap_htlc_a,
+            100_000,
+            CALL_FEE,
+            EPOCH_ANCHOR,
+            START_HEIGHT,
+        ),
+        Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
+    ));
+    assert!(matches!(
+        build_continuing_noop(
+            &raw_allowance,
+            coin,
+            2,
+            MIN_CLOSE_FEE,
+            EPOCH_ANCHOR,
+            START_HEIGHT,
+        ),
+        Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
+    ));
+    assert!(matches!(
+        prove_continuing_spend(
+            &raw_allowance,
+            coin,
+            2,
+            3,
+            c.swap_htlc_a,
+            100_000,
+            CALL_FEE,
+            EPOCH_ANCHOR,
+            START_HEIGHT,
+            c.hot_secret,
+            11,
+        ),
+        Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
+    ));
+    assert!(matches!(
+        build_recovery_close(
+            &raw_allowance,
+            coin,
+            2,
+            MIN_CLOSE_FEE,
+            EPOCH_ANCHOR,
+            RECOVER_AT,
+        ),
+        Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
+    ));
+    assert!(matches!(
+        prove_recovery_close(
+            &raw_allowance,
+            coin,
+            2,
+            MIN_CLOSE_FEE,
+            EPOCH_ANCHOR,
+            RECOVER_AT,
+            c.cold_secret,
+        ),
+        Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
+    ));
+
+    // Also test verify_mm_vault_call rejects non-vault opening even with a valid proof on raw_allowance!
+    let valid_spend = prove_continuing_spend(
+        opening,
+        coin,
+        2,
+        3,
+        c.swap_htlc_a,
+        100_000,
+        CALL_FEE,
+        EPOCH_ANCHOR,
+        START_HEIGHT,
+        c.hot_secret,
+        11,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_mm_vault_call(&valid_spend.page, &raw_allowance, START_HEIGHT, &valid_spend.bundle),
+        Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
+    ));
+
+    // H-10: payout_amount == 0 rejected in build_continuing_spend
+    assert_eq!(
+        build_continuing_spend(
+            opening,
+            coin,
+            2,
+            3,
+            c.swap_htlc_a,
+            0,
+            CALL_FEE,
+            EPOCH_ANCHOR,
+            START_HEIGHT,
+        )
+        .err(),
+        Some(MmVaultCallError::ZeroPayout)
+    );
+
+    // H-10: fee < MIN_CONTINUING_PAYMENT_FEE_BASE rejected on continuing spend
+    assert_eq!(
+        build_continuing_spend(
+            opening,
+            coin,
+            2,
+            3,
+            c.swap_htlc_a,
+            100_000,
+            MIN_CONTINUING_PAYMENT_FEE_BASE - 1,
+            EPOCH_ANCHOR,
+            START_HEIGHT,
+        )
+        .err(),
+        Some(MmVaultCallError::FeeBelowMinimum {
+            fee: MIN_CONTINUING_PAYMENT_FEE_BASE - 1,
+            minimum: MIN_CONTINUING_PAYMENT_FEE_BASE,
+        })
+    );
+
+    // H-10: fee < MIN_CLOSE_FEE rejected on continuing noop and recovery close
+    assert_eq!(
+        build_continuing_noop(
+            opening,
+            coin,
+            2,
+            MIN_CLOSE_FEE - 1,
+            EPOCH_ANCHOR,
+            START_HEIGHT,
+        )
+        .err(),
+        Some(MmVaultCallError::FeeBelowMinimum {
+            fee: MIN_CLOSE_FEE - 1,
+            minimum: MIN_CLOSE_FEE,
+        })
+    );
+    assert_eq!(
+        build_recovery_close(
+            opening,
+            coin,
+            2,
+            MIN_CLOSE_FEE - 1,
+            EPOCH_ANCHOR,
+            RECOVER_AT,
+        )
+        .err(),
+        Some(MmVaultCallError::FeeBelowMinimum {
+            fee: MIN_CLOSE_FEE - 1,
+            minimum: MIN_CLOSE_FEE,
+        })
+    );
+
+    // H-9: recovery close with input.amount == fee (outputs[0].amount == 0) rejected!
+    let zero_out_coin = initial_input(VAULT_MAX_FEE);
+    assert_eq!(
+        build_recovery_close(
+            opening,
+            zero_out_coin,
+            2,
+            VAULT_MAX_FEE,
+            EPOCH_ANCHOR,
+            RECOVER_AT,
+        )
+        .err(),
+        Some(MmVaultCallError::ZeroRecoveryOutput)
+    );
+
+    // L-1: auth_version_at(height) selects V3 before V2_1_ACTIVATION_HEIGHT and V4 at/after.
+    let pre_v21_height = V2_1_ACTIVATION_HEIGHT - 10;
+    assert_eq!(auth_version_at(pre_v21_height), OwnerAuthorizationVersion::V3);
+    assert_eq!(auth_version_at(START_HEIGHT), OwnerAuthorizationVersion::V4);
+    let pre_vault = build_mm_vault(&MmVaultParams {
+        start_height: pre_v21_height,
+        recover_at: pre_v21_height + 200,
+        ..c.flexible_params()
+    })
+    .unwrap();
+    let v3_spend = prove_continuing_spend(
+        pre_vault.opening(),
+        coin,
+        2,
+        3,
+        c.swap_htlc_a,
+        50_000,
+        CALL_FEE,
+        EPOCH_ANCHOR,
+        pre_v21_height,
+        c.hot_secret,
+        11,
+    )
+    .expect("pre-v2.1 height proves with V3");
+    verify_mm_vault_call(
+        &v3_spend.page,
+        pre_vault.opening(),
+        pre_v21_height,
+        &v3_spend.bundle,
+    )
+    .expect("pre-v2.1 height verifies with V3");
+    // Cross-version check: V3 proof must NOT verify under V4!
+    assert!(verify_v(
+        &v3_spend.page,
+        pre_vault.opening(),
+        pre_v21_height,
+        &v3_spend.bundle,
+        OwnerAuthorizationVersion::V4,
+    )
+    .is_err());
+    // And V4 proof at START_HEIGHT must NOT verify under V3!
+    assert!(verify_v(
+        &valid_spend.page,
+        opening,
+        START_HEIGHT,
+        &valid_spend.bundle,
+        OwnerAuthorizationVersion::V3,
+    )
+    .is_err());
 }
 
 // ---------------------------------------------------------------- RPC JSON schema test
@@ -485,13 +801,13 @@ fn hot_spend_before_start_height_is_rejected() {
                 early_h,
             )
             .err(),
-            Some(assertion(0)),
+            Some(obj_assertion(0)),
             "early spend at height {early_h} must fail step 0"
         );
     }
 
     // Prove a valid spend at `start_height` and verify that the exact same page + real V4 proof
-    // is rejected by `check_call`, `prove`, and `verify_mm_vault_call` at `start_height - 1`.
+    // is rejected by `check_call`, `prove_v`, and `verify_mm_vault_call` at `start_height - 1`.
     let valid = prove_continuing_spend(
         opening,
         coin,
@@ -511,10 +827,16 @@ fn hot_spend_before_start_height_is_rejected() {
 
     assert_eq!(
         opening.check_call(&valid.page, START_HEIGHT - 1).err(),
-        Some(assertion(0))
+        Some(ObjectError::Program(ProgramError::Assertion { step: 0 }))
     );
     assert!(matches!(
-        prove(&valid.page, opening, START_HEIGHT - 1, c.hot_secret),
+        prove_v(
+            &valid.page,
+            opening,
+            START_HEIGHT - 1,
+            c.hot_secret,
+            auth_version_at(START_HEIGHT - 1),
+        ),
         Err(ProveAuthorizationError::OwnerAuthStatement(_))
     ));
     assert!(matches!(
@@ -535,7 +857,7 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
     let coin0 = initial_input(INITIAL_BALANCE);
 
     // Call 1 at start_height: payout 300,000 to HTLC A + fee 10,000 = 310,000 debit.
-    // Remaining budget: 500,000 - 310,000 = 190,000; next_boundary remains 1,100.
+    // Remaining budget: 500,000 - 310,000 = 190,000; next_boundary remains START_HEIGHT + 100.
     let spend1 = prove_continuing_spend(
         &opening0,
         coin0,
@@ -566,7 +888,14 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
     // Wrong keys cannot prove the continuing spend (even cold key cannot spend before recover_at).
     for wrong_secret in [c.cold_secret, c.attacker_secret] {
         assert_eq!(
-            prove(&spend1.page, &opening0, START_HEIGHT, wrong_secret).err(),
+            prove_v(
+                &spend1.page,
+                &opening0,
+                START_HEIGHT,
+                wrong_secret,
+                auth_version_at(START_HEIGHT),
+            )
+            .err(),
             Some(ProveAuthorizationError::BoundaryMismatch {
                 input_index: 0,
                 field: "owner_auth",
@@ -578,12 +907,11 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
     let tampered = with_body(&spend1.page, |b| b.epoch_anchor[0] ^= 1);
     assert!(opening0.check_call(&tampered, START_HEIGHT).is_ok());
     assert_eq!(
-        verify(&tampered, &opening0, START_HEIGHT, &spend1.bundle).err(),
-        Some(VerifyAuthorizationError::AuthProof)
+        verify_mm_vault_call(&tampered, &opening0, START_HEIGHT, &spend1.bundle).err(),
+        Some(MmVaultCallError::Verify(VerifyAuthorizationError::AuthProof))
     );
 
     // Scenario 3: second spend in same period pushing `payout + fee` over remaining 190,000 is rejected!
-    // Notice payout=190,000 fits remaining budget alone, but adding fee=10,000 makes 200,000 > 190,000.
     assert_eq!(
         build_continuing_spend(
             &spend1.successor,
@@ -597,9 +925,8 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
             START_HEIGHT + 50,
         )
         .err(),
-        Some(assertion(6))
+        Some(obj_assertion(6))
     );
-    // Even 1 μNOID over (180,001 + 10,000 = 190,001 > 190,000) is rejected at step 6.
     assert_eq!(
         build_continuing_spend(
             &spend1.successor,
@@ -613,7 +940,7 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
             START_HEIGHT + 50,
         )
         .err(),
-        Some(assertion(6))
+        Some(obj_assertion(6))
     );
 
     // Exact remaining budget (180,000 payout to a DIFFERENT HTLC B + 10,000 fee = 190,000) succeeds!
@@ -636,18 +963,18 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
     assert_eq!(spend2.next_state, [0, START_HEIGHT + PERIOD_BLOCKS]);
     assert_eq!(spend2.page.body.outputs[1].owner, c.swap_htlc_b);
 
-    // Budget is now 0: even a 1-μNOID no-payout continuing call at next_boundary - 1 is rejected.
+    // Budget is now 0: even a minimum-fee no-payout continuing call at next_boundary - 1 is rejected.
     assert_eq!(
         build_continuing_noop(
             &spend2.successor,
             spend2.next_input,
             6,
-            1,
+            MIN_CLOSE_FEE,
             EPOCH_ANCHOR,
             START_HEIGHT + PERIOD_BLOCKS - 1,
         )
         .err(),
-        Some(assertion(6))
+        Some(obj_assertion(6))
     );
 }
 
@@ -664,7 +991,7 @@ fn hot_key_cannot_close_before_or_after_recover_at() {
     for h in [START_HEIGHT, RECOVER_AT - 1] {
         assert_eq!(
             build_recovery_close(opening, coin, 2, CALL_FEE, EPOCH_ANCHOR, h).err(),
-            Some(ObjectError::Policy)
+            Some(MmVaultCallError::Object(ObjectError::Policy))
         );
         // Hand-build a terminal page paying hot key or cold key: check_call & prover refuse.
         let valid_cont = build_continuing_spend(
@@ -693,7 +1020,7 @@ fn hot_key_cannot_close_before_or_after_recover_at() {
         });
         assert_eq!(opening.check_call(&forced_close, h).err(), Some(ObjectError::Policy));
         assert!(matches!(
-            prove(&forced_close, opening, h, c.hot_secret),
+            prove_v(&forced_close, opening, h, c.hot_secret, auth_version_at(h)),
             Err(ProveAuthorizationError::OwnerAuthStatement(_))
         ));
     }
@@ -714,7 +1041,7 @@ fn hot_key_cannot_close_before_or_after_recover_at() {
                 h,
             )
             .err(),
-            Some(ObjectError::Policy)
+            Some(MmVaultCallError::Object(ObjectError::Policy))
         );
 
         // 2. A valid recovery close pays cold_key and requires cold_key authority:
@@ -723,7 +1050,7 @@ fn hot_key_cannot_close_before_or_after_recover_at() {
             .expect("close page builds at/after recover_at");
         assert_eq!(close_page.body.outputs[0].owner, c.cold_key);
         assert_eq!(
-            prove(&close_page, opening, h, c.hot_secret).err(),
+            prove_v(&close_page, opening, h, c.hot_secret, auth_version_at(h)).err(),
             Some(ProveAuthorizationError::BoundaryMismatch {
                 input_index: 0,
                 field: "owner_auth",
@@ -761,7 +1088,7 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
             h,
         )
         .err(),
-        Some(ObjectError::ReserveLimit)
+        Some(MmVaultCallError::Object(ObjectError::ReserveLimit))
     );
 
     // 2. Violate max_payout_micronoid (MAX_PAYOUT + 1 = 400,001; with fee 10,000 total 410,001 <= BUDGET 500,000!).
@@ -779,7 +1106,7 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
             h,
         )
         .err(),
-        Some(ObjectError::PayoutLimit)
+        Some(MmVaultCallError::Object(ObjectError::PayoutLimit))
     );
 
     // 3. Violate max_fee_micronoid (VAULT_MAX_FEE + 1 while total <= BUDGET).
@@ -796,7 +1123,7 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
             h,
         )
         .err(),
-        Some(ObjectError::FeeLimit)
+        Some(MmVaultCallError::Object(ObjectError::FeeLimit))
     );
 
     // 4. Violate fixed payout_recipient (try Mallory, hot_key, cold_key, swap_htlc_a).
@@ -814,7 +1141,7 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
                 h,
             )
             .err(),
-            Some(ObjectError::Recipient),
+            Some(MmVaultCallError::Object(ObjectError::Recipient)),
             "fixed-recipient vault must reject payout to {}",
             wrong_payee.to_bech32()
         );
@@ -848,7 +1175,7 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
     let redirected = with_body(&ok.page, |b| b.outputs[1].owner = c.mallory);
     assert_eq!(opening.check_call(&redirected, h).err(), Some(ObjectError::Recipient));
     assert!(matches!(
-        prove(&redirected, opening, h, c.hot_secret),
+        prove_v(&redirected, opening, h, c.hot_secret, auth_version_at(h)),
         Err(ProveAuthorizationError::OwnerAuthStatement(_))
     ));
 }
@@ -862,7 +1189,7 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
     let opening0 = vault.opening().clone();
     let coin0 = initial_input(INITIAL_BALANCE);
 
-    // Period 1 (h = 1,000): consume 400,000 payout + 10,000 fee = 410,000 (90,000 unused).
+    // Period 1 (h = START_HEIGHT): consume 400,000 payout + 10,000 fee = 410,000 (90,000 unused).
     let (page1, opening1) = build_continuing_spend(
         &opening0,
         coin0,
@@ -875,10 +1202,10 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
         START_HEIGHT,
     )
     .unwrap();
-    assert_eq!(state_counters(&opening1), [90_000, 1_100]);
+    assert_eq!(state_counters(&opening1), [90_000, START_HEIGHT + PERIOD_BLOCKS]);
 
-    // Protocol quirk check: an in-window call's successor is height-independent within [1000..1099],
-    // so `page1` is still valid at height 1,099, but fails at 1,100 (`Successor` mismatch on reset).
+    // Protocol quirk check: an in-window call's successor is height-independent within [START..START+99],
+    // so `page1` is still valid at START+99, but fails at START+100 (`Successor` mismatch on reset).
     assert!(opening0.check_call(&page1, START_HEIGHT + PERIOD_BLOCKS - 1).is_ok());
     assert_eq!(
         opening0.check_call(&page1, START_HEIGHT + PERIOD_BLOCKS).err(),
@@ -891,7 +1218,7 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
         creation_id: 11,
     };
 
-    // At height 1,099 (just before boundary 1,100): spending 200,000 + 10,000 fails (only 90,000 left).
+    // Just before boundary: spending 200,000 + 10,000 fails (only 90,000 left).
     assert_eq!(
         build_continuing_spend(
             &opening1,
@@ -902,15 +1229,14 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
             200_000,
             CALL_FEE,
             EPOCH_ANCHOR,
-            1_099,
+            START_HEIGHT + PERIOD_BLOCKS - 1,
         )
         .err(),
-        Some(assertion(6))
+        Some(obj_assertion(6))
     );
 
-    // Period 2 reset at EXACT boundary h = 1,100:
-    // Budget resets to full 500,000 (unused 90,000 from period 1 is discarded, NOT accumulated!),
-    // debits 350,000 + 10,000 = 360,000 -> remaining 140,000; next_boundary = 1,100 + 100 = 1,200.
+    // Period 2 reset at EXACT boundary:
+    let boundary_h = START_HEIGHT + PERIOD_BLOCKS;
     let reset1 = prove_continuing_spend(
         &opening1,
         coin1,
@@ -920,33 +1246,29 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
         350_000,
         CALL_FEE,
         EPOCH_ANCHOR,
-        1_100,
+        boundary_h,
         c.hot_secret,
         12,
     )
     .expect("period reset at exact boundary proves");
-    verify_mm_vault_call(&reset1.page, &opening1, 1_100, &reset1.bundle)
+    verify_mm_vault_call(&reset1.page, &opening1, boundary_h, &reset1.bundle)
         .expect("period reset V4 proof verifies");
-    assert_eq!(reset1.next_state, [140_000, 1_200]);
+    assert_eq!(reset1.next_state, [140_000, boundary_h + PERIOD_BLOCKS]);
     assert_eq!(check_mm_vault_opening(&reset1.successor), Ok(()));
 
     // Protocol quirk check: a window-resetting call binds `State1 = height + period_blocks`,
-    // so `reset1.page` (built for h = 1,100) is single-height-pinned and fails at h = 1,101!
+    // so `reset1.page` (built for boundary_h) is single-height-pinned and fails at boundary_h + 1!
     assert_eq!(
-        opening1.check_call(&reset1.page, 1_101).err(),
+        opening1.check_call(&reset1.page, boundary_h + 1).err(),
         Some(ObjectError::Successor)
     );
     assert!(matches!(
-        verify_mm_vault_call(&reset1.page, &opening1, 1_101, &reset1.bundle),
+        verify_mm_vault_call(&reset1.page, &opening1, boundary_h + 1, &reset1.bundle),
         Err(MmVaultCallError::Verify(VerifyAuthorizationError::OwnerAuthStatement(_)))
     ));
 
-    // Period 3 reset AFTER an idle gap (h = 1,437 >> old boundary 1,200):
-    // Proves boundary anchors to `call_height + period_blocks` (1,437 + 100 = 1,537),
-    // NOT `1,200 + 100 = 1,300`, and unused budget from skipped periods does NOT accumulate.
-    let gap_h = 1_437;
-    // Even with max_payout raised on another check, trying payout 490,001 + fee 10,000 = 500,001
-    // cannot exceed single-period budget (here 400,000 max_payout + 10,000 fee = 410,000 <= 500,000).
+    // Period 3 reset AFTER an idle gap (gap_h >> old boundary):
+    let gap_h = START_HEIGHT + 437;
     let reset_gap = prove_continuing_spend(
         &reset1.successor,
         reset1.next_input,
@@ -966,7 +1288,7 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
     assert_eq!(reset_gap.next_state, [90_000, gap_h + PERIOD_BLOCKS]);
     assert_eq!(check_mm_vault_opening(&reset_gap.successor), Ok(()));
 
-    // Inside the newly anchored window (gap_h + PERIOD_BLOCKS - 1 = 1,536), remaining budget is 90,000.
+    // Inside the newly anchored window (gap_h + PERIOD_BLOCKS - 1), remaining budget is 90,000.
     assert_eq!(
         build_continuing_spend(
             &reset_gap.successor,
@@ -980,7 +1302,7 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
             gap_h + PERIOD_BLOCKS - 1,
         )
         .err(),
-        Some(assertion(6))
+        Some(obj_assertion(6))
     );
 }
 
@@ -1028,7 +1350,7 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
 
     let coin2 = TxInput {
         slot_index: 4,
-        amount: p2.body.outputs[0].amount, // 9,500,000 >> BUDGET (500,000) & MAX_PAYOUT (400,000)
+        amount: p2.body.outputs[0].amount,
         creation_id: 12,
     };
     assert_eq!(coin2.amount, INITIAL_BALANCE - BUDGET);
@@ -1037,7 +1359,7 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
     for early_h in [START_HEIGHT, RECOVER_AT - 1] {
         assert_eq!(
             build_recovery_close(&opening2, coin2, 6, MIN_CLOSE_FEE, EPOCH_ANCHOR, early_h).err(),
-            Some(ObjectError::Policy)
+            Some(MmVaultCallError::Object(ObjectError::Policy))
         );
     }
 
@@ -1070,7 +1392,13 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
         Some(ObjectError::Policy)
     );
     assert!(matches!(
-        prove(&recovery.page, &opening2, RECOVER_AT - 1, c.cold_secret),
+        prove_v(
+            &recovery.page,
+            &opening2,
+            RECOVER_AT - 1,
+            c.cold_secret,
+            auth_version_at(RECOVER_AT - 1),
+        ),
         Err(ProveAuthorizationError::OwnerAuthStatement(_))
     ));
     assert!(matches!(
@@ -1098,7 +1426,7 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
     assert_eq!(
         build_recovery_close(&opening2, coin2, 6, VAULT_MAX_FEE + 1, EPOCH_ANCHOR, RECOVER_AT)
             .err(),
-        Some(ObjectError::FeeLimit)
+        Some(MmVaultCallError::Object(ObjectError::FeeLimit))
     );
     let redirected = with_body(&recovery.page, |b| b.outputs[0].owner = c.mallory);
     assert_eq!(
@@ -1107,7 +1435,7 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
     );
 
     // Even when hot spends drain the vault right down to the exact `min_retained_micronoid` floor,
-    // cold recovery can still pay `max_fee` and close without being stranded.
+    // cold recovery always leaves a strictly positive output (>= 1 μNOID, guaranteed by H-9!).
     let at_reserve_floor = TxInput {
         slot_index: 4,
         amount: MIN_RETAINED,
@@ -1124,4 +1452,5 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
     .expect("cold recovery closes cleanly from exact reserve floor");
     assert_eq!(floor_close.body.outputs[0].owner, c.cold_key);
     assert_eq!(floor_close.body.outputs[0].amount, MIN_RETAINED - VAULT_MAX_FEE);
+    assert!(floor_close.body.outputs[0].amount > 0);
 }

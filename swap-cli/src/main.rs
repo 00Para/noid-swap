@@ -143,6 +143,10 @@ const USAGE: &str = "usage:
   swap-cli wallet export FILE --i-understand-this-is-the-key [--passphrase-env VAR]
                 (prints the wallet's master secret and the 699-byte opening ONCE, on stdout, for a backup. To use them without this tool: import the master secret into a
                  FRESH stock-wallet data folder with `parano1d --import-wallet-secret`; the first address that wallet shows is the swap wallet's.)
+  swap-cli noid-preflight (--noid-rpc URL | --noid-fixture FILE) [...]     (Parano1d contract protocol, v2.1 maturity, sync, P2P, and chain preflight; run with -h for flags)
+  swap-cli noid-receipt watch|list|export|verify|import [...]              (portable Parano1d contract receipts and `.noid-receipt.json` archives; run with -h for flags)
+  swap-cli proof-pool status|add|pop-check|prune [...]                     (encrypted pre-proved equivalence proof pool with T9 anti-reuse; run with -h for flags)
+  swap-cli noid-mempool-diag [...]                                         (secondary non-authoritative contract mempool propagation diagnostic; run with -h for flags)
   --transport tcp   built-in http:// client (default; no TLS)
   --transport curl  spawn curl (default /mnt/c/Windows/System32/curl.exe in WSL, else `curl`); also https://
   Plain http:// is accepted only to 127.0.0.1, localhost or [::1]; any other host needs https:// with --transport curl, or --allow-plain-http.
