@@ -328,24 +328,63 @@ pub struct SubmitReport {
     pub rejected: Vec<(String, String)>,
 }
 
-/// Submit to every node (design: at least 3). A node that answers with a
-/// different txid is counted as a rejection.
-pub fn submit_claim(plan: &ClaimPlan, nodes: &[(&str, &dyn IntentSubmitter)]) -> Result<SubmitReport, ClaimError> {
-    let want = plan.txid_hex();
-    let intent_hex = plan.intent_hex();
+/// Submit an encoded intent hex string to every node (design: at least 3).
+/// A node that answers with a different txid is counted as a rejection.
+pub fn submit_intent_hex(
+    txid_hex: &str,
+    intent_hex: &str,
+    nodes: &[(&str, &dyn IntentSubmitter)],
+) -> Result<SubmitReport, ClaimError> {
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for (name, node) in nodes {
-        match node.submit_tx_intent(&intent_hex) {
-            Ok(txid) if txid.eq_ignore_ascii_case(&want) => accepted.push(name.to_string()),
-            Ok(txid) => rejected.push((name.to_string(), format!("txid mismatch: node {txid}, ours {want}"))),
+        match node.submit_tx_intent(intent_hex) {
+            Ok(txid) if txid.eq_ignore_ascii_case(txid_hex) => accepted.push(name.to_string()),
+            Ok(txid) => rejected.push((name.to_string(), format!("txid mismatch: node {txid}, ours {txid_hex}"))),
             Err(e) => rejected.push((name.to_string(), e.to_string())),
         }
     }
     if accepted.is_empty() {
         return Err(ClaimError::AllNodesRejected(rejected));
     }
-    Ok(SubmitReport { txid_hex: want, accepted, rejected })
+    Ok(SubmitReport { txid_hex: txid_hex.to_string(), accepted, rejected })
+}
+
+/// Submit to every node (design: at least 3). A node that answers with a
+/// different txid is counted as a rejection.
+pub fn submit_claim(plan: &ClaimPlan, nodes: &[(&str, &dyn IntentSubmitter)]) -> Result<SubmitReport, ClaimError> {
+    submit_intent_hex(&plan.txid_hex(), &plan.intent_hex(), nodes)
+}
+
+/// Fetch the 32-byte Parano1d epoch anchor via `paranoid_getEpochAnchor`.
+pub fn fetch_epoch_anchor(rpc: &dyn JsonRpc) -> Result<[u8; 32], ClaimError> {
+    let v = rpc.call("paranoid_getEpochAnchor", Value::Array(vec![])).map_err(|e| ClaimError::Rpc(e.to_string()))?;
+    let text = v.as_str().ok_or_else(|| ClaimError::Rpc("getEpochAnchor: expected hex string".into()))?;
+    let trimmed = text.trim();
+    let hex_str = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    let bytes = hex::decode(hex_str).map_err(|e| ClaimError::Rpc(format!("getEpochAnchor: {e}")))?;
+    bytes.try_into().map_err(|_| ClaimError::Rpc("getEpochAnchor: not 32 bytes".into()))
+}
+
+/// Fetch one empty output slot hint via salted `paranoid_getSlotHintsSalted`, falling back to
+/// unsalted `paranoid_getSlotHints` only when an older node returns `-32601` or a legacy fixture omits it.
+pub fn fetch_slot_hint(rpc: &dyn JsonRpc, recipient_bytes: &[u8; 32]) -> Result<u32, ClaimError> {
+    let mut salt = recipient_bytes.to_vec();
+    let mut rnd = [0u8; 16];
+    getrandom::getrandom(&mut rnd).map_err(|e| ClaimError::Rpc(format!("slot hint entropy: {e}")))?;
+    salt.extend_from_slice(&rnd);
+    let v = match rpc.call("paranoid_getSlotHintsSalted", serde_json::json!([1, hex::encode(salt)])) {
+        Ok(v) => v,
+        Err(RpcError::Remote { code: -32601, .. } | RpcError::Fixture(_)) => {
+            rpc.call("paranoid_getSlotHints", serde_json::json!([1])).map_err(|e| ClaimError::Rpc(e.to_string()))?
+        }
+        Err(e) => return Err(ClaimError::Rpc(e.to_string())),
+    };
+    v.as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_u64)
+        .and_then(|s| u32::try_from(s).ok())
+        .ok_or_else(|| ClaimError::Rpc("getSlotHints: expected [u32]".into()))
 }
 
 // ---------------------------------------------------------------- executor
@@ -368,32 +407,11 @@ impl<R: JsonRpc> RawClaimExecutor<R> {
     }
 
     fn epoch_anchor(&self) -> Result<[u8; 32], ClaimError> {
-        let v = self.rpc.call("paranoid_getEpochAnchor", Value::Array(vec![])).map_err(|e| ClaimError::Rpc(e.to_string()))?;
-        let text = v.as_str().ok_or_else(|| ClaimError::Rpc("getEpochAnchor: expected hex string".into()))?;
-        let bytes = hex::decode(text).map_err(|e| ClaimError::Rpc(format!("getEpochAnchor: {e}")))?;
-        bytes.try_into().map_err(|_| ClaimError::Rpc("getEpochAnchor: not 32 bytes".into()))
+        fetch_epoch_anchor(&self.rpc)
     }
 
     fn slot_hint(&self, recipient_bytes: &[u8; 32]) -> Result<u32, ClaimError> {
-        // L-LOW-6: request salted slot hints (recipient + 16 fresh random bytes) so concurrent or retried
-        // claims do not collide on identical unsalted hints. Fall back to unsalted `paranoid_getSlotHints`
-        // only when an older node reports Method Not Found (-32601) or a legacy fixture omits the salted method.
-        let mut salt = recipient_bytes.to_vec();
-        let mut rnd = [0u8; 16];
-        getrandom::getrandom(&mut rnd).map_err(|e| ClaimError::Rpc(format!("slot hint entropy: {e}")))?;
-        salt.extend_from_slice(&rnd);
-        let v = match self.rpc.call("paranoid_getSlotHintsSalted", serde_json::json!([1, hex::encode(salt)])) {
-            Ok(v) => v,
-            Err(RpcError::Remote { code: -32601, .. } | RpcError::Fixture(_)) => {
-                self.rpc.call("paranoid_getSlotHints", serde_json::json!([1])).map_err(|e| ClaimError::Rpc(e.to_string()))?
-            }
-            Err(e) => return Err(ClaimError::Rpc(e.to_string())),
-        };
-        v.as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_u64)
-            .and_then(|s| u32::try_from(s).ok())
-            .ok_or_else(|| ClaimError::Rpc("getSlotHints: expected [u32]".into()))
+        fetch_slot_hint(&self.rpc, recipient_bytes)
     }
 }
 
