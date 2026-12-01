@@ -23,7 +23,7 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const ARTIFACTS_DIR = path.resolve(__dirname, "..", "artifacts");
 const SCRIPT_PATH = path.resolve(__dirname, "..", "scripts", "deploy-erc20.js");
 
-const PINNED_ERC20_CODE_HASH = "0xdc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38";
+const PINNED_ERC20_CODE_HASH = "0x65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804";
 const LOCAL_USDT = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 const LOCAL_USDC = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 
@@ -424,84 +424,146 @@ describe("Sepolia ERC-20 Deployment & Re-pinning Toolkit", function () {
       const fakeSepolia = makeFakeProvider(11155111n);
       const fakeMainnet = makeFakeProvider(1n);
 
-      // Sepolia refused without --allow-placeholder
-      let sepoliaErr = null;
+      // Build an isolated temp fixture containing the legacy SEPOLIA_USDT placeholder so this
+      // guard test remains deterministic even after the real repo pins a live Sepolia MockUSDT.
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "noid-deploy-placeholder-"));
       try {
-        await deployTool.deployHtlc({
+        const tmpContractsDir = path.join(tmpRoot, "eth", "contracts");
+        const tmpArtifactsDir = path.join(tmpRoot, "eth", "artifacts");
+        const tmpHtlcArtDir = path.join(tmpArtifactsDir, "contracts", "HTLCPoseidonERC20.sol");
+        const tmpParamsDir = path.join(tmpRoot, "swap-cli", "src");
+        fs.mkdirSync(tmpContractsDir, { recursive: true });
+        fs.mkdirSync(tmpHtlcArtDir, { recursive: true });
+        fs.mkdirSync(tmpParamsDir, { recursive: true });
+
+        const realSol = fs.readFileSync(path.join(REPO_ROOT, "eth", "contracts", "HTLCPoseidonERC20.sol"), "utf8");
+        const realPoseidon = fs.readFileSync(path.join(REPO_ROOT, "eth", "contracts", "Poseidon2b.sol"), "utf8");
+        const realArtifact = JSON.parse(
+          fs.readFileSync(path.join(ARTIFACTS_DIR, "contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"), "utf8")
+        );
+        const placeholderSol = realSol.replace(
+          /address public constant SEPOLIA_USDT = 0x[0-9a-fA-F]{40};/,
+          `address public constant SEPOLIA_USDT = ${deployTool.PLACEHOLDER_SEPOLIA_USDT};`
+        );
+        const placeholderHex = deployTool.PLACEHOLDER_SEPOLIA_USDT.slice(2).toLowerCase();
+        const placeholderArtifact = {
+          ...realArtifact,
+          bytecode: realArtifact.bytecode + placeholderHex,
+          deployedBytecode: realArtifact.deployedBytecode + placeholderHex,
+        };
+        const fixtureHash = ethers.keccak256(placeholderArtifact.deployedBytecode);
+        const fixtureBytes = fixtureHash
+          .slice(2)
+          .match(/.{2}/g)
+          .map((b) => `0x${b}`)
+          .join(", ");
+        const realParams = fs.readFileSync(path.join(REPO_ROOT, "swap-cli", "src", "params.rs"), "utf8");
+        const placeholderParams = realParams.replace(
+          /(pub const HTLC_POSEIDON_ERC20_CODE_HASH:\s*\[u8;\s*32\]\s*=\s*\[)[\s\S]*?(\];)/,
+          `$1${fixtureBytes}$2`
+        );
+
+        fs.writeFileSync(path.join(tmpContractsDir, "HTLCPoseidonERC20.sol"), placeholderSol, "utf8");
+        fs.writeFileSync(path.join(tmpContractsDir, "Poseidon2b.sol"), realPoseidon, "utf8");
+        fs.writeFileSync(path.join(tmpParamsDir, "params.rs"), placeholderParams, "utf8");
+        const artPath = path.join(tmpHtlcArtDir, "HTLCPoseidonERC20.json");
+        fs.writeFileSync(artPath, JSON.stringify(placeholderArtifact), "utf8");
+        // Ensure artifact mtime is newer than copied .sol sources
+        const future = new Date(Date.now() + 5000);
+        fs.utimesSync(artPath, future, future);
+
+        // Sepolia refused without --allow-placeholder
+        let sepoliaErr = null;
+        try {
+          await deployTool.deployHtlc({
+            provider: fakeSepolia,
+            fromAddress: deployer.address,
+            artifactsDir: tmpArtifactsDir,
+            repoDir: tmpRoot,
+            dryRun: true,
+          });
+        } catch (e) {
+          sepoliaErr = e;
+        }
+        expect(sepoliaErr).to.be.an("error");
+        expect(sepoliaErr.message).to.match(/SEPOLIA_USDT is still the placeholder/i);
+
+        // Sepolia allowed with explicit --allow-placeholder (dry-run)
+        const sepoliaAllowed = await deployTool.deployHtlc({
+          provider: fakeSepolia,
+          fromAddress: deployer.address,
+          artifactsDir: tmpArtifactsDir,
+          repoDir: tmpRoot,
+          dryRun: true,
+          allowPlaceholder: true,
+        });
+        expect(sepoliaAllowed.mode).to.equal("dry-run");
+        expect(sepoliaAllowed.chainId).to.equal(11155111);
+        expect(sepoliaAllowed.placeholderDetected).to.equal(true);
+        expect(sepoliaAllowed.codeHash).to.equal(fixtureHash);
+
+        // Mainnet refused without --mainnet (even if --allow-placeholder is set)
+        let mainnetNoFlagErr = null;
+        try {
+          await deployTool.deployHtlc({
+            provider: fakeMainnet,
+            fromAddress: deployer.address,
+            artifactsDir: tmpArtifactsDir,
+            repoDir: tmpRoot,
+            dryRun: true,
+            mainnet: false,
+            allowPlaceholder: true,
+          });
+        } catch (e) {
+          mainnetNoFlagErr = e;
+        }
+        expect(mainnetNoFlagErr).to.be.an("error");
+        expect(mainnetNoFlagErr.message).to.match(/without explicit --mainnet/i);
+
+        // Mainnet with --mainnet still refused by placeholder guard unless --allow-placeholder
+        let mainnetPlaceholderErr = null;
+        try {
+          await deployTool.deployHtlc({
+            provider: fakeMainnet,
+            fromAddress: deployer.address,
+            artifactsDir: tmpArtifactsDir,
+            repoDir: tmpRoot,
+            dryRun: true,
+            mainnet: true,
+            allowPlaceholder: false,
+          });
+        } catch (e) {
+          mainnetPlaceholderErr = e;
+        }
+        expect(mainnetPlaceholderErr).to.be.an("error");
+        expect(mainnetPlaceholderErr.message).to.match(/SEPOLIA_USDT is still the placeholder/i);
+
+        // Mainnet dry-run succeeds only when both --mainnet and --allow-placeholder are set
+        const mainnetOverride = await deployTool.deployHtlc({
+          provider: fakeMainnet,
+          fromAddress: deployer.address,
+          artifactsDir: tmpArtifactsDir,
+          repoDir: tmpRoot,
+          dryRun: true,
+          mainnet: true,
+          allowPlaceholder: true,
+        });
+        expect(mainnetOverride.chainId).to.equal(1);
+        expect(mainnetOverride.codeHash).to.equal(fixtureHash);
+
+        // And verify the real repo has zero Sepolia placeholder remaining (Sepolia dry-run succeeds without override)
+        const realSepoliaDry = await deployTool.deployHtlc({
           provider: fakeSepolia,
           fromAddress: deployer.address,
           artifactsDir: ARTIFACTS_DIR,
           repoDir: REPO_ROOT,
           dryRun: true,
         });
-      } catch (e) {
-        sepoliaErr = e;
+        expect(realSepoliaDry.placeholderDetected).to.equal(false);
+        expect(realSepoliaDry.codeHash).to.equal(PINNED_ERC20_CODE_HASH);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
-      expect(sepoliaErr).to.be.an("error");
-      expect(sepoliaErr.message).to.match(/SEPOLIA_USDT is still the placeholder/i);
-
-      // Sepolia allowed with explicit --allow-placeholder (dry-run)
-      const sepoliaAllowed = await deployTool.deployHtlc({
-        provider: fakeSepolia,
-        fromAddress: deployer.address,
-        artifactsDir: ARTIFACTS_DIR,
-        repoDir: REPO_ROOT,
-        dryRun: true,
-        allowPlaceholder: true,
-      });
-      expect(sepoliaAllowed.mode).to.equal("dry-run");
-      expect(sepoliaAllowed.chainId).to.equal(11155111);
-      expect(sepoliaAllowed.placeholderDetected).to.equal(true);
-      expect(sepoliaAllowed.codeHash).to.equal(PINNED_ERC20_CODE_HASH);
-
-      // Mainnet refused without --mainnet (even if --allow-placeholder is set)
-      let mainnetNoFlagErr = null;
-      try {
-        await deployTool.deployHtlc({
-          provider: fakeMainnet,
-          fromAddress: deployer.address,
-          artifactsDir: ARTIFACTS_DIR,
-          repoDir: REPO_ROOT,
-          dryRun: true,
-          mainnet: false,
-          allowPlaceholder: true,
-        });
-      } catch (e) {
-        mainnetNoFlagErr = e;
-      }
-      expect(mainnetNoFlagErr).to.be.an("error");
-      expect(mainnetNoFlagErr.message).to.match(/without explicit --mainnet/i);
-
-      // Mainnet with --mainnet still refused by placeholder guard unless --allow-placeholder
-      let mainnetPlaceholderErr = null;
-      try {
-        await deployTool.deployHtlc({
-          provider: fakeMainnet,
-          fromAddress: deployer.address,
-          artifactsDir: ARTIFACTS_DIR,
-          repoDir: REPO_ROOT,
-          dryRun: true,
-          mainnet: true,
-          allowPlaceholder: false,
-        });
-      } catch (e) {
-        mainnetPlaceholderErr = e;
-      }
-      expect(mainnetPlaceholderErr).to.be.an("error");
-      expect(mainnetPlaceholderErr.message).to.match(/SEPOLIA_USDT is still the placeholder/i);
-
-      // Mainnet dry-run succeeds only when both --mainnet and --allow-placeholder are set
-      const mainnetOverride = await deployTool.deployHtlc({
-        provider: fakeMainnet,
-        fromAddress: deployer.address,
-        artifactsDir: ARTIFACTS_DIR,
-        repoDir: REPO_ROOT,
-        dryRun: true,
-        mainnet: true,
-        allowPlaceholder: true,
-      });
-      expect(mainnetOverride.chainId).to.equal(1);
-      expect(mainnetOverride.codeHash).to.equal(PINNED_ERC20_CODE_HASH);
     });
 
     it("deploys on local chainId 31337 without --allow-placeholder, verifies code hash === params.rs, and verifies isAllowedToken", async function () {

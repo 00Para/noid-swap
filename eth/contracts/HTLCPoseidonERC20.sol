@@ -66,8 +66,8 @@ contract HTLCPoseidonERC20 {
 
     /// @notice Canonical Sepolia Circle USD Coin (USDC).
     address public constant SEPOLIA_USDC = 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238;
-    // TODO(sepolia-deploy): replace with deployed Sepolia MockUSDT address and re-pin HTLC_POSEIDON_ERC20_CODE_HASH before Sepolia/mainnet deploy
-    address public constant SEPOLIA_USDT = 0x5E9011a000000000000000000000000000005D70;
+    /// @notice Deployed Sepolia Mock Tether USD (USDT, 6 decimals, void-return ERC-20).
+    address public constant SEPOLIA_USDT = 0x1adE36a1905c705CE492c4889c0509D4F2e64467;
 
     /// @notice Local Hardhat / rehearsal USDT (Hardhat Account #0, nonce 0).
     address public constant LOCAL_USDT = 0x5FbDB2315678afecb367f032d93F642f64180aa3;

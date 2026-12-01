@@ -267,7 +267,7 @@ const ALLOWED_ERC20_TOKENS = {
     usdc: ethers.getAddress("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
   },
   "11155111": {
-    usdt: ethers.getAddress("0x5E9011a000000000000000000000000000005D70"),
+    usdt: ethers.getAddress("0x1adE36a1905c705CE492c4889c0509D4F2e64467"),
     usdc: ethers.getAddress("0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"),
   },
   "31337": {
@@ -293,10 +293,10 @@ const SHA256_CLAIM_GAS_LIMIT = 200_000n;
 // Swap wallet, piece 2b (amendment C): the gas CEILINGS the reserve of Bob's key is computed from. The lock and the refund are estimated, not fixed, so these are not limits
 // of a transaction: they sit above what the live runs measured (poseidon lock 600,174 estimated, 583,853 mined; poseidon refund 158,608; sha256 lock 149,197 and refund 66,577
 // on the local chain) so the reserve covers them with room. The claim's gas is the fixed limit above.
-const APPROVE_GAS_RESERVE = 100_000n;
-const LOCK_GAS_RESERVE = { sha256: 250_000n, poseidon: 700_000n, poseidon_erc20: 300_000n };
-const REFUND_GAS_RESERVE = { sha256: 100_000n, poseidon: 200_000n, poseidon_erc20: 200_000n };
-const ERC20_SWEEP_GAS_CAP = 200_000n;
+const APPROVE_GAS_RESERVE = 200_000n;
+const LOCK_GAS_RESERVE = { sha256: 250_000n, poseidon: 700_000n, poseidon_erc20: 1_000_000n };
+const REFUND_GAS_RESERVE = { sha256: 100_000n, poseidon: 200_000n, poseidon_erc20: 300_000n };
+const ERC20_SWEEP_GAS_CAP = 300_000n;
 const ETH_SWEEP_GAS_RESERVE = 30_000n;
 const TRANSFER_GAS = 21_000n; // a plain ETH transfer to an address that already exists: the least a transfer can cost, never the amount a sweep signs
 // The sweep asks the node what its transfer costs. Fixed 21,000 gas was wrong on Sepolia: a plain transfer to an address that had never held anything cost about

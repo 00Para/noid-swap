@@ -28,11 +28,11 @@
   });
   // ---- ERC-20 gas: ceilings equal eth/scripts/live.js (APPROVE_GAS_RESERVE, LOCK_GAS_RESERVE.poseidon_erc20, POSEIDON_ERC20_CLAIM_GAS_LIMIT, REFUND_GAS_RESERVE.poseidon_erc20, ERC20_SWEEP_GAS_CAP, SWEEP_GAS_CAP)
   const ERC20_GAS = Object.freeze({
-    approve: Object.freeze({ measured: 65000n, ceiling: 100000n }),
-    lock: Object.freeze({ measured: 220000n, ceiling: 300000n }),
-    reveal: Object.freeze({ measured: 750000n, ceiling: 1200000n }),
-    refund: Object.freeze({ measured: 160000n, ceiling: 200000n }),
-    erc20Sweep: Object.freeze({ measured: 65000n, ceiling: 200000n }),
+    approve: Object.freeze({ measured: 128275n, ceiling: 200000n }),
+    lock: Object.freeze({ measured: 811022n, ceiling: 1000000n }),
+    reveal: Object.freeze({ measured: 811095n, ceiling: 1200000n }),
+    refund: Object.freeze({ measured: 160000n, ceiling: 300000n }),
+    erc20Sweep: Object.freeze({ measured: 130000n, ceiling: 300000n }),
     ethSweep: Object.freeze({ measured: 25202n, ceiling: 300000n }),
   });
   // ---- NOID fees in micro-NOID, used before the node's own figure is known (runs 19 and 22; the close and the leftover sweep are the formula's minimum)

@@ -250,10 +250,9 @@ pub const MAINNET_USDT: [u8; 20] = [
 pub const MAINNET_USDC: [u8; 20] = [
     0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1, 0x9d, 0x4a, 0x2e, 0x9e, 0xb0, 0xce, 0x36, 0x06, 0xeb, 0x48,
 ];
-// TODO(sepolia-deploy): replace with deployed Sepolia MockUSDT address and re-pin HTLC_POSEIDON_ERC20_CODE_HASH before Sepolia/mainnet deploy
-/// Sepolia Tether USD (USDT, 6 decimals): `0x5E9011a000000000000000000000000000005D70`.
+/// Sepolia Tether USD (USDT, 6 decimals): `0x1adE36a1905c705CE492c4889c0509D4F2e64467`.
 pub const SEPOLIA_USDT: [u8; 20] = [
-    0x5e, 0x90, 0x11, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5d, 0x70,
+    0x1a, 0xde, 0x36, 0xa1, 0x90, 0x5c, 0x70, 0x5c, 0xe4, 0x92, 0xc4, 0x88, 0x9c, 0x05, 0x09, 0xd4, 0xf2, 0xe6, 0x44, 0x67,
 ];
 /// Canonical Sepolia Circle USD Coin (USDC, 6 decimals): `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`.
 pub const SEPOLIA_USDC: [u8; 20] = [
@@ -655,13 +654,13 @@ pub const HTLC_POSEIDON_V2_CODE_HASH: [u8; 32] = [
     0x29, 0xd5, 0x73, 0x27, 0x93, 0xf0, 0x43, 0xe0, 0x30, 0x25, 0x78, 0x0b, 0xb7, 0x04, 0x3f, 0xf3,
 ];
 
-/// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20.sol` (the artifact's `deployedBytecode`, 16,926 bytes, Hardhat with
-/// solc 0.8.24, optimizer 200, `cancun`), `0xdc7dd414..a1b38`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
+/// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20.sol` (the artifact's `deployedBytecode`, 16,944 bytes, Hardhat with
+/// solc 0.8.24, optimizer 200, `cancun`), `0x65d50070..a7804`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
 /// kind (zero constructor args and zero immutables, so runtime bytecode is identical across mainnet, Sepolia and local Hardhat).
 /// A unit test compares it with the local artifact whenever `eth/artifacts` has been compiled.
 pub const HTLC_POSEIDON_ERC20_CODE_HASH: [u8; 32] = [
-    0xdc, 0x7d, 0xd4, 0x14, 0x70, 0x60, 0x3b, 0x2a, 0xe7, 0xca, 0x1c, 0x8c, 0xc5, 0x6f, 0x63, 0xa4,
-    0x31, 0x5e, 0xf3, 0x15, 0x68, 0xef, 0x1b, 0x5e, 0x2e, 0xa4, 0x38, 0x2a, 0xac, 0xfa, 0x1b, 0x38,
+    0x65, 0xd5, 0x00, 0x70, 0x1b, 0xc7, 0x0b, 0x5d, 0xeb, 0xdc, 0xf4, 0x16, 0xe7, 0x17, 0x14, 0x54,
+    0x62, 0x12, 0x0e, 0x62, 0xc6, 0x44, 0x3e, 0xa1, 0x3d, 0xb4, 0x7e, 0xd3, 0xa6, 0x5a, 0x78, 0x04,
 ];
 
 /// The code hash a swap file of this `(lock_kind, asset)` pair must pin.
@@ -1296,7 +1295,7 @@ mod tests {
         let artifact: serde_json::Value = serde_json::from_str(&text).expect("artifact is JSON");
         let code = artifact["deployedBytecode"].as_str().expect("artifact has deployedBytecode");
         let bytes = hex::decode(code.trim_start_matches("0x")).expect("deployedBytecode is hex");
-        assert_eq!(bytes.len(), 16_926);
+        assert_eq!(bytes.len(), 16_944);
         assert_eq!(
             crate::watch::eth::keccak256(&bytes),
             HTLC_POSEIDON_ERC20_CODE_HASH,
@@ -1304,7 +1303,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH),
-            "dc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38"
+            "65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804"
         );
         assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_CODE_HASH);
         assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH);
@@ -1324,7 +1323,7 @@ mod tests {
         };
         assert_eq!(MAINNET_USDT, hex20("0xdAC17F958D2ee523a2206206994597C13D831ec7"));
         assert_eq!(MAINNET_USDC, hex20("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"));
-        assert_eq!(SEPOLIA_USDT, hex20("0x5E9011a000000000000000000000000000005D70"));
+        assert_eq!(SEPOLIA_USDT, hex20("0x1adE36a1905c705CE492c4889c0509D4F2e64467"));
         assert_eq!(SEPOLIA_USDC, hex20("0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"));
         assert_eq!(LOCAL_USDT, hex20("0x5FbDB2315678afecb367f032d93F642f64180aa3"));
         assert_eq!(LOCAL_USDC, hex20("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"));

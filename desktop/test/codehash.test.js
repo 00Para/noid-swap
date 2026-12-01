@@ -43,7 +43,7 @@ test("parseParamsRs reads all three constants from the real params.rs, and the p
   assert.equal(c.HTLC_POSEIDON_V2_CODE_HASH, POSEIDON_V2_PIN);
   assert.equal(POSEIDON_V2_PIN, "f510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3");
   assert.equal(c.HTLC_POSEIDON_ERC20_CODE_HASH, POSEIDON_ERC20_PIN);
-  assert.equal(POSEIDON_ERC20_PIN, "dc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38");
+  assert.equal(POSEIDON_ERC20_PIN, "65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804");
   assert.equal(new Set([c.HTLC_CODE_HASH, c.HTLC_POSEIDON_V2_CODE_HASH, c.HTLC_POSEIDON_ERC20_CODE_HASH]).size, 3);
 });
 

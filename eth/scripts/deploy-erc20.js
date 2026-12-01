@@ -50,9 +50,9 @@ const CANONICAL_TOKENS = Object.freeze({
   LOCAL_USDC: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
 });
 
-const CANARY_CLAIM_GAS_LIMIT = 800_000n;
-const CANARY_PREAPPROVE_NEWLOCK_GAS_EST = 250_000n;
-const CANARY_APPROVE_FALLBACK_GAS_EST = 70_000n;
+const CANARY_CLAIM_GAS_LIMIT = 1_200_000n; // matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT (clears EIP-8037 state-creation repricing)
+const CANARY_PREAPPROVE_NEWLOCK_GAS_EST = 1_000_000n; // clears EIP-8037 7-slot newLock (~811k measured on Sepolia)
+const CANARY_APPROVE_FALLBACK_GAS_EST = 180_000n; // clears EIP-8037 cold approve (~128k measured on Sepolia)
 const DEFAULT_CANARY_AMOUNT = 1_000_000n; // 1.000000 USDT/USDC (6 decimals)
 const DEFAULT_CANARY_TIMELOCK_SECS = 3600;
 const MIN_CANARY_TIMELOCK_SECS = 60;
@@ -1658,7 +1658,7 @@ async function runCanary({
       );
     }
 
-    // Claim with explicit gasLimit = 800,000n (RECOMMENDED_CLAIM_GAS_LIMIT).
+    // Claim with explicit gasLimit = 1,200,000n (matches live.js POSEIDON_ERC20_CLAIM_GAS_LIMIT).
     const claimTx = await htlcContract.claim(lockId, secretHex, { gasLimit: CANARY_CLAIM_GAS_LIMIT });
     const claimReceipt = assertTxReceipt(await claimTx.wait(), "canary claim()");
 

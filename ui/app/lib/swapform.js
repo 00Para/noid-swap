@@ -37,12 +37,12 @@ const PRODUCTION_FEE_DEFAULTS = Object.freeze({ gas_price_gwei: "1", priority_fe
 const PINNED_CONTRACT = Object.freeze({ sepolia: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", rehearsal: null, production: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70" });
 
 // v0.3.0 ERC-20 HTLC frozen constants (must match HTLCPoseidonERC20.sol, swap-cli, live.js, and No1dSwap.github.io/js/invite-codec.js byte-for-byte).
-const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "dc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38";
+const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "65d500701bc70b5debdcf416e717145462120e62c6443ea13db47ed3a65a7804";
 const HTLC_POSEIDON_ERC20_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_CODE_HASH_HEX}`;
 const ERC20_MAINNET_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
-// Pinned ERC-20 HTLC contracts: production stays null (fail-closed) until mainnet deployment; sepolia placeholder TODO(sepolia-deploy); rehearsal is supplied per deploy and verified by code hash.
+// Pinned ERC-20 HTLC contracts: production stays null (fail-closed) until mainnet deployment; sepolia is pinned to the deployed Sepolia HTLCPoseidonERC20; rehearsal is supplied per deploy and verified by code hash.
 const PINNED_ERC20_CONTRACT = Object.freeze({
-  sepolia: "0x5E9011A00000000000000000000000000000E2C0", // TODO(sepolia-deploy)
+  sepolia: "0x429D59e032043dAf10f60D35a9f100E9519f75c0",
   rehearsal: null,
   production: null,
 });
@@ -59,7 +59,7 @@ const ASSET_SPECS = Object.freeze({
   }),
   sepolia: Object.freeze({
     ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.sepolia, codeHash: null, maxBaseUnits: 10n ** 16n, maxAmount: "0.01" }),
-    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0x5E9011a000000000000000000000000000005D70", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.sepolia, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }), // TODO(sepolia-deploy)
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0x1adE36a1905c705CE492c4889c0509D4F2e64467", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.sepolia, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
     USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.sepolia, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
   }),
   rehearsal: Object.freeze({
