@@ -95,6 +95,9 @@ const STATIC = {
   "/board.js": ["board.js", "text/javascript; charset=utf-8"],
   "/boardview.js": ["lib/boardview.js", "text/javascript; charset=utf-8"],
   "/board.css": ["board.css", "text/css; charset=utf-8"],
+  // the two-sided orderbook panel (Stage 3B): browser UI & scoped dark stylesheet
+  "/orderbook-panel.js": ["orderbook-panel.js", "text/javascript; charset=utf-8"],
+  "/orderbook.css": ["orderbook.css", "text/css; charset=utf-8"],
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
@@ -588,6 +591,7 @@ function createServer(opts) {
       poster: opts.orderbookPoster !== undefined ? opts.orderbookPoster : obDeps.poster,
       publish: opts.orderbookPublisher !== undefined ? opts.orderbookPublisher : obDeps.publish,
       marketRef: opts.orderbookMarketRef !== undefined ? opts.orderbookMarketRef : obDeps.marketRef,
+      makerQuotes: opts.orderbookMakerQuotes !== undefined ? opts.orderbookMakerQuotes : obDeps.makerQuotes,
       assertLock:
         opts.orderbookAssertLock ||
         obDeps.assertLock ||
@@ -1900,10 +1904,12 @@ async function startProgramServer(program, deps = {}) {
         deps.orderbookMarketRef ||
         obDeps.marketRef ||
         (market ? () => (marketAllowed(program) ? market.peek() : null) : undefined),
+      makerQuotes: deps.orderbookMakerQuotes !== undefined ? deps.orderbookMakerQuotes : obDeps.makerQuotes,
       assertLock: programOrderbookAssertLock,
       auditLog: programOrderbookAuditLog,
       now: deps.now ? () => Math.floor(deps.now() / 1000) : obDeps.now,
       defaultDataDir: orderbookDir,
+      allowReplaceClosed: true,
       pinnedPrograms: deps.orderbookPinnedPrograms !== undefined ? deps.orderbookPinnedPrograms : obDeps.pinnedPrograms,
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,

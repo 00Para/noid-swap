@@ -18,7 +18,7 @@ use htlc_harness::mm_vault::{
 use noid_poseidon2b::primitives::Address;
 use serde::{Deserialize, Serialize};
 
-use crate::params::ProfileName;
+use crate::params::{allowed_token_address, EthAsset, ProfileName};
 use crate::parano1d_ext::{atomic_write_0600, atomic_write_new_0600, normalize_fixed_hex};
 use crate::sol_params::{
     is_reserved_program_id, SolAsset, SolProfileName, SOLANA_RENT_EXEMPT_ZERO_BYTES, SOL_MAINNET,
@@ -144,6 +144,16 @@ impl MakerAsset {
         matches!(self, MakerAsset::Usdt | MakerAsset::Usdc)
     }
 
+    /// Map Ethereum-eligible assets to [`crate::params::EthAsset`].
+    pub const fn to_eth_asset(self) -> Option<EthAsset> {
+        match self {
+            MakerAsset::Eth => Some(EthAsset::Eth),
+            MakerAsset::Usdt => Some(EthAsset::Usdt),
+            MakerAsset::Usdc => Some(EthAsset::Usdc),
+            MakerAsset::Sol => None,
+        }
+    }
+
     /// Map Solana-eligible assets to [`crate::sol_params::SolAsset`].
     pub const fn to_sol_asset(self) -> Option<SolAsset> {
         match self {
@@ -245,19 +255,19 @@ impl MakerChain {
         }
     }
 
-    /// Enforce strict chain-asset allowlists (reusing `SolAsset::mint_for_cluster` on Solana).
+    /// Enforce strict chain-asset allowlists (reusing `crate::params::allowed_token_address`
+    /// on Ethereum and `SolAsset::mint_for_cluster` on Solana).
     pub fn validate_asset(self, asset: MakerAsset) -> Result<(), String> {
-        if self.is_eth() {
-            if asset == MakerAsset::Sol {
+        if let Some(eth_profile) = self.eth_profile() {
+            let Some(eth_asset) = asset.to_eth_asset() else {
                 return Err(format!(
                     "asset {asset} is not valid on Ethereum chain {self}"
                 ));
-            }
-            if self == MakerChain::EthSepolia && asset == MakerAsset::Usdt {
-                return Err(
-                    "USDT is not allowlisted on eth-sepolia (fail-closed: eth-sepolia allows eth and usdc only)"
-                        .to_string(),
-                );
+            };
+            if eth_asset.is_erc20() && allowed_token_address(eth_profile, eth_asset).is_none() {
+                return Err(format!(
+                    "ERC-20 asset {asset} is not allowlisted on Ethereum chain {self}"
+                ));
             }
             return Ok(());
         }
@@ -285,17 +295,15 @@ impl MakerChain {
         }
     }
 
-    /// Profile maximum quote-asset units from [`crate::params`] / [`crate::sol_params`],
-    /// plus ETH ERC-20 stablecoin caps (`2,500 USDT/USDC` on mainnet, `25 USDT/USDC` on Sepolia/Rehearsal).
+    /// Profile maximum quote-asset units from [`crate::params`] / [`crate::sol_params`]
+    /// (including `v0.3.0` ERC-20 `max_usdt_units` / `max_usdc_units` caps).
     pub fn profile_max_quote_units(self, asset: MakerAsset) -> Option<u128> {
         if let Some(p) = self.eth_profile() {
+            let gates = p.gates();
             match asset {
-                MakerAsset::Eth => p.gates().max_eth_wei,
-                MakerAsset::Usdt | MakerAsset::Usdc => match self {
-                    MakerChain::EthMainnet => Some(2_500_000_000),
-                    MakerChain::EthSepolia | MakerChain::EthRehearsal => Some(25_000_000),
-                    _ => Some(0),
-                },
+                MakerAsset::Eth => gates.max_eth_wei,
+                MakerAsset::Usdt => gates.max_usdt_units,
+                MakerAsset::Usdc => gates.max_usdc_units,
                 MakerAsset::Sol => Some(0),
             }
         } else {
@@ -875,5 +883,24 @@ impl MakerConfig {
             }
         }
         chains.into_iter().collect()
+    }
+
+    /// Returns `(has_native_eth, has_erc20)` across all enabled markets targeting Ethereum `chain`.
+    pub fn eth_chain_asset_modes(&self, chain: MakerChain) -> (bool, bool) {
+        if !chain.is_eth() {
+            return (false, false);
+        }
+        let mut has_native = false;
+        let mut has_erc20 = false;
+        for m in &self.markets {
+            if m.enabled && m.chain == chain {
+                match m.asset {
+                    MakerAsset::Eth => has_native = true,
+                    MakerAsset::Usdt | MakerAsset::Usdc => has_erc20 = true,
+                    MakerAsset::Sol => {}
+                }
+            }
+        }
+        (has_native, has_erc20)
     }
 }

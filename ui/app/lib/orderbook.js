@@ -15,7 +15,7 @@
  *     Base58 on-Ed25519-curve non-reserved), and full cross-check of optional `invite` tags.
  *   - Solana Mainnet fails closed unconditionally while `SOL_PINNED_PROGRAMS.mainnet === null`
  *     (matching `sol-invitation.js`: caller overrides for mainnet are forbidden).
- *   - `USDT` is strictly refused on `eth/sepolia`, `sol/devnet`, and `sol/localnet`.
+ *   - `USDT` is strictly refused on `sol/devnet` and `sol/localnet`.
  *   - Legacy `offerpost.js` (`t = "no1d-swap-web-v1"`) events carrying v1 ETH or v3 Solana
  *     `no1dinv1:` invites normalize seamlessly into the two-sided book as `"buy-noid"` bids.
  *   - NIP-33 replacement by `(pubkey, d)` (highest `created_at`, tie-broken by smallest `id`)
@@ -36,7 +36,7 @@ const invitation = require("./invitation");
 const solInv = require("./sol-invitation");
 const { decodeBech32m } = require("./bech32");
 const { ethAddressProblem } = require("./walletrun");
-const { PINNED_CONTRACT } = require("./swapform");
+const { PINNED_CONTRACT, PINNED_ERC20_CONTRACT } = require("./swapform");
 const marketref = require("./marketref");
 
 // ------------------------------------------------------------------ Helpers
@@ -99,9 +99,10 @@ const RELAYS = Object.freeze([
 const SIDES = Object.freeze(["buy-noid", "sell-noid"]);
 const STATUSES = Object.freeze(["open", "taken", "closed"]);
 
-// Pinned ERC-20 token addresses for Ethereum USDT / USDC.
+// Pinned ERC-20 token addresses for Ethereum USDT / USDC (aligned with swapform.js & params.rs).
 const ETH_MAINNET_USDT_ADDR = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
 const ETH_MAINNET_USDC_ADDR = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+const ETH_SEPOLIA_USDT_ADDR = "0x1adE36a1905c705CE492c4889c0509D4F2e64467";
 const ETH_SEPOLIA_USDC_ADDR = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
 
 const ETH_RESERVED_TOKEN_ADDRS = nullProtoMap({
@@ -109,7 +110,10 @@ const ETH_RESERVED_TOKEN_ADDRS = nullProtoMap({
     ETH_MAINNET_USDT_ADDR.toLowerCase(),
     ETH_MAINNET_USDC_ADDR.toLowerCase(),
   ]),
-  sepolia: Object.freeze([ETH_SEPOLIA_USDC_ADDR.toLowerCase()]),
+  sepolia: Object.freeze([
+    ETH_SEPOLIA_USDT_ADDR.toLowerCase(),
+    ETH_SEPOLIA_USDC_ADDR.toLowerCase(),
+  ]),
 });
 
 // Null-prototype frozen lookup tables for chains, networks, and quote assets.
@@ -150,6 +154,7 @@ const CHAIN_SPECS = nullProtoMap({
         legacyContractVersions: Object.freeze([1]),
         defaultContractVersion: 2,
         pinnedContract: PINNED_CONTRACT.production,
+        pinnedErc20Contract: PINNED_ERC20_CONTRACT.production,
         pinnedProgram: null,
         assets: nullProtoMap({
           ETH: Object.freeze({
@@ -201,6 +206,7 @@ const CHAIN_SPECS = nullProtoMap({
         legacyContractVersions: Object.freeze([1, 2]),
         defaultContractVersion: 2,
         pinnedContract: PINNED_CONTRACT.sepolia,
+        pinnedErc20Contract: PINNED_ERC20_CONTRACT.sepolia,
         pinnedProgram: null,
         assets: nullProtoMap({
           ETH: Object.freeze({
@@ -214,6 +220,18 @@ const CHAIN_SPECS = nullProtoMap({
             hasFreezeAuthority: false,
             minQuoteUnits: 1n,
             maxQuoteUnits: 10_000_000_000_000_000n,
+          }),
+          USDT: Object.freeze({
+            asset: "USDT",
+            symbol: "USDT",
+            decimals: 6,
+            isNative: false,
+            mint: null,
+            tokenAddress: ETH_SEPOLIA_USDT_ADDR,
+            issuer: "Tether",
+            hasFreezeAuthority: true,
+            minQuoteUnits: 1n,
+            maxQuoteUnits: 25_000_000n,
           }),
           USDC: Object.freeze({
             asset: "USDC",
@@ -734,7 +752,7 @@ function resolveOrderSpec(chain, network, asset, opts = {}) {
   }
 
   if (typeof asset !== "string" || !(asset in netSpec.assets)) {
-    if (asset === "USDT" && network !== "mainnet") {
+    if (asset === "USDT" && chain === "sol" && network !== "mainnet") {
       return {
         ok: false,
         code: "UNSUPPORTED_ASSET",
@@ -793,6 +811,13 @@ function validateQuoteAddress(chain, network, asset, addr, opts = {}) {
         ok: false,
         code: "ADDRESS_COLLISION",
         why: "maker_quote_addr must not equal the pinned HTLC contract.",
+      };
+    }
+    if (netSpec.pinnedErc20Contract && lower === netSpec.pinnedErc20Contract.toLowerCase()) {
+      return {
+        ok: false,
+        code: "ADDRESS_COLLISION",
+        why: "maker_quote_addr must not equal the pinned ERC-20 HTLC contract.",
       };
     }
     const reservedTokens = ETH_RESERVED_TOKEN_ADDRS[network] || [];
@@ -2126,7 +2151,15 @@ function createOrderbook(opts = {}) {
     }
 
     // Step 3: Exact BigInt sorting (bids highest price first, asks lowest price first),
-    // tie-broken by largest noid_micro, then earliest created_at, then id.
+    // grouped by (chain, network, asset) on multi-pair queries so raw 18-dec wei is never
+    // compared against 6-dec micro-USDC, tie-broken by largest noid_micro, earliest created_at, then id.
+    const cmpPair = (a, b) => {
+      if (a.chain !== b.chain) return a.chain < b.chain ? -1 : 1;
+      if (a.network !== b.network) return a.network < b.network ? -1 : 1;
+      if (a.asset !== b.asset) return a.asset < b.asset ? -1 : 1;
+      return 0;
+    };
+    const multiPairQuery = chain === undefined || network === undefined || asset === undefined;
     const tieBreak = (a, b) => {
       if (a.noid_micro !== b.noid_micro) return a.noid_micro > b.noid_micro ? -1 : 1;
       if (a.created_at !== b.created_at) return a.created_at - b.created_at;
@@ -2134,10 +2167,18 @@ function createOrderbook(opts = {}) {
     };
 
     bids.sort((a, b) => {
+      if (multiPairQuery) {
+        const g = cmpPair(a, b);
+        if (g !== 0) return g;
+      }
       const p = compareOrderPrice(b, a); // highest price first
       return p !== 0 ? p : tieBreak(a, b);
     });
     asks.sort((a, b) => {
+      if (multiPairQuery) {
+        const g = cmpPair(a, b);
+        if (g !== 0) return g;
+      }
       const p = compareOrderPrice(a, b); // lowest price first
       return p !== 0 ? p : tieBreak(a, b);
     });
@@ -2154,7 +2195,13 @@ function createOrderbook(opts = {}) {
     let spreadBps = null;
     let crossed = false;
 
+    const pairKeys = new Set();
+    for (const b of bids) pairKeys.add(`${b.chain}:${b.network}:${b.asset}`);
+    for (const a of asks) pairKeys.add(`${a.chain}:${a.network}:${a.asset}`);
+    const singlePair = !multiPairQuery || pairKeys.size === 1;
+
     const comparableTop =
+      singlePair &&
       bestBid !== null &&
       bestAsk !== null &&
       bestBid.chain === bestAsk.chain &&
@@ -2477,7 +2524,7 @@ function digestsEqual(a, b) {
  *   - Uses a fresh ephemeral Nostr key per order and zeroes the key buffer in `finally`.
  *   - Supports `post`, `setStatus("taken"|"closed", { withdraw })`, `republish`, and `view`.
  */
-function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPrograms } = {}) {
+function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPrograms, allowReplaceClosed = false } = {}) {
   const nowS = typeof now === "function" ? now : () => Math.floor(Date.now() / 1000);
   const busy = new Set();
   const policyOpts = pinnedPrograms ? { pinnedPrograms } : {};
@@ -2576,7 +2623,12 @@ function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPro
       if (old && old.status === "open" && old.expires_at > ts) {
         failErr(409, "An open order is already active in this folder. Withdraw it first.", "ALREADY_OPEN");
       }
-      if (old && old.status !== "open" && old.expires_at > ts) {
+      const canReplaceClosed =
+        allowReplaceClosed === true &&
+        old &&
+        old.status === "closed" &&
+        old.published_status === "closed";
+      if (old && old.status !== "open" && old.expires_at > ts && !canReplaceClosed) {
         failErr(409, "This folder's order was already taken or withdrawn.", "ALREADY_CLOSED");
       }
 
@@ -2653,16 +2705,21 @@ function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPro
     }
     for (const k of Object.getOwnPropertyNames(arg)) {
       if (FORBIDDEN_PROTO_KEY_SET.has(k)) failErr(400, `Forbidden key "${k}".`, "PROTOTYPE_POLLUTION");
-      if (k !== "dir" && k !== "status" && k !== "withdraw") {
+      if (k !== "dir" && k !== "status" && k !== "withdraw" && k !== "expectedD") {
         failErr(400, `Unexpected setStatus option "${k}".`, "UNKNOWN_KEY");
       }
     }
-    const { dir, status, withdraw } = arg;
+    const { dir, status, withdraw, expectedD } = arg;
     return guard(dir, async (resolvedDir) => {
       if (status !== "taken" && status !== "closed") {
         failErr(400, "status must be taken or closed.", "INVALID_STATUS");
       }
       const old = readOrderbookState(resolvedDir);
+      if (expectedD !== undefined && expectedD !== null) {
+        if (typeof expectedD !== "string" || !HEX32_RE.test(expectedD) || !old || old.d !== expectedD) {
+          failErr(409, "This order is no longer the active order for this directory.", "ORDER_MISMATCH");
+        }
+      }
       if (!old) failErr(409, "There is no order in this folder to update.", "NO_ORDER");
       if (old.status === "closed" && status === "taken") {
         failErr(409, "This order is already withdrawn.", "ALREADY_CLOSED");

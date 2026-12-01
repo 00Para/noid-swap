@@ -235,6 +235,8 @@ function toOrderDto(order, now, opts = {}) {
     maker_noid: ob.sanitizeDisplayText(String(order.maker_noid || ""), 96),
     maker_quote_addr: ob.sanitizeDisplayText(String(order.maker_quote_addr || ""), 96),
     has_invite: Boolean(order.invite),
+    invite: order.invite ? ob.sanitizeDisplayText(String(order.invite), 2048) : null,
+    source: order.source === "maker" ? "maker" : "board",
     note: ob.sanitizeDisplayText(typeof order.note === "string" ? order.note : "", ob.NOTE_MAX),
     deviation_bps:
       typeof order.deviationBps === "number" && Number.isSafeInteger(order.deviationBps) ? order.deviationBps : null,
@@ -245,6 +247,7 @@ function toOrderDto(order, now, opts = {}) {
     created_at: order.created_at,
     expiration: order.expiration,
     expires_in_secs: expiresIn,
+    expires_in_s: expiresIn,
     pow_bits: order.pow_bits,
   };
 }
@@ -285,9 +288,14 @@ function buildOrderbookView(snapshot, opts = {}) {
   const bids = rawBids.map((o) => toOrderDto(o, now, opts));
   const asks = rawAsks.map((o) => toOrderDto(o, now, opts));
 
-  if (assetDecimals === null) {
-    const sample = rawBids[0] || rawAsks[0] || null;
-    if (sample && Number.isInteger(sample.asset_decimals)) assetDecimals = sample.asset_decimals;
+  const pairKeys = new Set();
+  for (const o of rawBids) pairKeys.add(`${o.chain}:${o.network}:${o.asset}`);
+  for (const o of rawAsks) pairKeys.add(`${o.chain}:${o.network}:${o.asset}`);
+  const singlePair = Boolean(chain && network && asset) || pairKeys.size === 1;
+
+  const sample = rawBids[0] || rawAsks[0] || null;
+  if (assetDecimals === null && singlePair && sample && Number.isInteger(sample.asset_decimals)) {
+    assetDecimals = sample.asset_decimals;
   }
 
   const bestBid = bids.length > 0 ? bids[0] : null;
@@ -295,8 +303,8 @@ function buildOrderbookView(snapshot, opts = {}) {
 
   const totalBidMicro = typeof snapshot.totalBidNoidMicro === "bigint" ? snapshot.totalBidNoidMicro : 0n;
   const totalAskMicro = typeof snapshot.totalAskNoidMicro === "bigint" ? snapshot.totalAskNoidMicro : 0n;
-  const midScaled = typeof snapshot.midPriceScaled === "bigint" ? snapshot.midPriceScaled : null;
-  const refScaled = typeof snapshot.refPriceScaled === "bigint" ? snapshot.refPriceScaled : null;
+  const midScaled = singlePair && typeof snapshot.midPriceScaled === "bigint" ? snapshot.midPriceScaled : null;
+  const refScaled = singlePair && typeof snapshot.refPriceScaled === "bigint" ? snapshot.refPriceScaled : null;
   const warnBps =
     typeof snapshot.warnDeviationBps === "number" && Number.isSafeInteger(snapshot.warnDeviationBps)
       ? snapshot.warnDeviationBps
@@ -305,7 +313,11 @@ function buildOrderbookView(snapshot, opts = {}) {
     typeof snapshot.staleOrOffMarketCount === "number" && Number.isSafeInteger(snapshot.staleOrOffMarketCount)
       ? snapshot.staleOrOffMarketCount
       : 0;
-  const crossed = snapshot.crossed === true;
+  const crossed = singlePair && snapshot.crossed === true;
+  const spreadBps =
+    singlePair && typeof snapshot.spreadBps === "number" && Number.isSafeInteger(snapshot.spreadBps)
+      ? snapshot.spreadBps
+      : null;
 
   const warnings = [];
   if (crossed) {
@@ -320,6 +332,7 @@ function buildOrderbookView(snapshot, opts = {}) {
   }
 
   const displayAsset = asset ? ob.sanitizeDisplayText(asset, 16) : null;
+  const midAsset = displayAsset || (pairKeys.size === 1 && sample && sample.asset ? ob.sanitizeDisplayText(sample.asset, 16) : null);
 
   return {
     pair: {
@@ -336,11 +349,10 @@ function buildOrderbookView(snapshot, opts = {}) {
     best_ask: bestAsk,
     mid_price_scaled: midScaled !== null ? midScaled.toString() : null,
     mid_price_display:
-      midScaled !== null && assetDecimals !== null && displayAsset
-        ? `${formatAssetUnits(midScaled, assetDecimals, opts.maxFrac)} ${displayAsset}/NOID`
+      midScaled !== null && assetDecimals !== null && midAsset
+        ? `${formatAssetUnits(midScaled, assetDecimals, opts.maxFrac)} ${midAsset}/NOID`
         : null,
-    spread_bps:
-      typeof snapshot.spreadBps === "number" && Number.isSafeInteger(snapshot.spreadBps) ? snapshot.spreadBps : null,
+    spread_bps: spreadBps,
     crossed,
     totals: {
       bid_noid_display: formatAssetUnits(totalBidMicro, ob.NOID_DECIMALS, opts.maxFrac),
@@ -729,7 +741,7 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
     }
 
     // Enforce exact orderbook.js chain/network/asset policy (unconditional sol/mainnet fail-closed,
-    // strict USDT refusal on devnet/localnet/sepolia, and allowlisted pairs).
+    // strict USDT refusal on sol/devnet and sol/localnet, and allowlisted pairs).
     const specRes = ob.resolveOrderSpec(q.chain, q.network, normAsset, specOpts);
     if (!specRes.ok) {
       return fail(specRes.code, `quotes[${idx}]: ${specRes.why}`);

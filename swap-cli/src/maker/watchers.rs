@@ -9,9 +9,11 @@
 //! - Stale or future-dated finalized block timestamps (`> eth_finality_s + 600s` lag / `> +60s` future
 //!   on ETH, i.e. `1_740s` on PoS Mainnet/Sepolia and `600s` on Rehearsal; `> 300s` lag / `> +60s` future on SOL),
 //! - Unpinned, empty, mismatched, or mutable HTLC bytecode/programs (ETH Mainnet strictly pinned to
-//!   `PINNED_ETH_MAINNET_HTLC_ADDR` + `HTLC_POSEIDON_V2_CODE_HASH`; ETH Sepolia defaults to
-//!   `DEFAULT_ETH_SEPOLIA_HTLC_ADDR` + `HTLC_CODE_HASH`/`HTLC_POSEIDON_V2_CODE_HASH`;
-//!   SOL BPF Loader Upgradeable immutability + `SOL_MAINNET.pinned_program_id`).
+//!   `PINNED_ETH_MAINNET_HTLC_ADDR` + `HTLC_POSEIDON_V2_CODE_HASH` for native ETH and
+//!   `PINNED_ETH_MAINNET_ERC20_HTLC_ADDR` + `HTLC_POSEIDON_ERC20_CODE_HASH` for `v0.3.0` ERC-20
+//!   `USDT`/`USDC`; ETH Sepolia defaults to `DEFAULT_ETH_SEPOLIA_HTLC_ADDR` and
+//!   `DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR`; SOL BPF Loader Upgradeable immutability +
+//!   `SOL_MAINNET.pinned_program_id`).
 //!
 //! Every emitted issue string is scrubbed against `raw_urls` via [`scrub_sensitive_urls`] so
 //! RPC paths, API keys, and query parameters never leak into stdout, stderr, or persisted state.
@@ -20,7 +22,7 @@ use serde_json::{json, Value};
 use sol_htlc::constants::NATIVE_SOL_MINT;
 
 use crate::engine::{MAX_ETH_FINALIZED_DIFF, MAX_ETH_HEAD_LAG_S};
-use crate::params::{HTLC_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
+use crate::params::{HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
 use crate::parano1d_ext::normalize_fixed_hex;
 use crate::sol_params::{is_reserved_program_id, MAINNET_GENESIS_HASH, SOL_MAINNET};
 use crate::solkey::{parse_pubkey_strict, pubkey_b58};
@@ -43,9 +45,19 @@ const MAX_ETH_BYTECODE_BYTES: usize = 256 * 1024;
 pub const PINNED_ETH_MAINNET_HTLC_ADDR: Option<&str> =
     Some("0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70");
 
-/// Default Ethereum Sepolia HTLC contract address used when `--eth-htlc-addr` is omitted
+/// Default Ethereum Sepolia native ETH HTLC contract address used when `--eth-htlc-addr` is omitted
 /// so Sepolia never skips `eth_getCode` verification.
 pub const DEFAULT_ETH_SEPOLIA_HTLC_ADDR: &str = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
+
+/// Pinned Ethereum Mainnet `HTLCPoseidonERC20` (`v0.3.0`) deployment address
+/// (`--eth-erc20-htlc-addr` cannot override it).
+pub const PINNED_ETH_MAINNET_ERC20_HTLC_ADDR: Option<&str> =
+    Some("0x921f6A054D99cAf681D74Ca1508476B914F98507");
+
+/// Default Ethereum Sepolia `HTLCPoseidonERC20` (`v0.3.0`) contract address used when
+/// `--eth-erc20-htlc-addr` is omitted so Sepolia ERC-20 markets never skip `eth_getCode`.
+pub const DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR: &str =
+    "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33";
 
 /// Normalize and validate an Ethereum 20-byte contract address (`0x` + 40 hex chars, non-zero).
 pub fn normalize_eth_address(label: &str, raw: &str) -> Result<String, String> {
@@ -56,12 +68,17 @@ pub fn normalize_eth_address(label: &str, raw: &str) -> Result<String, String> {
     Ok(format!("0x{norm}"))
 }
 
-/// Returns `true` if `code_hash` equals one of the compiled, audited Ethereum HTLC runtime code hashes.
+/// Returns `true` if `code_hash` equals one of the compiled, audited native Ethereum HTLC runtime code hashes.
 pub fn is_pinned_eth_htlc_code_hash(code_hash: &[u8; 32]) -> bool {
     *code_hash == HTLC_CODE_HASH || *code_hash == HTLC_POSEIDON_V2_CODE_HASH
 }
 
-/// Chain-specific Ethereum HTLC bytecode pin check:
+/// Returns `true` if `code_hash` equals the pinned `v0.3.0` `HTLCPoseidonERC20` runtime code hash.
+pub fn is_pinned_eth_erc20_htlc_code_hash(code_hash: &[u8; 32]) -> bool {
+    *code_hash == HTLC_POSEIDON_ERC20_CODE_HASH
+}
+
+/// Chain-specific native Ethereum HTLC bytecode pin check:
 /// - `EthMainnet`: strictly requires [`HTLC_POSEIDON_V2_CODE_HASH`].
 /// - `EthSepolia` / `EthRehearsal`: accepts [`HTLC_CODE_HASH`] or [`HTLC_POSEIDON_V2_CODE_HASH`].
 pub fn is_pinned_eth_htlc_code_hash_for_chain(chain: MakerChain, code_hash: &[u8; 32]) -> bool {
@@ -72,6 +89,19 @@ pub fn is_pinned_eth_htlc_code_hash_for_chain(chain: MakerChain, code_hash: &[u8
         }
         _ => false,
     }
+}
+
+/// Asset-aware Ethereum HTLC contract verification plan for [`poll_eth_chain_health_for_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EthHtlcCheckPlan<'a> {
+    /// Verify native ETH HTLC (`HTLCPoseidonV2` on mainnet; `HTLC`/`HTLCPoseidonV2` on Sepolia/Rehearsal).
+    pub check_native: bool,
+    /// Optional caller-provided native ETH HTLC address (`--eth-htlc-addr`).
+    pub native_htlc_addr: Option<&'a str>,
+    /// Verify `v0.3.0` ERC-20 HTLC (`HTLCPoseidonERC20`) for `USDT`/`USDC` markets.
+    pub check_erc20: bool,
+    /// Optional caller-provided ERC-20 HTLC address (`--eth-erc20-htlc-addr`).
+    pub erc20_htlc_addr: Option<&'a str>,
 }
 
 fn parse_eth_hex_u64(label: &str, val: &Value) -> Result<u64, String> {
@@ -159,13 +189,15 @@ struct EthNodeHealthSnapshot {
     block_number: u64,
     block_hash: String,
     block_time: u64,
-    code_checked: Option<(bool, [u8; 32])>,
+    native_code_checked: Option<(bool, [u8; 32])>,
+    erc20_code_checked: Option<(bool, [u8; 32])>,
 }
 
 fn poll_eth_node(
     rpc: &dyn JsonRpc,
     chain: MakerChain,
-    htlc_addr: Option<&str>,
+    native_htlc_addr: Option<&str>,
+    erc20_htlc_addr: Option<&str>,
     label: &str,
     url_refs: &[&str],
 ) -> Result<EthNodeHealthSnapshot, String> {
@@ -216,7 +248,11 @@ fn poll_eth_node(
     let (block_number, block_hash, block_time) =
         parse_eth_block(&format!("{label}.{used_tag}"), &block_val)?;
 
-    let code_checked = match htlc_addr {
+    let native_code_checked = match native_htlc_addr {
+        Some(addr) => Some(fetch_eth_code_hash(rpc, addr, used_tag, label, url_refs)?),
+        None => None,
+    };
+    let erc20_code_checked = match erc20_htlc_addr {
         Some(addr) => Some(fetch_eth_code_hash(rpc, addr, used_tag, label, url_refs)?),
         None => None,
     };
@@ -226,7 +262,8 @@ fn poll_eth_node(
         block_number,
         block_hash,
         block_time,
-        code_checked,
+        native_code_checked,
+        erc20_code_checked,
     })
 }
 
@@ -254,13 +291,194 @@ fn fetch_eth_block_hash_at(
     Ok(hash)
 }
 
-/// Poll primary (and optional independent second) Ethereum JSON-RPC endpoint(s) and produce a
-/// fail-closed [`ChainHealth`] attestation.
+#[allow(clippy::too_many_arguments)]
+fn resolve_eth_htlc_addr(
+    chain: MakerChain,
+    mainnet_pin: Option<&str>,
+    sepolia_default: &str,
+    caller_override: Option<&str>,
+    flag_name: &str,
+    contract_label: &str,
+    dual_issues: &mut Vec<String>,
+    immut_issues: &mut Vec<String>,
+) -> Option<String> {
+    match (chain, mainnet_pin, caller_override) {
+        (MakerChain::EthMainnet, Some(pinned), Some(given)) => {
+            match (
+                normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned),
+                normalize_eth_address(flag_name, given),
+            ) {
+                (Ok(p), Ok(g)) if p == g => Some(p),
+                (Ok(p), Ok(g)) => {
+                    dual_issues.push(format!(
+                        "{flag_name} {g} cannot override pinned eth-mainnet {contract_label} address {p}"
+                    ));
+                    None
+                }
+                (_, Err(e)) | (Err(e), _) => {
+                    dual_issues.push(e);
+                    None
+                }
+            }
+        }
+        (MakerChain::EthMainnet, Some(pinned), None) => {
+            match normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    dual_issues.push(e);
+                    None
+                }
+            }
+        }
+        (MakerChain::EthMainnet, None, None) => {
+            immut_issues.push(format!(
+                "eth-mainnet requires a {contract_label} contract address to verify pinned bytecode hash"
+            ));
+            None
+        }
+        (MakerChain::EthSepolia, _, None) => {
+            match normalize_eth_address("default_eth_sepolia_htlc_addr", sepolia_default) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    dual_issues.push(e);
+                    None
+                }
+            }
+        }
+        (_, _, Some(given)) => match normalize_eth_address(flag_name, given) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                dual_issues.push(e);
+                None
+            }
+        },
+        (_, _, None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_eth_htlc_bytecode<F>(
+    chain: MakerChain,
+    contract_label: &str,
+    expected_hash_desc: &str,
+    is_pinned: F,
+    s1_code: Option<(bool, [u8; 32])>,
+    s2_code: Option<Option<(bool, [u8; 32])>>,
+    second_configured: bool,
+    require_dual: bool,
+    dual_issues: &mut Vec<String>,
+    immut_issues: &mut Vec<String>,
+) -> bool
+where
+    F: Fn(&[u8; 32]) -> bool,
+{
+    let mut code_ok = true;
+    match s1_code {
+        Some((true, _)) => {
+            code_ok = false;
+            let msg = format!(
+                "eth_primary eth_getCode returned empty bytecode (0x) for {contract_label} contract"
+            );
+            dual_issues.push(msg.clone());
+            immut_issues.push(msg);
+        }
+        Some((false, h1)) => {
+            if !is_pinned(&h1) {
+                code_ok = false;
+                let msg = format!(
+                    "eth_primary {contract_label} bytecode keccak256 0x{} does not match {expected_hash_desc}",
+                    hex::encode(h1)
+                );
+                dual_issues.push(msg.clone());
+                immut_issues.push(msg);
+            }
+            if let Some(s2_checked) = s2_code {
+                match s2_checked {
+                    Some((true, _)) => {
+                        code_ok = false;
+                        let msg = format!(
+                            "eth_second eth_getCode returned empty bytecode (0x) for {contract_label} contract"
+                        );
+                        dual_issues.push(msg.clone());
+                        immut_issues.push(msg);
+                    }
+                    Some((false, h2)) => {
+                        if !is_pinned(&h2) {
+                            code_ok = false;
+                            let msg = format!(
+                                "eth_second {contract_label} bytecode keccak256 0x{} does not match {expected_hash_desc}",
+                                hex::encode(h2)
+                            );
+                            dual_issues.push(msg.clone());
+                            immut_issues.push(msg);
+                        }
+                        if h1 != h2 {
+                            code_ok = false;
+                            let msg = format!(
+                                "dual-RPC Ethereum {contract_label} bytecode hash disagreement: primary=0x{} vs second=0x{}",
+                                hex::encode(h1),
+                                hex::encode(h2)
+                            );
+                            dual_issues.push(msg.clone());
+                            immut_issues.push(msg);
+                        }
+                    }
+                    None => {
+                        code_ok = false;
+                        dual_issues.push(format!("eth_second {contract_label} bytecode check missing"));
+                    }
+                }
+            } else if require_dual || chain.is_mainnet() || second_configured {
+                // Never grant single-node program_immutable_ok if dual is required OR a
+                // configured second RPC failed.
+                code_ok = false;
+            }
+        }
+        None => {
+            code_ok = false;
+            dual_issues.push(format!("eth_primary {contract_label} bytecode check missing"));
+        }
+    }
+    code_ok
+}
+
+/// Poll primary (and optional independent second) Ethereum JSON-RPC endpoint(s) for native ETH
+/// HTLC health and produce a fail-closed [`ChainHealth`] attestation.
+///
+/// For ERC-20 (`USDT`/`USDC`) or dual native+ERC-20 markets, call [`poll_eth_chain_health_for_plan`].
 pub fn poll_eth_chain_health(
     chain: MakerChain,
     primary: &dyn JsonRpc,
     second: Option<&dyn JsonRpc>,
     expected_htlc_addr: Option<&str>,
+    now_unix: u64,
+    require_dual: bool,
+    raw_urls: &[String],
+) -> ChainHealth {
+    poll_eth_chain_health_for_plan(
+        chain,
+        primary,
+        second,
+        EthHtlcCheckPlan {
+            check_native: true,
+            native_htlc_addr: expected_htlc_addr,
+            check_erc20: false,
+            erc20_htlc_addr: None,
+        },
+        now_unix,
+        require_dual,
+        raw_urls,
+    )
+}
+
+/// Poll primary (and optional independent second) Ethereum JSON-RPC endpoint(s) using an
+/// asset-aware [`EthHtlcCheckPlan`] (verifying native `HTLCPoseidonV2`, `v0.3.0` ERC-20
+/// `HTLCPoseidonERC20`, or BOTH contracts on both RPCs) and produce a fail-closed [`ChainHealth`].
+pub fn poll_eth_chain_health_for_plan(
+    chain: MakerChain,
+    primary: &dyn JsonRpc,
+    second: Option<&dyn JsonRpc>,
+    plan: EthHtlcCheckPlan<'_>,
     now_unix: u64,
     require_dual: bool,
     raw_urls: &[String],
@@ -284,69 +502,49 @@ pub fn poll_eth_chain_health(
     let mut dual_issues: Vec<String> = Vec::new();
     let mut immut_issues: Vec<String> = Vec::new();
 
-    // Resolve and validate HTLC contract address:
-    // - EthMainnet: strictly pinned to PINNED_ETH_MAINNET_HTLC_ADDR (overrides refused).
-    // - EthSepolia: defaults to DEFAULT_ETH_SEPOLIA_HTLC_ADDR when omitted (never skips eth_getCode).
-    // - EthRehearsal: uses caller-provided expected_htlc_addr if given.
-    let effective_htlc_addr = match (chain, PINNED_ETH_MAINNET_HTLC_ADDR, expected_htlc_addr) {
-        (MakerChain::EthMainnet, Some(pinned), Some(given)) => {
-            match (
-                normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned),
-                normalize_eth_address("eth_htlc_addr", given),
-            ) {
-                (Ok(p), Ok(g)) if p == g => Some(p),
-                (Ok(p), Ok(g)) => {
-                    dual_issues.push(format!(
-                        "--eth-htlc-addr {g} cannot override pinned eth-mainnet HTLC address {p}"
-                    ));
-                    None
-                }
-                (_, Err(e)) | (Err(e), _) => {
-                    dual_issues.push(e);
-                    None
-                }
-            }
-        }
-        (MakerChain::EthMainnet, Some(pinned), None) => {
-            match normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    dual_issues.push(e);
-                    None
-                }
-            }
-        }
-        (MakerChain::EthMainnet, None, None) => {
-            immut_issues.push(
-                "eth-mainnet requires an HTLC contract address to verify pinned bytecode hash"
-                    .to_string(),
-            );
-            None
-        }
-        (MakerChain::EthSepolia, _, None) => {
-            match normalize_eth_address("default_eth_sepolia_htlc_addr", DEFAULT_ETH_SEPOLIA_HTLC_ADDR)
-            {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    dual_issues.push(e);
-                    None
-                }
-            }
-        }
-        (_, _, Some(given)) => match normalize_eth_address("eth_htlc_addr", given) {
-            Ok(g) => Some(g),
-            Err(e) => {
-                dual_issues.push(e);
-                None
-            }
-        },
-        (_, _, None) => None,
+    if !plan.check_native && !plan.check_erc20 {
+        immut_issues.push(format!(
+            "no Ethereum HTLC contract verification target selected for {chain}"
+        ));
+    }
+
+    // Resolve and validate native ETH HTLC contract address when native ETH markets are enabled.
+    let effective_native_addr = if plan.check_native {
+        resolve_eth_htlc_addr(
+            chain,
+            PINNED_ETH_MAINNET_HTLC_ADDR,
+            DEFAULT_ETH_SEPOLIA_HTLC_ADDR,
+            plan.native_htlc_addr,
+            "--eth-htlc-addr",
+            "HTLC",
+            &mut dual_issues,
+            &mut immut_issues,
+        )
+    } else {
+        None
+    };
+
+    // Resolve and validate v0.3.0 ERC-20 HTLC contract address when USDT/USDC markets are enabled.
+    let effective_erc20_addr = if plan.check_erc20 {
+        resolve_eth_htlc_addr(
+            chain,
+            PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
+            DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR,
+            plan.erc20_htlc_addr,
+            "--eth-erc20-htlc-addr",
+            "ERC-20 HTLC",
+            &mut dual_issues,
+            &mut immut_issues,
+        )
+    } else {
+        None
     };
 
     let s1 = match poll_eth_node(
         primary,
         chain,
-        effective_htlc_addr.as_deref(),
+        effective_native_addr.as_deref(),
+        effective_erc20_addr.as_deref(),
         "eth_primary",
         &url_refs,
     ) {
@@ -373,7 +571,8 @@ pub fn poll_eth_chain_health(
         Some(rpc2) => match poll_eth_node(
             rpc2,
             chain,
-            effective_htlc_addr.as_deref(),
+            effective_native_addr.as_deref(),
+            effective_erc20_addr.as_deref(),
             "eth_second",
             &url_refs,
         ) {
@@ -481,9 +680,10 @@ pub fn poll_eth_chain_health(
         ));
     }
 
-    // Pinned HTLC bytecode hash check on BOTH nodes.
-    let mut program_immutable_ok = false;
-    if effective_htlc_addr.is_some() {
+    // Pinned native ETH HTLC bytecode hash check on BOTH nodes (when enabled).
+    let native_ok = if !plan.check_native {
+        true
+    } else if effective_native_addr.is_some() {
         let expected_hash_desc = if chain == MakerChain::EthMainnet {
             format!(
                 "pinned HTLC_POSEIDON_V2_CODE_HASH (0x{})",
@@ -496,73 +696,47 @@ pub fn poll_eth_chain_health(
                 hex::encode(HTLC_POSEIDON_V2_CODE_HASH)
             )
         };
-        let mut code_ok = true;
-        match s1.code_checked {
-            Some((true, _)) => {
-                code_ok = false;
-                let msg = "eth_primary eth_getCode returned empty bytecode (0x) for HTLC contract"
-                    .to_string();
-                dual_issues.push(msg.clone());
-                immut_issues.push(msg);
-            }
-            Some((false, h1)) => {
-                if !is_pinned_eth_htlc_code_hash_for_chain(chain, &h1) {
-                    code_ok = false;
-                    let msg = format!(
-                        "eth_primary HTLC bytecode keccak256 0x{} does not match {expected_hash_desc}",
-                        hex::encode(h1)
-                    );
-                    dual_issues.push(msg.clone());
-                    immut_issues.push(msg);
-                }
-                if let Some(snap2) = &s2 {
-                    match snap2.code_checked {
-                        Some((true, _)) => {
-                            code_ok = false;
-                            let msg = "eth_second eth_getCode returned empty bytecode (0x) for HTLC contract".to_string();
-                            dual_issues.push(msg.clone());
-                            immut_issues.push(msg);
-                        }
-                        Some((false, h2)) => {
-                            if !is_pinned_eth_htlc_code_hash_for_chain(chain, &h2) {
-                                code_ok = false;
-                                let msg = format!(
-                                    "eth_second HTLC bytecode keccak256 0x{} does not match {expected_hash_desc}",
-                                    hex::encode(h2)
-                                );
-                                dual_issues.push(msg.clone());
-                                immut_issues.push(msg);
-                            }
-                            if h1 != h2 {
-                                code_ok = false;
-                                let msg = format!(
-                                    "dual-RPC Ethereum HTLC bytecode hash disagreement: primary=0x{} vs second=0x{}",
-                                    hex::encode(h1),
-                                    hex::encode(h2)
-                                );
-                                dual_issues.push(msg.clone());
-                                immut_issues.push(msg);
-                            }
-                        }
-                        None => {
-                            code_ok = false;
-                            dual_issues.push("eth_second HTLC bytecode check missing".to_string());
-                        }
-                    }
-                } else if require_dual || chain.is_mainnet() || second.is_some() {
-                    // Never grant single-node program_immutable_ok if dual is required OR a
-                    // configured second RPC failed.
-                    code_ok = false;
-                }
-            }
-            None => {
-                code_ok = false;
-                dual_issues.push("eth_primary HTLC bytecode check missing".to_string());
-            }
-        }
-        program_immutable_ok = code_ok;
-    }
+        verify_eth_htlc_bytecode(
+            chain,
+            "HTLC",
+            &expected_hash_desc,
+            |h| is_pinned_eth_htlc_code_hash_for_chain(chain, h),
+            s1.native_code_checked,
+            s2.as_ref().map(|snap2| snap2.native_code_checked),
+            second.is_some(),
+            require_dual,
+            &mut dual_issues,
+            &mut immut_issues,
+        )
+    } else {
+        false
+    };
 
+    // Pinned v0.3.0 ERC-20 HTLC bytecode hash check on BOTH nodes (when enabled).
+    let erc20_ok = if !plan.check_erc20 {
+        true
+    } else if effective_erc20_addr.is_some() {
+        let expected_hash_desc = format!(
+            "pinned HTLC_POSEIDON_ERC20_CODE_HASH (0x{})",
+            hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH)
+        );
+        verify_eth_htlc_bytecode(
+            chain,
+            "ERC-20 HTLC",
+            &expected_hash_desc,
+            is_pinned_eth_erc20_htlc_code_hash,
+            s1.erc20_code_checked,
+            s2.as_ref().map(|snap2| snap2.erc20_code_checked),
+            second.is_some(),
+            require_dual,
+            &mut dual_issues,
+            &mut immut_issues,
+        )
+    } else {
+        false
+    };
+
+    let program_immutable_ok = (plan.check_native || plan.check_erc20) && native_ok && erc20_ok;
     let dual_rpc_ok = dual_issues.is_empty();
     let mut issues: Vec<String> = Vec::with_capacity(dual_issues.len() + immut_issues.len());
     for msg in dual_issues.into_iter().chain(immut_issues) {
