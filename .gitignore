@@ -37,6 +37,9 @@ eth/keys/
 # Bitcoin signet private keys for live runs (btc/scripts/live.js keygen): never commit
 btc/keys/
 
+# Solana private keys for live runs (sol/scripts/live.js keygen): never commit
+sol/keys/
+
 # Any other key file written by the live scripts
 *.key
 

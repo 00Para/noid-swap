@@ -1,0 +1,3414 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * Fail-closed Solana HTLC off-chain CLI for No1d Swap (zero npm dependencies).
+ *
+ *   node sol/scripts/live.js <command> [flags]
+ *
+ * Commands:
+ *   keygen, address, balance, status, watch, lock, claim, refund, close, check-program
+ *
+ * Safety invariants (enforced in BOTH dry-run and --send; --send is the ONLY thing that broadcasts):
+ *   - Dual-RPC consensus (>= 2 distinct endpoints by default) + mandatory `getGenesisHash` chain
+ *     identity verification on every endpoint before any RPC call. API keys/paths/queries are
+ *     stripped from all endpoint URLs in logs, errors, and JSON output.
+ *   - Program immutability gate (`verifyProgramImmutable`): Mainnet FAILS CLOSED if the HTLC
+ *     program is upgradeable (`upgradeAuthority !== null`) or `--program-id` is omitted, and pins
+ *     program verification to `finalized`. `--commitment processed` is forbidden on Mainnet.
+ *   - Asset allowlist (`sol`, `usdt`, `usdc`): pinned SPL Token v1 mints only (Token-2022 and
+ *     arbitrary mints rejected; Devnet allows `sol` + Devnet `usdc` only — fails closed on USDT).
+ *   - Public test-vector `lock_addr` refusal (all-zero + 4 published KAT digests).
+ *   - Native SOL rent-exemption minimum floor (`890,880` lamports for 0-balance receiver),
+ *     fee-payer post-tx rent-exemption floor (`assertFeePayerRentSafe`), and Native SOL
+ *     `escrow_pda.lamports` solvency check before revealing `secret`.
+ *   - Durable nonce ban (audit INFO-1): refuses `--durable-nonce` / `--nonce-account` flags.
+ *   - Secret hygiene: secret is NEVER accepted on argv (`--secret`, `--preimage`, `--s`, `--x`),
+ *     NEVER accepted from TTY stdin, NEVER transmitted to any remote RPC during dry-run `claim`,
+ *     NEVER printed without `--print-secret` (which fails closed unless stdout is verified non-file),
+ *     and `"Program data:"` log lines are redacted on `claim` outputs.
+ *   - Non-broadcastable dry-runs: dry-run `lock`/`refund`/`close` simulate ONLY dummy-signed
+ *     (all-zero 64-byte signature) transactions with `{ sigVerify: false, replaceRecentBlockhash: true }`.
+ *   - Conservative consensus clocks: `maxUnixTimestamp` for `claim` expiry/cutoff, `lock` window,
+ *     and `status` remaining time; `minUnixTimestamp` for `refund` maturity.
+ *   - Pre-reveal Claim guards (all run BEFORE signing or broadcast): local Poseidon2b verification,
+ *     role check, `Open` status check, claim cutoff (`timelock - 300s`), CU budget
+ *     (`[600_000, 1_400_000]`, default `700_000`), SPL `vault_pda` & `receiver_ta` freeze guard,
+ *     auto-ATA creation rent check, Native SOL rent + escrow solvency checks.
+ *   - `claim --send` broadcasts directly in parallel across all RPCs (zero single-RPC `simulateTransaction`
+ *     veto that could both steal `secret` and block honest RPC broadcast).
+ */
+
+const nodeFs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const sol = require("../src/index");
+
+const {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  BPF_LOADER_UPGRADEABLE_ID,
+  COMPUTE_BUDGET_PROGRAM_ID,
+  DEVNET_USDC_MINT,
+  DEVNET_USDC_MINT_B58,
+  ESCROW_RENT_LAMPORTS,
+  LOCK_STATUS_NAMES,
+  LockStatus,
+  MAINNET_USDC_MINT,
+  MAINNET_USDC_MINT_B58,
+  MAINNET_USDT_MINT,
+  MAINNET_USDT_MINT_B58,
+  MIN_CLAIM_COMPUTE_UNITS,
+  NATIVE_SOL_MINT,
+  NATIVE_SOL_MINT_B58,
+  RECOMMENDED_CLAIM_COMPUTE_UNITS,
+  SOLANA_MAX_COMPUTE_UNITS,
+  SOLANA_MAX_TX_BYTES,
+  SOLANA_RENT_EXEMPT_ZERO_BYTES,
+  SPL_TOKEN_2022_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  SplAccountState,
+  VAULT_RENT_LAMPORTS,
+  buildClaimIx,
+  buildCloseIx,
+  buildCreateAtaIdempotentIx,
+  buildDummySignedTransaction,
+  buildInitLockIx,
+  buildRefundIx,
+  buildSetComputeUnitLimitIx,
+  buildSetComputeUnitPriceIx,
+  computeLockId,
+  createSolanaRpcClient,
+  decodePubkey,
+  deriveEscrowPda,
+  deriveVaultPda,
+  encodePubkey,
+  findAssociatedTokenAddressSync,
+  generateKeypair,
+  isOnEd25519Curve,
+  isPublicTestVectorLockAddr,
+  keypairFromSolanaJson,
+  poseidon2bAddrRaw,
+  redactEndpointUrl,
+  signTransaction,
+  validateCommitment,
+} = sol;
+
+// ------------------------------------------------------------------ Constants
+
+function nullProtoMap(entries) {
+  return Object.freeze(Object.assign(Object.create(null), entries));
+}
+
+const DEFAULT_CLUSTER = "devnet";
+const MIN_LOCK_SECS = 600;
+const DEFAULT_CLAIM_CUTOFF_SECS = 300;
+const DEFAULT_COMPUTE_UNITS = RECOMMENDED_CLAIM_COMPUTE_UNITS; // 700_000
+const DEFAULT_LOCK_CU_ESTIMATE = 203_000;
+const DEFAULT_REFUND_CU_ESTIMATE = 203_000;
+const DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE = 403_000;
+const DEFAULT_CLOSE_CU_ESTIMATE = 203_000;
+const DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS = 1_000n;
+const DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS = 100_000n;
+const DEFAULT_MAX_SEND_ATTEMPTS = 3;
+const DEFAULT_WATCH_INTERVAL_SECS = 2;
+const DEFAULT_WATCH_TIMEOUT_SECS = 600;
+const DEFAULT_WATCH_MAX_CONSECUTIVE_ERRORS = 5;
+const DEFAULT_CONFIRM_TIMEOUT_SECS = 60;
+const DEFAULT_CONFIRM_POLL_MS = 1_000;
+const ATA_RENT_LAMPORTS = VAULT_RENT_LAMPORTS; // 2_039_280n (165-byte SPL Token v1 account)
+const BASE_TX_FEE_LAMPORTS = 5_000n;
+const MAX_STDIN_SECRET_BYTES = 4096;
+
+const MAX_U64 = (1n << 64n) - 1n;
+const MAX_I64 = (1n << 63n) - 1n;
+
+const DEFAULT_RPC_ENDPOINTS = nullProtoMap({
+  devnet: Object.freeze([
+    "https://api.devnet.solana.com",
+    "https://rpc.ankr.com/solana_devnet",
+  ]),
+  "mainnet-beta": Object.freeze([
+    "https://api.mainnet-beta.solana.com",
+    "https://solana-rpc.publicnode.com",
+  ]),
+});
+
+const RESERVED_PROGRAM_IDS = Object.freeze([
+  SYSTEM_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  SPL_TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  COMPUTE_BUDGET_PROGRAM_ID,
+  BPF_LOADER_UPGRADEABLE_ID,
+]);
+
+const CLUSTER_ASSETS = nullProtoMap({
+  "mainnet-beta": nullProtoMap({
+    sol: Object.freeze({
+      asset: "sol",
+      symbol: "SOL",
+      mint: NATIVE_SOL_MINT,
+      mintB58: NATIVE_SOL_MINT_B58,
+      decimals: 9,
+      isNative: true,
+    }),
+    usdt: Object.freeze({
+      asset: "usdt",
+      symbol: "USDT",
+      mint: MAINNET_USDT_MINT,
+      mintB58: MAINNET_USDT_MINT_B58,
+      decimals: 6,
+      isNative: false,
+    }),
+    usdc: Object.freeze({
+      asset: "usdc",
+      symbol: "USDC",
+      mint: MAINNET_USDC_MINT,
+      mintB58: MAINNET_USDC_MINT_B58,
+      decimals: 6,
+      isNative: false,
+    }),
+  }),
+  devnet: nullProtoMap({
+    sol: Object.freeze({
+      asset: "sol",
+      symbol: "SOL",
+      mint: NATIVE_SOL_MINT,
+      mintB58: NATIVE_SOL_MINT_B58,
+      decimals: 9,
+      isNative: true,
+    }),
+    usdc: Object.freeze({
+      asset: "usdc",
+      symbol: "USDC",
+      mint: DEVNET_USDC_MINT,
+      mintB58: DEVNET_USDC_MINT_B58,
+      decimals: 6,
+      isNative: false,
+    }),
+  }),
+});
+
+class UserError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "UserError";
+  }
+}
+
+// ------------------------------------------------------------------ Helpers & Validation
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+/**
+ * Awaited sleep timer — MUST stay referenced so standalone CLI `watch` polling keeps the
+ * event loop alive across poll ticks instead of exiting early with code 0.
+ */
+function defaultSleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function jsonOut(obj) {
+  return JSON.stringify(
+    obj,
+    (_k, v) => {
+      if (typeof v === "bigint") return v.toString();
+      if (Buffer.isBuffer(v)) return v.toString("hex");
+      return v;
+    },
+    2
+  );
+}
+
+function formatUnits(amountBigInt, decimals) {
+  const neg = amountBigInt < 0n;
+  const abs = neg ? -amountBigInt : amountBigInt;
+  const scale = 10n ** BigInt(decimals);
+  const whole = abs / scale;
+  const frac = (abs % scale).toString().padStart(decimals, "0");
+  return `${neg ? "-" : ""}${whole}.${frac}`;
+}
+
+function need(args, key, flag) {
+  if (args[key] === undefined || args[key] === null || args[key] === "") {
+    const flagName = flag || key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+    throw new UserError(`missing required --${flagName}`);
+  }
+  return args[key];
+}
+
+function parseHex32(name, raw) {
+  if (typeof raw !== "string") {
+    throw new UserError(`${name} must be 64 hex chars (32 bytes), with or without 0x`);
+  }
+  const s = raw.trim().replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]{64}$/.test(s)) {
+    throw new UserError(`${name} must be 64 hex chars (32 bytes), with or without 0x`);
+  }
+  return Buffer.from(s, "hex");
+}
+
+function parsePubkeyArg(name, raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new UserError(`${name} must be a valid canonical Base58 Solana pubkey`);
+  }
+  try {
+    return decodePubkey(raw.trim());
+  } catch (e) {
+    throw new UserError(`invalid ${name}: ${e.message}`);
+  }
+}
+
+function parseSafeUint(name, raw, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new UserError(`${name} must be a non-negative integer`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new UserError(`${name} must be an integer in [${min}, ${max}] (got ${s})`);
+  }
+  return n;
+}
+
+function parseU64Arg(name, raw, { min = 0n, max = MAX_U64 } = {}) {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new UserError(`${name} must be a non-negative base-10 integer`);
+  }
+  const v = BigInt(s);
+  if (v < min || v > max) {
+    throw new UserError(`${name} must be in [${min}, ${max}] (got ${s})`);
+  }
+  return v;
+}
+
+function parsePositiveI64Arg(name, raw) {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new UserError(`${name} must be a positive Unix timestamp integer`);
+  }
+  const v = BigInt(s);
+  if (v <= 0n || v > MAX_I64) {
+    throw new UserError(`${name} out of positive i64 range: ${s}`);
+  }
+  return v;
+}
+
+function normalizeCluster(rawCluster, env = {}) {
+  const c = String(rawCluster !== undefined ? rawCluster : env.SOL_CLUSTER || DEFAULT_CLUSTER)
+    .trim()
+    .toLowerCase();
+  if (c === "devnet") return "devnet";
+  if (c === "mainnet-beta" || c === "mainnet") return "mainnet-beta";
+  throw new UserError(`unsupported --cluster "${c}": expected "devnet" or "mainnet-beta"`);
+}
+
+function resolveCommitment(cluster, rawCommitment, warnings = null) {
+  const commitment = rawCommitment !== undefined ? String(rawCommitment).trim() : "finalized";
+  try {
+    validateCommitment(commitment);
+  } catch (e) {
+    throw new UserError(e.message);
+  }
+  if (cluster === "mainnet-beta" && commitment === "processed") {
+    throw new UserError(
+      '--commitment processed is forbidden on mainnet-beta (reorgable unconfirmed state); use "finalized" (recommended) or "confirmed"'
+    );
+  }
+  if (cluster === "mainnet-beta" && commitment === "confirmed" && Array.isArray(warnings)) {
+    warnings.push(
+      'WARNING: using --commitment confirmed on mainnet-beta (lower finality than "finalized"; program immutability gate remains pinned to "finalized")'
+    );
+  }
+  return commitment;
+}
+
+function resolveAsset(cluster, rawAsset) {
+  if (typeof rawAsset !== "string" || rawAsset.trim().length === 0) {
+    throw new UserError("missing required --asset (sol|usdt|usdc)");
+  }
+  const key = rawAsset.trim().toLowerCase();
+  if (key !== "sol" && key !== "usdt" && key !== "usdc") {
+    throw new UserError(
+      `unsupported --asset "${rawAsset}": only allowlisted assets sol, usdt, usdc are permitted (arbitrary mints and Token-2022 are rejected)`
+    );
+  }
+  if (!Object.prototype.hasOwnProperty.call(CLUSTER_ASSETS, cluster)) {
+    throw new UserError(`unsupported cluster "${cluster}"`);
+  }
+  const table = CLUSTER_ASSETS[cluster];
+  if (!Object.prototype.hasOwnProperty.call(table, key)) {
+    throw new UserError(
+      `asset "${key}" is not allowlisted on ${cluster} (no pinned ${key.toUpperCase()} mint on ${cluster}; devnet supports sol and usdc ${DEVNET_USDC_MINT_B58} only)`
+    );
+  }
+  return table[key];
+}
+
+function lookupAssetByMint(cluster, mintBuf) {
+  if (!Object.prototype.hasOwnProperty.call(CLUSTER_ASSETS, cluster)) return null;
+  const table = CLUSTER_ASSETS[cluster];
+  for (const entry of Object.values(table)) {
+    if (entry.mint.equals(mintBuf)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function validateProgramIdArg(args, env = {}) {
+  const raw = args.programId !== undefined ? args.programId : env.SOL_HTLC_PROGRAM_ID;
+  if (!raw || String(raw).trim().length === 0) {
+    throw new UserError(
+      "missing required --program-id (or SOL_HTLC_PROGRAM_ID); refusing to proceed without an explicit HTLC program ID"
+    );
+  }
+  const buf = parsePubkeyArg("--program-id", String(raw));
+  for (const reserved of RESERVED_PROGRAM_IDS) {
+    if (buf.equals(reserved)) {
+      throw new UserError(
+        `refusing reserved Solana system/token/loader ID as --program-id: ${encodePubkey(buf)}`
+      );
+    }
+  }
+  return { buf, b58: encodePubkey(buf) };
+}
+
+function resolveKeyPathArg(args) {
+  if (args.key !== undefined && args.keyFile !== undefined) {
+    if (path.resolve(args.key) !== path.resolve(args.keyFile)) {
+      throw new UserError("--key and --key-file disagree; provide only --key");
+    }
+  }
+  const raw = args.key !== undefined ? args.key : args.keyFile;
+  if (!raw) throw new UserError("missing required --key FILE");
+  return path.resolve(raw);
+}
+
+/**
+ * Refuse group/world-accessible regular files containing private keys or swap secrets on POSIX.
+ */
+function assertSecureFilePerms(resolvedPath, label, fsMod = nodeFs) {
+  if (process.platform === "win32") return;
+  if (typeof fsMod.statSync !== "function") return;
+  let st;
+  try {
+    st = fsMod.statSync(resolvedPath);
+  } catch {
+    return;
+  }
+  if (st && typeof st.isFile === "function" && st.isFile() && typeof st.mode === "number") {
+    if ((st.mode & 0o077) !== 0) {
+      const oct = (st.mode & 0o777).toString(8).padStart(4, "0");
+      throw new UserError(
+        `refusing ${label} ${resolvedPath} with loose permissions (${oct}); run \`chmod 600 ${resolvedPath}\` first`
+      );
+    }
+  }
+}
+
+/**
+ * Load and strictly validate a 64-byte Solana CLI JSON keypair file.
+ * Refuses group/world-readable key files on POSIX and NEVER leaks file contents or private key bytes.
+ */
+function loadKeypair(keyPath, fsMod = nodeFs) {
+  const resolved = path.resolve(keyPath);
+  if (!fsMod.existsSync(resolved)) {
+    throw new UserError(`key file not found: ${resolved}`);
+  }
+  assertSecureFilePerms(resolved, "key file", fsMod);
+  let rawText;
+  try {
+    rawText = fsMod.readFileSync(resolved, "utf8");
+  } catch {
+    throw new UserError(`unable to read key file: ${resolved}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new UserError(`invalid Solana JSON keypair file (${resolved}): malformed JSON`);
+  }
+  try {
+    return keypairFromSolanaJson(parsed);
+  } catch {
+    throw new UserError(
+      `invalid Solana JSON keypair file (${resolved}): must be a 64-byte [u8; 64] array whose pubkey bytes [32..64] match seed [0..32]`
+    );
+  }
+}
+
+/**
+ * Fail-closed check asserting stdout is verified NOT to be a regular file (shell redirection).
+ * Used for `--print-secret` and `--emit-signed-tx` on `claim`.
+ */
+function assertStdoutNotFile(stat, what) {
+  if (!stat || typeof stat.isFile !== "function") {
+    throw new UserError(
+      `${what} contains sensitive secret material and stdout type could not be verified (fstat unavailable); refusing to print secret`
+    );
+  }
+  if (stat.isFile()) {
+    throw new UserError(
+      `${what} contains sensitive secret material and stdout is a regular file; refuse to write secret to disk (pipe instead of redirecting)`
+    );
+  }
+}
+
+function resolveStdoutStat(ctx) {
+  if (ctx && typeof ctx.stdoutStat === "function") {
+    return ctx.stdoutStat();
+  }
+  if (ctx && Object.prototype.hasOwnProperty.call(ctx, "stdoutStat")) {
+    return ctx.stdoutStat;
+  }
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  try {
+    return fsMod.fstatSync(1);
+  } catch {
+    return null;
+  }
+}
+
+async function readStdinSecret(ctx) {
+  if (ctx && ctx.stdinIsTTY === true) {
+    throw new UserError(
+      "refusing interactive TTY stdin for secret: pass --secret-file FILE or pipe secret on non-TTY stdin (never on argv)"
+    );
+  }
+  if (ctx && ctx.stdin !== undefined) {
+    const raw = typeof ctx.stdin === "function" ? await ctx.stdin() : String(ctx.stdin);
+    if (Buffer.byteLength(raw, "utf8") > MAX_STDIN_SECRET_BYTES) {
+      throw new UserError(
+        `stdin secret input exceeds maximum allowed ${MAX_STDIN_SECRET_BYTES} bytes`
+      );
+    }
+    return raw;
+  }
+  const isTTY =
+    ctx && ctx.stdinIsTTY !== undefined ? Boolean(ctx.stdinIsTTY) : Boolean(process.stdin.isTTY);
+  if (isTTY) {
+    throw new UserError(
+      "refusing interactive TTY stdin for secret: pass --secret-file FILE or pipe secret on non-TTY stdin (never on argv)"
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const onData = (chunk) => {
+      if (settled) return;
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      totalBytes += b.length;
+      if (totalBytes > MAX_STDIN_SECRET_BYTES) {
+        settled = true;
+        if (typeof process.stdin.pause === "function") process.stdin.pause();
+        process.stdin.removeListener("data", onData);
+        reject(
+          new UserError(
+            `stdin secret input exceeds maximum allowed ${MAX_STDIN_SECRET_BYTES} bytes`
+          )
+        );
+        return;
+      }
+      chunks.push(b);
+    };
+    process.stdin.on("data", onData);
+    process.stdin.once("end", () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      }
+    });
+    process.stdin.once("error", () => {
+      if (!settled) {
+        settled = true;
+        reject(new UserError("failed to read secret from stdin"));
+      }
+    });
+  });
+}
+
+/**
+ * Read 32-byte swap secret from `--secret-file FILE` or non-TTY stdin.
+ * Requires exact 64 hex chars (optional `0x` prefix) after `.trim()` — rejects trailing tokens!
+ * NEVER echoes the secret input in error messages.
+ */
+async function readSecret(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  let text;
+  if (args.secretFile !== undefined) {
+    const resolved = path.resolve(args.secretFile);
+    if (!fsMod.existsSync(resolved)) {
+      throw new UserError(`secret file not found: ${resolved}`);
+    }
+    assertSecureFilePerms(resolved, "secret file", fsMod);
+    try {
+      text = fsMod.readFileSync(resolved, "utf8");
+    } catch {
+      throw new UserError(`unable to read secret file: ${resolved}`);
+    }
+  } else {
+    text = await readStdinSecret(ctx);
+  }
+  const trimmed = String(text || "").trim();
+  const hex = trimmed.replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+    throw new UserError("invalid secret: must be exactly 64 hex characters (32 bytes)");
+  }
+  return Buffer.from(hex, "hex");
+}
+
+function estimateTxFeeLamports(computeUnits, priorityFeeMicroLamports, numSigners = 1) {
+  const base = BASE_TX_FEE_LAMPORTS * BigInt(numSigners);
+  const priority =
+    (BigInt(computeUnits) * priorityFeeMicroLamports + 999_999n) / 1_000_000n;
+  return base + priority;
+}
+
+/**
+ * Enforce Solana's two-phase fee-payer rent-exemption rules BEFORE signing/broadcasting:
+ * 1. `validate_fee_payer` deducts `feeLamports` BEFORE instruction execution:
+ *    `balance >= feeLamports` AND `(balance - feeLamports === 0n || balance - feeLamports >= 890,880n)`.
+ * 2. Post-transaction rent check after spending `spendLamports`:
+ *    `balance >= spendLamports + feeLamports` AND `(rem === 0n || rem >= 890,880n)`.
+ */
+function assertFeePayerRentSafe(balance, spendLamports, feeLamports, label) {
+  if (balance < feeLamports) {
+    throw new UserError(
+      `insufficient ${label} SOL balance for tx fee: have ${balance} lamports, need at least ${feeLamports}`
+    );
+  }
+  const afterFee = balance - feeLamports;
+  if (afterFee !== 0n && afterFee < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+    throw new UserError(
+      `${label} post-fee SOL balance (${afterFee} lamports) is below rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports (Solana validate_fee_payer would reject the transaction)`
+    );
+  }
+  const totalNeeded = spendLamports + feeLamports;
+  if (balance < totalNeeded) {
+    throw new UserError(
+      `insufficient ${label} SOL balance: have ${balance} lamports, need at least ${totalNeeded} (spend ${spendLamports} + fee ${feeLamports})`
+    );
+  }
+  const rem = balance - totalNeeded;
+  if (rem !== 0n && rem < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+    throw new UserError(
+      `${label} post-tx SOL balance (${rem} lamports) is below rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports (Solana rent-exemption check would reject the transaction)`
+    );
+  }
+}
+
+/**
+ * Strip/redact `"Program data:"` log lines so `HtlcEvent::Claimed` secret bytes can NEVER leak
+ * into stdout JSON or error outputs on `claim`.
+ */
+function redactProgramDataLogs(logs) {
+  if (!Array.isArray(logs)) return [];
+  return logs.map((line) =>
+    /Program data:/i.test(String(line)) ? "Program data: <redacted>" : String(line)
+  );
+}
+
+function sanitizeClaimErrorText(text) {
+  return String(text || "").replace(/Program data:\s*\S+/gi, "Program data: <redacted>");
+}
+
+function resolveRpcEndpoints(cluster, args, env = {}) {
+  const list = [];
+  if (Array.isArray(args.rpcList) && args.rpcList.length > 0) {
+    list.push(...args.rpcList);
+  } else if (typeof args.rpc === "string" && args.rpc.trim().length > 0) {
+    list.push(...args.rpc.split(",").map((s) => s.trim()).filter(Boolean));
+  }
+  if (typeof args.rpc2 === "string" && args.rpc2.trim().length > 0) {
+    list.push(args.rpc2.trim());
+  }
+  if (typeof args.rpcFallback === "string" && args.rpcFallback.trim().length > 0) {
+    list.push(args.rpcFallback.trim());
+  }
+
+  if (list.length === 0) {
+    if (env.SOL_RPC_URLS && env.SOL_RPC_URLS.trim().length > 0) {
+      list.push(...env.SOL_RPC_URLS.split(",").map((s) => s.trim()).filter(Boolean));
+    } else {
+      if (env.SOL_RPC_URL && env.SOL_RPC_URL.trim().length > 0) {
+        list.push(env.SOL_RPC_URL.trim());
+      }
+      if (env.SOL_RPC_URL_2 && env.SOL_RPC_URL_2.trim().length > 0) {
+        list.push(env.SOL_RPC_URL_2.trim());
+      }
+    }
+  }
+
+  if (list.length === 0) {
+    return DEFAULT_RPC_ENDPOINTS[cluster].slice();
+  }
+  return list;
+}
+
+function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports } = {}) {
+  if (ctx && ctx.rpcClient) {
+    return ctx.rpcClient;
+  }
+  const env = (ctx && ctx.env) || process.env;
+  const allowSingleRpc = Boolean(args.allowSingleRpc);
+  if (allowSingleRpc && cluster === "mainnet-beta") {
+    throw new UserError(
+      "--allow-single-rpc is forbidden on mainnet-beta: dual-RPC consensus (>= 2 distinct endpoints) is mandatory"
+    );
+  }
+  const endpoints = resolveRpcEndpoints(cluster, args, env);
+  const maxFee =
+    maxPriorityFeeMicroLamports !== undefined
+      ? maxPriorityFeeMicroLamports
+      : DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS;
+  const defaultFee =
+    DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS <= maxFee
+      ? DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS
+      : maxFee;
+
+  try {
+    return createSolanaRpcClient({
+      endpoints,
+      cluster,
+      allowSingleRpc,
+      fetchFn: ctx && ctx.fetchFn ? ctx.fetchFn : globalThis.fetch,
+      defaultPriorityFeeMicroLamports: defaultFee,
+      maxPriorityFeeMicroLamports: maxFee,
+    });
+  } catch (e) {
+    throw new UserError(e.message);
+  }
+}
+
+function parseFeeLimits(args) {
+  const maxPriorityFee =
+    args.maxPriorityFee !== undefined
+      ? parseU64Arg("--max-priority-fee", args.maxPriorityFee)
+      : DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS;
+  let explicitPriorityFee = null;
+  if (args.priorityFee !== undefined) {
+    explicitPriorityFee = parseU64Arg("--priority-fee", args.priorityFee);
+    if (explicitPriorityFee > maxPriorityFee) {
+      throw new UserError(
+        `--priority-fee ${explicitPriorityFee} microLamports/CU exceeds --max-priority-fee cap ${maxPriorityFee}`
+      );
+    }
+  }
+  return { maxPriorityFee, explicitPriorityFee };
+}
+
+async function resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, accounts) {
+  if (explicitPriorityFee !== null) {
+    return {
+      microLamports: explicitPriorityFee,
+      source: "explicit",
+      estimate: null,
+    };
+  }
+  const est = await client.getRecentPrioritizationFees(accounts);
+  const clamped = est.microLamports > maxPriorityFee ? maxPriorityFee : est.microLamports;
+  return {
+    microLamports: clamped,
+    source: est.capped || est.microLamports > maxPriorityFee ? "rpc-estimate-capped" : "rpc-estimate",
+    estimate: {
+      medianMicroLamports: est.medianMicroLamports.toString(),
+      sampleCount: est.sampleCount,
+      capMicroLamports: maxPriorityFee.toString(),
+    },
+  };
+}
+
+function bumpPriorityFee(currentFee, maxPriorityFee) {
+  if (currentFee >= maxPriorityFee) return maxPriorityFee;
+  const doubled = currentFee === 0n ? DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS : currentFee * 2n;
+  return doubled > maxPriorityFee ? maxPriorityFee : doubled;
+}
+
+const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const TRANSIENT_NET_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function isRetryableError(err) {
+  if (!err) return false;
+  if (err.name === "AbortError") return true;
+  if (typeof err.httpStatus === "number" && TRANSIENT_HTTP_STATUSES.has(err.httpStatus)) {
+    return true;
+  }
+  if (typeof err.code === "string" && TRANSIENT_NET_CODES.has(err.code)) {
+    return true;
+  }
+  const msg = String(err.message || "");
+  const txErr = err.transactionError ? JSON.stringify(err.transactionError) : "";
+  const rpcErr = err.rpcError ? JSON.stringify(err.rpcError) : "";
+  const simErr = err.simulation && err.simulation.err ? JSON.stringify(err.simulation.err) : "";
+  const combined = `${msg} ${txErr} ${rpcErr} ${simErr}`;
+  return /BlockhashNotFound|blockhash not found|block height exceeded|TransactionExpiredBlockheightExceeded|Timeout after \d+ms waiting for|status (429|500|502|503|504)\b|AbortError|aborted|ECONNRESET|ETIMEDOUT|ECONNREFUSED|fetch failed|network|rate limit|too many requests|temporarily unavailable/i.test(
+    combined
+  );
+}
+
+function isAlreadySettledHint(err) {
+  if (!err) return false;
+  const msg = String(err.message || "");
+  const txErr = err.transactionError ? JSON.stringify(err.transactionError) : "";
+  const rpcErr = err.rpcError ? JSON.stringify(err.rpcError) : "";
+  const simErr = err.simulation && err.simulation.err ? JSON.stringify(err.simulation.err) : "";
+  const combined = `${msg} ${txErr} ${rpcErr} ${simErr}`;
+  return /AlreadyProcessed|AccountAlreadyInitialized|AccountInUse|LockAlreadyClaimed|LockAlreadyRefunded/i.test(
+    combined
+  );
+}
+
+/**
+ * Two-stage settled-state checker for retry safety:
+ * 1. Check `confirmed` first — if already settled at `confirmed`, NEVER resend a duplicate tx!
+ * 2. Poll briefly for `finalized` when `targetCommitment === "finalized"`; return
+ *    `{ settled: true, commitment: "finalized" }` once finalized, or
+ *    `{ settled: true, commitment: "confirmed" }` if still confirmed at end of grace poll.
+ */
+function makeSettledChecker({
+  client,
+  programIdB58,
+  lockId,
+  targetCommitment,
+  evalState,
+  confirmTimeoutMs,
+  confirmPollMs,
+  sleepFn = defaultSleep,
+}) {
+  return async () => {
+    const confirmedLock = await client.getEscrowLock(programIdB58, lockId, {
+      commitment: "confirmed",
+    });
+    const confirmedEval = evalState(confirmedLock);
+    if (!confirmedEval || !confirmedEval.settled) {
+      return { settled: false };
+    }
+
+    if (targetCommitment !== "finalized") {
+      return { settled: true, commitment: "confirmed" };
+    }
+
+    const graceMs = Math.min(confirmTimeoutMs || 15_000, 15_000);
+    const pollInterval = confirmPollMs !== undefined ? confirmPollMs : DEFAULT_CONFIRM_POLL_MS;
+    const deadline = Date.now() + graceMs;
+
+    while (true) {
+      try {
+        const finalizedLock = await client.getEscrowLock(programIdB58, lockId, {
+          commitment: "finalized",
+        });
+        const finEval = evalState(finalizedLock);
+        if (finEval && finEval.settled) {
+          return { settled: true, commitment: "finalized" };
+        }
+      } catch (e) {
+        if (e instanceof UserError) throw e;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { settled: true, commitment: "confirmed" };
+      }
+      await sleepFn(Math.min(pollInterval, remaining));
+    }
+  };
+}
+
+/**
+ * Parse lock identifier from `--lock-id` and/or full lock params (`--sender`, `--receiver`,
+ * `--asset`, `--amount-units`, `--lock-addr`, `--timelock`), enforcing strict consistency whenever
+ * both are provided.
+ */
+function parseLockQuery(args, cluster) {
+  const hasLockId = args.lockId !== undefined;
+  const paramKeys = ["sender", "receiver", "asset", "amountUnits", "lockAddr", "timelock"];
+  const presentParams = paramKeys.filter((k) => args[k] !== undefined);
+  const hasAnyParam = presentParams.length > 0;
+  const hasAllParams = presentParams.length === paramKeys.length;
+
+  if (!hasLockId && !hasAllParams) {
+    throw new UserError(
+      "provide either --lock-id HEX or all 6 lock parameters (--sender, --receiver, --asset, --amount-units, --lock-addr, --timelock)"
+    );
+  }
+
+  const parsedParams = {};
+  if (args.sender !== undefined) {
+    parsedParams.sender = parsePubkeyArg("--sender", args.sender);
+  }
+  if (args.receiver !== undefined) {
+    parsedParams.receiver = parsePubkeyArg("--receiver", args.receiver);
+  }
+  if (args.asset !== undefined) {
+    parsedParams.assetInfo = resolveAsset(cluster, args.asset);
+    parsedParams.mint = parsedParams.assetInfo.mint;
+  }
+  if (args.amountUnits !== undefined) {
+    parsedParams.amount = parseU64Arg("--amount-units", args.amountUnits, { min: 1n });
+  }
+  if (args.lockAddr !== undefined) {
+    parsedParams.lockAddr = parseHex32("--lock-addr", args.lockAddr);
+  }
+  if (args.timelock !== undefined) {
+    parsedParams.timelock = parsePositiveI64Arg("--timelock", args.timelock);
+  }
+
+  let derivedLockId = null;
+  if (hasAllParams) {
+    derivedLockId = computeLockId({
+      sender: parsedParams.sender,
+      receiver: parsedParams.receiver,
+      mint: parsedParams.mint,
+      amount: parsedParams.amount,
+      lockAddr: parsedParams.lockAddr,
+      timelock: parsedParams.timelock,
+    });
+  }
+
+  let lockId;
+  if (hasLockId) {
+    lockId = parseHex32("--lock-id", args.lockId);
+    if (derivedLockId !== null && !derivedLockId.equals(lockId)) {
+      throw new UserError(
+        `--lock-id ${lockId.toString("hex")} disagrees with lock_id derived from lock parameters (${derivedLockId.toString("hex")})`
+      );
+    }
+  } else {
+    lockId = derivedLockId;
+  }
+
+  return {
+    lockId,
+    lockIdHex: lockId.toString("hex"),
+    parsedParams: hasAnyParam ? parsedParams : null,
+  };
+}
+
+function assertLockMatchesParams(lock, parsedParams) {
+  if (!parsedParams) return;
+  if (parsedParams.sender && !lock.sender.equals(parsedParams.sender)) {
+    throw new UserError(
+      `--sender ${encodePubkey(parsedParams.sender)} disagrees with on-chain LockAccount.sender ${encodePubkey(lock.sender)}`
+    );
+  }
+  if (parsedParams.receiver && !lock.receiver.equals(parsedParams.receiver)) {
+    throw new UserError(
+      `--receiver ${encodePubkey(parsedParams.receiver)} disagrees with on-chain LockAccount.receiver ${encodePubkey(lock.receiver)}`
+    );
+  }
+  if (parsedParams.mint && !lock.mint.equals(parsedParams.mint)) {
+    throw new UserError(
+      `--asset mint ${encodePubkey(parsedParams.mint)} disagrees with on-chain LockAccount.mint ${encodePubkey(lock.mint)}`
+    );
+  }
+  if (parsedParams.amount !== undefined && lock.amount !== parsedParams.amount) {
+    throw new UserError(
+      `--amount-units ${parsedParams.amount} disagrees with on-chain LockAccount.amount ${lock.amount}`
+    );
+  }
+  if (parsedParams.lockAddr && !lock.lockAddr.equals(parsedParams.lockAddr)) {
+    throw new UserError(
+      `--lock-addr ${parsedParams.lockAddr.toString("hex")} disagrees with on-chain LockAccount.lockAddr ${lock.lockAddr.toString("hex")}`
+    );
+  }
+  if (parsedParams.timelock !== undefined && lock.timelock !== parsedParams.timelock) {
+    throw new UserError(
+      `--timelock ${parsedParams.timelock} disagrees with on-chain LockAccount.timelock ${lock.timelock}`
+    );
+  }
+}
+
+function formatClock(clock) {
+  return {
+    slot: clock.slot,
+    maxSlot: clock.maxSlot,
+    slotSkew: clock.slotSkew,
+    blockTime: clock.unixTimestamp,
+    unixTimestamp: clock.unixTimestamp,
+    minUnixTimestamp: clock.minUnixTimestamp ?? clock.unixTimestamp,
+    maxUnixTimestamp: clock.maxUnixTimestamp ?? clock.unixTimestamp,
+    timeSkew: clock.timeSkew,
+  };
+}
+
+function formatProgramInfo(programInfo) {
+  return {
+    programId: programInfo.programIdB58,
+    programDataAddress: programInfo.programDataAddressB58,
+    slot: programInfo.slot.toString(),
+    immutable: programInfo.immutable,
+    upgradeAuthority: programInfo.upgradeAuthorityB58,
+    warning: programInfo.warning,
+  };
+}
+
+async function verifyProgramGate(client, programIdB58, cluster, commitment = "finalized") {
+  // Always pin program immutability verification to "finalized" on mainnet-beta.
+  const effectiveCommitment = cluster === "mainnet-beta" ? "finalized" : commitment;
+  const info = await client.verifyProgramImmutable(programIdB58, {
+    commitment: effectiveCommitment,
+  });
+  if (cluster === "mainnet-beta" && !info.immutable) {
+    throw new UserError(
+      `Refusing mutable HTLC program ${programIdB58} on mainnet-beta (upgradeAuthority=${info.upgradeAuthorityB58})`
+    );
+  }
+  return info;
+}
+
+/**
+ * Shared transaction execution & hardened blockhash-refresh / priority-fee retry ladder.
+ *
+ * Security behavior by mode:
+ * - Dry-run `lock`/`refund`/`close` (`!send && !skipRemoteSimulation`):
+ *   NEVER signs with private keys! Builds non-broadcastable dummy-signed tx (all-zero 64-byte
+ *   signatures) and calls `simulateTransaction(..., { sigVerify: false, replaceRecentBlockhash: true })`.
+ * - Dry-run `claim` (`!send && skipRemoteSimulation`):
+ *   NEVER calls remote `simulateTransaction` or transmits `secret` to any RPC!
+ * - `--send` for `lock`/`refund`/`close`:
+ *   Signs with real keypair, runs `simulateTransaction(..., { sigVerify: true, replaceRecentBlockhash: false })`,
+ *   broadcasts via parallel `sendTransaction`, confirms via `confirmSignature`.
+ * - `--send` for `claim` (`send && skipRemoteSimulation`):
+ *   Skips all-endpoints-must-pass `simulateTransaction` veto gate so one malicious RPC can NEVER
+ *   read `secret` AND veto broadcast to the honest RPC; broadcasts directly in parallel via
+ *   `sendTransaction(..., { skipSimulation: true })`.
+ */
+async function executeSignedTransaction(
+  ctx,
+  {
+    client,
+    send,
+    feePayer,
+    signers,
+    buildInstructions,
+    skipRemoteSimulation = false,
+    redactSecretLogs = false,
+    emitSignedTxOnDryRun = false,
+    initialPriorityFee,
+    maxPriorityFee,
+    maxAttempts,
+    confirmCommitment = "finalized",
+    confirmTimeoutMs,
+    confirmPollMs,
+    checkSettledOnRetry,
+    onBeforeRetry,
+  }
+) {
+  let priorityFee = initialPriorityFee;
+
+  // -------------------- DRY-RUN PATH (`!send`) --------------------
+  if (!send) {
+    const bh = await client.getLatestBlockhash({ commitment: "confirmed" });
+    const instructions = buildInstructions({ priorityFeeMicroLamports: priorityFee });
+
+    if (skipRemoteSimulation) {
+      // Dry-run `claim`: NEVER transmit secret or live-signed tx to any remote RPC!
+      const localTx = emitSignedTxOnDryRun
+        ? signTransaction({
+            feePayer,
+            recentBlockhash: bh.blockhashBytes,
+            instructions,
+            signers,
+          })
+        : buildDummySignedTransaction({
+            feePayer,
+            recentBlockhash: bh.blockhashBytes,
+            instructions,
+          });
+
+      const simSummary = {
+        skipped: true,
+        reason: "dry-run claim never transmits secret to remote RPCs",
+      };
+
+      return {
+        dryRun: true,
+        sent: false,
+        confirmed: false,
+        dummySigned: !emitSignedTxOnDryRun,
+        signature: emitSignedTxOnDryRun ? localTx.signature : null,
+        signed: localTx,
+        simulation: simSummary,
+        recentBlockhash: bh.blockhash,
+        lastValidBlockHeight: bh.lastValidBlockHeight,
+        priorityFeeMicroLamports: priorityFee.toString(),
+        attempts: 1,
+        attemptHistory: [
+          {
+            attempt: 1,
+            signature: emitSignedTxOnDryRun ? localTx.signature : null,
+            recentBlockhash: bh.blockhash,
+            priorityFeeMicroLamports: priorityFee.toString(),
+            outcome: "dry-run-local-verified",
+          },
+        ],
+      };
+    }
+
+    // Dry-run `lock` / `refund` / `close`: build cryptographically NON-BROADCASTABLE
+    // dummy-signed transaction (all-zero 64-byte signatures) and simulate with
+    // `{ sigVerify: false, replaceRecentBlockhash: true }`.
+    const dummy = buildDummySignedTransaction({
+      feePayer,
+      recentBlockhash: bh.blockhashBytes,
+      instructions,
+    });
+
+    const sim = await client.simulateTransaction(dummy.base64, {
+      commitment: "confirmed",
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+    });
+
+    if (!sim.ok) {
+      throw new UserError(
+        `preflight simulation failed (refusing broadcast): ${JSON.stringify(sim.err)}`
+      );
+    }
+
+    const simSummary = {
+      ok: sim.ok,
+      err: sim.err,
+      unitsConsumed: sim.unitsConsumed,
+      logs: redactSecretLogs ? redactProgramDataLogs(sim.logs) : sim.logs,
+    };
+
+    return {
+      dryRun: true,
+      sent: false,
+      confirmed: false,
+      dummySigned: true,
+      signature: null,
+      signed: dummy,
+      simulation: simSummary,
+      recentBlockhash: bh.blockhash,
+      lastValidBlockHeight: bh.lastValidBlockHeight,
+      priorityFeeMicroLamports: priorityFee.toString(),
+      attempts: 1,
+      attemptHistory: [
+        {
+          attempt: 1,
+          signature: null,
+          recentBlockhash: bh.blockhash,
+          priorityFeeMicroLamports: priorityFee.toString(),
+          outcome: "dry-run-dummy-simulated",
+        },
+      ],
+    };
+  }
+
+  // -------------------- LIVE BROADCAST PATH (`--send`) --------------------
+  const attemptsLog = [];
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1 && typeof onBeforeRetry === "function") {
+      await onBeforeRetry({ attempt, priorityFeeMicroLamports: priorityFee });
+    }
+
+    let bh = null;
+    let signed = null;
+    let simSummary = null;
+
+    try {
+      bh = await client.getLatestBlockhash({ commitment: "confirmed" });
+      const instructions = buildInstructions({ priorityFeeMicroLamports: priorityFee });
+      signed = signTransaction({
+        feePayer,
+        recentBlockhash: bh.blockhashBytes,
+        instructions,
+        signers,
+      });
+
+      if (skipRemoteSimulation) {
+        simSummary = {
+          skipped: true,
+          reason:
+            "claim --send broadcasts directly in parallel without single-RPC simulateTransaction veto",
+        };
+      } else {
+        const sim = await client.simulateTransaction(signed.base64, {
+          commitment: "confirmed",
+          sigVerify: true,
+          replaceRecentBlockhash: false,
+        });
+
+        if (!sim.ok) {
+          const simErr = new UserError(
+            `preflight simulation failed (refusing broadcast): ${JSON.stringify(sim.err)}`
+          );
+          simErr.isSimulationFailure = true;
+          simErr.simulation = sim;
+          throw simErr;
+        }
+
+        simSummary = {
+          ok: sim.ok,
+          err: sim.err,
+          unitsConsumed: sim.unitsConsumed,
+          logs: redactSecretLogs ? redactProgramDataLogs(sim.logs) : sim.logs,
+        };
+      }
+
+      const broadcastRes = await client.sendTransaction(signed.base64, {
+        skipSimulation: true,
+        preflightCommitment: "confirmed",
+      });
+
+      const confirmRes = await client.confirmSignature(broadcastRes.signature, {
+        commitment: confirmCommitment,
+        timeoutMs: confirmTimeoutMs,
+        pollMs: confirmPollMs,
+      });
+
+      attemptsLog.push({
+        attempt,
+        signature: broadcastRes.signature,
+        recentBlockhash: bh.blockhash,
+        priorityFeeMicroLamports: priorityFee.toString(),
+        outcome: "confirmed",
+      });
+
+      return {
+        dryRun: false,
+        sent: true,
+        confirmed: true,
+        confirmationCommitment: confirmRes.commitment,
+        broadcastSuccessCount: broadcastRes.broadcastSuccessCount,
+        broadcastErrors: (broadcastRes.errors || []).map((e) =>
+          redactSecretLogs ? sanitizeClaimErrorText(e) : e
+        ),
+        signature: broadcastRes.signature,
+        signed,
+        simulation: simSummary,
+        recentBlockhash: bh.blockhash,
+        lastValidBlockHeight: bh.lastValidBlockHeight,
+        priorityFeeMicroLamports: priorityFee.toString(),
+        attempts: attempt,
+        attemptHistory: attemptsLog,
+      };
+    } catch (err) {
+      lastError = err;
+      const rawErrMsg = err && err.message ? err.message : String(err);
+      const safeErrMsg = redactSecretLogs ? sanitizeClaimErrorText(rawErrMsg) : rawErrMsg;
+
+      attemptsLog.push({
+        attempt,
+        signature: signed ? signed.signature : null,
+        recentBlockhash: bh ? bh.blockhash : null,
+        priorityFeeMicroLamports: priorityFee.toString(),
+        outcome: err && err.isSimulationFailure ? "simulation-failed" : "failed",
+        error: safeErrMsg,
+      });
+
+      const retryable = isRetryableError(err);
+      const alreadySettledHint = isAlreadySettledHint(err);
+      const shouldCheckSettled =
+        typeof checkSettledOnRetry === "function" &&
+        (attempt > 1 || retryable || alreadySettledHint);
+
+      if (shouldCheckSettled) {
+        let settled = null;
+        try {
+          settled = await checkSettledOnRetry();
+        } catch (stateErr) {
+          if (stateErr instanceof UserError) {
+            throw stateErr;
+          }
+          settled = null;
+        }
+        if (settled && settled.settled) {
+          const candidateSigs = attemptsLog.map((a) => a.signature).filter(Boolean);
+          // After attempt > 1, NEVER falsely claim the last attempt's signature won;
+          // report signature: null with all candidate signatures preserved in attemptHistory!
+          const reportedSig = attempt === 1 && candidateSigs.length === 1 ? candidateSigs[0] : null;
+          return {
+            dryRun: false,
+            sent: true,
+            confirmed: true,
+            settledViaStateCheck: true,
+            confirmationCommitment: settled.commitment || confirmCommitment,
+            signature: reportedSig,
+            signed,
+            simulation: simSummary,
+            recentBlockhash: bh ? bh.blockhash : null,
+            lastValidBlockHeight: bh ? bh.lastValidBlockHeight : null,
+            priorityFeeMicroLamports: priorityFee.toString(),
+            attempts: attempt,
+            attemptHistory: attemptsLog,
+          };
+        }
+      }
+
+      if ((err && err.isSimulationFailure && !retryable) || !retryable) {
+        if (redactSecretLogs && err && err.message) {
+          const sanitized = new UserError(safeErrMsg);
+          throw sanitized;
+        }
+        throw err;
+      }
+
+      if (attempt >= maxAttempts) {
+        break;
+      }
+
+      priorityFee = bumpPriorityFee(priorityFee, maxPriorityFee);
+    }
+  }
+
+  const finalMsg = lastError ? lastError.message : "unknown error";
+  throw new UserError(
+    `transaction failed after ${maxAttempts} blockhash-refresh attempt(s): ${
+      redactSecretLogs ? sanitizeClaimErrorText(finalMsg) : finalMsg
+    }`
+  );
+}
+
+function resolveConfirmTiming(ctx, args) {
+  const timeoutMs =
+    ctx && ctx.confirmTimeoutMs !== undefined
+      ? ctx.confirmTimeoutMs
+      : parseSafeUint(
+          "--confirm-timeout-secs",
+          args.confirmTimeoutSecs !== undefined
+            ? args.confirmTimeoutSecs
+            : DEFAULT_CONFIRM_TIMEOUT_SECS,
+          { min: 1, max: 3600 }
+        ) * 1000;
+  const pollMs =
+    ctx && ctx.confirmPollMs !== undefined
+      ? ctx.confirmPollMs
+      : parseSafeUint(
+          "--confirm-poll-ms",
+          args.confirmPollMs !== undefined ? args.confirmPollMs : DEFAULT_CONFIRM_POLL_MS,
+          { min: 0, max: 60_000 }
+        );
+  return { confirmTimeoutMs: timeoutMs, confirmPollMs: pollMs };
+}
+
+/**
+ * Shared snapshot formatter for `status` and `watch`.
+ * Uses conservative `maxUnixTimestamp` for `secondsRemaining`/`claimCutoffReached` and
+ * `minUnixTimestamp` for `refundReady`.
+ */
+function buildStatusSnapshot({
+  cluster,
+  commitment,
+  claimCutoffSecs,
+  lockIdHex,
+  escrowPdaB58,
+  programInfo,
+  clock,
+  lock,
+  vaultSummary,
+  mintSummary,
+  warnings,
+  printSecret,
+  stderr,
+}) {
+  if (lock === null) {
+    return {
+      cluster,
+      commitment,
+      exists: false,
+      lockId: lockIdHex,
+      escrowPda: escrowPdaB58,
+      program: formatProgramInfo(programInfo),
+      consensusClock: formatClock(clock),
+      status: null,
+      secondsRemaining: null,
+      claimCutoffSecs,
+      claimCutoffReached: null,
+      refundReady: null,
+      preimageFound: false,
+      revealedSecretHash: null,
+      warnings,
+    };
+  }
+
+  const assetInfo = lookupAssetByMint(cluster, lock.mint);
+  const minNow = BigInt(clock.minUnixTimestamp ?? clock.unixTimestamp);
+  const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
+  const secondsRemaining = lock.timelock > maxNow ? Number(lock.timelock - maxNow) : 0;
+  const claimCutoffTimestamp = lock.timelock - BigInt(claimCutoffSecs);
+  const claimCutoffReached = maxNow >= lock.timelock || maxNow > claimCutoffTimestamp;
+  const refundReady = minNow >= lock.timelock;
+
+  let preimageFound = false;
+  let revealedSecretHash = null;
+  let revealedSecretHex = undefined;
+
+  if (lock.status === LockStatus.Claimed) {
+    const derivedAddr = poseidon2bAddrRaw(lock.revealedSecret);
+    if (!crypto.timingSafeEqual(derivedAddr, lock.lockAddr)) {
+      throw new UserError(
+        "corrupt on-chain LockAccount: poseidon2bAddrRaw(revealed_secret) does not match lock.lockAddr"
+      );
+    }
+    preimageFound = true;
+    revealedSecretHash = sha256Hex(lock.revealedSecret);
+    if (printSecret) {
+      stderr.write(
+        "warning: --print-secret writes the revealed swap secret to stdout; do not log or redirect it\n"
+      );
+      revealedSecretHex = lock.revealedSecret.toString("hex");
+    }
+  }
+
+  const out = {
+    cluster,
+    commitment,
+    exists: true,
+    lockId: lockIdHex,
+    escrowPda: lock.escrowPdaB58,
+    escrowLamports: lock.lamports.toString(),
+    program: formatProgramInfo(programInfo),
+    consensusClock: formatClock(clock),
+    status: lock.statusName,
+    statusCode: lock.status,
+    asset: assetInfo ? assetInfo.asset : null,
+    symbol: assetInfo ? assetInfo.symbol : null,
+    isNative: lock.isNative,
+    sender: encodePubkey(lock.sender),
+    receiver: encodePubkey(lock.receiver),
+    mint: encodePubkey(lock.mint),
+    lockAddr: lock.lockAddr.toString("hex"),
+    amountUnits: lock.amount.toString(),
+    amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
+    timelock: lock.timelock.toString(),
+    rentLamports: lock.rentLamports.toString(),
+    secondsRemaining,
+    claimCutoffSecs,
+    claimCutoffTimestamp: claimCutoffTimestamp.toString(),
+    claimCutoffReached,
+    refundReady,
+    vault: vaultSummary,
+    mintState: mintSummary,
+    preimageFound,
+    revealedSecretHash,
+    warnings,
+  };
+
+  if (revealedSecretHex !== undefined) {
+    out.revealedSecret = revealedSecretHex;
+  }
+
+  return out;
+}
+
+// ------------------------------------------------------------------ Commands
+
+/**
+ * 1. `keygen`: generate a fresh Ed25519 Solana CLI 64-byte JSON keypair with mode 0600.
+ * Refuses to overwrite existing file unless `--force`; with `--force`, writes to a `0600` temp
+ * file in the same directory and `renameSync`s atomically (zero POSIX `0644` TOCTOU window).
+ * NEVER prints private key bytes.
+ */
+async function keygen(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const outPath = path.resolve(need(args, "out"));
+  const force = Boolean(args.force);
+
+  if (!force && fsMod.existsSync(outPath)) {
+    throw new UserError(
+      `refusing to overwrite existing key file ${outPath} (pass --force to overwrite)`
+    );
+  }
+
+  const kp = generateKeypair();
+  const payload = JSON.stringify(Array.from(kp.keypair64)) + "\n";
+
+  const dir = path.dirname(outPath);
+  fsMod.mkdirSync(dir, { recursive: true });
+
+  if (force) {
+    const tmpName = `.${path.basename(outPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+    const tmpPath = path.join(dir, tmpName);
+    try {
+      fsMod.writeFileSync(tmpPath, payload, { flag: "wx", mode: 0o600 });
+      if (typeof fsMod.chmodSync === "function") {
+        fsMod.chmodSync(tmpPath, 0o600);
+      }
+      fsMod.renameSync(tmpPath, outPath);
+    } catch (e) {
+      try {
+        if (typeof fsMod.unlinkSync === "function" && fsMod.existsSync(tmpPath)) {
+          fsMod.unlinkSync(tmpPath);
+        }
+      } catch {
+        // best-effort temp cleanup
+      }
+      throw e;
+    }
+  } else {
+    try {
+      fsMod.writeFileSync(outPath, payload, { flag: "wx", mode: 0o600 });
+    } catch (e) {
+      if (e && e.code === "EEXIST") {
+        throw new UserError(
+          `refusing to overwrite existing key file ${outPath} (pass --force to overwrite)`
+        );
+      }
+      throw e;
+    }
+    if (typeof fsMod.chmodSync === "function") {
+      fsMod.chmodSync(outPath, 0o600);
+    }
+  }
+
+  return {
+    address: encodePubkey(kp.publicKey32),
+    outPath,
+  };
+}
+
+/**
+ * 2. `address`: validate 64-byte Solana JSON keypair and return Base58 public key.
+ */
+async function address(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const keyPath = resolveKeyPathArg(args);
+  const kp = loadKeypair(keyPath, fsMod);
+  return {
+    address: encodePubkey(kp.publicKey32),
+    keyPath,
+  };
+}
+
+/**
+ * 3. `balance`: dual-RPC SOL lamport balance + optional SPL USDT/USDC ATA balance & frozen status.
+ */
+async function balance(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+
+  let targetBuf;
+  if (args.address !== undefined) {
+    targetBuf = parsePubkeyArg("--address", args.address);
+  } else if (args.key !== undefined || args.keyFile !== undefined) {
+    const kp = loadKeypair(resolveKeyPathArg(args), fsMod);
+    targetBuf = kp.publicKey32;
+  } else {
+    throw new UserError("provide --address BASE58 (or positional address or --key FILE)");
+  }
+  const targetB58 = encodePubkey(targetBuf);
+
+  let assetInfo = null;
+  if (args.asset !== undefined) {
+    assetInfo = resolveAsset(cluster, args.asset);
+  }
+
+  const client = buildRpcClient(ctx, args, cluster);
+  const bal = await client.getBalance(targetB58, { commitment });
+
+  const result = {
+    cluster,
+    address: targetB58,
+    solLamports: bal.lamports.toString(),
+    sol: formatUnits(bal.lamports, 9),
+    commitment,
+    warnings,
+  };
+
+  if (assetInfo && !assetInfo.isNative) {
+    const { pubkey: ataBuf } = findAssociatedTokenAddressSync(targetBuf, assetInfo.mint);
+    const ataB58 = encodePubkey(ataBuf);
+    const [taState, mintState] = await Promise.all([
+      client.getSplAccountState(ataB58, { commitment }),
+      client.getSplMintState(assetInfo.mintB58, { commitment }),
+    ]);
+
+    if (taState && taState.isFrozen) {
+      warnings.push(
+        `CRITICAL: ${assetInfo.symbol} ATA ${ataB58} is FROZEN (transfers will fail on-chain)`
+      );
+    }
+    if (mintState && mintState.hasFreezeAuthority) {
+      warnings.push(
+        `WARNING: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+      );
+    }
+
+    result.token = {
+      asset: assetInfo.asset,
+      symbol: assetInfo.symbol,
+      mint: assetInfo.mintB58,
+      decimals: assetInfo.decimals,
+      ata: ataB58,
+      exists: taState !== null,
+      amountUnits: taState ? taState.amount.toString() : "0",
+      amount: formatUnits(taState ? taState.amount : 0n, assetInfo.decimals),
+      state: taState ? taState.stateName : "Missing",
+      isFrozen: taState ? taState.isFrozen : false,
+      mintFreezeAuthority: mintState ? mintState.freezeAuthorityB58 : null,
+      stablecoinIssuerFreezeRisk: Boolean(mintState && mintState.hasFreezeAuthority),
+    };
+  }
+
+  return result;
+}
+
+/**
+ * 4. `status`: dual-RPC consensus clock, program immutability, escrow lock state, SPL vault &
+ * mint freeze authority, timing gates, and verified `revealed_secret` hash (raw secret NEVER
+ * printed unless `--print-secret` on verified non-file stdout).
+ */
+async function status(ctx, args) {
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const claimCutoffSecs = parseSafeUint(
+    "--claim-cutoff-secs",
+    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : DEFAULT_CLAIM_CUTOFF_SECS,
+    { min: 0, max: 86_400 * 30 }
+  );
+
+  if (args.printSecret) {
+    assertStdoutNotFile(resolveStdoutStat(ctx), "--print-secret output");
+  }
+
+  const { b58: programIdB58 } = validateProgramIdArg(args, env);
+  const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdB58, lockId);
+  const escrowPdaB58 = encodePubkey(escrowPdaBuf);
+
+  const client = buildRpcClient(ctx, args, cluster);
+  const clock = await client.getConsensusClock({ commitment });
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+
+  if (programInfo.warning) warnings.push(programInfo.warning);
+
+  let vaultSummary = null;
+  let mintSummary = null;
+  if (lock !== null) {
+    assertLockMatchesParams(lock, parsedParams);
+    if (!lock.isNative) {
+      const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdB58, lockId);
+      const vaultPdaB58 = encodePubkey(vaultPdaBuf);
+      const [vaultState, mintState] = await Promise.all([
+        client.getSplAccountState(vaultPdaB58, { commitment }),
+        client.getSplMintState(lock.mint, { commitment }),
+      ]);
+
+      if (vaultState && vaultState.isFrozen) {
+        warnings.push(
+          `CRITICAL: SPL vault PDA ${vaultPdaB58} is FROZEN (Claim and Refund will fail until thawed)`
+        );
+      }
+      if (mintState && mintState.hasFreezeAuthority) {
+        warnings.push(
+          `WARNING: SPL mint ${encodePubkey(lock.mint)} has active freezeAuthority ${mintState.freezeAuthorityB58} (stablecoinIssuerFreezeRisk)`
+        );
+      }
+
+      vaultSummary = {
+        vaultPda: vaultPdaB58,
+        exists: vaultState !== null,
+        amountUnits: vaultState ? vaultState.amount.toString() : "0",
+        state: vaultState ? vaultState.stateName : "ClosedOrMissing",
+        isFrozen: vaultState ? vaultState.isFrozen : false,
+      };
+      mintSummary = {
+        mint: encodePubkey(lock.mint),
+        exists: mintState !== null,
+        decimals: mintState ? mintState.decimals : null,
+        freezeAuthority: mintState ? mintState.freezeAuthorityB58 : null,
+        stablecoinIssuerFreezeRisk: Boolean(mintState && mintState.hasFreezeAuthority),
+      };
+    }
+  }
+
+  return buildStatusSnapshot({
+    cluster,
+    commitment,
+    claimCutoffSecs,
+    lockIdHex,
+    escrowPdaB58,
+    programInfo,
+    clock,
+    lock,
+    vaultSummary,
+    mintSummary,
+    warnings,
+    printSecret: Boolean(args.printSecret),
+    stderr: (ctx && ctx.stderr) || process.stderr,
+  });
+}
+
+/**
+ * 5. `watch`: verify program immutability & static mint state ONCE, then poll dual-RPC
+ * `getEscrowLock` (+ `getConsensusClock`) with zero archival calls and zero fs writes until
+ * `Claimed` (verifying `poseidon2bAddrRaw`), `Refunded`, or `--timeout-secs` / `--max-polls`.
+ * Tolerates up to `maxConsecutiveErrors` (default 5) transient RPC/429 errors before aborting.
+ */
+async function watch(ctx, args) {
+  if (args.printSecret) {
+    assertStdoutNotFile(resolveStdoutStat(ctx), "--print-secret output");
+  }
+
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const baseWarnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, baseWarnings);
+  const claimCutoffSecs = parseSafeUint(
+    "--claim-cutoff-secs",
+    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : DEFAULT_CLAIM_CUTOFF_SECS,
+    { min: 0, max: 86_400 * 30 }
+  );
+
+  const intervalMs =
+    args.pollMs !== undefined
+      ? parseSafeUint("--poll-ms", args.pollMs, { min: 0, max: 3_600_000 })
+      : parseSafeUint(
+          "--interval-secs",
+          args.intervalSecs !== undefined ? args.intervalSecs : DEFAULT_WATCH_INTERVAL_SECS,
+          { min: 0, max: 3600 }
+        ) * 1000;
+
+  const timeoutSecs = parseSafeUint(
+    "--timeout-secs",
+    args.timeoutSecs !== undefined ? args.timeoutSecs : DEFAULT_WATCH_TIMEOUT_SECS,
+    { min: 0, max: 86_400 * 30 }
+  );
+  const maxPolls =
+    args.maxPolls !== undefined
+      ? parseSafeUint("--max-polls", args.maxPolls, { min: 1 })
+      : Infinity;
+  const maxConsecutiveErrors = parseSafeUint(
+    "--max-consecutive-errors",
+    args.maxConsecutiveErrors !== undefined
+      ? args.maxConsecutiveErrors
+      : DEFAULT_WATCH_MAX_CONSECUTIVE_ERRORS,
+    { min: 1, max: 100 }
+  );
+
+  const { b58: programIdB58 } = validateProgramIdArg(args, env);
+  const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdB58, lockId);
+  const escrowPdaB58 = encodePubkey(escrowPdaBuf);
+
+  const nowFn = (ctx && ctx.nowFn) || Date.now;
+  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+  const stderr = (ctx && ctx.stderr) || process.stderr;
+
+  const client = buildRpcClient(ctx, args, cluster);
+
+  // Verify program immutability ONCE before the poll loop (do NOT re-verify every 2s!).
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  if (programInfo.warning) baseWarnings.push(programInfo.warning);
+
+  // Cache static SPL mint state ONCE if asset is known up front or on first SPL lock observation.
+  let cachedMintB58 = null;
+  let cachedMintState = null;
+  if (parsedParams && parsedParams.assetInfo && !parsedParams.assetInfo.isNative) {
+    cachedMintB58 = parsedParams.assetInfo.mintB58;
+    cachedMintState = await client.getSplMintState(cachedMintB58, { commitment });
+  }
+
+  const startMs = nowFn();
+  let polls = 0;
+  let consecutiveErrors = 0;
+  let totalTransientErrors = 0;
+
+  while (true) {
+    polls++;
+    let snap;
+    try {
+      const [clock, lock] = await Promise.all([
+        client.getConsensusClock({ commitment }),
+        client.getEscrowLock(programIdB58, lockId, { commitment }),
+      ]);
+
+      const pollWarnings = baseWarnings.slice();
+      let vaultSummary = null;
+      let mintSummary = null;
+
+      if (lock !== null) {
+        assertLockMatchesParams(lock, parsedParams);
+        if (!lock.isNative) {
+          const mintB58 = encodePubkey(lock.mint);
+          if (cachedMintB58 !== mintB58) {
+            cachedMintState = await client.getSplMintState(mintB58, { commitment });
+            cachedMintB58 = mintB58;
+          }
+          const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdB58, lockId);
+          const vaultPdaB58 = encodePubkey(vaultPdaBuf);
+          const vaultState = await client.getSplAccountState(vaultPdaB58, { commitment });
+
+          if (vaultState && vaultState.isFrozen) {
+            pollWarnings.push(
+              `CRITICAL: SPL vault PDA ${vaultPdaB58} is FROZEN (Claim and Refund will fail until thawed)`
+            );
+          }
+          if (cachedMintState && cachedMintState.hasFreezeAuthority) {
+            pollWarnings.push(
+              `WARNING: SPL mint ${mintB58} has active freezeAuthority ${cachedMintState.freezeAuthorityB58} (stablecoinIssuerFreezeRisk)`
+            );
+          }
+          vaultSummary = {
+            vaultPda: vaultPdaB58,
+            exists: vaultState !== null,
+            amountUnits: vaultState ? vaultState.amount.toString() : "0",
+            state: vaultState ? vaultState.stateName : "ClosedOrMissing",
+            isFrozen: vaultState ? vaultState.isFrozen : false,
+          };
+          mintSummary = {
+            mint: mintB58,
+            exists: cachedMintState !== null,
+            decimals: cachedMintState ? cachedMintState.decimals : null,
+            freezeAuthority: cachedMintState ? cachedMintState.freezeAuthorityB58 : null,
+            stablecoinIssuerFreezeRisk: Boolean(
+              cachedMintState && cachedMintState.hasFreezeAuthority
+            ),
+          };
+        }
+      }
+
+      snap = buildStatusSnapshot({
+        cluster,
+        commitment,
+        claimCutoffSecs,
+        lockIdHex,
+        escrowPdaB58,
+        programInfo,
+        clock,
+        lock,
+        vaultSummary,
+        mintSummary,
+        warnings: pollWarnings,
+        printSecret: Boolean(args.printSecret),
+        stderr,
+      });
+      consecutiveErrors = 0;
+    } catch (err) {
+      // Never swallow integrity / validation failures (e.g. corrupt revealed_secret or param mismatch).
+      if (err instanceof UserError) {
+        throw err;
+      }
+      consecutiveErrors++;
+      totalTransientErrors++;
+      stderr.write(
+        `[watch] poll ${polls}: transient RPC error (${consecutiveErrors}/${maxConsecutiveErrors}): ${err && err.message ? err.message : String(err)}\n`
+      );
+      if (consecutiveErrors >= maxConsecutiveErrors) {
+        throw new UserError(
+          `watch aborted after ${consecutiveErrors} consecutive RPC errors: ${err && err.message ? err.message : String(err)}`
+        );
+      }
+      const elapsedSecs = Math.max(0, Math.floor((nowFn() - startMs) / 1000));
+      if (polls >= maxPolls || elapsedSecs >= timeoutSecs) {
+        throw new UserError(
+          `watch ended during transient RPC error: ${err && err.message ? err.message : String(err)}`
+        );
+      }
+      await sleepFn(intervalMs);
+      continue;
+    }
+
+    const elapsedSecs = Math.max(0, Math.floor((nowFn() - startMs) / 1000));
+
+    if (snap.exists && snap.statusCode === LockStatus.Claimed) {
+      stderr.write(
+        `[watch] lock ${snap.lockId} CLAIMED (preimageFound=${snap.preimageFound}, sha256=${snap.revealedSecretHash})\n`
+      );
+      return {
+        ...snap,
+        watch: {
+          polls,
+          stoppedBecause: "claimed",
+          elapsedSecs,
+          transientErrors: totalTransientErrors,
+        },
+      };
+    }
+
+    if (snap.exists && snap.statusCode === LockStatus.Refunded) {
+      stderr.write(`[watch] lock ${snap.lockId} REFUNDED\n`);
+      return {
+        ...snap,
+        watch: {
+          polls,
+          stoppedBecause: "refunded",
+          elapsedSecs,
+          transientErrors: totalTransientErrors,
+        },
+      };
+    }
+
+    if (polls >= maxPolls) {
+      return {
+        ...snap,
+        watch: {
+          polls,
+          stoppedBecause: "max-polls",
+          elapsedSecs,
+          transientErrors: totalTransientErrors,
+        },
+      };
+    }
+
+    if (elapsedSecs >= timeoutSecs) {
+      return {
+        ...snap,
+        watch: {
+          polls,
+          stoppedBecause: "timeout",
+          elapsedSecs,
+          transientErrors: totalTransientErrors,
+        },
+      };
+    }
+
+    stderr.write(
+      `[watch] poll ${polls}: status=${snap.exists ? snap.status : "Missing"}, blockTime=${snap.consensusClock.blockTime}, remaining=${snap.secondsRemaining ?? "n/a"}s\n`
+    );
+    await sleepFn(intervalMs);
+  }
+}
+
+/**
+ * 6. `lock`: build, simulate (dummy-signed on dry-run; live-signed on `--send`), and
+ * (only with `--send`) broadcast `InitLock`.
+ */
+async function lock(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const send = Boolean(args.send);
+  const minLockSecs = parseSafeUint(
+    "--min-lock-secs",
+    args.minLockSecs !== undefined ? args.minLockSecs : MIN_LOCK_SECS,
+    { min: 1, max: 86_400 * 365 }
+  );
+  const maxAttempts = parseSafeUint(
+    "--max-attempts",
+    args.maxAttempts !== undefined ? args.maxAttempts : DEFAULT_MAX_SEND_ATTEMPTS,
+    { min: 1, max: 10 }
+  );
+
+  // Local fail-closed validation BEFORE any RPC call.
+  const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
+  const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
+  const assetInfo = resolveAsset(cluster, need(args, "asset"));
+  const senderKp = loadKeypair(resolveKeyPathArg(args), fsMod);
+  const senderBuf = senderKp.publicKey32;
+  const senderB58 = encodePubkey(senderBuf);
+
+  const receiverBuf = parsePubkeyArg("--receiver", need(args, "receiver"));
+  const receiverB58 = encodePubkey(receiverBuf);
+  const amount = parseU64Arg("--amount-units", need(args, "amountUnits", "amount-units"), {
+    min: 1n,
+  });
+  const lockAddrBuf = parseHex32("--lock-addr", need(args, "lockAddr", "lock-addr"));
+  const timelock = parsePositiveI64Arg("--timelock", need(args, "timelock"));
+
+  if (isPublicTestVectorLockAddr(lockAddrBuf)) {
+    throw new UserError(
+      "refusing PUBLIC TEST-VECTOR lock_addr (all-zero or published KAT digest); never lock funds under a known test secret"
+    );
+  }
+
+  if (senderBuf.equals(receiverBuf)) {
+    throw new UserError("refusing self-swap: sender and receiver must be distinct accounts");
+  }
+  if (
+    receiverBuf.equals(programIdBuf) ||
+    receiverBuf.equals(assetInfo.mint) ||
+    RESERVED_PROGRAM_IDS.some((reserved) => receiverBuf.equals(reserved))
+  ) {
+    throw new UserError(`refusing invalid receiver pubkey ${receiverB58}`);
+  }
+  if (!isOnEd25519Curve(receiverBuf)) {
+    throw new UserError(
+      `refusing off-curve receiver pubkey ${receiverB58}: a PDA cannot sign Claim, which would permanently strand locked funds`
+    );
+  }
+
+  if (assetInfo.isNative && args.senderAta !== undefined) {
+    throw new UserError("--sender-ata must not be provided for Native SOL lock");
+  }
+
+  const lockId = computeLockId({
+    sender: senderBuf,
+    receiver: receiverBuf,
+    mint: assetInfo.mint,
+    amount,
+    lockAddr: lockAddrBuf,
+    timelock,
+  });
+  const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
+  const escrowPdaB58 = encodePubkey(escrowPdaBuf);
+  const vaultPdaBuf = assetInfo.isNative ? null : deriveVaultPda(programIdBuf, lockId).pubkey;
+  const vaultPdaB58 = vaultPdaBuf ? encodePubkey(vaultPdaBuf) : null;
+
+  const client = buildRpcClient(ctx, args, cluster, {
+    maxPriorityFeeMicroLamports: maxPriorityFee,
+  });
+
+  // Chain identity + Program Immutability Gate.
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  if (programInfo.warning) warnings.push(programInfo.warning);
+
+  // Timelock sanity gate against dual-RPC consensus maxUnixTimestamp (conservative!).
+  const clock = await client.getConsensusClock({ commitment });
+  const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
+  if (timelock <= maxNow) {
+    throw new UserError(
+      `timelock ${timelock} must be strictly greater than consensus blockTime ${maxNow} (maxUnixTimestamp)`
+    );
+  }
+  const lockWindowSecs = timelock - maxNow;
+  if (lockWindowSecs < BigInt(minLockSecs)) {
+    throw new UserError(
+      `timelock window ${lockWindowSecs}s is shorter than minimum required ${minLockSecs}s (use --min-lock-secs to lower for rehearsal)`
+    );
+  }
+
+  // No double-lock gate.
+  const existing = await client.getEscrowLock(programIdB58, lockId, { commitment });
+  if (existing !== null) {
+    throw new UserError(
+      `lock ${lockId.toString("hex")} already exists on-chain at escrow PDA ${existing.escrowPdaB58} with status ${existing.statusName}; refusing double-lock`
+    );
+  }
+
+  // Asset-specific funding, rent-floor, executable receiver, and SPL freeze checks.
+  let senderAtaB58 = null;
+  let stablecoinIssuerFreezeRisk = false;
+  let mintFreezeAuthority = null;
+  const priorityAccounts = [programIdB58, escrowPdaB58];
+
+  const feeChoice = await resolveInitialPriorityFee(
+    client,
+    explicitPriorityFee,
+    maxPriorityFee,
+    priorityAccounts
+  );
+  const estFee = estimateTxFeeLamports(DEFAULT_LOCK_CU_ESTIMATE, feeChoice.microLamports, 1);
+
+  const senderSol = await client.getBalance(senderB58, { commitment });
+
+  if (assetInfo.isNative) {
+    const [receiverSol, receiverAcctInfo] = await Promise.all([
+      client.getBalance(receiverB58, { commitment }),
+      client.getAccountInfo(receiverB58, { commitment }),
+    ]);
+    if (receiverAcctInfo !== null && receiverAcctInfo.executable) {
+      throw new UserError(
+        `refusing executable account ${receiverB58} as Native SOL receiver (program accounts cannot receive SOL via HTLC Claim)`
+      );
+    }
+    if (receiverSol.lamports === 0n && amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      throw new UserError(
+        `Native SOL amount < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports for zero-balance receiver ${receiverB58} (got ${amount}); Claim would fail Solana rent-exemption rules`
+      );
+    }
+    if (receiverSol.lamports + amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      throw new UserError(
+        `receiver post-claim SOL balance (${receiverSol.lamports + amount}) would be below Solana rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports`
+      );
+    }
+    assertFeePayerRentSafe(
+      senderSol.lamports,
+      amount + ESCROW_RENT_LAMPORTS,
+      estFee,
+      "sender"
+    );
+  } else {
+    const derivedAta = findAssociatedTokenAddressSync(senderBuf, assetInfo.mint).pubkey;
+    const senderAtaBuf = args.senderAta ? parsePubkeyArg("--sender-ata", args.senderAta) : derivedAta;
+    senderAtaB58 = encodePubkey(senderAtaBuf);
+
+    const [mintState, senderTa] = await Promise.all([
+      client.getSplMintState(assetInfo.mintB58, { commitment }),
+      client.getSplAccountState(senderAtaB58, { commitment }),
+    ]);
+
+    if (mintState === null || !mintState.isInitialized) {
+      throw new UserError(`SPL mint ${assetInfo.mintB58} does not exist or is uninitialized`);
+    }
+    if (mintState.hasFreezeAuthority) {
+      stablecoinIssuerFreezeRisk = true;
+      mintFreezeAuthority = mintState.freezeAuthorityB58;
+      warnings.push(
+        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+      );
+    }
+
+    if (senderTa === null) {
+      throw new UserError(`sender ${assetInfo.symbol} token account ${senderAtaB58} does not exist`);
+    }
+    if (senderTa.isFrozen) {
+      throw new UserError(
+        `refusing lock: sender ${assetInfo.symbol} token account ${senderAtaB58} is FROZEN`
+      );
+    }
+    if (senderTa.state !== SplAccountState.Initialized) {
+      throw new UserError(
+        `refusing lock: sender ${assetInfo.symbol} token account ${senderAtaB58} state is ${senderTa.stateName}, expected Initialized`
+      );
+    }
+    if (!senderTa.mint.equals(assetInfo.mint)) {
+      throw new UserError(
+        `sender token account ${senderAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(senderTa.mint)}`
+      );
+    }
+    if (!senderTa.owner.equals(senderBuf)) {
+      throw new UserError(
+        `sender token account ${senderAtaB58} owner mismatch: expected ${senderB58}, got ${encodePubkey(senderTa.owner)}`
+      );
+    }
+    if (senderTa.amount < amount) {
+      throw new UserError(
+        `insufficient sender ${assetInfo.symbol} balance in ${senderAtaB58}: have ${senderTa.amount}, need ${amount}`
+      );
+    }
+
+    assertFeePayerRentSafe(
+      senderSol.lamports,
+      ESCROW_RENT_LAMPORTS + VAULT_RENT_LAMPORTS,
+      estFee,
+      "sender"
+    );
+  }
+
+  const initIx = buildInitLockIx({
+    programId: programIdBuf,
+    sender: senderBuf,
+    receiver: receiverBuf,
+    mint: assetInfo.mint,
+    amount,
+    lockAddr: lockAddrBuf,
+    timelock,
+    senderTokenAccount: assetInfo.isNative ? undefined : senderAtaB58,
+  });
+
+  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+  const exec = await executeSignedTransaction(ctx, {
+    client,
+    send,
+    feePayer: senderBuf,
+    signers: [senderKp],
+    initialPriorityFee: feeChoice.microLamports,
+    maxPriorityFee,
+    maxAttempts,
+    confirmCommitment: commitment,
+    confirmTimeoutMs,
+    confirmPollMs,
+    buildInstructions: ({ priorityFeeMicroLamports }) => [
+      buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+      initIx,
+    ],
+    checkSettledOnRetry: makeSettledChecker({
+      client,
+      programIdB58,
+      lockId,
+      targetCommitment: commitment,
+      evalState: (current) => ({ settled: current !== null }),
+      confirmTimeoutMs,
+      confirmPollMs,
+      sleepFn,
+    }),
+    onBeforeRetry: async () => {
+      const retryClock = await client.getConsensusClock({ commitment });
+      const retryMaxNow = BigInt(retryClock.maxUnixTimestamp ?? retryClock.unixTimestamp);
+      if (timelock <= retryMaxNow) {
+        throw new UserError("timelock expired while retrying InitLock; aborting");
+      }
+    },
+  });
+
+  const out = {
+    dryRun: exec.dryRun,
+    sent: exec.sent,
+    confirmed: exec.confirmed,
+    cluster,
+    action: "lock",
+    program: formatProgramInfo(programInfo),
+    consensusClock: formatClock(clock),
+    lockId: lockId.toString("hex"),
+    escrowPda: escrowPdaB58,
+    vaultPda: vaultPdaB58,
+    asset: assetInfo.asset,
+    symbol: assetInfo.symbol,
+    mint: assetInfo.mintB58,
+    sender: senderB58,
+    senderAta: senderAtaB58,
+    receiver: receiverB58,
+    lockAddr: lockAddrBuf.toString("hex"),
+    amountUnits: amount.toString(),
+    amount: formatUnits(amount, assetInfo.decimals),
+    timelock: timelock.toString(),
+    lockWindowSecs: lockWindowSecs.toString(),
+    signature: exec.signature,
+    txBase64: exec.signed ? exec.signed.base64 : null,
+    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+    recentBlockhash: exec.recentBlockhash,
+    lastValidBlockHeight: exec.lastValidBlockHeight,
+    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+    priorityFeeSource: feeChoice.source,
+    simulation: exec.simulation,
+    attempts: exec.attempts,
+    attemptHistory: exec.attemptHistory,
+    stablecoinIssuerFreezeRisk,
+    mintFreezeAuthority,
+    warnings,
+  };
+  if (exec.settledViaStateCheck) {
+    out.settledViaStateCheck = true;
+    out.confirmationCommitment = exec.confirmationCommitment;
+  }
+  return out;
+}
+
+/**
+ * 7. `claim`: build and (only with `--send`) broadcast in parallel across RPCs
+ * `[SetComputeUnitLimit(>=700k), SetComputeUnitPrice, (optional CreateAtaIdempotent), Claim]`.
+ *
+ * Zero-leak pre-reveal safety:
+ * - ALL local + read-only dual-RPC guards run BEFORE signing or broadcasting `secret`.
+ * - Dry-run (`!send`) NEVER calls remote `simulateTransaction` and NEVER transmits `secret`!
+ * - `--send` broadcasts directly in parallel across RPCs without an all-endpoints-must-pass
+ *   `simulateTransaction` veto gate (so one malicious RPC can never read `secret` AND veto broadcast).
+ * - Any `"Program data:"` lines are stripped/redacted from output/error logs.
+ */
+async function claim(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const send = Boolean(args.send);
+  const emitSignedTx = Boolean(args.emitSignedTx);
+  const ignoreCutoff = Boolean(args.ignoreCutoff);
+
+  if (emitSignedTx) {
+    assertStdoutNotFile(
+      resolveStdoutStat(ctx),
+      "signed Claim transaction (--emit-signed-tx, contains swap secret)"
+    );
+  }
+
+  // Local gates BEFORE any RPC call or secret exposure.
+  const computeUnits = parseSafeUint(
+    "--compute-units",
+    args.computeUnits !== undefined ? args.computeUnits : DEFAULT_COMPUTE_UNITS,
+    { min: 1, max: Number.MAX_SAFE_INTEGER }
+  );
+  if (computeUnits < MIN_CLAIM_COMPUTE_UNITS || computeUnits > SOLANA_MAX_COMPUTE_UNITS) {
+    throw new UserError(
+      `--compute-units ${computeUnits} out of allowed range [${MIN_CLAIM_COMPUTE_UNITS}, ${SOLANA_MAX_COMPUTE_UNITS}] (Poseidon2b requires >= ${MIN_CLAIM_COMPUTE_UNITS} CUs, recommended ${DEFAULT_COMPUTE_UNITS})`
+    );
+  }
+
+  const claimCutoffSecs = parseSafeUint(
+    "--claim-cutoff-secs",
+    args.claimCutoffSecs !== undefined ? args.claimCutoffSecs : DEFAULT_CLAIM_CUTOFF_SECS,
+    { min: 0, max: 86_400 * 30 }
+  );
+  const maxAttempts = parseSafeUint(
+    "--max-attempts",
+    args.maxAttempts !== undefined ? args.maxAttempts : DEFAULT_MAX_SEND_ATTEMPTS,
+    { min: 1, max: 10 }
+  );
+  const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
+  const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
+  const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+
+  const receiverKp = loadKeypair(resolveKeyPathArg(args), fsMod);
+  const receiverBuf = receiverKp.publicKey32;
+  const receiverB58 = encodePubkey(receiverBuf);
+
+  const feePayerKp =
+    args.feePayerKey !== undefined ? loadKeypair(args.feePayerKey, fsMod) : receiverKp;
+  const feePayerBuf = feePayerKp.publicKey32;
+  const feePayerB58 = encodePubkey(feePayerBuf);
+  const separateFeePayer = !feePayerBuf.equals(receiverBuf);
+
+  // Read secret from --secret-file or non-TTY stdin, and compute Poseidon2b locally FIRST!
+  const secretBuf = await readSecret(ctx, args);
+  const derivedLockAddr = poseidon2bAddrRaw(secretBuf);
+  const secretHash = sha256Hex(secretBuf);
+
+  // If --lock-addr was supplied on CLI, reject mismatch locally BEFORE making any RPC calls!
+  if (parsedParams && parsedParams.lockAddr) {
+    if (!crypto.timingSafeEqual(derivedLockAddr, parsedParams.lockAddr)) {
+      throw new UserError(
+        "secret does not match --lock-addr (local Poseidon2b verification failed before RPC)"
+      );
+    }
+  }
+
+  const client = buildRpcClient(ctx, args, cluster, {
+    maxPriorityFeeMicroLamports: maxPriorityFee,
+  });
+
+  // Chain identity + Program Immutability Gate.
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  if (programInfo.warning) warnings.push(programInfo.warning);
+
+  // Fetch escrow lock & verify state + local Poseidon2b match + role BEFORE signing/broadcasting!
+  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+  if (lock === null) {
+    throw new UserError(`escrow lock ${lockIdHex} does not exist on-chain`);
+  }
+  assertLockMatchesParams(lock, parsedParams);
+
+  if (!crypto.timingSafeEqual(derivedLockAddr, lock.lockAddr)) {
+    throw new UserError(
+      "secret does not match on-chain lock.lockAddr (local Poseidon2b verification failed; refusing to sign or broadcast)"
+    );
+  }
+  if (!receiverBuf.equals(lock.receiver)) {
+    throw new UserError(
+      `key mismatch: --key pubkey ${receiverB58} is not lock.receiver (${encodePubkey(lock.receiver)})`
+    );
+  }
+  if (lock.status !== LockStatus.Open) {
+    throw new UserError(
+      `refusing claim: lock ${lockIdHex} status is ${lock.statusName}, expected Open`
+    );
+  }
+
+  // Consensus clock + claim cutoff gate using conservative maxUnixTimestamp!
+  const clock = await client.getConsensusClock({ commitment });
+  const maxNow = BigInt(clock.maxUnixTimestamp ?? clock.unixTimestamp);
+  if (maxNow >= lock.timelock) {
+    throw new UserError(
+      `lock expired: consensus max blockTime ${maxNow} >= timelock ${lock.timelock} (refusing to broadcast claim and leak secret)`
+    );
+  }
+  const cutoffTs = lock.timelock - BigInt(claimCutoffSecs);
+  if (maxNow > cutoffTs) {
+    const msg = `past claim cutoff: consensus max blockTime ${maxNow} > timelock - ${claimCutoffSecs}s (${cutoffTs})`;
+    if (!ignoreCutoff) {
+      throw new UserError(
+        `${msg}; refusing to reveal secret near refund deadline (pass --ignore-cutoff only for emergency retry after secret is already exposed)`
+      );
+    }
+    warnings.push(`WARNING [--ignore-cutoff]: ${msg}`);
+  }
+
+  // Priority fee estimation.
+  const priorityAccounts = [programIdB58, lock.escrowPdaB58];
+  const feeChoice = await resolveInitialPriorityFee(
+    client,
+    explicitPriorityFee,
+    maxPriorityFee,
+    priorityAccounts
+  );
+  const estFee = estimateTxFeeLamports(
+    computeUnits,
+    feeChoice.microLamports,
+    separateFeePayer ? 2 : 1
+  );
+
+  // Asset-specific pre-reveal checks (SPL freeze guard, ATA auto-create, Native SOL rent + escrow solvency).
+  const assetInfo = lookupAssetByMint(cluster, lock.mint);
+  let receiverAtaB58 = null;
+  let createAtaIx = null;
+  let vaultPdaB58 = null;
+  let stablecoinIssuerFreezeRisk = false;
+  let mintFreezeAuthority = null;
+
+  const feePayerSol = await client.getBalance(feePayerB58, { commitment });
+
+  if (lock.isNative) {
+    if (args.receiverAta !== undefined) {
+      throw new UserError("--receiver-ata must not be provided for Native SOL claim");
+    }
+    // Pre-reveal escrow_pda lamport solvency check!
+    if (
+      lock.lamports < lock.amount + lock.rentLamports ||
+      lock.lamports < lock.amount + ESCROW_RENT_LAMPORTS
+    ) {
+      throw new UserError(
+        `Native SOL escrow_pda lamports (${lock.lamports}) below amount (${lock.amount}) + escrow rent (rentLamports=${lock.rentLamports}, min=${ESCROW_RENT_LAMPORTS}); refusing before revealing secret`
+      );
+    }
+
+    const receiverSol = separateFeePayer
+      ? await client.getBalance(receiverB58, { commitment })
+      : feePayerSol;
+    if (receiverSol.lamports === 0n && lock.amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      throw new UserError(
+        `Native SOL claim amount ${lock.amount} < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports rent-exemption floor for zero-balance receiver ${receiverB58}; refusing before revealing secret`
+      );
+    }
+    assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
+
+    const receiverPostBalance =
+      (separateFeePayer ? receiverSol.lamports : feePayerSol.lamports - estFee) + lock.amount;
+    if (receiverPostBalance < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      throw new UserError(
+        `receiver post-claim SOL balance (${receiverPostBalance}) would be below ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports; refusing before revealing secret`
+      );
+    }
+  } else {
+    if (!assetInfo) {
+      throw new UserError(
+        `refusing claim: on-chain lock.mint ${encodePubkey(lock.mint)} is not allowlisted on ${cluster}`
+      );
+    }
+    const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdBuf, lockId);
+    vaultPdaB58 = encodePubkey(vaultPdaBuf);
+
+    const canonicalAta = findAssociatedTokenAddressSync(lock.receiver, lock.mint).pubkey;
+    const receiverTaBuf = args.receiverAta
+      ? parsePubkeyArg("--receiver-ata", args.receiverAta)
+      : canonicalAta;
+    receiverAtaB58 = encodePubkey(receiverTaBuf);
+
+    const [mintState, vaultState, receiverTaState] = await Promise.all([
+      client.getSplMintState(lock.mint, { commitment }),
+      client.getSplAccountState(vaultPdaB58, { commitment }),
+      client.getSplAccountState(receiverAtaB58, { commitment }),
+    ]);
+
+    if (mintState === null || !mintState.isInitialized) {
+      throw new UserError(
+        `SPL mint ${encodePubkey(lock.mint)} missing or uninitialized; refusing before revealing secret`
+      );
+    }
+    if (mintState.hasFreezeAuthority) {
+      stablecoinIssuerFreezeRisk = true;
+      mintFreezeAuthority = mintState.freezeAuthorityB58;
+      warnings.push(
+        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+      );
+    }
+
+    if (vaultState === null) {
+      throw new UserError(
+        `SPL vault PDA ${vaultPdaB58} does not exist; refusing before revealing secret`
+      );
+    }
+    if (vaultState.isFrozen) {
+      throw new UserError(
+        `refusing claim BEFORE revealing secret: SPL vault PDA ${vaultPdaB58} is FROZEN`
+      );
+    }
+    if (vaultState.state !== SplAccountState.Initialized) {
+      throw new UserError(
+        `refusing claim BEFORE revealing secret: SPL vault PDA ${vaultPdaB58} state is ${vaultState.stateName}, expected Initialized`
+      );
+    }
+    if (!vaultState.mint.equals(lock.mint) || !vaultState.owner.equals(lock.escrowPda)) {
+      throw new UserError(
+        `SPL vault PDA ${vaultPdaB58} mint/owner mismatch; refusing before revealing secret`
+      );
+    }
+    if (vaultState.amount < lock.amount) {
+      throw new UserError(
+        `SPL vault PDA ${vaultPdaB58} balance ${vaultState.amount} < lock.amount ${lock.amount}; refusing before revealing secret`
+      );
+    }
+
+    if (receiverTaState !== null) {
+      if (receiverTaState.isFrozen) {
+        throw new UserError(
+          `refusing claim BEFORE revealing secret: receiver token account ${receiverAtaB58} is FROZEN`
+        );
+      }
+      if (receiverTaState.state !== SplAccountState.Initialized) {
+        throw new UserError(
+          `refusing claim BEFORE revealing secret: receiver token account ${receiverAtaB58} state is ${receiverTaState.stateName}, expected Initialized`
+        );
+      }
+      if (!receiverTaState.owner.equals(lock.receiver)) {
+        throw new UserError(
+          `receiver token account ${receiverAtaB58} owner mismatch: expected ${receiverB58}, got ${encodePubkey(receiverTaState.owner)}`
+        );
+      }
+      if (!receiverTaState.mint.equals(lock.mint)) {
+        throw new UserError(
+          `receiver token account ${receiverAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(receiverTaState.mint)}`
+        );
+      }
+      assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
+    } else {
+      if (!receiverTaBuf.equals(canonicalAta)) {
+        throw new UserError(
+          `custom --receiver-ata ${receiverAtaB58} does not exist (only canonical ATA ${encodePubkey(canonicalAta)} can be auto-created); refusing before revealing secret`
+        );
+      }
+      const neededSol = ATA_RENT_LAMPORTS + estFee;
+      if (feePayerSol.lamports < neededSol) {
+        throw new UserError(
+          `receiver ATA ${receiverAtaB58} does not exist and fee payer lacks SOL for ATA rent + tx fee: have ${feePayerSol.lamports}, need at least ${neededSol} (ATA rent ${ATA_RENT_LAMPORTS} + fee ${estFee}); refusing before revealing secret`
+        );
+      }
+      assertFeePayerRentSafe(feePayerSol.lamports, ATA_RENT_LAMPORTS, estFee, "fee payer");
+      createAtaIx = buildCreateAtaIdempotentIx({
+        payer: feePayerBuf,
+        owner: lock.receiver,
+        mint: lock.mint,
+      });
+    }
+  }
+
+  const claimIx = buildClaimIx({
+    programId: programIdBuf,
+    lockId,
+    secret: secretBuf,
+    receiver: lock.receiver,
+    mint: lock.mint,
+    receiverTokenAccount: lock.isNative ? undefined : receiverAtaB58,
+    receiverWritable: lock.isNative ? true : false,
+  });
+
+  const signers = separateFeePayer ? [feePayerKp, receiverKp] : [receiverKp];
+  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+  const exec = await executeSignedTransaction(ctx, {
+    client,
+    send,
+    feePayer: feePayerBuf,
+    signers,
+    skipRemoteSimulation: true, // NEVER simulate Claim remotely (dry-run zero leak + --send no single-RPC veto)!
+    redactSecretLogs: true,
+    emitSignedTxOnDryRun: emitSignedTx,
+    initialPriorityFee: feeChoice.microLamports,
+    maxPriorityFee,
+    maxAttempts,
+    confirmCommitment: commitment,
+    confirmTimeoutMs,
+    confirmPollMs,
+    buildInstructions: ({ priorityFeeMicroLamports }) => {
+      const instructions = [
+        buildSetComputeUnitLimitIx(computeUnits),
+        buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+      ];
+      if (createAtaIx) instructions.push(createAtaIx);
+      instructions.push(claimIx);
+      return instructions;
+    },
+    checkSettledOnRetry: makeSettledChecker({
+      client,
+      programIdB58,
+      lockId,
+      targetCommitment: commitment,
+      evalState: (current) => {
+        if (current === null) return { settled: false };
+        if (current.status === LockStatus.Claimed) return { settled: true };
+        if (current.status === LockStatus.Refunded) {
+          throw new UserError("lock was refunded on-chain while retrying Claim");
+        }
+        return { settled: false };
+      },
+      confirmTimeoutMs,
+      confirmPollMs,
+      sleepFn,
+    }),
+    onBeforeRetry: async () => {
+      const retryClock = await client.getConsensusClock({ commitment });
+      const retryMaxNow = BigInt(retryClock.maxUnixTimestamp ?? retryClock.unixTimestamp);
+      if (retryMaxNow >= lock.timelock) {
+        throw new UserError("lock expired while retrying Claim; aborting");
+      }
+      if (!ignoreCutoff && retryMaxNow > cutoffTs) {
+        throw new UserError(
+          `past claim cutoff while retrying Claim: consensus max blockTime ${retryMaxNow} > ${cutoffTs}; aborting`
+        );
+      }
+    },
+  });
+
+  if (emitSignedTx) {
+    const stderr = (ctx && ctx.stderr) || process.stderr;
+    stderr.write(
+      "warning: --emit-signed-tx writes the signed Claim tx (containing the swap secret) to stdout; do not log or redirect it\n"
+    );
+  }
+
+  const sanitizedSimulation =
+    exec.simulation && Array.isArray(exec.simulation.logs)
+      ? { ...exec.simulation, logs: redactProgramDataLogs(exec.simulation.logs) }
+      : exec.simulation;
+
+  const out = {
+    dryRun: exec.dryRun,
+    sent: exec.sent,
+    confirmed: exec.confirmed,
+    cluster,
+    action: "claim",
+    program: formatProgramInfo(programInfo),
+    consensusClock: formatClock(clock),
+    lockId: lockIdHex,
+    escrowPda: lock.escrowPdaB58,
+    vaultPda: vaultPdaB58,
+    asset: assetInfo ? assetInfo.asset : "sol",
+    symbol: assetInfo ? assetInfo.symbol : "SOL",
+    mint: encodePubkey(lock.mint),
+    receiver: receiverB58,
+    feePayer: feePayerB58,
+    receiverReadonlySigner: !lock.isNative && separateFeePayer,
+    receiverAta: receiverAtaB58,
+    autoCreateAta: createAtaIx !== null,
+    amountUnits: lock.amount.toString(),
+    amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
+    timelock: lock.timelock.toString(),
+    lockAddr: lock.lockAddr.toString("hex"),
+    secretHash,
+    computeUnits,
+    signature: exec.signature,
+    txBase64: emitSignedTx && exec.signed ? exec.signed.base64 : null,
+    txBase64Redacted: !emitSignedTx,
+    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+    instructionCount: createAtaIx ? 4 : 3,
+    recentBlockhash: exec.recentBlockhash,
+    lastValidBlockHeight: exec.lastValidBlockHeight,
+    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+    priorityFeeSource: feeChoice.source,
+    simulation: sanitizedSimulation,
+    attempts: exec.attempts,
+    attemptHistory: exec.attemptHistory,
+    stablecoinIssuerFreezeRisk,
+    mintFreezeAuthority,
+    warnings,
+  };
+
+  if (exec.settledViaStateCheck) {
+    out.settledViaStateCheck = true;
+    out.confirmationCommitment = exec.confirmationCommitment;
+  }
+
+  if (!emitSignedTx) {
+    out.note =
+      "txBase64 is redacted because a signed Claim tx carries the swap secret in cleartext; pass --emit-signed-tx on non-file stdout if needed";
+  }
+
+  return out;
+}
+
+/**
+ * 8. `refund`: build, simulate (dummy-signed on dry-run; live-signed on `--send`), and
+ * (only with `--send`) broadcast `[SetComputeUnitPrice, Refund, (optional Close if --and-close)]`.
+ */
+async function refund(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const send = Boolean(args.send);
+  const andClose = Boolean(args.andClose);
+  const maxAttempts = parseSafeUint(
+    "--max-attempts",
+    args.maxAttempts !== undefined ? args.maxAttempts : DEFAULT_MAX_SEND_ATTEMPTS,
+    { min: 1, max: 10 }
+  );
+
+  const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
+  const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
+  const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+
+  const senderKp = loadKeypair(resolveKeyPathArg(args), fsMod);
+  const senderBuf = senderKp.publicKey32;
+  const senderB58 = encodePubkey(senderBuf);
+
+  const client = buildRpcClient(ctx, args, cluster, {
+    maxPriorityFeeMicroLamports: maxPriorityFee,
+  });
+
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  if (programInfo.warning) warnings.push(programInfo.warning);
+
+  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+  if (lock === null) {
+    throw new UserError(`escrow lock ${lockIdHex} does not exist on-chain`);
+  }
+  assertLockMatchesParams(lock, parsedParams);
+
+  if (!senderBuf.equals(lock.sender)) {
+    throw new UserError(
+      `key mismatch: --key pubkey ${senderB58} is not lock.sender (${encodePubkey(lock.sender)})`
+    );
+  }
+  if (lock.status !== LockStatus.Open) {
+    throw new UserError(
+      `refusing refund: lock ${lockIdHex} status is ${lock.statusName}, expected Open`
+    );
+  }
+
+  // Maturity gate using conservative minUnixTimestamp: minNow >= lock.timelock
+  const clock = await client.getConsensusClock({ commitment });
+  const minNow = BigInt(clock.minUnixTimestamp ?? clock.unixTimestamp);
+  if (minNow < lock.timelock) {
+    throw new UserError(
+      `too early to refund: consensus min blockTime ${minNow} < timelock ${lock.timelock} (${lock.timelock - minNow}s remaining)`
+    );
+  }
+
+  const assetInfo = lookupAssetByMint(cluster, lock.mint);
+  let senderAtaB58 = null;
+  let vaultPdaB58 = null;
+  let stablecoinIssuerFreezeRisk = false;
+  let mintFreezeAuthority = null;
+
+  if (lock.isNative) {
+    if (args.senderAta !== undefined) {
+      throw new UserError("--sender-ata must not be provided for Native SOL refund");
+    }
+  } else {
+    if (!assetInfo) {
+      throw new UserError(
+        `refusing refund: on-chain lock.mint ${encodePubkey(lock.mint)} is not allowlisted on ${cluster}`
+      );
+    }
+    const { pubkey: vaultPdaBuf } = deriveVaultPda(programIdBuf, lockId);
+    vaultPdaB58 = encodePubkey(vaultPdaBuf);
+
+    const derivedAta = findAssociatedTokenAddressSync(lock.sender, lock.mint).pubkey;
+    const senderTaBuf = args.senderAta
+      ? parsePubkeyArg("--sender-ata", args.senderAta)
+      : derivedAta;
+    senderAtaB58 = encodePubkey(senderTaBuf);
+
+    const [mintState, vaultState, senderTaState] = await Promise.all([
+      client.getSplMintState(lock.mint, { commitment }),
+      client.getSplAccountState(vaultPdaB58, { commitment }),
+      client.getSplAccountState(senderAtaB58, { commitment }),
+    ]);
+
+    if (mintState === null || !mintState.isInitialized) {
+      throw new UserError(`SPL mint ${encodePubkey(lock.mint)} missing or uninitialized`);
+    }
+    if (mintState.hasFreezeAuthority) {
+      stablecoinIssuerFreezeRisk = true;
+      mintFreezeAuthority = mintState.freezeAuthorityB58;
+      warnings.push(
+        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+      );
+    }
+    if (vaultState === null) {
+      throw new UserError(`SPL vault PDA ${vaultPdaB58} does not exist`);
+    }
+    if (vaultState.isFrozen) {
+      throw new UserError(`refusing refund: SPL vault PDA ${vaultPdaB58} is FROZEN`);
+    }
+    if (vaultState.state !== SplAccountState.Initialized) {
+      throw new UserError(
+        `refusing refund: SPL vault PDA ${vaultPdaB58} state is ${vaultState.stateName}, expected Initialized`
+      );
+    }
+    if (!vaultState.mint.equals(lock.mint) || !vaultState.owner.equals(lock.escrowPda)) {
+      throw new UserError(
+        `refusing refund: SPL vault PDA ${vaultPdaB58} mint/owner mismatch`
+      );
+    }
+    if (vaultState.amount < lock.amount) {
+      throw new UserError(
+        `refusing refund: SPL vault PDA ${vaultPdaB58} balance ${vaultState.amount} < lock.amount ${lock.amount}`
+      );
+    }
+    if (senderTaState === null) {
+      throw new UserError(`sender token account ${senderAtaB58} does not exist`);
+    }
+    if (senderTaState.isFrozen) {
+      throw new UserError(`refusing refund: sender token account ${senderAtaB58} is FROZEN`);
+    }
+    if (senderTaState.state !== SplAccountState.Initialized) {
+      throw new UserError(
+        `refusing refund: sender token account ${senderAtaB58} state is ${senderTaState.stateName}, expected Initialized`
+      );
+    }
+    if (!senderTaState.owner.equals(lock.sender)) {
+      throw new UserError(
+        `sender token account ${senderAtaB58} owner mismatch: expected ${senderB58}, got ${encodePubkey(senderTaState.owner)}`
+      );
+    }
+    if (!senderTaState.mint.equals(lock.mint)) {
+      throw new UserError(
+        `sender token account ${senderAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(senderTaState.mint)}`
+      );
+    }
+  }
+
+  const [feeChoice, senderSol] = await Promise.all([
+    resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
+      programIdB58,
+      lock.escrowPdaB58,
+    ]),
+    client.getBalance(senderB58, { commitment }),
+  ]);
+
+  const estFee = estimateTxFeeLamports(
+    andClose ? DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE : DEFAULT_REFUND_CU_ESTIMATE,
+    feeChoice.microLamports,
+    1
+  );
+  assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
+
+  const refundIx = buildRefundIx({
+    programId: programIdBuf,
+    lockId,
+    sender: lock.sender,
+    mint: lock.mint,
+    senderTokenAccount: lock.isNative ? undefined : senderAtaB58,
+  });
+  const closeIx = andClose
+    ? buildCloseIx({ programId: programIdBuf, lockId, sender: lock.sender })
+    : null;
+
+  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+  const stderr = (ctx && ctx.stderr) || process.stderr;
+
+  const exec = await executeSignedTransaction(ctx, {
+    client,
+    send,
+    feePayer: senderBuf,
+    signers: [senderKp],
+    initialPriorityFee: feeChoice.microLamports,
+    maxPriorityFee,
+    maxAttempts,
+    confirmCommitment: commitment,
+    confirmTimeoutMs,
+    confirmPollMs,
+    buildInstructions: ({ priorityFeeMicroLamports }) => {
+      const instructions = [buildSetComputeUnitPriceIx(priorityFeeMicroLamports), refundIx];
+      if (closeIx) instructions.push(closeIx);
+      return instructions;
+    },
+    checkSettledOnRetry: makeSettledChecker({
+      client,
+      programIdB58,
+      lockId,
+      targetCommitment: commitment,
+      evalState: (current) => {
+        if (current === null) {
+          return { settled: andClose };
+        }
+        if (current.status === LockStatus.Refunded) {
+          if (andClose) {
+            const msg =
+              "WARNING: lock is already Refunded on-chain, but escrow_pda is NOT yet Closed (--and-close incomplete); run `close` to reclaim rent";
+            warnings.push(msg);
+            stderr.write(msg + "\n");
+            throw new UserError(msg);
+          }
+          return { settled: true };
+        }
+        if (current.status === LockStatus.Claimed) {
+          throw new UserError("lock was claimed on-chain while retrying Refund");
+        }
+        return { settled: false };
+      },
+      confirmTimeoutMs,
+      confirmPollMs,
+      sleepFn,
+    }),
+  });
+
+  const out = {
+    dryRun: exec.dryRun,
+    sent: exec.sent,
+    confirmed: exec.confirmed,
+    cluster,
+    action: "refund",
+    andClose,
+    instructionCount: closeIx ? 3 : 2,
+    program: formatProgramInfo(programInfo),
+    consensusClock: formatClock(clock),
+    lockId: lockIdHex,
+    escrowPda: lock.escrowPdaB58,
+    vaultPda: vaultPdaB58,
+    asset: assetInfo ? assetInfo.asset : "sol",
+    symbol: assetInfo ? assetInfo.symbol : "SOL",
+    mint: encodePubkey(lock.mint),
+    sender: senderB58,
+    senderAta: senderAtaB58,
+    amountUnits: lock.amount.toString(),
+    amount: assetInfo ? formatUnits(lock.amount, assetInfo.decimals) : null,
+    timelock: lock.timelock.toString(),
+    signature: exec.signature,
+    txBase64: exec.signed ? exec.signed.base64 : null,
+    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+    recentBlockhash: exec.recentBlockhash,
+    lastValidBlockHeight: exec.lastValidBlockHeight,
+    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+    priorityFeeSource: feeChoice.source,
+    simulation: exec.simulation,
+    attempts: exec.attempts,
+    attemptHistory: exec.attemptHistory,
+    stablecoinIssuerFreezeRisk,
+    mintFreezeAuthority,
+    warnings,
+  };
+  if (exec.settledViaStateCheck) {
+    out.settledViaStateCheck = true;
+    out.confirmationCommitment = exec.confirmationCommitment;
+  }
+  return out;
+}
+
+/**
+ * 9. `close`: build, simulate (dummy-signed on dry-run; live-signed on `--send`), and
+ * (only with `--send`) broadcast `[SetComputeUnitPrice, Close]`, reclaiming 100% of remaining
+ * `escrow_pda` lamports to `sender`.
+ */
+async function close(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const send = Boolean(args.send);
+  const maxAttempts = parseSafeUint(
+    "--max-attempts",
+    args.maxAttempts !== undefined ? args.maxAttempts : DEFAULT_MAX_SEND_ATTEMPTS,
+    { min: 1, max: 10 }
+  );
+
+  const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
+  const { buf: programIdBuf, b58: programIdB58 } = validateProgramIdArg(args, env);
+  const { lockId, lockIdHex, parsedParams } = parseLockQuery(args, cluster);
+
+  const senderKp = loadKeypair(resolveKeyPathArg(args), fsMod);
+  const senderBuf = senderKp.publicKey32;
+  const senderB58 = encodePubkey(senderBuf);
+
+  const client = buildRpcClient(ctx, args, cluster, {
+    maxPriorityFeeMicroLamports: maxPriorityFee,
+  });
+
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  if (programInfo.warning) warnings.push(programInfo.warning);
+
+  const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
+  if (lock === null) {
+    throw new UserError(
+      `escrow lock ${lockIdHex} does not exist on-chain (already closed or never initialized)`
+    );
+  }
+  assertLockMatchesParams(lock, parsedParams);
+
+  if (!senderBuf.equals(lock.sender)) {
+    throw new UserError(
+      `key mismatch: --key pubkey ${senderB58} is not lock.sender (${encodePubkey(lock.sender)}); only sender can close escrow_pda`
+    );
+  }
+  if (lock.status !== LockStatus.Claimed && lock.status !== LockStatus.Refunded) {
+    throw new UserError(
+      `refusing close: lock ${lockIdHex} status is ${lock.statusName} (must be Claimed or Refunded; never close an Open lock)`
+    );
+  }
+
+  const [feeChoice, senderSol] = await Promise.all([
+    resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
+      programIdB58,
+      lock.escrowPdaB58,
+    ]),
+    client.getBalance(senderB58, { commitment }),
+  ]);
+
+  const estFee = estimateTxFeeLamports(DEFAULT_CLOSE_CU_ESTIMATE, feeChoice.microLamports, 1);
+  assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
+
+  const closeIx = buildCloseIx({
+    programId: programIdBuf,
+    lockId,
+    sender: lock.sender,
+  });
+
+  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, args);
+  const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+  const exec = await executeSignedTransaction(ctx, {
+    client,
+    send,
+    feePayer: senderBuf,
+    signers: [senderKp],
+    initialPriorityFee: feeChoice.microLamports,
+    maxPriorityFee,
+    maxAttempts,
+    confirmCommitment: commitment,
+    confirmTimeoutMs,
+    confirmPollMs,
+    buildInstructions: ({ priorityFeeMicroLamports }) => [
+      buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+      closeIx,
+    ],
+    checkSettledOnRetry: makeSettledChecker({
+      client,
+      programIdB58,
+      lockId,
+      targetCommitment: commitment,
+      evalState: (current) => ({ settled: current === null }),
+      confirmTimeoutMs,
+      confirmPollMs,
+      sleepFn,
+    }),
+  });
+
+  const out = {
+    dryRun: exec.dryRun,
+    sent: exec.sent,
+    confirmed: exec.confirmed,
+    cluster,
+    action: "close",
+    program: formatProgramInfo(programInfo),
+    lockId: lockIdHex,
+    escrowPda: lock.escrowPdaB58,
+    previousStatus: lock.statusName,
+    sender: senderB58,
+    escrowLamportsReclaimed: lock.lamports.toString(),
+    signature: exec.signature,
+    txBase64: exec.signed ? exec.signed.base64 : null,
+    txBytesLength: exec.signed ? exec.signed.txBytes.length : null,
+    recentBlockhash: exec.recentBlockhash,
+    lastValidBlockHeight: exec.lastValidBlockHeight,
+    priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+    maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+    priorityFeeSource: feeChoice.source,
+    simulation: exec.simulation,
+    attempts: exec.attempts,
+    attemptHistory: exec.attemptHistory,
+    warnings,
+  };
+  if (exec.settledViaStateCheck) {
+    out.settledViaStateCheck = true;
+    out.confirmationCommitment = exec.confirmationCommitment;
+  }
+  return out;
+}
+
+/**
+ * 10. `check-program`: standalone dual-RPC cluster identity + program immutability verification.
+ */
+async function checkProgram(ctx, args) {
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const { b58: programIdB58 } = validateProgramIdArg(args, env);
+
+  const client = buildRpcClient(ctx, args, cluster);
+  const clusterInfo = await client.verifyCluster();
+  const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
+  if (programInfo.warning) warnings.push(programInfo.warning);
+
+  return {
+    cluster: clusterInfo.cluster,
+    genesisHash: clusterInfo.genesisHash,
+    endpoints: clusterInfo.endpoints.map(redactEndpointUrl),
+    commitment: cluster === "mainnet-beta" ? "finalized" : commitment,
+    ...formatProgramInfo(programInfo),
+    warnings,
+  };
+}
+
+// ------------------------------------------------------------------ CLI Parsing & Dispatch
+
+const RPC_FLAGS = {
+  cluster: "v",
+  rpc: "m", // repeatable or comma-separated
+  "rpc-2": "v",
+  "rpc-fallback": "v",
+  "allow-single-rpc": "b",
+  commitment: "v",
+};
+
+const LOCK_QUERY_FLAGS = {
+  "program-id": "v",
+  "lock-id": "v",
+  sender: "v",
+  receiver: "v",
+  asset: "v",
+  "amount-units": "v",
+  "lock-addr": "v",
+  timelock: "v",
+};
+
+const TX_SEND_FLAGS = {
+  "priority-fee": "v",
+  "max-priority-fee": "v",
+  "max-attempts": "v",
+  "confirm-timeout-secs": "v",
+  "confirm-poll-ms": "v",
+  send: "b",
+};
+
+const SPECS = nullProtoMap({
+  keygen: Object.freeze({ flags: nullProtoMap({ out: "v", force: "b" }) }),
+  address: Object.freeze({ flags: nullProtoMap({ key: "v", "key-file": "v" }) }),
+  balance: Object.freeze({
+    flags: nullProtoMap({ ...RPC_FLAGS, address: "v", key: "v", "key-file": "v", asset: "v" }),
+    positional: "address",
+  }),
+  status: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...LOCK_QUERY_FLAGS,
+      "claim-cutoff-secs": "v",
+      "print-secret": "b",
+    }),
+  }),
+  watch: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...LOCK_QUERY_FLAGS,
+      "claim-cutoff-secs": "v",
+      "print-secret": "b",
+      "interval-secs": "v",
+      "poll-ms": "v",
+      "timeout-secs": "v",
+      "max-polls": "v",
+      "max-consecutive-errors": "v",
+    }),
+  }),
+  lock: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...TX_SEND_FLAGS,
+      key: "v",
+      "key-file": "v",
+      "program-id": "v",
+      receiver: "v",
+      asset: "v",
+      "amount-units": "v",
+      "lock-addr": "v",
+      timelock: "v",
+      "sender-ata": "v",
+      "min-lock-secs": "v",
+    }),
+  }),
+  claim: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...LOCK_QUERY_FLAGS,
+      ...TX_SEND_FLAGS,
+      key: "v",
+      "key-file": "v",
+      "fee-payer-key": "v",
+      "secret-file": "v",
+      "receiver-ata": "v",
+      "compute-units": "v",
+      "claim-cutoff-secs": "v",
+      "ignore-cutoff": "b",
+      "emit-signed-tx": "b",
+    }),
+  }),
+  refund: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...LOCK_QUERY_FLAGS,
+      ...TX_SEND_FLAGS,
+      key: "v",
+      "key-file": "v",
+      "sender-ata": "v",
+      "and-close": "b",
+    }),
+  }),
+  close: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...LOCK_QUERY_FLAGS,
+      ...TX_SEND_FLAGS,
+      key: "v",
+      "key-file": "v",
+    }),
+  }),
+  "check-program": Object.freeze({
+    flags: nullProtoMap({ ...RPC_FLAGS, "program-id": "v" }),
+  }),
+});
+
+const COMMANDS = nullProtoMap({
+  keygen,
+  address,
+  balance,
+  status,
+  watch,
+  lock,
+  claim,
+  refund,
+  close,
+  "check-program": checkProgram,
+});
+
+const camel = (s) => s.replace(/-([a-z0-9])/g, (_, c) => c.toUpperCase());
+
+function formatHelp() {
+  return [
+    "No1d Swap — Solana HTLC Off-Chain CLI (fail-closed, dry-run by default)",
+    "",
+    "Usage:",
+    "  node sol/scripts/live.js <command> [flags]",
+    "",
+    "Commands:",
+    "  keygen          Generate a fresh Ed25519 Solana JSON keypair (mode 0600, atomic --force overwrite)",
+    "  address         Print canonical Base58 public key for --key FILE",
+    "  balance         Dual-RPC SOL balance (+ optional --asset usdt|usdc ATA balance & frozen status)",
+    "  status          Dual-RPC consensus clock, program immutability, escrow lock, SPL vault & reveal status",
+    "  watch           Poll dual-RPC getEscrowLock until Claimed (Poseidon2b-verified), Refunded, or timeout",
+    "  lock            Simulate non-broadcastable dry-run or (--send) broadcast InitLock (SOL / USDT / USDC)",
+    "  claim           Local pre-reveal verify (zero remote secret on dry-run) or (--send) parallel broadcast Claim",
+    "  refund          Simulate non-broadcastable dry-run or (--send) broadcast Refund (optional --and-close)",
+    "  close           Simulate non-broadcastable dry-run or (--send) broadcast Close to reclaim escrow_pda rent",
+    "  check-program   Verify dual-RPC cluster genesis hash and HTLC program immutability",
+    "",
+    "Common flags:",
+    "  --cluster devnet|mainnet-beta   Target Solana cluster (default: devnet)",
+    "  --rpc URL [--rpc URL2]          Dual-RPC endpoints (or SOL_RPC_URL / SOL_RPC_URL_2 / SOL_RPC_URLS)",
+    "  --program-id BASE58             HTLC program ID (or SOL_HTLC_PROGRAM_ID; required on mainnet-beta)",
+    "  --send                          Sign and broadcast transaction",
+    "  --max-priority-fee MICROLAMP    Priority fee ceiling in microLamports/CU (default: 100000)",
+    "",
+    "Safety rules:",
+    "  - NEVER pass swap secrets on argv (--secret/--preimage/--s/--x are refused); use --secret-file or stdin.",
+    "  - Dry-run claim NEVER transmits secret or live-signed tx to any remote RPC.",
+    "  - Dry-run lock/refund/close simulate only non-broadcastable dummy-signed transactions.",
+    "  - Durable nonces (--durable-nonce / --nonce-account) are forbidden (audit INFO-1).",
+    "  - Arbitrary --mint and SPL Token-2022 are rejected; use --asset sol|usdt|usdc.",
+  ].join("\n");
+}
+
+function assertNotForbiddenFlag(rawName) {
+  if (/^(secret|preimage|revealed-secret|s|x)$/.test(rawName)) {
+    throw new UserError(
+      "the swap secret is never accepted on the command line (argv leaks via ps/history): use --secret-file FILE or pipe it on non-TTY stdin"
+    );
+  }
+  if (/^(durable-nonce|nonce-account|nonce|nonce-authority)$/.test(rawName)) {
+    throw new UserError(
+      `--${rawName} is forbidden (audit INFO-1): durable nonces must NEVER be used for HTLC transactions; always use a fresh getLatestBlockhash`
+    );
+  }
+  if (rawName === "mint" || rawName === "token-program") {
+    throw new UserError(
+      `--${rawName} is forbidden: arbitrary mints and custom token programs (including Token-2022) are rejected; use --asset sol|usdt|usdc`
+    );
+  }
+}
+
+function parseArgs(argv) {
+  if (!Array.isArray(argv)) {
+    throw new UserError("argv must be an Array");
+  }
+  if (argv.length === 0) {
+    throw new UserError(`usage: node sol/scripts/live.js <${Object.keys(SPECS).join("|")}> [flags]`);
+  }
+
+  // Scan ALL tokens for forbidden secret/nonce/mint flags first so they fail closed regardless of position.
+  for (const tok of argv) {
+    if (typeof tok !== "string") continue;
+    if (tok.startsWith("--")) {
+      const body = tok.slice(2);
+      const eq = body.indexOf("=");
+      const name = (eq >= 0 ? body.slice(0, eq) : body).toLowerCase();
+      assertNotForbiddenFlag(name);
+    } else if (/^-[sx](=|$)/i.test(tok)) {
+      assertNotForbiddenFlag(tok.slice(1, 2).toLowerCase());
+    }
+  }
+
+  if (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+    return { command: "help", args: {} };
+  }
+
+  const [command, ...rest] = argv;
+  if (!Object.prototype.hasOwnProperty.call(SPECS, command)) {
+    throw new UserError(
+      `unknown command "${command}"; expected one of: ${Object.keys(SPECS).join(", ")}`
+    );
+  }
+
+  if (rest.includes("--help") || rest.includes("-h")) {
+    return { command: "help", args: { topic: command } };
+  }
+
+  const spec = SPECS[command];
+  const args = {};
+  const seenFlags = new Set();
+
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    if (tok.startsWith("--")) {
+      const body = tok.slice(2);
+      const eq = body.indexOf("=");
+      const name = eq >= 0 ? body.slice(0, eq) : body;
+      const inlineVal = eq >= 0 ? body.slice(eq + 1) : undefined;
+      assertNotForbiddenFlag(name.toLowerCase());
+
+      if (!Object.prototype.hasOwnProperty.call(spec.flags, name)) {
+        throw new UserError(`unknown flag --${name} for "${command}"`);
+      }
+      const kind = spec.flags[name];
+
+      if (kind !== "m") {
+        if (seenFlags.has(name)) {
+          throw new UserError(`duplicate flag --${name} for "${command}"`);
+        }
+        seenFlags.add(name);
+      }
+
+      if (kind === "b") {
+        if (inlineVal !== undefined) {
+          throw new UserError(`boolean flag --${name} does not take a value`);
+        }
+        args[camel(name)] = true;
+      } else {
+        let v = inlineVal;
+        if (v === undefined) {
+          v = rest[++i];
+          if (v === undefined || v.startsWith("--")) {
+            throw new UserError(`--${name} requires a value`);
+          }
+        }
+        if (v.trim().length === 0) {
+          throw new UserError(`--${name} requires a non-empty value`);
+        }
+        if (kind === "m") {
+          const items = v
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (items.length === 0) {
+            throw new UserError(`--${name} requires a non-empty value`);
+          }
+          if (!args.rpcList) args.rpcList = [];
+          args.rpcList.push(...items);
+        } else {
+          args[camel(name)] = v;
+        }
+      }
+    } else if (spec.positional && args[spec.positional] === undefined) {
+      args[spec.positional] = tok;
+    } else {
+      throw new UserError(`unexpected argument "${tok}" for "${command}"`);
+    }
+  }
+
+  return { command, args };
+}
+
+/**
+ * Programmatic CLI entrypoint (100% testable offline with injected I/O & fetch).
+ */
+async function runCli(argv, opts = {}) {
+  const stdout = opts.stdout || process.stdout;
+  const stderr = opts.stderr || process.stderr;
+  const ctx = {
+    fetchFn: opts.fetchFn,
+    rpcClient: opts.rpcClient,
+    stdin: opts.stdin,
+    stdinIsTTY: opts.stdinIsTTY,
+    stdout,
+    stderr,
+    env: opts.env || process.env,
+    nowFn: opts.nowFn || Date.now,
+    sleepFn: opts.sleepFn || defaultSleep,
+    fs: opts.fs || nodeFs,
+    confirmTimeoutMs: opts.confirmTimeoutMs,
+    confirmPollMs: opts.confirmPollMs,
+  };
+  if (Object.prototype.hasOwnProperty.call(opts, "stdoutStat")) {
+    ctx.stdoutStat = opts.stdoutStat;
+  }
+
+  const { command, args } = parseArgs(argv);
+  if (command === "help") {
+    const text = formatHelp();
+    stdout.write(text + "\n");
+    return { help: true, text };
+  }
+
+  const result = await COMMANDS[command](ctx, args);
+  stdout.write(jsonOut(result) + "\n");
+  return result;
+}
+
+module.exports = {
+  // Entrypoint & parser
+  runCli,
+  parseArgs,
+  formatHelp,
+
+  // Commands
+  keygen,
+  address,
+  balance,
+  status,
+  watch,
+  lock,
+  claim,
+  refund,
+  close,
+  checkProgram,
+
+  // Guards & helpers
+  UserError,
+  loadKeypair,
+  readSecret,
+  resolveAsset,
+  lookupAssetByMint,
+  assertStdoutNotFile,
+  assertFeePayerRentSafe,
+  redactProgramDataLogs,
+  sanitizeClaimErrorText,
+  estimateTxFeeLamports,
+  formatUnits,
+  jsonOut,
+
+  // Constants
+  DEFAULT_CLUSTER,
+  MIN_LOCK_SECS,
+  DEFAULT_CLAIM_CUTOFF_SECS,
+  DEFAULT_COMPUTE_UNITS,
+  DEFAULT_LOCK_CU_ESTIMATE,
+  DEFAULT_REFUND_CU_ESTIMATE,
+  DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE,
+  DEFAULT_CLOSE_CU_ESTIMATE,
+  MIN_CLAIM_COMPUTE_UNITS,
+  SOLANA_MAX_COMPUTE_UNITS,
+  DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS,
+  DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS,
+  DEFAULT_MAX_SEND_ATTEMPTS,
+  DEFAULT_WATCH_MAX_CONSECUTIVE_ERRORS,
+  ATA_RENT_LAMPORTS,
+  BASE_TX_FEE_LAMPORTS,
+  MAX_STDIN_SECRET_BYTES,
+  DEFAULT_RPC_ENDPOINTS,
+  CLUSTER_ASSETS,
+};
+
+if (require.main === module) {
+  runCli(process.argv.slice(2)).catch((e) => {
+    const msg = e instanceof UserError ? e.message : (e && e.message) || String(e);
+    process.stderr.write(`error: ${msg}\n`);
+    process.exit(1);
+  });
+}
