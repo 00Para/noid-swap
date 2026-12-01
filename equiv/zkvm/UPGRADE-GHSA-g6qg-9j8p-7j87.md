@@ -86,7 +86,7 @@ Update the three `Cargo.toml` manifests to require `>= 3.1.0, < 4` (forbidding d
    risc0-zkvm = { version = ">= 3.1.0, < 4", default-features = false, features = ["std"] }
    ```
 
-*(Optional — see §3: if bundling the `clmul32` + `risc0_zkvm::sha::Impl::hash_bytes` guest speedup into the same ImageID rotation, apply those guest changes before Step 4 so `EQUIV_IMAGE_ID` only rotates once.)*
+> **ImageID divergence notice:** The §3 guest optimizations (`clmul32` + nibble LUTs + `risc0_zkvm::sha::Impl::hash_bytes`) are **already landed in this tree**, so a non-stub guest ELF build has already diverged from the legacy `3.0.6` pin `7e9d8477...6187`. Consequently, non-stub `image_id_is_the_pinned_one` and `swap-cli --receipt` rehearsals will intentionally fail with `ImageIdMismatch` until Steps 4–5 below rebuild the reproducible `>= 3.1.0` guest and rotate the pin once.
 
 ### Step 3 — Update Both Lockfiles and Audit Resolved Versions
 
@@ -128,11 +128,11 @@ Have a second independent builder run `EQUIV_REPRODUCIBLE=1 cargo run --release 
 
 ### Step 5 — Rotate Pinned ImageID Constants
 
-Update both pinned constants to `NEW_IMAGE_ID`:
+Update all pinned ImageID references to `NEW_IMAGE_ID`:
 1. `equiv/zkvm/host/src/tests.rs`: `const IMAGE_ID_HEX: &str = "<NEW_IMAGE_ID>";`
 2. `swap-cli/src/params.rs`: `pub const EQUIV_IMAGE_ID: [u8; 32] = [ ... ];` (exact 32 bytes of `NEW_IMAGE_ID`, replacing `7e9d8477...6187`).
-
-*(Note: verify RISC Zero 3.1.x release notes for any changes to succinct zero-knowledge guarantees and conjectured security bits, and update `equiv/README.md` §5–§7 accordingly.)*
+3. `btc/test/live.test.js`: update the mock `equiv-prove` hardcoded ImageID pin to `<NEW_IMAGE_ID>`.
+4. `equiv/README.md`: update the documented reproducible ImageID and §5–§7 cycle/security notes (verify RISC Zero 3.1.x release notes for any changes to succinct zero-knowledge guarantees and conjectured security bits).
 
 ### Step 6 — Purge All `< 3.1.0` Receipts (`proof_pool` & Local Caches)
 
@@ -168,57 +168,51 @@ equiv/zkvm/target/release/equiv-prove verify stock "$H" "$A_STOCK" /tmp/zkvm-3.1
 EQUIV_REPRODUCIBLE=1 EQUIV_RECEIPT_DIR=/tmp/zkvm-3.1-out \
   cargo test --release --manifest-path equiv/zkvm/Cargo.toml -- --nocapture
 
-# 4. Run full swap-cli tests & end-to-end `swap-cli new-bob --receipt <file> --equiv-prove <bin>`
+# 4. Run full swap-cli tests, BTC live tests, and end-to-end `swap-cli new-bob --receipt <file> --equiv-prove <bin>`
 #    against a fresh rehearsal bundle + fresh 3.1.x receipt to confirm subprocess parsing & ImageID pin match.
 cargo test --manifest-path swap-cli/Cargo.toml
+node --test btc/test/live.test.js
 ```
 
 Confirm also that `equiv-prove verify` rejects an archived `3.0.6` receipt (incompatible verifier / seal rejection) and that `equiv-prove prove` refuses if `RISC0_SERVER_PATH` is explicitly pointed at an old `3.0.6` `r0vm`.
 
 ---
 
-## 3. Concrete Guest Cycle Optimization Roadmap
+## 3. Concrete Guest Cycle Optimization (IMPLEMENTED)
 
-### Baseline Cycle Anatomy (From Measured `r0vm` 3.0.6 Data in `equiv/README.md` §6)
+**Implementation status:** **BOTH** the Poseidon2b `clmul32` + factored MDS + 6 fixed-constant nibble LUT + flat-basis pipelining optimization (`equiv/portable/src/{basis_tables.rs, constants.rs, lib.rs}`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero dependencies) **AND** the RISC Zero SHA-256 precompile hook (`equiv/zkvm/core/src/lib.rs::run_with_sha256` + `equiv/zkvm/methods/guest/src/main.rs` calling `risc0_zkvm::sha::Impl::hash_bytes`) are **IMPLEMENTED and verified offline** against `vendor/parano1d` and the real compiled `riscv32im-risc0-zkvm-elf` guest binary on local `r0vm`.
 
-Real measured RV32IM user cycles on the current guest (`equiv/zkvm/methods/guest/src/main.rs` -> `equiv_guest_core::run` -> `equiv_portable::statement`):
+### Baseline vs Implemented Measurements (Real RV32IM `r0vm` & Native Host)
 
-| Variant | Permutations | SHA-256 Blocks | Measured User Cycles | Segments (`po2=20` / `po2=18`) |
-|---|---:|---:|---:|---|
-| `RAW` | 1 (`Addr`) | 1 (32 B `m`) | **2,752,498** | 3 (`2^20`) / 13 (`2^18`) |
-| `STOCK` | 4 (`Derive`×3 + `Addr`) | 1 (32 B `m`) | **10,973,103** | 11 (`2^20` est.) / 49 (`2^18`) |
+Real measured RV32IM cycles (local `r0vm` 3.0.6, `riscv32im-risc0-zkvm-elf` `--release`, verified via `guest_exec_matches_native_and_reports_cycles` with bit-exact 65-byte journal parity against `equiv-portable`) and native Apple Silicon host throughput (`cargo run --release -p equiv-portable --example bench`, 2,000 iterations, identical `acc 57`):
 
-Exact algebraic decomposition from the two measurements:
-- **1 Poseidon2b permutation:** $(10{,}973{,}103 - 2{,}752{,}498) / 3 = \mathbf{2{,}740{,}202}$ **user cycles** (**99.55%** of RAW, **99.89%** of STOCK).
-- **1 SHA-256 block + guest `env::read`/`env::commit_slice` overhead:** $2{,}752{,}498 - 2{,}740{,}202 = \mathbf{12{,}296}$ **user cycles** (**0.45%** of RAW, **0.11%** of STOCK).
-- **Cost per `gf_mul`:** `equiv/portable/src/lib.rs` executes `MULS_PER_PERMUTATION = 502` general $\text{GF}(2^{128})$ multiplications per permutation $\Rightarrow \mathbf{\approx 5{,}459}$ **RV32IM cycles per `gf_mul`** (including loop/MDS/squaring/basis overhead).
+| Metric | Baseline (`equiv/portable`, bit-serial + SW SHA-256) | **Implemented (`clmul32` + nibble LUTs + SHA precompile)** | Measured Speedup |
+|---|---:|---:|---:|
+| **RV32IM RAW user cycles** | 2,752,498 | **450,710** | **6.11×** |
+| **RV32IM RAW total proving cycles / segments** | 3,145,728 (3 segs, `po2=20`) | **524,288 (1 seg, `po2=[19]`)** | **6.00×** (eliminates join recursion) |
+| **RV32IM STOCK user cycles** | 10,973,103 | **1,773,486** | **6.19×** |
+| **RV32IM STOCK total proving cycles / segments** | 12,845,056 (`po2=18`, 49 segs; ~12,582,912 est. at `po2=20`, ~12 segs)* | **2,097,152 (`po2=[20, 20]`, 2 segs)** | **6.13×** (~6.0× matched `po2=20`) |
+| **RV32IM per Poseidon2b permutation** | 2,740,202 user cycles | **440,925 user cycles** | **6.21×** |
+| **RV32IM SHA-256 + RAW basis/framing overhead**† | 12,296 user cycles | **9,785 user cycles** | **−2,511 cycles** (`sys_sha_buffer`) |
+| **Native host RAW statement (`--release`)** | 92.046 µs | **12.345 µs** | **7.46×** |
+| **Native host STOCK statement (`--release`)** | 326.876 µs | **45.846 µs** | **7.13×** |
 
-### Code-Level Bottlenecks Found in `equiv/portable` vs `sol/poseidon2b`
+*\*Note on matched `po2`: Baseline STOCK in `equiv/README.md` §6 was measured at `po2=18` (`49` segments, `12,845,056` total cycles), whereas the implemented measurement used default `po2=20` (`2` segments, `2,097,152` total cycles); at matched `po2=20` (`10,973,103` baseline user cycles ≈ 11–12 segments ≈ `11.5M–12.6M` total cycles), the reduction is ~5.5×–6.0×. †The `9,785` residual (`RAW - 1 perm`) includes RAW's 4 basis conversions (`tower_to_flat`×2 + `flat_to_tower`×2) in addition to `sys_sha_buffer` and guest I/O framing (STOCK shares the exact same 4 total basis conversions across its 4 flat-pipelined permutations).*
 
-Direct code inspection of `equiv/portable/src/lib.rs`, `equiv/portable/src/sha256.rs`, `equiv/zkvm/methods/guest/src/main.rs`, and `sol/poseidon2b/src/lib.rs` (branch `00/v0.4.0-solana`, `#![no_std]`, `#![forbid(unsafe_code)]`):
+### Implemented Optimizations (`equiv/portable` & `equiv/zkvm`)
 
-| Bottleneck | Current `equiv/portable` Implementation | Optimized `sol/poseidon2b` / RISC Zero Equivalent | Expected RV32IM Cycle Impact |
+| Optimization | Before | Implemented (`#![no_std]`, `#![forbid(unsafe_code)]`) | Status |
 |---|---|---|---|
-| **1. General $\text{GF}(2^{128})$ multiply** | `equiv/portable/src/lib.rs::gf_mul` (L62–78): branchy bit-serial shift-and-add loop (`while b != 0`, up to 128 iterations × 2 branches on 4-word `u128`) $\approx 5{,}400$ cycles/call | `sol/poseidon2b/src/lib.rs::clmul32` (L99–134) + Karatsuba `clmul64` (L139–152) + Karatsuba `gf_mul` (L176–192) + `reduce_gcm_limbs` (L157–168): 4-way spaced bit-lane masked `32×32->64` integer multiplies (zero inter-lane carries, `(0x8888_8888)^2 < 2^63`), branchless! On RV32IM (`M` ext: `mul` + `mulhu`), 16 lane muls $\approx 70\text{–}90$ cyc/`clmul32` $\Rightarrow$ 9 `clmul32` + Karatsuba + 2-fold reduction $\approx 850\text{–}1{,}000$ cyc/`gf_mul` | **~5.4×–6.3× faster per `gf_mul`** (saves **~2.0M cycles/perm**) |
-| **2. Unfactored `MDS_FULL`** | `equiv/portable/src/lib.rs::apply_mds` (L150–164): naive matrix multiply = **10 `gf_mul` × 9 = 90** (`MULS_PER_PERMUTATION = 502`) | `sol/poseidon2b/src/lib.rs::mds_full` / `mds_partial` (L245–272) with `T1 = flat(2)`, `T2 = flat(4)`, `E[0..4]` (`constants.rs:42-53`): **4 `gf_mul` × 9 = 36** (**502 -> 448 `gf_mul`/perm**) | **−10.8% `gf_mul` calls** (54 fewer `gf_mul`/perm) |
-| **3. Constant MDS multipliers (`T1`, `T2`, `E[0..3]`)** | 268 of the 448 `gf_mul` calls per permutation (36 in `mds_full` + 232 in `mds_partial`) multiply by just **6 compile-time constants** | Precompute 6 compile-time nibble-sliced GF(2)-linear LUTs `[[u128; 16]; 32]` (`6 × 8 KiB = 48 KiB` `.rodata`, identical structure to `sol/poseidon2b::apply_nibble_lut`), turning each constant `gf_mul` into 32 table XORs (~200–280 RV32IM cycles vs ~900 for general `gf_mul`) | **Additional ~1.6×–1.8× speedup** (~180k fewer cycles/perm) |
-| **4. Basis conversions & `gf_sqr`** | `equiv/portable/src/lib.rs::apply_matrix` (L38–48): 128-iter branchy loop, 8 conversions/perm (even on constant `ADDRFIX_` IV lanes & discarded outputs); `spread(u64) -> u128` (L81–103) operates on 4-word `u128` | `sol/poseidon2b/src/lib.rs::apply_nibble_lut` (L51–82) + `IV_HI_FLAT`/`IV_LO_FLAT` (`addr_raw` L341–346, `derive_flat` L349+): branchless 16-iter nibble LUT, 4 conversions RAW, stay flat across all 4 perms of STOCK; `spread32(u32) -> u64` (L196–225) | **~2× faster `gf_sqr` & basis conv** (saves ~30–40k cycles/perm) |
-| **5. Guest SHA-256** | `equiv/portable/src/sha256.rs::sha256` (L53–77) + `compress` (L20–50): pure-Rust software SHA-256 called via `equiv_guest_core::run` (`equiv/zkvm/core/src/lib.rs:18-21`) | `risc0_zkvm::sha::Impl::hash_bytes(&m)` (invokes on-circuit `sys_sha_compress` / `sys_sha_buffer` precompile in `risc0-zkp/src/core/hash/sha/guest.rs`: ~70 cycles/block vs ~3–5k software RV32IM cycles) | **~3–5k cycles saved** (~0.15% today; ~1–1.5% after Poseidon2b optimization) |
+| **1. General $\text{GF}(2^{128})$ multiply** | Branchy bit-serial shift-and-add loop (`gf_mul`, up to 128 iterations × 2 branches on 4-word `u128`) | Branchless 4-way bit-lane `clmul32` + Karatsuba `clmul64` + Karatsuba `gf_mul` + 2-fold `reduce_gcm_limbs` (`equiv/portable/src/lib.rs`, ported from `sol/poseidon2b`), with `#[cfg_attr(target_arch = "riscv32", inline(never))]` to prevent RV32IM register spilling | **IMPLEMENTED** |
+| **2. Factored `MDS_FULL` & `MDS_PARTIAL`** | Naive `apply_mds`: **10 `gf_mul` × 9 = 90** (`MULS_PER_PERMUTATION = 502`) | Factored `mds_full` (`T1 = flat(2)`, `T2 = flat(4)`, 4 muls/layer) & `mds_partial` (`E[0..4]`, 4 muls/layer) with compile-time `const _: ()` algebraic proof (**502 -> 448 muls/perm**) | **IMPLEMENTED** |
+| **3. Fixed-constant MDS nibble LUTs** | 268 of 448 muls/perm multiplied by 6 compile-time constants via general `gf_mul` | 6 compile-time `[[u128; 16]; 32]` `.rodata` LUTs (`MUL_T1_NIBBLE`, `MUL_T2_NIBBLE`, `MUL_E_NIBBLE[0..4]`, 48 KiB total) verified by compile-time `const _: ()` proof over all 128 basis vectors; only the 180 variable S-box muls call general `gf_mul` | **IMPLEMENTED** |
+| **4. Basis conversions, `spread32`, flat pipelining** | 128-iter branchy `apply_matrix` (8/RAW, 32/STOCK); `u128`-width `spread` | Branchless 32×16 nibble LUTs (`TOWER_TO_FLAT_NIBBLE`, `FLAT_TO_TOWER_NIBBLE`, 16 KiB `.rodata`, total `.rodata` = `66,976` B), `spread32`, pre-converted `IV_HI_FLAT`/`IV_LO_FLAT`/`DERIVE_TAG_FLAT`/`PAD{0,1}_FLAT`, flat-basis `addr_raw` & `addr_stock` (4 basis conversions total for both RAW and STOCK) | **IMPLEMENTED** |
+| **5. Guest SHA-256 precompile** | Pure-Rust software SHA-256 (`equiv/portable/src/sha256.rs`) inside guest | `equiv_guest_core::run_with_sha256` (`equiv/zkvm/core/src/lib.rs`) wired in `equiv/zkvm/methods/guest/src/main.rs` (`#![forbid(unsafe_code)]`) to `|msg| <[u8; 32]>::from(*ShaImpl::hash_bytes(msg))` (`sys_sha_buffer` precompile on zkVM, CPU SHA-256 on host `cargo check`); `run` delegates to `run_with_sha256` with zero duplicated logic | **IMPLEMENTED** |
 
-### Projected Combined Cycle Budget & Prove-Time Impact
-
-| Optimization Stage | Est. Cycles / Perm | Est. RAW User Cycles | RAW Segments (`po2=20`) | Est. STOCK User Cycles | Speedup vs Baseline |
-|---|---:|---:|---:|---:|---:|
-| **Baseline (`equiv/portable`, measured)** | 2,740k | 2,752k | 3 (`po2=20`) | 10,973k | 1.0× |
-| **Phase A:** Port `sol/poseidon2b` (`clmul32` + Karatsuba `gf_mul` + factored MDS + `spread32` + nibble basis LUTs + flat `derive`) | ~450k–510k | ~460k–520k | **1** (`po2=20`) | ~1,810k–2,050k | **~5.4×–6.0×** |
-| **Phase B:** Phase A + 6 fixed-constant nibble LUTs (`T1`, `T2`, `E[0..3]`) + `risc0_zkvm::sha::Impl::hash_bytes` precompile | ~280k–300k | **~285k–308k** | **1** (`po2=19`) | **~1,130k–1,210k** | **~9.0×–9.6×** |
-
-**Key architectural takeaway:**
-- **Poseidon2b GF($2^{128}$) optimization is 99%+ of the cycle budget.** Landing Phase A alone collapses RAW from 3 segments to **1 single `2^20` segment**, eliminating multi-segment join recursion entirely and cutting wall-clock proving time proportionally (~5–6× faster, and ~9–10× with Phase B).
-- **Wiring `risc0_zkvm::sha::Impl::hash_bytes` cleanly without breaking zero-dependency `equiv-portable`:** Add `pub fn run_with_sha256<F: FnOnce(&[u8; 32]) -> [u8; 32]>(variant: u8, m: &[u8; 32], sha256_fn: F) -> Result<[u8; PUBLIC_LEN], Error>` in `equiv/zkvm/core/src/lib.rs` (keeping `run` delegating to `equiv_portable::sha256::sha256` for native/reference tests), and in `equiv/zkvm/methods/guest/src/main.rs` pass `|m| risc0_zkvm::sha::Impl::hash_bytes(m).as_bytes().try_into().expect("sha256 is 32 bytes")` (converting `Digest -> [u8; 32]`). Keep `equiv/reference/tests/vendor_parity.rs` cross-checking `clmul32` + LUTs over `EQUIV_PARITY_N=100000` vectors so bit-exactness with `vendor/parano1d` is preserved.
-- **ImageID rotation discipline:** Any guest change rotates `EQUIV_GUEST_ID`. Either:
-  - *Option 1 (Fastest Mainnet unblock):* Ship `risc0-zkvm >= 3.1.0` immediately with unchanged guest logic, then rotate `EQUIV_GUEST_ID` once later for Phase A+B; or
-  - *Option 2 (Single ImageID rotation):* Land `risc0-zkvm >= 3.1.0` + Phase A+B (`clmul32` + SHA precompile) together before re-pinning `swap-cli/src/params.rs::EQUIV_IMAGE_ID` once.
+**Key architectural notes:**
+- **RV32IM register-spill discipline mattered critically:** Adding `#[cfg_attr(target_arch = "riscv32", inline(never))]` on `apply_nibble_lut`, `clmul32`, and `gf_mul` cut RAW from `507,257` (`po2=[20]`, `1,048,576` total cycles) down to **`450,710` (`po2=[19]`, `524,288` total cycles)** and STOCK from 3 segments (`[20, 20, 17]`) down to **2 segments (`[20, 20]`)**, while keeping `#[inline]` on 64-bit native hosts for `7.46×` / `7.13×` native speedup.
+- **Bit-exact parity verified:** Passed all 11 `equiv-portable` tests (including compile-time basis proofs, 1,024 random + 256 single-bit schoolbook differential tests) **and** all 15 `equiv/reference/tests/vendor_parity.rs` tests directly against `vendor/parano1d` (`noid_core` + `noid_poseidon2b`), plus live `r0vm` guest execution journal equality for both `RAW` and `STOCK`.
+- **Single ImageID rotation on `risc0-zkvm >= 3.1.0` upgrade:** Because both optimizations are already landed in the guest, the online upgrade in §2 rotates `EQUIV_GUEST_ID` / `swap-cli/src/params.rs::EQUIV_IMAGE_ID` **once** for both the `GHSA-g6qg-9j8p-7j87` security fix and the `6.0×` proving cycle reduction.
 
 ---
 
@@ -230,7 +224,7 @@ The equivalence statement requires **two non-negotiable cryptographic properties
 
 | Prover Architecture | Native Field Fit (Poseidon2b $\text{GF}(2^{128})$ + SHA-256) | Zero-Knowledge (Witness Hiding of Live `m`) | Setup / Toolchain / Proof Size | Engineering & Audit Burden | Verdict |
 |---|---|---|---|---|---|
-| **RISC Zero `>= 3.1.0` (Status Quo, Patched + `clmul32` + SHA precompile)** | General RV32IM + SHA-256 precompile; with `clmul32` + constant LUTs, RAW fits in 1 segment (~285k–500k cycles) | **Yes** — documented ZK succinct STARK-in-STARK (re-verify exact 3.1.x ZK spec & security bits; 3.0.x stated 98-bit conjectured security) | Transparent; requires `r0vm` + Docker reproducible guest build; ~223 KB receipt, <1 s verify | **Lowest:** already integrated (`equiv/zkvm`, `swap-cli/src/equiv.rs`, 100k parity tests); guest is plain `#![no_std]` Rust | **RECOMMENDED for `v0.5.0` Mainnet** (patch immediately to `>= 3.1.0` + optimize guest) |
+| **RISC Zero `>= 3.1.0` (Status Quo, Patched + `clmul32` + SHA precompile)** | General RV32IM + SHA-256 precompile; with `clmul32` + constant LUTs implemented, RAW fits in 1 `po2=19` segment (**450,710** measured user cycles) | **Yes** — documented ZK succinct STARK-in-STARK (re-verify exact 3.1.x ZK spec & security bits; 3.0.x stated 98-bit conjectured security) | Transparent; requires `r0vm` + Docker reproducible guest build; ~223 KB receipt, <1 s verify | **Lowest:** already integrated (`equiv/zkvm`, `swap-cli/src/equiv.rs`, 100k parity tests); guest is plain `#![no_std]` Rust | **RECOMMENDED for `v0.5.0` Mainnet** (patch immediately to `>= 3.1.0`; guest optimizations already landed) |
 | **Direct Binius (`binius` / `binius_poseidon2b`)** | **Optimal** — native $\text{GF}(2^{128})$ tower field (~180 non-linear muls/perm, all squaring/MDS linear) + ~22k SHA-256 gates; sub-second CPU prove | **NO by default** — standard Binius / FRI-Binius is succinct, **not** zero-knowledge; requires adding & auditing ZK blinding / ZK-PCS | Transparent, pure Rust, no custom toolchain; tens of KB proof | **High:** custom SHA-256 + Poseidon2b + ZK-blinding circuit; fast-moving upstream API; full external crypto audit required | **Strong long-term candidate (v0.6+)** ONLY once an audited ZK-PCS ships upstream |
 | **GKR Composition with Vendored `noid_gkr` + `noid_fri_binius`** | **Optimal for `Addr(m)`** (already proved via witness-hiding `zk_authorization` / `zk_capsule_pcs` in `vendor/parano1d`); **missing SHA-256** | **Yes for `Addr`** (`noid_gkr::zk_authorization` has RBR/QROM ZK hiding); **unproven** once composed with a new SHA-256 GKR circuit sharing witness `m` | Transparent, pure Rust, zero external binaries; tightly coupled to internal `vendor/parano1d` crates | **Very High:** must design, implement, and formally prove ZK + soundness of a bespoke GKR SHA-256 circuit and cross-circuit witness binding | **Not viable for `v0.5.0`**; revisit only if upstream Parano1d ships an audited ZK SHA-256 gadget |
 | **Plonky3 / Stwo (Prime-Field STARKs: BabyBear / KoalaBear / M31)** | **Poor fit** — odd prime fields ($p = 2^{31} - 1$ or BabyBear) clash with both $\text{GF}(2^{128})$ carry-less mul and 32-bit bitwise SHA-256 (requires heavy bit-slicing / lookup AIRs) | **Not out-of-the-box audited ZK** — trace & FRI masking must be carefully engineered (Plonky3 `zk` support is still maturing; Stwo is non-ZK by default) | Transparent, pure Rust, fast CPU prove; ~50–150 KB proof | **Very High:** 100% hand-written AIR constraints for both Poseidon2b and SHA-256 + custom ZK masking audit | **Do not adopt** — worst field-fit-to-audit-cost ratio for this statement |
@@ -241,5 +235,5 @@ The equivalence statement requires **two non-negotiable cryptographic properties
 ### Engineering Decision Summary
 
 1. **Immediate (`v0.5.0` Mainnet blocker):** Upgrade `equiv/zkvm` to **`risc0-zkvm >= 3.1.0`** (`r0vm >= 3.1.0`, `risc0-circuit-{rv32im,recursion} >= 4.1.0`), enforce the fail-closed runtime guard already merged in `equiv/zkvm/host/src/main.rs`, rotate `EQUIV_GUEST_ID` via `EQUIV_REPRODUCIBLE=1`, and purge all `< 3.1.0` receipts.
-2. **Immediate follow-up (or bundled into the same ImageID rotation):** Port `sol/poseidon2b`'s branchless `clmul32` + factored MDS + nibble basis LUTs (plus fixed-constant MDS LUTs and `risc0_zkvm::sha::Impl::hash_bytes`) into the guest to achieve a **~5–10× cycle reduction**, collapsing RAW to a single segment and cutting proving time from ~20–30 min to under a minute on >= 4 GiB RAM without changing proof system trust assumptions.
+2. **Already implemented (ships in the same single ImageID rotation):** Ported `sol/poseidon2b`'s branchless `clmul32` + factored MDS + nibble basis LUTs + 6 fixed-constant MDS LUTs + `risc0_zkvm::sha::Impl::hash_bytes` precompile into `equiv/portable`, `equiv/zkvm/core`, and `equiv/zkvm/methods/guest`, reducing measured RV32IM cycles by **6.1×** (RAW collapsed from 3 `po2=20` segments to **1 single `po2=19` segment** = `524,288` total cycles; STOCK to **2 `po2=20` segments**).
 3. **Post-`v0.5.0` R&D:** Track upstream **ZK-Binius** (native $\text{GF}(2^{128})$, transparent, pure Rust) and **Noir/UltraHonk** (native ZK, tiny proofs). Do **not** deploy a hand-rolled, unaudited Plonky3, Stwo, or custom GKR SHA-256 circuit to protect Mainnet funds.

@@ -880,3 +880,70 @@ fn neg_garbage_and_truncated_files() {
     n += 1;
     println!("NEG garbage_and_truncated_files: {n}/{n} rejected");
 }
+
+/// Execute the compiled RISC-V guest ELF inside local `r0vm` (execution only — no proving)
+/// to verify bit-exact journal parity with `equiv-portable` (including the `risc0_zkvm::sha::Impl`
+/// SHA-256 precompile) and print exact RV32IM user/total cycle counts.
+/// Skipped when built with `RISC0_SKIP_BUILD=1` (stub guest).
+#[test]
+fn guest_exec_matches_native_and_reports_cycles() {
+    if is_stub_guest() {
+        println!("SKIPPED guest_exec_matches_native_and_reports_cycles: RISC0_SKIP_BUILD stub guest");
+        return;
+    }
+    use risc0_zkvm::{default_executor, ExecutorEnv, ExitCode};
+    let m = m_bytes();
+    for (name, variant) in [("RAW", p::VARIANT_RAW), ("STOCK", p::VARIANT_STOCK)] {
+        let env = ExecutorEnv::builder()
+            .write(&variant)
+            .unwrap()
+            .write(&m)
+            .unwrap()
+            .build()
+            .unwrap();
+        let session = default_executor()
+            .execute(env, EQUIV_GUEST_ELF)
+            .expect("guest execution via local r0vm succeeds");
+        assert_eq!(session.exit_code, ExitCode::Halted(0), "{name} guest exit_code");
+        let (expected_h, expected_a) = p::statement(variant, &m).unwrap();
+        let expected_journal = p::encode_public(variant, &expected_h, &expected_a);
+        assert_eq!(
+            session.journal.bytes,
+            expected_journal.to_vec(),
+            "{name} guest journal mismatch"
+        );
+        let total_cycles: u64 = session.segments.iter().map(|s| 1u64 << s.po2).sum();
+        println!(
+            "GUEST_EXEC {name}: user_cycles={} total_cycles={} segments={} po2s={:?}",
+            session.cycles(),
+            total_cycles,
+            session.segments.len(),
+            session.segments.iter().map(|s| s.po2).collect::<Vec<_>>()
+        );
+    }
+
+    // Negative check: invalid variants must abort guest execution without committing a journal.
+    for bad_variant in [2u8, 255u8] {
+        let env = ExecutorEnv::builder()
+            .write(&bad_variant)
+            .unwrap()
+            .write(&m)
+            .unwrap()
+            .build()
+            .unwrap();
+        match default_executor().execute(env, EQUIV_GUEST_ELF) {
+            Err(_) => {}
+            Ok(session) => {
+                assert_ne!(
+                    session.exit_code,
+                    ExitCode::Halted(0),
+                    "bad variant {bad_variant} must not halt with exit 0"
+                );
+                assert!(
+                    session.journal.bytes.is_empty(),
+                    "bad variant {bad_variant} must not commit any journal bytes"
+                );
+            }
+        }
+    }
+}

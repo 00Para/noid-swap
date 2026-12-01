@@ -14,10 +14,24 @@ pub enum Error {
     UnknownVariant(u8),
 }
 
-/// Compute the public values for secret `m`. This is the guest's whole job.
-pub fn run(variant: u8, m: &[u8; 32]) -> Result<[u8; PUBLIC_LEN], Error> {
-    let (h, a) = equiv_portable::statement(variant, m).ok_or(Error::UnknownVariant(variant))?;
+/// Compute the public values for secret `m` using a caller-supplied SHA-256 implementation
+/// (e.g., RISC Zero's hardware-accelerated `risc0_zkvm::sha::Impl::hash_bytes` precompile inside
+/// the zkVM guest, or `equiv_portable::sha256::sha256` on native/host targets).
+///
+/// Validates `variant` before invoking `sha256_fn`.
+pub fn run_with_sha256<F>(variant: u8, m: &[u8; 32], sha256_fn: F) -> Result<[u8; PUBLIC_LEN], Error>
+where
+    F: FnOnce(&[u8; 32]) -> [u8; 32],
+{
+    let a = equiv_portable::addr_for_variant(variant, m).ok_or(Error::UnknownVariant(variant))?;
+    let h = sha256_fn(m);
     Ok(equiv_portable::encode_public(variant, &h, &a))
+}
+
+/// Compute the public values for secret `m` using the dependency-free portable SHA-256.
+/// Delegates to [`run_with_sha256`] so there is a single source of truth for journal encoding.
+pub fn run(variant: u8, m: &[u8; 32]) -> Result<[u8; PUBLIC_LEN], Error> {
+    run_with_sha256(variant, m, |msg| equiv_portable::sha256::sha256(msg))
 }
 
 #[cfg(test)]
@@ -99,5 +113,38 @@ mod tests {
                 assert_ne!(&stock_flip[33..65], &stock[33..65]);
             }
         }
+    }
+
+    #[test]
+    fn run_with_sha256_invokes_custom_hasher_and_skips_on_bad_variant() {
+        let m = known_m();
+        // Parity with `run` when supplied portable SHA-256.
+        for variant in [VARIANT_RAW, VARIANT_STOCK] {
+            let via_hook = run_with_sha256(variant, &m, |msg| equiv_portable::sha256::sha256(msg)).unwrap();
+            assert_eq!(via_hook, run(variant, &m).unwrap());
+        }
+
+        // Custom hasher output is placed verbatim at bytes 1..33 while variant & A match `run`.
+        let sentinel = [0xA5u8; 32];
+        let mut called = false;
+        let out = run_with_sha256(VARIANT_RAW, &m, |msg| {
+            assert_eq!(msg, &m);
+            called = true;
+            sentinel
+        })
+        .unwrap();
+        assert!(called);
+        assert_eq!(out[0], VARIANT_RAW);
+        assert_eq!(&out[1..33], &sentinel);
+        assert_eq!(&out[33..65], &run(VARIANT_RAW, &m).unwrap()[33..65]);
+
+        // Invalid variant fails BEFORE invoking the hasher callback.
+        let mut invoked = false;
+        let err = run_with_sha256(2, &m, |_| {
+            invoked = true;
+            sentinel
+        });
+        assert_eq!(err, Err(Error::UnknownVariant(2)));
+        assert!(!invoked);
     }
 }
