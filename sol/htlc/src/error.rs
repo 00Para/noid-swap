@@ -111,6 +111,10 @@ pub enum HtlcError {
     BufferTooSmall = 0x6054,
     /// Program Derived Address derivation failed (invalid seeds or no valid bump).
     PdaDerivationFailed = 0x6055,
+    /// Remaining compute units are below `MIN_CLAIM_COMPUTE_UNITS` required for Poseidon2b `Claim`.
+    InsufficientComputeUnits = 0x6056,
+    /// Required Solana sysvar (`Clock` or `Rent`) could not be retrieved from the runtime.
+    SysvarUnavailable = 0x6057,
 }
 
 impl HtlcError {

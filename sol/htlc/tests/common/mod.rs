@@ -73,6 +73,7 @@ pub struct MockAccount {
     pub owner: Pubkey,
     pub lamports: u64,
     pub data: Vec<u8>,
+    pub executable: bool,
 }
 
 impl MockAccount {
@@ -81,6 +82,7 @@ impl MockAccount {
             owner: SYSTEM_PROGRAM_ID,
             lamports,
             data: Vec::new(),
+            executable: false,
         }
     }
 }
@@ -127,7 +129,8 @@ impl TxAccountRef {
 }
 
 /// Realistic offline Solana ledger + execution harness with atomic transaction rollback,
-/// exact lamport conservation assertions, SPL Token v1 emulation, and optional fault injection.
+/// exact lamport conservation assertions, post-tx rent-exemption & executable-writable
+/// enforcement, compute-unit metering, SPL Token v1 emulation, and optional fault injection.
 #[derive(Debug, Clone)]
 pub struct MockSolanaRuntime {
     pub program_id: Pubkey,
@@ -137,6 +140,12 @@ pub struct MockSolanaRuntime {
     pub events: Vec<HtlcEvent>,
     /// Optional fault injection: amount withheld by a malicious fee-on-transfer token on `spl_transfer`.
     pub fee_on_transfer_shortfall: u64,
+    /// Optional remaining compute units reported via `SolanaRuntime::remaining_compute_units()`.
+    pub remaining_compute_units: Option<u64>,
+    /// Optional fault injection: simulate unavailable `Clock` sysvar.
+    pub clock_sysvar_unavailable: bool,
+    /// Optional fault injection: simulate unavailable `Rent` sysvar.
+    pub rent_sysvar_unavailable: bool,
 }
 
 impl MockSolanaRuntime {
@@ -148,7 +157,17 @@ impl MockSolanaRuntime {
             accounts: BTreeMap::new(),
             events: Vec::new(),
             fee_on_transfer_shortfall: 0,
+            remaining_compute_units: Some(1_400_000),
+            clock_sysvar_unavailable: false,
+            rent_sysvar_unavailable: false,
         }
+    }
+
+    pub fn set_executable(&mut self, key: Pubkey, executable: bool) {
+        self.accounts
+            .entry(key)
+            .or_insert_with(|| MockAccount::system(0))
+            .executable = executable;
     }
 
     pub fn total_lamports(&self) -> u128 {
@@ -177,6 +196,7 @@ impl MockSolanaRuntime {
                 owner: SPL_TOKEN_PROGRAM_ID,
                 lamports: solana_minimum_balance(SPL_MINT_SIZE),
                 data: encode_spl_mint(&view).to_vec(),
+                executable: false,
             },
         );
     }
@@ -221,6 +241,7 @@ impl MockSolanaRuntime {
                 owner: SPL_TOKEN_PROGRAM_ID,
                 lamports: solana_minimum_balance(SPL_TOKEN_ACCOUNT_SIZE),
                 data: encode_spl_token_account(&view).to_vec(),
+                executable: false,
             },
         );
     }
@@ -266,7 +287,10 @@ impl MockSolanaRuntime {
     }
 
     /// Execute a single instruction atomically:
-    /// - Commits on `Ok(())` and asserts exact global lamport conservation.
+    /// - Enforces Solana's runtime sanitizer (`executable == true` accounts cannot be writable).
+    /// - Commits on `Ok(())`, enforcing Solana's post-tx rent-exemption rule
+    ///   (`lamports == 0 || lamports >= solana_minimum_balance(data.len())`) and exact global
+    ///   lamport conservation.
     /// - Rolls back ALL account & event mutations on `Err(_)`.
     pub fn execute(&mut self, metas: &[TxAccountRef], ix_data: &[u8]) -> Result<(), HtlcError> {
         let snapshot_accounts = self.accounts.clone();
@@ -280,6 +304,20 @@ impl MockSolanaRuntime {
                 .or_insert_with(|| MockAccount::system(0));
         }
 
+        // Solana runtime sanitizer: passing `is_writable: true` on an `executable: true` account
+        // is rejected before program execution.
+        for m in metas {
+            if m.is_writable {
+                if let Some(acc) = self.accounts.get(&m.key) {
+                    if acc.executable {
+                        self.accounts = snapshot_accounts;
+                        self.events = snapshot_events;
+                        return Err(HtlcError::AccountNotWritable);
+                    }
+                }
+            }
+        }
+
         let res = {
             let mut ctx = MockTxContext {
                 rt: self,
@@ -290,6 +328,24 @@ impl MockSolanaRuntime {
 
         match res {
             Ok(()) => {
+                // Real Solana post-transaction rent-exemption enforcement on every account in the tx:
+                // every account must be either 0 lamports (reaped, with empty data) or rent-exempt.
+                for m in metas {
+                    if let Some(acc) = self.accounts.get(&m.key) {
+                        if acc.lamports == 0 {
+                            if !acc.data.is_empty() {
+                                self.accounts = snapshot_accounts;
+                                self.events = snapshot_events;
+                                return Err(HtlcError::InsufficientFunds);
+                            }
+                        } else if acc.lamports < solana_minimum_balance(acc.data.len()) {
+                            self.accounts = snapshot_accounts;
+                            self.events = snapshot_events;
+                            return Err(HtlcError::InsufficientFunds);
+                        }
+                    }
+                }
+
                 // Garbage-collect zero-lamport empty system accounts (matches Solana runtime).
                 self.accounts
                     .retain(|_, acc| !(acc.lamports == 0 && acc.data.is_empty() && acc.owner == SYSTEM_PROGRAM_ID));
@@ -427,18 +483,16 @@ impl MockSolanaRuntime {
         escrow_pda: Pubkey,
         vault_pda: Pubkey,
         receiver_ta: Pubkey,
-        sender: Pubkey,
         lock_id: [u8; 32],
         secret: [u8; 32],
     ) -> Result<(), HtlcError> {
         let ix = HtlcInstruction::Claim { lock_id, secret };
         let (buf, len) = ix.encode_to_array();
         let metas = [
-            TxAccountRef::signer_writable(receiver),
+            TxAccountRef::signer_readonly(receiver),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(receiver_ta),
-            TxAccountRef::writable(sender),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ];
         self.execute(&metas, &buf[..len])
@@ -518,12 +572,22 @@ impl<'a> SolanaRuntime for MockTxContext<'a> {
         self.rt.cluster_policy
     }
 
-    fn unix_timestamp(&self) -> i64 {
-        self.rt.unix_timestamp
+    fn unix_timestamp(&self) -> Result<i64, HtlcError> {
+        if self.rt.clock_sysvar_unavailable {
+            return Err(HtlcError::SysvarUnavailable);
+        }
+        Ok(self.rt.unix_timestamp)
     }
 
-    fn minimum_balance(&self, data_len: usize) -> u64 {
-        solana_minimum_balance(data_len)
+    fn minimum_balance(&self, data_len: usize) -> Result<u64, HtlcError> {
+        if self.rt.rent_sysvar_unavailable {
+            return Err(HtlcError::SysvarUnavailable);
+        }
+        Ok(solana_minimum_balance(data_len))
+    }
+
+    fn remaining_compute_units(&self) -> Option<u64> {
+        self.rt.remaining_compute_units
     }
 
     fn account_count(&self) -> usize {
@@ -544,6 +608,7 @@ impl<'a> SolanaRuntime for MockTxContext<'a> {
             data_len: acc.data.len(),
             is_signer: m.is_signer,
             is_writable: m.is_writable,
+            executable: acc.executable,
         })
     }
 
@@ -590,6 +655,7 @@ impl<'a> SolanaRuntime for MockTxContext<'a> {
 
     fn create_pda_account(
         &mut self,
+        system_program_idx: usize,
         payer_idx: usize,
         pda_idx: usize,
         transfer_lamports: u64,
@@ -597,6 +663,10 @@ impl<'a> SolanaRuntime for MockTxContext<'a> {
         owner: &Pubkey,
         signer_seeds: &[&[u8]],
     ) -> Result<(), HtlcError> {
+        let sys_meta = self.meta(system_program_idx)?;
+        if sys_meta.key != SYSTEM_PROGRAM_ID {
+            return Err(HtlcError::InvalidSystemProgram);
+        }
         let payer_meta = self.meta(payer_idx)?;
         let pda_meta = self.meta(pda_idx)?;
         if !payer_meta.is_signer {

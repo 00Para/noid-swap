@@ -21,13 +21,12 @@
 //!   - `[0]` `receiver` (signer, writable, `== lock.receiver`)
 //!   - `[1]` `escrow_pda` (writable)
 //!
-//! - **`Claim` (SPL Token v1) — 6 accounts**:
-//!   - `[0]` `receiver` (signer, writable, `== lock.receiver`)
-//!   - `[1]` `escrow_pda` (writable)
+//! - **`Claim` (SPL Token v1) — 5 accounts**:
+//!   - `[0]` `receiver` (signer; readonly allowed, `== lock.receiver`)
+//!   - `[1]` `escrow_pda` (writable; receives `vault_pda` close rent so `sender` reclaims both rents on `Close`)
 //!   - `[2]` `vault_pda` (writable)
 //!   - `[3]` `receiver_token_account` (writable, SPL Token v1 account owned by `receiver`)
-//!   - `[4]` `sender` (writable, `== lock.sender`, receives `vault_pda` close rent)
-//!   - `[5]` `token_program` (`SPL_TOKEN_PROGRAM_ID`; Token-2022 rejected)
+//!   - `[4]` `token_program` (`SPL_TOKEN_PROGRAM_ID`; Token-2022 rejected)
 //!
 //! - **`Refund` (Native SOL) — 2 accounts**:
 //!   - `[0]` `sender` (signer, writable, `== lock.sender`)
@@ -121,6 +120,7 @@ fn read_initialized_token_account<R: SolanaRuntime>(
     Ok(view)
 }
 
+#[inline(never)]
 fn process_init_lock<R: SolanaRuntime>(
     rt: &mut R,
     receiver: Pubkey,
@@ -163,7 +163,7 @@ fn process_init_lock<R: SolanaRuntime>(
     if ct_eq32(&lock_addr, &[0u8; 32]) {
         return Err(HtlcError::InvalidLockAddr);
     }
-    if timelock <= 0 || timelock <= rt.unix_timestamp() {
+    if timelock <= 0 || timelock <= rt.unix_timestamp()? {
         return Err(HtlcError::TimelockNotInFuture);
     }
 
@@ -221,7 +221,7 @@ fn process_init_lock<R: SolanaRuntime>(
         return Err(HtlcError::AccountAlreadyInitialized);
     }
 
-    let rent_lamports = rt.minimum_balance(LOCK_ACCOUNT_SIZE);
+    let rent_lamports = rt.minimum_balance(LOCK_ACCOUNT_SIZE)?;
     let escrow_bump_slice = [escrow_bump];
     let escrow_seeds: [&[u8]; 3] = [ESCROW_PDA_SEED, &lock_id, &escrow_bump_slice];
 
@@ -245,6 +245,7 @@ fn process_init_lock<R: SolanaRuntime>(
         }
 
         rt.create_pda_account(
+            sys_idx,
             0,
             1,
             transfer_lamports,
@@ -323,7 +324,7 @@ fn process_init_lock<R: SolanaRuntime>(
 
         // Compute rent top-ups for escrow_pda and vault_pda.
         let escrow_topup = rent_lamports.saturating_sub(escrow_pda.lamports);
-        let rent_vault = rt.minimum_balance(SPL_TOKEN_ACCOUNT_SIZE);
+        let rent_vault = rt.minimum_balance(SPL_TOKEN_ACCOUNT_SIZE)?;
         let vault_topup = rent_vault.saturating_sub(vault_pda.lamports);
         let total_rent = escrow_topup
             .checked_add(vault_topup)
@@ -334,6 +335,7 @@ fn process_init_lock<R: SolanaRuntime>(
 
         // Create escrow_pda and vault_pda.
         rt.create_pda_account(
+            sys_idx,
             0,
             1,
             escrow_topup,
@@ -345,6 +347,7 @@ fn process_init_lock<R: SolanaRuntime>(
         let vault_bump_slice = [v_bump];
         let vault_seeds: [&[u8]; 3] = [VAULT_PDA_SEED, &lock_id, &vault_bump_slice];
         rt.create_pda_account(
+            sys_idx,
             0,
             2,
             vault_topup,
@@ -416,13 +419,14 @@ fn process_init_lock<R: SolanaRuntime>(
     Ok(())
 }
 
+#[inline(never)]
 fn process_claim<R: SolanaRuntime>(
     rt: &mut R,
     lock_id: [u8; 32],
     secret: [u8; 32],
 ) -> Result<(), HtlcError> {
     let count = rt.account_count();
-    if count != 2 && count != 6 {
+    if count != 2 && count != 5 {
         return Err(HtlcError::InvalidAccountCount);
     }
 
@@ -432,7 +436,7 @@ fn process_claim<R: SolanaRuntime>(
     if !receiver.is_signer {
         return Err(HtlcError::MissingRequiredSignature);
     }
-    if !receiver.is_writable || !escrow_pda.is_writable {
+    if !escrow_pda.is_writable {
         return Err(HtlcError::AccountNotWritable);
     }
     if receiver.key == escrow_pda.key {
@@ -444,9 +448,14 @@ fn process_claim<R: SolanaRuntime>(
 
     let mut lock = rt.with_account_data(1, LockAccount::decode)?;
     let is_native = lock.is_native();
-    let expected_accounts = if is_native { 2 } else { 6 };
+    let expected_accounts = if is_native { 2 } else { 5 };
     if count != expected_accounts {
         return Err(HtlcError::InvalidAccountCount);
+    }
+    // Native SOL Claim credits lamports directly to `receiver`; SPL Claim allows readonly `receiver`
+    // signer (supporting gasless/relayed fee-payer transactions).
+    if is_native && !receiver.is_writable {
+        return Err(HtlcError::AccountNotWritable);
     }
 
     if !ct_eq32(&lock.lock_id, &lock_id) {
@@ -469,13 +478,13 @@ fn process_claim<R: SolanaRuntime>(
 
     // Strict timelock boundary BEFORE Poseidon2b permutation:
     // Claim succeeds ONLY while `unix_timestamp < lock.timelock`.
-    if rt.unix_timestamp() >= lock.timelock {
+    if rt.unix_timestamp()? >= lock.timelock {
         return Err(HtlcError::LockExpired);
     }
 
     // Pre-validate payout accounts & balances BEFORE paying for Poseidon2b or mutating state.
-    let receiver_ta_before_amount = if is_native {
-        let min_rent = rt.minimum_balance(LOCK_ACCOUNT_SIZE);
+    let (receiver_ta_before_amount, claim_amt) = if is_native {
+        let min_rent = rt.minimum_balance(LOCK_ACCOUNT_SIZE)?;
         let required = lock
             .amount
             .checked_add(min_rent)
@@ -487,19 +496,15 @@ fn process_claim<R: SolanaRuntime>(
             .lamports
             .checked_add(lock.amount)
             .ok_or(HtlcError::ArithmeticOverflow)?;
-        0u64
+        (0u64, 0u64)
     } else {
         let vault_pda = rt.account_meta(2)?;
         let receiver_ta = rt.account_meta(3)?;
-        let sender = rt.account_meta(4)?;
-        let token_program = rt.account_meta(5)?;
+        let token_program = rt.account_meta(4)?;
 
         check_token_program(&token_program.key)?;
-        if !vault_pda.is_writable || !receiver_ta.is_writable || !sender.is_writable {
+        if !vault_pda.is_writable || !receiver_ta.is_writable {
             return Err(HtlcError::AccountNotWritable);
-        }
-        if sender.key != lock.sender {
-            return Err(HtlcError::UnauthorizedSender);
         }
 
         let vault_bump_slice = [lock.vault_bump];
@@ -508,13 +513,9 @@ fn process_claim<R: SolanaRuntime>(
 
         if vault_pda.key == receiver_ta.key
             || vault_pda.key == escrow_pda.key
-            || vault_pda.key == sender.key
             || vault_pda.key == receiver.key
             || receiver_ta.key == escrow_pda.key
             || receiver_ta.key == receiver.key
-            || receiver_ta.key == sender.key
-            || sender.key == escrow_pda.key
-            || sender.key == receiver.key
         {
             return Err(HtlcError::DuplicateAccount);
         }
@@ -528,12 +529,28 @@ fn process_claim<R: SolanaRuntime>(
 
         check_spl_owner(&receiver_ta.owner)?;
         let rta_view = read_initialized_token_account(rt, 3, &lock.mint, &lock.receiver)?;
+
+        // Sweep full `vault_view.amount` (>= `lock.amount`) so unsolicited SPL dust donated to
+        // `vault_pda` can never strand vault rent or DoS `CloseAccount`.
+        let sweep_amt = vault_view.amount;
         rta_view
             .amount
-            .checked_add(lock.amount)
+            .checked_add(sweep_amt)
             .ok_or(HtlcError::ArithmeticOverflow)?;
-        rta_view.amount
+        escrow_pda
+            .lamports
+            .checked_add(vault_pda.lamports)
+            .ok_or(HtlcError::ArithmeticOverflow)?;
+        (rta_view.amount, sweep_amt)
     };
+
+    // Fail-fast compute-unit guard before executing the expensive Poseidon2b permutation
+    // (catches transactions missing `ComputeBudgetInstruction::set_compute_unit_limit >= 700_000`).
+    if let Some(remaining) = rt.remaining_compute_units() {
+        if remaining < u64::from(sol_poseidon2b::MIN_CLAIM_COMPUTE_UNITS) {
+            return Err(HtlcError::InsufficientComputeUnits);
+        }
+    }
 
     // Poseidon2b / ADDRFIX_ preimage verification (constant-time equality).
     let derived = sol_poseidon2b::addr_raw(&secret);
@@ -551,26 +568,27 @@ fn process_claim<R: SolanaRuntime>(
     if is_native {
         rt.transfer_owned_lamports(1, 0, lock.amount)?;
     } else {
-        rt.spl_transfer(5, 2, 3, 1, lock.amount, Some(&escrow_seeds))?;
+        rt.spl_transfer(4, 2, 3, 1, claim_amt, Some(&escrow_seeds))?;
 
         let rta_after = read_initialized_token_account(rt, 3, &lock.mint, &lock.receiver)?;
         let expected_rta = receiver_ta_before_amount
-            .checked_add(lock.amount)
+            .checked_add(claim_amt)
             .ok_or(HtlcError::ArithmeticOverflow)?;
         if rta_after.amount != expected_rta {
             return Err(HtlcError::PostTransferBalanceMismatch);
         }
 
-        // SPL dust-griefing defense:
-        // If an attacker donated unsolicited tokens to `vault_pda`, calling `CloseAccount`
-        // would revert because SPL Token requires zero balance to close. Only close `vault_pda`
-        // (returning its rent to `lock.sender`) when the remaining vault balance is 0 so Alice's
-        // Claim can NEVER be DoS'd by unsolicited SPL dust.
         let vault_after =
             read_initialized_token_account(rt, 2, &lock.mint, &escrow_pda.key)?;
-        if vault_after.amount == 0 {
-            rt.spl_close_account(5, 2, 4, 1, &escrow_seeds)?;
+        if vault_after.amount != 0 {
+            return Err(HtlcError::PostTransferBalanceMismatch);
         }
+
+        // Always close `vault_pda` rent lamports directly into `escrow_pda`:
+        // - Zero vault rent is ever stranded (even if an attacker donated SPL dust to `vault_pda`).
+        // - `sender` is not in SPL `Claim` accounts, eliminating sender-executable DoS.
+        // - `sender` reclaims 100% of `escrow_pda` + `vault_pda` rent upon calling `Close`.
+        rt.spl_close_account(4, 2, 1, 1, &escrow_seeds)?;
     }
 
     rt.emit_event(HtlcEvent::Claimed {
@@ -581,6 +599,7 @@ fn process_claim<R: SolanaRuntime>(
     Ok(())
 }
 
+#[inline(never)]
 fn process_refund<R: SolanaRuntime>(
     rt: &mut R,
     lock_id: [u8; 32],
@@ -632,12 +651,12 @@ fn process_refund<R: SolanaRuntime>(
     }
 
     // Strict timelock boundary: Refund succeeds ONLY when `unix_timestamp >= lock.timelock`.
-    if rt.unix_timestamp() < lock.timelock {
+    if rt.unix_timestamp()? < lock.timelock {
         return Err(HtlcError::TimelockNotReached);
     }
 
     let (sender_ta_before_amount, refund_token_amount) = if is_native {
-        let min_rent = rt.minimum_balance(LOCK_ACCOUNT_SIZE);
+        let min_rent = rt.minimum_balance(LOCK_ACCOUNT_SIZE)?;
         let required = lock
             .amount
             .checked_add(min_rent)
@@ -730,6 +749,7 @@ fn process_refund<R: SolanaRuntime>(
     Ok(())
 }
 
+#[inline(never)]
 fn process_close<R: SolanaRuntime>(
     rt: &mut R,
     lock_id: [u8; 32],

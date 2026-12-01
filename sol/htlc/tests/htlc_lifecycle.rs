@@ -194,35 +194,45 @@ fn spl_mainnet_usdt_init_claim_close_full_lifecycle() {
     assert_eq!(lock.amount, usdt_amount);
     assert_eq!(lock.revealed_secret, [0u8; 32]);
 
-    // 2. Alice Claims USDT; vault_pda closes and returns vault rent to Bob!
+    // 2. Alice Claims USDT; vault_pda closes and transfers vault rent directly into escrow_pda!
     rt.claim_spl(
         alice,
         escrow_pda,
         vault_pda,
         alice_usdt_ata,
-        bob,
         lock_id,
         secret,
     )
     .expect("Claim Mainnet USDT");
 
     assert_eq!(rt.token_balance(&alice_usdt_ata), 50_000_000 + usdt_amount);
-    assert_eq!(rt.lamports(&bob), bob_sol_start - e_rent);
+    assert_eq!(rt.lamports(&bob), bob_sol_start - e_rent - v_rent);
+    assert_eq!(rt.lamports(&escrow_pda), e_rent + v_rent);
     assert_eq!(rt.lamports(&alice), alice_sol_start);
     let closed_vault = rt.account(&vault_pda);
     assert_eq!(closed_vault.lamports, 0);
     assert_eq!(closed_vault.owner, SYSTEM_PROGRAM_ID);
     assert!(closed_vault.data.is_empty());
+    assert!(!rt.accounts.contains_key(&vault_pda));
 
     let claimed = rt.read_lock(&escrow_pda);
     assert_eq!(claimed.status, LockStatus::Claimed);
     assert_eq!(claimed.revealed_secret, secret);
 
-    // 3. Bob Closes escrow_pda and gets 100% of both rents back!
+    // 3. Bob Closes escrow_pda and gets 100% of BOTH rents (escrow_rent + vault_rent = 4,517,040) back!
     rt.close_escrow(bob, escrow_pda, lock_id)
         .expect("Close USDT escrow");
+    assert_eq!(e_rent + v_rent, 4_517_040);
     assert_eq!(rt.lamports(&bob), bob_sol_start);
     assert_eq!(rt.lamports(&escrow_pda), 0);
+    assert_eq!(
+        rt.events.last(),
+        Some(&HtlcEvent::Closed {
+            lock_id,
+            sender: bob,
+            reclaimed_lamports: e_rent + v_rent,
+        })
+    );
 }
 
 #[test]
@@ -329,9 +339,11 @@ fn devnet_usdc_allowed_on_devnet_and_rejected_on_mainnet() {
         .expect("InitLock Devnet USDC");
 
     devnet
-        .claim_spl(alice, escrow_pda, vault_pda, alice_ata, bob, lock_id, secret)
+        .claim_spl(alice, escrow_pda, vault_pda, alice_ata, lock_id, secret)
         .expect("Claim Devnet USDC");
     assert_eq!(devnet.token_balance(&alice_ata), amount);
+    assert_eq!(devnet.lamports(&vault_pda), 0);
+    assert_eq!(devnet.lamports(&escrow_pda), escrow_rent() + vault_rent());
 
     devnet
         .close_escrow(bob, escrow_pda, lock_id)
@@ -376,7 +388,7 @@ fn custom_policy_and_multiple_concurrent_locks() {
 
     rt.claim_native(alice, pda_sol, id_sol, s1)
         .expect("claim 1");
-    rt.claim_spl(alice, pda_spl, vault_spl, alice_ata, bob, id_spl, s2)
+    rt.claim_spl(alice, pda_spl, vault_spl, alice_ata, id_spl, s2)
         .expect("claim 2");
 
     assert_eq!(rt.read_lock(&pda_sol).revealed_secret, s1);

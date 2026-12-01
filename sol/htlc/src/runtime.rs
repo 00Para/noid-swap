@@ -15,6 +15,7 @@ pub struct AccountMetaView {
     pub data_len: usize,
     pub is_signer: bool,
     pub is_writable: bool,
+    pub executable: bool,
 }
 
 /// Structured lifecycle events emitted by the HTLC escrow processor.
@@ -58,11 +59,18 @@ pub trait SolanaRuntime {
     fn cluster_policy(&self) -> ClusterPolicy;
 
     /// Current Solana cluster Unix timestamp (`Clock::get()?.unix_timestamp`).
-    fn unix_timestamp(&self) -> i64;
+    fn unix_timestamp(&self) -> Result<i64, HtlcError>;
 
     /// Minimum rent-exempt lamport balance for an account with `data_len` bytes
     /// (`Rent::get()?.minimum_balance(data_len)`).
-    fn minimum_balance(&self, data_len: usize) -> u64;
+    fn minimum_balance(&self, data_len: usize) -> Result<u64, HtlcError>;
+
+    /// Remaining compute units available to the current transaction (`sol_remaining_compute_units()`
+    /// on sBPF). Returns `None` if the runtime does not expose a compute-unit meter.
+    #[inline]
+    fn remaining_compute_units(&self) -> Option<u64> {
+        None
+    }
 
     /// Number of accounts passed into the current instruction.
     fn account_count(&self) -> usize;
@@ -102,11 +110,13 @@ pub trait SolanaRuntime {
     }
 
     /// Create and allocate a PDA account safely even if an attacker pre-funded `pda_idx` with
-    /// lamports prior to initialization:
+    /// lamports prior to initialization, binding the CPI explicitly to `system_program_idx`:
     /// - If `pda.lamports == 0`: System Program `CreateAccount(payer -> pda, transfer_lamports, space, owner)` signed by `signer_seeds`.
     /// - If `pda.lamports > 0`: optional `Transfer(payer -> pda, transfer_lamports)` + `Allocate(pda, space)` + `Assign(pda, owner)` signed by `signer_seeds`.
+    #[allow(clippy::too_many_arguments)]
     fn create_pda_account(
         &mut self,
+        system_program_idx: usize,
         payer_idx: usize,
         pda_idx: usize,
         transfer_lamports: u64,

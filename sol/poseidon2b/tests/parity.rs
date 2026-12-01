@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use sol_poseidon2b::{
     addr_raw, addr_stock, clmul32, clmul64, derive, estimate_sbpf_cus, flat_to_tower, gf_mul,
-    gf_sqr, mds_full, mds_partial, permute, permute_flat, tower_to_flat,
+    gf_sqr, mds_full, mds_partial, permute, permute_flat, tower_to_flat, MIN_CLAIM_COMPUTE_UNITS,
+    RECOMMENDED_CLAIM_COMPUTE_UNITS,
 };
 
 /// Deterministic SplitMix64 PRNG (zero dependencies, reproducible across runs).
@@ -439,7 +440,25 @@ fn kat_parity_with_eth_htlc_poseidon_v2_and_vendor_vectors() {
 #[test]
 fn print_sbpf_cost_report_and_benchmark_vs_equiv_portable() {
     let report = estimate_sbpf_cus();
-    print!("\n{report}");
+    let rendered = format!("{report}");
+    print!("\n{rendered}");
+
+    // Honest 2-address sBPF cost model & unmeasured disclosure invariants.
+    assert!(rendered.contains("ESTIMATED (unmeasured until cargo build-sbf / mollusk)"));
+    assert!(rendered.contains("set_compute_unit_limit >= 700_000"));
+    assert!(rendered.contains("host/structural estimate"));
+    assert_eq!(report.cus_per_clmul32, 72);
+    assert_eq!(report.cus_per_clmul64, 240);
+    assert_eq!(report.cus_per_gf_mul_reduce, 45);
+    assert_eq!(report.cus_per_gf_mul, 789);
+    assert_eq!(report.cus_per_gf_sqr, 145);
+    assert_eq!(report.cus_per_basis_conv, 340);
+    assert_eq!(report.cus_addr_raw_ideal, 383_236);
+    assert_eq!(report.cus_addr_raw_estimated, 440_721);
+    assert_eq!(MIN_CLAIM_COMPUTE_UNITS, 600_000);
+    assert_eq!(RECOMMENDED_CLAIM_COMPUTE_UNITS, 700_000);
+    assert!(report.cus_addr_raw_estimated < MIN_CLAIM_COMPUTE_UNITS);
+    assert!(RECOMMENDED_CLAIM_COMPUTE_UNITS < report.solana_max_tx_cu_limit);
 
     let mut rng = SplitMix64::new(0xBE4C_4000_501A_4A00);
     const N: usize = 2_000;

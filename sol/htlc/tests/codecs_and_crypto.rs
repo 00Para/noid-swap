@@ -3,9 +3,10 @@ use sol_htlc::{
     encode_spl_token_account, is_public_test_vector_lock_addr, parse_spl_mint,
     parse_spl_token_account, sha256, sha256_slices, ClusterPolicy, HtlcError, HtlcInstruction,
     LockAccount, LockStatus, SplAccountState, SplMintView, SplTokenAccountView, DEVNET_USDC_MINT,
-    LOCK_ACCOUNT_MAGIC, LOCK_ACCOUNT_SIZE, LOCK_ACCOUNT_VERSION, LOCK_ID_DOMAIN, MAINNET_USDC_MINT,
-    MAINNET_USDT_MINT, NATIVE_SOL_MINT, SPL_MINT_SIZE, SPL_TOKEN_2022_PROGRAM_ID,
-    SPL_TOKEN_ACCOUNT_SIZE, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    KAT_ADDR_ALL_80, KAT_ADDR_ALL_FF, KAT_ADDR_ALL_ZERO, KAT_ADDR_SEQ_00_1F, LOCK_ACCOUNT_MAGIC,
+    LOCK_ACCOUNT_SIZE, LOCK_ACCOUNT_VERSION, LOCK_ID_DOMAIN, MAINNET_USDC_MINT, MAINNET_USDT_MINT,
+    NATIVE_SOL_MINT, SPL_MINT_SIZE, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_ACCOUNT_SIZE,
+    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
 };
 
 fn hex_to_32(hex: &str) -> [u8; 32] {
@@ -267,6 +268,47 @@ fn cluster_policy_and_public_test_vector_checks() {
     let mut flipped = safe_addr;
     flipped[31] ^= 1;
     assert!(!ct_eq32(&safe_addr, &flipped));
+}
+
+#[test]
+fn precomputed_kat_constants_match_poseidon2b_and_equiv_portable_bit_for_bit() {
+    let mut seq = [0u8; 32];
+    for (i, b) in seq.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+
+    let cases: [(&str, [u8; 32], [u8; 32]); 4] = [
+        ("all_zero", [0x00u8; 32], KAT_ADDR_ALL_ZERO),
+        ("seq_00_1f", seq, KAT_ADDR_SEQ_00_1F),
+        ("all_ff", [0xffu8; 32], KAT_ADDR_ALL_FF),
+        ("all_80", [0x80u8; 32], KAT_ADDR_ALL_80),
+    ];
+
+    assert!(is_public_test_vector_lock_addr(&[0u8; 32]));
+    for (label, secret, constant_digest) in cases {
+        let sol_digest = sol_poseidon2b::addr_raw(&secret);
+        let ref_digest = equiv_portable::addr(&secret);
+        assert_eq!(
+            constant_digest, sol_digest,
+            "KAT constant {label} diverged from sol_poseidon2b::addr_raw"
+        );
+        assert_eq!(
+            constant_digest, ref_digest,
+            "KAT constant {label} diverged from equiv_portable::addr"
+        );
+        assert!(
+            is_public_test_vector_lock_addr(&constant_digest),
+            "is_public_test_vector_lock_addr missed {label}"
+        );
+
+        // Single-bit flip must NOT be falsely flagged.
+        let mut flipped = constant_digest;
+        flipped[0] ^= 1;
+        assert!(
+            !is_public_test_vector_lock_addr(&flipped),
+            "1-bit flipped {label} falsely flagged"
+        );
+    }
 }
 
 #[test]
@@ -576,6 +618,8 @@ fn htlc_error_codes_are_unique_and_stable() {
         HtlcError::InvalidBase58,
         HtlcError::BufferTooSmall,
         HtlcError::PdaDerivationFailed,
+        HtlcError::InsufficientComputeUnits,
+        HtlcError::SysvarUnavailable,
     ];
     let mut codes = BTreeSet::new();
     for e in all {

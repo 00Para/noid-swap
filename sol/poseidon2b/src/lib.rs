@@ -3,23 +3,29 @@
 //!
 //! # Architecture (Solana sBPF 64-bit RISC, no `clmul`, no `mulhu`, 4 KiB stack frames)
 //!
-//! - **Carry-less 32x32 -> 64 (`clmul32`)**: 4-way spaced bit-lane masked `u64` integer
-//!   multiplications (`mul64`, 1 CU each on sBPF). Each operand is partitioned into four
+//! - **Carry-less 32x32 -> 64 (`clmul32`, `#[inline(never)]`)**: 4-way spaced bit-lane masked `u64`
+//!   integer multiplications (`mul64`, 1 CU each on sBPF). Each operand is partitioned into four
 //!   8-bit slices at residue classes `0, 1, 2, 3 (mod 4)`. Every partial product `a_i * b_j`
 //!   has maximum column sum `8 < 16 = 2^4` (strictly zero inter-lane carries) and maximum
-//!   magnitude `(0x8888_8888)^2 < 2^63` (zero 64-bit overflow). Completely branchless.
+//!   magnitude `(0x8888_8888)^2 < 2^63` (zero 64-bit overflow). Completely branchless. Returns
+//!   `u64` in `r0` (zero `sret`), preventing register-spill explosion inside `clmul64`/`gf_mul`.
 //! - **Carry-less 64x64 -> 128 (`clmul64`)**: 1-level Karatsuba over 32-bit limbs
-//!   (`3 * clmul32` = 48 `mul64` instructions, 153 sBPF CUs, branchless).
-//! - **GF(2^128) multiply (`gf_mul`)**: 1-level Karatsuba over 64-bit limbs
+//!   (`3 * clmul32` = 48 `mul64` instructions; ~240 estimated 2-address sBPF CUs, branchless).
+//! - **GF(2^128) multiply (`gf_mul`, `#[inline(never)]`)**: 1-level Karatsuba over 64-bit limbs
 //!   (`3 * clmul64` = 144 `mul64` instructions) + 2-fold 64-bit-limb reduction modulo
-//!   `x^128 + x^7 + x^2 + x + 1` (499 sBPF CUs, branchless).
+//!   `x^128 + x^7 + x^2 + x + 1` (~789 estimated 2-address sBPF CUs, branchless).
 //! - **GF(2^128) square (`gf_sqr`)**: 4x 32->64-bit `spread32` + simplified 2-fold reduction
-//!   (112 sBPF CUs, branchless).
+//!   (~145 estimated 2-address sBPF CUs, branchless).
 //! - **Basis conversions (`tower_to_flat` / `flat_to_tower`)**: compile-time nibble-sliced
-//!   `static` LUTs in `.rodata` (`2 * 8 KiB = 16 KiB`), branchless, zero stack tables.
-//! - **Factored MDS layers (`mds_full` / `mds_partial`)**: identical algebraic factoring to
-//!   `eth/scripts/poseidon/gen.js` (4 `gf_mul` per `mds_full`, 4 `gf_mul` per `mds_partial`,
-//!   reducing total multiplications per permutation from 502 to 448).
+//!   `static` LUTs in `.rodata` (`2 * 8 KiB = 16 KiB`), branchless, zero stack tables
+//!   (~340 estimated 2-address sBPF CUs each).
+//! - **Factored MDS layers (`mds_full` / `mds_partial`, `#[inline(never)]`)**: identical algebraic
+//!   factoring to `eth/scripts/poseidon/gen.js` (4 `gf_mul` per `mds_full`, 4 `gf_mul` per
+//!   `mds_partial`, reducing total multiplications per permutation from 502 to 448).
+//! - **4 KiB sBPF stack-frame discipline**: `clmul32`, `gf_mul`, `mds_full`, `mds_partial`,
+//!   `permute_flat`, and `addr_raw` are marked `#[inline(never)]` so LLVM cannot fuse the call
+//!   chain into a single oversized stack frame. All CU and stack figures in [`SbpfCostReport`]
+//!   are conservative structural estimates until measured on an actual `cargo build-sbf` ELF.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -79,8 +85,12 @@ pub fn flat_to_tower(v: u128) -> u128 {
 ///   - In `a_i * b_j = 2^(i+j) * sum_{k=0}^{14} C_k * 16^k`, every base-16 digit satisfies
 ///     `0 <= C_k <= 8 < 16`, so **zero carries** ever propagate between polynomial terms.
 ///   - Maximum product is `(0x8888_8888)^2 = 0x48D1_59E2_1D95_0C84 < 2^63 < 2^64`.
-///   - Exact sBPF cost: 8 `and` + 16 `mul64` + 12 `xor64` + 4 `lddw` + 4 `and64` + 3 `or64` = 47 CUs.
-#[inline(always)]
+///   - Marked `#[inline(never)]` so LLVM keeps `clmul64`/`gf_mul` stack frames tiny on sBPF:
+///     returns `u64` directly in `r0` (zero `sret`, 2 CU call/exit cost), eliminating register
+///     spill explosion across 10 GP registers (`r0..r9`).
+///   - Estimated 2-address sBPF cost: ~72 CUs (47 core ALU + ~18 destructive 2-addr `mov64` +
+///     ~7 stack-spill/call-exit overhead; unmeasured until `cargo build-sbf` / `mollusk`).
+#[inline(never)]
 pub const fn clmul32(a: u32, b: u32) -> u64 {
     let a = a as u64;
     let b = b as u64;
@@ -119,7 +129,7 @@ pub const fn clmul32(a: u32, b: u32) -> u64 {
 }
 
 /// Branchless, constant-time 64x64 -> 128-bit carry-less multiplication in GF(2)[x]
-/// using 1-level Karatsuba over 32-bit limbs (3x `clmul32`, 48 `mul64`, 153 sBPF CUs).
+/// using 1-level Karatsuba over 32-bit limbs (3x `clmul32`, 48 `mul64`, ~240 estimated 2-addr sBPF CUs).
 #[inline]
 pub const fn clmul64(a: u64, b: u64) -> u128 {
     let a_lo = a as u32;
@@ -137,8 +147,8 @@ pub const fn clmul64(a: u64, b: u64) -> u128 {
 }
 
 /// 2-fold reduction of a 256-bit polynomial `p0 + p1*x^64 + p2*x^128 + p3*x^192`
-/// modulo `x^128 + x^7 + x^2 + x + 1` using purely 64-bit ALU operations (32 sBPF CUs).
-#[inline(always)]
+/// modulo `x^128 + x^7 + x^2 + x + 1` using purely 64-bit ALU operations (~45 estimated 2-addr sBPF CUs).
+#[inline]
 const fn reduce_gcm_limbs(p0: u64, p1: u64, p2: u64, p3: u64) -> u128 {
     // Fold 1: hi * x^128 == hi * (1 + x + x^2 + x^7) mod P(x)
     let t_lo = p2 ^ (p2 << 1) ^ (p2 << 2) ^ (p2 << 7);
@@ -155,8 +165,9 @@ const fn reduce_gcm_limbs(p0: u64, p1: u64, p2: u64, p3: u64) -> u128 {
 /// Branchless, constant-time multiplication in `GF(2)[x] / (x^128 + x^7 + x^2 + x + 1)`
 /// (flat / GCM polynomial basis, bit `i` = coefficient of `x^i`).
 ///
-/// Uses Karatsuba (`3 * clmul64`) + 2-fold 64-bit-limb reduction (499 sBPF CUs).
-#[inline]
+/// Uses Karatsuba (`3 * clmul64`) + 2-fold 64-bit-limb reduction (~789 estimated 2-addr sBPF CUs).
+/// Marked `#[inline(never)]` to isolate its stack frame from `sbox_x7`/`mds_full`/`mds_partial`.
+#[inline(never)]
 pub const fn gf_mul(a: u128, b: u128) -> u128 {
     let a_lo = a as u64;
     let a_hi = (a >> 64) as u64;
@@ -175,8 +186,8 @@ pub const fn gf_mul(a: u128, b: u128) -> u128 {
     reduce_gcm_limbs(p0, p1, p2, p3)
 }
 
-/// Spread 32 bits into the even bit positions of a `u64` (20 sBPF CUs, purely 64-bit ops).
-#[inline(always)]
+/// Spread 32 bits into the even bit positions of a `u64` (~25 estimated 2-addr sBPF CUs).
+#[inline]
 const fn spread32(v: u32) -> u64 {
     let mut x = v as u64;
     x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
@@ -190,8 +201,8 @@ const fn spread32(v: u32) -> u64 {
 /// Branchless, constant-time squaring in `GF(2)[x] / (x^128 + x^7 + x^2 + x + 1)`.
 ///
 /// Squaring is GF(2)-linear: `(sum a_i x^i)^2 = sum a_i x^(2i)`.
-/// Uses 4x `spread32` + 2-fold 64-bit-limb reduction (112 sBPF CUs).
-#[inline(always)]
+/// Uses 4x `spread32` + 2-fold 64-bit-limb reduction (~145 estimated 2-addr sBPF CUs).
+#[inline]
 pub const fn gf_sqr(a: u128) -> u128 {
     let p0 = spread32(a as u32);
     let p1 = spread32((a >> 32) as u32);
@@ -209,7 +220,7 @@ pub const fn gf_sqr(a: u128) -> u128 {
 }
 
 /// Poseidon2b S-box `x^7 = (x * x^2) * x^4` (2 `gf_sqr` + 2 `gf_mul`).
-#[inline(always)]
+#[inline]
 const fn sbox_x7(x: u128) -> u128 {
     let x2 = gf_sqr(x);
     let x4 = gf_sqr(x2);
@@ -225,7 +236,7 @@ const fn sbox_x7(x: u128) -> u128 {
 ///   `out1 = T2*(a^b) ^ T1*b ^ c ^ d`
 ///   `out2 = sum ^ T1*(b^d) ^ T2*(c^d)`
 ///   `out3 = a ^ b ^ T2*(c^d) ^ T1*d`
-#[inline(always)]
+#[inline(never)]
 pub fn mds_full(s: &mut [u128; STATE_SIZE]) {
     let [a, b, c, d] = *s;
     let ab = a ^ b;
@@ -245,7 +256,7 @@ pub fn mds_full(s: &mut [u128; STATE_SIZE]) {
 /// Factored `MDS_PARTIAL` in the flat basis (4 `gf_mul`),
 /// matching `eth/scripts/poseidon/gen.js` (`E[i] = flat(d_i) ^ 1`):
 ///   `out_i = sum ^ E[i] * in_i`
-#[inline(always)]
+#[inline(never)]
 pub fn mds_partial(s: &mut [u128; STATE_SIZE]) {
     let [a, b, c, d] = *s;
     let sum = a ^ b ^ c ^ d;
@@ -258,6 +269,7 @@ pub fn mds_partial(s: &mut [u128; STATE_SIZE]) {
 // ------------------------------------------------------------------ permutation & sponge functions
 
 /// Poseidon2b permutation on a flat-basis 4-lane state (initial MDS + 4 full + 58 partial + 4 full rounds).
+#[inline(never)]
 pub fn permute_flat(s: &mut [u128; STATE_SIZE]) {
     mds_full(s);
 
@@ -298,7 +310,7 @@ pub fn permute(state: &mut [u128; STATE_SIZE]) {
     state[3] = flat_to_tower(f[3]);
 }
 
-#[inline(always)]
+#[inline]
 fn limbs(b: &[u8; 32]) -> (u128, u128) {
     let mut lo = [0u8; 16];
     let mut hi = [0u8; 16];
@@ -307,7 +319,7 @@ fn limbs(b: &[u8; 32]) -> (u128, u128) {
     (u128::from_le_bytes(lo), u128::from_le_bytes(hi))
 }
 
-#[inline(always)]
+#[inline]
 fn unlimbs(lo: u128, hi: u128) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[..16].copy_from_slice(&lo.to_le_bytes());
@@ -320,6 +332,7 @@ fn unlimbs(lo: u128, hi: u128) -> [u8; 32] {
 /// Capacity lanes `[ADDRFIX_ << 64, ADDRFIX_]` are pre-converted to the flat basis at compile
 /// time (`IV_HI_FLAT`, `IV_LO_FLAT`), and only output lanes 0 and 1 are converted back to tower
 /// basis, saving 4 of 8 basis conversions per call.
+#[inline(never)]
 pub fn addr_raw(secret: &[u8; 32]) -> [u8; 32] {
     let (lo, hi) = limbs(secret);
     let mut st = [tower_to_flat(lo), tower_to_flat(hi), IV_HI_FLAT, IV_LO_FLAT];
@@ -360,8 +373,28 @@ pub fn addr_stock(master: &[u8; 32]) -> [u8; 32] {
 
 // ------------------------------------------------------------------ Solana sBPF cost model
 
-/// Exact operation counts, per-primitive sBPF instruction (CU) breakdown, `.rodata` footprint,
-/// and conservative stack-frame estimate for `sol_poseidon2b::addr_raw` on Solana sBPF.
+/// Recommended Solana `ComputeBudgetInstruction::set_compute_unit_limit` for a full HTLC
+/// `Claim` transaction (Poseidon2b `addr_raw` + account/PDA checks + SPL/native payout CPI).
+///
+/// Conservative until measured on an actual `cargo build-sbf` ELF via `mollusk` /
+/// `solana-program-test`.
+pub const RECOMMENDED_CLAIM_COMPUTE_UNITS: u32 = 700_000;
+
+/// Minimum remaining compute units enforced fail-fast by `sol-htlc` `Claim` immediately before
+/// invoking `sol_poseidon2b::addr_raw`.
+///
+/// Conservative until measured on an actual `cargo build-sbf` ELF via `mollusk` /
+/// `solana-program-test`.
+pub const MIN_CLAIM_COMPUTE_UNITS: u32 = 600_000;
+
+/// Operation counts, honest 2-address sBPF instruction (CU) estimates, `.rodata` footprint,
+/// and structural/host-observed stack-frame estimates for `sol_poseidon2b::addr_raw`.
+///
+/// **Important**: CU and stack-frame numbers below are **ESTIMATED (unmeasured until
+/// `cargo build-sbf` / `mollusk`)** — they model Solana sBPF's destructive 2-address ISA
+/// (`mov64` operand preservation), 10 general-purpose registers (`r0..r9`), `u128` `sret`
+/// memory traffic, and `#[inline(never)]` BPF call/exit overhead, NOT verified sBPF ELF
+/// measurements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SbpfCostReport {
     /// Total S-boxes per permutation (`F_ROUNDS * STATE_SIZE + P_ROUNDS = 90`).
@@ -383,33 +416,38 @@ pub struct SbpfCostReport {
     /// Total 4-bit nibble LUT lookups in `addr_raw` (`(2 + 2) * 32 = 128`).
     pub basis_table_lookups: u32,
 
-    /// Exact sBPF instructions (1 CU each) for one `clmul32`:
-    /// 8 `and` + 16 `mul64` + 12 `xor64` + 4 `lddw` + 4 `and64` + 3 `or64`.
+    /// Estimated 2-address sBPF CUs for one `clmul32`:
+    /// 47 core ALU + ~18 destructive 2-addr `mov64` copies + ~7 stack-spill/call-exit overhead.
     pub cus_per_clmul32: u32,
-    /// Exact sBPF instructions for one `clmul64` (`3 * clmul32` + 12 Karatsuba split/recombine ops).
+    /// Estimated 2-address sBPF CUs for one `clmul64` (`3 * clmul32 + 24`, incl. `u128` `sret`
+    /// traffic and Karatsuba split/recombine).
     pub cus_per_clmul64: u32,
-    /// Exact sBPF instructions for 2-fold 64-bit-limb reduction mod `x^128 + x^7 + x^2 + x + 1`.
+    /// Estimated 2-address sBPF CUs for 2-fold 64-bit-limb reduction mod `x^128 + x^7 + x^2 + x + 1`
+    /// (destructive 2-addr shifts on `p2`/`p3`).
     pub cus_per_gf_mul_reduce: u32,
-    /// Exact sBPF instructions for one `gf_mul` (`3 * clmul64` + 8 Karatsuba ops + 32 reduce ops).
+    /// Estimated 2-address sBPF CUs for one `gf_mul`
+    /// (`3 * clmul64 + 24 + cus_per_gf_mul_reduce`, incl. `u128` `sret` and call/exit).
     pub cus_per_gf_mul: u32,
-    /// Exact sBPF instructions for one `gf_sqr` (4 split + `4 * 20` spread32 + 28 reduce ops).
+    /// Estimated 2-address sBPF CUs for one `gf_sqr` (`4 * 25` 2-addr `spread32` + `45` reduce/split).
     pub cus_per_gf_sqr: u32,
-    /// Exact sBPF instructions for one nibble-LUT basis conversion (32 * 8 + 52 rolled-loop overhead).
+    /// Estimated 2-address sBPF CUs for one nibble-LUT basis conversion (rolled loop + 2-addr overhead).
     pub cus_per_basis_conv: u32,
 
-    /// Total ideal CUs spent in `gf_mul` (`gf_mul_total * cus_per_gf_mul`).
+    /// Total 2-address baseline CUs spent in `gf_mul` (`gf_mul_total * cus_per_gf_mul`).
     pub cus_gf_mul_total: u32,
-    /// Total ideal CUs spent in `gf_sqr` (`gf_sqr_total * cus_per_gf_sqr`).
+    /// Total 2-address baseline CUs spent in `gf_sqr` (`gf_sqr_total * cus_per_gf_sqr`).
     pub cus_gf_sqr_total: u32,
-    /// Total ideal CUs spent in basis conversions (`4 * cus_per_basis_conv`).
+    /// Total 2-address baseline CUs spent in basis conversions (`4 * cus_per_basis_conv`).
     pub cus_basis_total: u32,
-    /// Ideal CUs spent in MDS XORs, round-constant loads/XORs, limb packing, and round loops.
+    /// 2-address baseline CUs spent in MDS XORs, round-constant loads/XORs, limb packing,
+    /// round loops, and `#[inline(never)]` MDS call/exit overhead.
     pub cus_linear_and_rc: u32,
-    /// Sum of ideal sBPF instructions for `addr_raw` before register-spill/call overhead.
+    /// Sum of 2-address sBPF baseline CUs for `addr_raw` before register-spill/LLVM-variance margin.
     pub cus_addr_raw_ideal: u32,
-    /// Conservative 10% margin for 10-register sBPF spills and BPF-to-BPF call/exit overhead.
+    /// Conservative 15% margin for 10-register sBPF spills and LLVM codegen variance.
     pub cus_call_and_spill_margin: u32,
-    /// Total estimated Solana sBPF Compute Units for one `addr_raw` call (ideal + 10% margin).
+    /// Total estimated Solana sBPF Compute Units for one `addr_raw` call (2-addr baseline + 15% margin;
+    /// unmeasured until `cargo build-sbf` / `mollusk`).
     pub cus_addr_raw_estimated: u32,
     /// Solana default per-transaction CU budget (without `ComputeBudgetInstruction`).
     pub solana_default_tx_cu_limit: u32,
@@ -422,16 +460,20 @@ pub struct SbpfCostReport {
     pub rodata_round_constants_bytes: usize,
     /// Total `.rodata` table bytes (`17,824` B = 17.41 KiB).
     pub rodata_total_bytes: usize,
-    /// Conservative upper bound on any single function's sBPF stack frame (bytes).
+    /// Host-observed / structural estimate for any single function's stack frame (bytes).
+    /// NOT a guaranteed sBPF frame size — must be verified on the compiled `cargo build-sbf` ELF.
     pub stack_frame_max_bytes: usize,
-    /// Conservative upper bound on cumulative call-stack depth across `addr_raw` (bytes).
+    /// Host-observed / structural estimate for cumulative call-stack depth across `addr_raw` (bytes).
+    /// NOT a guaranteed sBPF measurement — pending `cargo build-sbf` ELF verification.
     pub stack_total_depth_bytes: usize,
     /// Solana sBPF hard per-frame stack limit (`4,096` bytes).
     pub solana_sbpf_stack_frame_limit: usize,
 }
 
-/// Compute the deterministic Solana sBPF Compute Unit, `.rodata`, and stack-frame cost model
-/// for `sol_poseidon2b::addr_raw`.
+/// Compute the deterministic, conservative 2-address Solana sBPF Compute Unit, `.rodata`,
+/// and structural stack-frame cost estimate for `sol_poseidon2b::addr_raw`.
+///
+/// All CU and stack numbers are **ESTIMATED (unmeasured until `cargo build-sbf` / `mollusk`)**.
 pub const fn estimate_sbpf_cus() -> SbpfCostReport {
     let sbox_count = (F_ROUNDS * STATE_SIZE + P_ROUNDS) as u32; // 90
     let gf_mul_sbox = sbox_count * 2; // 180
@@ -444,24 +486,25 @@ pub const fn estimate_sbpf_cus() -> SbpfCostReport {
     let flat_to_tower_calls = 2;
     let basis_table_lookups = (tower_to_flat_calls + flat_to_tower_calls) * 32; // 128
 
-    // Per-primitive exact 64-bit sBPF ALU instruction counts (1 CU per instruction):
-    let cus_per_clmul32 = 8 + 16 + 12 + 4 + 4 + 3; // 47
-    let cus_per_clmul64 = 4 + 2 + 3 * cus_per_clmul32 + 2 + 4; // 153
-    let cus_per_gf_mul_reduce = 6 + 5 + 7 + 5 + 6 + 3; // 32
-    let cus_per_gf_mul = 2 + 3 * cus_per_clmul64 + 4 + 2 + cus_per_gf_mul_reduce; // 499
-    let cus_per_gf_sqr = 4 + 4 * 20 + 28; // 112
-    let cus_per_basis_conv = 32 * 8 + 52; // 308
+    // Honest 2-address sBPF per-primitive estimates (10 GP regs r0..r9, destructive 2-addr
+    // ALU ops requiring `mov64`, `u128` `sret` memory traffic, and +2 CU BPF call/exit cost):
+    let cus_per_clmul32 = 47 + 18 + 7; // 72
+    let cus_per_clmul64 = 3 * cus_per_clmul32 + 24; // 240
+    let cus_per_gf_mul_reduce = 45; // 45
+    let cus_per_gf_mul = 3 * cus_per_clmul64 + 24 + cus_per_gf_mul_reduce; // 789
+    let cus_per_gf_sqr = 4 * 25 + 45; // 145
+    let cus_per_basis_conv = 340; // 340
 
-    let cus_gf_mul_total = gf_mul_total * cus_per_gf_mul; // 223,552
-    let cus_gf_sqr_total = gf_sqr_total * cus_per_gf_sqr; // 20,160
-    let cus_basis_total = (tower_to_flat_calls + flat_to_tower_calls) * cus_per_basis_conv; // 1,232
-    // 9 * 26 (mds_full XORs + const loads) + 58 * 22 (mds_partial) + 90 * 4 (RC) + 300 (limbs/loop)
-    let cus_linear_and_rc = 9 * 26 + 58 * 22 + 90 * 4 + 300; // 2,170
+    let cus_gf_mul_total = gf_mul_total * cus_per_gf_mul; // 353,472
+    let cus_gf_sqr_total = gf_sqr_total * cus_per_gf_sqr; // 26,100
+    let cus_basis_total = (tower_to_flat_calls + flat_to_tower_calls) * cus_per_basis_conv; // 1,360
+    // 9 * 28 (mds_full XORs + const loads + call/exit) + 58 * 24 (mds_partial + call/exit) + 90 * 4 (RC) + 300 (limbs/loop)
+    let cus_linear_and_rc = 9 * 28 + 58 * 24 + 90 * 4 + 300; // 2,304
 
     let cus_addr_raw_ideal =
-        cus_gf_mul_total + cus_gf_sqr_total + cus_basis_total + cus_linear_and_rc; // 247,114
-    let cus_call_and_spill_margin = cus_addr_raw_ideal / 10; // 24,711 (+10% conservative)
-    let cus_addr_raw_estimated = cus_addr_raw_ideal + cus_call_and_spill_margin; // 271,825
+        cus_gf_mul_total + cus_gf_sqr_total + cus_basis_total + cus_linear_and_rc; // 383,236
+    let cus_call_and_spill_margin = (cus_addr_raw_ideal * 15) / 100; // 57,485 (+15% conservative)
+    let cus_addr_raw_estimated = cus_addr_raw_ideal + cus_call_and_spill_margin; // 440,721
 
     let rodata_basis_tables_bytes = BASIS_TABLES_RODATA_BYTES;
     let rodata_round_constants_bytes = ROUND_CONSTANTS_RODATA_BYTES;
@@ -503,7 +546,10 @@ pub const fn estimate_sbpf_cus() -> SbpfCostReport {
 
 impl fmt::Display for SbpfCostReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "=== sol-poseidon2b Solana sBPF Cost Report (addr_raw) ===")?;
+        writeln!(
+            f,
+            "=== sol-poseidon2b Solana sBPF Cost Report (addr_raw) — ESTIMATED (unmeasured until cargo build-sbf / mollusk) ==="
+        )?;
         writeln!(
             f,
             "Op counts:       sbox={}, gf_mul={} (sbox={} + mds_full={} + mds_partial={}), gf_sqr={}, basis_calls={} ({} nibble lookups)",
@@ -518,7 +564,7 @@ impl fmt::Display for SbpfCostReport {
         )?;
         writeln!(
             f,
-            "Per-op sBPF CUs: clmul32={}, clmul64={}, gf_mul={} (reduce={}), gf_sqr={}, basis_conv={}",
+            "Per-op 2-addr:   clmul32={}, clmul64={}, gf_mul={} (reduce={}), gf_sqr={}, basis_conv={} CUs [ESTIMATED]",
             self.cus_per_clmul32,
             self.cus_per_clmul64,
             self.cus_per_gf_mul,
@@ -528,7 +574,7 @@ impl fmt::Display for SbpfCostReport {
         )?;
         writeln!(
             f,
-            "CU breakdown:    gf_mul={} + gf_sqr={} + basis={} + linear_rc={} = {} ideal (+{} spill/call margin) => {} estimated CUs",
+            "CU breakdown:    gf_mul={} + gf_sqr={} + basis={} + linear_rc={} = {} 2-addr baseline (+{} 15% spill/LLVM margin) => {} estimated CUs",
             self.cus_gf_mul_total,
             self.cus_gf_sqr_total,
             self.cus_basis_total,
@@ -542,10 +588,11 @@ impl fmt::Display for SbpfCostReport {
             .unwrap_or(0);
         writeln!(
             f,
-            "Solana budget:   {}.{}% of {} max tx CUs (needs ComputeBudgetInstruction::set_compute_unit_limit >= 350_000 for full HTLC claim vs {} default)",
+            "Solana budget:   {}.{}% of {} max tx CUs (recommend ComputeBudgetInstruction::set_compute_unit_limit >= 700_000 [min guard {}] vs {} default)",
             pct_max_x10 / 10,
             pct_max_x10 % 10,
             self.solana_max_tx_cu_limit,
+            MIN_CLAIM_COMPUTE_UNITS,
             self.solana_default_tx_cu_limit,
         )?;
         writeln!(
@@ -561,11 +608,11 @@ impl fmt::Display for SbpfCostReport {
             .unwrap_or(0);
         writeln!(
             f,
-            "Stack footprint: <= {} B max single frame (limit {} B, {}x headroom), <= {} B total call depth",
+            "Stack estimate:  ~{} B max single frame / ~{} B total depth (host/structural estimate, unverified until cargo build-sbf ELF inspection; limit {} B, ~{}x headroom)",
             self.stack_frame_max_bytes,
+            self.stack_total_depth_bytes,
             self.solana_sbpf_stack_frame_limit,
             headroom,
-            self.stack_total_depth_bytes,
         )
     }
 }
@@ -707,14 +754,27 @@ mod tests {
         assert_eq!(r.gf_mul_total, 448);
         assert_eq!(r.gf_sqr_total, 180);
         assert_eq!(r.basis_table_lookups, 128);
-        assert_eq!(r.cus_per_clmul32, 47);
-        assert_eq!(r.cus_per_clmul64, 153);
-        assert_eq!(r.cus_per_gf_mul, 499);
-        assert_eq!(r.cus_per_gf_sqr, 112);
+        assert_eq!(r.cus_per_clmul32, 72);
+        assert_eq!(r.cus_per_clmul64, 240);
+        assert_eq!(r.cus_per_gf_mul_reduce, 45);
+        assert_eq!(r.cus_per_gf_mul, 789);
+        assert_eq!(r.cus_per_gf_sqr, 145);
+        assert_eq!(r.cus_per_basis_conv, 340);
+        assert_eq!(r.cus_gf_mul_total, 353_472);
+        assert_eq!(r.cus_gf_sqr_total, 26_100);
+        assert_eq!(r.cus_basis_total, 1_360);
+        assert_eq!(r.cus_linear_and_rc, 2_304);
+        assert_eq!(r.cus_addr_raw_ideal, 383_236);
+        assert_eq!(r.cus_call_and_spill_margin, 57_485);
+        assert_eq!(r.cus_addr_raw_estimated, 440_721);
+        assert_eq!(MIN_CLAIM_COMPUTE_UNITS, 600_000);
+        assert_eq!(RECOMMENDED_CLAIM_COMPUTE_UNITS, 700_000);
+        assert!(r.cus_addr_raw_estimated < MIN_CLAIM_COMPUTE_UNITS);
+        assert!(MIN_CLAIM_COMPUTE_UNITS < RECOMMENDED_CLAIM_COMPUTE_UNITS);
+        assert!(RECOMMENDED_CLAIM_COMPUTE_UNITS < r.solana_max_tx_cu_limit);
         assert_eq!(r.rodata_basis_tables_bytes, 16_384);
         assert_eq!(r.rodata_round_constants_bytes, 1_440);
         assert_eq!(r.rodata_total_bytes, 17_824);
-        assert!(r.cus_addr_raw_estimated < r.solana_max_tx_cu_limit);
         assert!(r.stack_frame_max_bytes < r.solana_sbpf_stack_frame_limit);
     }
 

@@ -11,7 +11,10 @@
 //! - **Explicit SPL Token-2022 rejection**: `TokenzQd...` is rejected everywhere.
 //! - **Pre-funded PDA griefing immunity**: safely initializes PDAs even if an attacker pre-funded
 //!   lamports before `InitLock`.
-//! - **SPL dust-griefing immunity**: unsolicited SPL tokens sent to `vault_pda` never DoS `Claim`.
+//! - **SPL dust-griefing & sender-executable DoS immunity**: SPL `Claim` sweeps the full vault
+//!   balance and always closes `vault_pda` directly into `escrow_pda` (without requiring `sender`
+//!   in the transaction), so zero vault rent is ever stranded and `sender` recovers 100% of both
+//!   `escrow_pda` + `vault_pda` rent on `Close`.
 //! - **Direct secret persistence**: `revealed_secret` is stored inside `LockAccount` on `Claim`
 //!   so the counterparty can read it in a single `getAccountInfo(escrow_pda)` RPC call, and only
 //!   `lock.sender` may later `Close` the tombstone to reclaim rent.
@@ -32,7 +35,8 @@ pub mod state;
 
 pub use constants::{
     decode_base58_32, decode_pubkey_const, encode_base58_32, is_public_test_vector_lock_addr,
-    Base58Pubkey, ClusterPolicy, Pubkey, DEVNET_USDC_MINT, ESCROW_PDA_SEED, LOCK_ACCOUNT_MAGIC,
+    Base58Pubkey, ClusterPolicy, Pubkey, DEVNET_USDC_MINT, ESCROW_PDA_SEED, KAT_ADDR_ALL_80,
+    KAT_ADDR_ALL_FF, KAT_ADDR_ALL_ZERO, KAT_ADDR_SEQ_00_1F, LOCK_ACCOUNT_MAGIC,
     LOCK_ACCOUNT_VERSION, LOCK_ID_DOMAIN, MAINNET_USDC_MINT, MAINNET_USDT_MINT, NATIVE_SOL_MINT,
     PDA_MARKER, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     VAULT_PDA_SEED,

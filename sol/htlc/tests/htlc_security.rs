@@ -140,9 +140,11 @@ fn prefunded_lamport_griefing_before_init_succeeds_cleanly() {
 
     rt.init_spl_lock(bob, alice, MAINNET_USDT_MINT, bob_ata, addr3, spl_amt, timelock)
         .expect("pre-funded escrow + vault PDAs must NOT grief SPL InitLock");
-    rt.claim_spl(alice, pda3, vault3, alice_ata, bob, id3, secret3)
+    rt.claim_spl(alice, pda3, vault3, alice_ata, id3, secret3)
         .unwrap();
     assert_eq!(rt.token_balance(&alice_ata), spl_amt);
+    assert_eq!(rt.lamports(&vault3), 0);
+    assert_eq!(rt.lamports(&pda3), escrow_rent() + vault_rent());
     rt.close_escrow(bob, pda3, id3).unwrap();
 }
 
@@ -181,8 +183,10 @@ fn unsolicited_lamports_and_spl_dust_after_init_never_dos_claim_or_refund() {
     // Bob reclaims rent + attacker's donated 123_456 lamports
     assert_eq!(rt.lamports(&bob), bob_pre_close + escrow_rent() + 123_456);
 
-    // 2. Unsolicited SPL dust (1 micro-USDT) donated to vault_pda AFTER InitLock -> Claim MUST NOT DoS!
+    // 2. Unsolicited SPL dust (1 micro-USDT) donated to vault_pda AFTER InitLock ->
+    //    Claim sweeps dust, closes vault_pda into escrow_pda, and strands ZERO rent!
     let spl_amt = 200_000_000u64;
+    let bob_sol_before_c = rt.lamports(&bob);
     let (id_c, pda_c, vault_c) = rt
         .init_spl_lock(
             bob,
@@ -201,13 +205,17 @@ fn unsolicited_lamports_and_spl_dust_after_init_never_dos_claim_or_refund() {
         view.amount += 1;
         vacc.data = encode_spl_token_account(&view).to_vec();
     }
-    rt.claim_spl(alice, pda_c, vault_c, alice_ata, bob, id_c, s_spl_claim)
+    rt.claim_spl(alice, pda_c, vault_c, alice_ata, id_c, s_spl_claim)
         .expect("SPL dust donated to vault MUST NOT DoS Alice's Claim!");
-    // Alice received exact lock.amount; revealed_secret is persisted; vault_c stayed open with 1 micro-USDT
-    assert_eq!(rt.token_balance(&alice_ata), spl_amt);
+    // Alice sweeps lock.amount + 1 micro-USDT; revealed_secret persisted; vault_c closed into pda_c!
+    assert_eq!(rt.token_balance(&alice_ata), spl_amt + 1);
     assert_eq!(rt.read_lock(&pda_c).revealed_secret, s_spl_claim);
-    assert_eq!(rt.token_balance(&vault_c), 1);
+    assert_eq!(rt.lamports(&vault_c), 0);
+    assert!(!rt.accounts.contains_key(&vault_c));
+    assert_eq!(rt.lamports(&pda_c), escrow_rent() + vault_rent());
     rt.close_escrow(bob, pda_c, id_c).unwrap();
+    // Bob reclaims 100% of escrow_rent + vault_rent (zero lamports stranded!)
+    assert_eq!(rt.lamports(&bob), bob_sol_before_c);
 
     // 3. Unsolicited SPL dust donated to vault_pda AFTER InitLock -> Refund sweeps dust & closes vault!
     let (id_r, pda_r, vault_r) = rt
@@ -553,11 +561,10 @@ fn signer_writable_and_account_substitution_attacks() {
     // Claim without receiver signer
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::writable(alice),
+            TxAccountRef::readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
@@ -568,11 +575,10 @@ fn signer_writable_and_account_substitution_attacks() {
     for bad_signer in [bob, attacker] {
         rt.assert_fails_atomically(
             &[
-                TxAccountRef::signer_writable(bad_signer),
+                TxAccountRef::signer_readonly(bad_signer),
                 TxAccountRef::writable(escrow_pda),
                 TxAccountRef::writable(vault_pda),
                 TxAccountRef::writable(alice_ata),
-                TxAccountRef::writable(bob),
                 TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
             ],
             &claim_ix,
@@ -580,10 +586,10 @@ fn signer_writable_and_account_substitution_attacks() {
         );
     }
 
-    // Claim with spoofed close-rent destination (`attacker` instead of `bob`)
+    // Legacy 6-account SPL Claim (extra account / spoofed close-rent destination) rejected
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
@@ -591,17 +597,16 @@ fn signer_writable_and_account_substitution_attacks() {
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
-        HtlcError::UnauthorizedSender,
+        HtlcError::InvalidAccountCount,
     );
 
     // Claim with receiver_token_account owned by attacker
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(attacker_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
@@ -611,11 +616,10 @@ fn signer_writable_and_account_substitution_attacks() {
     // Claim with receiver_token_account of wrong mint (USDC instead of USDT)
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_usdc_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
@@ -625,11 +629,10 @@ fn signer_writable_and_account_substitution_attacks() {
     // Claim with receiver_token_account aliased to vault_pda
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(vault_pda),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
@@ -639,11 +642,10 @@ fn signer_writable_and_account_substitution_attacks() {
     // Claim with wrong vault_pda
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(wrong_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
@@ -655,11 +657,10 @@ fn signer_writable_and_account_substitution_attacks() {
     bad_lock_id[0] ^= 1;
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &encode_ix(HtlcInstruction::Claim {
@@ -691,15 +692,15 @@ fn signer_writable_and_account_substitution_attacks() {
             owner: evil_program,
             lamports: escrow_rent(),
             data: forged.to_bytes().to_vec(),
+            executable: false,
         },
     );
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(fake_escrow),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &claim_ix,
@@ -804,11 +805,10 @@ fn token_2022_rejected_on_init_claim_and_refund() {
     // 2. Token-2022 passed as token_program on Claim -> Token2022NotSupported
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_2022_PROGRAM_ID),
         ],
         &encode_ix(HtlcInstruction::Claim { lock_id, secret }),
@@ -852,6 +852,7 @@ fn token_2022_rejected_on_init_claim_and_refund() {
                 freeze_authority: None,
             })
             .to_vec(),
+            executable: false,
         },
     );
     rt_custom.create_spl_token_account(bob_ata, t22_mint, bob, amount);
@@ -953,11 +954,10 @@ fn frozen_token_accounts_rejected_across_init_claim_and_refund() {
     );
     rt_frozen_rta.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &encode_ix(HtlcInstruction::Claim { lock_id, secret }),
@@ -974,11 +974,10 @@ fn frozen_token_accounts_rejected_across_init_claim_and_refund() {
     }
     rt_frozen_vault.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &encode_ix(HtlcInstruction::Claim { lock_id, secret }),
@@ -1070,11 +1069,10 @@ fn fee_on_transfer_balance_mismatch_rejected_atomically() {
     rt.fee_on_transfer_shortfall = 1;
     rt.assert_fails_atomically(
         &[
-            TxAccountRef::signer_writable(alice),
+            TxAccountRef::signer_readonly(alice),
             TxAccountRef::writable(escrow_pda),
             TxAccountRef::writable(vault_pda),
             TxAccountRef::writable(alice_ata),
-            TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &encode_ix(HtlcInstruction::Claim { lock_id, secret }),
@@ -1283,7 +1281,7 @@ fn invalid_parameters_mints_and_exact_account_counts() {
         HtlcError::InvalidAccountCount,
     );
 
-    // Claim: Native SOL passed 6 accounts (SPL layout) or 1 or 3 accounts -> InvalidAccountCount
+    // Claim: Native SOL passed 5 accounts (SPL layout), 6 accounts (legacy), 1 or 3 -> InvalidAccountCount
     let claim_sol_ix = encode_ix(HtlcInstruction::Claim {
         lock_id: id_sol,
         secret,
@@ -1308,6 +1306,17 @@ fn invalid_parameters_mints_and_exact_account_counts() {
             TxAccountRef::writable(pda_sol),
             TxAccountRef::writable(vault_spl),
             TxAccountRef::writable(alice_ata),
+            TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+        &claim_sol_ix,
+        HtlcError::InvalidAccountCount,
+    );
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_writable(alice),
+            TxAccountRef::writable(pda_sol),
+            TxAccountRef::writable(vault_spl),
+            TxAccountRef::writable(alice_ata),
             TxAccountRef::writable(bob),
             TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
@@ -1315,11 +1324,26 @@ fn invalid_parameters_mints_and_exact_account_counts() {
         HtlcError::InvalidAccountCount,
     );
 
-    // Claim: SPL passed 2 accounts (Native layout) -> InvalidAccountCount
+    // Claim: SPL passed 2 accounts (Native layout) or 6 accounts (legacy) -> InvalidAccountCount
     rt.assert_fails_atomically(
         &[
             TxAccountRef::signer_writable(alice),
             TxAccountRef::writable(pda_spl),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_spl,
+            secret,
+        }),
+        HtlcError::InvalidAccountCount,
+    );
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_readonly(alice),
+            TxAccountRef::writable(pda_spl),
+            TxAccountRef::writable(vault_spl),
+            TxAccountRef::writable(alice_ata),
+            TxAccountRef::writable(bob),
+            TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
         ],
         &encode_ix(HtlcInstruction::Claim {
             lock_id: id_spl,
@@ -1383,6 +1407,7 @@ fn invalid_parameters_mints_and_exact_account_counts() {
                 freeze_authority: None,
             })
             .to_vec(),
+            executable: false,
         },
     );
     rt_bad_mint.create_spl_token_account(bob_ata, MAINNET_USDT_MINT, bob, 10_000);
@@ -1436,11 +1461,10 @@ fn spl_timelock_boundaries_wrong_secret_and_close_forgeries() {
         .unwrap();
 
     let claim_metas = [
-        TxAccountRef::signer_writable(alice),
+        TxAccountRef::signer_readonly(alice),
         TxAccountRef::writable(escrow_pda),
         TxAccountRef::writable(vault_pda),
         TxAccountRef::writable(alice_ata),
-        TxAccountRef::writable(bob),
         TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
     ];
     let refund_metas = [
@@ -1496,7 +1520,7 @@ fn spl_timelock_boundaries_wrong_secret_and_close_forgeries() {
     let mut rt_claim = rt.clone();
     rt_claim.unix_timestamp = timelock - 1;
     rt_claim
-        .claim_spl(alice, escrow_pda, vault_pda, alice_ata, bob, lock_id, secret)
+        .claim_spl(alice, escrow_pda, vault_pda, alice_ata, lock_id, secret)
         .unwrap();
     rt_claim.assert_fails_atomically(
         &claim_metas,
@@ -1531,6 +1555,7 @@ fn spl_timelock_boundaries_wrong_secret_and_close_forgeries() {
             owner: evil_program,
             lamports: escrow_rent(),
             data: std::mem::take(&mut fake_data),
+            executable: false,
         },
     );
     rt_claim.assert_fails_atomically(
@@ -1558,5 +1583,367 @@ fn spl_timelock_boundaries_wrong_secret_and_close_forgeries() {
         &claim_metas,
         &encode_ix(HtlcInstruction::Claim { lock_id, secret }),
         HtlcError::LockAlreadyRefunded,
+    );
+}
+
+// ------------------------------------------------------------------ Audit regression tests (HIGH-1..LOW-4)
+
+#[test]
+fn spl_dust_griefing_on_claim_sweeps_all_tokens_and_strands_zero_rent() {
+    let program_id = pk(220);
+    let bob = pk(221);
+    let alice = pk(222);
+    let bob_ata = pk(223);
+    let alice_ata = pk(224);
+    let (secret, lock_addr) = secret_and_lock_addr(41);
+    let now = 1_750_000_000i64;
+    let timelock = now + 3_600;
+    let amount = 100_000_000u64; // 100 USDT
+    let bob_sol_start = 10_000_000_000u64;
+
+    let mut rt = MockSolanaRuntime::new(program_id, ClusterPolicy::Mainnet, now);
+    rt.create_wallet(bob, bob_sol_start);
+    rt.create_wallet(alice, 1_000_000_000);
+    rt.create_spl_mint(MAINNET_USDT_MINT, 6, 10_000_000_000);
+    rt.create_spl_token_account(bob_ata, MAINNET_USDT_MINT, bob, 500_000_000);
+    rt.create_spl_token_account(alice_ata, MAINNET_USDT_MINT, alice, 10_000);
+
+    let (lock_id, escrow_pda, vault_pda) = rt
+        .init_spl_lock(
+            bob,
+            alice,
+            MAINNET_USDT_MINT,
+            bob_ata,
+            lock_addr,
+            amount,
+            timelock,
+        )
+        .unwrap();
+
+    // Attacker donates 7 micro-USDT directly to vault_pda after InitLock.
+    {
+        let vacc = rt.accounts.get_mut(&vault_pda).unwrap();
+        let mut view = parse_spl_token_account(&vacc.data).unwrap();
+        view.amount += 7;
+        vacc.data = encode_spl_token_account(&view).to_vec();
+    }
+    assert_eq!(rt.token_balance(&vault_pda), amount + 7);
+
+    // Alice's Claim sweeps `lock.amount + 7` to receiver_ta and closes vault_pda into escrow_pda.
+    rt.claim_spl(alice, escrow_pda, vault_pda, alice_ata, lock_id, secret)
+        .expect("SPL Claim must sweep donated dust and close vault_pda into escrow_pda");
+
+    assert_eq!(rt.token_balance(&alice_ata), 10_000 + amount + 7);
+    assert_eq!(rt.lamports(&vault_pda), 0);
+    assert!(!rt.accounts.contains_key(&vault_pda));
+    assert_eq!(rt.lamports(&escrow_pda), escrow_rent() + vault_rent());
+    assert_eq!(rt.read_lock(&escrow_pda).revealed_secret, secret);
+
+    // Bob calls Close and recovers 100% of `escrow_rent + vault_rent` (4,517,040 lamports; 0 stranded!).
+    rt.close_escrow(bob, escrow_pda, lock_id)
+        .expect("Bob closes escrow_pda and recovers both rents");
+    assert_eq!(escrow_rent() + vault_rent(), 4_517_040);
+    assert_eq!(rt.lamports(&bob), bob_sol_start);
+    assert_eq!(rt.lamports(&escrow_pda), 0);
+}
+
+#[test]
+fn malicious_sender_upgraded_to_executable_cannot_dos_spl_claim() {
+    let program_id = pk(225);
+    let bob = pk(226);
+    let alice = pk(227);
+    let bob_ata = pk(228);
+    let alice_ata = pk(229);
+    let (secret, lock_addr) = secret_and_lock_addr(42);
+    let now = 1_750_000_000i64;
+    let timelock = now + 3_600;
+    let amount = 50_000_000u64;
+
+    let mut rt = MockSolanaRuntime::new(program_id, ClusterPolicy::Mainnet, now);
+    rt.create_wallet(bob, 10_000_000_000);
+    rt.create_wallet(alice, 1_000_000_000);
+    rt.create_spl_mint(MAINNET_USDC_MINT, 6, 10_000_000_000);
+    rt.create_spl_token_account(bob_ata, MAINNET_USDC_MINT, bob, 200_000_000);
+    rt.create_spl_token_account(alice_ata, MAINNET_USDC_MINT, alice, 0);
+
+    let (lock_id, escrow_pda, vault_pda) = rt
+        .init_spl_lock(
+            bob,
+            alice,
+            MAINNET_USDC_MINT,
+            bob_ata,
+            lock_addr,
+            amount,
+            timelock,
+        )
+        .unwrap();
+
+    // Malicious sender upgrades their own address to an executable program account!
+    rt.set_executable(bob, true);
+
+    // Sanity check: our Solana runtime sanitizer rejects any tx trying to mark `bob` writable.
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_writable(bob),
+            TxAccountRef::writable(escrow_pda),
+        ],
+        &encode_ix(HtlcInstruction::Close { lock_id }),
+        HtlcError::AccountNotWritable,
+    );
+
+    // Alice's SPL Claim DOES NOT reference `sender`, so it succeeds completely unhindered!
+    rt.claim_spl(alice, escrow_pda, vault_pda, alice_ata, lock_id, secret)
+        .expect("SPL Claim must succeed even if sender became executable");
+    assert_eq!(rt.token_balance(&alice_ata), amount);
+    assert_eq!(rt.lamports(&vault_pda), 0);
+    assert!(!rt.accounts.contains_key(&vault_pda));
+    assert_eq!(rt.lamports(&escrow_pda), escrow_rent() + vault_rent());
+    assert_eq!(rt.read_lock(&escrow_pda).status, LockStatus::Claimed);
+    assert_eq!(rt.read_lock(&escrow_pda).revealed_secret, secret);
+}
+
+#[test]
+fn readonly_receiver_signer_allowed_on_spl_claim_and_rejected_on_native_claim() {
+    let program_id = pk(230);
+    let bob = pk(231);
+    let alice = pk(232);
+    let bob_ata = pk(233);
+    let alice_ata = pk(234);
+    let (s_sol, a_sol) = secret_and_lock_addr(43);
+    let (s_spl1, a_spl1) = secret_and_lock_addr(44);
+    let (s_spl2, a_spl2) = secret_and_lock_addr(45);
+    let now = 1_750_000_000i64;
+    let timelock = now + 3_600;
+
+    let mut rt = MockSolanaRuntime::new(program_id, ClusterPolicy::Mainnet, now);
+    rt.create_wallet(bob, 10_000_000_000);
+    rt.create_wallet(alice, 1_000_000_000);
+    rt.create_spl_mint(MAINNET_USDT_MINT, 6, 10_000_000_000);
+    rt.create_spl_token_account(bob_ata, MAINNET_USDT_MINT, bob, 500_000_000);
+    rt.create_spl_token_account(alice_ata, MAINNET_USDT_MINT, alice, 0);
+
+    // 1. Native SOL Claim with readonly receiver signer MUST FAIL with AccountNotWritable
+    let (id_sol, pda_sol) = rt
+        .init_native_lock(bob, alice, a_sol, 1_000_000_000, timelock)
+        .unwrap();
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_readonly(alice),
+            TxAccountRef::writable(pda_sol),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_sol,
+            secret: s_sol,
+        }),
+        HtlcError::AccountNotWritable,
+    );
+    // Writable receiver signer succeeds on Native SOL Claim
+    rt.claim_native(alice, pda_sol, id_sol, s_sol).unwrap();
+
+    // 2. SPL Claim with readonly receiver signer (gasless/relayed fee-payer tx) SUCCEEDS
+    let (id_spl1, pda_spl1, vault_spl1) = rt
+        .init_spl_lock(bob, alice, MAINNET_USDT_MINT, bob_ata, a_spl1, 10_000_000, timelock)
+        .unwrap();
+    rt.execute(
+        &[
+            TxAccountRef::signer_readonly(alice),
+            TxAccountRef::writable(pda_spl1),
+            TxAccountRef::writable(vault_spl1),
+            TxAccountRef::writable(alice_ata),
+            TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_spl1,
+            secret: s_spl1,
+        }),
+    )
+    .expect("SPL Claim with readonly receiver signer must succeed");
+    assert_eq!(rt.token_balance(&alice_ata), 10_000_000);
+
+    // 3. SPL Claim with writable receiver signer (receiver is also fee payer) ALSO SUCCEEDS
+    let (id_spl2, pda_spl2, vault_spl2) = rt
+        .init_spl_lock(bob, alice, MAINNET_USDT_MINT, bob_ata, a_spl2, 20_000_000, timelock)
+        .unwrap();
+    rt.execute(
+        &[
+            TxAccountRef::signer_writable(alice),
+            TxAccountRef::writable(pda_spl2),
+            TxAccountRef::writable(vault_spl2),
+            TxAccountRef::writable(alice_ata),
+            TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_spl2,
+            secret: s_spl2,
+        }),
+    )
+    .expect("SPL Claim with writable receiver signer must also succeed");
+    assert_eq!(rt.token_balance(&alice_ata), 30_000_000);
+}
+
+#[test]
+fn claim_fail_fast_insufficient_compute_units_guard() {
+    let program_id = pk(235);
+    let bob = pk(236);
+    let alice = pk(237);
+    let bob_ata = pk(238);
+    let alice_ata = pk(239);
+    let (s_sol, a_sol) = secret_and_lock_addr(46);
+    let (s_spl, a_spl) = secret_and_lock_addr(47);
+    let now = 1_750_000_000i64;
+    let timelock = now + 3_600;
+
+    let mut rt = MockSolanaRuntime::new(program_id, ClusterPolicy::Mainnet, now);
+    rt.create_wallet(bob, 10_000_000_000);
+    rt.create_wallet(alice, 1_000_000_000);
+    rt.create_spl_mint(MAINNET_USDC_MINT, 6, 10_000_000_000);
+    rt.create_spl_token_account(bob_ata, MAINNET_USDC_MINT, bob, 100_000_000);
+    rt.create_spl_token_account(alice_ata, MAINNET_USDC_MINT, alice, 0);
+
+    let (id_sol, pda_sol) = rt
+        .init_native_lock(bob, alice, a_sol, 1_000_000_000, timelock)
+        .unwrap();
+    let (id_spl, pda_spl, vault_spl) = rt
+        .init_spl_lock(bob, alice, MAINNET_USDC_MINT, bob_ata, a_spl, 50_000_000, timelock)
+        .unwrap();
+
+    // Below MIN_CLAIM_COMPUTE_UNITS (600_000): fail fast with InsufficientComputeUnits (0x6056)
+    rt.remaining_compute_units = Some(u64::from(sol_poseidon2b::MIN_CLAIM_COMPUTE_UNITS) - 1);
+    assert_eq!(rt.remaining_compute_units, Some(599_999));
+
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_writable(alice),
+            TxAccountRef::writable(pda_sol),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_sol,
+            secret: s_sol,
+        }),
+        HtlcError::InsufficientComputeUnits,
+    );
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_readonly(alice),
+            TxAccountRef::writable(pda_spl),
+            TxAccountRef::writable(vault_spl),
+            TxAccountRef::writable(alice_ata),
+            TxAccountRef::readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_spl,
+            secret: s_spl,
+        }),
+        HtlcError::InsufficientComputeUnits,
+    );
+
+    // At exact MIN_CLAIM_COMPUTE_UNITS (600_000): both Native SOL and SPL Claims succeed!
+    rt.remaining_compute_units = Some(u64::from(sol_poseidon2b::MIN_CLAIM_COMPUTE_UNITS));
+    assert_eq!(rt.remaining_compute_units, Some(600_000));
+    rt.claim_native(alice, pda_sol, id_sol, s_sol)
+        .expect("Native SOL Claim at 600_000 CUs must succeed");
+    rt.claim_spl(alice, pda_spl, vault_spl, alice_ata, id_spl, s_spl)
+        .expect("SPL Claim at 600_000 CUs must succeed");
+}
+
+#[test]
+fn native_sol_claim_enforces_rent_exemption_floor_for_zero_lamport_receiver() {
+    let program_id = pk(240);
+    let bob = pk(241);
+    let fresh_alice_low = pk(242);
+    let fresh_alice_ok = pk(243);
+    let (s_low, a_low) = secret_and_lock_addr(48);
+    let (s_ok, a_ok) = secret_and_lock_addr(49);
+    let now = 1_750_000_000i64;
+    let timelock = now + 3_600;
+    let min_zero_byte_rent = solana_minimum_balance(0);
+    assert_eq!(min_zero_byte_rent, 890_880);
+
+    let mut rt = MockSolanaRuntime::new(program_id, ClusterPolicy::Mainnet, now);
+    rt.create_wallet(bob, 10_000_000_000);
+    // fresh_alice_low and fresh_alice_ok start with 0 lamports!
+
+    // 1. Lock of 890_879 lamports (< 890_880) to a fresh 0-lamport receiver:
+    //    InitLock succeeds (escrow_pda is rent-exempt), but Claim fails Solana's post-tx
+    //    rent-exemption check atomically!
+    let (id_low, pda_low) = rt
+        .init_native_lock(bob, fresh_alice_low, a_low, min_zero_byte_rent - 1, timelock)
+        .unwrap();
+    rt.assert_fails_atomically(
+        &[
+            TxAccountRef::signer_writable(fresh_alice_low),
+            TxAccountRef::writable(pda_low),
+        ],
+        &encode_ix(HtlcInstruction::Claim {
+            lock_id: id_low,
+            secret: s_low,
+        }),
+        HtlcError::InsufficientFunds,
+    );
+
+    // 2. Lock of exactly 890_880 lamports (== solana_minimum_balance(0)) to a fresh 0-lamport
+    //    receiver succeeds cleanly!
+    let (id_ok, pda_ok) = rt
+        .init_native_lock(bob, fresh_alice_ok, a_ok, min_zero_byte_rent, timelock)
+        .unwrap();
+    rt.claim_native(fresh_alice_ok, pda_ok, id_ok, s_ok)
+        .expect("Claim of >= 890_880 lamports to 0-lamport receiver must satisfy rent floor");
+    assert_eq!(rt.lamports(&fresh_alice_ok), min_zero_byte_rent);
+}
+
+#[test]
+fn sysvar_unavailable_propagates_cleanly() {
+    let program_id = pk(244);
+    let bob = pk(245);
+    let alice = pk(246);
+    let (secret, lock_addr) = secret_and_lock_addr(50);
+    let now = 1_750_000_000i64;
+    let timelock = now + 3_600;
+
+    let mut rt = MockSolanaRuntime::new(program_id, ClusterPolicy::Mainnet, now);
+    rt.create_wallet(bob, 10_000_000_000);
+    rt.create_wallet(alice, 1_000_000_000);
+
+    // Clock sysvar unavailable on InitLock
+    rt.clock_sysvar_unavailable = true;
+    assert_eq!(
+        rt.init_native_lock(bob, alice, lock_addr, 1_000_000_000, timelock),
+        Err(HtlcError::SysvarUnavailable)
+    );
+    rt.clock_sysvar_unavailable = false;
+
+    // Rent sysvar unavailable on InitLock
+    rt.rent_sysvar_unavailable = true;
+    assert_eq!(
+        rt.init_native_lock(bob, alice, lock_addr, 1_000_000_000, timelock),
+        Err(HtlcError::SysvarUnavailable)
+    );
+    rt.rent_sysvar_unavailable = false;
+
+    // Initialize lock, then verify Clock & Rent sysvar failures on Claim and Refund
+    let (lock_id, escrow_pda) = rt
+        .init_native_lock(bob, alice, lock_addr, 1_000_000_000, timelock)
+        .unwrap();
+
+    rt.clock_sysvar_unavailable = true;
+    assert_eq!(
+        rt.claim_native(alice, escrow_pda, lock_id, secret),
+        Err(HtlcError::SysvarUnavailable)
+    );
+    assert_eq!(
+        rt.refund_native(bob, escrow_pda, lock_id),
+        Err(HtlcError::SysvarUnavailable)
+    );
+    rt.clock_sysvar_unavailable = false;
+
+    rt.rent_sysvar_unavailable = true;
+    assert_eq!(
+        rt.claim_native(alice, escrow_pda, lock_id, secret),
+        Err(HtlcError::SysvarUnavailable)
+    );
+    rt.unix_timestamp = timelock;
+    assert_eq!(
+        rt.refund_native(bob, escrow_pda, lock_id),
+        Err(HtlcError::SysvarUnavailable)
     );
 }

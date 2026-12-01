@@ -342,26 +342,48 @@ impl ClusterPolicy {
 
 // ------------------------------------------------------------------ Off-chain safety gate
 
-/// Returns `true` if `lock_addr` matches a well-known unsafe/public test vector:
+/// Precomputed `sol_poseidon2b::addr_raw(&[0x00; 32])` public test-vector digest.
+pub const KAT_ADDR_ALL_ZERO: [u8; 32] = [
+    0xce, 0x26, 0xbb, 0x18, 0x40, 0x80, 0x76, 0x45, 0x68, 0xcb, 0xf9, 0xfe, 0xe0, 0x66, 0xc3,
+    0xb9, 0x73, 0xe2, 0xe1, 0x43, 0x99, 0x9b, 0x05, 0xbf, 0xe4, 0xaa, 0x4d, 0x7e, 0x84, 0xbe,
+    0x50, 0x35,
+];
+
+/// Precomputed `sol_poseidon2b::addr_raw(&[0x00, 0x01, ..., 0x1f])` public test-vector digest.
+pub const KAT_ADDR_SEQ_00_1F: [u8; 32] = [
+    0xf8, 0x18, 0x3d, 0xb2, 0x04, 0xff, 0xb7, 0x65, 0xc7, 0x01, 0x5d, 0x85, 0x1c, 0x17, 0x54,
+    0xe4, 0x97, 0x4c, 0x67, 0x5b, 0x97, 0x5c, 0x67, 0x38, 0xd9, 0xf6, 0xd1, 0x38, 0xeb, 0x72,
+    0x12, 0xcf,
+];
+
+/// Precomputed `sol_poseidon2b::addr_raw(&[0xff; 32])` public test-vector digest.
+pub const KAT_ADDR_ALL_FF: [u8; 32] = [
+    0x8a, 0x86, 0xbd, 0xfd, 0x34, 0x1e, 0x58, 0x11, 0xd7, 0x6c, 0x35, 0xec, 0x3b, 0x4f, 0x45,
+    0x04, 0x5c, 0xad, 0x63, 0x6d, 0xb9, 0x34, 0x8e, 0x15, 0x71, 0xc5, 0x5e, 0x75, 0x43, 0x99,
+    0x42, 0x74,
+];
+
+/// Precomputed `sol_poseidon2b::addr_raw(&[0x80; 32])` public test-vector digest.
+pub const KAT_ADDR_ALL_80: [u8; 32] = [
+    0x6d, 0x8e, 0xf9, 0x80, 0x4a, 0x7f, 0xfc, 0xfd, 0x4c, 0xa8, 0xa3, 0xdf, 0xb4, 0xfe, 0x15,
+    0xb7, 0x4e, 0x34, 0x21, 0x03, 0x94, 0x65, 0x47, 0x84, 0xb5, 0x41, 0x83, 0x70, 0xc1, 0x90,
+    0x80, 0x5b,
+];
+
+/// Returns `true` in O(1) (zero Poseidon2b permutations) if `lock_addr` matches a well-known
+/// unsafe/public test vector:
 /// - `[0u8; 32]` (all-zero address)
-/// - `sol_poseidon2b::addr_raw(&[0u8; 32])` (public zero-secret vector)
-/// - `sol_poseidon2b::addr_raw(&[0, 1, 2, ..., 31])` (public sequential test vector)
+/// - [`KAT_ADDR_ALL_ZERO`] (`addr_raw(&[0x00; 32])`)
+/// - [`KAT_ADDR_SEQ_00_1F`] (`addr_raw(&[0x00, 0x01, ..., 0x1f])`)
+/// - [`KAT_ADDR_ALL_FF`] (`addr_raw(&[0xff; 32])`)
+/// - [`KAT_ADDR_ALL_80`] (`addr_raw(&[0x80; 32])`)
 ///
 /// Intended for off-chain wallet/CLI pre-flight safety gates before funding a swap.
 /// On-chain `InitLock` strictly rejects `[0u8; 32]` (matching `HTLCPoseidonV2.sol`).
 pub fn is_public_test_vector_lock_addr(lock_addr: &[u8; 32]) -> bool {
-    let zero_secret = [0u8; 32];
-    let mut seq_secret = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        seq_secret[i] = i as u8;
-        i += 1;
-    }
-
-    let addr_zero = sol_poseidon2b::addr_raw(&zero_secret);
-    let addr_seq = sol_poseidon2b::addr_raw(&seq_secret);
-
-    ct_eq32(lock_addr, &zero_secret)
-        || ct_eq32(lock_addr, &addr_zero)
-        || ct_eq32(lock_addr, &addr_seq)
+    ct_eq32(lock_addr, &[0u8; 32])
+        || ct_eq32(lock_addr, &KAT_ADDR_ALL_ZERO)
+        || ct_eq32(lock_addr, &KAT_ADDR_SEQ_00_1F)
+        || ct_eq32(lock_addr, &KAT_ADDR_ALL_FF)
+        || ct_eq32(lock_addr, &KAT_ADDR_ALL_80)
 }
