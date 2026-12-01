@@ -2097,3 +2097,432 @@ test('audit LOW-2, LOW-4, LOW-6, INFO-1: strict phase/confirmed/value types, HTL
   assert.equal(lDiv.feeCheck.perHost.length, 2);
   assert.ok(lDiv.warnings.some((w) => /divergence >= 5x/.test(w)));
 });
+
+// ================================================================ M3.1 BtcSwapFile integration & Rust parity tests
+
+function writeBtcSwap(name, over = {}) {
+  const role = over.role || 'bob';
+  const network = over.network || 'signet';
+  const profile = over.profile || 'btc-signet';
+  const hashlock = over.hashlock || HASHLOCK;
+  const alicePub = over.alicePubkey || H.ALICE_PUB_HEX;
+  const bobPub = over.bobPubkey || H.BOB_PUB_HEX;
+  const locktime = over.locktime !== undefined ? over.locktime : LOCKTIME;
+  const sats = over.sats !== undefined ? over.sats : UTXO_VALUE;
+  const rs = over.redeemScriptHex
+    ? Buffer.from(over.redeemScriptHex, 'hex')
+    : htlc.buildRedeemScript({ hashlock, alicePubkey: alicePub, bobPubkey: bobPub, locktime });
+  const addr = over.p2wshAddress !== undefined ? over.p2wshAddress : htlc.p2wshAddress(rs, network);
+
+  const j = {
+    version: over.version !== undefined ? over.version : 1,
+    chain: 'btc',
+    role,
+    phase: over.phase || (role === 'alice' ? 'btc_locked' : 'noid_funded'),
+    created_at: 1700000000,
+    public: {
+      profile,
+      network,
+      variant: 'raw',
+      contract_version: 1,
+      hashlock: '0x' + hashlock,
+      noid_claim_authority: 'o1x',
+      contract_opening_hex: '00',
+      contract_root: 'o1y',
+      alice_noid: 'o1a',
+      bob_noid: 'o1b',
+      amount_micronoid: 10000000,
+      max_fee_micronoid: 50000,
+      h_create: 300000,
+      deadline_height: 300450,
+      lock_by_height: 300050,
+      sats,
+      locktime,
+      alice_btc_pubkey: alicePub,
+      bob_btc_pubkey: bobPub,
+      redeem_script_hex: over.redeemScriptHex !== undefined ? over.redeemScriptHex : rs.toString('hex'),
+      p2wsh_address: addr,
+    },
+    sealed_secret: role === 'alice' ? { nonce: SEAL_SENTINEL, ciphertext: SEAL_SENTINEL } : undefined,
+    sealed_btc_key: { nonce: SEAL_SENTINEL, ciphertext: SEAL_SENTINEL },
+    revealed_secret_hex: role === 'bob' ? SEAL_SENTINEL : undefined,
+    observed_funding_txid: over.fundingTxid !== undefined ? over.fundingTxid : undefined,
+    observed_funding_vout: over.fundingVout !== undefined ? over.fundingVout : undefined,
+    pending_intent: over.pendingIntent !== undefined ? over.pendingIntent : undefined,
+    noid_funded_final: over.noidFundedFinal !== undefined ? over.noidFundedFinal : true,
+    equiv_verified: over.equivVerified !== undefined ? over.equivVerified : true,
+    history: [],
+  };
+  const f = path.join(tmp, `${name}.btc.swap.json`);
+  fs.writeFileSync(f, JSON.stringify(j, null, 2));
+  return f;
+}
+
+test('M3.1 BtcSwapFile: auto-fills all script/sats/locktime/outpoint fields and never reads or logs sealed secrets', async () => {
+  const bobFile = writeBtcSwap('m31-bob-auto');
+  const loaded = live.loadSwapFile(bobFile);
+  assert.equal(loaded.chain, 'btc');
+  assert.equal(loaded.network, 'signet');
+  assert.equal(loaded.sats, UTXO_VALUE);
+  assert.equal(loaded.locktime, LOCKTIME);
+  assert.equal(loaded.p2wshAddress, HTLC_ADDR);
+  assert.ok(!JSON.stringify(loaded).includes(SEAL_SENTINEL));
+
+  // Lock with ONLY --key-file and --swap (zero manual script/sats/locktime/hashlock flags!)
+  const c = mockClient();
+  const locked = await live.lock({ client: c }, { keyFile: BOB_KEY, swap: bobFile });
+  assert.equal(locked.dryRun, true);
+  assert.equal(locked.hashlock, HASHLOCK);
+  assert.equal(locked.address, HTLC_ADDR);
+  assert.equal(locked.amountSats, UTXO_VALUE);
+  assert.equal(locked.locktime, LOCKTIME);
+  assert.equal(locked.swap.chain, 'btc');
+  assert.deepEqual(locked.swap.warnings, []);
+  assert.ok(!JSON.stringify(locked).includes(SEAL_SENTINEL));
+
+  // Status, claim, and refund auto-fill --lock TXID:VOUT from observed_funding_txid/vout!
+  const f = fundedChain();
+  const aliceFile = writeBtcSwap('m31-alice-auto', {
+    role: 'alice',
+    phase: 'btc_locked',
+    fundingTxid: f.txid,
+    fundingVout: 0,
+  });
+  const st = await live.status({ client: f.c }, { swap: aliceFile });
+  assert.equal(st.outpoint, `${f.txid}:0`);
+  assert.equal(st.funded, true);
+  assert.equal(st.valueSats, UTXO_VALUE);
+
+  const cl = await live.claim({ client: f.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: aliceFile });
+  assert.equal(cl.outpoint, `${f.txid}:0`);
+  assert.equal(cl.dryRun, true);
+  assert.ok(!JSON.stringify(cl).includes(SEAL_SENTINEL));
+
+  f.c.state.tip = LOCKTIME;
+  const bobLockedFile = writeBtcSwap('m31-bob-refund-auto', {
+    role: 'bob',
+    phase: 'btc_locked',
+    fundingTxid: f.txid,
+    fundingVout: 0,
+  });
+  const rf = await live.refund({ client: f.c }, { keyFile: BOB_KEY, to: BOB_ADDR, swap: bobLockedFile });
+  assert.equal(rf.outpoint, `${f.txid}:0`);
+  assert.equal(rf.dryRun, true);
+  assert.ok(!JSON.stringify(rf).includes(SEAL_SENTINEL));
+});
+
+test('M3.1 BtcSwapFile: refuses mainnet, tampered script/address, terminal phases, and disagreeing CLI flags', async () => {
+  const c = mockClient();
+  // Mainnet fail-closed (including uppercase profile, MEDIUM-6)
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-mainnet', { profile: 'btc-mainnet', network: 'mainnet' })),
+    /MAINNET.*disabled/
+  );
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-mainnet-upper', { profile: 'BTC-MAINNET', network: 'signet' })),
+    /MAINNET.*disabled/
+  );
+  // MEDIUM-6: Unknown or mismatched (profile, network) pair refused
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-unknown-prof', { profile: 'btc-custom', network: 'signet' })),
+    /unsupported BTC profile/
+  );
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-mismatch-prof', { profile: 'btc-regtest', network: 'signet' })),
+    /profile "btc-regtest" does not match network "signet"/
+  );
+  // Network mismatch
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-regtest', { profile: 'btc-regtest', network: 'regtest' })),
+    /network "regtest" does not match --network "signet"/
+  );
+  // HIGH-1 (T10): Refuse lock when equiv_verified=false, noid_funded_final=false, or phase != noid_funded;
+  // refuse claim unless btc_locked (or btc_claimed with --replace); refuse refund unless btc_locked!
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: writeBtcSwap('m31-no-equiv', { equivVerified: false }) }),
+    /equiv_verified is not true/
+  );
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: writeBtcSwap('m31-not-final', { noidFundedFinal: false }) }),
+    /noid_funded_final is not true/
+  );
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: writeBtcSwap('m31-lock-created', { phase: 'created' }) }),
+    /phase is "created", expected "noid_funded"/
+  );
+  const fPhase = fundedChain();
+  await assert.rejects(
+    () => live.claim({ client: fPhase.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: writeBtcSwap('m31-claim-early', { role: 'alice', phase: 'noid_funded', fundingTxid: fPhase.txid, fundingVout: 0 }) }),
+    /phase is "noid_funded", expected "btc_locked"/
+  );
+  await assert.rejects(
+    () => live.claim({ client: fPhase.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: writeBtcSwap('m31-claim-claimed', { role: 'alice', phase: 'btc_claimed', fundingTxid: fPhase.txid, fundingVout: 0 }) }),
+    /phase is "btc_claimed", expected "btc_locked"/
+  );
+  fPhase.c.state.tip = LOCKTIME;
+  await assert.rejects(
+    () => live.refund({ client: fPhase.c }, { keyFile: BOB_KEY, to: BOB_ADDR, swap: writeBtcSwap('m31-refund-early', { role: 'bob', phase: 'noid_funded', fundingTxid: fPhase.txid, fundingVout: 0 }) }),
+    /phase is "noid_funded", expected "btc_locked"/
+  );
+  // Tampered redeem_script_hex and p2wsh_address
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-bad-rs', { redeemScriptHex: '630068ac' })),
+    /redeem_script_hex does not match/
+  );
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-bad-addr', { p2wshAddress: 'tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2s9q3q' })),
+    /p2wsh_address .* does not match/
+  );
+  // Partial outpoint
+  assert.throws(
+    () => live.loadSwapFile(writeBtcSwap('m31-partial-out', { fundingTxid: 'aa'.repeat(32) })),
+    /observed_funding_txid and observed_funding_vout must be set together/
+  );
+  // Terminal phases refused on lock, claim, AND refund!
+  for (const phase of ['settled', 'refunded', 'aborted', 'lost']) {
+    await assert.rejects(
+      () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: writeBtcSwap(`m31-term-lock-${phase}`, { phase }) }),
+      new RegExp(`finished phase "${phase}"`)
+    );
+    const f = fundedChain();
+    await assert.rejects(
+      () => live.claim({ client: f.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: writeBtcSwap(`m31-term-claim-${phase}`, { role: 'alice', phase, fundingTxid: f.txid, fundingVout: 0 }) }),
+      new RegExp(`finished phase "${phase}"`)
+    );
+    f.c.state.tip = LOCKTIME;
+    await assert.rejects(
+      () => live.refund({ client: f.c }, { keyFile: BOB_KEY, to: BOB_ADDR, swap: writeBtcSwap(`m31-term-refund-${phase}`, { role: 'bob', phase, fundingTxid: f.txid, fundingVout: 0 }) }),
+      new RegExp(`finished phase "${phase}"`)
+    );
+  }
+
+  // CLI flags disagreeing with BtcSwapFile are refused (including --sats, --lock-time, --script, --lock)
+  const bobFile = writeBtcSwap('m31-disagree');
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: bobFile, sats: String(UTXO_VALUE + 1) }),
+    /--amount-sats disagrees with the swap file/
+  );
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: bobFile, lockTime: String(LOCKTIME + 1) }),
+    /--locktime disagrees with the swap file/
+  );
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: bobFile, script: '630068ac' }),
+    /--witness-script disagrees with the swap file/
+  );
+  const f2 = fundedChain();
+  const aliceOut = writeBtcSwap('m31-out-disagree', { role: 'alice', phase: 'btc_locked', fundingTxid: f2.txid, fundingVout: 0 });
+  await assert.rejects(
+    () => live.claim({ client: f2.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: aliceOut, lock: `${'bb'.repeat(32)}:0` }),
+    /--lock disagrees with the swap file/
+  );
+  // On-chain UTXO value mismatching swap file sats refused on claim!
+  const aliceWrongSats = writeBtcSwap('m31-sats-mismatch', { role: 'alice', phase: 'btc_locked', sats: UTXO_VALUE + 5000, fundingTxid: f2.txid, fundingVout: 0 });
+  await assert.rejects(
+    () => live.claim({ client: f2.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: aliceWrongSats }),
+    /on-chain HTLC UTXO value .* disagrees with BTC swap file sats/
+  );
+});
+
+test('M3.1 BtcSwapFile: pending_intent enforcement on --send and mismatched intent refusal', async () => {
+  // Missing pending_intent refuses --send unless --allow-no-intent
+  const c = mockClient();
+  const bobNoIntent = writeBtcSwap('m31-no-intent');
+  await assert.rejects(
+    () => live.lock({ client: c }, { keyFile: BOB_KEY, swap: bobNoIntent, send: true }),
+    /--send with a BTC swap file requires pending_intent "lock_btc"/
+  );
+  assert.equal(c.state.broadcasts.length, 0);
+
+  // --allow-no-intent allows --send when pending_intent is absent
+  const cAllow = mockClient();
+  const okAllow = await live.lock({ client: cAllow }, { keyFile: BOB_KEY, swap: bobNoIntent, send: true, allowNoIntent: true, lockRecord: path.join(tmp, 'allow-no-intent.lock-sent') });
+  assert.equal(okAllow.sent, true);
+
+  // Mismatched pending_intent is refused even on dry run AND even with --allow-no-intent
+  const bobWrongIntent = writeBtcSwap('m31-wrong-intent', { pendingIntent: { kind: 'refund_btc', created_at: 1700000001 } });
+  await assert.rejects(
+    () => live.lock({ client: mockClient() }, { keyFile: BOB_KEY, swap: bobWrongIntent }),
+    /pending_intent is "refund_btc", expected "lock_btc"/
+  );
+  await assert.rejects(
+    () => live.lock({ client: mockClient() }, { keyFile: BOB_KEY, swap: bobWrongIntent, send: true, allowNoIntent: true }),
+    /pending_intent is "refund_btc", expected "lock_btc"/
+  );
+
+  // Matching pending_intent succeeds on --send for lock, claim, and refund
+  const cLock = mockClient();
+  const bobLockIntent = writeBtcSwap('m31-lock-intent', { pendingIntent: { kind: 'lock_btc', created_at: 1700000001 } });
+  const rLock = await live.lock({ client: cLock }, { keyFile: BOB_KEY, swap: bobLockIntent, send: true });
+  assert.equal(rLock.sent, true);
+  assert.equal(rLock.swap.pendingIntent, 'lock_btc');
+
+  const f = fundedChain();
+  const aliceRevealIntent = writeBtcSwap('m31-reveal-intent', {
+    role: 'alice',
+    phase: 'btc_locked',
+    fundingTxid: f.txid,
+    fundingVout: 0,
+    pendingIntent: { kind: 'reveal_btc', created_at: 1700000002 },
+  });
+  const rClaim = await live.claim({ client: f.c }, { keyFile: ALICE_KEY, to: ALICE_DEST, secretFile: SECRET_FILE, swap: aliceRevealIntent, send: true });
+  assert.equal(rClaim.sent, true);
+
+  const fRef = fundedChain();
+  fRef.c.state.tip = LOCKTIME;
+  const bobRefundIntent = writeBtcSwap('m31-refund-intent', {
+    role: 'bob',
+    phase: 'btc_locked',
+    fundingTxid: fRef.txid,
+    fundingVout: 0,
+    pendingIntent: { kind: 'refund_btc', created_at: 1700000003 },
+  });
+  const rRefund = await live.refund({ client: fRef.c }, { keyFile: BOB_KEY, to: BOB_ADDR, swap: bobRefundIntent, send: true });
+  assert.equal(rRefund.sent, true);
+
+  // parseArgs accepts the new M3.1 flags cleanly
+  const pa = live.parseArgs(['lock', '--swap', 's.json', '--sats', '50000', '--lock-time', '200', '--script', 'aa', '--network', 'signet', '--allow-no-intent', '--send']);
+  assert.equal(pa.args.sats, '50000');
+  assert.equal(pa.args.lockTime, '200');
+  assert.equal(pa.args.script, 'aa');
+  assert.equal(pa.args.network, 'signet');
+  assert.equal(pa.args.allowNoIntent, true);
+});
+
+test('M3.1 byte-for-byte P2WSH & BtcSwapFile parity with Rust swap-cli btc', async (t) => {
+  const { execFileSync } = require('child_process');
+  const bin = path.resolve(__dirname, '../../swap-cli/target/debug/swap-cli');
+  if (!fs.existsSync(bin)) {
+    t.skip(`swap-cli binary not built at ${bin}`);
+    return;
+  }
+  const parityDir = fs.mkdtempSync(path.join(tmp, 'rust-parity-'));
+  const aliceSwap = path.join(parityDir, 'alice.btc.swap.json');
+  const bobSwap = path.join(parityDir, 'bob.btc.swap.json');
+  const bundleFile = path.join(parityDir, 'bundle.json');
+  const regFile = path.join(parityDir, 'reg.txt');
+  const passFile = path.join(parityDir, 'pass.txt');
+  fs.writeFileSync(passFile, 'rust-js-parity-passphrase-123\n', { mode: 0o600 });
+
+  // Valid Parano1d bech32 addresses (from design section 0 / Cast)
+  const ALICE_NOID = 'o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2';
+  const BOB_NOID = 'o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk';
+
+  const aliceOut = JSON.parse(
+    execFileSync(bin, [
+      'btc', 'new-alice',
+      '--out', aliceSwap,
+      '--bundle', bundleFile,
+      '--profile', 'btc-signet',
+      '--sats', String(UTXO_VALUE),
+      '--alice-btc-pubkey', H.ALICE_PUB_HEX,
+      '--bob-btc-pubkey', H.BOB_PUB_HEX,
+      '--alice-noid', ALICE_NOID,
+      '--bob-noid', BOB_NOID,
+      '--amount-micronoid', '10000000',
+      '--fee-estimate', '5800',
+      '--h-create', '300000',
+      '--locktime', String(LOCKTIME),
+      '--passphrase-file', passFile,
+      '--registry', regFile,
+    ], { encoding: 'utf8' })
+  );
+
+  // Verify JS rebuilds identical P2WSH script & address from Rust's generated hashlock!
+  const jsRs = htlc.buildRedeemScript({
+    hashlock: aliceOut.hashlock,
+    alicePubkey: H.ALICE_PUB_HEX,
+    bobPubkey: H.BOB_PUB_HEX,
+    locktime: LOCKTIME,
+  });
+  const jsAddr = htlc.p2wshAddress(jsRs, 'signet');
+  assert.equal(aliceOut.redeem_script_hex, jsRs.toString('hex'));
+  assert.equal(aliceOut.p2wsh_address, jsAddr);
+
+  // Bob ingests Alice's Rust bundle; HIGH-1 ensures lock_btc is refused before equiv_verified + noid_funded_final!
+  const regBob = path.join(parityDir, 'reg-bob.txt');
+  const receiptFile = path.join(parityDir, 'equiv.receipt');
+  fs.writeFileSync(receiptFile, 'parity-receipt-bytes');
+  const fakeEquiv = path.join(parityDir, 'fake-equiv-prove');
+  fs.writeFileSync(
+    fakeEquiv,
+    '#!/bin/sh\necho "OK: exists m with sha256(m) = H and Addr(m) = A"\necho "image id: 7e9d8477c67a9971bf38bd6a3eb217cfb0a4b224062b2f2059d578c61d1c6187"\n',
+    { mode: 0o755 }
+  );
+  if (process.platform !== 'win32') fs.chmodSync(fakeEquiv, 0o755);
+
+  execFileSync(bin, [
+    'btc', 'new-bob',
+    '--bundle', bundleFile,
+    '--out', bobSwap,
+    '--profile', 'btc-signet',
+    '--sats', String(UTXO_VALUE),
+    '--amount-micronoid', '10000000',
+    '--bob-noid', BOB_NOID,
+    '--alice-btc-pubkey', H.ALICE_PUB_HEX,
+    '--bob-btc-pubkey', H.BOB_PUB_HEX,
+    '--locktime', String(LOCKTIME),
+    '--receipt', receiptFile,
+    '--equiv-prove', fakeEquiv,
+    '--registry', regBob,
+  ], { encoding: 'utf8' });
+
+  // Before Parano1d funding is final, BOTH `btc intent set --kind lock_btc` AND `live.lock` MUST refuse (HIGH-1)!
+  assert.throws(() => execFileSync(bin, ['btc', 'intent', 'set', '--swap', bobSwap, '--kind', 'lock_btc'], { stdio: 'pipe' }));
+  await assert.rejects(() => live.lock({ client: mockClient() }, { keyFile: BOB_KEY, swap: bobSwap }), /noid_funded_final is not true/);
+
+  // Advance Bob legitimately to phase=noid_funded + noid_funded_final=true via two Rust `btc tick --write` ticks!
+  const bobParsed = JSON.parse(fs.readFileSync(bobSwap, 'utf8'));
+  const openingHex = bobParsed.public.contract_opening_hex;
+  const nowSec = 1700000200;
+  const mkNoidFix = (p, tipH) => {
+    fs.writeFileSync(p, JSON.stringify({
+      description: 'parity noid fixture',
+      calls: [
+        { method: 'paranoid_blockCount', result: tipH },
+        { method: 'paranoid_getEpochAnchor', result: '33'.repeat(32) },
+        { method: 'paranoid_estimateFeeDetailed', result: { fee_micronoid: 5800, breakdown: { relay_floor: 5800 } } },
+        { method: 'paranoid_getMempoolStats', result: { fee_floor: 5800 } },
+        { method: 'paranoid_getMempoolInfo', result: { txs: [] } },
+        { method: 'paranoid_getBlockHeader', result: { timestamp: nowSec - 10 } },
+        { method: 'paranoid_getObjectInstances', params: [openingHex, 0, 16], result: { height: tipH, slots: [{ slot_index: 7, value: 10000000, creation_id: 99, empty: false }], next_slot: null } },
+        { method: 'paranoid_getObjectStatus', params: [openingHex, 7], result: { matches_opening: true, active_authority: 'o1claim', tip_height: tipH } },
+      ],
+    }));
+  };
+  const noid1 = path.join(parityDir, 'noid1.json');
+  const noid2 = path.join(parityDir, 'noid2.json');
+  const btc1 = path.join(parityDir, 'btc1.json');
+  const btc2 = path.join(parityDir, 'btc2.json');
+  const btcSnap = {
+    genesis_hash: '00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6',
+    tip_height: LOCKTIME - 15,
+    tip_hash: 'aa'.repeat(32),
+    tip_time: nowSec - 60,
+    observed_at: nowSec,
+    lock: { status: 'missing' },
+    fee_rate_sat_vb: 3,
+  };
+  fs.writeFileSync(btc1, JSON.stringify(btcSnap));
+  fs.writeFileSync(btc2, JSON.stringify(btcSnap));
+  mkNoidFix(noid1, 300005);
+  mkNoidFix(noid2, 300005);
+  execFileSync(bin, ['btc', 'tick', '--swap', bobSwap, '--noid-fixture', noid1, '--noid-fixture-2', noid2, '--btc-fixture', btc1, '--btc-fixture-2', btc2, '--now', String(nowSec), '--write'], { encoding: 'utf8' });
+  mkNoidFix(noid1, 300023);
+  mkNoidFix(noid2, 300023);
+  execFileSync(bin, ['btc', 'tick', '--swap', bobSwap, '--noid-fixture', noid1, '--noid-fixture-2', noid2, '--btc-fixture', btc1, '--btc-fixture-2', btc2, '--now', String(nowSec), '--write'], { encoding: 'utf8' });
+
+  execFileSync(bin, ['btc', 'intent', 'set', '--swap', bobSwap, '--kind', 'lock_btc'], { encoding: 'utf8' });
+
+  // Pass Bob's real Rust-generated BtcSwapFile directly into live.js lock --send with ZERO script/sats/locktime flags!
+  const c = mockClient();
+  const locked = await live.lock({ client: c }, { keyFile: BOB_KEY, swap: bobSwap, send: true });
+  assert.equal(locked.sent, true);
+  assert.equal(locked.address, aliceOut.p2wsh_address);
+  assert.equal(locked.witnessScript, aliceOut.redeem_script_hex);
+  assert.equal(locked.amountSats, UTXO_VALUE);
+  assert.equal(locked.locktime, LOCKTIME);
+  assert.equal(locked.swap.pendingIntent, 'lock_btc');
+  assert.equal(locked.swap.equivVerified, true);
+  assert.equal(locked.swap.noidFundedFinal, true);
+});

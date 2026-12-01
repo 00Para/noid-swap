@@ -152,9 +152,359 @@ x"), format!("{HEX64}
 #[test]
 fn prove_args_stdin_form_is_accepted() {
     let c = parse_prove_args(&["raw", "--secret-stdin", "alice.receipt"]).unwrap();
-    assert_eq!(c, ProveCmd { variant: p::VARIANT_RAW, out: Some("alice.receipt".into()) });
+    assert_eq!(
+        c,
+        ProveCmd {
+            variant: p::VARIANT_RAW,
+            out: Some("alice.receipt".into()),
+            allow_vulnerable_risc0_testnet_only: false,
+        }
+    );
     let c = parse_prove_args(&["stock", "--secret-stdin"]).unwrap();
-    assert_eq!(c, ProveCmd { variant: p::VARIANT_STOCK, out: None });
+    assert_eq!(
+        c,
+        ProveCmd {
+            variant: p::VARIANT_STOCK,
+            out: None,
+            allow_vulnerable_risc0_testnet_only: false,
+        }
+    );
+}
+
+// ---------------------------------------------------------------- GHSA-g6qg-9j8p-7j87 runtime guard
+
+#[test]
+fn semver_parsing_strict_release_only() {
+    assert_eq!(parse_semver("0.0.0"), Some((0, 0, 0)));
+    assert_eq!(parse_semver("3.0.6"), Some((3, 0, 6)));
+    assert_eq!(parse_semver("3.1.0"), Some((3, 1, 0)));
+    assert_eq!(parse_semver("3.2.0"), Some((3, 2, 0)));
+    assert_eq!(parse_semver("4.0.0"), Some((4, 0, 0)));
+    assert_eq!(parse_semver("10.20.30"), Some((10, 20, 30)));
+    // Compile-time linked risc0_zkvm::VERSION must be a valid semver string.
+    assert!(
+        parse_semver(risc0_zkvm::VERSION).is_some(),
+        "unexpected risc0_zkvm::VERSION format: {:?}",
+        risc0_zkvm::VERSION
+    );
+
+    // Prereleases, build metadata, leading zeros, prefixes, extra components, whitespace, overflow -> None.
+    for bad in [
+        "",
+        "3",
+        "3.1",
+        "3.1.0.0",
+        "3.1.0-rc.1",
+        "3.1.0-alpha",
+        "3.2.0-rc.1",
+        "3.1.0+build.1",
+        "v3.1.0",
+        "+3.1.0",
+        "-3.1.0",
+        "03.1.0",
+        "3.01.0",
+        "3.1.00",
+        "a.b.c",
+        "3.1.0 ",
+        " 3.1.0",
+        "18446744073709551616.0.0",
+    ] {
+        assert_eq!(parse_semver(bad), None, "must reject {bad:?}");
+    }
+}
+
+#[test]
+fn patched_risc0_version_threshold_and_prerelease_conservatism() {
+    assert!(!is_patched_risc0_version("3.0.6"));
+    assert!(!is_patched_risc0_version("3.0.99"));
+    assert!(!is_patched_risc0_version("2.9.9"));
+    assert!(!is_patched_risc0_version("0.0.0"));
+    // Prereleases are conservatively treated as unpatched.
+    assert!(!is_patched_risc0_version("3.1.0-rc.1"));
+    assert!(!is_patched_risc0_version("3.1.0-alpha.0"));
+    assert!(!is_patched_risc0_version("3.2.0-rc.1"));
+    // Malformed strings fail closed.
+    for malformed in ["", "3.1", "v3.1.0", "3.1.0.1", "abc", "3.1.0+meta", " 3.1.0"] {
+        assert!(!is_patched_risc0_version(malformed), "malformed {malformed:?} must return false");
+    }
+    // Patched releases >= 3.1.0.
+    assert!(is_patched_risc0_version("3.1.0"));
+    assert!(is_patched_risc0_version("3.1.1"));
+    assert!(is_patched_risc0_version("3.2.0"));
+    assert!(is_patched_risc0_version("4.0.0"));
+    assert!(is_patched_risc0_version("10.0.0"));
+}
+
+#[test]
+fn r0vm_version_output_parsing() {
+    assert_eq!(parse_r0vm_version_output("risc0-r0vm 3.0.6\n"), Some("3.0.6"));
+    assert_eq!(parse_r0vm_version_output("risc0-r0vm 3.1.0\r\n"), Some("3.1.0"));
+    assert_eq!(parse_r0vm_version_output("r0vm 3.2.1"), Some("3.2.1"));
+    assert_eq!(parse_r0vm_version_output("risc0-r0vm 3.1.0-rc.1\n"), Some("3.1.0-rc.1"));
+    // Extracted prerelease is then rejected by is_patched_risc0_version.
+    assert!(!is_patched_risc0_version(parse_r0vm_version_output("risc0-r0vm 3.1.0-rc.1\n").unwrap()));
+
+    for bad in [
+        "",
+        "   \n",
+        "risc0-r0vm",
+        "other-tool 3.1.0\n",
+        "risc0-r0vm 3.1.0 extra\n",
+        "risc0-r0vm 3.1.0\nextra line",
+    ] {
+        assert_eq!(parse_r0vm_version_output(bad), None, "must reject {bad:?}");
+    }
+}
+
+#[test]
+fn risc0_security_guard_fails_closed_by_default_and_honors_strict_testnet_override() {
+    let clean = env_of(&[]);
+
+    // Vulnerable version refused by default for both prove and verify, naming all 3 GHSAs.
+    for op in ["prove", "verify"] {
+        for ver in ["3.0.6", "3.1.0-rc.1", "malformed"] {
+            match evaluate_risc0_version("risc0-zkvm", ver, op, false, &clean) {
+                Risc0GuardOutcome::Refuse(msg) => {
+                    assert!(msg.contains("GHSA-g6qg-9j8p-7j87"), "{msg}");
+                    assert!(msg.contains("GHSA-qvmf-qrrq-p2w4"), "{msg}");
+                    assert!(msg.contains("GHSA-mm6c-35cm-g4x2"), "{msg}");
+                    assert!(msg.contains(ver), "{msg}");
+                    assert!(msg.contains("3.1.0"), "{msg}");
+                    assert!(msg.contains(op), "{msg}");
+                }
+                other => panic!("expected Refuse for ({op}, {ver}), got {other:?}"),
+            }
+        }
+    }
+
+    // Non-"1" env values must NEVER unlock the vulnerable-risc0 override.
+    for val in ["", "0", "false", "true", "yes", "2", " 1 ", "1 "] {
+        let env = env_of(&[(ALLOW_VULNERABLE_ENV, val)]);
+        assert!(
+            matches!(
+                evaluate_risc0_version("risc0-zkvm", "3.0.6", "verify", false, &env),
+                Risc0GuardOutcome::Refuse(_)
+            ),
+            "{ALLOW_VULNERABLE_ENV}={val:?} must NOT bypass guard"
+        );
+    }
+
+    // Explicit CLI flag emits prominent WARNING [GHSA-g6qg-9j8p-7j87].
+    match evaluate_risc0_version("risc0-zkvm", "3.0.6", "prove", true, &clean) {
+        Risc0GuardOutcome::WarnTestnetOnly(w) => {
+            assert!(w.starts_with("WARNING [GHSA-g6qg-9j8p-7j87]:"), "{w}");
+            assert!(w.contains("GHSA-qvmf-qrrq-p2w4"), "{w}");
+            assert!(w.contains("GHSA-mm6c-35cm-g4x2"), "{w}");
+            assert!(w.contains("3.0.6"), "{w}");
+            assert!(w.contains("TESTNET/REHEARSAL ONLY"), "{w}");
+        }
+        other => panic!("expected WarnTestnetOnly for CLI flag, got {other:?}"),
+    }
+
+    // Explicit env EQUIV_ALLOW_VULNERABLE_RISC0_TESTNET_ONLY=1 emits prominent WARNING.
+    let env_one = env_of(&[(ALLOW_VULNERABLE_ENV, "1")]);
+    match evaluate_risc0_version("r0vm (r0vm)", "3.0.6", "prove", false, &env_one) {
+        Risc0GuardOutcome::WarnTestnetOnly(w) => {
+            assert!(w.starts_with("WARNING [GHSA-g6qg-9j8p-7j87]:"), "{w}");
+            assert!(w.contains("r0vm"), "{w}");
+            assert!(w.contains("3.0.6"), "{w}");
+        }
+        other => panic!("expected WarnTestnetOnly for env=1, got {other:?}"),
+    }
+
+    // Patched versions >= 3.1.0 pass silently with or without override.
+    for ver in ["3.1.0", "3.2.0", "4.0.0"] {
+        assert_eq!(evaluate_risc0_version("risc0-zkvm", ver, "prove", false, &clean), Risc0GuardOutcome::Ok);
+        assert_eq!(evaluate_risc0_version("risc0-zkvm", ver, "verify", true, &env_one), Risc0GuardOutcome::Ok);
+    }
+}
+
+fn env_os_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+    let m: HashMap<String, std::ffi::OsString> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), std::ffi::OsString::from(v)))
+        .collect();
+    move |k| m.get(k).cloned()
+}
+
+#[test]
+fn ipc_prover_detection_and_r0vm_path_resolution() {
+    assert_eq!(uses_ipc_prover(&env_of(&[("RISC0_PROVER", "ipc")])), true);
+    assert_eq!(uses_ipc_prover(&env_of(&[("RISC0_PROVER", "IPC")])), true);
+    assert_eq!(uses_ipc_prover(&env_of(&[("RISC0_PROVER", "local")])), false);
+    assert_eq!(uses_ipc_prover(&env_of(&[])), !cfg!(feature = "prove"));
+
+    // Unset or empty falls back to "r0vm"; non-empty values are preserved verbatim (no `.trim()`).
+    assert_eq!(resolve_r0vm_path(&env_os_of(&[])), PathBuf::from("r0vm"));
+    assert_eq!(resolve_r0vm_path(&env_os_of(&[("RISC0_SERVER_PATH", "")])), PathBuf::from("r0vm"));
+    assert_eq!(
+        resolve_r0vm_path(&env_os_of(&[("RISC0_SERVER_PATH", "/opt/r0vm")])),
+        PathBuf::from("/opt/r0vm")
+    );
+    assert_eq!(
+        resolve_r0vm_path(&env_os_of(&[("RISC0_SERVER_PATH", " /opt/r0vm ")])),
+        PathBuf::from(" /opt/r0vm ")
+    );
+    assert_eq!(
+        resolve_r0vm_path(&env_os_of(&[("RISC0_SERVER_PATH", "   ")])),
+        PathBuf::from("   ")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff, b'r']);
+        let expected = PathBuf::from(raw.clone());
+        assert_eq!(
+            resolve_r0vm_path(&move |k| if k == "RISC0_SERVER_PATH" { Some(raw.clone()) } else { None }),
+            expected
+        );
+    }
+
+    // Missing r0vm binary fails closed with GHSA context.
+    let err = probe_r0vm_version(std::path::Path::new("/nonexistent-equiv-r0vm-binary-check")).unwrap_err();
+    assert!(err.contains("GHSA-g6qg-9j8p-7j87") && err.contains("3.1.0"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_r0vm_version_enforces_timeout_and_output_cap() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("equiv-probe-r0vm-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = TempDirGuard(dir.clone());
+
+    let write_script = |name: &str, body: &str| -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    // Valid version output succeeds cleanly.
+    let ok_bin = write_script("ok.sh", "#!/bin/sh\nprintf 'risc0-r0vm 3.1.0\\n'\n");
+    assert_eq!(
+        probe_r0vm_version_with_timeout(&ok_bin, Duration::from_secs(2)),
+        Ok("3.1.0".to_string())
+    );
+
+    // Non-zero exit fails closed.
+    let fail_bin = write_script("fail.sh", "#!/bin/sh\nexit 1\n");
+    let err = probe_r0vm_version_with_timeout(&fail_bin, Duration::from_secs(2)).unwrap_err();
+    assert!(err.contains("exited with") && err.contains("GHSA-g6qg-9j8p-7j87"), "{err}");
+
+    // Oversized stdout (> 4096 bytes) fails closed with bounded read cap (no OOM / pipe deadlock).
+    let chunk = "A".repeat(600);
+    let noisy_body = format!(
+        "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do printf '{chunk}'; done\n"
+    );
+    let noisy_bin = write_script("noisy.sh", &noisy_body);
+    let err = probe_r0vm_version_with_timeout(&noisy_bin, Duration::from_secs(2)).unwrap_err();
+    assert!(err.contains("exceeded 4096 bytes") && err.contains("GHSA-g6qg-9j8p-7j87"), "{err}");
+
+    // Hanging binary is killed promptly on timeout and fails closed.
+    let hang_bin = write_script("hang.sh", "#!/bin/sh\nexec /bin/sleep 10\n");
+    let start = Instant::now();
+    let err = probe_r0vm_version_with_timeout(&hang_bin, Duration::from_millis(150)).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(err.contains("timed out") && err.contains("GHSA-g6qg-9j8p-7j87"), "{err}");
+    assert!(elapsed < Duration::from_secs(2), "timeout did not kill child promptly: {elapsed:?}");
+}
+
+#[test]
+fn cli_args_allow_vulnerable_risc0_testnet_only_flag_positions() {
+    // `parse_prove_args` accepts the flag in any position and never confuses it for [out.receipt].
+    for args in [
+        vec![ALLOW_VULNERABLE_FLAG, "raw", "--secret-stdin"],
+        vec!["raw", ALLOW_VULNERABLE_FLAG, "--secret-stdin"],
+        vec!["raw", "--secret-stdin", ALLOW_VULNERABLE_FLAG],
+    ] {
+        assert_eq!(
+            parse_prove_args(&args),
+            Ok(ProveCmd {
+                variant: p::VARIANT_RAW,
+                out: None,
+                allow_vulnerable_risc0_testnet_only: true,
+            }),
+            "args={args:?}"
+        );
+    }
+    for args in [
+        vec![ALLOW_VULNERABLE_FLAG, "stock", "--secret-stdin", "out.receipt"],
+        vec!["stock", "--secret-stdin", ALLOW_VULNERABLE_FLAG, "out.receipt"],
+        vec!["stock", "--secret-stdin", "out.receipt", ALLOW_VULNERABLE_FLAG],
+    ] {
+        assert_eq!(
+            parse_prove_args(&args),
+            Ok(ProveCmd {
+                variant: p::VARIANT_STOCK,
+                out: Some("out.receipt".into()),
+                allow_vulnerable_risc0_testnet_only: true,
+            }),
+            "args={args:?}"
+        );
+    }
+
+    // Secret-echo protection still holds when the override flag is supplied.
+    let e = parse_prove_args(&["raw", HEX64, ALLOW_VULNERABLE_FLAG]).unwrap_err();
+    assert!(!e.contains(&HEX64[..8]), "error must not echo secret: {e}");
+    let e = parse_prove_args(&["raw", "--secret-stdin", HEX64, ALLOW_VULNERABLE_FLAG]).unwrap_err();
+    assert!(!e.contains(&HEX64[..8]), "error must not echo secret: {e}");
+
+    // Unknown/typo `--...` flags are rejected (never treated as output path or override).
+    assert!(parse_prove_args(&["raw", "--secret-stdin", "--allow-vulnerable"]).is_err());
+    assert!(parse_prove_args(&["raw", "--secret-stdin", "--allow-vulnerable-risc0-testnet-only=1"]).is_err());
+
+    // `parse_cli_args` supports the flag both before and after `prove` and `verify`.
+    assert_eq!(
+        parse_cli_args(&[ALLOW_VULNERABLE_FLAG, "prove", "raw", "--secret-stdin", "r.receipt"]),
+        Ok(CliCmd::Prove(ProveCmd {
+            variant: p::VARIANT_RAW,
+            out: Some("r.receipt".into()),
+            allow_vulnerable_risc0_testnet_only: true,
+        }))
+    );
+    assert_eq!(
+        parse_cli_args(&["verify", "raw", H, A_RAW, "r.receipt"]),
+        Ok(CliCmd::Verify(VerifyCmd {
+            variant: p::VARIANT_RAW,
+            h: H.into(),
+            addr: A_RAW.into(),
+            path: "r.receipt".into(),
+            allow_vulnerable_risc0_testnet_only: false,
+        }))
+    );
+    for args in [
+        vec![ALLOW_VULNERABLE_FLAG, "verify", "stock", H, A_STOCK_O1, "s.receipt"],
+        vec!["verify", ALLOW_VULNERABLE_FLAG, "stock", H, A_STOCK_O1, "s.receipt"],
+        vec!["verify", "stock", H, A_STOCK_O1, "s.receipt", ALLOW_VULNERABLE_FLAG],
+    ] {
+        assert_eq!(
+            parse_cli_args(&args),
+            Ok(CliCmd::Verify(VerifyCmd {
+                variant: p::VARIANT_STOCK,
+                h: H.into(),
+                addr: A_STOCK_O1.into(),
+                path: "s.receipt".into(),
+                allow_vulnerable_risc0_testnet_only: true,
+            })),
+            "args={args:?}"
+        );
+    }
+    assert!(parse_cli_args(&["verify", "raw", H, A_RAW, "--unknown"]).is_err());
+    assert_eq!(parse_cli_args(&["image-id"]), Ok(CliCmd::ImageId));
+    assert!(parse_cli_args(&[ALLOW_VULNERABLE_FLAG, "image-id"]).is_err());
 }
 
 #[test]
@@ -287,6 +637,10 @@ fn seal_mut(r: &mut Receipt) -> &mut Vec<u32> {
 
 #[test]
 fn image_id_is_the_pinned_one() {
+    if is_stub_guest() && std::env::var_os("EQUIV_RECEIPT_DIR").is_none() {
+        println!("SKIPPED image_id_is_the_pinned_one: RISC0_SKIP_BUILD stub guest (all-zero ImageID)");
+        return;
+    }
     // The receipts only verify while the guest is unchanged.
     assert_eq!(image_id_hex(), IMAGE_ID_HEX);
 }

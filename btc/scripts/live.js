@@ -76,8 +76,14 @@ const K_FUND = 3;
 /** BIP-125 incremental relay fee: a replacement must pay this many sat/vB more (new size) than the one it replaces. */
 const RBF_INCREMENT = 1;
 const SWAP_FILE_VERSION = 1;
+const MAX_SWAP_FILE_BYTES = 1024 * 1024;
 // Settled/terminal phases of swap-cli: the swap is over, no new lock or claim may start under its file (including 'done', whose secret is already public).
 const TERMINAL_PHASES = { alice: new Set(['done', 'refunded', 'lost', 'aborted']), bob: new Set(['done', 'refunded', 'aborted']) };
+const BTC_PHASES = new Set(['created', 'noid_funded', 'btc_locked', 'btc_claimed', 'settled', 'refunded', 'aborted', 'lost']);
+const BTC_TERMINAL_PHASES = new Set(['settled', 'refunded', 'aborted', 'lost']);
+const BTC_PROFILE_NETWORK = { 'btc-signet': 'signet', 'btc-regtest': 'regtest' };
+const BTC_INTENT_KINDS = new Set(['lock_btc', 'reveal_btc', 'refund_btc']);
+const BTC_INTENT_FOR_CMD = { lock: 'lock_btc', claim: 'reveal_btc', refund: 'refund_btc' };
 
 class UserError extends Error {}
 
@@ -683,20 +689,174 @@ function outpointArgs(args) {
 // ---------------------------------------------------------------- the swap file
 
 /**
- * Parse the parts of a swap-cli swap file this script can use. Read-only: the sealed `secret` is never looked at.
- * The current file format has NO Bitcoin terms (no BTC pubkeys, locktime, amount, outpoint): swap-cli has no Bitcoin
- * pair yet. What it does carry and what is bound here: the hashlock, the role, and the phase (a finished swap is refused).
+ * Parse the parts of a swap-cli swap file this script can use. Read-only: sealed secrets (`secret`,
+ * `sealed_secret`, `sealed_btc_key`, `revealed_secret_hex`) are NEVER read or logged.
+ *
+ * Supports BOTH:
+ * - New `BtcSwapFile` (`chain === "btc"`): full cryptographic verification of network, profile, role,
+ *   phase, hashlock, pubkeys, locktime, sats, P2WSH redeem_script_hex, p2wsh_address, outpoint, and pending_intent.
+ * - Legacy NOID<->ETH swap files: preserves existing 7-key summary shape (hashlock, role, phase).
  */
-function readSwapFile(file) {
+function readSwapFile(file, opts = {}) {
   const abs = path.resolve(String(file));
   if (!fs.existsSync(abs)) throw new UserError(`--swap: swap file not found: ${abs}`);
+  const st = fs.lstatSync(abs);
+  if (st.isSymbolicLink()) throw new UserError(`--swap: refusing symlink swap file: ${abs}`);
+  if (!st.isFile()) throw new UserError(`--swap: swap file is not a regular file: ${abs}`);
+  if (st.size > MAX_SWAP_FILE_BYTES) {
+    throw new UserError(`--swap: swap file exceeds ${MAX_SWAP_FILE_BYTES} bytes: ${abs}`);
+  }
   let j;
   try {
     j = JSON.parse(fs.readFileSync(abs, 'utf8'));
   } catch (e) {
     throw new UserError(`--swap: ${abs} is not valid JSON (${e.message})`);
   }
-  if (!j || typeof j !== 'object' || !j.public || j.public.hashlock === undefined || !j.phase) {
+  if (!j || typeof j !== 'object') {
+    throw new UserError(`--swap: ${abs} has no public.hashlock / phase; is it a swap-cli swap file?`);
+  }
+
+  // ---- New BtcSwapFile (`chain === "btc"`)
+  if (j.chain === 'btc') {
+    if (j.version !== SWAP_FILE_VERSION) {
+      throw new UserError(`--swap: ${abs} has file version ${j.version}, this script reads version ${SWAP_FILE_VERSION}`);
+    }
+    if (j.role !== 'alice' && j.role !== 'bob') {
+      throw new UserError(`--swap: ${abs} has role ${JSON.stringify(j.role)}, expected "alice" or "bob"`);
+    }
+    if (typeof j.phase !== 'string' || !BTC_PHASES.has(j.phase)) {
+      throw new UserError(`--swap: ${abs}: invalid BTC swap phase ${JSON.stringify(j.phase)}`);
+    }
+    const pub = j.public;
+    if (!pub || typeof pub !== 'object') {
+      throw new UserError(`--swap: ${abs}: missing public section`);
+    }
+    const profile = typeof pub.profile === 'string' ? pub.profile.trim().toLowerCase() : '';
+    const fileNetwork = typeof pub.network === 'string' ? pub.network.trim().toLowerCase() : '';
+    if (profile === 'btc-mainnet' || fileNetwork === 'mainnet') {
+      throw new UserError(
+        `--swap: ${abs} targets Bitcoin MAINNET (${profile || fileNetwork}); mainnet is disabled (fail-closed) and this script is signet-only`
+      );
+    }
+    // MEDIUM-6: Whitelist exact (profile, network) pairs so unknown or mismatched profiles are refused.
+    if (!Object.prototype.hasOwnProperty.call(BTC_PROFILE_NETWORK, profile)) {
+      throw new UserError(
+        `--swap: ${abs} has unsupported BTC profile ${JSON.stringify(pub.profile)} (allowed: btc-signet, btc-regtest)`
+      );
+    }
+    if (BTC_PROFILE_NETWORK[profile] !== fileNetwork) {
+      throw new UserError(
+        `--swap: ${abs} profile "${profile}" does not match network "${fileNetwork}" (expected "${BTC_PROFILE_NETWORK[profile]}"); refusing`
+      );
+    }
+    const expectedNetwork = String(opts.network || NETWORK_NAME).trim().toLowerCase();
+    if (expectedNetwork === 'mainnet') {
+      throw new UserError('--network mainnet is disabled (fail-closed); this script is signet-only');
+    }
+    if (fileNetwork !== expectedNetwork) {
+      throw new UserError(
+        `--swap: ${abs} network "${fileNetwork}" does not match --network "${expectedNetwork}"; refusing`
+      );
+    }
+    // HIGH-1: Strictly validate equiv_verified and noid_funded_final boolean flags.
+    if (typeof j.equiv_verified !== 'boolean') {
+      throw new UserError(`--swap: ${abs}: equiv_verified must be a boolean`);
+    }
+    if (typeof j.noid_funded_final !== 'boolean') {
+      throw new UserError(`--swap: ${abs}: noid_funded_final must be a boolean`);
+    }
+    let hashlock;
+    let aliceBtcPubkey;
+    let bobBtcPubkey;
+    let locktime;
+    let sats;
+    try {
+      hashlock = hex32('swap file hashlock', pub.hashlock);
+      aliceBtcPubkey = hexPub('swap file alice_btc_pubkey', pub.alice_btc_pubkey);
+      bobBtcPubkey = hexPub('swap file bob_btc_pubkey', pub.bob_btc_pubkey);
+      locktime = uint('swap file locktime', pub.locktime, { min: 1, max: htlc.LOCKTIME_THRESHOLD - 1 });
+      sats = uint('swap file sats', pub.sats, { min: 331, max: 2100000000000000 });
+    } catch (e) {
+      throw new UserError(`--swap ${abs}: ${e.message}`);
+    }
+    if (aliceBtcPubkey === bobBtcPubkey) {
+      throw new UserError(`--swap ${abs}: alice_btc_pubkey and bob_btc_pubkey must differ`);
+    }
+    if (typeof pub.redeem_script_hex !== 'string' || !/^([0-9a-fA-F]{2})+$/.test(pub.redeem_script_hex)) {
+      throw new UserError(`--swap ${abs}: missing or invalid redeem_script_hex`);
+    }
+    let rebuilt;
+    try {
+      rebuilt = htlc.buildRedeemScript({
+        hashlock,
+        alicePubkey: aliceBtcPubkey,
+        bobPubkey: bobBtcPubkey,
+        locktime,
+      });
+      htlc.decodeRedeemScript(rebuilt);
+    } catch (e) {
+      throw new UserError(`--swap ${abs}: invalid HTLC script terms (${e.message})`);
+    }
+    const expectedScriptHex = rebuilt.toString('hex');
+    if (pub.redeem_script_hex.toLowerCase() !== expectedScriptHex) {
+      throw new UserError(`--swap ${abs}: redeem_script_hex does not match recomputed P2WSH HTLC script; refusing`);
+    }
+    const expectedAddr = htlc.p2wshAddress(rebuilt, fileNetwork);
+    if (typeof pub.p2wsh_address !== 'string' || pub.p2wsh_address !== expectedAddr) {
+      throw new UserError(
+        `--swap ${abs}: p2wsh_address ${JSON.stringify(pub.p2wsh_address)} does not match recomputed ${expectedAddr}; refusing`
+      );
+    }
+
+    let observedFundingTxid = null;
+    let observedFundingVout = null;
+    const hasTxid = j.observed_funding_txid !== undefined && j.observed_funding_txid !== null;
+    const hasVout = j.observed_funding_vout !== undefined && j.observed_funding_vout !== null;
+    if (hasTxid !== hasVout) {
+      throw new UserError(`--swap ${abs}: observed_funding_txid and observed_funding_vout must be set together`);
+    }
+    if (hasTxid) {
+      observedFundingTxid = txidArg('swap file observed_funding_txid', j.observed_funding_txid);
+      observedFundingVout = uint('swap file observed_funding_vout', j.observed_funding_vout, { min: 0 });
+    }
+
+    let pendingIntent = null;
+    if (j.pending_intent !== undefined && j.pending_intent !== null) {
+      if (typeof j.pending_intent !== 'object' || !BTC_INTENT_KINDS.has(j.pending_intent.kind)) {
+        throw new UserError(`--swap ${abs}: invalid pending_intent ${JSON.stringify(j.pending_intent)}`);
+      }
+      pendingIntent = {
+        kind: j.pending_intent.kind,
+        createdAt: Number.isSafeInteger(j.pending_intent.created_at) ? j.pending_intent.created_at : null,
+      };
+    }
+
+    return {
+      file: abs,
+      chain: 'btc',
+      network: fileNetwork,
+      role: j.role,
+      phase: j.phase,
+      hashlock,
+      profile,
+      sats,
+      locktime,
+      aliceBtcPubkey,
+      bobBtcPubkey,
+      redeemScriptHex: expectedScriptHex,
+      p2wshAddress: expectedAddr,
+      observedFundingTxid,
+      observedFundingVout,
+      pendingIntent,
+      equivVerified: j.equiv_verified,
+      noidFundedFinal: j.noid_funded_final,
+      isEthPair: false,
+      hasBtcTerms: true,
+    };
+  }
+
+  // ---- Legacy NOID<->ETH swap file (preserves exact 7-key shape for compatibility)
+  if (!j.public || j.public.hashlock === undefined || !j.phase) {
     throw new UserError(`--swap: ${abs} has no public.hashlock / phase; is it a swap-cli swap file?`);
   }
   if (j.version !== SWAP_FILE_VERSION) throw new UserError(`--swap: ${abs} has file version ${j.version}, this script reads version ${SWAP_FILE_VERSION}`);
@@ -730,16 +890,135 @@ function agree(flag, given, fromFile) {
   return given;
 }
 
+/** Normalize optional CLI alias flags (--lock-time, --sats, --script) and refuse conflicting pairs. */
+function normalizeCliAliases(args) {
+  const out = { ...args };
+  if (out.lockTime !== undefined) {
+    if (out.locktime !== undefined && String(out.lockTime) !== String(out.locktime)) {
+      throw new UserError('--lock-time disagrees with --locktime; give one');
+    }
+    out.locktime = out.lockTime;
+    delete out.lockTime;
+  }
+  if (out.sats !== undefined) {
+    if (out.amountSats !== undefined && String(out.sats) !== String(out.amountSats)) {
+      throw new UserError('--sats disagrees with --amount-sats; give one');
+    }
+    out.amountSats = out.sats;
+    delete out.sats;
+  }
+  if (out.script !== undefined) {
+    if (out.witnessScript !== undefined && String(out.script).replace(/^0x/i, '').toLowerCase() !== String(out.witnessScript).replace(/^0x/i, '').toLowerCase()) {
+      throw new UserError('--script disagrees with --witness-script; give one');
+    }
+    out.witnessScript = out.script;
+    delete out.script;
+  }
+  return out;
+}
+
 const SWAP_ROLE = { lock: 'bob', refund: 'bob', claim: 'alice' }; // watch / status: either party may look
 /**
- * Bind a command to the swap file. Returns { args, sw }; args has the file's hashlock filled in when the script is
- * given as terms and the hashlock was left out. sw is null without --swap (the command line warns once in main).
+ * Bind a command to the swap file. Returns { args, sw }; fills omitted script/amount/outpoint terms from the
+ * swap file and refuses any CLI flag that disagrees with the swap file. sw is null without --swap.
  */
-function bindSwap(args, kind) {
+function bindSwap(rawArgs, kind) {
+  const args = normalizeCliAliases(rawArgs);
+  const requestedNetwork = args.network !== undefined ? String(args.network).trim().toLowerCase() : NETWORK_NAME;
+  if (requestedNetwork === 'mainnet') {
+    throw new UserError('--network mainnet is disabled (fail-closed); this script is signet-only');
+  }
+  if (requestedNetwork !== NETWORK_NAME) {
+    throw new UserError(`--network "${requestedNetwork}" is not supported; this script is ${NETWORK_NAME}-only`);
+  }
   if (args.swap === undefined) return { args, sw: null };
-  const sw = readSwapFile(need(args, 'swap'));
+  const sw = readSwapFile(need(args, 'swap'), { network: requestedNetwork });
   const role = SWAP_ROLE[kind];
   if (role && sw.role !== role) throw new UserError(`${kind} is ${role}'s command but the swap file is ${sw.role}'s; refusing`);
+
+  if (sw.chain === 'btc') {
+    if ((kind === 'lock' || kind === 'claim' || kind === 'refund') && BTC_TERMINAL_PHASES.has(sw.phase)) {
+      throw new UserError(`the BTC swap file is in the finished phase "${sw.phase}"; refusing to ${kind} under it`);
+    }
+    // HIGH-1 (T10): Enforce strict phase, finality, and equivalence-verification preconditions!
+    if (kind === 'lock') {
+      if (sw.equivVerified !== true) {
+        throw new UserError('refusing to lock BTC: swap file equiv_verified is not true (verify equivalence proof first)');
+      }
+      if (sw.noidFundedFinal !== true) {
+        throw new UserError('refusing to lock BTC: swap file noid_funded_final is not true (wait for 18-block Parano1d finality)');
+      }
+      const lockPhaseOk = sw.phase === 'noid_funded' || (args.replace === true && sw.phase === 'btc_locked');
+      if (!lockPhaseOk) {
+        throw new UserError(`refusing to lock BTC: swap file phase is "${sw.phase}", expected "noid_funded"`);
+      }
+    } else if (kind === 'claim') {
+      const claimPhaseOk = sw.phase === 'btc_locked' || (args.replace === true && sw.phase === 'btc_claimed');
+      if (!claimPhaseOk) {
+        throw new UserError(`refusing to claim BTC: swap file phase is "${sw.phase}", expected "btc_locked"${args.replace ? ' or "btc_claimed"' : ''}`);
+      }
+    } else if (kind === 'refund') {
+      if (sw.phase !== 'btc_locked') {
+        throw new UserError(`refusing to refund BTC: swap file phase is "${sw.phase}", expected "btc_locked"`);
+      }
+    }
+    const expectedIntent = BTC_INTENT_FOR_CMD[kind];
+    if (expectedIntent) {
+      if (sw.pendingIntent && sw.pendingIntent.kind !== expectedIntent) {
+        throw new UserError(
+          `swap file pending_intent is "${sw.pendingIntent.kind}", expected "${expectedIntent}" for ${kind}; refusing`
+        );
+      }
+      if (args.send === true && !sw.pendingIntent && !args.allowNoIntent) {
+        throw new UserError(
+          `--send with a BTC swap file requires pending_intent "${expectedIntent}" (set via swap-cli btc intent set --kind ${expectedIntent}) or --allow-no-intent`
+        );
+      }
+    }
+
+    const merged = { ...args };
+    const normOpt = (v, fn) => (v !== undefined && v !== null && v !== '' ? fn(v) : undefined);
+
+    merged.hashlock = agree('--hashlock', normOpt(args.hashlock, (v) => hex32('--hashlock', v)), sw.hashlock);
+    merged.alicePubkey = agree('--alice-pubkey', normOpt(args.alicePubkey, (v) => hexPub('--alice-pubkey', v)), sw.aliceBtcPubkey);
+    merged.bobPubkey = agree('--bob-pubkey', normOpt(args.bobPubkey, (v) => hexPub('--bob-pubkey', v)), sw.bobBtcPubkey);
+    const lt = agree('--locktime', normOpt(args.locktime, (v) => uint('--locktime', v, { min: 1, max: htlc.LOCKTIME_THRESHOLD - 1 })), sw.locktime);
+    merged.locktime = String(lt);
+    const givenScript = normOpt(args.witnessScript, (v) => {
+      const s = String(v).replace(/^0x/i, '').toLowerCase();
+      if (!/^([0-9a-f]{2})+$/.test(s)) throw new UserError('--witness-script must be hex');
+      return s;
+    });
+    merged.witnessScript = agree('--witness-script', givenScript, sw.redeemScriptHex);
+    const givenSats = normOpt(args.amountSats, (v) => uint('--amount-sats', v, { min: 1 }));
+    const agreedSats = agree('--amount-sats', givenSats, sw.sats);
+    if (kind === 'lock' || args.amountSats !== undefined) {
+      merged.amountSats = String(agreedSats);
+    }
+
+    // Auto-fill or cross-check outpoint (--lock TXID:VOUT or --txid/--vout) when observed in BtcSwapFile.
+    if (sw.observedFundingTxid !== null && sw.observedFundingVout !== null) {
+      const expectedLock = `${sw.observedFundingTxid}:${sw.observedFundingVout}`;
+      const hasCliOutpoint = args.lock !== undefined || args.txid !== undefined || args.vout !== undefined;
+      if (kind === 'lock' && args.replace === true) {
+        if (args.txid !== undefined) {
+          agree('--txid', txidArg('--txid', args.txid), sw.observedFundingTxid);
+        } else {
+          merged.txid = sw.observedFundingTxid;
+        }
+      } else if (kind === 'claim' || kind === 'refund' || kind === 'status' || kind === 'watch') {
+        if (hasCliOutpoint) {
+          const parsed = outpointArgs(args);
+          agree('--lock', `${parsed.txid}:${parsed.vout}`, expectedLock);
+        } else {
+          merged.lock = expectedLock;
+        }
+      }
+    }
+    return { args: merged, sw };
+  }
+
+  // Legacy NOID<->ETH swap file binding
   if ((kind === 'lock' || kind === 'claim') && TERMINAL_PHASES[sw.role].has(sw.phase)) {
     throw new UserError(`the swap file is in the finished phase "${sw.phase}"; refusing to ${kind} under it`);
   }
@@ -752,15 +1031,55 @@ function bindSwap(args, kind) {
   return { args: merged, sw };
 }
 
-/** The decoded script's hashlock must be the swap file's. */
+/** The decoded script's fields must match the swap file (hashlock for ETH files; full P2WSH terms for BTC files). */
 function checkScriptAgainstSwap(fields, sw) {
   if (!sw) return;
   const h = fields.hashlock.toString('hex');
   if (h !== sw.hashlock) throw new UserError(`the script's hashlock ${h} is not the swap file's ${sw.hashlock}; refusing`);
+  if (sw.chain === 'btc') {
+    const alice = fields.alicePubkey.toString('hex');
+    const bob = fields.bobPubkey.toString('hex');
+    if (alice !== sw.aliceBtcPubkey) {
+      throw new UserError(`the script's alicePubkey ${alice} is not the swap file's ${sw.aliceBtcPubkey}; refusing`);
+    }
+    if (bob !== sw.bobBtcPubkey) {
+      throw new UserError(`the script's bobPubkey ${bob} is not the swap file's ${sw.bobBtcPubkey}; refusing`);
+    }
+    if (fields.locktime !== sw.locktime) {
+      throw new UserError(`the script's locktime ${fields.locktime} is not the swap file's ${sw.locktime}; refusing`);
+    }
+    const rebuilt = htlc.buildRedeemScript({
+      hashlock: fields.hashlock,
+      alicePubkey: fields.alicePubkey,
+      bobPubkey: fields.bobPubkey,
+      locktime: fields.locktime,
+    });
+    const addr = htlc.p2wshAddress(rebuilt, sw.network);
+    if (addr !== sw.p2wshAddress) {
+      throw new UserError(`the script's P2WSH address ${addr} is not the swap file's ${sw.p2wshAddress}; refusing`);
+    }
+  }
 }
 
 function swapReport(sw) {
   if (!sw) return null;
+  if (sw.chain === 'btc') {
+    return {
+      file: sw.file,
+      chain: 'btc',
+      network: sw.network,
+      role: sw.role,
+      phase: sw.phase,
+      profile: sw.profile,
+      sats: sw.sats,
+      locktime: sw.locktime,
+      p2wshAddress: sw.p2wshAddress,
+      equivVerified: sw.equivVerified,
+      noidFundedFinal: sw.noidFundedFinal,
+      pendingIntent: sw.pendingIntent ? sw.pendingIntent.kind : null,
+      warnings: [],
+    };
+  }
   const warnings = [];
   if (sw.isEthPair) {
     warnings.push(
@@ -779,7 +1098,7 @@ function swapReport(sw) {
 // ---------------------------------------------------------------- commands
 
 async function address(_ctx, args) {
-  const { rs, fields } = scriptFromArgs(args);
+  const { rs, fields } = scriptFromArgs(normalizeCliAliases(args));
   return describeScript(rs, fields);
 }
 
@@ -1875,6 +2194,11 @@ async function spendHtlc(ctx, args0, kind) {
   const tipHeight = tipInfo.tipHeight;
   const utxo = await fetchHtlcUtxo(client, txid, vout, rs, tipInfo);
   if (!utxo) throw new UserError(`outpoint ${txid}:${vout} not found on signet`);
+  if (sw && sw.chain === 'btc' && kind === 'claim' && utxo.value !== sw.sats) {
+    throw new UserError(
+      `on-chain HTLC UTXO value ${utxo.value} sats disagrees with BTC swap file sats ${sw.sats}; refusing`
+    );
+  }
   const sp = await fetchOutspend(client, txid, vout);
   const destinationScript = Buffer.from(bitcoin.address.toOutputScript(to, NETWORK));
 
@@ -2327,8 +2651,33 @@ async function watch(ctx, args) {
 }
 
 // ------------------------------------------------------------------- CLI
-const SCRIPT = { 'witness-script': 'v', hashlock: 'v', 'alice-pubkey': 'v', 'bob-pubkey': 'v', locktime: 'v' };
-const SPEND = { 'key-file': 'v', txid: 'v', vout: 'v', lock: 'v', to: 'v', 'fee-rate': 'v', 'max-fee-rate': 'v', 'allow-unconfirmed': 'b', replace: 'b', 'require-dual': 'b', swap: 'v', send: 'b', ...SCRIPT };
+const SCRIPT = {
+  'witness-script': 'v',
+  script: 'v',
+  hashlock: 'v',
+  'alice-pubkey': 'v',
+  'bob-pubkey': 'v',
+  locktime: 'v',
+  'lock-time': 'v',
+};
+const SPEND = {
+  'key-file': 'v',
+  txid: 'v',
+  vout: 'v',
+  lock: 'v',
+  to: 'v',
+  sats: 'v',
+  'fee-rate': 'v',
+  'max-fee-rate': 'v',
+  'allow-unconfirmed': 'b',
+  'allow-no-intent': 'b',
+  replace: 'b',
+  'require-dual': 'b',
+  network: 'v',
+  swap: 'v',
+  send: 'b',
+  ...SCRIPT,
+};
 const SPECS = {
   keygen: { flags: { out: 'v' }, api: false },
   address: { flags: { ...SCRIPT }, api: false },
@@ -2338,30 +2687,35 @@ const SPECS = {
     flags: {
       'key-file': 'v',
       'witness-script': 'v',
+      script: 'v',
       hashlock: 'v',
       'alice-pubkey': 'v',
       'bob-pubkey': 'v',
       locktime: 'v',
+      'lock-time': 'v',
       'amount-sats': 'v',
+      sats: 'v',
       'fee-rate': 'v',
       'max-fee-rate': 'v',
       'allow-unconfirmed': 'b',
       'allow-small-lock': 'b',
+      'allow-no-intent': 'b',
       'lock-record': 'v',
       replace: 'b',
       txid: 'v',
       'require-dual': 'b',
+      network: 'v',
       swap: 'v',
       send: 'b',
     },
     api: true,
   },
-  status: { flags: { txid: 'v', vout: 'v', lock: 'v', swap: 'v', 'print-secret': 'b', 'require-dual': 'b', ...SCRIPT }, api: true },
+  status: { flags: { txid: 'v', vout: 'v', lock: 'v', swap: 'v', network: 'v', 'print-secret': 'b', 'require-dual': 'b', ...SCRIPT }, api: true },
   claim: { flags: { ...SPEND, 'secret-file': 'v', 'ignore-cutoff': 'b', 'min-confirmations': 'v' }, api: true },
   refund: { flags: { ...SPEND }, api: true },
   sweep: { flags: { key: 'v', 'key-file': 'v', to: 'v', 'fee-rate': 'v', 'max-fee-rate': 'v', 'require-dual': 'b', send: 'b' }, api: true },
   broadcast: { flags: { send: 'b', 'hex-file': 'v', 'hex-stdin': 'b', 'require-dual': 'b' }, positional: 'hex', api: true },
-  watch: { flags: { txid: 'v', vout: 'v', lock: 'v', swap: 'v', 'print-secret': 'b', 'require-dual': 'b', 'interval-seconds': 'v', 'until-height': 'v', 'max-polls': 'v', ...SCRIPT }, api: true },
+  watch: { flags: { txid: 'v', vout: 'v', lock: 'v', swap: 'v', network: 'v', 'print-secret': 'b', 'require-dual': 'b', 'interval-seconds': 'v', 'until-height': 'v', 'max-polls': 'v', ...SCRIPT }, api: true },
 };
 const COMMANDS = { keygen, address, balance, tip, lock, status, claim, refund, sweep, broadcast, watch };
 
@@ -2446,7 +2800,7 @@ async function main(argv) {
 
 module.exports = {
   keygen, address, balance, tip, lock, status, claim, refund, sweep, broadcast, watch,
-  loadKey, readSecret, parseArgs, assertSignetAddress, scriptFromArgs, readSwapFile, assertStdoutNotFile, resolveMaxFeeRate, UserError,
+  loadKey, readSecret, parseArgs, assertSignetAddress, scriptFromArgs, readSwapFile, loadSwapFile: readSwapFile, assertStdoutNotFile, resolveMaxFeeRate, UserError,
   CLAIM_CUTOFF_BLOCKS, MIN_LOCK_BLOCKS, K_FUND, RBF_INCREMENT, FORBIDDEN_HASHLOCKS, NETWORK_NAME,
 };
 

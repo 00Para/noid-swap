@@ -1528,7 +1528,7 @@ impl SwapLock {
 /// `try_compile_htlc` (v1) or `try_compile_htlc_v2` (v2) with a panic turned into an error (REVIEW-2 F13).
 /// The harness (outside this crate) still has an `expect` on the Pruv compile; parameters here come from a
 /// bundle, so a panic there must never take the tool down mid-command.
-fn compile_guarded(
+pub(crate) fn compile_guarded(
     version: ContractVersion,
     hashlock: Address,
     receiver: Address,

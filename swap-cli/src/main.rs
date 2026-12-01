@@ -195,6 +195,9 @@ fn run(args: &[String]) -> Res<()> {
     let Some(cmd) = args.first() else {
         return Err(USAGE.into());
     };
+    if cmd == "btc" {
+        return swap_cli::btc_cli::run(&args[1..]);
+    }
     let (positional, flags) = parse_flags(&args[1..])?;
     match cmd.as_str() {
         "new-alice" => new_alice(&flags),

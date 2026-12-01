@@ -25,6 +25,11 @@
 //! - `ethkey`   : the Ethereum swap key of one party (swap wallet, piece 2b): checked, sealed, handed to `live.js` through a pipe.
 //! - `wallet`   : the NOID swap wallet (a fresh throwaway wallet per swap): key, node reads, the plain-payment builder, funding, recovery, sweep, and the record that makes a re-send safe.
 
+pub mod btc_cli;
+pub mod btc_engine;
+pub mod btc_params;
+pub mod btc_swapfile;
+pub mod btckey;
 pub mod bundle;
 pub mod child_env;
 pub mod client;

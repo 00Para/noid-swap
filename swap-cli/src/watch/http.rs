@@ -41,9 +41,27 @@ pub struct HttpUrl {
     pub path: String,
 }
 
+/// Redact credentials, path, query, fragment, and control bytes from a URL before placing it in an error message.
+pub(crate) fn redact_url_for_error(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return "<redacted-url>".into();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted-url>".into();
+    };
+    if !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return "<redacted-url>".into();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{}://{host}", scheme.to_ascii_lowercase())
+}
+
 impl HttpUrl {
     pub fn parse(url: &str) -> Result<Self, RpcError> {
-        let bad = |why: &str| RpcError::Transport(format!("unsupported url {url:?}: {why}"));
+        let safe = redact_url_for_error(url);
+        let bad = |why: &str| RpcError::Transport(format!("unsupported url {safe:?}: {why}"));
         if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(bad("url contains control bytes"));
         }
@@ -661,6 +679,20 @@ mod tests {
             "http://127.0.0.1:9601\r\n",
         ] {
             assert!(HttpUrl::parse(bad).is_err(), "{bad:?}");
+        }
+        // MEDIUM-5: parse errors must redact userinfo, path, and query tokens.
+        for secret_url in [
+            "http://alice:SUPERSECRET@127.0.0.1:8545/api?token=TOK999",
+            "https://rpc.example.com/v2/APIKEY12345?key=SECRETQUERY",
+            "http://127.0.0.1:99999/SECRET_PATH?auth=SECRET_Q",
+        ] {
+            let err = HttpUrl::parse(secret_url).unwrap_err().to_string();
+            assert!(!err.contains("SUPERSECRET"), "{err}");
+            assert!(!err.contains("TOK999"), "{err}");
+            assert!(!err.contains("APIKEY12345"), "{err}");
+            assert!(!err.contains("SECRETQUERY"), "{err}");
+            assert!(!err.contains("SECRET_PATH"), "{err}");
+            assert!(!err.contains("SECRET_Q"), "{err}");
         }
     }
 
