@@ -86,6 +86,8 @@ const ALLOWED_BACKUP_PATHS = Object.freeze([
   "wallet-funded.marker",
   "wallet-swept-noid.marker",
   "wallet-swept-noid-confirmed.marker",
+  "wallet-swept-token-alice.marker",
+  "wallet-swept-token-bob.marker",
   "wallet-swept-eth-alice.marker",
   "wallet-swept-eth-bob.marker",
   "settlement.json",
@@ -105,6 +107,7 @@ const ALICE_ONLY_PATHS = new Set([
   "wallet-funded.marker",
   "wallet-swept-noid.marker",
   "wallet-swept-noid-confirmed.marker",
+  "wallet-swept-token-alice.marker",
   "wallet-swept-eth-alice.marker",
 ]);
 const BOB_ONLY_PATHS = new Set([
@@ -115,6 +118,7 @@ const BOB_ONLY_PATHS = new Set([
   "bob/bob.swap.json.wallet-recover.json",
   "bob/bob.swap.json.wallet-sweep.json",
   "join-new-bob.out",
+  "wallet-swept-token-bob.marker",
   "wallet-swept-eth-bob.marker",
   "offer-post.json",
 ]);

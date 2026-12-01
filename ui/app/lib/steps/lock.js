@@ -32,9 +32,14 @@ const MAX_SAFE = 9007199254740991n;
 // ---------------------------------------------------------------------------------------------------------------------------------
 // the text the approval is taken over, byte for byte as live.js `approvalText`
 
-const LOCK_KINDS = ["sha256", "poseidon"];
+const LOCK_KINDS = ["sha256", "poseidon", "poseidon_erc20"];
+const ERC20_APPROVAL_ASSETS = ["usdt", "usdc"];
 
-/** The terms in live.js's fixed encoding. `t` has the field names of live.js `approvalText`: chainId, contract, lockKind, codeHash, bobSender, receiver, amountWei, lockWord, tReveal, decidedAt. */
+/**
+ * The terms in live.js's fixed encoding.
+ * - For `sha256` / `poseidon`: exact 11-line v1 encoding (100% unchanged).
+ * - For `poseidon_erc20`: exact 13-line v2 encoding matching `eth/scripts/live.js` byte-for-byte.
+ */
 function approvalText(t) {
   const kind = String(t.lockKind);
   if (!LOCK_KINDS.includes(kind)) throw new Error(`approval: lock_kind ${kind} is not one of ${LOCK_KINDS.join(", ")}`);
@@ -53,6 +58,27 @@ function approvalText(t) {
     if (n < 0n) throw new Error(`approval: ${name} is not a non-negative whole number`);
     return n.toString();
   };
+  if (kind === "poseidon_erc20") {
+    const asset = String(t.asset || "").toLowerCase();
+    if (!ERC20_APPROVAL_ASSETS.includes(asset)) throw new Error(`approval: asset must be usdt or usdc, got "${asset}"`);
+    return (
+      [
+        "noid-swap lock approval v2",
+        `chain_id=${dec("chain_id", t.chainId)}`,
+        `contract=${hex("contract", t.contract, 20)}`,
+        `lock_kind=${kind}`,
+        `code_hash=${hex("code_hash", t.codeHash, 32)}`,
+        `asset=${asset}`,
+        `token=${hex("token", t.token, 20)}`,
+        `bob_sender=${hex("bob_sender", t.bobSender, 20)}`,
+        `receiver=${hex("receiver", t.receiver, 20)}`,
+        `amount_wei=${dec("amount_wei", t.amountWei)}`,
+        `lock_word=${hex("lock_word", t.lockWord, 32)}`,
+        `t_reveal=${dec("t_reveal", t.tReveal)}`,
+        `decided_at=${dec("decided_at", t.decidedAt)}`,
+      ].join("\n") + "\n"
+    );
+  }
   return (
     [
       "noid-swap lock approval v1",
@@ -165,8 +191,13 @@ function lockPrecheck(text, readError) {
     const terms = v.swap_terms;
     if (!isObj(params) || !isObj(terms) || !isObj(terms.eth)) bad("the fresh tick carries no intent parameters or no swap_terms, so the terms of the lock cannot be approved");
     const eth = terms.eth;
-    const kind = Object.prototype.hasOwnProperty.call(eth, "lock_kind") ? eth.lock_kind : "sha256";
-    if (kind !== "sha256" && kind !== "poseidon") bad("the fresh tick's lock_kind is not sha256 or poseidon");
+    const rawKind = Object.prototype.hasOwnProperty.call(eth, "lock_kind") ? eth.lock_kind : "sha256";
+    if (!LOCK_KINDS.includes(rawKind)) bad("the fresh tick's lock_kind is not sha256 or poseidon (or poseidon_erc20)");
+    const hasToken = eth.token !== undefined && eth.token !== null;
+    const hasErc20Asset = typeof eth.asset === "string" && ERC20_APPROVAL_ASSETS.includes(eth.asset.toLowerCase());
+    const isErc20 = rawKind === "poseidon_erc20" || hasToken || hasErc20Asset;
+    if (isErc20 && rawKind !== "poseidon" && rawKind !== "poseidon_erc20") bad("the fresh tick's ERC-20 lock requires lock_kind poseidon or poseidon_erc20");
+    const kind = isErc20 ? "poseidon_erc20" : rawKind;
     const receiver = hx("receiver", params.receiver, 20);
     const amount = dec("amount_wei", params.amount_wei);
     const word = hx("hashlock", params.hashlock, 32);
@@ -176,6 +207,16 @@ function lockPrecheck(text, readError) {
       contract: hx("contract", eth.contract, 20),
       lockKind: kind,
       codeHash: hx("code_hash", eth.code_hash, 32),
+      ...(isErc20
+        ? {
+            asset: (() => {
+              const a = typeof eth.asset === "string" ? eth.asset.toLowerCase() : "";
+              if (!ERC20_APPROVAL_ASSETS.includes(a)) bad("the fresh tick's asset is not usdt or usdc");
+              return a;
+            })(),
+            token: hx("token", eth.token, 20),
+          }
+        : {}),
       bobSender: hx("bob_sender", eth.bob_sender, 20),
       receiver,
       amountWei: amount,
@@ -258,7 +299,9 @@ function lock(ctx, opts = {}) {
     const emitName = `eth-lock-${N}.emit.err`;
     const emitErr = path.join(ctx.runDir, emitName);
     S.emptyFile(ctx, emitErr);
-    const args = ["lock", "--swap", F, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...C.feeFlags(ctx.settings), ...approve];
+    const isErc20 = ctx.settings.v === 2 || ctx.settings.eth_asset === "USDT" || ctx.settings.eth_asset === "USDC";
+    const erc20Flags = isErc20 ? ["--lock-kind", "poseidon_erc20", "--token", ctx.settings.eth_token] : [];
+    const args = ["lock", "--swap", F, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...erc20Flags, ...C.feeFlags(ctx.settings), ...approve];
     if (dry) args.push("--dry-run");
     st.sender = !dry;
     const res = await C.runPipeline(pctx, {
@@ -284,6 +327,11 @@ function lock(ctx, opts = {}) {
     if (dry && code === null) code = 1; // a dry run starts no sender: "did not finish" is a failure there, not "may have been sent"
     out.raw(`${S.readHead(ctx, errPath, 800)}\n`);
     out.raw(`${S.readHead(ctx, jsonPath, 1200)}\n`);
+    if (!dry && isErc20 && code === 0) {
+      const jt = S.readText(ctx, jsonPath, 1024 * 1024);
+      const approveTx = S.jsonString(jt, "approveTxHash");
+      if (approveTx && C.TX_RE.test(approveTx)) out.say(`approve tx: ${approveTx}`);
+    }
     if (res.emitFailed) {
       const em = res.emitters[res.emitters.length - 1];
       out.say(`lock: the swap key could not be emitted from Bob's swap file (swap-cli ethkey emit ${em && em.code !== null && em.code !== undefined ? `exit ${em.code}` : "did not finish"}); live.js got no complete key and was judged by its own answer:`);

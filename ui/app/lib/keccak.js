@@ -76,7 +76,21 @@ function lockIdOf(sender, receiver, amountWei, hashlock, timelock) {
   return keccak256Hex(Buffer.concat(parts));
 }
 
+/** abi.encodePacked(address sender, address receiver, address token, uint256 amount, bytes32 lockWord, uint256 timelock) hashed (156 bytes): HTLCPoseidonERC20.computeLockId. */
+function erc20LockIdOf(sender, receiver, token, amount, lockWord, timelock) {
+  const parts = [
+    Buffer.from(strip0x(sender), "hex"),
+    Buffer.from(strip0x(receiver), "hex"),
+    Buffer.from(strip0x(token), "hex"),
+    Buffer.from(BigInt(amount).toString(16).padStart(64, "0"), "hex"),
+    Buffer.from(strip0x(lockWord), "hex"),
+    Buffer.from(BigInt(timelock).toString(16).padStart(64, "0"), "hex"),
+  ];
+  for (const [i, n] of [20, 20, 20, 32, 32, 32].entries()) if (parts[i].length !== n) throw new Error("erc20LockIdOf: a field has the wrong width");
+  return keccak256Hex(Buffer.concat(parts));
+}
+
 /** The 4-byte selector of a signature, as 0x + 8 hex. */
 const selectorOf = (signature) => "0x" + keccak256(signature).subarray(0, 4).toString("hex");
 
-module.exports = { keccak256, keccak256Hex, lockIdOf, selectorOf };
+module.exports = { keccak256, keccak256Hex, lockIdOf, erc20LockIdOf, selectorOf };

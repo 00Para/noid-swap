@@ -26,6 +26,15 @@
     // anything costs far more on some networks (207,391 estimated on Sepolia, 2026-11-26), and live.js refuses above its cap of 300,000
     sweep: Object.freeze({ measured: 25202n, ceiling: 300000n }),
   });
+  // ---- ERC-20 gas: ceilings equal eth/scripts/live.js (APPROVE_GAS_RESERVE, LOCK_GAS_RESERVE.poseidon_erc20, POSEIDON_ERC20_CLAIM_GAS_LIMIT, REFUND_GAS_RESERVE.poseidon_erc20, ERC20_SWEEP_GAS_CAP, SWEEP_GAS_CAP)
+  const ERC20_GAS = Object.freeze({
+    approve: Object.freeze({ measured: 65000n, ceiling: 100000n }),
+    lock: Object.freeze({ measured: 220000n, ceiling: 300000n }),
+    reveal: Object.freeze({ measured: 750000n, ceiling: 1200000n }),
+    refund: Object.freeze({ measured: 160000n, ceiling: 200000n }),
+    erc20Sweep: Object.freeze({ measured: 65000n, ceiling: 200000n }),
+    ethSweep: Object.freeze({ measured: 25202n, ceiling: 300000n }),
+  });
   // ---- NOID fees in micro-NOID, used before the node's own figure is known (runs 19 and 22; the close and the leftover sweep are the formula's minimum)
   const NOID_FEE = Object.freeze({ funding: 9000n, close: 5800n, sweep: 5800n });
   const BASE_FEE_STALE_S = 120;
@@ -98,6 +107,13 @@
     const r = sig(v, pow10(18), o.exact ? 40 : o.digits || 6);
     return { text: groupDec(r.text), rounded: r.rounded };
   }
+  /** An amount of a 6-decimal ERC-20 token (USDT / USDC base units in), grouped: { text, rounded }. */
+  function fmtToken(units, o = {}) {
+    const v = big(units);
+    if (v === null) return null;
+    const r = sig(v, pow10(6), o.exact ? 40 : o.digits || 6);
+    return { text: groupDec(r.text), rounded: r.rounded };
+  }
   /** Gwei text ("0.05") to wei (BigInt), or null. At most nine decimals. */
   function gweiToWei(s) {
     if (typeof s !== "string" || !/^(0|[1-9][0-9]{0,3})(\.[0-9]{1,9})?$/.test(s)) return null;
@@ -114,26 +130,39 @@
   }
 
   /**
-   * The rate of the two amounts: ETH for one NOID and NOID for one ETH, each to at most six significant digits.
-   * @returns {{noid_in_eth:string, eth_in_noid:string, rounded:boolean}|null}
+   * The rate of the two amounts: quote asset for one NOID and NOID for one quote asset, each to at most six significant digits.
+   * For native ETH (default, 18 decimals): returns `{ noid_in_eth, eth_in_noid, rounded }` (100% backwards compatible).
+   * For 6-decimal ERC-20 (`opts = { asset: "USDT" | "USDC" }`): decimal diff is 0 (6 - 6), returns `{ asset, noid_in_quote, quote_in_noid, rounded }`.
+   * @returns {object|null}
    */
-  function rate(noidMicro, ethWei) {
+  function rate(noidMicro, quoteBaseUnits, opts = {}) {
     const n = big(noidMicro);
-    const e = big(ethWei);
+    const e = big(quoteBaseUnits);
     if (n === null || e === null || n === 0n || e === 0n) return null;
-    // 1 NOID = (e / 1e18) / (n / 1e6) ETH = e / (n * 1e12) ETH ; 1 ETH = n * 1e12 / e NOID
-    const a = sig(e, n * pow10(12), 6);
-    const b = sig(n * pow10(12), e, 6);
+    const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
+    const isErc20 = rawAsset === "USDT" || rawAsset === "USDC";
+    const quoteDecimals = opts && Number.isInteger(opts.quoteDecimals) ? opts.quoteDecimals : isErc20 ? 6 : 18;
+    const diff = quoteDecimals - 6;
+    // 1 NOID = (e / 10^quoteDecimals) / (n / 10^6) QUOTE ; 1 QUOTE = (n / 10^6) / (e / 10^quoteDecimals) NOID
+    const a = diff >= 0 ? sig(e, n * pow10(diff), 6) : sig(e * pow10(-diff), n, 6);
+    const b = diff >= 0 ? sig(n * pow10(diff), e, 6) : sig(n, e * pow10(-diff), 6);
+    if (isErc20) {
+      return { asset: rawAsset, noid_in_quote: a.text, quote_in_noid: b.text, rounded: a.rounded || b.rounded };
+    }
     return { noid_in_eth: a.text, eth_in_noid: b.text, rounded: a.rounded || b.rounded };
   }
 
   /**
    * The rate line as the two spans the page draws with a gap between them (never a dot): ["1 NOID = 0.0002 ETH", "1 ETH = 5,000 NOID"]; "about" follows the "=" when a figure was cut.
+   * Supports both native ETH (`noid_in_eth`/`eth_in_noid`) and ERC-20 (`asset`, `noid_in_quote`/`quote_in_noid`).
    * @returns {string[]|null}
    */
   function rateParts(r) {
     if (!r) return null;
     const ab = r.rounded ? "about " : "";
+    if (r.asset === "USDT" || r.asset === "USDC") {
+      return [`1 NOID = ${ab}${groupDec(r.noid_in_quote)} ${r.asset}`, `1 ${r.asset} = ${ab}${groupDec(r.quote_in_noid)} NOID`];
+    }
     return [`1 NOID = ${ab}${groupDec(r.noid_in_eth)} ETH`, `1 ETH = ${ab}${groupDec(r.eth_in_noid)} NOID`];
   }
 
@@ -141,15 +170,23 @@
     alice: { happy: ["reveal", "sweep"], stopped: ["sweep"] },
     bob: { happy: ["lock", "sweep"], stopped: ["lock", "refund", "sweep"] },
   };
+  const ERC20_STEPS = {
+    alice: { happy: ["reveal", "erc20Sweep", "ethSweep"], stopped: ["ethSweep"] },
+    bob: { happy: ["approve", "lock", "ethSweep"], stopped: ["approve", "lock", "refund", "erc20Sweep", "ethSweep"] },
+  };
 
   /**
-   * The Ethereum fees of one role on one path. A step's price is min(cap, base + tip) times its measured gas; the sweep always counts its gas limit at the cap (it sends the balance minus that,
+   * The Ethereum fees of one role on one path. A step's price is min(cap, base + tip) times its measured gas; the ETH sweep always counts its gas limit at the cap (it sends the balance minus that,
    * so what is under the cap stays in the swap key: the honest cost to the person). `max_wei` is the sum of the ceilings at the cap. `now_wei` is null when the base fee is not known
    * (or not fresh), and both are null when there is no cap.
    * @returns {{now_wei:string|null, max_wei:string|null, steps:{id:string, gas:string, ceiling:string, wei:string|null}[]}|null}
    */
-  function ethFees({ role, baseFeeWei, capWei, tipWei, path }) {
-    const list = STEPS[role] && STEPS[role][path === "stopped" ? "stopped" : "happy"];
+  function ethFees({ role, baseFeeWei, capWei, tipWei, path, asset = "ETH" }) {
+    const rawAsset = typeof asset === "string" ? asset.trim().toUpperCase() : "ETH";
+    const isErc20 = rawAsset === "USDT" || rawAsset === "USDC";
+    const table = isErc20 ? ERC20_STEPS : STEPS;
+    const gasTable = isErc20 ? ERC20_GAS : GAS;
+    const list = table[role] && table[role][path === "stopped" ? "stopped" : "happy"];
     if (!list) return null;
     const cap = big(capWei);
     const base = big(baseFeeWei);
@@ -158,9 +195,9 @@
     let now = cap !== null && base !== null ? 0n : null;
     let max = cap !== null ? 0n : null;
     const steps = list.map((id) => {
-      const g = GAS[id];
+      const g = gasTable[id];
       let wei = null;
-      if (cap !== null && base !== null) wei = id === "sweep" ? g.measured * cap : g.measured * price;
+      if (cap !== null && base !== null) wei = id === "sweep" || id === "ethSweep" ? g.measured * cap : g.measured * price;
       if (wei !== null && now !== null) now += wei;
       if (max !== null) max += g.ceiling * cap;
       return { id, gas: g.measured.toString(), ceiling: g.ceiling.toString(), wei: wei === null ? null : wei.toString() };
@@ -190,9 +227,13 @@
 
   /**
    * The fees as basis points of the swap: fee_eth / amount_eth + fee_noid / amount_noid. The two legs are worth the same at the agreed rate, so the sum is the share of the swap's value
-   * without a price feed. A float (the one in this file). null when a figure is missing.
+   * without a price feed. A float (the one in this file). null when a figure is missing or when `opts.asset` is an ERC-20 token (never mixes ETH gas wei with 6-dec token units).
    */
-  function share(ethFeeWei, ethWei, noidFeeMicro, noidMicro) {
+  function share(ethFeeWei, ethWei, noidFeeMicro, noidMicro, opts = {}) {
+    if (opts && typeof opts.asset === "string") {
+      const a = opts.asset.trim().toUpperCase();
+      if (a === "USDT" || a === "USDC") return null;
+    }
     const ef = big(ethFeeWei);
     const ea = big(ethWei);
     const nf = big(noidFeeMicro);
@@ -332,9 +373,12 @@
   function launch(i) {
     const p = i && PROFILES[i.profile];
     if (!p || (i.role !== "alice" && i.role !== "bob")) return null;
+    const rawAsset = typeof i.asset === "string" ? i.asset.trim().toUpperCase() : "ETH";
+    const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
+    const isErc20 = asset === "USDT" || asset === "USDC";
     const micro = big(i.amountMicro);
-    const wei = big(i.amountWei);
-    if (micro === null || wei === null || micro === 0n || wei === 0n) return null;
+    const quoteUnits = isErc20 ? big(i.tokenAmount !== undefined ? i.tokenAmount : i.amountWei) : big(i.amountWei);
+    if (micro === null || quoteUnits === null || micro === 0n || quoteUnits === 0n) return null;
     const capWei = typeof i.capGwei === "string" ? gweiToWei(i.capGwei) : null;
     const tipWei = typeof i.tipGwei === "string" ? gweiToWei(i.tipGwei) : null;
     const bf = i.baseFee && big(i.baseFee.base_fee_wei) !== null ? i.baseFee : null;
@@ -343,19 +387,25 @@
     const fresh = bf !== null && ageS !== null && ageS <= BASE_FEE_STALE_S;
     const baseWei = fresh ? big(bf.base_fee_wei) : null;
     const path = (which) => {
-      const e = ethFees({ role: i.role, baseFeeWei: baseWei, capWei, tipWei, path: which });
+      const e = ethFees({ role: i.role, baseFeeWei: baseWei, capWei, tipWei, path: which, asset });
       const n = noidFees({ role: i.role, path: which, fundingFeeMicro: i.fundingFeeMicro, maxFeeMicro: i.maxFeeMicro });
       return { eth_now_wei: e.now_wei, eth_max_wei: e.max_wei, noid_micro: n.micro, noid_upto_micro: n.upto_micro, eth_steps: e.steps, noid_source: n.source };
     };
     const happy = path("happy");
     const stopped = path("stopped");
-    const bp = happy.eth_now_wei === null ? null : share(happy.eth_now_wei, wei, happy.noid_micro, micro);
-    const gotAlice = happy.eth_now_wei === null ? null : fmtEth(wei - BigInt(happy.eth_now_wei));
+    const bp = isErc20 || happy.eth_now_wei === null ? null : share(happy.eth_now_wei, quoteUnits, happy.noid_micro, micro);
+    // For ERC-20 swaps, Alice receives the full token amount (her ETH gas is paid separately from her ETH reserve, never subtracted from USDT/USDC).
+    const gotAlice = isErc20
+      ? fmtToken(quoteUnits, { exact: true })
+      : happy.eth_now_wei === null
+        ? null
+        : fmtEth(quoteUnits - BigInt(happy.eth_now_wei));
     const gotBob = fmtNoid(micro - BigInt(happy.noid_micro), { exact: true });
     return {
       profile: i.profile,
       mainnet: i.profile === "production",
-      rate: rate(micro, wei),
+      ...(isErc20 ? { asset } : {}),
+      rate: isErc20 ? rate(micro, quoteUnits, { asset, quoteDecimals: 6 }) : rate(micro, quoteUnits),
       fees: {
         happy,
         stopped,
@@ -377,5 +427,5 @@
     };
   }
 
-  return { PROFILES, GAS, NOID_FEE, BASE_FEE_STALE_S, LOUD_BP, HISTORY_TEXT, sig, groupInt, groupDec, fmtNoid, fmtEth, gweiToWei, weiToGwei, rate, rateParts, baseFeeFor, ethFees, noidFees, share, pct, refusedNow, backAfter, fmtBack, bobOnlineMin, lateK, groups, caseNote, historyLine, launch };
+  return { PROFILES, GAS, ERC20_GAS, NOID_FEE, BASE_FEE_STALE_S, LOUD_BP, HISTORY_TEXT, sig, groupInt, groupDec, fmtNoid, fmtEth, fmtToken, gweiToWei, weiToGwei, rate, rateParts, baseFeeFor, ethFees, noidFees, share, pct, refusedNow, backAfter, fmtBack, bobOnlineMin, lateK, groups, caseNote, historyLine, launch };
 });

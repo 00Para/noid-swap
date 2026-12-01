@@ -73,6 +73,28 @@
     if (frac.length < 3) frac = frac.padEnd(3, "0");
     return `${whole}.${frac}`;
   }
+  function tokenText(units, decimals = 6) {
+    if (units === null || units === undefined) return null;
+    let v;
+    try {
+      v = BigInt(units);
+    } catch {
+      return null;
+    }
+    if (v < 0n) return null;
+    const d = Number.isInteger(decimals) && decimals >= 0 && decimals <= 18 ? decimals : 6;
+    const scale = 10n ** BigInt(d);
+    const whole = v / scale;
+    const frac = String(v % scale).padStart(d, "0").replace(/0+$/, "");
+    return frac ? `${whole}.${frac}` : `${whole}`;
+  }
+  function assetOf(eth) {
+    const a = eth && typeof eth.asset === "string" ? eth.asset.trim().toUpperCase() : "";
+    return a === "USDT" || a === "USDC" ? a : "ETH";
+  }
+  function issuerOf(asset) {
+    return asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
+  }
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
   // ------------------------------------------------------------ clocks
@@ -109,6 +131,17 @@
   function termsOf(input) {
     const t = input.terms || {};
     const eth = t.eth || {};
+    const asset = assetOf(eth);
+    const isErc20 = asset === "USDT" || asset === "USDC";
+    const token = isErc20 && typeof eth.token === "string" && eth.token ? eth.token : null;
+    const tokenDecimals = isErc20 ? (num(eth.token_decimals) || 6) : 18;
+    const tokenAmount = isErc20
+      ? (eth.token_amount !== undefined && eth.token_amount !== null
+        ? String(eth.token_amount)
+        : eth.amount_wei !== undefined && eth.amount_wei !== null
+          ? String(eth.amount_wei)
+          : null)
+      : null;
     return {
       profile: t.profile || null,
       profile_explicit: t.profile_explicit !== false,
@@ -124,6 +157,11 @@
       contract_root: t.contract_root || null,
       chain_id: num(eth.chain_id),
       eth_contract: eth.contract || null,
+      asset,
+      token,
+      issuer: issuerOf(asset),
+      token_decimals: tokenDecimals,
+      token_amount: tokenAmount,
       amount_wei: eth.amount_wei !== undefined && eth.amount_wei !== null ? String(eth.amount_wei) : null,
       alice_receiver: eth.alice_receiver || null,
       bob_sender: eth.bob_sender || null,
@@ -231,10 +269,11 @@
     if (tReveal === null && tick && tick.intent && tick.intent.intent && tick.intent.intent.params) tReveal = num(tick.intent.intent.params.t_reveal);
     if (tReveal === null && tick && tick.action && num(tick.action.t_reveal) !== null) tReveal = tick.action.t_reveal;
     const revealRelevant = !lockClosed && !P.isTerminal(role, phaseId);
+    const quoteLabel = terms && (terms.asset === "USDT" || terms.asset === "USDC") ? terms.asset : "ETH";
     timeRow(
       "t_reveal",
       "T_reveal (Ethereum time)",
-      "Until this moment only the secret can claim Bob's ETH; from then on Bob can refund it.",
+      `Until this moment only the secret can claim Bob's ${quoteLabel}; from then on Bob can refund it.`,
       tReveal,
       { relevant: revealRelevant, window_s: gates.w_a_s }
     );
@@ -459,8 +498,9 @@
     const rows = [];
     const you = [];
     const row = (who, where, fate) => rows.push({ who, where, fate });
+    const quoteLabel = ctx && (ctx.asset === "USDT" || ctx.asset === "USDC") ? ctx.asset : "ETH";
     const A = "Alice's NOID";
-    const B = "Bob's ETH";
+    const B = `Bob's ${quoteLabel}`;
     const aliceBackAtD = `Alice takes it back with her wallet from ${dTxt}${inD}.`;
     const bobRefund = "Bob refunds it once Ethereum time passes T_reveal.";
     let headline = "";
@@ -521,7 +561,7 @@
       case "secret_seen":
       case "claim_submitted":
       case "claim_included":
-        headline = role === "bob" ? "The secret is public. Alice's ETH is gone from the contract; the NOID is yours only if your claim is final before D." : "The secret is public. The ETH is yours; Bob decides whether the NOID is his.";
+        headline = role === "bob" ? `The secret is public. Alice's ${quoteLabel} is gone from the contract; the NOID is yours only if your claim is final before D.` : `The secret is public. The ${quoteLabel} is yours; Bob decides whether the NOID is his.`;
         row(B, "Claimed by Alice on Ethereum (or about to be).", "Stays Alice's.");
         row(A, "In the Parano1d contract until Bob's close is final.", `If Bob's claim is final before ${dTxt}${inD}, it is his. If not, Alice takes it back from ${dTxt}, so Bob would lose both.`);
         break;
@@ -562,7 +602,7 @@
       if (["created", "aborted"].includes(phaseId) && ctx.coins && ctx.coins.instances.length) you.push(`Nothing is done for these coins before ${dTxt}${inD}. After it: the recovery helper in a terminal, the preview first (commands below). This console cannot start it yet.`);
     } else {
       if (!["done", "refunded", "aborted"].includes(phaseId)) you.push("Stay online until your claim is final.");
-      if (["locked", "lock_submitted"].includes(phaseId)) you.push("If the secret never appears, refund your ETH after T_reveal.");
+      if (["locked", "lock_submitted"].includes(phaseId)) you.push(`If the secret never appears, refund your ${quoteLabel} after T_reveal.`);
     }
     const recovery = role === "alice" && ["created", "aborted"].includes(phaseId) && ctx.coins && ctx.coins.instances.length ? { instances: ctx.coins.instances, d, blocks_to_d: toD, commands: commandsFor("alice", "refund_noid", { bin: ctx.bin }) } : null;
     return { headline, rows, you, recovery };
@@ -633,7 +673,10 @@
     add("sent", s.sent);
     add("from", s.from);
     add("to", s.to);
+    add("asset", s.asset);
+    add("token", s.token);
     add("value (wei)", s.valueWei);
+    add("token amount (units)", s.tokenAmount);
     add("expected lock id", s.expectedLockId);
     add("lock id", s.lockId);
     add("receiver", s.receiver);
@@ -646,6 +689,7 @@
     if (s.feeCheck && typeof s.feeCheck === "object") for (const [k, v] of Object.entries(s.feeCheck).slice(0, 5)) add("fee check: " + k, v);
     add("locked in block", s.lockedBlock);
     add("finalized block", s.finalizedBlock);
+    add("approve tx hash", s.approveTxHash);
     add("tx hash", s.txHash);
     add("block", s.blockNumber);
     return facts;
@@ -661,9 +705,20 @@
     const checks = [];
     const s = h.summary || {};
     const eq = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+    const isErc20 = !!(terms && (terms.asset === "USDT" || terms.asset === "USDC"));
     if (kind === "reveal_eth" && act && act.params.lock_id && (s.lockId || s.expectedLockId)) checks.push({ name: "lock id matches the engine's", ok: eq(s.lockId || s.expectedLockId, act.params.lock_id) });
     if (kind === "reveal_eth" && terms.alice_receiver && s.receiver) checks.push({ name: "receiver is Alice's address in the terms", ok: eq(s.receiver, terms.alice_receiver) });
-    if (kind === "lock_eth" && act && act.params.amount_wei && s.valueWei) checks.push({ name: "value matches the engine's amount", ok: String(s.valueWei) === String(act.params.amount_wei) });
+    if (kind === "lock_eth") {
+      if (isErc20) {
+        if (s.valueWei !== undefined && s.valueWei !== null) checks.push({ name: "ETH value is 0 (ERC-20 lock)", ok: String(s.valueWei) === "0" });
+        if (terms.token && s.token) checks.push({ name: "token is the allowlisted token in the terms", ok: eq(s.token, terms.token) });
+        const expectedAmt = terms.token_amount || (act && act.params.amount_wei);
+        const gotAmt = s.tokenAmount !== undefined && s.tokenAmount !== null ? s.tokenAmount : s.amountWei;
+        if (expectedAmt && gotAmt !== undefined && gotAmt !== null) checks.push({ name: "token amount matches the engine's amount", ok: String(gotAmt) === String(expectedAmt) });
+      } else if (act && act.params.amount_wei && s.valueWei) {
+        checks.push({ name: "value matches the engine's amount", ok: String(s.valueWei) === String(act.params.amount_wei) });
+      }
+    }
     if (kind === "lock_eth" && terms.eth_contract && s.to) checks.push({ name: "target is the HTLC contract in the terms", ok: eq(s.to, terms.eth_contract) });
     if (kind === "lock_eth" && terms.bob_sender && s.from) checks.push({ name: "sender is Bob's address in the terms", ok: eq(s.from, terms.bob_sender) });
     if (kind === "claim_noid" && s.plan && terms.bob_noid) checks.push({ name: "recipient is Bob's address in the terms", ok: eq(s.plan.recipient || "", terms.bob_noid) });
@@ -783,6 +838,10 @@
     if (terms.hashlock) add("Terms", "Hashlock H", terms.hashlock);
     if (terms.contract_root) add("Terms", "Parano1d contract root", terms.contract_root, { chain: "noid" });
     if (terms.eth_contract) add("Terms", "Ethereum HTLC contract", terms.eth_contract, { chain: "eth" });
+    if (terms.asset === "USDT" || terms.asset === "USDC") {
+      add("Terms", "Ethereum asset", terms.issuer ? `${terms.asset} (${terms.issuer})` : terms.asset);
+      if (terms.token) add("Terms", "ERC-20 token contract", terms.token, { chain: "eth" });
+    }
     if (terms.chain_id !== null) add("Terms", "Ethereum chain id", terms.chain_id);
     if (terms.alice_noid) add("Terms", "Alice's Parano1d address", terms.alice_noid, { chain: "noid" });
     if (terms.bob_noid) add("Terms", "Bob's Parano1d address", terms.bob_noid, { chain: "noid" });
@@ -804,6 +863,7 @@
     if (eth.pending_preimage) add("Ethereum", "Pending claim transaction", eth.pending_preimage.tx_hash, { chain: "eth", kind: "claim_pending" });
     for (const h of helpers || []) {
       const s = h.summary || {};
+      if (h.dry === false && s.approveTxHash) add("Helper output", "approve result", s.approveTxHash, { chain: "eth" });
       if (h.dry === false && s.txHash) add("Helper output", `${h.kind.replace("eth_", "").replace("_out", "")} result${s.blockNumber ? " (block " + group(s.blockNumber) + ")" : ""}`, s.txHash, { chain: "eth" });
     }
     return r;
@@ -1108,8 +1168,10 @@
   function legsFor(view, role, opts) {
     const r = role === "bob" ? "bob" : "alice";
     const about = opts && typeof opts.about === "function" ? opts.about : () => null;
+    const asset = view && (view.asset === "USDT" || view.asset === "USDC") ? view.asset : "ETH";
     const coins = r === "alice" ? ["noid", "eth"] : ["eth", "noid"]; // [give, get]
-    const unknown = () => ({ give: { coin: coins[0], ...UNKNOWN_LEG }, get: { coin: coins[1], ...UNKNOWN_LEG }, public: false });
+    const syms = r === "alice" ? ["NOID", asset] : [asset, "NOID"];
+    const unknown = () => ({ give: { coin: coins[0], symbol: syms[0], ...UNKNOWN_LEG }, get: { coin: coins[1], symbol: syms[1], ...UNKNOWN_LEG }, public: false });
     const id = view && view.phase && typeof view.phase.id === "string" ? view.phase.id : null;
     if (!id || (view.phase && view.phase.known === false)) return unknown();
     const own = (o, k) => (o && Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
@@ -1120,8 +1182,8 @@
     // calming note "comes back to you" is never drawn; what the ETH leg is cannot be told from here
     if (r === "alice" && view.secret_may_be_public === true && (id === "lock_seen" || id === "lock_final")) {
       return {
-        give: { coin: coins[0], state: "secret_public", words: "Bob can take it", note: "The secret may already be public. If you stop now you can lose both legs." },
-        get: { coin: coins[1], ...UNKNOWN_LEG },
+        give: { coin: coins[0], symbol: syms[0], state: "secret_public", words: "Bob can take it", note: "The secret may already be public. If you stop now you can lose both legs." },
+        get: { coin: coins[1], symbol: syms[1], ...UNKNOWN_LEG },
         public: true,
         maybe: true,
       };
@@ -1143,22 +1205,22 @@
     // an aborted swap, in the card's own words: Alice's NOID at the contract comes back after the deadline; with nothing locked, nothing is at stake
     if (id === "aborted") {
       const n = view.coins_at_contract && Array.isArray(view.coins_at_contract.instances) ? view.coins_at_contract.instances.length : 0;
-      if (r === "alice" && n > 0) return { give: { coin: coins[0], state: "pending", words: "Coming back to you", note: note("@back_d") }, get: { coin: coins[1], state: "none", words: "Never locked", note: null }, public: false };
-      return { give: { coin: coins[0], state: "none", words: "In your own wallet", note: "Nothing was locked." }, get: { coin: coins[1], state: "none", words: "Never locked", note: null }, public: false };
+      if (r === "alice" && n > 0) return { give: { coin: coins[0], symbol: syms[0], state: "pending", words: "Coming back to you", note: note("@back_d") }, get: { coin: coins[1], symbol: syms[1], state: "none", words: "Never locked", note: null }, public: false };
+      return { give: { coin: coins[0], symbol: syms[0], state: "none", words: "In your own wallet", note: "Nothing was locked." }, get: { coin: coins[1], symbol: syms[1], state: "none", words: "Never locked", note: null }, public: false };
     }
-    const leg = (i) => ({ coin: coins[i], state: given[i], words: words[i][0], note: note(words[i][1]) });
+    const leg = (i) => ({ coin: coins[i], symbol: syms[i], state: given[i], words: words[i][0], note: note(words[i][1]) });
     const out = { give: leg(0), get: leg(1), public: false };
     // a restored stale copy whose own coins are already in (opts.coins_in, the autopilot view's restored coins_in): the leg the person gives is never drawn as "Nothing is locked yet" (rehearsal F2/F4)
     const coinsIn = !!(opts && opts.coins_in === true);
-    if (coinsIn && r === "alice" && id === "created") out.give = { coin: coins[0], state: "pending", words: "Locked, being recorded", note: "Your NOID is at the swap contract. The program records it from the chain." };
-    if (coinsIn && r === "bob" && (id === "received" || id === "funded" || id === "funding_final")) out.give = { coin: coins[0], state: "sent", words: "Your lock was sent", note: "The program finds it once Alice's funding is final." };
+    if (coinsIn && r === "alice" && id === "created") out.give = { coin: coins[0], symbol: syms[0], state: "pending", words: "Locked, being recorded", note: "Your NOID is at the swap contract. The program records it from the chain." };
+    if (coinsIn && r === "bob" && (id === "received" || id === "funded" || id === "funding_final")) out.give = { coin: coins[0], symbol: syms[0], state: "sent", words: "Your lock was sent", note: "The program finds it once Alice's funding is final." };
     // Alice's NOID after the swap is over: with the contract read and empty (the same facts that make the swap finished) Bob has taken it
     if (r === "alice" && id === "done" && view.finished === true && !view.leftover && view.coins_at_contract && view.coins_at_contract.known === true && view.coins_at_contract.count === 0) {
-      out.give = { coin: coins[0], state: "closed", words: "Taken by Bob", note: null };
+      out.give = { coin: coins[0], symbol: syms[0], state: "closed", words: "Taken by Bob", note: null };
     }
     // Alice's ETH is paid to the swap's own key and swept to her address after: until the sweep is done it is not "Paid to you" (opts.sweep_pending), and it carries no mark of done
     if (r === "alice" && id === "done" && opts && opts.sweep_pending === true) {
-      out.get = { coin: coins[1], state: "final", words: "In this swap's key, sending to you", note: null };
+      out.get = { coin: coins[1], symbol: syms[1], state: "final", words: "In this swap's key, sending to you", note: null };
     }
     out.public = [out.give.state, out.get.state].some((x) => x === "secret_public" || x === "closing" || x === "closed");
     return out;
@@ -1237,13 +1299,19 @@
 
     const amountNoid = terms.amount_micronoid !== null ? terms.amount_micronoid : instance ? instance.amount_micronoid : null;
     const lock = lockOf(tick);
+    const asset = terms.asset || "ETH";
+    const isErc20 = asset === "USDT" || asset === "USDC";
     const amountWei = terms.amount_wei !== null ? terms.amount_wei : lock ? lock.amount_wei : null;
+    const quoteAmount = isErc20
+      ? (terms.token_amount !== null ? tokenText(terms.token_amount, terms.token_decimals) : lock && lock.amount_wei !== undefined && lock.amount_wei !== null ? tokenText(lock.amount_wei, terms.token_decimals) : null)
+      : (amountWei !== null ? ethText(amountWei) : null);
 
     const coins = coinsAtContract(tick);
     // Alice's secret may be public before the phase says so (a dropped reveal goes back to lock_final): structured tick fields only, no text
     const ethTick = (tick && tick.eth) || {};
     const secretMayBePublic = role === "alice" && (phaseId === "lock_seen" || phaseId === "lock_final") && !!(ethTick.pending_preimage || ethTick.claimed || (tick && tick.reveal_maybe_pending === true) || revealMaybePendingCopy(tick) || (ethTick.lock && ethTick.lock.claimed) || (intent && intent.status === "held" && intent.intent && intent.intent.action === "reveal_eth"));
     const abort = abortPanel(role, phaseId, {
+      asset,
       secret_may_be_public: secretMayBePublic,
       d,
       blocks_to_d: est.tip !== null && d !== null ? d - est.tip : null,
@@ -1280,15 +1348,24 @@
     const phaseView = phaseId ? { id: phaseId, known: !!info, terminal: P.isTerminal(role, phaseId) } : null;
     return {
       role,
-      role_label: role === "alice" ? "Alice (NOID holder)" : "Bob (ETH holder)",
+      role_label: role === "alice" ? "Alice (NOID holder)" : isErc20 ? `Bob (${asset} holder)` : "Bob (ETH holder)",
+      asset,
+      token: terms.token,
+      issuer: terms.issuer,
+      quote_amount: quoteAmount,
       demo: !!input.demo,
       now,
       header: {
         profile: profileId || (terms.hashlock || terms.d !== null ? "production" : null),
         profile_known: !!profileId,
         variant: terms.variant,
+        asset,
+        token: terms.token,
+        issuer: terms.issuer,
+        token_decimals: terms.token_decimals,
         amount_noid: amountNoid !== null ? noidText(amountNoid) : null,
-        amount_eth: amountWei !== null ? ethText(amountWei) : null,
+        amount_eth: isErc20 ? null : amountWei !== null ? ethText(amountWei) : null,
+        quote_amount: quoteAmount,
         alice_noid: terms.alice_noid,
         bob_noid: terms.bob_noid,
         noid: {
@@ -1431,6 +1508,7 @@
     fmtDur,
     noidText,
     ethText,
+    tokenText,
     PROFILES,
     BLOCK_S,
     TICK_STALE_S,

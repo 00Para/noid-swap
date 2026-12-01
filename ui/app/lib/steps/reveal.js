@@ -36,6 +36,10 @@ function summarize(text) {
   if (!d || typeof d !== "object" || Array.isArray(d)) return { lines: [], reverted: null };
   const o = {};
   for (const k of SUMMARY_KEYS) o[k] = d[k] === undefined ? null : d[k];
+  if (d.token !== undefined || d.asset !== undefined) {
+    o.token = d.token === undefined ? null : d.token;
+    o.asset = d.asset === undefined ? null : d.asset;
+  }
   const lines = ascii(JSON.stringify(o, null, 1)).split("\n");
   return { lines, reverted: d.reverted === true && typeof d.txHash === "string" ? d.txHash.replace(/[^!-~]/g, "").slice(0, 200) : null };
 }
@@ -64,7 +68,9 @@ function reveal(ctx, opts = {}) {
       const errName = `${stem}.err`;
       const jsonPath = path.join(ctx.runDir, jsonName);
       const errPath = path.join(ctx.runDir, errName);
-      const args = ["claim", "--swap", F, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...C.feeFlags(ctx.settings), ...S.replaceFlags(opts.replace), dry ? "--dry-run" : "--secret-stdin"];
+      const isErc20 = ctx.settings.v === 2 || ctx.settings.eth_asset === "USDT" || ctx.settings.eth_asset === "USDC";
+      const erc20Flags = isErc20 ? ["--lock-kind", "poseidon_erc20", "--token", ctx.settings.eth_token] : [];
+      const args = ["claim", "--swap", F, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...erc20Flags, ...C.feeFlags(ctx.settings), ...S.replaceFlags(opts.replace), dry ? "--dry-run" : "--secret-stdin"];
       // a dry run keeps the emitter's stderr in a file (bash did); a real run discards it (bash: 2>/dev/null): it is never read here
       const emitName = `${stem}.emit.err`;
       const emitErr = dry ? path.join(ctx.runDir, emitName) : null;

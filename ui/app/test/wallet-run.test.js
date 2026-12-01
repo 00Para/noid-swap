@@ -212,7 +212,7 @@ test("rule 2: the setup actions run wallet-setup.sh ROLE, nothing else, once, th
       assert.ok(!e.args.some((x) => /export|emit|i-understand|key|secret|passphrase/i.test(x)), e.id);
       assert.ok(!e.script || !/export|emit/.test(e.script.name), e.id);
     }
-    const allowed = new Set(["{RUN}", "{TX?}", "{BUNDLE?}", "--dry-run", "--replace", "--submit", "--record", "alice", "bob", "noid", "eth"]);
+    const allowed = new Set(["{RUN}", "{TX?}", "{BUNDLE?}", "--dry-run", "--replace", "--submit", "--record", "alice", "bob", "noid", "eth", "token"]);
     for (const e of A.WALLET_TABLE) for (const x of e.args) assert.ok(allowed.has(x), `${e.id}: ${x}`);
   } finally {
     h.cleanup();

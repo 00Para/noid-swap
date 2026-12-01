@@ -14,7 +14,15 @@ const fs = require("fs");
 const path = require("path");
 const { strictParse } = require("./programsettings");
 const { ethAddressProblem, noidAddressProblem } = require("./walletrun");
-const { PROGRAM_PROFILES } = require("./swapform");
+const {
+  PROGRAM_PROFILES,
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  ERC20_MAINNET_UNDEPLOYED_MSG,
+  ERC20_ASSETS,
+  assetSpecFor,
+  isErc20Asset,
+} = require("./swapform");
 
 // the network word of the file -> the program's profile (the file says "mainnet" for Ethereum mainnet: caps of the production profile, contract version 1 only)
 const NETWORKS = Object.freeze({ sepolia: "sepolia", mainnet: "production" });
@@ -25,6 +33,8 @@ const MAX_BYTES = 4096;
 const MAX_CODE_CHARS = 6144;
 const CHECKSUM_BYTES = 4;
 const KEYS = ["kind", "v", "network", "contract", "contract_version", "noid_micronoid", "eth_wei", "bob_noid", "bob_eth"];
+// v: 2 exact 11 keys (matches No1dSwap.github.io/js/invite-codec.js byte-for-byte)
+const KEYS_V2 = ["kind", "v", "network", "asset", "token", "contract", "contract_version", "noid_micronoid", "token_amount", "bob_noid", "bob_eth"];
 
 const WORDS = Object.freeze({
   TOO_LARGE: "That file is too large to be an invitation. Nothing was filled.",
@@ -37,6 +47,7 @@ const WORDS = Object.freeze({
 
 const NOID_MICRO = /^[1-9][0-9]{0,15}$/;
 const ETH_WEI = /^[1-9][0-9]{0,30}$/;
+const TOKEN_UNITS = /^[1-9][0-9]{0,15}$/;
 const WALLET_ADDRESSES = "wallet-addresses.txt";
 const ETH_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 
@@ -66,17 +77,39 @@ function build(settings, bobEth) {
     if (v === null || v === undefined || v === "") throw new Error(`the swap has no ${k}`);
     return v;
   };
-  const obj = {
-    kind: KIND,
-    v: 1,
-    network: settings.profile === "production" ? "mainnet" : "sepolia",
-    contract: need("contract", settings.contract),
-    contract_version: need("contract_version", settings.contract_version),
-    noid_micronoid: String(need("amount_micronoid", settings.amount_micronoid)),
-    eth_wei: String(need("amount_wei", settings.amount_wei)),
-    bob_noid: need("bob_noid", settings.bob_noid),
-    bob_eth: need("the swap key's address", bobEth),
-  };
+  const isErc20 = settings.v === 2 || isErc20Asset(settings.eth_asset);
+  let obj;
+  if (isErc20) {
+    if (settings.profile === "production" && !PINNED_ERC20_CONTRACT.production) {
+      throw new Error(ERC20_MAINNET_UNDEPLOYED_MSG);
+    }
+    const asset = String(need("eth_asset", settings.eth_asset)).toUpperCase();
+    obj = {
+      kind: KIND,
+      v: 2,
+      network: settings.profile === "production" ? "mainnet" : "sepolia",
+      asset,
+      token: need("eth_token", settings.eth_token),
+      contract: need("contract", settings.contract),
+      contract_version: need("contract_version", settings.contract_version),
+      noid_micronoid: String(need("amount_micronoid", settings.amount_micronoid)),
+      token_amount: String(need("eth_token_amount", settings.eth_token_amount)),
+      bob_noid: need("bob_noid", settings.bob_noid),
+      bob_eth: need("the swap key's address", bobEth),
+    };
+  } else {
+    obj = {
+      kind: KIND,
+      v: 1,
+      network: settings.profile === "production" ? "mainnet" : "sepolia",
+      contract: need("contract", settings.contract),
+      contract_version: need("contract_version", settings.contract_version),
+      noid_micronoid: String(need("amount_micronoid", settings.amount_micronoid)),
+      eth_wei: String(need("amount_wei", settings.amount_wei)),
+      bob_noid: need("bob_noid", settings.bob_noid),
+      bob_eth: need("the swap key's address", bobEth),
+    };
+  }
   const text = `${JSON.stringify(obj, null, 2)}\n`;
   const r = parse(text);
   if (!r.ok) throw new Error(r.why);
@@ -84,8 +117,9 @@ function build(settings, bobEth) {
 }
 
 /**
- * The invitation text to the form's fields, or why not. `fields` has exactly: role, profile, contract_version ("1" or "2"), noid_amount, eth_amount (exact decimals),
- * contract, bob_noid, bob_eth.
+ * The invitation text to the form's fields, or why not.
+ * - For v: 1 (native ETH): `fields` has exactly the 8 keys: role, profile, contract_version ("1" or "2"), noid_amount, eth_amount (exact decimals), contract, bob_noid, bob_eth.
+ * - For v: 2 (ERC-20 USDT/USDC): `fields` has: role, profile, eth_asset, eth_token, contract_version, noid_amount, token_amount (6-dec exact decimal), contract, bob_noid, bob_eth.
  * @param {string} text
  * @returns {{ok:true, fields:object}|{ok:false, why:string}}
  */
@@ -100,12 +134,55 @@ function parse(text) {
     return no(WORDS.DAMAGED);
   }
   if (!isPlain(o)) return no(WORDS.DAMAGED);
+  if (o.kind !== KIND || (o.v !== 1 && o.v !== 2)) return no(WORDS.DAMAGED);
   const keys = Object.keys(o);
-  if (keys.length !== KEYS.length || !KEYS.every((k) => Object.prototype.hasOwnProperty.call(o, k))) return no(WORDS.DAMAGED);
-  if (o.kind !== KIND || o.v !== 1) return no(WORDS.DAMAGED);
+  const expectedKeys = o.v === 2 ? KEYS_V2 : KEYS;
+  if (keys.length !== expectedKeys.length || !expectedKeys.every((k) => Object.prototype.hasOwnProperty.call(o, k))) return no(WORDS.DAMAGED);
   if (typeof o.network !== "string" || !Object.prototype.hasOwnProperty.call(NETWORKS, o.network)) return no(WORDS.NETWORK);
   const profile = NETWORKS[o.network];
   if (o.contract_version !== 1 && o.contract_version !== 2) return no(WORDS.value("contract_version"));
+  if (o.v === 2) {
+    for (const k of ["asset", "token", "contract", "noid_micronoid", "token_amount", "bob_noid", "bob_eth"]) {
+      if (typeof o[k] !== "string") return no(WORDS.value(k));
+    }
+    if (!ERC20_ASSETS.includes(o.asset)) return no(WORDS.value("asset"));
+    const assetSpec = assetSpecFor(profile, o.asset);
+    if (!assetSpec || o.token !== assetSpec.token) return no(WORDS.value("token"));
+    if (ethAddressProblem(o.contract)) return no(WORDS.value("contract"));
+    if (/^0x0{40}$/i.test(o.contract)) return no(WORDS.value("contract"));
+    if (o.contract.toLowerCase() === o.token.toLowerCase()) return no(WORDS.value("contract"));
+    const nativePin = PINNED_CONTRACT[profile];
+    if (nativePin && o.contract.toLowerCase() === nativePin.toLowerCase()) return no(WORDS.value("contract"));
+    if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
+    if (!TOKEN_UNITS.test(o.token_amount)) return no(WORDS.value("token_amount"));
+    if (noidAddressProblem(o.bob_noid)) return no(WORDS.value("bob_noid"));
+    if (ethAddressProblem(o.bob_eth)) return no(WORDS.value("bob_eth"));
+    if (
+      /^0x0{40}$/i.test(o.bob_eth) ||
+      o.bob_eth.toLowerCase() === o.contract.toLowerCase() ||
+      o.bob_eth.toLowerCase() === o.token.toLowerCase()
+    ) {
+      return no(WORDS.value("bob_eth"));
+    }
+    if (profile === "production" && o.contract_version !== 1) return no(WORDS.VERSION);
+    const caps = PROGRAM_PROFILES[profile];
+    if (BigInt(o.noid_micronoid) > caps.max_noid_micro || BigInt(o.token_amount) > assetSpec.maxBaseUnits) return no(WORDS.CAPS);
+    return {
+      ok: true,
+      fields: {
+        role: "alice",
+        profile,
+        eth_asset: o.asset,
+        eth_token: o.token,
+        contract_version: String(o.contract_version),
+        noid_amount: toDecimal(o.noid_micronoid, 6),
+        token_amount: toDecimal(o.token_amount, 6),
+        contract: o.contract,
+        bob_noid: o.bob_noid,
+        bob_eth: o.bob_eth,
+      },
+    };
+  }
   for (const k of ["contract", "noid_micronoid", "eth_wei", "bob_noid", "bob_eth"]) if (typeof o[k] !== "string") return no(WORDS.value(k));
   if (ethAddressProblem(o.contract)) return no(WORDS.value("contract"));
   if (/^0x0{40}$/i.test(o.contract)) return no(WORDS.value("contract"));
@@ -212,4 +289,4 @@ function parseCode(input) {
   return parse(text);
 }
 
-module.exports = { KIND, CODE_PREFIX, KEYS, MAX_BYTES, MAX_CODE_CHARS, WORDS, build, parse, encodeCode, parseCode, readBobKeyAddress, toDecimal };
+module.exports = { KIND, CODE_PREFIX, KEYS, KEYS_V2, MAX_BYTES, MAX_CODE_CHARS, WORDS, build, parse, encodeCode, parseCode, readBobKeyAddress, toDecimal };

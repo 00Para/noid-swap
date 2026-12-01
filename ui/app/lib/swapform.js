@@ -36,8 +36,80 @@ const PRODUCTION_FEE_DEFAULTS = Object.freeze({ gas_price_gwei: "1", priority_fe
 // on Ethereum mainnet (2026-11-20, block 26,459,748, code hash 0xf510d2a3...3ff3, the same hash swap-cli and live.js check); no setting overrides it. The code-hash checks apply in every case.
 const PINNED_CONTRACT = Object.freeze({ sepolia: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", rehearsal: null, production: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70" });
 
-function pinIn(table, profile, settings) {
+// v0.3.0 ERC-20 HTLC frozen constants (must match HTLCPoseidonERC20.sol, swap-cli, live.js, and No1dSwap.github.io/js/invite-codec.js byte-for-byte).
+const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f";
+const HTLC_POSEIDON_ERC20_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_CODE_HASH_HEX}`;
+const ERC20_MAINNET_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
+// Pinned ERC-20 HTLC contracts: production stays null (fail-closed) until mainnet deployment; sepolia placeholder TODO(sepolia-deploy); rehearsal is supplied per deploy and verified by code hash.
+const PINNED_ERC20_CONTRACT = Object.freeze({
+  sepolia: "0x5E9011A00000000000000000000000000000E2C0", // TODO(sepolia-deploy)
+  rehearsal: null,
+  production: null,
+});
+
+const ASSETS = Object.freeze(["ETH", "USDT", "USDC"]);
+const ERC20_ASSETS = Object.freeze(["USDT", "USDC"]);
+
+// Per-profile asset specs (USDT listed before USDC to match allowlist ordering).
+const ASSET_SPECS = Object.freeze({
+  production: Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.production, codeHash: null, maxBaseUnits: 10n ** 18n, maxAmount: "1" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0xdAC17F958D2ee523a2206206994597C13D831ec7", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.production, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.production, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+  }),
+  sepolia: Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.sepolia, codeHash: null, maxBaseUnits: 10n ** 16n, maxAmount: "0.01" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0x5E9011a000000000000000000000000000005D70", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.sepolia, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }), // TODO(sepolia-deploy)
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.sepolia, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+  }),
+  rehearsal: Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.rehearsal, codeHash: null, maxBaseUnits: 10n ** 16n, maxAmount: "0.01" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0x5FbDB2315678afecb367f032d93F642f64180aa3", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.rehearsal, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.rehearsal, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+  }),
+});
+
+/** Normalizes an asset ticker (`"ETH"`, `"USDT"`, `"USDC"`, case-insensitive; null/undefined/"" -> `"ETH"`). Returns null on unknown assets. */
+function normalizeAsset(a) {
+  if (a === undefined || a === null || a === "") return "ETH";
+  if (typeof a !== "string") return null;
+  const u = a.trim().toUpperCase();
+  return ASSETS.includes(u) ? u : null;
+}
+
+/** True iff `a` names one of the allowlisted ERC-20 stablecoins (`USDT` or `USDC`). */
+function isErc20Asset(a) {
+  return typeof a === "string" && ERC20_ASSETS.includes(a.trim().toUpperCase());
+}
+
+/** Looks up the frozen asset spec for `(profile, asset)` or returns null. */
+function assetSpecFor(profile, asset = "ETH") {
+  if (typeof profile !== "string" || !Object.prototype.hasOwnProperty.call(ASSET_SPECS, profile)) return null;
+  const norm = normalizeAsset(asset);
+  if (!norm) return null;
+  return ASSET_SPECS[profile][norm] || null;
+}
+
+/** Exact BigInt base units to trimmed decimal string (`"25000000", 6 -> "25"`). */
+function intToDecimal(digits, decimals) {
+  const n = typeof digits === "bigint" ? digits : BigInt(digits);
+  const unit = 10n ** BigInt(decimals);
+  const whole = n / unit;
+  const frac = (n % unit).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+function pinIn(table, profile, settings, asset = "ETH") {
   if (typeof profile !== "string" || !Object.prototype.hasOwnProperty.call(table, profile)) return null;
+  const norm = normalizeAsset(asset);
+  if (!norm) return null;
+  if (isErc20Asset(norm)) {
+    if (profile === "production") return PINNED_ERC20_CONTRACT.production || null;
+    const pins = settings && settings.board && settings.board.pinned_htlc_erc20;
+    const chain = String(table[profile].chain);
+    if (pins && typeof pins === "object" && Object.prototype.hasOwnProperty.call(pins, chain) && typeof pins[chain] === "string" && pins[chain] !== "") return pins[chain];
+    return Object.prototype.hasOwnProperty.call(PINNED_ERC20_CONTRACT, profile) ? PINNED_ERC20_CONTRACT[profile] || null : null;
+  }
   const pins = settings && settings.board && settings.board.pinned_htlc;
   const chain = String(table[profile].chain);
   if (profile !== "production" && pins && typeof pins === "object" && Object.prototype.hasOwnProperty.call(pins, chain) && typeof pins[chain] === "string" && pins[chain] !== "") return pins[chain];
@@ -45,12 +117,12 @@ function pinIn(table, profile, settings) {
 }
 
 /** The pinned contract for a TEST profile (the board's and the terminal's table): `settings.board.pinned_htlc[chain id]` when set, else `PINNED_CONTRACT[profile]`, else null (also for production). */
-function pinFor(profile, settings) {
-  return pinIn(PROFILES, profile, settings);
+function pinFor(profile, settings, asset = "ETH") {
+  return pinIn(PROFILES, profile, settings, asset);
 }
 /** The same for program mode's table, production included (the new-swap form's default contract). */
-function programPinFor(profile, settings) {
-  return pinIn(PROGRAM_PROFILES, profile, settings);
+function programPinFor(profile, settings, asset = "ETH") {
+  return pinIn(PROGRAM_PROFILES, profile, settings, asset);
 }
 const ROLES = ["alice", "bob", "both"];
 const LOCK_KINDS = ["sha256", "poseidon"];
@@ -387,4 +459,35 @@ function envLocalState(dir) {
   }
 }
 
-module.exports = { PINNED_CONTRACT, pinFor, programPinFor, PRODUCTION, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, OPTIONAL, TEMPLATE_KEYS, validateForm, renderEnvLocal, writeEnvLocal, envLocalState, PROFILES, ROLES, LOCK_KINDS, VARIANTS, CONTRACT_VERSIONS, FIELDS, decimalToInt };
+module.exports = {
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  HTLC_POSEIDON_ERC20_CODE_HASH,
+  HTLC_POSEIDON_ERC20_CODE_HASH_HEX,
+  ERC20_MAINNET_UNDEPLOYED_MSG,
+  ASSETS,
+  ERC20_ASSETS,
+  ASSET_SPECS,
+  normalizeAsset,
+  isErc20Asset,
+  assetSpecFor,
+  intToDecimal,
+  pinFor,
+  programPinFor,
+  PRODUCTION,
+  PROGRAM_PROFILES,
+  PRODUCTION_FEE_DEFAULTS,
+  OPTIONAL,
+  TEMPLATE_KEYS,
+  validateForm,
+  renderEnvLocal,
+  writeEnvLocal,
+  envLocalState,
+  PROFILES,
+  ROLES,
+  LOCK_KINDS,
+  VARIANTS,
+  CONTRACT_VERSIONS,
+  FIELDS,
+  decimalToInt,
+};
