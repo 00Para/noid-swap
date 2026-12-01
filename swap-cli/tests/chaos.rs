@@ -401,6 +401,7 @@ fn make_lock(public: &SwapPublic, t_reveal: u64, amount_wei: u128, block_ts: u64
         lock_id: compute_lock_id(&p.bob_sender, &p.alice_receiver, amount_wei, &public.hashlock, t_reveal),
         sender: p.bob_sender,
         receiver: p.alice_receiver,
+        token: p.token,
         amount_wei,
         hashlock: public.hashlock,
         timelock: t_reveal,
@@ -1639,9 +1640,9 @@ impl Run {
                 }
                 Ok(())
             }
-            Action::LockEth { hashlock, t_reveal, receiver, amount_wei } => {
+            Action::LockEth { hashlock, t_reveal, receiver, amount_wei, asset, token } => {
                 need_role(Role::Bob)?;
-                if *hashlock != self.public.hashlock || *receiver != p.eth.alice_receiver || *amount_wei != p.eth.amount_wei {
+                if *hashlock != self.public.hashlock || *receiver != p.eth.alice_receiver || *amount_wei != p.eth.amount_wei || *asset != p.eth.asset || *token != p.eth.token {
                     return fail("gate-lock", "lock_eth with other terms than the agreed ones");
                 }
                 // The node's rule: final iff tip >= height + 18 (`is_final`, CONSENSUS_FINALITY_DEPTH).
@@ -2471,7 +2472,7 @@ fn chaos_oracles_catch_planted_violations() {
     // Bob's ETH refund before T_reveal, and a lock that violates (I1).
     let early = Action::RefundEth { lock_id: lock.lock_id };
     assert_eq!(run.gates_for(BOB, &early, &base).unwrap_err().id, "gate-refund-eth");
-    let bad_lock = Action::LockEth { hashlock: run.public.hashlock, t_reveal: base.time + 400_000, receiver: p.eth.alice_receiver, amount_wei: p.eth.amount_wei };
+    let bad_lock = Action::LockEth { hashlock: run.public.hashlock, t_reveal: base.time + 400_000, receiver: p.eth.alice_receiver, amount_wei: p.eth.amount_wei, asset: p.eth.asset, token: p.eth.token };
     let no_lock = Snap { lock: None, ..base.clone() };
     assert!(run.gates_for(BOB, &bad_lock, &no_lock).is_err());
     // Funding twice.

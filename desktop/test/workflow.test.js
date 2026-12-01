@@ -122,13 +122,18 @@ test("swap-cli job: the contracts are compiled before cargo test, and a step fai
   assert.match(script, /SKIPPED:/);
   assert.match(script, /htlc_code_hash_is_the_local_artifacts_runtime_code_hash/);
   assert.match(script, /htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash/);
+  assert.match(script, /htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash/);
   assert.equal(steps[noskip]["continue-on-error"], undefined);
   assert.equal(steps[test_]["continue-on-error"], "${{ matrix.tests_may_fail }}", "the swap-cli test step is unchanged");
 });
 
-test("the two test names the no-skip step looks for are the names of the real tests in params.rs", () => {
+test("the three test names the no-skip step looks for are the names of the real tests in params.rs", () => {
   const rs = fs.readFileSync(path.join(REPO, "swap-cli", "src", "params.rs"), "utf8");
-  for (const name of ["htlc_code_hash_is_the_local_artifacts_runtime_code_hash", "htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash"]) {
+  for (const name of [
+    "htlc_code_hash_is_the_local_artifacts_runtime_code_hash",
+    "htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash",
+    "htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash",
+  ]) {
     assert.ok(rs.includes(`fn ${name}()`), name);
     assert.ok(name.includes("code_hash"), "matches the cargo test filter used by the step");
   }
@@ -222,11 +227,19 @@ test("desktop-attest job: minimal privilege-separated provenance attestation onl
     assert.ok(!(s.uses || "").startsWith("actions/checkout"), "desktop-attest must not check out repository code");
     assert.ok(!/\bnpm\b|\bhardhat\b|\belectron-builder\b/.test(s.run || ""), "desktop-attest must not run npm/hardhat/electron-builder");
   }
-  // eth job verifies contract code hashes before uploading eth-artifacts
+  // eth job verifies contract code hashes before collecting and uploading eth-artifacts
   const ethSteps = doc.jobs.eth.steps;
   const checkIdx = ethSteps.findIndex((s) => /codehash-check\.js/.test(s.run || ""));
+  const collectIdx = ethSteps.findIndex((s) => /Collect the compiled contract artifacts/.test(s.name || ""));
   const upIdx = ethSteps.findIndex((s) => (s.uses || "").startsWith("actions/upload-artifact") && s.with && s.with.name === "eth-artifacts");
-  assert.ok(checkIdx >= 0 && upIdx > checkIdx, "eth job checks code hashes before uploading eth-artifacts");
+  assert.ok(checkIdx >= 0 && collectIdx > checkIdx && upIdx > collectIdx, "eth job checks code hashes before collecting and uploading eth-artifacts");
+  for (const art of [
+    "contracts/HTLC.sol/HTLC.json",
+    "contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
+    "contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
+  ]) {
+    assert.ok(ethSteps[collectIdx].run.includes(art), `eth job collects ${art}`);
+  }
 });
 
 test("desktop job: the sha256 file, the build info and the manifest are uploaded with the installer, and nothing else is published", (ctx) => {

@@ -14,7 +14,7 @@ use noid_poseidon2b::primitives::Address;
 use serde_json::{json, Value};
 use swap_cli::engine::{self, Action};
 use swap_cli::htlc_harness::seq_bytes;
-use swap_cli::params::{ContractVersion, ProfileName};
+use swap_cli::params::{ContractVersion, EthAsset, ProfileName};
 use swap_cli::secret::{sha256, LockKind, Secret, Variant};
 use swap_cli::state::{AlicePhase, BobPhase, Phase};
 use swap_cli::swapfile::{
@@ -199,7 +199,7 @@ fn fuzz_eth_discovery_skips_mixed_hostile_logs_and_finds_valid_lock() {
 
     let rpc = FixtureRpc::from_fixture("hostile-mixed-logs", fx);
     let obs = EthWatcher::new(&rpc, contract, [0u8; 32])
-        .with_discovery(LockDiscovery { sender: bob, receiver: alice, hashlock })
+        .with_discovery(LockDiscovery { sender: bob, receiver: alice, hashlock, token: None })
         .observe()
         .expect("discovery must skip out-of-range u64/u128 and wrong-hashlock logs");
     assert!(obs.lock.is_some(), "valid lock buried among overflow logs must still be found");
@@ -219,7 +219,7 @@ fn fuzz_eth_discovery_skips_mixed_hostile_logs_and_finds_valid_lock() {
     let forged_rpc = FixtureRpc::from_fixture("forged-lock-id", forged_fx);
     assert!(
         EthWatcher::new(&forged_rpc, contract, [0u8; 32])
-            .with_discovery(LockDiscovery { sender: bob, receiver: alice, hashlock })
+            .with_discovery(LockDiscovery { sender: bob, receiver: alice, hashlock, token: None })
             .observe()
             .is_err(),
         "forged lockId with matching hashlock must fail closed"
@@ -252,6 +252,7 @@ fn adversarial_eth_and_noid_two_node_disagreement_matrix() {
         lock_id,
         sender: pub_.params.eth.bob_sender,
         receiver: pub_.params.eth.alice_receiver,
+        token: None,
         amount_wei: pub_.params.eth.amount_wei,
         hashlock: lock_word,
         timelock: t_reveal,
@@ -339,6 +340,8 @@ fn adversarial_eth_and_noid_two_node_disagreement_matrix() {
         eth_chain_id: 1,
         eth_contract: pub_.params.eth.contract,
         eth_code_hash: code_hash,
+        eth_asset: EthAsset::Eth,
+        eth_token: None,
         eth_amount_wei: pub_.params.eth.amount_wei,
         bob_sender: pub_.params.eth.bob_sender,
     };
@@ -453,6 +456,7 @@ fn fuzz_engine_decide_never_panics_and_respects_cutoff_invariants() {
             lock_id: [0x22; 32],
             sender: pub_.params.eth.bob_sender,
             receiver: pub_.params.eth.alice_receiver,
+            token: None,
             amount_wei: pub_.params.eth.amount_wei,
             hashlock: pub_.hashlock,
             timelock,

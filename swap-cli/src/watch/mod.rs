@@ -610,7 +610,10 @@ pub struct EthLock {
     pub sender: [u8; 20],
     #[serde(with = "hexbytes")]
     pub receiver: [u8; 20],
-    /// Trial amounts fit comfortably in u128 wei (JSON: decimal string).
+    /// ERC-20 token contract address (`None` for native ETH; omitted in JSON for v0.2.x wire compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hexbytes_opt")]
+    pub token: Option<[u8; 20]>,
+    /// Trial amounts fit comfortably in u128 base units (wei for ETH, 6-decimal units for USDT/USDC; JSON: decimal string).
     #[serde(with = "u128dec")]
     pub amount_wei: u128,
     #[serde(with = "hexbytes")]
@@ -632,7 +635,7 @@ pub struct EthLock {
 }
 
 /// One `Locked` event that carries our lock word and was made by Bob's own sender (`poseidon` kind only: the sender query of `watch::eth`).
-/// The word is not an indexed topic of `HTLCPoseidonV2` but the sender is (REVIEW-7 R7-1), so "has Bob's address locked on this A before" is
+/// The word is not an indexed topic of `HTLCPoseidonV2` / `HTLCPoseidonERC20` but the sender is (REVIEW-7 R7-1), so "has Bob's address locked on this A before" is
 /// asked of the node by sender topic and the word is compared locally.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WordLock {
@@ -642,6 +645,9 @@ pub struct WordLock {
     pub sender: [u8; 20],
     #[serde(with = "hexbytes")]
     pub receiver: [u8; 20],
+    /// ERC-20 token contract address (`None` for native ETH; omitted in JSON for v0.2.x wire compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hexbytes_opt")]
+    pub token: Option<[u8; 20]>,
     #[serde(with = "u128dec")]
     pub amount_wei: u128,
     pub timelock: u64,
@@ -905,6 +911,7 @@ mod tests {
                 lock_id: [1; 32],
                 sender: [2; 20],
                 receiver: [3; 20],
+                token: None,
                 amount_wei: 10u128.pow(18),
                 hashlock: [4; 32],
                 timelock: 1_700_007_200,
@@ -924,7 +931,7 @@ mod tests {
             other_claims: Vec::new(),
             pending_preimage: Some(PendingPreimage { lock_id: [1; 32], preimage: [9; 32], tx_hash: [6; 32] }),
             overlong_claim: Some(PendingPreimage { lock_id: [1; 32], preimage: [9; 32], tx_hash: [7; 32] }),
-            word_locks: vec![WordLock { lock_id: [1; 32], sender: [2; 20], receiver: [3; 20], amount_wei: 5, timelock: 9, block_number: 2 }],
+            word_locks: vec![WordLock { lock_id: [1; 32], sender: [2; 20], receiver: [3; 20], token: None, amount_wei: 5, timelock: 9, block_number: 2 }],
             word_scan: WordScan::Failed("x".into()),
             reverted_claim: Some(RevertedClaim { lock_id: [1; 32], preimage: [9; 32], tx_hash: [8; 32], block_number: 6 }),
             reveal_tx_note: Some("n".into()),
@@ -939,6 +946,7 @@ mod tests {
         let text = serde_json::to_string(&obs).unwrap();
         assert!(text.contains("\"lock_id\":\"0x0101"));
         assert!(text.contains("\"amount_wei\":\"1000000000000000000\""));
+        assert!(!text.contains("\"token\""), "native ETH EthLock/WordLock must omit token field: {text}");
         // `Value` has no 128-bit numbers; the decimal-string form keeps it usable.
         assert!(serde_json::to_value(&obs).is_ok());
         let back: EthObservation = serde_json::from_str(&text).unwrap();

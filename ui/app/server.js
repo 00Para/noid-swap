@@ -48,7 +48,7 @@ const { demoPayload, scenarioList, FLAGS: DEMO_FLAGS } = require("./lib/demo");
 const { ReadOnlyRunner, validateConfig, TABLE: RUNNER_TABLE } = require("./lib/runner");
 const { ActionRunner, validateActionsConfig, runNumberOf, defaultRepoLiveDir, TABLE: ACTION_TABLE } = require("./lib/actions");
 const { AuditLog } = require("./lib/audit");
-const { validateForm, writeEnvLocal, envLocalState, PROFILES: FORM_PROFILES, ROLES: FORM_ROLES, LOCK_KINDS, pinFor, programPinFor, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS } = require("./lib/swapform");
+const { validateForm, writeEnvLocal, envLocalState, PROFILES: FORM_PROFILES, ROLES: FORM_ROLES, LOCK_KINDS, pinFor, programPinFor, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, ASSETS, ASSET_SPECS, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, isErc20Asset } = require("./lib/swapform");
 const invitation = require("./lib/invitation");
 const { pathCandidates } = require("./lib/runfolder");
 const { handleActionPost, ACTION_POSTS } = require("./lib/actionroutes");
@@ -98,8 +98,9 @@ const STATIC = {
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
-  // the operator page's two typefaces, served from here because the content policy allows no other origin (ui/app/fonts/README.md)
+  // the operator page's three typefaces, served from here because the content policy allows no other origin (ui/app/fonts/README.md)
   "/mark.svg": ["mark.svg", "image/svg+xml"],
+  "/fonts/InterVariable.woff2": ["fonts/InterVariable.woff2", "font/woff2"],
   "/fonts/SpaceGrotesk-wght.woff2": ["fonts/SpaceGrotesk-wght.woff2", "font/woff2"],
   "/fonts/JetBrainsMono-wght.woff2": ["fonts/JetBrainsMono-wght.woff2", "font/woff2"],
 };
@@ -719,7 +720,7 @@ function createServer(opts) {
         const q = url.searchParams;
         const flags = (q.get("flags") || "").split(",").filter((f) => DEMO_FLAGS.includes(f));
         const step = q.get("step");
-        return send(res, 200, demoPayload({ scenario: q.get("scenario") || "happy", role: q.get("role") || "alice", step: /^\d+$/.test(step || "") ? Number(step) : step || 0, flags }));
+        return send(res, 200, demoPayload({ scenario: q.get("scenario") || "happy", role: q.get("role") || "alice", step: /^\d+$/.test(step || "") ? Number(step) : step || 0, flags, asset: q.get("asset") || "ETH" }));
       }
       if (p === "/api/demo/scenarios") return send(res, 200, { scenarios: scenarioList(), flags: DEMO_FLAGS });
       if (p === "/api/orderbook/snapshot") {
@@ -866,8 +867,43 @@ async function recordCloseRoute(swap, body) {
 const PROGRAM_STATIC = Object.fromEntries(Object.entries(STATIC).filter(([p]) => !["/console", "/app.js", "/styles.css"].includes(p)));
 const OPEN_WHAT = new Set(["recovery-code", "restore", "import", "invite", "help", "update-check"]);
 const PROGRAM_BODY_MAX = { "/api/newswap": 4096, "/api/settings": 16384, "/api/invitation/parse": 16384, "/api/offerpost/preview": 2048, "/api/offerpost/post": 2048, ...ORDERBOOK_BODY_MAX };
-/** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). */
-const formProfileView = (settings) => Object.fromEntries(Object.entries(PROGRAM_PROFILES).map(([k, v]) => [k, { chain: v.chain, max_noid: Number(v.max_noid_micro) / 1e6, max_eth: Number(v.max_eth_wei) / 1e18, contract: programPinFor(k, settings) || null, ...(k === "production" ? { mainnet: true, fee_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei, tip_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei } : { estimate_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei }) }]));
+/** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
+const formProfileView = (settings) =>
+  Object.fromEntries(
+    Object.entries(PROGRAM_PROFILES).map(([k, v]) => [
+      k,
+      {
+        chain: v.chain,
+        max_noid: Number(v.max_noid_micro) / 1e6,
+        max_eth: Number(v.max_eth_wei) / 1e18,
+        contract: programPinFor(k, settings) || null,
+        assets: Object.fromEntries(
+          ASSETS.map((a) => {
+            const sp = ASSET_SPECS[k][a];
+            const pin = programPinFor(k, settings, a) || null;
+            return [
+              a,
+              {
+                asset: sp.asset,
+                symbol: sp.symbol,
+                decimals: sp.decimals,
+                is_erc20: sp.isErc20,
+                token: sp.token,
+                issuer: sp.issuer,
+                contract: pin,
+                deployed: pin !== null || k === "rehearsal",
+                max_amount: sp.maxAmount,
+                max_base_units: sp.maxBaseUnits.toString(),
+              },
+            ];
+          }),
+        ),
+        ...(k === "production"
+          ? { mainnet: true, fee_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei, tip_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei }
+          : { estimate_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei }),
+      },
+    ]),
+  );
 
 /**
  * R4: the base fee the desktop read, for the page: each fee (`eth.fee`, `eth.fees[profile]`) gets `age_s` and `stale` (older than 120 s) from the server's own clock. The fee is display only and
@@ -938,7 +974,7 @@ function programPayload(program, swapSet) {
     swaps,
     board: { enabled: !!(ps && ps.board.relays.length >= 2), slot: slot ? slot.id : null },
     update,
-    form: { profiles: formProfileView(ps), roles: ["alice", "bob"] },
+    form: { profiles: formProfileView(ps), roles: ["alice", "bob"], assets: [...ASSETS] },
   };
 }
 
@@ -978,7 +1014,7 @@ function launchOf(program, swap, run, settings) {
   const ws = swap.runner && swap.runner.walletStatus ? swap.runner.walletStatus[s.role] : null;
   const fee = ws && ws.ok === true && ws.noid && typeof ws.noid.fee_reserve_micronoid === "string" ? ws.noid.fee_reserve_micronoid : null;
   const maxFee = run && run.terms && Number.isSafeInteger(run.terms.max_fee_micronoid) ? run.terms.max_fee_micronoid : null;
-  return Launch.launch({ profile: s.profile, role: s.role, amountMicro: s.amount_micronoid, amountWei: s.amount_wei, capGwei: s.gas_price_gwei, tipGwei: s.priority_fee_gwei, baseFee: Launch.baseFeeFor(node.eth, s.profile), nowMs: Date.now(), fundingFeeMicro: fee, maxFeeMicro: maxFee, hcLead: Number.isInteger(s.hc_lead) ? s.hc_lead : null });
+  return Launch.launch({ profile: s.profile, role: s.role, asset: s.eth_asset || "ETH", tokenAmount: s.eth_token_amount || null, amountMicro: s.amount_micronoid, amountWei: s.amount_wei, capGwei: s.gas_price_gwei, tipGwei: s.priority_fee_gwei, baseFee: Launch.baseFeeFor(node.eth, s.profile), nowMs: Date.now(), fundingFeeMicro: fee, maxFeeMicro: maxFee, hcLead: Number.isInteger(s.hc_lead) ? s.hc_lead : null });
 }
 
 /** GET /api/run?swap=ID: today's run payload for one swap (no path of the data folder in it). */
@@ -986,7 +1022,9 @@ async function programRunPayload(program, swapSet, swap, market) {
   const now = nowS();
   const notice = newSwapNotice.read(program);
   const ps = programsettings.loadSafe(program.dataDir);
-  const prog = { swap: swap.id, refused: swap.refused || null, read_only: !!swap.readOnly, board_error: swap.boardError || null, summary: swapSet.summary(swap), own_noid: ownNoid(swap), notice: { unsafe: notice.unsafe, note: notice.note, note_unreadable: notice.note_unreadable }, limits_read: ps.ok && ps.settings.limits_read_version === program.version };
+  const summary = swapSet.summary(swap);
+  const quoteAmt = summary.quote_amount || (summary.role === "alice" && summary.get ? summary.get.text : summary.role === "bob" && summary.give ? summary.give.text : null);
+  const prog = { swap: swap.id, refused: swap.refused || null, read_only: !!swap.readOnly, board_error: swap.boardError || null, summary, asset: summary.asset || (summary.give ? "ETH" : null), token: summary.token || null, issuer: summary.issuer || null, quote_amount: quoteAmt, own_noid: ownNoid(swap), notice: { unsafe: notice.unsafe, note: notice.note, note_unreadable: notice.note_unreadable }, limits_read: ps.ok && ps.settings.limits_read_version === program.version };
   if (!swap.runner) return { mode: "run", server_now: now, role: null, program: prog, runner: { enabled: false, items: [] }, actions: { enabled: false }, board: null };
   const run = readRun([swap.dir, swap.pub], now);
   const role = swap.settingsSource.role();
@@ -1258,6 +1296,7 @@ function prepareInvitation(program, swap) {
   const l = swap.settingsSource.load();
   if (!l.ok) return { err: fileRefusal(409, FILE_WORDS.invitation_bad) };
   if (l.settings.profile !== "sepolia" && l.settings.profile !== "production") return { err: fileRefusal(409, FILE_WORDS.invitation_network) };
+  if (l.settings.profile === "production" && isErc20Asset(l.settings.eth_asset) && !PINNED_ERC20_CONTRACT.production) return { err: fileRefusal(409, ERC20_MAINNET_UNDEPLOYED_MSG) };
   const key = invitation.readBobKeyAddress(swap.dir);
   if (!key) return { err: fileRefusal(409, FILE_WORDS.invitation_key) };
   return { settings: l.settings, key };
@@ -1405,7 +1444,8 @@ function offerPostView(program, swapSet, swap, run, role, settings) {
     const ph = tk && typeof tk.phase_after === "string" ? tk.phase_after : null;
     const open = ph === null || ph === "received";
     let why = null;
-    if (!key) why = "The offer can be posted once the program has made this swap's key.";
+    if (settings.profile === "production" && isErc20Asset(settings.eth_asset) && !PINNED_ERC20_CONTRACT.production) why = ERC20_MAINNET_UNDEPLOYED_MSG;
+    else if (!key) why = "The offer can be posted once the program has made this swap's key.";
     else if (!open) why = "Alice's funding is already seen, or the swap has ended: an offer is for a swap that has not started.";
     else if (swap.readOnly) why = "This swap is open read-only.";
     return { can_post: !why && !(posted && !posted.expired), why, network: settings.profile === "production" ? "mainnet" : "sepolia", relays: [...offerpost.RELAYS], expiry_hours: 24, note_max: offerpost.NOTE_MAX, posted };

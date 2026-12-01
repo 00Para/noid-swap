@@ -159,6 +159,7 @@ test("F-29: parsePlain forbids opposite-role files/sidecars while keeping offer-
     "bob/bob.swap.json.wallet-recover.json",
     "bob/bob.swap.json.wallet-sweep.json",
     "join-new-bob.out",
+    "wallet-swept-token-bob.marker",
     "wallet-swept-eth-bob.marker",
     "offer-post.json",
   ]) {
@@ -179,6 +180,7 @@ test("F-29: parsePlain forbids opposite-role files/sidecars while keeping offer-
     "wallet-funded.marker",
     "wallet-swept-noid.marker",
     "wallet-swept-noid-confirmed.marker",
+    "wallet-swept-token-alice.marker",
     "wallet-swept-eth-alice.marker",
   ]) {
     const o = structuredClone(bobObj);

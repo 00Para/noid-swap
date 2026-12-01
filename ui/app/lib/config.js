@@ -82,6 +82,10 @@ function termsFrom(object, bundle) {
   const p = (bundle && bundle.params) || {};
   const eth = p.eth || {};
   const o = object || {};
+  const rawAsset = typeof eth.asset === "string" ? eth.asset.trim().toUpperCase() : null;
+  const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
+  const isErc20 = asset === "USDT" || asset === "USDC";
+  const token = eth.token ? String(eth.token).toLowerCase() : null;
   const terms = {
     variant: p.variant || null,
     amount_micronoid: p.amount_micronoid ?? null,
@@ -103,6 +107,10 @@ function termsFrom(object, bundle) {
       contract: eth.contract ? String(eth.contract).toLowerCase() : null,
       code_hash: eth.code_hash || null,
       lock_kind: eth.lock_kind || "sha256",
+      asset,
+      token,
+      token_decimals: isErc20 ? 6 : 18,
+      token_amount: isErc20 ? (eth.token_amount != null ? String(eth.token_amount) : eth.amount_wei != null ? String(eth.amount_wei) : null) : null,
       amount_wei: eth.amount_wei ?? null,
       alice_receiver: eth.alice_receiver ? String(eth.alice_receiver).toLowerCase() : null,
       bob_sender: eth.bob_sender ? String(eth.bob_sender).toLowerCase() : null,

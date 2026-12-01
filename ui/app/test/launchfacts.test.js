@@ -52,12 +52,19 @@ test("the gas ceilings equal the constants of eth/scripts/live.js; the sweep cei
   assert.equal(L.GAS.lock.ceiling, num(/LOCK_GAS_RESERVE = \{[^}]*poseidon: ([0-9_]+)n/));
   assert.equal(L.GAS.reveal.ceiling, num(/POSEIDON_CLAIM_GAS_LIMIT = ([0-9_]+)n/));
   assert.equal(L.GAS.refund.ceiling, num(/REFUND_GAS_RESERVE = \{[^}]*poseidon: ([0-9_]+)n/));
-  assert.equal(L.GAS.sweep.ceiling, num(/SWEEP_GAS_CAP = ([0-9_]+)n/));
+  assert.equal(L.GAS.sweep.ceiling, num(/\bSWEEP_GAS_CAP = ([0-9_]+)n/));
+  assert.equal(L.ERC20_GAS.approve.ceiling, num(/\bAPPROVE_GAS_RESERVE = ([0-9_]+)n/));
+  assert.equal(L.ERC20_GAS.lock.ceiling, num(/LOCK_GAS_RESERVE = \{[^}]*poseidon_erc20: ([0-9_]+)n/));
+  assert.equal(L.ERC20_GAS.reveal.ceiling, num(/\bPOSEIDON_ERC20_CLAIM_GAS_LIMIT = ([0-9_]+)n/));
+  assert.equal(L.ERC20_GAS.refund.ceiling, num(/REFUND_GAS_RESERVE = \{[^}]*poseidon_erc20: ([0-9_]+)n/));
+  assert.equal(L.ERC20_GAS.erc20Sweep.ceiling, num(/\bERC20_SWEEP_GAS_CAP = ([0-9_]+)n/));
+  assert.equal(L.ERC20_GAS.ethSweep.ceiling, num(/\bSWEEP_GAS_CAP = ([0-9_]+)n/));
   const liveModule = require("../../../eth/scripts/live.js");
   assert.equal(L.GAS.sweep.ceiling, liveModule.SWEEP_GAS_CAP);
   assert.equal(L.GAS.sweep.measured, liveModule.sweepGasLimit(21001n));
   assert.equal(L.GAS.sweep.measured, 25202n);
   for (const g of Object.values(L.GAS)) assert.ok(g.measured <= g.ceiling);
+  for (const g of Object.values(L.ERC20_GAS)) assert.ok(g.measured <= g.ceiling);
 });
 
 // ---- rate

@@ -38,6 +38,7 @@ const { pyStr } = require("./tick");
 
 const BUNDLE_MAX = 1048576;
 const BOB_TERMS = ["bob_noid", "contract", "amount_micronoid", "amount_wei", "chain_id", "profile", "contract_version", "lock_kind", "variant"];
+const BOB_TERMS_ERC20 = [...BOB_TERMS, "eth_asset", "eth_token", "eth_token_amount"];
 const SHOWN = /bundle check|receipt|self-test|swap file written|error|refus|^warning:|^error:/;
 
 /** python's `clean` of join.sh: every character outside printable ASCII becomes "?", cut to 100. */
@@ -133,9 +134,11 @@ function join(ctx, bundlePath) {
     refuseOtherRoleFile(ctx);
     const pass = C.needPassphrase(ctx);
     // Bob's terms must be his own words in run.json, not defaults (run.json has none; his Ethereum address is the swap key's, from the addresses file)
-    const miss = BOB_TERMS.filter((k) => s[k] === null || s[k] === undefined || s[k] === "");
+    const isErc20 = s.v === 2 || s.eth_asset === "USDT" || s.eth_asset === "USDC";
+    const reqTerms = isErc20 ? BOB_TERMS_ERC20 : BOB_TERMS;
+    const miss = reqTerms.filter((k) => s[k] === null || s[k] === undefined || s[k] === "");
     if (miss.length) {
-      throw new C.Refusal(2, `not assigned in run.json: ${miss.join(" ")}. A default is not your agreement: write each of bob_noid, contract, amount_micronoid, amount_wei, chain_id, profile, contract_version, lock_kind and variant there, from what you and Alice agreed. Nothing was written`);
+      throw new C.Refusal(2, `not assigned in run.json: ${miss.join(" ")}. A default is not your agreement: write each of ${reqTerms.join(", ")} there, from what you and Alice agreed. Nothing was written`);
     }
     const ADDR = path.join(ctx.runDir, "wallet-addresses.txt");
     if (!C.isRegularFile(ADDR)) throw new C.Refusal(2, `no ${ADDR}: run the wallet setup for bob first (a wallet run's Ethereum address is made there). Nothing was written`);
@@ -221,7 +224,13 @@ function join(ctx, bundlePath) {
       say(`  your Ethereum address:  ${P.bob_eth}`);
       say(`  the contract:           ${s.contract}`);
       say(`  the NOID amount:        ${s.amount_micronoid} micro-NOID`);
-      say(`  the ETH amount:         ${s.amount_wei} wei`);
+      if (isErc20) {
+        say(`  the ERC-20 asset:       ${s.eth_asset}`);
+        say(`  the ERC-20 token:       ${s.eth_token}`);
+        say(`  the token amount:       ${s.eth_token_amount} base units`);
+      } else {
+        say(`  the ETH amount:         ${s.amount_wei} wei`);
+      }
       say(`  the chain:              ${s.chain_id}`);
       say(`  the profile:            ${s.profile}`);
       say(`  the contract version:   ${s.contract_version}`);
@@ -230,9 +239,12 @@ function join(ctx, bundlePath) {
       say("== no receipt for the poseidon lock: both locks carry the same A = Addr(s); new-bob compares the lock word with the claim authority of the opening it rebuilds and runs the client R self-test here");
 
       const outPath = path.join(ctx.runDir, "join-new-bob.out");
+      const ethAssetArgs = isErc20
+        ? ["--eth-asset", s.eth_asset.toLowerCase(), "--eth-token", s.eth_token, "--eth-amount-units", s.eth_token_amount]
+        : ["--eth-amount-wei", s.amount_wei];
       const args = [
         "new-bob", "--bundle", BUNDLE, "--out", BOB_FILE, "--bob", s.bob_noid, "--amount", s.amount_micronoid,
-        "--eth-chain-id", String(s.chain_id), "--eth-contract", s.contract, "--eth-amount-wei", s.amount_wei, "--eth-sender", P.bob_eth,
+        "--eth-chain-id", String(s.chain_id), "--eth-contract", s.contract, ...ethAssetArgs, "--eth-sender", P.bob_eth,
         "--profile", s.profile, "--contract-version", String(s.contract_version), "--variant", s.variant,
         "--eth-lock-kind", "poseidon", "--eth-key", EK, "--eth-payout", s.eth_payout,
       ];

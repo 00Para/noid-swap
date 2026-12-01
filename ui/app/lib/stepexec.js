@@ -61,6 +61,8 @@ const STEP_OF = {
   "send-fund": { step: "walletFund" },
   "send-recover": { step: "walletRecover" },
   "send-sweep-noid": { step: "walletSweep", kind: "noid" },
+  "send-sweep-token-alice": { step: "walletSweep", kind: "token" },
+  "send-sweep-token-bob": { step: "walletSweep", kind: "token" },
   "send-sweep-eth-alice": { step: "walletSweep", kind: "eth" },
   "send-sweep-eth-bob": { step: "walletSweep", kind: "eth" },
   "board-sign-addresses": { step: "boardSign" },
@@ -157,8 +159,15 @@ function resolve(id, x = {}) {
       return { name: "tick", call: (s, c) => s.tick(c, role(x.role), { args: ["--apply", "--closed-by", x.txid] }) };
     default:
   }
+  if ((m = /^dry-sweep-token-(alice|bob)$/.exec(id))) return { name: "walletSweep", call: (s, c) => s.walletSweep(c, "token", m[1], { dryRun: true }) };
+  if ((m = /^send-sweep-token-(alice|bob)$/.exec(id))) return { name: "walletSweep", call: (s, c) => s.walletSweep(c, "token", m[1], { dryRun: false }) };
   if ((m = /^dry-sweep-eth-(alice|bob)$/.exec(id))) return { name: "walletSweep", call: (s, c) => s.walletSweep(c, "eth", m[1], { dryRun: true }) };
-  if ((m = /^send-sweep-eth-(alice|bob)$/.exec(id))) return { name: "walletSweep", call: (s, c) => s.walletSweep(c, "eth", m[1], { dryRun: false }) };
+  if ((m = /^send-sweep-eth-(alice|bob)$/.exec(id))) {
+    return {
+      name: "walletSweep",
+      call: (s, c) => s.walletSweep(c, "eth", m[1], x && x.tokenBalanceZero === true ? { dryRun: false, tokenBalanceZero: true } : { dryRun: false }),
+    };
+  }
   if ((m = /^wallet-setup-(alice|bob)$/.exec(id))) return { name: "walletSetup", call: (s, c) => s.walletSetup(c, role(m[1]), {}) };
   if ((m = /^wallet-status-(alice|bob)$/.exec(id))) return { name: "walletStatus", call: (s, c) => s.walletStatus(c, role(m[1])) };
   if ((m = /^tick-(alice|bob)$/.exec(id))) return { name: "tick", call: (s, c) => s.tick(c, role(m[1]), {}) };

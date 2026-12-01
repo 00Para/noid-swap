@@ -208,7 +208,8 @@
 
   const chip = (cls, text, title) => el("span", { class: "chip " + cls, title: title || null }, text);
   /** The page's own sentences with the coin names in their coin's colour (the text itself is unchanged); the engine's words are never passed through this. */
-  const coin = (s) => String(s).split(/\b(NOID|ETH)\b/).map((p) => (p === "NOID" ? el("span", { class: "c-noid", text: p }) : p === "ETH" ? el("span", { class: "c-eth", text: p }) : p));
+  const coinClass = (p) => (p === "NOID" ? "c-noid" : p === "USDT" ? "c-usdt" : p === "USDC" ? "c-usdc" : "c-eth");
+  const coin = (s) => String(s).split(/\b(NOID|ETH|USDT|USDC)\b/).map((p) => (p === "NOID" || p === "ETH" || p === "USDT" || p === "USDC" ? el("span", { class: coinClass(p), text: p }) : p));
 
   // ------------------------------------------------------------ data
   async function getJson(url, init) {
@@ -379,11 +380,17 @@
     const h = view.header;
     const root = clear($("swap-head"));
     const leg = (cls, chainName, verb, amount, unit, sub) => el("div", { class: "leg " + cls }, el("div", { class: "label" }, el("span", { class: "dot " + cls, "aria-hidden": "true" }), el("span", { text: chainName }), el("span", { class: "dim", text: verb })), el("div", { class: "amt" }, amount || "—", el("span", { class: "unit", text: unit })), el("div", { class: "dim mono sub", text: sub }));
+    const ethAsset = h.asset === "USDT" || h.asset === "USDC" ? h.asset : "ETH";
+    const isErc20 = ethAsset === "USDT" || ethAsset === "USDC";
+    const ethCls = ethAsset.toLowerCase();
+    const ethAmount = isErc20 ? h.quote_amount : h.amount_eth;
+    const ethSub = [h.eth.chain_id ? `chain ${h.eth.chain_id}` : "", isErc20 && h.issuer ? `${h.issuer} ERC-20` : ""].filter(Boolean).join(" · ");
     const legNoid = leg("noid", "Parano1d", view.role === "alice" ? "you give" : "you get", h.amount_noid, "NOID", h.alice_noid && view.role === "bob" ? `from Alice ${short(h.alice_noid)}` : h.bob_noid && view.role === "alice" ? `to Bob ${short(h.bob_noid)}` : "");
-    const legEth = leg("eth", "Ethereum", view.role === "alice" ? "you get" : "you give", h.amount_eth, "ETH", h.eth.chain_id ? `chain ${h.eth.chain_id}` : "");
+    const legEth = leg(ethCls, "Ethereum", view.role === "alice" ? "you get" : "you give", ethAmount, ethAsset, ethSub);
     const st = STATUS_CHIP[view.status] || STATUS_CHIP.unknown;
     const phaseChip = view.phase ? chip("", view.phase.label, "engine phase: " + view.phase.id) : null;
-    const headline = el("div", { class: "headline" }, el("h1", { text: view.role_label }), chip(st[0], st[1]), phaseChip, h.profile ? chip(h.profile_known ? "quiet" : "attn", `profile ${h.profile}${h.profile_known ? "" : " (assumed: no bundle)"}`) : null, h.variant ? chip("quiet", `${h.variant} variant`) : null);
+    const assetTag = isErc20 ? el("span", { class: `tag pill-${ethCls}`, text: `${ethAsset} ERC-20` }) : null;
+    const headline = el("div", { class: "headline" }, el("h1", { text: view.role_label }), chip(st[0], st[1]), phaseChip, assetTag, h.profile ? chip(h.profile_known ? "quiet" : "attn", `profile ${h.profile}${h.profile_known ? "" : " (assumed: no bundle)"}`) : null, h.variant ? chip("quiet", `${h.variant} variant`) : null);
 
     const caps = el("div", { class: "capsules", id: "caps" });
     root.appendChild(el("div", { class: "head" }, headline, el("div", { class: "legs" }, view.role === "alice" ? legNoid : legEth, el("div", { class: "arrow", "aria-hidden": "true", text: "⇄" }), view.role === "alice" ? legEth : legNoid), caps));
@@ -456,11 +463,18 @@
   function paramRows(a) {
     const rows = [];
     const p = a.params || {};
+    const rawAsset = typeof p.asset === "string" ? p.asset.trim().toUpperCase() : "";
+    const pAsset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : null;
     const add = (k, v, node) => rows.push([k, node || String(v)]);
     for (const [k, v] of Object.entries(p)) {
       if (v === "[withheld]") continue;
       if (k === "amount_micronoid") add("amount", "", el("span", {}, coin(`${V.noidText(v)} NOID`)));
-      else if (k === "amount_wei") add("amount", "", el("span", {}, coin(`${V.ethText(v)} ETH`)));
+      else if (k === "amount_wei") {
+        if (pAsset && V.tokenText) add("amount", "", el("span", {}, coin(`${V.tokenText(v, 6)} ${pAsset}`)));
+        else add("amount", "", el("span", {}, coin(`${V.ethText(v)} ETH`)));
+      } else if (k === "token_amount") {
+        add("amount", "", el("span", {}, coin(`${V.tokenText ? V.tokenText(v, 6) : v} ${pAsset || "USDT"}`)));
+      }
       else if (k === "t_reveal") add("T_reveal", "", el("span", {}, `${v} `, el("span", { class: "dim", text: `(${dayClock(v)})` })));
       else if (/hash|lock_id|receiver|txid/.test(k) && typeof v === "string") add(k.replace(/_/g, " "), "", copyButton(v, k));
       else if (k === "call_height" || k === "fee_micronoid") add(k.replace(/_/g, " "), typeof v === "number" ? group(v) : v);
@@ -872,9 +886,11 @@
     svg.appendChild(svgEl("line", { class: "axis", x1: plotL, y1: axisY, x2: plotR, y2: axisY }));
     for (const s of ticks) svg.appendChild(svgEl("text", { class: "tk-t", x: x(s), y: axisY + 18, "text-anchor": "middle" }, tickText(s)));
     // the two tracks: a name, the line of the lock by its state, and the word of a track that has no line
+    const ethAsset = (view.header && (view.header.asset === "USDT" || view.header.asset === "USDC") ? view.header.asset : null) || (view.asset === "USDT" || view.asset === "USDC" ? view.asset : "ETH");
+    const ethCls = ethAsset.toLowerCase();
     for (const t of p.tracks) {
       const y = trackY[t.chain];
-      svg.appendChild(svgEl("text", { class: "name c-" + t.chain, x: 0, y: y + 4 }, t.chain === "noid" ? "NOID" : "ETH"));
+      svg.appendChild(svgEl("text", { class: "name c-" + (t.chain === "noid" ? "noid" : ethCls), x: 0, y: y + 4 }, t.chain === "noid" ? "NOID" : ethAsset));
       svg.appendChild(svgEl("text", { class: "sub", x: 0, y: y + 20 }, CHAIN_NAME[t.chain]));
       const ex = t.end_s !== null ? x(t.end_s) : null;
       if (t.state === "none" || t.state === "sent") svg.appendChild(svgEl("line", { class: `lock ${t.state} ${t.chain}`, x1: plotL, y1: y, x2: ex !== null ? Math.max(plotL + 2, ex) : plotL + 80, y2: y }));
@@ -1319,13 +1335,13 @@
       leave: async () => {
         await goScreen("list");
       },
-      start: async (scenario, role) => {
+      start: async (scenario, role, asset) => {
         // a practice is not offered while a real swap needs the person: the real swap comes first, and the practice never touches it
         if (realNeeds().length) {
           await window.NoidPractice.say(PRACTICE_REFUSED);
           return { ok: false, status: 409, json: { error: PRACTICE_REFUSED } };
         }
-        const r = await window.NoidPractice.start(scenario, role);
+        const r = await window.NoidPractice.start(scenario, role, asset);
         if (r.ok) heading();
         return r;
       },
@@ -1478,8 +1494,10 @@
   function renderSwapBar() {
     const bar = clear($("pg-swapbar"));
     const s = ((state.program && state.program.swaps) || []).find((x) => x && x.swap === state.swap) || null;
+    const swapAsset = s && (s.asset === "USDT" || s.asset === "USDC") ? s.asset : "ETH";
+    const isErc20 = swapAsset === "USDT" || swapAsset === "USDC";
     bar.hidden = false;
-    const row = el("div", { class: "pg-swapbar-in" }, el("button", { type: "button", class: "pg-back", onclick: () => goScreen("list") }, icon("chevL"), "Your swaps"), s ? el("span", { class: "sep", "aria-hidden": "true", text: "/" }) : null, s ? el("strong", { class: "pg-label here", text: s.label || "A swap" }) : null, s && s.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real ETH and real NOID" }) : null);
+    const row = el("div", { class: "pg-swapbar-in" }, el("button", { type: "button", class: "pg-back", onclick: () => goScreen("list") }, icon("chevL"), "Your swaps"), s ? el("span", { class: "sep", "aria-hidden": "true", text: "/" }) : null, s ? el("strong", { class: "pg-label here", text: s.label || "A swap" }) : null, s && isErc20 ? el("span", { class: `tag pill-${swapAsset.toLowerCase()}`, text: `${swapAsset} ERC-20` }) : null, s && s.network === "mainnet" ? el("span", { class: "tag real", text: `Ethereum mainnet: real ${swapAsset} and real NOID` }) : null);
     bar.appendChild(row);
     if (s && s.refused) bar.appendChild(el("div", {}, el("p", { class: "alarm danger", role: "alert" }, icon("alert"), el("span", { class: "lv", text: "Read only" }), el("span", { class: "tx", text: `This swap's folder is read only: ${s.refused}. Nothing can be run from here.` }))));
   }

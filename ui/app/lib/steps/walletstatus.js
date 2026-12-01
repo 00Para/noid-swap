@@ -66,7 +66,11 @@ function walletStatus(ctx, role) {
       failed = true;
     } else {
       const k = res.parsed.kv;
-      out.say(`wallet-status-eth: address=${k.address} required_wei=${k.required_wei} reserve_wei=${k.reserve_wei} amount_wei=${k.amount_wei} balance_wei=${k.balance_wei} shortfall_wei=${k.shortfall_wei} covered=${k.covered} key_checked=${k.key_checked}`);
+      const ethCovered = k.eth_covered !== undefined ? k.eth_covered : k.covered;
+      out.say(`wallet-status-eth: address=${k.address} required_wei=${k.required_wei} reserve_wei=${k.reserve_wei} amount_wei=${k.amount_wei} balance_wei=${k.balance_wei} shortfall_wei=${k.shortfall_wei} covered=${ethCovered} key_checked=${k.key_checked}`);
+      if (k.token !== undefined && k.token_required !== undefined) {
+        out.say(`wallet-status-token: address=${k.address} asset=${k.asset} token=${k.token} required=${k.token_required} balance=${k.token_balance} shortfall=${k.token_shortfall} covered=${k.token_covered} key_checked=${k.key_checked}`);
+      }
     }
     if (failed) {
       out.say("wallet-status: NOT complete");

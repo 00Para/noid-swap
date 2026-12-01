@@ -21,7 +21,7 @@ use swap_cli::secret::{LockKind, Secret, Variant};
 use swap_cli::state::{Event, Phase};
 use swap_cli::params::{ContractVersion, Gates, ProfileName};
 use swap_cli::swapfile::{example_public_kind, KdfParams, Passphrase, SwapFile, SwapPublic};
-use swap_cli::watch::eth::{compute_lock_id, lock_word_of};
+use swap_cli::watch::eth::lock_word_of;
 use swap_cli::watch::producers::{ProducerSummary, SecondCheck};
 use swap_cli::watch::{EthClaimed, EthLock, EthObservation, EthRefunded, NoidInstance, NoidInstanceStatus, NoidObservation, PendingCall, PendingPreimage, RevertedClaim, WordLock, WordScan};
 
@@ -386,7 +386,7 @@ impl World {
             overlong_claim: self.overlong_claim.clone(),
             word_locks: if self.lock_kind == LockKind::Poseidon {
                 all.iter()
-                    .map(|l| WordLock { lock_id: l.lock_id, sender: l.sender, receiver: l.receiver, amount_wei: l.amount_wei, timelock: l.timelock, block_number: l.block_number })
+                    .map(|l| WordLock { lock_id: l.lock_id, sender: l.sender, receiver: l.receiver, token: l.token, amount_wei: l.amount_wei, timelock: l.timelock, block_number: l.block_number })
                     .chain(self.word_locks_extra.iter().cloned())
                     .collect()
             } else {
@@ -634,13 +634,14 @@ impl Executor for SimExecutor {
                 let id = w.next_id();
                 Event::FundingSubmitted { txid: Some(id) }
             }
-            Action::LockEth { hashlock, t_reveal, receiver, amount_wei } => {
+            Action::LockEth { hashlock, t_reveal, receiver, amount_wei, token, .. } => {
                 let sender = [0xb0; 20];
-                let lock_id = compute_lock_id(&sender, receiver, *amount_wei, hashlock, *t_reveal);
+                let lock_id = swap_cli::watch::eth::compute_lock_id_for(token.as_ref(), &sender, receiver, *amount_wei, hashlock, *t_reveal);
                 w.lock_pending = Some(EthLock {
                     lock_id,
                     sender,
                     receiver: *receiver,
+                    token: *token,
                     amount_wei: *amount_wei,
                     hashlock: *hashlock,
                     timelock: *t_reveal,

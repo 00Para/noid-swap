@@ -59,10 +59,10 @@ test("curl.exe must exist at start", () => {
   assert.throws(() => base({ env: {} }), /SystemRoot/);
 });
 
-test("the nine tool files of 12.3, by name, all absolute", () => {
+test("the ten tool files of 12.3, by name, all absolute", () => {
   const { program } = base();
   const f = program.toolFiles();
-  assert.deepEqual(Object.keys(f).sort(), ["basis_tables_rs", "bounded_send_js", "constants_rs", "htlc_json", "htlc_poseidon_v2_json", "lib_rs", "live_js", "poseidon2b_js", "swap_cli"]);
+  assert.deepEqual(Object.keys(f).sort(), ["basis_tables_rs", "bounded_send_js", "constants_rs", "htlc_json", "htlc_poseidon_erc20_json", "htlc_poseidon_v2_json", "lib_rs", "live_js", "poseidon2b_js", "swap_cli"]);
   for (const p of Object.values(f)) assert.ok(path.win32.isAbsolute(p), p);
   const un = "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked";
   assert.equal(f.live_js, `${un}\\eth\\scripts\\live.js`);
@@ -70,6 +70,7 @@ test("the nine tool files of 12.3, by name, all absolute", () => {
   assert.equal(f.poseidon2b_js, `${un}\\eth\\scripts\\poseidon\\poseidon2b.js`);
   assert.equal(f.htlc_json, `${un}\\eth\\artifacts\\contracts\\HTLC.sol\\HTLC.json`);
   assert.equal(f.htlc_poseidon_v2_json, `${un}\\eth\\artifacts\\contracts\\HTLCPoseidonV2.sol\\HTLCPoseidonV2.json`);
+  assert.equal(f.htlc_poseidon_erc20_json, `${un}\\eth\\artifacts\\contracts\\HTLCPoseidonERC20.sol\\HTLCPoseidonERC20.json`);
   assert.equal(f.lib_rs, `${un}\\equiv\\portable\\src\\lib.rs`);
   assert.equal(f.swap_cli, program.tools.swapCli[0]);
   f.swap_cli = "tampered";
