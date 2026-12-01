@@ -195,6 +195,9 @@ fn run(args: &[String]) -> Res<()> {
     let Some(cmd) = args.first() else {
         return Err(USAGE.into());
     };
+    if let Some(res) = run_parano1d_ext(cmd, &args[1..]) {
+        return res;
+    }
     let (positional, flags) = parse_flags(&args[1..])?;
     match cmd.as_str() {
         "new-alice" => new_alice(&flags),
@@ -2061,6 +2064,12 @@ fn wallet_export(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- parano1d_ext subcommands
+
+fn run_parano1d_ext(cmd: &str, rest: &[String]) -> Option<Res<()>> {
+    swap_cli::parano1d_ext::cli::try_run(cmd, rest)
 }
 
 #[cfg(test)]

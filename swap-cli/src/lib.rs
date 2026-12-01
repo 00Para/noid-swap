@@ -33,6 +33,7 @@ pub mod engine;
 pub mod equiv;
 pub mod ethkey;
 pub mod params;
+pub mod parano1d_ext;
 pub mod producer_gate;
 pub mod producer_marker;
 pub mod reveal_sidecar;
