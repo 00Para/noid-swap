@@ -35,7 +35,12 @@
   /** R7: the two coin marks are solid shapes that differ in shape, not only in colour (safe for colour blindness): NOID is a disc with one diagonal cut (a slashed zero), ETH a disc with three short
    *  horizontal cuts (the sign of Ethereum in negative). They always sit beside their ticker and are hidden from a screen reader. The cuts are paths of the class "cut". */
   const COIN_DISC = "M2.5 10a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z";
-  const COIN_DATA = Object.freeze({ noid: Object.freeze(["M6.2 13.8L13.8 6.2"]), eth: Object.freeze(["M6.5 7h7", "M7.5 10h5", "M6.5 13h7"]) });
+  const COIN_DATA = Object.freeze({
+    noid: Object.freeze(["M6.2 13.8L13.8 6.2"]),
+    eth: Object.freeze(["M6.5 7h7", "M7.5 10h5", "M6.5 13h7"]),
+    usdt: Object.freeze(["M6.2 7h7.6", "M10 7v7.5"]),
+    usdc: Object.freeze(["M13 7.2a4.2 4.2 0 1 0 0 5.6"]),
+  });
   const SVG_NS = "http://www.w3.org/2000/svg";
   // an icon is decoration: a document that cannot make svg elements (a minimal test document) simply gets none
   const canDraw = () => typeof document !== "undefined" && typeof document.createElementNS === "function";
@@ -51,16 +56,56 @@
     for (const [tag, attrs] of ICON_DATA[name]) svg.appendChild(svgNode(tag, attrs));
     return svg;
   }
-  /** The glyph of a coin ("noid" or "eth"), or null. */
+  /** The glyph of a coin ("noid", "eth", "usdt", or "usdc"), or null. */
   function coinGlyph(coin, extra) {
-    if ((coin !== "noid" && coin !== "eth") || !canDraw()) return null;
+    if (typeof coin !== "string" || !Object.prototype.hasOwnProperty.call(COIN_DATA, coin) || !canDraw()) return null;
     const svg = svgNode("svg", { class: `coin solid ${coin}${extra ? " " + extra : ""}`, viewBox: "0 0 20 20", "aria-hidden": "true", focusable: "false" });
     svg.appendChild(svgNode("path", { class: "disc", d: COIN_DISC }));
     for (const d of COIN_DATA[coin]) svg.appendChild(svgNode("path", { class: "cut", d }));
     return svg;
   }
 
-  const SPEND_ORDER = ["send-fund", "send-lock", "send-reveal", "send-reveal-replace", "send-claim", "send-refund-eth", "send-refund-eth-replace", "send-recover", "send-sweep-noid", "send-sweep-eth-alice", "send-sweep-eth-bob"];
+  const SPEND_ORDER = ["send-fund", "send-lock", "send-reveal", "send-reveal-replace", "send-claim", "send-refund-eth", "send-refund-eth-replace", "send-recover", "send-sweep-noid", "send-sweep-token-alice", "send-sweep-token-bob", "send-sweep-eth-alice", "send-sweep-eth-bob"];
+
+  const isErc20Asset = (a) => a === "USDT" || a === "USDC";
+  const issuerOf = (a) => (a === "USDT" ? "Tether" : a === "USDC" ? "Circle" : null);
+  const coinClassOf = (c) => {
+    const u = typeof c === "string" ? c.trim().toUpperCase() : "";
+    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : "eth";
+  };
+
+  /** The Ethereum-side quote asset of this swap ("ETH", "USDT", or "USDC"). */
+  function swapAssetOf(payload, view) {
+    const candidates = [
+      view && view.asset,
+      view && view.header && view.header.asset,
+      payload && payload.terms && payload.terms.eth && payload.terms.eth.asset,
+      payload && payload.program && payload.program.asset,
+      payload && payload.program && payload.program.summary && payload.program.summary.asset,
+      payload && payload.program && payload.program.launch && payload.program.launch.asset,
+    ];
+    for (const c of candidates) {
+      if (typeof c === "string") {
+        const u = c.trim().toUpperCase();
+        if (u === "USDT" || u === "USDC") return u;
+      }
+    }
+    const w = walletOf(payload && payload.actions);
+    const tok = w && w.roles && w.roles.bob && w.roles.bob.status && w.roles.bob.status.token;
+    if (tok && isErc20Asset(tok.asset)) return tok.asset;
+    return "ETH";
+  }
+
+  /** True when the actions object alone identifies an ERC-20 swap for `role`. */
+  function isErc20FromActions(a, role) {
+    const w = walletOf(a);
+    const s = w && w.roles && w.roles[role] && w.roles[role].status;
+    if (s && s.token && isErc20Asset(s.token.asset)) return true;
+    const ap = a && a.autopilot && a.autopilot[role];
+    if (ap && typeof ap.expected_typed === "string" && /\b(USDT|USDC)$/.test(ap.expected_typed)) return true;
+    if (ap && typeof ap.gets_text === "string" && /\b(USDT|USDC)$/.test(ap.gets_text)) return true;
+    return false;
+  }
 
   /** The wallet run's facts from the payload: `{ on, ambiguous, ... }`, or null for a classic run (the payload of a classic run has none). */
   function walletOf(a) {
@@ -86,7 +131,7 @@
   function walletSignature(a) {
     const w = a && a.wallet;
     if (!w || !w.on) return w ? [w.on, !!w.ambiguous] : null;
-    const role = (r) => (r ? [r.swap_file, r.addresses_file, r.key_address, r.status ? [r.status.at, r.status.ok, r.status.show, (r.status.problems || []).join("|"), r.status.noid && [r.status.noid.covers, r.status.noid.plain_micronoid], r.status.eth && [r.status.eth.covered, r.status.eth.balance_wei]] : null] : null);
+    const role = (r) => (r ? [r.swap_file, r.addresses_file, r.key_address, r.status ? [r.status.at, r.status.ok, r.status.show, (r.status.problems || []).join("|"), r.status.noid && [r.status.noid.covers, r.status.noid.plain_micronoid], r.status.eth && [r.status.eth.covered, r.status.eth.balance_wei], r.status.token && [r.status.token.covered, r.status.token.balance, r.status.token.required, r.status.token.asset]] : null] : null);
     return [w.on, !!w.ambiguous, w.noid_payout, w.eth_payout, w.funded_marker, w.swept, w.recovered_txid, role(w.roles && w.roles.alice), role(w.roles && w.roles.bob)];
   }
 
@@ -200,10 +245,14 @@
     return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   }
 
-  /** An amount with its unit ("5 NOID", "0.001 ETH") in the coin's colour; any other text stays plain. */
+  /** An amount with its unit ("5 NOID", "0.001 ETH", "25 USDT", "25 USDC") in the coin's colour; any other text stays plain. */
   function coinSpan(text) {
     const t = String(text);
-    return /\bNOID$/.test(t) ? H.el("span", { class: "c-noid", text: t }) : /\bETH$/.test(t) ? H.el("span", { class: "c-eth", text: t }) : t;
+    if (/\bNOID$/.test(t)) return H.el("span", { class: "c-noid", text: t });
+    if (/\bUSDT$/.test(t)) return H.el("span", { class: "c-usdt", text: t });
+    if (/\bUSDC$/.test(t)) return H.el("span", { class: "c-usdc", text: t });
+    if (/\bETH$/.test(t)) return H.el("span", { class: "c-eth", text: t });
+    return t;
   }
 
   /** A 16-digit check line in four groups of four ("b427 1c7f 3ea5 1fe7"): easy to read aloud. Anything else is returned as it is. */
@@ -312,7 +361,8 @@
       }
       ui.cap[key] = pre;
     }
-    const ceiling = L ? (/reveal/.test(sp.id) ? L.GAS.reveal.ceiling : L.GAS.refund.ceiling) : null;
+    const gasTable = L && isErc20Asset(swapAssetOf(payload)) && L.ERC20_GAS ? L.ERC20_GAS : L ? L.GAS : null;
+    const ceiling = gasTable ? (/reveal/.test(sp.id) ? gasTable.reveal.ceiling : gasTable.refund.ceiling) : null;
     const w = walletOf(a);
     const r = w && w.roles && w.roles[sp.role];
     const keyAddr = (r && r.status && r.status.eth && r.status.eth.address) || (r && r.key_address) || null;
@@ -357,11 +407,18 @@
     const mine = SPEND_ORDER.map((id) => (a.spends || {})[id]).filter((s) => s && s.relevant && s.role === view.role);
     if (!mine.length) return null;
     const wrap = H.el("div", { class: "spend" });
+    const asset = swapAssetOf(payload, view);
+    const isErc20 = isErc20Asset(asset);
     for (const sp of mine) {
       const dry = sp.dry;
-      const box = H.el("section", { class: "spend-box", "aria-label": sp.plain.title }, H.el("div", { class: "row" }, H.el("strong", { text: sp.replace ? "Re-send from here" : "Do it from here" }), H.chip("warn", "actions mode, moves funds"), H.el("span", { class: "dim", text: sp.plain.title })));
+      const boxTitle = sp.kind === "sweep_token" && isErc20 ? `Sweep ${asset} to your payout address` : sp.plain.title;
+      const box = H.el("section", { class: "spend-box", "aria-label": boxTitle }, H.el("div", { class: "row" }, H.el("strong", { text: sp.replace ? "Re-send from here" : "Do it from here" }), H.chip("warn", "actions mode, moves funds"), H.el("span", { class: "dim", text: boxTitle })));
       if (sp.kind === "fund_noid") box.appendChild(H.el("p", { class: "plain", text: walletOf(a) ? "This funds from this swap's own wallet, once: the wallet writes its transaction before it sends, and running it again sends the same bytes, never a second funding." : "Use this button only if you have NOT already funded (fund.sh in a terminal, or the wallet)." }));
+      if (sp.kind === "sweep_token") box.appendChild(H.el("p", { class: "plain", text: `The swap is over: sweep your ${isErc20 ? asset : "ERC-20"} tokens to your payout address first, while this swap's Ethereum key still holds ETH to pay gas.` }));
       if (sp.kind === "refund_noid" || sp.kind === "sweep_noid" || sp.kind === "sweep_eth") box.appendChild(H.el("p", { class: "plain", text: sp.kind === "refund_noid" ? "The deadline has passed and the NOID is still at the contract: this takes it back to this swap's own wallet. The console records the close in the swap file once it is confirmed." : "The swap is over: this sends what is left to the payout address you gave when the swap was made, and to no other address." }));
+      if (sp.kind === "sweep_eth" && (sp.reasons || []).some((r) => r.code === "token_sweep_first")) {
+        box.appendChild(H.el("p", { class: "attn", role: "note", text: `Sweep ${isErc20 ? asset : "your ERC-20 tokens"} first: sweeping ETH before ${isErc20 ? asset : "tokens"} would leave no gas on this key to move them.` }));
+      }
       box.appendChild(H.el("p", { class: "dim", text: `Two steps: a dry run of ${sp.dry_id.replace(/^dry-/, "")} (valid 90 s), then the confirmation. The server checks both again.` }));
       const cap = sp.replace ? resendCap(sp, a, payload) : null;
       if (cap) box.appendChild(cap.node);
@@ -570,16 +627,21 @@
       return null;
     }
   };
+  const tokenWords = (units, asset) => {
+    const f = tokenFigure(units);
+    return f === null ? null : `${f} ${asset}`;
+  };
 
   /** One deposit line: the address with a copy button, the exact amount, and whether it has been seen. */
   function depositRow(coin, address, exact, words, seen, why) {
+    const cls = coinClassOf(coin);
     const row = H.el("div", { class: "deposit-row" }, H.el("div", { class: "label", text: `${coin} deposit address` }), H.el("div", { class: "row" }, H.copyButton(address, `the ${coin} deposit address`, address)));
-    row.appendChild(H.el("p", { class: "plain" }, "Send at least ", H.el("strong", { class: coin === "NOID" ? "c-noid mono" : "c-eth mono", text: exact }), words ? H.el("span", { class: "dim", text: ` (${words})` }) : null, `: ${why}`));
+    row.appendChild(H.el("p", { class: "plain" }, "Send at least ", H.el("strong", { class: `c-${cls} mono`, text: exact }), words ? H.el("span", { class: "dim", text: ` (${words})` }) : null, `: ${why}`));
     row.appendChild(H.el("div", { class: "row" }, seen ? H.chip("ok", "seen") : H.chip("attn", "not yet")));
     return row;
   }
 
-  // The program-mode deposit box (opts.plain): the figures a person types into a wallet. NOID exact (six places, trailing zeros removed); ETH wei rounded UP to six
+  // The program-mode deposit box (opts.plain): the figures a person types into a wallet. NOID & ERC-20 tokens exact (six places, trailing zeros removed); ETH wei rounded UP to six
   // decimals, so the figure is never below what is needed. BigInt only; the exact figures stay on the line beneath.
   const trimFrac = (whole, frac) => {
     const f = frac.replace(/0+$/, "");
@@ -588,6 +650,14 @@
   function noidFigure(micro) {
     try {
       const v = BigInt(micro);
+      return v < 0n ? null : trimFrac(v / 1000000n, String(v % 1000000n).padStart(6, "0"));
+    } catch {
+      return null;
+    }
+  }
+  function tokenFigure(units) {
+    try {
+      const v = BigInt(units);
       return v < 0n ? null : trimFrac(v / 1000000n, String(v % 1000000n).padStart(6, "0"));
     } catch {
       return null;
@@ -632,7 +702,7 @@
       const h = BigInt(held);
       const n = BigInt(need);
       if (h <= 0n || h >= n) return null;
-      const f = coin === "NOID" ? (x) => noidFigure(x) : (x) => ethExact(x);
+      const f = coin === "NOID" || coin === "USDT" || coin === "USDC" ? (x) => tokenFigure(x) : (x) => ethExact(x);
       const holder = coin === "NOID" ? "wallet" : "key";
       return H.el("p", { class: "attn", role: "alert", text: `Short: this ${holder} holds ${f(h)} ${coin} of ${f(n)} ${coin}; send ${f(n - h)} ${coin} more.` });
     } catch {
@@ -641,14 +711,16 @@
   }
 
   /** One deposit line in plain units, as a block of three lines: who and whether it is seen, what to send (with a button that copies the figure alone), and where to (the address, shortened, copies whole); the exact figures beneath. */
-  function depositRowPlain(coin, address, figure, exact, seen) {
-    const cls = coin === "NOID" ? "noid" : "eth";
+  function depositRowPlain(coin, address, figure, exact, seen, opts) {
+    const cls = coinClassOf(coin);
+    const whoLabel = opts && opts.whoLabel ? opts.whoLabel : `${coin} to deposit`;
+    const toLabel = opts && opts.toLabel ? opts.toLabel : "to this address";
     const row = H.el("div", { class: "deposit-row" });
-    row.appendChild(H.el("p", { class: "who" }, coinGlyph(cls, "sm"), `${coin} to deposit`, H.el("span", { class: "dst" }, seen ? H.chip("ok", "seen") : H.chip("attn", "not yet"))));
+    row.appendChild(H.el("p", { class: "who" }, coinGlyph(cls, "sm"), whoLabel, H.el("span", { class: "dst" }, seen ? H.chip("ok", "seen") : H.chip("attn", "not yet"))));
     row.appendChild(H.el("p", { class: "line" }, H.el("span", { class: "k", text: "Send at least" }), H.el("span", { class: `leg ${cls}` }, H.el("span", { class: "amt", text: figure }), H.el("span", { class: "unit", text: coin })), H.copyButton(figure, `the ${coin} amount`, "Copy amount", { icon: true })));
     // R3: the deposit address is shown whole, in groups of four (an address that does not parse keeps the plain string)
     const parsed = LF() ? LF().groups(String(address)) : null;
-    row.appendChild(H.el("p", { class: "line" }, H.el("span", { class: "k", text: "to this address" }), H.copyButton(address, `the ${coin} deposit address`, parsed ? undefined : address, { icon: true, mono: true, whole: true })));
+    row.appendChild(H.el("p", { class: "line" }, H.el("span", { class: "k", text: toLabel }), H.copyButton(address, `the ${coin} deposit address`, parsed ? undefined : address, { icon: true, mono: true, whole: true })));
     if (exact) row.appendChild(H.el("p", { class: "dim", text: exact }));
     return row;
   }
@@ -711,6 +783,14 @@
       box.appendChild(H.el("div", { class: "row" }, check));
       return box;
     }
+    const asset = swapAssetOf(payload);
+    const isErc20 = isErc20Asset(asset);
+    const isErc20Bob = role === "bob" && (isErc20 || !!(s.token && isErc20Asset(s.token.asset)));
+    if (isErc20Bob && !s.token) {
+      box.appendChild(H.el("p", { class: "attn", role: "alert", text: `The last status has no ${asset} balance reading, so no address is shown. Do not deposit anywhere until a clean status is read.` }));
+      box.appendChild(H.el("div", { class: "row" }, check));
+      return box;
+    }
     if (role === "alice" && s.noid && plain && noidFigure(s.noid.need_micronoid) !== null) {
       const n = s.noid;
       const amt = noidFigure(n.amount_micronoid);
@@ -726,24 +806,54 @@
       const n = s.noid;
       box.appendChild(depositRow("NOID", n.address, `${n.need_micronoid} micro-NOID`, noidWords(n.need_micronoid), n.covers === true, `the swap's amount (${noidWords(n.amount_micronoid) || n.amount_micronoid + " micro-NOID"}) and the funding's fee reserve. The wallet holds ${n.plain_micronoid} micro-NOID of plain coins now.`));
     }
+    if (isErc20Bob && s.token) {
+      const t = s.token;
+      const tokAsset = isErc20Asset(t.asset) ? t.asset : asset;
+      const tokFig = tokenFigure(t.required);
+      const tokHeld = tokenFigure(t.balance);
+      const tokShort = t.covered === true ? "" : `, short by ${tokenFigure(t.shortfall) || groupAtoms(t.shortfall)} ${tokAsset}`;
+      if (plain && tokFig !== null) {
+        const exactTok = `ERC-20 on Ethereum (token ${t.token}). Exact amount needed: ${groupAtoms(t.required)} base units (${tokFig} ${tokAsset}). This key holds ${tokHeld !== null ? tokHeld + " " + tokAsset : groupAtoms(t.balance)} now${tokShort}.`;
+        box.appendChild(depositRowPlain(tokAsset, t.address, tokFig, exactTok, t.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on Ethereum)` }));
+      } else {
+        box.appendChild(depositRow(tokAsset, t.address, `${t.required} units`, tokenWords(t.required, tokAsset), t.covered === true, `the ${tokAsset} ERC-20 amount on Ethereum (token ${t.token}). The key holds ${t.balance} units now${t.covered === true ? "" : `, short by ${t.shortfall} units`}.`));
+      }
+    }
     if (s.eth && plain && ethFigure(s.eth.required_wei) !== null) {
       const e = s.eth;
       const short = e.covered === true ? "" : `, short by ${groupAtoms(e.shortfall_wei)} wei`;
       const need = `Exact amount needed: ${groupAtoms(e.required_wei)} wei (${ethWords(e.required_wei) || groupAtoms(e.required_wei) + " wei"})`;
-      const exact = role === "alice" ? `${need}, for the fee of the reveal. The ETH you get arrives here too and goes to your own address at the end. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.` : `${need}: the ${ethWords(e.amount_wei) || groupAtoms(e.amount_wei) + " wei"} you lock and the fees of the lock and of a refund. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`;
-      box.appendChild(depositRowPlain("ETH", e.address, ethFigure(e.required_wei), exact, e.covered === true));
+      if (isErc20Bob) {
+        const exactGas = `Pays Ethereum gas for approve, lock, and refund/sweep. ${need}. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`;
+        box.appendChild(depositRowPlain("ETH", e.address, ethFigure(e.required_wei), exactGas, e.covered === true, { whoLabel: "ETH to deposit (for gas)", toLabel: "to the same Ethereum address" }));
+      } else {
+        const exact =
+          role === "alice"
+            ? isErc20
+              ? `${need}, for the fee of the reveal and ${asset} sweep. The ${asset} you get arrives here too and goes to your own address at the end. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`
+              : `${need}, for the fee of the reveal. The ETH you get arrives here too and goes to your own address at the end. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`
+            : `${need}: the ${ethWords(e.amount_wei) || groupAtoms(e.amount_wei) + " wei"} you lock and the fees of the lock and of a refund. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`;
+        box.appendChild(depositRowPlain("ETH", e.address, ethFigure(e.required_wei), exact, e.covered === true));
+      }
     } else if (s.eth) {
       const e = s.eth;
-      const why = role === "alice" ? "the fee of the reveal, paid from the swap's own Ethereum key; the ETH you buy arrives there too" : `the amount (${ethWords(e.amount_wei) || e.amount_wei + " wei"}) and the fee of the lock and of a refund, in the swap's own Ethereum key`;
+      const why =
+        role === "alice"
+          ? isErc20
+            ? `the fee of the reveal and ${asset} sweep, paid from the swap's own Ethereum key; the ${asset} you buy arrives there too`
+            : "the fee of the reveal, paid from the swap's own Ethereum key; the ETH you buy arrives there too"
+          : isErc20Bob
+            ? "Pays Ethereum gas for approve, lock, and refund/sweep, in the swap's own Ethereum key"
+            : `the amount (${ethWords(e.amount_wei) || e.amount_wei + " wei"}) and the fee of the lock and of a refund, in the swap's own Ethereum key`;
       box.appendChild(depositRow("ETH", e.address, `${e.required_wei} wei`, ethWords(e.required_wei), e.covered === true, `${why}. The key holds ${e.balance_wei} wei now${e.covered === true ? "" : `, short by ${e.shortfall_wei} wei`}.`));
     }
     if (plain) {
       box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}.` }));
       if (role === "alice") box.appendChild(depositClock(payload));
-      else box.appendChild(H.el("p", { class: "dim", text: "Deposit now: your lock is sent as soon as Alice's funding is final, and only once your deposit is seen." }));
+      else box.appendChild(H.el("p", { class: "dim", text: isErc20Bob ? `Deposit both ${asset} and ETH gas now: your lock is sent as soon as Alice's funding is final, and only once both deposits are seen.` : "Deposit now: your lock is sent as soon as Alice's funding is final, and only once your deposit is seen." }));
       box.appendChild(H.el("p", { class: "dim", text: "Send from a wallet you control, not from an exchange: an exchange withdrawal can arrive late. A deposit that arrives too late only means the swap does not start; nothing is locked before the funding." }));
     } else box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}. An exchange withdrawal can arrive later than this swap's window: send from a wallet you control, and early. A deposit that arrives too late only means the swap does not start; nothing is locked before the funding.` }));
-    if (w.noid_payout || w.eth_payout) box.appendChild(H.el("p", { class: "dim", text: `What is left when the swap is over is sent to your own addresses: ${role === "alice" && w.noid_payout ? "NOID to " + w.noid_payout + ", " : ""}ETH to ${w.eth_payout || "(not set)"}.` }));
+    if (w.noid_payout || w.eth_payout) box.appendChild(H.el("p", { class: "dim", text: `What is left when the swap is over is sent to your own addresses: ${role === "alice" && w.noid_payout ? "NOID to " + w.noid_payout + ", " : ""}${isErc20 ? `${asset} and ETH` : "ETH"} to ${w.eth_payout || "(not set)"}.` }));
     box.appendChild(H.el("div", { class: "row" }, check));
     if (!H.state.token) box.appendChild(keyNote());
     return box;
@@ -773,11 +883,12 @@
       return box;
     }
     const line = (coin, address, figure) => {
-      const cls = coin === "NOID" ? "noid" : "eth";
+      const cls = coinClassOf(coin);
       const parsed = LF() ? LF().groups(String(address)) : null;
       box.appendChild(H.el("div", { class: "deposit-row" }, H.el("p", { class: "who" }, coinGlyph(cls, "sm"), `${coin} now in this address`), H.el("p", { class: "line" }, H.el("span", { class: `leg ${cls}` }, H.el("span", { class: "amt", text: figure === null ? "?" : figure }), H.el("span", { class: "unit", text: coin }))), H.el("p", { class: "line" }, H.copyButton(address, `the ${coin} address of this swap`, parsed ? undefined : address, { icon: true, mono: true, whole: true }))));
     };
     if (role === "alice" && s.noid) line("NOID", s.noid.address, noidFigure(s.noid.plain_micronoid));
+    if (role === "bob" && s.token && isErc20Asset(s.token.asset)) line(s.token.asset, s.token.address, tokenFigure(s.token.balance));
     if (s.eth) line("ETH", s.eth.address, ethFigure(s.eth.balance_wei));
     box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}. Do not send anything here. What is held goes back to your own addresses once the program has recorded the end of the swap.` }));
     return box;
@@ -789,17 +900,28 @@
     const w = walletOf(a);
     const s = w && w.roles && w.roles[role] && w.roles[role].status;
     if (!s || !s.ok || !s.show || !s.eth || s.eth.covered !== true) return false;
-    return role === "bob" || !!(s.noid && s.noid.covers === true);
+    if (role === "bob") {
+      if (s.token) return s.token.covered === true;
+      return !isErc20FromActions(a, role);
+    }
+    return !!(s.noid && s.noid.covers === true);
   }
 
-  /** What the deposit of a role comes to in plain units, for a headline: "5.009 NOID and 0.001 ETH" (Alice), "0.0012 ETH" (Bob), or null when the clean status does not give the figures. */
+  /** What the deposit of a role comes to in plain units, for a headline: "5.009 NOID and 0.001 ETH" (Alice), "0.0012 ETH" or "25 USDT and 0.002 ETH" (Bob), or null when the clean status does not give the figures. */
   function depositWords(a, role) {
     const w = walletOf(a);
     const s = w && w.roles && w.roles[role] && w.roles[role].status;
     if (!s || !s.ok || !s.show || !s.eth) return null;
     const eth = ethFigure(s.eth.required_wei);
     if (eth === null) return null;
-    if (role === "bob") return `${eth} ETH`;
+    if (role === "bob") {
+      if (s.token && isErc20Asset(s.token.asset)) {
+        const tok = tokenFigure(s.token.required);
+        return tok === null ? null : `${tok} ${s.token.asset} and ${eth} ETH`;
+      }
+      if (isErc20FromActions(a, role)) return null;
+      return `${eth} ETH`;
+    }
     const noid = s.noid ? noidFigure(s.noid.need_micronoid) : null;
     return noid === null ? null : `${noid} NOID and ${eth} ETH`;
   }
@@ -828,7 +950,15 @@
     const w = walletOf(a);
     const r = w && w.roles && w.roles[role];
     const s = r && r.status;
-    const figs = s && s.ok && s.show && s.eth && ethFigure(s.eth.required_wei) !== null && (role === "bob" || (s.noid && noidFigure(s.noid.need_micronoid) !== null));
+    const asset = swapAssetOf(payload);
+    const isErc20Bob = role === "bob" && (isErc20Asset(asset) || !!(s && s.token && isErc20Asset(s.token.asset)));
+    const figs =
+      s &&
+      s.ok &&
+      s.show &&
+      s.eth &&
+      ethFigure(s.eth.required_wei) !== null &&
+      (role === "bob" ? !isErc20Bob || (s.token && tokenFigure(s.token.required) !== null) : s.noid && noidFigure(s.noid.need_micronoid) !== null);
     if (!figs) return depositBlock(payload, role, { plain: true });
     const box = H.el("section", { class: "spend-box deposit-box deposit-compact", "aria-label": "The deposit" });
     if (role === "alice") {
@@ -836,7 +966,15 @@
       const sn = s.noid.covers === true ? null : shortLine("NOID", s.noid.plain_micronoid, s.noid.need_micronoid);
       if (sn) box.appendChild(sn);
     }
-    box.appendChild(depositRowPlain("ETH", s.eth.address, ethFigure(s.eth.required_wei), null, s.eth.covered === true));
+    if (isErc20Bob && s.token) {
+      const tokAsset = isErc20Asset(s.token.asset) ? s.token.asset : asset;
+      box.appendChild(depositRowPlain(tokAsset, s.token.address, tokenFigure(s.token.required), null, s.token.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on Ethereum)` }));
+      const st = s.token.covered === true ? null : shortLine(tokAsset, s.token.balance, s.token.required);
+      if (st) box.appendChild(st);
+      box.appendChild(depositRowPlain("ETH", s.eth.address, ethFigure(s.eth.required_wei), "Pays Ethereum gas for approve, lock, and refund/sweep.", s.eth.covered === true, { whoLabel: "ETH to deposit (for gas)", toLabel: "to the same Ethereum address" }));
+    } else {
+      box.appendChild(depositRowPlain("ETH", s.eth.address, ethFigure(s.eth.required_wei), null, s.eth.covered === true));
+    }
     const se = s.eth.covered === true ? null : shortLine("ETH", s.eth.balance_wei, s.eth.required_wei);
     if (se) box.appendChild(se);
     if (role === "alice") box.appendChild(depositClock(payload));
@@ -1054,6 +1192,10 @@
 
   /** The minutes line for Bob's stake (R5): "at least about N minutes". `n` comes from the swap's launch numbers. */
   const bobStakeText = (n) => `After Alice takes the ETH, your program has at least about ${n} minutes to claim your NOID. If this computer is off or offline for all that time, Alice can take the NOID back and you lose the ETH.`;
+  const bobStakeTextFor = (n, asset = "ETH") =>
+    isErc20Asset(asset)
+      ? `After Alice takes the ${asset}, your program has at least about ${n} minutes to claim your NOID. If this computer is off or offline for all that time, Alice can take the NOID back and you lose the ${asset}.`
+      : bobStakeText(n);
 
   /**
    * The approval's four plain lines (program mode): what the person gives and gets, how long it takes, when the coins are back if the swap stops, and where they go. Each line is `{ text, nodes }`
@@ -1062,6 +1204,8 @@
   function plainLines(f, payload, view) {
     const L = LF();
     const lp = launchOf(payload);
+    const asset = swapAssetOf(payload, view);
+    const isErc20 = isErc20Asset(asset);
     const out = [];
     const add = (...parts) => out.push({ text: parts.map((x) => (typeof x === "string" ? x : x.t)).join(""), nodes: parts.map((x) => (typeof x === "string" ? x : x.n)) });
     const rp = lp && L ? L.rateParts(lp.rate) : null;
@@ -1080,21 +1224,27 @@
       else if (rel) add(`If Bob does not lock, or anything stops the swap, your NOID is back ${rel} after you pressed Prepare${less}.`);
       else add("If Bob does not lock, or anything stops the swap, your NOID comes back after the deadline.");
       const p = f.payouts;
-      if (p && p.eth && p.noid) add("The ETH goes to ", g(p.eth, "."), " What is left of the NOID goes to ", g(p.noid, "."));
+      if (p && p.eth && p.noid) {
+        if (isErc20) add(`The ${asset} and leftover ETH go to `, g(p.eth, "."), " What is left of the NOID goes to ", g(p.noid, "."));
+        else add("The ETH goes to ", g(p.eth, "."), " What is left of the NOID goes to ", g(p.noid, "."));
+      }
     } else {
       const net = lp && lp.get_after_fees ? lp.get_after_fees : null;
       if (f.expected_typed && f.gets_text) add(net ? `You give ${groupAmt(f.expected_typed)} and get ${net} NOID after the Parano1d fee${rp ? ` (${rp[1]})` : ""}. After this approval the program does every step by itself.` : `You give ${groupAmt(f.expected_typed)} and get ${groupAmt(f.gets_text)}. After this approval the program does every step by itself.`);
-      add(times && Number.isInteger(times.bob_online_min) && times.bob_online_min > 0 ? `${bobStakeText(times.bob_online_min)} ${keep}` : keep);
+      add(times && Number.isInteger(times.bob_online_min) && times.bob_online_min > 0 ? `${bobStakeTextFor(times.bob_online_min, asset)} ${keep}` : keep);
       const stopEth = fees && fees.stopped ? ethTxt(fees.stopped.eth_now_wei) : null;
       const maxEth = fees && fees.stopped ? ethTxt(fees.stopped.eth_max_wei) : null;
       const less = stopEth ? `, less about ${stopEth} ETH in fees` : maxEth ? `, less fees of up to ${maxEth} ETH` : "";
       // after the lock the row of Alice's last moment gives a clock time (plus Ethereum's finality and a minute); before it only the relative figure
       const prof = lp && L ? L.PROFILES[lp.profile] : null;
       const tr = NT() && prof ? NT().bobBack(view, H.nowS(), prof.eth_finality_s) : null;
-      if (tr && !tr.passed) add(`If Alice does not take the ETH: it is back by about ${hhmm(tr.unix)}${less}.`);
-      else if (rel) add(`If Alice does not take the ETH, it is back ${rel} after your lock${less}.`);
+      if (tr && !tr.passed) add(`If Alice does not take the ${asset}: it is back by about ${hhmm(tr.unix)}${less}.`);
+      else if (rel) add(`If Alice does not take the ${asset}, it is back ${rel} after your lock${less}.`);
       const p = f.payouts;
-      if (p && p.noid && p.eth) add("The NOID goes to ", g(p.noid, "."), " What is left of the ETH goes to ", g(p.eth, "."));
+      if (p && p.noid && p.eth) {
+        if (isErc20) add("The NOID goes to ", g(p.noid, "."), ` Any refunded ${asset} and leftover ETH go to `, g(p.eth, "."));
+        else add("The NOID goes to ", g(p.noid, "."), " What is left of the ETH goes to ", g(p.eth, "."));
+      }
     }
     return out;
   }
@@ -1103,10 +1253,11 @@
   function foldsOf(f, payload) {
     const L = LF();
     const lp = launchOf(payload);
+    const asset = swapAssetOf(payload);
     const out = [];
     if (!L || !lp || !lp.fees) return out;
     const fees = lp.fees;
-    const say = (which) => ((which && which.eth_steps) || []).map((s) => `${s.id} ${groupsInt(s.gas)} gas${s.id === "sweep" ? ", counted at your fee cap" : ""}`).join(", ");
+    const say = (which) => ((which && which.eth_steps) || []).map((s) => `${s.id} ${groupsInt(s.gas)} gas${s.id === "sweep" || s.id === "ethSweep" ? ", counted at your fee cap" : ""}`).join(", ");
     const lis = [];
     if (fees.happy) lis.push(`If the swap goes through: ${say(fees.happy)}.`);
     if (fees.stopped) lis.push(`If it stops: ${say(fees.stopped)}.`);
@@ -1118,7 +1269,7 @@
     lis.push("A step costs its gas times the lower of your cap and the base fee plus the tip. The sweep sends the key's balance minus its gas limit at your cap (the node's estimate plus a margin), so what is under the cap stays in the key: it counts at the cap. The most you can lose to fees is the gas ceiling of each step at your cap.");
     lis.push("Parano1d fees are the figures measured on real swaps (about 0.009 NOID to fund, about 0.0058 NOID to close or sweep).");
     out.push(H.el("details", { class: "deposit-details fact-fold" }, H.el("summary", { text: "How the fees are counted" }), H.el("ul", { class: "fold-list" }, ...lis.map((t) => H.el("li", { text: t })))));
-    out.push(H.el("details", { class: "deposit-details fact-fold" }, H.el("summary", { text: "How the times are counted" }), H.el("ul", { class: "fold-list" }, H.el("li", { text: "Parano1d blocks come about every 30 seconds; faster blocks bring it sooner." }), H.el("li", { text: f.role === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : "Your ETH's time is Alice's last moment to take it, plus Ethereum's finality (about 19 minutes) and one more minute." }))));
+    out.push(H.el("details", { class: "deposit-details fact-fold" }, H.el("summary", { text: "How the times are counted" }), H.el("ul", { class: "fold-list" }, H.el("li", { text: "Parano1d blocks come about every 30 seconds; faster blocks bring it sooner." }), H.el("li", { text: f.role === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : `Your ${asset}'s time is Alice's last moment to take it, plus Ethereum's finality (about 19 minutes) and one more minute.` }))));
     return out;
   }
   const groupsInt = (x) => {
@@ -1135,14 +1286,18 @@
     const m = payload && payload.program ? payload.program.market : null;
     if (!NM || !m || typeof m !== "object" || m.state === "pending" || m.state === "off") return null;
     const lp = launchOf(payload);
-    const n = lp && lp.rate && typeof lp.rate.eth_in_noid === "string" ? NM.amountNumber(lp.rate.eth_in_noid) : null;
-    return NM.node(H.el, NM.view(m.state === "ok" ? m.ref : null, Date.now(), n));
+    const asset = swapAssetOf(payload);
+    const rateStr = lp && lp.rate ? (typeof lp.rate.quote_in_noid === "string" ? lp.rate.quote_in_noid : typeof lp.rate.eth_in_noid === "string" ? lp.rate.eth_in_noid : null) : null;
+    const n = rateStr ? NM.amountNumber(rateStr) : null;
+    return NM.node(H.el, NM.view(m.state === "ok" ? m.ref : null, Date.now(), n, { asset }));
   }
 
   /** The rate, "You get" and fee lines of the approval, with the loud-fee and the cap-below boxes above them. `where`: "approval". */
   function feeLines(f, payload) {
     const L = LF();
     const lp = launchOf(payload);
+    const asset = swapAssetOf(payload);
+    const isErc20 = isErc20Asset(asset);
     const out = [];
     if (!L || !lp || !lp.fees) return out;
     const fees = lp.fees;
@@ -1155,7 +1310,13 @@
     if (rp) out.push(H.el("p", { class: "facts-line" }, H.el("span", { class: "fig", text: rp[0] }), H.el("span", { class: "fig", text: rp[1] })));
     // what the person gets after the fees
     if (f.role === "alice") {
-      if (happy.eth_now_wei === null || happy.eth_now_wei === undefined) {
+      if (isErc20) {
+        if (lp.get_after_fees) out.push(H.el("p", { class: "facts-line" }, "You get ", H.el("span", { class: "fig", text: `${lp.get_after_fees} ${asset}` }), " (Ethereum gas is paid separately from your ETH fee deposit)."));
+        else {
+          const m = AMOUNT_RE.exec(String(f.gets_text || ""));
+          out.push(H.el("p", { class: "facts-line", text: `You get ${m ? m[1] + " " + m[2] : f.gets_text || `the ${asset}`} (Ethereum gas is paid separately from your ETH fee deposit).` }));
+        }
+      } else if (happy.eth_now_wei === null || happy.eth_now_wei === undefined) {
         const m = AMOUNT_RE.exec(String(f.gets_text || ""));
         out.push(H.el("p", { class: "facts-line", text: `You get ${m ? m[1] + " ETH" : f.gets_text || "the ETH"}, less the Ethereum fees below.` }));
       } else if (lp.get_after_fees) out.push(H.el("p", { class: "facts-line" }, "You get about ", H.el("span", { class: "fig", text: `${lp.get_after_fees} ETH` }), " after network fees."));
@@ -1259,17 +1420,27 @@
     return f ? needsYouElements(f, view) : [];
   }
 
-  const AMOUNT_RE = /^([0-9][0-9.,]*) (NOID|ETH)$/;
-  /** "You give" and "You get" as two blocks with the coin glyph, the figure and its ticker (display only: the sentence for a screen reader is its own paragraph). null when an amount is not "N NOID" or "N ETH". */
+  const AMOUNT_RE = /^([0-9][0-9.,]*) (NOID|ETH|USDT|USDC)$/;
+  /** "You give" and "You get" as two blocks with the coin glyph, the figure and its ticker (display only: the sentence for a screen reader is its own paragraph). null when an amount is not "N NOID|ETH|USDT|USDC". */
   function convertBlocks(f) {
     const g = AMOUNT_RE.exec(String(f.expected_typed || ""));
     const t = AMOUNT_RE.exec(String(f.gets_text || ""));
     if (!g || !t) return null;
     const side = (m, caption) => {
-      const c = m[2] === "NOID" ? "noid" : "eth";
+      const c = coinClassOf(m[2]);
       return H.el("div", { class: `side ${c}` }, H.el("span", { class: "k", text: caption }), H.el("span", { class: "v" }, coinGlyph(c), H.el("span", { class: "num", text: LF() ? LF().groupDec(m[1]) : m[1] }), H.el("span", { class: "tic", text: m[2] })), H.el("span", { class: "on", text: c === "noid" ? "on Parano1d" : "on Ethereum" }));
     };
     return H.el("div", { class: "convert", "aria-hidden": "true" }, side(g, "You give"), H.el("div", { class: "mid" }, H.el("i", {})), side(t, "You get"));
+  }
+
+  /** Clear issuer-risk callout banner rendered above the required approval checkboxes for USDT / USDC swaps. */
+  function issuerRiskBanner(asset) {
+    const issuer = issuerOf(asset) || "The token issuer";
+    return H.el(
+      "p",
+      { class: "attn issuer-risk-banner", role: "note", dataset: { asset } },
+      `${asset} issuer risk: while the swap HTLC contracts have no admin key, ${issuer} holds freeze, blacklist, and upgrade keys on ${asset} and can freeze addresses mid-swap, and ${asset} can lose its $1 peg.`
+    );
   }
 
   /** The history line of an own address (R3) from the swap's `program.payout_history`: null while the history is loading or the program has none (no line is shown). */
@@ -1333,8 +1504,13 @@
       return kids;
     };
     const p = f.payouts;
+    const asset = swapAssetOf(payload);
+    const isErc20 = isErc20Asset(asset);
     if (p) {
-      const mine = f.role === "alice" ? { get: p.eth, getLabel: "Your ETH goes to", getWhat: "your Ethereum address", back: p.noid, backLabel: "Your NOID comes back to", backWhat: "your Parano1d address" } : { get: p.noid, getLabel: "Your NOID goes to", getWhat: "your Parano1d address", back: p.eth, backLabel: "Your ETH comes back to", backWhat: "your Ethereum address" };
+      const mine =
+        f.role === "alice"
+          ? { get: p.eth, getLabel: isErc20 ? `Your ${asset} goes to` : "Your ETH goes to", getWhat: "your Ethereum address", back: p.noid, backLabel: "Your NOID comes back to", backWhat: "your Parano1d address" }
+          : { get: p.noid, getLabel: "Your NOID goes to", getWhat: "your Parano1d address", back: p.eth, backLabel: isErc20 ? `Your ${asset} comes back to` : "Your ETH comes back to", backWhat: "your Ethereum address" };
       if (typeof mine.get === "string" && mine.get) row(mine.getLabel, ...own(mine.get, mine.getWhat, null));
       if (typeof mine.back === "string" && mine.back) row("If the swap stops", ...own(mine.back, mine.backWhat, mine.backLabel));
     }
@@ -1388,11 +1564,14 @@
       }
       box.appendChild(H.el("p", { class: prog ? "plain sr-only" : "plain" }, "You give ", coinSpan(prog ? groupAmt(f.expected_typed) : f.expected_typed), ". You get ", coinSpan(prog ? groupAmt(f.gets_text) : f.gets_text), "."));
     }
+    const asset = swapAssetOf(payload, view);
+    const isErc20 = isErc20Asset(asset);
     const mainnet = prog && isMainnet(payload);
     if (prog) {
       if (lines.length) box.appendChild(H.el("ol", { class: "plain4", "aria-label": "What this approval means" }, ...lines.map((l) => H.el("li", {}, ...l.nodes))));
       // today's three lines, in a fold (every promise of the longer text is kept)
-      box.appendChild(H.el("details", { class: "deposit-details fact-fold how-it-works" }, H.el("summary", { text: "How it works" }), H.el("div", { class: "fold-body" }, ...(AP_INTRO_PROGRAM[f.role] || []).map((l) => H.el("p", { class: "plain", text: l })))));
+      const introLines = (AP_INTRO_PROGRAM[f.role] || []).map((l) => (isErc20 && f.role === "bob" ? l.replace(/\bthe ETH\b/g, `the ${asset}`) : l));
+      box.appendChild(H.el("details", { class: "deposit-details fact-fold how-it-works" }, H.el("summary", { text: "How it works" }), H.el("div", { class: "fold-body" }, ...introLines.map((l) => H.el("p", { class: "plain", text: l })))));
       for (const n of feeLines(f, payload)) box.appendChild(n);
       const mk = mainnet ? marketNode(payload) : null;
       if (mk) box.appendChild(mk);
@@ -1400,12 +1579,15 @@
       if (fx) box.appendChild(fx);
       // Alice asks Bob, before she approves: his program can say it cannot lock today (mainnet only)
       if (mainnet && f.role === "alice") box.appendChild(H.el("p", { class: "plain ask-bob", text: "Bob's program said it can lock today: ask him before you approve." }));
-    } else box.appendChild(H.el("p", { class: "plain", text: (f.wallet ? AP_INTRO_WALLET : AP_INTRO)[f.role] }));
+    } else {
+      const intro = (f.wallet ? AP_INTRO_WALLET : AP_INTRO)[f.role];
+      box.appendChild(H.el("p", { class: "plain", text: isErc20 && f.role === "bob" ? intro.replace(/\bthe ETH\b/g, `the ${asset}`) : intro }));
+    }
     if (f.wallet && !prog) box.appendChild(H.el("p", { class: "plain dim", text: f.role === "alice" ? "A wallet run does not ask the classic funding statement (the wallet holds one funding and the tool refuses a funding another path submitted). It still asks whether Bob's check line matches yours." : f.statements.some((st) => st.id === "alice_check_matches") ? "A wallet run asks three statements: that this computer stays on, that you send no step by hand, and that Alice's check line matches yours." : "A wallet run asks the same two statements as before." }));
     if (!f.can_turn_on) box.appendChild(H.el("p", { class: "attn", text: `The engine does not offer your funding yet. You can turn ${prog ? "automatic steps" : "the autopilot"} on when it does (after Bob's check).` }));
     // R6: before the first mainnet approval of this program version the card of limits and risks stands in place of the statements; "I have read this" is page sequencing only (the server never checks it)
     const limits = mainnet && LT() ? (isLimitsUnread(payload) ? "unread" : (payload.program && payload.program.limits_read === true) || ui.limitsOk === true ? "read" : null) : null;
-    const lf = limits ? limitsFactsOf() : null;
+    const lf = limits ? limitsFactsOf(payload) : null;
     if (limits === "unread") {
       box.appendChild(LT().card(H.el, lf, { level: 3, headingId: "ap-limits-h" }));
       const readBtn = btn(LT().READ_BUTTON, async () => {
@@ -1495,11 +1677,13 @@
     if (prog) {
       // the statements first, then the typed amount with the button beside the field
       if (f.producer_warning) box.appendChild(H.el("p", { class: f.producer_level === "high" || f.producer_level === "unknown" ? "attn producer-warning" : "plain producer-warning", role: "note", text: f.producer_warning }));
+      if (isErc20) box.appendChild(issuerRiskBanner(asset));
       box.appendChild(H.el("div", { class: "stmts" }, ...ticks.map((t) => t.label)));
       box.appendChild(H.el("div", { class: "typed" }, typedLabel, H.el("div", { class: "row" }, input, go)));
     } else {
       box.appendChild(typedLabel);
       box.appendChild(input);
+      if (isErc20) box.appendChild(issuerRiskBanner(asset));
       for (const t of ticks) box.appendChild(t.label);
       box.appendChild(H.el("div", { class: "row" }, go));
     }
@@ -1520,10 +1704,17 @@
     return !!(pr && pr.limits_read === false && ui.limitsOk !== true);
   }
   /** The caps of the card: from the program's own production profile (the form's), else none (the row is left out). */
-  function limitsFactsOf() {
+  function limitsFactsOf(payload) {
     const pr = H.state && H.state.program;
     const p = pr && pr.form && pr.form.profiles && pr.form.profiles.production;
-    return p ? { max_noid: p.max_noid, max_eth: p.max_eth } : {};
+    if (!p) return {};
+    const asset = payload ? swapAssetOf(payload) : "ETH";
+    if (isErc20Asset(asset)) {
+      const sp = p.assets && p.assets[asset];
+      const maxToken = sp && sp.max_amount !== undefined ? Number(sp.max_amount) : undefined;
+      return { max_noid: p.max_noid, max_eth: p.max_eth, ...(Number.isFinite(maxToken) ? { max_token: maxToken } : {}), asset };
+    }
+    return { max_noid: p.max_noid, max_eth: p.max_eth };
   }
 
 
@@ -3007,7 +3198,7 @@ ${entry.command || ""}` : "") }), why };
     fundingBlock,
     banners,
     tick,
-    card: { isBoardRun, checkLineOf, depositCompact, depositWords, depositSeen, fundingRecorded, haveSwapFile, noteOf, fileNote, fileButton: cardFileButton, inviteCodeButton: cardInviteCodeButton, actionButton: cardActionButton, groupAtoms, noidFigure, ethFigure, hhmm, CODE1_IDS, CODE1_ADVICE, SPEND_ORDER, PROGRAM_SAY, hungWarning, pendingLock, message: () => ui.msg },
+    card: { isBoardRun, checkLineOf, depositCompact, depositWords, depositSeen, fundingRecorded, haveSwapFile, noteOf, fileNote, fileButton: cardFileButton, inviteCodeButton: cardInviteCodeButton, actionButton: cardActionButton, groupAtoms, noidFigure, ethFigure, tokenFigure, hhmm, CODE1_IDS, CODE1_ADVICE, SPEND_ORDER, PROGRAM_SAY, hungWarning, pendingLock, message: () => ui.msg },
     program: { isProgram, startKind: programStartKind, startFacts: programStartFacts, steps: programSteps, renderStart: renderProgramStart, hungWarning, TERMINAL_ONLY, PROGRAM_STEPS, PROGRAM_BACKUP, CODE1_ADVICE, firstCard: programFirstCard },
     programFirstCard,
     handoverBlock,
@@ -3015,8 +3206,8 @@ ${entry.command || ""}` : "") }), why };
     fileRow,
     checkLineBlock,
     invitationBlock,
-    depositFigures: { noid: noidFigure, eth: ethFigure },
-    launch: { launchOf, isMainnet, groupsSpan, groupsText, ethTxt, noidTxt, gweiTxt, levelBox, capBelowText, bobStakeText, plainLines, resendCap, isLimitsUnread, limitsFactsOf },
+    depositFigures: { noid: noidFigure, eth: ethFigure, token: tokenFigure },
+    launch: { launchOf, isMainnet, swapAssetOf, groupsSpan, groupsText, ethTxt, noidTxt, gweiTxt, levelBox, capBelowText, bobStakeText, plainLines, resendCap, isLimitsUnread, limitsFactsOf },
     depositTimes: { text: depositTimeText, refresh: refreshDepositTimes },
     amount: { trimZeros, groupAmt },
   };
