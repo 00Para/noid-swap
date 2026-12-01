@@ -1032,7 +1032,7 @@
   }
 
   // ------------------------------------------------------------ where the labels of the picture go (display only)
-  /** The width in px of a label at 12 px: Space Grotesk averages about 6.3 px a character, 6.9 in the medium weight. Wider on purpose: a box may be too wide, never too narrow. */
+  /** The width in px of a label at 12 px: Inter (--sans body face) averages about 6.3 px a character, 6.9 in the medium weight. Wider on purpose: a box may be too wide, never too narrow. */
   const labelWidth = (text, medium) => Math.ceil(String(text).length * (medium ? 6.9 : 6.3)) + 4;
 
   /**

@@ -37,7 +37,7 @@ const PRODUCTION_FEE_DEFAULTS = Object.freeze({ gas_price_gwei: "1", priority_fe
 const PINNED_CONTRACT = Object.freeze({ sepolia: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", rehearsal: null, production: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70" });
 
 // v0.3.0 ERC-20 HTLC frozen constants (must match HTLCPoseidonERC20.sol, swap-cli, live.js, and No1dSwap.github.io/js/invite-codec.js byte-for-byte).
-const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f";
+const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "dc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38";
 const HTLC_POSEIDON_ERC20_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_CODE_HASH_HEX}`;
 const ERC20_MAINNET_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
 // Pinned ERC-20 HTLC contracts: production stays null (fail-closed) until mainnet deployment; sepolia placeholder TODO(sepolia-deploy); rehearsal is supplied per deploy and verified by code hash.

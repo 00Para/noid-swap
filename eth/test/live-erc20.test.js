@@ -9,7 +9,7 @@
  * On each fresh Hardhat chain (after hardhat_reset):
  *   - Account #0 nonce 0 deploys NoReturnToken -> LOCAL_USDT (0x5FbDB2315678afecb367f032d93F642f64180aa3)
  *   - Account #0 nonce 1 deploys MockERC20     -> LOCAL_USDC (0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512)
- *   - Account #0 nonce 2 deploys HTLCPoseidonERC20 (codeHash 0x8826b200...f72c4f)
+ *   - Account #0 nonce 2 deploys HTLCPoseidonERC20 (codeHash 0xdc7dd414...fa1b38)
  */
 const chai = require("chai");
 chai.config.truncateThreshold = 0;
@@ -30,7 +30,7 @@ const { live } = require("./helpers/live-module");
 const HOUR = 3600;
 const GWEI = 10n ** 9n;
 const SCRIPT = path.join(__dirname, "..", "scripts", "live.js");
-const PINNED_ERC20_HASH = "0x8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f";
+const PINNED_ERC20_HASH = "0xdc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38";
 const LOCAL_USDT = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 const LOCAL_USDC = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 

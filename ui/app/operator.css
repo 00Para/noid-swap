@@ -1179,7 +1179,7 @@ body.program.on-practice .foot { display: none; }
 .sc-offer-first { margin-top: 0; margin-bottom: var(--s3); padding: var(--s3); border: 1px solid var(--rule-2); border-left: 3px solid var(--accent, currentColor); border-radius: 6px; }
 .sc-backup { margin-top: var(--s4); padding-top: var(--s3); border-top: 1px solid var(--rule); display: grid; gap: var(--s2); }
 .sc-backup-head { font-family: var(--display); font-size: 14px; font-weight: 600; margin: 0; }
-.sc-backup-msg { font-size: 13px; color: var(--warn); }
+.sc-backup-msg { font-size: 13px; color: var(--due); }
 .pg-restore { display: grid; gap: var(--s3); }
 
 /* ---- v0.3.0 ERC-20 stablecoin assets (USDT / USDC): glyphs, pills, legs, convert blocks, issuer-risk banner, practice asset picker ---- */

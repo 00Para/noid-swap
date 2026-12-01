@@ -655,13 +655,13 @@ pub const HTLC_POSEIDON_V2_CODE_HASH: [u8; 32] = [
     0x29, 0xd5, 0x73, 0x27, 0x93, 0xf0, 0x43, 0xe0, 0x30, 0x25, 0x78, 0x0b, 0xb7, 0x04, 0x3f, 0xf3,
 ];
 
-/// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20.sol` (the artifact's `deployedBytecode`, 16,876 bytes, Hardhat with
-/// solc 0.8.24, optimizer 200, `cancun`), `0x8826b200..72c4f`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
+/// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20.sol` (the artifact's `deployedBytecode`, 16,926 bytes, Hardhat with
+/// solc 0.8.24, optimizer 200, `cancun`), `0xdc7dd414..a1b38`. The code hash for ERC-20 (`usdt` / `usdc`) swaps under the `poseidon` lock
 /// kind (zero constructor args and zero immutables, so runtime bytecode is identical across mainnet, Sepolia and local Hardhat).
 /// A unit test compares it with the local artifact whenever `eth/artifacts` has been compiled.
 pub const HTLC_POSEIDON_ERC20_CODE_HASH: [u8; 32] = [
-    0x88, 0x26, 0xb2, 0x00, 0xd2, 0x8d, 0xae, 0x31, 0x4d, 0x1f, 0x1c, 0x0b, 0x8c, 0x67, 0x55, 0x0d,
-    0x38, 0x29, 0x12, 0x69, 0x90, 0x66, 0xf4, 0x5b, 0x76, 0xed, 0x7b, 0x3c, 0xe3, 0xf7, 0x2c, 0x4f,
+    0xdc, 0x7d, 0xd4, 0x14, 0x70, 0x60, 0x3b, 0x2a, 0xe7, 0xca, 0x1c, 0x8c, 0xc5, 0x6f, 0x63, 0xa4,
+    0x31, 0x5e, 0xf3, 0x15, 0x68, 0xef, 0x1b, 0x5e, 0x2e, 0xa4, 0x38, 0x2a, 0xac, 0xfa, 0x1b, 0x38,
 ];
 
 /// The code hash a swap file of this `(lock_kind, asset)` pair must pin.
@@ -1296,7 +1296,7 @@ mod tests {
         let artifact: serde_json::Value = serde_json::from_str(&text).expect("artifact is JSON");
         let code = artifact["deployedBytecode"].as_str().expect("artifact has deployedBytecode");
         let bytes = hex::decode(code.trim_start_matches("0x")).expect("deployedBytecode is hex");
-        assert_eq!(bytes.len(), 16_876);
+        assert_eq!(bytes.len(), 16_926);
         assert_eq!(
             crate::watch::eth::keccak256(&bytes),
             HTLC_POSEIDON_ERC20_CODE_HASH,
@@ -1304,7 +1304,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH),
-            "8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f"
+            "dc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38"
         );
         assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_CODE_HASH);
         assert_ne!(HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH);

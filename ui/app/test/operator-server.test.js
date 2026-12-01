@@ -261,3 +261,56 @@ test("static typography integrity: all three woff2 fonts referenced in operator.
   assert.match(css, /\.pg-brand \.wordmark\s*\{[^}]*var\(--display\)/);
   assert.match(css, /\.sc-head\s*\{[^}]*var\(--display\)/);
 });
+
+test("in-memory font route handler (zero sockets): serves InterVariable.woff2 (200, font/woff2, 352240 bytes) and refuses Inter-OFL.txt (404)", async () => {
+  const server = createServer({ ...BASE, runDirs: [] });
+  const [handler] = server.listeners("request");
+  assert.equal(typeof handler, "function", "createServer must register a request handler");
+
+  async function invokeGet(urlPath) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let status = null;
+      let headers = {};
+      const req = {
+        method: "GET",
+        url: urlPath,
+        headers: { host: "127.0.0.1:8787" },
+        socket: { localPort: 8787 },
+      };
+      const res = {
+        writeHead(code, hdrs) {
+          status = code;
+          headers = Object.fromEntries(Object.entries(hdrs || {}).map(([k, v]) => [k.toLowerCase(), v]));
+        },
+        write(chunk) {
+          if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        },
+        end(chunk) {
+          if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          resolve({ status, headers, body: Buffer.concat(chunks) });
+        },
+      };
+      Promise.resolve(handler(req, res)).catch(reject);
+    });
+  }
+
+  const inter = await invokeGet("/fonts/InterVariable.woff2");
+  assert.equal(inter.status, 200);
+  assert.equal(inter.headers["content-type"], "font/woff2");
+  assert.equal(inter.body.length, 352240);
+  assert.deepEqual(inter.body, fs.readFileSync(path.join(APP, "fonts", "InterVariable.woff2")));
+
+  const grotesk = await invokeGet("/fonts/SpaceGrotesk-wght.woff2");
+  assert.equal(grotesk.status, 200);
+  assert.equal(grotesk.headers["content-type"], "font/woff2");
+
+  const mono = await invokeGet("/fonts/JetBrainsMono-wght.woff2");
+  assert.equal(mono.status, 200);
+  assert.equal(mono.headers["content-type"], "font/woff2");
+
+  for (const denied of ["/fonts/Inter-OFL.txt", "/fonts/README.md", "/fonts/", "/fonts/..%2Fserver.js"]) {
+    const r = await invokeGet(denied);
+    assert.equal(r.status, 404, `${denied} must return 404`);
+  }
+});

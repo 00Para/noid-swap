@@ -22,7 +22,7 @@ const path = require("path");
 const { keccak256 } = require("../../ui/app/lib/keccak.js");
 
 const POSEIDON_V2_PIN = "f510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3";
-const POSEIDON_ERC20_PIN = "8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f";
+const POSEIDON_ERC20_PIN = "dc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38";
 
 const ARTIFACTS = [
   { constant: "HTLC_CODE_HASH", file: path.join("contracts", "HTLC.sol", "HTLC.json"), name: "HTLC" },

@@ -160,7 +160,7 @@ contract HTLCPoseidonERC20 {
      *         until `timelock`. Caller must approve this contract for at least `amount` first.
      * @param lockAddr Parano1d address Addr(s) of the 32-byte secret.
      * @param timelock Absolute Unix timestamp; must be strictly in the future.
-     * @param receiver Fixed payee on claim (cannot be zero or this contract).
+     * @param receiver Fixed payee on claim (cannot be zero, this contract, or the token).
      * @param token    Allowlisted ERC-20 token address for the current chain.
      * @param amount   Token amount in smallest units (must be > 0).
      * @return lockId  Identifier of the new lock.
@@ -176,6 +176,7 @@ contract HTLCPoseidonERC20 {
         if (receiver == address(0)) revert ZeroReceiver();
         if (receiver == address(this)) revert InvalidReceiver();
         if (!isAllowedToken(token)) revert TokenNotAllowed();
+        if (receiver == token) revert InvalidReceiver();
         if (timelock <= block.timestamp) revert TimelockNotInFuture();
 
         lockId = computeLockId(msg.sender, receiver, token, amount, lockAddr, timelock);

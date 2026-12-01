@@ -5,7 +5,7 @@ Three font files, unmodified, each under the SIL Open Font License 1.1 (the lice
 
 | File | Typeface | Upstream | Commit / Release | Upstream path | SHA-256 |
 |---|---|---|---|---|---|
-| `InterVariable.woff2` | Inter v4.1 (variable weight) | `https://github.com/rsms/inter` | `v4.1` (`Inter-4.1.zip` SHA-256 `9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`) | `InterVariable.woff2` (in `Inter-4.1.zip`) | `693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3` |
+| `InterVariable.woff2` | Inter v4.1 (variable weight) | `https://github.com/rsms/inter` | `v4.1` (`Inter-4.1.zip` SHA-256 `9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`) | `web/InterVariable.woff2` (in `Inter-4.1.zip`) | `693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3` |
 | `SpaceGrotesk-wght.woff2` | Space Grotesk (variable weight) | `https://github.com/floriankarsten/space-grotesk` | `03507d024a01282884232081fc6011c09ff4e849` | `fonts/woff2/SpaceGrotesk[wght].woff2` | `8e085aa438094f11487a836652edd5c054fa6a96f63fc7c282105ee3a4b08c07` |
 | `JetBrainsMono-wght.woff2` | JetBrains Mono (variable weight) | `https://github.com/JetBrains/JetBrainsMono` | `19371302b95d218af43299bce79ddbddd0bc364d` | `fonts/webfonts/JetBrainsMono[wght].woff2` | `31ec365b93e4bad6f202ce23352a56d01ca4462b2afc782ed2cf6fa42ca9ac0e` |
 

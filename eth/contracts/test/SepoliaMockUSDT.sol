@@ -28,6 +28,20 @@ contract SepoliaMockUSDT {
     }
 
     /**
+     * @notice Mainnet-Tether safety-view ABI parity: mock token is never paused.
+     */
+    function paused() external pure returns (bool) {
+        return false;
+    }
+
+    /**
+     * @notice Mainnet-Tether safety-view ABI parity: mock token never blacklists addresses.
+     */
+    function isBlackListed(address) external pure returns (bool) {
+        return false;
+    }
+
+    /**
      * @notice Mint `amount` test USDT base units (6 decimals) to `to`. Owner-only.
      */
     function mint(address to, uint256 amount) external {

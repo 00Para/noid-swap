@@ -74,7 +74,7 @@ const REHEARSAL_USDC = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 const SEPOLIA_ERC20_HTLC = "0x5E9011A00000000000000000000000000000E2C0";
 const SEPOLIA_NATIVE_HTLC = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
 const MAINNET_NATIVE_HTLC = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
-const ERC20_CODE_HASH = "0x8826b200d28dae314d1f1c0b8c67550d382912699066f45b76ed7b3ce3f72c4f";
+const ERC20_CODE_HASH = "0xdc7dd41470603b2ae7ca1c8cc56f63a4315ef31568ef1b5e2ea4382aacfa1b38";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "no1d-erc20-"));
 
@@ -206,9 +206,11 @@ test("no1dinv1: v: 2 invitations build/parse/encodeCode/parseCode + byte-for-byt
     assert.equal(decoded.ok, true);
     assert.deepEqual(decoded.fields, parsed.fields);
 
-    // Byte-for-byte parity against No1dSwap.github.io/js/invite-codec.js when present
-    const codecPath = "/Users/cash/No1dSwap.github.io/js/invite-codec.js";
-    if (fs.existsSync(codecPath)) {
+    // Byte-for-byte parity against No1dSwap.github.io/js/invite-codec.js when NOID_SITE_REPO is explicitly set
+    const codecPath = process.env.NOID_SITE_REPO
+      ? path.join(path.resolve(process.env.NOID_SITE_REPO), "js", "invite-codec.js")
+      : null;
+    if (codecPath && fs.existsSync(codecPath)) {
       const codec = await import(pathToFileURL(codecPath).href);
       assert.deepEqual([...codec.KEYS_V2], [...invitation.KEYS_V2]);
       assert.equal(codec.ERC20_HTLC_CODE_HASH, swapform.HTLC_POSEIDON_ERC20_CODE_HASH);

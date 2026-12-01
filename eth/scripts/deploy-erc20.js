@@ -14,13 +14,16 @@
  *   - Never logs private keys and never reads wallet/secret stores.
  *
  * Subcommands:
- *   deploy-mock-usdt --rpc <url> [--key-stdin] [--from <EIP55>] [--artifacts <dir>] [--dry-run]
- *   repin-sepolia    [--usdt <EIP55>] [--htlc <EIP55>] [--code-hash <0x64hex>]
- *                    --repo <dir> [--site-repo <dir>] [--write]
+ *   deploy-mock-usdt --rpc <url> [--key-stdin] [--from <EIP55>] [--artifacts <dir>] [--repo <dir>]
+ *                    [--chain-id <id>] [--dry-run]
+ *   repin-sepolia    [--usdt <EIP55>] [--htlc <EIP55>] [--code-hash <0x64hex>] [--code-bytes <N>]
+ *                    --repo <dir> [--site-repo <dir>] [--artifacts <dir>] [--write | --dry-run]
  *   deploy-htlc      --rpc <url> [--key-stdin] [--from <EIP55>] [--artifacts <dir>]
- *                    [--repo <dir>] [--params <file>] [--dry-run] [--mainnet] [--allow-placeholder]
+ *                    [--repo <dir>] [--params <file>] [--chain-id <id>] [--dry-run] [--mainnet]
+ *                    [--allow-placeholder]
  *   canary           --rpc <url> --htlc <EIP55> --token <EIP55> [--key-stdin]
  *                    [--amount <baseUnits>] [--mint] [--timelock-secs <secs>]
+ *                    [--repo <dir>] [--params <file>] [--chain-id <id>]
  */
 
 const crypto = require("crypto");
@@ -48,11 +51,15 @@ const CANONICAL_TOKENS = Object.freeze({
 });
 
 const CANARY_CLAIM_GAS_LIMIT = 800_000n;
+const CANARY_PREAPPROVE_NEWLOCK_GAS_EST = 250_000n;
+const CANARY_APPROVE_FALLBACK_GAS_EST = 70_000n;
 const DEFAULT_CANARY_AMOUNT = 1_000_000n; // 1.000000 USDT/USDC (6 decimals)
 const DEFAULT_CANARY_TIMELOCK_SECS = 3600;
 const MIN_CANARY_TIMELOCK_SECS = 60;
+const MAX_CONTRACT_CODE_BYTES = 24_576; // EIP-170 runtime bytecode size limit
 
 const FORBIDDEN_KEY_FLAGS = Object.freeze(["--key", "--private-key", "--privkey"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 const DEFAULT_REPO_DIR = path.resolve(__dirname, "..", "..");
 const DEFAULT_ARTIFACTS_DIR = path.resolve(__dirname, "..", "artifacts");
@@ -135,24 +142,59 @@ function validatePrivateKeyHex(raw) {
 function readStreamText(stream) {
   return new Promise((resolve, reject) => {
     let data = "";
-    stream.setEncoding("utf8");
-    stream.on("data", (chunk) => {
+    let settled = false;
+    const cleanup = () => {
+      if (typeof stream.removeListener === "function") {
+        stream.removeListener("data", onData);
+        stream.removeListener("end", onEnd);
+        stream.removeListener("error", onError);
+      }
+    };
+    const finishReject = (err, destroyStream = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (destroyStream && typeof stream.destroy === "function") {
+        stream.destroy();
+      }
+      reject(err);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
       data += chunk;
       if (data.length > 4096) {
-        reject(new Error("Stdin key input exceeded 4096 bytes"));
+        data = "";
+        finishReject(new Error("Stdin key input exceeded 4096 bytes"), true);
       }
-    });
-    stream.on("end", () => resolve(data));
-    stream.on("error", (err) => reject(err));
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(data);
+    };
+    const onError = (err) => finishReject(err, false);
+
+    if (typeof stream.setEncoding === "function") {
+      stream.setEncoding("utf8");
+    }
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
   });
 }
 
 /**
  * Load deployer private key strictly from --key-stdin or NOID_DEPLOY_PRIVATE_KEY.
- * Never reads wallet/secret stores or CLI flags.
+ * Never reads wallet/secret stores or CLI flags. Refuses interactive TTY input.
  */
 async function readPrivateKey({ keyStdin = false, env = process.env, stdin = process.stdin } = {}) {
   if (keyStdin) {
+    if (stdin && stdin.isTTY === true) {
+      throw new Error(
+        "Refusing --key-stdin on an interactive terminal: pipe key via stdin, never type into a TTY"
+      );
+    }
     const raw = await readStreamText(stdin);
     const firstLine = raw
       .split(/\r?\n/)
@@ -170,6 +212,80 @@ async function readPrivateKey({ keyStdin = false, env = process.env, stdin = pro
   throw new Error(
     "Missing deployer private key: pass --key-stdin (preferred) or set NOID_DEPLOY_PRIVATE_KEY"
   );
+}
+
+/**
+ * Validate RPC URL strictly:
+ *  - Rejects control chars and whitespace.
+ *  - Requires https:// for all non-loopback hosts.
+ *  - Allows http:// ONLY for 127.0.0.1, localhost, or [::1].
+ */
+function validateRpcUrl(raw) {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new Error("Invalid RPC URL: expected non-empty URL string");
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(raw)) {
+    throw new Error("Invalid RPC URL: control characters and whitespace are forbidden");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("Invalid RPC URL: failed to parse URL");
+  }
+  if (!parsed.hostname) {
+    throw new Error("Invalid RPC URL: missing hostname");
+  }
+  if (parsed.protocol === "https:") {
+    return raw;
+  }
+  if (parsed.protocol === "http:") {
+    const host = parsed.hostname.toLowerCase();
+    if (LOOPBACK_HOSTS.has(host)) {
+      return raw;
+    }
+    throw new Error(
+      `Refusing plaintext http:// RPC URL for non-loopback host (${host}); require https:// (http:// is allowed only for 127.0.0.1, localhost, or [::1])`
+    );
+  }
+  throw new Error(
+    `Unsupported RPC URL protocol (${parsed.protocol}): expected https:// (or http:// for loopback only)`
+  );
+}
+
+/** Redact URL credentials/API paths/queries and >=64-hex substrings before printing to stderr. */
+function redactSensitiveText(text) {
+  let out = String(text === undefined || text === null ? "" : text);
+  // 1. Redact URL credentials, non-root paths (Infura/Alchemy/QuickNode keys), queries, and fragments.
+  out = out.replace(
+    /\b(https?|wss?):\/\/([^\s/@]+@)?([^\s/?#:]+(?::\d+)?)((?:\/[^\s?#"'`)]*)?)(\?[^\s#"'`)]*)?(#[^\s"'`)]*)?/gi,
+    (_, scheme, userinfo, hostPort, pathname, query, hash) => {
+      const userPart = userinfo ? "<redacted>@" : "";
+      const hasPath = pathname && pathname !== "/";
+      const pathPart = hasPath ? "/<redacted>" : pathname || "";
+      const queryPart = query ? "?<redacted>" : "";
+      const hashPart = hash ? "#<redacted>" : "";
+      return `${scheme}://${userPart}${hostPort}${pathPart}${queryPart}${hashPart}`;
+    }
+  );
+  // 2. Redact 64+ hex substrings (private keys, secrets, claim calldata containing preimages).
+  out = out.replace(/(?<![0-9a-fA-F])(?:0x)?[0-9a-fA-F]{64,}(?![0-9a-fA-F])/g, "<redacted-hex>");
+  return out;
+}
+
+/** Redact unknown/unexpected CLI arguments containing '=' or >=32 hex chars. */
+function sanitizeUnknownArg(arg) {
+  const s = String(arg);
+  const eqIdx = s.indexOf("=");
+  if (eqIdx >= 0) {
+    const name = s.slice(0, eqIdx);
+    if (/[0-9a-fA-F]{32,}/.test(name)) return "<redacted>";
+    return `${name}=<redacted>`;
+  }
+  if (/[0-9a-fA-F]{32,}/.test(s)) {
+    return "<redacted>";
+  }
+  return s;
 }
 
 /** Strict EIP-55 checksum validator. Rejects ZeroAddress and optionally Sepolia placeholders. */
@@ -333,6 +449,96 @@ function detectSepoliaPlaceholder({ artifact, contractSourcePath = null }) {
   };
 }
 
+function formatCommaInt(n) {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function formatRustInt(n) {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, "_");
+}
+
+function assertArtifactFresh(artifactPath, sourcePaths) {
+  const artStat = fs.statSync(artifactPath);
+  for (const srcPath of sourcePaths) {
+    if (!srcPath || !fs.existsSync(srcPath)) continue;
+    const srcStat = fs.statSync(srcPath);
+    if (srcStat.mtimeMs > artStat.mtimeMs) {
+      throw new Error(
+        `Stale compiled artifact: ${path.basename(srcPath)} is newer than ${path.basename(artifactPath)}. Run 'npx hardhat compile' in eth/ before deploying.`
+      );
+    }
+  }
+}
+
+function assertTxReceipt(receipt, label) {
+  if (!receipt || receipt.status !== 1) {
+    const statusDesc = receipt ? String(receipt.status) : "null";
+    const hashDesc = receipt && receipt.hash ? ` (tx ${receipt.hash})` : "";
+    throw new Error(`${label} failed on-chain: expected receipt.status === 1, got ${statusDesc}${hashDesc}`);
+  }
+  return receipt;
+}
+
+function assertExpectedChainId(actualChainId, expectedChainId) {
+  if (expectedChainId === null || expectedChainId === undefined) return;
+  const expected = parsePositiveBigInt(expectedChainId, "--chain-id");
+  if (actualChainId !== expected) {
+    throw new Error(`Chain ID mismatch: --chain-id expected ${expected}, but RPC returned ${actualChainId}`);
+  }
+}
+
+async function resolveDeployerAddress(signer, fromAddress) {
+  if (signer && fromAddress) {
+    const signerAddr = ethers.getAddress(await signer.getAddress());
+    const expectedFrom = assertStrictEip55Address(fromAddress, "--from");
+    if (signerAddr !== expectedFrom) {
+      throw new Error(`--from (${expectedFrom}) does not match signer address (${signerAddr})`);
+    }
+    return signerAddr;
+  }
+  if (signer) {
+    return ethers.getAddress(await signer.getAddress());
+  }
+  return assertStrictEip55Address(fromAddress, "--from");
+}
+
+function writeFileStagedTemp(targetPath, content) {
+  const dir = path.dirname(targetPath);
+  const base = path.basename(targetPath);
+  const suffix = crypto.randomBytes(6).toString("hex");
+  const tmpPath = path.join(dir, `.${base}.repin-${process.pid}-${suffix}.tmp`);
+  let mode = 0o644;
+  try {
+    mode = fs.statSync(targetPath).mode & 0o777;
+  } catch {
+    // default mode
+  }
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, "wx", mode);
+    fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    return tmpPath;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error on failure path
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error if temp file was never created
+    }
+    throw err;
+  }
+}
+
 function isLocalChain(chainId) {
   return chainId === CHAIN_HARDHAT || chainId === CHAIN_LOCAL_ALT;
 }
@@ -346,11 +552,20 @@ async function deployMockUsdt({
   signer = null,
   fromAddress = null,
   artifactsDir = DEFAULT_ARTIFACTS_DIR,
+  repoDir = DEFAULT_REPO_DIR,
+  expectedChainId = null,
+  mainnet = false,
   dryRun = false,
 }) {
   if (!provider) throw new Error("deploy-mock-usdt requires a provider (--rpc)");
+  if (mainnet) {
+    throw new Error(
+      "SepoliaMockUSDT is TESTNET ONLY and unconditionally refuses Ethereum mainnet (--mainnet is forbidden)"
+    );
+  }
   const network = await provider.getNetwork();
   const chainId = BigInt(network.chainId);
+  assertExpectedChainId(chainId, expectedChainId);
 
   // Unconditionally refuse Ethereum Mainnet even if --mainnet is passed.
   if (chainId === CHAIN_MAINNET) {
@@ -368,10 +583,11 @@ async function deployMockUsdt({
     artifactsDir,
     path.join("contracts", "test", "SepoliaMockUSDT.sol", "SepoliaMockUSDT.json")
   );
+  assertArtifactFresh(artifact.artifactPath, [
+    path.join(repoDir, "eth", "contracts", "test", "SepoliaMockUSDT.sol"),
+  ]);
 
-  const deployer = signer
-    ? ethers.getAddress(await signer.getAddress())
-    : assertStrictEip55Address(fromAddress, "--from");
+  const deployer = await resolveDeployerAddress(signer, fromAddress);
 
   if (dryRun) {
     const nonce = await provider.getTransactionCount(deployer);
@@ -400,8 +616,13 @@ async function deployMockUsdt({
   if (!deployTx) {
     throw new Error("SepoliaMockUSDT deployment returned no transaction handle");
   }
-  const receipt = await deployTx.wait();
+  const receipt = assertTxReceipt(await deployTx.wait(), "SepoliaMockUSDT deployment");
   const address = ethers.getAddress(await contract.getAddress());
+  if (!receipt.contractAddress || ethers.getAddress(receipt.contractAddress) !== address) {
+    throw new Error(
+      `Post-deploy check failed: receipt.contractAddress (${receipt.contractAddress || "null"}) does not match contract address (${address})`
+    );
+  }
 
   // Fail-closed post-deploy verification.
   const code = await provider.getCode(address);
@@ -464,7 +685,7 @@ function replaceExact(text, regex, replacer, expectedCount, description) {
 
 const wrapReplace = (val) => (_, pre, post) => `${pre}${val}${post}`;
 
-function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash }) {
+function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash, codeBytes = null }) {
   // Ordered map: absolutePath -> { absPath, relPath, repoLabel, original, current, edits, checkUsdtResidual, checkHtlcResidual }
   const files = new Map();
 
@@ -660,6 +881,15 @@ function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash }) {
     // 1. swap-cli/src/params.rs
     {
       const f = openTarget(repoDir, path.join("swap-cli", "src", "params.rs"), "repo");
+      if (codeBytes !== null) {
+        f.current = replaceExact(
+          f.current,
+          /(HTLCPoseidonERC20\.sol` \(the artifact's `deployedBytecode`, )[0-9,]+( bytes, Hardhat with)/g,
+          wrapReplace(formatCommaInt(codeBytes)),
+          1,
+          "swap-cli/src/params.rs HTLC_POSEIDON_ERC20_CODE_HASH doc byte length"
+        );
+      }
       f.current = replaceExact(
         f.current,
         /(solc 0\.8\.24, optimizer 200, `cancun`\), `)0x[0-9a-fA-F]{8}\.\.[0-9a-fA-F]{5}(`\. The code hash for ERC-20)/g,
@@ -685,6 +915,15 @@ function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash }) {
         1,
         "swap-cli/src/params.rs HTLC_POSEIDON_ERC20_CODE_HASH [u8; 32]"
       );
+      if (codeBytes !== null) {
+        f.current = replaceExact(
+          f.current,
+          /(assert_eq!\(bytes\.len\(\),\s*)[0-9_]+(\);\r?\n[ \t]*assert_eq!\(\r?\n[ \t]*crate::watch::eth::keccak256\(&bytes\),\r?\n[ \t]*HTLC_POSEIDON_ERC20_CODE_HASH,)/g,
+          wrapReplace(formatRustInt(codeBytes)),
+          1,
+          "swap-cli/src/params.rs HTLC_POSEIDON_ERC20_CODE_HASH unit test byte length"
+        );
+      }
       f.current = replaceExact(
         f.current,
         /(assert_eq!\(\s*hex::encode\(HTLC_POSEIDON_ERC20_CODE_HASH\),\s*")[0-9a-fA-F]{64}("\s*\);)/g,
@@ -692,7 +931,11 @@ function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash }) {
         1,
         "swap-cli/src/params.rs HTLC_POSEIDON_ERC20_CODE_HASH unit test"
       );
-      f.edits.push(`HTLC_POSEIDON_ERC20_CODE_HASH ([u8; 32] + doc + test) -> ${codeHash}`);
+      f.edits.push(
+        codeBytes !== null
+          ? `HTLC_POSEIDON_ERC20_CODE_HASH ([u8; 32] + doc + test + ${codeBytes} bytes) -> ${codeHash}`
+          : `HTLC_POSEIDON_ERC20_CODE_HASH ([u8; 32] + doc + test) -> ${codeHash}`
+      );
     }
 
     // 2. desktop/scripts/codehash-check.js
@@ -777,7 +1020,20 @@ function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash }) {
       f.edits.push(`PINNED_ERC20_CODE_HASH -> ${codeHash}`);
     }
 
-    // 8. Optional --site-repo
+    // 8. eth/test/deploy-erc20.test.js
+    {
+      const f = openTarget(repoDir, path.join("eth", "test", "deploy-erc20.test.js"), "repo");
+      f.current = replaceExact(
+        f.current,
+        /(const PINNED_ERC20_CODE_HASH\s*=\s*")0x[0-9a-fA-F]{64}(";)/g,
+        wrapReplace(codeHash),
+        1,
+        "eth/test/deploy-erc20.test.js PINNED_ERC20_CODE_HASH"
+      );
+      f.edits.push(`PINNED_ERC20_CODE_HASH -> ${codeHash}`);
+    }
+
+    // 9. Optional --site-repo
     if (siteRepoDir) {
       const codec = openTarget(siteRepoDir, path.join("js", "invite-codec.js"), "site-repo");
       codec.current = replaceExact(
@@ -838,12 +1094,12 @@ function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash }) {
     if (siteRepoDir) {
       const codec = openTarget(siteRepoDir, path.join("js", "invite-codec.js"), "site-repo");
       codec.current = codec.current.replace(
-        /^[ \t]*\/\/ TODO\(sepolia-deploy\):[^\r\n]*\r?\n(?=[ \t]*pinnedErc20Contract:\s*"0x[0-9a-fA-F]{40}",)/m,
-        ""
+        /(sepolia:\s*Object\.freeze\(\{[\s\S]{0,400}?)[ \t]*\/\/ TODO\(sepolia-deploy\):[^\r\n]*\r?\n(?=[ \t]*pinnedErc20Contract:\s*"0x[0-9a-fA-F]{40}",)/,
+        "$1"
       );
       codec.current = replaceExact(
         codec.current,
-        /([ \t]*pinnedErc20Contract:\s*")0x[0-9a-fA-F]{40}(",)/g,
+        /(sepolia:\s*Object\.freeze\(\{[\s\S]{0,400}?pinnedErc20Contract:\s*")0x[0-9a-fA-F]{40}(",)/g,
         wrapReplace(htlc),
         1,
         "site-repo js/invite-codec.js NETWORK_SPECS.sepolia.pinnedErc20Contract"
@@ -893,8 +1149,10 @@ function repinSepolia({
   usdt = null,
   htlc = null,
   codeHash = null,
+  codeBytes = null,
   repoDir = DEFAULT_REPO_DIR,
   siteRepoDir = null,
+  artifactsDir = null,
   write = false,
 }) {
   if (!usdt && !htlc && !codeHash) {
@@ -911,6 +1169,19 @@ function repinSepolia({
   }
   const validCodeHash = codeHash ? assertCodeHash32(codeHash, "--code-hash") : null;
 
+  let effectiveCodeBytes = null;
+  if (codeBytes !== null && codeBytes !== undefined) {
+    if (!validCodeHash) {
+      throw new Error("--code-bytes requires --code-hash");
+    }
+    effectiveCodeBytes = parsePositiveInt(codeBytes, "--code-bytes", 1);
+    if (effectiveCodeBytes > MAX_CONTRACT_CODE_BYTES) {
+      throw new Error(
+        `--code-bytes (${effectiveCodeBytes}) exceeds EIP-170 max runtime bytecode size (${MAX_CONTRACT_CODE_BYTES})`
+      );
+    }
+  }
+
   const resolvedRepo = path.resolve(repoDir);
   if (!fs.existsSync(resolvedRepo) || !fs.statSync(resolvedRepo).isDirectory()) {
     throw new Error(`--repo directory does not exist: ${resolvedRepo}`);
@@ -920,15 +1191,35 @@ function repinSepolia({
     throw new Error(`--site-repo directory does not exist: ${resolvedSiteRepo}`);
   }
 
+  if (validCodeHash) {
+    const resolvedArtifacts = artifactsDir ? path.resolve(artifactsDir) : path.join(resolvedRepo, "eth", "artifacts");
+    const htlcArtifactRel = path.join("contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json");
+    const htlcArtifactAbs = path.join(resolvedArtifacts, htlcArtifactRel);
+    if (fs.existsSync(htlcArtifactAbs)) {
+      const art = loadArtifact(resolvedArtifacts, htlcArtifactRel);
+      if (art.runtimeCodeHash === validCodeHash) {
+        const artByteLen = (art.deployedBytecode.length - 2) / 2;
+        if (effectiveCodeBytes !== null && effectiveCodeBytes !== artByteLen) {
+          throw new Error(
+            `--code-bytes (${effectiveCodeBytes}) does not match compiled artifact deployedBytecode length (${artByteLen}) for ${validCodeHash}`
+          );
+        }
+        effectiveCodeBytes = artByteLen;
+      }
+    }
+  }
+
   const planned = planRepoEdits({
     repoDir: resolvedRepo,
     siteRepoDir: resolvedSiteRepo,
     usdt: validUsdt,
     htlc: validHtlc,
     codeHash: validCodeHash,
+    codeBytes: effectiveCodeBytes,
   });
 
   const summaryFiles = [];
+  const toWrite = [];
   let updatedCount = 0;
   let unchangedCount = 0;
 
@@ -936,9 +1227,7 @@ function repinSepolia({
     const changed = entry.current !== entry.original;
     if (changed) {
       updatedCount += 1;
-      if (write) {
-        fs.writeFileSync(entry.absPath, entry.current, "utf8");
-      }
+      toWrite.push(entry);
     } else {
       unchangedCount += 1;
     }
@@ -950,11 +1239,38 @@ function repinSepolia({
     });
   }
 
+  if (write && toWrite.length > 0) {
+    // Stage and fsync all same-directory temp files BEFORE renaming any target file (H-4).
+    const staged = [];
+    try {
+      for (const entry of toWrite) {
+        const tmpPath = writeFileStagedTemp(entry.absPath, entry.current);
+        staged.push({ tmpPath, targetPath: entry.absPath, renamed: false });
+      }
+      for (const item of staged) {
+        fs.renameSync(item.tmpPath, item.targetPath);
+        item.renamed = true;
+      }
+    } catch (err) {
+      for (const item of staged) {
+        if (!item.renamed) {
+          try {
+            fs.unlinkSync(item.tmpPath);
+          } catch {
+            // best-effort cleanup of temp file
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
   return {
     mode: write ? "write" : "dry-run",
     usdt: validUsdt,
     htlc: validHtlc,
     codeHash: validCodeHash,
+    codeBytes: effectiveCodeBytes,
     repoDir: resolvedRepo,
     siteRepoDir: resolvedSiteRepo,
     updatedCount,
@@ -974,6 +1290,7 @@ async function deployHtlc({
   artifactsDir = DEFAULT_ARTIFACTS_DIR,
   repoDir = DEFAULT_REPO_DIR,
   paramsPath = null,
+  expectedChainId = null,
   dryRun = false,
   mainnet = false,
   allowPlaceholder = false,
@@ -981,7 +1298,13 @@ async function deployHtlc({
   if (!provider) throw new Error("deploy-htlc requires a provider (--rpc)");
   const network = await provider.getNetwork();
   const chainId = BigInt(network.chainId);
+  assertExpectedChainId(chainId, expectedChainId);
 
+  if (mainnet && chainId !== CHAIN_MAINNET) {
+    throw new Error(
+      `--mainnet was specified, but RPC returned chainId ${chainId} (expected Ethereum mainnet chainId 1)`
+    );
+  }
   if (chainId === CHAIN_MAINNET && !mainnet) {
     throw new Error("Refusing Ethereum mainnet (chainId 1) HTLCPoseidonERC20 deploy without explicit --mainnet");
   }
@@ -997,6 +1320,10 @@ async function deployHtlc({
   );
 
   const contractSourcePath = path.join(repoDir, "eth", "contracts", "HTLCPoseidonERC20.sol");
+  assertArtifactFresh(artifact.artifactPath, [
+    contractSourcePath,
+    path.join(repoDir, "eth", "contracts", "Poseidon2b.sol"),
+  ]);
   const placeholder = detectSepoliaPlaceholder({ artifact, contractSourcePath });
 
   if ((chainId === CHAIN_SEPOLIA || chainId === CHAIN_MAINNET) && placeholder.hasPlaceholder && !allowPlaceholder) {
@@ -1017,9 +1344,22 @@ async function deployHtlc({
     );
   }
 
-  const deployer = signer
-    ? ethers.getAddress(await signer.getAddress())
-    : assertStrictEip55Address(fromAddress, "--from");
+  // Pre-deploy Sepolia bytecode check (M-7): confirm compiled bytecode actually contains params.sepoliaUsdt.
+  if (chainId === CHAIN_SEPOLIA && !allowPlaceholder) {
+    const deployedLower = artifact.deployedBytecode.toLowerCase();
+    const expectedUsdtHex = params.sepoliaUsdt.slice(2).toLowerCase();
+    const compactUsdtHex = expectedUsdtHex.replace(/^(?:00)+/, "");
+    const foundInBytecode =
+      deployedLower.includes(expectedUsdtHex) ||
+      (compactUsdtHex.length >= 32 && deployedLower.includes(compactUsdtHex));
+    if (!foundInBytecode) {
+      throw new Error(
+        `Pre-deploy check failed: compiled HTLCPoseidonERC20 deployedBytecode does not embed params.rs SEPOLIA_USDT (${params.sepoliaUsdt}). Re-pin and recompile before deploying to Sepolia.`
+      );
+    }
+  }
+
+  const deployer = await resolveDeployerAddress(signer, fromAddress);
 
   if (dryRun) {
     const nonce = await provider.getTransactionCount(deployer);
@@ -1050,8 +1390,13 @@ async function deployHtlc({
   if (!deployTx) {
     throw new Error("HTLCPoseidonERC20 deployment returned no transaction handle");
   }
-  const receipt = await deployTx.wait();
+  const receipt = assertTxReceipt(await deployTx.wait(), "HTLCPoseidonERC20 deployment");
   const address = ethers.getAddress(await contract.getAddress());
+  if (!receipt.contractAddress || ethers.getAddress(receipt.contractAddress) !== address) {
+    throw new Error(
+      `Post-deploy check failed: receipt.contractAddress (${receipt.contractAddress || "null"}) does not match contract address (${address})`
+    );
+  }
 
   // Post-deploy verification 1: runtime bytecode hash matches compiled artifact.
   const onchainCode = await provider.getCode(address);
@@ -1141,12 +1486,24 @@ async function runCanary({
   amount = DEFAULT_CANARY_AMOUNT,
   mint = false,
   timelockSecs = DEFAULT_CANARY_TIMELOCK_SECS,
+  expectedChainId = null,
+  mainnet = false,
+  repoDir = DEFAULT_REPO_DIR,
+  paramsPath = null,
+  skipCodeHashCheck = false,
+  stderr = process.stderr,
 }) {
   if (!provider) throw new Error("canary requires a provider (--rpc)");
   if (!signer) throw new Error("canary requires a signer (--key-stdin or NOID_DEPLOY_PRIVATE_KEY)");
+  if (mainnet) {
+    throw new Error(
+      "canary self-test is TESTNET/LOCAL ONLY and unconditionally refuses Ethereum mainnet (--mainnet is forbidden)"
+    );
+  }
 
   const network = await provider.getNetwork();
   const chainId = BigInt(network.chainId);
+  assertExpectedChainId(chainId, expectedChainId);
 
   // Unconditionally refuse Ethereum Mainnet even if --mainnet is passed.
   if (chainId === CHAIN_MAINNET) {
@@ -1174,6 +1531,20 @@ async function runCanary({
     throw new Error(`No contract code found at --token ${tokenAddr}`);
   }
 
+  if (!skipCodeHashCheck) {
+    const resolvedParamsPath = paramsPath || path.join(repoDir, "swap-cli", "src", "params.rs");
+    if (!fs.existsSync(resolvedParamsPath)) {
+      throw new Error(`canary pre-check failed: params.rs not found at ${resolvedParamsPath}`);
+    }
+    const params = parseParamsRsConstants(fs.readFileSync(resolvedParamsPath, "utf8"));
+    const onchainHtlcCodeHash = ethers.keccak256(htlcCode).toLowerCase();
+    if (onchainHtlcCodeHash !== params.codeHash) {
+      throw new Error(
+        `canary pre-check failed: keccak256(eth_getCode(${htlcAddr})) (${onchainHtlcCodeHash}) does not match HTLC_POSEIDON_ERC20_CODE_HASH in params.rs (${params.codeHash})`
+      );
+    }
+  }
+
   const deployer = ethers.getAddress(await signer.getAddress());
   const htlcContract = new ethers.Contract(htlcAddr, HTLC_ERC20_MINIMAL_ABI, signer);
   const tokenContract = new ethers.Contract(tokenAddr, ERC20_MINIMAL_ABI, signer);
@@ -1192,7 +1563,7 @@ async function runCanary({
   let mintTxHash = null;
   if (mint) {
     const mintTx = await tokenContract.mint(deployer, amountBig);
-    const mintReceipt = await mintTx.wait();
+    const mintReceipt = assertTxReceipt(await mintTx.wait(), "canary mint()");
     mintTxHash = mintReceipt.hash;
   }
 
@@ -1205,112 +1576,179 @@ async function runCanary({
 
   // Mainnet-USDT-safe approve: reset non-zero allowance to 0 first, then approve exact amount.
   const existingAllowance = await tokenContract.allowance(deployer, htlcAddr);
+
+  // H-3 ETH pre-check (stage 1, before approve): fail closed before spending gas if clearly short of ETH.
+  {
+    const feeData = await provider.getFeeData();
+    const gasPrice = feeData.maxFeePerGas ?? feeData.gasPrice ?? 0n;
+    if (gasPrice > 0n) {
+      let approveTotalGas;
+      if (existingAllowance > 0n) {
+        const resetGas = await tokenContract.approve.estimateGas(htlcAddr, 0n);
+        approveTotalGas = resetGas + CANARY_APPROVE_FALLBACK_GAS_EST;
+      } else {
+        approveTotalGas = await tokenContract.approve.estimateGas(htlcAddr, amountBig);
+      }
+      const estimatedTotalGas = approveTotalGas + CANARY_PREAPPROVE_NEWLOCK_GAS_EST + CANARY_CLAIM_GAS_LIMIT;
+      const requiredWei = estimatedTotalGas * gasPrice;
+      const ethBalance = await provider.getBalance(deployer);
+      if (ethBalance < requiredWei) {
+        throw new Error(
+          `Insufficient ETH balance for canary (pre-approve check): have ${ethBalance} wei, need at least ${requiredWei} wei for approve + newLock + ${CANARY_CLAIM_GAS_LIMIT} claim gas at ${gasPrice} wei/gas`
+        );
+      }
+    }
+  }
+
   let resetApproveTxHash = null;
   if (existingAllowance > 0n) {
     const resetTx = await tokenContract.approve(htlcAddr, 0n);
-    const resetReceipt = await resetTx.wait();
+    const resetReceipt = assertTxReceipt(await resetTx.wait(), "canary approve(0)");
     resetApproveTxHash = resetReceipt.hash;
   }
   const approveTx = await tokenContract.approve(htlcAddr, amountBig);
-  const approveReceipt = await approveTx.wait();
+  const approveReceipt = assertTxReceipt(await approveTx.wait(), "canary approve()");
 
   const latestBlock = await provider.getBlock("latest");
   const timelock = BigInt(latestBlock.timestamp) + BigInt(timelockSecsInt);
   const lockId = await htlcContract.computeLockId(deployer, deployer, tokenAddr, amountBig, lockAddrHex, timelock);
 
-  const lockTx = await htlcContract.newLock(lockAddrHex, timelock, deployer, tokenAddr, amountBig);
-  const lockReceipt = await lockTx.wait();
-
-  // Verify lock state on-chain before claiming.
-  const lockState = await htlcContract.getLock(lockId);
-  if (
-    ethers.getAddress(lockState.sender) !== deployer ||
-    ethers.getAddress(lockState.receiver) !== deployer ||
-    ethers.getAddress(lockState.token) !== tokenAddr ||
-    lockState.amount !== amountBig ||
-    lockState.lockAddr.toLowerCase() !== lockAddrHex.toLowerCase() ||
-    lockState.timelock !== timelock ||
-    lockState.claimed !== false ||
-    lockState.refunded !== false
-  ) {
-    throw new Error(`getLock(${lockId}) state mismatch after newLock`);
-  }
-
-  const balanceAfterLock = await tokenContract.balanceOf(deployer);
-  if (balanceAfterLock !== balanceBefore - amountBig) {
-    throw new Error(
-      `Unexpected deployer token balance after newLock: expected ${balanceBefore - amountBig}, got ${balanceAfterLock}`
-    );
-  }
-
-  // Claim with explicit gasLimit = 800,000n (RECOMMENDED_CLAIM_GAS_LIMIT).
-  const claimTx = await htlcContract.claim(lockId, secretHex, { gasLimit: CANARY_CLAIM_GAS_LIMIT });
-  const claimReceipt = await claimTx.wait();
-
-  // Verify Claimed event with matching lockId and preimage === secret.
-  let claimedEvent = null;
-  for (const log of claimReceipt.logs) {
-    if (log.address && ethers.getAddress(log.address) !== htlcAddr) continue;
-    try {
-      const parsed = htlcContract.interface.parseLog(log);
-      if (parsed && parsed.name === "Claimed") {
-        claimedEvent = parsed;
-        break;
+  // H-3 ETH pre-check (stage 2, right before newLock with live allowance): exact newLock.estimateGas + 800k claim gas.
+  {
+    const [newLockGasEst, feeData, ethBalance] = await Promise.all([
+      htlcContract.newLock.estimateGas(lockAddrHex, timelock, deployer, tokenAddr, amountBig),
+      provider.getFeeData(),
+      provider.getBalance(deployer),
+    ]);
+    const gasPrice = feeData.maxFeePerGas ?? feeData.gasPrice ?? 0n;
+    if (gasPrice > 0n) {
+      const requiredWei = (newLockGasEst + CANARY_CLAIM_GAS_LIMIT) * gasPrice;
+      if (ethBalance < requiredWei) {
+        throw new Error(
+          `Insufficient ETH balance for canary before newLock: have ${ethBalance} wei, need at least ${requiredWei} wei for newLock (${newLockGasEst} gas) + claim (${CANARY_CLAIM_GAS_LIMIT} gas) at ${gasPrice} wei/gas`
+        );
       }
-    } catch {
-      // Ignore non-HTLC logs (e.g. ERC-20 Transfer event).
     }
   }
-  if (!claimedEvent) {
-    throw new Error(`Claimed event missing in claim tx ${claimReceipt.hash}`);
-  }
-  if (claimedEvent.args.lockId.toLowerCase() !== lockId.toLowerCase()) {
-    throw new Error(`Claimed event lockId mismatch: got ${claimedEvent.args.lockId}, expected ${lockId}`);
-  }
-  if (claimedEvent.args.preimage.toLowerCase() !== secretHex.toLowerCase()) {
-    throw new Error("Claimed event preimage does not match ephemeral canary secret");
-  }
 
-  if (claimReceipt.gasUsed >= CANARY_CLAIM_GAS_LIMIT) {
-    throw new Error(
-      `Canary claim gasUsed (${claimReceipt.gasUsed}) was not strictly below ${CANARY_CLAIM_GAS_LIMIT}`
-    );
-  }
+  const lockTx = await htlcContract.newLock(lockAddrHex, timelock, deployer, tokenAddr, amountBig);
+  const lockReceipt = assertTxReceipt(await lockTx.wait(), "canary newLock()");
 
-  const postLockState = await htlcContract.getLock(lockId);
-  if (postLockState.claimed !== true || postLockState.preimage.toLowerCase() !== secretHex.toLowerCase()) {
-    throw new Error(`getLock(${lockId}) did not record claimed=true and preimage after claim`);
-  }
+  // H-3: Any failure after newLock emits structured JSON recovery info (NEVER secretHex) before rethrowing.
+  try {
+    // Verify lock state on-chain before claiming.
+    const lockState = await htlcContract.getLock(lockId);
+    if (
+      ethers.getAddress(lockState.sender) !== deployer ||
+      ethers.getAddress(lockState.receiver) !== deployer ||
+      ethers.getAddress(lockState.token) !== tokenAddr ||
+      lockState.amount !== amountBig ||
+      lockState.lockAddr.toLowerCase() !== lockAddrHex.toLowerCase() ||
+      lockState.timelock !== timelock ||
+      lockState.claimed !== false ||
+      lockState.refunded !== false
+    ) {
+      throw new Error(`getLock(${lockId}) state mismatch after newLock`);
+    }
 
-  const balanceAfterClaim = await tokenContract.balanceOf(deployer);
-  if (balanceAfterClaim !== balanceBefore) {
-    throw new Error(
-      `Balance conservation failed for self-swap canary: before=${balanceBefore}, after=${balanceAfterClaim}`
-    );
-  }
+    const balanceAfterLock = await tokenContract.balanceOf(deployer);
+    if (balanceAfterLock !== balanceBefore - amountBig) {
+      throw new Error(
+        `Unexpected deployer token balance after newLock: expected ${balanceBefore - amountBig}, got ${balanceAfterLock}`
+      );
+    }
 
-  return {
-    ok: true,
-    chainId: Number(chainId),
-    htlc: htlcAddr,
-    token: tokenAddr,
-    deployer,
-    amount: amountBig.toString(),
-    lockId,
-    lockAddr: lockAddrHex,
-    timelock: timelock.toString(),
-    mintTxHash,
-    existingAllowanceBefore: existingAllowance.toString(),
-    resetApproveTxHash,
-    approveTxHash: approveReceipt.hash,
-    lockTxHash: lockReceipt.hash,
-    claimTxHash: claimReceipt.hash,
-    claimGasUsed: claimReceipt.gasUsed.toString(),
-    claimGasLimit: CANARY_CLAIM_GAS_LIMIT.toString(),
-    balanceBefore: balanceBefore.toString(),
-    balanceAfter: balanceAfterClaim.toString(),
-    netDelta: (balanceAfterClaim - balanceBefore).toString(),
-  };
+    // Claim with explicit gasLimit = 800,000n (RECOMMENDED_CLAIM_GAS_LIMIT).
+    const claimTx = await htlcContract.claim(lockId, secretHex, { gasLimit: CANARY_CLAIM_GAS_LIMIT });
+    const claimReceipt = assertTxReceipt(await claimTx.wait(), "canary claim()");
+
+    // Verify Claimed event with matching lockId and preimage === secret.
+    let claimedEvent = null;
+    for (const log of claimReceipt.logs) {
+      if (log.address && ethers.getAddress(log.address) !== htlcAddr) continue;
+      try {
+        const parsed = htlcContract.interface.parseLog(log);
+        if (parsed && parsed.name === "Claimed") {
+          claimedEvent = parsed;
+          break;
+        }
+      } catch {
+        // Ignore non-HTLC logs (e.g. ERC-20 Transfer event).
+      }
+    }
+    if (!claimedEvent) {
+      throw new Error(`Claimed event missing in claim tx ${claimReceipt.hash}`);
+    }
+    if (claimedEvent.args.lockId.toLowerCase() !== lockId.toLowerCase()) {
+      throw new Error(`Claimed event lockId mismatch: got ${claimedEvent.args.lockId}, expected ${lockId}`);
+    }
+    if (claimedEvent.args.preimage.toLowerCase() !== secretHex.toLowerCase()) {
+      throw new Error("Claimed event preimage does not match ephemeral canary secret");
+    }
+
+    if (claimReceipt.gasUsed >= CANARY_CLAIM_GAS_LIMIT) {
+      throw new Error(
+        `Canary claim gasUsed (${claimReceipt.gasUsed}) was not strictly below ${CANARY_CLAIM_GAS_LIMIT}`
+      );
+    }
+
+    const postLockState = await htlcContract.getLock(lockId);
+    if (postLockState.claimed !== true || postLockState.preimage.toLowerCase() !== secretHex.toLowerCase()) {
+      throw new Error(`getLock(${lockId}) did not record claimed=true and preimage after claim`);
+    }
+
+    const balanceAfterClaim = await tokenContract.balanceOf(deployer);
+    if (balanceAfterClaim !== balanceBefore) {
+      throw new Error(
+        `Balance conservation failed for self-swap canary: before=${balanceBefore}, after=${balanceAfterClaim}`
+      );
+    }
+
+    return {
+      ok: true,
+      chainId: Number(chainId),
+      htlc: htlcAddr,
+      token: tokenAddr,
+      deployer,
+      amount: amountBig.toString(),
+      lockId,
+      lockAddr: lockAddrHex,
+      timelock: timelock.toString(),
+      mintTxHash,
+      existingAllowanceBefore: existingAllowance.toString(),
+      resetApproveTxHash,
+      approveTxHash: approveReceipt.hash,
+      lockTxHash: lockReceipt.hash,
+      claimTxHash: claimReceipt.hash,
+      claimGasUsed: claimReceipt.gasUsed.toString(),
+      claimGasLimit: CANARY_CLAIM_GAS_LIMIT.toString(),
+      balanceBefore: balanceBefore.toString(),
+      balanceAfter: balanceAfterClaim.toString(),
+      netDelta: (balanceAfterClaim - balanceBefore).toString(),
+    };
+  } catch (err) {
+    const recovery = {
+      lockId,
+      lockTxHash: lockReceipt.hash,
+      htlc: htlcAddr,
+      token: tokenAddr,
+      timelock: timelock.toString(),
+      refundHint: `After unix timestamp ${timelock.toString()}, call refund(${lockId}) on ${htlcAddr} from ${deployer}`,
+    };
+    if (stderr && typeof stderr.write === "function") {
+      stderr.write(`${JSON.stringify({ recovery })}\n`);
+    }
+    const bareSecret = secretHex.slice(2);
+    if (err && typeof err.message === "string") {
+      err.message = err.message
+        .replace(new RegExp(secretHex, "gi"), "<redacted-secret>")
+        .replace(new RegExp(bareSecret, "gi"), "<redacted-secret>");
+    }
+    if (err && typeof err === "object") {
+      err.recovery = recovery;
+    }
+    throw err;
+  }
 }
 
 // =================================================================================================
@@ -1327,12 +1765,83 @@ const VALUE_FLAGS = new Set([
   "--usdt",
   "--htlc",
   "--code-hash",
+  "--code-bytes",
   "--token",
   "--amount",
   "--timelock-secs",
+  "--chain-id",
 ]);
 
 const BOOL_FLAGS = new Set(["--key-stdin", "--dry-run", "--write", "--mainnet", "--allow-placeholder", "--mint", "--help", "-h"]);
+
+const SUBCOMMAND_FLAGS = Object.freeze({
+  "deploy-mock-usdt": new Set(["--rpc", "--key-stdin", "--from", "--artifacts", "--repo", "--dry-run", "--chain-id", "--help", "-h"]),
+  "repin-sepolia": new Set([
+    "--usdt",
+    "--htlc",
+    "--code-hash",
+    "--code-bytes",
+    "--repo",
+    "--site-repo",
+    "--artifacts",
+    "--write",
+    "--dry-run",
+    "--help",
+    "-h",
+  ]),
+  "deploy-htlc": new Set([
+    "--rpc",
+    "--key-stdin",
+    "--from",
+    "--artifacts",
+    "--repo",
+    "--params",
+    "--dry-run",
+    "--mainnet",
+    "--allow-placeholder",
+    "--chain-id",
+    "--help",
+    "-h",
+  ]),
+  canary: new Set([
+    "--rpc",
+    "--htlc",
+    "--token",
+    "--key-stdin",
+    "--amount",
+    "--mint",
+    "--timelock-secs",
+    "--repo",
+    "--params",
+    "--chain-id",
+    "--help",
+    "-h",
+  ]),
+});
+
+function validateSubcommandFlags(command, flags) {
+  const allowed = SUBCOMMAND_FLAGS[command];
+  if (!allowed) {
+    throw new Error(`Unknown subcommand: ${sanitizeUnknownArg(command)}`);
+  }
+  for (const flag of Object.keys(flags)) {
+    if (!allowed.has(flag)) {
+      if (flag === "--mainnet" && (command === "deploy-mock-usdt" || command === "canary")) {
+        throw new Error(`Refusing --mainnet on '${command}': this subcommand is TESTNET/LOCAL ONLY`);
+      }
+      if (flag === "--dry-run" && command === "canary") {
+        throw new Error("Flag --dry-run is not supported for 'canary'");
+      }
+      throw new Error(`Flag ${flag} is not valid for subcommand '${command}'`);
+    }
+  }
+  if (command === "repin-sepolia" && flags["--dry-run"] && flags["--write"]) {
+    throw new Error("Conflicting flags on 'repin-sepolia': cannot combine --dry-run and --write");
+  }
+  if (command === "repin-sepolia" && flags["--code-bytes"] && !flags["--code-hash"]) {
+    throw new Error("--code-bytes requires --code-hash");
+  }
+}
 
 function parseCliArgs(argv) {
   assertNoForbiddenKeyFlags(argv);
@@ -1346,6 +1855,9 @@ function parseCliArgs(argv) {
   for (let i = 1; i < argv.length; i += 1) {
     const arg = argv[i];
     if (BOOL_FLAGS.has(arg)) {
+      if (Object.prototype.hasOwnProperty.call(flags, arg)) {
+        throw new Error(`Duplicate flag: ${arg}`);
+      }
       flags[arg] = true;
       continue;
     }
@@ -1355,6 +1867,9 @@ function parseCliArgs(argv) {
       const flagVal = arg.slice(eqIdx + 1);
       if (VALUE_FLAGS.has(flagName)) {
         if (!flagVal) throw new Error(`Missing value for ${flagName}`);
+        if (Object.prototype.hasOwnProperty.call(flags, flagName)) {
+          throw new Error(`Duplicate flag: ${flagName}`);
+        }
         flags[flagName] = flagVal;
         continue;
       }
@@ -1363,11 +1878,19 @@ function parseCliArgs(argv) {
       if (i + 1 >= argv.length) {
         throw new Error(`Missing value for ${arg}`);
       }
+      if (Object.prototype.hasOwnProperty.call(flags, arg)) {
+        throw new Error(`Duplicate flag: ${arg}`);
+      }
       flags[arg] = argv[++i];
       continue;
     }
-    throw new Error(`Unknown or unexpected argument: ${arg}`);
+    throw new Error(`Unknown or unexpected argument: ${sanitizeUnknownArg(arg)}`);
   }
+
+  if (command === "help" || flags["--help"] || flags["-h"]) {
+    return { command: "help", flags };
+  }
+  validateSubcommandFlags(command, flags);
   return { command, flags };
 }
 
@@ -1393,20 +1916,48 @@ async function resolveProviderAndSigner(flags, { requireSigner, env, stdin }) {
   if (!rpcUrl) {
     throw new Error("Missing RPC URL: pass --rpc <url> or set NOID_DEPLOY_RPC");
   }
-  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  validateRpcUrl(rpcUrl);
 
-  let signer = null;
-  let fromAddress = flags["--from"] || null;
-  const hasKeyInput = Boolean(flags["--key-stdin"] || (env && env.NOID_DEPLOY_PRIVATE_KEY && env.NOID_DEPLOY_PRIVATE_KEY.trim()));
+  let fromAddress = flags["--from"] ? assertStrictEip55Address(flags["--from"], "--from") : null;
+  const hasKeyStdin = Boolean(flags["--key-stdin"]);
+  const hasEnvKey = Boolean(env && typeof env.NOID_DEPLOY_PRIVATE_KEY === "string" && env.NOID_DEPLOY_PRIVATE_KEY.trim());
 
-  if (requireSigner || hasKeyInput) {
-    const privateKey = await readPrivateKey({ keyStdin: Boolean(flags["--key-stdin"]), env, stdin });
-    signer = new ethers.Wallet(privateKey, provider);
-  } else if (!fromAddress) {
+  // M-8: When !requireSigner && fromAddress (and no explicit --key-stdin), never load NOID_DEPLOY_PRIVATE_KEY.
+  let shouldLoadSigner;
+  if (requireSigner) {
+    shouldLoadSigner = true;
+  } else if (fromAddress && !hasKeyStdin) {
+    shouldLoadSigner = false;
+  } else if (hasKeyStdin || hasEnvKey) {
+    shouldLoadSigner = true;
+  } else {
     throw new Error("Dry-run requires either --from <EIP55>, --key-stdin, or NOID_DEPLOY_PRIVATE_KEY");
   }
 
-  return { provider, signer, fromAddress };
+  let privateKey = null;
+  if (shouldLoadSigner) {
+    privateKey = await readPrivateKey({ keyStdin: hasKeyStdin, env, stdin });
+  }
+
+  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  let signer = null;
+  try {
+    if (privateKey) {
+      signer = new ethers.Wallet(privateKey, provider);
+      if (fromAddress) {
+        const signerAddr = ethers.getAddress(await signer.getAddress());
+        if (signerAddr !== fromAddress) {
+          throw new Error(`--from (${fromAddress}) does not match signer address (${signerAddr})`);
+        }
+      }
+    }
+    return { provider, signer, fromAddress };
+  } catch (err) {
+    if (typeof provider.destroy === "function") {
+      provider.destroy();
+    }
+    throw err;
+  }
 }
 
 async function runCli(argv, { env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {}) {
@@ -1418,14 +1969,18 @@ async function runCli(argv, { env = process.env, stdin = process.stdin, stdout =
       return 0;
     }
 
+    const expectedChainId = flags["--chain-id"] ? parsePositiveBigInt(flags["--chain-id"], "--chain-id") : null;
+
     let result;
     if (command === "repin-sepolia") {
       result = repinSepolia({
         usdt: flags["--usdt"] || null,
         htlc: flags["--htlc"] || null,
         codeHash: flags["--code-hash"] || null,
+        codeBytes: flags["--code-bytes"] !== undefined ? flags["--code-bytes"] : null,
         repoDir: flags["--repo"] || DEFAULT_REPO_DIR,
         siteRepoDir: flags["--site-repo"] || null,
+        artifactsDir: flags["--artifacts"] || null,
         write: Boolean(flags["--write"]),
       });
     } else if (command === "deploy-mock-usdt") {
@@ -1441,6 +1996,8 @@ async function runCli(argv, { env = process.env, stdin = process.stdin, stdout =
         signer,
         fromAddress,
         artifactsDir: flags["--artifacts"] || DEFAULT_ARTIFACTS_DIR,
+        repoDir: flags["--repo"] || DEFAULT_REPO_DIR,
+        expectedChainId,
         dryRun,
       });
     } else if (command === "deploy-htlc") {
@@ -1458,6 +2015,7 @@ async function runCli(argv, { env = process.env, stdin = process.stdin, stdout =
         artifactsDir: flags["--artifacts"] || DEFAULT_ARTIFACTS_DIR,
         repoDir: flags["--repo"] || DEFAULT_REPO_DIR,
         paramsPath: flags["--params"] || null,
+        expectedChainId,
         dryRun,
         mainnet: Boolean(flags["--mainnet"]),
         allowPlaceholder: Boolean(flags["--allow-placeholder"]),
@@ -1479,15 +2037,20 @@ async function runCli(argv, { env = process.env, stdin = process.stdin, stdout =
         timelockSecs: flags["--timelock-secs"]
           ? parsePositiveInt(flags["--timelock-secs"], "--timelock-secs", MIN_CANARY_TIMELOCK_SECS)
           : DEFAULT_CANARY_TIMELOCK_SECS,
+        expectedChainId,
+        repoDir: flags["--repo"] || DEFAULT_REPO_DIR,
+        paramsPath: flags["--params"] || null,
+        stderr,
       });
     } else {
-      throw new Error(`Unknown subcommand: ${command}`);
+      throw new Error(`Unknown subcommand: ${sanitizeUnknownArg(command)}`);
     }
 
     stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
   } catch (err) {
-    stderr.write(`error: ${err.message}\n`);
+    const msg = redactSensitiveText(err && err.message ? err.message : err);
+    stderr.write(`error: ${msg}\n`);
     return 1;
   } finally {
     if (activeProvider && typeof activeProvider.destroy === "function") {
@@ -1513,14 +2076,23 @@ module.exports = {
   PLACEHOLDER_SEPOLIA_HTLC_BYTES,
   CANONICAL_TOKENS,
   CANARY_CLAIM_GAS_LIMIT,
+  MAX_CONTRACT_CODE_BYTES,
   FORBIDDEN_KEY_FLAGS,
+  SUBCOMMAND_FLAGS,
   ERC20_MINIMAL_ABI,
   HTLC_ERC20_MINIMAL_ABI,
   assertNoForbiddenKeyFlags,
   validatePrivateKeyHex,
   readPrivateKey,
+  validateRpcUrl,
+  redactSensitiveText,
+  sanitizeUnknownArg,
   assertStrictEip55Address,
   assertCodeHash32,
+  assertArtifactFresh,
+  assertTxReceipt,
+  formatCommaInt,
+  formatRustInt,
   loadArtifact,
   parseRustByteArray,
   parseParamsRsConstants,
@@ -1532,5 +2104,6 @@ module.exports = {
   deployHtlc,
   runCanary,
   parseCliArgs,
+  resolveProviderAndSigner,
   runCli,
 };
