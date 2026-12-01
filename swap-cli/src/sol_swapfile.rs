@@ -741,6 +741,10 @@ impl SolSwapFile {
         if !ct_eq32(&sol_poseidon2b::addr_raw(secret), &self.public.hashlock) {
             return Err(SwapFileError::SecretMismatch);
         }
+        if let Some(ref mut prev) = self.revealed_secret_hex {
+            use zeroize::Zeroize as _;
+            prev.zeroize();
+        }
         self.revealed_secret_hex = Some(hex::encode(secret));
         Ok(())
     }
@@ -841,10 +845,10 @@ impl SolSwapFile {
             "close_sol" => {
                 if !matches!(
                     self.phase,
-                    SolPhase::SolClaimed | SolPhase::Settled | SolPhase::Refunded
+                    SolPhase::SolClaimed | SolPhase::Settled | SolPhase::Refunded | SolPhase::Lost
                 ) {
                     return Err(SwapFileError::Invalid(format!(
-                        "refusing close_sol pending intent in phase {} (only allowed in sol_claimed, settled, or refunded)",
+                        "refusing close_sol pending intent in phase {} (only allowed in sol_claimed, settled, refunded, or lost)",
                         self.phase
                     )));
                 }
@@ -1094,8 +1098,9 @@ impl SolSwapFile {
     /// Atomically replace `path` with mode `0600` on Unix + fsync + dir sync.
     pub fn save(&self, path: &Path) -> Result<(), SwapFileError> {
         self.validate()?;
-        let bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| SwapFileError::Json(e.to_string()))?;
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec_pretty(self).map_err(|e| SwapFileError::Json(e.to_string()))?,
+        );
         atomic_write(path, &bytes)
     }
 
@@ -1108,18 +1113,30 @@ impl SolSwapFile {
                 path.display()
             )));
         }
-        let bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| SwapFileError::Json(e.to_string()))?;
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec_pretty(self).map_err(|e| SwapFileError::Json(e.to_string()))?,
+        );
         atomic_write_new(path, &bytes)
     }
 
     /// Load and validate a Solana swap file from disk.
     pub fn load(path: &Path) -> Result<Self, SwapFileError> {
-        let bytes = std::fs::read(path).map_err(|e| SwapFileError::Io(e.to_string()))?;
+        let bytes = zeroize::Zeroizing::new(
+            std::fs::read(path).map_err(|e| SwapFileError::Io(e.to_string()))?,
+        );
         let file: Self =
             serde_json::from_slice(&bytes).map_err(|e| SwapFileError::Json(e.to_string()))?;
         file.validate()?;
         Ok(file)
+    }
+}
+
+impl Drop for SolSwapFile {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.revealed_secret_hex {
+            use zeroize::Zeroize as _;
+            s.zeroize();
+        }
     }
 }
 
@@ -1359,6 +1376,38 @@ mod tests {
         // Terminal phase refuses lock_sol / reveal_sol
         bob.phase = SolPhase::Aborted;
         assert!(bob.set_pending_intent(bad_role).is_err());
+
+        // HIGH-1: close_sol is allowed in SolClaimed, Settled, Refunded, AND Lost,
+        // while still refused in Created, NoidFunded, SolLocked, and Aborted.
+        let close_intent = SolPendingIntent {
+            kind: "close_sol".into(),
+            lock_id_hex: hex::encode(lock_id),
+            escrow_pda: canonical_pda_b58.clone(),
+            timelock: tl,
+            created_at: 1_750_000_000,
+            tx_signature: None,
+        };
+        for ok_phase in [
+            SolPhase::SolClaimed,
+            SolPhase::Settled,
+            SolPhase::Refunded,
+            SolPhase::Lost,
+        ] {
+            let mut b = SolSwapFile::new_bob(public.clone(), None, 1_750_000_000).unwrap();
+            b.phase = ok_phase;
+            assert!(b.set_pending_intent(close_intent.clone()).is_ok(), "close_sol should be valid in {ok_phase}");
+        }
+        for bad_phase in [
+            SolPhase::Created,
+            SolPhase::NoidFunded,
+            SolPhase::SolLocked,
+            SolPhase::Aborted,
+        ] {
+            let mut b = SolSwapFile::new_bob(public.clone(), None, 1_750_000_000).unwrap();
+            b.phase = bad_phase;
+            let err = b.set_pending_intent(close_intent.clone()).unwrap_err().to_string();
+            assert!(err.contains("only allowed in sol_claimed, settled, refunded, or lost"), "{err}");
+        }
         alice.phase = SolPhase::Settled;
         assert!(alice
             .set_pending_intent(SolPendingIntent {

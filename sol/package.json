@@ -6,6 +6,7 @@
   "description": "Zero-dependency Node.js Solana HTLC off-chain core library for No1d Swap",
   "main": "src/index.js",
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:validator": "node scripts/validator-e2e.js"
   }
 }

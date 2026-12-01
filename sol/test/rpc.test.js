@@ -17,6 +17,7 @@ const {
   MAINNET_USDT_MINT_B58,
   SPL_TOKEN_2022_PROGRAM_ID_B58,
   SPL_TOKEN_PROGRAM_ID_B58,
+  SYSTEM_PROGRAM_ID_B58,
   SplAccountState,
   computeLockId,
   deriveEscrowPda,
@@ -126,6 +127,42 @@ test("constructor enforces >=2 distinct endpoints by default and validates optio
   });
   assert.equal(single.endpoints.length, 1);
   assert.equal(single.expectedGenesisHash, DEVNET_GENESIS_HASH);
+
+  // [MEDIUM-3] Harden expectedGenesisHash overrides
+  const customGenesis = encodePubkey(Buffer.alloc(32, 0x5c));
+  for (const mainnetName of ["mainnet-beta", "mainnet"]) {
+    assert.throws(
+      () =>
+        new SolanaDualRpcClient({
+          endpoints: [RPC_A, RPC_B],
+          cluster: mainnetName,
+          expectedGenesisHash: DEVNET_GENESIS_HASH,
+          fetchFn: dummyFetch,
+        }),
+      /expectedGenesisHash override is forbidden on mainnet-beta/i
+    );
+  }
+  for (const nonMainnet of ["devnet", "localnet", "testnet"]) {
+    assert.throws(
+      () =>
+        new SolanaDualRpcClient({
+          endpoints: [RPC_A, RPC_B],
+          cluster: nonMainnet,
+          expectedGenesisHash: MAINNET_GENESIS_HASH,
+          fetchFn: dummyFetch,
+        }),
+      /cannot be set to MAINNET_GENESIS_HASH/i
+    );
+  }
+  const devOverride = new SolanaDualRpcClient({
+    endpoints: [RPC_A, RPC_B],
+    cluster: "devnet",
+    expectedGenesisHash: customGenesis,
+    fetchFn: dummyFetch,
+  });
+  assert.equal(devOverride.cluster, "devnet");
+  assert.equal(devOverride.expectedGenesisHash, customGenesis);
+  assert.equal(devOverride.isMainnet, false);
 });
 
 test("verifyCluster fails closed on wrong genesis hash (ignoring URL substrings) and RPC disagreement", async () => {
@@ -1432,4 +1469,162 @@ test("LOW-7: canonical RFC 4648 base64 check & concurrent _ensureClusterVerified
   await Promise.all([client.getBalance(w), client.getBalance(w), client.getBalance(w)]);
   const genesisCalls = callLog.filter((c) => c.method === "getGenesisHash");
   assert.equal(genesisCalls.length, 2, "expected exactly 1 getGenesisHash per endpoint across concurrent calls");
+});
+
+test("ANTI-GRIEF: getEscrowLock & getSplAccountState ignore uninitialized pre-funded System accounts (unanimous & split) while preserving adversarial rejections", async () => {
+  const programId = keypairFromSeed(Buffer.alloc(32, 0x91)).publicKey32;
+  const programIdB58 = encodePubkey(programId);
+  const sender = keypairFromSeed(Buffer.alloc(32, 0x92)).publicKey32;
+  const receiver = keypairFromSeed(Buffer.alloc(32, 0x93)).publicKey32;
+  const lockAddr = poseidon2bAddrRaw(Buffer.alloc(32, 0x94));
+  const lockId = computeLockId({
+    sender,
+    receiver,
+    mint: MAINNET_USDT_MINT,
+    amount: 10_000_000n,
+    lockAddr,
+    timelock: 1_900_000_000n,
+  });
+  const { pubkey: escrowPda, bump: escrowBump } = deriveEscrowPda(programId, lockId);
+  const { bump: vaultBump } = deriveVaultPda(programId, lockId);
+  const escrowPdaB58 = encodePubkey(escrowPda);
+
+  const makeClient = (targetB58, valA, valB) =>
+    new SolanaDualRpcClient({
+      endpoints: [RPC_A, RPC_B],
+      cluster: "mainnet-beta",
+      fetchFn: makeMockFetch({
+        [RPC_A]: (m, p) =>
+          m === "getGenesisHash" ? MAINNET_GENESIS_HASH : (assert.equal(p[0], targetB58), valA),
+        [RPC_B]: (m, p) =>
+          m === "getGenesisHash" ? MAINNET_GENESIS_HASH : (assert.equal(p[0], targetB58), valB),
+      }),
+    });
+
+  const prefundedSystem = accountInfoValue(SYSTEM_PROGRAM_ID_B58, Buffer.alloc(0), {
+    lamports: 900_000,
+    executable: false,
+  });
+
+  // 1. Unanimous pre-funded 0-byte System account -> getEscrowLock returns null,
+  //    while getAccountInfo still exposes the real System account intact.
+  const unanimousClient = makeClient(escrowPdaB58, prefundedSystem, prefundedSystem);
+  assert.equal(await unanimousClient.getEscrowLock(programId, lockId), null);
+  const rawInfo = await unanimousClient.getAccountInfo(escrowPda);
+  assert.equal(rawInfo.owner, SYSTEM_PROGRAM_ID_B58);
+  assert.equal(rawInfo.lamports, 900_000n);
+  assert.equal(rawInfo.data.length, 0);
+  assert.equal(rawInfo.executable, false);
+
+  // 2. Split timing during pre-funding (either endpoint sees pre-funded System account while
+  //    the lagging endpoint still sees null) -> getEscrowLock returns null (no DoS),
+  //    while getAccountInfo itself still rejects split existence.
+  const splitClientAB = makeClient(escrowPdaB58, prefundedSystem, { value: null });
+  const splitClientBA = makeClient(escrowPdaB58, { value: null }, prefundedSystem);
+  assert.equal(await splitClientAB.getEscrowLock(programId, lockId), null);
+  assert.equal(await splitClientBA.getEscrowLock(programId, lockId), null);
+  await assert.rejects(() => splitClientAB.getAccountInfo(escrowPda), /existence disagreement/i);
+
+  // 3. Adversarial System-owned accounts with non-empty data (1B and 228B) or executable=true
+  //    and non-System/non-program owners (e.g. SPL Token) MUST still reject.
+  const sysNonEmpty1B = accountInfoValue(SYSTEM_PROGRAM_ID_B58, Buffer.from([0x01]), {
+    lamports: 900_000,
+  });
+  const sysNonEmpty228B = accountInfoValue(SYSTEM_PROGRAM_ID_B58, Buffer.alloc(228), {
+    lamports: Number(ESCROW_RENT_LAMPORTS),
+  });
+  const sysExecutable = accountInfoValue(SYSTEM_PROGRAM_ID_B58, Buffer.alloc(0), {
+    lamports: 900_000,
+    executable: true,
+  });
+  const splOwner0B = accountInfoValue(SPL_TOKEN_PROGRAM_ID_B58, Buffer.alloc(0), {
+    lamports: 900_000,
+  });
+
+  for (const badAccount of [sysNonEmpty1B, sysNonEmpty228B, sysExecutable, splOwner0B]) {
+    await assert.rejects(
+      () => makeClient(escrowPdaB58, badAccount, badAccount).getEscrowLock(programId, lockId),
+      /owner mismatch/i
+    );
+  }
+
+  // 4. Real LockAccount on one RPC vs pre-funded System account on the other MUST still reject!
+  const realLockBytes = encodeLockAccount({
+    status: LockStatus.Open,
+    escrowBump,
+    vaultBump,
+    lockId,
+    sender,
+    receiver,
+    mint: MAINNET_USDT_MINT,
+    lockAddr,
+    amount: 10_000_000n,
+    timelock: 1_900_000_000n,
+    rentLamports: ESCROW_RENT_LAMPORTS,
+  });
+  const realLockVal = accountInfoValue(programIdB58, realLockBytes);
+  await assert.rejects(
+    () => makeClient(escrowPdaB58, realLockVal, prefundedSystem).getEscrowLock(programId, lockId),
+    /existence disagreement/i
+  );
+  await assert.rejects(
+    () => makeClient(escrowPdaB58, prefundedSystem, realLockVal).getEscrowLock(programId, lockId),
+    /existence disagreement/i
+  );
+
+  // 5. Same anti-griefing normalization for SPL `vault_pda` / uncreated canonical ATA in `getSplAccountState`.
+  const targetTa = keypairFromSeed(Buffer.alloc(32, 0x95)).publicKey32;
+  const targetTaB58 = encodePubkey(targetTa);
+
+  assert.equal(
+    await makeClient(targetTaB58, prefundedSystem, prefundedSystem).getSplAccountState(targetTa),
+    null
+  );
+  assert.equal(
+    await makeClient(targetTaB58, prefundedSystem, { value: null }).getSplAccountState(targetTa),
+    null
+  );
+  assert.equal(
+    await makeClient(targetTaB58, { value: null }, prefundedSystem).getSplAccountState(targetTa),
+    null
+  );
+
+  const sysNonEmpty165B = accountInfoValue(SYSTEM_PROGRAM_ID_B58, Buffer.alloc(165), {
+    lamports: 2_039_280,
+  });
+  const token2022Ta = accountInfoValue(SPL_TOKEN_2022_PROGRAM_ID_B58, Buffer.alloc(165), {
+    lamports: 2_039_280,
+  });
+  const foreignProgramTa = accountInfoValue(programIdB58, Buffer.alloc(165), {
+    lamports: 2_039_280,
+  });
+
+  for (const badTa of [sysNonEmpty1B, sysNonEmpty165B, sysExecutable, foreignProgramTa]) {
+    await assert.rejects(
+      () => makeClient(targetTaB58, badTa, badTa).getSplAccountState(targetTa),
+      /owner mismatch/i
+    );
+  }
+  await assert.rejects(
+    () => makeClient(targetTaB58, token2022Ta, token2022Ta).getSplAccountState(targetTa),
+    /Token-2022/i
+  );
+
+  const realSplTaBytes = encodeSplTokenAccount({
+    mint: MAINNET_USDT_MINT,
+    owner: receiver,
+    amount: 5_000_000n,
+    state: SplAccountState.Initialized,
+  });
+  const realSplTaVal = accountInfoValue(SPL_TOKEN_PROGRAM_ID_B58, realSplTaBytes, {
+    lamports: 2_039_280,
+  });
+  await assert.rejects(
+    () => makeClient(targetTaB58, realSplTaVal, prefundedSystem).getSplAccountState(targetTa),
+    /existence disagreement/i
+  );
+  await assert.rejects(
+    () => makeClient(targetTaB58, prefundedSystem, realSplTaVal).getSplAccountState(targetTa),
+    /existence disagreement/i
+  );
 });

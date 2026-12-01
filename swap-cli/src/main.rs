@@ -155,9 +155,9 @@ const USAGE: &str = "usage:
   swap-cli sol tick --swap FILE (--noid-fixture FILE | --noid-rpc URL [--noid-rpc-2 URL])
                     (--sol-fixture FILE [--sol-fixture-2 FILE] | --sol-rpc URL [--sol-rpc-2 URL])
                     [--single-node-ok] [--write] [--closed-by TXID] [--now UNIX (fixtures only)]
-                    [--escrow-pda PK] [--vault-pda PK] [--receiver-ta PK] [--sender-ta PK] [--lock-id HEX]
+                    [--escrow-pda PK] [--vault-pda PK] [--receiver-ta PK] [--sender-ta PK] [--lock-id HEX] [--sol-genesis-hash BASE58]
                     [--noid-rpc2-is-remote] [--sol-rpc2-is-remote] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--allow-plain-http]
-  swap-cli sol claim --swap FILE (--noid-rpc URL | --noid-fixture FILE) [--fee N] [--submit] [--submit-rpc URL]...
+  swap-cli sol claim --swap FILE (--noid-rpc URL [--noid-rpc-2 URL] [--noid-rpc2-is-remote] | --noid-fixture FILE) [--fee N] [--submit] [--submit-rpc URL]...
                      [--dry-run] [--intent-out FILE] [--passphrase-file FILE | --passphrase-env VAR]
                      [--wallet FILE] [--to ADDR] [--ignore-rotation-guard]
                      [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--allow-plain-http]
@@ -339,6 +339,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "sol-amount-units",
     "sol-fixture",
     "sol-fixture-2",
+    "sol-genesis-hash",
     "sol-key",
     "sol-rpc",
     "sol-rpc-2",
@@ -420,11 +421,57 @@ fn net(flags: &HashMap<String, Vec<String>>) -> Res<Net> {
 
 /// `scheme://host:port` only: a URL may carry an API key in its path or query.
 fn redact(url: &str) -> String {
+    let url = url.trim();
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     // Credentials in front of an `@` are not part of the address that is shown.
     let host = authority.rsplit('@').next().unwrap_or(authority);
     format!("{scheme}://{host}")
+}
+
+/// Scrub raw RPC URLs (plus embedded credentials, paths, and query strings) from runtime error text (`LOW-9`).
+fn scrub_urls(msg: &str, urls: &[String]) -> String {
+    let mut out = msg.to_string();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean = redact(trimmed);
+        out = out.replace(raw, &clean);
+        if trimmed != raw {
+            out = out.replace(trimmed, &clean);
+        }
+        if let Some((scheme, rest)) = trimmed.split_once("://") {
+            let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let (authority, suffix) = rest.split_at(cut);
+            let host = authority.rsplit_once('@').map_or(authority, |(creds, host)| {
+                if !creds.is_empty() {
+                    out = out.replace(&format!("{creds}@"), "");
+                }
+                host
+            });
+            if !suffix.is_empty() {
+                out = out.replace(&format!("{scheme}://{host}{suffix}"), &clean);
+                if suffix != "/" {
+                    out = out.replace(&format!("{authority}{suffix}"), host);
+                    out = out.replace(&format!("{host}{suffix}"), host);
+                }
+                if let Some((_, q)) = suffix.split_once('?') {
+                    if !q.is_empty() {
+                        out = out.replace(&format!("?{q}"), "");
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn endpoint_dedup_key(url: &str) -> String {
+    normalize_endpoint(url)
+        .map(|e| e.origin)
+        .unwrap_or_else(|| url.trim().to_ascii_lowercase())
 }
 
 /// REVIEW-2 F5: plain `http://` leaves the local machine only with `--allow-plain-http`. `https://` (curl) and loopback are unchanged.
@@ -1178,15 +1225,75 @@ fn claim(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
     }
 }
 
-/// Write `bytes` to a NEW file; an existing file is accepted only if it already holds exactly these bytes.
+/// Write `bytes` to a NEW file (mode 0600 on Unix, atomic/exclusive); an existing file is accepted
+/// only if it already holds exactly these bytes (`LOW-8`).
 fn write_new(path: &Path, bytes: &[u8]) -> Res<()> {
+    use std::io::Write as _;
+    let check_existing = || -> Res<()> {
+        match std::fs::read(path) {
+            Ok(existing) if existing == bytes => Ok(()),
+            Ok(_) => Err(format!(
+                "{} already exists with different content; never overwritten",
+                path.display()
+            )),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let open_new = |p: &Path| -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        opts.open(p)
+    };
     match std::fs::read(path) {
         Ok(existing) if existing == bytes => return Ok(()),
-        Ok(_) => return Err(format!("{} already exists with different content; never overwritten", path.display())),
+        Ok(_) => {
+            return Err(format!(
+                "{} already exists with different content; never overwritten",
+                path.display()
+            ))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    let mut rnd = [0u8; 4];
+    if getrandom::getrandom(&mut rnd).is_ok() {
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.{}.tmp", std::process::id(), hex::encode(rnd)));
+        let tmp_path = PathBuf::from(tmp_os);
+        let written = (|| -> std::io::Result<()> {
+            let mut f = open_new(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        let linked = std::fs::hard_link(&tmp_path, path);
+        let _ = std::fs::remove_file(&tmp_path);
+        match linked {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return check_existing(),
+            Err(_) => {}
+        }
+    }
+    match open_new(path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+                return Err(format!("{}: {e}", path.display()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => check_existing(),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn alice_params(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
@@ -2862,29 +2969,27 @@ fn load_sol_noid_fixture(
 }
 
 /// Open a live JSON-RPC endpoint for `sol tick` / `sol claim`.
-/// Enforces `check_plain_http` before constructing any transport, rejects control characters,
+/// Validates URL syntax/authority/port/no-credentials via `HttpUrl::parse_web` and enforces
+/// `check_plain_http` before constructing any transport, rejects control characters,
 /// and auto-selects `curl` for `https://` when `--transport` was not explicitly specified.
 fn sol_open_url(net: &Net, explicit_transport: bool, url: &str) -> Res<Source> {
     if url.bytes().any(|b| b < 0x20 || b == 0x7f) || url.trim().bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(format!("{}: url contains whitespace or control bytes", redact(url)));
     }
-    check_plain_http(net, url)?;
     let trimmed = url.trim();
+    let urls = [url.to_string(), trimmed.to_string()];
+    swap_cli::watch::http::HttpUrl::parse_web(trimmed)
+        .map_err(|e| scrub_urls(&e.to_string(), &urls))?;
+    check_plain_http(net, trimmed)?;
     let lower = trimmed.to_ascii_lowercase();
     let use_curl = net.curl || (!explicit_transport && lower.starts_with("https://"));
     let via = if use_curl { "curl" } else { "tcp" };
     let rpc: Box<dyn JsonRpc> = if use_curl {
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return Err(format!(
-                "{}: with --transport curl the url must start with http:// or https://",
-                redact(trimmed)
-            ));
-        }
         Box::new(ExecJsonRpc::new(trimmed, net.curl_path.as_deref()).with_timeout(net.timeout))
     } else {
         Box::new(
             HttpJsonRpc::new(trimmed)
-                .map_err(|e| e.to_string().replace(trimmed, &redact(trimmed)))?
+                .map_err(|e| scrub_urls(&e.to_string(), &urls))?
                 .with_timeout(net.timeout),
         )
     };
@@ -2940,6 +3045,38 @@ fn validate_sol_tick_profile_sources(
         }
     }
     Ok(())
+}
+
+/// Validate and normalize `--sol-genesis-hash BASE58` before any network call.
+/// Strictly forbidden on `SolMainnet` (`MAINNET_GENESIS_HASH` is immutable/pinned).
+fn parse_sol_genesis_hash_override(
+    flags: &HashMap<String, Vec<String>>,
+    profile: swap_cli::sol_params::SolProfileName,
+) -> Res<Option<String>> {
+    match flags.get("sol-genesis-hash") {
+        None => Ok(None),
+        Some(vals) => {
+            if vals.len() > 1 {
+                return Err("give at most one --sol-genesis-hash".into());
+            }
+            if profile == swap_cli::sol_params::SolProfileName::SolMainnet {
+                return Err(
+                    "--sol-genesis-hash is forbidden on sol-mainnet: Mainnet genesis hash is strictly pinned"
+                        .into(),
+                );
+            }
+            let pk = sol_htlc::decode_base58_32(&vals[0])
+                .map_err(|_| "--sol-genesis-hash: invalid Base58 pubkey".to_string())?;
+            let normalized = sol_htlc::encode_base58_32(&pk).as_str().to_string();
+            if normalized == swap_cli::sol_params::MAINNET_GENESIS_HASH {
+                return Err(
+                    "--sol-genesis-hash cannot be set to MAINNET_GENESIS_HASH on non-mainnet profiles (use sol-mainnet)"
+                        .into(),
+                );
+            }
+            Ok(Some(normalized))
+        }
+    }
 }
 
 /// Collect up to 2 RPC URLs from `--<primary>` (repeated up to twice) and optional `--<secondary>`.
@@ -3010,6 +3147,7 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
             "noid-rpc2-is-remote",
             "sol-fixture",
             "sol-fixture-2",
+            "sol-genesis-hash",
             "sol-rpc",
             "sol-rpc-2",
             "sol-rpc2-is-remote",
@@ -3034,6 +3172,12 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let _lock = if write { Some(lock_swap_file(&swap_path)?) } else { None };
     let mut file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
 
+    let decode_b58 = |s: &str, name: &str| -> Res<[u8; 32]> {
+        sol_htlc::decode_base58_32(s).map_err(|_| format!("{name}: invalid Base58 pubkey"))
+    };
+    let sol_genesis_override =
+        parse_sol_genesis_hash_override(flags, file.public.sol.profile)?;
+
     // HIGH-5: Optional `--closed-by TXID` passed to `NoidWatcher::observe(closed_by)`.
     let closed_by = match flags.get("closed-by").and_then(|v| v.first()) {
         Some(tx) => Some(normalize_txid(tx)?),
@@ -3057,12 +3201,18 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
 
     // REVIEW-2 F12: `--now` rewrites observation stamps for deterministic fixture replay ONLY.
     let any_live_rpc = !noid_rpcs.is_empty() || !sol_rpcs.is_empty();
-    if flags.contains_key("now") && any_live_rpc {
-        return Err(
-            "--now is for recorded fixtures only: it is refused together with --noid-rpc or --sol-rpc (it would disable the staleness check on a live node)"
-                .into(),
-        );
-    }
+    let fixed_now = match flags.get("now").and_then(|v| v.first()) {
+        Some(t) => {
+            if any_live_rpc {
+                return Err(
+                    "--now is for recorded fixtures only: it is refused together with --noid-rpc or --sol-rpc (it would disable the staleness check on a live node)"
+                        .into(),
+                );
+            }
+            Some(t.replace('_', "").parse::<u64>().map_err(|e| format!("--now: {e}"))?)
+        }
+        None => None,
+    };
 
     let noid_count = noid_fixtures.len().max(noid_rpcs.len());
     let sol_count = sol_fixtures.len().max(sol_rpcs.len());
@@ -3139,26 +3289,52 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         )
     };
 
-    // Poll Parano1d (live HTTP/HTTPS RPC or fixture).
+    // Poll Parano1d (live HTTP/HTTPS RPC with primary failover, or fixture).
     let mut noid_obs = if let Some((r1, r2)) = noid_live {
-        let mut obs = NoidWatcher::new(&*r1, file.public.opening_hex.clone())
-            .with_agreed_amount(file.public.amount_micronoid)
-            .with_tracked_slot(file.noid_funded_slot.map(|(s, _)| s), file.noid_funded_final)
-            .observe(closed_by.as_deref())
-            .map_err(|e| format!("parano1d watcher: {e}"))?;
-        if let Some(rpc2) = r2 {
-            match NoidWatcher::new(&*rpc2, file.public.opening_hex.clone())
+        let observe_node = |rpc: &dyn JsonRpc, skip_mempool: bool, tracked: Option<&str>| {
+            NoidWatcher::new(rpc, file.public.opening_hex.clone())
                 .with_agreed_amount(file.public.amount_micronoid)
                 .with_tracked_slot(file.noid_funded_slot.map(|(s, _)| s), file.noid_funded_final)
-                .with_skip_mempool_scan(true)
-                .observe(None)
-            {
-                Ok(obs2) => obs.second = Some(Box::new(obs2)),
-                Err(e) => obs.second_error = Some(format!("parano1d watcher (second node): {e}")),
+                .with_skip_mempool_scan(skip_mempool)
+                .observe(tracked)
+        };
+        match observe_node(&*r1, false, closed_by.as_deref()) {
+            Ok(mut obs) => {
+                if let Some(rpc2) = r2 {
+                    match observe_node(&*rpc2, true, None) {
+                        Ok(obs2) => obs.second = Some(Box::new(obs2)),
+                        Err(e) => {
+                            let scrubbed = scrub_urls(&e.to_string(), &noid_rpcs);
+                            obs.second_error = Some(format!("parano1d watcher (second node): {scrubbed}"));
+                        }
+                    }
+                    obs.second_label = noid_rpcs.get(1).map(|u| redact(u));
+                }
+                obs.single_node_ok = single_node_ok;
+                obs
             }
-            obs.second_label = noid_rpcs.get(1).map(|u| redact(u));
+            Err(e1) => {
+                let e1_msg = scrub_urls(&e1.to_string(), &noid_rpcs);
+                let Some(rpc2) = r2 else {
+                    return Err(format!("parano1d watcher: {e1_msg}"));
+                };
+                match observe_node(&*rpc2, false, closed_by.as_deref()) {
+                    Ok(mut obs) => {
+                        obs.second = None;
+                        obs.second_error = Some(format!("primary Parano1d RPC failed: {e1_msg}"));
+                        obs.second_label = None;
+                        obs.single_node_ok = false;
+                        obs
+                    }
+                    Err(e2) => {
+                        let e2_msg = scrub_urls(&e2.to_string(), &noid_rpcs);
+                        return Err(format!(
+                            "both Parano1d RPCs failed: primary=({e1_msg}); second=({e2_msg})"
+                        ));
+                    }
+                }
+            }
         }
-        obs
     } else {
         let mut obs = load_sol_noid_fixture(&noid_fixtures[0], &file, closed_by.as_deref(), false)?;
         if noid_fixtures.len() == 2 {
@@ -3167,26 +3343,17 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
                 Err(e) => obs.second_error = Some(e),
             }
         }
+        obs.single_node_ok = single_node_ok;
         obs
     };
-    noid_obs.single_node_ok = single_node_ok;
 
-    // Wall clock: `--now UNIX_SECS` for deterministic recorded fixture replay, else real clock.
-    let now = match flags.get("now").and_then(|v| v.first()) {
-        Some(t) => {
-            let t = t.replace('_', "").parse::<u64>().map_err(|e| format!("--now: {e}"))?;
-            noid_obs.observed_at = Some(t);
-            if let Some(s2) = noid_obs.second.as_mut() {
-                s2.observed_at = Some(t);
-            }
-            t
+    if let Some(t) = fixed_now {
+        noid_obs.observed_at = Some(t);
+        if let Some(s2) = noid_obs.second.as_mut() {
+            s2.observed_at = Some(t);
         }
-        None => now_unix(),
-    };
+    }
 
-    let decode_b58 = |s: &str, name: &str| -> Res<[u8; 32]> {
-        sol_htlc::decode_base58_32(s).map_err(|_| format!("{name}: invalid Base58 pubkey"))
-    };
     let opt_b58 = |key: &str| -> Res<Option<[u8; 32]>> {
         match flags.get(key).and_then(|v| v.first()) {
             Some(s) => Ok(Some(decode_b58(s, key)?)),
@@ -3200,6 +3367,15 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let bob_sender = decode_b58(&file.public.sol.bob_sender, "sol.bob_sender")?;
 
     // CRITICAL-2, HIGH-1, HIGH-8: Strict conflict checks against persisted state AND canonical PDA/ATA derivation!
+    // Exception (`HIGH-1`): when `observed_lock_id` is None, `public.sol.timelock` is None, and the file only holds
+    // an unconfirmed `lock_sol` intent for some `(L1, T1)`, an explicit `--lock-id L2` / `--escrow-pda E2` may
+    // supersede it so Bob can still record a matching `(L2, T2)` lock (and reveal secret) without `file.save()` failing.
+    let can_supersede_lock_intent = file.observed_lock_id.is_none()
+        && file.public.sol.timelock.is_none()
+        && file
+            .pending_intent
+            .as_ref()
+            .is_some_and(|i| i.kind == "lock_sol");
     let pending_lid = match &file.pending_intent {
         Some(i) => Some(parse_hex32(&i.lock_id_hex).map_err(|e| format!("pending_intent.lock_id_hex: {e}"))?),
         None => None,
@@ -3211,9 +3387,11 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let flag_lid = match flags.get("lock-id").and_then(|v| v.first()) {
         Some(h) => {
             let parsed = parse_hex32(h).map_err(|e| format!("--lock-id: {e}"))?;
-            if let Some(pl) = pending_lid {
-                if parsed != pl {
-                    return Err("--lock-id conflicts with swap file's pending_intent.lock_id_hex".into());
+            if !can_supersede_lock_intent {
+                if let Some(pl) = pending_lid {
+                    if parsed != pl {
+                        return Err("--lock-id conflicts with swap file's pending_intent.lock_id_hex".into());
+                    }
                 }
             }
             if let Some(ol) = obs_lid {
@@ -3225,7 +3403,26 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         }
         None => None,
     };
-    let expected_lock_id = flag_lid.or(pending_lid).or(obs_lid);
+    let flag_escrow_input = opt_b58("escrow-pda")?;
+    let pending_escrow = match &file.pending_intent {
+        Some(i) => Some(decode_b58(&i.escrow_pda, "pending_intent.escrow_pda")?),
+        None => None,
+    };
+    let obs_escrow = match &file.observed_escrow_pda {
+        Some(s) => Some(decode_b58(s, "observed_escrow_pda")?),
+        None => None,
+    };
+    let expected_lock_id = flag_lid
+        .or_else(|| {
+            if can_supersede_lock_intent
+                && flag_escrow_input.is_some_and(|pk| Some(pk) != pending_escrow)
+            {
+                None
+            } else {
+                pending_lid
+            }
+        })
+        .or(obs_lid);
 
     // Derive canonical escrow_pda deterministically whenever lock_id is known (`CRITICAL-2`, `HIGH-1`).
     let canonical_escrow = match expected_lock_id {
@@ -3239,15 +3436,7 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         ),
         None => None,
     };
-    let pending_escrow = match &file.pending_intent {
-        Some(i) => Some(decode_b58(&i.escrow_pda, "pending_intent.escrow_pda")?),
-        None => None,
-    };
-    let obs_escrow = match &file.observed_escrow_pda {
-        Some(s) => Some(decode_b58(s, "observed_escrow_pda")?),
-        None => None,
-    };
-    let flag_escrow = match opt_b58("escrow-pda")? {
+    let flag_escrow = match flag_escrow_input {
         Some(pk) => {
             if let Some(ce) = canonical_escrow {
                 if pk != ce {
@@ -3257,9 +3446,11 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
                     ));
                 }
             }
-            if let Some(pe) = pending_escrow {
-                if pk != pe {
-                    return Err("--escrow-pda conflicts with swap file's pending_intent.escrow_pda".into());
+            if !can_supersede_lock_intent {
+                if let Some(pe) = pending_escrow {
+                    if pk != pe {
+                        return Err("--escrow-pda conflicts with swap file's pending_intent.escrow_pda".into());
+                    }
                 }
             }
             if let Some(oe) = obs_escrow {
@@ -3349,19 +3540,52 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         sender_ta,
     };
 
-    let sol_obs = swap_cli::watch::sol::poll_sol_dual(
-        sol_rpc_1.as_ref(),
-        sol_rpc_2.as_deref(),
-        &query,
-        now,
-        single_node_ok,
-    )
-    .map_err(|e| format!("solana watcher: {e}"))?;
+    let (mut sol_obs, now) = match fixed_now {
+        Some(t) => {
+            let obs = swap_cli::watch::sol::poll_sol_dual(
+                sol_rpc_1.as_ref(),
+                sol_rpc_2.as_deref(),
+                &query,
+                t,
+                single_node_ok,
+            )
+            .map_err(|e| format!("solana watcher: {}", scrub_urls(&e.to_string(), &sol_rpcs)))?;
+            (obs, t)
+        }
+        None => {
+            let obs = swap_cli::watch::sol::poll_sol_dual_with_now(
+                sol_rpc_1.as_ref(),
+                sol_rpc_2.as_deref(),
+                &query,
+                now_unix,
+                single_node_ok,
+            )
+            .map_err(|e| format!("solana watcher: {}", scrub_urls(&e.to_string(), &sol_rpcs)))?;
+            // Compute decision wall clock AFTER both Solana RPC polls complete (`MED-5`).
+            (obs, now_unix())
+        }
+    };
+    if let Some(err) = sol_obs.second_error.as_mut() {
+        *err = scrub_urls(err, &sol_rpcs);
+    }
 
-    let mut decision = swap_cli::sol_engine::decide(&file, &noid_obs, &sol_obs, now);
+    let mut decision = swap_cli::sol_engine::decide_with_genesis_override(
+        &file,
+        &noid_obs,
+        &sol_obs,
+        now,
+        sol_genesis_override.as_deref(),
+    );
+    if let Some(ref gh) = sol_genesis_override {
+        decision.warnings.push(format!(
+            "WARNING: overriding expected Devnet genesis hash with --sol-genesis-hash {gh} (local/devnet validator only)"
+        ));
+    }
     decision.warnings.extend(source_notes);
     let gates = file.public.sol.profile.gates();
-    let sol_dual_clean = sol_obs.dual_node_issues(gates).is_empty();
+    let sol_dual_clean = sol_obs
+        .dual_node_issues_with_genesis(gates, sol_genesis_override.as_deref())
+        .is_empty();
 
     if write {
         file.phase = decision.next_phase;
@@ -3457,7 +3681,11 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         let clear_intent = match &file.pending_intent {
             None => false,
             Some(pi) => match pi.kind.as_str() {
-                "lock_sol" => file.observed_lock_id.as_deref() == Some(pi.lock_id_hex.as_str()),
+                "lock_sol" => {
+                    file.observed_lock_id.is_some()
+                        || decision.next_phase == swap_cli::sol_swapfile::SolPhase::SolClaimed
+                        || decision.learned_secret.is_some()
+                }
                 "reveal_sol" => matches!(
                     decision.next_phase,
                     swap_cli::sol_swapfile::SolPhase::SolClaimed
@@ -3467,11 +3695,13 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
                         | swap_cli::sol_swapfile::SolPhase::Lost
                 ),
                 "refund_sol" => {
-                    sol_dual_clean
-                        && sol_obs.primary.lock.as_ref().is_some_and(|l| {
-                            l.account.status == sol_htlc::state::LockStatus::Refunded
-                                && hex::encode(l.account.lock_id) == pi.lock_id_hex
-                        })
+                    decision.next_phase == swap_cli::sol_swapfile::SolPhase::SolClaimed
+                        || decision.learned_secret.is_some()
+                        || (sol_dual_clean
+                            && sol_obs.primary.lock.as_ref().is_some_and(|l| {
+                                l.account.status == sol_htlc::state::LockStatus::Refunded
+                                    && hex::encode(l.account.lock_id) == pi.lock_id_hex
+                            }))
                 }
                 "close_sol" => sol_dual_clean && sol_obs.primary.lock.is_none(),
                 _ => false,
@@ -3479,10 +3709,11 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         };
         if clear_intent
             || (decision.next_phase.is_terminal()
-                && file
+                && (file
                     .pending_intent
                     .as_ref()
-                    .is_some_and(|i| i.kind != "close_sol"))
+                    .is_some_and(|i| i.kind != "close_sol")
+                    || decision.next_phase == swap_cli::sol_swapfile::SolPhase::Aborted))
         {
             file.clear_pending_intent();
         }
@@ -3519,7 +3750,9 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     }))
 }
 
-/// Select the unique open matching Parano1d contract instance for `sol claim`.
+/// Select the unique open matching Parano1d contract instance for `sol claim` (`HIGH-1`).
+/// When `file.noid_funded_slot` is recorded, requires an exact `(slot_index, creation_id)` match
+/// and fails closed if absent (never falling back to another matching instance).
 fn select_open_noid_instance(
     file: &swap_cli::sol_swapfile::SolSwapFile,
     noid: &NoidObservation,
@@ -3539,12 +3772,15 @@ fn select_open_noid_instance(
         );
     }
     if let Some((slot, cid)) = file.noid_funded_slot {
-        if let Some(found) = matches
-            .iter()
+        return matches
+            .into_iter()
             .find(|m| m.instance.slot_index == slot && m.instance.creation_id == cid)
-        {
-            return Ok(found.instance.clone());
-        }
+            .map(|m| m.instance)
+            .ok_or_else(|| {
+                format!(
+                    "tracked Parano1d contract instance (slot={slot}, creation_id={cid}) is not open among observed matching instances; refusing to substitute another slot"
+                )
+            });
     }
     if matches.len() == 1 {
         return Ok(matches[0].instance.clone());
@@ -3555,58 +3791,395 @@ fn select_open_noid_instance(
     ))
 }
 
+/// Read an epoch-consistent `(tip, call_height, epoch_anchor)` triple from a live Parano1d RPC,
+/// verifying `paranoid_blockCount` before and after `paranoid_getEpochAnchor` fall in the same
+/// transaction epoch (retrying up to 3 times on boundary straddle).
+fn sol_claim_live_height_and_anchor(rpc: &dyn JsonRpc) -> Res<(u64, u64, [u8; 32])> {
+    let mut resolved = None;
+    for _ in 0..3 {
+        let before_val = rpc
+            .call("paranoid_blockCount", serde_json::json!([]))
+            .map_err(|e| format!("parano1d rpc: paranoid_blockCount: {e}"))?;
+        let before: u64 = serde_json::from_value(before_val)
+            .map_err(|e| format!("parano1d rpc: paranoid_blockCount decode: {e}"))?;
+        let anchor = swap_cli::client::raw::fetch_epoch_anchor(rpc)
+            .map_err(|e| format!("parano1d rpc: {e}"))?;
+        let after_val = rpc
+            .call("paranoid_blockCount", serde_json::json!([]))
+            .map_err(|e| format!("parano1d rpc: paranoid_blockCount: {e}"))?;
+        let after: u64 = serde_json::from_value(after_val)
+            .map_err(|e| format!("parano1d rpc: paranoid_blockCount decode: {e}"))?;
+        let c1 = before
+            .checked_add(1)
+            .ok_or_else(|| "parano1d tip height overflows u64".to_string())?;
+        let c2 = after
+            .checked_add(1)
+            .ok_or_else(|| "parano1d tip height overflows u64".to_string())?;
+        if params::epoch_anchor_height_for_child(c1) == params::epoch_anchor_height_for_child(c2) {
+            resolved = Some((after, c2, anchor));
+            break;
+        }
+    }
+    let (tip, call_height, anchor) = resolved.ok_or_else(|| {
+        "the Parano1d epoch anchor rotated while it was being read; run `swap-cli sol claim` again"
+            .to_string()
+    })?;
+    if anchor == [0u8; 32] {
+        return Err("Parano1d epoch anchor is all zero; refusing to build transaction".into());
+    }
+    Ok((tip, call_height, anchor))
+}
+
 /// Read an epoch-consistent `(tip, call_height, epoch_anchor)` triple from Parano1d.
-/// For live RPCs, verifies `paranoid_blockCount` before and after `paranoid_getEpochAnchor`
-/// fall in the same transaction epoch (retrying up to 3 times on boundary straddle).
 fn sol_claim_height_and_anchor(
     rpc: &dyn JsonRpc,
     noid: &NoidObservation,
     is_live_rpc: bool,
 ) -> Res<(u64, u64, [u8; 32])> {
-    let (tip, call_height, anchor) = if is_live_rpc {
-        let mut resolved = None;
-        for _ in 0..3 {
-            let before_val = rpc
-                .call("paranoid_blockCount", serde_json::json!([]))
-                .map_err(|e| format!("parano1d rpc: paranoid_blockCount: {e}"))?;
-            let before: u64 = serde_json::from_value(before_val)
-                .map_err(|e| format!("parano1d rpc: paranoid_blockCount decode: {e}"))?;
-            let anchor = swap_cli::client::raw::fetch_epoch_anchor(rpc)
-                .map_err(|e| format!("parano1d rpc: {e}"))?;
-            let after_val = rpc
-                .call("paranoid_blockCount", serde_json::json!([]))
-                .map_err(|e| format!("parano1d rpc: paranoid_blockCount: {e}"))?;
-            let after: u64 = serde_json::from_value(after_val)
-                .map_err(|e| format!("parano1d rpc: paranoid_blockCount decode: {e}"))?;
-            let c1 = before
-                .checked_add(1)
-                .ok_or_else(|| "parano1d tip height overflows u64".to_string())?;
-            let c2 = after
-                .checked_add(1)
-                .ok_or_else(|| "parano1d tip height overflows u64".to_string())?;
-            if params::epoch_anchor_height_for_child(c1) == params::epoch_anchor_height_for_child(c2) {
-                resolved = Some((after, c2, anchor));
-                break;
-            }
-        }
-        resolved.ok_or_else(|| {
-            "the Parano1d epoch anchor rotated while it was being read; run `swap-cli sol claim` again"
-                .to_string()
-        })?
+    if is_live_rpc {
+        sol_claim_live_height_and_anchor(rpc)
     } else {
         let anchor = noid
             .epoch_anchor
             .ok_or_else(|| "Parano1d fixture did not supply an epoch_anchor".to_string())?;
+        if anchor == [0u8; 32] {
+            return Err("Parano1d epoch anchor is all zero; refusing to build transaction".into());
+        }
         let call_h = noid
             .tip
             .checked_add(1)
             .ok_or_else(|| "parano1d tip height overflows u64".to_string())?;
-        (noid.tip, call_h, anchor)
-    };
-    if anchor == [0u8; 32] {
-        return Err("Parano1d epoch anchor is all zero; refusing to build transaction".into());
+        Ok((noid.tip, call_h, anchor))
     }
-    Ok((tip, call_height, anchor))
+}
+
+/// Verify Parano1d tip header freshness (`MED-4`), optional `--noid-rpc-2` consensus & freshness
+/// (`MED-4`), and mempool/floor advisories (`INFO-11`) for `sol claim`.
+#[allow(clippy::too_many_arguments)]
+fn sol_claim_check_freshness_and_second_node(
+    role: Role,
+    noid: &NoidObservation,
+    tip: u64,
+    epoch_anchor: [u8; 32],
+    fee: u64,
+    is_live_rpc: bool,
+    rpc2: Option<&dyn JsonRpc>,
+    all_urls: &[String],
+    warnings: &mut Vec<String>,
+) -> Res<()> {
+    let fail_on_freshness_or_r2_err = role == Role::Alice;
+    if is_live_rpc {
+        let now = now_unix();
+        match noid.tip_time {
+            Some(t) if t > 0 => {
+                let lag = now.saturating_sub(t);
+                if lag > swap_cli::sol_engine::MAX_NOID_TIP_LAG_S {
+                    let msg = format!(
+                        "Parano1d tip header timestamp trails wall clock by {lag}s (limit {}s)",
+                        swap_cli::sol_engine::MAX_NOID_TIP_LAG_S
+                    );
+                    if fail_on_freshness_or_r2_err {
+                        return Err(format!("{msg}; refusing Alice refund"));
+                    }
+                    warnings.push(msg);
+                }
+            }
+            _ => {
+                let msg = "Parano1d tip header timestamp is unavailable on live RPC";
+                if fail_on_freshness_or_r2_err {
+                    return Err(format!("{msg}; refusing Alice refund"));
+                }
+                warnings.push(format!("{msg}; cannot verify node clock freshness"));
+            }
+        }
+
+        if let Some(r2) = rpc2 {
+            match sol_claim_live_height_and_anchor(r2) {
+                Err(e) => {
+                    let scrubbed = scrub_urls(&e, all_urls);
+                    let msg = format!("second Parano1d RPC (--noid-rpc-2) failed: {scrubbed}");
+                    if fail_on_freshness_or_r2_err {
+                        return Err(msg);
+                    }
+                    warnings.push(msg);
+                }
+                Ok((tip2, _call_h2, anchor2)) => {
+                    if anchor2 != epoch_anchor {
+                        return Err(
+                            "dual-RPC Parano1d epoch_anchor disagreement between --noid-rpc and --noid-rpc-2"
+                                .into(),
+                        );
+                    }
+                    if tip.abs_diff(tip2) > 2 {
+                        return Err(format!(
+                            "dual-RPC Parano1d tip height disagreement: --noid-rpc={tip} vs --noid-rpc-2={tip2} (diff > 2)"
+                        ));
+                    }
+                    let tip_time2_res = r2
+                        .call("paranoid_getBlockHeader", serde_json::json!([tip2]))
+                        .map_err(|e| scrub_urls(&e.to_string(), all_urls))
+                        .and_then(|v| {
+                            if v.is_null() {
+                                Ok(None)
+                            } else {
+                                v.get("timestamp")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .map(Some)
+                                    .ok_or_else(|| {
+                                        "paranoid_getBlockHeader: missing u64 timestamp".to_string()
+                                    })
+                            }
+                        });
+                    let now2 = now_unix();
+                    match tip_time2_res {
+                        Err(e) => {
+                            let msg = format!(
+                                "second Parano1d RPC (--noid-rpc-2) block header failed: {e}"
+                            );
+                            if fail_on_freshness_or_r2_err {
+                                return Err(msg);
+                            }
+                            warnings.push(msg);
+                        }
+                        Ok(Some(t2)) if t2 > 0 => {
+                            let lag2 = now2.saturating_sub(t2);
+                            if lag2 > swap_cli::sol_engine::MAX_NOID_TIP_LAG_S {
+                                let msg = format!(
+                                    "second Parano1d RPC (--noid-rpc-2) tip header timestamp trails wall clock by {lag2}s (limit {}s)",
+                                    swap_cli::sol_engine::MAX_NOID_TIP_LAG_S
+                                );
+                                if fail_on_freshness_or_r2_err {
+                                    return Err(format!("{msg}; refusing Alice refund"));
+                                }
+                                warnings.push(msg);
+                            }
+                        }
+                        Ok(_) => {
+                            let msg =
+                                "second Parano1d RPC (--noid-rpc-2) tip header timestamp is unavailable";
+                            if fail_on_freshness_or_r2_err {
+                                return Err(format!("{msg}; refusing Alice refund"));
+                            }
+                            warnings.push(format!(
+                                "{msg}; cannot verify second node clock freshness"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !noid.pending_calls.is_empty() {
+        warnings.push(format!(
+            "{} pending contract call(s) already in Parano1d mempool for this opening",
+            noid.pending_calls.len()
+        ));
+    }
+    if let Some(rf) = noid.relay_floor {
+        if rf >= fee {
+            warnings.push(format!(
+                "Parano1d relay_floor ({rf}) >= claim fee ({fee}); node may refuse to relay transaction"
+            ));
+        }
+    }
+    if let Some(ff) = noid.fee_floor {
+        if ff >= fee {
+            warnings.push(format!(
+                "Parano1d mempool fee_floor ({ff}) >= claim fee ({fee}); transaction may sit below mempool floor"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct SolBuiltClaimSummary {
+    role_str: &'static str,
+    action_str: &'static str,
+    fail_prefix: &'static str,
+    tx_hash: String,
+    intent_hex: String,
+    intent_bytes_len: usize,
+    call_height: u64,
+    height_class: Option<String>,
+    auth_version: String,
+    fee_micronoid: u64,
+    payout_micronoid: u64,
+    recipient: String,
+    slot_index: u32,
+    creation_id: u64,
+    output_slot: u32,
+}
+
+fn sol_print_or_submit_claim(
+    summary: &SolBuiltClaimSummary,
+    submit: bool,
+    submit_nodes: &[(String, Box<dyn IntentSubmitter>)],
+    all_urls: &[String],
+    mut warnings: Vec<String>,
+    source_label: &str,
+    second_source_label: Option<&str>,
+) -> Res<()> {
+    if !submit {
+        let mut obj = serde_json::json!({
+            "role": summary.role_str,
+            "action": summary.action_str,
+            "mode": "dry_run",
+            "submitted": false,
+            "tx_hash": summary.tx_hash,
+            "call_height": summary.call_height,
+            "authorization_version": summary.auth_version,
+            "fee_micronoid": summary.fee_micronoid,
+            "payout_micronoid": summary.payout_micronoid,
+            "recipient": summary.recipient,
+            "slot_index": summary.slot_index,
+            "creation_id": summary.creation_id,
+            "output_slot": summary.output_slot,
+            "intent_bytes": summary.intent_bytes_len,
+            "self_verified": true,
+            "warnings": warnings,
+            "source": source_label,
+        });
+        if let Some(hc) = &summary.height_class {
+            obj["height_class"] = serde_json::json!(hc);
+        }
+        if let Some(sec) = second_source_label {
+            obj["second_source"] = serde_json::json!(sec);
+        }
+        return print_json(&obj);
+    }
+
+    let refs: Vec<(&str, &dyn IntentSubmitter)> = submit_nodes
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_ref()))
+        .collect();
+    eprintln!(
+        "SUBMITTING {}'s Parano1d {} to {} node(s): {}",
+        summary.role_str,
+        if summary.role_str == "bob" { "claim" } else { "refund" },
+        refs.len(),
+        refs.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+    );
+
+    let scrub_pairs = |pairs: Vec<(String, String)>| -> Vec<(String, String)> {
+        pairs
+            .into_iter()
+            .map(|(n, m)| (n, scrub_urls(&m, all_urls)))
+            .collect()
+    };
+
+    match swap_cli::client::raw::submit_intent_hex(&summary.tx_hash, &summary.intent_hex, &refs) {
+        Ok(report) if !report.has_txid_mismatch() => {
+            let scrubbed_rejected = scrub_pairs(report.rejected);
+            let mut obj = serde_json::json!({
+                "role": summary.role_str,
+                "action": summary.action_str,
+                "mode": "submit",
+                "submitted": true,
+                "tx_hash": report.txid_hex,
+                "call_height": summary.call_height,
+                "authorization_version": summary.auth_version,
+                "fee_micronoid": summary.fee_micronoid,
+                "payout_micronoid": summary.payout_micronoid,
+                "recipient": summary.recipient,
+                "slot_index": summary.slot_index,
+                "creation_id": summary.creation_id,
+                "output_slot": summary.output_slot,
+                "intent_bytes": summary.intent_bytes_len,
+                "self_verified": true,
+                "accepted": report.accepted,
+                "already_pending": report.already_pending,
+                "rejected": scrubbed_rejected,
+                "maybe_sent": false,
+                "warnings": warnings,
+                "source": source_label,
+            });
+            if let Some(hc) = &summary.height_class {
+                obj["height_class"] = serde_json::json!(hc);
+            }
+            if let Some(sec) = second_source_label {
+                obj["second_source"] = serde_json::json!(sec);
+            }
+            print_json(&obj)
+        }
+        Ok(report) => {
+            let scrubbed_rejected = scrub_pairs(report.rejected);
+            warnings.push(
+                "MAY HAVE BEEN SENT (post-write transport error; check node pool before re-salting)"
+                    .into(),
+            );
+            let mut obj = serde_json::json!({
+                "role": summary.role_str,
+                "action": summary.action_str,
+                "mode": "submit",
+                "submitted": false,
+                "tx_hash": summary.tx_hash,
+                "call_height": summary.call_height,
+                "fee_micronoid": summary.fee_micronoid,
+                "payout_micronoid": summary.payout_micronoid,
+                "recipient": summary.recipient,
+                "slot_index": summary.slot_index,
+                "creation_id": summary.creation_id,
+                "self_verified": true,
+                "accepted": [],
+                "already_pending": report.already_pending,
+                "rejected": scrubbed_rejected,
+                "maybe_sent": true,
+                "warnings": warnings,
+                "source": source_label,
+            });
+            if let Some(sec) = second_source_label {
+                obj["second_source"] = serde_json::json!(sec);
+            }
+            print_json(&obj)?;
+            Err(format!(
+                "{}: node returned conflicting txid",
+                summary.fail_prefix
+            ))
+        }
+        Err(e) => {
+            let maybe_sent = e.is_maybe_sent();
+            let rejected = match &e {
+                swap_cli::client::raw::ClaimError::AllNodesRejected(r) => scrub_pairs(r.clone()),
+                _ => vec![("submit".to_string(), scrub_urls(&e.to_string(), all_urls))],
+            };
+            if maybe_sent {
+                warnings.push(
+                    "MAY HAVE BEEN SENT (post-write transport error; check node pool before re-salting)"
+                        .into(),
+                );
+            }
+            let mut obj = serde_json::json!({
+                "role": summary.role_str,
+                "action": summary.action_str,
+                "mode": "submit",
+                "submitted": false,
+                "tx_hash": summary.tx_hash,
+                "call_height": summary.call_height,
+                "fee_micronoid": summary.fee_micronoid,
+                "payout_micronoid": summary.payout_micronoid,
+                "recipient": summary.recipient,
+                "slot_index": summary.slot_index,
+                "creation_id": summary.creation_id,
+                "self_verified": true,
+                "accepted": [],
+                "already_pending": [],
+                "rejected": rejected,
+                "maybe_sent": maybe_sent,
+                "warnings": warnings,
+                "source": source_label,
+            });
+            if let Some(sec) = second_source_label {
+                obj["second_source"] = serde_json::json!(sec);
+            }
+            print_json(&obj)?;
+            Err(format!(
+                "{}: {}",
+                summary.fail_prefix,
+                scrub_urls(&e.to_string(), all_urls)
+            ))
+        }
+    }
 }
 
 /// `swap-cli sol claim`: Parano1d `HashTimeLockV2` claim (Bob) and refund (Alice) executor.
@@ -3618,6 +4191,8 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
         &[
             "swap",
             "noid-rpc",
+            "noid-rpc-2",
+            "noid-rpc2-is-remote",
             "noid-fixture",
             "fee",
             "submit",
@@ -3651,12 +4226,19 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
     }
 
     let noid_rpcs = flags.get("noid-rpc").cloned().unwrap_or_default();
+    let noid_rpc_2s = flags.get("noid-rpc-2").cloned().unwrap_or_default();
     let noid_fixtures = flags.get("noid-fixture").cloned().unwrap_or_default();
+    if noid_rpc_2s.len() > 1 {
+        return Err("give at most one --noid-rpc-2".into());
+    }
+    if !noid_rpc_2s.is_empty() && noid_rpcs.is_empty() {
+        return Err("--noid-rpc-2 requires --noid-rpc".into());
+    }
     if noid_rpcs.is_empty() == noid_fixtures.is_empty() {
         return Err("give exactly one of --noid-rpc URL or --noid-fixture FILE".into());
     }
     if noid_rpcs.len() > 1 {
-        return Err("give at most one --noid-rpc URL (use --submit-rpc for extra broadcast nodes)".into());
+        return Err("give at most one --noid-rpc URL (use --noid-rpc-2 for a second watcher node or --submit-rpc for extra broadcast nodes)".into());
     }
     if noid_fixtures.len() > 1 {
         return Err("give at most one --noid-fixture FILE".into());
@@ -3671,12 +4253,41 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
         return Err("--submit-rpc needs --noid-rpc URL".into());
     }
 
+    let mut all_urls = Vec::with_capacity(noid_rpcs.len() + noid_rpc_2s.len() + extra_submit_rpcs.len());
+    all_urls.extend(noid_rpcs.iter().cloned());
+    all_urls.extend(noid_rpc_2s.iter().cloned());
+    all_urls.extend(extra_submit_rpcs.iter().cloned());
+
     let net = net(flags)?;
     let explicit_transport = flags.contains_key("transport");
 
-    // Open & validate ALL live RPC transports (including plain-HTTP refusal) BEFORE locking or proving.
-    let (rpc, source_label): (Box<dyn JsonRpc>, String) = if is_live_rpc {
-        sol_open_url(&net, explicit_transport, &noid_rpcs[0])?
+    // Open & validate ALL live RPC transports (including distinctness & plain-HTTP refusal) BEFORE locking or proving.
+    let mut source_notes = Vec::new();
+    let (rpc, rpc2, source_label, second_source_label): (
+        Box<dyn JsonRpc>,
+        Option<Box<dyn JsonRpc>>,
+        String,
+        Option<String>,
+    ) = if is_live_rpc {
+        let pair: Vec<String> = noid_rpcs
+            .iter()
+            .chain(noid_rpc_2s.iter())
+            .cloned()
+            .collect();
+        source_notes.extend(sol_check_distinct_endpoints(
+            "noid",
+            &pair,
+            flags.contains_key("noid-rpc2-is-remote"),
+        )?);
+        let (r1, l1) = sol_open_url(&net, explicit_transport, &noid_rpcs[0])?;
+        let (r2, l2) = match noid_rpc_2s.first() {
+            Some(u2) => {
+                let (r, l) = sol_open_url(&net, explicit_transport, u2)?;
+                (Some(r), Some(l))
+            }
+            None => (None, None),
+        };
+        (r1, r2, l1, l2)
     } else {
         let fx_path = &noid_fixtures[0];
         let raw = read_json_file(fx_path)?;
@@ -3687,14 +4298,20 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
         }
         (
             Box::new(FixtureRpc::from_file(Path::new(fx_path)).map_err(|e| e.to_string())?),
+            None,
             format!("fixture {fx_path}"),
+            None,
         )
     };
 
     let mut submit_nodes: Vec<(String, Box<dyn IntentSubmitter>)> = Vec::new();
+    let mut seen_submit = std::collections::HashSet::new();
+    if is_live_rpc {
+        seen_submit.insert(endpoint_dedup_key(&noid_rpcs[0]));
+    }
     for u in &extra_submit_rpcs {
         let (sub_rpc, _) = sol_open_url(&net, explicit_transport, u)?;
-        if submit {
+        if submit && seen_submit.insert(endpoint_dedup_key(u)) {
             submit_nodes.push((redact(u), Box::new(RpcSubmitter(sub_rpc))));
         }
     }
@@ -3706,8 +4323,23 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
     // Acquire exclusive lock when submitting live.
     let _lock = if submit { Some(lock_swap_file(&swap_path)?) } else { None };
     let file = swap_cli::sol_swapfile::SolSwapFile::load(&swap_path).map_err(|e| e.to_string())?;
-    if file.phase == swap_cli::sol_swapfile::SolPhase::Aborted {
-        return Err("refusing `sol claim`: swap file is already in terminal phase `aborted`".into());
+    if file.phase.is_terminal() {
+        return Err(format!(
+            "refusing `sol claim`: swap file is already in terminal phase `{}`",
+            file.phase
+        ));
+    }
+    if file.role == Role::Bob
+        && matches!(
+            file.phase,
+            swap_cli::sol_swapfile::SolPhase::Created
+                | swap_cli::sol_swapfile::SolPhase::NoidFunded
+        )
+    {
+        return Err(format!(
+            "refusing `sol claim`: Bob's swap is in phase `{}`; run `swap-cli sol tick --write` after locking Solana and observing Alice's claim first",
+            file.phase
+        ));
     }
 
     let opening = file.public.opening().map_err(|e| e.to_string())?;
@@ -3737,8 +4369,9 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
     let ignore_rotation_guard = flags.contains_key("ignore-rotation-guard");
     let intent_out = flags.get("intent-out").and_then(|v| v.first()).cloned();
     let gates = file.public.sol.profile.gates();
+    let mut warnings = source_notes;
 
-    match file.role {
+    let (summary, intent_hex_to_write) = match file.role {
         Role::Bob => {
             if flags.contains_key("wallet") {
                 return Err("--wallet is for Alice's Parano1d recovery path only; Bob claims using revealed_secret_hex".into());
@@ -3784,7 +4417,7 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 .with_agreed_amount(file.public.amount_micronoid)
                 .with_tracked_slot(file.noid_funded_slot.map(|(s, _)| s), true)
                 .observe(None)
-                .map_err(|e| format!("parano1d watcher: {e}"))?;
+                .map_err(|e| format!("parano1d watcher: {}", scrub_urls(&e.to_string(), &all_urls)))?;
             let instance = select_open_noid_instance(&file, &noid)?;
             if fee >= instance.amount_micronoid {
                 return Err(format!(
@@ -3793,7 +4426,8 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 ));
             }
             let (tip, call_height, epoch_anchor) =
-                sol_claim_height_and_anchor(&*rpc, &noid, is_live_rpc)?;
+                sol_claim_height_and_anchor(&*rpc, &noid, is_live_rpc)
+                    .map_err(|e| scrub_urls(&e, &all_urls))?;
 
             if tip >= file.public.deadline_height || call_height >= file.public.deadline_height {
                 return Err(format!(
@@ -3802,8 +4436,19 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 ));
             }
 
+            sol_claim_check_freshness_and_second_node(
+                Role::Bob,
+                &noid,
+                tip,
+                epoch_anchor,
+                fee,
+                is_live_rpc,
+                rpc2.as_deref(),
+                &all_urls,
+                &mut warnings,
+            )?;
+
             let height_class = params::classify_claim_height(call_height, file.public.deadline_height);
-            let mut warnings = Vec::new();
             if let params::RotationGuard::WaitForBoundary { blocks } =
                 gates.rotation_guard(call_height)
             {
@@ -3830,27 +4475,10 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                     file.public.deadline_height
                 ));
             }
-            if !noid.pending_calls.is_empty() {
-                warnings.push(format!(
-                    "{} pending contract call(s) already in Parano1d mempool for this opening",
-                    noid.pending_calls.len()
-                ));
-            }
-            if is_live_rpc {
-                if let Some(t) = noid.tip_time.filter(|&t| t > 0) {
-                    let lag = now_unix().saturating_sub(t);
-                    if lag > swap_cli::sol_engine::MAX_NOID_TIP_LAG_S {
-                        warnings.push(format!(
-                            "Parano1d tip header timestamp trails wall clock by {lag}s (limit {}s)",
-                            swap_cli::sol_engine::MAX_NOID_TIP_LAG_S
-                        ));
-                    }
-                }
-            }
 
             let output_slot =
                 swap_cli::client::raw::fetch_slot_hint(&*rpc, &opening.claim_recipient.0)
-                    .map_err(|e| format!("parano1d slot hint: {e}"))?;
+                    .map_err(|e| format!("parano1d slot hint: {}", scrub_urls(&e.to_string(), &all_urls)))?;
 
             let plan = swap_cli::client::raw::build_claim(swap_cli::client::raw::ClaimInputs {
                 opening: &opening,
@@ -3865,6 +4493,10 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 secret: &secret,
             })
             .map_err(|e| format!("claim build/prove failed: {e}"))?;
+            // Zeroize & drop secret buffers immediately after proving (`LOW-8`).
+            drop(secret);
+            drop(secret_bytes);
+            drop(file);
 
             // Locally re-decode & verify the serialized ObjectIntent wire bytes BEFORE returning or submitting!
             let (decoded, decoded_txid) =
@@ -3877,90 +4509,25 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 );
             }
 
-            if let Some(out) = intent_out {
-                write_new(Path::new(&out), plan.intent_hex().as_bytes())?;
-            }
-
-            if !submit {
-                return print_json(&serde_json::json!({
-                    "role": "bob",
-                    "action": "claim_noid",
-                    "mode": "dry_run",
-                    "submitted": false,
-                    "tx_hash": plan.txid_hex(),
-                    "call_height": plan.call_height,
-                    "height_class": format!("{:?}", plan.height_class),
-                    "authorization_version": format!("{:?}", plan.version),
-                    "fee_micronoid": plan.fee_micronoid,
-                    "payout_micronoid": plan.amount_out,
-                    "recipient": plan.recipient.to_bech32(),
-                    "slot_index": instance.slot_index,
-                    "creation_id": instance.creation_id,
-                    "output_slot": output_slot,
-                    "intent_bytes": plan.intent_bytes.len(),
-                    "self_verified": true,
-                    "warnings": warnings,
-                    "source": source_label,
-                }));
-            }
-
-            let refs: Vec<(&str, &dyn IntentSubmitter)> = submit_nodes
-                .iter()
-                .map(|(n, s)| (n.as_str(), s.as_ref()))
-                .collect();
-            eprintln!(
-                "SUBMITTING Bob's Parano1d claim to {} node(s): {}",
-                refs.len(),
-                refs.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
-            );
-            match swap_cli::client::raw::submit_claim(&plan, &refs) {
-                Ok(report) => print_json(&serde_json::json!({
-                    "role": "bob",
-                    "action": "claim_noid",
-                    "mode": "submit",
-                    "submitted": true,
-                    "tx_hash": report.txid_hex,
-                    "call_height": plan.call_height,
-                    "height_class": format!("{:?}", plan.height_class),
-                    "authorization_version": format!("{:?}", plan.version),
-                    "fee_micronoid": plan.fee_micronoid,
-                    "payout_micronoid": plan.amount_out,
-                    "recipient": plan.recipient.to_bech32(),
-                    "slot_index": instance.slot_index,
-                    "creation_id": instance.creation_id,
-                    "output_slot": output_slot,
-                    "intent_bytes": plan.intent_bytes.len(),
-                    "self_verified": true,
-                    "accepted": report.accepted,
-                    "rejected": report.rejected,
-                    "warnings": warnings,
-                    "source": source_label,
-                })),
-                Err(e) => {
-                    let rejected = match &e {
-                        swap_cli::client::raw::ClaimError::AllNodesRejected(r) => r.clone(),
-                        _ => vec![("submit".to_string(), e.to_string())],
-                    };
-                    print_json(&serde_json::json!({
-                        "role": "bob",
-                        "action": "claim_noid",
-                        "mode": "submit",
-                        "submitted": false,
-                        "tx_hash": plan.txid_hex(),
-                        "call_height": plan.call_height,
-                        "fee_micronoid": plan.fee_micronoid,
-                        "payout_micronoid": plan.amount_out,
-                        "slot_index": instance.slot_index,
-                        "creation_id": instance.creation_id,
-                        "self_verified": true,
-                        "accepted": [],
-                        "rejected": rejected,
-                        "warnings": warnings,
-                        "source": source_label,
-                    }))?;
-                    Err(format!("claim not submitted: {e}"))
-                }
-            }
+            let intent_hex = plan.intent_hex();
+            let summary = SolBuiltClaimSummary {
+                role_str: "bob",
+                action_str: "claim_noid",
+                fail_prefix: "claim not submitted",
+                tx_hash: plan.txid_hex(),
+                intent_hex: intent_hex.clone(),
+                intent_bytes_len: plan.intent_bytes.len(),
+                call_height: plan.call_height,
+                height_class: Some(format!("{:?}", plan.height_class)),
+                auth_version: format!("{:?}", plan.version),
+                fee_micronoid: plan.fee_micronoid,
+                payout_micronoid: plan.amount_out,
+                recipient: plan.recipient.to_bech32(),
+                slot_index: instance.slot_index,
+                creation_id: instance.creation_id,
+                output_slot,
+            };
+            (summary, intent_hex)
         }
         Role::Alice => {
             let wallet_path = required(
@@ -3983,6 +4550,7 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
             let key = WalletFile::load(Path::new(wallet_path))
                 .and_then(|w| w.open(&pass))
                 .map_err(|e| format!("--wallet {wallet_path}: {e}"))?;
+            drop(pass);
             if key.address() != opening.recovery_authority {
                 return Err(format!(
                     "--wallet address {} does not match swap recovery_authority {}",
@@ -3995,7 +4563,7 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 .with_agreed_amount(file.public.amount_micronoid)
                 .with_tracked_slot(file.noid_funded_slot.map(|(s, _)| s), true)
                 .observe(None)
-                .map_err(|e| format!("parano1d watcher: {e}"))?;
+                .map_err(|e| format!("parano1d watcher: {}", scrub_urls(&e.to_string(), &all_urls)))?;
             let instance = select_open_noid_instance(&file, &noid)?;
             if fee >= instance.amount_micronoid {
                 return Err(format!(
@@ -4004,16 +4572,29 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 ));
             }
             let (tip, call_height, epoch_anchor) =
-                sol_claim_height_and_anchor(&*rpc, &noid, is_live_rpc)?;
+                sol_claim_height_and_anchor(&*rpc, &noid, is_live_rpc)
+                    .map_err(|e| scrub_urls(&e, &all_urls))?;
 
-            if tip < file.public.deadline_height {
+            // `LOW-7`: Match `build_recovery`, `alice_refund_ready`, and `wallet/flow.rs:583` (`call_height < deadline`).
+            if call_height < file.public.deadline_height {
                 return Err(format!(
-                    "refund branch is not open yet: Parano1d tip {tip} < deadline_height {}",
+                    "refund branch is not open yet: next call height {call_height} (Parano1d tip {tip}) < deadline_height {}",
                     file.public.deadline_height
                 ));
             }
 
-            let mut warnings = Vec::new();
+            sol_claim_check_freshness_and_second_node(
+                Role::Alice,
+                &noid,
+                tip,
+                epoch_anchor,
+                fee,
+                is_live_rpc,
+                rpc2.as_deref(),
+                &all_urls,
+                &mut warnings,
+            )?;
+
             if let params::RotationGuard::WaitForBoundary { blocks } =
                 gates.rotation_guard(call_height)
             {
@@ -4027,16 +4608,10 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                     "--ignore-rotation-guard: proving refund with {blocks} block(s) until epoch anchor rotation"
                 ));
             }
-            if !noid.pending_calls.is_empty() {
-                warnings.push(format!(
-                    "{} pending contract call(s) already in Parano1d mempool for this opening",
-                    noid.pending_calls.len()
-                ));
-            }
 
             let output_slot =
                 swap_cli::client::raw::fetch_slot_hint(&*rpc, &opening.recovery_recipient.0)
-                    .map_err(|e| format!("parano1d slot hint: {e}"))?;
+                    .map_err(|e| format!("parano1d slot hint: {}", scrub_urls(&e.to_string(), &all_urls)))?;
 
             let plan = swap_cli::wallet::contract::build_recovery(
                 swap_cli::wallet::contract::RecoveryInputs {
@@ -4050,95 +4625,45 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 },
             )
             .map_err(|e| format!("refund build/prove failed: {e}"))?;
+            // Zeroize & drop recovery wallet key immediately after proving (`LOW-8`).
+            drop(key);
+            drop(file);
 
-            if let Some(out) = intent_out {
-                write_new(Path::new(&out), plan.intent_hex().as_bytes())?;
-            }
-
-            if !submit {
-                return print_json(&serde_json::json!({
-                    "role": "alice",
-                    "action": "refund_noid",
-                    "mode": "dry_run",
-                    "submitted": false,
-                    "tx_hash": plan.txid_hex(),
-                    "call_height": plan.call_height,
-                    "authorization_version": format!("{:?}", plan.version),
-                    "fee_micronoid": plan.fee,
-                    "payout_micronoid": plan.amount_out,
-                    "recipient": plan.recipient.to_bech32(),
-                    "slot_index": instance.slot_index,
-                    "creation_id": instance.creation_id,
-                    "output_slot": output_slot,
-                    "intent_bytes": plan.intent_bytes.len(),
-                    "self_verified": true,
-                    "warnings": warnings,
-                    "source": source_label,
-                }));
-            }
-
-            let refs: Vec<(&str, &dyn IntentSubmitter)> = submit_nodes
-                .iter()
-                .map(|(n, s)| (n.as_str(), s.as_ref()))
-                .collect();
-            eprintln!(
-                "SUBMITTING Alice's Parano1d refund to {} node(s): {}",
-                refs.len(),
-                refs.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
-            );
-            match swap_cli::client::raw::submit_intent_hex(
-                &plan.txid_hex(),
-                &plan.intent_hex(),
-                &refs,
-            ) {
-                Ok(report) => print_json(&serde_json::json!({
-                    "role": "alice",
-                    "action": "refund_noid",
-                    "mode": "submit",
-                    "submitted": true,
-                    "tx_hash": report.txid_hex,
-                    "call_height": plan.call_height,
-                    "authorization_version": format!("{:?}", plan.version),
-                    "fee_micronoid": plan.fee,
-                    "payout_micronoid": plan.amount_out,
-                    "recipient": plan.recipient.to_bech32(),
-                    "slot_index": instance.slot_index,
-                    "creation_id": instance.creation_id,
-                    "output_slot": output_slot,
-                    "intent_bytes": plan.intent_bytes.len(),
-                    "self_verified": true,
-                    "accepted": report.accepted,
-                    "rejected": report.rejected,
-                    "warnings": warnings,
-                    "source": source_label,
-                })),
-                Err(e) => {
-                    let rejected = match &e {
-                        swap_cli::client::raw::ClaimError::AllNodesRejected(r) => r.clone(),
-                        _ => vec![("submit".to_string(), e.to_string())],
-                    };
-                    print_json(&serde_json::json!({
-                        "role": "alice",
-                        "action": "refund_noid",
-                        "mode": "submit",
-                        "submitted": false,
-                        "tx_hash": plan.txid_hex(),
-                        "call_height": plan.call_height,
-                        "fee_micronoid": plan.fee,
-                        "payout_micronoid": plan.amount_out,
-                        "slot_index": instance.slot_index,
-                        "creation_id": instance.creation_id,
-                        "self_verified": true,
-                        "accepted": [],
-                        "rejected": rejected,
-                        "warnings": warnings,
-                        "source": source_label,
-                    }))?;
-                    Err(format!("refund not submitted: {e}"))
-                }
-            }
+            let intent_hex = plan.intent_hex();
+            let summary = SolBuiltClaimSummary {
+                role_str: "alice",
+                action_str: "refund_noid",
+                fail_prefix: "refund not submitted",
+                tx_hash: plan.txid_hex(),
+                intent_hex: intent_hex.clone(),
+                intent_bytes_len: plan.intent_bytes.len(),
+                call_height: plan.call_height,
+                height_class: None,
+                auth_version: format!("{:?}", plan.version),
+                fee_micronoid: plan.fee,
+                payout_micronoid: plan.amount_out,
+                recipient: plan.recipient.to_bech32(),
+                slot_index: instance.slot_index,
+                creation_id: instance.creation_id,
+                output_slot,
+            };
+            (summary, intent_hex)
         }
+    };
+
+    if let Some(out) = intent_out {
+        write_new(Path::new(&out), intent_hex_to_write.as_bytes())?;
     }
+
+    sol_print_or_submit_claim(
+        &summary,
+        submit,
+        &submit_nodes,
+        &all_urls,
+        warnings,
+        &source_label,
+        second_source_label.as_deref(),
+    )
 }
 
 fn now_unix() -> u64 {
@@ -4411,5 +4936,195 @@ mod tests {
         let (pos, flags) = parse_flags(&args).unwrap();
         assert_eq!(pos, vec!["swap.json".to_string()]);
         assert!(flags.contains_key("ignore-rotation-guard") && flags.contains_key("sol-rpc2-is-remote"));
+    }
+
+    #[test]
+    fn sol_open_url_validates_https_before_curl_and_ipv4_mapped_ipv6_dedups() {
+        let strict = net_with(false, false);
+        for bad in [
+            "https://user:pass@api.devnet.solana.com/SECRETKEY",
+            "https://api.devnet.solana.com:0/SECRETKEY",
+            "https://api.devnet.solana.com:99999/SECRETKEY",
+            "https://[not-ipv6]/SECRETKEY",
+            "https://api.devnet.solana.com#frag",
+            "https:///SECRETKEY",
+            "ftp://api.devnet.solana.com/SECRETKEY",
+        ] {
+            let err = sol_open_url(&strict, false, bad).err().unwrap();
+            assert!(!err.contains("SECRETKEY") && !err.contains("user:pass"), "{bad}: {err}");
+        }
+        // IPv4-mapped IPv6 normalizes to canonical IPv4 (`LOW-9`), so sol_check_distinct_endpoints refuses both!
+        let err = sol_check_distinct_endpoints(
+            "sol",
+            &[
+                "https://192.0.2.1:443/KEY1".to_string(),
+                "https://[::ffff:192.0.2.1]/KEY2".to_string(),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("different endpoint"), "{err}");
+        assert!(!err.contains("KEY1") && !err.contains("KEY2"), "{err}");
+    }
+
+    #[test]
+    fn scrub_urls_strips_urls_credentials_paths_and_queries() {
+        let urls = vec![
+            "https://alice:s3cr3t@rpc.example.com:8443/v1/APIKEY?tok=XYZ".to_string(),
+        ];
+        let scrubbed = scrub_urls(
+            "curl error on https://alice:s3cr3t@rpc.example.com:8443/v1/APIKEY?tok=XYZ and https://rpc.example.com:8443/v1/APIKEY?tok=XYZ",
+            &urls,
+        );
+        assert!(!scrubbed.contains("s3cr3t") && !scrubbed.contains("APIKEY") && !scrubbed.contains("XYZ"), "{scrubbed}");
+        assert!(scrubbed.contains("https://rpc.example.com:8443"), "{scrubbed}");
+    }
+
+    #[test]
+    fn write_new_is_atomic_mode_600_and_never_overwrites_different() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intent.hex");
+        write_new(&path, b"deadbeef").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Same bytes succeeds idempotently.
+        write_new(&path, b"deadbeef").unwrap();
+        // Different bytes fails closed without modifying file.
+        let err = write_new(&path, b"cafebabe").unwrap_err();
+        assert!(err.contains("never overwritten"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"deadbeef");
+    }
+
+    #[test]
+    fn select_open_noid_instance_fails_closed_when_tracked_slot_missing() {
+        use swap_cli::secret::Secret;
+        use swap_cli::sol_params::{SolAsset, SolProfileName};
+        use swap_cli::sol_swapfile::{SolSwapFile, SolSwapPublic};
+        use swap_cli::solkey::pubkey_b58;
+        use swap_cli::swapfile::{KdfParams, Passphrase};
+        use swap_cli::watch::{NoidInstance, NoidInstanceStatus};
+
+        let secret = Secret::from_bytes([0x42u8; 32]);
+        let public = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &pubkey_b58(&[0x11; 32]),
+            &pubkey_b58(&[0x22; 32]),
+            &pubkey_b58(&[0x33; 32]),
+            None,
+            &htlc_harness::addr([0xaa; 32]),
+            &htlc_harness::addr([0xbb; 32]),
+            10_000_000,
+            10_000,
+            params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let mut bob = SolSwapFile::new_bob(public, None, 1_700_000_000).unwrap();
+        bob.noid_funded_slot = Some((7, 42));
+
+        // Only a different (slot=9, cid=99) matching instance is present -> MUST fail closed!
+        let only_other = NoidObservation {
+            instances: vec![NoidInstanceStatus {
+                instance: NoidInstance {
+                    slot_index: 9,
+                    creation_id: 99,
+                    amount_micronoid: 10_000_000,
+                },
+                matches_opening: Some(true),
+                active_authority: None,
+            }],
+            ..Default::default()
+        };
+        let err = select_open_noid_instance(&bob, &only_other).unwrap_err();
+        assert!(err.contains("slot=7") && err.contains("creation_id=42"), "{err}");
+
+        // Adding the exact tracked instance picks (7, 42) even alongside another matching slot!
+        let both = NoidObservation {
+            instances: vec![
+                only_other.instances[0].clone(),
+                NoidInstanceStatus {
+                    instance: NoidInstance {
+                        slot_index: 7,
+                        creation_id: 42,
+                        amount_micronoid: 10_000_000,
+                    },
+                    matches_opening: Some(true),
+                    active_authority: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let picked = select_open_noid_instance(&bob, &both).unwrap();
+        assert_eq!((picked.slot_index, picked.creation_id), (7, 42));
+
+        // Only when `noid_funded_slot` is None does unique `matches.len() == 1` apply.
+        let alice = SolSwapFile::new_alice(
+            bob.public.clone(),
+            &secret,
+            &Passphrase::new("pw"),
+            &KdfParams::fast_for_tests(),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(select_open_noid_instance(&alice, &only_other).unwrap().slot_index, 9);
+        assert!(select_open_noid_instance(&alice, &both).is_err());
+    }
+
+    #[test]
+    fn sol_genesis_hash_override_validation_and_mainnet_refusal() {
+        use swap_cli::sol_params::SolProfileName;
+        use swap_cli::solkey::pubkey_b58;
+
+        let empty = HashMap::new();
+        assert_eq!(parse_sol_genesis_hash_override(&empty, SolProfileName::SolMainnet).unwrap(), None);
+        assert_eq!(parse_sol_genesis_hash_override(&empty, SolProfileName::SolDevnet).unwrap(), None);
+
+        let custom = pubkey_b58(&[0xaa; 32]);
+        let mut with_custom = HashMap::new();
+        with_custom.insert("sol-genesis-hash".into(), vec![custom.clone()]);
+        let err_main = parse_sol_genesis_hash_override(&with_custom, SolProfileName::SolMainnet).unwrap_err();
+        assert!(
+            err_main.contains("--sol-genesis-hash is forbidden on sol-mainnet: Mainnet genesis hash is strictly pinned"),
+            "{err_main}"
+        );
+        assert_eq!(
+            parse_sol_genesis_hash_override(&with_custom, SolProfileName::SolDevnet).unwrap(),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            parse_sol_genesis_hash_override(&with_custom, SolProfileName::SolRehearsal).unwrap(),
+            Some(custom.clone())
+        );
+
+        let mut with_mainnet = HashMap::new();
+        with_mainnet.insert(
+            "sol-genesis-hash".into(),
+            vec![swap_cli::sol_params::MAINNET_GENESIS_HASH.into()],
+        );
+        for prof in [SolProfileName::SolDevnet, SolProfileName::SolRehearsal] {
+            let err_mm = parse_sol_genesis_hash_override(&with_mainnet, prof).unwrap_err();
+            assert!(
+                err_mm.contains("cannot be set to MAINNET_GENESIS_HASH on non-mainnet profiles"),
+                "{err_mm}"
+            );
+        }
+
+        let mut dup = HashMap::new();
+        dup.insert("sol-genesis-hash".into(), vec![custom.clone(), custom]);
+        assert!(parse_sol_genesis_hash_override(&dup, SolProfileName::SolDevnet)
+            .unwrap_err()
+            .contains("at most one --sol-genesis-hash"));
+
+        let mut bad = HashMap::new();
+        bad.insert("sol-genesis-hash".into(), vec!["not-valid-b58!".into()]);
+        assert!(parse_sol_genesis_hash_override(&bad, SolProfileName::SolDevnet)
+            .unwrap_err()
+            .contains("--sol-genesis-hash: invalid Base58"));
     }
 }

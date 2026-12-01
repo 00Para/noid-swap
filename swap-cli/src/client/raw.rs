@@ -321,33 +321,105 @@ pub fn verify_intent_bytes(bytes: &[u8], call_height: u64) -> Result<(ObjectInte
     Ok((intent, txid))
 }
 
+fn strip_0x_trimmed(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t)
+}
+
+impl ClaimError {
+    /// True if submission failed with at least one post-write / unknown-outcome node error (`MED-6`).
+    pub fn is_maybe_sent(&self) -> bool {
+        match self {
+            ClaimError::AllNodesRejected(r) => r.iter().any(|(_, m)| !surely_not_delivered(m)),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitReport {
     pub txid_hex: String,
     pub accepted: Vec<String>,
+    pub already_pending: Vec<String>,
     pub rejected: Vec<(String, String)>,
 }
 
+impl SubmitReport {
+    /// True if any node returned a different txid than `txid_hex`.
+    pub fn has_txid_mismatch(&self) -> bool {
+        self.rejected.iter().any(|(_, m)| m.starts_with("txid mismatch:"))
+    }
+
+    /// Nodes whose rejection indicates the intent may still have reached the network (`MED-6`).
+    pub fn unknown(&self) -> Vec<(&str, &str)> {
+        self.rejected
+            .iter()
+            .filter(|(_, m)| !surely_not_delivered(m))
+            .map(|(n, m)| (n.as_str(), m.as_str()))
+            .collect()
+    }
+}
+
+fn is_already_admitted(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    lower == "already admitted"
+        || lower.starts_with("already admitted:")
+        || lower.starts_with("already admitted ")
+        || lower == "already in mempool"
+        || lower.starts_with("already in mempool:")
+        || lower.starts_with("already in mempool ")
+}
+
 /// Submit an encoded intent hex string to every node (design: at least 3).
-/// A node that answers with a different txid is counted as a rejection.
+/// A node that answers with a different txid is counted as a rejection; a node
+/// answering `"already admitted"` / `"already in mempool"` is counted in `already_pending` (`MED-6`).
+/// If no node returned the matching txid and any node rejected or returned a conflicting txid,
+/// fail closed (`LOW-7`) so a single lying node cannot mask honest rejections.
 pub fn submit_intent_hex(
     txid_hex: &str,
     intent_hex: &str,
     nodes: &[(&str, &dyn IntentSubmitter)],
 ) -> Result<SubmitReport, ClaimError> {
+    let norm_ours = strip_0x_trimmed(txid_hex);
     let mut accepted = Vec::new();
+    let mut already_pending = Vec::new();
     let mut rejected = Vec::new();
+    let mut all_errors = Vec::new();
+    let mut any_txid_mismatch = false;
     for (name, node) in nodes {
         match node.submit_tx_intent(intent_hex) {
-            Ok(txid) if txid.eq_ignore_ascii_case(txid_hex) => accepted.push(name.to_string()),
-            Ok(txid) => rejected.push((name.to_string(), format!("txid mismatch: node {txid}, ours {txid_hex}"))),
-            Err(e) => rejected.push((name.to_string(), e.to_string())),
+            Ok(txid) if strip_0x_trimmed(&txid).eq_ignore_ascii_case(norm_ours) => {
+                accepted.push(name.to_string());
+            }
+            Ok(txid) => {
+                any_txid_mismatch = true;
+                let msg = format!("txid mismatch: node {txid}, ours {txid_hex}");
+                rejected.push((name.to_string(), msg.clone()));
+                all_errors.push((name.to_string(), msg));
+            }
+            Err(RpcError::Remote { message, .. }) if is_already_admitted(&message) => {
+                already_pending.push(name.to_string());
+                all_errors.push((
+                    name.to_string(),
+                    format!("already admitted (unverified): {message}"),
+                ));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                rejected.push((name.to_string(), msg.clone()));
+                all_errors.push((name.to_string(), msg));
+            }
         }
     }
-    if accepted.is_empty() {
-        return Err(ClaimError::AllNodesRejected(rejected));
+    if accepted.is_empty() && (already_pending.is_empty() || !rejected.is_empty() || any_txid_mismatch) {
+        return Err(ClaimError::AllNodesRejected(all_errors));
     }
-    Ok(SubmitReport { txid_hex: txid_hex.to_string(), accepted, rejected })
+    Ok(SubmitReport {
+        txid_hex: txid_hex.to_string(),
+        accepted,
+        already_pending,
+        rejected,
+    })
 }
 
 /// Submit to every node (design: at least 3). A node that answers with a
@@ -360,8 +432,7 @@ pub fn submit_claim(plan: &ClaimPlan, nodes: &[(&str, &dyn IntentSubmitter)]) ->
 pub fn fetch_epoch_anchor(rpc: &dyn JsonRpc) -> Result<[u8; 32], ClaimError> {
     let v = rpc.call("paranoid_getEpochAnchor", Value::Array(vec![])).map_err(|e| ClaimError::Rpc(e.to_string()))?;
     let text = v.as_str().ok_or_else(|| ClaimError::Rpc("getEpochAnchor: expected hex string".into()))?;
-    let trimmed = text.trim();
-    let hex_str = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    let hex_str = strip_0x_trimmed(text);
     let bytes = hex::decode(hex_str).map_err(|e| ClaimError::Rpc(format!("getEpochAnchor: {e}")))?;
     bytes.try_into().map_err(|_| ClaimError::Rpc("getEpochAnchor: not 32 bytes".into()))
 }
@@ -416,11 +487,21 @@ impl<R: JsonRpc> RawClaimExecutor<R> {
 }
 
 /// True when a node's failure text proves the intent never left this machine:
-/// the node answered with a rejection (no "transport" in the message) or the
-/// connection could not even be opened (`transport: connect ...`). Anything else
-/// (a timeout or reset after sending, an HTTP error) leaves the outcome unknown.
+/// the node answered with a JSON-RPC error, the URL was rejected locally, or
+/// the connection could not even be opened (`transport: connect ...`).
+/// Anything else (a timeout/reset after sending, HTTP error, decode error, or
+/// conflicting txid) leaves the outcome unknown.
 pub fn surely_not_delivered(message: &str) -> bool {
-    !message.contains("transport") || message.contains("transport: connect")
+    if message.starts_with("decode:")
+        || message.starts_with("txid mismatch:")
+        || message.starts_with("already admitted (unverified):")
+    {
+        return false;
+    }
+    if !message.contains("transport") {
+        return true;
+    }
+    message.contains("transport: connect") || message.contains("transport: unsupported url")
 }
 
 impl<R: JsonRpc> RawClaimExecutor<R> {
@@ -517,5 +598,202 @@ impl IntentSubmitter for MockSubmitter {
             MockAnswer::Txid(t) => Ok(t.clone()),
             MockAnswer::Reject(m) => Err(RpcError::Remote { code: -32000, message: m.clone() }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch::FixtureRpc;
+    use serde_json::json;
+
+    struct ScriptedSubmitter<F>(F);
+    impl<F: Fn(&str) -> Result<String, RpcError>> IntentSubmitter for ScriptedSubmitter<F> {
+        fn submit_tx_intent(&self, intent_hex: &str) -> Result<String, RpcError> {
+            (self.0)(intent_hex)
+        }
+    }
+
+    #[test]
+    fn submit_intent_hex_handles_0x_prefix_already_admitted_and_maybe_sent() {
+        let txid = "ab".repeat(32);
+        // 1. Trimmed + 0x / 0X prefix accepted case-insensitively (`MED-6`)
+        let upper_0x = ScriptedSubmitter(|_: &str| Ok(format!("  0X{} \n", "AB".repeat(32))));
+        let already = ScriptedSubmitter(|_: &str| {
+            Err(RpcError::Remote {
+                code: -32000,
+                message: "Already Admitted: TxBodyHash(..)".into(),
+            })
+        });
+        let report = submit_intent_hex(&txid, "00", &[("n1", &upper_0x), ("n2", &already)]).unwrap();
+        assert_eq!(report.accepted, vec!["n1"]);
+        assert_eq!(report.already_pending, vec!["n2"]);
+        assert!(report.rejected.is_empty());
+        assert!(!report.has_txid_mismatch());
+
+        // 2. Unanimous "already admitted" / "already in mempool" (zero rejections, zero mismatches) -> Ok!
+        let already_mempool = ScriptedSubmitter(|_: &str| {
+            Err(RpcError::Remote {
+                code: -32000,
+                message: "  already in mempool: txid  ".into(),
+            })
+        });
+        let report = submit_intent_hex(
+            &txid,
+            "00",
+            &[("n1", &already), ("n2", &already_mempool)],
+        )
+        .unwrap();
+        assert!(report.accepted.is_empty());
+        assert_eq!(report.already_pending, vec!["n1", "n2"]);
+        assert!(report.rejected.is_empty());
+        assert!(!report.has_txid_mismatch());
+
+        // 2b. Non-exact negation like "not already admitted" is a rejection, NOT already_pending,
+        //     and 1 honest rejection + 1 spoofed "already admitted" fails closed with `is_maybe_sent() == true` (`LOW-7`)!
+        let not_admitted = ScriptedSubmitter(|_: &str| {
+            Err(RpcError::Remote {
+                code: -32000,
+                message: "not already admitted".into(),
+            })
+        });
+        let refused = ScriptedSubmitter(|_: &str| {
+            Err(RpcError::Transport("connect 127.0.0.1:1: Connection refused".into()))
+        });
+        let err_neg = submit_intent_hex(&txid, "00", &[("n1", &not_admitted)]).unwrap_err();
+        assert!(!err_neg.is_maybe_sent(), "{err_neg}");
+
+        let err_mixed_conn = submit_intent_hex(&txid, "00", &[("n1", &already), ("n2", &refused)]).unwrap_err();
+        assert!(err_mixed_conn.is_maybe_sent(), "{err_mixed_conn}");
+
+        let honest_reject = ScriptedSubmitter(|_: &str| {
+            Err(RpcError::Remote {
+                code: -32000,
+                message: "SlotConflict".into(),
+            })
+        });
+        let err_mixed_rem =
+            submit_intent_hex(&txid, "00", &[("n1", &honest_reject), ("n2", &already)]).unwrap_err();
+        assert!(err_mixed_rem.is_maybe_sent(), "{err_mixed_rem}");
+
+        // 2c. Accepted by >=1 honest node alongside an honest rejection and "already admitted" -> Ok!
+        let report_ok = submit_intent_hex(
+            &txid,
+            "00",
+            &[("n1", &upper_0x), ("n2", &already), ("n3", &honest_reject)],
+        )
+        .unwrap();
+        assert_eq!(report_ok.accepted, vec!["n1"]);
+        assert_eq!(report_ok.already_pending, vec!["n2"]);
+        assert_eq!(report_ok.rejected.len(), 1);
+
+        // 3. `already admitted` + conflicting txid -> fails closed with `is_maybe_sent() == true`
+        let liar = ScriptedSubmitter(|_: &str| Ok(format!("0x{}", "00".repeat(32))));
+        let err = submit_intent_hex(&txid, "00", &[("n1", &already), ("n2", &liar)]).unwrap_err();
+        assert!(err.is_maybe_sent(), "{err}");
+
+        // 4. Post-write transport/decode failure vs surely-not-delivered connect/RPC failure
+        let post_write = ScriptedSubmitter(|_: &str| Err(RpcError::Transport("read timed out".into())));
+        let err = submit_intent_hex(&txid, "00", &[("n1", &post_write)]).unwrap_err();
+        assert!(err.is_maybe_sent(), "{err}");
+
+        let bad_decode = ScriptedSubmitter(|_: &str| Err(RpcError::Decode("truncated json".into())));
+        let err = submit_intent_hex(&txid, "00", &[("n1", &bad_decode)]).unwrap_err();
+        assert!(err.is_maybe_sent(), "{err}");
+
+        let err = submit_intent_hex(&txid, "00", &[("n1", &refused)]).unwrap_err();
+        assert!(!err.is_maybe_sent(), "{err}");
+    }
+
+    #[test]
+    fn fetch_epoch_anchor_strips_hex_prefix_and_fetch_slot_hint_replays_recorded_salted() {
+        let anchor_hex = "cd".repeat(32);
+        let rpc = FixtureRpc::from_results(
+            "anchor",
+            vec![
+                ("paranoid_getEpochAnchor", json!(format!("  0X{}  ", anchor_hex.to_uppercase()))),
+                ("paranoid_getEpochAnchor", json!(format!("0x{}", anchor_hex))),
+            ],
+        );
+        assert_eq!(fetch_epoch_anchor(&rpc).unwrap(), [0xcdu8; 32]);
+        assert_eq!(fetch_epoch_anchor(&rpc).unwrap(), [0xcdu8; 32]);
+
+        // Recorded `paranoid_getSlotHintsSalted` with pinned `[1, recipient_32B + old_salt_16B]`
+        // replays cleanly when recipient matches, and fails closed when recipient differs!
+        let recip = [0x12u8; 32];
+        let old_salt = format!("{}{}", hex::encode(recip), "ff".repeat(16));
+        let recorded_salted = FixtureRpc::from_json(
+            "salted-rec",
+            &json!({
+                "calls": [
+                    {
+                        "method": "paranoid_getSlotHintsSalted",
+                        "params": [1, old_salt],
+                        "result": [42]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fetch_slot_hint(&recorded_salted, &recip).unwrap(), 42);
+
+        // Wrong recipient in recorded salted fixture with no unsalted fallback MUST fail closed!
+        let wrong_recip = [0x99u8; 32];
+        let wrong_salted = FixtureRpc::from_json(
+            "salted-wrong",
+            &json!({
+                "calls": [
+                    {
+                        "method": "paranoid_getSlotHintsSalted",
+                        "params": [1, old_salt],
+                        "result": [42]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(fetch_slot_hint(&wrong_salted, &wrong_recip).is_err());
+
+        // Incompatible pinned salt in `paranoid_getSlotHintsSalted` triggers `RpcError::Fixture(_)`
+        // and falls back to `paranoid_getSlotHints` when present (`LOW-10`).
+        let salted_mismatch_with_fallback = FixtureRpc::from_json(
+            "salted-mismatch-fallback",
+            &json!({
+                "calls": [
+                    {
+                        "method": "paranoid_getSlotHintsSalted",
+                        "params": [1, "legacy-short-salt"],
+                        "result": [99]
+                    },
+                    {
+                        "method": "paranoid_getSlotHints",
+                        "params": [1],
+                        "result": [43]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fetch_slot_hint(&salted_mismatch_with_fallback, &recip).unwrap(), 43);
+
+        // Strict `FixtureRpc` param checking on OTHER methods remains untouched!
+        let strict_other = FixtureRpc::from_json(
+            "strict-other",
+            &json!({
+                "calls": [
+                    {
+                        "method": "paranoid_getEpochAnchor",
+                        "params": ["unexpected"],
+                        "result": anchor_hex
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(fetch_epoch_anchor(&strict_other).is_err());
     }
 }

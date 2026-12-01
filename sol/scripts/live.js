@@ -54,6 +54,7 @@ const {
   ESCROW_RENT_LAMPORTS,
   LOCK_STATUS_NAMES,
   LockStatus,
+  MAINNET_GENESIS_HASH,
   MAINNET_USDC_MINT,
   MAINNET_USDC_MINT_B58,
   MAINNET_USDT_MINT,
@@ -1073,6 +1074,11 @@ function bindSwap(args, command, { env = {}, fsMod = nodeFs } = {}) {
   }
   const cluster = sw.cluster;
 
+  // 1b. Refuse --genesis-hash on sol-mainnet (and MAINNET_GENESIS_HASH on non-mainnet) before any network call.
+  if (args.genesisHash !== undefined) {
+    resolveDevnetGenesisOverride(cluster, args.genesisHash, sw.profile);
+  }
+
   // 2. Role consistency.
   const requiredRole = SWAP_REQUIRED_ROLE[command];
   if (requiredRole !== null && sw.role !== requiredRole) {
@@ -1459,7 +1465,31 @@ function resolveRpcEndpoints(cluster, args, env = {}) {
   return list;
 }
 
-function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports } = {}) {
+function resolveDevnetGenesisOverride(cluster, rawGenesisHash, profile = null) {
+  if (profile === "sol-mainnet" || cluster === "mainnet-beta") {
+    throw new UserError(
+      "--genesis-hash is forbidden on mainnet-beta: Mainnet genesis hash is strictly pinned"
+    );
+  }
+  const canonical = encodePubkey(parsePubkeyArg("--genesis-hash", String(rawGenesisHash)));
+  if (canonical === MAINNET_GENESIS_HASH) {
+    throw new UserError(
+      "--genesis-hash cannot be set to MAINNET_GENESIS_HASH on non-mainnet clusters; use --cluster mainnet-beta"
+    );
+  }
+  return canonical;
+}
+
+function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports, warnings = null } = {}) {
+  let expectedGenesisHash;
+  if (args.genesisHash !== undefined) {
+    expectedGenesisHash = resolveDevnetGenesisOverride(cluster, args.genesisHash);
+    if (Array.isArray(warnings)) {
+      warnings.push(
+        `WARNING: overriding expected devnet genesis hash with ${expectedGenesisHash} (devnet/local validator only)`
+      );
+    }
+  }
   if (ctx && ctx.rpcClient) {
     return ctx.rpcClient;
   }
@@ -1484,6 +1514,7 @@ function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports } = {}
     return createSolanaRpcClient({
       endpoints,
       cluster,
+      expectedGenesisHash,
       allowSingleRpc,
       fetchFn: ctx && ctx.fetchFn ? ctx.fetchFn : globalThis.fetch,
       defaultPriorityFeeMicroLamports: defaultFee,
@@ -2396,7 +2427,7 @@ async function balance(ctx, args) {
     assetInfo = resolveAsset(cluster, args.asset);
   }
 
-  const client = buildRpcClient(ctx, args, cluster);
+  const client = buildRpcClient(ctx, args, cluster, { warnings });
   const bal = await client.getBalance(targetB58, { commitment });
 
   const result = {
@@ -2468,7 +2499,7 @@ async function status(ctx, rawArgs) {
   const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdB58, lockId);
   const escrowPdaB58 = encodePubkey(escrowPdaBuf);
 
-  const client = buildRpcClient(ctx, args, cluster);
+  const client = buildRpcClient(ctx, args, cluster, { warnings });
   const clock = await client.getConsensusClock({ commitment });
   const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
   const lock = await client.getEscrowLock(programIdB58, lockId, { commitment });
@@ -2587,7 +2618,7 @@ async function watch(ctx, rawArgs) {
   const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
   const stderr = (ctx && ctx.stderr) || process.stderr;
 
-  const client = buildRpcClient(ctx, args, cluster);
+  const client = buildRpcClient(ctx, args, cluster, { warnings: baseWarnings });
 
   // Verify program immutability ONCE before the poll loop (do NOT re-verify every 2s!).
   const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
@@ -2856,6 +2887,7 @@ async function lock(ctx, rawArgs) {
 
     const client = buildRpcClient(ctx, args, cluster, {
       maxPriorityFeeMicroLamports: maxPriorityFee,
+      warnings,
     });
 
     // Chain identity + Program Immutability Gate.
@@ -3191,6 +3223,7 @@ async function claim(ctx, rawArgs) {
 
     const client = buildRpcClient(ctx, args, cluster, {
       maxPriorityFeeMicroLamports: maxPriorityFee,
+      warnings,
     });
 
     // Chain identity + Program Immutability Gate.
@@ -3596,6 +3629,7 @@ async function refund(ctx, rawArgs) {
 
     const client = buildRpcClient(ctx, args, cluster, {
       maxPriorityFeeMicroLamports: maxPriorityFee,
+      warnings,
     });
 
     const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
@@ -3886,6 +3920,7 @@ async function close(ctx, rawArgs) {
 
     const client = buildRpcClient(ctx, args, cluster, {
       maxPriorityFeeMicroLamports: maxPriorityFee,
+      warnings,
     });
 
     const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
@@ -4011,7 +4046,7 @@ async function checkProgram(ctx, args) {
   const commitment = resolveCommitment(cluster, args.commitment, warnings);
   const { b58: programIdB58 } = validateProgramIdArg(args, env);
 
-  const client = buildRpcClient(ctx, args, cluster);
+  const client = buildRpcClient(ctx, args, cluster, { warnings });
   const clusterInfo = await client.verifyCluster();
   const programInfo = await verifyProgramGate(client, programIdB58, cluster, commitment);
   if (programInfo.warning) warnings.push(programInfo.warning);
@@ -4034,6 +4069,7 @@ const RPC_FLAGS = {
   "rpc-2": "v",
   "rpc-fallback": "v",
   "allow-single-rpc": "b",
+  "genesis-hash": "v",
   commitment: "v",
 };
 
@@ -4197,6 +4233,7 @@ function formatHelp() {
     "  --key-stdin                     Read Ed25519 key (64-hex seed or 64-byte JSON array) from non-TTY stdin",
     "  --allow-no-intent               Permit --send with --swap FILE when pending_intent is absent",
     "  --cluster devnet|mainnet-beta   Target Solana cluster (default: devnet)",
+    "  --genesis-hash BASE58           Override expected genesis hash (devnet/local validator only; forbidden on mainnet-beta)",
     "  --rpc URL [--rpc URL2]          Dual-RPC endpoints (or SOL_RPC_URL / SOL_RPC_URL_2 / SOL_RPC_URLS)",
     "  --program-id BASE58             HTLC program ID (or SOL_HTLC_PROGRAM_ID; required on mainnet-beta)",
     "  --send                          Sign and broadcast transaction",

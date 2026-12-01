@@ -5102,3 +5102,155 @@ test("59. JS audit regressions (LOW-1, LOW-2, LOW-3, MEDIUM-2, INFO-4): all-zero
   await assert.rejects(() => pErr, /failed to read key from stdin/i);
   assertZeroListeners("error event");
 });
+
+test("60. --genesis-hash is strictly forbidden on mainnet-beta/sol-mainnet and validated/accepted on devnet/sol-rehearsal", async () => {
+  const dir = makeTmpDir();
+  const customGenesis = encodePubkey(Buffer.alloc(32, 0x7a));
+
+  // 1. Forbidden on mainnet-beta (before any RPC call).
+  const mainCluster = new MockDualCluster({ cluster: "mainnet-beta", immutable: true });
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "check-program",
+          "--cluster", "mainnet-beta",
+          "--program-id", PROGRAM_ID_B58,
+          "--genesis-hash", customGenesis,
+        ],
+        mainCluster
+      ),
+    /--genesis-hash is forbidden on mainnet-beta/i
+  );
+  assert.equal(mainCluster.calls.length, 0);
+
+  // 2. Forbidden with --swap on sol-mainnet profile (even without --cluster).
+  const mainSwap = writeSwapJson(
+    dir,
+    "alice-main-gen.swap.json",
+    makeSolSwapJson({ role: "alice", phase: "sol_locked", profile: "sol-mainnet", timelock: 1_750_003_600 })
+  );
+  await assert.rejects(
+    () => runWithMock(["status", "--swap", mainSwap, "--genesis-hash", customGenesis], mainCluster),
+    /--genesis-hash is forbidden on mainnet-beta/i
+  );
+  assert.equal(mainCluster.calls.length, 0);
+
+  // 3. Invalid Base58 --genesis-hash rejected before any RPC call on devnet.
+  const devCluster = new MockDualCluster({ cluster: "devnet" });
+  devCluster.genesisHash[RPC_A] = customGenesis;
+  devCluster.genesisHash[RPC_B] = customGenesis;
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "check-program",
+          "--cluster", "devnet",
+          "--program-id", PROGRAM_ID_B58,
+          "--genesis-hash", "not-valid-base58-0OIl",
+        ],
+        devCluster
+      ),
+    /invalid --genesis-hash/i
+  );
+  assert.equal(devCluster.calls.length, 0);
+
+  // 3b. [MEDIUM-3] Refusing MAINNET_GENESIS_HASH via --genesis-hash on devnet before any RPC call.
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "check-program",
+          "--cluster", "devnet",
+          "--program-id", PROGRAM_ID_B58,
+          "--genesis-hash", MAINNET_GENESIS_HASH,
+        ],
+        devCluster
+      ),
+    /cannot be set to MAINNET_GENESIS_HASH/i
+  );
+  assert.equal(devCluster.calls.length, 0);
+
+  // 4. Accepted on devnet when endpoints match --genesis-hash AND emits override warning [LOW-6].
+  const expectedOverrideWarning = `WARNING: overriding expected devnet genesis hash with ${customGenesis} (devnet/local validator only)`;
+  const { result: devOk } = await runWithMock(
+    [
+      "check-program",
+      "--cluster", "devnet",
+      "--program-id", PROGRAM_ID_B58,
+      "--genesis-hash", customGenesis,
+    ],
+    devCluster
+  );
+  assert.equal(devOk.cluster, "devnet");
+  assert.equal(devOk.genesisHash, customGenesis);
+  assert.ok(devOk.warnings.includes(expectedOverrideWarning), "check-program must include genesis override warning");
+
+  const { result: balOk } = await runWithMock(
+    [
+      "balance",
+      "--cluster", "devnet",
+      "--address", SENDER_B58,
+      "--genesis-hash", customGenesis,
+    ],
+    devCluster
+  );
+  assert.ok(balOk.warnings.includes(expectedOverrideWarning), "balance must include genesis override warning");
+
+  // 5. Fails closed when endpoint returns a different genesis hash than --genesis-hash.
+  const wrongGenesis = encodePubkey(Buffer.alloc(32, 0x8b));
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "check-program",
+          "--cluster", "devnet",
+          "--program-id", PROGRAM_ID_B58,
+          "--genesis-hash", wrongGenesis,
+        ],
+        devCluster
+      ),
+    /genesis hash mismatch/i
+  );
+
+  // 6. Accepted with --swap on sol-devnet and sol-rehearsal.
+  devCluster.setEscrowLock({
+    status: LockStatus.Open,
+    sender: SENDER_KP.publicKey32,
+    receiver: RECEIVER_KP.publicKey32,
+    mint: NATIVE_SOL_MINT,
+    amount: 5_000_000n,
+    lockAddr: TEST_LOCK_ADDR,
+    timelock: 1_750_003_600n,
+  });
+  for (const profile of ["sol-devnet", "sol-rehearsal"]) {
+    const swPath = writeSwapJson(
+      dir,
+      `alice-${profile}-gen.swap.json`,
+      makeSolSwapJson({
+        role: "alice",
+        phase: "sol_locked",
+        profile,
+        timelock: 1_750_003_600,
+      })
+    );
+    const { result: stRes } = await runWithMock(
+      ["status", "--swap", swPath, "--genesis-hash", customGenesis],
+      devCluster
+    );
+    assert.equal(stRes.cluster, "devnet");
+    assert.equal(stRes.status, "Open");
+    assert.ok(
+      stRes.warnings.includes(expectedOverrideWarning),
+      `status (${profile}) must include genesis override warning`
+    );
+    await assert.rejects(
+      () => runWithMock(["status", "--swap", swPath, "--genesis-hash", MAINNET_GENESIS_HASH], devCluster),
+      /cannot be set to MAINNET_GENESIS_HASH/i
+    );
+    await assert.rejects(
+      () => runWithMock(["status", "--swap", swPath, "--genesis-hash", wrongGenesis], devCluster),
+      /genesis hash mismatch/i
+    );
+  }
+});

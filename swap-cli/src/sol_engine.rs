@@ -323,14 +323,25 @@ fn extract_verified_secret(file: &SolSwapFile, sol: &SolObservation) -> Option<[
         .or_else(|| file.verified_revealed_secret().ok().flatten())
 }
 
+fn sol_dual_issues(
+    sol: &SolObservation,
+    gates: &SolGates,
+    expected_genesis_override: Option<&str>,
+) -> Vec<String> {
+    sol.dual_node_issues_with_genesis(gates, expected_genesis_override)
+}
+
 fn collect_common_program_and_rpc_blockers(
     gates: &SolGates,
     program_id: &[u8; 32],
     sol: &SolObservation,
+    expected_genesis_override: Option<&str>,
     blockers: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) {
-    blockers.extend(sol.dual_node_issues(gates));
+) -> bool {
+    let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
+    let dual_clean = dual_issues.is_empty();
+    blockers.extend(dual_issues);
 
     if let Err(e) = gates.check_program_id(program_id) {
         blockers.push(e.to_string());
@@ -351,6 +362,7 @@ fn collect_common_program_and_rpc_blockers(
             gates.name
         ));
     }
+    dual_clean
 }
 
 /// HIGH-2: Enforce wall-clock observation freshness, dual-RPC observation timestamp skew,
@@ -467,6 +479,18 @@ pub fn decide(
     sol: &SolObservation,
     now_unix: u64,
 ) -> SolDecision {
+    decide_with_genesis_override(file, noid, sol, now_unix, None)
+}
+
+/// Decision function with an optional non-Mainnet expected Solana genesis hash override
+/// (`--sol-genesis-hash` for local/devnet `solana-test-validator` instances).
+pub fn decide_with_genesis_override(
+    file: &SolSwapFile,
+    noid: &NoidObservation,
+    sol: &SolObservation,
+    now_unix: u64,
+    expected_genesis_override: Option<&str>,
+) -> SolDecision {
     let gates = file.public.sol.profile.gates();
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
@@ -517,6 +541,7 @@ pub fn decide(
             noid,
             &noid_view,
             sol,
+            expected_genesis_override,
             now_unix,
             blockers,
             warnings,
@@ -532,6 +557,7 @@ pub fn decide(
             noid,
             &noid_view,
             sol,
+            expected_genesis_override,
             now_unix,
             blockers,
             warnings,
@@ -551,6 +577,7 @@ fn decide_alice(
     noid: &NoidObservation,
     noid_view: &NoidView,
     sol: &SolObservation,
+    expected_genesis_override: Option<&str>,
     now_unix: u64,
     mut blockers: Vec<String>,
     mut warnings: Vec<String>,
@@ -615,7 +642,7 @@ fn decide_alice(
         && noid_view.closed_definitely
         && !noid_view.closed_by_alice
     {
-        let sol_dual = sol.dual_node_issues(gates);
+        let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
         if noid_view.dual_issue.is_some() || !sol_dual.is_empty() {
             if let Some(d) = &noid_view.dual_issue {
                 blockers.push(d.clone());
@@ -679,7 +706,7 @@ fn decide_alice(
                 };
             }
             if noid_view.closed_definitely {
-                let sol_dual = sol.dual_node_issues(gates);
+                let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
                 if !sol_dual.is_empty() || noid_view.dual_issue.is_some() {
                     blockers.extend(sol_dual);
                     if let Some(d) = &noid_view.dual_issue {
@@ -732,7 +759,7 @@ fn decide_alice(
     // 3.5 CRITICAL-4: Alice already reached `SolClaimed`, Bob claimed NOID AND already called `Close`
     //     on Solana (`sol_lock.is_none()`): transition cleanly to `Settled` (`Done`), NEVER `Lost`!
     if file.phase == SolPhase::SolClaimed && noid_view.closed_definitely && sol_lock.is_none() {
-        let sol_dual = sol.dual_node_issues(gates);
+        let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
         if !sol_dual.is_empty() || noid_view.dual_issue.is_some() {
             blockers.extend(sol_dual);
             if let Some(d) = &noid_view.dual_issue {
@@ -842,7 +869,7 @@ fn decide_alice(
             let sol_refunded_or_gone = sol_lock.is_none()
                 || sol_lock.is_some_and(|l| l.account.status == LockStatus::Refunded);
             if alice_revealed || (file.phase == SolPhase::SolLocked && sol_refunded_or_gone) {
-                let sol_dual = sol.dual_node_issues(gates);
+                let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
                 if noid_view.dual_issue.is_some() || !sol_dual.is_empty() {
                     if let Some(d) = &noid_view.dual_issue {
                         blockers.push(d.clone());
@@ -899,10 +926,11 @@ fn decide_alice(
             }
 
             // Dual-RPC F5, program pin & immutability
-            collect_common_program_and_rpc_blockers(
+            let dual_clean = collect_common_program_and_rpc_blockers(
                 gates,
                 program_id,
                 sol,
+                expected_genesis_override,
                 &mut blockers,
                 &mut warnings,
             );
@@ -1024,7 +1052,11 @@ fn decide_alice(
                 }
             }
 
-            let next_phase = if lock_ok { SolPhase::SolLocked } else { file.phase };
+            let next_phase = if lock_ok && (dual_clean || file.phase == SolPhase::SolLocked) {
+                SolPhase::SolLocked
+            } else {
+                file.phase
+            };
 
             if blockers.is_empty() {
                 return SolDecision {
@@ -1113,6 +1145,7 @@ fn decide_bob(
     noid: &NoidObservation,
     noid_view: &NoidView,
     sol: &SolObservation,
+    expected_genesis_override: Option<&str>,
     now_unix: u64,
     mut blockers: Vec<String>,
     mut warnings: Vec<String>,
@@ -1151,7 +1184,7 @@ fn decide_bob(
     //    `lock_matches_swap` AND `sol.dual_node_issues(gates).is_empty()`.
     if matches!(file.phase, SolPhase::Settled | SolPhase::Refunded) {
         let learned = extract_verified_secret(file, sol);
-        let dual_issues = sol.dual_node_issues(gates);
+        let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
         if let Some(obs_lock) = sol_lock {
             if matches!(
                 obs_lock.account.status,
@@ -1265,7 +1298,7 @@ fn decide_bob(
                         learned_secret: Some(secret),
                     };
                 }
-                let dual_issues = sol.dual_node_issues(gates);
+                let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
                 if let Some(obs_lock) = sol_lock {
                     if matches!(
                         obs_lock.account.status,
@@ -1451,7 +1484,7 @@ fn decide_bob(
                     learned_secret: None,
                 };
             }
-            let dual_issues = sol.dual_node_issues(gates);
+            let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
             if !dual_issues.is_empty() {
                 blockers.extend(dual_issues);
                 return SolDecision {
@@ -1496,10 +1529,12 @@ fn decide_bob(
                 };
             }
 
+            let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
+            let dual_clean = dual_issues.is_empty();
             let min_block_time = sol.consensus_min_block_time();
             if gates.check_refund_ready(min_block_time, obs_lock.account.timelock) {
                 // Dual-RPC F5 + wall-clock freshness (`HIGH-2`) must pass before broadcasting RefundSol!
-                blockers.extend(sol.dual_node_issues(gates));
+                blockers.extend(dual_issues);
                 collect_sol_freshness_blockers(sol, now_unix, &mut blockers);
                 if !is_native {
                     // HIGH-7: Fail-closed SPL checks on vault_pda, sender_ta, and mint before RefundSol!
@@ -1568,12 +1603,17 @@ fn decide_bob(
                         }
                     }
                 }
+                let next_phase = if dual_clean || file.phase == SolPhase::SolLocked {
+                    SolPhase::SolLocked
+                } else {
+                    file.phase
+                };
                 if blockers.is_empty() {
                     return SolDecision {
                         action: SolAction::RefundSol {
                             lock_id_hex: hex::encode(obs_lock.account.lock_id),
                         },
-                        next_phase: SolPhase::SolLocked,
+                        next_phase,
                         blockers,
                         warnings,
                         learned_secret: None,
@@ -1581,7 +1621,18 @@ fn decide_bob(
                 }
                 return SolDecision {
                     action: SolAction::Wait { reason: blockers[0].clone() },
-                    next_phase: SolPhase::SolLocked,
+                    next_phase,
+                    blockers,
+                    warnings,
+                    learned_secret: None,
+                };
+            }
+
+            if file.phase != SolPhase::SolLocked && !dual_clean {
+                blockers.extend(dual_issues);
+                return SolDecision {
+                    action: SolAction::Wait { reason: blockers[0].clone() },
+                    next_phase: file.phase,
                     blockers,
                     warnings,
                     learned_secret: None,
@@ -1790,10 +1841,11 @@ fn decide_bob(
     }
 
     // Dual-RPC F5, program pin, & immutability
-    collect_common_program_and_rpc_blockers(
+    let _ = collect_common_program_and_rpc_blockers(
         gates,
         program_id,
         sol,
+        expected_genesis_override,
         &mut blockers,
         &mut warnings,
     );
@@ -3155,5 +3207,134 @@ mod tests {
         assert_eq!(d_rot.next_phase, SolPhase::SolClaimed);
         assert_eq!(d_rot.learned_secret, Some(*secret.bytes()));
         assert!(d_rot.warnings.iter().any(|w| w.contains("epoch anchor rotates")));
+    }
+
+    #[test]
+    fn open_lock_with_dual_issues_does_not_enter_sol_locked_and_genesis_override_gates() {
+        let (_secret, mut alice, mut bob) =
+            make_pair(SolProfileName::SolDevnet, SolAsset::Sol, 5_000_000);
+        let h0 = bob.public.h_create;
+        let t0 = 1_700_000_000i64;
+        let timelock = t0 + 1_200;
+        alice.phase = SolPhase::NoidFunded;
+
+        // Bob is NoidFunded holding a pending lock_sol intent while the Open escrow appears
+        // on only one RPC (dual_node_issues non-empty).
+        bob.phase = SolPhase::NoidFunded;
+        bob.noid_funded_at_height = Some(h0 + 2);
+        bob.noid_funded_slot = Some((0, 1));
+        attach_valid_selftest(&mut bob, h0 + 21, t0 as u64);
+
+        let open_lock = make_lock(
+            NATIVE_SOL_MINT,
+            5_000_000,
+            bob.public.hashlock,
+            timelock,
+            LockStatus::Open,
+            [0; 32],
+            5_000_000 + ESCROW_RENT_LAMPORTS,
+        );
+        bob.set_pending_intent(SolPendingIntent {
+            kind: "lock_sol".into(),
+            lock_id_hex: hex::encode(open_lock.account.lock_id),
+            escrow_pda: pubkey_b58(&open_lock.escrow_pda),
+            timelock,
+            created_at: t0 as u64,
+            tx_signature: None,
+        })
+        .unwrap();
+
+        let single_open_sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 120, t0 + 50, true, Some(open_lock.clone()), Some(1_000_000)),
+            second: None,
+            second_error: None,
+            single_node_ok: false,
+        };
+
+        // 1a. Bob min_block_time < timelock with non-empty dual_issues MUST NOT enter SolLocked!
+        let d_b_wait = decide(&bob, &noid_obs(h0 + 22, Some(10_000_000), None), &single_open_sol, (t0 + 50) as u64);
+        assert!(matches!(d_b_wait.action, SolAction::Wait { .. }), "{d_b_wait:?}");
+        assert_eq!(d_b_wait.next_phase, SolPhase::NoidFunded);
+        assert!(d_b_wait.blockers.iter().any(|b| b.contains("second independent Solana RPC")), "{d_b_wait:?}");
+        bob.phase = d_b_wait.next_phase;
+        bob.validate().expect("NoidFunded + pending lock_sol must stay valid");
+
+        // 1b. Bob refund maturity reached while still NoidFunded + non-empty dual_issues MUST NOT enter SolLocked!
+        let refund_now = (timelock + 10) as u64;
+        let single_refund_sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 200, refund_now as i64, true, Some(open_lock.clone()), Some(1_000_000)),
+            second: None,
+            second_error: None,
+            single_node_ok: false,
+        };
+        let d_b_ref = decide(&bob, &noid_obs(h0 + 25, Some(10_000_000), None), &single_refund_sol, refund_now);
+        assert!(matches!(d_b_ref.action, SolAction::Wait { .. }), "{d_b_ref:?}");
+        assert_eq!(d_b_ref.next_phase, SolPhase::NoidFunded);
+
+        // 1c. Alice observing matching Open lock WITHOUT dual-node consensus MUST NOT enter SolLocked!
+        let d_a_wait = decide(&alice, &noid_obs(h0 + 22, Some(10_000_000), None), &single_open_sol, (t0 + 50) as u64);
+        assert!(matches!(d_a_wait.action, SolAction::Wait { .. }), "{d_a_wait:?}");
+        assert_eq!(d_a_wait.next_phase, SolPhase::NoidFunded);
+
+        // 2. Once dual-node consensus is clean, both Bob and Alice enter SolLocked.
+        let dual_open_sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 120, t0 + 50, true, Some(open_lock.clone()), Some(1_000_000)),
+            second: Some(base_snap(DEVNET_GENESIS_HASH, 121, t0 + 50, true, Some(open_lock.clone()), Some(1_000_000))),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let d_b_clean = decide(&bob, &noid_obs(h0 + 22, Some(10_000_000), None), &dual_open_sol, (t0 + 50) as u64);
+        assert_eq!(d_b_clean.next_phase, SolPhase::SolLocked);
+        let d_a_clean = decide(&alice, &noid_obs(h0 + 22, Some(10_000_000), None), &dual_open_sol, (t0 + 50) as u64);
+        assert_eq!(d_a_clean.next_phase, SolPhase::SolLocked);
+
+        // 2b. If Bob is ALREADY in SolLocked, transient second-node loss keeps him in SolLocked waiting.
+        let mut bob_locked = bob.clone();
+        bob_locked.pending_intent = None;
+        bob_locked.phase = SolPhase::SolLocked;
+        let d_b_stay = decide(&bob_locked, &noid_obs(h0 + 22, Some(10_000_000), None), &single_open_sol, (t0 + 50) as u64);
+        assert!(matches!(d_b_stay.action, SolAction::Wait { .. }));
+        assert_eq!(d_b_stay.next_phase, SolPhase::SolLocked);
+
+        // 3. Issue 2: decide_with_genesis_override allows custom validator genesis hash on SolDevnet,
+        //    and forbids any override on SolMainnet!
+        let custom_genesis = pubkey_b58(&[0xaa; 32]);
+        let mut bob_prelock = bob;
+        bob_prelock.pending_intent = None;
+        let custom_empty_sol = SolObservation {
+            primary: base_snap(&custom_genesis, 100, t0, true, None, Some(1_000_000)),
+            second: Some(base_snap(&custom_genesis, 101, t0, true, None, Some(1_000_000))),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let d_no_ov = decide(&bob_prelock, &noid_obs(h0 + 21, Some(10_000_000), None), &custom_empty_sol, t0 as u64);
+        assert!(matches!(d_no_ov.action, SolAction::Wait { .. }));
+        let d_with_ov = decide_with_genesis_override(
+            &bob_prelock,
+            &noid_obs(h0 + 21, Some(10_000_000), None),
+            &custom_empty_sol,
+            t0 as u64,
+            Some(&custom_genesis),
+        );
+        assert!(matches!(d_with_ov.action, SolAction::LockSol { .. }), "{d_with_ov:?}");
+
+        let mut bob_mainnet = bob_prelock.clone();
+        bob_mainnet.public.sol.profile = SolProfileName::SolMainnet;
+        let h_m = bob_mainnet.public.h_create;
+        let mainnet_sol = SolObservation {
+            primary: base_snap(MAINNET_GENESIS_HASH, 100, t0, true, None, Some(1_000_000)),
+            second: Some(base_snap(MAINNET_GENESIS_HASH, 101, t0, true, None, Some(1_000_000))),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let d_m_ov = decide_with_genesis_override(
+            &bob_mainnet,
+            &noid_obs(h_m + 21, Some(10_000_000), None),
+            &mainnet_sol,
+            t0 as u64,
+            Some(&custom_genesis),
+        );
+        assert!(matches!(d_m_ov.action, SolAction::Wait { .. }));
+        assert!(d_m_ov.blockers.iter().any(|b| b.contains("forbidden on sol-mainnet")), "{d_m_ov:?}");
     }
 }

@@ -169,7 +169,11 @@ fn decode<T: DeserializeOwned>(method: &str, v: Value) -> Result<T, RpcError> {
 
 /// `"0xAB.."` and `"ab.."` compare equal.
 fn norm_hex(s: &str) -> String {
-    s.trim().strip_prefix("0x").unwrap_or(s.trim()).to_ascii_lowercase()
+    let t = s.trim();
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t)
+        .to_ascii_lowercase()
 }
 
 pub struct NoidWatcher<R: JsonRpc> {

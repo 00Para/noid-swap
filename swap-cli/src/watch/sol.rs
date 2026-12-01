@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 use sol_htlc::constants::{
     decode_base58_32, encode_base58_32, BPF_LOADER_UPGRADEABLE_ID, ESCROW_PDA_SEED, NATIVE_SOL_MINT,
-    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, VAULT_PDA_SEED,
+    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, VAULT_PDA_SEED,
 };
 use sol_htlc::crypto::{compute_lock_id, ct_eq32, find_program_address};
 use sol_htlc::spl::{
@@ -17,7 +17,7 @@ use sol_htlc::spl::{
 };
 use sol_htlc::state::{LockAccount, LockStatus};
 
-use crate::sol_params::{SolGates, SolProfileName};
+use crate::sol_params::{SolGates, SolProfileName, MAINNET_GENESIS_HASH};
 use crate::watch::{JsonRpc, RpcError};
 
 /// Maximum skipped-slot stepbacks for `getBlockTime(slot)`.
@@ -229,6 +229,13 @@ struct RawAccountInfo {
     data: Vec<u8>,
 }
 
+/// Anti-griefing parity with `sol_htlc`: a pre-funded System-owned 0-byte
+/// non-executable account at a deterministic PDA/ATA has not been initialized yet
+/// (anyone can transfer lamports to an uninitialized address on Solana).
+fn is_uninitialized_system_account(acc: &RawAccountInfo) -> bool {
+    acc.owner == SYSTEM_PROGRAM_ID && acc.data.is_empty() && !acc.executable
+}
+
 fn fetch_account_info(
     rpc: &dyn JsonRpc,
     pubkey: &[u8; 32],
@@ -435,6 +442,9 @@ fn fetch_spl_token_account(
     let Some(acc) = fetch_account_info(rpc, pubkey)? else {
         return Ok(None);
     };
+    if is_uninitialized_system_account(&acc) {
+        return Ok(None);
+    }
     if acc.owner == SPL_TOKEN_2022_PROGRAM_ID {
         return Err(RpcError::Decode(format!(
             "{label} ({}) is owned by SPL Token-2022 which is explicitly unsupported",
@@ -546,6 +556,7 @@ pub fn poll_sol_node(
         None => None,
         Some(escrow_pda) => match fetch_account_info(rpc, &escrow_pda)? {
             None => None,
+            Some(acc_info) if is_uninitialized_system_account(&acc_info) => None,
             Some(acc_info) => {
                 if acc_info.owner != query.program_id {
                     return Err(RpcError::Decode(format!(
@@ -695,12 +706,8 @@ pub fn poll_sol_node(
     })
 }
 
-/// Poll the primary Solana RPC and (if configured) an independent second Solana RPC (`HIGH-4`).
-///
-/// Polls BOTH endpoints independently when `second` is provided:
-/// - If `primary` fails and `second` succeeds, returns `Ok` using `second` as `primary`,
-///   with `second = None`, `second_error = Some("primary RPC failed: ...")`, and `single_node_ok = false`,
-///   so dual-RPC spend gates stay fail-closed while Bob's self-authenticating secret extraction still succeeds!
+/// Poll the primary Solana RPC and (if configured) an independent second Solana RPC (`HIGH-4`)
+/// with deterministic `observed_at = now_unix` (intended for recorded fixtures / `--now`).
 pub fn poll_sol_dual(
     primary: &dyn JsonRpc,
     second: Option<&dyn JsonRpc>,
@@ -708,7 +715,30 @@ pub fn poll_sol_dual(
     now_unix: u64,
     single_node_ok: bool,
 ) -> Result<SolObservation, RpcError> {
-    let r1 = poll_sol_node(primary, query, now_unix);
+    poll_sol_dual_with_now(primary, second, query, || now_unix, single_node_ok)
+}
+
+/// Live-clock variant of [`poll_sol_dual`] (`MED-5`): stamps `primary.observed_at` and
+/// `second.observed_at` immediately after each node's RPC poll completes using `now_fn`.
+///
+/// Polls BOTH endpoints independently when `second` is provided:
+/// - If `primary` fails and `second` succeeds, returns `Ok` using `second` as `primary`,
+///   with `second = None`, `second_error = Some("primary RPC failed: ...")`, and `single_node_ok = false`,
+///   so dual-RPC spend gates stay fail-closed while Bob's self-authenticating secret extraction still succeeds!
+pub fn poll_sol_dual_with_now<F>(
+    primary: &dyn JsonRpc,
+    second: Option<&dyn JsonRpc>,
+    query: &SolWatchQuery,
+    mut now_fn: F,
+    single_node_ok: bool,
+) -> Result<SolObservation, RpcError>
+where
+    F: FnMut() -> u64,
+{
+    let r1 = poll_sol_node(primary, query, 0).map(|mut snap| {
+        snap.observed_at = now_fn();
+        snap
+    });
     match second {
         None => {
             let primary_snap = r1?;
@@ -720,7 +750,10 @@ pub fn poll_sol_dual(
             })
         }
         Some(rpc2) => {
-            let r2 = poll_sol_node(rpc2, query, now_unix);
+            let r2 = poll_sol_node(rpc2, query, 0).map(|mut snap| {
+                snap.observed_at = now_fn();
+                snap
+            });
             match (r1, r2) {
                 (Ok(s1), Ok(s2)) => Ok(SolObservation {
                     primary: s1,
@@ -812,10 +845,34 @@ impl SolObservation {
     /// Evaluate ALL dual-RPC F5 consensus invariants and pinned genesis hash checks.
     /// Returns an empty `Vec` iff consensus is clean and safe to act on.
     pub fn dual_node_issues(&self, gates: &SolGates) -> Vec<String> {
+        self.dual_node_issues_with_genesis(gates, None)
+    }
+
+    /// Evaluate dual-RPC F5 consensus invariants with an optional non-Mainnet
+    /// genesis hash override (used by `--sol-genesis-hash` on local/devnet validators).
+    pub fn dual_node_issues_with_genesis(
+        &self,
+        gates: &SolGates,
+        expected_genesis_override: Option<&str>,
+    ) -> Vec<String> {
         let mut issues = Vec::new();
 
         // 1. Cluster genesis hash verification (primary & second).
-        if let Some(expected) = gates.cluster.genesis_hash() {
+        // Fail closed at the library level too if anyone attempts to override Mainnet.
+        let expected_genesis =
+            if gates.name == SolProfileName::SolMainnet && expected_genesis_override.is_some() {
+                issues.push("--sol-genesis-hash / genesis override is forbidden on sol-mainnet".into());
+                gates.cluster.genesis_hash()
+            } else if expected_genesis_override.is_some_and(|g| g == MAINNET_GENESIS_HASH) {
+                issues.push(
+                    "--sol-genesis-hash / genesis override cannot use MAINNET_GENESIS_HASH on non-mainnet profiles"
+                        .into(),
+                );
+                gates.cluster.genesis_hash()
+            } else {
+                expected_genesis_override.or_else(|| gates.cluster.genesis_hash())
+            };
+        if let Some(expected) = expected_genesis {
             if self.primary.genesis_hash != expected {
                 issues.push(format!(
                     "primary Solana RPC genesis hash mismatch: got {}, expected {} ({})",
@@ -1497,5 +1554,387 @@ mod tests {
             .dual_node_issues(&SOL_MAINNET)
             .iter()
             .any(|s| s.contains("mint state disagreement")));
+    }
+
+    #[test]
+    fn poll_sol_dual_with_now_stamps_each_node_post_poll_independently() {
+        let program_id = [0x11u8; 32];
+        let (pd_addr, _) = find_program_address(&[&program_id], &BPF_LOADER_UPGRADEABLE_ID).unwrap();
+        let receiver = [0x55u8; 32];
+        let prog_b58 = encode_base58_32(&program_id).as_str().to_string();
+        let pd_b58 = encode_base58_32(&pd_addr).as_str().to_string();
+        let prog_bytes = make_program_bytes(&pd_addr);
+        let pd_bytes = make_programdata_bytes(None, true);
+
+        let make_node = || {
+            let p_b58 = prog_b58.clone();
+            let d_b58 = pd_b58.clone();
+            let pb = prog_bytes.clone();
+            let db = pd_bytes.clone();
+            ScriptedRpc(move |method, params| match method {
+                "getGenesisHash" => Ok(json!(DEVNET_GENESIS_HASH)),
+                "getSlot" => Ok(json!(100u64)),
+                "getBlockTime" => Ok(json!(1_700_001_000i64)),
+                "getAccountInfo" => {
+                    let pk = params[0].as_str().unwrap();
+                    if pk == p_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, true, &pb))
+                    } else if pk == d_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, false, &db))
+                    } else {
+                        Ok(json!({"context": {"slot": 100}, "value": null}))
+                    }
+                }
+                "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                other => Err(RpcError::Decode(other.into())),
+            })
+        };
+        let n1 = make_node();
+        let n2 = make_node();
+        let query = SolWatchQuery {
+            program_id,
+            mint: NATIVE_SOL_MINT,
+            receiver,
+            expected_lock_id: None,
+            escrow_pda: None,
+            vault_pda: None,
+            receiver_ta: None,
+            sender_ta: None,
+        };
+
+        let ticks = std::cell::Cell::new(1_700_001_000u64);
+        let obs = poll_sol_dual_with_now(
+            &n1,
+            Some(&n2),
+            &query,
+            || {
+                let next = ticks.get() + 75;
+                ticks.set(next);
+                next
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs.primary.observed_at, 1_700_001_075);
+        assert_eq!(obs.second.as_ref().unwrap().observed_at, 1_700_001_150);
+
+        let det = poll_sol_dual(&n1, Some(&n2), &query, 1_700_001_000, false).unwrap();
+        assert_eq!(det.primary.observed_at, 1_700_001_000);
+        assert_eq!(det.second.as_ref().unwrap().observed_at, 1_700_001_000);
+    }
+
+    #[test]
+    fn dual_node_issues_with_genesis_override_rules() {
+        let custom_genesis = encode_base58_32(&[0xab; 32]).as_str().to_string();
+        let other_genesis = encode_base58_32(&[0xcd; 32]).as_str().to_string();
+        let make_snap = |genesis_hash: &str| SolNodeSnapshot {
+            observed_at: 1_700_000_000,
+            genesis_hash: genesis_hash.into(),
+            slot: 1_000,
+            block_time: 1_700_000_000,
+            program_status: SolProgramStatus {
+                program_id: [0x11; 32],
+                program_data_address: [0x22; 32],
+                immutable: true,
+                upgrade_authority: None,
+            },
+            lock: None,
+            vault_account: QueriedAccount::NotQueried,
+            receiver_ta_account: QueriedAccount::NotQueried,
+            sender_ta_account: QueriedAccount::NotQueried,
+            mint_account: QueriedAccount::NotQueried,
+            receiver_balance_lamports: Some(5_000_000),
+        };
+
+        // 1. Mainnet MUST fail closed whenever an override is supplied, even if nodes match.
+        let mainnet_obs = SolObservation {
+            primary: make_snap(MAINNET_GENESIS_HASH),
+            second: Some(make_snap(MAINNET_GENESIS_HASH)),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let m_issues = mainnet_obs.dual_node_issues_with_genesis(&SOL_MAINNET, Some(&custom_genesis));
+        assert!(
+            m_issues.iter().any(|i| i.contains("forbidden on sol-mainnet")),
+            "{m_issues:?}"
+        );
+
+        // 1b. Non-mainnet profiles forbid MAINNET_GENESIS_HASH as an override even when nodes report it.
+        for g in [&SOL_DEVNET, &SOL_REHEARSAL] {
+            let mm_ov = mainnet_obs.dual_node_issues_with_genesis(g, Some(MAINNET_GENESIS_HASH));
+            assert!(
+                mm_ov
+                    .iter()
+                    .any(|i| i.contains("cannot use MAINNET_GENESIS_HASH on non-mainnet profiles")),
+                "{mm_ov:?}"
+            );
+        }
+
+        // 2. Devnet & Rehearsal accept matching custom validator genesis hashes when overridden,
+        //    while rejecting them under the default pinned DEVNET_GENESIS_HASH.
+        let custom_obs = SolObservation {
+            primary: make_snap(&custom_genesis),
+            second: Some(make_snap(&custom_genesis)),
+            second_error: None,
+            single_node_ok: false,
+        };
+        assert!(custom_obs.dual_node_issues_with_genesis(&SOL_DEVNET, Some(&custom_genesis)).is_empty());
+        assert!(custom_obs.dual_node_issues_with_genesis(&SOL_REHEARSAL, Some(&custom_genesis)).is_empty());
+        assert!(custom_obs
+            .dual_node_issues(&SOL_DEVNET)
+            .iter()
+            .any(|i| i.contains("primary Solana RPC genesis hash mismatch")));
+
+        // 3. Mismatch against the override on either primary or second is rejected.
+        let bad_sec = SolObservation {
+            primary: make_snap(&custom_genesis),
+            second: Some(make_snap(&other_genesis)),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let sec_issues = bad_sec.dual_node_issues_with_genesis(&SOL_DEVNET, Some(&custom_genesis));
+        assert!(
+            sec_issues.iter().any(|i| i.contains("second Solana RPC genesis hash mismatch")),
+            "{sec_issues:?}"
+        );
+    }
+
+    #[test]
+    fn prefunded_system_escrow_pda_is_uninitialized_while_corrupt_system_or_foreign_owner_fails() {
+        let program_id = [0x11u8; 32];
+        let (pd_addr, _) = find_program_address(&[&program_id], &BPF_LOADER_UPGRADEABLE_ID).unwrap();
+        let sender = [0x44u8; 32];
+        let receiver = [0x55u8; 32];
+        let lock_addr = sol_poseidon2b::addr_raw(&[0x77u8; 32]);
+        let lock_id = compute_lock_id(
+            &sender,
+            &receiver,
+            &NATIVE_SOL_MINT,
+            5_000_000,
+            &lock_addr,
+            1_700_005_000,
+        );
+        let (escrow_pda, _) =
+            find_program_address(&[ESCROW_PDA_SEED, &lock_id], &program_id).unwrap();
+
+        let prog_b58 = encode_base58_32(&program_id).as_str().to_string();
+        let pd_b58 = encode_base58_32(&pd_addr).as_str().to_string();
+        let escrow_b58 = encode_base58_32(&escrow_pda).as_str().to_string();
+        let prog_bytes = make_program_bytes(&pd_addr);
+        let pd_bytes = make_programdata_bytes(None, true);
+
+        let make_rpc = |escrow_resp: Value| {
+            let p_b58 = prog_b58.clone();
+            let d_b58 = pd_b58.clone();
+            let e_b58 = escrow_b58.clone();
+            let pb = prog_bytes.clone();
+            let db = pd_bytes.clone();
+            ScriptedRpc(move |method, params| match method {
+                "getGenesisHash" => Ok(json!(DEVNET_GENESIS_HASH)),
+                "getSlot" => Ok(json!(100u64)),
+                "getBlockTime" => Ok(json!(1_700_001_000i64)),
+                "getAccountInfo" => {
+                    let pk = params[0].as_str().unwrap();
+                    if pk == p_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, true, &pb))
+                    } else if pk == d_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, false, &db))
+                    } else if pk == e_b58 {
+                        Ok(escrow_resp.clone())
+                    } else {
+                        Ok(json!({"context": {"slot": 100}, "value": null}))
+                    }
+                }
+                "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                other => Err(RpcError::Decode(other.into())),
+            })
+        };
+
+        let query = SolWatchQuery {
+            program_id,
+            mint: NATIVE_SOL_MINT,
+            receiver,
+            expected_lock_id: Some(lock_id),
+            escrow_pda: Some(escrow_pda),
+            vault_pda: None,
+            receiver_ta: None,
+            sender_ta: None,
+        };
+
+        // 1. Pre-funded System-owned 0-byte non-executable PDA is treated as uninitialized (`None`),
+        //    and agrees cleanly under dual-RPC split timing where second node still returns `null`.
+        let prefunded_primary = make_rpc(account_resp(1_000_000, &SYSTEM_PROGRAM_ID, false, b""));
+        let absent_second = make_rpc(json!({"context": {"slot": 100}, "value": null}));
+        let obs = poll_sol_dual(
+            &prefunded_primary,
+            Some(&absent_second),
+            &query,
+            1_700_001_000,
+            false,
+        )
+        .unwrap();
+        assert!(obs.primary.lock.is_none());
+        assert!(obs.second.as_ref().unwrap().lock.is_none());
+        assert!(obs.dual_node_issues(&SOL_DEVNET).is_empty());
+
+        // 2. Non-empty data under SYSTEM_PROGRAM_ID STILL fails fail-closed with Decode error.
+        let sys_non_empty = make_rpc(account_resp(1_000_000, &SYSTEM_PROGRAM_ID, false, &[1u8]));
+        match poll_sol_node(&sys_non_empty, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => assert!(msg.contains("!= HTLC program"), "{msg}"),
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+
+        // 3. Executable SYSTEM_PROGRAM_ID account STILL fails fail-closed with Decode error.
+        let sys_exec = make_rpc(account_resp(1_000_000, &SYSTEM_PROGRAM_ID, true, b""));
+        match poll_sol_node(&sys_exec, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => assert!(msg.contains("!= HTLC program"), "{msg}"),
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+
+        // 4. Any other foreign owner (even 0-byte non-executable) STILL fails fail-closed.
+        let foreign_owner = make_rpc(account_resp(1_000_000, &[0x99u8; 32], false, b""));
+        match poll_sol_node(&foreign_owner, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => assert!(msg.contains("!= HTLC program"), "{msg}"),
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prefunded_system_spl_vault_and_ta_return_absent_while_corrupt_or_foreign_fail() {
+        let program_id = [0x11u8; 32];
+        let (pd_addr, _) = find_program_address(&[&program_id], &BPF_LOADER_UPGRADEABLE_ID).unwrap();
+        let receiver = [0x55u8; 32];
+        let vault_pda = [0x61u8; 32];
+        let receiver_ta = [0x62u8; 32];
+        let sender_ta = [0x63u8; 32];
+
+        let prog_b58 = encode_base58_32(&program_id).as_str().to_string();
+        let pd_b58 = encode_base58_32(&pd_addr).as_str().to_string();
+        let mint_b58 = encode_base58_32(&DEVNET_USDC_MINT).as_str().to_string();
+        let vault_b58 = encode_base58_32(&vault_pda).as_str().to_string();
+        let rta_b58 = encode_base58_32(&receiver_ta).as_str().to_string();
+        let sta_b58 = encode_base58_32(&sender_ta).as_str().to_string();
+
+        let prog_bytes = make_program_bytes(&pd_addr);
+        let pd_bytes = make_programdata_bytes(None, true);
+        let mint_bytes = encode_spl_mint(&SplMintView {
+            mint_authority: None,
+            supply: 1_000_000,
+            decimals: 6,
+            is_initialized: true,
+            freeze_authority: None,
+        });
+
+        let make_spl_rpc = |vault_resp: Value, rta_resp: Value, sta_resp: Value| {
+            let p_b58 = prog_b58.clone();
+            let d_b58 = pd_b58.clone();
+            let m_b58 = mint_b58.clone();
+            let v_b58 = vault_b58.clone();
+            let r_b58 = rta_b58.clone();
+            let s_b58 = sta_b58.clone();
+            let pb = prog_bytes.clone();
+            let db = pd_bytes.clone();
+            let mb = mint_bytes.clone();
+            ScriptedRpc(move |method, params| match method {
+                "getGenesisHash" => Ok(json!(DEVNET_GENESIS_HASH)),
+                "getSlot" => Ok(json!(100u64)),
+                "getBlockTime" => Ok(json!(1_700_001_000i64)),
+                "getAccountInfo" => {
+                    let pk = params[0].as_str().unwrap();
+                    if pk == p_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, true, &pb))
+                    } else if pk == d_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, false, &db))
+                    } else if pk == m_b58 {
+                        Ok(account_resp(1_461_600, &SPL_TOKEN_PROGRAM_ID, false, &mb))
+                    } else if pk == v_b58 {
+                        Ok(vault_resp.clone())
+                    } else if pk == r_b58 {
+                        Ok(rta_resp.clone())
+                    } else if pk == s_b58 {
+                        Ok(sta_resp.clone())
+                    } else {
+                        Ok(json!({"context": {"slot": 100}, "value": null}))
+                    }
+                }
+                "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                other => Err(RpcError::Decode(other.into())),
+            })
+        };
+
+        let query = SolWatchQuery {
+            program_id,
+            mint: DEVNET_USDC_MINT,
+            receiver,
+            expected_lock_id: None,
+            escrow_pda: None,
+            vault_pda: Some(vault_pda),
+            receiver_ta: Some(receiver_ta),
+            sender_ta: Some(sender_ta),
+        };
+
+        // 1. Pre-funded 0-byte non-executable SYSTEM_PROGRAM_ID on vault_pda, receiver_ta, and sender_ta
+        //    all map cleanly to QueriedAccount::Absent.
+        let ok_rpc = make_spl_rpc(
+            account_resp(1_000_000, &SYSTEM_PROGRAM_ID, false, b""),
+            account_resp(500_000, &SYSTEM_PROGRAM_ID, false, b""),
+            account_resp(250_000, &SYSTEM_PROGRAM_ID, false, b""),
+        );
+        let snap = poll_sol_node(&ok_rpc, &query, 1_700_001_000).unwrap();
+        assert_eq!(snap.vault_account, QueriedAccount::Absent);
+        assert_eq!(snap.receiver_ta_account, QueriedAccount::Absent);
+        assert_eq!(snap.sender_ta_account, QueriedAccount::Absent);
+
+        let null_val = json!({"context": {"slot": 100}, "value": null});
+
+        // 2. Non-empty SYSTEM_PROGRAM_ID on vault_pda STILL fails fail-closed.
+        let bad_vault_data = make_spl_rpc(
+            account_resp(1_000_000, &SYSTEM_PROGRAM_ID, false, &[1u8]),
+            null_val.clone(),
+            null_val.clone(),
+        );
+        match poll_sol_node(&bad_vault_data, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => {
+                assert!(msg.contains("vault_pda") && msg.contains("!= SPL Token v1 program"), "{msg}")
+            }
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+
+        // 3. Executable SYSTEM_PROGRAM_ID on receiver_ta STILL fails fail-closed.
+        let bad_rta_exec = make_spl_rpc(
+            null_val.clone(),
+            account_resp(500_000, &SYSTEM_PROGRAM_ID, true, b""),
+            null_val.clone(),
+        );
+        match poll_sol_node(&bad_rta_exec, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => {
+                assert!(msg.contains("receiver_ta") && msg.contains("!= SPL Token v1 program"), "{msg}")
+            }
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+
+        // 4. Foreign owner on sender_ta STILL fails fail-closed.
+        let foreign_sta = make_spl_rpc(
+            null_val.clone(),
+            null_val.clone(),
+            account_resp(500_000, &[0x99u8; 32], false, b""),
+        );
+        match poll_sol_node(&foreign_sta, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => {
+                assert!(msg.contains("sender_ta") && msg.contains("!= SPL Token v1 program"), "{msg}")
+            }
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+
+        // 5. SPL Token-2022 on vault_pda STILL fails explicitly.
+        let t22_vault = make_spl_rpc(
+            account_resp(2_039_280, &SPL_TOKEN_2022_PROGRAM_ID, false, b""),
+            null_val.clone(),
+            null_val,
+        );
+        match poll_sol_node(&t22_vault, &query, 1_700_001_000).unwrap_err() {
+            RpcError::Decode(msg) => assert!(msg.contains("SPL Token-2022"), "{msg}"),
+            other => panic!("expected Decode error, got {other:?}"),
+        }
     }
 }

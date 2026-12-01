@@ -33,6 +33,7 @@ const {
   MAINNET_GENESIS_HASH,
   SPL_TOKEN_2022_PROGRAM_ID_B58,
   SPL_TOKEN_PROGRAM_ID_B58,
+  SYSTEM_PROGRAM_ID_B58,
   UPGRADEABLE_PROGRAMDATA_HEADER_SIZE,
   computeLockId,
   decodeLockAccount,
@@ -49,6 +50,22 @@ const { decodeTransaction } = require("./tx");
 
 function nullProtoMap(entries) {
   return Object.freeze(Object.assign(Object.create(null), entries));
+}
+
+/**
+ * Normalize an uninitialized 0-byte non-executable System-owned account (e.g. an attacker
+ * pre-funding a future PDA or uncreated ATA with SOL dust) to `null` prior to consensus checks.
+ */
+function normalizeUninitializedSystemAccount(acct) {
+  if (
+    acct !== null &&
+    acct.owner === SYSTEM_PROGRAM_ID_B58 &&
+    acct.data.length === 0 &&
+    !acct.executable
+  ) {
+    return null;
+  }
+  return acct;
 }
 
 const CLUSTER_CONFIG = nullProtoMap({
@@ -263,12 +280,23 @@ class SolanaDualRpcClient {
       Object.prototype.hasOwnProperty.call(CLUSTER_CONFIG, cluster);
 
     if (expectedGenesisHash !== undefined) {
-      // Custom cluster override must still provide a valid 32-byte canonical Base58 genesis hash.
-      decodePubkey(expectedGenesisHash);
+      if (hasClusterPreset && CLUSTER_CONFIG[cluster].isMainnet) {
+        throw new Error(
+          "expectedGenesisHash override is forbidden on mainnet-beta: Mainnet genesis hash is strictly pinned"
+        );
+      }
+      // Custom cluster override must still provide a valid 32-byte canonical Base58 genesis hash,
+      // and must never impersonate Mainnet-Beta on a non-mainnet cluster.
+      const canonicalGenesis = encodePubkey(decodePubkey(expectedGenesisHash));
+      if (canonicalGenesis === MAINNET_GENESIS_HASH) {
+        throw new Error(
+          'expectedGenesisHash cannot be set to MAINNET_GENESIS_HASH on non-mainnet clusters; use cluster "mainnet-beta"'
+        );
+      }
       const preset = hasClusterPreset ? CLUSTER_CONFIG[cluster] : null;
       this.cluster = preset ? preset.cluster : String(cluster);
-      this.expectedGenesisHash = expectedGenesisHash;
-      this.isMainnet = expectedGenesisHash === MAINNET_GENESIS_HASH;
+      this.expectedGenesisHash = canonicalGenesis;
+      this.isMainnet = false;
     } else {
       if (!hasClusterPreset) {
         throw new Error(
@@ -434,7 +462,7 @@ class SolanaDualRpcClient {
     };
   }
 
-  async _getConsensusAccountInfo(pubkeyB58, { commitment = "finalized" } = {}) {
+  async _getConsensusAccountInfo(pubkeyB58, { commitment = "finalized", normalize = null } = {}) {
     await this._ensureClusterVerified();
     validateCommitment(commitment);
 
@@ -443,7 +471,7 @@ class SolanaDualRpcClient {
       { encoding: "base64", commitment },
     ]);
 
-    const parsed = results.map((res, idx) => {
+    let parsed = results.map((res, idx) => {
       const ep = redactEndpointUrl(this.endpoints[idx]);
       if (!res || typeof res !== "object" || !Object.prototype.hasOwnProperty.call(res, "value")) {
         throw new Error(`Malformed getAccountInfo response from endpoint[${idx}] (${ep})`);
@@ -482,6 +510,10 @@ class SolanaDualRpcClient {
         data,
       };
     });
+
+    if (typeof normalize === "function") {
+      parsed = parsed.map((acct) => normalize(acct));
+    }
 
     const first = parsed[0];
     for (let i = 1; i < parsed.length; i++) {
@@ -736,8 +768,10 @@ class SolanaDualRpcClient {
   /**
    * Dual-RPC escrow lock read: derives `escrow_pda`, requires byte-for-byte agreement across
    * all RPCs on existence, `owner == programId`, non-executable, decoded 228-byte `LockAccount`,
-   * recomputed `computeLockId(...) === lock.lockId`, and canonical `escrowBump`/`vaultBump`.
-   * Returns `null` ONLY when all endpoints agree the escrow account does not exist.
+   * recomputed `computeLockId` === `lock.lockId`, and canonical `escrowBump`/`vaultBump`.
+   * Returns `null` when the escrow account does not exist OR holds an uninitialized 0-byte
+   * System-owned pre-funded balance (`owner == SYSTEM_PROGRAM_ID_B58 && data.length === 0 && !executable`),
+   * matching `sol/htlc` anti-griefing initialization semantics across split RPC timing.
    */
   async getEscrowLock(programId, lockId, { commitment = "finalized" } = {}) {
     await this._ensureClusterVerified();
@@ -748,7 +782,14 @@ class SolanaDualRpcClient {
     const { pubkey: escrowPda, bump: escrowBump } = deriveEscrowPda(programIdBuf, lockIdBuf);
     const escrowPdaB58 = encodePubkey(escrowPda);
 
-    const info = await this._getConsensusAccountInfo(escrowPdaB58, { commitment });
+    // An attacker can pre-fund the deterministic `escrow_pda` with System lamports before
+    // `InitLock`; `sol/htlc` initializes safely over 0-byte System-owned accounts via
+    // Transfer+Allocate+Assign, so normalize uninitialized System accounts to `null` per-RPC
+    // prior to consensus checks while preserving strict checks on initialized/tampered accounts.
+    const info = await this._getConsensusAccountInfo(escrowPdaB58, {
+      commitment,
+      normalize: normalizeUninitializedSystemAccount,
+    });
     if (info === null) {
       return null;
     }
@@ -805,13 +846,18 @@ class SolanaDualRpcClient {
 
   /**
    * Dual-RPC SPL Token v1 Account state read (explicitly rejecting Token-2022 and surfacing `isFrozen`).
+   * Uninitialized 0-byte non-executable System-owned accounts (pre-funded `vault_pda` or uncreated
+   * canonical ATA receiving SOL dust) normalize to `null` cleanly across unanimous and split timing.
    */
   async getSplAccountState(tokenAccount, { commitment = "finalized" } = {}) {
     await this._ensureClusterVerified();
     const taBuf = toPubkeyBuffer(tokenAccount, "tokenAccount");
     const taB58 = encodePubkey(taBuf);
 
-    const info = await this._getConsensusAccountInfo(taB58, { commitment });
+    const info = await this._getConsensusAccountInfo(taB58, {
+      commitment,
+      normalize: normalizeUninitializedSystemAccount,
+    });
     if (info === null) {
       return null;
     }
