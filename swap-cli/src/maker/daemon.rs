@@ -1,0 +1,512 @@
+//! Headless `MakerEngine::tick` safety-rail orchestrator.
+//!
+//! Evaluates every safety invariant fail-closed in deterministic order before planning any
+//! quote ladder or authorizing `MakerMode::Live`.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::config::{MakerAsset, MakerChain, MakerConfig, MakerMode};
+use super::pricing::{
+    compute_quote_ladder_detailed, validate_price_breakers, LadderContext, QuoteLevel,
+    ReferencePrices,
+};
+use super::state::{ActiveQuoteRecord, MakerState};
+use super::MIN_NOID_DUST_MICRO;
+
+/// Per-chain health attestation supplied to [`MakerEngine::tick`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainHealth {
+    pub chain: MakerChain,
+    /// Two independent RPC nodes agreed within chain finality/skew bounds (F5).
+    pub dual_rpc_ok: bool,
+    /// Mainnet HTLC contract/program verified immutable (no upgrade authority / exact code hash).
+    pub program_immutable_ok: bool,
+    #[serde(default)]
+    pub issues: Vec<String>,
+}
+
+/// Explicit runtime acknowledgements required to authorize [`MakerMode::Live`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveAuthorization {
+    pub live_flag: bool,
+    pub understood_live_maker_flag: bool,
+}
+
+impl LiveAuthorization {
+    pub const fn dry_run() -> Self {
+        Self {
+            live_flag: false,
+            understood_live_maker_flag: false,
+        }
+    }
+
+    pub const fn full_live() -> Self {
+        Self {
+            live_flag: true,
+            understood_live_maker_flag: true,
+        }
+    }
+}
+
+/// All observations fed into one deterministic tick of [`MakerEngine`].
+#[derive(Clone, Debug)]
+pub struct MakerTickInputs {
+    pub now_unix: u64,
+    pub noid_tip: u64,
+    pub noid_dual_ok: bool,
+    pub noid_dual_issues: Vec<String>,
+    pub preflight_ok: bool,
+    pub preflight_issues: Vec<String>,
+    pub t21_top_producer_share_bps: Option<u32>,
+    pub t21_producer_marker_tripped: bool,
+    pub chain_health: Vec<ChainHealth>,
+    pub price_result: Result<ReferencePrices, String>,
+    pub kill_switch_active: bool,
+    pub proof_pool_ready_count: Option<usize>,
+}
+
+/// Structured, JSON-serializable decision report emitted by [`MakerEngine::tick`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakerTickReport {
+    pub mode: MakerMode,
+    pub live_authorized: bool,
+    pub halted: bool,
+    pub halt_reasons: Vec<String>,
+    pub warnings: Vec<String>,
+    pub noid_tip: u64,
+    pub vault_remaining_budget_micronoid: u64,
+    pub vault_balance_micronoid: u64,
+    pub open_swaps_count: usize,
+    pub open_noid_micro: u64,
+    pub planned_quotes: Vec<QuoteLevel>,
+    pub withdraw_quote_ids: Vec<String>,
+    pub active_swap_checks: Vec<String>,
+    pub simulated: bool,
+}
+
+/// Stateless market-making tick evaluator operating on `(MakerConfig, &mut MakerState, MakerTickInputs)`.
+pub struct MakerEngine;
+
+impl MakerEngine {
+    /// Execute one fail-closed maker tick.
+    ///
+    /// Strict Live authorization guard: `report.mode == MakerMode::Live` (and `live_authorized == true`,
+    /// `simulated == false`) requires ALL FOUR of:
+    /// 1. `auth.live_flag == true` (`--live`)
+    /// 2. `auth.understood_live_maker_flag == true` (`--i-understand-live-maker`)
+    /// 3. `config.validate().is_ok()`
+    /// 4. `halted == false`
+    pub fn tick(
+        config: &MakerConfig,
+        state: &mut MakerState,
+        inputs: &MakerTickInputs,
+        auth: LiveAuthorization,
+    ) -> MakerTickReport {
+        let mut halt_reasons: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        // Always emit active-swap monitoring lines regardless of halt status so in-flight
+        // swaps continue to be watched/claimed/refunded.
+        let active_swap_checks: Vec<String> = state
+            .open_swaps
+            .iter()
+            .map(|s| {
+                format!(
+                    "monitor open swap {} ({} {}/{} noid_micro={} quote_units={} phase={})",
+                    s.swap_id,
+                    s.side.as_str(),
+                    s.chain.as_str(),
+                    s.asset.as_str(),
+                    s.noid_micro,
+                    s.quote_units,
+                    s.phase
+                )
+            })
+            .collect();
+        let open_swaps_count = state.open_swaps.len();
+        let open_noid_micro = match state.open_noid_micro() {
+            Ok(v) => v,
+            Err(e) => {
+                halt_reasons.push(format!("corrupt open_swaps accounting: {e}"));
+                u64::MAX
+            }
+        };
+
+        // 0. Fail closed on invalid configuration.
+        let mm_vault_params = match config.validate() {
+            Ok(p) => p,
+            Err(e) => {
+                halt_reasons.push(format!("invalid maker config: {e}"));
+                let withdraw_quote_ids = collect_all_active_quote_ids(state);
+                state.active_quotes.clear();
+                state.consecutive_errors = state.consecutive_errors.saturating_add(1);
+                state.last_halt_reason = Some(halt_reasons.join("; "));
+                return MakerTickReport {
+                    mode: MakerMode::DryRun,
+                    live_authorized: false,
+                    halted: true,
+                    halt_reasons,
+                    warnings,
+                    noid_tip: inputs.noid_tip,
+                    vault_remaining_budget_micronoid: 0,
+                    vault_balance_micronoid: state.vault_state.vault_balance_micronoid,
+                    open_swaps_count,
+                    open_noid_micro,
+                    planned_quotes: Vec::new(),
+                    withdraw_quote_ids,
+                    active_swap_checks,
+                    simulated: true,
+                };
+            }
+        };
+
+        // 1. Validate state + vault register invariants, then observe tip height monotonically
+        //    (without mutating `next_boundary_height`, matching on-chain `period_budget_wallet`).
+        if let Err(e) = state.validate() {
+            halt_reasons.push(format!("invalid maker state: {e}"));
+        }
+        if let Err(e) = state.validate_against_vault(&mm_vault_params) {
+            halt_reasons.push(format!("invalid mm_vault state counters: {e}"));
+        }
+        if let Err(e) = state.observe_noid_tip(inputs.noid_tip) {
+            halt_reasons.push(e);
+        }
+        let vault_remaining_budget_micronoid =
+            state.remaining_vault_budget_at(inputs.noid_tip, &mm_vault_params);
+        let vault_balance_micronoid = state.vault_state.vault_balance_micronoid;
+
+        // 2. Live authorization flag consistency check.
+        if auth.live_flag && !auth.understood_live_maker_flag {
+            halt_reasons.push(
+                "live mode refused: --live requires explicit --i-understand-live-maker acknowledgement"
+                    .to_string(),
+            );
+        } else if !auth.live_flag && auth.understood_live_maker_flag {
+            halt_reasons.push(
+                "live mode refused: --i-understand-live-maker requires --live".to_string(),
+            );
+        } else if config.mode == MakerMode::Live && !auth.live_flag {
+            warnings.push(
+                "config.mode is live, but --live and --i-understand-live-maker were not supplied: executing in dry-run (simulated) mode"
+                    .to_string(),
+            );
+        }
+
+        // 3. Kill switch (explicit input flag OR sentinel file on disk — fails closed on stat error).
+        if inputs.kill_switch_active || config.kill_switch_file_present() {
+            halt_reasons.push(
+                "kill switch active: halting all new quotes and withdrawing active quotes"
+                    .to_string(),
+            );
+        }
+
+        // 4. `mm_vault` active height window (`start_height <= noid_tip < recover_at`).
+        let mut disable_sell_noid = false;
+        if inputs.noid_tip >= mm_vault_params.recover_at {
+            halt_reasons.push(format!(
+                "mm_vault recovery height reached (noid_tip={} >= recover_at={}): vault is in cold recovery phase",
+                inputs.noid_tip, mm_vault_params.recover_at
+            ));
+        } else if inputs.noid_tip < mm_vault_params.start_height {
+            disable_sell_noid = true;
+            warnings.push(format!(
+                "mm_vault not yet active (noid_tip={} < start_height={}): sell-noid quotes halted",
+                inputs.noid_tip, mm_vault_params.start_height
+            ));
+        }
+
+        // 5. Parano1d preflight gate.
+        if !inputs.preflight_ok {
+            if inputs.preflight_issues.is_empty() {
+                halt_reasons.push("parano1d preflight check failed".to_string());
+            } else {
+                for issue in &inputs.preflight_issues {
+                    halt_reasons.push(format!("parano1d preflight: {issue}"));
+                }
+            }
+        }
+
+        // 6. Dual-RPC F5 consensus on Parano1d.
+        if config.risk.require_dual_rpc && !inputs.noid_dual_ok {
+            if inputs.noid_dual_issues.is_empty() {
+                halt_reasons.push(
+                    "dual-RPC F5 consensus failed on Parano1d (require_dual_rpc=true)".to_string(),
+                );
+            } else {
+                for issue in &inputs.noid_dual_issues {
+                    halt_reasons.push(format!("dual-RPC F5 Parano1d: {issue}"));
+                }
+            }
+        } else if !inputs.noid_dual_ok {
+            if inputs.noid_dual_issues.is_empty() {
+                warnings.push(
+                    "single-node Parano1d observation (require_dual_rpc=false)".to_string(),
+                );
+            } else {
+                for issue in &inputs.noid_dual_issues {
+                    warnings.push(format!("Parano1d dual-RPC advisory: {issue}"));
+                }
+            }
+        }
+
+        // 7. Per-chain health: duplicate rejection, missing attestation refusal (on mainnet,
+        //    require_dual_rpc=true, or --live), dual-RPC F5, and mainnet program immutability.
+        let enabled_chains = config.enabled_chains();
+        let mut disabled_chains: Vec<MakerChain> = Vec::new();
+        let mut chain_disable_reasons: Vec<String> = Vec::new();
+        for &chain in &enabled_chains {
+            let matching: Vec<&ChainHealth> = inputs
+                .chain_health
+                .iter()
+                .filter(|ch| ch.chain == chain)
+                .collect();
+            match matching.as_slice() {
+                [ch] => {
+                    let mut chain_bad = false;
+                    if (config.risk.require_dual_rpc || chain.is_mainnet() || auth.live_flag)
+                        && !ch.dual_rpc_ok
+                    {
+                        chain_bad = true;
+                        let detail = if ch.issues.is_empty() {
+                            "second independent RPC missing or disagreed".to_string()
+                        } else {
+                            ch.issues.join("; ")
+                        };
+                        chain_disable_reasons.push(format!(
+                            "dual-RPC F5 consensus failed on {chain}: {detail}"
+                        ));
+                    }
+                    if chain.is_mainnet() && !ch.program_immutable_ok {
+                        chain_bad = true;
+                        let detail = if ch.issues.is_empty() {
+                            "program/contract immutability not verified".to_string()
+                        } else {
+                            ch.issues.join("; ")
+                        };
+                        chain_disable_reasons.push(format!(
+                            "mainnet program immutability check failed on {chain}: {detail}"
+                        ));
+                    }
+                    if chain_bad {
+                        disabled_chains.push(chain);
+                    } else {
+                        for issue in &ch.issues {
+                            warnings.push(format!("chain {chain} advisory: {issue}"));
+                        }
+                    }
+                }
+                [] => {
+                    if chain.is_mainnet() || config.risk.require_dual_rpc || auth.live_flag {
+                        disabled_chains.push(chain);
+                        chain_disable_reasons.push(format!(
+                            "missing required chain health attestation for {chain} (mainnet, require_dual_rpc, and --live require verified counterparty chain health)"
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "no chain health attestation provided for non-mainnet chain {chain}"
+                        ));
+                    }
+                }
+                many => {
+                    disabled_chains.push(chain);
+                    chain_disable_reasons.push(format!(
+                        "duplicate chain_health entries ({}) for {chain}: failing closed",
+                        many.len()
+                    ));
+                }
+            }
+        }
+        if !enabled_chains.is_empty() && disabled_chains.len() == enabled_chains.len() {
+            halt_reasons.extend(chain_disable_reasons);
+        } else if !chain_disable_reasons.is_empty() {
+            warnings.extend(chain_disable_reasons);
+        }
+
+        // 8. T21 producer concentration & lying-node marker halt.
+        if inputs.t21_producer_marker_tripped {
+            halt_reasons.push(
+                "T21 producer disagreement marker tripped: quoting and new locks halted"
+                    .to_string(),
+            );
+        }
+        if let Some(share_bps) = inputs.t21_top_producer_share_bps {
+            if share_bps > config.risk.t21_halt_share_bps {
+                halt_reasons.push(format!(
+                    "T21 producer concentration exceeded: top producer share {share_bps} bps > halt threshold {} bps",
+                    config.risk.t21_halt_share_bps
+                ));
+            }
+        }
+
+        // 9. Proof-pool advisory (for SHA-256 ETH swaps).
+        if inputs.proof_pool_ready_count == Some(0) {
+            warnings.push(
+                "equivalence proof pool has 0 ready proofs (SHA-256 ETH locks will require on-demand proving)"
+                    .to_string(),
+            );
+        }
+
+        // 10. Reference price feed & circuit breakers (stale, skew, future, spread,
+        //     NOID/ETH/SOL flash jumps, stablecoin depeg & peg observability).
+        let mut planned_quotes: Vec<QuoteLevel> = Vec::new();
+        let mut withdraw_quote_ids: Vec<String> = Vec::new();
+
+        match &inputs.price_result {
+            Err(err) => {
+                halt_reasons.push(format!("price feed error: {err}"));
+            }
+            Ok(prices) => {
+                // Live mode refuses assumed $1.00 pegs on USDT-quoted tickers or enabled USDT/USDC markets.
+                let active_uses = |asset: MakerAsset| {
+                    config.markets.iter().any(|m| {
+                        m.enabled && !disabled_chains.contains(&m.chain) && m.asset == asset
+                    })
+                };
+                if auth.live_flag {
+                    if prices.usdt_quoted_without_usd_peg {
+                        halt_reasons.push(
+                            "live mode refused: SafeTrade v2 USDT-quoted tickers lack an observed usdtusd USD peg"
+                                .to_string(),
+                        );
+                    }
+                    if active_uses(MakerAsset::Usdt) && !prices.usdt_usd_observed {
+                        halt_reasons.push(
+                            "live mode refused: enabled USDT market requires an explicitly observed usdt_usd price"
+                                .to_string(),
+                        );
+                    }
+                    if active_uses(MakerAsset::Usdc) && !prices.usdc_usd_observed {
+                        halt_reasons.push(
+                            "live mode refused: enabled USDC market requires an explicitly observed usdc_usd price"
+                                .to_string(),
+                        );
+                    }
+                }
+
+                let ctx = LadderContext {
+                    config,
+                    prices,
+                    now_unix: inputs.now_unix,
+                    last_noid_mid_e8: state.last_noid_mid_e8,
+                    last_eth_mid_e8: state.last_eth_mid_e8,
+                    last_sol_mid_e8: state.last_sol_mid_e8,
+                    current_noid_inventory_micro: vault_balance_micronoid,
+                    current_open_noid_micro: open_noid_micro,
+                    vault_remaining_budget_micronoid,
+                    vault_balance_micronoid,
+                    disabled_chains: &disabled_chains,
+                    disable_sell_noid,
+                };
+
+                if let Err(breakers) = validate_price_breakers(&ctx) {
+                    halt_reasons.extend(breakers);
+                } else if halt_reasons.is_empty() {
+                    // Valid fresh reference tick with zero global halts: update anchor mids!
+                    state.last_noid_mid_e8 = Some(prices.noid_usd.mid_e8());
+                    if let Some(eth) = prices.eth_usd {
+                        state.last_eth_mid_e8 = Some(eth.mid_e8());
+                    }
+                    if let Some(sol) = prices.sol_usd {
+                        state.last_sol_mid_e8 = Some(sol.mid_e8());
+                    }
+                    state.last_price_at = Some(prices.observed_at);
+
+                    // 11. Capacity gate (clean pause without hard halt when open swaps or open NOID is full).
+                    let remaining_open_noid = config
+                        .risk
+                        .max_total_open_noid_micro
+                        .saturating_sub(open_noid_micro);
+                    if open_swaps_count >= config.risk.max_open_swaps
+                        || remaining_open_noid < MIN_NOID_DUST_MICRO
+                    {
+                        warnings.push(format!(
+                            "capacity limit reached (open_swaps={open_swaps_count}/{}, open_noid_micro={open_noid_micro}/{}): pausing new quotes while monitoring open swaps",
+                            config.risk.max_open_swaps, config.risk.max_total_open_noid_micro
+                        ));
+                        withdraw_quote_ids = collect_all_active_quote_ids(state);
+                    } else {
+                        match compute_quote_ladder_detailed(&ctx) {
+                            Ok(ladder) => {
+                                planned_quotes = ladder.quotes;
+                                warnings.extend(ladder.warnings);
+
+                                let new_ids: HashSet<&str> = planned_quotes
+                                    .iter()
+                                    .map(|q| q.quote_id.as_str())
+                                    .collect();
+                                for prev in &state.active_quotes {
+                                    let expired = prev.expires_at <= inputs.now_unix;
+                                    let chain_disabled = disabled_chains.contains(&prev.chain);
+                                    let replaced = !new_ids.contains(prev.quote_id.as_str());
+                                    if expired || chain_disabled || replaced {
+                                        withdraw_quote_ids.push(prev.quote_id.clone());
+                                    }
+                                }
+                            }
+                            Err(breakers) => {
+                                halt_reasons.extend(breakers);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let halted = !halt_reasons.is_empty();
+        if halted {
+            planned_quotes.clear();
+            withdraw_quote_ids = collect_all_active_quote_ids(state);
+            state.active_quotes.clear();
+            state.consecutive_errors = state.consecutive_errors.saturating_add(1);
+            state.last_halt_reason = Some(halt_reasons.join("; "));
+        } else {
+            state.consecutive_errors = 0;
+            state.last_halt_reason = None;
+            state.active_quotes = planned_quotes
+                .iter()
+                .map(|q| ActiveQuoteRecord::from_quote(q, inputs.now_unix))
+                .collect();
+        }
+
+        // Strict Live authorization guard:
+        // Requires --live AND --i-understand-live-maker AND !halted AND config.validate().is_ok().
+        let live_authorized = auth.live_flag && auth.understood_live_maker_flag && !halted;
+        let mode = if live_authorized {
+            MakerMode::Live
+        } else {
+            MakerMode::DryRun
+        };
+        let simulated = !live_authorized;
+
+        MakerTickReport {
+            mode,
+            live_authorized,
+            halted,
+            halt_reasons,
+            warnings,
+            noid_tip: inputs.noid_tip,
+            vault_remaining_budget_micronoid,
+            vault_balance_micronoid,
+            open_swaps_count,
+            open_noid_micro,
+            planned_quotes,
+            withdraw_quote_ids,
+            active_swap_checks,
+            simulated,
+        }
+    }
+}
+
+fn collect_all_active_quote_ids(state: &MakerState) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(state.active_quotes.len());
+    let mut out = Vec::with_capacity(state.active_quotes.len());
+    for q in &state.active_quotes {
+        if seen.insert(q.quote_id.as_str()) {
+            out.push(q.quote_id.clone());
+        }
+    }
+    out
+}

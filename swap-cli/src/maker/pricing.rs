@@ -1,0 +1,1769 @@
+//! SafeTrade reference feed parser, bounded HTTP/fixture feeds, circuit breakers,
+//! and exact fixed-point (`u64`/`u128`, zero floating-point) indicative quote ladder engine.
+//!
+//! ## Indicative Quote Semantics
+//! [`compute_quote_ladder`] produces **indicative** per-tier quotes (staggered across
+//! `tiers_usd_cents`) rather than simultaneously pre-signed binding commitments. Each tier
+//! is individually clamped to remaining open capacity, `mm_vault` fee-inclusive budget/reserve,
+//! and profile caps. Before locking funds for any accepted swap, the execution layer MUST
+//! atomically re-validate remaining open swap count, aggregate open NOID exposure, T9 hashlock
+//! non-reuse, and `mm_vault` spend state via [`crate::maker::state::MakerState`].
+
+use std::fmt;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Number, Value};
+
+use crate::parano1d_ext::{read_regular_file_bounded, redact_url, sha256_hex};
+use crate::watch::exec::default_program;
+use crate::watch::http::{is_loopback_http, HttpUrl};
+
+use super::config::{MakerAsset, MakerChain, MakerConfig, MarketConfig};
+use super::{
+    BPS_DENOM, MAX_FUTURE_PRICE_SKEW_SECS, MIN_NOID_DUST_MICRO, NOID_MICRO_SCALE, PRICE_SCALE,
+    STABLECOIN_DEPEG_MAX_BPS, USD_CENTS_SCALE,
+};
+
+/// Hard response/fixture body cap for reference price payloads (`512 KiB`).
+pub const MAX_PRICE_BODY_BYTES: usize = 512 * 1024;
+
+/// Hard header cap for built-in HTTP GET price fetches (`64 KiB`).
+const MAX_PRICE_HEADER_BYTES: usize = 64 * 1024;
+
+/// Hard stderr cap when invoking `curl` (`64 KiB`).
+const MAX_CURL_STDERR_BYTES: usize = 64 * 1024;
+
+/// Maximum JSON nesting depth allowed when parsing untrusted price payloads.
+const MAX_PRICE_JSON_DEPTH: usize = 16;
+
+/// Minimum allowed HTTP price fetch timeout (1 second).
+pub const MIN_PRICE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maximum allowed HTTP price fetch timeout (60 seconds).
+pub const MAX_PRICE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default HTTP price fetch timeout (10 seconds).
+pub const DEFAULT_PRICE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum absolute inventory skew shift applied to prices (`2_500 bps` = `25%`).
+const MAX_INVENTORY_SKEW_BPS: u32 = 2_500;
+
+/// Minimum bid price multiplier relative to reference mid (`100 bps` = `1%` floor so bid > 0).
+const MIN_BID_MULT_BPS: i128 = 100;
+
+/// Quote side from the maker's perspective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuoteSide {
+    /// Maker buys NOID (pays quote asset ETH/SOL/USDT/USDC, receives NOID).
+    BuyNoid,
+    /// Maker sells NOID (funds Parano1d NOID from `mm_vault`, receives quote asset).
+    SellNoid,
+}
+
+impl QuoteSide {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            QuoteSide::BuyNoid => "buy-noid",
+            QuoteSide::SellNoid => "sell-noid",
+        }
+    }
+}
+
+/// Validated bid/ask price pair in fixed-point `PRICE_SCALE` (`1e8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricePair {
+    pub bid_e8: u128,
+    pub ask_e8: u128,
+}
+
+impl PricePair {
+    /// Validate that `bid_e8 > 0`, `ask_e8 > 0`, and `bid_e8 <= ask_e8`.
+    pub fn validate(self) -> Result<(), String> {
+        if self.bid_e8 == 0 {
+            return Err("price bid must be > 0".to_string());
+        }
+        if self.ask_e8 == 0 {
+            return Err("price ask must be > 0".to_string());
+        }
+        if self.bid_e8 > self.ask_e8 {
+            return Err(format!(
+                "inverted price book: bid {} > ask {} (1e8 scale)",
+                self.bid_e8, self.ask_e8
+            ));
+        }
+        Ok(())
+    }
+
+    /// Construct a validated `PricePair`, rejecting zero bid/ask or inverted `bid > ask`.
+    pub fn new(bid_e8: u128, ask_e8: u128) -> Result<Self, String> {
+        let pair = Self { bid_e8, ask_e8 };
+        pair.validate()?;
+        Ok(pair)
+    }
+
+    /// Exact `$1.00000000` peg pair.
+    pub const fn usd_peg() -> Self {
+        Self {
+            bid_e8: PRICE_SCALE,
+            ask_e8: PRICE_SCALE,
+        }
+    }
+
+    /// Overflow-free integer midpoint `floor((bid + ask) / 2)`.
+    pub const fn mid_e8(self) -> u128 {
+        (self.bid_e8 / 2) + (self.ask_e8 / 2) + ((self.bid_e8 % 2 + self.ask_e8 % 2) / 2)
+    }
+
+    /// Conservative (rounded-up) bid-ask spread in basis points:
+    /// `ceil((ask - bid) * 10_000 / mid)`. Fails closed on zero or inverted books.
+    pub fn spread_bps(self) -> Result<u32, String> {
+        self.validate()?;
+        let mid = self.mid_e8();
+        if mid == 0 {
+            return Err("price mid is zero".to_string());
+        }
+        let diff = self.ask_e8 - self.bid_e8;
+        let bps = mul_div_u128(diff, BPS_DENOM, mid, true)?;
+        u32::try_from(bps).map_err(|_| format!("spread {bps} bps overflows u32"))
+    }
+}
+
+/// Parsed SafeTrade Peatio v2 ticker for one market.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeTradeTicker {
+    pub market: String,
+    pub at: u64,
+    pub bid_e8: u128,
+    pub ask_e8: u128,
+    pub last_e8: Option<u128>,
+}
+
+/// Reference USD prices from SafeTrade (or fixture) in exact `1e8` fixed point.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencePrices {
+    /// Minimum (oldest) observation timestamp across all included pairs (Unix seconds).
+    pub observed_at: u64,
+    /// Maximum (newest) observation timestamp across all included pairs (Unix seconds).
+    pub max_observed_at: u64,
+    pub venue: String,
+    pub noid_usd: PricePair,
+    pub eth_usd: Option<PricePair>,
+    pub sol_usd: Option<PricePair>,
+    pub usdt_usd: PricePair,
+    pub usdc_usd: PricePair,
+    /// `true` if `usdt_usd` / `usdtusd` was explicitly present in the feed (not defaulted to `$1.00`).
+    #[serde(default)]
+    pub usdt_usd_observed: bool,
+    /// `true` if `usdc_usd` / `usdcusd` was explicitly present in the feed (not defaulted to `$1.00`).
+    #[serde(default)]
+    pub usdc_usd_observed: bool,
+    /// `true` if USDT-quoted SafeTrade v2 tickers were consumed without an observed `usdtusd` conversion rate.
+    #[serde(default)]
+    pub usdt_quoted_without_usd_peg: bool,
+}
+
+impl ReferencePrices {
+    /// Lookup the USD `PricePair` for a quote asset (`None` only if optional `eth_usd`/`sol_usd` was omitted).
+    pub fn quote_asset_usd(&self, asset: MakerAsset) -> Option<PricePair> {
+        match asset {
+            MakerAsset::Eth => self.eth_usd,
+            MakerAsset::Sol => self.sol_usd,
+            MakerAsset::Usdt => Some(self.usdt_usd),
+            MakerAsset::Usdc => Some(self.usdc_usd),
+        }
+    }
+}
+
+/// Exact overflow-free integer `floor(a * b / denom)` or `ceil(a * b / denom)` for `u128`.
+pub fn mul_div_u128(a: u128, b: u128, denom: u128, round_up: bool) -> Result<u128, String> {
+    if denom == 0 {
+        return Err("division by zero in mul_div_u128".to_string());
+    }
+    if a == 0 || b == 0 {
+        return Ok(0);
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        return Ok(if round_up {
+            prod.div_ceil(denom)
+        } else {
+            prod / denom
+        });
+    }
+
+    // Exact 256-bit product `(hi, lo) = a * b` via 64-bit limbs.
+    let mask64: u128 = (1u128 << 64) - 1;
+    let a_lo = a & mask64;
+    let a_hi = a >> 64;
+    let b_lo = b & mask64;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid = (ll >> 64) + (lh & mask64) + (hl & mask64);
+    let lo = (ll & mask64) | ((mid & mask64) << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+
+    if hi >= denom {
+        return Err("u128 quotient overflow in mul_div_u128".to_string());
+    }
+
+    let mut rem: u128 = hi;
+    let mut quot: u128 = 0;
+    for bit in (0..128).rev() {
+        let carry = rem >> 127;
+        rem = (rem << 1) | ((lo >> bit) & 1);
+        if carry != 0 || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+            quot |= 1u128 << bit;
+        }
+    }
+    if round_up && rem != 0 {
+        quot = quot
+            .checked_add(1)
+            .ok_or_else(|| "u128 ceil overflow in mul_div_u128".to_string())?;
+    }
+    Ok(quot)
+}
+
+/// Strictly parse an unsigned base-10 decimal string into fixed-point `PRICE_SCALE` (`1e8`).
+///
+/// Rejects empty strings, whitespace, signs (`+`/`-`), scientific notation (`e`/`E`),
+/// `NaN`/`Inf`, leading/trailing bare dots (`.5`, `5.`), more than 18 total digits,
+/// more than 10 integer digits, and any non-zero fractional digit beyond 8 decimal places.
+pub fn parse_decimal_e8(raw: &str) -> Result<u128, String> {
+    if raw.is_empty() {
+        return Err("empty decimal string".to_string());
+    }
+    if raw.bytes().any(|b| !(b.is_ascii_digit() || b == b'.')) {
+        return Err(format!(
+            "invalid decimal string {raw:?}: only digits and '.' permitted"
+        ));
+    }
+    let digit_count = raw.bytes().filter(u8::is_ascii_digit).count();
+    if digit_count == 0 || digit_count > 18 {
+        return Err(format!(
+            "decimal string {raw:?} has invalid digit count {digit_count} (must be 1..=18)"
+        ));
+    }
+    let mut parts = raw.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_opt = parts.next();
+    if parts.next().is_some() {
+        return Err(format!("decimal string {raw:?} has multiple decimal points"));
+    }
+    if whole_str.is_empty() {
+        return Err(format!(
+            "decimal string {raw:?} must have an integer part before '.'"
+        ));
+    }
+    if whole_str.len() > 10 {
+        return Err(format!(
+            "decimal string {raw:?} integer part exceeds 10 digits"
+        ));
+    }
+    let whole: u128 = whole_str
+        .parse()
+        .map_err(|e| format!("invalid integer part in {raw:?}: {e}"))?;
+
+    let frac_scaled: u128 = match frac_opt {
+        None => 0,
+        Some("") => {
+            return Err(format!(
+                "decimal string {raw:?} has trailing decimal point with no fractional digits"
+            ));
+        }
+        Some(frac_str) => {
+            let trimmed = frac_str.trim_end_matches('0');
+            if trimmed.len() > 8 {
+                return Err(format!(
+                    "decimal string {raw:?} exceeds 8 decimal places of precision (refusing truncation)"
+                ));
+            }
+            if trimmed.is_empty() {
+                0
+            } else {
+                let mut val: u128 = 0;
+                for b in trimmed.bytes() {
+                    val = val * 10 + u128::from(b - b'0');
+                }
+                let pow = 8 - trimmed.len();
+                for _ in 0..pow {
+                    val *= 10;
+                }
+                val
+            }
+        }
+    };
+
+    whole
+        .checked_mul(PRICE_SCALE)
+        .and_then(|v| v.checked_add(frac_scaled))
+        .ok_or_else(|| format!("decimal string {raw:?} overflows fixed-point u128"))
+}
+
+// ---------------------------------------------------------------- Strict duplicate-key-rejecting JSON parser
+
+struct StrictJsonSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictJsonSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if self.depth > MAX_PRICE_JSON_DEPTH {
+            return Err(de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum {MAX_PRICE_JSON_DEPTH}"
+            )));
+        }
+        deserializer.deserialize_any(StrictJsonVisitor { depth: self.depth })
+    }
+}
+
+struct StrictJsonVisitor {
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for StrictJsonVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "a strict JSON value without duplicate keys or JSON floating-point numbers (prices must be decimal strings)",
+        )
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(Number::from(v)))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(Number::from(v)))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictJsonSeed {
+            depth: self.depth + 1,
+        })? {
+            items.push(elem);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(de::Error::custom(format!("duplicate JSON key {key:?}")));
+            }
+            let val = map.next_value_seed(StrictJsonSeed {
+                depth: self.depth + 1,
+            })?;
+            out.insert(key, val);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// Deserialize a JSON string rejecting duplicate object keys recursively and raw JSON floats.
+pub(crate) fn parse_strict_json(raw: &str) -> Result<Value, String> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let val = StrictJsonSeed { depth: 0 }
+        .deserialize(&mut de)
+        .map_err(|e| format!("invalid price JSON: {e}"))?;
+    de.end()
+        .map_err(|e| format!("trailing data after JSON value: {e}"))?;
+    Ok(val)
+}
+
+fn parse_price_str_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u128, String> {
+    match obj.get(key) {
+        Some(Value::String(s)) => parse_decimal_e8(s).map_err(|e| format!("{key}: {e}")),
+        Some(Value::Number(_)) => Err(format!(
+            "{key}: price must be a decimal string (JSON numbers are refused)"
+        )),
+        Some(_) => Err(format!("{key}: expected decimal string")),
+        None => Err(format!("missing required price field {key:?}")),
+    }
+}
+
+fn parse_pair_object(label: &str, v: &Value) -> Result<PricePair, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{label}: expected JSON object with bid and ask"))?;
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "bid" | "ask") {
+            return Err(format!("{label}: unknown field {k:?}"));
+        }
+    }
+    let bid_e8 = parse_price_str_field(obj, "bid").map_err(|e| format!("{label}.{e}"))?;
+    let ask_e8 = parse_price_str_field(obj, "ask").map_err(|e| format!("{label}.{e}"))?;
+    PricePair::new(bid_e8, ask_e8).map_err(|e| format!("{label}: {e}"))
+}
+
+/// Convert a USDT-quoted price pair into USD using an observed `usdt_usd` pair with
+/// conservative rounding (`bid * usdt_bid` floored, `ask * usdt_ask` ceiled).
+fn convert_usdt_pair_to_usd(pair: PricePair, usdt_usd: PricePair) -> Result<PricePair, String> {
+    pair.validate()?;
+    usdt_usd.validate()?;
+    let bid_usd = mul_div_u128(pair.bid_e8, usdt_usd.bid_e8, PRICE_SCALE, false)?;
+    let ask_usd = mul_div_u128(pair.ask_e8, usdt_usd.ask_e8, PRICE_SCALE, true)?;
+    PricePair::new(bid_usd, ask_usd)
+}
+
+/// Parse one SafeTrade Peatio v2 ticker object (`{ "at": u64, "ticker": { "buy": "...", "sell": "...", "last": "..." } }`).
+pub fn parse_safetrade_v2_ticker(market: &str, v: &Value) -> Result<SafeTradeTicker, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{market}: expected SafeTrade v2 ticker JSON object"))?;
+    let at = obj
+        .get("at")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0)
+        .ok_or_else(|| format!("{market}: missing or zero u64 timestamp `at`"))?;
+    let ticker = obj
+        .get("ticker")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{market}: missing object field `ticker`"))?;
+    let bid_e8 = parse_price_str_field(ticker, "buy").map_err(|e| format!("{market}.{e}"))?;
+    let ask_e8 = parse_price_str_field(ticker, "sell").map_err(|e| format!("{market}.{e}"))?;
+    let pair = PricePair::new(bid_e8, ask_e8).map_err(|e| format!("{market}: {e}"))?;
+    let last_e8 = match ticker.get("last") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let v = parse_decimal_e8(s).map_err(|e| format!("{market}.last: {e}"))?;
+            if v == 0 {
+                return Err(format!("{market}.last: must be > 0"));
+            }
+            Some(v)
+        }
+        Some(Value::Number(_)) => {
+            return Err(format!(
+                "{market}.last: must be a decimal string (JSON numbers are refused)"
+            ));
+        }
+        Some(_) => return Err(format!("{market}.last: expected decimal string")),
+    };
+    Ok(SafeTradeTicker {
+        market: market.to_string(),
+        at,
+        bid_e8: pair.bid_e8,
+        ask_e8: pair.ask_e8,
+        last_e8,
+    })
+}
+
+/// Parse reference prices from either:
+/// 1. Direct structured JSON:
+///    `{ "observed_at": u64, "venue": "safetrade", "noid_usd": { "bid": "...", "ask": "..." }, ... }`
+/// 2. SafeTrade v2 single-pair ticker (explicit `"market"` required!):
+///    `{ "market": "noidusdt", "at": u64, "ticker": { "buy": "...", "sell": "...", "last": "..." } }`
+/// 3. SafeTrade v2 multi-pair ticker map:
+///    `{ "noidusdt": { "at": u64, "ticker": { ... } }, "ethusdt": ..., "solusdt": ..., "usdtusd": ... }`
+///
+/// Rejects duplicate JSON keys recursively, raw JSON floating-point numbers, >8 decimal digits,
+/// zero prices, and inverted books.
+pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String> {
+    if raw.len() > MAX_PRICE_BODY_BYTES {
+        return Err(format!(
+            "price payload ({} bytes) exceeds maximum ({MAX_PRICE_BODY_BYTES} bytes)",
+            raw.len()
+        ));
+    }
+    let val = parse_strict_json(raw)?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "price payload must be a JSON object".to_string())?;
+
+    // Format 1: Structured fixture/API JSON.
+    if obj.contains_key("observed_at") || obj.contains_key("noid_usd") {
+        const ALLOWED: &[&str] = &[
+            "observed_at",
+            "venue",
+            "noid_usd",
+            "eth_usd",
+            "sol_usd",
+            "usdt_usd",
+            "usdc_usd",
+        ];
+        for key in obj.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return Err(format!("unknown field {key:?} in structured price JSON"));
+            }
+        }
+        let observed_at = obj
+            .get("observed_at")
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0)
+            .ok_or_else(|| "missing or zero u64 field `observed_at`".to_string())?;
+        let venue = obj
+            .get("venue")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+            .ok_or_else(|| "missing or invalid string field `venue`".to_string())?
+            .to_string();
+        let noid_val = obj
+            .get("noid_usd")
+            .ok_or_else(|| "missing required object `noid_usd`".to_string())?;
+        let noid_usd = parse_pair_object("noid_usd", noid_val)?;
+        let eth_usd = match obj.get("eth_usd") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_pair_object("eth_usd", v)?),
+        };
+        let sol_usd = match obj.get("sol_usd") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_pair_object("sol_usd", v)?),
+        };
+        let (usdt_usd, usdt_usd_observed) = match obj.get("usdt_usd") {
+            None | Some(Value::Null) => (PricePair::usd_peg(), false),
+            Some(v) => (parse_pair_object("usdt_usd", v)?, true),
+        };
+        let (usdc_usd, usdc_usd_observed) = match obj.get("usdc_usd") {
+            None | Some(Value::Null) => (PricePair::usd_peg(), false),
+            Some(v) => (parse_pair_object("usdc_usd", v)?, true),
+        };
+        return Ok(ReferencePrices {
+            observed_at,
+            max_observed_at: observed_at,
+            venue,
+            noid_usd,
+            eth_usd,
+            sol_usd,
+            usdt_usd,
+            usdc_usd,
+            usdt_usd_observed,
+            usdc_usd_observed,
+            usdt_quoted_without_usd_peg: false,
+        });
+    }
+
+    // Format 2a: SafeTrade v2 single-pair ticker `{ "market": "noidusdt", "at": u64, "ticker": { ... } }`.
+    if obj.contains_key("ticker") && obj.contains_key("at") {
+        let market = obj
+            .get("market")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "single-ticker SafeTrade payload requires an explicit `market` field (e.g. \"noidusdt\" or \"noidusd\")"
+                    .to_string()
+            })?;
+        let lower_m = market.to_ascii_lowercase();
+        let usdt_quoted = match lower_m.as_str() {
+            "noidusdt" | "noid_usdt" => true,
+            "noidusd" => false,
+            _ => {
+                return Err(format!(
+                    "single-ticker SafeTrade payload market {market:?} is not a supported NOID/USD(T) pair"
+                ));
+            }
+        };
+        let t = parse_safetrade_v2_ticker(&lower_m, &val)?;
+        return Ok(ReferencePrices {
+            observed_at: t.at,
+            max_observed_at: t.at,
+            venue: "safetrade".to_string(),
+            noid_usd: PricePair::new(t.bid_e8, t.ask_e8)?,
+            eth_usd: None,
+            sol_usd: None,
+            usdt_usd: PricePair::usd_peg(),
+            usdc_usd: PricePair::usd_peg(),
+            usdt_usd_observed: false,
+            usdc_usd_observed: false,
+            usdt_quoted_without_usd_peg: usdt_quoted,
+        });
+    }
+
+    // Format 2b: SafeTrade v2 all-markets ticker map `{ "noidusdt": {...}, "ethusdt": {...}, ... }`.
+    let find_ticker = |keys: &[(&str, bool)]| -> Result<Option<(SafeTradeTicker, bool)>, String> {
+        for &(k, is_usdt_quoted) in keys {
+            if let Some(v) = obj.get(k) {
+                return parse_safetrade_v2_ticker(k, v).map(|t| Some((t, is_usdt_quoted)));
+            }
+        }
+        Ok(None)
+    };
+
+    let (noid_ticker, noid_is_usdt) = find_ticker(&[
+        ("noidusdt", true),
+        ("noid_usdt", true),
+        ("noidusd", false),
+    ])?
+    .ok_or_else(|| "price JSON lacks `noid_usd` or SafeTrade v2 `noidusdt` ticker".to_string())?;
+
+    let mut min_at = noid_ticker.at;
+    let mut max_at = noid_ticker.at;
+    let mut track_at = |at: u64| {
+        min_at = min_at.min(at);
+        max_at = max_at.max(at);
+    };
+
+    let usdt_ticker = find_ticker(&[("usdtusd", false), ("usdt_usd", false)])?;
+    let (usdt_usd, usdt_usd_observed) = match &usdt_ticker {
+        Some((t, _)) => {
+            track_at(t.at);
+            (PricePair::new(t.bid_e8, t.ask_e8)?, true)
+        }
+        None => (PricePair::usd_peg(), false),
+    };
+
+    let mut usdt_quoted_without_usd_peg = false;
+    let mut convert_if_usdt = |t: &SafeTradeTicker, is_usdt: bool| -> Result<PricePair, String> {
+        let raw_pair = PricePair::new(t.bid_e8, t.ask_e8)?;
+        if is_usdt {
+            if usdt_usd_observed {
+                convert_usdt_pair_to_usd(raw_pair, usdt_usd)
+            } else {
+                usdt_quoted_without_usd_peg = true;
+                Ok(raw_pair)
+            }
+        } else {
+            Ok(raw_pair)
+        }
+    };
+
+    let noid_usd = convert_if_usdt(&noid_ticker, noid_is_usdt)?;
+
+    let eth_usd = match find_ticker(&[("ethusdt", true), ("eth_usdt", true), ("ethusd", false)])? {
+        Some((t, is_usdt)) => {
+            track_at(t.at);
+            Some(convert_if_usdt(&t, is_usdt)?)
+        }
+        None => None,
+    };
+    let sol_usd = match find_ticker(&[("solusdt", true), ("sol_usdt", true), ("solusd", false)])? {
+        Some((t, is_usdt)) => {
+            track_at(t.at);
+            Some(convert_if_usdt(&t, is_usdt)?)
+        }
+        None => None,
+    };
+    let (usdc_usd, usdc_usd_observed) = match find_ticker(&[
+        ("usdcusd", false),
+        ("usdcusdt", true),
+        ("usdc_usdt", true),
+    ])? {
+        Some((t, is_usdt)) => {
+            track_at(t.at);
+            (convert_if_usdt(&t, is_usdt)?, true)
+        }
+        None => (PricePair::usd_peg(), false),
+    };
+
+    Ok(ReferencePrices {
+        observed_at: min_at,
+        max_observed_at: max_at,
+        venue: "safetrade".to_string(),
+        noid_usd,
+        eth_usd,
+        sol_usd,
+        usdt_usd,
+        usdc_usd,
+        usdt_usd_observed,
+        usdc_usd_observed,
+        usdt_quoted_without_usd_peg,
+    })
+}
+
+/// Abstract reference price feed.
+pub trait PriceFeed {
+    fn fetch(&self) -> Result<ReferencePrices, String>;
+}
+
+/// Offline / recorded fixture price feed (from file or in-memory `ReferencePrices`).
+#[derive(Clone, Debug)]
+pub struct FixturePriceFeed {
+    source: FixtureSource,
+}
+
+#[derive(Clone, Debug)]
+enum FixtureSource {
+    File(PathBuf),
+    Inline(ReferencePrices),
+}
+
+impl FixturePriceFeed {
+    pub fn from_file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            source: FixtureSource::File(path.into()),
+        }
+    }
+
+    pub fn from_prices(prices: ReferencePrices) -> Self {
+        Self {
+            source: FixtureSource::Inline(prices),
+        }
+    }
+}
+
+impl PriceFeed for FixturePriceFeed {
+    fn fetch(&self) -> Result<ReferencePrices, String> {
+        match &self.source {
+            FixtureSource::Inline(p) => Ok(p.clone()),
+            FixtureSource::File(path) => {
+                let raw = read_regular_file_bounded(path, MAX_PRICE_BODY_BYTES)?;
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("{}: invalid UTF-8: {e}", path.display()))?;
+                parse_safetrade_prices_json(text)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            }
+        }
+    }
+}
+
+/// Bounded HTTP/HTTPS price feed reusing `crate::watch::http::HttpUrl::parse_web` and
+/// plain-HTTP loopback guards (with strict URL redaction in all error paths).
+#[derive(Clone, Debug)]
+pub struct HttpPriceFeed {
+    url: String,
+    use_curl: bool,
+    curl_path: Option<String>,
+    timeout: Duration,
+}
+
+impl HttpPriceFeed {
+    pub fn new(
+        url: &str,
+        use_curl: bool,
+        curl_path: Option<String>,
+        timeout: Duration,
+        allow_plain_http: bool,
+    ) -> Result<Self, String> {
+        let trimmed = url.trim();
+        let redacted = redact_url(trimmed);
+        if timeout < MIN_PRICE_TIMEOUT || timeout > MAX_PRICE_TIMEOUT {
+            return Err(format!(
+                "price feed timeout must be between {}s and {}s",
+                MIN_PRICE_TIMEOUT.as_secs(),
+                MAX_PRICE_TIMEOUT.as_secs()
+            ));
+        }
+        HttpUrl::parse_web(trimmed)
+            .map_err(|_| format!("{redacted}: invalid price feed URL (credentials, fragments, whitespace, and control bytes are forbidden)"))?;
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") && !allow_plain_http && !is_loopback_http(trimmed) {
+            return Err(format!(
+                "{redacted}: plain HTTP to a non-loopback host is refused; use https:// with --transport curl or --allow-plain-http"
+            ));
+        }
+        if lower.starts_with("https://") && !use_curl {
+            return Err(format!(
+                "{redacted}: https:// price feed requires --transport curl"
+            ));
+        }
+        Ok(Self {
+            url: trimmed.to_string(),
+            use_curl,
+            curl_path,
+            timeout,
+        })
+    }
+
+    pub fn redacted_url(&self) -> String {
+        redact_url(&self.url)
+    }
+
+    fn fetch_via_curl(&self) -> Result<String, String> {
+        let redacted = self.redacted_url();
+        let prog = self.curl_path.clone().unwrap_or_else(default_program);
+        let secs = self.timeout.as_secs().max(1);
+        let mut cmd = Command::new(&prog);
+        crate::child_env::apply(&mut cmd);
+        cmd.args([
+            "-q",
+            "-s",
+            "-S",
+            "--fail-with-body",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "0",
+            "--globoff",
+            "-m",
+            &secs.to_string(),
+            "--",
+            &self.url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("{redacted}: failed to spawn {prog:?}: {e}"))?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let (tx_out, rx_out) = mpsc::channel();
+        let (tx_err, rx_err) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .take((MAX_PRICE_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf);
+            let _ = tx_out.send(buf);
+        });
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr
+                .take(MAX_CURL_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+            let _ = tx_err.send(buf);
+        });
+
+        let deadline = Instant::now() + self.timeout + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{redacted}: price feed curl timed out and was killed"));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => return Err(format!("{redacted}: waiting for curl failed: {e}")),
+            }
+        };
+
+        let out = rx_out
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default();
+        if out.len() > MAX_PRICE_BODY_BYTES {
+            return Err(format!(
+                "{redacted}: price feed response exceeded {MAX_PRICE_BODY_BYTES} bytes"
+            ));
+        }
+        let err = rx_err
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default();
+        if !status.success() {
+            let err_clean = scrub_price_err(&String::from_utf8_lossy(&err), &self.url, &redacted);
+            return Err(format!(
+                "{redacted}: curl exited with {}{}",
+                status
+                    .code()
+                    .map_or_else(|| "signal".to_string(), |c| format!("code {c}")),
+                if err_clean.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err_clean}")
+                }
+            ));
+        }
+        String::from_utf8(out).map_err(|_| format!("{redacted}: response body is not valid UTF-8"))
+    }
+
+    fn fetch_via_tcp(&self) -> Result<String, String> {
+        let redacted = self.redacted_url();
+        let parsed = HttpUrl::parse(&self.url)
+            .map_err(|_| format!("{redacted}: invalid plain-HTTP price feed URL"))?;
+        let deadline = Instant::now() + self.timeout;
+        let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("{redacted}: resolve failed: {e}"))?
+            .collect();
+        let mut stream_opt = None;
+        let mut last_err = format!("{redacted}: no address resolved");
+        for addr in addrs {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                last_err = format!("{redacted}: connect timed out");
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, left) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = format!("{redacted}: connect failed: {e}"),
+            }
+        }
+        let mut stream = stream_opt.ok_or(last_err)?;
+        let _ = stream.set_nodelay(true);
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|e| format!("{redacted}: set write timeout: {e}"))?;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            parsed.path,
+            parsed.host_header()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("{redacted}: write failed: {e}"))?;
+
+        let mut buf = Vec::new();
+        let fill = |stream: &mut TcpStream, buf: &mut Vec<u8>| -> Result<usize, String> {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("{redacted}: timed out waiting for reply"));
+            }
+            stream
+                .set_read_timeout(Some(left))
+                .map_err(|e| format!("{redacted}: set read timeout: {e}"))?;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        return Ok(n);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        return Err(format!("{redacted}: timed out waiting for reply"));
+                    }
+                    Err(e) => return Err(format!("{redacted}: read failed: {e}")),
+                }
+            }
+        };
+
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() > MAX_PRICE_HEADER_BYTES {
+                return Err(format!("{redacted}: HTTP response headers exceed 64 KiB"));
+            }
+            if fill(&mut stream, &mut buf)? == 0 {
+                return Err(format!(
+                    "{redacted}: connection closed before end of HTTP headers"
+                ));
+            }
+        };
+        let header_text = std::str::from_utf8(&buf[..header_end])
+            .map_err(|_| format!("{redacted}: non-UTF-8 HTTP headers"))?;
+        let mut lines = header_text.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let mut sp = status_line.splitn(3, ' ');
+        let ver = sp.next().unwrap_or("");
+        let status: u16 = sp
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("{redacted}: malformed HTTP status line"))?;
+        if !ver.starts_with("HTTP/1.") {
+            return Err(format!("{redacted}: unsupported HTTP version"));
+        }
+        if status != 200 {
+            return Err(format!("{redacted}: HTTP status {status}"));
+        }
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim();
+                if k_low == "content-length" {
+                    content_length = Some(
+                        v_trim
+                            .parse::<usize>()
+                            .map_err(|_| format!("{redacted}: invalid Content-Length"))?,
+                    );
+                } else if k_low == "transfer-encoding"
+                    && v_trim.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+        buf.drain(..header_end + 4);
+
+        let body = if chunked {
+            let mut decoded = Vec::new();
+            loop {
+                let eol = loop {
+                    if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        break pos;
+                    }
+                    if buf.len() > 4096 {
+                        return Err(format!("{redacted}: chunk header line too long"));
+                    }
+                    if fill(&mut stream, &mut buf)? == 0 {
+                        return Err(format!("{redacted}: EOF inside chunk header"));
+                    }
+                };
+                let size_line = std::str::from_utf8(&buf[..eol])
+                    .map_err(|_| format!("{redacted}: invalid chunk size line"))?;
+                let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_hex, 16)
+                    .map_err(|_| format!("{redacted}: bad chunk size"))?;
+                buf.drain(..eol + 2);
+                if size == 0 {
+                    break;
+                }
+                if decoded.len().saturating_add(size) > MAX_PRICE_BODY_BYTES {
+                    return Err(format!(
+                        "{redacted}: price response exceeds {MAX_PRICE_BODY_BYTES} bytes"
+                    ));
+                }
+                while buf.len() < size + 2 {
+                    if fill(&mut stream, &mut buf)? == 0 {
+                        return Err(format!("{redacted}: EOF inside chunk payload"));
+                    }
+                }
+                if &buf[size..size + 2] != b"\r\n" {
+                    return Err(format!("{redacted}: missing CRLF after chunk"));
+                }
+                decoded.extend_from_slice(&buf[..size]);
+                buf.drain(..size + 2);
+            }
+            decoded
+        } else if let Some(len) = content_length {
+            if len > MAX_PRICE_BODY_BYTES {
+                return Err(format!(
+                    "{redacted}: Content-Length {len} exceeds {MAX_PRICE_BODY_BYTES} bytes"
+                ));
+            }
+            while buf.len() < len {
+                if fill(&mut stream, &mut buf)? == 0 {
+                    return Err(format!("{redacted}: truncated HTTP body"));
+                }
+            }
+            buf.truncate(len);
+            buf
+        } else {
+            loop {
+                if buf.len() > MAX_PRICE_BODY_BYTES {
+                    return Err(format!(
+                        "{redacted}: price response exceeds {MAX_PRICE_BODY_BYTES} bytes"
+                    ));
+                }
+                if fill(&mut stream, &mut buf)? == 0 {
+                    break;
+                }
+            }
+            buf
+        };
+
+        String::from_utf8(body).map_err(|_| format!("{redacted}: response body is not valid UTF-8"))
+    }
+}
+
+impl PriceFeed for HttpPriceFeed {
+    fn fetch(&self) -> Result<ReferencePrices, String> {
+        let body = if self.use_curl {
+            self.fetch_via_curl()?
+        } else {
+            self.fetch_via_tcp()?
+        };
+        parse_safetrade_prices_json(&body)
+            .map_err(|e| format!("{}: {e}", self.redacted_url()))
+    }
+}
+
+fn scrub_price_err(stderr: &str, raw_url: &str, redacted: &str) -> String {
+    let mut cleaned = stderr.trim().replace(raw_url, redacted);
+    if let Some((_, suffix)) = raw_url.split_once("://") {
+        if let Some(pos) = suffix.find(['/', '?']) {
+            let tail = &suffix[pos..];
+            if tail.len() > 1 {
+                cleaned = cleaned.replace(tail, "");
+            }
+        }
+    }
+    cleaned
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else if c.is_control() {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// One generated **indicative** quote level in the staggered maker ladder.
+///
+/// Quotes emitted by [`compute_quote_ladder`] are indicative price/size tiers, not
+/// simultaneously pre-signed binding invites; any accepted fill must atomically re-check
+/// remaining capacity and `mm_vault` spend state before locking funds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteLevel {
+    pub quote_id: String,
+    pub chain: MakerChain,
+    pub asset: MakerAsset,
+    pub side: QuoteSide,
+    pub tier_index: usize,
+    pub tier_usd_cents: u64,
+    /// Effective NOID/USD quote price in `PRICE_SCALE` (`1e8`).
+    pub noid_usd_price_e8: u128,
+    /// Total applied half-spread (`base_spread_bps + tier_index * tier_spread_step_bps`).
+    pub spread_bps: u32,
+    /// Applied inventory skew in basis points (`+` raises price when NOID scarce, `-` lowers when NOID abundant).
+    pub skew_bps: i32,
+    /// Exact NOID leg quantity in micro-NOID (`1e6 = 1 NOID`).
+    pub noid_micro: u64,
+    /// Exact quote-asset leg quantity in base units (wei / lamports / 1e6 stablecoin units).
+    pub quote_units: u128,
+    /// `true` if the tier was clamped down to obey risk, `mm_vault`, or profile caps.
+    pub clamped: bool,
+    /// Quote expiration Unix timestamp (seconds).
+    pub expires_at: u64,
+}
+
+/// Inputs required by [`compute_quote_ladder`] and [`validate_price_breakers`].
+#[derive(Clone, Debug)]
+pub struct LadderContext<'a> {
+    pub config: &'a MakerConfig,
+    pub prices: &'a ReferencePrices,
+    pub now_unix: u64,
+    pub last_noid_mid_e8: Option<u128>,
+    pub last_eth_mid_e8: Option<u128>,
+    pub last_sol_mid_e8: Option<u128>,
+    pub current_noid_inventory_micro: u64,
+    pub current_open_noid_micro: u64,
+    pub vault_remaining_budget_micronoid: u64,
+    pub vault_balance_micronoid: u64,
+    pub disabled_chains: &'a [MakerChain],
+    pub disable_sell_noid: bool,
+}
+
+/// Detailed ladder result including non-fatal suppression/clamping warnings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LadderOutput {
+    pub quotes: Vec<QuoteLevel>,
+    pub warnings: Vec<String>,
+}
+
+fn check_stablecoin_peg(name: &str, pair: PricePair, breakers: &mut Vec<String>) {
+    if let Err(e) = pair.validate() {
+        breakers.push(format!("invalid {name} price book: {e}"));
+        return;
+    }
+    let check_point = |which: &str, px: u128, breakers: &mut Vec<String>| {
+        let drift = px.abs_diff(PRICE_SCALE);
+        match mul_div_u128(drift, BPS_DENOM, PRICE_SCALE, true) {
+            Ok(drift_bps) if drift_bps > u128::from(STABLECOIN_DEPEG_MAX_BPS) => {
+                breakers.push(format!(
+                    "stablecoin depeg breaker tripped: {name}.{which} ({px} e8) drifted {drift_bps} bps from $1.00 (limit {STABLECOIN_DEPEG_MAX_BPS} bps)"
+                ));
+            }
+            Err(e) => breakers.push(format!("stablecoin depeg check overflow for {name}: {e}")),
+            _ => {}
+        }
+    };
+    check_point("bid", pair.bid_e8, breakers);
+    check_point("ask", pair.ask_e8, breakers);
+    check_point("mid", pair.mid_e8(), breakers);
+}
+
+fn check_flash_jump(
+    name: &str,
+    prev_mid_opt: Option<u128>,
+    cur_mid: u128,
+    max_jump_bps: u32,
+    breakers: &mut Vec<String>,
+) {
+    let Some(prev_mid) = prev_mid_opt else {
+        return;
+    };
+    if prev_mid == 0 {
+        breakers.push(format!(
+            "invalid zero previous mid-price anchor for {name}"
+        ));
+        return;
+    }
+    let diff = cur_mid.abs_diff(prev_mid);
+    match mul_div_u128(diff, BPS_DENOM, prev_mid, true) {
+        Ok(jump_bps) if jump_bps > u128::from(max_jump_bps) => {
+            breakers.push(format!(
+                "flash-jump breaker tripped on {name}: mid moved {jump_bps} bps (prev={prev_mid}, cur={cur_mid}, limit={max_jump_bps} bps)"
+            ));
+        }
+        Err(e) => breakers.push(format!("flash-jump calculation overflow on {name}: {e}")),
+        _ => {}
+    }
+}
+
+/// Evaluate all price circuit breakers:
+/// 1. Non-zero / non-inverted book validation on every pair.
+/// 2. Stale timestamp (`now - min_observed_at`), future timestamp (`max_observed_at > now + 60`),
+///    and cross-ticker skew (`max_observed_at - min_observed_at > max_price_age_secs`).
+/// 3. Reference bid-ask spread on `noid_usd`, required `eth_usd`/`sol_usd`, and `usdt_usd`/`usdc_usd`.
+/// 4. Flash-jump breakers on `noid_usd`, enabled `eth_usd`, and enabled `sol_usd`.
+/// 5. Stablecoin depeg breakers (`[0.97, 1.03]`) on `usdt_usd` and `usdc_usd`.
+pub fn validate_price_breakers(ctx: &LadderContext<'_>) -> Result<(), Vec<String>> {
+    let limits = &ctx.config.risk;
+    let feed = ctx.prices;
+    let mut breakers = Vec::new();
+
+    // 0. Validate book non-zero & non-inverted invariants on all present pairs.
+    if let Err(e) = feed.noid_usd.validate() {
+        breakers.push(format!("invalid noid_usd price book: {e}"));
+    }
+    if let Some(eth) = feed.eth_usd {
+        if let Err(e) = eth.validate() {
+            breakers.push(format!("invalid eth_usd price book: {e}"));
+        }
+    }
+    if let Some(sol) = feed.sol_usd {
+        if let Err(e) = sol.validate() {
+            breakers.push(format!("invalid sol_usd price book: {e}"));
+        }
+    }
+    if let Err(e) = feed.usdt_usd.validate() {
+        breakers.push(format!("invalid usdt_usd price book: {e}"));
+    }
+    if let Err(e) = feed.usdc_usd.validate() {
+        breakers.push(format!("invalid usdc_usd price book: {e}"));
+    }
+
+    // 1. Stale-price, future-timestamp (checking max_observed_at!), and cross-ticker skew breakers.
+    let min_ts = feed.observed_at;
+    let max_ts = feed.max_observed_at;
+    if min_ts == 0 || max_ts == 0 {
+        breakers.push("invalid zero price observation timestamp".to_string());
+    } else if max_ts < min_ts {
+        breakers.push(format!(
+            "inconsistent price observation timestamps: max_observed_at={max_ts} < observed_at={min_ts}"
+        ));
+    } else {
+        if max_ts > ctx.now_unix.saturating_add(MAX_FUTURE_PRICE_SKEW_SECS) {
+            breakers.push(format!(
+                "future price timestamp breaker tripped: max_observed_at={max_ts} > now_unix={} + {MAX_FUTURE_PRICE_SKEW_SECS}",
+                ctx.now_unix
+            ));
+        }
+        let age = ctx.now_unix.saturating_sub(min_ts);
+        if age > limits.max_price_age_secs {
+            breakers.push(format!(
+                "stale price breaker tripped: price age {age}s exceeds max_price_age_secs {}s",
+                limits.max_price_age_secs
+            ));
+        }
+        let skew = max_ts.saturating_sub(min_ts);
+        if skew > limits.max_price_age_secs {
+            breakers.push(format!(
+                "cross-ticker timestamp skew breaker tripped: ticker spread {skew}s exceeds max_price_age_secs {}s",
+                limits.max_price_age_secs
+            ));
+        }
+    }
+
+    // 2. Reference bid-ask spread breaker on NOID/USD, required ETH/SOL, and stablecoins.
+    if feed.noid_usd.validate().is_ok() {
+        match feed.noid_usd.spread_bps() {
+            Ok(bps) if bps > limits.max_ref_spread_bps => {
+                breakers.push(format!(
+                    "reference spread breaker tripped on noid_usd: spread {bps} bps > max_ref_spread_bps {} bps",
+                    limits.max_ref_spread_bps
+                ));
+            }
+            Err(e) => breakers.push(format!("invalid noid_usd spread: {e}")),
+            _ => {}
+        }
+    }
+
+    let active_market_uses = |asset: MakerAsset| {
+        ctx.config
+            .markets
+            .iter()
+            .any(|m| m.enabled && !ctx.disabled_chains.contains(&m.chain) && m.asset == asset)
+    };
+    let need_eth = active_market_uses(MakerAsset::Eth);
+    let need_sol = active_market_uses(MakerAsset::Sol);
+    let need_usdt = active_market_uses(MakerAsset::Usdt);
+    let need_usdc = active_market_uses(MakerAsset::Usdc);
+
+    if need_eth {
+        match feed.eth_usd {
+            None => breakers.push("missing eth_usd reference price for enabled ETH market".to_string()),
+            Some(eth) if eth.validate().is_ok() => match eth.spread_bps() {
+                Ok(bps) if bps > limits.max_ref_spread_bps => {
+                    breakers.push(format!(
+                        "reference spread breaker tripped on eth_usd: spread {bps} bps > max_ref_spread_bps {} bps",
+                        limits.max_ref_spread_bps
+                    ));
+                }
+                Err(e) => breakers.push(format!("invalid eth_usd spread: {e}")),
+                _ => {}
+            },
+            Some(_) => {}
+        }
+    }
+    if need_sol {
+        match feed.sol_usd {
+            None => breakers.push("missing sol_usd reference price for enabled SOL market".to_string()),
+            Some(sol) if sol.validate().is_ok() => match sol.spread_bps() {
+                Ok(bps) if bps > limits.max_ref_spread_bps => {
+                    breakers.push(format!(
+                        "reference spread breaker tripped on sol_usd: spread {bps} bps > max_ref_spread_bps {} bps",
+                        limits.max_ref_spread_bps
+                    ));
+                }
+                Err(e) => breakers.push(format!("invalid sol_usd spread: {e}")),
+                _ => {}
+            },
+            Some(_) => {}
+        }
+    }
+    if (need_usdt || feed.usdt_usd_observed) && feed.usdt_usd.validate().is_ok() {
+        match feed.usdt_usd.spread_bps() {
+            Ok(bps) if bps > limits.max_ref_spread_bps => {
+                breakers.push(format!(
+                    "reference spread breaker tripped on usdt_usd: spread {bps} bps > max_ref_spread_bps {} bps",
+                    limits.max_ref_spread_bps
+                ));
+            }
+            Err(e) => breakers.push(format!("invalid usdt_usd spread: {e}")),
+            _ => {}
+        }
+    }
+    if (need_usdc || feed.usdc_usd_observed) && feed.usdc_usd.validate().is_ok() {
+        match feed.usdc_usd.spread_bps() {
+            Ok(bps) if bps > limits.max_ref_spread_bps => {
+                breakers.push(format!(
+                    "reference spread breaker tripped on usdc_usd: spread {bps} bps > max_ref_spread_bps {} bps",
+                    limits.max_ref_spread_bps
+                ));
+            }
+            Err(e) => breakers.push(format!("invalid usdc_usd spread: {e}")),
+            _ => {}
+        }
+    }
+
+    // 3. Flash-jump breakers on NOID/USD, enabled ETH/USD, and enabled SOL/USD.
+    if feed.noid_usd.validate().is_ok() {
+        check_flash_jump(
+            "noid_usd",
+            ctx.last_noid_mid_e8,
+            feed.noid_usd.mid_e8(),
+            limits.max_price_jump_bps,
+            &mut breakers,
+        );
+    }
+    if need_eth {
+        if let Some(eth) = feed.eth_usd.filter(|p| p.validate().is_ok()) {
+            check_flash_jump(
+                "eth_usd",
+                ctx.last_eth_mid_e8,
+                eth.mid_e8(),
+                limits.max_price_jump_bps,
+                &mut breakers,
+            );
+        }
+    }
+    if need_sol {
+        if let Some(sol) = feed.sol_usd.filter(|p| p.validate().is_ok()) {
+            check_flash_jump(
+                "sol_usd",
+                ctx.last_sol_mid_e8,
+                sol.mid_e8(),
+                limits.max_price_jump_bps,
+                &mut breakers,
+            );
+        }
+    }
+
+    // 4. Stablecoin depeg breakers on USDT and USDC (`[0.97, 1.03]`).
+    check_stablecoin_peg("usdt_usd", feed.usdt_usd, &mut breakers);
+    check_stablecoin_peg("usdc_usd", feed.usdc_usd, &mut breakers);
+
+    if breakers.is_empty() {
+        Ok(())
+    } else {
+        Err(breakers)
+    }
+}
+
+/// Compute signed inventory skew in basis points.
+///
+/// - Excess NOID (`current > target`) produces a negative skew (lowers bid & ask to encourage NOID sales).
+/// - Scarce NOID (`current < target`) produces a positive skew (raises bid & ask to attract NOID buys).
+fn compute_inventory_skew_bps(market: &MarketConfig, current_noid_inventory_micro: u64) -> i32 {
+    if market.target_noid_inventory_micro == 0 || market.skew_bps_per_10pct == 0 {
+        return 0;
+    }
+    let target = u128::from(market.target_noid_inventory_micro);
+    let current = u128::from(current_noid_inventory_micro);
+    let diff = current.abs_diff(target);
+    if diff == 0 {
+        return 0;
+    }
+    let raw_mag = mul_div_u128(
+        diff,
+        10u128.saturating_mul(u128::from(market.skew_bps_per_10pct)),
+        target,
+        false,
+    )
+    .unwrap_or(u128::from(MAX_INVENTORY_SKEW_BPS));
+    let capped = raw_mag.min(u128::from(MAX_INVENTORY_SKEW_BPS)) as i32;
+    if current > target {
+        -capped
+    } else {
+        capped
+    }
+}
+
+/// Compute exact quote-asset base units from `noid_micro` at `noid_price_e8` and `quote_usd_e8`.
+///
+/// Conservative rounding:
+/// - `BuyNoid` (maker pays quote asset): rounds **DOWN** (`floor`).
+/// - `SellNoid` (maker receives quote asset): rounds **UP** (`ceil`).
+fn noid_to_quote_units(
+    noid_micro: u64,
+    noid_price_e8: u128,
+    quote_usd_e8: u128,
+    asset: MakerAsset,
+    side: QuoteSide,
+) -> Result<u128, String> {
+    let scale_ratio = asset.unit_scale() / NOID_MICRO_SCALE;
+    let round_up = side == QuoteSide::SellNoid;
+    let noid_scaled = u128::from(noid_micro)
+        .checked_mul(scale_ratio)
+        .ok_or_else(|| "noid_micro * scale_ratio overflow".to_string())?;
+    mul_div_u128(noid_scaled, noid_price_e8, quote_usd_e8, round_up)
+}
+
+/// Invert `quote_units` cap back into the largest safe `noid_micro` (`floor`).
+fn max_noid_for_quote_cap(
+    max_quote_units: u128,
+    noid_price_e8: u128,
+    quote_usd_e8: u128,
+    asset: MakerAsset,
+) -> Result<u64, String> {
+    let scale_ratio = asset.unit_scale() / NOID_MICRO_SCALE;
+    let denom = noid_price_e8
+        .checked_mul(scale_ratio)
+        .ok_or_else(|| "noid_price_e8 * scale_ratio overflow".to_string())?;
+    let noid_u128 = mul_div_u128(max_quote_units, quote_usd_e8, denom, false)?;
+    Ok(u64::try_from(noid_u128).unwrap_or(u64::MAX))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deterministic_quote_id(
+    chain: MakerChain,
+    asset: MakerAsset,
+    side: QuoteSide,
+    tier_index: usize,
+    noid_micro: u64,
+    quote_units: u128,
+    noid_usd_price_e8: u128,
+    expires_at: u64,
+) -> String {
+    let preimage = format!(
+        "noid-mm-q2|{}|{}|{}|{tier_index}|{noid_micro}|{quote_units}|{noid_usd_price_e8}|{expires_at}",
+        chain.as_str(),
+        asset.as_str(),
+        side.as_str()
+    );
+    let digest = sha256_hex(preimage.as_bytes());
+    format!(
+        "{}-{}-{}-t{}-{}",
+        chain.as_str(),
+        asset.as_str(),
+        side.as_str(),
+        tier_index,
+        &digest[..12]
+    )
+}
+
+/// Compute staggered **indicative** bid/ask quotes for all enabled markets, enforcing all price
+/// circuit breakers, inventory skew, non-crossing prices, conservative integer rounding,
+/// `mm_vault` fee-inclusive budget & reserve caps, profile caps, and dust/rent floors.
+///
+/// Quotes are indicative (per-tier caps apply independently, not as simultaneously executable
+/// pre-signed bundles); execution MUST re-check remaining capacity & vault state per fill.
+pub fn compute_quote_ladder(ctx: &LadderContext<'_>) -> Result<Vec<QuoteLevel>, Vec<String>> {
+    compute_quote_ladder_detailed(ctx).map(|out| out.quotes)
+}
+
+/// Same as [`compute_quote_ladder`], also returning non-fatal tier clamping/suppression warnings.
+pub fn compute_quote_ladder_detailed(
+    ctx: &LadderContext<'_>,
+) -> Result<LadderOutput, Vec<String>> {
+    if let Err(e) = ctx.config.validate() {
+        return Err(vec![format!("invalid maker config: {e}")]);
+    }
+    validate_price_breakers(ctx)?;
+
+    let limits = &ctx.config.risk;
+    let vault = &ctx.config.mm_vault;
+    let noid_mid_e8 = ctx.prices.noid_usd.mid_e8();
+    let remaining_open_noid = limits
+        .max_total_open_noid_micro
+        .saturating_sub(ctx.current_open_noid_micro);
+    let vault_sell_cap = vault.max_sell_payout_micronoid(
+        ctx.vault_remaining_budget_micronoid,
+        ctx.vault_balance_micronoid,
+    );
+    let expires_at = ctx.now_unix.saturating_add(ctx.config.quote_ttl_secs);
+
+    let mut quotes = Vec::new();
+    let mut warnings = Vec::new();
+
+    if ctx.prices.usdt_quoted_without_usd_peg {
+        warnings.push(
+            "SafeTrade v2 USDT-quoted tickers parsed without an explicit usdtusd peg (defaulted to $1.00)"
+                .to_string(),
+        );
+    }
+
+    for market in &ctx.config.markets {
+        if !market.enabled || ctx.disabled_chains.contains(&market.chain) {
+            continue;
+        }
+        if market.asset == MakerAsset::Usdt && !ctx.prices.usdt_usd_observed {
+            warnings.push(format!(
+                "market {}/{}: usdt_usd not observed in price feed (defaulted to $1.00)",
+                market.chain, market.asset
+            ));
+        }
+        if market.asset == MakerAsset::Usdc && !ctx.prices.usdc_usd_observed {
+            warnings.push(format!(
+                "market {}/{}: usdc_usd not observed in price feed (defaulted to $1.00)",
+                market.chain, market.asset
+            ));
+        }
+        let Some(quote_pair) = ctx.prices.quote_asset_usd(market.asset) else {
+            warnings.push(format!(
+                "market {}/{}: missing quote USD price; skipping",
+                market.chain, market.asset
+            ));
+            continue;
+        };
+
+        let skew_bps = compute_inventory_skew_bps(market, ctx.current_noid_inventory_micro);
+        let profile_max_noid = market.chain.profile_max_noid_micro().unwrap_or(u64::MAX);
+        let profile_max_quote = market.chain.profile_max_quote_units(market.asset);
+        let min_quote_units = market.chain.min_quote_units(market.asset);
+
+        for side in [QuoteSide::BuyNoid, QuoteSide::SellNoid] {
+            if side == QuoteSide::BuyNoid && !market.buy_noid_enabled {
+                continue;
+            }
+            if side == QuoteSide::SellNoid && (!market.sell_noid_enabled || ctx.disable_sell_noid) {
+                continue;
+            }
+
+            let mut max_noid_for_side = limits
+                .max_single_swap_noid_micro
+                .min(remaining_open_noid)
+                .min(profile_max_noid);
+            if side == QuoteSide::SellNoid {
+                max_noid_for_side = max_noid_for_side.min(vault_sell_cap);
+            }
+            if max_noid_for_side < MIN_NOID_DUST_MICRO {
+                warnings.push(format!(
+                    "market {}/{} {}: available NOID cap ({max_noid_for_side} μNOID) below dust floor ({MIN_NOID_DUST_MICRO} μNOID); side suppressed",
+                    market.chain,
+                    market.asset,
+                    side.as_str()
+                ));
+                continue;
+            }
+
+            let quote_usd_e8 = match side {
+                QuoteSide::BuyNoid => quote_pair.ask_e8,
+                QuoteSide::SellNoid => quote_pair.bid_e8,
+            };
+
+            let mut last_emitted_noid: Option<u64> = None;
+
+            for (tier_index, &tier_usd_cents) in market.tiers_usd_cents.iter().enumerate() {
+                let half_spread_bps = market
+                    .base_spread_bps
+                    .saturating_add((tier_index as u32).saturating_mul(market.tier_spread_step_bps));
+
+                let min_allowed_skew =
+                    MIN_BID_MULT_BPS - (BPS_DENOM as i128) + i128::from(half_spread_bps);
+                let eff_skew_bps = i128::from(skew_bps).max(min_allowed_skew);
+
+                let bid_mult_bps = (BPS_DENOM as i128) + eff_skew_bps - i128::from(half_spread_bps);
+                let ask_mult_bps = (BPS_DENOM as i128) + eff_skew_bps + i128::from(half_spread_bps);
+                if bid_mult_bps <= 0 || ask_mult_bps <= bid_mult_bps {
+                    continue;
+                }
+
+                let bid_price_e8 =
+                    match mul_div_u128(noid_mid_e8, bid_mult_bps as u128, BPS_DENOM, false) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                let ask_price_e8 =
+                    match mul_div_u128(noid_mid_e8, ask_mult_bps as u128, BPS_DENOM, true) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                if bid_price_e8 == 0 || bid_price_e8 >= ask_price_e8 {
+                    continue;
+                }
+
+                let eff_price_e8 = match side {
+                    QuoteSide::BuyNoid => bid_price_e8,
+                    QuoteSide::SellNoid => ask_price_e8,
+                };
+
+                let scale_cents_to_micro: u128 = (PRICE_SCALE / USD_CENTS_SCALE) * NOID_MICRO_SCALE;
+                let target_noid_u128 = match mul_div_u128(
+                    u128::from(tier_usd_cents),
+                    scale_cents_to_micro,
+                    eff_price_e8,
+                    false,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let mut noid_micro = u64::try_from(target_noid_u128).unwrap_or(u64::MAX);
+                let mut clamped = false;
+
+                if noid_micro > max_noid_for_side {
+                    noid_micro = max_noid_for_side;
+                    clamped = true;
+                }
+                if noid_micro < MIN_NOID_DUST_MICRO {
+                    continue;
+                }
+
+                let Ok(mut quote_units) =
+                    noid_to_quote_units(noid_micro, eff_price_e8, quote_usd_e8, market.asset, side)
+                else {
+                    continue;
+                };
+
+                if let Some(max_quote) = profile_max_quote {
+                    if quote_units > max_quote {
+                        let Ok(capped_noid) = max_noid_for_quote_cap(
+                            max_quote,
+                            eff_price_e8,
+                            quote_usd_e8,
+                            market.asset,
+                        ) else {
+                            continue;
+                        };
+                        noid_micro = capped_noid.min(max_noid_for_side);
+                        clamped = true;
+                        if noid_micro < MIN_NOID_DUST_MICRO {
+                            continue;
+                        }
+                        let Ok(recomputed) = noid_to_quote_units(
+                            noid_micro,
+                            eff_price_e8,
+                            quote_usd_e8,
+                            market.asset,
+                            side,
+                        ) else {
+                            continue;
+                        };
+                        quote_units = recomputed;
+                        if quote_units > max_quote {
+                            noid_micro = noid_micro.saturating_sub(1);
+                            if noid_micro < MIN_NOID_DUST_MICRO {
+                                continue;
+                            }
+                            let Ok(recomputed2) = noid_to_quote_units(
+                                noid_micro,
+                                eff_price_e8,
+                                quote_usd_e8,
+                                market.asset,
+                                side,
+                            ) else {
+                                continue;
+                            };
+                            quote_units = recomputed2;
+                            if quote_units > max_quote {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if quote_units < min_quote_units {
+                    warnings.push(format!(
+                        "market {}/{} {} tier {tier_index}: quote_units {quote_units} below floor {min_quote_units}; suppressed",
+                        market.chain,
+                        market.asset,
+                        side.as_str()
+                    ));
+                    continue;
+                }
+
+                if last_emitted_noid.is_some_and(|prev| noid_micro <= prev) {
+                    continue;
+                }
+                last_emitted_noid = Some(noid_micro);
+
+                let quote_id = deterministic_quote_id(
+                    market.chain,
+                    market.asset,
+                    side,
+                    tier_index,
+                    noid_micro,
+                    quote_units,
+                    eff_price_e8,
+                    expires_at,
+                );
+
+                quotes.push(QuoteLevel {
+                    quote_id,
+                    chain: market.chain,
+                    asset: market.asset,
+                    side,
+                    tier_index,
+                    tier_usd_cents,
+                    noid_usd_price_e8: eff_price_e8,
+                    spread_bps: half_spread_bps,
+                    skew_bps: eff_skew_bps as i32,
+                    noid_micro,
+                    quote_units,
+                    clamped,
+                    expires_at,
+                });
+            }
+        }
+    }
+
+    Ok(LadderOutput { quotes, warnings })
+}
+
+/// Convenience helper for loading a fixture file directly into [`ReferencePrices`].
+pub fn load_price_fixture(path: &Path) -> Result<ReferencePrices, String> {
+    FixturePriceFeed::from_file(path).fetch()
+}
