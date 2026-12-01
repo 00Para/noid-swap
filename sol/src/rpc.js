@@ -130,6 +130,30 @@ function redactEndpointUrl(raw) {
   }
 }
 
+/**
+ * Scrub full RPC URLs (paths, queries, credentials) from error/diagnostic text.
+ * @param {unknown} text
+ * @param {string[]} [rawUrls]
+ * @returns {string}
+ */
+function scrubUrlText(text, rawUrls = []) {
+  let out = typeof text === "string" ? text : String(text ?? "");
+  if (Array.isArray(rawUrls)) {
+    for (const raw of rawUrls) {
+      if (typeof raw === "string" && raw.length > 0) {
+        out = out.split(raw).join(redactEndpointUrl(raw));
+      }
+    }
+  }
+  return out.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    const m = match.match(/^(.*?)([),.;]+)$/);
+    if (m) {
+      return `${redactEndpointUrl(m[1])}${m[2]}`;
+    }
+    return redactEndpointUrl(match);
+  });
+}
+
 function isLocalhostHostname(hostname) {
   const h = hostname.toLowerCase();
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
@@ -354,12 +378,30 @@ class SolanaDualRpcClient {
     }
 
     try {
-      const response = await this._fetchFn(endpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-        signal: controller.signal,
-      });
+      let response;
+      try {
+        response = await this._fetchFn(endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        const cleanMsg = scrubUrlText(
+          err && err.message ? err.message : String(err),
+          [endpoint]
+        );
+        const wrapped = new Error(
+          `RPC transport error to ${redactedEndpoint} (${method}): ${cleanMsg}`
+        );
+        if (err && typeof err.name === "string" && err.name.length > 0) {
+          wrapped.name = err.name;
+        }
+        if (err && typeof err.httpStatus === "number") {
+          wrapped.httpStatus = err.httpStatus;
+        }
+        throw wrapped;
+      }
 
       if (!response || !response.ok) {
         const status = response ? response.status : "unknown";
@@ -370,7 +412,26 @@ class SolanaDualRpcClient {
         throw err;
       }
 
-      const payload = await response.json();
+      let payload;
+      try {
+        payload = await response.json();
+      } catch (err) {
+        const cleanMsg = scrubUrlText(
+          err && err.message ? err.message : String(err),
+          [endpoint]
+        );
+        const wrapped = new Error(
+          `Invalid JSON response from ${redactedEndpoint} (${method}): ${cleanMsg}`
+        );
+        if (err && typeof err.name === "string" && err.name.length > 0) {
+          wrapped.name = err.name;
+        }
+        if (typeof response.status === "number") {
+          wrapped.httpStatus = response.status;
+        }
+        throw wrapped;
+      }
+
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
         throw new Error(`Invalid JSON-RPC response from ${redactedEndpoint} (${method})`);
       }
@@ -386,7 +447,7 @@ class SolanaDualRpcClient {
       }
       if (payload.error) {
         const code = payload.error.code !== undefined ? payload.error.code : "unknown";
-        const msg = payload.error.message || JSON.stringify(payload.error);
+        const msg = scrubUrlText(payload.error.message || JSON.stringify(payload.error), [endpoint]);
         const err = new Error(
           `RPC error from ${redactedEndpoint} (${method}) [${code}]: ${msg}`
         );
@@ -578,7 +639,10 @@ class SolanaDualRpcClient {
    * - On Mainnet: FAILS CLOSED if `upgradeAuthority !== null`.
    * - On Devnet: returns `{ immutable, upgradeAuthority, warning, ... }`.
    */
-  async verifyProgramImmutable(programId, { commitment = "finalized" } = {}) {
+  async verifyProgramImmutable(
+    programId,
+    { commitment = "finalized", includeProgramData = false } = {}
+  ) {
     await this._ensureClusterVerified();
     const programIdBuf = toPubkeyBuffer(programId, "programId");
     const programIdB58 = encodePubkey(programIdBuf);
@@ -651,7 +715,7 @@ class SolanaDualRpcClient {
       ? null
       : `WARNING: Program ${programIdB58} on ${this.cluster} is mutable (upgradeAuthority=${parsedPd.upgradeAuthorityB58})`;
 
-    return {
+    const out = {
       programId: programIdBuf,
       programIdB58,
       programDataAddress: parsedProgram.programDataAddress,
@@ -662,6 +726,14 @@ class SolanaDualRpcClient {
       upgradeAuthorityB58: parsedPd.upgradeAuthorityB58,
       warning,
     };
+    if (includeProgramData) {
+      out.programData = {
+        owner: pdInfo.owner,
+        executable: pdInfo.executable,
+        data: pdInfo.data,
+      };
+    }
+    return out;
   }
 
   async _fetchBlockTimeWithSkippedSlotBackoff(endpoint, startSlot, idx) {
@@ -1480,6 +1552,8 @@ module.exports = {
   MAX_SKIPPED_SLOT_BACKOFF,
   validateCommitment,
   redactEndpointUrl,
+  scrubUrlText,
+  isLocalhostHostname,
   decodeStrictBase64,
   SolanaDualRpcClient,
   createSolanaRpcClient,

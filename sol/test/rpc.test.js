@@ -262,6 +262,17 @@ test("verifyProgramImmutable rejects mutable Mainnet program, passes immutable M
   assert.equal(immRes.warning, null);
   assert.equal(immRes.slot, 310_000_000n);
   assert.equal(immRes.programDataAddressB58, pdAddrB58);
+  assert.equal(immRes.programData, undefined);
+
+  // includeProgramData: true returns verified raw ProgramData in one dual-RPC fetch
+  const immWithPd = await mainnetImmutable.verifyProgramImmutable(programId, {
+    includeProgramData: true,
+  });
+  assert.equal(immWithPd.immutable, true);
+  assert.equal(immWithPd.programDataAddressB58, pdAddrB58);
+  assert.equal(immWithPd.programData.owner, BPF_LOADER_UPGRADEABLE_ID_B58);
+  assert.equal(immWithPd.programData.executable, false);
+  assert.deepEqual(immWithPd.programData.data, immutablePd);
 
   // 3. Mutable Devnet program -> returns explicit warning without throwing
   const devnetMutable = new SolanaDualRpcClient({
@@ -269,10 +280,13 @@ test("verifyProgramImmutable rejects mutable Mainnet program, passes immutable M
     cluster: "devnet",
     fetchFn: makeMockFetch(makeProgramHandlers(DEVNET_GENESIS_HASH, mutablePd)),
   });
-  const devRes = await devnetMutable.verifyProgramImmutable(programId);
+  const devRes = await devnetMutable.verifyProgramImmutable(programId, {
+    includeProgramData: true,
+  });
   assert.equal(devRes.immutable, false);
   assert.deepEqual(devRes.upgradeAuthority, authority);
   assert.match(devRes.warning, /WARNING: Program.*mutable/i);
+  assert.deepEqual(devRes.programData.data, mutablePd);
 
   // 4. Non-executable program rejected
   const nonExec = new SolanaDualRpcClient({
@@ -1626,5 +1640,97 @@ test("ANTI-GRIEF: getEscrowLock & getSplAccountState ignore uninitialized pre-fu
   await assert.rejects(
     () => makeClient(targetTaB58, prefundedSystem, realSplTaVal).getSplAccountState(targetTa),
     /existence disagreement/i
+  );
+});
+
+test("_rpcCall scrubs secret URL credentials on fetch throw, AbortError, response.json() throw, and JSON-RPC error", async () => {
+  const secretUrlA = "https://user:pass@rpc-a.mainnet.mock/v2/TOP_SECRET_AAA?api-key=LEAK_KEY_A";
+  const secretUrlB = "https://rpc-b.mainnet.mock/token/TOP_SECRET_BBB?k=LEAK_KEY_B";
+
+  // 1. Network fetch rejection embedding full URL with query/path credentials
+  const clientFetchErr = new SolanaDualRpcClient({
+    endpoints: [secretUrlA, secretUrlB],
+    cluster: "mainnet-beta",
+    fetchFn: async (url) => {
+      throw new Error(`ECONNREFUSED talking to ${url}`);
+    },
+  });
+  await assert.rejects(
+    () => clientFetchErr._rpcCall(secretUrlA, "getGenesisHash", []),
+    (err) => {
+      assert.equal(err.message.includes("TOP_SECRET"), false);
+      assert.equal(err.message.includes("LEAK_KEY"), false);
+      assert.equal(err.message.includes("user:pass"), false);
+      assert.match(err.message, /https:\/\/rpc-a\.mainnet\.mock/);
+      return true;
+    }
+  );
+
+  // 2. AbortError preserves err.name === "AbortError" while scrubbing URL
+  const clientAbort = new SolanaDualRpcClient({
+    endpoints: [secretUrlA, secretUrlB],
+    cluster: "mainnet-beta",
+    fetchFn: async (url) => {
+      const e = new Error(`aborted fetch to ${url}`);
+      e.name = "AbortError";
+      throw e;
+    },
+  });
+  await assert.rejects(
+    () => clientAbort._rpcCall(secretUrlA, "getGenesisHash", []),
+    (err) => {
+      assert.equal(err.name, "AbortError");
+      assert.equal(err.message.includes("TOP_SECRET"), false);
+      assert.equal(err.message.includes("LEAK_KEY"), false);
+      assert.equal(err.message.includes("user:pass"), false);
+      return true;
+    }
+  );
+
+  // 3. response.json() rejection preserves .httpStatus while scrubbing URL
+  const clientBadJson = new SolanaDualRpcClient({
+    endpoints: [secretUrlA, secretUrlB],
+    cluster: "mainnet-beta",
+    fetchFn: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error(`unexpected token in JSON from ${url}`);
+      },
+    }),
+  });
+  await assert.rejects(
+    () => clientBadJson._rpcCall(secretUrlB, "getGenesisHash", []),
+    (err) => {
+      assert.equal(err.httpStatus, 200);
+      assert.equal(err.message.includes("TOP_SECRET"), false);
+      assert.equal(err.message.includes("LEAK_KEY"), false);
+      return true;
+    }
+  );
+
+  // 4. JSON-RPC error payload embedding URL preserves .rpcError while scrubbing URL
+  const clientRpcErr = new SolanaDualRpcClient({
+    endpoints: [secretUrlA, secretUrlB],
+    cluster: "mainnet-beta",
+    fetchFn: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32005, message: `Node ${url} rejected request` },
+      }),
+    }),
+  });
+  await assert.rejects(
+    () => clientRpcErr._rpcCall(secretUrlA, "getGenesisHash", []),
+    (err) => {
+      assert.equal(err.rpcError.code, -32005);
+      assert.equal(err.message.includes("TOP_SECRET"), false);
+      assert.equal(err.message.includes("LEAK_KEY"), false);
+      assert.equal(err.message.includes("user:pass"), false);
+      return true;
+    }
   );
 });
