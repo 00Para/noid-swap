@@ -29,7 +29,7 @@ const { createStepExecutor } = require("./stepexec");
 const { FirstSteps, wantedFor } = require("./firststeps");
 const { createRunJsonSource, readSlot } = require("./settingsource");
 const { createToolHasher } = require("./toolhash");
-const { PROFILES, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, decimalToInt, pinFor } = require("./swapform");
+const { PROFILES, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor } = require("./swapform");
 const { ENDED_PHASES } = require("./gate");
 const needtext = require("./needtext");
 const launchfacts = require("./launchfacts");
@@ -53,12 +53,13 @@ const SNAPSHOT_MS = 2500;
 const SCAN_STALE_MS = 5000;
 const NOID_DEC = /^(0|[1-9]\d{0,4})(\.\d{1,6})?$/; // up to five whole digits: the mainnet cap is 20,000 NOID
 const ETH_DEC = /^(0|[1-9]\d{0,1})(\.\d{1,18})?$/;
+const TOKEN_DEC = /^(0|[1-9]\d{0,5})(\.\d{1,6})?$/; // 6-decimal USDT/USDC (mainnet cap 2,500)
 const GWEI_DEC = /^(0|[1-9]\d{0,3})(\.\d{1,9})?$/;
 const WHOLE = /^[1-9]\d{0,15}$/;
 const MAINNET_TIP_MAX_GWEI = runsettings.MAINNET_TIP_MAX_GWEI;
 // the form field a run.json key is asked under (the others share their names)
-const FORM_NAME = { amount_micronoid: "noid_amount", amount_wei: "eth_amount" };
-const FORM_FIELDS = ["role", "profile", "contract_version", "noid_amount", "eth_amount", "contract", "bob_noid", "bob_eth", "noid_payout", "eth_payout", "single_node_ok", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
+const FORM_NAME = { amount_micronoid: "noid_amount", amount_wei: "eth_amount", eth_token_amount: "token_amount" };
+const FORM_FIELDS = ["role", "profile", "contract_version", "eth_asset", "eth_token", "noid_amount", "eth_amount", "token_amount", "contract", "bob_noid", "bob_eth", "noid_payout", "eth_payout", "single_node_ok", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
 // phases in which the coins of each role are in a contract (spec I3): Alice from `funding_submitted`, Bob from `lock_submitted`, until an ended phase
 const IN_CONTRACT = {
   alice: new Set(["funding_submitted", "funded", "funding_final", "lock_seen", "lock_final", "reveal_submitted", "revealed", "refund_submitted", "refund_included"]),
@@ -522,7 +523,7 @@ class SwapSet {
 
   /** Facts of one swap: role, settings, swap file, phase, active, in_contract, needs_you, until. Never throws. */
   facts(swap) {
-    const f = { swap: swap.id, network: null, role: null, settings: null, label: "", give: null, get: null, phase: null, active: false, in_contract: false, needs_you: false, needs_own: false, late_claim: false, ended: false, unstarted: false, until_unix: null, until_text: null, refused: swap.refused || null, created_at: swap.createdAt || 0 };
+    const f = { swap: swap.id, network: null, role: null, settings: null, asset: null, token: null, issuer: null, quote_amount: null, label: "", give: null, get: null, phase: null, active: false, in_contract: false, needs_you: false, needs_own: false, late_claim: false, ended: false, unstarted: false, until_unix: null, until_text: null, refused: swap.refused || null, created_at: swap.createdAt || 0 };
     if (!swap.runner) {
       f.label = "A folder this program did not open";
       return f;
@@ -534,12 +535,19 @@ class SwapSet {
       f.network = s ? (s.profile === "production" ? "mainnet" : "test") : null;
       f.role = s ? s.role : swap.slot ? swap.slot.role : null;
       if (s) {
+        const isErc20 = s.v === 2 || isErc20Asset(s.eth_asset);
+        const asset = isErc20 ? s.eth_asset : "ETH";
+        const quote = isErc20 ? intToDecimal(s.eth_token_amount, 6) : weiToDec(s.amount_wei);
+        const quoteCoin = isErc20 ? asset.toLowerCase() : "eth";
+        f.asset = asset;
+        f.token = isErc20 ? s.eth_token : null;
+        f.issuer = asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
+        f.quote_amount = quote;
         const noid = microToDec(s.amount_micronoid);
-        const eth = weiToDec(s.amount_wei);
-        f.label = s.role === "alice" ? `You sell ${noid} NOID for ${eth} ETH` : `You sell ${eth} ETH for ${noid} NOID`;
+        f.label = s.role === "alice" ? `You sell ${noid} NOID for ${quote} ${asset}` : `You sell ${quote} ${asset} for ${noid} NOID`;
         // the two halves the label is made from, for the list's pair: what the person gives and what they get, each with its coin
-        f.give = s.role === "alice" ? { text: noid, coin: "noid" } : { text: eth, coin: "eth" };
-        f.get = s.role === "alice" ? { text: eth, coin: "eth" } : { text: noid, coin: "noid" };
+        f.give = s.role === "alice" ? { text: noid, coin: "noid" } : { text: quote, coin: quoteCoin };
+        f.get = s.role === "alice" ? { text: quote, coin: quoteCoin } : { text: noid, coin: "noid" };
       } else f.label = swap.slot ? "Board offer (not agreed yet)" : "A swap this program cannot read";
       const hasFile = this.swapFileOf(swap, f.role);
       const run = this.runOf(swap);
@@ -598,7 +606,8 @@ class SwapSet {
 
   summary(swap) {
     const f = this.facts(swap);
-    return { swap: f.swap, network: f.network, role: f.role, label: f.label, give: f.give, get: f.get, phase: f.phase, active: f.active, in_contract: f.in_contract, needs_you: f.needs_you, until_text: f.until_text, refused: f.refused, created_at: f.created_at, unstarted: f.unstarted };
+    const erc20 = isErc20Asset(f.asset) ? { asset: f.asset, token: f.token, issuer: f.issuer, quote_amount: f.quote_amount } : {};
+    return { swap: f.swap, network: f.network, role: f.role, ...erc20, label: f.label, give: f.give, get: f.get, phase: f.phase, active: f.active, in_contract: f.in_contract, needs_you: f.needs_you, until_text: f.until_text, refused: f.refused, created_at: f.created_at, unstarted: f.unstarted };
   }
 
   list() {
@@ -610,13 +619,17 @@ class SwapSet {
     for (const swap of this.swaps.values()) {
       const f = this.facts(swap);
       if (!f.settings || (f.role !== "alice" && f.role !== "bob")) continue;
+      const isErc20 = isErc20Asset(f.asset);
+      const coins = isErc20
+        ? { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: null, asset: f.asset, token: f.token, token_amount: f.role === "bob" ? f.settings.eth_token_amount : null }
+        : { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: f.role === "bob" ? f.settings.amount_wei : null };
       out.push({
         swap_id: swap.id,
         role: f.role,
         phase: f.phase,
         active: f.active,
         in_contract: f.in_contract,
-        coins: { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: f.role === "bob" ? f.settings.amount_wei : null },
+        coins,
         until_unix: f.until_unix,
         until_text: f.until_text,
         needs_you: f.needs_you,
@@ -712,10 +725,14 @@ class SwapSet {
     const role = swap.settingsSource ? swap.settingsSource.role() : null;
     if (role !== "alice" && role !== "bob") return false;
     if (!(ENDED_PHASES[role] || []).includes(tick.phase_after)) return false;
+    const loaded = swap.settingsSource ? swap.settingsSource.load() : null;
+    const s = loaded && loaded.ok ? loaded.settings : null;
+    const isErc20 = !!(s && (s.v === 2 || isErc20Asset(s.eth_asset)));
+    const tokenSwept = !isErc20 || (typeof swap.runner.tokenSweptOrZero === "function" ? swap.runner.tokenSweptOrZero(role).ok : !!swap.runner.walletMarker(`wallet-swept-token-${role}.marker`));
     const ethSwept = !!swap.runner.walletMarker(`wallet-swept-eth-${role}.marker`);
     // A 0-confirmation NOID sweep submission does not halt backups; require confirmed final NOID sweep.
     const noidSwept = role === "bob" || BS.isNoidSweepConfirmed(swap.dir);
-    return ethSwept && noidSwept;
+    return tokenSwept && ethSwept && noidSwept;
   }
 
   backupStatus(swap, role, run, tick) {
@@ -1030,6 +1047,19 @@ class SwapSet {
     const profile = need("profile");
     if (profile !== null && !Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile)) errors.profile = `one of ${Object.keys(PROGRAM_PROFILES).join(", ")}`;
     const mainnet = profile === "production";
+    const rawAsset = str("eth_asset");
+    let ethAsset = "ETH";
+    if (rawAsset !== null && rawAsset !== "") {
+      const norm = normalizeAsset(rawAsset);
+      if (!norm) errors.eth_asset = `one of ${ASSETS.join(", ")}`;
+      else ethAsset = norm;
+    }
+    const isErc20 = isErc20Asset(ethAsset);
+    const assetSpec = !errors.profile && !errors.eth_asset ? assetSpecFor(profile, ethAsset) : null;
+    // Fail-closed until the mainnet ERC-20 HTLC contract is deployed and pinned.
+    if (isErc20 && mainnet && !errors.profile && !PINNED_ERC20_CONTRACT.production) {
+      errors.contract = ERC20_MAINNET_UNDEPLOYED_MSG;
+    }
     // Ethereum mainnet: version 1 only, the two-node rule (no single-node switch); run.json's schema holds the same rules (and the caps), these give the form field-level words
     if (mainnet && !errors.profile) {
       if (raw.contract_version !== undefined && String(raw.contract_version).trim() !== "1") errors.contract_version = "1 only on Ethereum mainnet";
@@ -1046,15 +1076,68 @@ class SwapSet {
       else micro = decimalToInt(noid, 6).toString();
     }
     let wei = null;
-    const eth = need("eth_amount");
-    if (eth !== null) {
-      if (!ETH_DEC.test(eth) || decimalToInt(eth, 18) === 0n) errors.eth_amount = "a decimal amount of ETH, more than zero, at most 18 decimals";
-      else wei = decimalToInt(eth, 18).toString();
+    let tokenUnits = null;
+    let ethToken = null;
+    if (isErc20) {
+      wei = "0";
+      const extraEth = str("eth_amount");
+      const rawTokAmt = str("token_amount");
+      if (rawTokAmt !== null && rawTokAmt !== "" && extraEth !== null && extraEth !== "" && extraEth !== "0") {
+        errors.eth_amount = `not used for ${ethAsset} swaps (use token_amount)`;
+      }
+      const amtField = rawTokAmt !== null && rawTokAmt !== "" ? "token_amount" : extraEth !== null && extraEth !== "" ? "eth_amount" : "token_amount";
+      const amtStr = rawTokAmt !== null && rawTokAmt !== "" ? rawTokAmt : extraEth;
+      if (amtStr === null || amtStr === "") {
+        errors.token_amount = "required";
+      } else if (!TOKEN_DEC.test(amtStr) || decimalToInt(amtStr, 6) === 0n) {
+        errors[amtField] = `a decimal amount of ${ethAsset}, more than zero, at most 6 decimals`;
+      } else {
+        const units = decimalToInt(amtStr, 6);
+        if (assetSpec && units > assetSpec.maxBaseUnits) {
+          errors[amtField] = `at most ${assetSpec.maxAmount} ${ethAsset} on ${profile}`;
+        } else {
+          tokenUnits = units.toString();
+        }
+      }
+      const suppliedToken = str("eth_token");
+      if (assetSpec && assetSpec.token) {
+        if (suppliedToken === null || suppliedToken === "") {
+          ethToken = assetSpec.token;
+        } else if (suppliedToken !== assetSpec.token) {
+          errors.eth_token = `must be the allowlisted ${ethAsset} token for ${profile} (${assetSpec.token})`;
+        } else {
+          ethToken = suppliedToken;
+        }
+      } else if (suppliedToken !== null && suppliedToken !== "") {
+        if (ethAddressProblem(suppliedToken)) errors.eth_token = ethAddressProblem(suppliedToken);
+        else ethToken = suppliedToken;
+      } else {
+        errors.eth_token = "required";
+      }
+    } else {
+      if (str("eth_token")) errors.eth_token = "only used for USDT or USDC swaps";
+      if (str("token_amount")) errors.token_amount = "only used for USDT or USDC swaps";
+      const eth = need("eth_amount");
+      if (eth !== null) {
+        if (!ETH_DEC.test(eth) || decimalToInt(eth, 18) === 0n) errors.eth_amount = "a decimal amount of ETH, more than zero, at most 18 decimals";
+        else wei = decimalToInt(eth, 18).toString();
+      }
     }
     const contract = need("contract");
-    if (contract !== null && ethAddressProblem(contract)) errors.contract = ethAddressProblem(contract);
+    if (contract !== null && !errors.contract && ethAddressProblem(contract)) errors.contract = ethAddressProblem(contract);
+    if (isErc20 && contract !== null && !errors.contract) {
+      const nativePin = profile && PINNED_CONTRACT[profile];
+      if (ethToken && contract.toLowerCase() === ethToken.toLowerCase()) errors.contract = "contract cannot equal the ERC-20 token address";
+      else if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = "ERC-20 swap cannot target the native-ETH HTLC contract";
+      else if (mainnet && PINNED_ERC20_CONTRACT.production && contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) {
+        errors.contract = "must be the pinned mainnet ERC-20 HTLC contract";
+      }
+    }
     const ethPayout = need("eth_payout");
     if (ethPayout !== null && checksumProblem(ethPayout)) errors.eth_payout = checksumProblem(ethPayout);
+    if (isErc20 && ethPayout !== null && !errors.eth_payout && ethToken && ethPayout.toLowerCase() === ethToken.toLowerCase()) {
+      errors.eth_payout = "cannot equal the ERC-20 token contract address";
+    }
     let bobNoid = null;
     let bobEth = null;
     let noidPayout = null;
@@ -1072,6 +1155,9 @@ class SwapSet {
     if (noidPayout !== null && noidAddressProblem(noidPayout)) errors.noid_payout = noidAddressProblem(noidPayout);
     // R3: the checksum of Bob's Ethereum address is checked here, at create only (never at load: a tighter load would block a refund)
     if (bobEth !== null && checksumProblem(bobEth)) errors.bob_eth = checksumProblem(bobEth);
+    if (isErc20 && bobEth !== null && !errors.bob_eth && ethToken && bobEth.toLowerCase() === ethToken.toLowerCase()) {
+      errors.bob_eth = "cannot equal the ERC-20 token contract address";
+    }
     // optional fields
     const optWhole = (k) => {
       const x = raw[k];
@@ -1128,6 +1214,7 @@ class SwapSet {
       contract_version: cv,
       amount_micronoid: micro,
       amount_wei: wei,
+      ...(isErc20 ? { eth_asset: ethAsset, eth_token: ethToken, eth_token_amount: tokenUnits } : {}),
       alice_noid: null,
       bob_noid: bobNoid,
       alice_eth: null,

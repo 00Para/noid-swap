@@ -39,6 +39,7 @@ fn alice_discovers_bobs_lock_by_parties_and_hashlock() {
         sender: a20(BOB),
         receiver: a20(ALICE),
         hashlock,
+        token: None,
     });
     let obs = w.observe().unwrap();
     let lock = obs.lock.expect("discovered");
@@ -67,6 +68,7 @@ fn alice_discovers_bobs_lock_by_parties_and_hashlock() {
         sender: a20(BOB),
         receiver: a20(BOB),
         hashlock,
+        token: None,
     });
     assert!(w.observe().unwrap().lock.is_none());
     // Another hashlock finds nothing either.
@@ -75,6 +77,7 @@ fn alice_discovers_bobs_lock_by_parties_and_hashlock() {
         sender: a20(BOB),
         receiver: a20(ALICE),
         hashlock: [9; 32],
+        token: None,
     });
     assert!(w.observe().unwrap().lock.is_none());
 }
@@ -87,6 +90,7 @@ fn discovery_sees_the_claim_once_mined() {
         sender: a20(BOB),
         receiver: a20(ALICE),
         hashlock,
+        token: None,
     });
     let obs = w.observe().unwrap();
     assert_eq!(obs.first_preimage(), Some(swap_cli::htlc_harness::seq_bytes(0)));
@@ -181,7 +185,7 @@ fn node(hashlock: [u8; 32], held: Vec<([u8; 32], u64, u128, u64)>) -> ScriptedRp
 }
 
 fn rule(hashlock: [u8; 32]) -> LockDiscovery {
-    LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock }
+    LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock, token: None }
 }
 
 #[test]

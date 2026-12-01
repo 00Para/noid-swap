@@ -173,7 +173,7 @@ jobs:
         working-directory: swap-cli
         run: cargo build --release --locked
 
-      # Step 4.8: the contracts are compiled BEFORE swap-cli's tests, so that the two tests that compare the code hashes compiled into
+      # Step 4.8: the contracts are compiled BEFORE swap-cli's tests, so that the three tests that compare the code hashes compiled into
       # swap-cli (params.rs) with the compiled contracts run instead of skipping (a test that finds no artifact passes and prints
       # "SKIPPED"). eth/'s locked packages are installed here for that; the console's tests below use them too (ui/app/lib/eth.js).
       - name: Install eth/'s locked packages (the contract compile and the console's server need them)
@@ -194,9 +194,9 @@ jobs:
         working-directory: swap-cli
         run: cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/swap-cli-test.log"
 
-      # The two code-hash tests of params.rs pass silently when the artifact is missing. Run them again with their output shown (the build is
-      # already there) and fail on a "SKIPPED" line or when either does not report ok. Strict on every system.
-      - name: Check that the two code-hash tests ran and were not skipped
+      # The three code-hash tests of params.rs pass silently when the artifact is missing. Run them again with their output shown (the build is
+      # already there) and fail on a "SKIPPED" line or when any does not report ok. Strict on every system.
+      - name: Check that the three code-hash tests ran and were not skipped
         working-directory: swap-cli
         run: |
           log="$RUNNER_TEMP/code-hash-tests.log"
@@ -205,7 +205,7 @@ jobs:
             echo "::error title=code-hash tests::a code-hash test was skipped because the compiled contract is missing"
             exit 1
           fi
-          for t in htlc_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash; do
+          for t in htlc_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash; do
             if ! grep -Eq "^test ([A-Za-z0-9_]+::)*$t \.\.\. ok[[:space:]]*$" "$log"; then
               echo "::error title=code-hash tests::the test $t did not report ok"
               exit 1
@@ -328,9 +328,10 @@ jobs:
 
       - name: Collect the compiled contract artifacts
         run: |
-          mkdir -p eth-artifacts-dist/contracts/HTLC.sol eth-artifacts-dist/contracts/HTLCPoseidonV2.sol
+          mkdir -p eth-artifacts-dist/contracts/HTLC.sol eth-artifacts-dist/contracts/HTLCPoseidonV2.sol eth-artifacts-dist/contracts/HTLCPoseidonERC20.sol
           cp eth/artifacts/contracts/HTLC.sol/HTLC.json eth-artifacts-dist/contracts/HTLC.sol/HTLC.json
           cp eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json eth-artifacts-dist/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json
+          cp eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json eth-artifacts-dist/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json
 
       # TO PIN: actions/upload-artifact v4 (same pin as above)
       - name: Upload the compiled contract artifacts
@@ -445,7 +446,7 @@ jobs:
         run: node desktop/scripts/make-runtime-lock.js --check
 
       # The code that ships is the code swap-cli accepts: keccak256 of each compiled contract equals the constant in params.rs of THIS commit,
-      # the poseidon constant is the one docs/poseidon-leg.md records, and swap-cli's BUILD-INFO names this commit.
+      # the poseidon constants match their pinned values, and swap-cli's BUILD-INFO names this commit.
       - name: Check the contract code hashes against swap-cli's constants
         run: node desktop/scripts/codehash-check.js --artifacts eth/artifacts --params swap-cli/src/params.rs --build-info swap-cli-dist/BUILD-INFO.txt --expect-commit "$GITHUB_SHA"
 

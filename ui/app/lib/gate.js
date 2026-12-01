@@ -70,11 +70,13 @@ const SPENDS = {
 const WALLET_SPENDS = {
   "send-recover": { id: "send-recover", kind: "refund_noid", role: "alice", dry: "dry-recover", unit: "NOID", replace: false, walletOnly: true, label: "Take the NOID back from the contract" },
   "send-sweep-noid": { id: "send-sweep-noid", kind: "sweep_noid", role: "alice", dry: "dry-sweep-noid", unit: "NOID", replace: false, walletOnly: true, label: "Send what is left in the NOID wallet to your own address" },
+  "send-sweep-token-alice": { id: "send-sweep-token-alice", kind: "sweep_token", role: "alice", dry: "dry-sweep-token-alice", unit: "ETH", replace: false, walletOnly: true, erc20Only: true, label: "Send what is left of the ERC-20 tokens to your own address" },
+  "send-sweep-token-bob": { id: "send-sweep-token-bob", kind: "sweep_token", role: "bob", dry: "dry-sweep-token-bob", unit: "ETH", replace: false, walletOnly: true, erc20Only: true, label: "Send what is left of the ERC-20 tokens to your own address" },
   "send-sweep-eth-alice": { id: "send-sweep-eth-alice", kind: "sweep_eth", role: "alice", dry: "dry-sweep-eth-alice", unit: "ETH", replace: false, walletOnly: true, label: "Send what is left of the Ethereum key to your own address" },
   "send-sweep-eth-bob": { id: "send-sweep-eth-bob", kind: "sweep_eth", role: "bob", dry: "dry-sweep-eth-bob", unit: "ETH", replace: false, walletOnly: true, label: "Send what is left of the Ethereum key to your own address" },
 };
 const ALL_SPENDS = Object.freeze({ ...SPENDS, ...WALLET_SPENDS });
-const SWEEP_KINDS = new Set(["sweep_noid", "sweep_eth"]);
+const SWEEP_KINDS = new Set(["sweep_noid", "sweep_token", "sweep_eth"]);
 // The phases in which a role's file is over (a sweep may be tried; the tools themselves refuse while an instance or a lock is still open), and the engine steps that mean it is not.
 const ENDED_PHASES = { alice: ["refunded", "lost", "aborted", "done"], bob: ["refunded", "aborted", "done"] };
 const ACTIVE_ACTIONS = new Set(["fund_noid", "lock_eth", "reveal_eth", "claim_noid", "refund_noid", "refund_eth"]);
@@ -94,6 +96,16 @@ const NOTHING_TO_SWEEP_RE = /\bno plain coin worth more than the fee of spending
 function isNothingToSweep(text) {
   return NOTHING_TO_SWEEP_RE.test(String(text || ""));
 }
+// The words live.js prints when a --token-only ERC-20 sweep finds 0 tokens on the swap key.
+const NOTHING_TOKEN_TO_SWEEP_RE = /\bholds 0 (?:USDT|USDC) of token\b/i;
+function isNothingTokenToSweep(text) {
+  return NOTHING_TOKEN_TO_SWEEP_RE.test(String(text || ""));
+}
+// The words live.js prints when an Ethereum sweep finds only dust that does not exceed the transfer fee at the cap.
+const NOTHING_ETH_TO_SWEEP_RE = /\bdoes not exceed the fee of the transfer at the cap\b.*\bnothing to sweep\b/i;
+function isNothingEthToSweep(text) {
+  return NOTHING_ETH_TO_SWEEP_RE.test(String(text || ""));
+}
 // The newest wallet status (the deposit and the Ethereum reserve) must be younger than this to let a funding or a lock go (amendment C of the swap wallet design).
 const RESERVE_FRESH_S = 120;
 
@@ -104,6 +116,7 @@ const NEXT = {
   claim_noid: "Wait: the close must be included and then final (18 blocks) before D. Keep the watch loop running; if it is evicted the engine proves a new one.",
   refund_noid: "Wait: the recovery close must be included and then final; the console records it in the swap file once it is confirmed (that step is tried again by itself), and then sweeps what is left. Never send it twice: running it again sends the same recorded bytes.",
   sweep_noid: "Wait: the sweep must be included. The wallet is empty afterwards (apart from native-asset carriers, which this tool never spends).",
+  sweep_token: "Wait: the ERC-20 token sweep must be mined before sweeping leftover ETH.",
   sweep_eth: "Wait: the sweep must be mined. The key is empty afterwards.",
   refund_eth: "Wait: the refund must be mined and finalized by Ethereum. Alice takes her NOID back at D with her wallet.",
 };
@@ -123,11 +136,26 @@ function noidText(micro) {
   const v = BigInt(micro);
   return trimZeros(`${v / 1000000n}.${String(v % 1000000n).padStart(6, "0")}`, 0);
 }
+function tokenText(units) {
+  const v = BigInt(units);
+  return trimZeros(`${v / 1000000n}.${String(v % 1000000n).padStart(6, "0")}`, 0);
+}
 
-/** What moves, as the operator must type it: "0.001 ETH" or "10 NOID". null when the terms do not say. */
+function ethAssetOf(terms) {
+  const a = terms && terms.eth && typeof terms.eth.asset === "string" ? terms.eth.asset.trim().toUpperCase() : "ETH";
+  return a === "USDT" || a === "USDC" ? a : "ETH";
+}
+
+/** What moves, as the operator must type it: "0.001 ETH", "500 USDT", "500 USDC", or "10 NOID". null when the terms do not say. */
 function expectedAmount(spend, terms) {
   try {
     if (spend.unit === "ETH") {
+      const asset = ethAssetOf(terms);
+      if (asset === "USDT" || asset === "USDC") {
+        const units = terms && terms.eth && (terms.eth.token_amount ?? terms.eth.amount_wei);
+        if (units === null || units === undefined) return null;
+        return { text: `${tokenText(units)} ${asset}`, scaled: BigInt(units) * 10n ** 12n, unit: asset };
+      }
       const wei = terms && terms.eth && terms.eth.amount_wei;
       if (wei === null || wei === undefined) return null;
       return { text: `${ethText(wei)} ETH`, scaled: BigInt(wei), unit: "ETH" };
@@ -176,11 +204,13 @@ function describeSpend(spend, terms, tick, opts = {}) {
       lines.push(`${a} leaves Alice's wallet (the wallet CLI's active address) and goes into the Parano1d contract ${t.contract_root || "?"}. This is a real transaction. It is done EXACTLY ONCE: fund.sh writes funded.marker before it calls the wallet CLI and refuses a second run for this run folder, and a contract that already has an instance.`);
       lines.push("Only the owner of the claim secret can close the contract, and only to Bob (before D); from D on Alice can take it back. Do it only after Bob has verified the bundle.");
       break;
-    case "lock_eth":
+    case "lock_eth": {
+      const asset = ethAssetOf(terms);
       title = `Lock ${a}`;
       lines.push(`${a} leaves Bob's wallet (${eth.bob_sender}) and goes into the HTLC contract ${eth.contract} on Ethereum chain ${chain}. This is a real transaction and costs gas.`);
-      lines.push(`Only Alice's address (${eth.alice_receiver}) can take it, and only by publishing the secret before T_reveal${tRev ? ` (${iso(tRev)})` : ""}. If she does not, Bob can take the ETH back after T_reveal.`);
+      lines.push(`Only Alice's address (${eth.alice_receiver}) can take it, and only by publishing the secret before T_reveal${tRev ? ` (${iso(tRev)})` : ""}. If she does not, Bob can take the ${asset} back after T_reveal.`);
       break;
+    }
     case "reveal_eth":
       title = spend.replace ? `Re-send the stuck reveal (${a})` : `Reveal the secret and claim ${a}`;
       lines.push(`${a} moves from the HTLC contract ${eth.contract} (chain ${chain}) to Alice's address ${eth.alice_receiver}. The claim PUBLISHES THE SECRET on Ethereum: from the moment it is in the mempool, Bob can use it to claim Alice's NOID.`);
@@ -201,6 +231,13 @@ function describeSpend(spend, terms, tick, opts = {}) {
       lines.push(`Everything spendable in this swap's NOID wallet (${t.alice_noid || "?"}), minus the network fee, goes to the payout address you gave when the swap was made. The tool refuses while the swap's own instance is still at the contract, and never sends anywhere else.`);
       lines.push(`The amount is not known in advance (what is left of the deposit); type the swap's amount (${a}) to confirm you mean to sweep this swap's wallet.`);
       break;
+    case "sweep_token": {
+      const asset = ethAssetOf(terms);
+      title = `Send what is left of ${asset} to your own address`;
+      lines.push(`All ${asset} tokens held by this swap's Ethereum key (${spend.role === "alice" ? eth.alice_receiver : eth.bob_sender}) go to your Ethereum payout address first, before leftover ETH gas is swept. The tool refuses while a lock of this swap is open or the key has a pending transaction.`);
+      lines.push(`Type the swap's amount (${a}) to confirm you mean to sweep this swap's ${asset} tokens.`);
+      break;
+    }
     case "sweep_eth":
       title = "Send what is left of the Ethereum key to your own address";
       lines.push(`Everything this swap's own Ethereum key holds (${spend.role === "alice" ? eth.alice_receiver : eth.bob_sender}), minus the fee, goes to the payout address you gave when the swap was made. The tool refuses while a lock of this swap is open, a step is held or the key has a pending transaction.`);
@@ -313,6 +350,8 @@ function relevantFor(spend, tick, sentHash) {
 function walletDepositReasons(spend, terms, w, nowS, no) {
   const st = w.status || null;
   const eth = terms.eth || {};
+  const asset = ethAssetOf(terms);
+  const isErc20 = asset === "USDT" || asset === "USDC";
   if (!st || st.ok !== true || !st.eth) {
     no("reserve_missing", st && st.problems && st.problems.length ? `The wallet status of this run is not clean (${st.problems.slice(0, 2).join("; ")}), so the deposit and the fee reserve are not known.` : "No clean wallet status of this run has been read yet: the deposit and the fee reserve are not known.");
     return;
@@ -326,9 +365,28 @@ function walletDepositReasons(spend, terms, w, nowS, no) {
     no("reserve_missing", "The wallet status is not about this swap's own NOID wallet address.");
     return;
   }
+  if (spend.kind === "lock_eth" && isErc20) {
+    if (
+      !st.token ||
+      String(st.token.address).toLowerCase() !== String(own).toLowerCase() ||
+      !eth.token ||
+      String(st.token.token).toLowerCase() !== String(eth.token).toLowerCase() ||
+      st.token.key_checked !== true
+    ) {
+      no("reserve_missing", `The wallet status is missing a key-checked ${asset} balance for this swap's Ethereum address and token contract.`);
+      return;
+    }
+  }
   const ageS = nowS - Math.floor(st.at_ms / 1000);
   if (!Number.isFinite(ageS) || ageS > RESERVE_FRESH_S || ageS < -10) no("reserve_stale", `The newest wallet status is ${Number.isFinite(ageS) ? ageS + " s old" : "of unknown age"}; it must be younger than ${RESERVE_FRESH_S} s.`);
-  if (st.eth.covered !== true) {
+  if (spend.kind === "lock_eth" && isErc20) {
+    if (st.token.covered !== true) {
+      no("deposit_short", `Bob's Ethereum key holds ${st.token.balance} of ${st.token.required} ${asset} base units (short by ${st.token.shortfall}): the ${asset} deposit has not arrived.`);
+    }
+    if (st.eth.covered !== true) {
+      no("reserve_short", `The Ethereum key holds less ETH than it needs for gas (${st.eth.balance_wei} wei of ${st.eth.required_wei} wei: approve, lock and refund fee reserve); it is short by ${st.eth.shortfall_wei} wei.`);
+    }
+  } else if (st.eth.covered !== true) {
     let amountWei = null;
     let balanceWei = null;
     try {
@@ -452,6 +510,11 @@ function evaluateSpend(spend, ctx) {
       // not an engine step: the role's file must be over, with nothing left on offer, and no sweep of this kind recorded as done (the helper's marker)
       if (!sweepReady(spend.role, tick)) no("sweep_not_ready", `The swap is not over yet (phase "${tick.phase_after}"${tick.action && ACTIVE_ACTIONS.has(tick.action.action) ? `, the engine still offers ${tick.action.action}` : ""}): the leftovers are swept after it ends.`);
       if (evidence) no("already_sent", `Not sweeping again: ${evidence}.`);
+      const isErc20 = !!(terms && terms.eth && (terms.eth.asset === "USDT" || terms.eth.asset === "USDC" || terms.eth.token));
+      if (spend.kind === "sweep_token" && !isErc20) no("not_erc20", "ERC-20 token sweep applies only to USDT/USDC swaps.");
+      if (spend.kind === "sweep_eth" && isErc20 && ctx.tokenSweptOrZero !== true) {
+        no("token_sweep_first", `Sweep the ${ethAssetOf(terms)} tokens first (or confirm zero token balance) before sweeping leftover ETH.`);
+      }
     } else if (spend.kind === "claim_noid") {
       const named = tick.action && tick.action.action === "claim_noid";
       if (!named) no("engine_action", `The engine's last tick does not name claim_noid (it says ${tick.action ? tick.action.action || tick.action.kind : "nothing"}).`);
@@ -548,4 +611,4 @@ function factsReady(spend, ctx) {
   return { ok: reasons.length === 0, reasons, ignored, notices: g.notices || [], expected_typed: g.expected_typed };
 }
 
-module.exports = { isNothingToSweep, NOTHING_TO_SWEEP_RE, BOARD_FRESH_S, BOARD_REVOKABLE, boardReasons, WALLET_SPENDS, ALL_SPENDS, SWEEP_KINDS, ENDED_PHASES, sweepReady, RESERVE_FRESH_S, walletDepositReasons, ALARM_REFUSES, ALARM_TOLERATED, ALERT_REFUSES, STATEMENT_NO_PENDING, STATEMENT_BOB_CHECK, STATEMENT_ALICE_CHECK, LINE_MATCH_MISSING, SPENDS, evaluateSpend, factsReady, relevantFor, revealMaybePending, tickEvidence, describeSpend, expectedAmount, typedMatches, TICK_FRESH_S, DRY_MAX_AGE_S, NEXT, ethText, noidText };
+module.exports = { isNothingToSweep, NOTHING_TO_SWEEP_RE, isNothingTokenToSweep, NOTHING_TOKEN_TO_SWEEP_RE, isNothingEthToSweep, NOTHING_ETH_TO_SWEEP_RE, ethAssetOf, tokenText, BOARD_FRESH_S, BOARD_REVOKABLE, boardReasons, WALLET_SPENDS, ALL_SPENDS, SWEEP_KINDS, ENDED_PHASES, sweepReady, RESERVE_FRESH_S, walletDepositReasons, ALARM_REFUSES, ALARM_TOLERATED, ALERT_REFUSES, STATEMENT_NO_PENDING, STATEMENT_BOB_CHECK, STATEMENT_ALICE_CHECK, LINE_MATCH_MISSING, SPENDS, evaluateSpend, factsReady, relevantFor, revealMaybePending, tickEvidence, describeSpend, expectedAmount, typedMatches, TICK_FRESH_S, DRY_MAX_AGE_S, NEXT, ethText, noidText };

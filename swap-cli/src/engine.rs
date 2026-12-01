@@ -35,13 +35,13 @@ use serde::{Deserialize, Serialize};
 
 use serde_json::Value;
 
-use crate::params::{self, ClaimHeight, ContractVersion, RotationGuard};
+use crate::params::{self, ClaimHeight, ContractVersion, EthAsset, RotationGuard};
 use crate::secret::{check_preimage_for, LockKind};
 use crate::state::{transition, AlicePhase, BobPhase, Event, InvalidTransition, LockSummary, Phase, Role};
 use crate::producer_gate;
 use crate::swapfile::{PendingAction, PendingIntent, SwapFile, SwapFileError};
-use crate::watch::eth::compute_lock_id;
-use crate::watch::{hexbytes, u128dec, EthLock, EthObservation, NoidInstance, NoidInstanceStatus, NoidObservation, WordScan};
+use crate::watch::eth::compute_lock_id_for;
+use crate::watch::{hexbytes, hexbytes_opt, u128dec, EthLock, EthObservation, NoidInstance, NoidInstanceStatus, NoidObservation, WordScan};
 
 // ---------------------------------------------------------------- actions
 
@@ -60,7 +60,8 @@ pub enum Action {
     },
     /// Alice: recovery close at `h >= D` (section 2.3).
     RefundNoid { call_height: u64, fee_micronoid: u64 },
-    /// Bob: `HTLC.newLock{value}(hashlock, t_reveal, receiver)` (step 8, gated by (I1)).
+    /// Bob: `HTLC.newLock{value}(hashlock, t_reveal, receiver)` (native ETH) or
+    /// `HTLCPoseidonERC20.newLock(lockAddr, t_reveal, receiver, token, amount)` (ERC-20) (step 8, gated by (I1)).
     LockEth {
         #[serde(with = "hexbytes")]
         hashlock: [u8; 32],
@@ -69,6 +70,12 @@ pub enum Action {
         receiver: [u8; 20],
         #[serde(with = "u128dec")]
         amount_wei: u128,
+        /// Ethereum-side asset (`eth` default, omitted on wire for v0.2.x compatibility; `usdt` / `usdc` for ERC-20).
+        #[serde(default, skip_serializing_if = "EthAsset::is_eth")]
+        asset: EthAsset,
+        /// ERC-20 token contract address (`None` for native ETH, omitted on wire for v0.2.x compatibility).
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "hexbytes_opt")]
+        token: Option<[u8; 20]>,
     },
     /// Bob: prove and submit the close at `call_height` with the revealed secret (step 12).
     ClaimNoid {
@@ -158,6 +165,7 @@ fn summary(lock: &EthLock) -> LockSummary {
         block_number: lock.block_number,
         sender: lock.sender,
         receiver: lock.receiver,
+        token: lock.token,
     }
 }
 
@@ -177,6 +185,13 @@ fn lock_matches(file: &SwapFile, eth: &EthObservation, lock: &EthLock, want_t_re
         (None, _) => return Err("no HTLC code hash is pinned in the swap file (T17)".into()),
         (_, None) => return Err("eth.contract_code_hash unknown".into()),
     }
+    if lock.token != p.token {
+        return Err(format!(
+            "token {} != agreed {}",
+            lock.token.map_or_else(|| "none (native ETH)".to_string(), |t| format!("0x{}", hex::encode(t))),
+            p.token.map_or_else(|| "none (native ETH)".to_string(), |t| format!("0x{}", hex::encode(t)))
+        ));
+    }
     if lock.hashlock != file.public.hashlock {
         return Err("hashlock differs".into());
     }
@@ -187,14 +202,14 @@ fn lock_matches(file: &SwapFile, eth: &EthObservation, lock: &EthLock, want_t_re
         return Err("sender is not B_eth".into());
     }
     if lock.amount_wei != p.amount_wei {
-        return Err(format!("amount {} wei != agreed {}", lock.amount_wei, p.amount_wei));
+        return Err(format!("amount {} {} != agreed {}", lock.amount_wei, p.asset.unit_name(), p.amount_wei));
     }
     if let Some(t) = want_t_reveal {
         if lock.timelock != t {
             return Err(format!("timelock {} != the T_reveal we chose {t}", lock.timelock));
         }
     }
-    let id = compute_lock_id(&lock.sender, &lock.receiver, lock.amount_wei, &lock.hashlock, lock.timelock);
+    let id = compute_lock_id_for(lock.token.as_ref(), &lock.sender, &lock.receiver, lock.amount_wei, &lock.hashlock, lock.timelock);
     if id != lock.lock_id {
         return Err("lockId does not recompute".into());
     }
@@ -527,14 +542,18 @@ fn short_id(id: &[u8; 32]) -> String {
     format!("0x{}..", hex::encode(&id[..4]))
 }
 
-fn describe_locks(locks: &[EthLock], mark: Option<&[u8; 32]>) -> String {
+fn describe_locks(locks: &[EthLock], mark: Option<&[u8; 32]>, asset: EthAsset) -> String {
     locks
         .iter()
         .map(|l| {
+            let amount_str = match l.token {
+                None => format!("{} wei", l.amount_wei),
+                Some(tok) if asset.is_erc20() => format!("{} {} (token 0x{})", l.amount_wei, asset.unit_name(), hex::encode(tok)),
+                Some(tok) => format!("{} units (token 0x{})", l.amount_wei, hex::encode(tok)),
+            };
             format!(
-                "{} ({} wei, T_reveal {}, {}{})",
+                "{} ({amount_str}, T_reveal {}, {}{})",
                 short_id(&l.lock_id),
-                l.amount_wei,
                 l.timelock,
                 if l.claimed { "claimed" } else if l.refunded { "refunded" } else { "open" },
                 if mark == Some(&l.lock_id) { ", the one in use" } else { "" }
@@ -776,7 +795,7 @@ pub fn decide(file: &SwapFile, noid: &NoidObservation, eth: &EthObservation, now
     // REVIEW-4 R4-11: also in a `done` that still has a leftover leg to refund (the refund is the action, or the leg is still listed).
     let still_acting = !phase.is_terminal() && (!phase.is_settled() || matches!(action, Action::RefundNoid { .. } | Action::RefundEth { .. }) || has_leftover_leg(&phase, noid, eth));
     if still_acting {
-        extras_notes(&phase, noid, eth, &mut notes);
+        extras_notes(file, &phase, noid, eth, &mut notes);
     }
     // Floor watch (T5/Q6, both roles, every phase where a close may still be needed): a note, never an abort.
     if still_acting {
@@ -997,7 +1016,7 @@ fn group_thousands(n: u64) -> String {
 }
 
 /// REVIEW-2 F10: list every instance and every matching lock when there is more than one of either.
-fn extras_notes(phase: &Phase, noid: &NoidObservation, eth: &EthObservation, notes: &mut Vec<String>) {
+fn extras_notes(file: &SwapFile, phase: &Phase, noid: &NoidObservation, eth: &EthObservation, notes: &mut Vec<String>) {
     let all = noid.all_instances();
     if all.len() > 1 {
         let mark = match phase {
@@ -1015,7 +1034,7 @@ fn extras_notes(phase: &Phase, noid: &NoidObservation, eth: &EthObservation, not
         notes.push(format!(
             "{} matching Ethereum locks (same hashlock, parties and contract): {}{}",
             eth.lock_count.max(locks.len()),
-            describe_locks(&locks, mark.as_ref()),
+            describe_locks(&locks, mark.as_ref(), file.public.params.eth.asset),
             if eth.lock_count > locks.len() { format!(" (only the first {} were read)", locks.len()) } else { String::new() }
         ));
     }
@@ -1378,6 +1397,19 @@ fn eth_nodes_agree(file: &SwapFile, eth: &EthObservation, second: &EthObservatio
         return Err(format!("the second eth node does not show the lock {} that the first one shows (F5)", short_id(&lock.lock_id)));
     };
     let mut differs: Vec<String> = Vec::new();
+    if other.token != lock.token {
+        differs.push(format!(
+            "token (node 1 {}, node 2 {})",
+            lock.token.map_or_else(|| "none".to_string(), |t| format!("0x{}", hex::encode(t))),
+            other.token.map_or_else(|| "none".to_string(), |t| format!("0x{}", hex::encode(t)))
+        ));
+    } else if other.token != p.token {
+        differs.push(format!(
+            "token does not match agreed {} (got {})",
+            p.token.map_or_else(|| "none".to_string(), |t| format!("0x{}", hex::encode(t))),
+            other.token.map_or_else(|| "none".to_string(), |t| format!("0x{}", hex::encode(t)))
+        ));
+    }
     if other.sender != lock.sender {
         differs.push("sender".to_string());
     }
@@ -1385,7 +1417,13 @@ fn eth_nodes_agree(file: &SwapFile, eth: &EthObservation, second: &EthObservatio
         differs.push("hashlock".to_string());
     }
     if other.amount_wei != lock.amount_wei {
-        differs.push(format!("amount (node 1 {} wei, node 2 {} wei)", lock.amount_wei, other.amount_wei));
+        differs.push(format!(
+            "amount (node 1 {} {}, node 2 {} {})",
+            lock.amount_wei,
+            p.asset.unit_name(),
+            other.amount_wei,
+            p.asset.unit_name()
+        ));
     }
     if other.receiver != lock.receiver {
         differs.push("receiver".to_string());
@@ -1638,7 +1676,7 @@ fn alice_fact(
                     notes.push(format!(
                         "{} Ethereum locks pass every check ({}): accepting none until exactly one is left (REVIEW-2 F10)",
                         many.len(),
-                        describe_locks(&many.iter().map(|l| (*l).clone()).collect::<Vec<_>>(), None)
+                        describe_locks(&many.iter().map(|l| (*l).clone()).collect::<Vec<_>>(), None, file.public.params.eth.asset)
                     ));
                     None
                 }
@@ -2668,7 +2706,7 @@ fn alice_action(
                         notes.push(format!(
                             "{} other open lock(s) on the agreed terms, claimable by Alice with the same secret once revealed: {}",
                             others.len(),
-                            describe_locks(&others, None)
+                            describe_locks(&others, None, file.public.params.eth.asset)
                         ));
                     }
                     Action::RevealEth { lock_id: lock.lock_id }
@@ -3165,7 +3203,7 @@ fn bob_fact(
                 // The lock Bob is waiting for is identified by its id: another lock of his address (a second attempt, a lock that
                 // failed a check because the observation is degraded) is NOT a reason to call this one dropped.
                 let pe = &file.public.params.eth;
-                let mine = compute_lock_id(&pe.bob_sender, &pe.alice_receiver, *amount_wei, &file.public.hashlock, *t_reveal);
+                let mine = compute_lock_id_for(pe.token.as_ref(), &pe.bob_sender, &pe.alice_receiver, *amount_wei, &file.public.hashlock, *t_reveal);
                 let already = last_history(file, "eth_lock_dropped") > last_history(file, "lock_submitted");
                 if !already && locks.iter().all(|l| l.lock_id != mine) && eth_tx_dropped(eth, *submitted_at, now, tx_grace(file), "lock (HTLC.newLock)", notes) {
                     return Some(Event::EthLockDropped);
@@ -3732,7 +3770,8 @@ fn bob_with_eth_left(base: Action, left: EthLeft, notes: &mut Vec<String>) -> Ac
 /// `poseidon` kind, Bob, before a lock transaction goes out (`None` for the `sha256` kind and when everything holds):
 /// - (only `first`, i.e. the first lock, not a re-send) his client R passed its self-test on this machine for the owner-authorization
 ///   version of the next block (review V2-10: with a lock on `Addr(s)` the stock wallet import cannot claim, only client R can);
-/// - a second Ethereum node that is configured answered (REVIEW-7 R7-4: its failed poll is a wait, not a scan on one node);
+/// - a second Ethereum node that is configured answered (REVIEW-7 R7-4: its failed poll is a wait, not a scan on one node), and its
+///   observation is fresh, on the pinned `chain_id` and `contract_code_hash`, and (outside `rehearsal`) its head block is not lagging;
 /// - the query for `Locked` logs of Bob's own sender (indexed topic; REVIEW-7 R7-1) ran and is complete on every node asked (review V2-8,
 ///   REVIEW-6 R6-1: the check is a state of the observation, and a failed or absent one holds the lock back; it never fails a poll). A check
 ///   that cannot be trusted is "wait", not "go";
@@ -3753,6 +3792,31 @@ fn poseidon_prelock_blocker(file: &SwapFile, noid: &NoidObservation, eth: &EthOb
     // on one node, which can hide an earlier lock of Bob's own sender. Without a second node configured (`--single-node-ok`) nothing changes.
     if let Some(e) = eth.second_error.as_deref() {
         return Some(format!("the second Ethereum node could not be read ({e}): it must agree before this step (F5)"));
+    }
+    if let Some(second) = eth.second.as_deref() {
+        let p = &file.public.params.eth;
+        if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
+            return Some(why);
+        }
+        match second.chain_id {
+            Some(id) if id == p.chain_id => {}
+            Some(id) => return Some(format!("the second eth node is on chain {id}, the swap is on {} (F5)", p.chain_id)),
+            None => return Some("second eth node: chain_id unknown (F5)".into()),
+        }
+        match (p.code_hash, second.contract_code_hash) {
+            (Some(pinned), Some(seen)) if pinned == seen => {}
+            (Some(_), Some(_)) => return Some("the second eth node shows other code at the contract address than the pinned one (F5)".into()),
+            (None, _) => return Some("no HTLC code hash is pinned in the swap file (T17)".into()),
+            (_, None) => return Some("second eth node: contract_code_hash unknown (F5)".into()),
+        }
+        if file.public.params.profile != params::ProfileName::Rehearsal {
+            if second.latest_timestamp == 0 {
+                return Some("second eth node: latest_timestamp unknown (F5)".into());
+            }
+            if let Some(why) = eth_head_time_blocker(second.latest_timestamp, now) {
+                return Some(format!("second eth node: {why}"));
+            }
+        }
     }
     let nodes: Vec<(&str, &EthObservation)> = std::iter::once(("first", eth)).chain(eth.second.as_deref().map(|s| ("second", s))).collect();
     for (name, e) in &nodes {
@@ -3994,6 +4058,8 @@ fn bob_action(
                         t_reveal,
                         receiver: params_.eth.alice_receiver,
                         amount_wei: params_.eth.amount_wei,
+                        asset: params_.eth.asset,
+                        token: params_.eth.token,
                     }
                 }
                 Err(e) => Action::Abort { reason: e },
@@ -4060,7 +4126,14 @@ fn bob_action(
                 }
                 return if ok {
                     notes.push(format!("the lock transaction was dropped: re-sending the same lock (T_reveal {t_reveal})"));
-                    Action::LockEth { hashlock: file.public.hashlock, t_reveal: *t_reveal, receiver: params_.eth.alice_receiver, amount_wei: params_.eth.amount_wei }
+                    Action::LockEth {
+                        hashlock: file.public.hashlock,
+                        t_reveal: *t_reveal,
+                        receiver: params_.eth.alice_receiver,
+                        amount_wei: params_.eth.amount_wei,
+                        asset: params_.eth.asset,
+                        token: params_.eth.token,
+                    }
                 } else {
                     Action::Wait {
                         reason: format!("the lock with T_reveal {t_reveal} was dropped and is no longer safe to re-send ((I1) or the M_A margin fails); check Ethereum, it may still land")
@@ -4596,8 +4669,9 @@ fn spend_may_be_in_flight(file: &SwapFile, now: u64) -> Option<(&'static str, Op
 /// yet ends the watch loop with the abort, so it must know that no lock of his is on its way up the chain:
 /// - the Ethereum head time must be fresh on every node read (the `lock_eth` limit, not under `rehearsal`): a stalled node shows no lock because it
 ///   shows nothing;
-/// - where the profile asks for a second node (and `--single-node-ok` was not given) it must be there, readable and fresh, and
-///   - no node, the second one included, shows a lock under the id of any cancelled `lock_eth` intent.
+/// - where the profile asks for a second node (and `--single-node-ok` was not given) it must be there, readable and fresh;
+/// - every node read must report the swap's pinned `chain_id` and `contract_code_hash` (otherwise its empty answer proves nothing; CHAOS M4);
+/// - no node, the second one included, shows a lock under the id of any cancelled `lock_eth` intent.
 /// Returns why the abort must wait, or `None`.
 fn abort_eth_blocker(file: &SwapFile, eth: &EthObservation, now: u64) -> Option<String> {
     let Phase::Bob(p) = &file.phase else { return None };
@@ -4607,34 +4681,57 @@ fn abort_eth_blocker(file: &SwapFile, eth: &EthObservation, now: u64) -> Option<
     if let Some(alarm) = eth_lag_alarm(file, eth, now) {
         return Some(format!("the Ethereum node lags, so its empty answer proves nothing about a lock of ours: {alarm}"));
     }
+    // A second node that was configured but could not be read blocks whatever --single-node-ok says (as for the other steps of F5).
+    if let Some(e) = eth.second_error.as_deref() {
+        return Some(format!("the second Ethereum node could not be read ({e}): it must confirm that no lock of ours exists (REVIEW-5 R5-4)"));
+    }
+    let mut nodes: Vec<(&str, &EthObservation)> = vec![("first", eth)];
+    match eth.second.as_deref() {
+        None if file.public.params.profile.requires_second_node() && !eth.single_node_ok => {
+            return Some(
+                "a second Ethereum node is required to confirm that no lock of ours exists before the file says aborted (REVIEW-5 R5-4); pass --eth-rpc twice, or --single-node-ok to accept the risk"
+                    .to_string(),
+            );
+        }
+        None => {}
+        Some(second) => {
+            if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
+                return Some(why);
+            }
+            nodes.push(("second", second));
+        }
+    }
+    // CHAOS M4: a node on another chain, or with other code at the contract address, answers "no such lock" for the wrong reasons.
     let eth_params = &file.public.params.eth;
+    for (name, e) in &nodes {
+        match e.chain_id {
+            Some(id) if id == eth_params.chain_id => {}
+            Some(id) => return Some(format!("the {name} Ethereum node is on chain {id}, the swap is on {}", eth_params.chain_id)),
+            None => return Some(format!("the {name} Ethereum node's chain id is unknown")),
+        }
+        match (eth_params.code_hash, e.contract_code_hash) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => return Some(format!("the {name} Ethereum node shows other code at the contract address than the pinned one")),
+            (None, _) => return Some("no HTLC code hash is pinned in the swap file".to_string()),
+            (_, None) => return Some(format!("the {name} Ethereum node's contract code hash is unknown")),
+        }
+    }
     let ids: Vec<[u8; 32]> = file
         .cancelled_intents
         .iter()
         .filter(|i| i.action == "lock_eth")
         .filter_map(|i| i.params.get("t_reveal").and_then(Value::as_u64))
-        .map(|t| compute_lock_id(&eth_params.bob_sender, &eth_params.alice_receiver, eth_params.amount_wei, &file.public.hashlock, t))
+        .map(|t| compute_lock_id_for(eth_params.token.as_ref(), &eth_params.bob_sender, &eth_params.alice_receiver, eth_params.amount_wei, &file.public.hashlock, t))
         .collect();
     if let Some(id) = ids.iter().find(|id| eth.find_lock(id).is_some()) {
         return Some(format!("a lock {} of a cancelled lock_eth intent is on the chain", short_id(id)));
     }
-    // A second node that was configured but could not be read blocks whatever --single-node-ok says (as for the other steps of F5).
-    if let Some(e) = eth.second_error.as_deref() {
-        return Some(format!("the second Ethereum node could not be read ({e}): it must confirm that no lock of ours exists (REVIEW-5 R5-4)"));
-    }
-    match eth.second.as_deref() {
-        None if file.public.params.profile.requires_second_node() && !eth.single_node_ok => Some(
-            "a second Ethereum node is required to confirm that no lock of ours exists before the file says aborted (REVIEW-5 R5-4); pass --eth-rpc twice, or --single-node-ok to accept the risk"
-                .to_string(),
-        ),
-        None => None,
-        Some(second) => {
-            if let Some(why) = second_stale("eth (second node)", second.observed_at, now) {
-                return Some(why);
-            }
-            ids.iter().find(|id| second.find_lock(id).is_some()).map(|id| format!("the second Ethereum node shows the lock {} of a cancelled lock_eth intent", short_id(id)))
+    if let Some(second) = eth.second.as_deref() {
+        if let Some(id) = ids.iter().find(|id| second.find_lock(id).is_some()) {
+            return Some(format!("the second Ethereum node shows the lock {} of a cancelled lock_eth intent", short_id(id)));
         }
     }
+    None
 }
 
 /// X2: the note beside a recorded Alice `aborted` whose history shows a `fund_noid` that was decided and then cancelled.
@@ -5047,7 +5144,7 @@ fn retry_safe(kind: &str) -> bool {
 /// (from his phase or from a pending `lock_eth` record). Alice learns it from the chain.
 pub fn expected_lock_id(file: &SwapFile) -> Option<[u8; 32]> {
     let p = &file.public.params.eth;
-    let from_terms = |t_reveal: u64| compute_lock_id(&p.bob_sender, &p.alice_receiver, p.amount_wei, &file.public.hashlock, t_reveal);
+    let from_terms = |t_reveal: u64| compute_lock_id_for(p.token.as_ref(), &p.bob_sender, &p.alice_receiver, p.amount_wei, &file.public.hashlock, t_reveal);
     match &file.phase {
         Phase::Alice(a) => a.lock().map(|l| l.lock_id),
         Phase::Bob(b) => match b {
@@ -5275,7 +5372,7 @@ fn reuse_pending(
     notes: &mut Vec<String>,
 ) -> Action {
     match action {
-        Action::LockEth { hashlock, receiver, amount_wei, t_reveal: fresh } => {
+        Action::LockEth { hashlock, receiver, amount_wei, t_reveal: fresh, asset, token } => {
             let recorded = pending.detail.get("t_reveal").and_then(|v| v.as_u64());
             match recorded {
                 Some(t0) => {
@@ -5285,7 +5382,7 @@ fn reuse_pending(
                         && t0.saturating_sub(t_now) >= file.public.params.profile.gates().m_a_s;
                     if still_safe {
                         notes.push(format!("resending the pending lock with its recorded T_reveal {t0} (attempt {})", pending.attempt + 1));
-                        Action::LockEth { hashlock, receiver, amount_wei, t_reveal: t0 }
+                        Action::LockEth { hashlock, receiver, amount_wei, t_reveal: t0, asset, token }
                     } else {
                         Action::Wait {
                             reason: format!(
@@ -5294,7 +5391,7 @@ fn reuse_pending(
                         }
                     }
                 }
-                None => Action::LockEth { hashlock, receiver, amount_wei, t_reveal: fresh },
+                None => Action::LockEth { hashlock, receiver, amount_wei, t_reveal: fresh, asset, token },
             }
         }
         other => {
@@ -5371,11 +5468,12 @@ mod tests {
 
     fn lock_for(file: &SwapFile, t_reveal: u64, block: u64) -> EthLock {
         let p = &file.public.params.eth;
-        let lock_id = compute_lock_id(&p.bob_sender, &p.alice_receiver, p.amount_wei, &file.public.hashlock, t_reveal);
+        let lock_id = compute_lock_id_for(p.token.as_ref(), &p.bob_sender, &p.alice_receiver, p.amount_wei, &file.public.hashlock, t_reveal);
         EthLock {
             lock_id,
             sender: p.bob_sender,
             receiver: p.alice_receiver,
+            token: p.token,
             amount_wei: p.amount_wei,
             hashlock: file.public.hashlock,
             timelock: t_reveal,
@@ -5634,7 +5732,7 @@ mod tests {
         file2.apply(&Event::NoidFundingFinal { tip: 300_022 }, 0).unwrap();
         let mut bad = lock_for(&file2, t_reveal, 9);
         bad.receiver = [0xee; 20];
-        bad.lock_id = compute_lock_id(&bad.sender, &bad.receiver, bad.amount_wei, &bad.hashlock, bad.timelock);
+        bad.lock_id = compute_lock_id_for(bad.token.as_ref(), &bad.sender, &bad.receiver, bad.amount_wei, &bad.hashlock, bad.timelock);
         let mut eth2 = eth_at(10, t_b);
         eth2.lock = Some(bad);
         let d = decide(&file2, &funded(300_040, 10_000_000), &eth2, t_b);

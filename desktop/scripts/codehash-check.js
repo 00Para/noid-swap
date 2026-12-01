@@ -3,17 +3,18 @@
 /*
  * codehash-check.js: the contract code that ships is the code swap-cli accepts.
  *
- * swap-cli compiles in two constants (swap-cli/src/params.rs): the keccak256 of the runtime code of eth/contracts/HTLC.sol
- * and of eth/contracts/HTLCPoseidonV2.sol. live.js and swap-cli refuse any contract with another code hash, so a package
- * whose compiled artifacts do not match those constants would be a program that can never lock anything. This script
- * reads the constants from the same commit's params.rs, hashes the `deployedBytecode` of the compiled artifacts and fails
- * on any difference. It also fails unless the poseidon constant is the value written down in docs/poseidon-leg.md, and
- * (with --expect-commit or GITHUB_SHA) unless the swap-cli artifact's BUILD-INFO.txt names the commit being packaged.
+ * swap-cli compiles in three constants (swap-cli/src/params.rs): the keccak256 of the runtime code of eth/contracts/HTLC.sol,
+ * eth/contracts/HTLCPoseidonV2.sol, and eth/contracts/HTLCPoseidonERC20.sol. live.js and swap-cli refuse any contract with another
+ * code hash, so a package whose compiled artifacts do not match those constants would be a program that can never lock anything.
+ * This script reads the constants from the same commit's params.rs, hashes the `deployedBytecode` of the compiled artifacts and
+ * fails on any difference. It also fails unless the poseidon constants match their pinned values, and (with --expect-commit or
+ * GITHUB_SHA) unless the swap-cli artifact's BUILD-INFO.txt names the commit being packaged.
  *
  *   node desktop/scripts/codehash-check.js --artifacts DIR --params swap-cli/src/params.rs [--build-info FILE] [--expect-commit SHA]
  *
- * DIR holds contracts/HTLC.sol/HTLC.json and contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json (eth/artifacts, or the
- * staged or unpacked copy of it). Offline; Node standard library plus the repository's own keccak.
+ * DIR holds contracts/HTLC.sol/HTLC.json, contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json, and
+ * contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json (eth/artifacts, or the staged or unpacked copy of it). Offline; Node
+ * standard library plus the repository's own keccak.
  */
 
 const fs = require("fs");
@@ -21,10 +22,12 @@ const path = require("path");
 const { keccak256 } = require("../../ui/app/lib/keccak.js");
 
 const POSEIDON_V2_PIN = "f510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3";
+const POSEIDON_ERC20_PIN = "b9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
 
 const ARTIFACTS = [
   { constant: "HTLC_CODE_HASH", file: path.join("contracts", "HTLC.sol", "HTLC.json"), name: "HTLC" },
   { constant: "HTLC_POSEIDON_V2_CODE_HASH", file: path.join("contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json"), name: "HTLCPoseidonV2" },
+  { constant: "HTLC_POSEIDON_ERC20_CODE_HASH", file: path.join("contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"), name: "HTLCPoseidonERC20" },
 ];
 
 /** The 32-byte array constants of params.rs, as lower-case hex. A constant that is missing or not exactly 32 bytes throws. */
@@ -62,10 +65,10 @@ function buildInfoCommit(text) {
 }
 
 /**
- * @param {{artifactsDir:string, paramsRs:string, buildInfo?:string|null, expectCommit?:string|null, poseidonPin?:string}} opts (poseidonPin: a test may name another pin)
+ * @param {{artifactsDir:string, paramsRs:string, buildInfo?:string|null, expectCommit?:string|null, poseidonPin?:string, poseidonErc20Pin?:string}} opts (poseidonPin/poseidonErc20Pin: a test may name another pin)
  * @returns {{ok:boolean, problems:string[], hashes:Object<string,string>}}
  */
-function check({ artifactsDir, paramsRs, buildInfo = null, expectCommit = null, poseidonPin = POSEIDON_V2_PIN }) {
+function check({ artifactsDir, paramsRs, buildInfo = null, expectCommit = null, poseidonPin = POSEIDON_V2_PIN, poseidonErc20Pin = POSEIDON_ERC20_PIN }) {
   const problems = [];
   const hashes = {};
   let pinned = null;
@@ -78,7 +81,12 @@ function check({ artifactsDir, paramsRs, buildInfo = null, expectCommit = null, 
     if (pinned.HTLC_POSEIDON_V2_CODE_HASH !== poseidonPin) {
       problems.push(`HTLC_POSEIDON_V2_CODE_HASH in params.rs is ${pinned.HTLC_POSEIDON_V2_CODE_HASH}, not the value ${poseidonPin} that docs/poseidon-leg.md records`);
     }
-    if (pinned.HTLC_CODE_HASH === pinned.HTLC_POSEIDON_V2_CODE_HASH) problems.push("the two code-hash constants are equal: they must never be interchangeable");
+    if (pinned.HTLC_POSEIDON_ERC20_CODE_HASH !== poseidonErc20Pin) {
+      problems.push(`HTLC_POSEIDON_ERC20_CODE_HASH in params.rs is ${pinned.HTLC_POSEIDON_ERC20_CODE_HASH}, not the pinned value ${poseidonErc20Pin}`);
+    }
+    if (new Set(Object.values(pinned)).size !== ARTIFACTS.length) {
+      problems.push("code-hash constants are not all distinct: they must never be interchangeable");
+    }
     for (const a of ARTIFACTS) {
       let got = null;
       try {
@@ -138,4 +146,4 @@ function main(argv) {
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { check, parseParamsRs, artifactCodeHash, buildInfoCommit, POSEIDON_V2_PIN, ARTIFACTS };
+module.exports = { check, parseParamsRs, artifactCodeHash, buildInfoCommit, POSEIDON_V2_PIN, POSEIDON_ERC20_PIN, ARTIFACTS };

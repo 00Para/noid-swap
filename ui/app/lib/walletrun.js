@@ -96,7 +96,7 @@ function field(line, name, valueRe) {
  * @returns {{ok:boolean, problems:string[], noid:object|null, eth:object|null}}
  */
 function parseWalletStatus(text, role) {
-  const res = { ok: false, problems: [], noid: null, eth: null };
+  const res = { ok: false, problems: [], noid: null, eth: null, token: null };
   const lines = String(text || "").split(/\r?\n/).map((l) => l.trimEnd());
   const p = (m) => res.problems.push(m);
   const roleLines = lines.filter((l) => /^wallet-status: role /.test(l));
@@ -105,6 +105,7 @@ function parseWalletStatus(text, role) {
   if (lines.some((l) => /^wallet-status: NOT complete/.test(l))) p("the status says it is not complete");
   const noidLines = lines.filter((l) => l.startsWith("wallet-status-noid: "));
   const ethLines = lines.filter((l) => l.startsWith("wallet-status-eth: "));
+  const tokenLines = lines.filter((l) => l.startsWith("wallet-status-token: "));
   if (role === "alice") {
     if (noidLines.length !== 1) p("the NOID part is missing or repeated");
     else {
@@ -139,10 +140,31 @@ function parseWalletStatus(text, role) {
     else if (o.key_checked !== "true") p("the Ethereum part does not say the key was checked against the address");
     else res.eth = { ...o, covered: o.covered === "true", key_checked: true };
   }
+  if (tokenLines.length > 1) p("the token part is repeated");
+  else if (tokenLines.length === 1) {
+    if (role !== "bob") p("a token part for a role that has none");
+    else {
+      const l = tokenLines[0];
+      const o = {
+        address: field(l, "address", "0x[0-9a-fA-F]{40}"),
+        asset: field(l, "asset", "USDT|USDC"),
+        token: field(l, "token", "0x[0-9a-fA-F]{40}"),
+        required: field(l, "required", "[0-9]{1,40}"),
+        balance: field(l, "balance", "[0-9]{1,40}"),
+        shortfall: field(l, "shortfall", "[0-9]{1,40}"),
+        covered: field(l, "covered", "true|false"),
+        key_checked: field(l, "key_checked", "true|false"),
+      };
+      if (Object.values(o).some((v) => v === null)) p("the token part is not in the shape the helper prints");
+      else if (o.key_checked !== "true") p("the token part does not say the key was checked against the address");
+      else res.token = { ...o, covered: o.covered === "true", key_checked: true };
+    }
+  }
   res.ok = res.problems.length === 0 && !!res.eth && (role !== "alice" || !!res.noid);
   if (!res.ok) {
     res.noid = null;
     res.eth = null;
+    res.token = null;
   }
   return res;
 }

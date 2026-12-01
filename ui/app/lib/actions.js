@@ -27,7 +27,7 @@ const { scrubText, readRun, pathCandidates, wslParts } = require("./runfolder");
 const { samePath } = require("./paths");
 const { redactDeep } = require("./secrets");
 const { checkDryRun } = require("./dryrun");
-const { ALL_SPENDS: SPEND_TABLE, evaluateSpend, describeSpend, relevantFor, revealMaybePending, expectedAmount, isNothingToSweep } = require("./gate");
+const { ALL_SPENDS: SPEND_TABLE, evaluateSpend, describeSpend, relevantFor, revealMaybePending, expectedAmount, isNothingToSweep, isNothingTokenToSweep, isNothingEthToSweep } = require("./gate");
 const { envLocalWallet, parseWalletStatus } = require("./walletrun");
 const { classifySpendExit, classifyStepExit, NOT_SENT } = require("./exitcodes");
 const { productionReason, programNetworkReason } = require("./production");
@@ -113,10 +113,14 @@ const WALLET_TABLE = [
   { id: "wallet-record-close", group: "wallet", role: "alice", mode: "wallet", label: "Record the recovery close in the swap file", note: "wallet-recover.sh --record: tick --closed-by TXID --apply with the txid of the recovery close that was sent. The tool records it only when the close is confirmed and the instance is gone; otherwise it refuses and writes nothing. Sends nothing.", script: { from: "bin", name: "wallet-recover.sh" }, args: ["--record"], timeout: 5 * MIN },
   { id: "dry-recover", group: "dry", role: "alice", mode: "wallet", label: "Dry run: Alice's recovery close", note: "wallet-recover.sh --dry-run: proves and verifies the close of the swap's own instance (allowed from D on), writes and sends nothing.", script: { from: "bin", name: "wallet-recover.sh" }, args: ["--dry-run"], timeout: 5 * MIN, text: true, spend: "send-recover" },
   { id: "dry-sweep-noid", group: "dry", role: "alice", mode: "wallet", label: "Dry run: sweep the NOID wallet", note: "wallet-sweep.sh noid --dry-run: builds and verifies the sweep, writes and sends nothing.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["noid", "--dry-run"], timeout: 5 * MIN, text: true, spend: "send-sweep-noid" },
+  { id: "dry-sweep-token-alice", group: "dry", role: "alice", mode: "wallet", label: "Dry run: sweep Alice's ERC-20 tokens", note: "wallet-sweep token alice --dry-run. Sends nothing.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["token", "alice", "--dry-run"], timeout: 3 * MIN, result: /^token-sweep-alice-dry-\d+\.json$/, spend: "send-sweep-token-alice" },
+  { id: "dry-sweep-token-bob", group: "dry", role: "bob", mode: "wallet", label: "Dry run: sweep Bob's ERC-20 tokens", note: "wallet-sweep token bob --dry-run. Sends nothing.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["token", "bob", "--dry-run"], timeout: 3 * MIN, result: /^token-sweep-bob-dry-\d+\.json$/, spend: "send-sweep-token-bob" },
   { id: "dry-sweep-eth-alice", group: "dry", role: "alice", mode: "wallet", label: "Dry run: sweep Alice's Ethereum key", note: "wallet-sweep.sh eth alice --dry-run. Sends nothing.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["eth", "alice", "--dry-run"], timeout: 3 * MIN, result: /^eth-sweep-alice-dry-\d+\.json$/, spend: "send-sweep-eth-alice" },
   { id: "dry-sweep-eth-bob", group: "dry", role: "bob", mode: "wallet", label: "Dry run: sweep Bob's Ethereum key", note: "wallet-sweep.sh eth bob --dry-run. Sends nothing.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["eth", "bob", "--dry-run"], timeout: 3 * MIN, result: /^eth-sweep-bob-dry-\d+\.json$/, spend: "send-sweep-eth-bob" },
   { id: "send-recover", group: "spend", role: "alice", mode: "wallet", label: "Take the NOID back from the contract", note: "wallet-recover.sh: REAL NOID returns to the swap wallet after D. The transaction is written before it is sent; running it again sends the same bytes.", script: { from: "bin", name: "wallet-recover.sh" }, args: [], timeout: 15 * MIN },
   { id: "send-sweep-noid", group: "spend", role: "alice", mode: "wallet", label: "Send what is left in the NOID wallet to your own address", note: "wallet-sweep.sh noid: REAL NOID goes to the payout address sealed in the swap file.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["noid"], timeout: 15 * MIN },
+  { id: "send-sweep-token-alice", group: "spend", role: "alice", mode: "wallet", label: "Send what is left of Alice's ERC-20 tokens to your own address", note: "wallet-sweep token alice: REAL ERC-20 tokens go to the payout address sealed in the swap file before sweeping ETH.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["token", "alice"], timeout: 15 * MIN, result: /^token-sweep-alice-\d+\.json$/ },
+  { id: "send-sweep-token-bob", group: "spend", role: "bob", mode: "wallet", label: "Send what is left of Bob's ERC-20 tokens to your own address", note: "wallet-sweep token bob: REAL ERC-20 tokens go to the payout address sealed in the swap file before sweeping ETH.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["token", "bob"], timeout: 15 * MIN, result: /^token-sweep-bob-\d+\.json$/ },
   { id: "send-sweep-eth-alice", group: "spend", role: "alice", mode: "wallet", label: "Send what is left of Alice's Ethereum key to your own address", note: "wallet-sweep.sh eth alice: REAL ETH goes to the payout address sealed in the swap file.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["eth", "alice"], timeout: 15 * MIN, result: /^eth-sweep-alice-\d+\.json$/ },
   { id: "send-sweep-eth-bob", group: "spend", role: "bob", mode: "wallet", label: "Send what is left of Bob's Ethereum key to your own address", note: "wallet-sweep.sh eth bob: REAL ETH goes to the payout address sealed in the swap file.", script: { from: "bin", name: "wallet-sweep.sh" }, args: ["eth", "bob"], timeout: 15 * MIN, result: /^eth-sweep-bob-\d+\.json$/ },
 ];
@@ -318,7 +322,7 @@ function listFiles(dir, re) {
 
 // A send that was mined and FAILED (receipt status 0): live.js prints "sent: H" before it waits, then "transaction H failed (status 0)" (RevertedTx) when the receipt says so.
 // Both lines with the same hash are needed: then the chain itself says nothing moved and only the fee was spent (rehearsal F5b: the page said "may have been sent").
-const ETH_SWEEP_SPENDS = new Set(["send-sweep-eth-alice", "send-sweep-eth-bob"]);
+const ETH_SWEEP_SPENDS = new Set(["send-sweep-token-alice", "send-sweep-token-bob", "send-sweep-eth-alice", "send-sweep-eth-bob"]);
 function minedFailedTx(text) {
   const t = String(text || "");
   const m = /\btransaction (0x[0-9a-fA-F]{64}) failed \(status 0\)/.exec(t);
@@ -369,7 +373,8 @@ class ActionRunner {
     this.autopilot = null; // lib/autopilot.js sets itself here; without it a spend started with meta.auto is refused
     this.firstSteps = null; // program mode: lib/firststeps.js (lib/swapset.js sets it): the setup chain, the check line and the watch under rule W
     this.sentCache = new Map(); // a helper's error file (path, time, size) -> the hash on its "sent:" line, or null
-    this.walletStatus = { alice: null, bob: null }; // the newest wallet-status.sh result of each role: { at_ms, ok, noid, eth, problems } (lib/walletrun.js parseWalletStatus); a restart forgets it
+    this.walletStatus = { alice: null, bob: null }; // the newest wallet-status.sh result of each role: { at_ms, ok, noid, eth, token, problems } (lib/walletrun.js parseWalletStatus); a restart forgets it
+    this.tokenZero = new Map(); // role -> { at_ms, dir }: live.js --token-only confirmed 0 ERC-20 tokens on the swap key
     this.walletPollMark = { alice: 0, bob: 0 };
     // A restart must not forget that a spend was started: rebuild the latches (the tick it ran on, the intent it served)
     // from the audit log. A start line without the markers latches by the wall clock of its own time instead.
@@ -666,7 +671,27 @@ class ActionRunner {
   }
 
   /** True when the spend may be offered in this run's mode: a wallet-only spend needs a clean wallet run. */
-  spendModeOk(spend) {
+  isErc20Swap(run) {
+    const eth = run && run.terms && run.terms.eth;
+    if (eth && (eth.asset === "USDT" || eth.asset === "USDC" || eth.token)) return true;
+    if (this.programMode && this.settingsSource) {
+      const l = this.settingsSource.load();
+      if (l.ok && l.settings && (l.settings.v === 2 || l.settings.eth_asset === "USDT" || l.settings.eth_asset === "USDC")) return true;
+    }
+    return false;
+  }
+
+  tokenSweptOrZero(role) {
+    const swept = !!this.walletMarker(`wallet-swept-token-${role}.marker`);
+    const z = this.tokenZero.get(role);
+    const zeroByDry = !!(z && z.dir === this.runFolder());
+    const zeroByAp = !!(this.autopilot && typeof this.autopilot.nothingLeftNow === "function" && this.autopilot.nothingLeftNow(`send-sweep-token-${role}`));
+    const zero = zeroByDry || zeroByAp;
+    return { swept, zero, ok: swept || zero };
+  }
+
+  spendModeOk(spend, run) {
+    if (spend.erc20Only === true && !this.isErc20Swap(run)) return false;
     if (!spend.walletOnly) return true;
     const wr = this.walletRun();
     return wr.use_swap_wallet === true && !wr.ambiguous;
@@ -949,6 +974,10 @@ class ActionRunner {
       const m = this.walletMarker("wallet-swept-noid.marker");
       return m ? `wallet-swept-noid.marker in this run folder (${m})` : null;
     }
+    if (spend.kind === "sweep_token") {
+      const m = this.walletMarker(`wallet-swept-token-${spend.role}.marker`);
+      return m ? `wallet-swept-token-${spend.role}.marker in this run folder (${m})` : null;
+    }
     if (spend.kind === "sweep_eth") {
       const m = this.walletMarker(`wallet-swept-eth-${spend.role}.marker`);
       return m ? `wallet-swept-eth-${spend.role}.marker in this run folder (${m})` : null;
@@ -987,14 +1016,15 @@ class ActionRunner {
     const tick = r && r.tick ? r.tick : null;
     const replaceTx = this.replaceTxFor(spend, run);
     const sentHash = this.sentHashFor(spend, run);
-    const relevant = this.spendModeOk(spend) && relevantFor(spend, tick, spend.replace ? replaceTx : sentHash);
+    const relevant = this.spendModeOk(spend, run) && relevantFor(spend, tick, spend.replace ? replaceTx : sentHash);
     let expectedDry = null;
     try {
       expectedDry = this.command(spend.dry, replaceTx, { newCap: spend.replace && this.programMode && this.dry.get(spend.id) ? this.dry.get(spend.id).newCap || null : null }).display;
     } catch {
       expectedDry = null;
     }
-    return { tick, relevant, replaceTx, gate: { run, nowMs, dry: this.dryFor(spend, run, replaceTx, nowMs), expectedDryCommand: expectedDry, latch: this.latchOf(spend.id), sentHash, wallet: this.walletCtx(spend), board: this.boardCtx(spend), ...this.programGateCtx(spend, run) } };
+    const tokenSweptOrZero = spend.kind === "sweep_eth" ? this.tokenSweptOrZero(spend.role).ok : undefined;
+    return { tick, relevant, replaceTx, gate: { run, nowMs, dry: this.dryFor(spend, run, replaceTx, nowMs), expectedDryCommand: expectedDry, latch: this.latchOf(spend.id), sentHash, tokenSweptOrZero, wallet: this.walletCtx(spend), board: this.boardCtx(spend), ...this.programGateCtx(spend, run) } };
   }
 
   /** What the gate needs to know about the latch of a spend id. */
@@ -1021,7 +1051,7 @@ class ActionRunner {
       const r = run && run.roles && run.roles[s.role];
       const tick = r && r.tick;
       const sentHash = this.sentHashFor(s, run);
-      const relevant = this.spendModeOk(s) && relevantFor(s, tick, s.replace ? this.replaceTxFor(s, run) : sentHash);
+      const relevant = this.spendModeOk(s, run) && relevantFor(s, tick, s.replace ? this.replaceTxFor(s, run) : sentHash);
       if (!relevant) {
         spends[s.id] = { id: s.id, kind: s.kind, role: s.role, label: s.label, replace: s.replace, relevant: false, statements_needed };
         continue;
@@ -1035,7 +1065,8 @@ class ActionRunner {
       } catch {
         expectedDry = null;
       }
-      const g = evaluateSpend(s, { run, nowMs, dry: dryRec, expectedDryCommand: expectedDry, requireTyped: false, latch: this.latchOf(s.id), sentHash, wallet: this.walletCtx(s), board: this.boardCtx(s), ...this.programGateCtx(s, run) });
+      const tokenSweptOrZero = s.kind === "sweep_eth" ? this.tokenSweptOrZero(s.role).ok : undefined;
+      const g = evaluateSpend(s, { run, nowMs, dry: dryRec, expectedDryCommand: expectedDry, requireTyped: false, latch: this.latchOf(s.id), sentHash, tokenSweptOrZero, wallet: this.walletCtx(s), board: this.boardCtx(s), ...this.programGateCtx(s, run) });
       // The typed text is the only reason that may be open in the preview: everything else is already decided.
       const plain = describeSpend(s, run && run.terms, run && run.roles && run.roles[s.role] && run.roles[s.role].tick, { wallet: !!this.walletCtx(s) });
       let cmd = null;
@@ -1131,6 +1162,7 @@ class ActionRunner {
               show: matches,
               noid: matches && role === "alice" ? st.noid : null,
               eth: matches ? st.eth : null,
+              token: matches && role === "bob" && st.token ? st.token : null,
             }
           : null,
       };
@@ -1141,7 +1173,13 @@ class ActionRunner {
       noid_payout: wr.noid_payout,
       eth_payout: wr.eth_payout,
       funded_marker: this.walletMarker("wallet-funded.marker"),
-      swept: { noid: this.walletMarker("wallet-swept-noid.marker"), eth_alice: this.walletMarker("wallet-swept-eth-alice.marker"), eth_bob: this.walletMarker("wallet-swept-eth-bob.marker") },
+      swept: {
+        noid: this.walletMarker("wallet-swept-noid.marker"),
+        token_alice: this.walletMarker("wallet-swept-token-alice.marker"),
+        token_bob: this.walletMarker("wallet-swept-token-bob.marker"),
+        eth_alice: this.walletMarker("wallet-swept-eth-alice.marker"),
+        eth_bob: this.walletMarker("wallet-swept-eth-bob.marker"),
+      },
       recovered_txid: !!this.recoveredTxid(),
       roles,
     };
@@ -1467,7 +1505,8 @@ class ActionRunner {
       aliceCheck = auto.aliceCheck === true;
     }
     const programGate = this.programGateCtx(spend, run);
-    const g = evaluateSpend(spend, { run, nowMs, dry, expectedDryCommand: expectedDry, typed: typedText, requireTyped: true, latch: this.latchOf(id), sentHash: this.sentHashFor(spend, run), statement, bobCheck, aliceCheck, wallet: this.walletCtx(spend), board: this.boardCtx(spend), ...programGate });
+    const tokState = spend.kind === "sweep_eth" ? this.tokenSweptOrZero(spend.role) : null;
+    const g = evaluateSpend(spend, { run, nowMs, dry, expectedDryCommand: expectedDry, typed: typedText, requireTyped: true, latch: this.latchOf(id), sentHash: this.sentHashFor(spend, run), tokenSweptOrZero: tokState ? tokState.ok : undefined, statement, bobCheck, aliceCheck, wallet: this.walletCtx(spend), board: this.boardCtx(spend), ...programGate });
     if (!g.ok) {
       this.audit.append({ action: id, role: spend.role, phase: "refused", result: "refused: " + g.reasons.map((r) => r.code).join(","), dry_hash: dry && dry.check ? dry.check.hash : null, detail: auto ? `auto=1; approval=${auto.approval}` : null });
       throw Object.assign(new Error("the gate refused this spend"), { status: 422, reasons: g.reasons });
@@ -1477,7 +1516,7 @@ class ActionRunner {
     const tick = run.roles[spend.role].tick;
     const latch = { tickNow: typeof tick.now === "number" ? tick.now : null, intentAt: tick.intent && tick.intent.intent && typeof tick.intent.intent.decided_at === "number" ? tick.intent.intent.decided_at : null };
     this.dry.delete(id); // a dry run authorizes one start
-    return this.launch(e, cmd, { ...meta, auto: undefined, autoApproval: auto ? auto.approval : null, aliceCheckRequired: programGate.aliceCheckRequired === true, role: spend.role, spend, run, replaceTx, nonceZeroReplace, dryHash: dry.check.hash, latch, newCap: capInfo ? capInfo.cap : null, approvedCap: capInfo ? capInfo.approved : null });
+    return this.launch(e, cmd, { ...meta, auto: undefined, autoApproval: auto ? auto.approval : null, aliceCheckRequired: programGate.aliceCheckRequired === true, tokenBalanceZero: !!(tokState && tokState.zero && !tokState.swept), role: spend.role, spend, run, replaceTx, nonceZeroReplace, dryHash: dry.check.hash, latch, newCap: capInfo ? capInfo.cap : null, approvedCap: capInfo ? capInfo.approved : null });
   }
 
   /**
@@ -1624,6 +1663,7 @@ class ActionRunner {
     if (meta.nonceZeroReplace === true) x.nonceZero = true;
     if (typeof meta.newCap === "string") x.newCap = meta.newCap;
     if (typeof meta.bundlePath === "string") x.bundlePath = meta.bundlePath;
+    if (meta.tokenBalanceZero === true) x.tokenBalanceZero = true;
     let p;
     try {
       p = Promise.resolve(this.executor.run(e, x));
@@ -1729,7 +1769,14 @@ class ActionRunner {
         // the step's own output carries only the head of live.js's stderr: the newest .err of the step is read whole as well
         let errs = "";
         // only this step's own stem: another step's .err in the same folder must never lend its lines (the independent read of 2026-11-26)
-        const ownErr = { "send-sweep-eth-alice": /^eth-sweep-alice-\d+\.err$/, "send-sweep-eth-bob": /^eth-sweep-bob-\d+\.err$/, "send-lock": /^eth-lock-\d+\.err$/, "send-refund-eth": /^eth-refund-\d+\.err$/ }[e.id] || null;
+        const ownErr = {
+          "send-sweep-token-alice": /^token-sweep-alice-\d+\.err$/,
+          "send-sweep-token-bob": /^token-sweep-bob-\d+\.err$/,
+          "send-sweep-eth-alice": /^eth-sweep-alice-\d+\.err$/,
+          "send-sweep-eth-bob": /^eth-sweep-bob-\d+\.err$/,
+          "send-lock": /^eth-lock-\d+\.err$/,
+          "send-refund-eth": /^eth-refund-\d+\.err$/,
+        }[e.id] || null;
         if (dir && ownErr) {
           const fresh = listFiles(dir, ownErr).filter((x) => x.mtimeMs >= startedMs - 5000).sort((a, b) => b.mtimeMs - a.mtimeMs);
           if (fresh.length) {
@@ -1804,11 +1851,30 @@ class ActionRunner {
     // an empty swap wallet: the tool's own refusal of the NOID sweep (exit 3 with its words). Nothing is left to send; the autopilot ends that sweep and the audit line says so.
     // a real sweep also needs the step's own "nothing was sent" reading, so a may-have-been-sent ending can never be called "nothing to sweep"
     if ((e.id === "dry-sweep-noid" || (e.id === "send-sweep-noid" && rec.nothing_sent === true)) && rec.ok === false && rec.exit_code === 3 && isNothingToSweep(`${stdout || ""}\n${stderr || ""}`)) rec.nothing_left = true;
+    // an ERC-20 key with 0 tokens left (e.g., Bob after Alice claimed, or Alice on an aborted swap): mark token sweep as nothing_left so ETH sweep can proceed cleanly
+    if (
+      (/^dry-sweep-token-(alice|bob)$/.test(e.id) || (/^send-sweep-token-(alice|bob)$/.test(e.id) && rec.nothing_sent === true)) &&
+      rec.ok === false &&
+      isNothingTokenToSweep(`${stdout || ""}\n${stderr || ""}`)
+    ) {
+      rec.nothing_left = true;
+      if (e.role === "alice" || e.role === "bob") this.tokenZero.set(e.role, { at_ms: this.now(), dir: this.runFolder() });
+    }
+    // an Ethereum key with only dust ETH left (does not exceed the transfer fee at the cap): mark ETH sweep as nothing_left so autopilot stops retrying and ERC-20 settlement can complete
+    if (
+      (/^dry-sweep-eth-(alice|bob)$/.test(e.id) || (/^send-sweep-eth-(alice|bob)$/.test(e.id) && rec.nothing_sent === true)) &&
+      rec.ok === false &&
+      isNothingEthToSweep(`${stdout || ""}\n${stderr || ""}`)
+    ) {
+      rec.nothing_left = true;
+    }
     if (/^wallet-status-(alice|bob)$/.test(e.id)) {
       // the deposit status: kept only as a fact of this process (a restart forgets it, and the gate then refuses until a new one is read)
       const role = e.id.slice("wallet-status-".length);
       const parsed = parseWalletStatus(String(stdout || ""), role);
-      this.walletStatus[role] = rec.ok && parsed.ok ? { at_ms: this.now(), ok: true, noid: parsed.noid, eth: parsed.eth, problems: [] } : { at_ms: this.now(), ok: false, noid: null, eth: null, problems: rec.ok ? parsed.problems : [rec.timed_out ? "the status helper timed out" : `the status helper failed (exit ${rec.exit_code})`].concat(parsed.problems.slice(0, 1)) };
+      this.walletStatus[role] = rec.ok && parsed.ok
+        ? { at_ms: this.now(), ok: true, noid: parsed.noid, eth: parsed.eth, token: parsed.token || null, problems: [] }
+        : { at_ms: this.now(), ok: false, noid: null, eth: null, token: null, problems: rec.ok ? parsed.problems : [rec.timed_out ? "the status helper timed out" : `the status helper failed (exit ${rec.exit_code})`].concat(parsed.problems.slice(0, 1)) };
     }
     if (e.group === "dry") {
       const spend = SPENDS[e.spend];

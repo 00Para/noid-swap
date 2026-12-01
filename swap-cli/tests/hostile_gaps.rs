@@ -65,6 +65,7 @@ fn hand_lock(s: &Scenario, sender: [u8; 20], receiver: [u8; 20], hashlock: [u8; 
         lock_id: compute_lock_id(&sender, &receiver, amount, &hashlock, t_reveal),
         sender,
         receiver,
+        token: None,
         amount_wei: amount,
         hashlock,
         timelock: t_reveal,
@@ -423,7 +424,7 @@ fn g4_the_first_tick_of_a_replayed_bundle_is_an_abort_not_a_lock() {
     let tip = s.world.borrow().tip;
     s.world.borrow_mut().advance_noid(d + 10 - tip);
     let bob = s.public.params.eth.bob_sender;
-    s.world.borrow_mut().word_locks_extra.push(WordLock { lock_id: [0xdd; 32], sender: bob, receiver: [0xa1; 20], amount_wei: 7, timelock: 1_700_000_000, block_number: 3 });
+    s.world.borrow_mut().word_locks_extra.push(WordLock { lock_id: [0xdd; 32], sender: bob, receiver: [0xa1; 20], token: None, amount_wei: 7, timelock: 1_700_000_000, block_number: 3 });
     let last = s.gates().bob_lock_by_min_window(d);
     let r = s.tick_bob();
     assert_eq!(r.events, vec!["abort"], "{r:?}");

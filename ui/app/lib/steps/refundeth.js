@@ -39,7 +39,9 @@ function refundEth(ctx, opts = {}) {
     const errPath = path.join(ctx.runDir, errName);
     const emitErr = path.join(ctx.runDir, emitName);
     S.emptyFile(ctx, emitErr);
-    const args = ["refund", "--swap", F, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...C.feeFlags(ctx.settings), ...S.replaceFlags(opts.replace)];
+    const isErc20 = ctx.settings.v === 2 || ctx.settings.eth_asset === "USDT" || ctx.settings.eth_asset === "USDC";
+    const erc20Flags = isErc20 ? ["--lock-kind", "poseidon_erc20", "--token", ctx.settings.eth_token] : [];
+    const args = ["refund", "--swap", F, "--key-stdin", "--chain-id", String(ctx.settings.chain_id), ...erc20Flags, ...C.feeFlags(ctx.settings), ...S.replaceFlags(opts.replace)];
     if (dry) args.push("--dry-run");
     st.sender = !dry;
     const res = await C.runPipeline(pctx, {

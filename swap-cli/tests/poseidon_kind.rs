@@ -416,7 +416,7 @@ fn ours(word: [u8; 32]) -> Held {
 }
 
 fn rule(word: [u8; 32]) -> LockDiscovery {
-    LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock: word }
+    LockDiscovery { sender: a20(BOB), receiver: a20(ALICE), hashlock: word, token: None }
 }
 
 fn claim_calldata(lock_id: &[u8; 32], preimage: &[u8; 32], extra: usize) -> Vec<u8> {
@@ -453,7 +453,7 @@ fn the_poseidon_word_check_asks_the_indexed_sender_topic_and_reports_only_bobs_o
     let mut want = vec![mine.id(), bob_again.id()];
     want.sort();
     assert_eq!(ids, want);
-    assert!(obs.word_locks.contains(&WordLock { lock_id: bob_again.id(), sender: a20(BOB), receiver: a20(STRANGER), amount_wei: 10u128.pow(16), timelock: 1_700_009_998, block_number: 13 }));
+    assert!(obs.word_locks.contains(&WordLock { lock_id: bob_again.id(), sender: a20(BOB), receiver: a20(STRANGER), token: None, amount_wei: 10u128.pow(16), timelock: 1_700_009_998, block_number: 13 }));
     // The check is ONE eth_getLogs over the whole range with the sender as indexed topic2 (the word is in the data, not a topic), never a
     // query for every Locked log.
     let scan_calls = sender_queries(&calls);
@@ -717,8 +717,8 @@ fn bob_never_locks_in_a_poseidon_swap_that_has_no_self_test_and_alice_takes_the_
 fn bob_does_not_lock_on_a_word_that_his_own_sender_already_locked_but_a_strangers_lock_only_makes_a_note() {
     let mut s = funded_bob_ready_to_lock();
     let bob = s.public.params.eth.bob_sender;
-    let by_bob = WordLock { lock_id: [0xdd; 32], sender: bob, receiver: [0x02; 20], amount_wei: 7, timelock: 1_800_000_000, block_number: 3 };
-    let by_stranger = WordLock { lock_id: [0xee; 32], sender: [0x01; 20], receiver: [0x02; 20], amount_wei: 7, timelock: 1_800_000_001, block_number: 4 };
+    let by_bob = WordLock { lock_id: [0xdd; 32], sender: bob, receiver: [0x02; 20], token: None, amount_wei: 7, timelock: 1_800_000_000, block_number: 3 };
+    let by_stranger = WordLock { lock_id: [0xee; 32], sender: [0x01; 20], receiver: [0x02; 20], token: None, amount_wei: 7, timelock: 1_800_000_001, block_number: 4 };
     s.world.borrow_mut().word_locks_extra.push(by_bob.clone());
     let r = s.tick_bob();
     assert_eq!(r.action.kind(), "wait", "{r:?}");
@@ -818,7 +818,7 @@ fn a_dropped_poseidon_lock_is_not_re_sent_while_an_earlier_lock_of_bobs_own_send
     let r = s.tick_bob();
     assert!(r.events.contains(&"eth_lock_dropped".to_string()), "{r:?}");
     let bob = s.public.params.eth.bob_sender;
-    s.world.borrow_mut().word_locks_extra.push(WordLock { lock_id: [0xdd; 32], sender: bob, receiver: [0x02; 20], amount_wei: 7, timelock: 1_800_000_000, block_number: 3 });
+    s.world.borrow_mut().word_locks_extra.push(WordLock { lock_id: [0xdd; 32], sender: bob, receiver: [0x02; 20], token: None, amount_wei: 7, timelock: 1_800_000_000, block_number: 3 });
     let r = s.tick_bob();
     assert_eq!(r.action.kind(), "wait", "{r:?}");
     assert!(r.notes.iter().any(|n| n.contains("not re-sending the lock")), "{:?}", r.notes);

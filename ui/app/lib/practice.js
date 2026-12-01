@@ -84,8 +84,14 @@ const isPracticeId = (v) => typeof v === "string" && v.startsWith(ID_PREFIX);
 function start(host, body, now) {
   const sc = body && typeof body.scenario === "string" ? body.scenario : "";
   const role = body && typeof body.role === "string" ? body.role : "";
+  let asset = "ETH";
+  if (body && body.asset !== undefined && body.asset !== null && body.asset !== "") {
+    const a = typeof body.asset === "string" ? body.asset.trim().toUpperCase() : "";
+    if (!T.ASSETS.includes(a)) throw new PracticeError(400, "asset must be ETH, USDT or USDC");
+    asset = a;
+  }
   const script = buildScript(sc, role); // refuses an unknown scenario or role
-  host.session = { id: newId(), scenario: sc, role, script, pos: 0, since: now, flags: { save_copy: false, save_invitation: false, post_offer: false, matched: false } };
+  host.session = { id: newId(), scenario: sc, role, asset, script, pos: 0, since: now, flags: { save_copy: false, save_invitation: false, post_offer: false, matched: false } };
   return view(host, now);
 }
 
@@ -130,10 +136,11 @@ function act(host, body, now) {
   }
   if (move === "choose_file" && !s.flags.save_invitation) throw new PracticeError(409, "Send Alice your invitation first: save it. She needs it to make her swap file.");
   if (move === "approve") {
-    const need = T.STATEMENTS[s.role];
+    const need = T.statementsFor(s.role, s.asset);
+    const fig = T.figFor(s.asset);
     const given = body.statements && typeof body.statements === "object" && !Array.isArray(body.statements) ? body.statements : {};
     if (!need.every((st) => given[st.id] === true)) throw new PracticeError(422, "Tick every statement first: the approval asks you to stand behind each one.");
-    if (norm(body.typed) !== norm(T.FIG.typed[s.role])) throw new PracticeError(422, `That is not the amount of your step. Type ${T.FIG.typed[s.role]}.`);
+    if (norm(body.typed) !== norm(fig.typed[s.role])) throw new PracticeError(422, `That is not the amount of your step. Type ${fig.typed[s.role]}.`);
   }
   if (move === "save_copy") s.flags.save_copy = true;
   else if (move === "save_invitation") s.flags.save_invitation = true;
@@ -171,13 +178,17 @@ function actionOf(s, e, txt) {
     return { kind: "invitation", save: { id: "save_invitation", label: "Save an invitation for Alice…", done: s.flags.save_invitation, note: "Practice: nothing is saved. A real swap saves a file that you send to Alice." }, offer: { id: "post_offer", label: "Post to the offers board…", done: s.flags.post_offer, note: "Practice: nothing is posted. A real offer goes to three public relays only when you confirm it, and the relays see your IP address." }, choose: { id: "choose_file", label: "Choose Alice's file…", note: "Practice: no file is opened. Alice's file is played for you." } };
   }
   if (e.id === "approve") {
-    const gives = role === "alice" ? T.FIG.noid : T.FIG.eth;
-    const gets = role === "alice" ? T.FIG.eth : T.FIG.noid;
-    return { kind: "approval", statements: T.STATEMENTS[role].map((st) => ({ id: st.id, text: st.text })), expected_typed: T.FIG.typed[role], gives, gets, button: { id: "approve", label: "Approve this swap" } };
+    const fig = T.figFor(s.asset);
+    const gives = role === "alice" ? fig.noid : fig.quote;
+    const gets = role === "alice" ? fig.quote : fig.noid;
+    return { kind: "approval", statements: T.statementsFor(role, s.asset).map((st) => ({ id: st.id, text: st.text })), expected_typed: fig.typed[role], gives, gets, button: { id: "approve", label: "Approve this swap" } };
   }
   if (e.id === "deposit") {
-    const gives = role === "alice" ? T.FIG.noid : T.FIG.eth;
-    return { kind: "deposit", amount: `${gives} and a little for fees`, button: { id: "deposited", label: "Pretend the deposit arrived" }, note: "Practice: there is no address and nothing to send. The program sees a real deposit by itself." };
+    const fig = T.figFor(s.asset);
+    const isErc20 = fig.asset === "USDT" || fig.asset === "USDC";
+    const gives = role === "alice" ? fig.noid : fig.quote;
+    const amount = role === "bob" && isErc20 ? `${gives} plus a little ETH for fees` : `${gives} and a little for fees`;
+    return { kind: "deposit", amount, button: { id: "deposited", label: "Pretend the deposit arrived" }, note: "Practice: there is no address and nothing to send. The program sees a real deposit by itself." };
   }
   void txt;
   return null;
@@ -185,8 +196,9 @@ function actionOf(s, e, txt) {
 
 function doneBlock(s) {
   const alice = s.role === "alice";
-  const g = alice ? { text: "10 NOID", num: "10", tic: "NOID", on: "for Bob, on Parano1d" } : { text: "0.001 ETH", num: "0.001", tic: "ETH", on: "paid to Alice on Ethereum" };
-  const r = alice ? { text: "0.001 ETH", num: "0.001", tic: "ETH", on: "sent to your own Ethereum address" } : { text: "10 NOID", num: "10", tic: "NOID", on: "sent to your own Parano1d address" };
+  const fig = T.figFor(s.asset);
+  const g = alice ? { text: "10 NOID", num: "10", tic: "NOID", on: "for Bob, on Parano1d" } : { text: fig.quote, num: fig.quote_num, tic: fig.asset, on: "paid to Alice on Ethereum" };
+  const r = alice ? { text: fig.quote, num: fig.quote_num, tic: fig.asset, on: "sent to your own Ethereum address" } : { text: "10 NOID", num: "10", tic: "NOID", on: "sent to your own Parano1d address" };
   return { gave: g, got: r, rows: [], note: "Practice: the amounts are made up. A real swap also lists the rate, the fees and the time here." };
 }
 
@@ -196,23 +208,26 @@ function view(host, now) {
   if (!s) return null;
   tickClock(s, now);
   const e = s.script[s.pos];
-  const txt = T.entryText({ kind: e.kind, id: e.id, role: s.role, scenario: s.scenario });
+  const asset = s.asset || "ETH";
+  const txt = T.entryText({ kind: e.kind, id: e.id, role: s.role, scenario: s.scenario, asset });
   const sc = T.SCENARIOS.find((x) => x.id === s.scenario);
   const act = e.acts.length > 0;
   const foot = { doing: act ? "Practice: your move." : "Practice: the program drives this step.", stopped: null, alert: false, read_age_s: null };
   const card = { kind: txt.kind, tone: txt.kind === "done" ? "done" : act ? "act" : null, stage: STAGE_AT[txt.kind], headline: txt.headline, status: txt.status, foot };
   if (txt.kind === "done") card.done = doneBlock(s);
-  const payload = demo.payloadFromSteps({ role: s.role, steps: s.script.map((x) => x.world), idx: s.pos, now });
+  const payload = demo.payloadFromSteps({ role: s.role, steps: s.script.map((x) => x.world), idx: s.pos, now, asset });
   // the synthetic run carries no clock the page could mistake for a real one: the practice's own wait is below
   const left = !act && !e.final ? Math.max(0, FAST_WAIT_S - (now - s.since)) : null;
+  const roleWords = T.rolesFor(asset);
   return {
     ok: true,
     practice: true,
     banner: BANNER,
     id: s.id,
+    asset,
     scenario: { id: sc.id, title: sc.title, text: sc[s.role] },
     role: s.role,
-    role_words: T.ROLES[s.role],
+    role_words: roleWords[s.role],
     position: { n: s.pos + 1, of: s.script.length },
     entry: { kind: e.kind, id: e.id, phase: e.phase },
     card,
@@ -220,7 +235,7 @@ function view(host, now) {
     wait: left === null ? null : { fast_s: FAST_WAIT_S, left_s: Math.ceil(left), real_text: txt.time },
     explain: { happened: txt.happened, real: txt.real, time: txt.time },
     finished: e.final === true,
-    summary: e.final ? { title: sc.title, lines: T.SUMMARY[s.scenario][s.role], more: "More can go wrong than this practice shows: a node that is not in sync, a short deposit, a reveal that is stuck. The Limits and risks card says which." } : null,
+    summary: e.final ? { title: sc.title, lines: T.summaryFor(s.scenario, s.role, asset), more: "More can go wrong than this practice shows: a node that is not in sync, a short deposit, a reveal that is stuck. The Limits and risks card says which." } : null,
     payload,
   };
 }
@@ -233,6 +248,7 @@ function get(host, now) {
     banner: BANNER,
     banner_long: T.BANNER_LONG,
     how: T.HOW_TEXT,
+    assets: [...T.ASSETS],
     scenarios: T.SCENARIOS.map((x) => ({ id: x.id, title: x.title, alice: x.alice, bob: x.bob })),
     roles: [
       { id: "alice", label: T.ROLES.alice },

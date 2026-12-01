@@ -164,6 +164,7 @@ fn make_other_lock(public: &swap_cli::swapfile::SwapPublic, time: u64) -> swap_c
         lock_id: swap_cli::watch::eth::compute_lock_id(&p.bob_sender, &p.alice_receiver, p.amount_wei + 1, &public.hashlock, t_reveal),
         sender: p.bob_sender,
         receiver: p.alice_receiver,
+        token: None,
         amount_wei: p.amount_wei + 1,
         hashlock: public.hashlock,
         timelock: t_reveal,

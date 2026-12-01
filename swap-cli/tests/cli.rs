@@ -628,6 +628,8 @@ fn l_low_6_tick_apply_records_reveal_sidecar_post_apply_when_lock_is_first_seen(
         contract: hex::decode("5fbdb2315678afecb367f032d93f642f64180aa3").unwrap().try_into().unwrap(),
         code_hash: Some(swap_cli::params::HTLC_CODE_HASH),
         lock_kind: swap_cli::secret::LockKind::Sha256,
+        asset: swap_cli::params::EthAsset::Eth,
+        token: None,
         amount_wei,
         alice_receiver,
         bob_sender,
