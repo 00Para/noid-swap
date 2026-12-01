@@ -477,3 +477,5 @@ pub fn try_compile_htlc_v2(
     let params = htlc_params(&hashlock, &receiver, &sender, timeout_height, max_fee);
     compile_htlc_v2_params(&params).map(|(opening, _)| opening)
 }
+
+pub mod mm_vault;

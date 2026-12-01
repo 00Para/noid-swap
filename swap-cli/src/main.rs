@@ -161,6 +161,10 @@ const USAGE: &str = "usage:
                      [--dry-run] [--intent-out FILE] [--passphrase-file FILE | --passphrase-env VAR]
                      [--wallet FILE] [--to ADDR] [--ignore-rotation-guard]
                      [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--allow-plain-http]
+  swap-cli noid-preflight (--noid-rpc URL | --noid-fixture FILE) [...]     (Parano1d contract protocol, v2.1 maturity, sync, P2P, and chain preflight; run with -h for flags)
+  swap-cli noid-receipt watch|list|export|verify|import [...]              (portable Parano1d contract receipts and `.noid-receipt.json` archives; run with -h for flags)
+  swap-cli proof-pool status|add|pop-check|prune [...]                     (encrypted pre-proved equivalence proof pool with T9 anti-reuse; run with -h for flags)
+  swap-cli noid-mempool-diag [...]                                         (secondary non-authoritative contract mempool propagation diagnostic; run with -h for flags)
   --transport tcp   built-in http:// client (default; no TLS)
   --transport curl  spawn curl (default /mnt/c/Windows/System32/curl.exe in WSL, else `curl`); also https://
   Plain http:// is accepted only to 127.0.0.1, localhost or [::1]; any other host needs https:// with --transport curl, or --allow-plain-http.
@@ -218,6 +222,9 @@ fn run(args: &[String]) -> Res<()> {
     let Some(cmd) = args.first() else {
         return Err(USAGE.into());
     };
+    if let Some(res) = run_parano1d_ext(cmd, &args[1..]) {
+        return res;
+    }
     let (positional, flags) = parse_flags(&args[1..])?;
     match cmd.as_str() {
         "new-alice" => new_alice(&flags),
@@ -4668,6 +4675,12 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- parano1d_ext subcommands
+
+fn run_parano1d_ext(cmd: &str, rest: &[String]) -> Option<Res<()>> {
+    swap_cli::parano1d_ext::cli::try_run(cmd, rest)
 }
 
 #[cfg(test)]
