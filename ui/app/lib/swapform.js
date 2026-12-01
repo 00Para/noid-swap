@@ -40,11 +40,11 @@ const PINNED_CONTRACT = Object.freeze({ sepolia: "0x48Ce4D6cf3c175737532017e82B9
 const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "b9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
 const HTLC_POSEIDON_ERC20_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_CODE_HASH_HEX}`;
 const ERC20_MAINNET_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
-// Pinned ERC-20 HTLC contracts: production stays null (fail-closed) until mainnet deployment; sepolia is pinned to the deployed Sepolia HTLCPoseidonERC20; rehearsal is supplied per deploy and verified by code hash.
+// Pinned ERC-20 HTLC contracts: production is pinned to the deployed Ethereum mainnet HTLCPoseidonERC20; sepolia is pinned to the deployed Sepolia HTLCPoseidonERC20; rehearsal is supplied per deploy and verified by code hash.
 const PINNED_ERC20_CONTRACT = Object.freeze({
   sepolia: "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33",
   rehearsal: null,
-  production: null,
+  production: "0x921f6A054D99cAf681D74Ca1508476B914F98507",
 });
 
 const ASSETS = Object.freeze(["ETH", "USDT", "USDC"]);

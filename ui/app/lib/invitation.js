@@ -156,6 +156,9 @@ function parse(text) {
     if (o.contract.toLowerCase() === o.token.toLowerCase()) return no(WORDS.value("contract"));
     const nativePin = PINNED_CONTRACT[profile];
     if (nativePin && o.contract.toLowerCase() === nativePin.toLowerCase()) return no(WORDS.value("contract"));
+    if (profile === "production" && o.contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) {
+      return no(WORDS.value("contract"));
+    }
     if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
     if (!TOKEN_UNITS.test(o.token_amount)) return no(WORDS.value("token_amount"));
     if (noidAddressProblem(o.bob_noid)) return no(WORDS.value("bob_noid"));

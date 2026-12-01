@@ -13,9 +13,9 @@ Documentation: https://00para.github.io/noid-swap-docs/
 
 **What's new in 0.3.0:**
 
-- Bridge-free **NOID ↔ USDT** and **NOID ↔ USDC** ERC-20 atomic swaps alongside **NOID ↔ ETH**, backed by the immutable `HTLCPoseidonERC20` contract (allowlisted USDT/USDC only, no HTLC admin key, pinned runtime code hash `0xb9237752…d624`, EIP-8037/Glamsterdam claim gas ceilings).
-- Deployed and Sourcify exact-matched on **Sepolia** (`0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`, MockUSDT `0x1adE36a1905c705CE492c4889c0509D4F2e64467`, live end-to-end canary verified); **Ethereum mainnet ERC-20 stays fail-closed** until `HTLCPoseidonERC20` is deployed and pinned on mainnet.
-- Per-swap ERC-20 caps: up to **2,500 USDT** or **2,500 USDC** on mainnet (once deployed), and **25 USDT** or **25 USDC** on Sepolia; explicit Tether/Circle issuer freeze/blacklist/upgrade & depeg risk disclosure, Bob dual-funding (tokens + ETH gas), and strict ERC-20-before-ETH sweeps.
+- Bridge-free **NOID ↔ USDT** and **NOID ↔ USDC** ERC-20 atomic swaps alongside **NOID ↔ ETH**, backed by the immutable `HTLCPoseidonERC20` contract (allowlisted USDT/USDC only, no HTLC admin key, pinned runtime code hash `0xb9237752…d624`, EIP-8037/Glamsterdam claim gas ceilings: `MIN_CLAIM_GAS = 1,050,000`, `RECOMMENDED_CLAIM_GAS_LIMIT = 1,250,000`).
+- Deployed, pinned, and Sourcify `exact_match`-verified on **Ethereum mainnet** (`0x921f6A054D99cAf681D74Ca1508476B914F98507`, deployed 2026-12-01, block `26,537,894`, code hash `0xb9237752…d624`) and on **Sepolia** (`0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`, MockUSDT `0x1adE36a1905c705CE492c4889c0509D4F2e64467`, live end-to-end canary verified).
+- Per-swap ERC-20 caps: up to **2,500 USDT** or **2,500 USDC** on mainnet, and **25 USDT** or **25 USDC** on Sepolia; explicit Tether/Circle issuer freeze/blacklist/upgrade & depeg risk disclosure, Bob dual-funding (tokens + ETH gas), and strict ERC-20-before-ETH sweeps.
 - Self-hosted Inter body + Space Grotesk display typography split in the desktop UI.
 
 **What's new in 0.2.1:** a "Post an offer" button on the start page, and Withdraw offer now asks the relays to delete the offer.
@@ -112,11 +112,9 @@ contract.
 Ethereum mainnet is open only in the desktop program and only within the caps. The terminal console, the offer board, contract
 version 2, the stock-wallet variant and the SHA-256 lock stay test-only. Why a swap runs this way is below.
 
-**The Ethereum contract on mainnet** is `0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70` (deployed 2026-11-20 from a key used for
-nothing else). It has no owner, no admin key, no pause, no upgrade and no fee. Its source is verified on Sourcify (exact match:
-the code on the chain is what [`eth/contracts/HTLCPoseidonV2.sol`](eth/contracts/HTLCPoseidonV2.sol) compiles to), and its code
-hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3` is compiled into the swap tool, which refuses a
-contract with any other code.
+**The Ethereum contracts on mainnet** (both deployed from single-use keys, with no owner, no admin key, no pause, no upgrade and no fee; both verified on Sourcify as `exact_match`, and both code hashes compiled into the swap tool, which refuses a contract with any other code):
+- **ETH (`HTLCPoseidonV2`)**: `0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70` (deployed 2026-11-20; [`eth/contracts/HTLCPoseidonV2.sol`](eth/contracts/HTLCPoseidonV2.sol); code hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`). On Sepolia: `0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF`.
+- **USDT / USDC (`HTLCPoseidonERC20`)**: `0x921f6A054D99cAf681D74Ca1508476B914F98507` (deployed 2026-12-01, block `26,537,894`, tx `0xc8393496e992ebbec3bf27a05544e6aab0c7e6ce0c6c713a5baa408be2787f74`; [`eth/contracts/HTLCPoseidonERC20.sol`](eth/contracts/HTLCPoseidonERC20.sol); Sourcify `exact_match` at [repo.sourcify.dev](https://repo.sourcify.dev/1/0x921f6A054D99cAf681D74Ca1508476B914F98507); code hash `0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624`; allowlisted mainnet tokens USDT `0xdAC17F958D2ee523a2206206994597C13D831ec7` and USDC `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`). On Sepolia: `0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`.
 
 ## Back up a swap, and restore it
 
@@ -157,10 +155,11 @@ Full design: [`docs/protocol-design.md`](docs/protocol-design.md).
 
 ## What it is not
 
-Not a bridge, no wrapped NOID, nobody holds anybody's coins. Pairwise trades only: NOID against ETH (the only pair the swap tool runs
-today) or, by design, against BTC (the Bitcoin library exists and is tested, nothing has been broadcast on signet). An ERC-20
-contract exists (`eth/contracts/HTLCERC20.sol`) but the tool does not support it: a token that can block or fail a payout would
-publish the secret without paying, so an ERC-20 swap would need a vetted token list first. Not a market: the two people find each
+Not a bridge, no wrapped NOID, nobody holds anybody's coins. Pairwise trades only: NOID against ETH, USDT, or USDC (allowlisted
+only via `eth/contracts/HTLCPoseidonERC20.sol`; arbitrary ERC-20 tokens and the legacy `eth/contracts/HTLCERC20.sol` are refused,
+because a token that blocks or fails a payout could publish the secret without paying, and even USDT/USDC carry Tether/Circle
+freeze/blacklist/upgrade risk), or, by design, against BTC (the Bitcoin library exists and is tested, nothing has been broadcast on
+signet). Not a market: the two people find each
 other and agree on a price elsewhere. The program does not set a price. The offer board (offers over Nostr relays) is a private test
 board by invitation and is refused on mainnet.
 

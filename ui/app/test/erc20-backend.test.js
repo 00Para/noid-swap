@@ -72,9 +72,31 @@ const MAINNET_USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
 const REHEARSAL_USDT = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 const REHEARSAL_USDC = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 const SEPOLIA_ERC20_HTLC = "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33";
+const MAINNET_ERC20_HTLC = "0x921f6A054D99cAf681D74Ca1508476B914F98507";
 const SEPOLIA_NATIVE_HTLC = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
 const MAINNET_NATIVE_HTLC = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
 const ERC20_CODE_HASH = "0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
+
+function baseMainnetErc20Run(overrides = {}) {
+  const asset = overrides.eth_asset || "USDT";
+  const token = overrides.eth_token !== undefined ? overrides.eth_token : asset === "USDC" ? MAINNET_USDC : MAINNET_USDT;
+  return baseSepoliaErc20Run({
+    profile: "production",
+    chain_id: 1,
+    contract: MAINNET_ERC20_HTLC,
+    eth_asset: asset,
+    eth_token: token,
+    eth_token_amount: "100000000",
+    single_node_ok: false,
+    noid_rpc: "http://127.0.0.1:28445",
+    noid_rpc2: "http://127.0.0.1:28446",
+    eth_rpc: "https://eth1.example",
+    eth_rpc2: "https://eth2.example",
+    gas_price_gwei: "1",
+    priority_fee_gwei: "0.05",
+    ...overrides,
+  });
+}
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "no1d-erc20-"));
 
@@ -129,10 +151,19 @@ test("frozen cross-track ERC-20 constants, allowlists, caps, issuers, and toolha
   assert.equal(swapform.HTLC_POSEIDON_ERC20_CODE_HASH_HEX, ERC20_CODE_HASH.slice(2));
   assert.deepEqual([...swapform.ASSETS], ["ETH", "USDT", "USDC"], "USDT listed before USDC");
   assert.deepEqual([...swapform.ERC20_ASSETS], ["USDT", "USDC"]);
-  assert.equal(swapform.PINNED_ERC20_CONTRACT.production, null, "mainnet ERC-20 HTLC fails closed until deployed");
+  assert.equal(swapform.PINNED_ERC20_CONTRACT.production, MAINNET_ERC20_HTLC, "mainnet ERC-20 HTLC is pinned to deployed contract");
   assert.equal(swapform.PINNED_ERC20_CONTRACT.sepolia, SEPOLIA_ERC20_HTLC);
   assert.equal(swapform.PINNED_ERC20_CONTRACT.rehearsal, null);
   assert.equal(swapform.ERC20_MAINNET_UNDEPLOYED_MSG, "ERC-20 mainnet HTLC is not yet deployed");
+  for (const asset of ["USDT", "USDC"]) {
+    assert.equal(swapform.ASSET_SPECS.production[asset].pinnedContract, MAINNET_ERC20_HTLC);
+    assert.equal(swapform.programPinFor("production", {}, asset), MAINNET_ERC20_HTLC);
+    assert.equal(
+      swapform.programPinFor("production", { board: { pinned_htlc_erc20: { "1": MAINNET_FAKE_CONTRACT } } }, asset),
+      MAINNET_ERC20_HTLC,
+      `production ${asset} pin cannot be overridden by settings`,
+    );
+  }
 
   // Allowlisted EIP-55 addresses, caps, issuers
   assert.equal(swapform.ASSET_SPECS.production.USDT.token, MAINNET_USDT);
@@ -235,27 +266,69 @@ test("no1dinv1: v: 2 invitations build/parse/encodeCode/parseCode + byte-for-byt
     }
   }
 
-  // Mainnet fail-closed on build()
-  assert.throws(
-    () =>
-      invitation.build(
-        {
-          v: 2,
-          role: "bob",
-          profile: "production",
-          eth_asset: "USDT",
-          eth_token: MAINNET_USDT,
-          eth_token_amount: "1000000",
-          amount_micronoid: "1000000",
-          amount_wei: "0",
-          contract: MAINNET_FAKE_CONTRACT,
-          contract_version: 1,
-          bob_noid: BOB_NOID,
-        },
-        BOB_ETH,
-      ),
-    /ERC-20 mainnet HTLC is not yet deployed/,
-  );
+  // Mainnet v: 2 USDT/USDC accept the pinned mainnet ERC-20 HTLC within 2,500 caps
+  for (const [asset, token] of [["USDT", MAINNET_USDT], ["USDC", MAINNET_USDC]]) {
+    const mSettings = runsettings.newSettings(baseMainnetErc20Run({ eth_asset: asset, eth_token: token, eth_token_amount: "2500000000" }));
+    const mJson = invitation.build(mSettings, BOB_ETH);
+    const mParsed = invitation.parse(mJson);
+    assert.equal(mParsed.ok, true, JSON.stringify(mParsed));
+    assert.equal(mParsed.fields.profile, "production");
+    assert.equal(mParsed.fields.eth_asset, asset);
+    assert.equal(mParsed.fields.eth_token, token);
+    assert.equal(mParsed.fields.contract, MAINNET_ERC20_HTLC);
+    assert.equal(mParsed.fields.token_amount, "2500");
+
+    const mCode = invitation.encodeCode(mSettings, BOB_ETH);
+    assert.ok(mCode.startsWith("no1dinv1:"));
+    const mDecoded = invitation.parseCode(mCode);
+    assert.equal(mDecoded.ok, true, JSON.stringify(mDecoded));
+    assert.deepEqual(mDecoded.fields, mParsed.fields);
+
+    const codecPath = process.env.NOID_SITE_REPO
+      ? path.join(path.resolve(process.env.NOID_SITE_REPO), "js", "invite-codec.js")
+      : null;
+    if (codecPath && fs.existsSync(codecPath)) {
+      const codec = await import(pathToFileURL(codecPath).href);
+      const fromCodec = codec.encodeInvite({
+        network: "mainnet",
+        asset,
+        token,
+        contract: MAINNET_ERC20_HTLC,
+        contract_version: 1,
+        noid_micronoid: "10000000",
+        token_amount: "2500000000",
+        bob_noid: BOB_NOID,
+        bob_eth: BOB_ETH,
+      });
+      assert.equal(fromCodec.ok, true);
+      assert.equal(fromCodec.code, mCode, `mainnet ${asset}: no1dinv1: v2 code matches invite-codec.js byte-for-byte`);
+    }
+  }
+
+  // Mainnet v: 2 build() refuses unpinned/wrong contracts
+  for (const badContract of [MAINNET_FAKE_CONTRACT, BOB_ETH, MAINNET_NATIVE_HTLC, SEPOLIA_ERC20_HTLC, MAINNET_USDT]) {
+    assert.throws(
+      () =>
+        invitation.build(
+          {
+            v: 2,
+            role: "bob",
+            profile: "production",
+            eth_asset: "USDT",
+            eth_token: MAINNET_USDT,
+            eth_token_amount: "1000000",
+            amount_micronoid: "1000000",
+            amount_wei: "0",
+            contract: badContract,
+            contract_version: 1,
+            bob_noid: BOB_NOID,
+          },
+          BOB_ETH,
+        ),
+      /contract/,
+      `mainnet build() must refuse unpinned/wrong contract ${badContract}`,
+    );
+  }
 
   // Structural & adversarial rejections on parse()
   const baseV2 = () => ({
@@ -287,15 +360,20 @@ test("no1dinv1: v: 2 invitations build/parse/encodeCode/parseCode + byte-for-byt
   reject({ ...baseV2(), bob_eth: SEPOLIA_ERC20_HTLC }, "bob_eth === contract");
   reject({ ...baseV2(), token_amount: "25000001" }, "over sepolia cap");
   reject({ ...baseV2(), token_amount: "0" }, "zero token_amount");
-  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: MAINNET_FAKE_CONTRACT, contract_version: 2 }, "mainnet contract_version 2");
-  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: MAINNET_FAKE_CONTRACT, token_amount: "2500000001" }, "over mainnet cap");
+  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: MAINNET_FAKE_CONTRACT }, "mainnet unpinned fake contract");
+  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: "0x5555555555555555555555555555555555555555" }, "mainnet unpinned arbitrary contract");
+  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: MAINNET_NATIVE_HTLC }, "mainnet native ETH contract");
+  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: SEPOLIA_ERC20_HTLC }, "mainnet using Sepolia ERC-20 contract");
+  reject({ ...baseV2(), network: "mainnet", token: SEPOLIA_USDT, contract: MAINNET_ERC20_HTLC }, "mainnet with Sepolia token");
+  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: MAINNET_ERC20_HTLC, contract_version: 2 }, "mainnet contract_version 2");
+  reject({ ...baseV2(), network: "mainnet", token: MAINNET_USDT, contract: MAINNET_ERC20_HTLC, token_amount: "2500000001" }, "over mainnet cap");
 });
 
 // =================================================================================================
 // 3. run.json v: 1 backward compatibility & v: 2 ERC-20 + config.termsFrom
 // =================================================================================================
 
-test("run.json v: 1 backward compat + v: 2 ERC-20 schema, FIXED_AFTER_CREATE, canonicalBytes, fail-closed mainnet", () => {
+test("run.json v: 1 backward compat + v: 2 ERC-20 schema, FIXED_AFTER_CREATE, canonicalBytes, mainnet pin enforcement", () => {
   const dir = tmp();
   // v1 native ETH stays exact 33 keys
   const v1 = runsettings.newSettings({
@@ -360,23 +438,34 @@ test("run.json v: 1 backward compat + v: 2 ERC-20 schema, FIXED_AFTER_CREATE, ca
   assert.throws(() => runsettings.newSettings(baseSepoliaErc20Run({ contract: SEPOLIA_NATIVE_HTLC })), /native ETH/);
   assert.throws(() => runsettings.newSettings(baseSepoliaErc20Run({ contract: SEPOLIA_USDT })), /token/);
   assert.throws(() => runsettings.newSettings(baseSepoliaErc20Run({ eth_token_amount: "25000001" })), /cap|most/i);
-  assert.throws(
-    () =>
-      runsettings.newSettings(
-        baseSepoliaErc20Run({
-          profile: "production",
-          chain_id: 1,
-          contract: MAINNET_FAKE_CONTRACT,
-          eth_token: MAINNET_USDT,
-          single_node_ok: false,
-          noid_rpc2: "http://127.0.0.1:28446",
-          eth_rpc2: "https://eth2.example",
-          gas_price_gwei: "1",
-          priority_fee_gwei: "0.05",
-        }),
-      ),
-    /ERC-20 mainnet HTLC is not yet deployed/,
-  );
+  // Mainnet v2 accepts pinned mainnet ERC-20 HTLC and valid USDT/USDC within 2,500 caps
+  for (const [asset, token] of [["USDT", MAINNET_USDT], ["USDC", MAINNET_USDC]]) {
+    const mRun = runsettings.newSettings(baseMainnetErc20Run({ eth_asset: asset, eth_token: token, eth_token_amount: "2500000000" }));
+    assert.equal(mRun.v, 2);
+    assert.equal(mRun.profile, "production");
+    assert.equal(mRun.chain_id, 1);
+    assert.equal(mRun.contract, MAINNET_ERC20_HTLC);
+    assert.equal(mRun.eth_asset, asset);
+    assert.equal(mRun.eth_token, token);
+    assert.equal(mRun.eth_token_amount, "2500000000");
+    assert.equal(mRun.amount_wei, "0");
+    const mDir = tmp();
+    runsettings.write(mDir, mRun, { create: true });
+    assert.deepEqual(runsettings.load(mDir), mRun);
+  }
+
+  // Mainnet v2 still refuses unpinned/wrong contracts, wrong tokens, and over-cap amounts
+  for (const badContract of [MAINNET_FAKE_CONTRACT, "0x5555555555555555555555555555555555555555", SEPOLIA_ERC20_HTLC]) {
+    assert.throws(
+      () => runsettings.newSettings(baseMainnetErc20Run({ contract: badContract })),
+      /must be the pinned mainnet ERC-20 HTLC contract/,
+      `mainnet runsettings must refuse unpinned contract ${badContract}`,
+    );
+  }
+  assert.throws(() => runsettings.newSettings(baseMainnetErc20Run({ contract: MAINNET_NATIVE_HTLC })), /native ETH|pinned mainnet ERC-20/);
+  assert.throws(() => runsettings.newSettings(baseMainnetErc20Run({ contract: MAINNET_USDT })), /token|pinned mainnet ERC-20/);
+  assert.throws(() => runsettings.newSettings(baseMainnetErc20Run({ eth_token: SEPOLIA_USDT })), /allowlisted/);
+  assert.throws(() => runsettings.newSettings(baseMainnetErc20Run({ eth_token_amount: "2500000001" })), /cap|most/i);
 
   // config.termsFrom(object, bundle) forwards eth.asset, eth.token, eth.token_decimals, eth.token_amount
   const tEth = termsFrom(null, {
@@ -419,7 +508,7 @@ test("run.json v: 1 backward compat + v: 2 ERC-20 schema, FIXED_AFTER_CREATE, ca
 // 4. offerpost.js v: 2
 // =================================================================================================
 
-test("offerpost.js supports v: 2 USDT/USDC preview & fails closed on mainnet undeployed ERC-20", () => {
+test("offerpost.js supports v: 2 USDT/USDC preview on Sepolia & mainnet and refuses unpinned contracts", () => {
   const s = runsettings.newSettings(baseSepoliaErc20Run({ eth_asset: "USDT", eth_token: SEPOLIA_USDT, eth_token_amount: "25000000" }));
   const code = invitation.encodeCode(s, BOB_ETH);
   const pv = offerpost.previewOf({ code, note: "Test USDT offer" });
@@ -429,21 +518,50 @@ test("offerpost.js supports v: 2 USDT/USDC preview & fails closed on mainnet und
   assert.ok(pv.lines.some((r) => r.k === "You give" && r.v === "25 USDT"), JSON.stringify(pv.lines));
   assert.ok(pv.lines.some((r) => r.k === "Token" && r.v.includes(SEPOLIA_USDT)), JSON.stringify(pv.lines));
 
-  // Mainnet ERC-20 offer fails closed with exact message
-  const mainnetV2Json = JSON.stringify({
+  // Mainnet ERC-20 offers accept pinned mainnet contract (both USDT and USDC within 2,500 cap)
+  for (const [asset, token] of [["USDT", MAINNET_USDT], ["USDC", MAINNET_USDC]]) {
+    const ms = runsettings.newSettings(baseMainnetErc20Run({ eth_asset: asset, eth_token: token, eth_token_amount: "100000000" }));
+    const mCode = invitation.encodeCode(ms, BOB_ETH);
+    const mpv = offerpost.previewOf({ code: mCode, note: `Mainnet ${asset} offer` });
+    assert.equal(mpv.network, "mainnet");
+    assert.equal(mpv.asset, asset);
+    assert.equal(mpv.token, token);
+    assert.ok(mpv.lines.some((r) => r.k === "You give" && r.v === `100 ${asset}`), JSON.stringify(mpv.lines));
+    assert.ok(mpv.lines.some((r) => r.k === "Token" && r.v.includes(token)), JSON.stringify(mpv.lines));
+    assert.ok(mpv.lines.some((r) => r.k === "Contract" && r.v === MAINNET_ERC20_HTLC), JSON.stringify(mpv.lines));
+  }
+
+  // Mainnet ERC-20 offers refuse unpinned/wrong contracts, wrong tokens, and over-cap amounts
+  for (const badContract of [MAINNET_FAKE_CONTRACT, MAINNET_NATIVE_HTLC, SEPOLIA_ERC20_HTLC]) {
+    const badJson = JSON.stringify({
+      kind: "no1d-swap-invitation",
+      v: 2,
+      network: "mainnet",
+      asset: "USDC",
+      token: MAINNET_USDC,
+      contract: badContract,
+      contract_version: 1,
+      noid_micronoid: "10000000",
+      token_amount: "100000000",
+      bob_noid: BOB_NOID,
+      bob_eth: BOB_ETH,
+    });
+    assert.throws(() => offerpost.previewOf({ code: badJson }), /contract|pinned/i, `offerpost must refuse ${badContract}`);
+  }
+  const overCapMainnet = JSON.stringify({
     kind: "no1d-swap-invitation",
     v: 2,
     network: "mainnet",
     asset: "USDC",
     token: MAINNET_USDC,
-    contract: MAINNET_FAKE_CONTRACT,
+    contract: MAINNET_ERC20_HTLC,
     contract_version: 1,
     noid_micronoid: "10000000",
-    token_amount: "100000000",
+    token_amount: "2500000001",
     bob_noid: BOB_NOID,
     bob_eth: BOB_ETH,
   });
-  assert.throws(() => offerpost.previewOf({ code: mainnetV2Json }), /ERC-20 mainnet HTLC is not yet deployed/);
+  assert.throws(() => offerpost.previewOf({ code: overCapMainnet }), /limit/i);
 });
 
 // =================================================================================================
@@ -1252,12 +1370,12 @@ test("viewmodel.js exposes asset, token, issuer, quote_amount, Bob holder label,
   assert.ok(v.receipts.some((r) => r.label === "approve result" && r.value === "0x" + "ab".repeat(32)));
 });
 
-test("server.js + swapset.js: formProfileView exposes per-asset specs, POST /api/newswap creates v2 Sepolia USDT/USDC & refuses mainnet ERC-20", async () => {
+test("server.js + swapset.js: formProfileView exposes per-asset specs, POST /api/newswap creates v2 Sepolia & mainnet USDT/USDC & refuses unpinned mainnet contracts", async () => {
   const env = makeEnv();
   try {
     const { srv, api } = await env.start();
 
-    // 1. GET /api/program exposes form.assets + form.profiles.*.assets (USDT before USDC, mainnet ERC-20 undeployed)
+    // 1. GET /api/program exposes form.assets + form.profiles.*.assets (USDT before USDC, mainnet ERC-20 deployed & pinned)
     const prog = await api("GET", "/api/program");
     assert.equal(prog.status, 200);
     assert.deepEqual(prog.body.form.assets, ["ETH", "USDT", "USDC"]);
@@ -1269,10 +1387,12 @@ test("server.js + swapset.js: formProfileView exposes per-asset specs, POST /api
       assert.equal(a.USDT.decimals, 6);
       assert.equal(a.ETH.decimals, 18);
     }
-    assert.equal(prog.body.form.profiles.production.assets.USDT.deployed, false);
-    assert.equal(prog.body.form.profiles.production.assets.USDT.contract, null);
-    assert.equal(prog.body.form.profiles.production.assets.USDC.deployed, false);
-    assert.equal(prog.body.form.profiles.production.assets.USDC.contract, null);
+    assert.equal(prog.body.form.profiles.production.assets.USDT.deployed, true);
+    assert.equal(prog.body.form.profiles.production.assets.USDT.contract, MAINNET_ERC20_HTLC);
+    assert.equal(prog.body.form.profiles.production.assets.USDT.token, MAINNET_USDT);
+    assert.equal(prog.body.form.profiles.production.assets.USDC.deployed, true);
+    assert.equal(prog.body.form.profiles.production.assets.USDC.contract, MAINNET_ERC20_HTLC);
+    assert.equal(prog.body.form.profiles.production.assets.USDC.token, MAINNET_USDC);
     assert.equal(prog.body.form.profiles.sepolia.assets.USDT.deployed, true);
     assert.equal(prog.body.form.profiles.sepolia.assets.USDT.contract, SEPOLIA_ERC20_HTLC);
 
@@ -1329,23 +1449,106 @@ test("server.js + swapset.js: formProfileView exposes per-asset specs, POST /api
     fs.writeFileSync(path.join(swap.dir, "wallet-swept-token-bob.marker"), "2026-11-30T09:59:00Z\n");
     assert.equal(srv.swapSet.isEndedAndSwept(swap, doneTick), true);
 
-    // 3. POST /api/newswap refuses mainnet ERC-20 fail-closed with exact message
-    const refused = await api("POST", "/api/newswap", {
+    // 3. POST /api/newswap accepts mainnet ERC-20 (USDT & USDC) with pinned mainnet contract within 2,500 cap
+    for (const [asset, expectedToken] of [["USDC", MAINNET_USDC], ["USDT", MAINNET_USDT]]) {
+      const createdMainnet = await api("POST", "/api/newswap", {
+        fields: {
+          role: "bob",
+          profile: "production",
+          contract_version: 1,
+          eth_asset: asset,
+          noid_amount: "100",
+          token_amount: "2500",
+          contract: MAINNET_ERC20_HTLC,
+          bob_noid: BOB_NOID,
+          eth_payout: BOB_ETH,
+          single_node_ok: false,
+        },
+      });
+      assert.equal(createdMainnet.status, 200, JSON.stringify(createdMainnet.body));
+      const mSwap = srv.swapSet.get(createdMainnet.body.swap);
+      const mLoaded = mSwap.settingsSource.load().settings;
+      assert.equal(mLoaded.v, 2);
+      assert.equal(mLoaded.profile, "production");
+      assert.equal(mLoaded.chain_id, 1);
+      assert.equal(mLoaded.contract, MAINNET_ERC20_HTLC);
+      assert.equal(mLoaded.eth_asset, asset);
+      assert.equal(mLoaded.eth_token, expectedToken);
+      assert.equal(mLoaded.eth_token_amount, "2500000000");
+      assert.equal(mLoaded.amount_wei, "0");
+    }
+
+    // 4. POST /api/newswap refuses unpinned/wrong contracts, wrong tokens, and over-cap amounts on mainnet ERC-20
+    for (const badContract of [MAINNET_FAKE_CONTRACT, "0x5555555555555555555555555555555555555555", SEPOLIA_ERC20_HTLC]) {
+      const refused = await api("POST", "/api/newswap", {
+        fields: {
+          role: "bob",
+          profile: "production",
+          contract_version: 1,
+          eth_asset: "USDC",
+          noid_amount: "100",
+          token_amount: "50",
+          contract: badContract,
+          bob_noid: BOB_NOID,
+          eth_payout: BOB_ETH,
+          single_node_ok: false,
+        },
+      });
+      assert.equal(refused.status, 422, `expected 422 for ${badContract}`);
+      assert.equal(refused.body.errors.contract, "must be the pinned mainnet ERC-20 HTLC contract");
+    }
+
+    const refusedNative = await api("POST", "/api/newswap", {
+      fields: {
+        role: "bob",
+        profile: "production",
+        contract_version: 1,
+        eth_asset: "USDT",
+        noid_amount: "100",
+        token_amount: "50",
+        contract: MAINNET_NATIVE_HTLC,
+        bob_noid: BOB_NOID,
+        eth_payout: BOB_ETH,
+        single_node_ok: false,
+      },
+    });
+    assert.equal(refusedNative.status, 422);
+    assert.match(refusedNative.body.errors.contract, /native-ETH HTLC/);
+
+    const refusedWrongToken = await api("POST", "/api/newswap", {
+      fields: {
+        role: "bob",
+        profile: "production",
+        contract_version: 1,
+        eth_asset: "USDT",
+        eth_token: SEPOLIA_USDT,
+        noid_amount: "100",
+        token_amount: "50",
+        contract: MAINNET_ERC20_HTLC,
+        bob_noid: BOB_NOID,
+        eth_payout: BOB_ETH,
+        single_node_ok: false,
+      },
+    });
+    assert.equal(refusedWrongToken.status, 422);
+    assert.match(refusedWrongToken.body.errors.eth_token, /allowlisted/);
+
+    const refusedOverCap = await api("POST", "/api/newswap", {
       fields: {
         role: "bob",
         profile: "production",
         contract_version: 1,
         eth_asset: "USDC",
         noid_amount: "100",
-        token_amount: "50",
-        contract: MAINNET_FAKE_CONTRACT,
+        token_amount: "2500.000001",
+        contract: MAINNET_ERC20_HTLC,
         bob_noid: BOB_NOID,
         eth_payout: BOB_ETH,
         single_node_ok: false,
       },
     });
-    assert.equal(refused.status, 422);
-    assert.equal(refused.body.errors.contract, "ERC-20 mainnet HTLC is not yet deployed");
+    assert.equal(refusedOverCap.status, 422);
+    assert.match(refusedOverCap.body.errors.token_amount, /2500 USDC/);
   } finally {
     await env.cleanup();
   }
@@ -1447,33 +1650,61 @@ test("practice.js + demo.js support optional USDT and USDC runs end-to-end with 
 // 13. Audit Fix Track F3 regressions (A3-#3, A3-#5a, A3-#7, and ERC-20 refund_eth dryrun)
 // =================================================================================================
 
-test("F3 [A3-#5a]: invitation.parse() and parseCode() fail closed on mainnet v: 2 with ERC20_MAINNET_UNDEPLOYED_MSG", () => {
+test("F3 [A3-#5a]: invitation.parse() and parseCode() accept pinned mainnet v: 2 USDT/USDC and refuse unpinned/wrong contracts, tokens, and over-cap amounts", () => {
+  const mkCode = (jsonText) => {
+    const payload = Buffer.from(jsonText, "utf8");
+    const csum = crypto.createHash("sha256").update(payload).digest().subarray(0, 4);
+    return "no1dinv1:" + Buffer.concat([payload, csum]).toString("base64url");
+  };
+
   for (const [asset, token] of [["USDT", MAINNET_USDT], ["USDC", MAINNET_USDC]]) {
-    const obj = {
+    // Valid mainnet v: 2 with pinned HTLCPoseidonERC20 passes parse() and parseCode()
+    const validObj = {
       kind: "no1d-swap-invitation",
       v: 2,
       network: "mainnet",
       asset,
       token,
-      contract: MAINNET_FAKE_CONTRACT,
+      contract: MAINNET_ERC20_HTLC,
       contract_version: 1,
       noid_micronoid: "10000000",
       token_amount: "100000000",
       bob_noid: BOB_NOID,
       bob_eth: BOB_ETH,
     };
-    const jsonText = JSON.stringify(obj);
-    const rJson = invitation.parse(jsonText);
-    assert.equal(rJson.ok, false, `mainnet v: 2 ${asset} parse() must fail closed`);
-    assert.equal(rJson.why, swapform.ERC20_MAINNET_UNDEPLOYED_MSG);
+    const validJson = JSON.stringify(validObj);
+    const rValidJson = invitation.parse(validJson);
+    assert.equal(rValidJson.ok, true, `pinned mainnet v: 2 ${asset} parse() must succeed: ${JSON.stringify(rValidJson)}`);
+    assert.equal(rValidJson.fields.profile, "production");
+    assert.equal(rValidJson.fields.eth_asset, asset);
+    assert.equal(rValidJson.fields.eth_token, token);
+    assert.equal(rValidJson.fields.contract, MAINNET_ERC20_HTLC);
+    assert.equal(rValidJson.fields.token_amount, "100");
 
-    // Compact no1dinv1: code with valid 4-byte checksum must also fail closed with the same message
-    const payload = Buffer.from(jsonText, "utf8");
-    const csum = crypto.createHash("sha256").update(payload).digest().subarray(0, 4);
-    const code = "no1dinv1:" + Buffer.concat([payload, csum]).toString("base64url");
-    const rCode = invitation.parseCode(code);
-    assert.equal(rCode.ok, false, `mainnet v: 2 ${asset} parseCode() must fail closed`);
-    assert.equal(rCode.why, swapform.ERC20_MAINNET_UNDEPLOYED_MSG);
+    const rValidCode = invitation.parseCode(mkCode(validJson));
+    assert.equal(rValidCode.ok, true, `pinned mainnet v: 2 ${asset} parseCode() must succeed: ${JSON.stringify(rValidCode)}`);
+    assert.deepEqual(rValidCode.fields, rValidJson.fields);
+
+    // Unpinned/wrong contracts must fail closed in both parse() and parseCode()
+    for (const badContract of [MAINNET_FAKE_CONTRACT, "0x5555555555555555555555555555555555555555", MAINNET_NATIVE_HTLC, SEPOLIA_ERC20_HTLC]) {
+      const badJson = JSON.stringify({ ...validObj, contract: badContract });
+      const rJson = invitation.parse(badJson);
+      assert.equal(rJson.ok, false, `mainnet v: 2 ${asset} parse() must refuse ${badContract}`);
+      assert.match(rJson.why, /contract/);
+
+      const rCode = invitation.parseCode(mkCode(badJson));
+      assert.equal(rCode.ok, false, `mainnet v: 2 ${asset} parseCode() must refuse ${badContract}`);
+      assert.match(rCode.why, /contract/);
+    }
+
+    // Wrong token and over-cap amount must also fail closed in both parse() and parseCode()
+    const wrongTokJson = JSON.stringify({ ...validObj, token: asset === "USDT" ? SEPOLIA_USDT : SEPOLIA_USDC });
+    assert.equal(invitation.parse(wrongTokJson).ok, false);
+    assert.equal(invitation.parseCode(mkCode(wrongTokJson)).ok, false);
+
+    const overCapJson = JSON.stringify({ ...validObj, token_amount: "2500000001" });
+    assert.equal(invitation.parse(overCapJson).ok, false);
+    assert.equal(invitation.parseCode(mkCode(overCapJson)).ok, false);
   }
 
   // Native ETH v: 1 mainnet invitation continues to parse cleanly

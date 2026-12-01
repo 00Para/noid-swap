@@ -84,23 +84,27 @@ rise after Bob locks. Sell ETH only to someone you have a reason to trust. The m
 
 | Network | Contract | Address |
 |---|---|---|
-| Ethereum mainnet | the swap's Ethereum lock (`HTLCPoseidonV2`) | [`0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70`](https://etherscan.io/address/0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70) |
-| Ethereum Sepolia (test network) | the same code | [`0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF`](https://sepolia.etherscan.io/address/0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF) |
+| Ethereum mainnet | ETH lock (`HTLCPoseidonV2`) | [`0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70`](https://etherscan.io/address/0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70) |
+| Ethereum Sepolia (test network) | ETH lock (`HTLCPoseidonV2`) | [`0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF`](https://sepolia.etherscan.io/address/0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF) |
+| Ethereum mainnet | USDT / USDC lock (`HTLCPoseidonERC20`, deployed 2026-12-01, block `26,537,894`) | [`0x921f6A054D99cAf681D74Ca1508476B914F98507`](https://etherscan.io/address/0x921f6A054D99cAf681D74Ca1508476B914F98507) |
+| Ethereum Sepolia (test network) | USDT / USDC lock (`HTLCPoseidonERC20`) | [`0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`](https://sepolia.etherscan.io/address/0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33) |
 | Parano1d | no shared contract: each swap makes its own lock, built from [`htlc.pruv`](../parano1d/contracts/htlc.pruv) | the program rebuilds it byte for byte before anything is locked |
 
-The code hash of the Ethereum contract, on both networks, is
-`0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`. The contract has no owner, no admin key, no pause, no
-upgrade and no fee.
+The code hash of `HTLCPoseidonV2`, on both networks, is
+`0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`. The code hash of `HTLCPoseidonERC20`, on both networks, is
+`0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624` (allowlisted mainnet tokens only: USDT `0xdAC17F958D2ee523a2206206994597C13D831ec7`, USDC `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`). Neither HTLC contract has an owner, an admin key, a pause, an upgrade or a fee (for USDT and USDC, the token issuers Tether and Circle still hold their own token freeze/blacklist/upgrade keys).
 
-**How to check it yourself.** The mainnet contract's source is verified on Sourcify: look the address up at
-[repo.sourcify.dev](https://repo.sourcify.dev/1/0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70) and compare it with
-[`eth/contracts/HTLCPoseidonV2.sol`](../eth/contracts/HTLCPoseidonV2.sol). For the hash, ask any Ethereum node for the code at
+**How to check it yourself.** Both mainnet contracts are verified on Sourcify (`exact_match`): look up `HTLCPoseidonV2` at
+[repo.sourcify.dev](https://repo.sourcify.dev/1/0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70) (compare with
+[`eth/contracts/HTLCPoseidonV2.sol`](../eth/contracts/HTLCPoseidonV2.sol)) and `HTLCPoseidonERC20` at
+[repo.sourcify.dev](https://repo.sourcify.dev/1/0x921f6A054D99cAf681D74Ca1508476B914F98507) (compare with
+[`eth/contracts/HTLCPoseidonERC20.sol`](../eth/contracts/HTLCPoseidonERC20.sol)). For the hash, ask any Ethereum node for the code at
 the address (`eth_getCode`) and take its keccak-256: it must equal the code hash above. The program does this check itself and
 refuses a contract with other code.
 
 ## Caps and fees
 
-- **Caps per swap:** at most **1 ETH and 20,000 NOID**. The program refuses more.
+- **Caps per swap:** at most **1 ETH, 2,500 USDT, or 2,500 USDC** and **20,000 NOID** on Ethereum mainnet (Sepolia: 0.01 ETH, 25 USDT/USDC, and 20 NOID). The program refuses more.
 - **Smallest swap:** **5 NOID**. The contract's fee limit for a close is at least 50,000 micro-NOID and may not exceed 1 % of
   the amount, so a smaller swap is refused.
 - **Ethereum gas.** Bob pays for the lock and, if the swap stops, the refund. Alice pays for the reveal. Measured gas: about

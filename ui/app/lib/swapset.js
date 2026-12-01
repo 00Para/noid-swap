@@ -1126,9 +1126,12 @@ class SwapSet {
     const contract = need("contract");
     if (contract !== null && !errors.contract && ethAddressProblem(contract)) errors.contract = ethAddressProblem(contract);
     if (isErc20 && contract !== null && !errors.contract) {
-      if (ethToken && contract.toLowerCase() === ethToken.toLowerCase()) errors.contract = "contract cannot equal the ERC-20 token address";
       const nativePin = profile && PINNED_CONTRACT[profile];
-      if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = "ERC-20 swap cannot target the native-ETH HTLC contract";
+      if (ethToken && contract.toLowerCase() === ethToken.toLowerCase()) errors.contract = "contract cannot equal the ERC-20 token address";
+      else if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = "ERC-20 swap cannot target the native-ETH HTLC contract";
+      else if (mainnet && PINNED_ERC20_CONTRACT.production && contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) {
+        errors.contract = "must be the pinned mainnet ERC-20 HTLC contract";
+      }
     }
     const ethPayout = need("eth_payout");
     if (ethPayout !== null && checksumProblem(ethPayout)) errors.eth_payout = checksumProblem(ethPayout);

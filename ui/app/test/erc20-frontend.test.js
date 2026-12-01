@@ -21,6 +21,7 @@ const btnWith = (root, text) => root.all((n) => n.tag === "button" && squash(tex
 const SEP_ETH_HTLC = "0x9d7E5E5aA44D4D6803B9D472F509E7749996d591";
 const SEP_ERC20_HTLC = "0x1111111111111111111111111111111111111111";
 const MAIN_ETH_HTLC = "0x2222222222222222222222222222222222222222";
+const MAIN_ERC20_HTLC = "0x921f6A054D99cAf681D74Ca1508476B914F98507";
 const SEP_USDT = "0x7169D38820dfd117C3FA1f22a697dBA58d90BA06";
 const SEP_USDC = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
 const MAIN_USDT = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
@@ -32,8 +33,10 @@ const PAYOUT_ETH = "0x" + "3c".repeat(20);
 const PAYOUT_NOID = "o1payoutxxxxxxxxxxxxxxxxxxxxxxxx";
 const BOB_NOID = "o1bobparano1daddressxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-/** Program fixture with Phase 3A form.assets + profiles.assets (ETH, USDT, USDC; production ERC-20 undeployed). */
+/** Program fixture with Phase 3A form.assets + profiles.assets (ETH, USDT, USDC; production ERC-20 deployed by default, overridable via mainnetErc20Deployed: false). */
 function erc20Prog(o = {}) {
+  const { mainnetErc20Deployed = true, ...rest } = o;
+  const prodErc20Contract = mainnetErc20Deployed ? MAIN_ERC20_HTLC : null;
   return F.prog({
     form: {
       assets: ["ETH", "USDT", "USDC"],
@@ -64,8 +67,8 @@ function erc20Prog(o = {}) {
           max_eth: "1",
           assets: {
             ETH: { asset: "ETH", symbol: "ETH", decimals: 18, is_erc20: false, token: null, issuer: null, contract: MAIN_ETH_HTLC, deployed: true, max_amount: "1", max_base_units: "1000000000000000000" },
-            USDT: { asset: "USDT", symbol: "USDT", decimals: 6, is_erc20: true, token: MAIN_USDT, issuer: "Tether", contract: null, deployed: false, max_amount: "2500", max_base_units: "2500000000" },
-            USDC: { asset: "USDC", symbol: "USDC", decimals: 6, is_erc20: true, token: MAIN_USDC, issuer: "Circle", contract: null, deployed: false, max_amount: "2500", max_base_units: "2500000000" },
+            USDT: { asset: "USDT", symbol: "USDT", decimals: 6, is_erc20: true, token: MAIN_USDT, issuer: "Tether", contract: prodErc20Contract, deployed: mainnetErc20Deployed, max_amount: "2500", max_base_units: "2500000000" },
+            USDC: { asset: "USDC", symbol: "USDC", decimals: 6, is_erc20: true, token: MAIN_USDC, issuer: "Circle", contract: prodErc20Contract, deployed: mainnetErc20Deployed, max_amount: "2500", max_base_units: "2500000000" },
           },
         },
       },
@@ -107,7 +110,7 @@ function erc20Prog(o = {}) {
         phase: "received",
       }),
     ],
-    ...o,
+    ...rest,
   });
 }
 
@@ -258,9 +261,9 @@ test("new-swap form: asset selector lists ETH, USDT, USDC (USDT before USDC) and
 });
 
 // ====================================================================
-// 2. Mainnet undeployed ERC-20 notice & fail-closed submit block
+// 2. Mainnet deployed ERC-20 (live pin) + defensive undeployed UI branch
 // ====================================================================
-test("new-swap form: mainnet undeployed USDT/USDC shows clear notice, disables Make the swap, and refuses submission", async () => {
+test("new-swap form: live deployed mainnet USDT/USDC populates pinned mainnet ERC-20 HTLC, hides #ns-undeployed, enables Make the swap, and submits v2 payload", async () => {
   const page = await openNewForm();
   const prof = page.byId("ns-profile");
   const assetSel = page.byId("ns-eth_asset");
@@ -274,11 +277,69 @@ test("new-swap form: mainnet undeployed USDT/USDC shows clear notice, disables M
   assert.equal(undeployed.hidden, true, "still hidden on mainnet ETH");
   assert.equal(page.byId("ns-contract").value, MAIN_ETH_HTLC);
 
-  // Switch to USDT on mainnet (deployed: false)
+  // Switch to USDT on deployed mainnet
   assetSel.value = "USDT";
   await assetSel.fire("change");
   await page.flush();
-  assert.equal(undeployed.hidden, false, "undeployed notice shown for mainnet USDT");
+  assert.equal(undeployed.hidden, true, "#ns-undeployed stays hidden when mainnet USDT is deployed");
+  assert.equal(page.byId("ns-contract").value, MAIN_ERC20_HTLC, "populates pinned mainnet HTLCPoseidonERC20");
+  assert.match(squash(textOf(page.byId("ns-hint-eth_amount"))), /At most 2,500 USDT per swap on mainnet \(up to 6 decimals\)/);
+  assert.match(squash(textOf(page.byId("ns-token-note"))), new RegExp(`Tether USDT.*6 decimals.*${MAIN_USDT}`));
+  assert.equal(go.disabled, false, "Make the swap stays enabled on deployed mainnet USDT");
+
+  // Switch to USDC on deployed mainnet
+  assetSel.value = "USDC";
+  await assetSel.fire("change");
+  await page.flush();
+  assert.equal(undeployed.hidden, true, "#ns-undeployed stays hidden when mainnet USDC is deployed");
+  assert.equal(page.byId("ns-contract").value, MAIN_ERC20_HTLC, "populates pinned mainnet HTLCPoseidonERC20 for USDC");
+  assert.match(squash(textOf(page.byId("ns-hint-eth_amount"))), /At most 2,500 USDC per swap on mainnet \(up to 6 decimals\)/);
+  assert.match(squash(textOf(page.byId("ns-token-note"))), new RegExp(`Circle USDC.*6 decimals.*${MAIN_USDC}`));
+  assert.equal(go.disabled, false, "Make the swap stays enabled on deployed mainnet USDC");
+
+  // Submit mainnet USDC swap and verify payload carries pinned mainnet contract & canonical mainnet token
+  page.byId("ns-noid_amount").value = "100";
+  page.byId("ns-eth_amount").value = "250";
+  page.byId("ns-bob_noid").value = BOB_NOID;
+  page.byId("ns-bob_eth").value = BOB_ETH_KEY;
+  page.byId("ns-eth_payout").value = "0x921f6A054D99cAf681D74Ca1508476B914F98508";
+  for (const cb of page.byId("pg-root").all((n) => n.tag === "input" && n.attrs.type === "checkbox" && n.attrs.id && n.attrs.id.startsWith("ns-chk-"))) {
+    cb.checked = true;
+    await cb.fire("change");
+  }
+  await page.flush();
+  assert.equal(go.disabled, false);
+  await go.click();
+  await page.flush();
+  assert.equal(page.posted.length, 1);
+  const fMain = page.posted[0][1].fields;
+  assert.equal(fMain.profile, "production");
+  assert.equal(fMain.eth_asset, "USDC");
+  assert.equal(fMain.eth_token, MAIN_USDC);
+  assert.equal(fMain.token_amount, "250");
+  assert.equal(fMain.contract, MAIN_ERC20_HTLC);
+  assert.equal(fMain.eth_amount, undefined);
+});
+
+test("new-swap form: defensive undeployed ERC-20 branch (pinned contract null) shows #ns-undeployed, disables Make the swap, and refuses submission", async () => {
+  const page = await openNewForm({}, { mainnetErc20Deployed: false });
+  const prof = page.byId("ns-profile");
+  const assetSel = page.byId("ns-eth_asset");
+  const go = page.byId("ns-go");
+  const undeployed = page.byId("ns-undeployed");
+
+  assert.equal(undeployed.hidden, true, "hidden on Sepolia ETH");
+  prof.value = "production";
+  await prof.fire("change");
+  await page.flush();
+  assert.equal(undeployed.hidden, true, "still hidden on mainnet ETH");
+  assert.equal(page.byId("ns-contract").value, MAIN_ETH_HTLC);
+
+  // Switch to USDT on mainnet (fixture: contract: null, deployed: false)
+  assetSel.value = "USDT";
+  await assetSel.fire("change");
+  await page.flush();
+  assert.equal(undeployed.hidden, false, "undeployed notice shown for mainnet USDT when fixture contract is null");
   assert.match(squash(textOf(undeployed)), /ERC-20 mainnet HTLC is not yet deployed/);
   assert.match(squash(textOf(page.byId("ns-hint-eth_amount"))), /At most 2,500 USDT per swap on mainnet \(up to 6 decimals\)/);
   assert.equal(page.byId("ns-contract").value, "", "clears contract when ERC-20 mainnet is undeployed");
