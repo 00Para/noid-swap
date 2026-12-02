@@ -307,6 +307,8 @@ test("start-up test: sha256 check first, the self-test, the fuses, the installed
     assert.match(body, /fuses-check\.js --binary/);
     assert.match(body, /verify-packed/);
     assert.match(body, /startup-check\.js parity --electron/);
+    assert.match(body, /--sol-live-js/);
+    assert.match(body, /app\.asar\.unpacked[\\/]sol[\\/]scripts[\\/]live\.js/);
   }
   // the program opens no TCP port: the self-test is held up and every process of the program is asked for its listening sockets (build spec 9)
   assert.match(all(win), /NO1D_SELFTEST_HOLD_SECONDS/);
