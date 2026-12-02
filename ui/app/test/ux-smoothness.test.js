@@ -408,3 +408,88 @@ test("operator.css removes translateY(1px) hit-target shift on .btn:active", () 
   assert.match(css, /\.btn:active\s*\{[^}]*transform:\s*none/);
   assert.match(css, /transition:\s*background-color 90ms/);
 });
+
+test("detached-mount mainnet-fee wake-up: root.isConnected false -> true fires /api/program?want=mainnet-fee right after mount (not 30s later) and never leaks when unmounted", async () => {
+  const timers = [];
+  let feeReads = 0;
+  let sawDetachedDuringBuild = null;
+
+  const progWithFee = (baseFeeWei) =>
+    F.prog({
+      form: FULL_FORM,
+      node: {
+        noid: { state: "ok", tip: 280000, chain_checked: true, ok_since_start: true, checked_at: 1000 },
+        eth: {
+          state: "ok",
+          chain_id: 1,
+          endpoints: 2,
+          checked_at: 1000,
+          production: { state: "ok", chain_id: 1, endpoints: 2, checked_at: 1000 },
+          fee: { base_fee_wei: "100000000", block: 7000000, at: 1000000, age_s: 2, stale: false },
+          fees: {
+            production: baseFeeWei
+              ? { base_fee_wei: baseFeeWei, block: 21000001, at: Date.now(), age_s: 1, stale: false }
+              : null,
+            sepolia: { base_fee_wei: "100000000", block: 7000000, at: 1000000, age_s: 2, stale: false },
+          },
+        },
+      },
+    });
+
+  const page = await loadPage({
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    patch: (win) => {
+      const orig = win.NoidProgram.newSwapForm;
+      win.NoidProgram.newSwapForm = (...args) => {
+        const res = orig(...args);
+        if (sawDetachedDuringBuild === null) sawDetachedDuringBuild = res.node.isConnected;
+        return res;
+      };
+    },
+    fetch: (url) => {
+      if (url === "/api/program") return { status: 200, body: progWithFee(null) };
+      if (url === "/api/program?want=mainnet-fee") {
+        feeReads++;
+        // First call wakes nodecheck (returns empty fee); second call (4s follow-up) returns the freshly fetched mainnet fee
+        return { status: 200, body: progWithFee(feeReads >= 2 ? "500000000" : null) };
+      }
+      if (url === "/api/settings") {
+        return { status: 200, body: { ok: true, settings: { ...BASE_SETTINGS, eth_payout_profile: "production" }, payout_history: [], payout_history_state: "ok" } };
+      }
+      if (url === "/api/market") return { status: 200, body: { state: "off", ref: null } };
+      return { status: 404, body: { error: "not found" } };
+    },
+  });
+
+  // Open New swap (defaults to Ethereum mainnet)
+  await page.byId("pg-new").click();
+  await page.flush();
+
+  assert.equal(sawDetachedDuringBuild, false, "form root is detached (isConnected=false) during newSwapForm()");
+  const formRoot = page.byId("pg-root").firstChild;
+  assert.equal(formRoot.isConnected, true, "form root is connected once mounted into #pg-root");
+
+  // Initial /api/program?want=mainnet-fee MUST have fired immediately after mount (before 4s timer runs!)
+  const wantCallsBefore4s = page.calls.filter((c) => c.url === "/api/program?want=mainnet-fee");
+  assert.equal(wantCallsBefore4s.length, 1, "initial mainnet-fee wake-up fired right after mount");
+
+  // The 4s follow-up timer MUST be scheduled and read the freshly fetched mainnet fee (no 30s wait)
+  const followUp4s = timers.filter((t) => t.ms === 4000);
+  assert.equal(followUp4s.length, 1, "4s follow-up timer registered once after mount");
+  await followUp4s[0].fn();
+  await page.flush();
+  assert.equal(page.calls.filter((c) => c.url === "/api/program?want=mainnet-fee").length, 2, "4s follow-up read fresh mainnet fee");
+  assert.equal(feeReads, 2);
+
+  // Unmounted form constructed directly MUST NOT leak any mainnet-fee request or 4s timer
+  const callsBeforeUnmounted = page.calls.filter((c) => c.url === "/api/program?want=mainnet-fee").length;
+  const timers4sBeforeUnmounted = timers.filter((t) => t.ms === 4000).length;
+  const detached = page.window.NoidProgram.newSwapForm(progWithFee(null), BASE_SETTINGS, {});
+  assert.equal(detached.node.isConnected, false);
+  await page.flush();
+  assert.equal(page.calls.filter((c) => c.url === "/api/program?want=mainnet-fee").length, callsBeforeUnmounted, "unmounted form never leaks mainnet-fee request");
+  assert.equal(timers.filter((t) => t.ms === 4000).length, timers4sBeforeUnmounted, "unmounted form never leaks 4s timer");
+});

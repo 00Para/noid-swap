@@ -2,7 +2,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createFakeElectron } = require("./fake-electron");
-const { createQuitGuard, quitText, formatNoid, formatEth, formatToken, lineFor } = require("../lib/quit");
+const { createQuitGuard, quitText, formatNoid, formatEth, formatToken, formatSol, lineFor } = require("../lib/quit");
+const { tooltipFor } = require("../lib/tray");
+const { createKeepAwake } = require("../lib/keepawake");
+const { createLoginItem } = require("../lib/loginitem");
 
 const ID1 = "1".repeat(32);
 const ID2 = "2".repeat(32);
@@ -24,6 +27,13 @@ test("amount formats", () => {
   assert.equal(formatToken("12500000"), "12.5");
   assert.equal(formatToken("1"), "0.000001");
   assert.equal(formatToken(null), null);
+  assert.equal(formatSol("1500000000"), "1.5");
+  assert.equal(formatSol("1000000000"), "1");
+  assert.equal(formatSol("1"), "0.000000001");
+  assert.equal(formatSol("0"), "0");
+  assert.equal(formatSol(null), null);
+  assert.equal(formatSol("1.5"), null);
+  assert.equal(formatSol("-1"), null);
 });
 
 test("ERC-20 Bob swaps show You sell USDT/USDC and format token_amount (from coins.asset or top-level asset)", () => {
@@ -116,4 +126,65 @@ test("the dialog is a child of the window when one is shown", async () => {
   electron.app.quit();
   await tick();
   assert.equal(electron.dialog.boxes.length, 1);
+});
+
+test("Solana swaps format native SOL and SPL USDC/USDT cleanly in lineFor and quitText", () => {
+  const bobSol = { swap_id: "sol:s1", chain: "solana", role: "bob", asset: "SOL", phase: "sol_locked", active: true, in_contract: true, coins: { noid_micronoid: null, asset: "SOL", sol_lamports: "1500000000" }, until_unix: null, until_text: "about 14:30", needs_you: false };
+  const bobSolUnits = { swap_id: "sol:s2", chain: "solana", role: "bob", asset: "SOL", phase: "created", active: true, in_contract: false, coins: { noid_micronoid: null, asset: "SOL", sol_units: "250000000" }, until_unix: null, until_text: "about 15:00", needs_you: true };
+  const aliceSol = { swap_id: "sol:s3", chain: "solana", role: "alice", asset: "SOL", phase: "noid_funded", active: true, in_contract: true, coins: { noid_micronoid: "5000000", asset: "SOL", sol_lamports: null }, until_unix: null, until_text: "about 18:00", needs_you: false };
+  const bobUsdc = { swap_id: "sol:s4", chain: "solana", role: "bob", asset: "USDC", phase: "sol_locked", active: true, in_contract: true, coins: { noid_micronoid: null, asset: "USDC", token_amount: "25000000" }, until_unix: null, until_text: "about 15:10", needs_you: false };
+  const bobUsdtUnits = { swap_id: "sol:s5", chain: "solana", role: "bob", asset: "USDT", phase: "created", active: true, in_contract: false, coins: { noid_micronoid: null, asset: "USDT", sol_units: "12500000" }, until_unix: null, until_text: "about 16:00", needs_you: true };
+  const aliceUsdc = { swap_id: "sol:s6", chain: "solana", role: "alice", asset: "USDC", phase: "created", active: true, in_contract: false, coins: { noid_micronoid: "7500000", asset: "USDC", token_amount: null }, until_unix: null, until_text: "about 19:00", needs_you: true };
+  const bobSolBad = { swap_id: "sol:s7", chain: "solana", role: "bob", asset: "SOL", phase: "sol_locked", active: true, in_contract: true, coins: { asset: "SOL", sol_lamports: null }, until_unix: null, until_text: "about 17:00", needs_you: false };
+
+  assert.equal(lineFor(bobSol), "You sell SOL: 1.5 SOL in the contract until about 14:30");
+  assert.equal(lineFor(bobSolUnits), "You sell SOL: 0.25 SOL committed to this swap until about 15:00");
+  assert.equal(lineFor(aliceSol), "You sell NOID: 5 NOID in the contract until about 18:00");
+  assert.equal(lineFor(bobUsdc), "You sell USDC: 25 USDC in the contract until about 15:10");
+  assert.equal(lineFor(bobUsdtUnits), "You sell USDT: 12.5 USDT committed to this swap until about 16:00");
+  assert.equal(lineFor(aliceUsdc), "You sell NOID: 7.5 NOID committed to this swap until about 19:00");
+  assert.equal(lineFor(bobSolBad), "You sell SOL: coins in the contract until about 17:00");
+
+  const t = quitText([bobSol, aliceSol, bobUsdc, { ...bobSol, swap_id: "sol:done", phase: "settled", active: false, in_contract: false }]);
+  assert.match(t.message, /3 swaps/);
+  assert.match(t.detail, /You sell SOL: 1\.5 SOL in the contract until about 14:30/);
+  assert.match(t.detail, /You sell NOID: 5 NOID in the contract until about 18:00/);
+  assert.match(t.detail, /You sell USDC: 25 USDC in the contract until about 15:10/);
+  assert.equal(t.detail.split("\n").filter((l) => l.startsWith("You sell")).length, 3);
+});
+
+test("quit guard, tray tooltip, keep-awake, and login item handle active vs ended Solana swaps", async () => {
+  const activeSol = { swap_id: "sol:live-1", chain: "solana", role: "bob", asset: "SOL", phase: "sol_locked", active: true, in_contract: true, coins: { noid_micronoid: null, asset: "SOL", sol_lamports: "2000000000" }, until_unix: null, until_text: "about 14:45", needs_you: false };
+  const endedSol = { swap_id: "sol:done-1", chain: "solana", role: "bob", asset: "SOL", phase: "settled", active: false, in_contract: false, coins: { noid_micronoid: null, asset: "SOL", sol_lamports: "2000000000" }, until_unix: null, until_text: null, needs_you: false };
+
+  // Active Solana swap blocks quit and activates tray/keep-awake/login-item
+  const electron = createFakeElectron({ messageBoxAnswers: [0] });
+  const g = createQuitGuard({ electron, getList: () => [activeSol] });
+  g.install();
+  electron.app.quit();
+  await tick();
+  assert.equal(electron.dialog.boxes.length, 1);
+  assert.match(electron.dialog.boxes[0].detail, /You sell SOL: 2 SOL in the contract until about 14:45/);
+  assert.equal(tooltipFor([activeSol, endedSol]), "No1d Swap: 1 active swap");
+
+  const ka = createKeepAwake({ powerSaveBlocker: electron.powerSaveBlocker });
+  ka.update([activeSol]);
+  assert.equal(ka.held(), true);
+  ka.update([endedSol]);
+  assert.equal(ka.held(), false);
+
+  const li = createLoginItem({ app: electron.app, platform: "darwin", execPath: "/app", isPackaged: true });
+  li.update([activeSol]);
+  assert.equal(li.current(), true);
+  li.update([endedSol]);
+  assert.equal(li.current(), false);
+
+  // Ended Solana swap does NOT block quit
+  const electron2 = createFakeElectron();
+  let accepted = 0;
+  const g2 = createQuitGuard({ electron: electron2, getList: () => [endedSol], onAccepted: () => accepted++ });
+  g2.install();
+  electron2.app.quit();
+  assert.equal(electron2.dialog.boxes.length, 0);
+  assert.equal(accepted, 1);
 });

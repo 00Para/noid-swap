@@ -109,6 +109,10 @@ class Node {
   get parentNode() {
     return this.parent;
   }
+  get isConnected() {
+    for (let x = this; x; x = x.parent) if (x.tag === "html") return true;
+    return false;
+  }
   get firstChild() {
     return this.children[0] || null;
   }

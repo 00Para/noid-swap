@@ -1316,3 +1316,199 @@ test("frontend DOM (live-E2E UX polish): unset timelock lock label and Alice opt
   assert.equal(labelFor("sol-op-timelock"), "Lock Timelock (required — swap timelock unset)");
   assert.equal(page.byId("sol-tick-lock-id"), null, "#sol-tick-lock-id must not render for Bob");
 });
+
+test("Solana atStake projection: active vs terminal phases, role in_contract accuracy, missing solDir fail-safe, and zero secret leakage", (t) => {
+  const baseDir = makeTempDir(t, "noid-sol-stake-");
+  const missingDir = path.join(baseDir, "does-not-exist");
+
+  // Missing solDir returns [] and NEVER creates the folder
+  assert.deepEqual(solOps.listSolAtStake(missingDir), []);
+  assert.equal(fs.existsSync(missingDir), false, "listSolAtStake must not create absent solDir");
+
+  const solDir = path.join(baseDir, "sol");
+  fs.mkdirSync(solDir, { mode: 0o700 });
+  const nowMs = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const lockTimelock = Math.floor(nowMs / 1000) + 3600;
+  const SECRET_SENTINEL = "deadbeef".repeat(8);
+  const SEALED_SENTINEL = "c0ffeecafe1234567890abcdef";
+
+  const writeSwap = (name, obj, { amountMicronoid, solUnits } = {}) => {
+    const cloned = JSON.parse(JSON.stringify(obj));
+    if (amountMicronoid !== undefined) cloned.public.amount_micronoid = amountMicronoid;
+    if (solUnits !== undefined) cloned.public.sol.amount_units = solUnits;
+    const withSecrets = {
+      ...cloned,
+      sealed_secret: { alg: "test", ct: SEALED_SENTINEL },
+      revealed_secret_hex: SECRET_SENTINEL,
+    };
+    fs.writeFileSync(path.join(solDir, `${name}.sol.json`), JSON.stringify(withSecrets), "utf8");
+  };
+
+  // Alice created (active, NOT in_contract, needs_you) vs Alice noid_funded (active, in_contract, waiting)
+  writeSwap("a-created", makeSolSwapJson({ role: "alice", asset: "sol", phase: "created" }), { amountMicronoid: "5000000" });
+  writeSwap("a-funded", makeSolSwapJson({ role: "alice", asset: "usdc", phase: "noid_funded" }), { amountMicronoid: "7500000" });
+  // Bob noid_funded without intent (active, NOT in_contract) vs Bob noid_funded with lock_sol intent (active, in_contract!)
+  writeSwap("b-noid-funded", makeSolSwapJson({ role: "bob", asset: "sol", phase: "noid_funded", timelock: lockTimelock, solKeyPubkey: TEST_BOB_SOL }), { solUnits: "1500000000" });
+  const bobIntent = makeSolSwapJson({ role: "bob", asset: "usdc", phase: "noid_funded", timelock: 0, solKeyPubkey: TEST_BOB_SOL });
+  bobIntent.pending_intent = { kind: "lock_sol", lock_id_hex: "11".repeat(32), escrow_pda: TEST_ALICE_SOL, timelock: lockTimelock, created_at: Math.floor(nowMs / 1000) };
+  writeSwap("b-intent", bobIntent, { solUnits: "25000000" });
+  // Bob sol_locked (active, in_contract) and sol_claimed (active, in_contract, needs_you)
+  writeSwap("b-locked", makeSolSwapJson({ role: "bob", asset: "sol", phase: "sol_locked", timelock: lockTimelock, solKeyPubkey: TEST_BOB_SOL }), { solUnits: "2000000000" });
+  writeSwap("b-claimed", makeSolSwapJson({ role: "bob", asset: "usdc", phase: "sol_claimed", timelock: lockTimelock, solKeyPubkey: TEST_BOB_SOL }), { solUnits: "12500000" });
+  // All 4 terminal phases: settled, refunded, aborted, lost -> active: false, in_contract: false
+  for (const ph of ["settled", "refunded", "aborted", "lost"]) {
+    writeSwap(`t-${ph}`, makeSolSwapJson({ role: "bob", asset: "sol", phase: ph, timelock: lockTimelock, solKeyPubkey: TEST_BOB_SOL }), { solUnits: "1000000000" });
+  }
+  // Symlinked swap file must be ignored fail-safely
+  fs.symlinkSync(path.join(solDir, "b-locked.sol.json"), path.join(solDir, "sym-link.sol.json"));
+  // Corrupt JSON must be ignored fail-safely
+  fs.writeFileSync(path.join(solDir, "corrupt.sol.json"), "{bad json", "utf8");
+
+  const entries = solOps.listSolAtStake(solDir, { nowMs, noidTip: 1000 });
+  const byId = Object.fromEntries(entries.map((e) => [e.swap_id, e]));
+
+  assert.equal(byId["sol:sym-link"], undefined, "symlinked swap file must be skipped");
+  assert.equal(byId["sol:corrupt"], undefined, "corrupt swap file must be skipped");
+  assert.equal(entries.length, 10);
+
+  // Alice created vs funded
+  assert.equal(byId["sol:a-created"].chain, "solana");
+  assert.equal(byId["sol:a-created"].asset, "SOL");
+  assert.equal(byId["sol:a-created"].active, true);
+  assert.equal(byId["sol:a-created"].in_contract, false);
+  assert.equal(byId["sol:a-created"].needs_you, true);
+  assert.deepEqual(byId["sol:a-created"].coins, { noid_micronoid: "5000000", asset: "SOL", sol_lamports: null });
+  assert.ok(Number.isSafeInteger(byId["sol:a-created"].until_unix), "Alice deadline projected when noidTip given");
+
+  assert.equal(byId["sol:a-funded"].asset, "USDC");
+  assert.equal(byId["sol:a-funded"].active, true);
+  assert.equal(byId["sol:a-funded"].in_contract, true);
+  assert.equal(byId["sol:a-funded"].needs_you, false);
+  assert.deepEqual(byId["sol:a-funded"].coins, { noid_micronoid: "7500000", asset: "USDC", token_amount: null });
+
+  // Bob phases + pending lock_sol intent
+  assert.equal(byId["sol:b-noid-funded"].active, true);
+  assert.equal(byId["sol:b-noid-funded"].in_contract, false);
+  assert.deepEqual(byId["sol:b-noid-funded"].coins, { noid_micronoid: null, asset: "SOL", sol_lamports: "1500000000" });
+  assert.equal(byId["sol:b-noid-funded"].until_unix, lockTimelock);
+
+  assert.equal(byId["sol:b-intent"].active, true);
+  assert.equal(byId["sol:b-intent"].in_contract, true, "Bob lock_sol pending intent counts as in_contract");
+  assert.equal(byId["sol:b-intent"].until_unix, lockTimelock, "Bob lock_sol pendingIntent.timelock used when sol.timelock is 0");
+  assert.deepEqual(byId["sol:b-intent"].coins, { noid_micronoid: null, asset: "USDC", token_amount: "25000000" });
+
+  // Alice until_unix anchored to noidCheckedAtMs does not drift across 3s ticks
+  const anchored1 = solOps.listSolAtStake(solDir, { nowMs, noidTip: 1000, noidCheckedAtMs: nowMs }).find((e) => e.swap_id === "sol:a-created");
+  const anchored2 = solOps.listSolAtStake(solDir, { nowMs: nowMs + 9000, noidTip: 1000, noidCheckedAtMs: nowMs }).find((e) => e.swap_id === "sol:a-created");
+  assert.equal(anchored2.until_unix, anchored1.until_unix, "Alice until_unix stays anchored to noidCheckedAtMs across ticks");
+  assert.equal(anchored2.until_text, anchored1.until_text, "Alice until_text stays anchored to noidCheckedAtMs across ticks");
+
+  assert.equal(byId["sol:b-locked"].active, true);
+  assert.equal(byId["sol:b-locked"].in_contract, true);
+  assert.equal(byId["sol:b-locked"].needs_you, false);
+
+  assert.equal(byId["sol:b-claimed"].active, true);
+  assert.equal(byId["sol:b-claimed"].in_contract, true);
+  assert.equal(byId["sol:b-claimed"].needs_you, true);
+
+  for (const ph of ["settled", "refunded", "aborted", "lost"]) {
+    assert.equal(byId[`sol:t-${ph}`].active, false, `terminal phase ${ph} must have active=false`);
+    assert.equal(byId[`sol:t-${ph}`].in_contract, false, `terminal phase ${ph} must have in_contract=false`);
+    assert.equal(byId[`sol:t-${ph}`].needs_you, false);
+    assert.equal(byId[`sol:t-${ph}`].until_unix, null);
+  }
+
+  // Zero secret or path leakage
+  const rawJson = JSON.stringify(entries);
+  assert.equal(secrets.hasSecretField(entries), false);
+  assert.equal(rawJson.includes(SECRET_SENTINEL), false);
+  assert.equal(rawJson.includes(SEALED_SENTINEL), false);
+  assert.equal(rawJson.includes(solDir), false);
+});
+
+test("Program Mode wires Solana swaps into SwapSet.atStake() and fires emitStake() immediately after mutating /api/sol/* routes", async (t) => {
+  const { quitText } = require(path.join(REPO, "desktop", "lib", "quit.js"));
+  const env = makeEnv();
+  t.after(() => env.cleanup());
+
+  let tickPhase = "sol_locked";
+  const execFileFn = (bin, args, opts, cb) => {
+    if (args[0] === "sol" && args[1] === "new-bob") {
+      const outPath = args[args.indexOf("--out") + 1];
+      const bobObj = makeSolSwapJson({ role: "bob", asset: "sol", phase: "created", timelock: 1800000000, solKeyPubkey: TEST_BOB_SOL });
+      bobObj.public.sol.amount_units = "1500000000";
+      fs.writeFileSync(outPath, JSON.stringify(bobObj), "utf8");
+      cb(null, JSON.stringify({ ok: true }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "tick") {
+      const swapPath = args[args.indexOf("--swap") + 1];
+      const cur = JSON.parse(fs.readFileSync(swapPath, "utf8"));
+      cur.phase = tickPhase;
+      fs.writeFileSync(swapPath, JSON.stringify(cur), "utf8");
+      cb(null, JSON.stringify({ phase: tickPhase, warnings: [], blockers: [] }), "");
+      return;
+    }
+    cb(new Error(`Unexpected execFile: ${bin} ${args.join(" ")}`));
+  };
+
+  const { srv, api } = await env.start({
+    timerMs: 0, // disable 3s poll to prove immediate emitStake() after mutating /api/sol/* POSTs
+    sol: { execFile: execFileFn },
+  });
+
+  // Boot with absent solDir: empty atStake and solDir still not created
+  assert.deepEqual(srv.swapSet.atStake(), []);
+  assert.equal(fs.existsSync(path.join(env.dataDir, "sol")), false);
+  assert.equal(env.stakes.length, 1);
+  assert.deepEqual(env.stakes[0], []);
+
+  // Create Bob SOL swap -> emitStake() fires immediately with active entry
+  const created = await api("POST", "/api/sol/swaps/create", {
+    id: "stake-bob-1",
+    role: "bob",
+    profile: "sol-devnet",
+    asset: "sol",
+    bobNoid: BOB_NOID,
+    bobSender: TEST_BOB_SOL,
+    noidAmount: "5",
+    solAmount: "1.5",
+    bundle: { version: 1, opening_hex: HEX64_A },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal(env.stakes.length, 2, "atStakeChanged must fire immediately after /api/sol/swaps/create");
+  const afterCreate = env.stakes[1];
+  assert.equal(afterCreate.length, 1);
+  assert.equal(afterCreate[0].swap_id, "sol:stake-bob-1");
+  assert.equal(afterCreate[0].active, true);
+  assert.equal(afterCreate[0].in_contract, false);
+  assert.match(quitText(afterCreate).detail, /You sell SOL: 1\.5 SOL committed to this swap until /);
+
+  // Tick --write to sol_locked -> emitStake() fires immediately with in_contract=true
+  tickPhase = "sol_locked";
+  const tickLocked = await api("POST", "/api/sol/swaps/tick", {
+    id: "stake-bob-1",
+    write: true,
+    noidRpc: "https://n.example",
+    solRpc: "https://s.example",
+    allowSingleRpc: true,
+  });
+  assert.equal(tickLocked.status, 200, JSON.stringify(tickLocked.body));
+  assert.equal(env.stakes.length, 3, "atStakeChanged must fire immediately after /api/sol/swaps/tick");
+  assert.equal(env.stakes[2][0].in_contract, true);
+  assert.match(quitText(env.stakes[2]).detail, /You sell SOL: 1\.5 SOL in the contract until /);
+
+  // Tick --write to settled -> emitStake() fires immediately with active=false, in_contract=false
+  tickPhase = "settled";
+  const tickSettled = await api("POST", "/api/sol/swaps/tick", {
+    id: "stake-bob-1",
+    write: true,
+    noidRpc: "https://n.example",
+    solRpc: "https://s.example",
+    allowSingleRpc: true,
+  });
+  assert.equal(tickSettled.status, 200, JSON.stringify(tickSettled.body));
+  assert.equal(env.stakes.length, 4, "atStakeChanged must fire immediately on terminal transition");
+  assert.equal(env.stakes[3][0].active, false);
+  assert.equal(env.stakes[3][0].in_contract, false);
+});

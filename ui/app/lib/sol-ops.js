@@ -58,6 +58,12 @@ const SOL_PHASES = Object.freeze([
 ]);
 const SOL_PHASE_SET = new Set(SOL_PHASES);
 const SOL_TERMINAL_PHASES = new Set(["settled", "refunded", "aborted", "lost"]);
+const SOL_IN_CONTRACT = Object.freeze({
+  alice: new Set(["noid_funded", "sol_locked", "sol_claimed"]),
+  bob: new Set(["sol_locked", "sol_claimed"]),
+});
+const SOL_NOID_BLOCK_S = 30;
+const AT_STAKE_MONTHS = Object.freeze(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
 
 const SWAP_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sol\.json$/;
 const SWAP_ID_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -1068,6 +1074,119 @@ function listSolSwaps(solDir, config = {}) {
   }
   swaps.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || String(a.id).localeCompare(String(b.id)));
   return { swaps, count: swaps.length, dir: realDir };
+}
+
+function fmtAtStakeTime(unix, nowMs) {
+  const d = new Date(unix * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const same = new Date(nowMs).toDateString() === d.toDateString();
+  return same ? `about ${hm}` : `about ${hm} on ${d.getDate()} ${AT_STAKE_MONTHS[d.getMonth()]}`;
+}
+
+/**
+ * Project one sanitized public Solana swap summary into the fixed `AtStake` entry shape
+ * consumed by `SwapSet.atStake()`, `desktop/lib/quit.js`, `tray.js`, `keepawake.js`, and `loginitem.js`.
+ * Strictly public fields only — never includes paths, pubkeys, addresses, txids, or secret metadata.
+ * @param {object} summary
+ * @param {{ nowMs?: number, noidTip?: number|null, noidCheckedAtMs?: number|null }} [opts]
+ * @returns {object|null}
+ */
+function solSwapToAtStake(summary, opts = {}) {
+  if (!summary || typeof summary !== "object" || summary.error) return null;
+  if (summary.role !== "alice" && summary.role !== "bob") return null;
+  if (typeof summary.id !== "string" || !summary.id) return null;
+  if (typeof summary.phase !== "string" || !SOL_PHASE_SET.has(summary.phase)) return null;
+
+  const active = !SOL_TERMINAL_PHASES.has(summary.phase);
+  const lockIntentInFlight = Boolean(
+    summary.role === "bob" && summary.pendingIntent && summary.pendingIntent.kind === "lock_sol",
+  );
+  const inContract = active && (SOL_IN_CONTRACT[summary.role].has(summary.phase) || lockIntentInFlight);
+
+  const asset = typeof summary.symbol === "string" && summary.symbol ? summary.symbol.toUpperCase() : (summary.isNative ? "SOL" : "USDC");
+  const isNative = asset === "SOL";
+  const coins = isNative
+    ? {
+        noid_micronoid: summary.role === "alice" ? summary.amountMicronoid : null,
+        asset,
+        sol_lamports: summary.role === "bob" ? summary.solAmountUnits : null,
+      }
+    : {
+        noid_micronoid: summary.role === "alice" ? summary.amountMicronoid : null,
+        asset,
+        token_amount: summary.role === "bob" ? summary.solAmountUnits : null,
+      };
+
+  const nowMs = Number.isFinite(opts && opts.nowMs) ? opts.nowMs : Date.now();
+  // Anchor Alice's ETA to nodecheck's checked_at (when it is a real epoch ms timestamp) so 3s ticks do not drift or defeat emitStake dedup.
+  const aliceAnchorMs =
+    Number.isFinite(opts && opts.noidCheckedAtMs) && opts.noidCheckedAtMs >= 1e11
+      ? opts.noidCheckedAtMs
+      : nowMs;
+  let untilUnix = null;
+  if (active) {
+    if (summary.role === "bob") {
+      if (Number.isSafeInteger(summary.observedTimelock) && summary.observedTimelock > 0) {
+        untilUnix = summary.observedTimelock;
+      } else if (Number.isSafeInteger(summary.timelock) && summary.timelock > 0) {
+        untilUnix = summary.timelock;
+      } else if (
+        summary.pendingIntent &&
+        Number.isSafeInteger(summary.pendingIntent.timelock) &&
+        summary.pendingIntent.timelock > 0
+      ) {
+        untilUnix = summary.pendingIntent.timelock;
+      }
+    } else if (
+      summary.role === "alice" &&
+      Number.isSafeInteger(opts && opts.noidTip) &&
+      Number.isSafeInteger(summary.deadlineHeight)
+    ) {
+      untilUnix = Math.floor(aliceAnchorMs / 1000) + Math.max(0, summary.deadlineHeight - opts.noidTip) * SOL_NOID_BLOCK_S;
+    }
+  }
+  const untilText = untilUnix !== null ? fmtAtStakeTime(untilUnix, summary.role === "alice" ? aliceAnchorMs : nowMs) : null;
+  const nextKind = summary.nextAction && typeof summary.nextAction.kind === "string" ? summary.nextAction.kind : null;
+  const needsYou = active && nextKind !== null && nextKind !== "wait" && nextKind !== "done";
+
+  return {
+    swap_id: `sol:${summary.id}`,
+    chain: "solana",
+    role: summary.role,
+    asset,
+    phase: summary.phase,
+    active,
+    in_contract: inContract,
+    coins,
+    until_unix: untilUnix,
+    until_text: untilText,
+    needs_you: needsYou,
+  };
+}
+
+/**
+ * Derive strictly public `AtStake` entries for all readable `*.sol.json` files in `solDir`.
+ * Fail-safe: never creates `solDir`, refuses symlinks and files > 1 MiB, ignores unreadable files, never throws.
+ * @param {string|null|undefined} solDir
+ * @param {{ fs?: object, nowMs?: number, noidTip?: number|null }} [opts]
+ * @returns {object[]}
+ */
+function listSolAtStake(solDir, opts = {}) {
+  if (typeof solDir !== "string" || solDir.trim() === "") return [];
+  const fsMod = (opts && opts.fs) || fs;
+  let listed;
+  try {
+    listed = listSolSwaps(solDir, { fs: fsMod });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const s of listed.swaps || []) {
+    const entry = solSwapToAtStake(s, opts);
+    if (entry) out.push(entry);
+  }
+  return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : a.swap_id > b.swap_id ? 1 : 0));
 }
 
 // ------------------------------------------------------------------ Invitation Helpers
@@ -3228,6 +3347,7 @@ function createSolOps(deps = {}) {
     parseSolInvitationInput,
     buildAndEncodeSolInvitation,
     listSolSwaps: (config) => listSolSwaps(solDir, { fs: deps.fs, ...(config || {}) }),
+    listSolAtStake: (opts) => listSolAtStake(solDir, { fs: deps.fs, ...(opts || {}) }),
     getCapabilities: () => getCapabilities(solDir, deps),
     getSwap: (id) => {
       const p = containSolSwapPath(solDir, id, { mustExist: true, fs: deps.fs });
@@ -3255,6 +3375,8 @@ module.exports = {
   SOL_CONFIRM_KINDS,
   SOL_INTENT_KINDS,
   SOL_PHASES,
+  SOL_TERMINAL_PHASES,
+  SOL_IN_CONTRACT,
 
   // Containment, sanitization & decimals
   containSolSwapPath,
@@ -3278,6 +3400,8 @@ module.exports = {
 
   // Discovery & runners
   listSolSwaps,
+  solSwapToAtStake,
+  listSolAtStake,
   getCapabilities,
   keygenAndCreateSwap,
   runSolIntentSet,

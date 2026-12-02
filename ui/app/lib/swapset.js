@@ -142,6 +142,7 @@ class SwapSet {
     this.watchesStarted = false;
     this.lastStake = null;
     this.onAtStake = typeof program.atStakeChanged === "function" ? (l) => program.atStakeChanged(l) : null;
+    this.extraAtStake = typeof deps.extraAtStake === "function" ? deps.extraAtStake : null;
     this.stopped = false;
     this.settlement = createSettlement({ now: this.now, readReceipt: deps.readReceipt });
     this.backupMgr = createBackupManager({ program, now: this.now, homeDir: deps.homeDir });
@@ -635,7 +636,19 @@ class SwapSet {
         needs_you: f.needs_you,
       });
     }
-    return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : 1));
+    if (this.extraAtStake) {
+      try {
+        const extra = this.extraAtStake();
+        if (Array.isArray(extra)) {
+          for (const item of extra) {
+            if (item && typeof item === "object" && typeof item.swap_id === "string") out.push(item);
+          }
+        }
+      } catch {
+        /* an extra at-stake source cannot break SwapSet.atStake or the timer */
+      }
+    }
+    return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : a.swap_id > b.swap_id ? 1 : 0));
   }
 
   /** What `needs_you` and `done` looked like at the start: the first tick after a start sends no notification for a state that was already there. */

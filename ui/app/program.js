@@ -1251,26 +1251,6 @@
       drawMarket();
       askMarket();
     }
-    refreshAll = () => {
-      drawFacts();
-      drawAddresses();
-    };
-    const maybeAskMainnet = () => {
-      const prod = profile.control.value === "production";
-      if (prod && !askedMainnet) {
-        rereadNode();
-        if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
-      }
-      askedMainnet = prod;
-    };
-    const refreshFacts = () => {
-      drawFacts();
-      maybeAskMainnet();
-    };
-    // Decouple fact inputs from address inputs so typing an address never rebuilds #ns-market or the fee/time folds
-    for (const c of [role, profile]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshAll());
-    for (const c of [noid, eth, gas, tip, hcLead]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshFacts());
-    for (const c of [bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => drawAddresses());
     // the node read is a snapshot of when the form opened: read it again while the form is on the page, so the base fee does not go stale under a person who is typing
     const rereadNode = async () => {
       if (root && root.isConnected === false) return;
@@ -1293,13 +1273,54 @@
       setTimeout(loop, 30000);
     };
     if (typeof setTimeout === "function") setTimeout(loop, 30000);
-    // Ethereum mainnet chosen (by hand or by an invitation): read at once (the answer has no fee yet) and again a few seconds later, when the program has read the endpoints
+    // Ethereum mainnet chosen (by hand or by an invitation): read at once (the answer has no fee yet) and again a few seconds later, when the program has read the endpoints.
+    // During initial form construction `root` is not yet appended to #pg-root (`root.isConnected === false` in Chromium), so defer the initial wake-up by one microtask until after mount.
+    const deferMicrotask = (fn) => {
+      if (typeof queueMicrotask === "function") queueMicrotask(fn);
+      else Promise.resolve().then(fn);
+    };
     let askedMainnet = false;
-    const baseRefresh = refreshAll;
+    let pendingMainnetAsk = false;
+    const triggerMainnetAsk = () => {
+      if (root && root.isConnected === false) return;
+      if (profile.control.value !== "production" || askedMainnet) return;
+      askedMainnet = true;
+      rereadNode();
+      if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
+    };
+    const maybeAskMainnet = () => {
+      const prod = profile.control.value === "production";
+      if (!prod) {
+        askedMainnet = false;
+        pendingMainnetAsk = false;
+        return;
+      }
+      if (askedMainnet) return;
+      if (root && root.isConnected === false) {
+        if (!pendingMainnetAsk) {
+          pendingMainnetAsk = true;
+          deferMicrotask(() => {
+            pendingMainnetAsk = false;
+            triggerMainnetAsk();
+          });
+        }
+        return;
+      }
+      triggerMainnetAsk();
+    };
     refreshAll = () => {
-      baseRefresh();
+      drawFacts();
+      drawAddresses();
       maybeAskMainnet();
     };
+    const refreshFacts = () => {
+      drawFacts();
+      maybeAskMainnet();
+    };
+    // Decouple fact inputs from address inputs so typing an address never rebuilds #ns-market or the fee/time folds
+    for (const c of [role, profile]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshAll());
+    for (const c of [noid, eth, gas, tip, hcLead]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshFacts());
+    for (const c of [bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => drawAddresses());
 
     root = el(
       "section",

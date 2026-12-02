@@ -2289,6 +2289,14 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
   }
 }
 
+const SOL_STAKE_MUTATING_POSTS = new Set([
+  "/api/sol/swaps/create",
+  "/api/sol/swaps/intent",
+  "/api/sol/swaps/selftest",
+  "/api/sol/swaps/tick",
+  "/api/sol/swaps/action",
+]);
+
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
 function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
@@ -2298,7 +2306,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
   const forPaths = pagePathRewriter(program);
   const forPage = (body) => programWords(forPaths(body)); // no path of the data or home folder, and the program's words instead of the console's
   const send = (res, status, body, type) => sendWith(CSP_SCHEME, res, status, body !== null && typeof body === "object" && !Buffer.isBuffer(body) ? forPage(body) : body, type); // every answer of program mode carries the scheme's policy, and no path of the data or home folder (the page's own files, a string or a Buffer, are sent as they are)
-  const solHandler = solRoutes.createSolRoutes({ ...createProgramSolDeps(program, solOpts), authToken: null, send });
+  const solDeps = solOpts && solOpts.programMode === true && typeof solOpts.ensureSolDir === "function" ? solOpts : createProgramSolDeps(program, solOpts);
+  const solHandler = solRoutes.createSolRoutes({ ...solDeps, authToken: null, send });
   const btcHandler = btcRoutes.createBtcRoutes({ ...createProgramBtcDeps(program, btcOpts), allowReceiptBase64: false, authToken: null, send });
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
@@ -2453,7 +2462,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             return send(res, 200, { ok: true, swap: id });
           }
           if (p.startsWith("/api/sol/")) {
-            if (await solHandler.handlePost(req, res, p, body)) return;
+            if (await solHandler.handlePost(req, res, p, body)) {
+              if (SOL_STAKE_MUTATING_POSTS.has(p)) swapSet.emitStake();
+              return;
+            }
             return send(res, 404, { error: "not found" });
           }
           if (p.startsWith("/api/btc/")) {
@@ -2555,7 +2567,37 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
  */
 async function startProgramServer(program, deps = {}) {
   if (!program || typeof program !== "object" || !program.vault || typeof program.runsDir !== "string") throw new Error("startProgramServer: a program object is needed");
-  const swapSet = new SwapSet({ program, deps });
+  const programSolDeps = createProgramSolDeps(program, deps.sol || null);
+  const solAtStake = () => {
+    let noidTip = null;
+    let noidCheckedAtMs = null;
+    try {
+      const ns = typeof program.nodeStatus === "function" ? program.nodeStatus() : null;
+      if (ns && ns.noid && Number.isSafeInteger(ns.noid.tip)) noidTip = ns.noid.tip;
+      if (ns && ns.noid && Number.isFinite(ns.noid.checked_at)) noidCheckedAtMs = ns.noid.checked_at;
+    } catch {
+      noidTip = null;
+      noidCheckedAtMs = null;
+    }
+    const opts = {
+      fs: programSolDeps.fs,
+      nowMs: typeof deps.now === "function" ? deps.now() : Date.now(),
+      noidTip,
+      noidCheckedAtMs,
+    };
+    if (programSolDeps.solOps && typeof programSolDeps.solOps.listSolAtStake === "function") {
+      return programSolDeps.solOps.listSolAtStake(opts);
+    }
+    return solOps.listSolAtStake(programSolDeps.solDir, opts);
+  };
+  const swapSetDeps = {
+    ...deps,
+    extraAtStake:
+      typeof deps.extraAtStake === "function"
+        ? () => [...solAtStake(), ...(deps.extraAtStake() || [])]
+        : solAtStake,
+  };
+  const swapSet = new SwapSet({ program, deps: swapSetDeps });
   const token = crypto.randomBytes(24).toString("hex");
   const state = { runToken: token, stopped: false };
   const market = deps.market || marketfetch.createMarketFetcher();
@@ -2680,7 +2722,7 @@ async function startProgramServer(program, deps = {}) {
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, deps.sol || null, deps.btc || null);
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, programSolDeps, deps.btc || null);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;

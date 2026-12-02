@@ -30,6 +30,13 @@ function formatToken(units) {
   return trimDecimal((n / 1000000n).toString(), (n % 1000000n).toString().padStart(6, "0"));
 }
 
+/** "1500000000" lamports (9 decimals: SOL) -> "1.5". null on bad input. */
+function formatSol(lamports) {
+  if (typeof lamports !== "string" || !/^\d+$/.test(lamports)) return null;
+  const n = BigInt(lamports);
+  return trimDecimal((n / 10n ** 9n).toString(), (n % 10n ** 9n).toString().padStart(9, "0"));
+}
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -46,13 +53,24 @@ function untilPhrase(s) {
 /** One line per swap, built only from the fixed AtStake fields: "You sell NOID: 5 NOID in the contract until about 14:20". */
 function lineFor(s) {
   const rawAsset = (s && (s.asset || (s.coins && s.coins.asset))) || null;
-  const erc20 = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : null;
-  const role = s.role === "bob" ? `You sell ${erc20 || "ETH"}` : "You sell NOID";
-  const coin =
-    s.role === "bob"
-      ? (erc20 ? formatToken(s.coins && s.coins.token_amount) : formatEth(s.coins && s.coins.eth_wei)) || null
-      : formatNoid(s.coins && s.coins.noid_micronoid) || null;
-  const unit = s.role === "bob" ? erc20 || "ETH" : "NOID";
+  const upperAsset = typeof rawAsset === "string" ? rawAsset.trim().toUpperCase() : null;
+  const isSol = upperAsset === "SOL";
+  const isToken = upperAsset === "USDT" || upperAsset === "USDC";
+  const bobUnit = isSol ? "SOL" : isToken ? upperAsset : "ETH";
+  const role = s.role === "bob" ? `You sell ${bobUnit}` : "You sell NOID";
+  let coin = null;
+  if (s.role === "bob") {
+    if (isSol) {
+      coin = formatSol(s.coins && (s.coins.sol_lamports ?? s.coins.sol_units));
+    } else if (isToken) {
+      coin = formatToken(s.coins && (s.coins.token_amount ?? s.coins.sol_units));
+    } else {
+      coin = formatEth(s.coins && s.coins.eth_wei);
+    }
+  } else {
+    coin = formatNoid(s.coins && s.coins.noid_micronoid);
+  }
+  const unit = s.role === "bob" ? bobUnit : "NOID";
   const amount = coin ? `${coin} ${unit}` : "coins";
   const where = s.in_contract ? "in the contract" : "committed to this swap";
   return `${role}: ${amount} ${where} ${untilPhrase(s)}`;
@@ -127,4 +145,4 @@ function createQuitGuard({ electron, getList, getWindow, onAccepted }) {
   };
 }
 
-module.exports = { createQuitGuard, quitText, lineFor, formatNoid, formatEth, formatToken };
+module.exports = { createQuitGuard, quitText, lineFor, formatNoid, formatEth, formatToken, formatSol };
