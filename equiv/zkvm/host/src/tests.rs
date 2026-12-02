@@ -181,10 +181,15 @@ fn semver_parsing_strict_release_only() {
     assert_eq!(parse_semver("3.2.0"), Some((3, 2, 0)));
     assert_eq!(parse_semver("4.0.0"), Some((4, 0, 0)));
     assert_eq!(parse_semver("10.20.30"), Some((10, 20, 30)));
-    // Compile-time linked risc0_zkvm::VERSION must be a valid semver string.
+    // Compile-time linked risc0_zkvm::VERSION must be a valid patched semver >= 3.1.0.
     assert!(
         parse_semver(risc0_zkvm::VERSION).is_some(),
         "unexpected risc0_zkvm::VERSION format: {:?}",
+        risc0_zkvm::VERSION
+    );
+    assert!(
+        is_patched_risc0_version(risc0_zkvm::VERSION),
+        "linked risc0-zkvm version {:?} is vulnerable (< 3.1.0; GHSA-g6qg-9j8p-7j87)",
         risc0_zkvm::VERSION
     );
 
@@ -637,11 +642,26 @@ fn seal_mut(r: &mut Receipt) -> &mut Vec<u32> {
 
 #[test]
 fn image_id_is_the_pinned_one() {
-    if is_stub_guest() && std::env::var_os("EQUIV_RECEIPT_DIR").is_none() {
-        println!("SKIPPED image_id_is_the_pinned_one: RISC0_SKIP_BUILD stub guest (all-zero ImageID)");
+    let reproducible = equiv_methods::REPRODUCIBLE_BUILD
+        || matches!(std::env::var("EQUIV_REPRODUCIBLE").as_deref(), Ok("1" | "true" | "TRUE"));
+    if is_stub_guest() {
+        if std::env::var_os("EQUIV_RECEIPT_DIR").is_none() && !reproducible {
+            println!("SKIPPED image_id_is_the_pinned_one: RISC0_SKIP_BUILD stub guest (all-zero ImageID)");
+            return;
+        }
+        panic!("RISC0_SKIP_BUILD stub guest (all-zero ImageID) cannot satisfy EQUIV_RECEIPT_DIR or EQUIV_REPRODUCIBLE");
+    }
+    if !reproducible {
+        // Local non-Docker guest builds embed builder-specific paths ($HOME/.cargo/registry/...)
+        // in .rodata and are not reproducible across machines; only assert against pinned
+        // IMAGE_ID_HEX when built or run with EQUIV_REPRODUCIBLE=1 (Docker reproducible build).
+        println!(
+            "SKIPPED image_id_is_the_pinned_one: non-reproducible local build (EQUIV_REPRODUCIBLE not set; local id={})",
+            image_id_hex()
+        );
         return;
     }
-    // The receipts only verify while the guest is unchanged.
+    // Reproducible Docker build: must equal the pinned ImageID exactly.
     assert_eq!(image_id_hex(), IMAGE_ID_HEX);
 }
 

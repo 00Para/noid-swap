@@ -14,6 +14,7 @@ use risc0_build::{embed_methods, embed_methods_with_options, DockerOptionsBuilde
 fn main() {
     println!("cargo:rerun-if-env-changed=EQUIV_REPRODUCIBLE");
     let reproducible = matches!(std::env::var("EQUIV_REPRODUCIBLE").as_deref(), Ok("1" | "true" | "TRUE"));
+    println!("cargo:rustc-env=EQUIV_REPRODUCIBLE_BUILD={}", if reproducible { "1" } else { "0" });
     if reproducible {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let docker = DockerOptionsBuilder::default().root_dir(root).build().unwrap();

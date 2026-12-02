@@ -1,23 +1,27 @@
 # `equiv/zkvm` Security Advisory & Upgrade Plan: `GHSA-g6qg-9j8p-7j87`
 
-**Status:** **MAINNET BLOCKED (`v0.5.0` BTC & ETH)** until `risc0-zkvm >= 3.1.0` and `r0vm >= 3.1.0` are installed, reproducible guest `EQUIV_GUEST_ID` is rebuilt and re-pinned, and all `< 3.1.0` receipts are purged and regenerated.
+**Status:** **`risc0-zkvm 3.1.0` + `r0vm 3.1.0` UPGRADED & VERIFIED** (`GHSA-g6qg-9j8p-7j87` / `GHSA-qvmf-qrrq-p2w4` / `GHSA-mm6c-35cm-g4x2` patched in both lockfiles and verified with real `3.1.0` succinct proofs). **ONE remaining Mainnet gate (`v0.5.0` BTC & ETH):** install Docker/Colima, run `EQUIV_REPRODUCIBLE=1` on **2 independent machines** to confirm a byte-identical canonical `3.1.0` `EQUIV_GUEST_ID`, rotate the pinned `EQUIV_IMAGE_ID` across the Step 5 checklist, and purge any `< 3.1.0` receipts.
 
-**Runtime mitigation in place:** `equiv/zkvm/host/src/main.rs` (`equiv-prove`) now **fails closed by default** in both `prove` and `verify` whenever linked `risc0_zkvm::VERSION` (or IPC `r0vm --version` during `prove`) is `< 3.1.0`, a prerelease (e.g. `3.1.0-rc.1`), or unparseable. Because `swap-cli new-bob --receipt` runs `equiv-prove verify` with a scrubbed child environment (`swap-cli/src/child_env.rs`), Mainnet verification cannot silently proceed on a vulnerable `3.0.x` binary.
+**Runtime mitigation in place:** `equiv/zkvm/host/src/main.rs` (`equiv-prove`) **fails closed by default** in both `prove` and `verify` whenever linked `risc0_zkvm::VERSION` (or IPC `r0vm --version` during `prove`, including via `RISC0_SERVER_PATH`) is `< 3.1.0`, a prerelease (e.g. `3.1.0-rc.1`), or unparseable. Verified live that `equiv-prove` compiled on `3.1.0` still refuses `RISC0_SERVER_PATH` pointing to legacy `r0vm 3.0.6` (exit `2`).
 
 ---
 
-## 1. Technical Breakdown of Advisories & Why `v0.5.0` Mainnet Is Strictly Blocked
+## 1. Technical Breakdown of Advisories & Patched Inventory
 
-### Pinned Vulnerable Inventory (Observed Locally)
+### Resolved Inventory (Upgraded to Patched `3.1.0` Stack)
 
-| Component | Current Pinned Version | Minimum Patched Version | Location |
-|---|---|---|---|
-| `risc0-zkvm` | `3.0.6` | `>= 3.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` |
-| `risc0-build` | `3.0.6` | `>= 3.1.0` | `equiv/zkvm/Cargo.lock` |
-| `risc0-circuit-rv32im` | `4.0.5` | `>= 4.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` |
-| `risc0-circuit-recursion` | `4.0.5` | `>= 4.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` |
-| `risc0-groth16` | `3.0.5` | `>= 3.1.0` (bundled) | `equiv/zkvm/Cargo.lock` |
-| `r0vm` IPC server | `risc0-r0vm 3.0.6` | `>= 3.1.0` | `~/.cargo/bin/r0vm` |
+| Component | Legacy Vulnerable | **Current Resolved (`00/v0.5.0-btc`)** | Minimum Patched | Location |
+|---|---|---|---|---|
+| `risc0-zkvm` | `3.0.6` | **`3.1.0`** | `>= 3.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` |
+| `risc0-build` | `3.0.6` | **`3.0.7`**\* | `>= 3.0.7` | `equiv/zkvm/Cargo.lock` |
+| `risc0-circuit-rv32im` (`-sys` host only) | `4.0.5` (`4.0.3`) | **`4.1.0`** (`4.1.0`) | `>= 4.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` (pure Rust only) |
+| `risc0-circuit-recursion` (`-sys`, `-{control-,}zkrs` host only) | `4.0.5` (`-sys`: `4.0.3`, `zkrs`: new in `4.1.0`) | **`4.1.0`** (`4.1.0`) | `>= 4.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` (pure Rust only) |
+| `risc0-circuit-keccak` (`-sys` host only) | `4.0.6` (`4.0.3`) | **`4.1.0`** (`4.1.0`) | `>= 4.1.0` | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` (pure Rust only) |
+| `risc0-groth16` | `3.0.5` | **`3.0.6`** | `>= 3.0.6` (3.1.0 companion) | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` |
+| `risc0-zkp` / `risc0-binfmt` | `3.0.5` | **`3.0.6`** | `>= 3.0.6` (3.1.0 companion) | `equiv/zkvm/Cargo.lock`, `equiv/zkvm/methods/guest/Cargo.lock` |
+| `r0vm` / `cargo-risczero` | `3.0.6` | **`3.1.0`** | `>= 3.1.0` | `~/.cargo/bin/r0vm`, `~/.cargo/bin/cargo-risczero` |
+
+*\*Note: RISC Zero did not publish a `risc0-build 3.1.0` on crates.io; `risc0-build 3.0.7` is the official companion crate pinned directly inside `risc0-zkvm 3.1.0`'s own `Cargo.toml`. Zero `3.0.6` `risc0-zkvm`/`risc0-build` or `4.0.x` circuit crates remain in either lockfile.*
 
 ### Critical Soundness Flaws in `risc0-zkvm < 3.1.0`
 
@@ -52,7 +56,7 @@ Either override prints a prominent `WARNING [GHSA-g6qg-9j8p-7j87]: ... TESTNET/R
 
 Execute on an online build machine with Docker (for the reproducible guest build) and >= 4 GiB RAM for `r0vm`:
 
-### Step 1 — Upgrade `rzup`, `r0vm`, and the RISC Zero Toolchain
+### Step 1 — Upgrade `rzup`, `r0vm`, and the RISC Zero Toolchain (**DONE**)
 
 ```bash
 # Update rzup itself and install patched r0vm / cargo-risczero / rust toolchain (>= 3.1.0)
@@ -68,9 +72,9 @@ cargo risczero --version
 
 > Verify `which r0vm` points to the `>= 3.1.0` binary (and that `RISC0_SERVER_PATH`, if set, does not point to a stale `3.0.6` binary).
 
-### Step 2 — Bump Crate Constraints in `equiv/zkvm`
+### Step 2 — Bump Crate Constraints in `equiv/zkvm` (**DONE**)
 
-Update the three `Cargo.toml` manifests to require `>= 3.1.0, < 4` (forbidding downgrade back to `3.0.x`):
+The three `Cargo.toml` manifests now forbid downgrades back to vulnerable `3.0.6`:
 
 1. `equiv/zkvm/host/Cargo.toml`:
    ```toml
@@ -79,16 +83,16 @@ Update the three `Cargo.toml` manifests to require `>= 3.1.0, < 4` (forbidding d
 2. `equiv/zkvm/methods/Cargo.toml`:
    ```toml
    [build-dependencies]
-   risc0-build = ">= 3.1.0, < 4"
+   risc0-build = ">= 3.0.7, < 4"
    ```
 3. `equiv/zkvm/methods/guest/Cargo.toml`:
    ```toml
    risc0-zkvm = { version = ">= 3.1.0, < 4", default-features = false, features = ["std"] }
    ```
 
-> **ImageID divergence notice:** The §3 guest optimizations (`clmul32` + nibble LUTs + `risc0_zkvm::sha::Impl::hash_bytes`) are **already landed in this tree**, so a non-stub guest ELF build has already diverged from the legacy `3.0.6` pin `7e9d8477...6187`. Consequently, non-stub `image_id_is_the_pinned_one` and `swap-cli --receipt` rehearsals will intentionally fail with `ImageIdMismatch` until Steps 4–5 below rebuild the reproducible `>= 3.1.0` guest and rotate the pin once.
+> **ImageID divergence notice:** Both the `risc0-zkvm 3.1.0` upgrade and §3 guest optimizations (`clmul32` + nibble LUTs + `risc0_zkvm::sha::Impl::hash_bytes`) are **landed in this tree**, so a non-stub guest ELF build has diverged from the legacy `3.0.6` pin `7e9d8477...6187` (local non-reproducible macOS build ID: `5f5e2362...fc99`; NOT pinned). Production `swap-cli --receipt` and `EQUIV_REPRODUCIBLE=1` pin checks remain intentionally gated until Steps 4–5 below rebuild the reproducible Docker `3.1.0` guest on 2 independent machines and rotate the pin once.
 
-### Step 3 — Update Both Lockfiles and Audit Resolved Versions
+### Step 3 — Update Both Lockfiles and Audit Resolved Versions (**DONE**)
 
 ```bash
 # Host / methods workspace lockfile
@@ -98,30 +102,30 @@ cargo update --manifest-path equiv/zkvm/Cargo.toml
 cargo update --manifest-path equiv/zkvm/methods/guest/Cargo.toml
 
 # Confirm patched crate versions in BOTH lockfiles:
-#   risc0-zkvm              >= 3.1.0
-#   risc0-build             >= 3.1.0
-#   risc0-circuit-rv32im    >= 4.1.0
-#   risc0-circuit-recursion >= 4.1.0
+#   risc0-zkvm              >= 3.1.0   (observed: 3.1.0)
+#   risc0-build             >= 3.0.7   (observed: 3.0.7, companion to risc0-zkvm 3.1.0)
+#   risc0-circuit-rv32im    >= 4.1.0   (observed: 4.1.0)
+#   risc0-circuit-recursion >= 4.1.0   (observed: 4.1.0)
+#   risc0-circuit-keccak    >= 4.1.0   (observed: 4.1.0)
 grep -E '^(name = "risc0-|version = )' equiv/zkvm/Cargo.lock | grep -A1 '^name = "risc0-'
 grep -E '^(name = "risc0-|version = )' equiv/zkvm/methods/guest/Cargo.lock | grep -A1 '^name = "risc0-'
 ```
 
-Confirm zero `3.0.x` `risc0-zkvm`/`risc0-build` entries and zero `4.0.x` `risc0-circuit-{rv32im,recursion}` entries remain in either lockfile.
+Confirm zero `3.0.6` `risc0-zkvm`/`risc0-build` entries and zero `4.0.x` `risc0-circuit-{rv32im,recursion,keccak}` entries remain in either lockfile.
 
-### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID`
+### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID` (**REMAINING MAINNET GATE — Requires Docker / Colima**)
 
 Do **not** use a local non-Docker build for production pinning (local builds embed `$HOME/.cargo/registry/...` panic paths into `.rodata`, making the ImageID non-reproducible across machines).
 
 ```bash
 # Reproducible Docker guest build (uses equiv/ as docker root via equiv/zkvm/methods/build.rs)
 cd equiv/zkvm
-EQUIV_REPRODUCIBLE=1 cargo build --release -p equiv-host
+EQUIV_REPRODUCIBLE=1 cargo build --release --locked -p equiv-host
 
-# Or inspect directly with cargo risczero build inside methods/guest:
-#   cargo risczero build --manifest-path methods/guest/Cargo.toml
-# Print the new canonical 64-hex ImageID:
+# Print the new canonical 64-hex ImageID and record the pulled risc0-guest-builder @sha256 digest:
 NEW_IMAGE_ID=$(./target/release/equiv-prove image-id)
 echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"
+docker image inspect --format='{{index .RepoDigests 0}}' risczero/risc0-guest-builder:r0.1.97.0
 ```
 
 Have a second independent builder run `EQUIV_REPRODUCIBLE=1 cargo run --release -p equiv-host -- image-id` on a clean checkout (with a different `$HOME`) and confirm byte-identical `NEW_IMAGE_ID`.
@@ -182,16 +186,18 @@ Confirm also that `equiv-prove verify` rejects an archived `3.0.6` receipt (inco
 
 **Implementation status:** **BOTH** the Poseidon2b `clmul32` + factored MDS + 6 fixed-constant nibble LUT + flat-basis pipelining optimization (`equiv/portable/src/{basis_tables.rs, constants.rs, lib.rs}`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero dependencies) **AND** the RISC Zero SHA-256 precompile hook (`equiv/zkvm/core/src/lib.rs::run_with_sha256` + `equiv/zkvm/methods/guest/src/main.rs` calling `risc0_zkvm::sha::Impl::hash_bytes`) are **IMPLEMENTED and verified offline** against `vendor/parano1d` and the real compiled `riscv32im-risc0-zkvm-elf` guest binary on local `r0vm`.
 
-### Baseline vs Implemented Measurements (Real RV32IM `r0vm` & Native Host)
+### Baseline vs Implemented Measurements (Real `risc0-zkvm 3.1.0` / `r0vm 3.1.0` & Native Host)
 
-Real measured RV32IM cycles (local `r0vm` 3.0.6, `riscv32im-risc0-zkvm-elf` `--release`, verified via `guest_exec_matches_native_and_reports_cycles` with bit-exact 65-byte journal parity against `equiv-portable`) and native Apple Silicon host throughput (`cargo run --release -p equiv-portable --example bench`, 2,000 iterations, identical `acc 57`):
+Real measured RV32IM cycles and full succinct STARK-in-STARK proving benchmarks (`risc0-zkvm 3.1.0` + `r0vm 3.1.0`, `riscv32im-risc0-zkvm-elf` `--release`, **no GHSA override**, Apple Silicon Mac, verified end-to-end with `equiv-prove prove`, `equiv-prove verify`, and all 10 negative-receipt cryptographic tests) plus native host throughput (`cargo run --release -p equiv-portable --example bench`, 2,000 iterations, identical `acc 57`):
 
-| Metric | Baseline (`equiv/portable`, bit-serial + SW SHA-256) | **Implemented (`clmul32` + nibble LUTs + SHA precompile)** | Measured Speedup |
+| Metric | Baseline (`3.0.6`, bit-serial + SW SHA-256) | **Implemented (`3.1.0`, `clmul32` + nibble LUTs + SHA precompile)** | Measured Speedup |
 |---|---:|---:|---:|
 | **RV32IM RAW user cycles** | 2,752,498 | **450,710** | **6.11×** |
 | **RV32IM RAW total proving cycles / segments** | 3,145,728 (3 segs, `po2=20`) | **524,288 (1 seg, `po2=[19]`)** | **6.00×** (eliminates join recursion) |
+| **Real succinct RAW prove time / receipt size** | 1,180–1,715 s (3 GB WSL VM) / 223,356 B | **101.99 s** (Apple Silicon) / **223,356 B** | **11.6×–16.8×** (incl. hardware delta) |
 | **RV32IM STOCK user cycles** | 10,973,103 | **1,773,486** | **6.19×** |
-| **RV32IM STOCK total proving cycles / segments** | 12,845,056 (`po2=18`, 49 segs; ~12,582,912 est. at `po2=20`, ~12 segs)* | **2,097,152 (`po2=[20, 20]`, 2 segs)** | **6.13×** (~6.0× matched `po2=20`) |
+| **RV32IM STOCK total proving cycles / segments** | 12,845,056 (`po2=18`, 49 segs; ~12,582,912 est. at `po2=20`, ~12 segs)\* | **2,097,152 (`po2=[20, 20]`, 2 segs)** | **6.13×** (~6.0× matched `po2=20`) |
+| **Real succinct STOCK prove time / receipt size** | 4,544 s (3 GB WSL VM) / 223,356 B | **449.59 s** (Apple Silicon) / **223,356 B** | **10.1×** (incl. hardware delta) |
 | **RV32IM per Poseidon2b permutation** | 2,740,202 user cycles | **440,925 user cycles** | **6.21×** |
 | **RV32IM SHA-256 + RAW basis/framing overhead**† | 12,296 user cycles | **9,785 user cycles** | **−2,511 cycles** (`sys_sha_buffer`) |
 | **Native host RAW statement (`--release`)** | 92.046 µs | **12.345 µs** | **7.46×** |
@@ -234,6 +240,6 @@ The equivalence statement requires **two non-negotiable cryptographic properties
 
 ### Engineering Decision Summary
 
-1. **Immediate (`v0.5.0` Mainnet blocker):** Upgrade `equiv/zkvm` to **`risc0-zkvm >= 3.1.0`** (`r0vm >= 3.1.0`, `risc0-circuit-{rv32im,recursion} >= 4.1.0`), enforce the fail-closed runtime guard already merged in `equiv/zkvm/host/src/main.rs`, rotate `EQUIV_GUEST_ID` via `EQUIV_REPRODUCIBLE=1`, and purge all `< 3.1.0` receipts.
+1. **Immediate (`v0.5.0` Mainnet unblocker — 1 gate left):** `equiv/zkvm` is now upgraded to **`risc0-zkvm 3.1.0`** (`r0vm 3.1.0`, `risc0-build 3.0.7`, `risc0-circuit-{rv32im,recursion,keccak} 4.1.0`, `risc0-groth16 3.0.6`) with the fail-closed runtime guard verified against old `r0vm 3.0.6` and full `3.1.0` succinct proving/verification passing (`RAW` in `101.99 s`, `STOCK` in `449.59 s`). **Only remaining Mainnet gate:** install Docker/Colima, run `EQUIV_REPRODUCIBLE=1` on 2 independent machines, rotate `EQUIV_IMAGE_ID` across Step 5, and purge any `< 3.1.0` receipts.
 2. **Already implemented (ships in the same single ImageID rotation):** Ported `sol/poseidon2b`'s branchless `clmul32` + factored MDS + nibble basis LUTs + 6 fixed-constant MDS LUTs + `risc0_zkvm::sha::Impl::hash_bytes` precompile into `equiv/portable`, `equiv/zkvm/core`, and `equiv/zkvm/methods/guest`, reducing measured RV32IM cycles by **6.1×** (RAW collapsed from 3 `po2=20` segments to **1 single `po2=19` segment** = `524,288` total cycles; STOCK to **2 `po2=20` segments**).
 3. **Post-`v0.5.0` R&D:** Track upstream **ZK-Binius** (native $\text{GF}(2^{128})$, transparent, pure Rust) and **Noir/UltraHonk** (native ZK, tiny proofs). Do **not** deploy a hand-rolled, unaudited Plonky3, Stwo, or custom GKR SHA-256 circuit to protect Mainnet funds.
