@@ -20,12 +20,14 @@ directories:
   buildResources: build
 
 # The sources are packed into app.asar (its integrity is checked by a fuse). The children of the program need real
-# files: live.js and its packages (eth/), and the three Rust files poseidon2b.js reads (equiv/), so they stay unpacked
-# next to the asar in app.asar.unpacked/. The unpacked files and bin/ are covered by runtime-manifest.json.
+# files: eth/scripts/live.js and its packages (eth/), sol/scripts/live.js and its sol/src/ modules (sol/), and the
+# three Rust files poseidon2b.js reads (equiv/), so they stay unpacked next to the asar in app.asar.unpacked/.
+# The unpacked files and bin/ are covered by runtime-manifest.json.
 asar: true
 asarUnpack:
   - eth/**
   - equiv/**
+  - sol/**
 
 # The builder leaves out the node_modules folder of a sub-folder of the app by default, so without the second line
 # eth/node_modules (ethers and its five packages) was not packed and live.js could not start (seen on the first Mac
