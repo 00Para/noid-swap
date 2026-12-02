@@ -314,6 +314,13 @@ More guards (all of them also in a dry run; the full list with what is tested is
 * **Keys.** The key file must be the role's key in the script (claim: Alice, refund and lock: Bob); mainnet and uncompressed keys are refused; term flags given next to `--witness-script` must agree with it.
 * **The secret** is read from `--secret-file` or stdin only (`--secret`, `--preimage`, `--secret=...` are refused). `status`/`watch` hide a revealed preimage unless `--print-secret`; it is never written to a file, and `--print-secret` and `claim` refuse a stdout that is a file. `broadcast` refuses a claim hex on argv.
 
+### Mainnet is switched off
+
+`scripts/live.js` runs on signet only from the command line. `--network mainnet` and `BTC_NETWORK=mainnet` exit with `MAINNET_DISABLED`
+(`BTC_MAINNET_ENABLED = false` in `src/network.js`, no flag or environment variable overrides it). The library (`esplora.createClient({ network:
+'mainnet', allowMainnetForTest: true })`, `scripts/live.js` command functions with `ctx.network = 'mainnet'`) has mainnet support that is only
+exercised against mock hosts; see `SAFETY.md` ("Mainnet: built, tested against mock hosts, and switched OFF").
+
 ### Getting signet coins
 
 Signet coins have no value and come from faucets. Bob needs them (he funds the

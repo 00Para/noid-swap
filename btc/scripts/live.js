@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Live-run tooling for the Bitcoin side of a NOID <-> BTC swap. SIGNET ONLY.
+ * Live-run tooling for the Bitcoin side of a NOID <-> BTC swap. SIGNET by default; MAINNET is FAIL-CLOSED.
  *
  *   node scripts/live.js <command> [flags]        (run from btc/)
  *
@@ -12,6 +12,13 @@
  *
  * Environment:  BTC_API_URL            primary API base (must contain "/signet/")
  *               BTC_API_FALLBACK_URL   fallback API base (same rule; "" disables)
+ *
+ * Mainnet (src/network.js BTC_MAINNET_ENABLED = false): the command line NEVER runs on mainnet. `--network mainnet` and
+ * BTC_NETWORK=mainnet exit non-zero with MAINNET_DISABLED, and no flag or environment variable can bypass that. The exported
+ * command functions take the network from ctx.network / args.network (default signet); only a programmatic caller that sets
+ * ctx.allowMainnetForTest === true (the tests' mock mainnet hosts) gets past the switch. On mainnet every command demands two
+ * verified explorers, lock sats are within [10_000, 25_000_000], claim needs --min-confirmations >= 3 and refuses
+ * --ignore-cutoff and --allow-unconfirmed, keys are 0x80 WIFs and addresses bc1... only.
  *
  * Safety:
  *   - Chain guard everywhere: keys (WIF version byte, 0600 mode on POSIX),
@@ -64,8 +71,10 @@ const fund = require('../src/fund');
 const { checkHtlcSpend, extractPreimage } = require('../src/verify');
 const esplora = require('../src/esplora');
 
-const NETWORK_NAME = 'signet';
-const NETWORK = require('../src/network').resolveNetwork(NETWORK_NAME);
+const { resolveNetwork, NETWORK_PROFILES, assertNetworkAllowed } = require('../src/network');
+
+const NETWORK_NAME = 'signet'; // the default network (backwards compatible export)
+const NETWORK = resolveNetwork(NETWORK_NAME);
 /** Alice must not broadcast her claim once the tip is within this many blocks of T_b (design §3.3 step 10'). */
 const CLAIM_CUTOFF_BLOCKS = 6;
 /** Bob's lock should leave Alice at least this many blocks (design §3.3 step 9'). */
@@ -81,7 +90,7 @@ const MAX_SWAP_FILE_BYTES = 1024 * 1024;
 const TERMINAL_PHASES = { alice: new Set(['done', 'refunded', 'lost', 'aborted']), bob: new Set(['done', 'refunded', 'aborted']) };
 const BTC_PHASES = new Set(['created', 'noid_funded', 'btc_locked', 'btc_claimed', 'settled', 'refunded', 'aborted', 'lost']);
 const BTC_TERMINAL_PHASES = new Set(['settled', 'refunded', 'aborted', 'lost']);
-const BTC_PROFILE_NETWORK = { 'btc-signet': 'signet', 'btc-regtest': 'regtest' };
+const BTC_PROFILE_NETWORK = { 'btc-signet': 'signet', 'btc-regtest': 'regtest', 'btc-mainnet': 'mainnet' };
 const BTC_INTENT_KINDS = new Set(['lock_btc', 'reveal_btc', 'refund_btc']);
 const BTC_INTENT_FOR_CMD = { lock: 'lock_btc', claim: 'reveal_btc', refund: 'refund_btc' };
 
@@ -127,6 +136,84 @@ function txidArg(name, v) {
   return s;
 }
 
+/**
+ * The network one command runs on: args.network / ctx.network (they must agree when both are given), default signet.
+ * `assertNetworkAllowed` makes mainnet fail-closed; only ctx.allowMainnetForTest === true (never a flag, never the environment)
+ * lets a programmatic caller through. Returns { name, NET, profile, allowMainnetForTest }.
+ */
+function commandNet(ctx, args) {
+  const norm = (v) => (v === undefined || v === null ? undefined : String(v).trim().toLowerCase());
+  const fromCtx = norm(ctx && ctx.network);
+  const fromArgs = norm(args && args.network);
+  if (fromCtx !== undefined && fromArgs !== undefined && fromCtx !== fromArgs) {
+    throw new UserError(`--network "${fromArgs}" disagrees with the network of this run ("${fromCtx}"); refusing`);
+  }
+  const requested = fromArgs !== undefined ? fromArgs : fromCtx !== undefined ? fromCtx : NETWORK_NAME;
+  const allowMainnetForTest = !!ctx && ctx.allowMainnetForTest === true;
+  let name;
+  try {
+    name = assertNetworkAllowed(requested, { allowMainnetForTest });
+  } catch (e) {
+    throw new UserError(e.message);
+  }
+  return { name, NET: resolveNetwork(name), profile: NETWORK_PROFILES[name], allowMainnetForTest };
+}
+
+/**
+ * Mainnet guardrails that need no network, applied before the first request (so also in a dry run). Signet keeps its own
+ * rules unchanged. kind: 'claim' | 'refund' | 'lock' | other.
+ */
+function enforceMainnetGuardrails(net, kind, args) {
+  if (net.name !== 'mainnet') return;
+  if (kind === 'claim') {
+    if (args.minConfirmations !== undefined) {
+      const mc = uint('--min-confirmations', args.minConfirmations, { min: 1 });
+      if (mc < net.profile.minConfirmations) {
+        throw new UserError(`refusing: --min-confirmations ${mc} is below ${net.profile.minConfirmations}; mainnet always waits for ${net.profile.minConfirmations} confirmations before Alice reveals`);
+      }
+    }
+    if (args.allowUnconfirmed) {
+      throw new UserError('refusing: --allow-unconfirmed on a mainnet claim would reveal the secret before the funding is confirmed');
+    }
+    if (args.ignoreCutoff) {
+      throw new UserError(`refusing: --ignore-cutoff on a mainnet claim; past T_b - ${net.profile.claimCutoffBlocks} Bob's refund may win and he would keep the BTC AND learn the secret`);
+    }
+  }
+}
+
+/** Mainnet lock amount: strictly within the profile's [minLockSats, maxLockSats]. Signet keeps its existing rules. */
+function assertLockSatsForNet(net, amount) {
+  if (net.name !== 'mainnet') return;
+  if (amount < net.profile.minLockSats || amount > net.profile.maxLockSats) {
+    throw new UserError(`refusing: --amount-sats ${amount} is outside the mainnet lock range [${net.profile.minLockSats}, ${net.profile.maxLockSats}] sats`);
+  }
+}
+
+/**
+ * Address for the given network: signet keeps assertSignetAddress; mainnet is strictly BIP-173/350 single-case bc1...,
+ * valid under the mainnet parameters (tb1, bcrt1, legacy 1/3 and m/n/2 forms and mixed case are refused).
+ */
+function assertAddressForNetwork(name, addr, networkName = 'signet') {
+  if (networkName === 'signet') return assertSignetAddress(name, addr);
+  if (networkName !== 'mainnet') throw new UserError(`${name}: unsupported network ${JSON.stringify(String(networkName).slice(0, 40))}`);
+  if (typeof addr !== 'string') throw new UserError(`${name}: not an address`);
+  const raw = addr.trim();
+  if (/^(tb1|bcrt1)/i.test(raw)) throw new UserError(`${name} "${raw}" is a signet/testnet/regtest address; this run is on mainnet (bc1...)`);
+  if (/^[13mn2]/.test(raw)) throw new UserError(`${name} "${raw}" is a legacy (base58) address; use a bech32 bc1... address`);
+  // BIP-173: bech32 / bech32m strings must be either all lowercase or all uppercase, never mixed.
+  if (/[a-z]/.test(raw) && /[A-Z]/.test(raw)) {
+    throw new UserError(`${name} "${raw}" mixes upper and lower case (invalid per BIP-173)`);
+  }
+  const a = raw.toLowerCase();
+  if (!/^bc1[0-9a-z]+$/.test(a)) throw new UserError(`${name} "${raw}" is not a mainnet bech32 address (bc1...)`);
+  try {
+    bitcoin.address.toOutputScript(a, resolveNetwork('mainnet'));
+  } catch (e) {
+    throw new UserError(`${name} "${raw}" is not a valid mainnet address: ${e.message}`);
+  }
+  return a;
+}
+
 /** Signet/testnet bech32 only ("tb1..." or all-uppercase "TB1..." per BIP-173); mixed case, mainnet, regtest and legacy forms are refused. */
 function assertSignetAddress(name, addr) {
   if (typeof addr !== 'string') throw new UserError(`${name}: not an address`);
@@ -167,21 +254,33 @@ function clientBroadcastWarnings(client) {
     : [];
 }
 
-/** The API client, guarded: signet-looking base/hosts, and (once per client) every host proven to be signet by its genesis hash. */
-async function requireClient(ctx, args) {
-  if (!ctx || !ctx.client) throw new UserError('no API client');
-  const client = ctx.client;
-  esplora.assertSignetBase(client.base);
-  if (client.fallback) esplora.assertSignetBase(client.fallback, 'fallback API base URL');
-  if (Array.isArray(client.hosts)) {
-    for (const h of client.hosts) esplora.assertSignetBase(h, 'API host URL');
+/**
+ * The API client, guarded for `networkName`: every URL valid for the network, the client built for it (client.network), and
+ * (once per client) every host proven to be on that chain by its genesis hash. On mainnet two verified hosts are ALWAYS required.
+ */
+async function ensureClientVerified(client, networkName, { requireDual: requireDualOpt = false, log } = {}) {
+  if (!client) throw new UserError('no API client');
+  if (networkName !== 'signet' && networkName !== 'mainnet') throw new UserError(`unsupported network ${JSON.stringify(String(networkName).slice(0, 40))}`);
+  const profile = NETWORK_PROFILES[networkName];
+  const requireDual = networkName === 'mainnet' ? true : !!requireDualOpt;
+  // A client built for another network is refused; a legacy client without the field is treated as signet only.
+  if (client.network !== undefined ? client.network !== networkName : networkName !== 'signet') {
+    throw new UserError(`the API client was built for ${client.network === undefined ? 'no declared network' : `"${client.network}"`}, not ${networkName}; refusing`);
   }
-  const requireDual = !!(args && args.requireDual);
+  try {
+    esplora.assertApiBase(client.base, networkName);
+    if (client.fallback) esplora.assertApiBase(client.fallback, networkName, 'fallback API base URL');
+    if (Array.isArray(client.hosts)) {
+      for (const h of client.hosts) esplora.assertApiBase(h, networkName, 'API host URL');
+    }
+  } catch (e) {
+    throw new UserError(e.message);
+  }
   if (!verifiedClients.has(client)) {
     if (typeof client.verifyChain !== 'function') throw new UserError('the API client cannot verify the chain (no verifyChain); refusing');
     let res;
     try {
-      res = await client.verifyChain(esplora.SIGNET_GENESIS, { requireDual });
+      res = await client.verifyChain(profile.genesis, { requireDual });
     } catch (e) {
       throw new UserError(`chain check failed: ${e.message}`);
     }
@@ -192,7 +291,7 @@ async function requireClient(ctx, args) {
         : [];
     if (requireDual && verifiedHosts.length < 2) {
       throw new UserError(
-        `--require-dual: need at least 2 distinct verified signet explorers, but only ${verifiedHosts.length} verified`
+        `--require-dual: need at least 2 distinct verified ${networkName} explorers, but only ${verifiedHosts.length} verified`
       );
     }
     const dropped = res && Array.isArray(res.dropped) ? res.dropped : [];
@@ -205,7 +304,7 @@ async function requireClient(ctx, args) {
       const droppedDesc = dropped.map((d) => `${esplora.redactUrl(d.host)} (${d.reason})`).join('; ');
       const warn = `dual-explorer downgrade to single host (${surviving}): dropped ${droppedDesc}; pass --require-dual to fail closed`;
       downgradeWarnings.push(warn);
-      const emit = ctx.log || ((m) => process.stderr.write(m + '\n'));
+      const emit = log || ((m) => process.stderr.write(m + '\n'));
       emit(`warning: ${warn}`);
     }
     clientVerifyMeta.set(client, {
@@ -218,11 +317,17 @@ async function requireClient(ctx, args) {
     const verifiedHosts = Array.isArray(client.hosts) ? client.hosts : [];
     if (verifiedHosts.length < 2) {
       throw new UserError(
-        `--require-dual: need at least 2 distinct verified signet explorers, but only ${verifiedHosts.length} verified`
+        `--require-dual: need at least 2 distinct verified ${networkName} explorers, but only ${verifiedHosts.length} verified`
       );
     }
   }
   return client;
+}
+
+/** The ctx's API client, guarded for the command's network (see ensureClientVerified). */
+async function requireClient(ctx, args, net = commandNet(ctx, args)) {
+  if (!ctx || !ctx.client) throw new UserError('no API client');
+  return ensureClientVerified(ctx.client, net.name, { requireDual: !!(args && args.requireDual), log: ctx.log });
 }
 
 function hasDual(client) {
@@ -325,8 +430,9 @@ function writeAtomic0600(file, content, { exclusive = false } = {}) {
   }
 }
 
-/** Write a fresh signet WIF atomically (0600 temp file + POSIX linkSync, never overwrite). Prints address + pubkey only. */
-async function keygen(_ctx, args) {
+/** Write a fresh WIF for the command's network (signet by default) atomically (0600 temp file + POSIX linkSync, never overwrite). Prints address + pubkey only. */
+async function keygen(ctx, args) {
+  const net = commandNet(ctx, args);
   const file = path.resolve(need(args, 'out'));
   try {
     fs.lstatSync(file);
@@ -335,15 +441,15 @@ async function keygen(_ctx, args) {
     if (e instanceof UserError) throw e;
     if (e.code !== 'ENOENT') throw e;
   }
-  const kp = htlc.randomKeyPair(NETWORK);
+  const kp = htlc.randomKeyPair(net.NET);
   try {
     writeAtomic0600(file, kp.toWIF() + '\n', { exclusive: true });
   } catch (e) {
     if (e.code === 'EEXIST') throw new UserError(`refusing to overwrite existing file ${file}`);
     throw e;
   }
-  const me = fund.p2wpkh(kp.publicKey, NETWORK);
-  return { network: NETWORK_NAME, address: me.address, pubkey: Buffer.from(kp.publicKey).toString('hex'), keyFile: file };
+  const me = fund.p2wpkh(kp.publicKey, net.NET);
+  return { network: net.name, address: me.address, pubkey: Buffer.from(kp.publicKey).toString('hex'), keyFile: file };
 }
 
 function looksLikeRawWif(s) {
@@ -389,20 +495,44 @@ function readPrivateFile(rawPath, label) {
   }
 }
 
-/** Load a key file (one WIF line). Refuses group/world-readable files on POSIX, mainnet WIFs, and uncompressed keys. */
-function loadKey(keyFile) {
+/**
+ * Load a key file (one WIF line) for `networkName` ('signet' by default). Refuses group/world-readable files on POSIX,
+ * a WIF of the other network (decoded strictly with the network's version byte: 0xef on signet, 0x80 on mainnet) and uncompressed
+ * keys. The error never shows the key.
+ */
+function loadKey(keyFile, networkName = 'signet') {
+  if (networkName !== 'signet' && networkName !== 'mainnet') throw new UserError(`unsupported network ${JSON.stringify(String(networkName).slice(0, 40))}`);
   if (!keyFile) throw new UserError('missing required --key-file');
   const file = path.resolve(String(keyFile));
+  // A symbolic link is refused (the permission check below would judge the target, not the name the operator gave).
+  let isLink = false;
+  try {
+    isLink = fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    /* a missing file is reported by readPrivateFile */
+  }
+  if (isLink) throw new UserError(`key file ${file} is a symbolic link; refusing (give the real 0600 file)`);
   const wif = readPrivateFile(keyFile, 'key file').trim();
   if (!/^[5KLc9]/.test(wif) || wif.length < 51) throw new UserError(`key file ${file} does not contain a WIF`);
-  if (/^[5KL]/.test(wif)) {
-    throw new UserError(`key file ${file} holds a MAINNET private key (WIF prefix ${wif[0]}). Signet keys only: use keygen.`);
-  }
   let kp;
-  try {
-    kp = htlc.keyPairFromWif(wif, NETWORK);
-  } catch (e) {
-    throw new UserError(`key file ${file}: not a signet/testnet WIF (${e.message})`);
+  if (networkName === 'signet') {
+    if (/^[5KL]/.test(wif)) {
+      throw new UserError(`key file ${file} holds a MAINNET private key (WIF prefix ${wif[0]}). Signet keys only: use keygen.`);
+    }
+    try {
+      kp = htlc.keyPairFromWif(wif, resolveNetwork('signet'));
+    } catch (e) {
+      throw new UserError(`key file ${file}: not a signet/testnet WIF (${e.message})`);
+    }
+  } else {
+    if (/^[c9]/.test(wif)) {
+      throw new UserError(`key file ${file} holds a SIGNET/testnet private key (WIF prefix ${wif[0]}); a mainnet run needs a mainnet (0x80) key. Use keygen.`);
+    }
+    try {
+      kp = htlc.keyPairFromWif(wif, resolveNetwork('mainnet'));
+    } catch (e) {
+      throw new UserError(`key file ${file}: not a mainnet WIF (${e.message})`);
+    }
   }
   if (Buffer.from(kp.publicKey).length !== 33) {
     throw new UserError(`key file ${file} holds an UNCOMPRESSED key; segwit needs a compressed one (use keygen)`);
@@ -485,10 +615,11 @@ function scriptFromArgs(args) {
   return { rs, fields: htlc.decodeRedeemScript(rs) };
 }
 
-function describeScript(rs, fields) {
+function describeScript(rs, fields, net) {
+  if (!net || !net.name || !net.NET) throw new Error('describeScript: no network given (internal error)');
   return {
-    network: NETWORK_NAME,
-    address: htlc.p2wshAddress(rs, NETWORK),
+    network: net.name,
+    address: htlc.p2wshAddress(rs, net.NET),
     scriptPubKey: htlc.p2wshScriptPubKey(rs).toString('hex'),
     witnessScript: rs.toString('hex'),
     hashlock: fields.hashlock.toString('hex'),
@@ -499,9 +630,11 @@ function describeScript(rs, fields) {
   };
 }
 
-/** Parse optional --max-fee-rate (default 50 sat/vB on signet; configurable 1..2000). */
-function resolveMaxFeeRate(args) {
-  if (args.maxFeeRate === undefined) return esplora.DEFAULT_FEE_RATE_CAP;
+/** Parse optional --max-fee-rate (default 50 sat/vB on signet, 200 on mainnet; configurable 1..2000). */
+function resolveMaxFeeRate(args, networkName = 'signet') {
+  const profile = NETWORK_PROFILES[networkName];
+  if (!profile) throw new UserError(`unsupported network ${JSON.stringify(String(networkName).slice(0, 40))}`);
+  if (args.maxFeeRate === undefined) return profile.defaultMaxFeeRate;
   return uint('--max-fee-rate', args.maxFeeRate, { min: esplora.FEE_RATE_FLOOR, max: esplora.MAX_FEE_RATE_CAP });
 }
 
@@ -512,7 +645,7 @@ function resolveMaxFeeRate(args) {
  * floor = 'soft' (lock): the same check is only reported in `feeCheck` and `warnings`.
  */
 async function resolveFeeRate(client, args, { floor = 'soft', maxFeeRate } = {}) {
-  const cap = maxFeeRate !== undefined ? maxFeeRate : resolveMaxFeeRate(args);
+  const cap = maxFeeRate !== undefined ? maxFeeRate : resolveMaxFeeRate(args, client && client.network === 'mainnet' ? 'mainnet' : 'signet');
   let estimate;
   let usedDual = false;
   try {
@@ -733,25 +866,28 @@ function readSwapFile(file, opts = {}) {
     }
     const profile = typeof pub.profile === 'string' ? pub.profile.trim().toLowerCase() : '';
     const fileNetwork = typeof pub.network === 'string' ? pub.network.trim().toLowerCase() : '';
-    if (profile === 'btc-mainnet' || fileNetwork === 'mainnet') {
+    // The network this read is for (signet by default). Mainnet is fail-closed: refused unless the caller passes allowMainnetForTest.
+    const expectedNetwork = String(opts.network || NETWORK_NAME).trim().toLowerCase();
+    try {
+      assertNetworkAllowed(expectedNetwork, { allowMainnetForTest: opts.allowMainnetForTest === true });
+    } catch (e) {
+      throw new UserError(`--swap: ${abs}: ${e.message}`);
+    }
+    if ((profile === 'btc-mainnet' || fileNetwork === 'mainnet') && expectedNetwork !== 'mainnet') {
       throw new UserError(
-        `--swap: ${abs} targets Bitcoin MAINNET (${profile || fileNetwork}); mainnet is disabled (fail-closed) and this script is signet-only`
+        `--swap: ${abs} targets Bitcoin MAINNET (${profile || fileNetwork}); mainnet is disabled (fail-closed) and this run is on ${expectedNetwork}`
       );
     }
     // MEDIUM-6: Whitelist exact (profile, network) pairs so unknown or mismatched profiles are refused.
     if (!Object.prototype.hasOwnProperty.call(BTC_PROFILE_NETWORK, profile)) {
       throw new UserError(
-        `--swap: ${abs} has unsupported BTC profile ${JSON.stringify(pub.profile)} (allowed: btc-signet, btc-regtest)`
+        `--swap: ${abs} has unsupported BTC profile ${JSON.stringify(pub.profile)} (allowed: btc-signet, btc-regtest, btc-mainnet)`
       );
     }
     if (BTC_PROFILE_NETWORK[profile] !== fileNetwork) {
       throw new UserError(
         `--swap: ${abs} profile "${profile}" does not match network "${fileNetwork}" (expected "${BTC_PROFILE_NETWORK[profile]}"); refusing`
       );
-    }
-    const expectedNetwork = String(opts.network || NETWORK_NAME).trim().toLowerCase();
-    if (expectedNetwork === 'mainnet') {
-      throw new UserError('--network mainnet is disabled (fail-closed); this script is signet-only');
     }
     if (fileNetwork !== expectedNetwork) {
       throw new UserError(
@@ -922,17 +1058,11 @@ const SWAP_ROLE = { lock: 'bob', refund: 'bob', claim: 'alice' }; // watch / sta
  * Bind a command to the swap file. Returns { args, sw }; fills omitted script/amount/outpoint terms from the
  * swap file and refuses any CLI flag that disagrees with the swap file. sw is null without --swap.
  */
-function bindSwap(rawArgs, kind) {
+function bindSwap(rawArgs, kind, net) {
+  if (!net || !net.name) throw new Error('bindSwap: no network given (internal error)');
   const args = normalizeCliAliases(rawArgs);
-  const requestedNetwork = args.network !== undefined ? String(args.network).trim().toLowerCase() : NETWORK_NAME;
-  if (requestedNetwork === 'mainnet') {
-    throw new UserError('--network mainnet is disabled (fail-closed); this script is signet-only');
-  }
-  if (requestedNetwork !== NETWORK_NAME) {
-    throw new UserError(`--network "${requestedNetwork}" is not supported; this script is ${NETWORK_NAME}-only`);
-  }
   if (args.swap === undefined) return { args, sw: null };
-  const sw = readSwapFile(need(args, 'swap'), { network: requestedNetwork });
+  const sw = readSwapFile(need(args, 'swap'), { network: net.name, allowMainnetForTest: net.allowMainnetForTest });
   const role = SWAP_ROLE[kind];
   if (role && sw.role !== role) throw new UserError(`${kind} is ${role}'s command but the swap file is ${sw.role}'s; refusing`);
 
@@ -1097,18 +1227,20 @@ function swapReport(sw) {
 
 // ---------------------------------------------------------------- commands
 
-async function address(_ctx, args) {
+async function address(ctx, args) {
+  const net = commandNet(ctx, args);
   const { rs, fields } = scriptFromArgs(normalizeCliAliases(args));
-  return describeScript(rs, fields);
+  return describeScript(rs, fields, net);
 }
 
 async function tip(ctx, args = {}) {
-  const client = await requireClient(ctx, args);
+  const net = commandNet(ctx, args);
+  const client = await requireClient(ctx, args, net);
   const info = await fetchTipInfo(client, ctx);
   const meta = clientVerifyMeta.get(client);
   const warnings = clientDowngradeWarnings(client);
   const baseOut = {
-    network: NETWORK_NAME,
+    network: net.name,
     tipHeight: info.tipHeight,
     api: esplora.redactUrl(client.base),
     apiAnswered: esplora.redactUrl(client.lastHost || client.base),
@@ -1138,14 +1270,15 @@ async function tip(ctx, args = {}) {
 }
 
 async function balance(ctx, args) {
-  const client = await requireClient(ctx, args);
-  const a = assertSignetAddress('ADDRESS', need(args, 'address', 'ADDRESS'));
+  const net = commandNet(ctx, args);
+  const client = await requireClient(ctx, args, net);
+  const a = assertAddressForNetwork('ADDRESS', need(args, 'address', 'ADDRESS'), net.name);
   const [utxos, info] = await Promise.all([fetchAddressUtxos(client, a, { mode: 'spendable' }), fetchTipInfo(client, ctx)]);
   const sum = (f) => utxos.filter(f).reduce((s, u) => s + u.value, 0);
   const meta = clientVerifyMeta.get(client);
   const warnings = clientDowngradeWarnings(client);
   return {
-    network: NETWORK_NAME,
+    network: net.name,
     address: a,
     tipHeight: info.tipHeight,
     confirmedSats: sum((u) => u.confirmed),
@@ -1191,7 +1324,8 @@ function acquireLockRecord(lockRecordPath, payload) {
 }
 
 /** Load and cryptographically verify an unconfirmed funding tx for `lock --replace`. */
-async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate) {
+async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate, net) {
+  if (!net || !net.name) throw new Error('replaceFundingLock: no network given (internal error)');
   const fundingTxid = txidArg('--txid', need(args, 'txid'));
   const bobPub = Buffer.from(kp.publicKey).toString('hex');
   if (args.bobPubkey !== undefined && hexPub('--bob-pubkey', args.bobPubkey) !== bobPub) {
@@ -1275,7 +1409,8 @@ async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate) {
       throw new UserError(`--replace: --amount-sats ${wantAmt} disagrees with pending funding tx HTLC output ${htlcAmount}; refusing`);
     }
   }
-  const me = fund.p2wpkh(kp.publicKey, NETWORK);
+  assertLockSatsForNet(net, htlcAmount);
+  const me = fund.p2wpkh(kp.publicKey, net.NET);
   if (oldTx.outs.length > 2) {
     throw new UserError(`--replace: pending funding tx ${fundingTxid} has ${oldTx.outs.length} outputs (expected 1 or 2); refusing`);
   }
@@ -1421,7 +1556,7 @@ async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate) {
         witnessScript: rs,
         amount: htlcAmount,
         feeRate: rate,
-        network: NETWORK,
+        network: net.NET,
       });
     } catch (e) {
       throw new UserError(e.message);
@@ -1481,7 +1616,7 @@ async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate) {
     dryRun: !args.send,
     sent: false,
     replace: true,
-    ...describeScript(rs, fields),
+    ...describeScript(rs, fields, net),
     from: me.address,
     tipHeight,
     blocksToLocktime,
@@ -1556,12 +1691,14 @@ async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate) {
 
 /** Bob funds the HTLC from his P2WPKH key (or with --replace, RBF-bumps an unconfirmed funding tx). Dry run unless --send. */
 async function lock(ctx, args0) {
-  const client = await requireClient(ctx, args0);
-  const { args, sw } = bindSwap(args0, 'lock');
-  const kp = loadKey(need(args, 'keyFile', 'key-file'));
-  const maxFeeRate = resolveMaxFeeRate(args);
+  const net = commandNet(ctx, args0);
+  enforceMainnetGuardrails(net, 'lock', args0);
+  const client = await requireClient(ctx, args0, net);
+  const { args, sw } = bindSwap(args0, 'lock', net);
+  const kp = loadKey(need(args, 'keyFile', 'key-file'), net.name);
+  const maxFeeRate = resolveMaxFeeRate(args, net.name);
   if (args.replace === true) {
-    return replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate);
+    return replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate, net);
   }
 
   const bobPub = Buffer.from(kp.publicKey).toString('hex');
@@ -1591,6 +1728,7 @@ async function lock(ctx, args0) {
     throw new UserError('refusing to lock under a PUBLIC TEST-VECTOR hashlock (its preimage is in the docs); make a fresh secret');
   }
   const amount = uint('--amount-sats', need(args, 'amountSats', 'amount-sats'), { min: 1 });
+  assertLockSatsForNet(net, amount);
   checkScriptAgainstSwap(fields, sw);
 
   const lockRecordPath = resolveLockRecordPath(args, sw);
@@ -1609,7 +1747,7 @@ async function lock(ctx, args0) {
   const warnings = [...clientDowngradeWarnings(client)];
   if (blocksToLocktime < MIN_LOCK_BLOCKS) warnings.push(`only ${blocksToLocktime} blocks to the locktime; the design wants T_b - tip >= ${MIN_LOCK_BLOCKS} (Alice will refuse)`);
 
-  const htlcAddr = htlc.p2wshAddress(rs, NETWORK);
+  const htlcAddr = htlc.p2wshAddress(rs, net.NET);
   const existingHtlcUtxos = await fetchAddressUtxos(client, htlcAddr, { mode: 'union' });
   if (existingHtlcUtxos.length > 0) {
     const refs = existingHtlcUtxos.map((u) => `${u.txid}:${u.vout} (${u.value} sats)`).join(', ');
@@ -1624,11 +1762,11 @@ async function lock(ctx, args0) {
     );
   }
 
-  const me = fund.p2wpkh(kp.publicKey, NETWORK);
+  const me = fund.p2wpkh(kp.publicKey, net.NET);
   const all = await fetchAddressUtxos(client, me.address, { mode: 'spendable' });
   const spendable = args.allowUnconfirmed ? all : all.filter((u) => u.confirmed);
   if (!spendable.length) {
-    throw new UserError(`no ${args.allowUnconfirmed ? '' : 'confirmed '}utxos at ${me.address}; fund it from a signet faucet first`);
+    throw new UserError(`no ${args.allowUnconfirmed ? '' : 'confirmed '}utxos at ${me.address}${net.name === 'signet' ? '; fund it from a signet faucet first' : ''}`);
   }
   const feeRes = await resolveFeeRate(client, args, { floor: 'soft', maxFeeRate });
   const { feeRate, feeRateSource, feeCheck } = feeRes;
@@ -1648,7 +1786,7 @@ async function lock(ctx, args0) {
 
   let built;
   try {
-    built = fund.buildFundingTx({ keyPair: kp, utxos: spendable, witnessScript: rs, amount, feeRate, network: NETWORK });
+    built = fund.buildFundingTx({ keyPair: kp, utxos: spendable, witnessScript: rs, amount, feeRate, network: net.NET });
   } catch (e) {
     throw new UserError(e.message);
   }
@@ -1658,7 +1796,7 @@ async function lock(ctx, args0) {
   const out = {
     dryRun: !args.send,
     sent: false,
-    ...describeScript(rs, fields),
+    ...describeScript(rs, fields, net),
     from: me.address,
     tipHeight,
     blocksToLocktime,
@@ -1937,12 +2075,13 @@ async function fetchVerifiedParentTx(client, prevTxid, preferredHosts = []) {
 
 /** Is the HTLC outpoint funded / confirmed / spent, and by which branch? Extracts the preimage from a claim. */
 async function status(ctx, args0) {
-  const client = await requireClient(ctx, args0);
-  const { args, sw } = bindSwap(args0, 'status');
+  const net = commandNet(ctx, args0);
+  const client = await requireClient(ctx, args0, net);
+  const { args, sw } = bindSwap(args0, 'status', net);
   const { txid, vout } = outpointArgs(args);
   const { rs, fields } = scriptFromArgs(args);
   checkScriptAgainstSwap(fields, sw);
-  const script = describeScript(rs, fields);
+  const script = describeScript(rs, fields, net);
   const tipInfo = await fetchTipInfo(client, ctx);
   const tipHeight = tipInfo.tipHeight;
   const warnings = [...clientDowngradeWarnings(client)];
@@ -2173,16 +2312,18 @@ function replacementOk(b, old) {
 
 /** Shared claim/refund flow (with --replace: the same spend again at a higher fee; refund also competes against unconfirmed claim at T_b). */
 async function spendHtlc(ctx, args0, kind) {
-  const client = await requireClient(ctx, args0);
-  const { args, sw } = bindSwap(args0, kind);
-  const kp = loadKey(need(args, 'keyFile', 'key-file'));
+  const net = commandNet(ctx, args0);
+  enforceMainnetGuardrails(net, kind, args0);
+  const client = await requireClient(ctx, args0, net);
+  const { args, sw } = bindSwap(args0, kind, net);
+  const kp = loadKey(need(args, 'keyFile', 'key-file'), net.name);
   const { txid, vout } = outpointArgs(args);
-  const to = assertSignetAddress('--to', need(args, 'to'));
+  const to = assertAddressForNetwork('--to', need(args, 'to'), net.name);
   const { rs, fields } = scriptFromArgs(args);
   checkScriptAgainstSwap(fields, sw);
   assertRoleKey(kp, fields, kind);
   const replace = args.replace === true;
-  const maxFeeRate = resolveMaxFeeRate(args);
+  const maxFeeRate = resolveMaxFeeRate(args, net.name);
 
   let preimage = null;
   if (kind === 'claim') {
@@ -2193,14 +2334,14 @@ async function spendHtlc(ctx, args0, kind) {
   const tipInfo = await fetchTipInfo(client, ctx);
   const tipHeight = tipInfo.tipHeight;
   const utxo = await fetchHtlcUtxo(client, txid, vout, rs, tipInfo);
-  if (!utxo) throw new UserError(`outpoint ${txid}:${vout} not found on signet`);
+  if (!utxo) throw new UserError(`outpoint ${txid}:${vout} not found on ${net.name}`);
   if (sw && sw.chain === 'btc' && kind === 'claim' && utxo.value !== sw.sats) {
     throw new UserError(
       `on-chain HTLC UTXO value ${utxo.value} sats disagrees with BTC swap file sats ${sw.sats}; refusing`
     );
   }
   const sp = await fetchOutspend(client, txid, vout);
-  const destinationScript = Buffer.from(bitcoin.address.toOutputScript(to, NETWORK));
+  const destinationScript = Buffer.from(bitcoin.address.toOutputScript(to, net.NET));
 
   const warnings = [...clientDowngradeWarnings(client)];
   let old = null;
@@ -2320,7 +2461,7 @@ async function spendHtlc(ctx, args0, kind) {
   if (!replace) {
     if (!utxo.confirmed && !args.allowUnconfirmed) throw new UserError('the funding tx is still unconfirmed (or missing a valid block height); wait, or pass --allow-unconfirmed');
     if (kind === 'claim' && !args.allowUnconfirmed) {
-      const minConf = args.minConfirmations === undefined ? K_FUND : uint('--min-confirmations', args.minConfirmations, { min: 1 });
+      const minConf = args.minConfirmations === undefined ? K_FUND : uint('--min-confirmations', args.minConfirmations, { min: net.name === 'mainnet' ? net.profile.minConfirmations : 1 });
       if (utxo.confirmations < minConf) {
         throw new UserError(`the funding has ${utxo.confirmations} confirmation(s); the design (§3.3 step 9') wants ${K_FUND} before Alice reveals. Wait, or lower --min-confirmations for a rehearsal`);
       }
@@ -2363,7 +2504,7 @@ async function spendHtlc(ctx, args0, kind) {
   const { feeRateSource, feeCheck } = fee;
   warnings.push(...fee.warnings);
   let feeRate = fee.feeRate;
-  const params = { redeemScript: rs, utxo: { txid, vout, value: utxo.value }, destination: to, network: NETWORK, keyPair: kp };
+  const params = { redeemScript: rs, utxo: { txid, vout, value: utxo.value }, destination: to, network: net.NET, keyPair: kp };
   const buildAt = (rate) => {
     try {
       return kind === 'claim' ? htlc.buildClaimTx({ ...params, feeRate: rate, preimage }) : htlc.buildRefundTx({ ...params, feeRate: rate });
@@ -2432,7 +2573,7 @@ async function spendHtlc(ctx, args0, kind) {
   const out = {
     dryRun: !args.send,
     sent: false,
-    network: NETWORK_NAME,
+    network: net.name,
     branch: kind,
     replace,
     outpoint: `${txid}:${vout}`,
@@ -2489,16 +2630,17 @@ const refund = (ctx, args) => spendHtlc(ctx, args, 'refund');
 
 /** Sweep all confirmed economic P2WPKH UTXOs of a signet key to a destination address. Dry run unless --send. */
 async function sweep(ctx, args) {
-  const client = await requireClient(ctx, args);
+  const net = commandNet(ctx, args);
+  const client = await requireClient(ctx, args, net);
   if (args.key !== undefined && args.keyFile !== undefined && path.resolve(String(args.key)) !== path.resolve(String(args.keyFile))) {
     throw new UserError('--key disagrees with --key-file; give one');
   }
   const keyPath = args.key !== undefined ? args.key : args.keyFile;
   if (!keyPath) throw new UserError('missing required --key (or --key-file)');
-  const kp = loadKey(keyPath);
-  const to = assertSignetAddress('--to', need(args, 'to'));
-  const maxFeeRate = resolveMaxFeeRate(args);
-  const me = fund.p2wpkh(kp.publicKey, NETWORK);
+  const kp = loadKey(keyPath, net.name);
+  const to = assertAddressForNetwork('--to', need(args, 'to'), net.name);
+  const maxFeeRate = resolveMaxFeeRate(args, net.name);
+  const me = fund.p2wpkh(kp.publicKey, net.NET);
 
   const [all, tipInfo] = await Promise.all([
     fetchAddressUtxos(client, me.address, { mode: 'spendable' }),
@@ -2513,7 +2655,7 @@ async function sweep(ctx, args) {
   const { feeRate, feeRateSource, feeCheck } = feeRes;
   let built;
   try {
-    built = fund.buildSweepTx({ keyPair: kp, utxos: confirmed, destination: to, feeRate, network: NETWORK });
+    built = fund.buildSweepTx({ keyPair: kp, utxos: confirmed, destination: to, feeRate, network: net.NET });
   } catch (e) {
     throw new UserError(e.message);
   }
@@ -2524,7 +2666,7 @@ async function sweep(ctx, args) {
   const out = {
     dryRun: !args.send,
     sent: false,
-    network: NETWORK_NAME,
+    network: net.name,
     from: me.address,
     to,
     tipHeight: tipInfo.tipHeight,
@@ -2564,7 +2706,8 @@ function revealsSecret(tx) {
  * broadcast the secret is not public.
  */
 async function broadcast(ctx, args) {
-  const client = await requireClient(ctx, args);
+  const net = commandNet(ctx, args);
+  const client = await requireClient(ctx, args, net);
   const sources = [args.hex !== undefined, args.hexFile !== undefined, args.hexStdin === true].filter(Boolean).length;
   if (sources !== 1) throw new UserError('give the transaction as exactly one of HEX, --hex-file FILE or --hex-stdin');
   let raw;
@@ -2586,7 +2729,7 @@ async function broadcast(ctx, args) {
   const outs = tx.outs.map((o) => {
     let addr = null;
     try {
-      addr = bitcoin.address.fromOutputScript(Buffer.from(o.script), NETWORK);
+      addr = bitcoin.address.fromOutputScript(Buffer.from(o.script), net.NET);
     } catch {
       /* non-standard */
     }
@@ -2596,7 +2739,7 @@ async function broadcast(ctx, args) {
   const out = {
     dryRun: !args.send,
     sent: false,
-    network: NETWORK_NAME,
+    network: net.name,
     txid: tx.getId(),
     version: tx.version,
     nLockTime: tx.locktime,
@@ -2622,7 +2765,8 @@ async function broadcast(ctx, args) {
  * `watch` early with a forged/consensus-invalid spend or hex-less outspend report.
  */
 async function watch(ctx, args) {
-  await requireClient(ctx, args);
+  const net = commandNet(ctx, args);
+  await requireClient(ctx, args, net);
   const interval = uint('--interval-seconds', args.intervalSeconds === undefined ? 30 : args.intervalSeconds, { min: 1, max: 3600 });
   const untilHeight = args.untilHeight === undefined ? null : uint('--until-height', args.untilHeight);
   const maxPolls = args.maxPolls === undefined ? Infinity : uint('--max-polls', args.maxPolls, { min: 1 });
@@ -2679,10 +2823,10 @@ const SPEND = {
   ...SCRIPT,
 };
 const SPECS = {
-  keygen: { flags: { out: 'v' }, api: false },
-  address: { flags: { ...SCRIPT }, api: false },
-  balance: { flags: { 'require-dual': 'b' }, positional: 'address', api: true },
-  tip: { flags: { 'require-dual': 'b' }, api: true },
+  keygen: { flags: { out: 'v', network: 'v' }, api: false },
+  address: { flags: { ...SCRIPT, network: 'v' }, api: false },
+  balance: { flags: { 'require-dual': 'b', network: 'v' }, positional: 'address', api: true },
+  tip: { flags: { 'require-dual': 'b', network: 'v' }, api: true },
   lock: {
     flags: {
       'key-file': 'v',
@@ -2713,8 +2857,8 @@ const SPECS = {
   status: { flags: { txid: 'v', vout: 'v', lock: 'v', swap: 'v', network: 'v', 'print-secret': 'b', 'require-dual': 'b', ...SCRIPT }, api: true },
   claim: { flags: { ...SPEND, 'secret-file': 'v', 'ignore-cutoff': 'b', 'min-confirmations': 'v' }, api: true },
   refund: { flags: { ...SPEND }, api: true },
-  sweep: { flags: { key: 'v', 'key-file': 'v', to: 'v', 'fee-rate': 'v', 'max-fee-rate': 'v', 'require-dual': 'b', send: 'b' }, api: true },
-  broadcast: { flags: { send: 'b', 'hex-file': 'v', 'hex-stdin': 'b', 'require-dual': 'b' }, positional: 'hex', api: true },
+  sweep: { flags: { key: 'v', 'key-file': 'v', to: 'v', 'fee-rate': 'v', 'max-fee-rate': 'v', 'require-dual': 'b', send: 'b', network: 'v' }, api: true },
+  broadcast: { flags: { send: 'b', 'hex-file': 'v', 'hex-stdin': 'b', 'require-dual': 'b', network: 'v' }, positional: 'hex', api: true },
   watch: { flags: { txid: 'v', vout: 'v', lock: 'v', swap: 'v', network: 'v', 'print-secret': 'b', 'require-dual': 'b', 'interval-seconds': 'v', 'until-height': 'v', 'max-polls': 'v', ...SCRIPT }, api: true },
 };
 const COMMANDS = { keygen, address, balance, tip, lock, status, claim, refund, sweep, broadcast, watch };
@@ -2726,7 +2870,7 @@ const SECRET_FLAG_RE = /^(secret|secret-hex|preimage|s|x|wif|privkey|private-key
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!command || !hasOwn(SPECS, command)) {
-    throw new UserError(`usage: node scripts/live.js <${Object.keys(SPECS).join('|')}> [flags]   (signet only)`);
+    throw new UserError(`usage: node scripts/live.js <${Object.keys(SPECS).join('|')}> [flags]   (signet; mainnet is disabled)`);
   }
   const spec = SPECS[command];
   const args = Object.create(null);
@@ -2783,25 +2927,45 @@ function stdoutStat() {
 const jsonOut = (obj) => JSON.stringify(obj, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
 
 async function main(argv) {
-  if (process.env.BTC_NETWORK && !/^(signet|testnet)$/i.test(process.env.BTC_NETWORK)) {
-    throw new UserError(`BTC_NETWORK=${process.env.BTC_NETWORK} is not signet; this tool is signet-only (unset it)`);
+  // Mainnet is fail-closed in the command line: NO flag and NO environment variable can enable it (BTC_MAINNET_ENABLED is a
+  // source constant in src/network.js and this function never passes allowMainnetForTest). The environment is judged first,
+  // whatever the command or flags say, so BTC_NETWORK=mainnet cannot be masked by --network signet.
+  const envNetwork = process.env.BTC_NETWORK;
+  if (envNetwork !== undefined && envNetwork !== '') {
+    const e = envNetwork.trim().toLowerCase();
+    if (e === 'mainnet' || e === 'bitcoin') {
+      try {
+        assertNetworkAllowed('mainnet', { allowMainnetForTest: false });
+      } catch (err) {
+        throw new UserError(`BTC_NETWORK=${envNetwork}: ${err.message}`);
+      }
+    }
+    if (!/^(signet|testnet)$/.test(e)) {
+      throw new UserError(`BTC_NETWORK=${envNetwork} is not signet; this tool runs on signet (unset it)`);
+    }
   }
   const { command, args } = parseArgs(argv);
+  let networkName;
+  try {
+    networkName = assertNetworkAllowed(args.network !== undefined ? args.network : NETWORK_NAME, { allowMainnetForTest: false });
+  } catch (err) {
+    throw new UserError(err.message);
+  }
   if (args.printSecret) assertStdoutNotFile(stdoutStat(), '--print-secret output');
   if (command === 'claim') assertStdoutNotFile(stdoutStat(), 'the claim output (its hex contains the swap secret)');
   if (['lock', 'claim', 'refund'].includes(command) && args.swap === undefined) {
     process.stderr.write('warning: no --swap FILE, the swap file\'s hashlock, role and phase are not checked\n');
   }
   if (args.printSecret) process.stderr.write('warning: --print-secret writes the swap secret to stdout; do not log or redirect it\n');
-  const ctx = { network: NETWORK_NAME, client: SPECS[command].api ? esplora.createClient() : null };
+  const ctx = { network: networkName, client: SPECS[command].api ? esplora.createClient({ network: networkName }) : null };
   const result = await COMMANDS[command](ctx, args);
   process.stdout.write(jsonOut(result) + '\n');
 }
 
 module.exports = {
   keygen, address, balance, tip, lock, status, claim, refund, sweep, broadcast, watch,
-  loadKey, readSecret, parseArgs, assertSignetAddress, scriptFromArgs, readSwapFile, loadSwapFile: readSwapFile, assertStdoutNotFile, resolveMaxFeeRate, UserError,
-  CLAIM_CUTOFF_BLOCKS, MIN_LOCK_BLOCKS, K_FUND, RBF_INCREMENT, FORBIDDEN_HASHLOCKS, NETWORK_NAME,
+  loadKey, readSecret, parseArgs, assertSignetAddress, assertAddressForNetwork, ensureClientVerified, scriptFromArgs, readSwapFile, loadSwapFile: readSwapFile, assertStdoutNotFile, resolveMaxFeeRate, UserError,
+  CLAIM_CUTOFF_BLOCKS, MIN_LOCK_BLOCKS, K_FUND, RBF_INCREMENT, FORBIDDEN_HASHLOCKS, NETWORK_NAME, BTC_PROFILE_NETWORK,
 };
 
 if (require.main === module) {

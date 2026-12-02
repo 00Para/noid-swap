@@ -33,6 +33,22 @@ Every gate also applies in a dry run (the default); `--send` is the only thing t
 | 15 | **Swap file (F3).** `--swap FILE` on `lock`, `claim`, `refund`, `status`, `watch`: read-only (the sealed secret is never touched); version 1, role/phase consistent (non-empty string `phase.phase`); hashlock is filled in when left out and must equal the file's when given, and the script's hashlock must equal it; `lock` needs a Bob file, `claim` an Alice file; `lock` and `claim` refuse a finished phase (`done`, `refunded`, `aborted`, `lost`); `refund` is allowed under an aborted file. Without `--swap` the CLI warns once. | `bindSwap`, `readSwapFile` | `disagrees with the swap file` / `phase.phase must be a non-empty string` |
 | 16 | **Throwaway-key sweep & coin selection.** `sweep --key FILE --to ADDR [--fee-rate N] [--max-fee-rate N] [--send]` drains confirmed economic P2WPKH UTXOs (skipping unconfirmed and uneconomic inputs with `value <= 68 * feeRate` with warning), enforces the hard fee floor and dust payout threshold, self-checks every BIP-143 input signature, and defaults to dry-run. `buildFundingTx` rejects duplicate outpoints and handles narrow changeless coin-selection bands cleanly. | `sweep`, `fund.buildSweepTx`, `fund.buildFundingTx` | `no confirmed utxos` / `no economic utxos` / `below the dust threshold` / `below the explorer's estimate` |
 
+## Mainnet: built, tested against mock hosts, and switched OFF
+
+`src/network.js` pins `BTC_MAINNET_ENABLED = false` (like `swap-cli/src/btc_params.rs` and `ui/app/lib/btc-invitation.js`). The flag is
+a source constant: no environment variable, no CLI flag and no argument can change it.
+
+- `node scripts/live.js ... --network mainnet` and `BTC_NETWORK=mainnet` (any case, also `bitcoin`) exit non-zero with `MAINNET_DISABLED`
+  before any request or file write; `BTC_NETWORK` is judged first, so `--network signet` cannot mask it. `main()` never passes
+  `allowMainnetForTest`.
+- The exported command functions and `esplora.createClient` accept `network: 'mainnet'` only with the explicit boolean
+  `allowMainnetForTest: true` on the ctx / options (the tests' mock hosts); `ui/app/lib/btc-ops.js` has no route to it.
+- Behind that switch, mainnet is stricter than signet: two verified explorers always (`requireDual` forced) with the pinned mainnet
+  genesis; API bases that name signet, testnet, testnet4, regtest or liquid are refused; keys are `0x80` WIFs and addresses
+  `bc1...` only (cross-network keys, addresses and swap files are refused both ways); lock amounts within 10,000..25,000,000 sats;
+  `claim` refuses `--min-confirmations` below 3, `--ignore-cutoff` and `--allow-unconfirmed`; the default `--max-fee-rate` is 200.
+- Nothing here has touched real mainnet: the tests use two mock mainnet hosts. Flipping the flag is the owner's decision for v0.5.0.
+
 ## What the swap file does NOT carry (honest list)
 
 `swap-cli` has no Bitcoin pair yet (TASKS M3.1). Its swap file format (version 1, `swapfile.rs`) holds the hashlock,

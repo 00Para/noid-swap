@@ -2526,3 +2526,825 @@ test('M3.1 byte-for-byte P2WSH & BtcSwapFile parity with Rust swap-cli btc', asy
   assert.equal(locked.swap.equivVerified, true);
   assert.equal(locked.swap.noidFundedFinal, true);
 });
+
+// ================================================================ Milestone 3: Bitcoin MAINNET (fail-closed) in scripts/live.js
+// Mainnet sits behind BTC_MAINNET_ENABLED = false (src/network.js). The command line can NEVER run on mainnet. The tests below
+// that exercise mainnet pass ctx.allowMainnetForTest === true to the exported command functions, against two MOCK mainnet hosts.
+
+const { spawnSync } = require('child_process');
+const netmod = require('../src/network');
+const LIVE_JS = path.join(__dirname, '..', 'scripts', 'live.js');
+
+// ---- fixtures: keys, script, chain
+const TIPM = 880000;
+const LOCKTIME_M = TIPM + 24;
+const mkKey = (byte) => htlc.keyPairFromPrivateKey(Buffer.alloc(32, byte), 'mainnet');
+const ALICE_M = mkKey(0x11);
+const BOB_M = mkKey(0x22);
+const SECRET_M = sha256(Buffer.from('noid-swap btc live.test.js MAINNET mock secret'));
+const HASHLOCK_M = hex(sha256(SECRET_M));
+const RS_M = htlc.buildRedeemScript({ hashlock: HASHLOCK_M, alicePubkey: hex(ALICE_M.publicKey), bobPubkey: hex(BOB_M.publicKey), locktime: LOCKTIME_M });
+const HTLC_ADDR_M = htlc.p2wshAddress(RS_M, 'mainnet');
+const BOB_ADDR_M = fund.p2wpkh(BOB_M.publicKey, 'mainnet').address;
+const ALICE_ADDR_M = fund.p2wpkh(ALICE_M.publicKey, 'mainnet').address;
+const DEST_M = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'; // BIP-173 mainnet P2WPKH example
+const BOB_UTXOS_M = [{ txid: 'aa'.repeat(32), vout: 0, value: 30_000_000, confirmed: true, blockHeight: TIPM - 10 }];
+const BOB_KEY_M = path.join(tmp, 'bob-main.key');
+const ALICE_KEY_M = path.join(tmp, 'alice-main.key');
+const SECRET_FILE_M = path.join(tmp, 'secret-main.txt');
+writeKeyFile(BOB_KEY_M, BOB_M.toWIF() + '\n');
+writeKeyFile(ALICE_KEY_M, ALICE_M.toWIF() + '\n');
+fs.writeFileSync(SECRET_FILE_M, '0x' + hex(SECRET_M) + '\n', { mode: 0o600 });
+
+const MAIN = { network: 'mainnet', allowMainnetForTest: true };
+
+/** In-memory MAINNET: two mock hosts (a one-host client is refused), a client that declares network 'mainnet'. */
+function mockMainnetClient(state = {}) {
+  const c = mockClient({ tip: TIPM, utxos: { [BOB_ADDR_M]: BOB_UTXOS_M }, fee: 40, ...state });
+  c.network = 'mainnet';
+  c.base = 'https://mock-a.example/api';
+  c.fallback = 'https://mock-b.example/api';
+  c.hosts = [c.base, c.fallback];
+  c.initialHostCount = 2;
+  c.verifyChain = async (expected, opts) => {
+    c.state.verifyCalls = (c.state.verifyCalls || 0) + 1;
+    c.state.verifyArgs = [expected, opts];
+    if (c.state.wrongChain) throw new Error('API host https://mock-a.example/api reports genesis 00000008819873e9, not the mainnet genesis');
+    return { genesis: expected, verified: c.hosts.slice(), dropped: [] };
+  };
+  return c;
+}
+const mctx = (c, extra = {}) => ({ client: c, ...MAIN, ...extra });
+function fundedChainM(opts = {}) {
+  const c = mockMainnetClient();
+  const f = fund.buildFundingTx({ keyPair: BOB_M, utxos: BOB_UTXOS_M, witnessScript: RS_M, amount: 100000, feeRate: 2, network: 'mainnet' });
+  const txid = mine(c, f.hex, { height: TIPM - 3, ...opts });
+  return { c, txid, vout: 0, value: 100000, fundingHex: f.hex };
+}
+const scriptArgsM = { witnessScript: hex(RS_M) };
+const lockArgsM = { keyFile: BOB_KEY_M, hashlock: HASHLOCK_M, alicePubkey: hex(ALICE_M.publicKey), locktime: String(LOCKTIME_M), amountSats: '100000' };
+const claimArgsM = { keyFile: ALICE_KEY_M, to: DEST_M, secretFile: SECRET_FILE_M, ...scriptArgsM };
+const refundArgsM = { keyFile: BOB_KEY_M, to: BOB_ADDR_M, ...scriptArgsM };
+const claimAtM = (f, extra = {}) => ({ ...claimArgsM, txid: f.txid, vout: '0', ...extra });
+const refundAtM = (f, extra = {}) => ({ ...refundArgsM, txid: f.txid, vout: '0', ...extra });
+function pendingClaimM(f, { rate = 3 } = {}) {
+  const b = htlc.buildClaimTx({ redeemScript: RS_M, utxo: { txid: f.txid, vout: 0, value: 100000 }, destination: DEST_M, network: 'mainnet', preimage: SECRET_M, keyPair: ALICE_M, feeRate: rate });
+  const id = mine(f.c, b.hex, { confirmed: false });
+  f.c.state.outspends[`${f.txid}:0`] = { spent: true, txid: id, vin: 0, confirmed: false, blockHeight: null };
+  return { ...b, id };
+}
+
+const MAINNET_DISABLED = /MAINNET_DISABLED.*BTC_MAINNET_ENABLED = false/s;
+
+// ---- spawned CLI: NO flag and NO environment variable can run the command line on mainnet
+function runCli(args, env = {}) {
+  const base = { PATH: process.env.PATH, HOME: process.env.HOME || os.tmpdir(), BTC_API_URL: 'http://127.0.0.1:1/signet/api', BTC_API_FALLBACK_URL: '' };
+  return spawnSync(process.execPath, [LIVE_JS, ...args], { encoding: 'utf8', env: { ...base, ...env }, timeout: 30000 });
+}
+
+test('M3 CLI: --network mainnet and BTC_NETWORK=mainnet always exit non-zero with MAINNET_DISABLED, before any network or file', () => {
+  const keyOut = path.join(tmp, 'cli-mainnet-keygen.key');
+  const cases = [
+    { args: ['tip', '--network', 'mainnet'] },
+    { args: ['tip', '--network', 'MAINNET'] },
+    { args: ['tip', '--network', ' mainnet '] },
+    { args: ['keygen', '--network', 'mainnet', '--out', keyOut] },
+    { args: ['address', '--network', 'mainnet', '--hashlock', HASHLOCK, '--alice-pubkey', H.ALICE_PUB_HEX, '--bob-pubkey', H.BOB_PUB_HEX, '--locktime', '600'] },
+    { args: ['balance', '--network', 'mainnet', DEST_M] },
+    { args: ['lock', '--network', 'mainnet', '--key-file', BOB_KEY_M, '--hashlock', HASHLOCK_M, '--alice-pubkey', hex(ALICE_M.publicKey), '--locktime', String(LOCKTIME_M), '--amount-sats', '100000'] },
+    { args: ['lock', '--network', 'mainnet', '--key-file', BOB_KEY_M, '--send'] },
+    { args: ['status', '--network', 'mainnet', '--txid', 'ab'.repeat(32)] },
+    { args: ['claim', '--network', 'mainnet', '--key-file', ALICE_KEY_M, '--secret-file', SECRET_FILE_M, '--to', DEST_M, '--txid', 'ab'.repeat(32), '--send'] },
+    { args: ['refund', '--network', 'mainnet', '--key-file', BOB_KEY_M, '--to', BOB_ADDR_M, '--txid', 'ab'.repeat(32)] },
+    { args: ['sweep', '--network', 'mainnet', '--key-file', BOB_KEY_M, '--to', DEST_M, '--send'] },
+    { args: ['broadcast', '--network', 'mainnet', '--hex-stdin'] },
+    { args: ['watch', '--network', 'mainnet', '--txid', 'ab'.repeat(32), '--max-polls', '1'] },
+    { args: ['tip'], env: { BTC_NETWORK: 'mainnet' } },
+    { args: ['tip'], env: { BTC_NETWORK: 'MAINNET' } },
+    { args: ['tip'], env: { BTC_NETWORK: 'bitcoin' } },
+    { args: ['tip', '--network', 'signet'], env: { BTC_NETWORK: 'mainnet' } }, // the environment cannot be masked by a flag
+    { args: ['keygen', '--out', keyOut], env: { BTC_NETWORK: 'mainnet' } },
+    { args: ['address', '--hashlock', HASHLOCK, '--alice-pubkey', H.ALICE_PUB_HEX, '--bob-pubkey', H.BOB_PUB_HEX, '--locktime', '600'], env: { BTC_NETWORK: 'mainnet' } },
+    // no other variable (or the flag-like names an attacker might try) enables it
+    { args: ['tip', '--network', 'mainnet'], env: { BTC_MAINNET_ENABLED: '1', BTC_ALLOW_MAINNET_FOR_TEST: '1', ALLOW_MAINNET_FOR_TEST: 'true', BTC_API_URL: 'https://mempool.space/api', BTC_API_FALLBACK_URL: 'https://blockstream.info/api' } },
+    { args: ['tip'], env: { BTC_NETWORK: 'mainnet', BTC_MAINNET_ENABLED: 'true', BTC_API_URL: 'https://mempool.space/api' } },
+  ];
+  for (const { args, env } of cases) {
+    const r = runCli(args, env);
+    const label = `${args.join(' ')} ${env ? JSON.stringify(env) : ''}`;
+    assert.notEqual(r.status, 0, label);
+    assert.match(r.stderr, MAINNET_DISABLED, label);
+    assert.equal(r.stdout, '', `${label}: nothing printed`);
+    assert.ok(!r.stderr.includes(H.bob.toWIF()) && !r.stderr.includes(BOB_M.toWIF()), label);
+  }
+  assert.equal(fs.existsSync(keyOut), false, 'keygen on mainnet wrote no key file');
+});
+
+test('M3 CLI: other networks are refused, signet stays the default and still works offline', () => {
+  for (const net of ['testnet', 'regtest', 'bitcoin', 'liquid', '']) {
+    const r = runCli(['tip', '--network', net]);
+    assert.notEqual(r.status, 0, net);
+    assert.match(r.stderr, /unsupported network|needs a value/, net);
+  }
+  for (const v of ['regtest', 'liquid', 'foo']) {
+    const r = runCli(['tip'], { BTC_NETWORK: v });
+    assert.notEqual(r.status, 0, v);
+    assert.match(r.stderr, /is not signet/, v);
+  }
+  // signet (default, explicit flag, and the signet/testnet spellings of BTC_NETWORK) runs the offline `address` command
+  const addrArgs = ['address', '--hashlock', HASHLOCK, '--alice-pubkey', H.ALICE_PUB_HEX, '--bob-pubkey', H.BOB_PUB_HEX, '--locktime', String(LOCKTIME)];
+  const outs = [
+    runCli(addrArgs),
+    runCli([...addrArgs, '--network', 'signet']),
+    runCli([...addrArgs, '--network', 'Signet']),
+    runCli(addrArgs, { BTC_NETWORK: 'signet' }),
+    runCli(addrArgs, { BTC_NETWORK: 'testnet' }),
+  ].map((r) => {
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  });
+  for (const o of outs) {
+    assert.equal(o.network, 'signet');
+    assert.match(o.address, /^tb1q/);
+    assert.equal(o.address, outs[0].address);
+  }
+  // keygen without a network flag is still a signet key
+  const out = path.join(tmp, 'cli-signet-keygen.key');
+  const k = runCli(['keygen', '--out', out]);
+  assert.equal(k.status, 0, k.stderr);
+  assert.equal(JSON.parse(k.stdout).network, 'signet');
+  assert.match(fs.readFileSync(out, 'utf8'), /^c/);
+});
+
+// ---- the exported functions: mainnet needs the explicit programmatic switch
+test('M3 command functions: mainnet is refused without ctx.allowMainnetForTest === true (ctx.network or args.network), before the client is touched', async () => {
+  const c = mockMainnetClient();
+  const calls = [];
+  const spyClient = new Proxy(c, { get: (t, k) => { calls.push(String(k)); return t[k]; } });
+  const attempts = [
+    () => live.tip({ client: spyClient, network: 'mainnet' }, {}),
+    () => live.tip({ client: spyClient }, { network: 'mainnet' }),
+    () => live.tip({ client: spyClient, network: 'mainnet', allowMainnetForTest: 'true' }, {}),
+    () => live.tip({ client: spyClient, network: 'mainnet', allowMainnetForTest: 1 }, {}),
+    () => live.tip({ client: spyClient, network: 'mainnet' }, { allowMainnetForTest: true }), // an ARGUMENT can never carry the switch
+    () => live.balance({ client: spyClient, network: 'mainnet' }, { address: DEST_M }),
+    () => live.keygen({ network: 'mainnet' }, { out: path.join(tmp, 'no-main.key') }),
+    () => live.address({ network: 'mainnet' }, { hashlock: HASHLOCK_M, alicePubkey: hex(ALICE_M.publicKey), bobPubkey: hex(BOB_M.publicKey), locktime: '600' }),
+    () => live.lock({ client: spyClient, network: 'mainnet' }, lockArgsM),
+    () => live.status({ client: spyClient, network: 'mainnet' }, { txid: 'ab'.repeat(32), ...scriptArgsM }),
+    () => live.claim({ client: spyClient, network: 'mainnet' }, { ...claimArgsM, txid: 'ab'.repeat(32), vout: '0' }),
+    () => live.refund({ client: spyClient, network: 'mainnet' }, { ...refundArgsM, txid: 'ab'.repeat(32), vout: '0' }),
+    () => live.sweep({ client: spyClient, network: 'mainnet' }, { keyFile: BOB_KEY_M, to: DEST_M }),
+    () => live.broadcast({ client: spyClient, network: 'mainnet' }, { hex: 'aa' }),
+    () => live.watch({ client: spyClient, network: 'mainnet' }, { txid: 'ab'.repeat(32), maxPolls: '1', ...scriptArgsM }),
+  ];
+  for (const [i, fn] of attempts.entries()) await assert.rejects(fn, MAINNET_DISABLED, `attempt ${i}`);
+  assert.deepEqual(calls, [], 'the client was never touched');
+  assert.equal(fs.existsSync(path.join(tmp, 'no-main.key')), false);
+  // ctx and args must agree on the network
+  await assert.rejects(() => live.tip({ client: mockClient(), network: 'signet' }, { network: 'mainnet' }), /disagrees with the network of this run/);
+  await assert.rejects(() => live.tip({ client: mockMainnetClient(), ...MAIN }, { network: 'signet' }), /disagrees with the network of this run/);
+  // other names are unsupported even with the switch
+  for (const bad of ['testnet', 'regtest', 'bitcoin']) {
+    await assert.rejects(() => live.tip({ client: mockClient(), network: bad, allowMainnetForTest: true }, {}), /unsupported network/, bad);
+  }
+  // signet keeps working with and without the switch, and with 'signet' spelled either way
+  assert.equal((await live.tip({ client: mockClient() })).network, 'signet');
+  assert.equal((await live.tip({ client: mockClient(), network: 'signet', allowMainnetForTest: true })).network, 'signet');
+  assert.equal((await live.tip({ client: mockClient() }, { network: 'SIGNET' })).network, 'signet');
+});
+
+// ---- client guard: network match, two hosts, pinned genesis
+test('M3 mainnet client guard: two verified hosts ALWAYS, the mainnet genesis, a client built for mainnet, mainnet-shaped URLs', async () => {
+  // happy path: one chain check, with the pinned mainnet genesis and requireDual forced
+  const c = mockMainnetClient();
+  const t = await live.tip(mctx(c), {});
+  assert.equal(t.network, 'mainnet');
+  assert.equal(t.tipHeight, TIPM);
+  assert.equal(c.state.verifyArgs[0], netmod.BTC_MAINNET_GENESIS);
+  assert.deepEqual(c.state.verifyArgs[1], { requireDual: true }, 'requireDual is forced on mainnet even though the caller did not ask');
+  await live.tip(mctx(c), {});
+  assert.equal(c.state.verifyCalls, 1, 'verified once per client');
+  // signet still verifies with the pinned signet genesis and requireDual only when asked
+  const sc = mockClient();
+  sc.verifyChain = async (g, o) => { sc.state.verifyArgs = [g, o]; return { genesis: g, verified: [sc.base], dropped: [] }; };
+  await live.tip({ client: sc }, {});
+  assert.equal(sc.state.verifyArgs[0], netmod.BTC_SIGNET_GENESIS);
+  assert.deepEqual(sc.state.verifyArgs[1], { requireDual: false });
+
+  // single-host mainnet client: refused although --require-dual was NOT passed (and also when it is)
+  const one = mockMainnetClient();
+  one.hosts = [one.base];
+  one.fallback = null;
+  one.initialHostCount = 1;
+  await assert.rejects(() => live.tip(mctx(one), {}), /need at least 2 distinct verified mainnet explorers, but only 1 verified/);
+  await assert.rejects(() => live.lock(mctx(one), lockArgsM), /need at least 2 distinct verified mainnet explorers/);
+  await assert.rejects(() => live.tip(mctx(one), { requireDual: true }), /need at least 2 distinct verified mainnet explorers/);
+  // ... also when the client was already verified once
+  const cached = mockMainnetClient();
+  await live.tip(mctx(cached), {});
+  cached.hosts = [cached.base];
+  await assert.rejects(() => live.tip(mctx(cached), {}), /need at least 2 distinct verified mainnet explorers/);
+  // a host that cannot be verified as mainnet: the chain check fails (and nothing else runs)
+  const wrong = mockMainnetClient({ wrongChain: true });
+  await assert.rejects(() => live.tip(mctx(wrong), {}), /chain check failed.*not the mainnet genesis/s);
+  await assert.rejects(() => live.lock(mctx(wrong), lockArgsM), /chain check failed/);
+  assert.deepEqual(wrong.state.broadcasts, []);
+
+  // network of the client must match the network of the run, in both directions
+  const signetClientOnMainnet = mockClient();
+  signetClientOnMainnet.hosts = ['https://a.example/api', 'https://b.example/api'];
+  await assert.rejects(() => live.tip(mctx(signetClientOnMainnet), {}), /no declared network, not mainnet/);
+  const declaredSignet = mockMainnetClient();
+  declaredSignet.network = 'signet';
+  await assert.rejects(() => live.tip(mctx(declaredSignet), {}), /built for "signet", not mainnet/);
+  const mainnetClientOnSignet = mockMainnetClient();
+  await assert.rejects(() => live.tip({ client: mainnetClientOnSignet }, {}), /built for "mainnet", not signet/);
+  // URL shape: a /signet/ (or testnet, regtest, liquid) base on a mainnet client, and a mainnet base on a signet client
+  for (const bad of ['https://mock-a.example/signet/api', 'https://mock-a.example/testnet4/api', 'https://mock-a.example/regtest/api', 'https://mock-a.example/liquid/api']) {
+    const b = mockMainnetClient();
+    b.base = bad;
+    b.hosts = [bad, 'https://mock-b.example/api'];
+    await assert.rejects(() => live.tip(mctx(b), {}), /not a mainnet endpoint/, bad);
+  }
+  const fb = mockMainnetClient();
+  fb.fallback = 'https://mock-b.example/signet/api';
+  await assert.rejects(() => live.tip(mctx(fb), {}), /fallback API base URL.*not a mainnet endpoint/);
+  const hostBad = mockMainnetClient();
+  hostBad.hosts = [hostBad.base, 'https://mock-b.example/testnet/api'];
+  await assert.rejects(() => live.tip(mctx(hostBad), {}), /API host URL.*not a mainnet endpoint/);
+  const sigBase = mockClient();
+  sigBase.base = 'https://mock.example/api';
+  await assert.rejects(() => live.tip({ client: sigBase }, {}), /not a signet endpoint/);
+});
+
+// ---- keys and addresses
+test('M3 mainnet keys: keygen writes a 0x80 WIF (bc1q), 0600; cross-network WIFs are refused both ways', async () => {
+  const out = path.join(tmp, 'main-new.key');
+  const r = await live.keygen(MAIN, { out });
+  assert.equal(r.network, 'mainnet');
+  assert.match(r.address, /^bc1q[0-9a-z]{38}$/);
+  assert.match(r.pubkey, /^0[23][0-9a-f]{64}$/);
+  const wif = fs.readFileSync(out, 'utf8').trim();
+  assert.match(wif, /^[KL][1-9A-HJ-NP-Za-km-z]{51}$/, 'mainnet compressed WIF');
+  assert.ok(!JSON.stringify(r).includes(wif), 'the private key is never in the output');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+  const kp = live.loadKey(out, 'mainnet');
+  assert.equal(hex(kp.publicKey), r.pubkey);
+  assert.equal(fund.p2wpkh(kp.publicKey, 'mainnet').address, r.address);
+  await assert.rejects(() => live.keygen(MAIN, { out }), /refusing to overwrite/);
+  // a mainnet WIF is refused on signet (by default and by name), a signet WIF is refused on mainnet
+  assert.throws(() => live.loadKey(out), /MAINNET private key/);
+  assert.throws(() => live.loadKey(out, 'signet'), /MAINNET private key/);
+  assert.throws(() => live.loadKey(ALICE_KEY, 'mainnet'), /SIGNET\/testnet private key/);
+  assert.throws(() => live.loadKey(BOB_KEY, 'mainnet'), /SIGNET\/testnet private key/);
+  // a mainnet-prefixed string with the signet version byte (or the reverse) cannot decode under the other network
+  const signetPrefixed = path.join(tmp, 'sig-as-main.key');
+  writeKeyFile(signetPrefixed, H.bob.toWIF() + '\n');
+  assert.throws(() => live.loadKey(signetPrefixed, 'mainnet'), /not a mainnet WIF|SIGNET/);
+  // an uncompressed mainnet key (prefix 5) is refused, garbage and a missing file too
+  const unc = htlc.ECPair.fromPrivateKey(Buffer.alloc(32, 0x33), { network: bitcoin.networks.bitcoin, compressed: false }).toWIF();
+  const uncFile = path.join(tmp, 'main-unc.key');
+  writeKeyFile(uncFile, unc + '\n');
+  assert.throws(() => live.loadKey(uncFile, 'mainnet'), /UNCOMPRESSED/);
+  const garbage = path.join(tmp, 'main-garbage.key');
+  writeKeyFile(garbage, 'hello world\n');
+  assert.throws(() => live.loadKey(garbage, 'mainnet'), /does not contain a WIF/);
+  assert.throws(() => live.loadKey(path.join(tmp, 'nope.key'), 'mainnet'), /not found/);
+  // group/world-readable keys are refused on mainnet too
+  if (process.platform !== 'win32') {
+    const loose = path.join(tmp, 'main-loose.key');
+    fs.writeFileSync(loose, BOB_M.toWIF() + '\n', { mode: 0o644 });
+    fs.chmodSync(loose, 0o644);
+    assert.throws(() => live.loadKey(loose, 'mainnet'), /insecure permissions/);
+  }
+  // a symbolic link to a perfectly good 0600 key is refused, on both networks (the permission check would judge the target, not the name given)
+  const mainLink = path.join(tmp, 'main-link.key');
+  const signetLink = path.join(tmp, 'signet-link.key');
+  try {
+    fs.symlinkSync(BOB_KEY_M, mainLink);
+    fs.symlinkSync(BOB_KEY, signetLink);
+    assert.throws(() => live.loadKey(mainLink, 'mainnet'), /is a symbolic link; refusing/);
+    assert.throws(() => live.loadKey(signetLink), /is a symbolic link; refusing/);
+    assert.throws(() => live.loadKey(signetLink, 'signet'), /is a symbolic link; refusing/);
+    // a dangling link is a symlink refusal too, never a read
+    const dangling = path.join(tmp, 'dangling.key');
+    fs.symlinkSync(path.join(tmp, 'does-not-exist.key'), dangling);
+    assert.throws(() => live.loadKey(dangling, 'mainnet'), /is a symbolic link; refusing/);
+    // and the real files still load
+    assert.equal(hex(live.loadKey(BOB_KEY_M, 'mainnet').publicKey), hex(BOB_M.publicKey));
+    assert.equal(hex(live.loadKey(BOB_KEY).publicKey), H.BOB_PUB_HEX);
+  } catch (e) {
+    if (!e || (e.code !== 'EPERM' && e.code !== 'EACCES')) throw e; // a platform that cannot create symlinks
+  }
+  // networks other than signet / mainnet are not key networks
+  assert.throws(() => live.loadKey(BOB_KEY_M, 'testnet4'), /unsupported network/);
+  assert.throws(() => live.loadKey(BOB_KEY_M, 'regtest'), /unsupported network/);
+});
+
+test('M3 assertAddressForNetwork: mainnet is strictly single-case bc1 (BIP-173/350); tb1, bcrt1, legacy and mixed case are refused; signet unchanged', () => {
+  const A = live.assertAddressForNetwork;
+  // accepted: bech32 P2WPKH/P2WSH, bech32m taproot, all-uppercase
+  assert.equal(A('x', DEST_M, 'mainnet'), DEST_M);
+  assert.equal(A('x', DEST_M.toUpperCase(), 'mainnet'), DEST_M);
+  assert.equal(A('x', ` ${HTLC_ADDR_M} `, 'mainnet'), HTLC_ADDR_M);
+  assert.equal(A('x', 'bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0', 'mainnet'), 'bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0');
+  // refused on mainnet
+  const refused = [
+    ['tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', /signet\/testnet\/regtest address/],
+    ['TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX', /signet\/testnet\/regtest address/],
+    ['bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080', /signet\/testnet\/regtest address/],
+    ['1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2', /legacy \(base58\)/],
+    ['3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy', /legacy \(base58\)/],
+    ['mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', /legacy \(base58\)/],
+    ['2N2JD6wb56AfK4tfmM6PwdVmoYk2dCKf4Br', /legacy \(base58\)/],
+    ['nipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', /legacy \(base58\)/],
+    ['bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3T4', /mixes upper and lower case/],
+    ['Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4', /mixes upper and lower case/],
+    ['bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5', /not a valid mainnet address/], // bad checksum
+    ['bc1', /not a valid mainnet address|not a mainnet bech32/],
+    ['hello', /not a mainnet bech32/],
+    ['', /not a mainnet bech32/],
+    [42, /not an address/],
+    [null, /not an address/],
+  ];
+  for (const [bad, re] of refused) assert.throws(() => A('--to', bad, 'mainnet'), re, String(bad));
+  // signet: unchanged (including the by-name refusals of mainnet / regtest / legacy)
+  assert.equal(A('x', 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', 'signet'), 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx');
+  assert.equal(A('x', 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx'), 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', 'signet is the default');
+  assert.throws(() => A('x', DEST_M, 'signet'), /MAINNET address/);
+  assert.throws(() => A('x', 'bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080', 'signet'), /regtest address/);
+  assert.throws(() => A('x', 'mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'signet'), /legacy testnet/);
+  assert.throws(() => A('x', DEST_M, 'regtest'), /unsupported network/);
+  assert.throws(() => A('x', DEST_M, 'testnet'), /unsupported network/);
+});
+
+// ---- the whole mainnet lifecycle against two mock mainnet hosts
+test('M3 mock-mainnet lifecycle: keygen, address, balance, tip, lock (dry run, --send, --lock-record), status, claim (dry run, --send, --replace), refund (dry run, --send), sweep', async () => {
+  const c = mockMainnetClient();
+  // address / balance / tip
+  const a = await live.address(MAIN, { hashlock: HASHLOCK_M, alicePubkey: hex(ALICE_M.publicKey), bobPubkey: hex(BOB_M.publicKey), locktime: String(LOCKTIME_M) });
+  assert.equal(a.network, 'mainnet');
+  assert.equal(a.address, HTLC_ADDR_M);
+  assert.match(a.address, /^bc1q/);
+  assert.equal(a.witnessScript, hex(RS_M));
+  const bal = await live.balance(mctx(c), { address: BOB_ADDR_M });
+  assert.equal(bal.network, 'mainnet');
+  assert.equal(bal.confirmedSats, 30_000_000);
+  assert.equal(bal.tipHeight, TIPM);
+  await assert.rejects(() => live.balance(mctx(c), { address: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx' }), /signet\/testnet\/regtest address/);
+  assert.equal((await live.tip(mctx(c), {})).network, 'mainnet');
+
+  // lock: dry run builds + self-checks and sends nothing; default max fee rate is the MAINNET 200
+  const dry = await live.lock(mctx(c), lockArgsM);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.sent, false);
+  assert.equal(dry.network, 'mainnet');
+  assert.equal(dry.address, HTLC_ADDR_M);
+  assert.equal(dry.from, BOB_ADDR_M);
+  assert.equal(dry.feeRate, 40);
+  assert.equal(dry.maxFeeRate, 200);
+  assert.equal(dry.claimCutoffHeight, LOCKTIME_M - 6);
+  assert.deepEqual(c.state.broadcasts, []);
+  const dtx = bitcoin.Transaction.fromHex(dry.hex);
+  assert.equal(hex(dtx.outs[0].script), hex(htlc.p2wshScriptPubKey(RS_M)));
+  assert.equal(bitcoin.address.fromOutputScript(dtx.outs[1].script, bitcoin.networks.bitcoin), BOB_ADDR_M, 'change goes to Bob on mainnet');
+  assert.ok(fund.checkFundingTx(dry.hex, { pubkey: BOB_M.publicKey, inputValues: [30_000_000] }).ok);
+  assert.ok(!JSON.stringify(dry).includes(BOB_M.toWIF()));
+
+  // lock --send with a lock record: exactly the dry-run hex, once; a second --send is a double lock
+  const rec = path.join(tmp, 'main-lock.sent');
+  const sent = await live.lock(mctx(c), { ...lockArgsM, send: true, lockRecord: rec });
+  assert.equal(sent.sent, true);
+  assert.deepEqual(c.state.broadcasts, [dry.hex]);
+  assert.equal(JSON.parse(fs.readFileSync(rec, 'utf8')).status, 'sent');
+  assert.equal(JSON.parse(fs.readFileSync(rec, 'utf8')).hashlock, HASHLOCK_M);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, send: true, lockRecord: rec }), /refusing double-lock: lock record already exists/);
+  assert.equal(c.state.broadcasts.length, 1);
+
+  // the funding is mined: status (unconfirmed, then claimable), then claim
+  const f = fundedChainM();
+  const s0 = await live.status(mctx(f.c), { txid: f.txid, vout: '0', ...scriptArgsM });
+  assert.equal(s0.network, 'mainnet');
+  assert.equal(s0.funded, true);
+  assert.equal(s0.confirmations, 4);
+  assert.equal(s0.state, 'funded (claimable)');
+  assert.equal(s0.address, HTLC_ADDR_M);
+  const cd = await live.claim(mctx(f.c), claimAtM(f));
+  assert.equal(cd.dryRun, true);
+  assert.equal(cd.network, 'mainnet');
+  assert.equal(cd.to, DEST_M);
+  assert.equal(cd.feeRate, 40);
+  assert.deepEqual(f.c.state.broadcasts, []);
+  assert.equal(hex(extractPreimage(cd.hex, { hashlock: HASHLOCK_M })), hex(SECRET_M));
+  const { hex: _claimHex, ...claimRest } = cd;
+  assert.ok(!JSON.stringify(claimRest).includes(hex(SECRET_M)), 'the secret is only inside the hex');
+  assert.ok(!JSON.stringify(cd).includes(ALICE_M.toWIF()));
+  const cs = await live.claim(mctx(f.c), claimAtM(f, { send: true }));
+  assert.equal(cs.sent, true);
+  assert.deepEqual(f.c.state.broadcasts, [cd.hex]);
+
+  // claim --replace of a pending claim: the same spend at a higher fee (BIP-125)
+  const p = fundedChainM();
+  const old = pendingClaimM(p, { rate: 3 });
+  const rep = await live.claim(mctx(p.c), claimAtM(p, { replace: true }));
+  assert.equal(rep.replace, true);
+  assert.equal(rep.network, 'mainnet');
+  assert.equal(rep.feeRate, 40);
+  assert.ok(rep.fee > 100000 - Number(bitcoin.Transaction.fromHex(old.hex).outs[0].value));
+  const repSent = await live.claim(mctx(p.c), claimAtM(p, { replace: true, send: true }));
+  assert.equal(repSent.sent, true);
+  // ... and past T_b - 6 it still works (the secret is already public) with the warning, while a plain claim there is refused
+  p.c.state.tip = LOCKTIME_M - 5;
+  const late = await live.claim(mctx(p.c), claimAtM(p, { replace: true }));
+  assert.match(late.warnings.join(' '), /replacing already-public claim past T_b - 6/);
+  const plainLate = fundedChainM();
+  plainLate.c.state.tip = LOCKTIME_M - 5;
+  await assert.rejects(() => live.claim(mctx(plainLate.c), claimAtM(plainLate)), /past the claim cutoff/);
+
+  // a claim status on the mempool spend extracts the preimage hash (no secret) on mainnet
+  const sp = await live.status(mctx(p.c), { txid: p.txid, vout: '0', ...scriptArgsM });
+  assert.equal(sp.spent, true);
+  assert.equal(sp.spend.branch, 'claim');
+  assert.equal(sp.preimageFound, true);
+  assert.equal(sp.preimageHash, '0x' + HASHLOCK_M);
+  assert.equal(sp.preimage, null);
+
+  // refund: too early is refused; at the locktime the dry run builds, --send broadcasts once
+  const rf = fundedChainM();
+  await assert.rejects(() => live.refund(mctx(rf.c), refundAtM(rf)), /too early: locktime/);
+  rf.c.state.tip = LOCKTIME_M;
+  const rd = await live.refund(mctx(rf.c), refundAtM(rf));
+  assert.equal(rd.dryRun, true);
+  assert.equal(rd.branch, 'refund');
+  assert.equal(rd.network, 'mainnet');
+  assert.equal(rd.to, BOB_ADDR_M);
+  assert.deepEqual(rf.c.state.broadcasts, []);
+  const rs = await live.refund(mctx(rf.c), refundAtM(rf, { send: true }));
+  assert.equal(rs.sent, true);
+  assert.deepEqual(rf.c.state.broadcasts, [rd.hex]);
+  assert.ok(!JSON.stringify(rd).includes(BOB_M.toWIF()));
+
+  // sweep (dry run + --send), watch, broadcast
+  const sw = mockMainnetClient();
+  const sd = await live.sweep(mctx(sw), { keyFile: BOB_KEY_M, to: DEST_M });
+  assert.equal(sd.dryRun, true);
+  assert.equal(sd.network, 'mainnet');
+  assert.equal(sd.to, DEST_M);
+  assert.equal(sd.maxFeeRate, 200);
+  await assert.rejects(() => live.sweep(mctx(sw), { keyFile: BOB_KEY_M, to: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx' }), /signet\/testnet\/regtest address/);
+  await assert.rejects(() => live.sweep(mctx(sw), { keyFile: ALICE_KEY, to: DEST_M }), /SIGNET\/testnet private key/);
+  const ss = await live.sweep(mctx(sw), { keyFile: BOB_KEY_M, to: DEST_M, send: true });
+  assert.equal(ss.sent, true);
+  assert.deepEqual(sw.state.broadcasts, [sd.hex]);
+  const w = await live.watch(mctx(f.c, { sleep: async () => {}, log: () => {} }), { txid: f.txid, vout: '0', maxPolls: '2', ...scriptArgsM });
+  assert.equal(w.network, 'mainnet');
+  assert.equal(w.watch.stoppedBecause, 'max-polls reached');
+  const b = await live.broadcast(mctx(mockMainnetClient()), { hex: dry.hex });
+  assert.equal(b.network, 'mainnet');
+  assert.equal(b.outputs[0].address, HTLC_ADDR_M);
+  assert.equal(b.outputs[1].address, BOB_ADDR_M);
+});
+
+// ---- the same mainnet commands through the REAL esplora client over two fake hosts (the dual-explorer code paths run)
+const NOWM = 1793817000;
+const MN_HOSTS = ['https://mempool.space/api', 'https://blockstream.info/api'];
+const TIPM_HASH = '00000000000000000002a7c4c1e48d76c5a37902165a270156b7a8d72728a054';
+
+/** One shared in-memory mainnet behind two hosts; `hostBehaviour[host]` can make a host fail, lie about its genesis or serve another tip. */
+function fakeMainnetExplorer(over = {}) {
+  const st = {
+    tip: TIPM, utxos: { [BOB_ADDR_M]: BOB_UTXOS_M }, txs: {}, hexes: {}, outspends: {}, addrTx: {}, fee: 40, broadcasts: [],
+    hostBehaviour: {}, calls: [], ...over,
+  };
+  const fetch = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const host = MN_HOSTS.find((h) => url.startsWith(h));
+    const p = url.slice(host.length);
+    st.calls.push(`${method} ${host.includes('mempool') ? 'A' : 'B'} ${p}`);
+    const beh = st.hostBehaviour[host] || {};
+    if (beh.down) throw new TypeError('fetch failed (mock transport error)');
+    const respond = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)) });
+    let m;
+    if (method === 'POST' && p === '/tx') {
+      const id = bitcoin.Transaction.fromHex(init.body).getId();
+      st.broadcasts.push({ host, hex: init.body });
+      return respond(id);
+    }
+    if (p === '/block-height/0') return respond(beh.genesis || netmod.BTC_MAINNET_GENESIS);
+    if (p === '/blocks/tip/height') return respond(String(beh.tip !== undefined ? beh.tip : st.tip));
+    if (p === '/blocks/tip/hash') return respond(TIPM_HASH);
+    if (p === `/block/${TIPM_HASH}`) return respond({ id: TIPM_HASH, height: beh.tip !== undefined ? beh.tip : st.tip, timestamp: NOWM - 60, previousblockhash: '00'.repeat(32) });
+    if ((m = /^\/address\/([0-9a-z]+)\/utxo$/.exec(p))) {
+      return respond((st.utxos[m[1]] || []).map((u) => ({ txid: u.txid, vout: u.vout, value: u.value, status: u.confirmed ? { confirmed: true, block_height: u.blockHeight } : { confirmed: false } })));
+    }
+    if ((m = /^\/address\/([0-9a-z]+)$/.exec(p))) return respond({ chain_stats: { tx_count: st.addrTx[m[1]] || 0 }, mempool_stats: { tx_count: 0 } });
+    if (p === '/fee-estimates') return respond({ 1: st.fee + 5, 2: st.fee, 3: st.fee - 5 });
+    if ((m = /^\/tx\/([0-9a-f]{64})$/.exec(p))) return st.txs[m[1]] ? respond(st.txs[m[1]]) : respond('Transaction not found', 404);
+    if ((m = /^\/tx\/([0-9a-f]{64})\/hex$/.exec(p))) return st.hexes[m[1]] ? respond(st.hexes[m[1]]) : respond('Transaction not found', 404);
+    if ((m = /^\/tx\/([0-9a-f]{64})\/outspend\/(\d+)$/.exec(p))) return st.txs[m[1]] ? respond(st.outspends[`${m[1]}:${m[2]}`] || { spent: false }) : respond('Transaction not found', 404);
+    return respond('not found (mock)', 404);
+  };
+  const mineReal = (txHex, { height = TIPM - 3, confirmed = true } = {}) => {
+    const tx = bitcoin.Transaction.fromHex(txHex);
+    const id = tx.getId();
+    st.txs[id] = { txid: id, vout: tx.outs.map((o) => ({ value: Number(o.value), scriptpubkey: hex(o.script) })), status: confirmed ? { confirmed: true, block_height: height } : { confirmed: false } };
+    st.hexes[id] = txHex;
+    return id;
+  };
+  return { st, fetch, mineReal };
+}
+function realMainnetCtx(ex, extra = {}) {
+  const client = esplora.createClient({ ...{ network: 'mainnet', allowMainnetForTest: true }, base: MN_HOSTS[0], fallback: MN_HOSTS[1], fetch: ex.fetch });
+  return { client, ...MAIN, nowSecs: NOWM, ...extra };
+}
+test('M3 mainnet through the real esplora client over TWO hosts: tip, balance, lock (dry run, --send fan-out), status, claim, refund all use the dual-explorer paths', async () => {
+  const ex = fakeMainnetExplorer();
+  const ctx = realMainnetCtx(ex);
+  assert.equal(ctx.client.network, 'mainnet');
+  assert.deepEqual(ctx.client.hosts, MN_HOSTS);
+  // tip: both hosts, header freshness, dual verified
+  const tip = await live.tip(ctx, {});
+  assert.equal(tip.network, 'mainnet');
+  assert.equal(tip.tipHeight, TIPM);
+  assert.equal(tip.dualVerified, true);
+  assert.equal(tip.hosts.length, 2);
+  assert.equal(tip.headerTimeChecked, true);
+  assert.ok(ex.st.calls.some((c) => c === 'GET A /block-height/0') && ex.st.calls.some((c) => c === 'GET B /block-height/0'), 'the chain check asked BOTH hosts');
+  // balance: the UTXO set is the intersection of both hosts
+  const bal = await live.balance(ctx, { address: BOB_ADDR_M });
+  assert.equal(bal.confirmedSats, 30_000_000);
+  assert.ok(ex.st.calls.some((c) => c === `GET A /address/${BOB_ADDR_M}/utxo`) && ex.st.calls.some((c) => c === `GET B /address/${BOB_ADDR_M}/utxo`));
+  // lock: dry run (HTLC address checked on both hosts), then --send is posted to BOTH hosts, exactly once each
+  const dry = await live.lock(ctx, lockArgsM);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.network, 'mainnet');
+  assert.equal(dry.address, HTLC_ADDR_M);
+  assert.equal(dry.maxFeeRate, 200);
+  assert.equal(dry.feeRate, 40);
+  assert.ok(ex.st.calls.some((c) => c === `GET A /address/${HTLC_ADDR_M}` ) && ex.st.calls.some((c) => c === `GET B /address/${HTLC_ADDR_M}`), 'double-lock check on both hosts');
+  assert.equal(ex.st.broadcasts.length, 0);
+  const sent = await live.lock(ctx, { ...lockArgsM, send: true });
+  assert.equal(sent.sent, true);
+  assert.deepEqual(ex.st.broadcasts.map((b) => b.host).sort(), [...MN_HOSTS].sort());
+  assert.ok(ex.st.broadcasts.every((b) => b.hex === dry.hex), 'both hosts got exactly the dry-run hex');
+  // the funding confirms on both hosts: status and a claim dry run, a claim --send fan-out
+  const funding = fund.buildFundingTx({ keyPair: BOB_M, utxos: BOB_UTXOS_M, witnessScript: RS_M, amount: 100000, feeRate: 2, network: 'mainnet' });
+  const fid = ex.mineReal(funding.hex);
+  const s = await live.status(ctx, { txid: fid, vout: '0', ...scriptArgsM });
+  assert.equal(s.network, 'mainnet');
+  assert.equal(s.funded, true);
+  assert.equal(s.confirmations, 4);
+  assert.equal(s.state, 'funded (claimable)');
+  const cd = await live.claim(ctx, { ...claimArgsM, txid: fid, vout: '0' });
+  assert.equal(cd.dryRun, true);
+  assert.equal(cd.network, 'mainnet');
+  assert.equal(cd.to, DEST_M);
+  const before = ex.st.broadcasts.length;
+  const cs = await live.claim(ctx, { ...claimArgsM, txid: fid, vout: '0', send: true });
+  assert.equal(cs.sent, true);
+  const claimPosts = ex.st.broadcasts.slice(before);
+  assert.deepEqual(claimPosts.map((b) => b.host).sort(), [...MN_HOSTS].sort());
+  assert.ok(claimPosts.every((b) => b.hex === cd.hex));
+  // a minimum of 3 confirmations still applies through the real client; refund waits for the locktime
+  const ctx2 = realMainnetCtx(ex);
+  await assert.rejects(() => live.refund(ctx2, { ...refundArgsM, txid: fid, vout: '0' }), /too early/);
+  ex.st.tip = LOCKTIME_M;
+  const ctx3 = realMainnetCtx(ex);
+  const rd = await live.refund(ctx3, { ...refundArgsM, txid: fid, vout: '0' });
+  assert.equal(rd.branch, 'refund');
+  assert.equal(rd.network, 'mainnet');
+});
+
+test('M3 mainnet through the real esplora client: one dead host, one lying host (signet genesis), one stale tip and a single-host client all fail closed', async () => {
+  // one host down: the chain check drops it and the mainnet quorum (2) is missing
+  const down = fakeMainnetExplorer({ hostBehaviour: { [MN_HOSTS[1]]: { down: true } } });
+  await assert.rejects(() => live.tip(realMainnetCtx(down), {}), /chain check failed.*only 1 mainnet host\(s\) verified/s);
+  await assert.rejects(() => live.lock(realMainnetCtx(down), lockArgsM), /chain check failed/);
+  assert.equal(down.st.broadcasts.length, 0);
+  // one host reports the signet genesis behind a mainnet-looking URL
+  const lying = fakeMainnetExplorer({ hostBehaviour: { [MN_HOSTS[1]]: { genesis: netmod.BTC_SIGNET_GENESIS } } });
+  await assert.rejects(() => live.tip(realMainnetCtx(lying), {}), /chain check failed.*not the mainnet genesis/s);
+  await assert.rejects(() => live.lock(realMainnetCtx(lying), { ...lockArgsM, send: true }), /chain check failed/);
+  assert.equal(lying.st.broadcasts.length, 0);
+  // the two hosts disagree about the tip by more than the allowed skew
+  const skew = fakeMainnetExplorer({ hostBehaviour: { [MN_HOSTS[1]]: { tip: TIPM - 5 } } });
+  await assert.rejects(() => live.tip(realMainnetCtx(skew), {}), /skew/i);
+  await assert.rejects(() => live.lock(realMainnetCtx(skew), { ...lockArgsM, send: true }), /skew/i);
+  assert.equal(skew.st.broadcasts.length, 0);
+  // a single-host real client (no fallback): refused even though --require-dual was not asked for
+  const single = fakeMainnetExplorer();
+  const sctx = { client: esplora.createClient({ network: 'mainnet', allowMainnetForTest: true, base: MN_HOSTS[0], fallback: null, fetch: single.fetch }), ...MAIN, nowSecs: NOWM };
+  await assert.rejects(() => live.tip(sctx, {}), /chain check failed.*dual-explorer corroboration required/s);
+  await assert.rejects(() => live.lock(sctx, lockArgsM), /chain check failed/);
+  // a signet client cannot be used on a mainnet run, and a mainnet client cannot be used on signet
+  const sigClient = esplora.createClient({ base: 'https://mempool.space/signet/api', fallback: 'https://blockstream.info/signet/api', fetch: async () => { throw new Error('must not be called'); } });
+  await assert.rejects(() => live.tip({ client: sigClient, ...MAIN }, {}), /built for "signet", not mainnet/);
+  const mainClientOnSignet = esplora.createClient({ network: 'mainnet', allowMainnetForTest: true, base: MN_HOSTS[0], fallback: MN_HOSTS[1], fetch: async () => { throw new Error('must not be called'); } });
+  await assert.rejects(() => live.tip({ client: mainClientOnSignet }, {}), /built for "mainnet", not signet/);
+});
+
+// ---- guardrails
+test('M3 mainnet guardrails: lock sats in [10_000, 25_000_000], --min-confirmations >= 3, no --ignore-cutoff / --allow-unconfirmed on claim, fee cap 200, forbidden hashlocks', async () => {
+  const c = mockMainnetClient();
+  // lock sats strictly within the profile range (also in a dry run)
+  for (const bad of ['1', '330', '5000', '9999']) {
+    await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, amountSats: bad }), /outside the mainnet lock range \[10000, 25000000\]/, bad);
+  }
+  assert.equal((await live.lock(mctx(c), { ...lockArgsM, amountSats: '10000', allowSmallLock: true })).amountSats, 10000);
+  assert.equal((await live.lock(mctx(c), { ...lockArgsM, amountSats: '25000000' })).amountSats, 25_000_000);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, amountSats: '25000001' }), /outside the mainnet lock range/);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, amountSats: '2100000000000000' }), /outside the mainnet lock range/);
+  // the SIGNET rules are unchanged: 100 sats is below the economic minimum but not a mainnet-range error
+  await assert.rejects(() => live.lock({ client: mockClient({ fee: 40 }) }, { ...lockArgs, amountSats: '1000' }), /economic minimum lock/);
+  const bigSignet = mockClient({ utxos: { [BOB_ADDR]: [{ ...BOB_UTXOS[0], value: 4_000_000 }] } });
+  assert.equal((await live.lock({ client: bigSignet }, { ...lockArgs, amountSats: '3000000' })).dryRun, true, 'signet keeps its existing rules: no hard cap here');
+  assert.deepEqual(c.state.broadcasts, []);
+
+  // the fee-rate cap: default 200 on mainnet, 50 on signet; an explicit cap is still 1..2000
+  assert.equal((await live.lock(mctx(c), lockArgsM)).maxFeeRate, 200);
+  assert.equal((await live.lock(mctx(c), { ...lockArgsM, maxFeeRate: '500' })).maxFeeRate, 500);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, maxFeeRate: '2001' }), /--max-fee-rate/);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, maxFeeRate: '0' }), /--max-fee-rate/);
+  const rich = mockMainnetClient({ fee: 150 });
+  assert.equal((await live.lock(mctx(rich), lockArgsM)).feeRate, 150, 'an estimate of 150 passes under the mainnet default cap 200');
+  assert.equal((await live.lock({ client: mockClient({ fee: 150 }) }, lockArgs)).feeRate, 50, 'and is clamped to 50 on signet');
+  assert.equal(live.resolveMaxFeeRate({}), 50);
+  assert.equal(live.resolveMaxFeeRate({}, 'signet'), 50);
+  assert.equal(live.resolveMaxFeeRate({}, 'mainnet'), 200);
+  assert.equal(live.resolveMaxFeeRate({ maxFeeRate: '7' }, 'mainnet'), 7);
+  assert.throws(() => live.resolveMaxFeeRate({}, 'regtest'), /unsupported network/);
+
+  // claim: min confirmations (3 is the floor on mainnet), no cutoff override, no unconfirmed claim
+  const f = fundedChainM();
+  for (const mc of ['1', '2']) {
+    await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { minConfirmations: mc })), /--min-confirmations .* is below 3; mainnet always waits for 3 confirmations/, mc);
+  }
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { minConfirmations: '0' })), /--min-confirmations/);
+  assert.equal((await live.claim(mctx(f.c), claimAtM(f, { minConfirmations: '3' }))).dryRun, true);
+  assert.equal((await live.claim(mctx(f.c), claimAtM(f, { minConfirmations: '4' }))).dryRun, true);
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { minConfirmations: '5' })), /the funding has 4 confirmation\(s\)/);
+  // the funding is only 2 deep: the default (3) refuses, and --min-confirmations 1 cannot lower it
+  const shallow = mockMainnetClient();
+  const sf = fund.buildFundingTx({ keyPair: BOB_M, utxos: BOB_UTXOS_M, witnessScript: RS_M, amount: 100000, feeRate: 2, network: 'mainnet' });
+  const stxid = mine(shallow, sf.hex, { height: TIPM - 1 });
+  const sh = { c: shallow, txid: stxid };
+  await assert.rejects(() => live.claim(mctx(shallow), claimAtM(sh)), /the funding has 2 confirmation\(s\)/);
+  await assert.rejects(() => live.claim(mctx(shallow), claimAtM(sh, { minConfirmations: '1' })), /is below 3/);
+  // --ignore-cutoff refused on mainnet, even where the signet rule would let it through
+  f.c.state.tip = LOCKTIME_M - 5;
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f)), /past the claim cutoff/);
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { ignoreCutoff: true })), /--ignore-cutoff on a mainnet claim/);
+  f.c.state.tip = TIPM;
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { ignoreCutoff: true })), /--ignore-cutoff on a mainnet claim/, 'refused even when not needed');
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { ignoreCutoff: true, replace: true })), /--ignore-cutoff on a mainnet claim/);
+  // --allow-unconfirmed on a mainnet claim would reveal the secret before the funding is confirmed
+  const u = fundedChainM({ confirmed: false });
+  await assert.rejects(() => live.claim(mctx(u.c), claimAtM(u, { allowUnconfirmed: true })), /--allow-unconfirmed on a mainnet claim/);
+  await assert.rejects(() => live.claim(mctx(u.c), claimAtM(u)), /unconfirmed/);
+  assert.deepEqual(f.c.state.broadcasts, []);
+  assert.deepEqual(u.c.state.broadcasts, []);
+  // the same flags keep working on SIGNET (rehearsal behaviour is preserved)
+  const sg = fundedChain();
+  sg.c.state.tip = LOCKTIME - 5;
+  assert.match((await live.claim({ client: sg.c }, claimAt(sg, { ignoreCutoff: true }))).warnings[0], /refund may confirm first/);
+  sg.c.state.tip = TIP;
+  assert.equal((await live.claim({ client: sg.c }, claimAt(sg, { minConfirmations: '1' }))).dryRun, true);
+
+  // forbidden (public test-vector) hashlocks stay forbidden on mainnet, also under a script/--replace
+  for (const bad of live.FORBIDDEN_HASHLOCKS) {
+    await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, hashlock: bad }), /PUBLIC TEST-VECTOR/);
+  }
+  // key / script mismatch, locktime sanity and the lock-time window still apply
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, locktime: String(TIPM) }), /not above the current tip/);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, locktime: String(TIPM + 10000) }), /typo/);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, bobPubkey: hex(ALICE_M.publicKey) }), /does not match the key file/);
+  await assert.rejects(() => live.lock(mctx(c), { ...lockArgsM, keyFile: BOB_KEY }), /SIGNET\/testnet private key/);
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { keyFile: ALICE_KEY })), /SIGNET\/testnet private key/);
+  await assert.rejects(() => live.claim(mctx(f.c), claimAtM(f, { to: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx' })), /signet\/testnet\/regtest address/);
+  await assert.rejects(() => live.refund(mctx(f.c), refundAtM(f, { to: '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2' })), /legacy \(base58\)/);
+  assert.deepEqual(c.state.broadcasts, []);
+});
+
+test('M3 mainnet lock --replace (RBF of an unconfirmed funding) keeps the mainnet sats range and the network', async () => {
+  const c = mockMainnetClient();
+  const first = fund.buildFundingTx({ keyPair: BOB_M, utxos: BOB_UTXOS_M, witnessScript: RS_M, amount: 100000, feeRate: 2, network: 'mainnet' });
+  const id = mine(c, first.hex, { confirmed: false });
+  c.state.utxos[BOB_ADDR_M] = [...BOB_UTXOS_M];
+  c.state.utxos[HTLC_ADDR_M] = [];
+  const bump = await live.lock(mctx(c), { ...lockArgsM, replace: true, txid: id });
+  assert.equal(bump.network, 'mainnet');
+  assert.equal(bump.dryRun, true);
+  assert.match(bump.address, /^bc1q/);
+  assert.equal(bump.amountSats, 100000);
+  assert.ok(bump.fee > first.fee);
+  // an unconfirmed funding below the mainnet minimum cannot be replaced either
+  const small = fund.buildFundingTx({ keyPair: BOB_M, utxos: BOB_UTXOS_M, witnessScript: RS_M, amount: 6000, feeRate: 2, network: 'mainnet' });
+  const small2 = mockMainnetClient();
+  const sid = mine(small2, small.hex, { confirmed: false });
+  await assert.rejects(() => live.lock(mctx(small2), { ...lockArgsM, replace: true, txid: sid, amountSats: undefined }), /outside the mainnet lock range/);
+  assert.deepEqual(c.state.broadcasts, []);
+});
+
+// ---- swap files across networks
+test('M3 swap files: btc-mainnet is read only on a mainnet run (with the switch); btc-signet is refused on mainnet and btc-mainnet on signet; mismatched pairs are refused', async () => {
+  const rsM = RS_M;
+  const mainSwap = (name, over = {}) => {
+    const role = over.role || 'bob';
+    const network = over.network || 'mainnet';
+    const profile = over.profile || 'btc-mainnet';
+    const addr = htlc.p2wshAddress(rsM, network === 'mainnet' ? 'mainnet' : 'signet');
+    const file = path.join(tmp, `${name}.btc.json`);
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1, chain: 'btc', role, phase: over.phase || (role === 'alice' ? 'btc_locked' : 'noid_funded'), created_at: 1700000000,
+      public: {
+        profile, network, variant: 'raw', contract_version: 1, hashlock: '0x' + HASHLOCK_M, noid_claim_authority: 'o1x', contract_opening_hex: '00', contract_root: 'o1y',
+        alice_noid: 'o1a', bob_noid: 'o1b', amount_micronoid: 10000000, max_fee_micronoid: 50000, h_create: 300000, deadline_height: 301500, lock_by_height: 300078,
+        sats: over.sats !== undefined ? over.sats : 100000, locktime: LOCKTIME_M, alice_btc_pubkey: hex(ALICE_M.publicKey), bob_btc_pubkey: hex(BOB_M.publicKey), redeem_script_hex: hex(rsM), p2wsh_address: addr,
+      },
+      sealed_secret: null, sealed_btc_key: null, observed_funding_txid: over.fundingTxid || null, observed_funding_vout: over.fundingTxid ? 0 : null, revealed_secret_hex: null,
+      pending_intent: over.pending_intent || null, noid_funded_at_height: null, noid_funded_slot: null, noid_funded_creation_id: null,
+      noid_funded_final: over.noidFundedFinal !== undefined ? over.noidFundedFinal : true, equiv_receipt_sha256: null, equiv_image_id: null, equiv_verified: over.equivVerified !== undefined ? over.equivVerified : true,
+      submitted_noid_txid: null, noid_closed_at_height: null, wallet: null, history: [],
+    }, null, 2), { mode: 0o600 });
+    return file;
+  };
+  const good = mainSwap('m3-main-ok');
+  // read on mainnet with the switch: accepted
+  const sw = live.readSwapFile(good, { network: 'mainnet', allowMainnetForTest: true });
+  assert.equal(sw.network, 'mainnet');
+  assert.equal(sw.profile, 'btc-mainnet');
+  assert.equal(sw.p2wshAddress, HTLC_ADDR_M);
+  // without the switch: MAINNET_DISABLED; on signet (the default): the file is refused as a MAINNET file
+  assert.throws(() => live.readSwapFile(good, { network: 'mainnet' }), MAINNET_DISABLED);
+  assert.throws(() => live.readSwapFile(good, { network: 'mainnet', allowMainnetForTest: 'true' }), MAINNET_DISABLED);
+  assert.throws(() => live.loadSwapFile(good), /MAINNET.*disabled.*signet/s);
+  // a btc-signet file on a mainnet run, a mismatched pair, an unknown profile
+  assert.throws(() => live.readSwapFile(writeBtcSwap('m3-signet-on-main'), { network: 'mainnet', allowMainnetForTest: true }), /network "signet" does not match --network "mainnet"/);
+  assert.throws(() => live.readSwapFile(mainSwap('m3-mismatch-a', { profile: 'btc-mainnet', network: 'signet' }), { network: 'mainnet', allowMainnetForTest: true }), /profile "btc-mainnet" does not match network "signet"/);
+  assert.throws(() => live.readSwapFile(mainSwap('m3-mismatch-b', { profile: 'btc-signet', network: 'mainnet' }), { network: 'mainnet', allowMainnetForTest: true }), /profile "btc-signet" does not match network "mainnet"/);
+  assert.throws(() => live.readSwapFile(mainSwap('m3-regtest-main', { profile: 'btc-regtest', network: 'regtest' }), { network: 'mainnet', allowMainnetForTest: true }), /network "regtest" does not match --network "mainnet"/);
+  assert.throws(() => live.readSwapFile(good, { network: 'testnet' }), /unsupported network/);
+  // a tampered p2wsh address (signet address in a mainnet file) is still caught
+  const tampered = JSON.parse(fs.readFileSync(good, 'utf8'));
+  tampered.public.p2wsh_address = htlc.p2wshAddress(rsM, 'signet');
+  const tf = path.join(tmp, 'm3-main-tampered.btc.json');
+  fs.writeFileSync(tf, JSON.stringify(tampered), { mode: 0o600 });
+  assert.throws(() => live.readSwapFile(tf, { network: 'mainnet', allowMainnetForTest: true }), /p2wsh_address .* does not match recomputed/);
+
+  // the whole command path: lock under a mainnet swap file (gates stay), and a signet file refused on a mainnet run
+  const c = mockMainnetClient();
+  const sfile = mainSwap('m3-main-lock');
+  const lk = await live.lock(mctx(c), { keyFile: BOB_KEY_M, swap: sfile, amountSats: undefined });
+  assert.equal(lk.network, 'mainnet');
+  assert.equal(lk.swap.profile, 'btc-mainnet');
+  assert.equal(lk.address, HTLC_ADDR_M);
+  await assert.rejects(() => live.lock(mctx(c), { keyFile: BOB_KEY_M, swap: mainSwap('m3-main-noequiv', { equivVerified: false }) }), /equiv_verified is not true/);
+  await assert.rejects(() => live.lock(mctx(c), { keyFile: BOB_KEY_M, swap: mainSwap('m3-main-nofinal', { noidFundedFinal: false }) }), /noid_funded_final is not true/);
+  await assert.rejects(() => live.lock(mctx(c), { keyFile: BOB_KEY_M, swap: mainSwap('m3-main-phase', { phase: 'created' }) }), /phase is "created", expected "noid_funded"/);
+  await assert.rejects(() => live.lock(mctx(c), { keyFile: BOB_KEY_M, swap: mainSwap('m3-main-tiny', { sats: 9000 }) }), /outside the mainnet lock range/);
+  await assert.rejects(() => live.lock(mctx(c), { keyFile: BOB_KEY_M, swap: writeBtcSwap('m3-sigswap-on-mainnet-lock') }), /does not match --network "mainnet"/);
+  await assert.rejects(() => live.lock({ client: mockClient() }, { keyFile: BOB_KEY, swap: sfile }), /MAINNET.*disabled/s);
+  assert.deepEqual(c.state.broadcasts, []);
+});
+
+// ---- no path to the switch
+test('M3 allowMainnetForTest has no route from the CLI, the environment, esplora.js, btc-ops.js or an argument', () => {
+  const read = (...p) => fs.readFileSync(path.join(__dirname, '..', ...p), 'utf8');
+  const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  // network.js: the flag is a literal false constant, never read from process.env
+  const network = strip(read('src', 'network.js'));
+  assert.match(network, /const BTC_MAINNET_ENABLED = false;/);
+  assert.ok(!/BTC_MAINNET_ENABLED\s*=\s*(?!\s*false)/.test(network.replace('const BTC_MAINNET_ENABLED = false;', '')), 'BTC_MAINNET_ENABLED is assigned only once, to false');
+  // allowMainnetForTest is only ever compared with `=== true`, and never taken from process.env
+  for (const file of [['src', 'network.js'], ['src', 'esplora.js'], ['scripts', 'live.js']]) {
+    const src = strip(read(...file));
+    for (const m of src.matchAll(/allowMainnetForTest/g)) {
+      const around = src.slice(Math.max(0, m.index - 80), m.index + 80);
+      assert.ok(!/process\.env[^;\n]*allowMainnetForTest|allowMainnetForTest[^;\n]*process\.env/.test(around), `${file.join('/')}: allowMainnetForTest near process.env: ${around}`);
+    }
+  }
+  const liveSrc = strip(read('scripts', 'live.js'));
+  const mainBody = liveSrc.slice(liveSrc.indexOf('async function main(argv)'), liveSrc.indexOf('module.exports = {'));
+  assert.ok(mainBody.includes('allowMainnetForTest: false'), 'main() passes allowMainnetForTest: false');
+  assert.ok(!/allowMainnetForTest:\s*(?!\s*false)/.test(mainBody), 'main() never passes anything else');
+  assert.ok(!/ctx\s*=\s*\{[^}]*allowMainnetForTest/.test(mainBody), 'the ctx main() builds has no switch');
+  // the only place the exported commands read the switch: the ctx (never args, never the environment)
+  assert.ok(liveSrc.includes('const allowMainnetForTest = !!ctx && ctx.allowMainnetForTest === true;'));
+  assert.ok(!/args\.allowMainnetForTest|args\[['"]allowMainnetForTest/.test(liveSrc));
+  // no CLI flag carries it: not in any command spec
+  assert.ok(!/allow-mainnet|allowMainnet/i.test(liveSrc.slice(liveSrc.indexOf('const SPECS = {'), liveSrc.indexOf('const COMMANDS'))));
+  // the Desktop UI backend (btc-ops.js, btc-routes.js) has no route to it either
+  for (const f of [['..', 'ui', 'app', 'lib', 'btc-ops.js'], ['..', 'ui', 'app', 'lib', 'btc-routes.js']]) {
+    assert.ok(!/allowMainnetForTest/.test(read(...f)), `${f.join('/')} must never mention allowMainnetForTest`);
+  }
+  // the pinned fail-closed invariants of the other layers are untouched
+  assert.match(read('..', 'swap-cli', 'src', 'btc_params.rs'), /pub const BTC_MAINNET_ENABLED: bool = false;/);
+  assert.match(read('..', 'ui', 'app', 'lib', 'btc-invitation.js'), /const BTC_MAINNET_ENABLED = false;/);
+  const imageBytes = /pub const EQUIV_IMAGE_ID: \[u8; 32\] = \[([^\]]*)\];/.exec(read('..', 'swap-cli', 'src', 'params.rs'));
+  assert.ok(imageBytes, 'EQUIV_IMAGE_ID found');
+  assert.equal([...imageBytes[1].matchAll(/0x([0-9a-f]{2})/g)].map((m) => m[1]).join(''), '3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027');
+  const solMainnet = /pub const SOL_MAINNET: [A-Za-z]+ = [A-Za-z]+ \{([\s\S]*?)\n\};/.exec(read('..', 'swap-cli', 'src', 'sol_params.rs'));
+  assert.ok(solMainnet, 'SOL_MAINNET found');
+  assert.match(solMainnet[1], /pinned_program_id: None/);
+});

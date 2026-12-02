@@ -1010,3 +1010,352 @@ test('audit MEDIUM-3, LOW-1, LOW-2, LOW-4, INFO-1, INFO-2: URL parser/redaction/
   await assert.rejects(() => cBigStream.tipHeight(), /exceeds 4194304-byte limit/);
   assert.equal(cancelled, true);
 });
+
+// ================================================================ Milestone 3: Bitcoin MAINNET in the Esplora client (fail-closed)
+// Mainnet is behind BTC_MAINNET_ENABLED = false (src/network.js). Every test below that builds a mainnet client passes the
+// explicit boolean allowMainnetForTest: true; nothing here touches a network (mock fetch only).
+
+const netmod = require('../src/network');
+
+const MN_PRIMARY = 'https://mempool.space/api';
+const MN_FALLBACK = 'https://blockstream.info/api';
+const MN = { network: 'mainnet', allowMainnetForTest: true };
+
+/** A fake fetch for two mainnet hosts; routes are per host: { primary: {...}, fallback: {...} }. Records every call. */
+function mainnetFetch(primary, fallback) {
+  const calls = [];
+  const f = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const isPrimary = url.startsWith(MN_PRIMARY);
+    const base = isPrimary ? MN_PRIMARY : MN_FALLBACK;
+    const routes = isPrimary ? primary : fallback;
+    const pathOnly = url.slice(base.length);
+    calls.push({ method, host: base, path: pathOnly });
+    const r = routes[`${method} ${pathOnly}`];
+    if (!r) return { ok: false, status: 404, text: async () => 'not found (mock)' };
+    const res = typeof r === 'function' ? r(init) : r;
+    if (res instanceof Error) throw res;
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, text: async () => res.body };
+  };
+  f.calls = calls;
+  return f;
+}
+const ok = (body) => ({ status: 200, body });
+
+/** Run `fn` with the given environment variables set (and undefined = deleted), then restore them. */
+async function withEnv(vars, fn) {
+  const saved = {};
+  for (const k of Object.keys(vars)) saved[k] = process.env[k];
+  try {
+    for (const [k, v] of Object.entries(vars)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('M3 network.js: BTC_MAINNET_ENABLED is false, genesis hashes and profiles match swap-cli/src/btc_params.rs, profiles are frozen', () => {
+  assert.equal(netmod.BTC_MAINNET_ENABLED, false);
+  const rust = fs.readFileSync(path.join(__dirname, '..', '..', 'swap-cli', 'src', 'btc_params.rs'), 'utf8');
+  assert.match(rust, /pub const BTC_MAINNET_ENABLED: bool = false;/);
+  assert.equal(netmod.BTC_MAINNET_GENESIS, '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f');
+  assert.equal(netmod.BTC_SIGNET_GENESIS, '00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6');
+  assert.equal(netmod.BTC_REGTEST_GENESIS, '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206');
+  for (const [name, g] of [['BTC_MAINNET_GENESIS', netmod.BTC_MAINNET_GENESIS], ['BTC_SIGNET_GENESIS', netmod.BTC_SIGNET_GENESIS], ['BTC_REGTEST_GENESIS', netmod.BTC_REGTEST_GENESIS]]) {
+    assert.ok(rust.includes(`pub const ${name}: &str =\n    "${g}";`), `${name} is the pinned Rust value`);
+  }
+  // the profile numbers, read back from the Rust gates of the same name
+  const rustProfile = (constName) => {
+    const m = new RegExp(`pub const ${constName}: BtcGates = BtcGates \\{([\\s\\S]*?)\\n\\};`).exec(rust);
+    assert.ok(m, constName);
+    const field = (k) => Number(new RegExp(`\\b${k}: ([0-9_]+),`).exec(m[1])[1].replace(/_/g, ''));
+    return {
+      minLockSats: field('min_lock_sats'),
+      maxLockSats: field('max_lock_sats'),
+      minConfirmations: field('min_confirmations'),
+      claimCutoffBlocks: field('alice_cutoff_blocks'),
+    };
+  };
+  for (const [name, rustName] of [['signet', 'BTC_SIGNET'], ['mainnet', 'BTC_MAINNET']]) {
+    const p = netmod.NETWORK_PROFILES[name];
+    const r = rustProfile(rustName);
+    for (const k of Object.keys(r)) assert.equal(p[k], r[k], `${name}.${k} matches ${rustName}`);
+    assert.ok(Object.isFrozen(p), `${name} profile is frozen`);
+  }
+  assert.ok(Object.isFrozen(netmod.NETWORK_PROFILES));
+  assert.deepEqual(netmod.NETWORK_PROFILES.signet, {
+    profile: 'btc-signet', bech32Hrp: 'tb', wifVersion: 0xef, genesis: netmod.BTC_SIGNET_GENESIS,
+    defaultPrimaryApi: 'https://mempool.space/signet/api', defaultFallbackApi: 'https://blockstream.info/signet/api',
+    minLockSats: 5_000, maxLockSats: 2_000_000, defaultMaxFeeRate: 50, minConfirmations: 3, claimCutoffBlocks: 6, minLockBlocks: 12, requireDualDefault: false,
+  });
+  assert.deepEqual(netmod.NETWORK_PROFILES.mainnet, {
+    profile: 'btc-mainnet', bech32Hrp: 'bc', wifVersion: 0x80, genesis: netmod.BTC_MAINNET_GENESIS,
+    defaultPrimaryApi: 'https://mempool.space/api', defaultFallbackApi: 'https://blockstream.info/api',
+    minLockSats: 10_000, maxLockSats: 25_000_000, defaultMaxFeeRate: 200, minConfirmations: 3, claimCutoffBlocks: 6, minLockBlocks: 12, requireDualDefault: true,
+  });
+  assert.throws(() => { netmod.NETWORK_PROFILES.mainnet.minLockSats = 1; }, TypeError, 'frozen (strict mode)');
+  // the esplora exports keep every existing name and add the mainnet ones
+  assert.equal(esplora.MAINNET_GENESIS, netmod.BTC_MAINNET_GENESIS);
+  assert.equal(esplora.SIGNET_GENESIS, netmod.BTC_SIGNET_GENESIS);
+  assert.equal(esplora.MAINNET_PRIMARY, 'https://mempool.space/api');
+  assert.equal(esplora.MAINNET_FALLBACK, 'https://blockstream.info/api');
+  assert.equal(esplora.DEFAULT_PRIMARY, 'https://mempool.space/signet/api');
+  assert.equal(esplora.DEFAULT_FALLBACK, 'https://blockstream.info/signet/api');
+  assert.equal(typeof esplora.assertSignetBase, 'function');
+  assert.equal(typeof esplora.assertApiBase, 'function');
+  // resolveNetwork and NETWORK_NAMES stay backwards compatible
+  assert.equal(netmod.resolveNetwork('signet'), netmod.resolveNetwork('testnet'));
+  assert.deepEqual(netmod.NETWORK_NAMES, ['testnet', 'signet', 'testnet4', 'regtest', 'mainnet', 'bitcoin']);
+});
+
+test('M3 assertNetworkAllowed: signet and mainnet only; mainnet is refused unless the explicit boolean allowMainnetForTest is true', () => {
+  assert.equal(netmod.assertNetworkAllowed('signet'), 'signet');
+  assert.equal(netmod.assertNetworkAllowed(' Signet '), 'signet');
+  const refuse = (...a) => assert.throws(() => netmod.assertNetworkAllowed(...a), (e) => e.code === 'MAINNET_DISABLED' && /MAINNET_DISABLED/.test(e.message) && /BTC_MAINNET_ENABLED = false/.test(e.message));
+  refuse('mainnet');
+  refuse('MAINNET');
+  refuse('mainnet', {});
+  refuse('mainnet', { allowMainnetForTest: false });
+  // only the exact boolean true: truthy look-alikes do not count
+  for (const v of ['true', 1, 'yes', {}, [], null, undefined, 0]) refuse('mainnet', { allowMainnetForTest: v });
+  assert.equal(netmod.assertNetworkAllowed('mainnet', { allowMainnetForTest: true }), 'mainnet');
+  // anything else is not a live-tooling network (no alias slips through as mainnet, and none as signet)
+  for (const bad of ['testnet', 'testnet4', 'regtest', 'bitcoin', 'liquid', '', 'sig net', null, undefined === 1, 7, {}]) {
+    assert.throws(() => netmod.assertNetworkAllowed(bad, { allowMainnetForTest: true }), /unsupported network/, String(bad));
+  }
+  // the environment never enables mainnet
+  return withEnv({ BTC_MAINNET_ENABLED: '1', BTC_ALLOW_MAINNET_FOR_TEST: '1', ALLOW_MAINNET_FOR_TEST: 'true', BTC_NETWORK: 'mainnet' }, () => {
+    refuse('mainnet');
+    refuse('mainnet', {});
+  });
+});
+
+test('M3 createClient: mainnet is fail-closed, the switch is an explicit programmatic boolean (never the environment)', async () => {
+  const f = async () => ({ ok: true, status: 200, text: async () => '' });
+  assert.throws(() => esplora.createClient({ network: 'mainnet', fetch: f }), /MAINNET_DISABLED.*BTC_MAINNET_ENABLED = false/s);
+  assert.throws(() => esplora.createClient({ network: 'MAINNET', fetch: f }), /MAINNET_DISABLED/);
+  for (const v of ['true', 1, {}, 'yes']) {
+    assert.throws(() => esplora.createClient({ network: 'mainnet', allowMainnetForTest: v, fetch: f }), /MAINNET_DISABLED/, String(v));
+  }
+  await withEnv({ BTC_MAINNET_ENABLED: '1', BTC_ALLOW_MAINNET_FOR_TEST: '1', BTC_NETWORK: 'mainnet', BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, () => {
+    assert.throws(() => esplora.createClient({ network: 'mainnet', fetch: f }), /MAINNET_DISABLED/);
+    // BTC_NETWORK does not select the network of a client either: signet stays the default
+    assert.equal(esplora.createClient({ fetch: f }).network, 'signet');
+  });
+  for (const bad of ['testnet', 'regtest', 'bitcoin', 'liquid']) {
+    assert.throws(() => esplora.createClient({ network: bad, allowMainnetForTest: true, fetch: f }), /unsupported network/, bad);
+  }
+  // signet is untouched: defaults, shape and the signet-only guard
+  await withEnv({ BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, () => {
+    const c = esplora.createClient({ fetch: f });
+    assert.equal(c.network, 'signet');
+    assert.equal(c.expectedGenesis, esplora.SIGNET_GENESIS);
+    assert.equal(c.base, 'https://mempool.space/signet/api');
+    assert.equal(c.fallback, 'https://blockstream.info/signet/api');
+    assert.deepEqual(c.hosts, ['https://mempool.space/signet/api', 'https://blockstream.info/signet/api']);
+    assert.equal(esplora.createClient({ network: 'signet', allowMainnetForTest: true, fetch: f }).network, 'signet');
+  });
+});
+
+test('M3 assertApiBase: signet unchanged; mainnet accepts mempool.space/api + blockstream.info/api and refuses every other chain, scheme, query, fragment and traversal', () => {
+  // signet
+  assert.equal(esplora.assertApiBase('https://mempool.space/signet/api'), 'https://mempool.space/signet/api');
+  assert.equal(esplora.assertApiBase('https://mempool.space/signet/api/', 'signet'), 'https://mempool.space/signet/api');
+  assert.equal(esplora.assertSignetBase('https://blockstream.info/signet/api'), 'https://blockstream.info/signet/api');
+  assert.throws(() => esplora.assertApiBase('https://mempool.space/api', 'signet'), /not a signet endpoint.*mainnet/s);
+  assert.throws(() => esplora.assertSignetBase('https://mempool.space/api'), /not a signet endpoint/);
+  // mainnet: accepted
+  for (const good of [MN_PRIMARY, MN_FALLBACK, MN_PRIMARY + '/', 'https://esplora.example.org/api', 'http://127.0.0.1:3000/api', 'http://localhost/api', 'https://mempool.space//api']) {
+    assert.doesNotThrow(() => esplora.assertApiBase(good, 'mainnet'), good);
+  }
+  assert.equal(esplora.assertApiBase(MN_PRIMARY + '/', 'mainnet'), MN_PRIMARY);
+  // mainnet: refused other chains by path
+  for (const bad of [
+    'https://mempool.space/signet/api', 'https://mempool.space/testnet/api', 'https://mempool.space/testnet4/api', 'https://mempool.space/regtest/api',
+    'https://blockstream.info/liquid/api', 'https://mempool.space/SIGNET/api', 'https://mempool.space/api/signet', 'https://mempool.space/api/Testnet4/', 'https://x.example/liquid',
+  ]) {
+    assert.throws(() => esplora.assertApiBase(bad, 'mainnet'), /not a mainnet endpoint/, bad);
+  }
+  // both networks: scheme, plain http to a non-loopback host, query, fragment, traversal tricks, non-strings
+  const both = [
+    ['ftp://mempool.space/api', /http\(s\)/],
+    ['http://mempool.space/api', /https:\/\/ for non-loopback/],
+    ['https://mempool.space/api?x=1', /query string/],
+    ['https://mempool.space/api#frag', /fragment/],
+    ['https://mempool.space/api/%2e%2e/signet', /percent-encoded/],
+    ['https://mempool.space/api/%2E%2E/', /percent-encoded/],
+    ['https://mempool.space/api%2fsignet', /percent-encoded/],
+    ['https://mempool.space/api%5csignet', /percent-encoded/],
+    ['https://mempool.space/api/..\\signet', /backslashes/],
+    ['https://mempool.space/api/../x', /\.\./],
+    ['not a url', /valid http\(s\) URL/],
+  ];
+  for (const [bad, re] of both) {
+    assert.throws(() => esplora.assertApiBase(bad, 'mainnet'), re, 'mainnet ' + bad);
+  }
+  for (const [bad, re] of [
+    ['ftp://mempool.space/signet/api', /http\(s\)/],
+    ['http://mempool.space/signet/api', /https:\/\/ for non-loopback/],
+    ['https://mempool.space/signet/api?x=1', /query string/],
+    ['https://mempool.space/signet/api#f', /fragment/],
+    ['https://mempool.space/signet/%2e%2e/api', /percent-encoded/],
+    ['https://mempool.space/signet%2fapi', /percent-encoded/],
+  ]) {
+    assert.throws(() => esplora.assertApiBase(bad, 'signet'), re, 'signet ' + bad);
+  }
+  for (const v of [undefined, null, 42, {}, []]) {
+    assert.throws(() => esplora.assertApiBase(v, 'mainnet'), /must be an http\(s\) URL/);
+    assert.throws(() => esplora.assertApiBase(v), /must be an http\(s\) URL/);
+  }
+  for (const n of ['testnet', 'regtest', 'MAINNET', undefined === 0 ? 'x' : 'bitcoin']) {
+    assert.throws(() => esplora.assertApiBase(MN_PRIMARY, n), /unsupported network/, String(n));
+  }
+});
+
+test('M3 assertApiBase scrubs credentials, tokens and query values from every error message', () => {
+  const SECRET = 'hunter2-SECRET';
+  const bads = [
+    [`https://user:${SECRET}@mempool.space/signet/api`, 'mainnet'],
+    [`https://user:${SECRET}@mempool.space/api?token=${SECRET}`, 'mainnet'],
+    [`https://user:${SECRET}@mempool.space/api#${SECRET}`, 'mainnet'],
+    [`https://user:${SECRET}@mempool.space/api/%2e%2e/x`, 'mainnet'],
+    [`http://user:${SECRET}@mempool.space/api`, 'mainnet'],
+    [`https://user:${SECRET}@mempool.space/api`, 'signet'],
+    [`https://user:${SECRET}@mempool.space/signet/api?k=${SECRET}`, 'signet'],
+    [`ftp://user:${SECRET}@mempool.space/api`, 'mainnet'],
+  ];
+  for (const [u, n] of bads) {
+    let msg = '';
+    try {
+      esplora.assertApiBase(u, n, 'fallback API base URL');
+    } catch (e) {
+      msg = e.message;
+    }
+    assert.notEqual(msg, '', u);
+    assert.ok(!msg.includes(SECRET), `${n}: the credential/token leaked in: ${msg}`);
+    assert.ok(!msg.includes('user:'), msg);
+  }
+  // and through createClient, for the base, the fallback and the environment
+  assert.throws(() => esplora.createClient({ ...MN, base: `https://user:${SECRET}@mempool.space/signet/api`, fetch: async () => {} }), (e) => !e.message.includes(SECRET));
+  assert.throws(() => esplora.createClient({ ...MN, fallback: `https://user:${SECRET}@blockstream.info/testnet4/api`, fetch: async () => {} }), (e) => !e.message.includes(SECRET));
+});
+
+test('M3 mainnet createClient: network-appropriate defaults and overrides, every URL validated for mainnet', async () => {
+  await withEnv({ BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, async () => {
+    const f = async () => ({ ok: true, status: 200, text: async () => '' });
+    const c = esplora.createClient({ ...MN, fetch: f });
+    assert.equal(c.network, 'mainnet');
+    assert.equal(c.expectedGenesis, esplora.MAINNET_GENESIS);
+    assert.equal(c.base, MN_PRIMARY);
+    assert.equal(c.fallback, MN_FALLBACK);
+    assert.deepEqual(c.hosts, [MN_PRIMARY, MN_FALLBACK]);
+    assert.equal(c.initialHostCount, 2);
+    // a signet/other-chain base or fallback is refused for a mainnet client; so is a signet URL in the environment
+    assert.throws(() => esplora.createClient({ ...MN, base: 'https://mempool.space/signet/api', fetch: f }), /not a mainnet endpoint/);
+    assert.throws(() => esplora.createClient({ ...MN, fallback: 'https://blockstream.info/signet/api', fetch: f }), /not a mainnet endpoint/);
+    assert.throws(() => esplora.createClient({ ...MN, base: 'http://mempool.space/api', fetch: f }), /https:\/\//);
+    await withEnv({ BTC_API_URL: 'https://mempool.space/signet/api' }, () => {
+      assert.throws(() => esplora.createClient({ ...MN, fetch: f }), /not a mainnet endpoint/);
+    });
+    await withEnv({ BTC_API_FALLBACK_URL: 'https://blockstream.info/testnet/api' }, () => {
+      assert.throws(() => esplora.createClient({ ...MN, fetch: f }), /not a mainnet endpoint/);
+    });
+    // a fallback of "" disables it; the same host twice is one host
+    await withEnv({ BTC_API_FALLBACK_URL: '' }, () => assert.deepEqual(esplora.createClient({ ...MN, fetch: f }).hosts, [MN_PRIMARY]));
+    assert.deepEqual(esplora.createClient({ ...MN, fallback: MN_PRIMARY + '/', fetch: f }).hosts, [MN_PRIMARY]);
+    // and the signet client refuses a mainnet base, as before
+    assert.throws(() => esplora.createClient({ base: MN_PRIMARY, fetch: f }), /not a signet endpoint/);
+    assert.throws(() => esplora.createClient({ network: 'signet', base: MN_PRIMARY, fetch: f }), /not a signet endpoint/);
+  });
+});
+
+test('M3 mainnet verifyChain: the pinned mainnet genesis on two verified hosts, always; the signet genesis and a single host fail closed', async () => {
+  const H = (g) => ({ 'GET /block-height/0': ok(g + '\n') });
+  await withEnv({ BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, async () => {
+    // both hosts on mainnet: verified, dual
+    const good = esplora.createClient({ ...MN, fetch: mainnetFetch(H(esplora.MAINNET_GENESIS), H(esplora.MAINNET_GENESIS)) });
+    const r = await good.verifyChain();
+    assert.equal(r.genesis, esplora.MAINNET_GENESIS);
+    assert.deepEqual(r.verified, [MN_PRIMARY, MN_FALLBACK]);
+    assert.equal(good.dualVerified, true);
+    assert.equal(good.chainVerified.genesis, esplora.MAINNET_GENESIS);
+    // requireDual is forced: passing { requireDual: false } changes nothing
+    const forced = esplora.createClient({ ...MN, fallback: null, fetch: mainnetFetch(H(esplora.MAINNET_GENESIS), {}) });
+    await assert.rejects(() => forced.verifyChain(undefined, { requireDual: false }), /dual-explorer corroboration required, but only 1 mainnet host\(s\) verified/);
+    await assert.rejects(() => forced.verifyChain(), /dual-explorer corroboration required/);
+    assert.deepEqual(forced.hosts, [MN_PRIMARY], 'a failed check does not mutate the client');
+    // one host cannot be verified: dropped, then the quorum is missing -> hard error, client not mutated
+    const oneDown = esplora.createClient({ ...MN, fetch: mainnetFetch(H(esplora.MAINNET_GENESIS), { 'GET /block-height/0': new TypeError('offline') }) });
+    await assert.rejects(() => oneDown.verifyChain(), /only 1 mainnet host\(s\) verified.*dropped/s);
+    assert.equal(oneDown.hosts.length, 2);
+    // a host that reports the signet (or any other) genesis is a hard error naming the mainnet genesis
+    const sig = esplora.createClient({ ...MN, fetch: mainnetFetch(H(esplora.MAINNET_GENESIS), H(esplora.SIGNET_GENESIS)) });
+    await assert.rejects(() => sig.verifyChain(), /reports genesis 00000008819873e9.*not the mainnet genesis 000000000019d668.*not Bitcoin mainnet/s);
+    const bothSig = esplora.createClient({ ...MN, fetch: mainnetFetch(H(esplora.SIGNET_GENESIS), H(esplora.SIGNET_GENESIS)) });
+    await assert.rejects(() => bothSig.verifyChain(), /not the mainnet genesis/);
+    const regtest = esplora.createClient({ ...MN, fetch: mainnetFetch(H(netmod.BTC_REGTEST_GENESIS), H(esplora.MAINNET_GENESIS)) });
+    await assert.rejects(() => regtest.verifyChain(), /not the mainnet genesis/);
+    // an unverifiable answer is dropped (and then the quorum fails); garbage is not a block hash
+    const junk = esplora.createClient({ ...MN, fetch: mainnetFetch(H(esplora.MAINNET_GENESIS), { 'GET /block-height/0': ok('<html>') }) });
+    await assert.rejects(() => junk.verifyChain(), /only 1 mainnet host/);
+    // a custom expected genesis cannot be used on mainnet
+    const custom = esplora.createClient({ ...MN, fetch: mainnetFetch(H(esplora.SIGNET_GENESIS), H(esplora.SIGNET_GENESIS)) });
+    await assert.rejects(() => custom.verifyChain(esplora.SIGNET_GENESIS), /the only accepted genesis is 000000000019d668/);
+    await assert.rejects(() => custom.verifyChain('00'.repeat(32), { requireDual: true }), /the only accepted genesis/);
+    // the mainnet genesis is not accepted on a signet client either
+    const signetClient = esplora.createClient({ fetch: mainnetFetchSignet(H(esplora.MAINNET_GENESIS), H(esplora.MAINNET_GENESIS)) });
+    await assert.rejects(() => signetClient.verifyChain(), /not the signet genesis/);
+  });
+});
+
+function mainnetFetchSignet(primary, fallback) {
+  return async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const isPrimary = url.startsWith(PRIMARY);
+    const base = isPrimary ? PRIMARY : FALLBACK;
+    const r = (isPrimary ? primary : fallback)[`${method} ${url.slice(base.length)}`];
+    if (!r) return { ok: false, status: 404, text: async () => 'nf' };
+    return { ok: true, status: 200, text: async () => r.body };
+  };
+}
+
+test('M3 mainnet client: bc1 addresses only (signet clients keep tb1 only), the mainnet fee cap defaults to 200, tip freshness works across two hosts', async () => {
+  await withEnv({ BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, async () => {
+    const MAIN_ADDR = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    const NOW = 1793817000;
+    const HASH = '00000000000000000002a7c4c1e48d76c5a37902165a270156b7a8d72728a054';
+    const PREVH = '00000000000000000001a7c4c1e48d76c5a37902165a270156b7a8d72728a053';
+    const routes = () => ({
+      'GET /block-height/0': ok(esplora.MAINNET_GENESIS),
+      'GET /blocks/tip/height': ok('880000'),
+      'GET /blocks/tip/hash': ok(HASH),
+      [`GET /block/${HASH}`]: ok(JSON.stringify({ id: HASH, height: 880000, timestamp: NOW - 60, previousblockhash: PREVH })),
+      [`GET /address/${MAIN_ADDR}/utxo`]: ok('[]'),
+      'GET /fee-estimates': ok(JSON.stringify({ 1: 150, 2: 120, 3: 90 })),
+    });
+    const c = esplora.createClient({ ...MN, fetch: mainnetFetch(routes(), routes()) });
+    await c.verifyChain();
+    assert.deepEqual(await c.addressUtxos(MAIN_ADDR), []);
+    await assert.rejects(() => c.addressUtxos('tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx'), /not a mainnet bech32 address/);
+    await assert.rejects(() => c.addressUtxos('bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080'), /not a mainnet bech32/);
+    await assert.rejects(() => c.addressUtxos('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2'), /not a mainnet bech32/);
+    // mainnet's default cap (200) lets a 120 sat/vB estimate through; the signet default (50) would clamp it
+    assert.equal(await c.feeRate(2), 120);
+    assert.equal(await c.feeRate(2, { maxFeeRate: 100 }), 100);
+    const sigRoutes = { 'GET /fee-estimates': ok(JSON.stringify({ 2: 120 })) };
+    const sig = esplora.createClient({ fetch: mockFetch({ ...ROUTES, ...sigRoutes }), base: PRIMARY, fallback: FALLBACK });
+    assert.equal(await sig.feeRate(2), 50);
+    await assert.rejects(() => sig.addressUtxos(MAIN_ADDR), /not a signet bech32 address/);
+    // two-host tip + header freshness on mainnet
+    const tipInfo = await c.dualTipAndFreshness({ nowSecs: NOW });
+    assert.equal(tipInfo.tipHeight, 880000);
+    assert.equal(tipInfo.dualVerified, true);
+    assert.equal(tipInfo.hosts.length, 2);
+  });
+});

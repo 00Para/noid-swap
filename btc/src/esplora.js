@@ -19,10 +19,12 @@
  *   GET  /fee-estimates               -> {"1": 1, "2": 1, "3": 0.5, ...}  sat/vB per confirmation target
  *   POST /tx  (body = raw hex)         -> txid                             (text); 400 + message on rejection
  *
- * CHAIN GUARD: every base URL must contain "/signet/". A mainnet base
- * (https://mempool.space/api, https://blockstream.info/api) or any other
- * network is refused at construction time. This tool is for signet only until
- * milestone M4 (external review) is done; real BTC must never touch it.
+ * CHAIN GUARD: on signet (the default) every base URL must contain "/signet/". A mainnet base
+ * (https://mempool.space/api, https://blockstream.info/api) or any other network is refused at construction
+ * time. Mainnet is FAIL-CLOSED: createClient({ network: 'mainnet' }) throws MAINNET_DISABLED while
+ * BTC_MAINNET_ENABLED = false (src/network.js) unless the caller passes the explicit boolean
+ * `allowMainnetForTest: true` (never read from the environment). A mainnet client's base must NOT contain
+ * /signet/, /testnet/, /testnet4/, /regtest/ or /liquid/, and its chain check always demands two verified hosts.
  *
  * Fallback policy: single-host requests retry on the fallback host only for
  * transport errors and 5xx responses. A 4xx (not found, rejected tx) is a real
@@ -31,9 +33,12 @@
  * cross-check ALL verified hosts instead of failing over mid-command.
  */
 const bitcoin = require('bitcoinjs-lib');
+const { NETWORK_PROFILES, BTC_MAINNET_GENESIS, assertNetworkAllowed } = require('./network');
 
-const DEFAULT_PRIMARY = 'https://mempool.space/signet/api';
-const DEFAULT_FALLBACK = 'https://blockstream.info/signet/api';
+const DEFAULT_PRIMARY = NETWORK_PROFILES.signet.defaultPrimaryApi; // https://mempool.space/signet/api
+const DEFAULT_FALLBACK = NETWORK_PROFILES.signet.defaultFallbackApi; // https://blockstream.info/signet/api
+const MAINNET_PRIMARY = NETWORK_PROFILES.mainnet.defaultPrimaryApi; // https://mempool.space/api
+const MAINNET_FALLBACK = NETWORK_PROFILES.mainnet.defaultFallbackApi; // https://blockstream.info/api
 
 /** Fee policy: floor 1 sat/vB, default signet cap 50 sat/vB (explorers sometimes spike), configurable up to 2000 sat/vB. */
 const FEE_RATE_FLOOR = 1;
@@ -54,7 +59,9 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const ALREADY_KNOWN_RE = /already in (block chain|mempool)|txn-already-known/i;
 
 /** Genesis block hash of the default public signet (same on mempool.space and blockstream.info; read from both on 2026-11-05). */
-const SIGNET_GENESIS = '00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6';
+const SIGNET_GENESIS = NETWORK_PROFILES.signet.genesis;
+/** Genesis block hash of Bitcoin mainnet. */
+const MAINNET_GENESIS = BTC_MAINNET_GENESIS;
 
 function redactUrl(urlStr) {
   if (typeof urlStr !== 'string') return String(urlStr);
@@ -63,11 +70,12 @@ function redactUrl(urlStr) {
     u.username = '';
     u.password = '';
     u.search = '';
+    u.hash = ''; // a fragment can carry a token as well
     let out = u.toString();
     if (u.pathname === '/' && !urlStr.endsWith('/')) out = out.replace(/\/$/, '');
     return out;
   } catch {
-    return urlStr.replace(/(\/\/)[^/@\s]+@/, '$1').replace(/\?[^\s#]*/, '');
+    return urlStr.replace(/(\/\/)[^/@\s]+@/, '$1').replace(/\?[^\s#]*/, '').replace(/#.*$/, '');
   }
 }
 
@@ -92,7 +100,17 @@ function isLoopbackHost(hostname) {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
 }
 
-function assertSignetBase(base, what = 'API base URL') {
+/**
+ * Validate an API base URL for `networkName` ('signet' by default, or 'mainnet') and return it normalized (no trailing
+ * slash). Refuses a non-string, a non-http(s) URL, plain http to a non-loopback host, a query string, a fragment,
+ * backslashes, `..` segments and percent-encoded dots/slashes (traversal tricks). Every message carries redactUrl(base):
+ * credentials never appear in an error. signet: the path must contain /signet/. mainnet: the path must NOT name
+ * signet, testnet, testnet4, regtest or liquid. Pure validation: it does not decide whether mainnet is enabled.
+ */
+function assertApiBase(base, networkName = 'signet', what = 'API base URL') {
+  if (networkName !== 'signet' && networkName !== 'mainnet') {
+    throw new Error(`${what}: unsupported network ${JSON.stringify(String(networkName).slice(0, 40))} (use signet or mainnet)`);
+  }
   if (typeof base !== 'string') throw new Error(`${what} must be an http(s) URL (got ${typeof base})`);
   let u;
   try {
@@ -113,16 +131,29 @@ function assertSignetBase(base, what = 'API base URL') {
   if (u.hash) {
     throw new Error(`${what} "${safe}" must not contain a URL fragment`);
   }
+  if (/%2e|%2f|%5c/i.test(base) || base.includes('\\') || /(^|\/)\.\.(\/|$)/.test(base.split('?')[0].split('#')[0].replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, ''))) {
+    throw new Error(`${what} "${safe}" must not contain backslashes, ".." segments or percent-encoded dots or slashes`);
+  }
   const normPath = u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
-  if (!/\/signet(\/|$)/.test(normPath)) {
+  if (networkName === 'signet') {
+    if (!/\/signet(\/|$)/.test(normPath)) {
+      throw new Error(
+        `${what} "${safe}" is not a signet endpoint (its path must contain "/signet/"). ` +
+          'This tool is signet-only: a mainnet explorer (e.g. https://mempool.space/api) would let real BTC be spent, ' +
+          'which is forbidden before milestone M4 (external review).'
+      );
+    }
+  } else if (/\/(signet|testnet|testnet4|regtest|liquid)(\/|$)/i.test(normPath)) {
     throw new Error(
-      `${what} "${safe}" is not a signet endpoint (its path must contain "/signet/"). ` +
-        'This tool is signet-only: a mainnet explorer (e.g. https://mempool.space/api) would let real BTC be spent, ' +
-        'which is forbidden before milestone M4 (external review).'
+      `${what} "${safe}" is not a mainnet endpoint (its path names signet, testnet, testnet4, regtest or liquid); refusing`
     );
   }
   u.pathname = normPath;
   return u.toString().replace(/\/+$/, '');
+}
+
+function assertSignetBase(base, what = 'API base URL') {
+  return assertApiBase(base, 'signet', what);
 }
 
 function isTxid(s) {
@@ -354,12 +385,18 @@ async function readResponseTextCapped(res, safeUrl, maxBytes = MAX_RESPONSE_BYTE
  *   fetch: injectable for tests (same signature as global fetch).
  */
 function createClient(opts = {}) {
-  const rawBase = assertSignetBase(opts.base || process.env.BTC_API_URL || DEFAULT_PRIMARY);
-  // Treat BTC_API_FALLBACK_URL="" as explicitly disabling the fallback host (do not fall back to DEFAULT_FALLBACK).
-  const envFallback = process.env.BTC_API_FALLBACK_URL !== undefined ? process.env.BTC_API_FALLBACK_URL : DEFAULT_FALLBACK;
+  // Mainnet is fail-closed (see src/network.js). `allowMainnetForTest` is an explicit programmatic switch and is NEVER read
+  // from process.env or any other ambient source.
+  const network = assertNetworkAllowed(opts.network === undefined || opts.network === null ? 'signet' : opts.network, {
+    allowMainnetForTest: opts.allowMainnetForTest === true,
+  });
+  const profile = NETWORK_PROFILES[network];
+  const rawBase = assertApiBase(opts.base || process.env.BTC_API_URL || profile.defaultPrimaryApi, network);
+  // Treat BTC_API_FALLBACK_URL="" as explicitly disabling the fallback host (do not fall back to the default fallback).
+  const envFallback = process.env.BTC_API_FALLBACK_URL !== undefined ? process.env.BTC_API_FALLBACK_URL : profile.defaultFallbackApi;
   const fallbackRaw = opts.fallback === undefined ? envFallback : opts.fallback;
   const fallbackTrimmed = typeof fallbackRaw === 'string' ? fallbackRaw.trim() : fallbackRaw;
-  const rawFallback = fallbackTrimmed ? assertSignetBase(fallbackTrimmed, 'fallback API base URL') : null;
+  const rawFallback = fallbackTrimmed ? assertApiBase(fallbackTrimmed, network, 'fallback API base URL') : null;
   const doFetch = opts.fetch || globalThis.fetch;
   if (typeof doFetch !== 'function') throw new Error('no fetch available (Node >= 18 required)');
   const timeoutMs = opts.timeoutMs || 20000;
@@ -445,8 +482,9 @@ function createClient(opts = {}) {
   }
 
   function checkAddress(address, fnName) {
-    if (typeof address !== 'string' || !/^tb1[0-9a-z]+$/.test(address)) {
-      throw new Error(`${fnName}: not a signet bech32 address: ${address}`);
+    const hrpOk = network === 'mainnet' ? /^bc1[0-9a-z]+$/ : /^tb1[0-9a-z]+$/;
+    if (typeof address !== 'string' || !hrpOk.test(address)) {
+      throw new Error(`${fnName}: not a ${network} bech32 address: ${address}`);
     }
     return address;
   }
@@ -568,11 +606,13 @@ function createClient(opts = {}) {
   }
 
   function resolveCapOption(opts) {
-    const cap = typeof opts === 'number' ? opts : opts && opts.maxFeeRate !== undefined ? opts.maxFeeRate : DEFAULT_FEE_RATE_CAP;
+    const cap = typeof opts === 'number' ? opts : opts && opts.maxFeeRate !== undefined ? opts.maxFeeRate : profile.defaultMaxFeeRate;
     return validateMaxFeeRate(cap);
   }
 
   const client = {
+    network,
+    expectedGenesis: profile.genesis,
     base: redactUrl(rawBase),
     fallback: rawFallback ? redactUrl(rawFallback) : null,
     hosts: hosts.map(redactUrl),
@@ -1225,7 +1265,8 @@ function createClient(opts = {}) {
     },
 
     /**
-     * Chain identity check: every host must report `expected` (default: the public signet genesis) as block 0.
+     * Chain identity check: every host must report `expected` (default: client.expectedGenesis, the pinned genesis of
+     * client.network) as block 0. On mainnet only the mainnet genesis is accepted and two verified hosts are ALWAYS required.
      * A "/signet/" in the URL is a naming convention, not proof; this reads the chain itself. A host that answers
      * with another genesis is a hard error (a mainnet or testnet explorer behind a signet-looking URL). A host that
      * cannot be verified (transport error, 4xx/5xx, not a block hash) is DROPPED from this client, so the fallback
@@ -1233,8 +1274,13 @@ function createClient(opts = {}) {
      * With { requireDual: true }, fewer than 2 verified hosts is also an error (and client.hosts is NOT mutated).
      * Call once before any other request. Returns { genesis, verified: [host], dropped: [{host, reason}] }.
      */
-    async verifyChain(expected = SIGNET_GENESIS, opts = {}) {
+    async verifyChain(expected = client.expectedGenesis, opts = {}) {
       const want = String(expected).toLowerCase();
+      // Mainnet: the pinned genesis only, and two verified hosts ALWAYS (a single explorer could lie about real money).
+      if (network === 'mainnet' && want !== MAINNET_GENESIS) {
+        throw new ApiError(`mainnet client: refusing to verify against ${want}; the only accepted genesis is ${MAINNET_GENESIS}`, {});
+      }
+      const requireDual = network === 'mainnet' ? true : !!(opts && opts.requireDual);
       const verifiedRaw = [];
       const dropped = [];
       for (const host of hosts.slice()) {
@@ -1252,19 +1298,21 @@ function createClient(opts = {}) {
         }
         if (t !== want) {
           throw new ApiError(
-            `API host ${safeHost} reports genesis ${t}, not the signet genesis ${want}: it is not Bitcoin signet. ` +
-              'This tool is signet-only; refusing to use it.',
+            network === 'mainnet'
+              ? `API host ${safeHost} reports genesis ${t}, not the mainnet genesis ${want}: it is not Bitcoin mainnet. Refusing to use it.`
+              : `API host ${safeHost} reports genesis ${t}, not the signet genesis ${want}: it is not Bitcoin signet. ` +
+                  'This tool is signet-only; refusing to use it.',
             { url: safeHost }
           );
         }
         verifiedRaw.push(host);
       }
       if (!verifiedRaw.length) {
-        throw new ApiError(`no API host could be verified as signet (${dropped.map((d) => `${d.host}: ${d.reason}`).join('; ')})`, {});
+        throw new ApiError(`no API host could be verified as ${network} (${dropped.map((d) => `${d.host}: ${d.reason}`).join('; ')})`, {});
       }
-      if (opts && opts.requireDual && verifiedRaw.length < 2) {
+      if (requireDual && verifiedRaw.length < 2) {
         throw new ApiError(
-          `dual-explorer corroboration required, but only ${verifiedRaw.length} signet host(s) verified` +
+          `dual-explorer corroboration required, but only ${verifiedRaw.length} ${network} host(s) verified` +
             (dropped.length ? ` (dropped: ${dropped.map((d) => `${d.host}: ${d.reason}`).join('; ')})` : ''),
           {}
         );
@@ -1417,6 +1465,7 @@ function clampFeeRate(rate, maxFeeRate = DEFAULT_FEE_RATE_CAP) {
 
 module.exports = {
   createClient,
+  assertApiBase,
   assertSignetBase,
   redactUrl,
   clampFeeRate,
@@ -1425,6 +1474,8 @@ module.exports = {
   ApiError,
   DEFAULT_PRIMARY,
   DEFAULT_FALLBACK,
+  MAINNET_PRIMARY,
+  MAINNET_FALLBACK,
   FEE_RATE_FLOOR,
   DEFAULT_FEE_RATE_CAP,
   FEE_RATE_CAP,
@@ -1434,4 +1485,5 @@ module.exports = {
   DEFAULT_MAX_TIP_AGE_SECS,
   MAX_RESPONSE_BYTES,
   SIGNET_GENESIS,
+  MAINNET_GENESIS,
 };
