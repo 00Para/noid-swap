@@ -8,9 +8,11 @@
 //! - Conservative consensus clocks (`max_block_time` for claim expiry/cutoff & lock window;
 //!   `min_block_time` for refund maturity — audit CRITICAL-3)
 //! - SPL pre-reveal freeze guard (`vault_pda`, `receiver_ta`, `sender_ta`) + issuer freeze warning
-//! - Native SOL rent-exemption floor (`890,880` lamports) & `escrow_pda` solvency check
+//! - Live cluster rent-exemption floors (queried dynamically via dual-RPC
+//!   `getMinimumBalanceForRentExemption` for `0`/`165`/`228` bytes, conservative `max` across RPCs)
+//!   & `escrow_pda` solvency check (`amount + max(lock.rent_lamports, live_escrow_rent)`)
 //! - O(1) `revealed_secret` extraction from `LockAccount` verified via `sol_poseidon2b::addr_raw`
-//! - Bob `CloseSol` rent reclaim (`2,477,760` Native / `4,517,040` SPL) after `Settled` or `Refunded`
+//! - Bob `CloseSol` rent reclaim (100% of remaining `escrow_pda` + closed `vault_pda` lamports) after `Settled` or `Refunded`
 //! - `Lost` detection when Alice revealed, Bob refunded Solana, and NOID closed.
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,7 @@ use sol_htlc::spl::SplAccountState;
 use sol_htlc::state::LockStatus;
 
 use crate::params::{self, ClaimHeight, RotationGuard};
-use crate::sol_params::{SolGates, SolProfileName, ESCROW_RENT_LAMPORTS};
+use crate::sol_params::{SolGates, SolProfileName};
 use crate::sol_swapfile::{SolPhase, SolSwapFile};
 use crate::state::Role;
 use crate::watch::sol::{ObservedSolLock, QueriedAccount, SolObservation};
@@ -947,32 +949,74 @@ fn decide_alice(
                 blockers.push(e.to_string());
             }
 
+            let live_zero_rent = sol.consensus_max_zero_rent();
+            let live_escrow_rent = sol.consensus_max_escrow_rent();
+            if live_zero_rent.is_none() {
+                blockers.push(
+                    "live Solana 0-byte rent-exemption minimum unknown (not queried); refusing before revealing secret"
+                        .into(),
+                );
+            }
+            if live_escrow_rent.is_none() {
+                blockers.push(
+                    "live Solana 228-byte escrow rent-exemption minimum unknown (not queried); refusing before revealing secret"
+                        .into(),
+                );
+            }
+
             if is_native {
-                // MEDIUM-1: Native SOL escrow_pda lamports solvency check using conservative `min` across RPCs
-                let required_escrow = obs_lock
-                    .account
-                    .amount
-                    .saturating_add(obs_lock.account.rent_lamports.max(ESCROW_RENT_LAMPORTS));
-                let escrow_lamports = sol
-                    .consensus_min_escrow_lamports()
-                    .unwrap_or(obs_lock.escrow_lamports);
-                if escrow_lamports < required_escrow {
-                    blockers.push(format!(
-                        "Native SOL escrow_pda lamports {escrow_lamports} < required amount + rent ({required_escrow}); refusing before revealing secret"
-                    ));
+                // HIGH-1 + MEDIUM-1 + LOW-1 + SIMD-0437 (built on SIMD-0194):
+                // Native SOL escrow_pda lamports solvency check using conservative `min`
+                // escrow_lamports across RPCs and `max(lock.rent_lamports, live_escrow_rent)`
+                // (with strictly positive `lock.rent_lamports` and `checked_add`). Honors
+                // rent-reduced clusters (e.g. Solana Devnet 4.5.0-beta.0 Step 3 = 916,700)
+                // while ALSO failing closed if cluster rent rises after InitLock.
+                if obs_lock.account.rent_lamports == 0 {
+                    blockers.push(
+                        "Native SOL escrow_pda has zero rent_lamports; refusing before revealing secret"
+                            .into(),
+                    );
+                } else if let Some(live_escrow) = live_escrow_rent {
+                    let required_rent = obs_lock.account.rent_lamports.max(live_escrow);
+                    match obs_lock.account.amount.checked_add(required_rent) {
+                        None => blockers.push(
+                            "Native SOL escrow_pda amount + rent overflowed u64; refusing before revealing secret"
+                                .into(),
+                        ),
+                        Some(required_escrow) => {
+                            let escrow_lamports = sol
+                                .consensus_min_escrow_lamports()
+                                .unwrap_or(obs_lock.escrow_lamports);
+                            if escrow_lamports < required_escrow {
+                                blockers.push(format!(
+                                    "Native SOL escrow_pda lamports {escrow_lamports} < required amount + rent ({required_escrow}, lock.rent_lamports={}, live_escrow_rent={live_escrow}); refusing before revealing secret",
+                                    obs_lock.account.rent_lamports
+                                ));
+                            }
+                        }
+                    }
                 }
-                // Receiver post-claim rent-exemption floor (890,880 lamports)
-                match sol.consensus_min_receiver_balance() {
-                    None => blockers.push(
+                // Receiver post-claim rent-exemption floor using live conservative max 0-byte rent
+                match (sol.consensus_min_receiver_balance(), live_zero_rent) {
+                    (None, _) => blockers.push(
                         "receiver Native SOL balance unknown; refusing before revealing secret"
                             .into(),
                     ),
-                    Some(bal) => {
-                        if let Err(e) =
-                            gates.check_native_sol_rent_floor(bal, obs_lock.account.amount)
-                        {
-                            blockers.push(e.to_string());
+                    (Some(bal), Some(zero_rent)) => {
+                        match bal.checked_add(obs_lock.account.amount) {
+                            None => blockers.push(
+                                "Native SOL receiver post-claim balance overflowed u64; refusing before revealing secret"
+                                    .into(),
+                            ),
+                            Some(post_bal) if post_bal < zero_rent => blockers.push(format!(
+                                "Native SOL post-claim receiver balance ({bal} + {}) is below live Solana 0-byte rent-exemption floor {zero_rent} lamports",
+                                obs_lock.account.amount
+                            )),
+                            Some(_) => {}
                         }
+                    }
+                    (Some(_), None) => {
+                        // Already blocked above by missing live_zero_rent.
                     }
                 }
             } else {
@@ -1009,12 +1053,17 @@ fn decide_alice(
                     QueriedAccount::NotQueried => blockers.push(
                         "SPL receiver_ta was not queried; refusing before revealing secret".into(),
                     ),
-                    QueriedAccount::Absent => {
-                        warnings.push(
-                            "SPL receiver_ta does not exist yet; Claim must auto-create ATA and fund 2,039,280 lamports rent"
+                    QueriedAccount::Absent => match sol.consensus_max_ata_rent() {
+                        None => blockers.push(
+                            "live Solana 165-byte SPL ATA rent-exemption minimum unknown (not queried); refusing before revealing secret"
                                 .into(),
-                        );
-                    }
+                        ),
+                        Some(live_ata_rent) => {
+                            warnings.push(format!(
+                                "SPL receiver_ta does not exist yet; Claim must auto-create ATA and fund {live_ata_rent} lamports rent"
+                            ));
+                        }
+                    },
                     QueriedAccount::Present(rta) => {
                         if !ct_eq32(&rta.mint, mint) {
                             blockers.push("SPL receiver_ta mint mismatch".into());
@@ -1853,26 +1902,54 @@ fn decide_bob(
     // HIGH-2: Wall-clock observation freshness & chain lag check
     collect_sol_freshness_blockers(sol, now_unix, &mut blockers);
 
+    // Live cluster rent-exemption floors (fail-closed if not queried across RPCs)
+    let live_zero_rent = sol.consensus_max_zero_rent();
+    let live_escrow_rent = sol.consensus_max_escrow_rent();
+    if live_zero_rent.is_none() {
+        blockers.push(
+            "live Solana 0-byte rent-exemption minimum unknown (not queried); refusing LockSol"
+                .into(),
+        );
+    }
+    if live_escrow_rent.is_none() {
+        blockers.push(
+            "live Solana 228-byte escrow rent-exemption minimum unknown (not queried); refusing LockSol"
+                .into(),
+        );
+    }
+
     // Native SOL receiver rent-exemption floor vs SPL fail-closed checks (`HIGH-7`)
     if is_native {
-        match sol.consensus_min_receiver_balance() {
-            Some(bal) => {
-                if let Err(e) =
-                    gates.check_native_sol_rent_floor(bal, file.public.sol.amount_units)
-                {
-                    blockers.push(e.to_string());
-                }
-            }
-            None => {
-                if file.public.sol.amount_units < gates.min_native_sol_lamports {
-                    blockers.push(format!(
-                        "Native SOL amount {} < 890,880 rent-exemption floor and receiver balance unknown",
+        if let Some(zero_rent) = live_zero_rent {
+            match sol.consensus_min_receiver_balance() {
+                Some(bal) => match bal.checked_add(file.public.sol.amount_units) {
+                    None => blockers.push(
+                        "Native SOL receiver post-claim balance overflowed u64; refusing LockSol"
+                            .into(),
+                    ),
+                    Some(post_bal) if post_bal < zero_rent => blockers.push(format!(
+                        "Native SOL post-claim receiver balance ({bal} + {}) is below live Solana 0-byte rent-exemption floor {zero_rent} lamports",
                         file.public.sol.amount_units
-                    ));
+                    )),
+                    Some(_) => {}
+                },
+                None => {
+                    if file.public.sol.amount_units < zero_rent {
+                        blockers.push(format!(
+                            "Native SOL amount {} < {zero_rent} live rent-exemption floor and receiver balance unknown",
+                            file.public.sol.amount_units
+                        ));
+                    }
                 }
             }
         }
     } else {
+        if sol.consensus_max_ata_rent().is_none() {
+            blockers.push(
+                "live Solana 165-byte SPL vault/ATA rent-exemption minimum unknown (not queried); refusing LockSol"
+                    .into(),
+            );
+        }
         match &sol.primary.sender_ta_account {
             QueriedAccount::NotQueried => {
                 blockers.push("SPL sender_ta was not queried; Bob cannot safely lock".into());
@@ -1974,7 +2051,8 @@ mod tests {
     use super::*;
     use crate::secret::Secret;
     use crate::sol_params::{
-        SolAsset, SolProfileName, DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH,
+        SolAsset, SolProfileName, DEVNET_GENESIS_HASH, ESCROW_RENT_LAMPORTS, MAINNET_GENESIS_HASH,
+        SOLANA_RENT_EXEMPT_ZERO_BYTES, VAULT_RENT_LAMPORTS,
     };
     use crate::sol_swapfile::{SolPendingIntent, SolSwapPublic};
     use crate::solkey::pubkey_b58;
@@ -2095,6 +2173,9 @@ mod tests {
             sender_ta_account: QueriedAccount::NotQueried,
             mint_account: QueriedAccount::NotQueried,
             receiver_balance_lamports: receiver_balance,
+            live_zero_rent_lamports: Some(SOLANA_RENT_EXEMPT_ZERO_BYTES),
+            live_ata_rent_lamports: Some(VAULT_RENT_LAMPORTS),
+            live_escrow_rent_lamports: Some(ESCROW_RENT_LAMPORTS),
         }
     }
 
@@ -2621,6 +2702,335 @@ mod tests {
         assert!(matches!(d_alice.action, SolAction::Wait { .. }));
         assert!(d_alice.blockers.iter().any(|b| b.contains("escrow_pda lamports")));
         assert!(d_alice.blockers.iter().any(|b| b.contains("rent-exemption")));
+
+        // 3. SIMD-0437 (built on SIMD-0194) Step 3 rent-reduced cluster
+        //    (`lamports_per_byte = 2,575`: 0B=329,600, 165B=754,475, 228B=916,700):
+        //    - Bob LockSol MUST succeed for 0-balance receiver with 500,000 >= 329,600!
+        //    - Alice RevealSol MUST succeed when escrow_lamports == amount + 916,700 (even with 0-balance receiver)!
+        //    - rent_lamports == 0 MUST fail closed!
+        //    - Rent increase (live_escrow_rent = 2,477,760 > lock.rent_lamports = 916,700) MUST fail closed BEFORE RevealSol!
+        //    - Missing live_*_rent_lamports (None) MUST fail closed on RevealSol and LockSol!
+        //    - Dual-RPC epoch-boundary disagreement (primary = 916,700, second = 2,477,760) uses conservative max (2,477,760)!
+        let mut simd_snap_lock = base_snap(DEVNET_GENESIS_HASH, 100, t0, true, None, Some(0));
+        simd_snap_lock.live_zero_rent_lamports = Some(329_600);
+        simd_snap_lock.live_ata_rent_lamports = Some(754_475);
+        simd_snap_lock.live_escrow_rent_lamports = Some(916_700);
+        let obs_simd_bob = SolObservation {
+            primary: simd_snap_lock,
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_bob_simd = decide(
+            &bob,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_simd_bob,
+            t0 as u64,
+        );
+        assert!(
+            matches!(d_bob_simd.action, SolAction::LockSol { .. }),
+            "expected Bob LockSol to succeed on SIMD-0437 0B=329,600 with 500,000 payout to 0-balance receiver, got {:?}",
+            d_bob_simd
+        );
+
+        let mut simd_lock = make_lock(
+            NATIVE_SOL_MINT,
+            500_000,
+            alice.public.hashlock,
+            t0 + 600,
+            LockStatus::Open,
+            [0; 32],
+            500_000 + 916_700,
+        );
+        simd_lock.account.rent_lamports = 916_700;
+        let mut simd_snap = base_snap(
+            DEVNET_GENESIS_HASH,
+            100,
+            t0 + 10,
+            true,
+            Some(simd_lock.clone()),
+            Some(0),
+        );
+        simd_snap.live_zero_rent_lamports = Some(329_600);
+        simd_snap.live_ata_rent_lamports = Some(754_475);
+        simd_snap.live_escrow_rent_lamports = Some(916_700);
+        let obs_simd = SolObservation {
+            primary: simd_snap.clone(),
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_simd = decide(
+            &alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_simd,
+            (t0 + 10) as u64,
+        );
+        assert!(
+            matches!(d_simd.action, SolAction::RevealSol { .. }),
+            "expected RevealSol on SIMD-0437 (built on SIMD-0194) reduced-rent escrow, got {:?}",
+            d_simd
+        );
+
+        // 3b. rent_lamports == 0 fails closed BEFORE RevealSol
+        let mut zero_rent_lock = simd_lock.clone();
+        zero_rent_lock.account.rent_lamports = 0;
+        let mut zero_rent_snap = simd_snap.clone();
+        zero_rent_snap.lock = Some(zero_rent_lock);
+        let obs_zero_rent = SolObservation {
+            primary: zero_rent_snap,
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_zero = decide(
+            &alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_zero_rent,
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_zero.action, SolAction::Wait { .. }));
+        assert!(d_zero.blockers.iter().any(|b| b.contains("zero rent_lamports")));
+
+        // 3c. Rent increase (live_escrow_rent = 2,477,760 > lock.rent_lamports = 916,700)
+        //     with escrow_lamports == amount + 916,700 MUST fail closed BEFORE RevealSol!
+        let mut increased_rent_snap = simd_snap.clone();
+        increased_rent_snap.live_escrow_rent_lamports = Some(ESCROW_RENT_LAMPORTS);
+        let obs_inc = SolObservation {
+            primary: increased_rent_snap,
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_inc = decide(
+            &alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_inc,
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_inc.action, SolAction::Wait { .. }), "{d_inc:?}");
+        assert!(
+            d_inc.blockers.iter().any(|b| b.contains("escrow_pda lamports") && b.contains("live_escrow_rent=2477760")),
+            "{:?}",
+            d_inc.blockers
+        );
+
+        // 3d. Missing live_escrow_rent_lamports / live_zero_rent_lamports (`None`) fails closed!
+        let mut missing_escrow_rent = simd_snap.clone();
+        missing_escrow_rent.live_escrow_rent_lamports = None;
+        let obs_missing_escrow = SolObservation {
+            primary: missing_escrow_rent,
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_miss_esc = decide(
+            &alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_missing_escrow,
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_miss_esc.action, SolAction::Wait { .. }));
+        assert!(
+            d_miss_esc
+                .blockers
+                .iter()
+                .any(|b| b.contains("228-byte escrow rent-exemption minimum unknown")),
+            "{:?}",
+            d_miss_esc.blockers
+        );
+
+        let mut missing_zero_rent_bob = base_snap(DEVNET_GENESIS_HASH, 100, t0, true, None, Some(10_000_000));
+        missing_zero_rent_bob.live_zero_rent_lamports = None;
+        let obs_miss_bob = SolObservation {
+            primary: missing_zero_rent_bob,
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_miss_bob = decide(
+            &bob,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_miss_bob,
+            t0 as u64,
+        );
+        assert!(matches!(d_miss_bob.action, SolAction::Wait { .. }));
+        assert!(
+            d_miss_bob
+                .blockers
+                .iter()
+                .any(|b| b.contains("0-byte rent-exemption minimum unknown")),
+            "{:?}",
+            d_miss_bob.blockers
+        );
+
+        // 3e. Dual-RPC epoch-boundary disagreement: primary=SIMD-0437 (916,700), second=legacy (2,477,760).
+        //     Conservative `max` (2,477,760) MUST dominate and refuse escrow funded only to 916,700!
+        let mut epoch_second = simd_snap.clone();
+        epoch_second.live_zero_rent_lamports = Some(SOLANA_RENT_EXEMPT_ZERO_BYTES);
+        epoch_second.live_ata_rent_lamports = Some(VAULT_RENT_LAMPORTS);
+        epoch_second.live_escrow_rent_lamports = Some(ESCROW_RENT_LAMPORTS);
+        let obs_epoch_split = SolObservation {
+            primary: simd_snap.clone(),
+            second: Some(epoch_second.clone()),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let d_epoch = decide(
+            &alice,
+            &noid_obs(h0 + 20, Some(10_000_000), None),
+            &obs_epoch_split,
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_epoch.action, SolAction::Wait { .. }), "{d_epoch:?}");
+        assert!(
+            d_epoch.blockers.iter().any(|b| b.contains("live_escrow_rent=2477760")),
+            "{:?}",
+            d_epoch.blockers
+        );
+        // Once escrow_lamports covers amount + max(916,700, 2,477,760) AND receiver meets max 0B rent (890,880), RevealSol succeeds!
+        let mut topped_lock = simd_lock.clone();
+        topped_lock.escrow_lamports = 500_000 + ESCROW_RENT_LAMPORTS;
+        let mut p_ok = simd_snap.clone();
+        p_ok.lock = Some(topped_lock.clone());
+        p_ok.receiver_balance_lamports = Some(500_000); // 500k + 500k = 1,000,000 >= 890,880
+        let mut s_ok = epoch_second;
+        s_ok.lock = Some(topped_lock);
+        s_ok.receiver_balance_lamports = Some(500_000);
+        let obs_epoch_ok = SolObservation {
+            primary: p_ok,
+            second: Some(s_ok),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let d_epoch_ok = decide(
+            &alice,
+            &noid_obs(h0 + 20, Some(10_000_000), None),
+            &obs_epoch_ok,
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_epoch_ok.action, SolAction::RevealSol { .. }), "{d_epoch_ok:?}");
+
+        // 3f. LOW-1: u64 overflow in `amount.checked_add(required_rent)` fails closed BEFORE RevealSol!
+        let mut overflow_alice = alice.clone();
+        overflow_alice.public.sol.amount_units = u64::MAX;
+        let mut overflow_lock = make_lock(
+            NATIVE_SOL_MINT,
+            u64::MAX,
+            overflow_alice.public.hashlock,
+            t0 + 600,
+            LockStatus::Open,
+            [0; 32],
+            u64::MAX,
+        );
+        overflow_lock.account.rent_lamports = 916_700;
+        let mut ov_snap = simd_snap;
+        ov_snap.lock = Some(overflow_lock);
+        ov_snap.receiver_balance_lamports = Some(10_000_000);
+        let obs_ov = SolObservation {
+            primary: ov_snap,
+            second: None,
+            second_error: None,
+            single_node_ok: true,
+        };
+        let d_ov = decide(
+            &overflow_alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &obs_ov,
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_ov.action, SolAction::Wait { .. }), "{d_ov:?}");
+        assert!(
+            d_ov.blockers.iter().any(|b| b.contains("overflowed u64")),
+            "{:?}",
+            d_ov.blockers
+        );
+
+        // 3g. SPL absent receiver_ta formats live SIMD-0437 ATA rent (754,475) and fails closed if live_ata_rent is None!
+        let (_, mut spl_alice, _) =
+            make_pair(SolProfileName::SolRehearsal, SolAsset::Usdc, 5_000_000);
+        spl_alice.phase = SolPhase::NoidFunded;
+        let spl_lock = make_lock(
+            DEVNET_USDC_MINT,
+            5_000_000,
+            spl_alice.public.hashlock,
+            t0 + 600,
+            LockStatus::Open,
+            [0; 32],
+            916_700,
+        );
+        let mut spl_snap = base_snap(
+            DEVNET_GENESIS_HASH,
+            100,
+            t0 + 10,
+            true,
+            Some(spl_lock.clone()),
+            Some(5_000_000),
+        );
+        spl_snap.live_zero_rent_lamports = Some(329_600);
+        spl_snap.live_ata_rent_lamports = Some(754_475);
+        spl_snap.live_escrow_rent_lamports = Some(916_700);
+        spl_snap.vault_account = QueriedAccount::Present(SplTokenAccountView {
+            mint: DEVNET_USDC_MINT,
+            owner: spl_lock.escrow_pda,
+            amount: 5_000_000,
+            delegate: None,
+            state: SplAccountState::Initialized,
+            is_native: None,
+            delegated_amount: 0,
+            close_authority: None,
+        });
+        spl_snap.receiver_ta_account = QueriedAccount::Absent;
+        spl_snap.mint_account = QueriedAccount::Present(SplMintView {
+            mint_authority: None,
+            supply: 1_000_000_000,
+            decimals: 6,
+            is_initialized: true,
+            freeze_authority: None,
+        });
+        let d_spl_ok = decide(
+            &spl_alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &SolObservation {
+                primary: spl_snap.clone(),
+                second: None,
+                second_error: None,
+                single_node_ok: true,
+            },
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_spl_ok.action, SolAction::RevealSol { .. }), "{d_spl_ok:?}");
+        assert!(
+            d_spl_ok
+                .warnings
+                .iter()
+                .any(|w| w.contains("754475 lamports rent")),
+            "{:?}",
+            d_spl_ok.warnings
+        );
+
+        let mut spl_snap_no_ata_rent = spl_snap;
+        spl_snap_no_ata_rent.live_ata_rent_lamports = None;
+        let d_spl_no_rent = decide(
+            &spl_alice,
+            &noid_obs_single(h0 + 20, Some(10_000_000), None),
+            &SolObservation {
+                primary: spl_snap_no_ata_rent,
+                second: None,
+                second_error: None,
+                single_node_ok: true,
+            },
+            (t0 + 10) as u64,
+        );
+        assert!(matches!(d_spl_no_rent.action, SolAction::Wait { .. }));
+        assert!(
+            d_spl_no_rent
+                .blockers
+                .iter()
+                .any(|b| b.contains("165-byte SPL ATA rent-exemption minimum unknown")),
+            "{:?}",
+            d_spl_no_rent.blockers
+        );
     }
 
     #[test]
