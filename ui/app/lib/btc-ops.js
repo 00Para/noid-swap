@@ -2968,6 +2968,20 @@ function parseOutpointParam({ lock, txid, vout }) {
 }
 
 /**
+ * `live.js` status/claim/refund need a lock outpoint. A swap file binds one automatically once `tick --write` has
+ * observed the funding (observedOutpoint); before that, the raw CLI text ("missing required --txid") tells a Desktop
+ * user nothing. Map exactly that case to a plain, actionable 409 and leave every other error untouched.
+ */
+function mapMissingLockOutpoint(e, swap, explicitLock) {
+  if (explicitLock || (swap && swap.observedOutpoint)) return e;
+  if (!e || typeof e.message !== "string" || !/missing required --txid/i.test(e.message)) return e;
+  return btcError(
+    "No Bitcoin lock outpoint is known for this swap yet. Wait until Bob's lock is broadcast, then run Tick (write) so the swap file records it, or enter the lock outpoint as TXID:VOUT.",
+    { status: 409, code: "NO_LOCK_OUTPOINT", maybeSent: false }
+  );
+}
+
+/**
  * Inspect on-chain Bitcoin HTLC status via `btc/scripts/live.js status` (NEVER passes `--print-secret`).
  */
 async function runBtcStatus(params, deps = {}) {
@@ -3005,7 +3019,12 @@ async function runBtcStatus(params, deps = {}) {
     },
     deps
   );
-  const rawStatus = parseJsonToolOutput(res, "live.js status", { urls: explorers.urls });
+  let rawStatus;
+  try {
+    rawStatus = parseJsonToolOutput(res, "live.js status", { urls: explorers.urls });
+  } catch (e) {
+    throw mapMissingLockOutpoint(e, swap, explicitLock);
+  }
   delete rawStatus.preimage;
   delete rawStatus.revealedSecret;
   if (Array.isArray(rawStatus.warnings)) {
@@ -3455,10 +3474,12 @@ async function runBtcHtlcAction(params, deps = {}) {
     if (finalRes.code !== 0) {
       const rawErr = finalRes.stderr || (action === "claim" ? "" : finalRes.stdout) || `exit ${finalRes.code}`;
       const detail = scrubUrlCreds(rawErr, scrubOpts);
-      throw btcError(`live.js ${action} failed (exit ${finalRes.code}): ${detail}`, {
+      const failure = btcError(`live.js ${action} failed (exit ${finalRes.code}): ${detail}`, {
         status: 400,
         maybeSent: send,
       });
+      // Only claim and refund spend an existing lock outpoint; for `lock --replace` a missing --txid means the funding to replace, not this.
+      throw action === "lock" ? failure : mapMissingLockOutpoint(failure, swap, Boolean(params.lock || params.txid));
     }
 
     const parsed = parseJsonToolOutput(finalRes, `live.js ${action}`, {

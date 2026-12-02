@@ -1421,3 +1421,82 @@ test("L-2, L-4, L-5, L-6, M-8: public txid preservation, 5800 fee default, Alice
   assert.equal(btcOps.getCapabilities(dir, {}).walletConfigured, false);
   assert.equal(btcOps.getCapabilities(dir, { walletPath: "/tmp/wallet.json" }).walletConfigured, true);
 });
+
+// ------------------------------------------------------------------ 13. Live Signet E2E regression: no lock outpoint yet
+
+test("live Signet E2E: status/claim on a swap with no recorded lock outpoint return a plain 409 NO_LOCK_OUTPOINT, not raw live.js text", async () => {
+  const dir = mkTmp("noid-btc-no-outpoint-");
+  writeSwap(dir, "alice-unlocked", { role: "alice", phase: "btc_locked" });
+  writeSwap(dir, "alice-observed", {
+    role: "alice",
+    phase: "btc_locked",
+    observed_funding_txid: "ab".repeat(32),
+    observed_funding_vout: 0,
+  });
+  writeWif(dir, "alice.wif", 0o600);
+  const missingTxid = () =>
+    makeFakeChild({ stderr: "error: missing required --txid\n", code: 1 });
+  const deps = { btcDir: dir, liveJsPath: "/fake/live.js", spawn: missingTxid, passphrase: FAKE_PASS };
+
+  // status, nothing known: friendly 409
+  await assert.rejects(
+    () => btcOps.runBtcStatus({ btcDir: dir, id: "alice-unlocked" }, deps),
+    (e) => {
+      assert.equal(e.status, 409);
+      assert.equal(e.code, "NO_LOCK_OUTPOINT");
+      assert.match(e.message, /No Bitcoin lock outpoint is known/);
+      assert.ok(!/--txid/.test(e.message), "raw CLI flag text must not reach the Desktop user");
+      return true;
+    }
+  );
+
+  // an explicit lock was given: the error is NOT remapped (a real CLI complaint stays visible)
+  await assert.rejects(
+    () => btcOps.runBtcStatus({ btcDir: dir, id: "alice-unlocked", lock: `${"cd".repeat(32)}:1` }, deps),
+    (e) => e.code !== "NO_LOCK_OUTPOINT" && /missing required --txid/.test(e.message)
+  );
+
+  // the swap file already records the outpoint: not remapped either
+  await assert.rejects(
+    () => btcOps.runBtcStatus({ btcDir: dir, id: "alice-observed" }, deps),
+    (e) => e.code !== "NO_LOCK_OUTPOINT"
+  );
+
+  // an unrelated live.js failure keeps its own message and status
+  await assert.rejects(
+    () =>
+      btcOps.runBtcStatus(
+        { btcDir: dir, id: "alice-unlocked" },
+        { ...deps, spawn: () => makeFakeChild({ stderr: "error: tip is stale\n", code: 1 }) }
+      ),
+    (e) => e.code !== "NO_LOCK_OUTPOINT" && /tip is stale/.test(e.message)
+  );
+
+  // claim dry-run through the action route maps the same way and never reports a send
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        { id: "alice-unlocked", action: "claim", keyFile: "alice.wif", to: SIGNET_P2WPKH },
+        {
+          ...deps,
+          spawn: (_bin, args) =>
+            args.some((a) => String(a).endsWith("secret.hex")) || args.includes("claim")
+              ? missingTxid()
+              : makeFakeChild({ stdout: FAKE_SECRET_HEX + "\n" }),
+        }
+      ),
+    (e) => e.status === 409 && e.code === "NO_LOCK_OUTPOINT" && e.maybeSent === false
+  );
+
+  // `lock --replace` with no --txid is a different complaint (the funding to replace): never remapped to the lock-outpoint text
+  writeSwap(dir, "bob-replace", { role: "bob", phase: "btc_locked" });
+  writeWif(dir, "bob.wif", 0o600);
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        { id: "bob-replace", action: "lock", keyFile: "bob.wif", replace: true },
+        { ...deps, spawn: missingTxid }
+      ),
+    (e) => e.code !== "NO_LOCK_OUTPOINT" && /missing required --txid/.test(e.message)
+  );
+});
