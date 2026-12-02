@@ -132,6 +132,13 @@ Deployed and verified live on public Solana Devnet (`https://api.devnet.solana.c
   - Scenario 1 `Close`: `5tnTrjvRU995yxShmRGMbysa1e5eUayNSURwSzLAh91xgqa34wu2crUKp876JXx26LyUmdKF5DBfDWkeb3utDEmi` (`3,431` CU, `916,700` lamports rent reclaimed)
   - Scenario 2 `InitLock`: `231rduwc2ncM7jrtetLBxuSe8o3dV1nqoahmYrFFPfW8ZvUggBLVvyTaCeFosuWLmG2jt7N2QU4o2p1MRQ6qNsNP` (`7,708` CU)
   - Scenario 2 `Refund --and-close`: `3ptQDtpgXkxb6MoisUKqQfmppW7pqMBEpZiEXGBD8oFK8XFt5JxCu1LTSW9kJqRvYkE814cVUZ9qdLzjQjR2BD4D` (`7,921` CU, `15,916,700` lamports principal + rent reclaimed)
+- **Live Devnet Swap Soak Transactions (SPL Devnet USDC, mint `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):**
+  - Scenario 1 `InitLock` (`5.000000 USDC`): `2RUPySAGy36rDjv1wnhWUwzsLHTJdWtQhiS8fmD8xB6gnLWjYpsAp5NUjQKqFhmKaWzEUmtqq63CUnNosNkGQ9UW` (slot `528675774`, `16,974` total CU / `16,824` program CU; `vault_pda` funded with `5,000,000` units, `escrow_pda` rent `916,700` lamports)
+  - Negative probes against live Open SPL escrow: wrong secret (local Poseidon2b refusal), premature refund (consensus timelock refusal), `200,000`-CU budget refusal — all rejected before broadcast with zero state mutation
+  - Scenario 1 `Claim` (SPL USDC + auto-created receiver ATA `DFmE3T5Ujh3Ekg24TJtCDg2QzoJ3Ri1NdyMkDDoMFQ9W` + on-chain Poseidon2b): `4RN1EwQrD9wc2frJZmF6qkaUxU5jjCSuHFtMYXBgWT7GdNFZEf2GpC4r1ndhidTDh6LbXTTxk4j16nc15HH2iLg7` (slot `528675847`, `455,771` total CU / `442,054` program CU; `754,475` lamports SIMD-0437 ATA rent + `5,700` fee paid by receiver; `5.000000 USDC` received, `vault_pda` closed)
+  - Scenario 1 `Close`: `3xcAwTFBukBCG6qfJoSKvD88JRA8mCetCGos1DDBF8bCdiVGrtGysGiwubC27tbn3JxkTpvGyJymuVMGgcqkpRni` (slot `528675888`, `3,432` total CU / `3,282` program CU; `916,700` lamports reclaimed)
+  - Scenario 2 `InitLock` (`2.000000 USDC`): `5Bm8GHr9p9UzRbVaFJmrSn5BjJgyuV3pb5fvmACibBjzdtkb2BuMwf5sMYCU4DUD99Ysfu6tvxDA4rPESjnjd9Vh` (slot `528675940`, `13,974` total CU / `13,824` program CU)
+  - Scenario 2 `Refund --and-close`: `vRzcLujvAY6dqZBooAKe1VX7r76vpqdgicVSLWeQPoPJ99NWtKWGpa6YH1ecWbMxbUfeJW6juQYCDS63gqR7Cro` (slot `528676148`, `13,177` total CU / `9,555` program CU; `2.000000 USDC` returned + both `vault_pda` and `escrow_pda` closed; exact `0` stranded rent across all 4 Bob transactions: `21,012` lamports total fees only)
 - **Mainnet-Beta status:** `SOL_MAINNET.pinned_program_id` intentionally remains `None` (fail-closed) until Mainnet-Beta deployment & `--final` revocation.
 
 ---
