@@ -33,6 +33,9 @@
     pgForm: null, // the form of the new-swap or settings screen, built once per visit
     pgMsg: null, // a line above the list: { kind, text }
     barSig: "",
+    alarmsSig: "",
+    lastRenderedScreen: null,
+    lastRenderedSwap: null,
     cardShows: false, // program mode: the stage card is really drawn for this swap, so it shows the alarms the page below leaves out (a board or production run has no card)
     cardClaims: null, // program mode: the boxes the stage card draws itself (stagecard.js), so the page below does not draw them a second time
     cardLook: "", // program mode: the reasons the card showed last time it said "needs a look" (Details opens when they change)
@@ -41,6 +44,47 @@
     mainPicture: null, // program mode: { act } while "The two locks, from now" is drawn on the main view (redrawn every second)
     practice: null, // program mode: the answer of GET /api/practice while the practice swap's screen is open (lib/practice.js; memory only, never a swap of the list)
     practiceAskedAt: 0, // Date.now() of the last read the practice's wait count asked for at zero
+  };
+
+  // Concurrency guards & pointer-active render deferral (never wipe a clicked button mid-press)
+  let navSeq = 0;
+  let pollSeq = 0;
+  let programBusy = false;
+  let boardSlotBusy = false;
+  let pointerActive = false;
+  let pointerTimer = null;
+  let flushTimer = null;
+  let pendingRender = false;
+  const flushPendingRender = () => {
+    flushTimer = null;
+    if (!pointerActive && pendingRender) {
+      pendingRender = false;
+      render({ immediate: true });
+    }
+  };
+  const clearPointer = () => {
+    pointerActive = false;
+    if (pointerTimer !== null) {
+      clearTimeout(pointerTimer);
+      pointerTimer = null;
+    }
+    if (pendingRender && flushTimer === null) {
+      // Wait for the click event that follows pointerup/mouseup in the same turn before flushing any deferred background render
+      flushTimer = setTimeout(flushPendingRender, 0);
+    }
+  };
+  const markPointer = () => {
+    pointerActive = true;
+    if (pointerTimer !== null) clearTimeout(pointerTimer);
+    pointerTimer = setTimeout(clearPointer, 2000);
+  };
+  const focusNoScroll = (n) => {
+    if (!n || typeof n.focus !== "function") return;
+    try {
+      n.focus({ preventScroll: true });
+    } catch {
+      n.focus();
+    }
   };
 
   // ------------------------------------------------------------ DOM helpers
@@ -64,7 +108,14 @@
   const icon = (name, extra) => (window.NoidActions && window.NoidActions.icon ? window.NoidActions.icon(name, extra) : null);
   const coinGlyph = (coin, extra) => (window.NoidActions && window.NoidActions.coinGlyph ? window.NoidActions.coinGlyph(coin, extra) : null);
   const clear = (n) => {
-    while (n.firstChild) n.removeChild(n.firstChild);
+    if (n) {
+      if (n._picKey) n._picKey = "";
+      if (n._clockKey) {
+        n._clockKey = "";
+        n._clockFig = null;
+      }
+      while (n.firstChild) n.removeChild(n.firstChild);
+    }
     return n;
   };
   const nowS = () => Math.floor(Date.now() / 1000) + state.skew;
@@ -272,40 +323,50 @@
     return r;
   }
 
-  async function loadProgram(force) {
-    try {
-      state.program = await getJson("/api/program");
+  async function loadProgram(force, opts) {
+    const myPoll = ++pollSeq;
+    const navAtStart = opts && opts.myNav !== undefined ? opts.myNav : navSeq;
+    const screenAtStart = state.screen;
+    const swapAtStart = state.swap;
+    const settled = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+    const progP = settled(getJson("/api/program"));
+    const runP = screenAtStart === "swap" && swapAtStart ? settled(getJson("/api/run?swap=" + encodeURIComponent(swapAtStart))) : null;
+    const pracP = screenAtStart === "practice" ? settled(getJson("/api/practice")) : null;
+    const [progR, runR, pracR] = await Promise.all([progP, runP, pracP]);
+    if (myPoll !== pollSeq || navAtStart !== navSeq) return;
+    if (progR.ok) {
+      state.program = progR.v;
       state.error = null;
-    } catch (e) {
-      state.error = e.message || String(e);
+    } else {
+      state.error = progR.e.message || String(progR.e);
     }
-    if (state.screen === "swap" && state.swap) {
-      try {
-        state.payload = await getJson("/api/run?swap=" + encodeURIComponent(state.swap));
+    if (runR && state.screen === "swap" && state.swap === swapAtStart) {
+      if (runR.ok) {
+        state.payload = runR.v;
         state.skew = (state.payload.server_now || state.payload.generated_at || 0) - Math.floor(Date.now() / 1000);
         state.fetchedAt = Date.now();
         state.error = null;
         if (!chooseProgramRole()) state.error = "The role of this swap is not known, so nothing of it is shown or run.";
-      } catch (e) {
-        state.error = e.message || String(e);
+      } else {
+        state.error = runR.e.message || String(runR.e);
       }
     }
-    if (state.screen === "practice") {
+    if (pracR && state.screen === "practice") {
       // the practice swap's own read: the practice route only; nothing of a real swap is read for it
-      try {
-        state.practice = await getJson("/api/practice");
+      if (pracR.ok) {
+        state.practice = pracR.v;
         const sn = state.practice.session && state.practice.session.payload ? state.practice.session.payload.server_now : 0;
         if (sn) state.skew = sn - Math.floor(Date.now() / 1000);
         state.fetchedAt = Date.now();
         state.error = null;
-      } catch (e) {
-        state.error = e.message || String(e);
+      } else {
+        state.error = pracR.e.message || String(pracR.e);
       }
     }
     const sig = [window.NoidProgram.signature(state.program), state.screen, state.swap || "", state.error || "", state.pgMsg ? state.pgMsg.text : "", state.screen === "swap" && state.payload && !state.error ? signature() : "", state.screen === "practice" && window.NoidPractice ? window.NoidPractice.signature(state.practice) : ""].join("|");
     if (!force && sig === state.lastSig) return;
     state.lastSig = sig;
-    render();
+    render(force ? { immediate: true } : undefined);
   }
 
   function chooseRole() {
@@ -427,8 +488,28 @@
   }
 
   function renderAlarms(view) {
-    const root = clear($("alarms"));
-    addBanners(root);
+    const root = $("alarms");
+    if (!root) return;
+    const bNodes = window.NoidActions && window.NoidActions.banners ? window.NoidActions.banners(state.payload) : [];
+    const bSig = bNodes.map((b) => `${(b.getAttribute && b.getAttribute("id")) || b.id || ""}:${b.textContent}`).join("|");
+    // the strip renders its loud-notes box whenever the view has an action with loud notes (renderAction): an alarm whose text is exactly one of them is not shown twice
+    const inStrip = new Set(view.action && view.action.loud_notes ? view.action.loud_notes : []);
+    // an alarm with the same words as an earlier one (the engine's note and its reason can be the same text) is shown once
+    const seen = new Set();
+    const alarms = view.alarms.length
+      ? view.alarms.filter((a) => {
+          // (the strip quotes the engine's reason whole, so an alarm made of that same reason is not a second box)
+          // (likewise the strip's own box for a held or recorded step says what the "Intent ... is held" alarm says)
+          if (inStrip.has(a.text) || (state.cardShows && a.id === "intent" && view.action && view.action.intent) || (state.cardShows && view.action && view.action.reason === a.text && /-reason$/.test(a.id || "")) || seen.has(a.level + "|" + a.text)) return false;
+          seen.add(a.level + "|" + a.text);
+          return true;
+        })
+      : [];
+    const sig = JSON.stringify([bSig, view.alarms.length === 0, view.status === "lost", alarms.map((a) => [a.id || "", a.level, a.text])]);
+    if (sig === state.alarmsSig && root.firstChild) return;
+    state.alarmsSig = sig;
+    clear(root);
+    for (const b of bNodes) root.appendChild(b);
     if (!view.alarms.length) {
       if (view.status === "lost") {
         root.appendChild(el("div", { class: "alarm danger", role: "alert", dataset: { id: "lost" } }, el("span", { class: "lv", text: "danger" }), el("span", { class: "tx", text: "Both legs are lost: the ETH was refunded and the NOID was closed with the public secret. Nothing can be recovered on chain." })));
@@ -437,17 +518,6 @@
       root.appendChild(el("div", { class: "alarm-none" }, el("span", { class: "dot ok", "aria-hidden": "true" }), " No alarms: observations are fresh, the engine flags nothing."));
       return;
     }
-    // the strip renders its loud-notes box whenever the view has an action with loud notes (renderAction): an alarm whose text is exactly one of them is not shown twice
-    const inStrip = new Set(view.action && view.action.loud_notes ? view.action.loud_notes : []);
-    // an alarm with the same words as an earlier one (the engine's note and its reason can be the same text) is shown once
-    const seen = new Set();
-    const alarms = view.alarms.filter((a) => {
-      // (the strip quotes the engine's reason whole, so an alarm made of that same reason is not a second box)
-      // (likewise the strip's own box for a held or recorded step says what the "Intent ... is held" alarm says)
-      if (inStrip.has(a.text) || (state.cardShows && a.id === "intent" && view.action && view.action.intent) || (state.cardShows && view.action && view.action.reason === a.text && /-reason$/.test(a.id || "")) || seen.has(a.level + "|" + a.text)) return false;
-      seen.add(a.level + "|" + a.text);
-      return true;
-    });
     if (!alarms.length) {
       root.appendChild(el("div", { class: "alarm-none" }, el("span", { class: "dot ok", "aria-hidden": "true" }), " No other alarms: observations are fresh, the engine flags nothing else."));
       return;
@@ -724,33 +794,53 @@
     return view.action && view.action.intent && view.action.intent.status === "held" ? "calm" : null;
   }
 
-  /** The big figure with one mark per minute left (at most 60), or per block for a block clock. Redrawn every second into the same box. */
+  /** The big figure with one mark per minute left (at most 60), or per block for a block clock. Updates in place while structure is unchanged instead of rebuilding all 60 ticks every second. */
   function fillClock(box, c, calm) {
-    clear(box);
     box.classList.toggle("over", !!c.over);
     box.classList.toggle("calm", !!calm);
     const byBlocks = c.unit === "blocks";
     const left = c.over ? 0 : c.seconds_left;
-    const marks = el("div", { class: "clock-marks", "aria-hidden": "true" });
     let more = null;
-    let figure;
+    let total = 0;
+    let leftMarks = 0;
+    let nBlocks = 0;
     let words;
     if (byBlocks) {
-      const n = c.over ? 0 : c.blocks_left;
-      for (let i = 0; i < Math.min(60, n); i++) marks.appendChild(el("i", { class: "live" }));
-      if (n > 60) more = "more than 60 blocks";
-      figure = [c.over ? null : el("span", { class: "approx", "aria-hidden": "true", text: "≈" }), String(n), el("span", { class: "unit", text: n === 1 ? " block" : " blocks" })];
-      words = `${n} ${n === 1 ? "block" : "blocks"}`;
+      nBlocks = c.over ? 0 : c.blocks_left;
+      if (nBlocks > 60) more = "more than 60 blocks";
+      words = `${nBlocks} ${nBlocks === 1 ? "block" : "blocks"}`;
     } else {
-      const leftMarks = Math.min(60, Math.ceil(left / 60));
-      const total = left > 3600 ? 60 : c.window_s ? Math.min(60, Math.max(leftMarks, Math.ceil(c.window_s / 60))) : leftMarks;
-      for (let i = 0; i < total; i++) marks.appendChild(el("i", { class: i < total - leftMarks ? "gone" : "live" }));
+      leftMarks = Math.min(60, Math.ceil(left / 60));
+      total = left > 3600 ? 60 : c.window_s ? Math.min(60, Math.max(leftMarks, Math.ceil(c.window_s / 60))) : leftMarks;
       if (left > 3600) more = "more than an hour";
-      figure = [c.approx && !c.over ? el("span", { class: "approx", "aria-hidden": "true", text: "≈" }) : null, c.over ? "0:00" : fmtClock(left)];
       const m = Math.ceil(left / 60); // words change at most once a minute
       const h = Math.floor(m / 60);
       const pl = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
       words = c.over ? "none" : `${c.approx ? "about " : ""}${h ? pl(h, "hour") + (m % 60 ? " " + pl(m % 60, "minute") : "") : pl(m, "minute")}`;
+    }
+    const cap = c.over ? (byBlocks ? "Past the claim target" : "Too late to start the reveal") : byBlocks ? c.label : "Time left to start the reveal";
+    const label = c.over ? `${cap}: the clock is at zero` : `${cap}: ${words} left`;
+    const structKey = JSON.stringify([!!c.over, !!calm, byBlocks, !!c.approx, c.label || "", more || "", byBlocks ? [nBlocks, fmtDur(left)] : [total, leftMarks]]);
+    if (box._clockKey === structKey && box._clockFig) {
+      if (!byBlocks) {
+        const nextText = c.over ? "0:00" : fmtClock(left);
+        if (box._clockFig.textContent !== nextText) box._clockFig.textContent = nextText;
+      }
+      if (box.getAttribute("aria-label") !== label) box.setAttribute("aria-label", label);
+      return;
+    }
+    clear(box);
+    const marks = el("div", { class: "clock-marks", "aria-hidden": "true" });
+    let figSpan;
+    let figure;
+    if (byBlocks) {
+      for (let i = 0; i < Math.min(60, nBlocks); i++) marks.appendChild(el("i", { class: "live" }));
+      figSpan = el("span", { class: "clock-rem", text: String(nBlocks) });
+      figure = [c.over ? null : el("span", { class: "approx", "aria-hidden": "true", text: "≈" }), figSpan, el("span", { class: "unit", text: nBlocks === 1 ? " block" : " blocks" })];
+    } else {
+      for (let i = 0; i < total; i++) marks.appendChild(el("i", { class: i < total - leftMarks ? "gone" : "live" }));
+      figSpan = el("span", { class: "clock-rem", text: c.over ? "0:00" : fmtClock(left) });
+      figure = [c.approx && !c.over ? el("span", { class: "approx", "aria-hidden": "true", text: "≈" }) : null, figSpan];
     }
     box.appendChild(el("p", { class: "clock-fig" }, ...figure));
     box.appendChild(el("div", { class: "clock-row" }, marks, more ? el("span", { class: "more", text: more }) : null));
@@ -760,12 +850,12 @@
     box.appendChild(el("p", { class: "clock-cap dim", text: `The same number as "${c.label}" in Deadlines below.` }));
     if (calm) box.appendChild(el("p", { class: "clock-cap calm-say", text: "If your reveal is already out, do not send it again." }));
     // a timer that is never announced by itself (aria-live off); its label is words and the caption, and changes at most once a minute (or a block)
-    const cap = c.over ? (byBlocks ? "Past the claim target" : "Too late to start the reveal") : byBlocks ? c.label : "Time left to start the reveal";
-    const label = c.over ? `${cap}: the clock is at zero` : `${cap}: ${words} left`;
     box.setAttribute("role", "timer");
     box.setAttribute("aria-live", "off");
     box.setAttribute("aria-atomic", "true");
     if (box.getAttribute("aria-label") !== label) box.setAttribute("aria-label", label);
+    box._clockKey = structKey;
+    box._clockFig = figSpan;
   }
 
   const SVGNS = "http://www.w3.org/2000/svg";
@@ -801,9 +891,11 @@
   function drawPicture(root, view, opts) {
     const main = !!(opts && opts.main);
     const act = !!(opts && opts.act);
-    clear(root);
     const p = view && view.picture;
-    if (!p) return false;
+    if (!p) {
+      clear(root);
+      return false;
+    }
     const rowOf = (id) => view.deadlines.find((d) => d.id === id);
     const countdown = (id) => {
       const r = rowOf(id);
@@ -822,6 +914,27 @@
     const endId = (t) => (t.chain === "noid" ? "d" : "t_reveal");
     const endName = (t) => (t.chain === "noid" ? "D" : "T_reveal");
     const bandMark = act && p.band ? marks.find((m) => m.at_s === p.band.to_s) || null : null;
+    const ethAsset = (view.header && (view.header.asset === "USDT" || view.header.asset === "USDC") ? view.header.asset : null) || (view.asset === "USDT" || view.asset === "USDC" ? view.asset : "ETH");
+    // Measure container width before touching DOM to avoid forced reflows and skip redundant redraws when displayed strings & width are unchanged
+    const existingPlot = root.querySelector ? root.querySelector(".pic") : null;
+    const avail = (existingPlot && existingPlot.clientWidth) || root.clientWidth || (main ? 616 : 1000);
+    const W = Math.max(480, Math.min(1180, avail));
+    const picKey = JSON.stringify([
+      main,
+      act,
+      (opts && opts.headId) || "",
+      W,
+      view.role,
+      ethAsset,
+      !!p.stale,
+      !!(act && p.band),
+      bandMark ? bandMark.row_id : "",
+      p.tracks.map((t) => [t.chain, t.state, t.end_s !== null, countdown(endId(t)), (rowOf(endId(t)) || {}).state || ""]),
+      marks.map((m) => [m.row_id, m.chain, !!m.estimate, mname(m), msub(m)]),
+    ]);
+    if (root._picKey === picKey && root.firstChild) return true;
+    clear(root);
+    root._picKey = picKey;
 
     // the sentence: the drawing's label for a screen reader and, on the main view, the line under it
     const word = (t) => (main ? TRACK_PLAIN[t.state] : TRACK_WORD[t.state]);
@@ -847,8 +960,6 @@
     root.appendChild(plot);
 
     // ---- wide: the SVG, at the width of its box
-    const avail = plot.clientWidth || (main ? 616 : 1000);
-    const W = Math.max(480, Math.min(1180, avail));
     const plotL = W < 560 ? 76 : 88;
     const plotR = W - 34;
     const x = (s) => plotL + (s / p.span_s) * (plotR - plotL);
@@ -886,7 +997,6 @@
     svg.appendChild(svgEl("line", { class: "axis", x1: plotL, y1: axisY, x2: plotR, y2: axisY }));
     for (const s of ticks) svg.appendChild(svgEl("text", { class: "tk-t", x: x(s), y: axisY + 18, "text-anchor": "middle" }, tickText(s)));
     // the two tracks: a name, the line of the lock by its state, and the word of a track that has no line
-    const ethAsset = (view.header && (view.header.asset === "USDT" || view.header.asset === "USDC") ? view.header.asset : null) || (view.asset === "USDT" || view.asset === "USDC" ? view.asset : "ETH");
     const ethCls = ethAsset.toLowerCase();
     for (const t of p.tracks) {
       const y = trackY[t.chain];
@@ -1203,6 +1313,7 @@
 
   function renderEmpty() {
     const p = state.payload;
+    state.alarmsSig = "";
     if (state.program) {
       for (const id of ["swap-head", "next-action", "timeline", "picture", "explain", "deadlines", "abort", "receipts", "history"]) clear($(id));
       clear($("alarms"));
@@ -1234,6 +1345,7 @@
 
   function renderStartScreen(kind) {
     state.view = null;
+    state.alarmsSig = "";
     for (const id of ["swap-head", "timeline", "picture", "explain", "deadlines", "abort", "receipts", "history"]) clear($(id));
     // Before a bundle exists the screen IS the "no tick yet" state, so that alarm is not repeated; once a bundle exists the engine should be ticking, and the alarms stay (the banners are among them)
     if (state.payload.bundle_file) renderAlarms(buildViewP());
@@ -1251,6 +1363,7 @@
   // ------------------------------------------------------------ program mode: screens
   function renderProgramStartScreen() {
     state.view = null;
+    state.alarmsSig = "";
     for (const id of ["swap-head", "timeline", "picture", "explain", "deadlines", "abort", "receipts", "history"]) clear($(id));
     addBanners(clear($("alarms")));
     window.NoidActions.program.renderStart(state.payload, state.role, state.cardClaims);
@@ -1277,21 +1390,33 @@
   }
 
   async function askProgram(what) {
-    const r = await window.NoidProgram.openProgram(what);
-    state.pgMsg = r.ok ? null : { kind: "danger", text: `The program did not open that: ${r.error}` };
-    state.lastSig = null;
-    render();
+    if (programBusy) return;
+    programBusy = true;
+    try {
+      const r = await window.NoidProgram.openProgram(what);
+      state.pgMsg = r.ok ? null : { kind: "danger", text: `The program did not open that: ${r.error}` };
+      state.lastSig = null;
+      render({ immediate: true });
+    } finally {
+      programBusy = false;
+    }
   }
 
   async function makeBoardSlot(role) {
-    const r = await window.NoidProgram.makeSlot(role);
-    if (r.ok) {
-      await load(true);
-      await openSwap(r.swap);
-    } else {
-      state.pgMsg = { kind: "danger", text: `The board swap was not made: ${r.error}` };
-      state.lastSig = null;
-      render();
+    if (boardSlotBusy) return;
+    boardSlotBusy = true;
+    try {
+      const r = await window.NoidProgram.makeSlot(role);
+      if (r.ok) {
+        await load(true);
+        await openSwap(r.swap);
+      } else {
+        state.pgMsg = { kind: "danger", text: `The board swap was not made: ${r.error}` };
+        state.lastSig = null;
+        render({ immediate: true });
+      }
+    } finally {
+      boardSlotBusy = false;
     }
   }
 
@@ -1301,6 +1426,7 @@
     state.view = null;
     state.error = null;
     state.runResult = null;
+    state.alarmsSig = "";
     // leaving a swap forgets its approval form (the typed amount and the ticks); a redraw of the same swap keeps it
     if (window.NoidActions && window.NoidActions.clearStart) window.NoidActions.clearStart({ leaving: true });
     if (window.NoidBoard && window.NoidBoard.reset) window.NoidBoard.reset();
@@ -1328,7 +1454,7 @@
       const h = $("pg-root") ? $("pg-root").querySelector("h1") : null;
       if (h && h.focus) {
         h.setAttribute("tabindex", "-1");
-        h.focus();
+        focusNoScroll(h);
       }
     };
     return {
@@ -1362,32 +1488,42 @@
   }
 
   async function openSwap(id) {
-    if (state.screen === "practice") await leavePractice();
+    const myNav = ++navSeq;
+    if (state.screen === "practice") {
+      await leavePractice();
+      if (myNav !== navSeq) return;
+    }
     state.pgForm = null;
     state.pgMsg = null;
     leaveSwap();
     state.swap = id;
     state.screen = "swap";
-    await load(true);
+    await loadProgram(true, { myNav });
+    if (myNav !== navSeq) return;
     // focus goes to the swap's title in the breadcrumb (as New swap and Settings put it on their heading), so that a keyboard user starts at the top of this swap, not on the page
     const t = $("pg-swapbar") ? $("pg-swapbar").querySelector(".pg-label") : null;
     if (t && t.focus) {
       t.setAttribute("tabindex", "-1");
-      t.focus();
+      focusNoScroll(t);
     }
   }
 
   async function goScreen(screen, opts) {
+    const myNav = ++navSeq;
     state.pgMsg = null;
     state.pgForm = null;
     leaveSwap();
     // leaving the practice ends it (a practice swap is never kept); entering it starts at the chooser
-    if (state.screen === "practice" && screen !== "practice") await leavePractice();
+    if (state.screen === "practice" && screen !== "practice") {
+      await leavePractice();
+      if (myNav !== navSeq) return;
+    }
     const PG = window.NoidProgram;
     if (screen === "new") {
       const ns = (state.program && state.program.new_swap_allowed) || { ok: false };
       if (ns.ok) {
         const st = await PG.loadSettings(); // only to fill the form: a failure leaves the fields empty
+        if (myNav !== navSeq) return;
         const fromOffer = !!(opts && opts.offer === true);
         state.pgForm = PG.newSwapForm(state.program, st.ok ? st.settings : null, {
           offer: fromOffer,
@@ -1405,9 +1541,12 @@
       window.NoidPractice.reset();
       state.practice = null;
       try {
-        state.practice = await getJson("/api/practice");
+        const pr = await getJson("/api/practice");
+        if (myNav !== navSeq) return;
+        state.practice = pr;
         state.screen = "practice";
       } catch (e) {
+        if (myNav !== navSeq) return;
         state.pgMsg = { kind: "danger", text: "The practice could not be opened: " + (e.message || e) };
         state.screen = "list";
       }
@@ -1422,6 +1561,7 @@
       state.screen = "restore";
     } else if (screen === "settings") {
       const st = await PG.loadSettings();
+      if (myNav !== navSeq) return;
       if (st.ok) {
         state.pgForm = PG.settingsForm(st.settings, { saved: async () => load(true), cancel: () => goScreen("list") });
         state.screen = "settings";
@@ -1430,12 +1570,13 @@
         state.screen = "list";
       }
     } else state.screen = "list";
+    if (myNav !== navSeq) return;
     state.lastSig = null;
-    render();
+    render({ immediate: true });
     const h = $("pg-root").querySelector("h1");
     if (h && h.focus) {
       h.setAttribute("tabindex", "-1");
-      h.focus();
+      focusNoScroll(h);
     }
   }
 
@@ -1627,6 +1768,21 @@
     }
   }
 
+  /** Syncs the clock-driven sections inside the Details fold on demand (used when #pg-details opens and on 1Hz ticks while open). */
+  function syncDetailsClock(view) {
+    if (!view) return;
+    renderCapsules(view);
+    renderAlarms(view);
+    renderDeadlines(view);
+    const cb = $("next-action").querySelector(".due-clock");
+    if (cb) {
+      const cm = clockMode(view);
+      if (cm) fillClock(cb, view.clock, cm === "calm");
+      else cb.remove();
+    }
+    renderPicture(view);
+  }
+
   /** Today's swap page (its header and its sections) goes into one closed "Details" fold under the card, once; it is open and without a summary when there is no card. */
   function ensureDetails() {
     // the fold is in index.html (hidden, empty: the terminal console never shows it); the swap page's header and sections are moved into it once
@@ -1638,6 +1794,11 @@
       body.appendChild($("swap-head"));
       body.appendChild($("op-view"));
       body.appendChild(el("p", { class: "foot-note", text: PROGRAM_NOTE }));
+      if (d && typeof d.addEventListener === "function") {
+        d.addEventListener("toggle", () => {
+          if (d.open && state.view) syncDetailsClock(state.view);
+        });
+      }
       state.detailsFilled = true;
     }
     return d;
@@ -1679,11 +1840,22 @@
     }
   }
 
+  function detailsKeyOf(d) {
+    const id = d.getAttribute ? d.getAttribute("id") : d.id;
+    if (id) return "#" + id;
+    const sum = d.querySelector ? d.querySelector("summary") : null;
+    return `${d.className || ""}|${sum ? sum.textContent.trim() : ""}`;
+  }
+
   function renderStageCard(plan, node) {
     const card = $("pg-card");
     const det = ensureDetails();
     const sum = $("pg-details-sum");
     const drawn = !!(plan && plan.drawn && window.NoidStage);
+    const openFolds = new Set();
+    if (state.cardWas && drawn && card.querySelectorAll) {
+      for (const d of card.querySelectorAll("details")) if (d.open) openFolds.add(detailsKeyOf(d));
+    }
     clear(card);
     card.hidden = !drawn;
     if (!drawn) {
@@ -1705,6 +1877,9 @@
     }
     state.cardWas = true;
     if (node) card.appendChild(node);
+    if (openFolds.size && card.querySelectorAll) {
+      for (const d of card.querySelectorAll("details")) if (openFolds.has(detailsKeyOf(d))) d.open = true;
+    }
     let tkNodes = null;
     try {
       tkNodes = window.NoidStage.drawTicket ? window.NoidStage.drawTicket(plan, state.payload) : null;
@@ -1769,16 +1944,28 @@
     }
   }
 
-  function render() {
-    if (state.program) {
-      renderProgram();
+  function render(opts) {
+    if (!(opts && opts.immediate) && pointerActive) {
+      pendingRender = true;
       return;
     }
-    renderBoardLine();
-    const boardShown = renderBoardScreens();
-    renderOperatorPage();
-    // the board's screen names the tab; the operator page's own title would otherwise win
-    if (boardShown && window.NoidBoard.title) document.title = window.NoidBoard.title();
+    pendingRender = false;
+    const sameScreen = state.lastRenderedScreen === state.screen && state.lastRenderedSwap === state.swap;
+    const savedScrollY = sameScreen && typeof window !== "undefined" && typeof window.scrollY === "number" ? window.scrollY : null;
+    if (state.program) {
+      renderProgram();
+    } else {
+      renderBoardLine();
+      const boardShown = renderBoardScreens();
+      renderOperatorPage();
+      // the board's screen names the tab; the operator page's own title would otherwise win
+      if (boardShown && window.NoidBoard.title) document.title = window.NoidBoard.title();
+    }
+    state.lastRenderedScreen = state.screen;
+    state.lastRenderedSwap = state.swap;
+    if (savedScrollY !== null && typeof window.scrollTo === "function" && window.scrollY !== savedScrollY) {
+      window.scrollTo(0, savedScrollY);
+    }
   }
 
   function renderOperatorPage() {
@@ -1834,16 +2021,8 @@
     if (!state.payload || state.error || !state.view || (state.mode === "run" && state.payload.readable === false)) return;
     const view = buildViewP();
     state.view = view;
-    renderCapsules(view);
-    renderAlarms(view);
-    renderDeadlines(view);
-    const cb = $("next-action").querySelector(".due-clock");
-    if (cb) {
-      const cm = clockMode(view);
-      if (cm) fillClock(cb, view.clock, cm === "calm");
-      else cb.remove();
-    }
-    renderPicture(view);
+    const det = state.program && state.screen === "swap" ? $("pg-details") : null;
+    if (!det || det.open) syncDetailsClock(view);
     if (state.mainPicture) {
       const mp = $("pg-picture");
       let ok = false;
@@ -1874,6 +2053,23 @@
     }
     const qs = new URLSearchParams(location.search);
     $("refresh").addEventListener("click", () => load(true));
+    // Pointer-active render deferral & click-outside close for the top-bar menu
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("pointerdown", markPointer, true);
+      document.addEventListener("mousedown", markPointer, true);
+      document.addEventListener("pointerup", clearPointer, true);
+      document.addEventListener("pointercancel", clearPointer, true);
+      document.addEventListener("mouseup", clearPointer, true);
+      document.addEventListener("click", (ev) => {
+        const menu = document.querySelector(".pg-menu[open]");
+        if (menu && ev && ev.target && typeof menu.contains === "function" && !menu.contains(ev.target)) {
+          menu.removeAttribute("open");
+        }
+      });
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("blur", clearPointer);
+    }
     // Program mode is decided by the program's own answer: /api/program answers 200 with the list of swaps. Any other answer (the terminal console says 404) is the terminal console.
     try {
       const prog = await getJson("/api/program");
@@ -1912,9 +2108,9 @@
       state.role = qs.get("role");
       state.roleChosen = true;
     }
-    if (window.NoidBoard) window.NoidBoard.init({ el, nowS, clock, hm: (u) => (typeof u === "number" ? new Date(u * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "—"), fmtDur, state, reload: load, rerender: () => { state.lastSig = null; render(); } });
+    if (window.NoidBoard) window.NoidBoard.init({ el, nowS, clock, hm: (u) => (typeof u === "number" ? new Date(u * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "—"), fmtDur, state, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
     if (window.NoidActions) {
-      window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render(); } });
+      window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
       const foot = $("foot-note");
       if (foot && state.program) foot.textContent = PROGRAM_NOTE;
       else if (foot && op.actions_enabled) foot.textContent = "Actions mode: this page can run the fixed helpers of scripts/live through WSL. Anything that sends to a chain needs a fresh dry run, the engine's tick naming that step and a typed confirmation, and every action is written to the audit log. It still never opens a *.swap.json, a key file or a passphrase, and never shows the secret or a transaction opening.";

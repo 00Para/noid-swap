@@ -23,6 +23,13 @@ function formatEth(wei) {
   return trimDecimal((n / 10n ** 18n).toString(), (n % 10n ** 18n).toString().padStart(18, "0"));
 }
 
+/** "25000000" base units (6 decimals: USDT/USDC) -> "25". null on bad input. */
+function formatToken(units) {
+  if (typeof units !== "string" || !/^\d+$/.test(units)) return null;
+  const n = BigInt(units);
+  return trimDecimal((n / 1000000n).toString(), (n % 1000000n).toString().padStart(6, "0"));
+}
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -38,9 +45,14 @@ function untilPhrase(s) {
 
 /** One line per swap, built only from the fixed AtStake fields: "You sell NOID: 5 NOID in the contract until about 14:20". */
 function lineFor(s) {
-  const role = s.role === "bob" ? "You sell ETH" : "You sell NOID";
-  const coin = s.role === "bob" ? (formatEth(s.coins && s.coins.eth_wei) || null) : (formatNoid(s.coins && s.coins.noid_micronoid) || null);
-  const unit = s.role === "bob" ? "ETH" : "NOID";
+  const rawAsset = (s && (s.asset || (s.coins && s.coins.asset))) || null;
+  const erc20 = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : null;
+  const role = s.role === "bob" ? `You sell ${erc20 || "ETH"}` : "You sell NOID";
+  const coin =
+    s.role === "bob"
+      ? (erc20 ? formatToken(s.coins && s.coins.token_amount) : formatEth(s.coins && s.coins.eth_wei)) || null
+      : formatNoid(s.coins && s.coins.noid_micronoid) || null;
+  const unit = s.role === "bob" ? erc20 || "ETH" : "NOID";
   const amount = coin ? `${coin} ${unit}` : "coins";
   const where = s.in_contract ? "in the contract" : "committed to this swap";
   return `${role}: ${amount} ${where} ${untilPhrase(s)}`;
@@ -115,4 +127,4 @@ function createQuitGuard({ electron, getList, getWindow, onAccepted }) {
   };
 }
 
-module.exports = { createQuitGuard, quitText, lineFor, formatNoid, formatEth };
+module.exports = { createQuitGuard, quitText, lineFor, formatNoid, formatEth, formatToken };

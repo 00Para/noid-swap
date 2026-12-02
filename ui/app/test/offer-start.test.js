@@ -120,7 +120,7 @@ test("first-start guide: one line says where offers are posted and seen", async 
   const page = await startPage({}, { swaps: [] });
   const t = textOf(page.byId("pg-guide-list"));
   assert.match(t, /offers board, https:\/\/no1dswap\.github\.io\//);
-  assert.match(t, /Only the one who sells ETH \(Bob\) posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
+  assert.match(t, /Only the one who sells ETH, USDT, or USDC \(Bob\) posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
   assert.match(t, /The one who sells NOID \(Alice\) copies a code from the board and pastes it into New swap\./);
 });
 

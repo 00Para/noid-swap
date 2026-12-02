@@ -203,6 +203,8 @@ function skeleton(doc) {
 async function loadPage(opts = {}) {
   const calls = [];
   const intervals = [];
+  const docListeners = {};
+  const winListeners = {};
   const doc = {
     title: "",
     hidden: false,
@@ -215,6 +217,16 @@ async function loadPage(opts = {}) {
     createElementNS: (ns, t) => doc.createElement(t),
     createTextNode: (t) => new Text(t),
     execCommand: () => false,
+    addEventListener: (t, f) => {
+      (docListeners[t] = docListeners[t] || []).push(f);
+    },
+    removeEventListener: (t, f) => {
+      docListeners[t] = (docListeners[t] || []).filter((x) => x !== f);
+    },
+    fire: async (t, ev) => {
+      const e = { preventDefault() {}, stopPropagation() {}, target: doc.body, currentTarget: doc, ...(ev || {}) };
+      for (const f of docListeners[t] || []) await f(e);
+    },
   };
   const sk = skeleton(doc);
   doc.body = sk.body;
@@ -223,6 +235,19 @@ async function loadPage(opts = {}) {
   doc.querySelectorAll = (s) => sk.root.querySelectorAll(s);
   const sandbox = {
     document: doc,
+    scrollY: 0,
+    scrollTo: (x, y) => {
+      sandbox.scrollY = typeof y === "number" ? y : 0;
+    },
+    addEventListener: (t, f) => {
+      (winListeners[t] = winListeners[t] || []).push(f);
+    },
+    removeEventListener: (t, f) => {
+      winListeners[t] = (winListeners[t] || []).filter((x) => x !== f);
+    },
+    fire: async (t, ev) => {
+      for (const f of winListeners[t] || []) await f(ev || {});
+    },
     location: { hash: opts.hash === undefined ? "#token=" + "ab".repeat(16) : opts.hash, search: opts.search || "", pathname: "/" },
     history: { replaceState() {} },
     navigator: opts.navigator || {},

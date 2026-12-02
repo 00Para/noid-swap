@@ -61,17 +61,19 @@ async function openNewSwap() {
 
 test("new swap: amount hints follow the chosen network and state each coin's own limit", async () => {
   const { g } = await openNewSwap();
-  assert.equal(textOf(g("ns-hint-noid_amount")), "Test limit: at most 20 NOID per swap.");
-  assert.equal(textOf(g("ns-hint-eth_amount")), "Test limit: at most 0.01 ETH per swap.");
-  g("ns-profile").value = "production";
-  await g("ns-profile").fire("change");
+  assert.equal(g("ns-profile").value, "production");
   assert.equal(textOf(g("ns-hint-noid_amount")), "At most 20,000 NOID per swap on mainnet.");
   assert.equal(textOf(g("ns-hint-eth_amount")), "At most 1 ETH per swap on mainnet.");
   assert.doesNotMatch(textOf(g("ns-hint-noid_amount")), /test limit/i);
   assert.doesNotMatch(textOf(g("ns-hint-eth_amount")), /Same limit rule/i);
   g("ns-profile").value = "sepolia";
   await g("ns-profile").fire("change");
+  assert.equal(textOf(g("ns-hint-noid_amount")), "Sepolia cap: at most 20 real NOID per swap.");
+  assert.equal(textOf(g("ns-hint-eth_amount")), "Test limit: at most 0.01 ETH per swap.");
+  g("ns-profile").value = "rehearsal";
+  await g("ns-profile").fire("change");
   assert.equal(textOf(g("ns-hint-noid_amount")), "Test limit: at most 20 NOID per swap.");
+  assert.equal(textOf(g("ns-hint-eth_amount")), "Test limit: at most 0.01 ETH per swap.");
 });
 
 test("new swap: Bob hides the 'Open Bob's invitation...' box, and switching back to Alice shows it", async () => {

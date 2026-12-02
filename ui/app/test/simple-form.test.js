@@ -44,9 +44,9 @@ const chosen = (fields) => ({ "POST /api/invitation/open": () => ({ status: 200,
 // ------------------------------------------------------------------ the layout
 test("form: the main fields in order, the remember tick on, the single-node tick off, and the intro says nothing is sent", async () => {
   const { root, g } = await formPage();
-  // the side first, then the two amounts as the two blocks of a convert, then Bob's addresses, then the person's own (the optional settings come after them)
-  const main = root.all((n) => (n.tag === "input" || n.tag === "select") && !n.attrs.id.startsWith("ns-remember") && n.attrs.id !== "ns-single_node_ok").map((n) => n.attrs.id).slice(0, 7);
-  assert.deepEqual(main, ["ns-role", "ns-noid_amount", "ns-eth_amount", "ns-bob_noid", "ns-bob_eth", "ns-noid_payout", "ns-eth_payout"]);
+  // the side first, then network, then the two amounts as the two blocks of a convert, then Bob's addresses, then the person's own (the optional settings come after them)
+  const main = root.all((n) => (n.tag === "input" || n.tag === "select") && !n.attrs.id.startsWith("ns-remember") && n.attrs.id !== "ns-single_node_ok").map((n) => n.attrs.id).slice(0, 8);
+  assert.deepEqual(main, ["ns-role", "ns-profile", "ns-noid_amount", "ns-eth_amount", "ns-bob_noid", "ns-bob_eth", "ns-noid_payout", "ns-eth_payout"]);
   const convert = root.all((n) => n.className.split(/\s+/).includes("convert"))[0];
   assert.deepEqual(convert.all((n) => n.tag === "input").map((n) => n.attrs.id), ["ns-noid_amount", "ns-eth_amount"]);
   // the address grids keep the form-grid class
@@ -59,7 +59,7 @@ test("form: the main fields in order, the remember tick on, the single-node tick
   assert.equal(g("ns-single_node_ok").checked, false);
   assert.match(textOf(root), /Every value is checked by the program before anything is made\. A new swap sends nothing to any chain; coins move only after you approve and deposit\./);
   assert.match(textOf(root), /Use these addresses for my next swaps/);
-  assert.match(textOf(root), /Ethereum mainnet: everything is real, at most 20,000 NOID and 1 ETH per swap/);
+  assert.match(textOf(root), /Ethereum mainnet: real funds \(at most 20,000 NOID, 1 ETH, or 2,500 USDT\/USDC per swap\)/);
 });
 
 test("form: Alice's labels and hints", async () => {
@@ -87,12 +87,13 @@ test("form: every hint is tied to its field (aria-describedby names an element t
 });
 
 // ------------------------------------------------------------------ the optional settings and the pin
-test("form: the optional settings are closed and hold Sepolia, version 1 and the program's own contract", async () => {
+test("form: the optional settings are closed and hold version 1 and the program's own contract (network sits outside the fold)", async () => {
   const { g } = await formPage();
   const opt = g("ns-optional");
   assert.equal(opt.open, false);
   assert.match(textOf(opt), /Optional settings \(the defaults are right for most swaps\)/);
-  for (const id of ["ns-profile", "ns-contract_version", "ns-contract", "ns-deploy_block", "ns-hc_lead", "ns-gas_price_gwei", "ns-priority_fee_gwei"]) assert.ok(opt.contains(g(id)), `${id} is inside the fold`);
+  assert.equal(opt.contains(g("ns-profile")), false, "ns-profile is promoted outside Optional settings");
+  for (const id of ["ns-contract_version", "ns-contract", "ns-deploy_block", "ns-hc_lead", "ns-gas_price_gwei", "ns-priority_fee_gwei"]) assert.ok(opt.contains(g(id)), `${id} is inside the fold`);
   assert.equal(g("ns-profile").value, "sepolia");
   assert.equal(g("ns-contract_version").value, "1");
   assert.equal(g("ns-contract").value, PIN);
@@ -410,8 +411,8 @@ test("settings: the address fields say what they fill", async () => {
   const { root } = await settingsPage();
   const label = (id) => textOf(root.all((n) => n.tag === "label" && n.attrs.for === id)[0]).trim();
   assert.equal(label("st-noid_payout"), "Your Parano1d address (when you sell NOID: what is left comes back here)");
-  assert.equal(label("st-eth_payout"), "Your Ethereum address (the ETH you get, or what is left, goes here)");
-  assert.equal(label("st-bob_noid"), "Your Parano1d address for the NOID you buy (when you sell ETH)");
+  assert.equal(label("st-eth_payout"), "Your Ethereum address (the ETH, USDT, or USDC you get, or what is left, goes here)");
+  assert.equal(label("st-bob_noid"), "Your Parano1d address for the NOID you buy (when you sell ETH, USDT, or USDC)");
 });
 
 test("settings: an error inside the fold opens it, an error outside does not, and a clean save leaves it as it was", async () => {

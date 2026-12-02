@@ -8,6 +8,14 @@
   "use strict";
   let H = null; // { el, chip, state, phaseLabel }
   const KEY_LOST_PROGRAM = "This page lost its key (a reload drops it). Close this window and open the program again.";
+  const focusNoScroll = (n) => {
+    if (!n || typeof n.focus !== "function") return;
+    try {
+      n.focus({ preventScroll: true });
+    } catch {
+      n.focus();
+    }
+  };
 
   // ------------------------------------------------------------------ fixed words
   const ROLE_WORDS = { alice: "You sell NOID", bob: "You sell ETH" };
@@ -78,10 +86,29 @@
     return (Array.isArray(swaps) ? swaps.slice() : []).sort((a, b) => (b.needs_you === true) - (a.needs_you === true) || (b.active === true) - (a.active === true) || (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
   }
 
-  /** What changes the top bar or the list, without the ages that change at every read. */
+  /** What changes the top bar or the list, without the ages, timestamps, tips, blocks or base fees that churn every poll. */
   function signature(prog) {
     if (!prog) return "none";
-    const node = prog.node ? { noid: { ...prog.node.noid, checked_at: 0 }, eth: { ...prog.node.eth, checked_at: 0 } } : null;
+    const n = prog.node;
+    const node = n
+      ? {
+          noid: n.noid ? { state: n.noid.state, chain_checked: n.noid.chain_checked } : null,
+          eth: n.eth
+            ? {
+                state: n.eth.state,
+                production: n.eth.production && typeof n.eth.production === "object" ? { state: n.eth.production.state } : null,
+                fee_stale: !!(n.eth.fee && n.eth.fee.stale),
+                fees_stale:
+                  n.eth.fees && typeof n.eth.fees === "object"
+                    ? {
+                        production: !!(n.eth.fees.production && n.eth.fees.production.stale),
+                        sepolia: !!(n.eth.fees.sepolia && n.eth.fees.sepolia.stale),
+                      }
+                    : null,
+              }
+            : null,
+        }
+      : null;
     return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
   }
 
@@ -131,7 +158,7 @@
     menu.addEventListener("keydown", (ev) => {
       if (ev && ev.key === "Escape" && menu.open) {
         menu.removeAttribute("open");
-        if (summary.focus) summary.focus();
+        focusNoScroll(summary);
       }
     });
     const list = el("ul", { class: "pg-menu-list" });
@@ -221,11 +248,11 @@
         "ol",
         { id: "pg-guide-list" },
         li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
-        li("An Ethereum wallet and its address: on Sepolia (the test network) for a test swap, on Ethereum mainnet for a real one. The ETH you get, or what is left, goes there. Use your own wallet, not an exchange."),
-        li("For a real swap on Ethereum mainnet: real ETH and real NOID, at most 1 ETH and 20,000 NOID per swap. Start small. For a test swap: Sepolia test ETH in that wallet. It has no value and is free from a Sepolia faucet; search for \"Sepolia faucet\", as they change often. If you sell NOID, a little is enough: it pays one fee."),
-        li("If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH: the ETH to swap and a little more for two fees."),
-        li("The amounts, agreed with the other person. The one who sells ETH makes the swap first and sends the other an invitation file."),
-        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH (Bob) posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID (Alice) copies a code from the board and pastes it into New swap."),
+        li("An Ethereum wallet and its address: on Sepolia (the test network) for a test swap, on Ethereum mainnet for a real one. The ETH, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."),
+        li("For a real swap on Ethereum mainnet: real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. For a test swap: Sepolia test ETH in that wallet. It has no value and is free from a Sepolia faucet; search for \"Sepolia faucet\", as they change often. If you sell NOID, a little is enough: it pays one fee."),
+        li("If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees."),
+        li("The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."),
+        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC (Bob) posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID (Alice) copies a code from the board and pastes it into New swap."),
         li("About an hour with both computers on and awake.")
       )
     );
@@ -525,8 +552,8 @@
   let historySnapshot = null;
 
   // ------------------------------------------------------------------ the new-swap form
-  /** The networks the form offers: the two test networks and Ethereum mainnet (real funds, with caps per swap). */
-  const NEW_PROFILES = [["sepolia", "Sepolia (the public test network)"], ["rehearsal", "Rehearsal (a test chain on this machine)"], ["production", "Ethereum mainnet (real ETH, real NOID)"]];
+  /** The networks the form offers: Ethereum mainnet first (real funds, with caps per swap), then the two test networks. */
+  const NEW_PROFILES = [["production", "Ethereum mainnet (ETH, USDT, USDC)"], ["sepolia", "Sepolia (Ethereum test network)"], ["rehearsal", "Rehearsal (local test chain)"]];
   const ASSET_LABELS = Object.freeze({ ETH: "ETH (native Ether)", USDT: "USDT (Tether ERC-20)", USDC: "USDC (Circle ERC-20)" });
   const ERC20_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
   const PIN_HINT = "The program's own contract on this network. Change it only if you and the other person agreed on another one; the program checks the contract's code before any lock.";
@@ -565,6 +592,7 @@
     };
     const str = (x) => (typeof x === "string" ? x : "");
     const profiles = (prog && prog.form && prog.form.profiles) || {};
+    const DEFAULT_PROFILE = profiles.production ? "production" : "sepolia";
     const formAssets = Array.isArray(prog && prog.form && prog.form.assets) ? prog.form.assets.filter((a) => a === "ETH" || a === "USDT" || a === "USDC") : [];
     const hasAssetChoice = formAssets.length > 1;
     let curAsset = "ETH";
@@ -611,6 +639,7 @@
       if (coin === "noid") {
         const cap = p && p.max_noid;
         if (pName === "production") return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} NOID per swap on mainnet.` : "Mainnet swap limit applies.";
+        if (pName === "sepolia") return cap !== undefined && cap !== null ? `Sepolia cap: at most ${fmtCap(cap)} real NOID per swap.` : "Sepolia cap applies; NOID is always real.";
         return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} NOID per swap.` : "The program refuses more than its test limit and says how much that is.";
       }
       if (isErc20Asset(asset)) {
@@ -623,10 +652,10 @@
       if (pName === "production") return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} ETH per swap on mainnet.` : "Mainnet swap limit applies.";
       return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} ETH per swap.` : "The program refuses more than its test limit and says how much that is.";
     };
-    const noid = reg("noid_amount", field(F, "noid_amount", "You give", textInput(F, "noid_amount", "", "0"), amountHint("sepolia", "noid"), "amt amt-noid"));
-    const eth = reg("eth_amount", field(F, "eth_amount", "You get", textInput(F, "eth_amount", "", "0"), amountHint("sepolia", "eth"), "amt amt-eth"));
+    const noid = reg("noid_amount", field(F, "noid_amount", "You give", textInput(F, "noid_amount", "", "0"), amountHint(DEFAULT_PROFILE, "noid"), "amt amt-noid"));
+    const eth = reg("eth_amount", field(F, "eth_amount", "You get", textInput(F, "eth_amount", "", "0"), amountHint(DEFAULT_PROFILE, "eth"), "amt amt-eth"));
     const chainNoid = el("span", { class: "on", text: "on Parano1d" });
-    const chainEth = el("span", { class: "on", text: PROFILE_ON.sepolia });
+    const chainEth = el("span", { class: DEFAULT_PROFILE === "production" ? "on real" : "on", text: PROFILE_ON[DEFAULT_PROFILE] });
     const tokenNote = el("p", { class: "ns-token-note", id: "ns-token-note", hidden: true });
     // the coin sits in a sibling span: the field's accessible name is its label and the coin (it starts with the visible label), so a screen reader hears "You give NOID", not "You give" alone
     const nameAmount = (f, coin) => {
@@ -646,14 +675,15 @@
     const bobNoid = reg("bob_noid", field(F, "bob_noid", BOB_NOID_LABEL.alice, textInput(F, "bob_noid", "", "o1…"), "Where the NOID goes when the swap completes.", "code"));
     const bobEth = reg("bob_eth", field(F, "bob_eth", "Bob's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address Bob's tool shows after it makes his key for this swap.", "code"));
     const noidPay = reg("noid_payout", field(F, "noid_payout", "Your Parano1d address for what is left", textInput(F, "noid_payout", S.noid_payout, "o1…"), "If the swap does not go through, your NOID comes back to this address.", "code"));
-    const ethPay = reg("eth_payout", field(F, "eth_payout", "Your Ethereum address", textInput(F, "eth_payout", S.eth_payout, "0x…"), ETH_PAYOUT_HINT.alice, "code"));
     // R23-1: on Ethereum mainnet the saved address fills the field only when it was used on mainnet (a settings file with no network noted means "not known": never filled in)
     const ethSaved = str(S.eth_payout);
     const ethSavedUsable = (p) => ethSaved !== "" && (p !== "production" || S.eth_payout_profile === "production");
+    const initEth = ethSavedUsable(DEFAULT_PROFILE) ? ethSaved : "";
+    const ethPay = reg("eth_payout", field(F, "eth_payout", "Your Ethereum address", textInput(F, "eth_payout", initEth, "0x…"), ETH_PAYOUT_HINT.alice, "code"));
     const ethMainnetHint = el("p", { class: "hist new", id: "ns-eth_payout-mainnet-hint", role: "status", hidden: true, text: ETH_MAINNET_HINT });
     ethPay.box.appendChild(ethMainnetHint);
     ethPay.control.setAttribute("aria-describedby", `${ethPay.control.getAttribute("aria-describedby") || ""} ns-eth_payout-mainnet-hint`.trim());
-    let ethFilled = ethSaved; // what the program last put in the field: a value that differs from it was typed (or pasted) by the person and stays
+    let ethFilled = initEth; // what the program last put in the field: a value that differs from it was typed (or pasted) by the person and stays
     const bobGrid = el("div", { class: "form-grid" }, bobNoid.box, bobEth.box);
     const ownGrid = el("div", { class: "form-grid" }, noidPay.box, ethPay.box);
     const bobSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-bob" }, el("h2", { id: "ns-h-bob", text: "Bob's addresses" }), bobGrid);
@@ -661,16 +691,16 @@
     let root = null; // the form's section, once it is made (the side's class goes on it)
     const remember = checkInput(F, "remember", true);
     const single = checkInput(F, "single_node_ok", false);
+    const profile = reg("profile", field(F, "profile", "Network", selectInput(F, "profile", NEW_PROFILES, DEFAULT_PROFILE), "Ethereum mainnet: real funds (at most 20,000 NOID, 1 ETH, or 2,500 USDT/USDC per swap). Sepolia and Rehearsal: test Ethereum only; NOID is always real."));
     // the optional settings: the defaults are right for most swaps
-    const profile = reg("profile", field(F, "profile", "Network", selectInput(F, "profile", NEW_PROFILES, "sepolia"), "Sepolia and Rehearsal are test networks: the Ethereum side has no value, the NOID is real. Ethereum mainnet: everything is real, at most 20,000 NOID and 1 ETH per swap."));
     const version = reg("contract_version", field(F, "contract_version", "Parano1d contract version", selectInput(F, "contract_version", [["1", "1"], ["2", "2"]], "1"), "1 unless you and the other person agreed on 2."));
-    const contract = reg("contract", field(F, "contract", "Ethereum contract", textInput(F, "contract", pinOf("sepolia"), "0x…"), pinOf("sepolia") ? PIN_HINT : NO_PIN_HINT, "code"));
+    const contract = reg("contract", field(F, "contract", "Ethereum contract", textInput(F, "contract", pinOf(DEFAULT_PROFILE), "0x…"), pinOf(DEFAULT_PROFILE) ? PIN_HINT : NO_PIN_HINT, "code"));
     const optBlock = reg("deploy_block", field(F, "deploy_block", "Log start block", textInput(F, "deploy_block", "", ""), "Optional. The first Ethereum block the tool scans for this swap's contract events; empty lets the tool pick a recent one. Never a block after the lock."));
     const hcLead = reg("hc_lead", field(F, "hc_lead", "Blocks before the funding block", textInput(F, "hc_lead", "", "50"), "Optional, 1 to 1000. Empty uses 50."));
     const gas = reg("gas_price_gwei", field(F, "gas_price_gwei", "Ethereum gas price, gwei", textInput(F, "gas_price_gwei", "", "20"), "Optional on the test networks. On Ethereum mainnet this is the fee cap, the most you will pay per gas: empty uses 1 gwei."));
     const tip = reg("priority_fee_gwei", field(F, "priority_fee_gwei", "Ethereum tip, gwei", textInput(F, "priority_fee_gwei", "", "0.01"), "Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On Ethereum mainnet empty uses 0.05 gwei."));
-    const optional = el("details", { class: "newswap-opt", id: "ns-optional" }, el("summary", { text: "Optional settings (the defaults are right for most swaps)" }), el("div", { class: "form-grid" }, profile.box, version.box, contract.box, optBlock.box, hcLead.box, gas.box, tip.box));
-    const OPTIONAL_KEYS = ["profile", "contract_version", "contract", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
+    const optional = el("details", { class: "newswap-opt", id: "ns-optional" }, el("summary", { text: "Optional settings (the defaults are right for most swaps)" }), el("div", { class: "form-grid" }, version.box, contract.box, optBlock.box, hcLead.box, gas.box, tip.box));
+    const OPTIONAL_KEYS = ["contract_version", "contract", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
     const general = el("p", { class: "attn", id: "ns-general", role: "alert" });
 
     // the invitation: fills the form, never a payout
@@ -691,7 +721,7 @@
     let curRole = "alice";
     let bobTyped = false; // the person typed in "Bob's Parano1d address" (a fill by the program does not count)
     let invitation = false; // the form holds values filled from an invitation
-    let lastPin = pinOf("sepolia", "ETH");
+    let lastPin = pinOf(DEFAULT_PROFILE, "ETH");
     let refreshAll = () => {}; // set below: redraws the launch lines, the read-backs and the compare ticks
     let syncGo = () => {}; // set below
     let syncLimitsCard = () => {}; // set below
@@ -817,12 +847,12 @@
       bobNoid.control.value = "";
       bobTyped = false;
       version.control.value = "1";
-      profile.control.value = "sepolia";
+      profile.control.value = DEFAULT_PROFILE;
       curAsset = "ETH";
       invToken = null;
       if (ethAsset) ethAsset.control.value = "ETH";
-      contract.control.value = pinOf("sepolia", "ETH");
-      lastPin = pinOf("sepolia", "ETH");
+      contract.control.value = pinOf(DEFAULT_PROFILE, "ETH");
+      lastPin = pinOf(DEFAULT_PROFILE, "ETH");
       invNote.hidden = true;
       invNote.textContent = "";
       invCodeInput.value = "";
@@ -856,6 +886,7 @@
     }
     applyRole("alice");
     bobNoid.control.value = prefillBobNoid("alice");
+    syncEthPayout(false);
     // "Post an offer" on the start page opens this same form with the side set to Bob; the line goes when the side is changed
     offerLine = el("p", { class: "plain", id: "ns-offer-line", role: "note", hidden: true, text: OFFER_LINE });
     if (h && h.offer === true) {
@@ -939,7 +970,7 @@
       invCodeMsg.textContent = "";
       if (!code) {
         invCodeMsg.textContent = "Paste Bob's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.";
-        if (typeof invCodeInput.focus === "function") invCodeInput.focus();
+        focusNoScroll(invCodeInput);
         return;
       }
       invCodeBtn.disabled = true;
@@ -1072,7 +1103,13 @@
       const mainnet = profile.control.value === "production";
       for (const a of ADDR) {
         const v = val(a.f.control);
-        const g = lf && a.active(r) ? lf.groups(v) : null;
+        const active = a.active(r);
+        const own = a.own(r);
+        const mem = own ? a.remembered() : "";
+        const key = `${r}|${mainnet ? 1 : 0}|${active ? 1 : 0}|${v}|${mem}`;
+        if (a.lastKey === key) continue;
+        a.lastKey = key;
+        const g = lf && active ? lf.groups(v) : null;
         // the read-back: the address as typed, whole, in groups of four, once it has the form of an address
         a.rb.textContent = "";
         a.rb.hidden = !(g && a.readback);
@@ -1084,9 +1121,8 @@
         let isNew = false;
         a.hist.textContent = "";
         a.hist.hidden = true;
-        if (g && a.own(r) && histState) {
+        if (g && own && histState) {
           const info = histItems.find((it) => it && it.kind === a.kind && typeof it.addr === "string" && sameAddress(it.addr, v)) || null;
-          const mem = a.remembered();
           const line = lf.historyLine(histState, info, mem && !sameAddress(mem, v) ? mem : null);
           a.hist.textContent = line.text;
           a.hist.hidden = false;
@@ -1099,7 +1135,7 @@
         a.note.textContent = text;
         a.note.hidden = !text;
         // the compare tick: Ethereum mainnet only, for a new or changed own address and for an address with no checksum; reset when the address changes
-        a.wanted = mainnet && !a.noTick && !!g && ((a.own(r) && isNew) || noCheck);
+        a.wanted = mainnet && !a.noTick && !!g && ((own && isNew) || noCheck);
         if (a.tick.checked && a.tickedFor !== v) a.tick.checked = false;
         if (!a.wanted) a.tick.checked = false;
         if (a.wanted && !a.tickLab.parentNode) a.f.box.appendChild(a.tickLab);
@@ -1201,7 +1237,22 @@
       drawFacts();
       drawAddresses();
     };
-    for (const c of [role, noid, eth, gas, tip, hcLead, profile, bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshAll());
+    const maybeAskMainnet = () => {
+      const prod = profile.control.value === "production";
+      if (prod && !askedMainnet) {
+        rereadNode();
+        if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
+      }
+      askedMainnet = prod;
+    };
+    const refreshFacts = () => {
+      drawFacts();
+      maybeAskMainnet();
+    };
+    // Decouple fact inputs from address inputs so typing an address never rebuilds #ns-market or the fee/time folds
+    for (const c of [role, profile]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshAll());
+    for (const c of [noid, eth, gas, tip, hcLead]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshFacts());
+    for (const c of [bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => drawAddresses());
     // the node read is a snapshot of when the form opened: read it again while the form is on the page, so the base fee does not go stale under a person who is typing
     const rereadNode = async () => {
       if (root && root.isConnected === false) return;
@@ -1229,12 +1280,7 @@
     const baseRefresh = refreshAll;
     refreshAll = () => {
       baseRefresh();
-      const prod = profile.control.value === "production";
-      if (prod && !askedMainnet) {
-        rereadNode();
-        if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
-      }
-      askedMainnet = prod;
+      maybeAskMainnet();
     };
 
     root = el(
@@ -1244,6 +1290,7 @@
       inviteBox,
       role.box,
       ethAsset ? ethAsset.box : null,
+      profile.box,
       el("div", { class: "convert" }, noid.box, el("div", { class: "mid", "aria-hidden": "true" }, el("i")), eth.box),
       el("div", { class: "ns-facts" }, rateP, marketBox, getP, feeP, feesFold.node, usualP, backP, timesFold.node),
       bobSec,
@@ -1279,8 +1326,8 @@
     { path: ["rpc_timeout_s"], label: "Seconds to wait for a node", kind: "int" },
     { group: "Your addresses", line: "They fill the form of a new swap.", one: true },
     T(["noid_payout"], "Your Parano1d address (when you sell NOID: what is left comes back here)", "", { nullable: true }),
-    T(["eth_payout"], "Your Ethereum address (the ETH you get, or what is left, goes here)", "", { nullable: true }),
-    T(["bob_noid"], "Your Parano1d address for the NOID you buy (when you sell ETH)", "", { nullable: true }),
+    T(["eth_payout"], "Your Ethereum address (the ETH, USDT, or USDC you get, or what is left, goes here)", "", { nullable: true }),
+    T(["bob_noid"], "Your Parano1d address for the NOID you buy (when you sell ETH, USDT, or USDC)", "", { nullable: true }),
     { group: "Updates", line: "The program never installs anything by itself." },
     { path: ["update_check"], label: "Check for a new version", kind: "select", options: [["ask", "Ask me"], ["daily", "Once a day"], ["off", "Never"]] },
     // the closed fold "Advanced": the rehearsal chain and the offer board

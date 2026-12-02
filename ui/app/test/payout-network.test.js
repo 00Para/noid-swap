@@ -37,17 +37,20 @@ async function formPage(settings) {
 
 test("mainnet: a saved address used on a test network is not filled in, and the hint says why", async () => {
   const f = await formPage({ ...SETTINGS, eth_payout_profile: "sepolia" });
-  assert.equal(f.g("ns-eth_payout").value, MY_ETH, "the test network still fills it");
-  assert.equal(f.hint().hidden, true);
-  await f.pickProfile("production");
+  // Form opens directly on Ethereum mainnet (production): saved Sepolia address is held back and hint shows immediately
+  assert.equal(f.g("ns-profile").value, "production");
   assert.equal(f.g("ns-eth_payout").value, "");
   assert.equal(f.hint().hidden, false);
   assert.match(norm(textOf(f.hint())), HINT);
   assert.match(f.g("ns-eth_payout").getAttribute("aria-describedby"), /ns-eth_payout-mainnet-hint/);
-  // back to a test network: the saved address comes back and the hint goes
+  // switch to a test network: the saved address fills and the hint goes
   await f.pickProfile("sepolia");
-  assert.equal(f.g("ns-eth_payout").value, MY_ETH);
+  assert.equal(f.g("ns-eth_payout").value, MY_ETH, "the test network still fills it");
   assert.equal(f.hint().hidden, true);
+  // back to mainnet: cleared again and hint returns
+  await f.pickProfile("production");
+  assert.equal(f.g("ns-eth_payout").value, "");
+  assert.equal(f.hint().hidden, false);
 });
 
 test("mainnet: a saved address with no network noted (an old settings file) is not filled in either", async () => {
@@ -55,7 +58,6 @@ test("mainnet: a saved address with no network noted (an old settings file) is n
   delete old.eth_payout_profile;
   for (const s of [old, { ...SETTINGS, eth_payout_profile: null }]) {
     const f = await formPage(s);
-    await f.pickProfile("production");
     assert.equal(f.g("ns-eth_payout").value, "");
     assert.equal(f.hint().hidden, false);
   }
@@ -63,7 +65,6 @@ test("mainnet: a saved address with no network noted (an old settings file) is n
 
 test("mainnet: an address used on mainnet is filled in, with no hint", async () => {
   const f = await formPage({ ...SETTINGS, eth_payout: MAIN_ETH, eth_payout_profile: "production" });
-  await f.pickProfile("production");
   assert.equal(f.g("ns-eth_payout").value, MAIN_ETH);
   assert.equal(f.hint().hidden, true);
 });
@@ -71,7 +72,9 @@ test("mainnet: an address used on mainnet is filled in, with no hint", async () 
 test("test networks: the form fills the saved address as before, whatever network it was used on", async () => {
   for (const prof of [null, "sepolia", "rehearsal", "production"]) {
     const f = await formPage({ ...SETTINGS, eth_payout_profile: prof });
+    await f.pickProfile("sepolia");
     assert.equal(f.g("ns-eth_payout").value, MY_ETH, String(prof));
+    assert.equal(f.hint().hidden, true);
     await f.pickProfile("rehearsal");
     assert.equal(f.g("ns-eth_payout").value, MY_ETH, String(prof));
     assert.equal(f.hint().hidden, true);

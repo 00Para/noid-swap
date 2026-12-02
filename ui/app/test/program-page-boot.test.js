@@ -321,9 +321,9 @@ test("program mode: the new-swap form offers the test networks and Ethereum main
   await page.flush();
   const form = page.byId("pg-root");
   const profile = form.all((n) => n.attrs.id === "ns-profile")[0];
-  assert.deepEqual(profile.children.map((o) => o.attrs.value), ["sepolia", "rehearsal", "production"]);
+  assert.deepEqual(profile.children.map((o) => o.attrs.value), ["production", "sepolia", "rehearsal"]);
   const whole = textOf(form);
-  assert.match(whole, /Ethereum mainnet: everything is real, at most 20,000 NOID and 1 ETH per swap/);
+  assert.match(whole, /Ethereum mainnet: real funds \(at most 20,000 NOID, 1 ETH, or 2,500 USDT\/USDC per swap\)/);
   assert.match(whole, /Never tick this for a swap with someone you do not know/);
   const bobEth = form.all((n) => n.attrs.id === "ns-bob_eth")[0].parent;
   const role = form.all((n) => n.attrs.id === "ns-role")[0];

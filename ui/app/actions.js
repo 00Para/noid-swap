@@ -127,11 +127,11 @@
     return JSON.stringify([a.production && a.production.text, a.busy && a.busy.id, (a.jobs || []).map((j) => [j.job, j.state, j.ok, j.finished_at]), a.watch && [a.watch.started_here, a.watch.some_loop_running, a.watch.pid, a.watch.mode], a.first_steps, a.check_line, a.line_match, spends, a.funding, (a.audit && a.audit.tail ? a.audit.tail.map((r) => r.seq) : []), a.audit && a.audit.chain && a.audit.chain.ok, autopilotSignature(a), a.form && [a.form.env_local, a.form.run_number], a.lock && [a.lock.held, a.lock.folder_missing], a.join, walletSignature(a), ui.msg, ui.formMsg, !!H.state.token, ui.sending, ui.folded]);
   }
 
-  /** What is drawn of the wallet part of a payload, without the ages and clocks that change every second. */
+  /** What is drawn of the wallet part of a payload, without the ages, poll timestamps and clocks that change every poll. */
   function walletSignature(a) {
     const w = a && a.wallet;
     if (!w || !w.on) return w ? [w.on, !!w.ambiguous] : null;
-    const role = (r) => (r ? [r.swap_file, r.addresses_file, r.key_address, r.status ? [r.status.at, r.status.ok, r.status.show, (r.status.problems || []).join("|"), r.status.noid && [r.status.noid.covers, r.status.noid.plain_micronoid], r.status.eth && [r.status.eth.covered, r.status.eth.balance_wei], r.status.token && [r.status.token.covered, r.status.token.balance, r.status.token.required, r.status.token.asset]] : null] : null);
+    const role = (r) => (r ? [r.swap_file, r.addresses_file, r.key_address, r.status ? [r.status.ok, r.status.show, (r.status.problems || []).join("|"), r.status.noid && [r.status.noid.covers, r.status.noid.plain_micronoid], r.status.eth && [r.status.eth.covered, r.status.eth.balance_wei], r.status.token && [r.status.token.covered, r.status.token.balance, r.status.token.required, r.status.token.asset]] : null] : null);
     return [w.on, !!w.ambiguous, w.noid_payout, w.eth_payout, w.funded_marker, w.swept, w.recovered_txid, role(w.roles && w.roles.alice), role(w.roles && w.roles.bob)];
   }
 
@@ -161,14 +161,19 @@
   }
 
   async function startAction(id, extra) {
-    if (!H.state.token) return;
+    if (!H.state.token || ui.startingAction) return;
+    ui.startingAction = true;
     ui.msg = null;
-    // `extra`: the one field a step may carry besides its id (the re-send box's new fee cap); the server checks it
-    const r = await post("/api/action", extra ? { id, ...extra } : { id });
-    if (!r.ok) ui.msg = { kind: "danger", text: `${id}: ${r.json.error || "HTTP " + r.status}` };
-    forceRender();
-    await H.reload(true);
-    pollWhileBusy();
+    try {
+      // `extra`: the one field a step may carry besides its id (the re-send box's new fee cap); the server checks it
+      const r = await post("/api/action", extra ? { id, ...extra } : { id });
+      if (!r.ok) ui.msg = { kind: "danger", text: `${id}: ${r.json.error || "HTTP " + r.status}` };
+      forceRender();
+      await H.reload(true);
+      pollWhileBusy();
+    } finally {
+      ui.startingAction = false;
+    }
   }
 
   let polling = false;
@@ -1692,7 +1697,15 @@
       // after "I have read this" the first statement takes focus
       ui.focusStatement = false;
       const first = ticks[0] ? ticks[0].cb : null;
-      if (first && typeof setTimeout === "function") setTimeout(() => (first.focus ? first.focus() : null), 0);
+      if (first && typeof setTimeout === "function")
+        setTimeout(() => {
+          if (typeof first.focus !== "function") return;
+          try {
+            first.focus({ preventScroll: true });
+          } catch {
+            first.focus();
+          }
+        }, 0);
     }
     if (!H.state.token) box.appendChild(keyNote());
     return box;
