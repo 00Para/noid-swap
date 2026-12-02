@@ -2499,6 +2499,13 @@ fn make_sol_rpc_handler(
         "getSlot" => Ok(json!(slot)),
         "getBlockTime" => Ok(json!(block_time)),
         "getBalance" => Ok(json!({"context": {"slot": slot}, "value": 5_000_000u64})),
+        "getMinimumBalanceForRentExemption" => match params.get(0).and_then(Value::as_u64) {
+            Some(0) => Ok(json!(890_880u64)),
+            Some(165) => Ok(json!(2_039_280u64)),
+            Some(228) => Ok(json!(2_477_760u64)),
+            Some(n) => Ok(json!(890_880u64.saturating_add(n.saturating_mul(6_960u64)))),
+            None => Err((-32602, "missing dataLen".to_string())),
+        },
         "getAccountInfo" => {
             let pk = params.get(0).and_then(Value::as_str).unwrap_or("");
             if pk == prog_b58 {
