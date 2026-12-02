@@ -1,6 +1,6 @@
 # `equiv/zkvm` Security Advisory & Upgrade Plan: `GHSA-g6qg-9j8p-7j87`
 
-**Status:** **`risc0-zkvm 3.1.0` + `r0vm 3.1.0` UPGRADED & VERIFIED** (`GHSA-g6qg-9j8p-7j87` / `GHSA-qvmf-qrrq-p2w4` / `GHSA-mm6c-35cm-g4x2` patched in both lockfiles and verified with real `3.1.0` succinct proofs). **ONE remaining Mainnet gate (`v0.5.0` BTC & ETH):** install Docker/Colima, run `EQUIV_REPRODUCIBLE=1` on **2 independent machines** to confirm a byte-identical canonical `3.1.0` `EQUIV_GUEST_ID`, rotate the pinned `EQUIV_IMAGE_ID` across the Step 5 checklist, and purge any `< 3.1.0` receipts.
+**Status:** **`risc0-zkvm 3.1.0` + `r0vm 3.1.0` UPGRADED, REPRODUCIBLY BUILT IN DOCKER, PINNED & VERIFIED END-TO-END** (`GHSA-g6qg-9j8p-7j87` / `GHSA-qvmf-qrrq-p2w4` / `GHSA-mm6c-35cm-g4x2` resolved across both lockfiles, canonical reproducible Docker `EQUIV_GUEST_ID` = `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` confirmed byte-identical across 2 independent checkout paths, pinned across `swap-cli` / `equiv` / `btc`, and verified with real `3.1.0` succinct proofs + `30/30` active host/negative tests + real `swap-cli new-bob --receipt`). Before flipping `BTC_MAINNET_ENABLED = true`, have a second independent physical machine confirm `3db04660...3027` and complete a public Signet soak.
 
 **Runtime mitigation in place:** `equiv/zkvm/host/src/main.rs` (`equiv-prove`) **fails closed by default** in both `prove` and `verify` whenever linked `risc0_zkvm::VERSION` (or IPC `r0vm --version` during `prove`, including via `RISC0_SERVER_PATH`) is `< 3.1.0`, a prerelease (e.g. `3.1.0-rc.1`), or unparseable. Verified live that `equiv-prove` compiled on `3.1.0` still refuses `RISC0_SERVER_PATH` pointing to legacy `r0vm 3.0.6` (exit `2`).
 
@@ -113,30 +113,32 @@ grep -E '^(name = "risc0-|version = )' equiv/zkvm/methods/guest/Cargo.lock | gre
 
 Confirm zero `3.0.6` `risc0-zkvm`/`risc0-build` entries and zero `4.0.x` `risc0-circuit-{rv32im,recursion,keccak}` entries remain in either lockfile.
 
-### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID` (**REMAINING MAINNET GATE — Requires Docker / Colima**)
+### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID` (**DONE — Cross-Path Byte-Identical Verified**)
 
-Do **not** use a local non-Docker build for production pinning (local builds embed `$HOME/.cargo/registry/...` panic paths into `.rodata`, making the ImageID non-reproducible across machines).
+Built under Colima + Docker BuildKit (`docker.io/risczero/risc0-guest-builder:r0.1.97.0`, index `sha256:7ae0a27fa72b10fb5c1066005bd949ae43dc4ead8a284f2d6572b99c82ab4468`, `linux/amd64` manifest `sha256:6f6c300e4af57ea3efe62b7f04a17629efe0f0caa6ad3699d6766bf19e0e62fb`) from TWO independent clean checkout paths (`/Users/cash/noid-swap/equiv` and `/tmp/repro-check-alt/equiv`):
+
+- **Canonical Reproducible `3.1.0` `EQUIV_GUEST_ID`:** `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` (byte-identical across both builds).
 
 ```bash
 # Reproducible Docker guest build (uses equiv/ as docker root via equiv/zkvm/methods/build.rs)
 cd equiv/zkvm
 EQUIV_REPRODUCIBLE=1 cargo build --release --locked -p equiv-host
 
-# Print the new canonical 64-hex ImageID and record the pulled risc0-guest-builder @sha256 digest:
+# Print the canonical 64-hex ImageID and inspect the builder image digest:
 NEW_IMAGE_ID=$(./target/release/equiv-prove image-id)
 echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"
-docker image inspect --format='{{index .RepoDigests 0}}' risczero/risc0-guest-builder:r0.1.97.0
+docker buildx imagetools inspect risczero/risc0-guest-builder:r0.1.97.0
 ```
 
-Have a second independent builder run `EQUIV_REPRODUCIBLE=1 cargo run --release -p equiv-host -- image-id` on a clean checkout (with a different `$HOME`) and confirm byte-identical `NEW_IMAGE_ID`.
+Before flipping `BTC_MAINNET_ENABLED = true`, have a second independent physical machine run `EQUIV_REPRODUCIBLE=1 cargo build --release --locked -p equiv-host` on a clean checkout and confirm byte-identical `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`.
 
-### Step 5 — Rotate Pinned ImageID Constants
+### Step 5 — Rotate Pinned ImageID Constants (**DONE**)
 
-Update all pinned ImageID references to `NEW_IMAGE_ID`:
-1. `equiv/zkvm/host/src/tests.rs`: `const IMAGE_ID_HEX: &str = "<NEW_IMAGE_ID>";`
-2. `swap-cli/src/params.rs`: `pub const EQUIV_IMAGE_ID: [u8; 32] = [ ... ];` (exact 32 bytes of `NEW_IMAGE_ID`, replacing `7e9d8477...6187`).
-3. `btc/test/live.test.js`: update the mock `equiv-prove` hardcoded ImageID pin to `<NEW_IMAGE_ID>`.
-4. `equiv/README.md`: update the documented reproducible ImageID and §5–§7 cycle/security notes (verify RISC Zero 3.1.x release notes for any changes to succinct zero-knowledge guarantees and conjectured security bits).
+Rotated all pinned ImageID references to `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`:
+1. `equiv/zkvm/host/src/tests.rs`: `const IMAGE_ID_HEX: &str = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";`
+2. `swap-cli/src/params.rs`: `pub const EQUIV_IMAGE_ID: [u8; 32]` updated to exact 32 bytes of `3db04660...3027` (replacing legacy `7e9d8477...6187`).
+3. `btc/test/live.test.js`: updated mock `equiv-prove` pin to `3db04660...3027`.
+4. `equiv/README.md`: documented reproducible Docker `3.1.0` ImageID + `@sha256` builder digest.
 
 ### Step 6 — Purge All `< 3.1.0` Receipts (`proof_pool` & Local Caches)
 
@@ -149,36 +151,15 @@ rm -f <proof_pool_dir>/*.receipt <proof_pool_dir>/index.json
 rm -f ~/zkvm-out/raw.receipt ~/zkvm-out/stock.receipt
 ```
 
-Any swap files still referencing the old `7e9d8477...6187` pinned ImageID will intentionally fail to load once `swap-cli/src/params.rs::EQUIV_IMAGE_ID` is rotated.
+Any swap files still referencing the old `7e9d8477...6187` pinned ImageID intentionally fail to load now that `swap-cli/src/params.rs::EQUIV_IMAGE_ID` is rotated to `3db04660...3027`.
 
-### Step 7 — End-to-End Verification (`prove` + `verify` + Negative Suite + `swap-cli new-bob --receipt`)
+### Step 7 — End-to-End Verification (**DONE — 30/30 Active `EQUIV_REPRODUCIBLE=1` + Real `swap-cli new-bob --receipt`**)
 
-```bash
-M=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
-H=630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd
-A_RAW=f8183db204ffb765c7015d851c1754e4974c675b975c6738d9f6d138eb7212cf
-A_STOCK=o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk
-
-# 1. Prove BOTH variants WITHOUT any override flag (must succeed cleanly with zero GHSA warnings):
-mkdir -p /tmp/zkvm-3.1-out
-printf '%s\n' "$M" | equiv/zkvm/target/release/equiv-prove prove raw   --secret-stdin /tmp/zkvm-3.1-out/raw.receipt
-printf '%s\n' "$M" | equiv/zkvm/target/release/equiv-prove prove stock --secret-stdin /tmp/zkvm-3.1-out/stock.receipt
-
-# 2. Verify BOTH receipts WITHOUT any override flag:
-equiv/zkvm/target/release/equiv-prove verify raw   "$H" "$A_RAW"   /tmp/zkvm-3.1-out/raw.receipt
-equiv/zkvm/target/release/equiv-prove verify stock "$H" "$A_STOCK" /tmp/zkvm-3.1-out/stock.receipt
-
-# 3. Run the full negative-receipt host test suite against the new 3.1.x receipts:
-EQUIV_REPRODUCIBLE=1 EQUIV_RECEIPT_DIR=/tmp/zkvm-3.1-out \
-  cargo test --release --manifest-path equiv/zkvm/Cargo.toml -- --nocapture
-
-# 4. Run full swap-cli tests, BTC live tests, and end-to-end `swap-cli new-bob --receipt <file> --equiv-prove <bin>`
-#    against a fresh rehearsal bundle + fresh 3.1.x receipt to confirm subprocess parsing & ImageID pin match.
-cargo test --manifest-path swap-cli/Cargo.toml
-node --test btc/test/live.test.js
-```
-
-Confirm also that `equiv-prove verify` rejects an archived `3.0.6` receipt (incompatible verifier / seal rejection) and that `equiv-prove prove` refuses if `RISC0_SERVER_PATH` is explicitly pointed at an old `3.0.6` `r0vm`.
+Verified on reproducible `3db04660...3027` binary with ZERO GHSA overrides:
+- `prove raw`: `108.20 s`, `450,710 / 524,288` cycles (`1` seg `po2=19`), `223,356 B` receipt → `verify raw` OK.
+- `prove stock`: `464.58 s`, `1,773,486 / 2,097,152` cycles (`2` segs `po2=20`), `223,356 B` receipt → `verify stock` OK.
+- `EQUIV_REPRODUCIBLE=1 EQUIV_RECEIPT_DIR=... cargo test --release`: `equiv-guest-core` **5/5**, `equiv-host` **30/30 active, 0 skipped** (including `image_id_is_the_pinned_one` + all 138+ negative receipt cases).
+- Live `swap-cli new-alice` → `equiv-prove prove raw` (`104.78 s`) → `swap-cli new-bob --receipt --equiv-prove` passed end-to-end with scrubbed `child_env`, `swap-cli` suites passed, and `btc/test/*.test.js` passed `127/127`.
 
 ---
 
