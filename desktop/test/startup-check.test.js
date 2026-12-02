@@ -5,12 +5,14 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const crypto = require("crypto");
 const { spawnSync } = require("child_process");
 const C = require("../scripts/startup-check.js");
 
 const REPO = path.join(__dirname, "..", "..");
 const LIVE_JS = path.join(REPO, "eth", "scripts", "live.js");
 const SOL_LIVE_JS = path.join(REPO, "sol", "scripts", "live.js");
+const BTC_LIVE_JS = path.join(REPO, "btc", "scripts", "live.js");
 const GOOD = { selftest: "ok", node: "not_running", page: "loaded", prefs: { contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true, devTools: false }, no_token: 401, page_script: true, page_post: 403, secret_page: true, ed25519: true };
 const line = (o) => JSON.stringify(o);
 
@@ -72,6 +74,9 @@ test("childEnv: NODE_OPTIONS never passes, ELECTRON_RUN_AS_NODE only for the pro
     SOL_RPC_URL: "https://api.mainnet-beta.solana.com",
     SOL_RPC_URL_2: "https://rpc2.example",
     SOL_RPC_URLS: "https://a.example,https://b.example",
+    BTC_API_URL: "https://mempool.space/signet/api",
+    BTC_API_FALLBACK_URL: "https://blockstream.info/signet/api",
+    BTC_NETWORK: "mainnet",
   };
   const e = C.childEnv("electron", parent);
   const n = C.childEnv("node", parent);
@@ -83,8 +88,16 @@ test("childEnv: NODE_OPTIONS never passes, ELECTRON_RUN_AS_NODE only for the pro
     assert.equal(env.ETH_RPC_URL, "http://127.0.0.1:1");
     assert.equal(env.SOL_RPC_URL, "http://127.0.0.1:1");
     assert.equal(env.SOL_RPC_URL_2, "http://127.0.0.1:1");
+    // Bitcoin: offline by force (a closed loopback port that still names /signet/, no fallback), and BTC_NETWORK never reaches the child
+    assert.equal(env.BTC_API_URL, "http://127.0.0.1:1/signet/api");
+    assert.equal(env.BTC_API_FALLBACK_URL, "");
+    assert.ok(!("BTC_NETWORK" in env));
     assert.equal(env.PATH, "/bin");
   }
+  // with no BTC variable in the parent the same closed values are still set
+  const bare = C.childEnv("node", { PATH: "/bin" });
+  assert.equal(bare.BTC_API_URL, "http://127.0.0.1:1/signet/api");
+  assert.equal(bare.BTC_API_FALLBACK_URL, "");
 });
 
 test("inferSolLiveJs: derives unpacked sol/scripts/live.js sibling for macOS and Windows layouts only", () => {
@@ -101,7 +114,37 @@ test("inferSolLiveJs: derives unpacked sol/scripts/live.js sibling for macOS and
   assert.equal(C.inferSolLiveJs(null), null);
 });
 
+test("inferBtcLiveJs: derives unpacked btc/scripts/live.js sibling for macOS and Windows layouts only", () => {
+  assert.equal(
+    C.inferBtcLiveJs("/tmp/No1d Swap.app/Contents/Resources/app.asar.unpacked/eth/scripts/live.js"),
+    "/tmp/No1d Swap.app/Contents/Resources/app.asar.unpacked/btc/scripts/live.js",
+  );
+  assert.equal(
+    C.inferBtcLiveJs("C:\\Users\\x\\AppData\\Local\\Programs\\no1d-swap\\resources\\app.asar.unpacked\\eth\\scripts\\live.js"),
+    "C:\\Users\\x\\AppData\\Local\\Programs\\no1d-swap\\resources\\app.asar.unpacked\\btc\\scripts\\live.js",
+  );
+  assert.equal(C.inferBtcLiveJs("eth/scripts/live.js"), null);
+  assert.equal(C.inferBtcLiveJs("live.js"), null);
+  assert.equal(C.inferBtcLiveJs(""), null);
+  assert.equal(C.inferBtcLiveJs(null), null);
+});
+
 // ---- parity ----
+
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** A syntactically valid WIF (base58check) of a throw-away key made of one repeated byte; never a real key. */
+function makeWif(byte, { version = 0xef, compressed = true, badSum = false } = {}) {
+  const body = Buffer.concat([Buffer.from([version]), Buffer.alloc(32, byte), compressed ? Buffer.from([1]) : Buffer.alloc(0)]);
+  const sum = crypto.createHash("sha256").update(crypto.createHash("sha256").update(body).digest()).digest().subarray(0, 4);
+  if (badSum) sum[0] ^= 1;
+  let n = BigInt("0x" + Buffer.concat([body, sum]).toString("hex"));
+  let out = "";
+  while (n > 0n) {
+    out = B58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  return out;
+}
 
 /** A fake spawnSync that answers like live.js, with `tweak` able to alter one answer. */
 function fakeSpawn(tweak = () => null) {
@@ -112,6 +155,26 @@ function fakeSpawn(tweak = () => null) {
     if (t) return t;
     const script = args[0];
     const cmd = args[1];
+    if (script.includes("btc")) {
+      if (cmd === "address") {
+        const bob = args[args.indexOf("--bob-pubkey") + 1];
+        if (bob === C.FIXED_BTC_BOB_PUBKEY) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({ network: "signet", address: C.FIXED_BTC_ADDRESS, scriptPubKey: C.FIXED_BTC_SCRIPT_PUBKEY, witnessScript: C.FIXED_BTC_WITNESS_SCRIPT, hashlock: C.FIXED_BTC_HASHLOCK, alicePubkey: C.FIXED_BTC_ALICE_PUBKEY, bobPubkey: C.FIXED_BTC_BOB_PUBKEY, locktime: Number(C.FIXED_BTC_LOCKTIME), locktimeKind: "height" }, null, 2) + "\n",
+            stderr: "",
+          };
+        }
+        return { status: 0, stdout: JSON.stringify({ network: "signet", address: "tb1q" + "0".repeat(38), bobPubkey: bob }, null, 2) + "\n", stderr: "" };
+      }
+      if (cmd === "keygen") {
+        const file = args[args.indexOf("--out") + 1];
+        const byte = exe === "ELECTRON.exe" ? 0x11 : 0x22;
+        fs.writeFileSync(file, makeWif(byte) + "\n", { mode: 0o600 });
+        return { status: 0, stdout: JSON.stringify({ network: "signet", address: "tb1q" + "a".repeat(38), pubkey: "02" + String(byte.toString(16)).repeat(32), keyFile: file }, null, 2) + "\n", stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: "unknown btc" };
+    }
     if (script.includes("sol")) {
       if (cmd === "address") {
         if (args.includes("--expect")) {
@@ -279,6 +342,235 @@ test("runParity runs both ETH and Solana checks when solLiveJs is provided", () 
   assert.ok(r.cases.every((c) => c.ok));
 });
 
+// ---- Bitcoin parity ----
+
+const listTmp = (root) => fs.readdirSync(root).filter((n) => n.startsWith("no1d-btc-parity-"));
+
+test("isSignetCompressedWif accepts one Signet compressed WIF and nothing else", () => {
+  assert.equal(C.isSignetCompressedWif(makeWif(0x11)), true);
+  assert.equal(C.isSignetCompressedWif(makeWif(0x11) + "\n"), true);
+  assert.equal(C.isSignetCompressedWif(makeWif(0x11, { version: 0x80 })), false, "a mainnet WIF");
+  assert.equal(C.isSignetCompressedWif(makeWif(0x11, { compressed: false })), false, "uncompressed");
+  assert.equal(C.isSignetCompressedWif(makeWif(0x11, { badSum: true })), false, "bad checksum");
+  for (const bad of ["", "x", "0".repeat(52), "cVt4o7BGAig1UXywgGSmARhxMdzP5qvQsxKkSsc1XEkw3tDTQFpyy", "not a wif at all"]) assert.equal(C.isSignetCompressedWif(bad), false, bad);
+});
+
+test("btc parity passes when both runtimes give the known HTLC answers and well-formed keygen files, offline, and removes its key folder", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-btc-root-"));
+  try {
+    const spawn = fakeSpawn();
+    const r = C.runBtcParity({
+      electron: "ELECTRON.exe",
+      btcLiveJs: "app.asar.unpacked/btc/scripts/live.js",
+      node: "NODE.exe",
+      spawn,
+      parentEnv: { PATH: "p", NODE_OPTIONS: "--x", BTC_API_URL: "https://mempool.space/signet/api", BTC_API_FALLBACK_URL: "https://blockstream.info/signet/api", BTC_NETWORK: "mainnet" },
+      exists: () => true,
+      tmpRoot: root,
+    });
+    assert.deepEqual(r.problems, []);
+    assert.equal(r.ok, true);
+    assert.equal(r.cases.length, 5);
+    assert.ok(r.cases.every((c) => c.ok));
+    assert.deepEqual(listTmp(root), [], "the temporary key folder is gone");
+    // address (known vector) x2, keygen x2, address of the generated key x2
+    assert.equal(spawn.calls.length, 6);
+    for (const c of spawn.calls) {
+      assert.equal(c.env.ELECTRON_RUN_AS_NODE, c.exe === "ELECTRON.exe" ? "1" : undefined);
+      assert.ok(!("NODE_OPTIONS" in c.env));
+      assert.ok(!("BTC_NETWORK" in c.env), "BTC_NETWORK never reaches the child");
+      assert.equal(c.env.BTC_API_URL, "http://127.0.0.1:1/signet/api");
+      assert.equal(c.env.BTC_API_FALLBACK_URL, "");
+      assert.equal(c.input, undefined, "no key on stdin: nothing in this check needs one");
+    }
+    // the throw-away keys never appear in a command line
+    for (const c of spawn.calls) for (const w of [makeWif(0x11), makeWif(0x22)]) assert.ok(!c.args.join(" ").includes(w));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("btc parity names a missing live.js without spawning, and refuses a symbolic link there", (ctx) => {
+  const never = fakeSpawn();
+  const missing = C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: "/nonexistent/app.asar.unpacked/btc/scripts/live.js", node: "NODE.exe", spawn: never, exists: () => false });
+  assert.equal(missing.ok, false);
+  assert.equal(never.calls.length, 0);
+  assert.match(missing.problems.join(" | "), /btc\/scripts\/live\.js is missing/);
+  assert.deepEqual(missing.cases, [{ name: "btc/scripts/live.js exists", ok: false }]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-startup-btc-sym-"));
+  try {
+    const link = path.join(dir, "live.js");
+    try {
+      fs.symlinkSync(BTC_LIVE_JS, link);
+    } catch (e) {
+      if (e && (e.code === "EPERM" || e.code === "EACCES")) {
+        ctx.skip("platform refused symlink creation");
+        return;
+      }
+      throw e;
+    }
+    const spawnNever = fakeSpawn();
+    const r = C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: link, node: "NODE.exe", spawn: spawnNever, parentEnv: {} });
+    assert.equal(r.ok, false);
+    assert.equal(spawnNever.calls.length, 0);
+    assert.match(r.problems.join(" | "), /btc\/scripts\/live\.js is missing/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("btc parity fails, naming the case, when the HTLC answer differs or is not the known one, or the program's binary does not run", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-btc-root-"));
+  try {
+    const wrong = fakeSpawn((exe, args) =>
+      exe === "ELECTRON.exe" && args[1] === "address" && args[args.indexOf("--bob-pubkey") + 1] === C.FIXED_BTC_BOB_PUBKEY
+        ? { status: 0, stdout: JSON.stringify({ network: "signet", address: "tb1q" + "9".repeat(38) }) + "\n", stderr: "" }
+        : null,
+    );
+    const r = C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: "btc/scripts/live.js", node: "NODE.exe", spawn: wrong, parentEnv: {}, exists: () => true, tmpRoot: root });
+    assert.equal(r.ok, false);
+    assert.ok(r.problems.some((p) => /^btc address of the public test-vector HTLC script: the answers differ/.test(p)));
+    assert.ok(r.problems.some((p) => /^btc address of the public test-vector HTLC script: the answer is not the known one/.test(p)));
+    assert.equal(r.cases.find((c) => /test-vector HTLC script/.test(c.name)).ok, false);
+    const dead = fakeSpawn((exe) => (exe === "ELECTRON.exe" ? { error: Object.assign(new Error("x"), { code: "ENOENT" }) } : null));
+    const d = C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: "btc/scripts/live.js", node: "NODE.exe", spawn: dead, parentEnv: {}, exists: () => true, tmpRoot: root });
+    assert.match(d.problems.join(" | "), /the program's binary did not run \(ENOENT\)/);
+    assert.match(d.problems.join(" | "), /btc keygen --out under the program's binary did not give a Signet tb1q address/);
+    assert.equal(d.ok, false);
+    assert.deepEqual(listTmp(root), [], "the key folder is removed on failure too");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("btc parity fails on a keygen that writes a group-readable file, a non-WIF file, a mainnet WIF or a symlink, never leaking the key, and always cleans up", (ctx) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-btc-root-"));
+  try {
+    const keygenOut = (exe, file) => ({ status: 0, stdout: JSON.stringify({ network: "signet", address: "tb1q" + "a".repeat(38), pubkey: "02" + "11".repeat(32), keyFile: file }) + "\n", stderr: "" });
+    const run = (writeFile) => {
+      const spawn = fakeSpawn((exe, args) => {
+        if (args[1] !== "keygen") return null;
+        const file = args[args.indexOf("--out") + 1];
+        writeFile(file);
+        return keygenOut(exe, file);
+      });
+      return C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: "btc/scripts/live.js", node: "NODE.exe", spawn, parentEnv: {}, exists: () => true, tmpRoot: root });
+    };
+    const secret = makeWif(0x33);
+    if (process.platform !== "win32") {
+      const open = run((f) => {
+        fs.writeFileSync(f, secret + "\n", { mode: 0o644 });
+        fs.chmodSync(f, 0o644);
+      });
+      assert.equal(open.ok, false);
+      assert.match(open.problems.join(" | "), /wrote a key file that group or others can read/);
+      assert.ok(!open.problems.join(" | ").includes(secret), "the key is not in the diagnostics");
+    }
+    const notWif = run((f) => fs.writeFileSync(f, "this is not a key\n", { mode: 0o600 }));
+    assert.match(notWif.problems.join(" | "), /wrote a file that is not one Signet WIF/);
+    const mainnet = run((f) => fs.writeFileSync(f, makeWif(0x33, { version: 0x80 }) + "\n", { mode: 0o600 }));
+    assert.match(mainnet.problems.join(" | "), /wrote a file that is not one Signet WIF/);
+    const empty = run((f) => fs.writeFileSync(f, "", { mode: 0o600 }));
+    assert.match(empty.problems.join(" | "), /wrote a file that is not one Signet WIF/);
+    const absent = run(() => {});
+    assert.match(absent.problems.join(" | "), /did not write a plain key file/);
+    try {
+      const sym = run((f) => {
+        const real = f + ".real";
+        fs.writeFileSync(real, secret + "\n", { mode: 0o600 });
+        fs.symlinkSync(real, f);
+      });
+      assert.match(sym.problems.join(" | "), /did not write a plain key file/);
+      assert.ok(!sym.problems.join(" | ").includes(secret));
+    } catch (e) {
+      if (!e || (e.code !== "EPERM" && e.code !== "EACCES")) throw e;
+    }
+    assert.deepEqual(listTmp(root), [], "every run removed its key folder");
+    void ctx;
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("btc parity fails when the key made under the program's binary gives different HTLC answers per runtime, or the private folder cannot be made", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-btc-root-"));
+  try {
+    const gen = "02" + "11".repeat(32);
+    const diverge = fakeSpawn((exe, args) =>
+      args[1] === "address" && args[args.indexOf("--bob-pubkey") + 1] === gen && exe === "NODE.exe"
+        ? { status: 0, stdout: JSON.stringify({ network: "signet", address: "tb1q" + "1".repeat(38) }) + "\n", stderr: "" }
+        : null,
+    );
+    const r = C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: "btc/scripts/live.js", node: "NODE.exe", spawn: diverge, parentEnv: {}, exists: () => true, tmpRoot: root });
+    assert.equal(r.ok, false);
+    assert.ok(r.problems.some((p) => /^btc address of a script that holds a key made by keygen: the answers differ/.test(p)));
+    const none = C.runBtcParity({ electron: "ELECTRON.exe", btcLiveJs: "btc/scripts/live.js", node: "NODE.exe", spawn: fakeSpawn(), parentEnv: {}, exists: () => true, tmpRoot: path.join(root, "does", "not", "exist") });
+    assert.equal(none.ok, false);
+    assert.match(none.problems.join(" | "), /btc parity could not use a private temporary folder: ENOENT/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runParity runs the ETH, Solana and Bitcoin checks when all three live.js files are given", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-btc-root-"));
+  try {
+    const spawn = fakeSpawn();
+    const r = C.runParity({
+      electron: "ELECTRON.exe",
+      liveJs: "eth/scripts/live.js",
+      solLiveJs: "sol/scripts/live.js",
+      btcLiveJs: "btc/scripts/live.js",
+      node: "NODE.exe",
+      spawn,
+      parentEnv: {},
+      exists: () => true,
+      tmpRoot: root,
+    });
+    assert.deepEqual(r.problems, []);
+    assert.equal(r.ok, true);
+    assert.equal(r.cases.length, 14);
+    assert.ok(r.cases.every((c) => c.ok));
+    // with no btcLiveJs the Bitcoin step is not run
+    const without = C.runParity({ electron: "ELECTRON.exe", liveJs: "eth/scripts/live.js", solLiveJs: "sol/scripts/live.js", node: "NODE.exe", spawn: fakeSpawn(), parentEnv: {}, exists: () => true });
+    assert.equal(without.cases.length, 9);
+    assert.ok(without.cases.every((c) => !/btc/.test(c.name)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("btc parity with the real btc/scripts/live.js, run under Node twice, offline (skipped when btc/ has no node_modules installed)", (ctx) => {
+  if (!fs.existsSync(path.join(REPO, "btc", "node_modules", "tiny-secp256k1", "lib", "secp256k1.wasm"))) {
+    ctx.skip("btc/node_modules (tiny-secp256k1 and its WebAssembly file) is not installed");
+    return;
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-btc-root-"));
+  try {
+    // the parent environment names real explorers and mainnet: none of it may reach the child
+    const parentEnv = { ...process.env, BTC_API_URL: "https://mempool.space/signet/api", BTC_API_FALLBACK_URL: "https://blockstream.info/signet/api", BTC_NETWORK: "mainnet" };
+    const r = C.runBtcParity({ electron: process.execPath, btcLiveJs: BTC_LIVE_JS, node: process.execPath, parentEnv, tmpRoot: root });
+    assert.deepEqual(r.problems, []);
+    assert.equal(r.ok, true);
+    assert.equal(r.cases.length, 5);
+    assert.ok(r.cases.every((c) => c.ok));
+    assert.deepEqual(listTmp(root), [], "the real run removed its throw-away keys");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the public test-vector constants match btc/src (README and htlc.test.js vector), offline", (ctx) => {
+  if (!fs.existsSync(path.join(REPO, "btc", "node_modules", "bitcoinjs-lib", "package.json"))) {
+    ctx.skip("btc/node_modules is not installed");
+    return;
+  }
+  const htlc = require(path.join(REPO, "btc", "src", "htlc.js"));
+  const built = htlc.buildRedeemScript({ hashlock: Buffer.from(C.FIXED_BTC_HASHLOCK, "hex"), alicePubkey: Buffer.from(C.FIXED_BTC_ALICE_PUBKEY, "hex"), bobPubkey: Buffer.from(C.FIXED_BTC_BOB_PUBKEY, "hex"), locktime: Number(C.FIXED_BTC_LOCKTIME) });
+  assert.equal(Buffer.from(built).toString("hex"), C.FIXED_BTC_WITNESS_SCRIPT);
+  assert.equal(C.FIXED_BTC_HASHLOCK, crypto.createHash("sha256").update(Buffer.alloc(32)).digest("hex"), "H = sha256(32 zero bytes)");
+});
+
 test("sol parity with the real sol/scripts/live.js (zero npm deps: verifies sol/src, poseidon2b.js, equiv/portable/src, and RFC 8032 vector 1)", () => {
   const { keypairFromSeed } = require(path.join(REPO, "sol", "src", "ed25519.js"));
   const { encodePubkey } = require(path.join(REPO, "sol", "src", "base58.js"));
@@ -302,7 +594,7 @@ test("parity with the real live.js and sol/scripts/live.js, run under Node twice
   assert.equal(r.cases.length, 9);
 });
 
-test("command line: selftest reads a file and judges it; parity needs both flags and checks --sol-live-js", () => {
+test("command line: selftest reads a file and judges it; parity needs both flags and checks --sol-live-js and --btc-live-js", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-startup-"));
   try {
     const script = path.join(__dirname, "..", "scripts", "startup-check.js");
@@ -323,6 +615,16 @@ test("command line: selftest reads a file and judges it; parity needs both flags
       const okBoth = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--sol-live-js", SOL_LIVE_JS);
       assert.equal(okBoth.status, 0, okBoth.stderr);
       assert.match(okBoth.stdout, /same: sol address of a key on the stdin pipe/);
+      assert.ok(!/btc/.test(okBoth.stdout), "no --btc-live-js and a live.js outside app.asar.unpacked: no Bitcoin step");
+      if (fs.existsSync(path.join(REPO, "btc", "node_modules", "tiny-secp256k1", "lib", "secp256k1.wasm"))) {
+        const okBtc = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--sol-live-js", SOL_LIVE_JS, "--btc-live-js", BTC_LIVE_JS);
+        assert.equal(okBtc.status, 0, okBtc.stderr);
+        assert.match(okBtc.stdout, /same: btc address of the public test-vector HTLC script/);
+        assert.match(okBtc.stdout, /same: btc keygen --out under the program's binary/);
+      }
+      const missBtc = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--sol-live-js", SOL_LIVE_JS, "--btc-live-js", path.join(dir, "missing-btc-live.js"));
+      assert.equal(missBtc.status, 1);
+      assert.match(missBtc.stderr, /btc\/scripts\/live\.js is missing/);
       const missSol = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--sol-live-js", path.join(dir, "missing-sol-live.js"));
       assert.equal(missSol.status, 1);
       assert.match(missSol.stderr, /sol\/scripts\/live\.js is missing/);

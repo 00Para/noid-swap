@@ -40,11 +40,16 @@ test("Windows packaged tools (I1 table)", () => {
   assert.deepEqual(program.tools.swapCli, ["C:\\Program Files\\No1d Swap\\resources\\bin\\swap-cli.exe"]);
   assert.deepEqual(program.tools.liveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\eth\\scripts\\live.js"]);
   assert.deepEqual(program.tools.solLiveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\sol\\scripts\\live.js"]);
+  // Bitcoin: exactly as eth and sol, under the program's own binary with ELECTRON_RUN_AS_NODE=1, from app.asar.unpacked/btc (asarUnpack btc/**)
+  assert.deepEqual(program.tools.btcLiveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\btc\\scripts\\live.js"]);
+  assert.equal(program.tools.btcLiveJs[0], program.tools.liveJs[0]);
+  assert.equal(program.tools.btcLiveJs[0], program.tools.solLiveJs[0]);
   assert.deepEqual(program.tools.liveJsEnv, { ELECTRON_RUN_AS_NODE: "1" });
   assert.equal(program.tools.ethDir, "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\eth");
   assert.equal(program.tools.solDir, "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\sol");
+  assert.equal(program.tools.btcDir, "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\btc");
   assert.equal(program.tools.curl, "C:\\Windows\\System32\\curl.exe");
-  for (const p of [...program.tools.swapCli, ...program.tools.liveJs, ...program.tools.solLiveJs, program.tools.ethDir, program.tools.solDir, program.tools.curl]) assert.ok(path.win32.isAbsolute(p), p);
+  for (const p of [...program.tools.swapCli, ...program.tools.liveJs, ...program.tools.solLiveJs, ...program.tools.btcLiveJs, program.tools.ethDir, program.tools.solDir, program.tools.btcDir, program.tools.curl]) assert.ok(path.win32.isAbsolute(p), p);
   assert.ok(!("NODE_OPTIONS" in program.tools.liveJsEnv));
 });
 
@@ -53,7 +58,9 @@ test("macOS packaged tools use / and /usr/bin/curl", () => {
   assert.deepEqual(program.tools.swapCli, ["/Applications/No1d Swap.app/Contents/Resources/bin/swap-cli"]);
   assert.deepEqual(program.tools.liveJs, ["/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/eth/scripts/live.js"]);
   assert.deepEqual(program.tools.solLiveJs, ["/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/sol/scripts/live.js"]);
+  assert.deepEqual(program.tools.btcLiveJs, ["/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/btc/scripts/live.js"]);
   assert.equal(program.tools.solDir, "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/sol");
+  assert.equal(program.tools.btcDir, "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/btc");
   assert.equal(program.tools.curl, "/usr/bin/curl");
   assert.equal(program.runsDir, "/Users/u/Library/Application Support/No1d Swap/runs");
 });
@@ -97,6 +104,8 @@ test("an unpackaged run takes the tools from the repository and NO1D_DEV_SWAP_CL
   assert.equal(dev.tools.ethDir, "C:\\repo\\eth");
   assert.equal(dev.tools.solDir, "C:\\repo\\sol");
   assert.deepEqual(dev.tools.solLiveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\repo\\sol\\scripts\\live.js"]);
+  assert.equal(dev.tools.btcDir, "C:\\repo\\btc");
+  assert.deepEqual(dev.tools.btcLiveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\repo\\btc\\scripts\\live.js"]);
   assert.equal(dev.toolFiles().lib_rs, "C:\\repo\\equiv\\portable\\src\\lib.rs");
   const plain = base({ isPackaged: false, rootDir: "C:\\repo" }).program;
   assert.equal(plain.tools.swapCli[0], "C:\\repo\\swap-cli\\target\\release\\swap-cli.exe");

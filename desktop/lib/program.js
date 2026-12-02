@@ -77,6 +77,7 @@ function createProgram(o) {
   const unpacked = o.isPackaged ? P.join(o.resourcesPath, "app.asar.unpacked") : o.rootDir;
   const ethDir = P.join(unpacked, "eth");
   const solDir = P.join(unpacked, "sol");
+  const btcDir = P.join(unpacked, "btc");
   const exe = win ? "swap-cli.exe" : "swap-cli";
 
   let swapCli;
@@ -97,9 +98,11 @@ function createProgram(o) {
     swapCli: [swapCli],
     liveJs: [o.execPath, P.join(ethDir, "scripts", "live.js")],
     solLiveJs: [o.execPath, P.join(solDir, "scripts", "live.js")],
+    btcLiveJs: [o.execPath, P.join(btcDir, "scripts", "live.js")],
     liveJsEnv: Object.freeze({ ELECTRON_RUN_AS_NODE: "1" }),
     ethDir,
     solDir,
+    btcDir,
     curl,
   });
 

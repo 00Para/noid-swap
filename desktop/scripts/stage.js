@@ -14,6 +14,9 @@
  *   stage/eth/artifacts/contracts/..   HTLC.json, HTLCPoseidonV2.json and HTLCPoseidonERC20.json (the compiled contracts)
  *   stage/eth/package.json + lock      from desktop/runtime/ (the workflow then runs npm ci --omit=dev --ignore-scripts there)
  *   stage/sol/scripts/live.js + src/   sol/scripts/live.js and every local file it requires under sol/ (zero npm deps)
+ *   stage/btc/scripts + src/           btc/scripts/live.js and every local file it requires under btc/scripts and btc/src
+ *   stage/btc/package.json + lock      from btc/ (3 runtime dependencies, no devDependencies, lockfileVersion 3); the workflow then runs
+ *                                      npm ci --omit=dev --ignore-scripts there (bitcoinjs-lib, ecpair, tiny-secp256k1 and its WASM)
  *   stage/equiv/portable/src/          basis_tables.rs, constants.rs, lib.rs (poseidon2b.js reads them at run time)
  *   stage-bin/swap-cli(.exe)           from this run's swap-cli job, checked against its .sha256 file
  *
@@ -129,6 +132,8 @@ function requireClosure(entry, root, opts = {}) {
   const rootOf = (f) => roots.find((r) => f === r || f.startsWith(r + path.sep)) || null;
   const allowExternal = new Set((opts.allowExternal || []).map((f) => path.resolve(f)));
   const forbidBareNonBuiltin = opts.forbidBareNonBuiltin === true;
+  // bare package names that are allowed anyway (btc/: the dependencies of btc/package.json); only meaningful with forbidBareNonBuiltin
+  const allowBare = new Set(opts.allowBare || []);
   const seen = new Set();
   const order = [];
   const visit = (file) => {
@@ -139,7 +144,14 @@ function requireClosure(entry, root, opts = {}) {
     for (const spec of readRequires(fs.readFileSync(file, "utf8"))) {
       if (!spec.startsWith(".")) {
         if (forbidBareNonBuiltin && !isBuiltin(spec)) {
-          throw new Error(`${path.basename(file)} requires "${spec}", which is not a Node built-in: sol/ ships no node_modules`);
+          const pkgName = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
+          if (!allowBare.has(pkgName)) {
+            throw new Error(
+              allowBare.size > 0
+                ? `${path.basename(file)} requires "${spec}", which is neither a Node built-in nor a dependency in package.json: only its locked packages ship`
+                : `${path.basename(file)} requires "${spec}", which is not a Node built-in: sol/ ships no node_modules`
+            );
+          }
         }
         continue;
       }
@@ -170,6 +182,27 @@ function poseidonSpecDir(poseidonFile) {
   const m = /SPEC_DIR\s*=\s*path\.resolve\(\s*__dirname\s*,\s*"([^"]+)"\s*\)/.exec(fs.readFileSync(poseidonFile, "utf8"));
   if (!m) throw new Error("poseidon2b.js: the SPEC_DIR line was not found; the stage script must be updated with it");
   return path.resolve(path.dirname(poseidonFile), m[1]);
+}
+
+// ---- btc/ runtime packages -----------------------------------------------------------------------------------------
+
+// The packages btc/scripts/live.js cannot run without; btc/package.json must list them, and the stage must hold them after npm ci.
+const BTC_REQUIRED_PACKAGES = ["bitcoinjs-lib", "ecpair", "tiny-secp256k1"];
+// tiny-secp256k1 is WebAssembly: without this file it fails at require() time (also under ELECTRON_RUN_AS_NODE=1).
+const BTC_WASM = ["tiny-secp256k1", "lib", "secp256k1.wasm"];
+
+/** Read btc/package.json + package-lock.json (in `btcDir`): three runtime dependencies at least, no devDependencies, lockfileVersion 3. */
+function readBtcRuntime(btcDir) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(btcDir, "package.json"), "utf8"));
+  const lock = JSON.parse(fs.readFileSync(path.join(btcDir, "package-lock.json"), "utf8"));
+  const deps = Object.keys(pkg.dependencies || {}).sort(byCodeUnit);
+  for (const need of BTC_REQUIRED_PACKAGES) if (!deps.includes(need)) throw new Error(`btc/package.json does not list ${need} in dependencies`);
+  if (pkg.devDependencies && Object.keys(pkg.devDependencies).length > 0) throw new Error("btc/package.json has devDependencies: the program ships runtime packages only");
+  if (lock.lockfileVersion !== 3) throw new Error(`btc/package-lock.json: lockfileVersion must be 3, got ${lock.lockfileVersion}`);
+  if (!lock.packages || typeof lock.packages !== "object") throw new Error("btc/package-lock.json has no packages");
+  const rootDeps = Object.keys((lock.packages[""] && lock.packages[""].dependencies) || {}).sort(byCodeUnit);
+  if (JSON.stringify(rootDeps) !== JSON.stringify(deps)) throw new Error("btc/package-lock.json does not match btc/package.json dependencies: run npm install in btc/");
+  return { deps, lock };
 }
 
 // ---- the staged tree -----------------------------------------------------------------------------------------------
@@ -215,6 +248,9 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   mustBeDir(R("ui", "app", "fonts"), "ui/app/fonts");
   mustBeFile(R("eth", "scripts", "live.js"), "eth/scripts/live.js");
   mustBeFile(R("sol", "scripts", "live.js"), "sol/scripts/live.js");
+  mustBeFile(R("btc", "scripts", "live.js"), "btc/scripts/live.js");
+  mustBeFile(R("btc", "package.json"), "btc/package.json");
+  mustBeFile(R("btc", "package-lock.json"), "btc/package-lock.json");
   for (const a of ARTIFACT_FILES) mustBeFile(R("eth", "artifacts", ...a.split("/")), `eth/artifacts/${a} (run npx hardhat compile in eth/)`);
   for (const f of SPEC_FILES) mustBeFile(R("equiv", "portable", "src", f), `equiv/portable/src/${f}`);
   mustBeFile(path.join(swapCliDir, exe), `${exe} from the swap-cli job`);
@@ -231,6 +267,7 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   // eth/scripts: the closure of live.js, confined to eth/scripts
   assertNoSymlinkBetween(repo, R("eth"));
   assertNoSymlinkBetween(repo, R("sol"));
+  assertNoSymlinkBetween(repo, R("btc"));
   const scriptsRoot = R("eth", "scripts");
   const closure = requireClosure(R("eth", "scripts", "live.js"), scriptsRoot);
   const poseidonFile = R("eth", "scripts", "poseidon", "poseidon2b.js");
@@ -250,8 +287,19 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
     forbidBareNonBuiltin: true,
   });
 
+  // btc/: the closure of btc/scripts/live.js, confined to btc/scripts and btc/src; the only bare packages are btc/package.json's dependencies
+  const btcRoot = R("btc");
+  const btcRuntime = readBtcRuntime(btcRoot);
+  const btcClosure = requireClosure(R("btc", "scripts", "live.js"), [R("btc", "scripts"), R("btc", "src")], {
+    forbidBareNonBuiltin: true,
+    allowBare: btcRuntime.deps,
+  });
+
   for (const f of closure) assertNoSymlinkBetween(repo, f);
   for (const f of solClosure) assertNoSymlinkBetween(repo, f);
+  for (const f of btcClosure) assertNoSymlinkBetween(repo, f);
+  assertNoSymlinkBetween(repo, R("btc", "package.json"));
+  assertNoSymlinkBetween(repo, R("btc", "package-lock.json"));
 
   fs.rmSync(out, { recursive: true, force: true });
   fs.rmSync(binOut, { recursive: true, force: true });
@@ -295,6 +343,11 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   // sol/ (the closure of sol/scripts/live.js only: sol/scripts/... and sol/src/...)
   for (const f of solClosure) copyFile(f, path.join(out, "sol", path.relative(solRoot, f)));
 
+  // btc/ (the closure of btc/scripts/live.js, then the package files the workflow runs npm ci from)
+  for (const f of btcClosure) copyFile(f, path.join(out, "btc", path.relative(btcRoot, f)));
+  copyFile(R("btc", "package.json"), path.join(out, "btc", "package.json"));
+  copyFile(R("btc", "package-lock.json"), path.join(out, "btc", "package-lock.json"));
+
   // equiv/portable/src/
   for (const f of SPEC_FILES) copyFile(R("equiv", "portable", "src", f), path.join(out, "equiv", "portable", "src", f));
 
@@ -306,6 +359,7 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
     version: pkg.version,
     closure: closure.map((f) => posix(path.relative(repo, f))),
     solClosure: solClosure.map((f) => posix(path.relative(repo, f))),
+    btcClosure: btcClosure.map((f) => posix(path.relative(repo, f))),
     exe,
   };
 }
@@ -395,8 +449,10 @@ function checkStage(out) {
       problems.push(`stage/sol: ${e.message}`);
     }
   }
+  // btc/: live.js and its closure only (no stray script), then exactly the locked packages with the tiny-secp256k1 WebAssembly file
+  problems.push(...checkStagedBtc(out));
   // nothing that must not ship
-  for (const rel of ["desktop/test", "desktop/scripts", "desktop/runtime", "desktop/stage", "ui/app/test", "ui/app/mock", "sol/test", "sol/program", "sol/node_modules"]) {
+  for (const rel of ["desktop/test", "desktop/scripts", "desktop/runtime", "desktop/stage", "ui/app/test", "ui/app/mock", "sol/test", "sol/program", "sol/node_modules", "btc/test", "btc/keys", "btc/README.md", "btc/SAFETY.md"]) {
     if (fs.existsSync(S(...rel.split("/")))) problems.push(`${rel} is in the stage`);
   }
   const readmes = [];
@@ -408,6 +464,47 @@ function checkStage(out) {
   };
   findReadmes(S("ui", "app"));
   for (const f of readmes) problems.push(`${posix(path.relative(out, f))} is in the stage`);
+  return problems;
+}
+
+/** The btc/ half of `check`: after `npm ci --omit=dev --ignore-scripts` in stage/btc. Returns problems. */
+function checkStagedBtc(out) {
+  const problems = [];
+  const S = (...p) => path.join(out, ...p);
+  const stagedBtcDir = S("btc");
+  const stagedBtcLive = S("btc", "scripts", "live.js");
+  let isSymlink = false;
+  try {
+    isSymlink = fs.lstatSync(stagedBtcDir).isSymbolicLink();
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  if (isSymlink) return ["btc is a symbolic link: not staged"];
+  if (!fs.existsSync(stagedBtcLive)) return ["stage/btc/scripts/live.js is missing"];
+  let runtime;
+  try {
+    runtime = readBtcRuntime(stagedBtcDir);
+  } catch (e) {
+    return [`stage/btc: ${e.message}`];
+  }
+  try {
+    const closure = requireClosure(stagedBtcLive, [S("btc", "scripts"), S("btc", "src")], { forbidBareNonBuiltin: true, allowBare: runtime.deps });
+    const expected = new Set(closure.map((f) => posix(path.relative(out, f))));
+    const actual = [];
+    for (const sub of ["scripts", "src"]) if (fs.existsSync(S("btc", sub))) walkFiles(out, "btc/" + sub, actual);
+    for (const rel of actual.sort(byCodeUnit)) if (!expected.has(rel)) problems.push(`${rel} is in the stage but not required by btc/scripts/live.js`);
+  } catch (e) {
+    problems.push(`stage/btc: ${e.message}`);
+  }
+  for (const name of BTC_REQUIRED_PACKAGES) {
+    if (!fs.existsSync(S("btc", "node_modules", name, "package.json"))) problems.push(`stage/btc/node_modules/${name} is missing (npm ci did not run in stage/btc, or failed)`);
+  }
+  const wasm = S("btc", "node_modules", ...BTC_WASM);
+  if (!fs.existsSync(wasm) || fs.statSync(wasm).size === 0) problems.push(`stage/btc/node_modules/${BTC_WASM.join("/")} is missing or empty: tiny-secp256k1 cannot start without it`);
+  const want = Object.keys(runtime.lock.packages).filter((k) => k !== "");
+  const have = listInstalled(S("btc", "node_modules"));
+  for (const k of want) if (!have.includes(k)) problems.push(`btc: ${k} is in the lock and not installed`);
+  for (const k of have) if (!want.includes(k)) problems.push(`btc: ${k} is installed and not in the lock`);
   return problems;
 }
 
@@ -434,10 +531,18 @@ function listResourceFiles(resourcesDir) {
   return files.sort(byCodeUnit);
 }
 
-// Files without which the packed program cannot run live.js (Ethereum and Solana steps). The manifest is made from what the builder
+// Files without which the packed program cannot run live.js (Ethereum, Solana and Bitcoin steps). The manifest is made from what the builder
 // really placed, so a file the builder leaves out would never be missed by the manifest alone (a build by hand on a Mac: electron-builder
 // dropped stage/eth/node_modules, and every check passed). A manifest without them is not written, and one that does not list them fails.
-const REQUIRED_PACKED = [`${UNPACKED}/eth/scripts/live.js`, `${UNPACKED}/eth/node_modules/ethers/package.json`, `${UNPACKED}/sol/scripts/live.js`];
+const REQUIRED_PACKED = [
+  `${UNPACKED}/eth/scripts/live.js`,
+  `${UNPACKED}/eth/node_modules/ethers/package.json`,
+  `${UNPACKED}/sol/scripts/live.js`,
+  `${UNPACKED}/btc/scripts/live.js`,
+  `${UNPACKED}/btc/node_modules/bitcoinjs-lib/package.json`,
+  `${UNPACKED}/btc/node_modules/ecpair/package.json`,
+  `${UNPACKED}/btc/node_modules/tiny-secp256k1/package.json`,
+];
 
 /** The manifest object: {v, program_version, commit, files:{path: sha256}} with sorted keys. */
 function buildManifest(resourcesDir, { version, commit }) {
@@ -493,6 +598,37 @@ function checkPackedRuntime(resourcesDir, stageDir) {
   if (wantSol.length === 0) problems.push("the stage's sol/ holds no files: run `stage` first");
   for (const k of wantSol) if (!haveSol.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
   for (const k of haveSol) if (!wantSol.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
+  // btc/: the same packages (and the tiny-secp256k1 WebAssembly file) as the stage's btc/node_modules, and the same scripts and sources
+  const packedBtcModules = path.join(resourcesDir, UNPACKED, "btc", "node_modules");
+  const stagedBtcModules = path.join(stageDir, "btc", "node_modules");
+  const haveBtc = listInstalled(packedBtcModules, "btc/node_modules");
+  const wantBtc = listInstalled(stagedBtcModules, "btc/node_modules");
+  if (wantBtc.length === 0) problems.push("the stage's btc/node_modules holds no package: run `check` on the stage first");
+  for (const k of wantBtc) if (!haveBtc.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
+  for (const k of haveBtc) if (!wantBtc.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
+  const btcWasm = path.join(packedBtcModules, ...BTC_WASM);
+  if (wantBtc.length > 0 && (!fs.existsSync(btcWasm) || fs.statSync(btcWasm).size === 0)) problems.push(`the packed btc/node_modules/${BTC_WASM.join("/")} is missing or empty`);
+  const listBtcSources = (parentDir) => {
+    const acc = [];
+    for (const sub of ["scripts", "src"]) {
+      const dir = path.join(parentDir, "btc", sub);
+      let st;
+      try {
+        st = fs.lstatSync(dir);
+      } catch (e) {
+        if (e.code === "ENOENT") continue;
+        throw e;
+      }
+      if (st.isSymbolicLink()) throw new Error(`${posix(path.relative(parentDir, dir))} is a symbolic link: a packed program must hold plain files only`);
+      if (st.isDirectory()) walkFiles(parentDir, "btc/" + sub, acc);
+    }
+    return acc.sort(byCodeUnit);
+  };
+  const wantBtcSrc = listBtcSources(stageDir);
+  const haveBtcSrc = listBtcSources(path.join(resourcesDir, UNPACKED));
+  if (wantBtcSrc.length === 0) problems.push("the stage's btc/ holds no scripts: run `stage` first");
+  for (const k of wantBtcSrc) if (!haveBtcSrc.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
+  for (const k of haveBtcSrc) if (!wantBtcSrc.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
   return problems;
 }
 
@@ -578,13 +714,13 @@ function main(argv) {
     if (sub === "stage") {
       const platform = f.platform || (process.platform === "win32" ? "win" : "mac");
       const r = stage({ repo: path.resolve(need(f, "repo")), out: path.resolve(need(f, "out")), binOut: path.resolve(need(f, "bin-out")), swapCliDir: path.resolve(need(f, "swap-cli-dir")), platform });
-      say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}; sol closure: ${r.solClosure.join(", ")}`);
+      say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}; sol closure: ${r.solClosure.join(", ")}; btc closure: ${r.btcClosure.join(", ")}`);
       return 0;
     }
     if (sub === "check") {
       const problems = checkStage(path.resolve(need(f, "out")));
       problems.forEach((p) => process.stderr.write(`error: ${p}\n`));
-      if (problems.length === 0) say("the stage holds exactly the locked runtime packages and resolves ethers");
+      if (problems.length === 0) say("the stage holds exactly the locked runtime packages (eth, btc) and resolves ethers, bitcoinjs-lib, ecpair and tiny-secp256k1");
       return problems.length === 0 ? 0 : 1;
     }
     if (sub === "manifest") {
@@ -632,6 +768,10 @@ if (require.main === module) process.exitCode = main(process.argv.slice(2));
 module.exports = {
   stage,
   checkStage,
+  checkStagedBtc,
+  readBtcRuntime,
+  BTC_REQUIRED_PACKAGES,
+  BTC_WASM,
   requireClosure,
   assertNoSymlinkBetween,
   readRequires,

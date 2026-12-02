@@ -183,6 +183,7 @@ test("desktop job: the checks come in the order that protects the package, with 
     idx(/codehash-check\.js --artifacts eth\/artifacts .*--build-info swap-cli-dist\/BUILD-INFO\.txt --expect-commit "\$GITHUB_SHA"/),
     idx(/stage\.js stage /),
     idx(/npm ci --omit=dev --ignore-scripts/),
+    idx(/Install the Bitcoin runtime packages in the stage/),
     idx(/stage\.js check/),
     idx(/codehash-check\.js --artifacts desktop\/stage\/eth\/artifacts/),
     idx(/pass 1/),
@@ -196,6 +197,14 @@ test("desktop job: the checks come in the order that protects the package, with 
   assert.equal(new Set(order).size, order.length);
   // the manifest is written only when the packed eth/node_modules holds the stage's packages (the builder can leave them out)
   assert.match(steps[idx(/stage\.js manifest/)].run, /stage\.js manifest --resources "desktop\/\$\{\{ matrix\.resources \}\}" --stage desktop\/stage /);
+  // the Bitcoin packages are installed in stage/btc, with the same lifecycle-script-free command as stage/eth, and before the stage is checked
+  const ethInstall = steps[idx(/Install the runtime packages in the stage/)];
+  const btcInstall = steps[idx(/Install the Bitcoin runtime packages in the stage/)];
+  assert.equal(ethInstall["working-directory"], "desktop/stage/eth");
+  assert.equal(btcInstall["working-directory"], "desktop/stage/btc");
+  assert.equal(btcInstall.run.trim(), "npm ci --omit=dev --ignore-scripts --no-audit --no-fund");
+  assert.equal(btcInstall.run, ethInstall.run, "the same command as the Ethereum packages");
+  assert.ok(idx(/Install the runtime packages in the stage/) < idx(/Install the Bitcoin runtime packages in the stage/) && idx(/Install the Bitcoin runtime packages in the stage/) < idx(/stage\.js check/));
   const packed = steps[idx(/stage\.js verify-packed .*--asar/)].run;
   assert.match(packed, /fuses-check\.js --binary "desktop\/\$\{\{ matrix\.binary \}\}"/);
   assert.match(packed, /codehash-check\.js --artifacts "desktop\/\$\{\{ matrix\.resources \}\}\/app\.asar\.unpacked\/eth\/artifacts"/);
@@ -309,6 +318,14 @@ test("start-up test: sha256 check first, the self-test, the fuses, the installed
     assert.match(body, /startup-check\.js parity --electron/);
     assert.match(body, /--sol-live-js/);
     assert.match(body, /app\.asar\.unpacked[\\/]sol[\\/]scripts[\\/]live\.js/);
+    assert.match(body, /--btc-live-js/);
+    assert.match(body, /app\.asar\.unpacked[\\/]btc[\\/]scripts[\\/]live\.js/);
+  }
+  // one parity command per platform, with all three live.js files
+  for (const list of [win, mac]) {
+    const parity = list.filter((s) => /startup-check\.js parity --electron/.test(s.run));
+    assert.equal(parity.length, 1);
+    assert.match(parity[0].run, /--live-js .*eth[\\/]scripts[\\/]live\.js.* --sol-live-js .*sol[\\/]scripts[\\/]live\.js.* --btc-live-js .*btc[\\/]scripts[\\/]live\.js/);
   }
   // the program opens no TCP port: the self-test is held up and every process of the program is asked for its listening sockets (build spec 9)
   assert.match(all(win), /NO1D_SELFTEST_HOLD_SECONDS/);
@@ -346,12 +363,12 @@ test("no step passes a secret or a key on a command line, and the only key used 
 
 // ---- electron-builder.yml ----
 
-test("builder: asar with eth/, equiv/ and sol/ unpacked, eth/node_modules packed, swap-cli into bin/, only an ad-hoc Mac signature, no publishing", (ctx) => {
+test("builder: asar with eth/, equiv/, sol/ and btc/ unpacked, eth/node_modules and btc/node_modules packed, swap-cli into bin/, only an ad-hoc Mac signature, no publishing", (ctx) => {
   if (needYaml(ctx)) return;
   assert.equal(builder.asar, true);
-  assert.deepEqual(builder.asarUnpack, ["eth/**", "equiv/**", "sol/**"]);
-  // without the second pattern the builder leaves eth/node_modules out (the first Mac build)
-  assert.deepEqual(builder.files, ["**/*", "eth/node_modules/**/*"]);
+  assert.deepEqual(builder.asarUnpack, ["eth/**", "equiv/**", "sol/**", "btc/**"]);
+  // without the extra patterns the builder leaves eth/node_modules out (the first Mac build), and so btc/node_modules (bitcoinjs-lib, ecpair, tiny-secp256k1)
+  assert.deepEqual(builder.files, ["**/*", "eth/node_modules/**/*", "btc/node_modules/**/*"]);
   assert.deepEqual(builder.extraResources, [{ from: "stage-bin", to: "bin" }]);
   assert.equal(builder.directories.app, "stage");
   assert.equal(builder.publish, null);
