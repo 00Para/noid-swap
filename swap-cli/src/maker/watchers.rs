@@ -1,32 +1,37 @@
-//! Live dual-RPC counterparty chain health watchers (`ETH` and `SOL`) for `swap-cli maker`.
+//! Live dual-RPC / dual-explorer counterparty chain health watchers (`ETH`, `SOL`, and `BTC`) for `swap-cli maker`.
 //!
-//! Both watchers fail closed on:
-//! - Wrong chain ID (ETH) or wrong/overridden genesis hash (SOL),
-//! - Missing or failing second independent RPC (whenever `require_dual || chain.is_mainnet()` OR
-//!   any configured second RPC returns an error),
-//! - Block/slot skew exceeding pinned consensus limits (`64` finalized blocks on ETH, `50` finalized slots on SOL),
-//! - Fork hash divergence at the common finalized height on ETH (`eth_getBlockByNumber [min(h1, h2)]`),
-//! - Stale or future-dated finalized block timestamps (`> eth_finality_s + 600s` lag / `> +60s` future
-//!   on ETH, i.e. `1_740s` on PoS Mainnet/Sepolia and `600s` on Rehearsal; `> 300s` lag / `> +60s` future on SOL),
+//! All watchers fail closed on:
+//! - Wrong chain ID (ETH), wrong/overridden genesis hash (SOL), or wrong block-0 genesis hash (BTC),
+//! - Missing or failing second independent RPC/explorer (whenever `require_dual || chain.is_mainnet()` OR
+//!   any configured second endpoint returns an error),
+//! - Block/slot skew exceeding pinned consensus limits (`64` finalized blocks on ETH, `50` finalized slots on SOL,
+//!   `BTC_SIGNET.max_tip_skew = 2` blocks on BTC),
+//! - Fork hash divergence at the common height (`min(h1, h2)` on ETH and BTC),
+//! - Stale or future-dated block timestamps (`> eth_finality_s + 600s` lag / `> +60s` future
+//!   on ETH, i.e. `1_740s` on PoS Mainnet/Sepolia and `600s` on Rehearsal; `> 300s` lag / `> +60s` future on SOL;
+//!   `> BTC_SIGNET.max_tip_age_s = 3_600s` lag / `> +7_200s` future on BTC),
 //! - Unpinned, empty, mismatched, or mutable HTLC bytecode/programs (ETH Mainnet strictly pinned to
 //!   `PINNED_ETH_MAINNET_HTLC_ADDR` + `HTLC_POSEIDON_V2_CODE_HASH` for native ETH and
 //!   `PINNED_ETH_MAINNET_ERC20_HTLC_ADDR` + `HTLC_POSEIDON_ERC20_CODE_HASH` for `v0.3.0` ERC-20
 //!   `USDT`/`USDC`; ETH Sepolia defaults to `DEFAULT_ETH_SEPOLIA_HTLC_ADDR` and
 //!   `DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR`; SOL BPF Loader Upgradeable immutability +
-//!   `SOL_MAINNET.pinned_program_id`).
+//!   `SOL_MAINNET.pinned_program_id`; BTC fail-closed `BTC_MAINNET_ENABLED = false` and `/signet/` URL guard).
 //!
 //! Every emitted issue string is scrubbed against `raw_urls` via [`scrub_sensitive_urls`] so
-//! RPC paths, API keys, and query parameters never leak into stdout, stderr, or persisted state.
+//! RPC/explorer paths, API keys, and query parameters never leak into stdout, stderr, or persisted state.
 
 use serde_json::{json, Value};
 use sol_htlc::constants::NATIVE_SOL_MINT;
 
+use crate::btc_params::{ensure_profile_enabled, BTC_MAINNET_ENABLED};
 use crate::engine::{MAX_ETH_FINALIZED_DIFF, MAX_ETH_HEAD_LAG_S};
 use crate::params::{HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
-use crate::parano1d_ext::normalize_fixed_hex;
+use crate::parano1d_ext::{normalize_fixed_hex, redact_url};
 use crate::sol_params::{is_reserved_program_id, MAINNET_GENESIS_HASH, SOL_MAINNET};
 use crate::solkey::{parse_pubkey_strict, pubkey_b58};
+use crate::watch::btc::EsploraClient;
 use crate::watch::eth::keccak256;
+use crate::watch::http::{is_loopback_http, HttpUrl};
 use crate::watch::sol::{poll_sol_dual_with_now, SolWatchQuery};
 use crate::watch::JsonRpc;
 
@@ -37,6 +42,9 @@ use super::MAX_FUTURE_PRICE_SKEW_SECS;
 
 /// Maximum allowed Solana finalized `blockTime` lag behind local wall clock (seconds).
 pub const MAX_SOL_BLOCK_TIME_LAG_S: u64 = 300;
+
+/// Maximum allowed Bitcoin tip header timestamp ahead of local wall clock (`2 hours`, Bitcoin Core `MAX_FUTURE_BLOCK_TIME`).
+pub const MAX_BTC_FUTURE_TIP_SKEW_S: u64 = 7_200;
 
 /// Maximum permitted `eth_getCode` response byte length (`256 KiB`).
 const MAX_ETH_BYTECODE_BYTES: usize = 256 * 1024;
@@ -956,5 +964,788 @@ pub fn poll_sol_chain_health(
         dual_rpc_ok,
         program_immutable_ok,
         issues,
+    }
+}
+
+// ---------------------------------------------------------------- Bitcoin Esplora chain health watcher
+
+/// Minimal read-only Bitcoin Esplora REST interface for [`poll_btc_chain_health`].
+pub trait BtcEsploraSource {
+    /// Fetch the 64-hex block hash at `height` (`GET /block-height/{height}`).
+    fn block_hash_at(&self, height: u64) -> Result<String, String>;
+    /// Fetch current tip height (`GET /blocks/tip/height`).
+    fn tip_height(&self) -> Result<u64, String>;
+    /// Fetch current tip block hash (`GET /blocks/tip/hash`).
+    fn tip_hash(&self) -> Result<String, String>;
+    /// Fetch `(height, timestamp)` for block `hash` (`GET /block/{hash}`).
+    fn block_header_meta(&self, hash: &str) -> Result<(u64, u64), String>;
+}
+
+impl BtcEsploraSource for EsploraClient {
+    fn block_hash_at(&self, height: u64) -> Result<String, String> {
+        self.fetch_block_hash_at(height).map_err(|e| e.to_string())
+    }
+
+    fn tip_height(&self) -> Result<u64, String> {
+        let bytes = self
+            .get_bytes("/blocks/tip/height")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}/blocks/tip/height: HTTP 404", self.redacted_base()))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| format!("{}/blocks/tip/height: non-UTF-8 reply", self.redacted_base()))?;
+        text.trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{}/blocks/tip/height: not a u64", self.redacted_base()))
+    }
+
+    fn tip_hash(&self) -> Result<String, String> {
+        let bytes = self
+            .get_bytes("/blocks/tip/hash")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}/blocks/tip/hash: HTTP 404", self.redacted_base()))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| format!("{}/blocks/tip/hash: non-UTF-8 reply", self.redacted_base()))?;
+        normalize_fixed_hex("btc.blocks/tip/hash", text, 32)
+    }
+
+    fn block_header_meta(&self, hash: &str) -> Result<(u64, u64), String> {
+        let norm_hash = normalize_fixed_hex("btc.block.hash", hash, 32)?;
+        let bytes = self
+            .get_bytes(&format!("/block/{norm_hash}"))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "{}/block/{norm_hash}: HTTP 404",
+                    self.redacted_base()
+                )
+            })?;
+        let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "{}/block/{norm_hash}: invalid JSON ({e})",
+                self.redacted_base()
+            )
+        })?;
+        let id_str = val
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("btc block {norm_hash}: missing string `id`"))?;
+        let id_norm = normalize_fixed_hex("btc.block.id", id_str, 32)?;
+        if id_norm != norm_hash {
+            return Err(format!(
+                "btc block header id {id_norm} does not match requested hash {norm_hash}"
+            ));
+        }
+        let height = val
+            .get("height")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("btc block {norm_hash}: missing u64 `height`"))?;
+        let timestamp = val
+            .get("timestamp")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("btc block {norm_hash}: missing u64 `timestamp`"))?;
+        Ok((height, timestamp))
+    }
+}
+
+/// Validate chain-agnostic Bitcoin Esplora base URL hygiene (always redacts credentials/queries/paths):
+/// - Rejects empty strings, whitespace, control bytes, embedded userinfo, query strings, fragments,
+///   and `.` / `..` path traversal segments.
+/// - Enforces HTTPS-only for all non-loopback hosts (plain `http://` permitted on loopback only).
+pub fn validate_btc_esplora_url_basic(label: &str, raw: &str) -> Result<String, String> {
+    let redacted = redact_url(raw.trim());
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(format!(
+            "{redacted}: {label} must not be empty or contain whitespace/control characters"
+        ));
+    }
+    let parsed = HttpUrl::parse_web(raw).map_err(|_| {
+        format!(
+            "{redacted}: invalid {label} URL (credentials, fragments, whitespace, and control bytes are forbidden)"
+        )
+    })?;
+    if parsed.path.contains('?') {
+        return Err(format!(
+            "{redacted}: {label} base URL must not contain a query string"
+        ));
+    }
+    if parsed.path.contains('\\') || parsed.path.contains('%') {
+        return Err(format!(
+            "{redacted}: {label} URL path must not contain backslashes or percent-encoded traversal sequences"
+        ));
+    }
+    let raw_path = parsed.path.trim_end_matches('/');
+    for seg in raw_path.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return Err(format!(
+                "{redacted}: {label} URL path must not contain '.' or '..' traversal segments"
+            ));
+        }
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://") && !is_loopback_http(raw) {
+        return Err(format!(
+            "{redacted}: {label} must use https:// for non-loopback hosts (plain HTTP is allowed on loopback only)"
+        ));
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+/// Validate a Bitcoin Esplora base URL against `chain`:
+/// - Refuses `BtcMainnet` fail-closed whenever `!BTC_MAINNET_ENABLED`.
+/// - Enforces [`validate_btc_esplora_url_basic`] (HTTPS-only non-loopback, no credentials/queries/fragments/traversal).
+/// - On `BtcSignet`, requires an exact `/signet/` (or trailing `/signet`) path segment so mainnet/testnet
+///   explorers are strictly refused.
+pub fn validate_btc_esplora_url(chain: MakerChain, label: &str, raw: &str) -> Result<String, String> {
+    let redacted = redact_url(raw.trim());
+    let Some(btc_profile) = chain.btc_profile() else {
+        return Err(format!(
+            "{label}: chain {chain} is not a Bitcoin chain"
+        ));
+    };
+    if let Err(e) = ensure_profile_enabled(btc_profile) {
+        return Err(format!("{label}: FAIL-CLOSED: {e}"));
+    }
+    let normalized = validate_btc_esplora_url_basic(label, raw)?;
+    let parsed = HttpUrl::parse_web(&normalized)
+        .map_err(|_| format!("{redacted}: invalid {label} URL"))?;
+    let segments: Vec<&str> = parsed
+        .path
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if chain == MakerChain::BtcSignet && !segments.contains(&"signet") {
+        return Err(format!(
+            "{redacted}: {label} is not a Signet Esplora endpoint (URL path must contain \"/signet/\"; mainnet/testnet explorers are refused)"
+        ));
+    }
+    Ok(normalized)
+}
+
+struct BtcExplorerHealthSnapshot {
+    genesis_hash: String,
+    tip_height: u64,
+    tip_hash: String,
+    tip_time: u64,
+}
+
+fn poll_btc_explorer(
+    src: &dyn BtcEsploraSource,
+    label: &str,
+    url_refs: &[&str],
+) -> Result<BtcExplorerHealthSnapshot, String> {
+    let raw_gen = src
+        .block_hash_at(0)
+        .map_err(|e| scrub_sensitive_urls(&format!("{label} /block-height/0 failed: {e}"), url_refs))?;
+    let genesis_hash = normalize_fixed_hex(&format!("{label}.genesis_hash"), &raw_gen, 32)?;
+
+    let tip_height = src
+        .tip_height()
+        .map_err(|e| scrub_sensitive_urls(&format!("{label} /blocks/tip/height failed: {e}"), url_refs))?;
+
+    let raw_tip_hash = src
+        .tip_hash()
+        .map_err(|e| scrub_sensitive_urls(&format!("{label} /blocks/tip/hash failed: {e}"), url_refs))?;
+    let tip_hash = normalize_fixed_hex(&format!("{label}.tip_hash"), &raw_tip_hash, 32)?;
+
+    let (hdr_height, tip_time) = src
+        .block_header_meta(&tip_hash)
+        .map_err(|e| scrub_sensitive_urls(&format!("{label} /block/{tip_hash} failed: {e}"), url_refs))?;
+    if hdr_height != tip_height {
+        return Err(format!(
+            "{label} tip header height {hdr_height} does not match /blocks/tip/height {tip_height}"
+        ));
+    }
+    if tip_time == 0 {
+        return Err(format!("{label} tip block header timestamp must be > 0"));
+    }
+
+    Ok(BtcExplorerHealthSnapshot {
+        genesis_hash,
+        tip_height,
+        tip_hash,
+        tip_time,
+    })
+}
+
+/// Poll primary (and optional independent second) Bitcoin Esplora explorer(s) and return a
+/// fail-closed [`ChainHealth`] attestation.
+///
+/// Enforces:
+/// - `BTC_MAINNET_ENABLED` fail-closed guard on `btc-mainnet`,
+/// - Exact block-0 genesis hash verification (`BTC_SIGNET_GENESIS` on `btc-signet`),
+/// - Dual-explorer requirement whenever `require_dual || chain.is_mainnet()` (and always fails
+///   closed if a configured second explorer returns an error),
+/// - Tip height skew `<= gates.max_tip_skew` (`2` blocks),
+/// - Fork detection at equal height (`tip_hash`) and skewed common height (`min(h1, h2)`),
+/// - F5 header timestamp freshness (`now - min_tip_time <= gates.max_tip_age_s` = `3_600s`) and
+///   future-timestamp bound (`max_tip_time <= now + MAX_BTC_FUTURE_TIP_SKEW_S`),
+/// - Full sensitive URL scrubbing on every emitted issue string.
+pub fn poll_btc_chain_health(
+    chain: MakerChain,
+    primary: &dyn BtcEsploraSource,
+    second: Option<&dyn BtcEsploraSource>,
+    now_unix: u64,
+    require_dual: bool,
+    raw_urls: &[String],
+) -> ChainHealth {
+    let url_refs: Vec<&str> = raw_urls.iter().map(String::as_str).collect();
+    let scrub = |msg: String| scrub_sensitive_urls(&msg, &url_refs);
+
+    let Some(btc_profile) = chain.btc_profile() else {
+        return ChainHealth {
+            chain,
+            dual_rpc_ok: false,
+            program_immutable_ok: false,
+            issues: vec![format!(
+                "poll_btc_chain_health called with non-Bitcoin chain {chain}"
+            )],
+        };
+    };
+
+    if !BTC_MAINNET_ENABLED && btc_profile.is_mainnet() {
+        return ChainHealth {
+            chain,
+            dual_rpc_ok: false,
+            program_immutable_ok: false,
+            issues: vec![
+                "btc-mainnet is FAIL-CLOSED: BTC_MAINNET_ENABLED = false (refusing mainnet health attestation)"
+                    .to_string(),
+            ],
+        };
+    }
+
+    let gates = btc_profile.gates();
+    let want_genesis = gates.network.genesis_hash();
+    let mut dual_issues: Vec<String> = Vec::new();
+    let mut genesis_issues: Vec<String> = Vec::new();
+
+    let s1 = match poll_btc_explorer(primary, "btc_primary", &url_refs) {
+        Ok(snap) => snap,
+        Err(e) => {
+            dual_issues.push(scrub(e));
+            return ChainHealth {
+                chain,
+                dual_rpc_ok: false,
+                program_immutable_ok: false,
+                issues: dual_issues,
+            };
+        }
+    };
+
+    let mut primary_genesis_ok = true;
+    if s1.genesis_hash != want_genesis {
+        primary_genesis_ok = false;
+        let msg = format!(
+            "btc_primary block-0 genesis hash {} does not match pinned {} genesis {want_genesis}",
+            s1.genesis_hash, gates.network
+        );
+        dual_issues.push(msg.clone());
+        genesis_issues.push(msg);
+    }
+
+    let mut second_genesis_ok = true;
+    let mut second_failed = false;
+    let s2 = match second {
+        Some(sec) => match poll_btc_explorer(sec, "btc_second", &url_refs) {
+            Ok(snap) => {
+                if snap.genesis_hash != want_genesis {
+                    second_genesis_ok = false;
+                    let msg = format!(
+                        "btc_second block-0 genesis hash {} does not match pinned {} genesis {want_genesis}",
+                        snap.genesis_hash, gates.network
+                    );
+                    dual_issues.push(msg.clone());
+                    genesis_issues.push(msg);
+                }
+                Some(snap)
+            }
+            Err(e) => {
+                second_failed = true;
+                second_genesis_ok = false;
+                dual_issues.push(scrub(e));
+                None
+            }
+        },
+        None => {
+            if require_dual || chain.is_mainnet() {
+                second_genesis_ok = false;
+                dual_issues.push(format!(
+                    "{chain} requires a second independent BTC Esplora explorer for dual-explorer F5 consensus"
+                ));
+            }
+            None
+        }
+    };
+
+    // Dual-explorer tip skew + common-height fork hash verification.
+    if let (Some(sec), Some(snap2)) = (second, &s2) {
+        let skew = s1.tip_height.abs_diff(snap2.tip_height);
+        if skew > gates.max_tip_skew {
+            dual_issues.push(format!(
+                "dual-explorer BTC tip height skew {skew} exceeds max {} (primary={}, second={})",
+                gates.max_tip_skew, s1.tip_height, snap2.tip_height
+            ));
+        } else if s1.tip_height == snap2.tip_height {
+            if !s1.tip_hash.eq_ignore_ascii_case(&snap2.tip_hash) {
+                dual_issues.push(format!(
+                    "dual-explorer BTC fork detected at height {}: primary={} vs second={}",
+                    s1.tip_height, s1.tip_hash, snap2.tip_hash
+                ));
+            }
+        } else {
+            let common_h = s1.tip_height.min(snap2.tip_height);
+            let h1 = primary
+                .block_hash_at(common_h)
+                .and_then(|h| normalize_fixed_hex("btc_primary.common", &h, 32));
+            let h2 = sec
+                .block_hash_at(common_h)
+                .and_then(|h| normalize_fixed_hex("btc_second.common", &h, 32));
+            match (h1, h2) {
+                (Ok(c1), Ok(c2)) => {
+                    if !c1.eq_ignore_ascii_case(&c2) {
+                        dual_issues.push(format!(
+                            "dual-explorer BTC fork detected at common height {common_h}: primary={c1} vs second={c2}"
+                        ));
+                    }
+                    let expected_short = if s1.tip_height == common_h {
+                        &s1.tip_hash
+                    } else {
+                        &snap2.tip_hash
+                    };
+                    if !c1.eq_ignore_ascii_case(expected_short) {
+                        dual_issues.push(format!(
+                            "BTC block hash at common height {common_h} ({c1}) does not match shorter explorer tip_hash ({expected_short})"
+                        ));
+                    }
+                }
+                (Err(e1), Err(e2)) => {
+                    dual_issues.push(scrub(format!(
+                        "cannot verify BTC common block {common_h}: {e1}; {e2}"
+                    )));
+                }
+                (Err(e), Ok(_)) | (Ok(_), Err(e)) => {
+                    dual_issues.push(scrub(format!(
+                        "cannot verify BTC common block {common_h}: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    // F5 header timestamp freshness (`<= max_tip_age_s`) & future skew bound (`<= +7_200s`).
+    let min_ts = match &s2 {
+        Some(snap2) => s1.tip_time.min(snap2.tip_time),
+        None => s1.tip_time,
+    };
+    let max_ts = match &s2 {
+        Some(snap2) => s1.tip_time.max(snap2.tip_time),
+        None => s1.tip_time,
+    };
+    let age = now_unix.saturating_sub(min_ts);
+    if age > gates.max_tip_age_s {
+        dual_issues.push(format!(
+            "stale BTC tip header timestamp: age {age}s exceeds max {}s (tip_time={min_ts}, now={now_unix})",
+            gates.max_tip_age_s
+        ));
+    }
+    if max_ts > now_unix.saturating_add(MAX_BTC_FUTURE_TIP_SKEW_S) {
+        dual_issues.push(format!(
+            "future BTC tip header timestamp: tip_time={max_ts} > now={now_unix} + {MAX_BTC_FUTURE_TIP_SKEW_S}"
+        ));
+    }
+
+    let program_immutable_ok = primary_genesis_ok
+        && !second_failed
+        && match &s2 {
+            Some(_) => second_genesis_ok,
+            None => !require_dual && !chain.is_mainnet() && second.is_none(),
+        };
+    let dual_rpc_ok = dual_issues.is_empty();
+    let mut issues: Vec<String> = Vec::with_capacity(dual_issues.len() + genesis_issues.len());
+    for msg in dual_issues.into_iter().chain(genesis_issues) {
+        let clean = scrub(msg);
+        if !issues.contains(&clean) {
+            issues.push(clean);
+        }
+    }
+
+    ChainHealth {
+        chain,
+        dual_rpc_ok,
+        program_immutable_ok,
+        issues,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::btc_params::{BTC_MAINNET_GENESIS, BTC_SIGNET, BTC_SIGNET_GENESIS};
+    use std::collections::HashMap;
+
+    const NOW: u64 = 1_760_000_000;
+
+    #[derive(Clone)]
+    struct MockBtcExplorer {
+        genesis: String,
+        tip_height: u64,
+        tip_hash: String,
+        tip_time: u64,
+        hdr_height_override: Option<u64>,
+        hashes: HashMap<u64, String>,
+        fail_with: Option<String>,
+    }
+
+    impl MockBtcExplorer {
+        fn healthy(tip_height: u64, tip_hash: &str, tip_time: u64) -> Self {
+            let mut hashes = HashMap::new();
+            hashes.insert(0, BTC_SIGNET_GENESIS.to_string());
+            hashes.insert(tip_height, tip_hash.to_string());
+            Self {
+                genesis: BTC_SIGNET_GENESIS.to_string(),
+                tip_height,
+                tip_hash: tip_hash.to_string(),
+                tip_time,
+                hdr_height_override: None,
+                hashes,
+                fail_with: None,
+            }
+        }
+    }
+
+    impl BtcEsploraSource for MockBtcExplorer {
+        fn block_hash_at(&self, height: u64) -> Result<String, String> {
+            if let Some(err) = &self.fail_with {
+                return Err(err.clone());
+            }
+            if height == 0 {
+                return Ok(self.genesis.clone());
+            }
+            self.hashes
+                .get(&height)
+                .cloned()
+                .ok_or_else(|| format!("block {height} not found"))
+        }
+
+        fn tip_height(&self) -> Result<u64, String> {
+            if let Some(err) = &self.fail_with {
+                return Err(err.clone());
+            }
+            Ok(self.tip_height)
+        }
+
+        fn tip_hash(&self) -> Result<String, String> {
+            if let Some(err) = &self.fail_with {
+                return Err(err.clone());
+            }
+            Ok(self.tip_hash.clone())
+        }
+
+        fn block_header_meta(&self, _hash: &str) -> Result<(u64, u64), String> {
+            if let Some(err) = &self.fail_with {
+                return Err(err.clone());
+            }
+            Ok((
+                self.hdr_height_override.unwrap_or(self.tip_height),
+                self.tip_time,
+            ))
+        }
+    }
+
+    #[test]
+    fn btc_esplora_url_validation_guards_signet_https_credentials_and_traversal() {
+        // Valid Signet URLs (HTTPS public & loopback HTTP)
+        assert_eq!(
+            validate_btc_esplora_url(
+                MakerChain::BtcSignet,
+                "--btc-api",
+                "https://mempool.space/signet/api/"
+            )
+            .unwrap(),
+            "https://mempool.space/signet/api"
+        );
+        assert_eq!(
+            validate_btc_esplora_url(
+                MakerChain::BtcSignet,
+                "--btc-api",
+                "http://127.0.0.1:3000/signet/api"
+            )
+            .unwrap(),
+            "http://127.0.0.1:3000/signet/api"
+        );
+
+        // Non-/signet/ URLs refused (mainnet, testnet, partial segment)
+        for bad in [
+            "https://mempool.space/api",
+            "https://blockstream.info/testnet/api",
+            "https://mempool.space/mysignet/api",
+            "https://mempool.space/signet2/api",
+        ] {
+            let err =
+                validate_btc_esplora_url(MakerChain::BtcSignet, "--btc-api", bad).unwrap_err();
+            assert!(err.contains("/signet/"), "expected /signet/ refusal for {bad}: {err}");
+        }
+
+        // Path traversal refused
+        let trav = validate_btc_esplora_url(
+            MakerChain::BtcSignet,
+            "--btc-api",
+            "https://mempool.space/signet/../api",
+        )
+        .unwrap_err();
+        assert!(trav.contains("traversal"), "{trav}");
+
+        // Non-loopback plain HTTP refused
+        let plain = validate_btc_esplora_url(
+            MakerChain::BtcSignet,
+            "--btc-api",
+            "http://mempool.space/signet/api",
+        )
+        .unwrap_err();
+        assert!(plain.contains("https://"), "{plain}");
+
+        // Embedded credentials and query strings refused AND redacted!
+        let cred = validate_btc_esplora_url(
+            MakerChain::BtcSignet,
+            "--btc-api",
+            "https://alice:TOPSECRET99@mempool.space/signet/api",
+        )
+        .unwrap_err();
+        assert!(!cred.contains("TOPSECRET99"), "{cred}");
+
+        let query = validate_btc_esplora_url(
+            MakerChain::BtcSignet,
+            "--btc-api",
+            "https://mempool.space/signet/api?api_key=LEAKME88",
+        )
+        .unwrap_err();
+        assert!(query.contains("query") && !query.contains("LEAKME88"), "{query}");
+
+        // btc-mainnet always fails closed while BTC_MAINNET_ENABLED = false
+        let main_err = validate_btc_esplora_url(
+            MakerChain::BtcMainnet,
+            "--btc-api",
+            "https://mempool.space/api",
+        )
+        .unwrap_err();
+        assert!(main_err.contains("FAIL-CLOSED"), "{main_err}");
+    }
+
+    #[test]
+    fn poll_btc_chain_health_checks_genesis_skew_fork_staleness_and_dual_requirement() {
+        let h200 = "aa".repeat(32);
+        let h201 = "bb".repeat(32);
+        let h201_fork = "cc".repeat(32);
+
+        let e1 = MockBtcExplorer::healthy(200, &h200, NOW - 120);
+        let mut e2 = MockBtcExplorer::healthy(201, &h201, NOW - 60);
+        e2.hashes.insert(200, h200.clone());
+
+        // 1. Healthy dual-explorer Signet with 1-block skew + matching common ancestor
+        let ok = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            Some(&e2),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(ok.dual_rpc_ok, "{:?}", ok.issues);
+        assert!(ok.program_immutable_ok, "{:?}", ok.issues);
+        assert!(ok.issues.is_empty(), "{:?}", ok.issues);
+
+        // 2. Wrong genesis (mainnet genesis on signet) -> FAIL CLOSED
+        let mut bad_gen = e1.clone();
+        bad_gen.genesis = BTC_MAINNET_GENESIS.to_string();
+        let ch_gen = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &bad_gen,
+            Some(&e2),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_gen.dual_rpc_ok);
+        assert!(!ch_gen.program_immutable_ok);
+        assert!(ch_gen.issues.iter().any(|i| i.contains("genesis hash")));
+
+        // 3. Tip skew > BTC_SIGNET.max_tip_skew (3 > 2) -> FAIL CLOSED
+        let e2_skew = MockBtcExplorer::healthy(200 + BTC_SIGNET.max_tip_skew + 1, &h201, NOW - 60);
+        let ch_skew = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            Some(&e2_skew),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_skew.dual_rpc_ok);
+        assert!(ch_skew.issues.iter().any(|i| i.contains("tip height skew")));
+
+        // 4. Fork at equal height -> FAIL CLOSED
+        let e2_fork_eq = MockBtcExplorer::healthy(200, &h201_fork, NOW - 60);
+        let ch_fork_eq = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            Some(&e2_fork_eq),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_fork_eq.dual_rpc_ok);
+        assert!(ch_fork_eq.issues.iter().any(|i| i.contains("fork detected")));
+
+        // 5. Fork at skewed common height (200) -> FAIL CLOSED
+        let mut e2_fork_common = MockBtcExplorer::healthy(201, &h201, NOW - 60);
+        e2_fork_common.hashes.insert(200, h201_fork.clone());
+        let ch_fork_c = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            Some(&e2_fork_common),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_fork_c.dual_rpc_ok);
+        assert!(ch_fork_c.issues.iter().any(|i| i.contains("common height 200")));
+
+        // 6. Stale header timestamp (> BTC_SIGNET.max_tip_age_s = 3600s) -> FAIL CLOSED
+        let e1_stale = MockBtcExplorer::healthy(200, &h200, NOW - BTC_SIGNET.max_tip_age_s - 1);
+        let ch_stale = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1_stale,
+            Some(&e2),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_stale.dual_rpc_ok);
+        assert!(ch_stale.issues.iter().any(|i| i.contains("stale BTC tip header")));
+
+        // 7. Single explorer refused when require_dual = true (live mode), allowed when false (dry-run)
+        let ch_single_live = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            None,
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_single_live.dual_rpc_ok);
+        assert!(!ch_single_live.program_immutable_ok);
+        assert!(ch_single_live
+            .issues
+            .iter()
+            .any(|i| i.contains("second independent BTC Esplora")));
+
+        let ch_single_dry = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            None,
+            NOW,
+            false,
+            &[],
+        );
+        assert!(ch_single_dry.dual_rpc_ok);
+        assert!(ch_single_dry.program_immutable_ok);
+
+        // 8. Configured second explorer failing -> FAIL CLOSED even when require_dual = false, and scrubs secret URL!
+        let mut e2_err = e2.clone();
+        e2_err.fail_with = Some("connect https://bob:SECRET55@esplora.example/signet/api/MY_KEY_123456 failed".to_string());
+        let raw_urls = vec![
+            "https://mempool.space/signet/api".to_string(),
+            "https://bob:SECRET55@esplora.example/signet/api/MY_KEY_123456".to_string(),
+        ];
+        let ch_sec_err = poll_btc_chain_health(
+            MakerChain::BtcSignet,
+            &e1,
+            Some(&e2_err),
+            NOW,
+            false,
+            &raw_urls,
+        );
+        assert!(!ch_sec_err.dual_rpc_ok);
+        assert!(!ch_sec_err.program_immutable_ok);
+        let joined = ch_sec_err.issues.join(" ");
+        assert!(!joined.contains("SECRET55") && !joined.contains("MY_KEY_123456"), "{joined}");
+
+        // 9. btc-mainnet ALWAYS fails closed in poll_btc_chain_health!
+        let ch_main = poll_btc_chain_health(
+            MakerChain::BtcMainnet,
+            &e1,
+            Some(&e2),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(!ch_main.dual_rpc_ok);
+        assert!(!ch_main.program_immutable_ok);
+        assert!(ch_main.issues.iter().any(|i| i.contains("FAIL-CLOSED")));
+    }
+
+    #[test]
+    fn medium1_and_low1_btc_esplora_url_redacts_delimited_credentials_and_blocks_encoded_or_backslash_traversal() {
+        // MEDIUM-1: credentials containing `#`, `/`, or missing `@` before path NEVER leak in
+        // `validate_btc_esplora_url_basic` or `scrub_sensitive_urls`!
+        let leaked_cases = [
+            ("https://alice:TOPSECRET#1@mempool.space/signet/api", "TOPSECRET"),
+            ("https://alice:TOPSECRET/x@mempool.space/signet/api", "TOPSECRET"),
+            ("https://user:APIKEY/signet/api", "APIKEY"),
+        ];
+        for (url, needle) in leaked_cases {
+            let err = validate_btc_esplora_url_basic("--btc-api", url).unwrap_err();
+            assert!(
+                !err.contains(needle),
+                "validate_btc_esplora_url_basic leaked {needle} for {url}: {err}"
+            );
+            assert!(
+                err.starts_with("<redacted-url>:"),
+                "expected <redacted-url> prefix for {url}: {err}"
+            );
+
+            // Scrub with URL in `urls` list AND as an inline token in message AND scheme-stripped.
+            let msg_inline = format!("transport failed connecting to {url} (timeout)");
+            let scrubbed_listed = scrub_sensitive_urls(&msg_inline, &[url]);
+            assert!(
+                !scrubbed_listed.contains(needle),
+                "scrub_sensitive_urls(listed) leaked {needle}: {scrubbed_listed}"
+            );
+            let scrubbed_unlisted = scrub_sensitive_urls(&msg_inline, &[]);
+            assert!(
+                !scrubbed_unlisted.contains(needle),
+                "scrub_sensitive_urls(unlisted) leaked {needle}: {scrubbed_unlisted}"
+            );
+            let stripped = url.split_once("://").unwrap().1;
+            let msg_stripped = format!("dial {stripped} failed");
+            let scrubbed_stripped = scrub_sensitive_urls(&msg_stripped, &[url]);
+            assert!(
+                !scrubbed_stripped.contains(needle),
+                "scrub_sensitive_urls(stripped) leaked {needle}: {scrubbed_stripped}"
+            );
+        }
+
+        // LOW-1: reject `%` and `\` in path (blocks %2e%2e, %2f, and \..\ traversal)
+        for bad_path in [
+            "https://mempool.space/signet/%2e%2e/api",
+            "https://mempool.space/signet/%2f/api",
+            "https://mempool.space/signet/\\..\\api",
+            "https://mempool.space/signet/api%20",
+        ] {
+            let err = validate_btc_esplora_url_basic("--btc-api", bad_path).unwrap_err();
+            assert!(
+                err.contains("backslashes") || err.contains("percent-encoded"),
+                "expected backslash/percent refusal for {bad_path}: {err}"
+            );
+            let err_signet =
+                validate_btc_esplora_url(MakerChain::BtcSignet, "--btc-api", bad_path).unwrap_err();
+            assert!(
+                err_signet.contains("backslashes") || err_signet.contains("percent-encoded"),
+                "expected Signet refusal for {bad_path}: {err_signet}"
+            );
+        }
     }
 }

@@ -4,7 +4,9 @@
 //! flags or risk limits are never silently ignored. Vault parameters delegate directly to
 //! [`htlc_harness::mm_vault::check_mm_vault_params`], Solana cluster allowlists delegate to
 //! [`crate::sol_params::SolAsset::mint_for_cluster`] and [`crate::sol_params::SOL_MAINNET`],
-//! and profile size caps reuse [`crate::params`] and [`crate::sol_params`].
+//! Bitcoin profiles delegate to [`crate::btc_params`] (`BTC_MAINNET_ENABLED` fail-closed guard)
+//! and [`crate::btckey`], and profile size caps reuse [`crate::params`], [`crate::sol_params`],
+//! and [`crate::btc_params`].
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -18,6 +20,8 @@ use htlc_harness::mm_vault::{
 use noid_poseidon2b::primitives::Address;
 use serde::{Deserialize, Serialize};
 
+use crate::btc_params::{ensure_profile_enabled, BtcNetwork, BtcProfileName, BTC_MAINNET_ENABLED};
+use crate::btckey;
 use crate::params::{allowed_token_address, EthAsset, ProfileName};
 use crate::parano1d_ext::{atomic_write_0600, atomic_write_new_0600, normalize_fixed_hex};
 use crate::sol_params::{
@@ -101,6 +105,7 @@ pub enum MakerAsset {
     Usdt,
     Usdc,
     Sol,
+    Btc,
 }
 
 impl MakerAsset {
@@ -110,6 +115,7 @@ impl MakerAsset {
             MakerAsset::Usdt => "usdt",
             MakerAsset::Usdc => "usdc",
             MakerAsset::Sol => "sol",
+            MakerAsset::Btc => "btc",
         }
     }
 
@@ -119,15 +125,17 @@ impl MakerAsset {
             MakerAsset::Usdt => "USDT",
             MakerAsset::Usdc => "USDC",
             MakerAsset::Sol => "SOL",
+            MakerAsset::Btc => "BTC",
         }
     }
 
-    /// Base-unit decimal precision (`ETH = 18`, `USDT/USDC = 6`, `SOL = 9`).
+    /// Base-unit decimal precision (`ETH = 18`, `USDT/USDC = 6`, `SOL = 9`, `BTC = 8`).
     pub const fn decimals(self) -> u8 {
         match self {
             MakerAsset::Eth => 18,
             MakerAsset::Usdt | MakerAsset::Usdc => 6,
             MakerAsset::Sol => 9,
+            MakerAsset::Btc => 8,
         }
     }
 
@@ -137,11 +145,16 @@ impl MakerAsset {
             MakerAsset::Eth => 1_000_000_000_000_000_000,
             MakerAsset::Usdt | MakerAsset::Usdc => 1_000_000,
             MakerAsset::Sol => 1_000_000_000,
+            MakerAsset::Btc => 100_000_000,
         }
     }
 
     pub const fn is_stablecoin(self) -> bool {
         matches!(self, MakerAsset::Usdt | MakerAsset::Usdc)
+    }
+
+    pub const fn is_btc(self) -> bool {
+        matches!(self, MakerAsset::Btc)
     }
 
     /// Map Ethereum-eligible assets to [`crate::params::EthAsset`].
@@ -150,7 +163,7 @@ impl MakerAsset {
             MakerAsset::Eth => Some(EthAsset::Eth),
             MakerAsset::Usdt => Some(EthAsset::Usdt),
             MakerAsset::Usdc => Some(EthAsset::Usdc),
-            MakerAsset::Sol => None,
+            MakerAsset::Sol | MakerAsset::Btc => None,
         }
     }
 
@@ -160,7 +173,7 @@ impl MakerAsset {
             MakerAsset::Sol => Some(SolAsset::Sol),
             MakerAsset::Usdt => Some(SolAsset::Usdt),
             MakerAsset::Usdc => Some(SolAsset::Usdc),
-            MakerAsset::Eth => None,
+            MakerAsset::Eth | MakerAsset::Btc => None,
         }
     }
 }
@@ -180,8 +193,9 @@ impl FromStr for MakerAsset {
             "usdt" => Ok(MakerAsset::Usdt),
             "usdc" => Ok(MakerAsset::Usdc),
             "sol" => Ok(MakerAsset::Sol),
+            "btc" => Ok(MakerAsset::Btc),
             other => Err(format!(
-                "unknown maker asset {other:?} (expected eth, usdt, usdc, or sol)"
+                "unknown maker asset {other:?} (expected eth, usdt, usdc, sol, or btc)"
             )),
         }
     }
@@ -197,6 +211,8 @@ pub enum MakerChain {
     SolMainnet,
     SolDevnet,
     SolRehearsal,
+    BtcSignet,
+    BtcMainnet,
 }
 
 impl MakerChain {
@@ -208,11 +224,37 @@ impl MakerChain {
             MakerChain::SolMainnet => "sol-mainnet",
             MakerChain::SolDevnet => "sol-devnet",
             MakerChain::SolRehearsal => "sol-rehearsal",
+            MakerChain::BtcSignet => "btc-signet",
+            MakerChain::BtcMainnet => "btc-mainnet",
+        }
+    }
+
+    /// Orderbook short chain code (`"eth"`, `"sol"`, or `"btc"`).
+    pub const fn chain_code(self) -> &'static str {
+        match self {
+            MakerChain::EthMainnet | MakerChain::EthSepolia | MakerChain::EthRehearsal => "eth",
+            MakerChain::SolMainnet | MakerChain::SolDevnet | MakerChain::SolRehearsal => "sol",
+            MakerChain::BtcSignet | MakerChain::BtcMainnet => "btc",
+        }
+    }
+
+    /// Network identifier (`"mainnet"`, `"sepolia"`, `"rehearsal"`, `"devnet"`, `"localnet"`, or `"signet"`).
+    pub const fn network(self) -> &'static str {
+        match self {
+            MakerChain::EthMainnet | MakerChain::SolMainnet | MakerChain::BtcMainnet => "mainnet",
+            MakerChain::EthSepolia => "sepolia",
+            MakerChain::EthRehearsal => "rehearsal",
+            MakerChain::SolDevnet => "devnet",
+            MakerChain::SolRehearsal => "localnet",
+            MakerChain::BtcSignet => "signet",
         }
     }
 
     pub const fn is_mainnet(self) -> bool {
-        matches!(self, MakerChain::EthMainnet | MakerChain::SolMainnet)
+        matches!(
+            self,
+            MakerChain::EthMainnet | MakerChain::SolMainnet | MakerChain::BtcMainnet
+        )
     }
 
     pub const fn is_eth(self) -> bool {
@@ -229,8 +271,14 @@ impl MakerChain {
         )
     }
 
+    pub const fn is_btc(self) -> bool {
+        matches!(self, MakerChain::BtcSignet | MakerChain::BtcMainnet)
+    }
+
     pub const fn default_asset(self) -> MakerAsset {
-        if self.is_sol() {
+        if self.is_btc() {
+            MakerAsset::Btc
+        } else if self.is_sol() {
             MakerAsset::Sol
         } else {
             MakerAsset::Eth
@@ -255,8 +303,16 @@ impl MakerChain {
         }
     }
 
+    pub const fn btc_profile(self) -> Option<BtcProfileName> {
+        match self {
+            MakerChain::BtcSignet => Some(BtcProfileName::BtcSignet),
+            MakerChain::BtcMainnet => Some(BtcProfileName::BtcMainnet),
+            _ => None,
+        }
+    }
+
     /// Enforce strict chain-asset allowlists (reusing `crate::params::allowed_token_address`
-    /// on Ethereum and `SolAsset::mint_for_cluster` on Solana).
+    /// on Ethereum, `SolAsset::mint_for_cluster` on Solana, and BTC-only on Bitcoin).
     pub fn validate_asset(self, asset: MakerAsset) -> Result<(), String> {
         if let Some(eth_profile) = self.eth_profile() {
             let Some(eth_asset) = asset.to_eth_asset() else {
@@ -271,32 +327,44 @@ impl MakerChain {
             }
             return Ok(());
         }
-        let Some(sol_asset) = asset.to_sol_asset() else {
-            return Err(format!(
-                "asset {asset} is not valid on Solana chain {self}"
-            ));
-        };
-        let sol_profile = self
-            .sol_profile()
-            .expect("Solana MakerChain always maps to SolProfileName");
-        sol_asset.mint_for_cluster(sol_profile.cluster())?;
-        Ok(())
+        if let Some(sol_profile) = self.sol_profile() {
+            let Some(sol_asset) = asset.to_sol_asset() else {
+                return Err(format!(
+                    "asset {asset} is not valid on Solana chain {self}"
+                ));
+            };
+            sol_asset.mint_for_cluster(sol_profile.cluster())?;
+            return Ok(());
+        }
+        if self.btc_profile().is_some() {
+            if !asset.is_btc() {
+                return Err(format!(
+                    "asset {asset} is not valid on Bitcoin chain {self} (only btc is allowed)"
+                ));
+            }
+            return Ok(());
+        }
+        Err(format!("unsupported chain {self}"))
     }
 
-    /// Profile maximum NOID size in micro-NOID from [`crate::params`] / [`crate::sol_params`].
+    /// Profile maximum NOID size in micro-NOID from [`crate::params`], [`crate::sol_params`],
+    /// or [`crate::btc_params`].
     pub fn profile_max_noid_micro(self) -> Option<u64> {
         if let Some(p) = self.eth_profile() {
             p.gates().max_noid_micro
-        } else {
-            let sp = self
-                .sol_profile()
-                .expect("MakerChain is either ETH or SOL");
+        } else if let Some(sp) = self.sol_profile() {
             Some(sp.gates().max_noid_micro)
+        } else {
+            let bp = self
+                .btc_profile()
+                .expect("MakerChain is ETH, SOL, or BTC");
+            Some(bp.gates().max_noid_micro)
         }
     }
 
-    /// Profile maximum quote-asset units from [`crate::params`] / [`crate::sol_params`]
-    /// (including `v0.3.0` ERC-20 `max_usdt_units` / `max_usdc_units` caps).
+    /// Profile maximum quote-asset units from [`crate::params`], [`crate::sol_params`], or
+    /// [`crate::btc_params`] (including `v0.3.0` ERC-20 `max_usdt_units`/`max_usdc_units` and
+    /// Bitcoin `max_lock_sats` caps).
     pub fn profile_max_quote_units(self, asset: MakerAsset) -> Option<u128> {
         if let Some(p) = self.eth_profile() {
             let gates = p.gates();
@@ -304,25 +372,36 @@ impl MakerChain {
                 MakerAsset::Eth => gates.max_eth_wei,
                 MakerAsset::Usdt => gates.max_usdt_units,
                 MakerAsset::Usdc => gates.max_usdc_units,
-                MakerAsset::Sol => Some(0),
+                MakerAsset::Sol | MakerAsset::Btc => Some(0),
             }
-        } else {
-            let sp = self
-                .sol_profile()
-                .expect("MakerChain is either ETH or SOL");
+        } else if let Some(sp) = self.sol_profile() {
             let gates = sp.gates();
             match asset {
                 MakerAsset::Sol => Some(u128::from(gates.max_sol_lamports)),
                 MakerAsset::Usdt | MakerAsset::Usdc => Some(u128::from(gates.max_spl_units)),
-                MakerAsset::Eth => Some(0),
+                MakerAsset::Eth | MakerAsset::Btc => Some(0),
+            }
+        } else {
+            let bp = self
+                .btc_profile()
+                .expect("MakerChain is ETH, SOL, or BTC");
+            match asset {
+                MakerAsset::Btc => Some(u128::from(bp.gates().max_lock_sats)),
+                MakerAsset::Eth | MakerAsset::Usdt | MakerAsset::Usdc | MakerAsset::Sol => Some(0),
             }
         }
     }
 
-    /// Minimum quote-asset units (dust / rent-exemption floor).
+    /// Minimum quote-asset units (dust / rent-exemption / BTC `min_lock_sats` floor).
     pub fn min_quote_units(self, asset: MakerAsset) -> u128 {
         if self.is_sol() && asset == MakerAsset::Sol {
             u128::from(SOLANA_RENT_EXEMPT_ZERO_BYTES)
+        } else if let Some(bp) = self.btc_profile() {
+            if asset == MakerAsset::Btc {
+                u128::from(bp.gates().min_lock_sats)
+            } else {
+                1
+            }
         } else {
             1
         }
@@ -346,8 +425,10 @@ impl FromStr for MakerChain {
             "sol-mainnet" => Ok(MakerChain::SolMainnet),
             "sol-devnet" => Ok(MakerChain::SolDevnet),
             "sol-rehearsal" => Ok(MakerChain::SolRehearsal),
+            "btc-signet" => Ok(MakerChain::BtcSignet),
+            "btc-mainnet" => Ok(MakerChain::BtcMainnet),
             other => Err(format!(
-                "unknown maker chain {other:?} (expected eth-mainnet, eth-sepolia, eth-rehearsal, sol-mainnet, sol-devnet, or sol-rehearsal)"
+                "unknown maker chain {other:?} (expected eth-mainnet, eth-sepolia, eth-rehearsal, sol-mainnet, sol-devnet, sol-rehearsal, btc-signet, or btc-mainnet)"
             )),
         }
     }
@@ -392,6 +473,10 @@ impl MarketConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(btc_profile) = self.chain.btc_profile() {
+            ensure_profile_enabled(btc_profile)
+                .map_err(|e| format!("market {}/{}: FAIL-CLOSED: {e}", self.chain, self.asset))?;
+        }
         self.chain.validate_asset(self.asset)?;
         if !(10..=5_000).contains(&self.base_spread_bps) {
             return Err(format!(
@@ -689,7 +774,7 @@ impl MakerRiskLimits {
         let any_mainnet_enabled = markets.iter().any(|m| m.enabled && m.chain.is_mainnet());
         if any_mainnet_enabled && !self.require_dual_rpc {
             return Err(
-                "risk.require_dual_rpc must be true whenever any enabled market targets eth-mainnet or sol-mainnet"
+                "risk.require_dual_rpc must be true whenever any enabled market targets eth-mainnet, sol-mainnet, or btc-mainnet"
                     .to_string(),
             );
         }
@@ -715,7 +800,47 @@ impl MakerRiskLimits {
             }
         }
 
+        let any_btc_mainnet = markets.iter().any(|m| m.chain == MakerChain::BtcMainnet);
+        if any_btc_mainnet && !BTC_MAINNET_ENABLED {
+            return Err(
+                "btc-mainnet market is FAIL-CLOSED: btc_params::BTC_MAINNET_ENABLED is false (refusing mainnet until equiv/zkvm is upgraded and live signet verification completes)"
+                    .to_string(),
+            );
+        }
+
         Ok(())
+    }
+}
+
+/// Strictly validate and normalize a 33-byte compressed secp256k1 Bitcoin public key (66 lowercase hex).
+pub fn validate_btc_pubkey(label: &str, raw: &str) -> Result<String, String> {
+    if raw.trim() != raw || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "{label}: compressed BTC pubkey must not contain leading/trailing whitespace or control characters"
+        ));
+    }
+    let pk = btckey::parse_pubkey(raw).map_err(|e| format!("{label}: {e}"))?;
+    Ok(btckey::pubkey_hex(&pk))
+}
+
+/// Strictly validate and normalize a Bitcoin SegWit Bech32/Bech32m address (`tb1...` on Signet,
+/// `bc1...` on Mainnet), returning `(network, canonical_lowercase_address)`.
+pub fn validate_btc_address(label: &str, raw: &str) -> Result<(BtcNetwork, String), String> {
+    let (network, _ver, _prog) =
+        btckey::decode_segwit_address(raw).map_err(|e| format!("{label}: {e}"))?;
+    match network {
+        BtcNetwork::Signet => Ok((network, raw.to_ascii_lowercase())),
+        BtcNetwork::Mainnet => {
+            if !BTC_MAINNET_ENABLED {
+                return Err(format!(
+                    "{label}: mainnet Bitcoin address (bc1...) is FAIL-CLOSED while BTC_MAINNET_ENABLED = false"
+                ));
+            }
+            Ok((network, raw.to_ascii_lowercase()))
+        }
+        BtcNetwork::Regtest => Err(format!(
+            "{label}: regtest Bitcoin address (bcrt1...) is not valid for maker configs (expected Signet tb1...)"
+        )),
     }
 }
 
@@ -741,6 +866,12 @@ pub struct MakerConfig {
     pub quote_ttl_secs: u64,
     #[serde(default = "default_max_consecutive_errors")]
     pub max_consecutive_errors: u32,
+    /// Optional 33-byte compressed secp256k1 Bitcoin public key (66 hex chars) for BTC HTLC swaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_pubkey: Option<String>,
+    /// Optional Bitcoin SegWit Bech32/Bech32m address (`tb1...` on Signet) for BTC metadata/payouts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_address: Option<String>,
 }
 
 impl MakerConfig {
@@ -789,6 +920,8 @@ impl MakerConfig {
             markets,
             quote_ttl_secs: DEFAULT_QUOTE_TTL_SECS,
             max_consecutive_errors: DEFAULT_MAX_CONSECUTIVE_ERRORS,
+            btc_pubkey: None,
+            btc_address: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -797,6 +930,22 @@ impl MakerConfig {
     /// Default fee floor used by `maker init` when not overridden (`26,500 μNOID`, 8x occupancy).
     pub const fn default_max_fee_micronoid() -> u64 {
         MIN_CONTINUING_PAYMENT_FEE_MAX_OCCUPANCY
+    }
+
+    /// Return the normalized 66-char lowercase hex BTC compressed pubkey if configured.
+    pub fn normalized_btc_pubkey(&self) -> Result<Option<String>, String> {
+        match &self.btc_pubkey {
+            Some(raw) => validate_btc_pubkey("btc_pubkey", raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Return the normalized lowercase Bech32/Bech32m BTC address if configured.
+    pub fn normalized_btc_address(&self) -> Result<Option<String>, String> {
+        match &self.btc_address {
+            Some(raw) => validate_btc_address("btc_address", raw).map(|(_, addr)| Some(addr)),
+            None => Ok(None),
+        }
     }
 
     /// Validate every schema, protocol-vault, risk-limit, and market invariant fail-closed.
@@ -835,6 +984,26 @@ impl MakerConfig {
             }
         }
         self.risk.validate(&self.mm_vault, &self.markets)?;
+
+        if let Some(raw_pk) = &self.btc_pubkey {
+            let _ = validate_btc_pubkey("btc_pubkey", raw_pk)?;
+        }
+        if let Some(raw_addr) = &self.btc_address {
+            let (addr_net, _) = validate_btc_address("btc_address", raw_addr)?;
+            for market in &self.markets {
+                if let Some(bp) = market.chain.btc_profile() {
+                    if bp.network() != addr_net {
+                        return Err(format!(
+                            "btc_address network {} does not match configured Bitcoin chain {} (expected {})",
+                            addr_net,
+                            market.chain,
+                            bp.network()
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(vault_params)
     }
 
@@ -897,10 +1066,215 @@ impl MakerConfig {
                 match m.asset {
                     MakerAsset::Eth => has_native = true,
                     MakerAsset::Usdt | MakerAsset::Usdc => has_erc20 = true,
-                    MakerAsset::Sol => {}
+                    MakerAsset::Sol | MakerAsset::Btc => {}
                 }
             }
         }
         (has_native, has_erc20)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::btc_params::{BTC_MAINNET, BTC_SIGNET};
+
+    const SPEND_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const RECOV_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const PUB_G: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    fn sample_btc_signet_cfg() -> MakerConfig {
+        MakerConfig::default_single_market(
+            MakerChain::BtcSignet,
+            MakerAsset::Btc,
+            SPEND_HEX.to_string(),
+            RECOV_HEX.to_string(),
+            None,
+            300_000,
+            2_880,
+            100_000_000,
+            20_000_000,
+            26_500,
+            1_000_000,
+            300_000 + 2_880 * 30,
+            26_500,
+            100_000_000,
+        )
+        .expect("btc-signet default config valid")
+    }
+
+    #[test]
+    fn btc_asset_and_chain_metadata_and_caps_match_btc_params() {
+        assert_eq!(MakerAsset::Btc.as_str(), "btc");
+        assert_eq!(MakerAsset::Btc.symbol(), "BTC");
+        assert_eq!(MakerAsset::Btc.decimals(), 8);
+        assert_eq!(MakerAsset::Btc.unit_scale(), 100_000_000);
+        assert!(MakerAsset::Btc.is_btc());
+        assert!(!MakerAsset::Btc.is_stablecoin());
+        assert_eq!(MakerAsset::Btc.to_eth_asset(), None);
+        assert_eq!(MakerAsset::Btc.to_sol_asset(), None);
+        assert_eq!(MakerAsset::from_str("btc").unwrap(), MakerAsset::Btc);
+        assert_eq!(MakerAsset::from_str("BTC").unwrap(), MakerAsset::Btc);
+
+        assert_eq!(MakerChain::BtcSignet.as_str(), "btc-signet");
+        assert_eq!(MakerChain::BtcSignet.chain_code(), "btc");
+        assert_eq!(MakerChain::BtcSignet.network(), "signet");
+        assert!(MakerChain::BtcSignet.is_btc());
+        assert!(!MakerChain::BtcSignet.is_mainnet());
+        assert_eq!(MakerChain::BtcSignet.default_asset(), MakerAsset::Btc);
+        assert_eq!(
+            MakerChain::BtcSignet.profile_max_noid_micro(),
+            Some(BTC_SIGNET.max_noid_micro)
+        );
+        assert_eq!(
+            MakerChain::BtcSignet.profile_max_quote_units(MakerAsset::Btc),
+            Some(u128::from(BTC_SIGNET.max_lock_sats))
+        );
+        assert_eq!(
+            MakerChain::BtcSignet.min_quote_units(MakerAsset::Btc),
+            u128::from(BTC_SIGNET.min_lock_sats)
+        );
+
+        assert_eq!(MakerChain::BtcMainnet.as_str(), "btc-mainnet");
+        assert_eq!(MakerChain::BtcMainnet.chain_code(), "btc");
+        assert_eq!(MakerChain::BtcMainnet.network(), "mainnet");
+        assert!(MakerChain::BtcMainnet.is_btc());
+        assert!(MakerChain::BtcMainnet.is_mainnet());
+        assert_eq!(MakerChain::BtcMainnet.default_asset(), MakerAsset::Btc);
+        assert_eq!(
+            MakerChain::BtcMainnet.profile_max_noid_micro(),
+            Some(BTC_MAINNET.max_noid_micro)
+        );
+        assert_eq!(
+            MakerChain::BtcMainnet.profile_max_quote_units(MakerAsset::Btc),
+            Some(u128::from(BTC_MAINNET.max_lock_sats))
+        );
+        assert_eq!(
+            MakerChain::BtcMainnet.min_quote_units(MakerAsset::Btc),
+            u128::from(BTC_MAINNET.min_lock_sats)
+        );
+    }
+
+    #[test]
+    fn btc_mainnet_fails_closed_and_cross_chain_assets_rejected() {
+        assert!(!BTC_MAINNET_ENABLED, "BTC_MAINNET_ENABLED must remain false");
+        let err = MakerConfig::default_single_market(
+            MakerChain::BtcMainnet,
+            MakerAsset::Btc,
+            SPEND_HEX.to_string(),
+            RECOV_HEX.to_string(),
+            None,
+            300_000,
+            2_880,
+            100_000_000,
+            20_000_000,
+            26_500,
+            1_000_000,
+            300_000 + 2_880 * 30,
+            26_500,
+            100_000_000,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("FAIL-CLOSED") && err.contains("BTC_MAINNET_ENABLED"),
+            "{err}"
+        );
+
+        // Even a disabled btc-mainnet market fails closed in config.validate()!
+        let mut disabled_mainnet = sample_btc_signet_cfg();
+        disabled_mainnet.markets[0].chain = MakerChain::BtcMainnet;
+        disabled_mainnet.markets[0].enabled = false;
+        disabled_mainnet.risk.require_dual_rpc = true;
+        assert!(disabled_mainnet
+            .validate()
+            .unwrap_err()
+            .contains("BTC_MAINNET_ENABLED"));
+
+        // Non-BTC assets rejected on BTC chains.
+        for bad_asset in [
+            MakerAsset::Eth,
+            MakerAsset::Sol,
+            MakerAsset::Usdt,
+            MakerAsset::Usdc,
+        ] {
+            assert!(MakerChain::BtcSignet.validate_asset(bad_asset).is_err());
+            assert!(MakerChain::BtcMainnet.validate_asset(bad_asset).is_err());
+        }
+        // BTC rejected on all ETH and SOL chains.
+        for non_btc in [
+            MakerChain::EthMainnet,
+            MakerChain::EthSepolia,
+            MakerChain::EthRehearsal,
+            MakerChain::SolMainnet,
+            MakerChain::SolDevnet,
+            MakerChain::SolRehearsal,
+        ] {
+            assert!(non_btc.validate_asset(MakerAsset::Btc).is_err());
+        }
+    }
+
+    #[test]
+    fn btc_pubkey_and_address_validation_and_backwards_compat() {
+        let mut cfg = sample_btc_signet_cfg();
+        let signet_p2wpkh = btckey::encode_p2wpkh_address(&[0x11; 20], BtcNetwork::Signet);
+        let signet_p2wsh = btckey::encode_p2wsh_address(&[0x22; 32], BtcNetwork::Signet);
+        let mainnet_p2wpkh = btckey::encode_p2wpkh_address(&[0x11; 20], BtcNetwork::Mainnet);
+        let regtest_p2wpkh = btckey::encode_p2wpkh_address(&[0x11; 20], BtcNetwork::Regtest);
+
+        cfg.btc_pubkey = Some(PUB_G.to_string());
+        cfg.btc_address = Some(signet_p2wpkh.clone());
+        assert!(cfg.validate().is_ok());
+
+        cfg.btc_address = Some(signet_p2wsh);
+        assert!(cfg.validate().is_ok());
+
+        // Reject mainnet bc1... address while BTC_MAINNET_ENABLED = false
+        cfg.btc_address = Some(mainnet_p2wpkh);
+        assert!(cfg.validate().unwrap_err().contains("FAIL-CLOSED"));
+
+        // Reject regtest bcrt1... address
+        cfg.btc_address = Some(regtest_p2wpkh);
+        assert!(cfg.validate().unwrap_err().contains("regtest"));
+
+        // Reject legacy address and invalid checksum
+        cfg.btc_address = Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string());
+        assert!(cfg.validate().unwrap_err().contains("legacy"));
+        let mut bad_cs = signet_p2wpkh;
+        let last = bad_cs.pop().unwrap();
+        bad_cs.push(if last == 'q' { 'p' } else { 'q' });
+        cfg.btc_address = Some(bad_cs);
+        assert!(cfg.validate().unwrap_err().contains("checksum"));
+
+        // Reject invalid / off-curve pubkey
+        cfg.btc_address = None;
+        cfg.btc_pubkey = Some("04".to_string() + &"11".repeat(32));
+        assert!(cfg.validate().is_err());
+        // x = 5 is not on secp256k1 (5^3 + 7 = 132 is a quadratic non-residue mod p)
+        cfg.btc_pubkey = Some(format!("02{:064x}", 5u64));
+        assert!(cfg.validate().unwrap_err().contains("secp256k1"));
+
+        // Backwards compatibility: existing ETH JSON without btc_pubkey / btc_address loads cleanly.
+        let legacy_eth_cfg = MakerConfig::default_single_market(
+            MakerChain::EthSepolia,
+            MakerAsset::Eth,
+            SPEND_HEX.to_string(),
+            RECOV_HEX.to_string(),
+            None,
+            300_000,
+            2_880,
+            100_000_000,
+            20_000_000,
+            26_500,
+            1_000_000,
+            300_000 + 2_880 * 30,
+            26_500,
+            100_000_000,
+        )
+        .unwrap();
+        let json_str = serde_json::to_string(&legacy_eth_cfg).unwrap();
+        assert!(!json_str.contains("btc_pubkey"));
+        assert!(!json_str.contains("btc_address"));
+        let roundtrip: MakerConfig = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(roundtrip, legacy_eth_cfg);
     }
 }

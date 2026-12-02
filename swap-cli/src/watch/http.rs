@@ -65,15 +65,17 @@ pub(crate) fn redact_url_for_error(url: &str) -> String {
     if host_port.is_empty() {
         return "<redacted-url>".into();
     }
-    // Validate host[:port] syntax strictly so malformed `user:SECRET/path` or `host:APIKEY`
-    // never echoes a secret in place of a hostname/port.
+    // Validate host[:port] syntax strictly so malformed `user:SECRET/path`, `host:APIKEY`,
+    // or out-of-range numeric `user:99999999/path` never echoes a secret in place of host/port.
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    };
     let valid_host_port = if let Some(inner) = host_port.strip_prefix('[') {
         match inner.split_once(']') {
             Some((h, after)) if h.parse::<Ipv6Addr>().is_ok() => {
-                after.is_empty()
-                    || after
-                        .strip_prefix(':')
-                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                after.is_empty() || after.strip_prefix(':').is_some_and(valid_port)
             }
             _ => false,
         }
@@ -81,7 +83,7 @@ pub(crate) fn redact_url_for_error(url: &str) -> String {
         false
     } else {
         let (h, p_ok) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            Some((h, p)) => (h, valid_port(p)),
             None => (host_port, true),
         };
         !h.is_empty()
@@ -814,6 +816,10 @@ mod tests {
         assert_eq!(redact_url_for_error("https://user:pass@/"), "<redacted-url>");
         assert_eq!(redact_url_for_error("://SECRET/path"), "<redacted-url>");
         assert_eq!(redact_url_for_error("https://rpc.example.com\\v2\\APIKEY"), "https://rpc.example.com");
+        assert_eq!(redact_url_for_error("https://user:99999999/signet/api"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://user:0/signet/api"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://user:+80/signet/api"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://[::1]:99999999/signet/api"), "<redacted-url>");
     }
 
     #[test]

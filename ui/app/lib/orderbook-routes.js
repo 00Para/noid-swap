@@ -40,9 +40,9 @@ const RAW_PATH_RE = /(?:^|[\s(['":;])(?:\/[^\s)'"\]]{2,}|\\\\[^\s)'"\]]+|[A-Za-z
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
 
 const SNAPSHOT_QUERY_KEYS = new Set(["chain", "network", "asset", "warn_bps"]);
-const SNAPSHOT_CHAINS = new Set(["eth", "sol"]);
-const SNAPSHOT_NETWORKS = new Set(["mainnet", "sepolia", "devnet", "localnet"]);
-const SNAPSHOT_ASSETS = new Set(["ETH", "USDT", "USDC", "SOL"]);
+const SNAPSHOT_CHAINS = new Set(["eth", "sol", "btc"]);
+const SNAPSHOT_NETWORKS = new Set(["mainnet", "sepolia", "devnet", "localnet", "signet", "regtest"]);
+const SNAPSHOT_ASSETS = new Set(["ETH", "USDT", "USDC", "SOL", "BTC"]);
 const INGEST_BODY_KEYS = new Set(["event", "events"]);
 const PREVIEW_BODY_KEYS = new Set([
   "side",
@@ -54,6 +54,8 @@ const PREVIEW_BODY_KEYS = new Set([
   "min_noid_micro",
   "maker_noid",
   "maker_quote_addr",
+  "btc_pubkey",
+  "btc_address",
   "contract_version",
   "invite",
   "note",
@@ -245,10 +247,12 @@ async function resolveSnapshotRefPrice(marketRef, { chain, network, asset, now }
   // Unwrap `marketfetch` `{ state, ref }` shape if present.
   const refObj = raw.ref && typeof raw.ref === "object" ? raw.ref : raw;
   const solUsd = raw.solUsd !== undefined ? raw.solUsd : refObj.sol_usd;
+  const btcUsd = raw.btcUsd !== undefined ? raw.btcUsd : refObj.btc_usd;
   const computed = ob.refPriceFromMarketRef(refObj, {
     asset,
     nowMs: now * 1000,
     ...(solUsd !== undefined ? { solUsd } : {}),
+    ...(btcUsd !== undefined ? { btcUsd } : {}),
   });
   if (!computed.ok || computed.stale) return null;
   return computed.refPriceScaled;
@@ -260,8 +264,9 @@ const MAKER_STALE_AFTER_S = 600;
 const MAKER_MAX_QUOTES = 256;
 const MAKER_MAX_WITHDRAWS = 256;
 const MAKER_MAX_HALT_REASONS = 64;
+const MAKER_POSITIVE_INT_RE = /^[1-9][0-9]{0,39}$/;
 const MAKER_FORBIDDEN_SECRET_KEY_RE =
-  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key/i;
+  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key|btc[_-]?key|eth[_-]?key|sol[_-]?key|seed[_-]?hex|seedhex|revealed[_-]?secret/i;
 
 function hasUnsafeMakerValueDeep(value, depth = 0) {
   if (depth > 12) return true;
@@ -296,7 +301,7 @@ function makeUnavailableMakerSnapshot(reason) {
   };
 }
 
-function projectMakerQuote(q) {
+function projectMakerQuote(q, policyOpts = {}) {
   if (!isPlainObject(q)) return null;
   const quoteId = typeof q.quote_id === "string" ? ob.sanitizeDisplayText(q.quote_id, 128) : "";
   const side = q.side === "buy-noid" || q.side === "sell-noid" ? q.side : null;
@@ -305,6 +310,47 @@ function projectMakerQuote(q) {
   const rawAsset = typeof q.asset === "string" ? q.asset.trim().toUpperCase() : "";
   const asset = SNAPSHOT_ASSETS.has(rawAsset) ? rawAsset : null;
   if (!quoteId || !side || !chain || !network || !asset) return null;
+
+  // Enforce orderbook policy fail-closed (drops btc/mainnet, sol/mainnet, non-BTC on btc, BTC on eth/sol, sol/devnet USDT).
+  const specRes = ob.resolveOrderSpec(chain, network, asset, policyOpts);
+  if (!specRes.ok) return null;
+  const { netSpec, assetSpec } = specRes;
+
+  // Strictly validate base-unit amounts (when present) as positive base-10 integer strings within profile floors & caps.
+  let noidMicroStr = null;
+  if (Object.prototype.hasOwnProperty.call(q, "noid_micro") && q.noid_micro !== undefined) {
+    if (typeof q.noid_micro !== "string" || !MAKER_POSITIVE_INT_RE.test(q.noid_micro)) return null;
+    const noidVal = BigInt(q.noid_micro);
+    if (noidVal < netSpec.minNoidMicro || noidVal > netSpec.maxNoidMicro) return null;
+    noidMicroStr = q.noid_micro;
+  }
+  let quoteUnitsStr = null;
+  if (Object.prototype.hasOwnProperty.call(q, "quote_units") && q.quote_units !== undefined) {
+    if (typeof q.quote_units !== "string" || !MAKER_POSITIVE_INT_RE.test(q.quote_units)) return null;
+    const quoteVal = BigInt(q.quote_units);
+    if (quoteVal < assetSpec.minQuoteUnits || quoteVal > assetSpec.maxQuoteUnits) return null;
+    quoteUnitsStr = q.quote_units;
+  }
+
+  const hasBtcPubkey = Object.prototype.hasOwnProperty.call(q, "btc_pubkey") && q.btc_pubkey !== undefined;
+  const hasBtcAddress = Object.prototype.hasOwnProperty.call(q, "btc_address") && q.btc_address !== undefined;
+  if (chain !== "btc" && (hasBtcPubkey || hasBtcAddress)) return null;
+
+  let btcPubkey = null;
+  let btcAddress = null;
+  if (chain === "btc") {
+    if (hasBtcPubkey) {
+      const pkRes = ob.validateBtcPubkey(q.btc_pubkey);
+      if (!pkRes.ok) return null;
+      btcPubkey = pkRes.hex;
+    }
+    if (hasBtcAddress) {
+      const addrRes = ob.validateBtcAddress(q.btc_address, network);
+      if (!addrRes.ok) return null;
+      btcAddress = addrRes.address;
+    }
+  }
+
   const out = {
     quote_id: quoteId,
     side,
@@ -312,8 +358,8 @@ function projectMakerQuote(q) {
     network,
     asset,
   };
-  if (typeof q.noid_micro === "string") out.noid_micro = ob.sanitizeDisplayText(q.noid_micro, 40);
-  if (typeof q.quote_units === "string") out.quote_units = ob.sanitizeDisplayText(q.quote_units, 40);
+  if (noidMicroStr !== null) out.noid_micro = noidMicroStr;
+  if (quoteUnitsStr !== null) out.quote_units = quoteUnitsStr;
   if (typeof q.noid_display === "string") out.noid_display = ob.sanitizeDisplayText(q.noid_display, 48);
   if (typeof q.quote_display === "string") out.quote_display = ob.sanitizeDisplayText(q.quote_display, 48);
   if (typeof q.price_scaled === "string") out.price_scaled = ob.sanitizeDisplayText(q.price_scaled, 48);
@@ -332,6 +378,8 @@ function projectMakerQuote(q) {
   if (typeof q.expires_at === "number" && Number.isSafeInteger(q.expires_at) && q.expires_at > 0) {
     out.expires_at = q.expires_at;
   }
+  if (btcPubkey) out.btc_pubkey = btcPubkey;
+  if (btcAddress) out.btc_address = btcAddress;
   return out;
 }
 
@@ -345,7 +393,7 @@ function projectMakerQuote(q) {
  * - Filters expired quotes (`expires_at <= now`) and filters quotes to `(chain, network, asset)`.
  * - Marks `stale: true` if `raw.stale === true`, `now - generated_at > 600`, or all quotes expired.
  */
-function normalizeMakerSnapshot(raw, { now, chain = null, network = null, asset = null } = {}) {
+function normalizeMakerSnapshot(raw, { now, chain = null, network = null, asset = null, policyOpts = {} } = {}) {
   if (raw === null || raw === undefined) return null;
   if (!isPlainObject(raw)) {
     return makeUnavailableMakerSnapshot("Maker quotes unavailable.");
@@ -361,27 +409,32 @@ function normalizeMakerSnapshot(raw, { now, chain = null, network = null, asset 
   const ts = typeof now === "number" && Number.isSafeInteger(now) ? now : Math.floor(Date.now() / 1000);
   const mode = doc.mode === "live" ? "live" : "dry-run";
   const simulated = typeof doc.simulated === "boolean" ? doc.simulated : mode !== "live";
+  if ((mode === "live" && simulated === true) || (mode === "dry-run" && simulated === false)) {
+    return makeUnavailableMakerSnapshot("Maker quotes snapshot rejected.");
+  }
   const halted = doc.halted === true;
   const generatedAt =
     typeof doc.generated_at === "number" && Number.isSafeInteger(doc.generated_at) && doc.generated_at > 0
       ? doc.generated_at
       : null;
 
-  const rawQuotes = Array.isArray(doc.quotes) ? doc.quotes.slice(0, MAKER_MAX_QUOTES) : [];
+  const rawQuotes = halted ? [] : Array.isArray(doc.quotes) ? doc.quotes.slice(0, MAKER_MAX_QUOTES) : [];
   const unexpiredQuotes = [];
   for (const rawQ of rawQuotes) {
-    const q = projectMakerQuote(rawQ);
+    const q = projectMakerQuote(rawQ, policyOpts);
     if (!q) continue;
     if (q.expires_at !== undefined && q.expires_at <= ts) continue;
     unexpiredQuotes.push(q);
   }
 
-  const filteredQuotes = unexpiredQuotes.filter((q) => {
-    if (chain && q.chain !== chain) return false;
-    if (network && q.network !== network) return false;
-    if (asset && q.asset !== asset) return false;
-    return true;
-  });
+  const filteredQuotes = halted
+    ? []
+    : unexpiredQuotes.filter((q) => {
+        if (chain && q.chain !== chain) return false;
+        if (network && q.network !== network) return false;
+        if (asset && q.asset !== asset) return false;
+        return true;
+      });
 
   const withdrawIds = [];
   if (Array.isArray(doc.withdraw_quote_ids)) {
@@ -532,12 +585,54 @@ function createOrderbookRoutes(opts = {}) {
             body: { ok: false, error: sanitizeErrorMessage(specRes.why), code: specRes.code },
           };
         }
+      } else if (chain === "btc" && network === "mainnet") {
+        const specRes = ob.resolveOrderSpec("btc", "mainnet", "BTC", policyOpts);
+        if (!specRes.ok) {
+          return {
+            status: 409,
+            body: { ok: false, error: sanitizeErrorMessage(specRes.why), code: specRes.code },
+          };
+        }
       } else if (chain && network) {
         const chainSpec = ob.CHAIN_SPECS[chain];
         if (!chainSpec || !(network in chainSpec.networks)) {
           return {
             status: 409,
             body: { ok: false, error: `Unsupported network "${network}" for chain "${chain}".`, code: "UNSUPPORTED_NETWORK" },
+          };
+        }
+      } else if (chain && asset) {
+        const chainSpec = ob.CHAIN_SPECS[chain];
+        const supportedOnChain =
+          chainSpec &&
+          Object.values(chainSpec.networks).some((netSpec) => asset in netSpec.assets);
+        if (!supportedOnChain) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error: `Asset "${asset}" is not supported on chain "${chain}".`,
+              code: "UNSUPPORTED_ASSET",
+            },
+          };
+        }
+      } else if (network === "signet" || network === "regtest") {
+        if (asset && asset !== "BTC") {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error: `Asset "${asset}" is not supported on btc/${network}.`,
+              code: "UNSUPPORTED_ASSET",
+            },
+          };
+        }
+      } else if (asset === "BTC" && network === "mainnet") {
+        const specRes = ob.resolveOrderSpec("btc", "mainnet", "BTC", policyOpts);
+        if (!specRes.ok) {
+          return {
+            status: 409,
+            body: { ok: false, error: sanitizeErrorMessage(specRes.why), code: specRes.code },
           };
         }
       }
@@ -573,7 +668,7 @@ function createOrderbookRoutes(opts = {}) {
       if (makerQuotes) {
         try {
           const m = await makerQuotes({ chain, network, asset, now: ts });
-          maker = normalizeMakerSnapshot(m, { now: ts, chain, network, asset });
+          maker = normalizeMakerSnapshot(m, { now: ts, chain, network, asset, policyOpts });
         } catch (err) {
           maker = makeUnavailableMakerSnapshot(err && err.message ? err.message : "Maker quotes unavailable.");
         }

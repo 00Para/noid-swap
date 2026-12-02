@@ -21,6 +21,7 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 
+use crate::btc_params::BTC_MAINNET_ENABLED;
 use crate::parano1d_ext::{read_regular_file_bounded, redact_url, sha256_hex};
 use crate::watch::exec::default_program;
 use crate::watch::http::{is_loopback_http, HttpUrl};
@@ -157,6 +158,8 @@ pub struct ReferencePrices {
     pub noid_usd: PricePair,
     pub eth_usd: Option<PricePair>,
     pub sol_usd: Option<PricePair>,
+    #[serde(default)]
+    pub btc_usd: Option<PricePair>,
     pub usdt_usd: PricePair,
     pub usdc_usd: PricePair,
     /// `true` if `usdt_usd` / `usdtusd` was explicitly present in the feed (not defaulted to `$1.00`).
@@ -171,11 +174,12 @@ pub struct ReferencePrices {
 }
 
 impl ReferencePrices {
-    /// Lookup the USD `PricePair` for a quote asset (`None` only if optional `eth_usd`/`sol_usd` was omitted).
+    /// Lookup the USD `PricePair` for a quote asset (`None` only if optional `eth_usd`/`sol_usd`/`btc_usd` was omitted).
     pub fn quote_asset_usd(&self, asset: MakerAsset) -> Option<PricePair> {
         match asset {
             MakerAsset::Eth => self.eth_usd,
             MakerAsset::Sol => self.sol_usd,
+            MakerAsset::Btc => self.btc_usd,
             MakerAsset::Usdt => Some(self.usdt_usd),
             MakerAsset::Usdc => Some(self.usdc_usd),
         }
@@ -520,6 +524,7 @@ pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String>
             "noid_usd",
             "eth_usd",
             "sol_usd",
+            "btc_usd",
             "usdt_usd",
             "usdc_usd",
         ];
@@ -552,6 +557,10 @@ pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String>
             None | Some(Value::Null) => None,
             Some(v) => Some(parse_pair_object("sol_usd", v)?),
         };
+        let btc_usd = match obj.get("btc_usd") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_pair_object("btc_usd", v)?),
+        };
         let (usdt_usd, usdt_usd_observed) = match obj.get("usdt_usd") {
             None | Some(Value::Null) => (PricePair::usd_peg(), false),
             Some(v) => (parse_pair_object("usdt_usd", v)?, true),
@@ -567,6 +576,7 @@ pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String>
             noid_usd,
             eth_usd,
             sol_usd,
+            btc_usd,
             usdt_usd,
             usdc_usd,
             usdt_usd_observed,
@@ -604,6 +614,7 @@ pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String>
             noid_usd: PricePair::new(t.bid_e8, t.ask_e8)?,
             eth_usd: None,
             sol_usd: None,
+            btc_usd: None,
             usdt_usd: PricePair::usd_peg(),
             usdc_usd: PricePair::usd_peg(),
             usdt_usd_observed: false,
@@ -676,6 +687,13 @@ pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String>
         }
         None => None,
     };
+    let btc_usd = match find_ticker(&[("btcusdt", true), ("btc_usdt", true), ("btcusd", false)])? {
+        Some((t, is_usdt)) => {
+            track_at(t.at);
+            Some(convert_if_usdt(&t, is_usdt)?)
+        }
+        None => None,
+    };
     let (usdc_usd, usdc_usd_observed) = match find_ticker(&[
         ("usdcusd", false),
         ("usdcusdt", true),
@@ -695,6 +713,7 @@ pub fn parse_safetrade_prices_json(raw: &str) -> Result<ReferencePrices, String>
         noid_usd,
         eth_usd,
         sol_usd,
+        btc_usd,
         usdt_usd,
         usdc_usd,
         usdt_usd_observed,
@@ -1140,7 +1159,7 @@ pub struct QuoteLevel {
     pub skew_bps: i32,
     /// Exact NOID leg quantity in micro-NOID (`1e6 = 1 NOID`).
     pub noid_micro: u64,
-    /// Exact quote-asset leg quantity in base units (wei / lamports / 1e6 stablecoin units).
+    /// Exact quote-asset leg quantity in base units (wei / lamports / satoshis / 1e6 stablecoin units).
     pub quote_units: u128,
     /// `true` if the tier was clamped down to obey risk, `mm_vault`, or profile caps.
     pub clamped: bool,
@@ -1157,6 +1176,7 @@ pub struct LadderContext<'a> {
     pub last_noid_mid_e8: Option<u128>,
     pub last_eth_mid_e8: Option<u128>,
     pub last_sol_mid_e8: Option<u128>,
+    pub last_btc_mid_e8: Option<u128>,
     pub current_noid_inventory_micro: u64,
     pub current_open_noid_micro: u64,
     pub vault_remaining_budget_micronoid: u64,
@@ -1248,6 +1268,11 @@ pub fn validate_price_breakers(ctx: &LadderContext<'_>) -> Result<(), Vec<String
             breakers.push(format!("invalid sol_usd price book: {e}"));
         }
     }
+    if let Some(btc) = feed.btc_usd {
+        if let Err(e) = btc.validate() {
+            breakers.push(format!("invalid btc_usd price book: {e}"));
+        }
+    }
     if let Err(e) = feed.usdt_usd.validate() {
         breakers.push(format!("invalid usdt_usd price book: {e}"));
     }
@@ -1309,6 +1334,7 @@ pub fn validate_price_breakers(ctx: &LadderContext<'_>) -> Result<(), Vec<String
     };
     let need_eth = active_market_uses(MakerAsset::Eth);
     let need_sol = active_market_uses(MakerAsset::Sol);
+    let need_btc = active_market_uses(MakerAsset::Btc);
     let need_usdt = active_market_uses(MakerAsset::Usdt);
     let need_usdc = active_market_uses(MakerAsset::Usdc);
 
@@ -1339,6 +1365,22 @@ pub fn validate_price_breakers(ctx: &LadderContext<'_>) -> Result<(), Vec<String
                     ));
                 }
                 Err(e) => breakers.push(format!("invalid sol_usd spread: {e}")),
+                _ => {}
+            },
+            Some(_) => {}
+        }
+    }
+    if need_btc {
+        match feed.btc_usd {
+            None => breakers.push("missing btc_usd reference price for enabled BTC market".to_string()),
+            Some(btc) if btc.validate().is_ok() => match btc.spread_bps() {
+                Ok(bps) if bps > limits.max_ref_spread_bps => {
+                    breakers.push(format!(
+                        "reference spread breaker tripped on btc_usd: spread {bps} bps > max_ref_spread_bps {} bps",
+                        limits.max_ref_spread_bps
+                    ));
+                }
+                Err(e) => breakers.push(format!("invalid btc_usd spread: {e}")),
                 _ => {}
             },
             Some(_) => {}
@@ -1396,6 +1438,17 @@ pub fn validate_price_breakers(ctx: &LadderContext<'_>) -> Result<(), Vec<String
                 "sol_usd",
                 ctx.last_sol_mid_e8,
                 sol.mid_e8(),
+                limits.max_price_jump_bps,
+                &mut breakers,
+            );
+        }
+    }
+    if need_btc {
+        if let Some(btc) = feed.btc_usd.filter(|p| p.validate().is_ok()) {
+            check_flash_jump(
+                "btc_usd",
+                ctx.last_btc_mid_e8,
+                btc.mid_e8(),
                 limits.max_price_jump_bps,
                 &mut breakers,
             );
@@ -1549,6 +1602,11 @@ pub fn compute_quote_ladder_detailed(
     for market in &ctx.config.markets {
         if !market.enabled || ctx.disabled_chains.contains(&market.chain) {
             continue;
+        }
+        if market.chain == MakerChain::BtcMainnet && !BTC_MAINNET_ENABLED {
+            return Err(vec![
+                "btc-mainnet market is FAIL-CLOSED: BTC_MAINNET_ENABLED = false".to_string(),
+            ]);
         }
         if market.asset == MakerAsset::Usdt && !ctx.prices.usdt_usd_observed {
             warnings.push(format!(
@@ -1766,4 +1824,224 @@ pub fn compute_quote_ladder_detailed(
 /// Convenience helper for loading a fixture file directly into [`ReferencePrices`].
 pub fn load_price_fixture(path: &Path) -> Result<ReferencePrices, String> {
     FixturePriceFeed::from_file(path).fetch()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::btc_params::BTC_SIGNET;
+
+    const SPEND_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const RECOV_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const NOW: u64 = 1_760_000_000;
+
+    fn btc_signet_cfg() -> MakerConfig {
+        MakerConfig::default_single_market(
+            MakerChain::BtcSignet,
+            MakerAsset::Btc,
+            SPEND_HEX.to_string(),
+            RECOV_HEX.to_string(),
+            None,
+            300_000,
+            2_880,
+            100_000_000,
+            20_000_000,
+            26_500,
+            1_000_000,
+            300_000 + 2_880 * 30,
+            26_500,
+            100_000_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn btc_prices_parse_structured_and_safetrade_v2_with_usdt_conversion() {
+        let s1 = r#"{
+            "observed_at": 1760000000,
+            "venue": "safetrade",
+            "noid_usd": { "bid": "0.50", "ask": "0.502" },
+            "btc_usd": { "bid": "95000.00", "ask": "95050.25" },
+            "usdt_usd": { "bid": "0.9998", "ask": "1.0002" }
+        }"#;
+        let p1 = parse_safetrade_prices_json(s1).unwrap();
+        let btc = p1.btc_usd.expect("btc_usd parsed");
+        assert_eq!(btc.bid_e8, 9_500_000_000_000);
+        assert_eq!(btc.ask_e8, 9_505_025_000_000);
+        assert_eq!(p1.quote_asset_usd(MakerAsset::Btc), Some(btc));
+
+        // SafeTrade v2 multi-ticker map with btcusdt + usdtusd conversion
+        let s2 = r#"{
+            "noidusdt": { "at": 1760000000, "ticker": { "buy": "0.50", "sell": "0.502" } },
+            "btcusdt":  { "at": 1759999990, "ticker": { "buy": "100000.00", "sell": "100100.00" } },
+            "usdtusd":  { "at": 1760000000, "ticker": { "buy": "0.9900", "sell": "1.0000" } }
+        }"#;
+        let p2 = parse_safetrade_prices_json(s2).unwrap();
+        assert_eq!(p2.observed_at, 1_759_999_990);
+        assert_eq!(p2.max_observed_at, 1_760_000_000);
+        let btc2 = p2.btc_usd.expect("btcusdt parsed");
+        // Conservative USDT->USD conversion: bid = 100000 * 0.99 = 99000, ask = 100100 * 1.00 = 100100
+        assert_eq!(btc2.bid_e8, 9_900_000_000_000);
+        assert_eq!(btc2.ask_e8, 10_010_000_000_000);
+    }
+
+    #[test]
+    fn btc_signet_satoshi_rounding_and_caps_exact_integer() {
+        let mut cfg = btc_signet_cfg();
+        cfg.markets[0].tiers_usd_cents = vec![1_000, 2_500]; // $10, $25
+        cfg.markets[0].skew_bps_per_10pct = 0; // isolate pure spread + integer rounding
+        cfg.validate().unwrap();
+
+        // NOID = $1.00, BTC = $100,000 => 10 NOID = $10 = 10,000 sats; 20 NOID cap = $20 = 20,000 sats
+        let prices = ReferencePrices {
+            observed_at: NOW - 5,
+            max_observed_at: NOW - 5,
+            venue: "safetrade".to_string(),
+            noid_usd: PricePair::new(100_000_000, 100_000_000).unwrap(),
+            eth_usd: None,
+            sol_usd: None,
+            btc_usd: Some(PricePair::new(10_000_000_000_000, 10_010_000_000_000).unwrap()),
+            usdt_usd: PricePair::usd_peg(),
+            usdc_usd: PricePair::usd_peg(),
+            usdt_usd_observed: true,
+            usdc_usd_observed: true,
+            usdt_quoted_without_usd_peg: false,
+        };
+        let ctx = LadderContext {
+            config: &cfg,
+            prices: &prices,
+            now_unix: NOW,
+            last_noid_mid_e8: None,
+            last_eth_mid_e8: None,
+            last_sol_mid_e8: None,
+            last_btc_mid_e8: None,
+            current_noid_inventory_micro: 100_000_000,
+            current_open_noid_micro: 0,
+            vault_remaining_budget_micronoid: 100_000_000,
+            vault_balance_micronoid: 101_000_000,
+            disabled_chains: &[],
+            disable_sell_noid: false,
+        };
+
+        let out = compute_quote_ladder_detailed(&ctx).unwrap();
+        let buys: Vec<_> = out.quotes.iter().filter(|q| q.side == QuoteSide::BuyNoid).collect();
+        let sells: Vec<_> = out.quotes.iter().filter(|q| q.side == QuoteSide::SellNoid).collect();
+        assert_eq!(buys.len(), 2, "expected 2 buy-noid tiers");
+        assert_eq!(sells.len(), 2, "expected 2 sell-noid tiers");
+
+        let btc_pair = prices.btc_usd.unwrap();
+        for b in &buys {
+            assert!(b.noid_micro <= BTC_SIGNET.max_noid_micro);
+            assert!(b.quote_units >= u128::from(BTC_SIGNET.min_lock_sats));
+            assert!(b.quote_units <= u128::from(BTC_SIGNET.max_lock_sats));
+            // BuyNoid rounds sats DOWN (floor): quote_units * btc_ask <= noid_micro * 100 * eff_price
+            assert!(
+                b.quote_units * btc_pair.ask_e8 <= u128::from(b.noid_micro) * 100u128 * b.noid_usd_price_e8
+            );
+            assert!(
+                (b.quote_units + 1) * btc_pair.ask_e8 > u128::from(b.noid_micro) * 100u128 * b.noid_usd_price_e8
+            );
+        }
+        for s in &sells {
+            assert!(s.noid_micro <= BTC_SIGNET.max_noid_micro);
+            assert!(s.quote_units >= u128::from(BTC_SIGNET.min_lock_sats));
+            assert!(s.quote_units <= u128::from(BTC_SIGNET.max_lock_sats));
+            // SellNoid rounds sats UP (ceil): quote_units * btc_bid >= noid_micro * 100 * eff_price
+            assert!(
+                s.quote_units * btc_pair.bid_e8 >= u128::from(s.noid_micro) * 100u128 * s.noid_usd_price_e8
+            );
+            assert!(
+                (s.quote_units - 1) * btc_pair.bid_e8 < u128::from(s.noid_micro) * 100u128 * s.noid_usd_price_e8
+            );
+        }
+        // Tier 1 ($25 at $1 NOID) clamps down to BTC_SIGNET.max_noid_micro (20_000_000)
+        assert_eq!(buys[1].noid_micro, BTC_SIGNET.max_noid_micro);
+        assert!(buys[1].clamped);
+
+        // High NOID price ($500) forces clamping to BTC_SIGNET.max_lock_sats (2_000_000 sats = 0.02 BTC)
+        let mut high_prices = prices.clone();
+        high_prices.noid_usd = PricePair::new(50_000_000_000, 50_000_000_000).unwrap();
+        let mut high_cfg = cfg.clone();
+        high_cfg.markets[0].tiers_usd_cents = vec![500_000]; // $5,000 (> $2,000 = 0.02 BTC)
+        let high_ctx = LadderContext {
+            config: &high_cfg,
+            prices: &high_prices,
+            ..ctx.clone()
+        };
+        let high_quotes = compute_quote_ladder(&high_ctx).unwrap();
+        assert_eq!(high_quotes.len(), 2);
+        for q in &high_quotes {
+            assert!(q.clamped);
+            assert!(q.quote_units <= u128::from(BTC_SIGNET.max_lock_sats));
+            assert!(q.quote_units >= u128::from(BTC_SIGNET.min_lock_sats));
+        }
+
+        // Tiny notional below min_lock_sats (5,000 sats): suppressed with warning!
+        let mut tiny_cfg = cfg.clone();
+        tiny_cfg.risk.max_single_swap_noid_micro = 1_000_000; // 1 NOID = $1 = 1,000 sats < 5,000 sats
+        let tiny_ctx = LadderContext {
+            config: &tiny_cfg,
+            ..ctx
+        };
+        let tiny_out = compute_quote_ladder_detailed(&tiny_ctx).unwrap();
+        assert!(tiny_out.quotes.is_empty());
+        assert!(tiny_out
+            .warnings
+            .iter()
+            .any(|w| w.contains(&BTC_SIGNET.min_lock_sats.to_string())));
+    }
+
+    #[test]
+    fn btc_price_circuit_breakers_missing_spread_and_flash_jump() {
+        let cfg = btc_signet_cfg();
+        let base_prices = ReferencePrices {
+            observed_at: NOW - 5,
+            max_observed_at: NOW - 5,
+            venue: "safetrade".to_string(),
+            noid_usd: PricePair::new(100_000_000, 100_200_000).unwrap(),
+            eth_usd: None,
+            sol_usd: None,
+            btc_usd: None,
+            usdt_usd: PricePair::usd_peg(),
+            usdc_usd: PricePair::usd_peg(),
+            usdt_usd_observed: true,
+            usdc_usd_observed: true,
+            usdt_quoted_without_usd_peg: false,
+        };
+        let check_breakers = |p: &ReferencePrices, last_btc: Option<u128>| {
+            let ctx = LadderContext {
+                config: &cfg,
+                prices: p,
+                now_unix: NOW,
+                last_noid_mid_e8: None,
+                last_eth_mid_e8: None,
+                last_sol_mid_e8: None,
+                last_btc_mid_e8: last_btc,
+                current_noid_inventory_micro: 100_000_000,
+                current_open_noid_micro: 0,
+                vault_remaining_budget_micronoid: 100_000_000,
+                vault_balance_micronoid: 101_000_000,
+                disabled_chains: &[],
+                disable_sell_noid: false,
+            };
+            validate_price_breakers(&ctx)
+        };
+
+        let missing_errs = check_breakers(&base_prices, None).unwrap_err();
+        assert!(missing_errs.iter().any(|e| e.contains("missing btc_usd")));
+
+        let mut wide = base_prices.clone();
+        wide.btc_usd = Some(PricePair::new(80_000_000_000_000, 100_000_000_000_000).unwrap());
+        let wide_errs = check_breakers(&wide, None).unwrap_err();
+        assert!(wide_errs
+            .iter()
+            .any(|e| e.contains("reference spread") && e.contains("btc_usd")));
+
+        let mut jumped = base_prices;
+        jumped.btc_usd = Some(PricePair::new(120_000_000_000_000, 120_100_000_000_000).unwrap());
+        let jump_errs = check_breakers(&jumped, Some(100_000_000_000_000)).unwrap_err();
+        assert!(jump_errs
+            .iter()
+            .any(|e| e.contains("flash-jump") && e.contains("btc_usd")));
+    }
 }

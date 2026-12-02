@@ -29,20 +29,25 @@
     USDT: 6,
     USDC: 6,
     SOL: 9,
+    BTC: 8,
   });
+
+  const BTC_MAINNET_ENABLED = false;
 
   const CHAIN_LABELS = Object.freeze({
     eth: "Ethereum",
     sol: "Solana",
+    btc: "Bitcoin",
   });
 
   const CHAIN_NETWORKS = Object.freeze({
     eth: Object.freeze(["mainnet", "sepolia"]),
     sol: Object.freeze(["mainnet", "devnet", "localnet"]),
+    btc: Object.freeze(["signet", "regtest", "mainnet"]),
   });
 
-  const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "devnet", "localnet"]);
-  const ALL_ASSETS = Object.freeze(["ETH", "USDT", "USDC", "SOL"]);
+  const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "devnet", "localnet", "signet", "regtest"]);
+  const ALL_ASSETS = Object.freeze(["ETH", "USDT", "USDC", "SOL", "BTC"]);
 
   const NETWORK_ASSETS = Object.freeze({
     "eth:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
@@ -50,7 +55,14 @@
     "sol:mainnet": Object.freeze(["SOL", "USDT", "USDC"]),
     "sol:devnet": Object.freeze(["SOL", "USDC"]),
     "sol:localnet": Object.freeze(["SOL", "USDC"]),
+    "btc:signet": Object.freeze(["BTC"]),
+    "btc:regtest": Object.freeze(["BTC"]),
+    "btc:mainnet": Object.freeze(["BTC"]),
   });
+
+  const BTC_PUBKEY_HEX_RE = /^(?:02|03)[0-9a-f]{64}$/;
+  const BTC_SIGNET_BECH32_RE = /^tb1[0-9a-z]{8,86}$/;
+  const BTC_REGTEST_BECH32_RE = /^bcrt1[0-9a-z]{8,85}$/;
 
   const ISSUER_FREEZE_LABEL = Object.freeze({
     USDT: "Issuer freeze key (Tether)",
@@ -65,6 +77,7 @@
   const MAX_DEC_INT_DIGITS = 24;
   const DEC_RE = /^(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
   const NONNEG_INT_RE = /^(?:0|[1-9][0-9]{0,39})$/;
+  const POSITIVE_INT_RE = /^[1-9][0-9]{0,39}$/;
   // Strip ASCII C0/DEL, C1 controls, soft hyphen, Arabic letter mark, and all Unicode Format (\p{Cf}) chars.
   const UNSAFE_DISPLAY_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\p{Cf}]/gu;
 
@@ -196,8 +209,13 @@
     }
     const view = raw.view && typeof raw.view === "object" ? raw.view : raw;
     const sides = view.sides && typeof view.sides === "object" ? view.sides : view;
-    const bids = Array.isArray(sides.bids) ? sides.bids : [];
-    const asks = Array.isArray(sides.asks) ? sides.asks : [];
+    const keepAllowedOrder = (o) =>
+      o &&
+      typeof o === "object" &&
+      !(isBtcMainnet(o.chain, o.network) && !BTC_MAINNET_ENABLED) &&
+      !isSolMainnet(o.chain, o.network);
+    const bids = (Array.isArray(sides.bids) ? sides.bids : []).filter(keepAllowedOrder);
+    const asks = (Array.isArray(sides.asks) ? sides.asks : []).filter(keepAllowedOrder);
     const maker =
       raw.maker && typeof raw.maker === "object"
         ? raw.maker
@@ -263,6 +281,7 @@
     if (a === "USDT") return "usdt";
     if (a === "USDC") return "usdc";
     if (a === "SOL") return "sol";
+    if (a === "BTC") return "btc";
     return "eth";
   }
 
@@ -270,8 +289,18 @@
     return chain === "sol" && network === "mainnet";
   }
 
+  function isBtcMainnet(chain, network) {
+    return chain === "btc" && network === "mainnet";
+  }
+
   function isUsdtDisallowed(chain, network, asset) {
     return chain === "sol" && asset === "USDT" && network !== "mainnet";
+  }
+
+  function isAssetDisallowedForChain(chain, asset) {
+    if (chain === "btc") return asset !== "BTC";
+    if (asset === "BTC") return chain !== "btc";
+    return false;
   }
 
   function defaultAssetsFor(chain, network) {
@@ -279,7 +308,178 @@
     if (Object.prototype.hasOwnProperty.call(NETWORK_ASSETS, key)) {
       return NETWORK_ASSETS[key];
     }
+    if (chain === "btc") return ["BTC"];
     return chain === "sol" ? ["SOL", "USDC"] : ["ETH", "USDC"];
+  }
+
+  function filterNetworkOptionsFor(chain) {
+    if (chain === "btc") {
+      return [
+        ["", "All"],
+        ["signet", "BTC (Signet)"],
+        ["regtest", "BTC (Regtest)"],
+        ["mainnet", "BTC (Mainnet — disabled)", !BTC_MAINNET_ENABLED],
+      ];
+    }
+    if (chain === "sol") {
+      return [
+        ["", "All"],
+        ["devnet", "devnet"],
+        ["localnet", "localnet"],
+        ["mainnet", "mainnet (disabled)", true],
+      ];
+    }
+    if (chain === "eth") {
+      return [
+        ["", "All"],
+        ["mainnet", "mainnet"],
+        ["sepolia", "sepolia"],
+      ];
+    }
+    return [
+      ["", "All"],
+      ["mainnet", "mainnet"],
+      ["sepolia", "sepolia"],
+      ["devnet", "devnet"],
+      ["localnet", "localnet"],
+      ["signet", "BTC (Signet)"],
+      ["regtest", "BTC (Regtest)"],
+    ];
+  }
+
+  function filterAssetOptionsFor(chain) {
+    if (chain === "btc") return [["", "All"], ["BTC", "BTC"]];
+    if (chain === "eth") return [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    if (chain === "sol") return [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ["USDT", "USDT"]];
+    return [["", "All"], ...ALL_ASSETS.map((a) => [a, a])];
+  }
+
+  function postNetworkLabel(chain, network) {
+    if (chain === "btc") {
+      if (network === "signet") return "BTC (Signet)";
+      if (network === "regtest") return "BTC (Regtest)";
+      if (network === "mainnet") return BTC_MAINNET_ENABLED ? "BTC (Mainnet)" : "BTC (Mainnet — disabled)";
+    }
+    if (chain === "sol" && network === "mainnet") {
+      return "mainnet (disabled)";
+    }
+    return network;
+  }
+
+  /**
+   * Build a strictly sanitized, fail-closed two-sided Bitcoin panel handoff payload matching
+   * `btc-panel.js::fillFromInvitePayload`. Returns `null` for non-BTC, invalid side, invalid/zero
+   * amounts, or disabled Mainnet quotes.
+   *
+   * Role mapping (zero inversion):
+   * - `side === "buy-noid"`: Maker is Bob (buying NOID with BTC) -> Taker is Alice (`taker_role: "alice"`),
+   *   mapping maker identifiers into `fields.bob_noid` / `fields.bob_btc_pubkey` / `bob_pubkey`.
+   * - `side === "sell-noid"`: Maker is Alice (selling NOID for BTC) -> Taker is Bob (`taker_role: "bob"`),
+   *   mapping maker identifiers into `fields.alice_noid` / `fields.alice_btc_pubkey` / `alice_pubkey`
+   *   (never populating `bob_noid` / `bob_btc_pubkey` / `bob_pubkey`).
+   *
+   * @param {object} order
+   * @returns {object | null}
+   */
+  function buildBtcHandoffPayload(order) {
+    if (!order || typeof order !== "object") return null;
+    const side = order.side === "buy-noid" || order.side === "sell-noid" ? order.side : null;
+    if (!side) return null;
+    const chain = safeText(order.chain || "", 16).toLowerCase();
+    const network = safeText(order.network || "", 16).toLowerCase();
+    const asset = safeText(order.asset || "", 16).toUpperCase();
+    if (chain !== "btc" || asset !== "BTC") return null;
+    if (network === "mainnet" && !BTC_MAINNET_ENABLED) return null;
+    if (network !== "signet" && network !== "regtest") return null;
+
+    const profile = network === "regtest" ? "btc-regtest" : "btc-signet";
+    const noidMicroRaw = order.noid_micro !== undefined && order.noid_micro !== null ? String(order.noid_micro).trim() : "";
+    const satsRaw = order.quote_units !== undefined && order.quote_units !== null ? String(order.quote_units).trim() : "";
+    if (!POSITIVE_INT_RE.test(noidMicroRaw) || !POSITIVE_INT_RE.test(satsRaw)) return null;
+    const noidMicro = noidMicroRaw;
+    const btcSats = satsRaw;
+
+    const noidAmount = formatBaseUnits(noidMicro, ASSET_DECIMALS.NOID);
+    const btcAmount = formatBaseUnits(btcSats, ASSET_DECIMALS.BTC);
+    if (!noidAmount || noidAmount === "—" || !btcAmount || btcAmount === "—") return null;
+
+    const isBuyNoid = side === "buy-noid";
+    const takerRole = isBuyNoid ? "alice" : "bob";
+
+    const makerNoid = safeText(
+      order.maker_noid || (isBuyNoid ? order.bob_noid : order.alice_noid) || "",
+      96,
+    );
+    const rawPub = safeText(
+      order.btc_pubkey ||
+        (isBuyNoid ? order.bob_btc_pubkey : order.alice_btc_pubkey) ||
+        (typeof order.maker_quote_addr === "string" && BTC_PUBKEY_HEX_RE.test(order.maker_quote_addr.trim())
+          ? order.maker_quote_addr.trim()
+          : ""),
+      66,
+    );
+    const btcPubkey = BTC_PUBKEY_HEX_RE.test(rawPub) ? rawPub : "";
+
+    const addrRe = network === "regtest" ? BTC_REGTEST_BECH32_RE : BTC_SIGNET_BECH32_RE;
+    const rawAddr = safeText(
+      order.btc_address ||
+        (typeof order.maker_quote_addr === "string" && addrRe.test(order.maker_quote_addr.trim())
+          ? order.maker_quote_addr.trim()
+          : ""),
+      90,
+    );
+    const btcAddress = addrRe.test(rawAddr) ? rawAddr : "";
+
+    const inviteCode =
+      typeof order.invite === "string" && order.invite.trim().startsWith("no1dinv1:")
+        ? safeText(order.invite.trim(), 2048)
+        : "";
+
+    const roleFields = isBuyNoid
+      ? {
+          ...(makerNoid ? { bob_noid: makerNoid } : {}),
+          ...(btcPubkey ? { bob_btc_pubkey: btcPubkey } : {}),
+        }
+      : {
+          ...(makerNoid ? { alice_noid: makerNoid } : {}),
+          ...(btcPubkey ? { alice_btc_pubkey: btcPubkey } : {}),
+        };
+
+    const fields = {
+      profile,
+      network,
+      asset: "BTC",
+      taker_role: takerRole,
+      noid_amount: noidAmount,
+      btc_amount: btcAmount,
+      noid_micronoid: noidMicro,
+      btc_sats: btcSats,
+      ...roleFields,
+      ...(btcAddress ? { btc_address: btcAddress } : {}),
+      ...(inviteCode ? { code: inviteCode } : {}),
+    };
+
+    const topPubFields = btcPubkey
+      ? isBuyNoid
+        ? { bob_pubkey: btcPubkey, btc_pubkey: btcPubkey }
+        : { alice_pubkey: btcPubkey, btc_pubkey: btcPubkey }
+      : {};
+
+    return {
+      ok: true,
+      chain: "bitcoin",
+      network,
+      profile,
+      asset: "BTC",
+      side,
+      taker_role: takerRole,
+      ...(inviteCode ? { code: inviteCode, canonicalCode: inviteCode } : {}),
+      noid_amount: noidAmount,
+      btc_amount: btcAmount,
+      ...topPubFields,
+      ...(btcAddress ? { btc_address: btcAddress } : {}),
+      fields,
+    };
   }
 
   /**
@@ -386,8 +586,54 @@
           state.form.maker_quote_addr = defaults.eth;
         } else if (state.form.chain === "sol" && typeof defaults.sol === "string" && defaults.sol) {
           state.form.maker_quote_addr = defaults.sol;
+        } else if (state.form.chain === "btc" && typeof defaults.btc === "string" && defaults.btc) {
+          state.form.maker_quote_addr = defaults.btc;
         }
       }
+    }
+
+    function resolveBtcPanel() {
+      if (o.btcPanel && typeof o.btcPanel.openWithInvite === "function") return o.btcPanel;
+      if (doc && doc.defaultView && doc.defaultView.NoidBtcPanel && typeof doc.defaultView.NoidBtcPanel.openWithInvite === "function") {
+        return doc.defaultView.NoidBtcPanel;
+      }
+      if (typeof window !== "undefined" && window && window.NoidBtcPanel && typeof window.NoidBtcPanel.openWithInvite === "function") {
+        return window.NoidBtcPanel;
+      }
+      if (typeof globalThis !== "undefined" && globalThis && globalThis.NoidBtcPanel && typeof globalThis.NoidBtcPanel.openWithInvite === "function") {
+        return globalThis.NoidBtcPanel;
+      }
+      return null;
+    }
+
+    async function takeBtcQuote(order) {
+      const payload = buildBtcHandoffPayload(order);
+      if (!payload) {
+        state.error = "Bitcoin Mainnet is disabled (fail-closed) or quote parameters are invalid.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      state.error = null;
+      const roleDesc =
+        payload.taker_role === "bob" ? "Bob (buy NOID / lock BTC)" : "Alice (sell NOID / claim BTC)";
+      if (typeof o.onTakeBtcQuote === "function") {
+        await o.onTakeBtcQuote(payload, order);
+        state.statusMsg = `Loaded Bitcoin quote into Bitcoin swap panel as ${roleDesc}.`;
+        toast("Opened in Bitcoin panel");
+        render();
+        return { ok: true, payload };
+      }
+      const btcPanel = resolveBtcPanel();
+      if (btcPanel) {
+        await btcPanel.openWithInvite(payload);
+        state.statusMsg = `Loaded Bitcoin quote into Bitcoin swap panel as ${roleDesc}.`;
+        toast("Opened in Bitcoin panel");
+        render();
+        return { ok: true, payload };
+      }
+      state.noticeMsg = "Open the Bitcoin panel to start this BTC swap.";
+      render();
+      return { ok: false, error: state.noticeMsg, payload };
     }
 
     async function apiRequest(url, init) {
@@ -492,6 +738,21 @@
           error: "Solana Mainnet is locked until a program ID is pinned.",
         };
       }
+      if (isBtcMainnet(f.chain, f.network) && !BTC_MAINNET_ENABLED) {
+        return {
+          ok: false,
+          error: "Bitcoin Mainnet is disabled (fail-closed: BTC_MAINNET_ENABLED = false).",
+        };
+      }
+      if (isAssetDisallowedForChain(f.chain, f.asset)) {
+        return {
+          ok: false,
+          error:
+            f.chain === "btc"
+              ? `Only BTC is supported on Bitcoin, not ${f.asset}.`
+              : `BTC is only supported on chain "btc", not ${f.chain}.`,
+        };
+      }
       if (isUsdtDisallowed(f.chain, f.network, f.asset)) {
         return {
           ok: false,
@@ -521,7 +782,9 @@
           error:
             f.chain === "sol"
               ? "Your Solana address (Base58) is required."
-              : "Your Ethereum address (0x...) is required.",
+              : f.chain === "btc"
+                ? "Your Bitcoin compressed pubkey (02/03...) or Bech32 address (tb1...) is required."
+                : "Your Ethereum address (0x...) is required.",
         };
       }
       const noteText = safeText(f.note, 120);
@@ -535,6 +798,12 @@
         maker_noid: makerNoid,
         maker_quote_addr: makerQuote,
       };
+      if (f.chain === "btc") {
+        const optPk = safeText(f.btc_pubkey || "", 66);
+        const optAddr = safeText(f.btc_address || "", 90);
+        if (optPk) order.btc_pubkey = optPk;
+        if (optAddr) order.btc_address = optAddr;
+      }
       if (noteText) order.note = noteText;
       return { ok: true, order };
     }
@@ -743,13 +1012,22 @@
       const simulated = maker.simulated === true;
       const halted = maker.halted === true;
       const stale = maker.stale === true;
-      const activeCount = Array.isArray(maker.quotes)
-        ? maker.quotes.length
-        : typeof maker.active_quotes === "number"
-          ? maker.active_quotes
-          : typeof maker.quote_count === "number"
-            ? maker.quote_count
-            : 0;
+      const rawQuotes = halted ? [] : Array.isArray(maker.quotes) ? maker.quotes : [];
+      const allowedQuotes = rawQuotes.filter((q) => {
+        if (!q || typeof q !== "object") return false;
+        if (isBtcMainnet(q.chain, q.network) && !BTC_MAINNET_ENABLED) return false;
+        if (isSolMainnet(q.chain, q.network)) return false;
+        return true;
+      });
+      const activeCount = halted
+        ? 0
+        : Array.isArray(maker.quotes)
+          ? allowedQuotes.length
+          : typeof maker.active_quotes === "number"
+            ? maker.active_quotes
+            : typeof maker.quote_count === "number"
+              ? maker.quote_count
+              : 0;
       const withdrawnCount = Array.isArray(maker.withdraw_quote_ids)
         ? maker.withdraw_quote_ids.length
         : typeof maker.withdrawn_count === "number"
@@ -793,6 +1071,105 @@
         );
       }
 
+      // Render detailed maker quote rows when the snapshot carries full quote items (e.g. swap-cli --quotes-out).
+      // Fail closed whenever the maker snapshot is halted or stale so operators cannot start swaps on dead quotes.
+      const fullQuotes =
+        halted || stale
+          ? []
+          : allowedQuotes.filter((q) => {
+              if (q.side !== "buy-noid" && q.side !== "sell-noid") return false;
+              if (typeof q.chain !== "string" || typeof q.network !== "string" || typeof q.asset !== "string") return false;
+              if (isAssetDisallowedForChain(q.chain, String(q.asset).toUpperCase())) return false;
+              return Boolean((q.noid_display || q.noid_micro) && (q.quote_display || q.quote_units));
+            });
+
+      let makerQuotesSection = null;
+      if (fullQuotes.length > 0) {
+        const rows = fullQuotes.map((q) => {
+          const isBuy = q.side === "buy-noid";
+          const qChain = safeText(q.chain, 16);
+          const qNet = safeText(q.network, 16);
+          const qAsset = safeText(q.asset, 16).toUpperCase();
+          const qDec = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, qAsset) ? ASSET_DECIMALS[qAsset] : null;
+          const qNoidDisplay =
+            q.noid_display || q.noid_amount
+              ? safeText(q.noid_display || q.noid_amount, 48)
+              : formatBaseUnits(String(q.noid_micro || ""), ASSET_DECIMALS.NOID);
+          const qQuoteDisplay =
+            q.quote_display || q.quote_amount
+              ? safeText(q.quote_display || q.quote_amount, 48)
+              : qDec !== null
+                ? formatBaseUnits(String(q.quote_units || ""), qDec)
+                : "—";
+          const qPriceDisplay = safeText(q.price_display || q.price_per_noid || "—", 64);
+          const qSatsRaw = q.quote_units !== undefined && q.quote_units !== null ? String(q.quote_units).trim() : "";
+          const showSats = qAsset === "BTC" && NONNEG_INT_RE.test(qSatsRaw);
+          const pairText = [CHAIN_LABELS[qChain] || qChain, qNet, qAsset].filter(Boolean).join(" / ");
+          const canTakeBtc = !halted && !stale && buildBtcHandoffPayload(q) !== null;
+
+          return el(
+            "tr",
+            { dataset: { quoteId: safeText(q.quote_id || "", 128) } },
+            el("td", {}, el("span", { class: `ob-badge ${isBuy ? "buy" : "sell"}`, text: isBuy ? "Buy NOID" : "Sell NOID" })),
+            el("td", {}, el("span", { class: `ob-badge asset-${assetClass(qAsset)}`, text: pairText })),
+            el("td", { class: "ob-cell-mono" }, el("span", { text: qNoidDisplay }), " ", el("span", { class: "ob-c-noid", text: "NOID" })),
+            el(
+              "td",
+              { class: "ob-cell-mono" },
+              el("span", { text: qQuoteDisplay }),
+              " ",
+              el("span", { class: `ob-c-${assetClass(qAsset)}`, text: qAsset }),
+              showSats ? el("span", { class: "ob-sats-hint", text: `(${qSatsRaw} sats)` }) : null,
+            ),
+            el("td", { class: "ob-cell-mono", text: qPriceDisplay }),
+            el(
+              "td",
+              {},
+              canTakeBtc
+                ? el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "btn primary sm",
+                      dataset: { obAction: "take-btc" },
+                      onclick: () => takeBtcQuote(q),
+                    },
+                    "Start swap",
+                  )
+                : el("span", { class: "dim", text: "—" }),
+            ),
+          );
+        });
+
+        makerQuotesSection = el(
+          "div",
+          { class: "ob-maker-quotes" },
+          el(
+            "div",
+            { class: "ob-table-wrap" },
+            el(
+              "table",
+              { class: "ob-table", "aria-label": "Maker daemon quotes" },
+              el(
+                "thead",
+                {},
+                el(
+                  "tr",
+                  {},
+                  el("th", { scope: "col", text: "Side" }),
+                  el("th", { scope: "col", text: "Pair" }),
+                  el("th", { scope: "col", text: "NOID" }),
+                  el("th", { scope: "col", text: "Counterparty" }),
+                  el("th", { scope: "col", text: "Implied price" }),
+                  el("th", { scope: "col", text: "Actions" }),
+                ),
+              ),
+              el("tbody", {}, rows),
+            ),
+          ),
+        );
+      }
+
       return el(
         "section",
         {
@@ -802,6 +1179,7 @@
         },
         el("div", { class: "ob-maker-top" }, el("div", { class: "ob-maker-badges" }, badges), counts),
         reasonList,
+        makerQuotesSection,
       );
     }
 
@@ -809,8 +1187,13 @@
       const sel = el(
         "select",
         { id, "aria-label": labelText },
-        options.map(([val, text]) =>
-          el("option", { value: val, selected: val === currentVal ? true : null, text }),
+        options.map(([val, text, disabled]) =>
+          el("option", {
+            value: val,
+            selected: val === currentVal ? true : null,
+            disabled: disabled ? true : null,
+            text,
+          }),
         ),
       );
       sel.value = currentVal;
@@ -850,6 +1233,9 @@
         makeTab("sell-noid", "Sell NOID", sellCount),
       );
 
+      const networkOptions = filterNetworkOptionsFor(state.filters.chain);
+      const assetOptions = filterAssetOptionsFor(state.filters.chain);
+
       const filters = el(
         "div",
         { class: "ob-filters", role: "region", "aria-label": "Orderbook filters" },
@@ -860,17 +1246,28 @@
             ["", "All"],
             ["eth", "Ethereum"],
             ["sol", "Solana"],
+            ["btc", "Bitcoin"],
           ],
           state.filters.chain,
           (v) => {
             state.filters.chain = v;
+            const validNets = filterNetworkOptionsFor(v)
+              .filter(([, , dis]) => !dis)
+              .map(([nv]) => nv);
+            if (state.filters.network && !validNets.includes(state.filters.network)) {
+              state.filters.network = "";
+            }
+            const validAssets = filterAssetOptionsFor(v).map(([av]) => av);
+            if (state.filters.asset && !validAssets.includes(state.filters.asset)) {
+              state.filters.asset = "";
+            }
             refresh();
           },
         ),
         renderSelect(
           "ob-filter-network",
           "Network",
-          [["", "All"], ...ALL_NETWORKS.map((n) => [n, n])],
+          networkOptions,
           state.filters.network,
           (v) => {
             state.filters.network = v;
@@ -880,7 +1277,7 @@
         renderSelect(
           "ob-filter-asset",
           "Asset",
-          [["", "All"], ...ALL_ASSETS.map((a) => [a, a])],
+          assetOptions,
           state.filters.asset,
           (v) => {
             state.filters.asset = v;
@@ -967,8 +1364,21 @@
       const freezeNotice = Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_LABEL, asset)
         ? ISSUER_FREEZE_LABEL[asset]
         : null;
-      const noidDisplay = safeText(order.noid_display || order.noid_amount || "—", 48);
-      const quoteDisplay = safeText(order.quote_display || order.quote_amount || "—", 48);
+      const quoteDecimals = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, asset) ? ASSET_DECIMALS[asset] : null;
+      const noidDisplay =
+        order.noid_display || order.noid_amount
+          ? safeText(order.noid_display || order.noid_amount, 48)
+          : order.noid_micro !== undefined && order.noid_micro !== null
+            ? formatBaseUnits(String(order.noid_micro), ASSET_DECIMALS.NOID)
+            : "—";
+      const quoteDisplay =
+        order.quote_display || order.quote_amount
+          ? safeText(order.quote_display || order.quote_amount, 48)
+          : order.quote_units !== undefined && order.quote_units !== null && quoteDecimals !== null
+            ? formatBaseUnits(String(order.quote_units), quoteDecimals)
+            : "—";
+      const satsRaw = order.quote_units !== undefined && order.quote_units !== null ? String(order.quote_units).trim() : "";
+      const showSats = asset === "BTC" && NONNEG_INT_RE.test(satsRaw);
       const priceDisplay = safeText(order.price_display || order.price_per_noid || "—", 64);
       const sourceText = order.source === "maker" ? "Maker" : "Board";
       const expRaw =
@@ -980,6 +1390,11 @@
       const inviteCode = typeof order.invite === "string" && order.invite ? order.invite : null;
       const orderId = safeText(order.order_id || order.d || order.id || "", 64);
       const canWithdraw = isSessionOwned(order);
+      const rowOrder =
+        order.side === undefined && (expectedSide === "buy-noid" || expectedSide === "sell-noid")
+          ? { ...order, side: expectedSide }
+          : order;
+      const canTakeBtc = buildBtcHandoffPayload(rowOrder) !== null;
 
       const pairParts = [chain ? (CHAIN_LABELS[chain] || chain) : null, network || null, asset || null]
         .filter(Boolean)
@@ -1000,6 +1415,20 @@
       );
 
       const actionButtons = [];
+      if (canTakeBtc) {
+        actionButtons.push(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn primary sm",
+              dataset: { obAction: "take-btc" },
+              onclick: () => takeBtcQuote(rowOrder),
+            },
+            "Start swap",
+          ),
+        );
+      }
       if (inviteCode) {
         const cpBtn = el("button", { type: "button", class: "btn ghost sm", text: "Copy invite" });
         cpBtn.addEventListener("click", () => copyInvite(inviteCode, cpBtn));
@@ -1044,6 +1473,7 @@
           el("span", { text: quoteDisplay }),
           asset ? " " : null,
           asset ? el("span", { class: `ob-c-${assetClass(asset)}`, text: asset }) : null,
+          showSats ? el("span", { class: "ob-sats-hint", text: `(${satsRaw} sats)` }) : null,
         ),
         el("td", { class: "ob-cell-mono", text: priceDisplay }),
         el(
@@ -1130,6 +1560,8 @@
       }
 
       const solLocked = isSolMainnet(f.chain, f.network);
+      const btcLocked = isBtcMainnet(f.chain, f.network) && !BTC_MAINNET_ENABLED;
+      const mainnetLocked = solLocked || btcLocked;
       const quoteDecimals = ASSET_DECIMALS[f.asset] || 6;
 
       const makeFieldSelect = (id, label, options, value, onChange) => {
@@ -1267,6 +1699,7 @@
           [
             ["eth", "Ethereum"],
             ["sol", "Solana"],
+            ["btc", "Bitcoin"],
           ],
           f.chain,
           (v) => {
@@ -1280,7 +1713,7 @@
         makeFieldSelect(
           "ob-post-network",
           "Network",
-          networks.map((n) => [n, n]),
+          networks.map((n) => [n, postNetworkLabel(f.chain, n)]),
           f.network,
           (v) => {
             f.network = v;
@@ -1312,8 +1745,10 @@
           "ob-post-quote",
           `${f.asset} amount`,
           f.quote_amount,
-          f.asset === "ETH" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
-          `Exact decimal, up to ${quoteDecimals} decimal places (converted with BigInt).`,
+          f.asset === "ETH" || f.asset === "BTC" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
+          f.asset === "BTC"
+            ? "Exact decimal, up to 8 decimal places (satoshi precision, converted with BigInt)."
+            : `Exact decimal, up to ${quoteDecimals} decimal places (converted with BigInt).`,
           (v) => {
             f.quote_amount = v;
           },
@@ -1332,10 +1767,18 @@
         ),
         makeInput(
           "ob-post-maker-quote",
-          f.chain === "sol" ? "Your Solana address" : "Your Ethereum address",
+          f.chain === "sol"
+            ? "Your Solana address"
+            : f.chain === "btc"
+              ? "Your Bitcoin pubkey or Bech32 address"
+              : "Your Ethereum address",
           f.maker_quote_addr,
-          f.chain === "sol" ? "Base58 pubkey" : "0x...",
-          f.chain === "sol" ? "Public Solana Ed25519 address (never a secret)." : "Checksummed Ethereum address (never a secret).",
+          f.chain === "sol" ? "Base58 pubkey" : f.chain === "btc" ? "02... or tb1..." : "0x...",
+          f.chain === "sol"
+            ? "Public Solana Ed25519 address (never a secret)."
+            : f.chain === "btc"
+              ? "66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address (tb1.../bcrt1...; never a secret)."
+              : "Checksummed Ethereum address (never a secret).",
           (v) => {
             f.maker_quote_addr = v;
           },
@@ -1360,7 +1803,15 @@
               text: "Solana Mainnet is locked until a program ID is pinned. Posting on sol/mainnet is disabled.",
             })
           : null,
-        Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, f.asset) && !solLocked
+        btcLocked
+          ? el("p", {
+              id: "ob-btc-mainnet-lock",
+              class: "ob-notice ob-span-2",
+              role: "alert",
+              text: "Bitcoin Mainnet is disabled (fail-closed: BTC_MAINNET_ENABLED = false). Posting on btc/mainnet is disabled.",
+            })
+          : null,
+        Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, f.asset) && !mainnetLocked
           ? el("p", {
               class: "ob-notice ob-span-2",
               role: "note",
@@ -1379,7 +1830,7 @@
               id: "ob-preview-btn",
               type: "submit",
               class: "btn primary sm",
-              disabled: state.busy || solLocked ? true : null,
+              disabled: state.busy || mainnetLocked ? true : null,
             },
             state.busy ? "Working…" : "Preview offer",
           ),
@@ -1583,6 +2034,7 @@
       previewOffer,
       confirmPost,
       withdrawOrder,
+      takeBtcQuote,
     };
   }
 
@@ -1613,13 +2065,16 @@
 
   return {
     ASSET_DECIMALS,
+    BTC_MAINNET_ENABLED,
     CHAIN_NETWORKS,
     NETWORK_ASSETS,
     ISSUER_FREEZE_LABEL,
     safeText,
+    formatBaseUnits,
     decimalToBaseUnits,
     formatExpiry,
     buildSnapshotUrl,
+    buildBtcHandoffPayload,
     normalizeSnapshotPayload,
     createPanel,
     init,

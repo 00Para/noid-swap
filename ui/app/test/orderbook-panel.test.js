@@ -21,7 +21,7 @@ const { createServer, CSP_SCHEME } = require("../server");
 const { Node, Text, textOf, loadPage, APP } = require("./program-page-dom");
 const { makeEnv, request: programReq } = require("./program-harness");
 const F = require("./program-page-fixtures");
-const { BOB_NOID, BOB_ETH } = require("./steps-fixtures/settings");
+const { ALICE_NOID, BOB_NOID, BOB_ETH, noidAddress } = require("./steps-fixtures/settings");
 
 const NOW = 1_800_000_000;
 const ETH_BOB_CHECK = toChecksum(BOB_ETH);
@@ -1034,4 +1034,666 @@ test("10. [L-3 & I-2] refreshSeq drops stale responses, close() blocks late rend
   assert.equal(panel.state.preview, null);
   assert.equal(root.querySelector("#ob-preview-box"), null, "preview box removed immediately on input edit");
   assert.equal(root.querySelector("#ob-post-noid"), noidInput, "input element identity preserved (keeps focus)");
+});
+
+// ------------------------------------------------------------------ 11. Step 4B: Bitcoin (Signet + Fail-Closed Mainnet) DOM, BigInt 8-Dec, CSP & NoidBtcPanel Handoff
+
+const BTC_PUB_G = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const BTC_PUB_2G = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+const BTC_SIGNET_ADDR = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+const BTC_MAINNET_ADDR = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt math, filter & drawer locks, satoshi DOM rendering & NoidBtcPanel handoff", async () => {
+  // Exact 8-decimal satoshi BigInt precision (zero float math)
+  assert.equal(Panel.ASSET_DECIMALS.BTC, 8);
+  assert.equal(Panel.BTC_MAINNET_ENABLED, false);
+  assert.deepEqual(Panel.CHAIN_NETWORKS.btc, ["signet", "regtest", "mainnet"]);
+  assert.deepEqual(Panel.NETWORK_ASSETS["btc:signet"], ["BTC"]);
+  assert.deepEqual(Panel.NETWORK_ASSETS["btc:regtest"], ["BTC"]);
+  assert.deepEqual(Panel.NETWORK_ASSETS["btc:mainnet"], ["BTC"]);
+
+  assert.deepEqual(Panel.decimalToBaseUnits("0.00000001", 8), { ok: true, value: 1n, units: "1" });
+  assert.deepEqual(Panel.decimalToBaseUnits("0.00005", 8), { ok: true, value: 5_000n, units: "5000" });
+  assert.deepEqual(Panel.decimalToBaseUnits("0.001", 8), { ok: true, value: 100_000n, units: "100000" });
+  assert.deepEqual(Panel.decimalToBaseUnits("0.12345678", 8), { ok: true, value: 12_345_678n, units: "12345678" });
+  assert.equal(Panel.decimalToBaseUnits("0.000000001", 8).ok, false, "must reject 9th fractional digit for BTC");
+  assert.equal(Panel.formatBaseUnits("1", 8), "0.00000001");
+  assert.equal(Panel.formatBaseUnits(100_000n, 8), "0.001");
+  assert.equal(Panel.formatBaseUnits("12345678", 8), "0.12345678");
+
+  // Pure buildBtcHandoffPayload: valid signet buy-noid (taker=Alice) AND sell-noid (taker=Bob) succeed without role inversion!
+  const handoffOk = Panel.buildBtcHandoffPayload({
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    maker_noid: BOB_NOID,
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_SIGNET_ADDR,
+  });
+  assert.ok(handoffOk);
+  assert.equal(handoffOk.profile, "btc-signet");
+  assert.equal(handoffOk.side, "buy-noid");
+  assert.equal(handoffOk.taker_role, "alice");
+  assert.equal(handoffOk.fields.taker_role, "alice");
+  assert.equal(handoffOk.noid_amount, "10");
+  assert.equal(handoffOk.btc_amount, "0.001");
+  assert.equal(handoffOk.bob_pubkey, BTC_PUB_G);
+  assert.equal(handoffOk.alice_pubkey, undefined);
+  assert.equal(handoffOk.btc_pubkey, BTC_PUB_G);
+  assert.equal(handoffOk.btc_address, BTC_SIGNET_ADDR);
+  assert.equal(handoffOk.fields.profile, "btc-signet");
+  assert.equal(handoffOk.fields.bob_btc_pubkey, BTC_PUB_G);
+  assert.equal(handoffOk.fields.bob_noid, BOB_NOID);
+  assert.equal(handoffOk.fields.alice_btc_pubkey, undefined);
+  assert.equal(handoffOk.fields.alice_noid, undefined);
+  assert.equal(handoffOk.fields.btc_sats, "100000");
+
+  // HIGH-1: sell-noid (Maker = Alice selling NOID, Taker = Bob buying NOID) maps maker into alice_* ONLY (never bob_*!)
+  const handoffSell = Panel.buildBtcHandoffPayload({
+    side: "sell-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    maker_noid: ALICE_NOID,
+    btc_pubkey: BTC_PUB_2G,
+    btc_address: BTC_SIGNET_ADDR,
+  });
+  assert.ok(handoffSell);
+  assert.equal(handoffSell.side, "sell-noid");
+  assert.equal(handoffSell.taker_role, "bob");
+  assert.equal(handoffSell.fields.taker_role, "bob");
+  assert.equal(handoffSell.alice_pubkey, BTC_PUB_2G);
+  assert.equal(handoffSell.btc_pubkey, BTC_PUB_2G);
+  assert.equal(handoffSell.bob_pubkey, undefined);
+  assert.equal(handoffSell.fields.alice_noid, ALICE_NOID);
+  assert.equal(handoffSell.fields.alice_btc_pubkey, BTC_PUB_2G);
+  assert.equal(handoffSell.fields.bob_noid, undefined);
+  assert.equal(handoffSell.fields.bob_btc_pubkey, undefined);
+
+  // HIGH-1 & LOW-3: invalid/missing side, zero amounts, or malformed base units return null fail-closed!
+  for (const badOrder of [
+    { side: "invalid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "10000000", quote_units: "100000" },
+    { chain: "btc", network: "signet", asset: "BTC", noid_micro: "10000000", quote_units: "100000" },
+    { side: "buy-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "0", quote_units: "100000" },
+    { side: "buy-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "10000000", quote_units: "0" },
+    { side: "sell-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "-5", quote_units: "100000" },
+    { side: "sell-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "0100", quote_units: "100000" },
+    { side: "sell-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "10000000", quote_units: "1.5" },
+    { side: "buy-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "10000000", quote_units: "abc" },
+    { side: "buy-noid", chain: "btc", network: "signet", asset: "BTC", noid_micro: "10000000" },
+    { side: "buy-noid", chain: "btc", network: "signet", asset: "BTC", quote_units: "100000" },
+  ]) {
+    assert.equal(Panel.buildBtcHandoffPayload(badOrder), null, `expected null for ${JSON.stringify(badOrder)}`);
+  }
+
+  // Mainnet handoff MUST return null (fail-closed)
+  assert.equal(
+    Panel.buildBtcHandoffPayload({
+      side: "buy-noid",
+      chain: "btc",
+      network: "mainnet",
+      asset: "BTC",
+      noid_micro: "10000000",
+      quote_units: "100000",
+      btc_pubkey: BTC_PUB_G,
+    }),
+    null,
+  );
+  // Smuggled bc1... address on signet is stripped from handoff payload
+  const strippedBc1 = Panel.buildBtcHandoffPayload({
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_MAINNET_ADDR,
+  });
+  assert.equal(strippedBc1.btc_address, undefined);
+  assert.equal(strippedBc1.fields.btc_address, undefined);
+
+  const doc = makeDoc();
+  const root = doc.createElement("section");
+  root.setAttribute("id", "ob-root");
+  const fetched = [];
+  const handoffs = [];
+  const btcPanelStub = {
+    openWithInvite: async (payload) => {
+      handoffs.push(payload);
+    },
+  };
+
+  const btcSnapshot = {
+    ok: true,
+    view: {
+      pair: { chain: "btc", network: "signet", asset: "BTC", asset_decimals: 8, symbol: "NOID/BTC" },
+      totals: { bid_noid_display: "10", ask_noid_display: "0", bid_noid_micro: "10000000", ask_noid_micro: "0" },
+      warnings: [],
+      sides: {
+        bids: [
+          {
+            id: "a".repeat(64),
+            d: "1".repeat(32),
+            side: "buy-noid",
+            chain: "btc",
+            network: "signet",
+            asset: "BTC",
+            noid_micro: "10000000",
+            quote_units: "100000",
+            noid_display: "10",
+            quote_display: "0.001",
+            price_display: "0.0001",
+            maker_noid: BOB_NOID,
+            maker_quote_addr: BTC_PUB_G,
+            btc_pubkey: BTC_PUB_G,
+            btc_address: BTC_SIGNET_ADDR,
+            source: "board",
+            expires_in_s: 600,
+            note: "signet btc desk",
+          },
+          // Injected hostile btc/mainnet order MUST be filtered fail-closed by normalizeSnapshotPayload!
+          {
+            id: "f".repeat(64),
+            d: "9".repeat(32),
+            side: "buy-noid",
+            chain: "btc",
+            network: "mainnet",
+            asset: "BTC",
+            noid_micro: "10000000",
+            quote_units: "100000",
+            noid_display: "10",
+            quote_display: "0.001",
+            price_display: "0.0001",
+            maker_noid: BOB_NOID,
+            maker_quote_addr: BTC_PUB_G,
+            source: "board",
+            expires_in_s: 600,
+            note: "SHOULD_NEVER_RENDER_MAINNET",
+          },
+        ],
+        asks: [],
+      },
+    },
+    maker: {
+      mode: "dry-run",
+      simulated: true,
+      halted: false,
+      stale: false,
+      quotes: [
+        {
+          quote_id: "q-maker-btc-sell-0",
+          side: "sell-noid",
+          chain: "btc",
+          network: "signet",
+          asset: "BTC",
+          noid_micro: "10000000",
+          quote_units: "10071",
+          noid_display: "10",
+          quote_display: "0.00010071",
+          price_display: "0.00001007",
+          btc_pubkey: BTC_PUB_G,
+          btc_address: BTC_SIGNET_ADDR,
+        },
+        // Injected hostile btc/mainnet maker quote MUST be excluded from activeCount and table!
+        {
+          quote_id: "q-maker-btc-mainnet-evil",
+          side: "sell-noid",
+          chain: "btc",
+          network: "mainnet",
+          asset: "BTC",
+          noid_micro: "10000000",
+          quote_units: "50000",
+          noid_display: "10",
+          quote_display: "0.0005",
+        },
+      ],
+      withdraw_quote_ids: [],
+      halt_reasons: [],
+    },
+  };
+
+  const panel = Panel.createPanel({
+    doc,
+    root,
+    token: "deadbeef12345678",
+    btcPanel: btcPanelStub,
+    fetchFn: async (url) => {
+      fetched.push(url);
+      return { ok: true, status: 200, json: async () => btcSnapshot };
+    },
+  });
+
+  await panel.refresh();
+
+  // Verify hostile btc/mainnet board & maker quotes were stripped fail-closed!
+  const renderedText = squash(textOf(root));
+  assert.doesNotMatch(renderedText, /SHOULD_NEVER_RENDER_MAINNET/);
+  assert.match(renderedText, /Active quotes: 1/);
+  assert.match(renderedText, /Bitcoin \/ signet \/ BTC/);
+  assert.match(renderedText, /0\.001 BTC/);
+  assert.match(renderedText, /\(100000 sats\)/);
+  assert.match(renderedText, /0\.00010071 BTC/);
+  assert.match(renderedText, /\(10071 sats\)/);
+  assert.ok(root.querySelectorAll(".ob-badge.asset-btc").length >= 2, "BTC chain pill rendered");
+
+  // Click Start swap on board BTC quote + maker BTC quote -> hands off cleanly with exact two-sided roles!
+  const takeButtons = root.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-btc");
+  assert.equal(takeButtons.length, 2, "expected Start swap button on both board BTC row and maker BTC row");
+  await takeButtons[0].click(); // maker sell-noid row comes first in DOM -> taker_role: "bob", maker in alice_*!
+  await takeButtons[1].click(); // board buy-noid row comes second in DOM -> taker_role: "alice", maker in bob_*!
+  assert.equal(handoffs.length, 2);
+  assert.equal(handoffs[0].profile, "btc-signet");
+  assert.equal(handoffs[0].side, "sell-noid");
+  assert.equal(handoffs[0].taker_role, "bob");
+  assert.equal(handoffs[0].btc_amount, "0.00010071");
+  assert.equal(handoffs[0].fields.btc_sats, "10071");
+  assert.equal(handoffs[0].fields.alice_btc_pubkey, BTC_PUB_G);
+  assert.equal(handoffs[0].fields.bob_btc_pubkey, undefined);
+  assert.equal(handoffs[0].bob_pubkey, undefined);
+  assert.equal(handoffs[1].profile, "btc-signet");
+  assert.equal(handoffs[1].side, "buy-noid");
+  assert.equal(handoffs[1].taker_role, "alice");
+  assert.equal(handoffs[1].btc_amount, "0.001");
+  assert.equal(handoffs[1].fields.bob_noid, BOB_NOID);
+  assert.equal(handoffs[1].fields.bob_btc_pubkey, BTC_PUB_G);
+  assert.equal(handoffs[1].fields.alice_btc_pubkey, undefined);
+
+  // MEDIUM-3: Maker banner MUST hide fullQuotes and render ZERO Start swap buttons when halted OR stale!
+  for (const flags of [
+    { halted: true, stale: false },
+    { halted: false, stale: true },
+    { halted: true, stale: true },
+  ]) {
+    panel.setSnapshot({
+      ...btcSnapshot,
+      view: { ...btcSnapshot.view, sides: { bids: [], asks: [] } },
+      maker: {
+        ...btcSnapshot.maker,
+        ...flags,
+        halt_reasons: flags.halted ? ["Daily cap reached"] : [],
+      },
+    });
+    assert.equal(
+      root.querySelector(".ob-maker-quotes"),
+      null,
+      `maker quote table must be hidden when ${JSON.stringify(flags)}`,
+    );
+    assert.equal(
+      root.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-btc").length,
+      0,
+      `zero Start swap buttons when maker is ${JSON.stringify(flags)}`,
+    );
+  }
+  // Restore healthy snapshot for subsequent filter/drawer checks
+  panel.setSnapshot(btcSnapshot);
+
+  // Filter bar: selecting Bitcoin exposes BTC (Signet) + visibly disabled BTC (Mainnet — disabled) + BTC-only asset!
+  const chainSel = root.querySelector("#ob-filter-chain");
+  chainSel.value = "btc";
+  await chainSel.fire("change");
+  const netOpts = root.querySelector("#ob-filter-network").children;
+  const signetOpt = netOpts.find((o) => o.value === "signet");
+  const mainOpt = netOpts.find((o) => o.value === "mainnet");
+  assert.ok(signetOpt && signetOpt.disabled === false);
+  assert.match(squash(textOf(signetOpt)), /BTC \(Signet\)/);
+  assert.ok(mainOpt && mainOpt.disabled === true, "BTC (Mainnet) option must be visibly disabled");
+  assert.match(squash(textOf(mainOpt)), /BTC \(Mainnet.*disabled\)/i);
+
+  const assetOpts = root.querySelector("#ob-filter-asset").children.map((o) => o.value);
+  assert.deepEqual(assetOpts, ["", "BTC"]);
+
+  root.querySelector("#ob-filter-network").value = "signet";
+  await root.querySelector("#ob-filter-network").fire("change");
+  root.querySelector("#ob-filter-asset").value = "BTC";
+  await root.querySelector("#ob-filter-asset").fire("change");
+  assert.equal(fetched[fetched.length - 1], "/api/orderbook/snapshot?chain=btc&network=signet&asset=BTC");
+
+  // Post Offer drawer: selecting Bitcoin defaults to signet/BTC; switching to mainnet locks posting fail-closed!
+  await root.querySelector("#ob-post-toggle").click();
+  const postChain = root.querySelector("#ob-post-chain");
+  postChain.value = "btc";
+  await postChain.fire("change");
+  assert.equal(panel.state.form.network, "signet");
+  assert.equal(panel.state.form.asset, "BTC");
+  assert.equal(root.querySelector("#ob-btc-mainnet-lock"), null);
+  assert.equal(root.querySelector("#ob-preview-btn").disabled, false);
+
+  // Zero secret input names in rendered BTC Post Offer drawer!
+  const forbiddenSecretName = /(?:secret|seed|wif|privkey|private|passphrase|mnemonic)/i;
+  for (const inp of root.all((n) => n.tag === "input" || n.tag === "textarea" || n.tag === "select")) {
+    const id = inp.getAttribute("id") || "";
+    const name = inp.getAttribute("name") || "";
+    assert.equal(forbiddenSecretName.test(id), false, `secret-like input id: ${id}`);
+    assert.equal(forbiddenSecretName.test(name), false, `secret-like input name: ${name}`);
+  }
+
+  // Switch drawer network to mainnet -> fail-closed alert + disabled button + previewOffer refuses without fetch!
+  const prevFetchCount = fetched.length;
+  const postNet = root.querySelector("#ob-post-network");
+  postNet.value = "mainnet";
+  await postNet.fire("change");
+  const btcLock = root.querySelector("#ob-btc-mainnet-lock");
+  assert.ok(btcLock && btcLock.getAttribute("role") === "alert");
+  assert.match(squash(textOf(btcLock)), /Bitcoin Mainnet is disabled/i);
+  assert.equal(root.querySelector("#ob-preview-btn").disabled, true);
+  const blockedPreview = await panel.previewOffer();
+  assert.equal(blockedPreview.ok, false);
+  assert.match(blockedPreview.error, /Bitcoin Mainnet is disabled/i);
+  assert.equal(fetched.length, prevFetchCount, "blocked btc/mainnet preview must not hit network");
+});
+
+// ------------------------------------------------------------------ 12. Step 4B: Full-Page Boot Handoff (#ob-root -> real window.NoidBtcPanel.openWithInvite)
+
+test("12. [Step 4B + HIGH-1] Full-page boot: clicking Start swap on BOTH buy-noid (taker=Alice) and sell-noid (taker=Bob) BTC Signet quotes populates real window.NoidBtcPanel without role inversion", async () => {
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/btc/state": () => ({
+        status: 200,
+        body: {
+          ok: true,
+          mainnetBlocked: true,
+          mainnetReason: "BTC_MAINNET_ENABLED = false",
+          swaps: [],
+          profiles: { "btc-signet": { enabled: true }, "btc-regtest": { enabled: true }, "btc-mainnet": { enabled: false } },
+        },
+      }),
+      "GET /api/orderbook/snapshot": () => ({
+        status: 200,
+        body: {
+          ok: true,
+          view: {
+            pair: { chain: "btc", network: "signet", asset: "BTC", asset_decimals: 8, symbol: "NOID/BTC" },
+            sides: {
+              bids: [
+                {
+                  id: "d".repeat(64),
+                  d: "4".repeat(32),
+                  side: "buy-noid",
+                  chain: "btc",
+                  network: "signet",
+                  asset: "BTC",
+                  noid_micro: "15000000",
+                  quote_units: "150000",
+                  noid_display: "15",
+                  quote_display: "0.0015",
+                  price_display: "0.0001",
+                  maker_noid: BOB_NOID,
+                  maker_quote_addr: BTC_PUB_G,
+                  btc_pubkey: BTC_PUB_G,
+                  btc_address: BTC_SIGNET_ADDR,
+                  source: "board",
+                  expires_in_s: 900,
+                },
+              ],
+              asks: [
+                {
+                  id: "e".repeat(64),
+                  d: "5".repeat(32),
+                  side: "sell-noid",
+                  chain: "btc",
+                  network: "signet",
+                  asset: "BTC",
+                  noid_micro: "20000000",
+                  quote_units: "200000",
+                  noid_display: "20",
+                  quote_display: "0.002",
+                  price_display: "0.0001",
+                  maker_noid: ALICE_NOID,
+                  maker_quote_addr: BTC_PUB_2G,
+                  btc_pubkey: BTC_PUB_2G,
+                  btc_address: BTC_SIGNET_ADDR,
+                  source: "board",
+                  expires_in_s: 900,
+                },
+              ],
+            },
+            warnings: [],
+          },
+        },
+      }),
+    }),
+  });
+
+  // Open Orderbook panel -> renders BOTH buy-noid and sell-noid BTC Signet quotes
+  await page.byId("orderbook-toggle").click();
+  await page.flush();
+  const obRoot = page.byId("ob-root");
+  assert.equal(obRoot.hidden, false);
+  const startBtns = obRoot.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-btc");
+  assert.equal(startBtns.length, 2, "Start swap button rendered on both buy-noid and sell-noid BTC Signet rows");
+
+  // 1. Clicking Start swap on buy-noid row (Maker = Bob) -> taker is Alice, maker in bobNoid / bobBtcPubkey!
+  await startBtns[0].click();
+  await page.flush();
+  let btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.open, true);
+  assert.equal(btcState.profile, "btc-signet");
+  assert.equal(btcState.createForm.role, "alice");
+  assert.equal(btcState.createForm.noidAmount, "15");
+  assert.equal(btcState.createForm.btcAmount, "0.0015");
+  assert.equal(btcState.createForm.bobNoid, BOB_NOID);
+  assert.equal(btcState.createForm.bobBtcPubkey, BTC_PUB_G);
+  assert.equal(btcState.createForm.aliceNoid, "");
+  assert.equal(btcState.createForm.aliceBtcPubkey, "");
+  assert.equal(page.byId("btc-create-bundle-json").disabled, true, "bundle input disabled when taker is Alice");
+  assert.equal(page.byId("btc-create-receipt-file").disabled, true, "receipt input disabled when taker is Alice");
+
+  // 2. Clicking Start swap on sell-noid row (Maker = Alice) -> taker is Bob, maker in aliceNoid / aliceBtcPubkey,
+  //    stale bobNoid/bobBtcPubkey from step 1 are CLEARED, and Bob's bundle/receipt inputs are ENABLED!
+  await startBtns[1].click();
+  await page.flush();
+  btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.open, true);
+  assert.equal(btcState.profile, "btc-signet");
+  assert.equal(btcState.createForm.role, "bob");
+  assert.equal(btcState.createForm.noidAmount, "20");
+  assert.equal(btcState.createForm.btcAmount, "0.002");
+  assert.equal(btcState.createForm.aliceNoid, ALICE_NOID);
+  assert.equal(btcState.createForm.aliceBtcPubkey, BTC_PUB_2G);
+  assert.equal(btcState.createForm.bobNoid, "", "stale Alice-side bobNoid must be cleared on switch to Bob");
+  assert.equal(btcState.createForm.bobBtcPubkey, "", "stale Alice-side bobBtcPubkey must be cleared on switch to Bob");
+  assert.equal(page.byId("btc-create-role").value, "bob");
+  assert.equal(page.byId("btc-create-bundle-json").disabled, false, "bundle input MUST be enabled when taker is Bob");
+  assert.equal(page.byId("btc-create-receipt-file").disabled, false, "receipt input MUST be enabled when taker is Bob");
+
+  // 3. When taker is already Bob and fills their own Bob fields, taking a sell-noid quote preserves their Bob fields!
+  page.byId("btc-create-bob-noid").value = BOB_NOID;
+  await page.byId("btc-create-bob-noid").fire("input");
+  page.byId("btc-create-bob-pubkey").value = BTC_PUB_G;
+  await page.byId("btc-create-bob-pubkey").fire("input");
+  await startBtns[1].click();
+  await page.flush();
+  btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.createForm.role, "bob");
+  assert.equal(btcState.createForm.aliceNoid, ALICE_NOID);
+  assert.equal(btcState.createForm.aliceBtcPubkey, BTC_PUB_2G);
+  assert.equal(btcState.createForm.bobNoid, BOB_NOID, "taker's own bobNoid preserved while already Bob");
+  assert.equal(btcState.createForm.bobBtcPubkey, BTC_PUB_G, "taker's own bobBtcPubkey preserved while already Bob");
+
+  // 4. Switching back to buy-noid clears stale seller aliceNoid / aliceBtcPubkey and restores Alice role!
+  await startBtns[0].click();
+  await page.flush();
+  btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.createForm.role, "alice");
+  assert.equal(btcState.createForm.bobNoid, BOB_NOID);
+  assert.equal(btcState.createForm.bobBtcPubkey, BTC_PUB_G);
+  assert.equal(btcState.createForm.aliceNoid, "", "stale Bob-side aliceNoid cleared on switch back to Alice");
+  assert.equal(btcState.createForm.aliceBtcPubkey, "", "stale Bob-side aliceBtcPubkey cleared on switch back to Alice");
+});
+
+// ------------------------------------------------------------------ 13. Re-Audit [NEW-MEDIUM-1 & NEW-LOW-3] Split-Counterparty Prevention & Stale v4 Code Clearing
+
+test("13. [NEW-MEDIUM-1 & NEW-LOW-3] Partial buy-noid quotes clear stale bobNoid/bobBtcPubkey (preventing split-counterparty swaps) and code-less quotes clear stale v4Box.code", async () => {
+  const OTHER_BOB_NOID = noidAddress(0x77);
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/btc/state": () => ({
+        status: 200,
+        body: {
+          ok: true,
+          mainnetBlocked: true,
+          mainnetReason: "BTC_MAINNET_ENABLED = false",
+          swaps: [],
+          profiles: { "btc-signet": { enabled: true }, "btc-regtest": { enabled: true }, "btc-mainnet": { enabled: false } },
+        },
+      }),
+      "GET /api/orderbook/snapshot": () => ({
+        status: 200,
+        body: {
+          ok: true,
+          view: {
+            pair: { chain: "btc", network: "signet", asset: "BTC", asset_decimals: 8, symbol: "NOID/BTC" },
+            sides: {
+              bids: [
+                // Full buy-noid board quote WITH invite code + bob_noid + btc_pubkey
+                {
+                  id: "1".repeat(64),
+                  d: "1".repeat(32),
+                  side: "buy-noid",
+                  chain: "btc",
+                  network: "signet",
+                  asset: "BTC",
+                  noid_micro: "10000000",
+                  quote_units: "100000",
+                  noid_display: "10",
+                  quote_display: "0.001",
+                  price_display: "0.0001",
+                  maker_noid: BOB_NOID,
+                  maker_quote_addr: BTC_PUB_G,
+                  btc_pubkey: BTC_PUB_G,
+                  invite: "no1dinv1:OLD_CODED_INVITE_SAMPLE",
+                  source: "board",
+                  expires_in_s: 900,
+                },
+                // Bech32-only buy-noid board quote (has maker_noid + btc_address, NO btc_pubkey and NO invite code)
+                {
+                  id: "2".repeat(64),
+                  d: "2".repeat(32),
+                  side: "buy-noid",
+                  chain: "btc",
+                  network: "signet",
+                  asset: "BTC",
+                  noid_micro: "12000000",
+                  quote_units: "120000",
+                  noid_display: "12",
+                  quote_display: "0.0012",
+                  price_display: "0.0001",
+                  maker_noid: OTHER_BOB_NOID,
+                  maker_quote_addr: BTC_SIGNET_ADDR,
+                  btc_address: BTC_SIGNET_ADDR,
+                  source: "board",
+                  expires_in_s: 900,
+                },
+              ],
+              asks: [
+                {
+                  id: "3".repeat(64),
+                  d: "3".repeat(32),
+                  side: "sell-noid",
+                  chain: "btc",
+                  network: "signet",
+                  asset: "BTC",
+                  noid_micro: "15000000",
+                  quote_units: "150000",
+                  noid_display: "15",
+                  quote_display: "0.0015",
+                  price_display: "0.0001",
+                  maker_noid: ALICE_NOID,
+                  maker_quote_addr: BTC_PUB_G,
+                  btc_pubkey: BTC_PUB_G,
+                  source: "board",
+                  expires_in_s: 900,
+                },
+              ],
+            },
+            warnings: [],
+          },
+          maker: {
+            mode: "dry-run",
+            simulated: true,
+            halted: false,
+            stale: false,
+            // Maker-daemon buy-noid quote: has btc_pubkey ONLY (no maker_noid, no invite code)
+            quotes: [
+              {
+                quote_id: "q-maker-btc-buy-only-pk",
+                side: "buy-noid",
+                chain: "btc",
+                network: "signet",
+                asset: "BTC",
+                noid_micro: "10000000",
+                quote_units: "99500",
+                noid_display: "10",
+                quote_display: "0.000995",
+                price_display: "0.0000995",
+                btc_pubkey: BTC_PUB_2G,
+                btc_address: BTC_SIGNET_ADDR,
+              },
+            ],
+            withdraw_quote_ids: [],
+            halt_reasons: [],
+          },
+        },
+      }),
+    }),
+  });
+
+  await page.byId("orderbook-toggle").click();
+  await page.flush();
+  const obRoot = page.byId("ob-root");
+  // DOM order: [0] maker buy-noid (pubkey-only), [1] board coded full buy-noid, [2] board Bech32-only buy-noid, [3] board sell-noid
+  const startBtns = obRoot.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-btc");
+  assert.equal(startBtns.length, 4);
+
+  // (a) Start in Bob mode (click sell-noid, then populate user's own bobNoid & bobBtcPubkey),
+  //     then click Start swap on maker-daemon buy-noid quote (btc_pubkey only, NO maker_noid):
+  //     MUST clear stale bobNoid to "" (and clear aliceNoid/aliceBtcPubkey) and set bobBtcPubkey = BTC_PUB_2G!
+  await startBtns[3].click();
+  await page.flush();
+  page.byId("btc-create-bob-noid").value = BOB_NOID;
+  await page.byId("btc-create-bob-noid").fire("input");
+  page.byId("btc-create-bob-pubkey").value = BTC_PUB_G;
+  await page.byId("btc-create-bob-pubkey").fire("input");
+  let btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.createForm.role, "bob");
+  assert.equal(btcState.createForm.bobNoid, BOB_NOID);
+  assert.equal(btcState.createForm.bobBtcPubkey, BTC_PUB_G);
+
+  await startBtns[0].click(); // maker buy-noid (btc_pubkey = BTC_PUB_2G, no maker_noid)
+  await page.flush();
+  btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.createForm.role, "alice");
+  assert.equal(btcState.createForm.bobNoid, "", "NEW-MEDIUM-1(a): stale Bob-session bobNoid MUST be cleared to empty string");
+  assert.equal(btcState.createForm.bobBtcPubkey, BTC_PUB_2G, "NEW-MEDIUM-1(a): bobBtcPubkey updated to maker pubkey");
+  assert.equal(btcState.createForm.aliceNoid, "", "stale Bob-session aliceNoid cleared on switch to Alice");
+  assert.equal(btcState.createForm.aliceBtcPubkey, "", "stale Bob-session aliceBtcPubkey cleared on switch to Alice");
+
+  // (b) Load full coded buy-noid quote (populates bobNoid, bobBtcPubkey, AND v4Box.code),
+  //     then click Start swap on Bech32-only code-less buy-noid quote (has maker_noid = OTHER_BOB_NOID, NO btc_pubkey, NO code):
+  //     MUST update bobNoid = OTHER_BOB_NOID, clear stale bobBtcPubkey to "", AND clear stale v4Box.code!
+  await startBtns[1].click(); // coded full buy-noid
+  await page.flush();
+  btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.createForm.role, "alice");
+  assert.equal(btcState.createForm.bobNoid, BOB_NOID);
+  assert.equal(btcState.createForm.bobBtcPubkey, BTC_PUB_G);
+  assert.equal(page.byId("btc-inv-canonical-box").hidden, false, "coded invite shows canonical v4 box");
+  assert.equal(textOf(page.byId("btc-inv-canonical-text")), "no1dinv1:OLD_CODED_INVITE_SAMPLE");
+
+  await startBtns[2].click(); // Bech32-only code-less buy-noid
+  await page.flush();
+  btcState = page.window.NoidBtcPanel.getState();
+  assert.equal(btcState.createForm.role, "alice");
+  assert.equal(btcState.createForm.bobNoid, OTHER_BOB_NOID, "NEW-MEDIUM-1(b): bobNoid updated to new counterparty");
+  assert.equal(btcState.createForm.bobBtcPubkey, "", "NEW-MEDIUM-1(b): stale previous counterparty bobBtcPubkey MUST be cleared");
+  assert.equal(page.byId("btc-inv-canonical-box").hidden, true, "NEW-LOW-3: code-less quote MUST hide canonical v4 box");
+  assert.equal(textOf(page.byId("btc-inv-canonical-text")), "", "NEW-LOW-3: code-less quote MUST clear stale v4Box.code");
 });

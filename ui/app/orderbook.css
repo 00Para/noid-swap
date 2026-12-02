@@ -6,6 +6,9 @@
   --sol: #b59bff;
   --sol-bg: #17122a;
   --sol-rule: #44347a;
+  --btc: #f7931a;
+  --btc-bg: #261a0b;
+  --btc-rule: #7a4b10;
   margin: var(--s5) 0 var(--s6);
   padding: var(--s5);
   background: var(--panel);
@@ -202,6 +205,19 @@
   overflow-wrap: anywhere;
 }
 
+.ob-maker-quotes {
+  padding-top: var(--s2);
+  border-top: 1px solid var(--rule);
+  display: grid;
+  gap: var(--s2);
+}
+
+.ob-sats-hint {
+  display: block;
+  font-size: 11px;
+  color: var(--faint);
+}
+
 /* ---- Badges & Chips ---- */
 .ob-badge {
   display: inline-flex;
@@ -292,6 +308,12 @@
   border-color: var(--sol-rule);
 }
 
+.ob-badge.asset-btc {
+  color: var(--btc);
+  background: var(--btc-bg);
+  border-color: var(--btc-rule);
+}
+
 .ob-freeze-chip {
   display: inline-flex;
   align-items: center;
@@ -323,6 +345,10 @@
 
 .ob-c-sol {
   color: var(--sol);
+}
+
+.ob-c-btc {
+  color: var(--btc);
 }
 
 /* ---- Alerts & Summary Strip ---- */

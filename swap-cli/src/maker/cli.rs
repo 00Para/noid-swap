@@ -3,9 +3,11 @@
 //! Subcommands:
 //! - `swap-cli maker init`
 //! - `swap-cli maker check`
+//! - `swap-cli maker preflight`
 //! - `swap-cli maker tick`
 //! - `swap-cli maker run`
 //! - `swap-cli maker status`
+//! - `swap-cli maker halt`
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use htlc_harness::mm_vault::{build_mm_vault, MIN_CONTINUING_PAYMENT_FEE_BASE};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::btc_params::BTC_MAINNET_ENABLED;
 use crate::parano1d_ext::preflight::{evaluate_preflight, NodeStatusInfo, PreflightOptions};
 use crate::parano1d_ext::{
     atomic_write_0600, normalize_fixed_hex, parent_dir, read_regular_file_bounded, redact_url,
@@ -24,11 +27,14 @@ use crate::parano1d_ext::{
 use crate::sol_params::{is_reserved_program_id, MAINNET_GENESIS_HASH};
 use crate::solkey::parse_pubkey_strict;
 use crate::swapfile::SwapLock;
+use crate::watch::btc::EsploraClient;
 use crate::watch::exec::ExecJsonRpc;
 use crate::watch::http::{is_loopback_http, normalize_endpoint, HttpJsonRpc, HttpUrl};
 use crate::watch::{FixtureRpc, JsonRpc};
 
-use super::config::{MakerAsset, MakerChain, MakerConfig, MakerMode};
+use super::config::{
+    validate_btc_address, validate_btc_pubkey, MakerAsset, MakerChain, MakerConfig, MakerMode,
+};
 use super::daemon::{
     format_active_swap_checks, ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs,
     MakerTickReport,
@@ -36,8 +42,10 @@ use super::daemon::{
 use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed, QuoteLevel};
 use super::state::MakerState;
 use super::watchers::{
-    normalize_eth_address, poll_eth_chain_health_for_plan, poll_sol_chain_health, EthHtlcCheckPlan,
-    PINNED_ETH_MAINNET_ERC20_HTLC_ADDR, PINNED_ETH_MAINNET_HTLC_ADDR,
+    normalize_eth_address, poll_btc_chain_health, poll_eth_chain_health_for_plan,
+    poll_sol_chain_health, validate_btc_esplora_url, validate_btc_esplora_url_basic,
+    BtcEsploraSource, EthHtlcCheckPlan, PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
+    PINNED_ETH_MAINNET_HTLC_ADDR,
 };
 use super::{MAX_NOID_DUAL_TIP_DIFF, MIN_NOID_DUST_MICRO};
 
@@ -62,17 +70,25 @@ const DEFAULT_RUN_INTERVAL_SECS: u64 = 30;
 
 const MAKER_USAGE: &str = "usage:
   swap-cli maker init --out CONFIG --state STATE --spending-key HEX --recovery-key HEX
-                      [--payout-recipient HEX] [--chain eth-sepolia|eth-rehearsal|eth-mainnet|sol-devnet|sol-rehearsal|sol-mainnet]
-                      [--asset eth|usdt|usdc|sol] [--start-height N] [--period-blocks N]
+                      [--payout-recipient HEX] [--chain eth-sepolia|eth-rehearsal|eth-mainnet|sol-devnet|sol-rehearsal|sol-mainnet|btc-signet|btc-mainnet]
+                      [--asset eth|usdt|usdc|sol|btc] [--btc-pubkey HEX] [--btc-address ADDR]
+                      [--start-height N] [--period-blocks N]
                       [--budget-micronoid N] [--max-payout-micronoid N] [--max-fee-micronoid N]
                       [--min-retained-micronoid N] [--recover-at N] [--expected-claim-fee-micronoid N]
                       [--vault-balance-micronoid N] [--kill-switch-file FILE] [--require-dual-rpc] [--force]
   swap-cli maker check --config FILE
+  swap-cli maker preflight --config FILE
+                           [--btc-api URL [--btc-api-2 URL]]
+                           [--noid-fixture FILE [--noid-fixture-2 FILE] | --noid-rpc URL [--noid-rpc-2 URL]]
+                           [--chain-health-fixture FILE (fixtures only)] [--now UNIX (fixtures only)]
+                           [--allow-zero-peers] [--allow-testnet] [--allow-pre-v2-1]
+                           [--allow-plain-http] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS]
   swap-cli maker tick --config FILE --state STATE
                       (--price-fixture FILE | --price-url URL)
                       (--noid-fixture FILE [--noid-fixture-2 FILE] | --noid-rpc URL [--noid-rpc-2 URL])
                       [--eth-rpc URL [--eth-rpc-2 URL] [--eth-rpc2-is-remote] [--eth-htlc-addr 0x...] [--eth-erc20-htlc-addr 0x...]]
                       [--sol-rpc URL [--sol-rpc-2 URL] [--sol-rpc2-is-remote] [--sol-program-id BASE58] [--sol-genesis-hash BASE58]]
+                      [--btc-api URL [--btc-api-2 URL]]
                       [--preflight-fixture FILE (fixtures only)] [--chain-health-fixture FILE (fixtures only)]
                       [--quotes-out FILE] [--t21-share-bps N] [--t21-marker-tripped] [--proof-pool-ready N]
                       [--now UNIX (fixtures only)] [--write] [--lock-timeout-secs 1..=60]
@@ -81,7 +97,9 @@ const MAKER_USAGE: &str = "usage:
                       [--allow-plain-http] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS]
   swap-cli maker run  --config FILE --state STATE [same flags as tick]
                       [--interval-secs N] [--max-ticks K]
-  swap-cli maker status --state STATE [--config FILE]";
+  swap-cli maker status --state STATE [--config FILE]
+  swap-cli maker halt --config FILE [--state STATE] [--quotes-out FILE] [--kill-switch-file FILE]
+                      [--reason TEXT] [--now UNIX] [--lock-timeout-secs 1..=60]";
 
 /// Entry point called by `swap-cli/src/main.rs` when the first command is `maker`.
 pub fn run_maker_cmd(args: &[String]) -> Res<()> {
@@ -94,9 +112,11 @@ pub fn run_maker_cmd(args: &[String]) -> Res<()> {
     match sub.as_str() {
         "init" => cmd_init(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "preflight" => cmd_preflight(&args[1..]),
         "tick" => cmd_tick(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "status" => cmd_status(&args[1..]),
+        "halt" => cmd_halt(&args[1..]),
         other => Err(format!("unknown maker subcommand {other:?}\n{MAKER_USAGE}")),
     }
 }
@@ -241,7 +261,7 @@ pub fn scrub_sensitive_urls(msg: &str, urls: &[&str]) -> String {
             out = out.replace(trimmed, &clean);
         }
         if let Some((scheme, rest)) = trimmed.split_once("://") {
-            let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let cut = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
             let (authority, suffix) = rest.split_at(cut);
             let host = authority.rsplit_once('@').map_or(authority, |(creds, host)| {
                 if !creds.is_empty() {
@@ -249,11 +269,24 @@ pub fn scrub_sensitive_urls(msg: &str, urls: &[&str]) -> String {
                 }
                 host
             });
+            if clean == "<redacted-url>" {
+                if let Some((creds, _)) = rest.rsplit_once('@') {
+                    if !creds.is_empty() {
+                        out = out.replace(&format!("{creds}@"), "");
+                    }
+                }
+                out = out.replace(rest, "<redacted-url>");
+            }
+            let safe_host = if clean == "<redacted-url>" {
+                "<redacted-url>"
+            } else {
+                host
+            };
             if !suffix.is_empty() {
                 out = out.replace(&format!("{scheme}://{host}{suffix}"), &clean);
                 if suffix != "/" {
-                    out = out.replace(&format!("{authority}{suffix}"), host);
-                    out = out.replace(&format!("{host}{suffix}"), host);
+                    out = out.replace(&format!("{authority}{suffix}"), safe_host);
+                    out = out.replace(&format!("{host}{suffix}"), safe_host);
                     out = out.replace(suffix, "");
                 }
                 let (path_only, query_opt) = match suffix.split_once('?') {
@@ -304,7 +337,10 @@ pub fn scrub_sensitive_urls(msg: &str, urls: &[&str]) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')' | ','))
             .unwrap_or(tail.len());
         let candidate = &tail[..end];
-        scrubbed.push_str(&redact_url(candidate));
+        let trimmed_candidate = candidate.trim_end_matches([':', ';', '.']);
+        let trailing_punct = &candidate[trimmed_candidate.len()..];
+        scrubbed.push_str(&redact_url(trimmed_candidate));
+        scrubbed.push_str(trailing_punct);
         rest = &tail[end..];
     }
     scrubbed
@@ -387,6 +423,10 @@ struct ExportedQuoteItem {
     tier_usd_cents: u64,
     eff_price_e8: String,
     expires_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    btc_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    btc_address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -433,11 +473,33 @@ fn chain_to_orderbook_network(chain: MakerChain) -> Res<(&'static str, &'static 
         MakerChain::SolMainnet => Ok(("sol", "mainnet")),
         MakerChain::SolDevnet => Ok(("sol", "devnet")),
         MakerChain::SolRehearsal => Ok(("sol", "localnet")),
+        MakerChain::BtcSignet => Ok(("btc", "signet")),
+        MakerChain::BtcMainnet => {
+            if !BTC_MAINNET_ENABLED {
+                return Err(
+                    "--quotes-out refuses btc-mainnet (FAIL-CLOSED: BTC_MAINNET_ENABLED = false)"
+                        .to_string(),
+                );
+            }
+            Ok(("btc", "mainnet"))
+        }
     }
 }
 
-fn quote_to_exported_item(q: &QuoteLevel) -> Res<ExportedQuoteItem> {
+fn quote_to_exported_item(
+    q: &QuoteLevel,
+    btc_pubkey: Option<&str>,
+    btc_address: Option<&str>,
+) -> Res<ExportedQuoteItem> {
     let (chain, network) = chain_to_orderbook_network(q.chain)?;
+    let (item_btc_pubkey, item_btc_address) = if q.chain.is_btc() {
+        (
+            btc_pubkey.map(str::to_string),
+            btc_address.map(str::to_string),
+        )
+    } else {
+        (None, None)
+    };
     Ok(ExportedQuoteItem {
         quote_id: q.quote_id.clone(),
         side: q.side.as_str(),
@@ -450,14 +512,31 @@ fn quote_to_exported_item(q: &QuoteLevel) -> Res<ExportedQuoteItem> {
         tier_usd_cents: q.tier_usd_cents,
         eff_price_e8: q.noid_usd_price_e8.to_string(),
         expires_at: q.expires_at,
+        btc_pubkey: item_btc_pubkey,
+        btc_address: item_btc_address,
     })
 }
 
 /// Atomically export a schema-validated `MakerTickReport` snapshot to `--quotes-out`
 /// matching the UI `orderbook-view.js` schema and caps.
 pub fn write_quotes_snapshot(path: &Path, report: &MakerTickReport, generated_at: u64) -> Res<()> {
+    write_quotes_snapshot_with_config(path, report, generated_at, None)
+}
+
+/// Atomically export a schema-validated `MakerTickReport` snapshot to `--quotes-out`, attaching
+/// normalized `btc_pubkey` / `btc_address` metadata to BTC quote entries when configured.
+pub fn write_quotes_snapshot_with_config(
+    path: &Path,
+    report: &MakerTickReport,
+    generated_at: u64,
+    config: Option<&MakerConfig>,
+) -> Res<()> {
     let mode_str = report.mode.as_str();
     let simulated = report.mode != MakerMode::Live;
+    let (btc_pubkey, btc_address) = match config {
+        Some(cfg) => (cfg.normalized_btc_pubkey()?, cfg.normalized_btc_address()?),
+        None => (None, None),
+    };
     let mut quotes = if report.halted {
         Vec::new()
     } else {
@@ -465,7 +544,7 @@ pub fn write_quotes_snapshot(path: &Path, report: &MakerTickReport, generated_at
             .planned_quotes
             .iter()
             .take(MAX_EXPORTED_QUOTES)
-            .map(quote_to_exported_item)
+            .map(|q| quote_to_exported_item(q, btc_pubkey.as_deref(), btc_address.as_deref()))
             .collect::<Res<Vec<_>>>()?
     };
     if report.halted {
@@ -512,6 +591,8 @@ fn cmd_init(args: &[String]) -> Res<()> {
             "payout-recipient",
             "chain",
             "asset",
+            "btc-pubkey",
+            "btc-address",
             "start-height",
             "period-blocks",
             "budget-micronoid",
@@ -548,6 +629,14 @@ fn cmd_init(args: &[String]) -> Res<()> {
     let asset = match opt_flag(&flags, "asset") {
         Some(s) => MakerAsset::from_str(s)?,
         None => chain.default_asset(),
+    };
+    let btc_pubkey = match opt_flag(&flags, "btc-pubkey") {
+        Some(raw) => Some(validate_btc_pubkey("--btc-pubkey", raw)?),
+        None => None,
+    };
+    let btc_address = match opt_flag(&flags, "btc-address") {
+        Some(raw) => Some(validate_btc_address("--btc-address", raw)?.1),
+        None => None,
     };
 
     let start_height = parse_u64_flag(&flags, "start-height")?.unwrap_or(DEFAULT_START_HEIGHT);
@@ -607,6 +696,8 @@ fn cmd_init(args: &[String]) -> Res<()> {
     if let Some(ks) = opt_flag(&flags, "kill-switch-file") {
         config.risk.kill_switch_file = Some(PathBuf::from(ks));
     }
+    config.btc_pubkey = btc_pubkey;
+    config.btc_address = btc_address;
 
     let mm_params = config.validate()?;
     let compiled = build_mm_vault(&mm_params)
@@ -620,7 +711,7 @@ fn cmd_init(args: &[String]) -> Res<()> {
         state.save_new(&state_path)?;
     }
 
-    print_json(&json!({
+    let mut out = json!({
         "ok": true,
         "config_path": out_path.display().to_string(),
         "state_path": state_path.display().to_string(),
@@ -632,7 +723,16 @@ fn cmd_init(args: &[String]) -> Res<()> {
         "vault_balance_micronoid": vault_balance_micronoid,
         "budget_micronoid": budget_micronoid,
         "next_boundary_height": state.vault_state.next_boundary_height,
-    }))
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(pk) = &config.btc_pubkey {
+            obj.insert("btc_pubkey".into(), json!(pk));
+        }
+        if let Some(addr) = &config.btc_address {
+            obj.insert("btc_address".into(), json!(addr));
+        }
+    }
+    print_json(&out)
 }
 
 // ---------------------------------------------------------------- maker check
@@ -661,6 +761,282 @@ fn cmd_check(args: &[String]) -> Res<()> {
         "mm_vault_root_address": compiled.root_address().to_bech32(),
         "mm_vault_rpc_definition": compiled.rpc_definition_json(),
     }))
+}
+
+// ---------------------------------------------------------------- maker preflight
+
+fn cmd_preflight(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &[
+            "config",
+            "btc-api",
+            "btc-api-2",
+            "noid-fixture",
+            "noid-fixture-2",
+            "noid-rpc",
+            "noid-rpc-2",
+            "chain-health-fixture",
+            "now",
+            "transport",
+            "curl-path",
+            "rpc-timeout",
+        ],
+        &[
+            "allow-zero-peers",
+            "allow-testnet",
+            "allow-pre-v2-1",
+            "allow-plain-http",
+        ],
+    )?;
+
+    let cfg_path = PathBuf::from(req_flag(&flags, "config")?);
+    let config = MakerConfig::load(&cfg_path)?;
+    let mm_params = config.validate()?;
+    let compiled =
+        build_mm_vault(&mm_params).map_err(|e| format!("mm_vault compilation failed: {e}"))?;
+
+    let btc_api = opt_flag(&flags, "btc-api").map(str::to_string);
+    let btc_api_2 = opt_flag(&flags, "btc-api-2").map(str::to_string);
+    let noid_fixture = opt_flag(&flags, "noid-fixture").map(PathBuf::from);
+    let noid_fixture_2 = opt_flag(&flags, "noid-fixture-2").map(PathBuf::from);
+    let noid_rpc = opt_flag(&flags, "noid-rpc").map(str::to_string);
+    let noid_rpc_2 = opt_flag(&flags, "noid-rpc-2").map(str::to_string);
+    let chain_health_fixture = opt_flag(&flags, "chain-health-fixture").map(PathBuf::from);
+    let now_override = parse_u64_flag(&flags, "now")?;
+    let net = parse_net_opts(&flags)?;
+
+    if btc_api_2.is_some() && btc_api.is_none() {
+        return Err("--btc-api-2 requires --btc-api".to_string());
+    }
+    if noid_fixture.is_some() && noid_rpc.is_some() {
+        return Err("give at most one of --noid-fixture FILE or --noid-rpc URL".to_string());
+    }
+    if noid_fixture_2.is_some() && noid_fixture.is_none() {
+        return Err("--noid-fixture-2 requires --noid-fixture".to_string());
+    }
+    if noid_rpc_2.is_some() && noid_rpc.is_none() {
+        return Err("--noid-rpc-2 requires --noid-rpc".to_string());
+    }
+    if let (Some(a), Some(b)) = (&noid_fixture, &noid_fixture_2) {
+        check_distinct_fixtures(a, b)?;
+    }
+    if let (Some(a), Some(b)) = (&noid_rpc, &noid_rpc_2) {
+        check_distinct_rpc_urls("noid", a, b)?;
+    }
+    if let (Some(a), Some(b)) = (&btc_api, &btc_api_2) {
+        check_distinct_btc_api_urls(a, b)?;
+    }
+
+    let any_live = btc_api.is_some() || noid_rpc.is_some();
+    if now_override.is_some() && any_live {
+        return Err(
+            "--now is for offline fixtures only: refused together with --btc-api or --noid-rpc"
+                .to_string(),
+        );
+    }
+    if chain_health_fixture.is_some() && any_live {
+        return Err(
+            "--chain-health-fixture is for offline fixtures only: refused together with --btc-api or --noid-rpc"
+                .to_string(),
+        );
+    }
+
+    let mut sensitive_urls: Vec<&str> = Vec::new();
+    for opt in [&btc_api, &btc_api_2, &noid_rpc, &noid_rpc_2] {
+        if let Some(u) = opt {
+            sensitive_urls.push(u.as_str());
+        }
+    }
+
+    let enabled_chains = config.enabled_chains();
+    let enabled_btc_chains: Vec<MakerChain> =
+        enabled_chains.iter().copied().filter(|c| c.is_btc()).collect();
+    if btc_api.is_some() && enabled_btc_chains.len() > 1 {
+        return Err(
+            "multiple Bitcoin chains are enabled in config while only one --btc-api endpoint pair is supported"
+                .to_string(),
+        );
+    }
+
+    let now_unix = now_override.unwrap_or_else(system_now_unix);
+    let mut preflight_issues: Vec<String> = Vec::new();
+    let mut chain_health: Vec<ChainHealth> = Vec::new();
+
+    if let Some(ch_path) = &chain_health_fixture {
+        let entries = load_chain_health_fixture(ch_path)?;
+        for &chain in &enabled_chains {
+            let matching: Vec<&ChainHealth> = entries.iter().filter(|e| e.chain == chain).collect();
+            match matching.as_slice() {
+                [ch] => {
+                    if (config.risk.require_dual_rpc || chain.is_mainnet() || chain.is_btc())
+                        && !ch.dual_rpc_ok
+                    {
+                        preflight_issues.push(format!(
+                            "chain health dual_rpc_ok=false for {chain}: {}",
+                            ch.issues.join("; ")
+                        ));
+                    }
+                    if (chain.is_mainnet() || chain.is_btc()) && !ch.program_immutable_ok {
+                        preflight_issues.push(format!(
+                            "chain health program_immutable_ok=false for {chain}: {}",
+                            ch.issues.join("; ")
+                        ));
+                    }
+                }
+                [] => {
+                    if config.risk.require_dual_rpc || chain.is_mainnet() {
+                        preflight_issues.push(format!(
+                            "missing required chain health attestation for {chain}"
+                        ));
+                    }
+                }
+                many => {
+                    preflight_issues.push(format!(
+                        "duplicate chain_health entries ({}) for {chain}",
+                        many.len()
+                    ));
+                }
+            }
+        }
+        chain_health = entries;
+    } else if let Some(u1) = &btc_api {
+        let btc_chain = enabled_btc_chains.first().copied().ok_or_else(|| {
+            "--btc-api was supplied but config has no enabled Bitcoin market".to_string()
+        })?;
+        let norm1 = validate_btc_esplora_url(btc_chain, "--btc-api", u1)?;
+        let norm2 = match &btc_api_2 {
+            Some(u2) => Some(validate_btc_esplora_url(btc_chain, "--btc-api-2", u2)?),
+            None => None,
+        };
+        let raw_btc_urls: Vec<String> = [&btc_api, &btc_api_2]
+            .into_iter()
+            .filter_map(|o| o.clone())
+            .collect();
+        let c1 = open_btc_esplora(&net, &norm1, &sensitive_urls)?;
+        let c2 = match &norm2 {
+            Some(u2) => Some(open_btc_esplora(&net, u2, &sensitive_urls)?),
+            None => None,
+        };
+        let ch = poll_btc_chain_health(
+            btc_chain,
+            &c1,
+            c2.as_ref().map(|c| c as &dyn BtcEsploraSource),
+            now_unix,
+            config.risk.require_dual_rpc,
+            &raw_btc_urls,
+        );
+        if !ch.dual_rpc_ok || !ch.program_immutable_ok {
+            let detail = if ch.issues.is_empty() {
+                "BTC Esplora health check failed".to_string()
+            } else {
+                ch.issues.join("; ")
+            };
+            preflight_issues.push(format!("btc preflight failed on {btc_chain}: {detail}"));
+        }
+        chain_health.push(ch);
+    }
+
+    // Optional Parano1d preflight evaluation when --noid-fixture or --noid-rpc is provided.
+    let preflight_opts = PreflightOptions {
+        allow_zero_peers: flags.contains_key("allow-zero-peers"),
+        allow_testnet: flags.contains_key("allow-testnet"),
+        allow_pre_v2_1: flags.contains_key("allow-pre-v2-1"),
+        ..PreflightOptions::default()
+    };
+    let mut noid_tip_opt: Option<u64> = None;
+    if noid_fixture.is_some() || noid_rpc.is_some() {
+        let primary_rpc: Box<dyn JsonRpc> = match (&noid_fixture, &noid_rpc) {
+            (Some(p), None) => {
+                Box::new(FixtureRpc::from_file(p).map_err(|e| format!("--noid-fixture: {e}"))?)
+            }
+            (None, Some(u)) => open_json_rpc(&net, "Parano1d", u)?,
+            _ => unreachable!(),
+        };
+        let rep = evaluate_preflight(&primary_rpc, &preflight_opts).map_err(|e| {
+            scrub_sensitive_urls(&format!("preflight evaluation failed: {e}"), &sensitive_urls)
+        })?;
+        if !rep.ok {
+            for r in &rep.reasons {
+                preflight_issues.push(format!("parano1d preflight: {r}"));
+            }
+        }
+        let (tip, hash) = read_noid_chain_tip(
+            &primary_rpc,
+            Some((rep.chain_info.height, rep.chain_info.best_hash)),
+            &sensitive_urls,
+        )?;
+        noid_tip_opt = Some(tip);
+        if let Some(p2) = &noid_fixture_2 {
+            let sec_rpc = FixtureRpc::from_file(p2).map_err(|e| format!("--noid-fixture-2: {e}"))?;
+            let (dual_ok, dual_issues) = compare_noid_dual(
+                &primary_rpc,
+                tip,
+                &hash,
+                &sec_rpc,
+                &preflight_opts,
+                &sensitive_urls,
+            );
+            if !dual_ok {
+                preflight_issues.extend(dual_issues);
+            }
+        } else if let Some(u2) = &noid_rpc_2 {
+            let sec_rpc = open_json_rpc(&net, "Parano1d", u2)?;
+            let (dual_ok, dual_issues) = compare_noid_dual(
+                &primary_rpc,
+                tip,
+                &hash,
+                &sec_rpc,
+                &preflight_opts,
+                &sensitive_urls,
+            );
+            if !dual_ok {
+                preflight_issues.extend(dual_issues);
+            }
+        } else if config.risk.require_dual_rpc {
+            preflight_issues.push(
+                "require_dual_rpc=true requires a second independent Parano1d node (--noid-rpc-2 / --noid-fixture-2)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if !preflight_issues.is_empty() {
+        return Err(scrub_sensitive_urls(
+            &format!("maker preflight failed: {}", preflight_issues.join("; ")),
+            &sensitive_urls,
+        ));
+    }
+
+    let enabled_markets: Vec<String> = config
+        .markets
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| format!("{}/{}", m.chain, m.asset))
+        .collect();
+    let mut out = json!({
+        "ok": true,
+        "config_path": cfg_path.display().to_string(),
+        "mode": config.mode.as_str(),
+        "require_dual_rpc": config.risk.require_dual_rpc,
+        "enabled_markets": enabled_markets,
+        "btc_mainnet_enabled": BTC_MAINNET_ENABLED,
+        "kill_switch_active": config.kill_switch_file_present(),
+        "mm_vault_root_address": compiled.root_address().to_bech32(),
+        "chain_health": chain_health,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(tip) = noid_tip_opt {
+            obj.insert("noid_tip".into(), json!(tip));
+        }
+        if let Some(pk) = &config.btc_pubkey {
+            obj.insert("btc_pubkey".into(), json!(pk));
+        }
+        if let Some(addr) = &config.btc_address {
+            obj.insert("btc_address".into(), json!(addr));
+        }
+    }
+    print_json(&out)
 }
 
 // ---------------------------------------------------------------- RPC & source helpers
@@ -732,8 +1108,21 @@ fn check_distinct_fixtures(a: &Path, b: &Path) -> Res<()> {
 }
 
 /// Enforce distinct independent RPC endpoints (matching `sol_check_distinct_endpoints` in `main.rs`):
-/// refuses identical origins AND refuses two different ports on the same non-localhost host.
+/// validates both URLs via [`HttpUrl::parse_web`] first (rejecting credentials, fragments, and
+/// malformed hosts before any host string can be echoed), then refuses identical origins and
+/// same non-localhost hosts.
 fn check_distinct_rpc_urls(kind: &str, a: &str, b: &str) -> Res<()> {
+    HttpUrl::parse_web(a.trim())
+        .map_err(|_| format!("{}: invalid --{kind}-rpc URL", redact_url(a)))?;
+    HttpUrl::parse_web(b.trim())
+        .map_err(|_| format!("{}: invalid --{kind}-rpc-2 URL", redact_url(b)))?;
+    let safe_host = |raw: &str, host: &str| -> String {
+        if redact_url(raw) == "<redacted-url>" {
+            "<redacted-host>".to_string()
+        } else {
+            host.to_string()
+        }
+    };
     match (normalize_endpoint(a), normalize_endpoint(b)) {
         (Some(ea), Some(eb)) if ea.origin == eb.origin => Err(format!(
             "--{kind}-rpc-2 must be a distinct endpoint from --{kind}-rpc (both are {})",
@@ -741,7 +1130,7 @@ fn check_distinct_rpc_urls(kind: &str, a: &str, b: &str) -> Res<()> {
         )),
         (Some(ea), Some(eb)) if ea.host == eb.host && ea.host != "localhost" => Err(format!(
             "--{kind}-rpc-2 must be on a different host from --{kind}-rpc (both point to {}; use two independent RPC providers)",
-            ea.host
+            safe_host(a, &ea.host)
         )),
         (None, _) | (_, None) if a.trim().eq_ignore_ascii_case(b.trim()) => Err(format!(
             "--{kind}-rpc-2 must be a distinct endpoint from --{kind}-rpc (both are {})",
@@ -749,6 +1138,41 @@ fn check_distinct_rpc_urls(kind: &str, a: &str, b: &str) -> Res<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Enforce distinct independent Bitcoin Esplora explorers (`--btc-api` vs `--btc-api-2`).
+/// Validates both URLs via [`validate_btc_esplora_url_basic`] first so credentials, fragments,
+/// and malformed hosts are rejected with redacted errors before any host comparison or formatting.
+fn check_distinct_btc_api_urls(a: &str, b: &str) -> Res<()> {
+    let na = validate_btc_esplora_url_basic("--btc-api", a)?;
+    let nb = validate_btc_esplora_url_basic("--btc-api-2", b)?;
+    let safe_host = |raw: &str, host: &str| -> String {
+        if redact_url(raw) == "<redacted-url>" {
+            "<redacted-host>".to_string()
+        } else {
+            host.to_string()
+        }
+    };
+    match (normalize_endpoint(&na), normalize_endpoint(&nb)) {
+        (Some(ea), Some(eb)) if ea.origin == eb.origin => Err(format!(
+            "--btc-api-2 must be a distinct explorer endpoint from --btc-api (both are {})",
+            redact_url(&na)
+        )),
+        (Some(ea), Some(eb)) if ea.host == eb.host && ea.host != "localhost" => Err(format!(
+            "--btc-api-2 must be on a different host from --btc-api (both point to {}; use two independent BTC explorers)",
+            safe_host(&na, &ea.host)
+        )),
+        (None, _) | (_, None) if na.eq_ignore_ascii_case(&nb) => Err(format!(
+            "--btc-api-2 must be a distinct explorer endpoint from --btc-api (both are {})",
+            redact_url(&na)
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn open_btc_esplora(net: &NetOpts, url: &str, sensitive_urls: &[&str]) -> Res<EsploraClient> {
+    EsploraClient::new(url, net.use_curl, net.curl_path.as_deref(), net.timeout, false)
+        .map_err(|e| scrub_sensitive_urls(&format!("BTC Esplora client error: {e}"), sensitive_urls))
 }
 
 /// Strictly read `(chain_info.height, canonical_64_hex_best_hash)` from `paranoid_getChainInfo`,
@@ -884,6 +1308,8 @@ struct TickSources {
     sol_rpc_2: Option<String>,
     sol_program_id: Option<String>,
     sol_genesis_hash: Option<String>,
+    btc_api: Option<String>,
+    btc_api_2: Option<String>,
     preflight_fixture: Option<PathBuf>,
     chain_health_fixture: Option<PathBuf>,
     t21_share_bps: Option<u32>,
@@ -908,6 +1334,8 @@ impl TickSources {
             &self.eth_rpc_2,
             &self.sol_rpc,
             &self.sol_rpc_2,
+            &self.btc_api,
+            &self.btc_api_2,
         ] {
             if let Some(u) = opt {
                 urls.push(u.as_str());
@@ -937,6 +1365,17 @@ impl TickSources {
         }
         out
     }
+
+    fn raw_btc_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(u) = &self.btc_api {
+            out.push(u.clone());
+        }
+        if let Some(u) = &self.btc_api_2 {
+            out.push(u.clone());
+        }
+        out
+    }
 }
 
 const TICK_VALUE_FLAGS: &[&str] = &[
@@ -957,6 +1396,8 @@ const TICK_VALUE_FLAGS: &[&str] = &[
     "sol-rpc-2",
     "sol-program-id",
     "sol-genesis-hash",
+    "btc-api",
+    "btc-api-2",
     "preflight-fixture",
     "chain-health-fixture",
     "t21-share-bps",
@@ -1071,6 +1512,8 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         }
         None => None,
     };
+    let btc_api = opt_flag(flags, "btc-api").map(str::to_string);
+    let btc_api_2 = opt_flag(flags, "btc-api-2").map(str::to_string);
     let preflight_fixture = opt_flag(flags, "preflight-fixture").map(PathBuf::from);
     let chain_health_fixture = opt_flag(flags, "chain-health-fixture").map(PathBuf::from);
 
@@ -1098,6 +1541,9 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     if sol_genesis_hash.is_some() && sol_rpc.is_none() {
         return Err("--sol-genesis-hash requires --sol-rpc".to_string());
     }
+    if btc_api_2.is_some() && btc_api.is_none() {
+        return Err("--btc-api-2 requires --btc-api".to_string());
+    }
 
     if let (Some(a), Some(b)) = (&noid_fixture, &noid_fixture_2) {
         check_distinct_fixtures(a, b)?;
@@ -1111,13 +1557,19 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     if let (Some(a), Some(b)) = (&sol_rpc, &sol_rpc_2) {
         check_distinct_rpc_urls("sol", a, b)?;
     }
+    if let (Some(a), Some(b)) = (&btc_api, &btc_api_2) {
+        check_distinct_btc_api_urls(a, b)?;
+    }
 
-    let any_live_network =
-        price_url.is_some() || noid_rpc.is_some() || eth_rpc.is_some() || sol_rpc.is_some();
+    let any_live_network = price_url.is_some()
+        || noid_rpc.is_some()
+        || eth_rpc.is_some()
+        || sol_rpc.is_some()
+        || btc_api.is_some();
     let now_override = parse_u64_flag(flags, "now")?;
     if now_override.is_some() && any_live_network {
         return Err(
-            "--now is for offline recorded fixtures only: refused together with --price-url, --noid-rpc, --eth-rpc, or --sol-rpc"
+            "--now is for offline recorded fixtures only: refused together with --price-url, --noid-rpc, --eth-rpc, --sol-rpc, or --btc-api"
                 .to_string(),
         );
     }
@@ -1131,7 +1583,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
 
     if chain_health_fixture.is_some() && any_live_network {
         return Err(
-            "--chain-health-fixture is for offline fixture runs only: refused together with --price-url, --noid-rpc, --eth-rpc, or --sol-rpc"
+            "--chain-health-fixture is for offline fixture runs only: refused together with --price-url, --noid-rpc, --eth-rpc, --sol-rpc, or --btc-api"
                 .to_string(),
         );
     }
@@ -1209,6 +1661,12 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     if let Some(u) = &sol_rpc_2 {
         let _ = open_json_rpc(&net, "Solana", u)?;
     }
+    if let Some(u) = &btc_api {
+        let _ = validate_btc_esplora_url_basic("--btc-api", u)?;
+    }
+    if let Some(u) = &btc_api_2 {
+        let _ = validate_btc_esplora_url_basic("--btc-api-2", u)?;
+    }
 
     let preflight_opts = PreflightOptions {
         allow_zero_peers: flags.contains_key("allow-zero-peers"),
@@ -1235,6 +1693,8 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         sol_rpc_2,
         sol_program_id,
         sol_genesis_hash,
+        btc_api,
+        btc_api_2,
         preflight_fixture,
         chain_health_fixture,
         t21_share_bps,
@@ -1285,6 +1745,23 @@ fn validate_sources_against_config(src: &TickSources, config: &MakerConfig) -> R
             "multiple Solana chains are enabled in config while only one --sol-rpc endpoint pair is supported; enable at most one Solana chain per daemon"
                 .to_string(),
         );
+    }
+    let enabled_btc_chains: Vec<MakerChain> =
+        enabled.iter().copied().filter(|c| c.is_btc()).collect();
+    if src.btc_api.is_some() && enabled_btc_chains.len() > 1 {
+        return Err(
+            "multiple Bitcoin chains are enabled in config while only one --btc-api endpoint pair is supported; enable at most one Bitcoin chain per daemon"
+                .to_string(),
+        );
+    }
+    if let Some(btc_url1) = &src.btc_api {
+        let btc_chain = enabled_btc_chains.first().copied().ok_or_else(|| {
+            "--btc-api was supplied but config has no enabled Bitcoin market".to_string()
+        })?;
+        let _ = validate_btc_esplora_url(btc_chain, "--btc-api", btc_url1)?;
+        if let Some(btc_url2) = &src.btc_api_2 {
+            let _ = validate_btc_esplora_url(btc_chain, "--btc-api-2", btc_url2)?;
+        }
     }
 
     if let (Some(cli_prog), Some(cfg_prog)) =
@@ -1376,13 +1853,14 @@ fn gather_tick_inputs(
         _ => Err("no price source configured".to_string()),
     };
 
-    // 2. Counterparty chain health: offline fixture OR live dual-RPC ETH/SOL watchers.
+    // 2. Counterparty chain health: offline fixture OR live dual-RPC/dual-explorer ETH/SOL/BTC watchers.
     let chain_health = if let Some(path) = &src.chain_health_fixture {
         load_chain_health_fixture(path)?
     } else {
         let mut health_list = Vec::new();
         let raw_eth_urls = src.raw_eth_urls();
         let raw_sol_urls = src.raw_sol_urls();
+        let raw_btc_urls = src.raw_btc_urls();
         let require_dual = config.risk.require_dual_rpc || src.auth.live_flag;
 
         for chain in config.enabled_chains() {
@@ -1441,6 +1919,28 @@ fn gather_tick_inputs(
                         now_unix,
                         require_dual,
                         &raw_sol_urls,
+                    );
+                    health_list.push(ch);
+                }
+            } else if chain.is_btc() {
+                if let Some(btc_url1) = &src.btc_api {
+                    let norm1 = validate_btc_esplora_url(chain, "--btc-api", btc_url1)?;
+                    let norm2 = match &src.btc_api_2 {
+                        Some(u2) => Some(validate_btc_esplora_url(chain, "--btc-api-2", u2)?),
+                        None => None,
+                    };
+                    let c1 = open_btc_esplora(&src.net, &norm1, &sensitive_urls)?;
+                    let c2 = match &norm2 {
+                        Some(u2) => Some(open_btc_esplora(&src.net, u2, &sensitive_urls)?),
+                        None => None,
+                    };
+                    let ch = poll_btc_chain_health(
+                        chain,
+                        &c1,
+                        c2.as_ref().map(|c| c as &dyn BtcEsploraSource),
+                        now_unix,
+                        require_dual,
+                        &raw_btc_urls,
                     );
                     health_list.push(ch);
                 }
@@ -1623,13 +2123,14 @@ fn compare_noid_dual(
 /// stale `halted: false` live quotes on disk.
 fn persist_tick_outputs(
     src: &TickSources,
+    config: &MakerConfig,
     state: &MakerState,
     report: &MakerTickReport,
     generated_at: u64,
 ) -> Res<()> {
     if report.halted {
         let quotes_res = match &src.quotes_out {
-            Some(qpath) => write_quotes_snapshot(qpath, report, generated_at),
+            Some(qpath) => write_quotes_snapshot_with_config(qpath, report, generated_at, Some(config)),
             None => Ok(()),
         };
         let state_res = if src.write {
@@ -1650,7 +2151,7 @@ fn persist_tick_outputs(
         state.save(&src.state_path)?;
     }
     if let Some(qpath) = &src.quotes_out {
-        write_quotes_snapshot(qpath, report, generated_at)?;
+        write_quotes_snapshot_with_config(qpath, report, generated_at, Some(config))?;
     }
     Ok(())
 }
@@ -1681,7 +2182,9 @@ fn cmd_tick(args: &[String]) -> Res<()> {
             if let Some(qpath) = &src.quotes_out {
                 let generated_at = src.now_override.unwrap_or_else(system_now_unix);
                 let rep = synthetic_error_report(&config, &mut state, clean.clone());
-                if let Err(we) = write_quotes_snapshot(qpath, &rep, generated_at) {
+                if let Err(we) =
+                    write_quotes_snapshot_with_config(qpath, &rep, generated_at, Some(&config))
+                {
                     return Err(format!(
                         "{clean}; additionally failed to write halted --quotes-out snapshot: {we}"
                     ));
@@ -1691,7 +2194,7 @@ fn cmd_tick(args: &[String]) -> Res<()> {
         }
     };
     let report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
-    persist_tick_outputs(&src, &state, &report, inputs.now_unix)?;
+    persist_tick_outputs(&src, &config, &state, &report, inputs.now_unix)?;
     print_json(&report)
 }
 
@@ -1814,7 +2317,7 @@ fn cmd_run(args: &[String]) -> Res<()> {
                 (rep, src.now_override.unwrap_or_else(system_now_unix), kill)
             }
         };
-        persist_tick_outputs(&src, &state, &report, generated_at)?;
+        persist_tick_outputs(&src, &config, &state, &report, generated_at)?;
         ticks_executed += 1;
         if report.halted {
             halted_ticks += 1;
@@ -1843,7 +2346,7 @@ fn cmd_run(args: &[String]) -> Res<()> {
                 "kill switch file present on disk: quoting and new locks halted".to_string(),
             );
             let generated_at = src.now_override.unwrap_or_else(system_now_unix);
-            persist_tick_outputs(&src, &state, &rep, generated_at)?;
+            persist_tick_outputs(&src, &config, &state, &rep, generated_at)?;
             ticks_executed += 1;
             halted_ticks += 1;
             if recent_reports.len() == MAX_RETAINED_RUN_REPORTS {
@@ -1894,6 +2397,7 @@ fn cmd_status(args: &[String]) -> Res<()> {
         "last_noid_mid_e8": state.last_noid_mid_e8,
         "last_eth_mid_e8": state.last_eth_mid_e8,
         "last_sol_mid_e8": state.last_sol_mid_e8,
+        "last_btc_mid_e8": state.last_btc_mid_e8,
         "last_price_at": state.last_price_at,
         "consecutive_errors": state.consecutive_errors,
         "last_halt_reason": state.last_halt_reason,
@@ -1930,8 +2434,280 @@ fn cmd_status(args: &[String]) -> Res<()> {
                 "kill_switch_active".into(),
                 json!(config.kill_switch_file_present()),
             );
+            if let Some(pk) = &config.btc_pubkey {
+                obj.insert("btc_pubkey".into(), json!(pk));
+            }
+            if let Some(addr) = &config.btc_address {
+                obj.insert("btc_address".into(), json!(addr));
+            }
         }
     }
 
     print_json(&out)
+}
+
+// ---------------------------------------------------------------- maker halt
+
+fn check_regular_output_target(flag_label: &str, path: &Path) -> Res<()> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    if name.is_none() {
+        return Err(format!("{flag_label} {}: invalid target filename", path.display()));
+    }
+    let parent = parent_dir(path);
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
+        format!(
+            "{flag_label} {}: parent directory {} stat failed: {e}",
+            path.display(),
+            parent.display()
+        )
+    })?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!(
+            "{flag_label} {}: parent directory {} is not a regular directory",
+            path.display(),
+            parent.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "{flag_label} {}: refusing symlink or non-regular file target",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("{flag_label} {}: stat failed: {e}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_halt_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else if c.is_control() {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "manual operator halt via swap-cli maker halt".to_string()
+    } else {
+        truncate_reason_512(trimmed)
+    }
+}
+
+fn cmd_halt(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &[
+            "config",
+            "state",
+            "quotes-out",
+            "kill-switch-file",
+            "reason",
+            "now",
+            "lock-timeout-secs",
+        ],
+        &[],
+    )?;
+
+    let cfg_path = PathBuf::from(req_flag(&flags, "config")?);
+    let config = MakerConfig::load(&cfg_path)?;
+    let _ = config.validate()?;
+
+    let state_path = opt_flag(&flags, "state").map(PathBuf::from);
+    let quotes_out = opt_flag(&flags, "quotes-out").map(PathBuf::from);
+    let ks_path = opt_flag(&flags, "kill-switch-file")
+        .map(PathBuf::from)
+        .or_else(|| config.risk.kill_switch_file.clone());
+
+    if ks_path.is_none() && state_path.is_none() && quotes_out.is_none() {
+        return Err(
+            "maker halt requires config.risk.kill_switch_file or at least one of --kill-switch-file, --state, or --quotes-out"
+                .to_string(),
+        );
+    }
+
+    let lock_timeout_secs = match parse_u64_flag(&flags, "lock-timeout-secs")? {
+        Some(s) if (1..=MAX_LOCK_TIMEOUT_SECS).contains(&s) => s,
+        Some(s) => {
+            return Err(format!(
+                "--lock-timeout-secs {s} out of range 1..={MAX_LOCK_TIMEOUT_SECS}"
+            ));
+        }
+        None => DEFAULT_LOCK_TIMEOUT_SECS,
+    };
+    let generated_at = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    let reason = sanitize_halt_reason(
+        opt_flag(&flags, "reason").unwrap_or("manual operator halt via swap-cli maker halt"),
+    );
+
+    if let Some(ks) = &ks_path {
+        if paths_refer_to_same_target(ks, &cfg_path) {
+            return Err("--kill-switch-file must not point to --config".to_string());
+        }
+        if let Some(sp) = &state_path {
+            if paths_refer_to_same_target(ks, sp) {
+                return Err("--kill-switch-file must not point to --state".to_string());
+            }
+        }
+        if let Some(qp) = &quotes_out {
+            if paths_refer_to_same_target(ks, qp) {
+                return Err("--kill-switch-file must not point to --quotes-out".to_string());
+            }
+        }
+        check_regular_output_target("--kill-switch-file", ks)?;
+    }
+
+    if let Some(qp) = &quotes_out {
+        if paths_refer_to_same_target(qp, &cfg_path) {
+            return Err("--quotes-out must not point to --config".to_string());
+        }
+        if let Some(sp) = &state_path {
+            if paths_refer_to_same_target(qp, sp) {
+                return Err("--quotes-out must not point to --state".to_string());
+            }
+            let mut lock_os = sp.as_os_str().to_os_string();
+            lock_os.push(".lock");
+            if paths_refer_to_same_target(qp, &PathBuf::from(lock_os)) {
+                return Err("--quotes-out must not point to state lock file".to_string());
+            }
+        }
+        check_quotes_out_target(qp)?;
+    }
+
+    if let Some(ks) = &ks_path {
+        let payload = format!("HALTED at {generated_at}: {reason}\n");
+        atomic_write_0600(ks, payload.as_bytes())?;
+    }
+
+    let mut withdrawn_quote_ids: Vec<String> = Vec::new();
+    let mut state_updated = false;
+    let mut quotes_out_written = false;
+
+    if let Some(sp) = &state_path {
+        let _lock = SwapLock::acquire(sp, Duration::from_secs(lock_timeout_secs))
+            .map_err(|e| format!("acquire state lock: {e}"))?;
+        let mut state = MakerState::load(sp)?;
+        let rep = synthetic_error_report(&config, &mut state, reason.clone());
+        withdrawn_quote_ids = rep.withdraw_quote_ids.clone();
+
+        // Write halted --quotes-out withdrawal snapshot BEFORE state.save ([M-4]).
+        let quotes_res = match &quotes_out {
+            Some(qp) => write_quotes_snapshot_with_config(qp, &rep, generated_at, Some(&config)),
+            None => Ok(()),
+        };
+        if quotes_out.is_some() && quotes_res.is_ok() {
+            quotes_out_written = true;
+        }
+        let state_res = state.save(sp);
+        if state_res.is_ok() {
+            state_updated = true;
+        }
+        match (state_res, quotes_res) {
+            (Ok(()), Ok(())) => {}
+            (Err(se), Ok(())) => return Err(se),
+            (Ok(()), Err(qe)) => return Err(qe),
+            (Err(se), Err(qe)) => {
+                return Err(format!(
+                    "{se}; additionally failed to write halted --quotes-out snapshot: {qe}"
+                ));
+            }
+        }
+    } else if let Some(qp) = &quotes_out {
+        let rep = MakerTickReport {
+            mode: MakerMode::DryRun,
+            live_authorized: false,
+            halted: true,
+            halt_reasons: vec![reason.clone()],
+            warnings: Vec::new(),
+            noid_tip: 0,
+            vault_remaining_budget_micronoid: 0,
+            vault_balance_micronoid: 0,
+            open_swaps_count: 0,
+            open_noid_micro: 0,
+            planned_quotes: Vec::new(),
+            withdraw_quote_ids: Vec::new(),
+            active_swap_checks: Vec::new(),
+            simulated: true,
+        };
+        write_quotes_snapshot_with_config(qp, &rep, generated_at, Some(&config))?;
+        quotes_out_written = true;
+    }
+
+    print_json(&json!({
+        "ok": true,
+        "halted": true,
+        "reason": reason,
+        "generated_at": generated_at,
+        "kill_switch_file": ks_path.as_ref().map(|p| p.display().to_string()),
+        "state_updated": state_updated,
+        "quotes_out_written": quotes_out_written,
+        "withdrawn_quote_ids": withdrawn_quote_ids,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_distinct_btc_api_urls, check_distinct_rpc_urls, redact_url};
+
+    #[test]
+    fn new_low2_check_distinct_urls_validates_and_never_leaks_credentials_or_oversized_port() {
+        // Out-of-range numeric port collapses to <redacted-url>
+        assert_eq!(redact_url("https://user:99999999/signet/api"), "<redacted-url>");
+        let bad_port_err = check_distinct_btc_api_urls(
+            "https://user:99999999/signet/api",
+            "https://blockstream.info/signet/api",
+        )
+        .unwrap_err();
+        assert!(!bad_port_err.contains("99999999"), "{bad_port_err}");
+        assert!(bad_port_err.starts_with("<redacted-url>:"), "{bad_port_err}");
+
+        // Contrived two-URL credential-in-host pair with `#` / `?` before `@` MUST be rejected
+        // BEFORE endpoint comparison so `SECRET_CRED` is NEVER echoed as `both point to secret_cred`!
+        let btc_cred_err = check_distinct_btc_api_urls(
+            "https://SECRET_CRED:80#x@mempool.space/signet/api",
+            "https://SECRET_CRED:81#y@blockstream.info/signet/api",
+        )
+        .unwrap_err();
+        assert!(
+            !btc_cred_err.to_ascii_lowercase().contains("secret_cred"),
+            "check_distinct_btc_api_urls leaked credential: {btc_cred_err}"
+        );
+        assert!(btc_cred_err.starts_with("<redacted-url>:"), "{btc_cred_err}");
+
+        let rpc_cred_err = check_distinct_rpc_urls(
+            "noid",
+            "https://SECRET_CRED:80#x@node1.example/rpc",
+            "https://SECRET_CRED:81#y@node2.example/rpc",
+        )
+        .unwrap_err();
+        assert!(
+            !rpc_cred_err.to_ascii_lowercase().contains("secret_cred"),
+            "check_distinct_rpc_urls leaked credential: {rpc_cred_err}"
+        );
+        assert!(rpc_cred_err.starts_with("<redacted-url>:"), "{rpc_cred_err}");
+
+        // Valid same-host different-port pair still reports the legitimate distinct-host error.
+        let same_host = check_distinct_rpc_urls(
+            "eth",
+            "https://provider.example.org:8545",
+            "https://provider.example.org:8546",
+        )
+        .unwrap_err();
+        assert!(same_host.contains("different host") && same_host.contains("provider.example.org"), "{same_host}");
+    }
 }

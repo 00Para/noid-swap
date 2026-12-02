@@ -14,7 +14,14 @@ use std::time::Duration;
 use htlc_harness::mm_vault::{build_mm_vault, MIN_CONTINUING_PAYMENT_FEE_BASE};
 use noid_poseidon2b::primitives::Address;
 use serde_json::{json, Value};
-use swap_cli::maker::cli::{scrub_sensitive_urls, write_quotes_snapshot};
+use swap_cli::btc_params::{
+    BtcNetwork, BTC_MAINNET, BTC_MAINNET_ENABLED, BTC_MAINNET_GENESIS, BTC_SIGNET,
+    BTC_SIGNET_GENESIS,
+};
+use swap_cli::btckey;
+use swap_cli::maker::cli::{
+    scrub_sensitive_urls, write_quotes_snapshot, write_quotes_snapshot_with_config,
+};
 use swap_cli::maker::config::{
     MakerAsset, MakerChain, MakerConfig, MakerMode, MakerRiskLimits, MarketConfig, MmVaultConfig,
     MAKER_CONFIG_VERSION,
@@ -32,7 +39,8 @@ use swap_cli::maker::state::{
 };
 use swap_cli::maker::{
     is_pinned_eth_erc20_htlc_code_hash, is_pinned_eth_htlc_code_hash_for_chain,
-    poll_eth_chain_health, poll_eth_chain_health_for_plan, poll_sol_chain_health, EthHtlcCheckPlan,
+    poll_btc_chain_health, poll_eth_chain_health, poll_eth_chain_health_for_plan,
+    poll_sol_chain_health, validate_btc_esplora_url, BtcEsploraSource, EthHtlcCheckPlan,
     DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR, DEFAULT_ETH_SEPOLIA_HTLC_ADDR, MIN_NOID_DUST_MICRO,
     PINNED_ETH_MAINNET_ERC20_HTLC_ADDR, PINNED_ETH_MAINNET_HTLC_ADDR, PRICE_SCALE,
 };
@@ -96,6 +104,8 @@ fn sample_config(chain: MakerChain, asset: MakerAsset) -> MakerConfig {
         markets,
         quote_ttl_secs: 300,
         max_consecutive_errors: 5,
+        btc_pubkey: None,
+        btc_address: None,
     };
     cfg.validate().expect("sample_config valid");
     cfg
@@ -109,6 +119,7 @@ fn sample_prices(observed_at: u64) -> ReferencePrices {
         noid_usd: PricePair::new(12_000_000, 12_040_000).unwrap(), // $0.1200 / $0.1204 (mid $0.1202)
         eth_usd: Some(PricePair::new(250_000_000_000, 250_500_000_000).unwrap()), // $2500 / $2505
         sol_usd: Some(PricePair::new(15_000_000_000, 15_050_000_000).unwrap()),   // $150 / $150.50
+        btc_usd: Some(PricePair::new(9_500_000_000_000, 9_510_000_000_000).unwrap()), // $95,000 / $95,100
         usdt_usd: PricePair::usd_peg(),
         usdc_usd: PricePair::usd_peg(),
         usdt_usd_observed: true,
@@ -562,6 +573,7 @@ fn price_circuit_breakers_stale_future_spread_jump_and_depeg() {
             last_noid_mid_e8: last_mid,
             last_eth_mid_e8: None,
             last_sol_mid_e8: None,
+            last_btc_mid_e8: None,
             current_noid_inventory_micro: 10_000_000_000,
             current_open_noid_micro: 0,
             vault_remaining_budget_micronoid: 10_000_000_000,
@@ -625,6 +637,7 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 10_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: remaining_budget,
@@ -709,6 +722,7 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 10_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: 10_000_000_000,
@@ -731,6 +745,7 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 10_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: 10_000_000_000,
@@ -1394,6 +1409,7 @@ fn audit_medium3_safetrade_future_secondary_ticker_and_cross_ticker_skew() {
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 10_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: 10_000_000_000,
@@ -1470,6 +1486,7 @@ fn audit_medium5_usdt_conversion_stablecoin_spread_and_live_peg_observability() 
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 10_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: 10_000_000_000,
@@ -1532,6 +1549,7 @@ fn audit_medium6_inverted_and_zero_price_pair_rejected() {
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 10_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: 10_000_000_000,
@@ -1608,6 +1626,7 @@ fn audit_medium9_eth_usdt_usdc_profile_quote_caps() {
         last_noid_mid_e8: None,
         last_eth_mid_e8: None,
         last_sol_mid_e8: None,
+        last_btc_mid_e8: None,
         current_noid_inventory_micro: 100_000_000_000,
         current_open_noid_micro: 0,
         vault_remaining_budget_micronoid: 100_000_000_000,
@@ -2357,6 +2376,13 @@ impl MockHttpServer {
     where
         F: Fn(&str, &[u8]) -> String + Send + Sync + 'static,
     {
+        Self::spawn_path(move |verb, _path, body| (200, handler(verb, body)))
+    }
+
+    fn spawn_path<F>(handler: F) -> Self
+    where
+        F: Fn(&str, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -2383,7 +2409,9 @@ impl MockHttpServer {
                         let Some(hend) = header_end else { continue };
                         let header_str = String::from_utf8_lossy(&buf[..hend]).to_string();
                         let first_line = header_str.lines().next().unwrap_or("");
-                        let method_verb = first_line.split_whitespace().next().unwrap_or("GET");
+                        let mut parts = first_line.split_whitespace();
+                        let method_verb = parts.next().unwrap_or("GET");
+                        let req_path = parts.next().unwrap_or("/");
                         let content_len: usize = header_str
                             .lines()
                             .filter_map(|l| l.split_once(':'))
@@ -2398,9 +2426,14 @@ impl MockHttpServer {
                             }
                         }
                         body.truncate(content_len);
-                        let resp_body = handler(method_verb, &body);
+                        let (status_code, resp_body) = handler(method_verb, req_path, &body);
+                        let reason = match status_code {
+                            200 => "OK",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             resp_body.len(),
                             resp_body
                         );
@@ -5473,4 +5506,989 @@ fn stage3a_audit_m4_halted_quotes_out_written_even_when_state_save_fails() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     assert_eq!(withdrawn_s, t1_ids);
+}
+
+// =========================================================================
+// Step 4A: Bitcoin (`btc-signet` + fail-closed `btc-mainnet`) Maker Tests
+// =========================================================================
+
+const BTC_PUB_G: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+fn write_btc_price_fixture(
+    path: &Path,
+    observed_at: u64,
+    noid_bid: &str,
+    noid_ask: &str,
+    btc_bid: &str,
+    btc_ask: &str,
+) {
+    let payload = json!({
+        "observed_at": observed_at,
+        "venue": "safetrade",
+        "noid_usd": { "bid": noid_bid, "ask": noid_ask },
+        "eth_usd": { "bid": "2500.00", "ask": "2505.00" },
+        "sol_usd": { "bid": "150.00", "ask": "150.50" },
+        "btc_usd": { "bid": btc_bid, "ask": btc_ask },
+        "usdt_usd": { "bid": "0.9998", "ask": "1.0002" },
+        "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+    });
+    std::fs::write(path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+}
+
+#[test]
+fn stage4a_btc_signet_init_preflight_tick_quotes_out_status_and_halt() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("btc-maker.json");
+    let state_path = dir.path().join("btc-state.json");
+    let quotes_path = dir.path().join("btc-quotes.json");
+    let ks_path = dir.path().join("BTC_KILL");
+    let price_path = dir.path().join("btc-prices.json");
+    let noid1_path = dir.path().join("noid1.json");
+    let noid2_path = dir.path().join("noid2.json");
+    let ch_path = dir.path().join("chain-health.json");
+
+    let signet_addr = btckey::encode_p2wpkh_address(&[0x42; 20], BtcNetwork::Signet);
+
+    // 1. `maker init --chain btc-signet` with validated btc-pubkey & btc-address
+    let (ok_init, out_init, err_init) = run_cli(&[
+        "maker",
+        "init",
+        "--out",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--spending-key",
+        SPENDING_KEY_HEX,
+        "--recovery-key",
+        RECOVERY_KEY_HEX,
+        "--chain",
+        "btc-signet",
+        "--btc-pubkey",
+        BTC_PUB_G,
+        "--btc-address",
+        &signet_addr,
+        "--kill-switch-file",
+        ks_path.to_str().unwrap(),
+    ]);
+    assert!(ok_init, "btc-signet maker init failed: {err_init}");
+    let init_v: Value = serde_json::from_str(&out_init).unwrap();
+    assert_eq!(init_v["ok"], true);
+    assert_eq!(init_v["mode"], "dry-run");
+    assert_eq!(init_v["chain"], "btc-signet");
+    assert_eq!(init_v["asset"], "btc");
+    assert_eq!(init_v["btc_pubkey"], BTC_PUB_G);
+    assert_eq!(init_v["btc_address"], signet_addr);
+
+    // Configure $10 and $25 tiers so both an unclamped and a max_noid_micro-clamped BTC tier appear.
+    let mut cfg = MakerConfig::load(&cfg_path).unwrap();
+    cfg.markets[0].tiers_usd_cents = vec![1_000, 2_500];
+    cfg.markets[0].skew_bps_per_10pct = 0;
+    cfg.save(&cfg_path, true).unwrap();
+
+    write_noid_fixture(&noid1_path, 300_500, &"aa".repeat(32), true, 4);
+    write_noid_fixture(&noid2_path, 300_500, &"aa".repeat(32), true, 4);
+    write_btc_price_fixture(
+        &price_path,
+        NOW_UNIX - 5,
+        "1.0000",
+        "1.0020",
+        "100000.00",
+        "100100.00",
+    );
+    write_chain_health_fixture(
+        &ch_path,
+        &[ChainHealth {
+            chain: MakerChain::BtcSignet,
+            dual_rpc_ok: true,
+            program_immutable_ok: true,
+            issues: Vec::new(),
+        }],
+    );
+
+    // 2. `maker preflight` (offline config + Parano1d + chain-health fixture)
+    let (ok_pf, out_pf, err_pf) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid1_path.to_str().unwrap(),
+        "--noid-fixture-2",
+        noid2_path.to_str().unwrap(),
+        "--chain-health-fixture",
+        ch_path.to_str().unwrap(),
+        "--now",
+        &NOW_UNIX.to_string(),
+    ]);
+    assert!(ok_pf, "btc-signet preflight failed: {err_pf}");
+    let pf_v: Value = serde_json::from_str(&out_pf).unwrap();
+    assert_eq!(pf_v["ok"], true);
+    assert_eq!(pf_v["btc_mainnet_enabled"], false);
+    assert_eq!(pf_v["enabled_markets"], json!(["btc-signet/btc"]));
+    assert_eq!(pf_v["btc_pubkey"], BTC_PUB_G);
+    assert_eq!(pf_v["btc_address"], signet_addr);
+
+    // 3. `maker tick --quotes-out ... --write` (dry-run default!)
+    let (ok_tick, out_tick, err_tick) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid1_path.to_str().unwrap(),
+        "--noid-fixture-2",
+        noid2_path.to_str().unwrap(),
+        "--chain-health-fixture",
+        ch_path.to_str().unwrap(),
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--now",
+        &NOW_UNIX.to_string(),
+        "--write",
+    ]);
+    assert!(ok_tick, "btc-signet maker tick failed: {err_tick}");
+    let tick_v: Value = serde_json::from_str(&out_tick).unwrap();
+    assert_eq!(tick_v["mode"], "dry-run");
+    assert_eq!(tick_v["simulated"], true);
+    assert_eq!(tick_v["live_authorized"], false);
+    assert_eq!(tick_v["halted"], false);
+
+    // Verify exported quotes.json schema matches Orderbook expectations cleanly!
+    let q_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_doc["version"], 1);
+    assert_eq!(q_doc["mode"], "dry-run");
+    assert_eq!(q_doc["simulated"], true);
+    assert_eq!(q_doc["halted"], false);
+    let q_arr = q_doc["quotes"].as_array().unwrap();
+    assert_eq!(q_arr.len(), 4, "expected 2 buy-noid + 2 sell-noid BTC quotes: {q_doc}");
+
+    let buys: Vec<&Value> = q_arr.iter().filter(|q| q["side"] == "buy-noid").collect();
+    let sells: Vec<&Value> = q_arr.iter().filter(|q| q["side"] == "sell-noid").collect();
+    assert_eq!(buys.len(), 2);
+    assert_eq!(sells.len(), 2);
+
+    let btc_bid_e8: u128 = 10_000_000_000_000;
+    let btc_ask_e8: u128 = 10_010_000_000_000;
+    let mut active_ids = HashSet::new();
+    for q in q_arr {
+        assert_eq!(q["chain"], "btc");
+        assert_eq!(q["network"], "signet");
+        assert_eq!(q["asset"], "BTC");
+        assert_eq!(q["btc_pubkey"], BTC_PUB_G);
+        assert_eq!(q["btc_address"], signet_addr);
+        active_ids.insert(q["quote_id"].as_str().unwrap().to_string());
+
+        // Exact base-10 integer string amounts!
+        let noid_micro: u64 = q["noid_micro"].as_str().unwrap().parse().unwrap();
+        let sats: u128 = q["quote_units"].as_str().unwrap().parse().unwrap();
+        let eff_price_e8: u128 = q["eff_price_e8"].as_str().unwrap().parse().unwrap();
+        assert!(noid_micro >= MIN_NOID_DUST_MICRO && noid_micro <= BTC_SIGNET.max_noid_micro);
+        assert!(sats >= u128::from(BTC_SIGNET.min_lock_sats));
+        assert!(sats <= u128::from(BTC_SIGNET.max_lock_sats));
+
+        if q["side"] == "buy-noid" {
+            assert!(sats * btc_ask_e8 <= u128::from(noid_micro) * 100u128 * eff_price_e8);
+            assert!((sats + 1) * btc_ask_e8 > u128::from(noid_micro) * 100u128 * eff_price_e8);
+        } else {
+            assert!(sats * btc_bid_e8 >= u128::from(noid_micro) * 100u128 * eff_price_e8);
+            assert!((sats - 1) * btc_bid_e8 < u128::from(noid_micro) * 100u128 * eff_price_e8);
+        }
+    }
+
+    // 4. `maker status` reports last_btc_mid_e8 and BTC metadata
+    let (ok_st, out_st, err_st) = run_cli(&[
+        "maker",
+        "status",
+        "--state",
+        state_path.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    assert!(ok_st, "btc-signet maker status failed: {err_st}");
+    let st_v: Value = serde_json::from_str(&out_st).unwrap();
+    assert_eq!(st_v["last_btc_mid_e8"], 10_005_000_000_000u64);
+    assert_eq!(st_v["active_quotes_count"], 4);
+    assert_eq!(st_v["btc_pubkey"], BTC_PUB_G);
+    assert_eq!(st_v["btc_address"], signet_addr);
+    assert_eq!(st_v["kill_switch_active"], false);
+
+    // 5. `maker halt` creates kill-switch sentinel, withdraws active quotes, and updates --quotes-out!
+    let (ok_halt, out_halt, err_halt) = run_cli(&[
+        "maker",
+        "halt",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--reason",
+        "operator rehearsal stop",
+        "--now",
+        &(NOW_UNIX + 10).to_string(),
+    ]);
+    assert!(ok_halt, "btc-signet maker halt failed: {err_halt}");
+    let halt_v: Value = serde_json::from_str(&out_halt).unwrap();
+    assert_eq!(halt_v["ok"], true);
+    assert_eq!(halt_v["halted"], true);
+    assert_eq!(halt_v["state_updated"], true);
+    assert_eq!(halt_v["quotes_out_written"], true);
+    assert!(ks_path.exists(), "kill-switch file must be created on disk");
+    let withdrawn_ids: HashSet<String> = halt_v["withdrawn_quote_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(withdrawn_ids, active_ids);
+
+    let q_halted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+    assert_eq!(q_halted["halted"], true);
+    assert_eq!(q_halted["quotes"], json!([]));
+
+    // Subsequent tick stays halted while kill switch exists!
+    let (ok_tick2, out_tick2, err_tick2) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid1_path.to_str().unwrap(),
+        "--noid-fixture-2",
+        noid2_path.to_str().unwrap(),
+        "--chain-health-fixture",
+        ch_path.to_str().unwrap(),
+        "--now",
+        &(NOW_UNIX + 15).to_string(),
+    ]);
+    assert!(ok_tick2, "halted tick should emit halted JSON report: {err_tick2}");
+    let tick2_v: Value = serde_json::from_str(&out_tick2).unwrap();
+    assert_eq!(tick2_v["halted"], true);
+    assert!(tick2_v["halt_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("kill switch")));
+}
+
+#[test]
+fn stage4a_btc_mainnet_fail_closed_across_all_entrypoints() {
+    assert!(!BTC_MAINNET_ENABLED, "BTC_MAINNET_ENABLED MUST remain false");
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("btc-mainnet.json");
+    let state_path = dir.path().join("btc-mainnet-state.json");
+    let quotes_path = dir.path().join("btc-mainnet-quotes.json");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+
+    // 1. CLI `maker init --chain btc-mainnet` refuses fail-closed!
+    let (ok_init, _, err_init) = run_cli(&[
+        "maker",
+        "init",
+        "--out",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--spending-key",
+        SPENDING_KEY_HEX,
+        "--recovery-key",
+        RECOVERY_KEY_HEX,
+        "--chain",
+        "btc-mainnet",
+    ]);
+    assert!(!ok_init);
+    assert!(
+        err_init.contains("FAIL-CLOSED") && err_init.contains("BTC_MAINNET_ENABLED"),
+        "{err_init}"
+    );
+    assert!(!cfg_path.exists());
+
+    // 2. Hand-crafted btc-mainnet config fails config.validate() AND MakerEngine::tick (even with --live)!
+    let mut bad_cfg = sample_config(MakerChain::BtcSignet, MakerAsset::Btc);
+    bad_cfg.markets[0].chain = MakerChain::BtcMainnet;
+    bad_cfg.risk.require_dual_rpc = true;
+    let val_err = bad_cfg.validate().unwrap_err();
+    assert!(val_err.contains("FAIL-CLOSED") && val_err.contains("BTC_MAINNET_ENABLED"), "{val_err}");
+
+    let params = sample_config(MakerChain::BtcSignet, MakerAsset::Btc)
+        .validate()
+        .unwrap();
+    let mut st = MakerState::new(&params, 11_000_000_000).unwrap();
+    let rep_live = MakerEngine::tick(
+        &bad_cfg,
+        &mut st,
+        &healthy_tick_inputs(MakerChain::BtcMainnet, 300_500),
+        LiveAuthorization::full_live(),
+    );
+    assert!(rep_live.halted);
+    assert!(!rep_live.live_authorized);
+    assert_eq!(rep_live.mode, MakerMode::DryRun);
+    assert!(rep_live.simulated);
+    assert!(rep_live.planned_quotes.is_empty());
+    assert!(rep_live
+        .halt_reasons
+        .iter()
+        .any(|r| r.contains("BTC_MAINNET_ENABLED")));
+
+    // 3. Direct write_quotes_snapshot refuses a BtcMainnet quote!
+    let mut main_rep = empty_tick_report(MakerMode::DryRun, false);
+    main_rep.planned_quotes = vec![sample_quote_level(MakerChain::BtcMainnet, MakerAsset::Btc, 0)];
+    let q_err = write_quotes_snapshot(&quotes_path, &main_rep, NOW_UNIX).unwrap_err();
+    assert!(q_err.contains("FAIL-CLOSED") && q_err.contains("BTC_MAINNET_ENABLED"), "{q_err}");
+
+    // 4. Direct poll_btc_chain_health refuses BtcMainnet!
+    struct DummyBtc;
+    impl BtcEsploraSource for DummyBtc {
+        fn block_hash_at(&self, _: u64) -> Result<String, String> {
+            Ok(BTC_MAINNET_GENESIS.to_string())
+        }
+        fn tip_height(&self) -> Result<u64, String> {
+            Ok(900_000)
+        }
+        fn tip_hash(&self) -> Result<String, String> {
+            Ok("aa".repeat(32))
+        }
+        fn block_header_meta(&self, _: &str) -> Result<(u64, u64), String> {
+            Ok((900_000, NOW_UNIX - 30))
+        }
+    }
+    let ch_main = poll_btc_chain_health(
+        MakerChain::BtcMainnet,
+        &DummyBtc,
+        Some(&DummyBtc),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_main.dual_rpc_ok && !ch_main.program_immutable_ok);
+    assert!(ch_main.issues.iter().any(|i| i.contains("FAIL-CLOSED")));
+
+    // 5. Write tampered btc-mainnet config JSON to disk -> check, preflight, tick, run, status, halt ALL refuse!
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&bad_cfg).unwrap()).unwrap();
+    st.save(&state_path).unwrap();
+    write_btc_price_fixture(&price_path, NOW_UNIX - 5, "1.0", "1.01", "100000", "100100");
+    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+
+    let (ok_chk, _, err_chk) = run_cli(&["maker", "check", "--config", cfg_path.to_str().unwrap()]);
+    assert!(!ok_chk && err_chk.contains("BTC_MAINNET_ENABLED"), "{err_chk}");
+
+    let (ok_pf, _, err_pf) = run_cli(&["maker", "preflight", "--config", cfg_path.to_str().unwrap()]);
+    assert!(!ok_pf && err_pf.contains("BTC_MAINNET_ENABLED"), "{err_pf}");
+
+    let (ok_tk, _, err_tk) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--now",
+        &NOW_UNIX.to_string(),
+    ]);
+    assert!(!ok_tk && err_tk.contains("BTC_MAINNET_ENABLED"), "{err_tk}");
+
+    let (ok_st, _, err_st) = run_cli(&[
+        "maker",
+        "status",
+        "--state",
+        state_path.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    assert!(!ok_st && err_st.contains("BTC_MAINNET_ENABLED"), "{err_st}");
+
+    let (ok_hlt, _, err_hlt) = run_cli(&[
+        "maker",
+        "halt",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+    ]);
+    assert!(!ok_hlt && err_hlt.contains("BTC_MAINNET_ENABLED"), "{err_hlt}");
+}
+
+#[test]
+fn stage4a_btc_asset_chain_allowlists_and_legacy_config_compat() {
+    let dir = TempDir::new().unwrap();
+
+    // Non-BTC assets refused on btc-signet and btc-mainnet via CLI `maker init` & `validate_asset`
+    for bad_asset in ["eth", "sol", "usdc", "usdt"] {
+        let cfg_p = dir.path().join(format!("bad-{bad_asset}.json"));
+        let st_p = dir.path().join(format!("bad-{bad_asset}-state.json"));
+        let (ok, _, err) = run_cli(&[
+            "maker",
+            "init",
+            "--out",
+            cfg_p.to_str().unwrap(),
+            "--state",
+            st_p.to_str().unwrap(),
+            "--spending-key",
+            SPENDING_KEY_HEX,
+            "--recovery-key",
+            RECOVERY_KEY_HEX,
+            "--chain",
+            "btc-signet",
+            "--asset",
+            bad_asset,
+        ]);
+        assert!(!ok, "must reject {bad_asset} on btc-signet");
+        assert!(err.contains("not valid on Bitcoin chain"), "{err}");
+    }
+
+    // BTC asset refused on all ETH & SOL chains
+    for non_btc_chain in [
+        "eth-mainnet",
+        "eth-sepolia",
+        "eth-rehearsal",
+        "sol-mainnet",
+        "sol-devnet",
+        "sol-rehearsal",
+    ] {
+        let cfg_p = dir.path().join(format!("bad-btc-on-{non_btc_chain}.json"));
+        let st_p = dir.path().join(format!("bad-btc-on-{non_btc_chain}-state.json"));
+        let (ok, _, err) = run_cli(&[
+            "maker",
+            "init",
+            "--out",
+            cfg_p.to_str().unwrap(),
+            "--state",
+            st_p.to_str().unwrap(),
+            "--spending-key",
+            SPENDING_KEY_HEX,
+            "--recovery-key",
+            RECOVERY_KEY_HEX,
+            "--chain",
+            non_btc_chain,
+            "--asset",
+            "btc",
+        ]);
+        assert!(!ok, "must reject btc on {non_btc_chain}");
+        assert!(err.contains("not valid"), "{err}");
+    }
+
+    // Verify exact caps mirrored from btc_params.rs
+    assert_eq!(MakerChain::BtcSignet.min_quote_units(MakerAsset::Btc), u128::from(BTC_SIGNET.min_lock_sats));
+    assert_eq!(MakerChain::BtcSignet.profile_max_quote_units(MakerAsset::Btc), Some(u128::from(BTC_SIGNET.max_lock_sats)));
+    assert_eq!(MakerChain::BtcSignet.profile_max_noid_micro(), Some(BTC_SIGNET.max_noid_micro));
+    assert_eq!(MakerChain::BtcMainnet.min_quote_units(MakerAsset::Btc), u128::from(BTC_MAINNET.min_lock_sats));
+    assert_eq!(MakerChain::BtcMainnet.profile_max_quote_units(MakerAsset::Btc), Some(u128::from(BTC_MAINNET.max_lock_sats)));
+    assert_eq!(MakerChain::BtcMainnet.profile_max_noid_micro(), Some(BTC_MAINNET.max_noid_micro));
+
+    // Legacy ETH config/state JSON without BTC fields loads cleanly and emits ETH quotes WITHOUT btc_pubkey/btc_address!
+    let eth_cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
+    let mut eth_cfg_val = serde_json::to_value(&eth_cfg).unwrap();
+    assert!(eth_cfg_val.get("btc_pubkey").is_none());
+    assert!(eth_cfg_val.get("btc_address").is_none());
+    eth_cfg_val["btc_pubkey"] = json!(BTC_PUB_G);
+    let eth_cfg_with_btc_meta: MakerConfig = serde_json::from_value(eth_cfg_val).unwrap();
+    let mut eth_rep = empty_tick_report(MakerMode::DryRun, false);
+    eth_rep.planned_quotes = vec![sample_quote_level(MakerChain::EthSepolia, MakerAsset::Eth, 0)];
+    let q_eth_path = dir.path().join("eth-quotes.json");
+    write_quotes_snapshot_with_config(&q_eth_path, &eth_rep, NOW_UNIX, Some(&eth_cfg_with_btc_meta))
+        .unwrap();
+    let q_eth: Value = serde_json::from_str(&std::fs::read_to_string(&q_eth_path).unwrap()).unwrap();
+    assert!(
+        q_eth["quotes"][0].get("btc_pubkey").is_none()
+            && q_eth["quotes"][0].get("btc_address").is_none(),
+        "ETH quotes must never carry BTC metadata fields: {q_eth}"
+    );
+}
+
+#[test]
+fn stage4a_btc_esplora_live_dual_explorer_preflight_and_tick_guards() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("btc-live.json");
+    let state_path = dir.path().join("btc-live-state.json");
+    let quotes_path = dir.path().join("btc-live-quotes.json");
+
+    let signet_addr = btckey::encode_p2wpkh_address(&[0x55; 20], BtcNetwork::Signet);
+    let mut cfg = sample_config(MakerChain::BtcSignet, MakerAsset::Btc);
+    cfg.risk.require_dual_rpc = true;
+    cfg.markets[0].tiers_usd_cents = vec![1_000, 2_500];
+    cfg.btc_pubkey = Some(BTC_PUB_G.to_string());
+    cfg.btc_address = Some(signet_addr.clone());
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    let state = MakerState::new(&params, 11_000_000_000).unwrap();
+    state.save(&state_path).unwrap();
+
+    let now = system_now_unix();
+    let h_common = "11".repeat(32);
+    let h_next = "22".repeat(32);
+    let h_fork = "33".repeat(32);
+    let noid_hash = "aa".repeat(32);
+
+    // Helper to spawn a mock Esplora Signet server on loopback.
+    let spawn_esplora = |genesis: &'static str,
+                         tip_h: u64,
+                         tip_hash: String,
+                         common_h: Option<(u64, String)>,
+                         tip_time: u64| {
+        MockHttpServer::spawn_path(move |_verb, path, _body| {
+            let rel = path.strip_prefix("/signet/api").unwrap_or(path);
+            if rel == "/block-height/0" {
+                (200, genesis.to_string())
+            } else if rel == "/blocks/tip/height" {
+                (200, tip_h.to_string())
+            } else if rel == "/blocks/tip/hash" {
+                (200, tip_hash.clone())
+            } else if rel == format!("/block/{tip_hash}") {
+                (
+                    200,
+                    json!({
+                        "id": tip_hash,
+                        "height": tip_h,
+                        "timestamp": tip_time,
+                    })
+                    .to_string(),
+                )
+            } else if let Some((ch, ref chash)) = common_h {
+                if rel == format!("/block-height/{ch}") {
+                    (200, chash.clone())
+                } else {
+                    (404, "not found".to_string())
+                }
+            } else {
+                (404, "not found".to_string())
+            }
+        })
+    };
+
+    // Dual Parano1d mock servers + SafeTrade price mock server
+    let make_noid = |h_str: String| {
+        MockHttpServer::spawn_rpc(move |method, _params| match method {
+            "paranoid_blockCount" => Ok(json!(300_500u64)),
+            "paranoid_getContractProtocol" => Ok(json!({
+                "tip_height": 300_500u64,
+                "activation_height": 279_370u64,
+                "active_at_next_block": true,
+                "runtime_available": true,
+                "next_block_time_seconds": 30u64,
+                "abi_version": 3u16,
+                "instructions": 16usize,
+                "persistent_registers": 2usize,
+                "classes": [
+                    { "class": "default", "pages": 1usize, "live_inputs": 1usize, "contract_calls": 1usize }
+                ]
+            })),
+            "paranoid_getPeerCount" => Ok(json!(4u64)),
+            "paranoid_getNodeStatus" => Ok(json!({
+                "synced": true,
+                "testnet": false,
+                "isolated_mining": false,
+                "p2p_healthy": true,
+                "p2p_connected_peers": 4u64,
+                "p2p_dispatchable_peers": 4u64
+            })),
+            "paranoid_getChainInfo" => Ok(json!({
+                "height": 300_500u64,
+                "best_hash": h_str,
+                "active_slot_count": 1000u64,
+                "log_slots": 24u32
+            })),
+            other => Err((-32601, format!("unexpected noid rpc {other}"))),
+        })
+    };
+    let noid1 = make_noid(noid_hash.clone());
+    let noid2 = make_noid(noid_hash);
+    let price_srv = MockHttpServer::spawn(move |_v, _b| {
+        let t = system_now_unix();
+        json!({
+            "observed_at": t.saturating_sub(2),
+            "venue": "safetrade",
+            "noid_usd": { "bid": "1.0000", "ask": "1.0020" },
+            "btc_usd": { "bid": "100000.00", "ask": "100100.00" },
+            "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+            "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+        })
+        .to_string()
+    });
+
+    // Healthy dual Signet explorers (tip 200 vs 201, matching common ancestor at 200!)
+    let esp1 = spawn_esplora(
+        BTC_SIGNET_GENESIS,
+        200,
+        h_common.clone(),
+        Some((200, h_common.clone())),
+        now.saturating_sub(120),
+    );
+    let esp2 = spawn_esplora(
+        BTC_SIGNET_GENESIS,
+        201,
+        h_next.clone(),
+        Some((200, h_common.clone())),
+        now.saturating_sub(60),
+    );
+    let esp1_url = format!("{}/signet/api", esp1.url);
+    let esp2_url = format!("{}/signet/api", esp2.url);
+
+    // 1. Live `maker preflight --btc-api ... --btc-api-2 ...` PASSES!
+    let (ok_pf, out_pf, err_pf) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &esp1_url,
+        "--btc-api-2",
+        &esp2_url,
+        "--noid-rpc",
+        &noid1.url,
+        "--noid-rpc-2",
+        &noid2.url,
+    ]);
+    assert!(ok_pf, "live dual-explorer BTC preflight failed: {err_pf}");
+    let pf_v: Value = serde_json::from_str(&out_pf).unwrap();
+    assert_eq!(pf_v["ok"], true);
+    assert_eq!(pf_v["chain_health"][0]["chain"], "btc-signet");
+    assert_eq!(pf_v["chain_health"][0]["dual_rpc_ok"], true);
+
+    // 2. Live `maker tick --live --i-understand-live-maker` with BOTH explorers PASSES & writes quotes!
+    let (ok_live, out_live, err_live) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_srv.url,
+        "--noid-rpc",
+        &noid1.url,
+        "--noid-rpc-2",
+        &noid2.url,
+        "--btc-api",
+        &esp1_url,
+        "--btc-api-2",
+        &esp2_url,
+        "--quotes-out",
+        quotes_path.to_str().unwrap(),
+        "--live",
+        "--i-understand-live-maker",
+    ]);
+    assert!(ok_live, "live dual-explorer BTC tick failed: {err_live}");
+    let live_v: Value = serde_json::from_str(&out_live).unwrap();
+    assert_eq!(live_v["mode"], "live");
+    assert_eq!(live_v["live_authorized"], true);
+    assert_eq!(live_v["simulated"], false);
+    assert_eq!(live_v["halted"], false);
+    assert!(!live_v["planned_quotes"].as_array().unwrap().is_empty());
+
+    // 3. Single explorer under `--live --i-understand-live-maker` MUST HALT and refuse live mode!
+    let (ok_single, out_single, err_single) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-url",
+        &price_srv.url,
+        "--noid-rpc",
+        &noid1.url,
+        "--noid-rpc-2",
+        &noid2.url,
+        "--btc-api",
+        &esp1_url,
+        "--live",
+        "--i-understand-live-maker",
+    ]);
+    assert!(ok_single, "expected halted JSON report for single explorer: {err_single}");
+    let single_v: Value = serde_json::from_str(&out_single).unwrap();
+    assert_eq!(single_v["halted"], true);
+    assert_eq!(single_v["live_authorized"], false);
+    assert_eq!(single_v["mode"], "dry-run");
+    assert!(single_v["halt_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("second independent BTC Esplora")));
+
+    // 4. Non-/signet/ URL refused BEFORE contacting server!
+    let non_signet_url = format!("{}/api", esp1.url);
+    let (ok_ns, _, err_ns) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &non_signet_url,
+    ]);
+    assert!(!ok_ns && err_ns.contains("/signet/"), "{err_ns}");
+
+    // 5. Non-loopback plain HTTP & credential scrubbing check
+    assert!(validate_btc_esplora_url(
+        MakerChain::BtcSignet,
+        "--btc-api",
+        "http://mempool.space/signet/api"
+    )
+    .unwrap_err()
+    .contains("https://"));
+    let cred_err = validate_btc_esplora_url(
+        MakerChain::BtcSignet,
+        "--btc-api",
+        "https://user:SUPERSECRET42@mempool.space/signet/api",
+    )
+    .unwrap_err();
+    assert!(!cred_err.contains("SUPERSECRET42"), "{cred_err}");
+
+    // 6. Wrong genesis (mainnet genesis served by explorer) -> preflight & tick fail closed!
+    let esp_wrong_gen = spawn_esplora(
+        BTC_MAINNET_GENESIS,
+        200,
+        h_common.clone(),
+        Some((200, h_common.clone())),
+        now.saturating_sub(60),
+    );
+    let esp_wrong_gen_url = format!("{}/signet/api", esp_wrong_gen.url);
+    let (ok_wg, _, err_wg) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &esp_wrong_gen_url,
+        "--btc-api-2",
+        &esp2_url,
+    ]);
+    assert!(!ok_wg && err_wg.contains("genesis hash"), "{err_wg}");
+
+    // 7. Tip skew > BTC_SIGNET.max_tip_skew (205 vs 200) -> preflight fails closed!
+    let esp_skew = spawn_esplora(
+        BTC_SIGNET_GENESIS,
+        205,
+        h_next.clone(),
+        Some((200, h_common.clone())),
+        now.saturating_sub(60),
+    );
+    let esp_skew_url = format!("{}/signet/api", esp_skew.url);
+    let (ok_sk, _, err_sk) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &esp1_url,
+        "--btc-api-2",
+        &esp_skew_url,
+    ]);
+    assert!(!ok_sk && err_sk.contains("tip height skew"), "{err_sk}");
+
+    // 8. Fork at common height 200 -> preflight fails closed!
+    let esp_fork = spawn_esplora(
+        BTC_SIGNET_GENESIS,
+        201,
+        h_next,
+        Some((200, h_fork)),
+        now.saturating_sub(60),
+    );
+    let esp_fork_url = format!("{}/signet/api", esp_fork.url);
+    let (ok_fk, _, err_fk) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &esp1_url,
+        "--btc-api-2",
+        &esp_fork_url,
+    ]);
+    assert!(!ok_fk && err_fk.contains("fork detected"), "{err_fk}");
+
+    // 9. Stale header (> BTC_SIGNET.max_tip_age_s = 3600s) -> preflight fails closed!
+    let esp_stale = spawn_esplora(
+        BTC_SIGNET_GENESIS,
+        200,
+        h_common.clone(),
+        Some((200, h_common)),
+        now.saturating_sub(BTC_SIGNET.max_tip_age_s + 120),
+    );
+    let esp_stale_url = format!("{}/signet/api", esp_stale.url);
+    let (ok_st, _, err_st) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &esp_stale_url,
+        "--btc-api-2",
+        &esp2_url,
+    ]);
+    assert!(!ok_st && err_st.contains("stale BTC tip header"), "{err_st}");
+}
+
+#[test]
+fn audit_medium2_and_low2_btc_dry_run_health_enforcement_and_required_block_id() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("btc-dry.json");
+    let state_path = dir.path().join("btc-dry-state.json");
+    let price_path = dir.path().join("prices.json");
+    let noid_path = dir.path().join("noid.json");
+    let quotes_path = dir.path().join("quotes.json");
+
+    let signet_addr = btckey::encode_p2wpkh_address(&[0x55; 20], BtcNetwork::Signet);
+    let mut cfg = sample_config(MakerChain::BtcSignet, MakerAsset::Btc);
+    cfg.risk.require_dual_rpc = false; // dry-run single-node / offline config
+    cfg.markets[0].tiers_usd_cents = vec![1_000];
+    cfg.btc_pubkey = Some(BTC_PUB_G.to_string());
+    cfg.btc_address = Some(signet_addr);
+    let params = cfg.validate().unwrap();
+    cfg.save(&cfg_path, true).unwrap();
+    let state = MakerState::new(&params, 11_000_000_000).unwrap();
+    state.save(&state_path).unwrap();
+
+    let noid_hash = "aa".repeat(32);
+    write_noid_fixture(&noid_path, 300_500, &noid_hash, true, 4);
+    std::fs::write(
+        &price_path,
+        json!({
+            "observed_at": NOW_UNIX - 5,
+            "venue": "safetrade",
+            "noid_usd": { "bid": "1.0000", "ask": "1.0020" },
+            "btc_usd": { "bid": "100000.00", "ask": "100100.00" },
+            "usdt_usd": { "bid": "0.9999", "ask": "1.0001" },
+            "usdc_usd": { "bid": "0.9999", "ask": "1.0001" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let now_str = NOW_UNIX.to_string();
+
+    // 1. Offline dry-run WITHOUT --chain-health-fixture / --btc-api still succeeds (empty [] attestation allowed in dry-run)
+    let (ok_offline, out_offline, err_offline) = run_cli(&[
+        "maker",
+        "tick",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--state",
+        state_path.to_str().unwrap(),
+        "--price-fixture",
+        price_path.to_str().unwrap(),
+        "--noid-fixture",
+        noid_path.to_str().unwrap(),
+        "--now",
+        &now_str,
+    ]);
+    assert!(ok_offline, "offline dry-run btc-signet tick failed: {err_offline}");
+    let offline_v: Value = serde_json::from_str(&out_offline).unwrap();
+    assert_eq!(offline_v["halted"], false);
+    assert!(!offline_v["planned_quotes"].as_array().unwrap().is_empty());
+
+    // 2. MEDIUM-2: When a ChainHealth entry IS present for btc-signet with dual_rpc_ok=false OR
+    //    program_immutable_ok=false, dry-run tick MUST HALT (zero quotes) and preflight MUST fail!
+    for (label, dual_ok, immut_ok, issue_txt) in [
+        ("dual_false", false, true, "tip height skew exceeded"),
+        ("immut_false", true, false, "genesis hash mismatch"),
+        ("both_false", false, false, "wrong BTC network genesis"),
+    ] {
+        let ch_path = dir.path().join(format!("ch_{label}.json"));
+        write_chain_health_fixture(
+            &ch_path,
+            &[ChainHealth {
+                chain: MakerChain::BtcSignet,
+                dual_rpc_ok: dual_ok,
+                program_immutable_ok: immut_ok,
+                issues: vec![issue_txt.to_string()],
+            }],
+        );
+
+        // preflight --chain-health-fixture MUST fail (!ok)
+        let (ok_pf, _, err_pf) = run_cli(&[
+            "maker",
+            "preflight",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--chain-health-fixture",
+            ch_path.to_str().unwrap(),
+        ]);
+        assert!(
+            !ok_pf,
+            "preflight --chain-health-fixture MUST fail for {label} (require_dual_rpc=false)"
+        );
+        assert!(
+            err_pf.contains(issue_txt),
+            "expected issue text '{issue_txt}' in preflight err for {label}: {err_pf}"
+        );
+
+        // dry-run tick MUST halt with zero quotes written to --quotes-out!
+        let (ok_tick, out_tick, err_tick) = run_cli(&[
+            "maker",
+            "tick",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--price-fixture",
+            price_path.to_str().unwrap(),
+            "--noid-fixture",
+            noid_path.to_str().unwrap(),
+            "--chain-health-fixture",
+            ch_path.to_str().unwrap(),
+            "--quotes-out",
+            quotes_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+        ]);
+        assert!(ok_tick, "halted dry-run tick should return JSON report ({label}): {err_tick}");
+        let tick_v: Value = serde_json::from_str(&out_tick).unwrap();
+        assert_eq!(tick_v["halted"], true, "dry-run tick must halt on {label}: {out_tick}");
+        assert!(
+            tick_v["planned_quotes"].as_array().unwrap().is_empty(),
+            "zero planned quotes on halted dry-run tick ({label})"
+        );
+        let exported: Value =
+            serde_json::from_str(&std::fs::read_to_string(&quotes_path).unwrap()).unwrap();
+        assert_eq!(exported["halted"], true);
+        assert!(exported["quotes"].as_array().unwrap().is_empty());
+    }
+
+    // 3. LOW-2: Esplora `/block/{hash}` omitting `"id"` (or returning non-string `"id"`) MUST fail closed!
+    let now = system_now_unix();
+    let tip_hash = "44".repeat(32);
+    let tip_hash_srv = tip_hash.clone();
+    let esp_missing_id = MockHttpServer::spawn_path(move |_verb, path, _body| {
+        let rel = path.strip_prefix("/signet/api").unwrap_or(path);
+        if rel == "/block-height/0" {
+            (200, BTC_SIGNET_GENESIS.to_string())
+        } else if rel == "/blocks/tip/height" {
+            (200, "200".to_string())
+        } else if rel == "/blocks/tip/hash" {
+            (200, tip_hash_srv.clone())
+        } else if rel == format!("/block/{tip_hash_srv}") {
+            // Deliberately omit `"id"` field!
+            (200, json!({ "height": 200, "timestamp": now.saturating_sub(60) }).to_string())
+        } else {
+            (404, "not found".to_string())
+        }
+    });
+    let esp_missing_id_url = format!("{}/signet/api", esp_missing_id.url);
+    let (ok_mid, _, err_mid) = run_cli(&[
+        "maker",
+        "preflight",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--btc-api",
+        &esp_missing_id_url,
+    ]);
+    assert!(!ok_mid, "preflight must fail when Esplora /block/{{hash}} omits string `id`");
+    assert!(
+        err_mid.contains("missing string `id`"),
+        "expected missing string `id` error: {err_mid}"
+    );
 }

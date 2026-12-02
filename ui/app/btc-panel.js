@@ -259,23 +259,77 @@
       (payload.network === "regtest" ? "btc-regtest" : payload.network === "mainnet" ? "btc-mainnet" : "btc-signet");
     applyProfileChange(profile);
 
-    if (payload.canonicalCode || payload.code || f.code) {
-      ui.v4Box.code = payload.canonicalCode || payload.code || f.code;
-    }
+    const nextCode = payload.canonicalCode || payload.code || f.code || "";
+    ui.v4Box.code = nextCode ? String(nextCode) : "";
     ui.v4Box.mainnetBlocked = Boolean(payload.mainnetBlocked);
 
-    const amtNoid = f.noid_amount || f.noidAmount || "";
-    const amtBtc = f.btc_amount || f.btcAmount || "";
+    const amtNoid = f.noid_amount || f.noidAmount || payload.noid_amount || "";
+    const amtBtc = f.btc_amount || f.btcAmount || payload.btc_amount || "";
+    const takerRole =
+      payload.taker_role === "bob" || f.taker_role === "bob"
+        ? "bob"
+        : payload.taker_role === "alice" || f.taker_role === "alice"
+          ? "alice"
+          : null;
+
+    if (takerRole === "bob") {
+      const aliceNoid = f.alice_noid || f.aliceNoid || "";
+      const alicePubkey = f.alice_btc_pubkey || f.aliceBtcPubkey || payload.alice_pubkey || "";
+      const switchedFromAlice = ui.createForm.role !== "bob";
+      ui.createForm.role = "bob";
+      if (ui.keygenForm.fileName === "alice.wif") ui.keygenForm.fileName = "bob.wif";
+      if (amtNoid) ui.createForm.noidAmount = String(amtNoid);
+      if (amtBtc) ui.createForm.btcAmount = String(amtBtc);
+      ui.createForm.aliceNoid = aliceNoid ? String(aliceNoid) : "";
+      ui.createForm.aliceBtcPubkey = alicePubkey ? String(alicePubkey) : "";
+      if (switchedFromAlice) {
+        // Clear any stale counterparty Bob fields left over from a prior Alice-side invite/handoff
+        // unless explicitly supplied by the incoming payload.
+        const explicitBobNoid = f.bob_noid || f.bobNoid || "";
+        const explicitBobPubkey = f.bob_btc_pubkey || f.bobBtcPubkey || payload.bob_pubkey || "";
+        ui.createForm.bobNoid = explicitBobNoid ? String(explicitBobNoid) : "";
+        ui.createForm.bobBtcPubkey = explicitBobPubkey ? String(explicitBobPubkey) : "";
+      }
+
+      if (amtNoid) ui.encodeForm.noidAmount = String(amtNoid);
+      if (amtBtc) ui.encodeForm.btcAmount = String(amtBtc);
+
+      const summaryParts = [
+        profile,
+        "Taker: Bob",
+        amtNoid ? `${amtNoid} NOID` : null,
+        amtBtc ? `${amtBtc} BTC` : null,
+        f.implied_noid_per_btc ? `${f.implied_noid_per_btc} NOID/BTC` : null,
+        alicePubkey ? `Alice ${shortHexId(alicePubkey)}` : null,
+      ].filter(Boolean);
+      ui.v4Box.summary = summaryParts.join(" | ");
+      return;
+    }
+
     const bobNoid = f.bob_noid || f.bobNoid || "";
-    const bobPubkey = f.bob_btc_pubkey || f.bobBtcPubkey || "";
+    const bobPubkey = f.bob_btc_pubkey || f.bobBtcPubkey || payload.bob_pubkey || "";
 
     if (setAliceRole) {
+      const switchedFromBob = ui.createForm.role === "bob";
       ui.createForm.role = "alice";
+      if (ui.keygenForm.fileName === "bob.wif") ui.keygenForm.fileName = "alice.wif";
+      if (switchedFromBob) {
+        const explicitAliceNoid = f.alice_noid || f.aliceNoid || "";
+        const explicitAlicePubkey = f.alice_btc_pubkey || f.aliceBtcPubkey || payload.alice_pubkey || "";
+        ui.createForm.aliceNoid = explicitAliceNoid ? String(explicitAliceNoid) : "";
+        ui.createForm.aliceBtcPubkey = explicitAlicePubkey ? String(explicitAlicePubkey) : "";
+      }
+      // Unconditionally replace counterparty Bob fields so partial buy-noid quotes (e.g. maker
+      // quotes with btc_pubkey only, or Bech32-only quotes with bob_noid only) never retain
+      // stale Bob identifiers from a prior session or previous counterparty.
+      ui.createForm.bobNoid = bobNoid ? String(bobNoid) : "";
+      ui.createForm.bobBtcPubkey = bobPubkey ? String(bobPubkey) : "";
+    } else {
+      if (bobNoid) ui.createForm.bobNoid = String(bobNoid);
+      if (bobPubkey) ui.createForm.bobBtcPubkey = String(bobPubkey);
     }
     if (amtNoid) ui.createForm.noidAmount = String(amtNoid);
     if (amtBtc) ui.createForm.btcAmount = String(amtBtc);
-    if (bobNoid) ui.createForm.bobNoid = String(bobNoid);
-    if (bobPubkey) ui.createForm.bobBtcPubkey = String(bobPubkey);
 
     if (amtNoid) ui.encodeForm.noidAmount = String(amtNoid);
     if (amtBtc) ui.encodeForm.btcAmount = String(amtBtc);
@@ -1955,8 +2009,18 @@
   }
 
   async function openWithInvite(payload) {
-    fillFromInvitePayload(payload, { setAliceRole: true });
-    setNotice("ok", "Loaded Bitcoin v4 code into Create Swap form.");
+    const isBobTaker = Boolean(
+      payload &&
+        typeof payload === "object" &&
+        (payload.taker_role === "bob" || (payload.fields && payload.fields.taker_role === "bob")),
+    );
+    fillFromInvitePayload(payload, { setAliceRole: !isBobTaker });
+    setNotice(
+      "ok",
+      isBobTaker
+        ? "Loaded Bitcoin sell-NOID quote into Create Swap form as Bob (paste Alice's bundle JSON to proceed)."
+        : "Loaded Bitcoin v4 code into Create Swap form.",
+    );
     setLog("ok", payload);
     ui.open = true;
     render();

@@ -2,12 +2,12 @@
 //!
 //! Safety-first, fail-closed market-making engine with zero floating-point arithmetic:
 //! - [`config`]: Strict fail-closed `MakerConfig` (`#[serde(deny_unknown_fields)]`),
-//!   reusing `htlc_harness::mm_vault::check_mm_vault_params`, `crate::params`, and
-//!   `crate::sol_params` invariants.
+//!   reusing `htlc_harness::mm_vault::check_mm_vault_params`, `crate::params`,
+//!   `crate::sol_params`, and `crate::btc_params` invariants (`BTC_MAINNET_ENABLED` fail-closed).
 //! - [`pricing`]: SafeTrade reference feed parser (structured JSON + Peatio v2 tickers with
 //!   duplicate-key rejection), `PriceFeed` implementations (fixture & bounded HTTP/curl),
 //!   price circuit breakers (stale, cross-ticker skew, future timestamp, wide spread,
-//!   NOID/ETH/SOL flash jumps, stablecoin depeg & spread), and exact `u64`/`u128` fixed-point
+//!   NOID/ETH/SOL/BTC flash jumps, stablecoin depeg & spread), and exact `u64`/`u128` fixed-point
 //!   staggered indicative quote ladder computation.
 //! - [`state`]: Crash-safe persistent `MakerState` (`0600` atomic temp+fsync+rename,
 //!   symlink/hardlink/world-writable & `2 MiB` cap enforcement), exact on-chain
@@ -18,8 +18,8 @@
 //!   preflight, dual-RPC F5 consensus, counterparty chain health & mainnet immutability,
 //!   T21 producer concentration/marker halts, capacity limits, and explicit
 //!   `--live --i-understand-live-maker` authorization.
-//! - [`cli`]: Standalone `swap-cli maker init|check|tick|run|status` command dispatch with
-//!   exclusive `SwapLock` on `--write`, strict URL redaction, and bounded run memory.
+//! - [`cli`]: Standalone `swap-cli maker init|check|preflight|tick|run|status|halt` command
+//!   dispatch with exclusive `SwapLock` on `--write`, strict URL redaction, and bounded run memory.
 
 pub mod cli;
 pub mod config;
@@ -138,7 +138,8 @@ pub(crate) fn read_hardened_maker_file(path: &Path, max_bytes: usize) -> Result<
 }
 
 pub use config::{
-    MakerAsset, MakerChain, MakerConfig, MakerMode, MakerRiskLimits, MarketConfig, MmVaultConfig,
+    validate_btc_address, validate_btc_pubkey, MakerAsset, MakerChain, MakerConfig, MakerMode,
+    MakerRiskLimits, MarketConfig, MmVaultConfig,
 };
 pub use daemon::{ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs, MakerTickReport};
 pub use pricing::{
@@ -152,8 +153,9 @@ pub use state::{
 };
 pub use watchers::{
     is_pinned_eth_erc20_htlc_code_hash, is_pinned_eth_htlc_code_hash,
-    is_pinned_eth_htlc_code_hash_for_chain, normalize_eth_address, poll_eth_chain_health,
-    poll_eth_chain_health_for_plan, poll_sol_chain_health, EthHtlcCheckPlan,
-    DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR, DEFAULT_ETH_SEPOLIA_HTLC_ADDR, MAX_SOL_BLOCK_TIME_LAG_S,
-    PINNED_ETH_MAINNET_ERC20_HTLC_ADDR, PINNED_ETH_MAINNET_HTLC_ADDR,
+    is_pinned_eth_htlc_code_hash_for_chain, normalize_eth_address, poll_btc_chain_health,
+    poll_eth_chain_health, poll_eth_chain_health_for_plan, poll_sol_chain_health,
+    validate_btc_esplora_url, validate_btc_esplora_url_basic, BtcEsploraSource, EthHtlcCheckPlan,
+    DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR, DEFAULT_ETH_SEPOLIA_HTLC_ADDR, MAX_BTC_FUTURE_TIP_SKEW_S,
+    MAX_SOL_BLOCK_TIME_LAG_S, PINNED_ETH_MAINNET_ERC20_HTLC_ADDR, PINNED_ETH_MAINNET_HTLC_ADDR,
 };

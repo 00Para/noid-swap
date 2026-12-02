@@ -20,6 +20,7 @@ const note = require("../lib/board/note");
 const pow = require("../lib/board/pow");
 const inv = require("../lib/invitation");
 const solInv = require("../lib/sol-invitation");
+const btcInv = require("../lib/btc-invitation");
 const marketref = require("../lib/marketref");
 const { toChecksum } = require("../lib/walletrun");
 const { makeSettings, noidAddress, ALICE_NOID, BOB_NOID, ALICE_ETH, BOB_ETH } = require("./steps-fixtures/settings");
@@ -1847,4 +1848,522 @@ test("15. [H-1, L-1, L-2, I-5] eth/sepolia USDT alignment, multi-pair grouping &
   const g2 = await pGlobal.post({ dir: dirGlobal, order, confirm: pv.digest });
   assert.equal(g2.status, "open");
   assert.notEqual(g2.d, g1.d);
+});
+
+// ------------------------------------------------------------------ 16. Step 4B: Bitcoin (Signet & Regtest) Orderbook Round-Trip, 8-Dec BigInt, v4 Invites & Poster
+
+const BTC_PUB_G = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const BTC_PUB_2G = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+const BTC_OFF_CURVE = "020000000000000000000000000000000000000000000000000000000000000005";
+const BTC_SIGNET_P2WPKH = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+const BTC_SIGNET_P2WSH = "tb1q050pzk5rhgck75kyvymgeva80pka5g005mh6fz7vv6qxhaml3ajscrlwxt";
+const BTC_SIGNET_P2TR = "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c";
+const BTC_REGTEST_P2WSH = "bcrt1qd4h97gj94r5tm8ye9zuyfqnnr0n24nqkljjpnha7az5yunwjd9js53tc55";
+const BTC_MAINNET_P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+test("16. [Step 4B] Bitcoin (btc/signet & btc/regtest) round-trip, 8-dec BigInt math, optional btc_pubkey/btc_address, v4 invite cross-check & poster lifecycle", async () => {
+  // Frozen null-prototype CHAIN_SPECS.btc + BTC_MAINNET_ENABLED === false
+  assert.equal(ob.BTC_MAINNET_ENABLED, false);
+  const btcNets = ob.CHAIN_SPECS.btc.networks;
+  assert.equal(Object.getPrototypeOf(btcNets), null);
+  assert.equal(Object.isFrozen(btcNets), true);
+  assert.deepEqual(Object.keys(btcNets), ["mainnet", "signet", "regtest"]);
+  for (const net of Object.keys(btcNets)) {
+    assert.equal(Object.getPrototypeOf(btcNets[net].assets), null);
+    assert.equal(Object.isFrozen(btcNets[net].assets), true);
+    assert.deepEqual(Object.keys(btcNets[net].assets), ["BTC"]);
+    assert.equal(btcNets[net].assets.BTC.decimals, 8);
+  }
+  assert.equal(btcNets.signet.assets.BTC.minQuoteUnits, 5_000n);
+  assert.equal(btcNets.signet.assets.BTC.maxQuoteUnits, 2_000_000n);
+  assert.equal(btcNets.regtest.assets.BTC.maxQuoteUnits, 50_000_000n);
+
+  // Exact 8-decimal BigInt formatting (zero float math)
+  assert.equal(ob.formatUnits(1n, 8), "0.00000001");
+  assert.equal(ob.formatUnits(5_000n, 8), "0.00005");
+  assert.equal(ob.formatUnits(100_000n, 8), "0.001");
+  assert.equal(ob.formatUnits(12_345_678n, 8), "0.12345678");
+  assert.equal(ob.formatUnits(100_000_000n, 8), "1");
+  assert.equal(ob.formatPricePerNoid(10_000n, 10_000_000n, 8), "0.00001"); // 10 NOID for 0.0001 BTC -> 0.00001 BTC/NOID
+
+  // Round-trip signet (pubkey, p2wpkh, p2wsh, p2tr) and regtest across buy-noid & sell-noid
+  const cases = [
+    {
+      network: "signet",
+      cv: 1,
+      noid: "10000000",
+      sats: "10000",
+      addr: BTC_PUB_G,
+      btc_pubkey: BTC_PUB_G,
+      btc_address: BTC_SIGNET_P2WPKH,
+    },
+    {
+      network: "signet",
+      cv: 2,
+      noid: "20000000",
+      sats: "2000000",
+      addr: BTC_SIGNET_P2WSH,
+      btc_pubkey: BTC_PUB_2G,
+      btc_address: BTC_SIGNET_P2WSH,
+    },
+    {
+      network: "signet",
+      cv: 2,
+      noid: "5000000",
+      sats: "5000",
+      addr: BTC_SIGNET_P2TR,
+    },
+    {
+      network: "regtest",
+      cv: 2,
+      noid: "20000000",
+      sats: "50000000",
+      addr: BTC_REGTEST_P2WSH,
+      btc_pubkey: BTC_PUB_G,
+      btc_address: BTC_REGTEST_P2WSH,
+    },
+  ];
+
+  for (const c of cases) {
+    for (const side of ob.SIDES) {
+      const sk = note.generateSecretKey();
+      const params = {
+        side,
+        chain: "btc",
+        network: c.network,
+        asset: "BTC",
+        noid_micro: c.noid,
+        quote_units: c.sats,
+        maker_noid: side === "buy-noid" ? BOB_NOID : ALICE_NOID,
+        maker_quote_addr: c.addr,
+        contract_version: c.cv,
+        ...(c.btc_pubkey ? { btc_pubkey: c.btc_pubkey } : {}),
+        ...(c.btc_address ? { btc_address: c.btc_address } : {}),
+        note: `btc ${c.network} ${side}`,
+      };
+      const ev = ob.buildOrderEvent({ ...params, secret: sk, now: NOW, powBits: 4 });
+      const parsed = ob.parseAnyBoardEvent(ev, { now: NOW, minPowBits: 4 });
+      assert.equal(parsed.ok, true, `${c.network}/${side}: ${parsed.reason}`);
+      assert.equal(parsed.order.chain, "btc");
+      assert.equal(parsed.order.network, c.network);
+      assert.equal(parsed.order.asset, "BTC");
+      assert.equal(parsed.order.asset_decimals, 8);
+      assert.equal(parsed.order.quote_units, BigInt(c.sats));
+      assert.equal(parsed.order.btc_pubkey, c.btc_pubkey || null);
+      assert.equal(parsed.order.btc_address, c.btc_address || null);
+    }
+  }
+
+  // Exact BigInt sorting, midpoint, spread & marketref BTC reference price ($1 NOID / $100,000 BTC = 1,000 sats/NOID)
+  const btcRef = ob.refPriceFromMarketRef(
+    {
+      eth_usd: 2500,
+      btc_usd: 100000,
+      noid_usd: 1.0,
+      volume: 50000,
+      generated_ms: NOW * 1000,
+      noid_ts_ms: NOW * 1000,
+      noid_stale: false,
+    },
+    { asset: "BTC", nowMs: NOW * 1000 },
+  );
+  assert.equal(btcRef.ok, true);
+  assert.equal(btcRef.refPriceScaled, 1_000n); // 1,000 sats per 1 NOID
+
+  const btcBid = ob.buildOrderEvent({
+    secret: note.generateSecretKey(),
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000", // 10 NOID
+    quote_units: "9900", // 990 sats/NOID (-100 bps)
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BTC_PUB_G,
+    btc_pubkey: BTC_PUB_G,
+    now: NOW,
+    powBits: 4,
+  });
+  const btcAsk = ob.buildOrderEvent({
+    secret: note.generateSecretKey(),
+    side: "sell-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000", // 10 NOID
+    quote_units: "10100", // 1010 sats/NOID (+100 bps)
+    maker_noid: ALICE_NOID,
+    maker_quote_addr: BTC_PUB_2G,
+    btc_pubkey: BTC_PUB_2G,
+    now: NOW,
+    powBits: 4,
+  });
+  const snap = ob.aggregateOrderbook([btcBid, btcAsk], {
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    now: NOW,
+    minPowBits: 4,
+    refPriceScaled: btcRef.refPriceScaled,
+    warnDeviationBps: 2000,
+  });
+  assert.equal(snap.rejected.length, 0);
+  assert.equal(snap.bids.length, 1);
+  assert.equal(snap.asks.length, 1);
+  assert.equal(snap.midPriceScaled, 1_000n);
+  assert.equal(snap.spreadBps, 200);
+  assert.equal(snap.crossed, false);
+  assert.equal(snap.bids[0].deviationBps, -100);
+  assert.equal(snap.asks[0].deviationBps, 100);
+
+  // v4 Bitcoin invite attached to v2 BTC order & legacy offerpost v4 BTC invite ingestion!
+  const btcInviteObj = btcInv.buildBtcInvitation({
+    network: "signet",
+    contract_version: 2,
+    noid_micronoid: "10000000",
+    btc_sats: "100000",
+    bob_noid: BOB_NOID,
+    bob_btc_pubkey: BTC_PUB_G,
+  });
+  const btcCode = btcInv.encodeBtcInvite(btcInviteObj);
+
+  const v2WithInvite = ob.buildOrderEvent({
+    secret: note.generateSecretKey(),
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    contract_version: 2,
+    noid_micro: "10000000",
+    quote_units: "100000",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BTC_SIGNET_P2WPKH,
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_SIGNET_P2WPKH,
+    invite: btcCode,
+    now: NOW,
+    powBits: 4,
+  });
+  const parsedV2Inv = ob.parseOrderEvent(v2WithInvite, { now: NOW, minPowBits: 4 });
+  assert.equal(parsedV2Inv.ok, true, parsedV2Inv.reason);
+  assert.equal(parsedV2Inv.order.invite, btcCode);
+  assert.equal(parsedV2Inv.order.btc_pubkey, BTC_PUB_G);
+  assert.equal(parsedV2Inv.order.btc_address, BTC_SIGNET_P2WPKH);
+
+  const legacyBtcEv = op.buildEvent({
+    secret: note.generateSecretKey(),
+    d: ob.newOrderId(),
+    status: "open",
+    code: btcCode,
+    note: "legacy btc v4 invite",
+    now: NOW,
+    expiresAt: NOW + 3600,
+    powBits: 4,
+  });
+  const parsedLegacy = ob.parseAnyBoardEvent(legacyBtcEv, { now: NOW, minPowBits: 4 });
+  assert.equal(parsedLegacy.ok, true, parsedLegacy.reason);
+  assert.equal(parsedLegacy.order.chain, "btc");
+  assert.equal(parsedLegacy.order.network, "signet");
+  assert.equal(parsedLegacy.order.asset, "BTC");
+  assert.equal(parsedLegacy.order.quote_units, 100_000n);
+  assert.equal(parsedLegacy.order.btc_pubkey, BTC_PUB_G);
+  assert.equal(parsedLegacy.order.legacy, true);
+
+  // Preview digest binds btc_pubkey and btc_address; poster persists & republishes them cleanly!
+  const btcOrder = {
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    contract_version: 2,
+    noid_micro: "10000000",
+    quote_units: "100000",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BTC_PUB_G,
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_SIGNET_P2WPKH,
+  };
+  const pv1 = ob.previewOrder(btcOrder);
+  const pv2 = ob.previewOrder({ ...btcOrder, btc_address: BTC_SIGNET_P2WSH });
+  assert.notEqual(pv1.digest, pv2.digest);
+  assert.equal(pv1.quote_amount, "0.001");
+  assert.equal(pv1.btc_pubkey, BTC_PUB_G);
+  assert.equal(pv1.btc_address, BTC_SIGNET_P2WPKH);
+  assert.equal(pv1.warnings.length, 0);
+
+  const dir = tmpDir();
+  const sent = [];
+  let clock = NOW;
+  const poster = ob.createOrderbookPoster({
+    publish: async (ev) => {
+      sent.push(ev);
+      return { accepted: 3, total: 3 };
+    },
+    now: () => clock,
+    powBits: 4,
+  });
+  const posted = await poster.post({ dir, order: btcOrder, confirm: pv1.digest });
+  assert.equal(posted.chain, "btc");
+  assert.equal(posted.network, "signet");
+  assert.equal(posted.asset, "BTC");
+  assert.equal(posted.btc_pubkey, BTC_PUB_G);
+  assert.equal(posted.btc_address, BTC_SIGNET_P2WPKH);
+  clock += 30;
+  const repub = await poster.republish({ dir });
+  assert.equal(repub.btc_pubkey, BTC_PUB_G);
+  assert.equal(ob.parseOrderEvent(sent[1], { now: clock, minPowBits: 4 }).order.btc_address, BTC_SIGNET_P2WPKH);
+});
+
+// ------------------------------------------------------------------ 17. Step 4B: Bitcoin Mainnet Fail-Closed & Adversarial Validation
+
+test("17. [Step 4B] Bitcoin Mainnet fail-closed, cross-chain asset refusal, btc_pubkey/btc_address strict checks & tombstone/invite guards", () => {
+  const sk = note.generateSecretKey();
+  const btcBase = {
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    contract_version: 2,
+    noid_micro: "10000000",
+    quote_units: "100000",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BTC_PUB_G,
+  };
+
+  // 17a. Bitcoin Mainnet ALWAYS fails closed with MAINNET_DISABLED even with bypass options!
+  for (const bypass of [{}, { allowMainnet: true, mainnetEnabled: true, force: true }]) {
+    const specRes = ob.resolveOrderSpec("btc", "mainnet", "BTC", bypass);
+    assert.equal(specRes.ok, false);
+    assert.equal(specRes.code, "MAINNET_DISABLED");
+    assert.throws(
+      () => ob.previewOrder({ ...btcBase, network: "mainnet" }, bypass),
+      (e) => e instanceof ob.OrderbookError && e.status === 409 && e.code === "MAINNET_DISABLED",
+    );
+  }
+  // Raw signed Nostr event for btc/mainnet (open AND closed tombstone) is rejected fail-closed!
+  for (const status of ["open", "closed"]) {
+    const rawMainEv = buildSignedRaw(
+      sk,
+      {
+        kind: ob.ORDERBOOK_KIND,
+        created_at: NOW,
+        tags: [
+          ["d", ob.newOrderId()],
+          ["t", ob.ORDERBOOK_TAG],
+          ["side", "buy-noid"],
+          ["chain", "btc"],
+          ["network", "mainnet"],
+          ["asset", "BTC"],
+          ["status", status],
+          ["expiration", String(NOW + 3600)],
+          ["contract_version", "2"],
+          ...(status === "open"
+            ? [
+                ["noid_micro", "10000000"],
+                ["quote_units", "100000"],
+                ["maker_noid", BOB_NOID],
+                ["maker_quote_addr", BTC_PUB_G],
+              ]
+            : []),
+        ],
+        content: "",
+      },
+      4,
+    );
+    const parsed = ob.parseOrderEvent(rawMainEv, { now: NOW, minPowBits: 4 });
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.reason, /Bitcoin Mainnet.*disabled/i);
+  }
+
+  // 17b. Reject non-BTC assets on btc, and reject BTC on eth/sol!
+  for (const badAsset of ["ETH", "SOL", "USDC", "USDT"]) {
+    assert.throws(
+      () => ob.previewOrder({ ...btcBase, asset: badAsset }),
+      (e) => e instanceof ob.OrderbookError && e.code === "UNSUPPORTED_ASSET",
+    );
+  }
+  for (const [chain, network, addr] of [
+    ["eth", "mainnet", ETH_BOB_CHECK],
+    ["eth", "sepolia", ETH_BOB_CHECK],
+    ["sol", "devnet", SOL_MAKER_BOB],
+    ["sol", "localnet", SOL_MAKER_BOB],
+  ]) {
+    assert.throws(
+      () => ob.previewOrder({ ...btcBase, chain, network, asset: "BTC", maker_quote_addr: addr }),
+      (e) => e instanceof ob.OrderbookError && e.code === "UNSUPPORTED_ASSET",
+    );
+  }
+
+  // 17c. Reject btc_pubkey and btc_address on ETH and SOL orders (params + raw events, including null/empty)!
+  for (const [chain, network, asset, addr, quote] of [
+    ["eth", "sepolia", "ETH", ETH_BOB_CHECK, "1000000000000000"],
+    ["sol", "devnet", "SOL", SOL_MAKER_BOB, "10000000"],
+  ]) {
+    for (const extra of [
+      { btc_pubkey: BTC_PUB_G },
+      { btc_address: BTC_SIGNET_P2WPKH },
+      { btc_pubkey: null },
+      { btc_address: "" },
+    ]) {
+      assert.throws(
+        () => ob.previewOrder(makeOrderParams({ chain, network, asset, maker_quote_addr: addr, quote_units: quote, ...extra })),
+        (e) => e instanceof ob.OrderbookError && e.code === "UNSUPPORTED_BTC_FIELD",
+      );
+    }
+    const rawEthWithBtcTag = buildSignedRaw(
+      sk,
+      {
+        kind: ob.ORDERBOOK_KIND,
+        created_at: NOW,
+        tags: [
+          ["d", ob.newOrderId()],
+          ["t", ob.ORDERBOOK_TAG],
+          ["side", "buy-noid"],
+          ["chain", chain],
+          ["network", network],
+          ["asset", asset],
+          ["status", "open"],
+          ["expiration", String(NOW + 3600)],
+          ["contract_version", "2"],
+          ["noid_micro", "10000000"],
+          ["quote_units", quote],
+          ["maker_noid", BOB_NOID],
+          ["maker_quote_addr", addr],
+          ["btc_pubkey", BTC_PUB_G],
+        ],
+        content: "",
+      },
+      4,
+    );
+    assert.equal(ob.parseOrderEvent(rawEthWithBtcTag, { now: NOW, minPowBits: 4 }).ok, false);
+  }
+
+  // 17d. Strict btc_pubkey & btc_address validation (uncompressed, uppercase, 0x, off-curve, bc1 mainnet, wrong network, legacy, bad checksum, mismatch)
+  for (const badPk of [
+    "04" + "11".repeat(64),
+    "04" + "11".repeat(32),
+    BTC_PUB_G.toUpperCase(),
+    "0x" + BTC_PUB_G,
+    "02" + "00".repeat(32),
+    BTC_OFF_CURVE,
+    "not-a-pubkey",
+    "",
+  ]) {
+    assert.throws(
+      () => ob.previewOrder({ ...btcBase, btc_pubkey: badPk }),
+      (e) => e instanceof ob.OrderbookError && e.code === "INVALID_BTC_PUBKEY",
+      `must reject bad btc_pubkey ${badPk}`,
+    );
+  }
+  // Mismatched btc_pubkey vs pubkey maker_quote_addr
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, maker_quote_addr: BTC_PUB_G, btc_pubkey: BTC_PUB_2G }),
+    (e) => e instanceof ob.OrderbookError && e.code === "BTC_PUBKEY_MISMATCH",
+  );
+
+  // Mainnet bc1... address rejected fail-closed with MAINNET_DISABLED (both in btc_address and maker_quote_addr)!
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, btc_address: BTC_MAINNET_P2WPKH }),
+    (e) => e instanceof ob.OrderbookError && e.status === 409 && e.code === "MAINNET_DISABLED",
+  );
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, maker_quote_addr: BTC_MAINNET_P2WPKH }),
+    (e) => e instanceof ob.OrderbookError && e.status === 409 && e.code === "MAINNET_DISABLED",
+  );
+  // Wrong network, uppercase Bech32, mixed case, legacy, bad checksum
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, network: "signet", btc_address: BTC_REGTEST_P2WSH }),
+    (e) => e instanceof ob.OrderbookError && e.code === "WRONG_NETWORK_ADDRESS",
+  );
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, network: "regtest", btc_address: BTC_SIGNET_P2WPKH }),
+    (e) => e instanceof ob.OrderbookError && e.code === "WRONG_NETWORK_ADDRESS",
+  );
+  for (const badAddr of [
+    BTC_SIGNET_P2WPKH.toUpperCase(),
+    "Tb1" + BTC_SIGNET_P2WPKH.slice(3),
+    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+    "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+    BTC_SIGNET_P2WPKH.slice(0, -1) + "q",
+    "",
+  ]) {
+    assert.throws(
+      () => ob.previewOrder({ ...btcBase, btc_address: badAddr }),
+      (e) => e instanceof ob.OrderbookError && e.code === "INVALID_BTC_ADDRESS",
+      `must reject bad btc_address ${badAddr}`,
+    );
+  }
+  // Mismatched btc_address vs Bech32 maker_quote_addr
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, maker_quote_addr: BTC_SIGNET_P2WPKH, btc_address: BTC_SIGNET_P2WSH }),
+    (e) => e instanceof ob.OrderbookError && e.code === "BTC_ADDRESS_MISMATCH",
+  );
+
+  // 17e. Satoshi lock floor, caps, contract_version, and tombstone tag refusal
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, quote_units: "4999" }),
+    (e) => e instanceof ob.OrderbookError && e.code === "BELOW_MIN_LOCK",
+  );
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, quote_units: "2000001" }),
+    (e) => e instanceof ob.OrderbookError && e.code === "OVER_CAP",
+  );
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, noid_micro: "20000001" }),
+    (e) => e instanceof ob.OrderbookError && e.code === "OVER_CAP",
+  );
+  assert.throws(
+    () => ob.previewOrder({ ...btcBase, contract_version: 3 }),
+    (e) => e instanceof ob.OrderbookError && e.code === "INVALID_CONTRACT_VERSION",
+  );
+
+  const dirtyBtcTomb = buildSignedRaw(
+    sk,
+    {
+      kind: ob.ORDERBOOK_KIND,
+      created_at: NOW,
+      tags: [
+        ["d", ob.newOrderId()],
+        ["t", ob.ORDERBOOK_TAG],
+        ["side", "buy-noid"],
+        ["chain", "btc"],
+        ["network", "signet"],
+        ["asset", "BTC"],
+        ["status", "closed"],
+        ["expiration", String(NOW + 3600)],
+        ["contract_version", "2"],
+        ["btc_pubkey", BTC_PUB_G],
+      ],
+      content: "",
+    },
+    4,
+  );
+  assert.equal(ob.parseOrderEvent(dirtyBtcTomb, { now: NOW, minPowBits: 4 }).ok, false);
+
+  // 17f. v4 BTC invite cross-check rejects any mismatch (side, pubkey, sats, noid, network, missing pubkey when addr is tb1...)
+  const btcCode = btcInv.encodeBtcInvite(
+    btcInv.buildBtcInvitation({
+      network: "signet",
+      contract_version: 2,
+      noid_micronoid: "10000000",
+      btc_sats: "100000",
+      bob_noid: BOB_NOID,
+      bob_btc_pubkey: BTC_PUB_G,
+    }),
+  );
+  for (const variant of [
+    { ...btcBase, side: "sell-noid", invite: btcCode },
+    { ...btcBase, maker_quote_addr: BTC_PUB_2G, invite: btcCode },
+    { ...btcBase, maker_quote_addr: BTC_SIGNET_P2WPKH, invite: btcCode }, // no btc_pubkey matching invite!
+    { ...btcBase, quote_units: "100001", invite: btcCode },
+    { ...btcBase, noid_micro: "10000001", invite: btcCode },
+    { ...btcBase, network: "regtest", invite: btcCode },
+    { ...btcBase, contract_version: 1, invite: btcCode },
+    { ...btcBase, min_noid_micro: "5000000", invite: btcCode },
+  ]) {
+    assert.throws(
+      () => ob.previewOrder(variant),
+      (e) => e instanceof ob.OrderbookError,
+    );
+  }
 });

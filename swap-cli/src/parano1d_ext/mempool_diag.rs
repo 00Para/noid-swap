@@ -274,20 +274,34 @@ fn sanitize_curl_stderr(stderr_raw: &str, url: &str, api_key: Option<&str>) -> S
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         cleaned = cleaned.replace(key, "<redacted-api-key>");
     }
-    // Redact any other http(s)://... token that curl may echo with paths/query strings.
+    // Redact any other http(s)://... token case-insensitively, picking the earliest match
+    // across both schemes (ASCII lowercasing preserves exact UTF-8 byte offsets).
     let mut out = String::with_capacity(cleaned.len());
     let mut rest = cleaned.as_str();
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let next_pos = match (lower.find("https://"), lower.find("http://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(pos) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')' | ','))
             .unwrap_or(tail.len());
         let candidate = &tail[..end];
-        out.push_str(&redact_url(candidate));
+        let trimmed_candidate = candidate.trim_end_matches([':', ';', '.']);
+        let trailing_punct = &candidate[trimmed_candidate.len()..];
+        out.push_str(&redact_url(trimmed_candidate));
+        out.push_str(trailing_punct);
         rest = &tail[end..];
     }
-    out.push_str(rest);
     // Strip control bytes so stderr cannot inject terminal escapes or forged lines.
     out.chars()
         .map(|c| {
@@ -702,5 +716,32 @@ fn spawn_with_retry(command: &mut Command) -> std::io::Result<std::process::Chil
             }
             other => return other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_curl_stderr;
+
+    #[test]
+    fn sanitize_curl_stderr_redacts_http_before_https_and_uppercase_schemes() {
+        let stderr = "redirect http://alice:SECRET_HTTP@node1.example/v1/KEY1 to https://bob:SECRET_HTTPS@node2.example/v2/KEY2; retry HTTPS://carol:SECRET_UPPER@node3.example/v3?token=TOK99 and HTTP://dave:SECRET_UPPER2@node4.example/secret.";
+        let clean = sanitize_curl_stderr(stderr, "https://node2.example/v2/KEY2", None);
+        for leaked in [
+            "SECRET_HTTP",
+            "SECRET_HTTPS",
+            "SECRET_UPPER",
+            "SECRET_UPPER2",
+            "KEY1",
+            "KEY2",
+            "TOK99",
+            "/secret",
+        ] {
+            assert!(!clean.contains(leaked), "leaked {leaked} in: {clean}");
+        }
+        assert!(clean.contains("http://node1.example"), "{clean}");
+        assert!(clean.contains("https://node2.example"), "{clean}");
+        assert!(clean.contains("https://node3.example"), "{clean}");
+        assert!(clean.contains("http://node4.example."), "{clean}");
     }
 }

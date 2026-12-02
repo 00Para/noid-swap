@@ -29,7 +29,7 @@ const MAX_U64 = (1n << 64n) - 1n;
 
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
 const FORBIDDEN_SECRET_KEY_RE =
-  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key/i;
+  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key|btc[_-]?key|eth[_-]?key|sol[_-]?key|seed[_-]?hex|seedhex|revealed[_-]?secret/i;
 
 const MAKER_DOC_KEYS = new Set([
   "version",
@@ -42,7 +42,7 @@ const MAKER_DOC_KEYS = new Set([
   "withdraw_quote_ids",
 ]);
 
-const MAKER_QUOTE_KEYS = new Set([
+const MAKER_QUOTE_REQUIRED_KEYS = new Set([
   "quote_id",
   "side",
   "chain",
@@ -54,6 +54,12 @@ const MAKER_QUOTE_KEYS = new Set([
   "tier_usd_cents",
   "eff_price_e8",
   "expires_at",
+]);
+
+const MAKER_QUOTE_KEYS = new Set([
+  ...MAKER_QUOTE_REQUIRED_KEYS,
+  "btc_pubkey",
+  "btc_address",
 ]);
 
 const MAKER_MODES = new Set(["dry-run", "live"]);
@@ -68,6 +74,8 @@ const ASSET_NORMALIZE = Object.freeze(
     usdc: "USDC",
     SOL: "SOL",
     sol: "SOL",
+    BTC: "BTC",
+    btc: "BTC",
   }),
 );
 
@@ -234,6 +242,12 @@ function toOrderDto(order, now, opts = {}) {
     summary: summary.summary,
     maker_noid: ob.sanitizeDisplayText(String(order.maker_noid || ""), 96),
     maker_quote_addr: ob.sanitizeDisplayText(String(order.maker_quote_addr || ""), 96),
+    ...(order.chain === "btc" && typeof order.btc_pubkey === "string" && order.btc_pubkey
+      ? { btc_pubkey: ob.sanitizeDisplayText(order.btc_pubkey, 66) }
+      : {}),
+    ...(order.chain === "btc" && typeof order.btc_address === "string" && order.btc_address
+      ? { btc_address: ob.sanitizeDisplayText(order.btc_address, 90) }
+      : {}),
     has_invite: Boolean(order.invite),
     invite: order.invite ? ob.sanitizeDisplayText(String(order.invite), 2048) : null,
     source: order.source === "maker" ? "maker" : "board",
@@ -283,15 +297,27 @@ function buildOrderbookView(snapshot, opts = {}) {
     }
   }
 
-  const rawBids = Array.isArray(snapshot.bids) ? snapshot.bids : [];
-  const rawAsks = Array.isArray(snapshot.asks) ? snapshot.asks : [];
+  const disabledMainnetPair =
+    (chain === "btc" && network === "mainnet" && !ob.BTC_MAINNET_ENABLED) ||
+    (chain === "sol" && network === "mainnet" && solInv.SOL_PINNED_PROGRAMS.mainnet === null);
+  const isDisabledMainnetOrder = (o) =>
+    o &&
+    typeof o === "object" &&
+    ((o.chain === "btc" && o.network === "mainnet" && !ob.BTC_MAINNET_ENABLED) ||
+      (o.chain === "sol" && o.network === "mainnet" && solInv.SOL_PINNED_PROGRAMS.mainnet === null));
+
+  const origBids = Array.isArray(snapshot.bids) ? snapshot.bids : [];
+  const origAsks = Array.isArray(snapshot.asks) ? snapshot.asks : [];
+  const rawBids = disabledMainnetPair ? [] : origBids.filter((o) => !isDisabledMainnetOrder(o));
+  const rawAsks = disabledMainnetPair ? [] : origAsks.filter((o) => !isDisabledMainnetOrder(o));
+  const filteredAnyDisabled = disabledMainnetPair || rawBids.length !== origBids.length || rawAsks.length !== origAsks.length;
   const bids = rawBids.map((o) => toOrderDto(o, now, opts));
   const asks = rawAsks.map((o) => toOrderDto(o, now, opts));
 
   const pairKeys = new Set();
   for (const o of rawBids) pairKeys.add(`${o.chain}:${o.network}:${o.asset}`);
   for (const o of rawAsks) pairKeys.add(`${o.chain}:${o.network}:${o.asset}`);
-  const singlePair = Boolean(chain && network && asset) || pairKeys.size === 1;
+  const singlePair = !disabledMainnetPair && (Boolean(chain && network && asset) || pairKeys.size === 1);
 
   const sample = rawBids[0] || rawAsks[0] || null;
   if (assetDecimals === null && singlePair && sample && Number.isInteger(sample.asset_decimals)) {
@@ -301,25 +327,34 @@ function buildOrderbookView(snapshot, opts = {}) {
   const bestBid = bids.length > 0 ? bids[0] : null;
   const bestAsk = asks.length > 0 ? asks[0] : null;
 
-  const totalBidMicro = typeof snapshot.totalBidNoidMicro === "bigint" ? snapshot.totalBidNoidMicro : 0n;
-  const totalAskMicro = typeof snapshot.totalAskNoidMicro === "bigint" ? snapshot.totalAskNoidMicro : 0n;
-  const midScaled = singlePair && typeof snapshot.midPriceScaled === "bigint" ? snapshot.midPriceScaled : null;
-  const refScaled = singlePair && typeof snapshot.refPriceScaled === "bigint" ? snapshot.refPriceScaled : null;
+  let totalBidMicro = typeof snapshot.totalBidNoidMicro === "bigint" ? snapshot.totalBidNoidMicro : 0n;
+  let totalAskMicro = typeof snapshot.totalAskNoidMicro === "bigint" ? snapshot.totalAskNoidMicro : 0n;
+  if (filteredAnyDisabled) {
+    totalBidMicro = 0n;
+    for (const o of rawBids) totalBidMicro += typeof o.noid_micro === "bigint" ? o.noid_micro : BigInt(o.noid_micro);
+    totalAskMicro = 0n;
+    for (const o of rawAsks) totalAskMicro += typeof o.noid_micro === "bigint" ? o.noid_micro : BigInt(o.noid_micro);
+  }
+  const midScaled = !filteredAnyDisabled && singlePair && typeof snapshot.midPriceScaled === "bigint" ? snapshot.midPriceScaled : null;
+  const refScaled = !disabledMainnetPair && singlePair && typeof snapshot.refPriceScaled === "bigint" ? snapshot.refPriceScaled : null;
   const warnBps =
     typeof snapshot.warnDeviationBps === "number" && Number.isSafeInteger(snapshot.warnDeviationBps)
       ? snapshot.warnDeviationBps
       : ob.DEFAULT_WARN_DEVIATION_BPS;
   const offMarketCount =
-    typeof snapshot.staleOrOffMarketCount === "number" && Number.isSafeInteger(snapshot.staleOrOffMarketCount)
+    !disabledMainnetPair && typeof snapshot.staleOrOffMarketCount === "number" && Number.isSafeInteger(snapshot.staleOrOffMarketCount)
       ? snapshot.staleOrOffMarketCount
       : 0;
-  const crossed = singlePair && snapshot.crossed === true;
+  const crossed = !filteredAnyDisabled && singlePair && snapshot.crossed === true;
   const spreadBps =
-    singlePair && typeof snapshot.spreadBps === "number" && Number.isSafeInteger(snapshot.spreadBps)
+    !filteredAnyDisabled && singlePair && typeof snapshot.spreadBps === "number" && Number.isSafeInteger(snapshot.spreadBps)
       ? snapshot.spreadBps
       : null;
 
   const warnings = [];
+  if (chain === "btc" && network === "mainnet" && !ob.BTC_MAINNET_ENABLED) {
+    warnings.push("Bitcoin Mainnet (btc/mainnet) is disabled (fail-closed: BTC_MAINNET_ENABLED = false).");
+  }
   if (crossed) {
     warnings.push("Orderbook is crossed (best bid is at or above best ask).");
   }
@@ -717,7 +752,7 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
     const q = doc.quotes[idx];
     const qCheck = checkPlainObjectKeysSafe(q, MAKER_QUOTE_KEYS, `quotes[${idx}]`);
     if (!qCheck.ok) return qCheck;
-    for (const req of MAKER_QUOTE_KEYS) {
+    for (const req of MAKER_QUOTE_REQUIRED_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(q, req)) {
         return fail("MISSING_KEY", `quotes[${idx}] is missing required field "${req}".`);
       }
@@ -740,13 +775,37 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
       return fail("UNSUPPORTED_ASSET", `quotes[${idx}].asset "${String(q.asset)}" is not supported.`);
     }
 
-    // Enforce exact orderbook.js chain/network/asset policy (unconditional sol/mainnet fail-closed,
-    // strict USDT refusal on sol/devnet and sol/localnet, and allowlisted pairs).
+    // Enforce exact orderbook.js chain/network/asset policy (unconditional sol/mainnet and
+    // btc/mainnet fail-closed, strict USDT refusal on sol/devnet/localnet, BTC-only on btc, and allowlisted pairs).
     const specRes = ob.resolveOrderSpec(q.chain, q.network, normAsset, specOpts);
     if (!specRes.ok) {
       return fail(specRes.code, `quotes[${idx}]: ${specRes.why}`);
     }
     const { netSpec, assetSpec } = specRes;
+
+    // Optional Bitcoin metadata: strictly validated on `btc` quotes and rejected on ETH/SOL quotes.
+    const hasBtcPubkey = Object.prototype.hasOwnProperty.call(q, "btc_pubkey");
+    const hasBtcAddress = Object.prototype.hasOwnProperty.call(q, "btc_address");
+    if (q.chain !== "btc" && (hasBtcPubkey || hasBtcAddress)) {
+      return fail(
+        "UNSUPPORTED_BTC_FIELD",
+        `quotes[${idx}]: btc_pubkey and btc_address are only allowed on chain "btc" quotes.`,
+      );
+    }
+    let btcPubkey = null;
+    let btcAddress = null;
+    if (q.chain === "btc") {
+      if (hasBtcPubkey) {
+        const pkRes = ob.validateBtcPubkey(q.btc_pubkey);
+        if (!pkRes.ok) return fail(pkRes.code, `quotes[${idx}].btc_pubkey: ${pkRes.why}`);
+        btcPubkey = pkRes.hex;
+      }
+      if (hasBtcAddress) {
+        const addrRes = ob.validateBtcAddress(q.btc_address, q.network);
+        if (!addrRes.ok) return fail(addrRes.code, `quotes[${idx}].btc_address: ${addrRes.why}`);
+        btcAddress = addrRes.address;
+      }
+    }
 
     // Strict base-10 uint strings for monetary amounts (never IEEE-754 JSON numbers!).
     const noidRes = parseStrictBase10Uint(q.noid_micro, `quotes[${idx}].noid_micro`);
@@ -768,11 +827,16 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
     const quoteRes = parseStrictBase10Uint(q.quote_units, `quotes[${idx}].quote_units`);
     if (!quoteRes.ok) return quoteRes;
     const quoteUnits = quoteRes.value;
-    if (q.chain === "sol" && quoteUnits > MAX_U64) {
+    if ((q.chain === "sol" || q.chain === "btc") && quoteUnits > MAX_U64) {
       return fail("OVER_CAP", `quotes[${idx}].quote_units exceeds u64 range.`);
     }
     if (quoteUnits < assetSpec.minQuoteUnits) {
-      const code = q.chain === "sol" && assetSpec.isNative ? "BELOW_RENT_FLOOR" : "BELOW_MIN_QUOTE";
+      const code =
+        q.chain === "sol" && assetSpec.isNative
+          ? "BELOW_RENT_FLOOR"
+          : q.chain === "btc"
+            ? "BELOW_MIN_LOCK"
+            : "BELOW_MIN_QUOTE";
       return fail(
         code,
         `quotes[${idx}].quote_units is below the minimum for ${q.chain}/${normAsset} (${assetSpec.minQuoteUnits.toString()}).`,
@@ -840,6 +904,8 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
       eff_price_usd_display: `$${formatAssetUnits(effPriceRes.value, 8)}`,
       expires_at: q.expires_at,
       ttl_secs: q.expires_at - doc.generated_at,
+      ...(btcPubkey ? { btc_pubkey: btcPubkey } : {}),
+      ...(btcAddress ? { btc_address: btcAddress } : {}),
     });
   }
 

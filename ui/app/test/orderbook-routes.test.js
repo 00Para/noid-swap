@@ -1461,3 +1461,687 @@ test("11. [H-1, M-1, L-2, I-5] eth/sepolia USDT snapshot, strict normalizeMakerS
     await env.cleanup();
   }
 });
+
+// ------------------------------------------------------------------ 12. Step 4B: Bitcoin View, Maker Quotes & Routes Validation
+
+const BTC_PUB_G = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const BTC_OFF_CURVE = "020000000000000000000000000000000000000000000000000000000000000005";
+const BTC_SIGNET_ADDR = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+const BTC_REGTEST_ADDR = "bcrt1qd4h97gj94r5tm8ye9zuyfqnnr0n24nqkljjpnha7az5yunwjd9js53tc55";
+const BTC_MAINNET_ADDR = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quotes parsing, fail-closed btc/mainnet & route filters", async () => {
+  // Exact 8-decimal satoshi formatting & quote summary
+  assert.equal(obView.formatAssetUnits(1n, 8), "0.00000001");
+  assert.equal(obView.formatAssetUnits("5000", 8), "0.00005");
+  assert.equal(obView.formatAssetUnits(100_000n, 8), "0.001");
+  assert.equal(obView.formatAssetUnits(12_345_678n, 8), "0.12345678");
+  assert.equal(obView.formatAssetUnits(100_000_000n, 8), "1");
+
+  const btcSum = obView.formatQuoteSummary({
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: 10_000_000n,
+    quote_units: 10_000n,
+  });
+  assert.equal(btcSum.noid_display, "10 NOID");
+  assert.equal(btcSum.quote_display, "0.0001 BTC");
+  assert.equal(btcSum.price_display, "0.00001 BTC/NOID");
+  assert.equal(btcSum.summary, "Buy 10 NOID for 0.0001 BTC (0.00001 BTC/NOID)");
+
+  // parseMakerQuotesJson accepts BTC Signet & Regtest quotes with optional btc_pubkey / btc_address
+  const btcQuoteBase = {
+    quote_id: "q-btc-buy-0",
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "10000",
+    tier_index: 0,
+    tier_usd_cents: 1000,
+    eff_price_e8: "100000000",
+    expires_at: NOW + 300,
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_SIGNET_ADDR,
+  };
+  const parsedBtc = obView.parseMakerQuotesJson(
+    JSON.stringify(
+      makeMakerQuotesDoc({
+        quotes: [
+          btcQuoteBase,
+          {
+            ...btcQuoteBase,
+            quote_id: "q-btc-sell-0",
+            side: "sell-noid",
+            asset: "btc", // lowercase normalization
+            quote_units: "10100",
+          },
+          {
+            quote_id: "q-btc-regtest-0",
+            side: "buy-noid",
+            chain: "btc",
+            network: "regtest",
+            asset: "BTC",
+            noid_micro: "20000000",
+            quote_units: "50000000",
+            tier_index: 1,
+            tier_usd_cents: 2500,
+            eff_price_e8: "100000000",
+            expires_at: NOW + 300,
+            btc_address: BTC_REGTEST_ADDR,
+          },
+        ],
+      }),
+    ),
+  );
+  assert.equal(parsedBtc.ok, true, parsedBtc.reason);
+  assert.equal(parsedBtc.data.quotes.length, 3);
+  assert.equal(parsedBtc.data.quotes[0].asset, "BTC");
+  assert.equal(parsedBtc.data.quotes[0].asset_decimals, 8);
+  assert.equal(parsedBtc.data.quotes[0].quote_display, "0.0001");
+  assert.equal(parsedBtc.data.quotes[0].btc_pubkey, BTC_PUB_G);
+  assert.equal(parsedBtc.data.quotes[0].btc_address, BTC_SIGNET_ADDR);
+  assert.equal(parsedBtc.data.quotes[1].asset, "BTC");
+  assert.equal(parsedBtc.data.quotes[2].network, "regtest");
+  assert.equal(parsedBtc.data.quotes[2].quote_display, "0.5");
+
+  // Reject btc/mainnet fail-closed (MAINNET_DISABLED)
+  const mainDoc = makeMakerQuotesDoc({
+    quotes: [{ ...btcQuoteBase, network: "mainnet", btc_address: undefined }],
+  });
+  delete mainDoc.quotes[0].btc_address;
+  assert.equal(obView.parseMakerQuotesJson(JSON.stringify(mainDoc)).code, "MAINNET_DISABLED");
+
+  // Reject bc1... mainnet btc_address on signet (MAINNET_DISABLED)
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, btc_address: BTC_MAINNET_ADDR }] }))).code,
+    "MAINNET_DISABLED",
+  );
+  // Reject wrong network bcrt1... on signet
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, btc_address: BTC_REGTEST_ADDR }] }))).code,
+    "WRONG_NETWORK_ADDRESS",
+  );
+  // Reject off-curve btc_pubkey & uppercase btc_pubkey & legacy btc_address
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, btc_pubkey: BTC_OFF_CURVE }] }))).code,
+    "INVALID_BTC_PUBKEY",
+  );
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, btc_pubkey: BTC_PUB_G.toUpperCase() }] }))).code,
+    "INVALID_BTC_PUBKEY",
+  );
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, btc_address: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" }] }))).code,
+    "INVALID_BTC_ADDRESS",
+  );
+
+  // Reject btc_pubkey / btc_address on ETH and SOL maker quotes!
+  const ethWithBtcPk = makeMakerQuotesDoc({
+    quotes: [{ ...makeMakerQuotesDoc().quotes[0], btc_pubkey: BTC_PUB_G }],
+  });
+  assert.equal(obView.parseMakerQuotesJson(JSON.stringify(ethWithBtcPk)).code, "UNSUPPORTED_BTC_FIELD");
+  const solWithBtcAddr = makeMakerQuotesDoc({
+    quotes: [{ ...makeMakerQuotesDoc().quotes[1], btc_address: BTC_SIGNET_ADDR }],
+  });
+  assert.equal(obView.parseMakerQuotesJson(JSON.stringify(solWithBtcAddr)).code, "UNSUPPORTED_BTC_FIELD");
+
+  // Reject non-BTC assets on btc, and BTC on eth/sol, and satoshi floor/cap violations
+  for (const badAsset of ["ETH", "SOL", "USDC", "USDT"]) {
+    const r = obView.parseMakerQuotesJson(
+      JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, asset: badAsset }] })),
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.code, "UNSUPPORTED_ASSET");
+  }
+  assert.equal(
+    obView.parseMakerQuotesJson(
+      JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...makeMakerQuotesDoc().quotes[0], asset: "BTC" }] })),
+    ).code,
+    "UNSUPPORTED_ASSET",
+  );
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, quote_units: "4999" }] }))).code,
+    "BELOW_MIN_LOCK",
+  );
+  assert.equal(
+    obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, quote_units: "2000001" }] }))).code,
+    "OVER_CAP",
+  );
+
+  // buildOrderbookView fail-closed filters any injected btc/mainnet orders and suppresses spread/totals
+  const forgedMainnetSnap = {
+    chain: "btc",
+    network: "mainnet",
+    asset: "BTC",
+    now: NOW,
+    bids: [
+      {
+        id: "1".repeat(64),
+        pubkey: "2".repeat(64),
+        d: "3".repeat(32),
+        side: "buy-noid",
+        chain: "btc",
+        network: "mainnet",
+        asset: "BTC",
+        asset_decimals: 8,
+        contract_version: 2,
+        noid_micro: 10_000_000n,
+        quote_units: 100_000n,
+        maker_noid: BOB_NOID,
+        maker_quote_addr: BTC_PUB_G,
+        created_at: NOW,
+        expiration: NOW + 600,
+        pow_bits: 18,
+      },
+    ],
+    asks: [],
+    totalBidNoidMicro: 10_000_000n,
+    totalAskNoidMicro: 0n,
+    midPriceScaled: 10_000n,
+    spreadBps: 0,
+    crossed: true,
+  };
+  const mainView = obView.buildOrderbookView(forgedMainnetSnap, { now: NOW });
+  assert.equal(mainView.sides.bids.length, 0);
+  assert.equal(mainView.totals.bid_noid_micro, "0");
+  assert.equal(mainView.mid_price_scaled, null);
+  assert.equal(mainView.crossed, false);
+  assert.ok(mainView.warnings.some((w) => /Bitcoin Mainnet.*disabled/i.test(w)));
+
+  // normalizeMakerSnapshot drops btc/mainnet quotes, bad btc_pubkey/btc_address, and btc fields on non-btc!
+  const mixedNorm = obRoutes.normalizeMakerSnapshot(
+    {
+      version: 1,
+      mode: "dry-run",
+      simulated: true,
+      generated_at: NOW,
+      halted: false,
+      halt_reasons: [],
+      withdraw_quote_ids: [],
+      quotes: [
+        btcQuoteBase,
+        { ...btcQuoteBase, quote_id: "q-bad-main", network: "mainnet", btc_address: undefined },
+        { ...btcQuoteBase, quote_id: "q-bad-bc1", btc_address: BTC_MAINNET_ADDR },
+        { ...btcQuoteBase, quote_id: "q-bad-pk", btc_pubkey: BTC_OFF_CURVE },
+        { ...makeMakerQuotesDoc().quotes[0], quote_id: "q-bad-eth-btc", btc_pubkey: BTC_PUB_G },
+      ],
+    },
+    { now: NOW + 10 },
+  );
+  assert.deepEqual(
+    mixedNorm.quotes.map((q) => q.quote_id),
+    ["q-btc-buy-0"],
+  );
+  assert.equal(mixedNorm.quotes[0].btc_pubkey, BTC_PUB_G);
+  assert.equal(mixedNorm.quotes[0].btc_address, BTC_SIGNET_ADDR);
+
+  // Route-level fail-closed checks on GET /api/orderbook/snapshot and POST /api/orderbook/{preview,post}
+  const routes = obRoutes.createOrderbookRoutes({ now: () => NOW, minPowBits: 4, powBits: 4 });
+  for (const qs of [
+    "chain=btc&network=mainnet&asset=BTC",
+    "chain=btc&network=mainnet",
+    "network=mainnet&asset=BTC",
+  ]) {
+    const r = await routes.handleGet("/api/orderbook/snapshot", new URLSearchParams(qs));
+    assert.equal(r.status, 409, qs);
+    assert.equal(r.body.code, "MAINNET_DISABLED", qs);
+  }
+  for (const qs of [
+    "chain=btc&network=signet&asset=ETH",
+    "chain=btc&network=signet&asset=USDC",
+    "chain=btc&asset=ETH",
+    "chain=eth&network=sepolia&asset=BTC",
+    "chain=sol&network=devnet&asset=BTC",
+    "chain=sol&asset=BTC",
+    "network=signet&asset=ETH",
+  ]) {
+    const r = await routes.handleGet("/api/orderbook/snapshot", new URLSearchParams(qs));
+    assert.equal(r.status, 409, qs);
+    assert.equal(r.body.code, "UNSUPPORTED_ASSET", qs);
+  }
+  assert.equal(
+    (await routes.handleGet("/api/orderbook/snapshot", new URLSearchParams("chain=btc&network=sepolia"))).status,
+    409,
+  );
+  const pvMain = await routes.handlePost("/api/orderbook/preview", {
+    side: "buy-noid",
+    chain: "btc",
+    network: "mainnet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BTC_PUB_G,
+  });
+  assert.equal(pvMain.status, 409);
+  assert.equal(pvMain.body.code, "MAINNET_DISABLED");
+});
+
+// ------------------------------------------------------------------ 13. Step 4B: Real `swap-cli maker tick --quotes-out` BTC Snapshot -> orderbook-view -> HTTP /api/orderbook/snapshot
+
+test("13. [Step 4B] Real swap-cli maker tick --quotes-out BTC Signet JSON ingested by orderbook-view.js and served via GET /api/orderbook/snapshot?chain=btc&network=signet&asset=BTC", async () => {
+  const workDir = tmpDir();
+  const env = makeEnv();
+  const quotesOutPath = path.join(workDir, "btc-maker-quotes.json");
+  const swapCliBin = path.resolve(APP, "..", "..", "swap-cli", "target", "debug", "swap-cli");
+  const hasRealCli = fs.existsSync(swapCliBin);
+
+  try {
+    if (hasRealCli) {
+      const cfgPath = path.join(workDir, "btc-maker.json");
+      const statePath = path.join(workDir, "btc-state.json");
+      const pricePath = path.join(workDir, "btc-prices.json");
+      const noid1Path = path.join(workDir, "noid1.json");
+      const noid2Path = path.join(workDir, "noid2.json");
+      const chPath = path.join(workDir, "chain-health.json");
+
+      const initRes = cp.spawnSync(
+        swapCliBin,
+        [
+          "maker",
+          "init",
+          "--out",
+          cfgPath,
+          "--state",
+          statePath,
+          "--spending-key",
+          "11".repeat(32),
+          "--recovery-key",
+          "22".repeat(32),
+          "--chain",
+          "btc-signet",
+          "--btc-pubkey",
+          BTC_PUB_G,
+          "--btc-address",
+          BTC_SIGNET_ADDR,
+        ],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      assert.equal(initRes.status, 0, `swap-cli maker init failed: ${initRes.stderr}`);
+
+      // Configure $10 and $25 tiers for clean BTC Signet quotes
+      const cfgJson = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      cfgJson.markets[0].tiers_usd_cents = [1000, 2500];
+      cfgJson.markets[0].skew_bps_per_10pct = 0;
+      fs.writeFileSync(cfgPath, JSON.stringify(cfgJson, null, 2) + "\n", { mode: 0o600 });
+
+      const noidFixture = {
+        description: "step4b-btc-orderbook-e2e",
+        calls: [
+          { method: "paranoid_blockCount", params: [], result: 300500 },
+          {
+            method: "paranoid_getContractProtocol",
+            params: [],
+            result: {
+              tip_height: 300500,
+              activation_height: 279370,
+              active_at_next_block: true,
+              runtime_available: true,
+              next_block_time_seconds: 30,
+              abi_version: 3,
+              instructions: 16,
+              persistent_registers: 2,
+              classes: [{ class: "default", pages: 1, live_inputs: 1, contract_calls: 1 }],
+            },
+          },
+          { method: "paranoid_getPeerCount", params: [], result: 4 },
+          {
+            method: "paranoid_getNodeStatus",
+            params: [],
+            result: {
+              synced: true,
+              testnet: false,
+              isolated_mining: false,
+              p2p_healthy: true,
+              p2p_connected_peers: 4,
+              p2p_dispatchable_peers: 4,
+            },
+          },
+          {
+            method: "paranoid_getChainInfo",
+            params: [],
+            result: {
+              height: 300500,
+              best_hash: "aa".repeat(32),
+              active_slot_count: 1000,
+              log_slots: 24,
+            },
+          },
+        ],
+      };
+      fs.writeFileSync(noid1Path, JSON.stringify(noidFixture, null, 2));
+      fs.writeFileSync(noid2Path, JSON.stringify(noidFixture, null, 2));
+      fs.writeFileSync(
+        pricePath,
+        JSON.stringify(
+          {
+            observed_at: NOW - 5,
+            venue: "safetrade",
+            noid_usd: { bid: "1.0000", ask: "1.0020" },
+            eth_usd: { bid: "2500.00", ask: "2505.00" },
+            sol_usd: { bid: "150.00", ask: "150.50" },
+            btc_usd: { bid: "100000.00", ask: "100100.00" },
+            usdt_usd: { bid: "0.9998", ask: "1.0002" },
+            usdc_usd: { bid: "0.9999", ask: "1.0001" },
+          },
+          null,
+          2,
+        ),
+      );
+      fs.writeFileSync(
+        chPath,
+        JSON.stringify([{ chain: "btc-signet", dual_rpc_ok: true, program_immutable_ok: true, issues: [] }], null, 2),
+      );
+
+      const tickRes = cp.spawnSync(
+        swapCliBin,
+        [
+          "maker",
+          "tick",
+          "--config",
+          cfgPath,
+          "--state",
+          statePath,
+          "--price-fixture",
+          pricePath,
+          "--noid-fixture",
+          noid1Path,
+          "--noid-fixture-2",
+          noid2Path,
+          "--chain-health-fixture",
+          chPath,
+          "--quotes-out",
+          quotesOutPath,
+          "--now",
+          String(NOW),
+          "--write",
+        ],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      assert.equal(tickRes.status, 0, `swap-cli maker tick failed: ${tickRes.stderr}`);
+    } else {
+      // Exact fallback fixture mirroring swap-cli ExportedQuotesSnapshot when debug binary is not built.
+      fs.writeFileSync(
+        quotesOutPath,
+        JSON.stringify(
+          makeMakerQuotesDoc({
+            quotes: [
+              {
+                quote_id: "btc-signet-buy-0",
+                side: "buy-noid",
+                chain: "btc",
+                network: "signet",
+                asset: "BTC",
+                noid_micro: "10000000",
+                quote_units: "9950",
+                tier_index: 0,
+                tier_usd_cents: 1000,
+                eff_price_e8: "99599500",
+                expires_at: NOW + 300,
+                btc_pubkey: BTC_PUB_G,
+                btc_address: BTC_SIGNET_ADDR,
+              },
+              {
+                quote_id: "btc-signet-sell-0",
+                side: "sell-noid",
+                chain: "btc",
+                network: "signet",
+                asset: "BTC",
+                noid_micro: "10000000",
+                quote_units: "10071",
+                tier_index: 0,
+                tier_usd_cents: 1000,
+                eff_price_e8: "100701000",
+                expires_at: NOW + 300,
+                btc_pubkey: BTC_PUB_G,
+                btc_address: BTC_SIGNET_ADDR,
+              },
+            ],
+            withdraw_quote_ids: [],
+          }),
+          null,
+          2,
+        ) + "\n",
+        { mode: 0o600 },
+      );
+    }
+
+    // 1. Strict file ingestion via orderbook-view.js
+    const parsedFile = obView.parseMakerQuotesFile(quotesOutPath);
+    assert.equal(parsedFile.ok, true, `parseMakerQuotesFile failed: ${parsedFile.reason}`);
+    assert.equal(parsedFile.data.mode, "dry-run");
+    assert.equal(parsedFile.data.simulated, true);
+    assert.equal(parsedFile.data.halted, false);
+    assert.ok(parsedFile.data.quotes.length >= 2, "expected buy + sell BTC Signet quotes from swap-cli");
+    for (const q of parsedFile.data.quotes) {
+      assert.equal(q.chain, "btc");
+      assert.equal(q.network, "signet");
+      assert.equal(q.asset, "BTC");
+      assert.equal(q.asset_decimals, 8);
+      assert.equal(q.btc_pubkey, BTC_PUB_G);
+      assert.equal(q.btc_address, BTC_SIGNET_ADDR);
+    }
+
+    // 2. Serve ingested BTC maker quotes + live BTC Signet board order over Program Mode /api/orderbook/*
+    const published = [];
+    const { api } = await env.start({
+      now: () => (NOW + 10) * 1000,
+      orderbookMinPowBits: 4,
+      orderbookPowBits: 4,
+      orderbookMakerQuotes: () => obView.parseMakerQuotesFile(quotesOutPath),
+      orderbookPublisher: async (ev) => {
+        published.push(ev);
+        return { accepted: 3, total: 3 };
+      },
+    });
+
+    const btcOrder = {
+      side: "buy-noid",
+      chain: "btc",
+      network: "signet",
+      asset: "BTC",
+      contract_version: 2,
+      noid_micro: "10000000",
+      quote_units: "100000",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: BTC_PUB_G,
+      btc_pubkey: BTC_PUB_G,
+      btc_address: BTC_SIGNET_ADDR,
+      note: "btc signet bid",
+    };
+
+    const pv = await api("POST", "/api/orderbook/preview", btcOrder);
+    assert.equal(pv.status, 200, JSON.stringify(pv.body));
+    assert.equal(pv.body.preview.quote_amount, "0.001");
+    assert.equal(pv.body.preview.btc_pubkey, BTC_PUB_G);
+
+    const posted = await api("POST", "/api/orderbook/post", {
+      order: btcOrder,
+      confirm: pv.body.preview.digest,
+    });
+    assert.equal(posted.status, 200, JSON.stringify(posted.body));
+    assert.equal(published.length, 1);
+
+    const ing = await api("POST", "/api/orderbook/ingest", { event: published[0] });
+    assert.equal(ing.status, 200);
+    assert.equal(ing.body.results[0].ok, true);
+
+    // GET /api/orderbook/snapshot?chain=btc&network=signet&asset=BTC returns BOTH board BTC order & swap-cli maker quotes!
+    const snap = await api("GET", "/api/orderbook/snapshot?chain=btc&network=signet&asset=BTC");
+    assert.equal(snap.status, 200, JSON.stringify(snap.body));
+    assert.equal(snap.body.ok, true);
+    assert.equal(snap.body.view.pair.chain, "btc");
+    assert.equal(snap.body.view.pair.network, "signet");
+    assert.equal(snap.body.view.pair.asset, "BTC");
+    assert.equal(snap.body.view.pair.asset_decimals, 8);
+    assert.equal(snap.body.view.pair.symbol, "NOID/BTC");
+    assert.equal(snap.body.view.sides.bids.length, 1);
+    assert.equal(snap.body.view.sides.bids[0].quote_display, "0.001");
+    assert.equal(snap.body.view.sides.bids[0].btc_pubkey, BTC_PUB_G);
+    assert.equal(snap.body.view.sides.bids[0].btc_address, BTC_SIGNET_ADDR);
+    assert.ok(snap.body.maker);
+    assert.equal(snap.body.maker.quotes.length, parsedFile.data.quotes.length);
+    assert.equal(snap.body.maker.quotes[0].chain, "btc");
+    assert.equal(snap.body.maker.quotes[0].network, "signet");
+    assert.equal(snap.body.maker.quotes[0].asset, "BTC");
+    assert.equal(snap.body.maker.quotes[0].btc_pubkey, BTC_PUB_G);
+    assert.equal(snap.body.maker.quotes[0].btc_address, BTC_SIGNET_ADDR);
+
+    // btc/mainnet MUST return 409 MAINNET_DISABLED over HTTP!
+    const mainSnap = await api("GET", "/api/orderbook/snapshot?chain=btc&network=mainnet&asset=BTC");
+    assert.equal(mainSnap.status, 409);
+    assert.equal(mainSnap.body.code, "MAINNET_DISABLED");
+  } finally {
+    await env.cleanup();
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 14. Audit [MEDIUM-3]: normalizeMakerSnapshot & projectMakerQuote Hardening + Synced Secret-Key Regex
+
+test("14. [MEDIUM-3] normalizeMakerSnapshot rejects synced secret keys, contradictory mode/simulated, clears quotes on halted, and enforces base-unit regex + floors/caps in projectMakerQuote", () => {
+  const validBtcQuote = {
+    quote_id: "q-btc-valid",
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    expires_at: NOW + 300,
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_SIGNET_ADDR,
+  };
+
+  // 1. Synced secret-key regex catches btc_key, eth_key, sol_key, seed_hex, seedhex, revealed_secret across all 3 modules!
+  for (const secretKey of [
+    "btc_key",
+    "btcKey",
+    "eth_key",
+    "eth-key",
+    "sol_key",
+    "seed_hex",
+    "seedhex",
+    "seedHex",
+    "revealed_secret",
+    "revealedSecret",
+  ]) {
+    const snap = obRoutes.normalizeMakerSnapshot(
+      {
+        version: 1,
+        mode: "dry-run",
+        simulated: true,
+        generated_at: NOW,
+        halted: false,
+        quotes: [{ ...validBtcQuote, [secretKey]: "LEAK_CANARY_99" }],
+        withdraw_quote_ids: [],
+        halt_reasons: [],
+      },
+      { now: NOW + 10 },
+    );
+    assert.equal(snap.halted, true, `normalizeMakerSnapshot must reject ${secretKey}`);
+    assert.equal(snap.stale, true, `normalizeMakerSnapshot must mark stale for ${secretKey}`);
+    assert.deepEqual(snap.quotes, []);
+    assert.equal(JSON.stringify(snap).includes("LEAK_CANARY_99"), false);
+
+    // orderbook-view.js parseMakerQuotesJson rejects the same key!
+    const viewRes = obView.parseMakerQuotesJson(
+      JSON.stringify({
+        ...makeMakerQuotesDoc(),
+        [secretKey]: "LEAK_CANARY_99",
+      }),
+    );
+    assert.equal(viewRes.ok, false, `parseMakerQuotesJson must reject ${secretKey}`);
+    assert.equal(viewRes.code, "FORBIDDEN_SECRET_KEY", `parseMakerQuotesJson code for ${secretKey}`);
+
+    // orderbook.js validateOrderTerms rejects the same key with FORBIDDEN_SECRET_KEY!
+    const obRes = ob.validateOrderTerms({ ...makeOrder(), [secretKey]: "LEAK_CANARY_99" });
+    assert.equal(obRes.ok, false, `orderbook.validateOrderTerms must reject ${secretKey}`);
+    assert.equal(obRes.code, "FORBIDDEN_SECRET_KEY", `orderbook.validateOrderTerms code for ${secretKey}`);
+  }
+
+  // 2. Contradictory mode / simulated flags fail closed via makeUnavailableMakerSnapshot!
+  for (const badFlags of [
+    { mode: "live", simulated: true },
+    { mode: "dry-run", simulated: false },
+  ]) {
+    const res = obRoutes.normalizeMakerSnapshot(
+      {
+        version: 1,
+        ...badFlags,
+        generated_at: NOW,
+        halted: false,
+        quotes: [validBtcQuote],
+        withdraw_quote_ids: [],
+        halt_reasons: [],
+      },
+      { now: NOW + 10 },
+    );
+    assert.equal(res.halted, true, `contradictory ${JSON.stringify(badFlags)} must halt`);
+    assert.equal(res.stale, true, `contradictory ${JSON.stringify(badFlags)} must mark stale`);
+    assert.equal(res.mode, "dry-run");
+    assert.equal(res.simulated, true);
+    assert.deepEqual(res.quotes, []);
+  }
+
+  // 3. halted: true ALWAYS clears quotes = [] even when raw snapshot contains valid quotes!
+  const haltedRes = obRoutes.normalizeMakerSnapshot(
+    {
+      version: 1,
+      mode: "live",
+      simulated: false,
+      generated_at: NOW,
+      halted: true,
+      quotes: [validBtcQuote],
+      withdraw_quote_ids: ["q-old"],
+      halt_reasons: ["Kill switch engaged"],
+    },
+    { now: NOW + 10 },
+  );
+  assert.equal(haltedRes.halted, true);
+  assert.equal(haltedRes.stale, false);
+  assert.deepEqual(haltedRes.quotes, [], "halted snapshot must ALWAYS clear quotes to []");
+  assert.deepEqual(haltedRes.halt_reasons, ["Kill switch engaged"]);
+  assert.deepEqual(haltedRes.withdraw_quote_ids, ["q-old"]);
+
+  // 4. projectMakerQuote strictly validates noid_micro & quote_units regex + profile floors/caps!
+  const btcSignetSpec = ob.resolveOrderSpec("btc", "signet", "BTC");
+  assert.equal(btcSignetSpec.ok, true);
+  const { netSpec, assetSpec } = btcSignetSpec;
+
+  const mixedAmounts = obRoutes.normalizeMakerSnapshot(
+    {
+      version: 1,
+      mode: "dry-run",
+      simulated: true,
+      generated_at: NOW,
+      halted: false,
+      withdraw_quote_ids: [],
+      halt_reasons: [],
+      quotes: [
+        validBtcQuote,
+        { ...validBtcQuote, quote_id: "q-zero-noid", noid_micro: "0" },
+        { ...validBtcQuote, quote_id: "q-zero-sats", quote_units: "0" },
+        { ...validBtcQuote, quote_id: "q-neg-noid", noid_micro: "-1000000" },
+        { ...validBtcQuote, quote_id: "q-leadzero", noid_micro: "010000000" },
+        { ...validBtcQuote, quote_id: "q-nonstring", noid_micro: 10000000 },
+        { ...validBtcQuote, quote_id: "q-malformed", quote_units: "100000abc" },
+        { ...validBtcQuote, quote_id: "q-below-noid-floor", noid_micro: (netSpec.minNoidMicro - 1n).toString() },
+        { ...validBtcQuote, quote_id: "q-above-noid-cap", noid_micro: (netSpec.maxNoidMicro + 1n).toString() },
+        { ...validBtcQuote, quote_id: "q-below-btc-floor", quote_units: (assetSpec.minQuoteUnits - 1n).toString() },
+        { ...validBtcQuote, quote_id: "q-above-btc-cap", quote_units: (assetSpec.maxQuoteUnits + 1n).toString() },
+      ],
+    },
+    { now: NOW + 10 },
+  );
+  assert.equal(mixedAmounts.halted, false);
+  assert.deepEqual(
+    mixedAmounts.quotes.map((q) => q.quote_id),
+    ["q-btc-valid"],
+    "only in-range positive base-10 integer quotes may survive projectMakerQuote",
+  );
+});

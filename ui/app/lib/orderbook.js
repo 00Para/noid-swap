@@ -12,12 +12,16 @@
  *     allowlist (no unknown, repeated, or prototype-pollution tags), NIP-13 PoW commitment,
  *     strict expiry bounds (<= 24 h), exact BigInt dust/rent/cap floors, strict address
  *     checks (Parano1d Bech32m `o1...`, Ethereum EIP-55 non-zero, Solana canonical 32-byte
- *     Base58 on-Ed25519-curve non-reserved), and full cross-check of optional `invite` tags.
+ *     Base58 on-Ed25519-curve non-reserved, Bitcoin canonical lowercase compressed secp256k1
+ *     pubkey or BIP-173/BIP-350 Bech32/Bech32m address), and full cross-check of optional `invite` tags.
  *   - Solana Mainnet fails closed unconditionally while `SOL_PINNED_PROGRAMS.mainnet === null`
  *     (matching `sol-invitation.js`: caller overrides for mainnet are forbidden).
- *   - `USDT` is strictly refused on `sol/devnet` and `sol/localnet`.
- *   - Legacy `offerpost.js` (`t = "no1d-swap-web-v1"`) events carrying v1 ETH or v3 Solana
- *     `no1dinv1:` invites normalize seamlessly into the two-sided book as `"buy-noid"` bids.
+ *   - Bitcoin Mainnet fails closed unconditionally while `BTC_MAINNET_ENABLED === false`
+ *     (matching `btc-invitation.js` and `swap-cli/src/btc_params.rs`: caller overrides are forbidden).
+ *   - `USDT` is strictly refused on `sol/devnet` and `sol/localnet`. `BTC` is only allowed on
+ *     `chain: "btc"`, and `chain: "btc"` allows ONLY `asset: "BTC"`.
+ *   - Legacy `offerpost.js` (`t = "no1d-swap-web-v1"`) events carrying v1 ETH, v3 Solana, or v4
+ *     Bitcoin `no1dinv1:` invites normalize seamlessly into the two-sided book as `"buy-noid"` bids.
  *   - NIP-33 replacement by `(pubkey, d)` (highest `created_at`, tie-broken by smallest `id`)
  *     and NIP-09 `kind: 5` deletions (same-author `e`/`a` tags with `del.created_at >= target`)
  *     NEVER allow a deletion to strip a `closed` tombstone from suppressing older `open` notes.
@@ -34,6 +38,7 @@ const { checkPow, mine, mineAsync } = require("./board/pow");
 const { RelayPool } = require("./board/relay");
 const invitation = require("./invitation");
 const solInv = require("./sol-invitation");
+const btcInv = require("./btc-invitation");
 const { decodeBech32m } = require("./bech32");
 const { ethAddressProblem } = require("./walletrun");
 const { PINNED_CONTRACT, PINNED_ERC20_CONTRACT } = require("./swapform");
@@ -297,6 +302,99 @@ const CHAIN_SPECS = nullProtoMap({
       }),
     }),
   }),
+  btc: Object.freeze({
+    chain: "btc",
+    label: "Bitcoin",
+    networks: nullProtoMap({
+      mainnet: Object.freeze({
+        chain: "btc",
+        network: "mainnet",
+        profile: btcInv.BTC_NETWORK_SPECS.mainnet.profile,
+        label: "Bitcoin Mainnet",
+        minNoidMicro: btcInv.BTC_NETWORK_SPECS.mainnet.minNoidMicro,
+        maxNoidMicro: btcInv.BTC_NETWORK_SPECS.mainnet.maxNoidMicro,
+        contractVersions: Object.freeze([1, 2]),
+        legacyContractVersions: Object.freeze([1, 2]),
+        defaultContractVersion: 2,
+        pinnedContract: null,
+        pinnedProgram: null,
+        genesisHash: btcInv.BTC_NETWORK_SPECS.mainnet.genesisHash,
+        bech32Hrp: btcInv.BTC_NETWORK_SPECS.mainnet.bech32Hrp,
+        assets: nullProtoMap({
+          BTC: Object.freeze({
+            asset: "BTC",
+            symbol: "BTC",
+            decimals: 8,
+            isNative: true,
+            mint: null,
+            tokenAddress: null,
+            issuer: null,
+            hasFreezeAuthority: false,
+            minQuoteUnits: btcInv.BTC_NETWORK_SPECS.mainnet.minLockSats,
+            maxQuoteUnits: btcInv.BTC_NETWORK_SPECS.mainnet.maxLockSats,
+          }),
+        }),
+      }),
+      signet: Object.freeze({
+        chain: "btc",
+        network: "signet",
+        profile: btcInv.BTC_NETWORK_SPECS.signet.profile,
+        label: "Bitcoin Signet (testnet)",
+        minNoidMicro: btcInv.BTC_NETWORK_SPECS.signet.minNoidMicro,
+        maxNoidMicro: btcInv.BTC_NETWORK_SPECS.signet.maxNoidMicro,
+        contractVersions: Object.freeze([1, 2]),
+        legacyContractVersions: Object.freeze([1, 2]),
+        defaultContractVersion: 2,
+        pinnedContract: null,
+        pinnedProgram: null,
+        genesisHash: btcInv.BTC_NETWORK_SPECS.signet.genesisHash,
+        bech32Hrp: btcInv.BTC_NETWORK_SPECS.signet.bech32Hrp,
+        assets: nullProtoMap({
+          BTC: Object.freeze({
+            asset: "BTC",
+            symbol: "BTC",
+            decimals: 8,
+            isNative: true,
+            mint: null,
+            tokenAddress: null,
+            issuer: null,
+            hasFreezeAuthority: false,
+            minQuoteUnits: btcInv.BTC_NETWORK_SPECS.signet.minLockSats,
+            maxQuoteUnits: btcInv.BTC_NETWORK_SPECS.signet.maxLockSats,
+          }),
+        }),
+      }),
+      regtest: Object.freeze({
+        chain: "btc",
+        network: "regtest",
+        profile: btcInv.BTC_NETWORK_SPECS.regtest.profile,
+        label: "Bitcoin Regtest (rehearsal)",
+        minNoidMicro: btcInv.BTC_NETWORK_SPECS.regtest.minNoidMicro,
+        maxNoidMicro: btcInv.BTC_NETWORK_SPECS.regtest.maxNoidMicro,
+        contractVersions: Object.freeze([1, 2]),
+        legacyContractVersions: Object.freeze([1, 2]),
+        defaultContractVersion: 2,
+        pinnedContract: null,
+        pinnedProgram: null,
+        genesisHash: btcInv.BTC_NETWORK_SPECS.regtest.genesisHash,
+        bech32Hrp: btcInv.BTC_NETWORK_SPECS.regtest.bech32Hrp,
+        assets: nullProtoMap({
+          BTC: Object.freeze({
+            asset: "BTC",
+            symbol: "BTC",
+            decimals: 8,
+            isNative: true,
+            mint: null,
+            tokenAddress: null,
+            issuer: null,
+            hasFreezeAuthority: false,
+            minQuoteUnits: btcInv.BTC_NETWORK_SPECS.regtest.minLockSats,
+            maxQuoteUnits: btcInv.BTC_NETWORK_SPECS.regtest.maxLockSats,
+          }),
+        }),
+      }),
+    }),
+  }),
 });
 
 // Strict tag allowlists
@@ -336,6 +434,8 @@ const OPEN_V2_ALLOWED_TAG_SET = new Set([
   "min_noid_micro",
   "maker_noid",
   "maker_quote_addr",
+  "btc_pubkey",
+  "btc_address",
   "invite",
   "note",
 ]);
@@ -362,7 +462,7 @@ const LEGACY_STATUS_ALLOWED_TAG_SET = new Set([
 
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
 const FORBIDDEN_SECRET_KEY_RE =
-  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key/i;
+  /(?:^|[_-])(?:secret|seed|preimage|mnemonic|passphrase|password|keypair|privkey|wif|xprv|nsec)(?:$|[_-])|private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key|swap[_-]?key|btc[_-]?key|eth[_-]?key|sol[_-]?key|seed[_-]?hex|seedhex|revealed[_-]?secret/i;
 
 const ORDER_PARAM_KEYS = new Set([
   "side",
@@ -374,6 +474,8 @@ const ORDER_PARAM_KEYS = new Set([
   "min_noid_micro",
   "maker_noid",
   "maker_quote_addr",
+  "btc_pubkey",
+  "btc_address",
   "contract_version",
   "invite",
   "note",
@@ -393,6 +495,7 @@ const BUILD_PARAM_KEYS = new Set([
 ]);
 
 const HEX32_RE = /^[0-9a-f]{32}$/;
+const BTC_COMPRESSED_PUBKEY_LOWER_RE = /^(?:02|03)[0-9a-f]{64}$/;
 const POSITIVE_INT_RE = /^[1-9][0-9]{0,29}$/;
 const EXPIRY_RE = /^[1-9][0-9]{0,11}$/;
 const ZERO_ETH_RE = /^0x0{40}$/i;
@@ -645,6 +748,10 @@ function refPriceFromMarketRef(ref, opts = {}) {
     quoteUsdR = numberToExactRational(opts.solUsd !== undefined ? opts.solUsd : ref.sol_usd);
     if (!quoteUsdR) return { ok: false, reason: "missing or invalid sol_usd" };
     decimals = 9;
+  } else if (asset === "BTC") {
+    quoteUsdR = numberToExactRational(opts.btcUsd !== undefined ? opts.btcUsd : ref.btc_usd);
+    if (!quoteUsdR) return { ok: false, reason: "missing or invalid btc_usd" };
+    decimals = 8;
   } else {
     return { ok: false, reason: `unsupported asset "${String(asset)}"` };
   }
@@ -749,6 +856,16 @@ function resolveOrderSpec(chain, network, asset, opts = {}) {
         pinnedProgram = override;
       }
     }
+  }
+
+  // Bitcoin Mainnet ALWAYS fails closed unconditionally while BTC_MAINNET_ENABLED === false
+  // (exact parity with btc-invitation.js and swap-cli/src/btc_params.rs; caller opts cannot bypass).
+  if (chain === "btc" && network === "mainnet" && !btcInv.BTC_MAINNET_ENABLED) {
+    return {
+      ok: false,
+      code: "MAINNET_DISABLED",
+      why: "Bitcoin Mainnet (btc/mainnet) is disabled (fail-closed: BTC_MAINNET_ENABLED = false).",
+    };
   }
 
   if (typeof asset !== "string" || !(asset in netSpec.assets)) {
@@ -871,7 +988,77 @@ function validateQuoteAddress(chain, network, asset, addr, opts = {}) {
     return { ok: true, bytes };
   }
 
+  if (chain === "btc") {
+    if (typeof addr !== "string" || addr.length === 0) {
+      return {
+        ok: false,
+        code: "INVALID_QUOTE_ADDR",
+        why: "Bitcoin maker_quote_addr must be a 66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address.",
+      };
+    }
+    if (BTC_COMPRESSED_PUBKEY_LOWER_RE.test(addr)) {
+      const pkCheck = validateBtcPubkey(addr);
+      if (!pkCheck.ok) return pkCheck;
+      return { ok: true, kind: "pubkey", hex: pkCheck.hex, bytes: pkCheck.bytes };
+    }
+    if (/^(?:0x)?[0-9a-fA-F]{64,132}$/.test(addr)) {
+      return {
+        ok: false,
+        code: "INVALID_BTC_PUBKEY",
+        why: "Invalid Bitcoin compressed pubkey: must be 66 lowercase hex chars starting with 02 or 03 on secp256k1.",
+      };
+    }
+    const addrCheck = validateBtcAddress(addr, network);
+    if (!addrCheck.ok) return addrCheck;
+    return { ok: true, kind: "address", address: addrCheck.address, addressKind: addrCheck.kind };
+  }
+
   return { ok: false, code: "UNSUPPORTED_CHAIN", why: `Unsupported chain "${chain}".` };
+}
+
+/**
+ * Strictly validate an optional Bitcoin 33-byte compressed secp256k1 pubkey (66 lowercase hex,
+ * starting with 02/03, verified on secp256k1 via `btc-invitation.js::validateCompressedPubkey`).
+ */
+function validateBtcPubkey(val) {
+  if (typeof val !== "string" || val.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_BTC_PUBKEY",
+      why: "btc_pubkey must be a 66-character lowercase hex compressed secp256k1 pubkey.",
+    };
+  }
+  const res = btcInv.validateCompressedPubkey(val, { requireCanonicalLowerHex: true });
+  if (!res.ok) {
+    return { ok: false, code: "INVALID_BTC_PUBKEY", why: `Invalid btc_pubkey: ${res.reason}` };
+  }
+  return { ok: true, hex: res.hex, bytes: res.bytes };
+}
+
+/**
+ * Strictly validate a canonical lowercase Bitcoin SegWit Bech32/Bech32m address (`tb1...`/`bcrt1...`)
+ * for `network`, refusing `bc1...` fail-closed while `BTC_MAINNET_ENABLED === false`.
+ */
+function validateBtcAddress(val, network) {
+  if (typeof val !== "string" || val.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_BTC_ADDRESS",
+      why: "btc_address must be a canonical lowercase Bitcoin SegWit Bech32/Bech32m address.",
+    };
+  }
+  const res = btcInv.validateBtcAddress(val, network);
+  if (!res.ok) {
+    return { ok: false, code: res.code || "INVALID_BTC_ADDRESS", why: `Invalid btc_address: ${res.reason}` };
+  }
+  if (val !== res.address) {
+    return {
+      ok: false,
+      code: "INVALID_BTC_ADDRESS",
+      why: "btc_address must be canonical lowercase Bech32/Bech32m.",
+    };
+  }
+  return { ok: true, address: res.address, kind: res.kind, network: res.network };
 }
 
 // ------------------------------------------------------------------ Invite Cross-Check
@@ -884,7 +1071,7 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
   if (trimmed !== inviteCode || !trimmed.startsWith("no1dinv1:")) {
     return { ok: false, code: "INVALID_INVITE", why: "invite tag must be a canonical no1dinv1: code." };
   }
-  // v1 ETH and v3 SOL invitations encode Bob's terms (Bob gives quote, gets NOID -> buy-noid).
+  // v1 ETH, v3 SOL, and v4 BTC invitations encode Bob's terms (Bob gives quote, gets NOID -> buy-noid).
   if (order.side !== "buy-noid") {
     return {
       ok: false,
@@ -960,6 +1147,46 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     }
     if (inv.bob_sol !== order.maker_quote_addr) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite bob_sol does not match order maker_quote_addr." };
+    }
+    return { ok: true };
+  }
+
+  if (order.chain === "btc") {
+    if (order.asset !== "BTC") {
+      return {
+        ok: false,
+        code: "INVITE_ASSET_MISMATCH",
+        why: `v4 Bitcoin invitation only supports BTC, not ${order.asset}.`,
+      };
+    }
+    const dec = btcInv.decodeBtcInvite(inviteCode);
+    if (!dec.ok) return { ok: false, code: dec.code || "INVALID_INVITE", why: `Invalid Bitcoin invitation: ${dec.why}` };
+    const inv = dec.invite;
+    if (inv.chain !== "bitcoin") {
+      return { ok: false, code: "INVITE_MISMATCH", why: "Invite chain does not match btc." };
+    }
+    if (inv.network !== order.network) {
+      return { ok: false, code: "INVITE_MISMATCH", why: "Invite network does not match order network." };
+    }
+    if (inv.contract_version !== order.contract_version) {
+      return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
+    }
+    if (BigInt(inv.noid_micronoid) !== order.noid_micro) {
+      return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micronoid does not match order noid_micro." };
+    }
+    if (BigInt(inv.btc_sats) !== order.quote_units) {
+      return { ok: false, code: "INVITE_MISMATCH", why: "Invite btc_sats does not match order quote_units." };
+    }
+    if (inv.bob_noid !== order.maker_noid) {
+      return { ok: false, code: "INVITE_MISMATCH", why: "Invite bob_noid does not match order maker_noid." };
+    }
+    const orderPub = order.btc_pubkey || (BTC_COMPRESSED_PUBKEY_LOWER_RE.test(order.maker_quote_addr) ? order.maker_quote_addr : null);
+    if (!orderPub || inv.bob_btc_pubkey !== orderPub) {
+      return {
+        ok: false,
+        code: "INVITE_MISMATCH",
+        why: "Invite bob_btc_pubkey does not match order btc_pubkey / maker_quote_addr.",
+      };
     }
     return { ok: true };
   }
@@ -1060,11 +1287,16 @@ function validateOrderTerms(params, opts = {}) {
   const quoteRes = parsePositiveBigIntField(params.quote_units, "quote_units");
   if (!quoteRes.ok) return fail(400, "INVALID_AMOUNT", quoteRes.why);
   const quoteUnits = quoteRes.value;
-  if (params.chain === "sol" && quoteUnits > MAX_U64) {
+  if ((params.chain === "sol" || params.chain === "btc") && quoteUnits > MAX_U64) {
     return fail(409, "OVER_CAP", "quote_units exceeds u64 range.");
   }
   if (quoteUnits < assetSpec.minQuoteUnits) {
-    const code = params.chain === "sol" && assetSpec.isNative ? "BELOW_RENT_FLOOR" : "BELOW_MIN_QUOTE";
+    const code =
+      params.chain === "sol" && assetSpec.isNative
+        ? "BELOW_RENT_FLOOR"
+        : params.chain === "btc"
+          ? "BELOW_MIN_LOCK"
+          : "BELOW_MIN_QUOTE";
     return fail(
       409,
       code,
@@ -1100,7 +1332,56 @@ function validateOrderTerms(params, opts = {}) {
   if (!noidAddrRes.ok) return fail(400, "INVALID_MAKER_NOID", noidAddrRes.why);
 
   const quoteAddrRes = validateQuoteAddress(params.chain, params.network, params.asset, params.maker_quote_addr, opts);
-  if (!quoteAddrRes.ok) return fail(400, quoteAddrRes.code, quoteAddrRes.why);
+  if (!quoteAddrRes.ok) {
+    return fail(quoteAddrRes.code === "MAINNET_DISABLED" ? 409 : 400, quoteAddrRes.code, quoteAddrRes.why);
+  }
+
+  const hasBtcPubkeyProp = Object.prototype.hasOwnProperty.call(params, "btc_pubkey") && params.btc_pubkey !== undefined;
+  const hasBtcAddressProp = Object.prototype.hasOwnProperty.call(params, "btc_address") && params.btc_address !== undefined;
+  if (params.chain !== "btc" && (hasBtcPubkeyProp || hasBtcAddressProp)) {
+    return fail(
+      400,
+      "UNSUPPORTED_BTC_FIELD",
+      `btc_pubkey and btc_address are only allowed on chain "btc", not "${params.chain}".`,
+    );
+  }
+  const hasBtcPubkey = params.btc_pubkey !== undefined && params.btc_pubkey !== null;
+  const hasBtcAddress = params.btc_address !== undefined && params.btc_address !== null;
+
+  let btcPubkey = null;
+  let btcAddress = null;
+  if (params.chain === "btc") {
+    if (hasBtcPubkey && params.btc_pubkey !== "") {
+      const pkRes = validateBtcPubkey(params.btc_pubkey);
+      if (!pkRes.ok) return fail(400, pkRes.code, pkRes.why);
+      if (quoteAddrRes.kind === "pubkey" && pkRes.hex !== params.maker_quote_addr) {
+        return fail(
+          400,
+          "BTC_PUBKEY_MISMATCH",
+          "btc_pubkey does not match maker_quote_addr.",
+        );
+      }
+      btcPubkey = pkRes.hex;
+    } else if (hasBtcPubkey && params.btc_pubkey === "") {
+      return fail(400, "INVALID_BTC_PUBKEY", "btc_pubkey must not be empty when provided.");
+    }
+    if (hasBtcAddress && params.btc_address !== "") {
+      const addrRes = validateBtcAddress(params.btc_address, params.network);
+      if (!addrRes.ok) {
+        return fail(addrRes.code === "MAINNET_DISABLED" ? 409 : 400, addrRes.code, addrRes.why);
+      }
+      if (quoteAddrRes.kind === "address" && addrRes.address !== params.maker_quote_addr) {
+        return fail(
+          400,
+          "BTC_ADDRESS_MISMATCH",
+          "btc_address does not match maker_quote_addr.",
+        );
+      }
+      btcAddress = addrRes.address;
+    } else if (hasBtcAddress && params.btc_address === "") {
+      return fail(400, "INVALID_BTC_ADDRESS", "btc_address must not be empty when provided.");
+    }
+  }
 
   let cleanNoteText = "";
   try {
@@ -1120,6 +1401,8 @@ function validateOrderTerms(params, opts = {}) {
     min_noid_micro: minNoidMicro,
     maker_noid: params.maker_noid,
     maker_quote_addr: params.maker_quote_addr,
+    btc_pubkey: btcPubkey,
+    btc_address: btcAddress,
     invite: params.invite !== undefined && params.invite !== null && params.invite !== "" ? params.invite : null,
     note: cleanNoteText,
     mark_taken: params.markTaken === true || params.mark_taken === true,
@@ -1229,6 +1512,8 @@ function buildOrderTemplate(params, opts = {}) {
     if (t.min_noid_micro !== null) tags.push(["min_noid_micro", t.min_noid_micro.toString()]);
     tags.push(["maker_noid", t.maker_noid]);
     tags.push(["maker_quote_addr", t.maker_quote_addr]);
+    if (t.btc_pubkey !== null) tags.push(["btc_pubkey", t.btc_pubkey]);
+    if (t.btc_address !== null) tags.push(["btc_address", t.btc_address]);
     if (t.invite !== null) tags.push(["invite", t.invite]);
     if (t.note) tags.push(["note", t.note]);
   } else {
@@ -1486,6 +1771,8 @@ function parseOrderEvent(ev, ctx = {}) {
         min_noid_micro: null,
         maker_noid: null,
         maker_quote_addr: null,
+        btc_pubkey: null,
+        btc_address: null,
         invite: null,
         note: "",
         priceQuoteUnitsPerNoidScaled: null,
@@ -1505,6 +1792,15 @@ function parseOrderEvent(ev, ctx = {}) {
   if ("invite" in tags && (typeof tags.invite !== "string" || !tags.invite.startsWith("no1dinv1:"))) {
     return bad("invalid invite tag");
   }
+  if (tags.chain !== "btc" && ("btc_pubkey" in tags || "btc_address" in tags)) {
+    return bad(`btc_pubkey and btc_address tags are only allowed on chain "btc", not "${tags.chain}"`);
+  }
+  if ("btc_pubkey" in tags && (typeof tags.btc_pubkey !== "string" || tags.btc_pubkey.length === 0)) {
+    return bad("invalid btc_pubkey tag");
+  }
+  if ("btc_address" in tags && (typeof tags.btc_address !== "string" || tags.btc_address.length === 0)) {
+    return bad("invalid btc_address tag");
+  }
 
   const noteCheck = parseNoteTag(tags.note, NOTE_MAX);
   if (!noteCheck.ok) return bad(noteCheck.reason);
@@ -1521,6 +1817,8 @@ function parseOrderEvent(ev, ctx = {}) {
       min_noid_micro: tags.min_noid_micro,
       maker_noid: tags.maker_noid,
       maker_quote_addr: tags.maker_quote_addr,
+      ...(tags.btc_pubkey !== undefined ? { btc_pubkey: tags.btc_pubkey } : {}),
+      ...(tags.btc_address !== undefined ? { btc_address: tags.btc_address } : {}),
       invite: tags.invite,
       note: noteCheck.note,
     },
@@ -1551,6 +1849,8 @@ function parseOrderEvent(ev, ctx = {}) {
       min_noid_micro: t.min_noid_micro,
       maker_noid: t.maker_noid,
       maker_quote_addr: t.maker_quote_addr,
+      btc_pubkey: t.btc_pubkey,
+      btc_address: t.btc_address,
       invite: t.invite,
       note: noteCheck.note,
       priceQuoteUnitsPerNoidScaled: priceNum / t.noid_micro,
@@ -1637,6 +1937,8 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
         min_noid_micro: null,
         maker_noid: null,
         maker_quote_addr: null,
+        btc_pubkey: null,
+        btc_address: null,
         invite: null,
         note: "",
         priceQuoteUnitsPerNoidScaled: null,
@@ -1656,7 +1958,7 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
 
   const opts = ctx.pinnedPrograms ? { pinnedPrograms: ctx.pinnedPrograms } : {};
 
-  // Attempt v1 Ethereum invite first, then v3 Solana invite.
+  // Attempt v1 Ethereum invite first, then v3 Solana invite, then v4 Bitcoin invite.
   const ethDec = invitation.parseCode(inviteCode);
   if (ethDec.ok) {
     const f = ethDec.fields;
@@ -1710,6 +2012,8 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
         min_noid_micro: null,
         maker_noid: f.bob_noid,
         maker_quote_addr: f.bob_eth,
+        btc_pubkey: null,
+        btc_address: null,
         invite: inviteCode,
         note: noteCheck.note,
         priceQuoteUnitsPerNoidScaled: priceNum / noidMicro,
@@ -1749,6 +2053,8 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
         min_noid_micro: null,
         maker_noid: inv.bob_noid,
         maker_quote_addr: inv.bob_sol,
+        btc_pubkey: null,
+        btc_address: null,
         invite: inviteCode,
         note: noteCheck.note,
         priceQuoteUnitsPerNoidScaled: priceNum / noidMicro,
@@ -1759,7 +2065,48 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
     };
   }
 
-  return bad("legacy invite failed both v1 ETH and v3 Solana decoders");
+  const btcDec = btcInv.decodeBtcInvite(inviteCode);
+  if (btcDec.ok) {
+    const inv = btcDec.invite;
+    const specRes = resolveOrderSpec("btc", inv.network, "BTC", opts);
+    if (!specRes.ok) return bad(specRes.why);
+    const noidMicro = BigInt(inv.noid_micronoid);
+    const quoteUnits = BigInt(inv.btc_sats);
+    const priceNum = quoteUnits * PRICE_SCALE_MICRO;
+    return {
+      ok: true,
+      order: {
+        id: ev.id,
+        pubkey: ev.pubkey,
+        d: tags.d,
+        created_at: ev.created_at,
+        expiration: timing.exp,
+        pow_bits: timing.powBits,
+        side: "buy-noid",
+        chain: "btc",
+        network: inv.network,
+        asset: "BTC",
+        asset_decimals: 8,
+        status: "open",
+        contract_version: inv.contract_version,
+        noid_micro: noidMicro,
+        quote_units: quoteUnits,
+        min_noid_micro: null,
+        maker_noid: inv.bob_noid,
+        maker_quote_addr: inv.bob_btc_pubkey,
+        btc_pubkey: inv.bob_btc_pubkey,
+        btc_address: null,
+        invite: inviteCode,
+        note: noteCheck.note,
+        priceQuoteUnitsPerNoidScaled: priceNum / noidMicro,
+        priceRemainder: priceNum % noidMicro,
+        legacy: true,
+        tag: LEGACY_BOARD_TAG,
+      },
+    };
+  }
+
+  return bad("legacy invite failed v1 ETH, v3 Solana, and v4 Bitcoin decoders");
 }
 
 /**
@@ -2277,26 +2624,28 @@ function aggregateOrderbook(events, opts = {}) {
  * SHA-256 confirmation digest binding every canonical order field.
  */
 function digestOrder(c) {
+  const parts = [
+    "no1d-orderbook-post-v2",
+    c.side,
+    c.chain,
+    c.network,
+    c.asset,
+    String(c.contract_version),
+    c.noid_micro.toString(),
+    c.quote_units.toString(),
+    c.min_noid_micro !== null && c.min_noid_micro !== undefined ? c.min_noid_micro.toString() : "",
+    c.maker_noid,
+    c.maker_quote_addr,
+    c.invite || "",
+    c.note || "",
+    c.mark_taken === true ? "1" : "0",
+  ];
+  if (c.chain === "btc" || c.btc_pubkey || c.btc_address) {
+    parts.push(c.btc_pubkey || "", c.btc_address || "");
+  }
   return crypto
     .createHash("sha256")
-    .update(
-      [
-        "no1d-orderbook-post-v2",
-        c.side,
-        c.chain,
-        c.network,
-        c.asset,
-        String(c.contract_version),
-        c.noid_micro.toString(),
-        c.quote_units.toString(),
-        c.min_noid_micro !== null && c.min_noid_micro !== undefined ? c.min_noid_micro.toString() : "",
-        c.maker_noid,
-        c.maker_quote_addr,
-        c.invite || "",
-        c.note || "",
-        c.mark_taken === true ? "1" : "0",
-      ].join("\n"),
-    )
+    .update(parts.join("\n"))
     .digest("hex")
     .slice(0, 32);
 }
@@ -2343,6 +2692,14 @@ function previewOrder(params, opts = {}) {
     { k: "Contract version", v: `v${c.contract_version}` },
     { k: "Your NOID address", v: c.maker_noid },
     { k: `Your ${c.asset} address`, v: c.maker_quote_addr },
+  );
+  if (c.btc_pubkey) {
+    lines.push({ k: "Your BTC pubkey", v: c.btc_pubkey });
+  }
+  if (c.btc_address) {
+    lines.push({ k: "Your BTC address", v: c.btc_address });
+  }
+  lines.push(
     { k: "Note", v: c.note || "(none)" },
     { k: "Marked taken", v: c.mark_taken ? "automatically when funding is seen" : "manually" },
     { k: "Stays up", v: "24h" },
@@ -2372,6 +2729,8 @@ function previewOrder(params, opts = {}) {
     priceQuoteUnitsPerNoidScaled: priceNum / c.noid_micro,
     maker_noid: c.maker_noid,
     maker_quote_addr: c.maker_quote_addr,
+    ...(c.btc_pubkey ? { btc_pubkey: c.btc_pubkey } : {}),
+    ...(c.btc_address ? { btc_address: c.btc_address } : {}),
     invite: c.invite,
     note: c.note,
     mark_taken: c.mark_taken,
@@ -2492,6 +2851,8 @@ function viewOrderbookState(st, now) {
     min_noid_micro: st.min_noid_micro ?? null,
     maker_noid: st.maker_noid,
     maker_quote_addr: st.maker_quote_addr,
+    ...(st.btc_pubkey ? { btc_pubkey: st.btc_pubkey } : {}),
+    ...(st.btc_address ? { btc_address: st.btc_address } : {}),
     status: st.status,
     published_status: st.published_status || null,
     accepted: st.accepted || 0,
@@ -2650,6 +3011,8 @@ function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPro
           min_noid_micro: prev.min_noid_micro,
           maker_noid: prev.maker_noid,
           maker_quote_addr: prev.maker_quote_addr,
+          btc_pubkey: prev.btc_pubkey || null,
+          btc_address: prev.btc_address || null,
           invite: prev.invite,
           note: prev.note,
           mark_taken: prev.mark_taken,
@@ -2679,6 +3042,8 @@ function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPro
             min_noid_micro: st.min_noid_micro,
             maker_noid: st.maker_noid,
             maker_quote_addr: st.maker_quote_addr,
+            ...(st.btc_pubkey ? { btc_pubkey: st.btc_pubkey } : {}),
+            ...(st.btc_address ? { btc_address: st.btc_address } : {}),
             invite: st.invite,
             note: st.note,
             now: ts,
@@ -2826,6 +3191,8 @@ function createOrderbookPoster({ publish, now, powBits = MIN_POW_BITS, pinnedPro
             min_noid_micro: old.min_noid_micro,
             maker_noid: old.maker_noid,
             maker_quote_addr: old.maker_quote_addr,
+            ...(old.btc_pubkey ? { btc_pubkey: old.btc_pubkey } : {}),
+            ...(old.btc_address ? { btc_address: old.btc_address } : {}),
             invite: old.invite,
             note: old.note || "",
             now: createdAt,
@@ -2899,6 +3266,7 @@ module.exports = {
   SIDES,
   STATUSES,
   CHAIN_SPECS,
+  BTC_MAINNET_ENABLED: btcInv.BTC_MAINNET_ENABLED,
   UNSAFE_DISPLAY_CHARS_RE,
   OrderbookError,
 
@@ -2913,6 +3281,8 @@ module.exports = {
   resolveOrderSpec,
   validateNoidAddress,
   validateQuoteAddress,
+  validateBtcPubkey,
+  validateBtcAddress,
   validateOrderTerms,
 
   // Event codec

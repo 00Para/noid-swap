@@ -252,7 +252,10 @@ impl MakerEngine {
             match matching.as_slice() {
                 [ch] => {
                     let mut chain_bad = false;
-                    if (config.risk.require_dual_rpc || chain.is_mainnet() || auth.live_flag)
+                    if (config.risk.require_dual_rpc
+                        || chain.is_mainnet()
+                        || chain.is_btc()
+                        || auth.live_flag)
                         && !ch.dual_rpc_ok
                     {
                         chain_bad = true;
@@ -266,7 +269,7 @@ impl MakerEngine {
                         ));
                     }
                     let require_immutable =
-                        chain.is_mainnet() || (chain.is_eth() && auth.live_flag);
+                        chain.is_mainnet() || chain.is_btc() || (chain.is_eth() && auth.live_flag);
                     if require_immutable && !ch.program_immutable_ok {
                         chain_bad = true;
                         let detail = if ch.issues.is_empty() {
@@ -381,6 +384,7 @@ impl MakerEngine {
                     last_noid_mid_e8: state.last_noid_mid_e8,
                     last_eth_mid_e8: state.last_eth_mid_e8,
                     last_sol_mid_e8: state.last_sol_mid_e8,
+                    last_btc_mid_e8: state.last_btc_mid_e8,
                     current_noid_inventory_micro: vault_balance_micronoid,
                     current_open_noid_micro: open_noid_micro,
                     vault_remaining_budget_micronoid,
@@ -399,6 +403,9 @@ impl MakerEngine {
                     }
                     if let Some(sol) = prices.sol_usd {
                         state.last_sol_mid_e8 = Some(sol.mid_e8());
+                    }
+                    if let Some(btc) = prices.btc_usd {
+                        state.last_btc_mid_e8 = Some(btc.mid_e8());
                     }
                     state.last_price_at = Some(prices.observed_at);
 

@@ -115,6 +115,8 @@ pub struct MakerState {
     #[serde(default)]
     pub last_sol_mid_e8: Option<u128>,
     #[serde(default)]
+    pub last_btc_mid_e8: Option<u128>,
+    #[serde(default)]
     pub last_price_at: Option<u64>,
     #[serde(default)]
     pub consecutive_errors: u32,
@@ -145,6 +147,7 @@ impl MakerState {
             last_noid_mid_e8: None,
             last_eth_mid_e8: None,
             last_sol_mid_e8: None,
+            last_btc_mid_e8: None,
             last_price_at: None,
             consecutive_errors: 0,
             last_halt_reason: None,
@@ -167,6 +170,9 @@ impl MakerState {
         }
         if self.last_sol_mid_e8 == Some(0) {
             return Err("last_sol_mid_e8 must not be 0 (use null when unset)".to_string());
+        }
+        if self.last_btc_mid_e8 == Some(0) {
+            return Err("last_btc_mid_e8 must not be 0 (use null when unset)".to_string());
         }
         if self.used_hashlocks.len() > MAX_USED_HASHLOCKS {
             return Err(format!(

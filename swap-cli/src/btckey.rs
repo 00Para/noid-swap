@@ -675,6 +675,7 @@ pub fn decode_redeem_script(bytes: &[u8]) -> Result<HtlcScriptTerms, BtcKeyError
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32_CONST: u32 = 1;
+const BECH32M_CONST: u32 = 0x2bc8_30a3;
 
 fn bech32_polymod(values: &[u8]) -> u32 {
     const GEN: [u32; 5] = [0x3b6a_57b2, 0x2650_8e6d, 0x1ea1_19fa, 0x3d42_33dd, 0x2a14_62b3];
@@ -837,6 +838,140 @@ pub fn decode_p2wsh_address(addr: &str) -> Result<(BtcNetwork, [u8; 32]), BtcKey
         ))
     })?;
     Ok((network, prog))
+}
+
+/// Encode a 20-byte witness-v0 P2WPKH program as a BIP-173 Bech32 address (`bc1q` / `tb1q` / `bcrt1q`).
+pub fn encode_p2wpkh_address(witness_program: &[u8; 20], network: BtcNetwork) -> String {
+    let hrp = network.bech32_hrp();
+    let mut data = Vec::with_capacity(33);
+    data.push(0u8); // witness version 0
+    let groups = convert_bits(witness_program, 8, 5, true)
+        .expect("8-to-5 padded conversion of 20 bytes cannot fail");
+    data.extend_from_slice(&groups);
+
+    let mut values = bech32_hrp_expand(hrp);
+    values.extend_from_slice(&data);
+    values.extend_from_slice(&[0u8; 6]);
+    let polymod = bech32_polymod(&values) ^ BECH32_CONST;
+
+    let mut out = String::with_capacity(hrp.len() + 1 + data.len() + 6);
+    out.push_str(hrp);
+    out.push('1');
+    for d in data {
+        out.push(BECH32_CHARSET[usize::from(d)] as char);
+    }
+    for i in 0..6 {
+        let idx = ((polymod >> (5 * (5 - i))) & 31) as usize;
+        out.push(BECH32_CHARSET[idx] as char);
+    }
+    out
+}
+
+/// Strictly decode a BIP-173 / BIP-350 Bitcoin SegWit Bech32/Bech32m address
+/// (`bc1...`, `tb1...`, or `bcrt1...`), supporting witness v0 (P2WPKH 20-byte / P2WSH 32-byte,
+/// Bech32 checksum) and witness v1..=16 (Taproot P2TR 32-byte / future v2..=16 2..=40-byte,
+/// Bech32m checksum). Refuses whitespace/control chars, mixed case, legacy addresses,
+/// invalid checksum, non-zero padding, and invalid program lengths.
+pub fn decode_segwit_address(addr: &str) -> Result<(BtcNetwork, u8, Vec<u8>), BtcKeyError> {
+    if addr.is_empty() {
+        return Err(BtcKeyError::BadAddress(
+            "Bitcoin address must not be empty".into(),
+        ));
+    }
+    if addr.trim() != addr || addr.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(BtcKeyError::BadAddress(
+            "Bitcoin address must not contain leading/trailing whitespace or control characters"
+                .into(),
+        ));
+    }
+    if addr.len() < 14 || addr.len() > 90 {
+        return Err(BtcKeyError::BadAddress(
+            "Bech32 address length out of range".into(),
+        ));
+    }
+    if addr.starts_with(['1', '3', 'm', 'n', '2']) {
+        return Err(BtcKeyError::BadAddress(
+            "legacy Bitcoin addresses are not supported; use a SegWit Bech32/Bech32m address"
+                .into(),
+        ));
+    }
+    let has_lower = addr.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = addr.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return Err(BtcKeyError::BadAddress(
+            "Bech32 address mixes upper and lower case".into(),
+        ));
+    }
+    let lower = addr.to_ascii_lowercase();
+    let Some(sep) = lower.rfind('1') else {
+        return Err(BtcKeyError::BadAddress(
+            "Bech32 address missing separator '1'".into(),
+        ));
+    };
+    let hrp = &lower[..sep];
+    let data_part = &lower[sep + 1..];
+    if hrp.is_empty() || data_part.len() < 7 {
+        return Err(BtcKeyError::BadAddress("Bech32 address truncated".into()));
+    }
+    let network = match hrp {
+        "bc" => BtcNetwork::Mainnet,
+        "tb" => BtcNetwork::Signet,
+        "bcrt" => BtcNetwork::Regtest,
+        other => {
+            return Err(BtcKeyError::BadAddress(format!(
+                "unsupported Bech32 HRP {other:?} (expected bc, tb, or bcrt)"
+            )))
+        }
+    };
+    let mut data = Vec::with_capacity(data_part.len());
+    for b in data_part.bytes() {
+        let pos = BECH32_CHARSET
+            .iter()
+            .position(|&c| c == b)
+            .ok_or_else(|| BtcKeyError::BadAddress("invalid Bech32 character".into()))?;
+        data.push(pos as u8);
+    }
+    let witness_version = data[0];
+    if witness_version > 16 {
+        return Err(BtcKeyError::BadAddress(format!(
+            "invalid SegWit witness version {witness_version}"
+        )));
+    }
+    let expected_const = if witness_version == 0 {
+        BECH32_CONST
+    } else {
+        BECH32M_CONST
+    };
+    let mut check = bech32_hrp_expand(hrp);
+    check.extend_from_slice(&data);
+    if bech32_polymod(&check) != expected_const {
+        return Err(BtcKeyError::BadAddress(if witness_version == 0 {
+            "invalid Bech32 (BIP-173) checksum".into()
+        } else {
+            "invalid Bech32m (BIP-350) checksum".into()
+        }));
+    }
+    let payload = &data[..data.len() - 6];
+    let program = convert_bits(&payload[1..], 5, 8, false)?;
+    if program.len() < 2 || program.len() > 40 {
+        return Err(BtcKeyError::BadAddress(format!(
+            "invalid SegWit witness program length ({} bytes)",
+            program.len()
+        )));
+    }
+    if witness_version == 0 && program.len() != 20 && program.len() != 32 {
+        return Err(BtcKeyError::BadAddress(format!(
+            "SegWit v0 witness program must be 20 bytes (P2WPKH) or 32 bytes (P2WSH), got {}",
+            program.len()
+        )));
+    }
+    if witness_version == 1 && program.len() != 32 {
+        return Err(BtcKeyError::BadAddress(format!(
+            "SegWit v1 Taproot witness program must be 32 bytes, got {}",
+            program.len()
+        )));
+    }
+    Ok((network, witness_version, program))
 }
 
 // ---------------------------------------------------------------- sealed BTC key hygiene
@@ -1306,5 +1441,34 @@ mod tests {
         assert!(swap_blob
             .open_labeled(&pass, digest, AAD_LABEL_BTC_KEY_FILE, &pk)
             .is_err());
+    }
+
+    #[test]
+    fn decode_segwit_address_validates_bech32_and_bech32m_strictly() {
+        let p2wpkh_sig = encode_p2wpkh_address(&[0x42; 20], BtcNetwork::Signet);
+        assert_eq!(
+            decode_segwit_address(&p2wpkh_sig).unwrap(),
+            (BtcNetwork::Signet, 0, vec![0x42; 20])
+        );
+        let p2wsh_main = encode_p2wsh_address(&[0x33; 32], BtcNetwork::Mainnet);
+        assert_eq!(
+            decode_segwit_address(&p2wsh_main).unwrap(),
+            (BtcNetwork::Mainnet, 0, vec![0x33; 32])
+        );
+        // BIP-350 official mainnet P2TR test vector
+        let p2tr = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+        let (net, ver, prog) = decode_segwit_address(p2tr).unwrap();
+        assert_eq!(net, BtcNetwork::Mainnet);
+        assert_eq!(ver, 1);
+        assert_eq!(prog.len(), 32);
+
+        // Reject mixed case, whitespace, legacy, bad checksum
+        assert!(decode_segwit_address(&format!(" {p2wpkh_sig}")).is_err());
+        assert!(decode_segwit_address("Tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx").is_err());
+        assert!(decode_segwit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").is_err());
+        let mut tampered = p2wpkh_sig;
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'q' { 'p' } else { 'q' });
+        assert!(decode_segwit_address(&tampered).is_err());
     }
 }

@@ -620,23 +620,37 @@ pub(crate) fn atomic_write_new_0600(path: &Path, bytes: &[u8]) -> Result<(), Str
 }
 
 /// Redact URL to `scheme://host[:port]` (strips credentials, path, query, fragment, backslashes,
-/// and rejects/redacts any control characters so logs/errors are never injected or credential-leaked).
+/// and rejects/redacts malformed authorities, `@` after delimiters, and control characters so
+/// logs/errors are never injected or credential-leaked).
 pub(crate) fn redact_url(url: &str) -> String {
-    let trimmed = url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return "<redacted-url>".to_string();
-    };
-    if scheme.is_empty()
-        || !scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return "<redacted-url>".to_string();
+    crate::watch::http::redact_url_for_error(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_url;
+
+    #[test]
+    fn redact_url_never_leaks_credentials_with_delimiters_or_malformed_authority() {
+        for secret_url in [
+            "https://alice:TOPSECRET#1@mempool.space/signet/api",
+            "https://alice:TOPSECRET/x@mempool.space/signet/api",
+            "https://alice:TOPSECRET?x@mempool.space/signet/api",
+            "https://alice:TOPSECRET\\x@mempool.space/signet/api",
+            "https://user:APIKEY/signet/api",
+        ] {
+            let out = redact_url(secret_url);
+            assert_eq!(out, "<redacted-url>", "url={secret_url} got={out}");
+            assert!(!out.contains("TOPSECRET"), "{out}");
+            assert!(!out.contains("APIKEY"), "{out}");
+        }
+        assert_eq!(
+            redact_url("https://alice:TOPSECRET@mempool.space/signet/api?key=LEAK"),
+            "https://mempool.space"
+        );
+        assert_eq!(
+            redact_url("http://127.0.0.1:8545/v1/SECRET_KEY"),
+            "http://127.0.0.1:8545"
+        );
     }
-    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return "<redacted-url>".to_string();
-    }
-    format!("{}://{host}", scheme.to_ascii_lowercase())
 }

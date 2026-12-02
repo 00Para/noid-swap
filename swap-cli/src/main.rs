@@ -170,7 +170,7 @@ const USAGE: &str = "usage:
   swap-cli noid-receipt watch|list|export|verify|import [...]              (portable Parano1d contract receipts and `.noid-receipt.json` archives; run with -h for flags)
   swap-cli proof-pool status|add|pop-check|prune [...]                     (encrypted pre-proved equivalence proof pool with T9 anti-reuse; run with -h for flags)
   swap-cli noid-mempool-diag [...]                                         (secondary non-authoritative contract mempool propagation diagnostic; run with -h for flags)
-  swap-cli maker init|check|tick|run|status [...]                          (headless automated market maker daemon; dry-run by default; run with -h for flags)
+  swap-cli maker init|check|preflight|tick|run|status|halt [...]           (headless automated market maker daemon; dry-run by default; run with -h for flags)
   swap-cli btc gates|new-alice|new-bob|verify-equiv|btckey|secret|intent|tick|claim [...] (Bitcoin <-> NOID swaps; run with -h for flags)
   --transport tcp   built-in http:// client (default; no TLS)
   --transport curl  spawn curl (default /mnt/c/Windows/System32/curl.exe in WSL, else `curl`); also https://
