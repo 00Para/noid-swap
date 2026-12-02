@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [build-dependencies]
-risc0-build = "3"
+# `risc0-build 3.0.7` is the official companion build crate published alongside `risc0-zkvm 3.1.0`
+# (pinned directly in `risc0-zkvm 3.1.0/Cargo.toml`; no `risc0-build 3.1.0` was published on crates.io).
+risc0-build = ">= 3.0.7, < 4"
 
 [package.metadata.risc0]
 methods = ["guest"]
