@@ -104,6 +104,7 @@ function createVault(deps) {
   const dir = path.join(dataDir, "vault");
   const runsDir = path.join(dataDir, "runs");
   const solDir = path.join(dataDir, "sol");
+  const btcDir = path.join(dataDir, "btc");
   const file = (n) => path.join(dir, n);
 
   const st = { mode: null, ready: false, why: "the vault is not open yet", confirmed: false, check: null, sessionKey: null, opening: null };
@@ -567,6 +568,16 @@ function createVault(deps) {
       }
     } catch {
       /* missing or unreadable sol folder is skipped */
+    }
+    // Bitcoin swaps share `<dataDir>/btc/vault-check.json`: protect its install secret too.
+    try {
+      const stBtc = fs.lstatSync(btcDir);
+      if (!stBtc.isSymbolicLink() && stBtc.isDirectory()) {
+        const o = jsonFile(path.join(btcDir, F_RUN_CHECK), RUN_CHECK_SHAPE);
+        if (o) out.add(o.check);
+      }
+    } catch {
+      /* missing or unreadable btc folder is skipped */
     }
     return out;
   }

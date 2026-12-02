@@ -70,6 +70,8 @@ const marketfetch = require("./lib/marketfetch");
 const { ETH_RE: WALLET_ETH_RE, NOID_RE: WALLET_NOID_RE } = require("./lib/walletrun");
 const solOps = require("./lib/sol-ops");
 const solRoutes = require("./lib/sol-routes");
+const btcOps = require("./lib/btc-ops");
+const btcRoutes = require("./lib/btc-routes");
 
 const APP_DIR = __dirname;
 const UI_DIR = path.join(APP_DIR, "..");
@@ -102,6 +104,8 @@ const STATIC = {
   "/orderbook.css": ["orderbook.css", "text/css; charset=utf-8"],
   "/sol-panel.js": ["sol-panel.js", "text/javascript; charset=utf-8"],
   "/sol.css": ["sol.css", "text/css; charset=utf-8"],
+  "/btc-panel.js": ["btc-panel.js", "text/javascript; charset=utf-8"],
+  "/btc.css": ["btc.css", "text/css; charset=utf-8"],
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
@@ -130,6 +134,7 @@ function parseArgs(argv) {
     helpersDir: null,
     wslRunDir: null,
     solDir: process.env.NOID_SOL_DIR || null,
+    btcDir: process.env.NOID_BTC_DIR || null,
     walletPath: process.env.NOID_WALLET_PATH || null,
     role: "both",
   };
@@ -156,13 +161,14 @@ function parseArgs(argv) {
     else if (a === "--helpers-dir") o.helpersDir = argv[++i];
     else if (a === "--wsl-run-dir") o.wslRunDir = argv[++i];
     else if (a === "--sol-dir") o.solDir = argv[++i];
+    else if (a === "--btc-dir") o.btcDir = argv[++i];
     else if (a === "--wallet-path") o.walletPath = argv[++i];
     else if (a === "--role") {
       o.role = argv[++i];
       if (!["alice", "bob", "both"].includes(o.role)) throw new Error("--role must be alice, bob or both");
     }
     else if (a === "--help" || a === "-h") {
-      process.stdout.write("usage: node ui/app/server.js [--run DIR [--run PUBLIC_DIR]] [--sol-dir DIR] [--wallet-path FILE] [--demo] [--allow-run-readonly | --allow-actions [--audit-dir DIR] [--run-number N] [--repo-live-dir /abs/scripts/live]] [--board --board-config FILE] [--role alice|bob|both] [--wsl-distro NAME] [--helpers-dir /abs/bin] [--wsl-run-dir /abs/run] [--mock] [--port 8787] [--host 127.0.0.1] [--config swaps.json]\n");
+      process.stdout.write("usage: node ui/app/server.js [--run DIR [--run PUBLIC_DIR]] [--sol-dir DIR] [--btc-dir DIR] [--wallet-path FILE] [--demo] [--allow-run-readonly | --allow-actions [--audit-dir DIR] [--run-number N] [--repo-live-dir /abs/scripts/live]] [--board --board-config FILE] [--role alice|bob|both] [--wsl-distro NAME] [--helpers-dir /abs/bin] [--wsl-run-dir /abs/run] [--mock] [--port 8787] [--host 127.0.0.1] [--config swaps.json]\n");
       process.exit(0);
     } else throw new Error(`unknown argument ${a}`);
   }
@@ -529,8 +535,9 @@ function createServer(opts) {
   let autopilotTimer = null;
   let runLock = null;
   const hasExplicitSolDir = Boolean((opts.sol && opts.sol.solDir) || opts.solDir || process.env.NOID_SOL_DIR);
-  const solOnlyActions = Boolean(opts.allowActions && !opts.allowRunReadonly && !(opts.runDirs || []).length && !opts.board && hasExplicitSolDir);
-  if ((opts.allowRunReadonly || opts.allowActions) && !solOnlyActions) {
+  const hasExplicitBtcDir = Boolean((opts.btc && opts.btc.btcDir) || opts.btcDir || process.env.NOID_BTC_DIR);
+  const nonEthOnlyActions = Boolean(opts.allowActions && !opts.allowRunReadonly && !(opts.runDirs || []).length && !opts.board && (hasExplicitSolDir || hasExplicitBtcDir));
+  if ((opts.allowRunReadonly || opts.allowActions) && !nonEthOnlyActions) {
     const flag = opts.allowActions ? "--allow-actions" : "--allow-run-readonly";
     const rc = runnerConfig(opts);
     const errs = validateConfig(rc);
@@ -541,7 +548,7 @@ function createServer(opts) {
     if (!opts.runnerOverride && runNumber === null) throw new Error(`${flag}: no run number can be derived from the run folder (${rc.runDir || "none"}): name the folder live-run-N or give --run-number N`);
     runner = opts.runnerOverride || new ReadOnlyRunner({ ...rc, runNumber, role: opts.role || "both", timeoutMs: opts.runnerTimeoutMs });
   }
-  if (opts.allowActions && !solOnlyActions) {
+  if (opts.allowActions && !nonEthOnlyActions) {
     if (!(opts.runDirs || []).length) throw new Error("--allow-actions needs --run RUN_FOLDER (the WSL run folder, e.g. \\\\wsl.localhost\\Ubuntu-24.04\\home\\USER\\live-run-N)");
     const ac = actionsConfig(opts);
     const errs = validateActionsConfig(ac);
@@ -631,6 +638,7 @@ function createServer(opts) {
       minPowBits: opts.orderbookMinPowBits !== undefined ? opts.orderbookMinPowBits : obDeps.minPowBits,
     });
   const solHandler = solRoutes.createSolRoutes({ ...createStandaloneSolDeps(opts), authToken: null, send });
+  const btcHandler = btcRoutes.createBtcRoutes({ ...createStandaloneBtcDeps(opts), authToken: null, send });
   // The request function of terminal mode, a plain (req, res) handler. Program mode has its own, programRequestHandler below, for the private scheme.
   const requestHandler = async (req, res) => {
     try {
@@ -717,12 +725,37 @@ function createServer(opts) {
         return send(res, 404, { error: "not found" });
       }
 
+      if (req.method === "POST" && p.startsWith("/api/btc/")) {
+        if (!originOk(req)) return send(res, 403, { error: "cross-origin or missing Origin" });
+        if (!tokenOk(server, req)) return send(res, 403, { error: "missing or wrong token (use the URL printed at start)" });
+        if (!opts.allowActions && btcRoutes.BTC_ALWAYS_MUTATING_POSTS.has(p)) {
+          return send(res, 403, { ok: false, error: "the actions mode is off (start with --allow-actions)" });
+        }
+        if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
+        let body;
+        try {
+          body = parseJsonBody(await readBody(req, btcRoutes.BTC_BODY_MAX[p] || 4096));
+        } catch (e) {
+          return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
+        if (!opts.allowActions && btcRoutes.isBtcMutatingPost(p, body)) {
+          return send(res, 403, { ok: false, error: "the actions mode is off (start with --allow-actions)" });
+        }
+        if (await btcHandler.handlePost(req, res, p, body)) return;
+        return send(res, 404, { error: "not found" });
+      }
+
       if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { error: "read-only console: GET only" });
-      if ((actions || p.startsWith("/api/orderbook/") || p.startsWith("/api/sol/")) && p.startsWith("/api/") && crossSiteRead(req)) return send(res, 403, { error: "cross-site read refused" });
+      if ((actions || p.startsWith("/api/orderbook/") || p.startsWith("/api/sol/") || p.startsWith("/api/btc/")) && p.startsWith("/api/") && crossSiteRead(req)) return send(res, 403, { error: "cross-site read refused" });
       // The token on every API read, whatever the mode: not a page-level secret (it is in the start URL) but the thing another local account does not have.
       if (p.startsWith("/api/") && !tokenOk(server, req)) return send(res, 401, { error: "missing or wrong token: open the start URL printed in the console's terminal (it ends in #token=...)" });
       if (p.startsWith("/api/sol/")) {
         await solHandler.handleGet(req, res, p);
+        return;
+      }
+      if (p.startsWith("/api/btc/")) {
+        await btcHandler.handleGet(req, res, p);
         return;
       }
 
@@ -928,7 +961,19 @@ function isSolMutatingPost(p, body) {
   if (p === "/api/sol/swaps/action") return Boolean(body && body.send === true);
   return false;
 }
-const PROGRAM_BODY_MAX = { "/api/newswap": 4096, "/api/settings": 16384, "/api/invitation/parse": 16384, "/api/offerpost/preview": 2048, "/api/offerpost/post": 2048, ...ORDERBOOK_BODY_MAX, ...SOL_BODY_MAX };
+const PROGRAM_BTC_BODY_MAX = Object.fromEntries(
+  Object.entries(btcRoutes.BTC_BODY_MAX).map(([k, v]) => [k, Math.min(v, 16384)])
+);
+const PROGRAM_BODY_MAX = {
+  "/api/newswap": 4096,
+  "/api/settings": 16384,
+  "/api/invitation/parse": 16384,
+  "/api/offerpost/preview": 2048,
+  "/api/offerpost/post": 2048,
+  ...ORDERBOOK_BODY_MAX,
+  ...SOL_BODY_MAX,
+  ...PROGRAM_BTC_BODY_MAX,
+};
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
 const formProfileView = (settings) =>
   Object.fromEntries(
@@ -1390,7 +1435,7 @@ function invitationCodeRoute(program, swap) {
   return { status: 200, body: { ok: true, code } };
 }
 
-const SOL_INVITE_NON_SOL_CODES = new Set([
+const INVITE_NON_CHAIN_CODES = new Set([
   "NOT_STRING",
   "EMPTY",
   "TOO_LARGE",
@@ -1402,24 +1447,79 @@ const SOL_INVITE_NON_SOL_CODES = new Set([
   "INVALID_JSON",
   "INVALID_KIND",
   "UNSUPPORTED_VERSION",
+  "PROTOTYPE_POLLUTION",
+  "FORBIDDEN_SECRET_KEY",
+  "DUPLICATE_KEY",
 ]);
 
 function looksLikeSolanaInvite(code) {
   if (typeof code !== "string") return false;
   const trimmed = code.trim();
-  if (!trimmed.startsWith("{")) return false;
-  try {
-    const obj = JSON.parse(trimmed);
-    return !!obj && typeof obj === "object" && (obj.v === 3 || obj.chain === "solana");
-  } catch {
-    return false;
+  const isSolObj = (obj) =>
+    !!obj &&
+    typeof obj === "object" &&
+    !Array.isArray(obj) &&
+    ((Object.prototype.hasOwnProperty.call(obj, "v") && obj.v === 3) ||
+      (Object.prototype.hasOwnProperty.call(obj, "chain") && obj.chain === "solana"));
+  if (trimmed.startsWith("{")) {
+    try {
+      return isSolObj(JSON.parse(trimmed));
+    } catch {
+      return false;
+    }
   }
+  if (trimmed.startsWith("no1dinv1:") && trimmed.length <= 2048) {
+    try {
+      const raw = Buffer.from(trimmed.slice("no1dinv1:".length), "base64url");
+      if (raw.length > 4) {
+        return isSolObj(JSON.parse(raw.subarray(0, raw.length - 4).toString("utf8")));
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function solVaultRunId(swapId) {
   const stem = typeof swapId === "string" && swapId.endsWith(".sol.json") ? swapId.slice(0, -".sol.json".length) : String(swapId || "");
   if (SWAP_ID_RE.test(stem)) return stem;
   return crypto.createHash("sha256").update(`no1d-swap/sol/v1\0${stem}`).digest("hex").slice(0, 32);
+}
+
+function looksLikeBitcoinInvite(code) {
+  if (typeof code !== "string") return false;
+  const trimmed = code.trim();
+  const isBtcObj = (obj) =>
+    !!obj &&
+    typeof obj === "object" &&
+    !Array.isArray(obj) &&
+    ((Object.prototype.hasOwnProperty.call(obj, "v") && obj.v === 4) ||
+      (Object.prototype.hasOwnProperty.call(obj, "chain") && obj.chain === "bitcoin"));
+  if (trimmed.startsWith("{")) {
+    try {
+      return isBtcObj(JSON.parse(trimmed));
+    } catch {
+      return false;
+    }
+  }
+  if (trimmed.startsWith("no1dinv1:") && trimmed.length <= 2048) {
+    try {
+      const raw = Buffer.from(trimmed.slice("no1dinv1:".length), "base64url");
+      if (raw.length > 4) {
+        return isBtcObj(JSON.parse(raw.subarray(0, raw.length - 4).toString("utf8")));
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function btcVaultRunId(swapId) {
+  const stem = typeof swapId === "string" && swapId.endsWith(".btc.json") ? swapId.slice(0, -".btc.json".length) : String(swapId || "");
+  if (SWAP_ID_RE.test(stem)) return stem;
+  return crypto.createHash("sha256").update(`no1d-swap/btc/v1\0${stem}`).digest("hex").slice(0, 32);
 }
 
 function ensurePlainDirectorySync(dirPath, label, makeDirFn) {
@@ -1664,7 +1764,272 @@ function createProgramSolDeps(program, solOpts) {
   };
 }
 
-/** POST /api/invitation/parse {"code"}: strict parser for a pasted no1dinv1:... code or invitation JSON (ETH/ERC-20 v1/v2 or Solana v3). */
+function createStandaloneBtcDeps(opts = {}) {
+  const btcOverrides = opts && opts.btc && typeof opts.btc === "object" ? opts.btc : {};
+  // Never auto-bind runDirs[0] as btcDir when --demo or --mock is set unless an explicit btcDir was given.
+  const allowRunDirFallback = !opts.demo && !opts.mock && (opts.runDirs || []).length > 0;
+  const rawDir = btcOverrides.btcDir || opts.btcDir || process.env.NOID_BTC_DIR || (allowRunDirFallback ? resolveDir(opts.runDirs[0]) : null);
+  const btcDir = rawDir ? resolveDir(rawDir) : null;
+  const walletPath = opts.walletPath || btcOverrides.walletPath || process.env.NOID_WALLET_PATH || undefined;
+  const readEnvPassphrase = () => (typeof process.env.SWAP_PASSPHRASE === "string" ? process.env.SWAP_PASSPHRASE : undefined);
+
+  const getPassphraseStatus = () => {
+    if (typeof btcOverrides.getPassphraseStatus === "function") return btcOverrides.getPassphraseStatus();
+    if (typeof btcOverrides.getPassphrase === "function") return { ready: true, mode: "provider", reason: null };
+    if (typeof btcOverrides.passphrase === "string") {
+      const valid = btcOverrides.passphrase.length >= 12 && !btcOverrides.passphrase.includes("\0");
+      return {
+        ready: valid,
+        mode: "config",
+        reason: valid ? null : "Configured passphrase must be at least 12 characters.",
+      };
+    }
+    const envPass = readEnvPassphrase();
+    if (typeof envPass === "string" && envPass.length > 0) {
+      const valid = envPass.length >= 12 && !envPass.includes("\0");
+      return {
+        ready: valid,
+        mode: "env",
+        reason: valid ? null : "Server SWAP_PASSPHRASE must be at least 12 characters.",
+      };
+    }
+    return {
+      ready: false,
+      mode: "env",
+      reason: "Set SWAP_PASSPHRASE on the standalone server process before sealing or claiming Bitcoin swaps.",
+    };
+  };
+
+  return {
+    ...btcOverrides,
+    btcDir,
+    walletPath,
+    programMode: false,
+    ensureBtcDir: (dir) => {
+      if (!dir) {
+        throw Object.assign(new Error("Bitcoin directory is not configured. Start the server with --btc-dir DIR (or --run DIR)."), { status: 400 });
+      }
+      return ensurePlainDirectorySync(dir, "btcDir");
+    },
+    getPassphraseStatus,
+    getPassphrase: async (ctx) => {
+      if (typeof btcOverrides.getPassphrase === "function") return btcOverrides.getPassphrase(ctx);
+      if (typeof btcOverrides.passphrase === "string") return btcOverrides.passphrase;
+      return readEnvPassphrase();
+    },
+  };
+}
+
+function createProgramBtcDeps(program, btcOpts) {
+  const btcOverrides = btcOpts && typeof btcOpts === "object" ? btcOpts : {};
+  const baseDataDir = program.dataDir || path.dirname(program.runsDir);
+  const btcDir = btcOverrides.btcDir || path.join(baseDataDir, "btc");
+  const tools = program.tools && typeof program.tools === "object" ? program.tools : null;
+  const swapCliFromProgram =
+    tools && Array.isArray(tools.swapCli) && typeof tools.swapCli[0] === "string" && fs.existsSync(tools.swapCli[0])
+      ? tools.swapCli[0]
+      : undefined;
+  const equivProveFromProgram =
+    tools && Array.isArray(tools.equivProve) && typeof tools.equivProve[0] === "string" && fs.existsSync(tools.equivProve[0])
+      ? tools.equivProve[0]
+      : undefined;
+  const nodeFromProgram =
+    tools &&
+    Array.isArray(tools.btcLiveJs) &&
+    tools.btcLiveJs.length >= 2 &&
+    typeof tools.btcLiveJs[0] === "string" &&
+    tools.btcLiveJs[0]
+      ? tools.btcLiveJs[0]
+      : tools &&
+          Array.isArray(tools.liveJs) &&
+          tools.liveJs.length >= 2 &&
+          typeof tools.liveJs[0] === "string" &&
+          tools.liveJs[0]
+        ? tools.liveJs[0]
+        : undefined;
+  const curlFromProgram =
+    tools && typeof tools.curl === "string" && tools.curl
+      ? tools.curl
+      : undefined;
+  const btcLiveJsFromProgram = (() => {
+    if (!tools) return undefined;
+    if (Array.isArray(tools.btcLiveJs)) {
+      const p = typeof tools.btcLiveJs[1] === "string" ? tools.btcLiveJs[1] : typeof tools.btcLiveJs[0] === "string" ? tools.btcLiveJs[0] : null;
+      if (p) return p;
+    } else if (typeof tools.btcLiveJs === "string" && tools.btcLiveJs) {
+      return tools.btcLiveJs;
+    }
+    if (Array.isArray(tools.liveJs) && typeof tools.liveJs[1] === "string" && tools.liveJs[1]) {
+      const adj = path.resolve(tools.liveJs[1], "..", "..", "..", "btc", "scripts", "live.js");
+      if (fs.existsSync(adj)) return adj;
+    }
+    if (typeof tools.ethDir === "string" && tools.ethDir) {
+      const adj = path.resolve(tools.ethDir, "..", "btc", "scripts", "live.js");
+      if (fs.existsSync(adj)) return adj;
+    }
+    return undefined;
+  })();
+  const electronRunAsNode = Boolean(tools && tools.liveJsEnv && tools.liveJsEnv.ELECTRON_RUN_AS_NODE === "1");
+
+  const checkFolderGuard = (dir) => {
+    const target = path.resolve(dir || btcDir);
+    let res = null;
+    if (typeof program.folderGuard === "function") {
+      res = program.folderGuard(target, { fresh: true });
+    } else if (typeof program.folderGuardFresh === "function") {
+      res = program.folderGuardFresh(target);
+    } else {
+      return;
+    }
+    if (!res || res.ok !== true) {
+      throw Object.assign(
+        new Error((res && typeof res.why === "string" && res.why) || "The Bitcoin swap folder's access permissions failed safety checks."),
+        { status: 409, code: "FOLDER_GUARD_FAILED" }
+      );
+    }
+  };
+
+  const checkNewSwapAllowed = () => {
+    const readySt = program.vault && typeof program.vault.ready === "function"
+      ? program.vault.ready()
+      : { ok: false, why: "the vault is unavailable" };
+    if (!readySt || readySt.ok !== true) {
+      throw Object.assign(
+        new Error((readySt && readySt.why) || "The vault is locked. Unlock the vault before creating Bitcoin swaps or invitations."),
+        { status: 409, code: "PASSPHRASE_UNAVAILABLE" }
+      );
+    }
+    if (program.vault && typeof program.vault.newSwapAllowed === "function") {
+      let nsa;
+      try {
+        nsa = program.vault.newSwapAllowed();
+      } catch {
+        nsa = { ok: false, why: "the vault cannot be read" };
+      }
+      if (!nsa || nsa.ok !== true) {
+        throw Object.assign(
+          new Error((nsa && nsa.why) || "a new swap is not allowed yet"),
+          { status: 409, code: "NEW_SWAP_BLOCKED" }
+        );
+      }
+    }
+    const notice = newSwapNotice.read(program);
+    if (notice.unsafe) {
+      throw Object.assign(new Error(notice.why), { status: 409, code: "NEW_SWAP_PAUSED" });
+    }
+  };
+
+  const makeOwnerDir = typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : null;
+
+  const ensureBtcDirAndVaultCheck = (dir) => {
+    const resolved = ensurePlainDirectorySync(dir, "btcDir", makeOwnerDir);
+    checkFolderGuard(resolved);
+    const st = program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false };
+    if (st && st.ok && typeof program.vault.keyCheck === "function") {
+      const expectedCheck = program.vault.keyCheck();
+      if (typeof expectedCheck === "string" && /^[0-9a-f]{16}$/.test(expectedCheck)) {
+        const checkPath = path.join(resolved, "vault-check.json");
+        try {
+          fs.writeFileSync(checkPath, JSON.stringify({ v: 1, check: expectedCheck }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+        } catch (e) {
+          if (!e || e.code !== "EEXIST") throw e;
+          const mismatch = (why) => Object.assign(new Error(why), { status: 409, code: "VAULT_CHECK_MISMATCH" });
+          let lst;
+          try {
+            lst = fs.lstatSync(checkPath);
+          } catch {
+            throw mismatch("Bitcoin folder vault-check.json cannot be inspected.");
+          }
+          if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 1 || lst.size > 4096) {
+            throw mismatch("Bitcoin folder vault-check.json failed safety checks (symlink, non-regular file, or invalid size).");
+          }
+          let parsed;
+          try {
+            const fd = fs.openSync(checkPath, "r");
+            let raw;
+            try {
+              const fst = fs.fstatSync(fd);
+              if (!fst.isFile() || fst.size < 1 || fst.size > 4096) {
+                throw mismatch("Bitcoin folder vault-check.json failed safety checks.");
+              }
+              raw = fs.readFileSync(fd, "utf8");
+            } finally {
+              fs.closeSync(fd);
+            }
+            parsed = JSON.parse(raw);
+          } catch (err) {
+            if (err && err.code === "VAULT_CHECK_MISMATCH") throw err;
+            throw mismatch("Bitcoin folder vault-check.json is damaged or unreadable.");
+          }
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            Array.isArray(parsed) ||
+            parsed.v !== 1 ||
+            typeof parsed.check !== "string" ||
+            parsed.check !== expectedCheck
+          ) {
+            throw mismatch("Bitcoin folder vault-check.json does not match the active vault key.");
+          }
+        }
+      }
+    }
+    return resolved;
+  };
+
+  const getPassphraseStatus = () => {
+    if (typeof btcOverrides.getPassphraseStatus === "function") return btcOverrides.getPassphraseStatus();
+    const st = program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false, why: "the vault is unavailable" };
+    if (!st || !st.ok) {
+      return {
+        ready: false,
+        mode: "vault",
+        reason: (st && st.why) || "Unlock the vault before sealing or claiming Bitcoin swaps.",
+      };
+    }
+    return { ready: true, mode: "vault", reason: null };
+  };
+
+  return {
+    ...btcOverrides,
+    btcDir,
+    programMode: true,
+    allowReceiptBase64: false,
+    swapCliPath: btcOverrides.swapCliPath || swapCliFromProgram,
+    equivProvePath: btcOverrides.equivProvePath || equivProveFromProgram,
+    nodePath: btcOverrides.nodePath || nodeFromProgram,
+    liveJsPath: btcOverrides.liveJsPath || btcOverrides.btcLiveJsPath || btcLiveJsFromProgram,
+    curlPath: btcOverrides.curlPath || curlFromProgram,
+    electronRunAsNode: btcOverrides.electronRunAsNode !== undefined ? btcOverrides.electronRunAsNode : electronRunAsNode,
+    beforeCreate: btcOverrides.beforeCreate || checkNewSwapAllowed,
+    beforeEncode: btcOverrides.beforeEncode || checkNewSwapAllowed,
+    checkFolderGuard: btcOverrides.checkFolderGuard || checkFolderGuard,
+    ensureBtcDir: (dir) => ensureBtcDirAndVaultCheck(dir || btcDir),
+    getPassphraseStatus,
+    getPassphrase: async (ctx) => {
+      if (typeof btcOverrides.getPassphrase === "function") return btcOverrides.getPassphrase(ctx);
+      if (typeof btcOverrides.passphrase === "string") return btcOverrides.passphrase;
+      const st = program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false, why: "the vault is unavailable" };
+      if (!st || !st.ok) {
+        throw Object.assign(new Error((st && st.why) || "The vault is locked. Unlock the vault before sealing or claiming Bitcoin swaps."), {
+          status: 409,
+          code: "PASSPHRASE_UNAVAILABLE",
+        });
+      }
+      ensureBtcDirAndVaultCheck(btcDir);
+      try {
+        return program.vault.passphraseFor(btcDir, btcVaultRunId(ctx && ctx.swapId));
+      } catch (e) {
+        throw Object.assign(new Error((e && e.message) || "Vault cannot derive passphrase for this Bitcoin swap."), {
+          status: 409,
+          code: "PASSPHRASE_UNAVAILABLE",
+        });
+      }
+    },
+  };
+}
+
+/** POST /api/invitation/parse {"code"}: strict parser for a pasted no1dinv1:... code or invitation JSON (ETH/ERC-20 v1/v2, Solana v3, or Bitcoin v4). */
 function invitationParseRoute(body) {
   const code = body && typeof body.code === "string" ? body.code : "";
   const r = invitation.parseCode(code);
@@ -1690,10 +2055,33 @@ function invitationParseRoute(body) {
       },
     };
   }
-  if (!SOL_INVITE_NON_SOL_CODES.has(s.code) || looksLikeSolanaInvite(code)) {
+  const b = btcOps.parseBtcInvitationInput(code);
+  if (b.ok) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        chain: "bitcoin",
+        fields: b.fields,
+        invite: b.invite,
+        canonicalCode: b.canonicalCode,
+        canonicalJson: b.canonicalJson,
+        profile: b.profile,
+        network: b.network,
+        mainnetBlocked: Boolean(b.mainnetBlocked),
+      },
+    };
+  }
+  if (!INVITE_NON_CHAIN_CODES.has(s.code) || looksLikeSolanaInvite(code)) {
     return {
       status: 422,
       body: { ok: false, error: s.why, code: s.code, chain: "solana", mainnetBlocked: s.mainnetBlocked },
+    };
+  }
+  if (!INVITE_NON_CHAIN_CODES.has(b.code) || looksLikeBitcoinInvite(code)) {
+    return {
+      status: b.code === "MAINNET_DISABLED" ? 409 : 422,
+      body: { ok: false, error: b.why, code: b.code, chain: "bitcoin", mainnetBlocked: Boolean(b.mainnetBlocked) },
     };
   }
   return { status: 422, body: { ok: false, error: r.why } };
@@ -1902,7 +2290,7 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
 }
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
-function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts) {
+function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
   const practiceHost = (practiceCtx && practiceCtx.host) || practice.createHost();
   const practiceNow = () => Math.floor((practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now() : Date.now()) / 1000);
@@ -1911,6 +2299,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
   const forPage = (body) => programWords(forPaths(body)); // no path of the data or home folder, and the program's words instead of the console's
   const send = (res, status, body, type) => sendWith(CSP_SCHEME, res, status, body !== null && typeof body === "object" && !Buffer.isBuffer(body) ? forPage(body) : body, type); // every answer of program mode carries the scheme's policy, and no path of the data or home folder (the page's own files, a string or a Buffer, are sent as they are)
   const solHandler = solRoutes.createSolRoutes({ ...createProgramSolDeps(program, solOpts), authToken: null, send });
+  const btcHandler = btcRoutes.createBtcRoutes({ ...createProgramBtcDeps(program, btcOpts), allowReceiptBase64: false, authToken: null, send });
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
     if (practice.isPracticeId(id)) {
@@ -2067,6 +2456,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             if (await solHandler.handlePost(req, res, p, body)) return;
             return send(res, 404, { error: "not found" });
           }
+          if (p.startsWith("/api/btc/")) {
+            if (await btcHandler.handlePost(req, res, p, body)) return;
+            return send(res, 404, { error: "not found" });
+          }
           if (!(ACTION_POSTS.has(p) || p === "/api/helper") || p === "/api/funded") return send(res, 404, { error: "not found" });
           // the actions: the swap is named, never a path
           const swap = swapOf(body.swap, res);
@@ -2138,6 +2531,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
       }
       if (p.startsWith("/api/sol/")) {
         await solHandler.handleGet(req, res, p);
+        return;
+      }
+      if (p.startsWith("/api/btc/")) {
+        await btcHandler.handleGet(req, res, p);
         return;
       }
       // the demo fixtures are for the terminal console only: the program has no route for them (404)
@@ -2283,7 +2680,7 @@ async function startProgramServer(program, deps = {}) {
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, deps.sol || null);
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, deps.sol || null, deps.btc || null);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;

@@ -1921,6 +1921,7 @@
       }
     }
     if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
+    if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render(); } });
       const foot = $("foot-note");

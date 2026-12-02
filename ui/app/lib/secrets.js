@@ -22,17 +22,20 @@ const SECRET_KEYS = [
   "secret_hex",
   "revealed_secret_hex",
   "revealedsecret",
-  "seedhex",
-  "seed_hex",
   "passphrase",
   "password",
   "seed",
+  "seedhex",
+  "seed_hex",
   "mnemonic",
   "master_secret",
   "private_key",
   "privatekey",
+  "privkey",
+  "wif",
   "sealed",
   "sealed_secret",
+  "sealed_btc_key",
   "ciphertext",
   "nonce_hex",
   "opening_hex",
@@ -81,9 +84,9 @@ function secretPathReason(p) {
   if (typeof p !== "string" || p === "") return null;
   const parts = p.split(/[\\/]+/).filter(Boolean);
   const base = (parts[parts.length - 1] || path.basename(p)).toLowerCase();
-  if (/\.(?:swap|sol)\.json/.test(base)) return "a *.swap.json or *.sol.json holds a sealed secret; the console only reads public files";
+  if (/\.(?:swap|sol|btc)\.json/.test(base)) return "a *.swap.json, *.sol.json, or *.btc.json holds a sealed secret; the console only reads public files";
   if (/(^|[\\/])eth[\\/]keys[\\/]/i.test(p) || parts.slice(0, -1).some((d) => d.toLowerCase() === "keys")) return "key material";
-  if (/\.solkey\.json/.test(base) || /\.(key|pem|p12|pfx|keystore)$/.test(base) || /^id_(rsa|ed25519|ecdsa)/.test(base)) return "key material";
+  if (/\.solkey\.json/.test(base) || /\.(key|pem|p12|pfx|keystore|wif)$/.test(base) || /^id_(rsa|ed25519|ecdsa)/.test(base)) return "key material";
   if (/passphrase/.test(base)) return "a passphrase file";
   if (/(wallet|master).*(secret|export)|\bsecret\b.*\.(txt|json|hex|bin)$/.test(base)) return "secret material";
   return null;

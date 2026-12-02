@@ -880,3 +880,64 @@ test("H-6: <dataDir>/sol/vault-check.json protects a Solana-only install from ad
   assert.deepEqual(await lostVault.restore(), { ok: true, why: null });
   assert.equal(lostVault.passphraseFor(solDir, R), wantPass);
 });
+
+test("BTC-only install: <dataDir>/btc/vault-check.json protects the install secret against foreign restore adoption and symlink tricks", async () => {
+  const A = makeVault();
+  await A.vault.open();
+  const codeA = codeFromShown(A.ui);
+  const checkA = A.vault.keyCheck();
+
+  const B = makeVault();
+  await B.vault.open();
+  const codeB = codeFromShown(B.ui);
+
+  // BTC-only install: no runs/* folders, only <dataDir>/btc/vault-check.json belonging to install A.
+  const btcDir = path.join(A.dataDir, "btc");
+  fs.mkdirSync(btcDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(btcDir, "vault-check.json"), `${JSON.stringify({ v: 1, check: checkA })}\n`, { mode: 0o600 });
+
+  // 1) Active vault with BTC-only data refuses adopting install B's foreign secret.
+  const beforeActive = snapshot(A.dataDir);
+  const vActive = createVault({
+    dataDir: A.dataDir,
+    keyStore: A.keyStore,
+    secretUi: createFakeSecretUi({ askText: { restore: [codeB] } }),
+  });
+  assert.equal((await vActive.open()).state, "ready");
+  const rForeignActive = await vActive.restore();
+  assert.equal(rForeignActive.ok, false);
+  assert.match(rForeignActive.why, /already has swaps under its own secret/);
+  assert.deepEqual(snapshot(A.dataDir), beforeActive);
+
+  // 2) Lost vault folder next to <dataDir>/btc/vault-check.json: open() locks instead of creating a new secret,
+  //    refuses foreign code B, and accepts install A's own recovery code.
+  fs.rmSync(path.join(A.dataDir, "vault"), { recursive: true });
+  const vLost = createVault({
+    dataDir: A.dataDir,
+    keyStore: A.keyStore,
+    secretUi: createFakeSecretUi({ askText: { restore: [codeB, codeA] }, autoTypeBack: true }),
+  });
+  assert.equal((await vLost.open()).state, "locked");
+  assert.match(vLost.ready().why, /restore with your recovery code/);
+
+  const rForeignLost = await vLost.restore();
+  assert.equal(rForeignLost.ok, false);
+  assert.match(rForeignLost.why, /not the one of these run folders/);
+
+  const rOwnLost = await vLost.restore();
+  assert.deepEqual(rOwnLost, { ok: true, why: null });
+  assert.equal(vLost.keyCheck(), checkA);
+
+  // 3) Symlinked <dataDir>/btc directory is refused/ignored safely (cannot trick runChecks via symlink).
+  if (process.platform !== "win32") {
+    const symDataDir = tmpDir();
+    fs.mkdirSync(path.join(symDataDir, "runs"), { recursive: true });
+    fs.symlinkSync(btcDir, path.join(symDataDir, "btc"));
+    const vSym = createVault({
+      dataDir: symDataDir,
+      keyStore: createFakeKeyStore(),
+      secretUi: createFakeSecretUi({ autoTypeBack: true }),
+    });
+    assert.equal((await vSym.open()).state, "ready");
+  }
+});
