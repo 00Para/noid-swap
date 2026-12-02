@@ -16,7 +16,8 @@
  *   valid `\x7fELF` binary header at offset 45, and FAILS CLOSED on Mainnet if `upgradeAuthority !== null`.
  * - Dual-RPC consensus on `getConsensusClock` (with skipped-slot backoff), `getEscrowLock`
  *   (re-verifying `computeLockId` + canonical `vaultBump`), `getSplAccountState`,
- *   `getSplMintState`, `getBalance`, and `getLatestBlockhash` (freshest-first + cross-RPC
+ *   `getSplMintState`, `getBalance`, `getMinimumBalanceForRentExemption` (conservative `max`),
+ *   and `getLatestBlockhash` (freshest-first + cross-RPC
  *   `isBlockhashValid` + `lastValidBlockHeight > currentBlockHeight`).
  * - Per-endpoint capped median (<= 150 samples/endpoint) in `getRecentPrioritizationFees`.
  * - Signature verification in `sendTransaction` against decoded `expectedSignature`.
@@ -99,6 +100,7 @@ const DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS = 1_000n;
 const DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS = 500_000n;
 const MAX_PRIORITY_FEE_SAMPLES_PER_ENDPOINT = 150;
 const MAX_SKIPPED_SLOT_BACKOFF = 5;
+const MAX_RENT_DATA_LEN = 10_485_760; // 10 MiB (Solana MAX_PERMITTED_DATA_LENGTH)
 
 const SKIPPED_SLOT_RPC_CODES = Object.freeze(new Set([-32004, -32009]));
 const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]); // "\x7fELF"
@@ -130,28 +132,63 @@ function redactEndpointUrl(raw) {
   }
 }
 
+const SCHEME_URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+const FULL_SCHEME_URL_START_RE = /^[a-z][a-z0-9+.-]*:\/\/\S/i;
+
 /**
  * Scrub full RPC URLs (paths, queries, credentials) from error/diagnostic text.
+ * Runs scheme-URL regex scrubbing FIRST and then scrubs any remaining full `rawUrls`
+ * entries longest-first so short prefixes like `"https://"` or `"://"` can NEVER clobber
+ * longer URLs or produce `<invalid-endpoint-url>` leaks.
  * @param {unknown} text
  * @param {string[]} [rawUrls]
  * @returns {string}
  */
 function scrubUrlText(text, rawUrls = []) {
   let out = typeof text === "string" ? text : String(text ?? "");
-  if (Array.isArray(rawUrls)) {
-    for (const raw of rawUrls) {
-      if (typeof raw === "string" && raw.length > 0) {
-        out = out.split(raw).join(redactEndpointUrl(raw));
-      }
-    }
-  }
-  return out.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+
+  // Pass 1: scrub any scheme URL (`https://`, `http://`, `wss://`, `ws://`, etc.) first.
+  out = out.replace(SCHEME_URL_RE, (match) => {
     const m = match.match(/^(.*?)([),.;]+)$/);
-    if (m) {
+    if (m && FULL_SCHEME_URL_START_RE.test(m[1])) {
       return `${redactEndpointUrl(m[1])}${m[2]}`;
     }
     return redactEndpointUrl(match);
   });
+
+  // Pass 2: scrub any remaining full rawUrls longest-first (deduplicated) plus verbatim
+  // sensitive query/userinfo components (length >= 4) without corrupting normal prose.
+  if (Array.isArray(rawUrls) && rawUrls.length > 0) {
+    const candidates = Array.from(
+      new Set(
+        rawUrls.filter(
+          (raw) => typeof raw === "string" && FULL_SCHEME_URL_START_RE.test(raw)
+        )
+      )
+    ).sort((a, b) => b.length - a.length);
+
+    for (const raw of candidates) {
+      out = out.split(raw).join(redactEndpointUrl(raw));
+      try {
+        const u = new URL(raw);
+        if (u.username || u.password) {
+          const userinfo = u.password
+            ? `${u.username}:${u.password}@`
+            : `${u.username}@`;
+          if (userinfo.length >= 4) {
+            out = out.split(userinfo).join("<redacted>@");
+          }
+        }
+        if (u.search && u.search.length >= 4) {
+          out = out.split(u.search).join("?<redacted>");
+        }
+      } catch {
+        // Unparseable URL already replaced verbatim above.
+      }
+    }
+  }
+
+  return out;
 }
 
 function isLocalhostHostname(hostname) {
@@ -1033,6 +1070,52 @@ class SolanaDualRpcClient {
   }
 
   /**
+   * Dual-RPC live rent-exemption floor query (`getMinimumBalanceForRentExemption`).
+   * Validates every endpoint returns a strictly positive safe integer and returns the
+   * **conservative `max` (`BigInt`)** across endpoints (so during a SIMD-0437 epoch step
+   * boundary or if one RPC lies low, the honest higher rent dominates; fails closed if
+   * any endpoint fails, returns `<= 0`, or returns a non-integer).
+   * @param {number} dataLen
+   * @param {{ commitment?: "processed" | "confirmed" | "finalized" }} [options]
+   * @returns {Promise<bigint>}
+   */
+  async getMinimumBalanceForRentExemption(dataLen, { commitment = "finalized" } = {}) {
+    await this._ensureClusterVerified();
+    validateCommitment(commitment);
+    if (
+      typeof dataLen !== "number" ||
+      !Number.isSafeInteger(dataLen) ||
+      dataLen < 0 ||
+      dataLen > MAX_RENT_DATA_LEN
+    ) {
+      throw new RangeError(
+        `dataLen must be a non-negative safe integer <= ${MAX_RENT_DATA_LEN} (got ${String(dataLen)})`
+      );
+    }
+
+    const results = await this._callAll("getMinimumBalanceForRentExemption", [
+      dataLen,
+      { commitment },
+    ]);
+
+    let maxLamports = 0n;
+    for (let i = 0; i < results.length; i++) {
+      const val = results[i];
+      const ep = redactEndpointUrl(this.endpoints[i]);
+      if (typeof val !== "number" || !Number.isSafeInteger(val) || val <= 0) {
+        throw new Error(
+          `Invalid getMinimumBalanceForRentExemption(${dataLen}) response from endpoint[${i}] (${ep}): expected strictly positive safe integer, got ${String(val)}`
+        );
+      }
+      const bi = BigInt(val);
+      if (bi > maxLamports) {
+        maxLamports = bi;
+      }
+    }
+    return maxLamports;
+  }
+
+  /**
    * Dual-RPC `getLatestBlockhash` preferring the freshest (highest `lastValidBlockHeight`)
    * candidate verified via cross-RPC `isBlockhashValid` and `lastValidBlockHeight > currentBlockHeight`.
    * Fails closed if height skew exceeds `maxSlotSkew`, no candidate exceeds current block height,
@@ -1550,6 +1633,7 @@ module.exports = {
   DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS,
   MAX_PRIORITY_FEE_SAMPLES_PER_ENDPOINT,
   MAX_SKIPPED_SLOT_BACKOFF,
+  MAX_RENT_DATA_LEN,
   validateCommitment,
   redactEndpointUrl,
   scrubUrlText,

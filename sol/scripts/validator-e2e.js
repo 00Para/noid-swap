@@ -16,8 +16,8 @@
  *      (`0x6037`) -> wait past timelock -> `Refund --and-close` (reclaims principal + pre-funded + rent).
  *  (c) SPL USDC (`4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`) InitLock -> 1 micro-USDC dust
  *      donation to `vault_pda` -> Alice Claim (auto-creating absent ATA via `--fee-payer-key` with
- *      readonly `receiver` signer) -> `amount + 1` received, vault closed into escrow (`4,517,040`),
- *      Bob Close reclaims all `4,517,040` lamports.
+ *      readonly `receiver` signer) -> `amount + 1` received, vault closed into escrow (`escrowRent + ataRent`),
+ *      Bob Close reclaims all `escrowRent + ataRent` lamports (queried dynamically from cluster rent).
  *  (d) SPL USDC InitLock -> wait past timelock -> `Refund --and-close`.
  *  (e) `solana program set-upgrade-authority --final` -> `live.js check-program` reports `immutable: true`
  *      -> `pin-program.js` verifies on-chain `ProgramData` ELF bytes SHA-256 against local `.so`.
@@ -35,13 +35,13 @@ const path = require("node:path");
 const {
   DEVNET_USDC_MINT,
   DEVNET_USDC_MINT_B58,
-  ESCROW_RENT_LAMPORTS,
+  LOCK_ACCOUNT_SIZE,
   NATIVE_SOL_MINT,
   RECOMMENDED_CLAIM_COMPUTE_UNITS,
   SPL_MINT_SIZE,
+  SPL_TOKEN_ACCOUNT_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
-  VAULT_RENT_LAMPORTS,
   LockStatus,
   buildClaimIx,
   buildRefundIx,
@@ -74,8 +74,7 @@ const BOB_NOID_TEST = "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedc
 
 const ERROR_TIMELOCK_NOT_REACHED = 0x6037; // 24631
 const ERROR_INVALID_SECRET = 0x6038; // 24632
-const SPL_TOTAL_RENT_LAMPORTS = ESCROW_RENT_LAMPORTS + VAULT_RENT_LAMPORTS; // 4,517,040
-const SPL_MINT_RENT_LAMPORTS = 1_461_600;
+const GENESIS_SPL_MINT_LAMPORTS = 1_461_600; // >= 82-byte rent-exempt floor on both Agave 4.4.2 and >= 4.5.0
 const SPL_TOKEN_PROGRAM_ID_B58 = encodePubkey(SPL_TOKEN_PROGRAM_ID);
 
 function logStep(msg) {
@@ -267,6 +266,29 @@ async function getSlot(rpcUrl, commitment = "confirmed") {
 async function getBalance(rpcUrl, pubkeyB58, commitment = "confirmed") {
   const res = await rpcCall(rpcUrl, "getBalance", [pubkeyB58, { commitment }]);
   return BigInt(res.value);
+}
+
+async function getClusterRentProfile(rpcUrl, commitment = "confirmed") {
+  const [zeroByteRent, mintRent, ataRent, escrowRent] = await Promise.all(
+    [0, SPL_MINT_SIZE, SPL_TOKEN_ACCOUNT_SIZE, LOCK_ACCOUNT_SIZE].map(async (len) => {
+      const val = await rpcCall(rpcUrl, "getMinimumBalanceForRentExemption", [
+        len,
+        { commitment },
+      ]);
+      assert.ok(
+        typeof val === "number" && Number.isSafeInteger(val) && val > 0,
+        `Invalid getMinimumBalanceForRentExemption(${len}): ${String(val)}`
+      );
+      return BigInt(val);
+    })
+  );
+  return {
+    zeroByteRent,
+    mintRent,
+    ataRent,
+    escrowRent,
+    splTotalRent: escrowRent + ataRent,
+  };
 }
 
 async function getAccountRaw(rpcUrl, pubkeyB58, commitment = "confirmed") {
@@ -621,6 +643,7 @@ async function runScenarioA({
   alice,
   swapCliBin,
   cliEnv,
+  rentProfile,
 }) {
   logStep("Scenario (a): Native SOL InitLock -> swap-cli sol tick -> Claim -> swap-cli sol tick -> Close");
   const dirA = path.join(tmpDir, "scenario-a");
@@ -1096,8 +1119,8 @@ async function runScenarioA({
   const bobBalAfterClose = await getBalance(rpc1, bob.pubkey, "confirmed");
   assert.strictEqual(
     bobBalAfterClose - bobBalBeforeClose + BigInt(closeMetrics.feeLamports),
-    ESCROW_RENT_LAMPORTS,
-    "Bob did not reclaim 100% of Native escrow rent"
+    rentProfile.escrowRent,
+    `Bob did not reclaim 100% of Native escrow rent (${rentProfile.escrowRent} lamports)`
   );
   assert.strictEqual(await getAccountRaw(rpc1, escrowPdaB58, "confirmed"), null);
 
@@ -1105,7 +1128,7 @@ async function runScenarioA({
     lockId: lockIdHex,
     escrowPda: escrowPdaB58,
     swapCli: swapCliReport,
-    rentReclaimedLamports: Number(ESCROW_RENT_LAMPORTS),
+    rentReclaimedLamports: Number(rentProfile.escrowRent),
     txs: {
       initLock: {
         signature: lockMetrics.signature,
@@ -1136,6 +1159,7 @@ async function runScenarioB({
   payer,
   bob,
   alice,
+  rentProfile,
 }) {
   logStep("Scenario (b): Native SOL pre-funded escrow_pda -> InitLock -> 0x6038 -> 0x6037 -> Refund --and-close");
   const dirB = path.join(tmpDir, "scenario-b");
@@ -1163,10 +1187,32 @@ async function runScenarioB({
   const { pubkey: escrowPdaBuf } = deriveEscrowPda(programIdBuf, lockId);
   const escrowPdaB58 = encodePubkey(escrowPdaBuf);
 
-  // Attempt 100_000 lamports standalone transfer; if Agave SVM enforces 0-byte rent-exemption floor
-  // (890_880 lamports) with InsufficientFundsForRent, pre-fund 900_000 lamports (< ESCROW_RENT_LAMPORTS
-  // 2_477_760) which exercises the exact same pre-funded Transfer+Allocate+Assign path cleanly.
-  let preFundLamports = 100_000n;
+  // Attempt a sub-zero-byte-rent standalone transfer first; if Agave SVM enforces the live
+  // 0-byte rent-exemption floor (`rentProfile.zeroByteRent`) with InsufficientFundsForRent,
+  // fall back to a value strictly in `[zeroByteRent, escrowRent)` so `expectedRentTopup =
+  // escrowRent - preFundLamports` is strictly positive on both Agave 4.4.2 and >= 4.5.0 (SIMD-0437).
+  let preFundLamports =
+    100_000n < rentProfile.zeroByteRent
+      ? 100_000n
+      : rentProfile.zeroByteRent > 1n
+        ? rentProfile.zeroByteRent / 2n
+        : 1n;
+  const preferredFallback = rentProfile.zeroByteRent + 10_000n;
+  const maxSafeFallback =
+    rentProfile.escrowRent > 10_000n
+      ? rentProfile.escrowRent - 10_000n
+      : rentProfile.escrowRent - 1n;
+  const fallbackPreFund =
+    preferredFallback <= maxSafeFallback
+      ? preferredFallback
+      : maxSafeFallback >= rentProfile.zeroByteRent
+        ? maxSafeFallback
+        : rentProfile.zeroByteRent;
+  assert.ok(
+    fallbackPreFund >= rentProfile.zeroByteRent && fallbackPreFund < rentProfile.escrowRent,
+    `Invalid fallbackPreFund=${fallbackPreFund} for zeroByteRent=${rentProfile.zeroByteRent}, escrowRent=${rentProfile.escrowRent}`
+  );
+
   let prefund100kRejectedReason = null;
   try {
     await sendRawTx(rpc1, {
@@ -1182,7 +1228,7 @@ async function runScenarioB({
     });
   } catch (err) {
     prefund100kRejectedReason = err.message;
-    preFundLamports = 900_000n;
+    preFundLamports = fallbackPreFund;
     await sendRawTx(rpc1, {
       feePayerKp: payer.kp,
       signers: [payer.kp],
@@ -1233,7 +1279,8 @@ async function runScenarioB({
   const lockMetrics = await getTxMetrics(rpc1, lockRes.signature, programIdB58);
   const bobPostLock = await getBalance(rpc1, bob.pubkey, "confirmed");
 
-  const expectedRentTopup = ESCROW_RENT_LAMPORTS - preFundLamports;
+  const expectedRentTopup = rentProfile.escrowRent - preFundLamports;
+  assert.ok(expectedRentTopup > 0n, `expected positive rent top-up, got ${expectedRentTopup}`);
   assert.strictEqual(
     bobPreLock - bobPostLock - BigInt(lockMetrics.feeLamports),
     amount + expectedRentTopup,
@@ -1370,7 +1417,7 @@ async function runScenarioB({
     lowCuVmComputeBudgetError: lowCuErr.err,
     wrongSecretError: wrongSecretErr.codeHex,
     prematureRefundError: prematureRefundErr.codeHex,
-    reclaimedTotalLamports: Number(amount + ESCROW_RENT_LAMPORTS),
+    reclaimedTotalLamports: Number(amount + rentProfile.escrowRent),
     txs: {
       initLock: {
         signature: lockMetrics.signature,
@@ -1400,6 +1447,7 @@ async function runScenarioC({
   alice,
   bobUsdcAtaB58,
   bobUsdcAtaBuf,
+  rentProfile,
 }) {
   logStep("Scenario (c): SPL USDC InitLock -> 1u dust -> auto-ATA readonly Claim -> Close");
   const dirC = path.join(tmpDir, "scenario-c");
@@ -1531,7 +1579,7 @@ async function runScenarioC({
   assert.ok(aliceTaAfter, "Alice USDC ATA should exist after auto-ATA Claim");
   assert.strictEqual(aliceTaAfter.amount, amount + 1n, "Alice must receive principal + 1 dust");
   assert.strictEqual(await getAccountRaw(rpc1, vaultPdaB58, "confirmed"), null);
-  assert.strictEqual(await getBalance(rpc1, escrowPdaB58, "confirmed"), SPL_TOTAL_RENT_LAMPORTS);
+  assert.strictEqual(await getBalance(rpc1, escrowPdaB58, "confirmed"), rentProfile.splTotalRent);
 
   const bobSolBeforeClose = await getBalance(rpc1, bob.pubkey, "confirmed");
   const { result: closeRes } = await runLiveCli([
@@ -1560,8 +1608,8 @@ async function runScenarioC({
   const bobSolAfterClose = await getBalance(rpc1, bob.pubkey, "confirmed");
   assert.strictEqual(
     bobSolAfterClose - bobSolBeforeClose + BigInt(closeMetrics.feeLamports),
-    SPL_TOTAL_RENT_LAMPORTS,
-    "Bob SPL Close must reclaim all 4,517,040 lamports (escrow + vault rent)"
+    rentProfile.splTotalRent,
+    `Bob SPL Close must reclaim all ${rentProfile.splTotalRent} lamports (escrow + vault rent)`
   );
   assert.strictEqual(await getAccountRaw(rpc1, escrowPdaB58, "confirmed"), null);
 
@@ -1576,7 +1624,7 @@ async function runScenarioC({
     aliceReceivedMicroUsdc: Number(aliceTaAfter.amount),
     receiverReadonlySignerVerified: true,
     autoCreateAtaVerified: true,
-    escrowPlusVaultRentReclaimedLamports: Number(SPL_TOTAL_RENT_LAMPORTS),
+    escrowPlusVaultRentReclaimedLamports: Number(rentProfile.splTotalRent),
     txs: {
       initLock: {
         signature: lockMetrics.signature,
@@ -1875,7 +1923,7 @@ async function main() {
       JSON.stringify({
         pubkey: DEVNET_USDC_MINT_B58,
         account: {
-          lamports: SPL_MINT_RENT_LAMPORTS,
+          lamports: GENESIS_SPL_MINT_LAMPORTS,
           data: [mintData.toString("base64"), "base64"],
           owner: SPL_TOKEN_PROGRAM_ID_B58,
           executable: false,
@@ -1996,7 +2044,14 @@ async function main() {
 
     await waitForValidator(rpc1, validatorState);
     const genesisHash = await rpcCall(rpc1, "getGenesisHash", []);
-    logStep(`Validator ready, genesisHash=${genesisHash}`);
+    const rentProfile = await getClusterRentProfile(rpc1, "confirmed");
+    assert.ok(
+      BigInt(GENESIS_SPL_MINT_LAMPORTS) >= rentProfile.mintRent,
+      `Genesis USDC mint lamports (${GENESIS_SPL_MINT_LAMPORTS}) below live cluster 82B rent (${rentProfile.mintRent})`
+    );
+    logStep(
+      `Validator ready, genesisHash=${genesisHash}, rent(0B=${rentProfile.zeroByteRent}, 82B=${rentProfile.mintRent}, 165B=${rentProfile.ataRent}, 228B=${rentProfile.escrowRent})`
+    );
 
     // Airdrop SOL to Payer, Bob, Alice, MintAuthority.
     const airdrops = [
@@ -2156,6 +2211,7 @@ async function main() {
       alice,
       swapCliBin: opts.swapCli,
       cliEnv,
+      rentProfile,
     });
     const scenarioB = await runScenarioB({
       tmpDir,
@@ -2167,6 +2223,7 @@ async function main() {
       payer,
       bob,
       alice,
+      rentProfile,
     });
     const scenarioC = await runScenarioC({
       tmpDir,
@@ -2180,6 +2237,7 @@ async function main() {
       alice,
       bobUsdcAtaB58,
       bobUsdcAtaBuf,
+      rentProfile,
     });
     const scenarioD = await runScenarioD({
       rpc1,
@@ -2208,6 +2266,13 @@ async function main() {
       cluster: "solana-test-validator",
       genesisHash,
       endpoints: [rpc1, rpc2],
+      rentProfile: {
+        zeroByteRent: Number(rentProfile.zeroByteRent),
+        mintRent: Number(rentProfile.mintRent),
+        ataRent: Number(rentProfile.ataRent),
+        escrowRent: Number(rentProfile.escrowRent),
+        splTotalRent: Number(rentProfile.splTotalRent),
+      },
       deploy: deployStatus,
       computeUnits: {
         native: {

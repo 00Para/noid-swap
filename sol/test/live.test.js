@@ -148,6 +148,7 @@ class MockDualCluster {
     slot = 300_000_000,
     blockTime = 1_750_000_000,
     freezeAuthority = FREEZE_AUTH_KP.publicKey32,
+    rentProfile = null,
   } = {}) {
     this.cluster = cluster;
     this.genesisHash = {
@@ -157,6 +158,14 @@ class MockDualCluster {
     this.slot = { [RPC_A]: slot, [RPC_B]: slot };
     this.blockHeight = { [RPC_A]: 280_000_000, [RPC_B]: 280_000_000 };
     this.blockTime = { [RPC_A]: blockTime, [RPC_B]: blockTime };
+    const defaultRent = {
+      0: Number(SOLANA_RENT_EXEMPT_ZERO_BYTES),
+      165: Number(VAULT_RENT_LAMPORTS),
+      228: Number(ESCROW_RENT_LAMPORTS),
+      ...(rentProfile || {}),
+    };
+    this.rentA = new Map(Object.entries(defaultRent).map(([k, v]) => [Number(k), Number(v)]));
+    this.rentB = new Map(Object.entries(defaultRent).map(([k, v]) => [Number(k), Number(v)]));
     this.accountsA = new Map();
     this.accountsB = new Map();
     this.balancesA = new Map();
@@ -219,6 +228,16 @@ class MockDualCluster {
     const n = typeof lamports === "bigint" ? Number(lamports) : lamports;
     this.balancesA.set(pubkeyB58, n);
     this.balancesB.set(pubkeyB58, n);
+  }
+
+  setRentProfile(profile, endpoint = null) {
+    const entries = Object.entries(profile).map(([k, v]) => [Number(k), Number(v)]);
+    if (!endpoint || endpoint === RPC_A) {
+      for (const [k, v] of entries) this.rentA.set(k, v);
+    }
+    if (!endpoint || endpoint === RPC_B) {
+      for (const [k, v] of entries) this.rentB.set(k, v);
+    }
   }
 
   setSplTokenAccount(
@@ -327,6 +346,14 @@ class MockDualCluster {
           const map = url === RPC_A ? this.balancesA : this.balancesB;
           const val = map.has(pk) ? map.get(pk) : 0;
           return respond({ context: { slot: this.slot[url] }, value: val });
+        }
+        case "getMinimumBalanceForRentExemption": {
+          const dataLen = req.params[0];
+          const map = url === RPC_A ? this.rentA : this.rentB;
+          if (!map.has(dataLen)) {
+            return respondErr(-32602, `Unexpected rent dataLen in mock: ${String(dataLen)}`);
+          }
+          return respond(map.get(dataLen));
         }
         case "getAccountInfo": {
           const pk = req.params[0];
@@ -1739,6 +1766,58 @@ test("30. claim Native SOL refuses < 890,880 lamports for zero-balance receiver 
   );
   assert.equal(cUnderfundedEscrow.methodCount("simulateTransaction"), 0);
   assert.equal(cUnderfundedEscrow.methodCount("sendTransaction"), 0);
+
+  // SIMD-0437 (built on SIMD-0194) Step 3 rent-reduced cluster
+  // (`lamports_per_byte = 2,575`: 0B=329,600, 165B=754,475, 228B=916,700):
+  // claim MUST succeed when escrow_pda.lamports === amount + lock.rentLamports AND live escrow rent matches,
+  // and refuse rentLamports === 0!
+  const cSimd437 = new MockDualCluster({
+    cluster: "devnet",
+    blockTime: 1_750_000_000,
+    rentProfile: { 0: 329_600, 165: 754_475, 228: 916_700 },
+  });
+  const reducedRent = 916_700n;
+  const { lockIdHex: simdId } = cSimd437.setEscrowLock(
+    {
+      status: LockStatus.Open,
+      sender: SENDER_KP.publicKey32,
+      receiver: RECEIVER_KP.publicKey32,
+      mint: NATIVE_SOL_MINT,
+      amount: 5_000_000n,
+      lockAddr: TEST_LOCK_ADDR,
+      timelock: 1_750_003_600n,
+      rentLamports: reducedRent,
+    },
+    { lamports: Number(5_000_000n + reducedRent) }
+  );
+  const { result: simdClaim } = await runWithMock(
+    ["claim", "--key", recvKey, "--program-id", PROGRAM_ID_B58, "--lock-id", simdId, "--secret-file", secretFile, "--send"],
+    cSimd437
+  );
+  assert.equal(simdClaim.confirmed, true);
+
+  const cZeroRent = new MockDualCluster({ cluster: "devnet", blockTime: 1_750_000_000 });
+  const { lockIdHex: zeroRentId } = cZeroRent.setEscrowLock(
+    {
+      status: LockStatus.Open,
+      sender: SENDER_KP.publicKey32,
+      receiver: RECEIVER_KP.publicKey32,
+      mint: NATIVE_SOL_MINT,
+      amount: 5_000_000n,
+      lockAddr: TEST_LOCK_ADDR,
+      timelock: 1_750_003_600n,
+      rentLamports: 0n,
+    },
+    { lamports: Number(5_000_000n + ESCROW_RENT_LAMPORTS) }
+  );
+  await assert.rejects(
+    () =>
+      runWithMock(
+        ["claim", "--key", recvKey, "--program-id", PROGRAM_ID_B58, "--lock-id", zeroRentId, "--secret-file", secretFile, "--send"],
+        cZeroRent
+      ),
+    /escrow_pda lamports.*refusing before revealing secret/i
+  );
 });
 
 test("31. claim --send blockhash-refresh + priority-fee retry recovers on BlockhashNotFound", async () => {
@@ -4458,6 +4537,9 @@ test("58. Cross-language integration (Rust swap-cli sol <-> Node live.js): Devne
         calls.push({ method: "getAccountInfo", result: { context: { slot }, value: mintResp } });
       }
       calls.push({ method: "getBalance", result: { context: { slot }, value: receiverBalance } });
+      calls.push({ method: "getMinimumBalanceForRentExemption", result: Number(SOLANA_RENT_EXEMPT_ZERO_BYTES) });
+      calls.push({ method: "getMinimumBalanceForRentExemption", result: Number(VAULT_RENT_LAMPORTS) });
+      calls.push({ method: "getMinimumBalanceForRentExemption", result: Number(ESCROW_RENT_LAMPORTS) });
       return { description: `cross-lang ${asset} fixture`, calls };
     };
     const writeDualNoidObs = (tag, tip, observedAt) => {
@@ -5252,5 +5334,305 @@ test("60. --genesis-hash is strictly forbidden on mainnet-beta/sol-mainnet and v
       () => runWithMock(["status", "--swap", swPath, "--genesis-hash", wrongGenesis], devCluster),
       /genesis hash mismatch/i
     );
+  }
+});
+
+test("61. HIGH-1 & MEDIUM-1: dynamic dual-RPC cluster rent on SIMD-0437 Step 3 (0B=329,600, 165B=754,475, 228B=916,700) and rent-increase refusal before revealing secret", async () => {
+  const dir = makeTmpDir();
+  const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
+  const recvKey = writeKeyFile(dir, "recv.json", RECEIVER_KP);
+  const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
+  const SIMD_0437_STEP3 = { 0: 329_600, 165: 754_475, 228: 916_700 };
+  const timelock = 1_750_003_600n;
+
+  // 1. Native SOL lock & claim on SIMD-0437 with 500,000 lamports to a 0-balance receiver
+  //    (500,000 >= 329,600 succeeds; 329,599 < 329,600 refused!).
+  const cNative = new MockDualCluster({
+    cluster: "devnet",
+    blockTime: 1_750_000_000,
+    rentProfile: SIMD_0437_STEP3,
+  });
+  cNative.setBalance(RECEIVER_B58, 0n);
+  cNative.setBalance(SENDER_B58, 2_000_000n); // 500k + 916,700 + ~5,508 = 1,422,208 -> rem ~577,792 >= 329,600!
+
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "lock",
+          "--key", senderKey,
+          "--program-id", PROGRAM_ID_B58,
+          "--receiver", RECEIVER_B58,
+          "--asset", "sol",
+          "--amount-units", "329599",
+          "--lock-addr", TEST_LOCK_ADDR.toString("hex"),
+          "--timelock", timelock.toString(),
+        ],
+        cNative
+      ),
+    /Native SOL amount < 329600 lamports/i
+  );
+
+  const { result: natLock } = await runWithMock(
+    [
+      "lock",
+      "--key", senderKey,
+      "--program-id", PROGRAM_ID_B58,
+      "--receiver", RECEIVER_B58,
+      "--asset", "sol",
+      "--amount-units", "500000",
+      "--lock-addr", TEST_LOCK_ADDR.toString("hex"),
+      "--timelock", timelock.toString(),
+      "--send",
+    ],
+    cNative
+  );
+  assert.equal(natLock.confirmed, true);
+
+  // Low-SOL fee-payer (500,000 lamports = 0.0005 SOL) succeeds for claim, refund, and close!
+  const { lockIdHex: natLockId } = cNative.setEscrowLock(
+    {
+      status: LockStatus.Open,
+      sender: SENDER_KP.publicKey32,
+      receiver: RECEIVER_KP.publicKey32,
+      mint: NATIVE_SOL_MINT,
+      amount: 500_000n,
+      lockAddr: TEST_LOCK_ADDR,
+      timelock,
+      rentLamports: 916_700n,
+    },
+    { lamports: 500_000 + 916_700 }
+  );
+  cNative.setBalance(RECEIVER_B58, 500_000n);
+  const { result: lowSolClaim } = await runWithMock(
+    [
+      "claim",
+      "--key", recvKey,
+      "--program-id", PROGRAM_ID_B58,
+      "--lock-id", natLockId,
+      "--secret-file", secretFile,
+      "--send",
+    ],
+    cNative
+  );
+  assert.equal(lowSolClaim.confirmed, true);
+
+  // Low-SOL fee-payer (500,000 lamports) refund past timelock succeeds!
+  const cLowRefund = new MockDualCluster({
+    cluster: "devnet",
+    blockTime: Number(timelock) + 10,
+    rentProfile: SIMD_0437_STEP3,
+  });
+  cLowRefund.setBalance(SENDER_B58, 500_000n);
+  const { lockIdHex: lowRefId } = cLowRefund.setEscrowLock(
+    {
+      status: LockStatus.Open,
+      sender: SENDER_KP.publicKey32,
+      receiver: RECEIVER_KP.publicKey32,
+      mint: NATIVE_SOL_MINT,
+      amount: 500_000n,
+      lockAddr: TEST_LOCK_ADDR,
+      timelock,
+      rentLamports: 916_700n,
+    },
+    { lamports: 500_000 + 916_700 }
+  );
+  const { result: lowSolRefund } = await runWithMock(
+    ["refund", "--key", senderKey, "--program-id", PROGRAM_ID_B58, "--lock-id", lowRefId, "--send"],
+    cLowRefund
+  );
+  assert.equal(lowSolRefund.confirmed, true);
+
+  // Low-SOL fee-payer (500,000 lamports) close on Claimed lock succeeds!
+  const cLowClose = new MockDualCluster({
+    cluster: "devnet",
+    blockTime: 1_750_000_000,
+    rentProfile: SIMD_0437_STEP3,
+  });
+  cLowClose.setBalance(SENDER_B58, 500_000n);
+  const { lockIdHex: lowCloseId } = cLowClose.setEscrowLock(
+    {
+      status: LockStatus.Claimed,
+      sender: SENDER_KP.publicKey32,
+      receiver: RECEIVER_KP.publicKey32,
+      mint: NATIVE_SOL_MINT,
+      amount: 500_000n,
+      lockAddr: TEST_LOCK_ADDR,
+      timelock,
+      rentLamports: 916_700n,
+      revealedSecret: TEST_SECRET,
+    },
+    { lamports: 916_700 }
+  );
+  const { result: lowSolClose } = await runWithMock(
+    ["close", "--key", senderKey, "--program-id", PROGRAM_ID_B58, "--lock-id", lowCloseId, "--send"],
+    cLowClose
+  );
+  assert.equal(lowSolClose.confirmed, true);
+
+  // 2. SPL USDC lock with 0.003 SOL (3,000,000 lamports) wallet succeeds under SIMD-0437!
+  //    (escrowRent 916,700 + ataRent 754,475 + fee ~5,508 = ~1,676,683 -> post-tx ~1,323,317 >= 329,600)
+  const cSpl = new MockDualCluster({
+    cluster: "devnet",
+    blockTime: 1_750_000_000,
+    rentProfile: SIMD_0437_STEP3,
+  });
+  const senderUsdcAta = encodePubkey(
+    findAssociatedTokenAddressSync(SENDER_KP.publicKey32, DEVNET_USDC_MINT).pubkey
+  );
+  cSpl.setSplTokenAccount(senderUsdcAta, {
+    mint: DEVNET_USDC_MINT,
+    owner: SENDER_KP.publicKey32,
+    amount: 20_000_000n,
+  });
+  cSpl.setBalance(SENDER_B58, 3_000_000n); // 0.003 SOL (would have failed under legacy 4,517,040!)
+  const { result: splLock } = await runWithMock(
+    [
+      "lock",
+      "--key", senderKey,
+      "--program-id", PROGRAM_ID_B58,
+      "--receiver", RECEIVER_B58,
+      "--asset", "usdc",
+      "--amount-units", "5000000",
+      "--lock-addr", TEST_LOCK_ADDR.toString("hex"),
+      "--timelock", timelock.toString(),
+      "--send",
+    ],
+    cSpl
+  );
+  assert.equal(splLock.confirmed, true);
+
+  // 3. SPL USDC claim auto-ATA with 1,200,000 lamports (0.0012 SOL) wallet succeeds under SIMD-0437!
+  //    (ataRent 754,475 + fee ~6,750 = ~761,225 -> post-tx ~438,775 >= 329,600)
+  const splLockInfo = cSpl.setEscrowLock(
+    {
+      status: LockStatus.Open,
+      sender: SENDER_KP.publicKey32,
+      receiver: RECEIVER_KP.publicKey32,
+      mint: DEVNET_USDC_MINT,
+      amount: 5_000_000n,
+      lockAddr: TEST_LOCK_ADDR,
+      timelock,
+      rentLamports: 916_700n,
+    },
+    { lamports: 916_700 }
+  );
+  cSpl.setSplTokenAccount(splLockInfo.vaultPdaB58, {
+    mint: DEVNET_USDC_MINT,
+    owner: splLockInfo.escrowPda,
+    amount: 5_000_000n,
+  });
+  cSpl.setBalance(RECEIVER_B58, 1_200_000n); // 0.0012 SOL (would have failed under legacy 2,039,280!)
+  const { result: splClaimAutoAta } = await runWithMock(
+    [
+      "claim",
+      "--key", recvKey,
+      "--program-id", PROGRAM_ID_B58,
+      "--lock-id", splLockInfo.lockIdHex,
+      "--secret-file", secretFile,
+      "--send",
+    ],
+    cSpl
+  );
+  assert.equal(splClaimAutoAta.confirmed, true);
+  assert.equal(splClaimAutoAta.autoCreateAta, true);
+
+  // 4. Rent-increase refusal BEFORE revealing secret:
+  //    lock.rentLamports = 916,700, live.escrowRent = 2,477,760, escrow_pda.lamports = amount + 916,700
+  //    MUST refuse claim BEFORE sending/simulating (both unanimous AND split epoch-boundary RPCs)!
+  for (const mode of ["unanimous-increase", "dual-rpc-epoch-boundary"]) {
+    const cInc = new MockDualCluster({
+      cluster: "devnet",
+      blockTime: 1_750_000_000,
+      rentProfile: mode === "unanimous-increase" ? null : SIMD_0437_STEP3,
+    });
+    if (mode === "dual-rpc-epoch-boundary") {
+      // RPC_A reports 916,700 (SIMD-0437), RPC_B reports 2,477,760 (higher rent) -> conservative max = 2,477,760!
+      cInc.setRentProfile({ 0: 890_880, 165: 2_039_280, 228: 2_477_760 }, RPC_B);
+    }
+    const { lockIdHex: incId } = cInc.setEscrowLock(
+      {
+        status: LockStatus.Open,
+        sender: SENDER_KP.publicKey32,
+        receiver: RECEIVER_KP.publicKey32,
+        mint: NATIVE_SOL_MINT,
+        amount: 5_000_000n,
+        lockAddr: TEST_LOCK_ADDR,
+        timelock,
+        rentLamports: 916_700n,
+      },
+      { lamports: 5_000_000 + 916_700 }
+    );
+    await assert.rejects(
+      () =>
+        runWithMock(
+          [
+            "claim",
+            "--key", recvKey,
+            "--program-id", PROGRAM_ID_B58,
+            "--lock-id", incId,
+            "--secret-file", secretFile,
+            "--send",
+          ],
+          cInc
+        ),
+      /escrow_pda lamports.*liveEscrowRent=2477760.*refusing before revealing secret/i
+    );
+    assert.equal(cInc.methodCount("simulateTransaction"), 0, `${mode}: must not simulate`);
+    assert.equal(cInc.methodCount("sendTransaction"), 0, `${mode}: must not reveal secret`);
+  }
+});
+
+test("62. LOW-2: live.js scrubs unexpected keyed URL arguments and schemeless API keys in parseArgs, runCli, and CLI stderr", async () => {
+  // (a) Dropped --rpc before a keyed https:// or wss:// URL in parseArgs & runCli
+  const keyedHttp = "https://user:pass@rpc.example.com/v2/SUPERSECRET?api-key=LEAK123";
+  const keyedWss = "wss://user:pass@ws.example.com/v2/WSS_SECRET";
+  const schemeless = "rpc.helius.xyz/?api-key=LEAK456";
+
+  for (const badArg of [keyedHttp, keyedWss, schemeless]) {
+    assert.throws(
+      () => live.parseArgs(["status", badArg]),
+      (err) => {
+        assert.match(err.message, /unexpected argument/i);
+        for (const leak of ["SUPERSECRET", "LEAK123", "WSS_SECRET", "LEAK456", "user:pass", "api-key"]) {
+          assert.equal(err.message.includes(leak), false, `parseArgs leaked "${leak}": ${err.message}`);
+        }
+        return true;
+      }
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      live.runCli(["status", "--cluster", keyedHttp], {
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        env: {},
+      }),
+    (err) => {
+      assert.equal(err.message.includes("SUPERSECRET"), false);
+      assert.equal(err.message.includes("LEAK123"), false);
+      assert.equal(err.message.includes("user:pass"), false);
+      return true;
+    }
+  );
+
+  // (b) Real CLI subprocess stderr scrubbing when --rpc flag is dropped before a keyed URL
+  for (const cliArgs of [
+    ["status", keyedHttp],
+    ["status", keyedWss],
+    ["status", schemeless],
+    ["status", `--${keyedHttp}`],
+    [keyedHttp],
+  ]) {
+    const res = spawnSync(process.execPath, [LIVE_JS, ...cliArgs], { encoding: "utf8" });
+    assert.notEqual(res.status, 0);
+    for (const leak of ["SUPERSECRET", "LEAK123", "WSS_SECRET", "LEAK456", "user:pass", "api-key"]) {
+      assert.equal(
+        res.stderr.includes(leak),
+        false,
+        `live.js CLI stderr leaked "${leak}" for argv ${JSON.stringify(cliArgs)}: ${res.stderr}`
+      );
+    }
   }
 });

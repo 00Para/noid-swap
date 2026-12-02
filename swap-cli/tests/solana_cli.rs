@@ -15,7 +15,10 @@ use sol_htlc::crypto::{compute_lock_id, find_program_address};
 use sol_htlc::state::{LockAccount, LockStatus};
 use swap_cli::client::raw::verify_intent_bytes;
 use swap_cli::params::{RotationGuard, TRIAL_START_HEIGHT};
-use swap_cli::sol_params::{SolProfileName, DEVNET_GENESIS_HASH, ESCROW_RENT_LAMPORTS};
+use swap_cli::sol_params::{
+    SolProfileName, DEVNET_GENESIS_HASH, ESCROW_RENT_LAMPORTS, SOLANA_RENT_EXEMPT_ZERO_BYTES,
+    VAULT_RENT_LAMPORTS,
+};
 use swap_cli::sol_swapfile::{SolPhase, SolSwapFile};
 use swap_cli::solkey::pubkey_b58;
 use swap_cli::watch::sol::encode_base64;
@@ -130,6 +133,18 @@ fn make_sol_fixture_json(
     calls.push(json!({
         "method": "getBalance",
         "result": {"context": {"slot": slot}, "value": receiver_balance}
+    }));
+    calls.push(json!({
+        "method": "getMinimumBalanceForRentExemption",
+        "result": SOLANA_RENT_EXEMPT_ZERO_BYTES
+    }));
+    calls.push(json!({
+        "method": "getMinimumBalanceForRentExemption",
+        "result": VAULT_RENT_LAMPORTS
+    }));
+    calls.push(json!({
+        "method": "getMinimumBalanceForRentExemption",
+        "result": ESCROW_RENT_LAMPORTS
     }));
 
     json!({"description": "test sol fixture", "calls": calls})
@@ -1221,6 +1236,12 @@ fn spawn_sol_http_node_with_genesis(
             }
         }
         "getBalance" => Ok(json!({"context": {"slot": slot}, "value": receiver_balance})),
+        "getMinimumBalanceForRentExemption" => match params[0].as_u64() {
+            Some(0) => Ok(json!(SOLANA_RENT_EXEMPT_ZERO_BYTES)),
+            Some(165) => Ok(json!(VAULT_RENT_LAMPORTS)),
+            Some(228) => Ok(json!(ESCROW_RENT_LAMPORTS)),
+            other => Err(RpcError::Decode(format!("unexpected rent dataLen {other:?}"))),
+        },
         other => Err(RpcError::Remote {
             code: -32601,
             message: format!("Method not found: {other}"),
@@ -2614,6 +2635,9 @@ fn sol_tick_primary_failover_url_scrubbing_and_mainnet_fail_closed_checks() {
             sender_ta_account: swap_cli::watch::sol::QueriedAccount::NotQueried,
             mint_account: swap_cli::watch::sol::QueriedAccount::NotQueried,
             receiver_balance_lamports: Some(6_000_000),
+            live_zero_rent_lamports: Some(SOLANA_RENT_EXEMPT_ZERO_BYTES),
+            live_ata_rent_lamports: Some(VAULT_RENT_LAMPORTS),
+            live_escrow_rent_lamports: Some(ESCROW_RENT_LAMPORTS),
         },
         second: None,
         second_error: Some("primary RPC failed: connect error".into()),

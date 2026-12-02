@@ -41,6 +41,7 @@ const {
   createSolanaRpcClient,
   decodeStrictBase64,
   redactEndpointUrl,
+  scrubUrlText,
   validateCommitment,
 } = require("../src/rpc");
 
@@ -1245,6 +1246,19 @@ test("MEDIUM-3: strict dual-RPC distinctness & API-key URL redaction everywhere"
       return true;
     }
   );
+
+  // scrubUrlText ignores non-URL argv tokens (e.g. "devnet") so hostnames are never corrupted
+  const devnetUrl = "https://solana-devnet.api.onfinality.io/public?api-key=SUPERSECRET";
+  const scrubbed = scrubUrlText(
+    `RPC HTTP error from ${devnetUrl} (getAccountInfo): status 429`,
+    ["--cluster", "devnet", "--rpc", devnetUrl]
+  );
+  assert.equal(
+    scrubbed,
+    "RPC HTTP error from https://solana-devnet.api.onfinality.io (getAccountInfo): status 429"
+  );
+  assert.equal(scrubbed.includes("SUPERSECRET"), false);
+  assert.equal(scrubbed.includes("<invalid-endpoint-url>"), false);
 });
 
 test("MEDIUM-5: per-endpoint median + 150-sample cap prevents malicious RPC fee flooding hijack", async () => {
@@ -1733,4 +1747,110 @@ test("_rpcCall scrubs secret URL credentials on fetch throw, AbortError, respons
       return true;
     }
   );
+});
+
+test("getMinimumBalanceForRentExemption returns conservative dual-RPC max and fails closed on zero/invalid inputs", async () => {
+  // 1. Dual-RPC conservative max across SIMD-0437 epoch step boundary (RPC_A=916,700, RPC_B=2,477,760)
+  const boundaryClient = new SolanaDualRpcClient({
+    endpoints: [RPC_A, RPC_B],
+    cluster: "devnet",
+    fetchFn: makeMockFetch({
+      [RPC_A]: (m, p) => {
+        if (m === "getGenesisHash") return DEVNET_GENESIS_HASH;
+        if (m === "getMinimumBalanceForRentExemption") {
+          const map = { 0: 329_600, 165: 754_475, 228: 916_700 };
+          return map[p[0]];
+        }
+      },
+      [RPC_B]: (m, p) => {
+        if (m === "getGenesisHash") return DEVNET_GENESIS_HASH;
+        if (m === "getMinimumBalanceForRentExemption") {
+          const map = { 0: 890_880, 165: 2_039_280, 228: 2_477_760 };
+          return map[p[0]];
+        }
+      },
+    }),
+  });
+  assert.equal(await boundaryClient.getMinimumBalanceForRentExemption(0), 890_880n);
+  assert.equal(await boundaryClient.getMinimumBalanceForRentExemption(165), 2_039_280n);
+  assert.equal(await boundaryClient.getMinimumBalanceForRentExemption(228), 2_477_760n);
+
+  // 2. Unanimous SIMD-0437 Step 3 cluster (lamports_per_byte = 2,575)
+  const simdClient = new SolanaDualRpcClient({
+    endpoints: [RPC_A, RPC_B],
+    cluster: "devnet",
+    fetchFn: makeMockFetch({
+      [RPC_A]: (m, p) =>
+        m === "getGenesisHash"
+          ? DEVNET_GENESIS_HASH
+          : ({ 0: 329_600, 165: 754_475, 228: 916_700 })[p[0]],
+      [RPC_B]: (m, p) =>
+        m === "getGenesisHash"
+          ? DEVNET_GENESIS_HASH
+          : ({ 0: 329_600, 165: 754_475, 228: 916_700 })[p[0]],
+    }),
+  });
+  assert.equal(await simdClient.getMinimumBalanceForRentExemption(0), 329_600n);
+  assert.equal(await simdClient.getMinimumBalanceForRentExemption(165), 754_475n);
+  assert.equal(await simdClient.getMinimumBalanceForRentExemption(228), 916_700n);
+
+  // 3. Invalid dataLen rejected locally
+  for (const badLen of [-1, 1.5, 10_485_761, "228", NaN, null]) {
+    await assert.rejects(
+      () => simdClient.getMinimumBalanceForRentExemption(badLen),
+      /dataLen must be a non-negative safe integer/i
+    );
+  }
+
+  // 4. Zero, negative, float, string, or null response from any endpoint fails closed
+  for (const badVal of [0, -100, 916_700.5, "916700", null]) {
+    const badClient = new SolanaDualRpcClient({
+      endpoints: [RPC_A, RPC_B],
+      cluster: "devnet",
+      fetchFn: makeMockFetch({
+        [RPC_A]: (m) => (m === "getGenesisHash" ? DEVNET_GENESIS_HASH : 916_700),
+        [RPC_B]: (m) => (m === "getGenesisHash" ? DEVNET_GENESIS_HASH : badVal),
+      }),
+    });
+    await assert.rejects(
+      () => badClient.getMinimumBalanceForRentExemption(228),
+      /Invalid getMinimumBalanceForRentExemption/i
+    );
+  }
+});
+
+test("scrubUrlText defeats prefix-clobbering (https://, ://), handles non-HTTP schemes, and scrubs leaked query/userinfo", () => {
+  const secretUrl = "https://rpc.example.com/v2/SUPERSECRET?api-key=KEY999";
+
+  // 1. Prefix-clobbering regression: bare "https://" or "://" MUST NOT clobber full URLs!
+  const r1 = scrubUrlText(`connect failed to ${secretUrl}.`, ["https://", secretUrl]);
+  assert.equal(r1, "connect failed to https://rpc.example.com.");
+  assert.equal(r1.includes("SUPERSECRET"), false);
+  assert.equal(r1.includes("KEY999"), false);
+  assert.equal(r1.includes("<invalid-endpoint-url>"), false);
+
+  const r2 = scrubUrlText(`connect failed to ${secretUrl}`, ["://", secretUrl]);
+  assert.equal(r2, "connect failed to https://rpc.example.com");
+  assert.equal(r2.includes("SUPERSECRET"), false);
+  assert.equal(r2.includes("<invalid-endpoint-url>"), false);
+
+  // 2. Non-HTTP schemes (wss://, ws://) scrubbed cleanly even without rawUrls
+  const r3 = scrubUrlText("dial error wss://user:pass@rpc.example.com/v2/WSS_SECRET)");
+  assert.equal(r3, "dial error wss://rpc.example.com)");
+  assert.equal(r3.includes("WSS_SECRET"), false);
+  assert.equal(r3.includes("user:pass"), false);
+
+  // 3. Longest-first sorting when shorter prefix URL is also present
+  const r4 = scrubUrlText(`err ${secretUrl}`, ["https://rpc.example.com", secretUrl]);
+  assert.equal(r4, "err https://rpc.example.com");
+  assert.equal(r4.includes("SUPERSECRET"), false);
+
+  // 4. Verbatim query/userinfo fragment scrubbing without corrupting normal prose
+  const r5 = scrubUrlText(
+    "public / password check failed for user:pass@ with ?api-key=KEY999",
+    ["https://user:pass@rpc.example.com/public?api-key=KEY999"]
+  );
+  assert.equal(r5.includes("KEY999"), false);
+  assert.equal(r5.includes("user:pass@"), false);
+  assert.match(r5, /public \/ password check failed/);
 });

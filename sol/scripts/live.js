@@ -19,9 +19,11 @@
  *   - Asset allowlist (`sol`, `usdt`, `usdc`): pinned SPL Token v1 mints only (Token-2022 and
  *     arbitrary mints rejected; Devnet allows `sol` + Devnet `usdc` only — fails closed on USDT).
  *   - Public test-vector `lock_addr` refusal (all-zero + 4 published KAT digests).
- *   - Native SOL rent-exemption minimum floor (`890,880` lamports for 0-balance receiver),
- *     fee-payer post-tx rent-exemption floor (`assertFeePayerRentSafe`), and Native SOL
- *     `escrow_pda.lamports` solvency check before revealing `secret`.
+ *   - Dynamic dual-RPC cluster rent (`getMinimumBalanceForRentExemption` for `0`/`165`/`228` bytes,
+ *     conservative `max` across endpoints): enforces live Native SOL zero-balance receiver floor,
+ *     fee-payer post-tx rent-exemption floor (`assertFeePayerRentSafe`), SPL auto-ATA rent, and
+ *     Native SOL `escrow_pda.lamports >= amount + max(lock.rentLamports, liveEscrowRent)` solvency
+ *     check before revealing `secret`.
  *   - Durable nonce ban (audit INFO-1): refuses `--durable-nonce` / `--nonce-account` flags.
  *   - Secret hygiene: secret is NEVER accepted on argv (`--secret`, `--preimage`, `--s`, `--x`),
  *     NEVER accepted from TTY stdin, NEVER transmitted to any remote RPC during dry-run `claim`,
@@ -52,6 +54,7 @@ const {
   DEVNET_USDC_MINT,
   DEVNET_USDC_MINT_B58,
   ESCROW_RENT_LAMPORTS,
+  LOCK_ACCOUNT_SIZE,
   LOCK_STATUS_NAMES,
   LockStatus,
   MAINNET_GENESIS_HASH,
@@ -67,6 +70,7 @@ const {
   SOLANA_MAX_TX_BYTES,
   SOLANA_RENT_EXEMPT_ZERO_BYTES,
   SPL_TOKEN_2022_PROGRAM_ID,
+  SPL_TOKEN_ACCOUNT_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   SplAccountState,
@@ -93,6 +97,7 @@ const {
   keypairFromSolanaJson,
   poseidon2bAddrRaw,
   redactEndpointUrl,
+  scrubUrlText,
   signTransaction,
   validateCommitment,
 } = sol;
@@ -374,13 +379,108 @@ function parsePositiveI64Arg(name, raw) {
   return v;
 }
 
+function scrubSensitiveToken(tok) {
+  const s = String(tok);
+  if (!s.includes("://") && !s.includes("?") && !s.includes("@")) {
+    return s;
+  }
+  if (s.includes(",")) {
+    return s
+      .split(",")
+      .map((part) => scrubSensitiveToken(part.trim()))
+      .join(",");
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/\S/i.test(s)) {
+    return redactEndpointUrl(s);
+  }
+  if (s.includes("://")) {
+    const scrubbed = scrubUrlText(s);
+    if (!scrubbed.includes("?") && !scrubbed.includes("@")) {
+      return scrubbed;
+    }
+    return "<redacted-url>";
+  }
+  try {
+    const u = new URL(`https://${s}`);
+    if (u.host && !u.host.includes("?") && !u.host.includes("@")) {
+      return `${u.host}/<redacted>`;
+    }
+  } catch {
+    // Fall through to generic redaction.
+  }
+  return "<redacted-url>";
+}
+
+function extractCandidateUrls(argv) {
+  if (!Array.isArray(argv)) return [];
+  const out = [];
+  const addValue = (val) => {
+    if (typeof val !== "string") return;
+    for (const part of val.split(",")) {
+      const item = part.trim();
+      if (!item) continue;
+      if (item.includes("://") || item.includes("?") || item.includes("@")) {
+        out.push(item);
+      }
+    }
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (typeof tok !== "string") continue;
+    if (tok.startsWith("--rpc=")) {
+      addValue(tok.slice("--rpc=".length));
+    } else if (tok.startsWith("--rpc-2=")) {
+      addValue(tok.slice("--rpc-2=".length));
+    } else if (tok.startsWith("--rpc-fallback=")) {
+      addValue(tok.slice("--rpc-fallback=".length));
+    } else if (tok === "--rpc" || tok === "--rpc-2" || tok === "--rpc-fallback") {
+      if (i + 1 < argv.length && typeof argv[i + 1] === "string") {
+        addValue(argv[i + 1]);
+      }
+    } else {
+      if (tok.startsWith("--")) {
+        const eq = tok.indexOf("=");
+        if (eq >= 0) {
+          addValue(tok.slice(eq + 1));
+        }
+      }
+      addValue(tok);
+    }
+  }
+  return out;
+}
+
+function scrubCliErrorText(msg, argv = []) {
+  const candidates = extractCandidateUrls(argv);
+  let out = scrubUrlText(msg, candidates);
+  if (candidates.length > 0) {
+    const schemeless = Array.from(
+      new Set(
+        candidates.filter(
+          (raw) =>
+            typeof raw === "string" &&
+            raw.length >= 4 &&
+            !raw.includes("://") &&
+            (raw.includes("?") || raw.includes("@"))
+        )
+      )
+    ).sort((a, b) => b.length - a.length);
+    for (const raw of schemeless) {
+      out = out.split(raw).join(scrubSensitiveToken(raw));
+    }
+  }
+  return out;
+}
+
 function normalizeCluster(rawCluster, env = {}) {
   const c = String(rawCluster !== undefined ? rawCluster : env.SOL_CLUSTER || DEFAULT_CLUSTER)
     .trim()
     .toLowerCase();
   if (c === "devnet") return "devnet";
   if (c === "mainnet-beta" || c === "mainnet") return "mainnet-beta";
-  throw new UserError(`unsupported --cluster "${c}": expected "devnet" or "mainnet-beta"`);
+  throw new UserError(
+    `unsupported --cluster "${scrubSensitiveToken(c)}": expected "devnet" or "mainnet-beta"`
+  );
 }
 
 function resolveCommitment(cluster, rawCommitment, warnings = null) {
@@ -1385,22 +1485,57 @@ function estimateTxFeeLamports(computeUnits, priorityFeeMicroLamports, numSigner
 }
 
 /**
+ * Query live cluster rent-exemption floors for 0-byte System accounts, 165-byte SPL Token v1
+ * accounts (vault/ATA), and 228-byte `LockAccount` escrows across all configured RPCs
+ * (taking the conservative `max` per size via `getMinimumBalanceForRentExemption`).
+ */
+async function getClusterRentProfile(client, { commitment = "finalized" } = {}) {
+  const [zeroByteRent, ataRent, escrowRent] = await Promise.all([
+    client.getMinimumBalanceForRentExemption(0, { commitment }),
+    client.getMinimumBalanceForRentExemption(SPL_TOKEN_ACCOUNT_SIZE, { commitment }),
+    client.getMinimumBalanceForRentExemption(LOCK_ACCOUNT_SIZE, { commitment }),
+  ]);
+  if (
+    typeof zeroByteRent !== "bigint" ||
+    zeroByteRent <= 0n ||
+    typeof ataRent !== "bigint" ||
+    ataRent <= 0n ||
+    typeof escrowRent !== "bigint" ||
+    escrowRent <= 0n
+  ) {
+    throw new UserError(
+      `invalid cluster rent profile returned by RPC (0B=${String(zeroByteRent)}, 165B=${String(ataRent)}, 228B=${String(escrowRent)})`
+    );
+  }
+  return { zeroByteRent, ataRent, escrowRent };
+}
+
+/**
  * Enforce Solana's two-phase fee-payer rent-exemption rules BEFORE signing/broadcasting:
  * 1. `validate_fee_payer` deducts `feeLamports` BEFORE instruction execution:
- *    `balance >= feeLamports` AND `(balance - feeLamports === 0n || balance - feeLamports >= 890,880n)`.
+ *    `balance >= feeLamports` AND `(balance - feeLamports === 0n || balance - feeLamports >= zeroByteRent)`.
  * 2. Post-transaction rent check after spending `spendLamports`:
- *    `balance >= spendLamports + feeLamports` AND `(rem === 0n || rem >= 890,880n)`.
+ *    `balance >= spendLamports + feeLamports` AND `(rem === 0n || rem >= zeroByteRent)`.
  */
-function assertFeePayerRentSafe(balance, spendLamports, feeLamports, label) {
+function assertFeePayerRentSafe(
+  balance,
+  spendLamports,
+  feeLamports,
+  label,
+  zeroByteRent = SOLANA_RENT_EXEMPT_ZERO_BYTES
+) {
+  if (typeof zeroByteRent !== "bigint" || zeroByteRent <= 0n) {
+    throw new UserError(`invalid zero-byte rent-exemption minimum: ${String(zeroByteRent)}`);
+  }
   if (balance < feeLamports) {
     throw new UserError(
       `insufficient ${label} SOL balance for tx fee: have ${balance} lamports, need at least ${feeLamports}`
     );
   }
   const afterFee = balance - feeLamports;
-  if (afterFee !== 0n && afterFee < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+  if (afterFee !== 0n && afterFee < zeroByteRent) {
     throw new UserError(
-      `${label} post-fee SOL balance (${afterFee} lamports) is below rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports (Solana validate_fee_payer would reject the transaction)`
+      `${label} post-fee SOL balance (${afterFee} lamports) is below rent-exemption minimum ${zeroByteRent} lamports (Solana validate_fee_payer would reject the transaction)`
     );
   }
   const totalNeeded = spendLamports + feeLamports;
@@ -1410,9 +1545,9 @@ function assertFeePayerRentSafe(balance, spendLamports, feeLamports, label) {
     );
   }
   const rem = balance - totalNeeded;
-  if (rem !== 0n && rem < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+  if (rem !== 0n && rem < zeroByteRent) {
     throw new UserError(
-      `${label} post-tx SOL balance (${rem} lamports) is below rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports (Solana rent-exemption check would reject the transaction)`
+      `${label} post-tx SOL balance (${rem} lamports) is below rent-exemption minimum ${zeroByteRent} lamports (Solana rent-exemption check would reject the transaction)`
     );
   }
 }
@@ -2923,15 +3058,12 @@ async function lock(ctx, rawArgs) {
     let mintFreezeAuthority = null;
     const priorityAccounts = [programIdB58, escrowPdaB58];
 
-    const feeChoice = await resolveInitialPriorityFee(
-      client,
-      explicitPriorityFee,
-      maxPriorityFee,
-      priorityAccounts
-    );
+    const [feeChoice, senderSol, rentProfile] = await Promise.all([
+      resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, priorityAccounts),
+      client.getBalance(senderB58, { commitment }),
+      getClusterRentProfile(client, { commitment }),
+    ]);
     const estFee = estimateTxFeeLamports(DEFAULT_LOCK_CU_ESTIMATE, feeChoice.microLamports, 1);
-
-    const senderSol = await client.getBalance(senderB58, { commitment });
 
     if (assetInfo.isNative) {
       const [receiverSol, receiverAcctInfo] = await Promise.all([
@@ -2943,21 +3075,22 @@ async function lock(ctx, rawArgs) {
           `refusing executable account ${receiverB58} as Native SOL receiver (program accounts cannot receive SOL via HTLC Claim)`
         );
       }
-      if (receiverSol.lamports === 0n && amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      if (receiverSol.lamports === 0n && amount < rentProfile.zeroByteRent) {
         throw new UserError(
-          `Native SOL amount < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports for zero-balance receiver ${receiverB58} (got ${amount}); Claim would fail Solana rent-exemption rules`
+          `Native SOL amount < ${rentProfile.zeroByteRent} lamports for zero-balance receiver ${receiverB58} (got ${amount}); Claim would fail Solana rent-exemption rules`
         );
       }
-      if (receiverSol.lamports + amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      if (receiverSol.lamports + amount < rentProfile.zeroByteRent) {
         throw new UserError(
-          `receiver post-claim SOL balance (${receiverSol.lamports + amount}) would be below Solana rent-exemption minimum ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports`
+          `receiver post-claim SOL balance (${receiverSol.lamports + amount}) would be below Solana rent-exemption minimum ${rentProfile.zeroByteRent} lamports`
         );
       }
       assertFeePayerRentSafe(
         senderSol.lamports,
-        amount + ESCROW_RENT_LAMPORTS,
+        amount + rentProfile.escrowRent,
         estFee,
-        "sender"
+        "sender",
+        rentProfile.zeroByteRent
       );
     } else {
       const derivedAta = findAssociatedTokenAddressSync(senderBuf, assetInfo.mint).pubkey;
@@ -3015,9 +3148,10 @@ async function lock(ctx, rawArgs) {
 
       assertFeePayerRentSafe(
         senderSol.lamports,
-        ESCROW_RENT_LAMPORTS + VAULT_RENT_LAMPORTS,
+        rentProfile.escrowRent + rentProfile.ataRent,
         estFee,
-        "sender"
+        "sender",
+        rentProfile.zeroByteRent
       );
     }
 
@@ -3302,37 +3436,50 @@ async function claim(ctx, rawArgs) {
     let stablecoinIssuerFreezeRisk = false;
     let mintFreezeAuthority = null;
 
-    const feePayerSol = await client.getBalance(feePayerB58, { commitment });
+    const [feePayerSol, rentProfile] = await Promise.all([
+      client.getBalance(feePayerB58, { commitment }),
+      getClusterRentProfile(client, { commitment }),
+    ]);
 
     if (lock.isNative) {
       if (args.receiverAta !== undefined) {
         throw new UserError("--receiver-ata must not be provided for Native SOL claim");
       }
       // Pre-reveal escrow_pda lamport solvency check!
-      if (
-        lock.lamports < lock.amount + lock.rentLamports ||
-        lock.lamports < lock.amount + ESCROW_RENT_LAMPORTS
-      ) {
+      // Require strictly positive on-chain `lock.rentLamports` AND
+      // `escrow_pda.lamports >= lock.amount + max(lock.rentLamports, live.escrowRent)`.
+      // This honors SIMD-0437 (built on SIMD-0194) rent-reduced clusters (e.g. Solana
+      // Devnet 4.5.0-beta.0 Step 3 = 916,700 lamports) while ALSO refusing before revealing
+      // `secret` if cluster rent increased after InitLock or a mutable program wrote a low rent.
+      const requiredEscrowRent =
+        lock.rentLamports > rentProfile.escrowRent ? lock.rentLamports : rentProfile.escrowRent;
+      if (lock.rentLamports <= 0n || lock.lamports < lock.amount + requiredEscrowRent) {
         throw new UserError(
-          `Native SOL escrow_pda lamports (${lock.lamports}) below amount (${lock.amount}) + escrow rent (rentLamports=${lock.rentLamports}, min=${ESCROW_RENT_LAMPORTS}); refusing before revealing secret`
+          `Native SOL escrow_pda lamports (${lock.lamports}) below amount (${lock.amount}) + escrow rent (rentLamports=${lock.rentLamports}, liveEscrowRent=${rentProfile.escrowRent}); refusing before revealing secret`
         );
       }
 
       const receiverSol = separateFeePayer
         ? await client.getBalance(receiverB58, { commitment })
         : feePayerSol;
-      if (receiverSol.lamports === 0n && lock.amount < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      if (receiverSol.lamports === 0n && lock.amount < rentProfile.zeroByteRent) {
         throw new UserError(
-          `Native SOL claim amount ${lock.amount} < ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports rent-exemption floor for zero-balance receiver ${receiverB58}; refusing before revealing secret`
+          `Native SOL claim amount ${lock.amount} < ${rentProfile.zeroByteRent} lamports rent-exemption floor for zero-balance receiver ${receiverB58}; refusing before revealing secret`
         );
       }
-      assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
+      assertFeePayerRentSafe(
+        feePayerSol.lamports,
+        0n,
+        estFee,
+        "fee payer",
+        rentProfile.zeroByteRent
+      );
 
       const receiverPostBalance =
         (separateFeePayer ? receiverSol.lamports : feePayerSol.lamports - estFee) + lock.amount;
-      if (receiverPostBalance < SOLANA_RENT_EXEMPT_ZERO_BYTES) {
+      if (receiverPostBalance < rentProfile.zeroByteRent) {
         throw new UserError(
-          `receiver post-claim SOL balance (${receiverPostBalance}) would be below ${SOLANA_RENT_EXEMPT_ZERO_BYTES} lamports; refusing before revealing secret`
+          `receiver post-claim SOL balance (${receiverPostBalance}) would be below ${rentProfile.zeroByteRent} lamports; refusing before revealing secret`
         );
       }
     } else {
@@ -3416,20 +3563,32 @@ async function claim(ctx, rawArgs) {
             `receiver token account ${receiverAtaB58} mint mismatch: expected ${encodePubkey(lock.mint)}, got ${encodePubkey(receiverTaState.mint)}`
           );
         }
-        assertFeePayerRentSafe(feePayerSol.lamports, 0n, estFee, "fee payer");
+        assertFeePayerRentSafe(
+          feePayerSol.lamports,
+          0n,
+          estFee,
+          "fee payer",
+          rentProfile.zeroByteRent
+        );
       } else {
         if (!receiverTaBuf.equals(canonicalAta)) {
           throw new UserError(
             `custom --receiver-ata ${receiverAtaB58} does not exist (only canonical ATA ${encodePubkey(canonicalAta)} can be auto-created); refusing before revealing secret`
           );
         }
-        const neededSol = ATA_RENT_LAMPORTS + estFee;
+        const neededSol = rentProfile.ataRent + estFee;
         if (feePayerSol.lamports < neededSol) {
           throw new UserError(
-            `receiver ATA ${receiverAtaB58} does not exist and fee payer lacks SOL for ATA rent + tx fee: have ${feePayerSol.lamports}, need at least ${neededSol} (ATA rent ${ATA_RENT_LAMPORTS} + fee ${estFee}); refusing before revealing secret`
+            `receiver ATA ${receiverAtaB58} does not exist and fee payer lacks SOL for ATA rent + tx fee: have ${feePayerSol.lamports}, need at least ${neededSol} (ATA rent ${rentProfile.ataRent} + fee ${estFee}); refusing before revealing secret`
           );
         }
-        assertFeePayerRentSafe(feePayerSol.lamports, ATA_RENT_LAMPORTS, estFee, "fee payer");
+        assertFeePayerRentSafe(
+          feePayerSol.lamports,
+          rentProfile.ataRent,
+          estFee,
+          "fee payer",
+          rentProfile.zeroByteRent
+        );
         createAtaIx = buildCreateAtaIdempotentIx({
           payer: feePayerBuf,
           owner: lock.receiver,
@@ -3754,12 +3913,13 @@ async function refund(ctx, rawArgs) {
       }
     }
 
-    const [feeChoice, senderSol] = await Promise.all([
+    const [feeChoice, senderSol, rentProfile] = await Promise.all([
       resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
         programIdB58,
         lock.escrowPdaB58,
       ]),
       client.getBalance(senderB58, { commitment }),
+      getClusterRentProfile(client, { commitment }),
     ]);
 
     const estFee = estimateTxFeeLamports(
@@ -3767,7 +3927,7 @@ async function refund(ctx, rawArgs) {
       feeChoice.microLamports,
       1
     );
-    assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
+    assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender", rentProfile.zeroByteRent);
 
     const refundIx = buildRefundIx({
       programId: programIdBuf,
@@ -3953,16 +4113,17 @@ async function close(ctx, rawArgs) {
       );
     }
 
-    const [feeChoice, senderSol] = await Promise.all([
+    const [feeChoice, senderSol, rentProfile] = await Promise.all([
       resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, [
         programIdB58,
         lock.escrowPdaB58,
       ]),
       client.getBalance(senderB58, { commitment }),
+      getClusterRentProfile(client, { commitment }),
     ]);
 
     const estFee = estimateTxFeeLamports(DEFAULT_CLOSE_CU_ESTIMATE, feeChoice.microLamports, 1);
-    assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender");
+    assertFeePayerRentSafe(senderSol.lamports, 0n, estFee, "sender", rentProfile.zeroByteRent);
 
     const closeIx = buildCloseIx({
       programId: programIdBuf,
@@ -4295,7 +4456,7 @@ function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!Object.prototype.hasOwnProperty.call(SPECS, command)) {
     throw new UserError(
-      `unknown command "${command}"; expected one of: ${Object.keys(SPECS).join(", ")}`
+      `unknown command "${scrubSensitiveToken(command)}"; expected one of: ${Object.keys(SPECS).join(", ")}`
     );
   }
 
@@ -4317,7 +4478,7 @@ function parseArgs(argv) {
       assertNotForbiddenFlag(name.toLowerCase());
 
       if (!Object.prototype.hasOwnProperty.call(spec.flags, name)) {
-        throw new UserError(`unknown flag --${name} for "${command}"`);
+        throw new UserError(`unknown flag --${scrubSensitiveToken(name)} for "${command}"`);
       }
       const kind = spec.flags[name];
 
@@ -4361,7 +4522,7 @@ function parseArgs(argv) {
     } else if (spec.positional && args[spec.positional] === undefined) {
       args[spec.positional] = tok;
     } else {
-      throw new UserError(`unexpected argument "${tok}" for "${command}"`);
+      throw new UserError(`unexpected argument "${scrubSensitiveToken(tok)}" for "${command}"`);
     }
   }
 
@@ -4394,16 +4555,23 @@ async function runCli(argv, opts = {}) {
     ctx.stdoutStat = opts.stdoutStat;
   }
 
-  const { command, args } = parseArgs(argv);
-  if (command === "help") {
-    const text = formatHelp();
-    stdout.write(text + "\n");
-    return { help: true, text };
-  }
+  try {
+    const { command, args } = parseArgs(argv);
+    if (command === "help") {
+      const text = formatHelp();
+      stdout.write(text + "\n");
+      return { help: true, text };
+    }
 
-  const result = await COMMANDS[command](ctx, args);
-  stdout.write(jsonOut(result) + "\n");
-  return result;
+    const result = await COMMANDS[command](ctx, args);
+    stdout.write(jsonOut(result) + "\n");
+    return result;
+  } catch (e) {
+    if (e && typeof e === "object" && typeof e.message === "string") {
+      e.message = scrubCliErrorText(e.message, argv);
+    }
+    throw e;
+  }
 }
 
 module.exports = {
@@ -4441,6 +4609,9 @@ module.exports = {
   lookupAssetByMint,
   assertStdoutNotFile,
   assertFeePayerRentSafe,
+  getClusterRentProfile,
+  scrubCliErrorText,
+  scrubSensitiveToken,
   redactProgramDataLogs,
   sanitizeClaimErrorText,
   estimateTxFeeLamports,
@@ -4480,7 +4651,8 @@ module.exports = {
 
 if (require.main === module) {
   runCli(process.argv.slice(2)).catch((e) => {
-    const msg = e instanceof UserError ? e.message : (e && e.message) || String(e);
+    const rawMsg = e instanceof UserError ? e.message : (e && e.message) || String(e);
+    const msg = scrubCliErrorText(rawMsg, process.argv.slice(2));
     process.stderr.write(`error: ${msg}\n`);
     process.exit(1);
   });
