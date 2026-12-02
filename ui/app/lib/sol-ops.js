@@ -627,6 +627,13 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
     return { urls, allowSingleRpc: false };
   }
   if (rehearsal) {
+    if (urls.length < 1) {
+      const msg =
+        label === "Solana"
+          ? "sol-rehearsal requires an explicit localnet RPC URL"
+          : `sol-rehearsal requires an explicit localnet ${label} RPC URL`;
+      throw solError(msg, { status: 400 });
+    }
     return {
       urls,
       allowSingleRpc: allowSingleRpc === true || urls.length === 1,
@@ -1482,6 +1489,9 @@ function parseJsonToolOutput(res, label, scrubOpts = {}) {
 
 function buildLiveRpcFlags({ profile, rpc, rpc2, allowSingleRpc, allowPlainHttp, genesisHash, commitment }) {
   const { urls, allowSingleRpc: single } = validateRpcList({ profile, rpc, rpc2, allowSingleRpc, allowPlainHttp });
+  if (isRehearsalLike(profile) && urls.length < 1) {
+    throw solError("sol-rehearsal requires an explicit localnet RPC URL", { status: 400 });
+  }
   const args = ["--cluster", profileMeta(profile).cluster];
   if (urls.length >= 1) args.push("--rpc", urls[0]);
   if (urls.length >= 2) args.push("--rpc-2", urls[1]);

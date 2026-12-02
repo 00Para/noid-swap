@@ -27,10 +27,13 @@ const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
 
 const LIVE_JS = `const fs = require("fs");\nconst { ethers } = require("ethers");\nconst bsend = require("./bounded-send.js");\nfunction f() { return require("./poseidon/poseidon2b.js"); }\n`;
 const POSEIDON_JS = `const path = require("path");\nconst SPEC_DIR = path.resolve(__dirname, "../../../equiv/portable/src");\n`;
+const SOL_LIVE_JS = `const fs = require("node:fs");\nconst sol = require("../src/index");\n`;
+const SOL_INDEX_JS = `const codec = require("./codec");\nmodule.exports = { codec };\n`;
+const SOL_CODEC_JS = `const crypto = require("node:crypto");\nconst poseidon2b = require("../../eth/scripts/poseidon/poseidon2b.js");\n`;
 const RUNTIME_LOCK = JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/ethers": { version: "6.17.0" }, "node_modules/aes-js": { version: "4.0.0-beta.5" } } });
 
 /** A small repository with everything stage() needs. `swap` is the swap-cli artifact folder. */
-function makeRepo(root, { liveJs = LIVE_JS, poseidonJs = POSEIDON_JS, pkg } = {}) {
+function makeRepo(root, { liveJs = LIVE_JS, poseidonJs = POSEIDON_JS, solLiveJs = SOL_LIVE_JS, solCodecJs = SOL_CODEC_JS, pkg } = {}) {
   const swap = path.join(root, "swap-dist");
   const repo = path.join(root, "repo");
   put(repo, "desktop/package.json", JSON.stringify(pkg || { name: "no1d-swap", productName: "No1d Swap", version: "0.1.0", main: "main.js", scripts: { test: "x" }, no1d: { updateRepo: null }, devDependencies: { electron: "45.2.3" } }));
@@ -73,6 +76,13 @@ function makeRepo(root, { liveJs = LIVE_JS, poseidonJs = POSEIDON_JS, pkg } = {}
   put(repo, "eth/artifacts/contracts/HTLC.sol/HTLC.dbg.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.dbg.json", "{}");
   put(repo, "eth/package.json", "{}");
+  put(repo, "sol/scripts/live.js", solLiveJs);
+  put(repo, "sol/scripts/pin-program.js");
+  put(repo, "sol/scripts/validator-e2e.js");
+  put(repo, "sol/src/index.js", SOL_INDEX_JS);
+  put(repo, "sol/src/codec.js", solCodecJs);
+  put(repo, "sol/test/sol.test.js");
+  put(repo, "sol/program/Cargo.toml");
   for (const f of ["basis_tables.rs", "constants.rs", "lib.rs", "sha256.rs"]) put(repo, `equiv/portable/src/${f}`);
   const exe = Buffer.from("swap-cli program bytes");
   put(swap, "swap-cli.exe", exe);
@@ -117,6 +127,9 @@ test("stage lays out exactly what ships, and leaves out tests, scripts, mocks an
       "eth/scripts/live.js",
       "eth/scripts/poseidon/poseidon2b.js",
       "package.json",
+      "sol/scripts/live.js",
+      "sol/src/codec.js",
+      "sol/src/index.js",
       "ui/app/fonts/f.woff2",
       "ui/app/index.html",
       "ui/app/lib/eth.js",
@@ -145,6 +158,7 @@ test("the staged package.json points at desktop/main.js and carries no scripts a
     assert.ok(!("scripts" in pkg) && !("devDependencies" in pkg));
     assert.equal(result.version, "0.1.0");
     assert.deepEqual(result.closure, ["eth/scripts/live.js", "eth/scripts/bounded-send.js", "eth/scripts/poseidon/poseidon2b.js"]);
+    assert.deepEqual(result.solClosure, ["sol/scripts/live.js", "sol/src/index.js", "sol/src/codec.js"]);
   } finally {
     t.done();
   }
@@ -200,6 +214,7 @@ test("every required input missing stops the stage, and the output is not writte
     "ui/app/vendor",
     "ui/app/fonts",
     "eth/scripts/live.js",
+    "sol/scripts/live.js",
     "eth/artifacts/contracts/HTLC.sol/HTLC.json",
     "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
     "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
@@ -247,6 +262,33 @@ test("live.js requiring a file outside eth/scripts, or one that does not exist, 
   t = tmp();
   try {
     assert.throws(() => run(t, { liveJs: LIVE_JS + 'const x = require("./nope.js");\n' }), /"\.\/nope\.js", which does not exist/);
+  } finally {
+    t.done();
+  }
+});
+
+test("sol/scripts/live.js requiring a bare npm package, a file outside sol/scripts+sol/src (not in eth closure), or a missing file stops the stage", () => {
+  let t = tmp();
+  try {
+    assert.throws(() => run(t, { solLiveJs: SOL_LIVE_JS + 'const w = require("@solana/web3.js");\n' }), /not a Node built-in: sol\/ ships no node_modules/);
+  } finally {
+    t.done();
+  }
+  t = tmp();
+  try {
+    assert.throws(() => run(t, { solCodecJs: SOL_CODEC_JS + 'const x = require("../../eth/scripts/record-fixtures.js");\n' }), /outside /);
+  } finally {
+    t.done();
+  }
+  t = tmp();
+  try {
+    assert.throws(() => run(t, { solLiveJs: SOL_LIVE_JS + 'const t = require("../test/sol.test.js");\n' }), /outside /);
+  } finally {
+    t.done();
+  }
+  t = tmp();
+  try {
+    assert.throws(() => run(t, { solCodecJs: SOL_CODEC_JS + 'const x = require("./missing.js");\n' }), /"\.\/missing\.js", which does not exist/);
   } finally {
     t.done();
   }
@@ -314,6 +356,88 @@ test("a symbolic link in a staged folder is refused", (ctx) => {
   }
 });
 
+test("a leaf symbolic link in sol/src/ is refused before stage() creates or modifies out", (ctx) => {
+  const t = tmp();
+  try {
+    const r = makeRepo(t.dir);
+    const outsideCodec = put(t.dir, "outside/codec.js", SOL_CODEC_JS);
+    const codecPath = path.join(r.repo, "sol", "src", "codec.js");
+    fs.rmSync(codecPath);
+    try {
+      fs.symlinkSync(outsideCodec, codecPath);
+    } catch {
+      ctx.skip("cannot create a symbolic link here");
+      return;
+    }
+    assert.throws(() => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "win" }), /is a symbolic link: not staged/);
+    assert.equal(fs.existsSync(r.out), false, "nothing was written to out");
+    const sentinel = put(r.out, "sentinel.txt", "keep\n");
+    assert.throws(() => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "win" }), /is a symbolic link: not staged/);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "keep\n", "existing out was not modified");
+  } finally {
+    t.done();
+  }
+});
+
+test("a directory symbolic link under sol/src/ (or symlinked sol/) pointing out-of-tree is refused before writing out", (ctx) => {
+  const t = tmp();
+  try {
+    const outsideDir = path.join(t.dir, "outside-dir");
+    put(outsideDir, "evil.js", "module.exports = { evil: true };\n");
+    const r = makeRepo(t.dir, { solLiveJs: SOL_LIVE_JS + 'const evil = require("../src/sub/evil");\n' });
+    try {
+      fs.symlinkSync(outsideDir, path.join(r.repo, "sol", "src", "sub"), "dir");
+    } catch {
+      ctx.skip("cannot create a symbolic link here");
+      return;
+    }
+    assert.throws(() => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "win" }), /is a symbolic link: not staged/);
+    assert.equal(fs.existsSync(r.out), false, "nothing was written to out");
+    const sentinel = put(r.out, "sentinel.txt", "keep\n");
+    assert.throws(() => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "win" }), /is a symbolic link: not staged/);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "keep\n", "existing out was not modified");
+
+    // symlinked sol/ directory itself is also refused before modifying out
+    const r2 = makeRepo(path.join(t.dir, "case2"));
+    const movedSol = path.join(t.dir, "outside-sol");
+    fs.renameSync(path.join(r2.repo, "sol"), movedSol);
+    fs.symlinkSync(movedSol, path.join(r2.repo, "sol"), "dir");
+    assert.throws(() => S.stage({ repo: r2.repo, out: r2.out, binOut: r2.binOut, swapCliDir: r2.swap, platform: "win" }), /is a symbolic link: not staged/);
+    assert.equal(fs.existsSync(r2.out), false, "nothing was written to out when sol/ is a symlink");
+  } finally {
+    t.done();
+  }
+});
+
+test("assertNoSymlinkBetween and requireClosure reject symlinks on root, intermediate dirs, entry, and allowExternal", (ctx) => {
+  const t = tmp();
+  try {
+    const root = path.join(t.dir, "root");
+    const plain = put(root, "a/b.js", "module.exports = 1;\n");
+    const outsideFile = put(t.dir, "ext/x.js", "module.exports = 2;\n");
+    S.assertNoSymlinkBetween(root, plain);
+    assert.throws(() => S.assertNoSymlinkBetween(root, outsideFile), /lies outside/);
+
+    const rootLink = path.join(t.dir, "root-link");
+    const extLink = path.join(t.dir, "ext-link.js");
+    try {
+      fs.symlinkSync(root, rootLink, "dir");
+      fs.symlinkSync(outsideFile, extLink);
+    } catch {
+      ctx.skip("cannot create a symbolic link here");
+      return;
+    }
+    assert.throws(() => S.assertNoSymlinkBetween(rootLink, path.join(rootLink, "a", "b.js")), /is a symbolic link: not staged/);
+    // symlinked entry outside root
+    assert.throws(() => S.requireClosure(extLink, root), /is a symbolic link: not staged/);
+    // symlinked allowExternal target
+    const caller = put(root, "caller.js", 'require("../ext-link.js");\n');
+    assert.throws(() => S.requireClosure(caller, root, { allowExternal: [extLink] }), /is a symbolic link: not staged/);
+  } finally {
+    t.done();
+  }
+});
+
 // ---- checkStage (after npm ci) ----
 
 function installRuntime(out, names = ["ethers", "aes-js"], versions = { ethers: "6.17.0" }) {
@@ -349,10 +473,18 @@ test("checkStage names a missing ethers, a wrong version, an extra package, a mi
     put(r.out, "ui/app/test/x.js");
     put(r.out, "ui/app/lib/README.md");
     put(r.out, "desktop/scripts/s.js");
+    put(r.out, "sol/scripts/stray.js");
+    put(r.out, "sol/test/t.js");
+    put(r.out, "sol/node_modules/pkg/index.js");
     const problems = S.checkStage(r.out);
     assert.ok(problems.some((p) => /ui\/app\/test is in the stage/.test(p)));
     assert.ok(problems.some((p) => /ui\/app\/lib\/README\.md is in the stage/.test(p)));
     assert.ok(problems.some((p) => /desktop\/scripts is in the stage/.test(p)));
+    assert.ok(problems.some((p) => /sol\/scripts\/stray\.js is in the stage but not required by sol\/scripts\/live\.js/.test(p)));
+    assert.ok(problems.some((p) => /sol\/test is in the stage/.test(p)));
+    assert.ok(problems.some((p) => /sol\/node_modules is in the stage/.test(p)));
+    fs.rmSync(path.join(r.out, "sol", "scripts", "live.js"));
+    assert.ok(S.checkStage(r.out).some((p) => /stage\/sol\/scripts\/live\.js is missing/.test(p)));
   } finally {
     t.done();
   }
@@ -374,6 +506,25 @@ test("checkStage notices when the console no longer reaches ethers through eth/n
   }
 });
 
+test("checkStage catches a symlinked sol directory", (ctx) => {
+  const t = tmp();
+  try {
+    const { r } = run(t);
+    installRuntime(r.out);
+    const movedSol = path.join(t.dir, "outside-sol");
+    fs.renameSync(path.join(r.out, "sol"), movedSol);
+    try {
+      fs.symlinkSync(movedSol, path.join(r.out, "sol"), "dir");
+    } catch {
+      ctx.skip("cannot create a symbolic link here");
+      return;
+    }
+    assert.ok(S.checkStage(r.out).includes("sol is a symbolic link: not staged"));
+  } finally {
+    t.done();
+  }
+});
+
 // ---- the runtime manifest ----
 
 function makeResources(root) {
@@ -383,6 +534,9 @@ function makeResources(root) {
   put(res, "app.asar.unpacked/eth/node_modules/ethers/index.js", "ethers\n");
   put(res, "app.asar.unpacked/eth/node_modules/ethers/package.json", JSON.stringify({ name: "ethers", version: "6.17.0" }));
   put(res, "app.asar.unpacked/equiv/portable/src/lib.rs", "rs\n");
+  put(res, "app.asar.unpacked/sol/scripts/live.js", "sol-live\n");
+  put(res, "app.asar.unpacked/sol/src/codec.js", "sol-codec\n");
+  put(res, "app.asar.unpacked/sol/src/index.js", "sol-index\n");
   put(res, "bin/swap-cli.exe", "swap-cli\n");
   put(res, "elevate.exe", "outside the two folders\n");
   return res;
@@ -402,9 +556,13 @@ test("buildManifest lists every file under app.asar.unpacked/ and bin/ with its 
       "app.asar.unpacked/eth/node_modules/ethers/index.js",
       "app.asar.unpacked/eth/node_modules/ethers/package.json",
       "app.asar.unpacked/eth/scripts/live.js",
+      "app.asar.unpacked/sol/scripts/live.js",
+      "app.asar.unpacked/sol/src/codec.js",
+      "app.asar.unpacked/sol/src/index.js",
       "bin/swap-cli.exe",
     ]);
     assert.equal(m.files["bin/swap-cli.exe"], sha(Buffer.from("swap-cli\n")));
+    assert.equal(m.files["app.asar.unpacked/sol/scripts/live.js"], sha(Buffer.from("sol-live\n")));
     const text = S.serializeManifest(m);
     assert.equal(S.serializeManifest(S.buildManifest(res, { version: "0.1.0", commit: COMMIT })), text, "reproducible");
     assert.deepEqual(S.verifyManifest(res, text), { ok: true, problems: [] });
@@ -421,9 +579,15 @@ test("verifyManifest: a changed byte, a missing file and an extra file each fail
     fs.appendFileSync(path.join(res, "bin", "swap-cli.exe"), "!");
     assert.deepEqual(S.verifyManifest(res, text).problems, ["changed: bin/swap-cli.exe"]);
     fs.writeFileSync(path.join(res, "bin", "swap-cli.exe"), "swap-cli\n");
+    fs.appendFileSync(path.join(res, "app.asar.unpacked", "sol", "src", "codec.js"), "// tamper\n");
+    assert.deepEqual(S.verifyManifest(res, text).problems, ["changed: app.asar.unpacked/sol/src/codec.js"]);
+    fs.writeFileSync(path.join(res, "app.asar.unpacked", "sol", "src", "codec.js"), "sol-codec\n");
     fs.rmSync(path.join(res, "app.asar.unpacked", "eth", "scripts", "live.js"));
     assert.deepEqual(S.verifyManifest(res, text).problems, ["listed and missing: app.asar.unpacked/eth/scripts/live.js"]);
     put(res, "app.asar.unpacked/eth/scripts/live.js", "live\n");
+    put(res, "app.asar.unpacked/sol/src/evil.js", "planted\n");
+    assert.deepEqual(S.verifyManifest(res, text).problems, ["present and not listed: app.asar.unpacked/sol/src/evil.js"]);
+    fs.rmSync(path.join(res, "app.asar.unpacked", "sol", "src", "evil.js"));
     put(res, "bin/extra.exe", "planted\n");
     assert.deepEqual(S.verifyManifest(res, text).problems, ["present and not listed: bin/extra.exe"]);
     fs.rmSync(path.join(res, "bin", "extra.exe"));
@@ -449,7 +613,7 @@ test("verifyManifest refuses a manifest that is not JSON, not version 1, or list
   }
 });
 
-test("a packed program without ethers (the builder left eth/node_modules out) gets no manifest, and a manifest that does not list it fails", () => {
+test("a packed program without ethers or sol/scripts/live.js gets no manifest, and a manifest that does not list them fails", () => {
   const t = tmp();
   try {
     const res = makeResources(t.dir);
@@ -460,17 +624,31 @@ test("a packed program without ethers (the builder left eth/node_modules out) ge
     const m = JSON.parse(text);
     for (const k of Object.keys(m.files)) if (k.includes("/node_modules/")) delete m.files[k];
     assert.deepEqual(S.verifyManifest(res, JSON.stringify(m)).problems, ["the manifest does not list app.asar.unpacked/eth/node_modules/ethers/package.json, which the program needs"]);
-    assert.deepEqual(S.REQUIRED_PACKED, ["app.asar.unpacked/eth/scripts/live.js", "app.asar.unpacked/eth/node_modules/ethers/package.json"]);
+    // missing sol/scripts/live.js is likewise refused by both buildManifest and verifyManifest
+    const res2 = makeResources(path.join(t.dir, "r2"));
+    fs.rmSync(path.join(res2, "app.asar.unpacked", "sol", "scripts", "live.js"));
+    assert.throws(() => S.buildManifest(res2, { version: "0.1.0", commit: COMMIT }), /lacks app\.asar\.unpacked\/sol\/scripts\/live\.js \(the builder left it out\)/);
+    const m2 = JSON.parse(text);
+    delete m2.files["app.asar.unpacked/sol/scripts/live.js"];
+    assert.deepEqual(S.verifyManifest(res2, JSON.stringify(m2)).problems, ["the manifest does not list app.asar.unpacked/sol/scripts/live.js, which the program needs"]);
+    assert.deepEqual(S.REQUIRED_PACKED, [
+      "app.asar.unpacked/eth/scripts/live.js",
+      "app.asar.unpacked/eth/node_modules/ethers/package.json",
+      "app.asar.unpacked/sol/scripts/live.js",
+    ]);
   } finally {
     t.done();
   }
 });
 
-test("checkPackedRuntime: the packed eth/node_modules must hold exactly the stage's packages, with the stage's ethers version", () => {
+test("checkPackedRuntime: the packed eth/node_modules and sol/ must hold exactly what was staged", () => {
   const t = tmp();
   try {
     const stageDir = path.join(t.dir, "stage");
     installRuntime(stageDir);
+    put(stageDir, "sol/scripts/live.js", "sol-live\n");
+    put(stageDir, "sol/src/codec.js", "sol-codec\n");
+    put(stageDir, "sol/src/index.js", "sol-index\n");
     const res = makeResources(t.dir);
     put(res, "app.asar.unpacked/eth/node_modules/aes-js/package.json", JSON.stringify({ name: "aes-js", version: "1.0.0" }));
     assert.deepEqual(S.checkPackedRuntime(res, stageDir), []);
@@ -485,9 +663,54 @@ test("checkPackedRuntime: the packed eth/node_modules must hold exactly the stag
     fs.rmSync(path.join(res, "app.asar.unpacked", "eth", "node_modules", "extra"), { recursive: true });
     put(res, "app.asar.unpacked/eth/node_modules/ethers/package.json", JSON.stringify({ name: "ethers", version: "6.0.0" }));
     assert.deepEqual(S.checkPackedRuntime(res, stageDir), ["ethers is 6.0.0 in the packed program and 6.17.0 in the stage"]);
+    put(res, "app.asar.unpacked/eth/node_modules/ethers/package.json", JSON.stringify({ name: "ethers", version: "6.17.0" }));
+    // sol/ parity: missing or extra unpacked sol/ file fails
+    fs.rmSync(path.join(res, "app.asar.unpacked", "sol", "src", "codec.js"));
+    assert.deepEqual(S.checkPackedRuntime(res, stageDir), ["sol/src/codec.js is in the stage and not in the packed program"]);
+    put(res, "app.asar.unpacked/sol/src/codec.js", "sol-codec\n");
+    put(res, "app.asar.unpacked/sol/src/extra.js", "stray\n");
+    assert.deepEqual(S.checkPackedRuntime(res, stageDir), ["sol/src/extra.js is in the packed program and not in the stage"]);
+    fs.rmSync(path.join(res, "app.asar.unpacked", "sol", "src", "extra.js"));
     fs.rmSync(path.join(res, "app.asar.unpacked", "eth", "node_modules"), { recursive: true });
     assert.equal(S.checkPackedRuntime(res, stageDir).length, 2, "both packages missing");
     assert.match(S.checkPackedRuntime(res, path.join(t.dir, "nowhere"))[0], /holds no package/);
+  } finally {
+    t.done();
+  }
+});
+
+test("checkPackedRuntime rejects a symlinked sol directory in packed resources or stage", (ctx) => {
+  const t = tmp();
+  try {
+    const stageDir = path.join(t.dir, "stage");
+    installRuntime(stageDir);
+    put(stageDir, "sol/scripts/live.js", "sol-live\n");
+    put(stageDir, "sol/src/codec.js", "sol-codec\n");
+    put(stageDir, "sol/src/index.js", "sol-index\n");
+    const res = makeResources(t.dir);
+    put(res, "app.asar.unpacked/eth/node_modules/aes-js/package.json", JSON.stringify({ name: "aes-js", version: "1.0.0" }));
+    assert.deepEqual(S.checkPackedRuntime(res, stageDir), []);
+
+    // symlinked sol/ inside packed app.asar.unpacked
+    const packedSol = path.join(res, "app.asar.unpacked", "sol");
+    const movedPackedSol = path.join(t.dir, "outside-packed-sol");
+    fs.renameSync(packedSol, movedPackedSol);
+    try {
+      fs.symlinkSync(movedPackedSol, packedSol, "dir");
+    } catch {
+      ctx.skip("cannot create a symbolic link here");
+      return;
+    }
+    assert.throws(() => S.checkPackedRuntime(res, stageDir), /sol is a symbolic link: a packed program must hold plain files only/);
+    fs.rmSync(packedSol);
+    fs.renameSync(movedPackedSol, packedSol);
+
+    // symlinked sol/ inside stage
+    const stagedSol = path.join(stageDir, "sol");
+    const movedStagedSol = path.join(t.dir, "outside-staged-sol");
+    fs.renameSync(stagedSol, movedStagedSol);
+    fs.symlinkSync(movedStagedSol, stagedSol, "dir");
+    assert.throws(() => S.checkPackedRuntime(res, stageDir), /sol is a symbolic link: a packed program must hold plain files only/);
   } finally {
     t.done();
   }
@@ -599,6 +822,12 @@ test("command line: stage, check, manifest and verify-packed, with exit codes", 
     const bad = cli("verify-packed", "--resources", res, "--manifest", manifest);
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /changed: bin\/swap-cli\.exe/);
+    fs.writeFileSync(path.join(res, "bin", "swap-cli.exe"), "swap-cli\n");
+    fs.appendFileSync(path.join(res, "app.asar.unpacked", "sol", "scripts", "live.js"), "!");
+    const badSol = cli("verify-packed", "--resources", res, "--manifest", manifest);
+    assert.equal(badSol.status, 1);
+    assert.match(badSol.stderr, /changed: app\.asar\.unpacked\/sol\/scripts\/live\.js/);
+    fs.writeFileSync(path.join(res, "app.asar.unpacked", "sol", "scripts", "live.js"), "sol-live\n");
     assert.equal(cli("manifest", "--resources", res, ...S_, "--out", manifest, "--version", "0.1.0").status, 1, "no commit given and GITHUB_SHA unset");
     assert.equal(cliEnv({ ...base, GITHUB_SHA: "not-a-commit" }, "manifest", "--resources", res, ...S_, "--out", manifest, "--version", "0.1.0").status, 1, "GITHUB_SHA bad");
     assert.equal(cliEnv({ ...base, GITHUB_SHA: COMMIT }, "manifest", "--resources", res, ...S_, "--out", manifest, "--version", "0.1.0").status, 0, "GITHUB_SHA is the commit when none is given");

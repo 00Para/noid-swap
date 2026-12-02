@@ -96,7 +96,7 @@ function makeSwapFile({ role, profile = "sol-devnet", asset = "sol", phase = "no
   };
 }
 
-function startTestServer(t, { authToken = AUTH_TOKEN, state = {} } = {}) {
+function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode } = {}) {
   const solDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-routes-test-"));
   t.after(() => fs.rmSync(solDir, { recursive: true, force: true }));
 
@@ -209,6 +209,7 @@ function startTestServer(t, { authToken = AUTH_TOKEN, state = {} } = {}) {
     authToken,
     passphrase: PASSPHRASE,
     walletPath,
+    beforeEncode,
     execFile: execFileFn,
     spawn: spawnFn,
     swapCliPath: "/fake/swap-cli",
@@ -643,4 +644,58 @@ test("Route security rejects prototype pollution, unknown fields, secret fields,
     headers: { host: "evil.example:8080" },
   });
   assert.equal(badHostGet.status, 403);
+});
+
+test("LOW-1 & LOW-2: sol-rehearsal with omitted rpc fails closed (400) across check-program/status/action, and beforeEncode blocks encode with 409", async (t) => {
+  let paused = false;
+  const app = await startTestServer(t, {
+    beforeEncode: () => {
+      if (paused) {
+        throw Object.assign(new Error("New swaps are paused by signed notice."), { status: 409, code: "NEW_SWAP_PAUSED" });
+      }
+    },
+  });
+
+  const rehearsalProg = solBase58.encodePubkey(Buffer.alloc(32, 0x45));
+  const rehSwap = makeSwapFile({ role: "bob", profile: "sol-rehearsal", asset: "sol", phase: "noid_funded" });
+  rehSwap.public.sol.program_id = rehearsalProg;
+  fs.writeFileSync(path.join(app.solDir, "reh1.sol.json"), JSON.stringify(rehSwap), "utf8");
+
+  // LOW-1: omitted rpc on sol-rehearsal fails closed with HTTP 400 on check-program, status, and action
+  const cp = await reqJson(app, "POST", "/api/sol/check-program", {
+    body: { profile: "sol-rehearsal", programId: rehearsalProg },
+  });
+  assert.equal(cp.status, 400);
+  assert.match(cp.body.error, /sol-rehearsal requires an explicit localnet RPC URL/i);
+
+  const st = await reqJson(app, "POST", "/api/sol/swaps/status", {
+    body: { id: "reh1" },
+  });
+  assert.equal(st.status, 400);
+  assert.match(st.body.error, /sol-rehearsal requires an explicit localnet RPC URL/i);
+
+  const act = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: { id: "reh1", action: "lock", send: false },
+  });
+  assert.equal(act.status, 400);
+  assert.match(act.body.error, /sol-rehearsal requires an explicit localnet RPC URL/i);
+
+  // LOW-2: beforeEncode hook blocks /api/sol/invitation/encode with 409 NEW_SWAP_PAUSED when active
+  const encBody = {
+    profile: "sol-devnet",
+    asset: "sol",
+    noid_amount: "10",
+    sol_amount: "0.1",
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+  };
+  paused = true;
+  const blockedEnc = await reqJson(app, "POST", "/api/sol/invitation/encode", { body: encBody });
+  assert.equal(blockedEnc.status, 409);
+  assert.equal(blockedEnc.body.code, "NEW_SWAP_PAUSED");
+
+  paused = false;
+  const okEnc = await reqJson(app, "POST", "/api/sol/invitation/encode", { body: encBody });
+  assert.equal(okEnc.status, 200);
+  assert.equal(okEnc.body.ok, true);
 });

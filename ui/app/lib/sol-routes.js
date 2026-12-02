@@ -499,6 +499,9 @@ function createSolRoutes(opts = {}) {
       }
 
       case "/api/sol/invitation/encode": {
+        if (typeof opts.beforeEncode === "function") {
+          await opts.beforeEncode(body);
+        }
         const res = ops.buildAndEncodeSolInvitation({
           profile: optString(body.profile, "profile"),
           network: optString(body.network, "network"),

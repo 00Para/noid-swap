@@ -1513,9 +1513,11 @@ function createProgramSolDeps(program, solOpts) {
       ? tools.swapCli[0]
       : undefined;
   const nodeFromProgram =
-    tools && Array.isArray(tools.liveJs) && typeof tools.liveJs[0] === "string" && tools.liveJs[0]
-      ? tools.liveJs[0]
-      : undefined;
+    tools && Array.isArray(tools.solLiveJs) && typeof tools.solLiveJs[0] === "string" && tools.solLiveJs[0]
+      ? tools.solLiveJs[0]
+      : tools && Array.isArray(tools.liveJs) && typeof tools.liveJs[0] === "string" && tools.liveJs[0]
+        ? tools.liveJs[0]
+        : undefined;
   const curlFromProgram =
     tools && typeof tools.curl === "string" && tools.curl
       ? tools.curl
@@ -1558,6 +1560,13 @@ function createProgramSolDeps(program, solOpts) {
     }
   };
 
+  const checkNewSwapPause = () => {
+    const notice = newSwapNotice.read(program);
+    if (notice.unsafe) {
+      throw Object.assign(new Error(notice.why), { status: 409, code: "NEW_SWAP_PAUSED" });
+    }
+  };
+
   const beforeCreate = () => {
     const readySt = program.vault && typeof program.vault.ready === "function"
       ? program.vault.ready()
@@ -1582,10 +1591,7 @@ function createProgramSolDeps(program, solOpts) {
         );
       }
     }
-    const notice = newSwapNotice.read(program);
-    if (notice.unsafe) {
-      throw Object.assign(new Error(notice.why), { status: 409, code: "NEW_SWAP_PAUSED" });
-    }
+    checkNewSwapPause();
   };
 
   const makeOwnerDir = typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : null;
@@ -1631,6 +1637,7 @@ function createProgramSolDeps(program, solOpts) {
     curlPath: solOverrides.curlPath || curlFromProgram,
     electronRunAsNode: solOverrides.electronRunAsNode !== undefined ? solOverrides.electronRunAsNode : electronRunAsNode,
     beforeCreate: solOverrides.beforeCreate || beforeCreate,
+    beforeEncode: solOverrides.beforeEncode || checkNewSwapPause,
     checkFolderGuard: solOverrides.checkFolderGuard || checkFolderGuard,
     ensureSolDir: (dir) => ensureSolDirAndVaultCheck(dir || solDir),
     getPassphraseStatus,

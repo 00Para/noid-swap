@@ -344,10 +344,10 @@ test("no step passes a secret or a key on a command line, and the only key used 
 
 // ---- electron-builder.yml ----
 
-test("builder: asar with eth/ and equiv/ unpacked, eth/node_modules packed, swap-cli into bin/, only an ad-hoc Mac signature, no publishing", (ctx) => {
+test("builder: asar with eth/, equiv/ and sol/ unpacked, eth/node_modules packed, swap-cli into bin/, only an ad-hoc Mac signature, no publishing", (ctx) => {
   if (needYaml(ctx)) return;
   assert.equal(builder.asar, true);
-  assert.deepEqual(builder.asarUnpack, ["eth/**", "equiv/**"]);
+  assert.deepEqual(builder.asarUnpack, ["eth/**", "equiv/**", "sol/**"]);
   // without the second pattern the builder leaves eth/node_modules out (the first Mac build)
   assert.deepEqual(builder.files, ["**/*", "eth/node_modules/**/*"]);
   assert.deepEqual(builder.extraResources, [{ from: "stage-bin", to: "bin" }]);
