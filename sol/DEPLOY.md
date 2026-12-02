@@ -113,6 +113,27 @@ done
      --rpc <SECOND_DEVNET_RPC>
    ```
 
+### Verified Live Public Devnet Deployment & Soak Record
+
+Deployed and verified live on public Solana Devnet (`https://api.devnet.solana.com`, cluster `4.5.0-beta.0`, genesis `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`):
+
+- **Immutable Devnet Program ID:** `5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU`
+- **ProgramData Account:** `2nCJvHhjoDh8SVQj6wRm7n8WP4oyWQpLVLH2NQzzCS1Y`
+- **Upgrade Authority:** `null` (permanently revoked via `--final`, verified at `finalized` commitment by both `pin-program.js` without `--allow-mutable` and `live.js check-program`)
+- **Binary:** `sol/program/target/deploy-devnet/sol_htlc_program.so` (`devnet` feature, sBPF `v3`, `111,432` bytes, `trailingZeroPaddingBytes: 0`)
+- **Verified On-Chain ELF SHA-256:** `6cb9df07fba97b3e279f410174cf5d355c978eb939731daa84ac46656fa9a3a3`
+- **Deploy Signature:** `4XHMDjH2NzvYLM4K5vDwz9CPqnPvANmgu8ycGpn75MnpWmFejaiq9MaCpbMs2xrKpSG6QmfcJEKrDrpUsQRBTJQ` (slot `528495106`)
+- **Finalize (`--final`) Signature:** `5pkGG1J6KmHsVgxs5gK4qw51upi9Cu4mdKQK4GCZXRC4Yg1HhhDEbi9hKVyUC8g5CU7qseKnPmZbRdgQxMM4Yfxu`
+- **SIMD-0437 (built on SIMD-0194) Live Cluster Note:** Live Devnet `4.5.0-beta.0` runs SIMD-0437 Step 3 reduced rent (`lamports_per_byte = 2,575`: `329,600` lamports for 0B, `754,475` lamports for 165B SPL ATA/vault, and `916,700` lamports for the 228-byte `escrow_pda` vs legacy `890,880` / `2,039,280` / `2,477,760` lamports); off-chain clients (`sol/src/rpc.js`, `sol/scripts/live.js`, `swap-cli/src/watch/sol.rs`, `swap-cli/src/sol_engine.rs`) query live cluster rent dynamically via dual-RPC `getMinimumBalanceForRentExemption` (`0`/`165`/`228` bytes, conservative `max` across endpoints) and verify `lock.rent_lamports > 0` and `escrow_lamports >= amount + max(lock.rent_lamports, live_escrow_rent)` before revealing `secret`.
+- **Live Devnet Swap Soak Transactions (Native SOL + `swap-cli sol tick` + real `noid_gkr` `sol claim --dry-run` + `no1dinv1:` v3):**
+  - Scenario 1 `InitLock`: `5Sxgke5g5wCG9NsyFHPBYidXciqdBpCByYh4GUe2fR8yzVRQFbC64ZMxB3Ui2xo53T5MvXyrhZMHTxk6pcNtqMAe` (`7,708` CU / `7,558` prog CU)
+  - Negative probes against live Open escrow: wrong secret (`0x6038`), premature refund (`0x6037`), 200k-CU compute exhaustion — all rejected atomically with zero state mutation
+  - Scenario 1 `Claim` (on-chain Poseidon2b): `55wnvcnDXPhdxzQWx2Q2VkTKreXvMHmKA3CR581eZQXrJLDpmhVpMaEWMUrqtaydyFacCATGuefLVs6PvZMrKSf8` (`437,103` total CU / `436,803` program CU)
+  - Scenario 1 `Close`: `5tnTrjvRU995yxShmRGMbysa1e5eUayNSURwSzLAh91xgqa34wu2crUKp876JXx26LyUmdKF5DBfDWkeb3utDEmi` (`3,431` CU, `916,700` lamports rent reclaimed)
+  - Scenario 2 `InitLock`: `231rduwc2ncM7jrtetLBxuSe8o3dV1nqoahmYrFFPfW8ZvUggBLVvyTaCeFosuWLmG2jt7N2QU4o2p1MRQ6qNsNP` (`7,708` CU)
+  - Scenario 2 `Refund --and-close`: `3ptQDtpgXkxb6MoisUKqQfmppW7pqMBEpZiEXGBD8oFK8XFt5JxCu1LTSW9kJqRvYkE814cVUZ9qdLzjQjR2BD4D` (`7,921` CU, `15,916,700` lamports principal + rent reclaimed)
+- **Mainnet-Beta status:** `SOL_MAINNET.pinned_program_id` intentionally remains `None` (fail-closed) until Mainnet-Beta deployment & `--final` revocation.
+
 ---
 
 ## 5. Mainnet-Beta Deploy, Authority Revocation & Cryptographic Pin

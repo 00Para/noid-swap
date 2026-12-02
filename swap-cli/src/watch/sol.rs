@@ -14,8 +14,9 @@ use sol_htlc::constants::{
 use sol_htlc::crypto::{compute_lock_id, ct_eq32, find_program_address};
 use sol_htlc::spl::{
     parse_spl_mint, parse_spl_token_account, SplMintView, SplTokenAccountView,
+    SPL_TOKEN_ACCOUNT_SIZE,
 };
-use sol_htlc::state::{LockAccount, LockStatus};
+use sol_htlc::state::{LockAccount, LockStatus, LOCK_ACCOUNT_SIZE};
 
 use crate::sol_params::{SolGates, SolProfileName, MAINNET_GENESIS_HASH};
 use crate::watch::{JsonRpc, RpcError};
@@ -196,6 +197,9 @@ pub struct SolNodeSnapshot {
     pub sender_ta_account: QueriedAccount<SplTokenAccountView>,
     pub mint_account: QueriedAccount<SplMintView>,
     pub receiver_balance_lamports: Option<u64>,
+    pub live_zero_rent_lamports: Option<u64>,
+    pub live_ata_rent_lamports: Option<u64>,
+    pub live_escrow_rent_lamports: Option<u64>,
 }
 
 /// Dual-RPC Solana observation combining primary + optional independent second node.
@@ -503,6 +507,27 @@ fn fetch_balance(rpc: &dyn JsonRpc, pubkey: &[u8; 32]) -> Result<u64, RpcError> 
         .ok_or_else(|| RpcError::Decode("getBalance: missing or invalid u64 'value'".into()))
 }
 
+fn fetch_minimum_balance_for_rent_exemption(
+    rpc: &dyn JsonRpc,
+    data_len: usize,
+) -> Result<u64, RpcError> {
+    let val = rpc.call(
+        "getMinimumBalanceForRentExemption",
+        json!([data_len, {"commitment": "finalized"}]),
+    )?;
+    let lamports = val.as_u64().ok_or_else(|| {
+        RpcError::Decode(format!(
+            "getMinimumBalanceForRentExemption({data_len}): expected positive u64"
+        ))
+    })?;
+    if lamports == 0 {
+        return Err(RpcError::Decode(format!(
+            "getMinimumBalanceForRentExemption({data_len}): returned 0 lamports"
+        )));
+    }
+    Ok(lamports)
+}
+
 // ------------------------------------------------------------------ Public Poll Functions
 
 /// Poll a single Solana JSON-RPC endpoint at `"finalized"` commitment.
@@ -690,6 +715,11 @@ pub fn poll_sol_node(
         };
 
     let receiver_balance_lamports = Some(fetch_balance(rpc, &query.receiver)?);
+    let live_zero_rent_lamports = Some(fetch_minimum_balance_for_rent_exemption(rpc, 0)?);
+    let live_ata_rent_lamports =
+        Some(fetch_minimum_balance_for_rent_exemption(rpc, SPL_TOKEN_ACCOUNT_SIZE)?);
+    let live_escrow_rent_lamports =
+        Some(fetch_minimum_balance_for_rent_exemption(rpc, LOCK_ACCOUNT_SIZE)?);
 
     Ok(SolNodeSnapshot {
         observed_at: now_unix,
@@ -703,6 +733,9 @@ pub fn poll_sol_node(
         sender_ta_account,
         mint_account,
         receiver_balance_lamports,
+        live_zero_rent_lamports,
+        live_ata_rent_lamports,
+        live_escrow_rent_lamports,
     })
 }
 
@@ -840,6 +873,44 @@ impl SolObservation {
             (Some(a), None) => Some(a),
             _ => None,
         }
+    }
+
+    fn consensus_max_positive_rent(primary: Option<u64>, second: Option<Option<u64>>) -> Option<u64> {
+        let a = primary.filter(|&v| v > 0)?;
+        match second {
+            None => Some(a),
+            Some(opt_b) => {
+                let b = opt_b.filter(|&v| v > 0)?;
+                Some(a.max(b))
+            }
+        }
+    }
+
+    /// Conservative UPPER bound of live 0-byte rent-exemption minimum across observed RPCs.
+    /// Fails closed (`None`) if any observed RPC omitted it or returned `0`.
+    pub fn consensus_max_zero_rent(&self) -> Option<u64> {
+        Self::consensus_max_positive_rent(
+            self.primary.live_zero_rent_lamports,
+            self.second.as_ref().map(|s| s.live_zero_rent_lamports),
+        )
+    }
+
+    /// Conservative UPPER bound of live 165-byte SPL ATA/vault rent-exemption minimum across
+    /// observed RPCs. Fails closed (`None`) if any observed RPC omitted it or returned `0`.
+    pub fn consensus_max_ata_rent(&self) -> Option<u64> {
+        Self::consensus_max_positive_rent(
+            self.primary.live_ata_rent_lamports,
+            self.second.as_ref().map(|s| s.live_ata_rent_lamports),
+        )
+    }
+
+    /// Conservative UPPER bound of live 228-byte `LockAccount` escrow rent-exemption minimum
+    /// across observed RPCs. Fails closed (`None`) if any observed RPC omitted it or returned `0`.
+    pub fn consensus_max_escrow_rent(&self) -> Option<u64> {
+        Self::consensus_max_positive_rent(
+            self.primary.live_escrow_rent_lamports,
+            self.second.as_ref().map(|s| s.live_escrow_rent_lamports),
+        )
     }
 
     /// Evaluate ALL dual-RPC F5 consensus invariants and pinned genesis hash checks.
@@ -995,6 +1066,15 @@ impl SolObservation {
             ));
         }
 
+        // 10. Live rent-exemption presence agreement (values use conservative `max` across epoch boundaries).
+        if self.primary.live_zero_rent_lamports.is_some() != second.live_zero_rent_lamports.is_some()
+            || self.primary.live_ata_rent_lamports.is_some() != second.live_ata_rent_lamports.is_some()
+            || self.primary.live_escrow_rent_lamports.is_some()
+                != second.live_escrow_rent_lamports.is_some()
+        {
+            issues.push("dual-RPC Solana live rent-exemption availability disagreement".into());
+        }
+
         issues
     }
 }
@@ -1003,12 +1083,21 @@ impl SolObservation {
 mod tests {
     use super::*;
     use crate::sol_params::{
-        DEVNET_GENESIS_HASH, ESCROW_RENT_LAMPORTS, MAINNET_GENESIS_HASH, SOL_DEVNET, SOL_MAINNET,
-        SOL_REHEARSAL,
+        DEVNET_GENESIS_HASH, ESCROW_RENT_LAMPORTS, MAINNET_GENESIS_HASH,
+        SOLANA_RENT_EXEMPT_ZERO_BYTES, SOL_DEVNET, SOL_MAINNET, SOL_REHEARSAL, VAULT_RENT_LAMPORTS,
     };
     use crate::watch::ScriptedRpc;
     use sol_htlc::constants::{DEVNET_USDC_MINT, MAINNET_USDC_MINT};
     use sol_htlc::spl::{encode_spl_mint, encode_spl_token_account, SplAccountState};
+
+    fn legacy_rent_resp(params: &Value) -> Result<Value, RpcError> {
+        match params[0].as_u64() {
+            Some(0) => Ok(json!(SOLANA_RENT_EXEMPT_ZERO_BYTES)),
+            Some(165) => Ok(json!(VAULT_RENT_LAMPORTS)),
+            Some(228) => Ok(json!(ESCROW_RENT_LAMPORTS)),
+            other => Err(RpcError::Decode(format!("unexpected rent dataLen {other:?}"))),
+        }
+    }
 
     fn make_program_bytes(pd_addr: &[u8; 32]) -> Vec<u8> {
         let mut out = vec![0u8; UPGRADEABLE_PROGRAM_SIZE];
@@ -1142,6 +1231,7 @@ mod tests {
                 }
             }
             "getBalance" => Ok(json!({"context": {"slot": 500}, "value": 10_000_000u64})),
+            "getMinimumBalanceForRentExemption" => legacy_rent_resp(&params),
             other => Err(RpcError::Decode(format!("unexpected method {other}"))),
         });
 
@@ -1211,6 +1301,7 @@ mod tests {
                 }
             }
             "getBalance" => Ok(json!({"context": {"slot": 10}, "value": 0u64})),
+            "getMinimumBalanceForRentExemption" => legacy_rent_resp(&params),
             other => Err(RpcError::Decode(other.into())),
         });
 
@@ -1386,6 +1477,7 @@ mod tests {
                 }
             }
             "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+            "getMinimumBalanceForRentExemption" => legacy_rent_resp(&params),
             other => Err(RpcError::Decode(other.into())),
         });
         let query = SolWatchQuery {
@@ -1437,6 +1529,9 @@ mod tests {
                 .unwrap(),
             ),
             receiver_balance_lamports: Some(5_000_000),
+            live_zero_rent_lamports: Some(SOLANA_RENT_EXEMPT_ZERO_BYTES),
+            live_ata_rent_lamports: Some(VAULT_RENT_LAMPORTS),
+            live_escrow_rent_lamports: Some(ESCROW_RENT_LAMPORTS),
         };
 
         // Mainnet refuses single-node EVEN when single_node_ok = true
@@ -1586,6 +1681,7 @@ mod tests {
                     }
                 }
                 "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                "getMinimumBalanceForRentExemption" => legacy_rent_resp(&params),
                 other => Err(RpcError::Decode(other.into())),
             })
         };
@@ -1644,6 +1740,9 @@ mod tests {
             sender_ta_account: QueriedAccount::NotQueried,
             mint_account: QueriedAccount::NotQueried,
             receiver_balance_lamports: Some(5_000_000),
+            live_zero_rent_lamports: Some(SOLANA_RENT_EXEMPT_ZERO_BYTES),
+            live_ata_rent_lamports: Some(VAULT_RENT_LAMPORTS),
+            live_escrow_rent_lamports: Some(ESCROW_RENT_LAMPORTS),
         };
 
         // 1. Mainnet MUST fail closed whenever an override is supplied, even if nodes match.
@@ -1746,6 +1845,7 @@ mod tests {
                     }
                 }
                 "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                "getMinimumBalanceForRentExemption" => legacy_rent_resp(&params),
                 other => Err(RpcError::Decode(other.into())),
             })
         };
@@ -1858,6 +1958,7 @@ mod tests {
                     }
                 }
                 "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                "getMinimumBalanceForRentExemption" => legacy_rent_resp(&params),
                 other => Err(RpcError::Decode(other.into())),
             })
         };
@@ -1936,5 +2037,91 @@ mod tests {
             RpcError::Decode(msg) => assert!(msg.contains("SPL Token-2022"), "{msg}"),
             other => panic!("expected Decode error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn poll_sol_node_dynamic_rent_simd_0437_and_conservative_max() {
+        let program_id = [0x11u8; 32];
+        let (pd_addr, _) = find_program_address(&[&program_id], &BPF_LOADER_UPGRADEABLE_ID).unwrap();
+        let receiver = [0x55u8; 32];
+        let prog_b58 = encode_base58_32(&program_id).as_str().to_string();
+        let pd_b58 = encode_base58_32(&pd_addr).as_str().to_string();
+        let prog_bytes = make_program_bytes(&pd_addr);
+        let pd_bytes = make_programdata_bytes(None, true);
+
+        let make_rent_rpc = |r0: Value, r165: Value, r228: Value| {
+            let p_b58 = prog_b58.clone();
+            let d_b58 = pd_b58.clone();
+            let pb = prog_bytes.clone();
+            let db = pd_bytes.clone();
+            ScriptedRpc(move |method, params| match method {
+                "getGenesisHash" => Ok(json!(DEVNET_GENESIS_HASH)),
+                "getSlot" => Ok(json!(100u64)),
+                "getBlockTime" => Ok(json!(1_700_001_000i64)),
+                "getAccountInfo" => {
+                    let pk = params[0].as_str().unwrap();
+                    if pk == p_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, true, &pb))
+                    } else if pk == d_b58 {
+                        Ok(account_resp(1, &BPF_LOADER_UPGRADEABLE_ID, false, &db))
+                    } else {
+                        Ok(json!({"context": {"slot": 100}, "value": null}))
+                    }
+                }
+                "getBalance" => Ok(json!({"context": {"slot": 100}, "value": 5_000_000u64})),
+                "getMinimumBalanceForRentExemption" => match params[0].as_u64() {
+                    Some(0) => Ok(r0.clone()),
+                    Some(165) => Ok(r165.clone()),
+                    Some(228) => Ok(r228.clone()),
+                    other => Err(RpcError::Decode(format!("unexpected rent dataLen {other:?}"))),
+                },
+                other => Err(RpcError::Decode(other.into())),
+            })
+        };
+
+        let query = SolWatchQuery {
+            program_id,
+            mint: NATIVE_SOL_MINT,
+            receiver,
+            expected_lock_id: None,
+            escrow_pda: None,
+            vault_pda: None,
+            receiver_ta: None,
+            sender_ta: None,
+        };
+
+        // 1. SIMD-0437 Step 3 (`lamports_per_byte = 2,575`: 0B=329,600, 165B=754,475, 228B=916,700)
+        let simd_rpc = make_rent_rpc(json!(329_600u64), json!(754_475u64), json!(916_700u64));
+        let snap = poll_sol_node(&simd_rpc, &query, 1_700_001_000).unwrap();
+        assert_eq!(snap.live_zero_rent_lamports, Some(329_600));
+        assert_eq!(snap.live_ata_rent_lamports, Some(754_475));
+        assert_eq!(snap.live_escrow_rent_lamports, Some(916_700));
+
+        // 2. Zero or non-integer rent fails closed
+        let zero_rpc = make_rent_rpc(json!(0u64), json!(754_475u64), json!(916_700u64));
+        assert!(poll_sol_node(&zero_rpc, &query, 1_700_001_000).is_err());
+        let bad_type_rpc = make_rent_rpc(json!(329_600u64), json!("754475"), json!(916_700u64));
+        assert!(poll_sol_node(&bad_type_rpc, &query, 1_700_001_000).is_err());
+
+        // 3. Dual-RPC conservative `max` across an epoch boundary (primary=SIMD-0437, second=legacy)
+        let legacy_rpc = make_rent_rpc(
+            json!(SOLANA_RENT_EXEMPT_ZERO_BYTES),
+            json!(VAULT_RENT_LAMPORTS),
+            json!(ESCROW_RENT_LAMPORTS),
+        );
+        let obs = poll_sol_dual(&simd_rpc, Some(&legacy_rpc), &query, 1_700_001_000, false).unwrap();
+        assert!(obs.dual_node_issues(&SOL_DEVNET).is_empty());
+        assert_eq!(obs.consensus_max_zero_rent(), Some(SOLANA_RENT_EXEMPT_ZERO_BYTES));
+        assert_eq!(obs.consensus_max_ata_rent(), Some(VAULT_RENT_LAMPORTS));
+        assert_eq!(obs.consensus_max_escrow_rent(), Some(ESCROW_RENT_LAMPORTS));
+
+        // 4. Missing rent on either RPC fails closed (`None`) and flags dual_node_issues
+        let mut missing_second = obs.clone();
+        missing_second.second.as_mut().unwrap().live_escrow_rent_lamports = None;
+        assert_eq!(missing_second.consensus_max_escrow_rent(), None);
+        assert!(missing_second
+            .dual_node_issues(&SOL_DEVNET)
+            .iter()
+            .any(|i| i.contains("live rent-exemption availability disagreement")));
     }
 }

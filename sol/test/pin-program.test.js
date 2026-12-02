@@ -651,3 +651,108 @@ test("5. Security polish: http:// mainnet refusal, CLI parser hardening, symlink
     }
   );
 });
+
+test("6. MEDIUM-2 URL scrubbing regressions: --rpc-2=wss://, comma-separated --rpc, schemeless ?api-key, programmatic --cluster, and CLI stderr", async () => {
+  const { spawnSync } = require("node:child_process");
+  const pinScript = path.resolve(__dirname, "../scripts/pin-program.js");
+
+  // (a) --rpc-2=wss://user:pass@host/KEY extracted and scrubbed on programmatic failure
+  await assert.rejects(
+    () =>
+      runPin([
+        "--cluster", "mainnet-beta",
+        "--rpc", "https://rpc-a.mainnet.mock/v2/KEY_A",
+        "--rpc-2=wss://user:pass@rpc-b.mainnet.mock/v2/WSS_KEY_B",
+        "--unknown-flag",
+      ]),
+    (err) => {
+      assert.equal(err.message.includes("WSS_KEY_B"), false);
+      assert.equal(err.message.includes("user:pass"), false);
+      assert.equal(err.message.includes("KEY_A"), false);
+      return true;
+    }
+  );
+  const extractedRpc2 = pin.extractCandidateUrls([
+    "--rpc-2=wss://user:pass@host/KEY",
+    "--rpc",
+    "https://a/K1,wss://b/KEY2",
+    "rpc.helius.xyz/?api-key=SECRET",
+  ]);
+  assert.ok(extractedRpc2.includes("wss://user:pass@host/KEY"));
+  assert.ok(extractedRpc2.includes("https://a/K1"));
+  assert.ok(extractedRpc2.includes("wss://b/KEY2"));
+  assert.ok(extractedRpc2.includes("rpc.helius.xyz/?api-key=SECRET"));
+  const scrubbedCombo = pin.scrubErrorText(
+    "failed on wss://user:pass@host/KEY and https://a/K1,wss://b/KEY2 and rpc.helius.xyz/?api-key=SECRET",
+    extractedRpc2
+  );
+  for (const leak of ["user:pass", "/KEY", "K1", "KEY2", "api-key", "SECRET"]) {
+    assert.equal(scrubbedCombo.includes(leak), false, `leaked "${leak}" in: ${scrubbedCombo}`);
+  }
+
+  // (b) Comma-separated --rpc https://a/K1,wss://b/KEY2 fails cleanly without leaking K1 or KEY2
+  await assert.rejects(
+    () =>
+      runPin([
+        "--cluster", "devnet",
+        "--program-id", PROG_ID_B58,
+        "--so", "/nonexistent/sol_htlc_program.so",
+        "--rpc", "https://rpc-a.devnet.mock/v2/KEY1,wss://user:pass@rpc-b.devnet.mock/v2/KEY2",
+      ]),
+    (err) => {
+      assert.equal(err.message.includes("KEY1"), false);
+      assert.equal(err.message.includes("KEY2"), false);
+      assert.equal(err.message.includes("user:pass"), false);
+      return true;
+    }
+  );
+
+  // (c) Schemeless unexpected argument `rpc.helius.xyz/?api-key=SECRET` never leaks SECRET
+  assert.throws(
+    () => pin.parsePinArgs(["rpc.helius.xyz/?api-key=SECRET"]),
+    (err) => {
+      assert.match(err.message, /unexpected argument/i);
+      assert.equal(err.message.includes("SECRET"), false);
+      assert.equal(err.message.includes("api-key"), false);
+      return true;
+    }
+  );
+  await assert.rejects(
+    () => runPin(["rpc.helius.xyz/?api-key=SECRET"]),
+    (err) => {
+      assert.equal(err.message.includes("SECRET"), false);
+      assert.equal(err.message.includes("api-key"), false);
+      return true;
+    }
+  );
+
+  // (d) Programmatic runPinProgram(["--cluster", "https://user:pass@host/KEY"]) scrubs inside try/catch!
+  await assert.rejects(
+    () => runPin(["--cluster", "https://user:pass@host/KEY"]),
+    (err) => {
+      assert.match(err.message, /unsupported --cluster/i);
+      assert.equal(err.message.includes("user:pass"), false);
+      assert.equal(err.message.includes("/KEY"), false);
+      assert.match(err.message, /https:\/\/host/);
+      return true;
+    }
+  );
+
+  // (e) Real CLI subprocess stderr scrubbing across all 4 leak vectors
+  for (const cliArgs of [
+    ["--rpc-2=wss://user:pass@host/KEY"],
+    ["--rpc", "https://a/K1,wss://b/KEY2", "https://a/K1,wss://b/KEY2"],
+    ["rpc.helius.xyz/?api-key=SECRET"],
+    ["--cluster", "https://user:pass@host/KEY"],
+  ]) {
+    const res = spawnSync(process.execPath, [pinScript, ...cliArgs], { encoding: "utf8" });
+    assert.notEqual(res.status, 0);
+    for (const leak of ["user:pass", "/KEY", "K1", "KEY2", "api-key", "SECRET"]) {
+      assert.equal(
+        res.stderr.includes(leak),
+        false,
+        `CLI stderr leaked "${leak}" for argv ${JSON.stringify(cliArgs)}: ${res.stderr}`
+      );
+    }
+  }
+});

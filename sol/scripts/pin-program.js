@@ -135,8 +135,94 @@ function camel(s) {
   return s.replace(/-([a-z0-9])/g, (_, c) => c.toUpperCase());
 }
 
+function scrubSensitiveToken(tok) {
+  const s = String(tok);
+  if (!s.includes("://") && !s.includes("?") && !s.includes("@")) {
+    return s;
+  }
+  if (s.includes(",")) {
+    return s
+      .split(",")
+      .map((part) => scrubSensitiveToken(part.trim()))
+      .join(",");
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/\S/i.test(s)) {
+    return redactEndpointUrl(s);
+  }
+  if (s.includes("://")) {
+    const scrubbed = scrubUrlText(s);
+    if (!scrubbed.includes("?") && !scrubbed.includes("@")) {
+      return scrubbed;
+    }
+    return "<redacted-url>";
+  }
+  try {
+    const u = new URL(`https://${s}`);
+    if (u.host && !u.host.includes("?") && !u.host.includes("@")) {
+      return `${u.host}/<redacted>`;
+    }
+  } catch {
+    // Fall through to generic redaction.
+  }
+  return "<redacted-url>";
+}
+
+function extractCandidateUrls(argv) {
+  if (!Array.isArray(argv)) return [];
+  const out = [];
+  const addValue = (val) => {
+    if (typeof val !== "string") return;
+    for (const part of val.split(",")) {
+      const item = part.trim();
+      if (!item) continue;
+      if (item.includes("://") || item.includes("?") || item.includes("@")) {
+        out.push(item);
+      }
+    }
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (typeof tok !== "string") continue;
+    if (tok.startsWith("--rpc=")) {
+      addValue(tok.slice("--rpc=".length));
+    } else if (tok.startsWith("--rpc-2=")) {
+      addValue(tok.slice("--rpc-2=".length));
+    } else if (tok === "--rpc" || tok === "--rpc-2") {
+      if (i + 1 < argv.length && typeof argv[i + 1] === "string") {
+        addValue(argv[i + 1]);
+      }
+    } else {
+      if (tok.startsWith("--")) {
+        const eq = tok.indexOf("=");
+        if (eq >= 0) {
+          addValue(tok.slice(eq + 1));
+        }
+      }
+      addValue(tok);
+    }
+  }
+  return out;
+}
+
 function scrubErrorText(msg, rawUrls = []) {
-  return scrubUrlText(msg, rawUrls);
+  let out = scrubUrlText(msg, rawUrls);
+  if (Array.isArray(rawUrls) && rawUrls.length > 0) {
+    const schemeless = Array.from(
+      new Set(
+        rawUrls.filter(
+          (raw) =>
+            typeof raw === "string" &&
+            raw.length >= 4 &&
+            !raw.includes("://") &&
+            (raw.includes("?") || raw.includes("@"))
+        )
+      )
+    ).sort((a, b) => b.length - a.length);
+    for (const raw of schemeless) {
+      out = out.split(raw).join(scrubSensitiveToken(raw));
+    }
+  }
+  return out;
 }
 
 function parsePinArgs(argv) {
@@ -155,7 +241,7 @@ function parsePinArgs(argv) {
       return { help: true, args };
     }
     if (!tok.startsWith("--")) {
-      const safeTok = /^https?:\/\//i.test(tok) ? redactEndpointUrl(tok) : tok;
+      const safeTok = scrubSensitiveToken(tok);
       throw new PinProgramError(`unexpected argument "${safeTok}"`);
     }
     const body = tok.slice(2);
@@ -164,7 +250,7 @@ function parsePinArgs(argv) {
     const inlineVal = eq >= 0 ? body.slice(eq + 1) : undefined;
 
     if (!Object.prototype.hasOwnProperty.call(PIN_FLAGS, name)) {
-      throw new PinProgramError(`unknown flag --${name}`);
+      throw new PinProgramError(`unknown flag --${scrubSensitiveToken(name)}`);
     }
     const kind = PIN_FLAGS[name];
     if (kind !== "m") {
@@ -218,7 +304,9 @@ function normalizeClusterStrict(raw) {
   const c = String(raw).trim().toLowerCase();
   if (c === "mainnet-beta" || c === "mainnet") return "mainnet-beta";
   if (c === "devnet") return "devnet";
-  throw new PinProgramError(`unsupported --cluster "${raw}": expected mainnet-beta or devnet`);
+  throw new PinProgramError(
+    `unsupported --cluster "${scrubSensitiveToken(raw)}": expected mainnet-beta or devnet`
+  );
 }
 
 function parseProgramIdStrict(raw) {
@@ -408,18 +496,21 @@ function findFirstMismatchOffset(a, b) {
 async function runPinProgram(rawArgv, opts = {}) {
   const fsMod = opts.fs || nodeFs;
   const stdout = opts.stdout || process.stdout;
-  const { help, args } = parsePinArgs(rawArgv);
-
-  if (help) {
-    const text = formatHelp();
-    stdout.write(text + "\n");
-    return { help: true, text };
-  }
-
-  const cluster = normalizeClusterStrict(args.cluster);
-  const warnings = [];
+  const candidateUrls = extractCandidateUrls(rawArgv);
+  let parsedRpcList = [];
 
   try {
+    const { help, args } = parsePinArgs(rawArgv);
+    parsedRpcList = Array.isArray(args.rpcList) ? args.rpcList : [];
+
+    if (help) {
+      const text = formatHelp();
+      stdout.write(text + "\n");
+      return { help: true, text };
+    }
+
+    const cluster = normalizeClusterStrict(args.cluster);
+    const warnings = [];
     // Enforce strict mainnet vs devnet policy gates BEFORE reading files or calling RPCs.
     if (args.genesisHash !== undefined && cluster === "mainnet-beta") {
       throw new PinProgramError(
@@ -641,7 +732,7 @@ async function runPinProgram(rawArgv, opts = {}) {
   } catch (err) {
     const clean = scrubErrorText(
       err && err.message ? err.message : String(err),
-      args.rpcList
+      [...candidateUrls, ...parsedRpcList]
     );
     throw new PinProgramError(clean);
   }
@@ -649,9 +740,10 @@ async function runPinProgram(rawArgv, opts = {}) {
 
 if (require.main === module) {
   runPinProgram(process.argv.slice(2)).catch((err) => {
+    const rawRpcTokens = extractCandidateUrls(process.argv.slice(2));
     const clean = scrubErrorText(
       err && err.message ? err.message : String(err),
-      process.argv.slice(2)
+      rawRpcTokens
     );
     process.stderr.write(`Error: ${clean}\n`);
     process.exit(1);
@@ -665,10 +757,12 @@ module.exports = {
   RESERVED_PROGRAM_IDS_B58,
   RESERVED_PROGRAM_ID_SET,
   buildPinSnippets,
+  extractCandidateUrls,
   formatHelp,
   formatRustByteArray,
   parsePinArgs,
   readVerifiedLocalSo,
   runPinProgram,
   scrubErrorText,
+  scrubSensitiveToken,
 };
