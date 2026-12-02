@@ -1,0 +1,795 @@
+"use strict";
+/*
+ * HTTP / private-scheme route handlers for Solana (`SOL`, `USDC`, `USDT`) swaps.
+ *
+ * Compatible with both `server.js` (`createServer` & `programRequestHandler`) and
+ * standalone route testing. Enforces:
+ *   - Recursive prototype-pollution rejection (`__proto__`, `constructor`, `prototype`)
+ *   - Secret/passphrase rejection in HTTP request bodies
+ *   - Strict per-route key allowlists & type checks (unknown fields -> 400)
+ *   - Strict dry-run default on actions (`send: true` requires `typedConfirm` + non-Mainnet)
+ *   - Mainnet fail-closed enforcement while `SOL_PINNED_PROGRAMS.mainnet === null`
+ *   - CSP, `no-store`, `nosniff`, `same-origin`, `no-referrer` response headers
+ */
+
+const crypto = require("node:crypto");
+const solOpsModule = require("./sol-ops");
+
+const DEFAULT_CSP =
+  "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
+
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const FORBIDDEN_HTTP_SECRET_KEYS = new Set([
+  "passphrase",
+  "password",
+  "secret",
+  "secret_hex",
+  "revealed_secret_hex",
+  "revealedsecret",
+  "seed",
+  "seedhex",
+  "seed_hex",
+  "mnemonic",
+  "private_key",
+  "privatekey",
+  "privkey",
+  "sealed",
+  "sealed_secret",
+  "wallet_secret",
+  "wallet_path",
+  "walletpath",
+]);
+
+const SOL_GET_ROUTES = Object.freeze(["/api/sol/state", "/api/sol/swaps/:id"]);
+const SOL_POST_ROUTES = Object.freeze([
+  "/api/sol/invitation/parse",
+  "/api/sol/invitation/encode",
+  "/api/sol/check-program",
+  "/api/sol/swaps/create",
+  "/api/sol/swaps/intent",
+  "/api/sol/swaps/selftest",
+  "/api/sol/swaps/tick",
+  "/api/sol/swaps/status",
+  "/api/sol/swaps/action",
+]);
+
+const ROUTE_ALLOWLISTS = Object.freeze({
+  "/api/sol/invitation/parse": new Set(["code"]),
+  "/api/sol/invitation/encode": new Set([
+    "profile",
+    "network",
+    "asset",
+    "mint",
+    "program",
+    "program_id",
+    "programId",
+    "contract_version",
+    "noid_micronoid",
+    "noidMicronoid",
+    "noid_amount",
+    "noidAmount",
+    "sol_amount_units",
+    "solAmountUnits",
+    "sol_amount",
+    "solAmount",
+    "bob_noid",
+    "bobNoid",
+    "bob_sol",
+    "bobSol",
+  ]),
+  "/api/sol/check-program": new Set([
+    "profile",
+    "program_id",
+    "programId",
+    "rpc",
+    "rpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
+  ]),
+  "/api/sol/swaps/create": new Set([
+    "id",
+    "role",
+    "profile",
+    "asset",
+    "program_id",
+    "programId",
+    "alice_receiver",
+    "aliceReceiver",
+    "bob_sender",
+    "bobSender",
+    "alice_noid",
+    "aliceNoid",
+    "bob_noid",
+    "bobNoid",
+    "amount_micronoid",
+    "amountMicronoid",
+    "noid_amount",
+    "noidAmount",
+    "sol_amount_units",
+    "solAmountUnits",
+    "sol_amount",
+    "solAmount",
+    "fee_estimate",
+    "feeEstimate",
+    "h_create",
+    "hCreate",
+    "timelock",
+    "generate_sol_key",
+    "generateSolKey",
+    "bundle",
+    "bundle_id",
+    "bundleId",
+    "noid_rpc",
+    "noidRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+  ]),
+  "/api/sol/swaps/intent": new Set([
+    "id",
+    "op",
+    "kind",
+    "lock_id",
+    "lockId",
+    "escrow_pda",
+    "escrowPda",
+    "timelock",
+    "signature",
+    "force",
+  ]),
+  "/api/sol/swaps/selftest": new Set([
+    "id",
+    "call_height",
+    "callHeight",
+    "noid_rpc",
+    "noidRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+  ]),
+  "/api/sol/swaps/tick": new Set([
+    "id",
+    "write",
+    "noid_rpc",
+    "noidRpc",
+    "noid_rpc_2",
+    "noidRpc2",
+    "noid_rpc2_is_remote",
+    "noidRpc2IsRemote",
+    "sol_rpc",
+    "solRpc",
+    "sol_rpc_2",
+    "solRpc2",
+    "sol_rpc2_is_remote",
+    "solRpc2IsRemote",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "lock_id",
+    "lockId",
+    "escrow_pda",
+    "escrowPda",
+    "closed_by",
+    "closedBy",
+    "genesis_hash",
+    "genesisHash",
+  ]),
+  "/api/sol/swaps/status": new Set([
+    "id",
+    "rpc",
+    "rpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
+    "lock_id",
+    "lockId",
+    "claim_cutoff_secs",
+    "claimCutoffSecs",
+  ]),
+  "/api/sol/swaps/action": new Set([
+    "id",
+    "action",
+    "send",
+    "typedConfirm",
+    "typed_confirm",
+    "rpc",
+    "rpc2",
+    "noid_rpc",
+    "noidRpc",
+    "noid_rpc_2",
+    "noidRpc2",
+    "noid_rpc2_is_remote",
+    "noidRpc2IsRemote",
+    "submit_rpcs",
+    "submitRpcs",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
+    "timelock",
+    "min_lock_secs",
+    "minLockSecs",
+    "claim_cutoff_secs",
+    "claimCutoffSecs",
+    "max_priority_fee",
+    "maxPriorityFee",
+    "priority_fee",
+    "priorityFee",
+    "max_attempts",
+    "maxAttempts",
+    "and_close",
+    "andClose",
+    "allow_no_intent",
+    "allowNoIntent",
+    "fee",
+    "ignore_rotation_guard",
+    "ignoreRotationGuard",
+  ]),
+});
+
+function httpError(status, message, extra = {}) {
+  const err = new Error(message);
+  err.status = status;
+  Object.assign(err, extra);
+  return err;
+}
+
+/**
+ * Recursively reject `__proto__`, `constructor`, `prototype`, symbol keys,
+ * non-plain objects, and secret/passphrase fields anywhere in a request payload.
+ */
+function assertNoProtoPollution(value, opts = {}) {
+  const maxDepth = opts.maxDepth || 16;
+  const allowOpeningHexInBundle = opts.allowOpeningHexInBundle === true;
+
+  const walk = (node, depth, inBundle) => {
+    if (depth > maxDepth) {
+      throw httpError(400, "Request body exceeds maximum nesting depth");
+    }
+    if (node === null || node === undefined) return;
+    if (typeof node !== "object") return;
+
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        walk(node[i], depth + 1, inBundle);
+      }
+      return;
+    }
+
+    const proto = Object.getPrototypeOf(node);
+    if (proto !== Object.prototype && proto !== null) {
+      throw httpError(400, "Request body contains invalid object prototype");
+    }
+    if (Object.getOwnPropertySymbols(node).length > 0) {
+      throw httpError(400, "Request body must not contain symbol keys");
+    }
+    for (const key of Object.getOwnPropertyNames(node)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key)) {
+        throw httpError(400, `Forbidden key "${key}" in request body`);
+      }
+      const lower = key.toLowerCase();
+      if (FORBIDDEN_HTTP_SECRET_KEYS.has(lower)) {
+        throw httpError(400, `Forbidden secret/passphrase field "${key}" in HTTP body`);
+      }
+      if (lower === "opening_hex" && !inBundle) {
+        throw httpError(400, `Forbidden field "${key}" in request body`);
+      }
+      const childInBundle = inBundle || (depth === 0 && key === "bundle");
+      walk(node[key], depth + 1, childInBundle);
+    }
+  };
+
+  walk(value, 0, allowOpeningHexInBundle);
+}
+
+/**
+ * Enforce strict per-route key allowlist; reject unknown keys with HTTP 400.
+ */
+function validateAllowedKeys(body, allowSet) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError(400, "Request body must be a JSON object");
+  }
+  for (const key of Object.getOwnPropertyNames(body)) {
+    if (!allowSet.has(key)) {
+      throw httpError(400, `Unknown field "${solOpsModule.stripControlChars(key).slice(0, 64)}"`);
+    }
+  }
+}
+
+function pickAlias(body, snake, camel) {
+  const hasSnake = Object.prototype.hasOwnProperty.call(body, snake);
+  const hasCamel = camel && Object.prototype.hasOwnProperty.call(body, camel);
+  if (hasSnake && hasCamel && body[snake] !== body[camel]) {
+    throw httpError(400, `Provide either "${snake}" or "${camel}", not conflicting values`);
+  }
+  return hasSnake ? body[snake] : hasCamel ? body[camel] : undefined;
+}
+
+function pickAliasMulti(body, names) {
+  const present = names.filter((k) => Object.prototype.hasOwnProperty.call(body, k));
+  if (present.length === 0) return undefined;
+  const first = body[present[0]];
+  for (let i = 1; i < present.length; i++) {
+    if (body[present[i]] !== first) {
+      throw httpError(400, `Provide only one of ${names.map((n) => `"${n}"`).join(", ")}, not conflicting values`);
+    }
+  }
+  return first;
+}
+
+function optString(val, fieldName) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val !== "string") throw httpError(400, `${fieldName} must be a string`);
+  return val;
+}
+
+function reqString(val, fieldName) {
+  if (typeof val !== "string" || val.length === 0) {
+    throw httpError(400, `${fieldName} must be a non-empty string`);
+  }
+  return val;
+}
+
+function optBool(val, fieldName) {
+  if (val === undefined) return undefined;
+  if (typeof val !== "boolean") throw httpError(400, `${fieldName} must be true or false`);
+  return val;
+}
+
+function optIntOrNumericStr(val, fieldName) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0) {
+      throw httpError(400, `${fieldName} must be a non-negative integer`);
+    }
+    return String(val);
+  }
+  if (typeof val === "string") {
+    if (!/^(?:0|[1-9][0-9]{0,29})$/.test(val.trim())) {
+      throw httpError(400, `${fieldName} must be a non-negative base-10 integer string`);
+    }
+    return val.trim();
+  }
+  throw httpError(400, `${fieldName} must be an integer or integer string`);
+}
+
+function optRpcInput(val, fieldName) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === "string") return val;
+  if (Array.isArray(val) && val.every((x) => typeof x === "string")) return val;
+  throw httpError(400, `${fieldName} must be a URL string or array of URL strings`);
+}
+
+function optStringArray(val, fieldName) {
+  if (val === undefined || val === null) return undefined;
+  if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) {
+    throw httpError(400, `${fieldName} must be an array of strings`);
+  }
+  return val;
+}
+
+function defaultSend(csp) {
+  return (res, status, body) => {
+    const data = JSON.stringify(body, null, 2);
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": csp,
+      "cross-origin-resource-policy": "same-origin",
+      "referrer-policy": "no-referrer",
+    });
+    res.end(data);
+  };
+}
+
+function checkAuth(req, method, opts) {
+  const tokenExpected = typeof opts.getToken === "function" ? opts.getToken() : opts.authToken;
+  if (!tokenExpected) return null;
+
+  const headers = (req && req.headers) || {};
+  if (opts.checkHost !== false) {
+    const h = String(headers.host || "").toLowerCase();
+    if (!/^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(h)) {
+      return { status: 403, body: { error: "unexpected Host header" } };
+    }
+  }
+  if (method === "POST") {
+    const origin = headers.origin;
+    if (!origin || origin !== `http://${headers.host}`) {
+      return { status: 403, body: { error: "cross-origin or missing Origin" } };
+    }
+    const sfs = headers["sec-fetch-site"];
+    if (sfs !== undefined && sfs !== "same-origin") {
+      return { status: 403, body: { error: "cross-site request refused" } };
+    }
+  } else {
+    const sfs = headers["sec-fetch-site"];
+    if (sfs !== undefined && sfs !== "same-origin" && sfs !== "none") {
+      return { status: 403, body: { error: "cross-site read refused" } };
+    }
+  }
+
+  const got = Buffer.from(String(headers["x-swap-token"] || ""));
+  const want = Buffer.from(String(tokenExpected));
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+    return {
+      status: method === "POST" ? 403 : 401,
+      body: { error: "missing or wrong token" },
+    };
+  }
+  return null;
+}
+
+/**
+ * Create Solana UI backend route handlers.
+ * @param {object} [opts]
+ * @returns {{ handleGet, handlePost, dispatchGet, dispatchPost }}
+ */
+function createSolRoutes(opts = {}) {
+  const ops = opts.solOps || solOpsModule.createSolOps(opts);
+  const sendFn = typeof opts.send === "function" ? opts.send : defaultSend(opts.csp || DEFAULT_CSP);
+  const scrub = typeof ops.scrubUrlCreds === "function" ? ops.scrubUrlCreds : solOpsModule.scrubUrlCreds;
+
+  async function dispatchGet(pathname) {
+    if (pathname === "/api/sol/state") {
+      return { status: 200, body: ops.getCapabilities() };
+    }
+    const match = /^\/api\/sol\/swaps\/([^/]+)$/.exec(pathname);
+    if (match) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(match[1]);
+      } catch {
+        throw httpError(400, "Malformed swap id encoding");
+      }
+      const swap = ops.getSwap(decoded);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          swap,
+          nextAction: swap.nextAction,
+          fundNoid: swap.fundNoid,
+          expectedConfirms: swap.expectedConfirms,
+          freezeWarning: swap.freezeWarning,
+          stablecoinIssuerFreezeRisk: swap.stablecoinIssuerFreezeRisk,
+        },
+      };
+    }
+    return null;
+  }
+
+  async function dispatchPost(pathname, body) {
+    if (!Object.prototype.hasOwnProperty.call(ROUTE_ALLOWLISTS, pathname)) {
+      return null;
+    }
+    assertNoProtoPollution(body);
+    validateAllowedKeys(body, ROUTE_ALLOWLISTS[pathname]);
+
+    switch (pathname) {
+      case "/api/sol/invitation/parse": {
+        if (typeof body.code !== "string") {
+          throw httpError(400, "code must be a string");
+        }
+        const parsed = ops.parseSolInvitationInput(body.code);
+        if (!parsed.ok) {
+          return {
+            status: 422,
+            body: {
+              ok: false,
+              code: parsed.code,
+              error: parsed.why,
+              mainnetBlocked: Boolean(parsed.mainnetBlocked),
+            },
+          };
+        }
+        return { status: 200, body: parsed };
+      }
+
+      case "/api/sol/invitation/encode": {
+        const res = ops.buildAndEncodeSolInvitation({
+          profile: optString(body.profile, "profile"),
+          network: optString(body.network, "network"),
+          asset: reqString(body.asset, "asset"),
+          mint: body.mint === null ? null : optString(body.mint, "mint"),
+          program: optString(pickAliasMulti(body, ["program", "program_id", "programId"]), "program"),
+          contract_version: body.contract_version,
+          noid_micronoid: optIntOrNumericStr(pickAlias(body, "noid_micronoid", "noidMicronoid"), "noid_micronoid"),
+          noid_amount: optString(pickAlias(body, "noid_amount", "noidAmount"), "noid_amount"),
+          sol_amount_units: optIntOrNumericStr(pickAlias(body, "sol_amount_units", "solAmountUnits"), "sol_amount_units"),
+          sol_amount: optString(pickAlias(body, "sol_amount", "solAmount"), "sol_amount"),
+          bob_noid: reqString(pickAlias(body, "bob_noid", "bobNoid"), "bob_noid"),
+          bob_sol: reqString(pickAlias(body, "bob_sol", "bobSol"), "bob_sol"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/check-program": {
+        const res = await ops.runSolCheckProgram({
+          profile: optString(body.profile, "profile") || "sol-devnet",
+          programId: optString(pickAlias(body, "program_id", "programId"), "program_id"),
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/create": {
+        const bundleVal = body.bundle;
+        if (
+          bundleVal !== undefined &&
+          bundleVal !== null &&
+          typeof bundleVal !== "string" &&
+          (typeof bundleVal !== "object" || Array.isArray(bundleVal))
+        ) {
+          throw httpError(400, "bundle must be a JSON object or JSON string");
+        }
+        const res = await ops.keygenAndCreateSwap({
+          id: reqString(body.id, "id"),
+          role: reqString(body.role, "role"),
+          profile: reqString(body.profile, "profile"),
+          asset: reqString(body.asset, "asset"),
+          programId: optString(pickAlias(body, "program_id", "programId"), "program_id"),
+          aliceReceiver: optString(pickAlias(body, "alice_receiver", "aliceReceiver"), "alice_receiver"),
+          bobSender: optString(pickAlias(body, "bob_sender", "bobSender"), "bob_sender"),
+          aliceNoid: optString(pickAlias(body, "alice_noid", "aliceNoid"), "alice_noid"),
+          bobNoid: reqString(pickAlias(body, "bob_noid", "bobNoid"), "bob_noid"),
+          amountMicronoid: optIntOrNumericStr(pickAlias(body, "amount_micronoid", "amountMicronoid"), "amount_micronoid"),
+          noidAmount: optString(pickAlias(body, "noid_amount", "noidAmount"), "noid_amount"),
+          solAmountUnits: optIntOrNumericStr(pickAlias(body, "sol_amount_units", "solAmountUnits"), "sol_amount_units"),
+          solAmount: optString(pickAlias(body, "sol_amount", "solAmount"), "sol_amount"),
+          feeEstimate: optIntOrNumericStr(pickAlias(body, "fee_estimate", "feeEstimate"), "fee_estimate"),
+          hCreate: optIntOrNumericStr(pickAlias(body, "h_create", "hCreate"), "h_create"),
+          timelock: optIntOrNumericStr(body.timelock, "timelock"),
+          generateSolKey: optBool(pickAlias(body, "generate_sol_key", "generateSolKey"), "generate_sol_key"),
+          bundle: bundleVal,
+          bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
+          noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/intent": {
+        const id = reqString(body.id, "id");
+        const op = reqString(body.op, "op").trim().toLowerCase();
+        if (op === "set") {
+          if (body.force !== undefined) {
+            throw httpError(400, '"force" is only valid for op="clear"');
+          }
+          const res = await ops.runSolIntentSet({
+            id,
+            kind: reqString(body.kind, "kind"),
+            lockId: reqString(pickAlias(body, "lock_id", "lockId"), "lock_id"),
+            escrowPda: reqString(pickAlias(body, "escrow_pda", "escrowPda"), "escrow_pda"),
+            timelock: optIntOrNumericStr(body.timelock, "timelock"),
+            signature: optString(body.signature, "signature"),
+          });
+          return { status: 200, body: res };
+        }
+        if (op === "clear") {
+          for (const extra of ["kind", "lock_id", "lockId", "escrow_pda", "escrowPda", "timelock", "signature"]) {
+            if (body[extra] !== undefined) {
+              throw httpError(400, `"${extra}" is only valid for op="set"`);
+            }
+          }
+          const res = await ops.runSolIntentClear({
+            id,
+            force: optBool(body.force, "force"),
+          });
+          return { status: 200, body: res };
+        }
+        throw httpError(400, 'op must be "set" or "clear"');
+      }
+
+      case "/api/sol/swaps/selftest": {
+        const res = await ops.runSolSelftest({
+          id: reqString(body.id, "id"),
+          callHeight: optIntOrNumericStr(pickAlias(body, "call_height", "callHeight"), "call_height"),
+          noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/tick": {
+        const res = await ops.runSolTick({
+          id: reqString(body.id, "id"),
+          write: optBool(body.write, "write"),
+          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+          noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+          solRpc: optRpcInput(pickAlias(body, "sol_rpc", "solRpc"), "sol_rpc"),
+          solRpc2: optString(pickAlias(body, "sol_rpc_2", "solRpc2"), "sol_rpc_2"),
+          solRpc2IsRemote: optBool(pickAlias(body, "sol_rpc2_is_remote", "solRpc2IsRemote"), "sol_rpc2_is_remote"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          lockId: optString(pickAlias(body, "lock_id", "lockId"), "lock_id"),
+          escrowPda: optString(pickAlias(body, "escrow_pda", "escrowPda"), "escrow_pda"),
+          closedBy: optString(pickAlias(body, "closed_by", "closedBy"), "closed_by"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/status": {
+        const res = await ops.runSolStatus({
+          id: reqString(body.id, "id"),
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+          lockId: optString(pickAlias(body, "lock_id", "lockId"), "lock_id"),
+          claimCutoffSecs: optIntOrNumericStr(pickAlias(body, "claim_cutoff_secs", "claimCutoffSecs"), "claim_cutoff_secs"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/action": {
+        const id = reqString(body.id, "id");
+        const action = reqString(body.action, "action").trim().toLowerCase();
+        if (!solOpsModule.SOL_ALL_ACTIONS.includes(action)) {
+          throw httpError(400, `action must be one of ${solOpsModule.SOL_ALL_ACTIONS.join(", ")}`);
+        }
+        const send = optBool(body.send, "send") === true;
+        const andClose = optBool(pickAlias(body, "and_close", "andClose"), "and_close");
+        const typedConfirm = optString(pickAlias(body, "typedConfirm", "typed_confirm"), "typedConfirm");
+
+        // Pre-validate typedConfirm & Mainnet fail-closed guard at route layer too.
+        const swap = ops.getSwap(id);
+        solOpsModule.assertMainnetFailClosed(swap.profile);
+        const confirmKind =
+          action === "refund" && andClose === true
+            ? "refund_close"
+            : action === "claim_noid"
+              ? (swap.role === "alice" ? "refund_noid" : "claim_noid")
+              : action;
+        if (send) {
+          if (typeof typedConfirm !== "string" || typedConfirm.trim().length === 0) {
+            const expected = ops.expectedConfirmText(swap, confirmKind);
+            throw httpError(400, `typedConfirm is required when send=true (expected: ${expected})`, {
+              code: "CONFIRM_REQUIRED",
+              expectedConfirm: expected,
+            });
+          }
+          const vc = ops.verifyTypedConfirm(swap, confirmKind, typedConfirm);
+          if (!vc.ok) {
+            throw httpError(400, vc.why, { code: "CONFIRM_REQUIRED", expectedConfirm: vc.expected });
+          }
+        }
+
+        if (action === "claim_noid") {
+          const res = await ops.runSolClaimNoid({
+            id,
+            send,
+            typedConfirm,
+            noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+            noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+            noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+            submitRpcs: optStringArray(pickAlias(body, "submit_rpcs", "submitRpcs"), "submit_rpcs"),
+            allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+            allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+            fee: optIntOrNumericStr(body.fee, "fee"),
+            ignoreRotationGuard: optBool(pickAlias(body, "ignore_rotation_guard", "ignoreRotationGuard"), "ignore_rotation_guard"),
+          });
+          return { status: 200, body: res };
+        }
+
+        const res = await ops.runSolHtlcAction({
+          id,
+          action,
+          send,
+          typedConfirm,
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+          timelock: optIntOrNumericStr(body.timelock, "timelock"),
+          minLockSecs: optIntOrNumericStr(pickAlias(body, "min_lock_secs", "minLockSecs"), "min_lock_secs"),
+          claimCutoffSecs: optIntOrNumericStr(pickAlias(body, "claim_cutoff_secs", "claimCutoffSecs"), "claim_cutoff_secs"),
+          maxPriorityFee: optIntOrNumericStr(pickAlias(body, "max_priority_fee", "maxPriorityFee"), "max_priority_fee"),
+          priorityFee: optIntOrNumericStr(pickAlias(body, "priority_fee", "priorityFee"), "priority_fee"),
+          maxAttempts: optIntOrNumericStr(pickAlias(body, "max_attempts", "maxAttempts"), "max_attempts"),
+          andClose,
+          allowNoIntent: optBool(pickAlias(body, "allow_no_intent", "allowNoIntent"), "allow_no_intent"),
+        });
+        return { status: 200, body: res };
+      }
+
+      default:
+        return null;
+    }
+  }
+
+  function toErrorReply(e) {
+    const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    const body = {
+      ok: false,
+      error: scrub((e && e.message) || "Solana request failed"),
+    };
+    if (e && typeof e.code === "string") body.code = e.code;
+    if (e && typeof e.expectedConfirm === "string") body.expectedConfirm = e.expectedConfirm;
+    if (e && typeof e.maybeSent === "boolean") body.maybeSent = e.maybeSent;
+    return { status, body };
+  }
+
+  async function handleGet(req, res, pathname) {
+    if (typeof pathname !== "string" || !pathname.startsWith("/api/sol/")) return false;
+    const authFail = checkAuth(req, "GET", opts);
+    if (authFail) {
+      sendFn(res, authFail.status, authFail.body);
+      return true;
+    }
+    try {
+      const out = await dispatchGet(pathname);
+      if (!out) {
+        sendFn(res, 404, { ok: false, error: "not found" });
+        return true;
+      }
+      sendFn(res, out.status, out.body);
+      return true;
+    } catch (e) {
+      const rep = toErrorReply(e);
+      sendFn(res, rep.status, rep.body);
+      return true;
+    }
+  }
+
+  async function handlePost(req, res, pathname, body) {
+    if (typeof pathname !== "string" || !pathname.startsWith("/api/sol/")) return false;
+    const authFail = checkAuth(req, "POST", opts);
+    if (authFail) {
+      sendFn(res, authFail.status, authFail.body);
+      return true;
+    }
+    try {
+      const out = await dispatchPost(pathname, body);
+      if (!out) {
+        sendFn(res, 404, { ok: false, error: "not found" });
+        return true;
+      }
+      sendFn(res, out.status, out.body);
+      return true;
+    } catch (e) {
+      const rep = toErrorReply(e);
+      sendFn(res, rep.status, rep.body);
+      return true;
+    }
+  }
+
+  return {
+    handleGet,
+    handlePost,
+    dispatchGet,
+    dispatchPost,
+  };
+}
+
+module.exports = {
+  SOL_GET_ROUTES,
+  SOL_POST_ROUTES,
+  ROUTE_ALLOWLISTS,
+  assertNoProtoPollution,
+  validateAllowedKeys,
+  createSolRoutes,
+};

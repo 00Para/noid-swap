@@ -1,0 +1,1368 @@
+"use strict";
+
+/**
+ * Comprehensive offline unit tests for `ui/app/lib/sol-ops.js` (and compatible `ui/app/lib/secrets.js` additions).
+ *
+ * Covers:
+ *  - Constants & metadata parity (`DEVNET_SUGGESTED_PROGRAM_ID`, `SOL_PROFILES`, `SOL_ASSETS`)
+ *  - Path containment (`containSolSwapPath` symlink/traversal/suffix/size guards)
+ *  - Scrubbing (`scrubUrlCreds`, `stripControlChars`, `secrets.redactDeep` / `secretPathReason`)
+ *  - Public swap projection (`readSolSwapPublic` allowlist, zero secret leakage, `fundNoid`, `nextAction`, `expectedConfirms`)
+ *  - BigInt decimal math (`parseDecimalToUnits`, `formatUnits`)
+ *  - Fail-closed policy & RPC checks (`sol-mainnet` always blocked while unpinned, `sol-devnet`/`sol-rehearsal` USDT rejected, custom/Token-2022 mint rejected, dual-RPC Mainnet vs single-RPC Devnet, `issuerFreezeWarning`)
+ *  - Typed confirmation (`expectedConfirmText`, `verifyTypedConfirm`)
+ *  - Invitation parse & encode (`parseSolInvitationInput`, `buildAndEncodeSolInvitation`)
+ *  - Discovery (`listSolSwaps` skips symlinks/unrelated files)
+ *  - Mocked CLI/live orchestration (`keygenAndCreateSwap`, `runSolSelftest`, `runSolTick`, `runSolStatus`, `runSolCheckProgram`, `runSolClaimNoid`, `runSolHtlcAction` lock/claim/refund/close, temp secret file 0700/0600 creation & zero-byte wipe on success and error, `getCapabilities`)
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { PassThrough, Writable } = require("node:stream");
+
+const solOps = require("../lib/sol-ops");
+const solInv = require("../lib/sol-invitation");
+const secrets = require("../lib/secrets");
+const { BOB_NOID, ALICE_NOID, noidAddress } = require("./steps-fixtures/settings");
+
+const REPO = path.resolve(__dirname, "..", "..", "..");
+const solBase58 = require(path.join(REPO, "sol", "src", "base58.js"));
+const solEd25519 = require(path.join(REPO, "sol", "src", "ed25519.js"));
+
+const TEST_ALICE_SEED_HEX = "11".repeat(32);
+const TEST_BOB_SEED_HEX = "22".repeat(32);
+const TEST_ALICE_SOL = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x11)).publicKey32);
+const TEST_BOB_SOL = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x22)).publicKey32);
+const TEST_ESCROW_PDA = solBase58.encodePubkey(Buffer.alloc(32, 0x55));
+const TEST_CONTRACT_ROOT = noidAddress(0xd5);
+const TEST_OFF_CURVE_PDA = (() => {
+  for (let i = 0; i < 255; i++) {
+    const candidate = Buffer.alloc(32, i);
+    if (!solInv.isOnEd25519Curve(candidate)) {
+      return solBase58.encodePubkey(candidate);
+    }
+  }
+  throw new Error("Could not find off-curve candidate");
+})();
+
+const PASSPHRASE = "test-passphrase-solana-00";
+const HEX64_A = "aa".repeat(32);
+const HEX64_B = "bb".repeat(32);
+const HEX64_C = "cc".repeat(32);
+
+function makeTempSolDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-ops-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeSolSwapJson(overrides = {}) {
+  const role = overrides.role || "alice";
+  const profile = overrides.profile || "sol-devnet";
+  const asset = overrides.asset || "sol";
+  const mint =
+    overrides.mint ||
+    (asset === "sol"
+      ? solInv.NATIVE_SOL_MINT_B58
+      : solInv.SOL_ASSET_SPECS[profile === "sol-mainnet" ? "mainnet" : profile === "sol-rehearsal" ? "localnet" : "devnet"][asset.toUpperCase()].mint);
+  const swap = {
+    version: 1,
+    chain: "solana",
+    role,
+    phase: overrides.phase || "created",
+    created_at: 1735000000,
+    public: {
+      contract_version: 2,
+      contract_root: TEST_CONTRACT_ROOT,
+      claim_authority: ALICE_NOID,
+      hashlock: "0x" + HEX64_B,
+      alice_noid: ALICE_NOID,
+      bob_noid: BOB_NOID,
+      amount_micronoid: "10000000",
+      max_fee_micronoid: "50000",
+      h_create: 1000,
+      lock_by_height: 1120,
+      deadline_height: 1240,
+      w_a_s: 120,
+      sol: {
+        profile,
+        asset,
+        mint,
+        program_id: overrides.program_id || solOps.DEVNET_SUGGESTED_PROGRAM_ID,
+        amount_units: overrides.sol_amount_units || (asset === "sol" ? "100000000" : "25000000"),
+        alice_receiver: TEST_ALICE_SOL,
+        bob_sender: TEST_BOB_SOL,
+        timelock: 1735086400,
+      },
+      ...(overrides.publicExtra || {}),
+    },
+    sealed_secret: { alg: "argon2id-xchacha20poly1305", ct: "SUPER_SECRET_CT_DO_NOT_LEAK" },
+    opening_hex: "deadbeef".repeat(8),
+    sol_key: {
+      pubkey: role === "alice" ? TEST_ALICE_SOL : TEST_BOB_SOL,
+      sealed: { alg: "argon2id-xchacha20poly1305", ct: "SUPER_SECRET_KEY_CT" },
+    },
+    ...overrides.topExtra,
+  };
+  if (overrides.noSolKey) delete swap.sol_key;
+  if (overrides.revealedSecretHex) swap.revealed_secret_hex = overrides.revealedSecretHex;
+  if (overrides.observedLockId) swap.observed_lock_id = overrides.observedLockId;
+  if (overrides.observedEscrowPda) swap.observed_escrow_pda = overrides.observedEscrowPda;
+  if (overrides.observedTimelock) swap.observed_timelock = overrides.observedTimelock;
+  if (overrides.pendingIntent) swap.pending_intent = overrides.pendingIntent;
+  if (overrides.noidFundedFinal !== undefined) swap.noid_funded_final = overrides.noidFundedFinal;
+  if (overrides.clientRSelftest) swap.client_r_selftest = overrides.clientRSelftest;
+  return swap;
+}
+
+function makeFakeSpawnChild({ code = 0, stdout = "", stderr = "", signal = null, error = null } = {}) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+  };
+  queueMicrotask(() => {
+    if (error) {
+      child.emit("error", error);
+      return;
+    }
+    if (stdout) child.stdout.write(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout, "utf8"));
+    if (stderr) child.stderr.write(Buffer.isBuffer(stderr) ? stderr : Buffer.from(stderr, "utf8"));
+    child.stdout.end();
+    child.stderr.end();
+    child.emit("exit", code, signal);
+    child.emit("close", code, signal);
+  });
+  return child;
+}
+
+test("constants and metadata match spec and keep SOL_PINNED_PROGRAMS.mainnet === null", () => {
+  assert.equal(solOps.DEVNET_SUGGESTED_PROGRAM_ID, "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU");
+  assert.deepEqual(solOps.SOL_PROFILES, ["sol-devnet", "sol-rehearsal", "sol-mainnet"]);
+  assert.deepEqual(solOps.SOL_ASSETS, ["sol", "usdc", "usdt"]);
+  assert.equal(solInv.SOL_PINNED_PROGRAMS.mainnet, null);
+});
+
+test("containSolSwapPath validates filenames, normalizes id, and blocks traversal/symlinks/size", (t) => {
+  const root = makeTempSolDir(t);
+  const alicePath = path.join(root, "swap-1.sol.json");
+  fs.writeFileSync(alicePath, "{}", "utf8");
+
+  assert.equal(solOps.containSolSwapPath(root, "swap-1", { mustExist: true }), fs.realpathSync(alicePath));
+  assert.equal(solOps.containSolSwapPath(root, "swap-1.sol.json", { mustExist: true }), fs.realpathSync(alicePath));
+  assert.equal(solOps.containSolSwapPath(root, "new-one", { mustExist: false }), path.join(fs.realpathSync(root), "new-one.sol.json"));
+
+  // Reject traversal, separators, null bytes, wrong suffix
+  for (const bad of ["../x", "a/b", "a\\b", "a\0b", ".hidden", "foo.swap.json", "", "   ", "a".repeat(65)]) {
+    assert.throws(() => solOps.containSolSwapPath(root, bad, { mustExist: false }), /Invalid|Swap/i);
+  }
+
+  // Reject symlinked target file and dangling symlink
+  const targetOutside = path.join(os.tmpdir(), `outside-${process.pid}.sol.json`);
+  fs.writeFileSync(targetOutside, "{}", "utf8");
+  t.after(() => fs.rmSync(targetOutside, { force: true }));
+  const linkSwap = path.join(root, "sym.sol.json");
+  fs.symlinkSync(targetOutside, linkSwap);
+  assert.throws(() => solOps.containSolSwapPath(root, "sym", { mustExist: true }), /symlink/i);
+  assert.throws(() => solOps.containSolSwapPath(root, "sym", { mustExist: false }), /symlink/i);
+
+  const dangling = path.join(root, "dangling.sol.json");
+  fs.symlinkSync("/nonexistent/target.sol.json", dangling);
+  assert.throws(() => solOps.containSolSwapPath(root, "dangling", { mustExist: false }), /symlink/i);
+
+  // Reject symlinked solDir
+  const symDir = path.join(os.tmpdir(), `noid-sol-symdir-${process.pid}`);
+  fs.symlinkSync(root, symDir);
+  t.after(() => fs.rmSync(symDir, { force: true }));
+  assert.throws(() => solOps.containSolSwapPath(symDir, "swap-1", { mustExist: true }), /symlink/i);
+
+  // Reject missing when mustExist: true and oversize (> 1 MiB)
+  assert.throws(() => solOps.containSolSwapPath(root, "does-not-exist", { mustExist: true }), (err) => err.status === 404);
+  const bigPath = path.join(root, "big.sol.json");
+  fs.writeFileSync(bigPath, Buffer.alloc(1024 * 1024 + 10, 0x20));
+  assert.throws(() => solOps.containSolSwapPath(root, "big", { mustExist: true }), /exceeds/i);
+});
+
+test("scrubUrlCreds, stripControlChars, and secrets.js scrub credentials, URL path/query secrets, multi-word passphrases, and bidi overrides", () => {
+  const raw =
+    "RPC error https://alice:s3cr3t@api.devnet.solana.com/v2/secretApiKey99?api-key=KEY_999&token=TOK_1&ok=1 " +
+    "POST /v2/secretApiKey99 failed; " +
+    "SWAP_PASSPHRASE=correct horse battery staple\n" +
+    `"seedHex":"${HEX64_A}" keypair=${JSON.stringify(new Array(64).fill(7))} ` +
+    "Program data: Base64SecretBlob== \u202Ebidi\x07ctrl\x7f";
+
+  const scrubbed = solOps.scrubUrlCreds(raw, {
+    secrets: ["s3cr3t"],
+    urls: ["https://alice:s3cr3t@api.devnet.solana.com/v2/secretApiKey99?api-key=KEY_999&token=TOK_1&ok=1"],
+  });
+  assert.ok(!scrubbed.includes("alice:s3cr3t"), "userinfo password must be scrubbed");
+  assert.ok(!scrubbed.includes("secretApiKey99"), "URL path secret must be scrubbed both inside URL and standalone path");
+  assert.ok(scrubbed.includes("POST /<redacted> failed"), "non-root pathname scrubbed to /<redacted>");
+  assert.ok(!scrubbed.includes("KEY_999"), "api-key query must be scrubbed");
+  assert.ok(!scrubbed.includes("TOK_1"), "token query must be scrubbed");
+  assert.ok(!scrubbed.includes("ok=1"), "entire URL query string must be scrubbed (not truncated by inline secret replacement)");
+  assert.ok(scrubbed.includes("https://api.devnet.solana.com"), "origin remains readable");
+  for (const w of ["correct", "horse", "battery", "staple"]) {
+    assert.ok(!scrubbed.includes(w), `multi-word SWAP_PASSPHRASE token "${w}" must be scrubbed`);
+  }
+  assert.ok(!scrubbed.includes(HEX64_A), "64-hex secret must be scrubbed");
+  assert.ok(!scrubbed.includes("[7,7,7"), "64-byte keypair array must be scrubbed");
+  assert.ok(!scrubbed.includes("Base64SecretBlob"), "Program data blob must be scrubbed");
+  assert.ok(!/[\x00-\x08\x0b-\x1f\x7f\u202A-\u202E\u2066-\u2069]/.test(scrubbed));
+
+  // Quoted multi-word SWAP_PASSPHRASE also scrubbed cleanly without eating trailing text
+  const quoted = solOps.scrubUrlCreds('env SWAP_PASSPHRASE="alpha beta gamma" after=ok');
+  assert.ok(!quoted.includes("alpha") && !quoted.includes("beta") && !quoted.includes("gamma"));
+  assert.ok(quoted.includes("after=ok"));
+
+  const cleanLine = solOps.stripControlChars("ab\ncd\u202Eef\u2066gh\x00\x7f");
+  assert.equal(cleanLine, "abcdefgh");
+
+  // Verify secrets.js updates cleanly
+  assert.match(secrets.secretPathReason("/tmp/foo.sol.json"), /sealed secret/i);
+  assert.match(secrets.secretPathReason("/tmp/foo.solkey.json"), /key material/i);
+  const red = secrets.redactDeep({
+    revealed_secret_hex: "abcd".repeat(16),
+    revealedSecret: "1234".repeat(16),
+    seed_hex: "00".repeat(32),
+    seedHex: "11".repeat(32),
+    ok: "keep-me",
+  });
+  assert.equal(red.revealed_secret_hex, secrets.REDACTED);
+  assert.equal(red.revealedSecret, secrets.REDACTED);
+  assert.equal(red.seed_hex, secrets.REDACTED);
+  assert.equal(red.seedHex, secrets.REDACTED);
+  assert.equal(red.ok, "keep-me");
+});
+
+test("readSolSwapPublic projects strictly allowlisted fields, never leaks secrets, and derives FundNoid & confirms", (t) => {
+  const root = makeTempSolDir(t);
+
+  const alicePath = path.join(root, "alice1.sol.json");
+  fs.writeFileSync(
+    alicePath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "alice",
+        profile: "sol-devnet",
+        asset: "usdc",
+        phase: "created",
+        revealedSecretHex: HEX64_C,
+      })
+    ),
+    "utf8"
+  );
+  const alicePub = solOps.readSolSwapPublic(alicePath);
+  const serialized = JSON.stringify(alicePub);
+  assert.ok(!serialized.includes("SUPER_SECRET_CT_DO_NOT_LEAK"));
+  assert.ok(!serialized.includes("SUPER_SECRET_KEY_CT"));
+  assert.ok(!serialized.includes(HEX64_C));
+  assert.ok(!serialized.includes("deadbeef".repeat(8)));
+  assert.equal(secrets.hasSecretField(alicePub), false);
+
+  assert.equal(alicePub.id, "alice1");
+  assert.equal(alicePub.role, "alice");
+  assert.equal(alicePub.asset, "usdc");
+  assert.equal(alicePub.symbol, "USDC");
+  assert.equal(alicePub.solAmount, "25");
+  assert.equal(alicePub.noidAmount, "10");
+  assert.equal(alicePub.hasSealedSecret, true);
+  assert.equal(alicePub.hasRevealedSecret, true);
+  assert.equal(alicePub.hasSolKey, true);
+  assert.equal(alicePub.solKeyPubkey, TEST_ALICE_SOL);
+  assert.ok(alicePub.freezeWarning && /Circle/i.test(alicePub.freezeWarning));
+  assert.equal(alicePub.stablecoinIssuerFreezeRisk, true);
+  assert.equal(alicePub.nextAction.kind, "fund_noid");
+  assert.equal(alicePub.fundNoid.contractRoot, TEST_CONTRACT_ROOT);
+  assert.equal(alicePub.fundNoid.amountMicronoid, "10000000");
+  assert.equal(alicePub.fundNoid.amountNoid, "10");
+  assert.equal(alicePub.expectedConfirms.claim, "SEND CLAIM 25 USDC ON DEVNET");
+  assert.equal(alicePub.expectedConfirms.refund_close, "SEND REFUND_CLOSE 25 USDC ON DEVNET");
+  assert.equal(alicePub.expectedConfirms.claim_noid, "SEND CLAIM_NOID 10 NOID ON DEVNET");
+  assert.equal(alicePub.expectedConfirms.refund_noid, "SEND REFUND_NOID 10 NOID ON DEVNET");
+
+  // Bob in noid_funded w/ finality + selftest -> nextAction lock
+  const bobPath = path.join(root, "bob1.sol.json");
+  fs.writeFileSync(
+    bobPath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-devnet",
+        asset: "sol",
+        phase: "noid_funded",
+        noidFundedFinal: true,
+        clientRSelftest: { passed_at: 1735000010, auth_version: "R-v1", contract_version: 2, call_height: 1000, proof_ms: 42 },
+      })
+    ),
+    "utf8"
+  );
+  const bobPub = solOps.readSolSwapPublic(bobPath);
+  assert.equal(bobPub.freezeWarning, null);
+  assert.equal(bobPub.stablecoinIssuerFreezeRisk, false);
+  assert.equal(bobPub.nextAction.kind, "lock");
+  assert.equal(bobPub.expectedConfirms.lock, "SEND LOCK 0.1 SOL ON DEVNET");
+});
+
+test("parseDecimalToUnits & formatUnits use exact BigInt math and reject floats/malformed values", () => {
+  assert.equal(solOps.parseDecimalToUnits("0.1", 9), 100_000_000n);
+  assert.equal(solOps.parseDecimalToUnits("123456.789012", 6), 123_456_789_012n);
+  assert.equal(solOps.formatUnits("100000000", 9), "0.1");
+  assert.equal(solOps.formatUnits(123_456_789_012n, 6), "123456.789012");
+  assert.equal(solOps.formatUnits("1000000000", 9), "1");
+
+  for (const bad of [0.1, "", "  ", "-1", "1e5", "1.1234567", "abc", ".5", "5."]) {
+    assert.throws(() => solOps.parseDecimalToUnits(bad, 6));
+  }
+});
+
+test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USDT on Devnet/Rehearsal, custom/Token-2022 mints, and Mainnet single-RPC", async (t) => {
+  const root = makeTempSolDir(t);
+
+  // Even when a caller supplies an arbitrary programId, sol-mainnet MUST FAIL CLOSED.
+  assert.throws(() => solOps.assertMainnetFailClosed("sol-mainnet"), (e) => e.code === "MAINNET_NOT_DEPLOYED" && e.status === 409);
+  assert.throws(
+    () =>
+      solOps.resolveSolPolicy({
+        profile: "sol-mainnet",
+        asset: "sol",
+        programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID,
+      }),
+    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+  );
+  assert.throws(
+    () =>
+      solOps.buildAndEncodeSolInvitation({
+        profile: "sol-mainnet",
+        asset: "sol",
+        program: solOps.DEVNET_SUGGESTED_PROGRAM_ID,
+        noid_micronoid: "10000000",
+        sol_amount_units: "100000000",
+        bob_noid: BOB_NOID,
+        bob_sol: TEST_BOB_SOL,
+      }),
+    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+  );
+  await assert.rejects(
+    () =>
+      solOps.keygenAndCreateSwap(
+        {
+          solDir: root,
+          id: "mainnet-create",
+          role: "alice",
+          profile: "sol-mainnet",
+          asset: "sol",
+          programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID,
+          aliceNoid: ALICE_NOID,
+          bobNoid: BOB_NOID,
+          aliceReceiver: TEST_ALICE_SOL,
+          bobSender: TEST_BOB_SOL,
+          amountMicronoid: "10000000",
+          solAmountUnits: "100000000",
+          hCreate: 1000,
+        },
+        { passphrase: PASSPHRASE }
+      ),
+    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+  );
+  await assert.rejects(
+    () =>
+      solOps.runSolCheckProgram({
+        profile: "sol-mainnet",
+        programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID,
+        rpc: "https://rpc1.example",
+        rpc2: "https://rpc2.example",
+      }),
+    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+  );
+
+  // Even if a crafted sol-mainnet swap file exists on disk, selftest/intent/tick/status/action/claim_noid fail closed.
+  const mainSwapPath = path.join(root, "m1.sol.json");
+  fs.writeFileSync(
+    mainSwapPath,
+    JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-mainnet", asset: "sol" })),
+    "utf8"
+  );
+  for (const fn of [
+    () => solOps.runSolSelftest({ solDir: root, id: "m1", callHeight: 1000 }),
+    () => solOps.runSolIntentSet({ solDir: root, id: "m1", kind: "lock_sol", lockId: HEX64_A, escrowPda: TEST_ESCROW_PDA, timelock: 1735086400 }),
+    () => solOps.runSolIntentClear({ solDir: root, id: "m1" }),
+    () => solOps.runSolStatus({ solDir: root, id: "m1", rpc: "https://a.example", rpc2: "https://b.example" }),
+    () => solOps.runSolTick({ solDir: root, id: "m1", noidRpc: "https://a.example", noidRpc2: "https://b.example", solRpc: "https://c.example", solRpc2: "https://d.example" }),
+    () => solOps.runSolHtlcAction({ solDir: root, id: "m1", action: "lock", rpc: "https://a.example", rpc2: "https://b.example" }, { passphrase: PASSPHRASE }),
+    () => solOps.runSolClaimNoid({ solDir: root, id: "m1", noidRpc: "https://a.example", noidRpc2: "https://b.example" }),
+  ]) {
+    await assert.rejects(fn, (e) => e.code === "MAINNET_NOT_DEPLOYED");
+  }
+
+  // Devnet & Rehearsal USDT refused
+  assert.throws(() => solOps.resolveSolPolicy({ profile: "sol-devnet", asset: "usdt" }), /USDT/i);
+  assert.throws(() => solOps.resolveSolPolicy({ profile: "sol-rehearsal", asset: "usdt" }), /USDT/i);
+
+  // Custom / Token-2022 mint rejected (Token-2022 program ID and random mint)
+  assert.throws(
+    () =>
+      solOps.resolveSolPolicy({
+        profile: "sol-devnet",
+        asset: "usdc",
+        mint: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      }),
+    /Token-2022/i
+  );
+  assert.throws(
+    () => solOps.resolveSolPolicy({ profile: "sol-devnet", asset: "usdc", mint: TEST_ALICE_SOL }),
+    /Custom or mismatched mint/i
+  );
+
+  // Mainnet RPC validation rejects single-RPC, missing rpc2, duplicate URLs, same non-loopback host on different ports, plain HTTP & allowPlainHttp=true
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://a.example", rpc2: "https://b.example", allowSingleRpc: true }),
+    /allow-single-rpc/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://a.example", rpc2: "https://b.example", allowPlainHttp: true }),
+    /allow-plain-http/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://a.example" }),
+    /at least 2/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://a.example:443/", rpc2: "https://a.example" }),
+    /distinct/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://a.example:443/", rpc2: "https://a.example:8443/" }),
+    /distinct/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-devnet", rpc: "http://127.0.0.1:8899", rpc2: "http://localhost:8899" }),
+    /distinct/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-devnet", rpc: "http://[::1]:8899", rpc2: "http://127.0.0.1:8899" }),
+    /distinct/i
+  );
+  // Two loopback nodes on DIFFERENT ports are distinct
+  const twoLocal = solOps.validateRpcList({ profile: "sol-devnet", rpc: "http://127.0.0.1:8899", rpc2: "http://localhost:8900" });
+  assert.equal(twoLocal.urls.length, 2);
+  assert.equal(twoLocal.allowSingleRpc, false);
+
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-devnet", rpc: "http://remote.example:8899", allowSingleRpc: true }),
+    /https:\/\//i
+  );
+  // M-4: sol-devnet respects allowSingleRpc=false (refuses single RPC unless allowSingleRpc=true)
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-devnet", rpc: "https://api.devnet.solana.com", allowSingleRpc: false }),
+    /at least 2 distinct/i
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-devnet", rpc: "https://api.devnet.solana.com" }),
+    /at least 2 distinct/i
+  );
+  // Devnet / rehearsal allow single RPC (explicit on devnet, implicit on rehearsal) & loopback HTTP
+  const devSingle = solOps.validateRpcList({ profile: "sol-devnet", rpc: "https://api.devnet.solana.com", allowSingleRpc: true });
+  assert.deepEqual(devSingle.urls, ["https://api.devnet.solana.com"]);
+  assert.equal(devSingle.allowSingleRpc, true);
+  const localHttp = solOps.validateRpcList({ profile: "sol-rehearsal", rpc: "http://127.0.0.1:8899" });
+  assert.deepEqual(localHttp.urls, ["http://127.0.0.1:8899"]);
+  assert.equal(localHttp.allowSingleRpc, true);
+
+  // issuerFreezeWarning
+  assert.match(solOps.issuerFreezeWarning("usdc"), /Circle/i);
+  assert.match(solOps.issuerFreezeWarning("usdt"), /Tether/i);
+  assert.equal(solOps.issuerFreezeWarning("sol"), null);
+});
+
+test("expectedConfirmText & verifyTypedConfirm require exact canonical text", () => {
+  const swap = {
+    profile: "sol-devnet",
+    asset: "sol",
+    solAmountUnits: "100000000",
+    amountMicronoid: "10000000",
+  };
+  assert.equal(solOps.expectedConfirmText(swap, "lock"), "SEND LOCK 0.1 SOL ON DEVNET");
+  assert.equal(solOps.expectedConfirmText(swap, "refund"), "SEND REFUND 0.1 SOL ON DEVNET");
+  assert.equal(solOps.expectedConfirmText(swap, "refund_close"), "SEND REFUND_CLOSE 0.1 SOL ON DEVNET");
+  assert.equal(solOps.expectedConfirmText(swap, "claim_noid"), "SEND CLAIM_NOID 10 NOID ON DEVNET");
+  assert.equal(solOps.expectedConfirmText(swap, "refund_noid"), "SEND REFUND_NOID 10 NOID ON DEVNET");
+  assert.equal(solOps.verifyTypedConfirm(swap, "refund_close", "SEND REFUND_CLOSE 0.1 SOL ON DEVNET").ok, true);
+  assert.equal(solOps.verifyTypedConfirm(swap, "refund_close", "SEND REFUND 0.1 SOL ON DEVNET").ok, false);
+  assert.equal(solOps.verifyTypedConfirm(swap, "lock", "SEND LOCK 0.1 SOL ON DEVNET").ok, true);
+  assert.equal(solOps.verifyTypedConfirm(swap, "lock", "send lock 0.1 sol on devnet").ok, false);
+  assert.equal(solOps.verifyTypedConfirm(swap, "lock", "SEND LOCK 0.2 SOL ON DEVNET").ok, false);
+  assert.equal(solOps.verifyTypedConfirm(swap, "lock", "SEND LOCK 0.1 SOL ON DEVNET\u202E").ok, false);
+});
+
+test("parseSolInvitationInput & buildAndEncodeSolInvitation round-trip Devnet SOL & USDC", () => {
+  const built = solOps.buildAndEncodeSolInvitation({
+    profile: "sol-devnet",
+    asset: "usdc",
+    noid_amount: "10",
+    sol_amount: "25",
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+  });
+  assert.ok(built.code.startsWith("no1dinv1:"));
+  assert.equal(built.profile, "sol-devnet");
+  assert.equal(built.asset, "USDC");
+  assert.match(built.freezeWarning, /Circle/i);
+
+  const parsed = solOps.parseSolInvitationInput(built.code);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.profile, "sol-devnet");
+  assert.equal(parsed.asset, "USDC");
+  assert.equal(parsed.fields.program, solOps.DEVNET_SUGGESTED_PROGRAM_ID);
+  assert.equal(parsed.stablecoinIssuerFreezeRisk, true);
+  assert.equal(parsed.mainnetBlocked, false);
+
+  const bad = solOps.parseSolInvitationInput("not-an-invite\u202E");
+  assert.equal(bad.ok, false);
+  assert.ok(!bad.why.includes("\u202E"));
+});
+
+test("listSolSwaps scans non-recursively and skips symlinks and unrelated files", (t) => {
+  const root = makeTempSolDir(t);
+  fs.writeFileSync(path.join(root, "b-swap.sol.json"), JSON.stringify(makeSolSwapJson({ role: "bob" })), "utf8");
+  fs.writeFileSync(path.join(root, "a-swap.sol.json"), JSON.stringify(makeSolSwapJson({ role: "alice" })), "utf8");
+  fs.writeFileSync(path.join(root, "ignored.bundle.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(root, "ignored.swap.json"), "{}", "utf8");
+  fs.mkdirSync(path.join(root, "nested"));
+  fs.writeFileSync(path.join(root, "nested", "c.sol.json"), JSON.stringify(makeSolSwapJson({ role: "alice" })), "utf8");
+  const outside = path.join(os.tmpdir(), `outside-list-${process.pid}.sol.json`);
+  fs.writeFileSync(outside, JSON.stringify(makeSolSwapJson({ role: "alice" })), "utf8");
+  t.after(() => fs.rmSync(outside, { force: true }));
+  fs.symlinkSync(outside, path.join(root, "linked.sol.json"));
+
+  const listed = solOps.listSolSwaps(root);
+  assert.equal(listed.count, 2);
+  assert.deepEqual(
+    listed.swaps.map((s) => s.id),
+    ["a-swap", "b-swap"]
+  );
+});
+
+test("keygenAndCreateSwap isolates SWAP_PASSPHRASE to swap-cli env only, queries tip height when hCreate omitted, and creates Alice & Bob swaps", async (t) => {
+  const root = makeTempSolDir(t);
+  const calls = [];
+  let createdBundleObj = null;
+
+  const execFileFn = (bin, args, opts, cb) => {
+    calls.push({ bin, args: [...args], env: { ...(opts && opts.env) } });
+    assert.ok(!args.some((a) => String(a).includes(PASSPHRASE)), "passphrase MUST NEVER appear in argv");
+    if (args.includes("keygen")) {
+      assert.equal(opts.env.SWAP_PASSPHRASE, undefined, "live.js must NEVER receive SWAP_PASSPHRASE");
+      cb(null, JSON.stringify({ address: TEST_ALICE_SOL, seedHex: HEX64_A }) + "\n", "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "new") {
+      assert.equal(opts.env.SWAP_PASSPHRASE, PASSPHRASE);
+      const outIdx = args.indexOf("--out");
+      fs.writeFileSync(args[outIdx + 1], JSON.stringify({ version: 1, pubkey: TEST_ALICE_SOL, sealed: { ct: "x" } }), "utf8");
+      cb(null, JSON.stringify({ ok: true, pubkey: TEST_ALICE_SOL }) + "\n", "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "new-alice") {
+      assert.equal(opts.env.SWAP_PASSPHRASE, PASSPHRASE);
+      const outPath = args[args.indexOf("--out") + 1];
+      const bundlePath = args[args.indexOf("--bundle") + 1];
+      const hCreate = Number(args[args.indexOf("--h-create") + 1]);
+      assert.equal(hCreate, 4321);
+      createdBundleObj = { version: 1, chain: "solana", opening_hex: HEX64_C, h_create: hCreate };
+      fs.writeFileSync(bundlePath, JSON.stringify(createdBundleObj), "utf8");
+      fs.writeFileSync(outPath, JSON.stringify(makeSolSwapJson({ role: "alice", phase: "created" })), "utf8");
+      cb(null, JSON.stringify({ ok: true, role: "alice" }) + "\n", "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "new-bob") {
+      assert.equal(opts.env.SWAP_PASSPHRASE, undefined, "Bob without generateSolKey should not receive SWAP_PASSPHRASE");
+      const outPath = args[args.indexOf("--out") + 1];
+      fs.writeFileSync(outPath, JSON.stringify(makeSolSwapJson({ role: "bob", phase: "created", noSolKey: true })), "utf8");
+      cb(null, JSON.stringify({ ok: true, role: "bob" }) + "\n", "");
+      return;
+    }
+    cb(new Error(`Unexpected execFileFn call: ${bin} ${args.join(" ")}`));
+  };
+
+  const spawnFn = (bin, args, opts) => {
+    calls.push({ bin, args: [...args], env: { ...(opts && opts.env) }, via: "spawn" });
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "new") {
+      assert.equal(opts.env.SWAP_PASSPHRASE, PASSPHRASE);
+      const outPath = args[args.indexOf("--out") + 1];
+      fs.writeFileSync(outPath, JSON.stringify({ version: 1, pubkey: TEST_ALICE_SOL, sealed: { ct: "x" } }), "utf8");
+      return makeFakeSpawnChild({ code: 0, stdout: JSON.stringify({ ok: true, pubkey: TEST_ALICE_SOL }) + "\n" });
+    }
+    return makeFakeSpawnChild({ code: 1, stderr: "unexpected spawn" });
+  };
+
+  const fakeFetch = async (_url, init) => {
+    const req = JSON.parse(init.body);
+    assert.equal(req.method, "paranoid_blockCount");
+    return { ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: req.id, result: 4321, error: null }) };
+  };
+
+  const aliceRes = await solOps.keygenAndCreateSwap(
+    {
+      solDir: root,
+      id: "alice-swap",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      aliceNoid: ALICE_NOID,
+      bobNoid: BOB_NOID,
+      bobSender: TEST_BOB_SOL,
+      noidAmount: "10",
+      solAmount: "0.1",
+      generateSolKey: true,
+      noidRpc: "http://127.0.0.1:18443",
+      allowPlainHttp: true,
+    },
+    { execFile: execFileFn, spawn: spawnFn, fetch: fakeFetch, passphrase: PASSPHRASE, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js" }
+  );
+  assert.equal(aliceRes.ok, true);
+  assert.equal(aliceRes.swap.id, "alice-swap");
+  assert.equal(aliceRes.bundleFile, "alice-swap.bundle.json");
+  assert.equal(secrets.hasSecretField(aliceRes), false);
+
+  const bobRes = await solOps.keygenAndCreateSwap(
+    {
+      solDir: root,
+      id: "bob-swap",
+      role: "bob",
+      profile: "sol-devnet",
+      asset: "sol",
+      bobNoid: BOB_NOID,
+      bobSender: TEST_BOB_SOL,
+      noidAmount: "10",
+      solAmount: "0.1",
+      generateSolKey: false,
+      bundle: createdBundleObj,
+    },
+    { execFile: execFileFn, spawn: spawnFn, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js" }
+  );
+  assert.equal(bobRes.ok, true);
+  assert.equal(bobRes.swap.id, "bob-swap");
+});
+
+test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolClaimNoid enforce sanitization, array RPCs, wallet perms, maybeSent & dry-run", async (t) => {
+  const root = makeTempSolDir(t);
+  const bobPath = path.join(root, "bob-ops.sol.json");
+  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc" })), "utf8");
+  const alicePath = path.join(root, "alice-ops.sol.json");
+  fs.writeFileSync(alicePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "usdc" })), "utf8");
+  const walletPath = path.join(root, "alice.wallet");
+  fs.writeFileSync(walletPath, "{}", { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") fs.chmodSync(walletPath, 0o600);
+
+  const tickArgvLog = [];
+  let claimExitMaybeSent = false;
+
+  const execFileFn = (_bin, args, _opts, cb) => {
+    if (args[0] === "sol" && args[1] === "selftest") {
+      cb(null, JSON.stringify({ passed: true, auth_version: "R-v1" }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "tick") {
+      tickArgvLog.push([...args]);
+      cb(
+        null,
+        JSON.stringify({
+          phase: "noid_funded",
+          warnings: ["note from https://u:pw123@rpc.devnet.example?api-key=SECRETX"],
+          blockers: [],
+          revealed_secret_hex: HEX64_C,
+        }),
+        ""
+      );
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "claim") {
+      if (claimExitMaybeSent) {
+        const err = new Error("exit 1");
+        err.code = 1;
+        cb(err, JSON.stringify({ submitted: false, maybe_sent: true, warnings: ["post-write error"] }), "claim not submitted: post-write transport error");
+        return;
+      }
+      cb(
+        null,
+        JSON.stringify({
+          submitted: args.includes("--submit"),
+          txid: HEX64_A,
+          warnings: [],
+        }),
+        ""
+      );
+      return;
+    }
+    if (args[1] === "status") {
+      cb(
+        null,
+        JSON.stringify({
+          escrowState: "locked",
+          revealedSecret: HEX64_C,
+          warnings: ["https://u:pw123@api.devnet.solana.com"],
+        }),
+        ""
+      );
+      return;
+    }
+    if (args[1] === "check-program") {
+      cb(null, JSON.stringify({ ok: true, executable: true, programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID }), "");
+      return;
+    }
+    cb(new Error(`Unexpected call: ${args.join(" ")}`));
+  };
+
+  const deps = { execFile: execFileFn, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js", passphrase: PASSPHRASE, walletPath };
+
+  const st = await solOps.runSolSelftest({ solDir: root, id: "bob-ops", callHeight: 1000 }, deps);
+  assert.equal(st.ok, true);
+
+  // Embedded user:pass@ credentials in RPC inputs are rejected upfront
+  await assert.rejects(
+    () =>
+      solOps.runSolTick(
+        { solDir: root, id: "bob-ops", noidRpc: "https://u:pw123@noid.dev.example", solRpc: "https://rpc.devnet.example", allowSingleRpc: true },
+        deps
+      ),
+    /username\/password credentials/i
+  );
+
+  // Single RPC on devnet requires explicit allowSingleRpc=true (M-4)
+  await assert.rejects(
+    () =>
+      solOps.runSolTick(
+        { solDir: root, id: "bob-ops", noidRpc: "https://noid.dev.example", solRpc: "https://rpc.devnet.example", allowSingleRpc: false },
+        deps
+      ),
+    /at least 2 distinct/i
+  );
+
+  const tk = await solOps.runSolTick(
+    { solDir: root, id: "bob-ops", noidRpc: "https://noid.dev.example?token=NOIDTOK", solRpc: "https://rpc.devnet.example?api-key=SECRETX", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(tk.ok, true);
+  assert.ok(tickArgvLog[tickArgvLog.length - 1].includes("--single-node-ok"));
+  assert.ok(!JSON.stringify(tk).includes("pw123"));
+  assert.ok(!JSON.stringify(tk).includes("SECRETX"));
+  assert.ok(!JSON.stringify(tk).includes(HEX64_C));
+
+  // M-4: Array RPCs with 2 distinct endpoints per chain MUST NOT pass --single-node-ok
+  const tkDualArr = await solOps.runSolTick(
+    {
+      solDir: root,
+      id: "bob-ops",
+      noidRpc: ["https://noid1.dev.example", "https://noid2.dev.example"],
+      solRpc: ["https://sol1.dev.example", "https://sol2.dev.example"],
+    },
+    deps
+  );
+  assert.equal(tkDualArr.ok, true);
+  const dualArgs = tickArgvLog[tickArgvLog.length - 1];
+  assert.ok(!dualArgs.includes("--single-node-ok"), "2-element array RPCs must not add --single-node-ok");
+  assert.ok(dualArgs.includes("--noid-rpc-2") && dualArgs.includes("--sol-rpc-2"));
+
+  const liveSt = await solOps.runSolStatus({ solDir: root, id: "bob-ops", rpc: "https://api.devnet.solana.com?api-key=STATUSTOK", allowSingleRpc: true }, deps);
+  assert.equal(liveSt.status.revealedSecret, undefined);
+  assert.ok(!JSON.stringify(liveSt).includes("pw123"));
+  assert.ok(!JSON.stringify(liveSt).includes(HEX64_C));
+
+  const cp = await solOps.runSolCheckProgram({ profile: "sol-devnet", rpc: "https://api.devnet.solana.com", allowSingleRpc: true }, deps);
+  assert.equal(cp.program.programId, solOps.DEVNET_SUGGESTED_PROGRAM_ID);
+
+  // Claim NOID defaults to dry-run; Bob uses SEND CLAIM_NOID, Alice uses SEND REFUND_NOID (H-3)
+  const cnDry = await solOps.runSolClaimNoid(
+    { solDir: root, id: "bob-ops", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(cnDry.dryRun, true);
+  assert.equal(cnDry.sent, false);
+  assert.equal(cnDry.expectedConfirm, "SEND CLAIM_NOID 10 NOID ON DEVNET");
+
+  // Alice rejects SEND CLAIM_NOID and requires SEND REFUND_NOID
+  await assert.rejects(
+    () =>
+      solOps.runSolClaimNoid(
+        { solDir: root, id: "alice-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+        deps
+      ),
+    (e) => e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === "SEND REFUND_NOID 10 NOID ON DEVNET"
+  );
+
+  const cnSend = await solOps.runSolClaimNoid(
+    {
+      solDir: root,
+      id: "alice-ops",
+      send: true,
+      typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET",
+      noidRpc: "https://noid.dev.example",
+      allowSingleRpc: true,
+    },
+    deps
+  );
+  assert.equal(cnSend.dryRun, false);
+  assert.equal(cnSend.sent, true);
+
+  // Bob send succeeds with SEND CLAIM_NOID and rejects SEND REFUND_NOID
+  await assert.rejects(
+    () =>
+      solOps.runSolClaimNoid(
+        { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+        deps
+      ),
+    (e) => e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === "SEND CLAIM_NOID 10 NOID ON DEVNET"
+  );
+  const bobClaimSend = await solOps.runSolClaimNoid(
+    { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(bobClaimSend.sent, true);
+
+  // M-5: missing wallet file throws sanitized 404 without leaking raw path; 0644 wallet refused on non-Windows
+  const secretWalletPath = path.join(root, "does-not-exist-secret-dir", "missing.wallet");
+  await assert.rejects(
+    () =>
+      solOps.runSolClaimNoid(
+        { solDir: root, id: "alice-ops", noidRpc: "https://noid.dev.example", allowSingleRpc: true, walletPath: secretWalletPath },
+        deps
+      ),
+    (e) => {
+      assert.equal(e.status, 404);
+      assert.ok(!e.message.includes("does-not-exist-secret-dir"), "must not leak filesystem path");
+      assert.ok(!e.message.includes("missing.wallet"), "must not leak wallet filename");
+      return true;
+    }
+  );
+  if (process.platform !== "win32") {
+    const looseWallet = path.join(root, "loose.wallet");
+    fs.writeFileSync(looseWallet, "{}", "utf8");
+    fs.chmodSync(looseWallet, 0o644);
+    await assert.rejects(
+      () =>
+        solOps.runSolClaimNoid(
+          { solDir: root, id: "alice-ops", noidRpc: "https://noid.dev.example", allowSingleRpc: true, walletPath: looseWallet },
+          deps
+        ),
+      (e) => e.status === 400 && /0600|permissions/i.test(e.message)
+    );
+  }
+
+  // M-5: maybe_sent: true propagates from non-zero `sol claim --submit` stdout JSON
+  claimExitMaybeSent = true;
+  await assert.rejects(
+    () =>
+      solOps.runSolClaimNoid(
+        { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+        deps
+      ),
+    (e) => e.maybeSent === true && e.status === 400
+  );
+});
+
+test("runSolHtlcAction auto-records pending_intent via sol intent set, refuses conflicting intent (409), uses real 64-hex solkey emit, enforces refund_close confirm, and wipes --secret-file", async (t) => {
+  const root = makeTempSolDir(t);
+  const bobPath = path.join(root, "bob-htlc.sol.json");
+  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })), "utf8");
+  const alicePath = path.join(root, "alice-htlc.sol.json");
+  fs.writeFileSync(alicePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "sol_locked" })), "utf8");
+
+  // Track temp secret files created via fs wrapper so we can verify 0700 dir, 0600 mode, and zero-byte wipe + unlink.
+  const trackedWrites = [];
+  let failLiveClaim = false;
+  const wrappedFs = Object.create(fs);
+  wrappedFs.writeSync = (fd, buf, offset, len, pos) => {
+    trackedWrites.push({ fd, copy: Buffer.from(buf.subarray(offset || 0, (offset || 0) + (len ?? buf.length))) });
+    return fs.writeSync(fd, buf, offset, len, pos);
+  };
+
+  let lastObservedSecretFile = null;
+  let lastObservedTmpDir = null;
+  const spawnLog = [];
+  const intentCalls = [];
+
+  const execFileFn = (_bin, args, _opts, cb) => {
+    if (args[0] === "sol" && args[1] === "intent" && args[2] === "set") {
+      intentCalls.push([...args]);
+      const swPath = args[args.indexOf("--swap") + 1];
+      const swObj = JSON.parse(fs.readFileSync(swPath, "utf8"));
+      swObj.pending_intent = {
+        kind: args[args.indexOf("--kind") + 1],
+        lock_id_hex: args[args.indexOf("--lock-id") + 1],
+        escrow_pda: args[args.indexOf("--escrow-pda") + 1],
+        timelock: Number(args[args.indexOf("--timelock") + 1]),
+        created_at: 1735000050,
+        tx_signature: null,
+      };
+      fs.writeFileSync(swPath, JSON.stringify(swObj, null, 2), "utf8");
+      cb(null, JSON.stringify({ swap: swPath, pending_intent: swObj.pending_intent }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "intent" && args[2] === "clear") {
+      intentCalls.push([...args]);
+      const swPath = args[args.indexOf("--swap") + 1];
+      const swObj = JSON.parse(fs.readFileSync(swPath, "utf8"));
+      swObj.pending_intent = null;
+      fs.writeFileSync(swPath, JSON.stringify(swObj, null, 2), "utf8");
+      cb(null, JSON.stringify({ swap: swPath, pending_intent: null }), "");
+      return;
+    }
+    cb(new Error(`Unexpected execFile: ${args.join(" ")}`));
+  };
+
+  const spawnFn = (bin, args, opts) => {
+    spawnLog.push({ bin, args: [...args], envKeys: Object.keys(opts.env || {}), hasPass: Boolean(opts.env && opts.env.SWAP_PASSPHRASE) });
+    assert.ok(!args.some((a) => String(a).includes(PASSPHRASE)), "passphrase NEVER in argv");
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "emit") {
+      assert.equal(opts.env.SWAP_PASSPHRASE, PASSPHRASE);
+      // L-1: real swap-cli sol solkey emit wire output (64 lowercase hex chars + newline)
+      return makeFakeSpawnChild({ code: 0, stdout: TEST_BOB_SEED_HEX + "\n" });
+    }
+    if (args[0] === "sol" && args[1] === "secret") {
+      assert.equal(opts.env.SWAP_PASSPHRASE, PASSPHRASE);
+      return makeFakeSpawnChild({ code: 0, stdout: HEX64_C + "\n" });
+    }
+    // live.js call
+    assert.equal(opts.env.SWAP_PASSPHRASE, undefined, "live.js env MUST NOT carry SWAP_PASSPHRASE");
+    const cmd = args[1];
+    assert.ok(args.includes("--key-stdin"));
+    if (cmd === "claim") {
+      const sfIdx = args.indexOf("--secret-file");
+      assert.ok(sfIdx !== -1, "live.js claim MUST ALWAYS pass --secret-file with --key-stdin");
+      lastObservedSecretFile = args[sfIdx + 1];
+      lastObservedTmpDir = path.dirname(lastObservedSecretFile);
+      const dirMode = fs.statSync(lastObservedTmpDir).mode & 0o777;
+      const fileMode = fs.statSync(lastObservedSecretFile).mode & 0o777;
+      assert.equal(dirMode, 0o700);
+      assert.equal(fileMode, 0o600);
+      if (failLiveClaim) {
+        return makeFakeSpawnChild({ code: 1, stderr: "simulated claim error with https://a:b@rpc.example?token=ZZZ" });
+      }
+    }
+    const isSend = args.includes("--send");
+    if (isSend && !args.includes("--allow-no-intent")) {
+      const swPath = args[args.indexOf("--swap") + 1];
+      const swObj = JSON.parse(fs.readFileSync(swPath, "utf8"));
+      assert.ok(swObj.pending_intent, `live.js ${cmd} --send expects pending_intent already persisted in swap file`);
+    }
+    return makeFakeSpawnChild({
+      code: 0,
+      stdout: JSON.stringify({
+        sent: isSend,
+        confirmed: isSend,
+        lockId: HEX64_A,
+        escrowPda: TEST_ESCROW_PDA,
+        timelock: "1735086400",
+        txBase64: "RAW_TX_SHOULD_STRIP",
+        revealedSecret: HEX64_C,
+        warnings: ["https://u:pw@api.devnet.solana.com?api-key=ABC"],
+      }),
+    });
+  };
+
+  const deps = {
+    fs: wrappedFs,
+    execFile: execFileFn,
+    spawn: spawnFn,
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+    passphrase: PASSPHRASE,
+  };
+
+  // Dry-run lock succeeds without typedConfirm, omits --send, and does NOT set pending_intent
+  const lockDry = await solOps.runSolHtlcAction(
+    { solDir: root, id: "bob-htlc", action: "lock", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(lockDry.dryRun, true);
+  assert.equal(lockDry.sent, false);
+  assert.equal(intentCalls.length, 0);
+  assert.equal(lockDry.result.txBase64, undefined);
+  assert.equal(lockDry.result.revealedSecret, undefined);
+  assert.ok(!JSON.stringify(lockDry).includes("pw"));
+  assert.ok(!JSON.stringify(lockDry).includes("ABC"));
+
+  // Send lock requires exact typedConfirm
+  await assert.rejects(
+    () => solOps.runSolHtlcAction({ solDir: root, id: "bob-htlc", action: "lock", send: true, rpc: "https://api.devnet.solana.com", allowSingleRpc: true }, deps),
+    (e) => e.code === "CONFIRM_REQUIRED"
+  );
+
+  // C-1: Send lock derives (lockId, escrowPda, timelock) via dry-run, persists pending_intent via `sol intent set`, then broadcasts `--send`
+  const lockSend = await solOps.runSolHtlcAction(
+    {
+      solDir: root,
+      id: "bob-htlc",
+      action: "lock",
+      send: true,
+      typedConfirm: "SEND LOCK 0.1 SOL ON DEVNET",
+      rpc: "https://api.devnet.solana.com",
+      allowSingleRpc: true,
+    },
+    deps
+  );
+  assert.equal(lockSend.dryRun, false);
+  assert.equal(lockSend.sent, true);
+  assert.equal(intentCalls.length, 1, "should call swap-cli sol intent set once before --send");
+  assert.equal(lockSend.swap.pendingIntent.kind, "lock_sol");
+  assert.equal(lockSend.swap.pendingIntent.lockIdHex, HEX64_A);
+  assert.equal(lockSend.swap.pendingIntent.escrowPda, TEST_ESCROW_PDA);
+
+  // C-1: Repeating send with matching pending_intent reuses it (does NOT call intent set again)
+  const lockSendRetry = await solOps.runSolHtlcAction(
+    {
+      solDir: root,
+      id: "bob-htlc",
+      action: "lock",
+      send: true,
+      typedConfirm: "SEND LOCK 0.1 SOL ON DEVNET",
+      rpc: "https://api.devnet.solana.com",
+      allowSingleRpc: true,
+    },
+    deps
+  );
+  assert.equal(lockSendRetry.sent, true);
+  assert.equal(intentCalls.length, 1, "matching pending_intent must be reused");
+
+  // C-1: Attempting a DIFFERENT action (`refund` while `lock_sol` is pending) MUST refuse with 409 PENDING_INTENT_CONFLICT (never overwrite!)
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        {
+          solDir: root,
+          id: "bob-htlc",
+          action: "refund",
+          send: true,
+          typedConfirm: "SEND REFUND 0.1 SOL ON DEVNET",
+          rpc: "https://api.devnet.solana.com",
+          allowSingleRpc: true,
+        },
+        deps
+      ),
+    (e) => e.status === 409 && e.code === "PENDING_INTENT_CONFLICT" && e.maybeSent === false
+  );
+
+  // Clear pending_intent explicitly via runSolIntentClear
+  const cleared = await solOps.runSolIntentClear({ solDir: root, id: "bob-htlc", force: true }, deps);
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.swap.pendingIntent, null);
+
+  // H-3: refund + andClose requires SEND REFUND_CLOSE (NOT SEND REFUND)
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        {
+          solDir: root,
+          id: "bob-htlc",
+          action: "refund",
+          andClose: true,
+          send: true,
+          typedConfirm: "SEND REFUND 0.1 SOL ON DEVNET",
+          rpc: "https://api.devnet.solana.com",
+          allowSingleRpc: true,
+        },
+        deps
+      ),
+    (e) => e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === "SEND REFUND_CLOSE 0.1 SOL ON DEVNET"
+  );
+  const refundCloseSend = await solOps.runSolHtlcAction(
+    {
+      solDir: root,
+      id: "bob-htlc",
+      action: "refund",
+      andClose: true,
+      send: true,
+      typedConfirm: "SEND REFUND_CLOSE 0.1 SOL ON DEVNET",
+      rpc: "https://api.devnet.solana.com",
+      allowSingleRpc: true,
+    },
+    deps
+  );
+  assert.equal(refundCloseSend.sent, true);
+  assert.equal(refundCloseSend.confirmKind, "refund_close");
+  assert.equal(refundCloseSend.swap.pendingIntent.kind, "refund_sol");
+
+  // Claim succeeds and cleans up + zero-byte overwrites secret file, and ACTIVE_TEMP_SECRET_FILES is empty
+  trackedWrites.length = 0;
+  const claimRes = await solOps.runSolHtlcAction(
+    { solDir: root, id: "alice-htlc", action: "claim", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(claimRes.ok, true);
+  assert.ok(lastObservedSecretFile);
+  assert.equal(fs.existsSync(lastObservedSecretFile), false, "secret file must be unlinked");
+  assert.equal(fs.existsSync(lastObservedTmpDir), false, "temp secret dir must be removed");
+  assert.equal(solOps.ACTIVE_TEMP_SECRET_FILES.size, 0, "tracked temp secret files set must be empty after cleanup");
+  assert.ok(trackedWrites.some((w) => w.copy.equals(Buffer.alloc(w.copy.length, 0))), "must overwrite temp secret file with zero bytes before unlink");
+
+  // Even when live.js claim fails, temp secret file is wiped and deleted AND error URL creds are scrubbed
+  failLiveClaim = true;
+  trackedWrites.length = 0;
+  lastObservedSecretFile = null;
+  lastObservedTmpDir = null;
+  await assert.rejects(
+    () => solOps.runSolHtlcAction({ solDir: root, id: "alice-htlc", action: "claim", rpc: "https://rpc.example?token=ZZZ", allowSingleRpc: true }, deps),
+    (e) => {
+      assert.ok(!e.message.includes("b@"));
+      assert.ok(!e.message.includes("ZZZ"));
+      return true;
+    }
+  );
+  assert.equal(fs.existsSync(lastObservedSecretFile), false);
+  assert.equal(fs.existsSync(lastObservedTmpDir), false);
+  assert.equal(solOps.ACTIVE_TEMP_SECRET_FILES.size, 0);
+  assert.ok(trackedWrites.some((w) => w.copy.equals(Buffer.alloc(w.copy.length, 0))));
+
+  // Refund (--and-close) dry-run & close dry-run on bob
+  failLiveClaim = false;
+  await solOps.runSolIntentClear({ solDir: root, id: "bob-htlc", force: true }, deps);
+  const refundRes = await solOps.runSolHtlcAction(
+    { solDir: root, id: "bob-htlc", action: "refund", andClose: true, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(refundRes.action, "refund");
+  const closeRes = await solOps.runSolHtlcAction(
+    { solDir: root, id: "bob-htlc", action: "close", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(closeRes.action, "close");
+
+  // Role mismatch refused (Alice cannot lock)
+  await assert.rejects(
+    () => solOps.runSolHtlcAction({ solDir: root, id: "alice-htlc", action: "lock", rpc: "https://api.devnet.solana.com", allowSingleRpc: true }, deps),
+    /requires a "bob" swap file/i
+  );
+
+  // C-1: deriveNextAction text accurately explains Tick --write vs intent set (does NOT claim Tick records pending_intent)
+  const aliceRead = solOps.readSolSwapPublic(alicePath);
+  assert.doesNotMatch(aliceRead.nextAction.detail, /Run Tick to record reveal_sol intent/i);
+  assert.match(aliceRead.nextAction.detail, /swap-cli sol intent set/i);
+});
+
+test("H-1: runSpawnCaptured delivers exact non-zero JSON payload over PassThrough and async Writable stdin and zeroes buf after stdin finishes", async () => {
+  const payload = JSON.stringify({ address: TEST_ALICE_SOL, seedHex: TEST_ALICE_SEED_HEX }) + "\n";
+
+  // 1. Real PassThrough stream consumer
+  const bufPt = Buffer.from(payload, "utf8");
+  const ptChunks = [];
+  const resPt = await solOps.runSpawnCaptured("/fake/swap-cli", ["sol", "solkey", "new"], {
+    env: {},
+    stdinBuf: bufPt,
+    spawnFn: () => {
+      const child = new EventEmitter();
+      const pt = new PassThrough();
+      pt.on("data", (chunk) => ptChunks.push(Buffer.from(chunk)));
+      pt.on("end", () => {
+        child.stdout.end(JSON.stringify({ ok: true }) + "\n");
+        child.stderr.end();
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
+      child.stdin = pt;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      return child;
+    },
+  });
+  assert.equal(resPt.code, 0);
+  assert.equal(Buffer.concat(ptChunks).toString("utf8"), payload, "PassThrough consumer must receive exact non-zero JSON payload");
+  assert.equal(bufPt.every((b) => b === 0), true, "PassThrough stdin buffer must be zero-filled after stdin finishes");
+
+  // 2. Delayed async Writable stream (models libuv PipeWrap async flush; synchronous buf.fill(0) would corrupt this to all 0x00!)
+  const bufAsync = Buffer.from(payload, "utf8");
+  const asyncChunks = [];
+  const resAsync = await solOps.runSpawnCaptured("/fake/swap-cli", ["sol", "solkey", "new"], {
+    env: {},
+    stdinBuf: bufAsync,
+    spawnFn: () => {
+      const child = new EventEmitter();
+      const sink = new Writable({
+        write(chunk, _enc, cb) {
+          setTimeout(() => {
+            asyncChunks.push(Buffer.from(chunk));
+            cb();
+          }, 15);
+        },
+      });
+      sink.on("finish", () => {
+        child.stdout.end(JSON.stringify({ ok: true }) + "\n");
+        child.stderr.end();
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
+      child.stdin = sink;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      return child;
+    },
+  });
+  assert.equal(resAsync.code, 0);
+  assert.equal(Buffer.concat(asyncChunks).toString("utf8"), payload, "async Writable child must receive exact non-zero JSON payload");
+  assert.equal(bufAsync.every((b) => b === 0), true, "async Writable stdin buffer must be zero-filled after stdin finishes");
+});
+
+test("M-3: runKeyPipedLiveCommand and writeSecretToFdFromCli enforce timeouts (SIGTERM -> SIGKILL), kill peer on error, and check emitRes.error", async (t) => {
+  const root = makeTempSolDir(t);
+  const bobPath = path.join(root, "bob-m3.sol.json");
+  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })), "utf8");
+  const alicePath = path.join(root, "alice-m3.sol.json");
+  fs.writeFileSync(alicePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "sol_locked" })), "utf8");
+
+  // 1. Timeout escalates SIGTERM -> SIGKILL on hung piped children
+  const killedSignals = { emit: [], live: [] };
+  const hangSpawn = (_bin, args) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    const bucket = args[0] === "sol" ? killedSignals.emit : killedSignals.live;
+    child.kill = (sig) => {
+      bucket.push(sig);
+    };
+    return child;
+  };
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        { solDir: root, id: "bob-m3", action: "lock", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+        { spawn: hangSpawn, timeoutMs: 30, killGraceMs: 25, passphrase: PASSPHRASE, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js" }
+      ),
+    (e) => e.status === 504 && /timed out/i.test(e.message)
+  );
+  assert.ok(killedSignals.emit.includes("SIGTERM") && killedSignals.emit.includes("SIGKILL"));
+  assert.ok(killedSignals.live.includes("SIGTERM") && killedSignals.live.includes("SIGKILL"));
+
+  // 2. emitChild 'error' kills peer liveChild immediately and throws explicit emit error (even if liveChild would otherwise hang)
+  const peerSignals = [];
+  const emitErrorSpawn = (_bin, args) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "emit") {
+      child.kill = () => {};
+      queueMicrotask(() => child.emit("error", new Error("spawn ENOENT swap-cli")));
+    } else {
+      child.kill = (sig) => {
+        peerSignals.push(sig);
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("exit", null, sig);
+        child.emit("close", null, sig);
+      };
+    }
+    return child;
+  };
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        { solDir: root, id: "bob-m3", action: "lock", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+        { spawn: emitErrorSpawn, timeoutMs: 2000, killGraceMs: 50, passphrase: PASSPHRASE, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js" }
+      ),
+    (e) => e.status === 500 && /ENOENT/.test(e.message) && e.maybeSent === false
+  );
+  assert.ok(peerSignals.includes("SIGTERM"), "liveChild peer must be killed immediately when emitChild errors");
+
+  // 3. writeSecretToFdFromCli timeout escalates SIGTERM -> SIGKILL and cleans up temp secret file
+  const secretSignals = [];
+  const hangSecretSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = (sig) => secretSignals.push(sig);
+    return child;
+  };
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        { solDir: root, id: "alice-m3", action: "claim", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+        { spawn: hangSecretSpawn, timeoutMs: 30, killGraceMs: 25, passphrase: PASSPHRASE, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js" }
+      ),
+    (e) => e.status === 504 && /timed out/i.test(e.message)
+  );
+  assert.ok(secretSignals.includes("SIGTERM") && secretSignals.includes("SIGKILL"));
+  assert.equal(solOps.ACTIVE_TEMP_SECRET_FILES.size, 0, "temp secret file unregistered even after timeout");
+});
+
+test("L-1: offline contract check against real sol/scripts/live.js (--help and pending_intent refusal without network)", async (t) => {
+  const realLiveJs = path.join(REPO, "sol", "scripts", "live.js");
+  assert.equal(fs.existsSync(realLiveJs), true);
+
+  // 1. Real live.js --help lists all expected commands & flags
+  const helpRes = await solOps.runSpawnCaptured(process.execPath, [realLiveJs, "--help"], {
+    env: { PATH: process.env.PATH || "" },
+    timeoutMs: 10_000,
+  });
+  assert.equal(helpRes.code, 0, helpRes.stderr);
+  for (const token of ["lock", "claim", "refund", "close", "status", "check-program", "keygen", "--key-stdin", "--secret-file", "--allow-no-intent"]) {
+    assert.ok(helpRes.stdout.includes(token), `real live.js --help should mention ${token}`);
+  }
+
+  // 2. Real live.js lock --swap FILE --key-stdin --send WITHOUT pending_intent refuses offline BEFORE any RPC call
+  const root = makeTempSolDir(t);
+  const swapPath = path.join(root, "real-contract.sol.json");
+  fs.writeFileSync(
+    swapPath,
+    JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })),
+    "utf8"
+  );
+  const seedBuf = Buffer.from(TEST_BOB_SEED_HEX + "\n", "utf8");
+  const lockRefused = await solOps.runSpawnCaptured(
+    process.execPath,
+    [
+      realLiveJs,
+      "lock",
+      "--swap",
+      swapPath,
+      "--key-stdin",
+      "--cluster",
+      "devnet",
+      "--rpc",
+      "https://127.0.0.1:1",
+      "--allow-single-rpc",
+      "--send",
+    ],
+    {
+      env: { PATH: process.env.PATH || "" },
+      stdinBuf: seedBuf,
+      timeoutMs: 10_000,
+    }
+  );
+  assert.notEqual(lockRefused.code, 0, "real live.js lock --send without pending_intent must exit non-zero");
+  assert.match(lockRefused.stderr + lockRefused.stdout, /pending_intent/i);
+  assert.equal(seedBuf.every((b) => b === 0), true, "seed buffer zeroed after real child_process stdin write");
+});
+
+test("getCapabilities reports mainnetBlocked, devnetSuggestedProgramId, freeze warnings, and handles missing solDir", (t) => {
+  const missingDir = path.join(os.tmpdir(), `does-not-exist-sol-${process.pid}`);
+  const capsMissing = solOps.getCapabilities(missingDir);
+  assert.equal(capsMissing.ok, true);
+  assert.equal(capsMissing.mainnetPinned, false);
+  assert.equal(capsMissing.mainnetBlocked, true);
+  assert.equal(capsMissing.devnetSuggestedProgramId, solOps.DEVNET_SUGGESTED_PROGRAM_ID);
+  assert.equal(capsMissing.solDirExists, false);
+  assert.deepEqual(capsMissing.swaps, []);
+
+  const usdc = capsMissing.assets.find((a) => a.asset === "usdc");
+  assert.ok(usdc && /Circle/i.test(usdc.freezeWarning) && usdc.stablecoinIssuerFreezeRisk === true);
+  const sol = capsMissing.assets.find((a) => a.asset === "sol");
+  assert.equal(sol.freezeWarning, null);
+  assert.equal(sol.stablecoinIssuerFreezeRisk, false);
+
+  const existing = makeTempSolDir(t);
+  fs.writeFileSync(path.join(existing, "s1.sol.json"), JSON.stringify(makeSolSwapJson({ role: "alice" })), "utf8");
+  const caps = solOps.getCapabilities(existing);
+  assert.equal(caps.solDirExists, true);
+  assert.equal(caps.count, 1);
+  assert.equal(caps.swaps[0].id, "s1");
+});

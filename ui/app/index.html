@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/launch.css">
   <link rel="stylesheet" href="/board.css">
   <link rel="stylesheet" href="/orderbook.css">
+  <link rel="stylesheet" href="/sol.css">
 </head>
 <body>
   <a id="skip-link" class="skip" href="#next-action">Skip to the next action</a>
@@ -24,6 +25,7 @@
         <div class="strip-tools">
           <div id="role-switch" class="seg" role="group" aria-label="Which side you are on"></div>
           <button id="orderbook-toggle" type="button" class="btn ghost sm">Orderbook</button>
+          <button id="sol-toggle" type="button" class="btn ghost sm" aria-expanded="false">Solana</button>
           <button id="refresh" type="button" class="btn ghost sm">Refresh</button>
         </div>
       </div>
@@ -36,6 +38,7 @@
 
   <main id="main" class="wrap">
     <section id="ob-root" class="ob" aria-label="Two-sided orderbook" hidden></section>
+    <div id="sol-root" class="sol-root" hidden></div>
     <div id="pg-root" class="pg" hidden></div>
     <div id="bd-root" class="bd" hidden></div>
     <section id="pg-card" class="sc-card" tabindex="-1" aria-label="This swap, step by step" hidden></section>
@@ -92,6 +95,7 @@
   <script src="/board.js"></script>
   <script src="/programwords.js"></script>
   <script src="/orderbook-panel.js"></script>
+  <script src="/sol-panel.js"></script>
   <script src="/operator.js"></script>
 </body>
 </html>

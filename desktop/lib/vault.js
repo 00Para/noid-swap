@@ -103,6 +103,7 @@ function createVault(deps) {
   const randomInt = deps.randomInt || crypto.randomInt;
   const dir = path.join(dataDir, "vault");
   const runsDir = path.join(dataDir, "runs");
+  const solDir = path.join(dataDir, "sol");
   const file = (n) => path.join(dir, n);
 
   const st = { mode: null, ready: false, why: "the vault is not open yet", confirmed: false, check: null, sessionKey: null, opening: null };
@@ -556,6 +557,16 @@ function createVault(deps) {
           /* an unreadable folder is skipped */
         }
       }
+    }
+    // Solana swaps share `<dataDir>/sol/vault-check.json`: protect its install secret too.
+    try {
+      const stSol = fs.lstatSync(solDir);
+      if (!stSol.isSymbolicLink() && stSol.isDirectory()) {
+        const o = jsonFile(path.join(solDir, F_RUN_CHECK), RUN_CHECK_SHAPE);
+        if (o) out.add(o.check);
+      }
+    } catch {
+      /* missing or unreadable sol folder is skipped */
     }
     return out;
   }

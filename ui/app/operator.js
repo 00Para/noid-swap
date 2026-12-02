@@ -1920,6 +1920,7 @@
         window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle });
       }
     }
+    if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render(); } });
       const foot = $("foot-note");

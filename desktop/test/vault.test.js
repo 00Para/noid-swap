@@ -837,3 +837,46 @@ test("fallback mode: a restore whose old secret cannot be moved aside deletes no
   const again = createVault({ dataDir: A.dataDir, keyStore: ks, secretUi: createFakeSecretUi({ askText: { fallback: ["correct horse battery"] } }) });
   assert.equal((await again.open()).state, "ready", "the vault still opens with its own passphrase");
 });
+
+test("H-6: <dataDir>/sol/vault-check.json protects a Solana-only install from adopting a foreign recovery secret or generating a new secret", async () => {
+  const solOnly = makeVault();
+  await solOnly.vault.open();
+  const codeA = codeFromShown(solOnly.ui);
+  const solDir = path.join(solOnly.dataDir, "sol");
+  fs.mkdirSync(solDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(solDir, "vault-check.json"), `${JSON.stringify({ v: 1, check: solOnly.vault.keyCheck() }, null, 2)}\n`, { mode: 0o600 });
+  const wantPass = solOnly.vault.passphraseFor(solDir, R);
+
+  const foreign = makeVault();
+  await foreign.vault.open();
+  const codeForeign = codeFromShown(foreign.ui);
+
+  // 1. Live install with ONLY <dataDir>/sol/vault-check.json (empty runs/) MUST refuse adopting a foreign recovery code.
+  const liveAttempt = createVault({
+    dataDir: solOnly.dataDir,
+    keyStore: solOnly.keyStore,
+    secretUi: createFakeSecretUi({ askText: { restore: [codeForeign] } }),
+  });
+  assert.equal((await liveAttempt.open()).state, "ready");
+  const beforeLive = snapshot(solOnly.dataDir);
+  const refusedLive = await liveAttempt.restore();
+  assert.equal(refusedLive.ok, false);
+  assert.match(refusedLive.why, /already has swaps under its own secret/);
+  assert.deepEqual(snapshot(solOnly.dataDir), beforeLive);
+
+  // 2. If <dataDir>/vault is lost while <dataDir>/sol/vault-check.json remains, open() MUST lock (never silently create a new secret),
+  //    refuse a foreign code, and restore cleanly with its own code.
+  fs.rmSync(path.join(solOnly.dataDir, "vault"), { recursive: true });
+  const lostVault = createVault({
+    dataDir: solOnly.dataDir,
+    keyStore: solOnly.keyStore,
+    secretUi: createFakeSecretUi({ askText: { restore: [codeForeign, codeA] }, autoTypeBack: true }),
+  });
+  assert.deepEqual(await lostVault.open(), { state: "locked" });
+  assert.match(lostVault.ready().why, /restore with your recovery code/);
+  const refusedLost = await lostVault.restore();
+  assert.equal(refusedLost.ok, false);
+  assert.match(refusedLost.why, /not the one of these run folders/);
+  assert.deepEqual(await lostVault.restore(), { ok: true, why: null });
+  assert.equal(lostVault.passphraseFor(solDir, R), wantPass);
+});
