@@ -13,6 +13,7 @@
  *   stage/eth/scripts/                 live.js and every local file it requires, found by following require()
  *   stage/eth/artifacts/contracts/..   HTLC.json, HTLCPoseidonV2.json and HTLCPoseidonERC20.json (the compiled contracts)
  *   stage/eth/package.json + lock      from desktop/runtime/ (the workflow then runs npm ci --omit=dev --ignore-scripts there)
+ *   stage/sol/scripts/live.js + src/   sol/scripts/live.js and every local file it requires under sol/ (zero npm deps)
  *   stage/equiv/portable/src/          basis_tables.rs, constants.rs, lib.rs (poseidon2b.js reads them at run time)
  *   stage-bin/swap-cli(.exe)           from this run's swap-cli job, checked against its .sha256 file
  *
@@ -27,6 +28,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { isBuiltin } = require("module");
 
 const UNPACKED = "app.asar.unpacked";
 const BIN = "bin";
@@ -59,6 +61,7 @@ function copyTree(src, dst, skip = () => false, rel = "") {
 }
 
 function copyFile(from, to) {
+  if (fs.lstatSync(from).isSymbolicLink()) throw new Error(`${from} is a symbolic link: not staged`);
   fs.mkdirSync(path.dirname(to), { recursive: true });
   fs.copyFileSync(from, to);
 }
@@ -68,6 +71,35 @@ function mustBeFile(file, what) {
 }
 function mustBeDir(dir, what) {
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`required folder missing: ${what} (${dir})`);
+}
+
+/**
+ * Reject `target` if it escapes `rootDir`, if any segment from `rootDir` down to `target` (inclusive) is a symbolic
+ * link, or if `realpathSync(target)` resolves outside `realpathSync(rootDir)`. Walking downward from `rootDir` keeps
+ * macOS `/var` -> `/private/var` ancestors above `rootDir` safe.
+ */
+function assertNoSymlinkBetween(rootDir, target) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(target);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`${targetAbs} lies outside ${rootAbs}: not staged`);
+  }
+  let cur = rootAbs;
+  if (fs.lstatSync(cur).isSymbolicLink()) throw new Error(`${cur} is a symbolic link: not staged`);
+  if (rel !== "") {
+    for (const seg of rel.split(path.sep)) {
+      if (!seg) continue;
+      cur = path.join(cur, seg);
+      if (fs.lstatSync(cur).isSymbolicLink()) throw new Error(`${cur} is a symbolic link: not staged`);
+    }
+  }
+  const realRoot = fs.realpathSync(rootAbs);
+  const realTarget = fs.realpathSync(targetAbs);
+  const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  if (realTarget !== realRoot && !realTarget.startsWith(realRootPrefix)) {
+    throw new Error(`${targetAbs} resolves outside ${rootAbs}: not staged`);
+  }
 }
 
 // ---- the require closure of live.js --------------------------------------------------------------------------------
@@ -86,12 +118,17 @@ function resolveLocal(fromDir, spec) {
 }
 
 /**
- * Follow the local (relative) requires of `entry`. Every one must resolve to a file inside `root`.
- * Bare names ("fs", "node:net", "ethers") are not followed. Returns absolute paths, the entry first.
+ * Follow the local (relative) requires of `entry`. Every one must resolve to a file inside `root` (or one of `root`
+ * if an array of directories is passed), unless listed in `opts.allowExternal` (already-staged files).
+ * Bare names ("fs", "node:net", "ethers") are not followed; with `opts.forbidBareNonBuiltin: true`, any bare name
+ * that is not a Node built-in throws. Returns absolute paths, the entry first.
  */
-function requireClosure(entry, root) {
-  const rootAbs = path.resolve(root);
-  const inside = (f) => f === rootAbs || f.startsWith(rootAbs + path.sep);
+function requireClosure(entry, root, opts = {}) {
+  const roots = (Array.isArray(root) ? root : [root]).map((r) => path.resolve(r));
+  const rootLabel = Array.isArray(root) ? root.join(", ") : root;
+  const rootOf = (f) => roots.find((r) => f === r || f.startsWith(r + path.sep)) || null;
+  const allowExternal = new Set((opts.allowExternal || []).map((f) => path.resolve(f)));
+  const forbidBareNonBuiltin = opts.forbidBareNonBuiltin === true;
   const seen = new Set();
   const order = [];
   const visit = (file) => {
@@ -100,14 +137,31 @@ function requireClosure(entry, root) {
     order.push(file);
     if (!file.endsWith(".js")) return;
     for (const spec of readRequires(fs.readFileSync(file, "utf8"))) {
-      if (!spec.startsWith(".")) continue;
+      if (!spec.startsWith(".")) {
+        if (forbidBareNonBuiltin && !isBuiltin(spec)) {
+          throw new Error(`${path.basename(file)} requires "${spec}", which is not a Node built-in: sol/ ships no node_modules`);
+        }
+        continue;
+      }
       const target = resolveLocal(path.dirname(file), spec);
       if (target === null) throw new Error(`${path.basename(file)} requires "${spec}", which does not exist`);
-      if (!inside(target)) throw new Error(`${path.basename(file)} requires "${spec}", which lies outside ${root}: it would not be staged`);
-      visit(target);
+      const targetRoot = rootOf(target);
+      if (targetRoot) {
+        assertNoSymlinkBetween(targetRoot, target);
+        visit(target);
+      } else if (allowExternal.has(target)) {
+        if (fs.lstatSync(target).isSymbolicLink()) throw new Error(`${target} is a symbolic link: not staged`);
+        continue;
+      } else {
+        throw new Error(`${path.basename(file)} requires "${spec}", which lies outside ${rootLabel}: it would not be staged`);
+      }
     }
   };
-  visit(path.resolve(entry));
+  const entryAbs = path.resolve(entry);
+  const entryRoot = rootOf(entryAbs);
+  if (entryRoot) assertNoSymlinkBetween(entryRoot, entryAbs);
+  else if (fs.lstatSync(entryAbs).isSymbolicLink()) throw new Error(`${entryAbs} is a symbolic link: not staged`);
+  visit(entryAbs);
   return order;
 }
 
@@ -160,6 +214,7 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   mustBeDir(R("ui", "app", "vendor"), "ui/app/vendor");
   mustBeDir(R("ui", "app", "fonts"), "ui/app/fonts");
   mustBeFile(R("eth", "scripts", "live.js"), "eth/scripts/live.js");
+  mustBeFile(R("sol", "scripts", "live.js"), "sol/scripts/live.js");
   for (const a of ARTIFACT_FILES) mustBeFile(R("eth", "artifacts", ...a.split("/")), `eth/artifacts/${a} (run npx hardhat compile in eth/)`);
   for (const f of SPEC_FILES) mustBeFile(R("equiv", "portable", "src", f), `equiv/portable/src/${f}`);
   mustBeFile(path.join(swapCliDir, exe), `${exe} from the swap-cli job`);
@@ -174,6 +229,8 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   if (fs.statSync(path.join(swapCliDir, exe)).size === 0) throw new Error(`${exe} is empty`);
 
   // eth/scripts: the closure of live.js, confined to eth/scripts
+  assertNoSymlinkBetween(repo, R("eth"));
+  assertNoSymlinkBetween(repo, R("sol"));
   const scriptsRoot = R("eth", "scripts");
   const closure = requireClosure(R("eth", "scripts", "live.js"), scriptsRoot);
   const poseidonFile = R("eth", "scripts", "poseidon", "poseidon2b.js");
@@ -184,6 +241,17 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
     const dir = poseidonSpecDir(poseidonFile);
     if (path.resolve(dir) !== path.resolve(want)) throw new Error(`poseidon2b.js reads ${dir}, the stage lays the Rust files at ${want}`);
   }
+
+  // sol/: the closure of sol/scripts/live.js, confined to sol/scripts and sol/src (plus already-staged files in the
+  // eth/scripts closure, e.g. poseidon2b.js) with zero third-party npm dependencies (Node built-ins only).
+  const solRoot = R("sol");
+  const solClosure = requireClosure(R("sol", "scripts", "live.js"), [R("sol", "scripts"), R("sol", "src")], {
+    allowExternal: closure,
+    forbidBareNonBuiltin: true,
+  });
+
+  for (const f of closure) assertNoSymlinkBetween(repo, f);
+  for (const f of solClosure) assertNoSymlinkBetween(repo, f);
 
   fs.rmSync(out, { recursive: true, force: true });
   fs.rmSync(binOut, { recursive: true, force: true });
@@ -224,6 +292,9 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   copyFile(R("desktop", "runtime", "package.json"), path.join(out, "eth", "package.json"));
   copyFile(R("desktop", "runtime", "package-lock.json"), path.join(out, "eth", "package-lock.json"));
 
+  // sol/ (the closure of sol/scripts/live.js only: sol/scripts/... and sol/src/...)
+  for (const f of solClosure) copyFile(f, path.join(out, "sol", path.relative(solRoot, f)));
+
   // equiv/portable/src/
   for (const f of SPEC_FILES) copyFile(R("equiv", "portable", "src", f), path.join(out, "equiv", "portable", "src", f));
 
@@ -231,7 +302,12 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   copyFile(path.join(swapCliDir, exe), path.join(binOut, exe));
   fs.chmodSync(path.join(binOut, exe), 0o755);
 
-  return { version: pkg.version, closure: closure.map((f) => posix(path.relative(repo, f))), exe };
+  return {
+    version: pkg.version,
+    closure: closure.map((f) => posix(path.relative(repo, f))),
+    solClosure: solClosure.map((f) => posix(path.relative(repo, f))),
+    exe,
+  };
 }
 
 /** Walk node_modules: the package keys ("node_modules/a", "node_modules/@s/b", "node_modules/a/node_modules/c") that are installed. */
@@ -284,8 +360,43 @@ function checkStage(out) {
   const have = listInstalled(S("eth", "node_modules"));
   for (const k of want) if (!have.includes(k)) problems.push(`${k} is in the lock and not installed`);
   for (const k of have) if (!want.includes(k)) problems.push(`${k} is installed and not in the lock`);
+  // sol/: sol/scripts/live.js is present, resolves cleanly with zero npm dependencies, and has no stray files
+  const stagedSolDir = S("sol");
+  const stagedSolLive = S("sol", "scripts", "live.js");
+  let solIsSymlink = false;
+  try {
+    solIsSymlink = fs.lstatSync(stagedSolDir).isSymbolicLink();
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  if (solIsSymlink) {
+    problems.push("sol is a symbolic link: not staged");
+  } else if (!fs.existsSync(stagedSolLive)) {
+    problems.push("stage/sol/scripts/live.js is missing");
+  } else {
+    try {
+      const stagedEthScripts = S("eth", "scripts");
+      const stagedEthClosure = fs.existsSync(S("eth", "scripts", "live.js")) ? requireClosure(S("eth", "scripts", "live.js"), stagedEthScripts) : [];
+      const stagedPoseidon = S("eth", "scripts", "poseidon", "poseidon2b.js");
+      if (fs.existsSync(stagedPoseidon)) {
+        for (const f of requireClosure(stagedPoseidon, stagedEthScripts)) if (!stagedEthClosure.includes(f)) stagedEthClosure.push(f);
+      }
+      const stagedSolClosure = requireClosure(stagedSolLive, [S("sol", "scripts"), S("sol", "src")], {
+        allowExternal: stagedEthClosure,
+        forbidBareNonBuiltin: true,
+      });
+      const expectedSol = new Set(stagedSolClosure.map((f) => posix(path.relative(out, f))));
+      const actualSol = [];
+      walkFiles(out, "sol", actualSol);
+      for (const rel of actualSol.sort(byCodeUnit)) {
+        if (!expectedSol.has(rel)) problems.push(`${rel} is in the stage but not required by sol/scripts/live.js`);
+      }
+    } catch (e) {
+      problems.push(`stage/sol: ${e.message}`);
+    }
+  }
   // nothing that must not ship
-  for (const rel of ["desktop/test", "desktop/scripts", "desktop/runtime", "desktop/stage", "ui/app/test", "ui/app/mock"]) {
+  for (const rel of ["desktop/test", "desktop/scripts", "desktop/runtime", "desktop/stage", "ui/app/test", "ui/app/mock", "sol/test", "sol/program", "sol/node_modules"]) {
     if (fs.existsSync(S(...rel.split("/")))) problems.push(`${rel} is in the stage`);
   }
   const readmes = [];
@@ -323,10 +434,10 @@ function listResourceFiles(resourcesDir) {
   return files.sort(byCodeUnit);
 }
 
-// Files without which the packed program cannot run live.js and its Ethereum steps. The manifest is made from what the builder really
-// placed, so a file the builder leaves out would never be missed by the manifest alone (a build by hand on a Mac: electron-builder
+// Files without which the packed program cannot run live.js (Ethereum and Solana steps). The manifest is made from what the builder
+// really placed, so a file the builder leaves out would never be missed by the manifest alone (a build by hand on a Mac: electron-builder
 // dropped stage/eth/node_modules, and every check passed). A manifest without them is not written, and one that does not list them fails.
-const REQUIRED_PACKED = [`${UNPACKED}/eth/scripts/live.js`, `${UNPACKED}/eth/node_modules/ethers/package.json`];
+const REQUIRED_PACKED = [`${UNPACKED}/eth/scripts/live.js`, `${UNPACKED}/eth/node_modules/ethers/package.json`, `${UNPACKED}/sol/scripts/live.js`];
 
 /** The manifest object: {v, program_version, commit, files:{path: sha256}} with sorted keys. */
 function buildManifest(resourcesDir, { version, commit }) {
@@ -362,6 +473,26 @@ function checkPackedRuntime(resourcesDir, stageDir) {
   if (have.includes("eth/node_modules/ethers") && ethersVersion(packed) !== ethersVersion(staged)) {
     problems.push(`ethers is ${ethersVersion(packed)} in the packed program and ${ethersVersion(staged)} in the stage`);
   }
+  const listSol = (parentDir) => {
+    const dir = path.join(parentDir, "sol");
+    let st;
+    try {
+      st = fs.lstatSync(dir);
+    } catch (e) {
+      if (e.code === "ENOENT") return [];
+      throw e;
+    }
+    if (st.isSymbolicLink()) throw new Error(`${posix(path.relative(parentDir, dir))} is a symbolic link: a packed program must hold plain files only`);
+    if (!st.isDirectory()) return [];
+    const acc = [];
+    walkFiles(parentDir, "sol", acc);
+    return acc.sort(byCodeUnit);
+  };
+  const wantSol = listSol(stageDir);
+  const haveSol = listSol(path.join(resourcesDir, UNPACKED));
+  if (wantSol.length === 0) problems.push("the stage's sol/ holds no files: run `stage` first");
+  for (const k of wantSol) if (!haveSol.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
+  for (const k of haveSol) if (!wantSol.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
   return problems;
 }
 
@@ -447,7 +578,7 @@ function main(argv) {
     if (sub === "stage") {
       const platform = f.platform || (process.platform === "win32" ? "win" : "mac");
       const r = stage({ repo: path.resolve(need(f, "repo")), out: path.resolve(need(f, "out")), binOut: path.resolve(need(f, "bin-out")), swapCliDir: path.resolve(need(f, "swap-cli-dir")), platform });
-      say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}`);
+      say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}; sol closure: ${r.solClosure.join(", ")}`);
       return 0;
     }
     if (sub === "check") {
@@ -502,6 +633,7 @@ module.exports = {
   stage,
   checkStage,
   requireClosure,
+  assertNoSymlinkBetween,
   readRequires,
   poseidonSpecDir,
   listInstalled,

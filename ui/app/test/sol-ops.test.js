@@ -475,6 +475,19 @@ test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USD
   const localHttp = solOps.validateRpcList({ profile: "sol-rehearsal", rpc: "http://127.0.0.1:8899" });
   assert.deepEqual(localHttp.urls, ["http://127.0.0.1:8899"]);
   assert.equal(localHttp.allowSingleRpc, true);
+  // LOW-1: sol-rehearsal / localnet must fail closed with HTTP 400 when rpc is omitted or empty
+  for (const badReq of [
+    { profile: "sol-rehearsal" },
+    { profile: "sol-rehearsal", rpc: "" },
+    { profile: "sol-rehearsal", rpc: [] },
+    { profile: "localnet" },
+    { profile: "sol-localnet", allowSingleRpc: true },
+  ]) {
+    assert.throws(
+      () => solOps.validateRpcList(badReq),
+      (e) => e.status === 400 && /sol-rehearsal requires an explicit localnet RPC URL/i.test(e.message)
+    );
+  }
 
   // issuerFreezeWarning
   assert.match(solOps.issuerFreezeWarning("usdc"), /Circle/i);
@@ -1365,4 +1378,42 @@ test("getCapabilities reports mainnetBlocked, devnetSuggestedProgramId, freeze w
   assert.equal(caps.solDirExists, true);
   assert.equal(caps.count, 1);
   assert.equal(caps.swaps[0].id, "s1");
+});
+
+test("LOW-1: sol-rehearsal fails closed with HTTP 400 when rpc is omitted across check-program, status, and action", async (t) => {
+  const root = makeTempSolDir(t);
+  const rehearsalProg = solBase58.encodePubkey(Buffer.alloc(32, 0x45));
+  fs.writeFileSync(
+    path.join(root, "reh-bob.sol.json"),
+    JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-rehearsal", asset: "sol", phase: "noid_funded" })),
+    "utf8"
+  );
+  let spawned = 0;
+  const failIfSpawned = () => {
+    spawned += 1;
+    throw new Error("live.js must not be invoked when sol-rehearsal omits rpc");
+  };
+  const deps = {
+    solDir: root,
+    passphrase: PASSPHRASE,
+    execFile: failIfSpawned,
+    spawn: failIfSpawned,
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+  };
+  const isRehearsalMissingRpc = (e) => e && e.status === 400 && /sol-rehearsal requires an explicit localnet RPC URL/i.test(e.message);
+
+  await assert.rejects(
+    () => solOps.runSolCheckProgram({ profile: "sol-rehearsal", programId: rehearsalProg }, deps),
+    isRehearsalMissingRpc
+  );
+  await assert.rejects(
+    () => solOps.runSolStatus({ solDir: root, id: "reh-bob" }, deps),
+    isRehearsalMissingRpc
+  );
+  await assert.rejects(
+    () => solOps.runSolHtlcAction({ solDir: root, id: "reh-bob", action: "lock" }, deps),
+    isRehearsalMissingRpc
+  );
+  assert.equal(spawned, 0, "must fail closed before spawning any child process");
 });

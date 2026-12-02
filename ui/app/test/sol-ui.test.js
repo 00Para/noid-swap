@@ -667,8 +667,19 @@ test("program mode: POST /api/invitation/parse supports ETH v1/v2 & Solana v3, s
   assert.equal(unconfirmedCreate.body.code, "NEW_SWAP_BLOCKED");
   env.vaultState.confirmed = true;
 
-  // H-6: Signed emergency pause (newSwapNotice) blocks new Solana swaps (409)
+  // H-6 & LOW-2: Signed emergency pause (newSwapNotice) blocks BOTH /api/sol/invitation/encode AND /api/sol/swaps/create (409 NEW_SWAP_PAUSED)
   env.program.updateStatus = () => ({ state: "ok", unsafeForNewSwaps: true, unsafeNote: "Paused for upgrade" });
+  const pausedEncode = await api("POST", "/api/sol/invitation/encode", {
+    profile: "sol-devnet",
+    asset: "sol",
+    noid_amount: "10",
+    sol_amount: "0.1",
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+  });
+  assert.equal(pausedEncode.status, 409);
+  assert.equal(pausedEncode.body.code, "NEW_SWAP_PAUSED");
+
   const pausedCreate = await api("POST", "/api/sol/swaps/create", {
     id: "pg-paused",
     role: "bob",
@@ -683,6 +694,17 @@ test("program mode: POST /api/invitation/parse supports ETH v1/v2 & Solana v3, s
   assert.equal(pausedCreate.status, 409);
   assert.equal(pausedCreate.body.code, "NEW_SWAP_PAUSED");
   env.program.updateStatus = () => ({ state: "ok", unsafeForNewSwaps: false, unsafeNote: null });
+
+  const resumedEncode = await api("POST", "/api/sol/invitation/encode", {
+    profile: "sol-devnet",
+    asset: "sol",
+    noid_amount: "10",
+    sol_amount: "0.1",
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+  });
+  assert.equal(resumedEncode.status, 200);
+  assert.equal(resumedEncode.body.ok, true);
 
   // H-6: Failing folderGuard blocks mutating/spending operations (409 FOLDER_GUARD_FAILED)
   env.guard.ok = false;
@@ -716,6 +738,7 @@ test("H-6: Program Mode wires makeOwnerOnlyDir, curlPath, nodePath, and unpacked
   env.program.tools = {
     ...env.program.tools,
     liveJs: [customNode, ethLive],
+    solLiveJs: [customNode, solLive],
     liveJsEnv: { ELECTRON_RUN_AS_NODE: "1" },
     curl: customCurl,
   };
@@ -893,6 +916,11 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   page.byId("sol-action-kind").value = "claim_noid";
   await page.byId("sol-action-kind").fire("change");
   assert.equal(page.text("sol-expected-confirm"), "SEND REFUND_NOID 10 NOID ON DEVNET");
+  page.byId("sol-noid-rpc").value = "http://127.0.0.1:9601";
+  await page.byId("sol-noid-rpc").fire("input");
+  await page.byId("sol-action-dryrun-btn").click();
+  await page.flush();
+  assert.match(page.text("sol-notice-banner"), /Refund NOID \(Alice external wallet\) \(dry-run\) succeeded for dom-devnet-1\./);
 
   page.byId("sol-action-kind").value = "lock";
   await page.byId("sol-action-kind").fire("change");

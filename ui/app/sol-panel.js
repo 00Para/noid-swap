@@ -630,6 +630,13 @@
     return HTLC_ACTIONS.find((a) => a.id === ui.opForm.action) || HTLC_ACTIONS[0];
   }
 
+  function actionLabelForSwap(spec, swap) {
+    if (spec && spec.id === "claim_noid" && swap && swap.role === "alice") {
+      return "Refund NOID (Alice external wallet)";
+    }
+    return spec ? spec.label : "";
+  }
+
   function expectedConfirmForActive() {
     const swap = ui.selectedSwap;
     if (!swap || !swap.expectedConfirms) return "";
@@ -650,12 +657,13 @@
       return;
     }
     const spec = currentActionSpec();
+    const actionLabel = actionLabelForSwap(spec, swap);
     const backendAction = spec.id === "refund_close" ? "refund" : spec.id;
     const expected = expectedConfirmForActive();
 
     if (backendAction === "claim_noid") {
       if (!ui.config.noidRpc.trim()) {
-        setNotice("warn", "Parano1d NOID RPC URL is required for Claim NOID.");
+        setNotice("warn", `Parano1d NOID RPC URL is required for ${actionLabel}.`);
         render();
         return;
       }
@@ -700,7 +708,7 @@
         ui.selectedSwap = res.swap;
         ui.swaps = ui.swaps.map((s) => (s && s.id === res.swap.id ? res.swap : s));
       }
-      setNotice("ok", `${spec.label} (${send ? "LIVE SEND" : "dry-run"}) succeeded for ${swap.id}.`);
+      setNotice("ok", `${actionLabel} (${send ? "LIVE SEND" : "dry-run"}) succeeded for ${swap.id}.`);
       setLog("ok", res);
     });
   }
@@ -1336,7 +1344,7 @@
         },
       },
       ...HTLC_ACTIONS.map((a) => {
-        const label = a.id === "claim_noid" && swap.role === "alice" ? "Refund NOID (Alice external wallet)" : a.label;
+        const label = actionLabelForSwap(a, swap);
         return makeEl("option", { value: a.id, selected: ui.opForm.action === a.id ? true : null, text: label });
       })
     );
