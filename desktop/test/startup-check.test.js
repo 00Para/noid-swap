@@ -10,6 +10,7 @@ const C = require("../scripts/startup-check.js");
 
 const REPO = path.join(__dirname, "..", "..");
 const LIVE_JS = path.join(REPO, "eth", "scripts", "live.js");
+const SOL_LIVE_JS = path.join(REPO, "sol", "scripts", "live.js");
 const GOOD = { selftest: "ok", node: "not_running", page: "loaded", prefs: { contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true, devTools: false }, no_token: 401, page_script: true, page_post: 403, secret_page: true, ed25519: true };
 const line = (o) => JSON.stringify(o);
 
@@ -62,17 +63,42 @@ test("a non-zero exit code, no JSON line and a line without selftest fail", () =
   assert.equal(C.parseSelfTest("{broken\n" + line(GOOD), 0).ok, true, "an earlier broken line is skipped");
 });
 
-test("childEnv: NODE_OPTIONS never passes, ELECTRON_RUN_AS_NODE only for the program's binary, the node is a closed port", () => {
-  const parent = { PATH: "/bin", NODE_OPTIONS: "--require x", ELECTRON_RUN_AS_NODE: "1", ETH_RPC_URL: "http://real.example" };
+test("childEnv: NODE_OPTIONS never passes, ELECTRON_RUN_AS_NODE only for the program's binary, the nodes are closed ports", () => {
+  const parent = {
+    PATH: "/bin",
+    NODE_OPTIONS: "--require x",
+    ELECTRON_RUN_AS_NODE: "1",
+    ETH_RPC_URL: "http://real.example",
+    SOL_RPC_URL: "https://api.mainnet-beta.solana.com",
+    SOL_RPC_URL_2: "https://rpc2.example",
+    SOL_RPC_URLS: "https://a.example,https://b.example",
+  };
   const e = C.childEnv("electron", parent);
   const n = C.childEnv("node", parent);
   assert.equal(e.ELECTRON_RUN_AS_NODE, "1");
   assert.ok(!("ELECTRON_RUN_AS_NODE" in n));
   for (const env of [e, n]) {
     assert.ok(!("NODE_OPTIONS" in env));
+    assert.ok(!("SOL_RPC_URLS" in env));
     assert.equal(env.ETH_RPC_URL, "http://127.0.0.1:1");
+    assert.equal(env.SOL_RPC_URL, "http://127.0.0.1:1");
+    assert.equal(env.SOL_RPC_URL_2, "http://127.0.0.1:1");
     assert.equal(env.PATH, "/bin");
   }
+});
+
+test("inferSolLiveJs: derives unpacked sol/scripts/live.js sibling for macOS and Windows layouts only", () => {
+  assert.equal(
+    C.inferSolLiveJs("/tmp/No1d Swap.app/Contents/Resources/app.asar.unpacked/eth/scripts/live.js"),
+    "/tmp/No1d Swap.app/Contents/Resources/app.asar.unpacked/sol/scripts/live.js",
+  );
+  assert.equal(
+    C.inferSolLiveJs("C:\\Users\\x\\AppData\\Local\\Programs\\no1d-swap\\resources\\app.asar.unpacked\\eth\\scripts\\live.js"),
+    "C:\\Users\\x\\AppData\\Local\\Programs\\no1d-swap\\resources\\app.asar.unpacked\\sol\\scripts\\live.js",
+  );
+  assert.equal(C.inferSolLiveJs("eth/scripts/live.js"), null);
+  assert.equal(C.inferSolLiveJs("live.js"), null);
+  assert.equal(C.inferSolLiveJs(null), null);
 });
 
 // ---- parity ----
@@ -84,7 +110,21 @@ function fakeSpawn(tweak = () => null) {
     calls.push({ exe, args, input: o.input, env: o.env });
     const t = tweak(exe, args);
     if (t) return t;
+    const script = args[0];
     const cmd = args[1];
+    if (script.includes("sol")) {
+      if (cmd === "address") {
+        if (args.includes("--expect")) {
+          const exp = args[args.indexOf("--expect") + 1];
+          return { status: 0, stdout: JSON.stringify({ address: exp, keySource: "stdin", expected: exp, matched: true }, null, 2) + "\n", stderr: "" };
+        }
+        return { status: 0, stdout: JSON.stringify({ address: C.FIXED_SOL_ADDRESS, keySource: "stdin" }, null, 2) + "\n", stderr: "" };
+      }
+      if (cmd === "keygen") {
+        return { status: 0, stdout: JSON.stringify({ address: "11111111111111111111111111111111", seedHex: "11".repeat(32) }, null, 2) + "\n", stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: "unknown sol" };
+    }
     if (cmd === "address") {
       if (args.includes("--expect")) return { status: 0, stdout: JSON.stringify({ address: args[args.indexOf("--expect") + 1], matchesExpected: true }, null, 2) + "\n", stderr: "" };
       return { status: 0, stdout: JSON.stringify({ address: C.FIXED_ADDRESS, matchesExpected: null }, null, 2) + "\n", stderr: "" };
@@ -134,17 +174,135 @@ test("parity fails when the program's binary does not run, exits differently, or
   assert.equal(r.ok, false);
 });
 
-test("parity with the real live.js, run under Node twice (skipped when eth/ has no ethers installed)", (ctx) => {
+test("sol parity passes when both runtimes agree on RFC 8032 vector 1 and piped keygen, with seed only on stdin and closed RPC ports", () => {
+  const spawn = fakeSpawn();
+  const r = C.runSolParity({
+    electron: "ELECTRON.exe",
+    solLiveJs: "app.asar.unpacked/sol/scripts/live.js",
+    node: "NODE.exe",
+    spawn,
+    parentEnv: { PATH: "p", NODE_OPTIONS: "--x", SOL_RPC_URL: "https://real.example" },
+    exists: () => true,
+  });
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.ok, true);
+  assert.equal(r.cases.length, 4);
+  assert.ok(r.cases.every((c) => c.ok));
+  const fixedCalls = spawn.calls.filter((c) => c.input === C.FIXED_SOL_SEED + "\n");
+  assert.equal(fixedCalls.length, 2, "address --key-stdin runs once per runtime");
+  for (const c of spawn.calls) {
+    assert.ok(!c.args.join(" ").includes(C.FIXED_SOL_SEED), "the seed is never an argument");
+    assert.equal(c.env.ELECTRON_RUN_AS_NODE, c.exe === "ELECTRON.exe" ? "1" : undefined);
+    assert.ok(!("NODE_OPTIONS" in c.env));
+    assert.equal(c.env.SOL_RPC_URL, "http://127.0.0.1:1");
+    assert.equal(c.env.SOL_RPC_URL_2, "http://127.0.0.1:1");
+  }
+});
+
+test("sol parity fails cleanly when sol/scripts/live.js is missing, answers differ, or keygen output is invalid (never leaking seed)", () => {
+  const spawnNever = fakeSpawn();
+  const missing = C.runSolParity({
+    electron: "ELECTRON.exe",
+    solLiveJs: "/nonexistent/app.asar.unpacked/sol/scripts/live.js",
+    node: "NODE.exe",
+    spawn: spawnNever,
+    exists: () => false,
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(spawnNever.calls.length, 0);
+  assert.match(missing.problems.join(" | "), /sol\/scripts\/live\.js is missing/);
+
+  const wrongAddr = fakeSpawn((exe, args) =>
+    exe === "ELECTRON.exe" && args[0].includes("sol") && args[1] === "address"
+      ? { status: 0, stdout: JSON.stringify({ address: "11111111111111111111111111111111", keySource: "stdin" }) + "\n", stderr: "" }
+      : null,
+  );
+  const diff = C.runSolParity({ electron: "ELECTRON.exe", solLiveJs: "sol/scripts/live.js", node: "NODE.exe", spawn: wrongAddr, parentEnv: {}, exists: () => true });
+  assert.equal(diff.ok, false);
+  assert.ok(diff.problems.some((p) => /^sol address of a key on the stdin pipe: the answers differ/.test(p)));
+  assert.ok(diff.problems.some((p) => /^sol address of a key on the stdin pipe: the answer is not the known one/.test(p)));
+
+  const secretSeed = "ab".repeat(32);
+  const badKeygen = fakeSpawn((exe, args) =>
+    args[0].includes("sol") && args[1] === "keygen" ? { status: 0, stdout: JSON.stringify({ address: "bad!", seedHex: secretSeed }) + "\n", stderr: "" } : null,
+  );
+  const badRes = C.runSolParity({ electron: "ELECTRON.exe", solLiveJs: "sol/scripts/live.js", node: "NODE.exe", spawn: badKeygen, parentEnv: {}, exists: () => true });
+  assert.equal(badRes.ok, false);
+  assert.match(badRes.problems.join(" | "), /sol keygen --stdout under the program's binary did not give/);
+  assert.ok(!badRes.problems.join(" | ").includes(secretSeed), "no seed bytes leak into diagnostics");
+});
+
+test("sol parity refuses a symbolic link at solLiveJs without spawning", (ctx) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-startup-sym-"));
+  try {
+    const linkPath = path.join(dir, "live.js");
+    try {
+      fs.symlinkSync(SOL_LIVE_JS, linkPath);
+    } catch (e) {
+      if (e && (e.code === "EPERM" || e.code === "EACCES")) {
+        ctx.skip("platform refused symlink creation");
+        return;
+      }
+      throw e;
+    }
+    const spawnNever = fakeSpawn();
+    const r = C.runSolParity({
+      electron: "ELECTRON.exe",
+      solLiveJs: linkPath,
+      node: "NODE.exe",
+      spawn: spawnNever,
+      parentEnv: {},
+    });
+    assert.equal(r.ok, false);
+    assert.equal(spawnNever.calls.length, 0);
+    assert.match(r.problems.join(" | "), /sol\/scripts\/live\.js is missing/);
+    assert.equal(r.cases[0].ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runParity runs both ETH and Solana checks when solLiveJs is provided", () => {
+  const spawn = fakeSpawn();
+  const r = C.runParity({
+    electron: "ELECTRON.exe",
+    liveJs: "eth/scripts/live.js",
+    solLiveJs: "sol/scripts/live.js",
+    node: "NODE.exe",
+    spawn,
+    parentEnv: {},
+    exists: () => true,
+  });
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.ok, true);
+  assert.equal(r.cases.length, 9);
+  assert.ok(r.cases.every((c) => c.ok));
+});
+
+test("sol parity with the real sol/scripts/live.js (zero npm deps: verifies sol/src, poseidon2b.js, equiv/portable/src, and RFC 8032 vector 1)", () => {
+  const { keypairFromSeed } = require(path.join(REPO, "sol", "src", "ed25519.js"));
+  const { encodePubkey } = require(path.join(REPO, "sol", "src", "base58.js"));
+  const derived = encodePubkey(keypairFromSeed(Buffer.from(C.FIXED_SOL_SEED, "hex")).publicKey32);
+  assert.equal(derived, C.FIXED_SOL_ADDRESS, "FIXED_SOL_ADDRESS matches sol/src/ed25519.js on RFC 8032 vector 1");
+
+  const r = C.runSolParity({ electron: process.execPath, solLiveJs: SOL_LIVE_JS, node: process.execPath });
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.ok, true);
+  assert.equal(r.cases.length, 4);
+  assert.ok(r.cases.every((c) => c.ok));
+});
+
+test("parity with the real live.js and sol/scripts/live.js, run under Node twice (skipped when eth/ has no ethers installed)", (ctx) => {
   if (!fs.existsSync(path.join(REPO, "eth", "node_modules", "ethers", "package.json"))) {
     ctx.skip("eth/node_modules/ethers is not installed");
     return;
   }
-  const r = C.runParity({ electron: process.execPath, liveJs: LIVE_JS, node: process.execPath });
+  const r = C.runParity({ electron: process.execPath, liveJs: LIVE_JS, solLiveJs: SOL_LIVE_JS, node: process.execPath });
   assert.deepEqual(r.problems, []);
-  assert.equal(r.cases.length, 5);
+  assert.equal(r.cases.length, 9);
 });
 
-test("command line: selftest reads a file and judges it; parity needs both flags", () => {
+test("command line: selftest reads a file and judges it; parity needs both flags and checks --sol-live-js", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-startup-"));
   try {
     const script = path.join(__dirname, "..", "scripts", "startup-check.js");
@@ -161,6 +319,14 @@ test("command line: selftest reads a file and judges it; parity needs both flags
     assert.equal(cli("selftest").status, 2);
     assert.equal(cli("parity", "--electron", "x").status, 2);
     assert.equal(cli("nonsense").status, 2);
+    if (fs.existsSync(path.join(REPO, "eth", "node_modules", "ethers", "package.json"))) {
+      const okBoth = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--sol-live-js", SOL_LIVE_JS);
+      assert.equal(okBoth.status, 0, okBoth.stderr);
+      assert.match(okBoth.stdout, /same: sol address of a key on the stdin pipe/);
+      const missSol = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--sol-live-js", path.join(dir, "missing-sol-live.js"));
+      assert.equal(missSol.status, 1);
+      assert.match(missSol.stderr, /sol\/scripts\/live\.js is missing/);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1209,3 +1209,110 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   assert.equal(page.window.NoidSolPanel.getState().selectedSwapId, "main-blocked");
   assert.equal(page.byId("sol-selftest-btn").disabled, true, "#sol-selftest-btn must be disabled for Mainnet-blocked swap");
 });
+
+test("frontend DOM (live-E2E UX polish): unset timelock lock label and Alice optional #sol-tick-lock-id wired to onTick", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-ux-");
+  const aliceUnsetPath = path.join(tmpDir, "alice-unset.sol.json");
+  const aliceSetPath = path.join(tmpDir, "alice-set.sol.json");
+  const bobUnsetPath = path.join(tmpDir, "bob-unset.sol.json");
+  fs.writeFileSync(
+    aliceUnsetPath,
+    JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "noid_funded", timelock: null })),
+    "utf8",
+  );
+  fs.writeFileSync(
+    aliceSetPath,
+    JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "noid_funded", timelock: 1800000000 })),
+    "utf8",
+  );
+  fs.writeFileSync(
+    bobUnsetPath,
+    JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded", timelock: null, solKeyPubkey: TEST_BOB_SOL })),
+    "utf8",
+  );
+
+  const aliceUnset = solOps.readSolSwapPublic(aliceUnsetPath);
+  const aliceSet = solOps.readSolSwapPublic(aliceSetPath);
+  const bobUnset = solOps.readSolSwapPublic(bobUnsetPath);
+  const tickPayloads = [];
+  const BOB_LOCK_ID = "bb".repeat(32);
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [aliceUnset, aliceSet, bobUnset],
+    count: 3,
+    programMode: false,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+    "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+    "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/alice-unset": () => ({ status: 200, body: { ok: true, swap: aliceUnset } }),
+    "GET /api/sol/swaps/alice-set": () => ({ status: 200, body: { ok: true, swap: aliceSet } }),
+    "GET /api/sol/swaps/bob-unset": () => ({ status: 200, body: { ok: true, swap: bobUnset } }),
+    "POST /api/sol/swaps/tick": (_u, body) => {
+      tickPayloads.push(body);
+      const updated = body.lockId ? { ...aliceUnset, phase: "sol_locked", observedLockId: body.lockId } : aliceUnset;
+      return { status: 200, body: { ok: true, result: { phase: updated.phase }, swap: updated } };
+    },
+  };
+
+  const page = await loadPage({ hash: "#token=ux-tok", fetch: F.router(routes) });
+  await page.byId("sol-toggle").click();
+  await page.flush();
+
+  // Default selected swap is alice-unset (role="alice", timelock=null, observedLockId=null)
+  const labelFor = (id) => {
+    const lbl = page.byId("sol-inspector").all((n) => n.tag === "label" && n.attrs.for === id)[0];
+    return lbl ? textOf(lbl) : null;
+  };
+  assert.equal(labelFor("sol-op-timelock"), "Lock Timelock (required — swap timelock unset)");
+
+  // #sol-tick-lock-id renders with name="tick_lock_id" and passes static security scan
+  const tickLockInp = page.byId("sol-tick-lock-id");
+  assert.ok(tickLockInp, "#sol-tick-lock-id must render for Alice when timelock is unset and observedLockId is absent");
+  assert.equal(tickLockInp.attrs.name, "tick_lock_id");
+  for (const c of page.byId("sol-root").all((n) => n.tag === "input" || n.tag === "textarea" || n.tag === "select")) {
+    const sig = `${c.attrs.type || ""} ${c.attrs.id || ""} ${c.attrs.name || ""} ${c.attrs.placeholder || ""}`;
+    assert.doesNotMatch(sig, /pass(word|phrase)?|secret|recovery|mnemonic|seed|private|invite|\bkey\b|token/i, sig);
+  }
+
+  // Configure RPCs and run Tick (read) with blank lockId -> payload omits lockId
+  page.byId("sol-noid-rpc").value = "http://127.0.0.1:18443";
+  await page.byId("sol-noid-rpc").fire("input");
+  page.byId("sol-rpc-primary").value = "https://api.devnet.solana.com";
+  await page.byId("sol-rpc-primary").fire("input");
+  await page.byId("sol-tick-read-btn").click();
+  await page.flush();
+  assert.equal(tickPayloads.length, 1);
+  assert.equal(tickPayloads[0].write, false);
+  assert.equal(tickPayloads[0].lockId, undefined);
+
+  // Enter Bob's 64-hex lockId and click Tick --write -> payload includes lockId, and once observedLockId is returned input disappears
+  page.byId("sol-tick-lock-id").value = `  ${BOB_LOCK_ID}  `;
+  await page.byId("sol-tick-lock-id").fire("input");
+  await page.byId("sol-tick-write-btn").click();
+  await page.flush();
+  assert.equal(tickPayloads.length, 2);
+  assert.equal(tickPayloads[1].write, true);
+  assert.equal(tickPayloads[1].lockId, BOB_LOCK_ID);
+  assert.equal(page.byId("sol-tick-lock-id"), null, "#sol-tick-lock-id must disappear once observedLockId is recorded");
+
+  // Select alice-set (timelock set) -> label reverts to "Lock Timelock Override" and #sol-tick-lock-id is not rendered
+  const items = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  await items[1].click();
+  await page.flush();
+  assert.equal(labelFor("sol-op-timelock"), "Lock Timelock Override");
+  assert.equal(page.byId("sol-tick-lock-id"), null);
+
+  // Select bob-unset (role="bob", timelock=null) -> lock label shows required, but #sol-tick-lock-id is NOT shown for Bob
+  const items2 = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  await items2[2].click();
+  await page.flush();
+  assert.equal(labelFor("sol-op-timelock"), "Lock Timelock (required — swap timelock unset)");
+  assert.equal(page.byId("sol-tick-lock-id"), null, "#sol-tick-lock-id must not render for Bob");
+});
