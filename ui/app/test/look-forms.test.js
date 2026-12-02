@@ -33,7 +33,7 @@ test("the new-swap form: the side first and on its own, then the convert with th
   const section = root.children[0];
   assert.ok(has(section, "pg-form") && has(section, "ns"));
   const order = section.children.map((c) => (has(c, "card-head") ? "head" : has(c, "invite-open") ? "invite" : has(c, "field") ? "field:" + c.all((n) => n.tag === "select")[0].attrs.id : has(c, "convert") ? "convert" : has(c, "ns-facts") ? "facts" : has(c, "ns-sec") ? "sec:" + c.querySelector("h2").textContent : has(c, "ack") ? "ack" : has(c, "form-end") ? "end" : c.tag));
-  assert.deepEqual(order.slice(0, 7), ["head", "invite", "field:ns-role", "convert", "facts", "sec:Bob's addresses", "sec:Your own addresses"]);
+  assert.deepEqual(order.slice(0, 8), ["head", "invite", "field:ns-role", "field:ns-profile", "convert", "facts", "sec:Bob's addresses", "sec:Your own addresses"]);
   assert.equal(order[order.length - 1], "end");
   // each amount is a block: the label, the coin glyph, the figure, the ticker, the chain, then its hint and its error
   const convert = section.children.find((c) => has(c, "convert"));

@@ -47,3 +47,9 @@ test("help: the cannot-end paragraph names Ethereum mainnet beside Sepolia for t
   assert.match(p, /in the wallet app, or on Ethereum \(Sepolia for a test swap, Ethereum mainnet for a real one\), that no funding/);
   assert.doesNotMatch(p, /or on Sepolia, that no funding/);
 });
+
+test("help: names ETH, USDT, and USDC and the 2,500 USDT/USDC mainnet limit", () => {
+  assert.match(HELP_PARAGRAPHS[0], /ETH, USDT, or USDC/);
+  assert.match(HELP_PARAGRAPHS[0], /1 ETH, 2,500 USDT\/USDC, and 20,000 NOID/);
+  assert.match(HELP_PARAGRAPHS[2], /The one who sells ETH, USDT, or USDC makes the swap first/);
+});

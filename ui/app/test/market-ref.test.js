@@ -413,8 +413,8 @@ const PIN = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
 const formInfo = () => ({ profiles: { sepolia: { chain: 11155111, max_noid: 20, max_eth: 0.01, contract: PIN }, rehearsal: { chain: 31337, max_noid: 20, max_eth: 0.01, contract: null }, production: { chain: 1, max_noid: 20000, max_eth: 1, contract: null, mainnet: true, fee_cap_gwei: "1", tip_gwei: "0.05" } }, roles: ["alice", "bob"] });
 const norm = (t) => t.replace(/\s+/g, " ").trim();
 
-async function formPage(marketAnswer, routes = {}) {
-  const prog = PF.prog({ form: formInfo() });
+async function formPage(marketAnswer, routes = {}, form = formInfo()) {
+  const prog = PF.prog({ form });
   const page = await loadPage({ fetch: PF.router({ "GET /api/program": () => ({ status: 200, body: prog }), "GET /api/settings": { ok: true, settings: SETTINGS, payout_history: [], payout_history_state: "ok" }, "GET /api/market": () => ({ status: 200, body: marketAnswer }), ...routes }) });
   await page.byId("pg-new").click();
   await page.flush();
@@ -473,7 +473,8 @@ test("form: a stale reading is greyed with no comparison; an unavailable one say
 });
 
 test("form: on a test network, and while the form shows a test network, the page never asks for the reading and draws nothing", async () => {
-  const f = await formPage({ state: "ok", ref: liveRef() });
+  const testOnly = { profiles: { sepolia: formInfo().profiles.sepolia, rehearsal: formInfo().profiles.rehearsal }, roles: ["alice", "bob"] };
+  const f = await formPage({ state: "ok", ref: liveRef() }, {}, testOnly);
   await f.type("ns-noid_amount", "5");
   await f.type("ns-eth_amount", "0.001");
   await f.pick("ns-profile", "rehearsal");

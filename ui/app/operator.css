@@ -84,10 +84,10 @@ h1[tabindex="-1"]:focus, h1[tabindex="-1"]:focus-visible, h2[tabindex="-1"]:focu
   display: inline-flex; align-items: center; justify-content: center; gap: var(--s2);
   min-height: 40px; padding: 0 var(--s4); border: 1px solid var(--edge); border-radius: var(--r-ctl);
   background: var(--raise); color: var(--text); font: 500 14px/1 var(--sans); cursor: pointer;
-  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  transition: background-color 90ms var(--ease), border-color 90ms var(--ease), color 90ms var(--ease);
 }
 .btn:hover { background: #1a2b29; border-color: var(--quiet); }
-.btn:active { transform: translateY(1px); }
+.btn:active { filter: brightness(0.92); transform: none; }
 .btn.sm { min-height: 32px; padding: 0 var(--s3); font-size: 13px; }
 .btn.lg { min-height: 48px; padding: 0 var(--s5); font-size: 15px; }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--quiet); }

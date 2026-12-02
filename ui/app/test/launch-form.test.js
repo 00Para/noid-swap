@@ -305,9 +305,7 @@ test("form: the loud box and the cap box sit above the button, with the page's s
 
 test("form: the network line says on Ethereum mainnet, the mainnet tag sits beside the title and the limits fold appears, only for the production network", async () => {
   const f = await formPage();
-  assert.equal(f.g("ns-mainnet-tag").hidden, true);
-  assert.equal(f.g("ns-limits").hidden, true);
-  await f.pickProfile("production");
+  assert.equal(f.g("ns-profile").value, "production", "opens on Ethereum mainnet");
   const eth = f.root.all((n) => has(n, "on")).map((n) => textOf(n).trim());
   assert.ok(eth.includes("on Ethereum mainnet"), eth.join("|"));
   assert.ok(f.root.all((n) => has(n, "on") && has(n, "real")).length === 1);
@@ -320,6 +318,9 @@ test("form: the network line says on Ethereum mainnet, the mainnet tag sits besi
   assert.equal(f.g("ns-mainnet-tag").hidden, true);
   assert.equal(f.g("ns-limits").hidden, true);
   assert.ok(f.root.all((n) => has(n, "on")).map((n) => textOf(n).trim()).includes("on Ethereum Sepolia, a test network"));
+  await f.pickProfile("production");
+  assert.equal(f.g("ns-mainnet-tag").hidden, false);
+  assert.equal(f.g("ns-limits").hidden, false);
 });
 
 // ------------------------------------------------------------------ R3 in the form
@@ -345,7 +346,8 @@ test("form: the read-back shows a valid address whole in groups of four, with ev
 
 test("form: the history line of an own address in its five cases (known, new, changed, unreadable, locked)", async () => {
   const items = [{ kind: "noid", addr: MY_NOID, first_at: "2026-11-04T10:00:00.000Z", count: 3 }, { kind: "eth", addr: MY_ETH, first_at: "2026-11-09T10:00:00.000Z", count: 1 }];
-  let f = await formPage({ history: { state: "ok", items } });
+  const mainSettings = { ...SETTINGS, eth_payout_profile: "production" };
+  let f = await formPage({ settings: mainSettings, history: { state: "ok", items } });
   // known (both prefilled addresses are in the history)
   assert.equal(f.text("ns-hist-noid_payout"), "Used for 3 swaps since 2026-11-04.");
   assert.equal(f.text("ns-hist-eth_payout"), "Used for 1 swap since 2026-11-09.");
@@ -361,17 +363,17 @@ test("form: the history line of an own address in its five cases (known, new, ch
   assert.equal(f.text("ns-hist-noid_payout"), "New address: not used for a swap on this computer before.");
   assert.ok(has(f.g("ns-hist-noid_payout"), "new"));
   // unreadable and locked
-  f = await formPage({ history: { state: "unreadable", items: [] } });
+  f = await formPage({ settings: mainSettings, history: { state: "unreadable", items: [] } });
   assert.equal(f.text("ns-hist-noid_payout"), "The address history cannot be read, so every address is treated as new.");
-  f = await formPage({ history: { state: "locked", items: [] } });
+  f = await formPage({ settings: mainSettings, history: { state: "locked", items: [] } });
   assert.equal(f.text("ns-hist-eth_payout"), "The address history opens with the program's key store.");
   // loading (the program has no answer) and a program with no history: no line at all
-  f = await formPage({ history: null });
+  f = await formPage({ settings: mainSettings, history: null });
   assert.equal(f.g("ns-hist-noid_payout").hidden, true);
-  f = await formPage({ history: { state: "none", items: [] } });
+  f = await formPage({ settings: mainSettings, history: { state: "none", items: [] } });
   assert.equal(f.g("ns-hist-noid_payout").hidden, true);
   // Bob's own Parano1d address has a line too, after the side is chosen
-  f = await formPage({ history: { state: "ok", items } });
+  f = await formPage({ settings: mainSettings, history: { state: "ok", items } });
   await f.pickRole("bob");
   await f.type("ns-bob_noid", MY_NOID);
   assert.equal(f.text("ns-hist-bob_noid"), "Used for 3 swaps since 2026-11-04.");
@@ -379,6 +381,7 @@ test("form: the history line of an own address in its five cases (known, new, ch
 
 test("form: on a test network a new own address gets a plain note and no tick; the button stays on", async () => {
   const f = await formPage({ settings: { ...SETTINGS, noid_payout: null }, history: { state: "ok", items: [] } });
+  await f.pickProfile("sepolia");
   await f.type("ns-noid_amount", "5");
   await f.type("ns-eth_amount", "0.001");
   await f.type("ns-bob_noid", OTHER_NOID);
@@ -432,6 +435,7 @@ test("form: an address in one case only gets the no-checksum note on every 0x fi
   await f.type("ns-contract", PIN);
   assert.equal(f.g("ns-note-contract").hidden, true);
   // test network: no tick
+  await f.pickProfile("sepolia");
   await f.type("ns-eth_payout", LOWER_ETH);
   assert.equal(f.g("ns-tick-eth_payout"), undefined);
   // mainnet: the tick comes on for the field, not for the contract
@@ -484,19 +488,20 @@ test("static: program.js builds the notice and the history from textContent only
 
 // ------------------------------------------------------------------ the contract of the fix round
 test("mainnet endpoints: the form asks for them only while the network is production (?want=mainnet-fee on its own reads of /api/program)", async () => {
+  const testOnlyForm = { profiles: { sepolia: formInfo().profiles.sepolia, rehearsal: formInfo().profiles.rehearsal }, roles: ["alice", "bob"] };
+  const fTest = await formPage({ prog: progFor({ form: testOnlyForm }) });
+  const testReads = fTest.calls.filter((c) => c.url.startsWith("/api/program") && c.method === "GET").map((c) => c.url);
+  assert.ok(testReads.every((u) => u === "/api/program"), "no want while the form is on a test network");
   const f = await formPage();
   const reads = () => f.calls.filter((c) => c.url.startsWith("/api/program") && c.method === "GET").map((c) => c.url);
-  const before = reads().length;
-  assert.ok(reads().every((u) => u === "/api/program"), "no want while the form is on a test network");
-  await f.pickProfile("production");
-  await f.page.flush();
-  const after = reads().slice(before);
-  assert.ok(after.length >= 1 && after.every((u) => u === "/api/program?want=mainnet-fee"), after.join("|"));
+  assert.ok(reads().some((u) => u === "/api/program?want=mainnet-fee"), "mainnet-default form asks ?want=mainnet-fee on open");
   const n = reads().length;
   await f.pickProfile("sepolia");
+  await f.page.flush();
+  assert.equal(reads().length, n, "switching to sepolia does not ask for mainnet-fee");
   await f.pickProfile("production");
   await f.page.flush();
-  assert.ok(reads().length > n, "asked again after leaving and coming back");
+  assert.ok(reads().length > n && reads().slice(n).every((u) => u === "/api/program?want=mainnet-fee"), "asked again after leaving and coming back");
 });
 
 test("mainnet endpoints: eth.production idle is drawn as Mainnet: not checked (quiet), a read state in the usual words, and a program without the field draws no such chip", async () => {
@@ -518,6 +523,11 @@ test("mainnet endpoints: eth.production idle is drawn as Mainnet: not checked (q
 test("mainnet tip: the server's field error for the tip is shown under the tip field, and the optional settings open", async () => {
   const err = "at most 2 gwei on Ethereum mainnet: the tip is paid on every step (0.05 is the usual figure; check the decimal point)";
   const f = await formPage({ routes: { "POST /api/newswap": () => ({ status: 422, body: { ok: false, errors: { priority_fee_gwei: err } } }) } });
+  const tick = f.g("ns-tick-noid_payout");
+  if (tick) {
+    tick.checked = true;
+    await tick.fire("change");
+  }
   await f.g("ns-go").click();
   await f.page.flush();
   assert.equal(f.text("ns-err-priority_fee_gwei"), err);

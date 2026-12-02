@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createFakeElectron } = require("./fake-electron");
-const { createQuitGuard, quitText, formatNoid, formatEth } = require("../lib/quit");
+const { createQuitGuard, quitText, formatNoid, formatEth, formatToken, lineFor } = require("../lib/quit");
 
 const ID1 = "1".repeat(32);
 const ID2 = "2".repeat(32);
@@ -20,6 +20,19 @@ test("amount formats", () => {
   assert.equal(formatEth("1000000000000000"), "0.001");
   assert.equal(formatEth("1000000000000000000"), "1");
   assert.equal(formatEth("x"), null);
+  assert.equal(formatToken("25000000"), "25");
+  assert.equal(formatToken("12500000"), "12.5");
+  assert.equal(formatToken("1"), "0.000001");
+  assert.equal(formatToken(null), null);
+});
+
+test("ERC-20 Bob swaps show You sell USDT/USDC and format token_amount (from coins.asset or top-level asset)", () => {
+  const bobUsdt = { swap_id: ID2, role: "bob", phase: "locked", active: true, in_contract: true, coins: { noid_micronoid: null, eth_wei: null, asset: "USDT", token_amount: "25000000" }, until_unix: null, until_text: "about 15:10", needs_you: false };
+  const bobUsdc = { swap_id: ID1, role: "bob", asset: "USDC", phase: "locked", active: true, in_contract: false, coins: { noid_micronoid: null, eth_wei: null, token_amount: "12500000" }, until_unix: null, until_text: "about 16:00", needs_you: false };
+  assert.equal(lineFor(bobUsdt), "You sell USDT: 25 USDT in the contract until about 15:10");
+  assert.equal(lineFor(bobUsdc), "You sell USDC: 12.5 USDC committed to this swap until about 16:00");
+  const bobNoAmt = { swap_id: ID2, role: "bob", asset: "USDT", phase: "locked", active: true, in_contract: true, coins: { eth_wei: null, token_amount: null }, until_text: "about 17:00" };
+  assert.equal(lineFor(bobNoAmt), "You sell USDT: coins in the contract until about 17:00");
 });
 
 test("the quit text names every swap at stake and until when", () => {

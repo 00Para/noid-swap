@@ -206,7 +206,14 @@ test("new-swap form: asset selector lists ETH, USDT, USDC (USDT before USDC) and
   assert.ok(assetSel, "asset selector #ns-eth_asset is rendered");
   assert.deepEqual(assetSel.children.map((o) => o.attrs.value), ["ETH", "USDT", "USDC"], "USDT listed before USDC");
   assert.equal(assetSel.value, "ETH");
-  assert.equal(page.byId("ns-contract").value, SEP_ETH_HTLC, "starts with native ETH pinned contract");
+  assert.equal(page.byId("ns-profile").value, "production", "opens on Ethereum mainnet by default");
+  assert.equal(page.byId("ns-contract").value, MAIN_ETH_HTLC, "starts with mainnet native ETH pinned contract");
+
+  // Switch to Sepolia to verify Sepolia test limits and Sepolia pins
+  page.byId("ns-profile").value = "sepolia";
+  await page.byId("ns-profile").fire("change");
+  await page.flush();
+  assert.equal(page.byId("ns-contract").value, SEP_ETH_HTLC, "switches to Sepolia native ETH pinned contract");
 
   // Switch to USDT
   assetSel.value = "USDT";
@@ -420,13 +427,14 @@ test("new-swap form: v: 2 ERC-20 invitation code fills eth_asset, eth_token, tok
   assert.match(squash(textOf(page.byId("ns-token-note"))), /Tether USDT/);
   assert.equal(page.byId("ns-inv-note").hidden, false);
 
-  // Switch role Alice -> Bob triggers clearInvitation(), resetting back to ETH
+  // Switch role Alice -> Bob triggers clearInvitation(), resetting back to ETH on default profile (mainnet)
   page.byId("ns-role").value = "bob";
   await page.byId("ns-role").fire("change");
   await page.flush();
   assert.equal(page.byId("ns-eth_asset").value, "ETH", "clearInvitation resets asset to ETH");
   assert.equal(page.byId("ns-eth_amount").value, "", "clearInvitation clears amount");
-  assert.equal(page.byId("ns-contract").value, SEP_ETH_HTLC, "clearInvitation restores native ETH pin");
+  assert.equal(page.byId("ns-profile").value, "production", "clearInvitation resets profile to default (production)");
+  assert.equal(page.byId("ns-contract").value, MAIN_ETH_HTLC, "clearInvitation restores native ETH pin");
   assert.equal(page.byId("ns-token-note"), null, "clearInvitation removes ERC-20 token note");
   assert.equal(page.byId("ns-inv-note").hidden, true);
 
