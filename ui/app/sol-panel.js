@@ -75,6 +75,7 @@
       timelock: "",
       priorityFee: "",
       typedConfirm: "",
+      tickLockId: "",
     },
   };
 
@@ -313,6 +314,7 @@
       ui.loadedOnce = true;
       ui.swaps = Array.isArray(cap.swaps) ? cap.swaps : [];
 
+      const prevSelectedId = ui.selectedSwapId;
       if (ui.selectedSwapId) {
         const still = ui.swaps.find((s) => s && s.id === ui.selectedSwapId && !s.error);
         if (still) {
@@ -328,6 +330,9 @@
           ui.selectedSwapId = firstValid.id;
           ui.selectedSwap = firstValid;
         }
+      }
+      if (ui.selectedSwapId !== prevSelectedId) {
+        ui.opForm.tickLockId = "";
       }
     } catch (e) {
       setNotice("danger", e && e.message ? e.message : "Could not load Solana state.");
@@ -511,6 +516,7 @@
       };
       const res = await apiJson("POST", "/api/sol/swaps/create", body);
       ui.createForm.bundleText = "";
+      ui.opForm.tickLockId = "";
       if (res && res.swap && res.swap.id) {
         ui.selectedSwapId = res.swap.id;
         ui.selectedSwap = res.swap;
@@ -582,6 +588,7 @@
       return;
     }
     await runBusy(async () => {
+      const tickLockId = ui.opForm.tickLockId.trim();
       const body = {
         id: swap.id,
         write: Boolean(write),
@@ -592,10 +599,14 @@
         allowSingleRpc: swap.profile !== "sol-mainnet" ? Boolean(ui.config.allowSingleRpc) : false,
         allowPlainHttp: swap.profile !== "sol-mainnet" ? Boolean(ui.config.allowPlainHttp) : false,
       };
+      if (tickLockId && swap.role === "alice" && swap.timelock == null && !swap.observedLockId) {
+        body.lockId = tickLockId;
+      }
       const res = await apiJson("POST", "/api/sol/swaps/tick", body);
       if (res && res.swap) {
         ui.selectedSwap = res.swap;
         ui.swaps = ui.swaps.map((s) => (s && s.id === res.swap.id ? res.swap : s));
+        if (res.swap.observedLockId) ui.opForm.tickLockId = "";
       }
       setNotice("ok", `Tick (${write ? "--write" : "dry-run"}) completed for ${swap.id}.`);
       setLog("ok", res);
@@ -1192,6 +1203,7 @@
                 ui.selectedSwapId = sw.id;
                 ui.selectedSwap = sw;
                 ui.opForm.typedConfirm = "";
+                ui.opForm.tickLockId = "";
                 loadSwapDetail(sw.id).then(() => render()).catch(() => render());
                 render();
               },
@@ -1350,18 +1362,42 @@
     );
     actionSel.value = ui.opForm.action;
 
+    const timelockUnset = swap.timelock == null;
     const timelockInp = makeEl("input", {
       id: "sol-op-timelock",
       class: "sol-input",
       type: "text",
       name: "op_timelock",
       value: ui.opForm.timelock,
-      placeholder: "Optional Unix lock timelock",
+      placeholder: timelockUnset ? "Required Unix lock timelock (e.g. now + 3600)" : "Optional Unix lock timelock",
       oninput: (ev) => {
         ui.opForm.timelock = ev.target.value;
       },
     });
     timelockInp.value = ui.opForm.timelock;
+
+    const needsTickLockId = swap.role === "alice" && timelockUnset && !swap.observedLockId;
+    let tickLockIdField = null;
+    if (needsTickLockId) {
+      const tickLockInp = makeEl("input", {
+        id: "sol-tick-lock-id",
+        class: "sol-input",
+        type: "text",
+        name: "tick_lock_id",
+        value: ui.opForm.tickLockId,
+        placeholder: "Optional 64-hex Bob lockId (to discover escrow on Tick)",
+        oninput: (ev) => {
+          ui.opForm.tickLockId = ev.target.value;
+        },
+      });
+      tickLockInp.value = ui.opForm.tickLockId;
+      tickLockIdField = makeEl(
+        "div",
+        { class: "sol-field full" },
+        makeEl("label", { for: "sol-tick-lock-id", text: "Tick Escrow Lock ID (optional 64-hex — for Alice when timelock unset)" }),
+        tickLockInp
+      );
+    }
 
     const feeInp = makeEl("input", {
       id: "sol-op-priority-fee",
@@ -1459,12 +1495,23 @@
         kv("Timelock (Unix)", swap.timelock ? String(swap.timelock) : "Unset")
       ),
       renderFundNoidBox(swap),
+      tickLockIdField,
       makeEl("div", { class: "sol-btn-row" }, selftestBtn, tickReadBtn, tickWriteBtn, statusBtn),
       makeEl(
         "div",
         { class: "sol-form-grid" },
         makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-action-kind", text: "HTLC Operation" }), actionSel),
-        ui.opForm.action === "lock" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-timelock", text: "Lock Timelock Override" }), timelockInp) : null,
+        ui.opForm.action === "lock"
+          ? makeEl(
+              "div",
+              { class: "sol-field" },
+              makeEl("label", {
+                for: "sol-op-timelock",
+                text: timelockUnset ? "Lock Timelock (required — swap timelock unset)" : "Lock Timelock Override",
+              }),
+              timelockInp
+            )
+          : null,
         ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override" }), feeInp) : null
       ),
       claimNoidNote,

@@ -9,13 +9,14 @@
  *       token (401), the secret window's page loaded with its script and its bridge, the Ed25519 known-answer check of the release
  *       signature primitive passed, and the window's web preferences hardened.
  *
- *   parity --electron EXE --live-js FILE [--node NODE]
- *       Run offline commands of eth/scripts/live.js twice, once under the installed program's own binary with
- *       ELECTRON_RUN_AS_NODE=1 (the way the program runs it) and once under plain Node, and require the same answers.
+ *   parity --electron EXE --live-js FILE [--sol-live-js FILE] [--node NODE]
+ *       Run offline commands of eth/scripts/live.js (and, when given or inferred under app.asar.unpacked,
+ *       sol/scripts/live.js) twice, once under the installed program's own binary with ELECTRON_RUN_AS_NODE=1
+ *       (the way the program runs it) and once under plain Node, and require the same answers.
  *       The key goes in through the stdin pipe, as swap-cli sends it. The Windows binary is a GUI-subsystem program, so
- *       this is also the proof that its stdin and stdout pipes work. The key is the public Hardhat test key.
+ *       this is also the proof that its stdin and stdout pipes work. The keys are public test vectors only.
  *
- * Offline: both commands refuse to touch a network (ETH_RPC_URL names a closed port). Node standard library only.
+ * Offline: both commands refuse to touch a network (ETH_RPC_URL and SOL_RPC_URL* name a closed port). Node standard library only.
  */
 
 const fs = require("fs");
@@ -26,6 +27,10 @@ const FIXED_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f
 const FIXED_ADDRESS = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 const FIXED_MESSAGE = "0x6e6f31642d737761702d763120616464726573736573"; // "no1d-swap-v1 addresses"
 const FIXED_SIGNATURE = "0x8e835385bed233cfaf72b82e6e30de94989dbdd80042cfb2d4dc29681a81bf3703599532ce80875bcfde67dd87541375ff03cecd258c470b19877ccb5699ee6f1c";
+
+// RFC 8032 section 7.1 test vector 1 (public standard vector: no value, never a real key).
+const FIXED_SOL_SEED = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const FIXED_SOL_ADDRESS = "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z";
 
 // ---- the self-test line -------------------------------------------------------------------------------------------
 
@@ -87,28 +92,48 @@ function parseSelfTest(text, exitCode = 0) {
 function childEnv(runtime, parent = process.env) {
   const env = {};
   for (const [k, v] of Object.entries(parent)) {
-    if (k === "NODE_OPTIONS" || k === "ELECTRON_RUN_AS_NODE" || k === "ETH_RPC_URL") continue;
+    if (
+      k === "NODE_OPTIONS" ||
+      k === "ELECTRON_RUN_AS_NODE" ||
+      k === "ETH_RPC_URL" ||
+      k === "SOL_RPC_URL" ||
+      k === "SOL_RPC_URL_2" ||
+      k === "SOL_RPC_URLS"
+    ) {
+      continue;
+    }
     env[k] = v;
   }
   env.ETH_RPC_URL = "http://127.0.0.1:1";
+  env.SOL_RPC_URL = "http://127.0.0.1:1";
+  env.SOL_RPC_URL_2 = "http://127.0.0.1:1";
   if (runtime === "electron") env.ELECTRON_RUN_AS_NODE = "1";
   return env;
 }
 
-/**
- * @param {object} p
- * @param {string} p.electron the installed program's binary
- * @param {string} p.liveJs live.js inside the installed program (the same file is run under both runtimes)
- * @param {string} [p.node] plain Node
- * @param {Function} [p.spawn] spawnSync, injectable
- * @returns {{ok:boolean, problems:string[], cases:{name:string, ok:boolean}[]}}
- */
-function runParity({ electron, liveJs, node = process.execPath, spawn = spawnSync, parentEnv = process.env }) {
-  const problems = [];
-  const cases = [];
+function isPlainFile(filePath) {
+  try {
+    if (typeof filePath !== "string" || filePath.length === 0) return false;
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** When liveJs points inside app.asar.unpacked/eth/scripts/live.js, derive its unpacked Solana sibling. */
+function inferSolLiveJs(liveJs) {
+  if (typeof liveJs !== "string" || !liveJs) return null;
+  const m = /^(.*[\\/])?app\.asar\.unpacked([\\/])eth\2scripts\2live\.js$/.exec(liveJs);
+  if (!m) return null;
+  const sep = m[2];
+  return `${m[1] || ""}app.asar.unpacked${sep}sol${sep}scripts${sep}live.js`;
+}
+
+function makeScriptRunner({ electron, script, node, spawn, parentEnv, problems, cases }) {
   const run = (runtime, args, input) => {
     const exe = runtime === "electron" ? electron : node;
-    const r = spawn(exe, [liveJs, ...args], { input, env: childEnv(runtime, parentEnv), encoding: "utf8", timeout: 60000, windowsHide: true });
+    const r = spawn(exe, [script, ...args], { input, env: childEnv(runtime, parentEnv), encoding: "utf8", timeout: 60000, windowsHide: true });
     return { code: r.status, out: r.stdout || "", err: r.stderr || "", error: r.error ? String(r.error.code || r.error.message) : null };
   };
   const both = (name, args, input, expect) => {
@@ -133,6 +158,86 @@ function runParity({ electron, liveJs, node = process.execPath, spawn = spawnSyn
     cases.push({ name, ok: problems.length === before });
     return e;
   };
+  return { run, both };
+}
+
+/**
+ * Offline pipe parity for sol/scripts/live.js under ELECTRON_RUN_AS_NODE=1 vs plain Node.
+ * Loading sol/scripts/live.js eagerly loads sol/src/, eth/scripts/poseidon/poseidon2b.js, and equiv/portable/src/.
+ *
+ * @param {object} p
+ * @param {string} p.electron the installed program's binary
+ * @param {string} p.solLiveJs sol/scripts/live.js inside the installed program
+ * @param {string} [p.node] plain Node
+ * @param {Function} [p.spawn] spawnSync, injectable
+ * @param {object} [p.parentEnv] environment, injectable
+ * @param {Function} [p.exists] plain-file existence check, injectable
+ * @returns {{ok:boolean, problems:string[], cases:{name:string, ok:boolean}[]}}
+ */
+function runSolParity({ electron, solLiveJs, node = process.execPath, spawn = spawnSync, parentEnv = process.env, exists = isPlainFile }) {
+  const problems = [];
+  const cases = [];
+
+  if (!exists(solLiveJs)) {
+    problems.push(`sol/scripts/live.js is missing (${solLiveJs})`);
+    cases.push({ name: "sol/scripts/live.js exists", ok: false });
+    return { ok: false, problems, cases };
+  }
+  cases.push({ name: "sol/scripts/live.js exists", ok: true });
+
+  const { run, both } = makeScriptRunner({ electron, script: solLiveJs, node, spawn, parentEnv, problems, cases });
+
+  both("sol address of a key on the stdin pipe", ["address", "--key-stdin"], FIXED_SOL_SEED + "\n", {
+    code: 0,
+    json: { address: FIXED_SOL_ADDRESS, keySource: "stdin" },
+  });
+
+  // keygen --stdout under the program's binary writes JSON to a pipe; its seed goes back in through stdin to both runtimes (never logged)
+  const before = problems.length;
+  const gen = run("electron", ["keygen", "--stdout"], undefined);
+  let parsed = null;
+  if (!gen.error && gen.code === 0) {
+    try {
+      parsed = JSON.parse(gen.out);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof parsed.address !== "string" ||
+    typeof parsed.seedHex !== "string" ||
+    !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(parsed.address) ||
+    !/^[0-9a-f]{64}$/.test(parsed.seedHex)
+  ) {
+    problems.push("sol keygen --stdout under the program's binary did not give a valid address and 64-hex seed on its stdout pipe");
+  } else {
+    both("sol a key made by keygen --stdout, read back on the stdin pipe", ["address", "--key-stdin", "--expect", parsed.address], parsed.seedHex + "\n", {
+      code: 0,
+      json: { address: parsed.address, keySource: "stdin", expected: parsed.address, matched: true },
+    });
+  }
+  cases.push({ name: "sol keygen --stdout through a pipe", ok: problems.length === before });
+
+  return { ok: problems.length === 0, problems, cases };
+}
+
+/**
+ * @param {object} p
+ * @param {string} p.electron the installed program's binary
+ * @param {string} p.liveJs eth/scripts/live.js inside the installed program (the same file is run under both runtimes)
+ * @param {string|null} [p.solLiveJs] optional sol/scripts/live.js inside the installed program
+ * @param {string} [p.node] plain Node
+ * @param {Function} [p.spawn] spawnSync, injectable
+ * @param {object} [p.parentEnv] environment, injectable
+ * @param {Function} [p.exists] plain-file existence check for solLiveJs, injectable
+ * @returns {{ok:boolean, problems:string[], cases:{name:string, ok:boolean}[]}}
+ */
+function runParity({ electron, liveJs, solLiveJs = null, node = process.execPath, spawn = spawnSync, parentEnv = process.env, exists = isPlainFile }) {
+  const problems = [];
+  const cases = [];
+  const { run, both } = makeScriptRunner({ electron, script: liveJs, node, spawn, parentEnv, problems, cases });
 
   both("address of a key on the stdin pipe", ["address", "--key-stdin"], FIXED_KEY + "\n", { code: 0, json: { address: FIXED_ADDRESS, matchesExpected: null } });
   both("sign-message with a key on the stdin pipe", ["sign-message", "--key-stdin", "--message-hex", FIXED_MESSAGE], FIXED_KEY + "\n", {
@@ -154,6 +259,12 @@ function runParity({ electron, liveJs, node = process.execPath, spawn = spawnSyn
     both("a key made by keygen --stdout, read back on the stdin pipe", ["address", "--key-stdin", "--expect", lines[0]], lines[1] + "\n", { code: 0 });
   }
   cases.push({ name: "keygen --stdout through a pipe", ok: problems.length === before });
+
+  if (solLiveJs) {
+    const sol = runSolParity({ electron, solLiveJs, node, spawn, parentEnv, exists });
+    problems.push(...sol.problems);
+    cases.push(...sol.cases);
+  }
 
   return { ok: problems.length === 0, problems, cases };
 }
@@ -182,11 +293,12 @@ function main(argv) {
   if (sub === "parity") {
     const electron = flag(rest, "--electron");
     const liveJs = flag(rest, "--live-js");
+    const solLiveJs = flag(rest, "--sol-live-js") || inferSolLiveJs(liveJs);
     if (!electron || !liveJs) {
-      process.stderr.write("usage: startup-check.js parity --electron EXE --live-js FILE [--node NODE]\n");
+      process.stderr.write("usage: startup-check.js parity --electron EXE --live-js FILE [--sol-live-js FILE] [--node NODE]\n");
       return 2;
     }
-    const r = runParity({ electron, liveJs, node: flag(rest, "--node") || process.execPath });
+    const r = runParity({ electron, liveJs, solLiveJs, node: flag(rest, "--node") || process.execPath });
     for (const c of r.cases) process.stdout.write(`${c.ok ? "same" : "DIFFERENT"}: ${c.name}\n`);
     r.problems.forEach((p) => process.stderr.write(`error: ${p}\n`));
     return r.ok ? 0 : 1;
@@ -197,4 +309,16 @@ function main(argv) {
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { parseSelfTest, runParity, childEnv, FIXED_KEY, FIXED_ADDRESS, FIXED_MESSAGE, FIXED_SIGNATURE };
+module.exports = {
+  parseSelfTest,
+  runParity,
+  runSolParity,
+  inferSolLiveJs,
+  childEnv,
+  FIXED_KEY,
+  FIXED_ADDRESS,
+  FIXED_MESSAGE,
+  FIXED_SIGNATURE,
+  FIXED_SOL_SEED,
+  FIXED_SOL_ADDRESS,
+};

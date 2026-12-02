@@ -615,7 +615,7 @@ jobs:
   # ---------------------------------------------------------------------------------------------------------------------------------
   # Step 4.8: the start-up test. A fresh machine of each kind installs the program the desktop job made and starts it with --self-test
   # (a switch that opens a hidden window on a temporary data folder, opens no vault and can act on nothing). Besides the start it checks the
-  # fuses of the installed binary, that live.js gives the same answers under the program's own binary as under plain Node (a key goes in
+  # fuses of the installed binary, that live.js (Ethereum and Solana) gives the same answers under the program's own binary as under plain Node (a key goes in
   # through the stdin pipe), and, on Windows, that the uninstaller leaves a run folder in place.
   # ---------------------------------------------------------------------------------------------------------------------------------
   desktop-startup:
@@ -768,7 +768,7 @@ jobs:
         run: |
           # A thrown error becomes an annotation, readable without a login.
           trap { Write-Host "::error::$($_.Exception.Message)"; break }
-          node desktop/scripts/startup-check.js parity --electron $env:EXE --live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\eth\scripts\live.js")
+          node desktop/scripts/startup-check.js parity --electron $env:EXE --live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\eth\scripts\live.js") --sol-live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\sol\scripts\live.js")
           if ($LASTEXITCODE -ne 0) { throw "live.js gave other answers under the program's binary than under Node (startup-check.js parity, see the log)" }
 
       # A run folder planted under the data folder must survive the uninstall. The uninstaller copies itself and finishes after it returns,
@@ -883,4 +883,4 @@ jobs:
       - name: live.js under the program's binary and under Node must agree (macOS)
         if: runner.os == 'macOS'
         shell: bash
-        run: node desktop/scripts/startup-check.js parity --electron "$APP/Contents/MacOS/No1d Swap" --live-js "$APP/Contents/Resources/app.asar.unpacked/eth/scripts/live.js"
+        run: node desktop/scripts/startup-check.js parity --electron "$APP/Contents/MacOS/No1d Swap" --live-js "$APP/Contents/Resources/app.asar.unpacked/eth/scripts/live.js" --sol-live-js "$APP/Contents/Resources/app.asar.unpacked/sol/scripts/live.js"
