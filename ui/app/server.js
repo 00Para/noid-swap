@@ -68,6 +68,8 @@ const payoutHistory = require("./lib/payouthistory");
 const Launch = require("./lib/launchfacts");
 const marketfetch = require("./lib/marketfetch");
 const { ETH_RE: WALLET_ETH_RE, NOID_RE: WALLET_NOID_RE } = require("./lib/walletrun");
+const solOps = require("./lib/sol-ops");
+const solRoutes = require("./lib/sol-routes");
 
 const APP_DIR = __dirname;
 const UI_DIR = path.join(APP_DIR, "..");
@@ -98,6 +100,8 @@ const STATIC = {
   // the two-sided orderbook panel (Stage 3B): browser UI & scoped dark stylesheet
   "/orderbook-panel.js": ["orderbook-panel.js", "text/javascript; charset=utf-8"],
   "/orderbook.css": ["orderbook.css", "text/css; charset=utf-8"],
+  "/sol-panel.js": ["sol-panel.js", "text/javascript; charset=utf-8"],
+  "/sol.css": ["sol.css", "text/css; charset=utf-8"],
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
@@ -125,6 +129,8 @@ function parseArgs(argv) {
     wslDistro: null,
     helpersDir: null,
     wslRunDir: null,
+    solDir: process.env.NOID_SOL_DIR || null,
+    walletPath: process.env.NOID_WALLET_PATH || null,
     role: "both",
   };
   for (let i = 0; i < argv.length; i++) {
@@ -149,12 +155,14 @@ function parseArgs(argv) {
     else if (a === "--wsl-distro") o.wslDistro = argv[++i];
     else if (a === "--helpers-dir") o.helpersDir = argv[++i];
     else if (a === "--wsl-run-dir") o.wslRunDir = argv[++i];
+    else if (a === "--sol-dir") o.solDir = argv[++i];
+    else if (a === "--wallet-path") o.walletPath = argv[++i];
     else if (a === "--role") {
       o.role = argv[++i];
       if (!["alice", "bob", "both"].includes(o.role)) throw new Error("--role must be alice, bob or both");
     }
     else if (a === "--help" || a === "-h") {
-      process.stdout.write("usage: node ui/app/server.js [--run DIR [--run PUBLIC_DIR]] [--demo] [--allow-run-readonly | --allow-actions [--audit-dir DIR] [--run-number N] [--repo-live-dir /abs/scripts/live]] [--board --board-config FILE] [--role alice|bob|both] [--wsl-distro NAME] [--helpers-dir /abs/bin] [--wsl-run-dir /abs/run] [--mock] [--port 8787] [--host 127.0.0.1] [--config swaps.json]\n");
+      process.stdout.write("usage: node ui/app/server.js [--run DIR [--run PUBLIC_DIR]] [--sol-dir DIR] [--wallet-path FILE] [--demo] [--allow-run-readonly | --allow-actions [--audit-dir DIR] [--run-number N] [--repo-live-dir /abs/scripts/live]] [--board --board-config FILE] [--role alice|bob|both] [--wsl-distro NAME] [--helpers-dir /abs/bin] [--wsl-run-dir /abs/run] [--mock] [--port 8787] [--host 127.0.0.1] [--config swaps.json]\n");
       process.exit(0);
     } else throw new Error(`unknown argument ${a}`);
   }
@@ -520,7 +528,9 @@ function createServer(opts) {
   let boardHost = null;
   let autopilotTimer = null;
   let runLock = null;
-  if (opts.allowRunReadonly || opts.allowActions) {
+  const hasExplicitSolDir = Boolean((opts.sol && opts.sol.solDir) || opts.solDir || process.env.NOID_SOL_DIR);
+  const solOnlyActions = Boolean(opts.allowActions && !opts.allowRunReadonly && !(opts.runDirs || []).length && !opts.board && hasExplicitSolDir);
+  if ((opts.allowRunReadonly || opts.allowActions) && !solOnlyActions) {
     const flag = opts.allowActions ? "--allow-actions" : "--allow-run-readonly";
     const rc = runnerConfig(opts);
     const errs = validateConfig(rc);
@@ -531,7 +541,7 @@ function createServer(opts) {
     if (!opts.runnerOverride && runNumber === null) throw new Error(`${flag}: no run number can be derived from the run folder (${rc.runDir || "none"}): name the folder live-run-N or give --run-number N`);
     runner = opts.runnerOverride || new ReadOnlyRunner({ ...rc, runNumber, role: opts.role || "both", timeoutMs: opts.runnerTimeoutMs });
   }
-  if (opts.allowActions) {
+  if (opts.allowActions && !solOnlyActions) {
     if (!(opts.runDirs || []).length) throw new Error("--allow-actions needs --run RUN_FOLDER (the WSL run folder, e.g. \\\\wsl.localhost\\Ubuntu-24.04\\home\\USER\\live-run-N)");
     const ac = actionsConfig(opts);
     const errs = validateActionsConfig(ac);
@@ -620,6 +630,7 @@ function createServer(opts) {
       powBits: opts.orderbookPowBits !== undefined ? opts.orderbookPowBits : obDeps.powBits,
       minPowBits: opts.orderbookMinPowBits !== undefined ? opts.orderbookMinPowBits : obDeps.minPowBits,
     });
+  const solHandler = solRoutes.createSolRoutes({ ...createStandaloneSolDeps(opts), authToken: null, send });
   // The request function of terminal mode, a plain (req, res) handler. Program mode has its own, programRequestHandler below, for the private scheme.
   const requestHandler = async (req, res) => {
     try {
@@ -685,10 +696,35 @@ function createServer(opts) {
         return send(res, out.status, out.body);
       }
 
+      if (req.method === "POST" && p.startsWith("/api/sol/")) {
+        if (!originOk(req)) return send(res, 403, { error: "cross-origin or missing Origin" });
+        if (!tokenOk(server, req)) return send(res, 403, { error: "missing or wrong token (use the URL printed at start)" });
+        if (!opts.allowActions && SOL_ALWAYS_MUTATING_POSTS.has(p)) {
+          return send(res, 403, { ok: false, error: "the actions mode is off (start with --allow-actions)" });
+        }
+        if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
+        let body;
+        try {
+          body = parseJsonBody(await readBody(req, SOL_BODY_MAX[p] || 4096));
+        } catch (e) {
+          return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
+        if (!opts.allowActions && isSolMutatingPost(p, body)) {
+          return send(res, 403, { ok: false, error: "the actions mode is off (start with --allow-actions)" });
+        }
+        if (await solHandler.handlePost(req, res, p, body)) return;
+        return send(res, 404, { error: "not found" });
+      }
+
       if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { error: "read-only console: GET only" });
-      if ((actions || p.startsWith("/api/orderbook/")) && p.startsWith("/api/") && crossSiteRead(req)) return send(res, 403, { error: "cross-site read refused" });
+      if ((actions || p.startsWith("/api/orderbook/") || p.startsWith("/api/sol/")) && p.startsWith("/api/") && crossSiteRead(req)) return send(res, 403, { error: "cross-site read refused" });
       // The token on every API read, whatever the mode: not a page-level secret (it is in the start URL) but the thing another local account does not have.
       if (p.startsWith("/api/") && !tokenOk(server, req)) return send(res, 401, { error: "missing or wrong token: open the start URL printed in the console's terminal (it ends in #token=...)" });
+      if (p.startsWith("/api/sol/")) {
+        await solHandler.handleGet(req, res, p);
+        return;
+      }
 
       if (STATIC[p]) {
         const [file, type] = STATIC[p];
@@ -870,7 +906,29 @@ async function recordCloseRoute(swap, body) {
 // The operator page and what it loads: the same files as terminal mode, without the old chain console (/console, app.js, styles.css) and its API.
 const PROGRAM_STATIC = Object.fromEntries(Object.entries(STATIC).filter(([p]) => !["/console", "/app.js", "/styles.css"].includes(p)));
 const OPEN_WHAT = new Set(["recovery-code", "restore", "import", "invite", "help", "update-check"]);
-const PROGRAM_BODY_MAX = { "/api/newswap": 4096, "/api/settings": 16384, "/api/invitation/parse": 16384, "/api/offerpost/preview": 2048, "/api/offerpost/post": 2048, ...ORDERBOOK_BODY_MAX };
+const SOL_BODY_MAX = {
+  "/api/sol/invitation/parse": 8192,
+  "/api/sol/invitation/encode": 4096,
+  "/api/sol/check-program": 2048,
+  "/api/sol/swaps/create": 16384,
+  "/api/sol/swaps/intent": 2048,
+  "/api/sol/swaps/selftest": 2048,
+  "/api/sol/swaps/tick": 4096,
+  "/api/sol/swaps/status": 4096,
+  "/api/sol/swaps/action": 4096,
+};
+const SOL_ALWAYS_MUTATING_POSTS = new Set([
+  "/api/sol/swaps/create",
+  "/api/sol/swaps/intent",
+  "/api/sol/swaps/selftest",
+]);
+function isSolMutatingPost(p, body) {
+  if (SOL_ALWAYS_MUTATING_POSTS.has(p)) return true;
+  if (p === "/api/sol/swaps/tick") return Boolean(body && body.write === true);
+  if (p === "/api/sol/swaps/action") return Boolean(body && body.send === true);
+  return false;
+}
+const PROGRAM_BODY_MAX = { "/api/newswap": 4096, "/api/settings": 16384, "/api/invitation/parse": 16384, "/api/offerpost/preview": 2048, "/api/offerpost/post": 2048, ...ORDERBOOK_BODY_MAX, ...SOL_BODY_MAX };
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
 const formProfileView = (settings) =>
   Object.fromEntries(
@@ -1332,11 +1390,306 @@ function invitationCodeRoute(program, swap) {
   return { status: 200, body: { ok: true, code } };
 }
 
-/** POST /api/invitation/parse {"code"}: strict parser for a pasted no1dinv1:... code or invitation JSON. */
+const SOL_INVITE_NON_SOL_CODES = new Set([
+  "NOT_STRING",
+  "EMPTY",
+  "TOO_LARGE",
+  "BOM",
+  "INVALID_PREFIX",
+  "INVALID_BASE64URL",
+  "BAD_CHECKSUM",
+  "INVALID_UTF8",
+  "INVALID_JSON",
+  "INVALID_KIND",
+  "UNSUPPORTED_VERSION",
+]);
+
+function looksLikeSolanaInvite(code) {
+  if (typeof code !== "string") return false;
+  const trimmed = code.trim();
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    const obj = JSON.parse(trimmed);
+    return !!obj && typeof obj === "object" && (obj.v === 3 || obj.chain === "solana");
+  } catch {
+    return false;
+  }
+}
+
+function solVaultRunId(swapId) {
+  const stem = typeof swapId === "string" && swapId.endsWith(".sol.json") ? swapId.slice(0, -".sol.json".length) : String(swapId || "");
+  if (SWAP_ID_RE.test(stem)) return stem;
+  return crypto.createHash("sha256").update(`no1d-swap/sol/v1\0${stem}`).digest("hex").slice(0, 32);
+}
+
+function ensurePlainDirectorySync(dirPath, label, makeDirFn) {
+  if (typeof dirPath !== "string" || dirPath.trim() === "" || dirPath.includes("\0")) {
+    throw Object.assign(new Error(`${label} is not configured`), { status: 400 });
+  }
+  const resolved = path.resolve(dirPath);
+  let st = null;
+  try {
+    st = fs.lstatSync(resolved);
+  } catch (e) {
+    if (!e || e.code !== "ENOENT") throw Object.assign(new Error(`${label} cannot be inspected`), { status: 400 });
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw Object.assign(new Error(`${label} must be a non-symlink directory`), { status: 400 });
+    }
+    return resolved;
+  }
+  if (typeof makeDirFn === "function") {
+    makeDirFn(resolved);
+  } else {
+    fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  }
+  return resolved;
+}
+
+function createStandaloneSolDeps(opts = {}) {
+  const solOverrides = opts && opts.sol && typeof opts.sol === "object" ? opts.sol : {};
+  // Never auto-bind runDirs[0] as solDir when --demo or --mock is set unless an explicit solDir was given.
+  const allowRunDirFallback = !opts.demo && !opts.mock && (opts.runDirs || []).length > 0;
+  const rawDir = solOverrides.solDir || opts.solDir || process.env.NOID_SOL_DIR || (allowRunDirFallback ? resolveDir(opts.runDirs[0]) : null);
+  const solDir = rawDir ? resolveDir(rawDir) : null;
+  const walletPath = opts.walletPath || solOverrides.walletPath || process.env.NOID_WALLET_PATH || undefined;
+  const readEnvPassphrase = () => (typeof process.env.SWAP_PASSPHRASE === "string" ? process.env.SWAP_PASSPHRASE : undefined);
+
+  const getPassphraseStatus = () => {
+    if (typeof solOverrides.getPassphraseStatus === "function") return solOverrides.getPassphraseStatus();
+    if (typeof solOverrides.getPassphrase === "function") return { ready: true, mode: "provider", reason: null };
+    if (typeof solOverrides.passphrase === "string") {
+      const valid = solOverrides.passphrase.length >= 12 && !solOverrides.passphrase.includes("\0");
+      return {
+        ready: valid,
+        mode: "config",
+        reason: valid ? null : "Configured passphrase must be at least 12 characters.",
+      };
+    }
+    const envPass = readEnvPassphrase();
+    if (typeof envPass === "string" && envPass.length > 0) {
+      const valid = envPass.length >= 12 && !envPass.includes("\0");
+      return {
+        ready: valid,
+        mode: "env",
+        reason: valid ? null : "Server SWAP_PASSPHRASE must be at least 12 characters.",
+      };
+    }
+    return {
+      ready: false,
+      mode: "env",
+      reason: "Set SWAP_PASSPHRASE on the standalone server process before signing or sealing Solana swaps.",
+    };
+  };
+
+  return {
+    ...solOverrides,
+    solDir,
+    walletPath,
+    programMode: false,
+    ensureSolDir: (dir) => {
+      if (!dir) {
+        throw Object.assign(new Error("Solana directory is not configured. Start the server with --sol-dir DIR (or --run DIR)."), { status: 400 });
+      }
+      return ensurePlainDirectorySync(dir, "solDir");
+    },
+    getPassphraseStatus,
+    getPassphrase: async (ctx) => {
+      if (typeof solOverrides.getPassphrase === "function") return solOverrides.getPassphrase(ctx);
+      if (typeof solOverrides.passphrase === "string") return solOverrides.passphrase;
+      return readEnvPassphrase();
+    },
+  };
+}
+
+function createProgramSolDeps(program, solOpts) {
+  const solOverrides = solOpts && typeof solOpts === "object" ? solOpts : {};
+  const baseDataDir = program.dataDir || path.dirname(program.runsDir);
+  const solDir = solOverrides.solDir || path.join(baseDataDir, "sol");
+  const tools = program.tools && typeof program.tools === "object" ? program.tools : null;
+  const swapCliFromProgram =
+    tools && Array.isArray(tools.swapCli) && typeof tools.swapCli[0] === "string" && fs.existsSync(tools.swapCli[0])
+      ? tools.swapCli[0]
+      : undefined;
+  const nodeFromProgram =
+    tools && Array.isArray(tools.liveJs) && typeof tools.liveJs[0] === "string" && tools.liveJs[0]
+      ? tools.liveJs[0]
+      : undefined;
+  const curlFromProgram =
+    tools && typeof tools.curl === "string" && tools.curl
+      ? tools.curl
+      : undefined;
+  const solLiveJsFromProgram = (() => {
+    if (!tools) return undefined;
+    if (Array.isArray(tools.solLiveJs)) {
+      const p = typeof tools.solLiveJs[1] === "string" ? tools.solLiveJs[1] : typeof tools.solLiveJs[0] === "string" ? tools.solLiveJs[0] : null;
+      if (p) return p;
+    } else if (typeof tools.solLiveJs === "string" && tools.solLiveJs) {
+      return tools.solLiveJs;
+    }
+    if (Array.isArray(tools.liveJs) && typeof tools.liveJs[1] === "string" && tools.liveJs[1]) {
+      const adj = path.resolve(tools.liveJs[1], "..", "..", "..", "sol", "scripts", "live.js");
+      if (fs.existsSync(adj)) return adj;
+    }
+    if (typeof tools.ethDir === "string" && tools.ethDir) {
+      const adj = path.resolve(tools.ethDir, "..", "sol", "scripts", "live.js");
+      if (fs.existsSync(adj)) return adj;
+    }
+    return undefined;
+  })();
+  const electronRunAsNode = Boolean(tools && tools.liveJsEnv && tools.liveJsEnv.ELECTRON_RUN_AS_NODE === "1");
+
+  const checkFolderGuard = (dir) => {
+    const target = path.resolve(dir || solDir);
+    let res = null;
+    if (typeof program.folderGuard === "function") {
+      res = program.folderGuard(target, { fresh: true });
+    } else if (typeof program.folderGuardFresh === "function") {
+      res = program.folderGuardFresh(target);
+    } else {
+      return;
+    }
+    if (!res || res.ok !== true) {
+      throw Object.assign(
+        new Error((res && typeof res.why === "string" && res.why) || "The Solana swap folder's access permissions failed safety checks."),
+        { status: 409, code: "FOLDER_GUARD_FAILED" }
+      );
+    }
+  };
+
+  const beforeCreate = () => {
+    const readySt = program.vault && typeof program.vault.ready === "function"
+      ? program.vault.ready()
+      : { ok: false, why: "the vault is unavailable" };
+    if (!readySt || readySt.ok !== true) {
+      throw Object.assign(
+        new Error((readySt && readySt.why) || "The vault is locked. Unlock the vault before creating Solana swaps."),
+        { status: 409, code: "PASSPHRASE_UNAVAILABLE" }
+      );
+    }
+    if (program.vault && typeof program.vault.newSwapAllowed === "function") {
+      let nsa;
+      try {
+        nsa = program.vault.newSwapAllowed();
+      } catch {
+        nsa = { ok: false, why: "the vault cannot be read" };
+      }
+      if (!nsa || nsa.ok !== true) {
+        throw Object.assign(
+          new Error((nsa && nsa.why) || "a new swap is not allowed yet"),
+          { status: 409, code: "NEW_SWAP_BLOCKED" }
+        );
+      }
+    }
+    const notice = newSwapNotice.read(program);
+    if (notice.unsafe) {
+      throw Object.assign(new Error(notice.why), { status: 409, code: "NEW_SWAP_PAUSED" });
+    }
+  };
+
+  const makeOwnerDir = typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : null;
+
+  const ensureSolDirAndVaultCheck = (dir) => {
+    const resolved = ensurePlainDirectorySync(dir, "solDir", makeOwnerDir);
+    checkFolderGuard(resolved);
+    const st = program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false };
+    if (st && st.ok && typeof program.vault.keyCheck === "function") {
+      const check = program.vault.keyCheck();
+      if (typeof check === "string" && /^[0-9a-f]{16}$/.test(check)) {
+        const checkPath = path.join(resolved, "vault-check.json");
+        try {
+          fs.writeFileSync(checkPath, JSON.stringify({ v: 1, check }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+        } catch (e) {
+          if (!e || e.code !== "EEXIST") throw e;
+        }
+      }
+    }
+    return resolved;
+  };
+
+  const getPassphraseStatus = () => {
+    if (typeof solOverrides.getPassphraseStatus === "function") return solOverrides.getPassphraseStatus();
+    const st = program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false, why: "the vault is unavailable" };
+    if (!st || !st.ok) {
+      return {
+        ready: false,
+        mode: "vault",
+        reason: (st && st.why) || "Unlock the vault before signing or sealing Solana swaps.",
+      };
+    }
+    return { ready: true, mode: "vault", reason: null };
+  };
+
+  return {
+    ...solOverrides,
+    solDir,
+    programMode: true,
+    swapCliPath: solOverrides.swapCliPath || swapCliFromProgram,
+    nodePath: solOverrides.nodePath || nodeFromProgram,
+    liveJsPath: solOverrides.liveJsPath || solLiveJsFromProgram,
+    curlPath: solOverrides.curlPath || curlFromProgram,
+    electronRunAsNode: solOverrides.electronRunAsNode !== undefined ? solOverrides.electronRunAsNode : electronRunAsNode,
+    beforeCreate: solOverrides.beforeCreate || beforeCreate,
+    checkFolderGuard: solOverrides.checkFolderGuard || checkFolderGuard,
+    ensureSolDir: (dir) => ensureSolDirAndVaultCheck(dir || solDir),
+    getPassphraseStatus,
+    getPassphrase: async (ctx) => {
+      if (typeof solOverrides.getPassphrase === "function") return solOverrides.getPassphrase(ctx);
+      if (typeof solOverrides.passphrase === "string") return solOverrides.passphrase;
+      const st = program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false, why: "the vault is unavailable" };
+      if (!st || !st.ok) {
+        throw Object.assign(new Error((st && st.why) || "The vault is locked. Unlock the vault before signing or sealing Solana swaps."), {
+          status: 409,
+          code: "PASSPHRASE_UNAVAILABLE",
+        });
+      }
+      ensureSolDirAndVaultCheck(solDir);
+      try {
+        return program.vault.passphraseFor(solDir, solVaultRunId(ctx && ctx.swapId));
+      } catch (e) {
+        throw Object.assign(new Error((e && e.message) || "Vault cannot derive passphrase for this Solana swap."), {
+          status: 409,
+          code: "PASSPHRASE_UNAVAILABLE",
+        });
+      }
+    },
+  };
+}
+
+/** POST /api/invitation/parse {"code"}: strict parser for a pasted no1dinv1:... code or invitation JSON (ETH/ERC-20 v1/v2 or Solana v3). */
 function invitationParseRoute(body) {
   const code = body && typeof body.code === "string" ? body.code : "";
   const r = invitation.parseCode(code);
-  return r.ok ? { status: 200, body: { ok: true, fields: r.fields } } : { status: 422, body: { ok: false, error: r.why } };
+  if (r.ok) return { status: 200, body: { ok: true, fields: r.fields } };
+  const s = solOps.parseSolInvitationInput(code);
+  if (s.ok) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        chain: "solana",
+        fields: s.fields,
+        invite: s.invite,
+        canonicalCode: s.canonicalCode,
+        canonicalJson: s.canonicalJson,
+        profile: s.profile,
+        network: s.network,
+        cluster: s.cluster,
+        asset: s.asset,
+        freezeWarning: s.freezeWarning,
+        stablecoinIssuerFreezeRisk: s.stablecoinIssuerFreezeRisk,
+        mainnetBlocked: s.mainnetBlocked,
+      },
+    };
+  }
+  if (!SOL_INVITE_NON_SOL_CODES.has(s.code) || looksLikeSolanaInvite(code)) {
+    return {
+      status: 422,
+      body: { ok: false, error: s.why, code: s.code, chain: "solana", mainnetBlocked: s.mainnetBlocked },
+    };
+  }
+  return { status: 422, body: { ok: false, error: r.why } };
 }
 
 /** POST /api/invitation/open {}: the native open dialog, then the strict reader. Answers the form fields only: never a path, no audit line. */
@@ -1542,7 +1895,7 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
 }
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
-function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes) {
+function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
   const practiceHost = (practiceCtx && practiceCtx.host) || practice.createHost();
   const practiceNow = () => Math.floor((practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now() : Date.now()) / 1000);
@@ -1550,6 +1903,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
   const forPaths = pagePathRewriter(program);
   const forPage = (body) => programWords(forPaths(body)); // no path of the data or home folder, and the program's words instead of the console's
   const send = (res, status, body, type) => sendWith(CSP_SCHEME, res, status, body !== null && typeof body === "object" && !Buffer.isBuffer(body) ? forPage(body) : body, type); // every answer of program mode carries the scheme's policy, and no path of the data or home folder (the page's own files, a string or a Buffer, are sent as they are)
+  const solHandler = solRoutes.createSolRoutes({ ...createProgramSolDeps(program, solOpts), authToken: null, send });
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
     if (practice.isPracticeId(id)) {
@@ -1702,6 +2056,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const id = swapSet.createBoardSlot(body.role);
             return send(res, 200, { ok: true, swap: id });
           }
+          if (p.startsWith("/api/sol/")) {
+            if (await solHandler.handlePost(req, res, p, body)) return;
+            return send(res, 404, { error: "not found" });
+          }
           if (!(ACTION_POSTS.has(p) || p === "/api/helper") || p === "/api/funded") return send(res, 404, { error: "not found" });
           // the actions: the swap is named, never a path
           const swap = swapOf(body.swap, res);
@@ -1770,6 +2128,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         const cur = programsettings.loadSafe(program.dataDir);
         const hist = await payoutHistory.listView(program);
         return send(res, 200, { ok: true, settings: programsettings.view(cur.settings), problem: cur.ok ? null : cur.why, payout_history: hist.items, payout_history_state: hist.state });
+      }
+      if (p.startsWith("/api/sol/")) {
+        await solHandler.handleGet(req, res, p);
+        return;
       }
       // the demo fixtures are for the terminal console only: the program has no route for them (404)
       return send(res, 404, { error: "not found" });
@@ -1914,7 +2276,7 @@ async function startProgramServer(program, deps = {}) {
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes);
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, deps.sol || null);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;

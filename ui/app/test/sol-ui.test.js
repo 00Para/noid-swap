@@ -1,0 +1,1183 @@
+"use strict";
+
+/**
+ * Comprehensive offline tests for Priority 1B:
+ *  - CSP/XSS static compliance and secret-free input/label naming (`sol-panel.js`, `sol.css`, `index.html`)
+ *  - Standalone `server.js` integration (`/api/sol/*`, static assets, loopback/CSRF/token guards, `SWAP_PASSPHRASE` env handling, `--sol-dir`)
+ *  - Program Mode `startProgramServer` integration (`POST /api/invitation/parse` ETH vs Solana v3, vault passphrase derivation for non-hex IDs, locked vault handling, `maxBody === 16384`)
+ *  - Frontend DOM integration via `program-page-dom.js` (`#sol-toggle`, `#pg-sol-toggle`, lazy boot invariant, Program Mode Solana v3 invite handoff, Mainnet fail-closed UI gating, USDT devnet disablement, USDC freeze banner, FundNoid copy instructions, dry-run & typed-confirm live-send gating)
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { PassThrough } = require("node:stream");
+
+const { createServer, parseArgs } = require("../server");
+const solOps = require("../lib/sol-ops");
+const solInv = require("../lib/sol-invitation");
+const inv = require("../lib/invitation");
+const secrets = require("../lib/secrets");
+const { loadPage, textOf } = require("./program-page-dom");
+const F = require("./program-page-fixtures");
+const { makeEnv } = require("./program-harness");
+const { makeSettings, BOB_ETH, BOB_NOID, ALICE_NOID, noidAddress } = require("./steps-fixtures/settings");
+
+const APP = path.join(__dirname, "..");
+const REPO = path.resolve(APP, "..", "..");
+const solBase58 = require(path.join(REPO, "sol", "src", "base58.js"));
+const solEd25519 = require(path.join(REPO, "sol", "src", "ed25519.js"));
+const vaultMod = require(path.join(REPO, "desktop", "lib", "vault.js"));
+
+const TEST_ALICE_SOL = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x11)).publicKey32);
+const TEST_BOB_SOL = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x22)).publicKey32);
+const TEST_ALT_PROGRAM_ID = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x77)).publicKey32);
+const TEST_REHEARSAL_PROGRAM_ID = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x88)).publicKey32);
+const TEST_CONTRACT_ROOT = noidAddress(0xd5);
+const PASSPHRASE = "sol-ui-server-passphrase-00";
+const HEX64_A = "aa".repeat(32);
+
+function makeTempDir(t, prefix = "noid-sol-ui-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeFakeSpawnChild({ code = 0, stdout = "", stderr = "" }) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {};
+  const chunks = [];
+  child.stdin.on("data", (c) => chunks.push(c));
+  queueMicrotask(() => {
+    if (stdout) child.stdout.write(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout, "utf8"));
+    if (stderr) child.stderr.write(Buffer.isBuffer(stderr) ? stderr : Buffer.from(stderr, "utf8"));
+    child.stdout.end();
+    child.stderr.end();
+    child.emit("exit", code, null);
+    child.emit("close", code, null);
+  });
+  return child;
+}
+
+function makeSolSwapJson({
+  role = "alice",
+  profile = "sol-devnet",
+  asset = "sol",
+  phase = "created",
+  timelock = 1800000000,
+  withSolKey = true,
+  solKeyPubkey = TEST_ALICE_SOL,
+} = {}) {
+  const network = profile === "sol-mainnet" ? "mainnet" : profile === "sol-rehearsal" ? "localnet" : "devnet";
+  const programId = profile === "sol-devnet" ? solOps.DEVNET_SUGGESTED_PROGRAM_ID : solBase58.encodePubkey(Buffer.alloc(32, 0x45));
+  const mint = asset === "sol" ? solInv.NATIVE_SOL_MINT_B58 : solInv.SOL_ASSET_SPECS[network][asset.toUpperCase()].mint;
+  const amountUnits = asset === "sol" ? "100000000" : "25000000";
+  const obj = {
+    version: 1,
+    chain: "solana",
+    role,
+    phase,
+    created_at: 1735000000,
+    public: {
+      contract_version: 2,
+      h_create: 1000,
+      alice_noid: ALICE_NOID,
+      bob_noid: BOB_NOID,
+      amount_micronoid: "10000000",
+      max_fee_micronoid: "1000",
+      claim_authority: ALICE_NOID,
+      hashlock: "0x" + HEX64_A,
+      contract_root: TEST_CONTRACT_ROOT,
+      lock_by_height: 1500,
+      deadline_height: 2000,
+      w_a_s: 120,
+      sol: {
+        profile,
+        cluster: profile === "sol-mainnet" ? "mainnet-beta" : network,
+        program_id: programId,
+        asset: asset.toUpperCase(),
+        mint,
+        token_program: asset === "sol" ? "11111111111111111111111111111111" : "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        amount_units: amountUnits,
+        alice_receiver: TEST_ALICE_SOL,
+        bob_sender: TEST_BOB_SOL,
+        timelock,
+      },
+    },
+  };
+  if (role === "alice") obj.sealed_secret = { version: 1, ct: "SECRET_CT_MUST_NOT_LEAK" };
+  if (withSolKey) obj.sol_key = { pubkey: solKeyPubkey, sealed: { ct: "KEY_CT_MUST_NOT_LEAK" } };
+  return obj;
+}
+
+function makeMockCliDeps(swapDir, { passphraseLog = [], spawnLog = [] } = {}) {
+  const execFileFn = (bin, args, opts, cb) => {
+    const passVal = opts && opts.env ? opts.env.SWAP_PASSPHRASE : undefined;
+    passphraseLog.push({ kind: "execFile", bin: path.basename(bin), hasPass: Boolean(passVal), passVal, args: [...args] });
+    if (args[1] === "keygen") {
+      cb(null, JSON.stringify({ address: TEST_ALICE_SOL, seedHex: "11".repeat(32) }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "new-alice") {
+      const outPath = args[args.indexOf("--out") + 1];
+      const bundlePath = args[args.indexOf("--bundle") + 1];
+      const obj = makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", withSolKey: true });
+      fs.writeFileSync(outPath, JSON.stringify(obj, null, 2), "utf8");
+      if (bundlePath) fs.writeFileSync(bundlePath, JSON.stringify({ h_create: 1000, hashlock: "0x" + HEX64_A }), "utf8");
+      cb(null, JSON.stringify({ created: true, role: "alice" }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "new-bob") {
+      const outPath = args[args.indexOf("--out") + 1];
+      const obj = makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", withSolKey: true, solKeyPubkey: TEST_BOB_SOL });
+      fs.writeFileSync(outPath, JSON.stringify(obj, null, 2), "utf8");
+      cb(null, JSON.stringify({ created: true, role: "bob" }), "");
+      return;
+    }
+    if (args[1] === "check-program") {
+      cb(null, JSON.stringify({ ok: true, executable: true, programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "selftest") {
+      cb(null, JSON.stringify({ passed: true, auth_version: "R-v1" }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "tick") {
+      cb(null, JSON.stringify({ phase: "noid_funded", warnings: [], blockers: [] }), "");
+      return;
+    }
+    if (args[1] === "status") {
+      cb(null, JSON.stringify({ escrowState: "locked", warnings: [] }), "");
+      return;
+    }
+    cb(new Error(`Unexpected execFile call: ${bin} ${args.join(" ")}`));
+  };
+
+  const spawnFn = (bin, args, opts) => {
+    const passVal = opts && opts.env ? opts.env.SWAP_PASSPHRASE : undefined;
+    passphraseLog.push({ kind: "spawn", bin: path.basename(bin), hasPass: Boolean(passVal), passVal, args: [...args] });
+    spawnLog.push([...args]);
+    if (path.basename(bin) === "node" && args[1] === "keygen") {
+      return makeFakeSpawnChild({ code: 0, stdout: JSON.stringify({ address: TEST_ALICE_SOL, seedHex: "11".repeat(32) }) });
+    }
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "new") {
+      const outPath = args[args.indexOf("--out") + 1];
+      fs.writeFileSync(outPath, JSON.stringify({ pubkey: TEST_ALICE_SOL, sealed: { ct: "SEALED_KEY" } }), "utf8");
+      return makeFakeSpawnChild({ code: 0, stdout: JSON.stringify({ pubkey: TEST_ALICE_SOL }) });
+    }
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "emit") {
+      return makeFakeSpawnChild({ code: 0, stdout: "11".repeat(32) + "\n" });
+    }
+    if (args[0] === "sol" && args[1] === "secret") {
+      return makeFakeSpawnChild({ code: 0, stdout: HEX64_A + "\n" });
+    }
+    return makeFakeSpawnChild({
+      code: 0,
+      stdout: JSON.stringify({ sent: args.includes("--send"), confirmed: args.includes("--send"), warnings: [] }),
+    });
+  };
+
+  return {
+    solDir: swapDir,
+    execFile: execFileFn,
+    spawn: spawnFn,
+    fastKdf: true,
+    swapCliPath: "/bin/echo",
+    liveJsPath: "/bin/echo",
+  };
+}
+
+async function dispatchNodeHandler(handler, method, pathname, { host = "127.0.0.1:8787", token, headers = {}, body, rawBody, omitOrigin = false } = {}) {
+  const req = new PassThrough();
+  req.method = method;
+  req.url = pathname;
+  req.socket = { localPort: Number(String(host).split(":")[1] || 80) };
+  req.headers = {
+    host,
+    "sec-fetch-site": "same-origin",
+    ...(token ? { "x-swap-token": token } : {}),
+    ...headers,
+  };
+  if (method === "POST" && !omitOrigin && !("origin" in req.headers)) {
+    req.headers.origin = `http://${host}`;
+    req.headers["content-type"] = "application/json";
+  }
+
+  return new Promise((resolve, reject) => {
+    let status = 200;
+    let resHeaders = {};
+    const chunks = [];
+    const res = {
+      writeHead(code, hdrs) {
+        status = code;
+        resHeaders = Object.fromEntries(Object.entries(hdrs || {}).map(([k, v]) => [k.toLowerCase(), v]));
+      },
+      setHeader(k, v) {
+        resHeaders[String(k).toLowerCase()] = v;
+      },
+      write(chunk) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      },
+      end(chunk) {
+        if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let parsed = raw;
+        if ((resHeaders["content-type"] || "").includes("application/json")) {
+          try {
+            parsed = JSON.parse(raw || "null");
+          } catch {
+            parsed = raw;
+          }
+        }
+        resolve({ status, headers: resHeaders, body: parsed, raw });
+      },
+    };
+    const maybePromise = handler(req, res);
+    if (maybePromise && typeof maybePromise.catch === "function") {
+      maybePromise.catch(reject);
+    }
+    const payload = rawBody !== undefined ? rawBody : body !== undefined ? JSON.stringify(body) : "";
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function makeDevnetInviteCode(asset = "SOL") {
+  const spec = {
+    profile: "sol-devnet",
+    asset,
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+    noid_amount: "10",
+    sol_amount: asset === "USDC" ? "25" : "0.1",
+  };
+  return solOps.buildAndEncodeSolInvitation(spec);
+}
+
+// ------------------------------------------------------------------ 1. Static & CSP compliance
+
+test("static: sol-panel.js, sol.css, and index.html pass strict CSP, XSS-sink, and no-secret-input-name checks", async () => {
+  const stripComments = (raw) => raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+
+  const solPanelSrc = stripComments(fs.readFileSync(path.join(APP, "sol-panel.js"), "utf8"));
+  assert.doesNotMatch(
+    solPanelSrc,
+    /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|setAttribute\(\s*["']style|\bon\w+\s*=\s*["']|<script/i
+  );
+  assert.doesNotMatch(solPanelSrc, /fetch\(\s*["'`]https?:/i, "sol-panel.js must never fetch external URLs directly");
+
+  const solCss = fs.readFileSync(path.join(APP, "sol.css"), "utf8");
+  assert.doesNotMatch(solCss, /url\(\s*["']?https?:/i, "sol.css must not load external URLs");
+
+  const html = fs.readFileSync(path.join(APP, "index.html"), "utf8");
+  assert.match(html, /<link\s+rel="stylesheet"\s+href="\/sol\.css">/);
+  assert.match(html, /<button\s+id="sol-toggle"[^>]*>Solana<\/button>/);
+  assert.match(html, /<div\s+id="sol-root"\s+class="sol-root"\s+hidden><\/div>/);
+  assert.match(html, /<script\s+src="\/sol-panel\.js"><\/script>/);
+
+  // Open Solana panel in offline DOM and scan all rendered inputs/labels against boot test security rules.
+  const page = await loadPage({
+    hash: "#token=ui-static-tok",
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+      "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+      "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+      "GET /api/sol/state": () => ({ status: 200, body: solOps.getCapabilities(null, {}) }),
+    }),
+  });
+  await page.byId("sol-toggle").click();
+  await page.flush();
+
+  const solRoot = page.byId("sol-root");
+  assert.equal(solRoot.hidden, false);
+  const controls = solRoot.all((n) => n.tag === "input" || n.tag === "textarea" || n.tag === "select");
+  assert.ok(controls.length >= 16);
+  for (const c of controls) {
+    const sig = `${c.attrs.type || ""} ${c.attrs.id || ""} ${c.attrs.name || ""} ${c.attrs.placeholder || ""}`;
+    assert.doesNotMatch(sig, /pass(word|phrase)?|secret|recovery|mnemonic|seed|private|invite|\bkey\b|token/i, sig);
+    assert.notEqual(c.attrs.type, "password");
+  }
+  for (const lbl of solRoot.all((n) => n.tag === "label")) {
+    assert.doesNotMatch(textOf(lbl), /passphrase|recovery code|private key|invite secret|master secret/i, textOf(lbl));
+  }
+});
+
+// ------------------------------------------------------------------ 2. Standalone server.js integration
+
+test("standalone server.js enforces read-only (M-2), demo/mock solDir isolation, serves assets, wires /api/sol/* with --allow-actions, and isolates SWAP_PASSPHRASE", async (t) => {
+  const solDir = makeTempDir(t, "noid-sol-standalone-");
+  const dummyRunDir = makeTempDir(t, "noid-sol-dummy-run-");
+  const prevPass = process.env.SWAP_PASSPHRASE;
+  const prevSolDir = process.env.NOID_SOL_DIR;
+  t.after(() => {
+    if (prevPass === undefined) delete process.env.SWAP_PASSPHRASE;
+    else process.env.SWAP_PASSPHRASE = prevPass;
+    if (prevSolDir === undefined) delete process.env.NOID_SOL_DIR;
+    else process.env.NOID_SOL_DIR = prevSolDir;
+  });
+
+  delete process.env.SWAP_PASSPHRASE;
+  delete process.env.NOID_SOL_DIR;
+  assert.equal(parseArgs(["--sol-dir", solDir, "--wallet-path", "/tmp/w.json"]).solDir, solDir);
+  assert.equal(parseArgs(["--sol-dir", solDir, "--wallet-path", "/tmp/w.json"]).walletPath, "/tmp/w.json");
+
+  // M-2: In --demo or --mock mode without explicit --sol-dir / NOID_SOL_DIR, runDirs[0] MUST NOT auto-bind as solDir.
+  for (const modeFlag of [{ demo: true }, { mock: true }]) {
+    const demoSrv = createServer({
+      ...parseArgs([]),
+      ...modeFlag,
+      runDirs: [dummyRunDir],
+      host: "127.0.0.1",
+    });
+    t.after(() => demoSrv.close());
+    const demoSt = await dispatchNodeHandler(demoSrv.listeners("request")[0], "GET", "/api/sol/state", { token: demoSrv.runToken });
+    assert.equal(demoSt.status, 200);
+    assert.equal(demoSt.body.solDirConfigured, false, "demo/mock mode must not auto-bind runDirs[0] as solDir");
+  }
+
+  // M-2: Read-only standalone server (allowActions: false) rejects all mutating/spending /api/sol/* routes with 403,
+  // while permitting read-only parse/encode/tick(write:false)/action(send:false).
+  fs.writeFileSync(path.join(solDir, "ro-bob.sol.json"), JSON.stringify(makeSolSwapJson({ role: "bob", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  const roSrv = createServer({
+    ...parseArgs([]),
+    mock: true,
+    host: "127.0.0.1",
+    sol: makeMockCliDeps(solDir, {}),
+  });
+  t.after(() => roSrv.close());
+  const roHandler = roSrv.listeners("request")[0];
+  const roToken = roSrv.runToken;
+
+  for (const [route, body] of [
+    ["/api/sol/swaps/create", { id: "x", role: "alice", profile: "sol-devnet", asset: "sol" }],
+    ["/api/sol/swaps/intent", { id: "ro-bob", op: "clear" }],
+    ["/api/sol/swaps/selftest", { id: "ro-bob", callHeight: 1000 }],
+    ["/api/sol/swaps/tick", { id: "ro-bob", write: true, noidRpc: "https://n.example", solRpc: "https://s.example", allowSingleRpc: true }],
+    ["/api/sol/swaps/action", { id: "ro-bob", action: "lock", send: true, typedConfirm: "SEND LOCK 0.1 SOL ON DEVNET", rpc: "https://s.example", allowSingleRpc: true }],
+    ["/api/sol/swaps/action", { id: "ro-bob", action: "claim_noid", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://n.example", allowSingleRpc: true }],
+  ]) {
+    const blocked = await dispatchNodeHandler(roHandler, "POST", route, { token: roToken, body });
+    assert.equal(blocked.status, 403, `read-only standalone server must return 403 for mutating ${route}`);
+  }
+  const roTickDry = await dispatchNodeHandler(roHandler, "POST", "/api/sol/swaps/tick", {
+    token: roToken,
+    body: { id: "ro-bob", write: false, noidRpc: "https://n.example", solRpc: "https://s.example", allowSingleRpc: true },
+  });
+  assert.equal(roTickDry.status, 200, "read-only tick (write:false) stays allowed");
+  process.env.SWAP_PASSPHRASE = PASSPHRASE;
+  const roActDry = await dispatchNodeHandler(roHandler, "POST", "/api/sol/swaps/action", {
+    token: roToken,
+    body: { id: "ro-bob", action: "lock", send: false, rpc: "https://s.example", allowSingleRpc: true },
+  });
+  assert.equal(roActDry.status, 200, "dry-run action (send:false) stays allowed");
+  delete process.env.SWAP_PASSPHRASE;
+
+  // Full flow with allowActions: true (Solana-only standalone actions mode without WSL)
+  const passphraseLog = [];
+  const srv = createServer({
+    ...parseArgs([]),
+    host: "127.0.0.1",
+    allowActions: true,
+    sol: makeMockCliDeps(solDir, { passphraseLog }),
+  });
+  t.after(() => srv.close());
+  const handler = srv.listeners("request")[0];
+  const token = srv.runToken;
+
+  // Static files
+  for (const [route, file, typePrefix] of [
+    ["/sol-panel.js", "sol-panel.js", "text/javascript"],
+    ["/sol.css", "sol.css", "text/css"],
+  ]) {
+    const r = await dispatchNodeHandler(handler, "GET", route);
+    assert.equal(r.status, 200);
+    assert.match(r.headers["content-type"], new RegExp(typePrefix));
+    assert.equal(r.raw, fs.readFileSync(path.join(APP, file), "utf8"));
+  }
+
+  // Host / Token / Origin / Prototype pollution enforcement
+  assert.equal((await dispatchNodeHandler(handler, "GET", "/api/sol/state", { host: "evil.example:8787", token })).status, 403);
+  assert.equal((await dispatchNodeHandler(handler, "GET", "/api/sol/state", { token: "wrong" })).status, 401);
+  assert.equal((await dispatchNodeHandler(handler, "GET", "/api/sol/state", { token, headers: { "sec-fetch-site": "cross-site" } })).status, 403);
+  assert.equal((await dispatchNodeHandler(handler, "POST", "/api/sol/invitation/parse", { token, omitOrigin: true, body: { code: "x" } })).status, 403);
+  for (const rawProto of [
+    '{"__proto__":{"polluted":true},"code":"x"}',
+    '{"constructor":{"prototype":{"polluted":true}},"code":"x"}',
+    '{"prototype":{"polluted":true},"code":"x"}',
+  ]) {
+    const pr = await dispatchNodeHandler(handler, "POST", "/api/sol/invitation/parse", { token, rawBody: rawProto });
+    assert.equal(pr.status, 400);
+  }
+  assert.equal(({}).polluted, undefined);
+
+  // Without SWAP_PASSPHRASE: passphraseReady === false, read-only parse works, Alice create fails cleanly with 409 PASSPHRASE_UNAVAILABLE
+  const stLocked = await dispatchNodeHandler(handler, "GET", "/api/sol/state", { token });
+  assert.equal(stLocked.status, 200);
+  assert.equal(stLocked.body.passphraseReady, false);
+  assert.equal(stLocked.body.solDirConfigured, true);
+  assert.equal(stLocked.body.programMode, false);
+
+  const built = makeDevnetInviteCode("SOL");
+  const parsed = await dispatchNodeHandler(handler, "POST", "/api/sol/invitation/parse", { token, body: { code: built.code } });
+  assert.equal(parsed.status, 200);
+  assert.equal(parsed.body.fields.asset, "SOL");
+
+  const lockedCreate = await dispatchNodeHandler(handler, "POST", "/api/sol/swaps/create", {
+    token,
+    body: {
+      id: "alice-locked",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      aliceNoid: ALICE_NOID,
+      bobNoid: BOB_NOID,
+      bobSender: TEST_BOB_SOL,
+      noidAmount: "10",
+      solAmount: "0.1",
+      hCreate: 1000,
+      generateSolKey: true,
+    },
+  });
+  assert.equal(lockedCreate.status, 409);
+  assert.equal(lockedCreate.body.code, "PASSPHRASE_UNAVAILABLE");
+
+  // With SWAP_PASSPHRASE set server-side: passphraseReady === true, create succeeds without ever leaking passphrase
+  process.env.SWAP_PASSPHRASE = PASSPHRASE;
+  const stReady = await dispatchNodeHandler(handler, "GET", "/api/sol/state", { token });
+  assert.equal(stReady.status, 200);
+  assert.equal(stReady.body.passphraseReady, true);
+  assert.ok(!stReady.raw.includes(PASSPHRASE));
+
+  // Refuses passphrase if supplied in HTTP JSON body
+  const bodyPassRefused = await dispatchNodeHandler(handler, "POST", "/api/sol/swaps/create", {
+    token,
+    body: { id: "bad", passphrase: PASSPHRASE },
+  });
+  assert.equal(bodyPassRefused.status, 400);
+
+  const created = await dispatchNodeHandler(handler, "POST", "/api/sol/swaps/create", {
+    token,
+    body: {
+      id: "alice-standalone",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      aliceNoid: ALICE_NOID,
+      bobNoid: BOB_NOID,
+      bobSender: TEST_BOB_SOL,
+      noidAmount: "10",
+      solAmount: "0.1",
+      hCreate: 1000,
+      generateSolKey: true,
+    },
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.swap.id, "alice-standalone");
+  assert.ok(!created.raw.includes(PASSPHRASE));
+  assert.equal(secrets.hasSecretField(created.body), false);
+  const liveJsSawPass = passphraseLog.filter((e) => e.bin === "node" && e.hasPass);
+  assert.equal(liveJsSawPass.length, 0, "live.js must never receive SWAP_PASSPHRASE");
+  const cliSawPass = passphraseLog.filter((e) => e.bin !== "node" && e.passVal === PASSPHRASE);
+  assert.ok(cliSawPass.length >= 2, "swap-cli receives SWAP_PASSPHRASE from server process env");
+
+  const detail = await dispatchNodeHandler(handler, "GET", "/api/sol/swaps/alice-standalone", { token });
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.swap.id, "alice-standalone");
+  assert.equal(detail.body.fundNoid.amountMicronoid, "10000000");
+  assert.equal(secrets.hasSecretField(detail.body), false);
+  assert.ok(!detail.raw.includes(PASSPHRASE));
+});
+
+// ------------------------------------------------------------------ 3. Program Mode + invitationParseRoute + Vault
+
+test("program mode: POST /api/invitation/parse supports ETH v1/v2 & Solana v3, srv.maxBody stays 16384, and vault supplies passphrases for non-hex swap IDs", async (t) => {
+  const env = makeEnv();
+  t.after(() => env.cleanup());
+  const existingEthSwap = env.addSwap({ role: "alice" });
+
+  const solDir = path.join(env.dataDir, "sol");
+  const passphraseLog = [];
+  const { srv, api } = await env.start({
+    sol: makeMockCliDeps(solDir, { passphraseLog }),
+  });
+
+  // Assert exact maxBody contract from program-server.test.js & unmodified swapset.summary() keys
+  assert.equal(srv.maxBody, 16384);
+  const summary = srv.swapSet.summary(srv.swapSet.get(existingEthSwap.id));
+  assert.deepEqual(Object.keys(summary), [
+    "swap",
+    "network",
+    "role",
+    "label",
+    "give",
+    "get",
+    "phase",
+    "active",
+    "in_contract",
+    "needs_you",
+    "until_text",
+    "refused",
+    "created_at",
+    "unstarted",
+  ]);
+
+  // Unmarked request directly to srv.handler is refused (403)
+  const unmarkedRes = await dispatchNodeHandler(srv.handler, "GET", "/sol-panel.js", {
+    host: "app",
+    headers: { "sec-fetch-site": "same-origin" },
+  });
+  assert.equal(unmarkedRes.status, 403);
+
+  // Static files & routes through the real scheme adapter (api)
+  const pgJs = await api("GET", "/sol-panel.js", undefined, { "x-swap-token": undefined });
+  assert.equal(pgJs.status, 200);
+  const pgCss = await api("GET", "/sol.css", undefined, { "x-swap-token": undefined });
+  assert.equal(pgCss.status, 200);
+
+  // Prototype pollution refused on Program Mode /api/sol/*
+  const protoRes = await api("POST", "/api/sol/invitation/parse", '{"__proto__":{"polluted":true},"code":"x"}');
+  assert.equal(protoRes.status, 400);
+  assert.equal(({}).polluted, undefined);
+
+  // Mixed ETH v1, ERC-20 v2, Solana v3 Devnet USDC & Mainnet fail-closed on POST /api/invitation/parse
+  const ethCode = inv.encodeCode(makeSettings({ role: "bob", contract: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", alice_noid: null, alice_eth: null, bob_eth: null }), BOB_ETH);
+  const ethRes = await api("POST", "/api/invitation/parse", { code: ethCode });
+  assert.equal(ethRes.status, 200);
+  assert.equal(ethRes.body.chain, undefined);
+  assert.ok(ethRes.body.fields);
+
+  const erc20Code = inv.encodeCode(
+    {
+      ...makeSettings({
+        role: "bob",
+        profile: "sepolia",
+        contract: "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33",
+        alice_noid: null,
+        alice_eth: null,
+        bob_eth: null,
+      }),
+      v: 2,
+      eth_asset: "USDC",
+      eth_token: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+      eth_token_amount: "10000000",
+    },
+    BOB_ETH
+  );
+  const erc20Res = await api("POST", "/api/invitation/parse", { code: erc20Code });
+  assert.equal(erc20Res.status, 200);
+  assert.equal(erc20Res.body.chain, undefined);
+  assert.equal(erc20Res.body.fields.eth_asset, "USDC");
+
+  const solBuilt = makeDevnetInviteCode("USDC");
+  const solRes = await api("POST", "/api/invitation/parse", { code: solBuilt.code });
+  assert.equal(solRes.status, 200);
+  assert.equal(solRes.body.chain, "solana");
+  assert.equal(solRes.body.asset, "USDC");
+  assert.equal(solRes.body.stablecoinIssuerFreezeRisk, true);
+  assert.match(solRes.body.freezeWarning, /Circle/i);
+
+  const solMainnetJson = JSON.stringify({
+    kind: "no1d-swap-invitation",
+    v: 3,
+    chain: "solana",
+    network: "mainnet",
+    asset: "SOL",
+    mint: null,
+    program: solOps.DEVNET_SUGGESTED_PROGRAM_ID,
+    contract_version: 2,
+    noid_micronoid: "10000000",
+    sol_amount_units: "100000000",
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+  });
+  const solMainnetRes = await api("POST", "/api/invitation/parse", { code: solMainnetJson });
+  assert.equal(solMainnetRes.status, 422);
+  assert.equal(solMainnetRes.body.chain, "solana");
+  assert.equal(solMainnetRes.body.mainnetBlocked, true);
+
+  // Vault locked blocks Alice create (409), allows read-only /api/sol/state
+  env.vaultState.ready = false;
+  const lockedState = await api("GET", "/api/sol/state");
+  assert.equal(lockedState.status, 200);
+  assert.equal(lockedState.body.programMode, true);
+  assert.equal(lockedState.body.passphraseReady, false);
+
+  const lockedCreate = await api("POST", "/api/sol/swaps/create", {
+    id: "pg-devnet-1",
+    role: "alice",
+    profile: "sol-devnet",
+    asset: "sol",
+    aliceNoid: ALICE_NOID,
+    bobNoid: BOB_NOID,
+    bobSender: TEST_BOB_SOL,
+    noidAmount: "10",
+    solAmount: "0.1",
+    hCreate: 1000,
+    generateSolKey: true,
+  });
+  assert.equal(lockedCreate.status, 409);
+  assert.equal(lockedCreate.body.code, "PASSPHRASE_UNAVAILABLE");
+
+  // Unlock vault -> creates <dataDir>/sol and valid v1 vault-check.json, derives 32-hex runId for non-hex swap ID
+  env.vaultState.ready = true;
+  const created = await api("POST", "/api/sol/swaps/create", {
+    id: "pg-devnet-1",
+    role: "alice",
+    profile: "sol-devnet",
+    asset: "sol",
+    aliceNoid: ALICE_NOID,
+    bobNoid: BOB_NOID,
+    bobSender: TEST_BOB_SOL,
+    noidAmount: "10",
+    solAmount: "0.1",
+    hCreate: 1000,
+    generateSolKey: true,
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal(env.vault.calls.length, 1);
+  assert.match(env.vault.calls[0].runId, /^[0-9a-f]{32}$/);
+  assert.equal(path.resolve(env.vault.calls[0].runDir), path.resolve(solDir));
+
+  // Verify vault-check.json matches real desktop/lib/vault.js RUN_CHECK_SHAPE
+  const checkJson = JSON.parse(fs.readFileSync(path.join(solDir, "vault-check.json"), "utf8"));
+  assert.deepEqual(checkJson, { v: 1, check: env.vaultState.check });
+  assert.ok(vaultMod); // ensure desktop/lib/vault.js loaded cleanly
+  assert.ok(env.guard.fresh >= 1, "H-6: folderGuard({ fresh: true }) must be called before creating Solana swap");
+
+  // H-6: Unconfirmed recovery (newSwapAllowed() === false) blocks new Solana swaps (409)
+  env.vaultState.confirmed = false;
+  const unconfirmedCreate = await api("POST", "/api/sol/swaps/create", {
+    id: "pg-unconfirmed",
+    role: "bob",
+    profile: "sol-devnet",
+    asset: "sol",
+    bobNoid: BOB_NOID,
+    bobSender: TEST_BOB_SOL,
+    noidAmount: "10",
+    solAmount: "0.1",
+    bundle: { version: 1, opening_hex: HEX64_A },
+  });
+  assert.equal(unconfirmedCreate.status, 409);
+  assert.equal(unconfirmedCreate.body.code, "NEW_SWAP_BLOCKED");
+  env.vaultState.confirmed = true;
+
+  // H-6: Signed emergency pause (newSwapNotice) blocks new Solana swaps (409)
+  env.program.updateStatus = () => ({ state: "ok", unsafeForNewSwaps: true, unsafeNote: "Paused for upgrade" });
+  const pausedCreate = await api("POST", "/api/sol/swaps/create", {
+    id: "pg-paused",
+    role: "bob",
+    profile: "sol-devnet",
+    asset: "sol",
+    bobNoid: BOB_NOID,
+    bobSender: TEST_BOB_SOL,
+    noidAmount: "10",
+    solAmount: "0.1",
+    bundle: { version: 1, opening_hex: HEX64_A },
+  });
+  assert.equal(pausedCreate.status, 409);
+  assert.equal(pausedCreate.body.code, "NEW_SWAP_PAUSED");
+  env.program.updateStatus = () => ({ state: "ok", unsafeForNewSwaps: false, unsafeNote: null });
+
+  // H-6: Failing folderGuard blocks mutating/spending operations (409 FOLDER_GUARD_FAILED)
+  env.guard.ok = false;
+  const guardBlocked = await api("POST", "/api/sol/swaps/tick", {
+    id: "pg-devnet-1",
+    write: true,
+    noidRpc: "https://n.example",
+    solRpc: "https://s.example",
+    allowSingleRpc: true,
+  });
+  assert.equal(guardBlocked.status, 409);
+  assert.equal(guardBlocked.body.code, "FOLDER_GUARD_FAILED");
+  env.guard.ok = true;
+});
+
+test("H-6: Program Mode wires makeOwnerOnlyDir, curlPath, nodePath, and unpacked sol/scripts/live.js from program.tools", async (t) => {
+  const env = makeEnv();
+  t.after(() => env.cleanup());
+
+  // Stage an unpacked layout adjacent to eth/scripts/live.js
+  const unpacked = path.join(env.root, "app.asar.unpacked");
+  const ethLive = path.join(unpacked, "eth", "scripts", "live.js");
+  const solLive = path.join(unpacked, "sol", "scripts", "live.js");
+  fs.mkdirSync(path.dirname(ethLive), { recursive: true });
+  fs.mkdirSync(path.dirname(solLive), { recursive: true });
+  fs.writeFileSync(ethLive, "// eth\n", "utf8");
+  fs.writeFileSync(solLive, "// sol\n", "utf8");
+
+  const customNode = "/packaged/electron-node";
+  const customCurl = "/packaged/bin/curl";
+  env.program.tools = {
+    ...env.program.tools,
+    liveJs: [customNode, ethLive],
+    liveJsEnv: { ELECTRON_RUN_AS_NODE: "1" },
+    curl: customCurl,
+  };
+  const ownerDirs = [];
+  const origMakeOwner = env.program.makeOwnerOnlyDir;
+  env.program.makeOwnerOnlyDir = (d) => {
+    ownerDirs.push(d);
+    return origMakeOwner(d);
+  };
+
+  const execCalls = [];
+  const execFileFn = (bin, args, opts, cb) => {
+    execCalls.push({ bin, args: [...args], env: { ...(opts && opts.env) } });
+    if (args[1] === "check-program") {
+      cb(null, JSON.stringify({ ok: true, executable: true, programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "new-bob") {
+      const outPath = args[args.indexOf("--out") + 1];
+      fs.writeFileSync(outPath, JSON.stringify(makeSolSwapJson({ role: "bob", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+      cb(null, JSON.stringify({ ok: true }), "");
+      return;
+    }
+    if (args[0] === "sol" && args[1] === "tick") {
+      cb(null, JSON.stringify({ phase: "created", warnings: [], blockers: [] }), "");
+      return;
+    }
+    cb(new Error(`Unexpected execFile: ${bin} ${args.join(" ")}`));
+  };
+
+  const { api } = await env.start({
+    sol: { execFile: execFileFn },
+  });
+
+  // check-program uses packaged nodePath, unpacked sol/scripts/live.js, and ELECTRON_RUN_AS_NODE=1
+  const cp = await api("POST", "/api/sol/check-program", {
+    profile: "sol-devnet",
+    rpc: "https://api.devnet.solana.com",
+    allowSingleRpc: true,
+  });
+  assert.equal(cp.status, 200, JSON.stringify(cp.body));
+  const cpCall = execCalls.find((c) => c.args[1] === "check-program");
+  assert.equal(cpCall.bin, customNode);
+  assert.equal(cpCall.args[0], solLive);
+  assert.equal(cpCall.env.ELECTRON_RUN_AS_NODE, "1");
+
+  // Create Bob swap calls program.makeOwnerOnlyDir(<dataDir>/sol)
+  const bobCreated = await api("POST", "/api/sol/swaps/create", {
+    id: "pkg-bob-1",
+    role: "bob",
+    profile: "sol-devnet",
+    asset: "sol",
+    bobNoid: BOB_NOID,
+    bobSender: TEST_BOB_SOL,
+    noidAmount: "10",
+    solAmount: "0.1",
+    bundle: { version: 1, opening_hex: HEX64_A },
+  });
+  assert.equal(bobCreated.status, 200, JSON.stringify(bobCreated.body));
+  assert.ok(ownerDirs.some((d) => path.resolve(d) === path.resolve(path.join(env.dataDir, "sol"))));
+
+  // Tick over https uses program.tools.curl
+  const tk = await api("POST", "/api/sol/swaps/tick", {
+    id: "pkg-bob-1",
+    noidRpc: "https://noid.dev.example",
+    solRpc: "https://api.devnet.solana.com",
+    allowSingleRpc: true,
+  });
+  assert.equal(tk.status, 200, JSON.stringify(tk.body));
+  const tkCall = execCalls.find((c) => c.args[0] === "sol" && c.args[1] === "tick");
+  assert.equal(tkCall.args[tkCall.args.indexOf("--curl-path") + 1], customCurl);
+});
+
+// ------------------------------------------------------------------ 4. Frontend DOM integration (`sol-panel.js` + `operator.js` + `program.js`)
+
+test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggle & Solana v3 invite handoff, Mainnet/USDT/LiveSend guards", async () => {
+  const usdcInv = makeDevnetInviteCode("USDC");
+  const ethInvCode = inv.encodeCode(makeSettings({ role: "bob", contract: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", alice_noid: null, alice_eth: null, bob_eth: null }), BOB_ETH);
+  const ethInvParsed = inv.parseCode(ethInvCode);
+  assert.equal(ethInvParsed.ok, true);
+
+  const swapFileDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-dom-"));
+  const swapPath = path.join(swapFileDir, "dom-devnet-1.sol.json");
+  fs.writeFileSync(swapPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "created" })), "utf8");
+  const publicSwap = solOps.readSolSwapPublic(swapPath);
+  fs.rmSync(swapFileDir, { recursive: true, force: true });
+
+  const solCalls = [];
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [publicSwap],
+    count: 1,
+    programMode: true,
+  };
+
+  const token = "cd".repeat(16);
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_payout: ALICE_NOID, eth_payout: "0x" + "9a".repeat(20), bob_noid: null } } }),
+    "POST /api/invitation/parse": (u, body) => {
+      const code = String(body.code || "").trim();
+      if (code === ethInvCode) {
+        return { status: 200, body: { ok: true, fields: ethInvParsed.fields } };
+      }
+      if (code === usdcInv.code) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            chain: "solana",
+            fields: usdcInv.fields,
+            invite: usdcInv.invite,
+            canonicalCode: usdcInv.canonicalCode,
+            profile: usdcInv.profile,
+            network: usdcInv.network,
+            cluster: usdcInv.cluster,
+            asset: usdcInv.asset,
+            freezeWarning: usdcInv.freezeWarning,
+            stablecoinIssuerFreezeRisk: usdcInv.stablecoinIssuerFreezeRisk,
+            mainnetBlocked: false,
+          },
+        };
+      }
+      return { status: 422, body: { ok: false, error: "bad code" } };
+    },
+    "GET /api/sol/state": () => {
+      solCalls.push(["GET /api/sol/state"]);
+      return { status: 200, body: capPayload };
+    },
+    "POST /api/sol/swaps/action": (u, body) => {
+      solCalls.push(["POST /api/sol/swaps/action", body]);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          action: body.action,
+          dryRun: !body.send,
+          sent: Boolean(body.send),
+          confirmed: Boolean(body.send),
+          expectedConfirm: publicSwap.expectedConfirms.lock,
+          result: { sent: Boolean(body.send), signature: "test_sig_123" },
+          swap: publicSwap,
+        },
+      };
+    },
+  };
+
+  // Boot Program Mode: must NOT eagerly call /api/sol/* on load
+  const page = await loadPage({ hash: `#token=${token}`, fetch: F.router(routes) });
+  assert.equal(page.calls.some((c) => c.url.startsWith("/api/sol/")), false, "must lazy-load /api/sol/state only when opened");
+  assert.equal(page.byId("sol-root").hidden, true);
+  assert.ok(page.window.NoidSolPanel);
+
+  // Toggle via Program Mode #pg-sol-toggle
+  await page.byId("pg-sol-toggle").click();
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, false);
+  assert.ok(page.calls.some((c) => c.url === "/api/sol/state" && c.headers["x-swap-token"] === token));
+  // Renders active swap & FundNoid instructions cleanly (L-1: o1... bech32m contract_root + accurate label)
+  assert.equal(page.text("sol-fundnoid-root"), TEST_CONTRACT_ROOT);
+  assert.equal(page.text("sol-fundnoid-amount"), "10000000");
+  assert.doesNotMatch(textOf(page.byId("sol-fundnoid-card")), /contract_root \(hex\)/i);
+  assert.match(textOf(page.byId("sol-fundnoid-card")), /contract_root \(Parano1d o1\.\.\. address\)/i);
+  assert.equal(page.byId("sol-create-timelock").attrs.placeholder, "Optional Unix timestamp (unset if blank)");
+  assert.match(textOf(page.byId("sol-root")), /NOID amount \(required\)/);
+  assert.match(textOf(page.byId("sol-root")), /SOL amount \(required\)/);
+
+  // H-3: refund_close shows SEND REFUND_CLOSE and Alice claim_noid shows SEND REFUND_NOID
+  page.byId("sol-action-kind").value = "refund_close";
+  await page.byId("sol-action-kind").fire("change");
+  assert.equal(page.text("sol-expected-confirm"), "SEND REFUND_CLOSE 0.1 SOL ON DEVNET");
+
+  page.byId("sol-action-kind").value = "claim_noid";
+  await page.byId("sol-action-kind").fire("change");
+  assert.equal(page.text("sol-expected-confirm"), "SEND REFUND_NOID 10 NOID ON DEVNET");
+
+  page.byId("sol-action-kind").value = "lock";
+  await page.byId("sol-action-kind").fire("change");
+
+  // Guarded live-send gating: refuses locally without RPC, dry-run sends send=false once RPC filled, live send requires exact typed confirm
+  const expected = page.text("sol-expected-confirm");
+  assert.equal(expected, "SEND LOCK 0.1 SOL ON DEVNET");
+  assert.equal(page.byId("sol-action-send-btn").disabled, true);
+
+  const callsBeforeRpc = solCalls.length;
+  await page.byId("sol-action-dryrun-btn").click();
+  await page.flush();
+  assert.equal(solCalls.length, callsBeforeRpc, "must not POST /api/sol/swaps/action when RPC URL is empty");
+  assert.match(page.text("sol-notice-banner"), /Solana RPC URL is required/i);
+
+  page.byId("sol-rpc-primary").value = "https://api.devnet.solana.com";
+  await page.byId("sol-rpc-primary").fire("input");
+
+  await page.byId("sol-action-dryrun-btn").click();
+  await page.flush();
+  assert.equal(solCalls[solCalls.length - 1][0], "POST /api/sol/swaps/action");
+  assert.equal(solCalls[solCalls.length - 1][1].send, false);
+  assert.equal(solCalls[solCalls.length - 1][1].rpc, "https://api.devnet.solana.com");
+
+  // Wrong typed confirmation keeps Live Send disabled
+  page.byId("sol-live-confirm-text").value = "SEND LOCK WRONG";
+  await page.byId("sol-live-confirm-text").fire("input");
+  assert.equal(page.byId("sol-action-send-btn").disabled, true);
+
+  // Exact typed confirmation unlocks Live Send
+  page.byId("sol-live-confirm-text").value = expected;
+  await page.byId("sol-live-confirm-text").fire("input");
+  assert.equal(page.byId("sol-action-send-btn").disabled, false);
+
+  await page.byId("sol-action-send-btn").click();
+  await page.flush();
+  const sendCall = solCalls[solCalls.length - 1][1];
+  assert.equal(sendCall.send, true);
+  assert.equal(sendCall.typedConfirm, expected);
+  assert.match(page.text("sol-log"), /test_sig_123/);
+
+  // Close panel via close button, then test Program Mode New Swap form preserves ETH v1 and hands off Solana v3
+  await page.byId("sol-close-btn").click();
+  assert.equal(page.byId("sol-root").hidden, true);
+
+  await page.byId("pg-new").click();
+  await page.flush();
+  const invBox = page.byId("ns-inv-code");
+  invBox.value = ethInvCode;
+  await page.byId("ns-paste-invitation").click();
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, true, "ETH v1 invitation must stay in ETH New Swap form without opening Solana panel");
+
+  invBox.value = usdcInv.code;
+  await page.byId("ns-paste-invitation").click();
+  await page.flush();
+
+  assert.equal(invBox.value, "", "Solana v3 invite input should clear after handoff");
+  assert.equal(page.byId("sol-root").hidden, false, "Solana panel should open automatically on v3 invite paste");
+  assert.equal(page.byId("sol-asset-select").value, "usdc");
+  assert.match(page.text("sol-freeze-banner"), /Circle/i);
+  assert.equal(page.byId("sol-create-bob-sender").value, TEST_BOB_SOL);
+
+  // Devnet disables USDT option; Mainnet renders fail-closed banner & disables create/encode/check/single-rpc
+  const usdtOpt = page.byId("sol-asset-select").children.find((o) => o.attrs.value === "usdt");
+  assert.equal(usdtOpt.disabled, true);
+
+  page.byId("sol-profile-select").value = "sol-mainnet";
+  await page.byId("sol-profile-select").fire("change");
+  assert.ok(page.byId("sol-mainnet-banner"), "Mainnet fail-closed banner must appear");
+  assert.equal(page.byId("sol-allow-single-rpc").disabled, true);
+  assert.equal(page.byId("sol-inv-encode-btn").disabled, true);
+  assert.equal(page.byId("sol-create-submit").disabled, true);
+  assert.equal(page.byId("sol-check-program-btn").disabled, true);
+
+  // Switching back to devnet while asset was usdt reverts asset to sol
+  page.byId("sol-asset-select").value = "usdt";
+  await page.byId("sol-asset-select").fire("change");
+  assert.equal(page.byId("sol-asset-select").value, "usdt");
+  page.byId("sol-profile-select").value = "sol-devnet";
+  await page.byId("sol-profile-select").fire("change");
+  assert.equal(page.byId("sol-asset-select").value, "sol");
+});
+
+test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId, Alice/Bob create UX, Mainnet selftest disabled, encode copy, stale-selection guard, selftest list sync", async (t) => {
+  const altDevnetInv = solOps.buildAndEncodeSolInvitation({
+    profile: "sol-devnet",
+    asset: "sol",
+    program: TEST_ALT_PROGRAM_ID,
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+    noid_amount: "10",
+    sol_amount: "0.1",
+  });
+  const rehearsalInv = solOps.buildAndEncodeSolInvitation({
+    profile: "sol-rehearsal",
+    asset: "usdc",
+    program: TEST_REHEARSAL_PROGRAM_ID,
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+    noid_amount: "5",
+    sol_amount: "12.5",
+  });
+
+  const tmpDir = makeTempDir(t, "noid-sol-dom2-");
+  const bobPath = path.join(tmpDir, "bob-a.sol.json");
+  const bobBPath = path.join(tmpDir, "bob-b.sol.json");
+  const mainPath = path.join(tmpDir, "main-blocked.sol.json");
+  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "created", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  fs.writeFileSync(bobBPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  fs.writeFileSync(mainPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-mainnet", asset: "sol", phase: "created", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  const swapA = solOps.readSolSwapPublic(bobPath);
+  const swapB = solOps.readSolSwapPublic(bobBPath);
+  const swapMain = solOps.readSolSwapPublic(mainPath);
+  const swapAAfterSelftest = { ...swapA, clientRSelftestPassed: true };
+
+  const createPayloads = [];
+  const copiedTexts = [];
+  let resolveSlowDetailA = null;
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [swapA, swapB, swapMain],
+    count: 3,
+    programMode: false,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+    "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+    "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/bob-a": () =>
+      new Promise((resolve) => {
+        resolveSlowDetailA = () => resolve({ status: 200, body: { ok: true, swap: { ...swapA, phase: "noid_funded" } } });
+      }),
+    "GET /api/sol/swaps/bob-b": () => ({ status: 200, body: { ok: true, swap: swapB } }),
+    "GET /api/sol/swaps/main-blocked": () => ({ status: 200, body: { ok: true, swap: swapMain } }),
+    "POST /api/sol/invitation/parse": (_u, body) => {
+      const parsed = solOps.parseSolInvitationInput(body.code);
+      return { status: parsed.ok ? 200 : 422, body: parsed };
+    },
+    "POST /api/sol/invitation/encode": (_u, body) => {
+      const built = solOps.buildAndEncodeSolInvitation(body);
+      return { status: 200, body: built };
+    },
+    "POST /api/sol/swaps/create": (_u, body) => {
+      createPayloads.push(body);
+      return { status: 200, body: { ok: true, swap: { ...swapA, id: body.id, role: body.role } } };
+    },
+    "POST /api/sol/swaps/selftest": () => ({
+      status: 200,
+      body: { ok: true, result: { passed: true }, swap: swapAAfterSelftest },
+    }),
+  };
+
+  const page = await loadPage({
+    hash: "#token=dom2-tok",
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          copiedTexts.push(text);
+        },
+      },
+    },
+    fetch: F.router(routes),
+  });
+
+  await page.byId("sol-toggle").click();
+  await page.flush();
+
+  // H-2: Parsing a NON-default devnet program ID updates ui.config.programId
+  page.byId("sol-v3-code").value = altDevnetInv.code;
+  await page.byId("sol-v3-code").fire("input");
+  await page.byId("sol-inv-parse-btn").click();
+  await page.flush();
+  assert.equal(page.window.NoidSolPanel.getState().programId, TEST_ALT_PROGRAM_ID);
+  assert.equal(page.byId("sol-program-id").value, TEST_ALT_PROGRAM_ID);
+
+  // H-2: Parsing a sol-rehearsal invite updates profile + ui.config.programId
+  page.byId("sol-v3-code").value = rehearsalInv.code;
+  await page.byId("sol-v3-code").fire("input");
+  await page.byId("sol-inv-parse-btn").click();
+  await page.flush();
+  assert.equal(page.window.NoidSolPanel.getState().profile, "sol-rehearsal");
+  assert.equal(page.window.NoidSolPanel.getState().programId, TEST_REHEARSAL_PROGRAM_ID);
+  assert.equal(page.byId("sol-program-id").value, TEST_REHEARSAL_PROGRAM_ID);
+
+  // L-1: "Build & Copy v3 Code" actually writes canonical code to clipboard
+  copiedTexts.length = 0;
+  await page.byId("sol-inv-encode-btn").click();
+  await page.flush();
+  assert.equal(copiedTexts.length, 1);
+  assert.equal(copiedTexts[0], rehearsalInv.canonicalCode);
+
+  // H-5: Alice create with generated throwaway pubkey disables #sol-create-alice-recv and omits aliceReceiver
+  page.byId("sol-create-id").value = "alice-gen";
+  await page.byId("sol-create-id").fire("input");
+  page.byId("sol-create-alice-noid").value = ALICE_NOID;
+  await page.byId("sol-create-alice-noid").fire("input");
+  assert.equal(page.byId("sol-create-alice-recv").disabled, true);
+  assert.equal(page.byId("sol-create-bundle-json").disabled, true);
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 1);
+  assert.equal(createPayloads[0].role, "alice");
+  assert.equal(createPayloads[0].generateSolKey, true);
+  assert.equal(createPayloads[0].aliceReceiver, undefined);
+
+  // H-5: Alice create with manual pubkey (uncheck generateSolPubkey) enables #sol-create-alice-recv and sends aliceReceiver
+  page.byId("sol-create-seal-signing").checked = false;
+  await page.byId("sol-create-seal-signing").fire("change");
+  assert.equal(page.byId("sol-create-alice-recv").disabled, false);
+  page.byId("sol-create-id").value = "alice-manual";
+  await page.byId("sol-create-id").fire("input");
+  page.byId("sol-create-alice-recv").value = TEST_ALICE_SOL;
+  await page.byId("sol-create-alice-recv").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 2);
+  assert.equal(createPayloads[1].generateSolKey, false);
+  assert.equal(createPayloads[1].aliceReceiver, TEST_ALICE_SOL);
+
+  // H-5: Switching role to Bob defaults generateSolPubkey=false, requires bundleText, and submits cleanly
+  page.byId("sol-create-role").value = "bob";
+  await page.byId("sol-create-role").fire("change");
+  assert.equal(page.window.NoidSolPanel.getState().createForm.generateSolPubkey, false);
+  assert.equal(page.byId("sol-create-bob-sender").disabled, false);
+  assert.equal(page.byId("sol-create-bundle-json").disabled, false);
+  assert.match(textOf(page.byId("sol-root")), /Counterparty Bundle JSON \(required for Bob\)/);
+
+  // Bob without bundle is refused client-side
+  page.byId("sol-create-id").value = "bob-nobundle";
+  await page.byId("sol-create-id").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 2, "Bob create without bundle must be blocked client-side");
+  assert.match(page.text("sol-notice-banner"), /Bundle JSON is required/i);
+
+  // Bob with valid bundle submits with generateSolKey: false
+  page.byId("sol-create-bundle-json").value = JSON.stringify({ version: 1, opening_hex: HEX64_A });
+  await page.byId("sol-create-bundle-json").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 3);
+  assert.equal(createPayloads[2].role, "bob");
+  assert.equal(createPayloads[2].generateSolKey, false);
+  assert.equal(createPayloads[2].bobSender, TEST_BOB_SOL);
+  assert.deepEqual(createPayloads[2].bundle, { version: 1, opening_hex: HEX64_A });
+
+  // Switching back to Alice when aliceReceiver is already filled keeps generateSolPubkey=false
+  page.byId("sol-create-role").value = "alice";
+  await page.byId("sol-create-role").fire("change");
+  assert.equal(page.window.NoidSolPanel.getState().createForm.generateSolPubkey, false);
+
+  // L-1: onSelftest updates BOTH ui.selectedSwap and the matching entry in ui.swaps
+  const swapItems = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  await swapItems[0].click(); // select bob-a (triggers slow detail)
+  await swapItems[1].click(); // immediately switch to bob-b before bob-a resolves!
+  await page.flush();
+  assert.equal(page.window.NoidSolPanel.getState().selectedSwapId, "bob-b");
+  // Now resolve stale detail for bob-a -> MUST NOT clobber bob-b!
+  assert.ok(resolveSlowDetailA, "slow detail promise for bob-a should have been initiated");
+  resolveSlowDetailA();
+  await page.flush();
+  assert.equal(page.window.NoidSolPanel.getState().selectedSwapId, "bob-b");
+  assert.equal(page.window.NoidSolPanel.getState().selectedSwap.id, "bob-b", "stale loadSwapDetail must not overwrite selectedSwap");
+
+  // Select bob-a and resolve its detail, then run Selftest -> ui.swaps entry updated!
+  const swapItems2 = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  await swapItems2[0].click();
+  resolveSlowDetailA();
+  await page.flush();
+  await page.byId("sol-selftest-btn").click();
+  await page.flush();
+  const afterSt = page.window.NoidSolPanel.getState();
+  assert.equal(afterSt.selectedSwap.clientRSelftestPassed, true);
+  assert.equal(afterSt.swaps.find((s) => s.id === "bob-a").clientRSelftestPassed, true, "onSelftest must update ui.swaps entry");
+
+  // H-4: Selecting a sol-mainnet swap disables #sol-selftest-btn
+  const swapItems3 = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  await swapItems3[2].click(); // main-blocked
+  await page.flush();
+  assert.equal(page.window.NoidSolPanel.getState().selectedSwapId, "main-blocked");
+  assert.equal(page.byId("sol-selftest-btn").disabled, true, "#sol-selftest-btn must be disabled for Mainnet-blocked swap");
+});
