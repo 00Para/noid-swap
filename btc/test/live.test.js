@@ -2446,7 +2446,7 @@ test('M3.1 byte-for-byte P2WSH & BtcSwapFile parity with Rust swap-cli btc', asy
   const fakeEquiv = path.join(parityDir, 'fake-equiv-prove');
   fs.writeFileSync(
     fakeEquiv,
-    '#!/bin/sh\necho "OK: exists m with sha256(m) = H and Addr(m) = A"\necho "image id: 7e9d8477c67a9971bf38bd6a3eb217cfb0a4b224062b2f2059d578c61d1c6187"\n',
+    '#!/bin/sh\necho "OK: exists m with sha256(m) = H and Addr(m) = A"\necho "image id: 3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027"\n',
     { mode: 0o755 }
   );
   if (process.platform !== 'win32') fs.chmodSync(fakeEquiv, 0o755);

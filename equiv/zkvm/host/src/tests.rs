@@ -564,7 +564,7 @@ fn prove_args_rejects_bad_usage() {
 const H: &str = "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd";
 const A_RAW: &str = "f8183db204ffb765c7015d851c1754e4974c675b975c6738d9f6d138eb7212cf";
 const A_STOCK_O1: &str = "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk";
-const IMAGE_ID_HEX: &str = "7e9d8477c67a9971bf38bd6a3eb217cfb0a4b224062b2f2059d578c61d1c6187";
+const IMAGE_ID_HEX: &str = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
 
 struct Fixture {
     dir: PathBuf,
