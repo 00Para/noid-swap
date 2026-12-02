@@ -73,3 +73,36 @@ test("redactDeep strips every place a tick can carry the preimage, and keeps the
   // null stays null (no "withheld" where there was nothing)
   assert.equal(redactDeep({ preimage: null }).preimage, null);
 });
+
+test("secretPathReason and redactDeep cover BTC swap files, WIF keys, and BTC secret keys", () => {
+  for (const p of [
+    "/home/u/btc/alice.btc.json",
+    "C:\\data\\btc\\bob.btc.json",
+    "/home/u/btc/alice.btc.json.lock",
+    "/home/u/btc/.alice.btc.json.123.tmp",
+  ]) {
+    assert.match(secretPathReason(p), /sealed secret/, `expected sealed secret refusal for ${p}`);
+  }
+  for (const p of ["/home/u/btc/alice.wif", "C:\\data\\btc\\BOB.WIF"]) {
+    assert.equal(secretPathReason(p), "key material", `expected key material refusal for ${p}`);
+  }
+  assert.equal(secretPathReason("/home/u/btc/alice.bundle.json"), null);
+
+  const sample = {
+    revealed_secret_hex: "aa".repeat(32),
+    revealedSecret: "bb".repeat(32),
+    wif: "cVt4o7BGAig1UXywgGSmARhxMdzP5qvQsxKkSsc1XEkw3tDTQFpy",
+    privkey: "cc".repeat(32),
+    seedHex: "dd".repeat(32),
+    seed_hex: "ee".repeat(32),
+    sealed_btc_key: { ct: "ff" },
+    publicField: "ok",
+  };
+  assert.equal(hasSecretField(sample), true);
+  const clean = redactDeep(sample);
+  assert.equal(hasSecretField(clean), false);
+  for (const k of ["revealed_secret_hex", "revealedSecret", "wif", "privkey", "seedHex", "seed_hex", "sealed_btc_key"]) {
+    assert.equal(clean[k], REDACTED, `expected ${k} to be redacted`);
+  }
+  assert.equal(clean.publicField, "ok");
+});
