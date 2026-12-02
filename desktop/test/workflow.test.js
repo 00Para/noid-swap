@@ -77,10 +77,11 @@ test("the workflow keeps read-only contents at the top; only the minimal desktop
   }
 });
 
-test("job order: desktop needs swap-cli and eth; desktop-attest and desktop-startup need desktop", (ctx) => {
+test("job order: desktop needs swap-cli, eth and equiv-prove; desktop-attest and desktop-startup need desktop", (ctx) => {
   if (needYaml(ctx)) return;
-  assert.deepEqual(Object.keys(doc.jobs), ["swap-cli", "eth", "desktop", "desktop-attest", "desktop-startup"]);
-  assert.deepEqual([...doc.jobs.desktop.needs].sort(), ["eth", "swap-cli"]);
+  assert.deepEqual(Object.keys(doc.jobs), ["swap-cli", "eth", "equiv-guest", "equiv-prove", "desktop", "desktop-attest", "desktop-startup"]);
+  assert.deepEqual([...doc.jobs.desktop.needs].sort(), ["equiv-prove", "eth", "swap-cli"]);
+  assert.equal(doc.jobs["equiv-prove"].needs, "equiv-guest");
   assert.equal(doc.jobs["desktop-attest"].needs, "desktop");
   assert.equal(doc.jobs["desktop-startup"].needs, "desktop");
   // each platform goes ahead without the other: not after a cancelled run, and the eth job is still required
@@ -92,13 +93,20 @@ test("job order: desktop needs swap-cli and eth; desktop-attest and desktop-star
   const upload = (job, re) => doc.jobs[job].steps.find((s) => re.test(s.name || ""));
   assert.equal(upload("swap-cli", /^Upload the program/).if, undefined);
   assert.equal(upload("eth", /^Upload the compiled contract artifacts/).if, undefined);
+  assert.equal(upload("equiv-guest", /^Upload the guest binary/).if, undefined);
+  assert.equal(upload("equiv-prove", /^Upload the program/).if, undefined);
   assert.equal(upload("desktop", /^Upload the installer/).if, undefined);
   const download = (job) => doc.jobs[job].steps.filter((s) => /download-artifact/.test(s.uses || "")).map((s) => s.with.name);
-  assert.deepEqual(download("desktop"), ["eth-artifacts", "swap-cli-${{ matrix.platform }}"]);
+  assert.deepEqual(download("desktop"), ["eth-artifacts", "swap-cli-${{ matrix.platform }}", "equiv-prove-${{ matrix.platform }}"]);
+  assert.deepEqual(download("equiv-prove"), ["equiv-guest"]);
   assert.deepEqual(download("desktop-attest"), ["desktop-${{ matrix.platform }}"]);
   assert.deepEqual(download("desktop-startup"), ["desktop-${{ matrix.platform }}"]);
   const platforms = (j) => j.strategy.matrix.include.map((i) => i.os);
   assert.deepEqual(platforms(doc.jobs.desktop), ["windows-latest", "macos-latest"]);
+  assert.deepEqual(platforms(doc.jobs["equiv-prove"]), ["windows-latest", "macos-latest"]);
+  // the equiv-prove matrix names its platforms exactly as the desktop matrix does, so each desktop leg downloads its own prover
+  assert.deepEqual(doc.jobs["equiv-prove"].strategy.matrix.include.map((i) => i.platform), doc.jobs.desktop.strategy.matrix.include.map((i) => i.platform));
+  assert.deepEqual(doc.jobs["equiv-prove"].strategy.matrix.include.map((i) => i.exe), ["equiv-prove.exe", "equiv-prove"]);
   assert.deepEqual(platforms(doc.jobs["desktop-startup"]), ["windows-latest", "macos-latest"]);
   assert.deepEqual(
     doc.jobs["desktop-attest"].strategy.matrix.include.map((i) => i.platform),
@@ -179,6 +187,7 @@ test("desktop job: the checks come in the order that protects the package, with 
     idx(/Download this run's compiled contracts/),
     idx(/modules and scripts/),
     idx(/Download this run's swap-cli/),
+    idx(/Download this run's equiv-prove/),
     idx(/make-runtime-lock\.js --check/),
     idx(/codehash-check\.js --artifacts eth\/artifacts .*--build-info swap-cli-dist\/BUILD-INFO\.txt --expect-commit "\$GITHUB_SHA"/),
     idx(/stage\.js stage /),
@@ -210,6 +219,10 @@ test("desktop job: the checks come in the order that protects the package, with 
   assert.match(packed, /codehash-check\.js --artifacts "desktop\/\$\{\{ matrix\.resources \}\}\/app\.asar\.unpacked\/eth\/artifacts"/);
   assert.equal(steps[idx(/Download this run's compiled contracts/)].with.name, "eth-artifacts");
   assert.equal(steps[idx(/Download this run's swap-cli/)].with.name, "swap-cli-${{ matrix.platform }}");
+  // equiv-prove (the receipt verifier) is staged from this run's own artifact, next to swap-cli, and refused by stage.js unless its sha256 file matches
+  assert.equal(steps[idx(/Download this run's equiv-prove/)].with.name, "equiv-prove-${{ matrix.platform }}");
+  assert.equal(steps[idx(/Download this run's equiv-prove/)].with.path, "equiv-prove-dist");
+  assert.match(steps[idx(/stage\.js stage /)].run, /--swap-cli-dir swap-cli-dist --equiv-prove-dir equiv-prove-dist --platform/);
   // M-06: desktop job must never run npm ci without --ignore-scripts, never compile with hardhat/solc, and never attest provenance itself
   for (const s of steps) {
     const run = s.run || "";
@@ -327,6 +340,10 @@ test("start-up test: sha256 check first, the self-test, the fuses, the installed
     assert.equal(parity.length, 1);
     assert.match(parity[0].run, /--live-js .*eth[\\/]scripts[\\/]live\.js.* --sol-live-js .*sol[\\/]scripts[\\/]live\.js.* --btc-live-js .*btc[\\/]scripts[\\/]live\.js/);
   }
+  // the packed verifier of Alice's receipt is checked in the installed program: resources/bin/equiv-prove(.exe), its `image-id` is the pinned one
+  const parityOf = (list) => list.find((s) => /startup-check\.js parity --electron/.test(s.run)).run;
+  assert.match(parityOf(win), /--equiv-prove \(Join-Path \$env:INSTALL_DIR "resources\\bin\\equiv-prove\.exe"\)/);
+  assert.match(parityOf(mac), /--equiv-prove "\$APP\/Contents\/Resources\/bin\/equiv-prove"/);
   // the program opens no TCP port: the self-test is held up and every process of the program is asked for its listening sockets (build spec 9)
   assert.match(all(win), /NO1D_SELFTEST_HOLD_SECONDS/);
   assert.match(all(win), /Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue \| Where-Object \{ \$ids -contains \[int\]\$_\.OwningProcess \}/);
@@ -353,6 +370,74 @@ test("start-up test: sha256 check first, the self-test, the fuses, the installed
   assert.match(all(win), /the uninstaller deleted a run folder/);
   assert.match(all(mac), /hdiutil attach/);
   for (const s of win) assert.equal(s.shell, "pwsh");
+});
+
+test("equiv-guest and equiv-prove: the guest is built reproducibly once, every program is checked against the pinned ImageID and the guest's sha256, and nothing weakens the build", (ctx) => {
+  const body = text.replace(/#.*$/gm, "");
+  const PINNED = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
+  // the workflow never turns on a development mode or a stub guest, and installs no toolchain with an installer script
+  assert.ok(!/RISC0_DEV_MODE/.test(text), "no development mode, comments included");
+  assert.ok(!/RISC0_SKIP_BUILD/.test(body), "no stub guest");
+  assert.ok(!/\brzup\b|curl [^\n]*\| *(ba)?sh/.test(body), "no installer script is run");
+  assert.ok(!/--features[ =]prove|features prove/.test(body), "the packaged verifier links no prover");
+  if (needYaml(ctx)) return;
+  const g = doc.jobs["equiv-guest"];
+  const p = doc.jobs["equiv-prove"];
+  assert.equal(g["runs-on"], "ubuntu-latest");
+  assert.equal(g.permissions, undefined, "read-only like the rest");
+  assert.equal(p.permissions, undefined);
+  assert.equal(g.env.EQUIV_IMAGE_ID, PINNED);
+  assert.equal(p.env.EQUIV_IMAGE_ID, PINNED);
+  for (const job of [g, p]) {
+    assert.equal(job.env.RUSTUP_TOOLCHAIN, "1.96.0");
+    for (const st of job.steps) {
+      assert.ok(!/continue-on-error/.test(JSON.stringify(st)), `${st.name} still fails the job`);
+      assert.ok(!/\bsecrets\./.test(JSON.stringify(st)));
+      if (/cargo /.test(st.run || "")) assert.match(st.run, /cargo build --release --locked --manifest-path equiv\/zkvm\/Cargo\.toml -p equiv-host/, st.name);
+    }
+  }
+  // equiv-guest: Docker build with EQUIV_REPRODUCIBLE=1, then the ImageID check, then the upload of exactly the guest binary and its hash
+  const gi = (re) => g.steps.findIndex((s) => re.test(s.name || ""));
+  const build = gi(/^Build the guest reproducibly/);
+  assert.ok(build >= 0);
+  assert.equal(g.steps[build].env.EQUIV_REPRODUCIBLE, "1");
+  assert.ok(!("EQUIV_PREBUILT_GUEST_ELF" in (g.steps[build].env || {})));
+  const check = gi(/^The guest's ImageID is the pinned one/);
+  const collect = gi(/^Collect the guest binary/);
+  const upload = gi(/^Upload the guest binary/);
+  assert.ok(gi(/^The pinned ImageID is the one swap-cli compiles in/) >= 0 && gi(/Install the pinned Rust toolchain/) >= 0);
+  assert.ok(build < check && check < collect && collect < upload);
+  assert.match(g.steps[check].run, /equiv-prove image-id/);
+  assert.match(g.steps[check].run, /\$got" != "\$EQUIV_IMAGE_ID"/);
+  assert.match(g.steps[collect].run, /equiv-guest\.bin/);
+  assert.match(g.steps[collect].run, /cp "\$src" dist\/equiv-guest\.elf/);
+  assert.match(g.steps[collect].run, /sha256sum equiv-guest\.elf > equiv-guest\.elf\.sha256/);
+  assert.equal(g.steps[upload].with.name, "equiv-guest");
+  assert.equal(g.steps[upload].with["if-no-files-found"], "error");
+  // the pinned value the workflow carries is the one swap-cli compiles in (params.rs holds it as bytes)
+  const rs = fs.readFileSync(path.join(REPO, "swap-cli", "src", "params.rs"), "utf8");
+  const bytes = [...(/pub const EQUIV_IMAGE_ID: \[u8; 32\] = \[([^\]]*)\];/.exec(rs)[1].matchAll(/0x([0-9a-f]{2})/g))].map((m) => m[1]).join("");
+  assert.equal(bytes, PINNED);
+  // equiv-prove: guest sha256 verified BEFORE the build; the build gets only the prebuilt guest (never EQUIV_REPRODUCIBLE); the program's image-id is checked AFTER it
+  const pi = (re) => p.steps.findIndex((s) => re.test(s.name || ""));
+  const dl = pi(/^Download this run's guest binary/);
+  const sha = pi(/^Check the guest binary against its sha256 file/);
+  const pbuild = pi(/^Build equiv-prove/);
+  const pcheck = pi(/^The program's ImageID is the pinned one/);
+  const pcollect = pi(/^Collect the program/);
+  const pup = pi(/^Upload the program/);
+  assert.ok(dl >= 0 && dl < sha && sha < pbuild && pbuild < pcheck && pcheck < pcollect && pcollect < pup);
+  assert.equal(p.steps[dl].with.name, "equiv-guest");
+  assert.match(p.steps[sha].run, /sha256sum equiv-guest\.elf|shasum -a 256 equiv-guest\.elf/);
+  assert.match(p.steps[sha].run, /\[ "\$got" != "\$want" \]/);
+  assert.equal(p.steps[pbuild].env.EQUIV_PREBUILT_GUEST_ELF, "${{ github.workspace }}/equiv-guest-dist/equiv-guest.elf");
+  assert.ok(!("EQUIV_REPRODUCIBLE" in (p.steps[pbuild].env || {})));
+  assert.match(p.steps[pcheck].run, /image-id/);
+  assert.match(p.steps[pcheck].run, /"\$got" != "\$EQUIV_IMAGE_ID"/);
+  assert.match(p.steps[pcollect].run, /\$EXE\.sha256/);
+  assert.equal(p.steps[pup].with.name, "equiv-prove-${{ matrix.platform }}");
+  assert.equal(p.steps[pup].with["if-no-files-found"], "error");
+  assert.ok(!/EQUIV_REPRODUCIBLE/.test(JSON.stringify(p)), "equiv-prove never builds a guest of its own");
 });
 
 test("no step passes a secret or a key on a command line, and the only key used is the public test key", () => {

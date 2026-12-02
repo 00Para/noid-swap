@@ -119,6 +119,9 @@ function makeRepo(root, { liveJs = LIVE_JS, poseidonJs = POSEIDON_JS, solLiveJs 
   put(swap, "swap-cli.exe", exe);
   fs.writeFileSync(path.join(swap, "swap-cli.exe"), exe);
   put(swap, "swap-cli.exe.sha256", `${sha(exe)}  swap-cli.exe\n`);
+  const prove = Buffer.from("equiv-prove program bytes");
+  fs.writeFileSync(path.join(swap, "equiv-prove.exe"), prove);
+  put(swap, "equiv-prove.exe.sha256", `${sha(prove)}  equiv-prove.exe\n`);
   put(swap, "BUILD-INFO.txt", `commit: ${COMMIT}\n`);
   return { repo, swap, out: path.join(root, "stage"), binOut: path.join(root, "stage-bin") };
 }
@@ -176,7 +179,7 @@ test("stage lays out exactly what ships, and leaves out tests, scripts, mocks an
       "ui/app/server.js",
       "ui/app/vendor/index.js",
     ]);
-    assert.deepEqual(listAll(r.binOut), ["swap-cli.exe"]);
+    assert.deepEqual(listAll(r.binOut), ["equiv-prove.exe", "swap-cli.exe"]);
   } finally {
     t.done();
   }
@@ -217,14 +220,59 @@ test("the swap-cli program is copied from the artifact, and is refused when it i
   }
 });
 
+test("the equiv-prove program is copied (executable), from --equiv-prove-dir when given, and is refused when it is missing, empty, or not the one its .sha256 names", () => {
+  const t = tmp();
+  try {
+    const { r } = run(t);
+    assert.deepEqual(fs.readFileSync(path.join(r.binOut, "equiv-prove.exe")), Buffer.from("equiv-prove program bytes"));
+    if (process.platform !== "win32") assert.equal(fs.statSync(path.join(r.binOut, "equiv-prove.exe")).mode & 0o777, 0o755);
+    const again = () => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "win" });
+    const prove = path.join(r.swap, "equiv-prove.exe");
+    const proveSha = path.join(r.swap, "equiv-prove.exe.sha256");
+    const goodSha = fs.readFileSync(proveSha, "utf8");
+    fs.rmSync(r.out, { recursive: true, force: true });
+    fs.rmSync(r.binOut, { recursive: true, force: true });
+
+    // tampered bytes, a malformed hash line, an empty program and a missing file are each refused, and nothing is written
+    fs.writeFileSync(prove, "tampered prover");
+    assert.throws(again, /equiv-prove\.exe hashes to .*its \.sha256 file says/);
+    fs.writeFileSync(proveSha, "not a hash\n");
+    assert.throws(again, /equiv-prove\.exe\.sha256 does not start with a sha256 value/);
+    fs.writeFileSync(prove, "");
+    fs.writeFileSync(proveSha, `${sha(Buffer.alloc(0))}  equiv-prove.exe\n`);
+    assert.throws(again, /equiv-prove\.exe is empty/);
+    fs.rmSync(prove);
+    assert.throws(again, /required file missing.*equiv-prove\.exe from the equiv-prove job/);
+    assert.equal(fs.existsSync(r.out), false, "nothing was staged");
+    assert.equal(fs.existsSync(r.binOut), false, "nothing was copied to bin");
+
+    // a prover folder of its own is used instead of swap-cli's; the one next to swap-cli is then not looked at
+    const dir = path.join(t.dir, "prove-dist");
+    const bytes = Buffer.from("prover from its own job");
+    put(dir, "equiv-prove.exe", bytes);
+    fs.writeFileSync(path.join(dir, "equiv-prove.exe"), bytes);
+    put(dir, "equiv-prove.exe.sha256", `${sha(bytes).toUpperCase()}  equiv-prove.exe\n`);
+    S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, equivProveDir: dir, platform: "win" });
+    assert.deepEqual(fs.readFileSync(path.join(r.binOut, "equiv-prove.exe")), bytes);
+    assert.deepEqual(fs.readFileSync(path.join(r.binOut, "swap-cli.exe")), Buffer.from("swap-cli program bytes"));
+    fs.writeFileSync(path.join(dir, "equiv-prove.exe"), "changed");
+    assert.throws(() => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, equivProveDir: dir, platform: "win" }), /equiv-prove\.exe hashes to/);
+    void goodSha;
+  } finally {
+    t.done();
+  }
+});
+
 test("the mac program name is swap-cli without an extension; another platform is refused", () => {
   const t = tmp();
   try {
     const r = makeRepo(t.dir);
     fs.renameSync(path.join(r.swap, "swap-cli.exe"), path.join(r.swap, "swap-cli"));
     fs.renameSync(path.join(r.swap, "swap-cli.exe.sha256"), path.join(r.swap, "swap-cli.sha256"));
+    fs.renameSync(path.join(r.swap, "equiv-prove.exe"), path.join(r.swap, "equiv-prove"));
+    fs.renameSync(path.join(r.swap, "equiv-prove.exe.sha256"), path.join(r.swap, "equiv-prove.sha256"));
     S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "mac" });
-    assert.deepEqual(listAll(r.binOut), ["swap-cli"]);
+    assert.deepEqual(listAll(r.binOut), ["equiv-prove", "swap-cli"]);
     assert.throws(() => S.stage({ repo: r.repo, out: r.out, binOut: r.binOut, swapCliDir: r.swap, platform: "linux" }), /platform must be win or mac/);
   } finally {
     t.done();
@@ -274,7 +322,7 @@ test("every required input missing stops the stage, and the output is not writte
       t.done();
     }
   }
-  for (const f of ["swap-cli.exe", "swap-cli.exe.sha256", "BUILD-INFO.txt"]) {
+  for (const f of ["swap-cli.exe", "swap-cli.exe.sha256", "equiv-prove.exe", "equiv-prove.exe.sha256", "BUILD-INFO.txt"]) {
     const t = tmp();
     try {
       const r = makeRepo(t.dir);
@@ -800,6 +848,7 @@ function makeResources(root) {
   for (const n of ["bitcoinjs-lib", "ecpair", "tiny-secp256k1"]) put(res, `app.asar.unpacked/btc/node_modules/${n}/package.json`, JSON.stringify({ name: n, version: "1.0.0" }));
   put(res, "app.asar.unpacked/btc/node_modules/tiny-secp256k1/lib/secp256k1.wasm", "wasm\n");
   put(res, "bin/swap-cli.exe", "swap-cli\n");
+  put(res, "bin/equiv-prove.exe", "equiv-prove\n");
   put(res, "elevate.exe", "outside the two folders\n");
   return res;
 }
@@ -829,9 +878,11 @@ test("buildManifest lists every file under app.asar.unpacked/ and bin/ with its 
       "app.asar.unpacked/sol/scripts/live.js",
       "app.asar.unpacked/sol/src/codec.js",
       "app.asar.unpacked/sol/src/index.js",
+      "bin/equiv-prove.exe",
       "bin/swap-cli.exe",
     ]);
     assert.equal(m.files["bin/swap-cli.exe"], sha(Buffer.from("swap-cli\n")));
+    assert.equal(m.files["bin/equiv-prove.exe"], sha(Buffer.from("equiv-prove\n")));
     assert.equal(m.files["app.asar.unpacked/sol/scripts/live.js"], sha(Buffer.from("sol-live\n")));
     const text = S.serializeManifest(m);
     assert.equal(S.serializeManifest(S.buildManifest(res, { version: "0.1.0", commit: COMMIT })), text, "reproducible");
@@ -915,6 +966,16 @@ test("a packed program without ethers, btc packages, sol/scripts/live.js or btc/
       delete m3.files[`app.asar.unpacked/${rel}`];
       assert.ok(S.verifyManifest(res3, JSON.stringify(m3)).problems.includes(`the manifest does not list app.asar.unpacked/${rel}, which the program needs`), rel);
     }
+    // equiv-prove (the receipt verifier) is required under either platform name
+    assert.deepEqual(S.REQUIRED_PACKED_ONE_OF, [["bin/equiv-prove", "bin/equiv-prove.exe"]]);
+    const res4 = makeResources(path.join(t.dir, "r4"));
+    fs.rmSync(path.join(res4, "bin", "equiv-prove.exe"));
+    assert.throws(() => S.buildManifest(res4, { version: "0.1.0", commit: COMMIT }), /lacks bin\/equiv-prove or bin\/equiv-prove\.exe \(the builder left it out\)/);
+    const m4 = JSON.parse(text);
+    delete m4.files["bin/equiv-prove.exe"];
+    assert.ok(S.verifyManifest(res4, JSON.stringify(m4)).problems.includes("the manifest does not list bin/equiv-prove or bin/equiv-prove.exe, which the program needs"));
+    put(res4, "bin/equiv-prove", "mac-name\n"); // the Mac name satisfies the same requirement
+    assert.ok(S.buildManifest(res4, { version: "0.1.0", commit: COMMIT }).files["bin/equiv-prove"]);
     assert.deepEqual(S.REQUIRED_PACKED, [
       "app.asar.unpacked/eth/scripts/live.js",
       "app.asar.unpacked/eth/node_modules/ethers/package.json",
@@ -1126,6 +1187,10 @@ test("command line: stage, check, manifest and verify-packed, with exit codes", 
     const staged = cli("stage", "--repo", r.repo, "--out", r.out, "--bin-out", r.binOut, "--swap-cli-dir", r.swap, "--platform", "win");
     assert.equal(staged.status, 0, staged.stderr);
     assert.match(staged.stdout, /staged version 0\.1\.0/);
+    assert.deepEqual(listAll(r.binOut), ["equiv-prove.exe", "swap-cli.exe"]);
+    const noProve = cli("stage", "--repo", r.repo, "--out", r.out + "2", "--bin-out", r.binOut + "2", "--swap-cli-dir", r.swap, "--equiv-prove-dir", path.join(t.dir, "nowhere"), "--platform", "win");
+    assert.equal(noProve.status, 1, "--equiv-prove-dir names a folder without the program");
+    assert.match(noProve.stderr, /equiv-prove\.exe from the equiv-prove job/);
     assert.match(staged.stdout, /btc closure: btc\/scripts\/live\.js, btc\/src\/htlc\.js, btc\/src\/network\.js, btc\/src\/esplora\.js/);
     assert.equal(cli("check", "--out", r.out).status, 1, "ethers is not installed yet");
     installRuntime(r.out);

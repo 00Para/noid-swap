@@ -174,12 +174,18 @@ const HEX_SECRET_RE = /\b(?:0x)?[0-9a-fA-F]{64,}\b/g;
  * Runs URL scrubbing BEFORE `opts.secrets` replacement so inline `<redacted>` tokens never
  * truncate URL matching.
  *
+ * `opts.paths` (`[{ path, label }]`) additionally replaces local filesystem paths with neutral placeholders
+ * first (see {@link scrubLocalPaths}), so a tool error never leaks an absolute host path.
+ *
  * @param {unknown} text
- * @param {{ urls?: string[], secrets?: string[], allowHex?: Set<string>, keepNewlines?: boolean }} [opts]
+ * @param {{ urls?: string[], secrets?: string[], paths?: Array<{path: string, label: string}>, allowHex?: Set<string>, keepNewlines?: boolean }} [opts]
  * @returns {string}
  */
 function scrubUrlCreds(text, opts = {}) {
   let out = typeof text === "string" ? text : String(text ?? "");
+
+  // Pass 0: local filesystem paths -> neutral placeholders (before URL passes so `file://` forms collapse too).
+  if (Array.isArray(opts.paths)) out = scrubLocalPaths(out, opts.paths);
 
   // Pass 1: scrub any scheme URL (`https://`, `http://`, `wss://`, etc.) FIRST.
   out = out.replace(SCHEME_URL_RE, (match) => {
@@ -244,6 +250,76 @@ function scrubUrlCreds(text, opts = {}) {
   });
 
   return opts.keepNewlines ? stripControlCharsKeepNewlines(out) : stripControlChars(out);
+}
+
+/**
+ * Replace absolute local filesystem paths in `text` with neutral placeholders (`equiv-prove`, `<receipt>`, `<swap>`,
+ * `<btc-dir>`, `<tmp>`, `<repo>`), so tool/verifier errors returned over HTTP never leak host paths.
+ * Each entry is matched verbatim, as its resolved and realpath (macOS `/var` -> `/private/var`) forms, and with `\\` and
+ * `/` separator variants. Longest paths are replaced first, so a file under a directory keeps its own label.
+ * Entries that are not absolute, are a filesystem root, or are shorter than 4 characters are ignored.
+ *
+ * @param {unknown} text
+ * @param {Array<{path: unknown, label: string}>} entries
+ * @param {typeof fs} [fsMod]
+ * @returns {string}
+ */
+function scrubLocalPaths(text, entries, fsMod = fs) {
+  let out = typeof text === "string" ? text : String(text ?? "");
+  if (!Array.isArray(entries) || entries.length === 0) return out;
+  const pairs = new Map(); // variant -> label (first label wins)
+  const add = (variant, label) => {
+    if (typeof variant !== "string" || variant.length < 4 || variant.includes("\0")) return;
+    if (!pairs.has(variant)) pairs.set(variant, label);
+  };
+  for (const e of entries) {
+    if (!e || typeof e.path !== "string" || typeof e.label !== "string") continue;
+    const raw = e.path;
+    if (raw.length < 4 || raw.includes("\0")) continue;
+    if (!path.isAbsolute(raw) && !path.win32.isAbsolute(raw)) continue;
+    const trimmed = raw.replace(/[\\/]+$/, "");
+    if (trimmed.length < 4) continue; // "/", "C:\\" and the like
+    const forms = new Set([raw, trimmed]);
+    try {
+      forms.add(path.resolve(trimmed));
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (fsMod && typeof fsMod.realpathSync === "function") forms.add(fsMod.realpathSync(trimmed));
+    } catch {
+      /* the path may not exist (any more); the literal forms still apply */
+    }
+    for (const f of Array.from(forms)) {
+      forms.add(f.replace(/\\/g, "/"));
+      forms.add(f.replace(/\\/g, "\\\\")); // JSON-escaped backslashes
+    }
+    for (const f of forms) add(f, e.label);
+  }
+  const ordered = Array.from(pairs.keys()).sort((a, b) => b.length - a.length);
+  for (const variant of ordered) {
+    out = out.split(variant).join(pairs.get(variant));
+  }
+  return out;
+}
+
+/**
+ * The path-scrub entries for one tool invocation: the trusted tool binaries, this run's swap/receipt/bundle files,
+ * the swap folder, the OS temp folder and the repository root. Falsy values are skipped by {@link scrubLocalPaths}.
+ */
+function localPathScrubEntries(o = {}) {
+  return [
+    { path: o.equivProvePath, label: "equiv-prove" },
+    { path: o.swapCliPath, label: "swap-cli" },
+    { path: o.swapPath, label: "<swap>" },
+    { path: o.tmpReceiptFile, label: "<receipt>" },
+    { path: o.receiptPath, label: "<receipt>" },
+    { path: o.tmpBundleFile, label: "<bundle>" },
+    { path: o.btcDir, label: "<btc-dir>" },
+    { path: o.tmpDir, label: "<tmp>" },
+    { path: os.tmpdir(), label: "<tmp>" },
+    { path: REPO_ROOT, label: "<repo>" },
+  ];
 }
 
 // ------------------------------------------------------------------ Path Containment
@@ -1457,9 +1533,10 @@ function resolveDefaultSwapCli(fsMod = fs) {
 function resolveDefaultEquivProve(fsMod = fs) {
   if (process.env.NO1D_DEV_EQUIV_PROVE) return process.env.NO1D_DEV_EQUIV_PROVE;
   const exe = process.platform === "win32" ? "equiv-prove.exe" : "equiv-prove";
-  const rel = path.join(REPO_ROOT, "equiv", "target", "release", exe);
+  // The Cargo workspace for the prover is `equiv/zkvm` (host crate `equiv-prove`), so its target dir is `equiv/zkvm/target`.
+  const rel = path.join(REPO_ROOT, "equiv", "zkvm", "target", "release", exe);
   if (fsMod.existsSync(rel)) return rel;
-  const dbg = path.join(REPO_ROOT, "equiv", "target", "debug", exe);
+  const dbg = path.join(REPO_ROOT, "equiv", "zkvm", "target", "debug", exe);
   if (fsMod.existsSync(dbg)) return dbg;
   return rel;
 }
@@ -1738,7 +1815,16 @@ async function execTool(bin, args, opts = {}, deps = {}) {
   }
 }
 
-function parseJsonToolOutput(res, label, scrubOpts = {}) {
+function parseJsonToolOutput(res, label, rawScrubOpts = {}) {
+  // Tool output is returned in HTTP error details: always strip the OS temp folder and the repository root, plus
+  // whatever local paths (`scrubOpts.paths`) the caller knows about for this run.
+  const scrubOpts = {
+    ...(rawScrubOpts || {}),
+    paths: [
+      ...((rawScrubOpts && Array.isArray(rawScrubOpts.paths) && rawScrubOpts.paths) || []),
+      ...localPathScrubEntries({}),
+    ],
+  };
   if (res.error) {
     throw btcError(`${label} could not be started: ${scrubUrlCreds(res.error.message || res.error, scrubOpts)}`, {
       status: 500,
@@ -2579,7 +2665,18 @@ async function createBtcSwap(params, deps = {}) {
       { toolKind: "swapCli", noidSwapHome: deps.noidSwapHome, cwd: realDir },
       deps
     );
-    const cliOut = parseJsonToolOutput(res, "swap-cli btc new-bob");
+    const cliOut = parseJsonToolOutput(res, "swap-cli btc new-bob", {
+      paths: localPathScrubEntries({
+        equivProvePath: tools.equivProvePath,
+        swapCliPath: tools.swapCliPath,
+        swapPath,
+        tmpReceiptFile,
+        receiptPath: receiptPathToUse,
+        tmpBundleFile: bundlePathToUse,
+        btcDir: realDir,
+        tmpDir,
+      }),
+    });
     const swap = readBtcSwapPublic(swapPath, { fs: fsMod });
     return { ok: true, swap, cli: secrets.redactDeep(cliOut) };
   } finally {
@@ -2669,7 +2766,17 @@ async function runBtcVerifyEquiv(params, deps = {}) {
       { toolKind: "swapCli", noidSwapHome: deps.noidSwapHome, cwd: realDir },
       deps
     );
-    const result = parseJsonToolOutput(res, "swap-cli btc verify-equiv");
+    const result = parseJsonToolOutput(res, "swap-cli btc verify-equiv", {
+      paths: localPathScrubEntries({
+        equivProvePath: tools.equivProvePath,
+        swapCliPath: tools.swapCliPath,
+        swapPath,
+        tmpReceiptFile,
+        receiptPath: receiptPathToUse,
+        btcDir: realDir,
+        tmpDir,
+      }),
+    });
     return {
       ok: true,
       result: secrets.redactDeep(result),
@@ -3681,6 +3788,8 @@ module.exports = {
   containSiblingFile,
   containWifKeyPath,
   scrubUrlCreds,
+  scrubLocalPaths,
+  resolveDefaultEquivProve,
   stripControlChars,
   readBtcSwapPublic,
   parseDecimalToUnits,

@@ -633,3 +633,129 @@ test("command line: selftest reads a file and judges it; parity needs both flags
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- equiv-prove: the packed verifier of Alice's receipt ----------------------------------------------------------------
+
+const EQUIV_ID = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
+const equivSpawn = (over = {}) => {
+  const calls = [];
+  const spawn = (exe, args, o) => {
+    calls.push({ exe, args, env: o.env });
+    return { status: 0, stdout: EQUIV_ID + "\n", stderr: "", ...over };
+  };
+  return { spawn, calls };
+};
+
+test("EQUIV_IMAGE_ID is the one pinned in swap-cli, btc-ops.js and the guest build script", () => {
+  assert.equal(C.EQUIV_IMAGE_ID, EQUIV_ID);
+  const params = fs.readFileSync(path.join(REPO, "swap-cli", "src", "params.rs"), "utf8");
+  const m = /pub const EQUIV_IMAGE_ID: \[u8; 32\] = \[([^\]]*)\];/.exec(params);
+  assert.ok(m, "params.rs holds EQUIV_IMAGE_ID");
+  const bytes = m[1].split(",").map((x) => x.trim()).filter(Boolean).map((x) => Number(x));
+  assert.equal(bytes.length, 32);
+  assert.equal(Buffer.from(bytes).toString("hex"), EQUIV_ID);
+  assert.match(fs.readFileSync(path.join(REPO, "ui", "app", "lib", "btc-ops.js"), "utf8"), new RegExp(`EQUIV_IMAGE_ID_HEX = "${EQUIV_ID}"`));
+  assert.match(fs.readFileSync(path.join(REPO, "equiv", "zkvm", "methods", "build.rs"), "utf8"), new RegExp(`PINNED_IMAGE_ID_HEX: &str = "${EQUIV_ID}"`));
+});
+
+test("inferEquivProve: the sibling under resources/bin for the macOS and Windows layouts; nothing for a plain Node binary", () => {
+  assert.equal(C.inferEquivProve("/Applications/No1d Swap.app/Contents/MacOS/No1d Swap"), "/Applications/No1d Swap.app/Contents/Resources/bin/equiv-prove");
+  assert.equal(C.inferEquivProve("C:\\Users\\x\\AppData\\Local\\Programs\\no1d-swap\\No1d Swap.exe", { isDir: () => true }), "C:\\Users\\x\\AppData\\Local\\Programs\\no1d-swap\\resources\\bin\\equiv-prove.exe");
+  assert.equal(C.inferEquivProve("C:\\hostedtoolcache\\node\\node.exe", { isDir: () => false }), null, "no resources\\bin folder: not an installed program");
+  assert.equal(C.inferEquivProve("/usr/local/bin/node"), null);
+  assert.equal(C.inferEquivProve(""), null);
+  assert.equal(C.inferEquivProve(null), null);
+});
+
+test("equivProveEnv removes every RISC0_* variable (RISC0_DEV_MODE above all) and the Node switches, and keeps the rest", () => {
+  const env = C.equivProveEnv({ PATH: "/bin", HOME: "/h", RISC0_DEV_MODE: "1", risc0_dev_mode: "1", RISC0_PROVER: "bonsai", NODE_OPTIONS: "--x", ELECTRON_RUN_AS_NODE: "1" });
+  assert.deepEqual(env, { PATH: "/bin", HOME: "/h" });
+});
+
+test("equiv-prove check: exit 0 and exactly the pinned ImageID on stdout passes; the command is `image-id` with no RISC0_DEV_MODE", () => {
+  const { spawn, calls } = equivSpawn();
+  const r = C.runEquivProveCheck({ equivProve: "EQUIV", spawn, parentEnv: { PATH: "/bin", RISC0_DEV_MODE: "1" }, exists: () => true });
+  assert.deepEqual(r, { ok: true, problems: [], cases: [{ name: "equiv-prove image-id is the pinned EQUIV_IMAGE_ID", ok: true }] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].exe, "EQUIV");
+  assert.deepEqual(calls[0].args, ["image-id"]);
+  assert.deepEqual(calls[0].env, { PATH: "/bin" });
+  // CRLF ending (Windows) is one trailing newline too
+  assert.equal(C.runEquivProveCheck({ equivProve: "E", spawn: equivSpawn({ stdout: EQUIV_ID + "\r\n" }).spawn, parentEnv: {}, exists: () => true }).ok, true);
+});
+
+test("equiv-prove check fails closed: missing file, will not start, non-zero exit, another ImageID, extra output, upper case, empty", () => {
+  const run = (over, exists = () => true) => C.runEquivProveCheck({ equivProve: "/x/equiv-prove", spawn: equivSpawn(over).spawn, parentEnv: {}, exists });
+  const missing = run({}, () => false);
+  assert.equal(missing.ok, false);
+  assert.match(missing.problems[0], /equiv-prove is missing \(\/x\/equiv-prove\)/);
+  assert.match(run({ error: Object.assign(new Error("x"), { code: "ENOENT" }) }).problems[0], /could not run: ENOENT/);
+  assert.match(run({ status: 1 }).problems[0], /exited with 1/);
+  assert.match(run({ status: null }).problems[0], /exited with no code/);
+  assert.match(run({ status: 1, stdout: EQUIV_ID + "\n" }).problems[0], /exited with 1/, "the right id with a failing exit is still a failure");
+  for (const stdout of ["00".repeat(32) + "\n", "", EQUIV_ID.toUpperCase() + "\n", EQUIV_ID + "\nextra\n", " " + EQUIV_ID + "\n", EQUIV_ID.slice(0, 62) + "\n", "7e9d8477" + EQUIV_ID.slice(8) + "\n"]) {
+    const r = run({ stdout });
+    assert.equal(r.ok, false, JSON.stringify(stdout));
+    assert.match(r.problems[0], /the pinned EQUIV_IMAGE_ID is 3db04660/, JSON.stringify(stdout));
+  }
+});
+
+test("runParity runs the equiv-prove check only when equivProve is given, and a failing one fails the parity", () => {
+  const base = { electron: "ELECTRON.exe", liveJs: "eth/scripts/live.js", node: "NODE.exe", parentEnv: {}, exists: () => true };
+  const eq = equivSpawn();
+  const inner = fakeSpawn();
+  const spawn = (exe, args, o) => (exe === "EQUIV" ? eq.spawn(exe, args, o) : inner(exe, args, o));
+  const without = C.runParity({ ...base, spawn: fakeSpawn() });
+  assert.ok(without.cases.every((c) => !/equiv/.test(c.name)));
+  const withEq = C.runParity({ ...base, spawn, equivProve: "EQUIV" });
+  assert.deepEqual(withEq.problems, []);
+  assert.equal(withEq.cases.length, without.cases.length + 1);
+  assert.equal(withEq.cases[withEq.cases.length - 1].name, "equiv-prove image-id is the pinned EQUIV_IMAGE_ID");
+  const wrong = equivSpawn({ stdout: "ab".repeat(32) + "\n" });
+  const bad = C.runParity({ ...base, spawn: (exe, args, o) => (exe === "EQUIV" ? wrong.spawn(exe, args, o) : fakeSpawn()(exe, args, o)), equivProve: "EQUIV" });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.cases[bad.cases.length - 1].ok, false);
+});
+
+test("equiv-prove check with the real local equiv/zkvm/target/release/equiv-prove (skipped when it is not built), RISC0_DEV_MODE set in the parent", (ctx) => {
+  const real = path.join(REPO, "equiv", "zkvm", "target", "release", process.platform === "win32" ? "equiv-prove.exe" : "equiv-prove");
+  if (!fs.existsSync(real)) {
+    ctx.skip("equiv/zkvm/target/release/equiv-prove is not built");
+    return;
+  }
+  const r = C.runEquivProveCheck({ equivProve: real, parentEnv: { ...process.env, RISC0_DEV_MODE: "1" } });
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.ok, true);
+});
+
+test("command line: parity --equiv-prove names a missing, wrong or good verifier", (ctx) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-equiv-cli-"));
+  try {
+    const script = path.join(__dirname, "..", "scripts", "startup-check.js");
+    const cli = (...a) => spawnSync(process.execPath, [script, ...a], { encoding: "utf8" });
+    const missing = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--equiv-prove", path.join(dir, "no-such-equiv-prove"));
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /equiv-prove is missing/);
+    if (process.platform === "win32") return;
+    const fake = (name, body) => {
+      const f = path.join(dir, name);
+      fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      return f;
+    };
+    const wrong = cli("parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--equiv-prove", fake("wrong", `echo ${"ab".repeat(32)}`));
+    assert.equal(wrong.status, 1);
+    assert.match(wrong.stderr, /the pinned EQUIV_IMAGE_ID is 3db04660/);
+    // the prover is run without RISC0_DEV_MODE: this fake refuses to answer when it sees it
+    const guarded = fake("guarded", `[ -z "$RISC0_DEV_MODE" ] || exit 9\necho ${EQUIV_ID}`);
+    if (fs.existsSync(path.join(REPO, "eth", "node_modules", "ethers", "package.json"))) {
+      const ok = spawnSync(process.execPath, [script, "parity", "--electron", process.execPath, "--live-js", LIVE_JS, "--equiv-prove", guarded], { encoding: "utf8", env: { ...process.env, RISC0_DEV_MODE: "1" } });
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.match(ok.stdout, /same: equiv-prove image-id is the pinned EQUIV_IMAGE_ID/);
+    } else {
+      const r = C.runEquivProveCheck({ equivProve: guarded, parentEnv: { ...process.env, RISC0_DEV_MODE: "1" } });
+      assert.equal(r.ok, true, r.problems.join("; "));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

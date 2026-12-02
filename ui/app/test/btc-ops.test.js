@@ -1500,3 +1500,180 @@ test("live Signet E2E: status/claim on a swap with no recorded lock outpoint ret
     (e) => e.code !== "NO_LOCK_OUTPOINT" && /missing required --txid/.test(e.message)
   );
 });
+
+// ------------------------------------------------------------------ 12. equiv-prove default path + local-path scrubbing
+
+const TEST_REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
+const EQUIV_EXE = process.platform === "win32" ? "equiv-prove.exe" : "equiv-prove";
+
+test("resolveDefaultEquivProve looks in equiv/zkvm/target (not equiv/target) and keeps the NO1D_DEV_EQUIV_PROVE override", () => {
+  const saved = process.env.NO1D_DEV_EQUIV_PROVE;
+  delete process.env.NO1D_DEV_EQUIV_PROVE;
+  try {
+    const zkvmRelease = path.join(TEST_REPO_ROOT, "equiv", "zkvm", "target", "release", EQUIV_EXE);
+    const zkvmDebug = path.join(TEST_REPO_ROOT, "equiv", "zkvm", "target", "debug", EQUIV_EXE);
+    const staleRelease = path.join(TEST_REPO_ROOT, "equiv", "target", "release", EQUIV_EXE);
+
+    const only = (...present) => ({ existsSync: (p) => present.includes(p) });
+    assert.equal(btcOps.resolveDefaultEquivProve(only(zkvmRelease, zkvmDebug)), zkvmRelease, "release wins");
+    assert.equal(btcOps.resolveDefaultEquivProve(only(zkvmDebug)), zkvmDebug, "debug fallback");
+    assert.equal(btcOps.resolveDefaultEquivProve(only(staleRelease)), zkvmRelease, "the old equiv/target path is never used");
+    assert.equal(btcOps.resolveDefaultEquivProve(only()), zkvmRelease, "nothing built: the (missing) release path is reported");
+
+    process.env.NO1D_DEV_EQUIV_PROVE = "/override/equiv-prove";
+    assert.equal(btcOps.resolveDefaultEquivProve(only(zkvmRelease)), "/override/equiv-prove");
+  } finally {
+    if (saved === undefined) delete process.env.NO1D_DEV_EQUIV_PROVE;
+    else process.env.NO1D_DEV_EQUIV_PROVE = saved;
+  }
+});
+
+test("scrubLocalPaths replaces labelled paths (longest first, realpath and separator variants) and ignores roots and relative paths", () => {
+  const dir = mkTmp();
+  const file = path.join(dir, "x.btc.json");
+  fs.writeFileSync(file, "{}");
+  const real = fs.realpathSync(dir);
+  const text = `bad ${file} in ${dir} / ${path.join(real, "x.btc.json")} and ${dir.replace(/\//g, "\\")}`;
+  const out = btcOps.scrubLocalPaths(text, [
+    { path: dir, label: "<btc-dir>" },
+    { path: file, label: "<swap>" },
+    { path: "/", label: "<root>" },
+    { path: "relative/dir", label: "<rel>" },
+    { path: "", label: "<empty>" },
+  ]);
+  assert.ok(!out.includes(dir) && !out.includes(real), out);
+  assert.ok(out.includes("<swap>") && out.includes("<btc-dir>"), out);
+  assert.ok(!out.includes("<root>") && !out.includes("<rel>") && !out.includes("<empty>"), out);
+  assert.equal(btcOps.scrubLocalPaths("a/b/c", [{ path: "/", label: "<root>" }]), "a/b/c");
+});
+
+function assertNoHostPaths(message, forbidden) {
+  for (const f of forbidden) {
+    if (typeof f === "string" && f.length > 3) assert.ok(!message.includes(f), `leaked ${f} in: ${message}`);
+  }
+  assert.ok(!message.includes(os.tmpdir()), `leaked tmpdir in: ${message}`);
+  assert.ok(!message.includes(TEST_REPO_ROOT), `leaked repo root in: ${message}`);
+}
+
+test("runBtcVerifyEquiv never leaks absolute local paths when the verifier rejects a tampered receipt", async () => {
+  const dir = mkTmp();
+  writeSwap(dir, "bob-tamper", { role: "bob", phase: "created" });
+  const swapPath = fs.realpathSync(path.join(dir, "bob-tamper.btc.json"));
+  const equivProvePath = "/opt/private-home/bin/equiv-prove";
+  const swapCliPath = "/opt/private-home/bin/swap-cli";
+  const seenReceipts = [];
+  const spawn = (_bin, args) => {
+    const receipt = args[args.indexOf("--receipt") + 1];
+    seenReceipts.push(receipt);
+    assert.ok(receipt.startsWith(os.tmpdir()) || receipt.startsWith(fs.realpathSync(os.tmpdir())));
+    return makeFakeChild({
+      code: 1,
+      stderr:
+        `error: receipt ${receipt} rejected by ${args[args.indexOf("--equiv-prove") + 1]}: ` +
+        `journal mismatch (swap ${args[args.indexOf("--swap") + 1]}, cwd ${dir}, tmp ${os.tmpdir()}, ` +
+        `repo ${path.join(TEST_REPO_ROOT, "swap-cli", "target", "release", "swap-cli")})`,
+    });
+  };
+
+  await assert.rejects(
+    () =>
+      btcOps.runBtcVerifyEquiv(
+        { btcDir: dir, id: "bob-tamper", receiptBase64: Buffer.from("tampered-receipt").toString("base64") },
+        { btcDir: dir, swapCliPath, equivProvePath, spawn }
+      ),
+    (e) => {
+      assert.equal(e.status, 400);
+      assert.match(e.message, /swap-cli btc verify-equiv failed \(exit 1\)/);
+      assert.match(e.message, /journal mismatch/);
+      assert.ok(e.message.includes("<receipt>") && e.message.includes("equiv-prove") && e.message.includes("<swap>"), e.message);
+      assertNoHostPaths(e.message, [dir, fs.realpathSync(dir), swapPath, equivProvePath, swapCliPath, seenReceipts[0]]);
+      return true;
+    }
+  );
+  assert.equal(fs.existsSync(seenReceipts[0]), false, "temp receipt is cleaned up");
+
+  // a receipt that lives inside the swap folder (receipt_file) is scrubbed the same way
+  fs.writeFileSync(path.join(dir, "r.bin"), Buffer.from("tampered"));
+  await assert.rejects(
+    () =>
+      btcOps.runBtcVerifyEquiv(
+        { btcDir: dir, id: "bob-tamper", receiptFile: "r.bin" },
+        { btcDir: dir, swapCliPath, equivProvePath, spawn }
+      ),
+    (e) => {
+      assert.ok(e.message.includes("<receipt>"), e.message);
+      assertNoHostPaths(e.message, [dir, fs.realpathSync(dir), equivProvePath]);
+      return true;
+    }
+  );
+
+  // a missing prover (spawn failure) also names no absolute path
+  await assert.rejects(
+    () =>
+      btcOps.runBtcVerifyEquiv(
+        { btcDir: dir, id: "bob-tamper", receiptFile: "r.bin" },
+        {
+          btcDir: dir,
+          swapCliPath,
+          equivProvePath,
+          spawn: () => makeFakeChild({ error: Object.assign(new Error(`spawn ${swapCliPath} ENOENT`), { code: "ENOENT" }) }),
+        }
+      ),
+    (e) => {
+      assert.equal(e.status, 500);
+      assert.ok(e.message.includes("swap-cli"), e.message);
+      assertNoHostPaths(e.message, [swapCliPath]);
+      return true;
+    }
+  );
+});
+
+test("createBtcSwap (Bob) never leaks absolute local paths when new-bob rejects a tampered receipt", async () => {
+  const dir = mkTmp();
+  const equivProvePath = "/opt/private-home/bin/equiv-prove";
+  const swapCliPath = "/opt/private-home/bin/swap-cli";
+  const seen = {};
+  await assert.rejects(
+    () =>
+      btcOps.createBtcSwap(
+        {
+          btcDir: dir,
+          id: "bob-tamper-new",
+          role: "bob",
+          profile: "btc-signet",
+          aliceBtcPubkey: PUB_G,
+          bobBtcPubkey: PUB_2G,
+          bobNoid: BOB_NOID,
+          amountMicronoid: "10000000",
+          sats: "100000",
+          locktime: "250000",
+          bundle: { sats: 100_000 },
+          receiptBase64: Buffer.from("tampered-receipt").toString("base64"),
+        },
+        {
+          btcDir: dir,
+          swapCliPath,
+          equivProvePath,
+          spawn: (_bin, args) => {
+            seen.bundle = args[args.indexOf("--bundle") + 1];
+            seen.receipt = args[args.indexOf("--receipt") + 1];
+            seen.out = args[args.indexOf("--out") + 1];
+            assert.equal(args[args.indexOf("--equiv-prove") + 1], equivProvePath);
+            return makeFakeChild({
+              code: 1,
+              stderr: `receipt ${seen.receipt} (bundle ${seen.bundle}) failed ${equivProvePath}; wrote nothing to ${seen.out} in ${dir}`,
+            });
+          },
+        }
+      ),
+    (e) => {
+      assert.equal(e.status, 400);
+      assert.match(e.message, /swap-cli btc new-bob failed \(exit 1\)/);
+      for (const label of ["<receipt>", "<bundle>", "<swap>", "equiv-prove"]) assert.ok(e.message.includes(label), `${label} missing: ${e.message}`);
+      assertNoHostPaths(e.message, [dir, fs.realpathSync(dir), seen.bundle, seen.receipt, seen.out, equivProvePath]);
+      return true;
+    }
+  );
+  assert.equal(fs.existsSync(seen.receipt), false, "temp receipt is cleaned up");
+  assert.equal(fs.existsSync(seen.bundle), false, "temp bundle is cleaned up");
+});

@@ -9,12 +9,16 @@
  *       token (401), the secret window's page loaded with its script and its bridge, the Ed25519 known-answer check of the release
  *       signature primitive passed, and the window's web preferences hardened.
  *
- *   parity --electron EXE --live-js FILE [--sol-live-js FILE] [--btc-live-js FILE] [--node NODE]
+ *   parity --electron EXE --live-js FILE [--sol-live-js FILE] [--btc-live-js FILE] [--equiv-prove BIN] [--node NODE]
  *       Run offline commands of eth/scripts/live.js (and, when given or inferred under app.asar.unpacked,
  *       sol/scripts/live.js and btc/scripts/live.js) twice, once under the installed program's own binary with ELECTRON_RUN_AS_NODE=1
  *       (the way the program runs it) and once under plain Node, and require the same answers.
  *       The key goes in through the stdin pipe, as swap-cli sends it. The Windows binary is a GUI-subsystem program, so
  *       this is also the proof that its stdin and stdout pipes work. The keys are public test vectors only.
+ *
+ *       With --equiv-prove BIN (or inferred as resources/bin/equiv-prove(.exe) beside the installed program) it also runs
+ *       `BIN image-id`, with every RISC0_* variable removed from its environment, and requires exit 0 and exactly the pinned
+ *       EQUIV_IMAGE_ID on stdout: the packed verifier of Alice's receipt is the one that checks the pinned guest.
  *
  * Offline: every command refuses to touch a network (ETH_RPC_URL, SOL_RPC_URL* and BTC_API_URL name a closed port, BTC_API_FALLBACK_URL is empty).
  * Node standard library only. The Bitcoin step answers a public test-vector HTLC script and makes throw-away Signet keys in a private
@@ -47,6 +51,9 @@ const FIXED_BTC_ADDRESS = "tb1q050pzk5rhgck75kyvymgeva80pka5g005mh6fz7vv6qxhaml3
 const FIXED_BTC_SCRIPT_PUBKEY = "00207d1e115a83ba316f52c461368cb3a7786dda21efa6efa48bcc66806bf77f8f65";
 const FIXED_BTC_WITNESS_SCRIPT =
   "6382012088a82066687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f292588210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817986703a02526b1752102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee568ac";
+
+// The pinned ImageID of the RISC Zero equivalence guest (swap-cli/src/params.rs EQUIV_IMAGE_ID, ui/app/lib/btc-ops.js EQUIV_IMAGE_ID_HEX).
+const EQUIV_IMAGE_ID = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
 
 // ---- the self-test line -------------------------------------------------------------------------------------------
 
@@ -159,6 +166,59 @@ function inferBtcLiveJs(liveJs) {
   if (!m) return null;
   const sep = m[2];
   return `${m[1] || ""}app.asar.unpacked${sep}btc${sep}scripts${sep}live.js`;
+}
+
+/**
+ * The packed equiv-prove beside the installed program: resources/bin/equiv-prove (macOS: <App>/Contents/MacOS/<name> -> Contents/Resources/bin)
+ * or resources\\bin\\equiv-prove.exe (Windows: <dir>\\<name>.exe -> <dir>\\resources\\bin, only when that folder exists, so a plain Node binary
+ * infers nothing). null for any other path.
+ */
+function inferEquivProve(electron, { isDir = isPlainDir } = {}) {
+  if (typeof electron !== "string" || !electron) return null;
+  const mac = /^(.*)\/Contents\/MacOS\/[^/]+$/.exec(electron);
+  if (mac) return `${mac[1]}/Contents/Resources/bin/equiv-prove`;
+  const win = /^(.*[\\/])[^\\/]+\.exe$/i.exec(electron);
+  if (win) {
+    const sep = win[1].endsWith("\\") ? "\\" : "/";
+    const bin = `${win[1]}resources${sep}bin`;
+    if (isDir(bin)) return `${bin}${sep}equiv-prove.exe`;
+  }
+  return null;
+}
+
+function isPlainDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** The environment of equiv-prove: the parent's, without any RISC0_* variable (RISC0_DEV_MODE above all; image-id needs none of them). */
+function equivProveEnv(parent = process.env) {
+  const env = {};
+  for (const [k, v] of Object.entries(parent)) {
+    if (/^RISC0_/i.test(k) || k === "NODE_OPTIONS" || k === "ELECTRON_RUN_AS_NODE") continue;
+    env[k] = v;
+  }
+  return env;
+}
+
+/**
+ * `equiv-prove image-id`, offline: exit 0 and exactly the pinned EQUIV_IMAGE_ID on stdout (one trailing newline allowed).
+ * @returns {{ok:boolean, problems:string[], cases:{name:string, ok:boolean}[]}}
+ */
+function runEquivProveCheck({ equivProve, spawn = spawnSync, parentEnv = process.env, exists = isPlainFile }) {
+  const name = "equiv-prove image-id is the pinned EQUIV_IMAGE_ID";
+  const fail = (problem) => ({ ok: false, problems: [problem], cases: [{ name, ok: false }] });
+  if (!exists(equivProve)) return fail(`equiv-prove is missing (${equivProve})`);
+  const r = spawn(equivProve, ["image-id"], { env: equivProveEnv(parentEnv), encoding: "utf8", timeout: 60000, windowsHide: true });
+  if (r.error) return fail(`equiv-prove image-id could not run: ${String(r.error.code || r.error.message)}`);
+  if (r.status !== 0) return fail(`equiv-prove image-id exited with ${r.status === null || r.status === undefined ? "no code" : r.status}, it must exit 0`);
+  const out = String(r.stdout || "").replace(/\r?\n$/, "");
+  if (out !== EQUIV_IMAGE_ID) return fail(`equiv-prove image-id printed ${out.length > 80 ? out.slice(0, 80) + "..." : out}, the pinned EQUIV_IMAGE_ID is ${EQUIV_IMAGE_ID}`);
+  return { ok: true, problems: [], cases: [{ name, ok: true }] };
 }
 
 function makeScriptRunner({ electron, script, node, spawn, parentEnv, problems, cases }) {
@@ -382,13 +442,14 @@ function runBtcParity({ electron, btcLiveJs, node = process.execPath, spawn = sp
  * @param {string} p.liveJs eth/scripts/live.js inside the installed program (the same file is run under both runtimes)
  * @param {string|null} [p.solLiveJs] optional sol/scripts/live.js inside the installed program
  * @param {string|null} [p.btcLiveJs] optional btc/scripts/live.js inside the installed program
+ * @param {string|null} [p.equivProve] optional equiv-prove inside the installed program (resources/bin): `image-id` must print the pinned ImageID
  * @param {string} [p.node] plain Node
  * @param {Function} [p.spawn] spawnSync, injectable
  * @param {object} [p.parentEnv] environment, injectable
  * @param {Function} [p.exists] plain-file existence check for solLiveJs, injectable
  * @returns {{ok:boolean, problems:string[], cases:{name:string, ok:boolean}[]}}
  */
-function runParity({ electron, liveJs, solLiveJs = null, btcLiveJs = null, node = process.execPath, spawn = spawnSync, parentEnv = process.env, exists = isPlainFile, tmpRoot }) {
+function runParity({ electron, liveJs, solLiveJs = null, btcLiveJs = null, equivProve = null, node = process.execPath, spawn = spawnSync, parentEnv = process.env, exists = isPlainFile, tmpRoot }) {
   const problems = [];
   const cases = [];
   const { run, both } = makeScriptRunner({ electron, script: liveJs, node, spawn, parentEnv, problems, cases });
@@ -426,6 +487,12 @@ function runParity({ electron, liveJs, solLiveJs = null, btcLiveJs = null, node 
     cases.push(...btc.cases);
   }
 
+  if (equivProve) {
+    const eq = runEquivProveCheck({ equivProve, spawn, parentEnv, exists });
+    problems.push(...eq.problems);
+    cases.push(...eq.cases);
+  }
+
   return { ok: problems.length === 0, problems, cases };
 }
 
@@ -455,11 +522,12 @@ function main(argv) {
     const liveJs = flag(rest, "--live-js");
     const solLiveJs = flag(rest, "--sol-live-js") || inferSolLiveJs(liveJs);
     const btcLiveJs = flag(rest, "--btc-live-js") || inferBtcLiveJs(liveJs);
+    const equivProve = flag(rest, "--equiv-prove") || inferEquivProve(electron);
     if (!electron || !liveJs) {
-      process.stderr.write("usage: startup-check.js parity --electron EXE --live-js FILE [--sol-live-js FILE] [--btc-live-js FILE] [--node NODE]\n");
+      process.stderr.write("usage: startup-check.js parity --electron EXE --live-js FILE [--sol-live-js FILE] [--btc-live-js FILE] [--equiv-prove BIN] [--node NODE]\n");
       return 2;
     }
-    const r = runParity({ electron, liveJs, solLiveJs, btcLiveJs, node: flag(rest, "--node") || process.execPath });
+    const r = runParity({ electron, liveJs, solLiveJs, btcLiveJs, equivProve, node: flag(rest, "--node") || process.execPath });
     for (const c of r.cases) process.stdout.write(`${c.ok ? "same" : "DIFFERENT"}: ${c.name}\n`);
     r.problems.forEach((p) => process.stderr.write(`error: ${p}\n`));
     return r.ok ? 0 : 1;
@@ -477,6 +545,10 @@ module.exports = {
   runBtcParity,
   inferSolLiveJs,
   inferBtcLiveJs,
+  inferEquivProve,
+  equivProveEnv,
+  runEquivProveCheck,
+  EQUIV_IMAGE_ID,
   isSignetCompressedWif,
   childEnv,
   FIXED_KEY,

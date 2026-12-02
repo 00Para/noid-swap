@@ -38,6 +38,7 @@ function base(over = {}) {
 test("Windows packaged tools (I1 table)", () => {
   const { program } = base();
   assert.deepEqual(program.tools.swapCli, ["C:\\Program Files\\No1d Swap\\resources\\bin\\swap-cli.exe"]);
+  assert.deepEqual(program.tools.equivProve, ["C:\\Program Files\\No1d Swap\\resources\\bin\\equiv-prove.exe"]);
   assert.deepEqual(program.tools.liveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\eth\\scripts\\live.js"]);
   assert.deepEqual(program.tools.solLiveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\sol\\scripts\\live.js"]);
   // Bitcoin: exactly as eth and sol, under the program's own binary with ELECTRON_RUN_AS_NODE=1, from app.asar.unpacked/btc (asarUnpack btc/**)
@@ -49,13 +50,14 @@ test("Windows packaged tools (I1 table)", () => {
   assert.equal(program.tools.solDir, "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\sol");
   assert.equal(program.tools.btcDir, "C:\\Program Files\\No1d Swap\\resources\\app.asar.unpacked\\btc");
   assert.equal(program.tools.curl, "C:\\Windows\\System32\\curl.exe");
-  for (const p of [...program.tools.swapCli, ...program.tools.liveJs, ...program.tools.solLiveJs, ...program.tools.btcLiveJs, program.tools.ethDir, program.tools.solDir, program.tools.btcDir, program.tools.curl]) assert.ok(path.win32.isAbsolute(p), p);
+  for (const p of [...program.tools.swapCli, ...program.tools.equivProve, ...program.tools.liveJs, ...program.tools.solLiveJs, ...program.tools.btcLiveJs, program.tools.ethDir, program.tools.solDir, program.tools.btcDir, program.tools.curl]) assert.ok(path.win32.isAbsolute(p), p);
   assert.ok(!("NODE_OPTIONS" in program.tools.liveJsEnv));
 });
 
 test("macOS packaged tools use / and /usr/bin/curl", () => {
   const { program } = base({ platform: "darwin", execPath: "/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", resourcesPath: "/Applications/No1d Swap.app/Contents/Resources", dataDir: "/Users/u/Library/Application Support/No1d Swap", homedir: "/Users/u", env: {} });
   assert.deepEqual(program.tools.swapCli, ["/Applications/No1d Swap.app/Contents/Resources/bin/swap-cli"]);
+  assert.deepEqual(program.tools.equivProve, ["/Applications/No1d Swap.app/Contents/Resources/bin/equiv-prove"]);
   assert.deepEqual(program.tools.liveJs, ["/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/eth/scripts/live.js"]);
   assert.deepEqual(program.tools.solLiveJs, ["/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/sol/scripts/live.js"]);
   assert.deepEqual(program.tools.btcLiveJs, ["/Applications/No1d Swap.app/Contents/MacOS/No1d Swap", "/Applications/No1d Swap.app/Contents/Resources/app.asar.unpacked/btc/scripts/live.js"]);
@@ -101,6 +103,9 @@ test("codeFiles: every *.js of the steps folder plus the five console files", ()
 test("an unpackaged run takes the tools from the repository and NO1D_DEV_SWAP_CLI", () => {
   const dev = base({ isPackaged: false, resourcesPath: undefined, rootDir: "C:\\repo", env: { SystemRoot: "C:\\Windows", NO1D_DEV_SWAP_CLI: "C:\\build\\swap-cli.exe" } }).program;
   assert.deepEqual(dev.tools.swapCli, ["C:\\build\\swap-cli.exe"]);
+  assert.deepEqual(dev.tools.equivProve, ["C:\\repo\\equiv\\zkvm\\target\\release\\equiv-prove.exe"]);
+  const devOverride = base({ isPackaged: false, resourcesPath: undefined, rootDir: "C:\\repo", env: { SystemRoot: "C:\\Windows", NO1D_DEV_EQUIV_PROVE: "C:\\build\\equiv-prove.exe" } }).program;
+  assert.deepEqual(devOverride.tools.equivProve, ["C:\\build\\equiv-prove.exe"]);
   assert.equal(dev.tools.ethDir, "C:\\repo\\eth");
   assert.equal(dev.tools.solDir, "C:\\repo\\sol");
   assert.deepEqual(dev.tools.solLiveJs, ["C:\\Program Files\\No1d Swap\\No1d Swap.exe", "C:\\repo\\sol\\scripts\\live.js"]);

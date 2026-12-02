@@ -7,6 +7,9 @@ edition = "2021"
 # `risc0-build 3.0.7` is the official companion build crate published alongside `risc0-zkvm 3.1.0`
 # (pinned directly in `risc0-zkvm 3.1.0/Cargo.toml`; no `risc0-build 3.1.0` was published on crates.io).
 risc0-build = ">= 3.0.7, < 4"
+# Already in the lock (a dependency of risc0-build): used only by the EQUIV_PREBUILT_GUEST_ELF hook in build.rs to recompute the
+# ImageID of a prebuilt guest binary. No new package enters the dependency tree.
+risc0-binfmt = ">= 3.0.6, < 4"
 
 [package.metadata.risc0]
 methods = ["guest"]

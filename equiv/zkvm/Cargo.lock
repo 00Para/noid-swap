@@ -1003,6 +1003,7 @@ dependencies = [
 name = "equiv-methods"
 version = "0.1.0"
 dependencies = [
+ "risc0-binfmt",
  "risc0-build",
 ]
 

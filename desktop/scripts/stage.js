@@ -19,9 +19,11 @@
  *                                      npm ci --omit=dev --ignore-scripts there (bitcoinjs-lib, ecpair, tiny-secp256k1 and its WASM)
  *   stage/equiv/portable/src/          basis_tables.rs, constants.rs, lib.rs (poseidon2b.js reads them at run time)
  *   stage-bin/swap-cli(.exe)           from this run's swap-cli job, checked against its .sha256 file
+ *   stage-bin/equiv-prove(.exe)        from this run's equiv-prove job (the RISC Zero verifier host), checked against its .sha256 file;
+ *                                      --equiv-prove-dir names that folder and defaults to --swap-cli-dir
  *
  * Subcommands:
- *   stage         --repo DIR --out DIR --bin-out DIR --swap-cli-dir DIR [--platform win|mac]
+ *   stage         --repo DIR --out DIR --bin-out DIR --swap-cli-dir DIR [--equiv-prove-dir DIR] [--platform win|mac]
  *   check         --out DIR                       after npm ci: ethers resolves, nothing else was installed
  *   manifest      --resources DIR --stage DIR --out FILE --version V [--commit SHA]
  *                                                 the packed eth/node_modules holds the stage's packages; hash app.asar.unpacked/ and bin/
@@ -215,15 +217,31 @@ const ARTIFACT_FILES = [
 const SPEC_FILES = ["basis_tables.rs", "constants.rs", "lib.rs"];
 
 function swapCliNames(platform) {
-  if (platform === "win") return { exe: "swap-cli.exe" };
-  if (platform === "mac") return { exe: "swap-cli" };
+  if (platform === "win") return { exe: "swap-cli.exe", equivExe: "equiv-prove.exe" };
+  if (platform === "mac") return { exe: "swap-cli", equivExe: "equiv-prove" };
   throw new Error(`platform must be win or mac, got ${platform}`);
 }
 
+/**
+ * A program that a build job hashed: `dir/name` exists, is not empty, and hashes to the value `dir/name.sha256` starts with.
+ * `what` names the job in the messages. Throws on the first thing wrong.
+ */
+function checkHashedProgram(dir, name, what) {
+  mustBeFile(path.join(dir, name), `${name} from the ${what} job`);
+  mustBeFile(path.join(dir, name + ".sha256"), `${name}.sha256 from the ${what} job`);
+  const shaLine = fs.readFileSync(path.join(dir, name + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(shaLine)) throw new Error(`${name}.sha256 does not start with a sha256 value`);
+  const gotSha = sha256File(path.join(dir, name));
+  if (gotSha !== shaLine) throw new Error(`${name} hashes to ${gotSha}, its .sha256 file says ${shaLine}`);
+  if (fs.statSync(path.join(dir, name)).size === 0) throw new Error(`${name} is empty`);
+}
+
 /** Lay the program out. Returns what was staged. Throws on the first missing or unexpected thing. */
-function stage({ repo, out, binOut, swapCliDir, platform }) {
+function stage({ repo, out, binOut, swapCliDir, equivProveDir, platform }) {
   const R = (...p) => path.join(repo, ...p);
-  const { exe } = swapCliNames(platform);
+  const { exe, equivExe } = swapCliNames(platform);
+  // equiv-prove comes from its own job's folder; without one it is looked for next to swap-cli
+  const proveDir = equivProveDir || swapCliDir;
 
   // required inputs, all of them, before anything is written
   mustBeFile(R("desktop", "package.json"), "desktop/package.json");
@@ -257,12 +275,9 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   mustBeFile(path.join(swapCliDir, exe + ".sha256"), `${exe}.sha256 from the swap-cli job`);
   mustBeFile(path.join(swapCliDir, "BUILD-INFO.txt"), "BUILD-INFO.txt from the swap-cli job");
 
-  // the swap-cli program must be the one its job hashed
-  const shaLine = fs.readFileSync(path.join(swapCliDir, exe + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(shaLine)) throw new Error(`${exe}.sha256 does not start with a sha256 value`);
-  const gotSha = sha256File(path.join(swapCliDir, exe));
-  if (gotSha !== shaLine) throw new Error(`${exe} hashes to ${gotSha}, its .sha256 file says ${shaLine}`);
-  if (fs.statSync(path.join(swapCliDir, exe)).size === 0) throw new Error(`${exe} is empty`);
+  // the swap-cli program must be the one its job hashed, and so must the equiv-prove program (the verifier of Alice's receipt)
+  checkHashedProgram(swapCliDir, exe, "swap-cli");
+  checkHashedProgram(proveDir, equivExe, "equiv-prove");
 
   // eth/scripts: the closure of live.js, confined to eth/scripts
   assertNoSymlinkBetween(repo, R("eth"));
@@ -351,9 +366,11 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   // equiv/portable/src/
   for (const f of SPEC_FILES) copyFile(R("equiv", "portable", "src", f), path.join(out, "equiv", "portable", "src", f));
 
-  // swap-cli
+  // swap-cli and equiv-prove (both land in resources/bin)
   copyFile(path.join(swapCliDir, exe), path.join(binOut, exe));
   fs.chmodSync(path.join(binOut, exe), 0o755);
+  copyFile(path.join(proveDir, equivExe), path.join(binOut, equivExe));
+  fs.chmodSync(path.join(binOut, equivExe), 0o755);
 
   return {
     version: pkg.version,
@@ -361,6 +378,7 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
     solClosure: solClosure.map((f) => posix(path.relative(repo, f))),
     btcClosure: btcClosure.map((f) => posix(path.relative(repo, f))),
     exe,
+    equivExe,
   };
 }
 
@@ -544,13 +562,23 @@ const REQUIRED_PACKED = [
   `${UNPACKED}/btc/node_modules/tiny-secp256k1/package.json`,
 ];
 
+// Programs of resources/bin without which the packed program cannot check Alice's equivalence receipt. The name depends on the platform
+// (equiv-prove on a Mac, equiv-prove.exe on Windows), so one of each group must be listed. swap-cli is checked at stage time by its hash.
+const REQUIRED_PACKED_ONE_OF = [[`${BIN}/equiv-prove`, `${BIN}/equiv-prove.exe`]];
+
+/** The problems of a file list against REQUIRED_PACKED and REQUIRED_PACKED_ONE_OF, as the names that are missing ("a", or "a or b"). */
+function missingRequired(files) {
+  const has = (r) => Object.prototype.hasOwnProperty.call(files, r);
+  return [...REQUIRED_PACKED.filter((r) => !has(r)), ...REQUIRED_PACKED_ONE_OF.filter((group) => !group.some(has)).map((group) => group.join(" or "))];
+}
+
 /** The manifest object: {v, program_version, commit, files:{path: sha256}} with sorted keys. */
 function buildManifest(resourcesDir, { version, commit }) {
   if (!/^\d+\.\d+\.\d+$/.test(version || "")) throw new Error("manifest: version must be x.y.z");
   if (!/^[0-9a-f]{40}$/.test(commit || "")) throw new Error("manifest: commit must be 40 lower-case hex characters");
   const files = {};
   for (const rel of listResourceFiles(resourcesDir)) files[rel] = sha256File(path.join(resourcesDir, ...rel.split("/")));
-  const missing = REQUIRED_PACKED.filter((r) => !Object.prototype.hasOwnProperty.call(files, r));
+  const missing = missingRequired(files);
   if (missing.length) throw new Error(`manifest: the packed program lacks ${missing.join(", ")} (the builder left it out)`);
   return { v: 1, program_version: version, commit, files };
 }
@@ -649,7 +677,7 @@ function verifyManifest(resourcesDir, text) {
     if (!(parts[0] === UNPACKED || parts[0] === BIN) || parts.includes("..") || parts.includes("") || key.includes("\\")) problems.push(`the manifest lists a path it must not: ${key}`);
   }
   if (problems.length) return { ok: false, problems };
-  for (const r of REQUIRED_PACKED) if (!Object.prototype.hasOwnProperty.call(m.files, r)) problems.push(`the manifest does not list ${r}, which the program needs`);
+  for (const r of missingRequired(m.files)) problems.push(`the manifest does not list ${r}, which the program needs`);
   let actual;
   try {
     actual = listResourceFiles(resourcesDir);
@@ -713,7 +741,7 @@ function main(argv) {
     const f = parseFlags(rest);
     if (sub === "stage") {
       const platform = f.platform || (process.platform === "win32" ? "win" : "mac");
-      const r = stage({ repo: path.resolve(need(f, "repo")), out: path.resolve(need(f, "out")), binOut: path.resolve(need(f, "bin-out")), swapCliDir: path.resolve(need(f, "swap-cli-dir")), platform });
+      const r = stage({ repo: path.resolve(need(f, "repo")), out: path.resolve(need(f, "out")), binOut: path.resolve(need(f, "bin-out")), swapCliDir: path.resolve(need(f, "swap-cli-dir")), equivProveDir: f["equiv-prove-dir"] ? path.resolve(f["equiv-prove-dir"]) : undefined, platform });
       say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}; sol closure: ${r.solClosure.join(", ")}; btc closure: ${r.btcClosure.join(", ")}`);
       return 0;
     }
@@ -779,6 +807,7 @@ module.exports = {
   listInstalled,
   checkPackedRuntime,
   REQUIRED_PACKED,
+  REQUIRED_PACKED_ONE_OF,
   buildManifest,
   serializeManifest,
   verifyManifest,

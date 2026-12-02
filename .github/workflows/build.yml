@@ -10,7 +10,9 @@
 #
 # No secrets are used. The chain's source (vendor/parano1d) is part of this repository and the build uses it as
 # it is; a separate step clones upstream at one fixed commit and checks that the two trees are identical. The zkVM
-# prover (equiv/) is NOT built here: the proof-free lock kind needs neither a proof nor a receipt.
+# guest of equiv/ is built once, reproducibly, in Docker on Linux ("equiv-guest"); "equiv-prove" then builds the verifier
+# program (equiv-prove, the verify-only build: no prover is linked) on Windows and macOS around that one guest, after checking that
+# the guest's ImageID is the pinned EQUIV_IMAGE_ID. The desktop program ships both swap-cli and equiv-prove.
 #
 # No cache in this first version: it is simpler, and there is nothing that could be poisoned.
 #
@@ -343,6 +345,218 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------------------------------------------------------------------
+  # The zkVM guest, built once and reproducibly (equiv/zkvm/methods/build.rs with EQUIV_REPRODUCIBLE=1: RISC Zero's pinned Docker image,
+  # equiv/ as the Docker root). Linux only, where Docker is on the runner. The job fails unless equiv-prove's `image-id` is the pinned
+  # EQUIV_IMAGE_ID (swap-cli/src/params.rs), and uploads the guest binary (the exact bytes the build embeds) with its sha256 file for the
+  # "equiv-prove" jobs. No toolchain installer (rzup) is used: the guest is compiled inside the Docker image.
+  # ---------------------------------------------------------------------------------------------------------------------------------
+  equiv-guest:
+    name: equiv guest (linux, reproducible)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      EQUIV_IMAGE_ID: 3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # TO PIN: actions/checkout v4 (same pin as above)
+      - name: Check out this repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: The pinned ImageID is the one swap-cli compiles in
+        run: |
+          # params.rs writes it as 32 bytes; the 64 hex characters of this workflow must be those bytes
+          got="$(sed -n '/pub const EQUIV_IMAGE_ID: \[u8; 32\] = \[/,/^\];/p' swap-cli/src/params.rs | grep -oE '0x[0-9a-f]{2}' | sed 's/^0x//' | tr -d '\n')"
+          if [ "$got" != "$EQUIV_IMAGE_ID" ]; then
+            echo "::error::swap-cli/src/params.rs pins EQUIV_IMAGE_ID $got, this workflow expects $EQUIV_IMAGE_ID"
+            exit 1
+          fi
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -vV
+          docker version --format '{{.Server.Version}}'
+
+      # The reproducible build: Docker compiles the guest, the host crate embeds it. Strict: a failure here fails the job.
+      - name: Build the guest reproducibly (EQUIV_REPRODUCIBLE=1, Docker) and the verifier around it
+        env:
+          EQUIV_REPRODUCIBLE: "1"
+        run: cargo build --release --locked --manifest-path equiv/zkvm/Cargo.toml -p equiv-host
+
+      - name: The guest's ImageID is the pinned one
+        run: |
+          got="$(equiv/zkvm/target/release/equiv-prove image-id)"
+          echo "equiv-prove image-id: $got"
+          if [ "$got" != "$EQUIV_IMAGE_ID" ]; then
+            echo "::error::the reproducible guest has ImageID $got, the pinned EQUIV_IMAGE_ID is $EQUIV_IMAGE_ID"
+            exit 1
+          fi
+
+      - name: Collect the guest binary and print its sha256
+        run: |
+          src="equiv/zkvm/target/riscv-guest/equiv-methods/equiv-guest/riscv32im-risc0-zkvm-elf/docker/equiv-guest.bin"
+          if [ ! -s "$src" ]; then
+            echo "::error::the reproducible build left no guest binary at $src"
+            exit 1
+          fi
+          mkdir dist
+          cp "$src" dist/equiv-guest.elf
+          cd dist
+          sha256sum equiv-guest.elf > equiv-guest.elf.sha256
+          {
+            echo "commit: ${{ github.sha }}"
+            echo "run: ${{ github.run_id }} attempt ${{ github.run_attempt }}"
+            echo "rustc: $(rustc -V)"
+            echo "equiv image id: $EQUIV_IMAGE_ID"
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt equiv-guest.elf.sha256
+          {
+            echo "### equiv guest"
+            echo ""
+            echo "- commit: \`${{ github.sha }}\`"
+            echo "- image id: \`$EQUIV_IMAGE_ID\`"
+            echo "- sha256: \`$(cut -d' ' -f1 equiv-guest.elf.sha256)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # TO PIN: actions/upload-artifact v4
+      - name: Upload the guest binary, its sha256 file and the build info
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: equiv-guest
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------------------------------------------------------------
+  # equiv-prove (the verifier of Alice's equivalence receipt) for Windows and macOS: built around the guest of the equiv-guest job
+  # (EQUIV_PREBUILT_GUEST_ELF), with no Docker and no guest toolchain. The build itself recomputes the guest's ImageID and fails unless it is
+  # the pinned one; this job also checks the guest's sha256 file first and `equiv-prove image-id` afterwards. The default (verify-only) build
+  # links no prover. The program and its sha256 file go to the desktop job, which ships them in resources/bin next to swap-cli.
+  # ---------------------------------------------------------------------------------------------------------------------------------
+  equiv-prove:
+    name: equiv-prove (${{ matrix.platform }})
+    needs: equiv-guest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            exe: equiv-prove.exe
+          - os: macos-latest
+            platform: macos-aarch64
+            target: aarch64-apple-darwin
+            exe: equiv-prove
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      EQUIV_IMAGE_ID: 3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Git settings (keep LF, allow long paths)
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      # TO PIN: actions/checkout v4 (same pin as above)
+      - name: Check out this repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "${{ matrix.target }}"
+          rustc -vV
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$host" != "${{ matrix.target }}" ]; then
+            echo "::error::the compiler's host is $host, expected ${{ matrix.target }}"
+            exit 1
+          fi
+
+      # TO PIN: actions/download-artifact v4. The guest binary of THIS run's equiv-guest job.
+      - name: Download this run's guest binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: equiv-guest
+          path: equiv-guest-dist
+
+      - name: Check the guest binary against its sha256 file
+        working-directory: equiv-guest-dist
+        run: |
+          want="$(cut -d' ' -f1 equiv-guest.elf.sha256 | tr 'A-F' 'a-f')"
+          if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum equiv-guest.elf | cut -d' ' -f1)"; else got="$(shasum -a 256 equiv-guest.elf | cut -d' ' -f1)"; fi
+          echo "sha256 of the guest binary: $got"
+          if ! printf '%s' "$want" | grep -qE '^[0-9a-f]{64}$' || [ "$got" != "$want" ]; then
+            echo "::error::equiv-guest.elf hashes to $got, its sha256 file says $want"
+            exit 1
+          fi
+
+      # The build recomputes the ImageID of the guest binary and panics unless it is the pinned one (equiv/zkvm/methods/build.rs).
+      - name: Build equiv-prove (release, verify only) around the prebuilt guest
+        env:
+          EQUIV_PREBUILT_GUEST_ELF: ${{ github.workspace }}/equiv-guest-dist/equiv-guest.elf
+        run: cargo build --release --locked --manifest-path equiv/zkvm/Cargo.toml -p equiv-host
+
+      - name: The program's ImageID is the pinned one
+        env:
+          EXE: ${{ matrix.exe }}
+        run: |
+          got="$(equiv/zkvm/target/release/$EXE image-id | tr -d '\r')"
+          echo "equiv-prove image-id: $got"
+          if [ "$got" != "$EQUIV_IMAGE_ID" ]; then
+            echo "::error::equiv-prove has ImageID $got, the pinned EQUIV_IMAGE_ID is $EQUIV_IMAGE_ID"
+            exit 1
+          fi
+
+      - name: Collect the program and print its sha256
+        env:
+          EXE: ${{ matrix.exe }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir dist
+          cp "equiv/zkvm/target/release/$EXE" "dist/$EXE"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$EXE" > "$EXE.sha256"
+          else
+            shasum -a 256 "$EXE" > "$EXE.sha256"
+          fi
+          {
+            echo "platform: $PLATFORM"
+            echo "commit: ${{ github.sha }}"
+            echo "run: ${{ github.run_id }} attempt ${{ github.run_attempt }}"
+            echo "rustc: $(rustc -V)"
+            echo "equiv image id: $EQUIV_IMAGE_ID"
+            echo "guest sha256: $(cut -d' ' -f1 ../equiv-guest-dist/equiv-guest.elf.sha256)"
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt "$EXE.sha256"
+          {
+            echo "### equiv-prove $PLATFORM"
+            echo ""
+            echo "- commit: \`${{ github.sha }}\`"
+            echo "- sha256: \`$(cut -d' ' -f1 "$EXE.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # TO PIN: actions/upload-artifact v4
+      - name: Upload the program, its sha256 file and the build info
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: equiv-prove-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------------------------------------------------------------
   # Step 4.8: the desktop program. One installer per platform, built from this commit only: Windows x64 (NSIS, installed for the current
   # user, no administrator rights) and macOS Apple Silicon (a disk image). Neither is signed or notarized. The program ships this run's
   # swap-cli, the compiled contracts from the eth job (whose code hash is compared with the constants compiled into swap-cli), and the
@@ -353,11 +567,11 @@ jobs:
   # ---------------------------------------------------------------------------------------------------------------------------------
   desktop:
     name: desktop program (${{ matrix.platform }})
-    needs: [swap-cli, eth]
-    # Each platform goes ahead on its own: a swap-cli job of another platform that failed or never got a machine (macOS runners are
-    # sometimes not available at all) does not hold this one back. Safe, because a platform's swap-cli artifact is uploaded only when
-    # every step of that platform's swap-cli job passed, and this job downloads its own platform's artifact or fails. The eth job is
-    # still required.
+    needs: [swap-cli, eth, equiv-prove]
+    # Each platform goes ahead on its own: a swap-cli or equiv-prove job of another platform that failed or never got a machine (macOS
+    # runners are sometimes not available at all) does not hold this one back. Safe, because a platform's swap-cli and equiv-prove artifacts
+    # are uploaded only when every step of that platform's job passed, and this job downloads its own platform's artifacts or fails. The
+    # eth job is still required.
     if: ${{ !cancelled() && needs.eth.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -442,6 +656,14 @@ jobs:
           name: swap-cli-${{ matrix.platform }}
           path: swap-cli-dist
 
+      # TO PIN: actions/download-artifact v4. The equiv-prove artifact of THIS run (uploaded by the equiv-prove job): the verifier program and
+      # its .sha256 file. stage.js refuses it unless it is the one that file names.
+      - name: Download this run's equiv-prove
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: equiv-prove-${{ matrix.platform }}
+          path: equiv-prove-dist
+
       - name: Check the runtime lock file against eth/package-lock.json
         run: node desktop/scripts/make-runtime-lock.js --check
 
@@ -463,7 +685,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Stage the program (desktop/stage, desktop/stage-bin)
-        run: node desktop/scripts/stage.js stage --repo . --out desktop/stage --bin-out desktop/stage-bin --swap-cli-dir swap-cli-dist --platform "${{ matrix.stage_platform }}"
+        run: node desktop/scripts/stage.js stage --repo . --out desktop/stage --bin-out desktop/stage-bin --swap-cli-dir swap-cli-dist --equiv-prove-dir equiv-prove-dist --platform "${{ matrix.stage_platform }}"
 
       # ethers and its packages, from the lock made offline: the same versions and integrity hashes as eth/package-lock.json.
       - name: Install the runtime packages in the stage (npm ci --omit=dev --ignore-scripts)
@@ -773,8 +995,8 @@ jobs:
         run: |
           # A thrown error becomes an annotation, readable without a login.
           trap { Write-Host "::error::$($_.Exception.Message)"; break }
-          node desktop/scripts/startup-check.js parity --electron $env:EXE --live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\eth\scripts\live.js") --sol-live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\sol\scripts\live.js") --btc-live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\btc\scripts\live.js")
-          if ($LASTEXITCODE -ne 0) { throw "live.js (Ethereum, Solana, Bitcoin) gave other answers under the program's binary than under Node (startup-check.js parity, see the log)" }
+          node desktop/scripts/startup-check.js parity --electron $env:EXE --live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\eth\scripts\live.js") --sol-live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\sol\scripts\live.js") --btc-live-js (Join-Path $env:INSTALL_DIR "resources\app.asar.unpacked\btc\scripts\live.js") --equiv-prove (Join-Path $env:INSTALL_DIR "resources\bin\equiv-prove.exe")
+          if ($LASTEXITCODE -ne 0) { throw "live.js (Ethereum, Solana, Bitcoin) gave other answers under the program's binary than under Node, or equiv-prove did not print the pinned ImageID (startup-check.js parity, see the log)" }
 
       # A run folder planted under the data folder must survive the uninstall. The uninstaller copies itself and finishes after it returns,
       # so the program file is waited for.
@@ -888,4 +1110,4 @@ jobs:
       - name: live.js under the program's binary and under Node must agree (macOS)
         if: runner.os == 'macOS'
         shell: bash
-        run: node desktop/scripts/startup-check.js parity --electron "$APP/Contents/MacOS/No1d Swap" --live-js "$APP/Contents/Resources/app.asar.unpacked/eth/scripts/live.js" --sol-live-js "$APP/Contents/Resources/app.asar.unpacked/sol/scripts/live.js" --btc-live-js "$APP/Contents/Resources/app.asar.unpacked/btc/scripts/live.js"
+        run: node desktop/scripts/startup-check.js parity --electron "$APP/Contents/MacOS/No1d Swap" --live-js "$APP/Contents/Resources/app.asar.unpacked/eth/scripts/live.js" --sol-live-js "$APP/Contents/Resources/app.asar.unpacked/sol/scripts/live.js" --btc-live-js "$APP/Contents/Resources/app.asar.unpacked/btc/scripts/live.js" --equiv-prove "$APP/Contents/Resources/bin/equiv-prove"
