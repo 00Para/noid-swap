@@ -1913,6 +1913,7 @@
       state.roleChosen = true;
     }
     if (window.NoidBoard) window.NoidBoard.init({ el, nowS, clock, hm: (u) => (typeof u === "number" ? new Date(u * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "—"), fmtDur, state, reload: load, rerender: () => { state.lastSig = null; render(); } });
+    if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render(); } });
       const foot = $("foot-note");
