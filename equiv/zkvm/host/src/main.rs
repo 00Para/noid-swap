@@ -29,14 +29,6 @@ use equiv_methods::EQUIV_GUEST_ID;
 use equiv_portable as p;
 use risc0_zkvm::{sha::Digest, InnerReceipt, Receipt};
 
-// risc0-zkvm-platform's deprecated `sys_alloc_words` references `extern "C" fn sys_alloc_aligned`
-// even on host builds without `export-syscalls`; MSVC's linker requires the symbol to resolve.
-#[cfg(target_env = "msvc")]
-#[no_mangle]
-pub extern "C" fn sys_alloc_aligned(_bytes: usize, _align: usize) -> *mut u8 {
-    unreachable!("sys_alloc_aligned called outside of target_os = zkvm")
-}
-
 fn die(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(2);
