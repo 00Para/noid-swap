@@ -396,10 +396,20 @@ test("5. Solana v3 cross-checked invite, Mainnet fail-closed, Devnet USDT refusa
   });
   assert.equal(ob.parseOrderEvent(evWithEthInv, { now: NOW, minPowBits: 4 }).ok, true);
 
-  // [MEDIUM-10] Solana Mainnet MUST fail closed unconditionally (even when opts.pinnedPrograms.mainnet is supplied!).
+  // [MEDIUM-10] Solana Mainnet uses the compiled immutable pin and rejects any caller opts.pinnedPrograms.mainnet override!
   for (const asset of ["SOL", "USDT", "USDC"]) {
+    const okPreview = ob.previewOrder({
+      side: "buy-noid",
+      chain: "sol",
+      network: "mainnet",
+      asset,
+      noid_micro: "10000000",
+      quote_units: "10000000",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: SOL_MAKER_BOB,
+    });
+    assert.equal(okPreview.asset, asset);
     for (const overrideOpts of [
-      {},
       { pinnedPrograms: { mainnet: SOL_PROGRAM_MAINNET_TEST } },
       { pinnedPrograms: { mainnet: solInv.SYSTEM_PROGRAM_ID_B58 } },
     ]) {
@@ -418,7 +428,7 @@ test("5. Solana v3 cross-checked invite, Mainnet fail-closed, Devnet USDT refusa
             },
             overrideOpts,
           ),
-        (e) => e instanceof ob.OrderbookError && e.code === "MAINNET_NOT_DEPLOYED",
+        (e) => e instanceof ob.OrderbookError && e.code === "MAINNET_PIN_OVERRIDE_FORBIDDEN",
       );
     }
   }
@@ -1525,10 +1535,11 @@ test("13. [MEDIUM-10] & [MEDIUM-11] pinnedPrograms rejected in build params, Sol
         },
         { pinnedPrograms: { mainnet: SOL_PROGRAM_MAINNET_TEST } },
       ),
-    (e) => e instanceof ob.OrderbookError && e.code === "MAINNET_NOT_DEPLOYED",
+    (e) => e instanceof ob.OrderbookError && e.code === "MAINNET_PIN_OVERRIDE_FORBIDDEN",
   );
 
-  // Even a manually signed raw Solana Mainnet order event fails parseOrderEvent even with pinnedPrograms.mainnet!
+  // Even a manually signed raw Solana Mainnet order event rejects caller pinnedPrograms.mainnet overrides,
+  // while accepting without override using the compiled immutable Mainnet program pin.
   const rawSolMain = buildSignedRaw(
     sk,
     {
@@ -1553,13 +1564,15 @@ test("13. [MEDIUM-10] & [MEDIUM-11] pinnedPrograms rejected in build params, Sol
     },
     4,
   );
-  const parsedMain = ob.parseOrderEvent(rawSolMain, {
+  const parsedMainOverride = ob.parseOrderEvent(rawSolMain, {
     now: NOW,
     minPowBits: 4,
     pinnedPrograms: { mainnet: SOL_PROGRAM_MAINNET_TEST },
   });
-  assert.equal(parsedMain.ok, false);
-  assert.match(parsedMain.reason, /Solana Mainnet is disabled/i);
+  assert.equal(parsedMainOverride.ok, false);
+  assert.match(parsedMainOverride.reason, /overrides are forbidden on Solana Mainnet/i);
+  const parsedMainOk = ob.parseOrderEvent(rawSolMain, { now: NOW, minPowBits: 4 });
+  assert.equal(parsedMainOk.ok, true, parsedMainOk.reason);
 
   // [MEDIUM-11]: NaN, Infinity, future timestamps, and huge string DoS rejected in refPriceFromMarketRef.
   const goodRef = {

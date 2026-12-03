@@ -163,9 +163,9 @@ const SOL_GENESIS_HASHES = nullProtoMap({
   localnet: null,
 });
 
-// Fail-closed program pins: mainnet is strictly `null` until deployed, verified immutable, and pinned.
+// Program pins: mainnet is pinned to the live immutable Mainnet-Beta HTLC program (`--final`, dual-RPC ELF-verified).
 const SOL_PINNED_PROGRAMS = nullProtoMap({
-  mainnet: null,
+  mainnet: "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW",
   devnet: null,
   localnet: null,
 });

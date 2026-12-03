@@ -139,7 +139,19 @@ Deployed and verified live on public Solana Devnet (`https://api.devnet.solana.c
   - Scenario 1 `Close`: `3xcAwTFBukBCG6qfJoSKvD88JRA8mCetCGos1DDBF8bCdiVGrtGysGiwubC27tbn3JxkTpvGyJymuVMGgcqkpRni` (slot `528675888`, `3,432` total CU / `3,282` program CU; `916,700` lamports reclaimed)
   - Scenario 2 `InitLock` (`2.000000 USDC`): `5Bm8GHr9p9UzRbVaFJmrSn5BjJgyuV3pb5fvmACibBjzdtkb2BuMwf5sMYCU4DUD99Ysfu6tvxDA4rPESjnjd9Vh` (slot `528675940`, `13,974` total CU / `13,824` program CU)
   - Scenario 2 `Refund --and-close`: `vRzcLujvAY6dqZBooAKe1VX7r76vpqdgicVSLWeQPoPJ99NWtKWGpa6YH1ecWbMxbUfeJW6juQYCDS63gqR7Cro` (slot `528676148`, `13,177` total CU / `9,555` program CU; `2.000000 USDC` returned + both `vault_pda` and `escrow_pda` closed; exact `0` stranded rent across all 4 Bob transactions: `21,012` lamports total fees only)
-- **Mainnet-Beta status:** `SOL_MAINNET.pinned_program_id` intentionally remains `None` (fail-closed) until Mainnet-Beta deployment & `--final` revocation.
+- **Mainnet-Beta status:** Deployed, permanently finalized (`--final`, `upgradeAuthority: null`), dual-RPC ELF-verified, and pinned across `swap-cli/src/sol_params.rs`, `ui/app/lib/sol-invitation.js`, and `sol/src/codec.js`.
+
+### Verified Live Public Mainnet-Beta Deployment Record
+
+Deployed and verified live on public Solana Mainnet-Beta (`https://api.mainnet-beta.solana.com` + `https://solana-rpc.publicnode.com`, genesis `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`):
+
+- **Immutable Mainnet Program ID:** `28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW`
+- **ProgramData Account:** `BFSTZ4PMsbLqsaZj9qSJbT1PZ25EewmjBiP2WWM1BXZP`
+- **Upgrade Authority:** `null` (permanently revoked via `--final`, verified at `finalized` commitment by both `pin-program.js` and `live.js check-program` across two independent RPCs)
+- **Binary:** `sol/program/target/deploy/sol_htlc_program.so` (`default` Mainnet features, sBPF `v3`, `111,512` bytes, `trailingZeroPaddingBytes: 0`)
+- **Verified On-Chain ELF SHA-256:** `3d3b27cf4aa444ff6ee8fd72acc945c64db22e716c18372ad2044f7867f37274`
+- **Deploy Signature:** `42TKpxruEUdG8vRL3NYwxE3H5rUANCivKCJ6Y5TnDxhfAWYPJTrS7J6nfzerZ4eNa4DkrGKt7pEYQap5cVLTeUeJ` (slot `476778380`)
+- **Finalize (`--final`) Signature:** `qXvDuRHpQBTmEeBGQSYvnbwTgCc4yLkNG4PmgubL96hsDW2tT8s86qyzHE8q1zpZ6SofXysCrDrAUomFBKxgcyb` (slot `476778671`)
 
 ---
 

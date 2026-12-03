@@ -302,7 +302,7 @@ pub struct SolGates {
 }
 
 /// Mainnet Solana profile (~4h34m nominal Parano1d deadline, immutable program required,
-/// FAIL-CLOSED until `pinned_program_id` is deployed and pinned).
+/// pinned to live immutable Mainnet-Beta HTLC program `28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW`).
 pub const SOL_MAINNET: SolGates = SolGates {
     name: SolProfileName::SolMainnet,
     cluster: SolCluster::Mainnet,
@@ -326,7 +326,12 @@ pub const SOL_MAINNET: SolGates = SolGates {
     d_offset: 548,
     requires_second_node: true,
     requires_immutable_program: true,
-    pinned_program_id: None, // FAIL-CLOSED until deployed & pinned!
+    pinned_program_id: Some([
+        0x10, 0xe2, 0x24, 0x58, 0xa1, 0xcd, 0x18, 0xfc,
+        0x4b, 0xfd, 0x7a, 0xdb, 0x2c, 0x5d, 0x88, 0xfc,
+        0xab, 0x70, 0x0b, 0xa4, 0x08, 0x83, 0x1d, 0x46,
+        0x9b, 0x08, 0x61, 0xe7, 0x2d, 0x9e, 0xbd, 0x69,
+    ]),
     max_noid_micro: 500_000_000,
     max_sol_lamports: 25_000_000_000,
     max_spl_units: 2_500_000_000,
@@ -883,7 +888,10 @@ mod tests {
         assert_eq!(SOL_MAINNET.d_offset, 548);
         assert!(SOL_MAINNET.requires_second_node);
         assert!(SOL_MAINNET.requires_immutable_program);
-        assert_eq!(SOL_MAINNET.pinned_program_id, None);
+        assert_eq!(
+            SOL_MAINNET.pinned_program_id.map(|pk| crate::solkey::pubkey_b58(&pk)),
+            Some("28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW".to_string())
+        );
 
         assert_eq!(SOL_DEVNET.b_post(), 34);
         assert_eq!(SOL_DEVNET.rhs_i1(SOL_DEVNET.w_a_s), 99);
@@ -1045,12 +1053,14 @@ mod tests {
             Err(SolGateError::SolAmountAboveCap { .. })
         ));
 
-        // Mainnet program ID fails closed while unpinned
+        // Mainnet program ID accepts ONLY the pinned immutable program ID, refusing any other ID
+        let pinned = SOL_MAINNET.pinned_program_id.expect("mainnet program ID pinned");
+        assert!(SOL_MAINNET.check_program_id(&pinned).is_ok());
         let fake_prog = [0x42u8; 32];
-        assert_eq!(
+        assert!(matches!(
             SOL_MAINNET.check_program_id(&fake_prog),
-            Err(SolGateError::MainnetProgramNotPinned)
-        );
+            Err(SolGateError::ProgramIdMismatch { .. })
+        ));
         // Devnet/Rehearsal allow non-reserved program IDs, reject reserved ones
         assert!(SOL_DEVNET.check_program_id(&fake_prog).is_ok());
         assert!(matches!(

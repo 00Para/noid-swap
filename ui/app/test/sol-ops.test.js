@@ -143,11 +143,11 @@ function makeFakeSpawnChild({ code = 0, stdout = "", stderr = "", signal = null,
   return child;
 }
 
-test("constants and metadata match spec and keep SOL_PINNED_PROGRAMS.mainnet === null", () => {
+test("constants and metadata match spec and pin SOL_PINNED_PROGRAMS.mainnet", () => {
   assert.equal(solOps.DEVNET_SUGGESTED_PROGRAM_ID, "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU");
   assert.deepEqual(solOps.SOL_PROFILES, ["sol-devnet", "sol-rehearsal", "sol-mainnet"]);
   assert.deepEqual(solOps.SOL_ASSETS, ["sol", "usdc", "usdt"]);
-  assert.equal(solInv.SOL_PINNED_PROGRAMS.mainnet, null);
+  assert.equal(solInv.SOL_PINNED_PROGRAMS.mainnet, "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW");
 });
 
 test("containSolSwapPath validates filenames, normalizes id, and blocks traversal/symlinks/size", (t) => {
@@ -323,11 +323,19 @@ test("parseDecimalToUnits & formatUnits use exact BigInt math and reject floats/
   }
 });
 
-test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USDT on Devnet/Rehearsal, custom/Token-2022 mints, and Mainnet single-RPC", async (t) => {
+test("Mainnet pin & policy checks enforce pinned Mainnet program everywhere, USDT on Devnet/Rehearsal, custom/Token-2022 mints, and Mainnet single-RPC", async (t) => {
   const root = makeTempSolDir(t);
 
-  // Even when a caller supplies an arbitrary programId, sol-mainnet MUST FAIL CLOSED.
-  assert.throws(() => solOps.assertMainnetFailClosed("sol-mainnet"), (e) => e.code === "MAINNET_NOT_DEPLOYED" && e.status === 409);
+  // Mainnet is now pinned, so assertMainnetFailClosed passes and pinned program resolves cleanly,
+  // while any non-pinned Mainnet program ID is strictly refused!
+  assert.doesNotThrow(() => solOps.assertMainnetFailClosed("sol-mainnet"));
+  const mainPol = solOps.resolveSolPolicy({
+    profile: "sol-mainnet",
+    asset: "sol",
+    programId: solInv.SOL_PINNED_PROGRAMS.mainnet,
+  });
+  assert.equal(mainPol.programId, solInv.SOL_PINNED_PROGRAMS.mainnet);
+
   assert.throws(
     () =>
       solOps.resolveSolPolicy({
@@ -335,7 +343,7 @@ test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USD
         asset: "sol",
         programId: solOps.DEVNET_SUGGESTED_PROGRAM_ID,
       }),
-    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+    /pinned|program/i
   );
   assert.throws(
     () =>
@@ -348,8 +356,20 @@ test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USD
         bob_noid: BOB_NOID,
         bob_sol: TEST_BOB_SOL,
       }),
-    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+    /pinned|program/i
   );
+  const mainInv = solOps.buildAndEncodeSolInvitation({
+    profile: "sol-mainnet",
+    asset: "usdt",
+    program: solInv.SOL_PINNED_PROGRAMS.mainnet,
+    noid_micronoid: "10000000",
+    sol_amount_units: "10000000",
+    bob_noid: BOB_NOID,
+    bob_sol: TEST_BOB_SOL,
+  });
+  assert.equal(mainInv.ok, true);
+  assert.equal(mainInv.fields.program, solInv.SOL_PINNED_PROGRAMS.mainnet);
+
   await assert.rejects(
     () =>
       solOps.keygenAndCreateSwap(
@@ -370,7 +390,7 @@ test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USD
         },
         { passphrase: PASSPHRASE }
       ),
-    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+    /pinned|program/i
   );
   await assert.rejects(
     () =>
@@ -380,27 +400,31 @@ test("fail-closed Mainnet & policy checks block unpinned Mainnet everywhere, USD
         rpc: "https://rpc1.example",
         rpc2: "https://rpc2.example",
       }),
-    (e) => e.code === "MAINNET_NOT_DEPLOYED"
+    /pinned|program/i
   );
 
-  // Even if a crafted sol-mainnet swap file exists on disk, selftest/intent/tick/status/action/claim_noid fail closed.
-  const mainSwapPath = path.join(root, "m1.sol.json");
-  fs.writeFileSync(
-    mainSwapPath,
-    JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-mainnet", asset: "sol" })),
-    "utf8"
+  // Mainnet single-RPC and plain http:// are still strictly refused.
+  await assert.rejects(
+    () =>
+      solOps.runSolCheckProgram({
+        profile: "sol-mainnet",
+        programId: solInv.SOL_PINNED_PROGRAMS.mainnet,
+        rpc: "https://rpc1.example",
+        allowSingleRpc: true,
+      }),
+    /single|rpc/i
   );
-  for (const fn of [
-    () => solOps.runSolSelftest({ solDir: root, id: "m1", callHeight: 1000 }),
-    () => solOps.runSolIntentSet({ solDir: root, id: "m1", kind: "lock_sol", lockId: HEX64_A, escrowPda: TEST_ESCROW_PDA, timelock: 1735086400 }),
-    () => solOps.runSolIntentClear({ solDir: root, id: "m1" }),
-    () => solOps.runSolStatus({ solDir: root, id: "m1", rpc: "https://a.example", rpc2: "https://b.example" }),
-    () => solOps.runSolTick({ solDir: root, id: "m1", noidRpc: "https://a.example", noidRpc2: "https://b.example", solRpc: "https://c.example", solRpc2: "https://d.example" }),
-    () => solOps.runSolHtlcAction({ solDir: root, id: "m1", action: "lock", rpc: "https://a.example", rpc2: "https://b.example" }, { passphrase: PASSPHRASE }),
-    () => solOps.runSolClaimNoid({ solDir: root, id: "m1", noidRpc: "https://a.example", noidRpc2: "https://b.example" }),
-  ]) {
-    await assert.rejects(fn, (e) => e.code === "MAINNET_NOT_DEPLOYED");
-  }
+  await assert.rejects(
+    () =>
+      solOps.runSolCheckProgram({
+        profile: "sol-mainnet",
+        programId: solInv.SOL_PINNED_PROGRAMS.mainnet,
+        rpc: "http://rpc1.example",
+        rpc2: "https://rpc2.example",
+        allowPlainHttp: true,
+      }),
+    /http/i
+  );
 
   // Devnet & Rehearsal USDT refused
   assert.throws(() => solOps.resolveSolPolicy({ profile: "sol-devnet", asset: "usdt" }), /USDT/i);
@@ -1360,8 +1384,8 @@ test("getCapabilities reports mainnetBlocked, devnetSuggestedProgramId, freeze w
   const missingDir = path.join(os.tmpdir(), `does-not-exist-sol-${process.pid}`);
   const capsMissing = solOps.getCapabilities(missingDir);
   assert.equal(capsMissing.ok, true);
-  assert.equal(capsMissing.mainnetPinned, false);
-  assert.equal(capsMissing.mainnetBlocked, true);
+  assert.equal(capsMissing.mainnetPinned, true);
+  assert.equal(capsMissing.mainnetBlocked, false);
   assert.equal(capsMissing.devnetSuggestedProgramId, solOps.DEVNET_SUGGESTED_PROGRAM_ID);
   assert.equal(capsMissing.solDirExists, false);
   assert.deepEqual(capsMissing.swaps, []);

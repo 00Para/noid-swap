@@ -148,9 +148,10 @@ test("2. Exact constant parity with swap-cli/src/sol_params.rs, sol/htlc/src/con
     assert.equal(solInv.SOL_ASSET_SPECS[net].USDC.decimals, 6);
   }
 
-  // Mainnet pinned_program_id: None in sol_params.rs
-  assert.match(solParamsRs, /pub const SOL_MAINNET:[\s\S]*?pinned_program_id:\s*None,/);
-  assert.equal(solInv.SOL_PINNED_PROGRAMS.mainnet, null);
+  // Mainnet pinned_program_id in sol_params.rs matches SOL_PINNED_PROGRAMS.mainnet and sol/src/codec.js
+  assert.match(solParamsRs, /pub const SOL_MAINNET:[\s\S]*?pinned_program_id:\s*Some\(\[/);
+  assert.equal(solInv.SOL_PINNED_PROGRAMS.mainnet, "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW");
+  assert.equal(solInv.SOL_PINNED_PROGRAMS.mainnet, solCodec.MAINNET_HTLC_PROGRAM_ID_B58);
   assert.equal(solInv.SOL_PINNED_PROGRAMS.devnet, null);
   assert.equal(solInv.SOL_PINNED_PROGRAMS.localnet, null);
 
@@ -567,32 +568,45 @@ test("9. Mainnet v:3 (SOL, USDT, USDC) refused unconditionally while pinnedProgr
   const hostileOpts = { pinnedPrograms: { mainnet: TEST_PROGRAM_ID } };
 
   for (const c of mainnetCases) {
-    const raw = makeRawInvite({ network: "mainnet", ...c });
-    const json = JSON.stringify(raw);
-    const code = wrapEnvelope(json);
+    // Wrong program ID on mainnet MUST be rejected even with hostile pinnedPrograms override.
+    const rawWrong = makeRawInvite({ network: "mainnet", ...c });
+    const jsonWrong = JSON.stringify(rawWrong);
+    const codeWrong = wrapEnvelope(jsonWrong);
 
     assert.throws(
       () => solInv.buildSolInvitation({ network: "mainnet", program: TEST_PROGRAM_ID, noid_micronoid: "10000000", bob_noid: BOB_NOID, bob_sol: TEST_BOB_SOL, ...c }),
-      /Solana mainnet HTLC program is not yet deployed/i
+      /does not match the pinned mainnet program ID/i
     );
     assert.throws(
       () => solInv.buildSolInvitation({ network: "mainnet", program: TEST_PROGRAM_ID, noid_micronoid: "10000000", bob_noid: BOB_NOID, bob_sol: TEST_BOB_SOL, ...c }, hostileOpts),
-      /Solana mainnet HTLC program is not yet deployed/i
+      /does not match the pinned mainnet program ID/i
     );
-    assert.throws(() => solInv.encodeSolInvite(raw), /Solana mainnet HTLC program is not yet deployed/i);
-    assert.throws(() => solInv.encodeSolInvite(raw, hostileOpts), /Solana mainnet HTLC program is not yet deployed/i);
+    assert.throws(() => solInv.encodeSolInvite(rawWrong), /does not match the pinned mainnet program ID/i);
+    assert.throws(() => solInv.encodeSolInvite(rawWrong, hostileOpts), /does not match the pinned mainnet program ID/i);
 
     for (const opts of [undefined, hostileOpts]) {
-      const rJson = solInv.parseSolInvitationJson(json, opts);
+      const rJson = solInv.parseSolInvitationJson(jsonWrong, opts);
       assert.equal(rJson.ok, false);
-      assert.equal(rJson.code, "MAINNET_NOT_DEPLOYED");
-      assert.match(rJson.why, /Solana mainnet HTLC program is not yet deployed/i);
+      assert.equal(rJson.code, "PROGRAM_PIN_MISMATCH");
 
-      const rCode = solInv.decodeSolInvite(code, opts);
+      const rCode = solInv.decodeSolInvite(codeWrong, opts);
       assert.equal(rCode.ok, false);
-      assert.equal(rCode.code, "MAINNET_NOT_DEPLOYED");
-      assert.match(rCode.why, /Solana mainnet HTLC program is not yet deployed/i);
+      assert.equal(rCode.code, "PROGRAM_PIN_MISMATCH");
     }
+
+    // Exact pinned mainnet program ID encodes & decodes cleanly.
+    const built = solInv.buildSolInvitation({
+      network: "mainnet",
+      program: solInv.SOL_PINNED_PROGRAMS.mainnet,
+      noid_micronoid: "10000000",
+      bob_noid: BOB_NOID,
+      bob_sol: TEST_BOB_SOL,
+      ...c,
+    });
+    const encoded = solInv.encodeSolInvite(built);
+    const decoded = solInv.decodeSolInvite(encoded);
+    assert.equal(decoded.ok, true, decoded.why);
+    assert.equal(decoded.fields.program, solInv.SOL_PINNED_PROGRAMS.mainnet);
   }
 });
 

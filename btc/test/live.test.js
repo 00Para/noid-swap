@@ -3346,5 +3346,5 @@ test('M3 allowMainnetForTest has no route from the CLI, the environment, esplora
   assert.equal([...imageBytes[1].matchAll(/0x([0-9a-f]{2})/g)].map((m) => m[1]).join(''), '3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027');
   const solMainnet = /pub const SOL_MAINNET: [A-Za-z]+ = [A-Za-z]+ \{([\s\S]*?)\n\};/.exec(read('..', 'swap-cli', 'src', 'sol_params.rs'));
   assert.ok(solMainnet, 'SOL_MAINNET found');
-  assert.match(solMainnet[1], /pinned_program_id: None/);
+  assert.match(solMainnet[1], /pinned_program_id: Some\(\[/);
 });

@@ -167,7 +167,11 @@ fn sol_gates_prints_exact_profiles_and_rejects_inapplicable_flags() {
         assert_eq!(v["d_offset"], expected_d_offset);
         assert_eq!(v["rhs_i1"], expected_rhs);
         assert_eq!(v["requires_immutable_program"], expected_immut);
-        assert_eq!(v["pinned_program_id"], Value::Null);
+        if profile == "sol-mainnet" {
+            assert_eq!(v["pinned_program_id"], "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW");
+        } else {
+            assert_eq!(v["pinned_program_id"], Value::Null);
+        }
     }
 
     // LOW-6: inapplicable flags fail loudly!
@@ -232,7 +236,7 @@ fn sol_cli_full_lifecycle_alice_bob_keys_secret_intent_and_tick() {
         &alice_home,
     );
     assert!(!ok);
-    assert!(stderr.contains("FAIL-CLOSED"), "{stderr}");
+    assert!(stderr.contains("does not match pinned Solana HTLC program ID"), "{stderr}");
 
     // 2. Devnet USDT fails closed
     let (ok, _, stderr) = run_cli(
@@ -2590,7 +2594,7 @@ fn sol_tick_primary_failover_url_scrubbing_and_mainnet_fail_closed_checks() {
         &fx.bob_home,
     );
     assert!(!ok_mn);
-    assert!(err_mn.contains("FAIL-CLOSED"), "{err_mn}");
+    assert!(err_mn.contains("does not match pinned Solana HTLC program ID"), "{err_mn}");
 
     // Engine-level SolMainnet verification with `primary Parano1d RPC failed` + `single_node_ok: false`
     mainnet_bob.phase = SolPhase::NoidFunded;
@@ -3923,6 +3927,7 @@ fn sol_tick_pending_lock_sol_dual_issue_stays_noid_funded_and_genesis_hash_overr
     .unwrap();
     mainnet_bob.public.sol.profile = SolProfileName::SolMainnet;
     mainnet_bob.public.deadline_height = m_deadline;
+    mainnet_bob.public.sol.program_id = "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW".into();
     mainnet_bob.public.w_a_s = m_gates.w_a_s;
     mainnet_bob.public.lock_by_height = m_gates.lock_by_height(m_deadline, m_gates.w_a_s);
     mainnet_bob.public.opening_hex = hex::encode(m_opening.to_bytes().unwrap());
@@ -3948,9 +3953,9 @@ fn sol_tick_pending_lock_sol_dual_issue_stays_noid_funded_and_genesis_hash_overr
     assert!(!ok_m_gh);
     assert!(
         !err_m_gh.contains("127.0.0.1")
-            && (err_m_gh.contains(
+            && err_m_gh.contains(
                 "--sol-genesis-hash is forbidden on sol-mainnet: Mainnet genesis hash is strictly pinned",
-            ) || err_m_gh.contains("FAIL-CLOSED")),
+            ),
         "{err_m_gh}"
     );
 

@@ -599,7 +599,7 @@ test("program mode: POST /api/invitation/parse supports ETH v1/v2 & Solana v3, s
   const solMainnetRes = await api("POST", "/api/invitation/parse", { code: solMainnetJson });
   assert.equal(solMainnetRes.status, 422);
   assert.equal(solMainnetRes.body.chain, "solana");
-  assert.equal(solMainnetRes.body.mainnetBlocked, true);
+  assert.equal(solMainnetRes.body.code, "PROGRAM_PIN_MISMATCH");
 
   // Vault locked blocks Alice create (409), allows read-only /api/sol/state
   env.vaultState.ready = false;
@@ -984,17 +984,18 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.match(page.text("sol-freeze-banner"), /Circle/i);
   assert.equal(page.byId("sol-create-bob-sender").value, TEST_BOB_SOL);
 
-  // Devnet disables USDT option; Mainnet renders fail-closed banner & disables create/encode/check/single-rpc
+  // Devnet disables USDT option; Mainnet auto-fills pinned program ID, keeps single-RPC disabled, and enables create/encode/check
   const usdtOpt = page.byId("sol-asset-select").children.find((o) => o.attrs.value === "usdt");
   assert.equal(usdtOpt.disabled, true);
 
   page.byId("sol-profile-select").value = "sol-mainnet";
   await page.byId("sol-profile-select").fire("change");
-  assert.ok(page.byId("sol-mainnet-banner"), "Mainnet fail-closed banner must appear");
+  assert.equal(page.byId("sol-mainnet-banner"), null, "Mainnet fail-closed banner must be hidden once pinned");
+  assert.equal(page.byId("sol-program-id").value, "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW");
   assert.equal(page.byId("sol-allow-single-rpc").disabled, true);
-  assert.equal(page.byId("sol-inv-encode-btn").disabled, true);
-  assert.equal(page.byId("sol-create-submit").disabled, true);
-  assert.equal(page.byId("sol-check-program-btn").disabled, true);
+  assert.equal(page.byId("sol-inv-encode-btn").disabled, false);
+  assert.equal(page.byId("sol-create-submit").disabled, false);
+  assert.equal(page.byId("sol-check-program-btn").disabled, false);
 
   // Switching back to devnet while asset was usdt reverts asset to sol
   page.byId("sol-asset-select").value = "usdt";
@@ -1202,12 +1203,12 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   assert.equal(afterSt.selectedSwap.clientRSelftestPassed, true);
   assert.equal(afterSt.swaps.find((s) => s.id === "bob-a").clientRSelftestPassed, true, "onSelftest must update ui.swaps entry");
 
-  // H-4: Selecting a sol-mainnet swap disables #sol-selftest-btn
+  // H-4: Selecting a sol-mainnet swap when mainnet is pinned allows #sol-selftest-btn (and keeps blocked state when mainnetBlocked is forced true)
   const swapItems3 = page.byId("sol-swap-list").all((n) => n.tag === "button");
   await swapItems3[2].click(); // main-blocked
   await page.flush();
   assert.equal(page.window.NoidSolPanel.getState().selectedSwapId, "main-blocked");
-  assert.equal(page.byId("sol-selftest-btn").disabled, true, "#sol-selftest-btn must be disabled for Mainnet-blocked swap");
+  assert.equal(page.byId("sol-selftest-btn").disabled, false, "#sol-selftest-btn must be enabled for pinned Mainnet swap");
 });
 
 test("frontend DOM (live-E2E UX polish): unset timelock lock label and Alice optional #sol-tick-lock-id wired to onTick", async (t) => {

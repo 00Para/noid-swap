@@ -1240,7 +1240,7 @@ mod tests {
         let bob_noid = test_addr(0xbb);
         let h = crate::params::TRIAL_START_HEIGHT + 1_000;
 
-        // Mainnet fails closed while pinned_program_id = None
+        // Mainnet rejects any unpinned / wrong program ID and accepts the pinned immutable program ID
         let err = SolSwapPublic::build_alice(
             &secret,
             SolProfileName::SolMainnet,
@@ -1258,7 +1258,25 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("FAIL-CLOSED"), "{err}");
+        assert!(err.contains("does not match pinned Solana HTLC program ID"), "{err}");
+
+        let pinned_mainnet = pubkey_b58(&crate::sol_params::SOL_MAINNET.pinned_program_id.unwrap());
+        let ok_main = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolMainnet,
+            SolAsset::Sol,
+            5_000_000,
+            &pinned_mainnet,
+            &alice_sol,
+            &bob_sol,
+            None,
+            &alice_noid,
+            &bob_noid,
+            10_000_000,
+            10_000,
+            h,
+        );
+        assert!(ok_main.is_ok(), "pinned mainnet program must build cleanly: {:?}", ok_main.err());
 
         // Devnet USDT fails closed
         let err = SolSwapPublic::build_alice(

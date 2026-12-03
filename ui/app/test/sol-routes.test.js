@@ -320,8 +320,8 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
   const state = await reqJson(app, "GET", "/api/sol/state");
   assert.equal(state.status, 200);
   assert.equal(state.body.ok, true);
-  assert.equal(state.body.mainnetPinned, false);
-  assert.equal(state.body.mainnetBlocked, true);
+  assert.equal(state.body.mainnetPinned, true);
+  assert.equal(state.body.mainnetBlocked, false);
   assert.equal(state.body.devnetSuggestedProgramId, solOps.DEVNET_SUGGESTED_PROGRAM_ID);
   assert.equal(state.headers.get("cache-control"), "no-store");
   assert.equal(state.headers.get("x-content-type-options"), "nosniff");
@@ -460,11 +460,11 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
   assert.equal(actClaimNoidDry.status, 200);
   assert.equal(actClaimNoidDry.body.dryRun, true);
 
+  // Mainnet swap file with non-pinned program ID or single-RPC is rejected
   const mainnetAct = await reqJson(app, "POST", "/api/sol/swaps/action", {
-    body: { id: "main1", action: "lock", rpc: "https://a.example", rpc2: "https://b.example" },
+    body: { id: "main1", action: "lock", rpc: "https://a.example", allow_single_rpc: true },
   });
-  assert.equal(mainnetAct.status, 409);
-  assert.equal(mainnetAct.body.code, "MAINNET_NOT_DEPLOYED");
+  assert.equal(mainnetAct.status, 400);
 
   // 11. C-1: POST /api/sol/swaps/intent (clear & set), plus H-3 refund_close & Alice refund_noid confirms
   const intentClear = await reqJson(app, "POST", "/api/sol/swaps/intent", {

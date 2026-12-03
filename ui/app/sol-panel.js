@@ -213,7 +213,8 @@
         ui.config.programId = (ui.capabilities && ui.capabilities.devnetSuggestedProgramId) || DEFAULT_DEVNET_PROGRAM_ID;
       }
     } else if (nextProfile === "sol-mainnet") {
-      ui.config.programId = "";
+      const mainPin = ui.capabilities && ui.capabilities.profiles && ui.capabilities.profiles["sol-mainnet"] && ui.capabilities.profiles["sol-mainnet"].pinnedProgram;
+      ui.config.programId = mainPin || "";
       ui.config.allowSingleRpc = false;
       ui.config.allowPlainHttp = false;
     } else if (prev === "sol-devnet" && ui.config.programId === DEFAULT_DEVNET_PROGRAM_ID) {
@@ -227,7 +228,7 @@
   function applyAssetChange(nextAsset) {
     if (nextAsset === "usdt" && ui.config.profile !== "sol-mainnet") {
       ui.config.asset = "sol";
-      setNotice("warn", "USDT is only supported on sol-mainnet (Mainnet itself remains fail-closed until pinned).");
+      setNotice("warn", "USDT is only supported on sol-mainnet.");
       return;
     }
     ui.config.asset = nextAsset;
@@ -818,7 +819,15 @@
         },
       },
       ...DEFAULT_PROFILES.map((p) => {
-        const label = p === "sol-devnet" ? "Devnet (sol-devnet)" : p === "sol-rehearsal" ? "Rehearsal (sol-rehearsal)" : "Mainnet (sol-mainnet — fail-closed)";
+        const mainnetReady = ui.capabilities && ui.capabilities.mainnetBlocked === false;
+        const label =
+          p === "sol-devnet"
+            ? "Devnet (sol-devnet)"
+            : p === "sol-rehearsal"
+            ? "Rehearsal (sol-rehearsal)"
+            : mainnetReady
+            ? "Mainnet (sol-mainnet)"
+            : "Mainnet (sol-mainnet — fail-closed)";
         return makeEl("option", { value: p, selected: ui.config.profile === p ? true : null, text: label });
       })
     );
@@ -847,13 +856,15 @@
     );
     assetSel.value = ui.config.asset;
 
+    const pinnedMainnetProg =
+      ui.capabilities && ui.capabilities.profiles && ui.capabilities.profiles["sol-mainnet"] && ui.capabilities.profiles["sol-mainnet"].pinnedProgram;
     const progInput = makeEl("input", {
       id: "sol-program-id",
       class: "sol-input",
       type: "text",
       name: "program_id",
       value: ui.config.programId,
-      placeholder: mainnetSelected ? "No pinned Mainnet program ID" : DEFAULT_DEVNET_PROGRAM_ID,
+      placeholder: mainnetSelected ? (pinnedMainnetProg || "No pinned Mainnet program ID") : DEFAULT_DEVNET_PROGRAM_ID,
       oninput: (ev) => {
         ui.config.programId = ev.target.value;
       },
@@ -866,7 +877,7 @@
       type: "text",
       name: "sol_rpc",
       value: ui.config.rpc,
-      placeholder: "https://api.devnet.solana.com",
+      placeholder: mainnetSelected ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com",
       oninput: (ev) => {
         ui.config.rpc = ev.target.value;
       },

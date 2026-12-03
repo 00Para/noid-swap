@@ -334,11 +334,19 @@ fn config_asset_chain_allowlists_and_solana_mainnet_fail_closed() {
     let mut sol_main = sample_config(MakerChain::SolDevnet, MakerAsset::Sol);
     sol_main.markets[0].chain = MakerChain::SolMainnet;
     sol_main.risk.require_dual_rpc = true;
+    // Wrong pinned program ID on sol-mainnet MUST be rejected.
+    sol_main.risk.sol_pinned_program_id = Some("5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU".into());
     let err = sol_main.validate().unwrap_err();
     assert!(
-        err.contains("FAIL-CLOSED") && err.contains("pinned_program_id"),
+        err.contains("does not match compiled SOL_MAINNET pin"),
         "{err}"
     );
+    // Matching compiled SOL_MAINNET pin succeeds cleanly for SOL, USDT, and USDC.
+    sol_main.risk.sol_pinned_program_id = Some("28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW".into());
+    for asset in [MakerAsset::Sol, MakerAsset::Usdt, MakerAsset::Usdc] {
+        sol_main.markets[0].asset = asset;
+        assert!(sol_main.validate().is_ok(), "sol-mainnet {asset} should validate");
+    }
 
     for chain in [MakerChain::SolDevnet, MakerChain::SolRehearsal] {
         let mut cfg = sample_config(MakerChain::EthRehearsal, MakerAsset::Eth);

@@ -371,14 +371,15 @@ test("3. parseMakerQuotesJson & parseMakerQuotesFile: valid round-trip + fail-cl
   fs.writeFileSync(bomPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(doc), "utf8")]));
   assert.equal(obView.parseMakerQuotesFile(bomPath).code, "BOM");
 
-  // Unconditional sol/mainnet refusal (even when pinnedPrograms.mainnet is passed!)
+  // sol/mainnet quotes parse cleanly using compiled immutable pin, while caller pinnedPrograms.mainnet override is refused
   const solMainDoc = makeMakerQuotesDoc({
     quotes: [{ ...doc.quotes[1], network: "mainnet", quote_units: "10000000" }],
   });
-  assert.equal(obView.parseMakerQuotesJson(JSON.stringify(solMainDoc)).code, "MAINNET_NOT_DEPLOYED");
+  const solMainOk = obView.parseMakerQuotesJson(JSON.stringify(solMainDoc));
+  assert.equal(solMainOk.ok, true, solMainOk.reason);
   assert.equal(
     obView.parseMakerQuotesJson(JSON.stringify(solMainDoc), { pinnedPrograms: { mainnet: SOL_PROGRAM_MAINNET_TEST } }).code,
-    "MAINNET_NOT_DEPLOYED",
+    "MAINNET_PIN_OVERRIDE_FORBIDDEN",
   );
 
   // Solana devnet / localnet USDT refusal (Solana USDT is mainnet-only)
@@ -613,10 +614,10 @@ test("4. Live HTTP /api/orderbook/*: 401 auth, 403 cross-site, ingest -> snapsho
       });
       assert.equal(clampedHigh.json.view.warn_deviation_bps, 5000);
 
-      // Fail-closed sol/mainnet and devnet USDT rejected 409 on snapshot
+      // sol/mainnet snapshot succeeds (200) once pinned; devnet USDT remains rejected 409
       assert.equal(
         (await rawHttp(port, { path: "/api/orderbook/snapshot?chain=sol&network=mainnet&asset=SOL", headers: authGet })).status,
-        409,
+        200,
       );
       assert.equal(
         (await rawHttp(port, { path: "/api/orderbook/snapshot?chain=sol&network=devnet&asset=USDT", headers: authGet })).status,
