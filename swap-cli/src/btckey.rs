@@ -1,7 +1,7 @@
 //! Pure-Rust secp256k1 compressed pubkey validation, canonical Bitcoin P2WSH HTLC script & BIP-173
 //! Bech32 witness-v0 codec, and sealed BTC key hygiene (zero external crypto dependencies).
 //!
-//! Matches `/Users/cash/noid-swap/btc/src/htlc.js` and `docs/protocol-design.md` section 3.1 byte-for-byte:
+//! Matches `btc/src/htlc.js` and `docs/protocol-design.md` section 3.1 byte-for-byte:
 //!
 //! ```text
 //! OP_IF

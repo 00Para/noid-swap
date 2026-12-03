@@ -30,6 +30,7 @@ const { execFileSync, spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
+const os = require("node:os");
 const path = require("node:path");
 
 const {
@@ -61,7 +62,7 @@ const {
 const live = require("./live");
 const { runPinProgram } = require("./pin-program");
 
-const DEFAULT_SOLANA_BIN_DIR = "/Users/cash/.local/share/solana/install/active_release/bin";
+const DEFAULT_SOLANA_BIN_DIR = path.join(os.homedir(), ".local", "share", "solana", "install", "active_release", "bin");
 const DEFAULT_V3_SO = path.resolve(__dirname, "../program/target/deploy-devnet/sol_htlc_program.so");
 const DEFAULT_V0_SO = path.resolve(
   __dirname,

@@ -1246,7 +1246,7 @@ test("10. [LOW-1, LOW-2 & INFO-3] sanitizeErrorMessage path redaction, rejected 
   // [LOW-1] Broadened path-redaction coverage (delimiters, POSIX, UNC, Windows forward & backslash) + no false positives.
   for (const leaky of [
     "/etc/passwd",
-    "ENOENT: open '/Users/cash/noid-swap/secret.json'",
+    "ENOENT: open '/Users/alice/noid-swap/secret.json'",
     'failed ("/var/run/lock")',
     "locked (/tmp/no1d/ui-console.lock)",
     "bad[/home/alice/key]",
@@ -1387,12 +1387,12 @@ test("11. [H-1, M-1, L-2, I-5] eth/sepolia USDT snapshot, strict normalizeMakerS
 
   // { ok: false, error: "ENOENT '/Users/secret/maker.json'" } -> halted/stale with path redacted!
   const normErr = obRoutes.normalizeMakerSnapshot(
-    { ok: false, error: "ENOENT: open '/Users/cash/secret/maker-quotes.json'" },
+    { ok: false, error: "ENOENT: open '/Users/alice/secret/maker-quotes.json'" },
     { now: NOW },
   );
   assert.equal(normErr.halted, true);
   assert.equal(normErr.stale, true);
-  assert.equal(normErr.halt_reasons[0].includes("/Users/cash"), false);
+  assert.equal(normErr.halt_reasons[0].includes("/Users/alice"), false);
 
   // Rejects secret keys, prototype-pollution keys, BigInt values, and arrays cleanly (never leaks or throws on JSON.stringify!)
   for (const unsafe of [

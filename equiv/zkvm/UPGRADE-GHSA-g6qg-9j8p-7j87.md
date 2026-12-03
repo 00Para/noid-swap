@@ -115,7 +115,7 @@ Confirm zero `3.0.6` `risc0-zkvm`/`risc0-build` entries and zero `4.0.x` `risc0-
 
 ### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID` (**DONE — Cross-Path Byte-Identical Verified**)
 
-Built under Colima + Docker BuildKit (`docker.io/risczero/risc0-guest-builder:r0.1.97.0`, index `sha256:7ae0a27fa72b10fb5c1066005bd949ae43dc4ead8a284f2d6572b99c82ab4468`, `linux/amd64` manifest `sha256:6f6c300e4af57ea3efe62b7f04a17629efe0f0caa6ad3699d6766bf19e0e62fb`) from TWO independent clean checkout paths (`/Users/cash/noid-swap/equiv` and `/tmp/repro-check-alt/equiv`):
+Built under Colima + Docker BuildKit (`docker.io/risczero/risc0-guest-builder:r0.1.97.0`, index `sha256:7ae0a27fa72b10fb5c1066005bd949ae43dc4ead8a284f2d6572b99c82ab4468`, `linux/amd64` manifest `sha256:6f6c300e4af57ea3efe62b7f04a17629efe0f0caa6ad3699d6766bf19e0e62fb`) from TWO independent clean checkout paths (`<repo>/equiv` and `/tmp/repro-check-alt/equiv`):
 
 - **Canonical Reproducible `3.1.0` `EQUIV_GUEST_ID`:** `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` (byte-identical across both builds).
 

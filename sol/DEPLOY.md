@@ -16,7 +16,7 @@ Zero-fluff operator guide for compiling `sol/program/`, verifying sBPF ELF compa
 
 ## 2. Deterministic `.so` Builds (`v3` primary, `v0` compatibility fallback)
 
-Run inside `/Users/cash/noid-swap`:
+Run from the repository root:
 
 ```sh
 # 1. Mainnet-Beta v3 (default features -> ClusterPolicy::Mainnet: SOL + USDT + USDC)
