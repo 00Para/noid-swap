@@ -383,10 +383,15 @@ jobs:
           docker version --format '{{.Server.Version}}'
 
       # The reproducible build: Docker compiles the guest, the host crate embeds it. Strict: a failure here fails the job.
+      # Note: risc0-build 3.0.7 queries rzup for a RustToolchain version (> 1.81.0 -> passes=lower-atomic)
+      # even when compiling strictly inside Docker; creating the empty version marker satisfies that version
+      # check without installing any unpinned host toolchain.
       - name: Build the guest reproducibly (EQUIV_REPRODUCIBLE=1, Docker) and the verifier around it
         env:
           EQUIV_REPRODUCIBLE: "1"
-        run: cargo build --release --locked --manifest-path equiv/zkvm/Cargo.toml -p equiv-host
+        run: |
+          mkdir -p "$HOME/.risc0/toolchains/v1.91.1-rust-x86_64-unknown-linux-gnu"
+          cargo build --release --locked --manifest-path equiv/zkvm/Cargo.toml -p equiv-host
 
       - name: The guest's ImageID is the pinned one
         run: |

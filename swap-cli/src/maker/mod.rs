@@ -31,6 +31,7 @@ pub mod watchers;
 use std::io::Read as _;
 use std::path::Path;
 
+#[cfg(unix)]
 use crate::parano1d_ext::UNIX_O_NOFOLLOW;
 
 /// Fixed-point price scale (`1e8`, i.e. `$1.00 = 100_000_000`).
