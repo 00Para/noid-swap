@@ -20,6 +20,14 @@ use std::path::PathBuf;
 
 use risc0_build::{embed_methods, embed_methods_with_options, DockerOptionsBuilder, GuestOptionsBuilder};
 
+// risc0-zkvm-platform's deprecated `sys_alloc_words` references `extern "C" fn sys_alloc_aligned`
+// even on host builds without `export-syscalls`; MSVC's linker requires the symbol to resolve.
+#[cfg(target_env = "msvc")]
+#[no_mangle]
+pub extern "C" fn sys_alloc_aligned(_bytes: usize, _align: usize) -> *mut u8 {
+    unreachable!("sys_alloc_aligned called outside of target_os = zkvm")
+}
+
 /// The canonical reproducible-Docker ImageID (= `swap-cli/src/params.rs::EQUIV_IMAGE_ID`), as the 32 bytes that
 /// `equiv-prove image-id` prints (the eight `u32` words, little-endian).
 const PINNED_IMAGE_ID_HEX: &str = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
