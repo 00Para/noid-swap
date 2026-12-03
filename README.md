@@ -1,6 +1,6 @@
 # No1d Swap
 
-A desktop program that swaps **NOID** (the coin of Parano1d) for **ETH** (Ethereum) between two people, with no bridge in
+A desktop program that swaps **NOID** (the coin of Parano1d) for **ETH**, **USDT**, or **USDC** (Ethereum) between two people, with no bridge in
 between. A contract on each chain holds the coins. Either both people get what they agreed on, or both get their own coins back
 after a deadline. Nobody else holds anybody's coins, and the contracts have no owner and no admin key.
 
@@ -11,6 +11,8 @@ logs of every real run.
 
 Documentation: https://00para.github.io/noid-swap-docs/
 
+**What's new in 0.3.1:** mainnet-first New swap form, multi-asset copy across ETH, USDT, and USDC, and click/render smoothness fixes.
+
 **What's new in 0.3.0:**
 
 - Bridge-free **NOID ↔ USDT** and **NOID ↔ USDC** ERC-20 atomic swaps alongside **NOID ↔ ETH**, backed by the immutable `HTLCPoseidonERC20` contract (allowlisted USDT/USDC only, no HTLC admin key, pinned runtime code hash `0xb9237752…d624`, EIP-8037/Glamsterdam claim gas ceilings: `MIN_CLAIM_GAS = 1,050,000`, `RECOMMENDED_CLAIM_GAS_LIMIT = 1,250,000`).
@@ -18,7 +20,7 @@ Documentation: https://00para.github.io/noid-swap-docs/
 - Per-swap ERC-20 caps: up to **2,500 USDT** or **2,500 USDC** on mainnet, and **25 USDT** or **25 USDC** on Sepolia; explicit Tether/Circle issuer freeze/blacklist/upgrade & depeg risk disclosure, Bob dual-funding (tokens + ETH gas), and strict ERC-20-before-ETH sweeps.
 - Self-hosted Inter body + Space Grotesk display typography split in the desktop UI.
 
-**What's new in 0.2.1:** a "Post an offer" button on the start page, and Withdraw offer now asks the relays to delete the offer.
+**What's new in 0.2.1:** a "Post an offer" button on the start page (publishes an invitation to the public web offers board), and Withdraw offer now asks the relays to delete the offer.
 
 **What's new in 0.2.0:**
 
@@ -109,7 +111,7 @@ If the swap stops, the deadlines return each side's coins: Bob's ETH about 2 h 2
 after Prepare. Keep both computers on and online until the swap is done. The program keeps the machine awake while coins sit in a
 contract.
 
-Ethereum mainnet is open only in the desktop program and only within the caps. The terminal console, the offer board, contract
+Ethereum mainnet is open only in the desktop program and only within the caps (including posting an invitation to the public web offers board). The terminal console, the built-in Nostr handover board, contract
 version 2, the stock-wallet variant and the SHA-256 lock stay test-only. Why a swap runs this way is below.
 
 **The Ethereum contracts on mainnet** (both deployed from single-use keys, with no owner, no admin key, no pause, no upgrade and no fee; both verified on Sourcify as `exact_match`, and both code hashes compiled into the swap tool, which refuses a contract with any other code):
@@ -160,8 +162,7 @@ only via `eth/contracts/HTLCPoseidonERC20.sol`; arbitrary ERC-20 tokens and the 
 because a token that blocks or fails a payout could publish the secret without paying, and even USDT/USDC carry Tether/Circle
 freeze/blacklist/upgrade risk), or, by design, against BTC (the Bitcoin library exists and is tested, nothing has been broadcast on
 signet). Not a market: the two people find each
-other and agree on a price elsewhere. The program does not set a price. The offer board (offers over Nostr relays) is a private test
-board by invitation and is refused on mainnet.
+other and agree on a price elsewhere (or via an invitation posted from the program to the public web offers board). The program does not set a price. The built-in Nostr handover board (automatic offer matching and handover inside the console) stays test-only and is refused on mainnet.
 
 ## What has run
 
@@ -246,7 +247,7 @@ Each component's `README.md` is the source of truth for that component.
   re-send of a stuck reveal or refund at a higher fee cap, Bob's late-claim alarm, the "Limits and risks" card, "needs you" entries
   in three parts, and the recording of a close made elsewhere. None of it has run on a network. The program's earlier steps ran on Sepolia (rehearsals 4.10 to 4.12), and the swap tool and its helpers ran on
   Ethereum mainnet once (run 8).
-- **Still refused on mainnet:** the offer board, the terminal console, contract version 2, the stock-wallet variant and the
+- **Still refused on mainnet:** the built-in Nostr handover board (posting a public invitation to the external web offers board is open), the terminal console, contract version 2, the stock-wallet variant and the
   SHA-256 lock.
 - **No outside audit.** The reviews in this repository were adversarial but internal (`swap-cli/REVIEW-1.md` to `REVIEW-7.md`,
   `docs/review-1.md`, two reviews of the Poseidon2b port, and one independent read of each program piece, with the mainnet opening
