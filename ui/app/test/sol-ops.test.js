@@ -976,10 +976,12 @@ test("runSolHtlcAction auto-records pending_intent via sol intent set, refuses c
       assert.ok(sfIdx !== -1, "live.js claim MUST ALWAYS pass --secret-file with --key-stdin");
       lastObservedSecretFile = args[sfIdx + 1];
       lastObservedTmpDir = path.dirname(lastObservedSecretFile);
-      const dirMode = fs.statSync(lastObservedTmpDir).mode & 0o777;
-      const fileMode = fs.statSync(lastObservedSecretFile).mode & 0o777;
-      assert.equal(dirMode, 0o700);
-      assert.equal(fileMode, 0o600);
+      if (process.platform !== "win32") {
+        const dirMode = fs.statSync(lastObservedTmpDir).mode & 0o777;
+        const fileMode = fs.statSync(lastObservedSecretFile).mode & 0o777;
+        assert.equal(dirMode, 0o700);
+        assert.equal(fileMode, 0o600);
+      }
       if (failLiveClaim) {
         return makeFakeSpawnChild({ code: 1, stderr: "simulated claim error with https://a:b@rpc.example?token=ZZZ" });
       }

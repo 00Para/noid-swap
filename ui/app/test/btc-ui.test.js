@@ -562,7 +562,9 @@ test("standalone server.js enforces read-only 403 guard, demo/mock btcDir isolat
   assert.equal(kg.body.pubkey, PUB_BOB);
   assert.ok(!kg.raw.includes(WIF_CANARY), "keygen response must NEVER leak WIF bytes");
   assert.equal(secrets.hasSecretField(kg.body), false);
-  assert.equal(fs.lstatSync(path.join(btcDir, "alice-gen.wif")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(fs.lstatSync(path.join(btcDir, "alice-gen.wif")).mode & 0o777, 0o600);
+  }
 
   // Encode & Parse v4 round-trip
   const enc = await dispatchNodeHandler(handler, "POST", "/api/btc/invitation/encode", {
@@ -740,7 +742,9 @@ test("standalone server.js enforces read-only 403 guard, demo/mock btcDir isolat
   assert.equal(secrets.hasSecretField(claimSend.body), false);
 
   assert.ok(secretFilesSeen.length >= 1, "claim must pass temp secret file to live.js");
-  assert.equal(secretFilesSeen[0].mode, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(secretFilesSeen[0].mode, 0o600);
+  }
   assert.equal(secretFilesSeen[0].content, PREIMAGE_CANARY);
   assert.equal(fs.existsSync(secretFilesSeen[0].path), false, "temp secret file must be securely wiped and deleted");
   assert.equal(passphraseLog.filter((e) => e.isLiveJs && e.hasPass).length, 0, "live.js must NEVER receive SWAP_PASSPHRASE");
