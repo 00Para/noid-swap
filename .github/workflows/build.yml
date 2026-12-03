@@ -182,6 +182,10 @@ jobs:
         working-directory: eth
         run: npm ci --no-audit --no-fund
 
+      - name: Install btc/'s locked packages (the console's Bitcoin tests need them)
+        working-directory: btc
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
       # If the native solc download is blocked, hardhat.config.js falls back to the npm solc package (same version).
       - name: Compile the contracts (solc 0.8.24)
         working-directory: eth

@@ -12,7 +12,7 @@
   else root.NoidLimits = factory(root.NoidLaunch);
 })(typeof self !== "undefined" ? self : this, function (L) {
   const TRACK = Object.freeze({
-    version: "0.3.1",
+    version: "0.4.0",
     as_of: "2026-12-02",
     settled: 1,
     refunded: 0,
