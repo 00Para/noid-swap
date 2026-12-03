@@ -184,7 +184,7 @@
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
       el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
       el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, barChip("Parano1d", nodes.noid), barChip("Ethereum", nodes.eth), nodes.mainnet ? barChip("Mainnet", nodes.mainnet) : null),
-      el("div", { class: "pg-tools" }, el("button", { id: "pg-sol-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidSolPanel && window.NoidSolPanel.getState && window.NoidSolPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidSolPanel) window.NoidSolPanel.toggle(); }, text: "Solana" }), el("button", { id: "pg-btc-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidBtcPanel && window.NoidBtcPanel.getState && window.NoidBtcPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, text: "Bitcoin" }), el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), menu)
+      el("div", { class: "pg-tools" }, el("button", { id: "pg-sol-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidSolPanel && window.NoidSolPanel.getState && window.NoidSolPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidSolPanel) window.NoidSolPanel.toggle(); }, text: "Solana" }), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? el("button", { id: "pg-btc-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidBtcPanel && window.NoidBtcPanel.getState && window.NoidBtcPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, text: "Bitcoin" }) : null, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), menu)
     );
   }
 
@@ -988,7 +988,9 @@
         }
         if (r.ok && r.json && r.json.ok === true && r.json.chain === "bitcoin") {
           invCodeInput.value = "";
-          if (window.NoidBtcPanel && typeof window.NoidBtcPanel.openWithInvite === "function") {
+          if (!(window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true)) {
+            invCodeMsg.textContent = "Bitcoin swaps are not available in this version.";
+          } else if (window.NoidBtcPanel && typeof window.NoidBtcPanel.openWithInvite === "function") {
             await window.NoidBtcPanel.openWithInvite(r.json);
           } else {
             invCodeMsg.textContent = "This is a Bitcoin v4 code. Open the Bitcoin panel to create or join a Bitcoin swap.";

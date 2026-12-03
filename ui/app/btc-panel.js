@@ -1976,9 +1976,31 @@
     rootEl.appendChild(shell);
   }
 
+  function btcUiEnabled() {
+    // Release scope (release-scope.js): v0.4.0 hides Bitcoin. Missing flag = hidden (fail-closed).
+    return Boolean(window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true);
+  }
+
+  function hideBtcSurface() {
+    for (const id of ["btc-toggle", "pg-btc-toggle"]) {
+      const btn = byId(id);
+      if (btn && typeof btn.remove === "function") btn.remove();
+    }
+    const root = byId("btc-root");
+    if (root) {
+      root.textContent = "";
+      root.hidden = true;
+    }
+  }
+
   function init(helpers = {}) {
     H = helpers || {};
     rootEl = byId("btc-root");
+    if (!btcUiEnabled()) {
+      ui.open = false;
+      hideBtcSurface();
+      return;
+    }
     const btn = byId("btc-toggle");
     if (btn && !btn.dataset.btcWired) {
       btn.dataset.btcWired = "1";
@@ -1988,6 +2010,7 @@
   }
 
   async function open() {
+    if (!btcUiEnabled()) return getState();
     ui.open = true;
     render();
     if (!ui.loadedOnce && !ui.loading) {
@@ -1998,17 +2021,20 @@
 
   function close() {
     ui.open = false;
+    if (!btcUiEnabled()) return getState();
     render();
     if (typeof H.onClose === "function") H.onClose();
     return getState();
   }
 
   async function toggle() {
+    if (!btcUiEnabled()) return getState();
     if (ui.open) return close();
     return open();
   }
 
   async function openWithInvite(payload) {
+    if (!btcUiEnabled()) return getState();
     const isBobTaker = Boolean(
       payload &&
         typeof payload === "object" &&

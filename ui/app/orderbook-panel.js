@@ -34,6 +34,16 @@
 
   const BTC_MAINNET_ENABLED = false;
 
+  // Release scope (release-scope.js): v0.4.0 hides Bitcoin from the Orderbook. Missing flag = hidden (fail-closed).
+  function btcUiEnabled() {
+    const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
+    return Boolean(r && r.NoidRelease && r.NoidRelease.BTC_UI_ENABLED === true);
+  }
+
+  function isBtcRow(o) {
+    return Boolean(o && typeof o === "object" && (o.chain === "btc" || String(o.asset || "").toUpperCase() === "BTC"));
+  }
+
   const CHAIN_LABELS = Object.freeze({
     eth: "Ethereum",
     sol: "Solana",
@@ -212,6 +222,7 @@
     const keepAllowedOrder = (o) =>
       o &&
       typeof o === "object" &&
+      !(isBtcRow(o) && !btcUiEnabled()) &&
       !(isBtcMainnet(o.chain, o.network) && !BTC_MAINNET_ENABLED) &&
       !isSolMainnet(o.chain, o.network);
     const bids = (Array.isArray(sides.bids) ? sides.bids : []).filter(keepAllowedOrder);
@@ -342,8 +353,7 @@
       ["sepolia", "sepolia"],
       ["devnet", "devnet"],
       ["localnet", "localnet"],
-      ["signet", "BTC (Signet)"],
-      ["regtest", "BTC (Regtest)"],
+      ...(btcUiEnabled() ? [["signet", "BTC (Signet)"], ["regtest", "BTC (Regtest)"]] : []),
     ];
   }
 
@@ -351,7 +361,7 @@
     if (chain === "btc") return [["", "All"], ["BTC", "BTC"]];
     if (chain === "eth") return [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
     if (chain === "sol") return [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ["USDT", "USDT"]];
-    return [["", "All"], ...ALL_ASSETS.map((a) => [a, a])];
+    return [["", "All"], ...ALL_ASSETS.filter((a) => a !== "BTC" || btcUiEnabled()).map((a) => [a, a])];
   }
 
   function postNetworkLabel(chain, network) {
@@ -1015,6 +1025,7 @@
       const rawQuotes = halted ? [] : Array.isArray(maker.quotes) ? maker.quotes : [];
       const allowedQuotes = rawQuotes.filter((q) => {
         if (!q || typeof q !== "object") return false;
+        if (isBtcRow(q) && !btcUiEnabled()) return false;
         if (isBtcMainnet(q.chain, q.network) && !BTC_MAINNET_ENABLED) return false;
         if (isSolMainnet(q.chain, q.network)) return false;
         return true;
@@ -1246,7 +1257,7 @@
             ["", "All"],
             ["eth", "Ethereum"],
             ["sol", "Solana"],
-            ["btc", "Bitcoin"],
+            ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
           ],
           state.filters.chain,
           (v) => {
@@ -1699,7 +1710,7 @@
           [
             ["eth", "Ethereum"],
             ["sol", "Solana"],
-            ["btc", "Bitcoin"],
+            ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
           ],
           f.chain,
           (v) => {
@@ -1916,6 +1927,10 @@
     function render() {
       syncToggleButton();
       if (!state.open) return;
+      if (!btcUiEnabled()) {
+        if (state.filters.chain === "btc") state.filters.chain = "";
+        if (state.form.chain === "btc") state.form.chain = "eth";
+      }
       clearNode(root);
       const snap = state.snapshot;
 

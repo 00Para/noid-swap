@@ -366,6 +366,7 @@ test("static: btc-panel.js, btc.css, and index.html pass strict CSP, XSS-sink, a
   const publicSwap = btcOps.readBtcSwapPublic(swapPath);
 
   const page = await loadPage({
+    btcUi: true,
     hash: "#token=ui-btc-static-tok",
     fetch: F.router({
       "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
@@ -506,6 +507,7 @@ test("standalone server.js enforces read-only 403 guard, demo/mock btcDir isolat
   for (const [route, file, typePrefix] of [
     ["/btc-panel.js", "btc-panel.js", "text/javascript"],
     ["/btc.css", "btc.css", "text/css"],
+    ["/release-scope.js", "release-scope.js", "text/javascript"],
   ]) {
     const r = await dispatchNodeHandler(handler, "GET", route);
     assert.equal(r.status, 200);
@@ -1232,6 +1234,7 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
 
   // Boot Program Mode: must NOT eagerly call /api/btc/*
   const page = await loadPage({
+    btcUi: true,
     hash: `#token=${token}`,
     navigator: {
       clipboard: {
@@ -1498,6 +1501,7 @@ test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidT
   let currentBob = bobSwap;
 
   const page = await loadPage({
+    btcUi: true,
     hash: "#token=dom-audit-tok",
     navigator: {
       clipboard: {
@@ -1689,4 +1693,68 @@ test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidT
   await copyBundleBtn.click();
   await page.flush();
   assert.equal(copied[copied.length - 1], sampleBundleJson, "L-5: clicking #btc-copy-bundle-btn must copy Alice's public bundleJson");
+});
+
+// ------------------------------------------------------------------ v0.4.0 release scope: Bitcoin is hidden
+
+test("v0.4.0 release scope: Bitcoin is hidden (tab, Program Mode button, panel, v4 invite handoff); the Bitcoin code, backend and every mainnet gate stay as they are", async () => {
+  const scope = require("../release-scope");
+  assert.equal(scope.BTC_UI_ENABLED, false, "v0.4.0 ships with the Bitcoin UI hidden");
+  assert.ok(Object.isFrozen(scope));
+
+  // the page loads the scope before any panel; the Bitcoin code is still shipped (v0.5.0 flips one flag)
+  const html = fs.readFileSync(path.join(APP, "index.html"), "utf8");
+  assert.ok(html.indexOf('src="/release-scope.js"') !== -1);
+  assert.ok(html.indexOf('src="/release-scope.js"') < html.indexOf('src="/btc-panel.js"'));
+  assert.match(html, /<script\s+src="\/btc-panel\.js"><\/script>/);
+
+  // every Bitcoin mainnet gate is still fail-closed
+  const read = (...p) => fs.readFileSync(path.join(REPO, ...p), "utf8");
+  assert.match(read("swap-cli", "src", "btc_params.rs"), /pub const BTC_MAINNET_ENABLED: bool = false;/);
+  assert.match(read("ui", "app", "lib", "btc-invitation.js"), /const BTC_MAINNET_ENABLED = false;/);
+  assert.match(read("btc", "src", "network.js"), /BTC_MAINNET_ENABLED\s*=\s*false/);
+
+  // demo page: no Bitcoin tab, an inert panel API, no /api/btc/ request, nothing rendered
+  const demo = await loadPage({
+    hash: "#token=ui-btc-hidden-tok",
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+      "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+      "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    }),
+  });
+  assert.equal(demo.byId("btc-toggle"), null, "no Bitcoin tab");
+  assert.equal(demo.byId("btc-root").hidden, true);
+  assert.equal(textOf(demo.byId("btc-root")), "");
+  assert.ok(demo.byId("sol-toggle"), "the Solana tab stays");
+  assert.ok(demo.byId("orderbook-toggle"), "the Orderbook tab stays");
+  for (const call of ["toggle", "open"]) {
+    const st = await demo.window.NoidBtcPanel[call]();
+    assert.equal(st.open, false, call);
+  }
+  assert.equal((await demo.window.NoidBtcPanel.openWithInvite({ taker_role: "bob", fields: {} })).open, false);
+  assert.equal(demo.byId("btc-root").hidden, true);
+  assert.equal(demo.calls.some((c) => c.url.startsWith("/api/btc/")), false, "a hidden Bitcoin UI never calls the Bitcoin API");
+
+  // Program Mode: no Bitcoin button next to Solana; a pasted Bitcoin v4 code says so and opens nothing
+  const token = "ef".repeat(16);
+  const page = await loadPage({
+    hash: `#token=${token}`,
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+      "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_payout: ALICE_NOID, eth_payout: "0x" + "9a".repeat(20), bob_noid: null } } }),
+      "POST /api/invitation/parse": () => ({ status: 200, body: { ok: true, chain: "bitcoin", fields: {}, canonicalCode: "no1dinv1:x" } }),
+    }),
+  });
+  assert.equal(page.byId("pg-btc-toggle"), null, "no Bitcoin button in Program Mode");
+  assert.ok(page.byId("pg-sol-toggle"), "the Solana button stays");
+  await page.byId("pg-new").click();
+  await page.flush();
+  const invBox = page.byId("ns-inv-code");
+  invBox.value = "no1dinv1:bitcoin-v4-code";
+  await page.byId("ns-paste-invitation").click();
+  await page.flush();
+  assert.equal(page.byId("btc-root").hidden, true, "a Bitcoin v4 code must not open the Bitcoin panel");
+  assert.match(textOf(page.byId("ns-inv-code-msg")) || "", /Bitcoin swaps are not available in this version/);
+  assert.equal(page.calls.some((c) => c.url.startsWith("/api/btc/")), false);
 });

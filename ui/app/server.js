@@ -101,6 +101,7 @@ const STATIC = {
   "/board.css": ["board.css", "text/css; charset=utf-8"],
   // the two-sided orderbook panel (Stage 3B): browser UI & scoped dark stylesheet
   "/orderbook-panel.js": ["orderbook-panel.js", "text/javascript; charset=utf-8"],
+  "/release-scope.js": ["release-scope.js", "text/javascript; charset=utf-8"],
   "/orderbook.css": ["orderbook.css", "text/css; charset=utf-8"],
   "/sol-panel.js": ["sol-panel.js", "text/javascript; charset=utf-8"],
   "/sol.css": ["sol.css", "text/css; charset=utf-8"],

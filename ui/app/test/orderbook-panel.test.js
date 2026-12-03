@@ -1043,7 +1043,18 @@ const BTC_PUB_2G = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c
 const BTC_SIGNET_ADDR = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
 const BTC_MAINNET_ADDR = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
-test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt math, filter & drawer locks, satoshi DOM rendering & NoidBtcPanel handoff", async () => {
+// v0.4.0 hides Bitcoin (release-scope.js). The Bitcoin Orderbook code stays and stays tested: these tests flip only the display flag, the way v0.5.0 will.
+function btcUiOn() {
+  const prev = globalThis.NoidRelease;
+  globalThis.NoidRelease = Object.freeze({ BTC_UI_ENABLED: true });
+  return () => {
+    if (prev === undefined) delete globalThis.NoidRelease;
+    else globalThis.NoidRelease = prev;
+  };
+}
+
+test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt math, filter & drawer locks, satoshi DOM rendering & NoidBtcPanel handoff", async (t) => {
+  t.after(btcUiOn());
   // Exact 8-decimal satoshi BigInt precision (zero float math)
   assert.equal(Panel.ASSET_DECIMALS.BTC, 8);
   assert.equal(Panel.BTC_MAINNET_ENABLED, false);
@@ -1388,10 +1399,114 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
   assert.equal(fetched.length, prevFetchCount, "blocked btc/mainnet preview must not hit network");
 });
 
+test("11b. [v0.4.0 release scope] Bitcoin is hidden from the Orderbook: no Bitcoin chain, network or asset choice, BTC board rows and maker quotes are neither rendered nor counted, and a stale btc filter resets", async () => {
+  // the page loads the real release-scope.js (Bitcoin hidden) before the panel
+  const prev = globalThis.NoidRelease;
+  globalThis.NoidRelease = require("../release-scope");
+  try {
+    assert.equal(globalThis.NoidRelease.BTC_UI_ENABLED, false);
+    const doc = makeDoc();
+    const root = doc.createElement("section");
+    root.setAttribute("id", "ob-root");
+    const btcRow = (id) => ({
+      id: id.repeat(64),
+      d: id.repeat(32),
+      side: "buy-noid",
+      chain: "btc",
+      network: "signet",
+      asset: "BTC",
+      noid_micro: "10000000",
+      quote_units: "100000",
+      noid_display: "10",
+      quote_display: "0.001",
+      price_display: "0.0001",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: BTC_PUB_G,
+      btc_pubkey: BTC_PUB_G,
+      btc_address: BTC_SIGNET_ADDR,
+      source: "board",
+      expires_in_s: 600,
+      note: "SHOULD_BE_HIDDEN_BTC_DESK",
+    });
+    const snapshot = {
+      ok: true,
+      view: {
+        pair: null,
+        totals: { bid_noid_display: "0", ask_noid_display: "0", bid_noid_micro: "0", ask_noid_micro: "0" },
+        warnings: [],
+        sides: { bids: [btcRow("a")], asks: [] },
+      },
+      maker: {
+        mode: "dry-run",
+        simulated: true,
+        halted: false,
+        stale: false,
+        quotes: [
+          {
+            quote_id: "q-hidden-btc",
+            side: "sell-noid",
+            chain: "btc",
+            network: "signet",
+            asset: "BTC",
+            noid_micro: "10000000",
+            quote_units: "10071",
+            noid_display: "10",
+            quote_display: "0.00010071",
+            price_display: "0.00001007",
+            btc_pubkey: BTC_PUB_G,
+            btc_address: BTC_SIGNET_ADDR,
+          },
+        ],
+        withdraw_quote_ids: [],
+        halt_reasons: [],
+      },
+    };
+    const handoffs = [];
+    const panel = Panel.createPanel({
+      doc,
+      root,
+      token: "deadbeef12345678",
+      btcPanel: { openWithInvite: async (p) => handoffs.push(p) },
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => snapshot }),
+    });
+    await panel.refresh();
+
+    const text = squash(textOf(root));
+    assert.doesNotMatch(text, /SHOULD_BE_HIDDEN_BTC_DESK/);
+    assert.doesNotMatch(text, /Bitcoin|sats|0\.00010071/);
+    assert.match(text, /Active quotes: 0/);
+    assert.equal(root.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-btc").length, 0);
+    assert.equal(root.querySelectorAll(".ob-badge.asset-btc").length, 0);
+    assert.equal(handoffs.length, 0);
+
+    // filter bar: Ethereum + Solana only; the all-chains network and asset lists carry nothing of Bitcoin
+    assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
+    const netValues = root.querySelector("#ob-filter-network").children.map((o) => o.value);
+    assert.equal(netValues.includes("signet") || netValues.includes("regtest"), false);
+    assert.equal(root.querySelector("#ob-filter-asset").children.map((o) => o.value).includes("BTC"), false);
+
+    // Post Offer drawer: Ethereum + Solana only
+    await root.querySelector("#ob-post-toggle").click();
+    assert.deepEqual(root.querySelector("#ob-post-chain").children.map((o) => o.value), ["eth", "sol"]);
+
+    // a stale Bitcoin filter / form chain can never survive a render
+    panel.state.filters.chain = "btc";
+    panel.state.form.chain = "btc";
+    panel.render();
+    assert.equal(panel.state.filters.chain, "");
+    assert.equal(panel.state.form.chain, "eth");
+    assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
+  } finally {
+    if (prev === undefined) delete globalThis.NoidRelease;
+    else globalThis.NoidRelease = prev;
+  }
+});
+
 // ------------------------------------------------------------------ 12. Step 4B: Full-Page Boot Handoff (#ob-root -> real window.NoidBtcPanel.openWithInvite)
 
 test("12. [Step 4B + HIGH-1] Full-page boot: clicking Start swap on BOTH buy-noid (taker=Alice) and sell-noid (taker=Bob) BTC Signet quotes populates real window.NoidBtcPanel without role inversion", async () => {
   const page = await loadPage({
+    btcUi: true,
     fetch: F.router({
       "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
       "GET /api/btc/state": () => ({
@@ -1533,6 +1648,7 @@ test("12. [Step 4B + HIGH-1] Full-page boot: clicking Start swap on BOTH buy-noi
 test("13. [NEW-MEDIUM-1 & NEW-LOW-3] Partial buy-noid quotes clear stale bobNoid/bobBtcPubkey (preventing split-counterparty swaps) and code-less quotes clear stale v4Box.code", async () => {
   const OTHER_BOB_NOID = noidAddress(0x77);
   const page = await loadPage({
+    btcUi: true,
     fetch: F.router({
       "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
       "GET /api/btc/state": () => ({
