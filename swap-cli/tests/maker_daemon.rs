@@ -1158,10 +1158,15 @@ fn daemon_kill_switch_file_and_flag_withdraws_all_quotes() {
 #[test]
 fn audit_medium8_kill_switch_fails_closed_on_stat_error() {
     let dir = TempDir::new().unwrap();
-    let regular_file = dir.path().join("not_a_dir");
-    std::fs::write(&regular_file, b"x").unwrap();
-    // Path traversing through a regular file triggers ENOTDIR on symlink_metadata -> MUST fail closed!
-    let impossible_path = regular_file.join("KILL_SWITCH");
+    // Path triggering a non-NotFound stat error (ENOTDIR on Unix; ERROR_INVALID_NAME on Windows) -> MUST fail closed!
+    #[cfg(unix)]
+    let impossible_path = {
+        let regular_file = dir.path().join("not_a_dir");
+        std::fs::write(&regular_file, b"x").unwrap();
+        regular_file.join("KILL_SWITCH")
+    };
+    #[cfg(windows)]
+    let impossible_path = dir.path().join("KILL?SWITCH");
 
     let mut cfg = sample_config(MakerChain::EthSepolia, MakerAsset::Eth);
     cfg.risk.kill_switch_file = Some(impossible_path);

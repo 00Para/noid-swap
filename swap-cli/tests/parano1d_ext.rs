@@ -2270,6 +2270,19 @@ fn cli_subcommands_preflight_receipt_and_proof_pool_end_to_end() {
         set_mode(&p, 0o755);
         p
     };
+    #[cfg(windows)]
+    let fake_equiv = {
+        let p = dir.path().join("fake-equiv-prove.cmd");
+        std::fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho OK: exists m with sha256(m) = H and Addr(m) = A\r\necho image id: {}\r\n",
+                hex::encode(EQUIV_IMAGE_ID)
+            ),
+        )
+        .unwrap();
+        p
+    };
 
     let mut add_cmd = bin();
     add_cmd.env("NOID_SWAP_HOME", &shared_home).args([
@@ -2289,17 +2302,14 @@ fn cli_subcommands_preflight_receipt_and_proof_pool_end_to_end() {
         secret_file.to_str().unwrap(),
         "--passphrase-file",
         pass_file.to_str().unwrap(),
+        "--equiv-prove",
+        fake_equiv.to_str().unwrap(),
     ]);
-    #[cfg(unix)]
-    add_cmd.args(["--equiv-prove", fake_equiv.to_str().unwrap()]);
-    #[cfg(not(unix))]
-    add_cmd.arg("--allow-unverified-receipt");
 
     let (ok, out, err) = run_bin(&mut add_cmd);
     assert!(ok, "{err}\n{out}");
     assert!(!out.contains(secret_hex.as_str()), "add printed secret!");
     let added: Value = serde_json::from_str(&out).unwrap();
-    #[cfg(unix)]
     assert_eq!(added["receipt_verified"], true);
 
     // M-1: Unwritable parent directory MUST refuse BEFORE burning the pool entry!
