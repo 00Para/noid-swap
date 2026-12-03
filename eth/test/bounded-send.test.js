@@ -423,7 +423,7 @@ describe("bounded-send.js", function () {
         }
       );
       expect(res).to.include({ outcome: "accepted", closeConfirmed: false });
-      expect(performance.now() - t0).to.be.within(250, 1500);
+      expect(performance.now() - t0).to.be.within(200, 1500); // the wait is 250 ms; a timer may fire a hair early, so the floor has slack
       for (const d of real) d();
     });
 
