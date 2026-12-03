@@ -538,17 +538,28 @@ fn full_cli_lifecycle_alice_bob_equiv_intent_tick_and_real_noid_gkr_claim() {
     // 4. Create a mock `equiv-prove` script printing the pinned EQUIV_IMAGE_ID & OK line!
     let receipt_path = dir.path().join("equiv.receipt");
     std::fs::write(&receipt_path, b"dummy-receipt-bytes-for-test").unwrap();
-    let fake_verifier = dir.path().join("fake-equiv-prove");
     #[cfg(unix)]
-    {
+    let fake_verifier = {
         use std::os::unix::fs::PermissionsExt as _;
+        let p = dir.path().join("fake-equiv-prove");
         let script = format!(
             "#!/bin/sh\necho 'OK: exists m with sha256(m) = H and Addr(m) = A'\necho 'image id: {}'\n",
             hex::encode(EQUIV_IMAGE_ID)
         );
-        std::fs::write(&fake_verifier, script).unwrap();
-        std::fs::set_permissions(&fake_verifier, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_verifier = {
+        let p = dir.path().join("fake-equiv-prove.cmd");
+        let script = format!(
+            "@echo off\r\necho OK: exists m with sha256(m) = H and Addr(m) = A\r\necho image id: {}\r\n",
+            hex::encode(EQUIV_IMAGE_ID)
+        );
+        std::fs::write(&p, script).unwrap();
+        p
+    };
 
     // 5. LOW-4 + MEDIUM-1: Bob creates unverified file without --receipt (does NOT burn T9!),
     // then upgrades it with `btc verify-equiv` which verifies against pinned EQUIV_IMAGE_ID and registers T9!
