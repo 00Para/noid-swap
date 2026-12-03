@@ -55,7 +55,7 @@ fn run_cli(
     }
     let mut child = cmd.spawn().expect("spawn swap-cli");
     if let Some(data) = stdin_data {
-        child.stdin.as_mut().unwrap().write_all(data).unwrap();
+        let _ = child.stdin.as_mut().unwrap().write_all(data);
     }
     let out = child.wait_with_output().unwrap();
     (

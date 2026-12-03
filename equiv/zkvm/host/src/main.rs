@@ -23,7 +23,9 @@
 //! `EQUIV_SEGMENT_PO2=<n>` (optional, prove only): segment size 2^n cycles instead of risc0's
 //! default 20; use 18–19 on machines with < 4 GB for the prover.
 
-use equiv_methods::{EQUIV_GUEST_ELF, EQUIV_GUEST_ID};
+#[cfg(unix)]
+use equiv_methods::EQUIV_GUEST_ELF;
+use equiv_methods::EQUIV_GUEST_ID;
 use equiv_portable as p;
 use risc0_zkvm::{sha::Digest, InnerReceipt, Receipt};
 
@@ -649,6 +651,14 @@ fn load_receipt(path: &str) -> Result<Receipt, String> {
         .map_err(|e| format!("bad receipt: {e}"))
 }
 
+#[cfg(not(unix))]
+fn prove(_variant: u8, mut m: [u8; 32], _out: Option<&str>, _guard: Risc0SecurityCheck) {
+    m.fill(0);
+    std::hint::black_box(&m);
+    die("proving via r0vm IPC requires Linux/macOS or WSL2; this Windows binary verifies receipts and prints image-id");
+}
+
+#[cfg(unix)]
 fn prove(variant: u8, mut m: [u8; 32], out: Option<&str>, _guard: Risc0SecurityCheck) {
     use risc0_zkvm::{default_prover, ExecutorEnv, ProverOpts};
     use std::time::Instant;
