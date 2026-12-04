@@ -40,6 +40,12 @@
     return Boolean(r && r.NoidRelease && r.NoidRelease.BTC_UI_ENABLED === true);
   }
 
+  /** USDT on Solana is shown only when the release says so (v0.4.0 offers SOL and USDC there). Ethereum keeps ETH, USDT and USDC. */
+  function solUsdtUiEnabled() {
+    const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
+    return Boolean(r && r.NoidRelease && r.NoidRelease.SOL_USDT_UI_ENABLED === true);
+  }
+
   function isBtcRow(o) {
     return Boolean(o && typeof o === "object" && (o.chain === "btc" || String(o.asset || "").toUpperCase() === "BTC"));
   }
@@ -296,8 +302,12 @@
     return "eth";
   }
 
+  // Solana mainnet is open in 0.4.0: its program is pinned (SOL_PINNED_PROGRAMS.mainnet), and the server still refuses an order
+  // or drops a row while it is not (lib/orderbook-view.js, lib/orderbook-routes.js), so this screen no longer blocks it on its own.
+  // Set to true to lock the screen again for a build whose program is not pinned.
+  const SOL_MAINNET_LOCKED = false;
   function isSolMainnet(chain, network) {
-    return chain === "sol" && network === "mainnet";
+    return SOL_MAINNET_LOCKED && chain === "sol" && network === "mainnet";
   }
 
   function isBtcMainnet(chain, network) {
@@ -315,6 +325,11 @@
   }
 
   function defaultAssetsFor(chain, network) {
+    const all = rawAssetsFor(chain, network);
+    return chain === "sol" && !solUsdtUiEnabled() ? all.filter((a) => a !== "USDT") : all;
+  }
+
+  function rawAssetsFor(chain, network) {
     const key = `${chain}:${network}`;
     if (Object.prototype.hasOwnProperty.call(NETWORK_ASSETS, key)) {
       return NETWORK_ASSETS[key];
@@ -337,7 +352,7 @@
         ["", "All"],
         ["devnet", "devnet"],
         ["localnet", "localnet"],
-        ["mainnet", "mainnet (disabled)", true],
+        ["mainnet", "mainnet", SOL_MAINNET_LOCKED],
       ];
     }
     if (chain === "eth") {
@@ -360,7 +375,7 @@
   function filterAssetOptionsFor(chain) {
     if (chain === "btc") return [["", "All"], ["BTC", "BTC"]];
     if (chain === "eth") return [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
-    if (chain === "sol") return [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ["USDT", "USDT"]];
+    if (chain === "sol") return [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
     return [["", "All"], ...ALL_ASSETS.filter((a) => a !== "BTC" || btcUiEnabled()).map((a) => [a, a])];
   }
 
@@ -370,7 +385,7 @@
       if (network === "regtest") return "BTC (Regtest)";
       if (network === "mainnet") return BTC_MAINNET_ENABLED ? "BTC (Mainnet)" : "BTC (Mainnet — disabled)";
     }
-    if (chain === "sol" && network === "mainnet") {
+    if (chain === "sol" && network === "mainnet" && SOL_MAINNET_LOCKED) {
       return "mainnet (disabled)";
     }
     return network;

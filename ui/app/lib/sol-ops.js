@@ -92,6 +92,12 @@ const SAFE_ENV_KEYS = Object.freeze([
   "LC_ALL",
 ]);
 
+// Solana mainnet, like Ethereum mainnet (programsettings.js, decision D4): two public endpoints from two operators
+// (the Solana Foundation and PublicNode), so the second-endpoint rule holds without a person typing any address.
+// Both answered getGenesisHash with the pinned mainnet genesis hash when this was set (2026-12-03). The Solana
+// verifier still checks the genesis hash of each one; these are only what the panel fills in when it is empty.
+const SOL_MAINNET_DEFAULT_RPCS = Object.freeze(["https://api.mainnet-beta.solana.com", "https://solana-rpc.publicnode.com"]);
+
 const PROFILE_META = Object.freeze({
   "sol-devnet": Object.freeze({
     profile: "sol-devnet",
@@ -3238,6 +3244,7 @@ function getCapabilities(solDir, deps = {}) {
       cluster: meta.cluster,
       mainnetBlocked: p === "sol-mainnet" && !mainnetPinned,
       pinnedProgram: solInvitation.SOL_PINNED_PROGRAMS[meta.network],
+      defaultRpcs: p === "sol-mainnet" ? [...SOL_MAINNET_DEFAULT_RPCS] : [],
       suggestedProgramId: p === "sol-devnet" ? DEVNET_SUGGESTED_PROGRAM_ID : null,
       requiresDualRpc: meta.requiresDualRpc,
       maxNoid: formatUnits(netSpec.maxNoidMicro, 6),

@@ -360,3 +360,6 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-log.err { border-color: var(--alarm); color: var(--alarm); }
 .sol-pill svg.coin, .sol-title svg.coin { vertical-align: -3px; margin-right: 4px; }
 .sol-title svg.coin + svg.coin { margin-left: -2px; }
+.sol-adv { margin-top: var(--s3, 12px); border-top: 1px solid var(--edge, #2a2f36); padding-top: var(--s2, 8px); }
+.sol-adv > summary { cursor: pointer; color: var(--quiet, #9aa3ad); font-size: 13.5px; padding: 4px 0; }
+.sol-adv[open] > summary { margin-bottom: var(--s2, 8px); }

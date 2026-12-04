@@ -20,6 +20,10 @@
   let H = {};
   let rootEl = null;
 
+  const release = () => (typeof window !== "undefined" && window.NoidRelease) || (typeof globalThis !== "undefined" && globalThis.NoidRelease) || {};
+  const usdtOffered = () => release().SOL_USDT_UI_ENABLED === true;
+  const startOnMainnet = () => release().SOL_START_ON_MAINNET === true;
+
   const ui = {
     open: false,
     loading: false,
@@ -205,9 +209,36 @@
     }
   }
 
+  function mainnetDefaultRpcs() {
+    const p = ui.capabilities && ui.capabilities.profiles && ui.capabilities.profiles["sol-mainnet"];
+    return p && Array.isArray(p.defaultRpcs) ? p.defaultRpcs : [];
+  }
+
+  /** The release's two mainnet endpoints, filled in only where the person has typed nothing. */
+  function fillMainnetDefaults() {
+    const d = mainnetDefaultRpcs();
+    if (!ui.config.rpc && d[0]) ui.config.rpc = d[0];
+    if (!ui.config.rpc2 && d[1]) ui.config.rpc2 = d[1];
+  }
+
+  /** Once per page: a release that starts on mainnet opens the panel on it, when the program is pinned and the build allows it. */
+  function applyReleaseDefaults() {
+    if (ui.releaseDefaultsApplied || !ui.capabilities) return;
+    const main = ui.capabilities.profiles && ui.capabilities.profiles["sol-mainnet"];
+    if (!startOnMainnet() || !main || !main.pinnedProgram || main.mainnetBlocked) return;
+    ui.releaseDefaultsApplied = true;
+    if (ui.config.profile === "sol-devnet") applyProfileChange("sol-mainnet");
+  }
+
   function applyProfileChange(nextProfile) {
     const prev = ui.config.profile;
     ui.config.profile = nextProfile;
+    if (prev === "sol-mainnet" && nextProfile !== "sol-mainnet") {
+      // the default endpoints are mainnet ones: leaving mainnet takes them back (an address the person typed stays)
+      const d = mainnetDefaultRpcs();
+      if (d.includes(ui.config.rpc)) ui.config.rpc = "";
+      if (d.includes(ui.config.rpc2)) ui.config.rpc2 = "";
+    }
     if (nextProfile === "sol-devnet") {
       if (!ui.config.programId || prev !== "sol-devnet") {
         ui.config.programId = (ui.capabilities && ui.capabilities.devnetSuggestedProgramId) || DEFAULT_DEVNET_PROGRAM_ID;
@@ -217,6 +248,7 @@
       ui.config.programId = mainPin || "";
       ui.config.allowSingleRpc = false;
       ui.config.allowPlainHttp = false;
+      fillMainnetDefaults();
     } else if (prev === "sol-devnet" && ui.config.programId === DEFAULT_DEVNET_PROGRAM_ID) {
       ui.config.programId = "";
     }
@@ -312,6 +344,7 @@
     try {
       const cap = await apiJson("GET", "/api/sol/state");
       ui.capabilities = cap;
+      applyReleaseDefaults();
       ui.loadedOnce = true;
       ui.swaps = Array.isArray(cap.swaps) ? cap.swaps : [];
 
@@ -526,6 +559,7 @@
       setLog("ok", res);
       const cap = await apiJson("GET", "/api/sol/state");
       ui.capabilities = cap;
+      applyReleaseDefaults();
       ui.loadedOnce = true;
       ui.swaps = Array.isArray(cap.swaps) ? cap.swaps : [];
       if (ui.selectedSwapId) {
@@ -827,12 +861,12 @@
         const mainnetReady = ui.capabilities && ui.capabilities.mainnetBlocked === false;
         const label =
           p === "sol-devnet"
-            ? "Devnet (sol-devnet)"
+            ? "Test network: devnet"
             : p === "sol-rehearsal"
-            ? "Rehearsal (sol-rehearsal)"
+            ? "Test network: rehearsal, on this computer"
             : mainnetReady
-            ? "Mainnet (sol-mainnet)"
-            : "Mainnet (sol-mainnet — fail-closed)";
+            ? "Mainnet: real funds"
+            : "Mainnet: not available in this build";
         return makeEl("option", { value: p, selected: ui.config.profile === p ? true : null, text: label });
       })
     );
@@ -850,14 +884,16 @@
           render();
         },
       },
-      makeEl("option", { value: "sol", selected: ui.config.asset === "sol" ? true : null, text: "SOL (native — no issuer freeze)" }),
-      makeEl("option", { value: "usdc", selected: ui.config.asset === "usdc" ? true : null, text: "USDC (SPL — issuer freeze risk)" }),
-      makeEl("option", {
-        value: "usdt",
-        selected: ui.config.asset === "usdt" ? true : null,
-        disabled: usdtDisabled ? true : null,
-        text: usdtDisabled ? "USDT (Mainnet only — unavailable on Devnet/Rehearsal)" : "USDT (SPL — issuer freeze risk)",
-      })
+      makeEl("option", { value: "sol", selected: ui.config.asset === "sol" ? true : null, text: "SOL" }),
+      makeEl("option", { value: "usdc", selected: ui.config.asset === "usdc" ? true : null, text: "USDC (its issuer can freeze it)" }),
+      usdtOffered() || ui.config.asset === "usdt"
+        ? makeEl("option", {
+            value: "usdt",
+            selected: ui.config.asset === "usdt" ? true : null,
+            disabled: usdtDisabled ? true : null,
+            text: usdtDisabled ? "USDT (mainnet only)" : "USDT (its issuer can freeze it)",
+          })
+        : null
     );
     assetSel.value = ui.config.asset;
 
@@ -959,31 +995,36 @@
       text: "Check Program",
     });
 
+    const mainnetNote = mainnetSelected
+      ? "Mainnet uses real funds. The release has already chosen the network, the swap program and two independent Solana connections for you."
+      : "A test network: nothing here is real money.";
     return makeEl(
       "section",
       { class: "sol-card" },
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "What you get" })),
+      makeEl("div", { class: "sol-form-grid" }, makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-asset-select", text: "Coin to swap NOID for" }), assetSel)),
       makeEl(
-        "div",
-        { class: "sol-card-head" },
-        makeEl("h3", { text: "Network and connections" }),
-        checkBtn
-      ),
-      makeEl(
-        "div",
-        { class: "sol-form-grid" },
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-profile-select", text: "Cluster / Profile" }), profileSel),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-asset-select", text: "Solana Asset" }), assetSel),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-program-id", text: "Solana HTLC Program ID" }), progInput),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana Primary RPC" }), rpcInput),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana Secondary RPC" }), rpc2Input),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d (NOID) Primary RPC" }), noidRpcInput),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-noid-rpc-secondary", text: "Parano1d Secondary RPC" }), noidRpc2Input)
-      ),
-      makeEl(
-        "div",
-        { class: "sol-check-row" },
-        makeEl("label", { class: "sol-check" }, singleRpcChk, "Devnet/Rehearsal: --allow-single-rpc (disabled on Mainnet)"),
-        makeEl("label", { class: "sol-check" }, plainHttpChk, "Devnet/Rehearsal: --allow-plain-http loopback RPC")
+        "details",
+        { class: "sol-adv", id: "sol-adv" },
+        makeEl("summary", { text: "Advanced: network and connections" }),
+        makeEl("p", { class: "sol-hint", text: mainnetNote }),
+        makeEl("div", { class: "sol-card-head" }, makeEl("span", {}), checkBtn),
+        makeEl(
+          "div",
+          { class: "sol-form-grid" },
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-profile-select", text: "Network" }), profileSel),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }), progInput),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana connection 1" }), rpcInput),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana connection 2" }), rpc2Input),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d connection 1" }), noidRpcInput),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-noid-rpc-secondary", text: "Parano1d connection 2" }), noidRpc2Input)
+        ),
+        makeEl(
+          "div",
+          { class: "sol-check-row" },
+          makeEl("label", { class: "sol-check" }, singleRpcChk, "Test networks only: allow a single Solana connection"),
+          makeEl("label", { class: "sol-check" }, plainHttpChk, "Test networks only: allow a plain http connection on this computer")
+        )
       )
     );
   }

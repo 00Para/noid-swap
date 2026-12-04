@@ -899,6 +899,19 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   await page.flush();
   assert.equal(page.byId("sol-root").hidden, false);
   assert.ok(page.calls.some((c) => c.url === "/api/sol/state" && c.headers["x-swap-token"] === token));
+  // The 0.4.0 release start: the panel opens on mainnet with the release's two endpoints, so nobody types a network or an address,
+  // and it offers SOL and USDC on Solana but not USDT.
+  assert.equal(page.byId("sol-profile-select").value, "sol-mainnet");
+  assert.equal(page.byId("sol-rpc-primary").value, "https://api.mainnet-beta.solana.com");
+  assert.equal(page.byId("sol-rpc-secondary").value, "https://solana-rpc.publicnode.com");
+  assert.doesNotMatch(textOf(page.byId("sol-asset-select")), /USDT/);
+  assert.match(textOf(page.byId("sol-asset-select")), /USDC/);
+  // Choosing a test network (in the Advanced part) takes the mainnet endpoints back: they are not devnet endpoints
+  page.byId("sol-profile-select").value = "sol-devnet";
+  await page.byId("sol-profile-select").fire("change");
+  assert.equal(page.byId("sol-profile-select").value, "sol-devnet");
+  assert.equal(page.byId("sol-rpc-primary").value, "");
+  assert.equal(page.byId("sol-rpc-secondary").value, "");
   // Renders active swap & FundNoid instructions cleanly (L-1: o1... bech32m contract_root + accurate label)
   assert.equal(page.text("sol-fundnoid-root"), TEST_CONTRACT_ROOT);
   assert.equal(page.text("sol-fundnoid-amount"), "10000000");
@@ -984,9 +997,8 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.match(page.text("sol-freeze-banner"), /Circle/i);
   assert.equal(page.byId("sol-create-bob-sender").value, TEST_BOB_SOL);
 
-  // Devnet disables USDT option; Mainnet auto-fills pinned program ID, keeps single-RPC disabled, and enables create/encode/check
-  const usdtOpt = page.byId("sol-asset-select").children.find((o) => o.attrs.value === "usdt");
-  assert.equal(usdtOpt.disabled, true);
+  // 0.4.0 offers SOL and USDC on Solana: there is no USDT option on any network. Mainnet auto-fills pinned program ID, keeps single-RPC disabled, and enables create/encode/check
+  assert.equal(page.byId("sol-asset-select").children.find((o) => o.attrs.value === "usdt"), undefined);
 
   page.byId("sol-profile-select").value = "sol-mainnet";
   await page.byId("sol-profile-select").fire("change");
@@ -997,13 +1009,11 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.equal(page.byId("sol-create-submit").disabled, false);
   assert.equal(page.byId("sol-check-program-btn").disabled, false);
 
-  // Switching back to devnet while asset was usdt reverts asset to sol
-  page.byId("sol-asset-select").value = "usdt";
-  await page.byId("sol-asset-select").fire("change");
-  assert.equal(page.byId("sol-asset-select").value, "usdt");
+  // USDC is supported on every network, so going back to devnet keeps it
+  assert.equal(page.byId("sol-asset-select").value, "usdc");
   page.byId("sol-profile-select").value = "sol-devnet";
   await page.byId("sol-profile-select").fire("change");
-  assert.equal(page.byId("sol-asset-select").value, "sol");
+  assert.equal(page.byId("sol-asset-select").value, "usdc");
 });
 
 test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId, Alice/Bob create UX, Mainnet selftest disabled, encode copy, stale-selection guard, selftest list sync", async (t) => {

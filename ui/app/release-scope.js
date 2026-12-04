@@ -7,6 +7,11 @@
  *
  * v0.4.0 ships Solana Mainnet + Ethereum only, so this is `false`. To show Bitcoin again (v0.5.0) change this one
  * value to `true`. A page that does not load this file reads "undefined" and hides Bitcoin too (fail-closed).
+ *
+ * `SOL_USDT_UI_ENABLED` is the same kind of switch for USDT on Solana: v0.4.0 offers SOL and USDC (SPL) on Solana, so
+ * it is `false` and the Solana panel and the Orderbook do not offer USDT there. Ethereum keeps ETH, USDT and USDC.
+ * `SOL_START_ON_MAINNET` makes the Solana panel open on mainnet with the release's two default endpoints, so a person
+ * is never asked for a network or a web address. Neither switch enables anything the backend does not already allow.
  */
 (function (root, factory) {
   const api = factory();
@@ -16,5 +21,7 @@
   "use strict";
   return Object.freeze({
     BTC_UI_ENABLED: false,
+    SOL_USDT_UI_ENABLED: false,
+    SOL_START_ON_MAINNET: true,
   });
 });

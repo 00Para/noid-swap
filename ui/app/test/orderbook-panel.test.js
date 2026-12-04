@@ -368,7 +368,7 @@ test("2. DOM rendering: Buy/Sell NOID tables, side tabs, Maker dry-run/live/halt
   await assetSel.fire("change");
   assert.equal(fetched[fetched.length - 1].url, "/api/orderbook/snapshot?chain=sol&network=devnet&asset=SOL");
 
-  // Post Offer drawer: selecting sol/mainnet locks posting with clear alert
+  // Post Offer drawer: sol/mainnet is open in 0.4.0 (its program is pinned): no lock alert, no "(disabled)" label, and no USDT on Solana
   await root.querySelector("#ob-post-toggle").click();
   const postChain = root.querySelector("#ob-post-chain");
   postChain.value = "sol";
@@ -376,10 +376,10 @@ test("2. DOM rendering: Buy/Sell NOID tables, side tabs, Maker dry-run/live/halt
   const postNet = root.querySelector("#ob-post-network");
   postNet.value = "mainnet";
   await postNet.fire("change");
-  const lockAlert = root.querySelector("#ob-sol-mainnet-lock");
-  assert.ok(lockAlert, "Solana Mainnet lock warning rendered");
-  assert.match(squash(textOf(lockAlert)), /Solana Mainnet is locked until a program ID is pinned/i);
-  assert.equal(root.querySelector("#ob-preview-btn").disabled, true);
+  assert.equal(root.querySelector("#ob-sol-mainnet-lock"), null, "no Solana Mainnet lock warning once the program is pinned");
+  assert.doesNotMatch(squash(textOf(root.querySelector("#ob-post-network"))), /disabled/i);
+  assert.doesNotMatch(squash(textOf(root.querySelector("#ob-post-asset"))), /USDT/);
+  assert.match(squash(textOf(root.querySelector("#ob-post-asset"))), /USDC/);
 });
 
 // ------------------------------------------------------------------ 3. XSS & Bidi Override Sanitization
