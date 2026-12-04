@@ -754,6 +754,8 @@
     // "Advanced" fold, opened when mainnet is not the choice (a test network picked, an invitation for one, or a build with no mainnet).
     const netAdv = el("details", { class: "newswap-opt ns-net", id: "ns-network-adv" }, el("summary", { text: "Advanced: use a test network instead" }), profile.box);
     if (DEFAULT_PROFILE !== "production") netAdv.open = true;
+    // Almost nobody needs this tick: the program starts with two independent nodes per chain. It stays off, in a closed fold, and opens if the program's answer to a swap needs it.
+    const singleFold = el("details", { class: "newswap-opt ns-single", id: "ns-single-fold" }, el("summary", { text: "Advanced: I only have one node per chain" }), el("label", { class: "ack", for: `${F}-single_node_ok` }, single, el("span", {}, " I accept a single node per chain for this swap. ", el("strong", { text: "Never tick this for a swap with someone you do not know:" }), " one node that lies can make the program act on a false chain. Leave it empty unless you control both sides.")));
     const general = el("p", { class: "attn", id: "ns-general", role: "alert" });
 
     // the invitation: fills the form, never a payout
@@ -973,6 +975,7 @@
       // an error inside the optional settings opens them
       if (OPTIONAL_KEYS.some((k) => by[k].err.textContent)) optional.open = true;
       if (by.profile && by.profile.err.textContent) netAdv.open = true;
+      if (left.length) singleFold.open = true; // the one-node tick is folded away: an error the person must read never hides behind it
       return left;
     };
 
@@ -1434,7 +1437,7 @@
       bobSec,
       ownSec,
       el("label", { class: "ack", for: `${F}-remember` }, remember, el("span", { text: " Use these addresses for my next swaps" })),
-      el("label", { class: "ack", for: `${F}-single_node_ok` }, single, el("span", {}, " I accept a single node per chain for this swap. ", el("strong", { text: "Never tick this for a swap with someone you do not know:" }), " one node that lies can make the program act on a false chain. Leave it empty unless you control both sides.")),
+      singleFold,
       optional,
       limitsFold,
       general,

@@ -101,6 +101,9 @@ test("New swap opens on Ethereum mainnet with #ns-profile outside #ns-optional, 
   assert.equal(g("ns-network-adv").open, false, "the test-network choice sits in a closed Advanced fold on mainnet");
   assert.equal(g("ns-network-adv").contains(g("ns-profile")), true);
   assert.match(textOf(g("ns-network-adv")), /Advanced: use a test network instead/);
+  assert.equal(g("ns-single-fold").open, false, "the one-node tick sits in a closed fold");
+  assert.equal(g("ns-single-fold").contains(g("ns-single_node_ok")), true);
+  assert.equal(!!g("ns-single_node_ok").checked, false, "and stays off");
   assert.equal(textOf(g("ns-hint-noid_amount")), "At most 20,000 NOID per swap on mainnet.");
   assert.equal(textOf(g("ns-hint-eth_amount")), "At most 1 ETH per swap on mainnet.");
   assert.equal(g("ns-mainnet-tag").hidden, false);
