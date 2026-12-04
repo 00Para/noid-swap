@@ -109,12 +109,16 @@ test("get ready: three rows with a word each; a fully ready computer says so, an
 });
 
 test("get ready: an unconfirmed recovery code and an unreachable Ethereum say Needs you, with one fix button each", async () => {
+  const opened = [];
   const page = await loadPage({
-    fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], vault: { ready: true, recovery_confirmed: false }, node: { noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: { state: "unreachable", endpoints: 2, checked_at: 1 } } }) }) }),
+    fetch: F.router({ "POST /api/program/open": (u, body) => { opened.push(body); return { status: 200, body: { ok: true } }; }, "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], vault: { ready: true, recovery_confirmed: false }, node: { noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: { state: "unreachable", endpoints: 2, checked_at: 1 } } }) }) }),
   });
   assert.match(textOf(page.byId("pg-ck-eth")), /Needs you/);
   assert.match(textOf(page.byId("pg-ck-vault")), /Needs you/);
   assert.match(textOf(page.byId("pg-ck-noid")), /Ready/);
   assert.match(textOf(page.byId("pg-ck-sum")), /^2 things left before your first swap\./);
   assert.ok(page.byId("pg-ck-eth-fix") && page.byId("pg-ck-vault-fix"));
+  await page.byId("pg-ck-vault-fix").click();
+  await page.flush();
+  assert.deepEqual(opened, [{ what: "recovery-code" }], "the fix button really asks the program to open the recovery code");
 });

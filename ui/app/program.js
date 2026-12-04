@@ -252,6 +252,8 @@
   function readyChecklist(prog, nodes, guideGo, h) {
     const el = H.el;
     const v = vaultNotes(prog);
+    // the page's handlers carry the same opener under two names (operator.js progHandlers): take either, so the fix button never silently goes missing
+    const opener = h && typeof h.openProgram === "function" ? h.openProgram : h && typeof h.open === "function" ? h.open : null;
     const rows = [];
     const row = (id, ready, label, why, button) => {
       rows.push(ready);
@@ -277,7 +279,7 @@
         !v.not_ready && !v.unconfirmed,
         "Recovery code",
         v.not_ready ? "The key store is not open. Close the program and open it again." : v.unconfirmed ? "Write your recovery code down: without it a swap cannot be restored on another computer." : "Written down and confirmed.",
-        v.unconfirmed && h && typeof h.open === "function" ? el("button", { type: "button", class: "btn sm", id: "pg-ck-vault-fix", onclick: () => h.open("recovery-code") }, "Show my recovery code") : null
+        v.unconfirmed && opener ? el("button", { type: "button", class: "btn sm", id: "pg-ck-vault-fix", onclick: () => opener("recovery-code") }, "Show my recovery code") : null
       ),
     ];
     const left = rows.filter((r) => !r).length;
@@ -988,7 +990,8 @@
       // an error inside the optional settings opens them
       if (OPTIONAL_KEYS.some((k) => by[k].err.textContent)) optional.open = true;
       if (by.profile && by.profile.err.textContent) netAdv.open = true;
-      if (left.length) singleFold.open = true; // the one-node tick is folded away: an error the person must read never hides behind it
+      // the one-node tick is folded away; it opens only when the program's answer is about nodes (never nudged open by an unrelated error)
+      if (left.some((m) => /single[_ ]node|second node|two (independent |distinct )?(nodes|rpc)|requires 2/i.test(String(m)))) singleFold.open = true;
       return left;
     };
 

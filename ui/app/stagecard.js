@@ -492,7 +492,7 @@
         else if (id === "funding_final") {
           // R4: the clock time is the deadline's row plus 20 blocks (19 for finality, 1 for the sweep), at the nominal 30 s a block
           const back = NT() ? NT().aliceBack(view, now) : null;
-          const waitBobLock = isErc20 ? `Waiting for Bob to lock his ${asset}` : "Waiting for the other person to lock their ETH";
+          const waitBobLock = isErc20 ? `Waiting for the other person to lock their ${asset}` : "Waiting for the other person to lock their ETH";
           if (back && !back.passed) {
             set("swap", waitBobLock, `If the other person does not lock: your NOID is back by about ${A().card.hhmm(back.unix)}.`);
             m.timesNote = "alice";

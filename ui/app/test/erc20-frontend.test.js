@@ -734,7 +734,7 @@ test("stage card & ticket: honest trust footer distinguishes HTLC vs Tether/Circ
   const usdtRows = usdtPage.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"));
   await usdtRows[1].click();
   await usdtPage.flush();
-  assert.equal(squash(textOf(usdtPage.byId("pg-headline"))), "Waiting for Bob to lock his USDT");
+  assert.equal(squash(textOf(usdtPage.byId("pg-headline"))), "Waiting for the other person to lock their USDT");
   const usdtTrust = usdtPage.byId("pg-ticket").querySelector(".tk-trust");
   assert.ok(has(usdtTrust, "erc20"));
   const usdtTrustText = squash(textOf(usdtTrust));

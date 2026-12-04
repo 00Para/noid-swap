@@ -966,6 +966,7 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.match(reviewText, /Check this, then confirm/);
   assert.match(reviewText, /0\.1 SOL/);
   assert.match(reviewText, /Solana devnet: a test network/);
+  assert.match(reviewText, /Program\s*[1-9A-HJ-NP-Za-km-z]{32,44}/, "the review names the swap program it will act on");
   const callsBeforeReview = solCalls.length;
   await page.byId("sol-review-cancel-btn").click();
   assert.equal(page.byId("sol-review-send-btn"), null, "Go back closes the review");
@@ -978,6 +979,8 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.equal(solCalls[solCalls.length - 1][1].send, true);
   assert.equal(solCalls[solCalls.length - 1][1].typedConfirm, expected, "the review sends the phrase the server checks");
   assert.equal(page.byId("sol-review-send-btn"), null, "the review closes after the send");
+  assert.equal(page.byId("sol-live-confirm-text").value, "", "the filled-in phrase is cleared after the send");
+  assert.equal(page.byId("sol-action-send-btn").disabled, true, "so the hand-typed Send now is not left unlocked");
 
   // Wrong typed confirmation keeps Live Send disabled
   page.byId("sol-live-confirm-text").value = "SEND LOCK WRONG";

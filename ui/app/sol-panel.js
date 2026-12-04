@@ -1518,6 +1518,8 @@
     const reviewParts = /^SEND (\S+) (.+) ON (\S+)$/.exec(expected || "");
     const reviewNet = reviewParts ? reviewParts[3] : "";
     const reviewWhere = reviewNet === "MAINNET" ? "Solana mainnet: real funds" : reviewNet === "DEVNET" ? "Solana devnet: a test network" : reviewNet === "REHEARSAL" ? "A rehearsal network on this computer" : reviewNet || "unknown";
+    const reviewAct = ui.opForm.action;
+    const reviewAddr = (label, v) => (v ? kv(label, v) : null);
     const reviewBlocked = ui.busy || isSwapMainnetBlocked(swap) || !expected;
     const reviewOpenBtn = makeEl("button", {
       id: "sol-review-open-btn",
@@ -1538,7 +1540,13 @@
       onclick: async () => {
         ui.opForm.typedConfirm = expected;
         ui.reviewKey = "";
-        await onHtlcAction(true);
+        try {
+          await onHtlcAction(true);
+        } finally {
+          // the filled-in phrase is for this one send: a failed send must not leave the hand-typed "Send now" button unlocked
+          ui.opForm.typedConfirm = "";
+          render();
+        }
       },
       text: "Confirm and send",
     });
@@ -1563,6 +1571,10 @@
             kv("What", actionLabelForSwap(currentActionSpec(), swap)),
             kv("Amount", reviewParts ? reviewParts[2] : expected),
             kv("Where", reviewWhere),
+            reviewAddr("Program", swap.programId),
+            reviewAct === "lock" ? reviewAddr("Can be claimed to", swap.aliceReceiver) : null,
+            reviewAct === "claim" ? reviewAddr("Funds go to", swap.aliceReceiver) : null,
+            reviewAct === "refund" || reviewAct === "refund_close" || reviewAct === "close" ? reviewAddr("A refund goes to", swap.bobSender) : null,
             kv("Swap", swap.id)
           ),
           reviewNet === "MAINNET" ? makeEl("p", { class: "sol-hint", text: "This sends a real transaction with real funds. It cannot be taken back." }) : null,
