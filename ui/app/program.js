@@ -1327,7 +1327,7 @@
     root = el(
       "section",
       { class: "pg-form ns", "aria-labelledby": "ns-h" },
-      el("div", { class: "card-head" }, el("h1", { id: "ns-h", text: "New swap" }), el("div", { class: "right" }, mainnetTag, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Cancel"))),
+      el("div", { class: "card-head" }, el("div", { class: "pg-headL" }, el("button", { type: "button", class: "pg-back", onclick: () => h && h.cancel && h.cancel() }, ic("chevL"), "Your swaps"), el("h1", { id: "ns-h", text: "New swap" })), el("div", { class: "right" }, mainnetTag, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Cancel"))),
       inviteBox,
       role.box,
       ethAsset ? ethAsset.box : null,

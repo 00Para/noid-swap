@@ -1940,6 +1940,7 @@
         el(
           "div",
           { class: "ob-title-group" },
+          el("button", { id: "ob-back-btn", type: "button", class: "pg-back", "aria-label": "Close the orderbook", onclick: () => close(), text: "← Back" }),
           el("h2", { class: "ob-title", text: "Two-sided orderbook" }),
           el("p", {
             class: "ob-subtitle",

@@ -1573,12 +1573,14 @@
       text: "Refresh Solana",
     });
 
+    // Back is the first thing in the header, on the left, where a person looks for it (it keeps the id the Close button had)
     const closeBtn = makeEl("button", {
       id: "sol-close-btn",
       type: "button",
-      class: "btn ghost sm",
+      class: "pg-back",
+      "aria-label": "Back to your swaps",
       onclick: () => close(),
-      text: "Close",
+      text: "← Your swaps",
     });
 
     const head = makeEl(
@@ -1587,13 +1589,14 @@
       makeEl(
         "div",
         { class: "sol-title-wrap" },
+        closeBtn,
         makeEl("h2", { class: "sol-title" }, "Solana Atomic Swaps ", makeEl("span", { class: "sol-pill", text: "HTLC" })),
         makeEl("p", {
           class: "sol-subtitle",
           text: "Bridge-free NOID <-> SOL / USDC / USDT atomic swaps. Mainnet remains fail-closed until program ID is pinned.",
         })
       ),
-      makeEl("div", { class: "sol-head-tools" }, passPill, refreshBtn, closeBtn)
+      makeEl("div", { class: "sol-head-tools" }, passPill, refreshBtn)
     );
 
     const bodyGrid = makeEl(
