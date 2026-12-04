@@ -34,7 +34,7 @@
     selectedSwapId: null,
     selectedSwap: null,
     notice: null, // { kind: "ok"|"warn"|"danger", text: string }
-    log: { kind: "", text: "Ready. Open a Solana swap or paste a no1dinv1:... v3 code." },
+    log: { kind: "", text: "Ready. Open a Solana swap or paste an invite code." },
     config: {
       profile: "sol-devnet",
       asset: "sol",
@@ -1095,7 +1095,7 @@
       "section",
       { class: "sol-card" },
       makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Invite code" }), parseBtn),
-      makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-v3-code", text: "Paste v3 code or JSON" }), codeArea),
+      makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-v3-code", text: "Paste an invite code" }), codeArea),
       canonicalBox,
       makeEl(
         "div",
@@ -1352,7 +1352,7 @@
         "section",
         { id: "sol-inspector", class: "sol-card" },
         makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "This swap" })),
-        makeEl("p", { class: "sol-hint", text: "Select or create a Solana swap to inspect state, external FundNoid instructions, local Tick/Status, and guarded HTLC actions." })
+        makeEl("p", { class: "sol-hint", text: "Open one of your Solana swaps, or paste an invite code, to see where it stands and what to do next." })
       );
     }
 
@@ -1616,7 +1616,7 @@
       makeEl(
         "div",
         { class: "sol-form-grid" },
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-action-kind", text: "HTLC Operation" }), actionSel),
+        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-action-kind", text: "Next step" }), actionSel),
         ui.opForm.action === "lock"
           ? makeEl(
               "div",
