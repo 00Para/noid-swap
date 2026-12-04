@@ -1373,7 +1373,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onSelftest(),
-      text: "Selftest",
+      text: "Self-check",
     });
     const tickReadBtn = makeEl("button", {
       id: "sol-tick-read-btn",
@@ -1381,7 +1381,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onTick(false),
-      text: "Tick (read)",
+      text: "Check progress",
     });
     const tickWriteBtn = makeEl("button", {
       id: "sol-tick-write-btn",
@@ -1389,7 +1389,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onTick(true),
-      text: "Tick --write",
+      text: "Check progress and save",
     });
     const statusBtn = makeEl("button", {
       id: "sol-status-btn",
@@ -1397,7 +1397,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onLiveStatus(),
-      text: "Live Status",
+      text: "Live status",
     });
 
     const actionSel = makeEl(
@@ -1475,7 +1475,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onHtlcAction(false),
-      text: "Dry-Run (send: false)",
+      text: "Check first (nothing is sent)",
     });
 
     const expected = expectedConfirmForActive();
@@ -1487,7 +1487,7 @@
       class: "sol-btn-danger",
       disabled: ui.busy || isSwapMainnetBlocked(swap) || !confirmMatched ? true : null,
       onclick: () => onHtlcAction(true),
-      text: "Live Send (send: true)",
+      text: "Send now",
     });
 
     const confirmInp = makeEl("input", {
@@ -1510,6 +1510,65 @@
       },
     });
     confirmInp.value = ui.opForm.typedConfirm;
+
+    // The review: what will be sent, in words and with the exact amount, and one button. The phrase the server checks is filled in
+    // from the swap's own expectedConfirms (the server still verifies it); typing it by hand stays available under Advanced.
+    const reviewKey = `${swap.id}|${ui.opForm.action}|${expected}`;
+    const reviewOpen = Boolean(expected) && ui.reviewKey === reviewKey;
+    const reviewParts = /^SEND (\S+) (.+) ON (\S+)$/.exec(expected || "");
+    const reviewNet = reviewParts ? reviewParts[3] : "";
+    const reviewWhere = reviewNet === "MAINNET" ? "Solana mainnet: real funds" : reviewNet === "DEVNET" ? "Solana devnet: a test network" : reviewNet === "REHEARSAL" ? "A rehearsal network on this computer" : reviewNet || "unknown";
+    const reviewBlocked = ui.busy || isSwapMainnetBlocked(swap) || !expected;
+    const reviewOpenBtn = makeEl("button", {
+      id: "sol-review-open-btn",
+      type: "button",
+      class: "sol-btn-danger",
+      disabled: reviewBlocked ? true : null,
+      onclick: () => {
+        ui.reviewKey = reviewKey;
+        render();
+      },
+      text: "Review and send",
+    });
+    const reviewSendBtn = makeEl("button", {
+      id: "sol-review-send-btn",
+      type: "button",
+      class: "sol-btn-danger",
+      disabled: reviewBlocked ? true : null,
+      onclick: async () => {
+        ui.opForm.typedConfirm = expected;
+        ui.reviewKey = "";
+        await onHtlcAction(true);
+      },
+      text: "Confirm and send",
+    });
+    const reviewCancelBtn = makeEl("button", {
+      id: "sol-review-cancel-btn",
+      type: "button",
+      class: "btn ghost sm",
+      onclick: () => {
+        ui.reviewKey = "";
+        render();
+      },
+      text: "Go back",
+    });
+    const reviewBox = reviewOpen
+      ? makeEl(
+          "div",
+          { id: "sol-review", class: "sol-review-box", role: "group", "aria-label": "Check this before you send" },
+          makeEl("h4", { text: "Check this, then confirm" }),
+          makeEl(
+            "div",
+            { class: "sol-kv" },
+            kv("What", actionLabelForSwap(currentActionSpec(), swap)),
+            kv("Amount", reviewParts ? reviewParts[2] : expected),
+            kv("Where", reviewWhere),
+            kv("Swap", swap.id)
+          ),
+          reviewNet === "MAINNET" ? makeEl("p", { class: "sol-hint", text: "This sends a real transaction with real funds. It cannot be taken back." }) : null,
+          makeEl("div", { class: "sol-btn-row" }, reviewSendBtn, reviewCancelBtn)
+        )
+      : makeEl("div", { id: "sol-review", class: "sol-btn-row" }, reviewOpenBtn);
 
     const claimNoidNote =
       ui.opForm.action === "claim_noid"
@@ -1553,7 +1612,7 @@
       ),
       renderFundNoidBox(swap),
       tickLockIdField,
-      makeEl("div", { class: "sol-btn-row" }, selftestBtn, tickReadBtn, tickWriteBtn, statusBtn),
+      makeEl("details", { class: "sol-adv", id: "sol-checks" }, makeEl("summary", { text: "Advanced: checks and status" }), makeEl("div", { class: "sol-btn-row" }, selftestBtn, tickReadBtn, tickWriteBtn, statusBtn)),
       makeEl(
         "div",
         { class: "sol-form-grid" },
@@ -1573,13 +1632,19 @@
       ),
       claimNoidNote,
       makeEl("div", { class: "sol-btn-row" }, dryRunBtn),
+      reviewBox,
       makeEl(
-        "div",
-        { class: "sol-send-guard" },
-        makeEl("div", { class: "sol-kv-k", text: "Required typed confirmation to unlock Live Send (send: true)" }),
-        makeEl("div", { id: "sol-expected-confirm", class: "sol-confirm-expected", text: expected || "Unavailable" }),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-live-confirm-text", text: "Type exact confirmation phrase above" }), confirmInp),
-        makeEl("div", { class: "sol-btn-row" }, sendBtn)
+        "details",
+        { class: "sol-adv", id: "sol-typed" },
+        makeEl("summary", { text: "Advanced: type the confirmation phrase yourself" }),
+        makeEl(
+          "div",
+          { class: "sol-send-guard" },
+          makeEl("div", { class: "sol-kv-k", text: "The phrase the program checks before it sends" }),
+          makeEl("div", { id: "sol-expected-confirm", class: "sol-confirm-expected", text: expected || "Unavailable" }),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-live-confirm-text", text: "Type exact confirmation phrase above" }), confirmInp),
+          makeEl("div", { class: "sol-btn-row" }, sendBtn)
+        )
       )
     );
   }
@@ -1689,6 +1754,18 @@
     return open();
   }
 
+  /** Opens the panel on one coin (from the "Swap NOID with" row of New swap). Only the coins this release offers are taken. */
+  async function openWithAsset(asset) {
+    const a = String(asset || "").toLowerCase();
+    if (a === "sol" || a === "usdc" || (a === "usdt" && usdtOffered())) applyAssetChange(a);
+    ui.open = true;
+    render();
+    if (!ui.loadedOnce && !ui.loading) {
+      await refresh();
+    }
+    return getState();
+  }
+
   async function openWithInvite(payload) {
     fillFromInvitePayload(payload);
     setNotice("ok", "Loaded Solana v3 invitation into Create Swap form.");
@@ -1726,6 +1803,7 @@
     toggle,
     open,
     close,
+    openWithAsset,
     openWithInvite,
     refresh,
     getState,

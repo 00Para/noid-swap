@@ -363,3 +363,5 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-adv { margin-top: var(--s3, 12px); border-top: 1px solid var(--edge, #2a2f36); padding-top: var(--s2, 8px); }
 .sol-adv > summary { cursor: pointer; color: var(--quiet, #9aa3ad); font-size: 13.5px; padding: 4px 0; }
 .sol-adv[open] > summary { margin-bottom: var(--s2, 8px); }
+.sol-review-box { margin: var(--s3, 12px) 0; padding: var(--s3, 12px); border: 1px solid var(--edge, #2a2f36); border-radius: 8px; background: var(--raise, #14171c); }
+.sol-review-box h4 { margin: 0 0 var(--s2, 8px); font-size: 15px; }

@@ -779,8 +779,10 @@
       if (offerLine) offerLine.textContent = `You have ${curAsset} and want NOID. Fill this in; then press Post to the offers board on your swap card.`;
       if (mainnetTag) mainnetTag.textContent = `Ethereum mainnet: real ${curAsset} and real NOID`;
     };
+    let onAssetChanged = null;
     const applyAsset = (asset, opts = {}) => {
       curAsset = isErc20Asset(asset) ? asset : "ETH";
+      if (onAssetChanged) onAssetChanged();
       if (!opts.keepInvToken) invToken = null;
       if (ethAsset && ethAsset.control.value !== curAsset) ethAsset.control.value = curAsset;
       const coin = curAsset === "ETH" ? "eth" : curAsset.toLowerCase();
@@ -1324,10 +1326,50 @@
     for (const c of [noid, eth, gas, tip, hcLead]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshFacts());
     for (const c of [bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => drawAddresses());
 
+    // "Swap NOID with": one row of coins, each with its mark and its chain. The Ethereum coins set the form's asset; the Solana coins open
+    // the Solana panel on that coin (a Solana swap has its own panel and its own file), so a person never hunts for a separate button.
+    const solPanel = () => (typeof window !== "undefined" && window.NoidSolPanel && typeof window.NoidSolPanel.openWithAsset === "function" ? window.NoidSolPanel : null);
+    const pickTiles = [];
+    const pickRow = el("div", { class: "ns-tiles", role: "group", "aria-label": "Swap NOID with" });
+    const addTile = (chain, asset) => {
+      const coin = asset.toLowerCase();
+      const tile = el(
+        "button",
+        {
+          type: "button",
+          class: `ns-tile ${coin}`,
+          "aria-pressed": "false",
+          onclick: async () => {
+            if (chain === "eth") {
+              applyAsset(asset);
+              refreshAll();
+            } else if (solPanel()) {
+              if (h && h.cancel) h.cancel();
+              await solPanel().openWithAsset(coin);
+            }
+          },
+        },
+        glyph(coin),
+        el("span", { class: "ns-tile-t", text: asset }),
+        el("span", { class: "ns-tile-s", text: chain === "eth" ? "on Ethereum" : "on Solana" })
+      );
+      pickTiles.push({ tile, chain, asset });
+      pickRow.appendChild(tile);
+    };
+    for (const a of ethAsset ? formAssets : ["ETH"]) addTile("eth", a);
+    if (solPanel()) for (const a of ["SOL", "USDC"]) addTile("sol", a);
+    onAssetChanged = () => {
+      for (const t of pickTiles) t.tile.setAttribute("aria-pressed", t.chain === "eth" && t.asset === curAsset ? "true" : "false");
+    };
+    onAssetChanged();
+    if (ethAsset && pickTiles.length > 1) ethAsset.box.hidden = true; // the row above is the one place to choose it
+    const pickSec = el("section", { class: "ns-sec ns-pick", "aria-labelledby": "ns-h-pick" }, el("h2", { id: "ns-h-pick", text: "Swap NOID with" }), pickRow);
+
     root = el(
       "section",
       { class: "pg-form ns", "aria-labelledby": "ns-h" },
       el("div", { class: "card-head" }, el("div", { class: "pg-headL" }, el("button", { type: "button", class: "pg-back", onclick: () => h && h.cancel && h.cancel() }, ic("chevL"), "Your swaps"), el("h1", { id: "ns-h", text: "New swap" })), el("div", { class: "right" }, mainnetTag, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Cancel"))),
+      pickSec,
       inviteBox,
       role.box,
       ethAsset ? ethAsset.box : null,

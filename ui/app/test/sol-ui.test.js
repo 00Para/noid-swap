@@ -958,6 +958,27 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.equal(solCalls[solCalls.length - 1][1].send, false);
   assert.equal(solCalls[solCalls.length - 1][1].rpc, "https://api.devnet.solana.com");
 
+  // The review: what will be sent, in words with the exact amount, and one button. The phrase the server checks is filled in from the swap's own
+  // expectedConfirms, so nothing is typed; going back sends nothing.
+  assert.equal(page.byId("sol-review-send-btn"), null, "no confirm button before the review is opened");
+  await page.byId("sol-review-open-btn").click();
+  const reviewText = textOf(page.byId("sol-review"));
+  assert.match(reviewText, /Check this, then confirm/);
+  assert.match(reviewText, /0\.1 SOL/);
+  assert.match(reviewText, /Solana devnet: a test network/);
+  const callsBeforeReview = solCalls.length;
+  await page.byId("sol-review-cancel-btn").click();
+  assert.equal(page.byId("sol-review-send-btn"), null, "Go back closes the review");
+  assert.equal(solCalls.length, callsBeforeReview, "going back sends nothing");
+  await page.byId("sol-review-open-btn").click();
+  await page.byId("sol-review-send-btn").click();
+  await page.flush();
+  assert.equal(solCalls.length, callsBeforeReview + 1);
+  assert.equal(solCalls[solCalls.length - 1][0], "POST /api/sol/swaps/action");
+  assert.equal(solCalls[solCalls.length - 1][1].send, true);
+  assert.equal(solCalls[solCalls.length - 1][1].typedConfirm, expected, "the review sends the phrase the server checks");
+  assert.equal(page.byId("sol-review-send-btn"), null, "the review closes after the send");
+
   // Wrong typed confirmation keeps Live Send disabled
   page.byId("sol-live-confirm-text").value = "SEND LOCK WRONG";
   await page.byId("sol-live-confirm-text").fire("input");

@@ -33,7 +33,7 @@ test("the new-swap form: the side first and on its own, then the convert with th
   const section = root.children[0];
   assert.ok(has(section, "pg-form") && has(section, "ns"));
   const order = section.children.map((c) => (has(c, "card-head") ? "head" : has(c, "invite-open") ? "invite" : has(c, "field") ? "field:" + c.all((n) => n.tag === "select")[0].attrs.id : has(c, "convert") ? "convert" : has(c, "ns-facts") ? "facts" : has(c, "ns-sec") ? "sec:" + c.querySelector("h2").textContent : has(c, "ack") ? "ack" : has(c, "form-end") ? "end" : c.tag));
-  assert.deepEqual(order.slice(0, 8), ["head", "invite", "field:ns-role", "field:ns-profile", "convert", "facts", "sec:Bob's addresses", "sec:Your own addresses"]);
+  assert.deepEqual(order.slice(0, 9), ["head", "sec:Swap NOID with", "invite", "field:ns-role", "field:ns-profile", "convert", "facts", "sec:Bob's addresses", "sec:Your own addresses"]);
   assert.equal(order[order.length - 1], "end");
   // each amount is a block: the label, the coin glyph, the figure, the ticker, the chain, then its hint and its error
   const convert = section.children.find((c) => has(c, "convert"));
@@ -48,7 +48,7 @@ test("the new-swap form: the side first and on its own, then the convert with th
   assert.equal(root.all((n) => n.tag === "label" && n.attrs.for === "ns-noid_amount").length, 1);
   assert.equal(g("ns-noid_amount").attrs["aria-describedby"], "ns-hint-noid_amount ns-err-noid_amount");
   // the two address grids keep the form-grid class and the address fields are marked code
-  const secs = section.children.filter((c) => has(c, "ns-sec"));
+  const secs = section.children.filter((c) => has(c, "ns-sec") && !has(c, "ns-pick"));
   for (const s of secs) assert.equal(s.all((n) => has(n, "form-grid")).length, 1);
   for (const id of ["ns-bob_noid", "ns-bob_eth", "ns-noid_payout", "ns-eth_payout", "ns-contract"]) assert.equal(has(root.all((n) => n.attrs.id === id)[0].parent, "code"), true, id);
 });
@@ -59,7 +59,7 @@ test("the side decides which amount is given and which section is there: Bob giv
   const section = root.children[0];
   assert.equal(has(section, "is-bob"), true, "the form carries the side, so the blocks swap places");
   assert.deepEqual([textOf(label("ns-noid_amount")).trim(), textOf(label("ns-eth_amount")).trim()], ["You get", "You give"]);
-  const secs = section.children.filter((c) => has(c, "ns-sec"));
+  const secs = section.children.filter((c) => has(c, "ns-sec") && !has(c, "ns-pick"));
   assert.equal(secs[0].hidden, true);
   assert.equal(secs[1].hidden, false);
   const own = secs[1].all((n) => n.tag === "input").map((n) => n.attrs.id);
@@ -177,4 +177,19 @@ test("the forms' rules of the stylesheet: the three pinned lines are untouched a
     for (const one of l.slice(0, l.indexOf("{")).split(",")) assert.match(one.trim(), /^(\.pg-form|\.ns|\.st|\.invite|\.form-end|\.set-|\.ns-sec)/, `not scoped to the forms: ${one.trim()}`);
   }
   assert.ok(css.split("\n").some((l) => l === ".spend-box p, .confirm-body p { overflow-wrap: anywhere; }"));
+});
+
+test("the first row of the form is 'Swap NOID with': a tile per coin with its mark and its chain, ETH on, and the Solana tiles open the Solana panel on that coin", async () => {
+  const { page, root } = await formPage();
+  const tiles = root.all((n) => n.tag === "button" && has(n, "ns-tile"));
+  const words = tiles.map((t) => [t.querySelector(".ns-tile-t").textContent, t.querySelector(".ns-tile-s").textContent]);
+  assert.deepEqual(words, [["ETH", "on Ethereum"], ["SOL", "on Solana"], ["USDC", "on Solana"]]);
+  assert.deepEqual(tiles.map((t) => t.attrs["aria-pressed"]), ["true", "false", "false"], "the form's own asset is the one that is on");
+  for (const t of tiles) assert.ok(t.all((n) => n.tag === "svg").length >= 1, "every tile carries its coin's mark");
+  assert.equal(page.byId("sol-root").hidden, true);
+  await tiles[1].click(); // SOL on Solana
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, false, "the Solana panel opens");
+  assert.equal(page.byId("sol-asset-select").value, "sol", "on SOL");
+  assert.equal(page.byId("ns-h"), null, "the New swap form is left");
 });

@@ -1228,3 +1228,8 @@ span.amt.sol .tic { color: var(--sol); }
 .ns-undeployed { margin: 0; }
 .issuer-risk-banner { padding: var(--s3) var(--s4); margin: var(--s3) 0; border: 1px solid var(--due-rule); border-left: 3px solid var(--due); border-radius: var(--r-ctl); background: var(--due-bg); color: var(--text); font-size: 13.5px; line-height: 1.5; }
 .pr-asset { margin: 0 0 var(--s4); max-width: 340px; }
+.ns-pick .ns-tiles { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.ns-tile { display: inline-flex; align-items: center; gap: var(--s2); min-height: 44px; padding: 6px var(--s3); border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--panel); color: var(--text); font: 600 15px/1 var(--sans); cursor: pointer; }
+.ns-tile:hover { border-color: var(--quiet); }
+.ns-tile[aria-pressed="true"] { border-color: var(--text); background: var(--raise); }
+.ns-tile .ns-tile-s { color: var(--quiet); font: 500 12.5px/1 var(--sans); }

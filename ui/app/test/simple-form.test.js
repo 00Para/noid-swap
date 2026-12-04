@@ -54,7 +54,7 @@ test("form: the main fields in order, the remember tick on, the single-node tick
   assert.ok(grids.length >= 3);
   assert.deepEqual(grids[0].all((n) => n.tag === "input").map((n) => n.attrs.id), ["ns-bob_noid", "ns-bob_eth"]);
   assert.deepEqual(grids[1].all((n) => n.tag === "input").map((n) => n.attrs.id), ["ns-noid_payout", "ns-eth_payout"]);
-  assert.deepEqual(root.all((n) => n.tag === "h2").map((n) => textOf(n).trim()).slice(0, 2), ["Bob's addresses", "Your own addresses"]);
+  assert.deepEqual(root.all((n) => n.tag === "h2").map((n) => textOf(n).trim()).slice(0, 3), ["Swap NOID with", "Bob's addresses", "Your own addresses"]);
   assert.equal(g("ns-remember").checked, true);
   assert.equal(g("ns-single_node_ok").checked, false);
   assert.match(textOf(root), /Every value is checked by the program before anything is made\. A new swap sends nothing to any chain; coins move only after you approve and deposit\./);
