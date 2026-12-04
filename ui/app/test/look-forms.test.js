@@ -193,3 +193,15 @@ test("the first row of the form is 'Swap NOID with': a tile per coin with its ma
   assert.equal(page.byId("sol-asset-select").value, "sol", "on SOL");
   assert.equal(page.byId("ns-h"), null, "the New swap form is left");
 });
+
+test("the top bar has an Offers button: it opens the Orderbook, which the desktop program had no way to reach", async () => {
+  const { page } = await formPage();
+  const btn = page.byId("pg-ob-toggle");
+  assert.ok(btn, "an Offers button is in the bar");
+  assert.equal(textOf(btn).trim(), "Offers");
+  assert.equal(page.byId("ob-root").hidden, true);
+  await btn.click();
+  await page.flush();
+  assert.equal(page.byId("ob-root").hidden, false, "the Orderbook opens");
+  assert.ok(page.calls.some((c) => c.url === "/api/orderbook/snapshot"), "and loads the offers");
+});

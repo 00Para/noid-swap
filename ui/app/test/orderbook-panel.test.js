@@ -638,7 +638,14 @@ test("5. Full page boot via index.html + operator.js wires #orderbook-toggle to 
         status: 200,
         body: {
           ok: true,
-          view: { sides: { bids: [], asks: [] }, warnings: [] },
+          view: {
+            pair: { chain: "eth", network: "mainnet", asset: "USDC", symbol: "NOID/USDC" },
+            sides: {
+              bids: [{ id: "a".repeat(64), d: "1".repeat(32), side: "buy-noid", chain: "eth", network: "mainnet", asset: "USDC", noid_display: "100", quote_display: "4.95", price_display: "0.0495", source: "board", expires_in_s: 3660, invite: null, note: "" }],
+              asks: [],
+            },
+            warnings: [],
+          },
         },
       }),
     }),
@@ -655,6 +662,9 @@ test("5. Full page boot via index.html + operator.js wires #orderbook-toggle to 
   assert.equal(page.byId("ob-root").hidden, false);
   assert.equal(page.byId("orderbook-toggle").getAttribute("aria-expanded"), "true");
   assert.equal(page.calls.some((c) => c.url === "/api/orderbook/snapshot"), true);
+  // the page hands its coin marks to the panel: NOID and USDC each get one on the order
+  const coins = page.byId("ob-root").all((n) => n.tag === "svg" && /\bcoin\b/.test(n.className)).map((n) => n.className.split(/\s+/).find((c) => ["noid", "usdc", "eth", "usdt", "sol"].includes(c)));
+  assert.ok(coins.includes("noid") && coins.includes("usdc"), `coin marks on the order (got ${coins.join(", ")})`);
 
   // Clicking #orderbook-toggle again hides #ob-root
   await page.byId("orderbook-toggle").click();

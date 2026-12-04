@@ -2086,6 +2086,7 @@
       toggleBtn: H.toggleBtn || null,
       el: H.el,
       toast: H.toast,
+      coinGlyph: H.coinGlyph, // the page's coin marks; without them the screen reads as before
       getToken: () => (H.state && H.state.token ? String(H.state.token) : ""),
       getDefaultAddresses: () => {
         const out = {};
