@@ -87,8 +87,8 @@ test("rule 2: the payout addresses are checked (a Parano1d checksum, an Ethereum
     assert.ok(r.errors.eth_payout, JSON.stringify(bad));
   }
   assert.match(validateForm({ ...WALLET_ALICE, eth_payout: ETH("c") }, CTX).errors.eth_payout, /contract/);
-  assert.match(validateForm({ ...WALLET_ALICE, eth_payout: ETH("b") }, CTX).errors.eth_payout, /Bob/);
-  assert.match(validateForm({ ...WALLET_ALICE, noid_payout: NOID2 }, CTX).errors.noid_payout, /Bob/);
+  assert.match(validateForm({ ...WALLET_ALICE, eth_payout: ETH("b") }, CTX).errors.eth_payout, /other person/);
+  assert.match(validateForm({ ...WALLET_ALICE, noid_payout: NOID2 }, CTX).errors.noid_payout, /other person/);
   assert.equal(validateForm({ ...WALLET_ALICE, eth_payout: CHECKSUMMED.toLowerCase() }, CTX).ok, true, "all lower case needs no checksum");
   assert.equal(validateForm({ ...WALLET_BOB, eth_payout: "" }, CTX).errors.eth_payout.startsWith("required"), true);
   // a classic run takes no payout

@@ -292,7 +292,7 @@
       // Bob who stopped after Alice's funding: her NOID is in the contract, so "nothing was locked" would be false; his own side locked nothing, and her NOID goes back to her after the deadline
       const aliceFunded = role === "bob" && view && view.phase && (view.phase.id === "funded" || view.phase.id === "funding_final");
       const first = role === "alice" ? "The time to deposit has passed, so the swap cannot start." : `The time to lock your ${asset} has passed, so the swap cannot start.`;
-      const rest = aliceFunded ? "You locked nothing; Alice's NOID goes back to her after the deadline. Nothing of yours is held by this swap." : "Nothing was seen locked on either chain, and nothing of yours is held by this swap.";
+      const rest = aliceFunded ? "You locked nothing; the other person's NOID goes back to them after the deadline. Nothing of yours is held by this swap." : "Nothing was seen locked on either chain, and nothing of yours is held by this swap.";
       set("abort", "This swap ended before it started", `${first} ${rest}`);
       m.claims.step = false;
       // nothing of the swap's stages was reached: the progress line marks none, and the foot does not point at receipts there are not
@@ -329,18 +329,18 @@
           set("setup", "Preparing the swap did not finish", "The last run did not end cleanly. Its result is in Details: read it before you run the step again.", { kind: "button", id: "prepare", label: "Prepare the swap file", primary: true, paused: noticeUnsafe });
           m.forceOpen = true;
         } else if (next.rec === "running") set("setup", "Preparing the swap", "Running now. The result shows here when it ends.");
-        else set("setup", "Prepare the swap when Bob is ready", "From then on you have about 25 minutes to deposit, or the swap does not start. Nothing is lost then.", { kind: "button", id: "prepare", label: "Prepare the swap file", primary: true, paused: noticeUnsafe });
+        else set("setup", "Prepare the swap when the other person is ready", "From then on you have about 25 minutes to deposit, or the swap does not start. Nothing is lost then.", { kind: "button", id: "prepare", label: "Prepare the swap file", primary: true, paused: noticeUnsafe });
         return null;
       }
       // Bob: his invitation, then Alice's file; both stay reachable (the invitation file is made again at any time)
       if (next.rec === "failed") {
-        set("check", "Checking Alice's file did not finish", "The last run did not end cleanly. Its result is in Details: read it before you run the step again.", { kind: "invitation", first: "join", paused: noticeUnsafe });
+        set("check", "Checking the other person's file did not finish", "The last run did not end cleanly. Its result is in Details: read it before you run the step again.", { kind: "invitation", first: "join", paused: noticeUnsafe });
         m.forceOpen = true;
-      } else if (next.rec === "running") set("check", "Checking Alice's file", "Running now. The result shows here when it ends.");
+      } else if (next.rec === "running") set("check", "Checking the other person's file", "Running now. The result shows here when it ends.");
       else {
         const saved = Ac.card.noteOf("invitation");
-        if (saved && saved.ok === true) set("check", "Choose Alice's swap file", "The program checks it against your own terms. Nothing is sent.", { kind: "invitation", first: "join", paused: noticeUnsafe });
-        else set("setup", "Send Alice your invitation", "Then wait for her swap file and choose it here. Do not send coins yet.", { kind: "invitation", first: "invitation", paused: noticeUnsafe });
+        if (saved && saved.ok === true) set("check", "Choose the other person's swap file", "The program checks it against your own terms. Nothing is sent.", { kind: "invitation", first: "join", paused: noticeUnsafe });
+        else set("setup", "Send the other person your invitation", "Then wait for their swap file and choose it here. Do not send coins yet.", { kind: "invitation", first: "invitation", paused: noticeUnsafe });
       }
       return null;
     }
@@ -443,23 +443,23 @@
         // Never ask for it again (rehearsal F4): the program catches up from the chains.
         if (!pre && x && x.coins_in === true) {
           if (role === "alice") set("swap", "Your NOID is already in the swap contract", "This copy was restored from an older backup. The program records your funding from the chain and goes on. Do not fund or deposit again.");
-          else set("swap", "Your lock was already sent", "This copy was restored from an older backup. The program finds your lock once Alice's funding is final. Do not deposit again.");
+          else set("swap", "Your lock was already sent", "This copy was restored from an older backup. The program finds your lock once the other person's funding is final. Do not deposit again.");
           return null;
         }
         if (Ac.card.depositSeen(a, role)) {
           if (pre) set("swap", "Deposit received", "Waiting for the first reading of the chains.");
           else if (role === "alice") set("swap", "Deposit received", `The program is putting ${amt.noid ? "your " + amt.noid : "your NOID"} into the swap contract.`);
-          else if (id === "funding_final") set("swap", "Alice's funding is final", "Your lock goes out as soon as the engine allows it. Nothing is sent twice.");
-          else if (id === "funded") set("swap", "Alice's NOID is seen", "Waiting until it is final. Nothing of yours is locked yet.");
-          else set("swap", "Waiting for Alice's funding", "Deposit received. Nothing of yours is locked yet.");
+          else if (id === "funding_final") set("swap", "The other person's funding is final", "Your lock goes out as soon as the engine allows it. Nothing is sent twice.");
+          else if (id === "funded") set("swap", "The other person's NOID is seen", "Waiting until it is final. Nothing of yours is locked yet.");
+          else set("swap", "Waiting for the other person's funding", "Deposit received. Nothing of yours is locked yet.");
           return null;
         }
         const words = Ac.card.depositWords(a, role);
         // the step waits only for this deposit when Bob's funding is final, or Alice's funding window is running: say so, with the engine's own words about the time or the margin
         const E = window.NoidEngineText;
         const lbSay = lb ? ` The engine says: ${plainEngine(lb.text)}` : "";
-        let say = role === "alice" ? "The program starts as soon as both deposits are seen." : isErc20 ? `Your lock goes out once Alice's funding is final and both your ${asset} and ETH gas deposits are seen.` : "Your lock goes out once Alice's funding is final and your deposit is seen.";
-        if (role === "bob" && id === "funding_final") say = isErc20 ? `Alice's funding is final: your lock waits only for your ${asset} and ETH gas deposits.${lbSay}` : `Alice's funding is final: your lock waits only for your deposit.${lbSay}`;
+        let say = role === "alice" ? "The program starts as soon as both deposits are seen." : isErc20 ? `Your lock goes out once the other person's funding is final and both your ${asset} and ETH gas deposits are seen.` : "Your lock goes out once the other person's funding is final and your deposit is seen.";
+        if (role === "bob" && id === "funding_final") say = isErc20 ? `The other person's funding is final: your lock waits only for your ${asset} and ETH gas deposits.${lbSay}` : `The other person's funding is final: your lock waits only for your deposit.${lbSay}`;
         else if (role === "alice" && lb && E && typeof E.fundingBlocksLeft === "function" && E.fundingBlocksLeft(lb.text) !== null && E.fundingBlocksLeft(lb.text) >= 0) say = `The funding waits only for this deposit.${lbSay}`;
         set("deposit", words ? `Deposit ${words}` : "Wait before you deposit", say, { kind: "deposit" });
         return null;
@@ -497,12 +497,12 @@
             set("swap", waitBobLock, `If the other person does not lock: your NOID is back by about ${A().card.hhmm(back.unix)}.`);
             m.timesNote = "alice";
           } else set("swap", waitBobLock, "If the other person does not lock: your NOID comes back after the deadline.");
-        } else if (id === "lock_seen") set("swap", "Bob's lock is seen", "Waiting until Ethereum finalizes it, usually 15 to 20 minutes. Revealing earlier would be a risk.");
+        } else if (id === "lock_seen") set("swap", "The other person's lock is seen", "Waiting until Ethereum finalizes it, usually 15 to 20 minutes. Revealing earlier would be a risk.");
         else if (id === "lock_final") {
           const late = timePassed(id);
           if (late) return look(late);
           const t = rowTime(view, "reveal_start_by", now) || rowTime(view, "reveal_cutoff", now);
-          set("swap", isErc20 ? `Bob locked. Collecting your ${asset}` : "Bob locked. Collecting your ETH", `The program reveals the secret on Ethereum${t && !t.passed ? " before " + about(t) : ""}.`);
+          set("swap", isErc20 ? `The other person locked. Collecting your ${asset}` : "The other person locked. Collecting your ETH", `The program reveals the secret on Ethereum${t && !t.passed ? " before " + about(t) : ""}.`);
         } else if (id === "reveal_submitted") set("swap", "Your reveal was sent", "Waiting for it to be mined.");
         else set("swap", "Your reveal is mined", "Waiting until Ethereum finalizes it.");
         return null;
@@ -519,9 +519,9 @@
           const bb = prof && NT() ? NT().bobBack(view, now, prof.eth_finality_s) : null;
           const back = bb ? bb.unix : null;
           if (back !== null) {
-            set("swap", yourLocked, `Waiting for Alice to reveal the secret, until ${about(t)}. If Alice does not take the ${asset}: it is back by about ${A().card.hhmm(back)}.`);
+            set("swap", yourLocked, `Waiting for the other person to reveal the secret, until ${about(t)}. If the other person does not take the ${asset}: it is back by about ${A().card.hhmm(back)}.`);
             m.timesNote = "bob";
-          } else set("swap", yourLocked, `Waiting for Alice to reveal the secret${t ? ", until " + about(t) : ""}. If she does not, your ${asset} comes back.`);
+          } else set("swap", yourLocked, `Waiting for the other person to reveal the secret${t ? ", until " + about(t) : ""}. If they do not, your ${asset} comes back.`);
         }
       } else if (id === "secret_seen") {
         const late = timePassed(id);
@@ -565,7 +565,7 @@
         if (t) return ` Approve before ${about(t)}, or the claim is late.`;
       } else if (role === "bob" && id === "locked") {
         const t = pick("t_reveal");
-        if (t) return ` Alice can reveal until ${about(t)}; approve before then, so the claim is not late.`;
+        if (t) return ` The other person can reveal until ${about(t)}; approve before then, so the claim is not late.`;
       }
       const d = pick("d");
       return d ? ` The deadline is ${about(d)}.` : "";
@@ -641,7 +641,7 @@
     const lp = Ac.launch && Ac.launch.launchOf ? Ac.launch.launchOf(payload) : null;
     const st = prg && prg.settlement && typeof prg.settlement === "object" ? prg.settlement : null;
     const aliceOwnReached = isErc20 ? !!(swept.token_alice || (st && st.token_sweep_done)) : !!(swept.eth_alice || (st && st.sweep_done));
-    const on = role === "alice" ? ["for Bob, on Parano1d", aliceOwnReached ? "sent to your own Ethereum address" : "in this swap's own Ethereum key"] : ["paid to Alice on Ethereum", own ? "sent to your own Parano1d address" : "on Parano1d"];
+    const on = role === "alice" ? ["for the other person, on Parano1d", aliceOwnReached ? "sent to your own Ethereum address" : "in this swap's own Ethereum key"] : ["paid to the other person on Ethereum", own ? "sent to your own Parano1d address" : "on Parano1d"];
     // R7: the rate, the total fees, the time (from lib/settlement.js, read-only facts; a row with no data is not made)
     const rp = lp && L ? L.rateParts(lp.rate) : null;
     if (rp) rows.push({ label: "Rate", value: rp.join("; ") });
@@ -798,7 +798,7 @@
       } else if (tt) {
         rid = "t_reveal";
         t = tt;
-        label = "Alice can reveal until";
+        label = "The other person can reveal until";
       }
     } else if (role === "bob" && (id === "secret_seen" || id === "claim_submitted" || id === "claim_included")) {
       const tt = rowTime(view, "claim_target", now);
@@ -978,8 +978,8 @@
     const first = lateAnnounced !== key;
     lateAnnounced = key;
     const ended = (t) => (/[.!?]$/.test(t) ? t : t + ".");
-    const what = (late.phase === "secret_seen" ? `Alice took the ${a} ${late.blocks} blocks ago. Your program has not got your NOID claim into a block yet.` : `Alice took the ${a} ${late.blocks} blocks ago. Your claim was sent but is not in a block yet.`) + (late.engine ? ` The program says: ${ended(late.engine)}` : "");
-    const coins = late.target ? `Not safe yet. The claim must be in a block before about ${A().card.hhmm(late.target.unix)}. After that, Alice can take the NOID back and you lose the ${a}.` : "Not safe yet.";
+    const what = (late.phase === "secret_seen" ? `The other person took the ${a} ${late.blocks} blocks ago. Your program has not got your NOID claim into a block yet.` : `The other person took the ${a} ${late.blocks} blocks ago. Your claim was sent but is not in a block yet.`) + (late.engine ? ` The program says: ${ended(late.engine)}` : "");
+    const coins = late.target ? `Not safe yet. The claim must be in a block before about ${A().card.hhmm(late.target.unix)}. After that, the other person can take the NOID back and you lose the ${a}.` : "Not safe yet.";
     const steps = ["Keep this computer on and the program open.", "Check the top bar: Parano1d must say connected. If the Parano1d wallet app is closed, start it.", "If the claim is still not in a block in 10 minutes, have it closed from a second computer: Menu, Help, Close a swap from a second computer. That close can only pay your own address."];
     return H.el(
       "div",
@@ -1356,7 +1356,7 @@
           }
         }
         if (row.children.length) wrap.appendChild(row);
-        if (p.status === "open" && !p.pending) wrap.appendChild(H.el("p", { class: "plain dim", text: p.mark_taken ? "The program marks it taken when Alice's funding is seen." : "It is not marked taken by itself: withdraw it when you have your partner." }));
+        if (p.status === "open" && !p.pending) wrap.appendChild(H.el("p", { class: "plain dim", text: p.mark_taken ? "The program marks it taken when the other person's funding is seen." : "It is not marked taken by itself: withdraw it when you have your partner." }));
         if (p.delete_line) wrap.appendChild(H.el("p", { class: "plain dim", text: p.delete_line }));
         if (st.msg) wrap.appendChild(H.el("p", { class: "attn", role: "alert", text: st.msg }));
         return;
@@ -1511,11 +1511,11 @@
     if (!c) return null;
     if (c.state === "ok") {
       // The share never refuses (the owner's decision of 0.2.0): it is said in plain words, with the warning when it is high or unknown, and Bob confirms that he read it when he approves.
-      const calm = H.el("p", { class: "plain lock-check", "data-state": "ok", text: `Your program can lock on this swap now.${c.warning ? " " + c.warning : c.share_text ? ` One producer mined ${c.share_text} % of recent Parano1d blocks.` : ""} You will be asked to confirm that you read this. Tell Alice.` });
+      const calm = H.el("p", { class: "plain lock-check", "data-state": "ok", text: `Your program can lock on this swap now.${c.warning ? " " + c.warning : c.share_text ? ` One producer mined ${c.share_text} % of recent Parano1d blocks.` : ""} You will be asked to confirm that you read this. Tell the other person.` });
       if (c.level === "high" || c.level === "unknown" || Number(c.share_text) > 50) return H.el("div", { class: "lock-check-wrap" }, calm, H.el("p", { class: "attn lock-half", role: "note", text: "That is more than half: someone who controls most of the mining can take both sides of a swap, and no time window protects you from that. Swap only with someone you have a reason to trust." }));
       return calm;
     }
-    if (c.state === "no") return A().launch.levelBox("warn", "Lock", `Your program would not lock now:${c.why ? " " + c.why : ""} Tell Alice before she deposits.`);
+    if (c.state === "no") return A().launch.levelBox("warn", "Lock", `Your program would not lock now:${c.why ? " " + c.why : ""} Tell the other person before they deposit.`);
     if (c.state === "stale") return H.el("p", { class: "plain dim lock-check", "data-state": "stale", text: "The last reading is old; the program reads again." });
     return H.el("p", { class: "plain dim lock-check", "data-state": "loading", text: "Reading who mined Parano1d's recent blocks…" });
   }
@@ -1585,14 +1585,14 @@
       if (act.paused) box.appendChild(H.el("p", { class: "why dim", id: "paused-why", text: NOTICE_PAUSED }));
       else if (b.why) box.appendChild(H.el("p", { class: "why dim", text: b.why }));
     } else if (act.kind === "invitation") {
-      const join = C.actionButton(a, "join", "Choose Alice's file…", act.first === "join");
-      const inv = C.fileButton("invitation", act.first === "invitation" ? "Save an invitation for Alice…" : "Save the invitation again…", act.first === "invitation");
+      const join = C.actionButton(a, "join", "Choose the other person's file…", act.first === "join");
+      const inv = C.fileButton("invitation", act.first === "invitation" ? "Save an invitation for the other person…" : "Save the invitation again…", act.first === "invitation");
       const invCode = typeof C.inviteCodeButton === "function" ? C.inviteCodeButton() : null;
       const invActions = invCode ? H.el("div", { class: "row" }, inv, invCode) : inv;
       const note = C.fileNote("invitation");
       // the two files as two numbered parts (the invitation Alice opens, the swap file she sends back); the buttons are the same ones
-      const invPart = H.el("div", { class: "sc-part" }, A().partTitle(1, "Send Alice an invitation"), A().fileRow("file", "Invitation for Alice", "It holds your terms and your two addresses, so Alice does not type them. It holds no secret. Send it to Alice as a file or copy the invitation code.", invActions));
-      const joinPart = H.el("div", { class: "sc-part" }, A().partTitle(2, "Choose the file Alice sends back"), A().fileRow("open", "Alice's swap file", "The program checks it against your own terms. Nothing is sent.", join.el));
+      const invPart = H.el("div", { class: "sc-part" }, A().partTitle(1, "Send the other person an invitation"), A().fileRow("file", "Invitation for the other person", "It holds your terms and your two addresses, so the other person does not type them. It holds no secret. Send it to the other person as a file or copy the invitation code.", invActions));
+      const joinPart = H.el("div", { class: "sc-part" }, A().partTitle(2, "Choose the file the other person sends back"), A().fileRow("open", "The other person's swap file", "The program checks it against your own terms. Nothing is sent.", join.el));
       if (act.first === "join") box.append(joinPart, invPart);
       else box.append(invPart, joinPart);
       if (act.paused) {
@@ -1649,7 +1649,7 @@
     const clk = clockLine(m);
     if (clk) root.appendChild(clk);
     if (m.timesNote) {
-      const lines = ["Parano1d blocks come about every 30 seconds; faster blocks bring it sooner.", m.timesNote === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : `Your ${m.asset || "ETH"}'s time is Alice's last moment to take it, plus Ethereum's finality (about 19 minutes) and one more minute.`];
+      const lines = ["Parano1d blocks come about every 30 seconds; faster blocks bring it sooner.", m.timesNote === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : `Your ${m.asset || "ETH"}'s time is the other person's last moment to take it, plus Ethereum's finality (about 19 minutes) and one more minute.`];
       root.appendChild(H.el("details", { class: "deposit-details fact-fold times-fold" }, H.el("summary", { text: "How the times are counted" }), H.el("ul", { class: "fold-list" }, ...lines.map((t) => H.el("li", { text: t })))));
     }
     if (m.kind === "look" && m.reasons.length) {
@@ -1750,8 +1750,8 @@
 
   // what a receipt is called on the main view, by its kind and the role (the technical page under Details keeps the engine's labels)
   const RECEIPT_NAME = {
-    alice: { noid_tx: "Your funding, on Parano1d", lock_id: "Bob's lock id, on Ethereum", lock_tx: "Bob's lock, on Ethereum", claim_tx: "Your reveal, on Ethereum", refund_tx: "Bob's refund, on Ethereum", claim_pending: "Your reveal (not mined yet), on Ethereum", noid_pending: "A call on Parano1d (not mined yet)", instance: "Your NOID in the swap contract" },
-    bob: { noid_tx: "Your claim, on Parano1d", lock_id: "Your lock id, on Ethereum", lock_tx: "Your lock, on Ethereum", claim_tx: "Alice's claim, on Ethereum", refund_tx: "Your refund, on Ethereum", claim_pending: "Alice's claim (not mined yet), on Ethereum", noid_pending: "A call on Parano1d (not mined yet)", instance: "Alice's NOID in the swap contract" },
+    alice: { noid_tx: "Your funding, on Parano1d", lock_id: "The other person's lock id, on Ethereum", lock_tx: "The other person's lock, on Ethereum", claim_tx: "Your reveal, on Ethereum", refund_tx: "The other person's refund, on Ethereum", claim_pending: "Your reveal (not mined yet), on Ethereum", noid_pending: "A call on Parano1d (not mined yet)", instance: "Your NOID in the swap contract" },
+    bob: { noid_tx: "Your claim, on Parano1d", lock_id: "Your lock id, on Ethereum", lock_tx: "Your lock, on Ethereum", claim_tx: "The other person's claim, on Ethereum", refund_tx: "Your refund, on Ethereum", claim_pending: "The other person's claim (not mined yet), on Ethereum", noid_pending: "A call on Parano1d (not mined yet)", instance: "The other person's NOID in the swap contract" },
   };
 
   /** The finished swap: the transaction ids the chains showed (the page's receipts of the two chains), each under its plain name, shortened with a copy button (the ids are whole on the button). */

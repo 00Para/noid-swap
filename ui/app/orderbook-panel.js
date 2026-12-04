@@ -1716,8 +1716,8 @@
           "ob-post-side",
           "Side",
           [
-            ["buy-noid", "Buy NOID (Bob)"],
-            ["sell-noid", "Sell NOID (Alice)"],
+            ["buy-noid", "Buy NOID"],
+            ["sell-noid", "Sell NOID"],
           ],
           f.side,
           (v) => {

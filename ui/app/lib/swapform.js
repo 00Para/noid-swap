@@ -270,8 +270,8 @@ function validateForm(f, ctx) {
     const v = addr(k);
     if (v !== null && !ETH_ADDR.test(v)) errors[k] = "0x followed by 40 hexadecimal characters";
   }
-  if (!errors.alice_noid && !errors.bob_noid && str("alice_noid") && str("alice_noid") === str("bob_noid")) errors.bob_noid = "Alice's and Bob's Parano1d addresses must differ";
-  if (!errors.alice_eth && !errors.bob_eth && str("alice_eth") && str("bob_eth") && str("alice_eth").toLowerCase() === str("bob_eth").toLowerCase()) errors.bob_eth = "Alice's and Bob's Ethereum addresses must differ";
+  if (!errors.alice_noid && !errors.bob_noid && str("alice_noid") && str("alice_noid") === str("bob_noid")) errors.bob_noid = "The two Parano1d addresses must differ";
+  if (!errors.alice_eth && !errors.bob_eth && str("alice_eth") && str("bob_eth") && str("alice_eth").toLowerCase() === str("bob_eth").toLowerCase()) errors.bob_eth = "The two Ethereum addresses must differ";
 
   const sn = raw.single_node_ok;
   if (sn !== undefined && typeof sn !== "boolean") errors.single_node_ok = "true or false";
@@ -327,7 +327,7 @@ function validateForm(f, ctx) {
       if (why) errors.noid_payout = why;
       else {
         opt.noid_payout = noidPayout;
-        if (!errors.bob_noid && str("bob_noid") && noidPayout === str("bob_noid") && role === "alice") errors.noid_payout = "this is Bob's address: use your own";
+        if (!errors.bob_noid && str("bob_noid") && noidPayout === str("bob_noid") && role === "alice") errors.noid_payout = "this is the other person's address: use your own";
       }
     }
     if (ethPayout === null && !errors.eth_payout) errors.eth_payout = "required: your own Ethereum address (0x…) the leftover ETH is sent to";
@@ -335,7 +335,7 @@ function validateForm(f, ctx) {
       const why = ethAddressProblem(ethPayout);
       if (why) errors.eth_payout = why;
       else if (!errors.contract && str("contract") && ethPayout.toLowerCase() === str("contract").toLowerCase()) errors.eth_payout = "this is the swap's contract address: use your own address";
-      else if (role === "alice" && !errors.bob_eth && str("bob_eth") && ethPayout.toLowerCase() === str("bob_eth").toLowerCase()) errors.eth_payout = "this is Bob's address: use your own";
+      else if (role === "alice" && !errors.bob_eth && str("bob_eth") && ethPayout.toLowerCase() === str("bob_eth").toLowerCase()) errors.eth_payout = "this is the other person's address: use your own";
       else opt.eth_payout = ethPayout;
     }
   }

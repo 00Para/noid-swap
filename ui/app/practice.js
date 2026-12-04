@@ -158,13 +158,13 @@
     } else if (kind === "invitation") {
       const inv = btn([ic("save"), a.save.label], () => act(d.id, a.save.id), { primary: !a.save.done, big: !a.save.done });
       const join = btn([ic("open"), a.choose.label], () => act(d.id, a.choose.id), { primary: a.save.done, big: a.save.done });
-      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Send Alice an invitation"), A().fileRow("file", "Invitation for Alice", "It holds your terms and your two addresses, so Alice does not type them. It holds no secret. Send it to Alice as a file.", inv), fileNote(a.save.done, a.save.note)));
+      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Send the other person an invitation"), A().fileRow("file", "Invitation for the other person", "It holds your terms and your two addresses, so the other person does not type them. It holds no secret. Send it to them as a file.", inv), fileNote(a.save.done, a.save.note)));
       if (a.offer) box.appendChild(el("div", { class: "sc-part" }, A().partTitle(null, "Post to the offers board (optional)"), A().fileRow("file", "Public offer", "Optional. The offers board lists your offer so that someone can find it. In a real swap this uses the network and asks you to confirm first.", btn([ic("save"), a.offer.label], () => act(d.id, a.offer.id), {})), fileNote(a.offer.done, a.offer.note)));
-      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(2, "Choose the file Alice sends back"), A().fileRow("open", "Alice's swap file", "The program checks it against your own terms. Nothing is sent.", join), el("p", { class: "dim", text: a.choose.note })));
+      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(2, "Choose the file the other person sends back"), A().fileRow("open", "The other person's swap file", "The program checks it against your own terms. Nothing is sent.", join), el("p", { class: "dim", text: a.choose.note })));
     } else if (kind === "check") {
       if (a.save) {
         const save = btn([ic("save"), a.save.label], () => act(d.id, a.save.id), { primary: !a.save.done, big: !a.save.done });
-        box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Give Bob your swap file"), A().fileRow("file", "Swap file for Bob", "Bob needs this file to check your swap. It holds no secret. Save a copy and send it to him as a file, not as pasted text.", save), fileNote(a.save.done, a.save.note)));
+        box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Give the other person your swap file"), A().fileRow("file", "Swap file for the other person", "The other person needs this file to check your swap. It holds no secret. Save a copy and send it to them as a file, not as pasted text.", save), fileNote(a.save.done, a.save.note)));
       }
       box.appendChild(checkPart(d, a, a.save ? 2 : 0));
     } else if (kind === "approval") {

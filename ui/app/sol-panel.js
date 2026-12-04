@@ -320,7 +320,7 @@
       String(rawAsset).toUpperCase(),
       amtNoid ? `${amtNoid} NOID` : null,
       amtAsset ? `${amtAsset} ${String(rawAsset).toUpperCase()}` : null,
-      bobSol ? `Bob ${bobSol}` : null,
+      bobSol ? `Solana address ${bobSol}` : null,
     ].filter(Boolean);
     ui.v3Box.summary = summaryParts.join(" | ");
   }
@@ -408,14 +408,14 @@
   async function onParseV3() {
     const code = ui.v3Input.trim();
     if (!code) {
-      setNotice("warn", "Paste a no1dinv1:... v3 code or JSON text first.");
+      setNotice("warn", "Paste an invite code first.");
       render();
       return;
     }
     await runBusy(async () => {
       const res = await apiJson("POST", "/api/sol/invitation/parse", { code });
       fillFromInvitePayload(res);
-      setNotice("ok", "Parsed Solana v3 code and populated swap creation fields.");
+      setNotice("ok", "Read the invite code and filled in the swap form.");
       setLog("ok", res);
     });
   }
@@ -428,12 +428,12 @@
     }
     const ef = ui.encodeForm;
     if (!ef.bobNoid.trim() || !ef.bobSol.trim()) {
-      setNotice("warn", "Bob NOID address and Bob Solana address are required to build a v3 code.");
+      setNotice("warn", "Your NOID address and your Solana address are needed to make an invite code.");
       render();
       return;
     }
     if (!ef.noidAmount.trim() || !ef.solAmount.trim()) {
-      setNotice("warn", `Both NOID amount and ${ui.config.asset.toUpperCase()} amount are required to build a v3 code.`);
+      setNotice("warn", `Both the NOID amount and the ${ui.config.asset.toUpperCase()} amount are needed to make an invite code.`);
       render();
       return;
     }
@@ -460,10 +460,21 @@
           copied = false;
         }
       }
-      if (copied && typeof H.toast === "function") H.toast("Solana v3 code copied");
-      setNotice("ok", copied ? "Built and copied canonical Solana v3 code." : "Built canonical Solana v3 code.");
+      if (copied && typeof H.toast === "function") H.toast("Invite code copied");
+      setNotice("ok", copied ? "Made and copied the invite code." : "Made the invite code.");
       setLog("ok", res);
     });
+  }
+
+  function madeUpSwapName() {
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, "0");
+    const bytes = new Uint8Array(3);
+    const c = typeof globalThis !== "undefined" ? globalThis.crypto : null;
+    if (c && typeof c.getRandomValues === "function") c.getRandomValues(bytes);
+    else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `sol-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${hex}`;
   }
 
   async function onCreateSwap() {
@@ -477,10 +488,10 @@
     const isBob = cf.role === "bob";
     const genKey = Boolean(cf.generateSolPubkey);
 
+    // The name is only the file name of the swap on this computer (it never goes on a chain), so a blank one is made up: the date and six random letters or digits. The program never overwrites a swap file, so a clash would be refused.
     if (!cf.id.trim()) {
-      setNotice("warn", "Enter a swap id (letters, digits, '.', '_' or '-', max 64 chars).");
-      render();
-      return;
+      cf.id = madeUpSwapName();
+      ui.createForm.id = cf.id;
     }
     if (!cf.noidAmount.trim() || !cf.solAmount.trim()) {
       setNotice("warn", "Both NOID amount and Solana asset amount are required.");
@@ -488,34 +499,34 @@
       return;
     }
     if (!cf.bobNoid.trim()) {
-      setNotice("warn", "Bob NOID address is required.");
+      setNotice("warn", (isBob ? "Your NOID address is required." : "The other person's NOID address is required."));
       render();
       return;
     }
     if (isAlice && !cf.bobSender.trim()) {
-      setNotice("warn", "Bob Solana sender address is required when creating an Alice swap.");
+      setNotice("warn", "The other person's Solana address is required when you give NOID.");
       render();
       return;
     }
     if (isBob && !genKey && !cf.bobSender.trim()) {
-      setNotice("warn", "Provide Bob Solana sender address or enable throwaway pubkey generation.");
+      setNotice("warn", "Enter your Solana address, or tick the box to make a fresh one.");
       render();
       return;
     }
     if (isAlice && !cf.aliceNoid.trim()) {
-      setNotice("warn", "Alice NOID address is required when creating an Alice swap.");
+      setNotice("warn", "Your NOID address is required.");
       render();
       return;
     }
     if (isAlice && !genKey && !cf.aliceReceiver.trim()) {
-      setNotice("warn", "Provide Alice Solana receiver address or enable throwaway pubkey generation.");
+      setNotice("warn", "Enter your Solana address, or tick the box to make a fresh one.");
       render();
       return;
     }
     let parsedBundle;
     if (isBob) {
       if (!cf.bundleText.trim()) {
-        setNotice("warn", "Counterparty Bundle JSON is required when creating a Bob swap.");
+        setNotice("warn", `The other person's file is required when you give ${ui.config.asset.toUpperCase()}.`);
         render();
         return;
       }
@@ -678,7 +689,7 @@
 
   function actionLabelForSwap(spec, swap) {
     if (spec && spec.id === "claim_noid" && swap && swap.role === "alice") {
-      return "Refund NOID (Alice external wallet)";
+      return "Refund NOID from your own wallet";
     }
     return spec ? spec.label : "";
   }
@@ -1034,7 +1045,7 @@
       id: "sol-v3-code",
       class: "sol-textarea",
       name: "v3_code",
-      placeholder: "Paste no1dinv1:... v3 code or JSON",
+      placeholder: "Paste the code here (it starts with no1dinv1:)",
       oninput: (ev) => {
         ui.v3Input = ev.target.value;
       },
@@ -1079,14 +1090,14 @@
       id: "sol-inv-copy-btn",
       type: "button",
       class: "btn ghost sm",
-      onclick: () => copyString(ui.v3Box.code, "Solana v3 code"),
+      onclick: () => copyString(ui.v3Box.code, "Invite code"),
       text: "Copy Code",
     });
 
     const canonicalBox = makeEl(
       "div",
       { id: "sol-inv-canonical-box", class: "sol-code-box", hidden: ui.v3Box.code ? null : true },
-      makeEl("div", { class: "sol-kv-k", text: ui.v3Box.summary ? `Canonical v3 code (${ui.v3Box.summary})` : "Canonical v3 code" }),
+      makeEl("div", { class: "sol-kv-k", text: ui.v3Box.summary ? `Your invite code (${ui.v3Box.summary})` : "Your invite code" }),
       makeEl("div", { id: "sol-inv-canonical-text", class: "sol-code-text", text: ui.v3Box.code }),
       makeEl("div", { class: "sol-btn-row" }, copyCanonicalBtn)
     );
@@ -1097,14 +1108,15 @@
       makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Invite code" }), parseBtn),
       makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-v3-code", text: "Paste an invite code" }), codeArea),
       canonicalBox,
+      makeEl("p", { class: "sol-hint", text: "Giving SOL or USDC and getting NOID? Fill in your own details here and send the code to the person who gives NOID." }),
       makeEl(
         "div",
         { class: "sol-form-grid" },
-        mkEncInput("sol-enc-bob-noid", "enc_bob_noid", "Bob NOID address (for v3 code)", "NOID address", "bobNoid"),
-        mkEncInput("sol-enc-bob-sol", "enc_bob_sol", "Bob Solana address (for v3 code)", "Base58 pubkey", "bobSol"),
+        mkEncInput("sol-enc-bob-noid", "enc_bob_noid", "Your NOID address (where you get NOID)", "NOID address", "bobNoid"),
+        mkEncInput("sol-enc-bob-sol", "enc_bob_sol", "Your Solana address (where you send from)", "Solana address", "bobSol"),
         mkEncInput("sol-enc-noid-amt", "enc_noid_amt", "NOID amount (required)", "e.g. 10", "noidAmount"),
         mkEncInput("sol-enc-sol-amt", "enc_sol_amt", `${ui.config.asset.toUpperCase()} amount (required)`, "e.g. 0.1", "solAmount"),
-        mkEncInput("sol-enc-mint", "enc_mint", "SPL mint (optional)", "Default for profile/asset", "mint")
+        mkEncInput("sol-enc-mint", "enc_mint", "Token address (optional)", "Leave blank for the usual one", "mint")
       ),
       makeEl("div", { class: "sol-btn-row" }, encodeBtn)
     );
@@ -1133,8 +1145,8 @@
           render();
         },
       },
-      makeEl("option", { value: "alice", selected: isAlice ? true : null, text: "Alice (locks NOID, claims SOL/SPL)" }),
-      makeEl("option", { value: "bob", selected: isBob ? true : null, text: "Bob (locks SOL/SPL, claims NOID)" })
+      makeEl("option", { value: "alice", selected: isAlice ? true : null, text: `I give NOID and get ${ui.config.asset.toUpperCase()}` }),
+      makeEl("option", { value: "bob", selected: isBob ? true : null, text: `I give ${ui.config.asset.toUpperCase()} and get NOID` })
     );
     roleSel.value = cf.role;
 
@@ -1161,8 +1173,8 @@
       name: "bundle_json",
       disabled: isAlice ? true : null,
       placeholder: isBob
-        ? "Paste Alice's .bundle.json content (required for Bob)"
-        : "Bob only (not used when creating an Alice swap)",
+        ? "Paste the contents of the other person's .bundle.json file"
+        : "Not used when you give NOID",
       oninput: (ev) => {
         ui.createForm.bundleText = ev.target.value;
       },
@@ -1199,41 +1211,41 @@
       makeEl(
         "div",
         { class: "sol-form-grid" },
-        mkField("sol-create-id", "swap_id", "Swap ID", "devnet-sol-1", "id"),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-create-role", text: "Role" }), roleSel),
+        mkField("sol-create-id", "swap_id", "Swap name (optional)", "Made up for you if left blank", "id"),
+        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-create-role", text: "Your side" }), roleSel),
         mkField("sol-create-noid-amt", "noid_amount", "NOID amount", "10", "noidAmount"),
         mkField("sol-create-asset-amt", "sol_amount", `${ui.config.asset.toUpperCase()} amount`, "0.1", "solAmount"),
-        mkField("sol-create-alice-noid", "alice_noid", isAlice ? "Alice NOID address (required)" : "Alice NOID address (from bundle)", isAlice ? "Required for Alice" : "Derived from bundle for Bob", "aliceNoid", { disabled: isBob }),
-        mkField("sol-create-bob-noid", "bob_noid", "Bob NOID address", "Bob NOID address", "bobNoid"),
+        mkField("sol-create-alice-noid", "alice_noid", isAlice ? "Your NOID address (required)" : "The other person's NOID address (from their file)", isAlice ? "Your NOID address" : "Filled in from their file", "aliceNoid", { disabled: isBob }),
+        mkField("sol-create-bob-noid", "bob_noid", isBob ? "Your NOID address" : "The other person's NOID address", isBob ? "Your NOID address" : "The other person's NOID address", "bobNoid"),
         mkField(
           "sol-create-alice-recv",
           "alice_receiver",
-          aliceRecvDisabled ? "Alice Solana receiver (auto-generated)" : isAlice ? "Alice Solana receiver (required)" : "Alice Solana receiver (optional override)",
-          aliceRecvDisabled ? "Auto-generated when throwaway pubkey is checked" : "Base58 pubkey",
+          aliceRecvDisabled ? "Your Solana address (made for you)" : isAlice ? "Your Solana address (required)" : "The other person's Solana address (optional)",
+          aliceRecvDisabled ? "Made for you when the box below is ticked" : "Solana address",
           "aliceReceiver",
           { disabled: aliceRecvDisabled }
         ),
         mkField(
           "sol-create-bob-sender",
           "bob_sender",
-          bobSenderDisabled ? "Bob Solana sender (auto-generated)" : "Bob Solana sender (required)",
-          bobSenderDisabled ? "Auto-generated when throwaway pubkey is checked" : "Base58 pubkey",
+          bobSenderDisabled ? "Your Solana address (made for you)" : isBob ? "Your Solana address (required)" : "The other person's Solana address (required)",
+          bobSenderDisabled ? "Made for you when the box below is ticked" : "Solana address",
           "bobSender",
           { disabled: bobSenderDisabled }
         ),
-        mkField("sol-create-hcreate", "h_create", "h_create tip height (optional)", "Auto-queries NOID RPC if blank", "hCreate", { disabled: isBob }),
-        mkField("sol-create-timelock", "timelock", "Solana Unix timelock (optional)", "Optional Unix timestamp (unset if blank)", "timelock")
+        mkField("sol-create-hcreate", "h_create", "NOID block height (optional)", "Looked up for you if blank", "hCreate", { disabled: isBob }),
+        mkField("sol-create-timelock", "timelock", "Refund time, as a Unix timestamp (optional)", "Leave blank unless you were given one", "timelock")
       ),
       makeEl(
         "div",
         { class: "sol-field full" },
         makeEl("label", {
           for: "sol-create-bundle-json",
-          text: isBob ? "Counterparty Bundle JSON (required for Bob)" : "Counterparty Bundle JSON (Bob only)",
+          text: isBob ? "The other person's file (paste its contents)" : `The other person's file (only when you give ${ui.config.asset.toUpperCase()})`,
         }),
         bundleArea
       ),
-      makeEl("label", { class: "sol-check" }, sealChk, "Generate & server-seal throwaway Solana signing pubkey"),
+      makeEl("label", { class: "sol-check" }, sealChk, "Make a fresh Solana address for this swap (its key stays sealed on this computer)"),
       makeEl("div", { class: "sol-btn-row" }, createBtn)
     );
   }
@@ -1306,15 +1318,17 @@
       makeEl("div", {
         class: "sol-banner-title",
         text: isAliceInitial
-          ? "Action Needed (Alice): External FundNoid Required"
-          : "Alice External Parano1d FundNoid Reference",
+          ? "Action needed: send the NOID from your Parano1d wallet"
+          : "The other person's NOID funding (for reference)",
       }),
       makeEl("p", {
         class: "sol-hint",
         text:
           fn.instruction ||
           fn.note ||
-          "SolSwapFile does not embed a NOID swap wallet. Alice must broadcast FundNoid externally from her Parano1d wallet using the exact contract_root and amount_micronoid below, then run Tick (--write) to record finality.",
+          isAliceInitial
+            ? "This swap file holds no NOID wallet. Send the NOID yourself from your Parano1d wallet app, using the exact contract_root and amount_micronoid below, then run Tick (--write) to record finality."
+            : "The other person sends the NOID from their own Parano1d wallet, using the exact contract_root and amount_micronoid below.",
       }),
       makeEl("div", { class: "sol-kv-k", text: "contract_root (Parano1d o1... address)" }),
       makeEl(
@@ -1442,7 +1456,7 @@
         type: "text",
         name: "tick_lock_id",
         value: ui.opForm.tickLockId,
-        placeholder: "Optional 64-hex Bob lockId (to discover escrow on Tick)",
+        placeholder: "Optional 64-hex lock ID from the other person (to find the escrow on Tick)",
         oninput: (ev) => {
           ui.opForm.tickLockId = ev.target.value;
         },
@@ -1451,7 +1465,7 @@
       tickLockIdField = makeEl(
         "div",
         { class: "sol-field full" },
-        makeEl("label", { for: "sol-tick-lock-id", text: "Tick Escrow Lock ID (optional 64-hex — for Alice when timelock unset)" }),
+        makeEl("label", { for: "sol-tick-lock-id", text: "Tick escrow lock ID (optional, 64 hex: only when no refund time is set)" }),
         tickLockInp
       );
     }
@@ -1586,7 +1600,7 @@
       ui.opForm.action === "claim_noid"
         ? makeEl("p", {
             class: "sol-hint",
-            text: "claim_noid submits to Parano1d RPC (Bob claims NOID using the revealed preimage; Alice refund requires server --wallet-path).",
+            text: "claim_noid sends to the Parano1d node: you claim the NOID with the revealed secret, or, if you gave NOID, you refund it (this needs the server's --wallet-path).",
           })
         : null;
 
@@ -1600,7 +1614,7 @@
         makeEl(
           "div",
           { class: "sol-btn-row" },
-          makeEl("span", { class: "sol-pill", text: swap.role }),
+          makeEl("span", { class: "sol-pill", text: swap.role === "alice" ? "You give NOID" : `You give ${swap.symbol || String(swap.asset || "").toUpperCase()}` }),
           makeEl("span", { class: assetPillClass(swap.asset) }, mark(String(swap.asset || "").toLowerCase()), swap.symbol || String(swap.asset || "").toUpperCase()),
           makeEl("span", { class: swap.isTerminal ? "sol-pill ok" : "sol-pill warn", text: swap.phase })
         )
@@ -1613,10 +1627,10 @@
         kv("NOID Amount", `${swap.noidAmount} NOID (${swap.amountMicronoid} micro)`),
         kv("Solana Amount", `${swap.solAmount} ${swap.symbol || ""}`),
         kv("Program ID", swap.programId),
-        kv("Alice Receiver (SOL)", swap.aliceReceiver),
-        kv("Bob Sender (SOL)", swap.bobSender),
-        kv("Alice NOID", swap.aliceNoid),
-        kv("Bob NOID", swap.bobNoid),
+        kv(swap.role === "alice" ? "Your Solana address" : "The other person's Solana address", swap.aliceReceiver),
+        kv(swap.role === "alice" ? "The other person's Solana address" : "Your Solana address", swap.bobSender),
+        kv(swap.role === "alice" ? "Your NOID address" : "The other person's NOID address", swap.aliceNoid),
+        kv(swap.role === "alice" ? "The other person's NOID address" : "Your NOID address", swap.bobNoid),
         kv("Sealed Signing Pubkey", swap.solKeyPubkey || "External / none"),
         kv("Escrow PDA", swap.observedEscrowPda || swap.escrowPda || (swap.pendingIntent && swap.pendingIntent.escrowPda) || "Derived on lock"),
         kv("Lock ID", swap.observedLockId || swap.lockId || (swap.pendingIntent && swap.pendingIntent.lockIdHex) || "None"),

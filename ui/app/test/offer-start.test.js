@@ -120,8 +120,8 @@ test("first-start guide: one line says where offers are posted and seen", async 
   const page = await startPage({}, { swaps: [] });
   const t = textOf(page.byId("pg-guide-list"));
   assert.match(t, /offers board, https:\/\/no1dswap\.github\.io\//);
-  assert.match(t, /Only the one who sells ETH, USDT, or USDC \(Bob\) posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
-  assert.match(t, /The one who sells NOID \(Alice\) copies a code from the board and pastes it into New swap\./);
+  assert.match(t, /Only the one who sells ETH, USDT, or USDC posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
+  assert.match(t, /The one who sells NOID copies a code from the board and pastes it into New swap\./);
 });
 
 test("L-LOW-8: Post an offer does not call markOfferFirst when switched to Alice or rehearsal before submit", async () => {

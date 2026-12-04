@@ -421,10 +421,10 @@ test("the save dialogs of the simple flow: the spec's titles, names and filters,
       assert.equal(fs.readFileSync(dest, "utf8"), "{}");
       let args = e.electron.dialog.saveArgs;
       assert.equal(args.length, 2, "a sheet of the main window");
-      assert.deepEqual(args[1], { title: "Save a copy of your swap file for Bob", defaultPath: "alice.bundle.json", filters: [{ name: "Swap file", extensions: ["json"] }] });
+      assert.deepEqual(args[1], { title: "Save a copy of your swap file for the other person", defaultPath: "alice.bundle.json", filters: [{ name: "Swap file", extensions: ["json"] }] });
       assert.equal(await p.saveCopy("invitation", Buffer.from("{}")), "saved");
       args = e.electron.dialog.saveArgs;
-      assert.deepEqual(args[args.length - 1], { title: "Save an invitation for Alice", defaultPath: "no1d-invitation.json", filters: [{ name: "Invitation", extensions: ["json"] }] });
+      assert.deepEqual(args[args.length - 1], { title: "Save an invitation for the other person", defaultPath: "no1d-invitation.json", filters: [{ name: "Invitation", extensions: ["json"] }] });
       e.electron.dialog.saveAnswer = { canceled: true, filePath: "" };
       assert.equal(await p.saveCopy("bundle", Buffer.from("{}")), "cancelled");
       e.electron.dialog.saveAnswer = { canceled: false, filePath: "relative.json" };
@@ -445,7 +445,7 @@ test("the invitation dialog is a native open dialog for one JSON file; cancel an
     const p = e.program();
     assert.equal(await p.chooseInvitationFile(), path.join(process.cwd(), "invitation.json"));
     const opts = e.electron.calls.filter((c) => c.name === "showOpenDialog").pop().args[0];
-    assert.deepEqual(opts, { title: "Open Bob's invitation", properties: ["openFile"], filters: [{ name: "Invitation", extensions: ["json"] }] });
+    assert.deepEqual(opts, { title: "Open the other person's invitation", properties: ["openFile"], filters: [{ name: "Invitation", extensions: ["json"] }] });
     e.electron.dialog.openAnswer = { canceled: true, filePaths: [] };
     assert.equal(await p.chooseInvitationFile(), null);
     e.electron.dialog.openAnswer = { canceled: false, filePaths: ["invitation.json"] };

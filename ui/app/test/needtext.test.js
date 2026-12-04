@@ -38,7 +38,7 @@ test("your coins: the words of the table, and only the claim is not safe", () =>
   const claim = P("send-claim", "refused");
   assert.equal(claim.coins_level, "danger");
   assert.equal(claim.tone, "danger");
-  assert.equal(claim.coins, "Not safe yet. Alice has the ETH; your claim must be in a block before about T1200.");
+  assert.equal(claim.coins, "Not safe yet. The other person has the ETH; your claim must be in a block before about T1200.");
   for (const s of ["send-fund", "send-lock", "send-reveal", "send-refund-eth", "send-recover", "send-sweep-noid"]) assert.equal(P(s, "refused").coins_level, "safe", s);
 });
 
@@ -49,7 +49,7 @@ test("M1 (fix round 2): a reveal that is stuck or whose outcome is not known is 
       const p = P(spend, kind, view);
       assert.equal(p.coins_level, "danger", `${spend} ${kind}`);
       assert.equal(p.tone, "danger");
-      assert.equal(p.coins, "Not safe yet. The secret may already be public. Your reveal must be in a block before about T2400, or Bob can take the NOID as well as his ETH back.", "the t_reveal row, never the reveal cutoff (T900) or the deadline");
+      assert.equal(p.coins, "Not safe yet. The secret may already be public. Your reveal must be in a block before about T2400, or the other person can take the NOID as well as their ETH back.", "the t_reveal row, never the reveal cutoff (T900) or the deadline");
       assert.equal(p.until, null, "the coins sentence carries the time; no second line repeats it");
       assert.equal(p.until_unix, NOW + 2400);
       assert.ok(!/^Safe/.test(p.coins) && !/back by/.test(p.coins));
@@ -61,7 +61,7 @@ test("M1 (fix round 2): a reveal that is stuck or whose outcome is not known is 
   assert.deepEqual(P("send-reveal", "outcome", view).steps, N.STEPS.outcome);
   // without the t_reveal row the sentence ends at "back." and no time is guessed; the reveal cutoff row is not used instead
   const noRow = P("send-reveal-replace", "stuck", VIEW);
-  assert.equal(noRow.coins, "Not safe yet. The secret may already be public. Your reveal must be in a block in time, or Bob can take the NOID as well as his ETH back.");
+  assert.equal(noRow.coins, "Not safe yet. The secret may already be public. Your reveal must be in a block in time, or the other person can take the NOID as well as their ETH back.");
   assert.equal(noRow.coins_level, "danger");
   assert.equal(noRow.until, null);
   assert.equal(noRow.until_unix, null);
@@ -106,7 +106,7 @@ test("no row, no time: a missing, stale, not relevant or uncounted row leaves it
     assert.equal(p.until_unix, null, s);
     assert.ok(!/about /.test(p.coins), `${s}: ${p.coins}`);
   }
-  assert.equal(P("send-claim", "refused", none).coins, "Not safe yet. Alice has the ETH.");
+  assert.equal(P("send-claim", "refused", none).coins, "Not safe yet. The other person has the ETH.");
   assert.equal(P("send-reveal", "refused", none).coins, "Safe. Your NOID is locked.");
   const stale = { ...VIEW, deadlines: VIEW.deadlines.map((r) => ({ ...r, stale: true })), lock_by_note: { ...VIEW.lock_by_note, stale: true } };
   for (const s of ["send-fund", "send-lock", "send-reveal", "send-claim"]) assert.equal(P(s, "refused", stale).until, null, s);

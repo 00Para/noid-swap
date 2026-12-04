@@ -634,7 +634,7 @@ test("Bob dual-funding deposit card: shows USDT row + ETH gas row, 6-dec shortfa
   // Case D: BOTH USDT and ETH gas covered -> depositSeen true, advances past Deposit stage!
   const caseD = await openBobDeposit(makeBobStatus({ tokenCovered: true, ethCovered: true, tokenBal: "25000000" }));
   assert.equal(caseD.page.window.NoidActions.card.depositSeen(caseD.payload.actions, "bob"), true, "both covered satisfies depositSeen");
-  assert.equal(squash(textOf(caseD.page.byId("pg-headline"))), "Alice's funding is final");
+  assert.equal(squash(textOf(caseD.page.byId("pg-headline"))), "The other person's funding is final");
 });
 
 // ====================================================================
@@ -938,7 +938,7 @@ test("practice mode: supports selecting ETH, USDT, or USDC (defaulting to ETH), 
   // Walk Bob to approval step and confirm stablecoin_issuer_risk checkbox + "25 USDC"
   await btnWith(root, "Save an invitation").click();
   await page.flush();
-  await btnWith(root, "Choose Alice's file").click();
+  await btnWith(root, "Choose the other person's file").click();
   await page.flush();
   const cl = root.querySelector("#cl-match");
   cl.checked = true;

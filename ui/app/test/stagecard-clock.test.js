@@ -132,9 +132,9 @@ test("Alice reveal under 30 minutes goes to the alarm tone, in words", async () 
   assert.match(clock(p), /^Under 30 minutes · Reveal must start by/);
 });
 
-test("Bob locked: Alice can reveal until (calm, never red); passed means refund path with no countdown", async () => {
+test("Bob locked: The other person can reveal until (calm, never red); passed means refund path with no countdown", async () => {
   const p = await bob("locked", { tick: { lock: mkLock({ timelock: NOW + 600 }) } });
-  assert.match(clock(p), /^On track · Alice can reveal until · about \d\d:\d\d · \d+ min( \d\d s)? left · Waiting/);
+  assert.match(clock(p), /^On track · The other person can reveal until · about \d\d:\d\d · \d+ min( \d\d s)? left · Waiting/);
   assert.equal(chip(p), "track", "t_reveal never goes red, even close");
   const late = await bob("locked", { tick: { lock: mkLock({ timelock: NOW - 100 }) } });
   assert.match(clock(late), /^Refund path · Your ETH can be refunded · Waiting on the chains/);

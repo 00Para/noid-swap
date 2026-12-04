@@ -685,7 +685,7 @@ test("L8: Autopilot.turnOn('bob') on a production swap: refused up front when th
     assert.deepEqual(view.statements.map((s) => s.id), ["stay_on", "no_manual_steps", "alice_check_matches", "producer_share_ack"]);
     assert.match(view.statements[3].text, /^I read the producer warning\. One producer mined 52\.8 % of recent Parano1d blocks\. /);
     assert.equal(view.producer_screen.level, "high");
-    assert.match(view.producer_screen.warning, /^One producer mined 52\.8 % of recent Parano1d blocks\. A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him\.$/);
+    assert.match(view.producer_screen.warning, /^One producer mined 52\.8 % of recent Parano1d blocks\. If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you\.$/);
     // without the producer statement: refused, the reason names it
     assert.throws(() => ap.turnOn("bob", "0.001 ETH", { ...BOB_STATEMENTS, producer_share_ack: false }), (e) => e.status === 422 && e.reasons.some((r) => r.code === "statement_producer_share_ack" && /read the producer warning/.test(r.text)));
     assert.equal(ap.producerAckPermille(), null, "nothing was approved");
@@ -730,7 +730,7 @@ test("L8: Autopilot.turnOn('bob') on a production swap is refused up front (prod
 
 test("L8: a share of 76 % or an unreadable share is a warning: Bob's approval is allowed after his statement, and the warning is shown", async () => {
   const cases = [
-    ["a share of 76 %", { p: { long: { n: 2880, largest: 2190, largest_id: "x", top_two: 2500, distinct: 3 }, short: { n: 720, largest: 547, largest_id: "x", top_two: 600, distinct: 3 } } }, "76", /^One producer mined 76\.\d % of recent Parano1d blocks\. A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him\.$/, "high"],
+    ["a share of 76 %", { p: { long: { n: 2880, largest: 2190, largest_id: "x", top_two: 2500, distinct: 3 }, short: { n: 720, largest: 547, largest_id: "x", top_two: 600, distinct: 3 } } }, "76", /^One producer mined 76\.\d % of recent Parano1d blocks\. If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you\.$/, "high"],
     ["a stale reading", { p: { read_at: nowS() - 4000 } }, null, /^The share of one producer in recent Parano1d blocks is unknown right now\. /, "unknown"],
     ["an incomplete reading", { p: { complete: false, long: null, short: null, have: 1400 } }, null, /^The share of one producer in recent Parano1d blocks is unknown right now\. /, "unknown"],
   ];

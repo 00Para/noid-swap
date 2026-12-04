@@ -67,20 +67,20 @@ test("a copy that failed raises no toast, and a long run of copies keeps at most
   assert.equal(page.byId("toasts").children.length, 3);
 });
 
-test("saving the swap file for Bob says Saved a copy for Bob; a cancelled save says nothing", async () => {
+test("saving the swap file for Bob says Saved a copy for the other person; a cancelled save says nothing", async () => {
   let saved = true;
   const page = await openSwap(F.SWAP_A, (r) => cardPayload(r, {}), { "POST /api/bundle/save": () => ({ status: 200, body: { ok: true, saved } }) });
   const timers = await withTimers(page);
-  const btn = btnWith(page.byId("pg-card"), "Save a copy for Bob");
+  const btn = btnWith(page.byId("pg-card"), "Save a copy for the other person");
   assert.ok(btn);
   saved = false;
   await btn.click();
   await page.flush();
   assert.deepEqual(toastsOf(page), []);
   saved = true;
-  await btnWith(page.byId("pg-card"), "Save a copy for Bob").click();
+  await btnWith(page.byId("pg-card"), "Save a copy for the other person").click();
   await page.flush();
-  assert.deepEqual(toastsOf(page), ["Saved a copy for Bob"]);
+  assert.deepEqual(toastsOf(page), ["Saved a copy for the other person"]);
   assert.ok(timers.some((t) => t.ms === 2400));
 });
 

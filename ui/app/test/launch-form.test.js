@@ -178,7 +178,7 @@ test("numbers: the worked example of the spec for Alice and for Bob, exact in th
   const b = LINES(page, { role: "bob", noid: "2000", eth: "0.4" });
   assert.equal(b.get, "You get 1,999.9942 NOID after the Parano1d fee.");
   assert.match(b.fee, /^Network fees, about: 0\.000\d+ ETH on Ethereum, 0\.0058 NOID on Parano1d, taken from the NOID you get \(0\.06 % of what you swap\)\. At most 0\.00\d+ ETH at your fee cap of 1 gwei\.$/);
-  assert.match(b.back, /^If Alice never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock, less about 0\.000\d+ ETH in fees\.$/);
+  assert.match(b.back, /^If the other person never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock, less about 0\.000\d+ ETH in fees\.$/);
   // an uneven rate says "about" after the equals sign
   const c = LINES(page, { role: "alice", noid: "3", eth: "0.001" });
   assert.deepEqual(c.rate, ["1 NOID = about 0.000333333 ETH", "1 ETH = about 3,000 NOID"]);
@@ -275,7 +275,7 @@ test("form: the lines are drawn under the amounts for Alice and for Bob, change 
   await f.pickRole("bob");
   assert.match(f.text("ns-get"), /^You get 1,999\.9942 NOID after the Parano1d fee\.$/);
   assert.match(f.text("ns-fees"), /taken from the NOID you get/);
-  assert.match(f.text("ns-back"), /^If Alice never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock/);
+  assert.match(f.text("ns-back"), /^If the other person never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock/);
   await f.type("ns-eth_amount", "");
   assert.equal(f.g("ns-rate").hidden, true);
   assert.equal(f.text("ns-get"), "");

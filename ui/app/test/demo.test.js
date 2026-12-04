@@ -37,8 +37,8 @@ test("demo: both abort paths are there and end in refunds", () => {
   assert.equal(a.alice[a.alice.length - 1].phase, "refunded", "Bob never locks: Alice refunded");
   assert.equal(a.bob[a.bob.length - 1].phase, "aborted", "Bob never locks: Bob aborted, nothing locked");
   const b = D.SCENARIOS.find((s) => s.id === "abort-b");
-  assert.equal(b.alice[b.alice.length - 1].phase, "refunded", "Alice never reveals: Alice refunded");
-  assert.equal(b.bob[b.bob.length - 1].phase, "refunded", "Alice never reveals: Bob refunded");
+  assert.equal(b.alice[b.alice.length - 1].phase, "refunded", "The other person never reveals: Alice refunded");
+  assert.equal(b.bob[b.bob.length - 1].phase, "refunded", "The other person never reveals: Bob refunded");
   // the step that matters: the cutoff passed and the engine refuses to reveal
   const cut = render("abort-b", "alice", 2).v;
   assert.match(cut.action.reason, /reveal cutoff passed/);

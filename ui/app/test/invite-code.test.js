@@ -169,7 +169,7 @@ test("F6: with no clipboard API the code is copied through the hidden textarea",
   let execs = 0;
   const { page } = await bobCardPage({ navigator: {}, exec: (c) => (c === "copy" ? (execs++, true) : false) });
   assert.equal(execs, 1);
-  assert.match(textOf(page.byId("pg-card")), /Copied invitation code\. Send it to Alice\./);
+  assert.match(textOf(page.byId("pg-card")), /Copied invitation code\. Send it to the other person\./);
 });
 
 test("F6: a refused clipboard also falls back to the hidden textarea", async () => {

@@ -49,3 +49,10 @@ test("top bar: the network and the two node states keep their chips; the swaps b
   assert.equal(swaps.querySelector(".pg-count").textContent, "1 active");
   assert.equal(swaps.attrs["aria-current"], "page");
 });
+
+test("top bar: with no open swap there is no network chip (it describes open swaps; the New swap form says which network a new swap uses)", async () => {
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary({ active: false })] }) }) }) });
+  const bar = page.byId("pg-bar");
+  const chips = bar.all((n) => has(n, "chip"));
+  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected"]);
+});

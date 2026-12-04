@@ -68,7 +68,7 @@
       verdict: null,
       text: null,
       items: [
-        `If you sell ${asset} and your computer is off after Alice takes the ${asset}: your program has at least about ${n} minutes to claim the NOID. If it misses that, Alice can take the NOID back and you have lost the ${asset}.`,
+        `If you sell ${asset} and your computer is off after the other person takes the ${asset}: your program has at least about ${n} minutes to claim the NOID. If it misses that, the other person can take the NOID back and you have lost the ${asset}.`,
         `If you sell ${asset} to someone who controls most of Parano1d's mining: they can take both sides. One address has mined about three quarters of recent blocks. Sell ${asset} only to someone you have a reason to trust.`,
         "The code, and the hash function behind the NOID lock, have not been reviewed by outside experts. A flaw could cost the coins of a swap. Keep amounts small.",
         ...(isErc20 ? [`${issuer} holds freeze, blacklist and upgrade keys on the ${asset} contract. Freezing the HTLC contract or either payout address mid-swap can block claim, refund or sweep, and ${asset} can lose its $1 peg.`] : []),

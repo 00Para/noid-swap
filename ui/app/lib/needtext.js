@@ -162,7 +162,7 @@
         if (kind === "stuck" || kind === "outcome") {
           // M1: the secret may already be public. Until the claim is mined before T_reveal, Bob can take his ETH back and close the NOID contract to himself: not safe, and the time is T_reveal, not the cutoff
           t = rowTime(view, "t_reveal", now);
-          out.coins = t ? `Not safe yet. The secret may already be public. Your reveal must be in a block before ${at(t)}, or Bob can take the NOID as well as his ETH back.` : "Not safe yet. The secret may already be public. Your reveal must be in a block in time, or Bob can take the NOID as well as his ETH back.";
+          out.coins = t ? `Not safe yet. The secret may already be public. Your reveal must be in a block before ${at(t)}, or the other person can take the NOID as well as their ETH back.` : "Not safe yet. The secret may already be public. Your reveal must be in a block in time, or the other person can take the NOID as well as their ETH back.";
           out.coins_level = "danger";
           // the coins sentence already carries the time (until_unix is still set below): no second line that says it again
           // an unknown outcome has no transaction to replace, so its steps stay the outcome steps (look it up first)
@@ -177,7 +177,7 @@
       }
       case "send-claim": {
         t = rowTime(view, "claim_target", now);
-        out.coins = `Not safe yet. Alice has the ETH${t ? `; your claim must be in a block before ${at(t)}` : ""}.`;
+        out.coins = `Not safe yet. The other person has the ETH${t ? `; your claim must be in a block before ${at(t)}` : ""}.`;
         out.coins_level = "danger";
         if (t) out.until = `The claim has to be in a block before about ${fmt(t.unix)}.`;
         break;

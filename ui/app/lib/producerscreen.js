@@ -1,7 +1,7 @@
 "use strict";
 /*
  * Bob's up-front look at the producer screen. Since 0.2.0 (the owner's decision) THE SHARE NEVER REFUSES Bob's approval: the page states it plainly, in words, and Bob ticks that he read it.
- * "One producer mined N % of recent Parano1d blocks. A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him." When the share cannot be read
+ * "One producer mined N % of recent Parano1d blocks. If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you." When the share cannot be read
  * (no headers yet, incomplete, stale) the page says it is unknown and the approval is still allowed. The risk stays; nothing here makes it smaller.
  *
  * What still refuses is the lying-node check, not a share rule: a remembered or present disagreement between the two Parano1d nodes, a second node that cannot be read or disagrees, and a missing second
@@ -30,15 +30,15 @@ function pctText(largest, n) {
 }
 
 const SHARE_UNKNOWN_SENTENCE = "The share of one producer in recent Parano1d blocks is unknown right now.";
-const UNKNOWN_WARNING = `${SHARE_UNKNOWN_SENTENCE} A Bob who faces a miner who is Alice can lose his ETH: above half of the blocks, no time window protects him. The program does not refuse the swap for this.`;
+const UNKNOWN_WARNING = `${SHARE_UNKNOWN_SENTENCE} If the person you sell ETH to is also that miner, you can lose your ETH: above half of the blocks, no time window protects you. The program does not refuse the swap for this.`;
 
 /** The plain sentence about the share, for the statement and the card. */
 const shareSentence = (text) => `One producer mined ${text} % of recent Parano1d blocks.`;
 
 /** The warning for a known share (permille, rounded up), or "" when it is at or under the warning limit. */
 function warningFor(text, permille) {
-  if (permille > HALF_PERMILLE) return `${shareSentence(text)} A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him.`;
-  if (permille > WARN_LIMIT_PERMILLE) return `${shareSentence(text)} The more one miner holds, the better the chance that Alice is that miner and can take both sides. This is a warning, not a refusal.`;
+  if (permille > HALF_PERMILLE) return `${shareSentence(text)} If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you.`;
+  if (permille > WARN_LIMIT_PERMILLE) return `${shareSentence(text)} The more one miner holds, the better the chance that the other person is that miner and can take both sides. This is a warning, not a refusal.`;
   return "";
 }
 

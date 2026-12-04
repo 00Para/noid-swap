@@ -830,10 +830,10 @@ function deriveNextAction(summary) {
     if (phase === "noid_funded") {
       return {
         kind: "wait",
-        label: noidFundedFinal ? "Waiting for Bob's Solana lock" : "Waiting for NOID funding finality",
+        label: noidFundedFinal ? "Waiting for the other person's Solana lock" : "Waiting for NOID funding finality",
         detail: noidFundedFinal
-          ? "NOID funding is final; Bob must lock on Solana before lock-by height."
-          : "NOID funding seen; waiting for 18-block finality before Bob locks.",
+          ? "NOID funding is final; the other person must lock on Solana before the lock-by height."
+          : "NOID funding seen; waiting for 18-block finality before the other person locks.",
       };
     }
     if (phase === "sol_locked") {
@@ -850,18 +850,18 @@ function deriveNextAction(summary) {
       return {
         kind: "wait",
         label: "Solana claimed; awaiting NOID close",
-        detail: "Secret revealed on Solana. Bob can now claim NOID before deadline, or Alice can refund after deadline with --wallet.",
+        detail: "Secret revealed on Solana. The other person can now claim the NOID before the deadline, or you can refund after the deadline with --wallet.",
       };
     }
   } else {
     if (phase === "created") {
       return clientRSelftestPassed
-        ? { kind: "wait", label: "Waiting for Alice's NOID funding", detail: "Client-R self-test passed. Run Tick once Alice funds Parano1d." }
+        ? { kind: "wait", label: "Waiting for the other person's NOID funding", detail: "Client-R self-test passed. Run Tick once they have funded Parano1d." }
         : { kind: "selftest", label: "Run Client-R self-test", detail: "Run swap-cli sol selftest before locking Solana funds." };
     }
     if (phase === "noid_funded") {
       if (!clientRSelftestPassed) {
-        return { kind: "selftest", label: "Run Client-R self-test", detail: "Client-R self-test is required before Bob can lock Solana." };
+        return { kind: "selftest", label: "Run Client-R self-test", detail: "Client-R self-test is required before you can lock Solana." };
       }
       if (!noidFundedFinal) {
         return { kind: "wait", label: "Waiting for 18-block NOID finality", detail: "NOID funding observed; wait for 18 blocks before locking Solana." };
@@ -878,8 +878,8 @@ function deriveNextAction(summary) {
     if (phase === "sol_locked") {
       return {
         kind: "wait",
-        label: "Solana locked; awaiting Alice reveal",
-        detail: "Wait for Alice to reveal her secret on Solana (or refund after timelock expires).",
+        label: "Solana locked; waiting for the other person to reveal",
+        detail: "Wait for the other person to reveal their secret on Solana (or refund after the timelock expires).",
       };
     }
     if (phase === "sol_claimed") {
@@ -1958,7 +1958,7 @@ async function keygenAndCreateSwap(params, deps = {}) {
       fsMod.writeFileSync(tmpBundleFile, bundleText, { flag: "wx", mode: 0o600 });
       bundlePathToUse = tmpBundleFile;
     } else {
-      throw solError("Bob swap creation requires Alice's bundle", { status: 400 });
+      throw solError("When you give SOL or USDC, the other person's file is required", { status: 400 });
     }
 
     const args = [
@@ -2132,7 +2132,7 @@ async function runSolSelftest(params, deps = {}) {
   const swap = readSolSwapPublic(swapPath, { fs: fsMod });
   assertMainnetFailClosed(swap.profile);
   if (swap.role !== "bob") {
-    throw solError("sol selftest is only for Bob swap files", { status: 400 });
+    throw solError("The self-test is only for swaps where you give SOL or USDC", { status: 400 });
   }
 
   const mainnet = isMainnetLike(swap.profile);
@@ -2471,7 +2471,7 @@ async function runSolClaimNoid(params, deps = {}) {
   if (swap.role === "alice") {
     const walletPath = params.walletPath || deps.walletPath;
     if (typeof walletPath !== "string" || walletPath.trim() === "" || walletPath.includes("\0")) {
-      throw solError("Alice NOID refund requires a configured server-side walletPath", { status: 400 });
+      throw solError("A NOID refund needs a wallet path set on the server", { status: 400 });
     }
     const resolvedWallet = path.resolve(walletPath);
     let wst;

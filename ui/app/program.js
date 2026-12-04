@@ -144,7 +144,7 @@
     const nodes = nodeWords(prog && prog.node);
     const n = activeCount(prog && prog.swaps);
     // R6: Ethereum mainnet is a mode, not a danger: an inverted tag with words, so the difference never rests on colour alone. The NOID is real on every network, so a test network says it is the Ethereum side that is a test.
-    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? H.chip("quiet", "Ethereum test network") : H.chip("danger", "Network not recognised");
+    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? (n > 0 ? H.chip("quiet", "Ethereum test network") : null) : H.chip("danger", "Network not recognised");
     if (ui && ui.screen && ui.screen !== "list") limitsOpen = false;
     // every way out of the limits screen but its own menu item: the flag is cleared, then the screen is asked for
     // The Offers, Solana (and Bitcoin) screens open over the page; while one is open the page's own screen is hidden (operator.css), so every way back closes them first.
@@ -306,7 +306,7 @@
         li("For a real swap on Ethereum mainnet: real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. For a test swap: Sepolia test ETH in that wallet. It has no value and is free from a Sepolia faucet; search for \"Sepolia faucet\", as they change often. If you sell NOID, a little is enough: it pays one fee."),
         li("If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees."),
         li("The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."),
-        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC (Bob) posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID (Alice) copies a code from the board and pastes it into New swap."),
+        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID copies a code from the board and pastes it into New swap."),
         li("About an hour with both computers on and awake.")
     );
     return el(
@@ -551,7 +551,7 @@
       if (relText) out.back = `If the other person never locks: your NOID is back in your own address about ${relText} after you press Prepare, less about ${noid(stopNoid.micro)} NOID in fees.`;
     } else if (relText) {
       const tail = stopEth.now_wei !== null ? `less about ${eth(stopEth.now_wei)} ETH in fees.` : stopEth.max_wei !== null ? `less Ethereum fees of at most ${eth(stopEth.max_wei)} ETH at your fee cap.` : "less the Ethereum fees.";
-      out.back = `If Alice never takes the ${asset}: your ${asset} is back in your own address about ${relText} after your lock, ${tail}`;
+      out.back = `If the other person never takes the ${asset}: your ${asset} is back in your own address about ${relText} after your lock, ${tail}`;
     }
 
     // the fee cap against the base fee now (the program refuses the step while it holds)
@@ -568,7 +568,7 @@
     if (role === "alice") {
       const lead = hc === undefined ? prof.hc_lead : hc;
       out.times_fold.push(`Your NOID is back ${lead + prof.d_offset + 20} blocks after you press Prepare: ${lead} blocks of lead, ${prof.d_offset} blocks to the deadline, and 20 for the finality of the funding and the sweep, at 30 seconds a block.`);
-    } else out.times_fold.push(`Your ${asset} is back after Alice's window to take it (${Math.round(prof.w_a_s / 60)} minutes), Ethereum's finality (${Math.round(prof.eth_finality_s / 60)} minutes) and a minute for the refund, counted from your lock.`);
+    } else out.times_fold.push(`Your ${asset} is back after the other person's window to take it (${Math.round(prof.w_a_s / 60)} minutes), Ethereum's finality (${Math.round(prof.eth_finality_s / 60)} minutes) and a minute for the refund, counted from your lock.`);
     out.times_fold.push(`The usual time (${prof.usual_min} minutes) is what real swaps on this network took from the funding to the end.`);
 
     if (!L) return out;
@@ -1640,7 +1640,7 @@
       { class: "deposit-details fact-fold", id: "pg-restore-nodes" },
       el("summary", { text: "Parano1d node addresses on this computer (optional)" }),
       el("p", { class: "plain dim", text: "Leave blank to use the node address stored in the backup. Set it here if this computer runs its Parano1d node on another port or address." }),
-      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, the other person's node must be a local loopback address (http://127.0.0.1:...).").box,
+      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, if you sell ETH, USDT or USDC, your node must be a local address (http://127.0.0.1:...).").box,
       field("restore", "noid_rpc2", "Second Parano1d node (optional)", rpc2, "Leave blank if you use one node.").box
     );
 

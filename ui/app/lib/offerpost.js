@@ -149,7 +149,7 @@ function previewOf({ code, note: rawNote, markTaken }) {
     { k: "Your Parano1d address", v: f.bob_noid },
     { k: "Note", v: clean || "(none)" },
     { k: "Stays up", v: "24 hours, then it disappears by itself" },
-    { k: "Marked taken", v: markTaken === true ? "by the program, when Alice's funding is seen" : "not automatically (you can withdraw it yourself)" },
+    { k: "Marked taken", v: markTaken === true ? "by the program, when the other person's funding is seen" : "not automatically (you can withdraw it yourself)" },
   ];
   return {
     lines,

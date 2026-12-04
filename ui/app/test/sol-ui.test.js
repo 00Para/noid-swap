@@ -917,7 +917,7 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.equal(page.text("sol-fundnoid-amount"), "10000000");
   assert.doesNotMatch(textOf(page.byId("sol-fundnoid-card")), /contract_root \(hex\)/i);
   assert.match(textOf(page.byId("sol-fundnoid-card")), /contract_root \(Parano1d o1\.\.\. address\)/i);
-  assert.equal(page.byId("sol-create-timelock").attrs.placeholder, "Optional Unix timestamp (unset if blank)");
+  assert.equal(page.byId("sol-create-timelock").attrs.placeholder, "Leave blank unless you were given one");
   assert.match(textOf(page.byId("sol-root")), /NOID amount \(required\)/);
   assert.match(textOf(page.byId("sol-root")), /SOL amount \(required\)/);
 
@@ -933,7 +933,7 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   await page.byId("sol-noid-rpc").fire("input");
   await page.byId("sol-action-dryrun-btn").click();
   await page.flush();
-  assert.match(page.text("sol-notice-banner"), /Refund NOID \(Alice external wallet\) \(dry-run\) succeeded for dom-devnet-1\./);
+  assert.match(page.text("sol-notice-banner"), /Refund NOID from your own wallet \(dry-run\) succeeded for dom-devnet-1\./);
 
   page.byId("sol-action-kind").value = "lock";
   await page.byId("sol-action-kind").fire("change");
@@ -1171,7 +1171,7 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   page.byId("sol-create-seal-signing").checked = false;
   await page.byId("sol-create-seal-signing").fire("change");
   assert.equal(page.byId("sol-create-alice-recv").disabled, false);
-  page.byId("sol-create-id").value = "alice-manual";
+  page.byId("sol-create-id").value = "";
   await page.byId("sol-create-id").fire("input");
   page.byId("sol-create-alice-recv").value = TEST_ALICE_SOL;
   await page.byId("sol-create-alice-recv").fire("input");
@@ -1180,6 +1180,7 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   assert.equal(createPayloads.length, 2);
   assert.equal(createPayloads[1].generateSolKey, false);
   assert.equal(createPayloads[1].aliceReceiver, TEST_ALICE_SOL);
+  assert.match(createPayloads[1].id, /^sol-\d{8}-[0-9a-f]{6}$/, "a blank swap name is made up (the date and six hex digits), not refused");
 
   // H-5: Switching role to Bob defaults generateSolPubkey=false, requires bundleText, and submits cleanly
   page.byId("sol-create-role").value = "bob";
@@ -1187,7 +1188,7 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   assert.equal(page.window.NoidSolPanel.getState().createForm.generateSolPubkey, false);
   assert.equal(page.byId("sol-create-bob-sender").disabled, false);
   assert.equal(page.byId("sol-create-bundle-json").disabled, false);
-  assert.match(textOf(page.byId("sol-root")), /Counterparty Bundle JSON \(required for Bob\)/);
+  assert.match(textOf(page.byId("sol-root")), /The other person's file \(paste its contents\)/);
 
   // Bob without bundle is refused client-side
   page.byId("sol-create-id").value = "bob-nobundle";
@@ -1195,7 +1196,7 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   await page.byId("sol-create-submit").click();
   await page.flush();
   assert.equal(createPayloads.length, 2, "Bob create without bundle must be blocked client-side");
-  assert.match(page.text("sol-notice-banner"), /Bundle JSON is required/i);
+  assert.match(page.text("sol-notice-banner"), /other person's file is required/i);
 
   // Bob with valid bundle submits with generateSolKey: false
   page.byId("sol-create-bundle-json").value = JSON.stringify({ version: 1, opening_hex: HEX64_A });
