@@ -172,7 +172,7 @@ test("numbers: the worked example of the spec for Alice and for Bob, exact in th
   assert.equal(a.get, "You get about 0.399734 ETH after network fees.");
   assert.equal(a.fee, "Network fees, about: 0.000266465 ETH on Ethereum, 0.009 NOID on Parano1d (0.07 % of what you swap). At most 0.0013 ETH at your fee cap of 1 gwei.");
   assert.equal(a.usual, "Usually about 50 minutes once both deposits are in.");
-  assert.equal(a.back, "If Bob never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0.0206 NOID in fees.");
+  assert.equal(a.back, "If the other person never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0.0206 NOID in fees.");
   assert.equal(a.loud, null);
   assert.equal(a.cap_below, null);
   const b = LINES(page, { role: "bob", noid: "2000", eth: "0.4" });
@@ -193,7 +193,7 @@ test("numbers: no rate, get or fee lines with an empty or zero amount (the times
     assert.equal(l.fee, null);
     assert.equal(l.loud, null);
     assert.match(l.usual, /Usually about 50 minutes/);
-    assert.match(l.back, /^If Bob never locks/);
+    assert.match(l.back, /^If the other person never locks/);
   }
 });
 
@@ -265,7 +265,7 @@ test("form: the lines are drawn under the amounts for Alice and for Bob, change 
   assert.equal(f.text("ns-get"), "You get about 0.399734 ETH after network fees.");
   assert.match(f.text("ns-fees"), /^Network fees, about: 0\.000266465 ETH on Ethereum, 0\.009 NOID on Parano1d \(0\.07 % of what you swap\)\. At most 0\.0013 ETH at your fee cap of 1 gwei\.$/);
   assert.match(f.text("ns-usual"), /Usually about 50 minutes once both deposits are in\./);
-  assert.match(f.text("ns-back"), /If Bob never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0\.0206 NOID in fees\./);
+  assert.match(f.text("ns-back"), /If the other person never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0\.0206 NOID in fees\./);
   assert.equal(f.g("ns-loud").hidden, true);
   assert.equal(f.g("ns-cap-below").hidden, true);
   // the folds hold the arithmetic and the times' note

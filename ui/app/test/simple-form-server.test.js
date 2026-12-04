@@ -89,7 +89,7 @@ test("remember true: Alice's two payouts are saved; the answer says so; the othe
     const s = programsettings.load(env.dataDir);
     assert.equal(s.noid_payout, NOID_PAYOUT);
     assert.equal(s.eth_payout, ETH_PAYOUT);
-    assert.equal(s.bob_noid, ALICE_NOID, "Alice's 'Bob's Parano1d address' is the other person's: never remembered");
+    assert.equal(s.bob_noid, ALICE_NOID, "Alice's 'Other person's Parano1d address' is the other person's: never remembered");
     assert.equal(s.rpc_timeout_s, 30);
     assert.ok(!Object.values(s).includes(BOB_NOID), "the counterparty's address is not stored");
   } finally {

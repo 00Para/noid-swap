@@ -47,7 +47,7 @@ const SCENARIOS = Object.freeze([
     id: "bob-never-locks",
     demo: "abort-a",
     title: "The other side never locks",
-    alice: "You deposit, but Bob never locks his ETH. Nobody loses anything: your NOID comes back after the deadline.",
+    alice: "You deposit, but the other person never locks their ETH. Nobody loses anything: your NOID comes back after the deadline.",
     bob: "You approve but do not deposit your ETH, so you never lock. The time to lock passes and the swap ends with nothing locked.",
   },
   {
@@ -162,7 +162,7 @@ const STEP = {
   alice: {
     funding_submitted: A("swap", "Your funding was sent", "Waiting for it to show in a block. Never fund a second time.", "The program sent your NOID to the swap contract.", "The funding goes out once. If a step looks stuck the program reads the chain; it never sends twice.", `A block comes about every 30 seconds.`),
     funded: A("swap", "Your NOID is in the swap contract", "Waiting until it is final.", "Your funding is in a block. A block can still be replaced, so nobody relies on it yet.", "The program waits for 18 blocks on top of it before it counts as final.", `Final after ${T_NOID_FINAL}.`),
-    funding_final: A("swap", "Waiting for Bob to lock his ETH", "If Bob does not lock: your NOID comes back after the deadline.", "Your NOID is final in the contract. Now Bob must lock his ETH, with the same secret hash.", "Bob has a limited time to lock. If he does not, nothing happens to you: after the deadline your NOID comes back, as the contract's own rule.", `Bob usually locks within minutes. The deadline is ${T_DEADLINE} after the contract is made.`),
+    funding_final: A("swap", "Waiting for the other person to lock their ETH", "If the other person does not lock: your NOID comes back after the deadline.", "Your NOID is final in the contract. Now Bob must lock his ETH, with the same secret hash.", "Bob has a limited time to lock. If he does not, nothing happens to you: after the deadline your NOID comes back, as the contract's own rule.", `Bob usually locks within minutes. The deadline is ${T_DEADLINE} after the contract is made.`),
     lock_seen: A("swap", "Bob's lock is seen", "Waiting until Ethereum finalizes it, usually 15 to 20 minutes. Revealing earlier would be a risk.", "Bob's ETH is locked on Ethereum under the same hash as your NOID.", "The program waits until Ethereum has finalized the lock. Revealing before that could let a reorganisation undo his lock after the secret is public.", `Ethereum finality takes ${T_ETH_FINAL}.`),
     lock_final: A("swap", "Bob locked. Collecting your ETH", "The program reveals the secret on Ethereum.", "Bob's lock is final. The program now reveals the secret on Ethereum to take his ETH.", "The reveal is the one moment the secret becomes public. From then on Bob can use it to take your NOID, which is the point: both legs settle.", "The reveal has a cutoff time. The program sends it well before that."),
     reveal_submitted: A("swap", "Your reveal was sent", "Waiting for it to be mined.", "The reveal is on its way to Ethereum.", "A reveal that is sent but not mined is the case to watch: the secret may already be public.", "Ethereum mines a block about every 12 seconds."),

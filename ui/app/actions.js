@@ -1226,9 +1226,9 @@
       const stopFee = fees && fees.stopped ? noidTxt(fees.stopped.noid_micro) : null;
       const less = stopFee ? `, less about ${stopFee} NOID in fees` : "";
       const back = NT() ? NT().aliceBack(view, H.nowS()) : null;
-      if (back && !back.passed) add(`If Bob does not lock, or anything stops the swap, your NOID is back by about ${hhmm(back.unix)}${less}.`);
-      else if (rel) add(`If Bob does not lock, or anything stops the swap, your NOID is back ${rel} after you pressed Prepare${less}.`);
-      else add("If Bob does not lock, or anything stops the swap, your NOID comes back after the deadline.");
+      if (back && !back.passed) add(`If the other person does not lock, or anything stops the swap, your NOID is back by about ${hhmm(back.unix)}${less}.`);
+      else if (rel) add(`If the other person does not lock, or anything stops the swap, your NOID is back ${rel} after you pressed Prepare${less}.`);
+      else add("If the other person does not lock, or anything stops the swap, your NOID comes back after the deadline.");
       const p = f.payouts;
       if (p && p.eth && p.noid) {
         if (isErc20) add(`The ${asset} and leftover ETH go to `, g(p.eth, "."), " What is left of the NOID goes to ", g(p.noid, "."));
@@ -1584,7 +1584,7 @@
       const fx = approvalFacts(f, payload, cmpCtx);
       if (fx) box.appendChild(fx);
       // Alice asks Bob, before she approves: his program can say it cannot lock today (mainnet only)
-      if (mainnet && f.role === "alice") box.appendChild(H.el("p", { class: "plain ask-bob", text: "Bob's program said it can lock today: ask him before you approve." }));
+      if (mainnet && f.role === "alice") box.appendChild(H.el("p", { class: "plain ask-bob", text: "The other person's program said it can lock today: ask them before you approve." }));
     } else {
       const intro = (f.wallet ? AP_INTRO_WALLET : AP_INTRO)[f.role];
       box.appendChild(H.el("p", { class: "plain", text: isErc20 && f.role === "bob" ? intro.replace(/\bthe ETH\b/g, `the ${asset}`) : intro }));

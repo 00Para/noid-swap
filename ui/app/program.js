@@ -533,7 +533,7 @@
     const stopNoid = lf.noidFees({ role, path: "stopped", fundingFeeMicro: null, maxFeeMicro: null });
     const relText = rel ? rel.replace(/^about /, "") : null;
     if (role === "alice") {
-      if (relText) out.back = `If Bob never locks: your NOID is back in your own address about ${relText} after you press Prepare, less about ${noid(stopNoid.micro)} NOID in fees.`;
+      if (relText) out.back = `If the other person never locks: your NOID is back in your own address about ${relText} after you press Prepare, less about ${noid(stopNoid.micro)} NOID in fees.`;
     } else if (relText) {
       const tail = stopEth.now_wei !== null ? `less about ${eth(stopEth.now_wei)} ETH in fees.` : stopEth.max_wei !== null ? `less Ethereum fees of at most ${eth(stopEth.max_wei)} ETH at your fee cap.` : "less the Ethereum fees.";
       out.back = `If Alice never takes the ${asset}: your ${asset} is back in your own address about ${relText} after your lock, ${tail}`;
@@ -607,9 +607,9 @@
   const ERC20_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
   const PIN_HINT = "The program's own contract on this network. Change it only if you and the other person agreed on another one; the program checks the contract's code before any lock.";
   const NO_PIN_HINT = "This network has no contract of the program's own: type the one you agreed on.";
-  const INVITATION_NOTE = "Filled from Bob's invitation. Check every value against what you agreed with Bob; nothing is made until you press Make the swap.";
+  const INVITATION_NOTE = "Filled from the other person's invitation. Check every value against what you agreed with them; nothing is made until you press Make the swap.";
   const OFFER_LINE = "You have ETH and want NOID. Fill this in; then press Post to the offers board on your swap card.";
-  const CONTRACT_NOTE = "This contract is not the program's own for this network. Use it only if you agreed on it with Bob.";
+  const CONTRACT_NOTE = "This contract is not the program's own for this network. Use it only if you agreed on it with the other person.";
   const ETH_MAINNET_HINT = "Enter your Ethereum mainnet address. The one saved in Settings was used on a test network, or its network is not known.";
   const ETH_PAYOUT_HINT = {
     alice: "The ETH you get is sent here at the end, with anything left over. Use your own wallet, not an exchange deposit address.",
@@ -623,11 +623,11 @@
   };
   // what the Ethereum block says under its figure, by the network chosen
   const PROFILE_ON = { sepolia: "on Ethereum Sepolia, a test network", rehearsal: "on a test chain on this machine", production: "on Ethereum mainnet" };
-  const BOB_NOID_LABEL = { alice: "Bob's Parano1d address", bob: "Your Parano1d address (where the NOID you buy goes)" };
+  const BOB_NOID_LABEL = { alice: "Other person's Parano1d address", bob: "Your Parano1d address (where the NOID you buy goes)" };
 
   /**
    * The form of a new swap. Returns `{ node, collect(), setErrors(errors), submit() }`; `collect()` is the body of POST /api/newswap (`{ fields, remember }`). `settings` only prefills (the
-   * payout addresses and, for Bob, his Parano1d address): the person sees every value and keeps or changes it. Alice's "Bob's Parano1d address" is never filled from the settings: it is
+   * payout addresses and, for Bob, his Parano1d address): the person sees every value and keeps or changes it. Alice's "Other person's Parano1d address" is never filled from the settings: it is
    * Bob's. `prog.form.profiles[p].contract` is the program's own contract for a network. `h`: { created(swapId), message(text), cancel() }.
    */
   function newSwapForm(prog, settings, h) {
@@ -722,7 +722,7 @@
     amountBlock(noid, "noid", chainNoid);
     amountBlock(eth, "eth", chainEth);
     const bobNoid = reg("bob_noid", field(F, "bob_noid", BOB_NOID_LABEL.alice, textInput(F, "bob_noid", "", "o1…"), "Where the NOID goes when the swap completes.", "code"));
-    const bobEth = reg("bob_eth", field(F, "bob_eth", "Bob's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address Bob's tool shows after it makes his key for this swap.", "code"));
+    const bobEth = reg("bob_eth", field(F, "bob_eth", "Other person's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address the other person's program shows after it makes their key for this swap.", "code"));
     const noidPay = reg("noid_payout", field(F, "noid_payout", "Your Parano1d address for what is left", textInput(F, "noid_payout", S.noid_payout, "o1…"), "If the swap does not go through, your NOID comes back to this address.", "code"));
     // R23-1: on Ethereum mainnet the saved address fills the field only when it was used on mainnet (a settings file with no network noted means "not known": never filled in)
     const ethSaved = str(S.eth_payout);
@@ -735,7 +735,7 @@
     let ethFilled = initEth; // what the program last put in the field: a value that differs from it was typed (or pasted) by the person and stays
     const bobGrid = el("div", { class: "form-grid" }, bobNoid.box, bobEth.box);
     const ownGrid = el("div", { class: "form-grid" }, noidPay.box, ethPay.box);
-    const bobSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-bob" }, el("h2", { id: "ns-h-bob", text: "Bob's addresses" }), bobGrid);
+    const bobSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-bob" }, el("h2", { id: "ns-h-bob", text: "The other person's addresses" }), bobGrid);
     const ownSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-own" }, el("h2", { id: "ns-h-own", text: "Your own addresses" }), ownGrid);
     let root = null; // the form's section, once it is made (the side's class goes on it)
     const remember = checkInput(F, "remember", true);
@@ -761,10 +761,10 @@
     const contractNote = el("p", { class: "attn", id: "ns-inv-contract-note", role: "status", hidden: true });
     contract.box.appendChild(contractNote);
     contract.control.setAttribute("aria-describedby", `${F}-hint-contract ${F}-inv-contract-note ${F}-err-contract`);
-    const invHint = el("span", { class: "dim hint", id: "ns-inv-hint", text: "Fills the form from the file Bob's program saved. You still check every value." });
-    const invButton = el("button", { type: "button", class: "btn", id: "ns-open-invitation", "aria-describedby": "ns-inv-hint", disabled: !H.state.token ? true : null }, "Open Bob's invitation…");
-    const invCodeLabel = el("label", { class: "sr-only", for: "ns-inv-code", text: "Bob's invitation code" });
-    const invCodeInput = el("textarea", { id: "ns-inv-code", name: "invitation_code", rows: 1, autocomplete: "off", spellcheck: "false", placeholder: "Paste Bob's invitation code here (Ctrl+V, or Cmd+V on a Mac)", "aria-describedby": "ns-inv-hint" });
+    const invHint = el("span", { class: "dim hint", id: "ns-inv-hint", text: "Fills the form from the file the other person's program saved. You still check every value." });
+    const invButton = el("button", { type: "button", class: "btn", id: "ns-open-invitation", "aria-describedby": "ns-inv-hint", disabled: !H.state.token ? true : null }, "Open the other person's invitation…");
+    const invCodeLabel = el("label", { class: "sr-only", for: "ns-inv-code", text: "The other person's invitation code" });
+    const invCodeInput = el("textarea", { id: "ns-inv-code", name: "invitation_code", rows: 1, autocomplete: "off", spellcheck: "false", placeholder: "Paste the other person's invitation code here (Ctrl+V, or Cmd+V on a Mac)", "aria-describedby": "ns-inv-hint" });
     const invCodeBtn = el("button", { type: "button", class: "btn sm", id: "ns-paste-invitation", disabled: !H.state.token ? true : null }, "Use code");
     const invCodeRow = el("div", { class: "invite-code-row" }, invCodeLabel, invCodeInput, invCodeBtn);
     // the message of "Use code" sits right under the box, not in the far general line
@@ -772,7 +772,7 @@
     const inviteBox = el("div", { class: "invite-open" }, ic("open"), el("div", { class: "invite-text" }, invNote, invHint), invButton, invCodeRow, invCodeMsg);
 
     let curRole = "alice";
-    let bobTyped = false; // the person typed in "Bob's Parano1d address" (a fill by the program does not count)
+    let bobTyped = false; // the person typed in "Other person's Parano1d address" (a fill by the program does not count)
     let invitation = false; // the form holds values filled from an invitation
     let lastPin = pinOf(DEFAULT_PROFILE, "ETH");
     let refreshAll = () => {}; // set below: redraws the launch lines, the read-backs and the compare ticks
@@ -1025,7 +1025,7 @@
       const code = val(invCodeInput);
       invCodeMsg.textContent = "";
       if (!code) {
-        invCodeMsg.textContent = "Paste Bob's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.";
+        invCodeMsg.textContent = "Paste the other person's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.";
         focusNoScroll(invCodeInput);
         return;
       }
@@ -1621,7 +1621,7 @@
       { class: "deposit-details fact-fold", id: "pg-restore-nodes" },
       el("summary", { text: "Parano1d node addresses on this computer (optional)" }),
       el("p", { class: "plain dim", text: "Leave blank to use the node address stored in the backup. Set it here if this computer runs its Parano1d node on another port or address." }),
-      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, Bob's node must be a local loopback address (http://127.0.0.1:...).").box,
+      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, the other person's node must be a local loopback address (http://127.0.0.1:...).").box,
       field("restore", "noid_rpc2", "Second Parano1d node (optional)", rpc2, "Leave blank if you use one node.").box
     );
 

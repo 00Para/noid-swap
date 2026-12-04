@@ -33,7 +33,7 @@ test("the new-swap form: the side first and on its own, then the convert with th
   const section = root.children[0];
   assert.ok(has(section, "pg-form") && has(section, "ns"));
   const order = section.children.map((c) => (has(c, "card-head") ? "head" : has(c, "invite-open") ? "invite" : has(c, "field") ? "field:" + c.all((n) => n.tag === "select")[0].attrs.id : has(c, "convert") ? "convert" : has(c, "ns-facts") ? "facts" : has(c, "ns-sec") ? "sec:" + c.querySelector("h2").textContent : has(c, "ack") ? "ack" : has(c, "form-end") ? "end" : c.tag));
-  assert.deepEqual(order.slice(0, 9), ["head", "sec:Swap NOID with", "invite", "field:ns-role", "details", "convert", "facts", "sec:Bob's addresses", "sec:Your own addresses"]);
+  assert.deepEqual(order.slice(0, 9), ["head", "sec:Swap NOID with", "invite", "field:ns-role", "details", "convert", "facts", "sec:The other person's addresses", "sec:Your own addresses"]);
   assert.equal(order[order.length - 1], "end");
   // each amount is a block: the label, the coin glyph, the figure, the ticker, the chain, then its hint and its error
   const convert = section.children.find((c) => has(c, "convert"));
@@ -93,10 +93,10 @@ test("the invitation box says what it does until a file is read, then turns fill
   await g("ns-open-invitation").click();
   await new Promise((r) => setImmediate(r));
   assert.equal(has(box, "filled"), true);
-  assert.match(textOf(g("ns-inv-note")), /^Filled from Bob's invitation\. Check every value against what you agreed with Bob; nothing is made until you press Make the swap\.$/);
+  assert.match(textOf(g("ns-inv-note")), /^Filled from the other person's invitation\. Check every value against what you agreed with them; nothing is made until you press Make the swap\.$/);
   assert.equal(g("ns-inv-note").hidden, false);
   // the button keeps its words and its description
-  assert.equal(textOf(g("ns-open-invitation")), "Open Bob's invitation…");
+  assert.equal(textOf(g("ns-open-invitation")), "Open the other person's invitation…");
   assert.equal(g("ns-open-invitation").attrs["aria-describedby"], "ns-inv-hint");
   await pickRole(g, "bob");
   assert.equal(has(box, "filled"), false);

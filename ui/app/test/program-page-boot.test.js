@@ -315,7 +315,7 @@ test("program mode: the new-swap form posts the fields, shows the server's error
   assert.equal(page.byId("pg-root").hidden, true);
 });
 
-test("program mode: the new-swap form offers the test networks and Ethereum mainnet (with its caps in words), Bob's Ethereum address only to Alice, and a visible warning on the single-node box", async () => {
+test("program mode: the new-swap form offers the test networks and Ethereum mainnet (with its caps in words), Other person's Ethereum address only to Alice, and a visible warning on the single-node box", async () => {
   const page = await programPage({ "GET /api/settings": { ok: true, settings: { v: 1 } } });
   await page.byId("pg-new").click();
   await page.flush();

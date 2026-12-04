@@ -717,7 +717,7 @@ test("stage card & ticket: honest trust footer distinguishes HTLC vs Tether/Circ
     squash(textOf(ethPage.byId("pg-ticket").querySelector(".tk-trust"))),
     "Non-custodial: your coins are held by this swap's own wallet and contracts, never by a third party."
   );
-  assert.equal(squash(textOf(ethPage.byId("pg-headline"))), "Waiting for Bob to lock his ETH");
+  assert.equal(squash(textOf(ethPage.byId("pg-headline"))), "Waiting for the other person to lock their ETH");
 
   // USDT (Alice, funding_final): honest Tether trust footer & dynamic headline
   const usdtPayload = erc20RunPayload("alice", "USDT", {
@@ -919,7 +919,7 @@ test("practice mode: supports selecting ETH, USDT, or USDC (defaulting to ETH), 
   await prAsset.fire("change");
   await page.flush();
   assert.match(squash(textOf(root)), /You sell USDC/);
-  assert.match(squash(textOf(root.querySelector("#pr-sc-bob-never-locks").closest("label"))), /Bob never locks his USDC/);
+  assert.match(squash(textOf(root.querySelector("#pr-sc-bob-never-locks").closest("label"))), /the other person never locks their USDC/);
 
   // Pick Bob + Start
   const bobRadio = root.querySelector("#pr-role-bob");

@@ -492,11 +492,11 @@
         else if (id === "funding_final") {
           // R4: the clock time is the deadline's row plus 20 blocks (19 for finality, 1 for the sweep), at the nominal 30 s a block
           const back = NT() ? NT().aliceBack(view, now) : null;
-          const waitBobLock = isErc20 ? `Waiting for Bob to lock his ${asset}` : "Waiting for Bob to lock his ETH";
+          const waitBobLock = isErc20 ? `Waiting for Bob to lock his ${asset}` : "Waiting for the other person to lock their ETH";
           if (back && !back.passed) {
-            set("swap", waitBobLock, `If Bob does not lock: your NOID is back by about ${A().card.hhmm(back.unix)}.`);
+            set("swap", waitBobLock, `If the other person does not lock: your NOID is back by about ${A().card.hhmm(back.unix)}.`);
             m.timesNote = "alice";
-          } else set("swap", waitBobLock, "If Bob does not lock: your NOID comes back after the deadline.");
+          } else set("swap", waitBobLock, "If the other person does not lock: your NOID comes back after the deadline.");
         } else if (id === "lock_seen") set("swap", "Bob's lock is seen", "Waiting until Ethereum finalizes it, usually 15 to 20 minutes. Revealing earlier would be a risk.");
         else if (id === "lock_final") {
           const late = timePassed(id);

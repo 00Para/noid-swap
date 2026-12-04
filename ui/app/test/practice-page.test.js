@@ -110,7 +110,7 @@ test("the chooser: the band in the bar, the window's title, two roles and three 
   assert.equal(root(page).all((n) => n.tag === "legend").length, 2);
   // the scenario's words follow the role
   const desc = () => squash(textOf(root(page).querySelector("#pr-sc-bob-never-locks").closest("label")));
-  assert.match(desc(), /Bob never locks his ETH/);
+  assert.match(desc(), /the other person never locks their ETH/);
   const b = root(page).querySelector("#pr-role-bob");
   b.checked = true;
   await b.fire("change");

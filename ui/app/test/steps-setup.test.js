@@ -281,7 +281,7 @@ test("(s18) wallet-setup: a second run is refused (exit 3) and no tool runs: a s
   assert.match(r.stdout, /already set up/);
   assert.equal(h.calls().length, 0);
 });
-test("(s18) wallet-setup bob: exit 0, no NOID wallet is made, the addresses file has the role and Bob's Ethereum address only", async () => {
+test("(s18) wallet-setup bob: exit 0, no NOID wallet is made, the addresses file has the role and Other person's Ethereum address only", async () => {
   const h = wsHarness("bob");
   const r = await steps.walletSetup(h.ctx, "bob");
   assert.equal(r.code, 0);

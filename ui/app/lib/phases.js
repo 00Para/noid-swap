@@ -73,13 +73,13 @@
         label: "NOID funded, not final",
         happening: "Your NOID is at the contract. The funding can still be rolled back until it is 18 blocks deep.",
         next: "Wait for 18 blocks. The engine will not let Bob's side rely on it before then.",
-        nothing: "If Bob never locks, you take your NOID back at D. The secret stays sealed.",
+        nothing: "If the other person never locks, you take your NOID back at D. The secret stays sealed.",
       },
       funding_final: {
         label: "Funding final, waiting for Bob's lock",
         happening: "Your NOID is final at the contract. Bob has not locked his ETH yet.",
         next: "Nothing. When Bob's lock is final the engine will offer the reveal.",
-        nothing: "If Bob never locks, you take your NOID back at D with the wallet. The secret stays sealed.",
+        nothing: "If the other person never locks, you take your NOID back at D with the wallet. The secret stays sealed.",
       },
       lock_seen: {
         label: "Bob's lock seen, not final",

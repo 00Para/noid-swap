@@ -203,7 +203,7 @@ test("F7: Use code with an empty box says what to do right under the box and foc
   const g = (id) => root.all((n) => n.attrs.id === id)[0];
   await g("ns-paste-invitation").click();
   await page.flush();
-  assert.equal(textOf(g("ns-inv-code-msg")), "Paste Bob's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.");
+  assert.equal(textOf(g("ns-inv-code-msg")), "Paste the other person's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.");
   assert.equal(g("ns-inv-code-msg").attrs.style, undefined, "L-LOW-7: no inline style attribute (CSP)");
   assert.ok(g("ns-inv-code-msg").className.split(/\s+/).includes("invite-code-msg"));
   assert.equal(textOf(g("ns-general")), "");

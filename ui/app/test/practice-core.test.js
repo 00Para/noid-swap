@@ -277,7 +277,7 @@ test("the card's words are the real card's: every text of practicetext has the f
   for (const role of ROLES) assert.ok(real.includes(T.CHECK_SAY[role]), `${role}: the check line's sentence is the real card's`);
   // the headlines the real card says are in stagecard.js, so a reworded real headline fails here
   const card = fs.readFileSync(path.join(__dirname, "..", "stagecard.js"), "utf8");
-  for (const h of ["Prepare the swap when Bob is ready", "Send Alice your invitation", "Compare check lines with Alice", "Send Bob your file, then compare check lines", "Waiting for Bob to lock his ETH", "Your ETH is locked", "Collecting your NOID", "Swap complete", "The swap did not go through", "This swap did not start", "Alice's funding is final", "Your lock is being sent"]) assert.ok(card.includes(`"${h}`), `the real card no longer says "${h}"`);
+  for (const h of ["Prepare the swap when Bob is ready", "Send Alice your invitation", "Compare check lines with Alice", "Send Bob your file, then compare check lines", "Waiting for the other person to lock their ETH", "Your ETH is locked", "Collecting your NOID", "Swap complete", "The swap did not go through", "This swap did not start", "Alice's funding is final", "Your lock is being sent"]) assert.ok(card.includes(`"${h}`), `the real card no longer says "${h}"`);
 });
 
 test("the real times shown are the program's own profile figures, not typed twice", () => {

@@ -338,8 +338,8 @@ test("Alice, Swap by phase: the headline and the status line of each phase, with
   assert.equal(head(inContract), "Your NOID is in the swap contract");
   assert.equal(nowStage(inContract), "Swap");
   const waiting = await at("funding_final");
-  assert.equal(head(waiting), "Waiting for Bob to lock his ETH");
-  assert.match(card(waiting), /If Bob does not lock: your NOID is back by about \d\d:\d\d\./);
+  assert.equal(head(waiting), "Waiting for the other person to lock their ETH");
+  assert.match(card(waiting), /If the other person does not lock: your NOID is back by about \d\d:\d\d\./);
   assert.equal(waiting.byId("pg-card").all((n) => n.tag === "button").length, 0, "no action while waiting");
   const seen = await at("lock_seen", { tick: { lock: mkLock() } });
   assert.equal(head(seen), "Bob's lock is seen");
@@ -583,7 +583,7 @@ test("Details opens once when the card starts to say it needs a look, and a pers
   phase = "funding_final";
   await page.intervals[0].f();
   await page.flush();
-  assert.equal(head(page), "Waiting for Bob to lock his ETH");
+  assert.equal(head(page), "Waiting for the other person to lock their ETH");
 });
 
 test("a swap that cannot be read: the card says so with the program's own words and opens Details", async () => {

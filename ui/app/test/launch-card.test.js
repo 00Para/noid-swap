@@ -48,14 +48,14 @@ test("the approval's four plain lines for Alice, with the rate, the time and the
   assert.equal(lines[0], "You give 2,000 NOID and get 0.4 ETH (1 NOID = 0.0002 ETH). After this approval the program does every step by itself.");
   assert.equal(lines[1], "It takes about 50 minutes once both deposits are in. Keep this computer on and online until the swap shows Done.");
   // the deadline row gives a clock time (the deadline plus 20 blocks)
-  assert.match(lines[2], /^If Bob does not lock, or anything stops the swap, your NOID is back by about \d\d:\d\d, less about 0\.0206 NOID in fees\.$/);
+  assert.match(lines[2], /^If the other person does not lock, or anything stops the swap, your NOID is back by about \d\d:\d\d, less about 0\.0206 NOID in fees\.$/);
   // before the first reading there is no deadline row: the time is the relative one
   const pre = await openSwap(SW, (r) => {
     const p = payload(r, { autopilot: aliceAp(), l: { micro: 2000000000, wei: "400000000000000000" } });
     p.roles = { alice: null, bob: null };
     return p;
   });
-  assert.equal(linesOf(pre)[2], "If Bob does not lock, or anything stops the swap, your NOID is back about 6 h 45 min after you pressed Prepare, less about 0.0206 NOID in fees.");
+  assert.equal(linesOf(pre)[2], "If the other person does not lock, or anything stops the swap, your NOID is back about 6 h 45 min after you pressed Prepare, less about 0.0206 NOID in fees.");
   assert.equal(lines[3], `The ETH goes to ${PAYOUT_ETH}. What is left of the NOID goes to o1payoutxxxxxxxxxxxxxxxxxxxxxxxx.`);
   // the line's addresses are groups of four with no characters between them in the text
   const groups = approvalOf(page).all((n) => has(n, "addr-whole"))[0].all((n) => has(n, "g")).map((n) => n.textContent.replace(/\.$/, ""));
@@ -104,7 +104,7 @@ test("without the swap's numbers the lines that need them are shortened and noth
   assert.equal(lines.length, 4);
   assert.equal(lines[0], "You give 5 NOID and get 0.001 ETH. After this approval the program does every step by itself.");
   assert.equal(lines[1], "Keep this computer on and online until the swap shows Done.");
-  assert.equal(lines[2], "If Bob does not lock, or anything stops the swap, your NOID comes back after the deadline.");
+  assert.equal(lines[2], "If the other person does not lock, or anything stops the swap, your NOID comes back after the deadline.");
   assert.equal(approvalOf(page).all((n) => has(n, "facts-line")).length, 0, "no rate and no fee lines");
 });
 
@@ -207,7 +207,7 @@ test("golden: the approval's request body and the typed amount are what they wer
 test("Alice's ask line on mainnet only: in the approval and on the Check stage's status", async () => {
   const mainnet = { summary: { network: "mainnet" } };
   const ap = await openSwap(SW, (r) => payload(r, { autopilot: aliceAp(), prog: mainnet }));
-  assert.ok(approvalOf(ap).all((n) => n.tag === "p" && n.textContent === "Bob's program said it can lock today: ask him before you approve."));
+  assert.ok(approvalOf(ap).all((n) => n.tag === "p" && n.textContent === "The other person's program said it can lock today: ask them before you approve."));
   const chk = await openSwap(SW, (r) => payload(r, { line_match: null, autopilot: aliceAp(), prog: mainnet }));
   assert.match(card(chk), /While you compare: ask Bob whether his program says it can lock today\. If it says it cannot, stop here: nothing of yours is locked yet\./);
   const test = await openSwap(SW, (r) => payload(r, { line_match: null, autopilot: aliceAp(), l: { profile: "sepolia" } }));
@@ -357,7 +357,7 @@ test("the notice: a swap with no swap file has Prepare (Alice) and Check (Bob) d
 // ---------------------------------------------------------------- the card's times
 test("the card's times: Alice 'back by about HH:MM' (the deadline plus 20 blocks) with the fold of how the times are counted; Bob's from Alice's last moment to reveal", async () => {
   const a = await openSwap(SW, (r) => payload(r, { phase: "funding_final", autopilot: { alice: ON("alice"), bob: null } }));
-  assert.match(card(a), /Waiting for Bob to lock his ETH If Bob does not lock: your NOID is back by about \d\d:\d\d\./);
+  assert.match(card(a), /Waiting for the other person to lock their ETH If the other person does not lock: your NOID is back by about \d\d:\d\d\./);
   const fold = a.byId("pg-card").all((n) => n.tag === "details" && has(n, "times-fold"))[0];
   assert.ok(fold);
   assert.equal(squash(textOf(fold.querySelector("summary"))), "How the times are counted");

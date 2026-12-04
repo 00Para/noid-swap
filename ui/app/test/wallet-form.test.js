@@ -47,7 +47,7 @@ test("the form, Alice's wallet run: no address the tool makes, both payouts, wri
   assert.match(text, new RegExp(`^NOID_PAYOUT='${NOID1}'$`, "m"));
   assert.match(text, new RegExp(`^ETH_PAYOUT='${CHECKSUMMED}'$`, "m"));
   assert.doesNotMatch(text, /^ALICE_NOID=|^ALICE_ETH=/m, "the tool makes those addresses; they are written by wallet-setup.sh, never here");
-  assert.match(text, /^BOB_ETH=/m, "Bob's Ethereum address is a term Alice states");
+  assert.match(text, /^BOB_ETH=/m, "Other person's Ethereum address is a term Alice states");
   assert.match(text, /^BOB_NOID=/m);
   // the addresses the tool makes must be left empty
   for (const k of ["alice_noid", "alice_eth"]) {
