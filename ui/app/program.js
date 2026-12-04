@@ -611,7 +611,7 @@
     const sameAddr = (a, b) => a.toLowerCase() === b.toLowerCase();
     const prefillBobNoid = (r) => (r === "alice" ? "" : str(S.bob_noid) || str(S.noid_payout));
 
-    const role = reg("role", field(F, "role", "Your side", selectInput(F, "role", [["alice", "I sell NOID and get ETH (Alice)"], ["bob", "I sell ETH and get NOID (Bob)"]], "alice"), "Each swap has one side, chosen here and never changed."));
+    const role = reg("role", field(F, "role", "Your side", selectInput(F, "role", [["alice", "I sell NOID and get ETH"], ["bob", "I sell ETH and get NOID"]], "alice"), "Pick the side you are on. It cannot be changed once the swap is made."));
     const ethAsset = hasAssetChoice
       ? reg(
           "eth_asset",
@@ -774,8 +774,8 @@
     };
     const syncRoleOptionLabels = () => {
       const opts = role.control.children || [];
-      if (opts[0]) opts[0].textContent = `I sell NOID and get ${curAsset} (Alice)`;
-      if (opts[1]) opts[1].textContent = `I sell ${curAsset} and get NOID (Bob)`;
+      if (opts[0]) opts[0].textContent = `I sell NOID and get ${curAsset}`;
+      if (opts[1]) opts[1].textContent = `I sell ${curAsset} and get NOID`;
       if (offerLine) offerLine.textContent = `You have ${curAsset} and want NOID. Fill this in; then press Post to the offers board on your swap card.`;
       if (mainnetTag) mainnetTag.textContent = `Ethereum mainnet: real ${curAsset} and real NOID`;
     };

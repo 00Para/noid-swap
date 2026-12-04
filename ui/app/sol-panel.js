@@ -739,10 +739,10 @@
         makeEl(
           "div",
           { id: "sol-mainnet-banner", class: "sol-banner danger", role: "alert" },
-          makeEl("div", { class: "sol-banner-title", text: "MAINNET FAIL-CLOSED: LIVE MAINNET SWAPS BLOCKED" }),
+          makeEl("div", { class: "sol-banner-title", text: "Solana mainnet swaps are blocked in this build" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: "SOL_PINNED_PROGRAMS.mainnet is null (program ID not pinned or audited). Mainnet invitations, swap creation, program checks, and transaction sends are blocked.",
+            text: "This build has no approved Solana program for mainnet, so invitations, new swaps, program checks and sends are refused on mainnet. Test networks still work.",
           })
         )
       );
@@ -754,7 +754,7 @@
         makeEl(
           "div",
           { id: "sol-freeze-banner", class: "sol-banner warn", role: "alert" },
-          makeEl("div", { class: "sol-banner-title", text: "Stablecoin Issuer-Freeze Risk (USDC / USDT)" }),
+          makeEl("div", { class: "sol-banner-title", text: "The issuer of USDC can freeze it" }),
           makeEl("div", { class: "sol-banner-body", text: freeze })
         )
       );
@@ -765,10 +765,10 @@
         makeEl(
           "div",
           { id: "sol-dir-banner", class: "sol-banner warn" },
-          makeEl("div", { class: "sol-banner-title", text: "Solana Swap Directory Not Configured" }),
+          makeEl("div", { class: "sol-banner-title", text: "There is no folder to save Solana swaps in yet" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: "Start standalone server with --sol-dir DIR (or --run DIR) to persist .sol.json swaps on disk. Code parsing and encoding work now.",
+            text: "Until one is set, a Solana swap cannot be saved. Reading and making invite codes still works. (Standalone console: start it with --sol-dir DIR or --run DIR.)",
           })
         )
       );
@@ -779,10 +779,10 @@
         makeEl(
           "div",
           { id: "sol-pass-banner", class: "sol-banner warn" },
-          makeEl("div", { class: "sol-banner-title", text: "Server Signing Store Locked / Unavailable" }),
+          makeEl("div", { class: "sol-banner-title", text: "Signing is locked" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: `${ui.capabilities.passphraseStatus.reason || "Server passphrase unavailable."} Read-only parse, encode, check-program, selftest, tick, and status remain available.`,
+            text: `${ui.capabilities.passphraseStatus.reason || "The passphrase is not available."} Until it is, a swap cannot be started or sent; reading and checking still work.`,
           })
         )
       );
@@ -960,7 +960,7 @@
       makeEl(
         "div",
         { class: "sol-card-head" },
-        makeEl("h3", { text: "Cluster, Asset & Dual-RPC Verification" }),
+        makeEl("h3", { text: "Network and connections" }),
         checkBtn
       ),
       makeEl(
@@ -1001,7 +1001,7 @@
       class: "btn ghost sm",
       disabled: ui.busy ? true : null,
       onclick: () => onParseV3(),
-      text: "Parse v3 Code",
+      text: "Read the code",
     });
 
     const mkEncInput = (id, name, label, placeholder, key) => {
@@ -1026,7 +1026,7 @@
       class: "sol-btn-primary",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onEncodeV3(),
-      text: "Build & Copy v3 Code",
+      text: "Make and copy the invite code",
     });
 
     const copyCanonicalBtn = makeEl("button", {
@@ -1048,7 +1048,7 @@
     return makeEl(
       "section",
       { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Solana v3 Exchange Code (no1dinv1:)" }), parseBtn),
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Invite code" }), parseBtn),
       makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-v3-code", text: "Paste v3 code or JSON" }), codeArea),
       canonicalBox,
       makeEl(
@@ -1149,7 +1149,7 @@
     return makeEl(
       "section",
       { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Create Solana Swap (.sol.json)" })),
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Start a Solana swap" })),
       makeEl(
         "div",
         { class: "sol-form-grid" },
@@ -1245,7 +1245,7 @@
     return makeEl(
       "section",
       { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: `Solana Swaps (${ui.swaps.length})` })),
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: `Your Solana swaps (${ui.swaps.length})` })),
       makeEl("div", { id: "sol-swap-list", class: "sol-swap-list" }, ...items)
     );
   }
@@ -1305,7 +1305,7 @@
       return makeEl(
         "section",
         { id: "sol-inspector", class: "sol-card" },
-        makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Active Solana Swap Inspector" })),
+        makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "This swap" })),
         makeEl("p", { class: "sol-hint", text: "Select or create a Solana swap to inspect state, external FundNoid instructions, local Tick/Status, and guarded HTLC actions." })
       );
     }
@@ -1543,7 +1543,7 @@
     return makeEl(
       "section",
       { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Sanitized Solana Output & Log" })),
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "What happened" })),
       makeEl("pre", { id: "sol-log", class: cls, text: ui.log.text })
     );
   }
@@ -1560,7 +1560,7 @@
       ? makeEl("span", {
           id: "sol-pass-pill",
           class: passReady ? "sol-pill ok" : "sol-pill warn",
-          text: passReady ? "Signing Store Ready" : "Signing Store Locked",
+          text: passReady ? "Signing ready" : "Signing locked",
         })
       : makeEl("span", { id: "sol-pass-pill", class: "sol-pill", text: ui.loading ? "Loading..." : "Offline" });
 
@@ -1590,10 +1590,10 @@
         "div",
         { class: "sol-title-wrap" },
         closeBtn,
-        makeEl("h2", { class: "sol-title" }, "Solana Atomic Swaps ", makeEl("span", { class: "sol-pill", text: "HTLC" })),
+        makeEl("h2", { class: "sol-title" }, "Swap NOID for Solana"),
         makeEl("p", {
           class: "sol-subtitle",
-          text: "Bridge-free NOID <-> SOL / USDC / USDT atomic swaps. Mainnet remains fail-closed until program ID is pinned.",
+          text: "Swap NOID for SOL or USDC directly. There is no bridge, and nobody holds your coins.",
         })
       ),
       makeEl("div", { class: "sol-head-tools" }, passPill, refreshBtn)

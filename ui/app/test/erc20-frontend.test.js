@@ -221,7 +221,7 @@ test("new-swap form: asset selector lists ETH, USDT, USDC (USDT before USDC) and
   await page.flush();
 
   const roleOpts = page.byId("ns-role").children.map((o) => o.textContent);
-  assert.deepEqual(roleOpts, ["I sell NOID and get USDT (Alice)", "I sell USDT and get NOID (Bob)"]);
+  assert.deepEqual(roleOpts, ["I sell NOID and get USDT", "I sell USDT and get NOID"]);
   assert.equal(page.byId("ns-eth_amount").dataset.decimals, "6");
   assert.match(page.byId("ns-eth_amount").getAttribute("aria-label"), /You get USDT/);
   assert.match(squash(textOf(page.byId("ns-hint-eth_amount"))), /at most 25 USDT per swap \(up to 6 decimals\)/);
