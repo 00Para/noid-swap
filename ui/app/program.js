@@ -231,22 +231,61 @@
     );
   }
 
-  /** The things a swap needs from outside the program, shown while the list is empty. The Parano1d line carries the live node word of the top bar; there is no link on it. */
-  function firstStartGuide(prog, guideGo) {
+  /**
+   * "Get ready": what this computer still lacks before a first swap, one row each with a word (never colour alone) and, where the person can fix it, one button.
+   * Only facts the program already read: the Parano1d wallet app, the Ethereum connection, the key store and the recovery code. A row that is not ready never blocks
+   * anything by itself: the program's own reasons still decide whether New swap is on.
+   */
+  function readyChecklist(prog, nodes, guideGo, h) {
     const el = H.el;
-    const noid = nodeWords(prog && prog.node).noid;
-    const li = (...kids) => el("li", {}, ...kids);
+    const v = vaultNotes(prog);
+    const rows = [];
+    const row = (id, ready, label, why, button) => {
+      rows.push(ready);
+      return el(
+        "li",
+        { class: `pg-ck ${ready ? "ready" : "todo"}`, id },
+        el("span", { class: "ck-mark", "aria-hidden": "true", text: ready ? "\u2713" : "!" }),
+        el("span", { class: "ck-text" }, el("strong", { text: label }), el("span", { class: "ck-state", text: ready ? " Ready" : " Needs you" }), why ? el("span", { class: "ck-why", text: why }) : null),
+        button || null
+      );
+    };
+    const items = [
+      row("pg-ck-noid", nodes.noid.state === "ok", "Parano1d wallet app", nodes.noid.state === "ok" ? "Open and in sync." : `Open it on this computer and wait until it is in sync. Now: ${nodes.noid.word}.`),
+      row(
+        "pg-ck-eth",
+        nodes.eth.state === "ok",
+        "Ethereum connection",
+        nodes.eth.state === "ok" ? "Connected." : `Not connected yet (${nodes.eth.word}). The connection is set in Settings.`,
+        nodes.eth.state === "ok" ? null : el("button", { type: "button", class: "btn sm", id: "pg-ck-eth-fix", onclick: () => (guideGo ? guideGo("settings") : null) }, "Open Settings")
+      ),
+      row(
+        "pg-ck-vault",
+        !v.not_ready && !v.unconfirmed,
+        "Recovery code",
+        v.not_ready ? "The key store is not open. Close the program and open it again." : v.unconfirmed ? "Write your recovery code down: without it a swap cannot be restored on another computer." : "Written down and confirmed.",
+        v.unconfirmed && h && typeof h.open === "function" ? el("button", { type: "button", class: "btn sm", id: "pg-ck-vault-fix", onclick: () => h.open("recovery-code") }, "Show my recovery code") : null
+      ),
+    ];
+    const left = rows.filter((r) => !r).length;
     return el(
-      "section",
-      { class: "pg-guide funding-guide", "aria-labelledby": "pg-h-guide" },
-      el("div", { class: "card-head" }, el("h2", { id: "pg-h-guide", text: "Before your first swap" })),
-      el("p", { class: "plain", text: "A swap needs a few things outside this program. Each computer needs them for itself." }),
-      // the practice needs none of them: no node, no coins, no network (lib/practice.js)
-      el("p", { class: "plain pg-try" }, "Want to see how a swap goes first? Try the practice: no coins, no node, about five minutes. ", el("button", { type: "button", class: "btn sm", id: "pg-practice-guide", onclick: () => (guideGo ? guideGo("practice") : null) }, "Practice swap")),
-      el("p", { class: "plain pg-try" }, "Moving an active swap from another computer? ", el("button", { type: "button", class: "btn sm", id: "pg-restore-guide", onclick: () => (guideGo ? guideGo("restore") : null) }, "I have a backup from another computer")),
-      el(
-        "ol",
-        { id: "pg-guide-list" },
+      "div",
+      { class: "pg-checklist", id: "pg-checklist" },
+      el("ul", { class: "pg-ck-list", "aria-label": "Get ready" }, ...items),
+      el("p", { class: "plain pg-ck-sum", id: "pg-ck-sum", role: "status", text: left ? (left === 1 ? "One thing left before your first swap." : `${left} things left before your first swap.`) : "Everything is ready. Press New swap. Your addresses are asked once, in the form, and remembered." })
+    );
+  }
+
+  /** The things a swap needs from outside the program, shown while the list is empty. The Parano1d line carries the live node word of the top bar; there is no link on it. */
+  function firstStartGuide(prog, guideGo, h) {
+    const el = H.el;
+    const nodes = nodeWords(prog && prog.node);
+    const noid = nodes.noid;
+    const li = (...kids) => el("li", {}, ...kids);
+    const checklist = readyChecklist(prog, nodes, guideGo, h);
+    const steps = el(
+      "ol",
+      { id: "pg-guide-list" },
         li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
         li("An Ethereum wallet and its address: on Sepolia (the test network) for a test swap, on Ethereum mainnet for a real one. The ETH, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."),
         li("For a real swap on Ethereum mainnet: real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. For a test swap: Sepolia test ETH in that wallet. It has no value and is free from a Sepolia faucet; search for \"Sepolia faucet\", as they change often. If you sell NOID, a little is enough: it pays one fee."),
@@ -254,7 +293,17 @@
         li("The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."),
         li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC (Bob) posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID (Alice) copies a code from the board and pastes it into New swap."),
         li("About an hour with both computers on and awake.")
-      )
+    );
+    return el(
+      "section",
+      { class: "pg-guide funding-guide", "aria-labelledby": "pg-h-guide" },
+      el("div", { class: "card-head" }, el("h2", { id: "pg-h-guide", text: "Before your first swap" })),
+      el("p", { class: "plain", text: "A swap needs a few things outside this program. Each computer needs them for itself." }),
+      checklist,
+      // the practice needs none of them: no node, no coins, no network (lib/practice.js)
+      el("p", { class: "plain pg-try" }, "Want to see how a swap goes first? Try the practice: no coins, no node, about five minutes. ", el("button", { type: "button", class: "btn sm", id: "pg-practice-guide", onclick: () => (guideGo ? guideGo("practice") : null) }, "Practice swap")),
+      el("p", { class: "plain pg-try" }, "Moving an active swap from another computer? ", el("button", { type: "button", class: "btn sm", id: "pg-restore-guide", onclick: () => (guideGo ? guideGo("restore") : null) }, "I have a backup from another computer")),
+      el("details", { class: "newswap-opt pg-guide-more", id: "pg-guide-more" }, el("summary", { text: "What a swap needs, in detail" }), steps)
     );
   }
 
@@ -324,7 +373,7 @@
     if (v.unconfirmed) root.appendChild(el("div", { class: "alarm needs big", role: "note" }, ic("alert"), el("span", { class: "lv", text: "Recovery code" }), el("span", { class: "tx" }, "Your recovery code is not confirmed yet. Without it a swap cannot be restored on another machine, so no new swap starts until you have written it down and typed it back. ", el("button", { type: "button", class: "btn primary due sm", onclick: () => h.openProgram("recovery-code") }, "Show my recovery code"))));
     if (!swaps.length) {
       root.appendChild(el("div", { class: "pg-empty" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }), el("h2", { text: "No swaps yet" }), el("p", { text: "Make one with New swap, or use the offer board if it is on." })));
-      root.appendChild(firstStartGuide(prog, h.go));
+      root.appendChild(firstStartGuide(prog, h.go, h));
     } else {
       // the swaps that are over follow a one-line "Ended"; a swap the program cannot read (no phase) stays above it
       const ul = el("ul", { class: "pg-swaps", "aria-label": "Your swaps" });

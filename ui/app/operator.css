@@ -1233,3 +1233,18 @@ span.amt.sol .tic { color: var(--sol); }
 .ns-tile:hover { border-color: var(--quiet); }
 .ns-tile[aria-pressed="true"] { border-color: var(--text); background: var(--raise); }
 .ns-tile .ns-tile-s { color: var(--quiet); font: 500 12.5px/1 var(--sans); }
+
+/* "Get ready": the first-run checklist on an empty list. A word on every row, so the state never rests on colour. */
+.pg-checklist { margin: var(--s4) 0 var(--s3); }
+.pg-ck-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--rule); }
+.pg-ck { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) 0; border-bottom: 1px solid var(--rule); font-size: 15px; }
+.pg-ck .ck-mark { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--rule-2); font-size: 13px; font-weight: 700; }
+.pg-ck.ready .ck-mark { background: var(--ok, #7ee2a8); color: #08110c; border-color: transparent; }
+.pg-ck.todo .ck-mark { border-color: var(--warn, #f0c36b); color: var(--warn, #f0c36b); }
+.pg-ck .ck-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 2px var(--s2); }
+.pg-ck .ck-state { color: var(--quiet); font-size: 13px; }
+.pg-ck .ck-why { flex-basis: 100%; color: var(--quiet); font-size: 14px; }
+.pg-ck-sum { margin-top: var(--s3); }
+.pg-guide-more { margin-top: var(--s3); }
+.pg-guide li.pg-ck { counter-increment: none; padding: var(--s3) 0; color: var(--ink); }
+.pg-guide li.pg-ck::before { content: none; display: none; }

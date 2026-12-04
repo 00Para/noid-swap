@@ -96,3 +96,25 @@ test("guide: the guide leaves the New swap button and the banners where they wer
   assert.match(textOf(page.byId("pg-root")), /Before your first swap/);
   assert.match(textOf(page.byId("pg-root")), /recovery code is not confirmed yet/i);
 });
+
+test("get ready: three rows with a word each; a fully ready computer says so, and the long list sits in a closed fold", async () => {
+  const page = await listPage();
+  const root = page.byId("pg-root");
+  const rows = root.all((n) => n.className.split(/\s+/).includes("pg-ck"));
+  assert.deepEqual(rows.map((r) => r.attrs.id), ["pg-ck-noid", "pg-ck-eth", "pg-ck-vault"]);
+  for (const r of rows) assert.match(textOf(r), /Ready$|Ready /, "every row carries the word, not only a colour");
+  assert.match(textOf(page.byId("pg-ck-sum")), /^Everything is ready\. Press New swap\./);
+  assert.equal(page.byId("pg-guide-more").open, false, "the detailed list is folded");
+  assert.equal(page.byId("pg-guide-more").contains(page.byId("pg-guide-list")), true);
+});
+
+test("get ready: an unconfirmed recovery code and an unreachable Ethereum say Needs you, with one fix button each", async () => {
+  const page = await loadPage({
+    fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], vault: { ready: true, recovery_confirmed: false }, node: { noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: { state: "unreachable", endpoints: 2, checked_at: 1 } } }) }) }),
+  });
+  assert.match(textOf(page.byId("pg-ck-eth")), /Needs you/);
+  assert.match(textOf(page.byId("pg-ck-vault")), /Needs you/);
+  assert.match(textOf(page.byId("pg-ck-noid")), /Ready/);
+  assert.match(textOf(page.byId("pg-ck-sum")), /^2 things left before your first swap\./);
+  assert.ok(page.byId("pg-ck-eth-fix") && page.byId("pg-ck-vault-fix"));
+});
