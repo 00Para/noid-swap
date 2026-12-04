@@ -11,8 +11,8 @@ async function listPage(over = {}) {
 
 const ITEMS = [
   /^The Parano1d wallet app is open on this computer and in sync\./,
-  /^An Ethereum wallet and its address: on Sepolia \(the test network\) for a test swap, on Ethereum mainnet for a real one\. The ETH, USDT, or USDC you get, or what is left, goes there\. Use your own wallet, not an exchange\.$/,
-  /^For a real swap on Ethereum mainnet: real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT\/USDC, and 20,000 NOID per swap\. Start small\. For a test swap: Sepolia test ETH in that wallet\. It has no value and is free from a Sepolia faucet; search for "Sepolia faucet", as they change often\. If you sell NOID, a little is enough: it pays one fee\.$/,
+  /^An Ethereum wallet and its address\. The ETH, USDT, or USDC you get, or what is left, goes there\. Use your own wallet, not an exchange\.$/,
+  /^Real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT\/USDC, and 20,000 NOID per swap\. Start small\. If you sell NOID, a little ETH in your Ethereum wallet is enough: it pays one fee\.$/,
   /^If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app\. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees\.$/,
   /^The amounts, agreed with the other person\. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file\.$/,
   /^To find a partner: offers are posted and seen on the offers board, https:\/\/no1dswap\.github\.io\/\./,

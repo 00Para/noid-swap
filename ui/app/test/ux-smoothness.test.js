@@ -101,6 +101,7 @@ test("New swap opens on Ethereum mainnet with #ns-profile outside #ns-optional, 
   assert.equal(g("ns-network-adv").open, false, "the test-network choice sits in a closed Advanced fold on mainnet");
   assert.equal(g("ns-network-adv").contains(g("ns-profile")), true);
   assert.match(textOf(g("ns-network-adv")), /Advanced: use a test network instead/);
+  assert.equal(g("ns-network-adv").hidden, true, "the release hides the test-network choice: the practice swap is how people try things");
   assert.equal(g("ns-single-fold").open, false, "the one-node tick sits in a closed fold");
   assert.equal(g("ns-single-fold").contains(g("ns-single_node_ok")), true);
   assert.equal(!!g("ns-single_node_ok").checked, false, "and stays off");
@@ -121,6 +122,7 @@ test("New swap opens on Ethereum mainnet with #ns-profile outside #ns-optional, 
   await g("ns-profile").fire("change");
   assert.equal(textOf(g("ns-hint-noid_amount")), "Sepolia cap: at most 20 real NOID per swap.");
   assert.equal(g("ns-network-adv").open, true, "a test network is chosen: the fold opens so it is never hidden");
+  assert.equal(g("ns-network-adv").hidden, false, "and it shows, so the person sees the network the swap is on");
   assert.equal(textOf(g("ns-hint-eth_amount")), "Test limit: at most 25 USDC per swap (up to 6 decimals).");
 });
 

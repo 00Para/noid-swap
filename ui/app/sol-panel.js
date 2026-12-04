@@ -23,6 +23,9 @@
   const release = () => (typeof window !== "undefined" && window.NoidRelease) || (typeof globalThis !== "undefined" && globalThis.NoidRelease) || {};
   const usdtOffered = () => release().SOL_USDT_UI_ENABLED === true;
   const startOnMainnet = () => release().SOL_START_ON_MAINNET === true;
+  /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): only mainnet is offered, plus the network a page is already on, so a build without an approved mainnet program is not stranded. A page without the flag offers all. */
+  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true;
+  const profilesShown = () => (testNetworksHidden() ? DEFAULT_PROFILES.filter((p) => p === "sol-mainnet" || p === ui.config.profile) : DEFAULT_PROFILES);
 
   const ui = {
     open: false,
@@ -818,7 +821,7 @@
           makeEl("div", { class: "sol-banner-title", text: "There is no folder to save Solana swaps in yet" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: "Until one is set, a Solana swap cannot be saved. Reading and making invite codes still works. (Standalone console: start it with --sol-dir DIR or --run DIR.)",
+            text: "Until one is set, a Solana swap cannot be saved. Reading and making invite codes still works.",
           })
         )
       );
@@ -832,7 +835,7 @@
           makeEl("div", { class: "sol-banner-title", text: "Signing is locked" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: `${ui.capabilities.passphraseStatus.reason || "The passphrase is not available."} Until it is, a swap cannot be started or sent; reading and checking still work.`,
+            text: `${String(ui.capabilities.passphraseStatus.reason || "The passphrase is not available.").replace(" or set SWAP_PASSPHRASE on the server process", "")} Until it is, a swap cannot be started or sent; reading and checking still work.`,
           })
         )
       );
@@ -868,7 +871,7 @@
           render();
         },
       },
-      ...DEFAULT_PROFILES.map((p) => {
+      ...profilesShown().map((p) => {
         const mainnetReady = ui.capabilities && ui.capabilities.mainnetBlocked === false;
         const label =
           p === "sol-devnet"
@@ -942,7 +945,7 @@
       type: "text",
       name: "sol_rpc_2",
       value: ui.config.rpc2,
-      placeholder: "Secondary Solana RPC URL (required for dual-RPC verification)",
+      placeholder: "A second Solana connection",
       oninput: (ev) => {
         ui.config.rpc2 = ev.target.value;
       },
@@ -955,7 +958,7 @@
       type: "text",
       name: "noid_rpc",
       value: ui.config.noidRpc,
-      placeholder: "http://127.0.0.1:18443 or https://...",
+      placeholder: "http://127.0.0.1:…",
       oninput: (ev) => {
         ui.config.noidRpc = ev.target.value;
       },
@@ -968,7 +971,7 @@
       type: "text",
       name: "noid_rpc_2",
       value: ui.config.noidRpc2,
-      placeholder: "Optional secondary Parano1d RPC URL",
+      placeholder: "A second Parano1d node (optional)",
       oninput: (ev) => {
         ui.config.noidRpc2 = ev.target.value;
       },
@@ -1024,11 +1027,11 @@
           "div",
           { class: "sol-form-grid" },
           makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-profile-select", text: "Network" }), profileSel),
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }), progInput),
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana connection 1" }), rpcInput),
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana connection 2" }), rpc2Input),
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d connection 1" }), noidRpcInput),
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-noid-rpc-secondary", text: "Parano1d connection 2" }), noidRpc2Input)
+          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }), progInput),
+          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana connection 1" }), rpcInput),
+          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana connection 2" }), rpc2Input),
+          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d connection 1" }), noidRpcInput),
+          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc-secondary", text: "Parano1d connection 2" }), noidRpc2Input)
         ),
         makeEl(
           "div",
@@ -1116,7 +1119,7 @@
         mkEncInput("sol-enc-bob-sol", "enc_bob_sol", "Your Solana address (where you send from)", "Solana address", "bobSol"),
         mkEncInput("sol-enc-noid-amt", "enc_noid_amt", "NOID amount (required)", "e.g. 10", "noidAmount"),
         mkEncInput("sol-enc-sol-amt", "enc_sol_amt", `${ui.config.asset.toUpperCase()} amount (required)`, "e.g. 0.1", "solAmount"),
-        mkEncInput("sol-enc-mint", "enc_mint", "Token address (optional)", "Leave blank for the usual one", "mint")
+        mkEncInput("sol-enc-mint", "enc_mint", "Token address (optional)", "Blank for the usual one", "mint")
       ),
       makeEl("div", { class: "sol-btn-row" }, encodeBtn)
     );
@@ -1211,17 +1214,17 @@
       makeEl(
         "div",
         { class: "sol-form-grid" },
-        mkField("sol-create-id", "swap_id", "Swap name (optional)", "Made up for you if left blank", "id"),
+        mkField("sol-create-id", "swap_id", "Swap name (optional)", "Made up if left blank", "id"),
         makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-create-role", text: "Your side" }), roleSel),
         mkField("sol-create-noid-amt", "noid_amount", "NOID amount", "10", "noidAmount"),
         mkField("sol-create-asset-amt", "sol_amount", `${ui.config.asset.toUpperCase()} amount`, "0.1", "solAmount"),
         mkField("sol-create-alice-noid", "alice_noid", isAlice ? "Your NOID address (required)" : "The other person's NOID address (from their file)", isAlice ? "Your NOID address" : "Filled in from their file", "aliceNoid", { disabled: isBob }),
-        mkField("sol-create-bob-noid", "bob_noid", isBob ? "Your NOID address" : "The other person's NOID address", isBob ? "Your NOID address" : "The other person's NOID address", "bobNoid"),
+        mkField("sol-create-bob-noid", "bob_noid", isBob ? "Your NOID address" : "The other person's NOID address", isBob ? "Your NOID address" : "Their NOID address", "bobNoid"),
         mkField(
           "sol-create-alice-recv",
           "alice_receiver",
           aliceRecvDisabled ? "Your Solana address (made for you)" : isAlice ? "Your Solana address (required)" : "The other person's Solana address (optional)",
-          aliceRecvDisabled ? "Made for you when the box below is ticked" : "Solana address",
+          aliceRecvDisabled ? "Made for you (box below)" : "Solana address",
           "aliceReceiver",
           { disabled: aliceRecvDisabled }
         ),
@@ -1229,12 +1232,12 @@
           "sol-create-bob-sender",
           "bob_sender",
           bobSenderDisabled ? "Your Solana address (made for you)" : isBob ? "Your Solana address (required)" : "The other person's Solana address (required)",
-          bobSenderDisabled ? "Made for you when the box below is ticked" : "Solana address",
+          bobSenderDisabled ? "Made for you (box below)" : "Solana address",
           "bobSender",
           { disabled: bobSenderDisabled }
         ),
         mkField("sol-create-hcreate", "h_create", "NOID block height (optional)", "Looked up for you if blank", "hCreate", { disabled: isBob }),
-        mkField("sol-create-timelock", "timelock", "Refund time, as a Unix timestamp (optional)", "Leave blank unless you were given one", "timelock")
+        mkField("sol-create-timelock", "timelock", "Refund time, as a Unix timestamp (optional)", "Only if you were given one", "timelock")
       ),
       makeEl(
         "div",
@@ -1253,7 +1256,7 @@
   function renderSwapListCard() {
     const items = [];
     if (!ui.swaps.length) {
-      items.push(makeEl("p", { class: "sol-hint", text: ui.loading ? "Loading Solana swaps..." : "No .sol.json swaps in the configured Solana directory yet." }));
+      items.push(makeEl("p", { class: "sol-hint", text: ui.loading ? "Loading Solana swaps..." : "No Solana swaps yet." }));
     } else {
       for (const sw of ui.swaps) {
         if (!sw || typeof sw !== "object") continue;

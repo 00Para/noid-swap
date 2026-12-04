@@ -41,9 +41,14 @@ test("top bar: the network and the two node states keep their chips; the swaps b
   const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary({ active: true })] }) }) }) });
   const bar = page.byId("pg-bar");
   const chips = bar.all((n) => has(n, "chip"));
-  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Ethereum test network", "Parano1d: connected", "Ethereum: connected"]);
+  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Ethereum test network", "Parano1d: connected", "Ethereum: connected", "Solana"]);
   assert.ok(has(chips[0], "quiet"), "the network is the quiet chip the stylesheet draws as a tag");
   assert.ok(has(chips[1], "ok") && has(chips[2], "ok"));
+  assert.ok(has(chips[1], "chain-noid") && has(chips[2], "chain-eth") && has(chips[3], "chain-sol"), "each chain's chip carries its chain, for its colour");
+  assert.equal(chips[3].tag, "button", "Solana is a button in the same row as the other chains");
+  assert.equal(chips[3].attrs.id, "pg-sol-toggle");
+  assert.equal(bar.all((n) => n.attrs.id === "pg-sol-toggle").length, 1);
+  assert.equal(bar.querySelector(".pg-tools").all((n) => n.attrs.id === "pg-sol-toggle").length, 0, "Solana is no longer among the tools beside Offers");
   const swaps = bar.querySelector(".pg-swaps-btn");
   assert.equal(swaps.querySelector(".lbl").textContent, "Your swaps");
   assert.equal(swaps.querySelector(".pg-count").textContent, "1 active");
@@ -54,5 +59,5 @@ test("top bar: with no open swap there is no network chip (it describes open swa
   const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary({ active: false })] }) }) }) });
   const bar = page.byId("pg-bar");
   const chips = bar.all((n) => has(n, "chip"));
-  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected"]);
+  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected", "Solana"]);
 });

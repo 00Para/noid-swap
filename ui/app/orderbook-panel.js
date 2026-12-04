@@ -46,6 +46,16 @@
     return Boolean(r && r.NoidRelease && r.NoidRelease.SOL_USDT_UI_ENABLED === true);
   }
 
+  /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): offers, filter and post form are mainnet only. A page without the flag shows all. */
+  function testNetworksHidden() {
+    const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
+    return Boolean(r && r.NoidRelease && r.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+  }
+
+  function postNetworksFor(chain) {
+    return testNetworksHidden() ? ["mainnet"] : CHAIN_NETWORKS[chain] || CHAIN_NETWORKS.eth;
+  }
+
   function isBtcRow(o) {
     return Boolean(o && typeof o === "object" && (o.chain === "btc" || String(o.asset || "").toUpperCase() === "BTC"));
   }
@@ -230,7 +240,8 @@
       typeof o === "object" &&
       !(isBtcRow(o) && !btcUiEnabled()) &&
       !(isBtcMainnet(o.chain, o.network) && !BTC_MAINNET_ENABLED) &&
-      !isSolMainnet(o.chain, o.network);
+      !isSolMainnet(o.chain, o.network) &&
+      !(testNetworksHidden() && o.network !== "mainnet");
     const bids = (Array.isArray(sides.bids) ? sides.bids : []).filter(keepAllowedOrder);
     const asks = (Array.isArray(sides.asks) ? sides.asks : []).filter(keepAllowedOrder);
     const maker =
@@ -551,7 +562,7 @@
       form: {
         side: "buy-noid",
         chain: "eth",
-        network: "sepolia",
+        network: testNetworksHidden() ? "mainnet" : "sepolia",
         asset: "ETH",
         noid_amount: "",
         quote_amount: "",
@@ -1132,7 +1143,7 @@
           const qPriceDisplay = safeText(q.price_display || q.price_per_noid || "—", 64);
           const qSatsRaw = q.quote_units !== undefined && q.quote_units !== null ? String(q.quote_units).trim() : "";
           const showSats = qAsset === "BTC" && NONNEG_INT_RE.test(qSatsRaw);
-          const pairText = [CHAIN_LABELS[qChain] || qChain, qNet, qAsset].filter(Boolean).join(" / ");
+          const pairText = [CHAIN_LABELS[qChain] || qChain, testNetworksHidden() ? null : qNet, qAsset].filter(Boolean).join(testNetworksHidden() ? " · " : " / ");
           const canTakeBtc = !halted && !stale && buildBtcHandoffPayload(q) !== null;
 
           return el(
@@ -1188,7 +1199,7 @@
                   el("th", { scope: "col", text: "Side" }),
                   el("th", { scope: "col", text: "Pair" }),
                   el("th", { scope: "col", text: "NOID" }),
-                  el("th", { scope: "col", text: "Counterparty" }),
+                  el("th", { scope: "col", text: "Other coin" }),
                   el("th", { scope: "col", text: "Price" }),
                   el("th", { scope: "col", text: "Actions" }),
                 ),
@@ -1256,7 +1267,7 @@
 
       const tabs = el(
         "div",
-        { class: "ob-tabs", role: "tablist", "aria-label": "Orderbook sides" },
+        { class: "ob-tabs", role: "tablist", "aria-label": "Offer sides" },
         makeTab("all", "All", totalCount),
         makeTab("buy-noid", "Buy NOID", buyCount),
         makeTab("sell-noid", "Sell NOID", sellCount),
@@ -1267,7 +1278,7 @@
 
       const filters = el(
         "div",
-        { class: "ob-filters", role: "region", "aria-label": "Orderbook filters" },
+        { class: "ob-filters", role: "region", "aria-label": "Offer filters" },
         renderSelect(
           "ob-filter-chain",
           "Chain",
@@ -1293,16 +1304,18 @@
             refresh();
           },
         ),
-        renderSelect(
-          "ob-filter-network",
-          "Network",
-          networkOptions,
-          state.filters.network,
-          (v) => {
-            state.filters.network = v;
-            refresh();
-          },
-        ),
+        testNetworksHidden()
+          ? null
+          : renderSelect(
+              "ob-filter-network",
+              "Network",
+              networkOptions,
+              state.filters.network,
+              (v) => {
+                state.filters.network = v;
+                refresh();
+              },
+            ),
         renderSelect(
           "ob-filter-asset",
           "Asset",
@@ -1335,14 +1348,14 @@
         items.push(["Pair", safeText(snap.pair.symbol, 32)]);
       }
       if (snap.mid_price_display) {
-        items.push(["Mid", safeText(snap.mid_price_display, 64)]);
+        items.push(["Middle price", safeText(snap.mid_price_display, 64)]);
       }
       if (snap.spread_bps !== null) {
-        items.push(["Spread", `${snap.spread_bps} bps`]);
+        items.push(["Gap", Number.isFinite(Number(snap.spread_bps)) ? `${(Number(snap.spread_bps) / 100).toFixed(2)}%` : `${snap.spread_bps} bps`]);
       }
       if (snap.totals) {
-        if (snap.totals.bid_noid_display) items.push(["Bid depth", `${safeText(snap.totals.bid_noid_display, 32)} NOID`]);
-        if (snap.totals.ask_noid_display) items.push(["Ask depth", `${safeText(snap.totals.ask_noid_display, 32)} NOID`]);
+        if (snap.totals.bid_noid_display) items.push(["Buying", `${safeText(snap.totals.bid_noid_display, 32)} NOID`]);
+        if (snap.totals.ask_noid_display) items.push(["Selling", `${safeText(snap.totals.ask_noid_display, 32)} NOID`]);
       }
       if (snap.crossed) {
         items.push(["Book", "Crossed"]);
@@ -1350,7 +1363,7 @@
       if (items.length === 0) return null;
       return el(
         "div",
-        { class: "ob-summary", "aria-label": "Orderbook summary" },
+        { class: "ob-summary", "aria-label": "Offers summary" },
         items.map(([label, val]) =>
           el(
             "span",
@@ -1425,9 +1438,10 @@
           : order;
       const canTakeBtc = buildBtcHandoffPayload(rowOrder) !== null;
 
-      const pairParts = [chain ? (CHAIN_LABELS[chain] || chain) : null, network || null, asset || null]
+      // Test networks are hidden in the release: the row names the chain and the coin only ("Ethereum · USDC").
+      const pairParts = [chain ? (CHAIN_LABELS[chain] || chain) : null, testNetworksHidden() ? null : network || null, asset || null]
         .filter(Boolean)
-        .join(" / ");
+        .join(testNetworksHidden() ? " · " : " / ");
 
       const pairCell = el(
         "td",
@@ -1556,10 +1570,10 @@
             el("th", { scope: "col", text: "Side" }),
             el("th", { scope: "col", text: "Pair" }),
             el("th", { scope: "col", text: "NOID" }),
-            el("th", { scope: "col", text: "Counterparty" }),
+            el("th", { scope: "col", text: "Other coin" }),
             el("th", { scope: "col", text: "Price" }),
-            el("th", { scope: "col", text: "Source" }),
-            el("th", { scope: "col", text: "Expiry" }),
+            el("th", { scope: "col", text: "From" }),
+            el("th", { scope: "col", text: "Expires" }),
             el("th", { scope: "col", text: "Actions" }),
           ),
         ),
@@ -1581,7 +1595,7 @@
     function renderPostDrawer() {
       if (!state.drawerOpen) return null;
       const f = state.form;
-      const networks = CHAIN_NETWORKS[f.chain] || CHAIN_NETWORKS.eth;
+      const networks = postNetworksFor(f.chain);
       if (!networks.includes(f.network)) {
         f.network = networks[0];
       }
@@ -1735,23 +1749,25 @@
           f.chain,
           (v) => {
             f.chain = v;
-            const nextNets = CHAIN_NETWORKS[v] || ["mainnet"];
+            const nextNets = testNetworksHidden() ? ["mainnet"] : CHAIN_NETWORKS[v] || ["mainnet"];
             if (!nextNets.includes(f.network)) f.network = nextNets[0];
             const nextAssets = defaultAssetsFor(f.chain, f.network);
             if (!nextAssets.includes(f.asset)) f.asset = nextAssets[0];
           },
         ),
-        makeFieldSelect(
-          "ob-post-network",
-          "Network",
-          networks.map((n) => [n, postNetworkLabel(f.chain, n)]),
-          f.network,
-          (v) => {
-            f.network = v;
-            const nextAssets = defaultAssetsFor(f.chain, f.network);
-            if (!nextAssets.includes(f.asset)) f.asset = nextAssets[0];
-          },
-        ),
+        testNetworksHidden()
+          ? null
+          : makeFieldSelect(
+              "ob-post-network",
+              "Network",
+              networks.map((n) => [n, postNetworkLabel(f.chain, n)]),
+              f.network,
+              (v) => {
+                f.network = v;
+                const nextAssets = defaultAssetsFor(f.chain, f.network);
+                if (!nextAssets.includes(f.asset)) f.asset = nextAssets[0];
+              },
+            ),
         makeFieldSelect(
           "ob-post-asset",
           "Quote asset",
@@ -1766,7 +1782,7 @@
           "NOID amount",
           f.noid_amount,
           "e.g. 10",
-          "Exact decimal, up to 6 decimal places (converted with BigInt).",
+          "Up to 6 decimal places.",
           (v) => {
             f.noid_amount = v;
           },
@@ -1778,8 +1794,8 @@
           f.quote_amount,
           f.asset === "ETH" || f.asset === "BTC" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
           f.asset === "BTC"
-            ? "Exact decimal, up to 8 decimal places (satoshi precision, converted with BigInt)."
-            : `Exact decimal, up to ${quoteDecimals} decimal places (converted with BigInt).`,
+            ? "Up to 8 decimal places."
+            : `Up to ${quoteDecimals} decimal places.`,
           (v) => {
             f.quote_amount = v;
           },
@@ -1790,7 +1806,7 @@
           "Your Parano1d address",
           f.maker_noid,
           "o1...",
-          "Public receiving/maker Parano1d Bech32m address (never a secret).",
+          "Where you get the NOID. This address is public; it is never a secret.",
           (v) => {
             f.maker_noid = v;
           },
@@ -1809,7 +1825,7 @@
             ? "Public Solana Ed25519 address (never a secret)."
             : f.chain === "btc"
               ? "66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address (tb1.../bcrt1...; never a secret)."
-              : "Checksummed Ethereum address (never a secret).",
+              : "Your Ethereum address. It is public; it is never a secret.",
           (v) => {
             f.maker_quote_addr = v;
           },
@@ -1888,7 +1904,7 @@
         el(
           "div",
           { class: "ob-drawer-head" },
-          el("h3", { text: "Post offer (Preview → Confirm & Post)" }),
+          el("h3", { text: "Post an offer: preview it, then confirm" }),
         ),
         form,
         previewBox,
@@ -1960,11 +1976,11 @@
         el(
           "div",
           { class: "ob-title-group" },
-          el("button", { id: "ob-back-btn", type: "button", class: "pg-back", "aria-label": "Close the orderbook", onclick: () => close(), text: "← Back" }),
-          el("h2", { class: "ob-title", text: "Two-sided orderbook" }),
+          el("button", { id: "ob-back-btn", type: "button", class: "pg-back", "aria-label": "Close the offers", onclick: () => close(), text: "← Back" }),
+          el("h2", { class: "ob-title", text: "Offers" }),
           el("p", {
             class: "ob-subtitle",
-            text: "Offers posted by other people and by market makers. Only public terms are shown here; your keys never leave this computer.",
+            text: "Swaps that other people and market makers are offering. Only public terms are shown here; your keys never leave this computer.",
           }),
         ),
         el(

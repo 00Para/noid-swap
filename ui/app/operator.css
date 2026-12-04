@@ -169,6 +169,23 @@ input[type="checkbox"]:disabled { border-color: var(--rule-2); cursor: not-allow
 .chip.noid::before { background: var(--noid); }
 .chip.eth { color: var(--eth); }
 .chip.eth::before { background: var(--eth); }
+/* the chains in the bar: a calm chip names its chain in the chain's own colour (NOID green, Ethereum blue, Solana purple, Bitcoin orange); a chip that needs a look keeps the alarm colours */
+.node-chip { --chain: var(--quiet); }
+.node-chip.chain-noid { --chain: var(--noid); }
+.node-chip.chain-eth { --chain: #7f98ff; }
+.node-chip.chain-sol { --chain: #a97bff; }
+.node-chip.chain-btc { --chain: #f7931a; }
+.node-chip.ok, .node-chip.idle { color: var(--chain); }
+/* a chain's own button: the same chip, a ring instead of a dot (the ring says which chain; only the node chips say whether it is connected) */
+.chain-btn { background: none; border: 0; padding: 3px 6px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; }
+.chain-btn::before { background: transparent; box-shadow: inset 0 0 0 1.5px var(--chain); }
+.chain-btn:hover { text-decoration: underline; text-underline-offset: 4px; }
+.chain-btn[aria-expanded="true"] { text-decoration: underline; text-underline-offset: 4px; }
+.chain-btn:focus-visible { outline: 2px solid var(--chain); outline-offset: 2px; }
+/* ended swaps, three or more: a closed fold under the live ones */
+.pg-ended { list-style: none; }
+.pg-ended-fold > summary { cursor: pointer; color: var(--quiet); padding: var(--s3) var(--s2); }
+.pg-ended-fold[open] > summary { color: var(--text); }
 /* icons: drawn for this product, 16 px grid, 1.5 px round stroke, the colour of the text; the two coin glyphs sit beside their ticker */
 .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .coin { width: 20px; height: 20px; flex: none; fill: none; stroke-width: 2.4; stroke-linecap: round; }
@@ -1257,3 +1274,8 @@ body.program main:has(> #sol-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-t
 body.program main:has(> #btc-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture) { display: none; }
 /* the swap's own breadcrumb bar sits above main: it goes too, so the screen keeps one way back */
 body.program:has(main > :is(#ob-root, #sol-root, #btc-root):not([hidden])) #pg-swapbar { display: none; }
+
+/* The test-network choice of a new swap is hidden in the release; a details element's own display would otherwise win over [hidden]. */
+.newswap-opt.ns-net[hidden] {
+  display: none;
+}

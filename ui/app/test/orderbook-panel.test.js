@@ -1491,8 +1491,7 @@ test("11b. [v0.4.0 release scope] Bitcoin is hidden from the Orderbook: no Bitco
 
     // filter bar: Ethereum + Solana only; the all-chains network and asset lists carry nothing of Bitcoin
     assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
-    const netValues = root.querySelector("#ob-filter-network").children.map((o) => o.value);
-    assert.equal(netValues.includes("signet") || netValues.includes("regtest"), false);
+    assert.equal(root.querySelector("#ob-filter-network"), null, "the release shows mainnet only, so there is no Network filter");
     assert.equal(root.querySelector("#ob-filter-asset").children.map((o) => o.value).includes("BTC"), false);
 
     // Post Offer drawer: Ethereum + Solana only
@@ -1506,6 +1505,38 @@ test("11b. [v0.4.0 release scope] Bitcoin is hidden from the Orderbook: no Bitco
     assert.equal(panel.state.filters.chain, "");
     assert.equal(panel.state.form.chain, "eth");
     assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
+  } finally {
+    if (prev === undefined) delete globalThis.NoidRelease;
+    else globalThis.NoidRelease = prev;
+  }
+});
+
+test("11c. [v0.4.0 release scope] the test networks are hidden from the Orderbook: Sepolia and devnet offers are not shown, there is no Network filter or Network choice in the post form, and an offer is made on mainnet", async () => {
+  const prev = globalThis.NoidRelease;
+  globalThis.NoidRelease = require("../release-scope");
+  try {
+    assert.equal(globalThis.NoidRelease.TEST_NETWORKS_HIDDEN, true);
+    const doc = makeDoc();
+    const root = doc.createElement("section");
+    root.setAttribute("id", "ob-root");
+    const row = (id, network, note) => ({
+      id: id.repeat(64), d: id.repeat(32), side: "buy-noid", chain: "eth", network, asset: "ETH",
+      noid_micro: "10000000", quote_units: "1000000000000000", noid_display: "10", quote_display: "0.001", price_display: "0.0001",
+      maker_noid: BOB_NOID, maker_quote_addr: "0x" + "ab".repeat(20), source: "board", expires_in_s: 600, note,
+    });
+    const snapshot = {
+      ok: true,
+      view: { pair: null, totals: { bid_noid_display: "0", ask_noid_display: "0", bid_noid_micro: "0", ask_noid_micro: "0" }, warnings: [], sides: { bids: [row("a", "mainnet", "SHOWN_MAINNET_NOTE"), row("b", "sepolia", "HIDDEN_SEPOLIA_NOTE"), row("c", "devnet", "HIDDEN_DEVNET_NOTE")], asks: [] } },
+      maker: null,
+    };
+    const panel = Panel.createPanel({ doc, root, token: "deadbeef12345678", fetchFn: async () => ({ ok: true, status: 200, json: async () => snapshot }) });
+    await panel.refresh();
+    const text = squash(textOf(root));
+    assert.doesNotMatch(text, /HIDDEN_SEPOLIA_NOTE|HIDDEN_DEVNET_NOTE|sepolia|devnet|localnet/i);
+    assert.equal(root.querySelector("#ob-filter-network"), null);
+    await root.querySelector("#ob-post-toggle").click();
+    assert.equal(root.querySelector("#ob-post-network"), null);
+    assert.equal(panel.state.form.network, "mainnet");
   } finally {
     if (prev === undefined) delete globalThis.NoidRelease;
     else globalThis.NoidRelease = prev;

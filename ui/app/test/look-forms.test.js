@@ -145,13 +145,13 @@ test("settings: each group is a section with a title and one line on the left an
   assert.equal(secs.length, 8);
   assert.equal(root.all((n) => n.tag === "fieldset" || n.tag === "legend").length, 0);
   const lines = secs.map((s) => [s.querySelector("h2").textContent, (s.children[0].children[1] || { textContent: null }).textContent]);
-  assert.deepEqual(lines.slice(0, 6), [["Parano1d node", "This machine only: the node of the Parano1d wallet app."], ["Ethereum node (Sepolia)", "Sepolia, the public test network."], ["Ethereum node (mainnet)", "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address."], ["Your addresses", "They fill the form of a new swap."], ["Updates", "The program never installs anything by itself."], ["Alerts", "No alert address is set."]]);
+  assert.deepEqual(lines.slice(0, 6), [["Parano1d node", "This machine only: the node of the Parano1d wallet app."], ["Ethereum node (mainnet)", "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address."], ["Your addresses", "They fill the form of a new swap."], ["Updates", "The program never installs anything by itself."], ["Alerts", "No alert address is set."], ["Ethereum test node (Sepolia)", "Sepolia, the public test network."]]);
   for (const s of secs) {
     assert.deepEqual(s.children.map((c) => c.className), ["set-head", "set-body"]);
     assert.equal(root.all((n) => n.attrs.id === s.attrs["aria-labelledby"]).length, 1);
   }
   // the address grids keep the form-grid class, and the addresses are one column
-  const addr = secs[3].all((n) => has(n, "form-grid"))[0];
+  const addr = secs[2].all((n) => has(n, "form-grid"))[0];
   assert.equal(has(addr, "one"), true);
   assert.equal(secs[0].all((n) => has(n, "form-grid")).length, 1);
 });
@@ -162,7 +162,7 @@ test("settings: the end row holds Save settings and its note; the advanced fold 
   assert.equal(textOf(end.children[0]), "Save settings");
   assert.equal(end.children[1].attrs.id, "st-note");
   const fold = g("st-advanced");
-  assert.equal(fold.all((n) => has(n, "set-sec")).length, 2);
+  assert.equal(fold.all((n) => has(n, "set-sec")).length, 3);
   assert.equal(fold.open, false);
 });
 

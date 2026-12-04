@@ -1358,7 +1358,7 @@
 
   // What this page shows and never shows: in program mode it is the foot of the list and the forms, and inside the "Details" fold on a swap's page.
   const PROGRAM_BACKUP = "Save a backup of this swap and keep your recovery code: together they bring the swap back on another computer. The backup file alone is not enough.";
-  const PROGRAM_NOTE = "This page shows what the program reads from a swap's run folder and from the chains. It never shows a secret, a key, a passphrase or a recovery code: those are shown and typed only in the program's own windows. Everything that moves coins needs a dry run, the engine's decision and a typed confirmation, and every action is written to the swap's audit log.";
+  const PROGRAM_NOTE = "This page shows what the program reads from your swaps and from the chains. It never shows a secret, a key, a passphrase or a recovery code: those appear only in the program's own windows. Everything that moves coins is previewed first and needs your confirmation, and every action is written to the swap's log.";
 
   // ------------------------------------------------------------ program mode: screens
   function renderProgramStartScreen() {

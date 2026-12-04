@@ -60,7 +60,7 @@ test("program mode: the top bar (mark, Your swaps with the active count, the net
   assert.match(t, /Ethereum test network/);
   assert.match(t, /Parano1d: connected/);
   assert.match(t, /Ethereum: connected/);
-  for (const w of ["Settings", "Recovery code", "Import a run folder", "Board invite", "Help", "Check for a new version"]) assert.ok(t.includes(w), w);
+  for (const w of ["Settings", "Recovery code", "Import an old swap folder", "Offers board invite", "Help", "Check for a new version"]) assert.ok(t.includes(w), w);
   assert.equal(page.byId("role-switch").children.length, 0, "no Alice/Bob switch");
   assert.ok(!/Alice\b.*Bob\b/.test(t));
 });
@@ -162,7 +162,7 @@ test("program mode: every menu item that touches a secret only calls POST /api/p
   const bodies = [];
   const page = await programPage({ "POST /api/program/open": (u, body, init) => { bodies.push({ body, ctype: init.headers["content-type"], token: init.headers["x-swap-token"] }); return { status: 200, body: { ok: true } }; } });
   const menu = page.byId("pg-bar").querySelector(".pg-menu");
-  for (const [label, what] of [["Recovery code", "recovery-code"], ["Restore from a recovery code", "restore"], ["Import a run folder", "import"], ["Board invite", "invite"], ["Help", "help"], ["Check for a new version", "update-check"]]) {
+  for (const [label, what] of [["Recovery code", "recovery-code"], ["Restore from a recovery code", "restore"], ["Import an old swap folder", "import"], ["Offers board invite", "invite"], ["Help", "help"], ["Check for a new version", "update-check"]]) {
     menu.open = true;
     await btnWith(menu, label).click();
     await page.flush();
@@ -372,7 +372,7 @@ test("program mode: the settings screen shows the fields, shows the alert addres
   assert.equal(posted[0].rpc_timeout_s, "x", "what is not a whole number is sent as typed and the server says so");
   assert.equal(textOf(g("st-err-eth_sepolia_rpc")), "an https:// address");
   assert.equal(textOf(g("st-err-rpc_timeout_s")), "a whole number");
-  assert.equal(g("st-advanced").open, false, "errors outside the fold leave it closed");
+  assert.equal(g("st-advanced").open, true, "an error on the Sepolia node, which is inside the fold, opens it");
   g("st-eth_sepolia_rpc").value = "https://ok.example";
   g("st-rpc_timeout_s").value = "45";
   g("st-alert_url").value = "https://new.example/x";

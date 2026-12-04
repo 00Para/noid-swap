@@ -10,6 +10,9 @@
  *
  * `SOL_USDT_UI_ENABLED` is the same kind of switch for USDT on Solana: v0.4.0 offers SOL and USDC (SPL) on Solana, so
  * it is `false` and the Solana panel and the Orderbook do not offer USDT there. Ethereum keeps ETH, USDT and USDC.
+ * `TEST_NETWORKS_HIDDEN` hides Sepolia, devnet and localnet offers and choices from the Orderbook (the offers list, its Network filter and
+ * the Post offer form), so a release build shows mainnet only. A display switch only: nothing in the backend changes, and a page that
+ * does not load this file shows every network as before.
  * `SOL_START_ON_MAINNET` makes the Solana panel open on mainnet with the release's two default endpoints, so a person
  * is never asked for a network or a web address. Neither switch enables anything the backend does not already allow.
  */
@@ -23,5 +26,6 @@
     BTC_UI_ENABLED: false,
     SOL_USDT_UI_ENABLED: false,
     SOL_START_ON_MAINNET: true,
+    TEST_NETWORKS_HIDDEN: true,
   });
 });

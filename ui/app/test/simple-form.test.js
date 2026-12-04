@@ -390,11 +390,11 @@ async function settingsPage(settings = SETTINGS, routes = {}) {
   return { page, root, g: (id) => root.all((n) => n.attrs.id === id)[0] };
 }
 
-test("settings: the groups in their order and the closed Advanced fold holding the rehearsal chain and the offer board", async () => {
+test("settings: the groups in their order and the closed Advanced fold holding the test networks and the offer board", async () => {
   const { root, g } = await settingsPage();
   // the groups are sections with a title and one line (no fieldset any more), each tied to its title
   const titles = root.all((n) => n.tag === "h2" && n.attrs.id && n.attrs.id.startsWith("st-sec-")).map((n) => textOf(n).trim());
-  assert.deepEqual(titles, ["Parano1d node", "Ethereum node (Sepolia)", "Ethereum node (mainnet)", "Your addresses", "Updates", "Alerts", "Rehearsal chain", "Offer board"]);
+  assert.deepEqual(titles, ["Parano1d node", "Ethereum node (mainnet)", "Your addresses", "Updates", "Alerts", "Ethereum test node (Sepolia)", "Rehearsal chain", "Offer board"]);
   assert.equal(root.all((n) => n.tag === "fieldset" || n.tag === "legend").length, 0);
   for (const sec of root.all((n) => n.className.split(/\s+/).includes("set-sec"))) assert.ok(root.all((n) => n.attrs.id === sec.attrs["aria-labelledby"]).length === 1);
   assert.match(textOf(root), /They fill the form of a new swap./);
@@ -402,9 +402,9 @@ test("settings: the groups in their order and the closed Advanced fold holding t
   assert.equal(fold.tag, "details");
   assert.ok(fold.className.split(/\s+/).includes("fold"));
   assert.equal(fold.open, false);
-  assert.equal(textOf(fold.children[0]).trim(), "Advanced: the rehearsal chain and the offer board");
-  for (const id of ["st-eth_rehearsal_rpc", "st-eth_rehearsal_rpc2", "st-board_relays", "st-board_lead_blocks", "st-board_fund_k", "st-board_reserve_wei", "st-board_allow_public", "st-board_allow_local_test", "st-board_min_pow_bits"]) assert.ok(fold.contains(g(id)), `${id} is in the fold`);
-  for (const id of ["st-noid_rpc", "st-noid_rpc2", "st-eth_sepolia_rpc", "st-eth_sepolia_rpc2", "st-noid_payout", "st-eth_payout", "st-bob_noid", "st-update_check", "st-alert_url"]) assert.ok(!fold.contains(g(id)), `${id} is outside the fold`);
+  assert.equal(textOf(fold.children[0]).trim(), "Advanced: the test networks and the offer board");
+  for (const id of ["st-eth_sepolia_rpc", "st-eth_sepolia_rpc2", "st-eth_rehearsal_rpc", "st-eth_rehearsal_rpc2", "st-board_relays", "st-board_lead_blocks", "st-board_fund_k", "st-board_reserve_wei", "st-board_allow_public", "st-board_allow_local_test", "st-board_min_pow_bits"]) assert.ok(fold.contains(g(id)), `${id} is in the fold`);
+  for (const id of ["st-noid_rpc", "st-noid_rpc2", "st-noid_payout", "st-eth_payout", "st-bob_noid", "st-update_check", "st-alert_url"]) assert.ok(!fold.contains(g(id)), `${id} is outside the fold`);
 });
 
 test("settings: the address fields say what they fill", async () => {
@@ -416,12 +416,12 @@ test("settings: the address fields say what they fill", async () => {
 });
 
 test("settings: an error inside the fold opens it, an error outside does not, and a clean save leaves it as it was", async () => {
-  const outside = await settingsPage(SETTINGS, { "POST /api/settings": () => ({ status: 422, body: { ok: false, errors: { "eth.sepolia.rpc": "an https:// address" } } }) });
+  const outside = await settingsPage(SETTINGS, { "POST /api/settings": () => ({ status: 422, body: { ok: false, errors: { "eth.production.rpc": "an https:// address" } } }) });
   await outside.g("st-go").click();
   await outside.page.flush();
-  assert.equal(textOf(outside.g("st-err-eth_sepolia_rpc")), "an https:// address");
+  assert.equal(textOf(outside.g("st-err-eth_production_rpc")), "an https:// address");
   assert.equal(outside.g("st-advanced").open, false);
-  for (const [key, err] of [["board.relays", "wss:// addresses only"], ["eth.rehearsal.rpc", "a local address"], ["board.min_pow_bits", "a whole number"]]) {
+  for (const [key, err] of [["board.relays", "wss:// addresses only"], ["eth.sepolia.rpc", "an https:// address"], ["eth.rehearsal.rpc", "a local address"], ["board.min_pow_bits", "a whole number"]]) {
     const p = await settingsPage(SETTINGS, { "POST /api/settings": () => ({ status: 422, body: { ok: false, errors: { [key]: err } } }) });
     assert.equal(p.g("st-advanced").open, false);
     await p.g("st-go").click();

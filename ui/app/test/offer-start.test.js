@@ -11,7 +11,7 @@ const PIN = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
 const BOB_ETH = "0x" + "b2".repeat(20);
 const MY_NOID = "o1" + "m".repeat(40);
 const MY_ETH = "0x" + "9a".repeat(20);
-const LINE = "You have ETH and want NOID. Fill this in; then press Post to the offers board on your swap card.";
+const LINE = "You have ETH, USDT or USDC and want NOID. Make the swap as usual: an offer is the swap you have prepared. Then press Post to the offers board on its card. Nothing is posted until you confirm.";
 const form = { profiles: { sepolia: { chain: 11155111, max_noid: 20, max_eth: 0.01, contract: PIN } }, roles: ["alice", "bob"] };
 const SETTINGS = { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth: { sepolia: { rpc: "https://s.example", rpc2: null } }, eth_rpc2_remote: false, rpc_timeout_s: 60, alert_url: null, noid_payout: MY_NOID, eth_payout: MY_ETH, bob_noid: null, board: { relays: ["wss://r1.example"], lead_blocks: 60, fund_k: null, reserve_wei: null, allow_public: false, allow_local_test: false, min_pow_bits: 0 }, update_check: "ask" };
 

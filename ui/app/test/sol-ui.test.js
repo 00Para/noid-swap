@@ -902,6 +902,9 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   // The 0.4.0 release start: the panel opens on mainnet with the release's two endpoints, so nobody types a network or an address,
   // and it offers SOL and USDC on Solana but not USDT.
   assert.equal(page.byId("sol-profile-select").value, "sol-mainnet");
+  // The release hides the test networks: the Network choice offers mainnet only (the practice swap is how people try things).
+  assert.match(textOf(page.byId("sol-profile-select")), /Mainnet: real funds/);
+  assert.doesNotMatch(textOf(page.byId("sol-profile-select")), /Test network|devnet|rehearsal/);
   assert.equal(page.byId("sol-rpc-primary").value, "https://api.mainnet-beta.solana.com");
   assert.equal(page.byId("sol-rpc-secondary").value, "https://solana-rpc.publicnode.com");
   assert.doesNotMatch(textOf(page.byId("sol-asset-select")), /USDT/);
@@ -917,7 +920,7 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.equal(page.text("sol-fundnoid-amount"), "10000000");
   assert.doesNotMatch(textOf(page.byId("sol-fundnoid-card")), /contract_root \(hex\)/i);
   assert.match(textOf(page.byId("sol-fundnoid-card")), /contract_root \(Parano1d o1\.\.\. address\)/i);
-  assert.equal(page.byId("sol-create-timelock").attrs.placeholder, "Leave blank unless you were given one");
+  assert.equal(page.byId("sol-create-timelock").attrs.placeholder, "Only if you were given one");
   assert.match(textOf(page.byId("sol-root")), /NOID amount \(required\)/);
   assert.match(textOf(page.byId("sol-root")), /SOL amount \(required\)/);
 
