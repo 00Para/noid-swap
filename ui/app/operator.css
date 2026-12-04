@@ -1250,3 +1250,8 @@ span.amt.sol .tic { color: var(--sol); }
 .pg-guide li.pg-ck::before { content: none; display: none; }
 /* the trust note at the foot of the list and the forms: still there, quieter */
 body.program #foot-note { font-size: 12.5px; color: var(--quiet); opacity: .85; }
+
+/* An open Offers / Solana / Bitcoin screen replaces the page's own screen instead of sitting above it (every way back closes the screen first: program.js closePanels). */
+body.program main:has(> #ob-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture),
+body.program main:has(> #sol-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture),
+body.program main:has(> #btc-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture) { display: none; }

@@ -1189,7 +1189,7 @@
                   el("th", { scope: "col", text: "Pair" }),
                   el("th", { scope: "col", text: "NOID" }),
                   el("th", { scope: "col", text: "Counterparty" }),
-                  el("th", { scope: "col", text: "Implied price" }),
+                  el("th", { scope: "col", text: "Price" }),
                   el("th", { scope: "col", text: "Actions" }),
                 ),
               ),
@@ -1557,7 +1557,7 @@
             el("th", { scope: "col", text: "Pair" }),
             el("th", { scope: "col", text: "NOID" }),
             el("th", { scope: "col", text: "Counterparty" }),
-            el("th", { scope: "col", text: "Implied price" }),
+            el("th", { scope: "col", text: "Price" }),
             el("th", { scope: "col", text: "Source" }),
             el("th", { scope: "col", text: "Expiry" }),
             el("th", { scope: "col", text: "Actions" }),
@@ -1654,7 +1654,7 @@
           el("div", {}, el("dt", { text: "Pair" }), el("dd", { text: `${safeText(pv.chain, 16)}/${safeText(pv.network, 16)} · ${safeText(pv.asset, 16)}` })),
           el("div", {}, el("dt", { text: "NOID amount" }), el("dd", { text: `${safeText(pv.noid_amount, 32)} NOID (${safeText(pv.noid_micro, 32)} micro)` })),
           el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} amount` }), el("dd", { text: `${safeText(pv.quote_amount, 32)} ${safeText(pv.asset, 16)} (${safeText(pv.quote_units, 32)} base)` })),
-          el("div", {}, el("dt", { text: "Implied price" }), el("dd", { text: `${safeText(pv.price_per_noid, 48)} ${safeText(pv.asset, 16)}/NOID` })),
+          el("div", {}, el("dt", { text: "Price" }), el("dd", { text: `${safeText(pv.price_per_noid, 48)} ${safeText(pv.asset, 16)}/NOID` })),
           el("div", {}, el("dt", { text: "Confirmation digest" }), el("dd", { text: safeText(pv.digest, 64) })),
           el(
             "div",
@@ -1964,7 +1964,7 @@
           el("h2", { class: "ob-title", text: "Two-sided orderbook" }),
           el("p", {
             class: "ob-subtitle",
-            text: "Public Nostr orderbook & maker quotes. Public terms only — no private keys ever leave your device.",
+            text: "Offers posted by other people and by market makers. Only public terms are shown here; your keys never leave this computer.",
           }),
         ),
         el(

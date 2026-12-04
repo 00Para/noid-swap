@@ -147,8 +147,21 @@
     const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? H.chip("quiet", "Ethereum test network") : H.chip("danger", "Network not recognised");
     if (ui && ui.screen && ui.screen !== "list") limitsOpen = false;
     // every way out of the limits screen but its own menu item: the flag is cleared, then the screen is asked for
+    // The Offers, Solana (and Bitcoin) screens open over the page; while one is open the page's own screen is hidden (operator.css), so every way back closes them first.
+    const closePanels = (except) => {
+      const d = typeof document !== "undefined" && document && typeof document.getElementById === "function" ? document : null;
+      const ob = d ? d.getElementById("ob-root") : null;
+      if (except !== "ob" && ob && !ob.hidden) {
+        const back = d.getElementById("ob-back-btn");
+        if (back) back.click();
+      }
+      for (const [name, P] of [["sol", typeof window !== "undefined" ? window.NoidSolPanel : null], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null]]) {
+        if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) P.close();
+      }
+    };
     const goTo = (screen) => {
       limitsOpen = false;
+      closePanels();
       return h.go(screen);
     };
     const ic = (name) => (H.icon ? H.icon(name) : null);
@@ -184,7 +197,7 @@
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
       el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
       el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, barChip("Parano1d", nodes.noid), barChip("Ethereum", nodes.eth), nodes.mainnet ? barChip("Mainnet", nodes.mainnet) : null),
-      el("div", { class: "pg-tools" }, el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm", onclick: () => { const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }), el("button", { id: "pg-sol-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidSolPanel && window.NoidSolPanel.getState && window.NoidSolPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidSolPanel) window.NoidSolPanel.toggle(); }, text: "Solana" }), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? el("button", { id: "pg-btc-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidBtcPanel && window.NoidBtcPanel.getState && window.NoidBtcPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, text: "Bitcoin" }) : null, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), menu)
+      el("div", { class: "pg-tools" }, el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }), el("button", { id: "pg-sol-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidSolPanel && window.NoidSolPanel.getState && window.NoidSolPanel.getState().open ? "true" : "false", onclick: () => { closePanels("sol"); if (window.NoidSolPanel) window.NoidSolPanel.toggle(); }, text: "Solana" }), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? el("button", { id: "pg-btc-toggle", type: "button", class: "btn ghost sm", "aria-expanded": window.NoidBtcPanel && window.NoidBtcPanel.getState && window.NoidBtcPanel.getState().open ? "true" : "false", onclick: () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, text: "Bitcoin" }) : null, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), menu)
     );
   }
 
