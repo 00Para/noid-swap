@@ -98,6 +98,9 @@ test("New swap opens on Ethereum mainnet with #ns-profile outside #ns-optional, 
   assert.equal(g("ns-profile").value, "production", "defaults to Ethereum mainnet");
   assert.equal(g("ns-optional").open, false);
   assert.equal(g("ns-optional").contains(g("ns-profile")), false, "#ns-profile is promoted out of #ns-optional");
+  assert.equal(g("ns-network-adv").open, false, "the test-network choice sits in a closed Advanced fold on mainnet");
+  assert.equal(g("ns-network-adv").contains(g("ns-profile")), true);
+  assert.match(textOf(g("ns-network-adv")), /Advanced: use a test network instead/);
   assert.equal(textOf(g("ns-hint-noid_amount")), "At most 20,000 NOID per swap on mainnet.");
   assert.equal(textOf(g("ns-hint-eth_amount")), "At most 1 ETH per swap on mainnet.");
   assert.equal(g("ns-mainnet-tag").hidden, false);
@@ -114,6 +117,7 @@ test("New swap opens on Ethereum mainnet with #ns-profile outside #ns-optional, 
   g("ns-profile").value = "sepolia";
   await g("ns-profile").fire("change");
   assert.equal(textOf(g("ns-hint-noid_amount")), "Sepolia cap: at most 20 real NOID per swap.");
+  assert.equal(g("ns-network-adv").open, true, "a test network is chosen: the fold opens so it is never hidden");
   assert.equal(textOf(g("ns-hint-eth_amount")), "Test limit: at most 25 USDC per swap (up to 6 decimals).");
 });
 

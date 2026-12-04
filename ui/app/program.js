@@ -701,6 +701,10 @@
     const tip = reg("priority_fee_gwei", field(F, "priority_fee_gwei", "Ethereum tip, gwei", textInput(F, "priority_fee_gwei", "", "0.01"), "Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On Ethereum mainnet empty uses 0.05 gwei."));
     const optional = el("details", { class: "newswap-opt", id: "ns-optional" }, el("summary", { text: "Optional settings (the defaults are right for most swaps)" }), el("div", { class: "form-grid" }, version.box, contract.box, optBlock.box, hcLead.box, gas.box, tip.box));
     const OPTIONAL_KEYS = ["contract_version", "contract", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
+    // The network choice is for rehearsing: a person who just wants to swap starts on Ethereum mainnet and never needs it. It sits in a closed
+    // "Advanced" fold, opened when mainnet is not the choice (a test network picked, an invitation for one, or a build with no mainnet).
+    const netAdv = el("details", { class: "newswap-opt ns-net", id: "ns-network-adv" }, el("summary", { text: "Advanced: use a test network instead" }), profile.box);
+    if (DEFAULT_PROFILE !== "production") netAdv.open = true;
     const general = el("p", { class: "attn", id: "ns-general", role: "alert" });
 
     // the invitation: fills the form, never a payout
@@ -919,6 +923,7 @@
       const left = placeErrors(mapped, by, general);
       // an error inside the optional settings opens them
       if (OPTIONAL_KEYS.some((k) => by[k].err.textContent)) optional.open = true;
+      if (by.profile && by.profile.err.textContent) netAdv.open = true;
       return left;
     };
 
@@ -1251,6 +1256,7 @@
       setBox(capBox, l.cap_below);
       const mainnet = profile.control.value === "production";
       mainnetTag.hidden = !mainnet;
+      if (!mainnet) netAdv.open = true; // a test network is chosen: the person must see it
       if (limitsFold) limitsFold.hidden = !mainnet;
       drawMarket();
       askMarket();
@@ -1373,7 +1379,7 @@
       inviteBox,
       role.box,
       ethAsset ? ethAsset.box : null,
-      profile.box,
+      netAdv,
       el("div", { class: "convert" }, noid.box, el("div", { class: "mid", "aria-hidden": "true" }, el("i")), eth.box),
       el("div", { class: "ns-facts" }, rateP, marketBox, getP, feeP, feesFold.node, usualP, backP, timesFold.node),
       bobSec,
