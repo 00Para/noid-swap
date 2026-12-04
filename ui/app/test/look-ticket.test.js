@@ -117,7 +117,7 @@ const legs = (page) => tkOf(page).all((n) => has(n, "tk-leg")).map((l) => ({ coi
 test("the ticket for Alice at each stage: her NOID first, then Bob's ETH, each with the state of its lock", async () => {
   const at = (phase, extra = {}) => openSwap(F.SWAP_A, (r) => cardPayload(r, { phase, line_match: LM, autopilot: { alice: ON("alice"), bob: null }, status: status("alice"), ...extra }));
   const wait = await at("funding_final");
-  assert.deepEqual(legs(wait).map((l) => [l.coin, l.caption, l.line, l.words]), [["noid", "You give", "final", "Locked in the swap contract"], ["eth", "You get", "none", "Bob has not locked yet"]]);
+  assert.deepEqual(legs(wait).map((l) => [l.coin, l.caption, l.line, l.words]), [["noid", "You give", "final", "Locked in the swap contract"], ["eth", "You get", "none", "The other person has not locked yet"]]);
   assert.match(legs(wait)[0].note, /^If the swap stops, it is back by about \d\d:\d\d\.$/);
   const both = await at("lock_final", { tick: { lock: mkLock({ timelock: NOW + 9000 }) } });
   assert.deepEqual(legs(both).map((l) => [l.line, l.words]), [["final", "Locked in the swap contract"], ["final", "Locked by Bob, final"]]);
@@ -134,7 +134,7 @@ test("the ticket for Alice at each stage: her NOID first, then Bob's ETH, each w
   // the facts: where the ETH goes, the check line compared, and the trust line
   const facts = tkOf(wait).querySelector("dl");
   assert.deepEqual(facts.children.map((d) => d.querySelector("dt").textContent), ["Your ETH goes to", "Check line"]);
-  assert.equal(squash(textOf(facts.children[1].querySelector("dd"))), "b427 1c7f 3ea5 1fe7 compared with Bob");
+  assert.equal(squash(textOf(facts.children[1].querySelector("dd"))), "b427 1c7f 3ea5 1fe7 compared with the other person");
   assert.equal(tkOf(wait).all((n) => has(n, "tk-trust"))[0].textContent, "Non-custodial: your coins are held by this swap's own wallet and contracts, never by a third party.");
   // a ticket has no button and no heading in the card's sense
   assert.equal(tkOf(wait).all((n) => n.tag === "button" && !has(n, "copy")).length, 0);

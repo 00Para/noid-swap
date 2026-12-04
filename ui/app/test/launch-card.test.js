@@ -209,9 +209,9 @@ test("Alice's ask line on mainnet only: in the approval and on the Check stage's
   const ap = await openSwap(SW, (r) => payload(r, { autopilot: aliceAp(), prog: mainnet }));
   assert.ok(approvalOf(ap).all((n) => n.tag === "p" && n.textContent === "The other person's program said it can lock today: ask them before you approve."));
   const chk = await openSwap(SW, (r) => payload(r, { line_match: null, autopilot: aliceAp(), prog: mainnet }));
-  assert.match(card(chk), /While you compare: ask Bob whether his program says it can lock today\. If it says it cannot, stop here: nothing of yours is locked yet\./);
+  assert.match(card(chk), /While you compare: ask the other person whether their program says it can lock today\. If it says it cannot, stop here: nothing of yours is locked yet\./);
   const test = await openSwap(SW, (r) => payload(r, { line_match: null, autopilot: aliceAp(), l: { profile: "sepolia" } }));
-  assert.doesNotMatch(card(test), /ask Bob whether his program/);
+  assert.doesNotMatch(card(test), /ask the other person whether their program/);
   const test2 = await openSwap(SW, (r) => payload(r, { autopilot: aliceAp(), l: { profile: "sepolia" } }));
   assert.equal(approvalOf(test2).all((n) => has(n, "ask-bob")).length, 0);
 });

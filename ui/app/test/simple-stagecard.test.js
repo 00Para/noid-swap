@@ -206,7 +206,7 @@ test("Alice, Set up: with her wallet made, 'Prepare the swap when Bob is ready' 
 
 test("Alice, Check: the file for Bob and the check-line box are the card's one action; the lines are not compared yet", async () => {
   const page = await openSwap(F.SWAP_A, (r) => startPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-alice"), F.job("prepare", { stdout: `bundle copied to /x/alice.bundle.json -- bundle check: ${HEX} ok` })] }));
-  assert.equal(head(page), "Send Bob your file, then compare check lines");
+  assert.equal(head(page), "Send the other person your file, then compare check lines");
   assert.equal(nowStage(page), "Check");
   assert.deepEqual(doneStages(page), ["Set up"]);
   const t = card(page);
@@ -217,7 +217,7 @@ test("Alice, Check: the file for Bob and the check-line box are the card's one a
   assert.ok(page.byId("pg-card").all((n) => n.attrs.id === "cl-match").length === 1, "on the card, not in Details");
   // the same on a swap page with a tick
   const ticked = await openSwap(F.SWAP_A, (r) => cardPayload(r));
-  assert.equal(head(ticked), "Send Bob your file, then compare check lines");
+  assert.equal(head(ticked), "Send the other person your file, then compare check lines");
   assert.equal(ids(ticked, "cl-match"), 1);
 });
 
@@ -401,7 +401,7 @@ test("Bob, Set up: his key by itself; then 'Send Alice your invitation' with bot
 
 test("Bob, Check, Approve and Deposit", async () => {
   const check = await openSwap(F.SWAP_B, (r) => cardPayload(r));
-  assert.equal(head(check), "Compare check lines with Alice");
+  assert.equal(head(check), "Compare check lines with the other person");
   assert.equal(nowStage(check), "Check");
   assert.match(card(check), /Alice read me her line and all 16 digits match/);
   assert.equal(ids(check, "cl-match"), 1);

@@ -97,8 +97,8 @@ const PRE = {
     },
     check: {
       kind: "check",
-      headline: "Send Bob your file, then compare check lines",
-      status: "Bob checks your file on his machine. Then read your check lines to each other.",
+      headline: "Send the other person your file, then compare check lines",
+      status: "The other person checks your file on their machine. Then read your check lines to each other.",
       happened: "Your swap file is ready. You gave a copy to Bob. His program checked it against his own terms and made a check line.",
       real: "The two check lines are made from the file's contents. If they are not the same, someone changed the file on the way. Read them to each other over a call, not in the same channel as the file.",
       time: "A real comparison takes a minute. Never skip it: nothing else protects you from a swapped file.",
@@ -131,8 +131,8 @@ const PRE = {
     },
     check: {
       kind: "check",
-      headline: "Compare check lines with Alice",
-      status: "You checked Alice's file. Now read your check lines to each other.",
+      headline: "Compare check lines with the other person",
+      status: "You checked the other person's file. Now read your check lines to each other.",
       happened: "You chose Alice's file and your program checked it against your own terms. It made a check line.",
       real: "The two check lines are made from the file's contents. If they are not the same, someone changed the file on the way. Read them to each other over a call, not in the same channel as the file.",
       time: "A real comparison takes a minute. Never skip it.",

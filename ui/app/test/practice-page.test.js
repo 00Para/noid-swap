@@ -132,7 +132,7 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
   // the move: Prepare
   await btnWith(root(page), "Prepare the swap file").click();
   await page.flush();
-  assert.equal(headline(page), "Send Bob your file, then compare check lines");
+  assert.equal(headline(page), "Send the other person your file, then compare check lines");
   // the confirm button is off until the box is ticked; pressing it before the copy is saved is a refusal with its words, shown once
   const confirm = () => btnWith(root(page), "Confirm");
   assert.equal(confirm().disabled, true);
@@ -143,7 +143,7 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
   await confirm().click();
   await page.flush();
   assert.match(squash(textOf(root(page))), /Give Bob your swap file first/);
-  assert.equal(headline(page), "Send Bob your file, then compare check lines", "a refusal changes nothing");
+  assert.equal(headline(page), "Send the other person your file, then compare check lines", "a refusal changes nothing");
   assert.match(textOf(root(page).querySelector(".check-line-box")), /1234\s+5678\s+9abc\s+def0/);
   await btnWith(root(page), "Save a copy for Bob").click();
   await page.flush();
@@ -236,7 +236,7 @@ test("Bob's side: the invitation and Alice's file are two parts, the check line,
   await page.flush();
   await btnWith(root(page), "Choose Alice's file").click();
   await page.flush();
-  assert.equal(headline(page), "Compare check lines with Alice");
+  assert.equal(headline(page), "Compare check lines with the other person");
   const cb = root(page).querySelector("#cl-match");
   cb.checked = true;
   await cb.fire("change");

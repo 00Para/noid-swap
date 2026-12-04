@@ -424,7 +424,7 @@
           if (!confirmed) {
             const hov = Ac.handoverBlock(boxView, payload);
             if (!hov) return look("The check line cannot be shown now. Open Details to read the step's result.");
-            set("check", role === "alice" ? "Send Bob your file, then compare check lines" : "Compare check lines with Alice", (role === "alice" ? "Bob checks your file on his machine. Then read your check lines to each other." : "You checked Alice's file. Now read your check lines to each other.") + (role === "alice" && mainnet ? " While you compare: ask Bob whether his program says it can lock today. If it says it cannot, stop here: nothing of yours is locked yet." : ""), { kind: "handover" });
+            set("check", role === "alice" ? "Send the other person your file, then compare check lines" : "Compare check lines with the other person", (role === "alice" ? "The other person checks your file on their machine. Then read your check lines to each other." : "You checked the other person's file. Now read your check lines to each other.") + (role === "alice" && mainnet ? " While you compare: ask the other person whether their program says it can lock today. If it says it cannot, stop here: nothing of yours is locked yet." : ""), { kind: "handover" });
             // R5: Bob's own lock check (mainnet): the program says whether it would lock this swap now, so he can tell Alice before she deposits
             if (role === "bob" && mainnet && prg && prg.bob_can_lock && typeof prg.bob_can_lock === "object") m.bobLock = prg.bob_can_lock;
             m.claims.handover = true;
@@ -1737,7 +1737,7 @@
     const mine = role === "alice" ? { label: isErc20 ? `Your ${asset} goes to` : "Your ETH goes to", addr: p && p.eth, what: "your Ethereum address" } : { label: "Your NOID goes to", addr: p && p.noid, what: "your Parano1d address" };
     if (typeof mine.addr === "string" && mine.addr) rows.push(H.el("div", {}, H.el("dt", { text: mine.label }), H.el("dd", {}, H.addrWhole ? H.addrWhole(mine.addr, mine.what) : H.copyButton(mine.addr, mine.what))));
     const cl = Ac.card.checkLineOf(a, role);
-    if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: `compared with ${role === "alice" ? "Bob" : "Alice"}` }))));
+    if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: "compared with the other person" }))));
     if (rows.length) out.push(H.el("dl", { class: "facts" }, ...rows));
     if (isErc20) {
       const issuer = issuerOf(asset);

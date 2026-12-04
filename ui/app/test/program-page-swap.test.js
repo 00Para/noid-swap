@@ -75,7 +75,7 @@ test("Alice's first screen: a clean wallet step moves the next step to Prepare; 
   assert.match(squash(prepared.text("next-action")), /The swap is made done/);
   // the swap file is made and the lines are not compared yet: the stage card holds the file for Bob and the check line (today's page below it keeps the rest)
   const box = squash(prepared.text("pg-card"));
-  assert.match(box, /Send Bob your file, then compare check lines/);
+  assert.match(box, /Send the other person your file, then compare check lines/);
   assert.match(box, /Give Bob your swap file/);
   assert.match(box, /Your check line 0123 4567 89ab cdef/, "from the step's own result: four groups of four");
   assert.doesNotMatch(box, /bundle check: 0123456789abcdef ok/);
