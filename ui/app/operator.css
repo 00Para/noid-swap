@@ -22,6 +22,7 @@
   --noid: #9fe870; --eth: #93a8ff;
   --usdt: #2ec497; --usdt-bg: #082019; --usdt-rule: #1b5946;
   --usdc: #5ca4ff; --usdc-bg: #0a1a2e; --usdc-rule: #21497a;
+  --sol: #b59bff; --sol-bg: #17122b; --sol-rule: #463a7a;
   --sans: "Inter", system-ui, "Segoe UI", sans-serif;
   --display: "Space Grotesk", var(--sans);
   --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
@@ -1187,12 +1188,15 @@ body.program.on-practice .foot { display: none; }
 /* ---- v0.3.0 ERC-20 stablecoin assets (USDT / USDC): glyphs, pills, legs, convert blocks, issuer-risk banner, practice asset picker ---- */
 svg.coin.solid.usdt { color: var(--usdt); }
 svg.coin.solid.usdc { color: var(--usdc); }
+svg.coin.solid.sol { color: var(--sol); }
 .coin.usdt { stroke: var(--usdt); }
 .coin.usdc { stroke: var(--usdc); }
+.coin.sol { stroke: var(--sol); }
 .coin-usdt { color: var(--usdt); }
 .coin-usdc { color: var(--usdc); }
 .pill-usdt, .tag.pill-usdt { color: var(--usdt); background: var(--usdt-bg); border-color: var(--usdt-rule); font-weight: 600; }
 .pill-usdc, .tag.pill-usdc { color: var(--usdc); background: var(--usdc-bg); border-color: var(--usdc-rule); font-weight: 600; }
+.pill-sol, .tag.pill-sol { color: var(--sol); background: var(--sol-bg); border-color: var(--sol-rule); font-weight: 600; }
 .chip.usdt { color: var(--usdt); }
 .chip.usdt::before { background: var(--usdt); }
 .chip.usdc { color: var(--usdc); }
@@ -1203,6 +1207,7 @@ svg.coin.solid.usdc { color: var(--usdc); }
 .leg.usdc .amt { color: var(--usdc); }
 span.amt.usdt .tic { color: var(--usdt); }
 span.amt.usdc .tic { color: var(--usdc); }
+span.amt.sol .tic { color: var(--sol); }
 .convert .side.usdt .tic { color: var(--usdt); }
 .convert .side.usdc .tic { color: var(--usdc); }
 .deposit-row .line .leg.usdt .unit { color: var(--usdt); }

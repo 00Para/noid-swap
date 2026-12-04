@@ -358,3 +358,5 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 }
 .sol-log.ok { border-color: var(--safe); color: var(--text); }
 .sol-log.err { border-color: var(--alarm); color: var(--alarm); }
+.sol-pill svg.coin, .sol-title svg.coin { vertical-align: -3px; margin-right: 4px; }
+.sol-title svg.coin + svg.coin { margin-left: -2px; }

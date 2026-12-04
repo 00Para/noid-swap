@@ -1813,3 +1813,48 @@ test("13. [NEW-MEDIUM-1 & NEW-LOW-3] Partial buy-noid quotes clear stale bobNoid
   assert.equal(page.byId("btc-inv-canonical-box").hidden, true, "NEW-LOW-3: code-less quote MUST hide canonical v4 box");
   assert.equal(textOf(page.byId("btc-inv-canonical-text")), "", "NEW-LOW-3: code-less quote MUST clear stale v4Box.code");
 });
+
+// ------------------------------------------------------------------ 2b. Coin marks
+
+test("2b. a coin mark is drawn before NOID and before the other coin on every order, and only when the page gives the panel its glyph helper", async () => {
+  const snapshot = () => ({
+    ok: true,
+    view: {
+      pair: { chain: "eth", network: "mainnet", asset: "USDC", symbol: "NOID/USDC" },
+      mid_price_display: "0.05 USDC/NOID",
+      spread_bps: 100,
+      crossed: false,
+      totals: { bid_noid_display: "100", ask_noid_display: "50", bid_noid_micro: "100000000", ask_noid_micro: "50000000" },
+      warnings: [],
+      sides: {
+        bids: [{ id: "a".repeat(64), d: "1".repeat(32), side: "buy-noid", chain: "eth", network: "mainnet", asset: "USDC", noid_display: "100", quote_display: "4.95", price_display: "0.0495", source: "board", expires_in_s: 3660, invite: null, note: "" }],
+        asks: [{ id: "b".repeat(64), d: "2".repeat(32), side: "sell-noid", chain: "eth", network: "mainnet", asset: "USDT", noid_display: "50", quote_display: "2.5", price_display: "0.05", source: "board", expires_in_secs: 185, invite: null, note: "" }],
+      },
+    },
+    maker: null,
+  });
+  const run = async (withHelper) => {
+    const doc = makeDoc();
+    const root = doc.createElement("section");
+    root.setAttribute("id", "ob-root");
+    const coinGlyph = (coin, extra) => {
+      const n = doc.createElement("span");
+      n.setAttribute("class", `mark ${coin} ${extra}`);
+      return n;
+    };
+    const panel = Panel.createPanel({
+      doc,
+      root,
+      token: "deadbeef12345678",
+      ...(withHelper ? { coinGlyph } : {}),
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => snapshot() }),
+    });
+    await panel.refresh();
+    return { root, marks: root.all((n) => typeof n.className === "string" && n.className.startsWith("mark ")).map((n) => n.className) };
+  };
+  const on = await run(true);
+  for (const want of ["mark noid sm", "mark usdc sm", "mark usdt sm"]) assert.ok(on.marks.includes(want), `${want} is drawn (got ${on.marks.join(", ")})`);
+  const off = await run(false);
+  assert.deepEqual(off.marks, [], "no helper, no marks");
+  assert.equal(squash(textOf(off.root)), squash(textOf(on.root)), "the words are the same with and without the marks");
+});

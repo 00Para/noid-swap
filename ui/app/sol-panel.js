@@ -725,6 +725,11 @@
     });
   }
 
+  /** The coin's mark, or nothing when the page gave no glyph helper or the coin has none. */
+  function mark(coin) {
+    return H && typeof H.coinGlyph === "function" ? H.coinGlyph(coin, "sm") : null;
+  }
+
   function assetPillClass(asset) {
     if (asset === "usdc") return "sol-pill asset-usdc";
     if (asset === "usdt") return "sol-pill asset-usdt";
@@ -1227,7 +1232,7 @@
                 "div",
                 { class: "sol-btn-row" },
                 makeEl("span", { class: "sol-pill", text: sw.role }),
-                makeEl("span", { class: assetPillClass(sw.asset), text: sw.symbol || String(sw.asset || "").toUpperCase() }),
+                makeEl("span", { class: assetPillClass(sw.asset) }, mark(String(sw.asset || "").toLowerCase()), sw.symbol || String(sw.asset || "").toUpperCase()),
                 makeEl("span", { class: sw.isTerminal ? "sol-pill ok" : "sol-pill warn", text: sw.phase })
               )
             ),
@@ -1484,7 +1489,7 @@
           "div",
           { class: "sol-btn-row" },
           makeEl("span", { class: "sol-pill", text: swap.role }),
-          makeEl("span", { class: assetPillClass(swap.asset), text: swap.symbol || String(swap.asset || "").toUpperCase() }),
+          makeEl("span", { class: assetPillClass(swap.asset) }, mark(String(swap.asset || "").toLowerCase()), swap.symbol || String(swap.asset || "").toUpperCase()),
           makeEl("span", { class: swap.isTerminal ? "sol-pill ok" : "sol-pill warn", text: swap.phase })
         )
       ),
@@ -1590,7 +1595,7 @@
         "div",
         { class: "sol-title-wrap" },
         closeBtn,
-        makeEl("h2", { class: "sol-title" }, "Swap NOID for Solana"),
+        makeEl("h2", { class: "sol-title" }, mark("noid"), mark("sol"), " Swap NOID for Solana"),
         makeEl("p", {
           class: "sol-subtitle",
           text: "Swap NOID for SOL or USDC directly. There is no bridge, and nobody holds your coins.",

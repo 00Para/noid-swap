@@ -40,6 +40,7 @@
     eth: Object.freeze(["M6.5 7h7", "M7.5 10h5", "M6.5 13h7"]),
     usdt: Object.freeze(["M6.2 7h7.6", "M10 7v7.5"]),
     usdc: Object.freeze(["M13 7.2a4.2 4.2 0 1 0 0 5.6"]),
+    sol: Object.freeze(["M6.4 7.9l7.2-1.7", "M6.4 11l7.2-1.7", "M6.4 14.1l7.2-1.7"]),
   });
   const SVG_NS = "http://www.w3.org/2000/svg";
   // an icon is decoration: a document that cannot make svg elements (a minimal test document) simply gets none
@@ -56,7 +57,7 @@
     for (const [tag, attrs] of ICON_DATA[name]) svg.appendChild(svgNode(tag, attrs));
     return svg;
   }
-  /** The glyph of a coin ("noid", "eth", "usdt", or "usdc"), or null. */
+  /** The glyph of a coin ("noid", "eth", "usdt", "usdc" or "sol"), or null. */
   function coinGlyph(coin, extra) {
     if (typeof coin !== "string" || !Object.prototype.hasOwnProperty.call(COIN_DATA, coin) || !canDraw()) return null;
     const svg = svgNode("svg", { class: `coin solid ${coin}${extra ? " " + extra : ""}`, viewBox: "0 0 20 20", "aria-hidden": "true", focusable: "false" });
@@ -71,7 +72,7 @@
   const issuerOf = (a) => (a === "USDT" ? "Tether" : a === "USDC" ? "Circle" : null);
   const coinClassOf = (c) => {
     const u = typeof c === "string" ? c.trim().toUpperCase() : "";
-    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : "eth";
+    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : u === "SOL" ? "sol" : "eth";
   };
 
   /** The Ethereum-side quote asset of this swap ("ETH", "USDT", or "USDC"). */

@@ -2113,10 +2113,10 @@
       const obRoot = $("ob-root");
       const obToggle = $("orderbook-toggle");
       if (obRoot && obToggle) {
-        window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle });
+        window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph });
       }
     }
-    if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
+    if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph });
     if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });

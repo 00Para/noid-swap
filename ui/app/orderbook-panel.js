@@ -508,6 +508,8 @@
    */
   function createPanel(opts) {
     const o = opts && typeof opts === "object" ? opts : {};
+    /** The coin's mark (a small solid shape, hidden from a screen reader) or nothing when the page has no glyph helper or the coin has none. */
+    const coinMark = (coin) => (typeof o.coinGlyph === "function" ? o.coinGlyph(coin, "sm") : null);
     const doc = o.doc || (typeof document !== "undefined" ? document : null);
     if (!doc) throw new Error("createPanel requires a document");
     const root = o.root;
@@ -1123,12 +1125,13 @@
             { dataset: { quoteId: safeText(q.quote_id || "", 128) } },
             el("td", {}, el("span", { class: `ob-badge ${isBuy ? "buy" : "sell"}`, text: isBuy ? "Buy NOID" : "Sell NOID" })),
             el("td", {}, el("span", { class: `ob-badge asset-${assetClass(qAsset)}`, text: pairText })),
-            el("td", { class: "ob-cell-mono" }, el("span", { text: qNoidDisplay }), " ", el("span", { class: "ob-c-noid", text: "NOID" })),
+            el("td", { class: "ob-cell-mono" }, el("span", { text: qNoidDisplay }), " ", coinMark("noid"), el("span", { class: "ob-c-noid", text: "NOID" })),
             el(
               "td",
               { class: "ob-cell-mono" },
               el("span", { text: qQuoteDisplay }),
               " ",
+              coinMark(assetClass(qAsset)),
               el("span", { class: `ob-c-${assetClass(qAsset)}`, text: qAsset }),
               showSats ? el("span", { class: "ob-sats-hint", text: `(${qSatsRaw} sats)` }) : null,
             ),
@@ -1476,6 +1479,7 @@
           { class: "ob-cell-mono" },
           el("span", { text: noidDisplay }),
           " ",
+          coinMark("noid"),
           el("span", { class: "ob-c-noid", text: "NOID" }),
         ),
         el(
@@ -1483,6 +1487,7 @@
           { class: "ob-cell-mono" },
           el("span", { text: quoteDisplay }),
           asset ? " " : null,
+          asset ? coinMark(assetClass(asset)) : null,
           asset ? el("span", { class: `ob-c-${assetClass(asset)}`, text: asset }) : null,
           showSats ? el("span", { class: "ob-sats-hint", text: `(${satsRaw} sats)` }) : null,
         ),
