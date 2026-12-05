@@ -277,10 +277,14 @@ function viewOf(st, now) {
  * @param {object} o
  * @param {(ev:object)=>Promise<{accepted:number,total?:number}>} o.publish sends one note to the fixed relays (the real one: relayPublisher)
  * @param {()=>number} [o.now] seconds
+ * @param {(a:{code:string,note?:string,markTaken?:boolean})=>object} [o.previewOf] the preview of an offer (lib/soloffer.js gives the Solana one); the default is the Ethereum one above
+ * @param {(code:string)=>object} [o.termsOf] the terms check of an invitation code (the same: Ethereum unless a Solana poster is made); it throws OfferPostError
  */
 function createPoster(o) {
   const nowS = o.now || (() => Math.floor(Date.now() / 1000));
   const publish = o.publish;
+  const previewFor = typeof o.previewOf === "function" ? o.previewOf : previewOf;
+  const termsFor = typeof o.termsOf === "function" ? o.termsOf : termsOf;
   const busy = new Set();
   const auto = new Map(); // dir -> { tries, next }
 
@@ -313,7 +317,7 @@ function createPoster(o) {
   /** Posts the open offer. `confirm` must be the preview's digest for exactly this code, note and choice. */
   function post({ dir, code, note: rawNote, markTaken, confirm }) {
     return guard(dir, async () => {
-      const prev = previewOf({ code, note: rawNote, markTaken });
+      const prev = previewFor({ code, note: rawNote, markTaken });
       if (typeof confirm !== "string" || confirm !== prev.digest) no(409, "Nothing was posted: look at the preview again and confirm it.");
       const now = nowS();
       const old = readState(dir);
@@ -381,7 +385,7 @@ function createPoster(o) {
       if (!old || old.status !== "open") no(409, "There is no open offer of this swap to send again.");
       const now = nowS();
       if (old.expires_at <= now) no(409, "This offer has expired by itself. Post a new one.");
-      termsOf(code);
+      termsFor(code);
       const createdAt = Math.max(now, (old.last_created_at || old.created_at) + 1);
       if (old.expires_at <= createdAt) no(409, "This offer has expired by itself. Post a new one.");
       const secret = Buffer.from(old.secret, "hex");
@@ -449,4 +453,4 @@ function relayPublisher(deps = {}) {
   };
 }
 
-module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher, previewTwoSided, buildTwoSidedEvent, buildTwoSidedEventAsync };
+module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, no, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher, previewTwoSided, buildTwoSidedEvent, buildTwoSidedEventAsync };

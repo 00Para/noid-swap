@@ -60,6 +60,7 @@ const { BoardHost } = require("./lib/board/host");
 const { SwapSet, ID_RE: SWAP_ID_RE, barNetwork } = require("./lib/swapset");
 const practice = require("./lib/practice");
 const offerpost = require("./lib/offerpost");
+const soloffer = require("./lib/soloffer");
 const { createOrderbookRoutes, ORDERBOOK_BODY_MAX, ORDERBOOK_POST_PATHS } = require("./lib/orderbook-routes");
 const { recordCloseTxid, RECORD_CLOSE_ID } = require("./lib/stepexec");
 const programsettings = require("./lib/programsettings");
@@ -989,6 +990,10 @@ const PROGRAM_BODY_MAX = {
   "/api/invitation/parse": 16384,
   "/api/offerpost/preview": 2048,
   "/api/offerpost/post": 2048,
+  "/api/sol/offer/prepare": 2048,
+  "/api/sol/offer/preview": 2048,
+  "/api/sol/offer/post": 2048,
+  "/api/sol/offer/status": 2048,
   ...ORDERBOOK_BODY_MAX,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
@@ -2317,6 +2322,50 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
   }
 }
 
+// ---- "Post an offer" for Solana (lib/soloffer.js): prepare (the program builds the code from the person's fields), preview, post and status, each naming the offer by its id and never carrying a code
+
+const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status"]);
+const SOL_OFFER_KEYS = {
+  "/api/sol/offer/prepare": ["asset", "noid_amount", "amount", "bob_noid", "bob_sol"],
+  "/api/sol/offer/preview": ["offer", "note", "mark_taken"],
+  "/api/sol/offer/post": ["offer", "note", "mark_taken", "digest"],
+  "/api/sol/offer/status": ["offer", "status", "withdraw", "d"],
+};
+
+/** POST /api/sol/offer/prepare | preview | post | status. Only the keys of each route are taken; a new offer or a new post waits for the program's pause notice, a withdrawal never does. */
+async function solOfferRoute(solOffers, solDeps, p, body) {
+  const refuse = (status, error) => ({ status, body: { error } });
+  try {
+    if (!solOffers) return refuse(409, "Offers are not available here.");
+    const allowed = SOL_OFFER_KEYS[p];
+    for (const k of Object.getOwnPropertyNames(body)) if (!allowed.includes(k)) return refuse(400, `unknown field "${String(k).replace(/[^\x20-\x7e]/g, "?").slice(0, 40)}"`);
+    const pause = () => {
+      if (solDeps && typeof solDeps.beforeEncode === "function") solDeps.beforeEncode();
+    };
+    if (p === "/api/sol/offer/prepare") {
+      pause();
+      return { status: 200, body: { ok: true, offer: solOffers.prepare({ ...body }) } };
+    }
+    if (typeof body.offer !== "string") return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
+    if (body.mark_taken !== undefined && typeof body.mark_taken !== "boolean") return refuse(400, "mark_taken is true or false");
+    if (p === "/api/sol/offer/preview") return { status: 200, body: { ok: true, preview: solOffers.preview({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false }) } };
+    if (p === "/api/sol/offer/post") {
+      pause();
+      return { status: 200, body: { ok: true, offer: await solOffers.post({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false, confirm: body.digest }) } };
+    }
+    const status = ["closed", "taken", "open"].includes(body.status) ? body.status : null;
+    if (!status) return refuse(400, "status must be open (send it again), taken or closed");
+    if (body.withdraw !== undefined && typeof body.withdraw !== "boolean") return refuse(400, "withdraw is true or false");
+    if (status === "open") pause(); // sending the open note again is a post; withdrawing and "taken" never wait on a notice
+    const v = await solOffers.setStatus({ offer: body.offer, status, withdraw: status === "closed" && body.withdraw === true, d: body.d });
+    return { status: 200, body: { ok: true, offer: v } };
+  } catch (e) {
+    if (e instanceof offerpost.OfferPostError) return refuse(e.status, e.message);
+    if (e && Number.isInteger(e.status) && e.status >= 400 && e.status < 500) return refuse(e.status, e.message);
+    return refuse(500, OFFER_WORDS_FAIL);
+  }
+}
+
 const SOL_STAKE_MUTATING_POSTS = new Set([
   "/api/sol/swaps/create",
   "/api/sol/swaps/intent",
@@ -2326,7 +2375,7 @@ const SOL_STAKE_MUTATING_POSTS = new Set([
 ]);
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
-function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts) {
+function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts, solOffers) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
   const practiceHost = (practiceCtx && practiceCtx.host) || practice.createHost();
   const practiceNow = () => Math.floor((practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now() : Date.now()) / 1000);
@@ -2495,6 +2544,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const id = swapSet.createBoardSlot(body.role);
             return send(res, 200, { ok: true, swap: id });
           }
+          if (SOL_OFFER_POSTS.has(p)) {
+            const out = await solOfferRoute(solOffers, solDeps, p, body);
+            return send(res, out.status, out.body);
+          }
           if (p.startsWith("/api/sol/")) {
             if (await solHandler.handlePost(req, res, p, body)) {
               if (SOL_STAKE_MUTATING_POSTS.has(p)) swapSet.emitStake();
@@ -2575,6 +2628,14 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         const hist = await payoutHistory.listView(program);
         return send(res, 200, { ok: true, settings: programsettings.view(cur.settings), problem: cur.ok ? null : cur.why, payout_history: hist.items, payout_history_state: hist.state });
       }
+      if (p === "/api/sol/offers") {
+        if (!solOffers) return send(res, 200, { ok: true, offers: [] });
+        try {
+          return send(res, 200, { ok: true, offers: solOffers.list() });
+        } catch {
+          return send(res, 500, { error: "The offers could not be read." });
+        }
+      }
       if (p.startsWith("/api/sol/")) {
         await solHandler.handleGet(req, res, p);
         return;
@@ -2635,7 +2696,16 @@ async function startProgramServer(program, deps = {}) {
   const token = crypto.randomBytes(24).toString("hex");
   const state = { runToken: token, stopped: false };
   const market = deps.market || marketfetch.createMarketFetcher();
-  const offers = offerpost.createPoster({ publish: deps.offerPublisher || offerpost.relayPublisher(), now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined });
+  const offerPublisher = deps.offerPublisher || offerpost.relayPublisher();
+  const offers = offerpost.createPoster({ publish: offerPublisher, now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined });
+  // Solana offers (lib/soloffer.js): a folder each under <data>/sol-offers, outside the Solana swap folder
+  const solOffers = soloffer.createSolOffers({
+    rootDir: path.join(program.dataDir || path.dirname(program.runsDir), "sol-offers"),
+    publish: offerPublisher,
+    now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined,
+    makeDir: typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : undefined,
+    listSwaps: () => (programSolDeps.solOps && typeof programSolDeps.solOps.listSolSwaps === "function" ? programSolDeps.solOps.listSolSwaps() : solOps.listSolSwaps(programSolDeps.solDir, { fs: programSolDeps.fs })).swaps,
+  });
   const orderbookDir =
     deps.orderbookDataDir !== undefined
       ? deps.orderbookDataDir
@@ -2756,7 +2826,7 @@ async function startProgramServer(program, deps = {}) {
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, programSolDeps, deps.btc || null);
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, programSolDeps, deps.btc || null, solOffers);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;
@@ -2764,6 +2834,7 @@ async function startProgramServer(program, deps = {}) {
     timer = setInterval(() => {
       swapSet.tick();
       offerAutoPass(swapSet, offers);
+      solOffers.autoPass();
     }, deps.timerMs || STEP_MS);
     timer.unref();
   }
