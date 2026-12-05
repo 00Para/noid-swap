@@ -1481,7 +1481,7 @@
               refreshAll();
             } else if (solPanel()) {
               if (h && h.cancel) h.cancel();
-              await solPanel().openWithAsset(coin);
+              await solPanel().openWithAsset(coin, offerMode ? { offer: true } : undefined); // "Post an offer" opens the Solana panel on its own offer screen
             }
           },
         },
@@ -1493,7 +1493,7 @@
       pickRow.appendChild(tile);
     };
     for (const a of ethAsset ? formAssets : ["ETH"]) addTile("eth", a);
-    if (solPanel() && !offerMode) for (const a of ["SOL", "USDC"]) addTile("sol", a); // the board posts Ethereum-side offers only; a Solana swap has its own panel
+    if (solPanel()) for (const a of ["SOL", "USDC"]) addTile("sol", a); // a Solana swap has its own panel; for "Post an offer" the panel opens on its own offer screen (SOL or USDC)
     onAssetChanged = () => {
       for (const t of pickTiles) t.tile.setAttribute("aria-pressed", t.chain === "eth" && t.asset === curAsset ? "true" : "false");
     };

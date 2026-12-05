@@ -1688,12 +1688,326 @@
     );
   }
 
+
+  // ------------------------------------------------------------------ Post an offer (0.4.1): the seller's side of a Solana offer, SOL or USDC for NOID
+  // The program makes a new Solana address and its key when the offer is prepared (lib/soloffer.js), posts the offer by the person's own click, and makes the swap from it
+  // when the other person's file arrives. The page never names a code, an address, a program or a token: it sends the coin, the two amounts and the person's NOID address.
+  const OFFER_LIMIT_TEXT = { sol: "up to 25 SOL", usdc: "up to 2,500 USDC" };
+  const OFFER_SAY = "Your offer and a new posting key go to three public relays. The relays see your IP address. Anyone can read it. Nothing secret is sent.";
+  const OFFER_WITHDRAW_SAY = "This marks your offer withdrawn and asks the three public relays to delete it. Relays may keep copies. Nothing secret is sent.";
+  const OFFER_KEY_SAY =
+    "The program made a new Solana address for this offer. Its key is sealed on this computer, in the folder named below, and opens only with your recovery code. " +
+    "This folder is NOT in your backup file (.no1dbackup). Copy the whole folder somewhere safe and keep your recovery code as well: " +
+    "without both, anything sent to this address cannot be moved. The program never deletes this folder.";
+  const offerUi = {
+    on: false,
+    coin: "sol",
+    form: { noid: "", amount: "", bobNoid: "" },
+    list: [],
+    loaded: false,
+    busy: false,
+    msg: "",
+    prefilled: false,
+    per: new Map(), // one entry per offer: { note, mark, preview, confirmWithdraw, bundle, msg, busy }
+  };
+  const offerState = (id) => {
+    if (!offerUi.per.has(id)) offerUi.per.set(id, { note: "", mark: true, preview: null, confirmWithdraw: false, bundle: "", msg: "", busy: false });
+    return offerUi.per.get(id);
+  };
+  function fmtClock(sec) {
+    try {
+      return new Date(sec * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    } catch {
+      return new Date(sec * 1000).toISOString();
+    }
+  }
+  async function loadOffers() {
+    try {
+      const r = await apiJson("GET", "/api/sol/offers");
+      offerUi.list = Array.isArray(r.offers) ? r.offers : [];
+      offerUi.loaded = true;
+    } catch (e) {
+      offerUi.msg = (e && e.message) || "The offers could not be read.";
+    }
+  }
+  async function prefillOfferForm() {
+    if (offerUi.prefilled) return;
+    offerUi.prefilled = true;
+    try {
+      const r = await apiJson("GET", "/api/settings");
+      const st = r && r.settings;
+      const a = st && (st.bob_noid || st.noid_payout);
+      if (typeof a === "string" && a && !offerUi.form.bobNoid) offerUi.form.bobNoid = a;
+    } catch {
+      /* the person types it */
+    }
+  }
+  /** One request of the offer screen: the box (the form's or one offer's) is busy while it runs, and a refusal is said in the program's words. Returns the answer or null. */
+  async function offerRun(st, fn) {
+    st.busy = true;
+    st.msg = "";
+    render();
+    try {
+      return await fn();
+    } catch (e) {
+      st.msg = (e && e.message) || "The offer could not be handled. Nothing was sent.";
+      return null;
+    } finally {
+      st.busy = false;
+      render();
+    }
+  }
+  async function onOfferPrepare() {
+    const f = offerUi.form;
+    const out = await offerRun(offerUi, async () => {
+      const r = await apiJson("POST", "/api/sol/offer/prepare", { asset: offerUi.coin.toUpperCase(), noid_amount: f.noid.trim(), amount: f.amount.trim(), bob_noid: f.bobNoid.trim() });
+      await loadOffers();
+      return r.offer || null;
+    });
+    if (out) setNotice("ok", "The offer is ready, with its own Solana address. Nothing is posted yet: post it below when you want.");
+    render();
+  }
+  async function onOfferPreview(id) {
+    const st = offerState(id);
+    const r = await offerRun(st, () => apiJson("POST", "/api/sol/offer/preview", { offer: id, note: st.note, mark_taken: st.mark }));
+    if (r && r.preview) {
+      st.preview = r.preview;
+      render();
+    }
+  }
+  async function onOfferPost(id) {
+    const st = offerState(id);
+    const pv = st.preview;
+    if (!pv) return;
+    const r = await offerRun(st, () => apiJson("POST", "/api/sol/offer/post", { offer: id, note: pv.note, mark_taken: pv.mark_taken, digest: pv.digest }));
+    if (r) {
+      st.preview = null;
+      await loadOffers();
+      render();
+    }
+  }
+  async function onOfferStatus(id, status, withdraw, d) {
+    const st = offerState(id);
+    const body = { offer: id, status, withdraw: withdraw === true };
+    if (typeof d === "string") body.d = d;
+    const r = await offerRun(st, () => apiJson("POST", "/api/sol/offer/status", body));
+    if (r) {
+      await loadOffers();
+      render();
+    }
+  }
+  async function onOfferMakeSwap(id) {
+    const st = offerState(id);
+    const text = st.bundle.trim();
+    if (!text) {
+      st.msg = "Paste the other person's file first.";
+      render();
+      return;
+    }
+    const r = await offerRun(st, () => apiJson("POST", "/api/sol/swaps/create", { offer: id, role: "bob", bundle: text }));
+    if (r && r.swap && r.swap.id) {
+      st.bundle = "";
+      offerUi.on = false;
+      ui.selectedSwapId = r.swap.id;
+      ui.selectedSwap = r.swap;
+      setNotice("ok", `The swap ${r.swap.id} was made from your offer, with the offer's Solana address and key. Send the ${String(r.swap.asset || "").toUpperCase() || "coins"} to that address before you lock.`);
+      await refresh();
+    }
+  }
+  function renderOfferBanners() {
+    const list = [];
+    if (ui.capabilities && ui.capabilities.mainnetBlocked === true) {
+      list.push(makeEl("div", { id: "sol-offer-blocked", class: "sol-banner danger", role: "alert" }, makeEl("div", { class: "sol-banner-title", text: "Solana offers are blocked in this build" }), makeEl("div", { class: "sol-banner-body", text: "This build has no approved Solana program for mainnet, so an offer cannot be made." })));
+    }
+    if (ui.capabilities && ui.capabilities.passphraseStatus && !ui.capabilities.passphraseStatus.ready) {
+      list.push(makeEl("div", { id: "sol-offer-locked", class: "sol-banner warn", role: "alert" }, makeEl("div", { class: "sol-banner-title", text: "Signing is locked" }), makeEl("div", { class: "sol-banner-body", text: `${String(ui.capabilities.passphraseStatus.reason || "The vault is locked.").replace(" or set SWAP_PASSPHRASE on the server process", "")} Until it is open, the offer's Solana address cannot be made.` })));
+    }
+    if (ui.notice) list.push(makeEl("div", { id: "sol-notice-banner", class: `sol-banner ${ui.notice.kind || ""}`, role: ui.notice.kind === "danger" || ui.notice.kind === "warn" ? "alert" : "status" }, makeEl("div", { class: "sol-banner-body", text: ui.notice.text })));
+    return makeEl("div", { class: "sol-banners" }, ...list);
+  }
+  const offerFacts = (rows) => makeEl("dl", { class: "sol-offer-facts" }, ...rows.map(([k, v, mono]) => makeEl("div", {}, makeEl("dt", { text: k }), makeEl("dd", { class: mono ? "mono" : "", text: v }))));
+  const offerKeyBox = (o) =>
+    makeEl("div", { class: "sol-offer-keybox", id: `sol-offer-keybox-${o.offer}`, role: "note" }, makeEl("p", { class: "plain", text: OFFER_KEY_SAY }), offerFacts([["Folder", o.folder || "the offer's folder", true], ["Key file", "sol-key.json", true], ["Swap name", o.swap_name, true]]), o.key_ready === false ? makeEl("p", { class: "plain stop-rule", role: "alert", text: "The key file is missing from this folder. Put it back before you use this offer: a swap cannot be made without it." }) : null);
+
+  /** The "Post to the offers board" part of one prepared offer, as the Ethereum swap card has it: a note, the tick, a preview of exactly what is published, then the click. */
+  function renderOfferBoard(o) {
+    const st = offerState(o.offer);
+    const p = o.posted;
+    const live = p && !p.expired;
+    const wrap = makeEl("div", { class: "sol-offer-board", id: `sol-offer-board-${o.offer}` });
+    const addMsg = () => {
+      if (st.msg) wrap.appendChild(makeEl("p", { class: "attn", role: "alert", text: st.msg }));
+    };
+    if (live) {
+      let line;
+      if (p.pending) line = p.published_status ? `The board still shows the old state. The new one (${p.status}) was not accepted by any relay yet${p.error ? ": " + p.error : "."}` : `Not accepted by any relay yet${p.error ? ": " + p.error : "."} Nothing is posted.`;
+      else if (p.status === "open") line = `Your offer is up: ${p.accepted} of ${p.total} relays took it. It stays until ${fmtClock(p.expires_at)}.`;
+      else if (p.status === "taken") line = "Your offer is marked taken: it no longer shows as open.";
+      else line = "Your offer is withdrawn: it no longer shows as open.";
+      wrap.appendChild(makeEl("h4", { text: "Your offer on the offers board" }));
+      wrap.appendChild(makeEl("p", { class: "plain", role: "status", text: line }));
+      const row = makeEl("div", { class: "sol-btn-row" });
+      if (p.pending) row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-again", disabled: st.busy ? true : null, onclick: () => onOfferStatus(o.offer, p.status, p.status === "closed" && p.withdraw_requested === true, p.d), text: "Try again" }));
+      else if (p.status === "closed" && p.delete_error) row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-delete-again", disabled: st.busy ? true : null, onclick: () => onOfferStatus(o.offer, "closed", true, p.d), text: "Try deletion again" }));
+      const openBranch = p.status === "open" || (p.pending && p.status !== "closed");
+      if (!openBranch) st.confirmWithdraw = false;
+      if (openBranch) {
+        if (st.confirmWithdraw) {
+          wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: "sol-offer-withdraw-say", text: OFFER_WITHDRAW_SAY }));
+          row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-withdraw-confirm", disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; return onOfferStatus(o.offer, "closed", true, p.d); }, text: "Withdraw offer" }));
+          row.appendChild(makeEl("button", { type: "button", class: "btn ghost sm", id: "sol-offer-withdraw-back", disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; render(); }, text: "Back" }));
+        } else {
+          row.appendChild(makeEl("button", { type: "button", class: "btn sm", id: "sol-offer-withdraw", disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = true; render(); }, text: "Withdraw offer" }));
+        }
+      }
+      if (row.children.length) wrap.appendChild(row);
+      if (p.status === "open" && !p.pending) wrap.appendChild(makeEl("p", { class: "plain dim", text: p.mark_taken ? "The program marks it taken when the other person's NOID funding is seen on a swap of yours with these terms." : "It is not marked taken by itself: withdraw it when you have your partner." }));
+      if (p.delete_line) wrap.appendChild(makeEl("p", { class: "plain dim", text: p.delete_line }));
+      addMsg();
+      return wrap;
+    }
+    if (p && p.expired) wrap.appendChild(makeEl("p", { class: "plain dim", text: "Your offer on the board has expired by itself. It is not posted again unless you prepare a new one." }));
+    if (p) return wrap;
+    wrap.appendChild(makeEl("h4", { text: "Post to the offers board" }));
+    if (!st.preview) {
+      wrap.appendChild(makeEl("p", { class: "plain", text: "Optional. The public offers board (no1dswap.github.io) lists offers so that someone can find yours. You do not need it if you already have someone to swap with." }));
+      wrap.appendChild(makeEl("p", { class: "plain dim", text: "This uses the network, and only when you confirm on the next step." }));
+      const note = makeEl("input", { type: "text", id: "sol-offer-note", name: "offer_note", class: "sol-input", maxlength: "140", autocomplete: "off", spellcheck: "false", placeholder: "A short note (optional)", "aria-label": "A short note for the offer (optional)", oninput: (ev) => { st.note = ev.target.value; } });
+      note.value = st.note;
+      const tick = makeEl("input", { type: "checkbox", id: "sol-offer-mark", name: "offer_mark_taken", checked: st.mark ? true : null, onchange: (ev) => { st.mark = ev.target.checked === true; } });
+      wrap.appendChild(makeEl("div", { class: "sol-field full" }, note));
+      wrap.appendChild(makeEl("label", { class: "sol-check", for: "sol-offer-mark" }, tick, "Mark it taken when the other person's NOID funding is seen"));
+      wrap.appendChild(makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-preview", disabled: st.busy || o.key_ready === false ? true : null, onclick: () => onOfferPreview(o.offer), text: "Post to the offers board…" })));
+    } else {
+      const pv = st.preview;
+      wrap.appendChild(makeEl("p", { class: "plain", text: "This is exactly what will be published:" }));
+      wrap.appendChild(offerFacts(pv.lines.map((ln) => [ln.k, ln.v, true])));
+      wrap.appendChild(makeEl("p", { class: "plain", text: `Relays: ${pv.relays.map((u) => String(u).replace("wss://", "")).join(", ")}` }));
+      wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: "sol-offer-say", text: OFFER_SAY }));
+      wrap.appendChild(
+        makeEl(
+          "div",
+          { class: "sol-btn-row" },
+          makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-publish", disabled: st.busy ? true : null, onclick: () => onOfferPost(o.offer), text: "Publish offer" }),
+          makeEl("button", { type: "button", class: "btn ghost sm", id: "sol-offer-back-to-note", disabled: st.busy ? true : null, onclick: () => { st.preview = null; st.msg = ""; render(); }, text: "Back" })
+        )
+      );
+    }
+    addMsg();
+    return wrap;
+  }
+
+  /** The swap made from the offer: Bob pastes the other person's file; the offer fixes the name, the terms, the Solana address and the sealed key. */
+  function renderOfferSwap(o) {
+    const st = offerState(o.offer);
+    const area = makeEl("textarea", { id: `sol-offer-bundle-${o.offer}`, name: "offer_bundle_json", class: "sol-textarea", placeholder: "Paste the contents of the other person's .bundle.json file", oninput: (ev) => { st.bundle = ev.target.value; } });
+    area.value = st.bundle;
+    return makeEl(
+      "div",
+      { class: "sol-offer-swap" },
+      makeEl("h4", { text: "When someone takes the offer" }),
+      makeEl("p", { class: "plain", text: `The other person sends you a file. Paste it here: the program makes your swap from this offer, with this offer's terms and Solana address (${o.swap_name}). Before you lock, send the ${o.asset} to that address.` }),
+      makeEl("div", { class: "sol-field full" }, makeEl("label", { for: `sol-offer-bundle-${o.offer}`, text: "The other person's file (paste its contents)" }), area),
+      makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-make-swap-${o.offer}`, disabled: st.busy || o.key_ready === false || (o.posted && o.posted.status === "closed") ? true : null, onclick: () => onOfferMakeSwap(o.offer), text: "Make the swap from this offer" }))
+    );
+  }
+
+  function renderOfferCard(o) {
+    const st = offerState(o.offer);
+    const p = o.posted;
+    const chip = p ? (p.expired ? "Ended" : p.pending ? "Not accepted yet" : p.status === "open" ? "Up on the board" : p.status === "taken" ? "Taken" : "Withdrawn") : "Prepared";
+    return makeEl(
+      "section",
+      { class: "sol-card sol-offer-card", id: `sol-offer-card-${o.offer}` },
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: `${o.noid_amount} NOID for ${o.amount} ${o.asset}` }), makeEl("span", { class: "sol-pill", text: chip })),
+      offerFacts([
+        ["You give", `${o.amount} ${o.asset}`],
+        ["You get", `${o.noid_amount} NOID`],
+        ["Your Solana address", o.bob_sol, true],
+        ["Your Parano1d address", o.bob_noid, true],
+        ["Refund deadlines", o.refund],
+      ]),
+      offerKeyBox(o),
+      renderOfferBoard(o),
+      renderOfferSwap(o),
+      st.busy ? makeEl("p", { class: "plain dim", role: "status", text: "Working…" }) : null
+    );
+  }
+
+  function renderOfferScreen() {
+    const coin = offerUi.coin;
+    const COIN = coin.toUpperCase();
+    const f = offerUi.form;
+    const blocked = Boolean(ui.capabilities && ui.capabilities.mainnetBlocked === true);
+    const locked = Boolean(ui.capabilities && ui.capabilities.passphraseStatus && !ui.capabilities.passphraseStatus.ready);
+    const head = makeEl(
+      "header",
+      { class: "sol-head" },
+      makeEl(
+        "div",
+        { class: "sol-title-wrap" },
+        makeEl("button", { id: "sol-offer-close", type: "button", class: "pg-back", "aria-label": "Back to your swaps", onclick: () => close(), text: "← Your swaps" }),
+        makeEl("h2", { class: "sol-title", id: "sol-offer-title" }, mark("noid"), mark("sol"), " Post an offer"),
+        makeEl("p", { class: "sol-subtitle", id: "sol-offer-line", text: `You give ${COIN} and get NOID. Nothing is posted until you confirm.` })
+      ),
+      makeEl("div", { class: "sol-head-tools" }, makeEl("span", { class: "sol-pill ok", text: "Solana mainnet" }))
+    );
+    const coinRow = makeEl(
+      "div",
+      { class: "sol-offer-coins", role: "group", "aria-label": "You give" },
+      ...["sol", "usdc"].map((c) =>
+        makeEl("button", { type: "button", id: `sol-offer-coin-${c}`, class: `btn sm${c === coin ? " primary" : ""}`, "aria-pressed": c === coin ? "true" : "false", disabled: offerUi.busy ? true : null, onclick: () => { offerUi.coin = c; render(); }, text: c.toUpperCase() })
+      )
+    );
+    const mk = (id, name, label, placeholder, key, hint) => {
+      const inp = makeEl("input", { id, class: "sol-input", type: "text", name, placeholder, autocomplete: "off", spellcheck: "false", oninput: (ev) => { offerUi.form[key] = ev.target.value; } });
+      inp.value = f[key];
+      return makeEl("div", { class: "sol-field" }, makeEl("label", { for: id, text: label }), inp, hint ? makeEl("small", { class: "sol-hint", text: hint }) : null);
+    };
+    const form = makeEl(
+      "section",
+      { class: "sol-card", id: "sol-offer-form" },
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "The offer" })),
+      makeEl("div", { class: "sol-field full" }, makeEl("label", { text: "You give" }), coinRow),
+      makeEl(
+        "div",
+        { class: "sol-form-grid" },
+        mk("sol-offer-noid-amount", "offer_noid_amount", "NOID you get", "10", "noid", "up to 500 NOID"),
+        mk("sol-offer-amount", "offer_amount", `${COIN} you give`, coin === "sol" ? "0.5" : "100", "amount", OFFER_LIMIT_TEXT[coin]),
+        mk("sol-offer-bob-noid", "offer_bob_noid", "Your Parano1d address (where the NOID you buy goes)", "Your Parano1d address", "bobNoid")
+      ),
+      makeEl("p", { class: "plain", id: "sol-offer-keysay", text: "The program makes a new Solana address for this offer and keeps its key sealed on this computer. That key is not in your backup file (.no1dbackup): after you press the button, the offer shows where it is kept and how to keep it." }),
+      makeEl("p", { class: "plain dim", text: `Refund deadlines: ${"Solana about 1 hour, NOID about 4 hours 34 minutes"}. Nothing is sent to any chain or relay by this button.` }),
+      makeEl("div", { class: "sol-btn-row" }, makeEl("button", { id: "sol-offer-prepare", type: "button", class: "sol-btn-primary", disabled: offerUi.busy || blocked || locked ? true : null, onclick: () => onOfferPrepare(), text: "Prepare the offer" })),
+      offerUi.msg ? makeEl("p", { class: "attn", role: "alert", id: "sol-offer-msg", text: offerUi.msg }) : null
+    );
+    const cards = offerUi.list.map((o) => renderOfferCard(o));
+    const listSec = cards.length ? makeEl("div", { class: "sol-offer-list", id: "sol-offer-list" }, makeEl("h3", { class: "sol-offer-list-head", text: "Your offers" }), ...cards) : null;
+    return makeEl("div", { class: "sol-shell sol-offer-shell", id: "sol-offer-screen" }, head, renderOfferBanners(), makeEl("div", { class: "sol-col sol-offer-col" }, form, listSec));
+  }
+
+  async function openOfferScreen(coin) {
+    offerUi.on = true;
+    offerUi.coin = coin === "usdc" ? "usdc" : "sol";
+    offerUi.msg = "";
+    setNotice(null);
+    ui.open = true;
+    render();
+    await Promise.all([prefillOfferForm(), loadOffers(), !ui.loadedOnce && !ui.loading ? refresh() : Promise.resolve()]);
+    render();
+  }
+
   function render() {
     if (!rootEl) rootEl = byId("sol-root");
     if (!rootEl) return;
     setHidden(rootEl, !ui.open);
     syncToggleButtons();
     if (!ui.open) return;
+    if (offerUi.on) {
+      rootEl.textContent = "";
+      rootEl.appendChild(renderOfferScreen());
+      return;
+    }
 
     const passReady = Boolean(ui.capabilities && ui.capabilities.passphraseReady);
     const passPill = ui.capabilities
@@ -1773,6 +2087,7 @@
 
   function close() {
     ui.open = false;
+    offerUi.on = false;
     render();
     if (typeof H.onClose === "function") H.onClose();
     return getState();
@@ -1784,8 +2099,10 @@
   }
 
   /** Opens the panel on one coin (from the "Swap NOID with" row of New swap). Only the coins this release offers are taken. */
-  async function openWithAsset(asset) {
+  async function openWithAsset(asset, opts) {
     const a = String(asset || "").toLowerCase();
+    if (opts && opts.offer === true && (a === "sol" || a === "usdc")) return openOfferScreen(a); // "Post an offer": its own screen, SOL or USDC only
+    offerUi.on = false;
     if (a === "sol" || a === "usdc" || (a === "usdt" && usdtOffered())) applyAssetChange(a);
     ui.open = true;
     render();
@@ -1822,6 +2139,7 @@
       programId: ui.config.programId,
       mainnetBlocked: isMainnetBlocked(),
       createForm: { ...ui.createForm },
+      offer: { on: offerUi.on, coin: offerUi.coin, offers: offerUi.list.length },
       notice: ui.notice,
       log: { ...ui.log },
     };

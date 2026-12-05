@@ -365,3 +365,18 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-adv[open] > summary { margin-bottom: var(--s2, 8px); }
 .sol-review-box { margin: var(--s3, 12px) 0; padding: var(--s3, 12px); border: 1px solid var(--edge, #2a2f36); border-radius: 8px; background: var(--raise, #14171c); }
 .sol-review-box h4 { margin: 0 0 var(--s2, 8px); font-size: 15px; }
+
+/* Post an offer (0.4.1): the seller's Solana offer screen (sol-panel.js renderOfferScreen) */
+.sol-offer-shell { gap: var(--s4, 16px); }
+.sol-offer-col { max-width: 760px; }
+.sol-offer-coins { display: flex; gap: var(--s2, 8px); flex-wrap: wrap; }
+.sol-hint { font-size: 11.5px; color: var(--faint); }
+.sol-offer-facts { display: grid; gap: var(--s2, 8px); margin: 0; }
+.sol-offer-facts > div { display: grid; gap: 2px; }
+.sol-offer-facts dt { font-size: 11.5px; color: var(--faint); }
+.sol-offer-facts dd { margin: 0; font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.sol-offer-facts dd.mono { font: 500 12.5px var(--mono); }
+.sol-offer-keybox { border: 1px solid var(--due, #c9a227); border-left: 6px solid var(--due, #c9a227); border-radius: 0 var(--r-panel, 8px) var(--r-panel, 8px) 0; background: var(--panel); padding: var(--s3, 12px); display: grid; gap: var(--s2, 8px); }
+.sol-offer-board, .sol-offer-swap { border-top: 1px solid var(--rule, #2a2f36); padding-top: var(--s3, 12px); display: grid; gap: var(--s2, 8px); }
+.sol-offer-board h4, .sol-offer-swap h4, .sol-offer-list-head { margin: 0; font-size: 15px; }
+.sol-offer-list { display: grid; gap: var(--s4, 16px); }

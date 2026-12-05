@@ -179,16 +179,27 @@ test("the forms' rules of the stylesheet: the three pinned lines are untouched a
   assert.ok(css.split("\n").some((l) => l === ".spend-box p, .confirm-body p { overflow-wrap: anywhere; }"));
 });
 
-test("Post an offer: the row is 'You give' with the Ethereum coins only (the board posts Ethereum-side offers; Solana has its own screen), and no side picker is shown", async () => {
-  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ form }) }), "GET /api/settings": { ok: true, settings: SETTINGS } }) });
+test("Post an offer: the row is 'You give' with the Ethereum coins and SOL and USDC on Solana (the Solana tiles open the Solana panel on its own offer screen), and no side picker is shown", async () => {
+  const caps = { ok: true, solDirConfigured: true, mainnetBlocked: false, passphraseStatus: { ready: true }, swaps: [] };
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ form }) }), "GET /api/settings": { ok: true, settings: SETTINGS }, "GET /api/sol/state": { status: 200, body: caps }, "GET /api/sol/offers": { ok: true, offers: [] } }) });
   await page.byId("pg-post-offer").click();
   await page.flush();
   const root = page.byId("pg-root");
   const tiles = root.all((n) => n.tag === "button" && has(n, "ns-tile"));
-  assert.ok(tiles.length >= 1);
-  assert.ok(tiles.every((t) => t.querySelector(".ns-tile-s").textContent === "on Ethereum"), "no Solana tile on the offer screen");
+  const words = tiles.map((t) => [t.querySelector(".ns-tile-t").textContent, t.querySelector(".ns-tile-s").textContent]);
+  assert.ok(words.length >= 3);
+  assert.deepEqual(words.slice(-2), [["SOL", "on Solana"], ["USDC", "on Solana"]], "the two Solana coins this release posts");
+  assert.ok(words.slice(0, -2).every((w) => w[1] === "on Ethereum"));
+  assert.ok(!words.some((w) => w[0] === "USDT" && w[1] === "on Solana"), "no USDT on Solana");
   assert.equal(root.all((n) => n.attrs.id === "ns-h-pick")[0].textContent, "You give");
   assert.equal(root.all((n) => n.attrs.id === "ns-h")[0].textContent, "Post an offer");
+  await tiles[tiles.length - 2].click(); // SOL on Solana
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, false, "the Solana panel opens");
+  const screen = page.byId("sol-offer-screen");
+  assert.ok(screen, "on its offer screen, not on the swap panel");
+  assert.equal(textOf(page.byId("sol-offer-title")).trim(), "Post an offer");
+  assert.equal(textOf(page.byId("sol-offer-line")).trim(), "You give SOL and get NOID. Nothing is posted until you confirm.");
 });
 
 test("the first row of the form is 'Swap NOID with': a tile per coin with its mark and its chain, ETH on, and the Solana tiles open the Solana panel on that coin", async () => {
