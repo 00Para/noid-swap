@@ -2091,7 +2091,7 @@
       document.body.classList.add("program");
       window.NoidProgram.init({ el, chip, copyButton, addrWhole, state, phaseLabel, icon, coinGlyph, toast });
       // the card of one swap, one stage at a time (stagecard.js): its helpers are the page's own
-      if (window.NoidStage) window.NoidStage.init({ el, chip, short, state, nowS, icon, coinGlyph, copyButton, addrWhole, reload: load });
+      if (window.NoidStage) window.NoidStage.init({ el, chip, short, state, nowS, icon, coinGlyph, copyButton, addrWhole, reload: load, leaveToList: async () => { await goScreen("list"); await load(true); } });
       // the practice swap's screens: no copy button and no address helper is handed over (nothing in the practice can be copied or paid)
       if (window.NoidPractice) window.NoidPractice.init({ el, chip, icon, coinGlyph, state, reload: load, buildView: practiceView });
       const skip = document.getElementById("skip-link");

@@ -933,6 +933,24 @@ async function recordCloseRoute(swap, body) {
   }
 }
 
+/**
+ * POST /api/swap/remove {"swap", "confirm": true, "wallet_ack": true?}: takes a swap that provably never began off the list (0.4.1). The request carries the swap, the person's confirmation and, when the
+ * swap's own wallet is in the folder, the person's word that no coins were sent to it (any other key is a 400). Every check is the swap set's own (`removalCheck`: no swap file, no funding, no tick, no step
+ * started, no offer still up, nothing running); a refusal is a 409 with fixed words and nothing is moved. The
+ * folder is moved to runs/.ended/, never deleted, and one line says so in the swap's own audit log. It sends nothing to any chain and needs no gate, typed amount or latch.
+ */
+function removeSwapRoute(swapSet, swap, body) {
+  for (const k of Object.keys(body)) if (k !== "swap" && k !== "confirm" && k !== "wallet_ack") return { status: 400, body: { error: "the request carries the swap and the confirmation only", removed: false } };
+  if (body.confirm !== true) return { status: 400, body: { error: "the removal needs the person's confirmation", removed: false } };
+  if (body.wallet_ack !== undefined && typeof body.wallet_ack !== "boolean") return { status: 400, body: { error: "wallet_ack is true or false", removed: false } };
+  try {
+    swapSet.removeUnstarted(swap, { walletAck: body.wallet_ack === true });
+    return { status: 200, body: { ok: true, removed: true } };
+  } catch (e) {
+    return { status: (e && e.status) || 500, body: { error: (e && e.message) || "The swap was not removed.", removed: false } };
+  }
+}
+
 // PROGRAM MODE (piece 4, step 4.5): the desktop shell calls startProgramServer(program). Steps run in-process (lib/stepexec.js), settings come from each swap's run.json,
 // several swaps run side by side (lib/swapset.js), and every request that acts names a swap id. Terminal mode above is unchanged.
 // ====================================================================================================================================================
@@ -1161,6 +1179,15 @@ async function programRunPayload(program, swapSet, swap, market) {
     if (un) prog.unstarted = { ended: true, holds: un.holds, held: un.held, reason: un.reason };
   } catch {
     prog.unstarted = null;
+  }
+  // 0.4.1: the card offers "Remove this swap" only when the swap set's own check says the swap provably never began (the same check the route runs again when the button is pressed)
+  try {
+    const rc = swapSet.removalCheck(swap);
+    prog.removable = rc.ok === true;
+    prog.removable_wallet = rc.ok === true && rc.wallet === true; // the swap's own wallet is in the folder: the dialog asks the person to say no coins were sent to it
+  } catch {
+    prog.removable = false;
+    prog.removable_wallet = false;
   }
   prog.offer_post = offerPostView(program, swapSet, swap, run, role, settings);
   prog.backup = typeof swapSet.backupStatus === "function" ? swapSet.backupStatus(swap, role, run, roleTick) : null;
@@ -2446,6 +2473,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const swap = swapOf(body.swap, res);
             if (!swap) return;
             const out = await recordCloseRoute(swap, body);
+            return send(res, out.status, out.body);
+          }
+          if (p === "/api/swap/remove") {
+            const swap = swapOf(body.swap, res);
+            if (!swap) return;
+            const out = removeSwapRoute(swapSet, swap, body);
             return send(res, out.status, out.body);
           }
           if (p === "/api/offerpost/preview" || p === "/api/offerpost/post" || p === "/api/offerpost/status") {

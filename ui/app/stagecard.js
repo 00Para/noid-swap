@@ -1133,6 +1133,108 @@
     return H.el("div", { class: "sc-record" }, b, H.el("p", { class: "why dim", id: "rc-why", text: why || "Use it when the NOID contract was closed from another computer." }));
   }
 
+  // ------------------------------------------------------------------ Remove a swap that has not started (0.4.1)
+  const RM_HELP = "This swap has not started: the program sent nothing for it. Removing it takes it off your list. Its folder, with the swap's own key, is moved to the program's folder of ended swaps on this computer. Nothing is deleted.";
+  const RM_WALLET = "I have not sent any coins to this swap's own address.";
+  let rmDialog = null;
+  function closeRemoveSwap() {
+    if (!rmDialog) return;
+    try {
+      rmDialog.close();
+    } catch {
+      /* already closed */
+    }
+    rmDialog.remove();
+    rmDialog = null;
+  }
+
+  /** The confirm dialog. The request is made by the button only; the server checks the swap again and refuses, in its own words, when it is no longer one that has not started. */
+  function openRemoveSwap(opener, wallet) {
+    closeRemoveSwap();
+    const swapId = (H.state && H.state.swap) || "";
+    const dlg = document.createElement("dialog");
+    dlg.className = "confirm neutral";
+    dlg.setAttribute("aria-labelledby", "rm-title");
+    const out = H.el("div", { id: "rm-out", class: "rc-out", role: "status", "aria-live": "polite" });
+    const btn = (label, onclick, primary) => H.el("button", { type: "button", class: "btn sm" + (primary ? " primary" : ""), onclick }, label);
+    const done = (focusTo) => {
+      closeRemoveSwap();
+      try {
+        if (focusTo && focusTo.focus) focusTo.focus();
+      } catch {
+        /* the card was drawn again */
+      }
+    };
+    const cancelBtn = btn("Keep this swap", () => done(opener), false);
+    // when the swap's own wallet is in its folder the program cannot read what it holds before a swap file exists: the button waits for the person's word
+    const tick = wallet ? H.el("input", { type: "checkbox", id: "rm-wallet", "aria-describedby": "rm-help" }) : null;
+    const tickRow = tick ? H.el("label", { class: "ack", for: "rm-wallet" }, tick, " " + RM_WALLET) : null;
+    const go = btn(
+      "Remove this swap",
+      async () => {
+        while (out.firstChild) out.removeChild(out.firstChild);
+        go.disabled = true;
+        cancelBtn.disabled = true;
+        const PG = window.NoidProgram;
+        let r;
+        try {
+          r = PG && typeof PG.removeSwap === "function" ? await PG.removeSwap(swapId, !!(tick && tick.checked)) : { ok: false, status: 0, json: {} };
+        } catch {
+          r = { ok: false, status: 0, json: {} };
+        }
+        if (r.ok && r.json && r.json.removed === true) {
+          closeRemoveSwap();
+          // the swap is gone: the page goes back to the list and reads it again
+          try {
+            if (typeof H.leaveToList === "function") await H.leaveToList();
+            else if (typeof H.reload === "function") await H.reload(true);
+          } catch {
+            /* the next poll shows the list */
+          }
+          return;
+        }
+        out.appendChild(H.el("p", { class: "attn", role: "alert", text: r.status === 0 ? "The program could not be reached. Nothing was removed." : (r.json && r.json.error) || "The swap was not removed." }));
+        go.hidden = true;
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "Close";
+        cancelBtn.focus();
+      },
+      true
+    );
+    if (tick) {
+      go.disabled = true;
+      tick.addEventListener("change", () => {
+        go.disabled = !tick.checked;
+      });
+    }
+    dlg.appendChild(H.el("div", { class: "confirm-body" }, H.el("h2", { id: "rm-title", text: "Remove this swap?" }), H.el("p", { class: "plain", id: "rm-help", text: RM_HELP }), tickRow, out, H.el("div", { class: "row end" }, cancelBtn, go)));
+    dlg.addEventListener("cancel", () => {
+      rmDialog = null;
+      try {
+        if (opener && opener.focus) opener.focus();
+      } catch {
+        /* the card was drawn again */
+      }
+    });
+    document.body.appendChild(dlg);
+    rmDialog = dlg;
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    else dlg.setAttribute("open", "");
+    cancelBtn.focus();
+  }
+
+  /** The quiet action under the card of a swap that has not started: drawn only when the program says it provably never began (`program.removable`), disabled with its reason while a step runs or the key is lost. */
+  function removeSwapArea(payload) {
+    const p = payload && payload.program;
+    if (!p || p.removable !== true || !payload.actions) return null;
+    const busy = !!payload.actions.busy;
+    const noKey = !(H.state && H.state.token);
+    const why = noKey ? "The page has lost its key: reload it." : busy ? "A step of this swap is running. Try again when it ends." : null;
+    const b = H.el("button", { type: "button", id: "sc-remove", class: "btn sm ghost", disabled: why ? true : null, "aria-describedby": "rm-why", title: why }, "Remove this swap…");
+    b.addEventListener("click", () => openRemoveSwap(b, p.removable_wallet === true));
+    return H.el("div", { class: "sc-record sc-remove" }, b, H.el("p", { class: "why dim", id: "rm-why", text: why || "This swap has not started. You can take it off your list." }));
+  }
+
   // ------------------------------------------------------------------ Swap backup status & controls (never drawn in practice mode)
   function fmtBackupClock(isoStr) {
     if (typeof isoStr !== "string" || !isoStr) return "";
@@ -1674,6 +1776,8 @@
     }
     const rc = recordCloseArea(m, payload);
     if (rc) root.appendChild(rc);
+    const rm = removeSwapArea(payload);
+    if (rm) root.appendChild(rm);
     const foot = footLine(m);
     if (foot) root.appendChild(foot);
     return root;

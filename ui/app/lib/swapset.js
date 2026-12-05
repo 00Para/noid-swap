@@ -30,7 +30,7 @@ const { FirstSteps, wantedFor } = require("./firststeps");
 const { createRunJsonSource, readSlot } = require("./settingsource");
 const { createToolHasher } = require("./toolhash");
 const { PROFILES, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor } = require("./swapform");
-const { ENDED_PHASES } = require("./gate");
+const { ENDED_PHASES, ALL_SPENDS } = require("./gate");
 const needtext = require("./needtext");
 const launchfacts = require("./launchfacts");
 const { readRun } = require("./runfolder");
@@ -49,6 +49,29 @@ const ID_RE = /^[0-9a-f]{32}$/;
 const PRACTICE_PREFIX = "practice-"; // the id of a practice swap (lib/practice.js): the real routes and this set never take one
 const BLOCK_S = 30;
 const UNSTARTED_GRACE_S = 600; // R23-3: how long a swap that ended before it started stays "active" after the program first saw it end (a deposit may still be in a mempool)
+// 0.4.1: what the folder of a swap that has not started may hold, and nothing else: the new-swap form's files, the Set up step's log start and empty folders, the program's audit log
+const REMOVABLE_FILES = new Set(["run.json", "written-by.json", "vault-check.json", "board-slot.json", "ui-console.lock", "eth-deploy-block.txt"]);
+// the swap's own wallet, made by the first steps before any swap file: its addresses and its sealed key files. The program cannot read the balance of a wallet before a swap file exists, so a folder
+// with these is removed only when the person says no coins were sent to it (REMOVE_WHY.ack); a funding marker is a swap that began
+const REMOVABLE_WALLET_FILE = "wallet-addresses.txt";
+const REMOVABLE_WALLET_DIR = "wallet-setup";
+const REMOVABLE_EMPTY_DIRS = new Set(["bob", "rec"]);
+const REMOVABLE_AUDIT_FILES = new Set(["ui-audit.jsonl"]);
+// the words of a refusal to remove a swap, fixed: the card shows them as they are
+const REMOVE_WHY = Object.freeze({
+  not_open: "This swap's folder is not open here, so it cannot be removed.",
+  readonly: "This swap is open for reading only here (another window may hold it), so it cannot be removed.",
+  running: "A step of this swap is running. Wait until it has ended.",
+  began: "This swap has already begun, so it cannot be removed.",
+  wallet: "This swap has been funded, so it cannot be removed.",
+  offer: "An offer from this swap is still on the offers board, so it cannot be removed. Withdraw the offer first.",
+  ack: "Say first that you have sent no coins to this swap's own address.",
+  handover: "This swap is open on the offers board, so it cannot be removed.",
+  folder: "This swap's folder holds more than a swap that has not started, so it cannot be removed.",
+  record: "This swap's record cannot be read in full, so it cannot be removed.",
+  lock: "This program does not hold this swap's folder any more, so it cannot be removed.",
+  moved: "The swap's folder could not be moved, so nothing was removed.",
+});
 const SNAPSHOT_MS = 2500;
 const SCAN_STALE_MS = 5000;
 const NOID_DEC = /^(0|[1-9]\d{0,4})(\.\d{1,6})?$/; // up to five whole digits: the mainnet cap is 20,000 NOID
@@ -928,6 +951,153 @@ class SwapSet {
       if (this.swapFileOf(swap, swap.slot.role) || this.hasWallet(swap)) continue;
       if (swap.runner.busy) continue;
       this.retire(swap);
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ removing a swap that never began (0.4.1)
+  /**
+   * What the folder of this swap holds, read against what a swap that has not started holds: `{ problem, wallet }`. `problem` is a REMOVE_WHY key or null; `wallet` says the swap's own wallet is in the folder.
+   * An allowlist: the new-swap form's files, the Set up step's log start, empty `bob/` and `rec/`, the audit log in `pub/`, the wallet's addresses file and its folder of plain key files, and the state
+   * of an offer that the person withdrew (status and published status both "closed"). A link, an unknown file, a file in a folder that must be empty, a funding marker, an offer that is still open, or a
+   * folder that cannot be listed refuses.
+   */
+  removalFolderReading(swap) {
+    let wallet = false;
+    try {
+      const names = fs.readdirSync(swap.dir);
+      for (const name of names) {
+        const full = path.join(swap.dir, name);
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) return { problem: "folder", wallet };
+        if (name === "wallet-funded.marker") return { problem: "wallet", wallet };
+        if (name === "orderbook-post.json") return { problem: "offer", wallet };
+        if (name === "offer-post.json") {
+          const state = st.isFile() ? require("./offerpost").readState(swap.dir) : null;
+          if (!state) return { problem: "folder", wallet }; // damaged or not a file: it could hold a live offer's key
+          // an offer the person withdrew (closed here and on the relays), or one whose time has run out (the board and the relays drop a note after its expiry): not up
+          const nowS = Math.floor((typeof this.now === "function" ? this.now() : Date.now()) / 1000);
+          const withdrawn = state.status === "closed" && (state.published_status || "open") === "closed";
+          const expired = Number.isFinite(state.expires_at) && state.expires_at <= nowS;
+          if (!withdrawn && !expired) return { problem: "offer", wallet };
+          continue;
+        }
+        if (REMOVABLE_FILES.has(name)) {
+          if (!st.isFile()) return { problem: "folder", wallet };
+          continue;
+        }
+        if (name === REMOVABLE_WALLET_FILE) {
+          if (!st.isFile()) return { problem: "folder", wallet };
+          wallet = true;
+          continue;
+        }
+        if (name === REMOVABLE_WALLET_DIR) {
+          if (!st.isDirectory()) return { problem: "folder", wallet };
+          const inner = fs.readdirSync(full);
+          if (inner.length > 16) return { problem: "folder", wallet };
+          for (const f of inner) if (!fs.lstatSync(path.join(full, f)).isFile()) return { problem: "folder", wallet };
+          wallet = true;
+          continue;
+        }
+        if (REMOVABLE_EMPTY_DIRS.has(name)) {
+          if (!st.isDirectory() || fs.readdirSync(full).length > 0) return { problem: "folder", wallet };
+          continue;
+        }
+        if (name === "pub") {
+          if (!st.isDirectory()) return { problem: "folder", wallet };
+          for (const inner of fs.readdirSync(full)) {
+            const ist = fs.lstatSync(path.join(full, inner));
+            if (!REMOVABLE_AUDIT_FILES.has(inner) || !ist.isFile()) return { problem: "folder", wallet };
+          }
+          continue;
+        }
+        return { problem: "folder", wallet };
+      }
+      return { problem: null, wallet };
+    } catch {
+      return { problem: "folder", wallet };
+    }
+  }
+
+  /**
+   * May this swap be taken off the list because it provably never began? `{ ok: true, wallet }` or `{ ok: false, why }` (REMOVE_WHY's fixed words; `mine` is the busy flag the caller holds, if any).
+   * It reads the folder and the program's own records and decides nothing from the page: no swap file of either role, no funding marker, no tick (no phase), no spend that was started or may have been
+   * sent (this process's jobs or the audit), no step running, no offer still on the board, no handover open on the board, and a folder that holds only what a new swap makes (`removalFolderReading`).
+   * `wallet` is true when the swap's own wallet is in the folder: the program cannot read its balance before a swap file exists, so the person's word is asked for (see `removeUnstarted`).
+   * Anything that cannot be read is a refusal. Never throws, changes nothing.
+   */
+  removalCheck(swap, mine = null) {
+    const no = (key) => ({ ok: false, why: REMOVE_WHY[key] });
+    try {
+      if (!swap || !swap.runner || !swap.dir) return no("not_open");
+      if (swap.readOnly || swap.refused) return no("readonly");
+      if ((swap.runner.busy && swap.runner.busy !== mine) || swap.stepping) return no("running");
+      try {
+        const fsv = swap.firstSteps && typeof swap.firstSteps.view === "function" ? swap.firstSteps.view() : null;
+        if (fsv && fsv.running) return no("running");
+      } catch {
+        return no("running");
+      }
+      if (swap.board && swap.board.hs) return no("handover");
+      if (this.swapFileOf(swap, "alice") || this.swapFileOf(swap, "bob")) return no("began");
+      const { problem, wallet } = this.removalFolderReading(swap);
+      if (problem) return no(problem);
+      const f = this.facts(swap);
+      if (f.phase !== null || f.active || f.ended || f.unstarted || f.needs_you || f.late_claim || f.in_contract) return no("began");
+      if (swap.runner.mayHaveSentIds().length > 0) return no("began");
+      for (const j of swap.runner.jobs || []) if (j && j.group === "spend") return no("began");
+      const { audit, auditOk } = this.auditOf(swap);
+      if (!Array.isArray(audit) || auditOk !== true) return no("record");
+      for (const r of audit) if (r && r.phase === "start" && typeof r.action === "string" && Object.prototype.hasOwnProperty.call(ALL_SPENDS, r.action)) return no("began");
+      return { ok: true, wallet };
+    } catch {
+      return no("record");
+    }
+  }
+
+  /**
+   * Takes a swap that never began off the list: the check above, the person's word when the swap's own wallet is in the folder (`o.walletAck === true`: "I have sent no coins to this swap's own address"),
+   * one line in the swap's own audit log (written first: when it cannot be written nothing is moved), then the folder moves to runs/.ended/ like any other retired folder (never deleted, its key
+   * files with it). The runner's busy flag is held for the moment of the move, so no step can start in between. Throws a 409 with the fixed words.
+   * @returns {{ ok: true, moved_to: string }}
+   */
+  removeUnstarted(swap, o = {}) {
+    const c = this.removalCheck(swap);
+    if (!c.ok) throw bad(409, c.why);
+    if (c.wallet && o.walletAck !== true) throw bad(409, REMOVE_WHY.ack);
+    const mine = { id: "remove-swap", job: -1, started_ms: this.now() };
+    swap.runner.busy = mine;
+    try {
+      // the check ran before the flag was taken: once more, now that no step can begin
+      const again = this.removalCheck(swap, mine);
+      if (!again.ok) throw bad(409, again.why);
+      const role = this.facts(swap).role;
+      try {
+        swap.runner.assertLock("remove-swap"); // the last look at the lock file before anything is written or moved, as for a spend and for recording a close
+      } catch {
+        throw bad(409, REMOVE_WHY.lock);
+      }
+      try {
+        swap.audit.append({ action: "remove-swap", role: role || "program", phase: "note", result: `removed before it began: nothing sent${again.wallet ? ", no coins sent to its own address (the person's word)" : ""}, folder moved to .ended` }); // at most 120 characters: the audit log keeps no more
+      } catch {
+        throw bad(409, REMOVE_WHY.record);
+      }
+      if (!this.retire(swap)) {
+        // the folder is still where it was: its own log says the removal did not happen (written before the swap is opened again, so the chain of lines goes on from this one)
+        try {
+          swap.audit.append({ action: "remove-swap", role: role || "program", phase: "note", result: "removal failed: the folder could not be moved; the swap stays" });
+        } catch {
+          /* the first line stands; the swap is still here */
+        }
+        try {
+          this.scan(); // retire forgot the swap before the move failed: it is looked at again, as it was
+        } catch {
+          /* the next scan finds it */
+        }
+        throw bad(500, REMOVE_WHY.moved);
+      }
+      return { ok: true, moved_to: ".ended" };
+    } finally {
+      if (swap.runner && swap.runner.busy === mine) swap.runner.busy = null;
     }
   }
 

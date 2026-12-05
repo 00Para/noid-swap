@@ -1816,6 +1816,11 @@
     const r = await request("POST", "/api/backup/save", { swap, keep_updated: autoRefresh === true });
     return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
   }
+  // 0.4.1: "Remove this swap" (POST /api/swap/remove): a swap that provably never began leaves the list. The server checks again and refuses in fixed words; answers { ok, status, json }
+  async function removeSwap(swap, walletAck) {
+    const r = await request("POST", "/api/swap/remove", { swap, confirm: true, ...(walletAck === true ? { wallet_ack: true } : {}) });
+    return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
+  }
   async function updateBackup(swap) {
     const r = await request("POST", "/api/backup/update", { swap });
     return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
@@ -1883,6 +1888,7 @@
     openProgram,
     makeSlot,
     saveBackup,
+    removeSwap,
     updateBackup,
     offerPreview,
     offerPost,
