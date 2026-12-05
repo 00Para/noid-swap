@@ -51,7 +51,7 @@ function fakeServer(over = {}) {
     "POST /api/sol/swaps/create": (u, body) => {
       record("create", body);
       if (over.createRefusal) return { status: 409, body: { ok: false, error: over.createRefusal } };
-      const swap = { id: SWAP, role: "bob", phase: "created", network: "mainnet", asset: "sol", hasSolKey: true };
+      const swap = { id: SWAP, role: "bob", phase: "created", network: "mainnet", asset: String(st.offers[0].asset).toLowerCase(), hasSolKey: true };
       st.caps.swaps = [swap]; // as the real list has it once the file is made
       return ok({ swap });
     },
@@ -127,6 +127,7 @@ test("Prepare the offer sends the coin, the two amounts and your NOID address an
   assert.match(box, /Copy the whole folder somewhere safe and keep your recovery code/);
   assert.match(box, /never deletes this folder/);
   assert.ok(box.includes(`sol-offers/${ID}`) && box.includes("sol-key.json") && box.includes(SWAP));
+  assert.match(box, /Inside the program's data folder Windows: %LOCALAPPDATA%\\No1d Swap\. Mac: Library\/Application Support\/No1d Swap in your home folder\./, "where the data folder is, on both systems");
   assert.match(textOf(page.byId("sol-notice-banner")), /Nothing is posted yet/);
   // the form's own line says it before the button is pressed
   assert.match(squash(textOf(page.byId("sol-offer-keysay"))), /not in your backup file \(\.no1dbackup\)/);
@@ -214,8 +215,21 @@ test("the swap made from the offer: the other person's file is pasted, the reque
   assert.equal(state.offer.on, false, "off the offer screen");
   assert.equal(state.selectedSwapId, SWAP);
   assert.equal(page.byId("sol-offer-screen"), null);
-  assert.match(textOf(page.byId("sol-notice-banner")), /made from your offer, with the offer's Solana address and key/);
+  assert.match(textOf(page.byId("sol-notice-banner")), /made from your offer, with the offer's Solana address and key\. Send the SOL to that address before you lock, with a little extra for the network fees: that address pays them\./);
   assert.ok(area);
+});
+
+test("for a USDC offer the notice after the swap is made also asks for a little SOL, since the address pays the network fees", async () => {
+  const { page, srv } = await openOffer({}, "usdc");
+  await fill(page, { noid: "10", amount: "25" });
+  await prepare(page);
+  assert.equal(srv.st.calls[0][1].asset, "USDC");
+  const area = page.byId(`sol-offer-bundle-${ID}`);
+  area.value = "{}";
+  await area.fire("input");
+  await page.byId(`sol-offer-make-swap-${ID}`).click();
+  await page.flush();
+  assert.match(squash(textOf(page.byId("sol-notice-banner"))), /Send the USDC to that address before you lock, and a little SOL as well: that address pays the network fees\./);
 });
 
 test("a refusal to make the swap is said and the offer stays; Back leaves the offer screen, and the ordinary Solana panel opens on its own", async () => {

@@ -402,6 +402,9 @@ test("a swap made from the offer: its name, terms and sealed key come from the o
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.swap.id, o.swap_name);
     assert.equal(r.body.swap.hasSolKey, true);
+    // the page's list (GET /api/sol/state, the real lister over the swap file the CLI made) names the swap by the offer's name, so the page can select it
+    const listed = (await api("GET", "/api/sol/state")).body.swaps.map((x) => ({ id: x.id, hasSolKey: x.hasSolKey, role: x.role }));
+    assert.deepEqual(listed, [{ id: o.swap_name, hasSolKey: true, role: "bob" }]);
     const nb = log.find((x) => x.args && x.args[1] === "new-bob");
     const arg = (name) => nb.args[nb.args.indexOf(name) + 1];
     assert.equal(arg("--sol-key"), keyFile, "the key file of the offer's folder, not a copy");
@@ -482,17 +485,25 @@ test("Remove this swap and the program's other moves never touch the offers fold
     assert.equal((await api("POST", "/api/sol/offer/status", { offer: o.offer, status: "closed", withdraw: true, d })).status, 200);
     assert.deepEqual(snap().map((x) => x[0]), ["offer-post.json", "offer.json", "sol-key.json"]);
     assert.equal(snap().find((x) => x[0] === "sol-key.json")[1], before.find((x) => x[0] === "sol-key.json")[1]);
-    // no source file of the program names the folder except the offer module and the one line that gives it its place
-    const hits = [];
-    for (const dirName of ["ui/app/lib", "ui/app", "desktop/lib", "desktop"]) {
-      const full = path.join(REPO, dirName);
-      for (const f of fs.readdirSync(full)) {
-        if (!f.endsWith(".js")) continue;
-        const text = fs.readFileSync(path.join(full, f), "utf8");
-        if (text.includes("sol-offers")) hits.push(`${dirName}/${f}`);
+    // no source file of the program or the desktop shell names the folder except the offer module and the one line that gives it its place (every directory below, tools and tests aside)
+    const SKIP = new Set(["node_modules", "test", "tests", "dist", "build", "runtime", ".git"]);
+    const walk = (dirName, out = []) => {
+      for (const ent of fs.readdirSync(path.join(REPO, dirName), { withFileTypes: true })) {
+        if (ent.isDirectory()) {
+          if (!SKIP.has(ent.name)) walk(`${dirName}/${ent.name}`, out);
+        } else if (/\.(js|mjs|cjs)$/.test(ent.name)) {
+          out.push(`${dirName}/${ent.name}`);
+        }
       }
-    }
+      return out;
+    };
+    const sources = [...walk("ui/app"), ...walk("desktop")];
+    assert.ok(sources.some((f) => f === "desktop/tools/recovery.js") && sources.some((f) => f === "desktop/lib/migrate.js") && sources.length > 80, "the walk reaches the desktop tools and the program's libraries");
+    const hits = sources.filter((f) => fs.readFileSync(path.join(REPO, f), "utf8").includes("sol-offers"));
     assert.deepEqual(hits.sort(), ["ui/app/lib/soloffer.js", "ui/app/server.js"]);
+    // and every recursive delete in them is a known one, each aimed at a run folder, a restore or import stage, a temp folder, or a build output folder named on the command line (the two scripts of desktop/scripts run at build time only; a new one fails here and must be looked at: the offer's folder holds a key)
+    const recursive = sources.filter((f) => /\b(?:rmSync|rm)\([^)]*recursive:\s*true/.test(fs.readFileSync(path.join(REPO, f), "utf8")));
+    assert.deepEqual(recursive.sort(), ["desktop/lib/migrate.js", "desktop/lib/shell.js", "desktop/scripts/stage.js", "desktop/scripts/startup-check.js", "desktop/tools/recovery.js", "ui/app/lib/restore.js", "ui/app/lib/restorechain.js", "ui/app/lib/swapset.js"]);
     assert.equal((fs.readFileSync(path.join(REPO, "ui/app/server.js"), "utf8").replace(/^\s*\/\/.*$/gm, "").match(/sol-offers/g) || []).length, 1, "one line of code");
   } finally {
     await env.cleanup();

@@ -1695,6 +1695,7 @@
   const OFFER_LIMIT_TEXT = { sol: "up to 25 SOL", usdc: "up to 2,500 USDC" };
   const OFFER_SAY = "Your offer and a new posting key go to three public relays. The relays see your IP address. Anyone can read it. Nothing secret is sent.";
   const OFFER_WITHDRAW_SAY = "This marks your offer withdrawn and asks the three public relays to delete it. Relays may keep copies. Nothing secret is sent.";
+  const OFFER_DATA_FOLDER = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
   const OFFER_KEY_SAY =
     "The program made a new Solana address for this offer. Its key is sealed on this computer, in the folder named below, and opens only with your recovery code. " +
     "This folder is NOT in your backup file (.no1dbackup). Copy the whole folder somewhere safe and keep your recovery code as well: " +
@@ -1810,7 +1811,7 @@
       offerUi.on = false;
       ui.selectedSwapId = r.swap.id;
       ui.selectedSwap = r.swap;
-      setNotice("ok", `The swap ${r.swap.id} was made from your offer, with the offer's Solana address and key. Send the ${String(r.swap.asset || "").toUpperCase() || "coins"} to that address before you lock.`);
+      setNotice("ok", `The swap ${r.swap.id} was made from your offer, with the offer's Solana address and key. ${String(r.swap.asset || "").toLowerCase() === "sol" ? "Send the SOL to that address before you lock, with a little extra for the network fees: that address pays them." : `Send the ${String(r.swap.asset || "").toUpperCase() || "coins"} to that address before you lock, and a little SOL as well: that address pays the network fees.`}`);
       await refresh();
     }
   }
@@ -1827,7 +1828,7 @@
   }
   const offerFacts = (rows) => makeEl("dl", { class: "sol-offer-facts" }, ...rows.map(([k, v, mono]) => makeEl("div", {}, makeEl("dt", { text: k }), makeEl("dd", { class: mono ? "mono" : "", text: v }))));
   const offerKeyBox = (o) =>
-    makeEl("div", { class: "sol-offer-keybox", id: `sol-offer-keybox-${o.offer}`, role: "note" }, makeEl("p", { class: "plain", text: OFFER_KEY_SAY }), offerFacts([["Folder", o.folder || "the offer's folder", true], ["Key file", "sol-key.json", true], ["Swap name", o.swap_name, true]]), o.key_ready === false ? makeEl("p", { class: "plain stop-rule", role: "alert", text: "The key file is missing from this folder. Put it back before you use this offer: a swap cannot be made without it." }) : null);
+    makeEl("div", { class: "sol-offer-keybox", id: `sol-offer-keybox-${o.offer}`, role: "note" }, makeEl("p", { class: "plain", text: OFFER_KEY_SAY }), offerFacts([["Folder", o.folder || "the offer's folder", true], ["Inside the program's data folder", OFFER_DATA_FOLDER, false], ["Key file", "sol-key.json", true], ["Swap name", o.swap_name, true]]), o.key_ready === false ? makeEl("p", { class: "plain stop-rule", role: "alert", text: "The key file is missing from this folder. Put it back before you use this offer: a swap cannot be made without it." }) : null);
 
   /** The "Post to the offers board" part of one prepared offer, as the Ethereum swap card has it: a note, the tick, a preview of exactly what is published, then the click. */
   function renderOfferBoard(o) {

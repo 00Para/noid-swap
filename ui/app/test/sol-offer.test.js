@@ -14,6 +14,7 @@ const so = require("../lib/soloffer");
 const solInv = require("../lib/sol-invitation");
 const ethInv = require("../lib/invitation");
 const orderbook = require("../lib/orderbook");
+const solOps = require("../lib/sol-ops");
 const note = require("../lib/board/note");
 const { makeSettings, BOB_NOID, BOB_ETH } = require("./steps-fixtures/settings");
 
@@ -384,6 +385,44 @@ test("an open offer passes the crawler's rules and the 0.4.0 program's own board
       assert.equal(taken.fields.bob_sol, BOB_SOL);
       assert.equal(taken.fields.program, PROGRAM);
     }
+  }
+});
+
+test("the taking side: a code the program built is read by the board parser and the paste parser alike, and a malformed, wrong-chain, wrong-program, wrong-mint, over-cap or off-curve one is refused by both", () => {
+  // The two readers a taker's program uses: the Offers screen's board parser (a note off the relays) and the parser of a pasted code (POST /api/invitation/parse calls solOps.parseSolInvitationInput).
+  const board = (codeText) => {
+    const ev = op.buildEvent({ secret: note.generateSecretKey(), d: "a".repeat(32), status: "open", code: codeText, note: "", now: NOW, expiresAt: NOW + 3600, powBits: 16 });
+    return orderbook.parseAnyBoardEvent(ev, { now: NOW });
+  };
+  const good = envelope(rawInvite());
+  assert.equal(board(good).ok, true, "a code with the pinned program, SOL and an on-curve address is read");
+  assert.equal(solOps.parseSolInvitationInput(good).ok, true);
+  assert.equal(board(code()).ok, true, "and so is one built by the invitation module");
+  const OFF_CURVE = "11111111111111111111111111111112";
+  const refused = {
+    "another program": rawInvite({ program: "11111111111111111111111111111111" }),
+    "the wrong USDC mint": rawInvite({ asset: "USDC", mint: USDT, sol_amount_units: "25000000" }),
+    "NOID over 500": rawInvite({ noid_micronoid: "500000001" }),
+    "SOL over 25": rawInvite({ sol_amount_units: "25000000001" }),
+    "USDC over 2,500": rawInvite({ asset: "USDC", mint: USDC, sol_amount_units: "2500000001" }),
+    "no NOID": rawInvite({ noid_micronoid: "0" }),
+    "below the rent floor": rawInvite({ sol_amount_units: "1" }),
+    "an Ethereum chain name": rawInvite({ chain: "ethereum" }),
+    "a Bitcoin chain name": rawInvite({ chain: "bitcoin" }),
+    "an address off the curve": rawInvite({ bob_sol: OFF_CURVE }),
+    "the program as the address": rawInvite({ bob_sol: PROGRAM }),
+    "an extra field": { ...rawInvite(), extra: "x" },
+  };
+  for (const [what, inv] of Object.entries(refused)) {
+    assert.equal(board(envelope(inv)).ok, false, `the board parser refuses ${what}`);
+    assert.equal(solOps.parseSolInvitationInput(envelope(inv)).ok, false, `the paste parser refuses ${what}`);
+  }
+  // malformed: a changed byte (the checksum), a cut-off code, a code in another version's clothes, text that is no code
+  const flipped = good.slice(0, -2) + (good.endsWith("AA") ? "BB" : "AA");
+  const malformed = { "a bad checksum": flipped, "a cut-off code": good.slice(0, 40), "no payload": "no1dinv1:", "plain text": "hello", "an unknown prefix": good.replace("no1dinv1:", "no1dinv9:") };
+  for (const [what, c] of Object.entries(malformed)) {
+    assert.equal(board(c).ok, false, `the board parser refuses ${what}`);
+    assert.equal(solOps.parseSolInvitationInput(c).ok, false, `the paste parser refuses ${what}`);
   }
 });
 
