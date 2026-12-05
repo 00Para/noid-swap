@@ -177,9 +177,8 @@ test("Post an offer on the Offers screen opens New swap on the offer side (the s
   await p.flush();
   assert.equal(ob.hidden, true, "the Offers screen is closed");
   const g = gOf(p);
-  assert.equal(textOf(g("ns-h")).trim(), "New swap");
-  assert.equal(g("ns-role").value, "bob", "the offer side");
-  assert.ok(!g("ns-offer-line").hidden, "the line that says where the offer is posted from");
+  assert.equal(textOf(g("ns-h")).trim(), "Post an offer", "its own title, not New swap");
+  assert.equal(g("ns-role").value, "bob", "the offer side");  assert.ok(!g("ns-offer-line").hidden, "the line that says where the offer is posted from");
   assert.equal(ob.all((n) => n.attrs && n.attrs.id === "ob-post-form").length, 0, "no second form");
 });
 

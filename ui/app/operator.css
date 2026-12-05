@@ -182,6 +182,11 @@ input[type="checkbox"]:disabled { border-color: var(--rule-2); cursor: not-allow
 .chain-btn:hover { text-decoration: underline; text-underline-offset: 4px; }
 .chain-btn[aria-expanded="true"] { text-decoration: underline; text-underline-offset: 4px; }
 .chain-btn:focus-visible { outline: 2px solid var(--chain); outline-offset: 2px; }
+/* a chain chip that is also a button (Parano1d, Ethereum): it keeps its status dot, and shows the person's swaps on that chain */
+.node-btn { background: none; border: 0; padding: 3px 6px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; }
+.node-btn:hover { text-decoration: underline; text-underline-offset: 4px; }
+.node-btn[aria-pressed="true"] { text-decoration: underline; text-underline-offset: 4px; background: var(--raise); }
+.node-btn:focus-visible { outline: 2px solid var(--chain); outline-offset: 2px; }
 /* ended swaps, three or more: a closed fold under the live ones */
 .pg-ended { list-style: none; }
 .pg-ended-fold > summary { cursor: pointer; color: var(--quiet); padding: var(--s3) var(--s2); }
@@ -656,6 +661,9 @@ body.program .wrap, body.program .foot { max-width: 1040px; }
 .pg-status .chip.quiet { height: 22px; padding: 0 var(--s2); gap: 0; border: 1px solid var(--rule-2); border-radius: 4px; font-size: 12px; line-height: 1; color: var(--quiet); }
 .pg-status .chip.quiet::before { display: none; }
 .pg-tools { display: flex; align-items: center; gap: var(--s1); flex: none; }
+/* the Offers button sits beside "Your swaps" (the two places swaps are found), a rectangle with its own edge, not a bare word among the chains and tools */
+.pg-bar-in #pg-ob-toggle { align-self: center; padding: 0 var(--s4); border-color: var(--rule-2); background: var(--panel); color: var(--text); font-weight: 600; }
+.pg-bar-in #pg-ob-toggle:hover { border-color: var(--quiet); background: var(--raise); }
 /* the top bar's node chips: the name beside the dot; the state words stay in sight only when a node needs a look (program.js barChip) */
 .pg-status .node-chip { gap: 0; }
 .pg-status .node-chip::before { margin-right: 6px; }
@@ -665,14 +673,15 @@ body.program .wrap, body.program .foot { max-width: 1040px; }
 .pg-bar-in { height: auto; min-height: 56px; flex-wrap: wrap; row-gap: 0; }
 .pg-status { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--s1); }
 @media (min-width: 560px) {
-  .pg-bar-in { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps status tools"; column-gap: var(--s4); }
+  .pg-bar-in { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers status tools"; column-gap: var(--s4); }
+  .pg-offers-btn { grid-area: offers; }
   .pg-brand { grid-area: brand; }
   .pg-swaps-btn { grid-area: swaps; }
   .pg-status { grid-area: status; margin-left: 0; padding: var(--s2) 0; }
   .pg-tools { grid-area: tools; }
 }
 @media (min-width: 560px) and (max-width: 979px) {
-  .pg-bar-in { grid-template-areas: "brand swaps . tools" "status status status status"; }
+  .pg-bar-in { grid-template-areas: "brand swaps offers . tools" "status status status status status"; }
   .pg-status { padding: 0 0 var(--s3); }
 }
 body.program :is(h1, h2, h3, section, input, select, textarea, button, summary) { scroll-margin-top: 84px; }
@@ -730,6 +739,12 @@ body.program main { padding-top: var(--s5); padding-bottom: var(--s8); }
 .pg-swap.ended .pg-pair span.amt { color: var(--quiet); }
 .pg-swap.ended .coin { opacity: .55; }
 .pg-refused { grid-column: 1 / -1; color: var(--quiet); font-size: 13px; }
+/* the line above the list while a chain chip's filter is on */
+.pg-filter { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); margin: 0 0 var(--s4); padding: var(--s3) var(--s4); border: 1px solid var(--rule-2); border-left: 3px solid var(--edge); border-radius: var(--r-ctl); background: var(--panel); font-size: 14px; }
+.pg-filter-t { color: var(--text); font-weight: 600; }
+.pg-filter-n { color: var(--quiet); font-family: var(--mono); font-size: 12.5px; }
+.pg-filter-need { color: var(--due); }
+.pg-filter .btn { margin-left: auto; }
 .pg-group { padding: var(--s3) var(--s5); font: 500 12.5px/1 var(--sans); color: var(--faint); background: var(--bg); border-top: 1px solid var(--rule); }
 .pg-why { margin: calc(-1 * var(--s3)) 0 var(--s4); color: var(--faint); font-size: 13px; text-align: right; max-width: none; }
 .pg-list > .alarm { margin: 0 0 var(--s3); }
@@ -1260,6 +1275,12 @@ span.amt.sol .tic { color: var(--sol); }
 .ns-tile:hover { border-color: var(--quiet); }
 .ns-tile[aria-pressed="true"] { border-color: var(--text); background: var(--raise); }
 .ns-tile .ns-tile-s { color: var(--quiet); font: 500 12.5px/1 var(--sans); }
+/* "Post an offer": the line and the two steps, so posting is plainly a second step on the next screen */
+.ns-offer { display: grid; gap: var(--s3); padding: var(--s4); border: 1px solid var(--rule-2); border-left: 3px solid var(--edge); border-radius: var(--r-ctl); background: var(--panel); }
+.ns-offer #ns-offer-line { margin: 0; color: var(--text); font-size: 16px; font-weight: 600; line-height: 1.4; }
+.ns-offer-steps { list-style: none; counter-reset: nsoff; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.ns-offer-steps li { counter-increment: nsoff; display: flex; align-items: flex-start; gap: var(--s3); color: var(--quiet); font-size: 14px; line-height: 1.45; }
+.ns-offer-steps li::before { content: counter(nsoff); flex: none; display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid var(--rule-2); border-radius: 50%; color: var(--text); font: 600 12px/1 var(--sans); }
 
 /* "Get ready": the first-run checklist on an empty list. A word on every row, so the state never rests on colour. */
 .pg-checklist { margin: var(--s4) 0 var(--s3); }

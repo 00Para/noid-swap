@@ -179,6 +179,18 @@ test("the forms' rules of the stylesheet: the three pinned lines are untouched a
   assert.ok(css.split("\n").some((l) => l === ".spend-box p, .confirm-body p { overflow-wrap: anywhere; }"));
 });
 
+test("Post an offer: the row is 'You give' with the Ethereum coins only (the board posts Ethereum-side offers; Solana has its own screen), and no side picker is shown", async () => {
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ form }) }), "GET /api/settings": { ok: true, settings: SETTINGS } }) });
+  await page.byId("pg-post-offer").click();
+  await page.flush();
+  const root = page.byId("pg-root");
+  const tiles = root.all((n) => n.tag === "button" && has(n, "ns-tile"));
+  assert.ok(tiles.length >= 1);
+  assert.ok(tiles.every((t) => t.querySelector(".ns-tile-s").textContent === "on Ethereum"), "no Solana tile on the offer screen");
+  assert.equal(root.all((n) => n.attrs.id === "ns-h-pick")[0].textContent, "You give");
+  assert.equal(root.all((n) => n.attrs.id === "ns-h")[0].textContent, "Post an offer");
+});
+
 test("the first row of the form is 'Swap NOID with': a tile per coin with its mark and its chain, ETH on, and the Solana tiles open the Solana panel on that coin", async () => {
   const { page, root } = await formPage();
   const tiles = root.all((n) => n.tag === "button" && has(n, "ns-tile"));

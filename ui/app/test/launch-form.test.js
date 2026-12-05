@@ -107,13 +107,14 @@ test("tags: the top bar says Ethereum mainnet with the inverted tag and Ethereum
   assert.equal(page.byId("pg-bar").all((n) => has(n, "tag") && has(n, "real")).length, 0);
 });
 
-test("idle mainnet check: the top bar says Mainnet: not checked in quiet words (no alarm colour); a real fault still shows as before", async () => {
+test("idle Ethereum check: the top bar says Ethereum: not checked in quiet words (no alarm colour), never a chip called Mainnet; a real fault still shows as before", async () => {
   const node = { noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: { state: "idle" } };
   let page = await listPage(progFor({ node, network: "mainnet" }));
   const chips = page.byId("pg-bar").all((n) => has(n, "chip"));
   const idle = chips.find((c) => /not checked/.test(textOf(c)));
   assert.ok(idle, "a chip that says not checked");
-  assert.equal(textOf(idle).trim(), "Mainnet: not checked");
+  assert.equal(textOf(idle).trim(), "Ethereum: not checked");
+  assert.equal(chips.filter((c) => /^Mainnet/.test(textOf(c).trim())).length, 0, "no chip is named Mainnet: a chip names a chain");
   assert.ok(!has(idle, "danger") && !has(idle, "attn") && !has(idle, "ok"), idle.className);
   const w = page.window.NoidProgram.nodeWords(node);
   assert.deepEqual(plain({ state: w.eth.state, word: w.eth.word, level: w.eth.level }), { state: "idle", word: "not checked", level: "quiet" });
@@ -504,20 +505,35 @@ test("mainnet endpoints: the form asks for them only while the network is produc
   assert.ok(reads().length > n && reads().slice(n).every((u) => u === "/api/program?want=mainnet-fee"), "asked again after leaving and coming back");
 });
 
-test("mainnet endpoints: eth.production idle is drawn as Mainnet: not checked (quiet), a read state in the usual words, and a program without the field draws no such chip", async () => {
+test("mainnet endpoints: on a test network eth.production draws one chip named Ethereum mainnet (idle quiet, a read state in the usual words); no chip is ever just Mainnet; a program without the field draws none", async () => {
   const eth = (production) => ({ state: "ok", chain_id: 11155111, endpoints: 2, checked_at: 1, ...(production ? { production } : {}) });
   const node = (e) => ({ noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: e });
-  let page = await listPage(progFor({ node: node(eth({ state: "idle" })) }));
+  let page = await listPage(progFor({ node: node(eth({ state: "idle" })), network: "test" }));
   const chips = () => page.byId("pg-bar").all((n) => has(n, "chip")).map((c) => textOf(c).trim());
-  assert.deepEqual(chips().filter((t) => /Mainnet/.test(t)), ["Mainnet: not checked"]);
-  const idle = page.byId("pg-bar").all((n) => has(n, "chip") && /Mainnet/.test(textOf(n)))[0];
+  const mainnetChips = () => chips().filter((t) => /mainnet/i.test(t));
+  assert.deepEqual(mainnetChips(), ["Ethereum mainnet: not checked"]);
+  const idle = page.byId("pg-bar").all((n) => has(n, "chip") && /mainnet/i.test(textOf(n)))[0];
   assert.ok(!has(idle, "danger") && !has(idle, "attn") && !has(idle, "ok"), idle.className);
-  page = await listPage(progFor({ node: node(eth({ state: "ok", endpoints: 2, chain_id: 1 })) }));
-  assert.deepEqual(chips().filter((t) => /Mainnet/.test(t)), ["Mainnet: connected"]);
-  page = await listPage(progFor({ node: node(eth({ state: "unreachable", endpoints: 0, chain_id: null })) }));
-  assert.deepEqual(chips().filter((t) => /Mainnet/.test(t)), ["Mainnet: not reachable"]);
-  page = await listPage(progFor({ node: node(eth()) }));
-  assert.equal(chips().filter((t) => /Mainnet/.test(t)).length, 0);
+  page = await listPage(progFor({ node: node(eth({ state: "ok", endpoints: 2, chain_id: 1 })), network: "test" }));
+  assert.deepEqual(mainnetChips(), ["Ethereum mainnet: connected"]);
+  page = await listPage(progFor({ node: node(eth({ state: "unreachable", endpoints: 0, chain_id: null })), network: "test" }));
+  assert.deepEqual(mainnetChips(), ["Ethereum mainnet: not reachable"]);
+  page = await listPage(progFor({ node: node(eth()), network: "test" }));
+  assert.equal(mainnetChips().length, 0);
+  assert.ok(chips().every((t) => !/^Mainnet/.test(t)), "no chip is named Mainnet");
+});
+
+test("on mainnet the one Ethereum chip carries the worse of the program's own read and the mainnet endpoints' read; there is no second chip", async () => {
+  const noid = { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 };
+  const eth = (state, production) => ({ state, chain_id: 1, endpoints: 2, checked_at: 1, production });
+  const bar = async (e) => {
+    const page = await listPage(progFor({ node: { noid, eth: e }, network: "mainnet" }));
+    return page.byId("pg-bar").all((n) => has(n, "chip")).map((c) => textOf(c).trim());
+  };
+  assert.ok((await bar(eth("ok", { state: "unreachable", endpoints: 0, chain_id: null }))).includes("Ethereum: not reachable"));
+  assert.ok((await bar(eth("ok", { state: "ok", endpoints: 2, chain_id: 1 }))).includes("Ethereum: connected"));
+  const idle = await bar(eth("ok", { state: "idle" }));
+  assert.ok(idle.includes("Ethereum: connected") && idle.every((t) => !/mainnet/i.test(t)), idle.join("|"));
 });
 
 test("mainnet tip: the server's field error for the tip is shown under the tip field, and the optional settings open", async () => {
