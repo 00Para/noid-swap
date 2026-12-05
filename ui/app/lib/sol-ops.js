@@ -66,6 +66,8 @@ const SOL_NOID_BLOCK_S = 30;
 const AT_STAKE_MONTHS = Object.freeze(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
 
 const SWAP_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sol\.json$/;
+/** The sealed key file of a posted offer, inside its own folder. Never deleted or replaced by the program. */
+const OFFER_KEY_FILE = "sol-key.json";
 const SWAP_ID_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEX32_RE = /^(?:0x)?([0-9a-fA-F]{64})$/;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,29})$/;
@@ -1697,6 +1699,62 @@ function validateSolPartyPubkey(pubkey, fieldName, policy) {
  * Generate an optional throwaway Solana keypair via `live.js keygen --stdout`,
  * seal it via `swap-cli sol solkey new --seed-stdin`, and create Alice or Bob's `.sol.json`.
  */
+/**
+ * Makes one Solana key with `live.js keygen --stdout` and seals it into OUTFILE with `swap-cli sol solkey new --out` under PASSPHRASE
+ * (the passphrase goes by environment, the seed by stdin, never by argument). Returns the address. The seed is wiped from memory after the pipe.
+ */
+async function sealFreshSolKey({ outFile, cwd, passphrase, policy, deps, tools }) {
+  const kgRes = await execTool(tools.nodePath, [tools.liveJsPath, "keygen", "--stdout"], { toolKind: "liveJs", cwd }, deps);
+  let kgJson;
+  let kgBuf;
+  try {
+    kgJson = parseJsonToolOutput(kgRes, "live.js keygen");
+    if (!kgJson || typeof kgJson.address !== "string" || typeof kgJson.seedHex !== "string") {
+      throw solError("live.js keygen returned unexpected shape", { status: 500 });
+    }
+    const pubkey = validateSolPartyPubkey(kgJson.address, "generated Solana pubkey", policy);
+    kgBuf = Buffer.from(JSON.stringify({ address: kgJson.address, seedHex: kgJson.seedHex }) + "\n", "utf8");
+    kgJson.seedHex = "";
+    const skArgs = ["sol", "solkey", "new", "--out", outFile, "--pubkey", pubkey, "--seed-stdin", "--passphrase-env", "SWAP_PASSPHRASE"];
+    if (deps.fastKdf === true) skArgs.push("--fast-kdf");
+    const skRes = await execTool(tools.swapCliPath, skArgs, { toolKind: "swapCli", passphrase, noidSwapHome: deps.noidSwapHome, cwd, stdinBuf: kgBuf }, deps);
+    parseJsonToolOutput(skRes, "swap-cli sol solkey new", { secrets: [passphrase] });
+    return pubkey;
+  } finally {
+    if (kgBuf) kgBuf.fill(0);
+    if (kgJson && typeof kgJson === "object") kgJson.seedHex = "";
+  }
+}
+
+/**
+ * The seller's key for a posted Solana offer (0.4.1): a fresh key sealed into OFFERDIR/sol-key.json under the vault passphrase of the swap name SWAPID, the name
+ * the swap made from this offer will have, so that `new-bob --sol-key` opens it with the one passphrase it uses for the swap too. Mainnet only (the offer is).
+ * Nothing is deleted here: if the seal fails after the key file may exist, the folder stays as it is. Returns { pubkey, keyFile }.
+ */
+async function makeOfferKey(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const solDir = params.solDir || deps.solDir;
+  const offerDir = params.offerDir;
+  const swapId = normalizeSwapFilename(params.swapId).slice(0, -".sol.json".length);
+  if (typeof offerDir !== "string" || !path.isAbsolute(offerDir)) throw solError("offerDir must be an absolute folder", { status: 400 });
+  const pinned = solInvitation.SOL_PINNED_PROGRAMS.mainnet;
+  if (typeof pinned !== "string") throw solError("Solana mainnet is not available in this release", { status: 409, code: "MAINNET_NOT_DEPLOYED" });
+  const policy = resolveSolPolicy({ profile: "sol-mainnet", asset: "sol", programId: pinned });
+  assertMainnetFailClosed(policy.profile);
+  if (typeof deps.beforeCreate === "function") {
+    await deps.beforeCreate({ swapId, role: "bob", profile: policy.profile, asset: policy.asset, needsPassphrase: true });
+  }
+  if (typeof deps.ensureSolDir === "function") {
+    await deps.ensureSolDir(solDir, { swapId, role: "bob", needsPassphrase: true });
+  }
+  const keyFile = path.join(offerDir, OFFER_KEY_FILE);
+  if (fsMod.existsSync(keyFile)) throw solError("This offer already has a key; it is never replaced", { status: 409 });
+  const passphrase = await resolvePassphrase(deps, { swapId, swapPath: keyFile, role: "bob", action: "offer-key" });
+  const pubkey = await sealFreshSolKey({ outFile: keyFile, cwd: offerDir, passphrase, policy, deps, tools });
+  return { pubkey, keyFile };
+}
+
 async function keygenAndCreateSwap(params, deps = {}) {
   const fsMod = deps.fs || fs;
   const tools = resolveToolPaths(deps);
@@ -1736,7 +1794,25 @@ async function keygenAndCreateSwap(params, deps = {}) {
   }
 
   const generateSolKey = Boolean(params.generateSolKey);
-  const needsPassphrase = role === "alice" || generateSolKey;
+  // A swap made from a posted offer: the key file the offer folder holds (see makeOfferKey). Only Bob's, never with a second key, and only a plain file of its own.
+  let offerKey = null;
+  if (params.offerKey !== undefined && params.offerKey !== null) {
+    if (role !== "bob") throw solError("An offer's key belongs to the person who gives SOL or USDC", { status: 400 });
+    if (generateSolKey) throw solError("A swap made from an offer uses the offer's key; it cannot also make a new one", { status: 400 });
+    const ok = params.offerKey;
+    if (typeof ok !== "object" || typeof ok.keyFile !== "string" || !path.isAbsolute(ok.keyFile) || path.basename(ok.keyFile) !== OFFER_KEY_FILE || typeof ok.pubkey !== "string") {
+      throw solError("The offer's key is not usable", { status: 400 });
+    }
+    let kst;
+    try {
+      kst = fsMod.lstatSync(ok.keyFile);
+    } catch {
+      throw solError("The offer's key file is missing; the swap was not made", { status: 409 });
+    }
+    if (!kst.isFile() || kst.isSymbolicLink()) throw solError("The offer's key file is not a plain file; the swap was not made", { status: 409 });
+    offerKey = { keyFile: ok.keyFile, pubkey: validateSolPartyPubkey(ok.pubkey, "offer key", policy) };
+  }
+  const needsPassphrase = role === "alice" || generateSolKey || offerKey !== null;
 
   if (typeof deps.beforeCreate === "function") {
     await deps.beforeCreate({ swapId: stem, role, profile: policy.profile, asset: policy.asset, needsPassphrase });
@@ -1767,59 +1843,14 @@ async function keygenAndCreateSwap(params, deps = {}) {
 
   try {
     if (generateSolKey) {
-      const kgRes = await execTool(
-        tools.nodePath,
-        [tools.liveJsPath, "keygen", "--stdout"],
-        { toolKind: "liveJs", cwd: realDir },
-        deps
-      );
-      let kgJson;
-      let kgBuf;
-      try {
-        kgJson = parseJsonToolOutput(kgRes, "live.js keygen");
-        if (!kgJson || typeof kgJson.address !== "string" || typeof kgJson.seedHex !== "string") {
-          throw solError("live.js keygen returned unexpected shape", { status: 500 });
-        }
-        generatedPubkey = validateSolPartyPubkey(kgJson.address, "generated Solana pubkey", policy);
-
-        tmpSecDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "noid-sol-create-"));
-        if (typeof fsMod.chmodSync === "function") fsMod.chmodSync(tmpSecDir, 0o700);
-        tmpSolKeyFile = path.join(tmpSecDir, "solkey.json");
-
-        kgBuf = Buffer.from(JSON.stringify({ address: kgJson.address, seedHex: kgJson.seedHex }) + "\n", "utf8");
-        kgJson.seedHex = "";
-
-        const skArgs = [
-          "sol",
-          "solkey",
-          "new",
-          "--out",
-          tmpSolKeyFile,
-          "--pubkey",
-          generatedPubkey,
-          "--seed-stdin",
-          "--passphrase-env",
-          "SWAP_PASSPHRASE",
-        ];
-        if (deps.fastKdf === true) skArgs.push("--fast-kdf");
-
-        const skRes = await execTool(
-          tools.swapCliPath,
-          skArgs,
-          {
-            toolKind: "swapCli",
-            passphrase,
-            noidSwapHome: deps.noidSwapHome,
-            cwd: realDir,
-            stdinBuf: kgBuf,
-          },
-          deps
-        );
-        parseJsonToolOutput(skRes, "swap-cli sol solkey new", { secrets: [passphrase] });
-      } finally {
-        if (kgBuf) kgBuf.fill(0);
-        if (kgJson && typeof kgJson === "object") kgJson.seedHex = "";
-      }
+      tmpSecDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "noid-sol-create-"));
+      if (typeof fsMod.chmodSync === "function") fsMod.chmodSync(tmpSecDir, 0o700);
+      tmpSolKeyFile = path.join(tmpSecDir, "solkey.json");
+      generatedPubkey = await sealFreshSolKey({ outFile: tmpSolKeyFile, cwd: realDir, passphrase, policy, deps, tools });
+    } else if (offerKey) {
+      // Bob's swap from a posted offer: the key was made and sealed when the offer was prepared (makeOfferKey), under the passphrase of this swap's name.
+      // It is read by `new-bob --sol-key` and never written, moved or deleted here: it stays in its offer folder.
+      generatedPubkey = offerKey.pubkey;
     }
 
     if (role === "alice") {
@@ -1985,8 +2016,8 @@ async function keygenAndCreateSwap(params, deps = {}) {
     ];
     if (aliceReceiver) args.push("--alice-receiver", aliceReceiver);
     if (timelockStr !== null) args.push("--timelock", timelockStr);
-    if (tmpSolKeyFile) {
-      args.push("--sol-key", tmpSolKeyFile, "--passphrase-env", "SWAP_PASSPHRASE");
+    if (tmpSolKeyFile || offerKey) {
+      args.push("--sol-key", offerKey ? offerKey.keyFile : tmpSolKeyFile, "--passphrase-env", "SWAP_PASSPHRASE");
       if (deps.fastKdf === true) args.push("--fast-kdf");
     }
 
@@ -2001,7 +2032,7 @@ async function keygenAndCreateSwap(params, deps = {}) {
     return { ok: true, swap, cli: secrets.redactDeep(cliOut) };
   } finally {
     for (const f of [tmpSolKeyFile, tmpBundleFile]) {
-      if (f) {
+      if (f && !(offerKey && f === offerKey.keyFile)) { // an offer's key file is never removed here
         try { if (fsMod.existsSync(f)) fsMod.unlinkSync(f); } catch { /* ignore */ }
       }
     }
@@ -3361,6 +3392,7 @@ function createSolOps(deps = {}) {
       return readSolSwapPublic(p, { fs: deps.fs });
     },
     keygenAndCreateSwap: (params) => keygenAndCreateSwap(withSolDir(params), deps),
+    makeOfferKey: (params) => makeOfferKey(withSolDir(params), deps),
     runSolIntentSet: (params) => runSolIntentSet(withSolDir(params), deps),
     runSolIntentClear: (params) => runSolIntentClear(withSolDir(params), deps),
     runSolSelftest: (params) => runSolSelftest(withSolDir(params), deps),
@@ -3411,6 +3443,8 @@ module.exports = {
   listSolAtStake,
   getCapabilities,
   keygenAndCreateSwap,
+  makeOfferKey,
+  OFFER_KEY_FILE,
   runSolIntentSet,
   runSolIntentClear,
   runSolSelftest,

@@ -4,8 +4,10 @@
 // No relay is opened: `offerPublisher` is a stub.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
+const { PassThrough } = require("node:stream");
 
 const op = require("../lib/offerpost");
 const so = require("../lib/soloffer");
@@ -20,7 +22,65 @@ const solEd25519 = require(path.join(REPO, "sol", "src", "ed25519.js"));
 const PROGRAM = "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW";
 const BOB_SOL = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x55)).publicKey32);
 const ALICE_SOL = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x31)).publicKey32);
-const PREPARE = (over = {}) => ({ asset: "SOL", noid_amount: "10", amount: "0.5", bob_noid: BOB_NOID, bob_sol: BOB_SOL, ...over });
+const PREPARE = (over = {}) => ({ asset: "SOL", noid_amount: "10", amount: "0.5", bob_noid: BOB_NOID, ...over });
+const PASS = "offer-routes-passphrase-0001";
+
+function makeFakeSpawnChild({ code = 0, stdout = "", stderr = "" } = {}) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {};
+  queueMicrotask(() => {
+    if (stdout) child.stdout.write(Buffer.from(stdout, "utf8"));
+    if (stderr) child.stderr.write(Buffer.from(stderr, "utf8"));
+    child.stdout.end();
+    child.stderr.end();
+    child.emit("exit", code, null);
+    child.emit("close", code, null);
+  });
+  return child;
+}
+
+/**
+ * The Solana CLI as a mock (the two tools the key and the swap file need): `live.js keygen` answers the one address of these tests, `swap-cli sol solkey new --out` writes a sealed-looking
+ * key file, and `swap-cli sol new-bob` writes a Bob swap file for the offer. `log` records every call (the passphrase only as present or absent, and its value for the checks).
+ */
+function mockSol(log, over = {}) {
+  const swapFileOf = (out) => {
+    const j = bobSwapFile("created");
+    j.sol_key = { pubkey: BOB_SOL, sealed: { ct: "KEY_CT_MUST_NOT_LEAK" } };
+    fs.writeFileSync(out, JSON.stringify(j), "utf8");
+  };
+  const run = (kind, bin, args, opts) => {
+    log.push({ kind, bin: path.basename(bin), args: [...args], pass: opts && opts.env ? opts.env.SWAP_PASSPHRASE : undefined, cwd: opts && opts.cwd });
+    if (args.includes("keygen")) return { code: over.keygenFails ? 1 : 0, stdout: JSON.stringify({ address: BOB_SOL, seedHex: "11".repeat(32) }) };
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "new") {
+      fs.writeFileSync(args[args.indexOf("--out") + 1], JSON.stringify({ version: 1, pubkey: BOB_SOL, sealed: { ct: "SEALED_KEY_BYTES" } }) + "\n", { flag: "wx", mode: 0o600 });
+      return { code: 0, stdout: JSON.stringify({ pubkey: BOB_SOL }) };
+    }
+    if (args[0] === "sol" && args[1] === "new-bob") {
+      swapFileOf(args[args.indexOf("--out") + 1]);
+      return { code: 0, stdout: JSON.stringify({ role: "bob", sol_key_attached: args.includes("--sol-key") }) };
+    }
+    return { code: 1, stderr: `unexpected ${args.join(" ")}` };
+  };
+  return {
+    execFile: (bin, args, opts, cb) => {
+      const r = run("execFile", bin, args, opts);
+      if (r.code !== 0) return cb(new Error(r.stderr || "failed"));
+      cb(null, r.stdout, "");
+    },
+    spawn: (bin, args, opts) => {
+      const r = run("spawn", bin, args, opts);
+      return makeFakeSpawnChild(r);
+    },
+    getPassphrase: async (ctx) => (log.push({ kind: "passphrase", ctx: { swapId: ctx && ctx.swapId, action: ctx && ctx.action } }), PASS),
+    fastKdf: true,
+    swapCliPath: "/bin/echo",
+    liveJsPath: "/bin/echo",
+  };
+}
 
 function stub(over = {}) {
   const sent = [];
@@ -70,9 +130,10 @@ function writeBobSwap(env, name, phase) {
 
 test("routes: prepare builds the offer, the preview sends nothing, the post needs its digest, the list and the payload carry no key and no code, withdraw sends closed and the deletion", async () => {
   const env = makeEnv();
+  const log = [];
   try {
     const pub = stub();
-    const { api } = await env.start({ offerPublisher: pub });
+    const { api } = await env.start({ offerPublisher: pub, sol: mockSol(log) });
     let r = await api("POST", "/api/sol/offer/prepare", PREPARE());
     assert.equal(r.status, 200, JSON.stringify(r.body));
     const id = r.body.offer.offer;
@@ -81,6 +142,17 @@ test("routes: prepare builds the offer, the preview sends nothing, the post need
     assert.equal(pub.sent.length, 0, "preparing sends nothing");
     assert.equal(fs.existsSync(path.join(env.dataDir, "sol-offers", id, "offer.json")), true, "a folder of its own, outside the Solana swap folder");
     assert.equal(fs.existsSync(path.join(env.dataDir, "sol-offers", id, op.FILE)), false, "no posting key before the post");
+    // the offer's own Solana key: made by the program, sealed in the offer's folder under the vault passphrase of the name the swap will have; the page named no address
+    assert.equal(r.body.offer.bob_sol, BOB_SOL);
+    assert.equal(r.body.offer.swap_name, `offer-${id.slice(0, 12)}`);
+    assert.equal(r.body.offer.key_ready, true);
+    assert.equal(fs.readFileSync(path.join(env.dataDir, "sol-offers", id, "sol-key.json"), "utf8").includes("SEALED_KEY_BYTES"), true);
+    assert.equal(log.find((x) => x.kind === "passphrase").ctx.swapId, r.body.offer.swap_name);
+    const seal = log.find((x) => x.args && x.args[2] === "new");
+    assert.equal(seal.pass, PASS, "the passphrase goes by environment");
+    assert.ok(!seal.args.includes(PASS) && !log.some((x) => x.args && x.args.some((a) => String(a).includes(PASS))), "never in an argument");
+    assert.equal(seal.cwd, path.join(env.dataDir, "sol-offers", id));
+    assert.equal(seal.args[seal.args.indexOf("--out") + 1], path.join(env.dataDir, "sol-offers", id, "sol-key.json"));
 
     r = await api("POST", "/api/sol/offer/preview", { offer: id, note: "  hello  ", mark_taken: true });
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -110,6 +182,7 @@ test("routes: prepare builds the offer, the preview sends nothing, the post need
     assert.equal(list.body.offers[0].posted.status, "open");
     assert.ok(!list.text.includes(st.secret), "the key is never in the page's payload");
     assert.ok(!list.text.includes("no1dinv1:"), "nor the code");
+    assert.ok(!list.text.includes("SEALED_KEY_BYTES") && !r.text.includes("SEALED_KEY_BYTES"), "nor the key");
 
     r = await api("POST", "/api/sol/offer/status", { offer: id, status: "closed", withdraw: true, d: list.body.offers[0].posted.d });
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -128,11 +201,12 @@ test("routes: prepare builds the offer, the preview sends nothing, the post need
 
 test("routes: only the offer's own fields are taken, a code or a token or a program is never taken, bad ids and bad types are refused, and nothing is sent", async () => {
   const env = makeEnv();
+  const log = [];
   try {
     const pub = stub();
-    const { api } = await env.start({ offerPublisher: pub });
+    const { api } = await env.start({ offerPublisher: pub, sol: mockSol(log) });
     const code = solInv.encodeSolInvite(solInv.buildSolInvitation({ network: "mainnet", asset: "SOL", mint: null, program: PROGRAM, contract_version: 2, noid_micronoid: "10000000", sol_amount_units: "500000000", bob_noid: BOB_NOID, bob_sol: BOB_SOL }));
-    for (const extra of [{ code }, { mint: "x" }, { program: PROGRAM }, { network: "devnet" }, { profile: "sol-mainnet" }, { swap: "a".repeat(32) }]) {
+    for (const extra of [{ code }, { mint: "x" }, { program: PROGRAM }, { network: "devnet" }, { profile: "sol-mainnet" }, { swap: "a".repeat(32) }, { bob_sol: BOB_SOL }]) {
       const r = await api("POST", "/api/sol/offer/prepare", { ...PREPARE(), ...extra });
       assert.equal(r.status, 400, JSON.stringify(extra));
     }
@@ -143,9 +217,8 @@ test("routes: only the offer's own fields are taken, a code or a token or a prog
     assert.equal(r.status, 422);
     r = await api("POST", "/api/sol/offer/prepare", PREPARE({ noid_amount: "500.000001" }));
     assert.equal(r.status, 422);
-    r = await api("POST", "/api/sol/offer/prepare", PREPARE({ bob_sol: "nope" }));
-    assert.equal(r.status, 422);
     assert.equal(fs.existsSync(path.join(env.dataDir, "sol-offers")) ? fs.readdirSync(path.join(env.dataDir, "sol-offers")).length : 0, 0, "a refused offer leaves nothing");
+    assert.equal(log.filter((x) => x.args).length, 0, "and makes no key");
     // a code is not an offer id, and the preview, the post and the status take no code
     const own = {
       preview: { note: "", mark_taken: false },
@@ -184,9 +257,10 @@ test("routes: only the offer's own fields are taken, a code or a token or a prog
 
 test("routes: the pause notice stops a new offer and a new post, never a withdrawal; a relay failure is the offer's own state (200 with the error)", async () => {
   const env = makeEnv();
+  const log = [];
   try {
     const down = stub({ fail: true });
-    const { api } = await env.start({ offerPublisher: down });
+    const { api } = await env.start({ offerPublisher: down, sol: mockSol(log) });
     const id = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer.offer;
     const pv = (await api("POST", "/api/sol/offer/preview", { offer: id, note: "", mark_taken: false })).body.preview;
     const post = { offer: id, note: "", mark_taken: false, digest: pv.digest };
@@ -216,9 +290,10 @@ test("routes: the pause notice stops a new offer and a new post, never a withdra
 
 test("routes: the Ethereum offer routes are unchanged (a Solana offer id is not a swap), and the list is empty before any offer", async () => {
   const env = makeEnv();
+  const log = [];
   try {
     const pub = stub();
-    const { api } = await env.start({ offerPublisher: pub });
+    const { api } = await env.start({ offerPublisher: pub, sol: mockSol(log) });
     assert.deepEqual((await api("GET", "/api/sol/offers")).body, { ok: true, offers: [] });
     const id = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer.offer;
     for (const route of ["preview", "post", "status"]) {
@@ -233,9 +308,10 @@ test("routes: the Ethereum offer routes are unchanged (a Solana offer id is not 
 
 test("timer: 'taken' is sent by itself once a Bob swap of this program with exactly the offer's terms shows the other person's NOID funded, and not before", async () => {
   const env = makeEnv();
+  const log = [];
   try {
     const pub = stub();
-    const { api } = await env.start({ offerPublisher: pub, timerMs: 40 });
+    const { api } = await env.start({ offerPublisher: pub, timerMs: 40, sol: mockSol(log) });
     const id = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer.offer;
     const pv = (await api("POST", "/api/sol/offer/preview", { offer: id, note: "", mark_taken: true })).body.preview;
     assert.equal((await api("POST", "/api/sol/offer/post", { offer: id, note: "", mark_taken: true, digest: pv.digest })).status, 200);
@@ -255,9 +331,10 @@ test("timer: 'taken' is sent by itself once a Bob swap of this program with exac
 
 test("taking a posted Solana offer still works: the code in the note is read by POST /api/invitation/parse as a Solana mainnet invitation with the poster's terms", async () => {
   const env = makeEnv();
+  const log = [];
   try {
     const pub = stub();
-    const { api } = await env.start({ offerPublisher: pub });
+    const { api } = await env.start({ offerPublisher: pub, sol: mockSol(log) });
     const id = (await api("POST", "/api/sol/offer/prepare", PREPARE({ asset: "USDC", amount: "100" }))).body.offer.offer;
     const pv = (await api("POST", "/api/sol/offer/preview", { offer: id, note: "", mark_taken: true })).body.preview;
     await api("POST", "/api/sol/offer/post", { offer: id, note: "", mark_taken: true, digest: pv.digest });
@@ -275,6 +352,148 @@ test("taking a posted Solana offer still works: the code in the note is read by 
     assert.equal(r.body.fields.noid_amount, "10");
     assert.equal(r.body.canonicalCode, invite);
     assert.equal(r.body.mainnetBlocked, false);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+// ------------------------------------------------------------------------------------------------ the seller's key and the swap made from the offer
+test("a locked vault: no key and no folder are made, and the answer says why", async () => {
+  const env = makeEnv();
+  const log = [];
+  try {
+    const { api } = await env.start({ offerPublisher: stub(), sol: mockSol(log) });
+    const was = env.program.vault.ready;
+    env.program.vault.ready = () => ({ ok: false, why: "The vault is locked. Unlock the vault before creating Solana swaps." });
+    const r = await api("POST", "/api/sol/offer/prepare", PREPARE());
+    assert.equal(r.status, 409);
+    assert.match(r.body.error, /vault is locked/);
+    assert.equal(log.filter((x) => x.args).length, 0, "no tool ran");
+    const root = path.join(env.dataDir, "sol-offers");
+    assert.deepEqual(fs.existsSync(root) ? fs.readdirSync(root) : [], [], "no folder");
+    env.program.vault.ready = was;
+    assert.equal((await api("POST", "/api/sol/offer/prepare", PREPARE())).status, 200);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("a swap made from the offer: its name, terms and sealed key come from the offer's folder; new-bob gets the key file and the passphrase of the same name; the key stays where it is", async () => {
+  const env = makeEnv();
+  const log = [];
+  try {
+    const { api } = await env.start({ offerPublisher: stub(), sol: mockSol(log) });
+    const o = (await api("POST", "/api/sol/offer/prepare", PREPARE({ amount: "0.5" }))).body.offer;
+    const keyFile = path.join(env.dataDir, "sol-offers", o.offer, "sol-key.json");
+    const keyBytes = fs.readFileSync(keyFile);
+    const bundle = { version: 1, chain: "solana", from: "the other person" };
+    const create = (body) => api("POST", "/api/sol/swaps/create", body);
+    // what the offer fixes cannot be named by the page; the side is Bob's; the other person's file is needed; an unknown offer is a 404
+    for (const extra of [{ id: "other" }, { bob_sender: ALICE_SOL }, { bobSender: ALICE_SOL }, { asset: "usdc" }, { noid_amount: "1" }, { sol_amount: "1" }, { sol_amount_units: "1" }, { amount_micronoid: "1" }, { bob_noid: BOB_NOID }, { profile: "sol-devnet" }, { program_id: PROGRAM }, { generate_sol_key: true }, { h_create: 5 }]) {
+      assert.equal((await create({ offer: o.offer, role: "bob", bundle, ...extra })).status, 400, JSON.stringify(extra));
+    }
+    assert.equal((await create({ offer: o.offer, role: "alice", bundle })).status, 400);
+    assert.equal((await create({ offer: "0".repeat(32), role: "bob", bundle })).status, 404);
+    assert.equal((await create({ offer: "nope", role: "bob", bundle })).status, 400);
+    assert.equal((await create({ offer: o.offer, role: "bob" })).status, 400, "the other person's file is required");
+    assert.equal(log.filter((x) => x.args && x.args[1] === "new-bob").length, 0, "nothing ran for any refusal");
+
+    const r = await create({ offer: o.offer, role: "bob", bundle });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.swap.id, o.swap_name);
+    assert.equal(r.body.swap.hasSolKey, true);
+    const nb = log.find((x) => x.args && x.args[1] === "new-bob");
+    const arg = (name) => nb.args[nb.args.indexOf(name) + 1];
+    assert.equal(arg("--sol-key"), keyFile, "the key file of the offer's folder, not a copy");
+    assert.ok(nb.args.includes("--passphrase-env") && arg("--passphrase-env") === "SWAP_PASSPHRASE");
+    assert.equal(nb.pass, PASS);
+    assert.ok(!nb.args.some((a) => String(a).includes(PASS)));
+    assert.equal(arg("--profile"), "sol-mainnet");
+    assert.equal(arg("--asset"), "sol");
+    assert.equal(arg("--program-id"), PROGRAM);
+    assert.equal(arg("--bob-sender"), BOB_SOL);
+    assert.equal(arg("--bob-noid"), BOB_NOID);
+    assert.equal(arg("--sol-amount-units"), "500000000");
+    assert.equal(arg("--amount-micronoid"), "10000000");
+    assert.equal(arg("--out"), path.join(env.dataDir, "sol", `${o.swap_name}.sol.json`));
+    assert.equal(log.filter((x) => x.args && x.args.includes("keygen")).length, 1, "the one key was made when the offer was prepared, none for the swap");
+    const names = log.filter((x) => x.kind === "passphrase").map((x) => x.ctx.swapId);
+    assert.ok(names.length >= 2 && names.every((n) => n === o.swap_name), "the key was sealed and is opened under the passphrase of one name");
+    assert.deepEqual(fs.readFileSync(keyFile), keyBytes, "the offer's key file is untouched");
+    assert.ok(fs.existsSync(path.join(env.dataDir, "sol-offers", o.offer, "offer.json")));
+    // one swap per offer: the name is taken
+    const again = await create({ offer: o.offer, role: "bob", bundle });
+    assert.equal(again.status, 409);
+    assert.deepEqual(fs.readFileSync(keyFile), keyBytes);
+    // and the ordinary create of a typed address still works as before (no offer, no key file)
+    assert.equal(log.filter((x) => x.args && x.args[1] === "new-bob" && x.args.includes("--sol-key")).length, 1);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("a missing or replaced key file stops the swap before anything runs; the swap file is not made", async () => {
+  const env = makeEnv();
+  const log = [];
+  try {
+    const { api } = await env.start({ offerPublisher: stub(), sol: mockSol(log) });
+    const o = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer;
+    const keyFile = path.join(env.dataDir, "sol-offers", o.offer, "sol-key.json");
+    const kept = fs.readFileSync(keyFile);
+    fs.unlinkSync(keyFile);
+    const r = await api("POST", "/api/sol/swaps/create", { offer: o.offer, role: "bob", bundle: { version: 1 } });
+    assert.equal(r.status, 409);
+    assert.match(r.body.error, /key file is missing/);
+    assert.equal(log.filter((x) => x.args && x.args[1] === "new-bob").length, 0);
+    assert.equal(fs.existsSync(path.join(env.dataDir, "sol", `${o.swap_name}.sol.json`)), false);
+    fs.writeFileSync(keyFile, kept);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Remove this swap and the program's other moves never touch the offers folder: the offer's folder, its key and its files stay byte for byte, and no other source names that folder", async () => {
+  const env = makeEnv();
+  const log = [];
+  try {
+    const sw = env.addSwap({ role: "bob" });
+    const pub = stub();
+    const { api } = await env.start({ offerPublisher: pub, sol: mockSol(log) });
+    const o = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer;
+    const pv = (await api("POST", "/api/sol/offer/preview", { offer: o.offer, note: "", mark_taken: false })).body.preview;
+    assert.equal((await api("POST", "/api/sol/offer/post", { offer: o.offer, note: "", mark_taken: false, digest: pv.digest })).status, 200);
+    const dir = path.join(env.dataDir, "sol-offers", o.offer);
+    const snap = () => fs.readdirSync(dir).sort().map((n) => [n, fs.readFileSync(path.join(dir, n), "utf8")]);
+    const before = snap();
+    assert.deepEqual(before.map((x) => x[0]), ["offer-post.json", "offer.json", "sol-key.json"]);
+    const r = await api("POST", "/api/swap/remove", { swap: sw.id, confirm: true });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(fs.existsSync(sw.dir), false, "the run folder was moved");
+    assert.deepEqual(snap(), before, "the offer's folder is as it was");
+    // an offer's id and a swap made from it are not run folders: the route refuses them and moves nothing
+    for (const id of [o.offer, o.swap_name]) {
+      const x = await api("POST", "/api/swap/remove", { swap: id, confirm: true });
+      assert.ok(x.status === 400 || x.status === 404, `${id}: ${x.status}`);
+    }
+    assert.deepEqual(snap(), before);
+    assert.deepEqual(fs.readdirSync(path.join(env.dataDir, "sol-offers")), [o.offer]);
+    // the withdrawal sends a deletion request to the relays and removes nothing here
+    const d = (await api("GET", "/api/sol/offers")).body.offers[0].posted.d;
+    assert.equal((await api("POST", "/api/sol/offer/status", { offer: o.offer, status: "closed", withdraw: true, d })).status, 200);
+    assert.deepEqual(snap().map((x) => x[0]), ["offer-post.json", "offer.json", "sol-key.json"]);
+    assert.equal(snap().find((x) => x[0] === "sol-key.json")[1], before.find((x) => x[0] === "sol-key.json")[1]);
+    // no source file of the program names the folder except the offer module and the one line that gives it its place
+    const hits = [];
+    for (const dirName of ["ui/app/lib", "ui/app", "desktop/lib", "desktop"]) {
+      const full = path.join(REPO, dirName);
+      for (const f of fs.readdirSync(full)) {
+        if (!f.endsWith(".js")) continue;
+        const text = fs.readFileSync(path.join(full, f), "utf8");
+        if (text.includes("sol-offers")) hits.push(`${dirName}/${f}`);
+      }
+    }
+    assert.deepEqual(hits.sort(), ["ui/app/lib/soloffer.js", "ui/app/server.js"]);
+    assert.equal((fs.readFileSync(path.join(REPO, "ui/app/server.js"), "utf8").replace(/^\s*\/\/.*$/gm, "").match(/sol-offers/g) || []).length, 1, "one line of code");
   } finally {
     await env.cleanup();
   }

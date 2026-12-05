@@ -121,6 +121,7 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "timelock",
     "generate_sol_key",
     "generateSolKey",
+    "offer",
     "bundle",
     "bundle_id",
     "bundleId",
@@ -471,6 +472,39 @@ function createSolRoutes(opts = {}) {
     return null;
   }
 
+  // The fields a swap made from a posted offer takes from the offer itself: a caller may not name them (a different amount or address would not be the offer's swap).
+  const OFFER_OWN_FIELDS = [
+    "id", "profile", "asset", "program_id", "programId", "bob_sender", "bobSender", "alice_noid", "aliceNoid", "bob_noid", "bobNoid", "amount_micronoid", "amountMicronoid",
+    "noid_amount", "noidAmount", "sol_amount_units", "solAmountUnits", "sol_amount", "solAmount", "fee_estimate", "feeEstimate", "h_create", "hCreate", "generate_sol_key", "generateSolKey",
+  ];
+  /** Bob's swap file from one of his own posted offers (0.4.1): the name, the terms, the Solana address and the sealed key all come from the offer's folder. */
+  async function createFromOffer(body, bundleVal) {
+    const offers = opts.offerKeys;
+    if (!offers || typeof offers.keyFor !== "function") throw httpError(409, "Offers are not available here.");
+    const offerId = reqString(body.offer, "offer");
+    if (reqString(body.role, "role") !== "bob") throw httpError(400, "A swap made from an offer is Bob's: the person who gives SOL or USDC.");
+    for (const k of OFFER_OWN_FIELDS) if (body[k] !== undefined) throw httpError(400, `A swap made from an offer takes its ${k} from the offer.`);
+    const k = offers.keyFor(offerId);
+    return ops.keygenAndCreateSwap({
+      id: k.swapId,
+      role: "bob",
+      profile: "sol-mainnet",
+      asset: k.asset.toLowerCase(),
+      programId: k.program,
+      bobSender: k.pubkey,
+      bobNoid: k.bobNoid,
+      amountMicronoid: k.noidMicronoid,
+      solAmountUnits: k.solAmountUnits,
+      aliceReceiver: optString(pickAlias(body, "alice_receiver", "aliceReceiver"), "alice_receiver"),
+      timelock: optIntOrNumericStr(body.timelock, "timelock"),
+      offerKey: { keyFile: k.keyFile, pubkey: k.pubkey },
+      bundle: bundleVal,
+      bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
+      noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+      allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+    });
+  }
+
   async function dispatchPost(pathname, body) {
     if (!Object.prototype.hasOwnProperty.call(ROUTE_ALLOWLISTS, pathname)) {
       return null;
@@ -543,6 +577,7 @@ function createSolRoutes(opts = {}) {
         ) {
           throw httpError(400, "bundle must be a JSON object or JSON string");
         }
+        if (body.offer !== undefined) return { status: 200, body: await createFromOffer(body, bundleVal) };
         const res = await ops.keygenAndCreateSwap({
           id: reqString(body.id, "id"),
           role: reqString(body.role, "role"),

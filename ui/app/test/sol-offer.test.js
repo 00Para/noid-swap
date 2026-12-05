@@ -29,7 +29,7 @@ const PROGRAM = "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const USDT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
-const FIELDS = (over = {}) => ({ asset: "SOL", noid_amount: "10", amount: "0.5", bob_noid: BOB_NOID, bob_sol: BOB_SOL, ...over });
+const FIELDS = (over = {}) => ({ asset: "SOL", noid_amount: "10", amount: "0.5", bob_noid: BOB_NOID, ...over });
 function tmpRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "no1d-soloffer-"));
 }
@@ -43,12 +43,27 @@ function stub(over = {}) {
   fn.sent = sent;
   return fn;
 }
+/** What lib/sol-ops.js makeOfferKey does, without a CLI: a sealed-looking key file in the offer's folder, and the one fixed address. `keys` records each call. */
+function fakeKeys(over = {}) {
+  const keys = [];
+  const makeKey = async ({ id, dir, swapId }) => {
+    keys.push({ id, dir, swapId });
+    if (over.fail) throw over.fail;
+    if (over.partial) fs.writeFileSync(path.join(dir, so.KEY_FILE), '{"sealed":"x"}\n', { flag: "wx", mode: 0o600 });
+    if (over.failAfterKey) throw over.failAfterKey;
+    fs.writeFileSync(path.join(dir, so.KEY_FILE), JSON.stringify({ version: 1, pubkey: BOB_SOL, sealed: { ct: "SEALED_KEY_BYTES" } }) + "\n", { flag: "wx", mode: 0o600 });
+    return { pubkey: over.pubkey || BOB_SOL, keyFile: path.join(dir, so.KEY_FILE) };
+  };
+  makeKey.keys = keys;
+  return makeKey;
+}
 function make(over = {}) {
   const root = path.join(tmpRoot(), "sol-offers");
   const pub = over.publish || stub();
   const clock = { now: NOW };
-  const store = so.createSolOffers({ rootDir: root, publish: pub, now: () => clock.now, listSwaps: over.listSwaps, makeDir: over.makeDir });
-  return { root, pub, clock, store };
+  const makeKey = over.makeKey || fakeKeys();
+  const store = so.createSolOffers({ rootDir: root, publish: pub, now: () => clock.now, listSwaps: over.listSwaps, makeDir: over.makeDir, makeKey });
+  return { root, pub, clock, store, makeKey };
 }
 /** A canonical mainnet code, built straight with the invitation module (so the tests do not lean on the code under test). */
 function code(over = {}) {
@@ -130,7 +145,7 @@ function crawler(ev, nowSec) {
 const confirmOf = (store, id, o) => store.preview({ offer: id, ...o }).digest;
 
 // ------------------------------------------------------------------------------------------------ the numbers come from the Rust file
-test("the pinned program, the caps and the refund deadlines are the ones in swap-cli/src/sol_params.rs (SOL_MAINNET) and the program's constants", () => {
+test("the pinned program, the caps and the refund deadlines are the ones in swap-cli/src/sol_params.rs (SOL_MAINNET) and the program's constants", async () => {
   const rs = fs.readFileSync(path.join(REPO, "swap-cli", "src", "sol_params.rs"), "utf8");
   const block = /pub const SOL_MAINNET:\s*SolGates\s*=\s*SolGates\s*\{([\s\S]*?)\n\};/.exec(rs);
   assert.ok(block, "SOL_MAINNET is in the file");
@@ -166,7 +181,7 @@ test("the pinned program, the caps and the refund deadlines are the ones in swap
 });
 
 // ------------------------------------------------------------------------------------------------ the terms
-test("terms: a SOL and a USDC mainnet code are accepted, at the caps too", () => {
+test("terms: a SOL and a USDC mainnet code are accepted, at the caps too", async () => {
   for (const c of [code(), code({ asset: "USDC" }), code({ params: { noid_micronoid: "500000000", sol_amount_units: "25000000000" } }), code({ asset: "USDC", params: { noid_micronoid: "500000000", sol_amount_units: "2500000000" } })]) {
     const t = so.solTermsOf(c);
     assert.equal(t.code, c);
@@ -178,7 +193,7 @@ test("terms: a SOL and a USDC mainnet code are accepted, at the caps too", () =>
   assert.equal(t.fields.sol_amount, "25");
 });
 
-test("terms refuse: an Ethereum code, a test network, USDT, a wrong program, a wrong mint, over-cap amounts, a damaged or not canonical code, anything that is not a code", () => {
+test("terms refuse: an Ethereum code, a test network, USDT, a wrong program, a wrong mint, over-cap amounts, a damaged or not canonical code, anything that is not a code", async () => {
   const eth = ethInv.encodeCode(makeSettings({ role: "bob", profile: "production", chain_id: 1, contract: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70", amount_micronoid: "20000000000", amount_wei: "1000000000000000000", alice_noid: null, alice_eth: null, bob_eth: null }), BOB_ETH);
   const devnet = solInv.encodeSolInvite(solInv.buildSolInvitation({ network: "devnet", asset: "SOL", mint: null, program: PROGRAM.replace("28uX", "28uY") === PROGRAM ? OTHER_SOL : OTHER_SOL, contract_version: 2, noid_micronoid: "10000000", sol_amount_units: "100000000", bob_noid: BOB_NOID, bob_sol: BOB_SOL }));
   const localnet = solInv.encodeSolInvite(solInv.buildSolInvitation({ network: "localnet", asset: "USDC", mint: solInv.DEVNET_USDC_MINT_B58, program: OTHER_SOL, contract_version: 2, noid_micronoid: "10000000", sol_amount_units: "1000000", bob_noid: BOB_NOID, bob_sol: BOB_SOL }));
@@ -224,9 +239,9 @@ test("terms refuse: an Ethereum code, a test network, USDT, a wrong program, a w
 });
 
 // ------------------------------------------------------------------------------------------------ prepare
-test("prepare builds the code itself, from the person's fields only, and sends nothing", () => {
+test("prepare builds the code itself, from the person's fields only, and sends nothing", async () => {
   const { store, pub, root } = make();
-  const v = store.prepare(FIELDS());
+  const v = await store.prepare(FIELDS());
   assert.match(v.offer, /^[0-9a-f]{32}$/);
   assert.equal(v.asset, "SOL");
   assert.equal(v.noid_amount, "10");
@@ -239,75 +254,73 @@ test("prepare builds the code itself, from the person's fields only, and sends n
   assert.deepEqual(Object.keys(rec).sort(), ["code", "created_at", "id", "v"]);
   assert.ok(!JSON.stringify(v).includes("no1dinv1:"), "the page's view never carries the code");
   if (process.platform !== "win32") assert.equal(fs.statSync(path.join(root, v.offer, "offer.json")).mode & 0o077, 0, "owner only");
-  const u = store.prepare(FIELDS({ asset: "usdc", noid_amount: " 25.5 ", amount: "100.25" }));
+  const u = await store.prepare(FIELDS({ asset: "usdc", noid_amount: " 25.5 ", amount: "100.25" }));
   assert.equal(u.asset, "USDC");
   assert.equal(u.amount, "100.25");
   assert.equal(solInv.decodeSolInvite(JSON.parse(fs.readFileSync(path.join(root, u.offer, "offer.json"), "utf8")).code).invite.mint, USDC);
   // the same fields again, before anything was posted: the same offer
-  assert.equal(store.prepare(FIELDS()).offer, v.offer);
+  assert.equal((await store.prepare(FIELDS())).offer, v.offer);
   assert.equal(store.list().length, 2);
 });
 
-test("prepare refuses what the release does not post: USDT, no coin, a token or program or network or code of the caller, odd numbers, over-cap amounts, bad addresses", () => {
+test("prepare refuses what the release does not post: USDT, no coin, a token or program or network or code of the caller, odd numbers, over-cap amounts, bad addresses", async () => {
   const { store, root } = make();
-  const bad = (fields, status, re) => assert.throws(() => store.prepare(fields), (e) => e instanceof op.OfferPostError && e.status === status && re.test(e.message), JSON.stringify(fields).slice(0, 120));
-  bad(FIELDS({ asset: "USDT" }), 422, /USDT on Solana is not offered/);
-  bad(FIELDS({ asset: "usdt" }), 422, /USDT on Solana is not offered/);
-  bad(FIELDS({ asset: "ETH" }), 422, /Choose SOL or USDC/);
-  bad(FIELDS({ asset: "" }), 422, /Choose SOL or USDC/);
-  bad(FIELDS({ asset: undefined }), 422, /Choose SOL or USDC/);
+  const bad = (fields, status, re) => assert.rejects(async () => store.prepare(fields), (e) => e instanceof op.OfferPostError && e.status === status && re.test(e.message), JSON.stringify(fields).slice(0, 120));
+  await bad(FIELDS({ asset: "USDT" }), 422, /USDT on Solana is not offered/);
+  await bad(FIELDS({ asset: "usdt" }), 422, /USDT on Solana is not offered/);
+  await bad(FIELDS({ asset: "ETH" }), 422, /Choose SOL or USDC/);
+  await bad(FIELDS({ asset: "" }), 422, /Choose SOL or USDC/);
+  await bad(FIELDS({ asset: undefined }), 422, /Choose SOL or USDC/);
   for (const extra of [{ mint: USDT }, { program: PROGRAM }, { network: "devnet" }, { code: code() }, { profile: "sol-mainnet" }, { bob_sender: BOB_SOL }, { __proto__: null, x: 1 }]) bad({ ...FIELDS(), ...extra }, 400, /takes the coin/);
-  bad(JSON.parse('{"asset":"SOL","noid_amount":"1","amount":"0.1","bob_noid":"x","bob_sol":"y","__proto__":{"a":1}}'), 400, /takes the coin/);
-  bad(null, 400, /plain object/);
-  bad([], 400, /plain object/);
-  bad(FIELDS({ noid_amount: "0" }), 422, /more than zero/);
-  bad(FIELDS({ noid_amount: "-1" }), 422, /plain number/);
-  bad(FIELDS({ noid_amount: "1e3" }), 422, /plain number/);
-  bad(FIELDS({ noid_amount: "1,5" }), 422, /plain number/);
-  bad(FIELDS({ noid_amount: "0x10" }), 422, /plain number/);
-  bad(FIELDS({ noid_amount: "1.1234567" }), 422, /more than 6 decimal/);
-  bad(FIELDS({ noid_amount: 10 }), 400, /written as text/);
-  bad(FIELDS({ amount: "0.0000000001" }), 422, /more than 9 decimal/);
-  bad(FIELDS({ asset: "USDC", amount: "1.0000001" }), 422, /more than 6 decimal/);
-  bad(FIELDS({ noid_amount: "500.000001" }), 422, /NOID/);
-  bad(FIELDS({ noid_amount: "0.009999" }), 422, /dust|minimum/i);
-  bad(FIELDS({ amount: "25.000000001" }), 422, /cap/);
-  bad(FIELDS({ amount: "0.0008" }), 422, /rent/i);
-  bad(FIELDS({ asset: "USDC", amount: "2500.000001" }), 422, /cap/);
-  bad(FIELDS({ bob_noid: "o1notanaddress" }), 422, /./);
-  bad(FIELDS({ bob_noid: BOB_ETH }), 422, /./);
-  bad(FIELDS({ bob_sol: "not a key" }), 422, /./);
-  bad(FIELDS({ bob_sol: PROGRAM }), 422, /./);
-  bad(FIELDS({ bob_sol: USDC }), 422, /./);
-  bad(FIELDS({ bob_sol: BOB_ETH }), 422, /./);
+  await bad(JSON.parse('{"asset":"SOL","noid_amount":"1","amount":"0.1","bob_noid":"x","bob_sol":"y","__proto__":{"a":1}}'), 400, /takes the coin/);
+  await bad(null, 400, /plain object/);
+  await bad([], 400, /plain object/);
+  await bad(FIELDS({ noid_amount: "0" }), 422, /more than zero/);
+  await bad(FIELDS({ noid_amount: "-1" }), 422, /plain number/);
+  await bad(FIELDS({ noid_amount: "1e3" }), 422, /plain number/);
+  await bad(FIELDS({ noid_amount: "1,5" }), 422, /plain number/);
+  await bad(FIELDS({ noid_amount: "0x10" }), 422, /plain number/);
+  await bad(FIELDS({ noid_amount: "1.1234567" }), 422, /more than 6 decimal/);
+  await bad(FIELDS({ noid_amount: 10 }), 400, /written as text/);
+  await bad(FIELDS({ amount: "0.0000000001" }), 422, /more than 9 decimal/);
+  await bad(FIELDS({ asset: "USDC", amount: "1.0000001" }), 422, /more than 6 decimal/);
+  await bad(FIELDS({ noid_amount: "500.000001" }), 422, /NOID/);
+  await bad(FIELDS({ noid_amount: "0.009999" }), 422, /dust|minimum/i);
+  await bad(FIELDS({ amount: "25.000000001" }), 422, /cap/);
+  await bad(FIELDS({ amount: "0.0008" }), 422, /rent/i);
+  await bad(FIELDS({ asset: "USDC", amount: "2500.000001" }), 422, /cap/);
+  await bad(FIELDS({ bob_noid: "o1notanaddress" }), 422, /./);
+  await bad(FIELDS({ bob_noid: BOB_ETH }), 422, /./);
+  // the Solana address is never the caller's: the program makes the key, so a page cannot name an address (nor the program's, a mint, or an Ethereum one)
+  for (const addr of ["not a key", PROGRAM, USDC, BOB_ETH, BOB_SOL]) await bad({ ...FIELDS(), bob_sol: addr }, 400, /takes the coin/);
   assert.equal(fs.existsSync(root) ? fs.readdirSync(root).length : 0, 0, "a refused offer leaves no folder");
   // the caps themselves are accepted
-  assert.equal(store.prepare(FIELDS({ noid_amount: "500", amount: "25" })).amount, "25");
-  assert.equal(store.prepare(FIELDS({ asset: "USDC", noid_amount: "500", amount: "2500" })).amount, "2500");
+  assert.equal((await store.prepare(FIELDS({ noid_amount: "500", amount: "25" }))).amount, "25");
+  assert.equal((await store.prepare(FIELDS({ asset: "USDC", noid_amount: "500", amount: "2500" }))).amount, "2500");
 });
 
 test("prepare keeps at most 200 folders and never reuses a posted offer", async () => {
   const { store, root } = make();
-  const a = store.prepare(FIELDS());
+  const a = await store.prepare(FIELDS());
   await store.post({ offer: a.offer, note: "", markTaken: false, confirm: confirmOf(store, a.offer, { note: "", markTaken: false }) });
-  const b = store.prepare(FIELDS());
+  const b = await store.prepare(FIELDS());
   assert.notEqual(b.offer, a.offer, "a posted offer is not handed out again");
-  for (let i = 0; i < 198; i += 1) store.prepare(FIELDS({ amount: (0.01 + i * 0.001).toFixed(3) }));
+  for (let i = 0; i < 198; i += 1) await store.prepare(FIELDS({ amount: (0.01 + i * 0.001).toFixed(3) }));
   assert.equal(fs.readdirSync(root).length, 200);
-  assert.throws(() => store.prepare(FIELDS({ amount: "7" })), /too many prepared offers/);
+  await assert.rejects(async () => store.prepare(FIELDS({ amount: "7" })), /too many prepared offers/);
 });
 
 // ------------------------------------------------------------------------------------------------ preview and post
-test("the preview shows exactly what is published, with the refund deadlines, and sends nothing; the digest binds code, note and choice", () => {
+test("the preview shows exactly what is published, with the refund deadlines, and sends nothing; the digest binds code, note and choice", async () => {
   const { store, pub } = make();
-  const sol = store.prepare(FIELDS());
+  const sol = await store.prepare(FIELDS());
   const pv = store.preview({ offer: sol.offer, note: "  evenings, UTC  ", markTaken: true });
   const lines = Object.fromEntries(pv.lines.map((l) => [l.k, l.v]));
   assert.equal(lines.Network, "Solana mainnet");
   assert.equal(lines["You give"], "0.5 SOL");
   assert.equal(lines["You get"], "10 NOID");
   assert.equal(lines.Program, PROGRAM);
-  assert.equal(lines["Your Solana address"], BOB_SOL);
+  assert.ok(lines["Your Solana address"].startsWith(BOB_SOL) && /made by the program for this offer/.test(lines["Your Solana address"]));
   assert.equal(lines["Your Parano1d address"], BOB_NOID);
   assert.equal(lines["Refund deadlines"], "Solana: about 1 hour. NOID: about 4 hours 34 minutes.");
   assert.equal(lines.Note, "evenings, UTC");
@@ -317,7 +330,7 @@ test("the preview shows exactly what is published, with the refund deadlines, an
   assert.deepEqual(pv.relays, [...op.RELAYS]);
   assert.equal(pv.network, "mainnet");
   assert.equal(pv.chain, "solana");
-  const usdc = store.prepare(FIELDS({ asset: "USDC", amount: "100" }));
+  const usdc = await store.prepare(FIELDS({ asset: "USDC", amount: "100" }));
   const lu = Object.fromEntries(store.preview({ offer: usdc.offer, note: "", markTaken: false }).lines.map((l) => [l.k, l.v]));
   assert.equal(lu["You give"], "100 USDC");
   assert.equal(lu.Token, `USDC (${USDC})`);
@@ -337,7 +350,7 @@ test("an open offer passes the crawler's rules and the 0.4.0 program's own board
   for (const asset of ["SOL", "USDC"]) {
     for (const text of ["", "Evenings, UTC", "5 NOID for 0.1 SOL, fast"]) {
       const { store, pub, root } = make();
-      const v = store.prepare(FIELDS({ asset, amount: asset === "SOL" ? "0.1" : "25" }));
+      const v = await store.prepare(FIELDS({ asset, amount: asset === "SOL" ? "0.1" : "25" }));
       const out = await store.post({ offer: v.offer, note: text, markTaken: true, confirm: confirmOf(store, v.offer, { note: text, markTaken: true }) });
       assert.equal(out.offer, v.offer);
       assert.equal(out.status, "open");
@@ -376,8 +389,8 @@ test("an open offer passes the crawler's rules and the 0.4.0 program's own board
 
 test("no secret leaves: the note carries no key, hashlock, swap file, path or vault word, and the posting key is fresh and different for every offer", async () => {
   const { store, pub, root } = make();
-  const a = store.prepare(FIELDS());
-  const b = store.prepare(FIELDS({ amount: "0.2" }));
+  const a = await store.prepare(FIELDS());
+  const b = await store.prepare(FIELDS({ amount: "0.2" }));
   for (const v of [a, b]) await store.post({ offer: v.offer, note: "", markTaken: true, confirm: confirmOf(store, v.offer, { note: "", markTaken: true }) });
   assert.notEqual(pub.sent[0].pubkey, pub.sent[1].pubkey, "a fresh key for each offer");
   const sa = op.readState(path.join(root, a.offer));
@@ -399,7 +412,7 @@ test("no secret leaves: the note carries no key, hashlock, swap file, path or va
 test("a post needs the preview's digest, is the person's click, and a failed send is the offer's own state, with a button to send it again", async () => {
   const down = stub({ fail: "the relays could not be reached" });
   const { store, pub, clock } = make({ publish: down });
-  const v = store.prepare(FIELDS());
+  const v = await store.prepare(FIELDS());
   const d = confirmOf(store, v.offer, { note: "hi", markTaken: true });
   await assert.rejects(() => store.post({ offer: v.offer, note: "hi", markTaken: true }), (e) => e.status === 409 && /confirm/.test(e.message));
   await assert.rejects(() => store.post({ offer: v.offer, note: "other", markTaken: true, confirm: d }), (e) => e.status === 409);
@@ -426,7 +439,7 @@ test("a post needs the preview's digest, is the person's click, and a failed sen
 
 test("one post per offer: it is not posted again while up or after it was withdrawn or taken; a new offer is a new key", async () => {
   const { store, pub, clock } = make();
-  const v = store.prepare(FIELDS());
+  const v = await store.prepare(FIELDS());
   const o = { note: "", markTaken: false };
   await store.post({ offer: v.offer, ...o, confirm: confirmOf(store, v.offer, o) });
   await assert.rejects(() => store.post({ offer: v.offer, ...o, confirm: confirmOf(store, v.offer, o) }), /already up/);
@@ -442,7 +455,7 @@ test("one post per offer: it is not posted again while up or after it was withdr
   assert.equal(crawler(pub.sent[1], NOW).status, "closed");
   assert.equal(w.withdraw_requested, true);
   // the same fields again: a different offer (the first was posted), with its own key
-  const again = store.prepare(FIELDS());
+  const again = await store.prepare(FIELDS());
   assert.notEqual(again.offer, v.offer);
   await store.post({ offer: again.offer, ...o, confirm: confirmOf(store, again.offer, o) });
   assert.notEqual(pub.sent[3].pubkey, pub.sent[0].pubkey);
@@ -454,7 +467,7 @@ test("one post per offer: it is not posted again while up or after it was withdr
 
 test("status: a status of another offer's d is refused, an unknown status is refused, and 'taken' then 'closed' work", async () => {
   const { store, pub } = make();
-  const v = store.prepare(FIELDS());
+  const v = await store.prepare(FIELDS());
   const o = { note: "", markTaken: true };
   const posted = await store.post({ offer: v.offer, ...o, confirm: confirmOf(store, v.offer, o) });
   await assert.rejects(() => store.setStatus({ offer: v.offer, status: "closed", d: "f".repeat(32) }), /no longer the active offer/);
@@ -469,7 +482,7 @@ test("status: a status of another offer's d is refused, an unknown status is ref
 // ------------------------------------------------------------------------------------------------ the offer folder
 test("an offer is named by its id only: a bad id, another folder, a link or a damaged file is refused and nothing is posted", async () => {
   const { store, pub, root } = make();
-  const v = store.prepare(FIELDS());
+  const v = await store.prepare(FIELDS());
   for (const bad of ["", "../x", "A".repeat(32), "0".repeat(31), "0".repeat(33), `${v.offer}/..`, 7, null, undefined, {}, [v.offer]]) {
     assert.throws(() => store.preview({ offer: bad }), (e) => e.status === 400, String(bad));
   }
@@ -506,22 +519,22 @@ test("an offer is named by its id only: a bad id, another folder, a link or a da
   assert.throws(() => store.preview({ offer: v.offer }), (e) => e.status === 409);
 });
 
-test("the root folder is made owner-only through the program's own function, and a file or a link in its place is refused", () => {
+test("the root folder is made owner-only through the program's own function, and a file or a link in its place is refused", async () => {
   const made = [];
   const { store, root } = make({ makeDir: (d) => (made.push(d), fs.mkdirSync(d, { recursive: true, mode: 0o700 })) });
-  store.prepare(FIELDS());
+  await store.prepare(FIELDS());
   assert.deepEqual(made.slice(0, 2), [root, path.join(root, fs.readdirSync(root)[0])], "the root, then the offer's folder");
   const base = tmpRoot();
   fs.writeFileSync(path.join(base, "sol-offers"), "x");
   const s2 = so.createSolOffers({ rootDir: path.join(base, "sol-offers"), publish: stub() });
-  assert.throws(() => s2.prepare(FIELDS()), (e) => e.status === 500 && /not a plain folder/.test(e.message));
+  await assert.rejects(async () => s2.prepare(FIELDS()), (e) => e.status === 500 && /not a plain folder/.test(e.message));
   const base3 = tmpRoot();
   fs.symlinkSync(base, path.join(base3, "sol-offers"), "dir");
   const s3 = so.createSolOffers({ rootDir: path.join(base3, "sol-offers"), publish: stub() });
-  assert.throws(() => s3.prepare(FIELDS()), (e) => e.status === 500);
+  await assert.rejects(async () => s3.prepare(FIELDS()), (e) => e.status === 500);
   assert.throws(() => so.createSolOffers({ rootDir: "relative/dir", publish: stub() }), /absolute/);
   const s4 = so.createSolOffers({ rootDir: path.join(tmpRoot(), "sol-offers"), publish: stub(), makeDir: () => { throw new Error("no"); } });
-  assert.throws(() => s4.prepare(FIELDS()), (e) => e.status === 500 && /Nothing was posted/.test(e.message));
+  await assert.rejects(async () => s4.prepare(FIELDS()), (e) => e.status === 500 && /Nothing was posted/.test(e.message));
 });
 
 // ------------------------------------------------------------------------------------------------ the automatic "taken"
@@ -529,7 +542,7 @@ function bobSwap(over = {}) {
   return { role: "bob", phase: "noid_funded", network: "mainnet", programId: PROGRAM, asset: "sol", mint: "So11111111111111111111111111111111111111112", solAmountUnits: "500000000", amountMicronoid: "10000000", bobNoid: BOB_NOID, bobSender: BOB_SOL, ...over };
 }
 async function posted(store, fields, markTaken = true) {
-  const v = store.prepare(FIELDS(fields));
+  const v = await store.prepare(FIELDS(fields));
   await store.post({ offer: v.offer, note: "", markTaken, confirm: confirmOf(store, v.offer, { note: "", markTaken }) });
   return v;
 }
@@ -594,7 +607,7 @@ test("taken, by itself: every field must match, and the choice must be ticked, t
   assert.equal(c.store.autoPass([bobSwap()]), 0);
   // an offer that was never posted
   const d = make();
-  d.store.prepare(FIELDS());
+  await d.store.prepare(FIELDS());
   assert.equal(d.store.autoPass([bobSwap()]), 0);
   // nothing posted at all, and a list that is not a list
   assert.equal(make().store.autoPass([bobSwap()]), 0);
@@ -662,11 +675,142 @@ test("taken, by itself: a 'taken' that no relay took is tried again at most ever
   assert.equal(store.autoPass([bobSwap()]), 0, "taken and on the board: nothing more to send");
 });
 
-test("the poster of the Ethereum offers is unchanged: its default terms and preview are the Ethereum ones, and a Solana code is not an Ethereum offer", () => {
+test("the poster of the Ethereum offers is unchanged: its default terms and preview are the Ethereum ones, and a Solana code is not an Ethereum offer", async () => {
   assert.throws(() => op.termsOf(code()), /./, "the Ethereum reader refuses a Solana code");
   assert.throws(() => op.previewOf({ code: code(), note: "", markTaken: false }), /./);
   const eth = ethInv.encodeCode(makeSettings({ role: "bob", contract: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", alice_noid: null, alice_eth: null, bob_eth: null }), BOB_ETH);
   assert.throws(() => so.solTermsOf(eth), (e) => e.status === 409);
   assert.throws(() => so.solPreviewOf({ code: eth, note: "", markTaken: false }), (e) => e.status === 409);
   assert.equal(typeof op.createPoster({ publish: stub() }).post, "function");
+});
+
+// ------------------------------------------------------------------------------------------------ the seller's own Solana key (owner's decision, 0.4.1)
+const treeOf = (dir) => fs.readdirSync(dir).sort().map((n) => [n, fs.readFileSync(path.join(dir, n), "utf8")]);
+
+test("prepare makes the offer's own key first: sealed in the offer's folder, for the name the swap will have, and the address in the code is that key's", async () => {
+  const { store, root, makeKey } = make();
+  const v = await store.prepare(FIELDS());
+  assert.equal(makeKey.keys.length, 1, "one key for one offer");
+  const k = makeKey.keys[0];
+  assert.equal(k.id, v.offer);
+  assert.equal(k.dir, path.join(root, v.offer));
+  assert.equal(k.swapId, `offer-${v.offer.slice(0, 12)}`, "the passphrase of this name seals the key; the swap made from the offer is given this name");
+  assert.equal(v.swap_name, k.swapId);
+  assert.equal(v.key_ready, true);
+  assert.equal(v.folder, path.join(root, v.offer));
+  assert.deepEqual(fs.readdirSync(path.join(root, v.offer)).sort(), ["offer.json", "sol-key.json"]);
+  assert.equal(v.bob_sol, BOB_SOL, "the address is the key's");
+  assert.equal(solInv.decodeSolInvite(JSON.parse(fs.readFileSync(path.join(root, v.offer, "offer.json"), "utf8")).code).invite.bob_sol, BOB_SOL);
+  assert.ok(!JSON.stringify(v).includes("SEALED_KEY_BYTES") && !JSON.stringify(store.list()).includes("SEALED_KEY_BYTES"), "the page never gets the key's bytes");
+  assert.ok(!Object.keys(v).some((x) => /seed|secret|sealed/i.test(x)));
+});
+
+test("the same terms before a post give the same offer and no second key; other terms make another key; a refused offer makes none", async () => {
+  const { store, makeKey } = make();
+  const a = await store.prepare(FIELDS());
+  const b = await store.prepare(FIELDS());
+  assert.equal(b.offer, a.offer);
+  assert.equal(makeKey.keys.length, 1);
+  await store.prepare(FIELDS({ amount: "0.6" }));
+  assert.equal(makeKey.keys.length, 2);
+  for (const bad of [FIELDS({ asset: "USDT" }), FIELDS({ amount: "25.000000001" }), FIELDS({ noid_amount: "500.000001" }), FIELDS({ bob_noid: "o1x" }), { ...FIELDS(), bob_sol: BOB_SOL }]) {
+    await assert.rejects(() => store.prepare(bad), (e) => e instanceof op.OfferPostError);
+  }
+  assert.equal(makeKey.keys.length, 2, "a refusal comes before any key");
+});
+
+test("a key that cannot be made: the refusal is passed on and the empty folder goes; a folder that holds anything is never removed", async () => {
+  const locked = Object.assign(new Error("The vault is locked. Unlock the vault before creating Solana swaps."), { status: 409 });
+  const t1 = make({ makeKey: fakeKeys({ fail: locked }) });
+  await assert.rejects(() => t1.store.prepare(FIELDS()), (e) => e instanceof op.OfferPostError && e.status === 409 && /vault is locked/.test(e.message));
+  assert.deepEqual(fs.readdirSync(t1.root), [], "nothing was made, so the empty folder is gone");
+  assert.equal(t1.pub.sent.length, 0);
+
+  const t2 = make({ makeKey: fakeKeys({ partial: true, failAfterKey: new Error("spawn failed at /secret/path") }) });
+  await assert.rejects(() => t2.store.prepare(FIELDS()), (e) => e.status === 500 && !/secret|path/.test(e.message));
+  const left = fs.readdirSync(t2.root);
+  assert.equal(left.length, 1, "a folder that may hold a key stays");
+  assert.deepEqual(fs.readdirSync(path.join(t2.root, left[0])), ["sol-key.json"]);
+  assert.deepEqual(t2.store.list(), [], "with no offer.json it is not an offer");
+
+  // the key was made but the address is not one a board offer can carry: the folder and the key stay
+  const t3 = make({ makeKey: fakeKeys({ pubkey: PROGRAM }) });
+  await assert.rejects(() => t3.store.prepare(FIELDS()), (e) => e instanceof op.OfferPostError);
+  const d3 = fs.readdirSync(t3.root);
+  assert.equal(d3.length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(t3.root, d3[0])), ["sol-key.json"]);
+  // and no way to make an offer here
+  const t4 = so.createSolOffers({ rootDir: path.join(tmpRoot(), "sol-offers"), publish: stub() });
+  await assert.rejects(() => t4.prepare(FIELDS()), (e) => e.status === 409);
+});
+
+test("keyFor names the swap, the key file and the offer's terms; a missing or linked key file, a bad id and a damaged offer are refused", async () => {
+  const { store, root } = make();
+  const v = await store.prepare(FIELDS({ asset: "USDC", noid_amount: "25.5", amount: "100.25" }));
+  const k = store.keyFor(v.offer);
+  assert.deepEqual(k, {
+    offer: v.offer,
+    swapId: `offer-${v.offer.slice(0, 12)}`,
+    keyFile: path.join(root, v.offer, "sol-key.json"),
+    pubkey: BOB_SOL,
+    asset: "USDC",
+    mint: USDC,
+    program: PROGRAM,
+    noidMicronoid: "25500000",
+    solAmountUnits: "100250000",
+    bobNoid: BOB_NOID,
+  });
+  assert.throws(() => store.keyFor("nope"), (e) => e.status === 400);
+  assert.throws(() => store.keyFor("0".repeat(32)), (e) => e.status === 404);
+  const keyPath = path.join(root, v.offer, "sol-key.json");
+  const kept = fs.readFileSync(keyPath);
+  if (process.platform !== "win32") {
+    fs.renameSync(keyPath, keyPath + ".moved");
+    fs.symlinkSync(keyPath + ".moved", keyPath);
+    assert.throws(() => store.keyFor(v.offer), (e) => e.status === 409 && /key file is missing/.test(e.message));
+    assert.equal(store.view(v.offer).key_ready, false);
+    fs.unlinkSync(keyPath);
+    fs.renameSync(keyPath + ".moved", keyPath);
+  }
+  assert.deepEqual(fs.readFileSync(keyPath), kept);
+  fs.unlinkSync(keyPath);
+  assert.throws(() => store.keyFor(v.offer), (e) => e.status === 409);
+  assert.equal(store.view(v.offer).key_ready, false);
+  fs.writeFileSync(keyPath, kept);
+  fs.writeFileSync(path.join(root, v.offer, "offer.json"), "{}");
+  assert.throws(() => store.keyFor(v.offer), (e) => e.status === 409 && /damaged/.test(e.message));
+});
+
+test("the offer's folder and its key are never deleted: post, taken, withdraw, send again and a new prepare leave them byte for byte; the offer code has one removal, of an empty folder", async () => {
+  const { store, root, pub } = make();
+  const v = await store.prepare(FIELDS());
+  const dir = path.join(root, v.offer);
+  const keyBytes = fs.readFileSync(path.join(dir, "sol-key.json"));
+  const offerBytes = fs.readFileSync(path.join(dir, "offer.json"));
+  const same = () => {
+    assert.deepEqual(fs.readFileSync(path.join(dir, "sol-key.json")), keyBytes);
+    assert.deepEqual(fs.readFileSync(path.join(dir, "offer.json")), offerBytes);
+  };
+  await store.post({ offer: v.offer, note: "", markTaken: true, confirm: confirmOf(store, v.offer, { note: "", markTaken: true }) });
+  same();
+  await store.setStatus({ offer: v.offer, status: "taken" });
+  same();
+  await store.setStatus({ offer: v.offer, status: "closed", withdraw: true });
+  same();
+  assert.equal(pub.sent.at(-1).kind, 5, "the withdrawal's deletion request goes to the relays, not to any file");
+  await store.prepare(FIELDS({ amount: "0.7" }));
+  same();
+  assert.ok(fs.existsSync(dir));
+  // the source: no removal, move or truncation anywhere but one rmdir (an empty folder, after a key that could not be made)
+  const strip = (t) => t.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const verbs = (t) => (strip(t).match(/\b(?:unlink|rm|rmdir|rename|truncate|copyFile|cp|writev|ftruncate)(?:Sync)?\s*\(/g) || []).map((x) => x.replace(/\s/g, ""));
+  assert.deepEqual(verbs(fs.readFileSync(path.join(__dirname, "..", "lib", "soloffer.js"), "utf8")), ["rmdirSync("]);
+  const ops = fs.readFileSync(path.join(__dirname, "..", "lib", "sol-ops.js"), "utf8");
+  const mk = ops.slice(ops.indexOf("async function makeOfferKey"), ops.indexOf("async function keygenAndCreateSwap"));
+  assert.ok(mk.length > 200 && verbs(mk).length === 0, "makeOfferKey removes nothing");
+  // the only file of the poster that is replaced is its own state file (offer-post.json), by a rename of its own temporary file
+  const post = strip(fs.readFileSync(path.join(__dirname, "..", "lib", "offerpost.js"), "utf8"));
+  assert.deepEqual(verbs(post), ["renameSync(", "unlinkSync("]);
+  assert.match(post, /renameSync\(tmp, fileOf\(dir\)\)/);
+  assert.match(post, /unlinkSync\(tmp\)/);
 });

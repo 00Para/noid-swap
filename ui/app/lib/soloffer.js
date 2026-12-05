@@ -17,6 +17,12 @@
  *     phase says the other person's NOID is funded. An unclear match does nothing: a missed "taken" only leaves Withdraw to the person. An aborted swap never closes an offer
  *     (an offer is not bound to one attempt).
  *
+ *   - the seller's Solana key (0.4.1, owner's decision): a Solana swap can only be signed by a key sealed in the swap file, and the offer must name its Solana address before any swap
+ *     file exists, so "Prepare the offer" makes a fresh key (`makeKey`, lib/sol-ops.js makeOfferKey) sealed in the offer's own folder as sol-key.json under the vault passphrase of
+ *     the swap name `offer-<first 12 of the id>`, and the swap made from the offer (`keyFor`) is given exactly that name and that file. NOTHING in this module deletes, moves or
+ *     replaces a key file or a folder that holds one (the one `rmdirSync` below only removes a folder that is still empty, after a key that could not be made). That folder is NOT in
+ *     the .no1dbackup set: it is the person's to keep.
+ *
  * The person's click is the only send, as for Ethereum; nothing secret is sent (no swap key, no hashlock, no swap file, no path, none of the vault's keys). This module reads no
  * environment and opens no socket: `publish` is a parameter.
  */
@@ -53,6 +59,12 @@ const NOID_DEADLINE_S = TIMING.noid_blocks * TIMING.noid_block_s;
 
 const ID_RE = /^[0-9a-f]{32}$/;
 const OFFER_FILE = "offer.json";
+/** The sealed key of an offer, in its folder (lib/sol-ops.js OFFER_KEY_FILE). */
+const KEY_FILE = "sol-key.json";
+/** The name the swap made from this offer must have: the key is sealed under the vault passphrase of this name. One swap per offer follows (a second would find the name taken). */
+/** Any valid address, only to run the terms check before a key is made (never posted, never stored). */
+const STAND_IN_SOL = "EMtq5F54UxgEwYx1bmZpRJXNodBPPqjFekwQZNjpzH3w";
+const swapNameOf = (id) => `offer-${id.slice(0, 12)}`;
 const MAX_OFFER_DIRS = 200;
 const LIST_MAX = 50;
 // the phases of a Bob swap file in which the other person's NOID is funded (lib/sol-ops.js SOL_PHASES): a swap that is only "created" has nothing of theirs on any chain yet
@@ -123,7 +135,7 @@ function solPreviewOf({ code, note, markTaken }) {
     { k: "You get", v: `${f.noid_amount} NOID` },
     ...(t.assetSpec.mint ? [{ k: "Token", v: `${t.asset} (${t.assetSpec.mint})` }] : []),
     { k: "Program", v: PROGRAM },
-    { k: "Your Solana address", v: f.bob_sol },
+    { k: "Your Solana address", v: `${f.bob_sol} (made by the program for this offer; its key stays sealed on this computer)` },
     { k: "Your Parano1d address", v: f.bob_noid },
     { k: "Refund deadlines", v: refundLine() },
     { k: "Note", v: cleaned || "(none)" },
@@ -152,6 +164,7 @@ function solPreviewOf({ code, note, markTaken }) {
  * @param {(ev:object)=>Promise<{accepted:number,total?:number}>} o.publish the fixed relays (offerpost.relayPublisher in the program; tests give a stub)
  * @param {()=>number} [o.now] seconds
  * @param {(dir:string)=>void} [o.makeDir] makes an owner-only folder (the program's makeOwnerOnlyDir); the default is mkdir with mode 0700
+ * @param {(a:{id:string,dir:string,swapId:string})=>Promise<{pubkey:string}>} o.makeKey makes and seals the offer's Solana key into <dir>/sol-key.json (lib/sol-ops.js makeOfferKey); a refusal carries an HTTP-style `status`
  * @param {()=>Array<object>} [o.listSwaps] the public summaries of this program's Solana swap files (lib/sol-ops.js listSolSwaps().swaps); only the automatic "taken" reads it
  */
 function createSolOffers(o) {
@@ -209,6 +222,15 @@ function createSolOffers(o) {
     if (!rec) no(409, "This offer's file is damaged. Nothing was posted.");
     return { dir, rec };
   }
+  /** The key file of an offer is there, plain and not a link. */
+  const keyThere = (dir) => {
+    try {
+      const st = fs.lstatSync(path.join(dir, KEY_FILE));
+      return st.isFile() && !st.isSymbolicLink() && st.size > 0 && st.size <= 65536;
+    } catch {
+      return false;
+    }
+  };
   const viewOf = (dir, rec) => {
     const t = rec.terms;
     return {
@@ -220,6 +242,9 @@ function createSolOffers(o) {
       amount: t.fields.sol_amount,
       bob_sol: t.fields.bob_sol,
       bob_noid: t.fields.bob_noid,
+      swap_name: swapNameOf(rec.id),
+      key_ready: keyThere(dir),
+      folder: dir,
       refund: refundLine(),
       created_at: rec.created_at,
       posted: poster.view(dir),
@@ -235,56 +260,78 @@ function createSolOffers(o) {
     return names.filter((n) => ID_RE.test(n));
   }
 
-  const FIELDS = new Set(["asset", "noid_amount", "amount", "bob_noid", "bob_sol"]);
+  const FIELDS = new Set(["asset", "noid_amount", "amount", "bob_noid"]);
   return {
     poster,
     root,
     /**
-     * "Prepare the offer": builds the canonical invitation code from the person's own fields (nothing is taken from a code, a token address or a program id that a caller names),
-     * checks it with the terms above, keeps it in a folder of its own and sends nothing. The same fields prepared again, while the first was not posted, give the same offer.
+     * "Prepare the offer": checks the person's own fields (the coin, the two amounts, their Parano1d address; nothing is taken from a code, a Solana address, a token address or a program id
+     * that a caller names), makes the offer's own Solana key, builds the canonical invitation code with that key's address, checks it with the terms above, keeps it in a folder of its own
+     * and sends nothing. The same terms prepared again, while the first offer was not posted, give the same offer (and no second key).
      */
-    prepare(fields) {
+    async prepare(fields) {
       if (!fields || typeof fields !== "object" || Array.isArray(fields) || Object.getPrototypeOf(fields) !== Object.prototype) no(400, "The offer's fields must be a plain object.");
-      for (const k of Object.getOwnPropertyNames(fields)) if (!FIELDS.has(k)) no(400, `The offer takes the coin, the two amounts and the two addresses only (not "${clean(k).slice(0, 40)}").`);
+      for (const k of Object.getOwnPropertyNames(fields)) if (!FIELDS.has(k)) no(400, `The offer takes the coin, the two amounts and your Parano1d address only (not "${clean(k).slice(0, 40)}").`);
       const asset = typeof fields.asset === "string" ? fields.asset.trim().toUpperCase() : "";
       if (asset === "USDT") no(422, "USDT on Solana is not offered in this release.");
       if (!Object.prototype.hasOwnProperty.call(ASSETS, asset)) no(422, "Choose SOL or USDC.");
       const spec = ASSETS[asset];
       const noid = unitsOf(fields.noid_amount, 6, "NOID amount");
       const units = unitsOf(fields.amount, spec.decimals, `${asset} amount`);
-      let code;
-      try {
-        code = solInv.encodeSolInvite(
-          solInv.buildSolInvitation({
-            network: NETWORK,
-            asset,
-            mint: spec.mint,
-            program: PROGRAM,
-            contract_version: CONTRACT_VERSION,
-            noid_micronoid: noid.toString(),
-            sol_amount_units: units.toString(),
-            bob_noid: typeof fields.bob_noid === "string" ? fields.bob_noid.trim() : fields.bob_noid,
-            bob_sol: typeof fields.bob_sol === "string" ? fields.bob_sol.trim() : fields.bob_sol,
-          })
-        );
-      } catch (e) {
-        no(422, clean((e && e.message) || "That offer cannot be made."));
-      }
-      solTermsOf(code); // the last gate: the same check the preview, the post and every read make
+      const bobNoid = typeof fields.bob_noid === "string" ? fields.bob_noid.trim() : fields.bob_noid;
+      const build = (bobSol) => {
+        let code;
+        try {
+          code = solInv.encodeSolInvite(
+            solInv.buildSolInvitation({ network: NETWORK, asset, mint: spec.mint, program: PROGRAM, contract_version: CONTRACT_VERSION, noid_micronoid: noid.toString(), sol_amount_units: units.toString(), bob_noid: bobNoid, bob_sol: bobSol })
+          );
+        } catch (e) {
+          no(422, clean((e && e.message) || "That offer cannot be made."));
+        }
+        solTermsOf(code); // the last gate: the same check the preview, the post and every read make
+        return code;
+      };
+      // the terms are checked once before a key is made (a stand-in address), so a refused offer never makes a key
+      build(STAND_IN_SOL);
       ensureRoot();
       const ids = entries();
       for (const id of ids) {
         const dir = path.join(root, id);
         const rec = readOffer(dir);
-        if (rec && rec.code === code && lstat(path.join(dir, offerpost.FILE)) === null) return viewOf(dir, rec); // never posted: the same offer
+        const i = rec && rec.terms.invite;
+        if (i && i.asset === asset && i.noid_micronoid === noid.toString() && i.sol_amount_units === units.toString() && i.bob_noid === bobNoid && lstat(path.join(dir, offerpost.FILE)) === null && keyThere(dir)) return viewOf(dir, rec); // never posted: the same offer
       }
       if (ids.length >= MAX_OFFER_DIRS) no(409, "There are too many prepared offers. Withdraw or remove some first.");
+      if (typeof o.makeKey !== "function") no(409, "A Solana address cannot be made for the offer here.");
       const id = crypto.randomBytes(16).toString("hex");
       const dir = path.join(root, id);
       try {
         makeDir(dir);
-        fs.writeFileSync(path.join(dir, OFFER_FILE), JSON.stringify({ v: 1, id, code, created_at: nowS() }) + "\n", { flag: "wx", mode: 0o600 });
       } catch {
+        no(500, "The offer could not be saved. Nothing was posted.");
+      }
+      let key;
+      try {
+        key = await o.makeKey({ id, dir, swapId: swapNameOf(id) });
+      } catch (e) {
+        // a folder that is still empty goes (it has no key); one that holds anything stays. This is the only removal in this module.
+        try {
+          fs.rmdirSync(dir);
+        } catch {
+          /* not empty, or already gone: left as it is */
+        }
+        const st = e && Number.isInteger(e.status) ? e.status : 0;
+        if (st >= 400 && st < 500) no(st, clean((e && e.message) || "The offer's Solana address could not be made."));
+        no(500, "The offer's Solana address could not be made. Nothing was posted.");
+      }
+      if (!key || typeof key.pubkey !== "string" || !keyThere(dir)) no(500, "The offer's Solana address could not be made. Nothing was posted.");
+      let code;
+      try {
+        code = build(key.pubkey);
+        fs.writeFileSync(path.join(dir, OFFER_FILE), JSON.stringify({ v: 1, id, code, created_at: nowS() }) + "\n", { flag: "wx", mode: 0o600 });
+      } catch (e) {
+        // the folder now holds a key: it is left alone, whatever happened
+        if (e instanceof offerpost.OfferPostError) throw e;
         no(500, "The offer could not be saved. Nothing was posted.");
       }
       return viewOf(dir, readOffer(dir));
@@ -327,6 +374,27 @@ function createSolOffers(o) {
     view(id) {
       const { dir, rec } = offerOf(id);
       return viewOf(dir, rec);
+    },
+    /**
+     * What the swap made from this offer needs (lib/sol-routes.js create): the name it must have, the key file the offer folder holds and its address, and the offer's terms to the base
+     * unit. The key file is only named, never read or opened here.
+     */
+    keyFor(id) {
+      const { dir, rec } = offerOf(id);
+      if (!keyThere(dir)) no(409, "This offer's key file is missing, so a swap cannot be made from it.");
+      const i = rec.terms.invite;
+      return {
+        offer: rec.id,
+        swapId: swapNameOf(rec.id),
+        keyFile: path.join(dir, KEY_FILE),
+        pubkey: i.bob_sol,
+        asset: rec.terms.asset,
+        mint: i.mint,
+        program: i.program,
+        noidMicronoid: i.noid_micronoid,
+        solAmountUnits: i.sol_amount_units,
+        bobNoid: i.bob_noid,
+      };
     },
     /**
      * One pass of the automatic "taken" (the program's timer): for each open offer whose choice was ticked, once a Bob swap file of this program with exactly the offer's terms shows
@@ -380,4 +448,4 @@ function matches(inv, sw) {
   );
 }
 
-module.exports = { NETWORK, LABEL, PROGRAM, USDC_MINT, CONTRACT_VERSION, MAX_NOID_MICRO, MIN_NOID_MICRO, ASSETS, TIMING, NOID_DEADLINE_S, FUNDED_PHASES, ID_RE, OFFER_FILE, durationWords, refundLine, unitsOf, solTermsOf, solPreviewOf, digestOf, createSolOffers, matches };
+module.exports = { NETWORK, LABEL, PROGRAM, USDC_MINT, CONTRACT_VERSION, MAX_NOID_MICRO, MIN_NOID_MICRO, ASSETS, TIMING, NOID_DEADLINE_S, FUNDED_PHASES, ID_RE, OFFER_FILE, KEY_FILE, swapNameOf, durationWords, refundLine, unitsOf, solTermsOf, solPreviewOf, digestOf, createSolOffers, matches };

@@ -2326,7 +2326,7 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
 
 const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status"]);
 const SOL_OFFER_KEYS = {
-  "/api/sol/offer/prepare": ["asset", "noid_amount", "amount", "bob_noid", "bob_sol"],
+  "/api/sol/offer/prepare": ["asset", "noid_amount", "amount", "bob_noid"],
   "/api/sol/offer/preview": ["offer", "note", "mark_taken"],
   "/api/sol/offer/post": ["offer", "note", "mark_taken", "digest"],
   "/api/sol/offer/status": ["offer", "status", "withdraw", "d"],
@@ -2344,7 +2344,7 @@ async function solOfferRoute(solOffers, solDeps, p, body) {
     };
     if (p === "/api/sol/offer/prepare") {
       pause();
-      return { status: 200, body: { ok: true, offer: solOffers.prepare({ ...body }) } };
+      return { status: 200, body: { ok: true, offer: await solOffers.prepare({ ...body }) } };
     }
     if (typeof body.offer !== "string") return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
     if (body.mark_taken !== undefined && typeof body.mark_taken !== "boolean") return refuse(400, "mark_taken is true or false");
@@ -2384,7 +2384,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
   const forPage = (body) => programWords(forPaths(body)); // no path of the data or home folder, and the program's words instead of the console's
   const send = (res, status, body, type) => sendWith(CSP_SCHEME, res, status, body !== null && typeof body === "object" && !Buffer.isBuffer(body) ? forPage(body) : body, type); // every answer of program mode carries the scheme's policy, and no path of the data or home folder (the page's own files, a string or a Buffer, are sent as they are)
   const solDeps = solOpts && solOpts.programMode === true && typeof solOpts.ensureSolDir === "function" ? solOpts : createProgramSolDeps(program, solOpts);
-  const solHandler = solRoutes.createSolRoutes({ ...solDeps, authToken: null, send });
+  const solHandler = solRoutes.createSolRoutes({ ...solDeps, authToken: null, send, offerKeys: solOffers || null });
   const btcHandler = btcRoutes.createBtcRoutes({ ...createProgramBtcDeps(program, btcOpts), allowReceiptBase64: false, authToken: null, send });
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
@@ -2704,6 +2704,8 @@ async function startProgramServer(program, deps = {}) {
     publish: offerPublisher,
     now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined,
     makeDir: typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : undefined,
+    // the seller's Solana key (lib/sol-ops.js makeOfferKey): the program's own vault, tools and pause notice, exactly as for a swap made with a fresh address
+    makeKey: ({ dir, swapId }) => (programSolDeps.solOps && typeof programSolDeps.solOps.makeOfferKey === "function" ? programSolDeps.solOps : solOps.createSolOps(programSolDeps)).makeOfferKey({ offerDir: dir, swapId }),
     listSwaps: () => (programSolDeps.solOps && typeof programSolDeps.solOps.listSolSwaps === "function" ? programSolDeps.solOps.listSolSwaps() : solOps.listSolSwaps(programSolDeps.solDir, { fs: programSolDeps.fs })).swaps,
   });
   const orderbookDir =
