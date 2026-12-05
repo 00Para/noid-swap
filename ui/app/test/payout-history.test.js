@@ -1,6 +1,6 @@
 "use strict";
 // R3, the history of the person's own payout addresses (server side): what is recorded when a swap is done (fix round 2, L5: not at create), the approval's count without the current run, the settings route's list, the unreadable and locked
-// states, an absent history, and the checksum of Bob's Ethereum address at create only. The sealed storage itself is the desktop's (desktop/test/payout-history-vault.test.js).
+// states, an absent history, and the checksum of Other person's Ethereum address at create only. The sealed storage itself is the desktop's (desktop/test/payout-history-vault.test.js).
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { makeEnv } = require("./program-harness");
@@ -224,7 +224,7 @@ test("what the program's object returns is checked: bad items, odd dates and cou
   assert.deepEqual(rv.map, { [ETH_PAYOUT]: { first_at: "2026-11-02T10:00:00Z", count: 3 } });
 });
 
-// ---- the checksum of Bob's Ethereum address (R3, 4.4): create only
+// ---- the checksum of Other person's Ethereum address (R3, 4.4): create only
 const wrongCase = (addr) => {
   const i = addr.slice(2).search(/[a-f]/i);
   const j = 2 + i;

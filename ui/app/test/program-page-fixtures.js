@@ -37,7 +37,7 @@ function runPayload(role, o = {}) {
     bundle: null,
     bundle_file: o.bundle_file || null, // the program serves { name } only: no path reaches the page
     board: o.board || null, // a board run carries the board's view
-    program: o.program || { swap: null, own_noid: null }, // program mode: the swap's own facts (own_noid: Bob's Parano1d address of run.json)
+    program: o.program || { swap: null, own_noid: null }, // program mode: the swap's own facts (own_noid: Other person's Parano1d address of run.json)
     server_now: Math.floor(Date.now() / 1000),
     actions: {
       enabled: true,

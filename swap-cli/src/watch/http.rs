@@ -41,9 +41,78 @@ pub struct HttpUrl {
     pub path: String,
 }
 
+/// Redact credentials, path, query, fragment, and control bytes from a URL before placing it in an error message.
+pub(crate) fn redact_url_for_error(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return "<redacted-url>".into();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted-url>".into();
+    };
+    if scheme.is_empty()
+        || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return "<redacted-url>".into();
+    }
+    // Fail closed if `@` appears after any path/query/fragment/backslash delimiter (e.g. `#`/`?`/`/` inside a password).
+    let first_delim = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    if rest[first_delim..].contains('@') {
+        return "<redacted-url>".into();
+    }
+    let authority = &rest[..first_delim];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return "<redacted-url>".into();
+    }
+    // Validate host[:port] syntax strictly so malformed `user:SECRET/path`, `host:APIKEY`,
+    // or out-of-range numeric `user:99999999/path` never echoes a secret in place of host/port.
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    };
+    let valid_host_port = if let Some(inner) = host_port.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((h, after)) if h.parse::<Ipv6Addr>().is_ok() => {
+                after.is_empty() || after.strip_prefix(':').is_some_and(valid_port)
+            }
+            _ => false,
+        }
+    } else if host_port.contains(['[', ']']) {
+        false
+    } else {
+        let (h, p_ok) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, valid_port(p)),
+            None => (host_port, true),
+        };
+        !h.is_empty()
+            && p_ok
+            && !h.contains(':')
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    if !valid_host_port {
+        return "<redacted-url>".into();
+    }
+    format!("{}://{host_port}", scheme.to_ascii_lowercase())
+}
+
 impl HttpUrl {
+    /// Parse an `http://host[:port][/path]` URL for the built-in plain-HTTP client.
     pub fn parse(url: &str) -> Result<Self, RpcError> {
-        let bad = |why: &str| RpcError::Transport(format!("unsupported url {url:?}: {why}"));
+        Self::parse_inner(url, false)
+    }
+
+    /// Parse either an `http://` or `https://` URL, enforcing strict authority/host/port/credential
+    /// validation before passing a URL to an external transport such as `curl` (`LOW-9`).
+    pub fn parse_web(url: &str) -> Result<Self, RpcError> {
+        Self::parse_inner(url, true)
+    }
+
+    fn parse_inner(url: &str, allow_https: bool) -> Result<Self, RpcError> {
+        let safe = redact_url_for_error(url);
+        let bad = |why: &str| RpcError::Transport(format!("unsupported url {safe:?}: {why}"));
         if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(bad("url contains control bytes"));
         }
@@ -51,14 +120,24 @@ impl HttpUrl {
         if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(bad("url contains whitespace or control bytes"));
         }
+        if url.contains('#') {
+            return Err(bad("url fragments are not supported"));
+        }
         let lower = url.to_ascii_lowercase();
-        if lower.starts_with("https://") {
-            return Err(bad("https is not supported by the built-in client; use --transport curl"));
-        }
-        if !lower.starts_with("http://") {
-            return Err(bad("expected http://host:port/path"));
-        }
-        let rest = &url["http://".len()..];
+        let (rest, default_port) = if lower.starts_with("https://") {
+            if !allow_https {
+                return Err(bad("https is not supported by the built-in client; use --transport curl"));
+            }
+            (&url["https://".len()..], 443u16)
+        } else if lower.starts_with("http://") {
+            (&url["http://".len()..], 80u16)
+        } else {
+            return Err(bad(if allow_https {
+                "expected http:// or https:// host:port/path"
+            } else {
+                "expected http://host:port/path"
+            }));
+        };
         let cut = rest.find(['/', '?']).unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(cut);
         let path = if tail.is_empty() {
@@ -71,22 +150,32 @@ impl HttpUrl {
         if authority.contains('@') {
             return Err(bad("credentials in the url are not supported"));
         }
+        if authority.contains('\\') {
+            return Err(bad("backslash in url authority is not supported"));
+        }
         let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
             let (host, after) = inner.split_once(']').ok_or_else(|| bad("unterminated [ipv6]"))?;
+            host.parse::<Ipv6Addr>().map_err(|_| bad("bad [ipv6] host"))?;
             let port = match after.strip_prefix(':') {
                 Some(p) => p.parse::<u16>().map_err(|_| bad("bad port"))?,
-                None if after.is_empty() => 80,
+                None if after.is_empty() => default_port,
                 None => return Err(bad("junk after [ipv6]")),
             };
             (host.to_string(), port)
         } else {
+            if authority.contains(['[', ']']) {
+                return Err(bad("malformed host brackets"));
+            }
             match authority.rsplit_once(':') {
                 Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| bad("bad port"))?),
-                None => (authority.to_string(), 80),
+                None => (authority.to_string(), default_port),
             }
         };
         if host.is_empty() {
             return Err(bad("empty host"));
+        }
+        if port == 0 {
+            return Err(bad("port 0 is invalid"));
         }
         Ok(Self { host, port, path })
     }
@@ -201,8 +290,14 @@ pub fn normalize_endpoint(url: &str) -> Option<Endpoint> {
         }
     } else if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         if let Ok(v6) = inner.parse::<Ipv6Addr>() {
-            if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) {
+            if v6.is_loopback() {
                 "localhost".to_string()
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                if v4.is_loopback() {
+                    "localhost".to_string()
+                } else {
+                    v4.to_string()
+                }
             } else {
                 format!("[{v6}]")
             }
@@ -544,6 +639,13 @@ mod tests {
         assert_eq!(key("http://[0:0:0:0:0:0:0:1]:9601"), key("http://localhost:9601"));
         assert_eq!(key("http://[::ffff:127.0.0.1]:9601"), key("http://localhost:9601"));
         assert_eq!(key("http://[::ffff:127.0.0.2]:9601"), key("http://localhost:9601"));
+        // Non-loopback IPv4-mapped IPv6 normalizes to canonical IPv4 (`LOW-9`).
+        assert_eq!(key("https://[::ffff:192.0.2.1]:8443"), key("https://192.0.2.1:8443"));
+        assert_eq!(key("http://[::ffff:c000:0201]:8545/x"), key("http://192.0.2.1:8545"));
+        assert_eq!(
+            normalize_endpoint("https://[::ffff:10.0.0.5]").unwrap().host,
+            "10.0.0.5"
+        );
         // Different port, scheme or host: different.
         assert_ne!(key("http://127.0.0.1:9601"), key("http://127.0.0.1:9602"));
         assert_ne!(key("http://node.example.org"), key("https://node.example.org"));
@@ -662,6 +764,62 @@ mod tests {
         ] {
             assert!(HttpUrl::parse(bad).is_err(), "{bad:?}");
         }
+        // `HttpUrl::parse_web` validates https:// URLs too while still rejecting credentials/bad ports/fragments (`LOW-9`).
+        let u = HttpUrl::parse_web("https://api.devnet.solana.com/KEY?v=1").unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("api.devnet.solana.com", 443, "/KEY?v=1"));
+        let u = HttpUrl::parse_web("https://[2001:db8::1]:8443").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("2001:db8::1", 8443));
+        for bad in [
+            "https://user:pass@api.devnet.solana.com/",
+            "https:///",
+            "https://:443/",
+            "https://example.com:0/",
+            "https://example.com:99999/",
+            "https://[not-ipv6]/",
+            "https://example.com#frag",
+            "ftp://example.com/",
+        ] {
+            assert!(HttpUrl::parse_web(bad).is_err(), "parse_web must reject {bad:?}");
+        }
+        // MEDIUM-5: parse errors must redact userinfo, path, and query tokens.
+        for secret_url in [
+            "http://alice:SUPERSECRET@127.0.0.1:8545/api?token=TOK999",
+            "https://rpc.example.com/v2/APIKEY12345?key=SECRETQUERY",
+            "http://127.0.0.1:99999/SECRET_PATH?auth=SECRET_Q",
+        ] {
+            let err = HttpUrl::parse(secret_url).unwrap_err().to_string();
+            assert!(!err.contains("SUPERSECRET"), "{err}");
+            assert!(!err.contains("TOK999"), "{err}");
+            assert!(!err.contains("APIKEY12345"), "{err}");
+            assert!(!err.contains("SECRETQUERY"), "{err}");
+            assert!(!err.contains("SECRET_PATH"), "{err}");
+            assert!(!err.contains("SECRET_Q"), "{err}");
+        }
+        // Also confirm `parse_web` & `redact_url_for_error` redact malformed userinfo, empty scheme, backslash paths, and empty host!
+        for secret_url in [
+            "https://alice:SUPERSECRET@rpc.example.com/v2/KEY123?tok=TOK",
+            "https://alice:SUPERSECRET#1@rpc.example.com/",
+            "https://alice:SUPERSECRET?x=1@rpc.example.com/",
+            "https://alice:SUPERSECRET/api",
+            "https://host:APIKEY123/api",
+            "://SECRET_TOKEN/path",
+            "https://rpc.example.com\\v2\\APIKEY123",
+        ] {
+            let err = HttpUrl::parse_web(secret_url).unwrap_err().to_string();
+            assert!(!err.contains("SUPERSECRET"), "{err}");
+            assert!(!err.contains("KEY123"), "{err}");
+            assert!(!err.contains("TOK"), "{err}");
+            assert!(!err.contains("APIKEY123"), "{err}");
+            assert!(!err.contains("SECRET_TOKEN"), "{err}");
+        }
+        assert_eq!(redact_url_for_error("https:///"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://user:pass@/"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("://SECRET/path"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://rpc.example.com\\v2\\APIKEY"), "https://rpc.example.com");
+        assert_eq!(redact_url_for_error("https://user:99999999/signet/api"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://user:0/signet/api"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://user:+80/signet/api"), "<redacted-url>");
+        assert_eq!(redact_url_for_error("https://[::1]:99999999/signet/api"), "<redacted-url>");
     }
 
     #[test]

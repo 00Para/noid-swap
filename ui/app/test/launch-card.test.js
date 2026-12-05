@@ -48,14 +48,14 @@ test("the approval's four plain lines for Alice, with the rate, the time and the
   assert.equal(lines[0], "You give 2,000 NOID and get 0.4 ETH (1 NOID = 0.0002 ETH). After this approval the program does every step by itself.");
   assert.equal(lines[1], "It takes about 50 minutes once both deposits are in. Keep this computer on and online until the swap shows Done.");
   // the deadline row gives a clock time (the deadline plus 20 blocks)
-  assert.match(lines[2], /^If Bob does not lock, or anything stops the swap, your NOID is back by about \d\d:\d\d, less about 0\.0206 NOID in fees\.$/);
+  assert.match(lines[2], /^If the other person does not lock, or anything stops the swap, your NOID is back by about \d\d:\d\d, less about 0\.0206 NOID in fees\.$/);
   // before the first reading there is no deadline row: the time is the relative one
   const pre = await openSwap(SW, (r) => {
     const p = payload(r, { autopilot: aliceAp(), l: { micro: 2000000000, wei: "400000000000000000" } });
     p.roles = { alice: null, bob: null };
     return p;
   });
-  assert.equal(linesOf(pre)[2], "If Bob does not lock, or anything stops the swap, your NOID is back about 6 h 45 min after you pressed Prepare, less about 0.0206 NOID in fees.");
+  assert.equal(linesOf(pre)[2], "If the other person does not lock, or anything stops the swap, your NOID is back about 6 h 45 min after you pressed Prepare, less about 0.0206 NOID in fees.");
   assert.equal(lines[3], `The ETH goes to ${PAYOUT_ETH}. What is left of the NOID goes to o1payoutxxxxxxxxxxxxxxxxxxxxxxxx.`);
   // the line's addresses are groups of four with no characters between them in the text
   const groups = approvalOf(page).all((n) => has(n, "addr-whole"))[0].all((n) => has(n, "g")).map((n) => n.textContent.replace(/\.$/, ""));
@@ -83,9 +83,9 @@ test("the approval's four plain lines for Bob: his NOID after the Parano1d fee, 
   const lines = linesOf(page);
   assert.equal(lines.length, 4);
   assert.equal(lines[0], "You give 0.4 ETH and get 1,999.9942 NOID after the Parano1d fee (1 ETH = 5,000 NOID). After this approval the program does every step by itself.");
-  assert.equal(lines[1], "After Alice takes the ETH, your program has at least about 75 minutes to claim your NOID. If this computer is off or offline for all that time, Alice can take the NOID back and you lose the ETH. Keep this computer on and online until the swap shows Done.");
+  assert.equal(lines[1], "After the other person takes the ETH, your program has at least about 75 minutes to claim your NOID. If this computer is off or offline for all that time, the other person can take the NOID back and you lose the ETH. Keep this computer on and online until the swap shows Done.");
   const stopped = mkLaunch("bob", { micro: 2000000000, wei: "400000000000000000" }).fees.stopped;
-  assert.equal(lines[2], `If Alice does not take the ETH, it is back about 2 h 20 min after your lock, less about ${L.fmtEth(stopped.eth_now_wei).text} ETH in fees.`);
+  assert.equal(lines[2], `If the other person does not take the ETH, it is back about 2 h 20 min after your lock, less about ${L.fmtEth(stopped.eth_now_wei).text} ETH in fees.`);
   assert.equal(lines[3], "The NOID goes to o1payoutxxxxxxxxxxxxxxxxxxxxxxxx. What is left of the ETH goes to " + PAYOUT_ETH + ".");
   // the sentence of his stake carries the figure of the profile: 75 minutes on mainnet, 5 on Sepolia
   const sep = await openSwap(SB, (r) => payload(r, { autopilot: bobAp(), l: { profile: "sepolia" } }));
@@ -104,7 +104,7 @@ test("without the swap's numbers the lines that need them are shortened and noth
   assert.equal(lines.length, 4);
   assert.equal(lines[0], "You give 5 NOID and get 0.001 ETH. After this approval the program does every step by itself.");
   assert.equal(lines[1], "Keep this computer on and online until the swap shows Done.");
-  assert.equal(lines[2], "If Bob does not lock, or anything stops the swap, your NOID comes back after the deadline.");
+  assert.equal(lines[2], "If the other person does not lock, or anything stops the swap, your NOID comes back after the deadline.");
   assert.equal(approvalOf(page).all((n) => has(n, "facts-line")).length, 0, "no rate and no fee lines");
 });
 
@@ -207,23 +207,23 @@ test("golden: the approval's request body and the typed amount are what they wer
 test("Alice's ask line on mainnet only: in the approval and on the Check stage's status", async () => {
   const mainnet = { summary: { network: "mainnet" } };
   const ap = await openSwap(SW, (r) => payload(r, { autopilot: aliceAp(), prog: mainnet }));
-  assert.ok(approvalOf(ap).all((n) => n.tag === "p" && n.textContent === "Bob's program said it can lock today: ask him before you approve."));
+  assert.ok(approvalOf(ap).all((n) => n.tag === "p" && n.textContent === "The other person's program said it can lock today: ask them before you approve."));
   const chk = await openSwap(SW, (r) => payload(r, { line_match: null, autopilot: aliceAp(), prog: mainnet }));
-  assert.match(card(chk), /While you compare: ask Bob whether his program says it can lock today\. If it says it cannot, stop here: nothing of yours is locked yet\./);
+  assert.match(card(chk), /While you compare: ask the other person whether their program says it can lock today\. If it says it cannot, stop here: nothing of yours is locked yet\./);
   const test = await openSwap(SW, (r) => payload(r, { line_match: null, autopilot: aliceAp(), l: { profile: "sepolia" } }));
-  assert.doesNotMatch(card(test), /ask Bob whether his program/);
+  assert.doesNotMatch(card(test), /ask the other person whether their program/);
   const test2 = await openSwap(SW, (r) => payload(r, { autopilot: aliceAp(), l: { profile: "sepolia" } }));
   assert.equal(approvalOf(test2).all((n) => has(n, "ask-bob")).length, 0);
 });
 
 test("Bob's lock check on the Check stage (mainnet): ok, not ok, loading and stale", async () => {
   const at = async (c) => openSwap(SB, (r) => payload(r, { line_match: null, autopilot: bobAp(), prog: { summary: { network: "mainnet" }, bob_can_lock: c } }));
-  assert.match(card(await at({ ok: true, state: "ok", why: null, share_text: "52.7" })), /Your program can lock on this swap now\. One producer mined 52\.7 % of recent Parano1d blocks\. You will be asked to confirm that you read this\. Tell Alice\./);
-  assert.match(card(await at({ ok: false, state: "no", why: "There is no second Parano1d node.", share_text: null })), /Your program would not lock now: There is no second Parano1d node\. Tell Alice before she deposits\./);
+  assert.match(card(await at({ ok: true, state: "ok", why: null, share_text: "52.7" })), /Your program can lock on this swap now\. One producer mined 52\.7 % of recent Parano1d blocks\. You will be asked to confirm that you read this\. Tell the other person\./);
+  assert.match(card(await at({ ok: false, state: "no", why: "There is no second Parano1d node.", share_text: null })), /Your program would not lock now: There is no second Parano1d node\. Tell the other person before they deposit\./);
   assert.match(card(await at({ ok: false, state: "loading", why: null, share_text: null })), /Reading who mined Parano1d's recent blocks…/);
   assert.match(card(await at({ ok: false, state: "stale", why: null, share_text: null })), /The last reading is old; the program reads again\./);
   // the share never refuses: a warning, said in words, and an unknown share too
-  assert.match(card(await at({ ok: true, state: "ok", why: null, share_text: "76.0", known: true, level: "high", warning: "One producer mined 76.0 % of recent Parano1d blocks. A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him." })), /Your program can lock on this swap now\. One producer mined 76\.0 % of recent Parano1d blocks\. A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him\. You will be asked to confirm that you read this\./);
+  assert.match(card(await at({ ok: true, state: "ok", why: null, share_text: "76.0", known: true, level: "high", warning: "One producer mined 76.0 % of recent Parano1d blocks. If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you." })), /Your program can lock on this swap now\. One producer mined 76\.0 % of recent Parano1d blocks\. If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you\. You will be asked to confirm that you read this\./);
   assert.match(card(await at({ ok: true, state: "ok", why: null, share_text: null, known: false, level: "unknown", warning: "The share of one producer in recent Parano1d blocks is unknown right now. A Bob who faces a miner who is Alice can lose his ETH." })), /Your program can lock on this swap now\. The share of one producer in recent Parano1d blocks is unknown right now\./);
   // not on a test network
   const test = await openSwap(SB, (r) => payload(r, { line_match: null, autopilot: bobAp(), l: { profile: "sepolia" }, prog: { bob_can_lock: { ok: true, state: "ok", share_text: "10" } } }));
@@ -268,7 +268,7 @@ const NEEDS = [
   ["send-fund", "Alice", "The funding was not sent.", /^Safe\. Your NOID is in this swap's own wallet; nothing is locked yet\./],
   ["send-lock", "Bob", "Your lock was not sent.", /^Safe\. Your ETH is in this swap's own key; nothing is locked yet\./],
   ["send-reveal", "Alice", "Taking the ETH did not go through yet.", /^Safe\. Your NOID is locked/],
-  ["send-claim", "Bob", "Your NOID claim was not sent.", /^Not safe yet\. Alice has the ETH/],
+  ["send-claim", "Bob", "Your NOID claim was not sent.", /^Not safe yet\. The other person has the ETH/],
   ["send-refund-eth", "Bob", "Your ETH refund did not go through yet.", /^Safe\. Only you can take this ETH back now/],
   ["send-recover", "Alice", "Taking your NOID back did not go through yet.", /^Safe\. Only you can take this NOID back now/],
   ["send-sweep-eth-alice", "Alice", "Sending what is left to your own address did not go through.", /^Safe\. It stays in this swap's own wallet or key until it is sent\./],
@@ -307,7 +307,7 @@ test("a needs-you entry by kind: outcome, stuck and cutoff change the first part
   const claim = await openSwap(SB, (r) => payload(r, { phase: "secret_seen", tick: { lock: mkLock({ claimed: true }), eth: { claimed: { lock_id: "0x1", preimage: "0x" + "5e".repeat(32) } } }, autopilot: { alice: null, bob: ON("bob", { needs_you: [{ spend: "send-claim", label: "Claim", reason: "r", need_kind: "refused" }] }) } }));
   const box = claim.byId("pg-card").all((n) => has(n, "alarm") && /Your NOID claim was not sent/.test(textOf(n)))[0];
   assert.ok(box && has(box, "danger"), "the claim's entry is a danger box");
-  assert.match(squash(textOf(box)), /Not safe yet\. Alice has the ETH; your claim must be in a block before about \d\d:\d\d\./);
+  assert.match(squash(textOf(box)), /Not safe yet\. The other person has the ETH; your claim must be in a block before about \d\d:\d\d\./);
 });
 
 // ---------------------------------------------------------------- the late claim
@@ -320,15 +320,15 @@ test("the late-claim box: danger, above the headline, no button, in both phases,
   assert.equal(box.attrs.role, "alert");
   assert.equal(box.querySelector("strong").textContent, "Your NOID claim is late");
   const t = squash(textOf(box));
-  assert.match(t, /Alice took the ETH 11 blocks ago\. Your program has not got your NOID claim into a block yet\./);
-  assert.match(t, /Not safe yet\. The claim must be in a block before about \d\d:\d\d\. After that, Alice can take the NOID back and you lose the ETH\./);
+  assert.match(t, /The other person took the ETH 11 blocks ago\. Your program has not got your NOID claim into a block yet\./);
+  assert.match(t, /Not safe yet\. The claim must be in a block before about \d\d:\d\d\. After that, the other person can take the NOID back and you lose the ETH\./);
   assert.match(t, /Keep this computer on and the program open\./);
   assert.match(t, /If the claim is still not in a block in 10 minutes, have it closed from a second computer: Menu, Help, Close a swap from a second computer\. That close can only pay your own address\./);
   assert.equal(box.all((n) => n.tag === "button").length, 0, "no 'I have dealt with it'");
   // above the headline
   assert.ok(seen.byId("pg-card").all((n) => has(n, "sc-safety"))[0].all((n) => has(n, "late-claim")).length === 1);
   const sub = await bob(lateOf("claim_submitted"));
-  assert.match(squash(textOf(sub.byId("pg-card").all((n) => has(n, "late-claim"))[0])), /Alice took the ETH 11 blocks ago\. Your claim was sent but is not in a block yet\./);
+  assert.match(squash(textOf(sub.byId("pg-card").all((n) => has(n, "late-claim"))[0])), /The other person took the ETH 11 blocks ago\. Your claim was sent but is not in a block yet\./);
   // no claim target row: the coins line stops at "yet"
   const bare = await bob(lateOf("secret_seen"), { eth: { claimed: { lock_id: "0x1", preimage: "0x" + "5e".repeat(32) } }, lock: mkLock({ claimed: true }) });
   assert.ok(bare.byId("pg-card").all((n) => has(n, "late-claim")).length === 1);
@@ -357,13 +357,13 @@ test("the notice: a swap with no swap file has Prepare (Alice) and Check (Bob) d
 // ---------------------------------------------------------------- the card's times
 test("the card's times: Alice 'back by about HH:MM' (the deadline plus 20 blocks) with the fold of how the times are counted; Bob's from Alice's last moment to reveal", async () => {
   const a = await openSwap(SW, (r) => payload(r, { phase: "funding_final", autopilot: { alice: ON("alice"), bob: null } }));
-  assert.match(card(a), /Waiting for Bob to lock his ETH If Bob does not lock: your NOID is back by about \d\d:\d\d\./);
+  assert.match(card(a), /Waiting for the other person to lock their ETH If the other person does not lock: your NOID is back by about \d\d:\d\d\./);
   const fold = a.byId("pg-card").all((n) => n.tag === "details" && has(n, "times-fold"))[0];
   assert.ok(fold);
   assert.equal(squash(textOf(fold.querySelector("summary"))), "How the times are counted");
   assert.match(squash(textOf(fold)), /Parano1d blocks come about every 30 seconds; faster blocks bring it sooner\./);
   const b = await openSwap(SB, (r) => payload(r, { phase: "locked", tick: { lock: mkLock({ timelock: NOW + 5000 }) }, autopilot: { alice: null, bob: ON("bob") } }));
-  assert.match(b.byId("pg-card").all((n) => has(n, "sc-status"))[0].textContent, /^Waiting for Alice to reveal the secret, until about \d\d:\d\d\. If Alice does not take the ETH: it is back by about \d\d:\d\d\.$/);
+  assert.match(b.byId("pg-card").all((n) => has(n, "sc-status"))[0].textContent, /^Waiting for the other person to reveal the secret, until about \d\d:\d\d\. If the other person does not take the ETH: it is back by about \d\d:\d\d\.$/);
 });
 
 // ---------------------------------------------------------------- done gating and rows

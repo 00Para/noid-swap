@@ -55,7 +55,7 @@ test("the first 'how you can lose' entry reads 'at least about N minutes' with N
   const first = d.rows.find((r) => r.id === "lose").items[0];
   assert.match(first, /has at least about 75 minutes to claim the NOID/);
   assert.equal(L.bobOnlineMin("production"), 75);
-  assert.match(first, /^If you sell ETH and your computer is off after Alice takes the ETH:/);
+  assert.match(first, /^If you sell ETH and your computer is off after the other person takes the ETH:/);
   assert.match(d.rows.find((r) => r.id === "lose").items[1], /about three quarters of recent blocks/);
 });
 

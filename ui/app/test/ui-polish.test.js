@@ -110,7 +110,7 @@ test("settings: RPC node groups use single-column grids so long URLs do not clip
   await page.byId("pg-bar").all((n) => n.tag === "button" && textOf(n).includes("Settings"))[0].click();
   await page.flush();
   const secs = page.byId("pg-root").all((n) => n.tag === "section" && has(n, "set-sec"));
-  for (const title of ["Parano1d node", "Ethereum node (Sepolia)", "Ethereum node (mainnet)", "Rehearsal chain"]) {
+  for (const title of ["Parano1d node", "Ethereum test node (Sepolia)", "Ethereum node (mainnet)", "Rehearsal chain"]) {
     const sec = secs.find((s) => s.querySelector("h2").textContent === title);
     assert.ok(sec, title);
     const grid = sec.all((n) => has(n, "form-grid"))[0];

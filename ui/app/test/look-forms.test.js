@@ -33,7 +33,7 @@ test("the new-swap form: the side first and on its own, then the convert with th
   const section = root.children[0];
   assert.ok(has(section, "pg-form") && has(section, "ns"));
   const order = section.children.map((c) => (has(c, "card-head") ? "head" : has(c, "invite-open") ? "invite" : has(c, "field") ? "field:" + c.all((n) => n.tag === "select")[0].attrs.id : has(c, "convert") ? "convert" : has(c, "ns-facts") ? "facts" : has(c, "ns-sec") ? "sec:" + c.querySelector("h2").textContent : has(c, "ack") ? "ack" : has(c, "form-end") ? "end" : c.tag));
-  assert.deepEqual(order.slice(0, 8), ["head", "invite", "field:ns-role", "field:ns-profile", "convert", "facts", "sec:Bob's addresses", "sec:Your own addresses"]);
+  assert.deepEqual(order.slice(0, 9), ["head", "sec:Swap NOID with", "invite", "field:ns-role", "details", "convert", "facts", "sec:The other person's addresses", "sec:Your own addresses"]);
   assert.equal(order[order.length - 1], "end");
   // each amount is a block: the label, the coin glyph, the figure, the ticker, the chain, then its hint and its error
   const convert = section.children.find((c) => has(c, "convert"));
@@ -48,7 +48,7 @@ test("the new-swap form: the side first and on its own, then the convert with th
   assert.equal(root.all((n) => n.tag === "label" && n.attrs.for === "ns-noid_amount").length, 1);
   assert.equal(g("ns-noid_amount").attrs["aria-describedby"], "ns-hint-noid_amount ns-err-noid_amount");
   // the two address grids keep the form-grid class and the address fields are marked code
-  const secs = section.children.filter((c) => has(c, "ns-sec"));
+  const secs = section.children.filter((c) => has(c, "ns-sec") && !has(c, "ns-pick"));
   for (const s of secs) assert.equal(s.all((n) => has(n, "form-grid")).length, 1);
   for (const id of ["ns-bob_noid", "ns-bob_eth", "ns-noid_payout", "ns-eth_payout", "ns-contract"]) assert.equal(has(root.all((n) => n.attrs.id === id)[0].parent, "code"), true, id);
 });
@@ -59,7 +59,7 @@ test("the side decides which amount is given and which section is there: Bob giv
   const section = root.children[0];
   assert.equal(has(section, "is-bob"), true, "the form carries the side, so the blocks swap places");
   assert.deepEqual([textOf(label("ns-noid_amount")).trim(), textOf(label("ns-eth_amount")).trim()], ["You get", "You give"]);
-  const secs = section.children.filter((c) => has(c, "ns-sec"));
+  const secs = section.children.filter((c) => has(c, "ns-sec") && !has(c, "ns-pick"));
   assert.equal(secs[0].hidden, true);
   assert.equal(secs[1].hidden, false);
   const own = secs[1].all((n) => n.tag === "input").map((n) => n.attrs.id);
@@ -93,10 +93,10 @@ test("the invitation box says what it does until a file is read, then turns fill
   await g("ns-open-invitation").click();
   await new Promise((r) => setImmediate(r));
   assert.equal(has(box, "filled"), true);
-  assert.match(textOf(g("ns-inv-note")), /^Filled from Bob's invitation\. Check every value against what you agreed with Bob; nothing is made until you press Make the swap\.$/);
+  assert.match(textOf(g("ns-inv-note")), /^Filled from the other person's invitation\. Check every value against what you agreed with them; nothing is made until you press Make the swap\.$/);
   assert.equal(g("ns-inv-note").hidden, false);
   // the button keeps its words and its description
-  assert.equal(textOf(g("ns-open-invitation")), "Open Bob's invitation…");
+  assert.equal(textOf(g("ns-open-invitation")), "Open the other person's invitation…");
   assert.equal(g("ns-open-invitation").attrs["aria-describedby"], "ns-inv-hint");
   await pickRole(g, "bob");
   assert.equal(has(box, "filled"), false);
@@ -145,13 +145,13 @@ test("settings: each group is a section with a title and one line on the left an
   assert.equal(secs.length, 8);
   assert.equal(root.all((n) => n.tag === "fieldset" || n.tag === "legend").length, 0);
   const lines = secs.map((s) => [s.querySelector("h2").textContent, (s.children[0].children[1] || { textContent: null }).textContent]);
-  assert.deepEqual(lines.slice(0, 6), [["Parano1d node", "This machine only: the node of the Parano1d wallet app."], ["Ethereum node (Sepolia)", "Sepolia, the public test network."], ["Ethereum node (mainnet)", "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address."], ["Your addresses", "They fill the form of a new swap."], ["Updates", "The program never installs anything by itself."], ["Alerts", "No alert address is set."]]);
+  assert.deepEqual(lines.slice(0, 6), [["Parano1d node", "This machine only: the node of the Parano1d wallet app."], ["Ethereum node (mainnet)", "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address."], ["Your addresses", "They fill the form of a new swap."], ["Updates", "The program never installs anything by itself."], ["Alerts", "No alert address is set."], ["Ethereum test node (Sepolia)", "Sepolia, the public test network."]]);
   for (const s of secs) {
     assert.deepEqual(s.children.map((c) => c.className), ["set-head", "set-body"]);
     assert.equal(root.all((n) => n.attrs.id === s.attrs["aria-labelledby"]).length, 1);
   }
   // the address grids keep the form-grid class, and the addresses are one column
-  const addr = secs[3].all((n) => has(n, "form-grid"))[0];
+  const addr = secs[2].all((n) => has(n, "form-grid"))[0];
   assert.equal(has(addr, "one"), true);
   assert.equal(secs[0].all((n) => has(n, "form-grid")).length, 1);
 });
@@ -162,7 +162,7 @@ test("settings: the end row holds Save settings and its note; the advanced fold 
   assert.equal(textOf(end.children[0]), "Save settings");
   assert.equal(end.children[1].attrs.id, "st-note");
   const fold = g("st-advanced");
-  assert.equal(fold.all((n) => has(n, "set-sec")).length, 2);
+  assert.equal(fold.all((n) => has(n, "set-sec")).length, 3);
   assert.equal(fold.open, false);
 });
 
@@ -177,4 +177,43 @@ test("the forms' rules of the stylesheet: the three pinned lines are untouched a
     for (const one of l.slice(0, l.indexOf("{")).split(",")) assert.match(one.trim(), /^(\.pg-form|\.ns|\.st|\.invite|\.form-end|\.set-|\.ns-sec)/, `not scoped to the forms: ${one.trim()}`);
   }
   assert.ok(css.split("\n").some((l) => l === ".spend-box p, .confirm-body p { overflow-wrap: anywhere; }"));
+});
+
+test("Post an offer: the row is 'You give' with the Ethereum coins only (the board posts Ethereum-side offers; Solana has its own screen), and no side picker is shown", async () => {
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ form }) }), "GET /api/settings": { ok: true, settings: SETTINGS } }) });
+  await page.byId("pg-post-offer").click();
+  await page.flush();
+  const root = page.byId("pg-root");
+  const tiles = root.all((n) => n.tag === "button" && has(n, "ns-tile"));
+  assert.ok(tiles.length >= 1);
+  assert.ok(tiles.every((t) => t.querySelector(".ns-tile-s").textContent === "on Ethereum"), "no Solana tile on the offer screen");
+  assert.equal(root.all((n) => n.attrs.id === "ns-h-pick")[0].textContent, "You give");
+  assert.equal(root.all((n) => n.attrs.id === "ns-h")[0].textContent, "Post an offer");
+});
+
+test("the first row of the form is 'Swap NOID with': a tile per coin with its mark and its chain, ETH on, and the Solana tiles open the Solana panel on that coin", async () => {
+  const { page, root } = await formPage();
+  const tiles = root.all((n) => n.tag === "button" && has(n, "ns-tile"));
+  const words = tiles.map((t) => [t.querySelector(".ns-tile-t").textContent, t.querySelector(".ns-tile-s").textContent]);
+  assert.deepEqual(words, [["ETH", "on Ethereum"], ["SOL", "on Solana"], ["USDC", "on Solana"]]);
+  assert.deepEqual(tiles.map((t) => t.attrs["aria-pressed"]), ["true", "false", "false"], "the form's own asset is the one that is on");
+  for (const t of tiles) assert.ok(t.all((n) => n.tag === "svg").length >= 1, "every tile carries its coin's mark");
+  assert.equal(page.byId("sol-root").hidden, true);
+  await tiles[1].click(); // SOL on Solana
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, false, "the Solana panel opens");
+  assert.equal(page.byId("sol-asset-select").value, "sol", "on SOL");
+  assert.equal(page.byId("ns-h"), null, "the New swap form is left");
+});
+
+test("the top bar has an Offers button: it opens the Orderbook, which the desktop program had no way to reach", async () => {
+  const { page } = await formPage();
+  const btn = page.byId("pg-ob-toggle");
+  assert.ok(btn, "an Offers button is in the bar");
+  assert.equal(textOf(btn).trim(), "Offers");
+  assert.equal(page.byId("ob-root").hidden, true);
+  await btn.click();
+  await page.flush();
+  assert.equal(page.byId("ob-root").hidden, false, "the Orderbook opens");
+  assert.ok(page.calls.some((c) => c.url === "/api/orderbook/snapshot"), "and loads the offers");
 });

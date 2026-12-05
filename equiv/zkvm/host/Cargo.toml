@@ -17,7 +17,13 @@ prove = ["risc0-zkvm/prove"]
 equiv-methods = { path = "../methods" }
 equiv-portable = { path = "../../portable" }
 # `disable-dev-mode` (REVIEW-3 G1): a build that can never accept a dev-mode (fake) receipt, whatever the environment says.
-risc0-zkvm = { version = "3", default-features = false, features = ["client", "disable-dev-mode"] }
+# `>= 3.1.0, < 4` forbids downgrade to `< 3.1.0` vulnerable to GHSA-g6qg-9j8p-7j87 / GHSA-qvmf-qrrq-p2w4 / GHSA-mm6c-35cm-g4x2.
+# Verify-only core (`std` + `disable-dev-mode`) compiles on every target including native Windows;
+# `client` (IPC proving via UnixStream to `r0vm`) is Unix-only because risc0-zkvm 3.1.0's client uses `std::os::unix`.
+risc0-zkvm = { version = ">= 3.1.0, < 4", default-features = false, features = ["std", "disable-dev-mode"] }
 bincode = "1.3"
 bech32 = "0.11"
 hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+risc0-zkvm = { version = ">= 3.1.0, < 4", default-features = false, features = ["client", "disable-dev-mode"] }

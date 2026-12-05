@@ -196,7 +196,7 @@ test("the check line: a numbered part, the four groups in four cells with the te
   assert.ok(has(part, "sc-part"));
   const h3 = part.querySelector("h3");
   assert.equal(h3.querySelector(".n").textContent, "2");
-  assert.match(squash(textOf(h3)), /^2 Compare the check lines with Bob$/);
+  assert.match(squash(textOf(h3)), /^2 Compare the check lines with the other person$/);
   const line = part.all((n) => has(n, "bundle-check"))[0];
   assert.ok(has(line, "grouped"));
   assert.deepEqual(line.all((n) => n.tag === "span").map((n) => n.textContent), ["b427", "1c7f", "3ea5", "1fe7"]);
@@ -210,8 +210,8 @@ test("the check line: a numbered part, the four groups in four cells with the te
   const row = give.all((n) => has(n, "file-row"))[0];
   assert.equal(row.children[0].tag, "svg");
   assert.equal(row.querySelector(".name").textContent, "alice.bundle.json");
-  assert.match(row.querySelector(".note").textContent, /^Bob needs this file to check your swap\. It holds no secret\. Save a copy and send it to him as a file, not as pasted text\.$/);
-  assert.ok(btnWith(row, "Save a copy for Bob…"));
+  assert.match(row.querySelector(".note").textContent, /^The other person needs this file to check your swap\. It holds no secret\. Save a copy and send it to them as a file, not as pasted text\.$/);
+  assert.ok(btnWith(row, "Save a copy for the other person…"));
   assert.equal(give.all((n) => has(n, "chip")).length, 0);
 });
 
@@ -219,10 +219,10 @@ test("Bob: the invitation and Alice's file are two numbered parts, each a file r
   const page = await openSwap(F.SWAP_B, (r) => startPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-bob")], run: { wallet: { roles: { alice: {}, bob: { swap_file: false, addresses_file: true, key_address: KEY_ADDR, status: null } } } }, check_line: null }));
   const parts = card0(page).all((n) => has(n, "sc-part"));
   assert.equal(parts.length, 2);
-  assert.deepEqual(parts.map((p) => squash(textOf(p.querySelector("h3")))), ["1 Send Alice an invitation", "2 Choose the file Alice sends back"]);
+  assert.deepEqual(parts.map((p) => squash(textOf(p.querySelector("h3")))), ["1 Send the other person an invitation", "2 Choose the file the other person sends back"]);
   for (const p of parts) assert.equal(p.all((n) => has(n, "file-row")).length, 1);
-  assert.ok(btnWith(parts[0], "Save an invitation for Alice…"));
-  assert.ok(btnWith(parts[1], "Choose Alice's file…"));
+  assert.ok(btnWith(parts[0], "Save an invitation for the other person…"));
+  assert.ok(btnWith(parts[1], "Choose the other person's file…"));
 });
 
 test("the deposit: a block of three lines for each coin (who with its state, what to send, where to), the address shortened with its icon, the deadline with its icon and a bold time", async () => {

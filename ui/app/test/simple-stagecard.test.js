@@ -189,9 +189,9 @@ test("Alice, Set up: the program makes her wallet by itself (no button); a faile
   assert.deepEqual(failed.posted[0], ["/api/action", { id: "setup", swap: F.SWAP_A }]);
 });
 
-test("Alice, Set up: with her wallet made, 'Prepare the swap when Bob is ready' says the 25 minutes and has the Prepare button", async () => {
+test("Alice, Set up: with her wallet made, 'Prepare the swap when the other person is ready' says the 25 minutes and has the Prepare button", async () => {
   const page = await openSwap(F.SWAP_A, (r) => F.runPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-alice")], wallet: { roles: { alice: { swap_file: false, addresses_file: true, status: null }, bob: {} } } }));
-  assert.equal(head(page), "Prepare the swap when Bob is ready");
+  assert.equal(head(page), "Prepare the swap when the other person is ready");
   assert.match(card(page), /From then on you have about 25 minutes to deposit, or the swap does not start\./);
   assert.equal(nowStage(page), "Set up");
   assert.equal(page.byId("pg-card").all((n) => n.tag === "button").length, 1, "one action");
@@ -206,18 +206,18 @@ test("Alice, Set up: with her wallet made, 'Prepare the swap when Bob is ready' 
 
 test("Alice, Check: the file for Bob and the check-line box are the card's one action; the lines are not compared yet", async () => {
   const page = await openSwap(F.SWAP_A, (r) => startPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-alice"), F.job("prepare", { stdout: `bundle copied to /x/alice.bundle.json -- bundle check: ${HEX} ok` })] }));
-  assert.equal(head(page), "Send Bob your file, then compare check lines");
+  assert.equal(head(page), "Send the other person your file, then compare check lines");
   assert.equal(nowStage(page), "Check");
   assert.deepEqual(doneStages(page), ["Set up"]);
   const t = card(page);
-  for (const w of ["Give Bob your swap file", "Save a copy for Bob…", "Compare the check lines", "b427 1c7f 3ea5 1fe7", "All 16 digits must be the same. If they differ, or his program refused your file, stop: do not approve and do not deposit."]) assert.ok(t.includes(w), w);
+  for (const w of ["Give the other person your swap file", "Save a copy for the other person…", "Compare the check lines", "b427 1c7f 3ea5 1fe7", "All 16 digits must be the same. If they differ, or their program refused your file, stop: do not approve and do not deposit."]) assert.ok(t.includes(w), w);
   // the confirm box is on the card once, and no approval is offered before it
   assert.equal(ids(page, "cl-match"), 1);
   assert.equal(ids(page, "ap-typed"), 0);
   assert.ok(page.byId("pg-card").all((n) => n.attrs.id === "cl-match").length === 1, "on the card, not in Details");
   // the same on a swap page with a tick
   const ticked = await openSwap(F.SWAP_A, (r) => cardPayload(r));
-  assert.equal(head(ticked), "Send Bob your file, then compare check lines");
+  assert.equal(head(ticked), "Send the other person your file, then compare check lines");
   assert.equal(ids(ticked, "cl-match"), 1);
 });
 
@@ -338,13 +338,13 @@ test("Alice, Swap by phase: the headline and the status line of each phase, with
   assert.equal(head(inContract), "Your NOID is in the swap contract");
   assert.equal(nowStage(inContract), "Swap");
   const waiting = await at("funding_final");
-  assert.equal(head(waiting), "Waiting for Bob to lock his ETH");
-  assert.match(card(waiting), /If Bob does not lock: your NOID is back by about \d\d:\d\d\./);
+  assert.equal(head(waiting), "Waiting for the other person to lock their ETH");
+  assert.match(card(waiting), /If the other person does not lock: your NOID is back by about \d\d:\d\d\./);
   assert.equal(waiting.byId("pg-card").all((n) => n.tag === "button").length, 0, "no action while waiting");
   const seen = await at("lock_seen", { tick: { lock: mkLock() } });
-  assert.equal(head(seen), "Bob's lock is seen");
+  assert.equal(head(seen), "The other person's lock is seen");
   const reveal = await at("lock_final", { tick: { lock: mkLock({ timelock: NOW + 9000 }) } });
-  assert.equal(head(reveal), "Bob locked. Collecting your ETH");
+  assert.equal(head(reveal), "The other person locked. Collecting your ETH");
   assert.match(card(reveal), /The program reveals the secret on Ethereum before about \d\d:\d\d\./);
   assert.equal(head(await at("reveal_submitted", { tick: { lock: mkLock({ timelock: NOW + 9000 }) } })), "Your reveal was sent");
   assert.equal(head(await at("revealed", { tick: { lock: mkLock({ timelock: NOW + 9000 }) } })), "Your reveal is mined");
@@ -378,32 +378,32 @@ test("Alice, Done, refund and abort: the end of the swap in plain words, with th
 
 const bobWallet = (o = {}) => ({ roles: { alice: {}, bob: { swap_file: false, addresses_file: true, key_address: KEY_ADDR, status: null, ...o } } });
 
-test("Bob, Set up: his key by itself; then 'Send Alice your invitation' with both ways on (the invitation, or her file if it is already here); saved, the card moves to choosing her file", async () => {
+test("Bob, Set up: his key by itself; then 'Send the other person your invitation' with both ways on (the invitation, or her file if it is already here); saved, the card moves to choosing her file", async () => {
   const running = await openSwap(F.SWAP_B, (r) => F.runPayload(r, { first_steps: { running: "wallet", failed: null, waiting: null } }));
   assert.equal(head(running), "Setting up this swap");
   assert.match(card(running), /Making this swap's own Ethereum key\. Nothing is sent\./);
   const inv = await openSwap(F.SWAP_B, (r) => startPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-bob")], run: { wallet: bobWallet() } }), { "POST /api/invitation/save": (u, b) => { inv.posted.push(["/api/invitation/save", b]); return { status: 200, body: { ok: true, saved: true } }; } });
-  assert.equal(head(inv), "Send Alice your invitation");
-  assert.match(card(inv), /Then wait for her swap file and choose it here\. Do not send coins yet\./);
+  assert.equal(head(inv), "Send the other person your invitation");
+  assert.match(card(inv), /Then wait for their swap file and choose it here\. Do not send coins yet\./);
   assert.equal(nowStage(inv), "Set up");
-  assert.ok(btnWith(inv.byId("pg-card"), "Save an invitation for Alice…") && btnWith(inv.byId("pg-card"), "Choose Alice's file…"), "both are reachable: the file can be here already");
-  await btnWith(inv.byId("pg-card"), "Choose Alice's file…").click();
+  assert.ok(btnWith(inv.byId("pg-card"), "Save an invitation for the other person…") && btnWith(inv.byId("pg-card"), "Choose the other person's file…"), "both are reachable: the file can be here already");
+  await btnWith(inv.byId("pg-card"), "Choose the other person's file…").click();
   await inv.flush();
   assert.deepEqual(inv.posted[0], ["/api/action", { id: "join", swap: F.SWAP_B }], "the table's join: the program's dialog decides the file");
-  await btnWith(inv.byId("pg-card"), "Save an invitation for Alice…").click();
+  await btnWith(inv.byId("pg-card"), "Save an invitation for the other person…").click();
   await inv.flush();
   assert.deepEqual(inv.posted[1], ["/api/invitation/save", { swap: F.SWAP_B }]);
-  assert.equal(head(inv), "Choose Alice's swap file");
+  assert.equal(head(inv), "Choose the other person's swap file");
   assert.equal(nowStage(inv), "Check");
   assert.match(card(inv), /The program checks it against your own terms\. Nothing is sent\./);
-  assert.ok(btnWith(inv.byId("pg-card"), "Choose Alice's file…") && btnWith(inv.byId("pg-card"), "Save the invitation again…"));
+  assert.ok(btnWith(inv.byId("pg-card"), "Choose the other person's file…") && btnWith(inv.byId("pg-card"), "Save the invitation again…"));
 });
 
 test("Bob, Check, Approve and Deposit", async () => {
   const check = await openSwap(F.SWAP_B, (r) => cardPayload(r));
-  assert.equal(head(check), "Compare check lines with Alice");
+  assert.equal(head(check), "Compare check lines with the other person");
   assert.equal(nowStage(check), "Check");
-  assert.match(card(check), /Alice read me her line and all 16 digits match/);
+  assert.match(card(check), /The other person read me their line and all 16 digits match/);
   assert.equal(ids(check, "cl-match"), 1);
   const approve = await openSwap(F.SWAP_B, (r) => cardPayload(r, { line_match: { hex: HEX, at: NOW } }));
   assert.equal(head(approve), "Approve this swap");
@@ -411,7 +411,7 @@ test("Bob, Check, Approve and Deposit", async () => {
   assert.equal(ids(approve, "ap-stmt-alice_check_matches"), 1);
   const dep = await openSwap(F.SWAP_B, (r) => cardPayload(r, { line_match: { hex: HEX, at: NOW }, autopilot: { alice: null, bob: ON("bob") }, status: status("bob", { covered: false }) }));
   assert.equal(head(dep), "Deposit 0.0012 ETH");
-  assert.match(card(dep), /Your lock goes out once Alice's funding is final and your deposit is seen\./);
+  assert.match(card(dep), /Your lock goes out once the other person's funding is final and your deposit is seen\./);
   assert.equal(dep.byId("pg-card").all((n) => n.className.includes("deposit-row")).length, 1);
   assert.doesNotMatch(card(dep), /Exact amount needed/);
   assert.match(squash(dep.text("next-action")), /Exact amount needed: 1,200,000,000,000,000 wei \(0\.0012 ETH\): the 0\.001 ETH you lock and the fees of the lock and of a refund\. This key holds 5,000,000,000,000,000 wei now, short by 900,000,000,000,000 wei\./);
@@ -419,14 +419,14 @@ test("Bob, Check, Approve and Deposit", async () => {
 
 test("Bob, Swap by phase, Done and refund", async () => {
   const at = (phase, o = {}) => openSwap(F.SWAP_B, (r) => cardPayload(r, { phase, line_match: { hex: HEX, at: NOW }, autopilot: { alice: null, bob: ON("bob") }, status: status("bob"), ...o }));
-  assert.equal(head(await at("received")), "Waiting for Alice's funding");
+  assert.equal(head(await at("received")), "Waiting for the other person's funding");
   assert.match(card(await at("received")), /Deposit received\. Nothing of yours is locked yet\./);
-  assert.equal(head(await at("funded")), "Alice's NOID is seen");
-  assert.equal(head(await at("funding_final")), "Alice's funding is final");
+  assert.equal(head(await at("funded")), "The other person's NOID is seen");
+  assert.equal(head(await at("funding_final")), "The other person's funding is final");
   assert.equal(head(await at("lock_submitted")), "Your lock is being sent");
   const locked = await at("locked", { tick: { lock: mkLock({ timelock: NOW + 5000 }) } });
   assert.equal(head(locked), "Your ETH is locked");
-  assert.match(card(locked), /Waiting for Alice to reveal the secret, until about \d\d:\d\d\. If she does not, your ETH comes back\./);
+  assert.match(card(locked), /Waiting for the other person to reveal the secret, until about \d\d:\d\d\. If they do not, your ETH comes back\./);
   assert.equal(nowStage(locked), "Swap");
   const secret = await at("secret_seen", { tick: { lock: mkLock({ claimed: true }), eth: { claimed: { lock_id: "0x1", preimage: "0x" + "5e".repeat(32) } } } });
   assert.equal(head(secret), "Collecting your NOID");
@@ -583,7 +583,7 @@ test("Details opens once when the card starts to say it needs a look, and a pers
   phase = "funding_final";
   await page.intervals[0].f();
   await page.flush();
-  assert.equal(head(page), "Waiting for Bob to lock his ETH");
+  assert.equal(head(page), "Waiting for the other person to lock their ETH");
 });
 
 test("a swap that cannot be read: the card says so with the program's own words and opens Details", async () => {
@@ -715,18 +715,18 @@ test("the card adds no request: the buttons it draws are the page's own (a table
 const BOB_ON = { alice: null, bob: ON("bob") };
 
 test("M1: a deposit that is short says so on the card, in plain units, and says what the step waits for; nothing arrived means no 'short' line", async () => {
-  // the live case: Bob approved, Alice's funding is final, his key holds 0.0011 of 0.0019 ETH
+  // the live case: Bob approved, The other person's funding is final, his key holds 0.0011 of 0.0019 ETH
   const short = await openSwap(F.SWAP_B, (r) => cardPayload(r, { phase: "funding_final", line_match: { hex: HEX, at: NOW }, autopilot: BOB_ON, status: status("bob", { covered: false, balance: "1100000000000000", required: "1900000000000000", shortfall: "800000000000000" }) }));
   assert.equal(head(short), "Deposit 0.0019 ETH");
   assert.ok(card(short).includes("Short: this key holds 0.0011 ETH of 0.0019 ETH; send 0.0008 ETH more."), card(short));
   const line = short.byId("pg-card").all((n) => n.tag === "p" && n.attrs.role === "alert" && /^Short:/.test(squash(textOf(n))))[0];
   assert.ok(line, "an alert line, always visible");
-  assert.match(card(short), /Alice's funding is final: your lock waits only for your deposit\./);
+  assert.match(card(short), /The other person's funding is final: your lock waits only for your deposit\./);
   assert.equal(detailsOpen(short), false);
   // nothing arrived yet: no short line, and the plain status
   const none = await openSwap(F.SWAP_B, (r) => cardPayload(r, { phase: "received", line_match: { hex: HEX, at: NOW }, autopilot: BOB_ON, status: status("bob", { covered: false, balance: "0", required: "1900000000000000", shortfall: "1900000000000000" }) }));
   assert.doesNotMatch(card(none), /Short:/);
-  assert.match(card(none), /Your lock goes out once Alice's funding is final and your deposit is seen\./);
+  assert.match(card(none), /Your lock goes out once the other person's funding is final and your deposit is seen\./);
   // Alice: the NOID short, with the funding window running
   const alice = await openSwap(F.SWAP_A, (r) => cardPayload(r, { line_match: { hex: HEX, at: NOW }, autopilot: { alice: ON("alice"), bob: null }, status: status("alice", { covers: false, plain: 3000000, need: 5009000 }), tick: { notes: ["funding window: 30 blocks left before it is too late to fund (lock-by 1, tip 2)"] } }));
   assert.match(card(alice), /Short: this wallet holds 3 NOID of 5\.009 NOID; send 2\.009 NOID more\./);
@@ -800,7 +800,7 @@ test("S2: an approval that lapses in flight keeps the progress line on Swap and 
   assert.match(card(claim), /Approve before about \d\d:\d\d, or the claim is late\./);
   assert.equal(nowStage(claim), "Swap");
   const locked = await lapsed("bob", "locked", { lock: mkLock({ timelock: NOW + 5000 }) });
-  assert.match(card(locked), /Alice can reveal until about \d\d:\d\d; approve before then, so the claim is not late\./);
+  assert.match(card(locked), /The other person can reveal until about \d\d:\d\d; approve before then, so the claim is not late\./);
   const wait = await lapsed("alice", "funding_final", {});
   assert.match(card(wait), /The deadline is about \d\d:\d\d\./);
   assert.equal(nowStage(wait), "Swap");
@@ -865,7 +865,7 @@ test("N1: the engine's 'the lock is still allowed' note is a warning above the h
     assert.equal(page.byId("pg-card").all((n) => n.className.includes("deposit-row")).length, 1, "the rows stay on the card");
     assert.ok(btnWith(page.byId("pg-card"), "Copy amount"), "Copy amount stays");
     assert.match(card(page), /Short: this key holds 0\.0011 ETH of 0\.0019 ETH; send 0\.0008 ETH more\./);
-    assert.match(card(page), /Alice's funding is final: your lock waits only for your deposit\. The engine says: nominal lock-by/);
+    assert.match(card(page), /The other person's funding is final: your lock waits only for your deposit\. The engine says: nominal lock-by/);
   }
   const tip = await bobAt("the tip is the last lock height 280120 (nominal lock-by 280130); see the action");
   assert.equal(head(tip), "Deposit 0.0019 ETH");

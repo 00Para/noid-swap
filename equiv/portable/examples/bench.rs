@@ -22,8 +22,11 @@ fn main() {
     let stock = t.elapsed() / n;
     println!("raw   statement: {raw:?}   stock statement: {stock:?}   (acc {acc})");
     println!(
-        "gf_mul per permutation = {}, squarings = {}",
+        "muls/perm = {} ({} variable gf_mul + {} constant nibble-LUT), squarings = {}, rodata = {} bytes",
         equiv_portable::MULS_PER_PERMUTATION,
-        equiv_portable::SQRS_PER_PERMUTATION
+        equiv_portable::SBOX_MULS_PER_PERMUTATION,
+        equiv_portable::MDS_CONST_MULS_PER_PERMUTATION,
+        equiv_portable::SQRS_PER_PERMUTATION,
+        equiv_portable::RODATA_TABLES_BYTES,
     );
 }

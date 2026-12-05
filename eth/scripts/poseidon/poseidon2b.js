@@ -64,20 +64,29 @@ const MDS_FULL = parseMatrix(constSrc, "MDS_FULL", 4, 4);
 const MDS_PARTIAL = parseMatrix(constSrc, "MDS_PARTIAL", 4, 4);
 if (TOWER_TO_FLAT.length !== 128 || FLAT_TO_TOWER.length !== 128) throw new Error("basis tables: bad length");
 
-// ---- spec literals that sit in lib.rs as code: parse, then assert the shape we rely on ----------
+// ---- spec literals in lib.rs / constants.rs: parse, then assert the shape we rely on ------------
+const specSrc = libSrc + "\n" + constSrc;
 // `pub const ADDRFIX_LABEL: u64 = u64::from_be_bytes(*b"ADDRFIX_");`
-if (!/pub const ADDRFIX_LABEL: u64 = u64::from_be_bytes\(\*b"ADDRFIX_"\);/.test(libSrc)) {
-  throw new Error("lib.rs: ADDRFIX_LABEL definition changed; update poseidon2b.js");
+if (!/pub const ADDRFIX_LABEL: u64 = u64::from_be_bytes\(\*b"ADDRFIX_"\);/.test(specSrc)) {
+  throw new Error("equiv/portable: ADDRFIX_LABEL definition changed; update poseidon2b.js");
 }
 const ADDRFIX = BigInt("0x" + Buffer.from("ADDRFIX_").toString("hex"));
 // `pub const DERIVE_TAG: u128 = 0x6E6F69642D64657269;`  ("noid-deri")
-const tagMatch = /pub const DERIVE_TAG: u128 = (0x[0-9A-Fa-f_]+);/.exec(libSrc);
-if (!tagMatch) throw new Error("lib.rs: DERIVE_TAG not found");
+const tagMatch = /pub const DERIVE_TAG: u128 = (0x[0-9A-Fa-f_]+);/.exec(specSrc);
+if (!tagMatch) throw new Error("equiv/portable: DERIVE_TAG not found");
 const DERIVE_TAG = BigInt(tagMatch[1].replace(/_/g, ""));
 if (DERIVE_TAG !== BigInt("0x" + Buffer.from("noid-deri").toString("hex"))) throw new Error('DERIVE_TAG is not "noid-deri"');
-// pad block of Derive: `st[0] ^= 0x80;` and `st[1] ^= 1u128 << 120;`
-if (!/st\[0\] \^= 0x80;/.test(libSrc) || !/st\[1\] \^= 1u128 << 120;/.test(libSrc)) {
-  throw new Error("lib.rs: Derive pad block changed; update poseidon2b.js");
+// pad block of Derive: either tower-basis `st[0] ^= 0x80;` / `st[1] ^= 1u128 << 120;` in lib.rs,
+// or flat-basis `PAD0_FLAT = tower_to_flat_const(0x80)` / `PAD1_FLAT = tower_to_flat_const(1u128 << 120)`
+// in constants.rs XORed into `st[0]` / `st[1]` in lib.rs.
+const hasTowerPad = /st\[0\] \^= 0x80;/.test(libSrc) && /st\[1\] \^= 1u128 << 120;/.test(libSrc);
+const hasFlatPad =
+  /const PAD0_FLAT: u128 = tower_to_flat_const\(0x80\);/.test(constSrc) &&
+  /const PAD1_FLAT: u128 = tower_to_flat_const\(1u128 << 120\);/.test(constSrc) &&
+  /st\[0\] \^= PAD0_FLAT;/.test(libSrc) &&
+  /st\[1\] \^= PAD1_FLAT;/.test(libSrc);
+if (!hasTowerPad && !hasFlatPad) {
+  throw new Error("equiv/portable: Derive pad block changed; update poseidon2b.js");
 }
 const PAD0 = 0x80n;
 const PAD1 = 1n << 120n;

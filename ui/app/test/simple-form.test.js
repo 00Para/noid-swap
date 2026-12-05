@@ -1,6 +1,6 @@
 "use strict";
 // The new-swap form and the settings screen of program mode: the layout of the form (the main fields, the remember tick, the optional settings with the program's own contract),
-// the prefill rules, Alice's "Open Bob's invitation…", and the settings screen with its closed "Advanced" fold. Page only: what the routes answer is faked.
+// the prefill rules, Alice's "Open the other person's invitation…", and the settings screen with its closed "Advanced" fold. Page only: what the routes answer is faked.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { loadPage, textOf } = require("./program-page-dom");
@@ -54,7 +54,7 @@ test("form: the main fields in order, the remember tick on, the single-node tick
   assert.ok(grids.length >= 3);
   assert.deepEqual(grids[0].all((n) => n.tag === "input").map((n) => n.attrs.id), ["ns-bob_noid", "ns-bob_eth"]);
   assert.deepEqual(grids[1].all((n) => n.tag === "input").map((n) => n.attrs.id), ["ns-noid_payout", "ns-eth_payout"]);
-  assert.deepEqual(root.all((n) => n.tag === "h2").map((n) => textOf(n).trim()).slice(0, 2), ["Bob's addresses", "Your own addresses"]);
+  assert.deepEqual(root.all((n) => n.tag === "h2").map((n) => textOf(n).trim()).slice(0, 3), ["Swap NOID with", "The other person's addresses", "Your own addresses"]);
   assert.equal(g("ns-remember").checked, true);
   assert.equal(g("ns-single_node_ok").checked, false);
   assert.match(textOf(root), /Every value is checked by the program before anything is made\. A new swap sends nothing to any chain; coins move only after you approve and deposit\./);
@@ -64,7 +64,7 @@ test("form: the main fields in order, the remember tick on, the single-node tick
 
 test("form: Alice's labels and hints", async () => {
   const { root, label } = await formPage();
-  assert.equal(textOf(label("ns-bob_noid")).trim(), "Bob's Parano1d address");
+  assert.equal(textOf(label("ns-bob_noid")).trim(), "Other person's Parano1d address");
   assert.equal(textOf(label("ns-noid_payout")).trim(), "Your Parano1d address for what is left");
   assert.equal(textOf(label("ns-eth_payout")).trim(), "Your Ethereum address");
   const t = textOf(root);
@@ -178,7 +178,7 @@ test("form: an error inside the optional settings opens them; an error outside l
 });
 
 // ------------------------------------------------------------------ the prefill rules
-test("prefill: Alice gets her two payout addresses, and never a settings address in Bob's Parano1d address", async () => {
+test("prefill: Alice gets her two payout addresses, and never a settings address in Other person's Parano1d address", async () => {
   const { g } = await formPage({ settings: { ...SETTINGS, bob_noid: "o1" + "z".repeat(40) } });
   assert.equal(g("ns-noid_payout").value, MY_NOID);
   assert.equal(g("ns-eth_payout").value, MY_ETH);
@@ -190,7 +190,7 @@ test("prefill: Alice gets her two payout addresses, and never a settings address
   assert.equal(bare.g("ns-bob_noid").value, "");
 });
 
-test("prefill: Bob's Parano1d address comes from his own setting, else from his payout address, else stays empty; his Ethereum payout is filled", async () => {
+test("prefill: Other person's Parano1d address comes from his own setting, else from his payout address, else stays empty; his Ethereum payout is filled", async () => {
   const bobOwn = await formPage({ settings: { ...SETTINGS, bob_noid: "o1" + "w".repeat(40) } });
   bobOwn.g("ns-role").value = "bob";
   await bobOwn.g("ns-role").fire("change");
@@ -206,7 +206,7 @@ test("prefill: Bob's Parano1d address comes from his own setting, else from his 
   assert.equal(none.g("ns-bob_noid").value, "");
 });
 
-test("prefill: a side change refills Bob's Parano1d address only while the person has not typed in it", async () => {
+test("prefill: a side change refills Other person's Parano1d address only while the person has not typed in it", async () => {
   const { g, label } = await formPage();
   const role = g("ns-role");
   role.value = "bob";
@@ -216,7 +216,7 @@ test("prefill: a side change refills Bob's Parano1d address only while the perso
   role.value = "alice";
   await role.fire("change");
   assert.equal(g("ns-bob_noid").value, "", "back on Alice's side the filled address is gone: it would be Bob's field");
-  assert.equal(textOf(label("ns-bob_noid")).trim(), "Bob's Parano1d address");
+  assert.equal(textOf(label("ns-bob_noid")).trim(), "Other person's Parano1d address");
   // typed text stays
   g("ns-bob_noid").value = BOB_NOID;
   await g("ns-bob_noid").fire("input");
@@ -245,9 +245,9 @@ test("Bob's form: no Parano1d payout field and no Ethereum address of Bob; the p
 test("invitation: the button and its hint are tied together", async () => {
   const { g } = await formPage();
   const b = g("ns-open-invitation");
-  assert.equal(textOf(b), "Open Bob's invitation…");
+  assert.equal(textOf(b), "Open the other person's invitation…");
   assert.equal(b.attrs["aria-describedby"], "ns-inv-hint");
-  assert.equal(textOf(g("ns-inv-hint")), "Fills the form from the file Bob's program saved. You still check every value.");
+  assert.equal(textOf(g("ns-inv-hint")), "Fills the form from the file the other person's program saved. You still check every value.");
 });
 
 test("invitation: it fills the seven fields, shows the note, leaves both payouts alone, and posts nothing to /api/newswap", async () => {
@@ -275,7 +275,7 @@ test("invitation: it fills the seven fields, shows the note, leaves both payouts
   assert.equal(g("ns-eth_payout").value, "0x" + "7e".repeat(20));
   assert.equal(g("ns-single_node_ok").checked, true, "nor any other choice of the person");
   assert.equal(g("ns-inv-note").hidden, false);
-  assert.equal(textOf(g("ns-inv-note")), "Filled from Bob's invitation. Check every value against what you agreed with Bob; nothing is made until you press Make the swap.");
+  assert.equal(textOf(g("ns-inv-note")), "Filled from the other person's invitation. Check every value against what you agreed with them; nothing is made until you press Make the swap.");
   assert.equal(g("ns-inv-contract-note").hidden, true, "the program's own contract needs no note");
   assert.equal(g("ns-optional").open, false, "version 1 and the pin: the optional settings stay closed");
   assert.deepEqual(page.calls.filter((c) => c.url === "/api/invitation/open").map((c) => c.body), [{}]);
@@ -293,7 +293,7 @@ test("invitation: it never takes a payout from Bob's side of the file, and a set
   assert.equal(g("ns-eth_payout").value, MY_ETH);
 });
 
-test("invitation: from Bob's side the form turns to Alice's side (Bob's Ethereum address shows again, the NOID payout too)", async () => {
+test("invitation: from Bob's side the form turns to Alice's side (Other person's Ethereum address shows again, the NOID payout too)", async () => {
   const { page, g } = await formPage({ routes: chosen(invitationFields()) });
   g("ns-role").value = "bob";
   await g("ns-role").fire("change");
@@ -321,7 +321,7 @@ test("invitation: a contract that is not the program's own opens the optional se
   assert.equal(g("ns-contract").value, OTHER);
   assert.equal(g("ns-optional").open, true);
   assert.equal(g("ns-inv-contract-note").hidden, false);
-  assert.equal(textOf(g("ns-inv-contract-note")), "This contract is not the program's own for this network. Use it only if you agreed on it with Bob.");
+  assert.equal(textOf(g("ns-inv-contract-note")), "This contract is not the program's own for this network. Use it only if you agreed on it with the other person.");
   // putting the pin back takes the warning away
   g("ns-contract").value = PIN.toLowerCase();
   await g("ns-contract").fire("input");
@@ -390,11 +390,11 @@ async function settingsPage(settings = SETTINGS, routes = {}) {
   return { page, root, g: (id) => root.all((n) => n.attrs.id === id)[0] };
 }
 
-test("settings: the groups in their order and the closed Advanced fold holding the rehearsal chain and the offer board", async () => {
+test("settings: the groups in their order and the closed Advanced fold holding the test networks and the offer board", async () => {
   const { root, g } = await settingsPage();
   // the groups are sections with a title and one line (no fieldset any more), each tied to its title
   const titles = root.all((n) => n.tag === "h2" && n.attrs.id && n.attrs.id.startsWith("st-sec-")).map((n) => textOf(n).trim());
-  assert.deepEqual(titles, ["Parano1d node", "Ethereum node (Sepolia)", "Ethereum node (mainnet)", "Your addresses", "Updates", "Alerts", "Rehearsal chain", "Offer board"]);
+  assert.deepEqual(titles, ["Parano1d node", "Ethereum node (mainnet)", "Your addresses", "Updates", "Alerts", "Ethereum test node (Sepolia)", "Rehearsal chain", "Offer board"]);
   assert.equal(root.all((n) => n.tag === "fieldset" || n.tag === "legend").length, 0);
   for (const sec of root.all((n) => n.className.split(/\s+/).includes("set-sec"))) assert.ok(root.all((n) => n.attrs.id === sec.attrs["aria-labelledby"]).length === 1);
   assert.match(textOf(root), /They fill the form of a new swap./);
@@ -402,9 +402,9 @@ test("settings: the groups in their order and the closed Advanced fold holding t
   assert.equal(fold.tag, "details");
   assert.ok(fold.className.split(/\s+/).includes("fold"));
   assert.equal(fold.open, false);
-  assert.equal(textOf(fold.children[0]).trim(), "Advanced: the rehearsal chain and the offer board");
-  for (const id of ["st-eth_rehearsal_rpc", "st-eth_rehearsal_rpc2", "st-board_relays", "st-board_lead_blocks", "st-board_fund_k", "st-board_reserve_wei", "st-board_allow_public", "st-board_allow_local_test", "st-board_min_pow_bits"]) assert.ok(fold.contains(g(id)), `${id} is in the fold`);
-  for (const id of ["st-noid_rpc", "st-noid_rpc2", "st-eth_sepolia_rpc", "st-eth_sepolia_rpc2", "st-noid_payout", "st-eth_payout", "st-bob_noid", "st-update_check", "st-alert_url"]) assert.ok(!fold.contains(g(id)), `${id} is outside the fold`);
+  assert.equal(textOf(fold.children[0]).trim(), "Advanced: the test networks and the offer board");
+  for (const id of ["st-eth_sepolia_rpc", "st-eth_sepolia_rpc2", "st-eth_rehearsal_rpc", "st-eth_rehearsal_rpc2", "st-board_relays", "st-board_lead_blocks", "st-board_fund_k", "st-board_reserve_wei", "st-board_allow_public", "st-board_allow_local_test", "st-board_min_pow_bits"]) assert.ok(fold.contains(g(id)), `${id} is in the fold`);
+  for (const id of ["st-noid_rpc", "st-noid_rpc2", "st-noid_payout", "st-eth_payout", "st-bob_noid", "st-update_check", "st-alert_url"]) assert.ok(!fold.contains(g(id)), `${id} is outside the fold`);
 });
 
 test("settings: the address fields say what they fill", async () => {
@@ -416,12 +416,12 @@ test("settings: the address fields say what they fill", async () => {
 });
 
 test("settings: an error inside the fold opens it, an error outside does not, and a clean save leaves it as it was", async () => {
-  const outside = await settingsPage(SETTINGS, { "POST /api/settings": () => ({ status: 422, body: { ok: false, errors: { "eth.sepolia.rpc": "an https:// address" } } }) });
+  const outside = await settingsPage(SETTINGS, { "POST /api/settings": () => ({ status: 422, body: { ok: false, errors: { "eth.production.rpc": "an https:// address" } } }) });
   await outside.g("st-go").click();
   await outside.page.flush();
-  assert.equal(textOf(outside.g("st-err-eth_sepolia_rpc")), "an https:// address");
+  assert.equal(textOf(outside.g("st-err-eth_production_rpc")), "an https:// address");
   assert.equal(outside.g("st-advanced").open, false);
-  for (const [key, err] of [["board.relays", "wss:// addresses only"], ["eth.rehearsal.rpc", "a local address"], ["board.min_pow_bits", "a whole number"]]) {
+  for (const [key, err] of [["board.relays", "wss:// addresses only"], ["eth.sepolia.rpc", "an https:// address"], ["eth.rehearsal.rpc", "a local address"], ["board.min_pow_bits", "a whole number"]]) {
     const p = await settingsPage(SETTINGS, { "POST /api/settings": () => ({ status: 422, body: { ok: false, errors: { [key]: err } } }) });
     assert.equal(p.g("st-advanced").open, false);
     await p.g("st-go").click();

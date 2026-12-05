@@ -260,8 +260,21 @@ some targets; the cap is not optional). `--fee-rate N` overrides within the same
 Verified live on 2026-11-04 (read-only): tip height, address utxo, tx, tx hex,
 tx status, outspend (spent and unspent), fee-estimates on both hosts, the 404
 shape, and the fallback (primary pointed at a dead host, blockstream answered).
-The only `POST /tx` ever made was a deliberate 1-byte invalid body to record the
-error shape (`400`, "TX decode failed"); **no transaction has been broadcast.**
+The only `POST /tx` ever made at that milestone was a deliberate 1-byte invalid body to record the
+error shape (`400`, "TX decode failed").
+
+**Verified Live Public Signet Broadcast Soak (2026-12-02, dual-explorer `--require-dual`, `--max-fee-rate 5`):**
+Both `https://mempool.space/signet/api` and `https://blockstream.info/signet/api` corroborated genesis `00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6`, tip heights (`333417` → `333431`, `skew: 0`), F5 header freshness, raw tx hex, confirmations, and outspends end-to-end:
+- **Scenario 1 (Happy Path — `Lock` → Negative Probes → `K_FUND = 3` Confirmations → `Claim` → `Watch` Preimage Extraction):**
+  - `Lock` (`100,000` sats, `locktime = 333447`, P2WSH `tb1qc5ewfmfthje07mc59qzfvpkhgkak4lafgrjhdwtxqxulxvrcuxesr2gu2s`): `a4bbf51094916485076084f1e4bb19ac343c58d40050933a94993a9e8228fb14:0` (confirmed at height `333418`, `153` vB, `765` sats fee @ `5 sat/vB`)
+  - Live negative probes: wrong secret (`sha256(secret) != hashlock`), unconfirmed claim, and premature refund all rejected pre-broadcast
+  - `Claim` (Alice at 4 confirmations, `K_FUND = 3` satisfied): `f21311fff3d05007697f27db63617ade8d58e8083fa7ae1af087fcfc9c4e8654` (confirmed at height `333422`, `139` vB, `700` sats fee, `99,300` sats to `tb1qf3amtzytrmnxwsm95djgw7recfa2acun4v9pm7`, `scriptCheck.ok: true`, `preimageFound: true`, `preimageMatchesHashlock: true`, `sha256: 0x014d625ebc7087d9017f798a3c133021b971d9d71af43212d0512b561a1553f6`)
+  - `watch --require-dual` detected the mempool claim and verified the revealed preimage before confirmation
+- **Scenario 2 (Expiry Path — `Lock` → Confirmed Premature-Refund Probe → `CLTV` Maturity → `Refund`):**
+  - `Lock` (`50,000` sats, `locktime = 333430`, P2WSH `tb1qyupmpvetdka2ywxu4r83xt4cv72wkwedfez35xjc4c2dv93mnejsdv8l4h`): `c0c589cabc31ea5069835ae8beaca303fde561296112b94f8b5e32d5d9370f3c:0` (confirmed at height `333419`, `153` vB, `765` sats fee @ `5 sat/vB`)
+  - Confirmed premature-refund probe at height `333422`: rejected (`too early: locktime 333430, tip 333422; 8 block(s) to go`)
+  - `Refund` (Bob at exact `tip = 333430`, `nLockTime = 333430`, `nSequence = 0xfffffffd`): `1355d26ea3d63e21743e3858cc7a442aa3cc90f9711feeb04c54b20e87e7110b` (confirmed at height `333431`, `131` vB, `655` sats fee @ `5 sat/vB`, `49,345` sats returned to `tb1q7hktkx3htnqryttduhkn8d8hs07z3a5e3nmhtq`, `scriptCheck.ok: true`)
+- **Exact satoshi conservation:** `2,148,380` initial sats → `2,046,195` Bob + `99,300` Alice = `2,145,495` final sats (`2,885` sats exact sum of the 4 tx fees; `0` sats lost). `BTC_MAINNET_ENABLED` remains `false` pending independent second-machine `EQUIV_IMAGE_ID` verification.
 
 ### Commands
 
@@ -300,6 +313,13 @@ More guards (all of them also in a dry run; the full list with what is tested is
 * **Alice's claim** also needs the funding at 3 confirmations (design §3.3 step 9; `--min-confirmations` lowers it for a rehearsal).
 * **Keys.** The key file must be the role's key in the script (claim: Alice, refund and lock: Bob); mainnet and uncompressed keys are refused; term flags given next to `--witness-script` must agree with it.
 * **The secret** is read from `--secret-file` or stdin only (`--secret`, `--preimage`, `--secret=...` are refused). `status`/`watch` hide a revealed preimage unless `--print-secret`; it is never written to a file, and `--print-secret` and `claim` refuse a stdout that is a file. `broadcast` refuses a claim hex on argv.
+
+### Mainnet is switched off
+
+`scripts/live.js` runs on signet only from the command line. `--network mainnet` and `BTC_NETWORK=mainnet` exit with `MAINNET_DISABLED`
+(`BTC_MAINNET_ENABLED = false` in `src/network.js`, no flag or environment variable overrides it). The library (`esplora.createClient({ network:
+'mainnet', allowMainnetForTest: true })`, `scripts/live.js` command functions with `ctx.network = 'mainnet'`) has mainnet support that is only
+exercised against mock hosts; see `SAFETY.md` ("Mainnet: built, tested against mock hosts, and switched OFF").
 
 ### Getting signet coins
 

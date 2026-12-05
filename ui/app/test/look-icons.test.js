@@ -65,6 +65,20 @@ test("the two coin glyphs are solid 20-unit svgs (a disc and its cuts) that diff
   for (const bad of ["", "btc", "NOID", null, undefined]) assert.equal(A.coinGlyph(bad), null, String(bad));
 });
 
+test("the SOL mark is a solid disc with three tilted bars, different in shape from NOID, ETH, USDT and USDC", async () => {
+  const pg = await boot();
+  const A = pg.window.NoidActions;
+  const g = A.coinGlyph("sol", "sm");
+  assert.equal(g.tag, "svg");
+  assert.equal(g.className, "coin solid sol sm");
+  assert.equal(g.getAttribute("aria-hidden"), "true");
+  const cut = (c) => A.coinGlyph(c).children.slice(1).map((n) => n.getAttribute("d")).join("|");
+  assert.equal(g.children[0].className, "disc");
+  assert.equal(g.children.length, 4);
+  for (const other of ["noid", "eth", "usdt", "usdc"]) assert.notEqual(cut("sol"), cut(other), `SOL differs from ${other}`);
+  assert.equal(A.coinGlyph("SOL"), null, "names are lower case, as for the other coins");
+});
+
 test("the table cannot be changed from the page: the names list is frozen", async () => {
   const pg = await boot();
   assert.ok(Object.isFrozen(pg.window.NoidActions.ICON_NAMES));

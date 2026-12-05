@@ -215,7 +215,7 @@ test("S7: the done card has the two blocks, You gave and You got, and the rows o
   assert.ok(done, "the blocks are drawn");
   const sides = done.all((n) => has(n, "side"));
   assert.deepEqual(sides.map((s) => [s.querySelector(".k").textContent, s.querySelector(".num").textContent, s.querySelector(".tic").textContent]), [["You gave", "5", "NOID"], ["You got", "0.001", "ETH"]]);
-  assert.deepEqual(sides.map((s) => squash(textOf(s.querySelector(".on")))), ["for Bob, on Parano1d", "sent to your own Ethereum address"], "Alice's done phase does not prove that Bob claimed: no word of payment");
+  assert.deepEqual(sides.map((s) => squash(textOf(s.querySelector(".on")))), ["for the other person, on Parano1d", "sent to your own Ethereum address"], "Alice's done phase does not prove that Bob claimed: no word of payment");
   assert.doesNotMatch(squash(textOf(done)), /paid to Bob/);
   assert.equal(done.all((n) => has(n, "convert"))[0].attrs["aria-hidden"], "true");
   assert.equal(done.all((n) => n.tag === "p" && has(n, "sr-only"))[0].textContent, "You gave 5 NOID. You got 0.001 ETH.");
@@ -230,7 +230,7 @@ test("S7: the done card has the two blocks, You gave and You got, and the rows o
   // the receipts: plain names, the ids kept
   const tk = page.byId("pg-ticket");
   const names = tk.all((n) => n.tag === "dt").map((n) => n.textContent);
-  assert.ok(names.includes("Bob's lock, on Ethereum") && names.includes("Your reveal, on Ethereum") && names.includes("Sweep to your address, on Ethereum"), names.join(" | "));
+  assert.ok(names.includes("The other person's lock, on Ethereum") && names.includes("Your reveal, on Ethereum") && names.includes("Sweep to your address, on Ethereum"), names.join(" | "));
   assert.ok(!names.some((n) => /^Lock id$|transaction/.test(n)), names.join(" | "));
   for (const b of tk.all((n) => n.tag === "button")) assert.match(b.attrs["aria-label"], /^Copy .*: 0x[0-9a-f]+$/);
 });

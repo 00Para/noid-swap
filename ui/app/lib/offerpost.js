@@ -33,6 +33,13 @@ const {
   assetSpecFor,
   isErc20Asset,
 } = require("./swapform");
+const {
+  UNSAFE_DISPLAY_CHARS_RE,
+  sanitizeDisplayText,
+  previewOrder: previewTwoSided,
+  buildOrderEvent: buildTwoSidedEvent,
+  buildOrderEventAsync: buildTwoSidedEventAsync,
+} = require("./orderbook");
 
 const OFFER_KIND = 32871;
 const DELETE_KIND = 5; // NIP-09, sent only when the person withdraws an offer
@@ -67,33 +74,7 @@ const no = (status, message) => {
 };
 
 // ------------------------------------------------------------------------------------------------ the note
-// The crawler's sanitizeDisplayText (js/invite-codec.js of the web copy), kept character for character: what the board shows is what this returns.
-const UNSAFE_DISPLAY_CHARS_RE = /[­͏؜ᅟᅠ᠎​-‏‪-‮⁦-⁩⠀ㅤ︀-️﻿ﾠ\u{E0100}-\u{E01EF}\p{Cf}\p{Cc}]/gu;
-const COMBINING_MARK_RE = /^\p{M}$/u;
-const MAX_COMBINING_MARKS = 2;
-
-function sanitizeDisplayText(text, maxLen) {
-  if (typeof text !== "string") return "";
-  const stripped = text.replace(/[\r\n\t]+/g, " ").replace(UNSAFE_DISPLAY_CHARS_RE, "");
-  const kept = [];
-  let combiningRun = 0;
-  let hasBase = false;
-  for (const ch of stripped) {
-    if (COMBINING_MARK_RE.test(ch)) {
-      if (hasBase && combiningRun < MAX_COMBINING_MARKS) {
-        kept.push(ch);
-        combiningRun++;
-      }
-      continue;
-    }
-    kept.push(ch);
-    combiningRun = 0;
-    hasBase = !/\s/u.test(ch);
-  }
-  const collapsed = kept.join("").replace(/\s+/g, " ").trim();
-  const chars = [...collapsed];
-  return chars.length > maxLen ? chars.slice(0, maxLen).join("").trim() : collapsed;
-}
+// The crawler's sanitizeDisplayText (js/invite-codec.js of the web copy), kept character for character in lib/orderbook.js: what the board shows is what this returns.
 
 /** The person's note, cleaned the way the board cleans it. Refuses a note that is too long once cleaned, or that holds an invitation code. @returns {string} */
 function cleanNote(raw) {
@@ -168,7 +149,7 @@ function previewOf({ code, note: rawNote, markTaken }) {
     { k: "Your Parano1d address", v: f.bob_noid },
     { k: "Note", v: clean || "(none)" },
     { k: "Stays up", v: "24 hours, then it disappears by itself" },
-    { k: "Marked taken", v: markTaken === true ? "by the program, when Alice's funding is seen" : "not automatically (you can withdraw it yourself)" },
+    { k: "Marked taken", v: markTaken === true ? "by the program, when the other person's funding is seen" : "not automatically (you can withdraw it yourself)" },
   ];
   return {
     lines,
@@ -468,4 +449,4 @@ function relayPublisher(deps = {}) {
   };
 }
 
-module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher };
+module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher, previewTwoSided, buildTwoSidedEvent, buildTwoSidedEventAsync };

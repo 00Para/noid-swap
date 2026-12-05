@@ -96,7 +96,7 @@ test("age bands: up to 30 minutes normal, 30 minutes to 6 hours stale with no co
   assert.equal(at(360).state, "stale", "exactly 6 hours is still stale");
   const old = at(361);
   assert.equal(old.state, "unavailable");
-  assert.match(old.ref_line, /^Reference rate unavailable \(too old\)\.$/);
+  assert.match(old.ref_line, /^No market price to compare with right now \(the last price is too old\)\.$/);
   assert.equal(old.swap_line, null);
   // the older of the file's time and the NOID price's time counts
   const r2 = good({ noid_price_ts: iso(NOW - 40 * MIN) });
@@ -106,7 +106,7 @@ test("age bands: up to 30 minutes normal, 30 minutes to 6 hours stale with no co
   assert.equal(M.ageText(120 * MIN), "2 h");
 });
 
-test("unavailable: no ETH price, no NOID price, a NOID price stale at its source, a NOID volume under 10,000 USD, a failed read: no figure and no comparison", () => {
+test("unavailable: no ETH price yet, no NOID price yet, a NOID price stale at its source, a NOID volume under 10,000 USD, a failed read: no figure and no comparison", () => {
   const un = (ref, reason) => {
     const v = M.view(ref, NOW, 5000);
     assert.equal(v.state, "unavailable");
@@ -114,13 +114,13 @@ test("unavailable: no ETH price, no NOID price, a NOID price stale at its source
     assert.equal(v.pct, null);
     assert.equal(v.grey, true);
     assert.equal(v.far, false);
-    assert.equal(v.ref_line, reason ? `Reference rate unavailable (${reason}).` : "Reference rate unavailable.");
+    assert.equal(v.ref_line, reason ? `No market price to compare with right now (${reason}).` : "No market price to compare with right now.");
     assert.ok(!/NOID \(|≈/.test(v.ref_line), "no figure is shown");
   };
-  un(good({ eth_usd: null }), "no ETH price");
-  un(good({ noid_usd: null, noid_usd_venue: null, noid_volume_24h_usd: null, noid_price_ts: null }), "no NOID price");
-  un(good({ noid_price_stale: true }), "the NOID price is stale at its source");
-  un(good({ noid_volume_24h_usd: 9999.99 }), "the NOID volume is too low to trust");
+  un(good({ eth_usd: null }), "no ETH price yet");
+  un(good({ noid_usd: null, noid_usd_venue: null, noid_volume_24h_usd: null, noid_price_ts: null }), "no NOID price yet");
+  un(good({ noid_price_stale: true }), "the exchange's NOID price is out of date");
+  un(good({ noid_volume_24h_usd: 9999.99 }), "too few NOID trades to trust a price");
   un(null, null);
   un(undefined, null);
   assert.equal(M.view(good({ noid_volume_24h_usd: 10000 }), NOW, 5000).state, "ok", "10,000 USD is enough");
@@ -464,7 +464,7 @@ test("form: a stale reading is greyed with no comparison; an unavailable one say
   await f.page.flush();
   await f.type("ns-noid_amount", "5000");
   await f.type("ns-eth_amount", "1");
-  assert.equal(norm(textOf(f.box())), "Reference rate unavailable.");
+  assert.equal(norm(textOf(f.box())), "No market price to compare with right now.");
   f = await formPage({ state: "off", ref: null });
   await f.pick("ns-profile", "production");
   await f.page.flush();
@@ -556,7 +556,7 @@ test("approval: stale greyed with no comparison, unavailable with no figure, not
   assert.ok(!/This swap/.test(textOf(marketOf(page))));
   assert.ok(has(marketOf(page), "grey"));
   page = await openSwap(SW_A, (r) => payload(r, { market: { state: "unavailable", ref: null } }));
-  assert.equal(norm(textOf(marketOf(page))), "Reference rate unavailable.");
+  assert.equal(norm(textOf(marketOf(page))), "No market price to compare with right now.");
   for (const market of [undefined, null, { state: "pending", ref: null }, { state: "off", ref: null }]) {
     page = await openSwap(SW_A, (r) => payload(r, { market }));
     assert.equal(marketOf(page), undefined, JSON.stringify(market));

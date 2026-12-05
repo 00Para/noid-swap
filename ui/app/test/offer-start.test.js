@@ -11,7 +11,8 @@ const PIN = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
 const BOB_ETH = "0x" + "b2".repeat(20);
 const MY_NOID = "o1" + "m".repeat(40);
 const MY_ETH = "0x" + "9a".repeat(20);
-const LINE = "You have ETH and want NOID. Fill this in; then press Post to the offers board on your swap card.";
+const LINE = "You give ETH and get NOID. Nothing is posted until you confirm.";
+const STEPS = ["Fill in the offer and press Prepare the offer.", "Your swap opens with Post to the offers board at the top. Confirm there to post it."];
 const form = { profiles: { sepolia: { chain: 11155111, max_noid: 20, max_eth: 0.01, contract: PIN } }, roles: ["alice", "bob"] };
 const SETTINGS = { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth: { sepolia: { rpc: "https://s.example", rpc2: null } }, eth_rpc2_remote: false, rpc_timeout_s: 60, alert_url: null, noid_payout: MY_NOID, eth_payout: MY_ETH, bob_noid: null, board: { relays: ["wss://r1.example"], lead_blocks: 60, fund_k: null, reserve_wei: null, allow_public: false, allow_local_test: false, min_pow_bits: 0 }, update_check: "ask" };
 
@@ -39,28 +40,38 @@ test("start page: a visible Post an offer button sits beside New swap and sends 
   assert.deepEqual(seen, [], "opening the form makes no offer call");
 });
 
-test("Post an offer: the normal form opens with the side Bob and the one line; the usual New swap has neither", async () => {
+test("Post an offer is its own screen: its title, its line, its button and only the coins that can be given; New swap has none of it", async () => {
   const page = await startPage();
   await page.byId("pg-post-offer").click();
   await page.flush();
   const root = page.byId("pg-root");
   const g = (id) => root.all((n) => n.attrs.id === id)[0];
+  assert.equal(textOf(g("ns-h")).trim(), "Post an offer");
   assert.equal(g("ns-role").value, "bob");
   const line = g("ns-offer-line");
   assert.ok(line && !line.hidden);
   assert.equal(textOf(line).trim(), LINE);
-  assert.ok(g("ns-go"), "it is the same form: the same Make the swap button");
-  // changing the side to Alice takes the line away
-  g("ns-role").value = "alice";
-  await g("ns-role").fire("change");
-  assert.ok(g("ns-offer-line").hidden);
+  assert.equal(textOf(g("ns-go")).trim(), "Prepare the offer", "not Make the swap");
+  const steps = g("ns-offer-steps").children.map((n) => textOf(n).trim());
+  assert.deepEqual(steps, STEPS, "two steps: posting is the second one");
+  assert.equal(textOf(g("ns-h-pick")).trim(), "You give");
+  // the side picker is not shown: the offer cannot be turned into an ordinary swap here
+  const hiddenWithRole = root.all((n) => n.hidden === true && n.all((m) => m.attrs && m.attrs.id === "ns-role").length > 0);
+  assert.ok(hiddenWithRole.length > 0, "the box holding the side picker is hidden");
+  // the closing line says that preparing posts nothing
+  assert.ok(root.all((n) => /Preparing the offer posts nothing/.test(textOf(n))).length > 0);
   // the ordinary route
   const page2 = await startPage();
   await page2.byId("pg-new").click();
   await page2.flush();
   const r2 = page2.byId("pg-root");
-  assert.equal(r2.all((n) => n.attrs.id === "ns-role")[0].value, "alice");
+  const g2 = (id) => r2.all((n) => n.attrs.id === id)[0];
+  assert.equal(g2("ns-role").value, "alice");
   assert.equal(r2.all((n) => n.attrs.id === "ns-offer-line").length, 0);
+  assert.equal(textOf(g2("ns-h")).trim(), "New swap");
+  assert.equal(textOf(g2("ns-go")).trim(), "Make the swap");
+  assert.equal(textOf(g2("ns-h-pick")).trim(), "Swap NOID with");
+  assert.equal(r2.all((n) => n.hidden === true && n.all((m) => m.attrs && m.attrs.id === "ns-role").length > 0).length, 0, "the side picker is there");
 });
 
 test("Post an offer: the made swap is marked, a swap made with New swap is not", async () => {
@@ -120,8 +131,8 @@ test("first-start guide: one line says where offers are posted and seen", async 
   const page = await startPage({}, { swaps: [] });
   const t = textOf(page.byId("pg-guide-list"));
   assert.match(t, /offers board, https:\/\/no1dswap\.github\.io\//);
-  assert.match(t, /Only the one who sells ETH, USDT, or USDC \(Bob\) posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
-  assert.match(t, /The one who sells NOID \(Alice\) copies a code from the board and pastes it into New swap\./);
+  assert.match(t, /Only the one who sells ETH, USDT, or USDC posts, with Post an offer on this page and then Post to the offers board on the swap card\./);
+  assert.match(t, /The one who sells NOID copies a code from the board and pastes it into New swap\./);
 });
 
 test("L-LOW-8: Post an offer does not call markOfferFirst when switched to Alice or rehearsal before submit", async () => {

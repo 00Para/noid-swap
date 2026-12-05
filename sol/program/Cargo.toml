@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "sol-htlc-program"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Zero-dependency no_std Solana sBPF entrypoint wrapping sol-htlc via SolanaRuntime"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+devnet = []
+cu-check-syscall = []
+
+[dependencies]
+sol-htlc = { path = "../htlc" }
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }
+

@@ -13,11 +13,17 @@
  *   stage/eth/scripts/                 live.js and every local file it requires, found by following require()
  *   stage/eth/artifacts/contracts/..   HTLC.json, HTLCPoseidonV2.json and HTLCPoseidonERC20.json (the compiled contracts)
  *   stage/eth/package.json + lock      from desktop/runtime/ (the workflow then runs npm ci --omit=dev --ignore-scripts there)
+ *   stage/sol/scripts/live.js + src/   sol/scripts/live.js and every local file it requires under sol/ (zero npm deps)
+ *   stage/btc/scripts + src/           btc/scripts/live.js and every local file it requires under btc/scripts and btc/src
+ *   stage/btc/package.json + lock      from btc/ (3 runtime dependencies, no devDependencies, lockfileVersion 3); the workflow then runs
+ *                                      npm ci --omit=dev --ignore-scripts there (bitcoinjs-lib, ecpair, tiny-secp256k1 and its WASM)
  *   stage/equiv/portable/src/          basis_tables.rs, constants.rs, lib.rs (poseidon2b.js reads them at run time)
  *   stage-bin/swap-cli(.exe)           from this run's swap-cli job, checked against its .sha256 file
+ *   stage-bin/equiv-prove(.exe)        from this run's equiv-prove job (the RISC Zero verifier host), checked against its .sha256 file;
+ *                                      --equiv-prove-dir names that folder and defaults to --swap-cli-dir
  *
  * Subcommands:
- *   stage         --repo DIR --out DIR --bin-out DIR --swap-cli-dir DIR [--platform win|mac]
+ *   stage         --repo DIR --out DIR --bin-out DIR --swap-cli-dir DIR [--equiv-prove-dir DIR] [--platform win|mac]
  *   check         --out DIR                       after npm ci: ethers resolves, nothing else was installed
  *   manifest      --resources DIR --stage DIR --out FILE --version V [--commit SHA]
  *                                                 the packed eth/node_modules holds the stage's packages; hash app.asar.unpacked/ and bin/
@@ -27,6 +33,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { isBuiltin } = require("module");
 
 const UNPACKED = "app.asar.unpacked";
 const BIN = "bin";
@@ -59,6 +66,7 @@ function copyTree(src, dst, skip = () => false, rel = "") {
 }
 
 function copyFile(from, to) {
+  if (fs.lstatSync(from).isSymbolicLink()) throw new Error(`${from} is a symbolic link: not staged`);
   fs.mkdirSync(path.dirname(to), { recursive: true });
   fs.copyFileSync(from, to);
 }
@@ -68,6 +76,35 @@ function mustBeFile(file, what) {
 }
 function mustBeDir(dir, what) {
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`required folder missing: ${what} (${dir})`);
+}
+
+/**
+ * Reject `target` if it escapes `rootDir`, if any segment from `rootDir` down to `target` (inclusive) is a symbolic
+ * link, or if `realpathSync(target)` resolves outside `realpathSync(rootDir)`. Walking downward from `rootDir` keeps
+ * macOS `/var` -> `/private/var` ancestors above `rootDir` safe.
+ */
+function assertNoSymlinkBetween(rootDir, target) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(target);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`${targetAbs} lies outside ${rootAbs}: not staged`);
+  }
+  let cur = rootAbs;
+  if (fs.lstatSync(cur).isSymbolicLink()) throw new Error(`${cur} is a symbolic link: not staged`);
+  if (rel !== "") {
+    for (const seg of rel.split(path.sep)) {
+      if (!seg) continue;
+      cur = path.join(cur, seg);
+      if (fs.lstatSync(cur).isSymbolicLink()) throw new Error(`${cur} is a symbolic link: not staged`);
+    }
+  }
+  const realRoot = fs.realpathSync(rootAbs);
+  const realTarget = fs.realpathSync(targetAbs);
+  const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  if (realTarget !== realRoot && !realTarget.startsWith(realRootPrefix)) {
+    throw new Error(`${targetAbs} resolves outside ${rootAbs}: not staged`);
+  }
 }
 
 // ---- the require closure of live.js --------------------------------------------------------------------------------
@@ -86,12 +123,19 @@ function resolveLocal(fromDir, spec) {
 }
 
 /**
- * Follow the local (relative) requires of `entry`. Every one must resolve to a file inside `root`.
- * Bare names ("fs", "node:net", "ethers") are not followed. Returns absolute paths, the entry first.
+ * Follow the local (relative) requires of `entry`. Every one must resolve to a file inside `root` (or one of `root`
+ * if an array of directories is passed), unless listed in `opts.allowExternal` (already-staged files).
+ * Bare names ("fs", "node:net", "ethers") are not followed; with `opts.forbidBareNonBuiltin: true`, any bare name
+ * that is not a Node built-in throws. Returns absolute paths, the entry first.
  */
-function requireClosure(entry, root) {
-  const rootAbs = path.resolve(root);
-  const inside = (f) => f === rootAbs || f.startsWith(rootAbs + path.sep);
+function requireClosure(entry, root, opts = {}) {
+  const roots = (Array.isArray(root) ? root : [root]).map((r) => path.resolve(r));
+  const rootLabel = Array.isArray(root) ? root.join(", ") : root;
+  const rootOf = (f) => roots.find((r) => f === r || f.startsWith(r + path.sep)) || null;
+  const allowExternal = new Set((opts.allowExternal || []).map((f) => path.resolve(f)));
+  const forbidBareNonBuiltin = opts.forbidBareNonBuiltin === true;
+  // bare package names that are allowed anyway (btc/: the dependencies of btc/package.json); only meaningful with forbidBareNonBuiltin
+  const allowBare = new Set(opts.allowBare || []);
   const seen = new Set();
   const order = [];
   const visit = (file) => {
@@ -100,14 +144,38 @@ function requireClosure(entry, root) {
     order.push(file);
     if (!file.endsWith(".js")) return;
     for (const spec of readRequires(fs.readFileSync(file, "utf8"))) {
-      if (!spec.startsWith(".")) continue;
+      if (!spec.startsWith(".")) {
+        if (forbidBareNonBuiltin && !isBuiltin(spec)) {
+          const pkgName = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
+          if (!allowBare.has(pkgName)) {
+            throw new Error(
+              allowBare.size > 0
+                ? `${path.basename(file)} requires "${spec}", which is neither a Node built-in nor a dependency in package.json: only its locked packages ship`
+                : `${path.basename(file)} requires "${spec}", which is not a Node built-in: sol/ ships no node_modules`
+            );
+          }
+        }
+        continue;
+      }
       const target = resolveLocal(path.dirname(file), spec);
       if (target === null) throw new Error(`${path.basename(file)} requires "${spec}", which does not exist`);
-      if (!inside(target)) throw new Error(`${path.basename(file)} requires "${spec}", which lies outside ${root}: it would not be staged`);
-      visit(target);
+      const targetRoot = rootOf(target);
+      if (targetRoot) {
+        assertNoSymlinkBetween(targetRoot, target);
+        visit(target);
+      } else if (allowExternal.has(target)) {
+        if (fs.lstatSync(target).isSymbolicLink()) throw new Error(`${target} is a symbolic link: not staged`);
+        continue;
+      } else {
+        throw new Error(`${path.basename(file)} requires "${spec}", which lies outside ${rootLabel}: it would not be staged`);
+      }
     }
   };
-  visit(path.resolve(entry));
+  const entryAbs = path.resolve(entry);
+  const entryRoot = rootOf(entryAbs);
+  if (entryRoot) assertNoSymlinkBetween(entryRoot, entryAbs);
+  else if (fs.lstatSync(entryAbs).isSymbolicLink()) throw new Error(`${entryAbs} is a symbolic link: not staged`);
+  visit(entryAbs);
   return order;
 }
 
@@ -116,6 +184,27 @@ function poseidonSpecDir(poseidonFile) {
   const m = /SPEC_DIR\s*=\s*path\.resolve\(\s*__dirname\s*,\s*"([^"]+)"\s*\)/.exec(fs.readFileSync(poseidonFile, "utf8"));
   if (!m) throw new Error("poseidon2b.js: the SPEC_DIR line was not found; the stage script must be updated with it");
   return path.resolve(path.dirname(poseidonFile), m[1]);
+}
+
+// ---- btc/ runtime packages -----------------------------------------------------------------------------------------
+
+// The packages btc/scripts/live.js cannot run without; btc/package.json must list them, and the stage must hold them after npm ci.
+const BTC_REQUIRED_PACKAGES = ["bitcoinjs-lib", "ecpair", "tiny-secp256k1"];
+// tiny-secp256k1 is WebAssembly: without this file it fails at require() time (also under ELECTRON_RUN_AS_NODE=1).
+const BTC_WASM = ["tiny-secp256k1", "lib", "secp256k1.wasm"];
+
+/** Read btc/package.json + package-lock.json (in `btcDir`): three runtime dependencies at least, no devDependencies, lockfileVersion 3. */
+function readBtcRuntime(btcDir) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(btcDir, "package.json"), "utf8"));
+  const lock = JSON.parse(fs.readFileSync(path.join(btcDir, "package-lock.json"), "utf8"));
+  const deps = Object.keys(pkg.dependencies || {}).sort(byCodeUnit);
+  for (const need of BTC_REQUIRED_PACKAGES) if (!deps.includes(need)) throw new Error(`btc/package.json does not list ${need} in dependencies`);
+  if (pkg.devDependencies && Object.keys(pkg.devDependencies).length > 0) throw new Error("btc/package.json has devDependencies: the program ships runtime packages only");
+  if (lock.lockfileVersion !== 3) throw new Error(`btc/package-lock.json: lockfileVersion must be 3, got ${lock.lockfileVersion}`);
+  if (!lock.packages || typeof lock.packages !== "object") throw new Error("btc/package-lock.json has no packages");
+  const rootDeps = Object.keys((lock.packages[""] && lock.packages[""].dependencies) || {}).sort(byCodeUnit);
+  if (JSON.stringify(rootDeps) !== JSON.stringify(deps)) throw new Error("btc/package-lock.json does not match btc/package.json dependencies: run npm install in btc/");
+  return { deps, lock };
 }
 
 // ---- the staged tree -----------------------------------------------------------------------------------------------
@@ -128,15 +217,31 @@ const ARTIFACT_FILES = [
 const SPEC_FILES = ["basis_tables.rs", "constants.rs", "lib.rs"];
 
 function swapCliNames(platform) {
-  if (platform === "win") return { exe: "swap-cli.exe" };
-  if (platform === "mac") return { exe: "swap-cli" };
+  if (platform === "win") return { exe: "swap-cli.exe", equivExe: "equiv-prove.exe" };
+  if (platform === "mac") return { exe: "swap-cli", equivExe: "equiv-prove" };
   throw new Error(`platform must be win or mac, got ${platform}`);
 }
 
+/**
+ * A program that a build job hashed: `dir/name` exists, is not empty, and hashes to the value `dir/name.sha256` starts with.
+ * `what` names the job in the messages. Throws on the first thing wrong.
+ */
+function checkHashedProgram(dir, name, what) {
+  mustBeFile(path.join(dir, name), `${name} from the ${what} job`);
+  mustBeFile(path.join(dir, name + ".sha256"), `${name}.sha256 from the ${what} job`);
+  const shaLine = fs.readFileSync(path.join(dir, name + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(shaLine)) throw new Error(`${name}.sha256 does not start with a sha256 value`);
+  const gotSha = sha256File(path.join(dir, name));
+  if (gotSha !== shaLine) throw new Error(`${name} hashes to ${gotSha}, its .sha256 file says ${shaLine}`);
+  if (fs.statSync(path.join(dir, name)).size === 0) throw new Error(`${name} is empty`);
+}
+
 /** Lay the program out. Returns what was staged. Throws on the first missing or unexpected thing. */
-function stage({ repo, out, binOut, swapCliDir, platform }) {
+function stage({ repo, out, binOut, swapCliDir, equivProveDir, platform }) {
   const R = (...p) => path.join(repo, ...p);
-  const { exe } = swapCliNames(platform);
+  const { exe, equivExe } = swapCliNames(platform);
+  // equiv-prove comes from its own job's folder; without one it is looked for next to swap-cli
+  const proveDir = equivProveDir || swapCliDir;
 
   // required inputs, all of them, before anything is written
   mustBeFile(R("desktop", "package.json"), "desktop/package.json");
@@ -160,20 +265,24 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   mustBeDir(R("ui", "app", "vendor"), "ui/app/vendor");
   mustBeDir(R("ui", "app", "fonts"), "ui/app/fonts");
   mustBeFile(R("eth", "scripts", "live.js"), "eth/scripts/live.js");
+  mustBeFile(R("sol", "scripts", "live.js"), "sol/scripts/live.js");
+  mustBeFile(R("btc", "scripts", "live.js"), "btc/scripts/live.js");
+  mustBeFile(R("btc", "package.json"), "btc/package.json");
+  mustBeFile(R("btc", "package-lock.json"), "btc/package-lock.json");
   for (const a of ARTIFACT_FILES) mustBeFile(R("eth", "artifacts", ...a.split("/")), `eth/artifacts/${a} (run npx hardhat compile in eth/)`);
   for (const f of SPEC_FILES) mustBeFile(R("equiv", "portable", "src", f), `equiv/portable/src/${f}`);
   mustBeFile(path.join(swapCliDir, exe), `${exe} from the swap-cli job`);
   mustBeFile(path.join(swapCliDir, exe + ".sha256"), `${exe}.sha256 from the swap-cli job`);
   mustBeFile(path.join(swapCliDir, "BUILD-INFO.txt"), "BUILD-INFO.txt from the swap-cli job");
 
-  // the swap-cli program must be the one its job hashed
-  const shaLine = fs.readFileSync(path.join(swapCliDir, exe + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(shaLine)) throw new Error(`${exe}.sha256 does not start with a sha256 value`);
-  const gotSha = sha256File(path.join(swapCliDir, exe));
-  if (gotSha !== shaLine) throw new Error(`${exe} hashes to ${gotSha}, its .sha256 file says ${shaLine}`);
-  if (fs.statSync(path.join(swapCliDir, exe)).size === 0) throw new Error(`${exe} is empty`);
+  // the swap-cli program must be the one its job hashed, and so must the equiv-prove program (the verifier of Alice's receipt)
+  checkHashedProgram(swapCliDir, exe, "swap-cli");
+  checkHashedProgram(proveDir, equivExe, "equiv-prove");
 
   // eth/scripts: the closure of live.js, confined to eth/scripts
+  assertNoSymlinkBetween(repo, R("eth"));
+  assertNoSymlinkBetween(repo, R("sol"));
+  assertNoSymlinkBetween(repo, R("btc"));
   const scriptsRoot = R("eth", "scripts");
   const closure = requireClosure(R("eth", "scripts", "live.js"), scriptsRoot);
   const poseidonFile = R("eth", "scripts", "poseidon", "poseidon2b.js");
@@ -184,6 +293,28 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
     const dir = poseidonSpecDir(poseidonFile);
     if (path.resolve(dir) !== path.resolve(want)) throw new Error(`poseidon2b.js reads ${dir}, the stage lays the Rust files at ${want}`);
   }
+
+  // sol/: the closure of sol/scripts/live.js, confined to sol/scripts and sol/src (plus already-staged files in the
+  // eth/scripts closure, e.g. poseidon2b.js) with zero third-party npm dependencies (Node built-ins only).
+  const solRoot = R("sol");
+  const solClosure = requireClosure(R("sol", "scripts", "live.js"), [R("sol", "scripts"), R("sol", "src")], {
+    allowExternal: closure,
+    forbidBareNonBuiltin: true,
+  });
+
+  // btc/: the closure of btc/scripts/live.js, confined to btc/scripts and btc/src; the only bare packages are btc/package.json's dependencies
+  const btcRoot = R("btc");
+  const btcRuntime = readBtcRuntime(btcRoot);
+  const btcClosure = requireClosure(R("btc", "scripts", "live.js"), [R("btc", "scripts"), R("btc", "src")], {
+    forbidBareNonBuiltin: true,
+    allowBare: btcRuntime.deps,
+  });
+
+  for (const f of closure) assertNoSymlinkBetween(repo, f);
+  for (const f of solClosure) assertNoSymlinkBetween(repo, f);
+  for (const f of btcClosure) assertNoSymlinkBetween(repo, f);
+  assertNoSymlinkBetween(repo, R("btc", "package.json"));
+  assertNoSymlinkBetween(repo, R("btc", "package-lock.json"));
 
   fs.rmSync(out, { recursive: true, force: true });
   fs.rmSync(binOut, { recursive: true, force: true });
@@ -224,14 +355,31 @@ function stage({ repo, out, binOut, swapCliDir, platform }) {
   copyFile(R("desktop", "runtime", "package.json"), path.join(out, "eth", "package.json"));
   copyFile(R("desktop", "runtime", "package-lock.json"), path.join(out, "eth", "package-lock.json"));
 
+  // sol/ (the closure of sol/scripts/live.js only: sol/scripts/... and sol/src/...)
+  for (const f of solClosure) copyFile(f, path.join(out, "sol", path.relative(solRoot, f)));
+
+  // btc/ (the closure of btc/scripts/live.js, then the package files the workflow runs npm ci from)
+  for (const f of btcClosure) copyFile(f, path.join(out, "btc", path.relative(btcRoot, f)));
+  copyFile(R("btc", "package.json"), path.join(out, "btc", "package.json"));
+  copyFile(R("btc", "package-lock.json"), path.join(out, "btc", "package-lock.json"));
+
   // equiv/portable/src/
   for (const f of SPEC_FILES) copyFile(R("equiv", "portable", "src", f), path.join(out, "equiv", "portable", "src", f));
 
-  // swap-cli
+  // swap-cli and equiv-prove (both land in resources/bin)
   copyFile(path.join(swapCliDir, exe), path.join(binOut, exe));
   fs.chmodSync(path.join(binOut, exe), 0o755);
+  copyFile(path.join(proveDir, equivExe), path.join(binOut, equivExe));
+  fs.chmodSync(path.join(binOut, equivExe), 0o755);
 
-  return { version: pkg.version, closure: closure.map((f) => posix(path.relative(repo, f))), exe };
+  return {
+    version: pkg.version,
+    closure: closure.map((f) => posix(path.relative(repo, f))),
+    solClosure: solClosure.map((f) => posix(path.relative(repo, f))),
+    btcClosure: btcClosure.map((f) => posix(path.relative(repo, f))),
+    exe,
+    equivExe,
+  };
 }
 
 /** Walk node_modules: the package keys ("node_modules/a", "node_modules/@s/b", "node_modules/a/node_modules/c") that are installed. */
@@ -284,8 +432,45 @@ function checkStage(out) {
   const have = listInstalled(S("eth", "node_modules"));
   for (const k of want) if (!have.includes(k)) problems.push(`${k} is in the lock and not installed`);
   for (const k of have) if (!want.includes(k)) problems.push(`${k} is installed and not in the lock`);
+  // sol/: sol/scripts/live.js is present, resolves cleanly with zero npm dependencies, and has no stray files
+  const stagedSolDir = S("sol");
+  const stagedSolLive = S("sol", "scripts", "live.js");
+  let solIsSymlink = false;
+  try {
+    solIsSymlink = fs.lstatSync(stagedSolDir).isSymbolicLink();
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  if (solIsSymlink) {
+    problems.push("sol is a symbolic link: not staged");
+  } else if (!fs.existsSync(stagedSolLive)) {
+    problems.push("stage/sol/scripts/live.js is missing");
+  } else {
+    try {
+      const stagedEthScripts = S("eth", "scripts");
+      const stagedEthClosure = fs.existsSync(S("eth", "scripts", "live.js")) ? requireClosure(S("eth", "scripts", "live.js"), stagedEthScripts) : [];
+      const stagedPoseidon = S("eth", "scripts", "poseidon", "poseidon2b.js");
+      if (fs.existsSync(stagedPoseidon)) {
+        for (const f of requireClosure(stagedPoseidon, stagedEthScripts)) if (!stagedEthClosure.includes(f)) stagedEthClosure.push(f);
+      }
+      const stagedSolClosure = requireClosure(stagedSolLive, [S("sol", "scripts"), S("sol", "src")], {
+        allowExternal: stagedEthClosure,
+        forbidBareNonBuiltin: true,
+      });
+      const expectedSol = new Set(stagedSolClosure.map((f) => posix(path.relative(out, f))));
+      const actualSol = [];
+      walkFiles(out, "sol", actualSol);
+      for (const rel of actualSol.sort(byCodeUnit)) {
+        if (!expectedSol.has(rel)) problems.push(`${rel} is in the stage but not required by sol/scripts/live.js`);
+      }
+    } catch (e) {
+      problems.push(`stage/sol: ${e.message}`);
+    }
+  }
+  // btc/: live.js and its closure only (no stray script), then exactly the locked packages with the tiny-secp256k1 WebAssembly file
+  problems.push(...checkStagedBtc(out));
   // nothing that must not ship
-  for (const rel of ["desktop/test", "desktop/scripts", "desktop/runtime", "desktop/stage", "ui/app/test", "ui/app/mock"]) {
+  for (const rel of ["desktop/test", "desktop/scripts", "desktop/runtime", "desktop/stage", "ui/app/test", "ui/app/mock", "sol/test", "sol/program", "sol/node_modules", "btc/test", "btc/keys", "btc/README.md", "btc/SAFETY.md"]) {
     if (fs.existsSync(S(...rel.split("/")))) problems.push(`${rel} is in the stage`);
   }
   const readmes = [];
@@ -297,6 +482,47 @@ function checkStage(out) {
   };
   findReadmes(S("ui", "app"));
   for (const f of readmes) problems.push(`${posix(path.relative(out, f))} is in the stage`);
+  return problems;
+}
+
+/** The btc/ half of `check`: after `npm ci --omit=dev --ignore-scripts` in stage/btc. Returns problems. */
+function checkStagedBtc(out) {
+  const problems = [];
+  const S = (...p) => path.join(out, ...p);
+  const stagedBtcDir = S("btc");
+  const stagedBtcLive = S("btc", "scripts", "live.js");
+  let isSymlink = false;
+  try {
+    isSymlink = fs.lstatSync(stagedBtcDir).isSymbolicLink();
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  if (isSymlink) return ["btc is a symbolic link: not staged"];
+  if (!fs.existsSync(stagedBtcLive)) return ["stage/btc/scripts/live.js is missing"];
+  let runtime;
+  try {
+    runtime = readBtcRuntime(stagedBtcDir);
+  } catch (e) {
+    return [`stage/btc: ${e.message}`];
+  }
+  try {
+    const closure = requireClosure(stagedBtcLive, [S("btc", "scripts"), S("btc", "src")], { forbidBareNonBuiltin: true, allowBare: runtime.deps });
+    const expected = new Set(closure.map((f) => posix(path.relative(out, f))));
+    const actual = [];
+    for (const sub of ["scripts", "src"]) if (fs.existsSync(S("btc", sub))) walkFiles(out, "btc/" + sub, actual);
+    for (const rel of actual.sort(byCodeUnit)) if (!expected.has(rel)) problems.push(`${rel} is in the stage but not required by btc/scripts/live.js`);
+  } catch (e) {
+    problems.push(`stage/btc: ${e.message}`);
+  }
+  for (const name of BTC_REQUIRED_PACKAGES) {
+    if (!fs.existsSync(S("btc", "node_modules", name, "package.json"))) problems.push(`stage/btc/node_modules/${name} is missing (npm ci did not run in stage/btc, or failed)`);
+  }
+  const wasm = S("btc", "node_modules", ...BTC_WASM);
+  if (!fs.existsSync(wasm) || fs.statSync(wasm).size === 0) problems.push(`stage/btc/node_modules/${BTC_WASM.join("/")} is missing or empty: tiny-secp256k1 cannot start without it`);
+  const want = Object.keys(runtime.lock.packages).filter((k) => k !== "");
+  const have = listInstalled(S("btc", "node_modules"));
+  for (const k of want) if (!have.includes(k)) problems.push(`btc: ${k} is in the lock and not installed`);
+  for (const k of have) if (!want.includes(k)) problems.push(`btc: ${k} is installed and not in the lock`);
   return problems;
 }
 
@@ -323,10 +549,28 @@ function listResourceFiles(resourcesDir) {
   return files.sort(byCodeUnit);
 }
 
-// Files without which the packed program cannot run live.js and its Ethereum steps. The manifest is made from what the builder really
-// placed, so a file the builder leaves out would never be missed by the manifest alone (a build by hand on a Mac: electron-builder
+// Files without which the packed program cannot run live.js (Ethereum, Solana and Bitcoin steps). The manifest is made from what the builder
+// really placed, so a file the builder leaves out would never be missed by the manifest alone (a build by hand on a Mac: electron-builder
 // dropped stage/eth/node_modules, and every check passed). A manifest without them is not written, and one that does not list them fails.
-const REQUIRED_PACKED = [`${UNPACKED}/eth/scripts/live.js`, `${UNPACKED}/eth/node_modules/ethers/package.json`];
+const REQUIRED_PACKED = [
+  `${UNPACKED}/eth/scripts/live.js`,
+  `${UNPACKED}/eth/node_modules/ethers/package.json`,
+  `${UNPACKED}/sol/scripts/live.js`,
+  `${UNPACKED}/btc/scripts/live.js`,
+  `${UNPACKED}/btc/node_modules/bitcoinjs-lib/package.json`,
+  `${UNPACKED}/btc/node_modules/ecpair/package.json`,
+  `${UNPACKED}/btc/node_modules/tiny-secp256k1/package.json`,
+];
+
+// Programs of resources/bin without which the packed program cannot check Alice's equivalence receipt. The name depends on the platform
+// (equiv-prove on a Mac, equiv-prove.exe on Windows), so one of each group must be listed. swap-cli is checked at stage time by its hash.
+const REQUIRED_PACKED_ONE_OF = [[`${BIN}/equiv-prove`, `${BIN}/equiv-prove.exe`]];
+
+/** The problems of a file list against REQUIRED_PACKED and REQUIRED_PACKED_ONE_OF, as the names that are missing ("a", or "a or b"). */
+function missingRequired(files) {
+  const has = (r) => Object.prototype.hasOwnProperty.call(files, r);
+  return [...REQUIRED_PACKED.filter((r) => !has(r)), ...REQUIRED_PACKED_ONE_OF.filter((group) => !group.some(has)).map((group) => group.join(" or "))];
+}
 
 /** The manifest object: {v, program_version, commit, files:{path: sha256}} with sorted keys. */
 function buildManifest(resourcesDir, { version, commit }) {
@@ -334,7 +578,7 @@ function buildManifest(resourcesDir, { version, commit }) {
   if (!/^[0-9a-f]{40}$/.test(commit || "")) throw new Error("manifest: commit must be 40 lower-case hex characters");
   const files = {};
   for (const rel of listResourceFiles(resourcesDir)) files[rel] = sha256File(path.join(resourcesDir, ...rel.split("/")));
-  const missing = REQUIRED_PACKED.filter((r) => !Object.prototype.hasOwnProperty.call(files, r));
+  const missing = missingRequired(files);
   if (missing.length) throw new Error(`manifest: the packed program lacks ${missing.join(", ")} (the builder left it out)`);
   return { v: 1, program_version: version, commit, files };
 }
@@ -362,6 +606,57 @@ function checkPackedRuntime(resourcesDir, stageDir) {
   if (have.includes("eth/node_modules/ethers") && ethersVersion(packed) !== ethersVersion(staged)) {
     problems.push(`ethers is ${ethersVersion(packed)} in the packed program and ${ethersVersion(staged)} in the stage`);
   }
+  const listSol = (parentDir) => {
+    const dir = path.join(parentDir, "sol");
+    let st;
+    try {
+      st = fs.lstatSync(dir);
+    } catch (e) {
+      if (e.code === "ENOENT") return [];
+      throw e;
+    }
+    if (st.isSymbolicLink()) throw new Error(`${posix(path.relative(parentDir, dir))} is a symbolic link: a packed program must hold plain files only`);
+    if (!st.isDirectory()) return [];
+    const acc = [];
+    walkFiles(parentDir, "sol", acc);
+    return acc.sort(byCodeUnit);
+  };
+  const wantSol = listSol(stageDir);
+  const haveSol = listSol(path.join(resourcesDir, UNPACKED));
+  if (wantSol.length === 0) problems.push("the stage's sol/ holds no files: run `stage` first");
+  for (const k of wantSol) if (!haveSol.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
+  for (const k of haveSol) if (!wantSol.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
+  // btc/: the same packages (and the tiny-secp256k1 WebAssembly file) as the stage's btc/node_modules, and the same scripts and sources
+  const packedBtcModules = path.join(resourcesDir, UNPACKED, "btc", "node_modules");
+  const stagedBtcModules = path.join(stageDir, "btc", "node_modules");
+  const haveBtc = listInstalled(packedBtcModules, "btc/node_modules");
+  const wantBtc = listInstalled(stagedBtcModules, "btc/node_modules");
+  if (wantBtc.length === 0) problems.push("the stage's btc/node_modules holds no package: run `check` on the stage first");
+  for (const k of wantBtc) if (!haveBtc.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
+  for (const k of haveBtc) if (!wantBtc.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
+  const btcWasm = path.join(packedBtcModules, ...BTC_WASM);
+  if (wantBtc.length > 0 && (!fs.existsSync(btcWasm) || fs.statSync(btcWasm).size === 0)) problems.push(`the packed btc/node_modules/${BTC_WASM.join("/")} is missing or empty`);
+  const listBtcSources = (parentDir) => {
+    const acc = [];
+    for (const sub of ["scripts", "src"]) {
+      const dir = path.join(parentDir, "btc", sub);
+      let st;
+      try {
+        st = fs.lstatSync(dir);
+      } catch (e) {
+        if (e.code === "ENOENT") continue;
+        throw e;
+      }
+      if (st.isSymbolicLink()) throw new Error(`${posix(path.relative(parentDir, dir))} is a symbolic link: a packed program must hold plain files only`);
+      if (st.isDirectory()) walkFiles(parentDir, "btc/" + sub, acc);
+    }
+    return acc.sort(byCodeUnit);
+  };
+  const wantBtcSrc = listBtcSources(stageDir);
+  const haveBtcSrc = listBtcSources(path.join(resourcesDir, UNPACKED));
+  if (wantBtcSrc.length === 0) problems.push("the stage's btc/ holds no scripts: run `stage` first");
+  for (const k of wantBtcSrc) if (!haveBtcSrc.includes(k)) problems.push(`${k} is in the stage and not in the packed program`);
+  for (const k of haveBtcSrc) if (!wantBtcSrc.includes(k)) problems.push(`${k} is in the packed program and not in the stage`);
   return problems;
 }
 
@@ -382,7 +677,7 @@ function verifyManifest(resourcesDir, text) {
     if (!(parts[0] === UNPACKED || parts[0] === BIN) || parts.includes("..") || parts.includes("") || key.includes("\\")) problems.push(`the manifest lists a path it must not: ${key}`);
   }
   if (problems.length) return { ok: false, problems };
-  for (const r of REQUIRED_PACKED) if (!Object.prototype.hasOwnProperty.call(m.files, r)) problems.push(`the manifest does not list ${r}, which the program needs`);
+  for (const r of missingRequired(m.files)) problems.push(`the manifest does not list ${r}, which the program needs`);
   let actual;
   try {
     actual = listResourceFiles(resourcesDir);
@@ -446,14 +741,14 @@ function main(argv) {
     const f = parseFlags(rest);
     if (sub === "stage") {
       const platform = f.platform || (process.platform === "win32" ? "win" : "mac");
-      const r = stage({ repo: path.resolve(need(f, "repo")), out: path.resolve(need(f, "out")), binOut: path.resolve(need(f, "bin-out")), swapCliDir: path.resolve(need(f, "swap-cli-dir")), platform });
-      say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}`);
+      const r = stage({ repo: path.resolve(need(f, "repo")), out: path.resolve(need(f, "out")), binOut: path.resolve(need(f, "bin-out")), swapCliDir: path.resolve(need(f, "swap-cli-dir")), equivProveDir: f["equiv-prove-dir"] ? path.resolve(f["equiv-prove-dir"]) : undefined, platform });
+      say(`staged version ${r.version}; live.js closure: ${r.closure.join(", ")}; sol closure: ${r.solClosure.join(", ")}; btc closure: ${r.btcClosure.join(", ")}`);
       return 0;
     }
     if (sub === "check") {
       const problems = checkStage(path.resolve(need(f, "out")));
       problems.forEach((p) => process.stderr.write(`error: ${p}\n`));
-      if (problems.length === 0) say("the stage holds exactly the locked runtime packages and resolves ethers");
+      if (problems.length === 0) say("the stage holds exactly the locked runtime packages (eth, btc) and resolves ethers, bitcoinjs-lib, ecpair and tiny-secp256k1");
       return problems.length === 0 ? 0 : 1;
     }
     if (sub === "manifest") {
@@ -501,12 +796,18 @@ if (require.main === module) process.exitCode = main(process.argv.slice(2));
 module.exports = {
   stage,
   checkStage,
+  checkStagedBtc,
+  readBtcRuntime,
+  BTC_REQUIRED_PACKAGES,
+  BTC_WASM,
   requireClosure,
+  assertNoSymlinkBetween,
   readRequires,
   poseidonSpecDir,
   listInstalled,
   checkPackedRuntime,
   REQUIRED_PACKED,
+  REQUIRED_PACKED_ONE_OF,
   buildManifest,
   serializeManifest,
   verifyManifest,

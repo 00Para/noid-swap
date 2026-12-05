@@ -20,20 +20,26 @@ directories:
   buildResources: build
 
 # The sources are packed into app.asar (its integrity is checked by a fuse). The children of the program need real
-# files: live.js and its packages (eth/), and the three Rust files poseidon2b.js reads (equiv/), so they stay unpacked
-# next to the asar in app.asar.unpacked/. The unpacked files and bin/ are covered by runtime-manifest.json.
+# files: eth/scripts/live.js and its packages (eth/), sol/scripts/live.js and its sol/src/ modules (sol/),
+# btc/scripts/live.js, btc/src/ and the three btc/node_modules packages with the tiny-secp256k1 WASM (btc/), and the
+# three Rust files poseidon2b.js reads (equiv/), so they stay unpacked next to the asar in app.asar.unpacked/.
+# The unpacked files and bin/ are covered by runtime-manifest.json.
 asar: true
 asarUnpack:
   - eth/**
   - equiv/**
+  - sol/**
+  - btc/**
 
 # The builder leaves out the node_modules folder of a sub-folder of the app by default, so without the second line
 # eth/node_modules (ethers and its five packages) was not packed and live.js could not start (seen on the first Mac
-# build). Its default filter still drops the TypeScript declaration files, which nothing reads at run time.
-# stage.js manifest --stage refuses a packed program whose eth/node_modules is not the stage's.
+# build). Its default filter still drops the TypeScript declaration files, which nothing reads at run time. btc/node_modules
+# (bitcoinjs-lib, ecpair, tiny-secp256k1 and their locked dependencies) needs the same line for the same reason.
+# stage.js manifest --stage refuses a packed program whose eth/node_modules or btc/node_modules is not the stage's.
 files:
   - "**/*"
   - "eth/node_modules/**/*"
+  - "btc/node_modules/**/*"
 
 # swap-cli, from this run's swap-cli job, lands in resources/bin/.
 extraResources:

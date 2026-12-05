@@ -188,12 +188,12 @@ test("producerScreen: the measured share is said in plain words and never refuse
   assert.equal(ok.share_text, "52.8");
   assert.equal(ok.level, "high");
   assert.equal(ok.sentence, "One producer mined 52.8 % of recent Parano1d blocks.");
-  assert.equal(ok.warning, "One producer mined 52.8 % of recent Parano1d blocks. A Bob who faces that miner as Alice can lose his ETH: above half of the blocks, no time window protects him.");
+  assert.equal(ok.warning, "One producer mined 52.8 % of recent Parano1d blocks. If the person you sell ETH to is that miner, you can lose your ETH: above half of the blocks, no time window protects you.");
   // a share above the old 65 % ceiling: allowed, same warning (the named 76 % case)
   const big = producerScreen(goodTick({ p: { long: { n: 2880, largest: 2190, largest_id: "x", top_two: 2500, distinct: 3 } } }), 5010);
   assert.equal(big.ok, true);
   assert.equal(big.level, "high");
-  assert.match(big.warning, /^One producer mined 76\.\d % of recent Parano1d blocks\. A Bob who faces that miner as Alice can lose his ETH/);
+  assert.match(big.warning, /^One producer mined 76\.\d % of recent Parano1d blocks\. If the person you sell ETH to is that miner, you can lose your ETH/);
   // a milder band and a quiet one
   assert.equal(producerScreen(goodTick({ p: { long: { n: 2880, largest: 1100, largest_id: "x", top_two: 1500, distinct: 5 }, short: { n: 720, largest: 200, largest_id: "x", top_two: 300, distinct: 5 } } }), 5010).level, "mild");
   const quiet = producerScreen(goodTick({ p: { long: { n: 2880, largest: 500, largest_id: "x", top_two: 800, distinct: 9 }, short: { n: 720, largest: 100, largest_id: "x", top_two: 200, distinct: 9 } } }), 5010);

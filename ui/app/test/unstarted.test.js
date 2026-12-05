@@ -451,7 +451,7 @@ test("Bob at funded or funding_final: his side locked nothing, and Alice's NOID 
     const page = await openSwap(F.SWAP_B, (r) => payload(r, { unstarted: NOTHING, status: ST("bob"), tick: { phase } }));
     assert.equal(head(page), "This swap ended before it started", phase);
     const c = card(page);
-    assert.match(c, /You locked nothing; Alice's NOID goes back to her after the deadline\./, phase);
+    assert.match(c, /You locked nothing; the other person's NOID goes back to them after the deadline\./, phase);
     assert.doesNotMatch(c, /Nothing was locked/, phase);
   }
 });

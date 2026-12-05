@@ -681,14 +681,16 @@ pub fn code_hash_for(kind: crate::secret::LockKind) -> [u8; 32] {
     code_hash_for_asset(kind, EthAsset::Eth).expect("native ETH has a pinned code hash for every lock kind")
 }
 
-/// REVIEW-3 F2: the image id of the equivalence-proof guest (`equiv/zkvm/methods/guest`), `7e9d8477..6187`: the id of the LOCAL
-/// build at this commit (RISC Zero 3.0.6, WSL), not yet the reproducible docker build (milestone M1.1). It is a constant of
-/// this build, not something Bob types: `new-bob` pins it, `EquivalenceAttestation::check` requires the file to pin exactly it,
-/// and `verify_receipt` requires the verifier to print it. When M1.1 is done this constant is replaced by the docker id, and a
-/// swap file pinned to the old id then stops loading on purpose. There is no override.
+/// REVIEW-3 F2 / M1.1: the pinned reproducible Docker ImageID of the equivalence-proof guest
+/// (`equiv/zkvm/methods/guest`, built with `EQUIV_REPRODUCIBLE=1`, `risc0-zkvm 3.1.0`,
+/// `risc0-build 3.0.7`, `risczero/risc0-guest-builder:r0.1.97.0@sha256:6f6c300e...62fb`),
+/// `3db04660..3027` (replacing the legacy vulnerable `3.0.6` local pin `7e9d8477..6187` so all
+/// pre-3.1.0 receipts fail closed). It is a compiled-in constant, never user-overridden: `new-bob`
+/// and `btc verify-equiv` pin it, `EquivalenceAttestation::check` requires the file to pin exactly
+/// it, and `verify_receipt` requires the verifier to print it.
 pub const EQUIV_IMAGE_ID: [u8; 32] = [
-    0x7e, 0x9d, 0x84, 0x77, 0xc6, 0x7a, 0x99, 0x71, 0xbf, 0x38, 0xbd, 0x6a, 0x3e, 0xb2, 0x17, 0xcf,
-    0xb0, 0xa4, 0xb2, 0x24, 0x06, 0x2b, 0x2f, 0x20, 0x59, 0xd5, 0x78, 0xc6, 0x1d, 0x1c, 0x61, 0x87,
+    0x3d, 0xb0, 0x46, 0x60, 0xb4, 0x7c, 0xa7, 0xed, 0xb8, 0x87, 0xad, 0x08, 0x56, 0x16, 0x40, 0xdb,
+    0x73, 0xaa, 0x93, 0x6a, 0xb5, 0x27, 0xd2, 0xba, 0x5f, 0xd9, 0x67, 0xba, 0xc1, 0x23, 0x30, 0x27,
 ];
 
 // ---------------------------------------------------------------- errors

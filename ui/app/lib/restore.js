@@ -165,11 +165,11 @@ function applyNodeOverrides(runObj, overrides) {
     if (overrides[field] === undefined || overrides[field] === null || overrides[field] === "") continue;
     const val = String(overrides[field]).trim();
     if (!/^https?:\/\/[^\s]+$/i.test(val)) {
-      return { ok: false, why: `Invalid node address for ${field}.` };
+      return { ok: false, why: "That node address is not valid: it must start with http:// or https://." };
     }
     // Mainnet Bob requires a local loopback Parano1d node (runsettings / nodecheck rule).
     if (next.profile === "production" && next.role === "bob" && field === "noid_rpc" && !runsettings.isLoopbackUrl(val)) {
-      return { ok: false, why: "On Ethereum mainnet, Bob's Parano1d node must be a local loopback address (127.0.0.1 or [::1])." };
+      return { ok: false, why: "On Ethereum mainnet, when you sell ETH, USDT or USDC, your Parano1d node must be on this computer (127.0.0.1 or [::1])." };
     }
     next[field] = val;
   }

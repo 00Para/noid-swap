@@ -242,7 +242,8 @@ risc0 rust 1.97.0, local non-docker guest build, `ProverOpts::succinct()`, known
 
 | item | RAW | STOCK |
 |---|---|---|
-| ImageID, local build (the reproducible docker ImageID of M1.1 is still to be obtained) | `7e9d8477c67a9971bf38bd6a3eb217cfb0a4b224062b2f2059d578c61d1c6187` | same binary |
+| **Reproducible Docker ImageID (`3.1.0`, M1.1)** (`risc0-zkvm 3.1.0`, `risc0-build 3.0.7`, `risczero/risc0-guest-builder:r0.1.97.0@sha256:6f6c300e4af57ea3efe62b7f04a17629efe0f0caa6ad3699d6766bf19e0e62fb`, `clmul32` + nibble LUTs + SHA-256 precompile) | `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` | same binary |
+| Legacy local ImageID (retired `3.0.6`, vulnerable `GHSA-g6qg-9j8p-7j87`) | `7e9d8477c67a9971bf38bd6a3eb217cfb0a4b224062b2f2059d578c61d1c6187` | retired |
 | cycles, user / total | 2,752,498 / 3,145,728 at 2^20 segments; 2,752,498 / 3,276,800 at 2^18 (estimate above was 3–4 M) | 10,973,103 / 12,845,056 at 2^18 (estimate above was 13–16 M); 3.99 × RAW, as expected for 1 + 3 permutations |
 | segments | 3 (2^20) · 13 (2^18) | 49 (2^18) |
 | prove time | 1,715 s at 2^20 · 1,180 s at 2^18 — both **memory-starved** (peak 2,892 / 2,739 MB of a 2,910 MB VM, heavy swapping); not representative | 4,544 s (1 h 16 min) at 2^18, same memory starvation (peak 2,742 MB); 3.85 × RAW |

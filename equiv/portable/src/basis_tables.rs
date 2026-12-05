@@ -265,3 +265,124 @@ pub const FLAT_TO_TOWER: [u128; 128] = [
     0x5c037a6cfa8c994eeda5fb46a4b26d21,
     0x26f2a0c6d87933fbc981c086e67c361d,
 ];
+
+/// Apply a 128x128 GF(2) matrix at compile time (used only by `const fn` table builders).
+pub(crate) const fn apply_matrix_const(m: &[u128; 128], v: u128) -> u128 {
+    let mut res = 0u128;
+    let mut i = 0;
+    while i < 128 {
+        if (v >> i) & 1 == 1 {
+            res ^= m[i];
+        }
+        i += 1;
+    }
+    res
+}
+
+pub(crate) const fn tower_to_flat_const(v: u128) -> u128 {
+    apply_matrix_const(&TOWER_TO_FLAT, v)
+}
+
+pub(crate) const fn flat_to_tower_const(v: u128) -> u128 {
+    apply_matrix_const(&FLAT_TO_TOWER, v)
+}
+
+/// Expand any 128x128 GF(2)-linear map into a 32x16 nibble-sliced lookup table (8,192 bytes).
+/// Entry `table[chunk][nib]` is the image of `(nib as u128) << (4 * chunk)`.
+pub(crate) const fn build_nibble_table(matrix: &[u128; 128]) -> [[u128; 16]; 32] {
+    let mut out = [[0u128; 16]; 32];
+    let mut chunk = 0;
+    while chunk < 32 {
+        let base = chunk * 4;
+        let b0 = matrix[base];
+        let b1 = matrix[base + 1];
+        let b2 = matrix[base + 2];
+        let b3 = matrix[base + 3];
+        let mut nib = 0;
+        while nib < 16 {
+            let mut acc = 0u128;
+            if (nib & 1) != 0 {
+                acc ^= b0;
+            }
+            if (nib & 2) != 0 {
+                acc ^= b1;
+            }
+            if (nib & 4) != 0 {
+                acc ^= b2;
+            }
+            if (nib & 8) != 0 {
+                acc ^= b3;
+            }
+            out[chunk][nib] = acc;
+            nib += 1;
+        }
+        chunk += 1;
+    }
+    out
+}
+
+/// Compile-time nibble-table evaluation (used only in `const _: ()` proofs).
+pub(crate) const fn apply_nibble_const(table: &[[u128; 16]; 32], v: u128) -> u128 {
+    let mut w0 = v as u32;
+    let mut w1 = (v >> 32) as u32;
+    let mut w2 = (v >> 64) as u32;
+    let mut w3 = (v >> 96) as u32;
+    let mut acc = 0u128;
+    let mut i = 0;
+    while i < 8 {
+        acc ^= table[i][(w0 & 0xf) as usize];
+        acc ^= table[i + 8][(w1 & 0xf) as usize];
+        acc ^= table[i + 16][(w2 & 0xf) as usize];
+        acc ^= table[i + 24][(w3 & 0xf) as usize];
+        w0 >>= 4;
+        w1 >>= 4;
+        w2 >>= 4;
+        w3 >>= 4;
+        i += 1;
+    }
+    acc
+}
+
+/// Runtime `.rodata` tower -> flat nibble-sliced table (32 x 16 x 16 = 8,192 bytes).
+/// Declared `static` so it resides in `.rodata` and is never copied onto the stack.
+pub(crate) static TOWER_TO_FLAT_NIBBLE: [[u128; 16]; 32] = build_nibble_table(&TOWER_TO_FLAT);
+
+/// Runtime `.rodata` flat -> tower nibble-sliced table (32 x 16 x 16 = 8,192 bytes).
+/// Declared `static` so it resides in `.rodata` and is never copied onto the stack.
+pub(crate) static FLAT_TO_TOWER_NIBBLE: [[u128; 16]; 32] = build_nibble_table(&FLAT_TO_TOWER);
+
+// Compile-time proof over a complete F_2^128 basis that both nibble tables reproduce the exact
+// 128x128 matrices on all 128 basis vectors and all 32x16 single-nibble inputs, fix `1`, and are
+// exact mutual inverses on all 2^128 elements by F_2-linearity.
+const _: () = {
+    assert!(TOWER_TO_FLAT[0] == 1);
+    assert!(FLAT_TO_TOWER[0] == 1);
+
+    let t2f = build_nibble_table(&TOWER_TO_FLAT);
+    let f2t = build_nibble_table(&FLAT_TO_TOWER);
+
+    let mut k = 0;
+    while k < 128 {
+        let e = 1u128 << k;
+        let flat = apply_nibble_const(&t2f, e);
+        assert!(flat == TOWER_TO_FLAT[k]);
+        assert!(apply_nibble_const(&f2t, flat) == e);
+
+        let tower = apply_nibble_const(&f2t, e);
+        assert!(tower == FLAT_TO_TOWER[k]);
+        assert!(apply_nibble_const(&t2f, tower) == e);
+        k += 1;
+    }
+
+    let mut chunk = 0;
+    while chunk < 32 {
+        let mut nib = 0;
+        while nib < 16 {
+            let v = (nib as u128) << (4 * chunk);
+            assert!(t2f[chunk][nib] == tower_to_flat_const(v));
+            assert!(f2t[chunk][nib] == flat_to_tower_const(v));
+            nib += 1;
+        }
+        chunk += 1;
+    }
+};

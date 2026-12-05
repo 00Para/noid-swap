@@ -221,7 +221,7 @@ test("new-swap form: asset selector lists ETH, USDT, USDC (USDT before USDC) and
   await page.flush();
 
   const roleOpts = page.byId("ns-role").children.map((o) => o.textContent);
-  assert.deepEqual(roleOpts, ["I sell NOID and get USDT (Alice)", "I sell USDT and get NOID (Bob)"]);
+  assert.deepEqual(roleOpts, ["I sell NOID and get USDT", "I sell USDT and get NOID"]);
   assert.equal(page.byId("ns-eth_amount").dataset.decimals, "6");
   assert.match(page.byId("ns-eth_amount").getAttribute("aria-label"), /You get USDT/);
   assert.match(squash(textOf(page.byId("ns-hint-eth_amount"))), /at most 25 USDT per swap \(up to 6 decimals\)/);
@@ -472,7 +472,7 @@ test("market reference rate: direct NOID/USD renders cleanly on USDT/USDC even w
 
   // With ETH selected and eth_usd === null: reference rate is unavailable
   assert.equal(page.byId("ns-market").hidden, false);
-  assert.match(squash(textOf(page.byId("ns-market"))), /Reference rate unavailable \(no ETH price\)/);
+  assert.match(squash(textOf(page.byId("ns-market"))), /No market price to compare with right now \(no ETH price yet\)/);
 
   // Switch to USDT + type amounts (40 NOID for 25 USDT => 1 USDT = 1.6 NOID vs 1 / 0.64 = 1.5625 NOID)
   page.byId("ns-eth_asset").value = "USDT";
@@ -634,7 +634,7 @@ test("Bob dual-funding deposit card: shows USDT row + ETH gas row, 6-dec shortfa
   // Case D: BOTH USDT and ETH gas covered -> depositSeen true, advances past Deposit stage!
   const caseD = await openBobDeposit(makeBobStatus({ tokenCovered: true, ethCovered: true, tokenBal: "25000000" }));
   assert.equal(caseD.page.window.NoidActions.card.depositSeen(caseD.payload.actions, "bob"), true, "both covered satisfies depositSeen");
-  assert.equal(squash(textOf(caseD.page.byId("pg-headline"))), "Alice's funding is final");
+  assert.equal(squash(textOf(caseD.page.byId("pg-headline"))), "The other person's funding is final");
 });
 
 // ====================================================================
@@ -717,7 +717,7 @@ test("stage card & ticket: honest trust footer distinguishes HTLC vs Tether/Circ
     squash(textOf(ethPage.byId("pg-ticket").querySelector(".tk-trust"))),
     "Non-custodial: your coins are held by this swap's own wallet and contracts, never by a third party."
   );
-  assert.equal(squash(textOf(ethPage.byId("pg-headline"))), "Waiting for Bob to lock his ETH");
+  assert.equal(squash(textOf(ethPage.byId("pg-headline"))), "Waiting for the other person to lock their ETH");
 
   // USDT (Alice, funding_final): honest Tether trust footer & dynamic headline
   const usdtPayload = erc20RunPayload("alice", "USDT", {
@@ -734,7 +734,7 @@ test("stage card & ticket: honest trust footer distinguishes HTLC vs Tether/Circ
   const usdtRows = usdtPage.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"));
   await usdtRows[1].click();
   await usdtPage.flush();
-  assert.equal(squash(textOf(usdtPage.byId("pg-headline"))), "Waiting for Bob to lock his USDT");
+  assert.equal(squash(textOf(usdtPage.byId("pg-headline"))), "Waiting for the other person to lock their USDT");
   const usdtTrust = usdtPage.byId("pg-ticket").querySelector(".tk-trust");
   assert.ok(has(usdtTrust, "erc20"));
   const usdtTrustText = squash(textOf(usdtTrust));
@@ -919,7 +919,7 @@ test("practice mode: supports selecting ETH, USDT, or USDC (defaulting to ETH), 
   await prAsset.fire("change");
   await page.flush();
   assert.match(squash(textOf(root)), /You sell USDC/);
-  assert.match(squash(textOf(root.querySelector("#pr-sc-bob-never-locks").closest("label"))), /Bob never locks his USDC/);
+  assert.match(squash(textOf(root.querySelector("#pr-sc-bob-never-locks").closest("label"))), /the other person never locks their USDC/);
 
   // Pick Bob + Start
   const bobRadio = root.querySelector("#pr-role-bob");
@@ -938,7 +938,7 @@ test("practice mode: supports selecting ETH, USDT, or USDC (defaulting to ETH), 
   // Walk Bob to approval step and confirm stablecoin_issuer_risk checkbox + "25 USDC"
   await btnWith(root, "Save an invitation").click();
   await page.flush();
-  await btnWith(root, "Choose Alice's file").click();
+  await btnWith(root, "Choose the other person's file").click();
   await page.flush();
   const cl = root.querySelector("#cl-match");
   cl.checked = true;

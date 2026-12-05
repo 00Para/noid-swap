@@ -158,13 +158,13 @@
     } else if (kind === "invitation") {
       const inv = btn([ic("save"), a.save.label], () => act(d.id, a.save.id), { primary: !a.save.done, big: !a.save.done });
       const join = btn([ic("open"), a.choose.label], () => act(d.id, a.choose.id), { primary: a.save.done, big: a.save.done });
-      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Send Alice an invitation"), A().fileRow("file", "Invitation for Alice", "It holds your terms and your two addresses, so Alice does not type them. It holds no secret. Send it to Alice as a file.", inv), fileNote(a.save.done, a.save.note)));
+      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Send the other person an invitation"), A().fileRow("file", "Invitation for the other person", "It holds your terms and your two addresses, so the other person does not type them. It holds no secret. Send it to them as a file.", inv), fileNote(a.save.done, a.save.note)));
       if (a.offer) box.appendChild(el("div", { class: "sc-part" }, A().partTitle(null, "Post to the offers board (optional)"), A().fileRow("file", "Public offer", "Optional. The offers board lists your offer so that someone can find it. In a real swap this uses the network and asks you to confirm first.", btn([ic("save"), a.offer.label], () => act(d.id, a.offer.id), {})), fileNote(a.offer.done, a.offer.note)));
-      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(2, "Choose the file Alice sends back"), A().fileRow("open", "Alice's swap file", "The program checks it against your own terms. Nothing is sent.", join), el("p", { class: "dim", text: a.choose.note })));
+      box.appendChild(el("div", { class: "sc-part" }, A().partTitle(2, "Choose the file the other person sends back"), A().fileRow("open", "The other person's swap file", "The program checks it against your own terms. Nothing is sent.", join), el("p", { class: "dim", text: a.choose.note })));
     } else if (kind === "check") {
       if (a.save) {
         const save = btn([ic("save"), a.save.label], () => act(d.id, a.save.id), { primary: !a.save.done, big: !a.save.done });
-        box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Give Bob your swap file"), A().fileRow("file", "Swap file for Bob", "Bob needs this file to check your swap. It holds no secret. Save a copy and send it to him as a file, not as pasted text.", save), fileNote(a.save.done, a.save.note)));
+        box.appendChild(el("div", { class: "sc-part" }, A().partTitle(1, "Give the other person your swap file"), A().fileRow("file", "Swap file for the other person", "The other person needs this file to check your swap. It holds no secret. Save a copy and send it to them as a file, not as pasted text.", save), fileNote(a.save.done, a.save.note)));
       }
       box.appendChild(checkPart(d, a, a.save ? 2 : 0));
     } else if (kind === "approval") {
@@ -293,7 +293,27 @@
       el("ul", { class: "fold-list" }, ...s.lines.map((l) => el("li", { text: l }))),
       el("p", { class: "plain dim", text: s.more }),
       el("div", { class: "row" }, btn("Practice again", () => h.start(d.scenario.id, d.role, d.asset || "ETH"), { primary: true }), btn("Another scenario", () => h.chooser()), btn("Leave practice", () => h.leave(), { ghost: true })),
+      firstRealSwap(h),
       ui.msg ? el("p", { class: "attn", role: "alert", text: ui.msg }) : null
+    );
+  }
+
+  /** What comes after the practice: three plain steps and the two ways in. It only opens screens; nothing is made or sent from here. Drawn only where the page can open them. */
+  function firstRealSwap(h) {
+    if (!h || (typeof h.offers !== "function" && typeof h.newSwap !== "function")) return null;
+    const el = H.el;
+    const steps = [
+      "Find an offer you like on the Offers screen, or ask the other person for their invitation code.",
+      "Open it. The form fills itself in, and you check every address against your own wallet.",
+      "Press Make the swap, then follow each step the way you practised, and keep the program open until it says the swap is complete.",
+    ];
+    return el(
+      "section",
+      { class: "pr-first", "aria-labelledby": "pr-h-first" },
+      el("h2", { id: "pr-h-first", text: "Ready for a real swap?" }),
+      el("p", { class: "plain", text: "Start small. A small swap takes the same steps and the same waiting as a big one, so it is the safest way to see it work with your own coins." }),
+      el("ol", { class: "fold-list" }, ...steps.map((t) => el("li", { text: t }))),
+      el("div", { class: "row" }, typeof h.offers === "function" ? btn("See the offers", () => h.offers(), { primary: true }) : null, typeof h.newSwap === "function" ? btn("Make a swap", () => h.newSwap()) : null)
     );
   }
 

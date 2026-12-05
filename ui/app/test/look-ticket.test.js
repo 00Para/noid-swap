@@ -117,10 +117,10 @@ const legs = (page) => tkOf(page).all((n) => has(n, "tk-leg")).map((l) => ({ coi
 test("the ticket for Alice at each stage: her NOID first, then Bob's ETH, each with the state of its lock", async () => {
   const at = (phase, extra = {}) => openSwap(F.SWAP_A, (r) => cardPayload(r, { phase, line_match: LM, autopilot: { alice: ON("alice"), bob: null }, status: status("alice"), ...extra }));
   const wait = await at("funding_final");
-  assert.deepEqual(legs(wait).map((l) => [l.coin, l.caption, l.line, l.words]), [["noid", "You give", "final", "Locked in the swap contract"], ["eth", "You get", "none", "Bob has not locked yet"]]);
+  assert.deepEqual(legs(wait).map((l) => [l.coin, l.caption, l.line, l.words]), [["noid", "You give", "final", "Locked in the swap contract"], ["eth", "You get", "none", "The other person has not locked yet"]]);
   assert.match(legs(wait)[0].note, /^If the swap stops, it is back by about \d\d:\d\d\.$/);
   const both = await at("lock_final", { tick: { lock: mkLock({ timelock: NOW + 9000 }) } });
-  assert.deepEqual(legs(both).map((l) => [l.line, l.words]), [["final", "Locked in the swap contract"], ["final", "Locked by Bob, final"]]);
+  assert.deepEqual(legs(both).map((l) => [l.line, l.words]), [["final", "Locked in the swap contract"], ["final", "Locked by the other person, final"]]);
   assert.equal(tkOf(both).all((n) => has(n, "tk-key"))[0].className, "tk-key", "the secret is not public yet");
   const pub = await at("revealed", { tick: { lock: mkLock({ timelock: NOW + 9000 }) } });
   assert.equal(tkOf(pub).all((n) => has(n, "tk-key"))[0].className, "tk-key public");
@@ -134,13 +134,13 @@ test("the ticket for Alice at each stage: her NOID first, then Bob's ETH, each w
   // the facts: where the ETH goes, the check line compared, and the trust line
   const facts = tkOf(wait).querySelector("dl");
   assert.deepEqual(facts.children.map((d) => d.querySelector("dt").textContent), ["Your ETH goes to", "Check line"]);
-  assert.equal(squash(textOf(facts.children[1].querySelector("dd"))), "b427 1c7f 3ea5 1fe7 compared with Bob");
+  assert.equal(squash(textOf(facts.children[1].querySelector("dd"))), "b427 1c7f 3ea5 1fe7 compared with the other person");
   assert.equal(tkOf(wait).all((n) => has(n, "tk-trust"))[0].textContent, "Non-custodial: your coins are held by this swap's own wallet and contracts, never by a third party.");
   // a ticket has no button and no heading in the card's sense
   assert.equal(tkOf(wait).all((n) => n.tag === "button" && !has(n, "copy")).length, 0);
 });
 
-test("the ticket never says the NOID comes back when the secret may be public (a reveal in the mempool, a held reveal, a claim seen); it says Bob can take it", async () => {
+test("the ticket never says the NOID comes back when the secret may be public (a reveal in the mempool, a held reveal, a claim seen); it says The other person can take it", async () => {
   const at = (phase, tick) => openSwap(F.SWAP_A, (r) => cardPayload(r, { phase, line_match: LM, autopilot: { alice: ON("alice"), bob: null }, status: status("alice"), tick }));
   const calm = await at("lock_final", { lock: mkLock({ timelock: NOW + 9000 }) });
   assert.match(legs(calm)[0].note, /^If the swap stops, it is back by /, "with nothing public the note stands");
@@ -150,7 +150,7 @@ test("the ticket never says the NOID comes back when the secret may be public (a
   ]) {
     const page = await at("lock_final", tick);
     const l = legs(page);
-    assert.equal(l[0].words, "Bob can take it", name);
+    assert.equal(l[0].words, "The other person can take it", name);
     assert.doesNotMatch(l[0].note, /comes back/i, name);
     assert.match(l[0].note, /may already be public/, name);
     assert.equal(l[1].words, "Not known", name);
@@ -161,7 +161,7 @@ test("the ticket never says the NOID comes back when the secret may be public (a
   // a held reveal_eth intent (Alice's tool froze a reveal that may already be public) says the same, in the ticket and in Details
   const held = await at("lock_final", { lock: mkLock({ timelock: NOW + 9000 }), intent: { status: "held", intent: { action: "reveal_eth", params: {} } } });
   const hl = legs(held);
-  assert.equal(hl[0].words, "Bob can take it");
+  assert.equal(hl[0].words, "The other person can take it");
   assert.doesNotMatch(hl[0].note, /comes back/i);
   assert.match(hl[0].note, /may already be public/);
   assert.doesNotMatch(squash(textOf(tkOf(held))), /Comes back to you/);
@@ -178,7 +178,7 @@ test("the ticket never says the NOID comes back when the secret may be public (a
   assert.match(V.abortPanel("alice", "lock_final", { ...ctx, secret_may_be_public: false }).you.join(" "), /take the NOID back with the wallet/);
   assert.doesNotMatch(V.abortPanel("bob", "locked", ctx).you.join(" "), /may already be public/);
   const l = V.legsFor({ phase: { id: "lock_seen" }, secret_may_be_public: true }, "alice");
-  assert.deepEqual([l.give.state, l.give.words, l.get.words, l.public, l.maybe], ["secret_public", "Bob can take it", "Not known", true, true]);
+  assert.deepEqual([l.give.state, l.give.words, l.get.words, l.public, l.maybe], ["secret_public", "The other person can take it", "Not known", true, true]);
   assert.doesNotMatch(l.give.note, /comes back/i);
   // Bob and the other phases are untouched by the flag
   assert.equal(V.legsFor({ phase: { id: "lock_final" }, secret_may_be_public: false }, "alice").give.words, "Locked in the swap contract");
@@ -209,13 +209,13 @@ test("before the first reading the ticket draws the amounts from the swap's summ
 test("the ticket for Bob: his ETH first, then Alice's NOID", async () => {
   const page = await openSwap(F.SWAP_B, (r) => cardPayload(r, { phase: "funding_final", line_match: LM, autopilot: { alice: null, bob: ON("bob") }, status: status("bob") }));
   assert.deepEqual(legs(page).map((l) => [l.coin, l.caption, l.line, l.words]), [["eth", "You give", "none", "In this swap's own key"], ["noid", "You get", "final", "Locked by Alice, final"]]);
-  assert.match(legs(page)[1].note, /^Alice can take it back after about \d\d:\d\d\.$/);
+  assert.match(legs(page)[1].note, /^The other person can take it back after about \d\d:\d\d\.$/);
   assert.deepEqual(tkOf(page).querySelector("dl").children.map((d) => d.querySelector("dt").textContent), ["Your NOID goes to", "Check line"]);
 });
 
 test("before the first reading the ticket says nothing is locked; a card that needs a look says both legs are not known, never a locked state", async () => {
   const fresh = await openSwap(F.SWAP_A, (r) => startPayload(r, { line_match: LM }));
-  assert.deepEqual(legs(fresh).map((l) => [l.line, l.words]), [["none", "In your own wallet"], ["none", "With Bob"]]);
+  assert.deepEqual(legs(fresh).map((l) => [l.line, l.words]), [["none", "In your own wallet"], ["none", "With the other person"]]);
   const look = await openSwap(F.SWAP_A, (r) => cardPayload(r, { line_match: LM, autopilot: { alice: ON("alice"), bob: null }, status: status("alice"), phase: "funding_final", tick: { noid: { second: { tip: 281000, instance_count: 0 } } } }));
   assert.equal(head(look), "Something needs a look");
   assert.deepEqual(legs(look).map((l) => [l.line, l.words]), [["none", "Not known"], ["none", "Not known"]]);
@@ -291,5 +291,5 @@ test("legsFor: a note that needs a time uses the caller's words for it, and says
   assert.equal(V.legsFor({ phase: { id: "lock_final" } }, "alice", { about }).get.note, "The reveal is due before about 14:42.");
   assert.equal(V.legsFor({ phase: { id: "lock_final" } }, "alice").get.note, null);
   assert.equal(V.legsFor({ phase: { id: "locked" } }, "bob", { about }).give.note, "If she does not reveal, it is back by about 15:23.");
-  assert.equal(V.legsFor({ phase: { id: "funding_final" } }, "bob", { about }).get.note, "Alice can take it back after about 16:22.");
+  assert.equal(V.legsFor({ phase: { id: "funding_final" } }, "bob", { about }).get.note, "The other person can take it back after about 16:22.");
 });

@@ -102,7 +102,7 @@ test("the chooser: the band in the bar, the window's title, two roles and three 
   const t = squash(textOf(root(page)));
   assert.match(t, /Practice swap/);
   assert.match(t, /No node, no coins, no network and no file are used/);
-  for (const w of ["You sell NOID", "You sell ETH", "A swap that goes through", "The other side never locks", "Alice never reveals"]) assert.ok(t.includes(w), w);
+  for (const w of ["You sell NOID", "You sell ETH", "A swap that goes through", "The other side never locks", "The other person never reveals"]) assert.ok(t.includes(w), w);
   assert.equal(root(page).all((n) => n.tag === "input" && n.attrs.type === "radio").length, 5);
   assert.ok(root(page).querySelector("#pr-h").tag === "h1");
   // each radio has its label; the fieldsets have legends
@@ -110,7 +110,7 @@ test("the chooser: the band in the bar, the window's title, two roles and three 
   assert.equal(root(page).all((n) => n.tag === "legend").length, 2);
   // the scenario's words follow the role
   const desc = () => squash(textOf(root(page).querySelector("#pr-sc-bob-never-locks").closest("label")));
-  assert.match(desc(), /Bob never locks his ETH/);
+  assert.match(desc(), /the other person never locks their ETH/);
   const b = root(page).querySelector("#pr-role-bob");
   b.checked = true;
   await b.fire("change");
@@ -125,14 +125,14 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
   const page = await practicePage();
   await openPractice(page);
   await begin(page, "settled", "alice");
-  assert.equal(headline(page), "Prepare the swap when Bob is ready");
+  assert.equal(headline(page), "Prepare the swap when the other person is ready");
   assert.equal(squash(textOf(bar(page).querySelector(".pr-band"))), BANNER, "the band stays on the card");
   assert.match(squash(textOf(root(page))), /step 1 of 12/);
   assert.equal(root(page).querySelector(".sc-progress").children.length, 6);
   // the move: Prepare
   await btnWith(root(page), "Prepare the swap file").click();
   await page.flush();
-  assert.equal(headline(page), "Send Bob your file, then compare check lines");
+  assert.equal(headline(page), "Send the other person your file, then compare check lines");
   // the confirm button is off until the box is ticked; pressing it before the copy is saved is a refusal with its words, shown once
   const confirm = () => btnWith(root(page), "Confirm");
   assert.equal(confirm().disabled, true);
@@ -142,10 +142,10 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
   assert.equal(confirm().disabled, false);
   await confirm().click();
   await page.flush();
-  assert.match(squash(textOf(root(page))), /Give Bob your swap file first/);
-  assert.equal(headline(page), "Send Bob your file, then compare check lines", "a refusal changes nothing");
+  assert.match(squash(textOf(root(page))), /Give the other person your swap file first/);
+  assert.equal(headline(page), "Send the other person your file, then compare check lines", "a refusal changes nothing");
   assert.match(textOf(root(page).querySelector(".check-line-box")), /1234\s+5678\s+9abc\s+def0/);
-  await btnWith(root(page), "Save a copy for Bob").click();
+  await btnWith(root(page), "Save a copy for the other person").click();
   await page.flush();
   assert.match(squash(textOf(root(page))), /Practice: nothing is saved/);
   await root(page).querySelector("#cl-match").fire("change");
@@ -213,6 +213,11 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
   assert.match(end, /What this step shows/);
   assert.ok(btnWith(root(page), "Another scenario") && btnWith(root(page), "Leave practice"));
   assert.match(end, /You gave 10 NOID. You got 0\.001 ETH/);
+  // what comes after: three plain steps and the two ways into a real swap (they only open screens)
+  assert.match(end, /Ready for a real swap\?/);
+  assert.match(end, /Start small\./);
+  assert.ok(btnWith(root(page), "See the offers"), "a way to the offers");
+  assert.ok(btnWith(root(page), "Make a swap"), "a way to a new swap");
   // only the practice routes were used, all with the token
   const reqs = page.calls.filter((c) => !["/api/program", "/api/practice"].includes(c.url.split("?")[0]));
   assert.ok(reqs.length > 8);
@@ -221,22 +226,27 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
     assert.equal(c.headers["x-swap-token"], "ab".repeat(16));
   }
   assert.ok(!page.calls.some((c) => /\/api\/(run|action|spend|autopilot|newswap|settings|helper|board)/.test(c.url)));
+  // "Make a swap" leaves the practice and opens the real New swap form: nothing is made by the press itself
+  await btnWith(root(page), "Make a swap").click();
+  await page.flush();
+  assert.equal(squash(textOf(root(page).querySelector("h1"))), "New swap");
+  assert.ok(!page.calls.some((c) => c.method === "POST" && /\/api\/newswap/.test(c.url)), "no swap was made");
 });
 
-test("Bob's side: the invitation and Alice's file are two parts, the check line, the approval with his four statements, the deposit with no address", async () => {
+test("Bob's side: the invitation and the other person's file are two parts, the check line, the approval with his four statements, the deposit with no address", async () => {
   const page = await practicePage();
   await openPractice(page);
   await begin(page, "settled", "bob");
-  assert.equal(headline(page), "Send Alice your invitation");
-  assert.match(squash(textOf(root(page))), /Invitation for Alice/);
-  await btnWith(root(page), "Choose Alice's file").click();
+  assert.equal(headline(page), "Send the other person your invitation");
+  assert.match(squash(textOf(root(page))), /Invitation for the other person/);
+  await btnWith(root(page), "Choose the other person's file").click();
   await page.flush();
-  assert.match(squash(textOf(root(page))), /Send Alice your invitation first/);
-  await btnWith(root(page), "Save an invitation for Alice").click();
+  assert.match(squash(textOf(root(page))), /Send the other person your invitation first/);
+  await btnWith(root(page), "Save an invitation for the other person").click();
   await page.flush();
-  await btnWith(root(page), "Choose Alice's file").click();
+  await btnWith(root(page), "Choose the other person's file").click();
   await page.flush();
-  assert.equal(headline(page), "Compare check lines with Alice");
+  assert.equal(headline(page), "Compare check lines with the other person");
   const cb = root(page).querySelector("#cl-match");
   cb.checked = true;
   await cb.fire("change");
@@ -248,7 +258,7 @@ test("Bob's side: the invitation and Alice's file are two parts, the check line,
   assert.match(squash(textOf(root(page).querySelector("#ap-typed-hint"))), /0\.001 ETH/);
 });
 
-test("the scenarios that stop: Bob never locks (Alice's refund, Bob's nothing-locked end) and Alice never reveals, each with its own words", async () => {
+test("the scenarios that stop: Bob never locks (Alice's refund, Bob's nothing-locked end) and The other person never reveals, each with its own words", async () => {
   const page = await practicePage();
   const ids = [];
   for (const [sc, role, want] of [
@@ -288,6 +298,36 @@ test("the scenarios that stop: Bob never locks (Alice's refund, Bob's nothing-lo
     assert.equal(page.host.session, null);
   }
   assert.equal(new Set(ids).size, 4);
+});
+
+test("after a finished practice, See the offers leaves the practice and opens the Offers screen; nothing is made or sent", async () => {
+  const page = await practicePage();
+  await openPractice(page);
+  await begin(page, "bob-never-locks", "alice");
+  let v = Practice.get(page.host, NOW).session;
+  const move = (m, extra) => Practice.act(page.host, { id: v.id, act: m, ...(extra || {}) }, NOW);
+  while (!v.finished) {
+    const a = v.action;
+    if (!a) v = Practice.skip(page.host, { id: v.id }, NOW);
+    else if (a.kind === "button") v = move(a.id);
+    else if (a.kind === "check") {
+      if (a.save) move(a.save.id);
+      v = move(a.match.id, { matches: true });
+    } else if (a.kind === "invitation") {
+      move(a.save.id);
+      v = move(a.choose.id);
+    } else if (a.kind === "approval") v = move(a.button.id, { typed: a.expected_typed, statements: Object.fromEntries(a.statements.map((s) => [s.id, true])) });
+    else v = move(a.button.id);
+  }
+  page.clock.now += 1;
+  await page.byId("pg-bar").querySelector("button.icon").click();
+  await page.flush();
+  assert.match(squash(textOf(root(page))), /Ready for a real swap\?/);
+  await btnWith(root(page), "See the offers").click();
+  await page.flush();
+  assert.equal(page.host.session, null, "the practice has ended");
+  assert.equal(page.byId("ob-root").hidden, false, "the Offers screen is open");
+  assert.ok(!page.calls.some((c) => c.method === "POST" && /\/api\/(newswap|offerpost|orderbook\/post)/.test(c.url)), "nothing was made or sent");
 });
 
 test("leaving ends the practice, and the band, the title and the practice's classes go with it: by the button and by the bar's Your swaps", async () => {
@@ -332,7 +372,7 @@ test("a real swap that needs you: its alarm is above the practice band on the ch
   await page.flush();
   assert.ok(alarm());
   assert.ok(bar(page).querySelector(".pr-band"));
-  assert.equal(headline(page), "Prepare the swap when Bob is ready");
+  assert.equal(headline(page), "Prepare the swap when the other person is ready");
 });
 
 test("two real swaps need you: one alarm that says how many; none when no swap needs you; and none off the practice screen", async () => {

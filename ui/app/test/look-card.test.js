@@ -236,7 +236,7 @@ test("the page-wide note: on a swap's page it is inside the Details fold (once),
   const body = page.byId("pg-details-body");
   const notes = body.all((n) => n.tag === "p" && n.className.split(/\s+/).includes("foot-note"));
   assert.equal(notes.length, 1);
-  assert.match(notes[0].textContent, /^This page shows what the program reads from a swap's run folder and from the chains\. It never shows a secret/);
+  assert.match(notes[0].textContent, /^This page shows what the program reads from your swaps and from the chains\. It never shows a secret/);
   assert.equal(notes[0].textContent, page.byId("foot-note").textContent, "the same words as the footer's");
   assert.equal(page.document.body.all((n) => n.attrs.id === "foot-note").length, 1, "the id is on the page once");
 });

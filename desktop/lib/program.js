@@ -76,11 +76,20 @@ function createProgram(o) {
   const env = o.env || {};
   const unpacked = o.isPackaged ? P.join(o.resourcesPath, "app.asar.unpacked") : o.rootDir;
   const ethDir = P.join(unpacked, "eth");
+  const solDir = P.join(unpacked, "sol");
+  const btcDir = P.join(unpacked, "btc");
   const exe = win ? "swap-cli.exe" : "swap-cli";
+  const equivExe = win ? "equiv-prove.exe" : "equiv-prove";
 
   let swapCli;
   if (o.isPackaged) swapCli = P.join(o.resourcesPath, "bin", exe);
   else swapCli = env.NO1D_DEV_SWAP_CLI || P.join(o.rootDir, "swap-cli", "target", "release", exe);
+
+  // The RISC Zero prover/verifier host (equiv/zkvm, crate `equiv-prove`), next to swap-cli in resources/bin when packaged.
+  // The console server forwards tools.equivProve[0] to btc-ops as the trusted `--equiv-prove` path (never a client-supplied one).
+  let equivProve;
+  if (o.isPackaged) equivProve = P.join(o.resourcesPath, "bin", equivExe);
+  else equivProve = env.NO1D_DEV_EQUIV_PROVE || P.join(o.rootDir, "equiv", "zkvm", "target", "release", equivExe);
 
   let curl;
   if (win) {
@@ -94,9 +103,14 @@ function createProgram(o) {
 
   const tools = Object.freeze({
     swapCli: [swapCli],
+    equivProve: [equivProve],
     liveJs: [o.execPath, P.join(ethDir, "scripts", "live.js")],
+    solLiveJs: [o.execPath, P.join(solDir, "scripts", "live.js")],
+    btcLiveJs: [o.execPath, P.join(btcDir, "scripts", "live.js")],
     liveJsEnv: Object.freeze({ ELECTRON_RUN_AS_NODE: "1" }),
     ethDir,
+    solDir,
+    btcDir,
     curl,
   });
 

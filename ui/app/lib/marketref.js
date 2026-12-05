@@ -5,7 +5,7 @@
  *
  * The rules are ported from the site's own loader (a copy, not shared code): a snapshot is `{ v: 1, generated_at, eth_usd, noid_usd, noid_usd_venue, noid_volume_24h_usd, noid_price_ts, noid_price_stale }`
  * and anything else that is wrong fails the whole read. Age bands (the older of the file's time and the NOID price's time): up to 30 minutes normal; 30 minutes to 6 hours greyed, "stale", no comparison;
- * over 6 hours, a missing price, a NOID price the source calls stale or a NOID volume under 10,000 USD in 24 hours: "Reference rate unavailable", no comparison.
+ * over 6 hours, a missing price, a NOID price the source calls stale or a NOID volume under 10,000 USD in 24 hours: "No market price to compare with right now", no comparison.
  *
  * It decides nothing: no function here feeds a step, a gate, an approval, run.json, an invitation or a backup.
  */
@@ -108,14 +108,14 @@
     const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
     const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
     const isStable = asset === "USDT" || asset === "USDC";
-    const none = (reason) => ({ state: "unavailable", grey: true, far: false, ref_line: reason ? `Reference rate unavailable (${reason}).` : "Reference rate unavailable.", swap_line: null, pct: null, reason: reason || null });
+    const none = (reason) => ({ state: "unavailable", grey: true, far: false, ref_line: reason ? `No market price to compare with right now (${reason}).` : "No market price to compare with right now.", swap_line: null, pct: null, reason: reason || null });
     if (!ref || typeof ref !== "object") return none(null);
-    if (!isStable && !posNum(ref.eth_usd, MAX_USD)) return none("no ETH price");
-    if (!posNum(ref.noid_usd, MAX_USD)) return none("no NOID price");
+    if (!isStable && !posNum(ref.eth_usd, MAX_USD)) return none("no ETH price yet");
+    if (!posNum(ref.noid_usd, MAX_USD)) return none("no NOID price yet");
     const age = Math.max(Math.max(0, now - ref.generated_ms), ref.noid_ts_ms === null ? 0 : Math.max(0, now - ref.noid_ts_ms));
-    if (age > EXPIRE_MS) return none("too old");
-    if (ref.noid_stale === true) return none("the NOID price is stale at its source");
-    if (typeof ref.volume !== "number" || ref.volume < LOW_VOLUME_USD) return none("the NOID volume is too low to trust");
+    if (age > EXPIRE_MS) return none("the last price is too old");
+    if (ref.noid_stale === true) return none("the exchange's NOID price is out of date");
+    if (typeof ref.volume !== "number" || ref.volume < LOW_VOLUME_USD) return none("too few NOID trades to trust a price");
     const rate = isStable ? 1 / ref.noid_usd : ref.eth_usd / ref.noid_usd;
     const stale = age > STALE_MS;
     const venue = typeof ref.venue === "string" && VENUE.test(ref.venue) ? ref.venue : "an exchange";

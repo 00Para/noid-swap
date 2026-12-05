@@ -71,7 +71,7 @@ test("the end of each scenario says the right thing for each role", () => {
   assert.match(end("bob-never-locks", "alice").card.status, /NOID is back/);
   assert.equal(end("bob-never-locks", "bob").card.kind, "abort");
   assert.match(end("bob-never-locks", "bob").card.status, /Nothing was locked/);
-  // Alice never reveals: both come back
+  // The other person never reveals: both come back
   assert.equal(end("alice-never-reveals", "alice").card.kind, "refund");
   assert.match(end("alice-never-reveals", "alice").card.status, /NOID is back/);
   assert.equal(end("alice-never-reveals", "bob").card.kind, "refund");
@@ -86,7 +86,7 @@ test("the person's moves are the real flow: prepare, give Bob the file, compare,
   // the stages are the real card's: the progress index of each
   const alice = play("settled", "alice").views;
   assert.deepEqual([...new Set(alice.map((v) => v.card.stage))], [0, 1, 2, 3, 4, 5]);
-  assert.equal(alice[0].card.headline, "Prepare the swap when Bob is ready");
+  assert.equal(alice[0].card.headline, "Prepare the swap when the other person is ready");
 });
 
 test("a move out of turn, an unknown move, a wrong amount, a missing statement and a skipped step are refused with a reason", () => {
@@ -98,7 +98,7 @@ test("a move out of turn, an unknown move, a wrong amount, a missing statement a
   refuse(() => Practice.skip(host, { id: v.id }, NOW), 409, /yours/);
   Practice.act(host, { id: v.id, act: "prepare" }, NOW);
   // the check: the file for Bob first, then the lines
-  refuse(() => Practice.act(host, { id: v.id, act: "match", matches: true }, NOW), 409, /Give Bob your swap file first/);
+  refuse(() => Practice.act(host, { id: v.id, act: "match", matches: true }, NOW), 409, /Give the other person your swap file first/);
   Practice.act(host, { id: v.id, act: "save_copy" }, NOW);
   refuse(() => Practice.act(host, { id: v.id, act: "match" }, NOW), 422, /all 16 digits/);
   Practice.act(host, { id: v.id, act: "match", matches: true }, NOW);
@@ -277,7 +277,7 @@ test("the card's words are the real card's: every text of practicetext has the f
   for (const role of ROLES) assert.ok(real.includes(T.CHECK_SAY[role]), `${role}: the check line's sentence is the real card's`);
   // the headlines the real card says are in stagecard.js, so a reworded real headline fails here
   const card = fs.readFileSync(path.join(__dirname, "..", "stagecard.js"), "utf8");
-  for (const h of ["Prepare the swap when Bob is ready", "Send Alice your invitation", "Compare check lines with Alice", "Send Bob your file, then compare check lines", "Waiting for Bob to lock his ETH", "Your ETH is locked", "Collecting your NOID", "Swap complete", "The swap did not go through", "This swap did not start", "Alice's funding is final", "Your lock is being sent"]) assert.ok(card.includes(`"${h}`), `the real card no longer says "${h}"`);
+  for (const h of ["Prepare the swap when the other person is ready", "Send the other person your invitation", "Compare check lines with the other person", "Send the other person your file, then compare check lines", "Waiting for the other person to lock their ETH", "Your ETH is locked", "Collecting your NOID", "Swap complete", "The swap did not go through", "This swap did not start", "The other person's funding is final", "Your lock is being sent"]) assert.ok(card.includes(`"${h}`), `the real card no longer says "${h}"`);
 });
 
 test("the real times shown are the program's own profile figures, not typed twice", () => {
@@ -315,7 +315,7 @@ test("the worst case and the stay-online time are the program's own figures: nev
   assert.equal(T.BOB_STAY, sentence.replace("${n}", String(T.BOB_ONLINE_MIN)), "the practice says what the real card says");
   assert.ok(T.STEP.bob.locked.real.includes(T.BOB_STAY));
   assert.ok(T.PRE.bob.approve.real.includes(T.BOB_STAY));
-  assert.match(T.STEP.bob.secret_seen.time, /at least about 75 minutes after Alice reveals/);
+  assert.match(T.STEP.bob.secret_seen.time, /at least about 75 minutes after the other person reveals/);
   assert.ok(T.SUMMARY.settled.bob.some((l) => /at least about 75 minutes/.test(l)));
 });
 

@@ -128,7 +128,7 @@ test("Bob's ETH row: the figure, the exact line with the amount and the fees of 
   const t = squash(textOf(box));
   assert.match(t, /ETH to deposit (seen|not yet) Send at least 0\.002 ETH Copy amount to this address/);
   assert.ok(t.includes("Exact amount needed: 2,000,000,000,000,000 wei (0.002 ETH): the 0.001 ETH you lock and the fees of the lock and of a refund. This key holds 5,000,000,000,000,000 wei now."));
-  assert.ok(t.includes("Deposit now: your lock is sent as soon as Alice's funding is final, and only once your deposit is seen."));
+  assert.ok(t.includes("Deposit now: your lock is sent as soon as the other person's funding is final, and only once your deposit is seen."));
   assert.doesNotMatch(t, /NOID to deposit|The time left|Deposit before about/);
   const c = copies(rows[0]);
   assert.equal(c[0].copy, "0.002");

@@ -149,14 +149,14 @@ test("a failed make step: 'did not end cleanly', the last result under it, the e
   assert.doesNotMatch(squash(done.text("start")), /did not end cleanly/);
 });
 
-test("Prepare and Bob's file step keep their buttons: Prepare posts the table id, 'Choose Alice's file…' posts the join", async () => {
+test("Prepare and Bob's file step keep their buttons: Prepare posts the table id, 'Choose the other person's file…' posts the join", async () => {
   const alice = await openSwap(F.SWAP_A, (r) => F.runPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-alice")], wallet: { roles: { alice: { swap_file: false, addresses_file: true, status: null }, bob: {} } } }));
   assert.match(squash(alice.text("pg-card")), /From then on you have about 25 minutes to deposit, or the swap does not start\. Nothing is lost then\./);
   await btnWith(alice.byId("pg-card"), "Prepare the swap file").click();
   await alice.flush();
   assert.deepEqual(alice.posted[0], ["/api/action", { id: "prepare", swap: F.SWAP_A }]);
   const bob = await openSwap(F.SWAP_B, (r) => F.runPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-bob")], wallet: { roles: { alice: {}, bob: { swap_file: false, addresses_file: true, status: null } } } }));
-  await btnWith(bob.byId("pg-card"), "Choose Alice's file…").click();
+  await btnWith(bob.byId("pg-card"), "Choose the other person's file…").click();
   await bob.flush();
   assert.deepEqual(bob.posted[0], ["/api/action", { id: "join", swap: F.SWAP_B }]);
 });
@@ -175,7 +175,7 @@ test("the first card of Alice: the stage card holds the approval, and today's pa
     assert.ok(i >= 0, `missing: ${s}`);
     return i;
   };
-  const order = [at("Give Bob your swap file"), at("Compare the check lines"), at("The program reads both chains every 30 seconds"), at("NOID to deposit")];
+  const order = [at("Give the other person your swap file"), at("Compare the check lines"), at("The program reads both chains every 30 seconds"), at("NOID to deposit")];
   assert.deepEqual(order, [...order].sort((x, y) => x - y), t);
 });
 
@@ -187,7 +187,7 @@ test("the first card of Bob: the stage card holds the approval; today's page kee
   const order = ["Compare the check lines", "ETH to deposit"].map((s) => t.indexOf(s));
   assert.ok(order.every((i) => i >= 0), t);
   assert.deepEqual(order, [...order].sort((x, y) => x - y));
-  assert.doesNotMatch(t, /Give Bob your swap file/, "Bob has no file to give");
+  assert.doesNotMatch(t, /Give the other person your swap file/, "Bob has no file to give");
   assert.doesNotMatch(t, /Before you lock: the check line/, "today's separate check box is replaced by the new one");
 });
 
@@ -208,8 +208,8 @@ test("the start screen draws the first card's boxes after the strip: the file, t
   const page = await openSwap(F.SWAP_A, (r) => startPayload(r, { line_match: { hex: HEX, at: NOW }, status: covered("alice") }));
   assert.match(squash(page.text("next-action")), /The swap is made done/);
   const t = squash(page.text("start"));
-  for (const w of ["Give Bob your swap file", GROUPED, "Confirmed at", "NOID to deposit", "ETH to deposit"]) assert.ok(t.includes(w), w);
-  assert.ok(t.indexOf("Give Bob your swap file") < t.indexOf("NOID to deposit"));
+  for (const w of ["Give the other person your swap file", GROUPED, "Confirmed at", "NOID to deposit", "ETH to deposit"]) assert.ok(t.includes(w), w);
+  assert.ok(t.indexOf("Give the other person your swap file") < t.indexOf("NOID to deposit"));
   assert.ok(!t.includes("Run this swap for me"), "the approval is drawn once: on the card");
   assert.match(squash(page.text("pg-card")), /Approve this swap.*Run this swap for me/);
 });
@@ -218,11 +218,11 @@ test("a board run keeps today's card: none of the new boxes, and the old deposit
   const board = { enabled: true, offers: [], handover: null };
   const page = await openSwap(F.SWAP_A, (r) => cardPayload(r, { board, status: covered("alice"), autopilot: { alice: AP("alice", { board: true }), bob: null } }));
   const t = squash(page.text("next-action"));
-  assert.doesNotMatch(t, /Give Bob your swap file|Compare the check lines|records nothing yet|NOID to deposit/);
+  assert.doesNotMatch(t, /Give the other person your swap file|Compare the check lines|records nothing yet|NOID to deposit/);
   assert.match(t, /Funding from this swap's own wallet|Run this swap for me/);
   // the autopilot's own board flag says it too (no board view in the payload)
   const flagged = await openSwap(F.SWAP_A, (r) => cardPayload(r, { status: covered("alice"), autopilot: { alice: AP("alice", { board: true }), bob: null } }));
-  assert.doesNotMatch(squash(flagged.text("next-action")), /Give Bob your swap file|Compare the check lines|records nothing yet|NOID to deposit/);
+  assert.doesNotMatch(squash(flagged.text("next-action")), /Give the other person your swap file|Compare the check lines|records nothing yet|NOID to deposit/);
 });
 
 // ---------------------------------------------------------------- #7 the check line and the line match
@@ -243,8 +243,8 @@ test("the check line is the same 16 digits in four groups of four from the progr
   const bobRec = await openSwap(F.SWAP_B, (r) => cardPayload(r));
   assert.ok(squash(bobRec.text("pg-card")).includes(`Your check line ${GROUPED}`));
   // the words of each side, exactly
-  assert.ok(squash(fromRecord.text("pg-card")).includes("Read it to Bob over a call or another channel, and let him read his to you. All 16 digits must be the same. If they differ, or his program refused your file, stop: do not approve and do not deposit."));
-  assert.ok(squash(bobRec.text("pg-card")).includes("Read it to Alice over a call or another channel, and let her read hers to you. All 16 digits must be the same. If they differ, stop: do not approve and do not deposit."));
+  assert.ok(squash(fromRecord.text("pg-card")).includes("Read it to the other person over a call or another channel, and let them read theirs to you. All 16 digits must be the same. If they differ, or their program refused your file, stop: do not approve and do not deposit."));
+  assert.ok(squash(bobRec.text("pg-card")).includes("Read it to the other person over a call or another channel, and let them read theirs to you. All 16 digits must be the same. If they differ, stop: do not approve and do not deposit."));
 });
 
 test("without the program's check-line record there is no confirm box (display only); with no digits at all the page says so and offers nothing", async () => {
@@ -271,7 +271,7 @@ test("Confirm stays off until the box is ticked, posts the digits shown, and the
   assert.doesNotMatch(squash(page.text("pg-card")), /Run this swap for me/, "no approval box before the lines are confirmed");
   const cb = root().all((n) => n.attrs.id === "cl-match")[0];
   assert.ok(cb);
-  assert.ok(root().all((n) => n.tag === "label" && n.attrs.for === "cl-match" && squash(textOf(n)) === "Bob read me his line and all 16 digits match")[0], "a real label with the exact words");
+  assert.ok(root().all((n) => n.tag === "label" && n.attrs.for === "cl-match" && squash(textOf(n)) === "The other person read me their line and all 16 digits match")[0], "a real label with the exact words");
   const go = btnWith(root(), "Confirm");
   assert.equal(go.disabled, true);
   await go.click();
@@ -287,7 +287,7 @@ test("Confirm stays off until the box is ticked, posts the digits shown, and the
   assert.match(squash(page.text("pg-card")), /Run this swap for me/, "the approval box shows after it");
   // Bob's words
   const bob = await openSwap(F.SWAP_B, (r) => cardPayload(r));
-  assert.ok(bob.byId("pg-card").all((n) => n.tag === "label" && n.attrs.for === "cl-match" && squash(textOf(n)) === "Alice read me her line and all 16 digits match")[0]);
+  assert.ok(bob.byId("pg-card").all((n) => n.tag === "label" && n.attrs.for === "cl-match" && squash(textOf(n)) === "The other person read me their line and all 16 digits match")[0]);
 });
 
 test("a refusal of the confirm route is shown in its own words and nothing is confirmed", async () => {
@@ -421,22 +421,22 @@ test("the lock dialog's statement is pre-ticked when the line match exists (and 
 
 // ---------------------------------------------------------------- #3 Save a copy for Bob
 
-test("Alice's box 'Give Bob your swap file': the exact words, the button posts to the save route with the swap id, saved and cancelled and refused say their words, and no path is shown", async () => {
+test("Alice's box 'Give the other person your swap file': the exact words, the button posts to the save route with the swap id, saved and cancelled and refused say their words, and no path is shown", async () => {
   let answer = { status: 200, body: { ok: true, saved: true } };
   const page = await openSwap(F.SWAP_A, (r) => cardPayload(r), { "POST /api/bundle/save": (u, b) => { page.posted.push(["/api/bundle/save", b]); return answer; } });
   const t = () => squash(page.text("pg-card"));
-  assert.ok(t().includes("Bob needs this file to check your swap. It holds no secret. Save a copy and send it to him as a file, not as pasted text."));
-  const save = () => btnWith(page.byId("pg-card"), "Save a copy for Bob…");
+  assert.ok(t().includes("The other person needs this file to check your swap. It holds no secret. Save a copy and send it to them as a file, not as pasted text."));
+  const save = () => btnWith(page.byId("pg-card"), "Save a copy for the other person…");
   await save().click();
   await page.flush();
   assert.deepEqual(page.posted[0], ["/api/bundle/save", { swap: F.SWAP_A }]);
-  assert.match(t(), /Saved\. Send that file to Bob\./);
+  assert.match(t(), /Saved\. Send that file to the other person\./);
   assert.doesNotMatch(t(), /[A-Za-z]:\\|\/Users\//, "no path");
   answer = { status: 200, body: { ok: true, saved: false } };
   await save().click();
   await page.flush();
   assert.match(t(), /Nothing was saved\./);
-  assert.doesNotMatch(t(), /Saved\. Send that file to Bob\./);
+  assert.doesNotMatch(t(), /Saved\. Send that file to the other person\./);
   answer = { status: 409, body: { error: "A save dialog is already open." } };
   await save().click();
   await page.flush();
@@ -450,16 +450,16 @@ test("Bob's start screen shows the invitation box between his key and his check:
   const box = page.byId("start").all((n) => n.className.includes("invitation-box"))[0];
   assert.ok(box, squash(page.text("start")));
   const t = squash(textOf(box));
-  assert.ok(t.includes("The invitation holds your terms and your two addresses, so Alice does not type them. It holds no secret. Send it to Alice as a file."));
+  assert.ok(t.includes("The invitation holds your terms and your two addresses, so the other person does not type them. It holds no secret. Send it to them as a file."));
   assert.ok(t.includes("Your Parano1d address (the NOID comes here)") && t.includes(OWN_NOID));
   assert.ok(t.includes("This swap's Ethereum key (the sender of your lock)") && t.includes(KEY_ADDR));
   assert.ok(t.includes("Do not send coins to it yet: the deposit box shows when the swap is ready."));
   // the stage card holds the two files and the button; the box under Details has the addresses and the warning, and no button of its own
-  assert.equal(btnWith(box, "Save an invitation for Alice…"), null);
-  await btnWith(page.byId("pg-card"), "Save an invitation for Alice…").click();
+  assert.equal(btnWith(box, "Save an invitation for the other person…"), null);
+  await btnWith(page.byId("pg-card"), "Save an invitation for the other person…").click();
   await page.flush();
   assert.deepEqual(page.posted[0], ["/api/invitation/save", { swap: F.SWAP_B }]);
-  assert.match(squash(page.text("pg-card")), /Saved\. Send that file to Alice\./);
+  assert.match(squash(page.text("pg-card")), /Saved\. Send that file to the other person\./);
 });
 
 test("Bob's invitation box is drawn only while his key exists and his swap file does not", async () => {

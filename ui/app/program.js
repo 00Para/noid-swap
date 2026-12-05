@@ -58,20 +58,31 @@
   }
 
   /** The chip of one node in words (the top bar and the first-start guide draw the same one). */
-  const nodeChip = (name, w) => w.state === "idle" ? H.chip("idle", name === "Ethereum" ? "Mainnet: not checked" : `${name}: not checked`) : H.chip(w.level === "ok" ? "ok" : w.level === "danger" ? "danger" : "attn", `${name}: ${w.word}`);
+  const nodeChip = (name, w) => w.state === "idle" ? H.chip("idle", `${name}: not checked`) : H.chip(w.level === "ok" ? "ok" : w.level === "danger" ? "danger" : "attn", `${name}: ${w.word}`);
   /**
    * The top bar's chip of one node: the same words, in two parts. While the node is fine (connected) or not asked for (not checked), only its name is drawn beside the
    * dot and the state stays for a screen reader and in the title; a node that needs a look keeps its words in sight. The bar then fits one row with four chips.
    */
-  const barChip = (name, w) => {
+  const barChip = (name, w, pick) => {
     const idle = w.state === "idle";
     const level = idle ? "idle" : w.level === "ok" ? "ok" : w.level === "danger" ? "danger" : "attn";
-    const label = idle && name === "Ethereum" ? "Mainnet" : name;
+    const label = name; // a chip names a chain (Parano1d, Ethereum, Solana); "mainnet" is a fact about the network and lives in the tag beside them, never in a chip of its own
     const word = idle ? "not checked" : w.word;
     const calm = level === "ok" || level === "idle" || w.state === "ok";
     // the name is the chip's own text and the state one span after it, so the chip's text is exactly "Name: state" (no space before the colon)
-    return H.el("span", { class: `chip ${level} node-chip`, title: `${label}: ${word}`, text: label }, H.el("span", { class: calm ? "node-state sr-only" : "node-state", text: `: ${word}` }));
+    const chain = name === "Parano1d" ? "chain-noid" : "chain-eth";
+    const state = H.el("span", { class: calm ? "node-state sr-only" : "node-state", text: `: ${word}` });
+    // a chain's chip with a `pick` is a button: it shows the person's swaps on that chain (a second press shows them all again); the status dot keeps its meaning
+    if (pick) return H.el("button", { id: `pg-chain-${pick.chain}`, type: "button", class: `chip ${level} node-chip ${chain} node-btn`, title: `${label}: ${word}. Show your swaps on ${label}`, "aria-pressed": chainFilter === pick.chain ? "true" : "false", onclick: pick.onclick, text: label }, state);
+    return H.el("span", { class: `chip ${level} node-chip ${chain}`, title: `${label}: ${word}`, text: label }, state);
   };
+
+  /**
+   * A chain's own button in the bar's status row (Solana now, Bitcoin from v0.5.0), drawn like the node chips and in the chain's colour. Its dot is grey: the program has no
+   * live check of that chain to show, so the chip does not claim "connected". It opens the chain's screen; `panel` is the screen's object (for the open state).
+   */
+  const chainButton = (id, name, chain, title, onclick, panel) =>
+    H.el("button", { id, type: "button", class: `chip idle node-chip chain-btn chain-${chain}`, title, "aria-expanded": panel && panel.getState && panel.getState().open ? "true" : "false", onclick, text: name });
 
   const activeCount = (swaps) => (Array.isArray(swaps) ? swaps.filter((s) => s && s.active === true).length : 0);
 
@@ -109,11 +120,13 @@
             : null,
         }
       : null;
-    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
+    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
   }
 
   // the "Limits and risks" screen is a state of the list screen: the page's screen switch (operator.js) knows "list", "new", "settings" and "swap", so the menu item sets this flag and asks for the list
   let limitsOpen = false;
+  // the chain chips in the bar ("Parano1d", "Ethereum") show the swaps with a leg on that chain: null shows them all. Like limitsOpen it is a state of the list screen, cleared by every other way out.
+  let chainFilter = null;
 
   // ------------------------------------------------------------------ transport
   async function request(method, path, body) {
@@ -130,8 +143,8 @@
   const OPEN_ITEMS = [
     ["recovery-code", "Recovery code"],
     ["restore", "Restore from a recovery code"],
-    ["import", "Import a run folder"],
-    ["invite", "Board invite"],
+    ["import", "Import an old swap folder"],
+    ["invite", "Offers board invite"],
     ["help", "Help"],
   ];
 
@@ -144,12 +157,40 @@
     const nodes = nodeWords(prog && prog.node);
     const n = activeCount(prog && prog.swaps);
     // R6: Ethereum mainnet is a mode, not a danger: an inverted tag with words, so the difference never rests on colour alone. The NOID is real on every network, so a test network says it is the Ethereum side that is a test.
-    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? H.chip("quiet", "Ethereum test network") : H.chip("danger", "Network not recognised");
-    if (ui && ui.screen && ui.screen !== "list") limitsOpen = false;
+    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? (n > 0 ? H.chip("quiet", "Ethereum test network") : null) : H.chip("danger", "Network not recognised");
+    // on mainnet the one Ethereum chip carries the worse of the two reads (the program's own endpoints and the mainnet ones); only a session on a test network keeps the mainnet endpoints' chip, named for what it is
+    const RANK = { quiet: 0, ok: 1, attn: 2, danger: 3 };
+    const onMainnet = !!(prog && prog.network === "mainnet");
+    const ethBarWords = onMainnet && nodes.mainnet && (RANK[nodes.mainnet.level] || 0) > (RANK[nodes.eth.level] || 0) ? nodes.mainnet : nodes.eth;
+    const mainnetOnTest = !!(nodes.mainnet && !onMainnet);
+    if (ui && ui.screen && ui.screen !== "list") {
+      limitsOpen = false;
+      chainFilter = null;
+    }
     // every way out of the limits screen but its own menu item: the flag is cleared, then the screen is asked for
+    // The Offers, Solana (and Bitcoin) screens open over the page; while one is open the page's own screen is hidden (operator.css), so every way back closes them first.
+    const closePanels = (except) => {
+      const d = typeof document !== "undefined" && document && typeof document.getElementById === "function" ? document : null;
+      const ob = d ? d.getElementById("ob-root") : null;
+      if (except !== "ob" && ob && !ob.hidden) {
+        const back = d.getElementById("ob-back-btn");
+        if (back) back.click();
+      }
+      for (const [name, P] of [["sol", typeof window !== "undefined" ? window.NoidSolPanel : null], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null]]) {
+        if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) P.close();
+      }
+    };
     const goTo = (screen) => {
       limitsOpen = false;
+      chainFilter = null;
+      closePanels();
       return h.go(screen);
+    };
+    const showChain = (chain) => () => {
+      limitsOpen = false;
+      chainFilter = chainFilter === chain ? null : chain;
+      closePanels();
+      return h.go("list");
     };
     const ic = (name) => (H.icon ? H.icon(name) : null);
     const summary = el("summary", { class: "btn ghost sm", "aria-label": "Menu" }, ic("menu"), el("span", { text: "Menu" }));
@@ -182,8 +223,9 @@
       "div",
       { class: "wrap pg-bar-in" },
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
-      el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
-      el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, barChip("Parano1d", nodes.noid), barChip("Ethereum", nodes.eth), nodes.mainnet ? barChip("Mainnet", nodes.mainnet) : null),
+      el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen && !chainFilter ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
+      el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
+      el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }), barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }), mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet) : null, chainButton("pg-sol-toggle", "Solana", "sol", "Open the Solana swaps", () => { closePanels("sol"); if (window.NoidSolPanel) window.NoidSolPanel.toggle(); }, window.NoidSolPanel), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, window.NoidBtcPanel) : null),
       el("div", { class: "pg-tools" }, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), menu)
     );
   }
@@ -202,6 +244,10 @@
   const amountOf = (half) => H.el("span", { class: `amt ${half.coin}` }, H.el("span", { class: "num", text: half.text }), H.el("span", { class: "tic", text: COIN_TIC[half.coin] || "ETH" }));
   // a swap that ended but still needs the person (a sweep that stopped) is not under the "Ended" divider: it stays with the swaps that need attention
   const isEnded = (s) => !s.active && !!s.phase && !s.needs_you;
+  const CHAIN_NAME = Object.freeze({ noid: "Parano1d", eth: "Ethereum" });
+  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", usdt: "eth", usdc: "eth" });
+  /** True when the swap has a leg on that chain. A swap whose legs the page cannot read is never hidden by a filter. */
+  const onChain = (s, chain) => !(validHalf(s.give) && validHalf(s.get)) || CHAIN_OF_COIN[s.give.coin] === chain || CHAIN_OF_COIN[s.get.coin] === chain;
 
   function swapRow(s, h) {
     const el = H.el;
@@ -231,30 +277,81 @@
     );
   }
 
-  /** The things a swap needs from outside the program, shown while the list is empty. The Parano1d line carries the live node word of the top bar; there is no link on it. */
-  function firstStartGuide(prog, guideGo) {
+  /**
+   * "Get ready": what this computer still lacks before a first swap, one row each with a word (never colour alone) and, where the person can fix it, one button.
+   * Only facts the program already read: the Parano1d wallet app, the Ethereum connection, the key store and the recovery code. A row that is not ready never blocks
+   * anything by itself: the program's own reasons still decide whether New swap is on.
+   */
+  function readyChecklist(prog, nodes, guideGo, h) {
     const el = H.el;
-    const noid = nodeWords(prog && prog.node).noid;
+    const v = vaultNotes(prog);
+    // the page's handlers carry the same opener under two names (operator.js progHandlers): take either, so the fix button never silently goes missing
+    const opener = h && typeof h.openProgram === "function" ? h.openProgram : h && typeof h.open === "function" ? h.open : null;
+    const rows = [];
+    const row = (id, ready, label, why, button) => {
+      rows.push(ready);
+      return el(
+        "li",
+        { class: `pg-ck ${ready ? "ready" : "todo"}`, id },
+        el("span", { class: "ck-mark", "aria-hidden": "true", text: ready ? "\u2713" : "!" }),
+        el("span", { class: "ck-text" }, el("strong", { text: label }), el("span", { class: "ck-state", text: ready ? " Ready" : " Needs you" }), why ? el("span", { class: "ck-why", text: why }) : null),
+        button || null
+      );
+    };
+    const items = [
+      row("pg-ck-noid", nodes.noid.state === "ok", "Parano1d wallet app", nodes.noid.state === "ok" ? "Open and in sync." : `Open it on this computer and wait until it is in sync. Now: ${nodes.noid.word}.`),
+      row(
+        "pg-ck-eth",
+        nodes.eth.state === "ok",
+        "Ethereum connection",
+        nodes.eth.state === "ok" ? "Connected." : `Not connected yet (${nodes.eth.word}). The connection is set in Settings.`,
+        nodes.eth.state === "ok" ? null : el("button", { type: "button", class: "btn sm", id: "pg-ck-eth-fix", onclick: () => (guideGo ? guideGo("settings") : null) }, "Open Settings")
+      ),
+      row(
+        "pg-ck-vault",
+        !v.not_ready && !v.unconfirmed,
+        "Recovery code",
+        v.not_ready ? "The key store is not open. Close the program and open it again." : v.unconfirmed ? "Write your recovery code down: without it a swap cannot be restored on another computer." : "Written down and confirmed.",
+        v.unconfirmed && opener ? el("button", { type: "button", class: "btn sm", id: "pg-ck-vault-fix", onclick: () => opener("recovery-code") }, "Show my recovery code") : null
+      ),
+    ];
+    const left = rows.filter((r) => !r).length;
+    return el(
+      "div",
+      { class: "pg-checklist", id: "pg-checklist" },
+      el("ul", { class: "pg-ck-list", "aria-label": "Get ready" }, ...items),
+      el("p", { class: "plain pg-ck-sum", id: "pg-ck-sum", role: "status", text: left ? (left === 1 ? "One thing left before your first swap." : `${left} things left before your first swap.`) : "Everything is ready. Press New swap. Your addresses are asked once, in the form, and remembered." })
+    );
+  }
+
+  /** The things a swap needs from outside the program, shown while the list is empty. The Parano1d line carries the live node word of the top bar; there is no link on it. */
+  function firstStartGuide(prog, guideGo, h) {
+    const el = H.el;
+    const nodes = nodeWords(prog && prog.node);
+    const noid = nodes.noid;
     const li = (...kids) => el("li", {}, ...kids);
+    const checklist = readyChecklist(prog, nodes, guideGo, h);
+    const steps = el(
+      "ol",
+      { id: "pg-guide-list" },
+        li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
+        li("An Ethereum wallet and its address. The ETH, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."),
+        li("Real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. If you sell NOID, a little ETH in your Ethereum wallet is enough: it pays one fee."),
+        li("If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees."),
+        li("The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."),
+        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID copies a code from the board and pastes it into New swap."),
+        li("About an hour with both computers on and awake.")
+    );
     return el(
       "section",
       { class: "pg-guide funding-guide", "aria-labelledby": "pg-h-guide" },
       el("div", { class: "card-head" }, el("h2", { id: "pg-h-guide", text: "Before your first swap" })),
       el("p", { class: "plain", text: "A swap needs a few things outside this program. Each computer needs them for itself." }),
+      checklist,
       // the practice needs none of them: no node, no coins, no network (lib/practice.js)
       el("p", { class: "plain pg-try" }, "Want to see how a swap goes first? Try the practice: no coins, no node, about five minutes. ", el("button", { type: "button", class: "btn sm", id: "pg-practice-guide", onclick: () => (guideGo ? guideGo("practice") : null) }, "Practice swap")),
       el("p", { class: "plain pg-try" }, "Moving an active swap from another computer? ", el("button", { type: "button", class: "btn sm", id: "pg-restore-guide", onclick: () => (guideGo ? guideGo("restore") : null) }, "I have a backup from another computer")),
-      el(
-        "ol",
-        { id: "pg-guide-list" },
-        li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
-        li("An Ethereum wallet and its address: on Sepolia (the test network) for a test swap, on Ethereum mainnet for a real one. The ETH, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."),
-        li("For a real swap on Ethereum mainnet: real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. For a test swap: Sepolia test ETH in that wallet. It has no value and is free from a Sepolia faucet; search for \"Sepolia faucet\", as they change often. If you sell NOID, a little is enough: it pays one fee."),
-        li("If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees."),
-        li("The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."),
-        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC (Bob) posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID (Alice) copies a code from the board and pastes it into New swap."),
-        li("About an hour with both computers on and awake.")
-      )
+      el("details", { class: "newswap-opt pg-guide-more", id: "pg-guide-more" }, el("summary", { text: "What a swap needs, in detail" }), steps)
     );
   }
 
@@ -311,6 +408,7 @@
     const el = H.el;
     if (limitsOpen) return limitsScreen(prog, h);
     const swaps = sortSwaps(prog && prog.swaps);
+    const shown = chainFilter ? swaps.filter((x) => onChain(x, chainFilter)) : swaps;
     const ns = (prog && prog.new_swap_allowed) || { ok: false, why: "The program did not say." };
     const v = vaultNotes(prog);
     const noKey = !(H.state && H.state.token);
@@ -322,17 +420,28 @@
     if (notice) root.appendChild(notice);
     if (v.not_ready) root.appendChild(el("div", { class: "alarm danger big", role: "alert" }, ic("alert"), el("span", { class: "lv", text: "Key store" }), el("span", { class: "tx" }, "The program's key store is not open, so no swap can act. Restore from your recovery code, or close the program and open it again. ", el("button", { type: "button", class: "btn sm", onclick: () => h.openProgram("restore") }, "Restore from a recovery code"))));
     if (v.unconfirmed) root.appendChild(el("div", { class: "alarm needs big", role: "note" }, ic("alert"), el("span", { class: "lv", text: "Recovery code" }), el("span", { class: "tx" }, "Your recovery code is not confirmed yet. Without it a swap cannot be restored on another machine, so no new swap starts until you have written it down and typed it back. ", el("button", { type: "button", class: "btn primary due sm", onclick: () => h.openProgram("recovery-code") }, "Show my recovery code"))));
+    if (chainFilter && swaps.length) {
+      const hiddenNeed = swaps.filter((x) => !onChain(x, chainFilter) && x.needs_you === true).length;
+      root.appendChild(
+        el("div", { class: "pg-filter", id: "pg-filter", role: "status" }, el("span", { class: "pg-filter-t", text: `Your swaps on ${CHAIN_NAME[chainFilter]}` }), el("span", { class: "pg-filter-n", text: `${shown.length} of ${swaps.length}` }), hiddenNeed ? el("span", { class: "pg-filter-need", text: hiddenNeed === 1 ? "1 swap that needs you is not shown." : `${hiddenNeed} swaps that need you are not shown.` }) : null, el("button", { type: "button", class: "btn sm", id: "pg-filter-clear", onclick: () => { chainFilter = null; return h.go("list"); } }, "Show all swaps"))
+      );
+    }
     if (!swaps.length) {
-      root.appendChild(el("div", { class: "pg-empty" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }), el("h2", { text: "No swaps yet" }), el("p", { text: "Make one with New swap, or use the offer board if it is on." })));
-      root.appendChild(firstStartGuide(prog, h.go));
+      root.appendChild(el("div", { class: "pg-empty" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }), el("h2", { text: "No swaps yet" }), el("p", { text: "Make one with New swap, or take an offer from the Offers screen." })));
+      root.appendChild(firstStartGuide(prog, h.go, h));
     } else {
       // the swaps that are over follow a one-line "Ended"; a swap the program cannot read (no phase) stays above it
       const ul = el("ul", { class: "pg-swaps", "aria-label": "Your swaps" });
-      for (const s of swaps.filter((x) => !isEnded(x))) ul.appendChild(swapRow(s, h));
-      const over = swaps.filter(isEnded);
-      if (over.length) ul.appendChild(el("li", { class: "pg-group", text: "Ended" }));
-      for (const s of over) ul.appendChild(swapRow(s, h));
+      for (const s of shown.filter((x) => !isEnded(x))) ul.appendChild(swapRow(s, h));
+      const over = shown.filter(isEnded);
+      // a few ended swaps follow a one-line "Ended"; from three on they wait in a closed fold, so a long history does not push the live swaps away
+      if (over.length >= 3) ul.appendChild(el("li", { class: "pg-ended" }, el("details", { class: "fold pg-ended-fold" }, el("summary", { text: `Ended swaps (${over.length})` }), el("ul", { class: "pg-swaps", "aria-label": "Ended swaps" }, over.map((s) => swapRow(s, h))))));
+      else {
+        if (over.length) ul.appendChild(el("li", { class: "pg-group", text: "Ended" }));
+        for (const s of over) ul.appendChild(swapRow(s, h));
+      }
       root.appendChild(ul);
+      if (!shown.length) root.appendChild(el("p", { class: "plain", id: "pg-filter-none", text: `No swaps with a leg on ${CHAIN_NAME[chainFilter]}.` }));
     }
     const b = prog && prog.board;
     if (b && b.enabled === true) {
@@ -484,10 +593,10 @@
     const stopNoid = lf.noidFees({ role, path: "stopped", fundingFeeMicro: null, maxFeeMicro: null });
     const relText = rel ? rel.replace(/^about /, "") : null;
     if (role === "alice") {
-      if (relText) out.back = `If Bob never locks: your NOID is back in your own address about ${relText} after you press Prepare, less about ${noid(stopNoid.micro)} NOID in fees.`;
+      if (relText) out.back = `If the other person never locks: your NOID is back in your own address about ${relText} after you press Prepare, less about ${noid(stopNoid.micro)} NOID in fees.`;
     } else if (relText) {
       const tail = stopEth.now_wei !== null ? `less about ${eth(stopEth.now_wei)} ETH in fees.` : stopEth.max_wei !== null ? `less Ethereum fees of at most ${eth(stopEth.max_wei)} ETH at your fee cap.` : "less the Ethereum fees.";
-      out.back = `If Alice never takes the ${asset}: your ${asset} is back in your own address about ${relText} after your lock, ${tail}`;
+      out.back = `If the other person never takes the ${asset}: your ${asset} is back in your own address about ${relText} after your lock, ${tail}`;
     }
 
     // the fee cap against the base fee now (the program refuses the step while it holds)
@@ -504,7 +613,7 @@
     if (role === "alice") {
       const lead = hc === undefined ? prof.hc_lead : hc;
       out.times_fold.push(`Your NOID is back ${lead + prof.d_offset + 20} blocks after you press Prepare: ${lead} blocks of lead, ${prof.d_offset} blocks to the deadline, and 20 for the finality of the funding and the sweep, at 30 seconds a block.`);
-    } else out.times_fold.push(`Your ${asset} is back after Alice's window to take it (${Math.round(prof.w_a_s / 60)} minutes), Ethereum's finality (${Math.round(prof.eth_finality_s / 60)} minutes) and a minute for the refund, counted from your lock.`);
+    } else out.times_fold.push(`Your ${asset} is back after the other person's window to take it (${Math.round(prof.w_a_s / 60)} minutes), Ethereum's finality (${Math.round(prof.eth_finality_s / 60)} minutes) and a minute for the refund, counted from your lock.`);
     out.times_fold.push(`The usual time (${prof.usual_min} minutes) is what real swaps on this network took from the funding to the end.`);
 
     if (!L) return out;
@@ -553,14 +662,19 @@
 
   // ------------------------------------------------------------------ the new-swap form
   /** The networks the form offers: Ethereum mainnet first (real funds, with caps per swap), then the two test networks. */
+  /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): a new swap starts on mainnet and the test-network choice is not shown; the practice swap is how people try things. A page without the flag shows it. */
+  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true);
   const NEW_PROFILES = [["production", "Ethereum mainnet (ETH, USDT, USDC)"], ["sepolia", "Sepolia (Ethereum test network)"], ["rehearsal", "Rehearsal (local test chain)"]];
   const ASSET_LABELS = Object.freeze({ ETH: "ETH (native Ether)", USDT: "USDT (Tether ERC-20)", USDC: "USDC (Circle ERC-20)" });
   const ERC20_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
   const PIN_HINT = "The program's own contract on this network. Change it only if you and the other person agreed on another one; the program checks the contract's code before any lock.";
   const NO_PIN_HINT = "This network has no contract of the program's own: type the one you agreed on.";
-  const INVITATION_NOTE = "Filled from Bob's invitation. Check every value against what you agreed with Bob; nothing is made until you press Make the swap.";
-  const OFFER_LINE = "You have ETH and want NOID. Fill this in; then press Post to the offers board on your swap card.";
-  const CONTRACT_NOTE = "This contract is not the program's own for this network. Use it only if you agreed on it with Bob.";
+  const INVITATION_NOTE = "Filled from the other person's invitation. Check every value against what you agreed with them; nothing is made until you press Make the swap.";
+  const OWN_INVITE_NOTE = " This invitation pays your own Parano1d address, so it may be an offer you made yourself.";
+  const offerLineFor = (asset) => `You give ${asset} and get NOID. Nothing is posted until you confirm.`;
+  const OFFER_STEPS = ["Fill in the offer and press Prepare the offer.", "Your swap opens with Post to the offers board at the top. Confirm there to post it."];
+  const OFFER_END = "Every value is checked by the program before anything is made. Preparing the offer posts nothing and sends nothing to any chain; coins move only after someone takes your offer, you approve and you deposit.";
+  const CONTRACT_NOTE = "This contract is not the program's own for this network. Use it only if you agreed on it with the other person.";
   const ETH_MAINNET_HINT = "Enter your Ethereum mainnet address. The one saved in Settings was used on a test network, or its network is not known.";
   const ETH_PAYOUT_HINT = {
     alice: "The ETH you get is sent here at the end, with anything left over. Use your own wallet, not an exchange deposit address.",
@@ -574,11 +688,11 @@
   };
   // what the Ethereum block says under its figure, by the network chosen
   const PROFILE_ON = { sepolia: "on Ethereum Sepolia, a test network", rehearsal: "on a test chain on this machine", production: "on Ethereum mainnet" };
-  const BOB_NOID_LABEL = { alice: "Bob's Parano1d address", bob: "Your Parano1d address (where the NOID you buy goes)" };
+  const BOB_NOID_LABEL = { alice: "Other person's Parano1d address", bob: "Your Parano1d address (where the NOID you buy goes)" };
 
   /**
    * The form of a new swap. Returns `{ node, collect(), setErrors(errors), submit() }`; `collect()` is the body of POST /api/newswap (`{ fields, remember }`). `settings` only prefills (the
-   * payout addresses and, for Bob, his Parano1d address): the person sees every value and keeps or changes it. Alice's "Bob's Parano1d address" is never filled from the settings: it is
+   * payout addresses and, for Bob, his Parano1d address): the person sees every value and keeps or changes it. Alice's "Other person's Parano1d address" is never filled from the settings: it is
    * Bob's. `prog.form.profiles[p].contract` is the program's own contract for a network. `h`: { created(swapId), message(text), cancel() }.
    */
   function newSwapForm(prog, settings, h) {
@@ -611,7 +725,7 @@
     const sameAddr = (a, b) => a.toLowerCase() === b.toLowerCase();
     const prefillBobNoid = (r) => (r === "alice" ? "" : str(S.bob_noid) || str(S.noid_payout));
 
-    const role = reg("role", field(F, "role", "Your side", selectInput(F, "role", [["alice", "I sell NOID and get ETH (Alice)"], ["bob", "I sell ETH and get NOID (Bob)"]], "alice"), "Each swap has one side, chosen here and never changed."));
+    const role = reg("role", field(F, "role", "Your side", selectInput(F, "role", [["alice", "I sell NOID and get ETH"], ["bob", "I sell ETH and get NOID"]], "alice"), "Pick the side you are on. It cannot be changed once the swap is made."));
     const ethAsset = hasAssetChoice
       ? reg(
           "eth_asset",
@@ -673,7 +787,7 @@
     amountBlock(noid, "noid", chainNoid);
     amountBlock(eth, "eth", chainEth);
     const bobNoid = reg("bob_noid", field(F, "bob_noid", BOB_NOID_LABEL.alice, textInput(F, "bob_noid", "", "o1…"), "Where the NOID goes when the swap completes.", "code"));
-    const bobEth = reg("bob_eth", field(F, "bob_eth", "Bob's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address Bob's tool shows after it makes his key for this swap.", "code"));
+    const bobEth = reg("bob_eth", field(F, "bob_eth", "Other person's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address the other person's program shows after it makes their key for this swap.", "code"));
     const noidPay = reg("noid_payout", field(F, "noid_payout", "Your Parano1d address for what is left", textInput(F, "noid_payout", S.noid_payout, "o1…"), "If the swap does not go through, your NOID comes back to this address.", "code"));
     // R23-1: on Ethereum mainnet the saved address fills the field only when it was used on mainnet (a settings file with no network noted means "not known": never filled in)
     const ethSaved = str(S.eth_payout);
@@ -686,7 +800,7 @@
     let ethFilled = initEth; // what the program last put in the field: a value that differs from it was typed (or pasted) by the person and stays
     const bobGrid = el("div", { class: "form-grid" }, bobNoid.box, bobEth.box);
     const ownGrid = el("div", { class: "form-grid" }, noidPay.box, ethPay.box);
-    const bobSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-bob" }, el("h2", { id: "ns-h-bob", text: "Bob's addresses" }), bobGrid);
+    const bobSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-bob" }, el("h2", { id: "ns-h-bob", text: "The other person's addresses" }), bobGrid);
     const ownSec = el("section", { class: "ns-sec", "aria-labelledby": "ns-h-own" }, el("h2", { id: "ns-h-own", text: "Your own addresses" }), ownGrid);
     let root = null; // the form's section, once it is made (the side's class goes on it)
     const remember = checkInput(F, "remember", true);
@@ -701,6 +815,13 @@
     const tip = reg("priority_fee_gwei", field(F, "priority_fee_gwei", "Ethereum tip, gwei", textInput(F, "priority_fee_gwei", "", "0.01"), "Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On Ethereum mainnet empty uses 0.05 gwei."));
     const optional = el("details", { class: "newswap-opt", id: "ns-optional" }, el("summary", { text: "Optional settings (the defaults are right for most swaps)" }), el("div", { class: "form-grid" }, version.box, contract.box, optBlock.box, hcLead.box, gas.box, tip.box));
     const OPTIONAL_KEYS = ["contract_version", "contract", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
+    // The network choice is for rehearsing: a person who just wants to swap starts on Ethereum mainnet and never needs it. It sits in a closed
+    // "Advanced" fold, opened when mainnet is not the choice (a test network picked, an invitation for one, or a build with no mainnet).
+    const netAdv = el("details", { class: "newswap-opt ns-net", id: "ns-network-adv" }, el("summary", { text: "Advanced: use a test network instead" }), profile.box);
+    if (DEFAULT_PROFILE !== "production") netAdv.open = true;
+    else if (testNetworksHidden()) netAdv.hidden = true;
+    // Almost nobody needs this tick: the program starts with two independent nodes per chain. It stays off, in a closed fold, and opens if the program's answer to a swap needs it.
+    const singleFold = el("details", { class: "newswap-opt ns-single", id: "ns-single-fold" }, el("summary", { text: "Advanced: I only have one node per chain" }), el("label", { class: "ack", for: `${F}-single_node_ok` }, single, el("span", {}, " I accept a single node per chain for this swap. ", el("strong", { text: "Never tick this for a swap with someone you do not know:" }), " one node that lies can make the program act on a false chain. Leave it empty unless you control both sides.")));
     const general = el("p", { class: "attn", id: "ns-general", role: "alert" });
 
     // the invitation: fills the form, never a payout
@@ -708,10 +829,10 @@
     const contractNote = el("p", { class: "attn", id: "ns-inv-contract-note", role: "status", hidden: true });
     contract.box.appendChild(contractNote);
     contract.control.setAttribute("aria-describedby", `${F}-hint-contract ${F}-inv-contract-note ${F}-err-contract`);
-    const invHint = el("span", { class: "dim hint", id: "ns-inv-hint", text: "Fills the form from the file Bob's program saved. You still check every value." });
-    const invButton = el("button", { type: "button", class: "btn", id: "ns-open-invitation", "aria-describedby": "ns-inv-hint", disabled: !H.state.token ? true : null }, "Open Bob's invitation…");
-    const invCodeLabel = el("label", { class: "sr-only", for: "ns-inv-code", text: "Bob's invitation code" });
-    const invCodeInput = el("textarea", { id: "ns-inv-code", name: "invitation_code", rows: 1, autocomplete: "off", spellcheck: "false", placeholder: "Paste Bob's invitation code here (Ctrl+V, or Cmd+V on a Mac)", "aria-describedby": "ns-inv-hint" });
+    const invHint = el("span", { class: "dim hint", id: "ns-inv-hint", text: "Fills the form from the file the other person's program saved. You still check every value." });
+    const invButton = el("button", { type: "button", class: "btn", id: "ns-open-invitation", "aria-describedby": "ns-inv-hint", disabled: !H.state.token ? true : null }, "Open the other person's invitation…");
+    const invCodeLabel = el("label", { class: "sr-only", for: "ns-inv-code", text: "The other person's invitation code" });
+    const invCodeInput = el("textarea", { id: "ns-inv-code", name: "invitation_code", rows: 1, autocomplete: "off", spellcheck: "false", placeholder: "Paste the other person's invitation code here (Ctrl+V, or Cmd+V on a Mac)", "aria-describedby": "ns-inv-hint" });
     const invCodeBtn = el("button", { type: "button", class: "btn sm", id: "ns-paste-invitation", disabled: !H.state.token ? true : null }, "Use code");
     const invCodeRow = el("div", { class: "invite-code-row" }, invCodeLabel, invCodeInput, invCodeBtn);
     // the message of "Use code" sits right under the box, not in the far general line
@@ -719,13 +840,15 @@
     const inviteBox = el("div", { class: "invite-open" }, ic("open"), el("div", { class: "invite-text" }, invNote, invHint), invButton, invCodeRow, invCodeMsg);
 
     let curRole = "alice";
-    let bobTyped = false; // the person typed in "Bob's Parano1d address" (a fill by the program does not count)
+    let bobTyped = false; // the person typed in "Other person's Parano1d address" (a fill by the program does not count)
     let invitation = false; // the form holds values filled from an invitation
     let lastPin = pinOf(DEFAULT_PROFILE, "ETH");
     let refreshAll = () => {}; // set below: redraws the launch lines, the read-backs and the compare ticks
     let syncGo = () => {}; // set below
     let syncLimitsCard = () => {}; // set below
+    const offerMode = !!(h && h.offer === true); // "Post an offer": its own screen (title, line, button and coins), the same checked form underneath
     let offerLine = null; // set below
+    let offerBox = null; // the line and the two steps, only on the Post an offer screen
     let mainnetTag = null; // set below
     if (!lastPin) optional.open = true; // no contract of our own on this network: the person has to see the field
 
@@ -774,13 +897,15 @@
     };
     const syncRoleOptionLabels = () => {
       const opts = role.control.children || [];
-      if (opts[0]) opts[0].textContent = `I sell NOID and get ${curAsset} (Alice)`;
-      if (opts[1]) opts[1].textContent = `I sell ${curAsset} and get NOID (Bob)`;
-      if (offerLine) offerLine.textContent = `You have ${curAsset} and want NOID. Fill this in; then press Post to the offers board on your swap card.`;
+      if (opts[0]) opts[0].textContent = `I sell NOID and get ${curAsset}`;
+      if (opts[1]) opts[1].textContent = `I sell ${curAsset} and get NOID`;
+      if (offerLine) offerLine.textContent = offerLineFor(curAsset);
       if (mainnetTag) mainnetTag.textContent = `Ethereum mainnet: real ${curAsset} and real NOID`;
     };
+    let onAssetChanged = null;
     const applyAsset = (asset, opts = {}) => {
       curAsset = isErc20Asset(asset) ? asset : "ETH";
+      if (onAssetChanged) onAssetChanged();
       if (!opts.keepInvToken) invToken = null;
       if (ethAsset && ethAsset.control.value !== curAsset) ethAsset.control.value = curAsset;
       const coin = curAsset === "ETH" ? "eth" : curAsset.toLowerCase();
@@ -887,18 +1012,15 @@
     applyRole("alice");
     bobNoid.control.value = prefillBobNoid("alice");
     syncEthPayout(false);
-    // "Post an offer" on the start page opens this same form with the side set to Bob; the line goes when the side is changed
-    offerLine = el("p", { class: "plain", id: "ns-offer-line", role: "note", hidden: true, text: OFFER_LINE });
-    if (h && h.offer === true) {
+    // "Post an offer" is its own screen on the same checked form: the side is fixed to Bob (the side picker is not shown, so it cannot be turned into an ordinary swap by accident)
+    if (offerMode) {
+      offerLine = el("p", { class: "plain", id: "ns-offer-line", text: offerLineFor(curAsset) });
+      offerBox = el("div", { class: "ns-offer", id: "ns-offer", role: "note" }, offerLine, el("ol", { class: "ns-offer-steps", id: "ns-offer-steps" }, ...OFFER_STEPS.map((t) => el("li", { text: t }))));
       role.control.value = "bob";
       curRole = "bob";
       applyRole("bob");
       bobNoid.control.value = prefillBobNoid("bob");
-      offerLine.hidden = false;
-      role.box.appendChild(offerLine);
-      role.control.addEventListener("change", () => {
-        offerLine.hidden = role.control.value !== "bob";
-      });
+      role.box.hidden = true;
     }
 
     const setErrors = (errors) => {
@@ -917,6 +1039,12 @@
       const left = placeErrors(mapped, by, general);
       // an error inside the optional settings opens them
       if (OPTIONAL_KEYS.some((k) => by[k].err.textContent)) optional.open = true;
+      if (by.profile && by.profile.err.textContent) {
+        netAdv.hidden = false;
+        netAdv.open = true;
+      }
+      // the one-node tick is folded away; it opens only when the program's answer is about nodes (never nudged open by an unrelated error)
+      if (left.some((m) => /single[_ ]node|second node|two (independent |distinct )?(nodes|rpc)|requires 2/i.test(String(m)))) singleFold.open = true;
       return left;
     };
 
@@ -941,7 +1069,7 @@
       invitation = true;
       syncEthPayout();
       lastPin = pinOf(profile.control.value, curAsset);
-      invNote.textContent = INVITATION_NOTE;
+      invNote.textContent = INVITATION_NOTE + ([str(S.noid_payout), str(S.bob_noid)].some((a) => a !== "" && a === str(f.bob_noid)) ? OWN_INVITE_NOTE : "");
       invNote.hidden = false;
       inviteBox.classList.add("filled");
       syncChain();
@@ -969,20 +1097,46 @@
       const code = val(invCodeInput);
       invCodeMsg.textContent = "";
       if (!code) {
-        invCodeMsg.textContent = "Paste Bob's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.";
+        invCodeMsg.textContent = "Paste the other person's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.";
         focusNoScroll(invCodeInput);
-        return;
+        return "error";
       }
       invCodeBtn.disabled = true;
       general.textContent = "";
       try {
         const r = await request("POST", "/api/invitation/parse", { code });
+        if (r.ok && r.json && r.json.ok === true && r.json.chain === "solana") {
+          invCodeInput.value = "";
+          if (window.NoidSolPanel && typeof window.NoidSolPanel.openWithInvite === "function") {
+            await window.NoidSolPanel.openWithInvite(r.json);
+            return "solana";
+          }
+          invCodeMsg.textContent = "This is a Solana v3 code. Open the Solana panel to create or join a Solana swap.";
+          return "error";
+        }
+        if (r.ok && r.json && r.json.ok === true && r.json.chain === "bitcoin") {
+          invCodeInput.value = "";
+          if (!(window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true)) {
+            invCodeMsg.textContent = "Bitcoin swaps are not available in this version.";
+            return "error";
+          }
+          if (window.NoidBtcPanel && typeof window.NoidBtcPanel.openWithInvite === "function") {
+            await window.NoidBtcPanel.openWithInvite(r.json);
+            return "bitcoin";
+          }
+          invCodeMsg.textContent = "This is a Bitcoin v4 code. Open the Bitcoin panel to create or join a Bitcoin swap.";
+          return "error";
+        }
         if (r.ok && r.json && r.json.ok === true && r.json.fields && typeof r.json.fields === "object") {
           fillInvitation(r.json.fields);
           invCodeInput.value = "";
-        } else invCodeMsg.textContent = errorText(r);
+          return "filled";
+        }
+        invCodeMsg.textContent = errorText(r);
+        return "error";
       } catch {
         invCodeMsg.textContent = "That invitation code could not be read.";
+        return "error";
       } finally {
         invCodeBtn.disabled = !H.state.token;
       }
@@ -1016,7 +1170,7 @@
       for (const [k, c] of [["deploy_block", optBlock], ["hc_lead", hcLead], ["gas_price_gwei", gas], ["priority_fee_gwei", tip]]) if (val(c.control)) f[k] = val(c.control);
       return { fields: f, remember: !!remember.checked };
     };
-    const go = H.el("button", { type: "button", class: "btn primary", id: "ns-go", disabled: !H.state.token ? true : null }, "Make the swap");
+    const go = H.el("button", { type: "button", class: "btn primary", id: "ns-go", disabled: !H.state.token ? true : null }, offerMode ? "Prepare the offer" : "Make the swap");
     const submit = async () => {
       if (!deployedOf(profile.control.value, curAsset)) {
         general.textContent = ERC20_UNDEPLOYED_MSG;
@@ -1064,7 +1218,7 @@
     ];
     for (const a of ADDR) {
       const id = (n) => `${F}-${n}-${a.key}`;
-      a.rb = el("p", { class: "hist", id: id("rb"), hidden: true });
+      a.rb = el("p", { class: "hist rb", id: id("rb"), hidden: true });
       a.hist = el("p", { class: "hist", id: id("hist"), hidden: true });
       a.note = el("p", { class: "hist new", id: id("note"), hidden: true });
       a.tick = checkInput(F, `tick-${a.key}`, false);
@@ -1229,30 +1383,14 @@
       setBox(capBox, l.cap_below);
       const mainnet = profile.control.value === "production";
       mainnetTag.hidden = !mainnet;
+      if (!mainnet) {
+        netAdv.hidden = false;
+        netAdv.open = true; // a test network is chosen (an invitation for one, say): the person must see it
+      }
       if (limitsFold) limitsFold.hidden = !mainnet;
       drawMarket();
       askMarket();
     }
-    refreshAll = () => {
-      drawFacts();
-      drawAddresses();
-    };
-    const maybeAskMainnet = () => {
-      const prod = profile.control.value === "production";
-      if (prod && !askedMainnet) {
-        rereadNode();
-        if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
-      }
-      askedMainnet = prod;
-    };
-    const refreshFacts = () => {
-      drawFacts();
-      maybeAskMainnet();
-    };
-    // Decouple fact inputs from address inputs so typing an address never rebuilds #ns-market or the fee/time folds
-    for (const c of [role, profile]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshAll());
-    for (const c of [noid, eth, gas, tip, hcLead]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshFacts());
-    for (const c of [bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => drawAddresses());
     // the node read is a snapshot of when the form opened: read it again while the form is on the page, so the base fee does not go stale under a person who is typing
     const rereadNode = async () => {
       if (root && root.isConnected === false) return;
@@ -1275,37 +1413,124 @@
       setTimeout(loop, 30000);
     };
     if (typeof setTimeout === "function") setTimeout(loop, 30000);
-    // Ethereum mainnet chosen (by hand or by an invitation): read at once (the answer has no fee yet) and again a few seconds later, when the program has read the endpoints
+    // Ethereum mainnet chosen (by hand or by an invitation): read at once (the answer has no fee yet) and again a few seconds later, when the program has read the endpoints.
+    // During initial form construction `root` is not yet appended to #pg-root (`root.isConnected === false` in Chromium), so defer the initial wake-up by one microtask until after mount.
+    const deferMicrotask = (fn) => {
+      if (typeof queueMicrotask === "function") queueMicrotask(fn);
+      else Promise.resolve().then(fn);
+    };
     let askedMainnet = false;
-    const baseRefresh = refreshAll;
+    let pendingMainnetAsk = false;
+    const triggerMainnetAsk = () => {
+      if (root && root.isConnected === false) return;
+      if (profile.control.value !== "production" || askedMainnet) return;
+      askedMainnet = true;
+      rereadNode();
+      if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
+    };
+    const maybeAskMainnet = () => {
+      const prod = profile.control.value === "production";
+      if (!prod) {
+        askedMainnet = false;
+        pendingMainnetAsk = false;
+        return;
+      }
+      if (askedMainnet) return;
+      if (root && root.isConnected === false) {
+        if (!pendingMainnetAsk) {
+          pendingMainnetAsk = true;
+          deferMicrotask(() => {
+            pendingMainnetAsk = false;
+            triggerMainnetAsk();
+          });
+        }
+        return;
+      }
+      triggerMainnetAsk();
+    };
     refreshAll = () => {
-      baseRefresh();
+      drawFacts();
+      drawAddresses();
       maybeAskMainnet();
     };
+    const refreshFacts = () => {
+      drawFacts();
+      maybeAskMainnet();
+    };
+    // Decouple fact inputs from address inputs so typing an address never rebuilds #ns-market or the fee/time folds
+    for (const c of [role, profile]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshAll());
+    for (const c of [noid, eth, gas, tip, hcLead]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => refreshFacts());
+    for (const c of [bobNoid, bobEth, noidPay, ethPay, contract]) for (const ev of ["input", "change"]) c.control.addEventListener(ev, () => drawAddresses());
+
+    // "Swap NOID with": one row of coins, each with its mark and its chain. The Ethereum coins set the form's asset; the Solana coins open
+    // the Solana panel on that coin (a Solana swap has its own panel and its own file), so a person never hunts for a separate button.
+    const solPanel = () => (typeof window !== "undefined" && window.NoidSolPanel && typeof window.NoidSolPanel.openWithAsset === "function" ? window.NoidSolPanel : null);
+    const pickTiles = [];
+    const pickRow = el("div", { class: "ns-tiles", role: "group", "aria-label": offerMode ? "You give" : "Swap NOID with" });
+    const addTile = (chain, asset) => {
+      const coin = asset.toLowerCase();
+      const tile = el(
+        "button",
+        {
+          type: "button",
+          class: `ns-tile ${coin}`,
+          "aria-pressed": "false",
+          onclick: async () => {
+            if (chain === "eth") {
+              applyAsset(asset);
+              refreshAll();
+            } else if (solPanel()) {
+              if (h && h.cancel) h.cancel();
+              await solPanel().openWithAsset(coin);
+            }
+          },
+        },
+        glyph(coin),
+        el("span", { class: "ns-tile-t", text: asset }),
+        el("span", { class: "ns-tile-s", text: chain === "eth" ? "on Ethereum" : "on Solana" })
+      );
+      pickTiles.push({ tile, chain, asset });
+      pickRow.appendChild(tile);
+    };
+    for (const a of ethAsset ? formAssets : ["ETH"]) addTile("eth", a);
+    if (solPanel() && !offerMode) for (const a of ["SOL", "USDC"]) addTile("sol", a); // the board posts Ethereum-side offers only; a Solana swap has its own panel
+    onAssetChanged = () => {
+      for (const t of pickTiles) t.tile.setAttribute("aria-pressed", t.chain === "eth" && t.asset === curAsset ? "true" : "false");
+    };
+    onAssetChanged();
+    if (ethAsset && pickTiles.length > 1) ethAsset.box.hidden = true; // the row above is the one place to choose it
+    const pickSec = el("section", { class: "ns-sec ns-pick", "aria-labelledby": "ns-h-pick" }, el("h2", { id: "ns-h-pick", text: offerMode ? "You give" : "Swap NOID with" }), pickRow);
 
     root = el(
       "section",
       { class: "pg-form ns", "aria-labelledby": "ns-h" },
-      el("div", { class: "card-head" }, el("h1", { id: "ns-h", text: "New swap" }), el("div", { class: "right" }, mainnetTag, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Cancel"))),
+      el("div", { class: "card-head" }, el("div", { class: "pg-headL" }, el("button", { type: "button", class: "pg-back", onclick: () => h && h.cancel && h.cancel() }, ic("chevL"), "Your swaps"), el("h1", { id: "ns-h", text: offerMode ? "Post an offer" : "New swap" })), el("div", { class: "right" }, mainnetTag, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Cancel"))),
+      offerBox,
+      pickSec,
       inviteBox,
       role.box,
       ethAsset ? ethAsset.box : null,
-      profile.box,
+      netAdv,
       el("div", { class: "convert" }, noid.box, el("div", { class: "mid", "aria-hidden": "true" }, el("i")), eth.box),
       el("div", { class: "ns-facts" }, rateP, marketBox, getP, feeP, feesFold.node, usualP, backP, timesFold.node),
       bobSec,
       ownSec,
       el("label", { class: "ack", for: `${F}-remember` }, remember, el("span", { text: " Use these addresses for my next swaps" })),
-      el("label", { class: "ack", for: `${F}-single_node_ok` }, single, el("span", {}, " I accept a single node per chain for this swap. ", el("strong", { text: "Never tick this for a swap with someone you do not know:" }), " one node that lies can make the program act on a false chain. Leave it empty unless you control both sides.")),
+      singleFold,
       optional,
       limitsFold,
       general,
       warnsBox,
-      el("div", { class: "form-end" }, go, el("p", { class: "plain", text: "Every value is checked by the program before anything is made. A new swap sends nothing to any chain; coins move only after you approve and deposit." }))
+      el("div", { class: "form-end" }, go, el("p", { class: "plain", text: offerMode ? OFFER_END : "Every value is checked by the program before anything is made. A new swap sends nothing to any chain; coins move only after you approve and deposit." }))
     );
     const node = root;
     refreshAll();
-    return { node, collect, setErrors, submit, launch: () => launchLines({ role: role.control.value, profile: profile.control.value, asset: curAsset, noid: val(noid.control), eth: val(eth.control), gas: val(gas.control), tip: val(tip.control), hcLead: val(hcLead.control), formProfile: profiles[profile.control.value], node: nodeSnap, nowMs: Date.now() }), controls: { role, ethAsset, profile, version, noid, eth, contract, bobNoid, bobEth, noidPay, ethPay, remember, single, optBlock, hcLead, gas, tip, optional, invButton } };
+    // "Take this offer" on the Offers screen: the poster's invitation code goes into the paste box and is read exactly as if the person had pasted it (the person still checks every value)
+    const useInvitationCode = async (code) => {
+      invCodeInput.value = String(code || "");
+      return pasteInvitation(); // "filled" | "solana" | "bitcoin" | "error"
+    };
+    return { node, collect, setErrors, submit, useInvitationCode, launch: () => launchLines({ role: role.control.value, profile: profile.control.value, asset: curAsset, noid: val(noid.control), eth: val(eth.control), gas: val(gas.control), tip: val(tip.control), hcLead: val(hcLead.control), formProfile: profiles[profile.control.value], node: nodeSnap, nowMs: Date.now() }), controls: { role, ethAsset, profile, version, noid, eth, contract, bobNoid, bobEth, noidPay, ethPay, remember, single, optBlock, hcLead, gas, tip, optional, invButton } };
   }
 
   // ------------------------------------------------------------------ the settings screen
@@ -1316,9 +1541,6 @@
     T(["noid_rpc"], "Parano1d node address", "An http://127.0.0.1:… address."),
     T(["noid_rpc2"], "Second Parano1d node (optional)", "A second opinion on the chain.", { nullable: true }),
     { path: ["noid_rpc2_remote"], label: "The second Parano1d node is on another machine", kind: "check" },
-    { group: "Ethereum node (Sepolia)", line: "Sepolia, the public test network.", one: true },
-    T(["eth", "sepolia", "rpc"], "Sepolia node", "An https:// address."),
-    T(["eth", "sepolia", "rpc2"], "Sepolia, second node (optional)", "", { nullable: true }),
     { group: "Ethereum node (mainnet)", line: "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address.", one: true },
     T(["eth", "production", "rpc"], "Mainnet node", "An https:// address."),
     T(["eth", "production", "rpc2"], "Mainnet, second node (needed for a swap)", "A different operator from the first.", { nullable: true }),
@@ -1330,7 +1552,10 @@
     T(["bob_noid"], "Your Parano1d address for the NOID you buy (when you sell ETH, USDT, or USDC)", "", { nullable: true }),
     { group: "Updates", line: "The program never installs anything by itself." },
     { path: ["update_check"], label: "Check for a new version", kind: "select", options: [["ask", "Ask me"], ["daily", "Once a day"], ["off", "Never"]] },
-    // the closed fold "Advanced": the rehearsal chain and the offer board
+    // the closed fold "Advanced": the test networks and the offer board
+    { group: "Ethereum test node (Sepolia)", line: "Sepolia, the public test network.", advanced: true, one: true },
+    T(["eth", "sepolia", "rpc"], "Sepolia node", "An https:// address."),
+    T(["eth", "sepolia", "rpc2"], "Sepolia, second node (optional)", "", { nullable: true }),
     { group: "Rehearsal chain", line: "The test chain on this machine.", advanced: true, one: true },
     T(["eth", "rehearsal", "rpc"], "Rehearsal node", "The test chain on this machine."),
     T(["eth", "rehearsal", "rpc2"], "Rehearsal, second node (optional)", "", { nullable: true }),
@@ -1422,7 +1647,7 @@
       const id = `st-sec-${++secN}`;
       return el("section", { class: "set-sec", "aria-labelledby": id }, el("div", { class: "set-head" }, el("h2", { id, text: title }), line ? el("p", { class: "dim", text: line }) : null), el("div", { class: "set-body" }, ...body));
     };
-    const advanced = el("details", { class: "fold", id: "st-advanced" }, el("summary", { text: "Advanced: the rehearsal chain and the offer board" }), ...sections.filter((s) => s.advanced).map((s) => secOf(s.title, s.line, s.grid)));
+    const advanced = el("details", { class: "fold", id: "st-advanced" }, el("summary", { text: "Advanced: the test networks and the offer board" }), ...sections.filter((s) => s.advanced).map((s) => secOf(s.title, s.line, s.grid)));
     const setErrors = (errors) => {
       const left = placeErrors(errors, by, general);
       // an error inside the fold opens it
@@ -1483,7 +1708,7 @@
       { class: "deposit-details fact-fold", id: "pg-restore-nodes" },
       el("summary", { text: "Parano1d node addresses on this computer (optional)" }),
       el("p", { class: "plain dim", text: "Leave blank to use the node address stored in the backup. Set it here if this computer runs its Parano1d node on another port or address." }),
-      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, Bob's node must be a local loopback address (http://127.0.0.1:...).").box,
+      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, if you sell ETH, USDT or USDC, your node must be a local address (http://127.0.0.1:...).").box,
       field("restore", "noid_rpc2", "Second Parano1d node (optional)", rpc2, "Leave blank if you use one node.").box
     );
 

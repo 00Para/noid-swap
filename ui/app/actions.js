@@ -40,6 +40,7 @@
     eth: Object.freeze(["M6.5 7h7", "M7.5 10h5", "M6.5 13h7"]),
     usdt: Object.freeze(["M6.2 7h7.6", "M10 7v7.5"]),
     usdc: Object.freeze(["M13 7.2a4.2 4.2 0 1 0 0 5.6"]),
+    sol: Object.freeze(["M6.4 7.9l7.2-1.7", "M6.4 11l7.2-1.7", "M6.4 14.1l7.2-1.7"]),
   });
   const SVG_NS = "http://www.w3.org/2000/svg";
   // an icon is decoration: a document that cannot make svg elements (a minimal test document) simply gets none
@@ -56,7 +57,7 @@
     for (const [tag, attrs] of ICON_DATA[name]) svg.appendChild(svgNode(tag, attrs));
     return svg;
   }
-  /** The glyph of a coin ("noid", "eth", "usdt", or "usdc"), or null. */
+  /** The glyph of a coin ("noid", "eth", "usdt", "usdc" or "sol"), or null. */
   function coinGlyph(coin, extra) {
     if (typeof coin !== "string" || !Object.prototype.hasOwnProperty.call(COIN_DATA, coin) || !canDraw()) return null;
     const svg = svgNode("svg", { class: `coin solid ${coin}${extra ? " " + extra : ""}`, viewBox: "0 0 20 20", "aria-hidden": "true", focusable: "false" });
@@ -71,7 +72,7 @@
   const issuerOf = (a) => (a === "USDT" ? "Tether" : a === "USDC" ? "Circle" : null);
   const coinClassOf = (c) => {
     const u = typeof c === "string" ? c.trim().toUpperCase() : "";
-    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : "eth";
+    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : u === "SOL" ? "sol" : "eth";
   };
 
   /** The Ethereum-side quote asset of this swap ("ETH", "USDT", or "USDC"). */
@@ -855,7 +856,7 @@
     if (plain) {
       box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}.` }));
       if (role === "alice") box.appendChild(depositClock(payload));
-      else box.appendChild(H.el("p", { class: "dim", text: isErc20Bob ? `Deposit both ${asset} and ETH gas now: your lock is sent as soon as Alice's funding is final, and only once both deposits are seen.` : "Deposit now: your lock is sent as soon as Alice's funding is final, and only once your deposit is seen." }));
+      else box.appendChild(H.el("p", { class: "dim", text: isErc20Bob ? `Deposit both ${asset} and ETH gas now: your lock is sent as soon as the other person's funding is final, and only once both deposits are seen.` : "Deposit now: your lock is sent as soon as the other person's funding is final, and only once your deposit is seen." }));
       box.appendChild(H.el("p", { class: "dim", text: "Send from a wallet you control, not from an exchange: an exchange withdrawal can arrive late. A deposit that arrives too late only means the swap does not start; nothing is locked before the funding." }));
     } else box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}. An exchange withdrawal can arrive later than this swap's window: send from a wallet you control, and early. A deposit that arrives too late only means the swap does not start; nothing is locked before the funding.` }));
     if (w.noid_payout || w.eth_payout) box.appendChild(H.el("p", { class: "dim", text: `What is left when the swap is over is sent to your own addresses: ${role === "alice" && w.noid_payout ? "NOID to " + w.noid_payout + ", " : ""}${isErc20 ? `${asset} and ETH` : "ETH"} to ${w.eth_payout || "(not set)"}.` }));
@@ -1196,10 +1197,10 @@
   }
 
   /** The minutes line for Bob's stake (R5): "at least about N minutes". `n` comes from the swap's launch numbers. */
-  const bobStakeText = (n) => `After Alice takes the ETH, your program has at least about ${n} minutes to claim your NOID. If this computer is off or offline for all that time, Alice can take the NOID back and you lose the ETH.`;
+  const bobStakeText = (n) => `After the other person takes the ETH, your program has at least about ${n} minutes to claim your NOID. If this computer is off or offline for all that time, the other person can take the NOID back and you lose the ETH.`;
   const bobStakeTextFor = (n, asset = "ETH") =>
     isErc20Asset(asset)
-      ? `After Alice takes the ${asset}, your program has at least about ${n} minutes to claim your NOID. If this computer is off or offline for all that time, Alice can take the NOID back and you lose the ${asset}.`
+      ? `After the other person takes the ${asset}, your program has at least about ${n} minutes to claim your NOID. If this computer is off or offline for all that time, the other person can take the NOID back and you lose the ${asset}.`
       : bobStakeText(n);
 
   /**
@@ -1225,9 +1226,9 @@
       const stopFee = fees && fees.stopped ? noidTxt(fees.stopped.noid_micro) : null;
       const less = stopFee ? `, less about ${stopFee} NOID in fees` : "";
       const back = NT() ? NT().aliceBack(view, H.nowS()) : null;
-      if (back && !back.passed) add(`If Bob does not lock, or anything stops the swap, your NOID is back by about ${hhmm(back.unix)}${less}.`);
-      else if (rel) add(`If Bob does not lock, or anything stops the swap, your NOID is back ${rel} after you pressed Prepare${less}.`);
-      else add("If Bob does not lock, or anything stops the swap, your NOID comes back after the deadline.");
+      if (back && !back.passed) add(`If the other person does not lock, or anything stops the swap, your NOID is back by about ${hhmm(back.unix)}${less}.`);
+      else if (rel) add(`If the other person does not lock, or anything stops the swap, your NOID is back ${rel} after you pressed Prepare${less}.`);
+      else add("If the other person does not lock, or anything stops the swap, your NOID comes back after the deadline.");
       const p = f.payouts;
       if (p && p.eth && p.noid) {
         if (isErc20) add(`The ${asset} and leftover ETH go to `, g(p.eth, "."), " What is left of the NOID goes to ", g(p.noid, "."));
@@ -1243,8 +1244,8 @@
       // after the lock the row of Alice's last moment gives a clock time (plus Ethereum's finality and a minute); before it only the relative figure
       const prof = lp && L ? L.PROFILES[lp.profile] : null;
       const tr = NT() && prof ? NT().bobBack(view, H.nowS(), prof.eth_finality_s) : null;
-      if (tr && !tr.passed) add(`If Alice does not take the ${asset}: it is back by about ${hhmm(tr.unix)}${less}.`);
-      else if (rel) add(`If Alice does not take the ${asset}, it is back ${rel} after your lock${less}.`);
+      if (tr && !tr.passed) add(`If the other person does not take the ${asset}: it is back by about ${hhmm(tr.unix)}${less}.`);
+      else if (rel) add(`If the other person does not take the ${asset}, it is back ${rel} after your lock${less}.`);
       const p = f.payouts;
       if (p && p.noid && p.eth) {
         if (isErc20) add("The NOID goes to ", g(p.noid, "."), ` Any refunded ${asset} and leftover ETH go to `, g(p.eth, "."));
@@ -1583,13 +1584,13 @@
       const fx = approvalFacts(f, payload, cmpCtx);
       if (fx) box.appendChild(fx);
       // Alice asks Bob, before she approves: his program can say it cannot lock today (mainnet only)
-      if (mainnet && f.role === "alice") box.appendChild(H.el("p", { class: "plain ask-bob", text: "Bob's program said it can lock today: ask him before you approve." }));
+      if (mainnet && f.role === "alice") box.appendChild(H.el("p", { class: "plain ask-bob", text: "The other person's program said it can lock today: ask them before you approve." }));
     } else {
       const intro = (f.wallet ? AP_INTRO_WALLET : AP_INTRO)[f.role];
       box.appendChild(H.el("p", { class: "plain", text: isErc20 && f.role === "bob" ? intro.replace(/\bthe ETH\b/g, `the ${asset}`) : intro }));
     }
-    if (f.wallet && !prog) box.appendChild(H.el("p", { class: "plain dim", text: f.role === "alice" ? "A wallet run does not ask the classic funding statement (the wallet holds one funding and the tool refuses a funding another path submitted). It still asks whether Bob's check line matches yours." : f.statements.some((st) => st.id === "alice_check_matches") ? "A wallet run asks three statements: that this computer stays on, that you send no step by hand, and that Alice's check line matches yours." : "A wallet run asks the same two statements as before." }));
-    if (!f.can_turn_on) box.appendChild(H.el("p", { class: "attn", text: `The engine does not offer your funding yet. You can turn ${prog ? "automatic steps" : "the autopilot"} on when it does (after Bob's check).` }));
+    if (f.wallet && !prog) box.appendChild(H.el("p", { class: "plain dim", text: f.role === "alice" ? "A wallet run does not ask the classic funding statement (the wallet holds one funding and the tool refuses a funding another path submitted). It still asks whether the other person's check line matches yours." : f.statements.some((st) => st.id === "alice_check_matches") ? "A wallet run asks three statements: that this computer stays on, that you send no step by hand, and that the other person's check line matches yours." : "A wallet run asks the same two statements as before." }));
+    if (!f.can_turn_on) box.appendChild(H.el("p", { class: "attn", text: `The engine does not offer your funding yet. You can turn ${prog ? "automatic steps" : "the autopilot"} on when it does (after the other person's check).` }));
     // R6: before the first mainnet approval of this program version the card of limits and risks stands in place of the statements; "I have read this" is page sequencing only (the server never checks it)
     const limits = mainnet && LT() ? (isLimitsUnread(payload) ? "unread" : (payload.program && payload.program.limits_read === true) || ui.limitsOk === true ? "read" : null) : null;
     const lf = limits ? limitsFactsOf(payload) : null;
@@ -1751,10 +1752,10 @@
     const a = payload && payload.actions;
     const b = bobCheck(view, a);
     if (!b) return null;
-    const box = H.el("section", { class: "spend-box funding-guide", "aria-label": "Your bundle check line" }, H.el("div", { class: "row" }, H.el("strong", { text: "Before you lock: the check line" }), H.chip("quiet", "compare with Alice")));
+    const box = H.el("section", { class: "spend-box funding-guide", "aria-label": "Your bundle check line" }, H.el("div", { class: "row" }, H.el("strong", { text: "Before you lock: the check line" }), H.chip("quiet", "compare with the other person")));
     if (b.line) box.appendChild(H.el("div", {}, H.el("div", { class: "label", text: "Your line, as the tool printed it" }), H.el("p", { class: "bundle-check mono", text: b.line })));
     else box.appendChild(H.el("p", { class: "dim", text: "This console has no clean record of the bundle check. Your line is the one the join step printed (join.sh in a terminal run)." }));
-    box.appendChild(H.el("p", { class: "plain", text: "Its 16 digits must be the ones of the bundle check line on Alice's side, compared over a second channel. If they differ, or you have not compared them, do not lock." }));
+    box.appendChild(H.el("p", { class: "plain", text: "Its 16 digits must be the ones of the bundle check line on the other person's side, compared over a second channel. If they differ, or you have not compared them, do not lock." }));
     return box;
   }
 
@@ -2466,8 +2467,8 @@
     make_alice: "The program does this by itself: a fresh NOID wallet and a fresh Ethereum key for this one swap, sealed in the swap's folder, and a check that the key opens the address it will show. Nothing is sent.",
     make_bob: "The program does this by itself: a fresh Ethereum key for this one swap, sealed in the swap's folder, and a check that the key opens the address it will show. Nothing is sent.",
     make_failed: "The last run did not end cleanly. Its result is below; read it before you try again. If it stops again because some of the wallet files already exist, make a new swap instead: nothing was sent.",
-    prepare: "Makes your swap file with a fresh secret, and the file for Bob. Press it when Bob is ready to check that file: from then on the clock runs, and your deposit and the funding must go in within about 25 minutes, or the swap does not start (nothing is lost then). Sends nothing.",
-    join: "First save the invitation below and send it to Alice. When her file (alice.bundle.json) arrives, choose it here: the program rebuilds the swap from it and refuses it if it differs from your own terms. Nothing is sent.",
+    prepare: "Makes your swap file with a fresh secret, and the file for the other person. Press it when they are ready to check that file: from then on the clock runs, and your deposit and the funding must go in within about 25 minutes, or the swap does not start (nothing is lost then). Sends nothing.",
+    join: "First save the invitation below and send it to the other person. When their file (alice.bundle.json) arrives, choose it here: the program rebuilds the swap from it and refuses it if it differs from your own terms. Nothing is sent.",
   };
 
   /** True while the first screen applies: actions on, not a production run, no tick of this role yet, and no funding recorded. */
@@ -2550,9 +2551,9 @@
     ui.file = { swap: H.state.swap || "", kind, busy: true, ok: null, text: null };
     forceRender();
     const r = await post(path, {});
-    if (r.ok) ui.file = { swap: H.state.swap || "", kind, busy: false, ok: r.json && r.json.saved === true, text: r.json && r.json.saved === true ? (kind === "bundle" ? "Saved. Send that file to Bob." : "Saved. Send that file to Alice.") : "Nothing was saved." };
+    if (r.ok) ui.file = { swap: H.state.swap || "", kind, busy: false, ok: r.json && r.json.saved === true, text: r.json && r.json.saved === true ? (kind === "bundle" ? "Saved. Send that file to the other person." : "Saved. Send that file to the other person.") : "Nothing was saved." };
     else ui.file = { swap: H.state.swap || "", kind, busy: false, ok: false, error: true, text: r.json.error || `HTTP ${r.status}` };
-    if (r.ok && r.json && r.json.saved === true && H.toast) H.toast(kind === "bundle" ? "Saved a copy for Bob" : "Saved the invitation");
+    if (r.ok && r.json && r.json.saved === true && H.toast) H.toast(kind === "bundle" ? "Saved a copy for the other person" : "Saved the invitation");
     forceRender();
     await H.reload(true);
   }
@@ -2587,8 +2588,8 @@
   }
 
   const CHECK_LINE_SAY = {
-    alice: "Read it to Bob over a call or another channel, and let him read his to you. All 16 digits must be the same. If they differ, or his program refused your file, stop: do not approve and do not deposit.",
-    bob: "Read it to Alice over a call or another channel, and let her read hers to you. All 16 digits must be the same. If they differ, stop: do not approve and do not deposit.",
+    alice: "Read it to the other person over a call or another channel, and let them read theirs to you. All 16 digits must be the same. If they differ, or their program refused your file, stop: do not approve and do not deposit.",
+    bob: "Read it to the other person over a call or another channel, and let them read theirs to you. All 16 digits must be the same. If they differ, stop: do not approve and do not deposit.",
   };
 
   /** The check line in four groups of four to read aloud, and the one thing to do with it: say that the other side's line matches. Nothing is approved before that. */
@@ -2596,7 +2597,7 @@
     const a = payload && payload.actions;
     const role = view && view.role;
     if (!a || (role !== "alice" && role !== "bob")) return null;
-    const other = role === "alice" ? "Bob" : "Alice";
+    const other = "the other person";
     const cl = checkLineOf(a, role);
     const box = H.el("section", { class: "spend-box funding-guide check-line-box sc-part", "aria-label": "Your check line" }, partTitle(opts && opts.n, "Compare the check lines", H.chip("quiet", `with ${other}`)));
     if (!cl.hex) {
@@ -2618,7 +2619,7 @@
       box.appendChild(H.chip("ok", `Confirmed at ${typeof lm.at === "number" ? hhmm(lm.at) : "--:--"}: the lines match.`));
       return box;
     }
-    const word = role === "alice" ? "Bob read me his" : "Alice read me her";
+    const word = "The other person read me their";
     const key = `${H.state.swap || ""}|${cl.hex}`;
     if (!ui.cl || ui.cl.key !== key) ui.cl = { key, ticked: false, error: null };
     const cb = H.el("input", { type: "checkbox", id: "cl-match", checked: ui.cl.ticked ? true : null });
@@ -2672,8 +2673,8 @@
     const wrap = H.el("div", { class: "wallet-funding handover" });
     if (role === "alice") {
       const busy = !!(noteOf("bundle") && noteOf("bundle").busy);
-      const box = H.el("section", { class: "spend-box handover-box sc-part", "aria-label": "Give Bob your swap file" }, partTitle(1, "Give Bob your swap file"));
-      box.appendChild(fileRow("file", safeFileName(payload.bundle_file) || "Swap file for Bob", "Bob needs this file to check your swap. It holds no secret. Save a copy and send it to him as a file, not as pasted text.", btn([icon("save"), "Save a copy for Bob…"], () => saveFile("bundle"), { disabled: !H.state.token || busy, title: H.state.token ? null : KEY_LOST }), !!safeFileName(payload.bundle_file)));
+      const box = H.el("section", { class: "spend-box handover-box sc-part", "aria-label": "Give the other person your swap file" }, partTitle(1, "Give the other person your swap file"));
+      box.appendChild(fileRow("file", safeFileName(payload.bundle_file) || "Swap file for the other person", "The other person needs this file to check your swap. It holds no secret. Save a copy and send it to them as a file, not as pasted text.", btn([icon("save"), "Save a copy for the other person…"], () => saveFile("bundle"), { disabled: !H.state.token || busy, title: H.state.token ? null : KEY_LOST }), !!safeFileName(payload.bundle_file)));
       const note = fileNote("bundle");
       if (note) box.appendChild(note);
       wrap.appendChild(box);
@@ -2691,13 +2692,13 @@
     if (!isProgram() || !r || !r.key_address || r.swap_file === true || (payload.roles && payload.roles.bob) || isBoardRun(payload, "bob")) return null;
     const own = payload.program && typeof payload.program.own_noid === "string" && payload.program.own_noid ? payload.program.own_noid : null;
     const busy = !!(noteOf("invitation") && noteOf("invitation").busy);
-    const box = H.el("section", { class: "spend-box invitation-box sc-part", "aria-label": "Send Alice an invitation" }, partTitle(1, "Send Alice an invitation"));
-    box.appendChild(H.el("p", { class: "plain", text: "The invitation holds your terms and your two addresses, so Alice does not type them. It holds no secret. Send it to Alice as a file." }));
+    const box = H.el("section", { class: "spend-box invitation-box sc-part", "aria-label": "Send the other person an invitation" }, partTitle(1, "Send the other person an invitation"));
+    box.appendChild(H.el("p", { class: "plain", text: "The invitation holds your terms and your two addresses, so the other person does not type them. It holds no secret. Send it to them as a file." }));
     if (own) box.appendChild(H.el("div", {}, H.el("div", { class: "label", text: "Your Parano1d address (the NOID comes here)" }), H.el("div", { class: "row" }, H.copyButton(own, "your Parano1d address", own))));
     box.appendChild(H.el("div", {}, H.el("div", { class: "label", text: "This swap's Ethereum key (the sender of your lock)" }), H.el("div", { class: "row" }, H.copyButton(r.key_address, "this swap's Ethereum key address", r.key_address)), H.el("p", { class: "dim", text: "Do not send coins to it yet: the deposit box shows when the swap is ready." })));
     // under Details, while the stage card holds the two files (opts.card), the box keeps the addresses and the warning and has no button of its own
     if (!(opts && opts.card)) {
-      box.appendChild(H.el("div", { class: "row" }, btn([icon("save"), "Save an invitation for Alice…"], () => saveFile("invitation"), { primary: true, disabled: !H.state.token || busy, title: H.state.token ? null : KEY_LOST }), btn([icon("copy"), "Copy invitation code"], () => copyInviteCode(), { disabled: !H.state.token || busy, title: H.state.token ? null : KEY_LOST })));
+      box.appendChild(H.el("div", { class: "row" }, btn([icon("save"), "Save an invitation for the other person…"], () => saveFile("invitation"), { primary: true, disabled: !H.state.token || busy, title: H.state.token ? null : KEY_LOST }), btn([icon("copy"), "Copy invitation code"], () => copyInviteCode(), { disabled: !H.state.token || busy, title: H.state.token ? null : KEY_LOST })));
       const note = fileNote("invitation");
       if (note) box.appendChild(note);
     }
@@ -2743,7 +2744,7 @@
       }
       if (!copied) copied = legacyCopy(code);
       ui.file = copied
-        ? { swap: H.state.swap || "", kind: "invitation", busy: false, ok: true, text: "Copied invitation code. Send it to Alice." }
+        ? { swap: H.state.swap || "", kind: "invitation", busy: false, ok: true, text: "Copied invitation code. Send it to the other person." }
         : { swap: H.state.swap || "", kind: "invitation", busy: false, ok: true, error: true, text: "Copy failed: select the code and copy it by hand.", code };
       if (copied && H.toast) H.toast("Copied invitation code");
     } else {

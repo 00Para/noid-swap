@@ -107,13 +107,14 @@ test("tags: the top bar says Ethereum mainnet with the inverted tag and Ethereum
   assert.equal(page.byId("pg-bar").all((n) => has(n, "tag") && has(n, "real")).length, 0);
 });
 
-test("idle mainnet check: the top bar says Mainnet: not checked in quiet words (no alarm colour); a real fault still shows as before", async () => {
+test("idle Ethereum check: the top bar says Ethereum: not checked in quiet words (no alarm colour), never a chip called Mainnet; a real fault still shows as before", async () => {
   const node = { noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: { state: "idle" } };
   let page = await listPage(progFor({ node, network: "mainnet" }));
   const chips = page.byId("pg-bar").all((n) => has(n, "chip"));
   const idle = chips.find((c) => /not checked/.test(textOf(c)));
   assert.ok(idle, "a chip that says not checked");
-  assert.equal(textOf(idle).trim(), "Mainnet: not checked");
+  assert.equal(textOf(idle).trim(), "Ethereum: not checked");
+  assert.equal(chips.filter((c) => /^Mainnet/.test(textOf(c).trim())).length, 0, "no chip is named Mainnet: a chip names a chain");
   assert.ok(!has(idle, "danger") && !has(idle, "attn") && !has(idle, "ok"), idle.className);
   const w = page.window.NoidProgram.nodeWords(node);
   assert.deepEqual(plain({ state: w.eth.state, word: w.eth.word, level: w.eth.level }), { state: "idle", word: "not checked", level: "quiet" });
@@ -172,13 +173,13 @@ test("numbers: the worked example of the spec for Alice and for Bob, exact in th
   assert.equal(a.get, "You get about 0.399734 ETH after network fees.");
   assert.equal(a.fee, "Network fees, about: 0.000266465 ETH on Ethereum, 0.009 NOID on Parano1d (0.07 % of what you swap). At most 0.0013 ETH at your fee cap of 1 gwei.");
   assert.equal(a.usual, "Usually about 50 minutes once both deposits are in.");
-  assert.equal(a.back, "If Bob never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0.0206 NOID in fees.");
+  assert.equal(a.back, "If the other person never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0.0206 NOID in fees.");
   assert.equal(a.loud, null);
   assert.equal(a.cap_below, null);
   const b = LINES(page, { role: "bob", noid: "2000", eth: "0.4" });
   assert.equal(b.get, "You get 1,999.9942 NOID after the Parano1d fee.");
   assert.match(b.fee, /^Network fees, about: 0\.000\d+ ETH on Ethereum, 0\.0058 NOID on Parano1d, taken from the NOID you get \(0\.06 % of what you swap\)\. At most 0\.00\d+ ETH at your fee cap of 1 gwei\.$/);
-  assert.match(b.back, /^If Alice never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock, less about 0\.000\d+ ETH in fees\.$/);
+  assert.match(b.back, /^If the other person never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock, less about 0\.000\d+ ETH in fees\.$/);
   // an uneven rate says "about" after the equals sign
   const c = LINES(page, { role: "alice", noid: "3", eth: "0.001" });
   assert.deepEqual(c.rate, ["1 NOID = about 0.000333333 ETH", "1 ETH = about 3,000 NOID"]);
@@ -193,7 +194,7 @@ test("numbers: no rate, get or fee lines with an empty or zero amount (the times
     assert.equal(l.fee, null);
     assert.equal(l.loud, null);
     assert.match(l.usual, /Usually about 50 minutes/);
-    assert.match(l.back, /^If Bob never locks/);
+    assert.match(l.back, /^If the other person never locks/);
   }
 });
 
@@ -265,7 +266,7 @@ test("form: the lines are drawn under the amounts for Alice and for Bob, change 
   assert.equal(f.text("ns-get"), "You get about 0.399734 ETH after network fees.");
   assert.match(f.text("ns-fees"), /^Network fees, about: 0\.000266465 ETH on Ethereum, 0\.009 NOID on Parano1d \(0\.07 % of what you swap\)\. At most 0\.0013 ETH at your fee cap of 1 gwei\.$/);
   assert.match(f.text("ns-usual"), /Usually about 50 minutes once both deposits are in\./);
-  assert.match(f.text("ns-back"), /If Bob never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0\.0206 NOID in fees\./);
+  assert.match(f.text("ns-back"), /If the other person never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0\.0206 NOID in fees\./);
   assert.equal(f.g("ns-loud").hidden, true);
   assert.equal(f.g("ns-cap-below").hidden, true);
   // the folds hold the arithmetic and the times' note
@@ -275,7 +276,7 @@ test("form: the lines are drawn under the amounts for Alice and for Bob, change 
   await f.pickRole("bob");
   assert.match(f.text("ns-get"), /^You get 1,999\.9942 NOID after the Parano1d fee\.$/);
   assert.match(f.text("ns-fees"), /taken from the NOID you get/);
-  assert.match(f.text("ns-back"), /^If Alice never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock/);
+  assert.match(f.text("ns-back"), /^If the other person never takes the ETH: your ETH is back in your own address about 2 h 20 min after your lock/);
   await f.type("ns-eth_amount", "");
   assert.equal(f.g("ns-rate").hidden, true);
   assert.equal(f.text("ns-get"), "");
@@ -504,20 +505,35 @@ test("mainnet endpoints: the form asks for them only while the network is produc
   assert.ok(reads().length > n && reads().slice(n).every((u) => u === "/api/program?want=mainnet-fee"), "asked again after leaving and coming back");
 });
 
-test("mainnet endpoints: eth.production idle is drawn as Mainnet: not checked (quiet), a read state in the usual words, and a program without the field draws no such chip", async () => {
+test("mainnet endpoints: on a test network eth.production draws one chip named Ethereum mainnet (idle quiet, a read state in the usual words); no chip is ever just Mainnet; a program without the field draws none", async () => {
   const eth = (production) => ({ state: "ok", chain_id: 11155111, endpoints: 2, checked_at: 1, ...(production ? { production } : {}) });
   const node = (e) => ({ noid: { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 }, eth: e });
-  let page = await listPage(progFor({ node: node(eth({ state: "idle" })) }));
+  let page = await listPage(progFor({ node: node(eth({ state: "idle" })), network: "test" }));
   const chips = () => page.byId("pg-bar").all((n) => has(n, "chip")).map((c) => textOf(c).trim());
-  assert.deepEqual(chips().filter((t) => /Mainnet/.test(t)), ["Mainnet: not checked"]);
-  const idle = page.byId("pg-bar").all((n) => has(n, "chip") && /Mainnet/.test(textOf(n)))[0];
+  const mainnetChips = () => chips().filter((t) => /mainnet/i.test(t));
+  assert.deepEqual(mainnetChips(), ["Ethereum mainnet: not checked"]);
+  const idle = page.byId("pg-bar").all((n) => has(n, "chip") && /mainnet/i.test(textOf(n)))[0];
   assert.ok(!has(idle, "danger") && !has(idle, "attn") && !has(idle, "ok"), idle.className);
-  page = await listPage(progFor({ node: node(eth({ state: "ok", endpoints: 2, chain_id: 1 })) }));
-  assert.deepEqual(chips().filter((t) => /Mainnet/.test(t)), ["Mainnet: connected"]);
-  page = await listPage(progFor({ node: node(eth({ state: "unreachable", endpoints: 0, chain_id: null })) }));
-  assert.deepEqual(chips().filter((t) => /Mainnet/.test(t)), ["Mainnet: not reachable"]);
-  page = await listPage(progFor({ node: node(eth()) }));
-  assert.equal(chips().filter((t) => /Mainnet/.test(t)).length, 0);
+  page = await listPage(progFor({ node: node(eth({ state: "ok", endpoints: 2, chain_id: 1 })), network: "test" }));
+  assert.deepEqual(mainnetChips(), ["Ethereum mainnet: connected"]);
+  page = await listPage(progFor({ node: node(eth({ state: "unreachable", endpoints: 0, chain_id: null })), network: "test" }));
+  assert.deepEqual(mainnetChips(), ["Ethereum mainnet: not reachable"]);
+  page = await listPage(progFor({ node: node(eth()), network: "test" }));
+  assert.equal(mainnetChips().length, 0);
+  assert.ok(chips().every((t) => !/^Mainnet/.test(t)), "no chip is named Mainnet");
+});
+
+test("on mainnet the one Ethereum chip carries the worse of the program's own read and the mainnet endpoints' read; there is no second chip", async () => {
+  const noid = { state: "ok", tip: 1, chain_checked: true, ok_since_start: true, checked_at: 1 };
+  const eth = (state, production) => ({ state, chain_id: 1, endpoints: 2, checked_at: 1, production });
+  const bar = async (e) => {
+    const page = await listPage(progFor({ node: { noid, eth: e }, network: "mainnet" }));
+    return page.byId("pg-bar").all((n) => has(n, "chip")).map((c) => textOf(c).trim());
+  };
+  assert.ok((await bar(eth("ok", { state: "unreachable", endpoints: 0, chain_id: null }))).includes("Ethereum: not reachable"));
+  assert.ok((await bar(eth("ok", { state: "ok", endpoints: 2, chain_id: 1 }))).includes("Ethereum: connected"));
+  const idle = await bar(eth("ok", { state: "idle" }));
+  assert.ok(idle.includes("Ethereum: connected") && idle.every((t) => !/mainnet/i.test(t)), idle.join("|"));
 });
 
 test("mainnet tip: the server's field error for the tip is shown under the tip field, and the optional settings open", async () => {

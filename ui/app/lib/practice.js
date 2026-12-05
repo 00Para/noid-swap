@@ -131,10 +131,10 @@ function act(host, body, now) {
   if (e.final) throw new PracticeError(409, "The practice is over. Start again or leave.");
   if (!e.acts.includes(move)) throw new PracticeError(409, e.acts.length ? "That is not the move of this step." : "This step is not yours to take: the program does it. Wait, or skip the wait.");
   if (move === "match") {
-    if (s.role === "alice" && !s.flags.save_copy) throw new PracticeError(409, "Give Bob your swap file first: save a copy for him. He needs it to make his check line.");
+    if (s.role === "alice" && !s.flags.save_copy) throw new PracticeError(409, "Give the other person your swap file first: save a copy for them. They need it to make their check line.");
     if (body.matches !== true) throw new PracticeError(422, "Say that the lines match only when all 16 digits are the same.");
   }
-  if (move === "choose_file" && !s.flags.save_invitation) throw new PracticeError(409, "Send Alice your invitation first: save it. She needs it to make her swap file.");
+  if (move === "choose_file" && !s.flags.save_invitation) throw new PracticeError(409, "Send the other person your invitation first: save it. They need it to make their swap file.");
   if (move === "approve") {
     const need = T.statementsFor(s.role, s.asset);
     const fig = T.figFor(s.asset);
@@ -169,13 +169,13 @@ function actionOf(s, e, txt) {
   const role = s.role;
   if (e.id === "prepare") return { kind: "button", id: "prepare", label: "Prepare the swap file", primary: true };
   if (e.id === "check") {
-    const other = role === "alice" ? "Bob" : "Alice";
-    const a = { kind: "check", other, line: T.FIG.line, say: T.CHECK_SAY[role], match: { id: "match", label: `${role === "alice" ? "Bob read me his" : "Alice read me her"} line and all 16 digits match` } };
-    if (role === "alice") a.save = { id: "save_copy", label: "Save a copy for Bob…", done: s.flags.save_copy, note: "Practice: nothing is saved. A real swap saves a file that you send to Bob." };
+    const other = "the other person";
+    const a = { kind: "check", other, line: T.FIG.line, say: T.CHECK_SAY[role], match: { id: "match", label: "The other person read me their line and all 16 digits match" } };
+    if (role === "alice") a.save = { id: "save_copy", label: "Save a copy for the other person…", done: s.flags.save_copy, note: "Practice: nothing is saved. A real swap saves a file that you send to the other person." };
     return a;
   }
   if (e.id === "invitation") {
-    return { kind: "invitation", save: { id: "save_invitation", label: "Save an invitation for Alice…", done: s.flags.save_invitation, note: "Practice: nothing is saved. A real swap saves a file that you send to Alice." }, offer: { id: "post_offer", label: "Post to the offers board…", done: s.flags.post_offer, note: "Practice: nothing is posted. A real offer goes to three public relays only when you confirm it, and the relays see your IP address." }, choose: { id: "choose_file", label: "Choose Alice's file…", note: "Practice: no file is opened. Alice's file is played for you." } };
+    return { kind: "invitation", save: { id: "save_invitation", label: "Save an invitation for the other person…", done: s.flags.save_invitation, note: "Practice: nothing is saved. A real swap saves a file that you send to the other person." }, offer: { id: "post_offer", label: "Post to the offers board…", done: s.flags.post_offer, note: "Practice: nothing is posted. A real offer goes to three public relays only when you confirm it, and the relays see your IP address." }, choose: { id: "choose_file", label: "Choose the other person's file…", note: "Practice: no file is opened. The other person's file is played for you." } };
   }
   if (e.id === "approve") {
     const fig = T.figFor(s.asset);
@@ -197,7 +197,7 @@ function actionOf(s, e, txt) {
 function doneBlock(s) {
   const alice = s.role === "alice";
   const fig = T.figFor(s.asset);
-  const g = alice ? { text: "10 NOID", num: "10", tic: "NOID", on: "for Bob, on Parano1d" } : { text: fig.quote, num: fig.quote_num, tic: fig.asset, on: "paid to Alice on Ethereum" };
+  const g = alice ? { text: "10 NOID", num: "10", tic: "NOID", on: "for the other person, on Parano1d" } : { text: fig.quote, num: fig.quote_num, tic: fig.asset, on: "paid to the other person on Ethereum" };
   const r = alice ? { text: fig.quote, num: fig.quote_num, tic: fig.asset, on: "sent to your own Ethereum address" } : { text: "10 NOID", num: "10", tic: "NOID", on: "sent to your own Parano1d address" };
   return { gave: g, got: r, rows: [], note: "Practice: the amounts are made up. A real swap also lists the rate, the fees and the time here." };
 }

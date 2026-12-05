@@ -11,6 +11,13 @@ logs of every real run.
 
 Documentation: https://00para.github.io/noid-swap-docs/
 
+**What's new in 0.4.0:**
+
+- **Solana Mainnet** next to Ethereum: bridge-free **NOID ↔ SOL** and **NOID ↔ USDC** (SPL) atomic swaps, backed by an immutable Solana HTLC program (`28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW`, upgrade authority revoked, ELF verified across two independent Mainnet RPCs and pinned in the program). Allowlisted assets only; no HTLC admin key.
+- A **Solana** tab in the desktop program: create or join a swap from an invitation, with the same approvals, caps and fail-closed checks as the Ethereum side.
+- The Orderbook lists Ethereum and Solana offers and quotes.
+- Windows and macOS builds of the desktop program.
+
 **What's new in 0.3.1:** mainnet-first New swap form, multi-asset copy across ETH, USDT, and USDC, and click/render smoothness fixes.
 
 **What's new in 0.3.0:**
@@ -160,8 +167,7 @@ Full design: [`docs/protocol-design.md`](docs/protocol-design.md).
 Not a bridge, no wrapped NOID, nobody holds anybody's coins. Pairwise trades only: NOID against ETH, USDT, or USDC (allowlisted
 only via `eth/contracts/HTLCPoseidonERC20.sol`; arbitrary ERC-20 tokens and the legacy `eth/contracts/HTLCERC20.sol` are refused,
 because a token that blocks or fails a payout could publish the secret without paying, and even USDT/USDC carry Tether/Circle
-freeze/blacklist/upgrade risk), or, by design, against BTC (the Bitcoin library exists and is tested, nothing has been broadcast on
-signet). Not a market: the two people find each
+freeze/blacklist/upgrade risk), or, from version 0.4.0, against SOL or USDC on Solana (pinned program and mints only). Not a market: the two people find each
 other and agree on a price elsewhere (or via an invitation posted from the program to the public web offers board). The program does not set a price. The built-in Nostr handover board (automatic offer matching and handover inside the console) stays test-only and is refused on mainnet.
 
 ## What has run
@@ -219,7 +225,7 @@ funding to Alice's side done. These rehearsals have no log in `docs/`.
 | `eth/` | Hardhat project: `HTLC.sol` (ETH), `HTLCERC20.sol`, `HTLCPoseidon.sol` + `Poseidon2b.sol`, `scripts/live.js` (deploy, lock, claim, refund, sweep on a test network or, with `--mainnet` and a fee cap, on Ethereum), `scripts/secret.js` | 562 on Windows (2 pending: two symlink tests skip there); the Linux and macOS count was not re-taken |
 | `parano1d/` | `contracts/htlc.pruv` (`HashTimeLock`), the v2 fixed-fee variant, example params (never fund them), a Rust harness that builds, proves and verifies real calls against the vendored node code | 37 (+1 ignored benchmark); `pruv verify` passes |
 | `equiv/` | The equivalence proof: `portable/` (no_std Poseidon2b + Derive + SHA-256), `reference/` (parity with the vendored code, 100,000 inputs), `zkvm/` (RISC Zero guest and host, `equiv-prove`) | 23 + 3 + 14; receipts proved and verified |
-| `btc/` | Bitcoin HTLC as P2WSH: script, address, claim and refund builders, a minimal script checker, a signet live layer over Esplora | 91; nothing broadcast on signet yet |
+| `btc/` | Prototype library, not part of the 0.4.0 program (not shown in the desktop program, mainnet gate closed) | 91 (`node --test`) |
 | `scripts/live/` | The versioned live-run shell helpers (setup, prepare, fund, tick, watch, lock, reveal, claim, refund, recover, wallet): one script per step, nothing sent without an explicit flag | self-test 780 cases (bash 5.2, no network) |
 | `scripts/` | `setup.sh` / `setup.ps1` (build and test everything), `fetch-vendor.sh` | — |
 | `docs/protocol-design.md` | The protocol: roles, ETH and BTC flows, timeout inequalities with worked examples, the equivalence proof, the lock contract, threat model, parameters, open questions | design v1, timeouts re-derived from measurements |
@@ -258,7 +264,7 @@ Each component's `README.md` is the source of truth for that component.
   template for a swap; one fresh secret per swap, sealed, never on a command line; `max_fee` at least 5,800 μNOID; the NOID claim
   must be *final* before the deadline.
 - **Still to run:** a swap between two separate people, the program on Ethereum mainnet, the abort paths on mainnet, the
-  stock-wallet variant, contract version 2, a close at a chosen fee and a conflicting close, the Bitcoin leg on signet. The
+  stock-wallet variant, contract version 2, a close at a chosen fee and a conflicting close. The
   two-node check ran live in runs 12 and 20; the hostile-counterparty groups L1 to L6 ran as runs 15 to 20.
 - Commit hashes quoted in the documents (review fix-status tables, `TASKS.md`) refer to the private development history and will
   not resolve in this repository.

@@ -138,7 +138,7 @@ test("the main view draws the two locks at the Swap stage once a lock is seen on
   assert.equal(mainPic(deposit).children.length, 0);
   // Bob with the deposit seen and no lock on either chain: the Swap stage, both tracks "not locked yet": not drawn on the main view, while Details has the picture
   const none = await bob("received");
-  assert.equal(squash(none.text("pg-headline")), "Waiting for Alice's funding");
+  assert.equal(squash(none.text("pg-headline")), "Waiting for the other person's funding");
   assert.equal(mainPic(none).hidden, true);
   assert.equal(mainPic(none).children.length, 0);
 });

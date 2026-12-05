@@ -11,12 +11,14 @@
 //! which also reaches `https://`), and `record::RecordingRpc` (wraps any of them and
 //! writes what was exchanged as a fixture file that `FixtureRpc` replays).
 
+pub mod btc;
 pub mod eth;
 pub mod exec;
 pub mod http;
 pub mod parano1d;
 pub mod producers;
 pub mod record;
+pub mod sol;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -286,9 +288,41 @@ impl FixtureRpc {
         self.queues.lock().unwrap().get(method).map_or(0, VecDeque::len)
     }
 
+    fn params_match(rec: &RecordedCall, expected: &Value, params: &Value) -> bool {
+        if expected == params {
+            return true;
+        }
+        // `paranoid_getSlotHintsSalted` pins `[count, recipient_32B_hex + random_salt_16B_hex]`.
+        // During replay, random salt bytes differ across runs, so verify exact `count` and the
+        // 32-byte recipient prefix (first 64 hex chars) while keeping strict equality everywhere else.
+        if rec.method == "paranoid_getSlotHintsSalted" {
+            if let (Some(exp_arr), Some(got_arr)) = (expected.as_array(), params.as_array()) {
+                if exp_arr.len() == 2 && got_arr.len() == 2 && exp_arr[0] == got_arr[0] {
+                    if let (Some(exp_s), Some(got_s)) = (exp_arr[1].as_str(), got_arr[1].as_str()) {
+                        let exp_hex = exp_s
+                            .strip_prefix("0x")
+                            .or_else(|| exp_s.strip_prefix("0X"))
+                            .unwrap_or(exp_s);
+                        let got_hex = got_s
+                            .strip_prefix("0x")
+                            .or_else(|| got_s.strip_prefix("0X"))
+                            .unwrap_or(got_s);
+                        if exp_hex.len() == 96
+                            && got_hex.len() == 96
+                            && exp_hex[..64].eq_ignore_ascii_case(&got_hex[..64])
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn serve(&self, rec: &RecordedCall, params: &Value) -> Result<Value, RpcError> {
         if let Some(expected) = &rec.params {
-            if expected != params {
+            if !Self::params_match(rec, expected, params) {
                 return Err(RpcError::Fixture(format!(
                     "{}: {} called with params {} but the fixture recorded {}",
                     self.name, rec.method, params, expected

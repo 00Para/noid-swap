@@ -42,16 +42,16 @@ test("Alice's ticket: until the ETH sweep is done it says 'In this swap's key, s
   assert.equal(get.mark, false, "no mark of done");
   assert.notEqual(get.line, "settled", "not the done colour");
   assert.equal(give.words, "Taken by Bob");
-  assert.doesNotMatch(squash(textOf(tkOf(settled))), /Paid to you|Bob can take it/);
+  assert.doesNotMatch(squash(textOf(tkOf(settled))), /Paid to you|The other person can take it/);
 });
 
 test("viewmodel: the two new notes of the legs only with the facts that make them true", () => {
   const V = require("../lib/viewmodel");
   const done = { phase: { id: "done" }, finished: true, leftover: false, coins_at_contract: { known: true, count: 0, instances: [] } };
   assert.equal(V.legsFor(done, "alice").give.words, "Taken by Bob");
-  assert.equal(V.legsFor({ ...done, finished: false }, "alice").give.words, "Bob can take it");
-  assert.equal(V.legsFor({ ...done, leftover: true }, "alice").give.words, "Bob can take it");
-  assert.equal(V.legsFor({ ...done, coins_at_contract: { known: false, count: null, instances: [] } }, "alice").give.words, "Bob can take it");
+  assert.equal(V.legsFor({ ...done, finished: false }, "alice").give.words, "The other person can take it");
+  assert.equal(V.legsFor({ ...done, leftover: true }, "alice").give.words, "The other person can take it");
+  assert.equal(V.legsFor({ ...done, coins_at_contract: { known: false, count: null, instances: [] } }, "alice").give.words, "The other person can take it");
   assert.equal(V.legsFor(done, "alice").get.words, "Paid to you");
   assert.equal(V.legsFor(done, "alice", { sweep_pending: true }).get.words, "In this swap's key, sending to you");
   assert.equal(V.legsFor(done, "bob", { sweep_pending: true }).get.words, "Paid to you", "Bob's NOID is paid straight to his address");

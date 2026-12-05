@@ -1125,18 +1125,18 @@
   // States: none, sent, pending, final, secret_public, closing, closed, released (back with its owner), unknown. A phase that is not in the table gives "unknown" for both legs.
   const LEG_WORDS = {
     alice: {
-      created: [["In your own wallet", "Nothing is locked yet."], ["With Bob", null]],
-      funding_submitted: [["Being locked", "The funding may have been sent. The next readings show it."], ["With Bob", null]],
-      funded: [["Locked, not final yet", "Waiting until it is final."], ["With Bob", null]],
-      funding_final: [["Locked in the swap contract", "@back_d"], ["Bob has not locked yet", null]],
-      lock_seen: [["Locked in the swap contract", "@back_d"], ["Locked by Bob, not final yet", "Waiting until Ethereum finalizes it."]],
-      lock_final: [["Locked in the swap contract", "@back_d"], ["Locked by Bob, final", "@reveal_by"]],
-      reveal_submitted: [["Bob can take it", "The secret is revealed."], ["Your reveal was sent", "Waiting for it to be mined."]],
-      revealed: [["Bob can take it", "The secret is revealed."], ["Paid to you, not final yet", "Waiting until Ethereum finalizes it."]],
-      done: [["Bob can take it", "The secret is revealed."], ["Paid to you", null]],
-      refund_submitted: [["Coming back to you", "The recovery was sent. Waiting for it to be mined."], ["Stayed with Bob", null]],
-      refund_included: [["Coming back to you", "The recovery is in a block. Waiting until it is final."], ["Stayed with Bob", null]],
-      refunded: [["Back with you", "In this swap's wallet, then your own address."], ["Stayed with Bob", null]],
+      created: [["In your own wallet", "Nothing is locked yet."], ["With the other person", null]],
+      funding_submitted: [["Being locked", "The funding may have been sent. The next readings show it."], ["With the other person", null]],
+      funded: [["Locked, not final yet", "Waiting until it is final."], ["With the other person", null]],
+      funding_final: [["Locked in the swap contract", "@back_d"], ["The other person has not locked yet", null]],
+      lock_seen: [["Locked in the swap contract", "@back_d"], ["Locked by the other person, not final yet", "Waiting until Ethereum finalizes it."]],
+      lock_final: [["Locked in the swap contract", "@back_d"], ["Locked by the other person, final", "@reveal_by"]],
+      reveal_submitted: [["The other person can take it", "The secret is revealed."], ["Your reveal was sent", "Waiting for it to be mined."]],
+      revealed: [["The other person can take it", "The secret is revealed."], ["Paid to you, not final yet", "Waiting until Ethereum finalizes it."]],
+      done: [["The other person can take it", "The secret is revealed."], ["Paid to you", null]],
+      refund_submitted: [["Coming back to you", "The recovery was sent. Waiting for it to be mined."], ["Stayed with the other person", null]],
+      refund_included: [["Coming back to you", "The recovery is in a block. Waiting until it is final."], ["Stayed with the other person", null]],
+      refunded: [["Back with you", "In this swap's wallet, then your own address."], ["Stayed with the other person", null]],
     },
     bob: {
       received: [["In your own wallet", "Nothing is locked yet."], ["With Alice", null]],
@@ -1148,9 +1148,9 @@
       claim_submitted: [["Taken by Alice", "She revealed the secret on Ethereum."], ["Being collected for you", "Your claim was sent. Waiting for it to be mined."]],
       claim_included: [["Taken by Alice", "She revealed the secret on Ethereum."], ["Being paid to you", "Your claim is mined. Waiting until it is final."]],
       done: [["Taken by Alice", null], ["Paid to you", null]],
-      refund_submitted: [["Coming back to you", "The refund was sent. Waiting for it to be mined."], ["Stays with Alice", "@alice_back"]],
-      refund_mined: [["Coming back to you", "The refund is mined, not final yet."], ["Stays with Alice", "@alice_back"]],
-      refunded: [["Back with you", "In this swap's key, then your own address."], ["Stays with Alice", null]],
+      refund_submitted: [["Coming back to you", "The refund was sent. Waiting for it to be mined."], ["Stays with the other person", "@alice_back"]],
+      refund_mined: [["Coming back to you", "The refund is mined, not final yet."], ["Stays with the other person", "@alice_back"]],
+      refunded: [["Back with you", "In this swap's key, then your own address."], ["Stays with the other person", null]],
     },
   };
   // the refund phases are not in TRACK_STATE: the leg that comes back, and the leg that never moved (the first is the one the person gives)
@@ -1182,7 +1182,7 @@
     // calming note "comes back to you" is never drawn; what the ETH leg is cannot be told from here
     if (r === "alice" && view.secret_may_be_public === true && (id === "lock_seen" || id === "lock_final")) {
       return {
-        give: { coin: coins[0], symbol: syms[0], state: "secret_public", words: "Bob can take it", note: "The secret may already be public. If you stop now you can lose both legs." },
+        give: { coin: coins[0], symbol: syms[0], state: "secret_public", words: "The other person can take it", note: "The secret may already be public. If you stop now you can lose both legs." },
         get: { coin: coins[1], symbol: syms[1], ...UNKNOWN_LEG },
         public: true,
         maybe: true,
@@ -1194,7 +1194,7 @@
       if (n === null) return null;
       // the time is the card's own "back by about" (the deadline plus the blocks of the recovery); without it the note says "the deadline" and no time is invented
       if (n === "@back_d") return about("alice_back") ? `If the swap stops, it is back by ${about("alice_back")}.` : "Comes back to you after the deadline if the swap stops.";
-      if (n === "@alice_back") return `Alice can take it back after ${about("d") || "the deadline"}.`;
+      if (n === "@alice_back") return `The other person can take it back after ${about("d") || "the deadline"}.`;
       if (n === "@bob_back") return about("bob_back") ? `If she does not reveal, it is back by ${about("bob_back")}.` : "Comes back to you after the deadline if she does not reveal.";
       if (n === "@reveal_by") {
         const t = about("reveal_start_by") || about("reveal_cutoff");

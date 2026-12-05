@@ -47,7 +47,7 @@ test("the form, Alice's wallet run: no address the tool makes, both payouts, wri
   assert.match(text, new RegExp(`^NOID_PAYOUT='${NOID1}'$`, "m"));
   assert.match(text, new RegExp(`^ETH_PAYOUT='${CHECKSUMMED}'$`, "m"));
   assert.doesNotMatch(text, /^ALICE_NOID=|^ALICE_ETH=/m, "the tool makes those addresses; they are written by wallet-setup.sh, never here");
-  assert.match(text, /^BOB_ETH=/m, "Bob's Ethereum address is a term Alice states");
+  assert.match(text, /^BOB_ETH=/m, "Other person's Ethereum address is a term Alice states");
   assert.match(text, /^BOB_NOID=/m);
   // the addresses the tool makes must be left empty
   for (const k of ["alice_noid", "alice_eth"]) {
@@ -87,8 +87,8 @@ test("rule 2: the payout addresses are checked (a Parano1d checksum, an Ethereum
     assert.ok(r.errors.eth_payout, JSON.stringify(bad));
   }
   assert.match(validateForm({ ...WALLET_ALICE, eth_payout: ETH("c") }, CTX).errors.eth_payout, /contract/);
-  assert.match(validateForm({ ...WALLET_ALICE, eth_payout: ETH("b") }, CTX).errors.eth_payout, /Bob/);
-  assert.match(validateForm({ ...WALLET_ALICE, noid_payout: NOID2 }, CTX).errors.noid_payout, /Bob/);
+  assert.match(validateForm({ ...WALLET_ALICE, eth_payout: ETH("b") }, CTX).errors.eth_payout, /other person/);
+  assert.match(validateForm({ ...WALLET_ALICE, noid_payout: NOID2 }, CTX).errors.noid_payout, /other person/);
   assert.equal(validateForm({ ...WALLET_ALICE, eth_payout: CHECKSUMMED.toLowerCase() }, CTX).ok, true, "all lower case needs no checksum");
   assert.equal(validateForm({ ...WALLET_BOB, eth_payout: "" }, CTX).errors.eth_payout.startsWith("required"), true);
   // a classic run takes no payout

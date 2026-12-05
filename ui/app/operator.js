@@ -1358,7 +1358,7 @@
 
   // What this page shows and never shows: in program mode it is the foot of the list and the forms, and inside the "Details" fold on a swap's page.
   const PROGRAM_BACKUP = "Save a backup of this swap and keep your recovery code: together they bring the swap back on another computer. The backup file alone is not enough.";
-  const PROGRAM_NOTE = "This page shows what the program reads from a swap's run folder and from the chains. It never shows a secret, a key, a passphrase or a recovery code: those are shown and typed only in the program's own windows. Everything that moves coins needs a dry run, the engine's decision and a typed confirmation, and every action is written to the swap's audit log.";
+  const PROGRAM_NOTE = "This page shows what the program reads from your swaps and from the chains. It never shows a secret, a key, a passphrase or a recovery code: those appear only in the program's own windows. Everything that moves coins is previewed first and needs your confirmation, and every action is written to the swap's log.";
 
   // ------------------------------------------------------------ program mode: screens
   function renderProgramStartScreen() {
@@ -1475,6 +1475,16 @@
         await leavePractice();
         await load(true);
         heading();
+      },
+      // after the practice: the two ways into a real swap. They only open screens; the practice ends as it does on any way out.
+      newSwap: async () => {
+        await goScreen("new");
+        heading();
+      },
+      offers: async () => {
+        await goScreen("list");
+        const t = $("orderbook-toggle");
+        if (t) t.click();
       },
     };
   }
@@ -2109,6 +2119,39 @@
       state.roleChosen = true;
     }
     if (window.NoidBoard) window.NoidBoard.init({ el, nowS, clock, hm: (u) => (typeof u === "number" ? new Date(u * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "—"), fmtDur, state, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
+    if (window.NoidOrderbookPanel) {
+      const obRoot = $("ob-root");
+      const obToggle = $("orderbook-toggle");
+      if (obRoot && obToggle) {
+        // "Take this offer" exists only in the program, where New swap does: the Offers screen closes, New swap opens, and the poster's invitation is read as a pasted code would be
+        let obPanel = null;
+        const takeOffer = async (code) => {
+          if (!state.program || !window.NoidProgram) return { ok: false, error: "Copy the invitation and paste it into New swap." };
+          const ns = state.program.new_swap_allowed || { ok: false };
+          if (!ns.ok) return { ok: false, error: ns.why ? String(ns.why) : "A new swap cannot be made right now." };
+          if (obPanel && typeof obPanel.close === "function") obPanel.close();
+          await goScreen("new");
+          if (state.screen !== "new" || !state.pgForm || typeof state.pgForm.useInvitationCode !== "function") return { ok: false, error: "New swap did not open. Copy the invitation and paste it there." };
+          const how = await state.pgForm.useInvitationCode(code);
+          // a Solana or Bitcoin code opens that chain's own screen over the page: the page under it is the list, not an empty New swap
+          if (how === "solana" || how === "bitcoin") await goScreen("list");
+          return { ok: true };
+        };
+        // "Post an offer" is the home screen's button: New swap on the offer side, from which the swap's card posts the offer (with its invitation, so anyone can take it, and to the public board)
+        const postOffer = async () => {
+          if (!state.program || !window.NoidProgram) return { ok: false, error: "Use Post an offer on the Your swaps screen." };
+          if (!state.token) return { ok: false, error: "This page lost its key (a reload drops it). Close this window and open the program again." };
+          const ns = state.program.new_swap_allowed || { ok: false };
+          if (!ns.ok) return { ok: false, error: ns.why ? String(ns.why) : "A new swap cannot be made right now." };
+          if (obPanel && typeof obPanel.close === "function") obPanel.close();
+          await goScreen("new", { offer: true });
+          return { ok: true };
+        };
+        obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer });
+      }
+    }
+    if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph });
+    if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
       const foot = $("foot-note");

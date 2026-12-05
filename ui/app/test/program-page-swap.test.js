@@ -75,8 +75,8 @@ test("Alice's first screen: a clean wallet step moves the next step to Prepare; 
   assert.match(squash(prepared.text("next-action")), /The swap is made done/);
   // the swap file is made and the lines are not compared yet: the stage card holds the file for Bob and the check line (today's page below it keeps the rest)
   const box = squash(prepared.text("pg-card"));
-  assert.match(box, /Send Bob your file, then compare check lines/);
-  assert.match(box, /Give Bob your swap file/);
+  assert.match(box, /Send the other person your file, then compare check lines/);
+  assert.match(box, /Give the other person your swap file/);
   assert.match(box, /Your check line 0123 4567 89ab cdef/, "from the step's own result: four groups of four");
   assert.doesNotMatch(box, /bundle check: 0123456789abcdef ok/);
 });
@@ -85,11 +85,11 @@ test("Bob's first screen: his Ethereum key by itself, then choose and check Alic
   const page = await openSwap(F.SWAP_B, (r) => F.runPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-bob")], wallet: { roles: { alice: {}, bob: { swap_file: false, addresses_file: true, status: null } } } }));
   const t = squash(page.text("start"));
   assert.ok(!t.includes("Make this swap's own Ethereum key"), "the list of steps is not drawn again under Details: the stage card holds the step");
-  assert.match(squash(page.text("pg-card")), /Send Alice your invitation/);
+  assert.match(squash(page.text("pg-card")), /Send the other person your invitation/);
   assert.doesNotMatch(t, /Start the watch|Deposit the ETH|Set up/);
   assert.match(squash(page.text("next-action")), /Choose and check Alice's file Step 2 of 2, your step/);
-  assert.equal(btnWith(page.byId("pg-details"), "Choose Alice's file…"), null, "the stage card holds the button, not Details");
-  await btnWith(page.byId("pg-card"), "Choose Alice's file…").click();
+  assert.equal(btnWith(page.byId("pg-details"), "Choose the other person's file…"), null, "the stage card holds the button, not Details");
+  await btnWith(page.byId("pg-card"), "Choose the other person's file…").click();
   await page.flush();
   assert.deepEqual(page.posted[0], ["/api/action", { id: "join", swap: F.SWAP_B }], "no path, no file name in the request: the program's dialog decides");
 });
@@ -103,7 +103,7 @@ test("Bob after a clean check: the printed terms and his check line in groups of
   assert.match(t, /Alice's file accepted/);
   assert.match(t, /Your check line 0123 4567 89ab cdef/);
   assert.match(t, /the NOID amount 5000000 micro-NOID \(5 NOID\)/);
-  assert.match(t, /Read it to Alice over a call or another channel/);
+  assert.match(t, /Read it to the other person over a call or another channel/);
   assert.equal(page.byId("start").all((n) => n.attrs.id === "cl-match").length + page.byId("pg-card").all((n) => n.attrs.id === "cl-match").length, 0);
 });
 

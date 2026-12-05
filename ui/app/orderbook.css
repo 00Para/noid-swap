@@ -1,0 +1,702 @@
+/* noid-swap operator console: two-sided orderbook panel (orderbook-panel.js).
+   Design tokens, typography (Inter, Space Grotesk, JetBrains Mono), and base rules come from operator.css.
+   Strictly scoped under `.ob`; zero external URLs; zero inline styling rules. */
+
+.ob {
+  --sol: #b59bff;
+  --sol-bg: #17122a;
+  --sol-rule: #44347a;
+  --btc: #f7931a;
+  --btc-bg: #261a0b;
+  --btc-rule: #7a4b10;
+  margin: var(--s5) 0 var(--s6);
+  padding: var(--s5);
+  background: var(--panel);
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-panel);
+  display: grid;
+  gap: var(--s4);
+  min-width: 0;
+}
+
+.ob * {
+  min-width: 0;
+}
+
+.ob-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding-bottom: var(--s3);
+  border-bottom: 1px solid var(--rule);
+}
+
+.ob-title-group {
+  display: grid;
+  gap: var(--s1);
+}
+
+.ob-title {
+  font-family: var(--display);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.ob-subtitle {
+  font-size: 13px;
+  color: var(--quiet);
+}
+
+.ob-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+/* ---- Side Tabs & Filter Bar ---- */
+.ob-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--s3) var(--s4);
+}
+
+.ob-tabs {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+  background: var(--bg);
+  gap: 2px;
+}
+
+.ob-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  min-height: 34px;
+  padding: 0 var(--s3);
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--quiet);
+  font: 500 13px var(--sans);
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.ob-tab:hover {
+  color: var(--text);
+}
+
+.ob-tab[aria-selected="true"] {
+  background: var(--raise);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--rule-2);
+}
+
+.ob-tab[data-ob-tab="buy-noid"][aria-selected="true"] {
+  color: var(--safe);
+  box-shadow: inset 0 0 0 1px var(--safe-rule);
+}
+
+.ob-tab[data-ob-tab="sell-noid"][aria-selected="true"] {
+  color: var(--due);
+  box-shadow: inset 0 0 0 1px var(--due-rule);
+}
+
+.ob-tab-count {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--faint);
+  border: 1px solid var(--rule);
+}
+
+.ob-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s2) var(--s3);
+}
+
+.ob-filter-field {
+  display: grid;
+  gap: 4px;
+}
+
+.ob-filter-field label {
+  font-size: 12px;
+  color: var(--faint);
+  font-weight: 500;
+}
+
+.ob-filter-field select {
+  min-height: 36px;
+  min-width: 116px;
+  font-size: 13px;
+}
+
+/* ---- Maker Status Banner ---- */
+.ob-maker {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  background: var(--bg);
+  border: 1px solid var(--rule-2);
+  border-left: 5px solid var(--rule-2);
+  border-radius: 0 var(--r-ctl) var(--r-ctl) 0;
+}
+
+.ob-maker.is-live {
+  border-left-color: var(--safe);
+}
+
+.ob-maker.is-simulated {
+  border-left-color: var(--due);
+}
+
+.ob-maker.is-halted {
+  border-left-color: var(--alarm);
+  background: var(--alarm-bg);
+  border-color: var(--alarm-rule);
+}
+
+.ob-maker-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2) var(--s4);
+}
+
+.ob-maker-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.ob-maker-title {
+  font-family: var(--display);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ob-maker-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  font-size: 12.5px;
+  color: var(--quiet);
+  font-family: var(--mono);
+}
+
+.ob-halt-list {
+  display: grid;
+  gap: 4px;
+  padding-top: var(--s1);
+  border-top: 1px solid var(--alarm-rule);
+}
+
+.ob-halt-item {
+  font-size: 12.5px;
+  color: var(--alarm);
+  overflow-wrap: anywhere;
+}
+
+.ob-maker-quotes {
+  padding-top: var(--s2);
+  border-top: 1px solid var(--rule);
+  display: grid;
+  gap: var(--s2);
+}
+
+.ob-sats-hint {
+  display: block;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+/* ---- Badges & Chips ---- */
+.ob-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 var(--s2);
+  border-radius: 4px;
+  border: 1px solid var(--rule-2);
+  background: var(--raise);
+  color: var(--quiet);
+  font: 600 11.5px/1 var(--sans);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.ob-badge.buy,
+.ob-badge.sell {
+  border-radius: 999px;
+  padding: 0 var(--s3);
+}
+
+.ob-badge.buy {
+  color: var(--safe);
+  background: var(--safe-bg);
+  border-color: var(--safe-rule);
+}
+
+.ob-badge.sell {
+  color: var(--due);
+  background: var(--due-bg);
+  border-color: var(--due-rule);
+}
+
+.ob-badge.live {
+  color: var(--safe);
+  background: var(--safe-bg);
+  border-color: var(--safe-rule);
+}
+
+.ob-badge.dry-run {
+  color: var(--quiet);
+  background: var(--raise);
+  border-color: var(--rule-2);
+}
+
+.ob-badge.simulated,
+.ob-badge.stale,
+.ob-badge.warn {
+  color: var(--due);
+  background: var(--due-bg);
+  border-color: var(--due-rule);
+}
+
+.ob-badge.halted,
+.ob-badge.danger {
+  color: var(--alarm);
+  background: var(--alarm-bg);
+  border-color: var(--alarm-rule);
+}
+
+.ob-badge.source-maker {
+  color: var(--noid);
+  background: var(--bg);
+  border-color: var(--rule-2);
+}
+
+.ob-badge.source-board {
+  color: var(--quiet);
+  background: var(--bg);
+  border-color: var(--rule);
+}
+
+.ob-badge.asset-eth {
+  color: var(--eth);
+  border-color: var(--rule-2);
+}
+
+.ob-badge.asset-usdt {
+  color: var(--usdt);
+  background: var(--usdt-bg);
+  border-color: var(--usdt-rule);
+}
+
+.ob-badge.asset-usdc {
+  color: var(--usdc);
+  background: var(--usdc-bg);
+  border-color: var(--usdc-rule);
+}
+
+.ob-badge.asset-sol {
+  color: var(--sol);
+  background: var(--sol-bg);
+  border-color: var(--sol-rule);
+}
+
+.ob-badge.asset-btc {
+  color: var(--btc);
+  background: var(--btc-bg);
+  border-color: var(--btc-rule);
+}
+
+.ob-freeze-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font: 500 11px/1 var(--sans);
+  white-space: nowrap;
+}
+
+.ob-c-noid {
+  color: var(--noid);
+}
+
+.ob-c-eth {
+  color: var(--eth);
+}
+
+.ob-c-usdt {
+  color: var(--usdt);
+}
+
+.ob-c-usdc {
+  color: var(--usdc);
+}
+
+.ob-c-sol {
+  color: var(--sol);
+}
+
+.ob-c-btc {
+  color: var(--btc);
+}
+
+/* ---- Alerts & Summary Strip ---- */
+.ob-alert {
+  padding: var(--s3) var(--s4);
+  background: var(--alarm-bg);
+  border: 1px solid var(--alarm-rule);
+  border-left: 5px solid var(--alarm);
+  border-radius: 0 var(--r-ctl) var(--r-ctl) 0;
+  color: var(--text);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.ob-notice {
+  padding: var(--s3) var(--s4);
+  background: var(--due-bg);
+  border: 1px solid var(--due-rule);
+  border-left: 5px solid var(--due);
+  border-radius: 0 var(--r-ctl) var(--r-ctl) 0;
+  color: var(--text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.ob-status-ok {
+  padding: var(--s3) var(--s4);
+  background: var(--safe-bg);
+  border: 1px solid var(--safe-rule);
+  border-left: 5px solid var(--safe);
+  border-radius: 0 var(--r-ctl) var(--r-ctl) 0;
+  color: var(--text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.ob-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  font-size: 12.5px;
+  color: var(--quiet);
+}
+
+.ob-summary-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--s1);
+  padding: 5px var(--s3);
+  background: var(--bg);
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+}
+
+.ob-summary-val {
+  color: var(--text);
+  font-family: var(--mono);
+  font-weight: 500;
+}
+
+.ob-warnings {
+  display: grid;
+  gap: var(--s2);
+}
+
+/* ---- Two-Sided Orderbook Tables ---- */
+.ob-grid {
+  display: grid;
+  gap: var(--s4);
+}
+
+/* Side by side only when each table has room for its price and action columns. */
+@media (min-width: 1500px) {
+  .ob-grid.two-col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* The card heading already says Buy or Sell: the Side column is only a repeat there. */
+.ob-side-card .ob-table th:first-child,
+.ob-side-card .ob-table td:first-child {
+  display: none;
+}
+
+.ob-side-card {
+  background: var(--bg);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-panel);
+  overflow: hidden;
+  display: grid;
+  align-content: start;
+}
+
+.ob-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  background: var(--raise);
+  border-bottom: 1px solid var(--rule);
+}
+
+.ob-side-head h3 {
+  font-family: var(--display);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ob-side-head.buy {
+  box-shadow: inset 3px 0 0 var(--safe);
+}
+
+.ob-side-head.sell {
+  box-shadow: inset 3px 0 0 var(--due);
+}
+
+.ob-side-head.buy h3 {
+  color: var(--safe);
+}
+
+.ob-side-head.sell h3 {
+  color: var(--due);
+}
+
+.ob-side-total {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+.ob-table-wrap {
+  overflow-x: auto;
+  width: 100%;
+}
+
+.ob-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.ob-table th {
+  text-align: left;
+  padding: var(--s2) var(--s3);
+  font: 500 11.5px/1.2 var(--sans);
+  color: var(--faint);
+  border-bottom: 1px solid var(--rule);
+  white-space: nowrap;
+}
+
+.ob-table td {
+  padding: var(--s3);
+  border-bottom: 1px solid var(--rule);
+  vertical-align: middle;
+}
+
+.ob-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.ob-table tbody tr:hover {
+  background: var(--panel);
+}
+
+.ob-cell-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ob-cell-mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.ob-note-line {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--quiet);
+  overflow-wrap: anywhere;
+  max-width: 34ch;
+}
+
+.ob-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ob-empty {
+  padding: var(--s5) var(--s4);
+  color: var(--faint);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* ---- Post Offer Drawer & Preview ---- */
+.ob-drawer {
+  padding: var(--s4);
+  background: var(--bg);
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-panel);
+  display: grid;
+  gap: var(--s4);
+}
+
+.ob-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+
+.ob-drawer-head h3 {
+  font-family: var(--display);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ob-form-grid {
+  display: grid;
+  gap: var(--s3);
+}
+
+@media (min-width: 720px) {
+  .ob-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ob-form-grid .ob-span-2 {
+    grid-column: 1 / -1;
+  }
+}
+
+.ob-field {
+  display: grid;
+  gap: 5px;
+}
+
+.ob-field label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--quiet);
+}
+
+.ob-field-hint {
+  font-size: 12px;
+  color: var(--faint);
+}
+
+.ob-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2) var(--s3);
+}
+
+.ob-preview {
+  padding: var(--s4);
+  background: var(--panel);
+  border: 1px solid var(--due-rule);
+  border-left: 5px solid var(--due);
+  border-radius: 0 var(--r-ctl) var(--r-ctl) 0;
+  display: grid;
+  gap: var(--s3);
+}
+
+.ob-preview h4 {
+  font-family: var(--display);
+  font-size: 14px;
+  color: var(--due);
+}
+
+.ob-preview-kv {
+  display: grid;
+  gap: var(--s2);
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+}
+
+.ob-preview-kv dt {
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
+.ob-preview-kv dd {
+  margin: 2px 0 0;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* ---- Session Posted Orders ---- */
+.ob-posted {
+  padding: var(--s3) var(--s4);
+  background: var(--bg);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-ctl);
+  display: grid;
+  gap: var(--s2);
+}
+
+.ob-posted h3 {
+  font-family: var(--display);
+  font-size: 13.5px;
+  color: var(--quiet);
+}
+
+.ob-posted-list {
+  display: grid;
+  gap: var(--s2);
+}
+
+.ob-posted-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2) var(--s3);
+  padding: var(--s2) var(--s3);
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-ctl);
+  font-size: 12.5px;
+}
+
+.ob-posted-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  font-family: var(--mono);
+}
