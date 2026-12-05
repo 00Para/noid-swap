@@ -1134,7 +1134,8 @@
   }
 
   // ------------------------------------------------------------------ Remove a swap that has not started (0.4.1)
-  const RM_HELP = "This swap has not started: the program sent nothing for it. Removing it takes it off your list. Its folder, with the swap's own key, is moved to the program's folder of ended swaps on this computer. Nothing is deleted.";
+  const RM_HELP = "This swap has not started: the program sent nothing for it. Removing it takes it off your list.";
+  const RM_KEPT = (id) => `Nothing is deleted. The swap's folder, with the swap's own key, is kept on this computer in the ".ended" folder inside the program's runs folder, under the name ${id}. If you ever find that you sent coins to this swap's address, move that folder back into the runs folder and start the program again: the swap opens again, with its key.`;
   const RM_WALLET = "I have not sent any coins to this swap's own address.";
   let rmDialog = null;
   function closeRemoveSwap() {
@@ -1207,7 +1208,7 @@
         go.disabled = !tick.checked;
       });
     }
-    dlg.appendChild(H.el("div", { class: "confirm-body" }, H.el("h2", { id: "rm-title", text: "Remove this swap?" }), H.el("p", { class: "plain", id: "rm-help", text: RM_HELP }), tickRow, out, H.el("div", { class: "row end" }, cancelBtn, go)));
+    dlg.appendChild(H.el("div", { class: "confirm-body" }, H.el("h2", { id: "rm-title", text: "Remove this swap?" }), H.el("p", { class: "plain", id: "rm-help", text: RM_HELP }), H.el("p", { class: "plain", id: "rm-kept", text: RM_KEPT(swapId) }), tickRow, out, H.el("div", { class: "row end" }, cancelBtn, go)));
     dlg.addEventListener("cancel", () => {
       rmDialog = null;
       try {

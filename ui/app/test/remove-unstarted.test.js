@@ -444,7 +444,9 @@ test("the dialog says what removing does, asks nothing before the button, and Ke
   assert.equal(dlg.getAttribute("aria-labelledby"), "rm-title");
   const t = squash(textOf(dlg));
   assert.match(t, /^Remove this swap\? This swap has not started: the program sent nothing for it\./);
-  assert.match(t, /Its folder, with the swap's own key, is moved to the program's folder of ended swaps on this computer\. Nothing is deleted\./);
+  assert.match(t, /Nothing is deleted\. The swap's folder, with the swap's own key, is kept on this computer in the "\.ended" folder inside the program's runs folder, under the name b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\./);
+  assert.match(t, /If you ever find that you sent coins to this swap's address, move that folder back into the runs folder and start the program again: the swap opens again, with its key\./);
+  assert.equal(PF.SWAP_B, "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", "the id in the line is this swap's");
   assert.equal(page.calls.filter((c) => c.url.includes("/api/swap/remove")).length, 0, "nothing was asked on opening");
   await btnIn(dlg, "Keep this swap").click();
   await page.flush();
