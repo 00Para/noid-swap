@@ -385,9 +385,12 @@
 
   function filterAssetOptionsFor(chain) {
     if (chain === "btc") return [["", "All"], ["BTC", "BTC"]];
-    if (chain === "eth") return [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
-    if (chain === "sol") return [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
-    return [["", "All"], ...ALL_ASSETS.filter((a) => a !== "BTC" || btcUiEnabled()).map((a) => [a, a])];
+    // in the release the dollar coin comes first: one price in dollars is read the same on both chains
+    if (chain === "eth") return testNetworksHidden() ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"], ["USDT", "USDT"]] : [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    if (chain === "sol") return testNetworksHidden() ? [["", "All"], ["USDC", "USDC"], ["SOL", "SOL"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])] : [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
+    // all chains: in the release the dollar coin is listed first, the way it is on each chain
+    const all = ALL_ASSETS.filter((a) => a !== "BTC" || btcUiEnabled());
+    return [["", "All"], ...(testNetworksHidden() ? [...all.filter((a) => a === "USDC"), ...all.filter((a) => a !== "USDC")] : all).map((a) => [a, a])];
   }
 
   function postNetworkLabel(chain, network) {
@@ -563,7 +566,7 @@
         side: "buy-noid",
         chain: "eth",
         network: testNetworksHidden() ? "mainnet" : "sepolia",
-        asset: "ETH",
+        asset: testNetworksHidden() ? "USDC" : "ETH", // in the release the dollar coin is the one a price is read in, so it is the first choice
         noid_amount: "",
         quote_amount: "",
         maker_noid: "",
@@ -672,6 +675,48 @@
       state.noticeMsg = "Open the Bitcoin panel to start this BTC swap.";
       render();
       return { ok: false, error: state.noticeMsg, payload };
+    }
+
+    // "Post an offer" in the program: an offer is posted from the swap the person has prepared (its card carries the invitation, which is what lets another person take it with one click and what
+    // the public offers board on the website reads), so this opens New swap on the offer side instead of a second form that would post a listing nobody can take.
+    async function postViaSwap() {
+      state.error = null;
+      try {
+        const r = await o.onPostOffer();
+        if (r && r.ok === false) {
+          state.error = safeText(r.error || "New swap could not be opened.", 240);
+          render();
+        }
+        return r || { ok: true };
+      } catch {
+        state.error = "New swap could not be opened.";
+        render();
+        return { ok: false, error: state.error };
+      }
+    }
+
+    // "Take this offer" (Ethereum and Solana rows): the offer already carries the poster's invitation code, so this hands that code to the New swap form, which reads it the way a pasted code is read.
+    // Nothing is sent, nothing is started here: the person still checks every value on the form and confirms there.
+    async function takeOffer(order, inviteCode) {
+      const code = safeText(inviteCode, 2048);
+      if (!code || typeof o.onTakeOffer !== "function") {
+        state.error = "Copy the invitation and paste it into New swap.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      state.error = null;
+      try {
+        const r = await o.onTakeOffer(code, order);
+        if (r && r.ok === false) {
+          state.error = safeText(r.error || "The offer could not be opened. Copy the invitation and paste it into New swap.", 240);
+          render();
+        }
+        return r || { ok: true };
+      } catch {
+        state.error = "The offer could not be opened. Copy the invitation and paste it into New swap.";
+        render();
+        return { ok: false, error: state.error };
+      }
     }
 
     async function apiRequest(url, init) {
@@ -1472,6 +1517,21 @@
           ),
         );
       }
+      const openOffer = order.status === undefined || order.status === null || order.status === "open";
+      if (inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
+        actionButtons.push(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn primary sm",
+              dataset: { obAction: "take-offer" },
+              onclick: () => takeOffer(rowOrder, inviteCode),
+            },
+            "Take this offer",
+          ),
+        );
+      }
       if (inviteCode) {
         const cpBtn = el("button", { type: "button", class: "btn ghost sm", text: "Copy invite" });
         cpBtn.addEventListener("click", () => copyInvite(inviteCode, cpBtn));
@@ -1558,6 +1618,11 @@
         );
       }
 
+      // The person who posted this wants NOID, so whoever takes it sells NOID: said once above the rows that can be taken, so nobody sells by mistake thinking the heading names their own side.
+      const takeHint =
+        isBuy && typeof o.onTakeOffer === "function" && rows.some((r) => r && r.invite)
+          ? el("p", { class: "ob-side-hint", text: "These people want NOID. If you take one, you sell your NOID and get their coin." })
+          : null;
       const table = el(
         "table",
         { class: "ob-table" },
@@ -1588,6 +1653,7 @@
         "section",
         { class: "ob-side-card", "aria-label": title, dataset: { side: sideKey } },
         header,
+        takeHint,
         el("div", { class: "ob-table-wrap" }, table),
       );
     }
@@ -1992,15 +2058,16 @@
               id: "ob-post-toggle",
               type: "button",
               class: "btn primary sm",
-              "aria-expanded": state.drawerOpen ? "true" : "false",
+              ...(typeof o.onPostOffer === "function" ? {} : { "aria-expanded": state.drawerOpen ? "true" : "false" }),
               onclick: () => {
+                if (typeof o.onPostOffer === "function") return postViaSwap();
                 state.drawerOpen = !state.drawerOpen;
                 if (state.drawerOpen) prefillAddressesIfEmpty();
                 state.formError = null;
                 render();
               },
             },
-            state.drawerOpen ? "Hide post form" : "Post offer",
+            typeof o.onPostOffer === "function" ? "Post an offer" : state.drawerOpen ? "Hide post form" : "Post offer",
           ),
           el(
             "button",
@@ -2087,6 +2154,8 @@
       confirmPost,
       withdrawOrder,
       takeBtcQuote,
+      takeOffer,
+      postViaSwap,
     };
   }
 
@@ -2103,6 +2172,8 @@
       el: H.el,
       toast: H.toast,
       coinGlyph: H.coinGlyph, // the page's coin marks; without them the screen reads as before
+      onTakeOffer: typeof H.onTakeOffer === "function" ? H.onTakeOffer : undefined, // set only in the program, where New swap exists
+      onPostOffer: typeof H.onPostOffer === "function" ? H.onPostOffer : undefined, // set only in the program: an offer is posted from a prepared swap
       getToken: () => (H.state && H.state.token ? String(H.state.token) : ""),
       getDefaultAddresses: () => {
         const out = {};

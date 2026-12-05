@@ -1963,31 +1963,37 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
   if (ethDec.ok) {
     const f = ethDec.fields;
     const network = f.profile === "production" ? "mainnet" : f.profile;
-    const specRes = resolveOrderSpec("eth", network, "ETH", opts);
+    // An invitation for USDT or USDC (v: 2) names the token; every other one is plain ETH. The board shows both: a swap card posts either.
+    const asset = typeof f.eth_asset === "string" && f.eth_asset ? f.eth_asset : "ETH";
+    const isErc20 = asset !== "ETH";
+    const kind = isErc20 ? "ERC-20" : "ETH";
+    const specRes = resolveOrderSpec("eth", network, asset, opts);
     if (!specRes.ok) return bad(specRes.why);
-    const { netSpec } = specRes;
+    const { netSpec, assetSpec } = specRes;
     const cv = Number(f.contract_version);
     if (!netSpec.legacyContractVersions.includes(cv)) {
-      return bad(`legacy ETH invite contract_version ${cv} is not allowed on ${network}`);
+      return bad(`legacy ${kind} invite contract_version ${cv} is not allowed on ${network}`);
     }
-    if (
-      typeof netSpec.pinnedContract !== "string" ||
-      netSpec.pinnedContract.toLowerCase() !== f.contract.toLowerCase()
-    ) {
-      return bad("legacy ETH invite does not use the pinned HTLC contract");
+    const pinned = isErc20 ? netSpec.pinnedErc20Contract : netSpec.pinnedContract;
+    if (typeof pinned !== "string" || pinned.toLowerCase() !== f.contract.toLowerCase()) {
+      return bad(`legacy ${kind} invite does not use the pinned ${isErc20 ? "ERC-20 " : ""}HTLC contract`);
     }
+    if (isErc20 && (typeof assetSpec.tokenAddress !== "string" || typeof f.eth_token !== "string" || f.eth_token.toLowerCase() !== assetSpec.tokenAddress.toLowerCase())) {
+      return bad(`legacy ERC-20 invite token is not the allowlisted ${asset} token`);
+    }
+    const quoteText = isErc20 ? f.token_amount : f.eth_amount;
+    if (typeof quoteText !== "string") return bad(`legacy ${kind} invite has no ${isErc20 ? "token" : "eth"} amount`);
     const noidMicro = decimalToInt(f.noid_amount, NOID_DECIMALS);
-    const quoteUnits = decimalToInt(f.eth_amount, 18);
+    const quoteUnits = decimalToInt(quoteText, assetSpec.decimals);
     if (noidMicro < netSpec.minNoidMicro || noidMicro > netSpec.maxNoidMicro) {
-      return bad("legacy ETH invite noid amount out of bounds");
+      return bad(`legacy ${kind} invite noid amount out of bounds`);
     }
-    const assetSpec = netSpec.assets.ETH;
     if (quoteUnits < assetSpec.minQuoteUnits || quoteUnits > assetSpec.maxQuoteUnits) {
-      return bad("legacy ETH invite eth amount out of bounds");
+      return bad(`legacy ${kind} invite ${isErc20 ? "token" : "eth"} amount out of bounds`);
     }
     const noidCheck = validateNoidAddress(f.bob_noid);
     if (!noidCheck.ok) return bad(noidCheck.why);
-    const quoteCheck = validateQuoteAddress("eth", network, "ETH", f.bob_eth, opts);
+    const quoteCheck = validateQuoteAddress("eth", network, asset, f.bob_eth, opts);
     if (!quoteCheck.ok) return bad(quoteCheck.why);
 
     const priceNum = quoteUnits * PRICE_SCALE_MICRO;
@@ -2003,8 +2009,8 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
         side: "buy-noid",
         chain: "eth",
         network,
-        asset: "ETH",
-        asset_decimals: 18,
+        asset,
+        asset_decimals: assetSpec.decimals,
         status: "open",
         contract_version: cv,
         noid_micro: noidMicro,

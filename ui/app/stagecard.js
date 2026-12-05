@@ -1737,7 +1737,7 @@
     const mine = role === "alice" ? { label: isErc20 ? `Your ${asset} goes to` : "Your ETH goes to", addr: p && p.eth, what: "your Ethereum address" } : { label: "Your NOID goes to", addr: p && p.noid, what: "your Parano1d address" };
     if (typeof mine.addr === "string" && mine.addr) rows.push(H.el("div", {}, H.el("dt", { text: mine.label }), H.el("dd", {}, H.addrWhole ? H.addrWhole(mine.addr, mine.what) : H.copyButton(mine.addr, mine.what))));
     const cl = Ac.card.checkLineOf(a, role);
-    if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: "compared with the other person" }))));
+    if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono cl-done", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: "compared with the other person" }))));
     if (rows.length) out.push(H.el("dl", { class: "facts" }, ...rows));
     if (isErc20) {
       const issuer = issuerOf(asset);

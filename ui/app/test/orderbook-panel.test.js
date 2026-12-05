@@ -1537,10 +1537,59 @@ test("11c. [v0.4.0 release scope] the test networks are hidden from the Orderboo
     await root.querySelector("#ob-post-toggle").click();
     assert.equal(root.querySelector("#ob-post-network"), null);
     assert.equal(panel.state.form.network, "mainnet");
+    assert.equal(panel.state.form.asset, "USDC", "the offer form starts on the dollar coin in the release");
   } finally {
     if (prev === undefined) delete globalThis.NoidRelease;
     else globalThis.NoidRelease = prev;
   }
+});
+
+test("11d. [0.5.0] Take this offer: an open Ethereum or Solana offer that carries an invitation gets a Take this offer button that hands exactly that code to the page; without the page's hook there is no button, a taken offer has none, and a refusal is said in words", async () => {
+  const mk = (id, extra) => ({
+    id: id.repeat(64), d: id.repeat(32), side: "buy-noid", chain: "eth", network: "mainnet", asset: "USDC",
+    noid_micro: "10000000", quote_units: "500000", noid_display: "10", quote_display: "0.5", price_display: "0.05",
+    maker_noid: BOB_NOID, maker_quote_addr: "0x" + "ab".repeat(20), source: "board", expires_in_s: 600, note: "", ...extra,
+  });
+  const snapshot = {
+    ok: true,
+    view: { pair: null, totals: { bid_noid_display: "0", ask_noid_display: "0", bid_noid_micro: "0", ask_noid_micro: "0" }, warnings: [], sides: { bids: [mk("a", { invite: "no1dinv1:TAKE_ME_CODE" }), mk("b", { invite: null }), mk("c", { invite: "no1dinv1:TAKEN_CODE", status: "taken" })], asks: [] } },
+    maker: null,
+  };
+  const takeButtons = (root) => root.all((n) => n.tag === "button" && squash(textOf(n)) === "Take this offer");
+  const fetchFn = async () => ({ ok: true, status: 200, json: async () => snapshot });
+
+  // no hook (the classic page): no button, Copy invite stays
+  {
+    const doc = makeDoc();
+    const root = doc.createElement("section");
+    const panel = Panel.createPanel({ doc, root, token: "deadbeef12345678", fetchFn });
+    await panel.refresh();
+    assert.equal(takeButtons(root).length, 0);
+    assert.ok(root.all((n) => n.tag === "button" && squash(textOf(n)) === "Copy invite")[0]);
+  }
+  // with the hook: one button, for the open offer that has a code; the taken one and the one without a code have none
+  const doc = makeDoc();
+  const root = doc.createElement("section");
+  const taken = [];
+  let answer = { ok: true };
+  const panel = Panel.createPanel({ doc, root, token: "deadbeef12345678", fetchFn, onTakeOffer: async (code, order) => (taken.push([code, order.d]), answer) });
+  await panel.refresh();
+  const btns = takeButtons(root);
+  assert.equal(btns.length, 1);
+  assert.equal(btns[0].dataset.obAction, "take-offer");
+  await btns[0].click();
+  assert.deepEqual(taken, [["no1dinv1:TAKE_ME_CODE", "a".repeat(32)]]);
+  assert.doesNotMatch(squash(textOf(root)), /could not be opened/);
+  // a refusal from the page is shown, and nothing else changes
+  answer = { ok: false, error: "A new swap cannot be made right now." };
+  await takeButtons(root)[0].click();
+  assert.match(squash(textOf(root)), /A new swap cannot be made right now\./);
+  // a hook that throws is said in words too
+  const root2 = makeDoc().createElement("section");
+  const panel2 = Panel.createPanel({ doc: makeDoc(), root: root2, token: "deadbeef12345678", fetchFn, onTakeOffer: async () => { throw new Error("boom"); } });
+  await panel2.refresh();
+  await takeButtons(root2)[0].click();
+  assert.match(squash(textOf(root2)), /Copy the invitation and paste it into New swap\./);
 });
 
 // ------------------------------------------------------------------ 12. Step 4B: Full-Page Boot Handoff (#ob-root -> real window.NoidBtcPanel.openWithInvite)

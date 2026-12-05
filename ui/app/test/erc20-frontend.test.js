@@ -472,7 +472,7 @@ test("market reference rate: direct NOID/USD renders cleanly on USDT/USDC even w
 
   // With ETH selected and eth_usd === null: reference rate is unavailable
   assert.equal(page.byId("ns-market").hidden, false);
-  assert.match(squash(textOf(page.byId("ns-market"))), /Reference rate unavailable \(no ETH price\)/);
+  assert.match(squash(textOf(page.byId("ns-market"))), /No market price to compare with right now \(no ETH price yet\)/);
 
   // Switch to USDT + type amounts (40 NOID for 25 USDT => 1 USDT = 1.6 NOID vs 1 / 0.64 = 1.5625 NOID)
   page.byId("ns-eth_asset").value = "USDT";

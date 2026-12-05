@@ -368,7 +368,7 @@ test("the menu's Recovery code and Help reach the program's own open", async () 
     await tick();
     await tick();
     const help = e.electron.dialog.boxes.find((b) => b.title === "About No1d Swap");
-    assert.ok(help && /Ethereum mainnet/.test(help.detail));
+    assert.ok(help && /or on Ethereum, that no funding or lock of this swap went out/.test(help.detail));
   } finally {
     e.cleanup();
   }

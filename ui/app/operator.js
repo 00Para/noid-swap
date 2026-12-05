@@ -1476,6 +1476,16 @@
         await load(true);
         heading();
       },
+      // after the practice: the two ways into a real swap. They only open screens; the practice ends as it does on any way out.
+      newSwap: async () => {
+        await goScreen("new");
+        heading();
+      },
+      offers: async () => {
+        await goScreen("list");
+        const t = $("orderbook-toggle");
+        if (t) t.click();
+      },
     };
   }
 
@@ -2113,7 +2123,31 @@
       const obRoot = $("ob-root");
       const obToggle = $("orderbook-toggle");
       if (obRoot && obToggle) {
-        window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph });
+        // "Take this offer" exists only in the program, where New swap does: the Offers screen closes, New swap opens, and the poster's invitation is read as a pasted code would be
+        let obPanel = null;
+        const takeOffer = async (code) => {
+          if (!state.program || !window.NoidProgram) return { ok: false, error: "Copy the invitation and paste it into New swap." };
+          const ns = state.program.new_swap_allowed || { ok: false };
+          if (!ns.ok) return { ok: false, error: ns.why ? String(ns.why) : "A new swap cannot be made right now." };
+          if (obPanel && typeof obPanel.close === "function") obPanel.close();
+          await goScreen("new");
+          if (state.screen !== "new" || !state.pgForm || typeof state.pgForm.useInvitationCode !== "function") return { ok: false, error: "New swap did not open. Copy the invitation and paste it there." };
+          const how = await state.pgForm.useInvitationCode(code);
+          // a Solana or Bitcoin code opens that chain's own screen over the page: the page under it is the list, not an empty New swap
+          if (how === "solana" || how === "bitcoin") await goScreen("list");
+          return { ok: true };
+        };
+        // "Post an offer" is the home screen's button: New swap on the offer side, from which the swap's card posts the offer (with its invitation, so anyone can take it, and to the public board)
+        const postOffer = async () => {
+          if (!state.program || !window.NoidProgram) return { ok: false, error: "Use Post an offer on the Your swaps screen." };
+          if (!state.token) return { ok: false, error: "This page lost its key (a reload drops it). Close this window and open the program again." };
+          const ns = state.program.new_swap_allowed || { ok: false };
+          if (!ns.ok) return { ok: false, error: ns.why ? String(ns.why) : "A new swap cannot be made right now." };
+          if (obPanel && typeof obPanel.close === "function") obPanel.close();
+          await goScreen("new", { offer: true });
+          return { ok: true };
+        };
+        obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer });
       }
     }
     if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph });

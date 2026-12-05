@@ -213,6 +213,11 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
   assert.match(end, /What this step shows/);
   assert.ok(btnWith(root(page), "Another scenario") && btnWith(root(page), "Leave practice"));
   assert.match(end, /You gave 10 NOID. You got 0\.001 ETH/);
+  // what comes after: three plain steps and the two ways into a real swap (they only open screens)
+  assert.match(end, /Ready for a real swap\?/);
+  assert.match(end, /Start small\./);
+  assert.ok(btnWith(root(page), "See the offers"), "a way to the offers");
+  assert.ok(btnWith(root(page), "Make a swap"), "a way to a new swap");
   // only the practice routes were used, all with the token
   const reqs = page.calls.filter((c) => !["/api/program", "/api/practice"].includes(c.url.split("?")[0]));
   assert.ok(reqs.length > 8);
@@ -221,6 +226,11 @@ test("Alice settled, on the page: every move is a real control, the wait counts 
     assert.equal(c.headers["x-swap-token"], "ab".repeat(16));
   }
   assert.ok(!page.calls.some((c) => /\/api\/(run|action|spend|autopilot|newswap|settings|helper|board)/.test(c.url)));
+  // "Make a swap" leaves the practice and opens the real New swap form: nothing is made by the press itself
+  await btnWith(root(page), "Make a swap").click();
+  await page.flush();
+  assert.equal(squash(textOf(root(page).querySelector("h1"))), "New swap");
+  assert.ok(!page.calls.some((c) => c.method === "POST" && /\/api\/newswap/.test(c.url)), "no swap was made");
 });
 
 test("Bob's side: the invitation and the other person's file are two parts, the check line, the approval with his four statements, the deposit with no address", async () => {
@@ -288,6 +298,36 @@ test("the scenarios that stop: Bob never locks (Alice's refund, Bob's nothing-lo
     assert.equal(page.host.session, null);
   }
   assert.equal(new Set(ids).size, 4);
+});
+
+test("after a finished practice, See the offers leaves the practice and opens the Offers screen; nothing is made or sent", async () => {
+  const page = await practicePage();
+  await openPractice(page);
+  await begin(page, "bob-never-locks", "alice");
+  let v = Practice.get(page.host, NOW).session;
+  const move = (m, extra) => Practice.act(page.host, { id: v.id, act: m, ...(extra || {}) }, NOW);
+  while (!v.finished) {
+    const a = v.action;
+    if (!a) v = Practice.skip(page.host, { id: v.id }, NOW);
+    else if (a.kind === "button") v = move(a.id);
+    else if (a.kind === "check") {
+      if (a.save) move(a.save.id);
+      v = move(a.match.id, { matches: true });
+    } else if (a.kind === "invitation") {
+      move(a.save.id);
+      v = move(a.choose.id);
+    } else if (a.kind === "approval") v = move(a.button.id, { typed: a.expected_typed, statements: Object.fromEntries(a.statements.map((s) => [s.id, true])) });
+    else v = move(a.button.id);
+  }
+  page.clock.now += 1;
+  await page.byId("pg-bar").querySelector("button.icon").click();
+  await page.flush();
+  assert.match(squash(textOf(root(page))), /Ready for a real swap\?/);
+  await btnWith(root(page), "See the offers").click();
+  await page.flush();
+  assert.equal(page.host.session, null, "the practice has ended");
+  assert.equal(page.byId("ob-root").hidden, false, "the Offers screen is open");
+  assert.ok(!page.calls.some((c) => c.method === "POST" && /\/api\/(newswap|offerpost|orderbook\/post)/.test(c.url)), "nothing was made or sent");
 });
 
 test("leaving ends the practice, and the band, the title and the practice's classes go with it: by the button and by the bar's Your swaps", async () => {

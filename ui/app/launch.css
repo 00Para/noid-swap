@@ -71,6 +71,9 @@ p.hist { display: block; font: 400 13px/1.45 var(--sans); }
 .ns-warns:empty { display: none; }
 .pg-limits .card-head { margin-bottom: var(--s4); }
 p.hist .addr-whole { color: var(--quiet); }
+/* the read-back of an address the person compares group by group with their wallet: larger, full contrast, and every other group in a second colour so the place is easy to keep */
+p.hist.rb .addr-whole { color: var(--text); font-size: 16px; font-weight: 500; column-gap: 1ch; row-gap: 2px; line-height: 1.5; }
+p.hist.rb .addr-whole > .g:nth-child(even) { color: var(--due); }
 .on.real { color: var(--text); }
 /* under 560 px the mainnet tag keeps its words and gets a row of its own below the bar's one row (the test-network tag goes away there; this one never does) */
 @media (max-width: 559px) {

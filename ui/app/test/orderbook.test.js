@@ -328,6 +328,60 @@ test("4. Legacy offerpost.js v1 ETH and v3 Solana offers ingest seamlessly as bu
   assert.equal(snap2.asks.length, 1);
 });
 
+test("4b. A USDT or USDC offer posted from a swap card (legacy board, v: 2 invite) shows on the book; a wrong token, contract or cap is refused", () => {
+  const ERC20_HTLC = "0x921f6A054D99cAf681D74Ca1508476B914F98507";
+  const TOK = { USDT: "0xdAC17F958D2ee523a2206206994597C13D831ec7", USDC: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" };
+  const mk = (asset, over = {}) => {
+    const { eth_token, eth_token_amount, eth_asset, contract, ...rest } = {
+      ...makeSettings({ role: "bob", profile: "production", chain_id: 1, contract: MAINNET_CONTRACT, amount_micronoid: "100000000", amount_wei: "0", alice_noid: null, alice_eth: null, bob_eth: null }),
+      eth_asset: asset,
+      eth_token: TOK[asset],
+      eth_token_amount: "5000000",
+      ...over,
+    };
+    return { ...rest, v: 2, contract: over.contract || ERC20_HTLC, eth_asset, eth_token, eth_token_amount };
+  };
+  const post = (settings, d) =>
+    op.buildEvent({ secret: note.generateSecretKey(), d, status: "open", code: inv.encodeCode(settings, BOB_ETH), note: "from a card", now: NOW, expiresAt: NOW + 3600, powBits: 16 });
+  const evUsdc = post(mk("USDC"), ob.newOrderId());
+  const evUsdt = post(mk("USDT", { eth_token_amount: "64000000" }), ob.newOrderId());
+  const pUsdc = ob.parseAnyBoardEvent(evUsdc, { now: NOW });
+  assert.equal(pUsdc.ok, true, pUsdc.reason);
+  assert.equal(pUsdc.order.legacy, true);
+  assert.equal(pUsdc.order.side, "buy-noid");
+  assert.equal(pUsdc.order.chain, "eth");
+  assert.equal(pUsdc.order.network, "mainnet");
+  assert.equal(pUsdc.order.asset, "USDC");
+  assert.equal(pUsdc.order.asset_decimals, 6);
+  assert.equal(pUsdc.order.noid_micro, 100_000_000n);
+  assert.equal(pUsdc.order.quote_units, 5_000_000n);
+  assert.equal(pUsdc.order.maker_quote_addr, BOB_ETH);
+  assert.ok(pUsdc.order.invite.startsWith("no1dinv1:"), "the invitation travels with the offer, so it can be taken");
+  const pUsdt = ob.parseAnyBoardEvent(evUsdt, { now: NOW });
+  assert.equal(pUsdt.ok, true, pUsdt.reason);
+  assert.equal(pUsdt.order.asset, "USDT");
+  assert.equal(pUsdt.order.quote_units, 64_000_000n);
+
+  // both land on their own pair of the book
+  const book = ob.createOrderbook({ minPowBits: 4, now: () => NOW });
+  book.ingestMany([evUsdc, evUsdt]);
+  const snapUsdc = book.snapshot({ chain: "eth", network: "mainnet", asset: "USDC", now: NOW + 5 });
+  assert.equal(snapUsdc.bids.length, 1);
+  assert.equal(snapUsdc.bids[0].asset, "USDC");
+  assert.equal(book.snapshot({ chain: "eth", network: "mainnet", asset: "USDT", now: NOW + 5 }).bids.length, 1);
+
+  // refused: the native-ETH contract for a token invite, the other asset's token, an amount over the 2,500 cap
+  const refuse = (settings, why) => {
+    let ev;
+    try { ev = post(settings, ob.newOrderId()); } catch { return; } // the poster itself refuses this one
+    const r = ob.parseAnyBoardEvent(ev, { now: NOW });
+    assert.equal(r.ok, false, why);
+  };
+  refuse(mk("USDC", { contract: MAINNET_CONTRACT }), "token invite on the native-ETH contract");
+  refuse(mk("USDC", { eth_token: TOK.USDT }), "USDT token under a USDC invite");
+  refuse(mk("USDC", { eth_token_amount: "2500000001" }), "over the 2,500 cap");
+});
+
 // ------------------------------------------------------------------ 5. Solana Gates, Caps, Rent Floor, Addresses & Cross-Checked Invites
 
 test("5. Solana v3 cross-checked invite, Mainnet fail-closed, Devnet USDT refusal, 890880 rent floor, dust/caps & address checks", () => {

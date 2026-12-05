@@ -293,7 +293,27 @@
       el("ul", { class: "fold-list" }, ...s.lines.map((l) => el("li", { text: l }))),
       el("p", { class: "plain dim", text: s.more }),
       el("div", { class: "row" }, btn("Practice again", () => h.start(d.scenario.id, d.role, d.asset || "ETH"), { primary: true }), btn("Another scenario", () => h.chooser()), btn("Leave practice", () => h.leave(), { ghost: true })),
+      firstRealSwap(h),
       ui.msg ? el("p", { class: "attn", role: "alert", text: ui.msg }) : null
+    );
+  }
+
+  /** What comes after the practice: three plain steps and the two ways in. It only opens screens; nothing is made or sent from here. Drawn only where the page can open them. */
+  function firstRealSwap(h) {
+    if (!h || (typeof h.offers !== "function" && typeof h.newSwap !== "function")) return null;
+    const el = H.el;
+    const steps = [
+      "Find an offer you like on the Offers screen, or ask the other person for their invitation code.",
+      "Open it. The form fills itself in, and you check every address against your own wallet.",
+      "Press Make the swap, then follow each step the way you practised, and keep the program open until it says the swap is complete.",
+    ];
+    return el(
+      "section",
+      { class: "pr-first", "aria-labelledby": "pr-h-first" },
+      el("h2", { id: "pr-h-first", text: "Ready for a real swap?" }),
+      el("p", { class: "plain", text: "Start small. A small swap takes the same steps and the same waiting as a big one, so it is the safest way to see it work with your own coins." }),
+      el("ol", { class: "fold-list" }, ...steps.map((t) => el("li", { text: t }))),
+      el("div", { class: "row" }, typeof h.offers === "function" ? btn("See the offers", () => h.offers(), { primary: true }) : null, typeof h.newSwap === "function" ? btn("Make a swap", () => h.newSwap()) : null)
     );
   }
 

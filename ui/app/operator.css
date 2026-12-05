@@ -600,6 +600,9 @@ dialog.confirm::backdrop { background: rgba(2, 5, 4, .72); }
 .start.terms-next .newswap > .row { display: none; }
 .bundle-check { margin: var(--s1) 0 var(--s3); padding-left: var(--s3); border-left: 1px solid var(--rule-2); font-size: 15px; overflow-wrap: anywhere; max-width: 72ch; }
 .bundle-check.grouped { font: 400 22px/1.2 var(--mono); letter-spacing: .06em; color: var(--text); }
+/* program mode only (the terminal console keeps the pinned line above): the check line is the one thing a person reads aloud and compares, so amber ("this waits on you"), heavier and larger */
+body.program .bundle-check.grouped { font: 600 24px/1.25 var(--mono); letter-spacing: .05em; color: var(--due); }
+body.program .sc-act .bundle-check.grouped { font-size: 26px; letter-spacing: .04em; }
 .start-send .row { margin-bottom: var(--s2); }
 .start-send .label { margin-top: var(--s4); }
 .start-send .watch { margin-top: var(--s2); }
@@ -626,6 +629,9 @@ dialog.confirm::backdrop { background: rgba(2, 5, 4, .72); }
 
 /* ---- program mode (the desktop program): the top bar, the list of swaps, the forms. Same tokens as above; nothing new is coloured. ---- */
 body.program .top-row { display: none; }
+/* The Offers screen has its own "← Back"; a second "Close" beside "Post an offer" is a duplicate way out (the classic page keeps both). */
+body.program #ob-close { display: none; }
+.ob-side-hint { margin: 0; padding: var(--s2) var(--s3) var(--s3); color: var(--quiet); font-size: 13px; line-height: 1.45; }
 body.program .top-in { padding-top: 0; padding-bottom: 0; gap: 0; }
 /* the bar is the page's first child as far as sticking goes: the header only holds it */
 body.program .top { display: contents; border-bottom: 0; }
@@ -872,8 +878,8 @@ body.program.on-swap .foot { display: none; }
 .checkline { display: grid; gap: var(--s2); }
 .checkline .k { font-size: 12.5px; color: var(--faint); }
 .sc-act .bundle-check { margin: 0; padding: 0; border: 0; max-width: none; }
-.sc-act .bundle-check.grouped { display: grid; grid-template-columns: repeat(4, minmax(0, max-content)); gap: var(--s2); font-weight: 500; font-size: 26px; letter-spacing: .06em; }
-.sc-act .bundle-check.grouped span { padding: var(--s3) var(--s4); border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--bg); }
+.sc-act .bundle-check.grouped { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s2); font-weight: 600; font-size: 26px; letter-spacing: .04em; }
+.sc-act .bundle-check.grouped span { padding: var(--s3) var(--s2); border: 1px solid var(--due-rule); border-radius: var(--r-ctl); background: var(--due-bg); text-align: center; white-space: nowrap; }
 .stop-rule { max-width: 60ch; margin: 0; color: var(--text); }
 .stmts { display: grid; }
 /* the approval: what you give, what you get, then the facts, what the program does, the statements, the typed amount */
@@ -900,6 +906,8 @@ body.program.on-swap .foot { display: none; }
 .facts dt { color: var(--faint); }
 .facts dd { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px var(--s2); margin: 0; min-width: 0; text-align: right; color: var(--text); font-family: var(--sans); font-size: inherit; }
 .facts dd .sub { flex-basis: 100%; color: var(--faint); font-size: 12.5px; }
+/* a check line that was compared stays readable (mint = checked), not as small grey text */
+.facts dd .cl-done { font: 600 16px/1.35 var(--mono); letter-spacing: .05em; color: var(--safe); }
 .typed { display: grid; gap: var(--s2); }
 .typed .typed-label { font-size: 14px; color: var(--quiet); }
 .typed .typed-label strong { font: 500 14px/1 var(--mono); color: var(--text); }
@@ -1189,6 +1197,8 @@ body.program.on-practice .foot { display: none; }
 @media (max-width: 559px) { .pr-explain, .pr-summary { padding: var(--s4); } }
 .pr-explain h2, .pr-summary h2 { font-size: 15px; letter-spacing: 0; margin-bottom: var(--s3); }
 .pr-summary .row { margin-top: var(--s4); }
+.pr-first { margin-top: var(--s5); padding-top: var(--s4); border-top: 1px solid var(--rule); }
+.pr-first .fold-list { margin-bottom: 0; }
 .pr-choose > .plain { max-width: 64ch; }
 .pr-fs { display: grid; gap: var(--s3); margin: 0 0 var(--s4); padding: var(--s4); border: 1px solid var(--rule); border-radius: var(--r-panel); background: var(--panel); min-width: 0; }
 .pr-fs legend { padding: 0 var(--s2); font-weight: 600; }

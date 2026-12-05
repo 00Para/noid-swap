@@ -395,7 +395,7 @@
     if (v.not_ready) root.appendChild(el("div", { class: "alarm danger big", role: "alert" }, ic("alert"), el("span", { class: "lv", text: "Key store" }), el("span", { class: "tx" }, "The program's key store is not open, so no swap can act. Restore from your recovery code, or close the program and open it again. ", el("button", { type: "button", class: "btn sm", onclick: () => h.openProgram("restore") }, "Restore from a recovery code"))));
     if (v.unconfirmed) root.appendChild(el("div", { class: "alarm needs big", role: "note" }, ic("alert"), el("span", { class: "lv", text: "Recovery code" }), el("span", { class: "tx" }, "Your recovery code is not confirmed yet. Without it a swap cannot be restored on another machine, so no new swap starts until you have written it down and typed it back. ", el("button", { type: "button", class: "btn primary due sm", onclick: () => h.openProgram("recovery-code") }, "Show my recovery code"))));
     if (!swaps.length) {
-      root.appendChild(el("div", { class: "pg-empty" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }), el("h2", { text: "No swaps yet" }), el("p", { text: "Make one with New swap, or use the offer board if it is on." })));
+      root.appendChild(el("div", { class: "pg-empty" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }), el("h2", { text: "No swaps yet" }), el("p", { text: "Make one with New swap, or take an offer from the Offers screen." })));
       root.appendChild(firstStartGuide(prog, h.go, h));
     } else {
       // the swaps that are over follow a one-line "Ended"; a swap the program cannot read (no phase) stays above it
@@ -637,6 +637,7 @@
   const PIN_HINT = "The program's own contract on this network. Change it only if you and the other person agreed on another one; the program checks the contract's code before any lock.";
   const NO_PIN_HINT = "This network has no contract of the program's own: type the one you agreed on.";
   const INVITATION_NOTE = "Filled from the other person's invitation. Check every value against what you agreed with them; nothing is made until you press Make the swap.";
+  const OWN_INVITE_NOTE = " This invitation pays your own Parano1d address, so it may be an offer you made yourself.";
   const OFFER_LINE = "You have ETH, USDT or USDC and want NOID. Make the swap as usual: an offer is the swap you have prepared. Then press Post to the offers board on its card. Nothing is posted until you confirm.";
   const CONTRACT_NOTE = "This contract is not the program's own for this network. Use it only if you agreed on it with the other person.";
   const ETH_MAINNET_HINT = "Enter your Ethereum mainnet address. The one saved in Settings was used on a test network, or its network is not known.";
@@ -1034,7 +1035,7 @@
       invitation = true;
       syncEthPayout();
       lastPin = pinOf(profile.control.value, curAsset);
-      invNote.textContent = INVITATION_NOTE;
+      invNote.textContent = INVITATION_NOTE + ([str(S.noid_payout), str(S.bob_noid)].some((a) => a !== "" && a === str(f.bob_noid)) ? OWN_INVITE_NOTE : "");
       invNote.hidden = false;
       inviteBox.classList.add("filled");
       syncChain();
@@ -1064,7 +1065,7 @@
       if (!code) {
         invCodeMsg.textContent = "Paste the other person's invitation code into this box first (Ctrl+V, or Cmd+V on a Mac), then press Use code.";
         focusNoScroll(invCodeInput);
-        return;
+        return "error";
       }
       invCodeBtn.disabled = true;
       general.textContent = "";
@@ -1074,28 +1075,34 @@
           invCodeInput.value = "";
           if (window.NoidSolPanel && typeof window.NoidSolPanel.openWithInvite === "function") {
             await window.NoidSolPanel.openWithInvite(r.json);
-          } else {
-            invCodeMsg.textContent = "This is a Solana v3 code. Open the Solana panel to create or join a Solana swap.";
+            return "solana";
           }
-          return;
+          invCodeMsg.textContent = "This is a Solana v3 code. Open the Solana panel to create or join a Solana swap.";
+          return "error";
         }
         if (r.ok && r.json && r.json.ok === true && r.json.chain === "bitcoin") {
           invCodeInput.value = "";
           if (!(window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true)) {
             invCodeMsg.textContent = "Bitcoin swaps are not available in this version.";
-          } else if (window.NoidBtcPanel && typeof window.NoidBtcPanel.openWithInvite === "function") {
-            await window.NoidBtcPanel.openWithInvite(r.json);
-          } else {
-            invCodeMsg.textContent = "This is a Bitcoin v4 code. Open the Bitcoin panel to create or join a Bitcoin swap.";
+            return "error";
           }
-          return;
+          if (window.NoidBtcPanel && typeof window.NoidBtcPanel.openWithInvite === "function") {
+            await window.NoidBtcPanel.openWithInvite(r.json);
+            return "bitcoin";
+          }
+          invCodeMsg.textContent = "This is a Bitcoin v4 code. Open the Bitcoin panel to create or join a Bitcoin swap.";
+          return "error";
         }
         if (r.ok && r.json && r.json.ok === true && r.json.fields && typeof r.json.fields === "object") {
           fillInvitation(r.json.fields);
           invCodeInput.value = "";
-        } else invCodeMsg.textContent = errorText(r);
+          return "filled";
+        }
+        invCodeMsg.textContent = errorText(r);
+        return "error";
       } catch {
         invCodeMsg.textContent = "That invitation code could not be read.";
+        return "error";
       } finally {
         invCodeBtn.disabled = !H.state.token;
       }
@@ -1177,7 +1184,7 @@
     ];
     for (const a of ADDR) {
       const id = (n) => `${F}-${n}-${a.key}`;
-      a.rb = el("p", { class: "hist", id: id("rb"), hidden: true });
+      a.rb = el("p", { class: "hist rb", id: id("rb"), hidden: true });
       a.hist = el("p", { class: "hist", id: id("hist"), hidden: true });
       a.note = el("p", { class: "hist new", id: id("note"), hidden: true });
       a.tick = checkInput(F, `tick-${a.key}`, false);
@@ -1483,7 +1490,12 @@
     );
     const node = root;
     refreshAll();
-    return { node, collect, setErrors, submit, launch: () => launchLines({ role: role.control.value, profile: profile.control.value, asset: curAsset, noid: val(noid.control), eth: val(eth.control), gas: val(gas.control), tip: val(tip.control), hcLead: val(hcLead.control), formProfile: profiles[profile.control.value], node: nodeSnap, nowMs: Date.now() }), controls: { role, ethAsset, profile, version, noid, eth, contract, bobNoid, bobEth, noidPay, ethPay, remember, single, optBlock, hcLead, gas, tip, optional, invButton } };
+    // "Take this offer" on the Offers screen: the poster's invitation code goes into the paste box and is read exactly as if the person had pasted it (the person still checks every value)
+    const useInvitationCode = async (code) => {
+      invCodeInput.value = String(code || "");
+      return pasteInvitation(); // "filled" | "solana" | "bitcoin" | "error"
+    };
+    return { node, collect, setErrors, submit, useInvitationCode, launch: () => launchLines({ role: role.control.value, profile: profile.control.value, asset: curAsset, noid: val(noid.control), eth: val(eth.control), gas: val(gas.control), tip: val(tip.control), hcLead: val(hcLead.control), formProfile: profiles[profile.control.value], node: nodeSnap, nowMs: Date.now() }), controls: { role, ethAsset, profile, version, noid, eth, contract, bobNoid, bobEth, noidPay, ethPay, remember, single, optBlock, hcLead, gas, tip, optional, invButton } };
   }
 
   // ------------------------------------------------------------------ the settings screen

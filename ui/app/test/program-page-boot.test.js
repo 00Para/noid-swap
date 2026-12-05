@@ -121,7 +121,7 @@ test("program mode: an empty list shows the first-start guide with the live Para
   const emptyBox = empty.byId("pg-root").all((n) => n.className.split(/\s+/).includes("pg-empty"))[0];
   assert.ok(emptyBox, "the empty state is drawn");
   assert.equal(emptyBox.querySelector("h2").textContent, "No swaps yet");
-  assert.equal(emptyBox.querySelector("p").textContent, "Make one with New swap, or use the offer board if it is on.");
+  assert.equal(emptyBox.querySelector("p").textContent, "Make one with New swap, or take an offer from the Offers screen.");
   assert.equal(empty.byId("pg-root").all((n) => n.tag === "a").length, 0);
   const full = await programPage();
   assert.doesNotMatch(textOf(full.byId("pg-root")), /Before your first swap/);
