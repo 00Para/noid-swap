@@ -176,7 +176,11 @@ test("the form's estimate on a test network with no gas price uses the default c
 
 test("the server hands the form a default cap for the test networks and none for mainnet (which has its own cap)", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
-  assert.match(src, /: \{ estimate_cap_gwei: PRODUCTION_FEE_DEFAULTS\.gas_price_gwei \}/);
+  assert.match(src, /: \{ estimate_cap_gwei: feeDefaultsFor\(k\)\.gas_price_gwei \}/);
+  const { feeDefaultsFor, PRODUCTION_FEE_DEFAULTS } = require("../lib/swapform");
+  assert.equal(feeDefaultsFor("sepolia").gas_price_gwei, PRODUCTION_FEE_DEFAULTS.gas_price_gwei);
+  assert.equal(feeDefaultsFor("polygon-amoy").gas_price_gwei, "100");
+  assert.equal(feeDefaultsFor("bsc-testnet").gas_price_gwei, "5");
 });
 
 test("the approval writes the time of approving as HH:MM in program mode, with no seconds", async () => {

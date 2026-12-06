@@ -83,7 +83,7 @@ function copyFileInto(srcBase, dstBase, relPath) {
 const REPO_REPIN_FILES = [
   path.join("eth", "contracts", "HTLCPoseidonERC20.sol"),
   path.join("swap-cli", "src", "params.rs"),
-  path.join("eth", "scripts", "live.js"),
+  path.join("eth", "scripts", "evm-chains.js"),
   path.join("desktop", "scripts", "codehash-check.js"),
   path.join("desktop", "test", "codehash.test.js"),
   path.join("ui", "app", "lib", "swapform.js"),
@@ -917,8 +917,8 @@ describe("Sepolia ERC-20 Deployment & Re-pinning Toolkit", function () {
         expect(updatedSwapform).to.include(`token: "${NEW_SEPOLIA_USDT}"`);
         expect(updatedSwapform).to.not.include("TODO(sepolia-deploy)");
 
-        const updatedLive = fs.readFileSync(path.join(tmpRepo, "eth", "scripts", "live.js"), "utf8");
-        expect(updatedLive).to.include(`usdt: ethers.getAddress("${NEW_SEPOLIA_USDT}"),`);
+        const updatedChains = fs.readFileSync(path.join(tmpRepo, "eth", "scripts", "evm-chains.js"), "utf8");
+        expect(updatedChains).to.include(`usdt: tok("${NEW_SEPOLIA_USDT}", 6, null),`);
 
         const updatedCodehash = fs.readFileSync(
           path.join(tmpRepo, "desktop", "scripts", "codehash-check.js"),
@@ -961,7 +961,7 @@ describe("Sepolia ERC-20 Deployment & Re-pinning Toolkit", function () {
 
         // Verify updated JS files remain syntactically valid
         for (const rel of [
-          path.join("eth", "scripts", "live.js"),
+          path.join("eth", "scripts", "evm-chains.js"),
           path.join("desktop", "scripts", "codehash-check.js"),
           path.join("desktop", "test", "codehash.test.js"),
           path.join("ui", "app", "lib", "swapform.js"),
@@ -1089,10 +1089,10 @@ describe("Sepolia ERC-20 Deployment & Re-pinning Toolkit", function () {
         ).to.throw(/all-zero code hash/i);
 
         // Fail-closed on drifted target file (writes NOTHING if any pattern misses)
-        const livePath = path.join(tmpRepo, "eth", "scripts", "live.js");
+        const chainsPath = path.join(tmpRepo, "eth", "scripts", "evm-chains.js");
         const solPath = path.join(tmpRepo, "eth", "contracts", "HTLCPoseidonERC20.sol");
         const solBefore = fs.readFileSync(solPath, "utf8");
-        fs.writeFileSync(livePath, "// drifted file without expected pattern\n", "utf8");
+        fs.writeFileSync(chainsPath, "// drifted file without expected pattern\n", "utf8");
         expect(() =>
           deployTool.repinSepolia({ usdt: NEW_SEPOLIA_USDT, repoDir: tmpRepo, write: true })
         ).to.throw(/Fail-closed repin mismatch/i);

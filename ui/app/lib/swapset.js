@@ -29,7 +29,7 @@ const { createStepExecutor } = require("./stepexec");
 const { FirstSteps, wantedFor } = require("./firststeps");
 const { createRunJsonSource, readSlot } = require("./settingsource");
 const { createToolHasher } = require("./toolhash");
-const { PROFILES, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor } = require("./swapform");
+const { PROFILES, PROGRAM_PROFILES, MAINNET_PROFILES, PRODUCTION_FEE_DEFAULTS, feeDefaultsFor, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, NATIVE_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor, nativeAssetOf, erc20DecimalsOf } = require("./swapform");
 const { ENDED_PHASES, ALL_SPENDS } = require("./gate");
 const needtext = require("./needtext");
 const launchfacts = require("./launchfacts");
@@ -75,7 +75,7 @@ const REMOVE_WHY = Object.freeze({
 const SNAPSHOT_MS = 2500;
 const SCAN_STALE_MS = 5000;
 const NOID_DEC = /^(0|[1-9]\d{0,4})(\.\d{1,6})?$/; // up to five whole digits: the mainnet cap is 20,000 NOID
-const ETH_DEC = /^(0|[1-9]\d{0,1})(\.\d{1,18})?$/;
+const ETH_DEC = /^(0|[1-9]\d{0,5})(\.\d{1,18})?$/;
 const TOKEN_DEC = /^(0|[1-9]\d{0,5})(\.\d{1,6})?$/; // 6-decimal USDT/USDC (mainnet cap 2,500)
 const GWEI_DEC = /^(0|[1-9]\d{0,3})(\.\d{1,9})?$/;
 const WHOLE = /^[1-9]\d{0,15}$/;
@@ -428,9 +428,8 @@ class SwapSet {
 
   /** The node, fee and time keys of a run.json that come from the program settings for a profile; the rest are runsettings.DEFAULTS. */
   runJsonBase(ps, profile) {
-    const D = runsettings.DEFAULTS;
     const eth = ps.eth[profile];
-    if (!eth) throw new Error("no settings for this profile");
+    if (!eth || !eth.rpc) throw new Error("no settings for this profile");
     return {
       noid_rpc: ps.noid_rpc,
       noid_rpc2: ps.noid_rpc2,
@@ -444,7 +443,7 @@ class SwapSet {
       gas_price_gwei: null,
       priority_fee_gwei: null,
       deploy_block: null,
-      eth_start_margin: D.eth_start_margin,
+      eth_start_margin: runsettings.ethStartMarginFor(profile),
       lock_precheck_timeout_s: null,
     };
   }
@@ -556,16 +555,17 @@ class SwapSet {
       const l = swap.settingsSource.load();
       const s = l.ok ? l.settings : null;
       f.settings = s;
-      f.network = s ? (s.profile === "production" ? "mainnet" : "test") : null;
+      f.network = s ? (MAINNET_PROFILES.has(s.profile) ? "mainnet" : "test") : null;
       f.role = s ? s.role : swap.slot ? swap.slot.role : null;
       if (s) {
         const isErc20 = s.v === 2 || isErc20Asset(s.eth_asset);
-        const asset = isErc20 ? s.eth_asset : "ETH";
-        const quote = isErc20 ? intToDecimal(s.eth_token_amount, 6) : weiToDec(s.amount_wei);
-        const quoteCoin = isErc20 ? asset.toLowerCase() : "eth";
+        const asset = isErc20 ? s.eth_asset : nativeAssetOf(s.profile);
+        const quote = isErc20 ? intToDecimal(s.eth_token_amount, erc20DecimalsOf(s.profile)) : weiToDec(s.amount_wei);
+        const quoteCoin = asset.toLowerCase();
+        const spec = assetSpecFor(s.profile, asset);
         f.asset = asset;
         f.token = isErc20 ? s.eth_token : null;
-        f.issuer = asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
+        f.issuer = spec ? spec.issuer : asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
         f.quote_amount = quote;
         const noid = microToDec(s.amount_micronoid);
         f.label = s.role === "alice" ? `You sell ${noid} NOID for ${quote} ${asset}` : `You sell ${quote} ${asset} for ${noid} NOID`;
@@ -1229,19 +1229,21 @@ class SwapSet {
     if (role !== null && role !== "alice" && role !== "bob") errors.role = "alice or bob";
     const profile = need("profile");
     if (profile !== null && !Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile)) errors.profile = `one of ${Object.keys(PROGRAM_PROFILES).join(", ")}`;
-    const mainnet = profile === "production";
+    const profSpec = profile && Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile) ? PROGRAM_PROFILES[profile] : null;
+    const mainnet = MAINNET_PROFILES.has(profile);
     const rawAsset = str("eth_asset");
-    let ethAsset = "ETH";
+    let ethAsset = profile ? nativeAssetOf(profile) : "ETH";
     if (rawAsset !== null && rawAsset !== "") {
-      const norm = normalizeAsset(rawAsset);
-      if (!norm) errors.eth_asset = `one of ${ASSETS.join(", ")}`;
+      const norm = normalizeAsset(rawAsset, profile);
+      if (!norm) errors.eth_asset = `one of ${(profSpec ? profSpec.assets : ASSETS).join(", ")}`;
       else ethAsset = norm;
     }
     const isErc20 = isErc20Asset(ethAsset);
     const assetSpec = !errors.profile && !errors.eth_asset ? assetSpecFor(profile, ethAsset) : null;
-    // Fail-closed until the mainnet ERC-20 HTLC contract is deployed and pinned.
-    if (isErc20 && mainnet && !errors.profile && !PINNED_ERC20_CONTRACT.production) {
-      errors.contract = ERC20_MAINNET_UNDEPLOYED_MSG;
+    // Fail-closed until mainnet HTLC contracts are deployed and pinned.
+    if (mainnet && !errors.profile) {
+      if (isErc20 && !PINNED_ERC20_CONTRACT[profile]) errors.contract = ERC20_MAINNET_UNDEPLOYED_MSG;
+      else if (!isErc20 && !PINNED_CONTRACT[profile]) errors.contract = NATIVE_MAINNET_UNDEPLOYED_MSG;
     }
     // Ethereum mainnet: version 1 only, the two-node rule (no single-node switch); run.json's schema holds the same rules (and the caps), these give the form field-level words
     if (mainnet && !errors.profile) {
@@ -1270,12 +1272,14 @@ class SwapSet {
       }
       const amtField = rawTokAmt !== null && rawTokAmt !== "" ? "token_amount" : extraEth !== null && extraEth !== "" ? "eth_amount" : "token_amount";
       const amtStr = rawTokAmt !== null && rawTokAmt !== "" ? rawTokAmt : extraEth;
+      const dec = assetSpec ? assetSpec.decimals : 6;
+      const tokRe = dec > 6 ? ETH_DEC : TOKEN_DEC;
       if (amtStr === null || amtStr === "") {
         errors.token_amount = "required";
-      } else if (!TOKEN_DEC.test(amtStr) || decimalToInt(amtStr, 6) === 0n) {
-        errors[amtField] = `a decimal amount of ${ethAsset}, more than zero, at most 6 decimals`;
+      } else if (!tokRe.test(amtStr) || decimalToInt(amtStr, dec) === 0n) {
+        errors[amtField] = `a decimal amount of ${ethAsset}, more than zero, at most ${dec} decimals`;
       } else {
-        const units = decimalToInt(amtStr, 6);
+        const units = decimalToInt(amtStr, dec);
         if (assetSpec && units > assetSpec.maxBaseUnits) {
           errors[amtField] = `at most ${assetSpec.maxAmount} ${ethAsset} on ${profile}`;
         } else {
@@ -1312,7 +1316,7 @@ class SwapSet {
       const nativePin = profile && PINNED_CONTRACT[profile];
       if (ethToken && contract.toLowerCase() === ethToken.toLowerCase()) errors.contract = "contract cannot equal the ERC-20 token address";
       else if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = "ERC-20 swap cannot target the native-ETH HTLC contract";
-      else if (mainnet && PINNED_ERC20_CONTRACT.production && contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) {
+      else if (mainnet && PINNED_ERC20_CONTRACT[profile] && contract.toLowerCase() !== PINNED_ERC20_CONTRACT[profile].toLowerCase()) {
         errors.contract = "must be the pinned mainnet ERC-20 HTLC contract";
       }
     }
@@ -1367,15 +1371,23 @@ class SwapSet {
     let gas = optGwei("gas_price_gwei");
     let tip = optGwei("priority_fee_gwei");
     // mainnet: the fee cap and the tip start at the program's defaults when left empty (both stay editable and are part of the approved bytes)
+    const isLegacyGas = profSpec && profSpec.fee_model === "legacy_gas_price";
+    const maxCapGwei = profSpec && profSpec.max_cap_gwei != null ? BigInt(profSpec.max_cap_gwei) : runsettings.MAINNET_CAP_MAX_GWEI;
+    const maxTipGwei = profSpec && profSpec.max_tip_gwei != null ? BigInt(profSpec.max_tip_gwei) : MAINNET_TIP_MAX_GWEI;
+    const minTipGwei = profSpec && profSpec.min_tip_gwei != null ? BigInt(profSpec.min_tip_gwei) : null;
+    const feeDef = feeDefaultsFor(profile);
     if (mainnet) {
-      if (gas === null && !errors.gas_price_gwei) gas = PRODUCTION_FEE_DEFAULTS.gas_price_gwei;
-      if (tip === null && !errors.priority_fee_gwei && !errors.gas_price_gwei && decimalToInt(gas, 9) >= decimalToInt(PRODUCTION_FEE_DEFAULTS.priority_fee_gwei, 9)) tip = PRODUCTION_FEE_DEFAULTS.priority_fee_gwei;
+      if (gas === null && !errors.gas_price_gwei) gas = feeDef.gas_price_gwei;
+      if (!isLegacyGas && tip === null && !errors.priority_fee_gwei && !errors.gas_price_gwei && feeDef.priority_fee_gwei !== null) {
+        if (decimalToInt(gas, 9) >= decimalToInt(feeDef.priority_fee_gwei, 9)) tip = feeDef.priority_fee_gwei;
+      }
     }
-    // mainnet: a new swap's fee cap is at most 100 gwei (checked when a swap is made, never when its run.json is loaded; a stuck step can be re-sent at a higher cap, up to 300)
-    if (mainnet && gas !== null && !errors.gas_price_gwei && decimalToInt(gas, 9) > runsettings.MAINNET_CAP_MAX_GWEI * 10n ** 9n) errors.gas_price_gwei = "at most " + runsettings.MAINNET_CAP_MAX_GWEI + " gwei for a new swap on Ethereum mainnet: it is only the most you allow per gas";
-    // mainnet: the tip is paid on every Ethereum step, so it has a mainnet-sized limit of its own (a slip of the decimal point must not be accepted)
-    if (mainnet && tip !== null && gas !== null && !errors.priority_fee_gwei && !errors.gas_price_gwei) {
-      if (decimalToInt(tip, 9) > MAINNET_TIP_MAX_GWEI * 10n ** 9n) errors.priority_fee_gwei = "at most " + MAINNET_TIP_MAX_GWEI + " gwei on Ethereum mainnet: the tip is paid on every step (0.05 is the usual figure; check the decimal point)";
+    const netName = profile === "production" ? "Ethereum mainnet" : `${profile} mainnet`;
+    if (mainnet && gas !== null && !errors.gas_price_gwei && decimalToInt(gas, 9) > maxCapGwei * 10n ** 9n) errors.gas_price_gwei = "at most " + maxCapGwei + " gwei for a new swap on " + netName + ": it is only the most you allow per gas";
+    if (mainnet && isLegacyGas && tip !== null && !errors.priority_fee_gwei) errors.priority_fee_gwei = "not used on legacy-gas networks";
+    if (mainnet && !isLegacyGas && tip !== null && gas !== null && !errors.priority_fee_gwei && !errors.gas_price_gwei) {
+      if (decimalToInt(tip, 9) > maxTipGwei * 10n ** 9n) errors.priority_fee_gwei = "at most " + maxTipGwei + " gwei on " + netName + ": the tip is paid on every step (0.05 is the usual figure; check the decimal point)";
+      else if (minTipGwei !== null && decimalToInt(tip, 9) < minTipGwei * 10n ** 9n) errors.priority_fee_gwei = "at least " + minTipGwei + " gwei on " + profile;
       else if (decimalToInt(tip, 9) > decimalToInt(gas, 9)) errors.priority_fee_gwei = "the tip cannot be above the fee cap";
     }
     if (Object.keys(errors).length) return { ok: false, errors };

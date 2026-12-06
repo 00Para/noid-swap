@@ -48,7 +48,7 @@ const { demoPayload, scenarioList, FLAGS: DEMO_FLAGS } = require("./lib/demo");
 const { ReadOnlyRunner, validateConfig, TABLE: RUNNER_TABLE } = require("./lib/runner");
 const { ActionRunner, validateActionsConfig, runNumberOf, defaultRepoLiveDir, TABLE: ACTION_TABLE } = require("./lib/actions");
 const { AuditLog } = require("./lib/audit");
-const { validateForm, writeEnvLocal, envLocalState, PROFILES: FORM_PROFILES, ROLES: FORM_ROLES, LOCK_KINDS, pinFor, programPinFor, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, ASSETS, ASSET_SPECS, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, isErc20Asset } = require("./lib/swapform");
+const { validateForm, writeEnvLocal, envLocalState, PROFILES: FORM_PROFILES, ROLES: FORM_ROLES, LOCK_KINDS, pinFor, programPinFor, PROGRAM_PROFILES, MAINNET_PROFILES, PRODUCTION_FEE_DEFAULTS, feeDefaultsFor, ASSETS, ASSET_SPECS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, NATIVE_MAINNET_UNDEPLOYED_MSG, isErc20Asset, nativeAssetOf } = require("./lib/swapform");
 const invitation = require("./lib/invitation");
 const { pathCandidates } = require("./lib/runfolder");
 const { handleActionPost, ACTION_POSTS } = require("./lib/actionroutes");
@@ -1004,41 +1004,57 @@ const PROGRAM_BODY_MAX = {
   ...PROGRAM_BTC_BODY_MAX,
 };
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
+const releaseScope = require("./release-scope");
+const CORE_UI_EVM_PROFILES = new Set(["sepolia", "rehearsal", "production"]);
 const formProfileView = (settings) =>
   Object.fromEntries(
-    Object.entries(PROGRAM_PROFILES).map(([k, v]) => [
-      k,
-      {
-        chain: v.chain,
-        max_noid: Number(v.max_noid_micro) / 1e6,
-        max_eth: Number(v.max_eth_wei) / 1e18,
-        contract: programPinFor(k, settings) || null,
-        assets: Object.fromEntries(
-          ASSETS.map((a) => {
-            const sp = ASSET_SPECS[k][a];
-            const pin = programPinFor(k, settings, a) || null;
-            return [
-              a,
-              {
-                asset: sp.asset,
-                symbol: sp.symbol,
-                decimals: sp.decimals,
-                is_erc20: sp.isErc20,
-                token: sp.token,
-                issuer: sp.issuer,
-                contract: pin,
-                deployed: pin !== null || k === "rehearsal",
-                max_amount: sp.maxAmount,
-                max_base_units: sp.maxBaseUnits.toString(),
-              },
-            ];
-          }),
-        ),
-        ...(k === "production"
-          ? { mainnet: true, fee_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei, tip_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei }
-          : { estimate_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei }),
-      },
-    ]),
+    Object.entries(PROGRAM_PROFILES)
+      .filter(([k]) => releaseScope.EVM_L2_UI_ENABLED === true || CORE_UI_EVM_PROFILES.has(k))
+      .map(([k, v]) => {
+      const specs = ASSET_SPECS[k] || {};
+      const isMain = MAINNET_PROFILES.has(k);
+      return [
+        k,
+        {
+          chain: v.chain,
+          native_asset: v.native_asset || "ETH",
+          fee_model: v.fee_model || "eip1559",
+          eth_start_margin: v.eth_start_margin || 2400,
+          erc20_decimals: v.erc20_decimals || 6,
+          max_noid: Number(v.max_noid_micro) / 1e6,
+          max_eth: Number(v.max_eth_wei) / 1e18,
+          contract: programPinFor(k, settings) || null,
+          assets: Object.fromEntries(
+            Object.keys(specs).map((a) => {
+              const sp = specs[a];
+              const pin = programPinFor(k, settings, a) || null;
+              return [
+                a,
+                {
+                  asset: sp.asset,
+                  symbol: sp.symbol,
+                  decimals: sp.decimals,
+                  is_erc20: sp.isErc20,
+                  token: sp.token,
+                  issuer: sp.issuer,
+                  contract: pin,
+                  deployed: pin !== null || k === "rehearsal",
+                  max_amount: sp.maxAmount,
+                  max_base_units: sp.maxBaseUnits.toString(),
+                },
+              ];
+            }),
+          ),
+          ...(isMain
+            ? {
+                mainnet: true,
+                fee_cap_gwei: feeDefaultsFor(k).gas_price_gwei,
+                tip_gwei: feeDefaultsFor(k).priority_fee_gwei,
+              }
+            : { estimate_cap_gwei: feeDefaultsFor(k).gas_price_gwei }),
+        },
+      ];
+    }),
   );
 
 /**
@@ -1440,8 +1456,11 @@ function prepareInvitation(program, swap) {
   if (no) return { err: no };
   const l = swap.settingsSource.load();
   if (!l.ok) return { err: fileRefusal(409, FILE_WORDS.invitation_bad) };
-  if (l.settings.profile !== "sepolia" && l.settings.profile !== "production") return { err: fileRefusal(409, FILE_WORDS.invitation_network) };
-  if (l.settings.profile === "production" && isErc20Asset(l.settings.eth_asset) && !PINNED_ERC20_CONTRACT.production) return { err: fileRefusal(409, ERC20_MAINNET_UNDEPLOYED_MSG) };
+  if (!invitation.networkForProfile(l.settings.profile)) return { err: fileRefusal(409, FILE_WORDS.invitation_network) };
+  if (MAINNET_PROFILES.has(l.settings.profile)) {
+    if (isErc20Asset(l.settings.eth_asset) && !PINNED_ERC20_CONTRACT[l.settings.profile]) return { err: fileRefusal(409, ERC20_MAINNET_UNDEPLOYED_MSG) };
+    if (!isErc20Asset(l.settings.eth_asset) && !PINNED_CONTRACT[l.settings.profile]) return { err: fileRefusal(409, NATIVE_MAINNET_UNDEPLOYED_MSG) };
+  }
   const key = invitation.readBobKeyAddress(swap.dir);
   if (!key) return { err: fileRefusal(409, FILE_WORDS.invitation_key) };
   return { settings: l.settings, key };
@@ -2234,11 +2253,14 @@ function offerPostView(program, swapSet, swap, run, role, settings) {
     const ph = tk && typeof tk.phase_after === "string" ? tk.phase_after : null;
     const open = ph === null || ph === "received";
     let why = null;
-    if (settings.profile === "production" && isErc20Asset(settings.eth_asset) && !PINNED_ERC20_CONTRACT.production) why = ERC20_MAINNET_UNDEPLOYED_MSG;
-    else if (!key) why = "The offer can be posted once the program has made this swap's key.";
+    if (MAINNET_PROFILES.has(settings.profile)) {
+      if (isErc20Asset(settings.eth_asset) && !PINNED_ERC20_CONTRACT[settings.profile]) why = ERC20_MAINNET_UNDEPLOYED_MSG;
+      else if (!isErc20Asset(settings.eth_asset) && !PINNED_CONTRACT[settings.profile]) why = NATIVE_MAINNET_UNDEPLOYED_MSG;
+    }
+    if (!why && !key) why = "The offer can be posted once the program has made this swap's key.";
     else if (!open) why = "Alice's funding is already seen, or the swap has ended: an offer is for a swap that has not started.";
     else if (swap.readOnly) why = "This swap is open read-only.";
-    return { can_post: !why && !(posted && !posted.expired), why, network: settings.profile === "production" ? "mainnet" : "sepolia", relays: [...offerpost.RELAYS], expiry_hours: 24, note_max: offerpost.NOTE_MAX, posted };
+    return { can_post: !why && !(posted && !posted.expired), why, network: invitation.networkForProfile(settings.profile), relays: [...offerpost.RELAYS], expiry_hours: 24, note_max: offerpost.NOTE_MAX, posted };
   } catch {
     return null;
   }

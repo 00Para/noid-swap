@@ -60,6 +60,10 @@
     if (generated === null) return { ok: false, why: "bad_time" };
     if (o.eth_usd !== null && !posNum(o.eth_usd, MAX_USD)) return { ok: false, why: "bad_eth" };
     if (o.noid_usd !== null && !posNum(o.noid_usd, MAX_USD)) return { ok: false, why: "bad_noid" };
+    const hasPol = Object.prototype.hasOwnProperty.call(o, "pol_usd");
+    if (hasPol && o.pol_usd !== null && !posNum(o.pol_usd, MAX_USD)) return { ok: false, why: "bad_pol" };
+    const hasBnb = Object.prototype.hasOwnProperty.call(o, "bnb_usd");
+    if (hasBnb && o.bnb_usd !== null && !posNum(o.bnb_usd, MAX_USD)) return { ok: false, why: "bad_bnb" };
     const hasNoid = o.noid_usd !== null;
     let venue = null;
     if (o.noid_usd_venue === null) {
@@ -79,7 +83,10 @@
       if (noidTs === null) return { ok: false, why: "bad_time" };
     }
     if (hasNoid ? typeof o.noid_price_stale !== "boolean" : o.noid_price_stale !== undefined && typeof o.noid_price_stale !== "boolean") return { ok: false, why: "bad_stale" };
-    return { ok: true, ref: { eth_usd: o.eth_usd, noid_usd: o.noid_usd, venue, volume, generated_ms: generated, noid_ts_ms: noidTs, noid_stale: o.noid_price_stale === true } };
+    const ref = { eth_usd: o.eth_usd, noid_usd: o.noid_usd, venue, volume, generated_ms: generated, noid_ts_ms: noidTs, noid_stale: o.noid_price_stale === true };
+    if (hasPol) ref.pol_usd = o.pol_usd;
+    if (hasBnb) ref.bnb_usd = o.bnb_usd;
+    return { ok: true, ref };
   }
 
   const groupInt = (s) => s.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -106,22 +113,23 @@
   function view(ref, nowMs, swapRate, opts = {}) {
     const now = Number.isFinite(nowMs) ? nowMs : Date.now();
     const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
-    const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
+    const asset = rawAsset === "USDT" || rawAsset === "USDC" || rawAsset === "POL" || rawAsset === "BNB" ? rawAsset : "ETH";
     const isStable = asset === "USDT" || asset === "USDC";
     const none = (reason) => ({ state: "unavailable", grey: true, far: false, ref_line: reason ? `No market price to compare with right now (${reason}).` : "No market price to compare with right now.", swap_line: null, pct: null, reason: reason || null });
     if (!ref || typeof ref !== "object") return none(null);
-    if (!isStable && !posNum(ref.eth_usd, MAX_USD)) return none("no ETH price yet");
+    const quoteUsd = asset === "POL" ? ref.pol_usd : asset === "BNB" ? ref.bnb_usd : ref.eth_usd;
+    if (!isStable && !posNum(quoteUsd, MAX_USD)) return none(`no ${asset} price yet`);
     if (!posNum(ref.noid_usd, MAX_USD)) return none("no NOID price yet");
     const age = Math.max(Math.max(0, now - ref.generated_ms), ref.noid_ts_ms === null ? 0 : Math.max(0, now - ref.noid_ts_ms));
     if (age > EXPIRE_MS) return none("the last price is too old");
     if (ref.noid_stale === true) return none("the exchange's NOID price is out of date");
     if (typeof ref.volume !== "number" || ref.volume < LOW_VOLUME_USD) return none("too few NOID trades to trust a price");
-    const rate = isStable ? 1 / ref.noid_usd : ref.eth_usd / ref.noid_usd;
+    const rate = isStable ? 1 / ref.noid_usd : quoteUsd / ref.noid_usd;
     const stale = age > STALE_MS;
     const venue = typeof ref.venue === "string" && VENUE.test(ref.venue) ? ref.venue : "an exchange";
     const refLine = isStable
       ? `Market reference${stale ? " (stale)" : ""}: 1 ${asset} ≈ ${fmtRate(rate, 4)} NOID ($1 peg assumed; ${ageText(age)} old; NOID price from one small exchange, ${venue}).`
-      : `Market reference${stale ? " (stale)" : ""}: 1 ETH ≈ ${fmtRate(rate, 4)} NOID (${ageText(age)} old; NOID price from one small exchange, ${venue}).`;
+      : `Market reference${stale ? " (stale)" : ""}: 1 ${asset} ≈ ${fmtRate(rate, 4)} NOID (${ageText(age)} old; NOID price from one small exchange, ${venue}).`;
     if (stale) return { state: "stale", grey: true, far: false, ref_line: refLine, swap_line: null, pct: null, reason: null };
     if (!(typeof swapRate === "number" && Number.isFinite(swapRate) && swapRate > 0)) return { state: "ok", grey: false, far: false, ref_line: refLine, swap_line: null, pct: null, reason: null };
     const pct = (swapRate / rate - 1) * 100;

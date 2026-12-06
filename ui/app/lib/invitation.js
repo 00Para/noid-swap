@@ -16,16 +16,39 @@ const { strictParse } = require("./programsettings");
 const { ethAddressProblem, noidAddressProblem } = require("./walletrun");
 const {
   PROGRAM_PROFILES,
+  MAINNET_PROFILES,
   PINNED_CONTRACT,
   PINNED_ERC20_CONTRACT,
   ERC20_MAINNET_UNDEPLOYED_MSG,
+  NATIVE_MAINNET_UNDEPLOYED_MSG,
   ERC20_ASSETS,
   assetSpecFor,
   isErc20Asset,
+  nativeAssetOf,
 } = require("./swapform");
 
-// the network word of the file -> the program's profile (the file says "mainnet" for Ethereum mainnet: caps of the production profile, contract version 1 only)
-const NETWORKS = Object.freeze({ sepolia: "sepolia", mainnet: "production" });
+// the network word of the file -> the program's profile ("mainnet" -> "production" for Ethereum L1; Multi-EVM profiles use their canonical slug)
+const NETWORKS = Object.freeze({
+  sepolia: "sepolia",
+  mainnet: "production",
+  base: "base",
+  "base-sepolia": "base-sepolia",
+  optimism: "optimism",
+  "optimism-sepolia": "optimism-sepolia",
+  arbitrum: "arbitrum",
+  "arbitrum-sepolia": "arbitrum-sepolia",
+  polygon: "polygon",
+  "polygon-amoy": "polygon-amoy",
+  bsc: "bsc",
+  "bsc-testnet": "bsc-testnet",
+});
+
+function networkForProfile(profile) {
+  if (typeof profile !== "string") return null;
+  if (profile === "production") return "mainnet";
+  if (profile !== "mainnet" && Object.prototype.hasOwnProperty.call(NETWORKS, profile)) return profile;
+  return null;
+}
 
 const KIND = "no1d-swap-invitation";
 const CODE_PREFIX = "no1dinv1:";
@@ -47,19 +70,33 @@ const WORDS = Object.freeze({
 
 const NOID_MICRO = /^[1-9][0-9]{0,15}$/;
 const ETH_WEI = /^[1-9][0-9]{0,30}$/;
-const TOKEN_UNITS = /^[1-9][0-9]{0,15}$/;
+const TOKEN_UNITS_6 = /^[1-9][0-9]{0,15}$/;
+const TOKEN_UNITS_18 = /^[1-9][0-9]{0,23}$/;
+const TOKEN_UNITS = TOKEN_UNITS_18;
 const WALLET_ADDRESSES = "wallet-addresses.txt";
 const ETH_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 
 const isPlain = (o) => o !== null && typeof o === "object" && !Array.isArray(o) && Object.getPrototypeOf(o) === Object.prototype;
 
-/** Whole micro-NOID or wei (digits, BigInt) as a decimal with no trailing zeros: "5000000", 6 -> "5"; "1", 6 -> "0.000001". */
+/** Whole micro-NOID, wei, or token base units (digits, BigInt) as a decimal with no trailing zeros: "5000000", 6 -> "5"; "1", 6 -> "0.000001". */
 function toDecimal(digits, places) {
   const n = BigInt(digits);
   const unit = 10n ** BigInt(places);
   const whole = n / unit;
   const frac = (n % unit).toString().padStart(places, "0").replace(/0+$/, "");
   return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+/** Exact positive decimal string to base-unit integer string ("25.5", 6 -> "25500000"; "12.5", 18 -> "12500000000000000000"), or null on invalid input. */
+function fromDecimal(text, places) {
+  if (typeof text !== "string" || !Number.isInteger(places) || places < 0 || places > 18) return null;
+  const s = text.trim();
+  const m = /^(0|[1-9][0-9]{0,18})(?:\.([0-9]+))?$/.exec(s);
+  if (!m) return null;
+  const frac = m[2] || "";
+  if (frac.length > places) return null;
+  const n = BigInt(m[1]) * 10n ** BigInt(places) + BigInt(frac.padEnd(places, "0") || "0");
+  return n > 0n ? n.toString() : null;
 }
 
 /**
@@ -72,22 +109,24 @@ function toDecimal(digits, places) {
 function build(settings, bobEth) {
   if (!settings || typeof settings !== "object") throw new Error("the swap's settings are missing");
   if (settings.role !== "bob") throw new Error("only the side that sells ETH makes an invitation");
-  if (settings.profile !== "sepolia" && settings.profile !== "production") throw new Error("invitations are made for Sepolia and Ethereum mainnet swaps only");
+  const network = networkForProfile(settings.profile);
+  if (!network) throw new Error("invitations are made for Sepolia, Ethereum mainnet, and supported EVM networks only");
   const need = (k, v) => {
     if (v === null || v === undefined || v === "") throw new Error(`the swap has no ${k}`);
     return v;
   };
+  const isMain = MAINNET_PROFILES.has(settings.profile);
   const isErc20 = settings.v === 2 || isErc20Asset(settings.eth_asset);
   let obj;
   if (isErc20) {
-    if (settings.profile === "production" && !PINNED_ERC20_CONTRACT.production) {
+    if (isMain && !PINNED_ERC20_CONTRACT[settings.profile]) {
       throw new Error(ERC20_MAINNET_UNDEPLOYED_MSG);
     }
     const asset = String(need("eth_asset", settings.eth_asset)).toUpperCase();
     obj = {
       kind: KIND,
       v: 2,
-      network: settings.profile === "production" ? "mainnet" : "sepolia",
+      network,
       asset,
       token: need("eth_token", settings.eth_token),
       contract: need("contract", settings.contract),
@@ -98,10 +137,13 @@ function build(settings, bobEth) {
       bob_eth: need("the swap key's address", bobEth),
     };
   } else {
+    if (isMain && !PINNED_CONTRACT[settings.profile]) {
+      throw new Error(NATIVE_MAINNET_UNDEPLOYED_MSG);
+    }
     obj = {
       kind: KIND,
       v: 1,
-      network: settings.profile === "production" ? "mainnet" : "sepolia",
+      network,
       contract: need("contract", settings.contract),
       contract_version: need("contract_version", settings.contract_version),
       noid_micronoid: String(need("amount_micronoid", settings.amount_micronoid)),
@@ -140,9 +182,10 @@ function parse(text) {
   if (keys.length !== expectedKeys.length || !expectedKeys.every((k) => Object.prototype.hasOwnProperty.call(o, k))) return no(WORDS.DAMAGED);
   if (typeof o.network !== "string" || !Object.prototype.hasOwnProperty.call(NETWORKS, o.network)) return no(WORDS.NETWORK);
   const profile = NETWORKS[o.network];
+  const isMain = MAINNET_PROFILES.has(profile);
   if (o.contract_version !== 1 && o.contract_version !== 2) return no(WORDS.value("contract_version"));
   if (o.v === 2) {
-    if (profile === "production" && !PINNED_ERC20_CONTRACT.production) {
+    if (isMain && !PINNED_ERC20_CONTRACT[profile]) {
       return no(ERC20_MAINNET_UNDEPLOYED_MSG);
     }
     for (const k of ["asset", "token", "contract", "noid_micronoid", "token_amount", "bob_noid", "bob_eth"]) {
@@ -150,17 +193,23 @@ function parse(text) {
     }
     if (!ERC20_ASSETS.includes(o.asset)) return no(WORDS.value("asset"));
     const assetSpec = assetSpecFor(profile, o.asset);
-    if (!assetSpec || o.token !== assetSpec.token) return no(WORDS.value("token"));
+    if (!assetSpec || !assetSpec.isErc20) return no(WORDS.value("asset"));
+    if (assetSpec.token !== null) {
+      if (o.token !== assetSpec.token) return no(WORDS.value("token"));
+    } else if (ethAddressProblem(o.token) || /^0x0{40}$/i.test(o.token)) {
+      return no(WORDS.value("token"));
+    }
     if (ethAddressProblem(o.contract)) return no(WORDS.value("contract"));
     if (/^0x0{40}$/i.test(o.contract)) return no(WORDS.value("contract"));
     if (o.contract.toLowerCase() === o.token.toLowerCase()) return no(WORDS.value("contract"));
     const nativePin = PINNED_CONTRACT[profile];
     if (nativePin && o.contract.toLowerCase() === nativePin.toLowerCase()) return no(WORDS.value("contract"));
-    if (profile === "production" && o.contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) {
+    if (isMain && o.contract.toLowerCase() !== PINNED_ERC20_CONTRACT[profile].toLowerCase()) {
       return no(WORDS.value("contract"));
     }
     if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
-    if (!TOKEN_UNITS.test(o.token_amount)) return no(WORDS.value("token_amount"));
+    const tokenRe = assetSpec.decimals > 6 ? TOKEN_UNITS_18 : TOKEN_UNITS_6;
+    if (!tokenRe.test(o.token_amount)) return no(WORDS.value("token_amount"));
     if (noidAddressProblem(o.bob_noid)) return no(WORDS.value("bob_noid"));
     if (ethAddressProblem(o.bob_eth)) return no(WORDS.value("bob_eth"));
     if (
@@ -170,7 +219,7 @@ function parse(text) {
     ) {
       return no(WORDS.value("bob_eth"));
     }
-    if (profile === "production" && o.contract_version !== 1) return no(WORDS.VERSION);
+    if (isMain && o.contract_version !== 1) return no(WORDS.VERSION);
     const caps = PROGRAM_PROFILES[profile];
     if (BigInt(o.noid_micronoid) > caps.max_noid_micro || BigInt(o.token_amount) > assetSpec.maxBaseUnits) return no(WORDS.CAPS);
     return {
@@ -182,29 +231,35 @@ function parse(text) {
         eth_token: o.token,
         contract_version: String(o.contract_version),
         noid_amount: toDecimal(o.noid_micronoid, 6),
-        token_amount: toDecimal(o.token_amount, 6),
+        token_amount: toDecimal(o.token_amount, assetSpec.decimals),
         contract: o.contract,
         bob_noid: o.bob_noid,
         bob_eth: o.bob_eth,
       },
     };
   }
+  if (isMain && !PINNED_CONTRACT[profile]) return no(NATIVE_MAINNET_UNDEPLOYED_MSG);
   for (const k of ["contract", "noid_micronoid", "eth_wei", "bob_noid", "bob_eth"]) if (typeof o[k] !== "string") return no(WORDS.value(k));
   if (ethAddressProblem(o.contract)) return no(WORDS.value("contract"));
   if (/^0x0{40}$/i.test(o.contract)) return no(WORDS.value("contract"));
+  if (isMain && profile !== "production" && o.contract.toLowerCase() !== PINNED_CONTRACT[profile].toLowerCase()) {
+    return no(WORDS.value("contract"));
+  }
   if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
   if (!ETH_WEI.test(o.eth_wei)) return no(WORDS.value("eth_wei"));
   if (noidAddressProblem(o.bob_noid)) return no(WORDS.value("bob_noid"));
   if (ethAddressProblem(o.bob_eth)) return no(WORDS.value("bob_eth"));
   if (/^0x0{40}$/i.test(o.bob_eth) || o.bob_eth.toLowerCase() === o.contract.toLowerCase()) return no(WORDS.value("bob_eth"));
-  if (profile === "production" && o.contract_version !== 1) return no(WORDS.VERSION);
+  if (isMain && o.contract_version !== 1) return no(WORDS.VERSION);
   const caps = PROGRAM_PROFILES[profile];
   if (BigInt(o.noid_micronoid) > caps.max_noid_micro || BigInt(o.eth_wei) > caps.max_eth_wei) return no(WORDS.CAPS);
+  const nativeAsset = nativeAssetOf(profile);
   return {
     ok: true,
     fields: {
       role: "alice",
       profile,
+      ...(nativeAsset !== "ETH" ? { eth_asset: nativeAsset } : {}),
       contract_version: String(o.contract_version),
       noid_amount: toDecimal(o.noid_micronoid, 6),
       eth_amount: toDecimal(o.eth_wei, 18),
@@ -295,4 +350,4 @@ function parseCode(input) {
   return parse(text);
 }
 
-module.exports = { KIND, CODE_PREFIX, KEYS, KEYS_V2, MAX_BYTES, MAX_CODE_CHARS, WORDS, build, parse, encodeCode, parseCode, readBobKeyAddress, toDecimal };
+module.exports = { KIND, CODE_PREFIX, NETWORKS, networkForProfile, KEYS, KEYS_V2, MAX_BYTES, MAX_CODE_CHARS, WORDS, build, parse, encodeCode, parseCode, readBobKeyAddress, toDecimal, fromDecimal };

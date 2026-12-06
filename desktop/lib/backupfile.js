@@ -51,7 +51,35 @@ const ENTRY_KEYS = Object.freeze(["path", "sha256", "b64"]);
 const REGISTRY_KEYS = Object.freeze(["hashlock", "role"]);
 
 const ROLES = Object.freeze(["alice", "bob"]);
-const PROFILES = Object.freeze(["sepolia", "rehearsal", "production"]);
+const PROFILES = Object.freeze([
+  "sepolia",
+  "rehearsal",
+  "production",
+  "base",
+  "base-sepolia",
+  "optimism",
+  "optimism-sepolia",
+  "arbitrum",
+  "arbitrum-sepolia",
+  "polygon",
+  "polygon-amoy",
+  "bsc",
+  "bsc-testnet",
+]);
+const PROFILE_CHAINS = Object.freeze({
+  production: 1,
+  sepolia: 11155111,
+  base: 8453,
+  "base-sepolia": 84532,
+  optimism: 10,
+  "optimism-sepolia": 11155420,
+  arbitrum: 42161,
+  "arbitrum-sepolia": 421614,
+  polygon: 137,
+  "polygon-amoy": 80002,
+  bsc: 56,
+  "bsc-testnet": 97,
+});
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX24 = /^[0-9a-f]{24}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
@@ -278,9 +306,11 @@ function checkEntry(entry, allowPath) {
 }
 
 function profileMatchesChain(profile, chainId) {
-  if (profile === "production") return chainId === 1;
-  if (profile === "sepolia") return chainId === 11155111;
-  return Number.isInteger(chainId) && chainId > 0;
+  if (Object.prototype.hasOwnProperty.call(PROFILE_CHAINS, profile)) {
+    return chainId === PROFILE_CHAINS[profile];
+  }
+  if (profile === "rehearsal") return Number.isInteger(chainId) && chainId > 0;
+  return false;
 }
 
 /**
@@ -436,6 +466,9 @@ module.exports = {
   MAX_OUTER_BYTES,
   MAX_PLAIN_BYTES,
   ALLOWED_BACKUP_PATHS,
+  PROFILES,
+  PROFILE_CHAINS,
+  profileMatchesChain,
   WORDS,
   BackupFileError,
   sha256Hex,

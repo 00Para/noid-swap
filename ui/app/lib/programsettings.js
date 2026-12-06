@@ -21,6 +21,8 @@ const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
 const { PROGRAM_PROFILES: PROFILES, PROFILES: TEST_PROFILES } = require("./swapform");
 
 const FILE = "settings.json";
+const CORE_ETH_PROFILES = Object.freeze(["sepolia", "rehearsal", "production"]);
+const EXTRA_ETH_PROFILES = Object.freeze(Object.keys(PROFILES).filter((k) => !CORE_ETH_PROFILES.includes(k)));
 // What each mainnet endpoint sees (shown beside the setting): this machine's IP address, the swap key's address, the contract, the lock id, the timing and, at the sweep, the payout address.
 const PRODUCTION_ETH_RPC = "https://ethereum-rpc.publicnode.com";
 const PRODUCTION_ETH_RPC2 = "https://rpc.mevblocker.io";
@@ -39,6 +41,8 @@ class ProgramSettingsError extends Error {
 
 /** The settings a fresh installation has (no settings.json). */
 function defaults() {
+  const extraEth = {};
+  for (const prof of EXTRA_ETH_PROFILES) extraEth[prof] = { rpc: null, rpc2: null };
   return {
     v: 1,
     noid_rpc: "http://127.0.0.1:9601",
@@ -49,6 +53,7 @@ function defaults() {
       rehearsal: { rpc: "http://127.0.0.1:8545", rpc2: null },
       // Ethereum mainnet (decision D4): two public endpoints from two operators, so the second-node rule holds without a single-node switch
       production: { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 },
+      ...extraEth,
     },
     eth_rpc2_remote: false,
     rpc_timeout_s: 60,
@@ -175,7 +180,7 @@ function validate(o) {
   if (!plain(o.eth)) bad("eth", "an object with sepolia, rehearsal and production");
   else {
     for (const k of Object.keys(o.eth)) if (!Object.prototype.hasOwnProperty.call(PROFILES, k)) bad(`eth.${k}`, "not a profile");
-    for (const prof of Object.keys(PROFILES)) {
+    for (const prof of CORE_ETH_PROFILES) {
       const e = o.eth[prof];
       if (!plain(e)) {
         bad(`eth.${prof}`, "an object with rpc and rpc2");
@@ -185,6 +190,20 @@ function validate(o) {
       url(`eth.${prof}.rpc`, e.rpc === undefined ? null : e.rpc, { nullable: false });
       url(`eth.${prof}.rpc2`, e.rpc2 === undefined ? null : e.rpc2, { nullable: true });
       if (sameNodeUrl(e.rpc, e.rpc2)) bad(`eth.${prof}.rpc2`, "must be a different node from rpc");
+    }
+    for (const prof of EXTRA_ETH_PROFILES) {
+      if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) continue;
+      const e = o.eth[prof];
+      if (!plain(e)) {
+        bad(`eth.${prof}`, "an object with rpc and rpc2");
+        continue;
+      }
+      for (const k of Object.keys(e)) if (k !== "rpc" && k !== "rpc2") bad(`eth.${prof}.${k}`, "not a setting of this version");
+      if (!Object.prototype.hasOwnProperty.call(e, "rpc")) bad(`eth.${prof}.rpc`, "missing");
+      else url(`eth.${prof}.rpc`, e.rpc, { nullable: true });
+      if (!Object.prototype.hasOwnProperty.call(e, "rpc2")) bad(`eth.${prof}.rpc2`, "missing");
+      else url(`eth.${prof}.rpc2`, e.rpc2, { nullable: true });
+      if (e.rpc !== null && sameNodeUrl(e.rpc, e.rpc2)) bad(`eth.${prof}.rpc2`, "must be a different node from rpc");
     }
     if (o.eth_rpc2_remote === true && !Object.values(o.eth).some((e) => plain(e) && e.rpc2)) bad("eth_rpc2_remote", "true only with a second node");
   }
@@ -235,6 +254,11 @@ function parseValid(text) {
   // a settings.json written before R23-1 has no `eth_payout_profile`: the network of the saved address is not known
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "eth_payout_profile")) o.eth_payout_profile = null;
   if (plain(o) && plain(o.eth) && !Object.prototype.hasOwnProperty.call(o.eth, "production")) o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
+  if (plain(o) && plain(o.eth)) {
+    for (const prof of EXTRA_ETH_PROFILES) {
+      if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) o.eth[prof] = { rpc: null, rpc2: null };
+    }
+  }
   const errs = validate(o);
   const keys = Object.keys(errs);
   if (keys.length) throw new ProgramSettingsError(`settings.json is refused: ${keys.slice(0, 4).map((k) => `${k || "settings"}: ${errs[k]}`).join("; ")}${keys.length > 4 ? `; and ${keys.length - 4} more` : ""}`, keys.map((k) => ({ key: k, why: errs[k] })));

@@ -55,15 +55,15 @@ const USAGE: &str = "usage:
   swap-cli new-alice --out FILE --alice o1.. --bob o1.. --amount MICRONOID --fee-estimate MICRONOID
                      --h-create HEIGHT --eth-contract 0x.. --eth-chain-id N (--eth-amount-wei N | --eth-amount-units N)
                      --eth-receiver 0x.. --eth-sender 0x.. [--variant raw|stock]
-                     [--eth-asset eth|usdt|usdc] [--eth-token 0x..]
-                     [--eth-code-hash 0x..] [--profile production|rehearsal|sepolia] [--contract-version 1|2]
+                     [--eth-asset eth|pol|bnb|usdt|usdc] [--eth-token 0x..]
+                     [--eth-code-hash 0x..] [--profile production|rehearsal|sepolia|base|base-sepolia|optimism|optimism-sepolia|arbitrum|arbitrum-sepolia|polygon|polygon-amoy|bsc|bsc-testnet] [--contract-version 1|2]
                      [--floor-seen MICRONOID] [--passphrase-env VAR] [--registry FILE] [--eth-lock-kind sha256|poseidon]
                      (the bundle printed on stdout carries a `bundle_check`; hand it to Bob as a file and compare the `bundle check:` line on stderr on both machines; the line `bundle digest: <64 hex>` after it is the whole digest, for a program)
-                     (--eth-asset: eth (default, 18 decimals, --eth-amount-wei; or --eth-amount-units when --eth-asset eth is explicit) or an allowlisted 6-decimal ERC-20 stablecoin
-                      usdt|usdc (--eth-lock-kind poseidon, --variant raw, --eth-amount-units required, --eth-amount-wei refused; --eth-token defaults
-                      to the profile's allowlisted token address and must match if given, refused for eth))
-                     (--eth-lock-kind: the Ethereum lock. sha256 (default) = HTLC.sol keyed on SHA-256(s), native ETH only, Bob needs the equivalence proof; poseidon =
-                      HTLCPoseidonV2.sol (ETH) or HTLCPoseidonERC20.sol (USDT/USDC) keyed on A = Addr(s), the raw variant only, NO equivalence proof, the lock word is the NOID claim authority;
+                     (--eth-asset: native chain asset eth|pol|bnb (18 decimals, --eth-amount-wei; or --eth-amount-units when --eth-asset is explicit) or an allowlisted ERC-20 stablecoin
+                      usdt|usdc (6 decimals on ETH/L2/Polygon, 18 decimals on BSC; --eth-lock-kind poseidon, --variant raw, --eth-amount-units required, --eth-amount-wei refused;
+                      --eth-token defaults to the profile's allowlisted token address and must match if given, refused for native assets))
+                     (--eth-lock-kind: the Ethereum lock. sha256 (default) = HTLC.sol keyed on SHA-256(s), native assets only, Bob needs the equivalence proof; poseidon =
+                      HTLCPoseidonV2.sol (native ETH/POL/BNB) or HTLCPoseidonERC20.sol / HTLCPoseidonERC20V2.sol (USDT/USDC) keyed on A = Addr(s), the raw variant only, NO equivalence proof, the lock word is the NOID claim authority;
                       the bundle carries a non-default kind and Bob must ask for the same)
                      (--eth-code-hash is optional: the keccak256 of the HTLC runtime code is compiled into this tool; an ETH spend is refused
                       unless the contract on chain has exactly that code; a given value must equal it, no value pins another contract)
@@ -72,11 +72,11 @@ const USAGE: &str = "usage:
                       1 % of the amount; default 1; the bundle carries a non-default version and Bob must ask for the same;
                       --floor-seen = the highest relay floor you saw in the last 24 h, v2 only, ignored with a note for v1)
                      (rehearsal: short windows, at most 20 NOID, 0.01 ETH, 25 USDT/USDC, Ethereum chain 31337 only; sepolia: the same caps, chain 11155111 only,
-                      windows long enough for the real Sepolia finality; the bundle carries the profile)
+                      windows long enough for the real Sepolia finality; multi-EVM profiles pin their canonical chain IDs, finality/confirmation floors, and token allowlists; the bundle carries the profile)
   swap-cli new-bob --bundle FILE --out FILE --bob o1.. --amount MICRONOID --eth-chain-id N --eth-contract 0x..
-                   (--eth-amount-wei N | --eth-amount-units N) --eth-sender 0x.. [--eth-asset eth|usdt|usdc] [--eth-token 0x..]
+                   (--eth-amount-wei N | --eth-amount-units N) --eth-sender 0x.. [--eth-asset eth|pol|bnb|usdt|usdc] [--eth-token 0x..]
                    [--eth-code-hash 0x..] [--variant raw|stock]
-                   [--profile production|rehearsal|sepolia] [--contract-version 1|2] [--pinned-image-id HEX] [--eth-lock-kind sha256|poseidon]
+                   [--profile production|rehearsal|sepolia|base|base-sepolia|optimism|optimism-sepolia|arbitrum|arbitrum-sepolia|polygon|polygon-amoy|bsc|bsc-testnet] [--contract-version 1|2] [--pinned-image-id HEX] [--eth-lock-kind sha256|poseidon]
                    --receipt FILE --equiv-prove BIN [--registry FILE] [--allow-unchecked-bundle]
                    (new-bob verifies the bundle's `bundle_check` before anything else; a bundle without one is refused unless --allow-unchecked-bundle, for bundles made before the check existed)
                    (--eth-lock-kind poseidon: NO --receipt, --equiv-prove, --equiv-*, --pinned-image-id (refused); the tool runs the client R self-test
@@ -117,7 +117,7 @@ const USAGE: &str = "usage:
                  [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS]
                  (Bob only; dry run unless --submit; --submit needs a live --noid-rpc)
   swap-cli alice-params FILE [--definition-out FILE] [--params-out FILE] [--check-object FILE]
-  swap-cli gates --d HEIGHT --h-now HEIGHT --t-now UNIX [--h-final HEIGHT] [--profile production|rehearsal|sepolia]
+  swap-cli gates --d HEIGHT --h-now HEIGHT --t-now UNIX [--h-final HEIGHT] [--profile production|rehearsal|sepolia|base|base-sepolia|optimism|optimism-sepolia|arbitrum|arbitrum-sepolia|polygon|polygon-amoy|bsc|bsc-testnet]
   swap-cli wallet new --out WALLETFILE [--passphrase-env VAR]
                 (the NOID swap wallet, piece 2a: a fresh throwaway wallet for ONE swap. `new` makes the wallet (a random 32-byte master secret, sealed with the
                  passphrase) and prints its address; hand the file to `new-alice --wallet WALLETFILE [--payout o1..]`, which seals the secret into the swap file and
@@ -1098,7 +1098,7 @@ fn tick(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "lock_kind": file.public.params.eth.lock_kind,
         "bob_sender": format!("0x{}", hex::encode(file.public.params.eth.bob_sender)),
     });
-    if file.public.params.eth.asset.is_erc20() {
+    if !file.public.params.eth.asset.is_eth() {
         swap_terms_eth["asset"] = serde_json::json!(file.public.params.eth.asset.as_str());
         if let Some(tok) = file.public.params.eth.token {
             swap_terms_eth["token"] = serde_json::json!(format!("0x{}", hex::encode(tok)));
@@ -1441,15 +1441,18 @@ fn required_u64(flags: &HashMap<String, Vec<String>>, key: &str, why: &str) -> R
 }
 
 /// REVIEW-3 F1: `--eth-code-hash` is optional. Omitted -> the code hash compiled into this build
-/// for `(kind, asset)`; given -> it must equal that constant, else refused (no override, no escape flag).
-fn eth_code_hash_flag(flags: &HashMap<String, Vec<String>>, kind: LockKind, asset: EthAsset) -> Res<[u8; 32]> {
-    let pin = swap_cli::params::code_hash_for_asset(kind, asset)?;
+/// for `(profile, kind, asset)`; given -> it must equal that constant, else refused (no override, no escape flag).
+fn eth_code_hash_flag(flags: &HashMap<String, Vec<String>>, profile: ProfileName, kind: LockKind, asset: EthAsset) -> Res<[u8; 32]> {
+    let pin = swap_cli::params::code_hash_for_profile_asset(profile, kind, asset)?;
     let Some(text) = flags.get("eth-code-hash").and_then(|v| v.first()) else {
         return Ok(pin);
     };
     let given = parse_hex32(text).map_err(|e| format!("--eth-code-hash: {e}"))?;
     if given != pin {
-        return Err(format!("--eth-code-hash: {}", swap_cli::swapfile::other_contract_message_for(kind, asset, "the given value", &given)));
+        return Err(format!(
+            "--eth-code-hash: {}",
+            swap_cli::swapfile::other_contract_message_for_profile(profile, kind, asset, "the given value", &given)
+        ));
     }
     Ok(given)
 }
@@ -1462,22 +1465,26 @@ fn parse_lock_kind(flags: &HashMap<String, Vec<String>>) -> Res<LockKind> {
     }
 }
 
-/// `--eth-asset eth|usdt|usdc`; `eth` (native ETH) when absent.
-fn parse_eth_asset(flags: &HashMap<String, Vec<String>>) -> Res<EthAsset> {
+/// `--eth-asset eth|pol|bnb|usdt|usdc`; defaults to the profile's native asset (`eth`, `pol`, or `bnb`) when absent.
+fn parse_eth_asset(flags: &HashMap<String, Vec<String>>, profile: ProfileName) -> Res<EthAsset> {
     match flags.get("eth-asset").and_then(|v| v.first()) {
-        None => Ok(EthAsset::Eth),
+        None => Ok(profile.native_asset()),
         Some(v) => v.parse::<EthAsset>().map_err(|e| format!("--eth-asset: {e}")),
     }
 }
 
-/// `--eth-token 0x..`: refused for native ETH; defaults to `allowed_token_address(profile, asset)` for `usdt|usdc`
-/// and refuses any mismatched address.
+/// `--eth-token 0x..`: refused for native assets (`eth|pol|bnb`); defaults to `allowed_token_address(profile, asset)`
+/// for `usdt|usdc` and refuses any mismatched address.
 fn parse_eth_token(flags: &HashMap<String, Vec<String>>, profile: ProfileName, asset: EthAsset) -> Res<Option<[u8; 20]>> {
     let given = flags.get("eth-token").and_then(|v| v.first());
     match asset {
-        EthAsset::Eth => {
+        EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb => {
+            asset.validate_for_profile(profile)?;
             if given.is_some() {
-                return Err("--eth-token cannot be used with --eth-asset eth (native ETH has no token contract)".into());
+                return Err(format!(
+                    "--eth-token cannot be used with --eth-asset {asset} (native {} has no token contract)",
+                    asset.ticker()
+                ));
             }
             Ok(None)
         }
@@ -1503,29 +1510,30 @@ fn parse_eth_token(flags: &HashMap<String, Vec<String>>, profile: ProfileName, a
     }
 }
 
-/// Ethereum-side amount in base units (`10^-18` wei for ETH, `10^-6` micro-units for USDT/USDC).
-/// Refuses passing both `--eth-amount-wei` and `--eth-amount-units`, refuses `--eth-amount-wei`
-/// for ERC-20 assets so 18-decimal wei can never be passed for 6-decimal USDT/USDC, and refuses
-/// `--eth-amount-units` unless `--eth-asset` was explicitly passed so forgetting `--eth-asset usdt`
-/// cannot silently create a native ETH swap in wei.
-fn parse_eth_amount(flags: &HashMap<String, Vec<String>>, asset: EthAsset) -> Res<u128> {
+/// Ethereum-side amount in base units (`10^-18` wei for native ETH/POL/BNB, `10^-6` for USDT/USDC on ETH/L2/Polygon,
+/// `10^-18` for Binance-Peg USDT/USDC on BSC). Refuses passing both `--eth-amount-wei` and `--eth-amount-units`,
+/// refuses `--eth-amount-wei` for ERC-20 assets, and refuses `--eth-amount-units` unless `--eth-asset` was explicitly
+/// passed so forgetting `--eth-asset usdt` cannot silently create a native swap in wei.
+fn parse_eth_amount(flags: &HashMap<String, Vec<String>>, profile: ProfileName, asset: EthAsset) -> Res<u128> {
     let wei = flags.get("eth-amount-wei").and_then(|v| v.first());
     let units = flags.get("eth-amount-units").and_then(|v| v.first());
     if wei.is_some() && units.is_some() {
         return Err("give either --eth-amount-wei or --eth-amount-units, not both".into());
     }
     if units.is_some() && !flags.contains_key("eth-asset") {
-        return Err("--eth-amount-units requires an explicit --eth-asset (eth|usdt|usdc) so forgetting --eth-asset cannot silently create a native ETH swap in wei".into());
+        return Err("--eth-amount-units requires an explicit --eth-asset (eth|pol|bnb|usdt|usdc) so forgetting --eth-asset cannot silently create a native swap in wei".into());
     }
     if asset.is_erc20() {
+        let dec = asset.decimals_for_profile(profile);
         if wei.is_some() {
             return Err(format!(
-                "--eth-amount-wei is for native ETH (18 decimals) only; for --eth-asset {asset} (6 decimals) pass --eth-amount-units instead"
+                "--eth-amount-wei is for native assets (18 decimals) only; for --eth-asset {asset} ({dec} decimals on {profile}) pass --eth-amount-units instead"
             ));
         }
         let text = units.ok_or_else(|| {
+            let one = 10u128.pow(u32::from(dec));
             format!(
-                "missing --eth-amount-units: the {} amount in 6-decimal base units (e.g. 1000000 = 1 {})\n{USAGE}",
+                "missing --eth-amount-units: the {} amount in {dec}-decimal base units (e.g. {one} = 1 {})\n{USAGE}",
                 asset.ticker(),
                 asset.ticker()
             )
@@ -1608,13 +1616,13 @@ fn new_alice(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let bob = Address::parse(flag(flags, "bob")?).map_err(|e| format!("--bob: {e}"))?;
     let profile = parse_profile(flags)?;
     let lock_kind = parse_lock_kind(flags)?;
-    let eth_asset = parse_eth_asset(flags)?;
+    let eth_asset = parse_eth_asset(flags, profile)?;
     if lock_kind == LockKind::Poseidon && variant != Variant::Raw {
         return Err(format!("--eth-lock-kind poseidon: {}", swap_cli::swapfile::poseidon_raw_only_message()));
     }
-    let eth_code_hash = eth_code_hash_flag(flags, lock_kind, eth_asset)?;
+    let eth_code_hash = eth_code_hash_flag(flags, profile, lock_kind, eth_asset)?;
     let eth_token = parse_eth_token(flags, profile, eth_asset)?;
-    let eth_amount = parse_eth_amount(flags, eth_asset)?;
+    let eth_amount = parse_eth_amount(flags, profile, eth_asset)?;
     let eth = EthParams {
         chain_id: required_u64(flags, "eth-chain-id", CHAIN_ID_WHY)?,
         contract: addr20(flag(flags, "eth-contract")?)?,
@@ -1683,9 +1691,14 @@ fn new_alice(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     if file.public.params.eth.lock_kind == LockKind::Poseidon {
         if file.public.params.eth.asset.is_erc20() {
             let asset = file.public.params.eth.asset;
+            let contract_name = if file.public.params.profile.uses_erc20_v2() {
+                "HTLCPoseidonERC20V2"
+            } else {
+                "HTLCPoseidonERC20"
+            };
             let tok = file.public.params.eth.token.map(|t| format!("0x{}", hex::encode(t))).unwrap_or_default();
             eprintln!(
-                "ethereum lock kind poseidon, ERC-20 asset {asset} (HTLCPoseidonERC20, token {tok}): the Ethereum lock word is your NOID address A = Addr(s); Bob needs NO equivalence proof; tell Bob to pass --eth-lock-kind poseidon --eth-asset {asset}"
+                "ethereum lock kind poseidon, ERC-20 asset {asset} ({contract_name}, token {tok}): the Ethereum lock word is your NOID address A = Addr(s); Bob needs NO equivalence proof; tell Bob to pass --eth-lock-kind poseidon --eth-asset {asset}"
             );
         } else {
             eprintln!(
@@ -1715,10 +1728,10 @@ fn new_bob(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let eth_chain_id = required_u64(flags, "eth-chain-id", CHAIN_ID_WHY)?;
     let eth_contract = addr20(flag(flags, "eth-contract")?)?;
     let lock_kind = parse_lock_kind(flags)?;
-    let eth_asset = parse_eth_asset(flags)?;
+    let eth_asset = parse_eth_asset(flags, profile)?;
     let eth_token = parse_eth_token(flags, profile, eth_asset)?;
-    let eth_code_hash = eth_code_hash_flag(flags, lock_kind, eth_asset)?;
-    let eth_amount_wei = parse_eth_amount(flags, eth_asset)?;
+    let eth_code_hash = eth_code_hash_flag(flags, profile, lock_kind, eth_asset)?;
+    let eth_amount_wei = parse_eth_amount(flags, profile, eth_asset)?;
     let bob_sender = addr20(flag(flags, "eth-sender")?)?;
     // The Ethereum swap key (piece 2b, amendment K: Bob's file may hold a sealed secret): opened now, and refused unless its address is --eth-sender.
     let eth_key = eth_key_flags(flags, "eth-sender")?;
@@ -1961,7 +1974,7 @@ fn summary_json(file: &SwapFile) -> Res<String> {
         v["eth_lock_word"] = serde_json::json!(format!("0x{}", hex::encode(file.public.hashlock)));
         v["client_r_selftest"] = serde_json::json!(file.client_r_selftest);
     }
-    if p.eth.asset.is_erc20() {
+    if !p.eth.asset.is_eth() {
         v["asset"] = serde_json::json!(p.eth.asset.as_str());
         if let Some(tok) = p.eth.token {
             v["token"] = serde_json::json!(format!("0x{}", hex::encode(tok)));
@@ -2140,7 +2153,7 @@ fn gates(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "rotation_guard_next_call": format!("{:?}", g.rotation_guard(h_now + 1)),
         "i5": g.check_i5(h_now.min(d), d).map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()),
     });
-    if !profile.is_production() {
+    if !profile.is_default() {
         // Production output is unchanged; any other profile says so and shows its D_offset.
         v["profile"] = serde_json::json!(profile.as_str());
         v["d_offset"] = serde_json::json!(g.d_offset);

@@ -136,17 +136,19 @@ function noidText(micro) {
   const v = BigInt(micro);
   return trimZeros(`${v / 1000000n}.${String(v % 1000000n).padStart(6, "0")}`, 0);
 }
-function tokenText(units) {
+function tokenText(units, decimals = 6) {
   const v = BigInt(units);
-  return trimZeros(`${v / 1000000n}.${String(v % 1000000n).padStart(6, "0")}`, 0);
+  const d = Number.isInteger(decimals) && decimals >= 0 && decimals <= 18 ? decimals : 6;
+  const scale = 10n ** BigInt(d);
+  return trimZeros(`${v / scale}.${String(v % scale).padStart(d, "0")}`, 0);
 }
 
 function ethAssetOf(terms) {
   const a = terms && terms.eth && typeof terms.eth.asset === "string" ? terms.eth.asset.trim().toUpperCase() : "ETH";
-  return a === "USDT" || a === "USDC" ? a : "ETH";
+  return a === "USDT" || a === "USDC" || a === "POL" || a === "BNB" ? a : "ETH";
 }
 
-/** What moves, as the operator must type it: "0.001 ETH", "500 USDT", "500 USDC", or "10 NOID". null when the terms do not say. */
+/** What moves, as the operator must type it: "0.001 ETH", "500 USDT", "500 USDC", "10 POL", "0.5 BNB", or "10 NOID". null when the terms do not say. */
 function expectedAmount(spend, terms) {
   try {
     if (spend.unit === "ETH") {
@@ -154,11 +156,12 @@ function expectedAmount(spend, terms) {
       if (asset === "USDT" || asset === "USDC") {
         const units = terms && terms.eth && (terms.eth.token_amount ?? terms.eth.amount_wei);
         if (units === null || units === undefined) return null;
-        return { text: `${tokenText(units)} ${asset}`, scaled: BigInt(units) * 10n ** 12n, unit: asset };
+        const dec = terms && terms.eth && Number.isInteger(terms.eth.token_decimals) ? terms.eth.token_decimals : 6;
+        return { text: `${tokenText(units, dec)} ${asset}`, scaled: BigInt(units) * 10n ** BigInt(18 - dec), unit: asset };
       }
       const wei = terms && terms.eth && terms.eth.amount_wei;
       if (wei === null || wei === undefined) return null;
-      return { text: `${ethText(wei)} ETH`, scaled: BigInt(wei), unit: "ETH" };
+      return { text: `${ethText(wei)} ${asset}`, scaled: BigInt(wei), unit: asset };
     }
     const m = terms && terms.amount_micronoid;
     if (m === null || m === undefined) return null;

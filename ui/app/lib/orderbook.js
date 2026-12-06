@@ -41,7 +41,14 @@ const solInv = require("./sol-invitation");
 const btcInv = require("./btc-invitation");
 const { decodeBech32m } = require("./bech32");
 const { ethAddressProblem } = require("./walletrun");
-const { PINNED_CONTRACT, PINNED_ERC20_CONTRACT } = require("./swapform");
+const {
+  PROGRAM_PROFILES,
+  ASSET_SPECS,
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  nativeAssetOf,
+  erc20DecimalsOf,
+} = require("./swapform");
 const marketref = require("./marketref");
 
 // ------------------------------------------------------------------ Helpers
@@ -120,6 +127,63 @@ const ETH_RESERVED_TOKEN_ADDRS = nullProtoMap({
     ETH_SEPOLIA_USDC_ADDR.toLowerCase(),
   ]),
 });
+
+const EVM_CHAINS_SET = new Set(["eth", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+
+const PROFILE_TO_EVM_CHAIN_NET = nullProtoMap({
+  production: Object.freeze({ chain: "eth", network: "mainnet" }),
+  sepolia: Object.freeze({ chain: "eth", network: "sepolia" }),
+  base: Object.freeze({ chain: "base", network: "mainnet" }),
+  "base-sepolia": Object.freeze({ chain: "base", network: "sepolia" }),
+  optimism: Object.freeze({ chain: "optimism", network: "mainnet" }),
+  "optimism-sepolia": Object.freeze({ chain: "optimism", network: "sepolia" }),
+  arbitrum: Object.freeze({ chain: "arbitrum", network: "mainnet" }),
+  "arbitrum-sepolia": Object.freeze({ chain: "arbitrum", network: "sepolia" }),
+  polygon: Object.freeze({ chain: "polygon", network: "mainnet" }),
+  "polygon-amoy": Object.freeze({ chain: "polygon", network: "amoy" }),
+  bsc: Object.freeze({ chain: "bsc", network: "mainnet" }),
+  "bsc-testnet": Object.freeze({ chain: "bsc", network: "testnet" }),
+});
+
+function buildEvmAssetsForProfile(profile) {
+  const src = ASSET_SPECS[profile];
+  const entries = Object.create(null);
+  for (const symbol of Object.keys(src)) {
+    const a = src[symbol];
+    entries[symbol] = Object.freeze({
+      asset: a.asset,
+      symbol: a.symbol,
+      decimals: a.decimals,
+      isNative: !a.isErc20,
+      mint: null,
+      tokenAddress: a.token,
+      issuer: a.issuer,
+      hasFreezeAuthority: a.isErc20,
+      minQuoteUnits: 1n,
+      maxQuoteUnits: a.maxBaseUnits,
+    });
+  }
+  return nullProtoMap(entries);
+}
+
+function buildEvmNetworkSpec({ chain, network, profile, label, isMainnet }) {
+  const prof = PROGRAM_PROFILES[profile];
+  return Object.freeze({
+    chain,
+    network,
+    profile,
+    label,
+    minNoidMicro: MIN_NOID_MICRO,
+    maxNoidMicro: prof.max_noid_micro,
+    contractVersions: Object.freeze([1, 2]),
+    legacyContractVersions: Object.freeze(isMainnet ? [1] : [1, 2]),
+    defaultContractVersion: 2,
+    pinnedContract: PINNED_CONTRACT[profile] || null,
+    pinnedErc20Contract: PINNED_ERC20_CONTRACT[profile] || null,
+    pinnedProgram: null,
+    assets: buildEvmAssetsForProfile(profile),
+  });
+}
 
 // Null-prototype frozen lookup tables for chains, networks, and quote assets.
 function buildSolAssetsForNetwork(network) {
@@ -252,6 +316,46 @@ const CHAIN_SPECS = nullProtoMap({
           }),
         }),
       }),
+    }),
+  }),
+  base: Object.freeze({
+    chain: "base",
+    label: "Base",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "base", network: "mainnet", profile: "base", label: "Base Mainnet", isMainnet: true }),
+      sepolia: buildEvmNetworkSpec({ chain: "base", network: "sepolia", profile: "base-sepolia", label: "Base Sepolia (testnet)", isMainnet: false }),
+    }),
+  }),
+  optimism: Object.freeze({
+    chain: "optimism",
+    label: "Optimism",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "optimism", network: "mainnet", profile: "optimism", label: "Optimism Mainnet", isMainnet: true }),
+      sepolia: buildEvmNetworkSpec({ chain: "optimism", network: "sepolia", profile: "optimism-sepolia", label: "Optimism Sepolia (testnet)", isMainnet: false }),
+    }),
+  }),
+  arbitrum: Object.freeze({
+    chain: "arbitrum",
+    label: "Arbitrum One",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "arbitrum", network: "mainnet", profile: "arbitrum", label: "Arbitrum One", isMainnet: true }),
+      sepolia: buildEvmNetworkSpec({ chain: "arbitrum", network: "sepolia", profile: "arbitrum-sepolia", label: "Arbitrum Sepolia (testnet)", isMainnet: false }),
+    }),
+  }),
+  polygon: Object.freeze({
+    chain: "polygon",
+    label: "Polygon PoS",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "polygon", network: "mainnet", profile: "polygon", label: "Polygon PoS", isMainnet: true }),
+      amoy: buildEvmNetworkSpec({ chain: "polygon", network: "amoy", profile: "polygon-amoy", label: "Polygon Amoy (testnet)", isMainnet: false }),
+    }),
+  }),
+  bsc: Object.freeze({
+    chain: "bsc",
+    label: "BNB Smart Chain",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "bsc", network: "mainnet", profile: "bsc", label: "BNB Smart Chain", isMainnet: true }),
+      testnet: buildEvmNetworkSpec({ chain: "bsc", network: "testnet", profile: "bsc-testnet", label: "BSC Testnet", isMainnet: false }),
     }),
   }),
   sol: Object.freeze({
@@ -739,10 +843,29 @@ function refPriceFromMarketRef(ref, opts = {}) {
   let decimals;
   if (asset === "USDT" || asset === "USDC") {
     quoteUsdR = { num: 1n, den: 1n };
-    decimals = 6;
+    if (Number.isInteger(opts.decimals) && opts.decimals >= 0 && opts.decimals <= 18) {
+      decimals = opts.decimals;
+    } else if (opts.assetSpec && Number.isInteger(opts.assetSpec.decimals) && opts.assetSpec.decimals >= 0 && opts.assetSpec.decimals <= 18) {
+      decimals = opts.assetSpec.decimals;
+    } else if (typeof opts.chain === "string" && opts.chain in CHAIN_SPECS) {
+      const cSpec = CHAIN_SPECS[opts.chain];
+      const netKey = typeof opts.network === "string" && opts.network in cSpec.networks ? opts.network : "mainnet";
+      const aSpec = cSpec.networks[netKey] && cSpec.networks[netKey].assets && cSpec.networks[netKey].assets[asset];
+      decimals = aSpec && Number.isInteger(aSpec.decimals) ? aSpec.decimals : 6;
+    } else {
+      decimals = 6;
+    }
   } else if (asset === "ETH") {
     quoteUsdR = numberToExactRational(ref.eth_usd);
     if (!quoteUsdR) return { ok: false, reason: "missing or invalid eth_usd" };
+    decimals = 18;
+  } else if (asset === "POL") {
+    quoteUsdR = numberToExactRational(opts.polUsd !== undefined ? opts.polUsd : ref.pol_usd);
+    if (!quoteUsdR) return { ok: false, reason: "missing or invalid pol_usd" };
+    decimals = 18;
+  } else if (asset === "BNB") {
+    quoteUsdR = numberToExactRational(opts.bnbUsd !== undefined ? opts.bnbUsd : ref.bnb_usd);
+    if (!quoteUsdR) return { ok: false, reason: "missing or invalid bnb_usd" };
     decimals = 18;
   } else if (asset === "SOL") {
     quoteUsdR = numberToExactRational(opts.solUsd !== undefined ? opts.solUsd : ref.sol_usd);
@@ -883,6 +1006,17 @@ function resolveOrderSpec(chain, network, asset, opts = {}) {
     };
   }
   const assetSpec = netSpec.assets[asset];
+  // New EVM mainnets (Base, Optimism, Arbitrum, Polygon, BSC) ALWAYS fail closed until contracts are deployed & pinned.
+  if (EVM_CHAINS_SET.has(chain) && chain !== "eth" && network === "mainnet") {
+    const requiredPin = assetSpec.isNative ? netSpec.pinnedContract : netSpec.pinnedErc20Contract;
+    if (typeof requiredPin !== "string" || requiredPin.length === 0) {
+      return {
+        ok: false,
+        code: "MAINNET_NOT_DEPLOYED",
+        why: `${netSpec.label} ${assetSpec.isNative ? "HTLC" : "ERC-20 HTLC"} is disabled (fail-closed: mainnet contract is not yet deployed and pinned).`,
+      };
+    }
+  }
   return { ok: true, chainSpec, netSpec, assetSpec, pinnedProgram };
 }
 
@@ -914,7 +1048,7 @@ function validateQuoteAddress(chain, network, asset, addr, opts = {}) {
   if (!specRes.ok) return { ok: false, code: specRes.code, why: specRes.why };
   const { netSpec, assetSpec, pinnedProgram } = specRes;
 
-  if (chain === "eth") {
+  if (EVM_CHAINS_SET.has(chain)) {
     const problem = ethAddressProblem(addr);
     if (problem) {
       return { ok: false, code: "INVALID_QUOTE_ADDR", why: `Invalid Ethereum address: ${problem}.` };
@@ -937,8 +1071,11 @@ function validateQuoteAddress(chain, network, asset, addr, opts = {}) {
         why: "maker_quote_addr must not equal the pinned ERC-20 HTLC contract.",
       };
     }
-    const reservedTokens = ETH_RESERVED_TOKEN_ADDRS[network] || [];
-    if (reservedTokens.includes(lower)) {
+    const reservedTokens = chain === "eth" ? ETH_RESERVED_TOKEN_ADDRS[network] || [] : [];
+    const netTokens = Object.values(netSpec.assets)
+      .map((a) => (typeof a.tokenAddress === "string" ? a.tokenAddress.toLowerCase() : null))
+      .filter(Boolean);
+    if (reservedTokens.includes(lower) || netTokens.includes(lower)) {
       return {
         ok: false,
         code: "ADDRESS_COLLISION",
@@ -1087,7 +1224,7 @@ function classifyEthInviteFields(f) {
   if (!f || typeof f !== "object" || Array.isArray(f)) {
     return bad("Parsed Ethereum invitation fields must be an object.");
   }
-  if (typeof f.profile !== "string" || (f.profile !== "production" && f.profile !== "sepolia")) {
+  if (typeof f.profile !== "string" || !(f.profile in PROFILE_TO_EVM_CHAIN_NET)) {
     return bad("Parsed Ethereum invitation has missing or invalid profile.");
   }
   if (typeof f.contract !== "string" || f.contract.length === 0) {
@@ -1106,11 +1243,11 @@ function classifyEthInviteFields(f) {
     return bad("Parsed Ethereum invitation has invalid contract_version.");
   }
 
-  if (Object.prototype.hasOwnProperty.call(f, "eth_asset") && f.eth_asset !== undefined) {
-    if (typeof f.eth_asset !== "string" || (f.eth_asset !== "USDT" && f.eth_asset !== "USDC")) {
-      return bad(`Unsupported v2 Ethereum invitation asset "${String(f.eth_asset)}".`);
-    }
-    if (typeof f.token_amount !== "string" || !isValidDecimalString(f.token_amount, 6) || decimalToInt(f.token_amount, 6) <= 0n) {
+  const nativeAsset = nativeAssetOf(f.profile);
+  const isErc20 = Object.prototype.hasOwnProperty.call(f, "eth_asset") && f.eth_asset !== undefined && (f.eth_asset === "USDT" || f.eth_asset === "USDC");
+  if (isErc20) {
+    const decimals = erc20DecimalsOf(f.profile);
+    if (typeof f.token_amount !== "string" || !isValidDecimalString(f.token_amount, decimals) || decimalToInt(f.token_amount, decimals) <= 0n) {
       return bad("Parsed v2 Ethereum ERC-20 invitation has missing, zero, or malformed token_amount.");
     }
     if (typeof f.eth_token !== "string" || f.eth_token.length === 0) {
@@ -1123,11 +1260,14 @@ function classifyEthInviteFields(f) {
       ok: true,
       v: 2,
       asset: f.eth_asset,
-      decimals: 6,
+      decimals,
       amountDec: f.token_amount,
       token: f.eth_token,
       isErc20: true,
     };
+  }
+  if (Object.prototype.hasOwnProperty.call(f, "eth_asset") && f.eth_asset !== undefined && f.eth_asset !== nativeAsset) {
+    return bad(`Unsupported Ethereum invitation asset "${String(f.eth_asset)}".`);
   }
 
   if (typeof f.eth_amount !== "string" || !isValidDecimalString(f.eth_amount, 18) || decimalToInt(f.eth_amount, 18) <= 0n) {
@@ -1139,7 +1279,7 @@ function classifyEthInviteFields(f) {
   return {
     ok: true,
     v: 1,
-    asset: "ETH",
+    asset: nativeAsset,
     decimals: 18,
     amountDec: f.eth_amount,
     token: null,
@@ -1181,7 +1321,7 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     };
   }
 
-  if (order.chain === "eth") {
+  if (EVM_CHAINS_SET.has(order.chain)) {
     const dec = invitation.parseCode(inviteCode);
     if (!dec.ok) return { ok: false, code: "INVALID_INVITE", why: `Invalid ETH invitation: ${dec.why}` };
     const f = dec.fields;
@@ -1194,22 +1334,30 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
         why: `Ethereum invitation asset (${info.asset}) does not match order asset (${order.asset}).`,
       };
     }
-    const invNet = f.profile === "production" ? "mainnet" : f.profile;
-    if (invNet !== order.network) {
+    const mapped = PROFILE_TO_EVM_CHAIN_NET[f.profile];
+    if (!mapped || mapped.chain !== order.chain || mapped.network !== order.network) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite network does not match order network." };
     }
-    const specRes = resolveOrderSpec("eth", order.network, order.asset, opts);
+    const specRes = resolveOrderSpec(order.chain, order.network, order.asset, opts);
     if (!specRes.ok) return { ok: false, code: specRes.code, why: specRes.why };
     const { netSpec, assetSpec } = specRes;
     if (info.isErc20) {
-      if (typeof netSpec.pinnedErc20Contract !== "string" || !eqAddr(f.contract, netSpec.pinnedErc20Contract)) {
+      if (typeof netSpec.pinnedErc20Contract === "string") {
+        if (!eqAddr(f.contract, netSpec.pinnedErc20Contract)) {
+          return {
+            ok: false,
+            code: "INVITE_UNPINNED",
+            why: "Invite does not use the pinned Ethereum ERC-20 HTLC contract.",
+          };
+        }
+      } else if (order.network === "mainnet" || order.chain === "eth") {
         return {
           ok: false,
           code: "INVITE_UNPINNED",
           why: "Invite does not use the pinned Ethereum ERC-20 HTLC contract.",
         };
       }
-      if (typeof assetSpec.tokenAddress !== "string" || !eqAddr(info.token, assetSpec.tokenAddress)) {
+      if (typeof assetSpec.tokenAddress === "string" && !eqAddr(info.token, assetSpec.tokenAddress)) {
         return {
           ok: false,
           code: "INVITE_TOKEN_MISMATCH",
@@ -1225,7 +1373,11 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
       }
     } else {
       const pin = netSpec.pinnedContract;
-      if (typeof pin !== "string" || !eqAddr(f.contract, pin)) {
+      if (typeof pin === "string") {
+        if (!eqAddr(f.contract, pin)) {
+          return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
+        }
+      } else if (order.network === "mainnet" || order.chain === "eth") {
         return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
       }
     }
@@ -2088,16 +2240,19 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
 
   const opts = ctx.pinnedPrograms ? { pinnedPrograms: ctx.pinnedPrograms } : {};
 
-  // Attempt v1 Ethereum invite first, then v3 Solana invite, then v4 Bitcoin invite.
+  // Attempt v1/v2 EVM invite first, then v3 Solana invite, then v4 Bitcoin invite.
   const ethDec = invitation.parseCode(inviteCode);
   if (ethDec.ok) {
     const f = ethDec.fields;
-    const network = f.profile === "production" ? "mainnet" : f.profile;
-    // An invitation for USDT or USDC (v: 2) names the token; every other one is plain ETH. The board shows both: a swap card posts either.
-    const asset = typeof f.eth_asset === "string" && f.eth_asset ? f.eth_asset : "ETH";
-    const isErc20 = asset !== "ETH";
-    const kind = isErc20 ? "ERC-20" : "ETH";
-    const specRes = resolveOrderSpec("eth", network, asset, opts);
+    const mapped = typeof f.profile === "string" && f.profile in PROFILE_TO_EVM_CHAIN_NET ? PROFILE_TO_EVM_CHAIN_NET[f.profile] : null;
+    if (!mapped) return bad(`legacy invite profile ${String(f.profile)} is not supported`);
+    const { chain, network } = mapped;
+    // An invitation for USDT or USDC (v: 2) names the token; every other one is the profile's native asset (ETH/POL/BNB).
+    const native = nativeAssetOf(f.profile);
+    const asset = typeof f.eth_asset === "string" && f.eth_asset ? f.eth_asset : native;
+    const isErc20 = asset === "USDT" || asset === "USDC";
+    const kind = isErc20 ? "ERC-20" : asset;
+    const specRes = resolveOrderSpec(chain, network, asset, opts);
     if (!specRes.ok) return bad(specRes.why);
     const { netSpec, assetSpec } = specRes;
     const cv = Number(f.contract_version);
@@ -2123,7 +2278,7 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
     }
     const noidCheck = validateNoidAddress(f.bob_noid);
     if (!noidCheck.ok) return bad(noidCheck.why);
-    const quoteCheck = validateQuoteAddress("eth", network, asset, f.bob_eth, opts);
+    const quoteCheck = validateQuoteAddress(chain, network, asset, f.bob_eth, opts);
     if (!quoteCheck.ok) return bad(quoteCheck.why);
 
     const priceNum = quoteUnits * PRICE_SCALE_MICRO;
@@ -2137,7 +2292,7 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
         expiration: timing.exp,
         pow_bits: timing.powBits,
         side: "buy-noid",
-        chain: "eth",
+        chain,
         network,
         asset,
         asset_decimals: assetSpec.decimals,
@@ -2788,11 +2943,14 @@ function digestOrder(c) {
 
 function issuerWarningFor(chain, asset) {
   if (chain === "sol") return solInv.issuerFreezeWarning(asset);
-  if (chain === "eth" && asset === "USDT") {
-    return "USDT on Ethereum is issued by Tether, which retains blacklist/freeze authority over token balances.";
+  if (chain === "bsc" && (asset === "USDT" || asset === "USDC")) {
+    return `${asset} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.`;
   }
-  if (chain === "eth" && asset === "USDC") {
-    return "USDC on Ethereum is issued by Circle, which retains blacklist/freeze authority over token balances.";
+  if (EVM_CHAINS_SET.has(chain) && asset === "USDT") {
+    return `USDT on ${CHAIN_SPECS[chain].label} is issued by Tether, which retains blacklist/freeze authority over token balances.`;
+  }
+  if (EVM_CHAINS_SET.has(chain) && asset === "USDC") {
+    return `USDC on ${CHAIN_SPECS[chain].label} is issued by Circle, which retains blacklist/freeze authority over token balances.`;
   }
   return null;
 }

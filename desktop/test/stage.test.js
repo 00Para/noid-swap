@@ -91,8 +91,10 @@ function makeRepo(root, { liveJs = LIVE_JS, poseidonJs = POSEIDON_JS, solLiveJs 
   put(repo, "eth/artifacts/contracts/HTLC.sol/HTLC.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json", "{}");
+  put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLC.sol/HTLC.dbg.json", "{}");
   put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.dbg.json", "{}");
+  put(repo, "eth/artifacts/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.dbg.json", "{}");
   put(repo, "eth/package.json", "{}");
   put(repo, "sol/scripts/live.js", solLiveJs);
   put(repo, "sol/scripts/pin-program.js");
@@ -160,6 +162,7 @@ test("stage lays out exactly what ships, and leaves out tests, scripts, mocks an
       "equiv/portable/src/lib.rs",
       "eth/artifacts/contracts/HTLC.sol/HTLC.json",
       "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
+      "eth/artifacts/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json",
       "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
       "eth/package-lock.json",
       "eth/package.json",
@@ -307,6 +310,7 @@ test("every required input missing stops the stage, and the output is not writte
     "eth/artifacts/contracts/HTLC.sol/HTLC.json",
     "eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
     "eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
+    "eth/artifacts/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json",
     "equiv/portable/src/basis_tables.rs",
     "equiv/portable/src/constants.rs",
     "equiv/portable/src/lib.rs",

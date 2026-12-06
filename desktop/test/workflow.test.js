@@ -131,16 +131,18 @@ test("swap-cli job: the contracts are compiled before cargo test, and a step fai
   assert.match(script, /htlc_code_hash_is_the_local_artifacts_runtime_code_hash/);
   assert.match(script, /htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash/);
   assert.match(script, /htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash/);
+  assert.match(script, /htlc_poseidon_erc20_v2_code_hash_is_the_local_artifacts_runtime_code_hash/);
   assert.equal(steps[noskip]["continue-on-error"], undefined);
   assert.equal(steps[test_]["continue-on-error"], "${{ matrix.tests_may_fail }}", "the swap-cli test step is unchanged");
 });
 
-test("the three test names the no-skip step looks for are the names of the real tests in params.rs", () => {
+test("the four test names the no-skip step looks for are the names of the real tests in params.rs", () => {
   const rs = fs.readFileSync(path.join(REPO, "swap-cli", "src", "params.rs"), "utf8");
   for (const name of [
     "htlc_code_hash_is_the_local_artifacts_runtime_code_hash",
     "htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash",
     "htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash",
+    "htlc_poseidon_erc20_v2_code_hash_is_the_local_artifacts_runtime_code_hash",
   ]) {
     assert.ok(rs.includes(`fn ${name}()`), name);
     assert.ok(name.includes("code_hash"), "matches the cargo test filter used by the step");
@@ -259,6 +261,7 @@ test("desktop-attest job: minimal privilege-separated provenance attestation onl
     "contracts/HTLC.sol/HTLC.json",
     "contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
     "contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
+    "contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json",
   ]) {
     assert.ok(ethSteps[collectIdx].run.includes(art), `eth job collects ${art}`);
   }

@@ -357,10 +357,10 @@ describe("live.js with the poseidon lock kind (HTLCPoseidonV2)", function () {
     });
 
     it("refuses an expired lock and a claim past the reveal cutoff, and never claims a closed lock", async () => {
-      const l = await makeLock({ ttl: 1000 });
-      // 1000 s to the timelock is inside the default 1800 s margin.
+      const l = await makeLock({ ttl: 200 });
+      // 200 s to the timelock is inside the default 300 s rehearsal margin on chain 31337.
       await expect(live.claim(provider, alice, claimArgs(l))).to.be.rejectedWith(/past the reveal cutoff/);
-      await provider.send("evm_increaseTime", [1100]);
+      await provider.send("evm_increaseTime", [300]);
       await provider.send("evm_mine", []);
       await expect(live.claim(provider, alice, claimArgs(l))).to.be.rejectedWith(/already passed/);
     });

@@ -35,7 +35,8 @@ const { boardRun: boardRunOf } = require("./board/runmode");
 const { STEP_OF, TERMINAL_ONLY } = require("./stepexec");
 const firststeps = require("./firststeps");
 const { readBobKeyAddress } = require("./invitation");
-const { decimalToInt } = require("./swapform");
+const { decimalToInt, isMainnetProfile } = require("./swapform");
+const { feeBoundsFor } = require("./runsettings");
 const { readRestoredMarker } = require("./restore");
 const RG = require("./restoregate");
 
@@ -50,6 +51,18 @@ const GWEI_RE = /^(?:0|[1-9]\d{0,3})(?:\.\d{1,9})?$/;
 // L4 (fix round 2): no multiple of the approved cap. A cap is only the most the person allows (the transaction pays the fee level plus the tip, never the cap), so a high cap costs nothing beyond
 // the balance the swap key must hold; the re-send needs a cap strictly above the approved one and at most the ceiling.
 const NEW_CAP_CEILING_GWEI = { production: 300n, test: 1000n }; // the highest cap the program will send, whatever the approved one was
+/** Per-profile re-send fee cap ceiling in gwei (aligns with chain safety limits in live.js and mainnet bounds). */
+function replaceCeilingGweiFor(profile) {
+  const mainnet = isMainnetProfile(profile);
+  const bounds = feeBoundsFor(profile);
+  if (bounds.fee_model === "legacy_gas_price" && bounds.max_cap_gwei !== null && bounds.max_cap_gwei !== undefined) {
+    return BigInt(bounds.max_cap_gwei);
+  }
+  if (bounds.max_cap_gwei !== null && bounds.max_cap_gwei !== undefined && BigInt(bounds.max_cap_gwei) > NEW_CAP_CEILING_GWEI.production) {
+    return BigInt(bounds.max_cap_gwei);
+  }
+  return mainnet ? NEW_CAP_CEILING_GWEI.production : NEW_CAP_CEILING_GWEI.test;
+}
 const RUN_RE = /^[1-9]\d{0,3}$/;
 const MIN_GAP_MS = 2000;
 const WATCH_CACHE_MS = 10000;
@@ -474,16 +487,17 @@ class ActionRunner {
     const loaded = this.settingsSource ? this.settingsSource.load() : { ok: false };
     if (!loaded.ok) throw Object.assign(new Error("run.json cannot be used: the approved fee cap is not known"), { status: 409 });
     const s = loaded.settings;
-    const mainnet = s.profile === "production";
+    const mainnet = isMainnetProfile(s.profile);
     const approved = typeof s.gas_price_gwei === "string" ? s.gas_price_gwei : null;
     const n = decimalToInt(cap, 9);
-    const ceiling = (mainnet ? NEW_CAP_CEILING_GWEI.production : NEW_CAP_CEILING_GWEI.test) * 10n ** 9n;
+    const ceiling = replaceCeilingGweiFor(s.profile) * 10n ** 9n;
     const fail = (why) => Object.assign(new Error(why), { status: 422 });
     if (approved !== null) {
       const a = decimalToInt(approved, 9);
       if (n <= a) throw fail(`the new fee cap must be above the approved cap of ${approved} gwei: a replacement must pay more than the transaction it replaces`);
     }
-    if (n > ceiling) throw fail(`the new fee cap is at most ${ceiling / 10n ** 9n} gwei ${mainnet ? "on Ethereum mainnet" : "on a test network"}`);
+    const netLabel = s.profile === "production" ? "on Ethereum mainnet" : mainnet ? `on ${s.profile} mainnet` : "on a test network";
+    if (n > ceiling) throw fail(`the new fee cap is at most ${ceiling / 10n ** 9n} gwei ${netLabel}`);
     return { cap, approved };
   }
 
@@ -494,7 +508,7 @@ class ActionRunner {
       if (!loaded.ok) return null;
       const s = loaded.settings;
       const approved = typeof s.gas_price_gwei === "string" ? s.gas_price_gwei : null;
-      const ceiling = (s.profile === "production" ? NEW_CAP_CEILING_GWEI.production : NEW_CAP_CEILING_GWEI.test) * 10n ** 9n;
+      const ceiling = replaceCeilingGweiFor(s.profile) * 10n ** 9n;
       const max = ceiling;
       const dec = (n) => {
         const whole = n / 10n ** 9n;

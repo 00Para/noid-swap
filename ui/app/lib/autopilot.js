@@ -30,6 +30,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { pathCandidates } = require("./runfolder");
 const runsettings = require("./runsettings");
+const { MAINNET_PROFILES, erc20DecimalsOf } = require("./swapform");
 const { TOOL_KEYS, stepCodeHash } = require("./toolhash");
 const { ALL_SPENDS: SPEND_TABLE, factsReady, expectedAmount, typedMatches, sweepReady, revealMaybePending, ENDED_PHASES, LINE_MATCH_MISSING, TICK_FRESH_S } = require("./gate");
 const E = require("./enginetext");
@@ -119,13 +120,17 @@ const requiredStatements = (role, wallet = false, board = false, program = false
   return restored ? [...list, "one_computer"] : list;
 };
 
-/** The text of a statement for the page and the audit: {SHARE} is filled with the measured share, {ASSET}/{ISSUER} with the stablecoin's ticker and issuer. */
+/** The text of a statement for the page and the audit: {SHARE} is filled with the measured share, {ASSET}/{ISSUER} with the stablecoin's ticker and issuer (and explicit Binance-Peg custodian risk on BSC). */
 const shareOf = (sc) => (sc && sc.ok ? sc.sentence : null);
+const BSC_STABLECOIN_STATEMENT =
+  "I understand that while the swap HTLC contracts have no admin key, {ASSET} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native {ISSUER}), carrying custodian, bridge, freeze, blacklist and upgrade risk, and {ASSET} can lose its $1 peg.";
 const statementText = (id, share, opts = {}) => {
   const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "USDT";
   const asset = rawAsset === "USDC" ? "USDC" : "USDT";
   const issuer = asset === "USDC" ? "Circle" : "Tether";
-  return String(STATEMENTS[id])
+  const isBsc = opts && (opts.profile === "bsc" || opts.profile === "bsc-testnet");
+  const template = id === "stablecoin_issuer_risk" && isBsc ? BSC_STABLECOIN_STATEMENT : String(STATEMENTS[id]);
+  return template
     .replace("{SHARE}", share === null || share === undefined ? SHARE_UNKNOWN_SENTENCE : share)
     .replace(/\{ASSET\}/g, asset)
     .replace(/\{ISSUER\}/g, issuer);
@@ -162,11 +167,13 @@ function ethPlain(wei) {
     return null;
   }
 }
-/** 6-decimal ERC-20 base units (USDT / USDC) as decimal string, exact ("500", "25.5"); null otherwise. */
-function tokenPlain(units) {
+/** ERC-20 base units (USDT / USDC, 6 decimals on L1/L2/Polygon or 18 decimals on BSC) as decimal string, exact ("500", "25.5"); null otherwise. */
+function tokenPlain(units, decimals = 6) {
   try {
+    const d = Number.isInteger(decimals) && decimals >= 0 && decimals <= 18 ? decimals : 6;
+    const scale = 10n ** BigInt(d);
     const v = BigInt(units);
-    return v < 0n ? null : trimFrac(v / 1000000n, String(v % 1000000n).padStart(6, "0"));
+    return v < 0n ? null : trimFrac(v / scale, String(v % scale).padStart(d, "0"));
   } catch {
     return null;
   }
@@ -871,11 +878,12 @@ class Autopilot {
     if (!exp) this.refuse(role, 422, "amount_unknown", "The terms do not state the amount to confirm.");
     if (!typedMatches(spend, run.terms, typed)) this.refuse(role, 422, "typed", `The typed amount does not match (type ${exp.text}).`);
     const asset = this.assetOf(run);
+    const profile = this.claimProfile() || (run && run.terms && run.terms.profile) || null;
     const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset });
     const missing = reqStmts.filter((k) => statements[k] !== true);
     if (missing.length) {
       this.note(role, "refused: statements");
-      throw bad(422, "a statement was not confirmed", { reasons: missing.map((k) => ({ code: `statement_${k}`, text: `The statement was not confirmed: "${statementText(k, shareSentenceText, { asset })}"` })) });
+      throw bad(422, "a statement was not confirmed", { reasons: missing.map((k) => ({ code: `statement_${k}`, text: `The statement was not confirmed: "${statementText(k, shareSentenceText, { asset, profile })}"` })) });
     }
     if (role === "alice" && !wallet) {
       const ctx = a.spendContext(spend, run, nowMs);
@@ -937,12 +945,12 @@ class Autopilot {
     for (const e of this.rebuildFromAudit(role)) if (!have.has(e.spend)) this.needs[role].push(e);
   }
 
-  /** run.json's settings when this swap is a production (Ethereum mainnet) swap in program mode, else null. */
+  /** run.json's settings when this swap is a mainnet EVM swap in program mode, else null. */
   mainnetSettings() {
     try {
       if (!this.programMode()) return null;
       const l = this.actions.settingsSource.load();
-      return l.ok && l.settings.profile === "production" ? l.settings : null;
+      return l.ok && MAINNET_PROFILES.has(l.settings.profile) ? l.settings : null;
     } catch {
       return null;
     }
@@ -1182,7 +1190,7 @@ class Autopilot {
    * The state of one coin of one role: `{state: "covered"}`, `{state: "keep"}` (nothing is known well enough to say or to take back anything), `{state: "over"}` (the engine gave up) or
    * `{state: "entry", entry}`. `ws` is a clean, fresh wallet status. A coin with nothing deposited gets an entry only when the engine's note is short.
    */
-  depositEntry(role, coin, ws, margin, nowMs) {
+  depositEntry(role, coin, ws, margin, nowMs, tokenDecimals = 6) {
     let held;
     let need;
     let address;
@@ -1195,7 +1203,8 @@ class Autopilot {
     } else if (coin === "USDT" || coin === "USDC") {
       if (!ws.token) return { state: "keep" };
       if (ws.token.covered === true) return { state: "covered" };
-      [held, need, address, holder, fig] = [ws.token.balance, ws.token.required, ws.token.address, "key", tokenPlain];
+      const dec = Number.isInteger(ws.token.decimals) ? ws.token.decimals : tokenDecimals;
+      [held, need, address, holder, fig] = [ws.token.balance, ws.token.required, ws.token.address, "key", (u) => tokenPlain(u, dec)];
     } else {
       if (!ws.eth) return { state: "keep" };
       if (ws.eth.covered === true) return { state: "covered" };
@@ -1290,10 +1299,13 @@ class Autopilot {
           if (!margin) continue;
           this.clearDeposit(role, CLOSED_ID, "the engine no longer says it is too late");
         }
+        const tokDec = (run && run.terms && run.terms.eth && Number.isInteger(run.terms.eth.token_decimals))
+          ? run.terms.eth.token_decimals
+          : erc20DecimalsOf(this.claimProfile());
         for (const coin of this.depositCoinsFor(role, run)) {
           const id = `deposit-${coin.toLowerCase()}`;
           const i = this.deposit[role].findIndex((e) => e.spend === id);
-          const r = this.depositEntry(role, coin, ws, margin, nowMs);
+          const r = this.depositEntry(role, coin, ws, margin, nowMs, tokDec);
           if (r.state === "covered") this.clearDeposit(role, id, "the deposit is seen and covers it");
           else if (r.state === "entry") {
             if (i < 0) {
@@ -1377,7 +1389,7 @@ class Autopilot {
           needs_you: ap.exists || this.needs[role].length ? this.needViews(role, !!ap.in_force) : [],
           funding_statements_valid_until: role === "alice" && !wallet && this.fundingStatementsValid(nowMs) ? Math.floor((this.fundingStatements.at_ms + FUNDING_WINDOW_MS) / 1000) : null,
           expected_typed: exp ? exp.text : null,
-          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run) }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run) }) })),
+          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run) }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.claimProfile() || (run && run.terms && run.terms.profile) || null }) })),
           ...(role === "bob" && this.programMode() ? { late_claim: this.lateClaim() } : {}),
           ...(role === "bob" && this.mainnetSettings() !== null && run ? { producer_screen: (({ ok, why, share_text, known, level, warning }) => ({ ok, why: why || null, share_text: share_text || null, known: known === true, level: level || null, warning: warning || null }))(this.bobScreen(run, nowMs)) } : {}),
           // a restored copy whose own coins are already in: the page asks for no deposit (rehearsal F4); false for every swap that was not restored
@@ -1857,4 +1869,4 @@ class Autopilot {
   }
 }
 
-module.exports = { Autopilot, ROLES, STEP_MS, STOP_REASONS, CANNOT_END_TEXT, FUNDING_WINDOW_MS, AUTO_ORDER, REPLACE_ORDER, STATEMENTS, FRESHNESS, WAIT_REASONS, RERUN_KINDS, SWEEP_IDS, SWEEP_RETRY_MS, RECORD_RETRY_MS, requiredStatements, statementText, fileOf, FILE_VERSION };
+module.exports = { Autopilot, ROLES, STEP_MS, STOP_REASONS, CANNOT_END_TEXT, FUNDING_WINDOW_MS, AUTO_ORDER, REPLACE_ORDER, STATEMENTS, BSC_STABLECOIN_STATEMENT, FRESHNESS, WAIT_REASONS, RERUN_KINDS, SWEEP_IDS, SWEEP_RETRY_MS, RECORD_RETRY_MS, requiredStatements, statementText, tokenPlain, fileOf, FILE_VERSION };

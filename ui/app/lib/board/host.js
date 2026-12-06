@@ -34,7 +34,7 @@ const { Handover, parseMessage, signingText, MAX_BUNDLE_CHARS, ACTIONS } = requi
 const { KeyStore } = require("./keys");
 const { readHandover, writeHandover } = require("./handoverfile");
 const { pathCandidates } = require("../runfolder");
-const { validateForm, writeEnvLocal, decimalToInt, PROFILES } = require("../swapform");
+const { validateForm, writeEnvLocal, decimalToInt, PROFILES, MAINNET_PROFILES, MAINNET_CHAIN_IDS } = require("../swapform");
 const runsettings = require("../runsettings");
 const { ethAddressProblem, noidAddressProblem } = require("../walletrun");
 const { listFiles } = require("../actions");
@@ -305,12 +305,12 @@ class BoardHost {
    * board's own settings do. It stands beside productionBlock (which, in program mode, no longer refuses a valid production run.json). Fails closed when the settings cannot be asked.
    */
   onMainnet() {
-    if (this.settings && this.settings.profile === "production") return true;
+    if (this.settings && MAINNET_PROFILES.has(this.settings.profile)) return true;
     const ss = this.actions && this.actions.settingsSource;
     if (!ss) return false;
     try {
       const l = ss.load();
-      return !!(l && l.ok && (l.settings.profile === "production" || l.settings.chain_id === 1));
+      return !!(l && l.ok && (MAINNET_PROFILES.has(l.settings.profile) || MAINNET_CHAIN_IDS.has(l.settings.chain_id)));
     } catch {
       return true;
     }

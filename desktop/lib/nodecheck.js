@@ -21,12 +21,29 @@
  * transport failure; an error with `kind === "refused"` means the connection was refused. `httpPost` below is the real one.
  */
 
-const CHAIN_IDS = Object.freeze({ sepolia: 11155111, rehearsal: 31337, production: 1 });
+const CHAIN_IDS = Object.freeze({
+  sepolia: 11155111,
+  rehearsal: 31337,
+  production: 1,
+  base: 8453,
+  "base-sepolia": 84532,
+  optimism: 10,
+  "optimism-sepolia": 11155420,
+  arbitrum: 42161,
+  "arbitrum-sepolia": 421614,
+  polygon: 137,
+  "polygon-amoy": 80002,
+  bsc: 56,
+  "bsc-testnet": 97,
+});
+const MAINNET_PROFILES = Object.freeze(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+const MAINNET_PROFILE_SET = new Set(MAINNET_PROFILES);
+const LEGACY_GAS_PROFILES = new Set(["bsc", "bsc-testnet"]);
 const NOID_BEHIND_S = 600;
 const ETH_BEHIND_S = 120;
 const REQUEST_TIMEOUT_MS = 8000;
 const MAINNET_WANTED_MS = 10 * 60 * 1000; // how long a page's ask for the production fee keeps the mainnet endpoints in the check
-const RUN_JSON_PRODUCTION = /"profile"\s*:\s*"production"/;
+const RUN_JSON_PRODUCTION = /"profile"\s*:\s*"(?:production|base|optimism|arbitrum|polygon|bsc)"/;
 
 /**
  * The pinned Parano1d chain checkpoint { height, hash }: the block at height 279,370 (the v2.1 activation height), as
@@ -137,7 +154,7 @@ function baseFeeOf(block) {
   return BigInt(v).toString(10);
 }
 
-async function checkEthEndpoint({ post, now, url, chainId, checkAge }) {
+async function checkEthEndpoint({ post, now, url, chainId, checkAge, profile }) {
   try {
     const id = num(await rpc(post, url, "eth_chainId", []));
     if (id === null) return { state: "error", chain_id: null };
@@ -147,7 +164,16 @@ async function checkEthEndpoint({ post, now, url, chainId, checkAge }) {
       const ts = block && typeof block === "object" ? num(block.timestamp) : null;
       if (ts === null) return { state: "error", chain_id: id };
       if (Math.floor(now() / 1000) - ts > ETH_BEHIND_S) return { state: "behind", chain_id: id };
-      const base = baseFeeOf(block);
+      let base = baseFeeOf(block);
+      // BSC / legacy-gas EVM chains have baseFeePerGas === 0 or omitted: fall back cleanly to eth_gasPrice.
+      if ((base === null || base === "0") && LEGACY_GAS_PROFILES.has(profile)) {
+        try {
+          const gp = await rpc(post, url, "eth_gasPrice", []);
+          if (typeof gp === "string" && HEX_QTY.test(gp)) base = BigInt(gp).toString(10);
+        } catch {
+          base = null;
+        }
+      }
       const number = num(block.number);
       return { state: "ok", chain_id: id, fee: base !== null && number !== null ? { base_fee_wei: base, block: number } : null };
     }
@@ -180,7 +206,7 @@ async function checkEth({ post, now, settings, profiles }) {
       if (typeof url !== "string" || !url) continue;
       endpoints += 1;
       // A local rehearsal chain only makes a block when something is sent, so its block age says nothing.
-      const r = await checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal" });
+      const r = await checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal", profile });
       results.push(r);
       mine.push(r);
       // the newest block of the profile's endpoints that answered well
@@ -208,7 +234,7 @@ function createNodeCheck({
   post,
   now = Date.now,
   settings,
-  profiles = () => ["sepolia", "production"],
+  profiles = () => ["sepolia", ...MAINNET_PROFILES],
   intervalMs = 15000,
   checkpoint = CHECKPOINT,
   mainnetWanted = () => true,
@@ -241,7 +267,7 @@ function createNodeCheck({
       asked = true; // an unreadable answer errs toward asking
     }
     const useMainnet = asked || t < mainnetUntil;
-    const wantedProfiles = profiles().filter((p) => p !== "production" || useMainnet);
+    const wantedProfiles = profiles().filter((p) => !MAINNET_PROFILE_SET.has(p) || useMainnet);
     const [noid, eth] = await Promise.all([
       checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
       checkEth({ post, now, settings: s, profiles: wantedProfiles }),
@@ -331,4 +357,4 @@ async function httpPost(url, body, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   }
 }
 
-module.exports = { createNodeCheck, httpPost, isLoopback, hasProductionRun, MAINNET_WANTED_MS, CHECKPOINT, CHAIN_IDS, NOID_BEHIND_S, ETH_BEHIND_S };
+module.exports = { createNodeCheck, httpPost, isLoopback, hasProductionRun, MAINNET_WANTED_MS, MAINNET_PROFILES, LEGACY_GAS_PROFILES, CHECKPOINT, CHAIN_IDS, NOID_BEHIND_S, ETH_BEHIND_S };

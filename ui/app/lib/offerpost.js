@@ -27,11 +27,14 @@ const { mine, mineAsync } = require("./board/pow");
 const { RelayPool } = require("./board/relay");
 const invitation = require("./invitation");
 const {
+  MAINNET_PROFILES,
   PINNED_CONTRACT,
   PINNED_ERC20_CONTRACT,
   ERC20_MAINNET_UNDEPLOYED_MSG,
   assetSpecFor,
   isErc20Asset,
+  nativeAssetOf,
+  erc20DecimalsOf,
 } = require("./swapform");
 const {
   UNSAFE_DISPLAY_CHARS_RE,
@@ -101,7 +104,8 @@ function termsOf(code) {
   const f = r.fields;
   const spec = SPECS[f.profile];
   if (!spec) no(409, "Offers are posted for Sepolia and Ethereum mainnet swaps only.");
-  const asset = f.eth_asset || "ETH";
+  const native = nativeAssetOf(f.profile);
+  const asset = f.eth_asset || native;
   const isErc20 = isErc20Asset(asset);
   if (!spec.versions.includes(Number(f.contract_version))) no(409, "This contract version is not used on the board.");
   if (f.bob_eth.toLowerCase() === f.contract.toLowerCase() || /^0x0{40}$/i.test(f.bob_eth)) no(409, "The ETH address of this invitation cannot be offered.");
@@ -109,12 +113,12 @@ function termsOf(code) {
   if (micro <= 0n || micro > spec.maxNoidMicro) no(409, "The NOID amount is over the board's limit for this network.");
   if (isErc20) {
     const pin = PINNED_ERC20_CONTRACT[f.profile];
-    if (f.profile === "production" && !pin) no(409, ERC20_MAINNET_UNDEPLOYED_MSG);
+    if (MAINNET_PROFILES.has(f.profile) && !pin) no(409, ERC20_MAINNET_UNDEPLOYED_MSG);
     if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned ERC-20 contract: the board would not show it.");
     const assetSpec = assetSpecFor(f.profile, asset);
     if (!assetSpec || f.eth_token !== assetSpec.token) no(409, "This swap does not use an allowlisted ERC-20 token: the board would not show it.");
     if (f.bob_eth.toLowerCase() === f.eth_token.toLowerCase()) no(409, "The ETH address of this invitation cannot be offered.");
-    const units = decimalToInt(f.token_amount, 6);
+    const units = decimalToInt(f.token_amount, erc20DecimalsOf(f.profile));
     if (units <= 0n || units > assetSpec.maxBaseUnits) no(409, `The ${asset} amount is over the board's limit for this network.`);
     return { fields: f, spec, asset, assetSpec };
   }
@@ -122,8 +126,8 @@ function termsOf(code) {
   if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned contract: the board would not show it.");
   // the caps in whole units, from the exact decimals (no float): micro-NOID and wei
   const wei = decimalToInt(f.eth_amount, 18);
-  if (wei <= 0n || wei > spec.maxEthWei) no(409, "The ETH amount is over the board's limit for this network.");
-  return { fields: f, spec, asset: "ETH", assetSpec: assetSpecFor(f.profile, "ETH") };
+  if (wei <= 0n || wei > spec.maxEthWei) no(409, `The ${native} amount is over the board's limit for this network.`);
+  return { fields: f, spec, asset: native, assetSpec: assetSpecFor(f.profile, native) };
 }
 
 function decimalToInt(text, places) {
@@ -141,7 +145,7 @@ function previewOf({ code, note: rawNote, markTaken }) {
   const digest = digestOf(code, clean, markTaken === true);
   const lines = [
     { k: "Network", v: spec.label },
-    { k: "You give", v: isErc20 ? `${f.token_amount} ${asset}` : `${f.eth_amount} ETH` },
+    { k: "You give", v: isErc20 ? `${f.token_amount} ${asset}` : `${f.eth_amount} ${asset}` },
     { k: "You get", v: `${f.noid_amount} NOID` },
     ...(isErc20 ? [{ k: "Token", v: `${asset} (${f.eth_token})` }] : []),
     { k: "Contract", v: f.contract },

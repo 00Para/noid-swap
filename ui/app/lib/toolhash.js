@@ -104,7 +104,20 @@ function stepCodeHash(files, hasher, { fresh = false } = {}) {
   return crypto.createHash("sha256").update(JSON.stringify(pairs)).digest("hex");
 }
 
-// the ten inputs of design 12.3 + v0.3.0 ERC-20, by the name `program.toolFiles()` gives them; the approval item is `<name>_sha256`
-const TOOL_KEYS = ["swap_cli", "live_js", "bounded_send_js", "poseidon2b_js", "htlc_json", "htlc_poseidon_v2_json", "htlc_poseidon_erc20_json", "lib_rs", "constants_rs", "basis_tables_rs"];
+// the twelve inputs of design 12.3 + v0.3.0 ERC-20 + Multi-EVM, by the name `program.toolFiles()` gives them; the approval item is `<name>_sha256`
+const TOOL_KEYS = [
+  "swap_cli",
+  "live_js",
+  "bounded_send_js",
+  "evm_chains_js",
+  "poseidon2b_js",
+  "htlc_json",
+  "htlc_poseidon_v2_json",
+  "htlc_poseidon_erc20_json",
+  "htlc_poseidon_erc20_v2_json",
+  "lib_rs",
+  "constants_rs",
+  "basis_tables_rs",
+];
 
 module.exports = { createToolHasher, hashFile, codeFilesOf, stepCodeHash, TOOL_KEYS, SMALL_MAX };

@@ -211,8 +211,10 @@ test("step code hash: sorted by base name, one change changes it, an unreadable 
     for (const n of ["stepexec.js", "exitcodes.js", "gate.js", "actions.js", "autopilot.js", "common.js", "lock.js", "index.js"]) assert.ok(names.includes(n), n);
     assert.ok(files.every((f) => path.isAbsolute(f) && fs.existsSync(f)));
     assert.equal(new Set(names).size, names.length);
-    assert.equal(TOOL_KEYS.length, 10);
+    assert.equal(TOOL_KEYS.length, 12);
+    assert.ok(TOOL_KEYS.includes("evm_chains_js"));
     assert.ok(TOOL_KEYS.includes("htlc_poseidon_erc20_json"));
+    assert.ok(TOOL_KEYS.includes("htlc_poseidon_erc20_v2_json"));
   } finally {
     fs.rmSync(d, { recursive: true, force: true });
   }

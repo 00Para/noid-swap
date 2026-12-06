@@ -200,9 +200,9 @@ jobs:
         working-directory: swap-cli
         run: cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/swap-cli-test.log"
 
-      # The three code-hash tests of params.rs pass silently when the artifact is missing. Run them again with their output shown (the build is
+      # The four code-hash tests of params.rs pass silently when the artifact is missing. Run them again with their output shown (the build is
       # already there) and fail on a "SKIPPED" line or when any does not report ok. Strict on every system.
-      - name: Check that the three code-hash tests ran and were not skipped
+      - name: Check that the four code-hash tests ran and were not skipped
         working-directory: swap-cli
         run: |
           log="$RUNNER_TEMP/code-hash-tests.log"
@@ -211,7 +211,7 @@ jobs:
             echo "::error title=code-hash tests::a code-hash test was skipped because the compiled contract is missing"
             exit 1
           fi
-          for t in htlc_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash; do
+          for t in htlc_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_v2_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_erc20_code_hash_is_the_local_artifacts_runtime_code_hash htlc_poseidon_erc20_v2_code_hash_is_the_local_artifacts_runtime_code_hash; do
             if ! grep -Eq "^test ([A-Za-z0-9_]+::)*$t \.\.\. ok[[:space:]]*$" "$log"; then
               echo "::error title=code-hash tests::the test $t did not report ok"
               exit 1
@@ -334,10 +334,11 @@ jobs:
 
       - name: Collect the compiled contract artifacts
         run: |
-          mkdir -p eth-artifacts-dist/contracts/HTLC.sol eth-artifacts-dist/contracts/HTLCPoseidonV2.sol eth-artifacts-dist/contracts/HTLCPoseidonERC20.sol
+          mkdir -p eth-artifacts-dist/contracts/HTLC.sol eth-artifacts-dist/contracts/HTLCPoseidonV2.sol eth-artifacts-dist/contracts/HTLCPoseidonERC20.sol eth-artifacts-dist/contracts/HTLCPoseidonERC20V2.sol
           cp eth/artifacts/contracts/HTLC.sol/HTLC.json eth-artifacts-dist/contracts/HTLC.sol/HTLC.json
           cp eth/artifacts/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json eth-artifacts-dist/contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json
           cp eth/artifacts/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json eth-artifacts-dist/contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json
+          cp eth/artifacts/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json eth-artifacts-dist/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json
 
       # TO PIN: actions/upload-artifact v4 (same pin as above)
       - name: Upload the compiled contract artifacts

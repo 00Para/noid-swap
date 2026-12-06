@@ -83,9 +83,13 @@ function termsFrom(object, bundle) {
   const eth = p.eth || {};
   const o = object || {};
   const rawAsset = typeof eth.asset === "string" ? eth.asset.trim().toUpperCase() : null;
-  const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
+  const isBsc = p.profile === "bsc" || p.profile === "bsc-testnet" || eth.chain_id === 56 || eth.chain_id === 97;
+  const isPoly = p.profile === "polygon" || p.profile === "polygon-amoy" || eth.chain_id === 137 || eth.chain_id === 80002;
+  const defaultNative = isPoly ? "POL" : isBsc ? "BNB" : "ETH";
+  const asset = rawAsset === "USDT" || rawAsset === "USDC" || rawAsset === "POL" || rawAsset === "BNB" ? rawAsset : defaultNative;
   const isErc20 = asset === "USDT" || asset === "USDC";
   const token = eth.token ? String(eth.token).toLowerCase() : null;
+  const tokenDecimals = isErc20 ? (Number.isInteger(eth.token_decimals) ? eth.token_decimals : isBsc ? 18 : 6) : 18;
   const terms = {
     variant: p.variant || null,
     amount_micronoid: p.amount_micronoid ?? null,
@@ -109,7 +113,7 @@ function termsFrom(object, bundle) {
       lock_kind: eth.lock_kind || "sha256",
       asset,
       token,
-      token_decimals: isErc20 ? 6 : 18,
+      token_decimals: tokenDecimals,
       token_amount: isErc20 ? (eth.token_amount != null ? String(eth.token_amount) : eth.amount_wei != null ? String(eth.amount_wei) : null) : null,
       amount_wei: eth.amount_wei ?? null,
       alice_receiver: eth.alice_receiver ? String(eth.alice_receiver).toLowerCase() : null,

@@ -37,7 +37,24 @@
     production: { name: "production", m_a_s: 1800, w_a_s: 7200 },
     rehearsal: { name: "rehearsal", m_a_s: 300, w_a_s: 600 },
     sepolia: { name: "sepolia", m_a_s: 1800, w_a_s: 4200 },
+    base: { name: "base", m_a_s: 2100, w_a_s: 7200 },
+    "base-sepolia": { name: "base-sepolia", m_a_s: 2100, w_a_s: 7200 },
+    optimism: { name: "optimism", m_a_s: 2100, w_a_s: 7200 },
+    "optimism-sepolia": { name: "optimism-sepolia", m_a_s: 2100, w_a_s: 7200 },
+    arbitrum: { name: "arbitrum", m_a_s: 2100, w_a_s: 7200 },
+    "arbitrum-sepolia": { name: "arbitrum-sepolia", m_a_s: 2100, w_a_s: 7200 },
+    polygon: { name: "polygon", m_a_s: 900, w_a_s: 3600 },
+    "polygon-amoy": { name: "polygon-amoy", m_a_s: 900, w_a_s: 3600 },
+    bsc: { name: "bsc", m_a_s: 900, w_a_s: 3600 },
+    "bsc-testnet": { name: "bsc-testnet", m_a_s: 900, w_a_s: 3600 },
   };
+  const MAINNET_PROFILES_SET = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const MAINNET_CHAIN_IDS_SET = new Set([1, 8453, 10, 42161, 137, 56]);
+  const BSC_CHAIN_IDS_SET = new Set([56, 97]);
+  const BSC_PROFILES_SET = new Set(["bsc", "bsc-testnet"]);
+  const POLYGON_CHAIN_IDS_SET = new Set([137, 80002]);
+  const POLYGON_PROFILES_SET = new Set(["polygon", "polygon-amoy"]);
+  const BSC_CUSTODIAN_WARNING = "Binance-Peg custodian risk: USDT and USDC on BNB Smart Chain are Binance-Peg bridged tokens custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.";
 
   // ------------------------------------------------------------ formatting (locale-free)
   function fmtDur(sec) {
@@ -88,12 +105,25 @@
     const frac = String(v % scale).padStart(d, "0").replace(/0+$/, "");
     return frac ? `${whole}.${frac}` : `${whole}`;
   }
-  function assetOf(eth) {
-    const a = eth && typeof eth.asset === "string" ? eth.asset.trim().toUpperCase() : "";
-    return a === "USDT" || a === "USDC" ? a : "ETH";
+  function isBscContext(profile, chainId) {
+    return (typeof profile === "string" && BSC_PROFILES_SET.has(profile)) || BSC_CHAIN_IDS_SET.has(num(chainId));
   }
-  function issuerOf(asset) {
-    return asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
+  function nativeTickerOf(profile, chainId) {
+    if ((typeof profile === "string" && POLYGON_PROFILES_SET.has(profile)) || POLYGON_CHAIN_IDS_SET.has(num(chainId))) return "POL";
+    if (isBscContext(profile, chainId)) return "BNB";
+    return "ETH";
+  }
+  function assetOf(eth, profile) {
+    const a = eth && typeof eth.asset === "string" ? eth.asset.trim().toUpperCase() : "";
+    if (a === "USDT" || a === "USDC" || a === "POL" || a === "BNB") return a;
+    return nativeTickerOf(profile, eth && eth.chain_id);
+  }
+  function issuerOf(asset, profile, chainId) {
+    if (asset === "USDT" || asset === "USDC") {
+      if (isBscContext(profile, chainId)) return "Binance-Peg";
+      return asset === "USDT" ? "Tether" : "Circle";
+    }
+    return null;
   }
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
@@ -131,10 +161,11 @@
   function termsOf(input) {
     const t = input.terms || {};
     const eth = t.eth || {};
-    const asset = assetOf(eth);
+    const asset = assetOf(eth, t.profile);
     const isErc20 = asset === "USDT" || asset === "USDC";
+    const isBsc = isBscContext(t.profile, eth.chain_id);
     const token = isErc20 && typeof eth.token === "string" && eth.token ? eth.token : null;
-    const tokenDecimals = isErc20 ? (num(eth.token_decimals) || 6) : 18;
+    const tokenDecimals = isErc20 ? (num(eth.token_decimals) || (isBsc ? 18 : 6)) : 18;
     const tokenAmount = isErc20
       ? (eth.token_amount !== undefined && eth.token_amount !== null
         ? String(eth.token_amount)
@@ -159,7 +190,8 @@
       eth_contract: eth.contract || null,
       asset,
       token,
-      issuer: issuerOf(asset),
+      issuer: issuerOf(asset, t.profile, eth.chain_id),
+      custodian_warning: isErc20 && isBsc ? BSC_CUSTODIAN_WARNING : null,
       token_decimals: tokenDecimals,
       token_amount: tokenAmount,
       amount_wei: eth.amount_wei !== undefined && eth.amount_wei !== null ? String(eth.amount_wei) : null,
@@ -481,10 +513,10 @@
    * Ethereum observation and from the swap file's own terms (`swap_terms.eth.chain_id`, copied by the engine from the swap file).
    */
   function isProduction(terms, tick) {
-    if (terms && ((terms.profile === "production" && terms.profile_explicit !== false) || num(terms.chain_id) === 1)) return true;
+    if (terms && ((MAINNET_PROFILES_SET.has(terms.profile) && terms.profile_explicit !== false) || MAINNET_CHAIN_IDS_SET.has(num(terms.chain_id)))) return true;
     const eth = (tick && tick.eth) || {};
     const st = (tick && tick.swap_terms && tick.swap_terms.eth) || {};
-    return num(eth.chain_id) === 1 || num(st.chain_id) === 1;
+    return MAINNET_CHAIN_IDS_SET.has(num(eth.chain_id)) || MAINNET_CHAIN_IDS_SET.has(num(st.chain_id));
   }
   const PRODUCTION_TEXT = "This swap is on the production profile (Ethereum mainnet). This console does not act on a production swap: it only shows it, and every action is refused. Use the terminal and the engine's own commands.";
 
@@ -1341,6 +1373,7 @@
     if (tick && coins.instances.length && (phaseId === "aborted" || (role === "alice" && phaseId === "created" && act && act.kind === "abort"))) {
       alarms = alarms.concat([{ level: "attn", id: "coins-after-abort", text: `Aborted with coins at the contract: the last tick lists ${coins.instances.length} instance${coins.instances.length === 1 ? "" : "s"} (${coins.instances.map((i) => i.amount_text + " NOID").join(", ")}). See "Coins at the contract" below and the engine's notes.` }]);
     }
+    if (terms.custodian_warning) alarms = alarms.concat([{ level: "warn", id: "bsc-custodian-risk", text: terms.custodian_warning }]);
     if (production) alarms = [{ level: "danger", id: "production", text: PRODUCTION_TEXT }].concat(alarms);
     const heldParams = intent && intent.intent && intent.intent.params ? intent.intent.params : null;
     const timeline = phaseId ? timelineFor(role, phaseId) : null;
@@ -1348,10 +1381,11 @@
     const phaseView = phaseId ? { id: phaseId, known: !!info, terminal: P.isTerminal(role, phaseId) } : null;
     return {
       role,
-      role_label: role === "alice" ? "Alice (NOID holder)" : isErc20 ? `Bob (${asset} holder)` : "Bob (ETH holder)",
+      role_label: role === "alice" ? "Alice (NOID holder)" : isErc20 ? `Bob (${asset} holder)` : `Bob (${asset} holder)`,
       asset,
       token: terms.token,
       issuer: terms.issuer,
+      ...(terms.custodian_warning ? { custodian_warning: terms.custodian_warning } : {}),
       quote_amount: quoteAmount,
       demo: !!input.demo,
       now,
@@ -1509,6 +1543,7 @@
     noidText,
     ethText,
     tokenText,
+    BSC_CUSTODIAN_WARNING,
     PROFILES,
     BLOCK_S,
     TICK_STALE_S,

@@ -27,30 +27,325 @@ const PROFILES = {
 };
 // Ethereum mainnet in program mode (the owner's decision D1): at most 20,000 NOID and 1 ETH per swap, chain 1 (the NOID cap was 2,500 until 2026-11-27). swap-cli's production profile carries the same two caps (a second,
 // independent layer); the page's form only shows them, run.json's schema enforces them.
-const PRODUCTION = Object.freeze({ chain: 1, max_noid_micro: 20_000_000_000n, max_eth_wei: 10n ** 18n });
-const PROGRAM_PROFILES = Object.freeze({ ...PROFILES, production: PRODUCTION });
+const PRODUCTION = Object.freeze({
+  chain: 1,
+  max_noid_micro: 20_000_000_000n,
+  max_eth_wei: 10n ** 18n,
+  mainnet: true,
+  native_asset: "ETH",
+  eth_start_margin: 2400,
+  fee_model: "eip1559",
+  min_tip_gwei: null,
+  max_tip_gwei: 2,
+  max_cap_gwei: 100,
+  default_fee_cap_gwei: "1",
+  default_tip_gwei: "0.05",
+  erc20_decimals: 6,
+  erc20_contract: "v1",
+  assets: Object.freeze(["ETH", "USDT", "USDC"]),
+});
+const PROGRAM_PROFILES = Object.freeze({
+  sepolia: Object.freeze({
+    ...PROFILES.sepolia,
+    mainnet: false,
+    native_asset: "ETH",
+    eth_start_margin: 2400,
+    fee_model: "eip1559",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: null,
+    erc20_decimals: 6,
+    erc20_contract: "v1",
+    assets: Object.freeze(["ETH", "USDT", "USDC"]),
+  }),
+  rehearsal: Object.freeze({
+    ...PROFILES.rehearsal,
+    mainnet: false,
+    native_asset: "ETH",
+    eth_start_margin: 2400,
+    fee_model: "eip1559",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: null,
+    erc20_decimals: 6,
+    erc20_contract: "v1",
+    assets: Object.freeze(["ETH", "USDT", "USDC"]),
+  }),
+  production: PRODUCTION,
+  base: Object.freeze({
+    chain: 8453,
+    max_noid_micro: 20_000_000_000n,
+    max_eth_wei: 10n ** 18n,
+    mainnet: true,
+    native_asset: "ETH",
+    eth_start_margin: 7200,
+    fee_model: "op_stack_l1_fee",
+    min_tip_gwei: null,
+    max_tip_gwei: 2,
+    max_cap_gwei: 100,
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["ETH", "USDC"]),
+  }),
+  "base-sepolia": Object.freeze({
+    chain: 84532,
+    max_noid_micro: 20_000_000n,
+    max_eth_wei: 10n ** 16n,
+    mainnet: false,
+    native_asset: "ETH",
+    eth_start_margin: 7200,
+    fee_model: "op_stack_l1_fee",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: null,
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["ETH", "USDC"]),
+  }),
+  optimism: Object.freeze({
+    chain: 10,
+    max_noid_micro: 20_000_000_000n,
+    max_eth_wei: 10n ** 18n,
+    mainnet: true,
+    native_asset: "ETH",
+    eth_start_margin: 7200,
+    fee_model: "op_stack_l1_fee",
+    min_tip_gwei: null,
+    max_tip_gwei: 2,
+    max_cap_gwei: 100,
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["ETH", "USDC", "USDT"]),
+  }),
+  "optimism-sepolia": Object.freeze({
+    chain: 11155420,
+    max_noid_micro: 20_000_000n,
+    max_eth_wei: 10n ** 16n,
+    mainnet: false,
+    native_asset: "ETH",
+    eth_start_margin: 7200,
+    fee_model: "op_stack_l1_fee",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: null,
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["ETH", "USDC"]),
+  }),
+  arbitrum: Object.freeze({
+    chain: 42161,
+    max_noid_micro: 20_000_000_000n,
+    max_eth_wei: 10n ** 18n,
+    mainnet: true,
+    native_asset: "ETH",
+    eth_start_margin: 40000,
+    fee_model: "arbitrum_l1_gas",
+    min_tip_gwei: null,
+    max_tip_gwei: 2,
+    max_cap_gwei: 100,
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["ETH", "USDC", "USDT"]),
+  }),
+  "arbitrum-sepolia": Object.freeze({
+    chain: 421614,
+    max_noid_micro: 20_000_000n,
+    max_eth_wei: 10n ** 16n,
+    mainnet: false,
+    native_asset: "ETH",
+    eth_start_margin: 40000,
+    fee_model: "arbitrum_l1_gas",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: null,
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["ETH", "USDC"]),
+  }),
+  polygon: Object.freeze({
+    chain: 137,
+    max_noid_micro: 20_000_000_000n,
+    max_eth_wei: 5_000n * 10n ** 18n,
+    mainnet: true,
+    native_asset: "POL",
+    eth_start_margin: 7200,
+    fee_model: "eip1559",
+    min_tip_gwei: 30,
+    max_tip_gwei: 200,
+    max_cap_gwei: 1000,
+    default_fee_cap_gwei: "100",
+    default_tip_gwei: "30",
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["POL", "USDC", "USDT"]),
+  }),
+  "polygon-amoy": Object.freeze({
+    chain: 80002,
+    max_noid_micro: 20_000_000n,
+    max_eth_wei: 50n * 10n ** 18n,
+    mainnet: false,
+    native_asset: "POL",
+    eth_start_margin: 7200,
+    fee_model: "eip1559",
+    min_tip_gwei: 30,
+    max_tip_gwei: 200,
+    max_cap_gwei: 1000,
+    default_fee_cap_gwei: "100",
+    default_tip_gwei: "30",
+    erc20_decimals: 6,
+    erc20_contract: "v2",
+    assets: Object.freeze(["POL", "USDC"]),
+  }),
+  bsc: Object.freeze({
+    chain: 56,
+    max_noid_micro: 20_000_000_000n,
+    max_eth_wei: 5n * 10n ** 18n,
+    mainnet: true,
+    native_asset: "BNB",
+    eth_start_margin: 10000,
+    fee_model: "legacy_gas_price",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: 50,
+    default_fee_cap_gwei: "5",
+    default_tip_gwei: null,
+    erc20_decimals: 18,
+    erc20_contract: "v2",
+    assets: Object.freeze(["BNB", "USDT", "USDC"]),
+  }),
+  "bsc-testnet": Object.freeze({
+    chain: 97,
+    max_noid_micro: 20_000_000n,
+    max_eth_wei: 5n * 10n ** 16n,
+    mainnet: false,
+    native_asset: "BNB",
+    eth_start_margin: 10000,
+    fee_model: "legacy_gas_price",
+    min_tip_gwei: null,
+    max_tip_gwei: null,
+    max_cap_gwei: 50,
+    default_fee_cap_gwei: "5",
+    default_tip_gwei: null,
+    erc20_decimals: 18,
+    erc20_contract: "v2",
+    assets: Object.freeze(["BNB"]),
+  }),
+});
+
+const MAINNET_PROFILES = new Set(
+  Object.entries(PROGRAM_PROFILES)
+    .filter(([, p]) => p.mainnet === true)
+    .map(([k]) => k),
+);
+const MAINNET_CHAIN_IDS = new Set(
+  Object.values(PROGRAM_PROFILES)
+    .filter((p) => p.mainnet === true)
+    .map((p) => p.chain),
+);
+
+function isMainnetProfile(profile) {
+  return typeof profile === "string" && MAINNET_PROFILES.has(profile);
+}
+
+function isMainnetChain(chainId) {
+  if (typeof chainId === "bigint") return MAINNET_CHAIN_IDS.has(Number(chainId));
+  if (typeof chainId === "number" && Number.isSafeInteger(chainId)) return MAINNET_CHAIN_IDS.has(chainId);
+  if (typeof chainId === "string" && /^\d{1,16}$/.test(chainId)) return MAINNET_CHAIN_IDS.has(Number(chainId));
+  return false;
+}
+
+function nativeAssetOf(profile) {
+  if (typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile)) {
+    return PROGRAM_PROFILES[profile].native_asset || "ETH";
+  }
+  return "ETH";
+}
+
+function erc20DecimalsOf(profile) {
+  if (typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile)) {
+    return PROGRAM_PROFILES[profile].erc20_decimals || 6;
+  }
+  return 6;
+}
+
+function profileByChainId(chainId) {
+  const n = typeof chainId === "bigint" ? Number(chainId) : typeof chainId === "string" && /^\d{1,16}$/.test(chainId) ? Number(chainId) : chainId;
+  if (!Number.isSafeInteger(n)) return null;
+  for (const [k, p] of Object.entries(PROGRAM_PROFILES)) {
+    if (p.chain === n) return k;
+  }
+  return null;
+}
+
 // The mainnet fee settings a new production swap starts with (D5): the cap (maxFeePerGas) and the tip, in gwei, both editable per swap and part of the approved bytes.
 const PRODUCTION_FEE_DEFAULTS = Object.freeze({ gas_price_gwei: "1", priority_fee_gwei: "0.05" });
+/** Per-profile default fee cap and tip (in gwei) guaranteed to satisfy `tip <= cap` and chain fee bounds. */
+function feeDefaultsFor(profile) {
+  const p = typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile) ? PROGRAM_PROFILES[profile] : null;
+  if (!p) return { gas_price_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei, priority_fee_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei };
+  const cap = typeof p.default_fee_cap_gwei === "string" ? p.default_fee_cap_gwei : PRODUCTION_FEE_DEFAULTS.gas_price_gwei;
+  const tip =
+    p.fee_model === "legacy_gas_price"
+      ? null
+      : p.default_tip_gwei !== undefined
+        ? p.default_tip_gwei
+        : p.min_tip_gwei !== null && p.min_tip_gwei !== undefined
+          ? String(p.min_tip_gwei)
+          : PRODUCTION_FEE_DEFAULTS.priority_fee_gwei;
+  return { gas_price_gwei: cap, priority_fee_gwei: tip };
+}
 // The one pin of the program's own contract for a network (build spec #5). The form's default and the board both ask `pinFor`; the settings' `board.pinned_htlc`
 // (empty by default) overrides it per chain id on the test networks only. The rehearsal chain has no pin of its own. Production's pin is the deployment of the committed poseidon artifact
 // on Ethereum mainnet (2026-11-20, block 26,459,748, code hash 0xf510d2a3...3ff3, the same hash swap-cli and live.js check); no setting overrides it. The code-hash checks apply in every case.
-const PINNED_CONTRACT = Object.freeze({ sepolia: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF", rehearsal: null, production: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70" });
+// New EVM mainnets (Base, Optimism, Arbitrum, Polygon, BSC) stay fail-closed (null) until contracts are deployed and verified on mainnet.
+const PINNED_CONTRACT = Object.freeze({
+  sepolia: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF",
+  rehearsal: null,
+  production: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70",
+  base: null,
+  "base-sepolia": null,
+  optimism: null,
+  "optimism-sepolia": null,
+  arbitrum: null,
+  "arbitrum-sepolia": null,
+  polygon: null,
+  "polygon-amoy": null,
+  bsc: null,
+  "bsc-testnet": null,
+});
 
 // v0.3.0 ERC-20 HTLC frozen constants (must match HTLCPoseidonERC20.sol, swap-cli, live.js, and No1dSwap.github.io/js/invite-codec.js byte-for-byte).
 const HTLC_POSEIDON_ERC20_CODE_HASH_HEX = "b9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624";
 const HTLC_POSEIDON_ERC20_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_CODE_HASH_HEX}`;
+// Multi-EVM ERC-20 V2 HTLC frozen constant (matches eth/contracts/HTLCPoseidonERC20V2.sol deployedBytecode keccak256).
+const HTLC_POSEIDON_ERC20_V2_CODE_HASH_HEX = "3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3";
+const HTLC_POSEIDON_ERC20_V2_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_V2_CODE_HASH_HEX}`;
 const ERC20_MAINNET_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
-// Pinned ERC-20 HTLC contracts: production is pinned to the deployed Ethereum mainnet HTLCPoseidonERC20; sepolia is pinned to the deployed Sepolia HTLCPoseidonERC20; rehearsal is supplied per deploy and verified by code hash.
+const NATIVE_MAINNET_UNDEPLOYED_MSG = "Mainnet HTLC contract is not yet deployed for this network";
+// Pinned ERC-20 HTLC contracts: production is pinned to the deployed Ethereum mainnet HTLCPoseidonERC20; sepolia is pinned to the deployed Sepolia HTLCPoseidonERC20;
+// rehearsal and testnets are supplied per deploy and verified by code hash; new EVM mainnets stay null (fail-closed) until deployed & verified.
 const PINNED_ERC20_CONTRACT = Object.freeze({
   sepolia: "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33",
   rehearsal: null,
   production: "0x921f6A054D99cAf681D74Ca1508476B914F98507",
+  base: null,
+  "base-sepolia": null,
+  optimism: null,
+  "optimism-sepolia": null,
+  arbitrum: null,
+  "arbitrum-sepolia": null,
+  polygon: null,
+  "polygon-amoy": null,
+  bsc: null,
+  "bsc-testnet": null,
 });
 
 const ASSETS = Object.freeze(["ETH", "USDT", "USDC"]);
+const NATIVE_ASSETS = Object.freeze(["ETH", "POL", "BNB"]);
+const ALL_ASSETS = Object.freeze(["ETH", "POL", "BNB", "USDT", "USDC"]);
 const ERC20_ASSETS = Object.freeze(["USDT", "USDC"]);
 
-// Per-profile asset specs (USDT listed before USDC to match allowlist ordering).
+// Per-profile asset specs (aligned byte-for-byte with eth/scripts/evm-chains.js).
 const ASSET_SPECS = Object.freeze({
   production: Object.freeze({
     ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.production, codeHash: null, maxBaseUnits: 10n ** 18n, maxAmount: "1" }),
@@ -67,14 +362,60 @@ const ASSET_SPECS = Object.freeze({
     USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0x5FbDB2315678afecb367f032d93F642f64180aa3", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.rehearsal, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
     USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.rehearsal, codeHash: HTLC_POSEIDON_ERC20_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
   }),
+  base: Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.base, codeHash: null, maxBaseUnits: 10n ** 18n, maxAmount: "1" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.base, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+  }),
+  "base-sepolia": Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT["base-sepolia"], codeHash: null, maxBaseUnits: 10n ** 16n, maxAmount: "0.01" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT["base-sepolia"], codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+  }),
+  optimism: Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.optimism, codeHash: null, maxBaseUnits: 10n ** 18n, maxAmount: "1" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.optimism, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.optimism, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+  }),
+  "optimism-sepolia": Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT["optimism-sepolia"], codeHash: null, maxBaseUnits: 10n ** 16n, maxAmount: "0.01" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x5fd84259d66Cd46123540766Be93DFE6D43130D7", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT["optimism-sepolia"], codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+  }),
+  arbitrum: Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.arbitrum, codeHash: null, maxBaseUnits: 10n ** 18n, maxAmount: "1" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.arbitrum, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.arbitrum, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+  }),
+  "arbitrum-sepolia": Object.freeze({
+    ETH: Object.freeze({ asset: "ETH", symbol: "ETH", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT["arbitrum-sepolia"], codeHash: null, maxBaseUnits: 10n ** 16n, maxAmount: "0.01" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT["arbitrum-sepolia"], codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+  }),
+  polygon: Object.freeze({
+    POL: Object.freeze({ asset: "POL", symbol: "POL", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.polygon, codeHash: null, maxBaseUnits: 5_000n * 10n ** 18n, maxAmount: "5000" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT.polygon, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 6, isErc20: true, token: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", issuer: "Tether", pinnedContract: PINNED_ERC20_CONTRACT.polygon, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500_000_000n, maxAmount: "2500" }),
+  }),
+  "polygon-amoy": Object.freeze({
+    POL: Object.freeze({ asset: "POL", symbol: "POL", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT["polygon-amoy"], codeHash: null, maxBaseUnits: 50n * 10n ** 18n, maxAmount: "50" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 6, isErc20: true, token: "0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582", issuer: "Circle", pinnedContract: PINNED_ERC20_CONTRACT["polygon-amoy"], codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 25_000_000n, maxAmount: "25" }),
+  }),
+  bsc: Object.freeze({
+    BNB: Object.freeze({ asset: "BNB", symbol: "BNB", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT.bsc, codeHash: null, maxBaseUnits: 5n * 10n ** 18n, maxAmount: "5" }),
+    USDT: Object.freeze({ asset: "USDT", symbol: "USDT", decimals: 18, isErc20: true, token: "0x55d398326f99059fF775485246999027B3197955", issuer: "Binance-Peg", pinnedContract: PINNED_ERC20_CONTRACT.bsc, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500n * 10n ** 18n, maxAmount: "2500" }),
+    USDC: Object.freeze({ asset: "USDC", symbol: "USDC", decimals: 18, isErc20: true, token: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", issuer: "Binance-Peg", pinnedContract: PINNED_ERC20_CONTRACT.bsc, codeHash: HTLC_POSEIDON_ERC20_V2_CODE_HASH, maxBaseUnits: 2_500n * 10n ** 18n, maxAmount: "2500" }),
+  }),
+  "bsc-testnet": Object.freeze({
+    BNB: Object.freeze({ asset: "BNB", symbol: "BNB", decimals: 18, isErc20: false, token: null, issuer: null, pinnedContract: PINNED_CONTRACT["bsc-testnet"], codeHash: null, maxBaseUnits: 5n * 10n ** 16n, maxAmount: "0.05" }),
+  }),
 });
 
-/** Normalizes an asset ticker (`"ETH"`, `"USDT"`, `"USDC"`, case-insensitive; null/undefined/"" -> `"ETH"`). Returns null on unknown assets. */
-function normalizeAsset(a) {
-  if (a === undefined || a === null || a === "") return "ETH";
+/** Normalizes an asset ticker (`"ETH"`, `"POL"`, `"BNB"`, `"USDT"`, `"USDC"`, case-insensitive; null/undefined/"" -> native asset of `profile` or `"ETH"`). Returns null on unknown assets. */
+function normalizeAsset(a, profile = null) {
+  if (a === undefined || a === null || a === "") return profile ? nativeAssetOf(profile) : "ETH";
   if (typeof a !== "string") return null;
   const u = a.trim().toUpperCase();
-  return ASSETS.includes(u) ? u : null;
+  if (profile && Object.prototype.hasOwnProperty.call(ASSET_SPECS, profile)) {
+    return Object.prototype.hasOwnProperty.call(ASSET_SPECS[profile], u) ? u : null;
+  }
+  return ALL_ASSETS.includes(u) ? u : null;
 }
 
 /** True iff `a` names one of the allowlisted ERC-20 stablecoins (`USDT` or `USDC`). */
@@ -82,10 +423,10 @@ function isErc20Asset(a) {
   return typeof a === "string" && ERC20_ASSETS.includes(a.trim().toUpperCase());
 }
 
-/** Looks up the frozen asset spec for `(profile, asset)` or returns null. */
-function assetSpecFor(profile, asset = "ETH") {
+/** Looks up the frozen asset spec for `(profile, asset)` or returns null. When `asset` is omitted/empty, resolves the profile's native asset. */
+function assetSpecFor(profile, asset) {
   if (typeof profile !== "string" || !Object.prototype.hasOwnProperty.call(ASSET_SPECS, profile)) return null;
-  const norm = normalizeAsset(asset);
+  const norm = normalizeAsset(asset, profile);
   if (!norm) return null;
   return ASSET_SPECS[profile][norm] || null;
 }
@@ -99,12 +440,14 @@ function intToDecimal(digits, decimals) {
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
-function pinIn(table, profile, settings, asset = "ETH") {
+function pinIn(table, profile, settings, asset) {
   if (typeof profile !== "string" || !Object.prototype.hasOwnProperty.call(table, profile)) return null;
-  const norm = normalizeAsset(asset);
+  const norm = normalizeAsset(asset, profile);
   if (!norm) return null;
+  const isMain = isMainnetProfile(profile);
   if (isErc20Asset(norm)) {
-    if (profile === "production") return PINNED_ERC20_CONTRACT.production || null;
+    // Mainnet pins are hardcoded and never overridden by user settings (fail-closed when null).
+    if (isMain) return Object.prototype.hasOwnProperty.call(PINNED_ERC20_CONTRACT, profile) ? PINNED_ERC20_CONTRACT[profile] || null : null;
     const pins = settings && settings.board && settings.board.pinned_htlc_erc20;
     const chain = String(table[profile].chain);
     if (pins && typeof pins === "object" && Object.prototype.hasOwnProperty.call(pins, chain) && typeof pins[chain] === "string" && pins[chain] !== "") return pins[chain];
@@ -112,16 +455,16 @@ function pinIn(table, profile, settings, asset = "ETH") {
   }
   const pins = settings && settings.board && settings.board.pinned_htlc;
   const chain = String(table[profile].chain);
-  if (profile !== "production" && pins && typeof pins === "object" && Object.prototype.hasOwnProperty.call(pins, chain) && typeof pins[chain] === "string" && pins[chain] !== "") return pins[chain];
+  if (!isMain && pins && typeof pins === "object" && Object.prototype.hasOwnProperty.call(pins, chain) && typeof pins[chain] === "string" && pins[chain] !== "") return pins[chain];
   return Object.prototype.hasOwnProperty.call(PINNED_CONTRACT, profile) ? PINNED_CONTRACT[profile] || null : null;
 }
 
 /** The pinned contract for a TEST profile (the board's and the terminal's table): `settings.board.pinned_htlc[chain id]` when set, else `PINNED_CONTRACT[profile]`, else null (also for production). */
-function pinFor(profile, settings, asset = "ETH") {
+function pinFor(profile, settings, asset) {
   return pinIn(PROFILES, profile, settings, asset);
 }
-/** The same for program mode's table, production included (the new-swap form's default contract). */
-function programPinFor(profile, settings, asset = "ETH") {
+/** The same for program mode's table, production and Multi-EVM profiles included (the new-swap form's default contract). */
+function programPinFor(profile, settings, asset) {
   return pinIn(PROGRAM_PROFILES, profile, settings, asset);
 }
 const ROLES = ["alice", "bob", "both"];
@@ -464,10 +807,22 @@ module.exports = {
   PINNED_ERC20_CONTRACT,
   HTLC_POSEIDON_ERC20_CODE_HASH,
   HTLC_POSEIDON_ERC20_CODE_HASH_HEX,
+  HTLC_POSEIDON_ERC20_V2_CODE_HASH,
+  HTLC_POSEIDON_ERC20_V2_CODE_HASH_HEX,
   ERC20_MAINNET_UNDEPLOYED_MSG,
+  NATIVE_MAINNET_UNDEPLOYED_MSG,
   ASSETS,
+  NATIVE_ASSETS,
+  ALL_ASSETS,
   ERC20_ASSETS,
   ASSET_SPECS,
+  MAINNET_PROFILES,
+  MAINNET_CHAIN_IDS,
+  isMainnetProfile,
+  isMainnetChain,
+  nativeAssetOf,
+  erc20DecimalsOf,
+  profileByChainId,
   normalizeAsset,
   isErc20Asset,
   assetSpecFor,
@@ -477,6 +832,7 @@ module.exports = {
   PRODUCTION,
   PROGRAM_PROFILES,
   PRODUCTION_FEE_DEFAULTS,
+  feeDefaultsFor,
   OPTIONAL,
   TEMPLATE_KEYS,
   validateForm,

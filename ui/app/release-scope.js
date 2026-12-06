@@ -19,11 +19,12 @@
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
-  if (root && typeof root === "object") root.NoidRelease = api;
+  else if (root && typeof root === "object") root.NoidRelease = api;
 })(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, function () {
   "use strict";
   return Object.freeze({
     BTC_UI_ENABLED: false,
+    EVM_L2_UI_ENABLED: false,
     SOL_USDT_UI_ENABLED: false,
     SOL_START_ON_MAINNET: true,
     TEST_NETWORKS_HIDDEN: true,
