@@ -46,7 +46,10 @@ test("the rows: the heading order of the spec, the caps from the program's figur
   assert.equal(by("admin").verdict, "None.");
   assert.equal(by("caps").text, "At most 20,000 NOID and 1 ETH per swap. The program refuses more.");
   assert.equal(by("time").text, "About 50 minutes when both sides are online. If the swap stops, NOID can stay locked about 6 h 45 min and ETH about 2 h 20 min before they come back.");
-  assert.equal(by("track").text, `On Ethereum mainnet so far: ${LT.TRACK.settled} settled, ${LT.TRACK.refunded} refunded (${LT.TRACK.note}). As of ${LT.TRACK.as_of}.`);
+  assert.equal(
+    by("track").text,
+    `On Ethereum mainnet so far: ${LT.TRACK.settled} settled, ${LT.TRACK.refunded} refunded (${LT.TRACK.note}). Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain (where USDT/USDC are Binance-Peg custodied tokens), and Solana (SOL/USDC) are early-mainnet deployments with limited live history. As of ${LT.TRACK.as_of}.`,
+  );
   assert.equal(by("lose").items.length, 3);
 });
 
@@ -63,7 +66,31 @@ test("a row whose figure is not known is left out (the caps), and the track reco
   assert.equal(LT.rows({}).rows.some((r) => r.id === "caps"), false);
   assert.equal(LT.rows({ max_noid: 20000 }).rows.some((r) => r.id === "caps"), false);
   const d = LT.rows({ max_noid: 1, max_eth: 2, track: { settled: 4, refunded: 2, note: "x", as_of: "2027-01-01" } });
-  assert.match(d.rows.find((r) => r.id === "track").text, /4 settled, 2 refunded \(x\)\. As of 2027-01-01\./);
+  const trackText = d.rows.find((r) => r.id === "track").text;
+  assert.match(trackText, /4 settled, 2 refunded \(x\)\./);
+  assert.match(trackText, /As of 2027-01-01\./);
+  assert.match(trackText, /Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain/);
+  assert.match(trackText, /Binance-Peg/);
+  assert.match(trackText, /Solana \(SOL\/USDC\)/);
+});
+
+test("v0.5.0 Multi-EVM limits: BSC USDT/USDC surface Binance-Peg custodian risk and Polygon/BSC native assets use chain timing", () => {
+  assert.equal(LT.TRACK.version, "0.5.0");
+  assert.equal(LT.TRACK.as_of, "2026-12-06");
+  const bscUsdt = LT.rows({ profile: "bsc", asset: "USDT", max_noid: 20000, max_token: 2500 });
+  const holds = bscUsdt.rows.find((r) => r.id === "holds");
+  const admin = bscUsdt.rows.find((r) => r.id === "admin");
+  const lose = bscUsdt.rows.find((r) => r.id === "lose");
+  assert.match(holds.verdict, /Binance-Peg/);
+  assert.match(holds.text, /custodied by Binance/i);
+  assert.match(admin.verdict, /Binance/);
+  assert.equal(lose.items.length, 4);
+  assert.match(lose.items[3], /Binance-Peg/);
+  assert.match(bscUsdt.rows.find((r) => r.id === "caps").text, /At most 20,000 NOID and 2,500 USDT per swap/);
+
+  const poly = LT.rows({ profile: "polygon", max_noid: 20000, max_eth: 5000 });
+  assert.match(poly.rows.find((r) => r.id === "caps").text, /5,000 POL/);
+  assert.match(poly.rows.find((r) => r.id === "time").text, /About 20 minutes/);
 });
 
 test("card: a section.limits with an h2 and one row per entry, built with the page's el; the list is an ol; texts are text nodes", () => {

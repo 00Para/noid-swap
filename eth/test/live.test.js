@@ -13,6 +13,7 @@ const { execFileSync, spawn, spawnSync } = require("child_process");
 const isolated = require("./helpers/isolated-home"); // before anything else: the per-user lock record must never touch the real home
 const { live, liveReal } = require("./helpers/live-module"); // live.js, its claim told that the tests use the in-process provider (see the helper)
 const bsend = require("../scripts/bounded-send.js");
+const evmChains = require("../scripts/evm-chains.js");
 const { startProxy } = require("../scripts/rpc-proxy.js");
 
 const HOUR = 3600;
@@ -3368,6 +3369,121 @@ describe("live.js --mainnet (chain id 1)", function () {
       const r = await live.refund(net, bob, { swap: ofLock("refund_eth", l2.lockId, h2, t2), ...tgtMain, contract: d.contract, lockId: l2.lockId, ...flags });
       await feeOf(r.txHash);
       expect((await live.status(provider, null, { contract: d.contract, lockId: l2.lockId })).state).to.equal("refunded");
+    });
+  });
+
+  // ------------------------------------------------------------------ pinned mainnet Poseidon contract enforcement (H-1)
+  describe("pinned mainnet Poseidon HTLC contract enforcement (H-1)", () => {
+    it("refuses non-pinned, swapped, and zero contract addresses on all 6 mainnets (1, 8453, 10, 42161, 137, 56) before RPC getCode and in bindSwap", async () => {
+      const attacker = "0xDeaDbeefdEAdbeefdEadbEEFdeadbeEFdEaDbeeF";
+      const mainnets = [
+        { profile: "production", chainId: 1n, nativePin: evmChains.MAINNET_HTLC_POSEIDON_V2, erc20Pin: evmChains.MAINNET_HTLC_POSEIDON_ERC20, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "base", chainId: 8453n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "optimism", chainId: 10n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "arbitrum", chainId: 42161n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "polygon", chainId: 137n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "100" },
+        { profile: "bsc", chainId: 56n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdt", maxFeeGwei: "5" },
+      ];
+
+      const v2Bytecode = hre.artifacts.readArtifactSync("HTLCPoseidonV2").deployedBytecode;
+      const erc20V1Bytecode = hre.artifacts.readArtifactSync("HTLCPoseidonERC20").deployedBytecode;
+      const erc20V2Bytecode = hre.artifacts.readArtifactSync("HTLCPoseidonERC20V2").deployedBytecode;
+
+      for (const { profile, chainId, nativePin, erc20Pin, tokenSym, maxFeeGwei } of mainnets) {
+        const cidHex = "0x" + chainId.toString(16);
+        const tokenAddr = evmChains.EVM_CHAINS[profile].tokens[tokenSym].address;
+        const erc20Bytecode = chainId === 1n ? erc20V1Bytecode : erc20V2Bytecode;
+
+        for (const { lockKind, pinned, swapped, bytecode, asset, token } of [
+          { lockKind: "poseidon", pinned: nativePin, swapped: erc20Pin, bytecode: v2Bytecode, asset: evmChains.EVM_CHAINS[profile].nativeSymbol.toLowerCase(), token: null },
+          { lockKind: "poseidon_erc20", pinned: erc20Pin, swapped: nativePin, bytecode: erc20Bytecode, asset: tokenSym, token: tokenAddr },
+        ]) {
+          // 1. verifyTarget refuses attacker, swapped-kind pin, and zero address BEFORE calling provider.getCode!
+          for (const [label, badAddr, pat] of [
+            ["attacker", attacker, /mainnet overrides are refused/],
+            ["swapped-pin", swapped, /mainnet overrides are refused/],
+            ["zero", ethers.ZeroAddress, /all-zero HTLC contract address is refused/],
+          ]) {
+            let getCodeCalls = 0;
+            const spyProv = {
+              getNetwork: async () => ({ chainId }),
+              send: async (method) => {
+                if (method === "eth_chainId") return cidHex;
+                throw new Error(`unexpected RPC method ${method}`);
+              },
+              getCode: async () => {
+                getCodeCalls += 1;
+                return bytecode;
+              },
+            };
+            await expect(
+              live.verifyTarget(spyProv, { chainId: chainId.toString(), lockKind, mainnet: true, maxFeeGwei }, badAddr),
+              `${profile} ${lockKind} ${label} verifyTarget`
+            ).to.be.rejectedWith(pat);
+            expect(getCodeCalls, `${profile} ${lockKind} ${label} must refuse BEFORE provider.getCode`).to.equal(0);
+          }
+
+          // 2. verifyTarget accepts the exact pinned contract address when getCode returns matching artifact bytecode.
+          let goodGetCodeCalls = 0;
+          const goodProv = {
+            getNetwork: async () => ({ chainId }),
+            send: async (method) => {
+              if (method === "eth_chainId") return cidHex;
+              throw new Error(`unexpected RPC method ${method}`);
+            },
+            getCode: async (addr) => {
+              goodGetCodeCalls += 1;
+              expect(addr.toLowerCase()).to.equal(pinned.toLowerCase());
+              return bytecode;
+            },
+          };
+          const ok = await live.verifyTarget(goodProv, { chainId: chainId.toString(), lockKind, mainnet: true, maxFeeGwei }, pinned);
+          expect(ok.chainId).to.equal(chainId);
+          expect(goodGetCodeCalls).to.equal(1);
+
+          // 3. bindSwap (via live.lock --dry-run) refuses a rogue contract in the swap file BEFORE any RPC call!
+          let rpcCalls = 0;
+          const zeroRpcProv = {
+            send: async (method) => {
+              rpcCalls += 1;
+              throw new Error(`unexpected RPC call ${method}`);
+            },
+            getCode: async () => {
+              rpcCalls += 1;
+              throw new Error("unexpected getCode");
+            },
+          };
+          const badSwapPath = path.join(dir, `rogue-${profile}-${lockKind}.swap.json`);
+          const codeHash = live.artifactCodeHash(lockKind, chainId);
+          const swObj = {
+            role: "bob",
+            pending_intent: { action: "lock_eth", decided_at: 1000, params: { t_reveal: Math.floor(Date.now() / 1000) + 7200 } },
+            public: {
+              hashlock: rand32(),
+              params: {
+                profile,
+                eth: {
+                  chain_id: Number(chainId),
+                  contract: attacker,
+                  code_hash: codeHash,
+                  lock_kind: "poseidon",
+                  asset,
+                  ...(token ? { token } : {}),
+                  amount_wei: "1000000",
+                  alice_receiver: aliceAddr,
+                  bob_sender: bobAddr,
+                },
+              },
+            },
+          };
+          fs.writeFileSync(badSwapPath, JSON.stringify(swObj, null, 2), "utf8");
+          await expect(
+            live.lock(zeroRpcProv, bob, { swap: badSwapPath, mainnet: true, maxFeeGwei, dryRun: true }),
+            `${profile} ${lockKind} bindSwap`
+          ).to.be.rejectedWith(/mainnet overrides are refused/);
+          expect(rpcCalls, `${profile} ${lockKind} bindSwap must refuse before any RPC call`).to.equal(0);
+        }
+      }
     });
   });
 

@@ -1119,6 +1119,136 @@ pub const HTLC_POSEIDON_ERC20_V2_CODE_HASH: [u8; 32] = [
     0xc0, 0x61, 0xaa, 0x29, 0xd5, 0xad, 0xdd, 0x3f, 0x51, 0x8a, 0xe5, 0x33, 0x26, 0xa3, 0x6f, 0xb3,
 ];
 
+// ---------------------------------------------------------------- pinned HTLC contract deployments
+
+/// Pinned Ethereum Mainnet (`production`, chain 1) native ETH `HTLCPoseidonV2` deployment (EIP-55).
+pub const MAINNET_HTLC_POSEIDON_V2_STR: &str = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
+pub const MAINNET_HTLC_POSEIDON_V2: [u8; 20] = [
+    0x4e, 0x36, 0x4c, 0xc8, 0x6e, 0xdb, 0xf3, 0x07, 0xcc, 0x6f, 0x33, 0x6f, 0x3a, 0x72, 0xe1, 0xa2, 0x4d, 0x28, 0x4d, 0x70,
+];
+/// Pinned Ethereum Mainnet (`production`, chain 1) ERC-20 `HTLCPoseidonERC20` deployment (EIP-55).
+pub const MAINNET_HTLC_POSEIDON_ERC20_STR: &str = "0x921f6A054D99cAf681D74Ca1508476B914F98507";
+pub const MAINNET_HTLC_POSEIDON_ERC20: [u8; 20] = [
+    0x92, 0x1f, 0x6a, 0x05, 0x4d, 0x99, 0xca, 0xf6, 0x81, 0xd7, 0x4c, 0xa1, 0x50, 0x84, 0x76, 0xb9, 0x14, 0xf9, 0x85, 0x07,
+];
+/// Pinned Ethereum Sepolia (`sepolia`, chain 11155111) native ETH `HTLCPoseidonV2` deployment (EIP-55).
+pub const SEPOLIA_HTLC_POSEIDON_V2_STR: &str = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
+pub const SEPOLIA_HTLC_POSEIDON_V2: [u8; 20] = [
+    0x48, 0xce, 0x4d, 0x6c, 0xf3, 0xc1, 0x75, 0x73, 0x75, 0x32, 0x01, 0x7e, 0x82, 0xb9, 0x26, 0x1b, 0x51, 0xf8, 0xe5, 0xef,
+];
+/// Pinned Ethereum Sepolia (`sepolia`, chain 11155111) ERC-20 `HTLCPoseidonERC20` deployment (EIP-55).
+pub const SEPOLIA_HTLC_POSEIDON_ERC20_STR: &str = "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33";
+pub const SEPOLIA_HTLC_POSEIDON_ERC20: [u8; 20] = [
+    0xdd, 0x5e, 0x29, 0xc8, 0x7d, 0xa2, 0x46, 0x5e, 0x0e, 0xcf, 0x7c, 0xc7, 0x80, 0x5a, 0x6f, 0xbf, 0xbf, 0x60, 0x8b, 0x33,
+];
+/// Dual-RPC verified multi-EVM mainnet native `HTLCPoseidonV2` deployment (identical across
+/// Base `8453`, Optimism `10`, Arbitrum One `42161`, Polygon PoS `137`, BNB Smart Chain `56`; EIP-55).
+pub const MULTI_EVM_HTLC_POSEIDON_V2_STR: &str = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
+pub const MULTI_EVM_HTLC_POSEIDON_V2: [u8; 20] = [
+    0xa3, 0x79, 0x60, 0xe5, 0xfc, 0x51, 0xa9, 0x0c, 0xa3, 0x97, 0xc5, 0x22, 0x1b, 0xfb, 0x74, 0x22, 0xeb, 0xc7, 0x77, 0x33,
+];
+/// Dual-RPC verified multi-EVM mainnet ERC-20 `HTLCPoseidonERC20V2` deployment (identical across
+/// Base `8453`, Optimism `10`, Arbitrum One `42161`, Polygon PoS `137`, BNB Smart Chain `56`; EIP-55).
+pub const MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR: &str = "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8";
+pub const MULTI_EVM_HTLC_POSEIDON_ERC20_V2: [u8; 20] = [
+    0x7a, 0x39, 0xa9, 0x89, 0xe4, 0x23, 0xa3, 0x4f, 0xe9, 0xf0, 0x00, 0xdb, 0xad, 0x90, 0xa6, 0x6d, 0xa6, 0xa7, 0xaf, 0xe8,
+];
+
+/// Pinned HTLC deployment address (`[u8; 20]`) for `(profile, asset)`, or `None` when no deployment is
+/// pinned (local/testnets other than Sepolia, or any invalid/unallowlisted `(profile, asset)` pair).
+pub fn pinned_htlc_address(profile: ProfileName, asset: EthAsset) -> Option<[u8; 20]> {
+    if asset.validate_for_profile(profile).is_err() {
+        return None;
+    }
+    match (profile, asset.is_native()) {
+        (ProfileName::Production, true) => Some(MAINNET_HTLC_POSEIDON_V2),
+        (ProfileName::Production, false) => Some(MAINNET_HTLC_POSEIDON_ERC20),
+        (ProfileName::Sepolia, true) => Some(SEPOLIA_HTLC_POSEIDON_V2),
+        (ProfileName::Sepolia, false) => Some(SEPOLIA_HTLC_POSEIDON_ERC20),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            true,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_V2),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            false,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+        _ => None,
+    }
+}
+
+/// Pinned HTLC deployment address (EIP-55 checksummed `&'static str`) for `(profile, asset)`, or `None`.
+pub fn pinned_htlc_address_str(profile: ProfileName, asset: EthAsset) -> Option<&'static str> {
+    if asset.validate_for_profile(profile).is_err() {
+        return None;
+    }
+    match (profile, asset.is_native()) {
+        (ProfileName::Production, true) => Some(MAINNET_HTLC_POSEIDON_V2_STR),
+        (ProfileName::Production, false) => Some(MAINNET_HTLC_POSEIDON_ERC20_STR),
+        (ProfileName::Sepolia, true) => Some(SEPOLIA_HTLC_POSEIDON_V2_STR),
+        (ProfileName::Sepolia, false) => Some(SEPOLIA_HTLC_POSEIDON_ERC20_STR),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            true,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_V2_STR),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            false,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR),
+        _ => None,
+    }
+}
+
+/// Fail-closed check that `contract` matches the pinned HTLC deployment for `(profile, asset)`.
+///
+/// - On every mainnet (`production`, `base`, `optimism`, `arbitrum`, `polygon`, `bsc`), no unknown or
+///   overridden contract address is permitted: `contract` must match [`pinned_htlc_address`] exactly.
+/// - On testnets and rehearsal, custom deployments remain allowed (still rejecting invalid `(profile, asset)`
+///   pairs and the all-zero address) because runtime code-hash pinning verifies the contract bytecode.
+pub fn check_pinned_htlc_address(
+    profile: ProfileName,
+    asset: EthAsset,
+    contract: [u8; 20],
+) -> Result<(), String> {
+    asset.validate_for_profile(profile)?;
+    if contract == [0u8; 20] {
+        return Err(format!(
+            "all-zero HTLC contract address is refused on {profile} for asset `{asset}`"
+        ));
+    }
+    if profile.is_mainnet() {
+        let Some(expected) = pinned_htlc_address(profile, asset) else {
+            return Err(format!(
+                "no pinned mainnet HTLC contract for ({profile}, `{asset}`): refusing"
+            ));
+        };
+        if contract != expected {
+            let expected_str = pinned_htlc_address_str(profile, asset).unwrap_or("unknown");
+            return Err(format!(
+                "contract 0x{} is not the pinned {profile} mainnet HTLC for `{asset}` ({expected_str}): mainnet overrides are refused",
+                hex::encode(contract)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The code hash a swap file of this `(profile, lock_kind, asset)` triple must pin.
 /// - Native assets (`eth`, `pol`, `bnb`): `HTLC_CODE_HASH` (`sha256`) or `HTLC_POSEIDON_V2_CODE_HASH` (`poseidon`).
 /// - ERC-20 (`usdt`, `usdc`): `poseidon` only; `HTLC_POSEIDON_ERC20_CODE_HASH` on `production`/`sepolia`/`rehearsal`,
@@ -2587,6 +2717,117 @@ mod tests {
         assert_eq!(BASE.max_eth_finalized_diff_blocks, 400);
         assert_eq!(OPTIMISM.max_eth_finalized_diff_blocks, 400);
         assert_eq!(BSC.max_eth_finalized_diff_blocks, 1_024);
+    }
+
+    #[test]
+    fn pinned_mainnet_htlc_contracts_and_overrides_refused() {
+        let eip55 = |bytes: [u8; 20]| -> String {
+            let lower = hex::encode(bytes);
+            let hash = crate::watch::eth::keccak256(lower.as_bytes());
+            let mut out = String::with_capacity(42);
+            out.push_str("0x");
+            for (i, ch) in lower.chars().enumerate() {
+                let nibble = if i % 2 == 0 { hash[i / 2] >> 4 } else { hash[i / 2] & 0x0f };
+                if ch.is_ascii_alphabetic() && nibble >= 8 {
+                    out.push(ch.to_ascii_uppercase());
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        };
+
+        // Every pinned constant matches its exact EIP-55 checksum string.
+        assert_eq!(eip55(MAINNET_HTLC_POSEIDON_V2), MAINNET_HTLC_POSEIDON_V2_STR);
+        assert_eq!(MAINNET_HTLC_POSEIDON_V2_STR, "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70");
+        assert_eq!(eip55(MAINNET_HTLC_POSEIDON_ERC20), MAINNET_HTLC_POSEIDON_ERC20_STR);
+        assert_eq!(MAINNET_HTLC_POSEIDON_ERC20_STR, "0x921f6A054D99cAf681D74Ca1508476B914F98507");
+        assert_eq!(eip55(SEPOLIA_HTLC_POSEIDON_V2), SEPOLIA_HTLC_POSEIDON_V2_STR);
+        assert_eq!(SEPOLIA_HTLC_POSEIDON_V2_STR, "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF");
+        assert_eq!(eip55(SEPOLIA_HTLC_POSEIDON_ERC20), SEPOLIA_HTLC_POSEIDON_ERC20_STR);
+        assert_eq!(SEPOLIA_HTLC_POSEIDON_ERC20_STR, "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33");
+        assert_eq!(eip55(MULTI_EVM_HTLC_POSEIDON_V2), MULTI_EVM_HTLC_POSEIDON_V2_STR);
+        assert_eq!(MULTI_EVM_HTLC_POSEIDON_V2_STR, "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733");
+        assert_eq!(eip55(MULTI_EVM_HTLC_POSEIDON_ERC20_V2), MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR);
+        assert_eq!(MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR, "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8");
+
+        // Ethereum L1 & Sepolia remain unchanged.
+        assert_eq!(pinned_htlc_address(ProfileName::Production, EthAsset::Eth), Some(MAINNET_HTLC_POSEIDON_V2));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Production, EthAsset::Eth), Some("0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70"));
+        assert_eq!(pinned_htlc_address(ProfileName::Production, EthAsset::Usdt), Some(MAINNET_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address(ProfileName::Production, EthAsset::Usdc), Some(MAINNET_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Production, EthAsset::Usdc), Some("0x921f6A054D99cAf681D74Ca1508476B914F98507"));
+        assert_eq!(pinned_htlc_address(ProfileName::Sepolia, EthAsset::Eth), Some(SEPOLIA_HTLC_POSEIDON_V2));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Sepolia, EthAsset::Eth), Some("0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF"));
+        assert_eq!(pinned_htlc_address(ProfileName::Sepolia, EthAsset::Usdt), Some(SEPOLIA_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address(ProfileName::Sepolia, EthAsset::Usdc), Some(SEPOLIA_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Sepolia, EthAsset::Usdc), Some("0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33"));
+
+        // All 5 deployed multi-EVM mainnets pin exact EIP-55 native & ERC20V2 addresses.
+        let five_mainnets: &[(ProfileName, EthAsset, &[EthAsset])] = &[
+            (ProfileName::Base, EthAsset::Eth, &[EthAsset::Usdc]),
+            (ProfileName::Optimism, EthAsset::Eth, &[EthAsset::Usdt, EthAsset::Usdc]),
+            (ProfileName::Arbitrum, EthAsset::Eth, &[EthAsset::Usdt, EthAsset::Usdc]),
+            (ProfileName::Polygon, EthAsset::Pol, &[EthAsset::Usdt, EthAsset::Usdc]),
+            (ProfileName::Bsc, EthAsset::Bnb, &[EthAsset::Usdt, EthAsset::Usdc]),
+        ];
+        let attacker = [0xde; 20];
+        for &(profile, native, erc20s) in five_mainnets {
+            assert_eq!(pinned_htlc_address(profile, native), Some(MULTI_EVM_HTLC_POSEIDON_V2), "{profile} native");
+            assert_eq!(
+                pinned_htlc_address_str(profile, native),
+                Some("0xa37960E5Fc51A90CA397c5221BFB7422EBC77733"),
+                "{profile} native EIP-55"
+            );
+            assert_eq!(check_pinned_htlc_address(profile, native, MULTI_EVM_HTLC_POSEIDON_V2), Ok(()));
+            // Any override or cross-contract/cross-chain address on mainnet MUST be refused!
+            assert!(check_pinned_htlc_address(profile, native, attacker).is_err(), "{profile} native override");
+            assert!(check_pinned_htlc_address(profile, native, MAINNET_HTLC_POSEIDON_V2).is_err(), "{profile} L1 native refused");
+            assert!(check_pinned_htlc_address(profile, native, MULTI_EVM_HTLC_POSEIDON_ERC20_V2).is_err(), "{profile} erc20 contract refused for native");
+            assert!(check_pinned_htlc_address(profile, native, [0u8; 20]).is_err(), "{profile} zero refused");
+
+            for &tok in erc20s {
+                assert_eq!(pinned_htlc_address(profile, tok), Some(MULTI_EVM_HTLC_POSEIDON_ERC20_V2), "{profile} {tok}");
+                assert_eq!(
+                    pinned_htlc_address_str(profile, tok),
+                    Some("0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8"),
+                    "{profile} {tok} EIP-55"
+                );
+                assert_eq!(check_pinned_htlc_address(profile, tok, MULTI_EVM_HTLC_POSEIDON_ERC20_V2), Ok(()));
+                assert!(check_pinned_htlc_address(profile, tok, attacker).is_err(), "{profile} {tok} override");
+                assert!(check_pinned_htlc_address(profile, tok, MAINNET_HTLC_POSEIDON_ERC20).is_err(), "{profile} L1 erc20 refused");
+                assert!(check_pinned_htlc_address(profile, tok, MULTI_EVM_HTLC_POSEIDON_V2).is_err(), "{profile} native contract refused for {tok}");
+                assert!(check_pinned_htlc_address(profile, tok, [0u8; 20]).is_err(), "{profile} {tok} zero refused");
+            }
+        }
+        // Unallowlisted Base USDT remains None and refused.
+        assert_eq!(pinned_htlc_address(ProfileName::Base, EthAsset::Usdt), None);
+        assert_eq!(pinned_htlc_address_str(ProfileName::Base, EthAsset::Usdt), None);
+        assert!(check_pinned_htlc_address(ProfileName::Base, EthAsset::Usdt, MULTI_EVM_HTLC_POSEIDON_ERC20_V2).is_err());
+
+        // Ethereum L1 also refuses overrides & multi-EVM addresses.
+        assert_eq!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Eth, MAINNET_HTLC_POSEIDON_V2), Ok(()));
+        assert_eq!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Usdc, MAINNET_HTLC_POSEIDON_ERC20), Ok(()));
+        assert!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Eth, MULTI_EVM_HTLC_POSEIDON_V2).is_err());
+        assert!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Usdc, MULTI_EVM_HTLC_POSEIDON_ERC20_V2).is_err());
+        assert!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Eth, attacker).is_err());
+
+        // Non-Sepolia testnets and rehearsal keep None pins and allow non-zero custom contracts.
+        for p in [
+            ProfileName::Rehearsal,
+            ProfileName::BaseSepolia,
+            ProfileName::OptimismSepolia,
+            ProfileName::ArbitrumSepolia,
+            ProfileName::PolygonAmoy,
+            ProfileName::BscTestnet,
+        ] {
+            let nat = p.native_asset();
+            assert_eq!(pinned_htlc_address(p, nat), None, "{p} native must stay unpinned");
+            assert_eq!(pinned_htlc_address_str(p, nat), None, "{p} native str must stay unpinned");
+            assert_eq!(pinned_htlc_address(p, EthAsset::Usdc), None, "{p} usdc must stay unpinned");
+            assert_eq!(check_pinned_htlc_address(p, nat, attacker), Ok(()));
+            assert!(check_pinned_htlc_address(p, nat, [0u8; 20]).is_err());
+        }
     }
 
     #[test]

@@ -186,7 +186,7 @@ test("backupfile.js accepts all Multi-EVM profiles with exact chain_id and rejec
 
     const runJson = Buffer.from(JSON.stringify({ run_id: RUN_ID, role: "bob", profile, chain_id: chainId }) + "\n");
     const plain = backupfile.buildPlain({
-      madeBy: "0.4.1",
+      madeBy: "0.5.0",
       madeAt: "2026-12-06T12:00:00Z",
       seq: 1,
       runId: RUN_ID,
@@ -202,14 +202,14 @@ test("backupfile.js accepts all Multi-EVM profiles with exact chain_id and rejec
       ],
       home: [{ path: `lock-sent/${chainId}-${SENDER}-${HASHLOCK}.json`, bytes: Buffer.from('{"ok":true}\n') }],
     });
-    const parsed = backupfile.parsePlain(plain, { expectedRunId: RUN_ID, currentVersion: "0.4.1", bobSender: "0x" + SENDER });
+    const parsed = backupfile.parsePlain(plain, { expectedRunId: RUN_ID, currentVersion: "0.5.0", bobSender: "0x" + SENDER });
     assert.equal(parsed.profile, profile);
     assert.equal(parsed.chain_id, chainId);
   }
 
   // Cross-chain mismatch (Base profile with Arbitrum chainId) must fail closed
   const badObj = {
-    madeBy: "0.4.1",
+    madeBy: "0.5.0",
     madeAt: "2026-12-06T12:00:00Z",
     seq: 1,
     runId: RUN_ID,
@@ -235,8 +235,11 @@ test("backupfile.js accepts all Multi-EVM profiles with exact chain_id and rejec
 // 3. codehash-check.js — HTLCPoseidonERC20V2 verification
 // =================================================================================================
 
-test("codehash-check.js pins HTLCPoseidonERC20V2 and verifies both 4-constant params.rs and compiled eth/artifacts", () => {
+test("codehash-check.js promotes HTLCPoseidonERC20V2 to required ARTIFACTS and verifies both 4-constant params.rs and compiled eth/artifacts", () => {
   assert.equal(codehash.POSEIDON_ERC20_V2_PIN, "3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3");
+  assert.equal(codehash.ARTIFACTS.length, 4);
+  assert.equal(codehash.OPTIONAL_ARTIFACTS.length, 0);
+  assert.ok(codehash.ARTIFACTS.some((a) => a.constant === "HTLC_POSEIDON_ERC20_V2_CODE_HASH"));
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-codehash-v2-"));
   try {
@@ -279,6 +282,12 @@ test("codehash-check.js pins HTLCPoseidonERC20V2 and verifies both 4-constant pa
     const bad = codehash.check({ artifactsDir: artDir, paramsRs: paramsPath, poseidonPin: hB, poseidonErc20Pin: hC, poseidonErc20V2Pin: hD });
     assert.equal(bad.ok, false);
     assert.ok(bad.problems.some((p) => /HTLCPoseidonERC20V2/.test(p)));
+
+    // Missing HTLCPoseidonERC20V2 artifact fails closed (required artifact)
+    fs.rmSync(path.join(artDir, "contracts", "HTLCPoseidonERC20V2.sol", "HTLCPoseidonERC20V2.json"));
+    const missingV2 = codehash.check({ artifactsDir: artDir, paramsRs: paramsPath, poseidonPin: hB, poseidonErc20Pin: hC, poseidonErc20V2Pin: hD });
+    assert.equal(missingV2.ok, false);
+    assert.ok(missingV2.problems.some((p) => /HTLCPoseidonERC20V2.*is missing/.test(p)));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -311,7 +320,7 @@ test("CRIT #1 & HIGH #7: stage.js stages HTLCPoseidonERC20V2.json and program.to
   const { createProgram } = require("../lib/program");
   const { TOOL_KEYS } = require("../../ui/app/lib/toolhash");
   const prog = createProgram({
-    version: "0.4.1",
+    version: "0.5.0",
     isPackaged: false,
     execPath: process.execPath,
     rootDir: path.join(__dirname, "..", ".."),

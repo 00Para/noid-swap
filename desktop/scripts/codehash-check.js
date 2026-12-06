@@ -3,18 +3,19 @@
 /*
  * codehash-check.js: the contract code that ships is the code swap-cli accepts.
  *
- * swap-cli compiles in three constants (swap-cli/src/params.rs): the keccak256 of the runtime code of eth/contracts/HTLC.sol,
- * eth/contracts/HTLCPoseidonV2.sol, and eth/contracts/HTLCPoseidonERC20.sol. live.js and swap-cli refuse any contract with another
- * code hash, so a package whose compiled artifacts do not match those constants would be a program that can never lock anything.
- * This script reads the constants from the same commit's params.rs, hashes the `deployedBytecode` of the compiled artifacts and
- * fails on any difference. It also fails unless the poseidon constants match their pinned values, and (with --expect-commit or
- * GITHUB_SHA) unless the swap-cli artifact's BUILD-INFO.txt names the commit being packaged.
+ * swap-cli compiles in four constants (swap-cli/src/params.rs): the keccak256 of the runtime code of eth/contracts/HTLC.sol,
+ * eth/contracts/HTLCPoseidonV2.sol, eth/contracts/HTLCPoseidonERC20.sol, and eth/contracts/HTLCPoseidonERC20V2.sol. live.js
+ * and swap-cli refuse any contract with another code hash, so a package whose compiled artifacts do not match those constants
+ * would be a program that can never lock anything. This script reads the constants from the same commit's params.rs, hashes the
+ * `deployedBytecode` of the compiled artifacts and fails on any difference. It also fails unless the poseidon constants match
+ * their pinned values, and (with --expect-commit or GITHUB_SHA) unless the swap-cli artifact's BUILD-INFO.txt names the commit
+ * being packaged.
  *
  *   node desktop/scripts/codehash-check.js --artifacts DIR --params swap-cli/src/params.rs [--build-info FILE] [--expect-commit SHA]
  *
- * DIR holds contracts/HTLC.sol/HTLC.json, contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json, and
- * contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json (eth/artifacts, or the staged or unpacked copy of it). Offline; Node
- * standard library plus the repository's own keccak.
+ * DIR holds contracts/HTLC.sol/HTLC.json, contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json,
+ * contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json, and contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json
+ * (eth/artifacts, or the staged or unpacked copy of it). Offline; Node standard library plus the repository's own keccak.
  */
 
 const fs = require("fs");
@@ -29,10 +30,9 @@ const ARTIFACTS = [
   { constant: "HTLC_CODE_HASH", file: path.join("contracts", "HTLC.sol", "HTLC.json"), name: "HTLC" },
   { constant: "HTLC_POSEIDON_V2_CODE_HASH", file: path.join("contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json"), name: "HTLCPoseidonV2" },
   { constant: "HTLC_POSEIDON_ERC20_CODE_HASH", file: path.join("contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"), name: "HTLCPoseidonERC20" },
-];
-const OPTIONAL_ARTIFACTS = [
   { constant: "HTLC_POSEIDON_ERC20_V2_CODE_HASH", file: path.join("contracts", "HTLCPoseidonERC20V2.sol", "HTLCPoseidonERC20V2.json"), name: "HTLCPoseidonERC20V2" },
 ];
+const OPTIONAL_ARTIFACTS = [];
 
 function parseOneConstant(text, constant) {
   const m = new RegExp(`pub const ${constant}\\s*:\\s*\\[u8;\\s*32\\]\\s*=\\s*\\[([^\\]]*)\\]\\s*;`).exec(text);
@@ -101,7 +101,7 @@ function check({ artifactsDir, paramsRs, buildInfo = null, expectCommit = null, 
     if (pinned.HTLC_POSEIDON_ERC20_CODE_HASH !== poseidonErc20Pin) {
       problems.push(`HTLC_POSEIDON_ERC20_CODE_HASH in params.rs is ${pinned.HTLC_POSEIDON_ERC20_CODE_HASH}, not the pinned value ${poseidonErc20Pin}`);
     }
-    if (Object.prototype.hasOwnProperty.call(pinned, "HTLC_POSEIDON_ERC20_V2_CODE_HASH") && pinned.HTLC_POSEIDON_ERC20_V2_CODE_HASH !== poseidonErc20V2Pin) {
+    if (pinned.HTLC_POSEIDON_ERC20_V2_CODE_HASH !== poseidonErc20V2Pin) {
       problems.push(`HTLC_POSEIDON_ERC20_V2_CODE_HASH in params.rs is ${pinned.HTLC_POSEIDON_ERC20_V2_CODE_HASH}, not the pinned value ${poseidonErc20V2Pin}`);
     }
     const pinnedVals = Object.values(pinned);

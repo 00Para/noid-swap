@@ -297,20 +297,24 @@ function feeDefaultsFor(profile) {
 // The one pin of the program's own contract for a network (build spec #5). The form's default and the board both ask `pinFor`; the settings' `board.pinned_htlc`
 // (empty by default) overrides it per chain id on the test networks only. The rehearsal chain has no pin of its own. Production's pin is the deployment of the committed poseidon artifact
 // on Ethereum mainnet (2026-11-20, block 26,459,748, code hash 0xf510d2a3...3ff3, the same hash swap-cli and live.js check); no setting overrides it. The code-hash checks apply in every case.
-// New EVM mainnets (Base, Optimism, Arbitrum, Polygon, BSC) stay fail-closed (null) until contracts are deployed and verified on mainnet.
+// Multi-EVM deployed & dual-RPC verified mainnet contracts (2026-12-06: Base 8453, Optimism 10, Arbitrum One 42161, Polygon PoS 137, BNB Smart Chain 56).
+// Production (Ethereum L1) and Sepolia pins are untouched; testnets remain null (per-deploy via settings, verified by code hash).
+// Mainnet pins are hardcoded and strictly non-overridable by settings or user input.
+const MULTI_EVM_NATIVE_PIN = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
+const MULTI_EVM_ERC20_PIN = "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8";
 const PINNED_CONTRACT = Object.freeze({
   sepolia: "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF",
   rehearsal: null,
   production: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70",
-  base: null,
+  base: MULTI_EVM_NATIVE_PIN,
   "base-sepolia": null,
-  optimism: null,
+  optimism: MULTI_EVM_NATIVE_PIN,
   "optimism-sepolia": null,
-  arbitrum: null,
+  arbitrum: MULTI_EVM_NATIVE_PIN,
   "arbitrum-sepolia": null,
-  polygon: null,
+  polygon: MULTI_EVM_NATIVE_PIN,
   "polygon-amoy": null,
-  bsc: null,
+  bsc: MULTI_EVM_NATIVE_PIN,
   "bsc-testnet": null,
 });
 
@@ -322,21 +326,21 @@ const HTLC_POSEIDON_ERC20_V2_CODE_HASH_HEX = "3d9a5ca21933ca24ec323a6b46f5b6c5c0
 const HTLC_POSEIDON_ERC20_V2_CODE_HASH = `0x${HTLC_POSEIDON_ERC20_V2_CODE_HASH_HEX}`;
 const ERC20_MAINNET_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
 const NATIVE_MAINNET_UNDEPLOYED_MSG = "Mainnet HTLC contract is not yet deployed for this network";
-// Pinned ERC-20 HTLC contracts: production is pinned to the deployed Ethereum mainnet HTLCPoseidonERC20; sepolia is pinned to the deployed Sepolia HTLCPoseidonERC20;
-// rehearsal and testnets are supplied per deploy and verified by code hash; new EVM mainnets stay null (fail-closed) until deployed & verified.
+// Pinned ERC-20 HTLC contracts: production is pinned to Ethereum mainnet HTLCPoseidonERC20; sepolia is pinned to Sepolia HTLCPoseidonERC20;
+// Base, Optimism, Arbitrum One, Polygon PoS, and BNB Smart Chain are pinned to dual-RPC verified HTLCPoseidonERC20V2; rehearsal and testnets remain null.
 const PINNED_ERC20_CONTRACT = Object.freeze({
   sepolia: "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33",
   rehearsal: null,
   production: "0x921f6A054D99cAf681D74Ca1508476B914F98507",
-  base: null,
+  base: MULTI_EVM_ERC20_PIN,
   "base-sepolia": null,
-  optimism: null,
+  optimism: MULTI_EVM_ERC20_PIN,
   "optimism-sepolia": null,
-  arbitrum: null,
+  arbitrum: MULTI_EVM_ERC20_PIN,
   "arbitrum-sepolia": null,
-  polygon: null,
+  polygon: MULTI_EVM_ERC20_PIN,
   "polygon-amoy": null,
-  bsc: null,
+  bsc: MULTI_EVM_ERC20_PIN,
   "bsc-testnet": null,
 });
 

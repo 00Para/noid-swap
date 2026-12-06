@@ -1354,6 +1354,10 @@ class SwapSet {
       else if (mainnet && PINNED_ERC20_CONTRACT[profile] && contract.toLowerCase() !== PINNED_ERC20_CONTRACT[profile].toLowerCase()) {
         errors.contract = "must be the pinned mainnet ERC-20 HTLC contract";
       }
+    } else if (!isErc20 && contract !== null && !errors.contract && mainnet && profile !== "production") {
+      const nativePin = profile && PINNED_CONTRACT[profile];
+      if (!nativePin) errors.contract = NATIVE_MAINNET_UNDEPLOYED_MSG;
+      else if (contract.toLowerCase() !== nativePin.toLowerCase()) errors.contract = "must be the pinned mainnet HTLC contract";
     }
     const ethPayout = need("eth_payout");
     if (ethPayout !== null && checksumProblem(ethPayout)) errors.eth_payout = checksumProblem(ethPayout);

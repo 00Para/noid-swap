@@ -182,6 +182,12 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
     return file;
   }
 
+  async function installPinnedHtlc(contractName, address) {
+    const art = hre.artifacts.readArtifactSync(contractName);
+    await ethers.provider.send("hardhat_setCode", [address, art.deployedBytecode]);
+    return ethers.getContractAt(contractName, address);
+  }
+
   describe("1. EVM_CHAINS declarative registry invariants", () => {
     it("defines all 13 chain profiles with exact chainIds, feeModels, native symbols, caps, mAS, minConfirmations, minTipGwei, and decimals", () => {
       const expected = [
@@ -275,6 +281,85 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
       expect(() => live.assertAllowedErc20Token(42161n, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")).to.throw(/not an allowlisted/);
       expect(() => live.assertAllowedErc20Token(97n, "0x55d398326f99059fF775485246999027B3197955")).to.throw(/no ERC-20 tokens are allowlisted/);
     });
+
+    it("pins exact EIP-55 HTLCPoseidonV2 & HTLCPoseidonERC20V2 addresses on all 5 deployed EVM mainnets and refuses overrides", () => {
+      const MULTI_NATIVE = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
+      const MULTI_ERC20 = "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8";
+      const L1_NATIVE = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
+      const L1_ERC20 = "0x921f6A054D99cAf681D74Ca1508476B914F98507";
+      const SEP_NATIVE = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
+      const SEP_ERC20 = "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33";
+      const ATTACKER = "0xDeaDbeefdEAdbeefdEadbEEFdeadbeEFdEaDbeeF";
+
+      // Exact EIP-55 check via ethers.getAddress
+      expect(ethers.getAddress(MULTI_NATIVE)).to.equal(MULTI_NATIVE);
+      expect(ethers.getAddress(MULTI_ERC20)).to.equal(MULTI_ERC20);
+      expect(evmChains.MULTI_EVM_HTLC_POSEIDON_V2).to.equal(MULTI_NATIVE);
+      expect(evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2).to.equal(MULTI_ERC20);
+
+      // Ethereum L1 & Sepolia unchanged
+      expect(evmChains.EVM_CHAINS.production.pinnedNativeContract).to.equal(L1_NATIVE);
+      expect(evmChains.EVM_CHAINS.production.pinnedErc20Contract).to.equal(L1_ERC20);
+      expect(evmChains.EVM_CHAINS.sepolia.pinnedNativeContract).to.equal(SEP_NATIVE);
+      expect(evmChains.EVM_CHAINS.sepolia.pinnedErc20Contract).to.equal(SEP_ERC20);
+      expect(evmChains.pinnedContractFor("production", "eth")).to.equal(L1_NATIVE);
+      expect(evmChains.pinnedContractFor(1n, "usdc")).to.equal(L1_ERC20);
+      expect(evmChains.pinnedContractFor("sepolia", "eth")).to.equal(SEP_NATIVE);
+      expect(evmChains.pinnedContractFor(11155111n, "usdt")).to.equal(SEP_ERC20);
+
+      // All 5 deployed multi-EVM mainnets
+      const fiveMainnets = [
+        { profile: "base", chainId: 8453n, native: "eth", erc20s: ["usdc"] },
+        { profile: "optimism", chainId: 10n, native: "eth", erc20s: ["usdt", "usdc"] },
+        { profile: "arbitrum", chainId: 42161n, native: "eth", erc20s: ["usdt", "usdc"] },
+        { profile: "polygon", chainId: 137n, native: "pol", erc20s: ["usdt", "usdc"] },
+        { profile: "bsc", chainId: 56n, native: "bnb", erc20s: ["usdt", "usdc"] },
+      ];
+      for (const { profile, chainId, native, erc20s } of fiveMainnets) {
+        const c = evmChains.chainByProfile(profile);
+        expect(c.pinnedNativeContract, `${profile} native`).to.equal(MULTI_NATIVE);
+        expect(c.pinnedErc20Contract, `${profile} erc20`).to.equal(MULTI_ERC20);
+        expect(evmChains.PINNED_NATIVE_CONTRACTS[profile]).to.equal(MULTI_NATIVE);
+        expect(evmChains.PINNED_ERC20_CONTRACTS[profile]).to.equal(MULTI_ERC20);
+        expect(evmChains.pinnedContractFor(profile, "native")).to.equal(MULTI_NATIVE);
+        expect(evmChains.pinnedContractFor(chainId, native)).to.equal(MULTI_NATIVE);
+        expect(evmChains.pinnedContractFor(profile, "erc20")).to.equal(MULTI_ERC20);
+        expect(evmChains.assertPinnedMainnetContract(profile, MULTI_NATIVE, native)).to.equal(MULTI_NATIVE);
+        expect(evmChains.assertPinnedMainnetContract(chainId, MULTI_NATIVE.toLowerCase(), "native")).to.equal(MULTI_NATIVE);
+
+        // Mainnet refuses any override, L1 contract, cross-kind contract, or zero address
+        expect(() => evmChains.assertPinnedMainnetContract(profile, ATTACKER, "native")).to.throw(/mainnet overrides are refused/);
+        expect(() => evmChains.assertPinnedMainnetContract(chainId, L1_NATIVE, "native")).to.throw(/mainnet overrides are refused/);
+        expect(() => evmChains.assertPinnedMainnetContract(profile, MULTI_ERC20, "native")).to.throw(/mainnet overrides are refused/);
+        expect(() => evmChains.assertPinnedMainnetContract(profile, ethers.ZeroAddress, "native")).to.throw(/all-zero/);
+
+        for (const tok of erc20s) {
+          expect(evmChains.pinnedContractFor(profile, tok)).to.equal(MULTI_ERC20);
+          expect(evmChains.assertPinnedMainnetContract(profile, MULTI_ERC20, tok)).to.equal(MULTI_ERC20);
+          expect(() => evmChains.assertPinnedMainnetContract(profile, ATTACKER, tok)).to.throw(/mainnet overrides are refused/);
+          expect(() => evmChains.assertPinnedMainnetContract(profile, L1_ERC20, tok)).to.throw(/mainnet overrides are refused/);
+          expect(() => evmChains.assertPinnedMainnetContract(profile, MULTI_NATIVE, tok)).to.throw(/mainnet overrides are refused/);
+        }
+      }
+
+      // Base USDT is unallowlisted -> null & refused
+      expect(evmChains.pinnedContractFor("base", "usdt")).to.equal(null);
+      expect(() => evmChains.assertPinnedMainnetContract("base", MULTI_ERC20, "usdt")).to.throw(/no pinned mainnet HTLC/);
+
+      // Ethereum L1 also refuses multi-EVM addresses and overrides
+      expect(evmChains.assertPinnedMainnetContract("production", L1_NATIVE, "eth")).to.equal(L1_NATIVE);
+      expect(evmChains.assertPinnedMainnetContract("production", L1_ERC20, "usdc")).to.equal(L1_ERC20);
+      expect(() => evmChains.assertPinnedMainnetContract("production", MULTI_NATIVE, "eth")).to.throw(/mainnet overrides are refused/);
+      expect(() => evmChains.assertPinnedMainnetContract("production", MULTI_ERC20, "usdc")).to.throw(/mainnet overrides are refused/);
+
+      // All non-Sepolia testnets and rehearsal stay null and allow custom non-zero deployments
+      for (const prof of ["rehearsal", "base-sepolia", "optimism-sepolia", "arbitrum-sepolia", "polygon-amoy", "bsc-testnet"]) {
+        expect(evmChains.EVM_CHAINS[prof].pinnedNativeContract, prof).to.equal(null);
+        expect(evmChains.EVM_CHAINS[prof].pinnedErc20Contract, prof).to.equal(null);
+        expect(evmChains.assertPinnedMainnetContract(prof, ATTACKER, "native")).to.equal(ATTACKER);
+        expect(() => evmChains.assertPinnedMainnetContract(prof, ethers.ZeroAddress, "native")).to.throw(/all-zero/);
+      }
+    });
   });
 
   describe("2. OP Stack (Base & Optimism) GasPriceOracle.getL1Fee reserve & sweep math", () => {
@@ -335,9 +420,8 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
 
     it("sweep() on Base (8453) and Optimism (10) subtracts 2x padded L1 data fee from sweep valueWei and refuses dust", async () => {
       const [, bob, payout] = await ethers.getSigners();
-      const htlc = await (await ethers.getContractFactory("HTLCPoseidonV2")).deploy();
-      await htlc.waitForDeployment();
-      const htlcAddr = await htlc.getAddress();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_V2;
+      await installPinnedHtlc("HTLCPoseidonV2", htlcAddr);
 
       const keyWallet = ethers.Wallet.createRandom();
       const startBalance = 1_000_000_000_000_000n; // 0.001 ETH
@@ -409,9 +493,8 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
   describe("3. Arbitrum Nitro secret-free NodeInterface L1 gas & 2,000,000 sweep gas cap", () => {
     it("claim() on Arbitrum One (42161) adds ceil(gasEstimateForL1 * 1.25) and NEVER leaks real secret to RPC", async () => {
       const [alice, bob, carol] = await ethers.getSigners();
-      const htlc = await (await ethers.getContractFactory("HTLCPoseidonV2")).deploy();
-      await htlc.waitForDeployment();
-      const htlcAddr = await htlc.getAddress();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_V2;
+      const htlc = await installPinnedHtlc("HTLCPoseidonV2", htlcAddr);
 
       const secret = "0xdeadbeefcafebabe11223344556677889900aabbccddeeff0123456789abcdef";
       const secretBare = secret.slice(2);
@@ -487,9 +570,10 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
       expect(live.sweepGasLimit(1_800_000n, live.sweepGasCapFor(42161n))).to.equal(2_000_000n);
 
       const [, bob, payout] = await ethers.getSigners();
-      const htlc = await (await ethers.getContractFactory("HTLCPoseidonV2")).deploy();
-      await htlc.waitForDeployment();
-      const htlcAddr = await htlc.getAddress();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_V2;
+      const l1HtlcAddr = evmChains.MAINNET_HTLC_POSEIDON_V2;
+      await installPinnedHtlc("HTLCPoseidonV2", htlcAddr);
+      await installPinnedHtlc("HTLCPoseidonV2", l1HtlcAddr);
       const keyWallet = ethers.Wallet.createRandom();
       const bal = 100_000_000_000_000_000n; // 0.1 ETH
 
@@ -544,7 +628,7 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
             profile: "production",
             eth: {
               chain_id: 1,
-              contract: htlcAddr,
+              contract: l1HtlcAddr,
               code_hash: PINNED_V2_HASH,
               lock_kind: "poseidon",
               amount_wei: "10000000000000000",
@@ -992,9 +1076,8 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
 
     it("HIGH #4: claimChecked enforces per-chain minConfirmations on Polygon (64), Polygon Amoy (16), BSC (30), and BSC Testnet (15) even when finalized >= lockBlock", async () => {
       const [alice, bob] = await ethers.getSigners();
-      const htlc = await (await ethers.getContractFactory("HTLCPoseidonV2")).deploy();
-      await htlc.waitForDeployment();
-      const htlcAddr = await htlc.getAddress();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_V2;
+      const htlc = await installPinnedHtlc("HTLCPoseidonV2", htlcAddr);
 
       const secret = rand32();
       const lockAddr = live.localAddr(secret);
@@ -1085,9 +1168,8 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
 
     it("HIGH #5: claimChecked defaults margin to chain.mAS (2100s on Base/L2s, 900s on Polygon/BSC, 300s on rehearsal)", async () => {
       const [alice, bob] = await ethers.getSigners();
-      const htlc = await (await ethers.getContractFactory("HTLCPoseidonV2")).deploy();
-      await htlc.waitForDeployment();
-      const htlcAddr = await htlc.getAddress();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_V2;
+      const htlc = await installPinnedHtlc("HTLCPoseidonV2", htlcAddr);
 
       // Lock 1: timelock = now + 2000s -> inside Base 2100s margin (MUST refuse), outside Polygon/BSC 900s margin (MUST pass)
       const secret1 = rand32();

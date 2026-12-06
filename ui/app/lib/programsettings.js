@@ -44,6 +44,23 @@ const EXTRA_ETH_PROFILES = Object.freeze(Object.keys(PROFILES).filter((k) => !CO
 // What each mainnet endpoint sees (shown beside the setting): this machine's IP address, the swap key's address, the contract, the lock id, the timing and, at the sweep, the payout address.
 const PRODUCTION_ETH_RPC = "https://ethereum-rpc.publicnode.com";
 const PRODUCTION_ETH_RPC2 = "https://rpc.mevblocker.io";
+// Live-tested distinct zero-key public HTTPS RPC pairs for the 5 deployed Multi-EVM mainnets (verified HTTP 200 eth_chainId + latest + finalized + eth_getCode).
+const EXTRA_ETH_MAINNET_RPCS = Object.freeze({
+  base: Object.freeze({ rpc: "https://mainnet.base.org", rpc2: "https://base-rpc.publicnode.com" }),
+  optimism: Object.freeze({ rpc: "https://mainnet.optimism.io", rpc2: "https://optimism-rpc.publicnode.com" }),
+  arbitrum: Object.freeze({ rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum-one-rpc.publicnode.com" }),
+  polygon: Object.freeze({ rpc: "https://polygon.drpc.org", rpc2: "https://polygon-bor-rpc.publicnode.com" }),
+  bsc: Object.freeze({ rpc: "https://bsc-dataseed.binance.org", rpc2: "https://bsc-rpc.publicnode.com" }),
+});
+const LEGACY_POLYGON_SWAPPED_RPC = "https://polygon-bor-rpc.publicnode.com";
+const LEGACY_POLYGON_SWAPPED_RPC2 = "https://polygon.drpc.org";
+function defaultEthProfile(prof) {
+  if (Object.prototype.hasOwnProperty.call(EXTRA_ETH_MAINNET_RPCS, prof)) {
+    const d = EXTRA_ETH_MAINNET_RPCS[prof];
+    return { rpc: d.rpc, rpc2: d.rpc2 };
+  }
+  return { rpc: null, rpc2: null };
+}
 const MAINNET_NODES_NOTE = "Each of the two mainnet endpoints sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address.";
 const MAX_BYTES = 64 * 1024;
 const MAX_DEPTH = 8;
@@ -60,7 +77,7 @@ class ProgramSettingsError extends Error {
 /** The settings a fresh installation has (no settings.json). */
 function defaults() {
   const extraEth = {};
-  for (const prof of EXTRA_ETH_PROFILES) extraEth[prof] = { rpc: null, rpc2: null };
+  for (const prof of EXTRA_ETH_PROFILES) extraEth[prof] = defaultEthProfile(prof);
   return {
     v: 1,
     noid_rpc: "http://127.0.0.1:9601",
@@ -279,7 +296,25 @@ function parseValid(text) {
   if (plain(o) && plain(o.eth) && !Object.prototype.hasOwnProperty.call(o.eth, "production")) o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
   if (plain(o) && plain(o.eth)) {
     for (const prof of EXTRA_ETH_PROFILES) {
-      if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) o.eth[prof] = { rpc: null, rpc2: null };
+      if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) {
+        o.eth[prof] = defaultEthProfile(prof);
+      } else if (
+        Object.prototype.hasOwnProperty.call(EXTRA_ETH_MAINNET_RPCS, prof) &&
+        plain(o.eth[prof]) &&
+        o.eth[prof].rpc === null &&
+        o.eth[prof].rpc2 === null
+      ) {
+        // Legacy pre-pinning settings.json stored { rpc: null, rpc2: null } for undeployed EVM mainnets: backfill live-tested dual public HTTPS defaults.
+        o.eth[prof] = defaultEthProfile(prof);
+      } else if (
+        prof === "polygon" &&
+        plain(o.eth.polygon) &&
+        o.eth.polygon.rpc === LEGACY_POLYGON_SWAPPED_RPC &&
+        o.eth.polygon.rpc2 === LEGACY_POLYGON_SWAPPED_RPC2
+      ) {
+        // Auto-migrate pre-fix Polygon default pair (publicnode primary -> drpc primary) while never touching custom user RPCs.
+        o.eth.polygon = defaultEthProfile("polygon");
+      }
     }
   }
   const errs = validate(o);
@@ -436,4 +471,4 @@ function merge(stored, patch) {
   return out;
 }
 
-module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, solAddressProblem, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };
+module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, EXTRA_ETH_MAINNET_RPCS, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, solAddressProblem, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };

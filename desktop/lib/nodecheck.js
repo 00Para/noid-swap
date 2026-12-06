@@ -43,7 +43,7 @@ const NOID_BEHIND_S = 600;
 const ETH_BEHIND_S = 120;
 const REQUEST_TIMEOUT_MS = 8000;
 const MAINNET_WANTED_MS = 10 * 60 * 1000; // how long a page's ask for the production fee keeps the mainnet endpoints in the check
-const RUN_JSON_PRODUCTION = /"profile"\s*:\s*"(?:production|base|optimism|arbitrum|polygon|bsc)"/;
+const RUN_JSON_PROFILE = /"profile"\s*:\s*"(production|base|optimism|arbitrum|polygon|bsc)"/;
 
 // Pinned Solana genesis hashes (matching sol/src/codec.js byte-for-byte) and defaults when active Solana swaps exist.
 const SOL_MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -147,10 +147,12 @@ function detectActiveSolanaSwap(solDir, fsApi) {
 }
 
 /**
- * Does any run of the runs folder say profile production? A plain look at each run.json's text (a file that fails the schema and says production counts: the check errs toward asking). Never
- * throws; a folder that cannot be read counts as no. Dot-names (ended runs) and anything that is not a folder with a small run.json are skipped.
+ * Return the Set of mainnet EVM profiles present in active run folders under `runsDir`.
+ * A plain look at each run.json's text (a file that fails the schema and names a mainnet profile still counts: the check errs toward asking).
+ * Never throws; a folder that cannot be read returns an empty Set. Dot-names (ended runs) and anything that is not a folder with a small run.json are skipped.
  */
-function hasProductionRun(runsDir, fsApi) {
+function activeMainnetProfiles(runsDir, fsApi) {
+  const found = new Set();
   try {
     const api = fsApi || require("fs");
     const path = require("path");
@@ -162,15 +164,23 @@ function hasProductionRun(runsDir, fsApi) {
         const file = path.join(runsDir, name, "run.json");
         const st = api.statSync(file);
         if (!st.isFile() || st.size > 64 * 1024) continue;
-        if (RUN_JSON_PRODUCTION.test(api.readFileSync(file, "utf8"))) return true;
+        const m = RUN_JSON_PROFILE.exec(api.readFileSync(file, "utf8"));
+        if (m && MAINNET_PROFILE_SET.has(m[1])) found.add(m[1]);
       } catch {
         /* not a run folder with a run.json */
       }
     }
   } catch {
-    /* no runs folder: no */
+    /* no runs folder: empty */
   }
-  return false;
+  return found;
+}
+
+/**
+ * Does any run of the runs folder say a mainnet EVM profile? Never throws.
+ */
+function hasProductionRun(runsDir, fsApi) {
+  return activeMainnetProfiles(runsDir, fsApi).size > 0;
 }
 
 function num(v) {
@@ -275,22 +285,32 @@ function worstOf(results) {
 
 async function checkEth({ post, now, settings, profiles }) {
   const eth = settings && typeof settings.eth === "object" && settings.eth ? settings.eth : {};
-  const results = [];
-  const fees = {};
-  const byProfile = {};
-  let endpoints = 0;
+  const tasks = [];
   for (const profile of profiles) {
     const chainId = CHAIN_IDS[profile];
     const p = eth[profile];
     if (!chainId || !p || typeof p !== "object") continue;
-    const mine = [];
-    for (const url of [p.rpc, p.rpc2]) {
-      if (typeof url !== "string" || !url) continue;
-      endpoints += 1;
+    const urls = [p.rpc, p.rpc2].filter((u) => typeof u === "string" && u);
+    if (!urls.length) continue;
+    tasks.push({ profile, chainId, urls });
+  }
+  const perProfile = await Promise.all(
+    tasks.map(async ({ profile, chainId, urls }) => {
       // A local rehearsal chain only makes a block when something is sent, so its block age says nothing.
-      const r = await checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal", profile });
+      const mine = await Promise.all(
+        urls.map((url) => checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal", profile })),
+      );
+      return { profile, mine };
+    }),
+  );
+  const results = [];
+  const fees = {};
+  const byProfile = {};
+  let endpoints = 0;
+  for (const { profile, mine } of perProfile) {
+    endpoints += mine.length;
+    for (const r of mine) {
       results.push(r);
-      mine.push(r);
       // the newest block of the profile's endpoints that answered well
       if (r.fee && (!fees[profile] || r.fee.block > fees[profile].block)) fees[profile] = r.fee;
     }
@@ -536,10 +556,10 @@ function createNodeCheck({
 }) {
   let status = {
     noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null },
-    eth: { state: "unreachable", chain_id: null, endpoints: 0, checked_at: null, fee: null, fees: {}, production: { state: "idle" } },
+    eth: { state: "unreachable", chain_id: null, endpoints: 0, checked_at: null, fee: null, fees: {}, production: { state: "idle" }, profiles: {} },
     solana: { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null },
   };
-  let mainnetUntil = 0; // the time up to which the page's ask for the production fee keeps the mainnet endpoints in the check
+  const wantedMainnetUntil = new Map(); // profile -> expiry ms for page-requested mainnet fees
   let okSinceStart = false;
   const lastFees = {}; // profile -> { base_fee_wei, block, at, profile }: the last good read, kept with its own time
   let timer = null;
@@ -570,14 +590,32 @@ function createNodeCheck({
       s = {};
     }
     const t = now();
-    let asked = false;
+    const activeMainnets = new Set();
+    let askedAny = false;
     try {
-      asked = mainnetWanted() === true;
+      const ans = mainnetWanted();
+      if (ans === true) {
+        askedAny = true;
+        for (const p of MAINNET_PROFILES) activeMainnets.add(p);
+      } else if (ans && typeof ans[Symbol.iterator] === "function" && typeof ans !== "string") {
+        for (const p of ans) {
+          if (typeof p === "string" && MAINNET_PROFILE_SET.has(p)) {
+            activeMainnets.add(p);
+            askedAny = true;
+          }
+        }
+      }
     } catch {
-      asked = true; // an unreadable answer errs toward asking
+      askedAny = true; // an unreadable answer errs toward asking
+      for (const p of MAINNET_PROFILES) activeMainnets.add(p);
     }
-    const useMainnet = asked || t < mainnetUntil;
-    const wantedProfiles = profiles().filter((p) => !MAINNET_PROFILE_SET.has(p) || useMainnet);
+    for (const [prof, until] of wantedMainnetUntil.entries()) {
+      if (t < until) activeMainnets.add(prof);
+      else wantedMainnetUntil.delete(prof);
+    }
+    const useMainnet = askedAny || activeMainnets.size > 0;
+    const configuredProfiles = profiles();
+    const wantedProfiles = configuredProfiles.filter((p) => !MAINNET_PROFILE_SET.has(p) || activeMainnets.has(p));
     const solanaActive = resolveSolanaActive();
     const [noid, eth, solana] = await Promise.all([
       checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
@@ -587,11 +625,24 @@ function createNodeCheck({
     if (noid.state === "ok") okSinceStart = true;
     for (const [profile, f] of Object.entries(eth.fees || {})) lastFees[profile] = { base_fee_wei: f.base_fee_wei, block: f.block, at: t, profile };
     // the profile the page shows: Ethereum mainnet when it has been read, else the first read one in the order of the profiles
-    const order = ["production", ...profiles(), "sepolia", "rehearsal"];
+    const order = ["production", ...configuredProfiles, "sepolia", "rehearsal"];
     const shown = order.find((p) => lastFees[p]);
+    const ethProfiles = {};
+    for (const p of configuredProfiles) {
+      if (MAINNET_PROFILE_SET.has(p)) {
+        ethProfiles[p] = activeMainnets.has(p)
+          ? (eth.by_profile && eth.by_profile[p]) || { state: "unreachable", endpoints: 0, chain_id: null }
+          : { state: "idle" };
+      } else if (eth.by_profile && eth.by_profile[p]) {
+        ethProfiles[p] = eth.by_profile[p];
+      }
+    }
+    const productionStatus = activeMainnets.has("production")
+      ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null }
+      : { state: "idle" };
     status = {
       noid: { state: noid.state, tip: noid.tip, chain_checked: noid.chain_checked, ok_since_start: okSinceStart, checked_at: t },
-      eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: useMainnet ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null } : { state: "idle" } },
+      eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: productionStatus, profiles: ethProfiles },
       solana,
     };
     return status;
@@ -611,11 +662,17 @@ function createNodeCheck({
   return {
     status: () => JSON.parse(JSON.stringify(status)),
     checkOnce,
-    /** The page asked for the production fee (the new-swap form is set to mainnet): the mainnet endpoints are in the check for ten minutes. The first ask after an idle spell starts a check at once. */
-    wantMainnet() {
-      const was = now() < mainnetUntil;
-      mainnetUntil = now() + MAINNET_WANTED_MS;
-      if (!was && status.eth.production && status.eth.production.state === "idle" && autoStart) checkOnce().catch(() => {});
+    /** The page asked for a mainnet profile's fee (defaults to "production" when omitted): only that profile's endpoints are polled for ten minutes. The first ask after an idle spell starts a check at once. */
+    wantMainnet(profile) {
+      const target = profile === undefined || profile === null || profile === "" ? "production" : profile;
+      if (typeof target !== "string" || !MAINNET_PROFILE_SET.has(target)) return;
+      const t = now();
+      const was = t < (wantedMainnetUntil.get(target) || 0);
+      wantedMainnetUntil.set(target, t + MAINNET_WANTED_MS);
+      const curState = target === "production"
+        ? status.eth.production && status.eth.production.state
+        : status.eth.profiles && status.eth.profiles[target] ? status.eth.profiles[target].state : "idle";
+      if (!was && (!curState || curState === "idle") && autoStart) checkOnce().catch(() => {});
     },
     stop() {
       if (timer) clearIntervalFn(timer);
@@ -675,6 +732,7 @@ module.exports = {
   httpPost,
   isLoopback,
   isSafeRpcUrl,
+  activeMainnetProfiles,
   hasProductionRun,
   detectActiveSolanaSwap,
   checkSolana,

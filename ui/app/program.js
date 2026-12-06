@@ -305,14 +305,26 @@
 
   const ic = (name, extra) => (H.icon ? H.icon(name, extra) : null);
   const glyph = (coin) => (H.coinGlyph ? H.coinGlyph(coin, "sm") : null);
-  const COIN_TIC = Object.freeze({ noid: "NOID", eth: "ETH", usdt: "USDT", usdc: "USDC", sol: "SOL" });
+  const COIN_TIC = Object.freeze({ noid: "NOID", eth: "ETH", pol: "POL", bnb: "BNB", usdt: "USDT", usdc: "USDC", sol: "SOL" });
   /** One half of the pair of a row: the coin glyph's partner, the figure in mono and the ticker in the coin's colour. `half` is { text, coin } from the summary; anything else is not drawn. */
   const validHalf = (x) => !!(x && typeof x === "object" && Object.prototype.hasOwnProperty.call(COIN_TIC, x.coin) && typeof x.text === "string" && /^[0-9][0-9.]{0,38}$/.test(x.text));
   const amountOf = (half) => H.el("span", { class: `amt ${half.coin}` }, H.el("span", { class: "num", text: half.text }), H.el("span", { class: "tic", text: COIN_TIC[half.coin] || "ETH" }));
   // a swap that ended but still needs the person (a sweep that stopped) is not under the "Ended" divider: it stays with the swaps that need attention
   const isEnded = (s) => !s.active && !!s.phase && !s.needs_you;
   const CHAIN_NAME = Object.freeze({ noid: "Parano1d", eth: "Ethereum", sol: "Solana" });
-  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", usdt: "eth", usdc: "eth", sol: "sol" });
+  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", pol: "eth", bnb: "eth", usdt: "eth", usdc: "eth", sol: "sol" });
+  const EVM_PROFILE_BADGE = Object.freeze({
+    base: "Base",
+    "base-sepolia": "Base Sepolia",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism Sepolia",
+    arbitrum: "Arbitrum One",
+    "arbitrum-sepolia": "Arbitrum Sepolia",
+    polygon: "Polygon PoS",
+    "polygon-amoy": "Polygon Amoy",
+    bsc: "BNB Smart Chain",
+    "bsc-testnet": "BSC Testnet",
+  });
   const isSolSwapItem = (s) => !!(s && (s._chain === "sol" || s.chain === "solana"));
   /** True when the swap has a leg on that chain. A swap whose legs the page cannot read is never hidden by a filter. */
   const onChain = (s, chain) => {
@@ -377,7 +389,8 @@
     if (s.in_contract) chips.push(H.chip("warn", "Coins are in the contract"));
     if (s.refused) chips.push(H.chip("warn", "Read only"));
     else if (isEnded(s)) chips.push(H.chip(s.phase === "done" || s.phase === "settled" ? "ok" : "quiet", "Ended"));
-    const chainBadge = el("span", { class: `pg-chain-badge chain-${isSol ? "sol" : "eth"}`, text: isSol ? "Solana" : "Ethereum" });
+    const evmBadgeText = !isSol && typeof s.profile === "string" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_BADGE, s.profile) ? EVM_PROFILE_BADGE[s.profile] : "Ethereum";
+    const chainBadge = el("span", { class: `pg-chain-badge chain-${isSol ? "sol" : "eth"}`, text: isSol ? "Solana" : evmBadgeText });
     const roleMeta = el("span", { class: "pg-row-sub" }, el("span", { class: "pg-role", text: roleWords(s.role, s.asset) }), chainBadge);
     // the label is also the swap's name for a screen reader: with the pair drawn (which is hidden from one) it stays as a word that only a screen reader sees
     const main = validHalf(s.give) && validHalf(s.get)
@@ -502,15 +515,17 @@
   }
 
   /** R6: the "Limits and risks" screen: the card of lib/limitstext.js on a screen of its own (menu, "Limits and risks"). */
-  function limitsFacts(prog, asset) {
-    const p = prog && prog.form && prog.form.profiles && prog.form.profiles.production;
+  function limitsFacts(prog, asset, profileName) {
+    const profKey = typeof profileName === "string" && prog && prog.form && prog.form.profiles && prog.form.profiles[profileName] ? profileName : "production";
+    const p = prog && prog.form && prog.form.profiles && prog.form.profiles[profKey];
     if (!p) return {};
+    const extra = profKey !== "production" ? { profile: profKey } : {};
     if (isErc20Asset(asset)) {
       const sp = p.assets && p.assets[asset];
       const maxToken = sp && sp.max_amount !== undefined ? Number(sp.max_amount) : undefined;
-      return { max_noid: p.max_noid, max_eth: p.max_eth, ...(Number.isFinite(maxToken) ? { max_token: maxToken } : {}), asset };
+      return { max_noid: p.max_noid, max_eth: p.max_eth, ...(Number.isFinite(maxToken) ? { max_token: maxToken } : {}), asset, ...extra };
     }
-    return { max_noid: p.max_noid, max_eth: p.max_eth };
+    return { max_noid: p.max_noid, max_eth: p.max_eth, ...(asset && asset !== "ETH" ? { asset } : {}), ...extra };
   }
   function limitsScreen(prog, h) {
     const el = H.el;
@@ -687,7 +702,7 @@
   // ------------------------------------------------------------------ the numbers of the form (R3, R4: display only)
   const NL = () => (typeof window !== "undefined" && window.NoidLaunch) || null;
   const NOID_DEC = /^(0|[1-9][0-9]{0,4})(\.[0-9]{1,6})?$/;
-  const ETH_DEC = /^(0|[1-9][0-9]{0,1})(\.[0-9]{1,18})?$/;
+  const ETH_DEC = /^(0|[1-9][0-9]{0,5})(\.[0-9]{1,18})?$/;
   const TOKEN_DEC = /^(0|[1-9][0-9]{0,5})(\.[0-9]{1,6})?$/;
   /** A decimal text (digits, one dot) in the smallest unit, as a BigInt; null when it is not of the form. */
   function decUnits(text, decimals, re) {
@@ -696,6 +711,21 @@
     return BigInt(w) * 10n ** BigInt(decimals) + BigInt(f.padEnd(decimals, "0") || "0");
   }
   const STEP_WORDS = { approve: "the token approval", lock: "the lock", reveal: "the reveal", refund: "the refund", sweep: "the sweep", erc20Sweep: "the token sweep", ethSweep: "the ETH sweep" };
+  const PROFILE_NETWORK_NAME = Object.freeze({
+    production: "Ethereum",
+    sepolia: "Ethereum",
+    rehearsal: "Ethereum",
+    base: "Base",
+    "base-sepolia": "Base",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism",
+    arbitrum: "Arbitrum One",
+    "arbitrum-sepolia": "Arbitrum One",
+    polygon: "Polygon PoS",
+    "polygon-amoy": "Polygon PoS",
+    bsc: "BNB Smart Chain",
+    "bsc-testnet": "BNB Smart Chain",
+  });
   const gasText = (g) => NL().groupInt(String(g));
 
   /**
@@ -708,11 +738,14 @@
     const lf = NL();
     if (!lf || !i || !lf.PROFILES[i.profile]) return null;
     const role = i.role === "bob" ? "bob" : "alice";
-    const asset = isErc20Asset(i.asset) ? i.asset : "ETH";
-    const isErc20 = isErc20Asset(asset);
-    const fp = i.formProfile || {};
-    const mainnet = i.profile === "production";
     const prof = lf.PROFILES[i.profile];
+    const nativeAsset = prof.native_asset || "ETH";
+    const netName = PROFILE_NETWORK_NAME[i.profile] || "Ethereum";
+    const asset = isErc20Asset(i.asset) ? i.asset : nativeAsset;
+    const isErc20 = isErc20Asset(asset);
+    const tokenDec = Number.isInteger(prof.erc20_decimals) ? prof.erc20_decimals : 6;
+    const fp = i.formProfile || {};
+    const mainnet = prof.mainnet === true || i.profile === "production";
     // an empty gas field: mainnet starts with its own cap; a test network's estimate uses the program's default cap and says so (the real send takes the node's own suggestion, which is far below it)
     const typedGas = typeof i.gas === "string" && i.gas ? i.gas : "";
     const defaultGas = !typedGas && !mainnet && typeof fp.estimate_cap_gwei === "string" ? fp.estimate_cap_gwei : "";
@@ -732,7 +765,7 @@
     const fresh = fee !== null && ageS !== null && ageS <= lf.BASE_FEE_STALE_S;
     const baseWei = fresh ? BigInt(fee.base_fee_wei) : null;
     const micro = decUnits(i.noid, 6, NOID_DEC);
-    const quoteUnits = isErc20 ? decUnits(i.eth, 6, TOKEN_DEC) : decUnits(i.eth, 18, ETH_DEC);
+    const quoteUnits = isErc20 ? decUnits(i.eth, tokenDec, tokenDec === 18 ? ETH_DEC : TOKEN_DEC) : decUnits(i.eth, 18, ETH_DEC);
     const both = micro !== null && quoteUnits !== null && micro > 0n && quoteUnits > 0n;
     const hc = typeof i.hcLead === "string" && /^[1-9][0-9]{0,3}$/.test(i.hcLead) && Number(i.hcLead) <= 1000 ? Number(i.hcLead) : undefined;
     const L = both
@@ -741,6 +774,7 @@
           role,
           asset,
           tokenAmount: isErc20 ? quoteUnits.toString() : null,
+          ...(isErc20 ? { tokenDecimals: tokenDec } : {}),
           amountMicro: micro.toString(),
           amountWei: isErc20 ? "0" : quoteUnits.toString(),
           capGwei: gasTxt || null,
@@ -766,7 +800,7 @@
     if (role === "alice") {
       if (relText) out.back = `If the other person never locks: your NOID is back in your own address about ${relText} after you press Prepare, less about ${noid(stopNoid.micro)} NOID in fees.`;
     } else if (relText) {
-      const tail = stopEth.now_wei !== null ? `less about ${eth(stopEth.now_wei)} ETH in fees.` : stopEth.max_wei !== null ? `less Ethereum fees of at most ${eth(stopEth.max_wei)} ETH at your fee cap.` : "less the Ethereum fees.";
+      const tail = stopEth.now_wei !== null ? `less about ${eth(stopEth.now_wei)} ${nativeAsset} in fees.` : stopEth.max_wei !== null ? `less ${netName} fees of at most ${eth(stopEth.max_wei)} ${nativeAsset} at your fee cap.` : `less the ${netName} fees.`;
       out.back = `If the other person never takes the ${asset}: your ${asset} is back in your own address about ${relText} after your lock, ${tail}`;
     }
 
@@ -775,8 +809,8 @@
     if (refused && baseWei !== null && capText !== null) {
       const base = lf.weiToGwei(baseWei);
       out.cap_below = role === "alice"
-        ? `Your fee cap (${capText} gwei) is below twice Ethereum's base fee now (${base} gwei). While fees stay this high, the program will not send the reveal, and the swap would end with both sides refunded. Raise the cap under Optional settings, or wait for lower fees.`
-        : `Your fee cap (${capText} gwei) is below Ethereum's base fee now (${base} gwei). While fees stay this high, the program will not send your lock. Raise the cap under Optional settings, or wait.`;
+        ? `Your fee cap (${capText} gwei) is below twice ${netName}'s base fee now (${base} gwei). While fees stay this high, the program will not send the reveal, and the swap would end with both sides refunded. Raise the cap under Optional settings, or wait for lower fees.`
+        : `Your fee cap (${capText} gwei) is below ${netName}'s base fee now (${base} gwei). While fees stay this high, the program will not send your lock. Raise the cap under Optional settings, or wait.`;
     }
 
     // the fold on the times
@@ -784,37 +818,38 @@
     if (role === "alice") {
       const lead = hc === undefined ? prof.hc_lead : hc;
       out.times_fold.push(`Your NOID is back ${lead + prof.d_offset + 20} blocks after you press Prepare: ${lead} blocks of lead, ${prof.d_offset} blocks to the deadline, and 20 for the finality of the funding and the sweep, at 30 seconds a block.`);
-    } else out.times_fold.push(`Your ${asset} is back after the other person's window to take it (${Math.round(prof.w_a_s / 60)} minutes), Ethereum's finality (${Math.round(prof.eth_finality_s / 60)} minutes) and a minute for the refund, counted from your lock.`);
+    } else out.times_fold.push(`Your ${asset} is back after the other person's window to take it (${Math.round(prof.w_a_s / 60)} minutes), ${netName}'s finality (${Math.round(prof.eth_finality_s / 60)} minutes) and a minute for the refund, counted from your lock.`);
     out.times_fold.push(`The usual time (${prof.usual_min} minutes) is what real swaps on this network took from the funding to the end.`);
 
     if (!L) return out;
-    out.rate = lf.rateParts(L.rate);
+    out.rate = lf.rateParts(L.rate, i.profile);
     out.share_bp = L.fees.share_bp;
     const f = L.fees;
     if (role === "alice") {
-      if (isErc20 && L.get_after_fees) out.get = `You get ${L.get_after_fees} ${asset} (Ethereum gas is paid separately from your ETH fee deposit).`;
-      else if (L.get_after_fees) out.get = `You get about ${L.get_after_fees} ETH after network fees.`;
-      else if (capWei !== null) out.get = `You get ${lf.fmtEth(quoteUnits).text} ETH, less the Ethereum fees below.`;
+      if (isErc20 && L.get_after_fees) out.get = `You get ${L.get_after_fees} ${asset} (${netName} gas is paid separately from your ${nativeAsset} fee deposit).`;
+      else if (L.get_after_fees) out.get = `You get about ${L.get_after_fees} ${nativeAsset} after network fees.`;
+      else if (capWei !== null) out.get = `You get ${lf.fmtEth(quoteUnits).text} ${nativeAsset}, less the ${netName} fees below.`;
     } else if (L.get_after_fees) out.get = `You get ${L.get_after_fees} NOID after the Parano1d fee.`;
 
     if (f.happy.eth_max_wei !== null && capText !== null) {
       const happy = f.happy;
       const capWords = capIsDefault ? `the default cap of ${capText} gwei (you set no gas price)` : `your fee cap of ${capText} gwei`;
-      if (happy.eth_now_wei === null) out.fee = `Ethereum's fee level is not read yet; at most ${eth(happy.eth_max_wei)} ETH at ${capWords}.`;
+      if (happy.eth_now_wei === null) out.fee = `${netName}'s fee level is not read yet; at most ${eth(happy.eth_max_wei)} ${nativeAsset} at ${capWords}.`;
       else {
         const share = f.share_bp !== null ? lf.pct(f.share_bp) : null;
         const sharePart = share ? ` (${share} % of what you swap)` : "";
         const upto = happy.noid_upto_micro !== null ? ` and ${noid(happy.noid_upto_micro)} NOID` : "";
         out.fee = role === "alice"
-          ? `Network fees, about: ${eth(happy.eth_now_wei)} ETH on Ethereum, ${noid(happy.noid_micro)} NOID on Parano1d${sharePart}. At most ${eth(happy.eth_max_wei)} ETH at ${capWords}.`
-          : `Network fees, about: ${eth(happy.eth_now_wei)} ETH on Ethereum, ${noid(happy.noid_micro)} NOID on Parano1d, taken from the NOID you get${sharePart}. At most ${eth(happy.eth_max_wei)} ETH at ${capWords}${upto}.`;
+          ? `Network fees, about: ${eth(happy.eth_now_wei)} ${nativeAsset} on ${netName}, ${noid(happy.noid_micro)} NOID on Parano1d${sharePart}. At most ${eth(happy.eth_max_wei)} ${nativeAsset} at ${capWords}.`
+          : `Network fees, about: ${eth(happy.eth_now_wei)} ${nativeAsset} on ${netName}, ${noid(happy.noid_micro)} NOID on Parano1d, taken from the NOID you get${sharePart}. At most ${eth(happy.eth_max_wei)} ${nativeAsset} at ${capWords}${upto}.`;
       }
-      if (f.loud && f.share_bp !== null) out.loud = `Network fees are about ${lf.pct(f.share_bp)} % of what you swap. A larger amount, or a time when Ethereum fees are lower, costs a smaller share.`;
+      if (f.loud && f.share_bp !== null) out.loud = `Network fees are about ${lf.pct(f.share_bp)} % of what you swap. A larger amount, or a time when ${netName} fees are lower, costs a smaller share.`;
 
       // the arithmetic in words
-      const steps = (list) => list.map((s) => `${STEP_WORDS[s.id] || s.id} (about ${gasText(s.gas)} gas)`).join(", ");
-      out.fees_fold.push("Each step costs the gas it used on real swaps, times the price of a gas: Ethereum's base fee now plus your tip, never more than your fee cap.");
-      out.fees_fold.push(fresh ? `Base fee now: ${lf.weiToGwei(baseWei)} gwei (block ${fee.block === null ? "not known" : gasText(fee.block)}, read ${ageS} s ago).` : "Ethereum's base fee is not read yet, or the reading is more than two minutes old, so only the most the fees can come to is shown.");
+      const stepLabel = (id) => (id === "ethSweep" ? `the ${nativeAsset} sweep` : STEP_WORDS[id] || id);
+      const steps = (list) => list.map((s) => `${stepLabel(s.id)} (about ${gasText(s.gas)} gas)`).join(", ");
+      out.fees_fold.push(`Each step costs the gas it used on real swaps, times the price of a gas: ${netName}'s base fee now plus your tip, never more than your fee cap.`);
+      out.fees_fold.push(fresh ? `Base fee now: ${lf.weiToGwei(baseWei)} gwei (block ${fee.block === null ? "not known" : gasText(fee.block)}, read ${ageS} s ago).` : `${netName}'s base fee is not read yet, or the reading is more than two minutes old, so only the most the fees can come to is shown.`);
       out.fees_fold.push(`Your tip: ${tipWei === null ? "none" : lf.weiToGwei(tipWei) + " gwei"}. ${capIsDefault ? `No fee cap is set; this estimate uses the default of ${capText} gwei.` : `Your fee cap: ${capText} gwei.`}`);
       out.fees_fold.push(`If the swap completes you send: ${steps(happy.eth_steps)}.`);
       out.fees_fold.push(`If it stops you send: ${steps(f.stopped.eth_steps)}.`);
@@ -835,8 +870,25 @@
   /** The networks the form offers: Ethereum mainnet first (real funds, with caps per swap), then the two test networks. */
   /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): a new swap starts on mainnet and the test-network choice is not shown; the practice swap is how people try things. A page without the flag shows it. */
   const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+  const evmL2UiEnabled = () => !!(window.NoidRelease && window.NoidRelease.EVM_L2_UI_ENABLED === true);
   const NEW_PROFILES = [["production", "Ethereum mainnet (ETH, USDT, USDC)"], ["sepolia", "Sepolia (Ethereum test network)"], ["rehearsal", "Rehearsal (local test chain)"]];
-  const ASSET_LABELS = Object.freeze({ ETH: "ETH (native Ether)", USDT: "USDT (Tether ERC-20)", USDC: "USDC (Circle ERC-20)" });
+  const MULTI_EVM_MAINNET_PROFILES = [
+    ["base", "Base (ETH, USDC)"],
+    ["optimism", "Optimism (ETH, USDC, USDT)"],
+    ["arbitrum", "Arbitrum One (ETH, USDC, USDT)"],
+    ["polygon", "Polygon PoS (POL, USDC, USDT)"],
+    ["bsc", "BNB Smart Chain (BNB, USDT, USDC)"],
+  ];
+  const MULTI_EVM_TEST_PROFILES = [
+    ["base-sepolia", "Base Sepolia (test network)"],
+    ["optimism-sepolia", "Optimism Sepolia (test network)"],
+    ["arbitrum-sepolia", "Arbitrum Sepolia (test network)"],
+    ["polygon-amoy", "Polygon Amoy (test network)"],
+    ["bsc-testnet", "BSC Testnet (test network)"],
+  ];
+  const MAINNET_PROFILE_SET = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const isMainnetProf = (p) => typeof p === "string" && MAINNET_PROFILE_SET.has(p);
+  const ASSET_LABELS = Object.freeze({ ETH: "ETH (native Ether)", POL: "POL (native Polygon)", BNB: "BNB (native BNB)", USDT: "USDT (Tether ERC-20)", USDC: "USDC (Circle ERC-20)" });
   const ERC20_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
   const PIN_HINT = "The program's own contract on this network. Change it only if you and the other person agreed on another one; the program checks the contract's code before any lock.";
   const NO_PIN_HINT = "This network has no contract of the program's own: type the one you agreed on.";
@@ -858,7 +910,30 @@
       : `The ${asset} you get and any leftover ETH gas are sent here at the end. Use your own wallet, not an exchange deposit address.`;
   };
   // what the Ethereum block says under its figure, by the network chosen
-  const PROFILE_ON = { sepolia: "on Ethereum Sepolia, a test network", rehearsal: "on a test chain on this machine", production: "on Ethereum mainnet" };
+  const PROFILE_ON = {
+    sepolia: "on Ethereum Sepolia, a test network",
+    rehearsal: "on a test chain on this machine",
+    production: "on Ethereum mainnet",
+    base: "on Base mainnet",
+    "base-sepolia": "on Base Sepolia, a test network",
+    optimism: "on Optimism mainnet",
+    "optimism-sepolia": "on Optimism Sepolia, a test network",
+    arbitrum: "on Arbitrum One mainnet",
+    "arbitrum-sepolia": "on Arbitrum Sepolia, a test network",
+    polygon: "on Polygon PoS mainnet",
+    "polygon-amoy": "on Polygon Amoy, a test network",
+    bsc: "on BNB Smart Chain mainnet",
+    "bsc-testnet": "on BSC Testnet, a test network",
+  };
+  const PROFILE_TAG_NAME = {
+    production: "Ethereum mainnet",
+    base: "Base mainnet",
+    optimism: "Optimism mainnet",
+    arbitrum: "Arbitrum One mainnet",
+    polygon: "Polygon PoS mainnet",
+    bsc: "BNB Smart Chain mainnet",
+  };
+  const ALL_PROFILE_LABELS = Object.freeze(Object.fromEntries([...NEW_PROFILES, ...MULTI_EVM_MAINNET_PROFILES, ...MULTI_EVM_TEST_PROFILES]));
   const BOB_NOID_LABEL = { alice: "Other person's Parano1d address", bob: "Your Parano1d address (where the NOID you buy goes)" };
 
   /**
@@ -880,7 +955,26 @@
     const DEFAULT_PROFILE = profiles.production ? "production" : "sepolia";
     const formAssets = Array.isArray(prog && prog.form && prog.form.assets) ? prog.form.assets.filter((a) => a === "ETH" || a === "USDT" || a === "USDC") : [];
     const hasAssetChoice = formAssets.length > 1;
-    let curAsset = "ETH";
+    const extraMainnets = evmL2UiEnabled() ? MULTI_EVM_MAINNET_PROFILES.filter(([k]) => Boolean(profiles[k])) : [];
+    const extraTests = evmL2UiEnabled() && !testNetworksHidden() ? MULTI_EVM_TEST_PROFILES.filter(([k]) => Boolean(profiles[k])) : [];
+    const hasExtraMainnets = extraMainnets.length > 0;
+    const formProfileOptions = hasExtraMainnets
+      ? [NEW_PROFILES[0], ...extraMainnets, ...(testNetworksHidden() ? [] : [NEW_PROFILES[1], NEW_PROFILES[2], ...extraTests])]
+      : NEW_PROFILES;
+    const nativeAssetOfProfile = (pName) => (profiles[pName] && typeof profiles[pName].native_asset === "string" && profiles[pName].native_asset) || (pName === "polygon" || pName === "polygon-amoy" ? "POL" : pName === "bsc" || pName === "bsc-testnet" ? "BNB" : "ETH");
+    const erc20DecimalsOfProfile = (pName) => (profiles[pName] && Number.isInteger(profiles[pName].erc20_decimals) ? profiles[pName].erc20_decimals : pName === "bsc" || pName === "bsc-testnet" ? 18 : 6);
+    const availableAssetsOfProfile = (pName) => {
+      const p = profiles[pName];
+      if (p && p.assets && typeof p.assets === "object") {
+        const keys = Object.keys(p.assets);
+        if (keys.length) return keys;
+      }
+      const native = nativeAssetOfProfile(pName);
+      if (pName === "base" || pName === "base-sepolia" || pName === "optimism-sepolia" || pName === "arbitrum-sepolia" || pName === "polygon-amoy") return [native, "USDC"];
+      if (pName === "bsc-testnet") return [native];
+      return [native, "USDT", "USDC"];
+    };
+    let curAsset = nativeAssetOfProfile(DEFAULT_PROFILE);
     let invToken = null;
     const assetSpecOf = (pName, asset = curAsset) => (profiles[pName] && profiles[pName].assets && profiles[pName].assets[asset]) || null;
     const pinOf = (pName, asset = curAsset) => {
@@ -921,36 +1015,40 @@
     };
     const amountHint = (pName, coin, asset = curAsset) => {
       const p = profiles[pName] || null;
+      const isMain = isMainnetProf(pName);
       if (coin === "noid") {
         const cap = p && p.max_noid;
-        if (pName === "production") return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} NOID per swap on mainnet.` : "Mainnet swap limit applies.";
+        if (isMain) return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} NOID per swap on mainnet.` : "Mainnet swap limit applies.";
         if (pName === "sepolia") return cap !== undefined && cap !== null ? `Sepolia cap: at most ${fmtCap(cap)} real NOID per swap.` : "Sepolia cap applies; NOID is always real.";
         return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} NOID per swap.` : "The program refuses more than its test limit and says how much that is.";
       }
       if (isErc20Asset(asset)) {
         const sp = assetSpecOf(pName, asset);
         const cap = sp && sp.max_amount !== undefined && sp.max_amount !== null ? sp.max_amount : null;
-        if (pName === "production") return cap !== null ? `At most ${fmtCap(cap)} ${asset} per swap on mainnet (up to 6 decimals).` : `Mainnet ${asset} swap limit applies (up to 6 decimals).`;
-        return cap !== null ? `Test limit: at most ${fmtCap(cap)} ${asset} per swap (up to 6 decimals).` : `The program refuses more than its test limit (up to 6 decimals).`;
+        const dec = erc20DecimalsOfProfile(pName);
+        if (isMain) return cap !== null ? `At most ${fmtCap(cap)} ${asset} per swap on mainnet (up to ${dec} decimals).` : `Mainnet ${asset} swap limit applies (up to ${dec} decimals).`;
+        return cap !== null ? `Test limit: at most ${fmtCap(cap)} ${asset} per swap (up to ${dec} decimals).` : `The program refuses more than its test limit (up to ${dec} decimals).`;
       }
+      const native = nativeAssetOfProfile(pName);
       const cap = p && p.max_eth;
-      if (pName === "production") return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} ETH per swap on mainnet.` : "Mainnet swap limit applies.";
-      return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} ETH per swap.` : "The program refuses more than its test limit and says how much that is.";
+      if (isMain) return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} ${native} per swap on mainnet.` : "Mainnet swap limit applies.";
+      return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} ${native} per swap.` : "The program refuses more than its test limit and says how much that is.";
     };
     const noid = reg("noid_amount", field(F, "noid_amount", "You give", textInput(F, "noid_amount", "", "0"), amountHint(DEFAULT_PROFILE, "noid"), "amt amt-noid"));
     const eth = reg("eth_amount", field(F, "eth_amount", "You get", textInput(F, "eth_amount", "", "0"), amountHint(DEFAULT_PROFILE, "eth"), "amt amt-eth"));
     const chainNoid = el("span", { class: "on", text: "on Parano1d" });
-    const chainEth = el("span", { class: DEFAULT_PROFILE === "production" ? "on real" : "on", text: PROFILE_ON[DEFAULT_PROFILE] });
+    const chainEth = el("span", { class: isMainnetProf(DEFAULT_PROFILE) ? "on real" : "on", text: PROFILE_ON[DEFAULT_PROFILE] });
     const tokenNote = el("p", { class: "ns-token-note", id: "ns-token-note", hidden: true });
     // the coin sits in a sibling span: the field's accessible name is its label and the coin (it starts with the visible label), so a screen reader hears "You give NOID", not "You give" alone
+    const coinTicker = (coin) => (coin === "noid" ? "NOID" : coin === "usdt" ? "USDT" : coin === "usdc" ? "USDC" : coin === "pol" ? "POL" : coin === "bnb" ? "BNB" : "ETH");
     const nameAmount = (f, coin) => {
-      const tic = coin === "noid" ? "NOID" : coin === "usdt" ? "USDT" : coin === "usdc" ? "USDC" : "ETH";
+      const tic = coinTicker(coin);
       f.control.setAttribute("aria-label", `${f.label.textContent} ${tic}`);
     };
     const amountBlock = (f, coin, chain, extra) => {
       for (const c of [...f.box.children]) f.box.removeChild(c);
       const glyph = H.coinGlyph ? H.coinGlyph(coin) : null;
-      const ticText = coin === "noid" ? "NOID" : coin === "usdt" ? "USDT" : coin === "usdc" ? "USDC" : "ETH";
+      const ticText = coinTicker(coin);
       const tic = el("span", { class: "tic", text: ticText });
       for (const c of [f.label, glyph, f.control, tic, chain, extra, f.hint, f.err]) if (c) f.box.appendChild(c);
       nameAmount(f, coin);
@@ -960,9 +1058,9 @@
     const bobNoid = reg("bob_noid", field(F, "bob_noid", BOB_NOID_LABEL.alice, textInput(F, "bob_noid", "", "o1…"), "Where the NOID goes when the swap completes.", "code"));
     const bobEth = reg("bob_eth", field(F, "bob_eth", "Other person's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address the other person's program shows after it makes their key for this swap.", "code"));
     const noidPay = reg("noid_payout", field(F, "noid_payout", "Your Parano1d address for what is left", textInput(F, "noid_payout", S.noid_payout, "o1…"), "If the swap does not go through, your NOID comes back to this address.", "code"));
-    // R23-1: on Ethereum mainnet the saved address fills the field only when it was used on mainnet (a settings file with no network noted means "not known": never filled in)
+    // R23-1: on mainnet the saved address fills the field only when it was used on mainnet (a settings file with no network noted means "not known": never filled in)
     const ethSaved = str(S.eth_payout);
-    const ethSavedUsable = (p) => ethSaved !== "" && (p !== "production" || S.eth_payout_profile === "production");
+    const ethSavedUsable = (p) => ethSaved !== "" && (!isMainnetProf(p) || isMainnetProf(S.eth_payout_profile));
     const initEth = ethSavedUsable(DEFAULT_PROFILE) ? ethSaved : "";
     const ethPay = reg("eth_payout", field(F, "eth_payout", "Your Ethereum address", textInput(F, "eth_payout", initEth, "0x…"), ETH_PAYOUT_HINT.alice, "code"));
     const ethMainnetHint = el("p", { class: "hist new", id: "ns-eth_payout-mainnet-hint", role: "status", hidden: true, text: ETH_MAINNET_HINT });
@@ -976,7 +1074,7 @@
     let root = null; // the form's section, once it is made (the side's class goes on it)
     const remember = checkInput(F, "remember", true);
     const single = checkInput(F, "single_node_ok", false);
-    const profile = reg("profile", field(F, "profile", "Network", selectInput(F, "profile", NEW_PROFILES, DEFAULT_PROFILE), "Ethereum mainnet: real funds (at most 20,000 NOID, 1 ETH, or 2,500 USDT/USDC per swap). Sepolia and Rehearsal: test Ethereum only; NOID is always real."));
+    const profile = reg("profile", field(F, "profile", "Network", selectInput(F, "profile", formProfileOptions, DEFAULT_PROFILE), hasExtraMainnets ? "Choose Ethereum, Base, Optimism, Arbitrum One, Polygon PoS, or BNB Smart Chain mainnet (real funds, fixed caps per swap)." : "Ethereum mainnet: real funds (at most 20,000 NOID, 1 ETH, or 2,500 USDT/USDC per swap). Sepolia and Rehearsal: test Ethereum only; NOID is always real."));
     // the optional settings: the defaults are right for most swaps
     const version = reg("contract_version", field(F, "contract_version", "Parano1d contract version", selectInput(F, "contract_version", [["1", "1"], ["2", "2"]], "1"), "1 unless you and the other person agreed on 2."));
     const contract = reg("contract", field(F, "contract", "Ethereum contract", textInput(F, "contract", pinOf(DEFAULT_PROFILE), "0x…"), pinOf(DEFAULT_PROFILE) ? PIN_HINT : NO_PIN_HINT, "code"));
@@ -986,10 +1084,9 @@
     const tip = reg("priority_fee_gwei", field(F, "priority_fee_gwei", "Ethereum tip, gwei", textInput(F, "priority_fee_gwei", "", "0.01"), "Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On Ethereum mainnet empty uses 0.05 gwei."));
     const optional = el("details", { class: "newswap-opt", id: "ns-optional" }, el("summary", { text: "Optional settings (the defaults are right for most swaps)" }), el("div", { class: "form-grid" }, version.box, contract.box, optBlock.box, hcLead.box, gas.box, tip.box));
     const OPTIONAL_KEYS = ["contract_version", "contract", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
-    // The network choice is for rehearsing: a person who just wants to swap starts on Ethereum mainnet and never needs it. It sits in a closed
-    // "Advanced" fold, opened when mainnet is not the choice (a test network picked, an invitation for one, or a build with no mainnet).
-    const netAdv = el("details", { class: "newswap-opt ns-net", id: "ns-network-adv" }, el("summary", { text: "Advanced: use a test network instead" }), profile.box);
-    if (DEFAULT_PROFILE !== "production") netAdv.open = true;
+    // The network choice sits in a closed "Advanced" fold when only Ethereum L1 + testnets exist; when Multi-EVM mainnets (Base, Optimism, Arbitrum, Polygon, BSC) are enabled it opens so users can pick their mainnet.
+    const netAdv = el("details", { class: "newswap-opt ns-net", id: "ns-network-adv" }, el("summary", { text: hasExtraMainnets ? "Network (Ethereum, Base, Optimism, Arbitrum, Polygon, BSC)" : "Advanced: use a test network instead" }), profile.box);
+    if (hasExtraMainnets || DEFAULT_PROFILE !== "production") netAdv.open = true;
     else if (testNetworksHidden()) netAdv.hidden = true;
     // Almost nobody needs this tick: the program starts with two independent nodes per chain. It stays off, in a closed fold, and opens if the program's answer to a swap needs it.
     const singleFold = el("details", { class: "newswap-opt ns-single", id: "ns-single-fold" }, el("summary", { text: "Advanced: I only have one node per chain" }), el("label", { class: "ack", for: `${F}-single_node_ok` }, single, el("span", {}, " I accept a single node per chain for this swap. ", el("strong", { text: "Never tick this for a swap with someone you do not know:" }), " one node that lies can make the program act on a false chain. Leave it empty unless you control both sides.")));
@@ -1043,17 +1140,21 @@
         tokenNote.textContent = "";
         return;
       }
-      const sp = assetSpecOf(profile.control.value, curAsset);
+      const pName = profile.control.value;
+      const sp = assetSpecOf(pName, curAsset);
       const tok = (sp && sp.token) || invToken || "";
-      const issuer = (sp && sp.issuer) || (curAsset === "USDT" ? "Tether" : "Circle");
-      tokenNote.textContent = tok ? `${issuer} ${curAsset} (ERC-20, 6 decimals) · token ${tok}` : `${issuer} ${curAsset} (ERC-20, 6 decimals)`;
+      const dec = erc20DecimalsOfProfile(pName);
+      const issuer = (sp && sp.issuer) || (pName === "bsc" ? "Binance-Peg" : curAsset === "USDT" ? "Tether" : "Circle");
+      const extra = pName === "bsc" ? " · Binance-Peg bridged token custodied by Binance" : "";
+      tokenNote.textContent = tok ? `${issuer} ${curAsset} (ERC-20, ${dec} decimals)${extra} · token ${tok}` : `${issuer} ${curAsset} (ERC-20, ${dec} decimals)${extra}`;
       tokenNote.hidden = false;
     };
     const syncChain = () => {
-      chainEth.textContent = PROFILE_ON[profile.control.value] || PROFILE_ON.sepolia;
-      chainEth.className = "on" + (profile.control.value === "production" ? " real" : ""); // on mainnet the words are in the ink colour, not the quiet one
-      if (noid.hint) noid.hint.textContent = amountHint(profile.control.value, "noid", curAsset);
-      if (eth.hint) eth.hint.textContent = amountHint(profile.control.value, "eth", curAsset);
+      const pName = profile.control.value;
+      chainEth.textContent = PROFILE_ON[pName] || PROFILE_ON.sepolia;
+      chainEth.className = "on" + (isMainnetProf(pName) ? " real" : ""); // on mainnet the words are in the ink colour, not the quiet one
+      if (noid.hint) noid.hint.textContent = amountHint(pName, "noid", curAsset);
+      if (eth.hint) eth.hint.textContent = amountHint(pName, "eth", curAsset);
       syncTokenNote();
     };
     // the saved Ethereum address follows the network until the person types in the field
@@ -1064,33 +1165,37 @@
         ethPay.control.value = ethFilled;
       }
       const cur = val(ethPay.control);
-      ethMainnetHint.hidden = !(profile.control.value === "production" && ethSaved !== "" && !usable && (cur === "" || sameAddr(cur, ethSaved)));
+      ethMainnetHint.hidden = !(isMainnetProf(profile.control.value) && ethSaved !== "" && !usable && (cur === "" || sameAddr(cur, ethSaved)));
     };
     const syncRoleOptionLabels = () => {
       const opts = role.control.children || [];
       if (opts[0]) opts[0].textContent = `I sell NOID and get ${curAsset}`;
       if (opts[1]) opts[1].textContent = `I sell ${curAsset} and get NOID`;
       if (offerLine) offerLine.textContent = offerLineFor(curAsset);
-      if (mainnetTag) mainnetTag.textContent = `Ethereum mainnet: real ${curAsset} and real NOID`;
+      const tagNet = PROFILE_TAG_NAME[profile.control.value] || "Ethereum mainnet";
+      if (mainnetTag) mainnetTag.textContent = `${tagNet}: real ${curAsset} and real NOID`;
     };
     let onAssetChanged = null;
+    let syncEvmTiles = () => {};
     const applyAsset = (asset, opts = {}) => {
-      curAsset = isErc20Asset(asset) ? asset : "ETH";
+      const pName = profile.control.value;
+      const native = nativeAssetOfProfile(pName);
+      curAsset = isErc20Asset(asset) ? asset : asset === "POL" || asset === "BNB" || asset === "ETH" ? asset : native;
       if (onAssetChanged) onAssetChanged();
       if (!opts.keepInvToken) invToken = null;
       if (ethAsset && ethAsset.control.value !== curAsset) ethAsset.control.value = curAsset;
       const coin = curAsset === "ETH" ? "eth" : curAsset.toLowerCase();
-      eth.box.className = `field amt amt-${coin}`;
+      eth.box.className = `field amt amt-${coin === "pol" || coin === "bnb" ? "eth" : coin}`;
       amountBlock(eth, coin, chainEth, isErc20Asset(curAsset) ? tokenNote : null);
-      eth.control.dataset.decimals = isErc20Asset(curAsset) ? "6" : "18";
+      eth.control.dataset.decimals = isErc20Asset(curAsset) ? String(erc20DecimalsOfProfile(pName)) : "18";
       syncRoleOptionLabels();
       if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(role.control.value, curAsset);
       if (!opts.keepContract) {
-        const pin = pinOf(profile.control.value, curAsset);
+        const pin = pinOf(pName, curAsset);
         const c = val(contract.control);
         if (c === "" || (lastPin && sameAddr(c, lastPin))) {
           contract.control.value = pin;
-          if (!pin && deployedOf(profile.control.value, curAsset)) optional.open = true;
+          if (!pin && deployedOf(pName, curAsset)) optional.open = true;
         }
         lastPin = pin;
       }
@@ -1121,17 +1226,29 @@
     };
     /** A network change replaces an empty or old-pin contract by the new pin (none: empties it and opens the optional settings). */
     const onNetwork = () => {
-      const pin = pinOf(profile.control.value, curAsset);
+      const pName = profile.control.value;
+      const avail = availableAssetsOfProfile(pName);
+      const native = nativeAssetOfProfile(pName);
+      if (hasExtraMainnets) syncEvmTiles();
+      if (!avail.includes(curAsset)) {
+        applyAsset(native);
+        syncEthPayout();
+        return;
+      }
+      const pin = pinOf(pName, curAsset);
       const c = val(contract.control);
       if (c === "" || (lastPin && sameAddr(c, lastPin))) {
         contract.control.value = pin;
-        if (!pin && deployedOf(profile.control.value, curAsset)) optional.open = true;
+        if (!pin && deployedOf(pName, curAsset)) optional.open = true;
       }
       lastPin = pin;
+      eth.control.dataset.decimals = isErc20Asset(curAsset) ? String(erc20DecimalsOfProfile(pName)) : "18";
+      syncRoleOptionLabels();
       syncChain();
       syncContractHint();
       syncContractNote();
       syncEthPayout();
+      syncLimitsCard();
       syncGo();
     };
     const clearInvitation = () => {
@@ -1226,10 +1343,15 @@
       role.control.value = "alice";
       curRole = "alice";
       applyRole("alice");
-      profile.control.value = NEW_PROFILES.some(([k]) => k === f.profile) ? f.profile : "sepolia";
+      const targetProf = Object.prototype.hasOwnProperty.call(PROFILE_ON, f.profile) ? f.profile : "sepolia";
+      if (![...(profile.control.children || [])].some((o) => o.value === targetProf || (o.attrs && o.attrs.value === targetProf))) {
+        profile.control.appendChild(el("option", { value: targetProf, text: ALL_PROFILE_LABELS[targetProf] || targetProf }));
+      }
+      profile.control.value = targetProf;
       version.control.value = f.contract_version === "2" ? "2" : "1";
-      const invAsset = isErc20Asset(f.eth_asset) ? f.eth_asset : "ETH";
+      const invAsset = isErc20Asset(f.eth_asset) ? f.eth_asset : nativeAssetOfProfile(targetProf);
       invToken = isErc20Asset(invAsset) && typeof f.eth_token === "string" && f.eth_token ? f.eth_token : null;
+      if (hasExtraMainnets) syncEvmTiles();
       applyAsset(invAsset, { keepContract: true, keepInvToken: true });
       noid.control.value = str(f.noid_amount);
       eth.control.value = isErc20Asset(invAsset) ? str(f.token_amount) : str(f.eth_amount);
@@ -1425,7 +1547,7 @@
     };
     function drawAddresses() {
       const r = role.control.value;
-      const mainnet = profile.control.value === "production";
+      const mainnet = isMainnetProf(profile.control.value);
       for (const a of ADDR) {
         const v = val(a.f.control);
         const active = a.active(r);
@@ -1475,7 +1597,7 @@
     const marketBox = el("div", { id: "ns-market", hidden: true });
     const market = { ref: undefined, at: 0, asking: false };
     const drawMarket = () => {
-      const prod = profile.control.value === "production";
+      const prod = isMainnetProf(profile.control.value);
       const NM = window.NoidMarket;
       marketBox.hidden = !prod || !NM || market.ref === undefined;
       marketBox.textContent = "";
@@ -1484,7 +1606,7 @@
       marketBox.appendChild(NM.node(el, v));
     };
     const askMarket = async () => {
-      if (profile.control.value !== "production" || market.asking || !H.state.token || !window.NoidMarket) return;
+      if (!isMainnetProf(profile.control.value) || market.asking || !H.state.token || !window.NoidMarket) return;
       if (market.ref !== undefined && Date.now() - market.at < 60000) return;
       market.asking = true;
       try {
@@ -1532,12 +1654,12 @@
     warnsBox.appendChild(loudBox);
     warnsBox.appendChild(capBox);
     mainnetTag = el("span", { class: "tag real", id: "ns-mainnet-tag", hidden: true, text: "Ethereum mainnet: real ETH and real NOID" });
-    const limitsFold = window.NoidLimits ? el("details", { class: "newswap-opt", id: "ns-limits", hidden: true }, el("summary", { text: "Limits and risks" }), window.NoidLimits.card(el, limitsFacts(prog, curAsset), { level: 3 })) : null;
+    const limitsFold = window.NoidLimits ? el("details", { class: "newswap-opt", id: "ns-limits", hidden: true }, el("summary", { text: "Limits and risks" }), window.NoidLimits.card(el, limitsFacts(prog, curAsset, profile.control.value), { level: 3 })) : null;
     syncLimitsCard = () => {
       if (!limitsFold || !window.NoidLimits) return;
       const old = limitsFold.querySelector ? limitsFold.querySelector("section.limits") : limitsFold.children[1];
       if (old && old.remove) old.remove();
-      limitsFold.appendChild(window.NoidLimits.card(el, limitsFacts(prog, curAsset), { level: 3 }));
+      limitsFold.appendChild(window.NoidLimits.card(el, limitsFacts(prog, curAsset, profile.control.value), { level: 3 }));
     };
     function drawFacts() {
       const lines = launchLines({ role: role.control.value, profile: profile.control.value, asset: curAsset, noid: val(noid.control), eth: val(eth.control), gas: val(gas.control), tip: val(tip.control), hcLead: val(hcLead.control), formProfile: profiles[profile.control.value], node: nodeSnap, nowMs: Date.now() });
@@ -1552,7 +1674,7 @@
       setFold(timesFold, l.times_fold);
       setBox(loudBox, l.loud);
       setBox(capBox, l.cap_below);
-      const mainnet = profile.control.value === "production";
+      const mainnet = isMainnetProf(profile.control.value);
       mainnetTag.hidden = !mainnet;
       if (!mainnet) {
         netAdv.hidden = false;
@@ -1563,12 +1685,17 @@
       askMarket();
     }
     // the node read is a snapshot of when the form opened: read it again while the form is on the page, so the base fee does not go stale under a person who is typing
+    const programApiPath = () => {
+      const p = profile.control.value;
+      if (!isMainnetProf(p)) return "/api/program";
+      return p === "production" ? "/api/program?want=mainnet-fee" : `/api/program?want=mainnet-fee&profile=${encodeURIComponent(p)}`;
+    };
     const rereadNode = async () => {
       if (root && root.isConnected === false) return;
       try {
         if (H.state.token) {
-          // while the network is Ethereum mainnet the read asks the program to read the mainnet endpoints (for ten minutes); otherwise no request goes to them
-          const r = await request("GET", profile.control.value === "production" ? "/api/program?want=mainnet-fee" : "/api/program");
+          // while the network is any EVM mainnet the read asks the program to read only that chain's endpoints (for ten minutes); otherwise no request goes to them
+          const r = await request("GET", programApiPath());
           if (r.ok && r.json && r.json.node && typeof r.json.node === "object") {
             nodeSnap = r.json.node;
             drawFacts();
@@ -1584,29 +1711,30 @@
       setTimeout(loop, 30000);
     };
     if (typeof setTimeout === "function") setTimeout(loop, 30000);
-    // Ethereum mainnet chosen (by hand or by an invitation): read at once (the answer has no fee yet) and again a few seconds later, when the program has read the endpoints.
+    // Any EVM mainnet chosen (by hand or by an invitation): read at once (the answer has no fee yet) and again a few seconds later, when the program has read the endpoints.
     // During initial form construction `root` is not yet appended to #pg-root (`root.isConnected === false` in Chromium), so defer the initial wake-up by one microtask until after mount.
     const deferMicrotask = (fn) => {
       if (typeof queueMicrotask === "function") queueMicrotask(fn);
       else Promise.resolve().then(fn);
     };
-    let askedMainnet = false;
+    let askedMainnetProfile = null;
     let pendingMainnetAsk = false;
     const triggerMainnetAsk = () => {
       if (root && root.isConnected === false) return;
-      if (profile.control.value !== "production" || askedMainnet) return;
-      askedMainnet = true;
+      const p = profile.control.value;
+      if (!isMainnetProf(p) || askedMainnetProfile === p) return;
+      askedMainnetProfile = p;
       rereadNode();
       if (typeof setTimeout === "function") setTimeout(rereadNode, 4000);
     };
     const maybeAskMainnet = () => {
-      const prod = profile.control.value === "production";
-      if (!prod) {
-        askedMainnet = false;
+      const p = profile.control.value;
+      if (!isMainnetProf(p)) {
+        askedMainnetProfile = null;
         pendingMainnetAsk = false;
         return;
       }
-      if (askedMainnet) return;
+      if (askedMainnetProfile === p) return;
       if (root && root.isConnected === false) {
         if (!pendingMainnetAsk) {
           pendingMainnetAsk = true;
@@ -1638,13 +1766,13 @@
     const solPanel = () => (typeof window !== "undefined" && window.NoidSolPanel && typeof window.NoidSolPanel.openWithAsset === "function" ? window.NoidSolPanel : null);
     const pickTiles = [];
     const pickRow = el("div", { class: "ns-tiles", role: "group", "aria-label": offerMode ? "You give" : "Swap NOID with" });
-    const addTile = (chain, asset) => {
+    const addTile = (chain, asset, chainLabel) => {
       const coin = asset.toLowerCase();
       const tile = el(
         "button",
         {
           type: "button",
-          class: `ns-tile ${coin}`,
+          class: `ns-tile ${coin === "pol" || coin === "bnb" ? "eth" : coin}`,
           "aria-pressed": "false",
           onclick: async () => {
             if (chain === "eth") {
@@ -1656,19 +1784,28 @@
             }
           },
         },
-        glyph(coin),
+        glyph(coin === "pol" || coin === "bnb" ? "eth" : coin),
         el("span", { class: "ns-tile-t", text: asset }),
-        el("span", { class: "ns-tile-s", text: chain === "eth" ? "on Ethereum" : "on Solana" })
+        el("span", { class: "ns-tile-s", text: chain === "eth" ? chainLabel || "on Ethereum" : "on Solana" })
       );
       pickTiles.push({ tile, chain, asset });
       pickRow.appendChild(tile);
     };
-    for (const a of ethAsset ? formAssets : ["ETH"]) addTile("eth", a);
-    if (solPanel()) for (const a of ["SOL", "USDC"]) addTile("sol", a); // a Solana swap has its own panel; for "Post an offer" the panel opens on its own offer screen (SOL or USDC)
+    const buildPickTiles = () => {
+      pickTiles.length = 0;
+      while (pickRow.firstChild) pickRow.removeChild(pickRow.firstChild);
+      const pName = profile.control.value;
+      const evmChainText = Object.prototype.hasOwnProperty.call(EVM_PROFILE_BADGE, pName) ? `on ${EVM_PROFILE_BADGE[pName]}` : "on Ethereum";
+      const evmList = hasExtraMainnets ? availableAssetsOfProfile(pName) : ethAsset ? formAssets : ["ETH"];
+      for (const a of evmList) addTile("eth", a, evmChainText);
+      if (solPanel()) for (const a of ["SOL", "USDC"]) addTile("sol", a); // a Solana swap has its own panel; for "Post an offer" the panel opens on its own offer screen (SOL or USDC)
+      if (onAssetChanged) onAssetChanged();
+    };
+    syncEvmTiles = buildPickTiles;
     onAssetChanged = () => {
       for (const t of pickTiles) t.tile.setAttribute("aria-pressed", t.chain === "eth" && t.asset === curAsset ? "true" : "false");
     };
-    onAssetChanged();
+    buildPickTiles();
     if (ethAsset && pickTiles.length > 1) ethAsset.box.hidden = true; // the row above is the one place to choose it
     const pickSec = el("section", { class: "ns-sec ns-pick", "aria-labelledby": "ns-h-pick" }, el("h2", { id: "ns-h-pick", text: offerMode ? "You give" : "Swap NOID with" }), pickRow);
 
@@ -1739,6 +1876,23 @@
     { path: ["board", "allow_local_test"], label: "Allow a relay on this machine (tests)", kind: "check" },
     { path: ["board", "min_pow_bits"], label: "Minimum proof-of-work bits of a message", kind: "int" },
   ];
+  const MULTI_EVM_SETTINGS_FIELDS = [
+    { group: "Base node (mainnet)", line: "Base mainnet, real funds. Two public endpoints from two operators.", multichain: true, one: true },
+    T(["eth", "base", "rpc"], "Base node", "An https:// address.", { nullable: true, multichain: true }),
+    T(["eth", "base", "rpc2"], "Base, second node (needed for a swap)", "A different operator from the first.", { nullable: true, multichain: true }),
+    { group: "Optimism node (mainnet)", line: "Optimism mainnet, real funds. Two public endpoints from two operators.", multichain: true, one: true },
+    T(["eth", "optimism", "rpc"], "Optimism node", "An https:// address.", { nullable: true, multichain: true }),
+    T(["eth", "optimism", "rpc2"], "Optimism, second node (needed for a swap)", "A different operator from the first.", { nullable: true, multichain: true }),
+    { group: "Arbitrum One node (mainnet)", line: "Arbitrum One mainnet, real funds. Two public endpoints from two operators.", multichain: true, one: true },
+    T(["eth", "arbitrum", "rpc"], "Arbitrum One node", "An https:// address.", { nullable: true, multichain: true }),
+    T(["eth", "arbitrum", "rpc2"], "Arbitrum One, second node (needed for a swap)", "A different operator from the first.", { nullable: true, multichain: true }),
+    { group: "Polygon PoS node (mainnet)", line: "Polygon PoS mainnet, real funds. Two public endpoints from two operators.", multichain: true, one: true },
+    T(["eth", "polygon", "rpc"], "Polygon PoS node", "An https:// address.", { nullable: true, multichain: true }),
+    T(["eth", "polygon", "rpc2"], "Polygon PoS, second node (needed for a swap)", "A different operator from the first.", { nullable: true, multichain: true }),
+    { group: "BNB Smart Chain node (mainnet)", line: "BNB Smart Chain mainnet, real funds. Two public endpoints from two operators.", multichain: true, one: true },
+    T(["eth", "bsc", "rpc"], "BNB Smart Chain node", "An https:// address.", { nullable: true, multichain: true }),
+    T(["eth", "bsc", "rpc2"], "BNB Smart Chain, second node (needed for a swap)", "A different operator from the first.", { nullable: true, multichain: true }),
+  ];
 
   const getPath = (o, path) => path.reduce((x, k) => (x && typeof x === "object" ? x[k] : undefined), o);
   function setPath(o, path, v) {
@@ -1763,9 +1917,10 @@
     const grid = el("div", { class: "form-grid" });
     let sect = null;
     const sections = [];
-    for (const spec of SETTINGS_FIELDS) {
+    const activeSpecs = evmL2UiEnabled() ? [...SETTINGS_FIELDS, ...MULTI_EVM_SETTINGS_FIELDS] : SETTINGS_FIELDS;
+    for (const spec of activeSpecs) {
       if (spec.group) {
-        sect = { title: spec.group, line: spec.line || "", advanced: spec.advanced === true, grid: el("div", { class: "form-grid" + (spec.one ? " one" : "") }) };
+        sect = { title: spec.group, line: spec.line || "", advanced: spec.advanced === true, multichain: spec.multichain === true, grid: el("div", { class: "form-grid" + (spec.one ? " one" : "") }) };
         sections.push(sect);
         continue;
       }
@@ -1779,7 +1934,7 @@
       if (spec.kind === "lines" && Array.isArray(cur)) control.value = cur.join("\n");
       const f = field(F, key, spec.label, control, spec.hint, spec.kind === "check" ? "check" : "");
       for (const k of [spec.path.join("."), key, spec.path.length === 1 ? spec.path[0] : null]) if (k) by[k] = f;
-      ctl.push({ spec, control, f, advanced: sect.advanced === true });
+      ctl.push({ spec, control, f, advanced: sect.advanced === true, multichain: sect.multichain === true });
       sect.grid.appendChild(f.box);
     }
     // the alert address: write-only
@@ -1804,6 +1959,7 @@
           if (spec.kind === "int") v = t === "" ? (spec.nullable ? null : "") : /^\d+$/.test(t) ? Number(t) : t;
           else v = t === "" ? (spec.nullable ? null : "") : t;
         }
+        if (spec.multichain && getPath(S, spec.path) === undefined && v === null) continue;
         setPath(out, spec.path, v);
       }
       if (alertOff.checked) out.alert_url = null;
@@ -1818,11 +1974,20 @@
       const id = `st-sec-${++secN}`;
       return el("section", { class: "set-sec", "aria-labelledby": id }, el("div", { class: "set-head" }, el("h2", { id, text: title }), line ? el("p", { class: "dim", text: line }) : null), el("div", { class: "set-body" }, ...body));
     };
+    const subSecOf = (title, line, ...body) => {
+      const id = `st-sec-${++secN}`;
+      return el("div", { class: "set-sec", "aria-labelledby": id }, el("div", { class: "set-head" }, el("h3", { id, text: title }), line ? el("p", { class: "dim", text: line }) : null), el("div", { class: "set-body" }, ...body));
+    };
+    const multichainSecs = sections.filter((s) => s.multichain);
+    const multichainFold = multichainSecs.length
+      ? el("details", { class: "fold newswap-opt", id: "st-multichain" }, el("summary", { text: "Other EVM mainnet nodes (Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain)" }), ...multichainSecs.map((s) => subSecOf(s.title, s.line, s.grid)))
+      : null;
     const advanced = el("details", { class: "fold", id: "st-advanced" }, el("summary", { text: "Advanced: the test networks and the offer board" }), ...sections.filter((s) => s.advanced).map((s) => secOf(s.title, s.line, s.grid)));
     const setErrors = (errors) => {
       const left = placeErrors(errors, by, general);
-      // an error inside the fold opens it
+      // an error inside either fold opens it
       if (ctl.some((c) => c.advanced && c.f.err.textContent)) advanced.open = true;
+      if (multichainFold && ctl.some((c) => c.multichain && c.f.err.textContent)) multichainFold.open = true;
       return left;
     };
     const submit = async () => {
@@ -1853,8 +2018,9 @@
       { class: "pg-form st", "aria-labelledby": "st-h" },
       el("div", { class: "card-head" }, el("h1", { id: "st-h", text: "Settings" }), el("div", { class: "right" }, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Back to your swaps"))),
       el("p", { class: "plain", text: "These are the program's own settings. Each new swap copies the ones it needs when it is made; changing them later does not change a swap that exists. Nothing secret is kept here." }),
-      ...sections.filter((s) => !s.advanced).map((s) => secOf(s.title, s.line, s.grid)),
+      ...sections.filter((s) => !s.advanced && !s.multichain).map((s) => secOf(s.title, s.line, s.grid)),
       secOf("Alerts", alertSet ? "An alert address is set. It is not shown." : "No alert address is set.", el("div", { class: "form-grid one" }, alertF.box), alertSet ? el("label", { class: "ack", for: `${F}-alert_remove` }, alertOff, " Remove the alert address") : null),
+      multichainFold,
       advanced,
       general,
       el("div", { class: "form-end" }, go, note)
@@ -2097,6 +2263,7 @@
     loadSettings,
     request,
     SETTINGS_FIELDS,
+    MULTI_EVM_SETTINGS_FIELDS,
     NEW_PROFILES,
     OPEN_ITEMS,
   };

@@ -66,8 +66,13 @@ const AUTO_TRIES = 6;
 
 // the board's own network caps (js/invite-codec.js NETWORK_SPECS of the web copy), checked here again so an offer the board would drop is never made
 const SPECS = Object.freeze({
-  production: { network: "mainnet", label: "Ethereum mainnet", maxNoidMicro: 20_000_000_000n, maxEthWei: 1_000_000_000_000_000_000n, versions: [1] },
-  sepolia: { network: "sepolia", label: "Sepolia (a test network)", maxNoidMicro: 20_000_000n, maxEthWei: 10_000_000_000_000_000n, versions: [1, 2] },
+  production: Object.freeze({ network: "mainnet", label: "Ethereum mainnet", maxNoidMicro: 20_000_000_000n, maxEthWei: 1_000_000_000_000_000_000n, versions: Object.freeze([1]) }),
+  sepolia: Object.freeze({ network: "sepolia", label: "Sepolia (a test network)", maxNoidMicro: 20_000_000n, maxEthWei: 10_000_000_000_000_000n, versions: Object.freeze([1, 2]) }),
+  base: Object.freeze({ network: "base", label: "Base mainnet", maxNoidMicro: 20_000_000_000n, maxEthWei: 1_000_000_000_000_000_000n, versions: Object.freeze([1]) }),
+  optimism: Object.freeze({ network: "optimism", label: "Optimism mainnet", maxNoidMicro: 20_000_000_000n, maxEthWei: 1_000_000_000_000_000_000n, versions: Object.freeze([1]) }),
+  arbitrum: Object.freeze({ network: "arbitrum", label: "Arbitrum One", maxNoidMicro: 20_000_000_000n, maxEthWei: 1_000_000_000_000_000_000n, versions: Object.freeze([1]) }),
+  polygon: Object.freeze({ network: "polygon", label: "Polygon PoS", maxNoidMicro: 20_000_000_000n, maxEthWei: 5_000_000_000_000_000_000_000n, versions: Object.freeze([1]) }),
+  bsc: Object.freeze({ network: "bsc", label: "BNB Smart Chain", maxNoidMicro: 20_000_000_000n, maxEthWei: 5_000_000_000_000_000_000n, versions: Object.freeze([1]) }),
 });
 
 class OfferPostError extends Error {
@@ -108,7 +113,7 @@ function termsOf(code) {
   if (!r.ok) no(409, r.why);
   const f = r.fields;
   const spec = SPECS[f.profile];
-  if (!spec) no(409, "Offers are posted for Sepolia and Ethereum mainnet swaps only.");
+  if (!spec) no(409, "Offers are posted for Ethereum mainnet, Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain, and Sepolia swaps only.");
   const native = nativeAssetOf(f.profile);
   const asset = f.eth_asset || native;
   const isErc20 = isErc20Asset(asset);
@@ -121,12 +126,14 @@ function termsOf(code) {
     if (MAINNET_PROFILES.has(f.profile) && !pin) no(409, ERC20_MAINNET_UNDEPLOYED_MSG);
     if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned ERC-20 contract: the board would not show it.");
     const assetSpec = assetSpecFor(f.profile, asset);
-    if (!assetSpec || f.eth_token !== assetSpec.token) no(409, "This swap does not use an allowlisted ERC-20 token: the board would not show it.");
+    if (!assetSpec || !assetSpec.isErc20 || f.eth_token !== assetSpec.token) no(409, "This swap does not use an allowlisted ERC-20 token: the board would not show it.");
     if (f.bob_eth.toLowerCase() === f.eth_token.toLowerCase()) no(409, "The ETH address of this invitation cannot be offered.");
-    const units = decimalToInt(f.token_amount, erc20DecimalsOf(f.profile));
+    const decimals = Number.isInteger(assetSpec.decimals) ? assetSpec.decimals : erc20DecimalsOf(f.profile);
+    const units = decimalToInt(f.token_amount, decimals);
     if (units <= 0n || units > assetSpec.maxBaseUnits) no(409, `The ${asset} amount is over the board's limit for this network.`);
     return { fields: f, spec, asset, assetSpec };
   }
+  if (asset !== native) no(409, `This network expects ${native}, not ${asset}.`);
   const pin = PINNED_CONTRACT[f.profile];
   if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) no(409, "This swap does not use the program's pinned contract: the board would not show it.");
   // the caps in whole units, from the exact decimals (no float): micro-NOID and wei
@@ -162,11 +169,13 @@ function previewOf({ code, note: rawNote, markTaken }) {
   const { fields: f, spec, asset } = termsOf(code);
   const isErc20 = isErc20Asset(asset);
   const digest = digestOf(code, clean, markTaken === true);
+  const isBscStable = f.profile === "bsc" && isErc20;
   const lines = [
     { k: "Network", v: spec.label },
     { k: "You give", v: isErc20 ? `${f.token_amount} ${asset}` : `${f.eth_amount} ${asset}` },
     { k: "You get", v: `${f.noid_amount} NOID` },
     ...(isErc20 ? [{ k: "Token", v: `${asset} (${f.eth_token})` }] : []),
+    ...(isBscStable ? [{ k: "Token custody", v: `Binance-Peg ${asset} custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.` }] : []),
     { k: "Contract", v: f.contract },
     { k: "Your ETH address", v: f.bob_eth },
     { k: "Your Parano1d address", v: f.bob_noid },
@@ -179,7 +188,7 @@ function previewOf({ code, note: rawNote, markTaken }) {
     note: clean,
     network: spec.network,
     label: spec.label,
-    ...(isErc20 ? { asset, token: f.eth_token } : {}),
+    ...(isErc20 ? { asset, token: f.eth_token } : asset !== "ETH" ? { asset } : {}),
     relays: [...RELAYS],
     expiry_hours: 24,
     mark_taken: markTaken === true,

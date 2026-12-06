@@ -256,6 +256,7 @@ const {
   defaultTipWeiFor,
   nativeSymbolFor,
   usesErc20V2,
+  assertPinnedMainnetContract,
 } = evmChains;
 
 const ARTIFACT_PATHS = {
@@ -882,6 +883,18 @@ function assertMainnetSwapProfile(sw) {
     throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not ${byChain.profile}; refusing`);
   }
   return byChain;
+}
+/**
+ * Fail-closed mainnet HTLC contract pin check: on any mainnet EVM chain (1, 8453, 10, 42161, 137, 56),
+ * Poseidon HTLC calls (`poseidon` / `poseidon_erc20`) MUST target the exact pinned deployment address.
+ */
+function enforcePinnedMainnetContract(chainId, contractAddr, kind) {
+  if (!isMainnetChain(chainId) || !isPoseidonKind(kind)) return;
+  try {
+    assertPinnedMainnetContract(chainId, contractAddr, kind);
+  } catch (e) {
+    throw new UserError(`${e.message}; refusing`);
+  }
 }
 /** Fee cap used for balance headroom checks: explicit cap from `fees`, else node suggestion. */
 async function effectiveFeeCap(provider, fees, chain = null) {
@@ -3589,6 +3602,7 @@ function bindSwap(args, want) {
   }
   merged.chainId = agree("--chain-id", args.chainId, sw.chainId.toString(), sameUint);
   merged.contract = agree("--contract", args.contract, sw.contract, sameAddr);
+  enforcePinnedMainnetContract(sw.chainId, merged.contract, kind);
   // REVIEW-3 F1: the file must pin the code of this repo's artifact; a given --code-hash must agree with the file (and so with the artifact).
   if (sw.codeHash === null) throw new UserError(`--swap ${sw.file}: the file pins no code_hash; refusing`);
   const acceptedHashes = acceptedArtifactCodeHashes(kind, sw.chainId);
@@ -3705,6 +3719,7 @@ async function verifyTarget(provider, args, contractAddr) {
     throw new UserError(`chain id mismatch: --chain-id is ${want.chainId} but the RPC endpoint reports ${actual}; refusing`);
   }
   await assertAllowedChain(provider, args);
+  enforcePinnedMainnetContract(actual, contractAddr, kindOf(args));
   const code = await provider.getCode(contractAddr);
   if (code === "0x") throw new UserError(`no contract code at ${contractAddr} on chain ${actual}; refusing`);
   const codeHash = ethers.keccak256(code);

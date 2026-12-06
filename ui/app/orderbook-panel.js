@@ -26,6 +26,8 @@
   const ASSET_DECIMALS = Object.freeze({
     NOID: 6,
     ETH: 18,
+    POL: 18,
+    BNB: 18,
     USDT: 6,
     USDC: 6,
     SOL: 9,
@@ -40,7 +42,14 @@
     return Boolean(r && r.NoidRelease && r.NoidRelease.BTC_UI_ENABLED === true);
   }
 
-  /** USDT on Solana is shown only when the release says so (v0.4.0 offers SOL and USDC there). Ethereum keeps ETH, USDT and USDC. */
+  /** Multi-EVM L2/sidechain choices (Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain) are shown when enabled by release-scope.js. */
+  function evmL2UiEnabled() {
+    const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
+    const rel = r && (r.NoidRelease || r.NO1D_RELEASE_SCOPE);
+    return Boolean(rel && rel.EVM_L2_UI_ENABLED === true);
+  }
+
+  /** USDT on Solana is shown only when the release says so (v0.5.0 offers SOL and USDC there). Ethereum keeps ETH, USDT and USDC. */
   function solUsdtUiEnabled() {
     const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
     return Boolean(r && r.NoidRelease && r.NoidRelease.SOL_USDT_UI_ENABLED === true);
@@ -60,12 +69,15 @@
     return Boolean(o && typeof o === "object" && (o.chain === "btc" || String(o.asset || "").toUpperCase() === "BTC"));
   }
 
+  const EVM_L2_CHAINS = Object.freeze(["base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const EVM_CHAINS = new Set(["eth", ...EVM_L2_CHAINS]);
+
   const CHAIN_LABELS = Object.freeze({
     eth: "Ethereum",
     base: "Base",
     optimism: "Optimism",
-    arbitrum: "Arbitrum",
-    polygon: "Polygon",
+    arbitrum: "Arbitrum One",
+    polygon: "Polygon PoS",
     bsc: "BNB Smart Chain",
     sol: "Solana",
     btc: "Bitcoin",
@@ -96,16 +108,31 @@
 
   const CHAIN_NETWORKS = Object.freeze({
     eth: Object.freeze(["mainnet", "sepolia"]),
+    base: Object.freeze(["mainnet", "sepolia"]),
+    optimism: Object.freeze(["mainnet", "sepolia"]),
+    arbitrum: Object.freeze(["mainnet", "sepolia"]),
+    polygon: Object.freeze(["mainnet", "amoy"]),
+    bsc: Object.freeze(["mainnet", "testnet"]),
     sol: Object.freeze(["mainnet", "devnet", "localnet"]),
     btc: Object.freeze(["signet", "regtest", "mainnet"]),
   });
 
-  const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "devnet", "localnet", "signet", "regtest"]);
-  const ALL_ASSETS = Object.freeze(["ETH", "USDT", "USDC", "SOL", "BTC"]);
+  const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "amoy", "testnet", "devnet", "localnet", "signet", "regtest"]);
+  const ALL_ASSETS = Object.freeze(["ETH", "POL", "BNB", "USDT", "USDC", "SOL", "BTC"]);
 
   const NETWORK_ASSETS = Object.freeze({
     "eth:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
     "eth:sepolia": Object.freeze(["ETH", "USDT", "USDC"]),
+    "base:mainnet": Object.freeze(["ETH", "USDC"]),
+    "base:sepolia": Object.freeze(["ETH", "USDC"]),
+    "optimism:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
+    "optimism:sepolia": Object.freeze(["ETH", "USDC"]),
+    "arbitrum:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
+    "arbitrum:sepolia": Object.freeze(["ETH", "USDC"]),
+    "polygon:mainnet": Object.freeze(["POL", "USDT", "USDC"]),
+    "polygon:amoy": Object.freeze(["POL", "USDC"]),
+    "bsc:mainnet": Object.freeze(["BNB", "USDT", "USDC"]),
+    "bsc:testnet": Object.freeze(["BNB"]),
     "sol:mainnet": Object.freeze(["SOL", "USDT", "USDC"]),
     "sol:devnet": Object.freeze(["SOL", "USDC"]),
     "sol:localnet": Object.freeze(["SOL", "USDC"]),
@@ -127,6 +154,26 @@
     USDT: "Tether controls USDT and retains blacklist/freeze authority over token balances.",
     USDC: "Circle controls USDC and retains blacklist/freeze authority over token balances.",
   });
+
+  function isBscStablecoin(chain, asset) {
+    const c = String(chain || "").toLowerCase();
+    const a = String(asset || "").toUpperCase();
+    return c === "bsc" && (a === "USDT" || a === "USDC");
+  }
+
+  function issuerFreezeLabelFor(chain, asset) {
+    const a = String(asset || "").toUpperCase();
+    if (isBscStablecoin(chain, a)) return "Binance-Peg custody risk";
+    return Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_LABEL, a) ? ISSUER_FREEZE_LABEL[a] : null;
+  }
+
+  function issuerFreezeDetailFor(chain, asset) {
+    const a = String(asset || "").toUpperCase();
+    if (isBscStablecoin(chain, a)) {
+      return `${a} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.`;
+    }
+    return Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, a) ? ISSUER_FREEZE_DETAIL[a] : null;
+  }
 
   const MAX_DEC_INT_DIGITS = 24;
   const DEC_RE = /^(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
@@ -490,8 +537,15 @@
   }
 
   function isAssetDisallowedForChain(chain, asset) {
-    if (chain === "btc") return asset !== "BTC";
-    if (asset === "BTC") return chain !== "btc";
+    const c = String(chain || "").toLowerCase();
+    const a = String(asset || "").toUpperCase();
+    if (c === "btc") return a !== "BTC";
+    if (a === "BTC") return c !== "btc";
+    if (c === "sol") return a !== "SOL" && a !== "USDT" && a !== "USDC";
+    if (c === "base") return a !== "ETH" && a !== "USDC";
+    if (c === "eth" || c === "optimism" || c === "arbitrum") return a !== "ETH" && a !== "USDT" && a !== "USDC";
+    if (c === "polygon") return a !== "POL" && a !== "USDT" && a !== "USDC";
+    if (c === "bsc") return a !== "BNB" && a !== "USDT" && a !== "USDC";
     return false;
   }
 
@@ -506,7 +560,10 @@
       return NETWORK_ASSETS[key];
     }
     if (chain === "btc") return ["BTC"];
-    return chain === "sol" ? ["SOL", "USDC"] : ["ETH", "USDC"];
+    if (chain === "sol") return ["SOL", "USDC"];
+    if (chain === "polygon") return ["POL", "USDC"];
+    if (chain === "bsc") return ["BNB", "USDT", "USDC"];
+    return ["ETH", "USDC"];
   }
 
   function filterNetworkOptionsFor(chain) {
@@ -526,17 +583,32 @@
         ["mainnet", "mainnet", SOL_MAINNET_LOCKED],
       ];
     }
-    if (chain === "eth") {
+    if (chain === "eth" || chain === "base" || chain === "optimism" || chain === "arbitrum") {
       return [
         ["", "All"],
         ["mainnet", "mainnet"],
         ["sepolia", "sepolia"],
       ];
     }
+    if (chain === "polygon") {
+      return [
+        ["", "All"],
+        ["mainnet", "mainnet"],
+        ["amoy", "amoy"],
+      ];
+    }
+    if (chain === "bsc") {
+      return [
+        ["", "All"],
+        ["mainnet", "mainnet"],
+        ["testnet", "testnet"],
+      ];
+    }
     return [
       ["", "All"],
       ["mainnet", "mainnet"],
       ["sepolia", "sepolia"],
+      ...(evmL2UiEnabled() ? [["amoy", "amoy"], ["testnet", "testnet"]] : []),
       ["devnet", "devnet"],
       ["localnet", "localnet"],
       ...(btcUiEnabled() ? [["signet", "BTC (Signet)"], ["regtest", "BTC (Regtest)"]] : []),
@@ -545,11 +617,36 @@
 
   function filterAssetOptionsFor(chain) {
     if (chain === "btc") return [["", "All"], ["BTC", "BTC"]];
-    // in the release the dollar coin comes first: one price in dollars is read the same on both chains
-    if (chain === "eth") return testNetworksHidden() ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"], ["USDT", "USDT"]] : [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
-    if (chain === "sol") return testNetworksHidden() ? [["", "All"], ["USDC", "USDC"], ["SOL", "SOL"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])] : [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
+    // in the release the dollar coin comes first: one price in dollars is read the same on all chains
+    if (chain === "eth" || chain === "optimism" || chain === "arbitrum") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"], ["USDT", "USDT"]]
+        : [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    }
+    if (chain === "base") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"]]
+        : [["", "All"], ["ETH", "ETH"], ["USDC", "USDC"]];
+    }
+    if (chain === "polygon") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["POL", "POL"], ["USDT", "USDT"]]
+        : [["", "All"], ["POL", "POL"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    }
+    if (chain === "bsc") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["BNB", "BNB"], ["USDT", "USDT"]]
+        : [["", "All"], ["BNB", "BNB"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    }
+    if (chain === "sol") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["SOL", "SOL"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])]
+        : [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
+    }
     // all chains: in the release the dollar coin is listed first, the way it is on each chain
-    const all = ALL_ASSETS.filter((a) => a !== "BTC" || btcUiEnabled());
+    const all = ALL_ASSETS.filter(
+      (a) => (a !== "BTC" || btcUiEnabled()) && ((a !== "POL" && a !== "BNB") || evmL2UiEnabled()),
+    );
     return [["", "All"], ...(testNetworksHidden() ? [...all.filter((a) => a === "USDC"), ...all.filter((a) => a !== "USDC")] : all).map((a) => [a, a])];
   }
 
@@ -760,7 +857,7 @@
       const orderId = safeText(active.d || active.order_id || "", 64);
       if (!orderId) return;
       const asset = safeText(active.asset || "", 16).toUpperCase();
-      const quoteDec = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, asset) ? ASSET_DECIMALS[asset] : 6;
+      const quoteDec = quoteDecimalsFor(active.chain, asset) || 6;
       const rawStatus = safeText(active.status || "open", 24);
       let status;
       if (rawStatus === "closed" && (active.pending === true || active.published_status !== "closed")) {
@@ -798,7 +895,7 @@
         state.form.maker_noid = defaults.noid;
       }
       if (!state.form.maker_quote_addr) {
-        if (state.form.chain === "eth" && typeof defaults.eth === "string" && defaults.eth) {
+        if (EVM_CHAINS.has(state.form.chain) && typeof defaults.eth === "string" && defaults.eth) {
           state.form.maker_quote_addr = defaults.eth;
         } else if (state.form.chain === "sol" && typeof defaults.sol === "string" && defaults.sol) {
           state.form.maker_quote_addr = defaults.sol;
@@ -875,6 +972,13 @@
     async function takeOffer(order, inviteCode) {
       if (order && order.side === "sell-noid") {
         state.error = "Direct one-click take is only available for Sell NOID offers (maker buying NOID). Copy the invitation or start a new swap for a Buy NOID offer.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      if (order && order.chain && order.asset && isAssetDisallowedForChain(order.chain, order.asset)) {
+        const cKey = safeText(order.chain, 16).toLowerCase();
+        const aKey = safeText(order.asset, 16).toUpperCase();
+        state.error = `${aKey} is not supported on ${CHAIN_LABELS[cKey] || cKey}.`;
         render();
         return { ok: false, error: state.error };
       }
@@ -984,6 +1088,12 @@
         render();
         return { ok: false, error: state.error };
       }
+      if (order.asset && isAssetDisallowedForChain(chain, order.asset)) {
+        const aKey = safeText(order.asset, 16).toUpperCase();
+        state.error = `${aKey} is not supported on ${CHAIN_LABELS[chain] || chain}.`;
+        render();
+        return { ok: false, error: state.error };
+      }
       const cap = validHandover(order);
       const code = safeText(inviteCode, 2048);
       if (!cap || !code) {
@@ -1029,7 +1139,7 @@
         bobSender: orderMakerQuote,
         programOrContract: fallbackContract,
         programLabel: orderIsSol ? "Verified program" : "Verified contract",
-        freezeWarning: Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, asset) ? ISSUER_FREEZE_DETAIL[asset] : null,
+        freezeWarning: issuerFreezeDetailFor(chain, asset),
         verified: false,
         mainnetBlocked: false,
         loading: Boolean(fetchFn),
@@ -1099,7 +1209,7 @@
           }
           rev.freezeWarning =
             safeText(res.freezeWarning || f.freeze_warning || "", 240) ||
-            (Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, rev.asset) ? ISSUER_FREEZE_DETAIL[rev.asset] : null);
+            issuerFreezeDetailFor(rev.chain, rev.asset);
           rev.mainnetBlocked = res.mainnetBlocked === true;
         } else {
           const prof = safeText(f.profile || "", 32).toLowerCase();
@@ -1129,9 +1239,7 @@
               rev.parseError = "Invitation network does not match this offer listing — refusing automatic handshake.";
             }
           }
-          rev.freezeWarning = Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, rev.asset)
-            ? ISSUER_FREEZE_DETAIL[rev.asset]
-            : null;
+          rev.freezeWarning = issuerFreezeDetailFor(rev.chain, rev.asset);
           rev.mainnetBlocked = false;
         }
         const noidMismatch = Boolean(orderMakerNoid && rev.bobNoid && orderMakerNoid !== rev.bobNoid);
@@ -1428,7 +1536,9 @@
           error:
             f.chain === "btc"
               ? `Only BTC is supported on Bitcoin, not ${f.asset}.`
-              : `BTC is only supported on chain "btc", not ${f.chain}.`,
+              : f.asset === "BTC"
+                ? `BTC is only supported on chain "btc", not ${f.chain}.`
+                : `${f.asset} is not supported on ${CHAIN_LABELS[f.chain] || f.chain}.`,
         };
       }
       if (isUsdtDisallowed(f.chain, f.network, f.asset)) {
@@ -1437,12 +1547,19 @@
           error: `USDT is mainnet-only and cannot be posted on ${f.chain}/${f.network}.`,
         };
       }
+      const allowedNetAssets = rawAssetsFor(f.chain, f.network);
+      if (!allowedNetAssets.includes(String(f.asset || "").toUpperCase())) {
+        return {
+          ok: false,
+          error: `${f.asset} is not supported on ${f.chain}/${f.network}.`,
+        };
+      }
       const noidRes = decimalToBaseUnits(f.noid_amount, ASSET_DECIMALS.NOID);
       if (!noidRes.ok) {
         return { ok: false, error: `NOID amount: ${noidRes.error}` };
       }
-      const quoteDecimals = ASSET_DECIMALS[f.asset];
-      if (quoteDecimals === undefined) {
+      const quoteDecimals = quoteDecimalsFor(f.chain, f.asset);
+      if (quoteDecimals === null) {
         return { ok: false, error: "Unsupported quote asset selected." };
       }
       const quoteRes = decimalToBaseUnits(f.quote_amount, quoteDecimals);
@@ -1462,7 +1579,9 @@
               ? "Your Solana address (Base58) is required."
               : f.chain === "btc"
                 ? "Your Bitcoin compressed pubkey (02/03...) or Bech32 address (tb1...) is required."
-                : "Your Ethereum address (0x...) is required.",
+                : f.chain === "eth"
+                  ? "Your Ethereum address (0x...) is required."
+                  : `Your ${CHAIN_LABELS[f.chain] || "EVM"} address (0x...) is required.`,
         };
       }
       const noteText = safeText(f.note, 120);
@@ -1773,7 +1892,7 @@
           const qChain = safeText(q.chain, 16);
           const qNet = safeText(q.network, 16);
           const qAsset = safeText(q.asset, 16).toUpperCase();
-          const qDec = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, qAsset) ? ASSET_DECIMALS[qAsset] : null;
+          const qDec = quoteDecimalsFor(qChain, qAsset);
           const qNoidDisplay =
             q.noid_display || q.noid_amount
               ? safeText(q.noid_display || q.noid_amount, 48)
@@ -1931,6 +2050,7 @@
           [
             ["", "All"],
             ["eth", "Ethereum"],
+            ...(evmL2UiEnabled() ? EVM_L2_CHAINS.map((c) => [c, CHAIN_LABELS[c]]) : []),
             ["sol", "Solana"],
             ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
           ],
@@ -2049,10 +2169,9 @@
       const chain = safeText(order.chain || "", 16);
       const network = safeText(order.network || "", 16);
       const asset = safeText(order.asset || "", 16).toUpperCase();
-      const freezeNotice = Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_LABEL, asset)
-        ? ISSUER_FREEZE_LABEL[asset]
-        : null;
-      const quoteDecimals = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, asset) ? ASSET_DECIMALS[asset] : null;
+      const freezeNotice = issuerFreezeLabelFor(chain, asset);
+      const freezeDetail = issuerFreezeDetailFor(chain, asset);
+      const quoteDecimals = quoteDecimalsFor(chain, asset);
       const noidDisplay =
         order.noid_display || order.noid_amount
           ? safeText(order.noid_display || order.noid_amount, 48)
@@ -2105,7 +2224,7 @@
                 title: "Supports automatic encrypted file handover over fixed relays",
               })
             : null,
-          freezeNotice ? el("span", { class: "ob-freeze-chip", text: freezeNotice, title: ISSUER_FREEZE_DETAIL[asset] }) : null,
+          freezeNotice ? el("span", { class: "ob-freeze-chip", text: freezeNotice, title: freezeDetail || freezeNotice }) : null,
           order.off_market === true ? el("span", { class: "ob-badge warn", text: "Off-market" }) : null,
           order.partial_fill === true ? el("span", { class: "ob-badge", text: "Partial" }) : null,
         ),
@@ -2287,7 +2406,8 @@
       const solLocked = isSolMainnet(f.chain, f.network);
       const btcLocked = isBtcMainnet(f.chain, f.network) && !BTC_MAINNET_ENABLED;
       const mainnetLocked = solLocked || btcLocked;
-      const quoteDecimals = ASSET_DECIMALS[f.asset] || 6;
+      const qDecResolved = quoteDecimalsFor(f.chain, f.asset);
+      const quoteDecimals = qDecResolved !== null ? qDecResolved : 6;
 
       const makeFieldSelect = (id, label, options, value, onChange) => {
         const sel = el(
@@ -2336,10 +2456,8 @@
       if (state.preview && state.preview.data) {
         const pv = state.preview.data;
         const warnings = Array.isArray(pv.warnings) ? pv.warnings.map((w) => safeText(w, 240)).filter(Boolean) : [];
-        const freezeWarning =
-          warnings.length === 0 && Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, pv.asset)
-            ? [ISSUER_FREEZE_DETAIL[pv.asset]]
-            : warnings;
+        const fallbackFreeze = issuerFreezeDetailFor(pv.chain, pv.asset);
+        const freezeWarning = warnings.length === 0 && fallbackFreeze ? [fallbackFreeze] : warnings;
 
         const dl = el(
           "dl",
@@ -2435,6 +2553,7 @@
           "Chain",
           [
             ["eth", "Ethereum"],
+            ...(evmL2UiEnabled() ? EVM_L2_CHAINS.map((c) => [c, CHAIN_LABELS[c]]) : []),
             ["sol", "Solana"],
             ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
           ],
@@ -2484,7 +2603,7 @@
           "ob-post-quote",
           `${f.asset} amount`,
           f.quote_amount,
-          f.asset === "ETH" || f.asset === "BTC" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
+          f.asset === "ETH" || f.asset === "BTC" || f.asset === "BNB" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
           f.asset === "BTC"
             ? "Up to 8 decimal places."
             : `Up to ${quoteDecimals} decimal places.`,
@@ -2510,14 +2629,18 @@
             ? "Your Solana address"
             : f.chain === "btc"
               ? "Your Bitcoin pubkey or Bech32 address"
-              : "Your Ethereum address",
+              : f.chain === "eth"
+                ? "Your Ethereum address"
+                : `Your ${CHAIN_LABELS[f.chain] || "EVM"} address`,
           f.maker_quote_addr,
           f.chain === "sol" ? "Base58 pubkey" : f.chain === "btc" ? "02... or tb1..." : "0x...",
           f.chain === "sol"
             ? "Public Solana Ed25519 address (never a secret)."
             : f.chain === "btc"
               ? "66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address (tb1.../bcrt1...; never a secret)."
-              : "Your Ethereum address. It is public; it is never a secret.",
+              : f.chain === "eth"
+                ? "Your Ethereum address. It is public; it is never a secret."
+                : `Your ${CHAIN_LABELS[f.chain] || "EVM"} (0x...) address. It is public; it is never a secret.`,
           (v) => {
             f.maker_quote_addr = v;
           },
@@ -2550,11 +2673,11 @@
               text: "Bitcoin Mainnet is disabled (fail-closed: BTC_MAINNET_ENABLED = false). Posting on btc/mainnet is disabled.",
             })
           : null,
-        Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, f.asset) && !mainnetLocked
+        issuerFreezeDetailFor(f.chain, f.asset) && !mainnetLocked
           ? el("p", {
               class: "ob-notice ob-span-2",
               role: "note",
-              text: ISSUER_FREEZE_DETAIL[f.asset],
+              text: issuerFreezeDetailFor(f.chain, f.asset),
             })
           : null,
         state.formError
@@ -2982,6 +3105,10 @@
         if (state.filters.chain === "btc") state.filters.chain = "";
         if (state.form.chain === "btc") state.form.chain = "eth";
       }
+      if (!evmL2UiEnabled()) {
+        if (EVM_L2_CHAINS.includes(state.filters.chain)) state.filters.chain = "";
+        if (EVM_L2_CHAINS.includes(state.form.chain)) state.form.chain = "eth";
+      }
       clearNode(root);
       const snap = state.snapshot;
 
@@ -3140,9 +3267,15 @@
   return {
     ASSET_DECIMALS,
     BTC_MAINNET_ENABLED,
+    CHAIN_LABELS,
     CHAIN_NETWORKS,
+    ALL_NETWORKS,
+    ALL_ASSETS,
     NETWORK_ASSETS,
     ISSUER_FREEZE_LABEL,
+    quoteDecimalsFor,
+    issuerFreezeLabelFor,
+    issuerFreezeDetailFor,
     safeText,
     validHandover,
     formatCheckLine,

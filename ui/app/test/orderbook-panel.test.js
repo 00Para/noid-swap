@@ -1489,14 +1489,15 @@ test("11b. [v0.4.0 release scope] Bitcoin is hidden from the Orderbook: no Bitco
     assert.equal(root.querySelectorAll(".ob-badge.asset-btc").length, 0);
     assert.equal(handoffs.length, 0);
 
-    // filter bar: Ethereum + Solana only; the all-chains network and asset lists carry nothing of Bitcoin
-    assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
+    // filter bar: v0.5.0 release scope enables Multi-EVM L2/sidechains (EVM_L2_UI_ENABLED: true) while hiding Bitcoin (BTC_UI_ENABLED: false)
+    assert.equal(globalThis.NoidRelease.EVM_L2_UI_ENABLED, true);
+    assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]);
     assert.equal(root.querySelector("#ob-filter-network"), null, "the release shows mainnet only, so there is no Network filter");
     assert.equal(root.querySelector("#ob-filter-asset").children.map((o) => o.value).includes("BTC"), false);
 
-    // Post Offer drawer: Ethereum + Solana only
+    // Post Offer drawer: Multi-EVM + Solana, no Bitcoin
     await root.querySelector("#ob-post-toggle").click();
-    assert.deepEqual(root.querySelector("#ob-post-chain").children.map((o) => o.value), ["eth", "sol"]);
+    assert.deepEqual(root.querySelector("#ob-post-chain").children.map((o) => o.value), ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]);
 
     // a stale Bitcoin filter / form chain can never survive a render
     panel.state.filters.chain = "btc";
@@ -1504,7 +1505,7 @@ test("11b. [v0.4.0 release scope] Bitcoin is hidden from the Orderbook: no Bitco
     panel.render();
     assert.equal(panel.state.filters.chain, "");
     assert.equal(panel.state.form.chain, "eth");
-    assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
+    assert.deepEqual(root.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]);
   } finally {
     if (prev === undefined) delete globalThis.NoidRelease;
     else globalThis.NoidRelease = prev;
@@ -2114,4 +2115,438 @@ test("15. Track 3 audit regressions (H-4, H-2, L-5): multi-EVM chain/network fai
   await root.querySelector("#ob-handover-confirm-btn").click();
   assert.equal(takeBodies.length, 1);
   assert.equal(takeBodies[0].sol_payout, ALICE_SOL);
+});
+
+test("16. [C-1] BSC 18-decimal USDT and USDC in preview payload, maker quotes view, order rows, and post drawer hint", async () => {
+  const prev = globalThis.NoidRelease;
+  globalThis.NoidRelease = Object.freeze({
+    BTC_UI_ENABLED: false,
+    EVM_L2_UI_ENABLED: true,
+    SOL_USDT_UI_ENABLED: false,
+    TEST_NETWORKS_HIDDEN: false,
+  });
+  try {
+    assert.equal(Panel.quoteDecimalsFor("bsc", "USDT"), 18);
+    assert.equal(Panel.quoteDecimalsFor("bsc", "USDC"), 18);
+    assert.equal(Panel.quoteDecimalsFor("bsc", "BNB"), 18);
+    assert.equal(Panel.quoteDecimalsFor("polygon", "POL"), 18);
+    assert.equal(Panel.quoteDecimalsFor("eth", "USDT"), 6);
+    assert.equal(Panel.quoteDecimalsFor("base", "USDC"), 6);
+
+    const doc = makeDoc();
+    const root = doc.createElement("section");
+    root.setAttribute("id", "ob-root");
+    const previewBodies = [];
+
+    const bscRowUsdt = {
+      id: "1".repeat(64),
+      d: "a".repeat(32),
+      side: "buy-noid",
+      chain: "bsc",
+      network: "mainnet",
+      asset: "USDT",
+      noid_micro: "10000000",
+      quote_units: "100000000000000000000", // 100 USDT at 18 decimals (NOT 100000000000000 at 6 decimals!)
+      price_display: "10",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: ETH_BOB_CHECK,
+      source: "board",
+      expires_in_s: 600,
+    };
+    const bscRowUsdc = {
+      id: "2".repeat(64),
+      d: "b".repeat(32),
+      side: "sell-noid",
+      chain: "bsc",
+      network: "mainnet",
+      asset: "USDC",
+      noid_micro: "5000000",
+      quote_units: "25500000000000000000", // 25.5 USDC at 18 decimals
+      price_display: "5.1",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: ETH_BOB_CHECK,
+      source: "board",
+      expires_in_s: 600,
+    };
+    const snapshot = {
+      ok: true,
+      view: {
+        pair: null,
+        warnings: [],
+        sides: { bids: [bscRowUsdt], asks: [bscRowUsdc] },
+      },
+      maker: {
+        mode: "live",
+        simulated: false,
+        halted: false,
+        stale: false,
+        quotes: [
+          {
+            quote_id: "q-bsc-usdt",
+            side: "buy-noid",
+            chain: "bsc",
+            network: "mainnet",
+            asset: "USDT",
+            noid_micro: "10000000",
+            quote_units: "100000000000000000000", // 100 USDT (18 dec)
+            price_display: "10",
+          },
+          {
+            quote_id: "q-bsc-usdc",
+            side: "sell-noid",
+            chain: "bsc",
+            network: "mainnet",
+            asset: "USDC",
+            noid_micro: "5000000",
+            quote_units: "25500000000000000000", // 25.5 USDC (18 dec)
+            price_display: "5.1",
+          },
+        ],
+        withdraw_quote_ids: [],
+        halt_reasons: [],
+      },
+    };
+
+    const panel = Panel.createPanel({
+      doc,
+      root,
+      token: "tok-c1",
+      fetchFn: async (url, init = {}) => {
+        if (url.startsWith("/api/orderbook/snapshot")) {
+          return { ok: true, status: 200, json: async () => snapshot };
+        }
+        if (url === "/api/orderbook/preview") {
+          const body = JSON.parse(init.body);
+          previewBodies.push(body);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              preview: {
+                side: body.side,
+                chain: body.chain,
+                network: body.network,
+                asset: body.asset,
+                noid_amount: "10",
+                quote_amount: "100",
+                noid_micro: body.noid_micro,
+                quote_units: body.quote_units,
+                price_per_noid: "10",
+                digest: "d".repeat(32),
+                pow_bits: 18,
+                warnings: [],
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+      },
+    });
+    await panel.refresh();
+
+    // 1. renderOrderRow formats 18-dec BSC USDT/USDC accurately (100 and 25.5, never 100000000000000)
+    const bidRow = root.all((n) => n.tag === "tr" && n.dataset && n.dataset.orderId === "a".repeat(32))[0];
+    const askRow = root.all((n) => n.tag === "tr" && n.dataset && n.dataset.orderId === "b".repeat(32))[0];
+    assert.ok(bidRow && askRow);
+    const bidText = squash(textOf(bidRow));
+    const askText = squash(textOf(askRow));
+    assert.match(bidText, /\b100 USDT\b/);
+    assert.doesNotMatch(bidText, /100000000000000/);
+    assert.match(askText, /\b25\.5 USDC\b/);
+    assert.doesNotMatch(askText, /25500000000000/);
+
+    // 2. Maker quotes view formats 18-dec BSC USDT/USDC accurately
+    const qUsdtRow = root.all((n) => n.tag === "tr" && n.dataset && n.dataset.quoteId === "q-bsc-usdt")[0];
+    const qUsdcRow = root.all((n) => n.tag === "tr" && n.dataset && n.dataset.quoteId === "q-bsc-usdc")[0];
+    assert.ok(qUsdtRow && qUsdcRow);
+    assert.match(squash(textOf(qUsdtRow)), /\b100 USDT\b/);
+    assert.doesNotMatch(squash(textOf(qUsdtRow)), /100000000000000/);
+    assert.match(squash(textOf(qUsdcRow)), /\b25\.5 USDC\b/);
+    assert.doesNotMatch(squash(textOf(qUsdcRow)), /25500000000000/);
+
+    // 3. renderPostDrawer shows 18 decimal places hint on BSC USDT and BSC USDC
+    await root.querySelector("#ob-post-toggle").click();
+    const postChain = root.querySelector("#ob-post-chain");
+    postChain.value = "bsc";
+    await postChain.fire("change");
+    const postAsset = root.querySelector("#ob-post-asset");
+    postAsset.value = "USDT";
+    await postAsset.fire("change");
+    const drawerTextUsdt = squash(textOf(root.querySelector("#ob-drawer")));
+    assert.match(drawerTextUsdt, /Up to 18 decimal places\./);
+
+    // 4. buildValidatedOrderRequest / previewOffer serializes 100 BSC USDT -> 100000000000000000000 (18 decimals, NOT 100000000!)
+    panel.state.form.noid_amount = "10";
+    panel.state.form.quote_amount = "100";
+    panel.state.form.maker_noid = BOB_NOID;
+    panel.state.form.maker_quote_addr = ETH_BOB_CHECK;
+    const prevUsdt = await panel.previewOffer();
+    assert.equal(prevUsdt.ok, true);
+    assert.equal(previewBodies[0].chain, "bsc");
+    assert.equal(previewBodies[0].asset, "USDT");
+    assert.equal(previewBodies[0].quote_units, "100000000000000000000");
+
+    // 18-decimal fractional BSC USDC also parses exact BigInt without rejecting >6 decimals
+    root.querySelector("#ob-post-asset").value = "USDC";
+    await root.querySelector("#ob-post-asset").fire("change");
+    assert.match(squash(textOf(root.querySelector("#ob-drawer"))), /Up to 18 decimal places\./);
+    panel.state.form.noid_amount = "10";
+    panel.state.form.quote_amount = "100.123456789012345678";
+    panel.state.form.maker_noid = BOB_NOID;
+    panel.state.form.maker_quote_addr = ETH_BOB_CHECK;
+    const prevUsdc = await panel.previewOffer();
+    assert.equal(prevUsdc.ok, true);
+    assert.equal(previewBodies[1].chain, "bsc");
+    assert.equal(previewBodies[1].asset, "USDC");
+    assert.equal(previewBodies[1].quote_units, "100123456789012345678");
+
+    // Contrast: Ethereum USDT still uses 6 decimals (100 USDT -> 100000000)
+    root.querySelector("#ob-post-chain").value = "eth";
+    await root.querySelector("#ob-post-chain").fire("change");
+    root.querySelector("#ob-post-asset").value = "USDT";
+    await root.querySelector("#ob-post-asset").fire("change");
+    assert.match(squash(textOf(root.querySelector("#ob-drawer"))), /Up to 6 decimal places\./);
+    panel.state.form.quote_amount = "100";
+    const prevEth = await panel.previewOffer();
+    assert.equal(prevEth.ok, true);
+    assert.equal(previewBodies[2].chain, "eth");
+    assert.equal(previewBodies[2].asset, "USDT");
+    assert.equal(previewBodies[2].quote_units, "100000000");
+  } finally {
+    if (prev === undefined) delete globalThis.NoidRelease;
+    else globalThis.NoidRelease = prev;
+  }
+});
+
+test("17. [H-3] Multi-EVM chains gated on EVM_L2_UI_ENABLED, Base omits USDT, POL/BNB supported, and BSC USDT/USDC show Binance-Peg custody advisory", async () => {
+  const prev = globalThis.NoidRelease;
+  try {
+    // 1. When EVM_L2_UI_ENABLED is false: L2 chains hidden in filters & post drawer, stale L2 selection resets
+    globalThis.NoidRelease = Object.freeze({
+      BTC_UI_ENABLED: false,
+      EVM_L2_UI_ENABLED: false,
+      SOL_USDT_UI_ENABLED: false,
+      TEST_NETWORKS_HIDDEN: true,
+    });
+    const docOff = makeDoc();
+    const rootOff = docOff.createElement("section");
+    rootOff.setAttribute("id", "ob-root");
+    const panelOff = Panel.createPanel({ doc: docOff, root: rootOff });
+    panelOff.state.filters.chain = "bsc";
+    panelOff.state.form.chain = "polygon";
+    panelOff.render();
+    assert.equal(panelOff.state.filters.chain, "");
+    assert.equal(panelOff.state.form.chain, "eth");
+    assert.deepEqual(rootOff.querySelector("#ob-filter-chain").children.map((o) => o.value), ["", "eth", "sol"]);
+    assert.equal(rootOff.querySelector("#ob-filter-asset").children.map((o) => o.value).includes("POL"), false);
+    assert.equal(rootOff.querySelector("#ob-filter-asset").children.map((o) => o.value).includes("BNB"), false);
+    await rootOff.querySelector("#ob-post-toggle").click();
+    assert.deepEqual(rootOff.querySelector("#ob-post-chain").children.map((o) => o.value), ["eth", "sol"]);
+
+    // 2. When EVM_L2_UI_ENABLED is true: Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain appear with exact labels & assets
+    globalThis.NoidRelease = Object.freeze({
+      BTC_UI_ENABLED: false,
+      EVM_L2_UI_ENABLED: true,
+      SOL_USDT_UI_ENABLED: false,
+      TEST_NETWORKS_HIDDEN: true,
+    });
+    const doc = makeDoc();
+    const root = doc.createElement("section");
+    root.setAttribute("id", "ob-root");
+    const bscBid = {
+      id: "3".repeat(64),
+      d: "c".repeat(32),
+      side: "buy-noid",
+      chain: "bsc",
+      network: "mainnet",
+      asset: "USDT",
+      noid_micro: "10000000",
+      quote_units: "100000000000000000000",
+      price_display: "10",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: ETH_BOB_CHECK,
+      source: "board",
+      expires_in_s: 600,
+      invite: "no1dinv1:BSC_USDT_INVITE",
+      handover: { v: 1, pub: "e".repeat(64) },
+    };
+    const ethBid = {
+      id: "4".repeat(64),
+      d: "d".repeat(32),
+      side: "buy-noid",
+      chain: "eth",
+      network: "mainnet",
+      asset: "USDT",
+      noid_micro: "10000000",
+      quote_units: "100000000",
+      price_display: "10",
+      maker_noid: BOB_NOID,
+      maker_quote_addr: ETH_BOB_CHECK,
+      source: "board",
+      expires_in_s: 600,
+    };
+    const panel = Panel.createPanel({
+      doc,
+      root,
+      token: "tok-h3",
+      onTakeOffer: async () => ({ ok: true }),
+      fetchFn: async (url) => {
+        if (url.startsWith("/api/orderbook/snapshot")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, view: { warnings: [], sides: { bids: [bscBid, ethBid], asks: [] } } }) };
+        }
+        if (url === "/api/invitation/parse") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              fields: {
+                v: 2,
+                profile: "bsc",
+                contract: PINNED_ERC20_CONTRACT.bsc,
+                eth_asset: "USDT",
+                token_amount: "100",
+                noid_amount: "10",
+                bob_noid: BOB_NOID,
+                bob_eth: ETH_BOB_CHECK,
+              },
+            }),
+          };
+        }
+        if (url === "/api/orderbook/preview") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              preview: {
+                side: "buy-noid",
+                chain: "bsc",
+                network: "mainnet",
+                asset: "USDC",
+                noid_amount: "10",
+                quote_amount: "100",
+                noid_micro: "10000000",
+                quote_units: "100000000000000000000",
+                price_per_noid: "10",
+                digest: "f".repeat(32),
+                pow_bits: 18,
+                warnings: [],
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+      },
+    });
+    await panel.refresh();
+
+    // Filter chain labels & ordering
+    const filterChainOpts = root.querySelector("#ob-filter-chain").children.map((o) => [o.value, textOf(o)]);
+    assert.deepEqual(filterChainOpts, [
+      ["", "All"],
+      ["eth", "Ethereum"],
+      ["base", "Base"],
+      ["optimism", "Optimism"],
+      ["arbitrum", "Arbitrum One"],
+      ["polygon", "Polygon PoS"],
+      ["bsc", "BNB Smart Chain"],
+      ["sol", "Solana"],
+    ]);
+
+    // All-assets filter includes POL & BNB, excludes BTC
+    const allAssetOpts = root.querySelector("#ob-filter-asset").children.map((o) => o.value);
+    assert.ok(allAssetOpts.includes("POL"));
+    assert.ok(allAssetOpts.includes("BNB"));
+    assert.equal(allAssetOpts.includes("BTC"), false);
+
+    // Selecting Base filter omits USDT
+    root.querySelector("#ob-filter-chain").value = "base";
+    await root.querySelector("#ob-filter-chain").fire("change");
+    const baseFilterAssets = root.querySelector("#ob-filter-asset").children.map((o) => o.value);
+    assert.deepEqual(baseFilterAssets, ["", "USDC", "ETH"]);
+    assert.equal(baseFilterAssets.includes("USDT"), false);
+
+    // Selecting Polygon filter shows POL, USDC, USDT (no ETH)
+    root.querySelector("#ob-filter-chain").value = "polygon";
+    await root.querySelector("#ob-filter-chain").fire("change");
+    assert.deepEqual(root.querySelector("#ob-filter-asset").children.map((o) => o.value), ["", "USDC", "POL", "USDT"]);
+
+    // Selecting BSC filter shows BNB, USDC, USDT (no ETH)
+    root.querySelector("#ob-filter-chain").value = "bsc";
+    await root.querySelector("#ob-filter-chain").fire("change");
+    assert.deepEqual(root.querySelector("#ob-filter-asset").children.map((o) => o.value), ["", "USDC", "BNB", "USDT"]);
+
+    // Post drawer: check chain options, Base omits USDT, Polygon uses POL, BSC uses BNB & shows Binance-Peg advisory
+    await root.querySelector("#ob-post-toggle").click();
+    assert.deepEqual(
+      root.querySelector("#ob-post-chain").children.map((o) => [o.value, textOf(o)]),
+      [
+        ["eth", "Ethereum"],
+        ["base", "Base"],
+        ["optimism", "Optimism"],
+        ["arbitrum", "Arbitrum One"],
+        ["polygon", "Polygon PoS"],
+        ["bsc", "BNB Smart Chain"],
+        ["sol", "Solana"],
+      ],
+    );
+    root.querySelector("#ob-post-chain").value = "base";
+    await root.querySelector("#ob-post-chain").fire("change");
+    assert.deepEqual(root.querySelector("#ob-post-asset").children.map((o) => o.value), ["ETH", "USDC"]);
+
+    // Refuses forced Base + USDT on post AND on takeOffer
+    panel.state.form.chain = "base";
+    panel.state.form.network = "mainnet";
+    panel.state.form.asset = "USDT";
+    panel.state.form.noid_amount = "10";
+    panel.state.form.quote_amount = "5";
+    panel.state.form.maker_noid = BOB_NOID;
+    panel.state.form.maker_quote_addr = ETH_BOB_CHECK;
+    const baseUsdtPost = await panel.previewOffer();
+    assert.equal(baseUsdtPost.ok, false);
+    assert.match(baseUsdtPost.error, /USDT is not supported on Base/i);
+
+    const baseUsdtTake = await panel.takeOffer({ side: "buy-noid", chain: "base", network: "mainnet", asset: "USDT" }, "no1dinv1:X");
+    assert.equal(baseUsdtTake.ok, false);
+    assert.match(baseUsdtTake.error, /USDT is not supported on Base/i);
+
+    // BSC USDT row shows Binance-Peg custody chip (NOT native Tether), while ETH USDT row still shows Tether
+    const bscRow = root.all((n) => n.tag === "tr" && n.dataset && n.dataset.orderId === "c".repeat(32))[0];
+    const ethRow = root.all((n) => n.tag === "tr" && n.dataset && n.dataset.orderId === "d".repeat(32))[0];
+    const bscChip = bscRow.querySelector(".ob-freeze-chip");
+    const ethChip = ethRow.querySelector(".ob-freeze-chip");
+    assert.ok(bscChip && ethChip);
+    assert.match(textOf(bscChip), /Binance-Peg/i);
+    assert.doesNotMatch(textOf(bscChip), /Tether/i);
+    assert.match(bscChip.getAttribute("title"), /Binance-Peg.*custodian.*bridge.*freeze.*depeg/i);
+    assert.match(textOf(ethChip), /Tether/i);
+
+    // BSC USDC in post drawer + preview box shows Binance-Peg custody advisory (not Circle)
+    root.querySelector("#ob-post-chain").value = "bsc";
+    await root.querySelector("#ob-post-chain").fire("change");
+    root.querySelector("#ob-post-asset").value = "USDC";
+    await root.querySelector("#ob-post-asset").fire("change");
+    const drawerNotice = squash(textOf(root.querySelector("#ob-drawer")));
+    assert.match(drawerNotice, /Binance-Peg bridged token custodied by Binance/i);
+    assert.match(drawerNotice, /custodian, bridge, freeze, and depeg risk/i);
+    panel.state.form.noid_amount = "10";
+    panel.state.form.quote_amount = "100";
+    panel.state.form.maker_noid = BOB_NOID;
+    panel.state.form.maker_quote_addr = ETH_BOB_CHECK;
+    assert.equal((await panel.previewOffer()).ok, true);
+    const pvBoxText = squash(textOf(root.querySelector("#ob-preview-box")));
+    assert.match(pvBoxText, /Binance-Peg bridged token custodied by Binance/i);
+
+    // Handover review on BSC USDT displays Binance-Peg custody advisory
+    const hoRes = await panel.openHandoverReview(bscBid, bscBid.invite);
+    assert.equal(hoRes.ok, true);
+    const hoText = squash(textOf(root.querySelector("#ob-handover-review")));
+    assert.match(hoText, /Binance-Peg bridged token custodied by Binance/i);
+    assert.match(hoText, /BNB Smart Chain/);
+  } finally {
+    if (prev === undefined) delete globalThis.NoidRelease;
+    else globalThis.NoidRelease = prev;
+  }
 });
