@@ -570,52 +570,250 @@ test("defensive checks: oversized file refusal, invalid swapId/offerId, tampered
   assert.deepEqual(fs.readdirSync(dst), [], "refused restores must write nothing");
 });
 
-test("C-3: .sol.autopilot.json is NEVER packed into backups and is strictly rejected by parsePlain & restoreSolBackup if injected", () => {
-  assert.deepEqual(solBackup.SOL_SWAP_CANDIDATE_SUFFIXES, [".sol.json", ".sol.json.solkey.json", ".bundle.json"]);
-  assert.deepEqual(backupfile.SOL_SWAP_ALLOWED_SUFFIXES, [".sol.json", ".sol.json.solkey.json", ".bundle.json"]);
+test("C-3: .sol.autopilot.json and .sol.json.wallet-deposit.json are NEVER packed into backups and are strictly rejected by parsePlain & restoreSolBackup if injected", () => {
+  const expectedAll = [
+    ".sol.json",
+    ".sol.json.solkey.json",
+    ".bundle.json",
+    ".sol.json.wallet-fund.json",
+    ".sol.json.wallet-recover.json",
+    ".sol.json.wallet-sweep.json",
+  ];
+  const expectedAliceOnly = [
+    ".sol.json.wallet-fund.json",
+    ".sol.json.wallet-recover.json",
+    ".sol.json.wallet-sweep.json",
+  ];
+  assert.deepEqual(solBackup.SOL_SWAP_CANDIDATE_SUFFIXES, expectedAll);
+  assert.deepEqual(backupfile.SOL_SWAP_ALLOWED_SUFFIXES, expectedAll);
+  assert.deepEqual(solBackup.SOL_SWAP_ALICE_ONLY_SUFFIXES, expectedAliceOnly);
+  assert.deepEqual(backupfile.SOL_SWAP_ALICE_ONLY_SUFFIXES, expectedAliceOnly);
+  assert.deepEqual(solBackup.solSwapCandidateSuffixesForRole("alice"), expectedAll);
+  assert.deepEqual(solBackup.solSwapCandidateSuffixesForRole("bob"), [".sol.json", ".sol.json.solkey.json", ".bundle.json"]);
 
   const srcSolDir = mkDir("no1d-c3-src-");
   const dstSolDir = mkDir("no1d-c3-dst-");
   writeSampleSolSwap(srcSolDir, SWAP_ID, { includeAutopilot: true });
-  // Write a realistic armed autopilot file on disk
+  // Write a realistic armed autopilot file AND a wallet-deposit sighting cache on disk
   const armedApBody = JSON.stringify({ v: 1, swap_id: SWAP_ID, armed: true, auto_sweep: true }) + "\n";
+  const depositBody = JSON.stringify({ v: 1, seen_at: 1796550000, amount_micronoid: "10000000" }) + "\n";
   fs.writeFileSync(path.join(srcSolDir, `${SWAP_ID}.sol.autopilot.json`), armedApBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${SWAP_ID}.sol.json.wallet-deposit.json`), depositBody, { mode: 0o600 });
 
-  // 1. Backup builder skips .sol.autopilot.json completely
+  // 1. Backup builder skips both .sol.autopilot.json and .sol.json.wallet-deposit.json completely
   const built = solBackup.buildSolSwapBackupPayload({ solDir: srcSolDir, swapId: SWAP_ID, version: "0.5.0" });
   assert.equal(
-    built.payload.files.some((f) => f.path.endsWith(".sol.autopilot.json")),
+    built.payload.files.some((f) => f.path.endsWith(".sol.autopilot.json") || f.path.endsWith(".sol.json.wallet-deposit.json")),
     false,
-    "buildSolSwapBackupPayload must skip .sol.autopilot.json",
+    "buildSolSwapBackupPayload must skip .sol.autopilot.json and .sol.json.wallet-deposit.json",
   );
 
-  // 2. Injecting .sol.autopilot.json into inner backup JSON is rejected by backupfile.parsePlain
-  const plainBuf = backupfile.buildPlain(built.payload);
-  const injectedInner = JSON.parse(plainBuf.toString("utf8"));
-  plainBuf.fill(0);
-  const apBytes = Buffer.from(armedApBody, "utf8");
-  injectedInner.files.push({
-    path: `${SWAP_ID}.sol.autopilot.json`,
-    sha256: backupfile.sha256Hex(apBytes),
-    b64: apBytes.toString("base64"),
+  // 2. Injecting .sol.autopilot.json or .sol.json.wallet-deposit.json is rejected by BOTH parsePlain and restoreSolBackup (zero writes!)
+  for (const [suffix, body] of [
+    [".sol.autopilot.json", armedApBody],
+    [".sol.json.wallet-deposit.json", depositBody],
+  ]) {
+    const plainBuf = backupfile.buildPlain(built.payload);
+    const injectedInner = JSON.parse(plainBuf.toString("utf8"));
+    plainBuf.fill(0);
+    const bytes = Buffer.from(body, "utf8");
+    injectedInner.files.push({
+      path: `${SWAP_ID}${suffix}`,
+      sha256: backupfile.sha256Hex(bytes),
+      b64: bytes.toString("base64"),
+    });
+    assert.throws(
+      () => backupfile.parsePlain(JSON.stringify(injectedInner)),
+      (e) => e instanceof backupfile.BackupFileError && e.code === "damaged",
+      `parsePlain must reject injected ${suffix}`,
+    );
+
+    const parsedClean = backupfile.parsePlain(backupfile.buildPlain(built.payload));
+    parsedClean.files.push({
+      path: `${SWAP_ID}${suffix}`,
+      sha256: backupfile.sha256Hex(bytes),
+      b64: bytes.toString("base64"),
+      bytes: Buffer.from(bytes),
+    });
+    const res = solBackup.restoreSolBackup({ parsed: parsedClean, solDir: dstSolDir });
+    solBackup.zeroParsedBackup(parsedClean);
+    assert.equal(res.ok, false, `restoreSolBackup must reject injected ${suffix}`);
+    assert.equal(res.code, "disallowed_path");
+    assert.deepEqual(fs.readdirSync(dstSolDir), [], `injected ${suffix} must write zero files on restore`);
+  }
+});
+
+test("Alice Solana swap backup & restore round-trip WITH wallet-fund, wallet-recover, and wallet-sweep SendRecord sidecars + read-order invariant", async () => {
+  const env = await makeDesktopEnv();
+  const srcSolDir = mkDir("no1d-alice-sidecars-src-");
+  const dstSolDir = path.join(mkDir("no1d-alice-sidecars-dst-"), "sol");
+  const outDir = mkDir("no1d-alice-sidecars-out-");
+
+  const orig = writeSampleSolSwap(srcSolDir, SWAP_ID, { role: "alice", profile: "sol-mainnet", phase: "noid_funded", includeAutopilot: true });
+  const fundBody = JSON.stringify({ v: 1, kind: "wallet-fund", txid: "11".repeat(32), amount: "10000000" }) + "\n";
+  const recoverBody = JSON.stringify({ v: 1, kind: "wallet-recover", txid: "22".repeat(32) }) + "\n";
+  const sweepBody = JSON.stringify({ v: 1, kind: "wallet-sweep", txid: "33".repeat(32) }) + "\n";
+  const depositBody = JSON.stringify({ v: 1, kind: "wallet-deposit", seen: true }) + "\n";
+
+  fs.writeFileSync(path.join(srcSolDir, `${SWAP_ID}.sol.json.wallet-fund.json`), fundBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${SWAP_ID}.sol.json.wallet-recover.json`), recoverBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${SWAP_ID}.sol.json.wallet-sweep.json`), sweepBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${SWAP_ID}.sol.json.wallet-deposit.json`), depositBody, { mode: 0o600 });
+
+  // Spy on fs.readFileSync to verify exact read order: SendRecord sidecars FIRST, <id>.sol.json LAST!
+  const readOrder = [];
+  const spyFs = Object.create(fs);
+  spyFs.readFileSync = (p, ...rest) => {
+    readOrder.push(path.basename(String(p)));
+    return fs.readFileSync(p, ...rest);
+  };
+
+  const built = solBackup.buildSolSwapBackupPayload({
+    solDir: srcSolDir,
+    swapId: SWAP_ID,
+    version: "0.5.0",
+    now: "2026-12-06T13:00:00Z",
+    fs: spyFs,
   });
+
+  // Verify read-order invariant: SendRecord sidecars read FIRST, <id>.sol.json read VERY LAST
+  assert.deepEqual(readOrder.slice(0, 3), [
+    `${SWAP_ID}.sol.json.wallet-fund.json`,
+    `${SWAP_ID}.sol.json.wallet-recover.json`,
+    `${SWAP_ID}.sol.json.wallet-sweep.json`,
+  ]);
+  assert.equal(readOrder[readOrder.length - 1], `${SWAP_ID}.sol.json`, "<id>.sol.json must be read LAST");
+
+  assert.deepEqual(
+    built.payload.files.map((f) => f.path),
+    [
+      `${SWAP_ID}.sol.json`,
+      `${SWAP_ID}.sol.json.solkey.json`,
+      `${SWAP_ID}.bundle.json`,
+      `${SWAP_ID}.sol.json.wallet-fund.json`,
+      `${SWAP_ID}.sol.json.wallet-recover.json`,
+      `${SWAP_ID}.sol.json.wallet-sweep.json`,
+    ],
+  );
+
+  // Full seal -> open -> restore round-trip
+  const backupBytes = env.program.sealBackup(built.runId, built.payload);
+  const backupPath = path.join(outDir, backupfile.defaultBackupName(built.runId));
+  fs.writeFileSync(backupPath, backupBytes);
+
+  const opened = await env.program.openBackupFile(backupPath);
+  const restored = solBackup.restoreSolBackup({ parsed: opened.parsed, solDir: dstSolDir });
+  solBackup.zeroParsedBackup(opened.parsed);
+
+  assert.equal(restored.ok, true);
+  assert.deepEqual(restored.files, [
+    `${SWAP_ID}.sol.json`,
+    `${SWAP_ID}.sol.json.solkey.json`,
+    `${SWAP_ID}.bundle.json`,
+    `${SWAP_ID}.sol.json.wallet-fund.json`,
+    `${SWAP_ID}.sol.json.wallet-recover.json`,
+    `${SWAP_ID}.sol.json.wallet-sweep.json`,
+  ]);
+
+  // Byte-for-byte verification + mode 0600 on every restored file
+  assert.equal(fs.readFileSync(path.join(dstSolDir, `${SWAP_ID}.sol.json`), "utf8"), orig.swapBody);
+  assert.equal(fs.readFileSync(path.join(dstSolDir, `${SWAP_ID}.sol.json.solkey.json`), "utf8"), orig.keyBody);
+  assert.equal(fs.readFileSync(path.join(dstSolDir, `${SWAP_ID}.bundle.json`), "utf8"), orig.bundleBody);
+  assert.equal(fs.readFileSync(path.join(dstSolDir, `${SWAP_ID}.sol.json.wallet-fund.json`), "utf8"), fundBody);
+  assert.equal(fs.readFileSync(path.join(dstSolDir, `${SWAP_ID}.sol.json.wallet-recover.json`), "utf8"), recoverBody);
+  assert.equal(fs.readFileSync(path.join(dstSolDir, `${SWAP_ID}.sol.json.wallet-sweep.json`), "utf8"), sweepBody);
+  assert.equal(fs.existsSync(path.join(dstSolDir, `${SWAP_ID}.sol.json.wallet-deposit.json`)), false);
+  assert.equal(fs.existsSync(path.join(dstSolDir, `${SWAP_ID}.sol.autopilot.json`)), false);
+
+  if (process.platform !== "win32") {
+    for (const f of restored.files) {
+      assert.equal(fs.lstatSync(path.join(dstSolDir, f)).mode & 0o777, 0o600, `${f} must have mode 0600`);
+    }
+  }
+});
+
+test("Bob Solana swap skips Alice-only wallet sidecars during snapshot and strictly refuses them on parsePlain & restoreSolBackup", async () => {
+  const bobSwapId = "bob-sol-mainnet-99";
+  const srcSolDir = mkDir("no1d-bob-sidecars-src-");
+  const dstSolDir = mkDir("no1d-bob-sidecars-dst-");
+
+  writeSampleSolSwap(srcSolDir, bobSwapId, { role: "bob", profile: "sol-mainnet", phase: "sol_locked", includeAutopilot: true });
+  const fundBody = JSON.stringify({ v: 1, kind: "wallet-fund", txid: "aa".repeat(32) }) + "\n";
+  const recoverBody = JSON.stringify({ v: 1, kind: "wallet-recover", txid: "bb".repeat(32) }) + "\n";
+  const sweepBody = JSON.stringify({ v: 1, kind: "wallet-sweep", txid: "cc".repeat(32) }) + "\n";
+  const depositBody = JSON.stringify({ v: 1, kind: "wallet-deposit", seen: true }) + "\n";
+
+  // Drop stray Alice-only sidecars + deposit sighting cache on disk next to Bob swap
+  fs.writeFileSync(path.join(srcSolDir, `${bobSwapId}.sol.json.wallet-fund.json`), fundBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${bobSwapId}.sol.json.wallet-recover.json`), recoverBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${bobSwapId}.sol.json.wallet-sweep.json`), sweepBody, { mode: 0o600 });
+  fs.writeFileSync(path.join(srcSolDir, `${bobSwapId}.sol.json.wallet-deposit.json`), depositBody, { mode: 0o600 });
+
+  // 1. Snapshot skips all 3 Alice-only sidecars (and wallet-deposit + autopilot) for Bob!
+  const built = solBackup.buildSolSwapBackupPayload({
+    solDir: srcSolDir,
+    swapId: bobSwapId,
+    version: "0.5.0",
+    now: "2026-12-06T13:15:00Z",
+  });
+  assert.equal(built.payload.role, "bob");
+  assert.deepEqual(
+    built.payload.files.map((f) => f.path),
+    [`${bobSwapId}.sol.json`, `${bobSwapId}.sol.json.solkey.json`, `${bobSwapId}.bundle.json`],
+  );
+
+  // 2. Injecting ANY of the 3 Alice-only sidecars into Bob backup is strictly rejected by buildPlain, parsePlain, AND restoreSolBackup
+  const cleanPlainBuf = backupfile.buildPlain(built.payload);
+  const cleanInnerObj = JSON.parse(cleanPlainBuf.toString("utf8"));
+  cleanPlainBuf.fill(0);
+
+  for (const [suffix, body] of [
+    [".sol.json.wallet-fund.json", fundBody],
+    [".sol.json.wallet-recover.json", recoverBody],
+    [".sol.json.wallet-sweep.json", sweepBody],
+  ]) {
+    const bytes = Buffer.from(body, "utf8");
+    const injectedInner = structuredClone(cleanInnerObj);
+    injectedInner.files.push({
+      path: `${bobSwapId}${suffix}`,
+      sha256: backupfile.sha256Hex(bytes),
+      b64: bytes.toString("base64"),
+    });
+    assert.throws(
+      () => backupfile.parsePlain(JSON.stringify(injectedInner)),
+      (e) => e instanceof backupfile.BackupFileError && e.code === "mismatch",
+      `parsePlain must reject Bob backup with ${suffix}`,
+    );
+
+    const parsedClean = backupfile.parsePlain(backupfile.buildPlain(built.payload));
+    parsedClean.files.push({
+      path: `${bobSwapId}${suffix}`,
+      sha256: backupfile.sha256Hex(bytes),
+      b64: bytes.toString("base64"),
+      bytes: Buffer.from(bytes),
+    });
+    const res = solBackup.restoreSolBackup({ parsed: parsedClean, solDir: dstSolDir });
+    solBackup.zeroParsedBackup(parsedClean);
+    assert.equal(res.ok, false, `restoreSolBackup must reject Bob backup with ${suffix}`);
+    assert.equal(res.code, "disallowed_path");
+    assert.deepEqual(fs.readdirSync(dstSolDir), [], `rejected Bob ${suffix} must write zero files`);
+  }
+});
+
+test("symlinked Alice SendRecord sidecar fails closed on buildSolSwapBackupPayload", (t) => {
+  const solDir = mkDir("no1d-alice-sym-sidecar-");
+  const outsideDir = mkDir("no1d-alice-sym-outside-");
+  const outsideFile = path.join(outsideDir, "outside.json");
+  fs.writeFileSync(outsideFile, '{"outside":true}\n');
+  writeSampleSolSwap(solDir, SWAP_ID, { role: "alice" });
+  try {
+    fs.symlinkSync(outsideFile, path.join(solDir, `${SWAP_ID}.sol.json.wallet-fund.json`));
+  } catch {
+    t.skip("symlinks not permitted in this environment");
+    return;
+  }
   assert.throws(
-    () => backupfile.parsePlain(JSON.stringify(injectedInner)),
-    (e) => e instanceof backupfile.BackupFileError && e.code === "damaged",
-    "parsePlain must reject injected .sol.autopilot.json",
+    () => solBackup.buildSolSwapBackupPayload({ solDir, swapId: SWAP_ID, version: "0.5.0" }),
+    /symlink/i,
   );
-
-  // 3. Injecting .sol.autopilot.json into parsed payload is rejected by restoreSolBackup (zero writes!)
-  const parsedClean = backupfile.parsePlain(backupfile.buildPlain(built.payload));
-  parsedClean.files.push({
-    path: `${SWAP_ID}.sol.autopilot.json`,
-    sha256: backupfile.sha256Hex(apBytes),
-    b64: apBytes.toString("base64"),
-    bytes: Buffer.from(apBytes),
-  });
-  const res = solBackup.restoreSolBackup({ parsed: parsedClean, solDir: dstSolDir });
-  solBackup.zeroParsedBackup(parsedClean);
-  assert.equal(res.ok, false);
-  assert.equal(res.code, "disallowed_path");
-  assert.deepEqual(fs.readdirSync(dstSolDir), [], "injected autopilot backup must write zero files on restore");
 });

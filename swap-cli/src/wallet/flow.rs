@@ -23,19 +23,386 @@ use super::send::{build_send, check_sweep_fee, select_for_payment, select_for_sw
 use super::WalletError;
 use crate::client::IntentSubmitter;
 use crate::engine::{close_fee_for, Action, ExecError, Executor};
-use crate::params::{self, RotationGuard};
+use crate::params::{self, ContractVersion, RotationGuard};
+use crate::sol_swapfile::{SolPhase, SolSwapFile};
 use crate::state::{AlicePhase, Event, Phase, Role};
-use crate::swapfile::{atomic_write, detect_contract_version, Passphrase, SwapFile};
+use crate::swapfile::{atomic_write, detect_contract_version, Passphrase, SwapFile, SwapFileError, WalletRecord};
 use crate::watch::{JsonRpc, NoidInstance, NoidObservation};
 
 /// Blocks a deposit must have been seen before it is spent (a reorg of the deposit then only makes the funding fail; nothing is lost).
 pub const DEPOSIT_CONFIRMATIONS: u64 = 2;
 
+/// Result of checking whether a swap file's current phase allows funding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FundPhaseCheck {
+    /// Phase allows building a new funding or resending a recorded one.
+    Allowed,
+    /// Funding was submitted by an external path (without a local `SendRecord`, hold).
+    SubmittedExternally,
+    /// Phase refuses funding altogether.
+    Refused(String),
+}
+
+/// Minimal adapter implemented by both ETH [`SwapFile`] and Solana [`SolSwapFile`] so every
+/// NOID swap-wallet step (`balance`, `fund`, `recover`, `sweep`, `export`, and atomic `SendRecord`
+/// persistence) shares the exact same audited state machine.
+pub trait NoidWalletTarget {
+    fn role(&self) -> Role;
+    fn phase_name(&self) -> String;
+    fn wallet_record(&self) -> Option<&WalletRecord>;
+    fn decrypt_wallet_key(&self, pass: &Passphrase) -> Result<WalletKey, SwapFileError>;
+    fn public_digest(&self) -> [u8; 32];
+    fn opening_hex(&self) -> &str;
+    fn opening(&self) -> Result<ObjectOpening, SwapFileError>;
+    fn contract_version(&self) -> ContractVersion;
+    fn contract_root(&self) -> &str;
+    fn alice_noid(&self) -> &str;
+    fn amount_micronoid(&self) -> u64;
+    fn max_fee_micronoid(&self) -> u64;
+    fn deadline_height(&self) -> u64;
+    fn lock_by_height(&self) -> u64;
+    fn b_fund(&self) -> u64;
+    fn b_final(&self) -> u64;
+    fn rotation_guard(&self, child_height: u64) -> RotationGuard;
+    fn rotation_guard_blocks(&self) -> u64;
+    fn fund_phase_check(&self) -> FundPhaseCheck;
+    fn fund_stop(&self, tip: u64) -> Option<String>;
+    fn recovery_instance(&self) -> Result<NoidInstance, WalletError>;
+    fn recorded_instance(&self) -> Option<NoidInstance>;
+    fn sweep_blocker(
+        &self,
+        at_root: &[NoidInstance],
+        fund_rec: Option<&SendRecord>,
+        recover_rec: Option<&SendRecord>,
+        view: &SlotView,
+        tip: u64,
+    ) -> Option<String>;
+    fn tick_apply_hint(&self) -> &'static str;
+    fn wallet_cmd_prefix(&self) -> &'static str;
+}
+
+impl NoidWalletTarget for SwapFile {
+    fn role(&self) -> Role {
+        self.role
+    }
+    fn phase_name(&self) -> String {
+        self.phase.name()
+    }
+    fn wallet_record(&self) -> Option<&WalletRecord> {
+        self.wallet.as_ref()
+    }
+    fn decrypt_wallet_key(&self, pass: &Passphrase) -> Result<WalletKey, SwapFileError> {
+        self.decrypt_wallet(pass).map(WalletKey::from_secret)
+    }
+    fn public_digest(&self) -> [u8; 32] {
+        self.public.digest()
+    }
+    fn opening_hex(&self) -> &str {
+        &self.public.opening_hex
+    }
+    fn opening(&self) -> Result<ObjectOpening, SwapFileError> {
+        self.public.opening()
+    }
+    fn contract_version(&self) -> ContractVersion {
+        self.public.params.contract_version
+    }
+    fn contract_root(&self) -> &str {
+        &self.public.contract_root
+    }
+    fn alice_noid(&self) -> &str {
+        &self.public.params.alice_noid
+    }
+    fn amount_micronoid(&self) -> u64 {
+        self.public.params.amount_micronoid
+    }
+    fn max_fee_micronoid(&self) -> u64 {
+        self.public.params.max_fee_micronoid
+    }
+    fn deadline_height(&self) -> u64 {
+        self.public.params.deadline_height
+    }
+    fn lock_by_height(&self) -> u64 {
+        self.public.params.lock_by_height
+    }
+    fn b_fund(&self) -> u64 {
+        self.public.params.profile.gates().b_fund
+    }
+    fn b_final(&self) -> u64 {
+        self.public.params.profile.gates().b_final
+    }
+    fn rotation_guard(&self, child_height: u64) -> RotationGuard {
+        self.public.params.profile.gates().rotation_guard(child_height)
+    }
+    fn rotation_guard_blocks(&self) -> u64 {
+        self.public.params.profile.gates().rotation_guard_blocks()
+    }
+    fn fund_phase_check(&self) -> FundPhaseCheck {
+        match &self.phase {
+            Phase::Alice(AlicePhase::Created) => FundPhaseCheck::Allowed,
+            Phase::Alice(AlicePhase::FundingSubmitted { .. }) => FundPhaseCheck::SubmittedExternally,
+            other => FundPhaseCheck::Refused(format!(
+                "the swap is in phase `{}`: the funding is made while it is `created` (or `funding_submitted`, to send the recorded one again)",
+                other.name()
+            )),
+        }
+    }
+    fn fund_stop(&self, tip: u64) -> Option<String> {
+        if matches!(self.phase, Phase::Alice(AlicePhase::Aborted { .. })) {
+            return Some("the swap file is aborted".into());
+        }
+        let last = last_funding_tip(self);
+        if tip > last {
+            return Some(format!("the last funding height has passed (tip {tip}, last funding tip {last})"));
+        }
+        // F-30: enforce the engine's earliest funding height (`funding_opens_at`) so the wallet never locks NOID early.
+        let (opens_at, trial_bound) = crate::engine::funding_opens_at(self);
+        if tip.saturating_add(1) < opens_at {
+            return Some(crate::engine::too_early_to_fund_text(self, tip, opens_at, trial_bound));
+        }
+        None
+    }
+    fn recovery_instance(&self) -> Result<NoidInstance, WalletError> {
+        match &self.phase {
+            Phase::Alice(AlicePhase::Refunded { .. } | AlicePhase::Aborted { .. } | AlicePhase::Created | AlicePhase::FundingSubmitted { .. }) => {
+                refuse(format!("the swap is in phase `{}`: there is no instance of ours to recover", self.phase.name()))
+            }
+            Phase::Alice(p) => crate::engine::recovery_target(self)
+                .or_else(|| p.instance().cloned())
+                .ok_or_else(|| WalletError::Refused(format!("the swap file records no instance in phase `{}`", self.phase.name()))),
+            Phase::Bob(_) => refuse("recovery belongs to Alice's file"),
+        }
+    }
+    fn recorded_instance(&self) -> Option<NoidInstance> {
+        match &self.phase {
+            Phase::Alice(p) => p.instance().cloned(),
+            Phase::Bob(_) => None,
+        }
+    }
+    fn sweep_blocker(
+        &self,
+        at_root: &[NoidInstance],
+        fund_rec: Option<&SendRecord>,
+        _recover_rec: Option<&SendRecord>,
+        view: &SlotView,
+        tip: u64,
+    ) -> Option<String> {
+        if !self.phase.is_settled() {
+            return Some(format!("the swap is in phase `{}`: the wallet is swept only after the swap is over", self.phase.name()));
+        }
+        if let Phase::Alice(AlicePhase::Done { instance: None, .. }) = &self.phase {
+            return Some("the swap file (made before the instance was recorded in `done`) does not say which instance was ours; recover by hand".into());
+        }
+        if matches!(self.phase, Phase::Alice(AlicePhase::Refunded { .. })) {
+            // The recovery close is final: the instance is closed by definition.
+        } else if let Some(i) = self.recorded_instance() {
+            if at_root.iter().any(|r| r.slot_index == i.slot_index && r.creation_id == i.creation_id) {
+                return Some(format!("the swap's own instance (slot {}) is still at the contract: it is recovered first (`wallet recover`), and swept after it is closed", i.slot_index));
+            }
+        } else if let Some(r) = fund_rec {
+            // No instance was ever recorded, but a funding was sent: it must be settled one way or the other (finality included).
+            let cannot_land = all_unspent(r, &view.plain) && tip >= r.final_after_tip();
+            if !cannot_land {
+                return Some("a funding was sent and the swap file records no instance for it: it is not settled; run `tick --apply`, or wait until the funding can no longer land".into());
+            }
+        }
+        None
+    }
+    fn tick_apply_hint(&self) -> &'static str {
+        "tick --apply"
+    }
+    fn wallet_cmd_prefix(&self) -> &'static str {
+        "wallet"
+    }
+}
+
+impl NoidWalletTarget for SolSwapFile {
+    fn role(&self) -> Role {
+        self.role
+    }
+    fn phase_name(&self) -> String {
+        self.phase.as_str().to_string()
+    }
+    fn wallet_record(&self) -> Option<&WalletRecord> {
+        self.wallet.as_ref()
+    }
+    fn decrypt_wallet_key(&self, pass: &Passphrase) -> Result<WalletKey, SwapFileError> {
+        self.decrypt_noid_wallet(pass)
+    }
+    fn public_digest(&self) -> [u8; 32] {
+        self.public.digest()
+    }
+    fn opening_hex(&self) -> &str {
+        &self.public.opening_hex
+    }
+    fn opening(&self) -> Result<ObjectOpening, SwapFileError> {
+        self.public.opening()
+    }
+    fn contract_version(&self) -> ContractVersion {
+        self.public.contract_version
+    }
+    fn contract_root(&self) -> &str {
+        &self.public.contract_root
+    }
+    fn alice_noid(&self) -> &str {
+        &self.public.alice_noid
+    }
+    fn amount_micronoid(&self) -> u64 {
+        self.public.amount_micronoid
+    }
+    fn max_fee_micronoid(&self) -> u64 {
+        self.public.max_fee_micronoid
+    }
+    fn deadline_height(&self) -> u64 {
+        self.public.deadline_height
+    }
+    fn lock_by_height(&self) -> u64 {
+        self.public.lock_by_height
+    }
+    fn b_fund(&self) -> u64 {
+        self.public.sol.profile.gates().b_fund
+    }
+    fn b_final(&self) -> u64 {
+        self.public.sol.profile.gates().b_final
+    }
+    fn rotation_guard(&self, child_height: u64) -> RotationGuard {
+        self.public.sol.profile.gates().rotation_guard(child_height)
+    }
+    fn rotation_guard_blocks(&self) -> u64 {
+        self.public.sol.profile.gates().rotation_guard_blocks()
+    }
+    fn fund_phase_check(&self) -> FundPhaseCheck {
+        match self.phase {
+            SolPhase::Created => FundPhaseCheck::Allowed,
+            other => FundPhaseCheck::Refused(format!(
+                "the swap is in phase `{other}`: the funding is made while it is `created`"
+            )),
+        }
+    }
+    fn fund_stop(&self, tip: u64) -> Option<String> {
+        if self.phase == SolPhase::Aborted {
+            return Some("the swap file is aborted".into());
+        }
+        let last = last_funding_tip(self);
+        if tip > last {
+            return Some(format!(
+                "the last funding height has passed (tip {tip}, last funding tip {last})"
+            ));
+        }
+        let gates = self.public.sol.profile.gates();
+        let by_window = self.public.h_create.saturating_sub(gates.d_offset);
+        let (opens_at, trial_bound) = if by_window >= params::TRIAL_START_HEIGHT {
+            (by_window, false)
+        } else {
+            (params::TRIAL_START_HEIGHT, true)
+        };
+        if tip.saturating_add(1) < opens_at {
+            return Some(if trial_bound {
+                format!(
+                    "too early to fund: the funding opens at height {opens_at} (tip {tip}), the trial start; no swap starts before it"
+                )
+            } else {
+                format!(
+                    "too early to fund: the funding opens at height {opens_at} (tip {tip}); a funding before it would lock the NOID for more than twice the swap's planned length (D {} is {} blocks after H_create {})",
+                    self.public.deadline_height, gates.d_offset, self.public.h_create
+                )
+            });
+        }
+        None
+    }
+    fn recovery_instance(&self) -> Result<NoidInstance, WalletError> {
+        if self.role != Role::Alice {
+            return refuse("recovery belongs to Alice's file");
+        }
+        match self.phase {
+            SolPhase::Created | SolPhase::Refunded | SolPhase::Aborted | SolPhase::Settled => {
+                refuse(format!(
+                    "the swap is in phase `{}`: there is no instance of ours to recover",
+                    self.phase
+                ))
+            }
+            SolPhase::NoidFunded | SolPhase::SolLocked | SolPhase::SolClaimed | SolPhase::Lost => {
+                let Some((slot_index, creation_id)) = self.noid_funded_slot else {
+                    return refuse(format!(
+                        "the swap file records no funded NOID slot in phase `{}`; run `sol tick --write` first",
+                        self.phase
+                    ));
+                };
+                Ok(NoidInstance {
+                    slot_index,
+                    creation_id,
+                    amount_micronoid: self.public.amount_micronoid,
+                })
+            }
+        }
+    }
+    fn recorded_instance(&self) -> Option<NoidInstance> {
+        self.noid_funded_slot.map(|(slot_index, creation_id)| NoidInstance {
+            slot_index,
+            creation_id,
+            amount_micronoid: self.public.amount_micronoid,
+        })
+    }
+    fn sweep_blocker(
+        &self,
+        at_root: &[NoidInstance],
+        fund_rec: Option<&SendRecord>,
+        recover_rec: Option<&SendRecord>,
+        view: &SlotView,
+        tip: u64,
+    ) -> Option<String> {
+        if !self.phase.is_terminal() {
+            return Some(format!(
+                "the swap is in phase `{}`: the wallet is swept only after the swap is over",
+                self.phase
+            ));
+        }
+        if let Some(i) = self.recorded_instance() {
+            if at_root.iter().any(|r| r.slot_index == i.slot_index && r.creation_id == i.creation_id) {
+                return Some(format!(
+                    "the swap's own instance (slot {}) is still at the contract: it is recovered first (`sol wallet recover`), and swept after it is closed",
+                    i.slot_index
+                ));
+            }
+        }
+        if let Some(r) = recover_rec {
+            if instance_unspent(r, at_root) {
+                return Some(
+                    "a recovery transaction was sent and the contract instance is still open: wait until the recovery is confirmed and final"
+                        .into(),
+                );
+            }
+        }
+        if let Some(r) = fund_rec {
+            if self.recorded_instance().is_none() {
+                let cannot_land = all_unspent(r, &view.plain) && tip >= r.final_after_tip();
+                if !cannot_land {
+                    return Some(
+                        "a funding was sent and the swap file records no instance for it: it is not settled; run `sol tick --write`, or wait until the funding can no longer land"
+                            .into(),
+                    );
+                }
+            } else if all_unspent(r, &view.plain) && tip < r.final_after_tip() {
+                return Some(
+                    "a recorded funding transaction is still within its validity window and its inputs are unspent: wait until it settles or expires before sweeping"
+                        .into(),
+                );
+            }
+        }
+        None
+    }
+    fn tick_apply_hint(&self) -> &'static str {
+        "sol tick --write"
+    }
+    fn wallet_cmd_prefix(&self) -> &'static str {
+        "sol wallet"
+    }
+}
+
 /// Everything a step needs.
-pub struct FlowEnv<'a> {
+pub struct FlowEnv<'a, T: NoidWalletTarget + ?Sized = SwapFile> {
     /// The swap file's path (the records sit beside it).
     pub swap_path: &'a Path,
-    pub file: &'a SwapFile,
+    pub file: &'a T,
     pub key: &'a WalletKey,
     pub rpc: &'a dyn JsonRpc,
     /// Where a transaction goes when `submit` is on; may be empty for a dry run.
@@ -148,29 +515,29 @@ fn refuse<T>(m: impl Into<String>) -> Result<T, WalletError> {
 // ---------------------------------------------------------------- shared checks
 
 /// The wallet must be this swap's: Alice's file, a wallet record, and the key must derive its address, which is the swap's recovery address.
-fn check_wallet(env: &FlowEnv<'_>) -> Result<(), WalletError> {
+fn check_wallet<T: NoidWalletTarget + ?Sized>(env: &FlowEnv<'_, T>) -> Result<(), WalletError> {
     let file = env.file;
-    if file.role != Role::Alice {
+    if file.role() != Role::Alice {
         return refuse("the NOID swap wallet belongs to Alice's file");
     }
-    let Some(w) = &file.wallet else {
+    let Some(w) = file.wallet_record() else {
         return refuse("this swap file has no NOID swap wallet");
     };
     let own = env.key.address().to_bech32();
-    if w.address != own || file.public.params.alice_noid != own {
+    if w.address != own || file.alice_noid() != own {
         return refuse("the wallet key is not the swap wallet of this file (its address is not the swap's recovery address)");
     }
     Ok(())
 }
 
 /// The file's opening, checked three ways: the guard, the contract version the file says, and the root the file says.
-fn checked_opening(file: &SwapFile) -> Result<ObjectOpening, WalletError> {
-    let opening = file.public.opening().map_err(|e| WalletError::Refused(e.to_string()))?;
+fn checked_opening<T: NoidWalletTarget + ?Sized>(file: &T) -> Result<ObjectOpening, WalletError> {
+    let opening = file.opening().map_err(|e| WalletError::Refused(e.to_string()))?;
     h::check_opening(&opening).map_err(|e| WalletError::Refused(format!("tool guard: {e}")))?;
-    if detect_contract_version(&opening) != Some(file.public.params.contract_version) {
+    if detect_contract_version(&opening) != Some(file.contract_version()) {
         return refuse("the swap file says one contract version but its opening is not that contract");
     }
-    if opening.root().to_bech32() != file.public.contract_root {
+    if opening.root().to_bech32() != file.contract_root() {
         return refuse("the swap file's contract root is not the root of its opening");
     }
     Ok(opening)
@@ -193,12 +560,12 @@ fn height_and_anchor(reads: &NodeReads<'_>) -> Result<(u64, [u8; 32]), WalletErr
 }
 
 /// The T6 rotation guard: no new transaction in the last blocks of an epoch.
-fn rotation_hold(file: &SwapFile, child_height: u64) -> Option<String> {
-    match file.public.params.profile.gates().rotation_guard(child_height) {
+fn rotation_hold<T: NoidWalletTarget + ?Sized>(file: &T, child_height: u64) -> Option<String> {
+    match file.rotation_guard(child_height) {
         RotationGuard::ProveNow => None,
         RotationGuard::WaitForBoundary { blocks } => Some(format!(
             "the transaction epoch rotates in {blocks} block(s) (the swap's rotation guard is {} blocks): a transaction built now could miss its window; wait for the rotation and run the step again",
-            file.public.params.profile.gates().rotation_guard_blocks()
+            file.rotation_guard_blocks()
         )),
     }
 }
@@ -222,16 +589,21 @@ pub struct BalanceReport {
     pub covers: bool,
 }
 
-pub fn balance(file: &SwapFile, key: &WalletKey, rpc: &dyn JsonRpc) -> Result<BalanceReport, WalletError> {
+pub fn balance<T: NoidWalletTarget + ?Sized>(file: &T, key: &WalletKey, rpc: &dyn JsonRpc) -> Result<BalanceReport, WalletError> {
+    balance_for_address(file, &key.address(), rpc)
+}
+
+/// Read-only balance check for a validated swap wallet address (requires no passphrase).
+pub fn balance_for_address<T: NoidWalletTarget + ?Sized>(file: &T, address: &Address, rpc: &dyn JsonRpc) -> Result<BalanceReport, WalletError> {
     let reads = NodeReads::new(rpc);
     let tip = reads.tip()?;
-    let view = reads.slots_by_owner(&key.address())?;
+    let view = reads.slots_by_owner(address)?;
     let plain_total = view.plain_total().ok_or_else(|| WalletError::Decode("the amounts overflow".into()))?;
-    let amount = file.public.params.amount_micronoid;
+    let amount = file.amount_micronoid();
     let fee_reserve = reads.fee_for(1, 2)?;
     let need = amount.checked_add(fee_reserve).ok_or_else(|| WalletError::Refused("amount plus fee overflows".into()))?;
     Ok(BalanceReport {
-        address: key.address().to_bech32(),
+        address: address.to_bech32(),
         tip,
         plain_total,
         plain_coins: view.plain.len(),
@@ -243,13 +615,24 @@ pub fn balance(file: &SwapFile, key: &WalletKey, rpc: &dyn JsonRpc) -> Result<Ba
     })
 }
 
+/// Read-only peek of the `.wallet-deposit.json` first-seen tip (never writes or deletes the file).
+pub fn peek_deposit_first_seen(swap_path: &Path) -> Option<u64> {
+    let mut s = swap_path.as_os_str().to_os_string();
+    s.push(".wallet-deposit.json");
+    let path = std::path::PathBuf::from(s);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<DepositSeen>(&b).ok())
+        .map(|d| d.first_seen_tip)
+}
+
 // ---------------------------------------------------------------- the common driver
 
 /// Run one step with a record: no record = build and (maybe) send; a record = what [`next_step`] says. `build(Some(rec))` is a rebuild on exactly
 /// the record's coins. `judge` says what to report when the recorded coins are gone and the chain is final.
 #[allow(clippy::too_many_arguments)]
-fn drive(
-    env: &FlowEnv<'_>,
+fn drive<T: NoidWalletTarget + ?Sized>(
+    env: &FlowEnv<'_, T>,
     kind: SendKind,
     rpath: &Path,
     existing: Option<SendRecord>,
@@ -271,9 +654,10 @@ fn drive(
         rep.child_height = Some(built.child_height);
         if built.left_over > 0 {
             rep.notes.push(format!(
-                "{} spendable coin(s) remain for another sweep (a single transaction spends at most {} coins); run `wallet sweep` again after this sweep is final",
+                "{} spendable coin(s) remain for another sweep (a single transaction spends at most {} coins); run `{} sweep` again after this sweep is final",
                 built.left_over,
-                super::MAX_INPUTS
+                super::MAX_INPUTS,
+                env.file.wallet_cmd_prefix()
             ));
         }
         if !env.submit {
@@ -332,7 +716,9 @@ fn drive(
         )),
         Next::Judge => {
             let (outcome, text) = judge()?;
-            Ok(StepReport::new(kind, outcome, text))
+            let mut rep = StepReport::new(kind, outcome, text);
+            rep.txid = Some(rec.txid.clone());
+            Ok(rep)
         }
         Next::Stop { reason } => Ok(StepReport::new(kind, Outcome::Hold, format!("not sending the {} transaction: {reason}", kind.name()))),
     }
@@ -362,25 +748,8 @@ fn built_from_send(kind: SendKind, digest: [u8; 32], plan: &SendPlan, target: &A
 // ---------------------------------------------------------------- funding
 
 /// The last tip at which the engine still offers the funding: `tip + b_fund + b_final <= lock_by`.
-pub fn last_funding_tip(file: &SwapFile) -> u64 {
-    let g = file.public.params.profile.gates();
-    file.public.params.lock_by_height.saturating_sub(g.b_fund.saturating_add(g.b_final))
-}
-
-fn fund_stop(file: &SwapFile, tip: u64) -> Option<String> {
-    if matches!(file.phase, Phase::Alice(AlicePhase::Aborted { .. })) {
-        return Some("the swap file is aborted".into());
-    }
-    let last = last_funding_tip(file);
-    if tip > last {
-        return Some(format!("the last funding height has passed (tip {tip}, last funding tip {last})"));
-    }
-    // F-30: enforce the engine's earliest funding height (`funding_opens_at`) so the wallet never locks NOID early.
-    let (opens_at, trial_bound) = crate::engine::funding_opens_at(file);
-    if tip.saturating_add(1) < opens_at {
-        return Some(crate::engine::too_early_to_fund_text(file, tip, opens_at, trial_bound));
-    }
-    None
+pub fn last_funding_tip<T: NoidWalletTarget + ?Sized>(file: &T) -> u64 {
+    file.lock_by_height().saturating_sub(file.b_fund().saturating_add(file.b_final()))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -391,7 +760,7 @@ struct DepositSeen {
 
 /// The wallet must have been seen holding enough for [`DEPOSIT_CONFIRMATIONS`] blocks before a real funding is built. The first sighting is kept in a small file
 /// beside the swap file. A dry run reads it and never writes it.
-fn deposit_ready(env: &FlowEnv<'_>, tip: u64, covered: bool, total: u64) -> Result<Option<String>, WalletError> {
+fn deposit_ready<T: NoidWalletTarget + ?Sized>(env: &FlowEnv<'_, T>, tip: u64, covered: bool, total: u64) -> Result<Option<String>, WalletError> {
     let path = {
         let mut s = env.swap_path.as_os_str().to_os_string();
         s.push(".wallet-deposit.json");
@@ -426,17 +795,17 @@ fn deposit_ready(env: &FlowEnv<'_>, tip: u64, covered: bool, total: u64) -> Resu
 
 /// Fund the contract from the swap wallet: a plain payment of exactly the swap's amount to the contract's address. With a record of an earlier
 /// funding, only that funding is sent again, or rebuilt on exactly its coins (amendment B); a new one is never built beside it.
-pub fn fund(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
+pub fn fund<T: NoidWalletTarget + ?Sized>(env: &FlowEnv<'_, T>) -> Result<StepReport, WalletError> {
     check_wallet(env)?;
     let file = env.file;
-    match &file.phase {
-        Phase::Alice(AlicePhase::Created | AlicePhase::FundingSubmitted { .. }) => {}
-        other => return refuse(format!("the swap is in phase `{}`: the funding is made while it is `created` (or `funding_submitted`, to send the recorded one again)", other.name())),
+    let phase_state = file.fund_phase_check();
+    if let FundPhaseCheck::Refused(msg) = &phase_state {
+        return refuse(msg.clone());
     }
     let opening = checked_opening(file)?;
     let root = opening.root();
-    let amount = file.public.params.amount_micronoid;
-    let digest = file.public.digest();
+    let amount = file.amount_micronoid();
+    let digest = file.public_digest();
     let rpath = record_path(env.swap_path, SendKind::Fund);
     let reads = NodeReads::new(env.rpc);
     let tip = reads.tip()?;
@@ -450,26 +819,26 @@ pub fn fund(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
     }
     // A funding that was submitted by another path (the wallet program, the console) leaves the phase at `funding_submitted`; its pending payment is
     // invisible at the contract's address. Without a record of this wallet's own, a new funding would be a second one: nothing is built.
-    if existing.is_none() && matches!(file.phase, Phase::Alice(AlicePhase::FundingSubmitted { .. })) {
+    if existing.is_none() && phase_state == FundPhaseCheck::SubmittedExternally {
         return Ok(StepReport::new(SendKind::Fund, Outcome::Hold, "this swap's funding was submitted by another path; the wallet does not fund"));
     }
     // Read the wallet's confirmed coins BEFORE the contract's instances so a funding mined between the two reads
     // cannot hide the spent coin while leaving the remaining coins selectable.
     // L-LOW-6: pass `existing.output_slot` as `tracked_slot` so a dust flood cannot hide a recorded funding output.
     let view = reads.slots_by_owner(&own)?;
-    let (instances, _) = reads.root_instances_for_slot(&file.public.opening_hex, existing.as_ref().and_then(|r| r.output_slot))?;
+    let (instances, _) = reads.root_instances_for_slot(file.opening_hex(), existing.as_ref().and_then(|r| r.output_slot))?;
 
     if !instances.is_empty() {
         let landed = existing.as_ref().is_some_and(|r| !all_unspent(r, &view.plain));
         let text = if landed {
-            format!("the funding is at the contract ({} coin(s) at its address): there is nothing to send; run `tick --apply` so the swap file records it", instances.len())
+            format!("the funding is at the contract ({} coin(s) at its address): there is nothing to send; run `{}` so the swap file records it", instances.len(), file.tick_apply_hint())
         } else {
             format!("{} coin(s) already sit at the contract's address and this wallet's funding is not what put them there: no second funding is made; check the contract with `tick`", instances.len())
         };
         return Ok(StepReport::new(SendKind::Fund, if landed { Outcome::Done } else { Outcome::Hold }, text));
     }
 
-    let stop = fund_stop(file, tip);
+    let stop = file.fund_stop(tip);
     let unspent = existing.as_ref().is_some_and(|r| all_unspent(r, &view.plain));
     let judge = || {
         Ok((
@@ -531,42 +900,27 @@ pub fn fund(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
 
 // ---------------------------------------------------------------- recovery
 
-fn recorded_instance(file: &SwapFile) -> Option<NoidInstance> {
-    match &file.phase {
-        Phase::Alice(p) => p.instance().cloned(),
-        Phase::Bob(_) => None,
-    }
-}
-
 /// The recovery close fee of this swap: exactly `max_fee` under contract v2, the node's current fee clamped to `[5,800, max_fee]` under v1
 /// (the engine's own rule, [`close_fee_for`]).
-pub fn recovery_fee(file: &SwapFile, reads: &NodeReads<'_>) -> Result<u64, WalletError> {
+pub fn recovery_fee<T: NoidWalletTarget + ?Sized>(file: &T, reads: &NodeReads<'_>) -> Result<u64, WalletError> {
     let est = reads.fee_for(1, 1)?;
     let obs = NoidObservation { fee_estimate_1_1: Some(est), fee_floor: Some(0), ..Default::default() };
-    Ok(close_fee_for(file.public.params.contract_version, &obs, file.public.params.max_fee_micronoid))
+    Ok(close_fee_for(file.contract_version(), &obs, file.max_fee_micronoid()))
 }
 
 /// Take the NOID back from the contract at or after the deadline (the contract pays its committed recovery recipient: the wallet). `fee` is the close fee
 /// (the engine's `refund_noid` fee, or [`recovery_fee`]).
-pub fn recover(env: &FlowEnv<'_>, fee: u64) -> Result<StepReport, WalletError> {
+pub fn recover<T: NoidWalletTarget + ?Sized>(env: &FlowEnv<'_, T>, fee: u64) -> Result<StepReport, WalletError> {
     check_wallet(env)?;
     let file = env.file;
     let opening = checked_opening(file)?;
-    let instance = match &file.phase {
-        Phase::Alice(AlicePhase::Refunded { .. } | AlicePhase::Aborted { .. } | AlicePhase::Created | AlicePhase::FundingSubmitted { .. }) => {
-            return refuse(format!("the swap is in phase `{}`: there is no instance of ours to recover", file.phase.name()))
-        }
-        Phase::Alice(p) => crate::engine::recovery_target(file)
-            .or_else(|| p.instance().cloned())
-            .ok_or_else(|| WalletError::Refused(format!("the swap file records no instance in phase `{}`", file.phase.name())))?,
-        Phase::Bob(_) => return refuse("recovery belongs to Alice's file"),
-    };
-    let digest = file.public.digest();
+    let instance = file.recovery_instance()?;
+    let digest = file.public_digest();
     let rpath = record_path(env.swap_path, SendKind::Recover);
     let reads = NodeReads::new(env.rpc);
     let tip = reads.tip()?;
     let own = env.key.address();
-    let deadline = file.public.params.deadline_height;
+    let deadline = file.deadline_height();
     let existing = SendRecord::load(&rpath, &digest)?;
     if let Some(r) = &existing {
         let same = r.inputs.len() == 1
@@ -575,7 +929,7 @@ pub fn recover(env: &FlowEnv<'_>, fee: u64) -> Result<StepReport, WalletError> {
             return refuse("the recorded recovery is for another instance than the one this swap file records; it is left alone");
         }
     }
-    let (at_root, _) = reads.root_instances_for_slot(&file.public.opening_hex, Some(instance.slot_index))?;
+    let (at_root, _) = reads.root_instances_for_slot(file.opening_hex(), Some(instance.slot_index))?;
     let listed = at_root.iter().any(|r| r.slot_index == instance.slot_index && r.creation_id == instance.creation_id && r.amount_micronoid == instance.amount_micronoid);
     if existing.is_none() && !listed {
         return Ok(StepReport::new(SendKind::Recover, Outcome::Hold, "the swap's instance is not at the contract's address (closed, or not visible on this node): nothing to recover from here; run `tick` to see what happened"));
@@ -591,7 +945,7 @@ pub fn recover(env: &FlowEnv<'_>, fee: u64) -> Result<StepReport, WalletError> {
     let judge = || {
         Ok((
             Outcome::Done,
-            "the instance is no longer at the contract and the recorded recovery is final on every block it could have been in: look at the wallet's coins with `wallet balance`".to_string(),
+            format!("the instance is no longer at the contract and the recorded recovery is final on every block it could have been in: look at the wallet's coins with `{} balance`", file.wallet_cmd_prefix()),
         ))
     };
     let build = |_fixed: Option<&SendRecord>| -> Result<Built, WalletError> {
@@ -609,37 +963,11 @@ pub fn recover(env: &FlowEnv<'_>, fee: u64) -> Result<StepReport, WalletError> {
 
 // ---------------------------------------------------------------- sweep
 
-/// May the wallet's coins be swept now? Only after the swap is settled and the instance the swap file RECORDED is closed (amendment F): a dust coin
-/// left at the contract's address by a stranger does not block it, a recorded instance still there does. A funding that was sent and is not settled
-/// in the swap file blocks it.
-fn sweep_blocker(file: &SwapFile, at_root: &[NoidInstance], fund_rec: Option<&SendRecord>, view: &SlotView, tip: u64) -> Option<String> {
-    if !file.phase.is_settled() {
-        return Some(format!("the swap is in phase `{}`: the wallet is swept only after the swap is over", file.phase.name()));
-    }
-    if let Phase::Alice(AlicePhase::Done { instance: None, .. }) = &file.phase {
-        return Some("the swap file (made before the instance was recorded in `done`) does not say which instance was ours; recover by hand".into());
-    }
-    if matches!(file.phase, Phase::Alice(AlicePhase::Refunded { .. })) {
-        // The recovery close is final: the instance is closed by definition.
-    } else if let Some(i) = recorded_instance(file) {
-        if at_root.iter().any(|r| r.slot_index == i.slot_index && r.creation_id == i.creation_id) {
-            return Some(format!("the swap's own instance (slot {}) is still at the contract: it is recovered first (`wallet recover`), and swept after it is closed", i.slot_index));
-        }
-    } else if let Some(r) = fund_rec {
-        // No instance was ever recorded, but a funding was sent: it must be settled one way or the other (finality included).
-        let cannot_land = all_unspent(r, &view.plain) && tip >= r.final_after_tip();
-        if !cannot_land {
-            return Some("a funding was sent and the swap file records no instance for it: it is not settled; run `tick --apply`, or wait until the funding can no longer land".into());
-        }
-    }
-    None
-}
-
 /// Sweep everything spendable, minus the fee, to the payout address stored (and sealed) in the swap file.
-pub fn sweep(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
+pub fn sweep<T: NoidWalletTarget + ?Sized>(env: &FlowEnv<'_, T>) -> Result<StepReport, WalletError> {
     check_wallet(env)?;
     let file = env.file;
-    let payout = match file.wallet.as_ref().and_then(|w| w.payout.as_deref()) {
+    let payout = match file.wallet_record().and_then(|w| w.payout.as_deref()) {
         Some(p) => Address::parse(p).map_err(|e| WalletError::Refused(format!("the payout address: {e}")))?,
         None => return refuse("this swap has no payout address: the sweep is refused"),
     };
@@ -651,9 +979,10 @@ pub fn sweep(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
     if payout == opening.root() {
         return refuse("the payout address is the contract's address");
     }
-    let digest = file.public.digest();
+    let digest = file.public_digest();
     let rpath = record_path(env.swap_path, SendKind::Sweep);
     let fund_rec = SendRecord::load(&record_path(env.swap_path, SendKind::Fund), &digest)?;
+    let recover_rec = SendRecord::load(&record_path(env.swap_path, SendKind::Recover), &digest)?;
     let existing = SendRecord::load(&rpath, &digest)?;
     if let Some(r) = &existing {
         if r.target != payout.to_bech32() {
@@ -662,9 +991,9 @@ pub fn sweep(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
     }
     let reads = NodeReads::new(env.rpc);
     let tip = reads.tip()?;
-    let (at_root, _) = reads.root_instances_for_slot(&file.public.opening_hex, recorded_instance(file).map(|i| i.slot_index))?;
+    let (at_root, _) = reads.root_instances_for_slot(file.opening_hex(), file.recorded_instance().map(|i| i.slot_index))?;
     let view = reads.slots_by_owner(&own)?;
-    if let Some(why) = sweep_blocker(file, &at_root, fund_rec.as_ref(), &view, tip) {
+    if let Some(why) = file.sweep_blocker(&at_root, fund_rec.as_ref(), recover_rec.as_ref(), &view, tip) {
         return Ok(StepReport::new(SendKind::Sweep, Outcome::Hold, why));
     }
     let unspent = existing.as_ref().is_some_and(|r| all_unspent(r, &view.plain));
@@ -726,9 +1055,10 @@ pub fn sweep(env: &FlowEnv<'_>) -> Result<StepReport, WalletError> {
                     ));
                     if built.left_over > 0 {
                         rep.notes.push(format!(
-                            "{} spendable coin(s) remain for another sweep (a single transaction spends at most {} coins); run `wallet sweep` again after this sweep is final",
+                            "{} spendable coin(s) remain for another sweep (a single transaction spends at most {} coins); run `{} sweep` again after this sweep is final",
                             built.left_over,
-                            super::MAX_INPUTS
+                            super::MAX_INPUTS,
+                            file.wallet_cmd_prefix()
                         ));
                     }
                     if !env.submit {
@@ -781,16 +1111,15 @@ pub struct Export {
     pub opening_hex: String,
 }
 
-pub fn export(file: &SwapFile, pass: &Passphrase) -> Result<Export, WalletError> {
-    let m = file.decrypt_wallet(pass).map_err(|e| WalletError::Refused(e.to_string()))?;
-    let key = WalletKey::from_secret(m);
-    if key.address().to_bech32() != file.public.params.alice_noid {
+pub fn export<T: NoidWalletTarget + ?Sized>(file: &T, pass: &Passphrase) -> Result<Export, WalletError> {
+    let key = file.decrypt_wallet_key(pass).map_err(|e| WalletError::Refused(e.to_string()))?;
+    if key.address().to_bech32() != file.alice_noid() {
         return refuse("the wallet secret does not derive the swap's recovery address");
     }
     Ok(Export {
         address: key.address().to_bech32(),
         master_secret_hex: zeroize::Zeroizing::new(hex::encode(key.master().bytes())),
-        opening_hex: file.public.opening_hex.clone(),
+        opening_hex: file.opening_hex().to_string(),
     })
 }
 
@@ -848,5 +1177,437 @@ impl<R: JsonRpc> Executor for WalletExecutor<R> {
             (Outcome::Done, _) => Ok(None),
             _ => Err(ExecError::not_sent(summary)),
         }
+    }
+}
+
+#[cfg(test)]
+mod sol_wallet_tests {
+    use std::cell::RefCell;
+
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::secret::Secret;
+    use crate::sol_params::{SolAsset, SolProfileName};
+    use crate::sol_swapfile::SolSwapPublic;
+    use crate::solkey::pubkey_b58;
+    use crate::swapfile::KdfParams;
+    use crate::watch::RpcError;
+
+    struct MockNoidNode {
+        tip: RefCell<u64>,
+        tip_time: RefCell<Option<u64>>,
+        anchor: RefCell<[u8; 32]>,
+        wallet_slots: RefCell<Vec<(u32, u64, u64, String)>>, // (slot, value, creation_id, owner)
+        contract_instances: RefCell<Vec<NoidInstance>>,
+        contract_root: String,
+        fee_1_1: u64,
+        fee_1_2: u64,
+        submitted: RefCell<Vec<String>>,
+    }
+
+    impl MockNoidNode {
+        fn new(tip: u64, tip_time: u64, contract_root: String) -> Self {
+            Self {
+                tip: RefCell::new(tip),
+                tip_time: RefCell::new(Some(tip_time)),
+                anchor: RefCell::new([0x33u8; 32]),
+                wallet_slots: RefCell::new(Vec::new()),
+                contract_instances: RefCell::new(Vec::new()),
+                contract_root,
+                fee_1_1: 10_000,
+                fee_1_2: 12_000,
+                submitted: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn add_wallet_coin(&self, slot: u32, value: u64, creation_id: u64, owner: &Address) {
+            self.wallet_slots
+                .borrow_mut()
+                .push((slot, value, creation_id, owner.to_bech32()));
+        }
+
+        fn set_contract_instances(&self, instances: Vec<NoidInstance>) {
+            *self.contract_instances.borrow_mut() = instances;
+        }
+    }
+
+    impl JsonRpc for MockNoidNode {
+        fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+            match method {
+                "paranoid_blockCount" => Ok(json!(*self.tip.borrow())),
+                "paranoid_getBlockHeader" => match *self.tip_time.borrow() {
+                    Some(ts) => Ok(json!({ "timestamp": ts })),
+                    None => Ok(Value::Null),
+                },
+                "paranoid_getEpochAnchor" => Ok(json!(hex::encode(*self.anchor.borrow()))),
+                "paranoid_estimateFeeDetailed" => {
+                    let n_out = params.get(1).and_then(Value::as_u64).unwrap_or(1);
+                    let fee = if n_out >= 2 { self.fee_1_2 } else { self.fee_1_1 };
+                    Ok(json!({ "fee_micronoid": fee }))
+                }
+                "paranoid_getSlotHintsSalted" => {
+                    let count = params.get(0).and_then(Value::as_u64).unwrap_or(1) as u32;
+                    let hints: Vec<u32> = (500..500 + count).collect();
+                    Ok(json!(hints))
+                }
+                "paranoid_getSlotsByOwner" => {
+                    let owner = params.get(0).and_then(Value::as_str).unwrap_or("");
+                    let list: Vec<Value> = self
+                        .wallet_slots
+                        .borrow()
+                        .iter()
+                        .filter(|(_, _, _, o)| o == owner)
+                        .map(|(s, v, cid, o)| {
+                            json!({
+                                "slot_index": s,
+                                "value": v,
+                                "creation_id": cid,
+                                "owner": o,
+                                "empty": false,
+                            })
+                        })
+                        .collect();
+                    Ok(json!(list))
+                }
+                "paranoid_getObjectInstances" => {
+                    let slots: Vec<Value> = self
+                        .contract_instances
+                        .borrow()
+                        .iter()
+                        .map(|i| {
+                            json!({
+                                "slot_index": i.slot_index,
+                                "value": i.amount_micronoid,
+                                "creation_id": i.creation_id,
+                                "owner": self.contract_root,
+                                "empty": false,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "height": *self.tip.borrow(),
+                        "slots": slots,
+                        "next_slot": Value::Null,
+                    }))
+                }
+                other => Err(RpcError::Decode(format!("unexpected mock RPC method {other}"))),
+            }
+        }
+    }
+
+    impl IntentSubmitter for MockNoidNode {
+        fn submit_tx_intent(&self, intent_hex: &str) -> Result<String, RpcError> {
+            let bytes = hex::decode(intent_hex).map_err(|e| RpcError::Decode(e.to_string()))?;
+            let txid = if let Ok(p) = noid_tx::PagedSpendIntent::from_bytes(&bytes) {
+                noid_tx::hash_paged_spend(&p.pages).unwrap()
+            } else {
+                let obj = noid_tx::experimental_object::ObjectIntent::from_bytes(&bytes).unwrap();
+                noid_tx::hash_paged_spend(&obj.spend.pages).unwrap()
+            };
+            let txid_hex = hex::encode(txid.0);
+            self.submitted.borrow_mut().push(txid_hex.clone());
+            Ok(txid_hex)
+        }
+    }
+
+    fn make_sol_alice_with_wallet() -> (tempfile::TempDir, std::path::PathBuf, SolSwapFile, WalletKey, Address, Passphrase) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alice.sol.json");
+        let pass = Passphrase::new("sol-wallet-flow-test-pass-123");
+        let kdf = KdfParams::fast_for_tests();
+
+        let claim_secret = Secret::from_bytes([0x42u8; 32]);
+        let wallet_key = WalletKey::from_secret(Secret::from_bytes([0x77u8; 32]));
+        let alice_noid = wallet_key.address();
+        let bob_noid = h::addr([0xbb; 32]);
+        let payout = h::addr([0xcc; 32]);
+        let prog = pubkey_b58(&[0x11u8; 32]);
+        let alice_sol = pubkey_b58(&[0x22u8; 32]);
+        let bob_sol = pubkey_b58(&[0x33u8; 32]);
+
+        // Pick an h_create well away from an epoch rotation boundary (multiple of 144 + 20)
+        let base = ((params::TRIAL_START_HEIGHT / params::B_EPOCH) + 2) * params::B_EPOCH + 20;
+        let public = SolSwapPublic::build_alice(
+            &claim_secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &prog,
+            &alice_sol,
+            &bob_sol,
+            None,
+            &alice_noid,
+            &bob_noid,
+            10_000_000,
+            10_000,
+            base,
+        )
+        .unwrap();
+
+        let mut file = SolSwapFile::new_alice(public, &claim_secret, &pass, &kdf, 1_750_000_000).unwrap();
+        file.attach_noid_wallet(&wallet_key, &payout.to_bech32(), &pass, &kdf)
+            .unwrap();
+        file.save_new(&path).unwrap();
+        (dir, path, file, wallet_key, payout, pass)
+    }
+
+    #[test]
+    fn sol_wallet_balance_fund_dry_run_submit_deposit_confirmations_and_guards() {
+        let (_dir, path, file, key, _payout, pass) = make_sol_alice_with_wallet();
+        let h0 = file.public.h_create;
+        let now = 1_750_000_100u64;
+        let node = MockNoidNode::new(h0, now - 10, file.public.contract_root.clone());
+
+        // Export works strictly via SolSwapFile::decrypt_noid_wallet
+        let exp = export(&file, &pass).unwrap();
+        assert_eq!(exp.address, key.address().to_bech32());
+        assert_eq!(exp.master_secret_hex.as_str(), hex::encode(key.master().bytes()));
+        assert_eq!(exp.opening_hex, file.public.opening_hex);
+
+        // 1. Empty wallet: balance reports covers=false; carriers are excluded from plain_total
+        node.add_wallet_coin(1, 50_000_000, noid_tx::native_assets::NATIVE_CREATION_TAG | 1, &key.address());
+        let b0 = balance(&file, &key, &node).unwrap();
+        assert_eq!(b0.plain_total, 0);
+        assert_eq!(b0.carriers, 1);
+        assert!(!b0.covers);
+
+        // Fund holds when balance insufficient
+        let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &node)];
+        let env_dry = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: false, now };
+        let r_insufficient = fund(&env_dry).unwrap();
+        assert_eq!(r_insufficient.outcome, Outcome::Hold);
+        assert!(r_insufficient.summary.contains("Deposit to"));
+
+        // 2. Deposit sufficient plain NOID
+        node.add_wallet_coin(10, 12_000_000, 100, &key.address());
+        let b1 = balance_for_address(&file, &key.address(), &node).unwrap();
+        assert_eq!(b1.plain_total, 12_000_000);
+        assert_eq!(b1.plain_coins, 1);
+        assert_eq!(b1.need, 10_012_000);
+        assert!(b1.covers);
+
+        // 3. Stale tip header (> MAX_NOID_TIP_LAG_S) holds funding
+        *node.tip_time.borrow_mut() = Some(now - crate::sol_engine::MAX_NOID_TIP_LAG_S - 60);
+        let r_stale = fund(&env_dry).unwrap();
+        assert_eq!(r_stale.outcome, Outcome::Hold);
+        assert!(r_stale.summary.contains("not funding"), "{}", r_stale.summary);
+        *node.tip_time.borrow_mut() = Some(now - 10);
+
+        // 4. Past last_funding_tip = lock_by_height - (b_fund + b_final) holds funding
+        let last = last_funding_tip(&file);
+        assert_eq!(
+            last,
+            file.public.lock_by_height
+                - (file.public.sol.profile.gates().b_fund + file.public.sol.profile.gates().b_final)
+        );
+        *node.tip.borrow_mut() = last + 1;
+        let r_late = fund(&env_dry).unwrap();
+        assert_eq!(r_late.outcome, Outcome::Hold);
+        assert!(r_late.summary.contains("last funding height has passed"), "{}", r_late.summary);
+        *node.tip.borrow_mut() = h0;
+
+        // 5. T6 rotation guard refuses building in last rotation_guard_blocks of epoch
+        let epoch_end = ((h0 / params::B_EPOCH) + 1) * params::B_EPOCH;
+        *node.tip.borrow_mut() = epoch_end - 2;
+        if last >= epoch_end - 2 {
+            let err = fund(&env_dry).unwrap_err();
+            assert!(err.to_string().contains("rotates in"), "{err}");
+        }
+        *node.tip.borrow_mut() = h0;
+
+        // 6. Dry-run builds, proves, verifies, and writes NOTHING / sends NOTHING
+        let r_dry = fund(&env_dry).unwrap();
+        assert_eq!(r_dry.outcome, Outcome::DryRun);
+        assert!(r_dry.built_now);
+        assert_eq!(r_dry.amount, Some(10_000_000));
+        assert_eq!(r_dry.target.as_deref(), Some(file.public.contract_root.as_str()));
+        assert!(!record_path(&path, SendKind::Fund).exists());
+        assert!(node.submitted.borrow().is_empty());
+
+        // 7. Submit enforces DEPOSIT_CONFIRMATIONS = 2 before building & writing SendRecord
+        let env_sub = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: true, now };
+        let r_wait0 = fund(&env_sub).unwrap();
+        assert_eq!(r_wait0.outcome, Outcome::Hold);
+        assert_eq!(peek_deposit_first_seen(&path), Some(h0));
+        assert!(!record_path(&path, SendKind::Fund).exists());
+
+        *node.tip.borrow_mut() = h0 + 1;
+        let r_wait1 = fund(&env_sub).unwrap();
+        assert_eq!(r_wait1.outcome, Outcome::Hold);
+        assert!(!record_path(&path, SendKind::Fund).exists());
+
+        *node.tip.borrow_mut() = h0 + DEPOSIT_CONFIRMATIONS;
+        let r_sent = fund(&env_sub).unwrap();
+        assert_eq!(r_sent.outcome, Outcome::Sent);
+        assert!(r_sent.built_now);
+        let fund_rec_path = record_path(&path, SendKind::Fund);
+        assert!(fund_rec_path.exists());
+        let saved_rec = SendRecord::load(&fund_rec_path, &file.public.digest())
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(saved_rec.txid.clone()), r_sent.txid);
+        assert_eq!(node.submitted.borrow().len(), 1);
+
+        // 8. Re-running fund --submit inside epoch window resends EXACT same txid/bytes (never builds a 2nd funding)
+        let r_resend = fund(&env_sub).unwrap();
+        assert_eq!(r_resend.outcome, Outcome::Sent);
+        assert!(!r_resend.built_now);
+        assert_eq!(r_resend.txid, r_sent.txid);
+        assert_eq!(node.submitted.borrow().len(), 2);
+        assert_eq!(node.submitted.borrow()[0], node.submitted.borrow()[1]);
+    }
+
+    #[test]
+    fn sol_wallet_recover_and_sweep_lifecycle_with_f10_multi_sweep() {
+        let (_dir, path, mut file, key, payout, _pass) = make_sol_alice_with_wallet();
+        let d = file.public.deadline_height;
+        let now = 1_750_000_500u64;
+        // Pick a tip right at deadline - 1 so next block == deadline (and make sure it's not inside rotation guard)
+        let recover_tip = {
+            let mut t = d - 1;
+            while matches!(file.rotation_guard(t + 1), RotationGuard::WaitForBoundary { .. }) {
+                t += 1;
+            }
+            t
+        };
+        let node = MockNoidNode::new(d - 5, now - 10, file.public.contract_root.clone());
+        let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &node)];
+
+        // 1. Recover refused in Created phase
+        let env_dry = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: false, now };
+        assert!(recover(&env_dry, file.public.max_fee_micronoid).is_err());
+
+        // Move to NoidFunded without slot -> refused
+        file.phase = SolPhase::NoidFunded;
+        let env_no_slot = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: false, now };
+        assert!(recover(&env_no_slot, file.public.max_fee_micronoid).is_err());
+
+        // Set funded slot and place instance on chain
+        file.noid_funded_slot = Some((42, 777));
+        node.set_contract_instances(vec![NoidInstance {
+            slot_index: 42,
+            creation_id: 777,
+            amount_micronoid: file.public.amount_micronoid,
+        }]);
+
+        // 2. recovery_fee returns exact HashTimeLockV2 max_fee_micronoid
+        let rfee = recovery_fee(&file, &NodeReads::new(&node)).unwrap();
+        assert_eq!(rfee, file.public.max_fee_micronoid);
+
+        // 3. Before deadline: recover returns Outcome::Hold
+        let env_pre = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: false, now };
+        let r_early = recover(&env_pre, rfee).unwrap();
+        assert_eq!(r_early.outcome, Outcome::Hold);
+        assert!(r_early.summary.contains("opens at the deadline"), "{}", r_early.summary);
+
+        // 4. At/after deadline: dry-run builds & verifies, writes nothing; submit writes .wallet-recover.json BEFORE broadcast
+        *node.tip.borrow_mut() = recover_tip;
+        let r_rec_dry = recover(&env_pre, rfee).unwrap();
+        assert_eq!(r_rec_dry.outcome, Outcome::DryRun);
+        assert_eq!(r_rec_dry.fee, Some(file.public.max_fee_micronoid));
+        assert_eq!(
+            r_rec_dry.amount,
+            Some(file.public.amount_micronoid - file.public.max_fee_micronoid)
+        );
+        assert!(!record_path(&path, SendKind::Recover).exists());
+
+        let env_rec_sub = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: true, now };
+        let r_rec_sub = recover(&env_rec_sub, rfee).unwrap();
+        assert_eq!(r_rec_sub.outcome, Outcome::Sent);
+        assert!(record_path(&path, SendKind::Recover).exists());
+
+        // 5. Sweep blocked while phase is non-terminal (NoidFunded)
+        node.add_wallet_coin(50, 9_900_000, 888, &key.address());
+        let r_sw_nonterm = sweep(&env_pre).unwrap();
+        assert_eq!(r_sw_nonterm.outcome, Outcome::Hold);
+        assert!(r_sw_nonterm.summary.contains("only after the swap is over"), "{}", r_sw_nonterm.summary);
+
+        // 6. Sweep blocked even in terminal Refunded phase if contract slot is still open!
+        file.phase = SolPhase::Refunded;
+        let env_term_dry = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: false, now };
+        let r_sw_open = sweep(&env_term_dry).unwrap();
+        assert_eq!(r_sw_open.outcome, Outcome::Hold);
+        assert!(r_sw_open.summary.contains("still at the contract"), "{}", r_sw_open.summary);
+
+        // 7. Contract slot closed -> sweep dry-run & submit succeed strictly to AAD-pinned payout
+        node.set_contract_instances(vec![]);
+        let r_sw_dry = sweep(&env_term_dry).unwrap();
+        assert_eq!(r_sw_dry.outcome, Outcome::DryRun);
+        assert_eq!(r_sw_dry.target.as_deref(), Some(payout.to_bech32().as_str()));
+        assert!(!record_path(&path, SendKind::Sweep).exists());
+
+        let env_term_sub = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: true, now };
+        let r_sw_sub = sweep(&env_term_sub).unwrap();
+        assert_eq!(r_sw_sub.outcome, Outcome::Sent);
+        assert_eq!(r_sw_sub.target.as_deref(), Some(payout.to_bech32().as_str()));
+        let sweep_rec_path = record_path(&path, SendKind::Sweep);
+        let first_sweep = SendRecord::load(&sweep_rec_path, &file.public.digest())
+            .unwrap()
+            .unwrap();
+
+        // 8. F-10 multi-sweep archiving: first sweep coin spent & final, new late coin arrives -> archives first record and sweeps remainder!
+        node.wallet_slots.borrow_mut().clear();
+        node.add_wallet_coin(60, 2_000_000, 999, &key.address());
+        let mut final_tip = first_sweep.final_after_tip();
+        while matches!(file.rotation_guard(final_tip + 1), RotationGuard::WaitForBoundary { .. }) {
+            final_tip += 1;
+        }
+        *node.tip.borrow_mut() = final_tip;
+
+        let r_sw2 = sweep(&env_term_sub).unwrap();
+        assert_eq!(r_sw2.outcome, Outcome::Sent);
+        assert_ne!(r_sw2.txid, r_sw_sub.txid);
+        let archived = path
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .any(|name| name.contains(".wallet-sweep.") && name.ends_with(".done.json"));
+        assert!(archived, "expected F-10 archived .done.json sweep record");
+    }
+
+    #[test]
+    fn sol_wallet_recover_next_judge_preserves_recorded_txid() {
+        let (_dir, path, mut file, key, _payout, _pass) = make_sol_alice_with_wallet();
+        let d = file.public.deadline_height;
+        let now = 1_750_000_900u64;
+        let mut recover_tip = d - 1;
+        while matches!(file.rotation_guard(recover_tip + 1), RotationGuard::WaitForBoundary { .. }) {
+            recover_tip += 1;
+        }
+        let node = MockNoidNode::new(recover_tip, now - 10, file.public.contract_root.clone());
+        let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &node)];
+
+        file.phase = SolPhase::NoidFunded;
+        file.noid_funded_slot = Some((42, 777));
+        node.set_contract_instances(vec![NoidInstance {
+            slot_index: 42,
+            creation_id: 777,
+            amount_micronoid: file.public.amount_micronoid,
+        }]);
+
+        let rfee = recovery_fee(&file, &NodeReads::new(&node)).unwrap();
+        let env_sub = FlowEnv { swap_path: &path, file: &file, key: &key, rpc: &node, nodes: &nodes, submit: true, now };
+        let r_sub = recover(&env_sub, rfee).unwrap();
+        assert_eq!(r_sub.outcome, Outcome::Sent);
+        let rec = SendRecord::load(&record_path(&path, SendKind::Recover), &file.public.digest())
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_sub.txid.as_deref(), Some(rec.txid.as_str()));
+
+        // Close the contract slot and advance past `final_after_tip` so `next_step` returns `Next::Judge`.
+        node.set_contract_instances(vec![]);
+        *node.tip.borrow_mut() = rec.final_after_tip();
+
+        let r_done = recover(&env_sub, rfee).unwrap();
+        assert_eq!(r_done.outcome, Outcome::Done, "{}", r_done.summary);
+        assert_eq!(
+            r_done.txid,
+            Some(rec.txid.clone()),
+            "Next::Judge must preserve the recorded recovery txid"
+        );
     }
 }

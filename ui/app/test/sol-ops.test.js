@@ -2238,3 +2238,289 @@ test("Track 3C: runSolBundleDigest, runSolSignMessage, runSolVerifyMessage, and 
     );
   }
 });
+
+test("Track 4C: managed Parano1d swap wallet creation, zero-secret projection, deriveNextAction, balance, fund/recover/sweep & embedded sol claim", async (t) => {
+  const root = makeTempSolDir(t);
+  const NOID_PAYOUT = noidAddress(0x33);
+  const NOID_WALLET_ADDR = noidAddress(0x44);
+  const NOID_OTHER = noidAddress(0x55);
+
+  // 1. keygenAndCreateSwap refuses Bob with generateNoidWallet / noidPayout, refuses noidPayout == bobNoid, refuses noidPayout without generateNoidWallet
+  await assert.rejects(
+    () =>
+      solOps.keygenAndCreateSwap(
+        {
+          solDir: root,
+          id: "bob-bad-wallet",
+          role: "bob",
+          profile: "sol-devnet",
+          asset: "sol",
+          bobNoid: BOB_NOID,
+          bobSender: TEST_BOB_SOL,
+          noidAmount: "10",
+          solAmount: "0.1",
+          generateNoidWallet: true,
+          noidPayout: NOID_PAYOUT,
+          bundle: { version: 1, opening_hex: "aa".repeat(32) },
+        },
+        { passphrase: PASSPHRASE }
+      ),
+    (e) => e.status === 400 && /only supported for Alice/i.test(e.message)
+  );
+  await assert.rejects(
+    () =>
+      solOps.keygenAndCreateSwap(
+        {
+          solDir: root,
+          id: "alice-same-payout",
+          role: "alice",
+          profile: "sol-devnet",
+          asset: "sol",
+          bobNoid: BOB_NOID,
+          aliceReceiver: TEST_ALICE_SOL,
+          bobSender: TEST_BOB_SOL,
+          noidAmount: "10",
+          solAmount: "0.1",
+          hCreate: "1000",
+          generateNoidWallet: true,
+          noidPayout: BOB_NOID,
+        },
+        { passphrase: PASSPHRASE }
+      ),
+    (e) => e.status === 400 && /distinct from bob_noid/i.test(e.message)
+  );
+  await assert.rejects(
+    () =>
+      solOps.keygenAndCreateSwap(
+        {
+          solDir: root,
+          id: "alice-payout-only",
+          role: "alice",
+          profile: "sol-devnet",
+          asset: "sol",
+          aliceNoid: ALICE_NOID,
+          bobNoid: BOB_NOID,
+          aliceReceiver: TEST_ALICE_SOL,
+          bobSender: TEST_BOB_SOL,
+          noidAmount: "10",
+          solAmount: "0.1",
+          hCreate: "1000",
+          noidPayout: NOID_PAYOUT,
+        },
+        { passphrase: PASSPHRASE }
+      ),
+    (e) => e.status === 400 && /requires generate_noid_wallet/i.test(e.message)
+  );
+
+  // 2. keygenAndCreateSwap for Alice with generateNoidWallet: true runs `wallet new`, passes `--wallet` & `--payout` (omitting `--alice-noid`), and wipes temp wallet file in finally!
+  const calls = [];
+  let seenTmpWalletPath = null;
+  let seenTmpDir = null;
+  const created = await solOps.keygenAndCreateSwap(
+    {
+      solDir: root,
+      id: "alice-managed",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      bobNoid: BOB_NOID,
+      aliceReceiver: TEST_ALICE_SOL,
+      bobSender: TEST_BOB_SOL,
+      noidAmount: "10",
+      solAmount: "0.1",
+      hCreate: "1000",
+      generateNoidWallet: true,
+      noidPayout: NOID_PAYOUT,
+    },
+    {
+      passphrase: PASSPHRASE,
+      execFile: (bin, args, opts, cb) => {
+        calls.push({ bin, args: [...args], env: { ...opts.env } });
+        if (args[0] === "wallet" && args[1] === "new") {
+          const outPath = args[args.indexOf("--out") + 1];
+          seenTmpWalletPath = outPath;
+          seenTmpDir = path.dirname(outPath);
+          fs.writeFileSync(outPath, JSON.stringify({ address: NOID_WALLET_ADDR, secret: { ct: "TEMP_WALLET_SECRET" } }), { mode: 0o600 });
+          return cb(null, JSON.stringify({ address: NOID_WALLET_ADDR, wallet_file: outPath }), "");
+        }
+        if (args[0] === "sol" && args[1] === "new-alice") {
+          assert.equal(args.includes("--alice-noid"), false, "sol new-alice must omit manual --alice-noid when --wallet is passed");
+          assert.equal(args[args.indexOf("--payout") + 1], NOID_PAYOUT);
+          assert.equal(args[args.indexOf("--wallet") + 1], seenTmpWalletPath);
+          const outSwap = args[args.indexOf("--out") + 1];
+          const rawSwap = makeSolSwapJson({
+            role: "alice",
+            profile: "sol-devnet",
+            asset: "sol",
+            phase: "created",
+            aliceNoid: NOID_WALLET_ADDR,
+          });
+          rawSwap.wallet = {
+            address: NOID_WALLET_ADDR,
+            payout: NOID_PAYOUT,
+            secret: { ciphertext: "WALLET_SEALED_SECRET_MUST_NEVER_LEAK", nonce_hex: "ab".repeat(12) },
+          };
+          fs.writeFileSync(outSwap, JSON.stringify(rawSwap, null, 2), { mode: 0o600 });
+          fs.writeFileSync(args[args.indexOf("--bundle") + 1], JSON.stringify(rawSwap.public, null, 2), { mode: 0o600 });
+          return cb(null, JSON.stringify({ role: "alice", phase: "created" }), "");
+        }
+        return cb(new Error(`unexpected call: ${args.join(" ")}`), "", "");
+      },
+    }
+  );
+  assert.equal(created.ok, true);
+  assert.equal(fs.existsSync(seenTmpWalletPath), false, "temp noid-wallet.json must be wiped and unlinked in finally");
+  assert.equal(fs.existsSync(seenTmpDir), false, "temp 0700 dir must be removed in finally");
+  assert.equal(created.swap.hasNoidWallet, true);
+  assert.equal(created.swap.noidWalletAddress, NOID_WALLET_ADDR);
+  assert.equal(created.swap.noidPayout, NOID_PAYOUT);
+  const pubJson = JSON.stringify(created.swap);
+  assert.ok(!pubJson.includes("WALLET_SEALED_SECRET_MUST_NEVER_LEAK"));
+  assert.equal(secrets.hasSecretField(created.swap), false);
+
+  // 3. deriveNextAction for managed Alice: created -> fund_noid (managed), post-D -> refund_noid (aliceRefundNoWallet: false), terminal -> sweep_noid
+  assert.equal(created.swap.nextAction.kind, "fund_noid");
+  assert.equal(created.swap.nextAction.label, "Deposit NOID to your swap wallet, then fund the contract");
+  assert.equal(created.swap.nextAction.fundNoid.managed, true);
+  assert.equal(created.swap.nextAction.fundNoid.depositAddress, NOID_WALLET_ADDR);
+  assert.equal(created.swap.nextAction.fundNoid.payout, NOID_PAYOUT);
+
+  const refundNext = solOps.deriveNextAction({ ...created.swap, phase: "noid_funded", pastDeadline: true });
+  assert.equal(refundNext.kind, "refund_noid");
+  assert.equal(refundNext.label, "Refund NOID from swap contract");
+  assert.equal(refundNext.aliceRefundNoWallet, false);
+
+  const unmanagedRefundNext = solOps.deriveNextAction({ ...created.swap, hasNoidWallet: false, phase: "noid_funded", pastDeadline: true });
+  assert.equal(unmanagedRefundNext.kind, "refund_noid");
+  assert.equal(unmanagedRefundNext.aliceRefundNoWallet, true);
+
+  for (const termPhase of ["settled", "refunded", "aborted"]) {
+    const sweepNext = solOps.deriveNextAction({ ...created.swap, phase: termPhase });
+    assert.equal(sweepNext.kind, "sweep_noid");
+    assert.equal(sweepNext.payout, NOID_PAYOUT);
+  }
+
+  // 4. expectedConfirmText & SOL_CONFIRM_KINDS cover fund_noid, refund_noid, sweep_noid
+  assert.ok(solOps.SOL_CONFIRM_KINDS.includes("fund_noid"));
+  assert.ok(solOps.SOL_CONFIRM_KINDS.includes("refund_noid"));
+  assert.ok(solOps.SOL_CONFIRM_KINDS.includes("sweep_noid"));
+  assert.equal(solOps.expectedConfirmText(created.swap, "fund_noid"), "SEND FUND_NOID 10 NOID ON DEVNET");
+  assert.equal(solOps.expectedConfirmText(created.swap, "refund_noid"), "SEND REFUND_NOID 10 NOID ON DEVNET");
+  const expectedSweepPhrase = `SWEEP NOID TO ${NOID_PAYOUT.slice(0, 6)}...${NOID_PAYOUT.slice(-6)} ON DEVNET`;
+  assert.equal(solOps.expectedConfirmText(created.swap, "sweep_noid"), expectedSweepPhrase);
+  assert.equal(created.swap.expectedConfirms.fund_noid, "SEND FUND_NOID 10 NOID ON DEVNET");
+  assert.equal(created.swap.expectedConfirms.sweep_noid, expectedSweepPhrase);
+
+  // 5. runSolNoidWalletBalance is passphrase-free, computes exact BigInt shortfall, and enforces sol-mainnet dual-RPC
+  const balRes = await solOps.runSolNoidWalletBalance(
+    { solDir: root, id: "alice-managed", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
+    {
+      execFile: (_bin, args, opts, cb) => {
+        assert.deepEqual(args.slice(0, 3), ["sol", "wallet", "balance"]);
+        assert.equal(opts.env.SWAP_PASSPHRASE, undefined, "balance must be passphrase-free");
+        assert.ok(args.includes("--single-node-ok"));
+        assert.ok(args.includes("--json"));
+        cb(
+          null,
+          JSON.stringify({
+            address: NOID_WALLET_ADDR,
+            payout: NOID_PAYOUT,
+            plain_micronoid: 4_500_000,
+            needed_micronoid: 10_050_000,
+            deposit_covers: false,
+            deposit_confirmed: false,
+            has_pending_record: false,
+          }),
+          ""
+        );
+      },
+    }
+  );
+  assert.equal(balRes.ok, true);
+  assert.equal(balRes.balance.shortfall_micronoid, "5550000");
+  assert.equal(balRes.balance.plain_noid, "4.5");
+  assert.equal(balRes.balance.needed_noid, "10.05");
+  assert.equal(balRes.balance.shortfall_noid, "5.55");
+
+  // 6. runSolFundNoid / runSolRecoverNoid / runSolSweepNoid: typed confirm, maybe_sent -> maybeSent: true (504), address pre-check mismatch refused!
+  await assert.rejects(
+    () =>
+      solOps.runSolFundNoid(
+        {
+          solDir: root,
+          id: "alice-managed",
+          send: true,
+          typedConfirm: "WRONG",
+          noidRpc: "http://127.0.0.1:9601",
+          allowSingleRpc: true,
+        },
+        { passphrase: PASSPHRASE }
+      ),
+    (e) => e.status === 400 && e.code === "CONFIRM_REQUIRED"
+  );
+
+  await assert.rejects(
+    () =>
+      solOps.runSolFundNoid(
+        {
+          solDir: root,
+          id: "alice-managed",
+          send: true,
+          typedConfirm: "SEND FUND_NOID 10 NOID ON DEVNET",
+          noidRpc: "http://127.0.0.1:9601",
+          allowSingleRpc: true,
+        },
+        {
+          passphrase: PASSPHRASE,
+          execFile: (_bin, _args, _opts, cb) => {
+            const err = Object.assign(new Error("exit 1"), { code: 1 });
+            cb(err, JSON.stringify({ step: "fund", outcome: "maybe_sent", summary: "uncertain broadcast" }), "MAY HAVE BEEN SENT");
+          },
+        }
+      ),
+    (e) => e.status === 504 && e.maybeSent === true && e.code === "MAYBE_SENT"
+  );
+
+  // runSolSweepNoid MUST fail closed if `sol wallet address` payout disagrees with swap.noidPayout!
+  let sweepInvoked = false;
+  await assert.rejects(
+    () =>
+      solOps.runSolSweepNoid(
+        {
+          solDir: root,
+          id: "alice-managed",
+          send: false,
+          noidRpc: "http://127.0.0.1:9601",
+          allowSingleRpc: true,
+        },
+        {
+          passphrase: PASSPHRASE,
+          execFile: (_bin, args, _opts, cb) => {
+            if (args[2] === "address") {
+              return cb(null, JSON.stringify({ address: NOID_WALLET_ADDR, payout: NOID_OTHER }), "");
+            }
+            sweepInvoked = true;
+            return cb(null, "{}", "");
+          },
+        }
+      ),
+    (e) => e.status === 409 && e.code === "PAYOUT_MISMATCH"
+  );
+  assert.equal(sweepInvoked, false, "sweep must NEVER run when address pre-check payout disagrees");
+
+  // 7. runSolClaimNoid omits `--wallet` for Alice with embedded wallet (zero deps.walletPath required!)
+  const claimRes = await solOps.runSolClaimNoid(
+    { solDir: root, id: "alice-managed", send: false, noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
+    {
+      passphrase: PASSPHRASE,
+      execFile: (_bin, args, opts, cb) => {
+        assert.equal(args.includes("--wallet"), false, "embedded wallet Alice sol claim must omit --wallet");
+        assert.equal(args.includes("--passphrase-env"), true);
+        assert.equal(opts.env.SWAP_PASSPHRASE, PASSPHRASE);
+        cb(null, JSON.stringify({ ok: true, submitted: false, role: "alice", action: "refund_noid" }), "");
+      },
+    }
+  );
+  assert.equal(claimRes.ok, true);
+  assert.equal(claimRes.confirmKind, "refund_noid");
+});

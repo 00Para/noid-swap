@@ -16,6 +16,21 @@
     { id: "close", label: "Close Escrow", expectedKey: "close" },
     { id: "claim_noid", label: "Claim NOID (external wallet)", expectedKey: "claim_noid" },
   ];
+  const MANAGED_NOID_ACTIONS = [
+    { id: "fund_noid", label: "Fund NOID contract", expectedKey: "fund_noid" },
+    { id: "refund_noid", label: "Refund NOID", expectedKey: "refund_noid" },
+    { id: "sweep_noid", label: "Sweep leftover NOID to payout", expectedKey: "sweep_noid" },
+  ];
+  function isNoidAction(actionId) {
+    return actionId === "claim_noid" || actionId === "fund_noid" || actionId === "refund_noid" || actionId === "sweep_noid";
+  }
+  function actionsForSwap(swap) {
+    if (swap && swap.hasNoidWallet === true) {
+      const base = swap.role === "alice" ? HTLC_ACTIONS.filter((a) => a.id !== "claim_noid") : HTLC_ACTIONS;
+      return [MANAGED_NOID_ACTIONS[0], ...base, MANAGED_NOID_ACTIONS[1], MANAGED_NOID_ACTIONS[2]];
+    }
+    return HTLC_ACTIONS;
+  }
   const STEPPER_STEPS = [
     { key: "setup", num: 1, label: "Setup & Verify" },
     { key: "fund", num: 2, label: "Fund & Lock" },
@@ -91,7 +106,10 @@
       timelock: "",
       bundleText: "",
       generateSolPubkey: true,
+      generateNoidWallet: true,
+      noidPayout: "",
     },
+    noidPayoutPrefilled: false,
     opForm: {
       action: "lock",
       timelock: "",
@@ -122,6 +140,12 @@
       swapId: "",
       loading: false,
       plan: null,
+      error: "",
+    },
+    noidBalance: {
+      swapId: "",
+      loading: false,
+      data: null,
       error: "",
     },
     autopilot: {
@@ -158,16 +182,35 @@
     close_sol: "close",
     claim_noid: "claim_noid",
     refund_noid: "claim_noid",
+    fund_noid: "fund_noid",
+    sweep_noid: "sweep_noid",
   };
 
-  function syncActionFromNext(swap) {
+  function resolveStageActionKind(swap) {
     const kind =
       swap && swap.nextAction && typeof swap.nextAction.kind === "string"
         ? swap.nextAction.kind.trim().toLowerCase()
         : "";
-    const mapped = NEXT_KIND_TO_ACTION[kind];
-    if (mapped && HTLC_ACTIONS.some((a) => a.id === mapped)) {
+    if (swap && swap.hasNoidWallet === true) {
+      if (kind === "fund_noid" || kind === "refund_noid" || kind === "sweep_noid") return kind;
+      const p = String(swap.phase || "").toLowerCase();
+      if (swap.role === "alice" && (p === "created" || p === "init" || p === "ready")) {
+        return "fund_noid";
+      }
+    }
+    return NEXT_KIND_TO_ACTION[kind] || null;
+  }
+
+  function syncActionFromNext(swap) {
+    const allowed = actionsForSwap(swap);
+    const mapped = resolveStageActionKind(swap);
+    if (mapped && allowed.some((a) => a.id === mapped)) {
       ui.opForm.action = mapped;
+      ui.opForm.typedConfirm = "";
+      return;
+    }
+    if (!allowed.some((a) => a.id === ui.opForm.action)) {
+      ui.opForm.action = allowed[0].id;
       ui.opForm.typedConfirm = "";
     }
   }
@@ -463,6 +506,7 @@
     ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
     ui.bundleExport = { swapId: "", filename: "", text: "" };
     ui.depositPlan = { swapId: id, loading: false, plan: null, error: "" };
+    ui.noidBalance = { swapId: id, loading: false, data: null, error: "" };
     ui.autopilot = { swapId: id, loading: false, data: null, error: "" };
     ui.autopilotForm = { swapId: id, open: false, statements: {}, typedAmount: "", autoSweep: false, sweepTo: "" };
     ui.backupBox = { swapId: id, kind: "", text: "" };
@@ -544,7 +588,7 @@
   }
 
   async function prefillNoidRpcsFromSettings() {
-    if (ui.config.noidRpc.trim() && ui.config.noidRpc2.trim()) return;
+    if (ui.config.noidRpc.trim() && ui.config.noidRpc2.trim() && ui.noidPayoutPrefilled) return;
     try {
       const r = await apiJson("GET", "/api/settings");
       const s = r && r.settings;
@@ -557,6 +601,12 @@
       }
       if (s.noid_rpc2_remote === true) {
         ui.config.noidRpc2IsRemote = true;
+      }
+      if (!ui.noidPayoutPrefilled) {
+        ui.noidPayoutPrefilled = true;
+        if (!ui.createForm.noidPayout.trim() && typeof s.noid_payout === "string" && s.noid_payout.trim()) {
+          ui.createForm.noidPayout = s.noid_payout.trim();
+        }
       }
     } catch {
       /* standalone mode or test router without /api/settings */
@@ -719,6 +769,7 @@
     const isAlice = cf.role === "alice";
     const isBob = cf.role === "bob";
     const genKey = Boolean(cf.generateSolPubkey);
+    const genNoidWallet = isAlice && Boolean(cf.generateNoidWallet);
 
     // The name is only the file name of the swap on this computer (it never goes on a chain), so a blank one is made up: the date and six random letters or digits. The program never overwrites a swap file, so a clash would be refused.
     if (!cf.id.trim()) {
@@ -745,8 +796,13 @@
       render();
       return;
     }
-    if (isAlice && !cf.aliceNoid.trim()) {
+    if (isAlice && !genNoidWallet && !cf.aliceNoid.trim()) {
       setNotice("warn", "Your NOID address is required.");
+      render();
+      return;
+    }
+    if (isAlice && genNoidWallet && !cf.noidPayout.trim()) {
+      setNotice("warn", "Enter your personal Parano1d payout address (o1...), or untick the built-in swap wallet box.");
       render();
       return;
     }
@@ -780,7 +836,7 @@
         programId: ui.config.programId.trim() || undefined,
         noidAmount: cf.noidAmount.trim(),
         solAmount: cf.solAmount.trim(),
-        aliceNoid: isAlice ? cf.aliceNoid.trim() : undefined,
+        aliceNoid: isAlice && !genNoidWallet ? cf.aliceNoid.trim() : undefined,
         bobNoid: cf.bobNoid.trim(),
         aliceReceiver: isAlice && genKey ? undefined : (cf.aliceReceiver.trim() || undefined),
         bobSender: isBob && genKey ? undefined : (cf.bobSender.trim() || undefined),
@@ -791,6 +847,12 @@
         noidRpc: ui.config.noidRpc.trim() || undefined,
         allowPlainHttp: ui.config.profile !== "sol-mainnet" ? Boolean(ui.config.allowPlainHttp) : false,
       };
+      if (genNoidWallet) {
+        body.generate_noid_wallet = true;
+        if (cf.noidPayout.trim()) {
+          body.noid_payout = cf.noidPayout.trim();
+        }
+      }
       const res = await apiJson("POST", "/api/sol/swaps/create", body);
       ui.createForm.bundleText = "";
       if (res && res.swap && res.swap.id) {
@@ -1016,6 +1078,64 @@
     });
   }
 
+  async function onCheckNoidBalance() {
+    const swap = ui.selectedSwap;
+    if (!swap || !swap.hasNoidWallet) return;
+    if (isSwapMainnetBlocked(swap)) {
+      const msg = "Mainnet is fail-closed: NOID balance check is disabled.";
+      ui.noidBalance = { swapId: swap.id, loading: false, data: null, error: msg };
+      setNotice("danger", msg);
+      render();
+      return;
+    }
+    if (!ui.config.noidRpc.trim()) {
+      const msg = "Parano1d NOID RPC URL is required to check swap wallet balance. Configure it in Settings & RPCs.";
+      ui.noidBalance = { swapId: swap.id, loading: false, data: null, error: msg };
+      setNotice("warn", msg);
+      render();
+      return;
+    }
+    const reqSwapId = swap.id;
+    await runBusy(async () => {
+      ui.noidBalance = {
+        swapId: reqSwapId,
+        loading: true,
+        data: ui.noidBalance.swapId === reqSwapId ? ui.noidBalance.data : null,
+        error: "",
+      };
+      render();
+      const body = {
+        id: reqSwapId,
+        noid_rpc: ui.config.noidRpc.trim(),
+      };
+      if (ui.config.noidRpc2.trim()) body.noid_rpc_2 = ui.config.noidRpc2.trim();
+      if (ui.config.noidRpc2IsRemote) body.noid_rpc2_is_remote = true;
+      if (swap.profile !== "sol-mainnet") {
+        if (ui.config.allowSingleRpc) body.allow_single_rpc = true;
+        if (ui.config.allowPlainHttp) body.allow_plain_http = true;
+      }
+      try {
+        const res = await apiJson("POST", "/api/sol/swaps/noid-balance", body);
+        if (ui.selectedSwapId !== reqSwapId) return;
+        ui.noidBalance = {
+          swapId: reqSwapId,
+          loading: false,
+          data: res && res.balance && typeof res.balance === "object" ? res.balance : res,
+          error: "",
+        };
+        setNotice("ok", `Checked Parano1d swap wallet balance for ${reqSwapId}.`);
+        setLog("ok", res);
+      } catch (e) {
+        const msg = e && e.message ? e.message : "Could not check Parano1d swap wallet balance.";
+        if (ui.selectedSwapId === reqSwapId) {
+          ui.noidBalance = { swapId: reqSwapId, loading: false, data: null, error: msg };
+        }
+        setNotice("danger", msg);
+        setLog("err", (e && e.data) || { ok: false, error: msg, code: e && e.code ? e.code : undefined });
+      }
+    });
+  }
+
   function canArmAutopilot(swap, ap) {
     if (!swap || !ap || isSwapTerminal(swap)) return false;
     if (ui.busy || isSwapMainnetBlocked(swap)) return false;
@@ -1194,8 +1314,14 @@
     });
   }
 
-  function currentActionSpec() {
-    return HTLC_ACTIONS.find((a) => a.id === ui.opForm.action) || HTLC_ACTIONS[0];
+  function clusterConfirmLabel(swap) {
+    const prof = String((swap && swap.profile) || "").toLowerCase();
+    return prof === "sol-mainnet" ? "MAINNET" : prof === "sol-rehearsal" ? "REHEARSAL" : "DEVNET";
+  }
+
+  function currentActionSpec(swap) {
+    const allowed = actionsForSwap(swap || ui.selectedSwap);
+    return allowed.find((a) => a.id === ui.opForm.action) || allowed[0];
   }
 
   function actionLabelForSwap(spec, swap) {
@@ -1207,13 +1333,29 @@
 
   function expectedConfirmForActive() {
     const swap = ui.selectedSwap;
-    if (!swap || !swap.expectedConfirms) return "";
-    const spec = currentActionSpec();
+    if (!swap) return "";
+    const spec = currentActionSpec(swap);
+    const ec = swap.expectedConfirms && typeof swap.expectedConfirms === "object" ? swap.expectedConfirms : {};
     if (spec.id === "claim_noid") {
       const key = swap.role === "alice" ? "refund_noid" : "claim_noid";
-      return swap.expectedConfirms[key] || "";
+      return ec[key] || "";
     }
-    return swap.expectedConfirms[spec.expectedKey] || "";
+    if (ec[spec.expectedKey]) return ec[spec.expectedKey];
+    const cluster = clusterConfirmLabel(swap);
+    if (spec.id === "fund_noid" && swap.hasNoidWallet && swap.noidAmount) {
+      return `SEND FUND_NOID ${swap.noidAmount} NOID ON ${cluster}`;
+    }
+    if (spec.id === "refund_noid" && swap.hasNoidWallet && swap.noidAmount) {
+      return `SEND REFUND_NOID ${swap.noidAmount} NOID ON ${cluster}`;
+    }
+    if (spec.id === "sweep_noid" && swap.hasNoidWallet) {
+      const dest = typeof swap.noidPayout === "string" ? swap.noidPayout.trim() : "";
+      if (dest.length >= 16) {
+        return `SWEEP NOID TO ${dest.slice(0, 6)}...${dest.slice(-6)} ON ${cluster}`;
+      }
+      return "";
+    }
+    return "";
   }
 
   async function onHtlcAction(send) {
@@ -1229,12 +1371,13 @@
       render();
       return;
     }
-    const spec = currentActionSpec();
+    const spec = currentActionSpec(swap);
     const actionLabel = actionLabelForSwap(spec, swap);
     const backendAction = spec.id === "refund_close" ? "refund" : spec.id;
     const expected = expectedConfirmForActive();
+    const isNoidAct = isNoidAction(backendAction);
 
-    if (backendAction === "claim_noid") {
+    if (isNoidAct) {
       if (!ui.config.noidRpc.trim()) {
         setNotice("warn", `Parano1d NOID RPC URL is required for ${actionLabel}.`);
         render();
@@ -1261,12 +1404,13 @@
       if (spec.id === "refund_close") body.andClose = true;
       if (send) body.typedConfirm = ui.opForm.typedConfirm.trim();
       if (ui.opForm.timelock.trim() && backendAction === "lock") body.timelock = ui.opForm.timelock.trim();
-      if (ui.opForm.priorityFee.trim() && backendAction !== "claim_noid") body.priorityFee = ui.opForm.priorityFee.trim();
-      if (ui.opForm.maxPriorityFee.trim() && backendAction !== "claim_noid") body.maxPriorityFee = ui.opForm.maxPriorityFee.trim();
+      if (ui.opForm.priorityFee.trim() && !isNoidAct) body.priorityFee = ui.opForm.priorityFee.trim();
+      if (ui.opForm.maxPriorityFee.trim() && !isNoidAct) body.maxPriorityFee = ui.opForm.maxPriorityFee.trim();
 
-      if (backendAction === "claim_noid") {
+      if (isNoidAct) {
         body.noidRpc = ui.config.noidRpc.trim();
         if (ui.config.noidRpc2.trim()) body.noidRpc2 = ui.config.noidRpc2.trim();
+        if (ui.config.noidRpc2IsRemote) body.noidRpc2IsRemote = true;
       } else {
         body.rpc = ui.config.rpc.trim();
         if (ui.config.rpc2.trim()) body.rpc2 = ui.config.rpc2.trim();
@@ -1529,6 +1673,16 @@
 
     if (swap.role === "alice") {
       if (p === "created" || p === "init" || p === "ready") {
+        if (swap.hasNoidWallet === true) {
+          return {
+            isYourMove: true,
+            tone: "due",
+            headline: `Deposit & fund ${noidAmt} NOID`,
+            detail: "Deposit NOID to your built-in Parano1d swap wallet below, wait for 2 block confirmations, share the swap file with your partner, then review and fund the NOID contract in 1 click.",
+            primaryKind: "review",
+            primaryLabel: `Review & Fund ${noidAmt} NOID`,
+          };
+        }
         return {
           isYourMove: true,
           tone: "due",
@@ -2107,6 +2261,7 @@
     const isAlice = cf.role === "alice";
     const isBob = cf.role === "bob";
     const genKey = Boolean(cf.generateSolPubkey);
+    const genNoidWallet = isAlice && Boolean(cf.generateNoidWallet);
 
     const roleSel = makeEl(
       "select",
@@ -2172,6 +2327,51 @@
       },
     });
 
+    const noidWalletChk = isAlice
+      ? makeEl("input", {
+          id: "sol-create-noid-wallet",
+          type: "checkbox",
+          name: "generate_noid_wallet",
+          checked: genNoidWallet ? true : null,
+          onchange: (ev) => {
+            ui.createForm.generateNoidWallet = Boolean(ev.target.checked);
+            render();
+          },
+        })
+      : null;
+
+    const noidPayoutField =
+      isAlice && genNoidWallet
+        ? mkField(
+            "sol-create-noid-payout",
+            "noid_payout",
+            "Your personal Parano1d payout address (o1...)",
+            "o1... (where refunds and leftover NOID go)",
+            "noidPayout",
+            { full: true }
+          )
+        : null;
+
+    const noidWalletBox = isAlice
+      ? makeEl(
+          "div",
+          { id: "sol-create-noid-wallet-box", class: "sol-noid-wallet-opt" },
+          makeEl(
+            "label",
+            { class: "sol-check", for: "sol-create-noid-wallet" },
+            noidWalletChk,
+            "Use built-in Parano1d swap wallet (recommended — 1-click funding, refund & sweep)"
+          ),
+          genNoidWallet
+            ? makeEl("p", {
+                class: "sol-hint",
+                text: "Fresh swap wallet address will be generated automatically. Refunds and leftover NOID sweep to your payout address.",
+              })
+            : null,
+          noidPayoutField
+        )
+      : null;
+
     const createBtn = makeEl("button", {
       id: "sol-create-submit",
       type: "button",
@@ -2183,6 +2383,7 @@
 
     const aliceRecvDisabled = isAlice && genKey;
     const bobSenderDisabled = isBob && genKey;
+    const aliceNoidDisabled = isBob || genNoidWallet;
 
     const advTimingFold = makeEl(
       "details",
@@ -2214,7 +2415,22 @@
         makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-create-role", text: "Your side" }), roleSel),
         mkField("sol-create-noid-amt", "noid_amount", "NOID amount", "10", "noidAmount"),
         mkField("sol-create-asset-amt", "sol_amount", `${ui.config.asset.toUpperCase()} amount`, "0.1", "solAmount"),
-        mkField("sol-create-alice-noid", "alice_noid", isAlice ? "Your NOID address (required)" : "The other person's NOID address (from their file)", isAlice ? "Your NOID address" : "Filled in from their file", "aliceNoid", { disabled: isBob }),
+        mkField(
+          "sol-create-alice-noid",
+          "alice_noid",
+          genNoidWallet
+            ? "Your NOID address (made for you)"
+            : isAlice
+              ? "Your NOID address (required)"
+              : "The other person's NOID address (from their file)",
+          genNoidWallet
+            ? "Fresh swap wallet address will be generated automatically"
+            : isAlice
+              ? "Your NOID address"
+              : "Filled in from their file",
+          "aliceNoid",
+          { disabled: aliceNoidDisabled }
+        ),
         mkField("sol-create-bob-noid", "bob_noid", isBob ? "Your NOID address" : "The other person's NOID address", isBob ? "Your NOID address" : "Their NOID address", "bobNoid"),
         mkField(
           "sol-create-alice-recv",
@@ -2233,6 +2449,7 @@
           { disabled: bobSenderDisabled }
         )
       ),
+      noidWalletBox,
       makeEl(
         "div",
         { class: "sol-field full" },
@@ -2325,10 +2542,209 @@
     );
   }
 
+  function openActionReviewFor(swap, actionId) {
+    if (!swap) return;
+    ui.opForm.action = actionId;
+    ui.opForm.typedConfirm = "";
+    const exp = expectedConfirmForActive();
+    ui.reviewKey = exp ? `${swap.id}|${actionId}|${exp}` : "";
+    const stage = describeSolStage(swap);
+    if (stage.primaryKind !== "review") {
+      ui.detailsOpen = true;
+    }
+    render();
+  }
+
   function renderFundNoidBox(swap) {
     const fn = swap && swap.fundNoid;
-    if (!fn) return null;
+    const hasManagedWallet = Boolean(swap && swap.hasNoidWallet === true);
+    if (!fn && !hasManagedWallet) return null;
     const isAliceInitial = swap.role === "alice" && (swap.phase === "created" || swap.phase === "init" || swap.phase === "ready");
+
+    if (hasManagedWallet) {
+      const sameSwap = ui.noidBalance && ui.noidBalance.swapId === swap.id;
+      const balLoading = Boolean(sameSwap && ui.noidBalance.loading);
+      const bal = sameSwap ? ui.noidBalance.data : null;
+      const balErr = sameSwap ? ui.noidBalance.error : "";
+      const blocked = isSwapMainnetBlocked(swap);
+      const apArmed = isSwapAutopilotArmed(swap);
+      const kv = (k, v) =>
+        makeEl("div", { class: "sol-kv-item" }, makeEl("span", { class: "sol-kv-k", text: k }), makeEl("span", { class: "sol-kv-v", text: v || "—" }));
+
+      const walletAddr = typeof swap.noidWalletAddress === "string" ? swap.noidWalletAddress : "";
+      const payoutAddr = typeof swap.noidPayout === "string" ? swap.noidPayout : "";
+
+      let balanceNode = null;
+      if (balErr) {
+        balanceNode = makeEl(
+          "div",
+          { id: "sol-noid-balance-box", class: "sol-banner danger", role: "alert" },
+          makeEl("div", { class: "sol-banner-body", text: balErr })
+        );
+      } else if (bal) {
+        const covers = bal.deposit_covers === true;
+        const confirmed = bal.deposit_confirmed === true;
+        const confs = Number.isFinite(Number(bal.deposit_confirmations)) ? Number(bal.deposit_confirmations) : 0;
+        const confsReq =
+          Number.isFinite(Number(bal.deposit_confirmations_required)) && Number(bal.deposit_confirmations_required) > 0
+            ? Number(bal.deposit_confirmations_required)
+            : 2;
+        const plainNoid = bal.plain_noid ?? "0";
+        const neededNoid = bal.needed_noid ?? "0";
+        const shortfallNoid = bal.shortfall_noid ?? "0";
+
+        let statusCls = "sol-pill warn";
+        let statusText = `Shortfall: ${shortfallNoid} NOID`;
+        if (covers && confirmed) {
+          statusCls = "sol-pill ok";
+          statusText = "NOID deposit ready ✓";
+        } else if (covers && !confirmed) {
+          statusCls = "sol-pill warn";
+          statusText =
+            bal.deposit_first_seen_tip === null || (bal.deposit_first_seen_tip === undefined && confs === 0)
+              ? `Deposit detected — waiting to start ${confsReq}-block confirmation`
+              : `Confirming (${confs} / ${confsReq} blocks)`;
+        }
+
+        balanceNode = makeEl(
+          "div",
+          { id: "sol-noid-balance-box", class: "sol-noid-balance-box", role: "status" },
+          makeEl(
+            "div",
+            { class: "sol-plan-title-row" },
+            makeEl("span", { id: "sol-noid-balance-status", class: statusCls, text: statusText }),
+            bal.contract_funded === true ? makeEl("span", { class: "sol-pill ok", text: "Contract funded" }) : null
+          ),
+          makeEl(
+            "div",
+            { class: "sol-kv" },
+            kv("Available NOID", `${plainNoid} NOID`),
+            kv("Required NOID", `${neededNoid} NOID`),
+            !covers ? kv("Shortfall", `${shortfallNoid} NOID`) : null,
+            bal.has_pending_record === true ? kv("Wallet status", "Pending transaction in flight") : null
+          ),
+          Array.isArray(bal.warnings) && bal.warnings.length
+            ? makeEl("p", { class: "sol-hint", text: bal.warnings.join(" | ") })
+            : null
+        );
+      }
+
+      const checkBalBtn = makeEl("button", {
+        id: "sol-noid-balance-btn",
+        type: "button",
+        class: "btn ghost sm",
+        disabled: ui.busy || balLoading || blocked ? true : null,
+        onclick: () => onCheckNoidBalance(),
+        text: balLoading ? "Checking…" : "Check NOID balance",
+      });
+
+      const quickRefundBtn =
+        !isAliceInitial && swap.phase !== "settled" && swap.phase !== "done"
+          ? makeEl("button", {
+              id: "sol-noid-quick-refund-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: ui.busy || blocked || apArmed ? true : null,
+              onclick: () => openActionReviewFor(swap, "refund_noid"),
+              text: "Refund NOID",
+            })
+          : null;
+
+      const quickSweepBtn = payoutAddr
+        ? makeEl("button", {
+            id: "sol-noid-quick-sweep-btn",
+            type: "button",
+            class: "btn ghost sm",
+            disabled: ui.busy || blocked || apArmed ? true : null,
+            onclick: () => openActionReviewFor(swap, "sweep_noid"),
+            text: "Sweep leftover NOID to payout",
+          })
+        : null;
+
+      const contractDetailsFold = fn
+        ? makeEl(
+            "details",
+            { id: "sol-fundnoid-contract-fold", class: "sol-adv" },
+            makeEl("summary", { text: "Contract deposit details (advanced reference)" }),
+            makeEl("div", { class: "sol-kv-k", text: "Contract deposit address (Parano1d o1... address)" }),
+            makeEl(
+              "div",
+              { class: "sol-copy-row" },
+              makeEl("div", { id: "sol-fundnoid-root", class: "sol-mono-val", text: fn.contractRoot }),
+              makeEl("button", {
+                id: "sol-copy-fundnoid-root",
+                type: "button",
+                class: "btn ghost sm",
+                onclick: () => copyString(fn.contractRoot, "Contract deposit address"),
+                text: "Copy",
+              })
+            ),
+            makeEl("div", { class: "sol-kv-k", text: `Exact NOID amount (${fn.amountNoid} NOID; max fee ${fn.maxFeeNoid} NOID)` }),
+            makeEl(
+              "div",
+              { class: "sol-copy-row" },
+              makeEl("div", { id: "sol-fundnoid-amount", class: "sol-mono-val", text: fn.amountMicronoid }),
+              makeEl("button", {
+                id: "sol-copy-fundnoid-amount",
+                type: "button",
+                class: "btn ghost sm",
+                onclick: () => copyString(fn.amountMicronoid, "Exact NOID amount"),
+                text: "Copy",
+              })
+            )
+          )
+        : null;
+
+      return makeEl(
+        "div",
+        { id: "sol-fundnoid-card", class: isAliceInitial ? "sol-fundnoid" : "sol-fundnoid reference" },
+        makeEl(
+          "div",
+          { class: "sol-plan-head" },
+          makeEl("div", {
+            class: "sol-banner-title",
+            text: isAliceInitial
+              ? "Built-in Parano1d swap wallet — deposit NOID to start"
+              : "Built-in Parano1d swap wallet",
+          }),
+          makeEl("span", { class: "sol-pill ok", text: "1-click NOID wallet" })
+        ),
+        makeEl("p", {
+          class: "sol-hint",
+          text: isAliceInitial
+            ? "Send NOID from your personal Parano1d wallet to your swap wallet address below (plus a small fee buffer), wait for 2 block confirmations, then fund the contract in 1 click."
+            : "This swap holds a built-in Parano1d swap wallet for 1-click funding, post-deadline refunds, and sweeping leftover NOID to your payout address.",
+        }),
+        walletAddr ? makeEl("div", { class: "sol-kv-k", text: "Your Parano1d swap wallet deposit address (o1...)" }) : null,
+        walletAddr
+          ? makeEl(
+              "div",
+              { class: "sol-copy-row" },
+              makeEl("div", { id: "sol-noid-wallet-address", class: "sol-mono-val", text: walletAddr }),
+              makeEl("button", {
+                id: "sol-copy-noid-wallet-address",
+                type: "button",
+                class: "btn ghost sm",
+                onclick: () => copyString(walletAddr, "Parano1d swap wallet address"),
+                text: "Copy",
+              })
+            )
+          : null,
+        walletAddr ? renderQrControl("noid-wallet", walletAddr, "Parano1d swap wallet QR", swap.id) : null,
+        payoutAddr
+          ? makeEl(
+              "div",
+              { class: "sol-field full" },
+              makeEl("div", { class: "sol-kv-k", text: "Pinned Parano1d payout address (refunds & sweeps)" }),
+              makeEl("div", { id: "sol-noid-payout-address", class: "sol-mono-val", text: payoutAddr })
+            )
+          : makeEl("p", { class: "sol-hint", text: "No Parano1d payout address pinned on this swap." }),
+        makeEl("div", { class: "sol-btn-row" }, checkBalBtn, quickRefundBtn, quickSweepBtn),
+        balanceNode,
+        contractDetailsFold
+      );
+    }
+
     const box = makeEl(
       "div",
       { id: "sol-fundnoid-card", class: isAliceInitial ? "sol-fundnoid" : "sol-fundnoid reference" },
@@ -2458,9 +2874,13 @@
       armed: "Armed — watching swap",
       selftest: "Safety self-check passed",
       waiting_deposit: "Waiting for deposit",
+      waiting_noid_deposit: "Waiting for NOID swap wallet deposit",
       waiting_lock_sync: "Waiting for escrow lock confirmation",
       waiting_rpc: "Waiting for RPC connection",
       waiting_confirmation: "Waiting for on-chain confirmation",
+      fund_noid: "Funded NOID contract",
+      refund_noid: "Refunded NOID to swap wallet",
+      sweep_noid: "Swept leftover NOID to payout",
       lock: "Locked on Solana",
       claim: "Claimed on Solana",
       claim_noid: "Claimed NOID",
@@ -2708,9 +3128,12 @@
         const armedFacts = [];
         if (ap.last_step) armedFacts.push(kv("Last step", formatAutopilotStep(ap.last_step)));
         if (ap.auto_sweep && ap.sweep_to) {
-          armedFacts.push(kv("Auto-sweep destination", ap.sweep_to));
+          armedFacts.push(kv("Solana auto-sweep", ap.sweep_to));
         } else {
-          armedFacts.push(kv("Auto-sweep", "Off (manual sweep after completion)"));
+          armedFacts.push(kv("Solana auto-sweep", "Off (manual sweep after completion)"));
+        }
+        if (swap.hasNoidWallet && swap.noidPayout) {
+          armedFacts.push(kv("NOID auto-sweep", swap.noidPayout));
         }
         if (ap.last_tick_at) {
           const tsSec = Number(ap.last_tick_at) > 1e12 ? Math.floor(Number(ap.last_tick_at) / 1000) : Number(ap.last_tick_at);
@@ -2858,6 +3281,13 @@
                       makeEl("label", { class: "sol-check", for: "sol-ap-autosweep" }, autoSweepChk, "Auto-sweep funds to my personal Solana wallet when finished"),
                       sweepToField
                     )
+                  : null,
+                swap.hasNoidWallet && swap.noidPayout
+                  ? makeEl("p", {
+                      id: "sol-ap-noid-sweep-note",
+                      class: "sol-hint",
+                      text: `Built-in Parano1d swap wallet will also automatically sweep remaining/refunded NOID back to your pinned payout address (${swap.noidPayout}) when the swap ends.`,
+                    })
                   : null,
                 makeEl("div", { class: "sol-btn-row" }, armBtn)
               )
@@ -3086,6 +3516,10 @@
         })
       : null;
 
+    const swapActions = actionsForSwap(swap);
+    if (!swapActions.some((a) => a.id === ui.opForm.action)) {
+      ui.opForm.action = swapActions[0].id;
+    }
     const actionSel = makeEl(
       "select",
       {
@@ -3099,7 +3533,7 @@
           render();
         },
       },
-      ...HTLC_ACTIONS.map((a) => {
+      ...swapActions.map((a) => {
         const label = actionLabelForSwap(a, swap);
         return makeEl("option", { value: a.id, selected: ui.opForm.action === a.id ? true : null, text: label });
       })
@@ -3183,6 +3617,7 @@
     maxFeeInp.value = ui.opForm.maxPriorityFee;
 
     const aliceRefundNoWallet =
+      !swap.hasNoidWallet &&
       ui.opForm.action === "claim_noid" &&
       swap.role === "alice" &&
       Boolean(ui.capabilities && ui.capabilities.noidWalletConfigured === false);
@@ -3242,31 +3677,47 @@
 
     const reviewKey = `${swap.id}|${ui.opForm.action}|${expected}`;
     const reviewOpen = Boolean(expected) && ui.reviewKey === reviewKey;
-    const reviewParts = /^SEND (\S+) (.+) ON (\S+)$/.exec(expected || "");
-    const reviewNet = reviewParts ? reviewParts[3] : "";
-    const reviewWhere =
-      reviewNet === "MAINNET"
+    const reviewSendParts = /^SEND (\S+) (.+) ON (\S+)$/.exec(expected || "");
+    const reviewSweepParts = /^SWEEP (\S+) TO (\S+) ON (\S+)$/.exec(expected || "");
+    const reviewNet = reviewSendParts ? reviewSendParts[3] : reviewSweepParts ? reviewSweepParts[3] : "";
+    const reviewAmountText = reviewSendParts
+      ? reviewSendParts[2]
+      : reviewSweepParts
+        ? `All leftover ${reviewSweepParts[1]}`
+        : expected;
+    const reviewAct = ui.opForm.action;
+    const reviewIsNoid = isNoidAction(reviewAct);
+    const reviewWhere = reviewIsNoid
+      ? reviewNet === "MAINNET"
+        ? "Parano1d mainnet: real funds"
+        : reviewNet === "DEVNET"
+          ? "Parano1d (devnet swap): a test network"
+          : reviewNet === "REHEARSAL"
+            ? "A rehearsal network on this computer"
+            : reviewNet || "Parano1d"
+      : reviewNet === "MAINNET"
         ? "Solana mainnet: real funds"
         : reviewNet === "DEVNET"
           ? "Solana devnet: a test network"
           : reviewNet === "REHEARSAL"
             ? "A rehearsal network on this computer"
             : reviewNet || "unknown";
-    const reviewAct = ui.opForm.action;
     const reviewAddr = (label, v) => (v ? kv(label, v) : null);
     const reviewBlocked = ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !expected;
-    const nextKind =
-      swap && swap.nextAction && typeof swap.nextAction.kind === "string"
-        ? swap.nextAction.kind.trim().toLowerCase()
-        : "";
-    const stageExpectedAction = NEXT_KIND_TO_ACTION[nextKind] || null;
+    const stageExpectedAction = resolveStageActionKind(swap);
     const actionMatchesStage = Boolean(stageExpectedAction && reviewAct === stageExpectedAction);
     const reviewOnMainStage = stage.primaryKind === "review";
-    const reviewIsDanger = reviewAct === "refund" || reviewAct === "refund_close" || !reviewOnMainStage || !actionMatchesStage;
+    const reviewIsDanger =
+      reviewAct === "refund" ||
+      reviewAct === "refund_close" ||
+      reviewAct === "refund_noid" ||
+      reviewAct === "sweep_noid" ||
+      !reviewOnMainStage ||
+      !actionMatchesStage;
     const reviewOpenLabel =
       reviewOnMainStage && stage.primaryLabel && actionMatchesStage
         ? stage.primaryLabel
-        : `Review & ${actionLabelForSwap(currentActionSpec(), swap)}`;
+        : `Review & ${actionLabelForSwap(currentActionSpec(swap), swap)}`;
 
     const reviewOpenBtn = makeEl("button", {
       id: "sol-review-open-btn",
@@ -3306,6 +3757,7 @@
       },
       text: "Go back",
     });
+    const contractRootAddr = swap.contractRoot || (swap.fundNoid && swap.fundNoid.contractRoot) || "";
     const reviewBox = reviewOpen
       ? makeEl(
           "div",
@@ -3314,13 +3766,28 @@
           makeEl(
             "div",
             { class: "sol-kv" },
-            kv("What", actionLabelForSwap(currentActionSpec(), swap)),
-            kv("Amount", reviewParts ? reviewParts[2] : expected),
+            kv("What", actionLabelForSwap(currentActionSpec(swap), swap)),
+            kv("Amount", reviewAmountText),
             kv("Where", reviewWhere),
-            reviewAddr("Program", swap.programId),
+            !reviewIsNoid ? reviewAddr("Program", swap.programId) : null,
             reviewAct === "lock" ? reviewAddr("Can be claimed to", swap.aliceReceiver) : null,
             reviewAct === "claim" ? reviewAddr("Funds go to", swap.aliceReceiver) : null,
             reviewAct === "refund" || reviewAct === "refund_close" || reviewAct === "close" ? reviewAddr("A refund goes to", swap.bobSender) : null,
+            reviewAct === "fund_noid" ? reviewAddr("From swap wallet", swap.noidWalletAddress) : null,
+            reviewAct === "fund_noid" ? reviewAddr("To NOID contract", contractRootAddr) : null,
+            reviewAct === "refund_noid" ? reviewAddr("From NOID contract", contractRootAddr) : null,
+            reviewAct === "refund_noid"
+              ? reviewAddr(
+                  "Refund goes to",
+                  swap.noidWalletAddress
+                    ? swap.noidPayout
+                      ? `${swap.noidWalletAddress} (then sweep to ${swap.noidPayout})`
+                      : swap.noidWalletAddress
+                    : swap.noidPayout
+                )
+              : null,
+            reviewAct === "sweep_noid" ? reviewAddr("From swap wallet", swap.noidWalletAddress) : null,
+            reviewAct === "sweep_noid" ? reviewAddr("Payout destination", swap.noidPayout) : null,
             kv("Swap", swap.id)
           ),
           reviewNet === "MAINNET" ? makeEl("p", { class: "sol-hint", text: "This sends a real transaction with real funds. It cannot be taken back." }) : null,
@@ -3340,12 +3807,29 @@
               `use the Parano1d wallet holding ${swap.aliceNoid || "your NOID address"} (contract deposit address: ${swap.contractRoot || "in swap file"}) to claim your refund.`,
           })
         )
-      : ui.opForm.action === "claim_noid"
+      : ui.opForm.action === "fund_noid"
         ? makeEl("p", {
             class: "sol-hint",
-            text: "Sends your NOID claim (or post-deadline refund) on Parano1d using your configured external Parano1d wallet.",
+            text: "Funds the Parano1d swap contract directly from your built-in Parano1d swap wallet.",
           })
-        : null;
+        : ui.opForm.action === "refund_noid"
+          ? makeEl("p", {
+              class: "sol-hint",
+              text: "Claims your post-deadline NOID refund directly from the swap contract using your built-in Parano1d swap wallet.",
+            })
+          : ui.opForm.action === "sweep_noid"
+            ? makeEl("p", {
+                class: "sol-hint",
+                text: swap.noidPayout
+                  ? "Sweeps any leftover NOID in this swap wallet to your pinned Parano1d payout address."
+                  : "No Parano1d payout address is pinned on this swap.",
+              })
+            : ui.opForm.action === "claim_noid"
+              ? makeEl("p", {
+                  class: "sol-hint",
+                  text: "Sends your NOID claim (or post-deadline refund) on Parano1d using your configured external Parano1d wallet.",
+                })
+              : null;
 
     // Main stage primary action block
     const primaryControls = [];
@@ -3661,6 +4145,8 @@
             kv(swap.role === "alice" ? "The other person's Solana address" : "Your Solana address", swap.bobSender),
             kv(swap.role === "alice" ? "Your NOID address" : "The other person's NOID address", swap.aliceNoid),
             kv(swap.role === "alice" ? "The other person's NOID address" : "Your NOID address", swap.bobNoid),
+            swap.hasNoidWallet ? kv("Built-in Parano1d swap wallet", swap.noidWalletAddress || "—") : null,
+            swap.hasNoidWallet ? kv("Parano1d payout address", swap.noidPayout || "Not set") : null,
             kv("Sealed Signing Pubkey", swap.solKeyPubkey || "External / none"),
             kv("Escrow PDA", swap.observedEscrowPda || swap.escrowPda || (swap.pendingIntent && swap.pendingIntent.escrowPda) || "Derived on lock"),
             kv("Lock ID", swap.observedLockId || swap.lockId || (swap.pendingIntent && swap.pendingIntent.lockIdHex) || "None"),
@@ -3678,8 +4164,8 @@
             { class: "sol-form-grid" },
             makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-action-kind", text: "Manual step" }), actionSel),
             !(reviewOnMainStage && timelockUnset) ? timelockField : null,
-            ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override (micro-lamports/CU)" }), feeInp) : null,
-            ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-max-priority-fee", text: "Max Fee Cap (micro-lamports/CU, default 100000)" }), maxFeeInp) : null
+            !isNoidAction(ui.opForm.action) ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override (micro-lamports/CU)" }), feeInp) : null,
+            !isNoidAction(ui.opForm.action) ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-max-priority-fee", text: "Max Fee Cap (micro-lamports/CU, default 100000)" }), maxFeeInp) : null
           ),
           !reviewOnMainStage ? claimNoidNote : null,
           !reviewOnMainStage ? reviewBox : null,
@@ -4706,6 +5192,7 @@
       mainnetBlocked: isMainnetBlocked(),
       createForm: { ...ui.createForm },
       depositPlan: { ...ui.depositPlan },
+      noidBalance: { ...ui.noidBalance },
       autopilot: { ...ui.autopilot },
       offer: { on: offerUi.on, coin: offerUi.coin, offers: offerUi.list.length },
       notice: ui.notice,

@@ -1645,8 +1645,10 @@ function createProgramHandoverCallbacks({
         programId: inv.program,
         aliceReceiver: own.solPayout,
         bobSender: inv.bob_sol,
-        aliceNoid: own.noidPayout,
         bobNoid: inv.bob_noid,
+        ...(own.noidPayout
+          ? { generateNoidWallet: true, noidPayout: own.noidPayout }
+          : { aliceNoid: own.noidPayout }),
         amountMicronoid: inv.noid_micronoid,
         solAmountUnits: inv.sol_amount_units,
         ...(hCreate !== null ? { hCreate: String(hCreate) } : noidRpc ? { noidRpc } : {}),
@@ -2989,6 +2991,7 @@ const SOL_BODY_MAX = {
   "/api/sol/swaps/tick": 4096,
   "/api/sol/swaps/status": 4096,
   "/api/sol/swaps/balance": 4096,
+  "/api/sol/swaps/noid-balance": 4096,
   "/api/sol/swaps/deposit-plan": 4096,
   "/api/sol/swaps/action": 4096,
   "/api/sol/swaps/sweep": 4096,
@@ -4961,8 +4964,9 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
     },
     readSwap: (id) => solOpsInst.getSwap(id),
     getRpcConfig,
-    runTick: (swap, rpcCfg) =>
-      solOpsInst.runSolTick({
+    runTick: (swap, rpcCfg, extra = {}) => {
+      const closedBy = (extra && extra.closedBy) || (rpcCfg && rpcCfg.closedBy) || undefined;
+      return solOpsInst.runSolTick({
         id: swap.id,
         write: true,
         noidRpc: rpcCfg.noidRpc,
@@ -4973,7 +4977,9 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
         solRpc2IsRemote: rpcCfg.solRpc2IsRemote,
         allowSingleRpc: rpcCfg.allowSingleRpc,
         allowPlainHttp: rpcCfg.allowPlainHttp,
-      }),
+        ...(closedBy ? { closedBy } : {}),
+      });
+    },
     runSelftest: (swap, rpcCfg) =>
       solOpsInst.runSolSelftest({
         id: swap.id,
@@ -4993,24 +4999,56 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
       }
       return r.plan;
     },
+    runNoidBalance: async (swap, rpcCfg) => {
+      const r = await solOpsInst.runSolNoidWalletBalance({
+        id: swap.id,
+        noidRpc: rpcCfg.noidRpc,
+        noidRpc2: rpcCfg.noidRpc2,
+        noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      });
+      if (!r || r.ok !== true) {
+        throw new Error((r && r.error) || "Parano1d swap wallet balance failed");
+      }
+      return r.balance;
+    },
     runAction: (swap, action, rpcCfg, extra = {}) => {
+      const send = extra.send === true;
+      const confirmKind = action === "claim_noid" && swap && swap.role === "alice" ? "refund_noid" : action;
+      const typedConfirm =
+        extra.typedConfirm !== undefined && extra.typedConfirm !== null
+          ? extra.typedConfirm
+          : send
+            ? solOps.expectedConfirmText(swap, confirmKind)
+            : undefined;
+      const noidCommon = {
+        id: swap.id,
+        send,
+        typedConfirm,
+        noidRpc: rpcCfg.noidRpc,
+        noidRpc2: rpcCfg.noidRpc2,
+        noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      };
       if (action === "claim_noid") {
-        return solOpsInst.runSolClaimNoid({
-          id: swap.id,
-          send: extra.send === true,
-          typedConfirm: extra.typedConfirm,
-          noidRpc: rpcCfg.noidRpc,
-          noidRpc2: rpcCfg.noidRpc2,
-          noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
-          allowSingleRpc: rpcCfg.allowSingleRpc,
-          allowPlainHttp: rpcCfg.allowPlainHttp,
-        });
+        return solOpsInst.runSolClaimNoid(noidCommon);
+      }
+      if (action === "fund_noid") {
+        return solOpsInst.runSolFundNoid(noidCommon);
+      }
+      if (action === "refund_noid") {
+        return solOpsInst.runSolRecoverNoid(noidCommon);
+      }
+      if (action === "sweep_noid") {
+        return solOpsInst.runSolSweepNoid(noidCommon);
       }
       return solOpsInst.runSolHtlcAction({
         id: swap.id,
         action,
-        send: extra.send === true,
-        typedConfirm: extra.typedConfirm,
+        send,
+        typedConfirm,
         rpc: rpcCfg.solRpc,
         rpc2: rpcCfg.solRpc2,
         allowSingleRpc: rpcCfg.allowSingleRpc,

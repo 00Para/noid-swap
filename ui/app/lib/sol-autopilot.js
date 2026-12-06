@@ -34,6 +34,7 @@ const DEFAULT_LIVE_JS_PATH = path.join(REPO_ROOT, "sol", "scripts", "live.js");
 const SOL_AUTOPILOT_VERSION = 1;
 const DEFAULT_INTERVAL_MS = 10_000;
 const MAX_APPROVAL_BYTES = 65_536;
+const MAX_RECOVER_RECORD_BYTES = 1024 * 1024;
 const MAX_REASON_LEN = 400;
 const MIN_SOL_SWEEP_FEE_LAMPORTS = 5_000n;
 const DEFAULT_ZERO_BYTE_RENT_LAMPORTS = 890_880n;
@@ -220,6 +221,45 @@ function normalizeSwapFields(swap) {
     max_fee_micronoid = u;
   }
 
+  // Bind embedded Parano1d swap-wallet metadata into terms digest (fail-closed if malformed or inconsistent).
+  const walletObj = swap.wallet && typeof swap.wallet === "object" && !Array.isArray(swap.wallet) ? swap.wallet : null;
+  const noidWalletAddrCandidates = [
+    swap.noidWalletAddress,
+    swap.noid_wallet_address,
+    walletObj && walletObj.address,
+  ].filter((v) => v !== undefined && v !== null && v !== "");
+  let noid_wallet_address = null;
+  for (const v of noidWalletAddrCandidates) {
+    if (typeof v !== "string" || v.trim().length === 0) return null;
+    const trimmed = v.trim();
+    if (noid_wallet_address !== null && noid_wallet_address !== trimmed) return null;
+    noid_wallet_address = trimmed;
+  }
+
+  const noidPayoutCandidates = [
+    swap.noidPayout,
+    swap.noid_payout,
+    walletObj && walletObj.payout,
+  ].filter((v) => v !== undefined && v !== null && v !== "");
+  let noid_payout = null;
+  for (const v of noidPayoutCandidates) {
+    if (typeof v !== "string" || v.trim().length === 0) return null;
+    const trimmed = v.trim();
+    if (noid_payout !== null && noid_payout !== trimmed) return null;
+    noid_payout = trimmed;
+  }
+
+  const rawHasNoidWallet =
+    swap.hasNoidWallet !== undefined
+      ? swap.hasNoidWallet
+      : swap.has_noid_wallet !== undefined
+        ? swap.has_noid_wallet
+        : noid_wallet_address !== null;
+  if (typeof rawHasNoidWallet !== "boolean") return null;
+  const has_noid_wallet = rawHasNoidWallet;
+  if (has_noid_wallet && !noid_wallet_address) return null;
+  if (!has_noid_wallet && (noid_wallet_address !== null || noid_payout !== null)) return null;
+
   if (
     !id ||
     (role !== "alice" && role !== "bob") ||
@@ -253,6 +293,9 @@ function normalizeSwapFields(swap) {
     max_fee_micronoid,
     timelock,
     sol_key_pubkey,
+    has_noid_wallet,
+    noid_wallet_address,
+    noid_payout,
     alice_receiver,
     bob_sender,
     alice_noid,
@@ -405,6 +448,69 @@ function writeApprovalFileAtomic(solDir, swapId, obj, fsMod = fs) {
   }
 }
 
+function readRecoverRecordTxid(solDir, swapId, fsMod = fs) {
+  let id;
+  let realDir;
+  try {
+    id = validateSwapId(swapId);
+    realDir = assertPlainSolDir(solDir, fsMod);
+  } catch {
+    return null;
+  }
+  const candidate = path.join(realDir, `${id}.sol.json.wallet-recover.json`);
+  if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) {
+    return null;
+  }
+  let st;
+  try {
+    st = fsMod.lstatSync(candidate);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_RECOVER_RECORD_BYTES) {
+    return null;
+  }
+  let realTarget;
+  try {
+    realTarget = fsMod.realpathSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fsMod.readFileSync(realTarget, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  if (parsed.kind !== undefined && parsed.kind !== "recover") {
+    return null;
+  }
+  const rawTxid = typeof parsed.txid === "string" ? parsed.txid.trim() : "";
+  if (!HEX64_RE.test(rawTxid)) {
+    return null;
+  }
+  return rawTxid.toLowerCase();
+}
+
+function extractPendingRecoverTxid(bal) {
+  const b = bal && typeof bal === "object" && bal.balance ? bal.balance : bal;
+  const raw =
+    b &&
+    b.pending_records &&
+    typeof b.pending_records === "object" &&
+    b.pending_records.recover &&
+    typeof b.pending_records.recover.txid === "string"
+      ? b.pending_records.recover.txid.trim()
+      : "";
+  return HEX64_RE.test(raw) ? raw.toLowerCase() : null;
+}
+
 // ------------------------------------------------------------------ Terms Digest, Statements & Validation
 
 /**
@@ -450,6 +556,9 @@ function computeSolTermsDigest(swap, opts = {}) {
     max_fee_micronoid: norm.max_fee_micronoid,
     timelock: norm.timelock,
     sol_key_pubkey: norm.sol_key_pubkey,
+    has_noid_wallet: norm.has_noid_wallet,
+    noid_wallet_address: norm.noid_wallet_address,
+    noid_payout: norm.noid_payout,
     alice_receiver: norm.alice_receiver,
     bob_sender: norm.bob_sender,
     alice_noid: norm.alice_noid,
@@ -653,7 +762,11 @@ function isAmbiguousOutcome(err, res) {
   if (res && typeof res === "object") {
     if (res.maybeSent === true || res.maybe_sent === true || res.timedOut === true) return true;
     if (res.status === 504 || res.httpStatus === 504) return true;
-    if (res.outcome === "unknown" || res.outcome === "uncertain") return true;
+    const outcome =
+      (typeof res.outcome === "string" && res.outcome) ||
+      (res.result && typeof res.result.outcome === "string" && res.result.outcome) ||
+      null;
+    if (outcome === "unknown" || outcome === "uncertain" || outcome === "maybe_sent") return true;
     if (res.ok === false && res.sent === true) return true;
     if (res.ok === false && res.maybeSent !== false && res.confirmed === false) return true;
   }
@@ -677,6 +790,14 @@ function isDustSweepError(errOrText) {
   return /insufficient SOL balance to sweep|nothing to sweep|has zero balance|below rent-exemption minimum/i.test(
     msg
   );
+}
+
+function isNoidDustSweepError(errOrText) {
+  const msg =
+    errOrText && typeof errOrText === "object" && typeof errOrText.message === "string"
+      ? errOrText.message
+      : String(errOrText || "");
+  return /nothing to sweep|below the fee-share rule|no spendable coins|has zero balance|insufficient funds/i.test(msg);
 }
 
 function phaseTransitionNotification(role, prevPhase, nextPhase) {
@@ -763,6 +884,7 @@ function createSolAutopilot(opts = {}) {
   const runTickFn = typeof opts.runTick === "function" ? opts.runTick : null;
   const runSelftestFn = typeof opts.runSelftest === "function" ? opts.runSelftest : null;
   const runDepositPlanFn = typeof opts.runDepositPlan === "function" ? opts.runDepositPlan : null;
+  const runNoidBalanceFn = typeof opts.runNoidBalance === "function" ? opts.runNoidBalance : null;
   const runActionFn = typeof opts.runAction === "function" ? opts.runAction : null;
   const runSweepFn = typeof opts.runSweep === "function" ? opts.runSweep : null;
   const readHandoverFn = typeof opts.readHandover === "function" ? opts.readHandover : null;
@@ -772,6 +894,7 @@ function createSolAutopilot(opts = {}) {
   const inFlight = new Set();
   const lastKnownPhase = new Map(); // swapId -> phase string (seeded on first pass -> zero startup spam)
   const lastTickAt = new Map(); // swapId -> epoch ms
+  const lastRefundTxid = new Map(); // swapId -> 64-hex Parano1d refund txid for `--closed-by`
   const runtimeState = new Map(); // swapId -> { last_tick_at, last_step, last_error, invalid_reason }
   let timer = null;
 
@@ -1248,6 +1371,41 @@ function createSolAutopilot(opts = {}) {
 
   // ------------------------------------------------------------------ Guarded Dry-Run -> Send Executor
 
+  function holdStepName(action) {
+    if (action === "fund_noid") return "waiting_noid_fund";
+    if (action === "refund_noid") return "waiting_noid_refund";
+    if (action === "sweep_noid") return "waiting_noid_sweep";
+    return `waiting_${action}`;
+  }
+
+  function extractOutcome(res) {
+    if (!res || typeof res !== "object") return null;
+    if (typeof res.outcome === "string" && res.outcome) return res.outcome;
+    if (res.result && typeof res.result.outcome === "string" && res.result.outcome) return res.result.outcome;
+    return null;
+  }
+
+  function extractTxid(res) {
+    if (!res || typeof res !== "object") return null;
+    const raw =
+      (res.result && typeof res.result.txid === "string" && res.result.txid) ||
+      (typeof res.txid === "string" && res.txid) ||
+      null;
+    return raw && HEX64_RE.test(raw) ? raw.toLowerCase() : null;
+  }
+
+  function captureRefundTxid(swapId, resOrErr) {
+    const txid =
+      extractTxid(resOrErr) ||
+      extractTxid(resOrErr && resOrErr.body) ||
+      readRecoverRecordTxid(solDir, swapId, fsMod);
+    if (txid) {
+      lastRefundTxid.set(swapId, txid);
+      persistPatch(swapId, { refund_noid_txid: txid });
+    }
+    return txid;
+  }
+
   async function executeGuardedAction(swap, action, rpcCfg, record) {
     if (!runActionFn) {
       return latchNeedsYou(swap.id, `Action runner unavailable for ${action}`, `${action}_unavailable`);
@@ -1259,6 +1417,9 @@ function createSolAutopilot(opts = {}) {
       dryRes = await runActionFn(swap, action, rpcCfg, { send: false, dryRun: true });
     } catch (err) {
       const msg = scrubErrorText(err, rpcCfg);
+      if (action === "sweep_noid" && isNoidDustSweepError(msg)) {
+        return { swapId: swap.id, action: "sweep_noid_nothing_left", ok: true };
+      }
       if (isAmbiguousOutcome(err, null)) {
         return latchNeedsYou(
           swap.id,
@@ -1271,7 +1432,40 @@ function createSolAutopilot(opts = {}) {
     }
     if (dryRes && dryRes.ok === false) {
       const msg = scrubErrorText(dryRes.error || dryRes.why || `${action} dry-run refused`, rpcCfg);
+      if (action === "sweep_noid" && isNoidDustSweepError(msg)) {
+        return { swapId: swap.id, action: "sweep_noid_nothing_left", ok: true };
+      }
       return latchNeedsYou(swap.id, `${action} dry-run refused: ${msg}`, `${action}_dry_failed`, msg);
+    }
+    const dryOutcome = extractOutcome(dryRes);
+    if (dryOutcome === "hold") {
+      const holdAction = holdStepName(action);
+      persistPatch(swap.id, { last_step: holdAction, last_error: null });
+      return { swapId: swap.id, action: holdAction, ok: true };
+    }
+    if (dryOutcome === "done") {
+      let doneTxid =
+        extractTxid(dryRes) ||
+        (action === "refund_noid" ? readRecoverRecordTxid(solDir, swap.id, fsMod) : null);
+      if (action === "refund_noid" && !doneTxid && runNoidBalanceFn) {
+        try {
+          const balRaw = await runNoidBalanceFn(swap, rpcCfg);
+          doneTxid = extractPendingRecoverTxid(balRaw);
+        } catch {
+          /* best-effort txid lookup; never fail a completed dry-run */
+        }
+      }
+      if (action === "refund_noid" && doneTxid) {
+        lastRefundTxid.set(swap.id, doneTxid);
+        persistPatch(swap.id, { last_step: action, last_error: null, refund_noid_txid: doneTxid });
+      }
+      return {
+        swapId: swap.id,
+        action,
+        outcome: "done",
+        ok: true,
+        ...(doneTxid ? { txid: doneTxid } : {}),
+      };
     }
 
     // Step B: Strictly fail-closed re-read of swap & approval + fresh terms_sha256 + live.js check right before broadcast!
@@ -1297,8 +1491,12 @@ function createSolAutopilot(opts = {}) {
       disarmInternal(swap.id, recheck.reason, { invalidReason: recheck.reason });
       return { swapId: swap.id, action: "disarmed_tamper", reason: recheck.reason };
     }
-    if (action === "lock") {
-      const handoverRecheck = await evaluateSolHandoverGate(freshSwap, freshSwap.id, "lock_sol");
+    if (action === "lock" || action === "fund_noid") {
+      const handoverRecheck = await evaluateSolHandoverGate(
+        freshSwap,
+        freshSwap.id,
+        action === "lock" ? "lock_sol" : "fund_noid"
+      );
       if (handoverRecheck.reasons.length > 0) {
         const codes = handoverRecheck.reasons.map((r) => r.code).join(",");
         persistPatch(freshSwap.id, { last_step: "waiting_handover", last_error: null });
@@ -1328,6 +1526,9 @@ function createSolAutopilot(opts = {}) {
         typedConfirm,
       });
     } catch (err) {
+      if (action === "refund_noid") {
+        captureRefundTxid(swap.id, err);
+      }
       const msg = scrubErrorText(err, rpcCfg);
       const ambiguous = isAmbiguousOutcome(err, null) || err.maybeSent !== false;
       const reason = ambiguous
@@ -1337,6 +1538,9 @@ function createSolAutopilot(opts = {}) {
     }
 
     if (isAmbiguousOutcome(null, sendRes)) {
+      if (action === "refund_noid") {
+        captureRefundTxid(swap.id, sendRes);
+      }
       const msg = scrubErrorText(
         (sendRes && (sendRes.error || sendRes.why)) || `${action} broadcast outcome uncertain`,
         rpcCfg
@@ -1350,14 +1554,43 @@ function createSolAutopilot(opts = {}) {
     }
 
     if (sendRes && sendRes.ok === false) {
+      if (action === "refund_noid") {
+        captureRefundTxid(swap.id, sendRes);
+      }
       const msg = scrubErrorText(sendRes.error || sendRes.why || `${action} send failed`, rpcCfg);
       return latchNeedsYou(swap.id, `${action} failed: ${msg}`, `${action}_needs_you`, msg);
     }
 
+    const sendOutcome = extractOutcome(sendRes);
+    if (sendOutcome === "hold") {
+      const holdAction = holdStepName(action);
+      persistPatch(swap.id, { last_step: holdAction, last_error: null });
+      return { swapId: swap.id, action: holdAction, ok: true };
+    }
+
+    const txid =
+      extractTxid(sendRes) ||
+      (action === "refund_noid" ? readRecoverRecordTxid(solDir, swap.id, fsMod) : null);
     const prevSent = Array.isArray(record.sent_actions) ? record.sent_actions : [];
-    const nextSent = prevSent.includes(action) ? prevSent : [...prevSent, action];
-    persistPatch(swap.id, { last_step: action, last_error: null, sent_actions: nextSent });
-    return { swapId: swap.id, action, ok: true };
+    const nextSent =
+      action === "sweep_noid"
+        ? prevSent
+        : prevSent.includes(action)
+          ? prevSent
+          : [...prevSent, action];
+    const patch = { last_step: action, last_error: null, sent_actions: nextSent };
+    if (action === "refund_noid" && txid) {
+      lastRefundTxid.set(swap.id, txid);
+      patch.refund_noid_txid = txid;
+    }
+    persistPatch(swap.id, patch);
+    return {
+      swapId: swap.id,
+      action,
+      ok: true,
+      ...(sendOutcome ? { outcome: sendOutcome } : {}),
+      ...(txid ? { txid } : {}),
+    };
   }
 
   async function executeGuardedSweep(swap, asset, sweepTo, rpcCfg, record, { closeAta = true } = {}) {
@@ -1510,23 +1743,64 @@ function createSolAutopilot(opts = {}) {
       const prevPhase = lastKnownPhase.get(id);
 
       // -------------------- Phase 1: Background Watcher (all active non-terminal swaps) --------------------
+      let tickActionKind = null;
+      let observedNoidTip = null;
       if (!SOL_TERMINAL_PHASES.has(swap.phase) && runTickFn) {
         const tickRpc = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: true });
         const nowMs = nowFn();
         const prevTick = lastTickAt.get(id);
         const cooldownOk = prevTick === undefined || nowMs - prevTick >= tickCooldownMs;
         if (tickRpc.ok && cooldownOk) {
+          let closedBy = lastRefundTxid.get(id) || null;
+          if (!closedBy) {
+            const preAp = readApprovalFile(solDir, id, fsMod);
+            if (
+              preAp.exists &&
+              !preAp.error &&
+              preAp.value &&
+              typeof preAp.value.refund_noid_txid === "string" &&
+              HEX64_RE.test(preAp.value.refund_noid_txid)
+            ) {
+              closedBy = preAp.value.refund_noid_txid.toLowerCase();
+            }
+          }
+          if (
+            !closedBy &&
+            swap.role === "alice" &&
+            swap.hasNoidWallet === true &&
+            (swap.phase === "noid_funded" || swap.phase === "sol_locked" || swap.phase === "sol_claimed")
+          ) {
+            const recTxid = readRecoverRecordTxid(solDir, id, fsMod);
+            if (recTxid) {
+              closedBy = recTxid;
+              lastRefundTxid.set(id, recTxid);
+              persistPatch(id, { refund_noid_txid: recTxid });
+            }
+          }
           try {
-            const tickRes = await runTickFn(swap, rpcCfg);
+            const tickRpcCfg = closedBy ? { ...rpcCfg, closedBy } : rpcCfg;
+            const tickRes = await runTickFn(swap, tickRpcCfg, closedBy ? { closedBy } : {});
             const stamped = nowFn();
             lastTickAt.set(id, stamped);
             persistPatch(id, { last_tick_at: stamped });
+            if (tickRes && tickRes.tick && typeof tickRes.tick === "object") {
+              if (tickRes.tick.action && typeof tickRes.tick.action.kind === "string") {
+                tickActionKind = tickRes.tick.action.kind;
+              }
+              if (Number.isSafeInteger(tickRes.tick.noid_tip)) {
+                observedNoidTip = tickRes.tick.noid_tip;
+              }
+            }
             const refreshed = safeReadSwap(id);
             swap = refreshed || (tickRes && tickRes.swap) || swap;
           } catch (err) {
             rt.last_error = scrubErrorText(err, rpcCfg);
           }
         }
+      }
+
+      if (SOL_TERMINAL_PHASES.has(swap.phase)) {
+        lastRefundTxid.delete(id);
       }
 
       // Check phase transitions (works both after a live tick and if external updates changed swap file).
@@ -1579,9 +1853,20 @@ function createSolAutopilot(opts = {}) {
       const nextKind = swap.nextAction && typeof swap.nextAction.kind === "string" ? swap.nextAction.kind : null;
       const sentActions = new Set(Array.isArray(record.sent_actions) ? record.sent_actions : []);
 
-      // ---- Step 5: Post-settlement / refund auto-sweep (or clean disarm on terminal phase) ----
+      // ---- Step 5: Post-settlement / refund / abort auto-sweep (Solana + Alice NOID wallet) ----
       if (SOL_TERMINAL_PHASES.has(swap.phase)) {
-        if ((swap.phase === "settled" || swap.phase === "refunded") && record.auto_sweep === true && record.sweep_to) {
+        const needsSolSweep =
+          (swap.phase === "settled" || swap.phase === "refunded") &&
+          record.auto_sweep === true &&
+          Boolean(record.sweep_to);
+        const needsNoidSweep =
+          swap.role === "alice" &&
+          swap.hasNoidWallet === true &&
+          typeof swap.noidPayout === "string" &&
+          swap.noidPayout.length >= 16 &&
+          (swap.phase === "settled" || swap.phase === "refunded" || swap.phase === "aborted");
+
+        if (needsSolSweep) {
           const solRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: false, requireSol: true });
           if (!solRpcCheck.ok) {
             return { swapId: id, action: "waiting_rpc", reason: solRpcCheck.reason };
@@ -1636,14 +1921,67 @@ function createSolAutopilot(opts = {}) {
             const solRes = await executeGuardedSweep(swap, "sol", record.sweep_to, rpcCfg, record);
             if (solRes.ok) {
               const nextSent = [...sentActions, "sweep_sol"];
-              persistPatch(id, { sent_actions: nextSent });
-              disarmInternal(id, "swept_done", { invalidReason: null, lastStep: "swept_done" });
-              return { swapId: id, action: "swept_done", ok: true };
+              if (!needsNoidSweep) {
+                persistPatch(id, { sent_actions: nextSent });
+                disarmInternal(id, "swept_done", { invalidReason: null, lastStep: "swept_done" });
+                return { swapId: id, action: "swept_done", ok: true };
+              }
+              persistPatch(id, { last_step: "sweep_sol", last_error: null, sent_actions: nextSent });
+              return { swapId: id, action: "sweep_sol", ok: true };
             }
             return solRes;
           }
 
-          // Nothing sweepable left -> disarm cleanly!
+          // Nothing sweepable left on Solana: if no NOID wallet sweep is needed, disarm cleanly!
+          if (!needsNoidSweep) {
+            disarmInternal(id, "swept_done", { invalidReason: null, lastStep: "swept_done" });
+            return { swapId: id, action: "swept_done", ok: true };
+          }
+        }
+
+        // Alice managed Parano1d swap wallet sweep strictly to AAD-pinned `noid_payout`
+        if (needsNoidSweep) {
+          const noidRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: false });
+          if (!noidRpcCheck.ok) {
+            return { swapId: id, action: "waiting_rpc", reason: noidRpcCheck.reason };
+          }
+          if (!runNoidBalanceFn) {
+            return latchNeedsYou(
+              id,
+              "Parano1d swap wallet balance runner unavailable for NOID sweep",
+              "sweep_noid_unavailable"
+            );
+          }
+
+          let balRaw;
+          try {
+            balRaw = await runNoidBalanceFn(swap, rpcCfg);
+          } catch (err) {
+            rt.last_error = scrubErrorText(err, rpcCfg);
+            return { swapId: id, action: "noid_balance_error", error: rt.last_error };
+          }
+          const bal = balRaw && typeof balRaw === "object" && balRaw.balance ? balRaw.balance : balRaw;
+          const hasPendingRecord = Boolean(bal && bal.has_pending_record === true);
+          const plainMicro = parseBigIntSafe(bal && (bal.plain_micronoid ?? bal.plainMicronoid), 0n);
+
+          if (hasPendingRecord || (bal && bal.contract_slot_open === true)) {
+            persistPatch(id, { last_step: "waiting_noid_sweep", last_error: null });
+            return { swapId: id, action: "waiting_noid_sweep" };
+          }
+          if (plainMicro > 0n) {
+            const nsRes = await executeGuardedAction(swap, "sweep_noid", rpcCfg, record);
+            if (
+              nsRes &&
+              nsRes.ok === true &&
+              (nsRes.action === "sweep_noid_nothing_left" || nsRes.outcome === "done")
+            ) {
+              disarmInternal(id, "swept_done", { invalidReason: null, lastStep: "swept_done" });
+              return { swapId: id, action: "swept_done", ok: true };
+            }
+            return nsRes;
+          }
+
+          // Zero dust left in managed Parano1d wallet (and Solana sweep finished if enabled) -> disarm cleanly!
           disarmInternal(id, "swept_done", { invalidReason: null, lastStep: "swept_done" });
           return { swapId: id, action: "swept_done", ok: true };
         }
@@ -1651,6 +1989,75 @@ function createSolAutopilot(opts = {}) {
         // Terminal phase without auto-sweep -> disarm cleanly.
         disarmInternal(id, "swap_terminal", { invalidReason: null, lastStep: "done" });
         return { swapId: id, action: "done", phase: swap.phase };
+      }
+
+      // ---- Step 0: Alice managed Parano1d fund_noid (handover gate -> Solana reserve ready -> NOID deposit covered & confirmed -> guarded fund_noid) ----
+      if (swap.role === "alice" && swap.phase === "created" && swap.hasNoidWallet === true) {
+        if (sentActions.has("fund_noid")) {
+          return { swapId: id, action: "waiting_confirmation", pending_action: "fund_noid" };
+        }
+        const handoverGate = await evaluateSolHandoverGate(swap, id, "fund_noid");
+        if (handoverGate.reasons.length > 0) {
+          const codes = handoverGate.reasons.map((r) => r.code).join(",");
+          persistPatch(id, { last_step: "waiting_handover", last_error: null });
+          return {
+            swapId: id,
+            action: "waiting_handover",
+            reasons: handoverGate.reasons,
+            reason: codes,
+          };
+        }
+        // ETH walletfund.js invariant: NEVER lock NOID unless Alice already has enough SOL to cover reveal tx fee + ATA rent!
+        const solRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: false, requireSol: true });
+        if (!solRpcCheck.ok) {
+          return { swapId: id, action: "waiting_rpc", reason: solRpcCheck.reason };
+        }
+        if (!runDepositPlanFn) {
+          return latchNeedsYou(id, "Deposit planner unavailable before fund_noid", "fund_noid_plan_unavailable");
+        }
+        let plan;
+        try {
+          plan = await runDepositPlanFn(swap, rpcCfg);
+        } catch (err) {
+          rt.last_error = scrubErrorText(err, rpcCfg);
+          return { swapId: id, action: "deposit_plan_error", error: rt.last_error };
+        }
+        if (!plan || plan.ready !== true) {
+          persistPatch(id, { last_step: "waiting_sol_reserve", last_error: null });
+          return { swapId: id, action: "waiting_sol_reserve", plan };
+        }
+        const noidRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: false });
+        if (!noidRpcCheck.ok) {
+          return { swapId: id, action: "waiting_rpc", reason: noidRpcCheck.reason };
+        }
+        if (!runNoidBalanceFn) {
+          return latchNeedsYou(
+            id,
+            "Parano1d swap wallet balance runner unavailable before fund_noid",
+            "fund_noid_balance_unavailable"
+          );
+        }
+        let balRaw;
+        try {
+          balRaw = await runNoidBalanceFn(swap, rpcCfg);
+        } catch (err) {
+          rt.last_error = scrubErrorText(err, rpcCfg);
+          return { swapId: id, action: "noid_balance_error", error: rt.last_error };
+        }
+        const bal = balRaw && typeof balRaw === "object" && balRaw.balance ? balRaw.balance : balRaw;
+        if (bal && bal.contract_funded === true) {
+          persistPatch(id, { last_step: "waiting_noid_sync", last_error: null });
+          return { swapId: id, action: "waiting_noid_sync" };
+        }
+        if (
+          !bal ||
+          bal.deposit_covers !== true ||
+          (bal.deposit_first_seen_tip != null && bal.deposit_confirmed !== true)
+        ) {
+          persistPatch(id, { last_step: "waiting_noid_deposit", last_error: null });
+          return { swapId: id, action: "waiting_noid_deposit", balance: bal };
+        }
+        return await executeGuardedAction(swap, "fund_noid", rpcCfg, record);
       }
 
       // ---- Step 1: Bob selftest (NEVER skipped!) ----
@@ -1727,7 +2134,12 @@ function createSolAutopilot(opts = {}) {
       }
 
       // ---- Step 3: Alice claim (dry-run then send) ----
-      if (swap.role === "alice" && (swap.phase === "sol_locked" || nextKind === "claim")) {
+      if (
+        swap.role === "alice" &&
+        nextKind !== "refund_noid" &&
+        tickActionKind !== "refund_noid" &&
+        (swap.phase === "sol_locked" || nextKind === "claim")
+      ) {
         if (sentActions.has("claim")) {
           return { swapId: id, action: "waiting_confirmation", pending_action: "claim" };
         }
@@ -1736,6 +2148,45 @@ function createSolAutopilot(opts = {}) {
           return { swapId: id, action: "waiting_rpc", reason: solRpcCheck.reason };
         }
         return await executeGuardedAction(swap, "claim", rpcCfg, record);
+      }
+
+      // ---- Step 3B: Alice refund_noid (managed Parano1d swap wallet at or past deadline D) ----
+      const aliceRefundDue =
+        nextKind === "refund_noid" ||
+        tickActionKind === "refund_noid" ||
+        (swap.phase !== "sol_locked" &&
+          observedNoidTip !== null &&
+          Number.isSafeInteger(swap.deadlineHeight) &&
+          observedNoidTip + 1 >= swap.deadlineHeight);
+      if (
+        swap.role === "alice" &&
+        swap.hasNoidWallet === true &&
+        (swap.phase === "noid_funded" || swap.phase === "sol_locked" || swap.phase === "sol_claimed") &&
+        aliceRefundDue
+      ) {
+        if (sentActions.has("refund_noid")) {
+          if (!lastRefundTxid.get(id) && runNoidBalanceFn) {
+            const noidRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: false });
+            if (noidRpcCheck.ok) {
+              try {
+                const balRaw = await runNoidBalanceFn(swap, rpcCfg);
+                const pendTxid = extractPendingRecoverTxid(balRaw);
+                if (pendTxid) {
+                  lastRefundTxid.set(id, pendTxid);
+                  persistPatch(id, { refund_noid_txid: pendTxid });
+                }
+              } catch {
+                /* best-effort lookup only */
+              }
+            }
+          }
+          return { swapId: id, action: "waiting_confirmation", pending_action: "refund_noid" };
+        }
+        const noidRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: false });
+        if (!noidRpcCheck.ok) {
+          return { swapId: id, action: "waiting_rpc", reason: noidRpcCheck.reason };
+        }
+        return await executeGuardedAction(swap, "refund_noid", rpcCfg, record);
       }
 
       // ---- Step 4: Bob claim_noid (no Parano1d wallet required — dry-run then send) ----

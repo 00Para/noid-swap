@@ -1154,3 +1154,187 @@ test("audit H-1 & M-1: manual send blocked with 409 autopilot_armed, mutating ro
   });
   assert.equal(afterRelease.status, 200, JSON.stringify(afterRelease.body));
 });
+
+test("Track 4C: /api/sol/swaps/create wallet parity, /api/sol/swaps/noid-balance, and fund_noid/refund_noid/sweep_noid action routes", async (t) => {
+  const NOID_PAYOUT = noidAddress(0x33);
+  const NOID_WALLET_ADDR = noidAddress(0x44);
+  const state = {};
+  let nextActionMode = "ok";
+  let armedFlag = false;
+
+  const solDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-routes-4c-"));
+  t.after(() => fs.rmSync(solDir, { recursive: true, force: true }));
+
+  const aliceRaw = makeSwapFile({ role: "alice", phase: "created" });
+  aliceRaw.public.alice_noid = NOID_WALLET_ADDR;
+  aliceRaw.wallet = {
+    address: NOID_WALLET_ADDR,
+    payout: NOID_PAYOUT,
+    secret: { ciphertext: "DO_NOT_LEAK_WALLET_CT", nonce_hex: "cc".repeat(12) },
+  };
+  fs.writeFileSync(path.join(solDir, "alice-w.sol.json"), JSON.stringify(aliceRaw, null, 2), { mode: 0o600 });
+
+  const ops = solOps.createSolOps({
+    solDir,
+    passphrase: PASSPHRASE,
+    execFile: (_bin, args, _opts, cb) => {
+      if (args[0] === "wallet" && args[1] === "new") {
+        const outFile = args[args.indexOf("--out") + 1];
+        fs.writeFileSync(outFile, JSON.stringify({ address: NOID_WALLET_ADDR }), { mode: 0o600 });
+        return cb(null, JSON.stringify({ address: NOID_WALLET_ADDR, wallet_file: outFile }), "");
+      }
+      if (args[0] === "sol" && args[1] === "new-alice") {
+        const outSwap = args[args.indexOf("--out") + 1];
+        fs.writeFileSync(outSwap, JSON.stringify(aliceRaw, null, 2), { mode: 0o600 });
+        fs.writeFileSync(args[args.indexOf("--bundle") + 1], JSON.stringify(aliceRaw.public, null, 2), { mode: 0o600 });
+        return cb(null, JSON.stringify({ role: "alice", phase: "created" }), "");
+      }
+      if (args[0] === "sol" && args[1] === "wallet" && args[2] === "balance") {
+        return cb(
+          null,
+          JSON.stringify({
+            address: NOID_WALLET_ADDR,
+            payout: NOID_PAYOUT,
+            plain_micronoid: 10_050_000,
+            needed_micronoid: 10_050_000,
+            deposit_covers: true,
+            deposit_confirmed: true,
+            has_pending_record: false,
+          }),
+          ""
+        );
+      }
+      if (args[0] === "sol" && args[1] === "wallet" && args[2] === "address") {
+        return cb(null, JSON.stringify({ address: NOID_WALLET_ADDR, payout: NOID_PAYOUT }), "");
+      }
+      if (args[0] === "sol" && args[1] === "wallet" && ["fund", "recover", "sweep"].includes(args[2])) {
+        if (nextActionMode === "maybe_sent") {
+          const err = Object.assign(new Error("exit 1"), { code: 1 });
+          return cb(err, JSON.stringify({ step: args[2], outcome: "maybe_sent", summary: "timeout on submit" }), "MAYBE_SENT");
+        }
+        return cb(
+          null,
+          JSON.stringify({
+            step: args[2],
+            outcome: args.includes("--submit") ? "sent" : "dry_run",
+            txid: "ab".repeat(32),
+            summary: "ok",
+          }),
+          ""
+        );
+      }
+      return cb(new Error(`unexpected exec: ${args.join(" ")}`), "", "");
+    },
+  });
+
+  const solRoutes = createSolRoutes({
+    solOps: ops,
+    authToken: AUTH_TOKEN,
+    solAutopilot: {
+      isArmed: () => armedFlag,
+      withSwapLock: async (_id, fn) => fn(),
+    },
+  });
+
+  const requestHandler = (req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1:41999").pathname;
+    if (req.method === "GET") {
+      solRoutes.handleGet(req, res, pathname);
+      return;
+    }
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      solRoutes.handlePost(req, res, pathname, raw ? JSON.parse(raw) : {});
+    });
+  };
+  const app = { baseUrl: "http://127.0.0.1:41999", requestHandler, state };
+
+  // 1. POST /api/sol/swaps/create accepts generate_noid_wallet + noid_payout and hides wallet.secret
+  const cr = await reqJson(app, "POST", "/api/sol/swaps/create", {
+    body: {
+      id: "alice-new-w",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      alice_receiver: TEST_ALICE_SOL,
+      bob_sender: TEST_BOB_SOL,
+      bob_noid: BOB_NOID,
+      noid_amount: "10",
+      sol_amount: "0.1",
+      h_create: 1000,
+      generate_noid_wallet: true,
+      noid_payout: NOID_PAYOUT,
+    },
+  });
+  assert.equal(cr.status, 200, JSON.stringify(cr.body));
+  assert.equal(cr.body.swap.hasNoidWallet, true);
+  assert.equal(cr.body.swap.noidPayout, NOID_PAYOUT);
+  assert.equal(JSON.stringify(cr.body).includes("DO_NOT_LEAK_WALLET_CT"), false);
+
+  // 2. POST /api/sol/swaps/noid-balance works (and rejects unknown keys + secret keys)
+  const bal = await reqJson(app, "POST", "/api/sol/swaps/noid-balance", {
+    body: { id: "alice-w", noid_rpc: "http://127.0.0.1:9601", allow_single_rpc: true },
+  });
+  assert.equal(bal.status, 200, JSON.stringify(bal.body));
+  assert.equal(bal.body.balance.shortfall_micronoid, "0");
+  assert.equal(bal.body.balance.plain_noid, "10.05");
+
+  const balBadKey = await reqJson(app, "POST", "/api/sol/swaps/noid-balance", {
+    body: { id: "alice-w", noid_rpc: "http://127.0.0.1:9601", wallet_path: "/tmp/secret" },
+  });
+  assert.equal(balBadKey.status, 400);
+
+  // 3. POST /api/sol/swaps/action fund_noid / refund_noid / sweep_noid enforce typed confirm, armed guard, and maybeSent 504
+  const fundDry = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: { id: "alice-w", action: "fund_noid", send: false, noid_rpc: "http://127.0.0.1:9601", allow_single_rpc: true },
+  });
+  assert.equal(fundDry.status, 200, JSON.stringify(fundDry.body));
+  assert.equal(fundDry.body.dryRun, true);
+
+  const sweepPhrase = `SWEEP NOID TO ${NOID_PAYOUT.slice(0, 6)}...${NOID_PAYOUT.slice(-6)} ON DEVNET`;
+  const sweepSend = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "alice-w",
+      action: "sweep_noid",
+      send: true,
+      typedConfirm: sweepPhrase,
+      noid_rpc: "http://127.0.0.1:9601",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(sweepSend.status, 200, JSON.stringify(sweepSend.body));
+  assert.equal(sweepSend.body.sent, true);
+
+  // Armed autopilot blocks manual send with 409 autopilot_armed!
+  armedFlag = true;
+  const armedBlocked = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "alice-w",
+      action: "refund_noid",
+      send: true,
+      typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET",
+      noid_rpc: "http://127.0.0.1:9601",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(armedBlocked.status, 409);
+  assert.equal(armedBlocked.body.code, "autopilot_armed");
+  armedFlag = false;
+
+  // maybe_sent propagates HTTP 504 + maybeSent: true!
+  nextActionMode = "maybe_sent";
+  const maybeRes = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "alice-w",
+      action: "fund_noid",
+      send: true,
+      typedConfirm: "SEND FUND_NOID 10 NOID ON DEVNET",
+      noid_rpc: "http://127.0.0.1:9601",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(maybeRes.status, 504, JSON.stringify(maybeRes.body));
+  assert.equal(maybeRes.body.ok, false);
+  assert.equal(maybeRes.body.maybeSent, true);
+});

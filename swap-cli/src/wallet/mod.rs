@@ -27,6 +27,7 @@ pub mod key;
 pub mod persist;
 pub mod send;
 
+pub use flow::NoidWalletTarget;
 pub use key::WalletKey;
 
 /// Why a wallet step did not happen, or could not be completed.

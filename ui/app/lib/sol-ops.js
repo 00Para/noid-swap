@@ -37,8 +37,27 @@ const DEVNET_SUGGESTED_PROGRAM_ID = "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aH
 const SOL_PROFILES = Object.freeze(["sol-devnet", "sol-rehearsal", "sol-mainnet"]);
 const SOL_ASSETS = Object.freeze(["sol", "usdc", "usdt"]);
 const SOL_HTLC_ACTIONS = Object.freeze(["lock", "claim", "refund", "close"]);
-const SOL_ALL_ACTIONS = Object.freeze(["lock", "claim", "refund", "close", "claim_noid"]);
-const SOL_CONFIRM_KINDS = Object.freeze(["lock", "claim", "refund", "refund_close", "close", "claim_noid", "refund_noid"]);
+const SOL_ALL_ACTIONS = Object.freeze([
+  "lock",
+  "claim",
+  "refund",
+  "close",
+  "claim_noid",
+  "fund_noid",
+  "refund_noid",
+  "sweep_noid",
+]);
+const SOL_CONFIRM_KINDS = Object.freeze([
+  "lock",
+  "claim",
+  "refund",
+  "refund_close",
+  "close",
+  "claim_noid",
+  "fund_noid",
+  "refund_noid",
+  "sweep_noid",
+]);
 const SOL_INTENT_KINDS = Object.freeze(["lock_sol", "reveal_sol", "refund_sol", "close_sol"]);
 const ACTION_TO_INTENT_KIND = Object.freeze({
   lock: "lock_sol",
@@ -732,8 +751,19 @@ function expectedConfirmText(swap, actionKind) {
   if (!SOL_CONFIRM_KINDS.includes(kind)) {
     throw solError(`Unknown Solana action kind "${stripControlChars(actionKind)}"`, { status: 400 });
   }
+  if (kind === "sweep_noid") {
+    const payout =
+      (swap && typeof swap.noidPayout === "string" && swap.noidPayout.trim()) ||
+      (swap && swap.wallet && typeof swap.wallet.payout === "string" && swap.wallet.payout.trim()) ||
+      "";
+    if (payout.length < 16) {
+      throw solError("Swap NOID payout address is required for sweep_noid confirmation", { status: 400 });
+    }
+    const shortTo = `${payout.slice(0, 6)}...${payout.slice(-6)}`;
+    return `SWEEP NOID TO ${shortTo} ON ${confirmClusterLabel(swap)}`;
+  }
   const norm = normalizeConfirmSwap(swap);
-  if (kind === "claim_noid" || kind === "refund_noid") {
+  if (kind === "claim_noid" || kind === "fund_noid" || kind === "refund_noid") {
     const noidHuman = formatUnits(norm.noidMicro, 6);
     return `SEND ${kind.toUpperCase()} ${noidHuman} NOID ON ${norm.clusterLabel}`;
   }
@@ -810,11 +840,19 @@ function sanitizePendingIntent(raw) {
   };
 }
 
-function buildFundNoidInfo(pub, noidAmount, maxFeeNoid) {
+function buildFundNoidInfo(pub, noidAmount, maxFeeNoid, walletMeta = null) {
   const contractRoot = stripControlChars(pub.contract_root);
   const amountMicronoid = String(pub.amount_micronoid);
   const maxFeeMicronoid = String(pub.max_fee_micronoid);
+  const managed = Boolean(walletMeta && walletMeta.hasNoidWallet === true && walletMeta.noidWalletAddress);
   return {
+    managed,
+    ...(managed
+      ? {
+          depositAddress: walletMeta.noidWalletAddress,
+          payout: walletMeta.noidPayout || null,
+        }
+      : {}),
     contractRoot,
     amountMicronoid,
     amountNoid: noidAmount,
@@ -822,18 +860,65 @@ function buildFundNoidInfo(pub, noidAmount, maxFeeNoid) {
     maxFeeNoid,
     lockByHeight: pub.lock_by_height,
     deadlineHeight: pub.deadline_height,
-    instruction: `Fund Parano1d contract ${contractRoot} with exact amount ${noidAmount} NOID (${amountMicronoid} micro-NOID) before lock-by height ${pub.lock_by_height}.`,
+    instruction: managed
+      ? `Deposit NOID to your swap wallet (${walletMeta.noidWalletAddress}), then fund the contract (${contractRoot}) with exact amount ${noidAmount} NOID (${amountMicronoid} micro-NOID) before lock-by height ${pub.lock_by_height}.`
+      : `Fund Parano1d contract ${contractRoot} with exact amount ${noidAmount} NOID (${amountMicronoid} micro-NOID) before lock-by height ${pub.lock_by_height}.`,
   };
 }
 
-function deriveNextAction(summary) {
-  const { role, phase, noidFundedFinal, clientRSelftestPassed, observedLockId, pendingIntent, hasRevealedSecret, fundNoid, solAmount, symbol, noidAmount } = summary;
+function deriveNextAction(summary, opts = {}) {
+  const {
+    role,
+    phase,
+    noidFundedFinal,
+    clientRSelftestPassed,
+    observedLockId,
+    pendingIntent,
+    hasRevealedSecret,
+    hasNoidWallet,
+    noidWalletAddress,
+    noidPayout,
+    deadlineHeight,
+    fundNoid,
+    solAmount,
+    symbol,
+    noidAmount,
+  } = summary;
+  const noidTip = Number.isSafeInteger(opts.noidTip)
+    ? opts.noidTip
+    : Number.isSafeInteger(summary.noidTip)
+      ? summary.noidTip
+      : null;
+  const refundReady =
+    opts.refundReady === true ||
+    opts.pastDeadline === true ||
+    opts.tickAction === "refund_noid" ||
+    summary.refundReady === true ||
+    summary.pastDeadline === true ||
+    summary.tickAction === "refund_noid" ||
+    (noidTip !== null && Number.isSafeInteger(deadlineHeight) && noidTip + 1 >= deadlineHeight);
+
   if (SOL_TERMINAL_PHASES.has(phase)) {
     if (phase === "refunded" && role === "bob" && observedLockId) {
       return {
         kind: "close",
         label: "Close Solana escrow account",
         detail: "Your refund is confirmed. Close the Solana escrow account to reclaim your SOL rent deposit.",
+        requiresSendConfirm: true,
+      };
+    }
+    if (
+      (phase === "settled" || phase === "refunded" || phase === "aborted") &&
+      role === "alice" &&
+      hasNoidWallet === true &&
+      typeof noidPayout === "string" &&
+      noidPayout.length > 0
+    ) {
+      return {
+        kind: "sweep_noid",
+        label: "Sweep remaining NOID to payout address",
+        detail: `This swap is ${phase}. Sweep any remaining NOID from your managed swap wallet to ${noidPayout}.`,
+        payout: noidPayout,
         requiresSendConfirm: true,
       };
     }
@@ -846,11 +931,32 @@ function deriveNextAction(summary) {
   }
   if (role === "alice") {
     if (phase === "created") {
+      if (hasNoidWallet === true) {
+        return {
+          kind: "fund_noid",
+          label: "Deposit NOID to your swap wallet, then fund the contract",
+          detail: `Deposit at least ${noidAmount} NOID (plus a small funding fee) to ${noidWalletAddress}, then fund the swap contract (${fundNoid.contractRoot}).`,
+          requiresSendConfirm: true,
+          fundNoid,
+        };
+      }
       return {
         kind: "fund_noid",
         label: `Fund ${noidAmount} NOID`,
         detail: fundNoid.instruction,
         fundNoid,
+      };
+    }
+    if (refundReady && (phase === "noid_funded" || phase === "sol_locked" || phase === "sol_claimed")) {
+      const managedWallet = hasNoidWallet === true;
+      return {
+        kind: "refund_noid",
+        label: "Refund NOID from swap contract",
+        detail: managedWallet
+          ? `Deadline height ${deadlineHeight} has been reached. Refund ${noidAmount} NOID from the swap contract back to your managed swap wallet.`
+          : `Deadline height ${deadlineHeight} has been reached. Refund ${noidAmount} NOID from the swap contract using your configured Parano1d wallet.`,
+        aliceRefundNoWallet: !managedWallet,
+        requiresSendConfirm: true,
       };
     }
     if (phase === "noid_funded") {
@@ -1015,7 +1121,18 @@ function readSolSwapPublic(filePath, opts = {}) {
   const solAmount = formatUnits(solUnits, decimals);
   const noidAmount = formatUnits(noidMicro, 6);
   const maxFeeNoid = formatUnits(maxFeeMicro, 6);
-  const fundNoid = buildFundNoidInfo(pub, noidAmount, maxFeeNoid);
+  const rawWallet = raw.wallet && typeof raw.wallet === "object" && !Array.isArray(raw.wallet) ? raw.wallet : null;
+  const hasNoidWallet = Boolean(rawWallet && typeof rawWallet.address === "string" && rawWallet.address.length > 0);
+  const noidWalletAddress = hasNoidWallet ? stripControlChars(rawWallet.address) : null;
+  const noidPayout =
+    hasNoidWallet && typeof rawWallet.payout === "string" && rawWallet.payout.length > 0
+      ? stripControlChars(rawWallet.payout)
+      : null;
+  const fundNoid = buildFundNoidInfo(pub, noidAmount, maxFeeNoid, {
+    hasNoidWallet,
+    noidWalletAddress,
+    noidPayout,
+  });
 
   const summary = {
     id: stripControlChars(id),
@@ -1071,13 +1188,16 @@ function readSolSwapPublic(filePath, opts = {}) {
     solKeyPubkey: raw.sol_key && typeof raw.sol_key === "object" && typeof raw.sol_key.pubkey === "string"
       ? stripControlChars(raw.sol_key.pubkey)
       : null,
+    hasNoidWallet,
+    noidWalletAddress,
+    noidPayout,
     freezeWarning: issuerFreezeWarning(assetUpper),
     stablecoinIssuerFreezeRisk: assetLower !== "sol",
     mainnetBlocked: meta.profile === "sol-mainnet" && solInvitation.SOL_PINNED_PROGRAMS.mainnet === null,
     fundNoid,
   };
 
-  summary.nextAction = deriveNextAction(summary);
+  summary.nextAction = deriveNextAction(summary, opts);
   summary.expectedConfirms = {
     lock: expectedConfirmText(summary, "lock"),
     claim: expectedConfirmText(summary, "claim"),
@@ -1085,7 +1205,9 @@ function readSolSwapPublic(filePath, opts = {}) {
     refund_close: expectedConfirmText(summary, "refund_close"),
     close: expectedConfirmText(summary, "close"),
     claim_noid: expectedConfirmText(summary, "claim_noid"),
+    fund_noid: expectedConfirmText(summary, "fund_noid"),
     refund_noid: expectedConfirmText(summary, "refund_noid"),
+    ...(hasNoidWallet && noidPayout ? { sweep_noid: expectedConfirmText(summary, "sweep_noid") } : {}),
   };
 
   const redacted = secrets.redactDeep(summary);
@@ -1857,6 +1979,24 @@ async function keygenAndCreateSwap(params, deps = {}) {
   }
 
   const generateSolKey = Boolean(params.generateSolKey);
+  const generateNoidWallet = params.generateNoidWallet === true;
+  const hasNoidPayout = params.noidPayout !== undefined && params.noidPayout !== null && params.noidPayout !== "";
+  if (role !== "alice" && (generateNoidWallet || hasNoidPayout)) {
+    throw solError("Managed Parano1d swap wallet (generate_noid_wallet / noid_payout) is only supported for Alice", {
+      status: 400,
+    });
+  }
+  if (!generateNoidWallet && hasNoidPayout) {
+    throw solError("noid_payout requires generate_noid_wallet=true", { status: 400 });
+  }
+  let validatedNoidPayout = null;
+  if (generateNoidWallet) {
+    validatedNoidPayout = assertValidNoidAddress(params.noidPayout, "noid_payout");
+    const checkedBobNoid = assertValidNoidAddress(params.bobNoid, "bob_noid");
+    if (validatedNoidPayout === checkedBobNoid) {
+      throw solError("noid_payout must be distinct from bob_noid", { status: 400 });
+    }
+  }
   // A swap made from a posted offer: the key file the offer folder holds (see makeOfferKey). Only Bob's, never with a second key, and only a plain file of its own.
   let offerKey = null;
   if (params.offerKey !== undefined && params.offerKey !== null) {
@@ -1901,6 +2041,7 @@ async function keygenAndCreateSwap(params, deps = {}) {
 
   let tmpSecDir = null;
   let tmpSolKeyFile = null;
+  let tmpNoidWalletFile = null;
   let tmpBundleFile = null;
   let generatedPubkey = null;
 
@@ -1917,8 +2058,31 @@ async function keygenAndCreateSwap(params, deps = {}) {
     }
 
     if (role === "alice") {
-      const aliceNoid = assertValidNoidAddress(params.aliceNoid, "alice_noid");
       const bobNoid = assertValidNoidAddress(params.bobNoid, "bob_noid");
+      const aliceNoid = generateNoidWallet ? null : assertValidNoidAddress(params.aliceNoid, "alice_noid");
+      if (generateNoidWallet) {
+        if (!tmpSecDir) {
+          tmpSecDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "noid-sol-create-"));
+          if (typeof fsMod.chmodSync === "function") fsMod.chmodSync(tmpSecDir, 0o700);
+        }
+        tmpNoidWalletFile = path.join(tmpSecDir, "noid-wallet.json");
+        const wnArgs = ["wallet", "new", "--out", tmpNoidWalletFile, "--passphrase-env", "SWAP_PASSPHRASE"];
+        if (deps.fastKdf === true) wnArgs.push("--fast-kdf");
+        const wnRes = await execTool(
+          tools.swapCliPath,
+          wnArgs,
+          { toolKind: "swapCli", passphrase, noidSwapHome: deps.noidSwapHome, cwd: realDir },
+          deps
+        );
+        const wnOut = parseJsonToolOutput(wnRes, "swap-cli wallet new", { secrets: [passphrase] });
+        if (!wnOut || typeof wnOut.address !== "string") {
+          throw solError("swap-cli wallet new returned unexpected shape", { status: 500 });
+        }
+        const genNoidAddr = assertValidNoidAddress(wnOut.address, "generated NOID wallet address");
+        if (genNoidAddr === validatedNoidPayout || genNoidAddr === bobNoid) {
+          throw solError("Generated NOID wallet address collided with payout or counterparty address", { status: 500 });
+        }
+      }
       const aliceReceiverRaw = generatedPubkey || params.aliceReceiver;
       if (generatedPubkey && params.aliceReceiver && params.aliceReceiver !== generatedPubkey) {
         throw solError("alice_receiver disagrees with generated Solana keypair", { status: 400 });
@@ -1984,8 +2148,6 @@ async function keygenAndCreateSwap(params, deps = {}) {
         aliceReceiver,
         "--bob-sender",
         bobSender,
-        "--alice-noid",
-        aliceNoid,
         "--bob-noid",
         bobNoid,
         "--amount-micronoid",
@@ -1997,6 +2159,11 @@ async function keygenAndCreateSwap(params, deps = {}) {
         "--passphrase-env",
         "SWAP_PASSPHRASE",
       ];
+      if (generateNoidWallet) {
+        args.push("--wallet", tmpNoidWalletFile, "--payout", validatedNoidPayout);
+      } else {
+        args.push("--alice-noid", aliceNoid);
+      }
       if (timelockStr !== null) args.push("--timelock", timelockStr);
       if (tmpSolKeyFile) args.push("--sol-key", tmpSolKeyFile);
       if (deps.fastKdf === true) args.push("--fast-kdf");
@@ -2094,6 +2261,9 @@ async function keygenAndCreateSwap(params, deps = {}) {
     const swap = readSolSwapPublic(swapPath, { fs: fsMod });
     return { ok: true, swap, cli: secrets.redactDeep(cliOut) };
   } finally {
+    if (tmpNoidWalletFile) {
+      secureWipeAndCleanupSecretFile(tmpNoidWalletFile, null, null, fsMod);
+    }
     for (const f of [tmpSolKeyFile, tmpBundleFile]) {
       if (f && !(offerKey && f === offerKey.keyFile)) { // an offer's key file is never removed here
         try { if (fsMod.existsSync(f)) fsMod.unlinkSync(f); } catch { /* ignore */ }
@@ -2404,7 +2574,11 @@ async function runSolTick(params, deps = {}) {
   return {
     ok: true,
     tick: cleanTick,
-    swap: readSolSwapPublic(swapPath, { fs: fsMod }),
+    swap: readSolSwapPublic(swapPath, {
+      fs: fsMod,
+      ...(cleanTick && cleanTick.action && cleanTick.action.kind === "refund_noid" ? { refundReady: true } : {}),
+      ...(cleanTick && Number.isSafeInteger(cleanTick.noid_tip) ? { noidTip: cleanTick.noid_tip } : {}),
+    }),
   };
 }
 
@@ -2936,28 +3110,33 @@ async function runSolClaimNoid(params, deps = {}) {
 
   let passphrase;
   if (swap.role === "alice") {
-    const walletPath = params.walletPath || deps.walletPath;
-    if (typeof walletPath !== "string" || walletPath.trim() === "" || walletPath.includes("\0")) {
-      throw solError("A NOID refund needs a wallet path set on the server", { status: 400 });
-    }
-    const resolvedWallet = path.resolve(walletPath);
-    let wst;
-    try {
-      wst = fsMod.lstatSync(resolvedWallet);
-    } catch (e) {
-      if (e && e.code === "ENOENT") {
-        throw solError("Configured Parano1d wallet file was not found", { status: 404 });
+    if (swap.hasNoidWallet === true) {
+      passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: confirmKind });
+      args.push("--passphrase-env", "SWAP_PASSPHRASE");
+    } else {
+      const walletPath = params.walletPath || deps.walletPath;
+      if (typeof walletPath !== "string" || walletPath.trim() === "" || walletPath.includes("\0")) {
+        throw solError("A NOID refund needs a wallet path set on the server", { status: 400 });
       }
-      throw solError("Configured Parano1d wallet file cannot be inspected", { status: 400 });
+      const resolvedWallet = path.resolve(walletPath);
+      let wst;
+      try {
+        wst = fsMod.lstatSync(resolvedWallet);
+      } catch (e) {
+        if (e && e.code === "ENOENT") {
+          throw solError("Configured Parano1d wallet file was not found", { status: 404 });
+        }
+        throw solError("Configured Parano1d wallet file cannot be inspected", { status: 400 });
+      }
+      if (wst.isSymbolicLink() || !wst.isFile()) {
+        throw solError("Refusing symlink or non-regular wallet file", { status: 400 });
+      }
+      if (process.platform !== "win32" && typeof wst.mode === "number" && (wst.mode & 0o077) !== 0) {
+        throw solError("Refusing wallet file with group/world permissions (must be mode 0600)", { status: 400 });
+      }
+      passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: confirmKind });
+      args.push("--wallet", resolvedWallet, "--passphrase-env", "SWAP_PASSPHRASE");
     }
-    if (wst.isSymbolicLink() || !wst.isFile()) {
-      throw solError("Refusing symlink or non-regular wallet file", { status: 400 });
-    }
-    if (process.platform !== "win32" && typeof wst.mode === "number" && (wst.mode & 0o077) !== 0) {
-      throw solError("Refusing wallet file with group/world permissions (must be mode 0600)", { status: 400 });
-    }
-    passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: confirmKind });
-    args.push("--wallet", resolvedWallet, "--passphrase-env", "SWAP_PASSPHRASE");
   }
 
   if (send) args.push("--submit");
@@ -3022,6 +3201,345 @@ async function runSolClaimNoid(params, deps = {}) {
     result: cleanResult,
     swap,
   };
+}
+
+// ------------------------------------------------------------------ Managed Parano1d Swap-Wallet Operations (Track 4C)
+
+function buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs = false } = {}) {
+  const mainnet = isMainnetLike(swap.profile);
+  const rehearsal = isRehearsalLike(swap.profile);
+  if (mainnet && params.allowPlainHttp === true) {
+    throw solError("sol-mainnet forbids --allow-plain-http for Parano1d", { status: 400 });
+  }
+  if (mainnet && params.allowSingleRpc === true) {
+    throw solError("sol-mainnet forbids --single-node-ok for Parano1d", { status: 400 });
+  }
+  const effectiveAllowPlain = mainnet ? false : params.allowPlainHttp === true;
+  const noidRpcList = validateRpcList({
+    profile: swap.profile,
+    rpc: params.noidRpc,
+    rpc2: params.noidRpc2,
+    allowSingleRpc: mainnet ? false : params.allowSingleRpc,
+    allowPlainHttp: effectiveAllowPlain,
+    label: "Parano1d",
+  });
+  if (noidRpcList.urls.length === 0) {
+    throw solError("noid_rpc is required for Solana Parano1d swap wallet operations", { status: 400 });
+  }
+  const args = ["--noid-rpc", noidRpcList.urls[0]];
+  const allUrls = [...noidRpcList.urls];
+  if (noidRpcList.urls[1]) {
+    args.push("--noid-rpc-2", noidRpcList.urls[1]);
+  }
+  if (params.noidRpc2IsRemote === true) {
+    args.push("--noid-rpc2-is-remote");
+  }
+  const needsSingleNode = noidRpcList.urls.length < 2;
+  if (mainnet && needsSingleNode) {
+    throw solError("sol-mainnet requires 2 distinct Parano1d RPC URLs", { status: 400 });
+  }
+  if (!mainnet && !rehearsal && needsSingleNode && params.allowSingleRpc !== true) {
+    throw solError(`${swap.profile} requires 2 distinct Parano1d RPC URLs unless allowSingleRpc is explicitly enabled`, {
+      status: 400,
+    });
+  }
+  if (!mainnet && needsSingleNode) {
+    args.push("--single-node-ok");
+  }
+  if (includeSubmitRpcs && Array.isArray(params.submitRpcs)) {
+    for (const sr of params.submitRpcs) {
+      const clean = validateOneRpcUrl(sr, effectiveAllowPlain, { mainnet });
+      allUrls.push(clean);
+      args.push("--submit-rpc", clean);
+    }
+  }
+  if (allUrls.some((u) => u.toLowerCase().startsWith("https://"))) {
+    args.push("--transport", "curl");
+    if (tools.curlPath) args.push("--curl-path", tools.curlPath);
+  }
+  if (effectiveAllowPlain && !mainnet) {
+    args.push("--allow-plain-http");
+  }
+  return { args, allUrls };
+}
+
+/**
+ * Read-only, passphrase-free balance check for Alice's embedded Parano1d swap wallet:
+ * runs `swap-cli sol wallet balance --swap <file> --noid-rpc ... --json`, enforces
+ * `sol-mainnet` dual-RPC / no-plain-http / no-single-node rules, and enriches exact
+ * BigInt `shortfall_micronoid` + decimal `plain_noid`, `needed_noid`, `shortfall_noid`.
+ */
+async function runSolNoidWalletBalance(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+  if (swap.role !== "alice") {
+    throw solError("Managed Parano1d swap wallet balance is only available for Alice's swap", { status: 400 });
+  }
+  if (!swap.hasNoidWallet) {
+    throw solError(`Swap "${swap.id}" has no embedded Parano1d swap wallet`, { status: 409 });
+  }
+
+  const { args: rpcArgs, allUrls } = buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs: false });
+  const args = ["sol", "wallet", "balance", "--swap", swapPath, ...rpcArgs, "--json"];
+
+  const res = await execTool(
+    tools.swapCliPath,
+    args,
+    {
+      toolKind: "swapCli",
+      noidSwapHome: deps.noidSwapHome,
+      cwd: path.dirname(swapPath),
+    },
+    deps
+  );
+  const parsed = parseJsonToolOutput(res, "swap-cli sol wallet balance", { urls: allUrls });
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw solError("swap-cli sol wallet balance returned unexpected shape", { status: 500 });
+  }
+
+  const parseUintField = (v, label) => {
+    const s = typeof v === "bigint" ? v.toString() : String(v ?? "0").trim();
+    if (!UINT_RE.test(s)) {
+      throw solError(`swap-cli sol wallet balance returned invalid ${label}`, { status: 500 });
+    }
+    return BigInt(s);
+  };
+  const plainMicro = parseUintField(parsed.plain_micronoid, "plain_micronoid");
+  const neededMicro = parseUintField(parsed.needed_micronoid, "needed_micronoid");
+  const shortfallMicro = neededMicro > plainMicro ? neededMicro - plainMicro : 0n;
+
+  if (Array.isArray(parsed.warnings)) {
+    parsed.warnings = parsed.warnings.map((w) => scrubUrlCreds(w, { urls: allUrls }));
+  }
+
+  const enriched = {
+    ...parsed,
+    shortfall_micronoid: shortfallMicro.toString(),
+    plain_noid: formatUnits(plainMicro, 6),
+    needed_noid: formatUnits(neededMicro, 6),
+    shortfall_noid: formatUnits(shortfallMicro, 6),
+  };
+
+  const cleanBalance = secrets.redactDeep(enriched);
+  if (secrets.hasSecretField(cleanBalance)) {
+    throw solError("Internal guard: secret field leaked from sol wallet balance output", { status: 500 });
+  }
+  return {
+    ok: true,
+    id: swap.id,
+    balance: cleanBalance,
+    swap,
+  };
+}
+
+async function runSolWalletStep({ step, actionName, params, deps = {}, preCheck = null }) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+  if (swap.role !== "alice") {
+    throw solError(`Action "${actionName}" is only available for Alice's swap`, { status: 400 });
+  }
+  if (!swap.hasNoidWallet) {
+    throw solError(`Swap "${swap.id}" has no embedded Parano1d swap wallet`, { status: 409 });
+  }
+  if (step === "sweep") {
+    if (typeof swap.noidPayout !== "string" || swap.noidPayout.length < 16) {
+      throw solError(`Swap "${swap.id}" has no pinned Parano1d payout address for sweep_noid`, { status: 409 });
+    }
+    assertValidNoidAddress(swap.noidPayout, "noid_payout");
+  }
+
+  const send = params.send === true;
+  const expectedConfirm = expectedConfirmText(swap, actionName);
+  if (send) {
+    const vc = verifyTypedConfirm(swap, actionName, params.typedConfirm);
+    if (!vc.ok) {
+      throw solError(vc.why, { status: 400, code: "CONFIRM_REQUIRED", expectedConfirm: vc.expected });
+    }
+  }
+
+  const { args: rpcArgs, allUrls } = buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs: true });
+
+  if (send && typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(path.dirname(swapPath), { swapId: swap.id, action: actionName, send });
+  }
+
+  if (typeof preCheck === "function") {
+    await preCheck({ swap, swapPath, tools, deps });
+  }
+
+  const passphrase = await resolvePassphrase(deps, {
+    swapId: swap.id,
+    swapPath,
+    role: swap.role,
+    action: actionName,
+  });
+
+  const args = [
+    "sol",
+    "wallet",
+    step,
+    "--swap",
+    swapPath,
+    ...rpcArgs,
+    "--passphrase-env",
+    "SWAP_PASSPHRASE",
+    send ? "--submit" : "--dry-run",
+    "--json",
+  ];
+
+  const res = await execTool(
+    tools.swapCliPath,
+    args,
+    {
+      toolKind: "swapCli",
+      passphrase,
+      noidSwapHome: deps.noidSwapHome,
+      cwd: path.dirname(swapPath),
+    },
+    deps
+  );
+
+  const scrubOpts = { urls: allUrls, secrets: [passphrase] };
+  const label = `swap-cli sol wallet ${step}`;
+
+  if (res.error) {
+    throw solError(`${label} could not be started: ${scrubUrlCreds(res.error.message || res.error, scrubOpts)}`, {
+      status: 500,
+      maybeSent: false,
+    });
+  }
+  if (res.timedOut) {
+    throw solError(`${label} timed out`, {
+      status: 504,
+      maybeSent: send,
+    });
+  }
+
+  let parsedOut = null;
+  try {
+    const trimmed = String(res.stdout || "").trim();
+    if (trimmed.length > 0) parsedOut = JSON.parse(trimmed);
+  } catch {
+    parsedOut = null;
+  }
+
+  if (parsedOut && typeof parsedOut === "object" && !Array.isArray(parsedOut)) {
+    if (Array.isArray(parsedOut.notes)) {
+      parsedOut.notes = parsedOut.notes.map((n) => scrubUrlCreds(n, scrubOpts));
+    }
+    if (Array.isArray(parsedOut.warnings)) {
+      parsedOut.warnings = parsedOut.warnings.map((w) => scrubUrlCreds(w, scrubOpts));
+    }
+  }
+
+  const isMaybeSentOutcome =
+    Boolean(parsedOut && typeof parsedOut === "object" && (parsedOut.outcome === "maybe_sent" || parsedOut.maybe_sent === true));
+
+  if (isMaybeSentOutcome) {
+    const detail = scrubUrlCreds(
+      (parsedOut && parsedOut.summary) || res.stderr || `${label} broadcast outcome is uncertain (maybe_sent)`,
+      scrubOpts
+    );
+    throw solError(`${label} outcome uncertain (maybe_sent): ${detail}`, {
+      status: 504,
+      code: "MAYBE_SENT",
+      maybeSent: true,
+    });
+  }
+
+  if (res.code !== 0) {
+    const detail = scrubUrlCreds(res.stderr || res.stdout || `exit ${res.code}`, scrubOpts);
+    throw solError(`${label} failed (exit ${res.code}): ${detail}`, {
+      status: 400,
+      maybeSent: false,
+    });
+  }
+
+  if (!parsedOut || typeof parsedOut !== "object" || Array.isArray(parsedOut)) {
+    throw solError(`${label} produced invalid JSON output`, { status: 500 });
+  }
+
+  const cleanResult = secrets.redactDeep(parsedOut);
+  if (secrets.hasSecretField(cleanResult)) {
+    throw solError(`Internal guard: secret field leaked from ${label} output`, { status: 500 });
+  }
+
+  const outcome = typeof cleanResult.outcome === "string" ? cleanResult.outcome : null;
+  return {
+    ok: true,
+    action: actionName,
+    confirmKind: actionName,
+    dryRun: !send,
+    sent: outcome === "sent" || outcome === "done",
+    maybeSent: false,
+    outcome,
+    ...(step === "sweep" ? { payout: swap.noidPayout } : {}),
+    expectedConfirm,
+    result: cleanResult,
+    swap: readSolSwapPublic(swapPath, { fs: fsMod }),
+  };
+}
+
+/**
+ * Fund the Parano1d swap contract from Alice's embedded Parano1d swap wallet
+ * (`swap-cli sol wallet fund --swap <file> ... [--dry-run|--submit] --json`).
+ */
+async function runSolFundNoid(params, deps = {}) {
+  return runSolWalletStep({ step: "fund", actionName: "fund_noid", params, deps });
+}
+
+/**
+ * Recover NOID from the Parano1d swap contract after deadline D into Alice's embedded
+ * swap wallet (`swap-cli sol wallet recover --swap <file> ... [--dry-run|--submit] --json`).
+ */
+async function runSolRecoverNoid(params, deps = {}) {
+  return runSolWalletStep({ step: "recover", actionName: "refund_noid", params, deps });
+}
+
+/**
+ * Sweep leftover/refunded NOID from Alice's embedded swap wallet to her AAD-pinned
+ * `noidPayout` address. Fail-closed: FIRST runs `swap-cli sol wallet address --swap <file> --json`
+ * and verifies `addr.payout === swap.noidPayout` and `addr.address === swap.noidWalletAddress`.
+ */
+async function runSolSweepNoid(params, deps = {}) {
+  return runSolWalletStep({
+    step: "sweep",
+    actionName: "sweep_noid",
+    params,
+    deps,
+    preCheck: async ({ swap, swapPath, tools, deps: innerDeps }) => {
+      const addrRes = await execTool(
+        tools.swapCliPath,
+        ["sol", "wallet", "address", "--swap", swapPath, "--json"],
+        {
+          toolKind: "swapCli",
+          noidSwapHome: innerDeps.noidSwapHome,
+          cwd: path.dirname(swapPath),
+        },
+        innerDeps
+      );
+      const addrInfo = parseJsonToolOutput(addrRes, "swap-cli sol wallet address");
+      if (
+        !addrInfo ||
+        typeof addrInfo !== "object" ||
+        typeof addrInfo.payout !== "string" ||
+        addrInfo.payout !== swap.noidPayout ||
+        typeof addrInfo.address !== "string" ||
+        addrInfo.address !== swap.noidWalletAddress
+      ) {
+        throw solError(
+          "Refusing sweep_noid: CLI wallet address/payout disagrees with swap file's pinned payout address",
+          { status: 409, code: "PAYOUT_MISMATCH", maybeSent: false }
+        );
+      }
+    },
+  });
 }
 
 /**
@@ -4557,8 +5075,10 @@ function createSolOps(deps = {}) {
     formatUnits,
     issuerFreezeWarning,
     expectedConfirmText,
+    expectedSolConfirmPhrase: expectedConfirmText,
     expectedSweepConfirmText,
     verifyTypedConfirm,
+    deriveNextAction,
     parseSolInvitationInput,
     buildAndEncodeSolInvitation,
     listSolSwaps: (config) => listSolSwaps(solDir, { fs: deps.fs, ...(config || {}) }),
@@ -4579,6 +5099,10 @@ function createSolOps(deps = {}) {
     runSolDepositPlan: (params) => runSolDepositPlan(withSolDir(params), deps),
     runSolCheckProgram: (params) => runSolCheckProgram(params, deps),
     runSolClaimNoid: (params) => runSolClaimNoid(withSolDir(params), deps),
+    runSolNoidWalletBalance: (params) => runSolNoidWalletBalance(withSolDir(params), deps),
+    runSolFundNoid: (params) => runSolFundNoid(withSolDir(params), deps),
+    runSolRecoverNoid: (params) => runSolRecoverNoid(withSolDir(params), deps),
+    runSolSweepNoid: (params) => runSolSweepNoid(withSolDir(params), deps),
     runSolHtlcAction: (params) => runSolHtlcAction(withSolDir(params), deps),
     runSolSweep: (params) => runSolSweep(withSolDir(params), deps),
     runSolKeyFileSweep: (params) => runSolKeyFileSweep(params, deps),
@@ -4618,8 +5142,10 @@ module.exports = {
 
   // Confirmations
   expectedConfirmText,
+  expectedSolConfirmPhrase: expectedConfirmText,
   expectedSweepConfirmText,
   verifyTypedConfirm,
+  deriveNextAction,
 
   // Invitations
   parseSolInvitationInput,
@@ -4643,6 +5169,10 @@ module.exports = {
   runSolDepositPlan,
   runSolCheckProgram,
   runSolClaimNoid,
+  runSolNoidWalletBalance,
+  runSolFundNoid,
+  runSolRecoverNoid,
+  runSolSweepNoid,
   runSolHtlcAction,
   runSolSweep,
   runSolKeyFileSweep,

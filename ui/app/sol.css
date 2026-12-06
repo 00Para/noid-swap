@@ -1056,3 +1056,22 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+/* Managed Parano1d swap wallet opt-in & live NOID balance box (v0.5.0 Track 4C) */
+.sol-noid-wallet-opt {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s3);
+  background: var(--panel);
+  border: 1px solid var(--rule-2);
+  border-left: 3px solid var(--safe);
+  border-radius: var(--r-ctl, 6px);
+}
+.sol-noid-balance-box {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s3);
+  background: var(--bg);
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-ctl, 6px);
+}

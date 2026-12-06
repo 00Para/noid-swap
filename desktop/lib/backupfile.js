@@ -96,10 +96,16 @@ const REGISTRY_KEYS = Object.freeze(["hashlock", "role"]);
 const ROLES = Object.freeze(["alice", "bob"]);
 const SOL_PROFILES = Object.freeze(["sol-mainnet", "sol-devnet", "sol-rehearsal"]);
 const SOL_SWAP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SOL_SWAP_ALICE_ONLY_SUFFIXES = Object.freeze([
+  ".sol.json.wallet-fund.json",
+  ".sol.json.wallet-recover.json",
+  ".sol.json.wallet-sweep.json",
+]);
 const SOL_SWAP_ALLOWED_SUFFIXES = Object.freeze([
   ".sol.json",
   ".sol.json.solkey.json",
   ".bundle.json",
+  ...SOL_SWAP_ALICE_ONLY_SUFFIXES,
 ]);
 const SOL_OFFER_ALLOWED_PATHS = Object.freeze([
   "offer.json",
@@ -261,18 +267,29 @@ function solBackupRunId(swapName) {
   return crypto.createHash("sha256").update(`no1d-swap/sol/v1\0${stem}`).digest("hex").slice(0, 32);
 }
 
-function solSwapAllowedPaths(swapName) {
+function solSwapAllowedPaths(swapName, role) {
   if (!isValidSolSwapName(swapName)) {
     throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
   }
-  return Object.freeze(SOL_SWAP_ALLOWED_SUFFIXES.map((s) => `${swapName}${s}`));
+  const suffixes =
+    role === "bob"
+      ? SOL_SWAP_ALLOWED_SUFFIXES.filter((s) => !SOL_SWAP_ALICE_ONLY_SUFFIXES.includes(s))
+      : SOL_SWAP_ALLOWED_SUFFIXES;
+  return Object.freeze(suffixes.map((s) => `${swapName}${s}`));
 }
 
 const SOL_SWAP_ALLOWED_PATHS = solSwapAllowedPaths;
 
-function isAllowedSolSwapPath(relPath, swapName) {
+function isSolSwapAliceOnlyPath(relPath, swapName) {
   if (typeof relPath !== "string" || !relPath || !isValidSolSwapName(swapName)) return false;
   if (relPath.includes("/") || relPath.includes("\\") || relPath.includes("\0") || relPath.includes("..") || /^[A-Za-z]:/.test(relPath)) return false;
+  return SOL_SWAP_ALICE_ONLY_SUFFIXES.some((s) => relPath === `${swapName}${s}`);
+}
+
+function isAllowedSolSwapPath(relPath, swapName, role) {
+  if (typeof relPath !== "string" || !relPath || !isValidSolSwapName(swapName)) return false;
+  if (relPath.includes("/") || relPath.includes("\\") || relPath.includes("\0") || relPath.includes("..") || /^[A-Za-z]:/.test(relPath)) return false;
+  if (role !== undefined && role !== "alice" && isSolSwapAliceOnlyPath(relPath, swapName)) return false;
   return SOL_SWAP_ALLOWED_SUFFIXES.some((s) => relPath === `${swapName}${s}`);
 }
 
@@ -447,6 +464,36 @@ function finalizePlainBuf(inner, expectedRunId) {
   return buf;
 }
 
+function buildSolSwapPlain(input) {
+  const runId = pickField(input, "runId", "run_id");
+  const swapName = pickField(input, "swapName", "swap_name");
+  const chainId = pickField(input, "chainId", "chain_id");
+  const files = normEntryList(input.files);
+  if (ROLES.includes(input.role) && input.role !== "alice" && isValidSolSwapName(swapName)) {
+    for (const ent of files) {
+      if (isSolSwapAliceOnlyPath(ent && ent.path, swapName)) {
+        throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+      }
+    }
+  }
+  const payload = {
+    v: INNER_VERSION,
+    kind: SOL_SWAP_KIND,
+    made_by: pickField(input, "madeBy", "made_by"),
+    made_at: pickField(input, "madeAt", "made_at"),
+    seq: input.seq,
+    run_id: runId,
+    swap_name: swapName,
+    role: input.role,
+    profile: input.profile,
+    chain_id: chainId !== undefined ? chainId : 0,
+    phase: input.phase,
+    safety_digest: pickField(input, "safetyDigest", "safety_digest"),
+    files,
+  };
+  return finalizePlainBuf(payload, runId);
+}
+
 /**
  * Validates and builds the inner backup payload Buffer (<= 1 MiB).
  * Dispatches on `payload.kind`:
@@ -483,25 +530,7 @@ function buildPlain(input) {
   }
 
   if (kind === SOL_SWAP_KIND) {
-    const runId = pickField(input, "runId", "run_id");
-    const swapName = pickField(input, "swapName", "swap_name");
-    const chainId = pickField(input, "chainId", "chain_id");
-    const payload = {
-      v: INNER_VERSION,
-      kind: SOL_SWAP_KIND,
-      made_by: pickField(input, "madeBy", "made_by"),
-      made_at: pickField(input, "madeAt", "made_at"),
-      seq: input.seq,
-      run_id: runId,
-      swap_name: swapName,
-      role: input.role,
-      profile: input.profile,
-      chain_id: chainId !== undefined ? chainId : 0,
-      phase: input.phase,
-      safety_digest: pickField(input, "safetyDigest", "safety_digest"),
-      files: normEntryList(input.files),
-    };
-    return finalizePlainBuf(payload, runId);
+    return buildSolSwapPlain(input);
   }
 
   if (kind === SOL_OFFER_KIND) {
@@ -651,6 +680,9 @@ function parseSolSwapPlain(o, opts) {
   const files = [];
   for (const raw of o.files) {
     const ent = checkEntry(raw, (p) => isAllowedSolSwapPath(p, o.swap_name));
+    if (o.role !== "alice" && isSolSwapAliceOnlyPath(ent.path, o.swap_name)) {
+      throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+    }
     if (seenFiles.has(ent.path)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
     seenFiles.add(ent.path);
     files.push(ent);
@@ -819,6 +851,7 @@ module.exports = {
   MAX_OUTER_BYTES,
   MAX_PLAIN_BYTES,
   ALLOWED_BACKUP_PATHS,
+  SOL_SWAP_ALICE_ONLY_SUFFIXES,
   SOL_SWAP_ALLOWED_SUFFIXES,
   SOL_SWAP_ALLOWED_PATHS,
   SOL_OFFER_ALLOWED_PATHS,
@@ -834,6 +867,7 @@ module.exports = {
   isValidSolSwapName,
   solBackupRunId,
   solSwapAllowedPaths,
+  isSolSwapAliceOnlyPath,
   isAllowedSolSwapPath,
   isAllowedSolOfferPath,
   canonicalSealedJson,

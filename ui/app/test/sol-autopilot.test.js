@@ -1480,3 +1480,461 @@ test("14. Track 3C: revokeUnstarted(swapId, reason) disarms unstarted swaps whil
     env.cleanup();
   }
 });
+
+test("15. Track 4C: terms_sha256 binds has_noid_wallet/noid_wallet_address/noid_payout, and Alice autopilot runs fund_noid -> refund_noid (--closed-by) -> sweep_noid -> swept_done", async () => {
+  const env = makeEnv();
+  const { noidAddress } = require("./steps-fixtures/settings");
+  const NOID_WALLET_ADDR = noidAddress(0x44);
+  const NOID_PAYOUT = noidAddress(0x33);
+  const NOID_TAMPER_PAYOUT = noidAddress(0x77);
+  const REFUND_TXID = "e5".repeat(32);
+
+  try {
+    let swap = makeSwap({
+      id: "alice-4c",
+      role: "alice",
+      asset: "sol",
+      phase: "created",
+      aliceNoid: NOID_WALLET_ADDR,
+      hasNoidWallet: true,
+      noidWalletAddress: NOID_WALLET_ADDR,
+      noidPayout: NOID_PAYOUT,
+      deadlineHeight: 1500,
+    });
+
+    // 1. Terms digest binds has_noid_wallet, noid_wallet_address, and noid_payout
+    const baseDigest = computeSolTermsDigest(swap, { liveJsPath: env.liveJsPath });
+    const tamperPayoutDigest = computeSolTermsDigest({ ...swap, noidPayout: NOID_TAMPER_PAYOUT }, { liveJsPath: env.liveJsPath });
+    const tamperAddrDigest = computeSolTermsDigest({ ...swap, noidWalletAddress: NOID_TAMPER_PAYOUT }, { liveJsPath: env.liveJsPath });
+    const tamperFlagDigest = computeSolTermsDigest(
+      { ...swap, hasNoidWallet: false, noidWalletAddress: null, noidPayout: null },
+      { liveJsPath: env.liveJsPath }
+    );
+    assert.notEqual(tamperPayoutDigest, baseDigest);
+    assert.notEqual(tamperAddrDigest, baseDigest);
+    assert.notEqual(tamperFlagDigest, baseDigest);
+
+    // 2. Full Alice managed wallet lifecycle:
+    //    handover gate -> waiting_sol_reserve -> waiting_noid_deposit -> hold (waiting_noid_fund, non-latching!)
+    //    -> fund_noid -> refund_noid -> tick receives --closed-by -> terminal sweep_noid -> swept_done!
+    let clock = 1_800_000_000_000;
+    let solPlanReady = false;
+    let noidBal = { deposit_covers: false, deposit_confirmed: false, plain_micronoid: 0, has_pending_record: false };
+    let fundHoldOnce = true;
+    let tickClosedBys = [];
+    let tickMode = "normal";
+    const actionLog = [];
+
+    const ap = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      now: () => clock,
+      tickCooldownMs: 0,
+      readSwap: () => swap,
+      getRpcConfig: () => defaultRpcCfg(),
+      runTick: async (_sw, rpcCfg, extra) => {
+        const cb = (extra && extra.closedBy) || (rpcCfg && rpcCfg.closedBy) || null;
+        tickClosedBys.push(cb);
+        if (cb === REFUND_TXID) {
+          swap = { ...swap, phase: "refunded", isTerminal: true };
+        }
+        return {
+          ok: true,
+          swap,
+          tick: tickMode === "refund_due" ? { action: { kind: "refund_noid" }, noid_tip: 1500 } : { action: { kind: "wait" }, noid_tip: 1100 },
+        };
+      },
+      runDepositPlan: async () => ({
+        ready: solPlanReady,
+        sol_balance_lamports: "0",
+        token_balance_units: "0",
+      }),
+      runNoidBalance: async () => noidBal,
+      runAction: async (_sw, action, _rpcCfg, extra) => {
+        actionLog.push({ action, send: extra.send, typedConfirm: extra.typedConfirm });
+        if (action === "fund_noid" && fundHoldOnce) {
+          fundHoldOnce = false;
+          return { ok: true, outcome: "hold", result: { outcome: "hold" } };
+        }
+        if (action === "fund_noid" && extra.send) {
+          return { ok: true, outcome: "sent", result: { outcome: "sent", txid: "a1".repeat(32) } };
+        }
+        if (action === "refund_noid" && extra.send) {
+          return { ok: true, outcome: "sent", result: { outcome: "sent", txid: REFUND_TXID } };
+        }
+        if (action === "sweep_noid" && extra.send) {
+          noidBal = { ...noidBal, plain_micronoid: 0, has_pending_record: false };
+          return { ok: true, outcome: "sent", result: { outcome: "sent", txid: "b2".repeat(32) } };
+        }
+        return { ok: true, outcome: "dry_run", result: { outcome: "dry_run" } };
+      },
+    });
+
+    ap.arm({
+      swapId: "alice-4c",
+      statements: { stay_on: true, no_manual_steps: true },
+      typedAmount: "50 NOID",
+    });
+
+    // Gate A: waiting_sol_reserve (NEVER lock NOID without SOL reveal reserve!)
+    const s1 = await ap.stepSwap("alice-4c");
+    assert.equal(s1.action, "waiting_sol_reserve");
+    assert.equal(actionLog.length, 0);
+
+    // Gate B: SOL ready, NOID not covered yet -> waiting_noid_deposit
+    solPlanReady = true;
+    const s2 = await ap.stepSwap("alice-4c");
+    assert.equal(s2.action, "waiting_noid_deposit");
+    assert.equal(actionLog.length, 0);
+
+    // Gate C: NOID covered & confirmed, dry-run returns hold (2-block wait / T6) -> waiting_noid_fund (non-latching!)
+    noidBal = { deposit_covers: true, deposit_confirmed: true, plain_micronoid: 50_050_000, has_pending_record: false };
+    const s3 = await ap.stepSwap("alice-4c");
+    assert.equal(s3.action, "waiting_noid_fund");
+    assert.equal(ap.status("alice-4c").needs_you, false);
+
+    // Gate D: next tick executes dry-run -> send fund_noid!
+    const s4 = await ap.stepSwap("alice-4c");
+    assert.equal(s4.action, "fund_noid");
+    assert.equal(s4.ok, true);
+    assert.equal(actionLog.filter((a) => a.action === "fund_noid" && a.send).length, 1);
+    assert.equal(actionLog.find((a) => a.action === "fund_noid" && a.send).typedConfirm, "SEND FUND_NOID 50 NOID ON DEVNET");
+
+    // Advance to noid_funded at deadline D -> refund_noid executes and saves txid!
+    swap = { ...swap, phase: "noid_funded", noidFundedFinal: true };
+    tickMode = "refund_due";
+    const s5 = await ap.stepSwap("alice-4c");
+    assert.equal(s5.action, "refund_noid");
+    assert.equal(s5.txid, REFUND_TXID);
+
+    // Next tick passes `--closed-by <REFUND_TXID>` into runTick, transitioning swap to `refunded`, then runs sweep_noid!
+    noidBal = { deposit_covers: false, deposit_confirmed: false, plain_micronoid: 49_990_000, has_pending_record: false };
+    const s6 = await ap.stepSwap("alice-4c");
+    assert.ok(tickClosedBys.includes(REFUND_TXID), "runTick must receive refund txid as closedBy");
+    assert.equal(s6.action, "sweep_noid");
+    const expectedSweepConfirm = `SWEEP NOID TO ${NOID_PAYOUT.slice(0, 6)}...${NOID_PAYOUT.slice(-6)} ON DEVNET`;
+    assert.equal(actionLog.find((a) => a.action === "sweep_noid" && a.send).typedConfirm, expectedSweepConfirm);
+
+    // Final tick sees 0 dust left -> disarms swept_done!
+    const s7 = await ap.stepSwap("alice-4c");
+    assert.equal(s7.action, "swept_done");
+    assert.equal(ap.status("alice-4c").armed, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("16. [CRITICAL-1 & CRITICAL-2] Real 2-tick live fund_noid sequence (first-sight hold -> waiting_noid_deposit -> send) and contract_slot_open sweep_noid guard", async () => {
+  const env = makeEnv();
+  const { noidAddress } = require("./steps-fixtures/settings");
+  const NOID_WALLET_ADDR = noidAddress(0x51);
+  const NOID_PAYOUT = noidAddress(0x52);
+
+  try {
+    let swap = makeSwap({
+      id: "alice-c1c2",
+      role: "alice",
+      asset: "sol",
+      phase: "created",
+      aliceNoid: NOID_WALLET_ADDR,
+      hasNoidWallet: true,
+      noidWalletAddress: NOID_WALLET_ADDR,
+      noidPayout: NOID_PAYOUT,
+      deadlineHeight: 1500,
+    });
+
+    let noidBal = {
+      deposit_covers: true,
+      deposit_first_seen_tip: null,
+      deposit_confirmations: 0,
+      deposit_confirmed: false,
+      plain_micronoid: 50_050_000,
+      has_pending_record: false,
+      contract_slot_open: false,
+    };
+    const actionLog = [];
+
+    const ap = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      tickCooldownMs: 0,
+      readSwap: () => swap,
+      getRpcConfig: () => defaultRpcCfg(),
+      runTick: async () => ({ ok: true, swap, tick: { action: { kind: "wait" }, noid_tip: 100 } }),
+      runDepositPlan: async () => ({ ready: true, sol_balance_lamports: "0", token_balance_units: "0" }),
+      runNoidBalance: async () => noidBal,
+      runAction: async (_sw, action, _rpcCfg, extra) => {
+        actionLog.push({ action, send: extra.send });
+        if (action === "fund_noid") {
+          if (!extra.send) {
+            return { ok: true, outcome: "dry_run", result: { outcome: "dry_run" } };
+          }
+          // First live submit writes .wallet-deposit.json and returns hold!
+          if (noidBal.deposit_first_seen_tip == null) {
+            noidBal = {
+              ...noidBal,
+              deposit_first_seen_tip: 100,
+              deposit_confirmations: 0,
+              deposit_confirmed: false,
+            };
+            return { ok: true, outcome: "hold", result: { outcome: "hold" } };
+          }
+          return { ok: true, outcome: "sent", result: { outcome: "sent", txid: "c1".repeat(32) } };
+        }
+        if (action === "sweep_noid") {
+          if (extra.send) {
+            noidBal = { ...noidBal, plain_micronoid: 0 };
+            return { ok: true, outcome: "sent", result: { outcome: "sent", txid: "c2".repeat(32) } };
+          }
+          return { ok: true, outcome: "dry_run", result: { outcome: "dry_run" } };
+        }
+        return { ok: true, outcome: "dry_run", result: { outcome: "dry_run" } };
+      },
+    });
+
+    ap.arm({
+      swapId: "alice-c1c2",
+      statements: { stay_on: true, no_manual_steps: true },
+      typedAmount: "50 NOID",
+    });
+
+    // Tick 1: deposit_covers: true, deposit_first_seen_tip: null, deposit_confirmed: false
+    // MUST NOT deadlock in waiting_noid_deposit! Must invoke fund_noid dry-run + submit -> hold -> waiting_noid_fund (non-latching, NOT in sent_actions).
+    const t1 = await ap.stepSwap("alice-c1c2");
+    assert.equal(t1.action, "waiting_noid_fund");
+    assert.equal(t1.ok, true);
+    assert.equal(ap.status("alice-c1c2").needs_you, false);
+    assert.deepEqual(actionLog, [
+      { action: "fund_noid", send: false },
+      { action: "fund_noid", send: true },
+    ]);
+    const apDisk1 = JSON.parse(fs.readFileSync(path.join(env.solDir, "alice-c1c2.sol.autopilot.json"), "utf8"));
+    assert.equal(apDisk1.sent_actions.includes("fund_noid"), false, "hold must NOT add fund_noid to sent_actions");
+
+    // Tick 2: deposit_first_seen_tip: 100, deposit_confirmed: false -> short-circuits cleanly to waiting_noid_deposit (zero extra fund_noid calls!)
+    const t2 = await ap.stepSwap("alice-c1c2");
+    assert.equal(t2.action, "waiting_noid_deposit");
+    assert.equal(actionLog.length, 2, "must not spam fund_noid while waiting for 2-block confirmation");
+
+    // Tick 3: deposit_first_seen_tip: 100, deposit_confirmed: true -> executes dry-run -> send fund_noid!
+    noidBal = { ...noidBal, deposit_confirmations: 2, deposit_confirmed: true };
+    const t3 = await ap.stepSwap("alice-c1c2");
+    assert.equal(t3.action, "fund_noid");
+    assert.equal(t3.ok, true);
+    assert.deepEqual(actionLog.slice(2), [
+      { action: "fund_noid", send: false },
+      { action: "fund_noid", send: true },
+    ]);
+    const apDisk3 = JSON.parse(fs.readFileSync(path.join(env.solDir, "alice-c1c2.sol.autopilot.json"), "utf8"));
+    assert.equal(apDisk3.sent_actions.includes("fund_noid"), true);
+
+    // CRITICAL-2: Terminal swap with contract_slot_open: true -> waits cleanly in waiting_noid_sweep without dry-run spam!
+    swap = { ...swap, phase: "refunded", isTerminal: true };
+    noidBal = {
+      deposit_covers: false,
+      deposit_first_seen_tip: null,
+      deposit_confirmations: 0,
+      deposit_confirmed: false,
+      plain_micronoid: 49_990_000,
+      has_pending_record: false,
+      contract_slot_open: true,
+    };
+    const beforeSweepCount = actionLog.length;
+    const t4 = await ap.stepSwap("alice-c1c2");
+    assert.equal(t4.action, "waiting_noid_sweep");
+    assert.equal(actionLog.length, beforeSweepCount, "must NOT invoke sweep_noid dry-run while contract_slot_open is true");
+    assert.equal(ap.status("alice-c1c2").armed, true);
+
+    // Once contract_slot_open clears -> sweeps NOID -> disarms swept_done!
+    noidBal = { ...noidBal, contract_slot_open: false };
+    const t5 = await ap.stepSwap("alice-c1c2");
+    assert.equal(t5.action, "sweep_noid");
+    assert.equal(t5.ok, true);
+
+    const t6 = await ap.stepSwap("alice-c1c2");
+    assert.equal(t6.action, "swept_done");
+    assert.equal(ap.status("alice-c1c2").armed, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("17. [HIGH-2] Recover closedBy txid from .sol.json.wallet-recover.json after restart / maybe_sent + clearNeedsYou, and refuse symlink / malformed txid", async () => {
+  const env = makeEnv();
+  const { noidAddress } = require("./steps-fixtures/settings");
+  const NOID_WALLET_ADDR = noidAddress(0x61);
+  const NOID_PAYOUT = noidAddress(0x62);
+  const REC_TXID = "d4".repeat(32);
+  const MAYBE_TXID = "f9".repeat(32);
+
+  try {
+    // Part A: `maybe_sent` captures txid into refund_noid_txid AND persists across clearNeedsYou + restart!
+    let swapA = makeSwap({
+      id: "alice-h2-a",
+      role: "alice",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      aliceNoid: NOID_WALLET_ADDR,
+      hasNoidWallet: true,
+      noidWalletAddress: NOID_WALLET_ADDR,
+      noidPayout: NOID_PAYOUT,
+      deadlineHeight: 1500,
+    });
+    const tickClosedA = [];
+    const makeApA = () =>
+      createSolAutopilot({
+        solDir: env.solDir,
+        liveJsPath: env.liveJsPath,
+        tickCooldownMs: 0,
+        readSwap: () => swapA,
+        getRpcConfig: () => defaultRpcCfg(),
+        runTick: async (_sw, rpcCfg, extra) => {
+          const cb = (extra && extra.closedBy) || (rpcCfg && rpcCfg.closedBy) || null;
+          tickClosedA.push(cb);
+          if (cb === MAYBE_TXID) {
+            swapA = { ...swapA, phase: "refunded", isTerminal: true };
+          }
+          return { ok: true, swap: swapA, tick: { action: { kind: "refund_noid" }, noid_tip: 1500 } };
+        },
+        runNoidBalance: async () => ({
+          deposit_covers: false,
+          deposit_confirmed: false,
+          plain_micronoid: 0,
+          has_pending_record: false,
+          contract_slot_open: false,
+        }),
+        runAction: async (_sw, action, _rpcCfg, extra) => {
+          if (action === "refund_noid" && extra.send) {
+            return {
+              ok: false,
+              maybeSent: true,
+              outcome: "maybe_sent",
+              error: "node timed out after submit",
+              result: { outcome: "maybe_sent", txid: MAYBE_TXID },
+            };
+          }
+          return { ok: true, outcome: "dry_run", result: { outcome: "dry_run" } };
+        },
+      });
+
+    const apA1 = makeApA();
+    apA1.arm({
+      swapId: "alice-h2-a",
+      statements: { stay_on: true, no_manual_steps: true },
+      typedAmount: "50 NOID",
+    });
+
+    const rMaybe = await apA1.stepSwap("alice-h2-a");
+    assert.equal(rMaybe.action, "needs_you");
+    assert.equal(apA1.status("alice-h2-a").needs_you, true);
+    const apDiskA = JSON.parse(fs.readFileSync(path.join(env.solDir, "alice-h2-a.sol.autopilot.json"), "utf8"));
+    assert.equal(apDiskA.refund_noid_txid, MAYBE_TXID, "maybe_sent must still capture refund_noid_txid");
+
+    // User clears needs_you and restarts (fresh autopilot instance -> empty in-memory lastRefundTxid)
+    apA1.clearNeedsYou("alice-h2-a");
+    const apA2 = makeApA();
+    const rAfterClear = await apA2.stepSwap("alice-h2-a");
+    assert.ok(tickClosedA.includes(MAYBE_TXID), "restart after maybe_sent + clearNeedsYou must pass --closed-by");
+    assert.equal(rAfterClear.action, "swept_done");
+
+    // Part B: refund_noid_txid is NULL in approval file (e.g. manual refund_noid, Outcome::Done, or restart) ->
+    // recovers --closed-by directly from <solDir>/<id>.sol.json.wallet-recover.json!
+    let swapB = makeSwap({
+      id: "alice-h2-b",
+      role: "alice",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      aliceNoid: NOID_WALLET_ADDR,
+      hasNoidWallet: true,
+      noidWalletAddress: NOID_WALLET_ADDR,
+      noidPayout: NOID_PAYOUT,
+      deadlineHeight: 1500,
+    });
+    const recoverFileB = path.join(env.solDir, "alice-h2-b.sol.json.wallet-recover.json");
+    fs.writeFileSync(
+      recoverFileB,
+      JSON.stringify({ version: 1, kind: "recover", txid: REC_TXID.toUpperCase() }),
+      { mode: 0o600 }
+    );
+    const tickClosedB = [];
+    const apB = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      tickCooldownMs: 0,
+      readSwap: () => swapB,
+      getRpcConfig: () => defaultRpcCfg(),
+      runTick: async (_sw, rpcCfg, extra) => {
+        const cb = (extra && extra.closedBy) || (rpcCfg && rpcCfg.closedBy) || null;
+        tickClosedB.push(cb);
+        if (cb === REC_TXID) {
+          swapB = { ...swapB, phase: "refunded", isTerminal: true };
+        }
+        return { ok: true, swap: swapB, tick: { action: { kind: "refund_noid" }, noid_tip: 1505 } };
+      },
+      runNoidBalance: async () => ({
+        deposit_covers: false,
+        deposit_confirmed: false,
+        plain_micronoid: 0,
+        has_pending_record: false,
+        contract_slot_open: false,
+      }),
+    });
+    apB.arm({
+      swapId: "alice-h2-b",
+      statements: { stay_on: true, no_manual_steps: true },
+      typedAmount: "50 NOID",
+    });
+
+    const rB = await apB.stepSwap("alice-h2-b");
+    assert.deepEqual(tickClosedB, [REC_TXID], "must recover lowercased 64-hex txid from .sol.json.wallet-recover.json");
+    assert.equal(rB.action, "swept_done");
+
+    // Part C: Security — symlinked .wallet-recover.json and malformed/non-64-hex txid MUST be refused!
+    const swapC = makeSwap({
+      id: "alice-h2-c",
+      role: "alice",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      aliceNoid: NOID_WALLET_ADDR,
+      hasNoidWallet: true,
+      noidWalletAddress: NOID_WALLET_ADDR,
+      noidPayout: NOID_PAYOUT,
+      deadlineHeight: 1500,
+    });
+    const outsideTarget = path.join(env.root, "outside-recover.json");
+    fs.writeFileSync(outsideTarget, JSON.stringify({ version: 1, kind: "recover", txid: REC_TXID }), "utf8");
+    const symRecover = path.join(env.solDir, "alice-h2-c.sol.json.wallet-recover.json");
+    fs.symlinkSync(outsideTarget, symRecover);
+
+    const tickClosedC = [];
+    const apC = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      tickCooldownMs: 0,
+      readSwap: () => swapC,
+      getRpcConfig: () => defaultRpcCfg(),
+      runTick: async (_sw, rpcCfg, extra) => {
+        tickClosedC.push((extra && extra.closedBy) || (rpcCfg && rpcCfg.closedBy) || null);
+        return { ok: true, swap: swapC, tick: { action: { kind: "wait" }, noid_tip: 1400 } };
+      },
+    });
+    await apC.stepSwap("alice-h2-c");
+    assert.deepEqual(tickClosedC, [null], "symlinked .wallet-recover.json MUST be refused");
+
+    // Replace symlink with invalid non-64-hex txid
+    fs.unlinkSync(symRecover);
+    fs.writeFileSync(symRecover, JSON.stringify({ version: 1, kind: "recover", txid: "--evil-arg" }), { mode: 0o600 });
+    await apC.stepSwap("alice-h2-c");
+    assert.deepEqual(tickClosedC, [null, null], "non-64-hex txid in .wallet-recover.json MUST be rejected");
+
+    // Wrong kind ("fund") MUST be rejected
+    fs.writeFileSync(symRecover, JSON.stringify({ version: 1, kind: "fund", txid: REC_TXID }), { mode: 0o600 });
+    await apC.stepSwap("alice-h2-c");
+    assert.deepEqual(tickClosedC, [null, null, null], "non-recover SendKind in .wallet-recover.json MUST be rejected");
+  } finally {
+    env.cleanup();
+  }
+});

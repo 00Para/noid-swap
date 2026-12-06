@@ -372,9 +372,22 @@ test("Solana swap backup refusals: run_id mismatch, disallowed paths, traversal,
     (e) => e instanceof bf.BackupFileError && e.code === "mismatch",
   );
 
-  // C-3: .sol.autopilot.json must NEVER be allowed in Solana swap backups (matching ETH autopilot-ROLE.json refusal)
-  assert.deepEqual(bf.SOL_SWAP_ALLOWED_SUFFIXES, [".sol.json", ".sol.json.solkey.json", ".bundle.json"]);
+  // C-3: .sol.autopilot.json and .sol.json.wallet-deposit.json must NEVER be allowed in Solana swap backups
+  assert.deepEqual(bf.SOL_SWAP_ALICE_ONLY_SUFFIXES, [
+    ".sol.json.wallet-fund.json",
+    ".sol.json.wallet-recover.json",
+    ".sol.json.wallet-sweep.json",
+  ]);
+  assert.deepEqual(bf.SOL_SWAP_ALLOWED_SUFFIXES, [
+    ".sol.json",
+    ".sol.json.solkey.json",
+    ".bundle.json",
+    ".sol.json.wallet-fund.json",
+    ".sol.json.wallet-recover.json",
+    ".sol.json.wallet-sweep.json",
+  ]);
   assert.equal(bf.isAllowedSolSwapPath(`${SOL_SWAP_NAME}.sol.autopilot.json`, SOL_SWAP_NAME), false);
+  assert.equal(bf.isAllowedSolSwapPath(`${SOL_SWAP_NAME}.sol.json.wallet-deposit.json`, SOL_SWAP_NAME), false);
   const withAutopilotInput = sampleSolSwapInner();
   withAutopilotInput.files.push({
     path: `${SOL_SWAP_NAME}.sol.autopilot.json`,
@@ -389,7 +402,9 @@ test("Solana swap backup refusals: run_id mismatch, disallowed paths, traversal,
   // Disallowed filenames, traversal, subdirectories, wrong swap-name prefix
   for (const badPath of [
     `${SOL_SWAP_NAME}.sol.autopilot.json`,
+    `${SOL_SWAP_NAME}.sol.json.wallet-deposit.json`,
     "other-swap.sol.json",
+    "other-swap.sol.json.wallet-fund.json",
     "other-swap.bundle.json",
     "../escape.sol.json",
     `sub/${SOL_SWAP_NAME}.sol.json`,
@@ -456,6 +471,90 @@ test("Solana swap backup refusals: run_id mismatch, disallowed paths, traversal,
   const badKind = { ...validObj, kind: "no1d-unknown-backup" };
   assert.throws(() => bf.parsePlain(JSON.stringify(badKind)), (e) => e instanceof bf.BackupFileError && e.code === "not_backup");
   assert.throws(() => bf.buildPlain({ kind: "no1d-unknown-backup" }), (e) => e instanceof bf.BackupFileError && e.code === "not_backup");
+});
+
+test("Solana swap Alice-only wallet sidecars: Alice round-trips byte-for-byte; Bob strictly refuses with mismatch; wallet-deposit stays excluded", () => {
+  const fundBytes = Buffer.from(JSON.stringify({ v: 1, action: "wallet-fund", txid: "a".repeat(64) }) + "\n");
+  const recoverBytes = Buffer.from(JSON.stringify({ v: 1, action: "wallet-recover", txid: "b".repeat(64) }) + "\n");
+  const sweepBytes = Buffer.from(JSON.stringify({ v: 1, action: "wallet-sweep", txid: "c".repeat(64) }) + "\n");
+
+  // Helper checks
+  assert.equal(bf.solSwapAllowedPaths(SOL_SWAP_NAME, "alice").length, 6);
+  assert.deepEqual(bf.solSwapAllowedPaths(SOL_SWAP_NAME, "bob"), [
+    `${SOL_SWAP_NAME}.sol.json`,
+    `${SOL_SWAP_NAME}.sol.json.solkey.json`,
+    `${SOL_SWAP_NAME}.bundle.json`,
+  ]);
+  for (const suffix of bf.SOL_SWAP_ALICE_ONLY_SUFFIXES) {
+    assert.equal(bf.isAllowedSolSwapPath(`${SOL_SWAP_NAME}${suffix}`, SOL_SWAP_NAME, "alice"), true);
+    assert.equal(bf.isAllowedSolSwapPath(`${SOL_SWAP_NAME}${suffix}`, SOL_SWAP_NAME, "bob"), false);
+  }
+
+  // 1. Alice full round-trip WITH all 3 SendRecord sidecars
+  const runId = bf.solBackupRunId(SOL_SWAP_NAME);
+  const aliceInput = sampleSolSwapInner({ swapName: SOL_SWAP_NAME, runId, role: "alice" });
+  aliceInput.files.push(
+    { path: `${SOL_SWAP_NAME}.sol.json.wallet-fund.json`, bytes: fundBytes },
+    { path: `${SOL_SWAP_NAME}.sol.json.wallet-recover.json`, bytes: recoverBytes },
+    { path: `${SOL_SWAP_NAME}.sol.json.wallet-sweep.json`, bytes: sweepBytes },
+  );
+  const plain = bf.buildPlain(aliceInput);
+  const env = sealed.seal({ key: KEY, label: bf.SEALED_LABEL, runId, fileName: bf.SEALED_NAME, plain });
+  const outer = bf.parseOuter(bf.formatOuter({ runId, sealedEnvelope: env }));
+  const opened = sealed.open({ key: KEY, label: bf.SEALED_LABEL, runId, fileName: bf.SEALED_NAME, envelope: outer.sealed });
+  const parsed = bf.parsePlain(opened, { expectedRunId: runId, currentVersion: "0.5.0" });
+
+  assert.equal(parsed.role, "alice");
+  assert.equal(parsed.files.length, 6);
+  const byPath = new Map(parsed.files.map((f) => [f.path, f.bytes]));
+  assert.deepEqual(byPath.get(`${SOL_SWAP_NAME}.sol.json.wallet-fund.json`), fundBytes);
+  assert.deepEqual(byPath.get(`${SOL_SWAP_NAME}.sol.json.wallet-recover.json`), recoverBytes);
+  assert.deepEqual(byPath.get(`${SOL_SWAP_NAME}.sol.json.wallet-sweep.json`), sweepBytes);
+  plain.fill(0);
+  opened.fill(0);
+
+  // 2. Bob strictly refuses EVERY Alice-only wallet sidecar in BOTH buildPlain and parsePlain with code "mismatch"
+  const validBobPlain = bf.buildPlain(sampleSolSwapInner({ swapName: SOL_SWAP_NAME, runId, role: "bob" }));
+  const validBobObj = JSON.parse(validBobPlain.toString("utf8"));
+  validBobPlain.fill(0);
+
+  for (const [suffix, bytes] of [
+    [".sol.json.wallet-fund.json", fundBytes],
+    [".sol.json.wallet-recover.json", recoverBytes],
+    [".sol.json.wallet-sweep.json", sweepBytes],
+  ]) {
+    const bobBuildInput = sampleSolSwapInner({ swapName: SOL_SWAP_NAME, runId, role: "bob" });
+    bobBuildInput.files.push({ path: `${SOL_SWAP_NAME}${suffix}`, bytes });
+    assert.throws(
+      () => bf.buildPlain(bobBuildInput),
+      (e) => e instanceof bf.BackupFileError && e.code === "mismatch",
+      `buildPlain must reject Bob backup with ${suffix}`,
+    );
+
+    const bobParseObj = structuredClone(validBobObj);
+    bobParseObj.files.push({
+      path: `${SOL_SWAP_NAME}${suffix}`,
+      sha256: bf.sha256Hex(bytes),
+      b64: bytes.toString("base64"),
+    });
+    assert.throws(
+      () => bf.parsePlain(JSON.stringify(bobParseObj)),
+      (e) => e instanceof bf.BackupFileError && e.code === "mismatch",
+      `parsePlain must reject Bob backup with ${suffix}`,
+    );
+  }
+
+  // 3. .sol.json.wallet-deposit.json is intentionally excluded for BOTH Alice and Bob
+  const depositBytes = Buffer.from(JSON.stringify({ v: 1, seen: true }) + "\n");
+  for (const role of ["alice", "bob"]) {
+    const depositInput = sampleSolSwapInner({ swapName: SOL_SWAP_NAME, runId, role });
+    depositInput.files.push({ path: `${SOL_SWAP_NAME}.sol.json.wallet-deposit.json`, bytes: depositBytes });
+    assert.throws(
+      () => bf.buildPlain(depositInput),
+      (e) => e instanceof bf.BackupFileError && e.code === "damaged",
+      `buildPlain must reject ${role} .sol.json.wallet-deposit.json`,
+    );
+  }
 });
 
 test("Solana offer backup refusals: offer_id/swap_name/run_id mismatch, missing sol-key.json or offer.json, disallowed path, wrong profile, extra/dup keys, bad sha256, newer version", () => {

@@ -35,6 +35,7 @@ const FORBIDDEN_HTTP_SECRET_KEYS = new Set([
   "privkey",
   "sealed",
   "sealed_secret",
+  "master_secret",
   "wallet_secret",
   "wallet_path",
   "walletpath",
@@ -56,6 +57,7 @@ const SOL_POST_ROUTES = Object.freeze([
   "/api/sol/swaps/tick",
   "/api/sol/swaps/status",
   "/api/sol/swaps/balance",
+  "/api/sol/swaps/noid-balance",
   "/api/sol/swaps/deposit-plan",
   "/api/sol/swaps/action",
   "/api/sol/swaps/sweep",
@@ -133,6 +135,10 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "timelock",
     "generate_sol_key",
     "generateSolKey",
+    "generate_noid_wallet",
+    "generateNoidWallet",
+    "noid_payout",
+    "noidPayout",
     "offer",
     "bundle",
     "bundle_id",
@@ -219,6 +225,19 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "commitment",
     "genesis_hash",
     "genesisHash",
+  ]),
+  "/api/sol/swaps/noid-balance": new Set([
+    "id",
+    "noid_rpc",
+    "noidRpc",
+    "noid_rpc_2",
+    "noidRpc2",
+    "noid_rpc2_is_remote",
+    "noidRpc2IsRemote",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
   ]),
   "/api/sol/swaps/action": new Set([
     "id",
@@ -700,6 +719,7 @@ function createSolRoutes(opts = {}) {
   const OFFER_OWN_FIELDS = [
     "id", "profile", "asset", "program_id", "programId", "bob_sender", "bobSender", "alice_noid", "aliceNoid", "bob_noid", "bobNoid", "amount_micronoid", "amountMicronoid",
     "noid_amount", "noidAmount", "sol_amount_units", "solAmountUnits", "sol_amount", "solAmount", "fee_estimate", "feeEstimate", "h_create", "hCreate", "generate_sol_key", "generateSolKey",
+    "generate_noid_wallet", "generateNoidWallet", "noid_payout", "noidPayout",
   ];
   /** Bob's swap file from one of his own posted offers (0.4.1): the name, the terms, the Solana address and the sealed key all come from the offer's folder. */
   async function createFromOffer(body, bundleVal) {
@@ -820,6 +840,8 @@ function createSolRoutes(opts = {}) {
           hCreate: optIntOrNumericStr(pickAlias(body, "h_create", "hCreate"), "h_create"),
           timelock: optIntOrNumericStr(body.timelock, "timelock"),
           generateSolKey: optBool(pickAlias(body, "generate_sol_key", "generateSolKey"), "generate_sol_key"),
+          generateNoidWallet: optBool(pickAlias(body, "generate_noid_wallet", "generateNoidWallet"), "generate_noid_wallet"),
+          noidPayout: optString(pickAlias(body, "noid_payout", "noidPayout"), "noid_payout"),
           bundle: bundleVal,
           bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
           noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
@@ -929,6 +951,18 @@ function createSolRoutes(opts = {}) {
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
           commitment: optString(body.commitment, "commitment"),
           genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/noid-balance": {
+        const res = await ops.runSolNoidWalletBalance({
+          id: reqString(body.id, "id"),
+          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+          noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
         });
         return { status: 200, body: res };
       }
@@ -1183,6 +1217,42 @@ function createSolRoutes(opts = {}) {
           return withAutopilotSwapLock(id, async () => {
             if (send) assertNotAutopilotArmedForManualSend(id);
             const res = await ops.runSolClaimNoid(claimParams);
+            return { status: 200, body: res };
+          });
+        }
+
+        if (action === "fund_noid" || action === "refund_noid" || action === "sweep_noid") {
+          const walletParams = {
+            id,
+            send,
+            typedConfirm,
+            noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+            noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+            noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+            submitRpcs: optStringArray(pickAlias(body, "submit_rpcs", "submitRpcs"), "submit_rpcs"),
+            allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+            allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          };
+          return withAutopilotSwapLock(id, async () => {
+            if (send) assertNotAutopilotArmedForManualSend(id);
+            const runner =
+              action === "fund_noid"
+                ? ops.runSolFundNoid
+                : action === "refund_noid"
+                  ? ops.runSolRecoverNoid
+                  : ops.runSolSweepNoid;
+            const res = await runner(walletParams);
+            if (res && (res.maybeSent === true || (res.result && res.result.outcome === "maybe_sent"))) {
+              return {
+                status: 504,
+                body: {
+                  ok: false,
+                  code: "MAYBE_SENT",
+                  maybeSent: true,
+                  error: scrub((res && res.error) || `${action} broadcast outcome is uncertain (maybe_sent)`),
+                },
+              };
+            }
             return { status: 200, body: res };
           });
         }

@@ -1160,6 +1160,8 @@ test("frontend DOM (H-2, H-4, H-5, L-1): invite non-default/rehearsal programId,
   // H-5: Alice create with generated throwaway pubkey disables #sol-create-alice-recv and omits aliceReceiver
   page.byId("sol-create-id").value = "alice-gen";
   await page.byId("sol-create-id").fire("input");
+  page.byId("sol-create-noid-payout").value = ALICE_NOID;
+  await page.byId("sol-create-noid-payout").fire("input");
   page.byId("sol-create-alice-noid").value = ALICE_NOID;
   await page.byId("sol-create-alice-noid").fire("input");
   assert.equal(page.byId("sol-create-alice-recv").disabled, true);
@@ -3030,4 +3032,765 @@ test("audit H-1 & L-2 DOM: armed autopilot disables manual send/sweep with #sol-
   assert.deepEqual(openedSolIds, ["sol:guard-bob"], "Restore Open button must open sol:<name> via No1dSol.openSwap");
   assert.equal(cancelCount, 1, "Restore Open button leaves restore form cleanly before opening Solana panel");
   assert.deepEqual(ethRestoredIds, [], "Restore Open button must NOT pass sol: id to ETH h.restored");
+});
+
+test("v0.5.0 Track 4C: Alice managed Parano1d swap-wallet opt-in checkbox, noid_payout prefill, create payload, and external-wallet toggle", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-4c-create-");
+  const swPath = path.join(tmpDir, "alice-managed.sol.json");
+  fs.writeFileSync(swPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "created" })), "utf8");
+  const baseSwap = solOps.readSolSwapPublic(swPath);
+  const MANAGED_WALLET_ADDR = noidAddress(0xc1);
+  const PAYOUT_ADDR = noidAddress(0xc2);
+
+  const createPayloads = [];
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [],
+    count: 0,
+    programMode: true,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({
+      status: 200,
+      body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_payout: PAYOUT_ADDR } },
+    }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "POST /api/sol/swaps/create": (_u, body) => {
+      createPayloads.push(body);
+      const created = {
+        ...baseSwap,
+        id: body.id,
+        role: body.role,
+        hasNoidWallet: Boolean(body.generate_noid_wallet),
+        noidWalletAddress: body.generate_noid_wallet ? MANAGED_WALLET_ADDR : null,
+        noidPayout: body.noid_payout || null,
+      };
+      return { status: 200, body: { ok: true, swap: created } };
+    },
+  };
+
+  const page = await loadPage({ hash: "#token=t4c-create", fetch: F.router(routes) });
+  await page.window.No1dSol.open();
+  await page.flush();
+  await page.byId("sol-tab-new").click();
+  await page.flush();
+
+  // 1. Default Alice state: #sol-create-noid-wallet checked, #sol-create-noid-payout prefilled from /api/settings, manual #sol-create-alice-noid disabled
+  const chk = page.byId("sol-create-noid-wallet");
+  assert.ok(chk && chk.attrs.type === "checkbox");
+  assert.equal(chk.checked, true, "built-in Parano1d swap wallet should default checked for Alice");
+  const payoutInp = page.byId("sol-create-noid-payout");
+  assert.ok(payoutInp);
+  assert.equal(payoutInp.value, PAYOUT_ADDR, "noid_payout should prefill from /api/settings");
+  assert.equal(page.byId("sol-create-alice-noid").disabled, true, "manual Alice NOID input must be disabled when built-in wallet is checked");
+  assert.match(page.byId("sol-create-alice-noid").attrs.placeholder, /Fresh swap wallet address will be generated automatically/i);
+
+  // Fill required Alice fields (leaving manual aliceNoid blank) and submit -> sends generate_noid_wallet: true & noid_payout, omits aliceNoid
+  page.byId("sol-create-id").value = "alice-4c-managed";
+  await page.byId("sol-create-id").fire("input");
+  page.byId("sol-create-noid-amt").value = "10";
+  await page.byId("sol-create-noid-amt").fire("input");
+  page.byId("sol-create-asset-amt").value = "0.1";
+  await page.byId("sol-create-asset-amt").fire("input");
+  page.byId("sol-create-bob-noid").value = BOB_NOID;
+  await page.byId("sol-create-bob-noid").fire("input");
+  page.byId("sol-create-bob-sender").value = TEST_BOB_SOL;
+  await page.byId("sol-create-bob-sender").fire("input");
+
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 1);
+  assert.equal(createPayloads[0].role, "alice");
+  assert.equal(createPayloads[0].generate_noid_wallet, true);
+  assert.equal(createPayloads[0].noid_payout, PAYOUT_ADDR);
+  assert.equal("aliceNoid" in createPayloads[0], false, "aliceNoid must be omitted when generate_noid_wallet is true");
+
+  // 2. Uncheck #sol-create-noid-wallet -> reverts to external-wallet Alice flow (manual aliceNoid enabled & required)
+  await page.byId("sol-tab-new").click();
+  await page.flush();
+  page.byId("sol-create-noid-wallet").checked = false;
+  await page.byId("sol-create-noid-wallet").fire("change");
+  assert.equal(page.byId("sol-create-noid-payout"), null, "noid_payout input hides when built-in wallet is unchecked");
+  assert.equal(page.byId("sol-create-alice-noid").disabled, false, "manual Alice NOID input re-enables when unchecked");
+
+  // Blank manual aliceNoid refused client-side
+  page.byId("sol-create-id").value = "alice-4c-ext";
+  await page.byId("sol-create-id").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 1, "external-wallet Alice without manual aliceNoid must be refused client-side");
+  assert.match(page.text("sol-notice-banner"), /Your NOID address is required/i);
+
+  // Fill manual aliceNoid -> submits legacy external-wallet payload without generate_noid_wallet / noid_payout
+  page.byId("sol-create-alice-noid").value = ALICE_NOID;
+  await page.byId("sol-create-alice-noid").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 2);
+  assert.equal(createPayloads[1].aliceNoid, ALICE_NOID);
+  assert.equal("generate_noid_wallet" in createPayloads[1], false);
+  assert.equal("noid_payout" in createPayloads[1], false);
+
+  // 3. Switch role to Bob -> managed NOID wallet opt-in is hidden and omitted from Bob submit
+  await page.byId("sol-tab-new").click();
+  await page.flush();
+  page.byId("sol-create-role").value = "bob";
+  await page.byId("sol-create-role").fire("change");
+  assert.equal(page.byId("sol-create-noid-wallet"), null);
+  assert.equal(page.byId("sol-create-noid-payout"), null);
+  page.byId("sol-create-id").value = "bob-4c";
+  await page.byId("sol-create-id").fire("input");
+  page.byId("sol-create-bundle-json").value = JSON.stringify({ version: 1, opening_hex: HEX64_A });
+  await page.byId("sol-create-bundle-json").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 3);
+  assert.equal(createPayloads[2].role, "bob");
+  assert.equal("generate_noid_wallet" in createPayloads[2], false);
+  assert.equal("noid_payout" in createPayloads[2], false);
+});
+
+test("v0.5.0 Track 4C: managed Parano1d deposit box, QR, live NOID balance check (ready/confirming/shortfall/swap-switch/mainnet), and 1-click fund_noid/refund_noid/sweep_noid", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-4c-active-");
+  const swAPath = path.join(tmpDir, "alice-w-dev.sol.json");
+  const swBPath = path.join(tmpDir, "alice-w-main.sol.json");
+  fs.writeFileSync(swAPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "created" })), "utf8");
+  fs.writeFileSync(swBPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-mainnet", asset: "usdc", phase: "noid_funded" })), "utf8");
+
+  const WALLET_A = noidAddress(0xe1);
+  const PAYOUT_A = noidAddress(0xe2);
+  const WALLET_B = noidAddress(0xe3);
+  const PAYOUT_B = noidAddress(0xe4);
+
+  const swA = {
+    ...solOps.readSolSwapPublic(swAPath),
+    hasNoidWallet: true,
+    noidWalletAddress: WALLET_A,
+    noidPayout: PAYOUT_A,
+    expectedConfirms: {
+      ...solOps.readSolSwapPublic(swAPath).expectedConfirms,
+      fund_noid: "SEND FUND_NOID 10 NOID ON DEVNET",
+      refund_noid: "SEND REFUND_NOID 10 NOID ON DEVNET",
+      sweep_noid: `SWEEP NOID TO ${PAYOUT_A.slice(0, 6)}...${PAYOUT_A.slice(-6)} ON DEVNET`,
+    },
+  };
+  const swB = {
+    ...solOps.readSolSwapPublic(swBPath),
+    hasNoidWallet: true,
+    noidWalletAddress: WALLET_B,
+    noidPayout: PAYOUT_B,
+    expectedConfirms: {
+      ...solOps.readSolSwapPublic(swBPath).expectedConfirms,
+      fund_noid: "SEND FUND_NOID 10 NOID ON MAINNET",
+      refund_noid: "SEND REFUND_NOID 10 NOID ON MAINNET",
+      sweep_noid: `SWEEP NOID TO ${PAYOUT_B.slice(0, 6)}...${PAYOUT_B.slice(-6)} ON MAINNET`,
+    },
+  };
+
+  let balMode = "shortfall";
+  const balCalls = [];
+  const actionCalls = [];
+  const copied = [];
+  const qrValues = [];
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [swA, swB],
+    count: 2,
+    programMode: true,
+  };
+  assert.equal(capPayload.noidWalletConfigured, false, "confirm external CLI wallet is absent while managed wallet works");
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({
+      status: 200,
+      body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_payout: PAYOUT_A } },
+    }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/alice-w-dev": () => ({ status: 200, body: { ok: true, swap: swA } }),
+    "GET /api/sol/swaps/alice-w-main": () => ({ status: 200, body: { ok: true, swap: swB } }),
+    "POST /api/sol/swaps/noid-balance": (_u, body) => {
+      balCalls.push(body);
+      if (balMode === "shortfall") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            balance: {
+              address: body.id === "alice-w-dev" ? WALLET_A : WALLET_B,
+              payout: body.id === "alice-w-dev" ? PAYOUT_A : PAYOUT_B,
+              contract_root: TEST_CONTRACT_ROOT,
+              plain_micronoid: "6500000",
+              plain_noid: "6.5",
+              needed_micronoid: "10010000",
+              needed_noid: "10.01",
+              shortfall_micronoid: "3510000",
+              shortfall_noid: "3.51",
+              deposit_covers: false,
+              deposit_confirmations_required: 2,
+              deposit_confirmations: 0,
+              deposit_confirmed: false,
+              contract_funded: false,
+              has_pending_record: false,
+              warnings: [],
+            },
+          },
+        };
+      }
+      if (balMode === "detected") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            balance: {
+              address: WALLET_A,
+              payout: PAYOUT_A,
+              contract_root: TEST_CONTRACT_ROOT,
+              plain_micronoid: "10050000",
+              plain_noid: "10.05",
+              needed_micronoid: "10010000",
+              needed_noid: "10.01",
+              shortfall_micronoid: "0",
+              shortfall_noid: "0",
+              deposit_covers: true,
+              deposit_first_seen_tip: null,
+              deposit_confirmations_required: 2,
+              deposit_confirmations: 0,
+              deposit_confirmed: false,
+              contract_funded: false,
+              has_pending_record: false,
+              warnings: [],
+            },
+          },
+        };
+      }
+      if (balMode === "confirming") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            balance: {
+              address: WALLET_A,
+              payout: PAYOUT_A,
+              contract_root: TEST_CONTRACT_ROOT,
+              plain_micronoid: "10050000",
+              plain_noid: "10.05",
+              needed_micronoid: "10010000",
+              needed_noid: "10.01",
+              shortfall_micronoid: "0",
+              shortfall_noid: "0",
+              deposit_covers: true,
+              deposit_first_seen_tip: 300000,
+              deposit_confirmations_required: 2,
+              deposit_confirmations: 1,
+              deposit_confirmed: false,
+              contract_funded: false,
+              has_pending_record: false,
+              warnings: [],
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          balance: {
+            address: WALLET_A,
+            payout: PAYOUT_A,
+            contract_root: TEST_CONTRACT_ROOT,
+            plain_micronoid: "10050000",
+            plain_noid: "10.05",
+            needed_micronoid: "10010000",
+            needed_noid: "10.01",
+            shortfall_micronoid: "0",
+            shortfall_noid: "0",
+            deposit_covers: true,
+            deposit_confirmations_required: 2,
+            deposit_confirmations: 3,
+            deposit_confirmed: true,
+            contract_funded: false,
+            has_pending_record: false,
+            warnings: [],
+          },
+        },
+      };
+    },
+    "POST /api/sol/swaps/action": (_u, body) => {
+      actionCalls.push(body);
+      return { status: 200, body: { ok: true, action: body.action, sent: Boolean(body.send), swap: swA } };
+    },
+  };
+
+  const page = await loadPage({
+    hash: "#token=t4c-active",
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          copied.push(text);
+        },
+      },
+    },
+    fetch: F.router(routes),
+    patch: (sandbox) => {
+      sandbox.No1dQr = {
+        renderSvgElement: (val, opts) => {
+          qrValues.push({ val, ariaLabel: opts && opts.ariaLabel });
+          const svg = sandbox.document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("viewBox", "0 0 21 21");
+          svg.setAttribute("data-qr-value", val);
+          return svg;
+        },
+      };
+    },
+  });
+
+  await page.window.No1dSol.openSwap("alice-w-dev");
+  await page.flush();
+
+  // 1. Displays managed Parano1d swap wallet deposit address, Copy button, CSP-safe inline SVG QR, and pinned payout address
+  assert.equal(page.text("sol-noid-wallet-address"), WALLET_A);
+  assert.equal(page.text("sol-noid-payout-address"), PAYOUT_A);
+  await page.byId("sol-copy-noid-wallet-address").click();
+  await page.flush();
+  assert.equal(copied.at(-1), WALLET_A);
+
+  const walletQr = page.byId("sol-qr-noid-wallet");
+  assert.ok(walletQr && walletQr.tag === "details");
+  const qrSvgs = walletQr.all((n) => n.tag === "svg");
+  assert.equal(qrSvgs.length, 1);
+  assert.equal(qrSvgs[0].attrs.style, undefined, "managed wallet QR SVG must be CSP-safe (no inline style)");
+  assert.ok(qrValues.some((q) => q.val === WALLET_A && q.ariaLabel === "Parano1d swap wallet QR"));
+
+  // 2. Live NOID balance check: Shortfall -> Confirming (1 / 2 blocks) -> NOID deposit ready ✓
+  await page.byId("sol-noid-balance-btn").click();
+  await page.flush();
+  assert.equal(balCalls.length, 1);
+  assert.equal(balCalls[0].id, "alice-w-dev");
+  assert.equal(balCalls[0].noid_rpc, "http://127.0.0.1:9601");
+  assert.equal("noid_rpc_2" in balCalls[0], false, "blank optional noid_rpc_2 must be omitted");
+  assert.equal(textOf(page.byId("sol-noid-balance-status")), "Shortfall: 3.51 NOID");
+  assert.equal(page.byId("sol-noid-balance-status").classList.contains("warn"), true);
+  assert.match(textOf(page.byId("sol-noid-balance-box")), /6\.5 NOID/);
+  assert.match(textOf(page.byId("sol-noid-balance-box")), /10\.01 NOID/);
+
+  balMode = "detected";
+  await page.byId("sol-noid-balance-btn").click();
+  await page.flush();
+  assert.equal(
+    textOf(page.byId("sol-noid-balance-status")),
+    "Deposit detected — waiting to start 2-block confirmation"
+  );
+  assert.equal(page.byId("sol-noid-balance-status").classList.contains("warn"), true);
+
+  balMode = "confirming";
+  await page.byId("sol-noid-balance-btn").click();
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-noid-balance-status")), "Confirming (1 / 2 blocks)");
+  assert.equal(page.byId("sol-noid-balance-status").classList.contains("warn"), true);
+
+  balMode = "ready";
+  await page.byId("sol-noid-balance-btn").click();
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-noid-balance-status")), "NOID deposit ready ✓");
+  assert.equal(page.byId("sol-noid-balance-status").classList.contains("ok"), true);
+  assert.match(textOf(page.byId("sol-noid-balance-box")), /10\.05 NOID/);
+
+  // 3. 1-click fund_noid (auto-selected on created Alice managed wallet!), refund_noid, and sweep_noid via Review & Confirm modal
+  assert.equal(page.byId("sol-action-kind").value, "fund_noid");
+  assert.equal(page.byId("sol-alice-noid-refund-guide"), null, "terminal CLI refund warning must never show when hasNoidWallet is true");
+  assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-due"), true);
+
+  await page.byId("sol-review-open-btn").click();
+  await page.flush();
+  assert.match(textOf(page.byId("sol-review")), /Fund NOID contract/);
+  assert.match(textOf(page.byId("sol-review")), new RegExp(WALLET_A));
+  await page.byId("sol-review-send-btn").click();
+  await page.flush();
+  assert.equal(actionCalls.at(-1).action, "fund_noid");
+  assert.equal(actionCalls.at(-1).send, true);
+  assert.equal(actionCalls.at(-1).typedConfirm, "SEND FUND_NOID 10 NOID ON DEVNET");
+  assert.equal(actionCalls.at(-1).noidRpc, "http://127.0.0.1:9601");
+  assert.equal("rpc" in actionCalls.at(-1), false, "NOID actions must not send Solana rpc");
+
+  // refund_noid (even with noidWalletConfigured === false -> NO terminal CLI warning!)
+  page.byId("sol-action-kind").value = "refund_noid";
+  await page.byId("sol-action-kind").fire("change");
+  assert.equal(page.byId("sol-alice-noid-refund-guide"), null, "refund_noid on managed wallet must remove terminal CLI warning");
+  assert.equal(page.text("sol-expected-confirm"), "SEND REFUND_NOID 10 NOID ON DEVNET");
+  await page.byId("sol-action-dryrun-btn").click();
+  await page.flush();
+  assert.equal(actionCalls.at(-1).action, "refund_noid");
+  assert.equal(actionCalls.at(-1).send, false);
+
+  await page.byId("sol-review-open-btn").click();
+  await page.flush();
+  assert.match(textOf(page.byId("sol-review")), /Refund NOID/);
+  await page.byId("sol-review-send-btn").click();
+  await page.flush();
+  assert.equal(actionCalls.at(-1).action, "refund_noid");
+  assert.equal(actionCalls.at(-1).send, true);
+  assert.equal(actionCalls.at(-1).typedConfirm, "SEND REFUND_NOID 10 NOID ON DEVNET");
+
+  // sweep_noid (SWEEP NOID TO <FIRST6>...<LAST6> ON DEVNET)
+  page.byId("sol-action-kind").value = "sweep_noid";
+  await page.byId("sol-action-kind").fire("change");
+  const expectedSweep = `SWEEP NOID TO ${PAYOUT_A.slice(0, 6)}...${PAYOUT_A.slice(-6)} ON DEVNET`;
+  assert.equal(page.text("sol-expected-confirm"), expectedSweep);
+  await page.byId("sol-review-open-btn").click();
+  await page.flush();
+  const sweepReviewText = textOf(page.byId("sol-review"));
+  assert.match(sweepReviewText, /Sweep leftover NOID to payout/);
+  assert.match(sweepReviewText, /All leftover NOID/);
+  assert.match(sweepReviewText, new RegExp(PAYOUT_A));
+  await page.byId("sol-review-send-btn").click();
+  await page.flush();
+  assert.equal(actionCalls.at(-1).action, "sweep_noid");
+  assert.equal(actionCalls.at(-1).send, true);
+  assert.equal(actionCalls.at(-1).typedConfirm, expectedSweep);
+
+  // 4. Switching to Swap B (sol-mainnet) clears #sol-noid-balance-box, and checking balance on sol-mainnet omits allow_single_rpc / allow_plain_http!
+  await page.window.No1dSol.openSwap("alice-w-main");
+  await page.flush();
+  assert.equal(page.byId("sol-noid-balance-box"), null, "NOID balance result must clear on swap switch");
+  assert.equal(page.text("sol-noid-wallet-address"), WALLET_B);
+
+  await page.byId("sol-noid-balance-btn").click();
+  await page.flush();
+  const mainBalBody = balCalls.at(-1);
+  assert.equal(mainBalBody.id, "alice-w-main");
+  assert.equal("allow_single_rpc" in mainBalBody, false, "sol-mainnet must never send allow_single_rpc");
+  assert.equal("allow_plain_http" in mainBalBody, false, "sol-mainnet must never send allow_plain_http");
+  assert.equal("noid_rpc_2" in mainBalBody, false, "blank optional noid_rpc_2 must be omitted");
+});
+
+test("v0.5.0 Track 4C security: isSwapAutopilotArmed & isSwapMainnetBlocked guards on fund_noid/refund_noid/sweep_noid + CSP, zero sol-offers, zero Export key, zero secret-field audit", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-4c-sec-");
+  const devPath = path.join(tmpDir, "sec-4c-dev.sol.json");
+  const mainPath = path.join(tmpDir, "sec-4c-main.sol.json");
+  fs.writeFileSync(devPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })), "utf8");
+  fs.writeFileSync(mainPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-mainnet", asset: "sol", phase: "created" })), "utf8");
+
+  const WALLET_SEC = noidAddress(0xf1);
+  const PAYOUT_SEC = noidAddress(0xf2);
+  const swDev = {
+    ...solOps.readSolSwapPublic(devPath),
+    hasNoidWallet: true,
+    noidWalletAddress: WALLET_SEC,
+    noidPayout: PAYOUT_SEC,
+    expectedConfirms: {
+      ...solOps.readSolSwapPublic(devPath).expectedConfirms,
+      fund_noid: "SEND FUND_NOID 10 NOID ON DEVNET",
+      refund_noid: "SEND REFUND_NOID 10 NOID ON DEVNET",
+      sweep_noid: `SWEEP NOID TO ${PAYOUT_SEC.slice(0, 6)}...${PAYOUT_SEC.slice(-6)} ON DEVNET`,
+    },
+  };
+  const swMain = {
+    ...solOps.readSolSwapPublic(mainPath),
+    hasNoidWallet: true,
+    noidWalletAddress: WALLET_SEC,
+    noidPayout: PAYOUT_SEC,
+    expectedConfirms: {
+      ...solOps.readSolSwapPublic(mainPath).expectedConfirms,
+      fund_noid: "SEND FUND_NOID 10 NOID ON MAINNET",
+      refund_noid: "SEND REFUND_NOID 10 NOID ON MAINNET",
+      sweep_noid: `SWEEP NOID TO ${PAYOUT_SEC.slice(0, 6)}...${PAYOUT_SEC.slice(-6)} ON MAINNET`,
+    },
+  };
+
+  let apArmed = true;
+  const sentActions = [];
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog() }),
+    "GET /api/settings": () => ({
+      status: 200,
+      body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_payout: PAYOUT_SEC } },
+    }),
+    "GET /api/sol/state": () => ({
+      status: 200,
+      body: {
+        ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+        solDirConfigured: true,
+        solDirExists: true,
+        swaps: [swDev],
+        count: 1,
+        programMode: true,
+      },
+    }),
+    "GET /api/sol/swaps/sec-4c-dev": () => ({ status: 200, body: { ok: true, swap: swDev } }),
+    "GET /api/sol/swaps/sec-4c-dev/autopilot": () => ({
+      status: 200,
+      body: {
+        ok: true,
+        autopilot: {
+          armed: apArmed,
+          valid: apArmed,
+          needs_you: false,
+          auto_sweep: false,
+          sweep_to: null,
+          last_step: apArmed ? "armed" : "disarmed",
+          statements_required: [],
+          expected_typed: "10 NOID",
+        },
+      },
+    }),
+    "POST /api/sol/swaps/autopilot/disarm": () => {
+      apArmed = false;
+      return { status: 200, body: { ok: true, autopilot: { armed: false, valid: false, last_step: "disarmed", statements_required: [], expected_typed: "10 NOID" } } };
+    },
+    "POST /api/sol/swaps/action": (_u, body) => {
+      if (body.send) sentActions.push(body);
+      return { status: 200, body: { ok: true, swap: swDev } };
+    },
+  };
+
+  // 1. Autopilot armed blocks ALL fund_noid / refund_noid / sweep_noid sends!
+  const page = await loadPage({ hash: "#token=t4c-sec", fetch: F.router(routes) });
+  await page.window.No1dSol.openSwap("sec-4c-dev");
+  await page.flush();
+
+  assert.ok(page.byId("sol-autopilot-manual-guard"));
+  assert.equal(page.byId("sol-noid-balance-btn").disabled, false, "read-only Check NOID balance stays enabled while armed");
+  assert.equal(page.byId("sol-noid-quick-refund-btn").disabled, true, "quick refund disabled while autopilot armed");
+  assert.equal(page.byId("sol-noid-quick-sweep-btn").disabled, true, "quick sweep disabled while autopilot armed");
+
+  for (const [act, phrase] of [
+    ["fund_noid", swDev.expectedConfirms.fund_noid],
+    ["refund_noid", swDev.expectedConfirms.refund_noid],
+    ["sweep_noid", swDev.expectedConfirms.sweep_noid],
+  ]) {
+    page.byId("sol-action-kind").value = act;
+    await page.byId("sol-action-kind").fire("change");
+    await page.byId("sol-review-open-btn").click();
+    await page.flush();
+    assert.equal(page.byId("sol-review-send-btn").disabled, true, `${act} review send must be disabled while autopilot armed`);
+    page.byId("sol-live-confirm-text").value = phrase;
+    await page.byId("sol-live-confirm-text").fire("input");
+    assert.equal(page.byId("sol-action-send-btn").disabled, true, `${act} manual send must stay disabled while autopilot armed`);
+  }
+  assert.equal(sentActions.length, 0);
+
+  // Disarm -> sends unlock cleanly
+  await page.byId("sol-autopilot-disarm-btn").click();
+  await page.flush();
+  assert.equal(page.byId("sol-noid-quick-refund-btn").disabled, false);
+  assert.equal(page.byId("sol-noid-quick-sweep-btn").disabled, false);
+
+  // Scan ALL controls & labels across both Active Swaps and New Swap tabs (zero secret fields, zero Export key buttons!)
+  for (const tabId of ["sol-tab-swaps", "sol-tab-new"]) {
+    await page.byId(tabId).click();
+    await page.flush();
+    const solRoot = page.byId("sol-root");
+    for (const c of solRoot.all((n) => n.tag === "input" || n.tag === "textarea" || n.tag === "select")) {
+      const sig = `${c.attrs.type || ""} ${c.attrs.id || ""} ${c.attrs.name || ""} ${c.attrs.placeholder || ""}`;
+      assert.doesNotMatch(sig, /pass(word|phrase)?|secret|recovery|mnemonic|seed|private|invite|\bkey\b|token/i, sig);
+      assert.notEqual(c.attrs.type, "password");
+    }
+    for (const btn of solRoot.all((n) => n.tag === "button")) {
+      assert.doesNotMatch(textOf(btn), /export\s+key|export\s+private|export\s+secret|export\s+seed/i, textOf(btn));
+    }
+  }
+
+  // 2. Mainnet fail-closed (mainnetBlocked: true) disables NOID balance check and ALL fund_noid / refund_noid / sweep_noid triggers!
+  const blockedPage = await loadPage({
+    hash: "#token=t4c-blocked",
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog() }),
+      "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601" } } }),
+      "GET /api/sol/state": () => ({
+        status: 200,
+        body: {
+          ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+          mainnetBlocked: true,
+          solDirConfigured: true,
+          swaps: [swMain],
+          count: 1,
+        },
+      }),
+      "GET /api/sol/swaps/sec-4c-main": () => ({ status: 200, body: { ok: true, swap: swMain } }),
+    }),
+  });
+  await blockedPage.window.No1dSol.openSwap("sec-4c-main");
+  await blockedPage.flush();
+
+  assert.equal(blockedPage.byId("sol-noid-balance-btn").disabled, true, "mainnetBlocked must disable Check NOID balance");
+  assert.equal(blockedPage.byId("sol-noid-quick-sweep-btn").disabled, true, "mainnetBlocked must disable quick NOID sweep");
+  for (const act of ["fund_noid", "refund_noid", "sweep_noid"]) {
+    blockedPage.byId("sol-action-kind").value = act;
+    await blockedPage.byId("sol-action-kind").fire("change");
+    assert.equal(blockedPage.byId("sol-review-open-btn").disabled, true, `mainnetBlocked must disable ${act} review`);
+    assert.equal(blockedPage.byId("sol-action-dryrun-btn").disabled, true, `mainnetBlocked must disable ${act} dry-run`);
+    assert.equal(blockedPage.byId("sol-action-send-btn").disabled, true, `mainnetBlocked must disable ${act} send`);
+  }
+
+  // 3. Static audit: strict CSP, zero "sol-offers", zero "Export key" in sol-panel.js & sol.css
+  const solPanelRaw = fs.readFileSync(path.join(APP, "sol-panel.js"), "utf8");
+  const solCssRaw = fs.readFileSync(path.join(APP, "sol.css"), "utf8");
+  assert.equal(solPanelRaw.includes("sol-offers"), false, 'sol-panel.js must NEVER contain "sol-offers"');
+  assert.equal(solCssRaw.includes("sol-offers"), false, 'sol.css must NEVER contain "sol-offers"');
+  assert.doesNotMatch(solPanelRaw, /export\s+(?:private\s+)?key|export\s+seed|export\s+secret/i, "sol-panel.js must never offer Export key UI");
+  const solPanelNoComments = solPanelRaw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+  assert.doesNotMatch(
+    solPanelNoComments,
+    /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|setAttribute\(\s*["']style|\bon\w+\s*=\s*["']|<script/i
+  );
+  assert.doesNotMatch(solCssRaw, /url\(\s*["']?https?:/i);
+});
+
+test("v0.5.0 Track 4 audit regressions (HIGH-1, MEDIUM-1, LOW-1): blank noid_payout guard, NOID auto-sweep disclosure & armed status, refund_noid destination & step copy", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-4-audit-");
+  const swManagedPath = path.join(tmpDir, "alice-audit.sol.json");
+  const swPlainPath = path.join(tmpDir, "alice-plain.sol.json");
+  fs.writeFileSync(
+    swManagedPath,
+    JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })),
+    "utf8"
+  );
+  fs.writeFileSync(
+    swPlainPath,
+    JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })),
+    "utf8"
+  );
+
+  const WALLET_ADDR = noidAddress(0xd1);
+  const PAYOUT_ADDR = noidAddress(0xd2);
+  const swManaged = {
+    ...solOps.readSolSwapPublic(swManagedPath),
+    hasNoidWallet: true,
+    noidWalletAddress: WALLET_ADDR,
+    noidPayout: PAYOUT_ADDR,
+    expectedConfirms: {
+      ...solOps.readSolSwapPublic(swManagedPath).expectedConfirms,
+      fund_noid: "SEND FUND_NOID 10 NOID ON DEVNET",
+      refund_noid: "SEND REFUND_NOID 10 NOID ON DEVNET",
+      sweep_noid: `SWEEP NOID TO ${PAYOUT_ADDR.slice(0, 6)}...${PAYOUT_ADDR.slice(-6)} ON DEVNET`,
+    },
+  };
+  const swPlain = {
+    ...solOps.readSolSwapPublic(swPlainPath),
+    hasNoidWallet: false,
+    noidWalletAddress: null,
+    noidPayout: null,
+  };
+
+  let apState = {
+    armed: false,
+    valid: false,
+    needs_you: false,
+    auto_sweep: false,
+    sweep_to: null,
+    last_step: null,
+    statements_required: [
+      { id: "stay_on", text: "Stay on" },
+      { id: "no_manual_steps", text: "No manual steps" },
+    ],
+    expected_typed: "10 NOID",
+  };
+  const createPayloads = [];
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog() }),
+    "GET /api/settings": () => ({
+      status: 200,
+      body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601" } },
+    }),
+    "GET /api/sol/state": () => ({
+      status: 200,
+      body: {
+        ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+        solDirConfigured: true,
+        solDirExists: true,
+        swaps: [swManaged, swPlain],
+        count: 2,
+        programMode: true,
+      },
+    }),
+    "GET /api/sol/swaps/alice-audit": () => ({ status: 200, body: { ok: true, swap: swManaged } }),
+    "GET /api/sol/swaps/alice-plain": () => ({ status: 200, body: { ok: true, swap: swPlain } }),
+    "GET /api/sol/swaps/alice-audit/autopilot": () => ({ status: 200, body: { ok: true, autopilot: apState } }),
+    "GET /api/sol/swaps/alice-plain/autopilot": () => ({ status: 200, body: { ok: true, autopilot: apState } }),
+    "POST /api/sol/swaps/create": (_u, body) => {
+      createPayloads.push(body);
+      return { status: 200, body: { ok: true, swap: swManaged } };
+    },
+  };
+
+  const page = await loadPage({ hash: "#token=t4-audit", fetch: F.router(routes) });
+  await page.window.No1dSol.open();
+  await page.flush();
+
+  // MEDIUM-1: Blank noid_payout with built-in Parano1d swap wallet checked MUST be refused client-side before POST!
+  await page.byId("sol-tab-new").click();
+  await page.flush();
+  assert.equal(page.byId("sol-create-noid-wallet").checked, true);
+  assert.equal(page.byId("sol-create-noid-payout").value, "");
+  page.byId("sol-create-id").value = "alice-blank-payout";
+  await page.byId("sol-create-id").fire("input");
+  page.byId("sol-create-noid-amt").value = "10";
+  await page.byId("sol-create-noid-amt").fire("input");
+  page.byId("sol-create-asset-amt").value = "0.1";
+  await page.byId("sol-create-asset-amt").fire("input");
+  page.byId("sol-create-bob-noid").value = BOB_NOID;
+  await page.byId("sol-create-bob-noid").fire("input");
+  page.byId("sol-create-bob-sender").value = TEST_BOB_SOL;
+  await page.byId("sol-create-bob-sender").fire("input");
+  await page.byId("sol-create-submit").click();
+  await page.flush();
+  assert.equal(createPayloads.length, 0, "blank noid_payout must block POST /api/sol/swaps/create client-side");
+  assert.equal(
+    page.text("sol-notice-banner"),
+    "Enter your personal Parano1d payout address (o1...), or untick the built-in swap wallet box."
+  );
+
+  // HIGH-1 (disarmed setup card): Managed swap discloses automatic NOID sweep to pinned payout!
+  await page.window.No1dSol.openSwap("alice-audit");
+  await page.flush();
+  const setupNote = page.byId("sol-ap-noid-sweep-note");
+  assert.ok(setupNote, "#sol-ap-noid-sweep-note must render inside #sol-autopilot-setup for managed NOID wallet");
+  assert.equal(
+    textOf(setupNote),
+    `Built-in Parano1d swap wallet will also automatically sweep remaining/refunded NOID back to your pinned payout address (${PAYOUT_ADDR}) when the swap ends.`
+  );
+
+  // LOW-1 (review box for refund_noid): shows swap wallet address + then sweep to payout!
+  page.byId("sol-action-kind").value = "refund_noid";
+  await page.byId("sol-action-kind").fire("change");
+  await page.byId("sol-review-open-btn").click();
+  await page.flush();
+  const reviewText = textOf(page.byId("sol-review"));
+  assert.match(
+    reviewText,
+    new RegExp(`Refund goes to.*${WALLET_ADDR} \\(then sweep to ${PAYOUT_ADDR}\\)`),
+    "refund_noid review must state refund goes to swap wallet then sweep to payout"
+  );
+
+  // HIGH-1 (armed status block) & LOW-1 (refund_noid step copy):
+  // Armed with Solana auto_sweep: false -> shows "Solana auto-sweep" Off AND separate "NOID auto-sweep" with PAYOUT_ADDR, plus "Refunded NOID to swap wallet"!
+  apState = {
+    ...apState,
+    armed: true,
+    valid: true,
+    auto_sweep: false,
+    sweep_to: null,
+    last_step: "refund_noid",
+  };
+  await page.window.No1dSol.openSwap("alice-audit");
+  await page.flush();
+  const apCardText = textOf(page.byId("sol-autopilot-card"));
+  assert.match(apCardText, /Solana auto-sweep.*Off \(manual sweep after completion\)/);
+  assert.match(apCardText, new RegExp(`NOID auto-sweep.*${PAYOUT_ADDR}`));
+  assert.match(apCardText, /Refunded NOID to swap wallet/);
+  assert.doesNotMatch(apCardText, /Refunded NOID to payout/);
+
+  // Non-managed swap omits NOID auto-sweep row and setup disclosure
+  apState = { ...apState, armed: false, valid: false, last_step: null };
+  await page.window.No1dSol.openSwap("alice-plain");
+  await page.flush();
+  assert.equal(page.byId("sol-ap-noid-sweep-note"), null);
 });

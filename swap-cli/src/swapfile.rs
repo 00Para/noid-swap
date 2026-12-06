@@ -1119,15 +1119,35 @@ impl WalletRecord {
 
     /// Seal `m` for the swap whose public digest is `public_digest`.
     pub fn seal(m: &Secret, address: &Address, payout: Option<&Address>, pass: &Passphrase, kdf: &KdfParams, public_digest: [u8; 32]) -> Result<Self, SwapFileError> {
+        Self::seal_with_label(AAD_LABEL_WALLET, m, address, payout, pass, kdf, public_digest)
+    }
+
+    /// Seal `m` with a dedicated domain-separation label (for example [`AAD_LABEL_WALLET`] on ETH
+    /// swap files vs [`crate::sol_swapfile::AAD_LABEL_SOL_WALLET`] on Solana swap files), binding
+    /// the AEAD ciphertext to `(label, public_digest, address, payout)`.
+    pub fn seal_with_label(
+        label: &[u8],
+        m: &Secret,
+        address: &Address,
+        payout: Option<&Address>,
+        pass: &Passphrase,
+        kdf: &KdfParams,
+        public_digest: [u8; 32],
+    ) -> Result<Self, SwapFileError> {
         let address = address.to_bech32();
         let payout = payout.map(Address::to_bech32);
-        let secret = EncryptedSecret::seal_labeled(m, pass, kdf, public_digest, AAD_LABEL_WALLET, &Self::context(&address, payout.as_deref()))?;
+        let secret = EncryptedSecret::seal_labeled(m, pass, kdf, public_digest, label, &Self::context(&address, payout.as_deref()))?;
         Ok(Self { address, secret, payout })
     }
 
     /// Open the wallet secret `m`; it must derive this record's address.
     pub fn open(&self, pass: &Passphrase, public_digest: [u8; 32]) -> Result<Secret, SwapFileError> {
-        let m = self.secret.open_labeled(pass, public_digest, AAD_LABEL_WALLET, &Self::context(&self.address, self.payout.as_deref()))?;
+        self.open_with_label(AAD_LABEL_WALLET, pass, public_digest)
+    }
+
+    /// Open the wallet secret `m` sealed under `label`; it must derive this record's address.
+    pub fn open_with_label(&self, label: &[u8], pass: &Passphrase, public_digest: [u8; 32]) -> Result<Secret, SwapFileError> {
+        let m = self.secret.open_labeled(pass, public_digest, label, &Self::context(&self.address, self.payout.as_deref()))?;
         if m.authority(Variant::Stock).to_bech32() != self.address {
             return Err(SwapFileError::SecretMismatch);
         }
