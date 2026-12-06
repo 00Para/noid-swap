@@ -1666,3 +1666,162 @@ test("0.4.1 safety DOM: Sweep UI, backup warnings, maxPriorityFee override, Alic
   assert.equal(liveSweep[1].to, TEST_BOB_SOL);
   assert.equal(liveSweep[1].typedConfirm, expectedPhrase);
 });
+
+test("0.4.1 final polish DOM: renderFundNoidBox precedence fix, live balance box, formatted SOL sweep preview, Alice bundle copy + fallback, visible #sol-checks, plain-language list, and auto-selected action", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-polish-");
+  const aliceLockedPath = path.join(tmpDir, "alice-locked-1.sol.json");
+  const bobClaimedPath = path.join(tmpDir, "bob-claimed-1.sol.json");
+  const aliceRaw = makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "usdc", phase: "sol_locked" });
+  const bobRaw = makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "sol_claimed", solKeyPubkey: TEST_BOB_SOL });
+  bobRaw.revealed_secret_hex = "cc".repeat(32);
+  fs.writeFileSync(aliceLockedPath, JSON.stringify(aliceRaw), "utf8");
+  fs.writeFileSync(bobClaimedPath, JSON.stringify(bobRaw), "utf8");
+
+  const aliceSwap = solOps.readSolSwapPublic(aliceLockedPath);
+  // Strip instruction/note from Bob's fundNoid to specifically prove operator-precedence fix!
+  const bobSwapBase = solOps.readSolSwapPublic(bobClaimedPath);
+  const bobSwap = { ...bobSwapBase, fundNoid: { ...bobSwapBase.fundNoid, instruction: "", note: "" } };
+
+  const bundleText = JSON.stringify({ ...aliceRaw.public, opening_hex: "dd".repeat(699) }, null, 2);
+  let clipboardFail = false;
+  const copied = [];
+  const calls = [];
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [aliceSwap, bobSwap],
+    count: 2,
+    programMode: false,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+    "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+    "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/alice-locked-1": () => ({ status: 200, body: { ok: true, swap: aliceSwap } }),
+    "GET /api/sol/swaps/bob-claimed-1": () => ({ status: 200, body: { ok: true, swap: bobSwap } }),
+    "GET /api/sol/swaps/alice-locked-1/bundle": () => ({
+      status: 200,
+      body: { ok: true, id: "alice-locked-1", filename: "alice-locked-1.bundle.json", bundleText },
+    }),
+    "POST /api/sol/swaps/balance": (_u, body) => {
+      calls.push(["balance", body]);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: body.id,
+          address: aliceSwap.solKeyPubkey,
+          asset: "usdc",
+          balance: {
+            address: aliceSwap.solKeyPubkey,
+            solLamports: "12029130",
+            sol: "0.01202913",
+            token: { asset: "usdc", symbol: "USDC", exists: true, amount: "25.5", isFrozen: true },
+            warnings: [],
+          },
+        },
+      };
+    },
+    "POST /api/sol/swaps/sweep": (_u, body) => {
+      calls.push(["sweep", body]);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: body.id,
+          dryRun: true,
+          send: false,
+          result: {
+            ok: true,
+            asset: "sol",
+            from: aliceSwap.solKeyPubkey,
+            to: body.to,
+            sweepLamports: "12029130",
+            feeLamports: "5100",
+          },
+        },
+      };
+    },
+  };
+
+  const page = await loadPage({
+    hash: "#token=polish-tok",
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          if (clipboardFail) throw new Error("clipboard blocked");
+          copied.push(text);
+        },
+      },
+    },
+    fetch: F.router(routes),
+  });
+
+  await page.byId("sol-toggle").click();
+  await page.flush();
+
+  // 1. Plain-language role labels in swap list (no raw "alice" / "bob" pills)
+  const listButtons = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  assert.match(textOf(listButtons[0]), /You give NOID/);
+  assert.match(textOf(listButtons[1]), /You give SOL/);
+
+  // 2. Auto-selected action from nextAction.kind: Alice sol_locked -> "claim"
+  assert.equal(page.byId("sol-action-kind").value, "claim");
+
+  // 3. Visible #sol-checks action bar (div, not collapsed details) with all 5 check buttons
+  const checksBar = page.byId("sol-checks");
+  assert.equal(checksBar.tag, "div");
+  for (const id of ["sol-selftest-btn", "sol-tick-read-btn", "sol-tick-write-btn", "sol-status-btn", "sol-balance-btn"]) {
+    assert.ok(page.byId(id), `#${id} must be present in #sol-checks`);
+  }
+
+  // 4. Live balance check populates #sol-balance-box with formatted SOL, USDC, and ATA frozen status
+  page.byId("sol-rpc-primary").value = "https://api.devnet.solana.com";
+  await page.byId("sol-rpc-primary").fire("input");
+  await page.byId("sol-balance-btn").click();
+  await page.flush();
+  const balBox = page.byId("sol-balance-box");
+  assert.ok(balBox);
+  assert.match(textOf(balBox), /0\.01202913 SOL \(12029130 lamports\)/);
+  assert.match(textOf(balBox), /25\.5 USDC/);
+  assert.match(textOf(balBox), /FROZEN/);
+
+  // 5. Sweep preview formats SOL + lamports cleanly
+  page.byId("sol-sweep-asset").value = "sol";
+  await page.byId("sol-sweep-asset").fire("change");
+  page.byId("sol-sweep-to").value = TEST_BOB_SOL;
+  await page.byId("sol-sweep-to").fire("input");
+  await page.byId("sol-sweep-dryrun-btn").click();
+  await page.flush();
+  const swPrev = textOf(page.byId("sol-sweep-preview"));
+  assert.match(swPrev, /0\.01202913 SOL \(12029130 lamports\)/);
+  assert.match(swPrev, /0\.0000051 SOL \(5100 lamports\)/);
+
+  // 6. Alice .bundle.json copy button copies to clipboard & shows read-only textarea (and handles clipboard failure)
+  assert.ok(page.byId("sol-copy-bundle-btn"));
+  await page.byId("sol-copy-bundle-btn").click();
+  await page.flush();
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0], bundleText);
+  assert.equal(page.byId("sol-bundle-export-text").value, bundleText);
+
+  clipboardFail = true;
+  await page.byId("sol-copy-bundle-btn").click();
+  await page.flush();
+  assert.match(page.text("sol-notice-banner"), /Clipboard unavailable/i);
+  assert.equal(page.byId("sol-bundle-export-text").value, bundleText);
+
+  // 7. Switching to Bob: auto-selects claim_noid, hides bundle copy button, and renderFundNoidBox shows Bob text (precedence fix!)
+  const listButtons2 = page.byId("sol-swap-list").all((n) => n.tag === "button");
+  await listButtons2[1].click();
+  await page.flush();
+  assert.equal(page.byId("sol-action-kind").value, "claim_noid");
+  assert.equal(page.byId("sol-copy-bundle-btn"), null);
+  const fnText = textOf(page.byId("sol-fundnoid-card"));
+  assert.match(fnText, /The other person sends the NOID from their own Parano1d wallet/);
+  assert.doesNotMatch(fnText, /Send the NOID yourself/);
+});

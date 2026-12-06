@@ -11,6 +11,12 @@ logs of every real run.
 
 Documentation: https://00para.github.io/noid-swap-docs/
 
+**What's new in 0.4.1:**
+
+- **Post Solana offers (`NOID ↔ SOL` and `NOID ↔ USDC`)** from the desktop app to the public offers board, with automatic per-offer sealed Solana keys (`sol-offers/<id>/sol-key.json`) and an in-app **rescue sweep** if coins are sent to an offer address.
+- **In-app Solana wallet & handoff tools:** live SOL + SPL USDC balance check (including ATA freeze status), SOL/SPL sweep preview & withdrawal directly from swap addresses, and one-click copy of Alice's `.bundle.json` swap file for her partner.
+- **Offline Solana recovery & UX polish:** `desktop/tools/recovery.js sol-passphrase <swap name>` for offline key recovery, explicit backup notices for `sol/*.sol.json` and offer keys (which live outside `.no1dbackup`), visible Swap Inspector check actions, auto-selected next step, and plain-language role labels.
+
 **What's new in 0.4.0:**
 
 - **Solana Mainnet** next to Ethereum: bridge-free **NOID ↔ SOL** and **NOID ↔ USDC** (SPL) atomic swaps, backed by an immutable Solana HTLC program (`28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW`, upgrade authority revoked, ELF verified across two independent Mainnet RPCs and pinned in the program). Allowlisted assets only; no HTLC admin key.

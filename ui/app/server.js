@@ -968,6 +968,7 @@ const SOL_BODY_MAX = {
   "/api/sol/swaps/selftest": 2048,
   "/api/sol/swaps/tick": 4096,
   "/api/sol/swaps/status": 4096,
+  "/api/sol/swaps/balance": 4096,
   "/api/sol/swaps/action": 4096,
   "/api/sol/swaps/sweep": 4096,
 };
@@ -981,6 +982,7 @@ function isSolMutatingPost(p, body) {
   if (p === "/api/sol/swaps/tick") return Boolean(body && body.write === true);
   if (p === "/api/sol/swaps/action") return Boolean(body && body.send === true);
   if (p === "/api/sol/swaps/sweep") return Boolean(body && body.send === true);
+  if (p === "/api/sol/offer/sweep") return Boolean(body && body.send === true);
   return false;
 }
 const PROGRAM_BTC_BODY_MAX = Object.fromEntries(
@@ -996,6 +998,7 @@ const PROGRAM_BODY_MAX = {
   "/api/sol/offer/preview": 2048,
   "/api/sol/offer/post": 2048,
   "/api/sol/offer/status": 2048,
+  "/api/sol/offer/sweep": 4096,
   ...ORDERBOOK_BODY_MAX,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
@@ -2326,17 +2329,18 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
 
 // ---- "Post an offer" for Solana (lib/soloffer.js): prepare (the program builds the code from the person's fields), preview, post and status, each naming the offer by its id and never carrying a code
 
-const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status"]);
+const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status", "/api/sol/offer/sweep"]);
 const SOL_OFFER_KEYS = {
   "/api/sol/offer/prepare": ["asset", "noid_amount", "amount", "bob_noid"],
   "/api/sol/offer/preview": ["offer", "note", "mark_taken"],
   "/api/sol/offer/post": ["offer", "note", "mark_taken", "digest"],
   "/api/sol/offer/status": ["offer", "status", "withdraw", "d"],
+  "/api/sol/offer/sweep": ["offer", "to", "asset", "send", "typed_confirm", "rpc", "rpc2", "priority_fee", "max_priority_fee"],
 };
 
-/** POST /api/sol/offer/prepare | preview | post | status. Only the keys of each route are taken; a new offer or a new post waits for the program's pause notice, a withdrawal never does. */
+/** POST /api/sol/offer/prepare | preview | post | status | sweep. Only the keys of each route are taken; a new offer or a new post waits for the program's pause notice, a withdrawal or rescue sweep never does. */
 async function solOfferRoute(solOffers, solDeps, p, body) {
-  const refuse = (status, error) => ({ status, body: { error } });
+  const refuse = (status, error, extra) => ({ status, body: extra ? { error, ...extra } : { error } });
   try {
     if (!solOffers) return refuse(409, "Offers are not available here.");
     const allowed = SOL_OFFER_KEYS[p];
@@ -2349,6 +2353,51 @@ async function solOfferRoute(solOffers, solDeps, p, body) {
       return { status: 200, body: { ok: true, offer: await solOffers.prepare({ ...body }) } };
     }
     if (typeof body.offer !== "string") return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
+    if (p === "/api/sol/offer/sweep") {
+      if (solDeps && solDeps.readOnly === true && body.send === true) {
+        return refuse(403, "the actions mode is off (read-only)");
+      }
+      if (typeof body.to !== "string" || !body.to.trim()) return refuse(400, "to must be a destination Solana address");
+      if (body.asset !== undefined && typeof body.asset !== "string") return refuse(400, "asset must be a string");
+      if (body.send !== undefined && typeof body.send !== "boolean") return refuse(400, "send is true or false");
+      if (body.typed_confirm !== undefined && typeof body.typed_confirm !== "string") return refuse(400, "typed_confirm must be a string");
+      if (body.rpc !== undefined && typeof body.rpc !== "string") return refuse(400, "rpc must be a string");
+      if (body.rpc2 !== undefined && typeof body.rpc2 !== "string") return refuse(400, "rpc2 must be a string");
+      const optUintField = (v, name) => {
+        if (v === undefined || v === null) return undefined;
+        if (typeof v === "number") {
+          if (!Number.isSafeInteger(v) || v < 0) throw Object.assign(new Error(`${name} must be a non-negative integer`), { status: 400 });
+          return String(v);
+        }
+        if (typeof v === "string" && /^(?:0|[1-9][0-9]{0,29})$/.test(v.trim())) return v.trim();
+        throw Object.assign(new Error(`${name} must be a non-negative integer`), { status: 400 });
+      };
+      const priorityFee = optUintField(body.priority_fee, "priority_fee");
+      const maxPriorityFee = optUintField(body.max_priority_fee, "max_priority_fee");
+      const asset = typeof body.asset === "string" && body.asset.trim() ? body.asset.trim().toLowerCase() : "sol";
+      if (asset !== "sol" && asset !== "usdc") return refuse(400, "asset must be sol or usdc");
+      const k = solOffers.keyFor(body.offer);
+      const opsInst =
+        solDeps && solDeps.solOps && typeof solDeps.solOps.runSolKeyFileSweep === "function"
+          ? solDeps.solOps
+          : solOps.createSolOps(solDeps || {});
+      const out = await opsInst.runSolKeyFileSweep({
+        keyFile: k.keyFile,
+        pubkey: k.pubkey,
+        swapId: k.swapId,
+        profile: "sol-mainnet",
+        programId: k.program,
+        asset,
+        to: body.to.trim(),
+        send: body.send === true,
+        typedConfirm: body.typed_confirm,
+        rpc: body.rpc,
+        rpc2: body.rpc2,
+        priorityFee,
+        maxPriorityFee,
+      });
+      return { status: 200, body: { ...out, offer: k.offer } };
+    }
     if (body.mark_taken !== undefined && typeof body.mark_taken !== "boolean") return refuse(400, "mark_taken is true or false");
     if (p === "/api/sol/offer/preview") return { status: 200, body: { ok: true, preview: solOffers.preview({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false }) } };
     if (p === "/api/sol/offer/post") {
@@ -2363,7 +2412,15 @@ async function solOfferRoute(solOffers, solDeps, p, body) {
     return { status: 200, body: { ok: true, offer: v } };
   } catch (e) {
     if (e instanceof offerpost.OfferPostError) return refuse(e.status, e.message);
-    if (e && Number.isInteger(e.status) && e.status >= 400 && e.status < 500) return refuse(e.status, e.message);
+    if (e && ((Number.isInteger(e.status) && ((e.status >= 400 && e.status < 500) || e.status === 504)) || e.maybeSent === true)) {
+      const status = Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+      const msg = solOps.scrubUrlCreds((e && e.message) || "Solana offer request failed");
+      const extra = {};
+      if (typeof e.code === "string") extra.code = e.code;
+      if (typeof e.expectedConfirm === "string") extra.expectedConfirm = e.expectedConfirm;
+      if (typeof e.maybeSent === "boolean") extra.maybeSent = e.maybeSent;
+      return refuse(status, msg, Object.keys(extra).length ? extra : null);
+    }
     return refuse(500, OFFER_WORDS_FAIL);
   }
 }

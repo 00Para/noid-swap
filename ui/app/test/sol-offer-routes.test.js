@@ -509,3 +509,71 @@ test("Remove this swap and the program's other moves never touch the offers fold
     await env.cleanup();
   }
 });
+
+test("POST /api/sol/offer/sweep rescues coins from an offer's sealed key file with dry-run, typed confirm, allowlist, and read-only guard", async () => {
+  const env = makeEnv();
+  const log = [];
+  const destPubkey = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x79)).publicKey32);
+  const spawnCalls = [];
+  const wrapSol = (base) => ({
+    ...base,
+    spawn: (bin, args, opts) => {
+      spawnCalls.push({ bin, args });
+      if (args[0] === "sol" && args[1] === "solkey" && args[2] === "emit") {
+        return makeFakeSpawnChild({ code: 0, stdout: "ab".repeat(32) + "\n" });
+      }
+      if (args.includes("sweep")) {
+        return makeFakeSpawnChild({
+          code: 0,
+          stdout: JSON.stringify({ ok: true, command: "sweep", asset: "sol", from: BOB_SOL, to: destPubkey, sweepLamports: "12029130", feeLamports: "5100", sent: args.includes("--send") }) + "\n",
+        });
+      }
+      return base.spawn(bin, args, opts);
+    },
+  });
+  try {
+    const { api } = await env.start({ offerPublisher: stub(), sol: wrapSol(mockSol(log)) });
+    const o = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer;
+
+    // Unknown field -> 400
+    const badKey = await api("POST", "/api/sol/offer/sweep", { offer: o.offer, to: destPubkey, extra: 1 });
+    assert.equal(badKey.status, 400);
+
+    // Dry-run works and emits from the offer's sol-key.json
+    const dry = await api("POST", "/api/sol/offer/sweep", { offer: o.offer, to: destPubkey, asset: "sol", send: false });
+    assert.equal(dry.status, 200, JSON.stringify(dry.body));
+    assert.equal(dry.body.ok, true);
+    assert.equal(dry.body.offer, o.offer);
+    assert.equal(dry.body.dryRun, true);
+    assert.equal(dry.body.result.sweepLamports, "12029130");
+    assert.ok(spawnCalls.some((c) => c.args[2] === "emit" && c.args.some((a) => a.endsWith("sol-key.json"))));
+
+    // send=true without typed_confirm -> 400 CONFIRM_REQUIRED
+    const expConfirm = `SWEEP SOL TO ${destPubkey.slice(0, 6)}...${destPubkey.slice(-6)} ON MAINNET`;
+    const noConf = await api("POST", "/api/sol/offer/sweep", { offer: o.offer, to: destPubkey, asset: "sol", send: true });
+    assert.equal(noConf.status, 400);
+    assert.equal(noConf.body.code, "CONFIRM_REQUIRED");
+    assert.equal(noConf.body.expectedConfirm, expConfirm);
+
+    // send=true with exact typed_confirm -> 200 sent
+    const sent = await api("POST", "/api/sol/offer/sweep", { offer: o.offer, to: destPubkey, asset: "sol", send: true, typed_confirm: expConfirm });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.send, true);
+    assert.equal(sent.body.result.sent, true);
+
+    // Read-only guard refuses send=true
+    const envRo = makeEnv();
+    try {
+      const { api: roApi } = await envRo.start({ offerPublisher: stub(), sol: { ...wrapSol(mockSol([])), readOnly: true } });
+      const roOffer = (await roApi("POST", "/api/sol/offer/prepare", PREPARE())).body.offer;
+      const roDry = await roApi("POST", "/api/sol/offer/sweep", { offer: roOffer.offer, to: destPubkey, asset: "sol", send: false });
+      assert.equal(roDry.status, 200, "dry-run remains allowed in read-only");
+      const roSend = await roApi("POST", "/api/sol/offer/sweep", { offer: roOffer.offer, to: destPubkey, asset: "sol", send: true, typed_confirm: expConfirm });
+      assert.equal(roSend.status, 403, "live send is refused in read-only");
+    } finally {
+      await envRo.cleanup();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});

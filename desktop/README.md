@@ -326,6 +326,25 @@ printf '%s' "no1d-swap/v1/swap-passphrase/$RUN_ID" | openssl dgst -sha256 -mac H
 Two limits of that form: it puts the install secret in `openssl`'s argument list, which other programs of the same machine can read while it
 runs, and it gives a wrong passphrase for an imported folder (one with `passphrase.sealed`). Use it only to check the advised way.
 
+### Solana swaps and offer keys (0.4.1)
+
+Solana swap files (`sol/<swap name>.sol.json`) and posted Solana offer keys (`sol-offers/<offer id>/sol-key.json`) live in the data folder **outside** `.no1dbackup`. Back up those files directly and keep your recovery code on paper.
+
+To derive the passphrase for a Solana swap or offer key offline (for a posted offer, `<swap name>` is `offer-<first 12 hex of offer id>`):
+
+```sh
+export SWAP_PASSPHRASE="$(node "$REPO/desktop/tools/recovery.js" sol-passphrase <swap name>)"
+# type the recovery code, then Enter and Ctrl+D
+```
+
+To dry-run or broadcast a sweep of SOL or allowlisted SPL tokens (`usdc`) out of a swap file or standalone offer `sol-key.json` without the desktop app (raw key bytes go over stdin pipe only, never to disk or argv):
+
+```sh
+"$SWAP_CLI" sol solkey emit --swap /path/to/sol-key-or-swap.json --passphrase-env SWAP_PASSPHRASE \
+  | node "$REPO/sol/scripts/live.js" sweep --key-stdin --to <dest-pubkey> --asset sol \
+      --cluster mainnet-beta --rpc https://api.mainnet-beta.solana.com --rpc-2 https://solana-rpc.publicnode.com [--send]
+```
+
 ## Save a copy and open an invitation (2026-11-19)
 
 Two dialogs of the program object (`lib/program.js`), used by the console's routes `/api/bundle/save`, `/api/invitation/save` and

@@ -40,7 +40,7 @@ const FORBIDDEN_HTTP_SECRET_KEYS = new Set([
   "walletpath",
 ]);
 
-const SOL_GET_ROUTES = Object.freeze(["/api/sol/state", "/api/sol/swaps/:id"]);
+const SOL_GET_ROUTES = Object.freeze(["/api/sol/state", "/api/sol/swaps/:id", "/api/sol/swaps/:id/bundle"]);
 const SOL_POST_ROUTES = Object.freeze([
   "/api/sol/invitation/parse",
   "/api/sol/invitation/encode",
@@ -50,6 +50,7 @@ const SOL_POST_ROUTES = Object.freeze([
   "/api/sol/swaps/selftest",
   "/api/sol/swaps/tick",
   "/api/sol/swaps/status",
+  "/api/sol/swaps/balance",
   "/api/sol/swaps/action",
   "/api/sol/swaps/sweep",
 ]);
@@ -195,6 +196,19 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "lockId",
     "claim_cutoff_secs",
     "claimCutoffSecs",
+  ]),
+  "/api/sol/swaps/balance": new Set([
+    "id",
+    "asset",
+    "rpc",
+    "rpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
   ]),
   "/api/sol/swaps/action": new Set([
     "id",
@@ -473,6 +487,19 @@ function createSolRoutes(opts = {}) {
     if (pathname === "/api/sol/state") {
       return { status: 200, body: ops.getCapabilities() };
     }
+    const bundleMatch = /^\/api\/sol\/swaps\/([^/]+)\/bundle$/.exec(pathname);
+    if (bundleMatch) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(bundleMatch[1]);
+      } catch {
+        throw httpError(400, "Malformed swap id encoding");
+      }
+      return {
+        status: 200,
+        body: ops.readSolBundle({ id: decoded }),
+      };
+    }
     const match = /^\/api\/sol\/swaps\/([^/]+)$/.exec(pathname);
     if (match) {
       let decoded;
@@ -703,6 +730,20 @@ function createSolRoutes(opts = {}) {
           genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
           lockId: optString(pickAlias(body, "lock_id", "lockId"), "lock_id"),
           claimCutoffSecs: optIntOrNumericStr(pickAlias(body, "claim_cutoff_secs", "claimCutoffSecs"), "claim_cutoff_secs"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/balance": {
+        const res = await ops.runSolBalance({
+          id: reqString(body.id, "id"),
+          asset: optString(body.asset, "asset"),
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
         });
         return { status: 200, body: res };
       }

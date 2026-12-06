@@ -1518,3 +1518,181 @@ test("0.4.1 safety: runSolSweep pipes solkey emit into live.js sweep, enforces t
   assert.equal(live.send, true);
   assert.equal(live.result.sent, true);
 });
+
+test("0.4.1 polish: runSolBalance, readSolBundle, and runSolKeyFileSweep enforce fail-closed checks and secret hygiene", async (t) => {
+  const root = makeTempSolDir(t);
+  const aliceObj = makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "usdc", phase: "created" });
+  fs.writeFileSync(path.join(root, "al1.sol.json"), JSON.stringify(aliceObj), "utf8");
+  const bobObj = makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded", hasSolKey: false });
+  delete bobObj.sol_key;
+  fs.writeFileSync(path.join(root, "bo1.sol.json"), JSON.stringify(bobObj), "utf8");
+
+  // 1. runSolBalance: uses solKeyPubkey when present, falls back to bobSender when absent, passes --allow-plain-http for loopback on non-mainnet, scrubs URLs
+  const balCalls = [];
+  const balExecFile = (_bin, args, _opts, cb) => {
+    balCalls.push(args);
+    const addr = args[args.indexOf("--address") + 1];
+    const asset = args[args.indexOf("--asset") + 1];
+    const payload = {
+      cluster: "devnet",
+      address: addr,
+      solLamports: "12029130",
+      sol: "0.01202913",
+      commitment: "finalized",
+      warnings: ["rpc note https://rpc.example?api-key=TOPSECRET"],
+      ...(asset === "usdc"
+        ? {
+            token: {
+              asset: "usdc",
+              symbol: "USDC",
+              exists: true,
+              amountUnits: "25000000",
+              amount: "25",
+              isFrozen: false,
+            },
+          }
+        : {}),
+    };
+    cb(null, JSON.stringify(payload) + "\n", "");
+  };
+  const balAlice = await solOps.runSolBalance(
+    { solDir: root, id: "al1", rpc: "http://127.0.0.1:8899", allowSingleRpc: true },
+    { execFile: balExecFile, liveJsPath: "/fake/live.js" }
+  );
+  assert.equal(balAlice.ok, true);
+  assert.equal(balAlice.address, aliceObj.sol_key.pubkey);
+  assert.equal(balAlice.asset, "usdc");
+  assert.equal(balAlice.balance.solLamports, "12029130");
+  assert.equal(balAlice.balance.token.amount, "25");
+  assert.equal(balCalls[0].includes("--allow-plain-http"), false, "live.js balance does not accept --allow-plain-http");
+  const realLive = require(path.resolve(__dirname, "..", "..", "..", "sol", "scripts", "live.js"));
+  assert.doesNotThrow(() => realLive.parseArgs(balCalls[0].slice(1)), "runSolBalance args must parse cleanly in live.js");
+  assert.doesNotMatch(balAlice.balance.warnings[0], /TOPSECRET/);
+
+  const balBob = await solOps.runSolBalance(
+    { solDir: root, id: "bo1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    { execFile: balExecFile, liveJsPath: "/fake/live.js" }
+  );
+  assert.equal(balBob.address, bobObj.public.sol.bob_sender);
+  assert.equal(balBob.asset, "sol");
+  assert.equal(balCalls[1].includes("--allow-plain-http"), false);
+
+  // 2. readSolBundle: missing -> 404, Bob -> 400, valid Alice -> 200 preserving opening_hex, symlink/size/secret -> 400
+  assert.throws(
+    () => solOps.readSolBundle({ solDir: root, id: "al1" }),
+    (e) => e.status === 404 && /Bundle file not found/i.test(e.message)
+  );
+  assert.throws(
+    () => solOps.readSolBundle({ solDir: root, id: "bo1" }),
+    (e) => e.status === 400 && /Only Alice/i.test(e.message)
+  );
+  const validBundle = { ...aliceObj.public, opening_hex: "aa".repeat(699) };
+  fs.writeFileSync(path.join(root, "al1.bundle.json"), JSON.stringify(validBundle, null, 2), "utf8");
+  const readRes = solOps.readSolBundle({ solDir: root, id: "al1" });
+  assert.equal(readRes.ok, true);
+  assert.equal(readRes.id, "al1");
+  assert.equal(readRes.filename, "al1.bundle.json");
+  const parsedBundle = JSON.parse(readRes.bundleText);
+  assert.equal(parsedBundle.opening_hex, "aa".repeat(699));
+  assert.equal(parsedBundle.hashlock, aliceObj.public.hashlock);
+
+  // Reject secret-bearing bundle
+  fs.writeFileSync(path.join(root, "al1.bundle.json"), JSON.stringify({ ...validBundle, sealed_secret: { ct: "nope" } }), "utf8");
+  assert.throws(
+    () => solOps.readSolBundle({ solDir: root, id: "al1" }),
+    (e) => e.status === 400 && /secret/i.test(e.message)
+  );
+  // Reject > 64 KiB bundle
+  fs.writeFileSync(path.join(root, "al1.bundle.json"), JSON.stringify({ ...validBundle, pad: "x".repeat(70000) }), "utf8");
+  assert.throws(
+    () => solOps.readSolBundle({ solDir: root, id: "al1" }),
+    (e) => e.status === 400 && /64 KiB/i.test(e.message)
+  );
+  // Reject symlink bundle
+  fs.unlinkSync(path.join(root, "al1.bundle.json"));
+  fs.writeFileSync(path.join(root, "other.json"), JSON.stringify(validBundle), "utf8");
+  fs.symlinkSync(path.join(root, "other.json"), path.join(root, "al1.bundle.json"));
+  assert.throws(
+    () => solOps.readSolBundle({ solDir: root, id: "al1" }),
+    (e) => e.status === 400 && /symlink/i.test(e.message)
+  );
+
+  // 3. runSolKeyFileSweep: standalone sol-key.json rescue sweep
+  const keyDir = makeTempSolDir(t);
+  const keyFile = path.join(keyDir, solOps.OFFER_KEY_FILE);
+  const offerPubkey = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x55)).publicKey32);
+  const dest = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x77)).publicKey32);
+  fs.writeFileSync(keyFile, JSON.stringify({ version: 1, pubkey: offerPubkey, sealed: { ct: "ok" } }), "utf8");
+
+  const passCtxs = [];
+  const spawnCalls = [];
+  const fakeSpawn = (bin, args) => {
+    spawnCalls.push({ bin, args });
+    const EventEmitter = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const ch = new EventEmitter();
+    ch.stdin = new PassThrough();
+    ch.stdout = new PassThrough();
+    ch.stderr = new PassThrough();
+    ch.kill = () => {};
+    process.nextTick(() => {
+      if (args[0] === "sol" && args[1] === "solkey") {
+        ch.stdout.end("cd".repeat(32) + "\n");
+      } else {
+        ch.stdout.end(JSON.stringify({ ok: true, command: "sweep", asset: "sol", from: offerPubkey, to: dest, sweepLamports: "12029130", feeLamports: "5100", sent: args.includes("--send") }) + "\n");
+      }
+      ch.stderr.end();
+      ch.emit("close", 0, null);
+    });
+    return ch;
+  };
+  const kfDeps = {
+    spawn: fakeSpawn,
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+    getPassphrase: async (ctx) => {
+      passCtxs.push(ctx);
+      return PASSPHRASE;
+    },
+  };
+  const expOfferSweep = solOps.expectedSweepConfirmText({ profile: "sol-mainnet", asset: "sol" }, { asset: "sol", to: dest });
+  assert.equal(expOfferSweep, `SWEEP SOL TO ${dest.slice(0, 6)}...${dest.slice(-6)} ON MAINNET`);
+
+  // Self-sweep refused
+  await assert.rejects(
+    () => solOps.runSolKeyFileSweep({ keyFile, pubkey: offerPubkey, swapId: "offer-aaaaaaaaaaaa", profile: "sol-mainnet", asset: "sol", to: offerPubkey }, kfDeps),
+    (e) => e.status === 400 && /must be different/i.test(e.message)
+  );
+  // Missing typedConfirm on send=true refused
+  await assert.rejects(
+    () => solOps.runSolKeyFileSweep({ keyFile, pubkey: offerPubkey, swapId: "offer-aaaaaaaaaaaa", profile: "sol-mainnet", asset: "sol", to: dest, send: true }, kfDeps),
+    (e) => e.status === 400 && e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === expOfferSweep
+  );
+  // Dry-run succeeds with mainnet default RPCs and resolves passphrase for offer-aaaaaaaaaaaa
+  const dryKf = await solOps.runSolKeyFileSweep(
+    { keyFile, pubkey: offerPubkey, swapId: "offer-aaaaaaaaaaaa", profile: "sol-mainnet", asset: "sol", to: dest, send: false },
+    kfDeps
+  );
+  assert.equal(dryKf.ok, true);
+  assert.equal(dryKf.dryRun, true);
+  assert.equal(passCtxs[0].swapId, "offer-aaaaaaaaaaaa");
+  const emitCall = spawnCalls.find((c) => c.args[0] === "sol" && c.args[1] === "solkey" && c.args[2] === "emit");
+  assert.ok(emitCall.args.includes(fs.realpathSync(keyFile)));
+  // Live send succeeds with exact confirm
+  const liveKf = await solOps.runSolKeyFileSweep(
+    { keyFile, pubkey: offerPubkey, swapId: "offer-aaaaaaaaaaaa", profile: "sol-mainnet", asset: "sol", to: dest, send: true, typedConfirm: expOfferSweep },
+    kfDeps
+  );
+  assert.equal(liveKf.ok, true);
+  assert.equal(liveKf.send, true);
+  assert.equal(liveKf.result.sent, true);
+
+  // Symlink keyFile refused
+  const symDir = makeTempSolDir(t);
+  const symKey = path.join(symDir, solOps.OFFER_KEY_FILE);
+  fs.symlinkSync(keyFile, symKey);
+  await assert.rejects(
+    () => solOps.runSolKeyFileSweep({ keyFile: symKey, pubkey: offerPubkey, swapId: "offer-aaaaaaaaaaaa", profile: "sol-mainnet", asset: "sol", to: dest }, kfDeps),
+    (e) => e.status === 400 && /symlink/i.test(e.message)
+  );
+});

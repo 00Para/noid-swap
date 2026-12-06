@@ -92,7 +92,54 @@
       typedConfirm: "",
       dryRun: null,
     },
+    balanceBox: {
+      swapId: "",
+      address: "",
+      asset: "",
+      balance: null,
+    },
+    bundleExport: {
+      swapId: "",
+      filename: "",
+      text: "",
+    },
   };
+
+  const NEXT_KIND_TO_ACTION = {
+    lock: "lock",
+    lock_sol: "lock",
+    claim: "claim",
+    reveal_sol: "claim",
+    refund: "refund",
+    refund_sol: "refund",
+    refund_close: "refund_close",
+    close: "close",
+    close_sol: "close",
+    claim_noid: "claim_noid",
+    refund_noid: "claim_noid",
+  };
+
+  function syncActionFromNext(swap) {
+    const kind =
+      swap && swap.nextAction && typeof swap.nextAction.kind === "string"
+        ? swap.nextAction.kind.trim().toLowerCase()
+        : "";
+    const mapped = NEXT_KIND_TO_ACTION[kind];
+    if (mapped && HTLC_ACTIONS.some((a) => a.id === mapped)) {
+      ui.opForm.action = mapped;
+      ui.opForm.typedConfirm = "";
+    }
+  }
+
+  function formatLamportsSol(raw) {
+    const s = String(raw ?? "0").trim();
+    if (!/^\d+$/.test(s)) return s;
+    const v = BigInt(s);
+    const whole = v / 1_000_000_000n;
+    const frac = (v % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
+    const sol = frac ? `${whole}.${frac}` : `${whole}`;
+    return `${sol} SOL (${s} lamports)`;
+  }
 
   const SOL_DATA_FOLDER_SAY = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
   const SOL_KEY_BACKUP_SAY =
@@ -351,6 +398,7 @@
     if (detail && detail.swap) {
       ui.selectedSwap = detail.swap;
       ui.swaps = ui.swaps.map((s) => (s && s.id === detail.swap.id ? detail.swap : s));
+      syncActionFromNext(detail.swap);
     }
   }
 
@@ -400,6 +448,11 @@
       }
       if (ui.selectedSwapId !== prevSelectedId) {
         ui.opForm.tickLockId = "";
+        ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
+        ui.bundleExport = { swapId: "", filename: "", text: "" };
+      }
+      if (ui.selectedSwap) {
+        syncActionFromNext(ui.selectedSwap);
       }
     } catch (e) {
       setNotice("danger", e && e.message ? e.message : "Could not load Solana state.");
@@ -598,6 +651,7 @@
       if (res && res.swap && res.swap.id) {
         ui.selectedSwapId = res.swap.id;
         ui.selectedSwap = res.swap;
+        syncActionFromNext(res.swap);
       }
       setNotice("ok", `Created Solana swap ${res && res.swap ? res.swap.id : body.id}.`);
       setLog("ok", res);
@@ -683,9 +737,13 @@
       }
       const res = await apiJson("POST", "/api/sol/swaps/tick", body);
       if (res && res.swap) {
+        const prevKind = swap.nextAction && swap.nextAction.kind;
         ui.selectedSwap = res.swap;
         ui.swaps = ui.swaps.map((s) => (s && s.id === res.swap.id ? res.swap : s));
         if (res.swap.observedLockId) ui.opForm.tickLockId = "";
+        if (res.swap.nextAction && res.swap.nextAction.kind !== prevKind) {
+          syncActionFromNext(res.swap);
+        }
       }
       setNotice("ok", `Tick (${write ? "--write" : "dry-run"}) completed for ${swap.id}.`);
       setLog("ok", res);
@@ -713,6 +771,66 @@
       }
       setNotice("ok", `Fetched live Solana escrow status for ${swap.id}.`);
       setLog("ok", res);
+    });
+  }
+
+  async function onCheckBalance() {
+    const swap = ui.selectedSwap;
+    if (!swap) return;
+    if (isSwapMainnetBlocked(swap)) {
+      setNotice("danger", "Mainnet is fail-closed: balance check is disabled.");
+      render();
+      return;
+    }
+    if (!ui.config.rpc.trim()) {
+      setNotice("warn", "Solana RPC URL is required to check address balance.");
+      render();
+      return;
+    }
+    await runBusy(async () => {
+      const res = await apiJson("POST", "/api/sol/swaps/balance", {
+        id: swap.id,
+        asset: swap.asset,
+        ...rpcFieldsForProfile(),
+        allowSingleRpc: swap.profile !== "sol-mainnet" ? Boolean(ui.config.allowSingleRpc) : false,
+        allowPlainHttp: swap.profile !== "sol-mainnet" ? Boolean(ui.config.allowPlainHttp) : false,
+      });
+      ui.balanceBox = {
+        swapId: swap.id,
+        address: res.address || "",
+        asset: res.asset || swap.asset,
+        balance: res.balance || null,
+      };
+      setNotice("ok", `Checked live Solana balance for ${swap.id}.`);
+      setLog("ok", res);
+    });
+  }
+
+  async function onCopyBundle() {
+    const swap = ui.selectedSwap;
+    if (!swap || swap.role !== "alice") return;
+    await runBusy(async () => {
+      const res = await apiJson("GET", `/api/sol/swaps/${encodeURIComponent(swap.id)}/bundle`);
+      const text = typeof res.bundleText === "string" ? res.bundleText : "";
+      const filename = typeof res.filename === "string" ? res.filename : `${swap.id}.bundle.json`;
+      ui.bundleExport = { swapId: swap.id, filename, text };
+      let copied = false;
+      if (text && typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied && typeof H.toast === "function") H.toast(`${filename} copied`);
+      setNotice(
+        copied ? "ok" : "warn",
+        copied
+          ? `Copied ${filename} to clipboard. Send it to your partner.`
+          : `Clipboard unavailable. Copy ${filename} from the box below and send it to your partner.`
+      );
+      setLog("ok", { ok: true, id: swap.id, filename, copied, bytes: text.length });
     });
   }
 
@@ -1374,6 +1492,9 @@
                 ui.selectedSwap = sw;
                 ui.opForm.typedConfirm = "";
                 ui.opForm.tickLockId = "";
+                ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
+                ui.bundleExport = { swapId: "", filename: "", text: "" };
+                syncActionFromNext(sw);
                 loadSwapDetail(sw.id).then(() => render()).catch(() => render());
                 render();
               },
@@ -1385,7 +1506,7 @@
               makeEl(
                 "div",
                 { class: "sol-btn-row" },
-                makeEl("span", { class: "sol-pill", text: sw.role }),
+                makeEl("span", { class: "sol-pill", text: sw.role === "alice" ? "You give NOID" : `You give ${sw.symbol || String(sw.asset || "").toUpperCase()}` }),
                 makeEl("span", { class: assetPillClass(sw.asset) }, mark(String(sw.asset || "").toLowerCase()), sw.symbol || String(sw.asset || "").toUpperCase()),
                 makeEl("span", { class: sw.isTerminal ? "sol-pill ok" : "sol-pill warn", text: sw.phase })
               )
@@ -1427,9 +1548,9 @@
         text:
           fn.instruction ||
           fn.note ||
-          isAliceInitial
+          (isAliceInitial
             ? "This swap file holds no NOID wallet. Send the NOID yourself from your Parano1d wallet app, using the exact contract_root and amount_micronoid below, then run Tick (--write) to record finality."
-            : "The other person sends the NOID from their own Parano1d wallet, using the exact contract_root and amount_micronoid below.",
+            : "The other person sends the NOID from their own Parano1d wallet, using the exact contract_root and amount_micronoid below."),
       }),
       makeEl("div", { class: "sol-kv-k", text: "contract_root (Parano1d o1... address)" }),
       makeEl(
@@ -1514,6 +1635,90 @@
       onclick: () => onLiveStatus(),
       text: "Live status",
     });
+    const balanceBtn = makeEl("button", {
+      id: "sol-balance-btn",
+      type: "button",
+      class: "btn ghost sm",
+      disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+      onclick: () => onCheckBalance(),
+      text: "Check address balance",
+    });
+
+    const bal = ui.balanceBox && ui.balanceBox.swapId === swap.id ? ui.balanceBox.balance : null;
+    const balanceBox = bal
+      ? makeEl(
+          "div",
+          { id: "sol-balance-box", class: "sol-review-box", role: "status" },
+          makeEl(
+            "div",
+            { class: "sol-kv" },
+            kv("Address", bal.address || ui.balanceBox.address || ""),
+            kv("SOL Balance", formatLamportsSol(bal.solLamports || "0")),
+            bal.token
+              ? kv(
+                  `${bal.token.symbol || swap.symbol || String(swap.asset || "").toUpperCase()} Balance`,
+                  bal.token.exists
+                    ? `${bal.token.amount || "0"} ${bal.token.symbol || ""}`
+                    : `0 ${bal.token.symbol || ""} (no token account yet)`
+                )
+              : null,
+            bal.token
+              ? kv(
+                  "ATA Frozen Status",
+                  bal.token.isFrozen
+                    ? "FROZEN (transfers blocked by issuer)"
+                    : bal.token.exists
+                      ? "Not frozen"
+                      : "No token account yet"
+                )
+              : null
+          ),
+          Array.isArray(bal.warnings) && bal.warnings.length
+            ? makeEl("p", { class: "sol-hint", text: bal.warnings.join(" | ") })
+            : null
+        )
+      : null;
+
+    const aliceBundleBox =
+      swap.role === "alice"
+        ? (() => {
+            const exported = ui.bundleExport && ui.bundleExport.swapId === swap.id && ui.bundleExport.text;
+            const exportArea = exported
+              ? makeEl("textarea", {
+                  id: "sol-bundle-export-text",
+                  class: "sol-textarea",
+                  name: "bundle_export",
+                  readonly: true,
+                  placeholder: "Public swap file (.bundle.json)",
+                })
+              : null;
+            if (exportArea) exportArea.value = ui.bundleExport.text;
+            return makeEl(
+              "div",
+              { id: "sol-bundle-export", class: "sol-field full" },
+              makeEl(
+                "div",
+                { class: "sol-btn-row" },
+                makeEl("button", {
+                  id: "sol-copy-bundle-btn",
+                  type: "button",
+                  class: "btn ghost sm",
+                  disabled: ui.busy ? true : null,
+                  onclick: () => onCopyBundle(),
+                  text: "Copy swap file (.bundle.json) for partner",
+                })
+              ),
+              exportArea
+                ? makeEl(
+                    "div",
+                    { class: "sol-field full" },
+                    makeEl("label", { for: "sol-bundle-export-text", text: ui.bundleExport.filename || `${swap.id}.bundle.json` }),
+                    exportArea
+                  )
+                : null
+            );
+          })()
+        : null;
 
     const actionSel = makeEl(
       "select",
@@ -1823,11 +2028,11 @@
                   kv("From", dr.from || swap.solKeyPubkey || ""),
                   kv("To", dr.to || ui.sweepForm.to.trim()),
                   dr.asset === "sol"
-                    ? kv("Sweep amount (lamports)", String(dr.sweepLamports || "0"))
+                    ? kv("Sweep amount", formatLamportsSol(dr.sweepLamports || "0"))
                     : kv(`Sweep amount (${dr.symbol || String(dr.asset || "").toUpperCase()})`, String(dr.amount || dr.amountUnits || "0")),
-                  kv("Network fee (lamports)", String(dr.feeLamports || "0")),
+                  kv("Network fee", formatLamportsSol(dr.feeLamports || "0")),
                   dr.createsDestinationAta ? kv("Creates destination token account", "Yes (rent paid from swap SOL)") : null,
-                  dr.closesSourceAta ? kv("Closes empty source token account", `Yes (reclaims ${dr.reclaimedRentLamports || "0"} lamports)`) : null
+                  dr.closesSourceAta ? kv("Closes empty source token account", `Yes (reclaims ${formatLamportsSol(dr.reclaimedRentLamports || "0")})`) : null
                 )
               )
             : null;
@@ -1929,8 +2134,10 @@
         kv("Timelock (Unix)", swap.timelock ? String(swap.timelock) : "Unset")
       ),
       renderFundNoidBox(swap),
+      aliceBundleBox,
       tickLockIdField,
-      makeEl("details", { class: "sol-adv", id: "sol-checks" }, makeEl("summary", { text: "Advanced: checks and status" }), makeEl("div", { class: "sol-btn-row" }, selftestBtn, tickReadBtn, tickWriteBtn, statusBtn)),
+      makeEl("div", { id: "sol-checks", class: "sol-btn-row" }, selftestBtn, tickReadBtn, tickWriteBtn, statusBtn, balanceBtn),
+      balanceBox,
       makeEl(
         "div",
         { class: "sol-form-grid" },
@@ -2004,7 +2211,23 @@
     per: new Map(), // one entry per offer: { note, mark, preview, confirmWithdraw, bundle, msg, busy }
   };
   const offerState = (id) => {
-    if (!offerUi.per.has(id)) offerUi.per.set(id, { note: "", mark: true, preview: null, confirmWithdraw: false, bundle: "", msg: "", busy: false });
+    if (!offerUi.per.has(id)) {
+      offerUi.per.set(id, {
+        note: "",
+        mark: true,
+        preview: null,
+        confirmWithdraw: false,
+        bundle: "",
+        msg: "",
+        busy: false,
+        sweepAsset: null,
+        sweepTo: "",
+        sweepConfirm: "",
+        sweepDryRun: null,
+        sweepMsg: "",
+        sweepOk: "",
+      });
+    }
     return offerUi.per.get(id);
   };
   function fmtClock(sec) {
@@ -2103,8 +2326,66 @@
       offerUi.on = false;
       ui.selectedSwapId = r.swap.id;
       ui.selectedSwap = r.swap;
+      syncActionFromNext(r.swap);
       setNotice("ok", `The swap ${r.swap.id} was made from your offer, with the offer's Solana address and key. ${String(r.swap.asset || "").toLowerCase() === "sol" ? "Send the SOL to that address before you lock, with a little extra for the network fees: that address pays them." : `Send the ${String(r.swap.asset || "").toUpperCase() || "coins"} to that address before you lock, and a little SOL as well: that address pays the network fees.`}`);
       await refresh();
+    }
+  }
+  function expectedOfferSweepConfirm(asset, to) {
+    const dest = String(to || "").trim();
+    if (dest.length < 16) return "";
+    return `SWEEP ${String(asset || "sol").trim().toUpperCase()} TO ${dest.slice(0, 6)}...${dest.slice(-6)} ON MAINNET`;
+  }
+  async function onOfferSweep(o, send) {
+    const st = offerState(o.offer);
+    if (st.busy) return;
+    if (ui.capabilities && ui.capabilities.mainnetBlocked === true) return;
+    st.sweepOpen = true;
+    const asset = st.sweepAsset || (String(o.asset || "").toUpperCase() === "USDC" ? "usdc" : "sol");
+    const to = st.sweepTo.trim();
+    if (!to) {
+      st.sweepMsg = "Enter a destination Solana address first.";
+      render();
+      return;
+    }
+    const expected = expectedOfferSweepConfirm(asset, to);
+    if (send && (!expected || st.sweepConfirm.trim() !== expected)) {
+      st.sweepMsg = `Type the exact phrase "${expected}" before sweeping.`;
+      render();
+      return;
+    }
+    st.busy = true;
+    st.sweepMsg = "";
+    st.sweepOk = "";
+    render();
+    try {
+      const body = { offer: o.offer, to, asset, send: Boolean(send) };
+      if (send) body.typed_confirm = st.sweepConfirm.trim();
+      const d = mainnetDefaultRpcs();
+      const onMainnet = ui.config.profile === "sol-mainnet";
+      const r1 = (onMainnet && ui.config.rpc.trim()) || d[0];
+      const r2 = (onMainnet && ui.config.rpc2.trim()) || d[1];
+      if (r1) body.rpc = r1;
+      if (r2) body.rpc2 = r2;
+      const res = await apiJson("POST", "/api/sol/offer/sweep", body);
+      if (send) {
+        st.sweepConfirm = "";
+        st.sweepDryRun = null;
+        st.sweepOk = `Swept ${asset.toUpperCase()} to ${to.slice(0, 6)}…${to.slice(-6)}.`;
+      } else {
+        st.sweepDryRun = res;
+        st.sweepOk = "Sweep check passed (nothing sent). Review the amounts below to confirm.";
+      }
+    } catch (e) {
+      const maybeSent = Boolean(e && e.data && e.data.maybeSent === true);
+      if (maybeSent) {
+        st.sweepMsg = `Warning: the sweep transaction may already have been broadcast — check the Solana address balance before retrying. (${(e && e.message) || "broadcast status uncertain"})`;
+      } else {
+        st.sweepMsg = (e && e.message) || (send ? "The sweep failed — check the Solana address balance before retrying." : "The sweep check could not be run. Nothing was sent.");
+      }
+    } finally {
+      st.busy = false;
+      render();
     }
   }
   function renderOfferBanners() {
@@ -2215,6 +2496,153 @@
     );
   }
 
+  function renderOfferSweep(o) {
+    const st = offerState(o.offer);
+    const assets = String(o.asset || "").toUpperCase() === "USDC" ? ["usdc", "sol"] : ["sol"];
+    if (!st.sweepAsset || !assets.includes(st.sweepAsset)) st.sweepAsset = assets[0];
+    const assetSel = makeEl(
+      "select",
+      {
+        id: `sol-offer-sweep-asset-${o.offer}`,
+        class: "sol-select",
+        name: "offer_sweep_asset",
+        onchange: (ev) => {
+          st.sweepOpen = true;
+          st.sweepAsset = ev.target.value;
+          st.sweepConfirm = "";
+          st.sweepDryRun = null;
+          render();
+        },
+      },
+      ...assets.map((a) => makeEl("option", { value: a, selected: st.sweepAsset === a ? true : null, text: a.toUpperCase() }))
+    );
+    assetSel.value = st.sweepAsset;
+    const blocked = Boolean(ui.capabilities && ui.capabilities.mainnetBlocked === true);
+
+    const toInp = makeEl("input", {
+      id: `sol-offer-sweep-to-${o.offer}`,
+      class: "sol-input",
+      type: "text",
+      name: "offer_sweep_to",
+      value: st.sweepTo,
+      placeholder: "Your own Solana wallet address (Base58)",
+      autocomplete: "off",
+      spellcheck: "false",
+      oninput: (ev) => {
+        st.sweepTo = ev.target.value;
+        st.sweepDryRun = null;
+        const prevEl = byId(`sol-offer-sweep-preview-${o.offer}`);
+        if (prevEl && typeof prevEl.remove === "function") prevEl.remove();
+        const expNow = expectedOfferSweepConfirm(st.sweepAsset, st.sweepTo);
+        const expEl = byId(`sol-offer-sweep-expected-${o.offer}`);
+        if (expEl) expEl.textContent = expNow || "Enter destination Solana address above";
+        const btn = byId(`sol-offer-sweep-send-${o.offer}`);
+        if (btn) {
+          const dis = st.busy || blocked || o.key_ready === false || !expNow || st.sweepConfirm.trim() !== expNow;
+          btn.disabled = dis;
+          if (dis) btn.setAttribute("disabled", "");
+          else btn.removeAttribute("disabled");
+        }
+      },
+    });
+    toInp.value = st.sweepTo;
+
+    const expected = expectedOfferSweepConfirm(st.sweepAsset, st.sweepTo);
+    const matched = Boolean(expected) && st.sweepConfirm.trim() === expected;
+    const confirmInp = makeEl("input", {
+      id: `sol-offer-sweep-confirm-${o.offer}`,
+      class: "sol-input",
+      type: "text",
+      name: "offer_sweep_confirm",
+      value: st.sweepConfirm,
+      placeholder: expected || "Enter destination address above first",
+      oninput: (ev) => {
+        st.sweepConfirm = ev.target.value;
+        const expNow = expectedOfferSweepConfirm(st.sweepAsset, st.sweepTo);
+        const btn = byId(`sol-offer-sweep-send-${o.offer}`);
+        if (btn) {
+          const dis = st.busy || blocked || o.key_ready === false || !expNow || st.sweepConfirm.trim() !== expNow;
+          btn.disabled = dis;
+          if (dis) btn.setAttribute("disabled", "");
+          else btn.removeAttribute("disabled");
+        }
+      },
+    });
+    confirmInp.value = st.sweepConfirm;
+
+    const dr = st.sweepDryRun && st.sweepDryRun.result;
+    const previewBox = dr
+      ? makeEl(
+          "div",
+          { id: `sol-offer-sweep-preview-${o.offer}`, class: "sol-review-box", role: "status" },
+          offerFacts([
+            ["From", dr.from || o.bob_sol, true],
+            ["To", dr.to || st.sweepTo.trim(), true],
+            dr.asset === "sol"
+              ? ["Sweep amount", formatLamportsSol(dr.sweepLamports || "0"), false]
+              : [`Sweep amount (${dr.symbol || String(dr.asset || "").toUpperCase()})`, String(dr.amount || dr.amountUnits || "0"), false],
+            ["Network fee", formatLamportsSol(dr.feeLamports || "0"), false],
+          ])
+        )
+      : null;
+
+    return makeEl(
+      "details",
+      {
+        class: "sol-adv",
+        id: `sol-offer-sweep-${o.offer}`,
+        open: st.sweepOpen || Boolean(st.sweepDryRun || st.sweepMsg || st.sweepOk) ? true : null,
+        ontoggle: (ev) => {
+          st.sweepOpen = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Rescue coins sent to this offer address" }),
+      String(o.asset || "").toUpperCase() === "USDC"
+        ? makeEl("p", { class: "plain dim", text: "Sweep USDC first, then sweep SOL." })
+        : null,
+      makeEl(
+        "div",
+        { class: "sol-form-grid" },
+        makeEl("div", { class: "sol-field" }, makeEl("label", { for: `sol-offer-sweep-asset-${o.offer}`, text: "Coin to sweep" }), assetSel),
+        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: `sol-offer-sweep-to-${o.offer}`, text: "Destination Solana address" }), toInp)
+      ),
+      makeEl(
+        "div",
+        { class: "sol-btn-row" },
+        makeEl("button", {
+          id: `sol-offer-sweep-check-${o.offer}`,
+          type: "button",
+          class: "btn ghost sm",
+          disabled: st.busy || blocked || o.key_ready === false ? true : null,
+          onclick: () => onOfferSweep(o, false),
+          text: "Check sweep first (nothing is sent)",
+        })
+      ),
+      previewBox,
+      makeEl(
+        "div",
+        { class: "sol-send-guard" },
+        makeEl("div", { class: "sol-kv-k", text: "Type this exact phrase to send the sweep" }),
+        makeEl("div", { id: `sol-offer-sweep-expected-${o.offer}`, class: "sol-confirm-expected", text: expected || "Enter destination Solana address above" }),
+        makeEl("div", { class: "sol-field" }, makeEl("label", { for: `sol-offer-sweep-confirm-${o.offer}`, text: "Type exact confirmation phrase above" }), confirmInp),
+        makeEl(
+          "div",
+          { class: "sol-btn-row" },
+          makeEl("button", {
+            id: `sol-offer-sweep-send-${o.offer}`,
+            type: "button",
+            class: "sol-btn-danger",
+            disabled: st.busy || blocked || o.key_ready === false || !matched ? true : null,
+            onclick: () => onOfferSweep(o, true),
+            text: "Sweep now",
+          })
+        )
+      ),
+      st.sweepOk ? makeEl("p", { class: "plain", role: "status", text: st.sweepOk }) : null,
+      st.sweepMsg ? makeEl("p", { class: "attn", role: "alert", text: st.sweepMsg }) : null
+    );
+  }
+
   function renderOfferCard(o) {
     const st = offerState(o.offer);
     const p = o.posted;
@@ -2234,6 +2662,7 @@
       offerKeyBox(o),
       renderOfferBoard(o),
       renderOfferSwap(o),
+      renderOfferSweep(o),
       st.busy ? makeEl("p", { class: "plain dim", role: "status", text: "Working…" }) : null
     );
   }

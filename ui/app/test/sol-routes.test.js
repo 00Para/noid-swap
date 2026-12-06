@@ -108,6 +108,24 @@ function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode }
   if (process.platform !== "win32") fs.chmodSync(walletPath, 0o600);
 
   const execFileFn = (_bin, args, _opts, cb) => {
+    if (args.includes("balance")) {
+      const addr = args[args.indexOf("--address") + 1];
+      const asset = args[args.indexOf("--asset") + 1];
+      cb(
+        null,
+        JSON.stringify({
+          cluster: "devnet",
+          address: addr,
+          solLamports: "12029130",
+          sol: "0.01202913",
+          commitment: "finalized",
+          warnings: [],
+          ...(asset === "usdc" ? { token: { asset: "usdc", symbol: "USDC", exists: true, amountUnits: "25000000", amount: "25", isFrozen: false } } : {}),
+        }) + "\n",
+        ""
+      );
+      return;
+    }
     if (args.includes("keygen")) {
       cb(null, JSON.stringify({ address: TEST_ALICE_SOL, seedHex: HEX64_A }) + "\n", "");
       return;
@@ -724,4 +742,47 @@ test("0.4.1 safety: POST /api/sol/swaps/sweep enforces allowlist, secret rejecti
   assert.equal(noConf.status, 400);
   assert.equal(noConf.body.code, "CONFIRM_REQUIRED");
   assert.match(noConf.body.expectedConfirm, /^SWEEP SOL TO /);
+});
+
+test("0.4.1 polish: GET /api/sol/swaps/:id/bundle and POST /api/sol/swaps/balance enforce allowlists, auth, and fail-closed guards", async (t) => {
+  const app = await startTestServer(t);
+  const aliceSw = JSON.parse(fs.readFileSync(path.join(app.solDir, "alice1.sol.json"), "utf8"));
+  const pubBundle = { ...aliceSw.public, opening_hex: "bb".repeat(699) };
+  fs.writeFileSync(path.join(app.solDir, "alice1.bundle.json"), JSON.stringify(pubBundle, null, 2), "utf8");
+
+  // GET /api/sol/swaps/alice1/bundle returns bundleText + filename with CSP headers
+  const bRes = await reqJson(app, "GET", "/api/sol/swaps/alice1/bundle");
+  assert.equal(bRes.status, 200);
+  assert.equal(bRes.body.ok, true);
+  assert.equal(bRes.body.id, "alice1");
+  assert.equal(bRes.body.filename, "alice1.bundle.json");
+  assert.equal(JSON.parse(bRes.body.bundleText).opening_hex, "bb".repeat(699));
+  assert.ok(bRes.headers.get("content-security-policy"));
+
+  // GET /api/sol/swaps/bob1/bundle refused (400: Bob has no bundle)
+  const bobBundle = await reqJson(app, "GET", "/api/sol/swaps/bob1/bundle");
+  assert.equal(bobBundle.status, 400);
+
+  // Unauthenticated bundle GET refused (401)
+  const unauthBundle = await reqJson(app, "GET", "/api/sol/swaps/alice1/bundle", { token: "" });
+  assert.equal(unauthBundle.status, 401);
+
+  // POST /api/sol/swaps/balance works and returns formatted balance
+  const balOk = await reqJson(app, "POST", "/api/sol/swaps/balance", {
+    body: { id: "alice1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+  });
+  assert.equal(balOk.status, 200);
+  assert.equal(balOk.body.ok, true);
+  assert.equal(balOk.body.id, "alice1");
+  assert.equal(balOk.body.balance.solLamports, "12029130");
+
+  // POST /api/sol/swaps/balance rejects unknown field and secret field
+  const balUnknown = await reqJson(app, "POST", "/api/sol/swaps/balance", {
+    body: { id: "alice1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true, extra: 1 },
+  });
+  assert.equal(balUnknown.status, 400);
+  const balSecret = await reqJson(app, "POST", "/api/sol/swaps/balance", {
+    body: { id: "alice1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true, passphrase: "bad" },
+  });
+  assert.equal(balSecret.status, 400);
 });

@@ -2412,6 +2412,148 @@ async function runSolStatus(params, deps = {}) {
   };
 }
 
+async function runSolBalance(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+
+  const address =
+    swap.hasSolKey && swap.solKeyPubkey
+      ? swap.solKeyPubkey
+      : swap.role === "alice"
+        ? swap.aliceReceiver
+        : swap.bobSender;
+  if (typeof address !== "string" || !address) {
+    throw solError(`Swap "${swap.id}" has no Solana address to check`, { status: 400 });
+  }
+  try {
+    solInvitation.decodePubkey(address);
+  } catch (e) {
+    throw solError(`Invalid swap Solana address: ${e.message}`, { status: 400 });
+  }
+
+  const requestedAsset =
+    params.asset !== undefined && params.asset !== null && params.asset !== ""
+      ? resolveSolPolicy({ profile: swap.profile, asset: params.asset, programId: swap.programId }).asset
+      : swap.asset;
+
+  const { args: rpcArgs, urls } = buildLiveRpcFlags({
+    profile: swap.profile,
+    rpc: params.rpc,
+    rpc2: params.rpc2,
+    allowSingleRpc: params.allowSingleRpc,
+    allowPlainHttp: params.allowPlainHttp,
+    genesisHash: params.genesisHash,
+    commitment: params.commitment,
+  });
+
+  const args = [tools.liveJsPath, "balance", "--address", address, "--asset", requestedAsset, ...rpcArgs];
+
+  const res = await execTool(tools.nodePath, args, { toolKind: "liveJs", cwd: path.dirname(swapPath) }, deps);
+  const parsed = parseJsonToolOutput(res, "live.js balance", { urls });
+  if (Array.isArray(parsed.warnings)) {
+    parsed.warnings = parsed.warnings.map((w) => scrubUrlCreds(w, { urls }));
+  }
+  const cleanBalance = secrets.redactDeep(parsed);
+  if (secrets.hasSecretField(cleanBalance)) {
+    throw solError("Internal guard: secret field leaked from balance output", { status: 500 });
+  }
+  return {
+    ok: true,
+    id: swap.id,
+    address,
+    asset: requestedAsset,
+    balance: cleanBalance,
+  };
+}
+
+const MAX_BUNDLE_FILE_BYTES = 65536;
+
+/**
+ * Read Alice's public `<stem>.bundle.json` inside `solDir` for handoff to Bob.
+ * Strictly validates containment, refuses symlinks/non-regular files/> 64 KiB,
+ * parses JSON, and rejects any file carrying secret/sealed fields.
+ */
+function readSolBundle(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  if (swap.role !== "alice") {
+    throw solError("Only Alice's swap has a public .bundle.json file for a partner", { status: 400 });
+  }
+  const realDir = path.dirname(swapPath);
+  const stem = path.basename(swapPath, ".sol.json");
+  const bundlePath = containSiblingFile(realDir, stem, ".bundle.json", fsMod);
+
+  let st;
+  try {
+    st = fsMod.lstatSync(bundlePath);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      throw solError(`Bundle file not found: ${stem}.bundle.json`, { status: 404 });
+    }
+    throw solError(`Unable to inspect bundle file: ${stem}.bundle.json`, { status: 400 });
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw solError("Refusing symlink or non-regular bundle file", { status: 400 });
+  }
+  if (st.size < 1 || st.size > MAX_BUNDLE_FILE_BYTES) {
+    throw solError("Bundle file exceeds maximum allowed size (64 KiB) or is empty", { status: 400 });
+  }
+  const realBundle = fsMod.realpathSync(bundlePath);
+  if (path.dirname(realBundle) !== realDir) {
+    throw solError("Resolved bundle path escapes solDir", { status: 400 });
+  }
+
+  const rawText = fsMod.readFileSync(realBundle, "utf8");
+  if (Buffer.byteLength(rawText, "utf8") < 1 || Buffer.byteLength(rawText, "utf8") > MAX_BUNDLE_FILE_BYTES) {
+    throw solError("Bundle file exceeds maximum allowed size (64 KiB) or is empty", { status: 400 });
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw solError(`Invalid JSON in bundle file ${stem}.bundle.json`, { status: 400 });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw solError("Bundle file root must be a JSON object", { status: 400 });
+  }
+  if (parsed.opening_hex !== undefined && (typeof parsed.opening_hex !== "string" || !/^[0-9a-fA-F]+$/.test(parsed.opening_hex))) {
+    throw solError("Bundle opening_hex must be a hex string", { status: 400 });
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "sol_key")) {
+    throw solError("Refusing bundle file containing sol_key", { status: 400 });
+  }
+  // `opening_hex` is the public Parano1d contract opening required by `swap-cli sol new-bob`;
+  // every other field at every depth must be strictly secret-free under `secrets.hasSecretField`.
+  const { opening_hex: _pubOpening, ...restForSecretCheck } = parsed;
+  void _pubOpening;
+  if (secrets.hasSecretField(restForSecretCheck)) {
+    throw solError("Refusing bundle file containing secret or sealed fields", { status: 400 });
+  }
+  if (parsed.hashlock !== undefined && parsed.hashlock !== swap.hashlock) {
+    throw solError("Bundle hashlock does not match swap file", { status: 400 });
+  }
+  if (parsed.contract_root !== undefined && parsed.contract_root !== swap.contractRoot) {
+    throw solError("Bundle contract_root does not match swap file", { status: 400 });
+  }
+  const cleanRest = secrets.redactDeep(restForSecretCheck);
+  if (secrets.hasSecretField(cleanRest)) {
+    throw solError("Internal guard: secret field detected in bundle export", { status: 500 });
+  }
+  const safeBundle = parsed.opening_hex !== undefined ? { ...cleanRest, opening_hex: parsed.opening_hex } : cleanRest;
+  const bundleText = JSON.stringify(safeBundle, null, 2);
+  return {
+    ok: true,
+    id: swap.id,
+    filename: `${stem}.bundle.json`,
+    bundleText,
+  };
+}
+
 async function runSolCheckProgram(params, deps = {}) {
   const tools = resolveToolPaths(deps);
   const profile = params.profile || "sol-devnet";
@@ -3494,6 +3636,142 @@ async function runSolSweep(params, deps = {}) {
   };
 }
 
+/**
+ * Rescue-sweep SOL or allowlisted SPL token (USDC/USDT) out of a standalone sealed Solana key
+ * file (`sol-key.json`) using `swap-cli sol solkey emit --swap <keyFile>` piped into
+ * `live.js sweep --key-stdin`, with passphrase derived for `swapId` (e.g. `offer-<id12>`).
+ * Defaults to dry-run (`send !== true`); `send: true` requires exact `expectedSweepConfirmText`.
+ */
+async function runSolKeyFileSweep(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const keyFile = params.keyFile;
+  if (
+    typeof keyFile !== "string" ||
+    !path.isAbsolute(keyFile) ||
+    keyFile.includes("\0") ||
+    path.basename(keyFile) !== OFFER_KEY_FILE
+  ) {
+    throw solError("Key file must be an absolute path to a sealed Solana key file", { status: 400 });
+  }
+  const keyDir = assertPlainDirectory(path.dirname(keyFile), "keyDir", fsMod);
+  const candidate = path.join(keyDir, OFFER_KEY_FILE);
+  let st;
+  try {
+    st = fsMod.lstatSync(candidate);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      throw solError("Sealed Solana key file not found", { status: 404 });
+    }
+    throw solError("Unable to inspect sealed Solana key file", { status: 400 });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size < 1 || st.size > 65536) {
+    throw solError("Refusing symlink, non-regular, empty, or oversized Solana key file", { status: 400 });
+  }
+  const realKeyFile = fsMod.realpathSync(candidate);
+  if (path.dirname(realKeyFile) !== keyDir) {
+    throw solError("Resolved Solana key file escapes its directory", { status: 400 });
+  }
+
+  const swapId = normalizeSwapFilename(params.swapId).slice(0, -".sol.json".length);
+  const profile = params.profile || "sol-mainnet";
+  const meta = profileMeta(profile);
+  assertMainnetFailClosed(meta.profile);
+
+  const asset = String(params.asset || "sol").trim().toLowerCase();
+  if (!SOL_ASSETS.includes(asset)) {
+    throw solError(`Unsupported sweep asset "${stripControlChars(params.asset)}" (expected sol, usdc, or usdt)`, { status: 400 });
+  }
+  const programId = params.programId || solInvitation.SOL_PINNED_PROGRAMS[meta.network];
+  const policy = resolveSolPolicy({ profile: meta.profile, asset, programId });
+  const pubkey = params.pubkey ? validateSolPartyPubkey(params.pubkey, "pubkey", policy) : null;
+  const to = validateSolPartyPubkey(params.to, "to", policy);
+  if (pubkey && to === pubkey) {
+    throw solError("Destination Solana address must be different from the key's own Solana address", { status: 400 });
+  }
+
+  const send = params.send === true;
+  const expectedConfirm = expectedSweepConfirmText({ profile: meta.profile, asset }, { asset, to });
+  if (send) {
+    const typed = typeof params.typedConfirm === "string" ? params.typedConfirm.trim() : "";
+    if (typed !== expectedConfirm) {
+      throw solError(`Typed confirmation mismatch. Expected exact text: ${expectedConfirm}`, {
+        status: 400,
+        code: "CONFIRM_REQUIRED",
+        expectedConfirm,
+      });
+    }
+  }
+
+  const useMainnetDefaults =
+    isMainnetLike(meta.profile) &&
+    (params.rpc === undefined || params.rpc === null || params.rpc === "") &&
+    (params.rpc2 === undefined || params.rpc2 === null || params.rpc2 === "");
+  const { args: rpcArgs, urls } = buildLiveRpcFlags({
+    profile: meta.profile,
+    rpc: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[0] : params.rpc,
+    rpc2: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[1] : params.rpc2,
+    allowSingleRpc: params.allowSingleRpc,
+    allowPlainHttp: params.allowPlainHttp,
+    genesisHash: params.genesisHash,
+    commitment: params.commitment,
+  });
+
+  const liveArgs = ["sweep", "--to", to, "--asset", asset, "--key-stdin", ...rpcArgs];
+  if (!isMainnetLike(meta.profile) && (params.allowPlainHttp === true || urls.some((u) => u.toLowerCase().startsWith("http://")))) {
+    liveArgs.push("--allow-plain-http");
+  }
+  if (params.closeAta === false) liveArgs.push("--no-close-ata");
+  if (params.forceSolWithTokens === true) liveArgs.push("--force-sol-with-tokens");
+  if (params.maxPriorityFee !== undefined && params.maxPriorityFee !== null) {
+    const s = String(params.maxPriorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("max_priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--max-priority-fee", s);
+  }
+  if (params.priorityFee !== undefined && params.priorityFee !== null) {
+    const s = String(params.priorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--priority-fee", s);
+  }
+  if (send) liveArgs.push("--send");
+
+  if (typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(keyDir, { swapId, action: "offer_sweep", send });
+  }
+
+  const passphrase = await resolvePassphrase(deps, { swapId, swapPath: realKeyFile, role: "bob", action: "offer_sweep" });
+  const scrubOpts = { urls, secrets: [passphrase] };
+
+  const { emitRes, liveRes } = await runKeyPipedLiveCommand({
+    tools,
+    swapPath: realKeyFile,
+    passphrase,
+    liveArgs,
+    noidSwapHome: deps.noidSwapHome,
+    deps,
+  });
+
+  checkKeyPipedResults({ emitRes, liveRes, action: "sweep", send, scrubOpts });
+  const parsed = parseJsonToolOutput(liveRes, "live.js sweep", scrubOpts);
+
+  return {
+    ok: true,
+    swapId,
+    pubkey,
+    action: "sweep",
+    asset,
+    to,
+    dryRun: !send,
+    send,
+    expectedConfirm,
+    result: secrets.redactDeep(parsed),
+  };
+}
+
 function createSolOps(deps = {}) {
   const solDir = deps.solDir;
   const withSolDir = (p = {}) => ({ ...p, solDir: p.solDir || solDir });
@@ -3505,6 +3783,7 @@ function createSolOps(deps = {}) {
     scrubUrlCreds,
     stripControlChars,
     readSolSwapPublic: (filePath) => readSolSwapPublic(filePath, { fs: deps.fs }),
+    readSolBundle: (params) => readSolBundle(withSolDir(params), deps),
     parseDecimalToUnits,
     formatUnits,
     issuerFreezeWarning,
@@ -3527,10 +3806,12 @@ function createSolOps(deps = {}) {
     runSolSelftest: (params) => runSolSelftest(withSolDir(params), deps),
     runSolTick: (params) => runSolTick(withSolDir(params), deps),
     runSolStatus: (params) => runSolStatus(withSolDir(params), deps),
+    runSolBalance: (params) => runSolBalance(withSolDir(params), deps),
     runSolCheckProgram: (params) => runSolCheckProgram(params, deps),
     runSolClaimNoid: (params) => runSolClaimNoid(withSolDir(params), deps),
     runSolHtlcAction: (params) => runSolHtlcAction(withSolDir(params), deps),
     runSolSweep: (params) => runSolSweep(withSolDir(params), deps),
+    runSolKeyFileSweep: (params) => runSolKeyFileSweep(params, deps),
   };
 }
 
@@ -3552,6 +3833,7 @@ module.exports = {
   scrubUrlCreds,
   stripControlChars,
   readSolSwapPublic,
+  readSolBundle,
   parseDecimalToUnits,
   formatUnits,
   issuerFreezeWarning,
@@ -3581,10 +3863,12 @@ module.exports = {
   runSolSelftest,
   runSolTick,
   runSolStatus,
+  runSolBalance,
   runSolCheckProgram,
   runSolClaimNoid,
   runSolHtlcAction,
   runSolSweep,
+  runSolKeyFileSweep,
 
   // Process helpers (exported for unit tests)
   runSpawnCaptured,

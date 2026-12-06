@@ -1,6 +1,6 @@
 # Repository Surface Area: Live Mainnet vs. Experimental
 
-This document draws a hard boundary between the code shipped for live NOID <-> ETH / USDT / USDC swaps and prototype/legacy components kept in the repository.
+This document draws a hard boundary between the code shipped for live NOID <-> ETH / USDT / USDC and NOID <-> SOL / USDC swaps and prototype/legacy components kept in the repository.
 
 ## 1. Live Mainnet Swap Surface
 
@@ -8,6 +8,7 @@ This document draws a hard boundary between the code shipped for live NOID <-> E
 |---|---|
 | `eth/contracts/HTLCPoseidonV2.sol`, `eth/contracts/Poseidon2b.sol` | Mainnet Ethereum HTLC verifying `Addr(s)` via stack-only Yul Poseidon2b (no admin keys, no `addrOf` view, pinned runtime code hash). |
 | `eth/contracts/HTLCPoseidonERC20.sol`, `eth/scripts/deploy-erc20.js` | Immutable ERC-20 Poseidon2b HTLC for USDT & USDC (`v0.3.0+`, per-chain allowlist, no admin keys, Glamsterdam claim gas floor `1,050,000`, recommended `1,250,000`, pinned runtime code hash `0xb9237752…d624`). Deployed, pinned, and Sourcify `exact_match`-verified on Ethereum mainnet (`0x921f6A054D99cAf681D74Ca1508476B914F98507`, block `26,537,894`) and Sepolia (`0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`). |
+| `sol/program/`, `sol/scripts/live.js`, `sol/src/` | Immutable Solana mainnet HTLC program (`28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW`, upgrade authority revoked, ELF pinned across dual RPCs) for Native SOL and allowlisted SPL USDC (`v0.4.0+`), plus dual-RPC transaction, balance, and sweep helper packaged alongside `swap-cli` in desktop builds. |
 | `parano1d/contracts/htlc.pruv`, `parano1d/harness/` | Parano1d contract definition, opening builder, and prover/verifier harness. |
 | `swap-cli/` | Core swap state machine, watchers, wallet/key sealing and claims. |
 | `eth/scripts/live.js`, `eth/scripts/bounded-send.js`, `eth/scripts/poseidon/poseidon2b.js` | Ethereum transaction helper packaged alongside `swap-cli` in desktop builds. |

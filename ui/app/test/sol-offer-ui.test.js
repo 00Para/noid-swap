@@ -55,6 +55,26 @@ function fakeServer(over = {}) {
       st.caps.swaps = [swap]; // as the real list has it once the file is made
       return ok({ swap });
     },
+    "POST /api/sol/offer/sweep": (u, body) => {
+      record("sweep", body);
+      return ok({
+        offer: body.offer,
+        asset: body.asset,
+        to: body.to,
+        dryRun: !body.send,
+        send: Boolean(body.send),
+        result: {
+          ok: true,
+          asset: body.asset,
+          symbol: String(body.asset || "sol").toUpperCase(),
+          from: BOB_SOL,
+          to: body.to,
+          sweepLamports: "12029130",
+          feeLamports: "5100",
+          sent: Boolean(body.send),
+        },
+      });
+    },
   };
   return { st, routes };
 }
@@ -301,6 +321,38 @@ test("no word of Bitcoin on the offer screen or in its code, and the code makes 
   assert.ok(block.length > 5000);
   assert.doesNotMatch(block, /bitcoin|btc|sats|signet/i);
   const urls = [...block.matchAll(/apiJson\("(?:GET|POST)",\s*"([^"]+)"/g)].map((m) => m[1]).sort();
-  assert.deepEqual(urls, ["/api/settings", "/api/sol/offer/post", "/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/status", "/api/sol/offers", "/api/sol/swaps/create"]);
+  assert.deepEqual(urls, ["/api/settings", "/api/sol/offer/post", "/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/status", "/api/sol/offer/sweep", "/api/sol/offers", "/api/sol/swaps/create"]);
   assert.doesNotMatch(block, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b/);
+});
+
+test("offer card includes collapsible rescue sweep with dry-run preview, formatted SOL, typed confirm, and live send", async () => {
+  const DEST = "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW";
+  const { page, srv } = await openOffer();
+  await fill(page);
+  await prepare(page);
+  const det = page.byId(`sol-offer-sweep-${ID}`);
+  assert.ok(det, "collapsible rescue sweep details exists on offer card");
+  assert.match(textOf(det), /Rescue coins sent to this offer address/);
+  const sendBtn = page.byId(`sol-offer-sweep-send-${ID}`);
+  assert.equal(sendBtn.disabled, true);
+
+  await type(page, `sol-offer-sweep-to-${ID}`, DEST);
+  const exp = `SWEEP SOL TO ${DEST.slice(0, 6)}...${DEST.slice(-6)} ON MAINNET`;
+  assert.equal(textOf(page.byId(`sol-offer-sweep-expected-${ID}`)), exp);
+
+  await page.byId(`sol-offer-sweep-check-${ID}`).click();
+  await page.flush();
+  const dryCall = srv.st.calls.filter((c) => c[0] === "sweep").at(-1);
+  assert.equal(dryCall[1].offer, ID);
+  assert.equal(dryCall[1].to, DEST);
+  assert.equal(dryCall[1].send, false);
+  assert.match(textOf(page.byId(`sol-offer-sweep-preview-${ID}`)), /0\.01202913 SOL \(12029130 lamports\)/);
+
+  await type(page, `sol-offer-sweep-confirm-${ID}`, exp);
+  assert.equal(page.byId(`sol-offer-sweep-send-${ID}`).disabled, false);
+  await page.byId(`sol-offer-sweep-send-${ID}`).click();
+  await page.flush();
+  const liveCall = srv.st.calls.filter((c) => c[0] === "sweep").at(-1);
+  assert.equal(liveCall[1].send, true);
+  assert.equal(liveCall[1].typed_confirm, exp);
 });
