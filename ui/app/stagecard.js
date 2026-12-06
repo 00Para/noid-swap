@@ -16,6 +16,14 @@
 
   const PROGRESS = ["Set up", "Check", "Approve", "Deposit", "Swap", "Done"];
   const STAGE_AT = { setup: 0, check: 1, approve: 2, deposit: 3, swap: 4, settled: 5, done: 5, refund: 5, abort: 5 };
+  const MILESTONES = Object.freeze([
+    Object.freeze({ num: 1, id: "setup", label: "Setup & Verify" }),
+    Object.freeze({ num: 2, id: "fund", label: "Fund & Lock" }),
+    Object.freeze({ num: 3, id: "finalize", label: "Finalize & Reveal" }),
+    Object.freeze({ num: 4, id: "claim", label: "Claim & Sweep" }),
+  ]);
+  const finSeen = new Map(); // in-session finality observation baseline per swap+phase (display only)
+  let lastFinCtx = null; // { swapId, role, payload, phase } for 1 Hz progress refresh in tick()
 
   // the phases of each role by what the card says of them
   const PHASES = {
@@ -944,13 +952,177 @@
     return p;
   }
 
-  /** Once a second, from the page's clock: only the age in the foot, so that it never shows a reading as younger than it is. */
+  /** Once a second, from the page's clock: updates the age in the foot and any live finality progress bar on the card. */
   function tick(view) {
     if (typeof document === "undefined" || !view) return;
     const foot = document.querySelector(".sc-foot");
     const n = foot ? foot.querySelector(".right") : null;
     const t = view.status !== "no-data" && view.header && view.header.tick;
     if (n && t && Number.isFinite(t.age_s)) n.textContent = readText(t.age_s);
+    const finBox = document.querySelector(".pg-fin");
+    if (finBox && lastFinCtx && view.status !== "no-data") {
+      const now = typeof H.nowS === "function" ? H.nowS() : Math.floor(Date.now() / 1000);
+      const fin = finalityProgress(lastFinCtx.payload, view, lastFinCtx.role, now);
+      if (fin) {
+        const bar = finBox.querySelector(".pg-finbar");
+        const det = finBox.querySelector(".pg-fin-detail");
+        if (bar) {
+          bar.setAttribute("value", String(fin.value));
+          bar.setAttribute("max", String(fin.max));
+          bar.setAttribute("aria-label", `${fin.label}: ${fin.detail}`);
+        }
+        if (det) det.textContent = fin.detail;
+      }
+    }
+  }
+
+  /** Maps the card's stage and engine phase to the unified 4-step milestone index (0..3 active, 4 all complete). */
+  function milestoneIndex(m) {
+    if (!m) return 0;
+    if (m.kind === "done" || m.kind === "refund" || m.kind === "abort") return 4;
+    if (m.stage < 0) return 0;
+    if (m.stage <= STAGE_AT.approve) return 0;
+    if (m.stage === STAGE_AT.deposit) return 1;
+    const ph = m.view && m.view.phase && typeof m.view.phase.id === "string" ? m.view.phase.id : null;
+    if (ph === "created" || ph === "received" || ph === "funding_submitted") return 1;
+    if (ph === "funded" || ph === "funding_final" || ph === "lock_submitted" || ph === "lock_seen" || ph === "lock_final" || ph === "locked" || ph === "reveal_submitted") return 2;
+    if (ph === "revealed" || ph === "secret_seen" || ph === "claim_submitted" || ph === "claim_included" || ph === "refund_submitted" || ph === "refund_included" || ph === "refund_mined") return 3;
+    if (m.stage >= STAGE_AT.done) return m.sweepPending === true ? 3 : 4;
+    return 2;
+  }
+
+  function stepper(m) {
+    const idx = milestoneIndex(m);
+    const wrap = H.el("div", { class: "sc-stepper", role: "list", "aria-label": "Swap milestones" });
+    MILESTONES.forEach((step, i) => {
+      const state = i < idx ? "is-done" : i === idx ? "is-now" : "is-todo";
+      wrap.appendChild(
+        H.el(
+          "div",
+          { class: `sc-step ${state}`, role: "listitem", dataset: { step: String(step.num), milestone: step.id } },
+          H.el("span", { class: "sc-step-num", "aria-hidden": "true", text: state === "is-done" ? "✓" : String(step.num) }),
+          H.el("span", { class: "sc-step-lbl", text: `${step.num}. ${step.label}` }),
+          H.el("span", { class: "sr-only", text: state === "is-done" ? " (done)" : state === "is-now" ? " (current)" : " (upcoming)" })
+        )
+      );
+    });
+    return wrap;
+  }
+
+  const finInt = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : null);
+  const finGroup = (n) => (typeof n === "number" && Number.isFinite(n) ? n.toLocaleString("en-US") : String(n));
+  const finEta = (sec) => {
+    if (!Number.isFinite(sec) || sec <= 0) return "Finalizing now…";
+    if (sec < 60) return "< 1 min left";
+    return `~${Math.ceil(sec / 60)} min left`;
+  };
+
+  /**
+   * Computes live finality progress data for `<progress class="pg-finbar">` during NOID `funded` and ETH/EVM `lock_seen`.
+   * Display only: never decides finality or enables any action.
+   */
+  function finalityProgress(payload, view, role, now) {
+    const r = role === "bob" ? "bob" : "alice";
+    const tickObj = payload && payload.roles && payload.roles[r] && payload.roles[r].tick ? payload.roles[r].tick : null;
+    const phase = (view && view.phase && typeof view.phase.id === "string" ? view.phase.id : null) || (tickObj && typeof tickObj.phase_after === "string" ? tickObj.phase_after : null);
+    if (phase !== "funded" && phase !== "lock_seen") return null;
+    const swapId = (H && H.state && H.state.swap) || (payload && payload.program && payload.program.swap) || "swap";
+    const key = `${swapId}|${phase}`;
+    const nowS = Number.isFinite(now) ? now : Math.floor(Date.now() / 1000);
+
+    if (phase === "funded") {
+      const noid = (tickObj && tickObj.noid) || {};
+      const hdrNoid = view && view.header && view.header.noid ? view.header.noid : null;
+      const tip = finInt(hdrNoid && hdrNoid.tip_estimate !== null && hdrNoid.tip_estimate !== undefined ? hdrNoid.tip_estimate : noid.tip);
+      if (tip === null) return null;
+      const totalBlocks = finInt(noid.b_final) && noid.b_final > 0 ? noid.b_final : 18;
+      let startHeight = finInt(noid.funding_height);
+      if (startHeight === null && noid.confirmed_tx) startHeight = finInt(noid.confirmed_tx.height);
+      if (startHeight === null && noid.instance) startHeight = finInt(noid.instance.funding_height ?? noid.instance.height);
+      if (startHeight === null && tickObj && Array.isArray(tickObj.events)) {
+        const ev = tickObj.events.find((e) => e && typeof e === "object" && (e.event === "noid_instance_seen" || e.event === "funding_seen"));
+        if (ev) startHeight = finInt(ev.height ?? ev.tip);
+      }
+      if (startHeight === null) {
+        const prev = finSeen.get(key);
+        if (prev && Number.isFinite(prev.startHeight)) startHeight = prev.startHeight;
+        else {
+          startHeight = tip;
+          finSeen.set(key, { startHeight, startAt: nowS });
+        }
+      }
+      const confirmed = Math.max(0, Math.min(totalBlocks, tip - startHeight));
+      const remaining = Math.max(0, totalBlocks - confirmed);
+      const blockSec = (V() && Number.isFinite(V().BLOCK_S) ? V().BLOCK_S : 30);
+      const eta = finEta(remaining * blockSec);
+      return {
+        kind: "noid",
+        label: "Parano1d finality",
+        value: confirmed,
+        max: totalBlocks,
+        detail: `${confirmed} / ${totalBlocks} blocks · ${eta}`,
+      };
+    }
+
+    // phase === "lock_seen" (Ethereum / EVM finality wait)
+    const eth = (tickObj && tickObj.eth) || {};
+    const hdrEth = view && view.header && view.header.eth ? view.header.eth : null;
+    const lockBlock = eth.lock ? finInt(eth.lock.block_number) : null;
+    const finalized = finInt(eth.finalized_block !== undefined && eth.finalized_block !== null ? eth.finalized_block : hdrEth && hdrEth.finalized);
+    const profKey = (view && view.header && view.header.profile) || (payload && payload.terms && payload.terms.profile) || null;
+    const lf = LF();
+    const finSec = lf && profKey && lf.PROFILES && lf.PROFILES[profKey] && Number.isFinite(lf.PROFILES[profKey].eth_finality_s) ? lf.PROFILES[profKey].eth_finality_s : 1140;
+    const blockSec = finSec <= 360 ? 3 : 12;
+
+    if (finalized !== null && lockBlock !== null && lockBlock > 0) {
+      const prev = finSeen.get(key);
+      let startFin = prev && Number.isFinite(prev.startFin) ? prev.startFin : null;
+      if (startFin === null) {
+        startFin = finalized;
+        finSeen.set(key, { startFin, startAt: nowS });
+      }
+      const nominalSpan = Math.max(1, Math.round(finSec / blockSec));
+      const span = Math.max(nominalSpan, lockBlock - startFin, lockBlock - finalized, 1);
+      const blocksLeft = Math.max(0, lockBlock - finalized);
+      const done = Math.max(0, Math.min(span, span - blocksLeft));
+      const pct = Math.max(0, Math.min(100, Math.round((done / span) * 100)));
+      const eta = finEta(Math.min(finSec, blocksLeft * blockSec));
+      return {
+        kind: "eth",
+        label: "Ethereum finality",
+        value: done,
+        max: span,
+        detail: `Finalized block ${finGroup(finalized)} / ${finGroup(lockBlock)} · ~${pct}% · ${eta}`,
+      };
+    }
+
+    // Fallback when block numbers are absent: elapsed finality time against the profile finality window.
+    const prev = finSeen.get(key);
+    let startAt = prev && Number.isFinite(prev.startAt) ? prev.startAt : null;
+    if (startAt === null) {
+      startAt = finInt(eth.observed_at) ?? nowS;
+      finSeen.set(key, { startAt });
+    }
+    const elapsed = Math.max(0, nowS - startAt);
+    const pct = Math.max(0, Math.min(99, Math.round((elapsed / Math.max(1, finSec)) * 100)));
+    const eta = finEta(Math.max(0, finSec - elapsed));
+    return {
+      kind: "eth",
+      label: "Ethereum finality",
+      value: pct,
+      max: 100,
+      detail: `Finality progress: ~${pct}% · ${eta}`,
+    };
+  }
+
+  function finalityBar(fin) {
+    if (!fin) return null;
+    return H.el(
+      "div",
+      { class: `pg-fin pg-fin-${fin.kind}`, role: "status", "aria-label": fin.label },
+      H.el("div", { class: "pg-fin-head" }, H.el("span", { class: "pg-fin-label", text: fin.label }), H.el("span", { class: "pg-fin-detail", text: fin.detail })),
+      H.el("progress", { class: "pg-finbar", value: String(fin.value), max: String(fin.max), "aria-label": `${fin.label}: ${fin.detail}` })
+    );
   }
 
   function progress(m) {
@@ -1747,10 +1919,19 @@
       root.appendChild(wrap);
     }
     root.appendChild(progress(m));
+    root.appendChild(stepper(m));
     root.appendChild(H.el("h2", { class: "sc-head", id: "pg-headline" }, m.tone === "done" ? ic("check") : null, coinText(m.headline)));
     root.appendChild(H.el("p", { class: "sc-status" + (m.kind === "look" ? " look" : ""), role: "status" }, coinText(m.status), m.statusAddr ? [" ", H.addrWhole ? H.addrWhole(m.statusAddr.addr, m.statusAddr.label) : H.short(m.statusAddr.addr)] : null));
     const clk = clockLine(m);
     if (clk) root.appendChild(clk);
+    const finNow = typeof H.nowS === "function" ? H.nowS() : Math.floor(Date.now() / 1000);
+    const fin = m.kind !== "look" && payload ? finalityProgress(payload, m.view, m.role, finNow) : null;
+    if (fin) {
+      lastFinCtx = { swapId: (H && H.state && H.state.swap) || null, role: m.role, payload, phase: fin.kind };
+      root.appendChild(finalityBar(fin));
+    } else {
+      lastFinCtx = null;
+    }
     if (m.timesNote) {
       const lines = ["Parano1d blocks come about every 30 seconds; faster blocks bring it sooner.", m.timesNote === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : `Your ${m.asset || "ETH"}'s time is the other person's last moment to take it, plus Ethereum's finality (about 19 minutes) and one more minute.`];
       root.appendChild(H.el("details", { class: "deposit-details fact-fold times-fold" }, H.el("summary", { text: "How the times are counted" }), H.el("ul", { class: "fold-list" }, ...lines.map((t) => H.el("li", { text: t })))));
@@ -1894,5 +2075,8 @@
     stepName,
     tick,
     PROGRESS,
+    MILESTONES,
+    milestoneIndex,
+    finalityProgress,
   };
 })();

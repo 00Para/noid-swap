@@ -87,6 +87,191 @@
     }
   };
 
+  // ------------------------------------------------------------ subtle mutable Web Audio milestone chime
+  const CHIME_STORAGE_KEY = "no1d_chime_muted";
+  const CHIME_PHASES = new Set(["secret_seen", "sol_claimed", "done", "settled"]);
+  const chimeState = {
+    seededProgram: false,
+    prevSwaps: new Map(),
+    prevRun: new Map(),
+    mutedFallback: false,
+    ctx: null,
+  };
+
+  function isChimeMuted() {
+    try {
+      if (typeof window !== "undefined" && window.localStorage && typeof window.localStorage.getItem === "function") {
+        const v = window.localStorage.getItem(CHIME_STORAGE_KEY);
+        if (v !== null) return v === "1" || v === "true";
+      }
+    } catch {
+      /* storage unavailable */
+    }
+    return chimeState.mutedFallback;
+  }
+
+  function setChimeMuted(muted) {
+    const m = muted === true;
+    chimeState.mutedFallback = m;
+    try {
+      if (typeof window !== "undefined" && window.localStorage && typeof window.localStorage.setItem === "function") {
+        window.localStorage.setItem(CHIME_STORAGE_KEY, m ? "1" : "0");
+      }
+    } catch {
+      /* storage unavailable */
+    }
+    return m;
+  }
+
+  const SOL_ENDED_STATES = new Set(["settled", "refunded", "aborted", "lost", "done"]);
+  function solEntryNeedsYou(s) {
+    if (!s || typeof s !== "object" || typeof s.id !== "string" || !s.id) return false;
+    const st = typeof s.state === "string" ? s.state.toLowerCase() : "";
+    if (SOL_ENDED_STATES.has(st)) return false;
+    if (typeof s.needs_you === "boolean") return s.needs_you;
+    const sum = typeof s.summary === "string" ? s.summary.toLowerCase() : "";
+    return /\b(fund|lock|claim|refund|sweep|reveal|revealed|self-check|action|sign|approve)\b/.test(sum) && !/\bwait/.test(sum);
+  }
+
+  function scheduleChimeNotes(ctx) {
+    if (!ctx || isChimeMuted()) return false;
+    if (ctx.state && ctx.state !== "running") return false;
+    const t0 = typeof ctx.currentTime === "number" ? ctx.currentTime : 0;
+    const notes = [
+      { freq: 523.25, start: t0, dur: 0.09 },
+      { freq: 659.25, start: t0 + 0.085, dur: 0.095 },
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      if (osc.frequency && typeof osc.frequency.setValueAtTime === "function") osc.frequency.setValueAtTime(n.freq, n.start);
+      else if (osc.frequency) osc.frequency.value = n.freq;
+      if (gain.gain && typeof gain.gain.setValueAtTime === "function") {
+        gain.gain.setValueAtTime(0.0001, n.start);
+        if (typeof gain.gain.exponentialRampToValueAtTime === "function") {
+          gain.gain.exponentialRampToValueAtTime(0.06, n.start + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.0001, n.start + n.dur);
+        } else if (typeof gain.gain.linearRampToValueAtTime === "function") {
+          gain.gain.linearRampToValueAtTime(0.06, n.start + 0.015);
+          gain.gain.linearRampToValueAtTime(0.0001, n.start + n.dur);
+        }
+      }
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(n.start);
+      osc.stop(n.start + n.dur);
+    }
+    return true;
+  }
+
+  function playMilestoneChime() {
+    if (isChimeMuted()) return false;
+    try {
+      const AC = typeof window !== "undefined" ? window.AudioContext || window.webkitAudioContext : null;
+      if (typeof AC !== "function") return false;
+      if (!chimeState.ctx || chimeState.ctx.state === "closed") chimeState.ctx = new AC();
+      const ctx = chimeState.ctx;
+      if (ctx.state === "suspended") {
+        if (typeof ctx.resume === "function") {
+          const requestedAt = Date.now();
+          try {
+            const p = ctx.resume();
+            if (p && typeof p.then === "function") {
+              p.then(
+                () => {
+                  if (Date.now() - requestedAt <= 500 && ctx.state === "running" && !isChimeMuted()) {
+                    try {
+                      scheduleChimeNotes(ctx);
+                    } catch {
+                      /* ignore late audio failure */
+                    }
+                  }
+                },
+                () => {}
+              );
+            }
+          } catch {
+            /* autoplay blocked */
+          }
+        }
+        return false;
+      }
+      if (ctx.state && ctx.state !== "running") return false;
+      return scheduleChimeNotes(ctx);
+    } catch {
+      return false;
+    }
+  }
+
+  function observeProgramChime(prog) {
+    if (!prog || typeof prog !== "object") return false;
+    const next = new Map();
+    if (Array.isArray(prog.swaps)) {
+      for (const s of prog.swaps) {
+        if (!s || typeof s.swap !== "string") continue;
+        next.set(`eth:${s.swap}`, { needs_you: s.needs_you === true, phase: typeof s.phase === "string" ? s.phase : null });
+      }
+    }
+    if (Array.isArray(prog.sol_swaps)) {
+      for (const s of prog.sol_swaps) {
+        if (!s || typeof s.id !== "string") continue;
+        const st = typeof s.state === "string" ? s.state : null;
+        next.set(`sol:${s.id}`, { needs_you: solEntryNeedsYou(s), phase: st });
+      }
+    }
+    if (!chimeState.seededProgram) {
+      chimeState.prevSwaps = next;
+      chimeState.seededProgram = true;
+      return false;
+    }
+    let trigger = false;
+    for (const [k, cur] of next.entries()) {
+      const prev = chimeState.prevSwaps.get(k);
+      if (prev) {
+        if (!prev.needs_you && cur.needs_you) trigger = true;
+        if (cur.phase && cur.phase !== prev.phase && CHIME_PHASES.has(cur.phase)) trigger = true;
+      } else if (cur.needs_you || (cur.phase && CHIME_PHASES.has(cur.phase))) {
+        trigger = true;
+      }
+    }
+    chimeState.prevSwaps = next;
+    return trigger ? playMilestoneChime() : false;
+  }
+
+  function observeRunChime(swapKey, payload, role) {
+    if (!payload || typeof payload !== "object") return false;
+    const r = role === "bob" ? "bob" : "alice";
+    const tick = payload.roles && payload.roles[r] && payload.roles[r].tick ? payload.roles[r].tick : null;
+    const phase = tick && typeof tick.phase_after === "string" ? tick.phase_after : null;
+    const ap = payload.actions && payload.actions.autopilot && payload.actions.autopilot[r] ? payload.actions.autopilot[r] : null;
+    const needs = Boolean(ap && Array.isArray(ap.needs_you) && ap.needs_you.length > 0);
+    const key = String(swapKey || "run");
+    const prev = chimeState.prevRun.get(key);
+    chimeState.prevRun.set(key, { needs_you: needs, phase });
+    if (!prev) return false;
+    const trigger = (!prev.needs_you && needs) || (phase !== null && phase !== prev.phase && CHIME_PHASES.has(phase));
+    return trigger ? playMilestoneChime() : false;
+  }
+
+  function toggleChime() {
+    const next = !isChimeMuted();
+    setChimeMuted(next);
+    toast(next ? "Milestone chime muted" : "Milestone chime enabled");
+    state.barSig = "";
+    state.lastSig = null;
+    render({ immediate: true });
+  }
+
+  if (typeof window !== "undefined") {
+    window.NoidChime = {
+      isMuted: isChimeMuted,
+      setMuted: setChimeMuted,
+      toggle: toggleChime,
+      play: playMilestoneChime,
+    };
+  }
+
   // ------------------------------------------------------------ DOM helpers
   function el(tag, attrs, ...kids) {
     const e = document.createElement(tag);
@@ -302,6 +487,7 @@
       state.fetchedAt = Date.now();
       state.error = null;
       chooseRole();
+      if (state.mode === "run") observeRunChime("terminal", state.payload, state.role);
     } catch (e) {
       state.error = e.message || String(e);
     }
@@ -337,6 +523,7 @@
     if (progR.ok) {
       state.program = progR.v;
       state.error = null;
+      observeProgramChime(state.program);
     } else {
       state.error = progR.e.message || String(progR.e);
     }
@@ -1386,6 +1573,8 @@
       openBoard: openSwap,
       board: makeBoardSlot,
       openProgram: askProgram,
+      chimeMuted: isChimeMuted,
+      toggleChime,
     };
   }
 
@@ -1592,8 +1781,34 @@
 
   /** The real swaps that need the person now, from the program's own list (the answer `loadProgram` polls whatever screen is open). Never a practice: the practice is not in that list. */
   function realNeeds() {
-    const list = state.program && Array.isArray(state.program.swaps) ? state.program.swaps.filter((s) => s && s.needs_you === true && typeof s.swap === "string") : [];
+    const ethList = state.program && Array.isArray(state.program.swaps) ? state.program.swaps.filter((s) => s && s.needs_you === true && typeof s.swap === "string") : [];
+    const solList =
+      state.program && Array.isArray(state.program.sol_swaps)
+        ? state.program.sol_swaps
+            .filter(solEntryNeedsYou)
+            .map((s) => ({
+              id: s.id,
+              swap: `sol:${s.id}`,
+              chain: "solana",
+              label: typeof s.name === "string" && s.name ? s.name : `Solana ${typeof s.asset === "string" && s.asset ? s.asset.toUpperCase() : "SOL"} swap`,
+              needs_you: true,
+              active: true,
+              created_at: Number(s.updated_at) || 0,
+            }))
+        : [];
+    const list = ethList.concat(solList);
     return window.NoidProgram && window.NoidProgram.sortSwaps ? window.NoidProgram.sortSwaps(list) : list;
+  }
+
+  async function openRealNeed(item) {
+    if (item && item.chain === "solana") {
+      await goScreen("list");
+      const solApi = typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel : null;
+      if (solApi && typeof solApi.openSwap === "function") return solApi.openSwap(item.id);
+      if (solApi && typeof solApi.open === "function") return solApi.open();
+      return;
+    }
+    return openSwap(item.swap);
   }
 
   /** The words a practice start is refused with while a real swap needs the person. */
@@ -1614,7 +1829,7 @@
         "span",
         { class: "tx" },
         one ? `${first.label || "A swap"} is waiting for you. This practice is not that swap: nothing you do here changes it.` : `${list.length} real swaps are waiting for you, the first of them ${first.label || "a swap"}. This practice is not those swaps: nothing you do here changes them.`,
-        el("button", { type: "button", class: "btn sm primary", id: "pr-real-open", onclick: () => openSwap(first.swap) }, "Leave the practice and open it")
+        el("button", { type: "button", class: "btn sm primary", id: "pr-real-open", onclick: () => openRealNeed(first) }, "Leave the practice and open it")
       )
     );
   }
@@ -2083,13 +2298,16 @@
     // Program mode is decided by the program's own answer: /api/program answers 200 with the list of swaps. Any other answer (the terminal console says 404) is the terminal console.
     try {
       const prog = await getJson("/api/program");
-      if (prog && typeof prog === "object" && Array.isArray(prog.swaps)) state.program = prog;
+      if (prog && typeof prog === "object" && Array.isArray(prog.swaps)) {
+        state.program = prog;
+        observeProgramChime(state.program);
+      }
     } catch {
       /* the terminal console: nothing changes */
     }
     if (state.program) {
       document.body.classList.add("program");
-      window.NoidProgram.init({ el, chip, copyButton, addrWhole, state, phaseLabel, icon, coinGlyph, toast });
+      window.NoidProgram.init({ el, chip, copyButton, addrWhole, state, phaseLabel, icon, coinGlyph, toast, chimeMuted: isChimeMuted, toggleChime });
       // the card of one swap, one stage at a time (stagecard.js): its helpers are the page's own
       if (window.NoidStage) window.NoidStage.init({ el, chip, short, state, nowS, icon, coinGlyph, copyButton, addrWhole, reload: load, leaveToList: async () => { await goScreen("list"); await load(true); } });
       // the practice swap's screens: no copy button and no address helper is handed over (nothing in the practice can be copied or paid)
@@ -2150,7 +2368,8 @@
         obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer });
       }
     }
-    if (window.NoidSolPanel) window.NoidSolPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph });
+    const solPanel = window.NoidSolPanel || window.No1dSol;
+    if (solPanel && typeof solPanel.init === "function") solPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph });
     if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });

@@ -1,7 +1,19 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createNodeCheck, isLoopback, CHECKPOINT } = require("../lib/nodecheck");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {
+  createNodeCheck,
+  isLoopback,
+  isSafeRpcUrl,
+  CHECKPOINT,
+  SOL_MAINNET_GENESIS,
+  SOL_DEVNET_GENESIS,
+  SOL_DEFAULT_RPCS,
+  detectActiveSolanaSwap,
+} = require("../lib/nodecheck");
 
 const NOW = 1_800_000_000_000;
 const NOW_S = NOW / 1000;
@@ -281,4 +293,339 @@ test("the status never carries an endpoint address or a key", async () => {
   const c = make({ handlers: { [NOID]: goodNoid(), [ETH1]: withFee("0x64"), [ETH2]: withFee("0x64") } });
   const text = JSON.stringify(await c.checkOnce());
   assert.ok(!text.includes("example.invalid") && !text.includes("secret-api-key"));
+});
+
+// ---------------------------------------------------------------- Solana RPC health check
+
+const SOL1 = "https://sol-one.example.invalid/v2/secret-sol-key-1?api-key=SOLSECRET1";
+const SOL2 = "https://sol-two.example.invalid/v2/secret-sol-key-2?token=SOLSECRET2";
+const SOL_LOCAL = "http://127.0.0.1:8899";
+const SOL_LOCAL_GENESIS = "Loca1Net11111111111111111111111111111111111";
+const ISO_NOW = new Date(NOW).toISOString();
+
+const goodSol = (genesis = SOL_MAINNET_GENESIS, slot = 310_000_000) => ({
+  getGenesisHash: genesis,
+  getSlot: slot,
+});
+
+test("Solana health check: off by default when unconfigured and no active Solana swaps exist", async () => {
+  const log = [];
+  const c = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [ETH2]: goodEth() }, log),
+    now: () => NOW,
+    settings: baseSettings,
+    checkpoint: null,
+    autoStart: false,
+  });
+  assert.deepEqual(c.status().solana, { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null });
+  const s = await c.checkOnce();
+  assert.deepEqual(s.solana, { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null });
+  assert.equal(log.some((l) => l.method === "getGenesisHash" || l.method === "getSlot"), false);
+});
+
+test("Solana health check: ok on mainnet dual-RPC, devnet, and loopback rehearsal", async () => {
+  // Mainnet dual-RPC: conservative minimum slot, rpc_count 2, ISO checked_at
+  const log = [];
+  const mainCheck = createNodeCheck({
+    post: fakePost({
+      [NOID]: goodNoid(),
+      [ETH1]: goodEth(),
+      [SOL1]: goodSol(SOL_MAINNET_GENESIS, 320_000_015),
+      [SOL2]: goodSol(SOL_MAINNET_GENESIS, 320_000_010),
+    }, log),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1, rpc2: SOL2 } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sMain = await mainCheck.checkOnce();
+  assert.deepEqual(sMain.solana, {
+    state: "ok",
+    cluster: "mainnet",
+    slot: 320_000_010,
+    rpc_count: 2,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+  // Read-only methods only
+  const solCalls = log.filter((l) => l.url === SOL1 || l.url === SOL2);
+  assert.equal(solCalls.length, 4);
+  for (const call of solCalls) assert.ok(call.method === "getGenesisHash" || call.method === "getSlot");
+
+  // Devnet single-RPC via flat settings key
+  const devCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_DEVNET_GENESIS, 987654) }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), sol_rpc: SOL1 }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sDev = await devCheck.checkOnce();
+  assert.deepEqual(sDev.solana, {
+    state: "ok",
+    cluster: "devnet",
+    slot: 987654,
+    rpc_count: 1,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+
+  // Loopback rehearsal with custom genesis hash
+  const rehCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL_LOCAL]: goodSol(SOL_LOCAL_GENESIS, 42) }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rehearsal: { rpc: SOL_LOCAL } } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sReh = await rehCheck.checkOnce();
+  assert.deepEqual(sReh.solana, {
+    state: "ok",
+    cluster: "rehearsal",
+    slot: 42,
+    rpc_count: 1,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+});
+
+test("Solana health check: down states, cluster mismatch, disagreement, URL safety, and zero secret leakage", async () => {
+  assert.equal(isSafeRpcUrl("https://api.mainnet-beta.solana.com"), true);
+  assert.equal(isSafeRpcUrl("http://127.0.0.1:8899"), true);
+  assert.equal(isSafeRpcUrl("http://[::1]:8899"), true);
+  assert.equal(isSafeRpcUrl("http://localhost:8899"), false);
+  assert.equal(isSafeRpcUrl("http://remote.example:8899"), false);
+  assert.equal(isSafeRpcUrl("file:///etc/passwd"), false);
+
+  // 1. Unreachable / raw error with credentials is scrubbed completely
+  const secretErr = Object.assign(new Error(`connect failed https://user:pw99@${SOL1}`), { kind: "transport" });
+  const downCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: { getGenesisHash: secretErr } }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1 } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sDown = await downCheck.checkOnce();
+  assert.equal(sDown.solana.state, "down");
+  assert.equal(sDown.solana.slot, null);
+  assert.equal(sDown.solana.rpc_count, 1);
+  assert.equal(sDown.solana.checked_at, ISO_NOW);
+  assert.equal(sDown.solana.why, "Solana RPC unreachable");
+  const serialized = JSON.stringify(sDown);
+  for (const leak of ["sol-one", "secret-sol-key", "SOLSECRET1", "pw99", "user:", "http", "failed"]) {
+    assert.ok(!serialized.includes(leak), `status must not leak ${leak}`);
+  }
+
+  // 2. Dual-RPC cluster disagreement fails closed
+  const splitCheck = createNodeCheck({
+    post: fakePost({
+      [NOID]: goodNoid(),
+      [ETH1]: goodEth(),
+      [SOL1]: goodSol(SOL_MAINNET_GENESIS, 100),
+      [SOL2]: goodSol(SOL_DEVNET_GENESIS, 100),
+    }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1, rpc2: SOL2 } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sSplit = await splitCheck.checkOnce();
+  assert.equal(sSplit.solana.state, "down");
+  assert.equal(sSplit.solana.cluster, null);
+  assert.equal(sSplit.solana.slot, null);
+  assert.match(sSplit.solana.why, /disagree/i);
+
+  // 3. Expected mainnet cluster receiving devnet genesis fails closed
+  const wrongClusterCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_DEVNET_GENESIS, 55) }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1, cluster: "mainnet" } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sWrong = await wrongClusterCheck.checkOnce();
+  assert.equal(sWrong.solana.state, "down");
+  assert.match(sWrong.solana.why, /mismatch/i);
+
+  // 4. Plain HTTP remote URL rejected BEFORE calling post()
+  const badLog = [];
+  const unsafeUrl = "http://remote-sol.example.invalid:8899/secret-path";
+  const unsafeCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [unsafeUrl]: goodSol() }, badLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: unsafeUrl } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sUnsafe = await unsafeCheck.checkOnce();
+  assert.equal(sUnsafe.solana.state, "down");
+  assert.equal(sUnsafe.solana.rpc_count, 0);
+  assert.equal(badLog.some((l) => l.url === unsafeUrl), false, "unsafe plain HTTP remote RPC must never be called");
+  assert.ok(!JSON.stringify(sUnsafe).includes("remote-sol") && !JSON.stringify(sUnsafe).includes("secret-path"));
+});
+
+test("Solana health check: active sol/ swap triggers default cluster check; terminal swaps stay off", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-nc-sol-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Terminal swap only -> stays off, 0 Solana RPC requests
+  fs.writeFileSync(
+    path.join(dir, "done1.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "settled", public: { sol: { profile: "sol-devnet" } } }),
+  );
+  assert.equal(detectActiveSolanaSwap(dir).active, false);
+  const offLog = [];
+  const cOff = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth() }, offLog),
+    now: () => NOW,
+    settings: baseSettings,
+    solDir: dir,
+    checkpoint: null,
+    autoStart: false,
+  });
+  assert.equal((await cOff.checkOnce()).solana.state, "off");
+  assert.equal(offLog.some((l) => l.method === "getGenesisHash"), false);
+
+  // Active devnet swap -> checks default devnet RPC cleanly
+  fs.writeFileSync(
+    path.join(dir, "live1.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "sol_locked", public: { sol: { profile: "sol-devnet" } } }),
+  );
+  assert.deepEqual(detectActiveSolanaSwap(dir), { active: true, cluster: "devnet", profile: "sol-devnet" });
+  const cLive = createNodeCheck({
+    post: fakePost({
+      [NOID]: goodNoid(),
+      [ETH1]: goodEth(),
+      [SOL_DEFAULT_RPCS.devnet[0]]: goodSol(SOL_DEVNET_GENESIS, 1234567),
+    }),
+    now: () => NOW,
+    settings: baseSettings,
+    solDir: dir,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sLive = await cLive.checkOnce();
+  assert.deepEqual(sLive.solana, {
+    state: "ok",
+    cluster: "devnet",
+    slot: 1234567,
+    rpc_count: 1,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+});
+
+test("Solana health check [M-3]: rejects credentialed URLs before post, refuses symlinked solDir, preserves L4 mainnet privacy, and never crosses clusters", async (t) => {
+  // 1. Credentialed RPC URLs rejected by isSafeRpcUrl and never passed to post()
+  assert.equal(isSafeRpcUrl("https://user:pass@sol.example.invalid"), false);
+  assert.equal(isSafeRpcUrl("https://user@sol.example.invalid"), false);
+  assert.equal(isSafeRpcUrl("https://:pass@sol.example.invalid"), false);
+  assert.equal(isSafeRpcUrl("http://user:pass@127.0.0.1:8899"), false);
+
+  const credLog = [];
+  const credUrl = "https://soluser:solpass@cred-sol.example.invalid/rpc";
+  const cCred = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [credUrl]: goodSol() }, credLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: credUrl } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sCred = await cCred.checkOnce();
+  assert.equal(sCred.solana.state, "down");
+  assert.equal(sCred.solana.rpc_count, 0);
+  assert.equal(credLog.some((l) => l.url === credUrl || l.method === "getGenesisHash"), false, "credentialed URL must never be called");
+  const credJson = JSON.stringify(sCred);
+  for (const leak of ["soluser", "solpass", "cred-sol"]) {
+    assert.ok(!credJson.includes(leak), `status must not leak ${leak}`);
+  }
+
+  // 2. Symlinked solDir refused by detectActiveSolanaSwap and createNodeCheck
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-nc-sol-sym-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realSolDir = path.join(root, "real-sol");
+  const linkSolDir = path.join(root, "link-sol");
+  fs.mkdirSync(realSolDir);
+  fs.writeFileSync(
+    path.join(realSolDir, "live-main.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "sol_locked", public: { sol: { profile: "sol-mainnet" } } }),
+  );
+  fs.symlinkSync(realSolDir, linkSolDir, "dir");
+
+  assert.deepEqual(detectActiveSolanaSwap(linkSolDir), { active: false, cluster: null, profile: null });
+  const symLog = [];
+  const cSym = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL_DEFAULT_RPCS.mainnet[0]]: goodSol(SOL_MAINNET_GENESIS, 100) }, symLog),
+    now: () => NOW,
+    settings: baseSettings,
+    solDir: linkSolDir,
+    mainnetWanted: () => false,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sSym = await cSym.checkOnce();
+  assert.equal(sSym.solana.state, "off");
+  assert.equal(symLog.some((l) => l.method === "getGenesisHash"), false, "symlinked solDir must not trigger Solana RPC calls");
+
+  // 3. Profile-keyed settings.solana.mainnet NOT polled when useMainnet === false and no active mainnet Solana swap exists
+  const privLog = [];
+  const cPriv = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_MAINNET_GENESIS, 400_000_000) }, privLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { mainnet: { rpc: SOL1 } } }),
+    mainnetWanted: () => false,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sPriv = await cPriv.checkOnce();
+  assert.equal(sPriv.solana.state, "off");
+  assert.equal(privLog.some((l) => l.url === SOL1 || l.method === "getGenesisHash"), false, "mainnet profile must stay idle when useMainnet is false");
+
+  // And when useMainnet === true, settings.solana.mainnet IS polled
+  const mainWantedLog = [];
+  const cMainWanted = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_MAINNET_GENESIS, 400_000_000) }, mainWantedLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { mainnet: { rpc: SOL1 } } }),
+    mainnetWanted: () => true,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sMainWanted = await cMainWanted.checkOnce();
+  assert.equal(sMainWanted.solana.state, "ok");
+  assert.equal(sMainWanted.solana.cluster, "mainnet");
+  assert.equal(mainWantedLog.some((l) => l.url === SOL1), true);
+
+  // 4. Active devnet swap NEVER falls through to settings.solana.mainnet (uses SOL_DEFAULT_RPCS.devnet instead)
+  const devSolDir = path.join(root, "dev-sol");
+  fs.mkdirSync(devSolDir);
+  fs.writeFileSync(
+    path.join(devSolDir, "dev1.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "noid_funded", public: { sol: { profile: "sol-devnet" } } }),
+  );
+  const crossLog = [];
+  const cCross = createNodeCheck({
+    post: fakePost(
+      {
+        [NOID]: goodNoid(),
+        [ETH1]: goodEth(),
+        [SOL1]: goodSol(SOL_MAINNET_GENESIS, 999_999),
+        [SOL_DEFAULT_RPCS.devnet[0]]: goodSol(SOL_DEVNET_GENESIS, 555_555),
+      },
+      crossLog,
+    ),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { mainnet: { rpc: SOL1 } } }),
+    solDir: devSolDir,
+    mainnetWanted: () => true,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sCross = await cCross.checkOnce();
+  assert.equal(sCross.solana.state, "ok");
+  assert.equal(sCross.solana.cluster, "devnet");
+  assert.equal(sCross.solana.slot, 555_555);
+  assert.equal(crossLog.some((l) => l.url === SOL1), false, "active devnet swap must never fall through to settings.solana.mainnet");
+  assert.equal(crossLog.some((l) => l.url === SOL_DEFAULT_RPCS.devnet[0]), true);
 });

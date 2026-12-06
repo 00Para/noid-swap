@@ -1,4 +1,4 @@
-/* noid-swap Solana HTLC atomic swap panel (window.NoidSolPanel).
+/* noid-swap Solana HTLC atomic swap panel (window.NoidSolPanel / window.No1dSol).
  * Renders exclusively inside #sol-root via DOM APIs (createElement + textContent + addEventListener).
  * Strictly CSP-compliant: zero HTML strings, zero inline styling or handlers, zero secret persistence.
  */
@@ -16,6 +16,12 @@
     { id: "close", label: "Close Escrow", expectedKey: "close" },
     { id: "claim_noid", label: "Claim NOID (external wallet)", expectedKey: "claim_noid" },
   ];
+  const STEPPER_STEPS = [
+    { key: "setup", num: 1, label: "Setup & Verify" },
+    { key: "fund", num: 2, label: "Fund & Lock" },
+    { key: "reveal", num: 3, label: "Finalize & Reveal" },
+    { key: "claim", num: 4, label: "Claim & Sweep" },
+  ];
 
   let H = {};
   let rootEl = null;
@@ -29,6 +35,7 @@
 
   const ui = {
     open: false,
+    activeTab: "swaps", // "swaps" | "new" | "offers" | "settings"
     loading: false,
     busy: false,
     loadedOnce: false,
@@ -36,6 +43,12 @@
     swaps: [],
     selectedSwapId: null,
     selectedSwap: null,
+    reviewKey: "",
+    detailsOpen: false,
+    advTimingOpen: false,
+    inviteEncodeOpen: false,
+    sweepOpen: {},
+    qrOpen: {},
     notice: null, // { kind: "ok"|"warn"|"danger", text: string }
     log: { kind: "", text: "Ready. Open a Solana swap or paste an invite code." },
     config: {
@@ -143,8 +156,7 @@
 
   const SOL_DATA_FOLDER_SAY = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
   const SOL_KEY_BACKUP_SAY =
-    "This swap's sealed Solana key lives inside sol/<swap>.sol.json in the program's data folder and is NOT included in your backup file (.no1dbackup). " +
-    "Copy that .sol.json file somewhere safe and keep your recovery code (offline recovery: desktop/tools/recovery.js sol-passphrase <swap-name>).";
+    "Back up this swap's Solana key file (sol/<swap>.sol.json) from your app data folder — it is NOT included in your backup file (.no1dbackup) and is needed for offline recovery.";
 
   function byId(id) {
     return typeof document !== "undefined" ? document.getElementById(id) : null;
@@ -221,8 +233,8 @@
     return data;
   }
 
-  function isMainnetBlocked() {
-    if (ui.config.profile !== "sol-mainnet") return false;
+  function isMainnetBlocked(forceMainnet) {
+    if (!forceMainnet && ui.config.profile !== "sol-mainnet") return false;
     if (!ui.capabilities) return true;
     return ui.capabilities.mainnetBlocked !== false;
   }
@@ -379,7 +391,7 @@
     if (bobSol) ui.encodeForm.bobSol = String(bobSol);
 
     const summaryParts = [
-      profile,
+      profileDisplay(profile),
       String(rawAsset).toUpperCase(),
       amtNoid ? `${amtNoid} NOID` : null,
       amtAsset ? `${amtAsset} ${String(rawAsset).toUpperCase()}` : null,
@@ -397,7 +409,10 @@
     if (ui.selectedSwapId !== id) return;
     if (detail && detail.swap) {
       ui.selectedSwap = detail.swap;
-      ui.swaps = ui.swaps.map((s) => (s && s.id === detail.swap.id ? detail.swap : s));
+      const exists = ui.swaps.some((s) => s && s.id === detail.swap.id);
+      ui.swaps = exists
+        ? ui.swaps.map((s) => (s && s.id === detail.swap.id ? detail.swap : s))
+        : [detail.swap, ...ui.swaps];
       syncActionFromNext(detail.swap);
     }
   }
@@ -501,6 +516,7 @@
     await runBusy(async () => {
       const res = await apiJson("POST", "/api/sol/invitation/parse", { code });
       fillFromInvitePayload(res);
+      ui.activeTab = "new";
       setNotice("ok", "Read the invite code and filled in the swap form.");
       setLog("ok", res);
     });
@@ -585,7 +601,7 @@
       return;
     }
     if (!cf.bobNoid.trim()) {
-      setNotice("warn", (isBob ? "Your NOID address is required." : "The other person's NOID address is required."));
+      setNotice("warn", isBob ? "Your NOID address is required." : "The other person's NOID address is required.");
       render();
       return;
     }
@@ -653,6 +669,7 @@
         ui.selectedSwap = res.swap;
         syncActionFromNext(res.swap);
       }
+      ui.activeTab = "swaps";
       setNotice("ok", `Created Solana swap ${res && res.swap ? res.swap.id : body.id}.`);
       setLog("ok", res);
       const cap = await apiJson("GET", "/api/sol/state");
@@ -706,8 +723,9 @@
       if (res && res.swap) {
         ui.selectedSwap = res.swap;
         ui.swaps = ui.swaps.map((s) => (s && s.id === res.swap.id ? res.swap : s));
+        syncActionFromNext(res.swap);
       }
-      setNotice("ok", `Selftest completed for ${swap.id}.`);
+      setNotice("ok", `Safety self-check passed for ${swap.id}.`);
       setLog("ok", res);
     });
   }
@@ -716,7 +734,7 @@
     const swap = ui.selectedSwap;
     if (!swap) return;
     if (!ui.config.noidRpc.trim() || !ui.config.rpc.trim()) {
-      setNotice("warn", "Both Parano1d NOID RPC URL and Solana RPC URL are required to run Tick.");
+      setNotice("warn", "Both Parano1d NOID RPC URL and Solana RPC URL are required to refresh progress.");
       render();
       return;
     }
@@ -745,7 +763,7 @@
           syncActionFromNext(res.swap);
         }
       }
-      setNotice("ok", `Tick (${write ? "--write" : "dry-run"}) completed for ${swap.id}.`);
+      setNotice("ok", `Progress ${write ? "refreshed and saved" : "checked (dry-run)"} for ${swap.id}.`);
       setLog("ok", res);
     });
   }
@@ -956,6 +974,7 @@
       render();
       return;
     }
+    ui.sweepOpen[swap.id] = true;
     await runBusy(async () => {
       const body = {
         id: swap.id,
@@ -979,7 +998,7 @@
         setNotice("ok", `Swept ${String(body.asset).toUpperCase()} from ${swap.id} to ${to.slice(0, 6)}…${to.slice(-6)}.`);
       } else {
         ui.sweepForm.dryRun = res;
-        setNotice("ok", `Sweep check passed for ${swap.id} (nothing sent). Review the amounts below to confirm.`);
+        setNotice("ok", `Sweep preview passed for ${swap.id} (nothing sent). Review the summary below to confirm.`);
       }
       setLog("ok", res);
     });
@@ -994,6 +1013,369 @@
     if (asset === "usdc") return "sol-pill asset-usdc";
     if (asset === "usdt") return "sol-pill asset-usdt";
     return "sol-pill asset-sol";
+  }
+
+  function profileDisplay(profile) {
+    if (profile === "sol-mainnet") return "Mainnet";
+    if (profile === "sol-devnet") return "Devnet";
+    if (profile === "sol-rehearsal") return "Rehearsal";
+    return String(profile || "");
+  }
+
+  function phaseDisplay(phase) {
+    const p = String(phase || "").toLowerCase();
+    if (p === "created" || p === "init") return "Setup";
+    if (p === "ready") return "Ready to fund";
+    if (p === "noid_funded" || p === "funded") return "NOID funded";
+    if (p === "sol_locked" || p === "locked") return "Solana locked";
+    if (p === "sol_claimed" || p === "claimed") return "Secret revealed";
+    if (p === "settled" || p === "done") return "Completed";
+    if (p === "refunded") return "Refunded";
+    if (p === "aborted") return "Aborted";
+    if (p === "lost") return "Expired";
+    return String(phase || "Unknown");
+  }
+
+  function formatDeadlineCountdown(swap) {
+    if (!swap) return null;
+    const p = String(swap.phase || "").toLowerCase();
+    if (swap.isTerminal || p === "settled" || p === "done" || p === "refunded" || p === "aborted" || p === "lost") {
+      return null;
+    }
+    const rawTl = swap.timelock || swap.observedTimelock || (swap.pendingIntent && swap.pendingIntent.timelock);
+    const tl = typeof rawTl === "number" ? rawTl : Number(rawTl);
+    if (!Number.isFinite(tl) || tl <= 0) {
+      return { text: "Timer starts when locked", warn: false };
+    }
+    const diff = tl - Math.floor(Date.now() / 1000);
+    if (diff <= 0) return { text: "Refund window open", warn: true };
+    if (diff < 60) return { text: "< 1 min left", warn: true };
+    if (diff < 3600) {
+      const mins = Math.ceil(diff / 60);
+      return { text: `~${mins} min left`, warn: mins <= 15 };
+    }
+    if (diff < 86400) {
+      const hrs = Math.floor(diff / 3600);
+      const mins = Math.floor((diff % 3600) / 60);
+      return { text: mins > 0 ? `~${hrs}h ${mins}m left` : `~${hrs}h left`, warn: false };
+    }
+    const days = Math.floor(diff / 86400);
+    const hrs = Math.floor((diff % 86400) / 3600);
+    return { text: hrs > 0 ? `~${days}d ${hrs}h left` : `~${days}d left`, warn: false };
+  }
+
+  /** Pure 4-step stepper mapping across all Solana swap phases (Setup & Verify -> Fund & Lock -> Finalize & Reveal -> Claim & Sweep). */
+  function deriveSolStepper(swap) {
+    const p = String((swap && swap.phase) || "created").toLowerCase();
+    const nextKind = swap && swap.nextAction && typeof swap.nextAction.kind === "string" ? swap.nextAction.kind.toLowerCase() : "";
+    let states;
+    let currentStep = 1;
+    let allDone = false;
+    let halted = false;
+
+    if (p === "settled" || p === "done") {
+      states = ["done", "done", "done", "done"];
+      currentStep = 4;
+      allDone = true;
+    } else if (p === "refunded") {
+      if (nextKind === "close") {
+        states = ["done", "done", "done", "current"];
+        currentStep = 4;
+      } else {
+        states = ["done", "done", "done", "done"];
+        currentStep = 4;
+        allDone = true;
+      }
+    } else if (p === "aborted") {
+      states = ["done", "skipped", "skipped", "skipped"];
+      currentStep = 1;
+      halted = true;
+    } else if (p === "lost") {
+      states = ["done", "done", "done", "halted"];
+      currentStep = 4;
+      halted = true;
+    } else if (p === "sol_claimed" || p === "claimed") {
+      states = ["done", "done", "done", "current"];
+      currentStep = 4;
+    } else if (p === "sol_locked" || p === "locked") {
+      states = ["done", "done", "current", "pending"];
+      currentStep = 3;
+    } else if (p === "noid_funded" || p === "funded") {
+      states = ["done", "current", "pending", "pending"];
+      currentStep = 2;
+    } else {
+      states = ["current", "pending", "pending", "pending"];
+      currentStep = 1;
+    }
+
+    return {
+      currentStep,
+      allDone,
+      halted,
+      steps: STEPPER_STEPS.map((st, idx) => ({ ...st, state: states[idx] })),
+    };
+  }
+
+  /** Plain-English stage copy & next-move detection for the Active Swap Stage Card. */
+  function describeSolStage(swap) {
+    const p = String((swap && swap.phase) || "created").toLowerCase();
+    const sym = (swap && (swap.symbol || String(swap.asset || "SOL").toUpperCase())) || "SOL";
+    const noidAmt = (swap && swap.noidAmount) || "0";
+    const solAmt = (swap && swap.solAmount) || "0";
+    const nextKind = swap && swap.nextAction && typeof swap.nextAction.kind === "string" ? swap.nextAction.kind.toLowerCase() : "";
+
+    if (p === "settled" || p === "done") {
+      return {
+        isYourMove: false,
+        tone: "done",
+        headline: "Swap complete",
+        detail: `You completed the swap of ${noidAmt} NOID and ${solAmt} ${sym}.${swap.hasSolKey ? " You can sweep any remaining balance to your personal Solana wallet below." : ""}`,
+        primaryKind: "none",
+        primaryLabel: "",
+      };
+    }
+    if (p === "refunded") {
+      if (nextKind === "close") {
+        return {
+          isYourMove: true,
+          tone: "due",
+          headline: "Close escrow to reclaim SOL rent",
+          detail: "Your refund is confirmed. Close the empty Solana escrow account to recover your rent deposit.",
+          primaryKind: "review",
+          primaryLabel: "Review & Close Escrow",
+        };
+      }
+      return {
+        isYourMove: false,
+        tone: "neutral",
+        headline: "Swap refunded",
+        detail: "The locked funds were returned. Check your balance or sweep any leftover funds below.",
+        primaryKind: "none",
+        primaryLabel: "",
+      };
+    }
+    if (p === "aborted") {
+      return {
+        isYourMove: false,
+        tone: "neutral",
+        headline: "Swap aborted",
+        detail: "This swap was cancelled before completion.",
+        primaryKind: "none",
+        primaryLabel: "",
+      };
+    }
+    if (p === "lost") {
+      return {
+        isYourMove: false,
+        tone: "danger",
+        headline: "Deadline expired",
+        detail: "A swap deadline passed. Check balances and open Details & Advanced for recovery steps.",
+        primaryKind: "none",
+        primaryLabel: "",
+      };
+    }
+
+    if (swap.role === "alice") {
+      if (p === "created" || p === "init" || p === "ready") {
+        return {
+          isYourMove: true,
+          tone: "due",
+          headline: `Send ${noidAmt} NOID to start`,
+          detail: "Share the swap file with your partner, send the exact NOID amount to the contract deposit address below from your Parano1d wallet, then refresh progress.",
+          primaryKind: "tick",
+          primaryLabel: "Refresh progress",
+        };
+      }
+      if (p === "noid_funded" || p === "funded") {
+        return {
+          isYourMove: false,
+          tone: "neutral",
+          headline: swap.noidFundedFinal ? `Waiting for partner to lock ${solAmt} ${sym}` : "Waiting for NOID finality",
+          detail: swap.noidFundedFinal
+            ? `Your NOID deposit is confirmed. Waiting for your partner to lock ${solAmt} ${sym} on Solana.`
+            : "Your NOID deposit was detected. Waiting for 18-block confirmation before your partner locks on Solana.",
+          primaryKind: "none",
+          primaryLabel: "",
+        };
+      }
+      if (p === "sol_locked" || p === "locked") {
+        return {
+          isYourMove: true,
+          tone: "due",
+          headline: `Claim ${solAmt} ${sym}`,
+          detail: `Your partner locked ${solAmt} ${sym} on Solana. Review and send to reveal the secret and claim your ${sym}.`,
+          primaryKind: "review",
+          primaryLabel: `Review & Claim ${solAmt} ${sym}`,
+        };
+      }
+      if (p === "sol_claimed" || p === "claimed") {
+        return {
+          isYourMove: false,
+          tone: "neutral",
+          headline: `Claimed ${solAmt} ${sym} — waiting for partner`,
+          detail: `Your secret is revealed and your ${sym} is claimed. Waiting for your partner to finish claiming NOID.${swap.hasSolKey ? " You can sweep funds to your own Solana wallet below." : ""}`,
+          primaryKind: "none",
+          primaryLabel: "",
+        };
+      }
+    } else {
+      if (p === "created" || p === "init" || p === "ready") {
+        if (!swap.clientRSelftestPassed) {
+          return {
+            isYourMove: true,
+            tone: "due",
+            headline: "Verify swap terms before funding",
+            detail: "Run a quick safety self-check to confirm the cryptographic swap terms match your partner's file.",
+            primaryKind: "selftest",
+            primaryLabel: "Run safety self-check",
+          };
+        }
+        return {
+          isYourMove: false,
+          tone: "neutral",
+          headline: `Waiting for partner to fund ${noidAmt} NOID`,
+          detail: "Safety self-check passed. Once your partner funds NOID, click Refresh progress.",
+          primaryKind: "none",
+          primaryLabel: "",
+        };
+      }
+      if (p === "noid_funded" || p === "funded") {
+        if (!swap.clientRSelftestPassed) {
+          return {
+            isYourMove: true,
+            tone: "due",
+            headline: "Verify swap terms before locking",
+            detail: "Run the safety self-check before locking your Solana funds into escrow.",
+            primaryKind: "selftest",
+            primaryLabel: "Run safety self-check",
+          };
+        }
+        if (!swap.noidFundedFinal) {
+          return {
+            isYourMove: false,
+            tone: "neutral",
+            headline: "Waiting for 18-block NOID confirmation",
+            detail: "Your partner's NOID deposit was seen. Waiting for 18 confirmations before you lock on Solana.",
+            primaryKind: "none",
+            primaryLabel: "",
+          };
+        }
+        return {
+          isYourMove: true,
+          tone: "due",
+          headline: `Lock ${solAmt} ${sym} on Solana`,
+          detail: `Your partner's NOID deposit is final. Make sure your Solana deposit address holds ${solAmt} ${sym} (plus a little SOL for fees), then review and lock.`,
+          primaryKind: "review",
+          primaryLabel: `Review & Lock ${solAmt} ${sym}`,
+        };
+      }
+      if (p === "sol_locked" || p === "locked") {
+        return {
+          isYourMove: false,
+          tone: "neutral",
+          headline: `Waiting for partner to claim ${solAmt} ${sym}`,
+          detail: "Your Solana escrow is locked. Once your partner claims, you can claim NOID using their revealed secret (or refund after the deadline).",
+          primaryKind: "none",
+          primaryLabel: "",
+        };
+      }
+      if (p === "sol_claimed" || p === "claimed") {
+        if (swap.hasRevealedSecret) {
+          return {
+            isYourMove: true,
+            tone: "due",
+            headline: `Claim ${noidAmt} NOID`,
+            detail: `Your partner revealed the secret on Solana. Review and send to claim your ${noidAmt} NOID on Parano1d.`,
+            primaryKind: "review",
+            primaryLabel: `Review & Claim ${noidAmt} NOID`,
+          };
+        }
+        return {
+          isYourMove: true,
+          tone: "due",
+          headline: "Fetch revealed secret from Solana",
+          detail: "Your partner claimed on Solana. Click Refresh progress to record the revealed secret so you can claim NOID.",
+          primaryKind: "tick",
+          primaryLabel: "Refresh progress",
+        };
+      }
+    }
+
+    return {
+      isYourMove: false,
+      tone: "neutral",
+      headline: phaseDisplay(p),
+      detail: "Click Refresh progress to check the latest chain state.",
+      primaryKind: "none",
+      primaryLabel: "",
+    };
+  }
+
+  /** CSP-safe inline SVG QR toggle box via window.No1dQr.renderSvgElement; gracefully no-ops when absent. */
+  function renderQrControl(idSuffix, value, caption, swapId) {
+    const qrApi =
+      typeof window !== "undefined" &&
+      window.No1dQr &&
+      typeof window.No1dQr.renderSvgElement === "function"
+        ? window.No1dQr
+        : null;
+    if (!qrApi || !value) return null;
+    let svgEl = null;
+    try {
+      svgEl = qrApi.renderSvgElement(String(value), caption ? { ariaLabel: caption } : undefined);
+    } catch {
+      return null;
+    }
+    if (!svgEl || typeof svgEl !== "object") return null;
+    const qrScope = swapId || (ui.selectedSwap && ui.selectedSwap.id) || ui.selectedSwapId || "";
+    const qrKey = `${qrScope}:${idSuffix}`;
+    return makeEl(
+      "details",
+      {
+        id: `sol-qr-${idSuffix}`,
+        class: "sol-qr-fold",
+        open: ui.qrOpen[qrKey] ? true : null,
+        ontoggle: (ev) => {
+          ui.qrOpen[qrKey] = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "QR code" }),
+      makeEl(
+        "div",
+        { class: "sol-qr-box" },
+        svgEl,
+        caption ? makeEl("span", { class: "sol-qr-caption", text: caption }) : null
+      )
+    );
+  }
+
+  function renderSubNav() {
+    const active = offerUi.on ? "offers" : ui.activeTab;
+    const tabs = [
+      { id: "swaps", label: "Active swaps", count: ui.swaps.length },
+      { id: "new", label: "New Solana swap" },
+      { id: "offers", label: "Solana offers" },
+      { id: "settings", label: "Settings & RPCs" },
+    ];
+    return makeEl(
+      "nav",
+      { id: "sol-subnav", class: "sol-subnav", role: "tablist", "aria-label": "Solana sections" },
+      ...tabs.map((t) =>
+        makeEl(
+          "button",
+          {
+            id: `sol-tab-${t.id}`,
+            type: "button",
+            role: "tab",
+            class: "sol-tab",
+            "aria-selected": active === t.id ? "true" : "false",
+            onclick: () => setTab(t.id),
+          },
+          t.label,
+          typeof t.count === "number" ? makeEl("span", { class: "sol-tab-count", text: String(t.count) }) : null
+        )
+      )
+    );
   }
 
   function renderBanners() {
@@ -1013,13 +1395,19 @@
       );
     }
 
+    const stageHandlesFreeze =
+      !offerUi.on &&
+      ui.activeTab === "swaps" &&
+      Boolean(ui.selectedSwap && (ui.selectedSwap.asset === "usdc" || ui.selectedSwap.asset === "usdt"));
     const freeze = activeFreezeWarning();
-    if (freeze) {
+    if (freeze && !stageHandlesFreeze) {
+      const tokenSym =
+        ui.config.asset === "usdt" || (ui.selectedSwap && ui.selectedSwap.asset === "usdt") ? "USDT" : "USDC";
       list.push(
         makeEl(
           "div",
           { id: "sol-freeze-banner", class: "sol-banner warn", role: "alert" },
-          makeEl("div", { class: "sol-banner-title", text: "The issuer of USDC can freeze it" }),
+          makeEl("div", { class: "sol-banner-title", text: `The issuer of ${tokenSym} can freeze it` }),
           makeEl("div", { class: "sol-banner-body", text: freeze })
         )
       );
@@ -1070,7 +1458,51 @@
     return makeEl("div", { class: "sol-banners" }, ...list);
   }
 
-  function renderConfigCard() {
+  function renderAssetPickerCard() {
+    const mainnetSelected = ui.config.profile === "sol-mainnet";
+    const usdtDisabled = !mainnetSelected;
+    const assetSel = makeEl(
+      "select",
+      {
+        id: "sol-asset-select",
+        class: "sol-select",
+        name: "asset",
+        onchange: (ev) => {
+          applyAssetChange(ev.target.value);
+          render();
+        },
+      },
+      makeEl("option", { value: "sol", selected: ui.config.asset === "sol" ? true : null, text: "SOL" }),
+      makeEl("option", { value: "usdc", selected: ui.config.asset === "usdc" ? true : null, text: "USDC (its issuer can freeze it)" }),
+      usdtOffered() || ui.config.asset === "usdt"
+        ? makeEl("option", {
+            value: "usdt",
+            selected: ui.config.asset === "usdt" ? true : null,
+            disabled: usdtDisabled ? true : null,
+            text: usdtDisabled ? "USDT (mainnet only)" : "USDT (its issuer can freeze it)",
+          })
+        : null
+    );
+    assetSel.value = ui.config.asset;
+
+    return makeEl(
+      "section",
+      { class: "sol-card" },
+      makeEl(
+        "div",
+        { class: "sol-card-head" },
+        makeEl("h3", { text: "What you swap" }),
+        makeEl("span", { class: "sol-pill", text: profileDisplay(ui.config.profile) })
+      ),
+      makeEl(
+        "div",
+        { class: "sol-form-grid" },
+        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-asset-select", text: "Coin to swap NOID for" }), assetSel)
+      )
+    );
+  }
+
+  function renderSettingsCard() {
     const mainnetSelected = ui.config.profile === "sol-mainnet";
     const profileSel = makeEl(
       "select",
@@ -1097,31 +1529,6 @@
       })
     );
     profileSel.value = ui.config.profile;
-
-    const usdtDisabled = !mainnetSelected;
-    const assetSel = makeEl(
-      "select",
-      {
-        id: "sol-asset-select",
-        class: "sol-select",
-        name: "asset",
-        onchange: (ev) => {
-          applyAssetChange(ev.target.value);
-          render();
-        },
-      },
-      makeEl("option", { value: "sol", selected: ui.config.asset === "sol" ? true : null, text: "SOL" }),
-      makeEl("option", { value: "usdc", selected: ui.config.asset === "usdc" ? true : null, text: "USDC (its issuer can freeze it)" }),
-      usdtOffered() || ui.config.asset === "usdt"
-        ? makeEl("option", {
-            value: "usdt",
-            selected: ui.config.asset === "usdt" ? true : null,
-            disabled: usdtDisabled ? true : null,
-            text: usdtDisabled ? "USDT (mainnet only)" : "USDT (its issuer can freeze it)",
-          })
-        : null
-    );
-    assetSel.value = ui.config.asset;
 
     const pinnedMainnetProg =
       ui.capabilities && ui.capabilities.profiles && ui.capabilities.profiles["sol-mainnet"] && ui.capabilities.profiles["sol-mainnet"].pinnedProgram;
@@ -1218,39 +1625,33 @@
       class: "btn ghost sm",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onCheckProgram(),
-      text: "Check Program",
+      text: "Verify Program",
     });
 
     const mainnetNote = mainnetSelected
       ? "Mainnet uses real funds. Mainnet requires 2 distinct Solana connections and 2 distinct Parano1d connections."
       : "A test network: nothing here is real money.";
+
     return makeEl(
       "section",
-      { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "What you get" })),
-      makeEl("div", { class: "sol-form-grid" }, makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-asset-select", text: "Coin to swap NOID for" }), assetSel)),
+      { class: "sol-card", id: "sol-adv" },
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Solana RPCs & network settings" }), checkBtn),
+      makeEl("p", { class: "sol-hint", text: mainnetNote }),
       makeEl(
-        "details",
-        { class: "sol-adv", id: "sol-adv" },
-        makeEl("summary", { text: "Advanced: network and connections" }),
-        makeEl("p", { class: "sol-hint", text: mainnetNote }),
-        makeEl("div", { class: "sol-card-head" }, makeEl("span", {}), checkBtn),
-        makeEl(
-          "div",
-          { class: "sol-form-grid" },
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-profile-select", text: "Network" }), profileSel),
-          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }), progInput),
-          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana connection 1" }), rpcInput),
-          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana connection 2" }), rpc2Input),
-          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d connection 1" }), noidRpcInput),
-          makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc-secondary", text: "Parano1d connection 2" }), noidRpc2Input)
-        ),
-        makeEl(
-          "div",
-          { class: "sol-check-row" },
-          makeEl("label", { class: "sol-check" }, singleRpcChk, "Test networks only: allow a single Solana connection"),
-          makeEl("label", { class: "sol-check" }, plainHttpChk, "Test networks only: allow a plain http connection on this computer")
-        )
+        "div",
+        { class: "sol-form-grid" },
+        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-profile-select", text: "Network" }), profileSel),
+        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }), progInput),
+        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana connection 1" }), rpcInput),
+        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana connection 2" }), rpc2Input),
+        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d connection 1" }), noidRpcInput),
+        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc-secondary", text: "Parano1d connection 2" }), noidRpc2Input)
+      ),
+      makeEl(
+        "div",
+        { class: "sol-check-row" },
+        makeEl("label", { class: "sol-check" }, singleRpcChk, "Test networks only: allow a single Solana connection"),
+        makeEl("label", { class: "sol-check" }, plainHttpChk, "Test networks only: allow a plain http connection on this computer")
       )
     );
   }
@@ -1320,20 +1721,32 @@
     return makeEl(
       "section",
       { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Invite code" }), parseBtn),
-      makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-v3-code", text: "Paste an invite code" }), codeArea),
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Paste an invite code" }), parseBtn),
+      makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-v3-code", text: "Partner's invite code" }), codeArea),
       canonicalBox,
-      makeEl("p", { class: "sol-hint", text: "Giving SOL or USDC and getting NOID? Fill in your own details here and send the code to the person who gives NOID." }),
       makeEl(
-        "div",
-        { class: "sol-form-grid" },
-        mkEncInput("sol-enc-bob-noid", "enc_bob_noid", "Your NOID address (where you get NOID)", "NOID address", "bobNoid"),
-        mkEncInput("sol-enc-bob-sol", "enc_bob_sol", "Your Solana address (where you send from)", "Solana address", "bobSol"),
-        mkEncInput("sol-enc-noid-amt", "enc_noid_amt", "NOID amount (required)", "e.g. 10", "noidAmount"),
-        mkEncInput("sol-enc-sol-amt", "enc_sol_amt", `${ui.config.asset.toUpperCase()} amount (required)`, "e.g. 0.1", "solAmount"),
-        mkEncInput("sol-enc-mint", "enc_mint", "Token address (optional)", "Blank for the usual one", "mint")
-      ),
-      makeEl("div", { class: "sol-btn-row" }, encodeBtn)
+        "details",
+        {
+          class: "sol-adv",
+          id: "sol-inv-encode-fold",
+          open: ui.inviteEncodeOpen ? true : null,
+          ontoggle: (ev) => {
+            ui.inviteEncodeOpen = Boolean(ev && ev.target && ev.target.open);
+          },
+        },
+        makeEl("summary", { text: "Or make an invite code (giving SOL/USDC for NOID)" }),
+        makeEl("p", { class: "sol-hint", text: "Giving SOL or USDC and getting NOID? Fill in your own details here and send the code to the person who gives NOID." }),
+        makeEl(
+          "div",
+          { class: "sol-form-grid" },
+          mkEncInput("sol-enc-bob-noid", "enc_bob_noid", "Your NOID address (where you get NOID)", "NOID address", "bobNoid"),
+          mkEncInput("sol-enc-bob-sol", "enc_bob_sol", "Your Solana address (where you send from)", "Solana address", "bobSol"),
+          mkEncInput("sol-enc-noid-amt", "enc_noid_amt", "NOID amount (required)", "e.g. 10", "noidAmount"),
+          mkEncInput("sol-enc-sol-amt", "enc_sol_amt", `${ui.config.asset.toUpperCase()} amount (required)`, "e.g. 0.1", "solAmount"),
+          mkEncInput("sol-enc-mint", "enc_mint", "Token address (optional)", "Blank for the usual one", "mint")
+        ),
+        makeEl("div", { class: "sol-btn-row" }, encodeBtn)
+      )
     );
   }
 
@@ -1419,6 +1832,25 @@
     const aliceRecvDisabled = isAlice && genKey;
     const bobSenderDisabled = isBob && genKey;
 
+    const advTimingFold = makeEl(
+      "details",
+      {
+        id: "sol-create-adv-timing",
+        class: "sol-adv",
+        open: ui.advTimingOpen ? true : null,
+        ontoggle: (ev) => {
+          ui.advTimingOpen = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Advanced timing" }),
+      makeEl(
+        "div",
+        { class: "sol-form-grid" },
+        mkField("sol-create-hcreate", "h_create", "NOID block height (optional)", "Looked up for you if blank", "hCreate", { disabled: isBob }),
+        mkField("sol-create-timelock", "timelock", "Refund time, as a Unix timestamp (optional)", "Only if you were given one", "timelock")
+      )
+    );
+
     return makeEl(
       "section",
       { class: "sol-card" },
@@ -1447,9 +1879,7 @@
           bobSenderDisabled ? "Made for you (box below)" : "Solana address",
           "bobSender",
           { disabled: bobSenderDisabled }
-        ),
-        mkField("sol-create-hcreate", "h_create", "NOID block height (optional)", "Looked up for you if blank", "hCreate", { disabled: isBob }),
-        mkField("sol-create-timelock", "timelock", "Refund time, as a Unix timestamp (optional)", "Only if you were given one", "timelock")
+        )
       ),
       makeEl(
         "div",
@@ -1460,6 +1890,7 @@
         }),
         bundleArea
       ),
+      advTimingFold,
       makeEl("label", { class: "sol-check" }, sealChk, "Make a fresh Solana address for this swap (its key stays sealed on this computer)"),
       makeEl(
         "p",
@@ -1481,17 +1912,33 @@
           continue;
         }
         const selected = ui.selectedSwapId === sw.id;
+        const stg = describeSolStage(sw);
+        const phasePillCls =
+          sw.phase === "settled" || sw.phase === "done"
+            ? "sol-pill ok"
+            : sw.phase === "lost"
+              ? "sol-pill danger"
+              : stg.isYourMove
+                ? "sol-pill warn"
+                : "sol-pill";
+        const itemCls = [
+          "sol-swap-item",
+          selected ? "selected" : "",
+          stg.isYourMove ? "needs-you" : "",
+        ].filter(Boolean).join(" ");
+
         items.push(
           makeEl(
             "button",
             {
               type: "button",
-              class: selected ? "sol-swap-item selected" : "sol-swap-item",
+              class: itemCls,
               onclick: () => {
                 ui.selectedSwapId = sw.id;
                 ui.selectedSwap = sw;
                 ui.opForm.typedConfirm = "";
                 ui.opForm.tickLockId = "";
+                ui.reviewKey = "";
                 ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
                 ui.bundleExport = { swapId: "", filename: "", text: "" };
                 syncActionFromNext(sw);
@@ -1503,19 +1950,19 @@
               "div",
               { class: "sol-swap-item-top" },
               makeEl("span", { class: "sol-swap-id", text: sw.id }),
-              makeEl(
-                "div",
-                { class: "sol-btn-row" },
-                makeEl("span", { class: "sol-pill", text: sw.role === "alice" ? "You give NOID" : `You give ${sw.symbol || String(sw.asset || "").toUpperCase()}` }),
-                makeEl("span", { class: assetPillClass(sw.asset) }, mark(String(sw.asset || "").toLowerCase()), sw.symbol || String(sw.asset || "").toUpperCase()),
-                makeEl("span", { class: sw.isTerminal ? "sol-pill ok" : "sol-pill warn", text: sw.phase })
-              )
+              makeEl("span", { class: phasePillCls, text: phaseDisplay(sw.phase) })
+            ),
+            makeEl(
+              "div",
+              { class: "sol-btn-row" },
+              makeEl("span", { class: "sol-pill", text: sw.role === "alice" ? "You give NOID" : `You give ${sw.symbol || String(sw.asset || "").toUpperCase()}` }),
+              makeEl("span", { class: assetPillClass(sw.asset) }, mark(String(sw.asset || "").toLowerCase()), sw.symbol || String(sw.asset || "").toUpperCase())
             ),
             makeEl(
               "div",
               { class: "sol-swap-meta" },
-              makeEl("span", { text: `${sw.noidAmount} NOID <-> ${sw.solAmount} ${sw.symbol || String(sw.asset || "").toUpperCase()}` }),
-              makeEl("span", { text: sw.profile })
+              makeEl("span", { text: `${sw.noidAmount} NOID ↔ ${sw.solAmount} ${sw.symbol || String(sw.asset || "").toUpperCase()}` }),
+              makeEl("span", { text: profileDisplay(sw.profile) })
             )
           )
         );
@@ -1533,15 +1980,15 @@
   function renderFundNoidBox(swap) {
     const fn = swap && swap.fundNoid;
     if (!fn) return null;
-    const isAliceInitial = swap.role === "alice" && swap.phase === "created";
-    return makeEl(
+    const isAliceInitial = swap.role === "alice" && (swap.phase === "created" || swap.phase === "init" || swap.phase === "ready");
+    const box = makeEl(
       "div",
-      { id: "sol-fundnoid-card", class: "sol-fundnoid" },
+      { id: "sol-fundnoid-card", class: isAliceInitial ? "sol-fundnoid" : "sol-fundnoid reference" },
       makeEl("div", {
         class: "sol-banner-title",
         text: isAliceInitial
-          ? "Action needed: send the NOID from your Parano1d wallet"
-          : "The other person's NOID funding (for reference)",
+          ? "Deposit NOID from your Parano1d wallet"
+          : "NOID contract deposit details (for reference)",
       }),
       makeEl("p", {
         class: "sol-hint",
@@ -1549,10 +1996,10 @@
           fn.instruction ||
           fn.note ||
           (isAliceInitial
-            ? "This swap file holds no NOID wallet. Send the NOID yourself from your Parano1d wallet app, using the exact contract_root and amount_micronoid below, then run Tick (--write) to record finality."
-            : "The other person sends the NOID from their own Parano1d wallet, using the exact contract_root and amount_micronoid below."),
+            ? "This swap file holds no NOID wallet. Send the NOID yourself from your Parano1d wallet app to the contract deposit address with the exact NOID amount below, then refresh progress."
+            : "The other person sends the NOID from their own Parano1d wallet to the contract deposit address with the exact NOID amount below."),
       }),
-      makeEl("div", { class: "sol-kv-k", text: "contract_root (Parano1d o1... address)" }),
+      makeEl("div", { class: "sol-kv-k", text: "Contract deposit address (Parano1d o1... address)" }),
       makeEl(
         "div",
         { class: "sol-copy-row" },
@@ -1561,11 +2008,12 @@
           id: "sol-copy-fundnoid-root",
           type: "button",
           class: "btn ghost sm",
-          onclick: () => copyString(fn.contractRoot, "contract_root"),
+          onclick: () => copyString(fn.contractRoot, "Contract deposit address"),
           text: "Copy",
         })
       ),
-      makeEl("div", { class: "sol-kv-k", text: `amount_micronoid (${fn.amountNoid} NOID; max fee ${fn.maxFeeNoid} NOID)` }),
+      renderQrControl("noid-root", fn.contractRoot, "NOID contract deposit address", swap.id),
+      makeEl("div", { class: "sol-kv-k", text: `Exact NOID amount (${fn.amountNoid} NOID; max fee ${fn.maxFeeNoid} NOID)` }),
       makeEl(
         "div",
         { class: "sol-copy-row" },
@@ -1574,11 +2022,90 @@
           id: "sol-copy-fundnoid-amount",
           type: "button",
           class: "btn ghost sm",
-          onclick: () => copyString(fn.amountMicronoid, "amount_micronoid"),
+          onclick: () => copyString(fn.amountMicronoid, "Exact NOID amount"),
           text: "Copy",
         })
       )
     );
+    if (isAliceInitial) return box;
+    return makeEl(
+      "details",
+      { class: "sol-adv", id: "sol-fundnoid-fold" },
+      makeEl("summary", { text: "NOID contract deposit details" }),
+      box
+    );
+  }
+
+  function renderStepper(swap) {
+    const stepper = deriveSolStepper(swap);
+    return makeEl(
+      "ol",
+      { id: "sol-stepper", class: "sol-stepper", "aria-label": "Swap progress" },
+      ...stepper.steps.map((st) =>
+        makeEl(
+          "li",
+          {
+            class: `sol-step ${st.state}`,
+            "data-step": String(st.num),
+            "data-state": st.state,
+            "aria-current": st.state === "current" ? "step" : null,
+          },
+          makeEl("span", { class: "sol-step-num", text: `${st.num}.` }),
+          makeEl("span", { class: "sol-step-label", text: st.label })
+        )
+      )
+    );
+  }
+
+  function renderStageAlertStrip(swap) {
+    const items = [];
+    if (swap.profile === "sol-mainnet" && !isSwapMainnetBlocked(swap)) {
+      items.push(
+        makeEl(
+          "div",
+          { class: "sol-alert-item" },
+          makeEl("span", { class: "sol-alert-tag mainnet", text: "Mainnet active" }),
+          makeEl("span", { text: "Real funds on Solana mainnet — double-check amounts and addresses before sending." })
+        )
+      );
+    }
+    if (swap.asset === "usdc" || swap.asset === "usdt") {
+      const issuer = swap.asset === "usdc" ? "Circle" : "Tether";
+      const stageOwnsFreezeId = !offerUi.on && ui.activeTab === "swaps";
+      items.push(
+        makeEl(
+          "div",
+          { id: stageOwnsFreezeId ? "sol-freeze-banner" : null, class: "sol-alert-item", role: stageOwnsFreezeId ? "alert" : null },
+          makeEl("span", {
+            class: swap.asset === "usdt" ? "sol-alert-tag freeze-usdt" : "sol-alert-tag freeze",
+            text: `${swap.symbol || swap.asset.toUpperCase()} issuer notice`,
+          }),
+          makeEl("span", { text: `${issuer} holds freeze/clawback authority on Solana. Native SOL has no issuer freeze risk.` })
+        )
+      );
+    }
+    if (swap.hasSolKey) {
+      items.push(
+        makeEl(
+          "div",
+          { class: "sol-alert-item" },
+          makeEl("span", { class: "sol-alert-tag backup", text: "Key backup" }),
+          makeEl("span", { text: "Back up this swap's Solana key file from your app data folder — it is not in your .no1dbackup file and is needed for offline recovery." })
+        )
+      );
+    }
+    if (!items.length) return null;
+    const hasRisk = swap.profile === "sol-mainnet" || swap.asset === "usdc" || swap.asset === "usdt";
+    return makeEl(
+      "div",
+      { id: "sol-stage-alerts", class: hasRisk ? "sol-alert-strip has-risk" : "sol-alert-strip", role: "note" },
+      ...items
+    );
+  }
+
+  function renderLogPre() {
+    const cls = ui.log.kind === "ok" ? "sol-log ok" : ui.log.kind === "err" ? "sol-log err" : "sol-log";
+    return makeEl("pre", { id: "sol-log", class: cls, text: ui.log.text });
   }
 
   function renderInspectorCard() {
@@ -1587,21 +2114,70 @@
       return makeEl(
         "section",
         { id: "sol-inspector", class: "sol-card" },
-        makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "This swap" })),
-        makeEl("p", { class: "sol-hint", text: "Open one of your Solana swaps, or paste an invite code, to see where it stands and what to do next." })
+        makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Active Solana swap" })),
+        makeEl(
+          "div",
+          { class: "sol-empty-cta" },
+          makeEl("p", { class: "sol-hint", text: "Start a new Solana swap, paste a partner's invite code, or post an offer to get going." }),
+          makeEl(
+            "div",
+            { class: "sol-btn-row" },
+            makeEl("button", {
+              id: "sol-empty-new-btn",
+              type: "button",
+              class: "sol-btn-primary",
+              onclick: () => setTab("new"),
+              text: "New Solana swap",
+            }),
+            makeEl("button", {
+              id: "sol-empty-offers-btn",
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => setTab("offers"),
+              text: "Post a Solana offer",
+            })
+          )
+        ),
+        makeEl(
+          "details",
+          {
+            class: "sol-advanced",
+            id: "sol-details-advanced",
+            open: ui.detailsOpen ? true : null,
+            ontoggle: (ev) => {
+              ui.detailsOpen = Boolean(ev && ev.target && ev.target.open);
+            },
+          },
+          makeEl("summary", { text: "Details & Advanced" }),
+          makeEl(
+            "div",
+            { class: "sol-advanced-body" },
+            makeEl("div", { class: "sol-advanced-group" }, makeEl("h4", { text: "Activity log" }), renderLogPre())
+          )
+        )
       );
     }
 
     const kv = (k, v) => makeEl("div", { class: "sol-kv-item" }, makeEl("span", { class: "sol-kv-k", text: k }), makeEl("span", { class: "sol-kv-v", text: v || "—" }));
+    const stage = describeSolStage(swap);
+    const countdown = formatDeadlineCountdown(swap);
+    const sym = swap.symbol || String(swap.asset || "SOL").toUpperCase();
 
-    const nextBox = swap.nextAction
-      ? makeEl(
-          "div",
-          { class: swap.nextAction.kind === "done" ? "sol-banner ok" : "sol-banner warn" },
-          makeEl("div", { class: "sol-banner-title", text: `Next step: ${swap.nextAction.label}` }),
-          makeEl("div", { class: "sol-banner-body", text: swap.nextAction.detail })
-        )
-      : null;
+    const stageCls = [
+      "sol-stage",
+      stage.tone === "due" ? "is-due" : "",
+      stage.tone === "done" ? "is-done" : "",
+      stage.tone === "danger" || isSwapMainnetBlocked(swap) ? "is-danger" : "",
+    ].filter(Boolean).join(" ");
+
+    const phasePillCls =
+      swap.phase === "settled" || swap.phase === "done"
+        ? "sol-pill ok"
+        : swap.phase === "lost"
+          ? "sol-pill danger"
+          : stage.isYourMove
+            ? "sol-pill warn"
+            : "sol-pill";
 
     const selftestBtn = makeEl("button", {
       id: "sol-selftest-btn",
@@ -1617,7 +2193,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onTick(false),
-      text: "Check progress",
+      text: "Dry-run check",
     });
     const tickWriteBtn = makeEl("button", {
       id: "sol-tick-write-btn",
@@ -1625,7 +2201,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onTick(true),
-      text: "Check progress and save",
+      text: "Refresh progress",
     });
     const statusBtn = makeEl("button", {
       id: "sol-status-btn",
@@ -1641,7 +2217,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onCheckBalance(),
-      text: "Check address balance",
+      text: "Check balance",
     });
 
     const bal = ui.balanceBox && ui.balanceBox.swapId === swap.id ? ui.balanceBox.balance : null;
@@ -1653,10 +2229,10 @@
             "div",
             { class: "sol-kv" },
             kv("Address", bal.address || ui.balanceBox.address || ""),
-            kv("SOL Balance", formatLamportsSol(bal.solLamports || "0")),
+            kv("SOL balance", formatLamportsSol(bal.solLamports || "0")),
             bal.token
               ? kv(
-                  `${bal.token.symbol || swap.symbol || String(swap.asset || "").toUpperCase()} Balance`,
+                  `${bal.token.symbol || sym} balance`,
                   bal.token.exists
                     ? `${bal.token.amount || "0"} ${bal.token.symbol || ""}`
                     : `0 ${bal.token.symbol || ""} (no token account yet)`
@@ -1664,11 +2240,11 @@
               : null,
             bal.token
               ? kv(
-                  "ATA Frozen Status",
+                  "Token account status",
                   bal.token.isFrozen
                     ? "FROZEN (transfers blocked by issuer)"
                     : bal.token.exists
-                      ? "Not frozen"
+                      ? "Active (not frozen)"
                       : "No token account yet"
                 )
               : null
@@ -1679,46 +2255,50 @@
         )
       : null;
 
-    const aliceBundleBox =
+    const copyBundleBtn =
       swap.role === "alice"
+        ? makeEl("button", {
+            id: "sol-copy-bundle-btn",
+            type: "button",
+            class: "btn ghost sm",
+            disabled: ui.busy ? true : null,
+            onclick: () => onCopyBundle(),
+            text: "Copy swap file (.bundle.json)",
+          })
+        : null;
+
+    const aliceBundleArea =
+      swap.role === "alice" && ui.bundleExport && ui.bundleExport.swapId === swap.id && ui.bundleExport.text
         ? (() => {
-            const exported = ui.bundleExport && ui.bundleExport.swapId === swap.id && ui.bundleExport.text;
-            const exportArea = exported
-              ? makeEl("textarea", {
-                  id: "sol-bundle-export-text",
-                  class: "sol-textarea",
-                  name: "bundle_export",
-                  readonly: true,
-                  placeholder: "Public swap file (.bundle.json)",
-                })
-              : null;
-            if (exportArea) exportArea.value = ui.bundleExport.text;
+            const exportArea = makeEl("textarea", {
+              id: "sol-bundle-export-text",
+              class: "sol-textarea",
+              name: "bundle_export",
+              readonly: true,
+              placeholder: "Public swap file (.bundle.json)",
+            });
+            exportArea.value = ui.bundleExport.text;
             return makeEl(
               "div",
               { id: "sol-bundle-export", class: "sol-field full" },
-              makeEl(
-                "div",
-                { class: "sol-btn-row" },
-                makeEl("button", {
-                  id: "sol-copy-bundle-btn",
-                  type: "button",
-                  class: "btn ghost sm",
-                  disabled: ui.busy ? true : null,
-                  onclick: () => onCopyBundle(),
-                  text: "Copy swap file (.bundle.json) for partner",
-                })
-              ),
+              makeEl("label", { for: "sol-bundle-export-text", text: ui.bundleExport.filename || `${swap.id}.bundle.json` }),
               exportArea
-                ? makeEl(
-                    "div",
-                    { class: "sol-field full" },
-                    makeEl("label", { for: "sol-bundle-export-text", text: ui.bundleExport.filename || `${swap.id}.bundle.json` }),
-                    exportArea
-                  )
-                : null
             );
           })()
         : null;
+
+    const sweepJumpBtn = swap.hasSolKey
+      ? makeEl("button", {
+          id: "sol-sweep-jump-btn",
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => {
+            ui.sweepOpen[swap.id] = true;
+            render();
+          },
+          text: "Sweep funds",
+        })
+      : null;
 
     const actionSel = makeEl(
       "select",
@@ -1729,6 +2309,7 @@
         onchange: (ev) => {
           ui.opForm.action = ev.target.value;
           ui.opForm.typedConfirm = "";
+          ui.reviewKey = "";
           render();
         },
       },
@@ -1753,6 +2334,19 @@
     });
     timelockInp.value = ui.opForm.timelock;
 
+    const timelockField =
+      ui.opForm.action === "lock"
+        ? makeEl(
+            "div",
+            { class: "sol-field" },
+            makeEl("label", {
+              for: "sol-op-timelock",
+              text: timelockUnset ? "Lock Timelock (required — swap timelock unset)" : "Lock Timelock Override",
+            }),
+            timelockInp
+          )
+        : null;
+
     const needsTickLockId = swap.role === "alice" && timelockUnset && !swap.observedLockId;
     let tickLockIdField = null;
     if (needsTickLockId) {
@@ -1762,7 +2356,7 @@
         type: "text",
         name: "tick_lock_id",
         value: ui.opForm.tickLockId,
-        placeholder: "Optional 64-hex lock ID from the other person (to find the escrow on Tick)",
+        placeholder: "Optional 64-hex lock ID from the other person (to find the escrow)",
         oninput: (ev) => {
           ui.opForm.tickLockId = ev.target.value;
         },
@@ -1849,31 +2443,49 @@
     });
     confirmInp.value = ui.opForm.typedConfirm;
 
-    // The review: what will be sent, in words and with the exact amount, and one button. The phrase the server checks is filled in
-    // from the swap's own expectedConfirms (the server still verifies it); typing it by hand stays available under Advanced.
     const reviewKey = `${swap.id}|${ui.opForm.action}|${expected}`;
     const reviewOpen = Boolean(expected) && ui.reviewKey === reviewKey;
     const reviewParts = /^SEND (\S+) (.+) ON (\S+)$/.exec(expected || "");
     const reviewNet = reviewParts ? reviewParts[3] : "";
-    const reviewWhere = reviewNet === "MAINNET" ? "Solana mainnet: real funds" : reviewNet === "DEVNET" ? "Solana devnet: a test network" : reviewNet === "REHEARSAL" ? "A rehearsal network on this computer" : reviewNet || "unknown";
+    const reviewWhere =
+      reviewNet === "MAINNET"
+        ? "Solana mainnet: real funds"
+        : reviewNet === "DEVNET"
+          ? "Solana devnet: a test network"
+          : reviewNet === "REHEARSAL"
+            ? "A rehearsal network on this computer"
+            : reviewNet || "unknown";
     const reviewAct = ui.opForm.action;
     const reviewAddr = (label, v) => (v ? kv(label, v) : null);
     const reviewBlocked = ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !expected;
+    const nextKind =
+      swap && swap.nextAction && typeof swap.nextAction.kind === "string"
+        ? swap.nextAction.kind.trim().toLowerCase()
+        : "";
+    const stageExpectedAction = NEXT_KIND_TO_ACTION[nextKind] || null;
+    const actionMatchesStage = Boolean(stageExpectedAction && reviewAct === stageExpectedAction);
+    const reviewOnMainStage = stage.primaryKind === "review";
+    const reviewIsDanger = reviewAct === "refund" || reviewAct === "refund_close" || !reviewOnMainStage || !actionMatchesStage;
+    const reviewOpenLabel =
+      reviewOnMainStage && stage.primaryLabel && actionMatchesStage
+        ? stage.primaryLabel
+        : `Review & ${actionLabelForSwap(currentActionSpec(), swap)}`;
+
     const reviewOpenBtn = makeEl("button", {
       id: "sol-review-open-btn",
       type: "button",
-      class: "sol-btn-danger",
+      class: reviewOnMainStage && !reviewIsDanger ? "sol-btn-due" : "sol-btn-danger",
       disabled: reviewBlocked ? true : null,
       onclick: () => {
         ui.reviewKey = reviewKey;
         render();
       },
-      text: "Review and send",
+      text: reviewOpenLabel,
     });
     const reviewSendBtn = makeEl("button", {
       id: "sol-review-send-btn",
       type: "button",
-      class: "sol-btn-danger",
+      class: reviewOnMainStage && !reviewIsDanger ? "sol-btn-due" : "sol-btn-danger",
       disabled: reviewBlocked ? true : null,
       onclick: async () => {
         ui.opForm.typedConfirm = expected;
@@ -1881,7 +2493,6 @@
         try {
           await onHtlcAction(true);
         } finally {
-          // the filled-in phrase is for this one send: a failed send must not leave the hand-typed "Send now" button unlocked
           ui.opForm.typedConfirm = "";
           render();
         }
@@ -1918,32 +2529,107 @@
           reviewNet === "MAINNET" ? makeEl("p", { class: "sol-hint", text: "This sends a real transaction with real funds. It cannot be taken back." }) : null,
           makeEl("div", { class: "sol-btn-row" }, reviewSendBtn, reviewCancelBtn)
         )
-      : makeEl("div", { id: "sol-review", class: "sol-btn-row" }, reviewOpenBtn);
+      : makeEl("div", { id: "sol-review", class: "sol-btn-row" }, reviewOpenBtn, dryRunBtn);
 
-    const claimNoidNote =
-      aliceRefundNoWallet
-        ? makeEl(
+    const claimNoidNote = aliceRefundNoWallet
+      ? makeEl(
+          "div",
+          { id: "sol-alice-noid-refund-guide", class: "sol-banner warn", role: "alert" },
+          makeEl("div", { class: "sol-banner-title", text: "Refund your NOID from your own Parano1d wallet" }),
+          makeEl("div", {
+            class: "sol-banner-body",
+            text:
+              `This desktop app does not hold your Parano1d wallet key. After Parano1d block ${swap.deadlineHeight || "(deadline)"} ` +
+              `use the Parano1d wallet holding ${swap.aliceNoid || "your NOID address"} (contract deposit address: ${swap.contractRoot || "in swap file"}) to claim your refund.`,
+          })
+        )
+      : ui.opForm.action === "claim_noid"
+        ? makeEl("p", {
+            class: "sol-hint",
+            text: "Sends your NOID claim (or post-deadline refund) on Parano1d using your configured external Parano1d wallet.",
+          })
+        : null;
+
+    // Main stage primary action block
+    const primaryControls = [];
+    if (stage.primaryKind === "review") {
+      if (timelockUnset && ui.opForm.action === "lock" && timelockField) {
+        primaryControls.push(timelockField);
+      }
+      if (claimNoidNote) primaryControls.push(claimNoidNote);
+      primaryControls.push(reviewBox);
+    } else if (stage.primaryKind === "selftest") {
+      primaryControls.push(
+        makeEl(
+          "div",
+          { class: "sol-btn-row" },
+          makeEl("button", {
+            id: "sol-primary-selftest-btn",
+            type: "button",
+            class: "sol-btn-due",
+            disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+            onclick: () => onSelftest(),
+            text: stage.primaryLabel || "Run safety self-check",
+          })
+        )
+      );
+    } else if (stage.primaryKind === "tick") {
+      primaryControls.push(
+        makeEl(
+          "div",
+          { class: "sol-btn-row" },
+          makeEl("button", {
+            id: "sol-primary-tick-btn",
+            type: "button",
+            class: "sol-btn-due",
+            disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+            onclick: () => onTick(true),
+            text: stage.primaryLabel || "Refresh progress",
+          })
+        )
+      );
+    }
+
+    // Solana deposit / receiving address box with CSP-safe QR toggle
+    const mySolAddr = swap.solKeyPubkey || (swap.role === "bob" ? swap.bobSender : swap.aliceReceiver) || "";
+    const bobNeedsDepositHint = swap.role === "bob" && (swap.phase === "created" || swap.phase === "init" || swap.phase === "ready" || swap.phase === "noid_funded" || swap.phase === "funded");
+    const solDepositBox = mySolAddr
+      ? makeEl(
+          "div",
+          { id: "sol-deposit-box", class: "sol-deposit-box" },
+          makeEl("div", {
+            class: "sol-deposit-title",
+            text: swap.role === "bob" ? "Your Solana deposit address" : "Your Solana receiving address",
+          }),
+          bobNeedsDepositHint
+            ? makeEl("p", {
+                class: "sol-hint",
+                text:
+                  swap.asset === "sol"
+                    ? `Send ${swap.solAmount} SOL (plus a small amount of SOL for network fees) to this address before locking.`
+                    : `Send ${swap.solAmount} ${sym} plus a small amount of SOL for network fees to this address before locking.`,
+              })
+            : null,
+          makeEl(
             "div",
-            { id: "sol-alice-noid-refund-guide", class: "sol-banner warn", role: "alert" },
-            makeEl("div", { class: "sol-banner-title", text: "Refund your NOID from your own Parano1d wallet" }),
-            makeEl("div", {
-              class: "sol-banner-body",
-              text:
-                `This desktop app does not hold your Parano1d wallet key. After Parano1d block ${swap.deadlineHeight || "(deadline)"} ` +
-                `use the Parano1d wallet holding ${swap.aliceNoid || "your NOID address"} (contract root: ${swap.contractRoot || "in swap file"}), ` +
-                `or run: swap-cli sol claim --swap ${swap.id}.sol.json --wallet <your-wallet> --noid-rpc <url1> --noid-rpc-2 <url2> --submit`,
+            { class: "sol-copy-row" },
+            makeEl("div", { id: "sol-deposit-address", class: "sol-mono-val", text: mySolAddr }),
+            makeEl("button", {
+              id: "sol-copy-sol-address",
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => copyString(mySolAddr, "Solana address"),
+              text: "Copy",
             })
-          )
-        : ui.opForm.action === "claim_noid"
-          ? makeEl("p", {
-              class: "sol-hint",
-              text: "claim_noid sends to the Parano1d node: you claim the NOID with the revealed secret, or, if you gave NOID, you refund it (this needs the server's --wallet-path).",
-            })
-          : null;
+          ),
+          renderQrControl("sol-address", mySolAddr, swap.role === "bob" ? "Your Solana deposit address" : "Your Solana receiving address", swap.id)
+        )
+      : null;
 
     if (ui.sweepForm.swapId !== swap.id) {
       ui.sweepForm.swapId = swap.id;
       ui.sweepForm.asset = swap.asset === "usdc" || swap.asset === "usdt" ? swap.asset : "sol";
+      ui.sweepForm.to = "";
       ui.sweepForm.typedConfirm = "";
       ui.sweepForm.dryRun = null;
     }
@@ -1962,6 +2648,7 @@
                 ui.sweepForm.asset = ev.target.value;
                 ui.sweepForm.typedConfirm = "";
                 ui.sweepForm.dryRun = null;
+                ui.sweepOpen[swap.id] = true;
                 render();
               },
             },
@@ -1982,6 +2669,8 @@
               ui.sweepForm.dryRun = null;
               const prevEl = byId("sol-sweep-preview");
               if (prevEl && typeof prevEl.remove === "function") prevEl.remove();
+              const destSum = byId("sol-sweep-summary-dest");
+              if (destSum) destSum.textContent = ui.sweepForm.to.trim() || "Not entered yet";
               const expNow = expectedSweepConfirm(swap);
               const expEl = byId("sol-sweep-expected-confirm");
               if (expEl) expEl.textContent = expNow || "Enter destination Solana address above";
@@ -2019,57 +2708,52 @@
             },
           });
           sweepConfirmInp.value = ui.sweepForm.typedConfirm;
+
           const dr = ui.sweepForm.dryRun && ui.sweepForm.dryRun.result;
-          const sweepDrySummary = dr
-            ? makeEl(
-                "div",
-                { id: "sol-sweep-preview", class: "sol-review-box", role: "status" },
-                makeEl("div", { class: "sol-kv" },
-                  kv("From", dr.from || swap.solKeyPubkey || ""),
-                  kv("To", dr.to || ui.sweepForm.to.trim()),
-                  dr.asset === "sol"
-                    ? kv("Sweep amount", formatLamportsSol(dr.sweepLamports || "0"))
-                    : kv(`Sweep amount (${dr.symbol || String(dr.asset || "").toUpperCase()})`, String(dr.amount || dr.amountUnits || "0")),
-                  kv("Network fee", formatLamportsSol(dr.feeLamports || "0")),
-                  dr.createsDestinationAta ? kv("Creates destination token account", "Yes (rent paid from swap SOL)") : null,
-                  dr.closesSourceAta ? kv("Closes empty source token account", `Yes (reclaims ${formatLamportsSol(dr.reclaimedRentLamports || "0")})`) : null
-                )
+          const factRow = (k, v, ddId) =>
+            makeEl("div", {}, makeEl("dt", { text: k }), makeEl("dd", { id: ddId || null, text: v }));
+
+          const sweepReviewCard = makeEl(
+            "div",
+            { id: "sol-sweep-review-card", class: "sol-review-box" },
+            makeEl("h4", { text: "Review and confirm" }),
+            makeEl(
+              "dl",
+              { class: "sol-review-facts" },
+              factRow("Asset", String(ui.sweepForm.asset || "sol").toUpperCase()),
+              factRow("Network", profileDisplay(swap.profile)),
+              factRow("From swap address", swap.solKeyPubkey || "—"),
+              factRow("Destination", ui.sweepForm.to.trim() || "Not entered yet", "sol-sweep-summary-dest"),
+              factRow(
+                "Estimated fee / rent reclaim",
+                dr
+                  ? `${formatLamportsSol(dr.feeLamports || "0")}${dr.closesSourceAta ? ` · reclaims ${formatLamportsSol(dr.reclaimedRentLamports || "0")}` : ""}`
+                  : "Click Preview sweep to calculate"
               )
-            : null;
-          return makeEl(
-            "details",
-            { class: "sol-adv", id: "sol-sweep-section", open: swap.isTerminal ? true : null },
-            makeEl("summary", { text: "Withdraw from swap address (Sweep to your wallet)" }),
-            !swap.isTerminal
-              ? makeEl("div", { class: "sol-banner warn", role: "alert" },
-                  makeEl("div", { class: "sol-banner-body", text: `This swap is still in progress (${swap.phase}). Only sweep after the swap finishes or if you are rescuing unused coins.` }))
-              : null,
-            swap.asset === "usdc" || swap.asset === "usdt"
-              ? makeEl("p", { class: "sol-hint", text: `Sweep ${swap.asset.toUpperCase()} first (this also reclaims token account rent back into this address), then sweep SOL.` })
-              : null,
-            makeEl(
-              "div",
-              { class: "sol-form-grid" },
-              makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-sweep-asset", text: "Coin to sweep" }), sweepAssetSel),
-              makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-sweep-to", text: "Destination Solana address" }), sweepToInp)
             ),
-            makeEl(
-              "div",
-              { class: "sol-btn-row" },
-              makeEl("button", {
-                id: "sol-sweep-dryrun-btn",
-                type: "button",
-                class: "btn ghost sm",
-                disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
-                onclick: () => onSweep(false),
-                text: "Check sweep first (nothing is sent)",
-              })
-            ),
-            sweepDrySummary,
+            dr
+              ? makeEl(
+                  "div",
+                  { id: "sol-sweep-preview", class: "sol-code-box", role: "status" },
+                  makeEl("div", { class: "sol-banner-title", text: "Preview result (nothing sent)" }),
+                  makeEl(
+                    "dl",
+                    { class: "sol-review-facts" },
+                    factRow("From", dr.from || swap.solKeyPubkey || ""),
+                    factRow("Destination", dr.to || ui.sweepForm.to.trim()),
+                    dr.asset === "sol"
+                      ? factRow("Sweep amount", formatLamportsSol(dr.sweepLamports || "0"))
+                      : factRow(`Sweep amount (${dr.symbol || String(dr.asset || "").toUpperCase()})`, String(dr.amount || dr.amountUnits || "0")),
+                    factRow("Network fee", formatLamportsSol(dr.feeLamports || "0")),
+                    dr.createsDestinationAta ? factRow("Creates destination token account", "Yes (rent paid from swap SOL)") : null,
+                    dr.closesSourceAta ? factRow("Closes empty source token account", `Yes (reclaims ${formatLamportsSol(dr.reclaimedRentLamports || "0")})`) : null
+                  )
+                )
+              : null,
             makeEl(
               "div",
               { class: "sol-send-guard" },
-              makeEl("div", { class: "sol-kv-k", text: "Type this exact phrase to send the sweep" }),
+              makeEl("div", { class: "sol-kv-k", text: "Type this exact phrase to confirm the sweep" }),
               makeEl("div", { id: "sol-sweep-expected-confirm", class: "sol-confirm-expected", text: sweepExpected || "Enter destination Solana address above" }),
               makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-sweep-confirm", text: "Type exact confirmation phrase above" }), sweepConfirmInp),
               makeEl(
@@ -2081,109 +2765,199 @@
                   class: "sol-btn-danger",
                   disabled: ui.busy || isSwapMainnetBlocked(swap) || !sweepConfirmMatched ? true : null,
                   onclick: () => onSweep(true),
-                  text: "Sweep now",
+                  text: "Confirm Sweep",
                 })
               )
             )
           );
+
+          const isOpen = ui.sweepOpen[swap.id] !== undefined ? Boolean(ui.sweepOpen[swap.id]) : Boolean(swap.isTerminal);
+          return makeEl(
+            "details",
+            {
+              class: "sol-sweep-card",
+              id: "sol-sweep-section",
+              open: isOpen ? true : null,
+              ontoggle: (ev) => {
+                ui.sweepOpen[swap.id] = Boolean(ev && ev.target && ev.target.open);
+              },
+            },
+            makeEl("summary", { text: "Sweep funds to your wallet" }),
+            !swap.isTerminal
+              ? makeEl(
+                  "div",
+                  { class: "sol-banner warn", role: "alert" },
+                  makeEl("div", {
+                    class: "sol-banner-body",
+                    text: `This swap is still in progress (${phaseDisplay(swap.phase)}). Only sweep after the swap finishes or if you are rescuing unused coins.`,
+                  })
+                )
+              : null,
+            swap.asset === "usdc" || swap.asset === "usdt"
+              ? makeEl("p", {
+                  class: "sol-hint",
+                  text: `Sweep ${swap.asset.toUpperCase()} first (this reclaims token account rent back into this address), then sweep SOL.`,
+                })
+              : null,
+            makeEl(
+              "div",
+              { class: "sol-form-grid" },
+              makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-sweep-asset", text: "Asset" }), sweepAssetSel),
+              makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-sweep-to", text: "Destination Solana address" }), sweepToInp)
+            ),
+            makeEl(
+              "div",
+              { class: "sol-btn-row" },
+              makeEl("button", {
+                id: "sol-sweep-dryrun-btn",
+                type: "button",
+                class: "btn sm",
+                disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+                onclick: () => onSweep(false),
+                text: "Preview sweep (nothing sent)",
+              })
+            ),
+            sweepReviewCard
+          );
         })()
       : null;
 
+    // Full offline recovery details live inside Details & Advanced (keeps #sol-inspector-key-warn in DOM without raw CLI paths on main stage)
     const inspectorKeyWarn = swap.hasSolKey
       ? makeEl(
           "div",
           { id: "sol-inspector-key-warn", class: "sol-banner warn", role: "note" },
-          makeEl("div", { class: "sol-banner-title", text: "Backup notice for this Solana swap key" }),
+          makeEl("div", { class: "sol-banner-title", text: "Offline recovery & key file location" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: `File: sol/${swap.id}.sol.json (${SOL_DATA_FOLDER_SAY}). NOT in your .no1dbackup file. Copy this file and keep your recovery code (offline recovery: desktop/tools/recovery.js sol-passphrase ${swap.id}).`,
+            text: `File: sol/${swap.id}.sol.json (${SOL_DATA_FOLDER_SAY}). NOT in your .no1dbackup file. Copy this file and keep your recovery code (offline recovery: sol-passphrase ${swap.id}).`,
           })
         )
       : null;
 
-    return makeEl(
-      "section",
-      { id: "sol-inspector", class: "sol-card" },
+    const detailsAdvanced = makeEl(
+      "details",
+      {
+        class: "sol-advanced",
+        id: "sol-details-advanced",
+        open: ui.detailsOpen ? true : null,
+        ontoggle: (ev) => {
+          ui.detailsOpen = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Details & Advanced" }),
       makeEl(
         "div",
-        { class: "sol-card-head" },
-        makeEl("h3", { text: `Active Swap: ${swap.id}` }),
+        { class: "sol-advanced-body" },
         makeEl(
           "div",
-          { class: "sol-btn-row" },
-          makeEl("span", { class: "sol-pill", text: swap.role === "alice" ? "You give NOID" : `You give ${swap.symbol || String(swap.asset || "").toUpperCase()}` }),
-          makeEl("span", { class: assetPillClass(swap.asset) }, mark(String(swap.asset || "").toLowerCase()), swap.symbol || String(swap.asset || "").toUpperCase()),
-          makeEl("span", { class: swap.isTerminal ? "sol-pill ok" : "sol-pill warn", text: swap.phase })
-        )
-      ),
-      nextBox,
-      makeEl(
-        "div",
-        { class: "sol-kv" },
-        kv("Cluster / Profile", `${swap.profile} (${swap.cluster})`),
-        kv("NOID Amount", `${swap.noidAmount} NOID (${swap.amountMicronoid} micro)`),
-        kv("Solana Amount", `${swap.solAmount} ${swap.symbol || ""}`),
-        kv("Program ID", swap.programId),
-        kv(swap.role === "alice" ? "Your Solana address" : "The other person's Solana address", swap.aliceReceiver),
-        kv(swap.role === "alice" ? "The other person's Solana address" : "Your Solana address", swap.bobSender),
-        kv(swap.role === "alice" ? "Your NOID address" : "The other person's NOID address", swap.aliceNoid),
-        kv(swap.role === "alice" ? "The other person's NOID address" : "Your NOID address", swap.bobNoid),
-        kv("Sealed Signing Pubkey", swap.solKeyPubkey || "External / none"),
-        kv("Escrow PDA", swap.observedEscrowPda || swap.escrowPda || (swap.pendingIntent && swap.pendingIntent.escrowPda) || "Derived on lock"),
-        kv("Lock ID", swap.observedLockId || swap.lockId || (swap.pendingIntent && swap.pendingIntent.lockIdHex) || "None"),
-        kv("Timelock (Unix)", swap.timelock ? String(swap.timelock) : "Unset")
-      ),
-      renderFundNoidBox(swap),
-      aliceBundleBox,
-      tickLockIdField,
-      makeEl("div", { id: "sol-checks", class: "sol-btn-row" }, selftestBtn, tickReadBtn, tickWriteBtn, statusBtn, balanceBtn),
-      balanceBox,
-      makeEl(
-        "div",
-        { class: "sol-form-grid" },
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-action-kind", text: "Next step" }), actionSel),
-        ui.opForm.action === "lock"
-          ? makeEl(
+          { class: "sol-advanced-group" },
+          makeEl("h4", { text: "Technical IDs & addresses" }),
+          makeEl(
+            "div",
+            { class: "sol-kv" },
+            kv("Cluster / Profile", `${swap.profile} (${swap.cluster})`),
+            kv("NOID amount (micro-NOID)", `${swap.noidAmount} NOID (${swap.amountMicronoid})`),
+            kv("Solana amount", `${swap.solAmount} ${sym}`),
+            kv("Program ID", swap.programId),
+            kv(swap.role === "alice" ? "Your Solana address" : "The other person's Solana address", swap.aliceReceiver),
+            kv(swap.role === "alice" ? "The other person's Solana address" : "Your Solana address", swap.bobSender),
+            kv(swap.role === "alice" ? "Your NOID address" : "The other person's NOID address", swap.aliceNoid),
+            kv(swap.role === "alice" ? "The other person's NOID address" : "Your NOID address", swap.bobNoid),
+            kv("Sealed Signing Pubkey", swap.solKeyPubkey || "External / none"),
+            kv("Escrow PDA", swap.observedEscrowPda || swap.escrowPda || (swap.pendingIntent && swap.pendingIntent.escrowPda) || "Derived on lock"),
+            kv("Lock ID", swap.observedLockId || swap.lockId || (swap.pendingIntent && swap.pendingIntent.lockIdHex) || "None"),
+            kv("Timelock (Unix)", swap.timelock ? String(swap.timelock) : "Unset")
+          )
+        ),
+        makeEl(
+          "div",
+          { class: "sol-advanced-group" },
+          makeEl("h4", { text: "Diagnostics & manual actions" }),
+          makeEl("div", { id: "sol-adv-checks", class: "sol-btn-row" }, selftestBtn, tickReadBtn, statusBtn),
+          tickLockIdField,
+          makeEl(
+            "div",
+            { class: "sol-form-grid" },
+            makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-action-kind", text: "Manual step" }), actionSel),
+            !(reviewOnMainStage && timelockUnset) ? timelockField : null,
+            ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override (micro-lamports/CU)" }), feeInp) : null,
+            ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-max-priority-fee", text: "Max Fee Cap (micro-lamports/CU, default 100000)" }), maxFeeInp) : null
+          ),
+          !reviewOnMainStage ? claimNoidNote : null,
+          !reviewOnMainStage ? reviewBox : null,
+          makeEl(
+            "details",
+            { class: "sol-adv", id: "sol-typed" },
+            makeEl("summary", { text: "Type the confirmation phrase yourself" }),
+            makeEl(
               "div",
-              { class: "sol-field" },
-              makeEl("label", {
-                for: "sol-op-timelock",
-                text: timelockUnset ? "Lock Timelock (required — swap timelock unset)" : "Lock Timelock Override",
-              }),
-              timelockInp
+              { class: "sol-send-guard" },
+              makeEl("div", { class: "sol-kv-k", text: "The phrase the program checks before it sends" }),
+              makeEl("div", { id: "sol-expected-confirm", class: "sol-confirm-expected", text: expected || "Unavailable" }),
+              makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-live-confirm-text", text: "Type exact confirmation phrase above" }), confirmInp),
+              makeEl("div", { class: "sol-btn-row" }, sendBtn)
             )
+          )
+        ),
+        inspectorKeyWarn
+          ? makeEl("div", { class: "sol-advanced-group" }, makeEl("h4", { text: "Backup & recovery" }), inspectorKeyWarn)
           : null,
-        ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override (micro-lamports/CU)" }), feeInp) : null,
-        ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-max-priority-fee", text: "Max Fee Cap (micro-lamports/CU, default 100000)" }), maxFeeInp) : null
-      ),
-      claimNoidNote,
-      makeEl("div", { class: "sol-btn-row" }, dryRunBtn),
-      reviewBox,
-      makeEl(
-        "details",
-        { class: "sol-adv", id: "sol-typed" },
-        makeEl("summary", { text: "Advanced: type the confirmation phrase yourself" }),
-        makeEl(
-          "div",
-          { class: "sol-send-guard" },
-          makeEl("div", { class: "sol-kv-k", text: "The phrase the program checks before it sends" }),
-          makeEl("div", { id: "sol-expected-confirm", class: "sol-confirm-expected", text: expected || "Unavailable" }),
-          makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-live-confirm-text", text: "Type exact confirmation phrase above" }), confirmInp),
-          makeEl("div", { class: "sol-btn-row" }, sendBtn)
-        )
-      ),
-      inspectorKeyWarn,
-      sweepSection
+        makeEl("div", { class: "sol-advanced-group" }, makeEl("h4", { text: "Activity log" }), renderLogPre())
+      )
     );
-  }
 
-  function renderLogCard() {
-    const cls = ui.log.kind === "ok" ? "sol-log ok" : ui.log.kind === "err" ? "sol-log err" : "sol-log";
     return makeEl(
       "section",
-      { class: "sol-card" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "What happened" })),
-      makeEl("pre", { id: "sol-log", class: cls, text: ui.log.text })
+      { id: "sol-inspector", class: stageCls },
+      renderStepper(swap),
+      makeEl(
+        "div",
+        { class: "sol-stage-head" },
+        makeEl(
+          "div",
+          { class: "sol-stage-pair" },
+          makeEl(
+            "h3",
+            { class: "sol-stage-title" },
+            mark("noid"),
+            `${swap.noidAmount} NOID ↔ `,
+            mark(String(swap.asset || "").toLowerCase()),
+            `${swap.solAmount} ${sym}`
+          ),
+          makeEl("span", { class: "sol-stage-id", text: swap.id })
+        ),
+        makeEl(
+          "div",
+          { class: "sol-stage-meta" },
+          makeEl("span", { class: "sol-pill", text: swap.role === "alice" ? "You give NOID" : `You give ${sym}` }),
+          makeEl("span", { class: assetPillClass(swap.asset) }, mark(String(swap.asset || "").toLowerCase()), sym),
+          makeEl("span", { id: "sol-stage-status", class: phasePillCls, text: phaseDisplay(swap.phase) }),
+          makeEl("span", { class: "sol-pill", text: profileDisplay(swap.profile) }),
+          countdown
+            ? makeEl("span", {
+                id: "sol-deadline-countdown",
+                class: countdown.warn ? "sol-pill countdown warn" : "sol-pill countdown",
+                text: countdown.text,
+              })
+            : null
+        )
+      ),
+      renderStageAlertStrip(swap),
+      makeEl(
+        "div",
+        { id: "sol-stage-action", class: "sol-stage-action" },
+        makeEl("div", { class: "sol-stage-headline", text: stage.headline }),
+        makeEl("p", { class: "sol-stage-detail", text: stage.detail }),
+        ...primaryControls,
+        makeEl("div", { id: "sol-checks", class: "sol-btn-row sol-stage-secondary" }, tickWriteBtn, balanceBtn, copyBundleBtn, sweepJumpBtn)
+      ),
+      balanceBox,
+      aliceBundleArea,
+      solDepositBox,
+      renderFundNoidBox(swap),
+      sweepSection,
+      detailsAdvanced
     );
   }
 
@@ -2274,6 +3048,7 @@
     }
   }
   async function onOfferPrepare() {
+    if (isMainnetBlocked(true)) return;
     const f = offerUi.form;
     const out = await offerRun(offerUi, async () => {
       const r = await apiJson("POST", "/api/sol/offer/prepare", { asset: offerUi.coin.toUpperCase(), noid_amount: f.noid.trim(), amount: f.amount.trim(), bob_noid: f.bobNoid.trim() });
@@ -2324,6 +3099,7 @@
     if (r && r.swap && r.swap.id) {
       st.bundle = "";
       offerUi.on = false;
+      ui.activeTab = "swaps";
       ui.selectedSwapId = r.swap.id;
       ui.selectedSwap = r.swap;
       syncActionFromNext(r.swap);
@@ -2339,7 +3115,7 @@
   async function onOfferSweep(o, send) {
     const st = offerState(o.offer);
     if (st.busy) return;
-    if (ui.capabilities && ui.capabilities.mainnetBlocked === true) return;
+    if (isMainnetBlocked(true)) return;
     st.sweepOpen = true;
     const asset = st.sweepAsset || (String(o.asset || "").toUpperCase() === "USDC" ? "usdc" : "sol");
     const to = st.sweepTo.trim();
@@ -2428,7 +3204,7 @@
       if (openBranch) {
         if (st.confirmWithdraw) {
           wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: `sol-offer-withdraw-say-${o.offer}`, text: OFFER_WITHDRAW_SAY }));
-          row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-withdraw-confirm-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; return onOfferStatus(o.offer, "closed", true, p.d); }, text: "Withdraw offer" }));
+          row.appendChild(makeEl("button", { type: "button", class: "sol-btn-danger", id: `sol-offer-withdraw-confirm-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; return onOfferStatus(o.offer, "closed", true, p.d); }, text: "Withdraw offer" }));
           row.appendChild(makeEl("button", { type: "button", class: "btn ghost sm", id: `sol-offer-withdraw-back-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; render(); }, text: "Back" }));
         } else {
           row.appendChild(makeEl("button", { type: "button", class: "btn sm", id: `sol-offer-withdraw-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = true; render(); }, text: "Withdraw offer" }));
@@ -2481,7 +3257,24 @@
         { class: "sol-offer-swap" },
         makeEl("h4", { text: "Swap made from this offer" }),
         makeEl("p", { class: "plain", text: `Swap ${o.swap_name} is already made from this offer.` }),
-        makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-open-swap-${o.offer}`, onclick: () => { offerUi.on = false; ui.selectedSwapId = o.swap_name; render(); }, text: "Open this swap" }))
+        makeEl(
+          "div",
+          { class: "sol-btn-row" },
+          makeEl("button", {
+            type: "button",
+            class: "sol-btn-primary",
+            id: `sol-offer-open-swap-${o.offer}`,
+            onclick: () => {
+              offerUi.on = false;
+              ui.activeTab = "swaps";
+              ui.selectedSwapId = o.swap_name;
+              ui.selectedSwap = existing;
+              syncActionFromNext(existing);
+              render();
+            },
+            text: "Open this swap",
+          })
+        )
       );
     }
     const area = makeEl("textarea", { id: `sol-offer-bundle-${o.offer}`, name: "offer_bundle_json", class: "sol-textarea", placeholder: "Paste the contents of the other person's .bundle.json file", oninput: (ev) => { st.bundle = ev.target.value; } });
@@ -2517,7 +3310,7 @@
       ...assets.map((a) => makeEl("option", { value: a, selected: st.sweepAsset === a ? true : null, text: a.toUpperCase() }))
     );
     assetSel.value = st.sweepAsset;
-    const blocked = Boolean(ui.capabilities && ui.capabilities.mainnetBlocked === true);
+    const blocked = isMainnetBlocked(true);
 
     const toInp = makeEl("input", {
       id: `sol-offer-sweep-to-${o.offer}`,
@@ -2574,7 +3367,7 @@
     const previewBox = dr
       ? makeEl(
           "div",
-          { id: `sol-offer-sweep-preview-${o.offer}`, class: "sol-review-box", role: "status" },
+          { id: `sol-offer-sweep-preview-${o.offer}`, class: "sol-code-box", role: "status" },
           offerFacts([
             ["From", dr.from || o.bob_sol, true],
             ["To", dr.to || st.sweepTo.trim(), true],
@@ -2589,7 +3382,7 @@
     return makeEl(
       "details",
       {
-        class: "sol-adv",
+        class: "sol-sweep-card",
         id: `sol-offer-sweep-${o.offer}`,
         open: st.sweepOpen || Boolean(st.sweepDryRun || st.sweepMsg || st.sweepOk) ? true : null,
         ontoggle: (ev) => {
@@ -2612,30 +3405,35 @@
         makeEl("button", {
           id: `sol-offer-sweep-check-${o.offer}`,
           type: "button",
-          class: "btn ghost sm",
+          class: "btn sm",
           disabled: st.busy || blocked || o.key_ready === false ? true : null,
           onclick: () => onOfferSweep(o, false),
-          text: "Check sweep first (nothing is sent)",
+          text: "Preview sweep (nothing sent)",
         })
       ),
-      previewBox,
       makeEl(
         "div",
-        { class: "sol-send-guard" },
-        makeEl("div", { class: "sol-kv-k", text: "Type this exact phrase to send the sweep" }),
-        makeEl("div", { id: `sol-offer-sweep-expected-${o.offer}`, class: "sol-confirm-expected", text: expected || "Enter destination Solana address above" }),
-        makeEl("div", { class: "sol-field" }, makeEl("label", { for: `sol-offer-sweep-confirm-${o.offer}`, text: "Type exact confirmation phrase above" }), confirmInp),
+        { class: "sol-review-box" },
+        makeEl("h4", { text: "Review and confirm" }),
+        previewBox,
         makeEl(
           "div",
-          { class: "sol-btn-row" },
-          makeEl("button", {
-            id: `sol-offer-sweep-send-${o.offer}`,
-            type: "button",
-            class: "sol-btn-danger",
-            disabled: st.busy || blocked || o.key_ready === false || !matched ? true : null,
-            onclick: () => onOfferSweep(o, true),
-            text: "Sweep now",
-          })
+          { class: "sol-send-guard" },
+          makeEl("div", { class: "sol-kv-k", text: "Type this exact phrase to send the sweep" }),
+          makeEl("div", { id: `sol-offer-sweep-expected-${o.offer}`, class: "sol-confirm-expected", text: expected || "Enter destination Solana address above" }),
+          makeEl("div", { class: "sol-field" }, makeEl("label", { for: `sol-offer-sweep-confirm-${o.offer}`, text: "Type exact confirmation phrase above" }), confirmInp),
+          makeEl(
+            "div",
+            { class: "sol-btn-row" },
+            makeEl("button", {
+              id: `sol-offer-sweep-send-${o.offer}`,
+              type: "button",
+              class: "sol-btn-danger",
+              disabled: st.busy || blocked || o.key_ready === false || !matched ? true : null,
+              onclick: () => onOfferSweep(o, true),
+              text: "Confirm Sweep",
+            })
+          )
         )
       ),
       st.sweepOk ? makeEl("p", { class: "plain", role: "status", text: st.sweepOk }) : null,
@@ -2671,7 +3469,7 @@
     const coin = offerUi.coin;
     const COIN = coin.toUpperCase();
     const f = offerUi.form;
-    const blocked = Boolean(ui.capabilities && ui.capabilities.mainnetBlocked === true);
+    const blocked = isMainnetBlocked(true);
     const locked = Boolean(ui.capabilities && ui.capabilities.passphraseStatus && !ui.capabilities.passphraseStatus.ready);
     const head = makeEl(
       "header",
@@ -2716,11 +3514,12 @@
     );
     const cards = offerUi.list.map((o) => renderOfferCard(o));
     const listSec = cards.length ? makeEl("div", { class: "sol-offer-list", id: "sol-offer-list" }, makeEl("h3", { class: "sol-offer-list-head", text: "Your offers" }), ...cards) : null;
-    return makeEl("div", { class: "sol-shell sol-offer-shell", id: "sol-offer-screen" }, head, renderOfferBanners(), makeEl("div", { class: "sol-col sol-offer-col" }, form, listSec));
+    return makeEl("div", { class: "sol-shell sol-offer-shell", id: "sol-offer-screen" }, head, renderSubNav(), renderOfferBanners(), makeEl("div", { class: "sol-col sol-offer-col" }, form, listSec));
   }
 
   async function openOfferScreen(coin) {
     offerUi.on = true;
+    ui.activeTab = "offers";
     offerUi.coin = coin === "usdc" ? "usdc" : "sol";
     offerUi.msg = "";
     setNotice(null);
@@ -2786,16 +3585,91 @@
       makeEl("div", { class: "sol-head-tools" }, passPill, refreshBtn)
     );
 
-    const bodyGrid = makeEl(
+    const selectedIsMainnet = ui.selectedSwap ? ui.selectedSwap.profile === "sol-mainnet" : ui.config.profile === "sol-mainnet";
+    const missingSolRpc = !ui.config.rpc.trim() || (selectedIsMainnet && !ui.config.rpc2.trim());
+    const missingNoidRpc = !ui.config.noidRpc.trim() || (selectedIsMainnet && !ui.config.noidRpc2.trim());
+    const missingRpcs = missingSolRpc || missingNoidRpc;
+    const rpcPrompt = missingRpcs
+      ? makeEl(
+          "div",
+          { id: "sol-rpc-prompt", class: "sol-rpc-prompt", role: "status" },
+          makeEl("span", {
+            text: missingSolRpc && missingNoidRpc
+              ? "Solana and Parano1d RPC connections need setup before running live actions."
+              : missingSolRpc
+                ? (selectedIsMainnet && ui.config.rpc.trim() ? "A second Solana mainnet RPC connection is required." : "Solana RPC connection is not configured yet.")
+                : (selectedIsMainnet && ui.config.noidRpc.trim() ? "A second Parano1d mainnet RPC connection is required." : "Parano1d RPC connection is not configured yet."),
+          }),
+          makeEl("button", {
+            id: "sol-rpc-prompt-btn",
+            type: "button",
+            class: "btn ghost sm",
+            onclick: () => setTab("settings"),
+            text: "Open Settings & RPCs",
+          })
+        )
+      : null;
+
+    const swapsView = makeEl(
       "div",
-      { class: "sol-grid" },
-      makeEl("div", { class: "sol-col" }, renderConfigCard(), renderInvitationCard(), renderCreateCard()),
-      makeEl("div", { class: "sol-col" }, renderSwapListCard(), renderInspectorCard(), renderLogCard())
+      {
+        id: "sol-view-swaps",
+        class: "sol-tabpanel",
+        role: "tabpanel",
+        "aria-labelledby": "sol-tab-swaps",
+        hidden: ui.activeTab !== "swaps" ? true : null,
+      },
+      rpcPrompt,
+      makeEl(
+        "div",
+        { class: ui.swaps.length > 0 ? "sol-swaps-layout has-swaps" : "sol-swaps-layout" },
+        ui.swaps.length > 0 ? renderSwapListCard() : makeEl("div", { id: "sol-swap-list", hidden: true }),
+        renderInspectorCard()
+      )
     );
 
-    const shell = makeEl("div", { class: "sol-shell" }, head, renderBanners(), bodyGrid);
+    const newSwapView = makeEl(
+      "div",
+      {
+        id: "sol-view-new",
+        class: "sol-tabpanel",
+        role: "tabpanel",
+        "aria-labelledby": "sol-tab-new",
+        hidden: ui.activeTab !== "new" ? true : null,
+      },
+      makeEl("div", { class: "sol-focused-col" }, renderAssetPickerCard(), renderInvitationCard(), renderCreateCard())
+    );
+
+    const settingsView = makeEl(
+      "div",
+      {
+        id: "sol-view-settings",
+        class: "sol-tabpanel",
+        role: "tabpanel",
+        "aria-labelledby": "sol-tab-settings",
+        hidden: ui.activeTab !== "settings" ? true : null,
+      },
+      makeEl("div", { class: "sol-focused-col" }, renderSettingsCard())
+    );
+
+    const shell = makeEl("div", { class: "sol-shell" }, head, renderSubNav(), renderBanners(), swapsView, newSwapView, settingsView);
     rootEl.textContent = "";
     rootEl.appendChild(shell);
+  }
+
+  function setTab(tab) {
+    const next = String(tab || "swaps").toLowerCase();
+    if (next === "offers") {
+      return openOfferScreen(offerUi.coin);
+    }
+    offerUi.on = false;
+    if (next === "new" || next === "settings" || next === "swaps") {
+      ui.activeTab = next;
+    } else {
+      ui.activeTab = "swaps";
+    }
+    render();
+    return Promise.resolve(getState());
   }
 
   function init(helpers = {}) {
@@ -2811,6 +3685,7 @@
 
   async function open() {
     offerUi.on = false;
+    if (ui.activeTab === "offers") ui.activeTab = "swaps";
     ui.open = true;
     render();
     if (!ui.loadedOnce && !ui.loading) {
@@ -2819,9 +3694,62 @@
     return getState();
   }
 
+  async function openSwap(swapId) {
+    const targetId = typeof swapId === "string" ? swapId.trim().replace(/^sol:/, "") : "";
+    offerUi.on = false;
+    ui.activeTab = "swaps";
+    ui.open = true;
+    if (targetId) {
+      ui.selectedSwapId = targetId;
+      const existing = ui.swaps.find((s) => s && s.id === targetId && !s.error);
+      if (existing) {
+        ui.selectedSwap = existing;
+        syncActionFromNext(existing);
+      } else {
+        ui.selectedSwap = null;
+      }
+      ui.opForm.typedConfirm = "";
+      ui.opForm.tickLockId = "";
+      ui.reviewKey = "";
+      ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
+      ui.bundleExport = { swapId: "", filename: "", text: "" };
+    }
+    render();
+    if (!ui.loadedOnce && !ui.loading) {
+      await refresh();
+    }
+    if (targetId) {
+      const found = ui.swaps.find((s) => s && s.id === targetId && !s.error);
+      if (found) {
+        ui.selectedSwapId = found.id;
+        ui.selectedSwap = found;
+        syncActionFromNext(found);
+      } else {
+        ui.selectedSwapId = targetId;
+      }
+      try {
+        await loadSwapDetail(targetId);
+      } catch {
+        if (!found) {
+          const firstValid = ui.swaps.find((s) => s && s.id && !s.error) || null;
+          ui.selectedSwapId = firstValid ? firstValid.id : null;
+          ui.selectedSwap = firstValid;
+        }
+      }
+      render();
+    }
+    return getState();
+  }
+
+  async function openOffer(coin) {
+    await openOfferScreen(coin || offerUi.coin || "sol");
+    return getState();
+  }
+
   function close() {
     ui.open = false;
     offerUi.on = false;
+    if (ui.activeTab === "offers") ui.activeTab = "swaps";
     render();
     if (typeof H.onClose === "function") H.onClose();
     return getState();
@@ -2837,6 +3765,7 @@
     const a = String(asset || "").toLowerCase();
     if (opts && opts.offer === true && (a === "sol" || a === "usdc")) return openOfferScreen(a); // "Post an offer": its own screen, SOL or USDC only
     offerUi.on = false;
+    ui.activeTab = "new";
     if (a === "sol" || a === "usdc" || (a === "usdt" && usdtOffered())) applyAssetChange(a);
     ui.open = true;
     render();
@@ -2848,6 +3777,7 @@
 
   async function openWithInvite(payload) {
     offerUi.on = false;
+    ui.activeTab = "new";
     fillFromInvitePayload(payload);
     setNotice("ok", "Loaded Solana v3 invitation into Create Swap form.");
     setLog("ok", payload);
@@ -2862,6 +3792,7 @@
   function getState() {
     return {
       open: ui.open,
+      activeTab: offerUi.on ? "offers" : ui.activeTab,
       loading: ui.loading,
       busy: ui.busy,
       loadedOnce: ui.loadedOnce,
@@ -2880,14 +3811,21 @@
     };
   }
 
-  window.NoidSolPanel = {
+  const api = {
     init,
     toggle,
     open,
+    openSwap,
+    openOffer,
+    openWithOffer: openOffer,
+    setTab,
     close,
     openWithAsset,
     openWithInvite,
     refresh,
     getState,
   };
+
+  window.NoidSolPanel = api;
+  window.No1dSol = api;
 })();

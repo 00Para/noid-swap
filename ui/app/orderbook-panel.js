@@ -698,6 +698,11 @@
     // "Take this offer" (Ethereum and Solana rows): the offer already carries the poster's invitation code, so this hands that code to the New swap form, which reads it the way a pasted code is read.
     // Nothing is sent, nothing is started here: the person still checks every value on the form and confirms there.
     async function takeOffer(order, inviteCode) {
+      if (order && order.side === "sell-noid") {
+        state.error = "Direct one-click take is only available for Sell NOID offers (maker buying NOID). Copy the invitation or start a new swap for a Buy NOID offer.";
+        render();
+        return { ok: false, error: state.error };
+      }
       const code = safeText(inviteCode, 2048);
       if (!code || typeof o.onTakeOffer !== "function") {
         state.error = "Copy the invitation and paste it into New swap.";
@@ -1292,30 +1297,32 @@
       const sellCount = snap.asks.length;
       const totalCount = buyCount + sellCount;
 
-      const makeTab = (id, label, count) =>
+      const makeTab = (id, label, count, subtext) =>
         el(
           "button",
           {
             type: "button",
             role: "tab",
-            class: "ob-tab",
+            class: "ob-tab" + (subtext ? " has-sub" : ""),
             "data-ob-tab": id,
             "aria-selected": state.tab === id ? "true" : "false",
+            title: subtext || label,
             onclick: () => {
               state.tab = id;
               render();
             },
           },
-          el("span", { text: label }),
-          el("span", { class: "ob-tab-count", text: String(count) }),
+          el("span", { class: "ob-tab-top" }, el("span", { class: "ob-tab-label", text: label }), el("span", { class: "ob-tab-count", text: String(count) })),
+          subtext ? el("span", { class: "ob-tab-sub", text: subtext }) : null,
         );
 
+      // Taker-perspective tabs: bids (`buy-noid`, maker wants NOID) = taker sells NOID; asks (`sell-noid`, maker sells NOID) = taker buys NOID.
       const tabs = el(
         "div",
         { class: "ob-tabs", role: "tablist", "aria-label": "Offer sides" },
         makeTab("all", "All", totalCount),
-        makeTab("buy-noid", "Buy NOID", buyCount),
-        makeTab("sell-noid", "Sell NOID", sellCount),
+        makeTab("buy-noid", "Sell NOID", buyCount, "Swap your NOID for ETH / USDC / SOL"),
+        makeTab("sell-noid", "Buy NOID", sellCount, "Swap ETH / USDC / SOL for NOID"),
       );
 
       const networkOptions = filterNetworkOptionsFor(state.filters.chain);
@@ -1399,8 +1406,8 @@
         items.push(["Gap", Number.isFinite(Number(snap.spread_bps)) ? `${(Number(snap.spread_bps) / 100).toFixed(2)}%` : `${snap.spread_bps} bps`]);
       }
       if (snap.totals) {
-        if (snap.totals.bid_noid_display) items.push(["Buying", `${safeText(snap.totals.bid_noid_display, 32)} NOID`]);
-        if (snap.totals.ask_noid_display) items.push(["Selling", `${safeText(snap.totals.ask_noid_display, 32)} NOID`]);
+        if (snap.totals.bid_noid_display) items.push(["Sell NOID offers", `${safeText(snap.totals.bid_noid_display, 32)} NOID`]);
+        if (snap.totals.ask_noid_display) items.push(["Buy NOID offers", `${safeText(snap.totals.ask_noid_display, 32)} NOID`]);
       }
       if (snap.crossed) {
         items.push(["Book", "Crossed"]);
@@ -1518,17 +1525,21 @@
         );
       }
       const openOffer = order.status === undefined || order.status === null || order.status === "open";
-      if (inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
+      if (isBuy && inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
+        const hasAmounts = noidDisplay !== "—" && quoteDisplay !== "—" && Boolean(asset);
+        const takeLabel = hasAmounts
+          ? `Sell ${noidDisplay} NOID → Get ${quoteDisplay} ${asset}`
+          : "Sell NOID";
         actionButtons.push(
           el(
             "button",
             {
               type: "button",
-              class: "btn primary sm",
+              class: "btn primary sm ob-take-cta",
               dataset: { obAction: "take-offer" },
               onclick: () => takeOffer(rowOrder, inviteCode),
             },
-            "Take this offer",
+            takeLabel,
           ),
         );
       }
@@ -1560,7 +1571,7 @@
         el(
           "td",
           {},
-          el("span", { class: `ob-badge ${isBuy ? "buy" : "sell"}`, text: isBuy ? "Buy NOID" : "Sell NOID" }),
+          el("span", { class: `ob-badge ${isBuy ? "sell" : "buy"}`, text: isBuy ? "Sell NOID" : "Buy NOID" }),
         ),
         pairCell,
         el(
@@ -1600,12 +1611,12 @@
       );
     }
 
-    function renderSideTable(sideKey, title, rows, totalDisplay) {
+    function renderSideTable(sideKey, title, rows, totalDisplay, subtext) {
       const isBuy = sideKey === "buy-noid";
       const header = el(
         "div",
-        { class: `ob-side-head ${isBuy ? "buy" : "sell"}` },
-        el("h3", { text: `${title} (${rows.length})` }),
+        { class: `ob-side-head ${isBuy ? "sell" : "buy"}` },
+        el("div", { class: "ob-side-title-wrap" }, el("h3", { text: `${title} (${rows.length})` }), subtext ? el("p", { class: "ob-side-sub", text: subtext }) : null),
         totalDisplay ? el("span", { class: "ob-side-total", text: `${safeText(totalDisplay, 32)} NOID` }) : null,
       );
 
@@ -1732,15 +1743,26 @@
           { class: "ob-preview-kv" },
           el("div", {}, el("dt", { text: "Side" }), el("dd", { text: pv.side === "buy-noid" ? "Buy NOID" : "Sell NOID" })),
           el("div", {}, el("dt", { text: "Pair" }), el("dd", { text: `${safeText(pv.chain, 16)}/${safeText(pv.network, 16)} · ${safeText(pv.asset, 16)}` })),
-          el("div", {}, el("dt", { text: "NOID amount" }), el("dd", { text: `${safeText(pv.noid_amount, 32)} NOID (${safeText(pv.noid_micro, 32)} micro)` })),
-          el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} amount` }), el("dd", { text: `${safeText(pv.quote_amount, 32)} ${safeText(pv.asset, 16)} (${safeText(pv.quote_units, 32)} base)` })),
+          el("div", {}, el("dt", { text: "NOID amount" }), el("dd", { text: `${safeText(pv.noid_amount, 32)} NOID` })),
+          el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} amount` }), el("dd", { text: `${safeText(pv.quote_amount, 32)} ${safeText(pv.asset, 16)}` })),
           el("div", {}, el("dt", { text: "Price" }), el("dd", { text: `${safeText(pv.price_per_noid, 48)} ${safeText(pv.asset, 16)}/NOID` })),
-          el("div", {}, el("dt", { text: "Confirmation digest" }), el("dd", { text: safeText(pv.digest, 64) })),
+        );
+        const techDetails = el(
+          "details",
+          { class: "ob-tech-details" },
+          el("summary", { text: "Technical offer details" }),
           el(
-            "div",
-            {},
-            el("dt", { text: "PoW difficulty" }),
-            el("dd", { text: `${Number.isInteger(pv.pow_bits) ? pv.pow_bits : 18} leading zero bits` }),
+            "dl",
+            { class: "ob-preview-kv ob-preview-tech" },
+            el("div", {}, el("dt", { text: "NOID base units" }), el("dd", { text: `${safeText(pv.noid_micro, 32)} micro` })),
+            el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} base units` }), el("dd", { text: `${safeText(pv.quote_units, 32)} base` })),
+            el("div", {}, el("dt", { text: "Confirmation digest" }), el("dd", { text: safeText(pv.digest, 64) })),
+            el(
+              "div",
+              {},
+              el("dt", { text: "PoW difficulty" }),
+              el("dd", { text: `${Number.isInteger(pv.pow_bits) ? pv.pow_bits : 18} leading zero bits` }),
+            ),
           ),
         );
 
@@ -1749,6 +1771,7 @@
           { id: "ob-preview-box", class: "ob-preview", "aria-label": "Order preview" },
           el("h4", { text: "Preview verified — confirm to publish" }),
           dl,
+          techDetails,
           freezeWarning.map((w) => el("p", { class: "ob-notice", role: "note", text: w })),
           el(
             "div",
@@ -2069,16 +2092,6 @@
             },
             typeof o.onPostOffer === "function" ? "Post an offer" : state.drawerOpen ? "Hide post form" : "Post offer",
           ),
-          el(
-            "button",
-            {
-              id: "ob-close",
-              type: "button",
-              class: "btn ghost sm",
-              onclick: () => close(),
-            },
-            "Close",
-          ),
         ),
       );
 
@@ -2090,17 +2103,19 @@
         showBuy
           ? renderSideTable(
               "buy-noid",
-              "Buy NOID",
+              "Sell NOID",
               snap.bids,
               snap.totals ? snap.totals.bid_noid_display : null,
+              "Swap your NOID for ETH / USDC / SOL",
             )
           : null,
         showSell
           ? renderSideTable(
               "sell-noid",
-              "Sell NOID",
+              "Buy NOID",
               snap.asks,
               snap.totals ? snap.totals.ask_noid_display : null,
+              "Swap ETH / USDC / SOL for NOID",
             )
           : null,
       );

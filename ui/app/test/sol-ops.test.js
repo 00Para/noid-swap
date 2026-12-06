@@ -1180,10 +1180,17 @@ test("runSolHtlcAction auto-records pending_intent via sol intent set, refuses c
     /requires a "bob" swap file/i
   );
 
-  // C-1: deriveNextAction text accurately explains Tick --write vs intent set (does NOT claim Tick records pending_intent)
+  // C-1 & UX copy: deriveNextAction explains in plain English that Send saves the safety intent record before broadcast (no CLI jargon, never claims refresh records intent)
   const aliceRead = solOps.readSolSwapPublic(alicePath);
   assert.doesNotMatch(aliceRead.nextAction.detail, /Run Tick to record reveal_sol intent/i);
-  assert.match(aliceRead.nextAction.detail, /swap-cli sol intent set/i);
+  assert.doesNotMatch(aliceRead.nextAction.detail, /swap-cli|Tick --write|--wallet/i);
+  assert.match(aliceRead.nextAction.detail, /Sending automatically saves a safety intent record before broadcasting/i);
+
+  const bobCreatedPath = path.join(root, "bob-created-copy.sol.json");
+  fs.writeFileSync(bobCreatedPath, JSON.stringify(makeSolSwapJson({ role: "bob", phase: "created" })), "utf8");
+  const bobCreated = solOps.readSolSwapPublic(bobCreatedPath);
+  assert.equal(bobCreated.nextAction.kind, "selftest");
+  assert.doesNotMatch(bobCreated.nextAction.label + " " + bobCreated.nextAction.detail, /swap-cli|selftest|Tick --write/i);
 });
 
 test("H-1: runSpawnCaptured delivers exact non-zero JSON payload over PassThrough and async Writable stdin and zeroes buf after stdin finishes", async () => {

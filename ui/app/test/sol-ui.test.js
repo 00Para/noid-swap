@@ -915,11 +915,12 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
   assert.equal(page.byId("sol-profile-select").value, "sol-devnet");
   assert.equal(page.byId("sol-rpc-primary").value, "");
   assert.equal(page.byId("sol-rpc-secondary").value, "");
-  // Renders active swap & FundNoid instructions cleanly (L-1: o1... bech32m contract_root + accurate label)
+  // Renders active swap & FundNoid instructions cleanly (L-1 + v0.5.0: o1... bech32m address + plain-English labels)
   assert.equal(page.text("sol-fundnoid-root"), TEST_CONTRACT_ROOT);
   assert.equal(page.text("sol-fundnoid-amount"), "10000000");
-  assert.doesNotMatch(textOf(page.byId("sol-fundnoid-card")), /contract_root \(hex\)/i);
-  assert.match(textOf(page.byId("sol-fundnoid-card")), /contract_root \(Parano1d o1\.\.\. address\)/i);
+  assert.doesNotMatch(textOf(page.byId("sol-fundnoid-card")), /contract_root|amount_micronoid/i);
+  assert.match(textOf(page.byId("sol-fundnoid-card")), /Contract deposit address \(Parano1d o1\.\.\. address\)/i);
+  assert.match(textOf(page.byId("sol-fundnoid-card")), /Exact NOID amount/i);
   assert.equal(page.byId("sol-create-timelock").attrs.placeholder, "Only if you were given one");
   assert.match(textOf(page.byId("sol-root")), /NOID amount \(required\)/);
   assert.match(textOf(page.byId("sol-root")), /SOL amount \(required\)/);
@@ -1824,4 +1825,476 @@ test("0.4.1 final polish DOM: renderFundNoidBox precedence fix, live balance box
   const fnText = textOf(page.byId("sol-fundnoid-card"));
   assert.match(fnText, /The other person sends the NOID from their own Parano1d wallet/);
   assert.doesNotMatch(fnText, /Send the NOID yourself/);
+});
+
+test("v0.5.0 UX leap: sub-view navigation, openSwap(id), missing-RPC inline prompt, and collapsed Advanced timing", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-ux-nav-");
+  const sw1Path = path.join(tmpDir, "alice-nav-1.sol.json");
+  const sw2Path = path.join(tmpDir, "bob-nav-2.sol.json");
+  fs.writeFileSync(sw1Path, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "created" })), "utf8");
+  fs.writeFileSync(sw2Path, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "sol_locked", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  const sw1 = solOps.readSolSwapPublic(sw1Path);
+  const sw2 = solOps.readSolSwapPublic(sw2Path);
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [sw1, sw2],
+    count: 2,
+    programMode: true,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_payout: ALICE_NOID } } }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/offers": () => ({ status: 200, body: { ok: true, offers: [] } }),
+    "GET /api/sol/swaps/alice-nav-1": () => ({ status: 200, body: { ok: true, swap: sw1 } }),
+    "GET /api/sol/swaps/bob-nav-2": () => ({ status: 200, body: { ok: true, swap: sw2 } }),
+  };
+
+  const page = await loadPage({ fetch: F.router(routes) });
+  assert.equal(page.window.No1dSol, page.window.NoidSolPanel, "window.No1dSol aliases window.NoidSolPanel");
+
+  // Direct jump via window.No1dSol.openSwap() with sol: prefix selects exact swap on Active swaps tab
+  await page.window.No1dSol.openSwap("sol:bob-nav-2");
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, false);
+  assert.equal(page.window.No1dSol.getState().activeTab, "swaps");
+  assert.equal(page.window.No1dSol.getState().selectedSwapId, "bob-nav-2");
+  assert.equal(page.byId("sol-view-swaps").hidden, false);
+  assert.equal(page.byId("sol-view-new").hidden, true);
+  assert.equal(page.byId("sol-view-settings").hidden, true);
+  assert.equal(page.byId("sol-tab-swaps").attrs["aria-selected"], "true");
+
+  // Missing RPCs trigger inline prompt with 1-click jump to Settings & RPCs
+  assert.ok(page.byId("sol-rpc-prompt"));
+  await page.byId("sol-rpc-prompt-btn").click();
+  await page.flush();
+  assert.equal(page.window.No1dSol.getState().activeTab, "settings");
+  assert.equal(page.byId("sol-view-settings").hidden, false);
+  assert.equal(page.byId("sol-view-swaps").hidden, true);
+  assert.equal(page.byId("sol-tab-settings").attrs["aria-selected"], "true");
+
+  // Switch to New Solana swap -> h_create & timelock tucked in collapsed <details id="sol-create-adv-timing">
+  await page.byId("sol-tab-new").click();
+  await page.flush();
+  assert.equal(page.window.No1dSol.getState().activeTab, "new");
+  assert.equal(page.byId("sol-view-new").hidden, false);
+  assert.equal(page.byId("sol-view-swaps").hidden, true);
+  const advTiming = page.byId("sol-create-adv-timing");
+  assert.ok(advTiming && advTiming.tag === "details");
+  assert.equal(advTiming.open, false);
+  assert.ok(advTiming.contains(page.byId("sol-create-hcreate")));
+  assert.ok(advTiming.contains(page.byId("sol-create-timelock")));
+
+  // 1-click switch to Solana offers opens renderOfferScreen with sub-nav intact
+  await page.byId("sol-tab-offers").click();
+  await page.flush();
+  assert.equal(page.window.No1dSol.getState().activeTab, "offers");
+  assert.ok(page.byId("sol-offer-screen"));
+  assert.equal(page.byId("sol-tab-offers").attrs["aria-selected"], "true");
+
+  // 1-click switch back to Active swaps leaves offer screen cleanly
+  await page.byId("sol-tab-swaps").click();
+  await page.flush();
+  assert.equal(page.byId("sol-offer-screen"), null);
+  assert.equal(page.window.No1dSol.getState().activeTab, "swaps");
+  assert.equal(page.byId("sol-view-swaps").hidden, false);
+});
+
+test("v0.5.0 UX leap: 4-step stepper state mapping, human-readable countdown, and amber --due strictly on active move", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-ux-stepper-");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mkSwap = (id, opts) => {
+    const p = path.join(tmpDir, `${id}.sol.json`);
+    const raw = makeSolSwapJson({ profile: "sol-devnet", asset: "sol", timelock: nowSec + 2520, ...opts });
+    if (opts.noidFundedFinal) raw.noid_funded_final = true;
+    if (opts.selftest) raw.client_r_selftest = { ok: true, auth_version: "R-v1" };
+    if (opts.revealed) raw.revealed_secret_hex = "ee".repeat(32);
+    fs.writeFileSync(p, JSON.stringify(raw), "utf8");
+    return solOps.readSolSwapPublic(p);
+  };
+
+  const swaps = [
+    mkSwap("s-created", { role: "alice", phase: "created" }),
+    mkSwap("s-funded", { role: "bob", phase: "noid_funded", noidFundedFinal: true, selftest: true, solKeyPubkey: TEST_BOB_SOL }),
+    mkSwap("s-locked", { role: "alice", phase: "sol_locked" }),
+    mkSwap("s-claimed", { role: "bob", phase: "sol_claimed", revealed: true, solKeyPubkey: TEST_BOB_SOL }),
+    mkSwap("s-settled", { role: "alice", phase: "settled" }),
+    mkSwap("s-refunded", { role: "bob", phase: "refunded", solKeyPubkey: TEST_BOB_SOL }),
+    mkSwap("s-aborted", { role: "alice", phase: "aborted" }),
+    mkSwap("s-lost", { role: "bob", phase: "lost", solKeyPubkey: TEST_BOB_SOL }),
+    mkSwap("s-waiting", { role: "bob", phase: "sol_locked", solKeyPubkey: TEST_BOB_SOL }),
+  ];
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps,
+    count: swaps.length,
+    programMode: false,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+    "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+    "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    ...Object.fromEntries(swaps.map((s) => [`GET /api/sol/swaps/${s.id}`, () => ({ status: 200, body: { ok: true, swap: s } })])),
+  };
+
+  const page = await loadPage({ fetch: F.router(routes) });
+  await page.window.No1dSol.openSwap("s-created");
+  await page.flush();
+
+  const stepStates = () =>
+    page.byId("sol-stepper").all((n) => n.tag === "li").map((li) => li.attrs["data-state"]);
+  const stepLabels = () =>
+    page.byId("sol-stepper").all((n) => n.tag === "li").map((li) => textOf(li));
+
+  assert.deepEqual(stepLabels().map((s) => s.replace(/\s+/g, " ").trim()), [
+    "1. Setup & Verify",
+    "2. Fund & Lock",
+    "3. Finalize & Reveal",
+    "4. Claim & Sweep",
+  ]);
+
+  // Phase -> expected 4-step states
+  const expectedMap = [
+    ["s-created", ["current", "pending", "pending", "pending"], true],
+    ["s-funded", ["done", "current", "pending", "pending"], true],
+    ["s-locked", ["done", "done", "current", "pending"], true],
+    ["s-claimed", ["done", "done", "done", "current"], true],
+    ["s-settled", ["done", "done", "done", "done"], false],
+    ["s-refunded", ["done", "done", "done", "done"], false],
+    ["s-aborted", ["done", "skipped", "skipped", "skipped"], false],
+    ["s-lost", ["done", "done", "done", "halted"], false],
+    ["s-waiting", ["done", "done", "current", "pending"], false],
+  ];
+
+  for (const [id, states, expectDue] of expectedMap) {
+    await page.window.No1dSol.openSwap(id);
+    await page.flush();
+    assert.deepEqual(stepStates(), states, `stepper states for ${id}`);
+    const dueBtns = page.byId("sol-inspector").all((n) => n.tag === "button" && n.classList.contains("sol-btn-due"));
+    if (expectDue) {
+      assert.equal(dueBtns.length, 1, `${id} should have exactly 1 amber --due primary button`);
+    } else {
+      assert.equal(dueBtns.length, 0, `${id} (not your move) must have 0 amber --due buttons`);
+    }
+  }
+
+  // Human-readable countdown shown for active swap (never raw Unix timestamp on main stage)
+  await page.window.No1dSol.openSwap("s-locked");
+  await page.flush();
+  assert.match(textOf(page.byId("sol-deadline-countdown")), /~\d+ min left/);
+
+  // Neutral create submit button never uses amber .sol-btn-due
+  assert.equal(page.byId("sol-create-submit").classList.contains("sol-btn-due"), false);
+  assert.equal(page.byId("sol-create-submit").classList.contains("sol-btn-primary"), true);
+});
+
+test("v0.5.0 UX leap: collapsed Details & Advanced, CSP-safe QR rendering/fallback, structured Sweep card, and zero dev jargon on primary stage", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-ux-qr-");
+  const swPath = path.join(tmpDir, "alice-usdc-qr.sol.json");
+  fs.writeFileSync(swPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-mainnet", asset: "usdc", phase: "created" })), "utf8");
+  const sw = solOps.readSolSwapPublic(swPath);
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [sw],
+    count: 1,
+    programMode: true,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_rpc2: "https://noid2.example" } } }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/alice-usdc-qr": () => ({ status: 200, body: { ok: true, swap: sw } }),
+    "POST /api/sol/swaps/balance": () => ({
+      status: 200,
+      body: {
+        ok: true,
+        id: sw.id,
+        address: sw.solKeyPubkey,
+        asset: "usdc",
+        balance: {
+          address: sw.solKeyPubkey,
+          solLamports: "5000000",
+          sol: "0.005",
+          token: { asset: "usdc", symbol: "USDC", exists: true, amount: "25", isFrozen: false },
+          warnings: [],
+        },
+      },
+    }),
+  };
+
+  // 1. Without window.No1dQr -> graceful no-op (no QR boxes rendered)
+  const pageNoQr = await loadPage({
+    fetch: F.router(routes),
+    patch: (sandbox) => {
+      delete sandbox.No1dQr;
+    },
+  });
+  await pageNoQr.window.No1dSol.openSwap(sw.id);
+  await pageNoQr.flush();
+  assert.equal(pageNoQr.byId("sol-qr-sol-address"), null);
+  assert.equal(pageNoQr.byId("sol-qr-noid-root"), null);
+
+  // 2. With window.No1dQr.renderSvgElement (using real ui/app/lib/qr.js when present, or mock fallback) -> renders CSP-safe SVG QR toggles
+  const qrLibPath = path.join(APP, "lib", "qr.js");
+  const realQr = fs.existsSync(qrLibPath) ? require(qrLibPath) : null;
+  const qrRendered = [];
+  const page = await loadPage({
+    fetch: F.router(routes),
+    patch: (sandbox) => {
+      sandbox.No1dQr = {
+        renderSvgElement: (val, opts) => {
+          qrRendered.push(val);
+          if (realQr && typeof realQr.renderSvgElement === "function") {
+            return realQr.renderSvgElement(sandbox.document, val, opts);
+          }
+          const svg = sandbox.document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("viewBox", "0 0 21 21");
+          svg.setAttribute("data-qr-value", val);
+          return svg;
+        },
+      };
+    },
+  });
+  await page.window.No1dSol.openSwap(sw.id);
+  await page.flush();
+
+  const solQr = page.byId("sol-qr-sol-address");
+  const noidQr = page.byId("sol-qr-noid-root");
+  assert.ok(solQr && solQr.tag === "details");
+  assert.ok(noidQr && noidQr.tag === "details");
+  const solSvgs = solQr.all((n) => n.tag === "svg");
+  const noidSvgs = noidQr.all((n) => n.tag === "svg");
+  assert.equal(solSvgs.length, 1);
+  assert.equal(noidSvgs.length, 1);
+  assert.equal(solSvgs[0].attrs.style, undefined, "QR SVG must be strictly CSP-safe (no inline style)");
+  assert.equal(noidSvgs[0].attrs.style, undefined, "QR SVG must be strictly CSP-safe (no inline style)");
+  assert.ok(qrRendered.includes(sw.solKeyPubkey));
+  assert.ok(qrRendered.includes(TEST_CONTRACT_ROOT));
+
+  // 3. Details & Advanced collapsed by default and houses #sol-log & advanced knobs
+  const details = page.byId("sol-details-advanced");
+  assert.ok(details && details.tag === "details");
+  assert.equal(details.open, false);
+  assert.ok(details.contains(page.byId("sol-log")));
+  assert.ok(details.contains(page.byId("sol-selftest-btn")));
+  assert.ok(details.contains(page.byId("sol-tick-read-btn")));
+  assert.ok(details.contains(page.byId("sol-status-btn")));
+  assert.ok(details.contains(page.byId("sol-op-priority-fee")));
+  assert.ok(details.contains(page.byId("sol-op-max-priority-fee")));
+  assert.ok(details.contains(page.byId("sol-inspector-key-warn")));
+
+  // 4. Consolidated single alert strip carries Mainnet + USDC freeze + key backup without raw desktop/tools/recovery.js
+  const alertsText = textOf(page.byId("sol-stage-alerts"));
+  assert.match(alertsText, /Mainnet active/);
+  assert.match(alertsText, /Circle/);
+  assert.match(alertsText, /Back up this swap's Solana key file from your app data folder/);
+  assert.doesNotMatch(alertsText, /desktop\/tools\/recovery\.js/);
+
+  // 5. Structured Sweep Review & Confirm card exists with Asset, Destination, Estimated fee/rent, and safety guard
+  const sweepCard = page.byId("sol-sweep-review-card");
+  assert.ok(sweepCard);
+  assert.match(textOf(sweepCard), /Review and confirm/);
+  assert.match(textOf(sweepCard), /Estimated fee \/ rent reclaim/);
+  assert.equal(page.byId("sol-sweep-send-btn").classList.contains("sol-btn-danger"), true);
+
+  // 6. Balance box uses plain-language "Token account status" and primary stage has ZERO dev jargon
+  await page.byId("sol-balance-btn").click();
+  await page.flush();
+  const balText = textOf(page.byId("sol-balance-box"));
+  assert.match(balText, /Token account status/);
+  assert.doesNotMatch(balText, /ATA Frozen Status/i);
+
+  // Collect all primary-stage text (every child of #sol-inspector EXCEPT collapsed #sol-details-advanced)
+  const primaryText = page
+    .byId("sol-inspector")
+    .children.filter((c) => c.attrs && c.attrs.id !== "sol-details-advanced")
+    .map(textOf)
+    .join(" ");
+  assert.doesNotMatch(primaryText, /ATA Frozen Status|--wallet-path|amount_micronoid|contract_root|claim_noid|desktop\/tools\/recovery\.js/i);
+});
+
+test("v0.5.0 Track 1 audit regressions (H-2, M-2, L-2): openSwap clears stale swap & skips error fallback, sweep to resets, manual CTA label matches action, offers fail closed before capabilities load, and QR folds are swap-scoped", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-audit-reg-");
+  const swAPath = path.join(tmpDir, "alice-a.sol.json");
+  const swBPath = path.join(tmpDir, "bob-b.sol.json");
+  const swAContractRoot = noidAddress(0xa1);
+  const swBContractRoot = noidAddress(0xb2);
+  const rawA = makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "sol_locked", solKeyPubkey: TEST_ALICE_SOL });
+  rawA.public.contract_root = swAContractRoot;
+  const rawB = makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL });
+  rawB.public.contract_root = swBContractRoot;
+  fs.writeFileSync(swAPath, JSON.stringify(rawA), "utf8");
+  fs.writeFileSync(swBPath, JSON.stringify(rawB), "utf8");
+  const swA = solOps.readSolSwapPublic(swAPath);
+  const swB = solOps.readSolSwapPublic(swBPath);
+
+  const errorEntry = { id: "corrupt-0", error: "Corrupt swap file" };
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [errorEntry, swA, swB],
+    count: 3,
+    programMode: false,
+  };
+
+  let resolveUnknownDetail = null;
+  const routes = {
+    "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+    "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+    "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/alice-a": () => ({ status: 200, body: { ok: true, swap: swA } }),
+    "GET /api/sol/swaps/bob-b": () => ({ status: 200, body: { ok: true, swap: swB } }),
+    "GET /api/sol/swaps/unloaded-c": () =>
+      new Promise((resolve) => {
+        resolveUnknownDetail = () => resolve({ status: 404, body: { ok: false, error: "Swap not found" } });
+      }),
+  };
+
+  const page = await loadPage({
+    hash: "#token=reg-tok",
+    fetch: F.router(routes),
+    patch: (sandbox) => {
+      sandbox.No1dQr = {
+        renderSvgElement: (val) => {
+          const svg = sandbox.document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("viewBox", "0 0 21 21");
+          svg.setAttribute("data-qr-value", val);
+          return svg;
+        },
+      };
+    },
+  });
+
+  // Open Swap A
+  await page.window.No1dSol.openSwap("alice-a");
+  await page.flush();
+  assert.equal(page.window.No1dSol.getState().selectedSwapId, "alice-a");
+  assert.equal(page.text("sol-deposit-address"), TEST_ALICE_SOL);
+  assert.equal(page.text("sol-fundnoid-root"), swAContractRoot);
+
+  // M-2: Main-stage CTA matches selected manual action (#sol-action-kind)
+  assert.equal(page.byId("sol-action-kind").value, "claim");
+  assert.equal(page.text("sol-review-open-btn"), "Review & Claim 0.1 SOL");
+  assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-due"), true);
+
+  page.byId("sol-action-kind").value = "refund";
+  await page.byId("sol-action-kind").fire("change");
+  assert.equal(page.text("sol-review-open-btn"), "Review & Refund SOL/SPL");
+  assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-due"), false);
+  assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-danger"), true);
+
+  page.byId("sol-action-kind").value = "close";
+  await page.byId("sol-action-kind").fire("change");
+  assert.equal(page.text("sol-review-open-btn"), "Review & Close Escrow");
+  assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-danger"), true);
+
+  page.byId("sol-action-kind").value = "claim";
+  await page.byId("sol-action-kind").fire("change");
+  assert.equal(page.text("sol-review-open-btn"), "Review & Claim 0.1 SOL");
+  assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-due"), true);
+
+  // L-2 (QR fold swap scoping): open QR fold on Swap A -> stays closed on Swap B, remembered on Swap A
+  const qrA = page.byId("sol-qr-sol-address");
+  assert.ok(qrA);
+  assert.equal(qrA.open, false);
+  qrA.open = true;
+  await qrA.fire("toggle");
+
+  // H-2 (sweepForm.to reset): fill sweep destination on Swap A, then switch to Swap B -> must clear!
+  page.byId("sol-sweep-to").value = TEST_BOB_SOL;
+  await page.byId("sol-sweep-to").fire("input");
+  assert.equal(page.byId("sol-sweep-to").value, TEST_BOB_SOL);
+
+  await page.window.No1dSol.openSwap("bob-b");
+  await page.flush();
+  assert.equal(page.window.No1dSol.getState().selectedSwapId, "bob-b");
+  assert.equal(page.byId("sol-sweep-to").value, "", "H-2: sweep destination address must reset on swap switch");
+  assert.equal(page.byId("sol-qr-sol-address").open, false, "L-2: QR fold open on Swap A must NOT open on Swap B");
+
+  await page.window.No1dSol.openSwap("alice-a");
+  await page.flush();
+  assert.equal(page.byId("sol-qr-sol-address").open, true, "L-2: Swap A remembers its own QR fold open state");
+
+  // H-2 (stale selectedSwap cleared immediately on openSwap(unloaded) + catch fallback skips error entry)
+  const pendingOpen = page.window.No1dSol.openSwap("unloaded-c");
+  assert.equal(page.window.No1dSol.getState().selectedSwap, null, "H-2: openSwap for unknown/unloaded ID must immediately clear stale selectedSwap");
+  assert.equal(page.byId("sol-deposit-address"), null, "H-2: previous swap deposit address must never flash during load");
+  assert.equal(page.byId("sol-fundnoid-root"), null, "H-2: previous swap contract root must never flash during load");
+
+  assert.ok(resolveUnknownDetail, "loadSwapDetail request started for unloaded-c");
+  resolveUnknownDetail();
+  await pendingOpen;
+  await page.flush();
+  assert.equal(page.window.No1dSol.getState().selectedSwapId, "alice-a", "H-2: fallback skips ui.swaps[0] error entry and picks firstValid");
+  assert.equal(page.window.No1dSol.getState().selectedSwap.id, "alice-a");
+
+  // L-2: Offers screen fails closed while capabilities === null (before /api/sol/state finishes loading)
+  let resolveCaps = null;
+  const offerId = "f".repeat(32);
+  const offerEntry = {
+    offer: offerId,
+    chain: "solana",
+    network: "mainnet",
+    asset: "SOL",
+    noid_amount: "10",
+    amount: "0.5",
+    bob_sol: TEST_BOB_SOL,
+    bob_noid: BOB_NOID,
+    swap_name: "offer-ffffffffffff",
+    key_ready: true,
+    folder: `sol-offers/${offerId}`,
+    refund: "Solana: about 1 hour.",
+    created_at: 1800000000,
+    posted: null,
+  };
+  const pageOfferSlow = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog() }),
+      "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_payout: BOB_NOID } } }),
+      "GET /api/sol/offers": () => ({ status: 200, body: { ok: true, offers: [offerEntry] } }),
+      "GET /api/sol/state": () =>
+        new Promise((resolve) => {
+          resolveCaps = () =>
+            resolve({
+              status: 200,
+              body: { ok: true, solDirConfigured: true, mainnetBlocked: false, passphraseStatus: { ready: true }, swaps: [] },
+            });
+        }),
+    }),
+  });
+
+  const openOfferPromise = pageOfferSlow.window.No1dSol.openOffer("sol");
+  // Flush microtasks so GET /api/sol/offers resolves while GET /api/sol/state is still pending (capabilities === null)
+  await pageOfferSlow.flush();
+  assert.equal(pageOfferSlow.window.No1dSol.getState().capabilities, null);
+  assert.equal(pageOfferSlow.byId("sol-offer-prepare").disabled, true, "L-2: #sol-offer-prepare must fail closed while capabilities === null");
+  // Trigger a re-render (coin toggle) while /api/sol/state is still pending so loaded offer cards render with capabilities === null
+  await pageOfferSlow.byId("sol-offer-coin-usdc").click();
+  await pageOfferSlow.flush();
+  assert.equal(pageOfferSlow.window.No1dSol.getState().capabilities, null);
+  assert.equal(pageOfferSlow.byId("sol-offer-prepare").disabled, true, "L-2: #sol-offer-prepare stays disabled while capabilities === null");
+  assert.equal(pageOfferSlow.byId(`sol-offer-sweep-check-${offerId}`).disabled, true, "L-2: offer sweep check must fail closed while capabilities === null");
+  assert.equal(pageOfferSlow.byId(`sol-offer-sweep-send-${offerId}`).disabled, true, "L-2: offer sweep send must fail closed while capabilities === null");
+
+  // Once capabilities resolve with mainnetBlocked: false, buttons unlock
+  resolveCaps();
+  await openOfferPromise;
+  await pageOfferSlow.flush();
+  assert.equal(pageOfferSlow.byId("sol-offer-prepare").disabled, false);
+  assert.equal(pageOfferSlow.byId(`sol-offer-sweep-check-${offerId}`).disabled, false);
 });

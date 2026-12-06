@@ -356,3 +356,23 @@ test("offer card includes collapsible rescue sweep with dry-run preview, formatt
   assert.equal(liveCall[1].send, true);
   assert.equal(liveCall[1].typed_confirm, exp);
 });
+
+test("v0.5.0 sub-navigation reaches Solana offers in 1 click from the Solana panel and returns cleanly", async () => {
+  const srv = fakeServer();
+  const page = await loadPage({ fetch: F.router(srv.routes) });
+  await page.window.No1dSol.open();
+  await page.flush();
+  assert.equal(page.byId("sol-offer-screen"), null);
+  await page.byId("sol-tab-offers").click();
+  await page.flush();
+  assert.ok(page.byId("sol-offer-screen"));
+  assert.equal(page.byId("sol-tab-offers").attrs["aria-selected"], "true");
+  await page.byId("sol-tab-new").click();
+  await page.flush();
+  assert.equal(page.byId("sol-offer-screen"), null);
+  assert.equal(page.window.No1dSol.getState().activeTab, "new");
+  await page.window.No1dSol.openOffer("usdc");
+  await page.flush();
+  assert.ok(page.byId("sol-offer-screen"));
+  assert.equal(squash(textOf(page.byId("sol-offer-line"))), "You give USDC and get NOID. Nothing is posted until you confirm.");
+});

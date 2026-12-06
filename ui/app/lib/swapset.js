@@ -88,6 +88,7 @@ const IN_CONTRACT = {
   alice: new Set(["funding_submitted", "funded", "funding_final", "lock_seen", "lock_final", "reveal_submitted", "revealed", "refund_submitted", "refund_included"]),
   bob: new Set(["lock_submitted", "locked", "secret_seen", "claim_submitted", "claim_included", "refund_submitted", "refund_mined"]),
 };
+const ALICE_PRE_LOCK_PHASES = new Set(["init", "created", "funding_submitted", "funded", "funding_final"]);
 
 /** The board's pinned contracts: the settings' own table, with the profile's chain set to `pinFor` (the override when set, else the program's pin) when there is one. */
 function boardPins(b, ps) {
@@ -162,6 +163,7 @@ class SwapSet {
     this.swaps = new Map(); // id -> Swap
     this.refusedFolders = [];
     this.lastScan = 0;
+    this.hasScanned = false;
     this.watchesStarted = false;
     this.lastStake = null;
     this.onAtStake = typeof program.atStakeChanged === "function" ? (l) => program.atStakeChanged(l) : null;
@@ -202,6 +204,7 @@ class SwapSet {
 
   // ------------------------------------------------------------------------------------------------ opening folders
   scan() {
+    const isStartupScan = !this.hasScanned;
     const opened = [];
     const refused = [];
     let names = [];
@@ -213,10 +216,12 @@ class SwapSet {
     for (const name of names.sort()) {
       if (name.startsWith(".")) continue; // .ended and the like: never a swap
       if (name.startsWith(PRACTICE_PREFIX)) continue; // a practice swap lives in memory only (lib/practice.js): a folder of that name is never opened, listed or refused
+      let startupSeeded = isStartupScan;
       if (this.swaps.has(name)) {
         const s = this.swaps.get(name);
         if (s.refused && !s.runner) {
           // a refused folder is looked at again: the reason may be gone (the vault is open now, a newer program was installed)
+          startupSeeded = s.startupSeeded !== false;
           this.swaps.delete(name);
         } else continue;
       }
@@ -224,12 +229,13 @@ class SwapSet {
         refused.push({ folder: name.slice(0, 80), why: "not a swap folder of this program (its name is not a swap id)" });
         continue;
       }
-      const r = this.open(name);
+      const r = this.open(name, { startupSeeded });
       if (r.ok) opened.push(name);
       else refused.push({ folder: name, why: r.why });
     }
     this.refusedFolders = refused;
     this.lastScan = this.now();
+    this.hasScanned = true;
     return { opened, refused };
   }
 
@@ -237,8 +243,8 @@ class SwapSet {
     if (this.now() - this.lastScan >= ms) this.scan();
   }
 
-  refuseFolder(name, why, dir) {
-    const swap = { id: name, dir, runner: null, refused: why, readOnly: true, createdAt: this.createdAt(dir) };
+  refuseFolder(name, why, dir, { startupSeeded = true } = {}) {
+    const swap = { id: name, dir, runner: null, refused: why, readOnly: true, createdAt: this.createdAt(dir), startupSeeded: startupSeeded !== false };
     this.swaps.set(name, swap);
     return { ok: false, why };
   }
@@ -253,20 +259,21 @@ class SwapSet {
   }
 
   /** Opens one run folder. Returns { ok:true, swap } or { ok:false, why } (the folder is then kept in the set as a refused entry, without a runner). */
-  open(name) {
+  open(name, { startupSeeded = true } = {}) {
     if (typeof name === "string" && name.startsWith(PRACTICE_PREFIX)) return { ok: false, why: "a practice swap is not a swap" };
     const dir = path.join(this.program.runsDir, name);
+    const seedOpt = { startupSeeded };
     let st;
     try {
       st = fs.lstatSync(dir);
     } catch {
       return { ok: false, why: "the folder cannot be read" };
     }
-    if (st.isSymbolicLink() || !st.isDirectory()) return this.refuseFolder(name, "not a plain folder", dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return this.refuseFolder(name, "not a plain folder", dir, seedOpt);
     const slot = readSlot(dir);
     const hasRunJson = fs.existsSync(path.join(dir, runsettings.FILE));
-    if (!slot && !hasRunJson) return this.refuseFolder(name, "no run.json: this is not a swap folder of this program", dir);
-    if (slot && slot.run_id !== name) return this.refuseFolder(name, "its board slot file names another run id: import it", dir);
+    if (!slot && !hasRunJson) return this.refuseFolder(name, "no run.json: this is not a swap folder of this program", dir, seedOpt);
+    if (slot && slot.run_id !== name) return this.refuseFolder(name, "its board slot file names another run id: import it", dir, seedOpt);
     let loaded = null;
     let loadErr = null;
     if (hasRunJson) {
@@ -278,8 +285,8 @@ class SwapSet {
     }
     let readOnly = null; // a reason when the folder is opened for reading only
     if (loaded) {
-      if (loaded.run_id !== name) return this.refuseFolder(name, "named differently from its run id: import it", dir);
-      if (slot && slot.role !== loaded.role) return this.refuseFolder(name, "its board slot and its run.json name different roles", dir);
+      if (loaded.run_id !== name) return this.refuseFolder(name, "named differently from its run id: import it", dir, seedOpt);
+      if (slot && slot.role !== loaded.role) return this.refuseFolder(name, "its board slot and its run.json name different roles", dir, seedOpt);
     } else if (hasRunJson) {
       // production, unreadable or not passing its schema: shown, every action refused (the settings source says why for each)
       readOnly = runsettings.productionReason(dir) || "run.json cannot be used";
@@ -290,9 +297,9 @@ class SwapSet {
       const wb = readSmallJson(path.join(dir, "written-by.json"));
       const mine = versionTuple(this.program.version);
       const theirs = wb && wb.v === 1 ? versionTuple(wb.program_version) : null;
-      if (!mine) return this.refuseFolder(name, "the program's own version is not readable", dir);
-      if (!theirs) return this.refuseFolder(name, "no usable written-by.json: not made by this program, import it", dir);
-      if (cmpVersion(theirs, mine) > 0) return this.refuseFolder(name, "made by a newer version of this program: update the program", dir);
+      if (!mine) return this.refuseFolder(name, "the program's own version is not readable", dir, seedOpt);
+      if (!theirs) return this.refuseFolder(name, "no usable written-by.json: not made by this program, import it", dir, seedOpt);
+      if (cmpVersion(theirs, mine) > 0) return this.refuseFolder(name, "made by a newer version of this program: update the program", dir, seedOpt);
       if (cmpVersion(theirs, mine) < 0) {
         try {
           fs.writeFileSync(path.join(dir, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`, { mode: 0o600 });
@@ -302,9 +309,9 @@ class SwapSet {
       }
       // vault-check.json: made by this installation
       const key = this.vaultCheck();
-      if (!key) return this.refuseFolder(name, "the program's key store is not open, so this folder cannot be checked yet", dir);
+      if (!key) return this.refuseFolder(name, "the program's key store is not open, so this folder cannot be checked yet", dir, seedOpt);
       const vc = readSmallJson(path.join(dir, "vault-check.json"));
-      if (!vc || vc.v !== 1 || vc.check !== key) return this.refuseFolder(name, "made by another installation: restore its recovery code", dir);
+      if (!vc || vc.v !== 1 || vc.check !== key) return this.refuseFolder(name, "made by another installation: restore its recovery code", dir, seedOpt);
     }
     const pub = path.join(dir, "pub");
     try {
@@ -312,7 +319,7 @@ class SwapSet {
       // a link in its place would put the audit log outside the folder (mkdir follows it)
       if (!fs.lstatSync(pub).isDirectory()) throw new Error("pub is not a plain folder");
     } catch {
-      return this.refuseFolder(name, "the folder's pub/ cannot be made, or it is a link or a file", dir);
+      return this.refuseFolder(name, "the folder's pub/ cannot be made, or it is a link or a file", dir, seedOpt);
     }
     // the folder guard (owner-only access): a folder that fails it is shown, every action is refused by the executor's check
     // the run lock: a folder another process holds is read-only
@@ -353,7 +360,7 @@ class SwapSet {
       } catch {
         /* nothing */
       }
-      return this.refuseFolder(name, `the folder cannot be opened (${String((e && e.message) || "error").slice(0, 120)})`, dir);
+      return this.refuseFolder(name, `the folder cannot be opened (${String((e && e.message) || "error").slice(0, 120)})`, dir, seedOpt);
     }
     swap.autopilot = new Autopilot(swap.runner);
     // the first steps that send nothing (the setup chain, the check line) and the watch under rule W: for every swap with a runner; a board slot's setup is the board host's own
@@ -366,7 +373,7 @@ class SwapSet {
     const g = swap.folderGuard();
     if (g && g.ok !== true && !swap.refused) swap.refused = `this folder is not private to you: ${g.why || "its access rules are not owner-only"}`;
     swap.snapshot = null;
-    this.seedKinds(swap);
+    this.seedKinds(swap, seedOpt);
     this.swaps.set(name, swap);
     return { ok: true, swap };
   }
@@ -674,10 +681,16 @@ class SwapSet {
     return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : a.swap_id > b.swap_id ? 1 : 0));
   }
 
-  /** What `needs_you` and `done` looked like at the start: the first tick after a start sends no notification for a state that was already there. */
-  seedKinds(swap) {
+  /** What `needs_you`, `done`, and phase looked like at the start: startup-seeded swaps send no notification for states already present on boot, while swaps created during the session notify on their first observed milestone tick. */
+  seedKinds(swap, { startupSeeded = true } = {}) {
     const f = this.facts(swap);
-    swap.lastKinds = { needs_you: f.needs_own, late_claim: f.late_claim, ended: f.ended };
+    swap.lastKinds = {
+      needs_you: f.needs_own,
+      late_claim: f.late_claim,
+      ended: f.ended,
+      phase: typeof f.phase === "string" ? f.phase : null,
+      startupSeeded: startupSeeded !== false,
+    };
   }
 
   emitStake() {
@@ -703,14 +716,36 @@ class SwapSet {
     for (const swap of this.swaps.values()) {
       if (!swap.runner || !swap.lastKinds) continue;
       const f = this.facts(swap);
-      try {
-        if (f.needs_own && !swap.lastKinds.needs_you) this.program.notify("needs_you", swap.id);
-        if (f.late_claim && !swap.lastKinds.late_claim) this.program.notify("alarm", swap.id);
-        if (f.ended && !swap.lastKinds.ended) this.program.notify("done", swap.id);
-      } catch {
-        /* a notification cannot stop the timer */
+      const prevPhase = typeof swap.lastKinds.phase === "string" ? swap.lastKinds.phase : null;
+      const wasStartupSeeded = swap.lastKinds.startupSeeded !== false;
+      const nextPhase = typeof f.phase === "string" ? f.phase : prevPhase;
+      const phaseChanged = typeof f.phase === "string" && f.phase !== prevPhase && (prevPhase !== null || !wasStartupSeeded);
+      const emit = (kind) => {
+        try {
+          this.program.notify(kind, swap.id);
+        } catch {
+          /* a notification cannot stop the timer */
+        }
+      };
+      if (f.needs_own && !swap.lastKinds.needs_you) emit("needs_you");
+      if (f.late_claim && !swap.lastKinds.late_claim) emit("alarm");
+      if (f.ended && !swap.lastKinds.ended) emit("done");
+      if (phaseChanged) {
+        if (f.role === "bob" && f.phase === "funded") emit("counterparty_funded");
+        else if (
+          f.role === "alice" &&
+          (f.phase === "lock_seen" || (f.phase === "lock_final" && (prevPhase === null || ALICE_PRE_LOCK_PHASES.has(prevPhase))))
+        ) {
+          emit("counterparty_locked");
+        } else if (f.role === "bob" && f.phase === "secret_seen") emit("secret_revealed");
       }
-      swap.lastKinds = { needs_you: f.needs_own, late_claim: f.late_claim, ended: f.ended };
+      swap.lastKinds = {
+        needs_you: f.needs_own,
+        late_claim: f.late_claim,
+        ended: f.ended,
+        phase: nextPhase,
+        startupSeeded: nextPhase === null ? wasStartupSeeded : false,
+      };
     }
   }
 
@@ -1133,7 +1168,7 @@ class SwapSet {
       this.removeNew(dir);
       throw bad(500, "the board slot's folder could not be made");
     }
-    const r = this.open(id);
+    const r = this.open(id, { startupSeeded: false });
     if (!r.ok) {
       this.removeNew(dir);
       this.swaps.delete(id);
@@ -1202,7 +1237,7 @@ class SwapSet {
       this.removeNew(dir);
       throw bad(500, "the swap's folder could not be made");
     }
-    const r = this.open(id);
+    const r = this.open(id, { startupSeeded: false });
     if (!r.ok) {
       this.swaps.delete(id);
       throw bad(500, `the new swap could not be opened: ${r.why}`);

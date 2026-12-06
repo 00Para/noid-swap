@@ -1310,3 +1310,66 @@ body.program:has(main > :is(#ob-root, #sol-root, #btc-root):not([hidden])) #pg-s
 .newswap-opt.ns-net[hidden] {
   display: none;
 }
+
+/* ---- v0.5.0 UX leap: Solana live dot, unified list pills & badges, empty CTA, 4-step stepper, finality progress bar, deposit QR & chime toggle ---- */
+.chain-btn.ok::before { background: var(--safe); box-shadow: none; }
+.chain-btn.danger::before { background: var(--alarm); box-shadow: none; }
+.chain-btn.attn::before { background: var(--due); box-shadow: none; }
+
+.pg-list-head { flex-wrap: wrap; gap: var(--s3); }
+.pg-list-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }
+.pg-chain-pills { display: inline-flex; align-items: center; gap: 4px; padding: 3px; border: 1px solid var(--rule); border-radius: 999px; background: var(--panel); }
+.pg-chain-pill { border: 0; background: transparent; color: var(--quiet); font: 500 12.5px/1 var(--sans); padding: 6px 11px; border-radius: 999px; cursor: pointer; transition: background .15s ease, color .15s ease; }
+.pg-chain-pill:hover { color: var(--text); }
+.pg-chain-pill.is-active { background: var(--raise); color: var(--text); box-shadow: inset 0 0 0 1px var(--rule-2); }
+.pg-chain-pill:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+.pg-row-sub { display: inline-flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
+.pg-chain-badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font: 600 11px/1.2 var(--sans); letter-spacing: .01em; border: 1px solid var(--rule-2); color: var(--quiet); }
+.pg-chain-badge.chain-eth { color: var(--eth); border-color: color-mix(in srgb, var(--eth) 45%, var(--rule-2)); }
+.pg-chain-badge.chain-sol { color: var(--sol); border-color: color-mix(in srgb, var(--sol) 45%, var(--rule-2)); }
+
+.pg-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--s3); margin-top: var(--s4); }
+.pg-empty-offers { border-color: var(--edge); color: var(--text); }
+
+.btn.pg-chime-btn { width: 32px; min-height: 32px; padding: 0; }
+.pg-chime-btn.is-muted { color: var(--faint); opacity: .75; }
+
+/* Unified 4-step milestone stepper */
+.sc-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s2); margin: var(--s3) 0 var(--s4); padding: var(--s2); border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); }
+.sc-step { display: flex; align-items: center; gap: var(--s2); padding: 6px 8px; border-radius: 6px; font-size: 12.5px; color: var(--faint); min-width: 0; }
+.sc-step-num { flex: none; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font: 700 11px/1 var(--sans); border: 1px solid var(--rule-2); color: var(--faint); }
+.sc-step-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-step.is-done { color: var(--quiet); }
+.sc-step.is-done .sc-step-num { background: var(--safe); color: #08110c; border-color: transparent; }
+.sc-step.is-now { background: var(--raise); color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--rule-2); }
+.sc-step.is-now .sc-step-num { background: var(--due); color: #161108; border-color: transparent; }
+
+@media (max-width: 640px) {
+  .sc-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* CSP-safe native <progress> finality progress bar */
+.pg-fin { display: grid; gap: 6px; margin: var(--s3) 0; padding: var(--s3); border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); }
+.pg-fin-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s2); font-size: 13px; }
+.pg-fin-label { font-weight: 600; color: var(--text); }
+.pg-fin-detail { font-family: var(--mono); font-size: 12.5px; color: var(--quiet); }
+progress.pg-finbar { width: 100%; height: 8px; appearance: none; -webkit-appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: var(--raise); }
+progress.pg-finbar::-webkit-progress-bar { background: var(--raise); border-radius: 999px; }
+progress.pg-finbar::-webkit-progress-value { background: var(--safe); border-radius: 999px; transition: width .3s ease; }
+progress.pg-finbar::-moz-progress-bar { background: var(--safe); border-radius: 999px; }
+.pg-fin-eth progress.pg-finbar::-webkit-progress-value { background: var(--eth); }
+.pg-fin-eth progress.pg-finbar::-moz-progress-bar { background: var(--eth); }
+.pg-fin-noid progress.pg-finbar::-webkit-progress-value { background: var(--noid); }
+.pg-fin-noid progress.pg-finbar::-moz-progress-bar { background: var(--noid); }
+
+/* Inline SVG deposit QR card */
+.deposit-qr { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s2); padding: var(--s3); border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); }
+.deposit-qr-svg { flex: none; width: 112px; height: 112px; padding: 6px; border-radius: 6px; background: #ffffff; display: grid; place-items: center; }
+.deposit-qr-svg svg { width: 100%; height: 100%; display: block; shape-rendering: crispEdges; }
+.qr-svg .qr-bg { fill: #ffffff; }
+.qr-svg .qr-fg { fill: #0a0c10; }
+.deposit-qr-meta { display: grid; gap: 4px; min-width: 0; }
+.deposit-qr-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.deposit-qr-amt { font-family: var(--mono); font-size: 13px; color: var(--text); }
+.deposit-qr-note { font-size: 12px; color: var(--faint); line-height: 1.4; }

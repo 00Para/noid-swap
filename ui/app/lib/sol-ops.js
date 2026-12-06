@@ -75,6 +75,7 @@ const POS_UINT_RE = /^[1-9][0-9]{0,29}$/;
 const DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 
 const MAX_SWAP_FILE_BYTES = 1048576;
+const MAX_SOL_SWAPS = 250;
 const MAX_CHILD_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_SECRET_FILE_BYTES = 512;
 const DEFAULT_FEE_ESTIMATE_MICRONOID = "10000";
@@ -830,12 +831,17 @@ function deriveNextAction(summary) {
     if (phase === "refunded" && role === "bob" && observedLockId) {
       return {
         kind: "close",
-        label: "Close Solana escrow PDA",
-        detail: "Refund confirmed; close the Solana escrow PDA to reclaim rent.",
+        label: "Close Solana escrow account",
+        detail: "Your refund is confirmed. Close the Solana escrow account to reclaim your SOL rent deposit.",
         requiresSendConfirm: true,
       };
     }
-    return { kind: "done", label: `Swap ${phase}`, detail: `Swap is in terminal phase "${phase}".` };
+    const doneDetail = phase === "settled"
+      ? "This swap is complete."
+      : phase === "refunded"
+        ? "This swap ended with a refund."
+        : `This swap has ended (${phase}).`;
+    return { kind: "done", label: `Swap ${phase}`, detail: doneDetail };
   }
   if (role === "alice") {
     if (phase === "created") {
@@ -849,10 +855,10 @@ function deriveNextAction(summary) {
     if (phase === "noid_funded") {
       return {
         kind: "wait",
-        label: noidFundedFinal ? "Waiting for the other person's Solana lock" : "Waiting for NOID funding finality",
+        label: noidFundedFinal ? "Waiting for counterparty's Solana lock" : "Waiting for NOID funding finality",
         detail: noidFundedFinal
-          ? "NOID funding is final; the other person must lock on Solana before the lock-by height."
-          : "NOID funding seen; waiting for 18-block finality before the other person locks.",
+          ? "Your NOID funding is final. Waiting for the counterparty to lock funds on Solana before the lock-by deadline."
+          : "Your NOID funding was seen on Parano1d. Waiting for 18 blocks of finality before the counterparty locks on Solana.",
       };
     }
     if (phase === "sol_locked") {
@@ -860,45 +866,61 @@ function deriveNextAction(summary) {
         kind: "claim",
         label: `Reveal secret & claim ${solAmount} ${symbol}`,
         detail: pendingIntent && pendingIntent.kind === "reveal_sol"
-          ? `Reveal intent recorded for lock ${pendingIntent.lockIdHex}; run claim dry-run or send.`
-          : `Run Tick --write to track chain state, then dry-run claim for ${solAmount} ${symbol}; Send records reveal_sol pending_intent via swap-cli sol intent set before broadcast (or manage intent explicitly).`,
+          ? `Claim safety record saved for lock ${pendingIntent.lockIdHex}. Preview the claim or send it now to receive ${solAmount} ${symbol}.`
+          : `Refresh swap status, then preview claiming ${solAmount} ${symbol}. Sending automatically saves a safety intent record before broadcasting on Solana.`,
         requiresSendConfirm: true,
       };
     }
     if (phase === "sol_claimed") {
       return {
         kind: "wait",
-        label: "Solana claimed; awaiting NOID close",
-        detail: "Secret revealed on Solana. The other person can now claim the NOID before the deadline, or you can refund after the deadline with --wallet.",
+        label: "Solana claimed — waiting for NOID close",
+        detail: "You revealed the secret and claimed on Solana. The counterparty can now claim the NOID before the deadline, or you can refund it from your Parano1d wallet after the deadline.",
       };
     }
   } else {
     if (phase === "created") {
       return clientRSelftestPassed
-        ? { kind: "wait", label: "Waiting for the other person's NOID funding", detail: "Client-R self-test passed. Run Tick once they have funded Parano1d." }
-        : { kind: "selftest", label: "Run Client-R self-test", detail: "Run swap-cli sol selftest before locking Solana funds." };
+        ? {
+            kind: "wait",
+            label: "Waiting for counterparty's NOID funding",
+            detail: "Security self-check passed. Check for updates once the counterparty has funded Parano1d.",
+          }
+        : {
+            kind: "selftest",
+            label: "Run security self-check",
+            detail: "Run a quick local proof self-check before locking any funds on Solana.",
+          };
     }
     if (phase === "noid_funded") {
       if (!clientRSelftestPassed) {
-        return { kind: "selftest", label: "Run Client-R self-test", detail: "Client-R self-test is required before you can lock Solana." };
+        return {
+          kind: "selftest",
+          label: "Run security self-check",
+          detail: "Complete the quick local proof self-check before locking your funds on Solana.",
+        };
       }
       if (!noidFundedFinal) {
-        return { kind: "wait", label: "Waiting for 18-block NOID finality", detail: "NOID funding observed; wait for 18 blocks before locking Solana." };
+        return {
+          kind: "wait",
+          label: "Waiting for 18-block NOID finality",
+          detail: "Counterparty's NOID funding was seen on Parano1d. Wait for 18 blocks of finality before locking on Solana.",
+        };
       }
       return {
         kind: "lock",
         label: `Lock ${solAmount} ${symbol}`,
         detail: pendingIntent && pendingIntent.kind === "lock_sol"
-          ? `Lock intent recorded (${pendingIntent.lockIdHex}); run lock dry-run or send.`
-          : `Run Tick --write to track chain state, then dry-run lock for ${solAmount} ${symbol}; Send records lock_sol pending_intent via swap-cli sol intent set before broadcast (or manage intent explicitly).`,
+          ? `Lock safety record saved (${pendingIntent.lockIdHex}). Preview the lock or send it now to lock ${solAmount} ${symbol}.`
+          : `Refresh swap status, then preview locking ${solAmount} ${symbol}. Sending automatically saves a safety intent record before broadcasting on Solana.`,
         requiresSendConfirm: true,
       };
     }
     if (phase === "sol_locked") {
       return {
         kind: "wait",
-        label: "Solana locked; waiting for the other person to reveal",
-        detail: "Wait for the other person to reveal their secret on Solana (or refund after the timelock expires).",
+        label: "Solana locked — waiting for counterparty to claim",
+        detail: "Your funds are locked on Solana. Waiting for the counterparty to reveal the secret and claim (or you can refund after the timelock expires).",
       };
     }
     if (phase === "sol_claimed") {
@@ -906,13 +928,17 @@ function deriveNextAction(summary) {
         ? {
             kind: "claim_noid",
             label: `Claim ${noidAmount} NOID`,
-            detail: `Secret learned from Solana; run claim_noid dry-run then submit to claim ${noidAmount} NOID.`,
+            detail: `Secret recovered from Solana. Preview and submit the Parano1d claim now to receive ${noidAmount} NOID.`,
             requiresSendConfirm: true,
           }
-        : { kind: "tick", label: "Run Tick to extract revealed secret", detail: "Solana claim seen; run Tick with --write to verify and record revealed secret." };
+        : {
+            kind: "tick",
+            label: "Extract revealed secret",
+            detail: "The counterparty claimed on Solana. Refresh and save swap state now to verify and record the revealed secret.",
+          };
     }
   }
-  return { kind: "wait", label: `Phase: ${phase}`, detail: "Run Tick to refresh swap state." };
+  return { kind: "wait", label: `Status: ${phase}`, detail: "Refresh swap status to check for on-chain updates." };
 }
 
 /**
@@ -1079,16 +1105,34 @@ function listSolSwaps(solDir, config = {}) {
   const realDir = assertPlainDirectory(solDir, "solDir", fsMod);
   const entries = fsMod.readdirSync(realDir).sort();
   const swaps = [];
+  let scanned = 0;
   for (const name of entries) {
     if (!SWAP_FILENAME_RE.test(name) || name.includes("..")) continue;
-    let contained;
+    if (++scanned > MAX_SOL_SWAPS) break;
+    const candidate = path.join(realDir, name);
+    if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) {
+      continue;
+    }
+    let st;
     try {
-      contained = containSolSwapPath(realDir, name, { mustExist: true, fs: fsMod });
+      st = fsMod.lstatSync(candidate);
     } catch {
       continue;
     }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SWAP_FILE_BYTES) {
+      continue;
+    }
+    let realTarget;
     try {
-      swaps.push(readSolSwapPublic(contained, { fs: fsMod }));
+      realTarget = fsMod.realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) {
+      continue;
+    }
+    try {
+      swaps.push(readSolSwapPublic(realTarget, { fs: fsMod }));
     } catch (e) {
       swaps.push({
         id: name.slice(0, -".sol.json".length),
@@ -3851,6 +3895,7 @@ module.exports = {
   buildAndEncodeSolInvitation,
 
   // Discovery & runners
+  MAX_SOL_SWAPS,
   listSolSwaps,
   solSwapToAtStake,
   listSolAtStake,

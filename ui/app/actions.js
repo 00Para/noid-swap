@@ -638,11 +638,42 @@
     return f === null ? null : `${f} ${asset}`;
   };
 
+  /**
+   * Inline SVG deposit QR code card (address-only so mobile wallets never misparse decimals; exact amount shown beside it).
+   * Guarded cleanly against environments where window.No1dQr or document is absent. Zero inline styles (CSP).
+   */
+  function depositQrCard(coin, address, amountText) {
+    if (typeof address !== "string" || !address.trim()) return null;
+    if (typeof window === "undefined" || !window.No1dQr || typeof window.No1dQr.renderSvgElement !== "function") return null;
+    if (typeof document === "undefined" || !document) return null;
+    let svg = null;
+    try {
+      svg = window.No1dQr.renderSvgElement(document, address.trim(), { label: `${coin} deposit address QR` });
+    } catch {
+      return null;
+    }
+    if (!svg) return null;
+    return H.el(
+      "div",
+      { class: "deposit-qr", dataset: { qrCoin: String(coin || "").toLowerCase(), qrAddr: address.trim() } },
+      H.el("div", { class: "deposit-qr-svg" }, svg),
+      H.el(
+        "div",
+        { class: "deposit-qr-meta" },
+        H.el("span", { class: "deposit-qr-title", text: "Scan from mobile wallet" }),
+        amountText ? H.el("span", { class: "deposit-qr-amt", text: `Send at least ${amountText}` }) : null,
+        H.el("span", { class: "deposit-qr-note", text: "QR encodes address only — enter the exact amount in your wallet." })
+      )
+    );
+  }
+
   /** One deposit line: the address with a copy button, the exact amount, and whether it has been seen. */
   function depositRow(coin, address, exact, words, seen, why) {
     const cls = coinClassOf(coin);
     const row = H.el("div", { class: "deposit-row" }, H.el("div", { class: "label", text: `${coin} deposit address` }), H.el("div", { class: "row" }, H.copyButton(address, `the ${coin} deposit address`, address)));
     row.appendChild(H.el("p", { class: "plain" }, "Send at least ", H.el("strong", { class: `c-${cls} mono`, text: exact }), words ? H.el("span", { class: "dim", text: ` (${words})` }) : null, `: ${why}`));
+    const qr = depositQrCard(coin, address, words || exact);
+    if (qr) row.appendChild(qr);
     row.appendChild(H.el("div", { class: "row" }, seen ? H.chip("ok", "seen") : H.chip("attn", "not yet")));
     return row;
   }
@@ -727,6 +758,8 @@
     // R3: the deposit address is shown whole, in groups of four (an address that does not parse keeps the plain string)
     const parsed = LF() ? LF().groups(String(address)) : null;
     row.appendChild(H.el("p", { class: "line" }, H.el("span", { class: "k", text: toLabel }), H.copyButton(address, `the ${coin} deposit address`, parsed ? undefined : address, { icon: true, mono: true, whole: true })));
+    const qr = depositQrCard(coin, address, figure ? `${figure} ${coin}` : null);
+    if (qr) row.appendChild(qr);
     if (exact) row.appendChild(H.el("p", { class: "dim", text: exact }));
     return row;
   }

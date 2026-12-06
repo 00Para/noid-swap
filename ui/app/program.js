@@ -21,16 +21,17 @@
   const ROLE_WORDS = { alice: "You sell NOID", bob: "You sell ETH" };
   const isErc20Asset = (a) => a === "USDT" || a === "USDC";
   const roleWords = (role, asset) => {
-    if (role === "bob" && isErc20Asset(asset)) return `You sell ${asset}`;
+    if (role === "bob" && (isErc20Asset(asset) || asset === "SOL" || asset === "POL" || asset === "BNB")) return `You sell ${asset}`;
     return ROLE_WORDS[role] || "Role not known";
   };
 
   // I4: the node status is states and numbers only; the page shows a fixed phrase per state and never a URL, a host or an error text
   const NOID_WORDS = { ok: "connected", not_running: "not running: start the Parano1d wallet app", wrong_chain: "not the expected chain", behind: "behind: still catching up", error: "cannot be checked" };
   const ETH_WORDS = { ok: "connected", idle: "not checked", unreachable: "not reachable", wrong_chain: "not the expected network", behind: "behind: still catching up", error: "cannot be checked" };
-  const LEVEL = { ok: "ok", idle: "quiet", behind: "attn", error: "attn", not_running: "danger", unreachable: "danger", wrong_chain: "danger" };
+  const SOL_WORDS = { ok: "connected", down: "not reachable", off: "not checked" };
+  const LEVEL = { ok: "ok", idle: "quiet", off: "quiet", down: "danger", behind: "attn", error: "attn", not_running: "danger", unreachable: "danger", wrong_chain: "danger" };
 
-  /** `{ noid: {word, level}, eth: {word, level} }` from a NodeStatus; anything not in the fixed tables reads as "cannot be checked". */
+  /** `{ noid: {word, level}, eth: {word, level}, solana: {state, word, level} }` from a NodeStatus; anything not in the fixed tables reads as "cannot be checked". */
   function nodeWords(node) {
     const one = (obj, words) => {
       const st = obj && typeof obj.state === "string" && Object.prototype.hasOwnProperty.call(words, obj.state) ? obj.state : "error";
@@ -44,7 +45,10 @@
     };
     // `eth.production` is the mainnet endpoints' own state: { state: "idle" } while no mainnet swap or form asks for them (drawn quietly, never as an error)
     const prod = node && node.eth && node.eth.production && typeof node.eth.production === "object" ? one(node.eth.production, ETH_WORDS) : null;
-    return { noid: one(node && node.noid, NOID_WORDS), eth: one(node && node.eth, ETH_WORDS), mainnet: prod };
+    const solRaw = node && node.solana && typeof node.solana === "object" ? node.solana : null;
+    const solSt = solRaw && typeof solRaw.state === "string" && Object.prototype.hasOwnProperty.call(SOL_WORDS, solRaw.state) ? solRaw.state : "off";
+    const sol = { state: solSt, word: SOL_WORDS[solSt], level: solSt === "ok" ? "ok" : solSt === "down" ? "danger" : "idle" };
+    return { noid: one(node && node.noid, NOID_WORDS), eth: one(node && node.eth, ETH_WORDS), mainnet: prod, solana: sol };
   }
 
   const UPDATE_WORDS = { not_configured: "Update check: not set up in this version", off: "Update check: off", none: "You have the newest version", current: "You have the newest version", available: "A new version is available", checking: "Checking for a new version", error: "The update check did not work", unknown: "Not checked yet", ask: "Not checked yet", newer: "A new version is available", never: "Not checked yet", skipped_active: "Not checked: a swap was active", unverified: "A newer release is listed but its signature does not check: do not install it.", release_check_not_configured: "This version cannot check for updates." };
@@ -78,13 +82,31 @@
   };
 
   /**
-   * A chain's own button in the bar's status row (Solana now, Bitcoin from v0.5.0), drawn like the node chips and in the chain's colour. Its dot is grey: the program has no
-   * live check of that chain to show, so the chip does not claim "connected". It opens the chain's screen; `panel` is the screen's object (for the open state).
+   * A chain's own button in the bar's status row (Solana now, Bitcoin from v0.5.0), drawn like the node chips and in the chain's colour.
+   * When a live node level (`"ok"`, `"danger"`, `"attn"`) is provided it colours the status dot; otherwise it stays muted (`"idle"`).
    */
-  const chainButton = (id, name, chain, title, onclick, panel) =>
-    H.el("button", { id, type: "button", class: `chip idle node-chip chain-btn chain-${chain}`, title, "aria-expanded": panel && panel.getState && panel.getState().open ? "true" : "false", onclick, text: name });
+  const solPanelApi = () => (typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel || null : null);
+  const chainButton = (id, name, chain, title, onclick, panel, level) => {
+    const lv = level === "ok" || level === "danger" || level === "attn" ? level : "idle";
+    return H.el("button", { id, type: "button", class: `chip ${lv} node-chip chain-btn chain-${chain}`, title, "aria-expanded": panel && typeof panel.getState === "function" && panel.getState().open ? "true" : "false", onclick, text: name });
+  };
+
+  const SOL_ENDED_STATES = new Set(["settled", "refunded", "aborted", "lost", "done"]);
+  const isSolSwapActive = (s) => {
+    if (!s || typeof s !== "object") return false;
+    const st = typeof s.state === "string" ? s.state.toLowerCase() : "";
+    return !SOL_ENDED_STATES.has(st);
+  };
+  const solSwapNeedsYou = (s) => {
+    if (!isSolSwapActive(s)) return false;
+    if (typeof s.needs_you === "boolean") return s.needs_you;
+    const sum = typeof s.summary === "string" ? s.summary.toLowerCase() : "";
+    return /\b(fund|lock|claim|refund|sweep|reveal|revealed|self-check|action|sign|approve)\b/.test(sum) && !/\bwait/.test(sum);
+  };
+  const hasSolMainnetActive = (prog) => Array.isArray(prog && prog.sol_swaps) && prog.sol_swaps.some((s) => isSolSwapActive(s) && s.mainnet === true);
 
   const activeCount = (swaps) => (Array.isArray(swaps) ? swaps.filter((s) => s && s.active === true).length : 0);
+  const activeSolCount = (solSwaps) => (Array.isArray(solSwaps) ? solSwaps.filter(isSolSwapActive).length : 0);
 
   /** The vault facts the page shows as banners (from /api/program only). */
   function vaultNotes(prog) {
@@ -118,9 +140,12 @@
                     : null,
               }
             : null,
+          solana: n.solana && typeof n.solana === "object" ? { state: n.solana.state || "off", cluster: n.solana.cluster || null } : null,
         }
       : null;
-    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
+    const chimeMuted = !!(H && typeof H.chimeMuted === "function" && H.chimeMuted());
+    const solMainnetActive = hasSolMainnetActive(prog);
+    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, sol_mainnet: solMainnetActive, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
   }
 
   // the "Limits and risks" screen is a state of the list screen: the page's screen switch (operator.js) knows "list", "new", "settings" and "swap", so the menu item sets this flag and asks for the list
@@ -155,9 +180,13 @@
   function topBar(prog, ui, h) {
     const el = H.el;
     const nodes = nodeWords(prog && prog.node);
-    const n = activeCount(prog && prog.swaps);
+    const ethActive = activeCount(prog && prog.swaps);
+    const solActive = activeSolCount(prog && prog.sol_swaps);
+    const n = ethActive + solActive;
     // R6: Ethereum mainnet is a mode, not a danger: an inverted tag with words, so the difference never rests on colour alone. The NOID is real on every network, so a test network says it is the Ethereum side that is a test.
-    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? (n > 0 ? H.chip("quiet", "Ethereum test network") : null) : H.chip("danger", "Network not recognised");
+    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? (ethActive > 0 ? H.chip("quiet", "Ethereum test network") : null) : H.chip("danger", "Network not recognised");
+    const solMainnetActive = hasSolMainnetActive(prog);
+    const solMainnetTag = solMainnetActive ? el("span", { class: "tag real", id: "pg-sol-mainnet-tag", text: "Solana mainnet: real funds" }) : null;
     // on mainnet the one Ethereum chip carries the worse of the two reads (the program's own endpoints and the mainnet ones); only a session on a test network keeps the mainnet endpoints' chip, named for what it is
     const RANK = { quiet: 0, ok: 1, attn: 2, danger: 3 };
     const onMainnet = !!(prog && prog.network === "mainnet");
@@ -176,7 +205,7 @@
         const back = d.getElementById("ob-back-btn");
         if (back) back.click();
       }
-      for (const [name, P] of [["sol", typeof window !== "undefined" ? window.NoidSolPanel : null], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null]]) {
+      for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null]]) {
         if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) P.close();
       }
     };
@@ -219,14 +248,52 @@
     });
     const up = updateWords(prog && prog.update);
     menu.appendChild(el("div", { class: "pg-menu-pop" }, list, el("p", { class: "pg-update dim" }, up.text, up.url ? el("span", {}, " ", H.copyButton ? H.copyButton(up.url, "the download address", "Copy the download address") : null) : null)));
+    const solPanel = solPanelApi();
+    const solTitle = nodes.solana.state === "off" ? "Open the Solana swaps" : `Solana: ${nodes.solana.word}. Open the Solana swaps`;
+    const chimeMuted = !!(h && typeof h.chimeMuted === "function" ? h.chimeMuted() : H && typeof H.chimeMuted === "function" && H.chimeMuted());
+    const bellSvg = (() => {
+      if (typeof document === "undefined" || typeof document.createElementNS !== "function") return null;
+      const NS = "http://www.w3.org/2000/svg";
+      const s = document.createElementNS(NS, "svg");
+      s.setAttribute("class", "ic");
+      s.setAttribute("viewBox", "0 0 16 16");
+      s.setAttribute("aria-hidden", "true");
+      s.setAttribute("focusable", "false");
+      const addPath = (d) => {
+        const p = document.createElementNS(NS, "path");
+        p.setAttribute("d", d);
+        s.appendChild(p);
+      };
+      addPath("M12 10.5H4c.8-.8 1.2-1.8 1.2-3.5a2.8 2.8 0 0 1 5.6 0c0 1.7.4 2.7 1.2 3.5z");
+      addPath("M6.7 12.6a1.4 1.4 0 0 0 2.6 0");
+      if (chimeMuted) addPath("M2.5 2.5l11 11");
+      return s;
+    })();
+    const chimeBtn = el(
+      "button",
+      {
+        id: "pg-chime-toggle",
+        type: "button",
+        class: "btn ghost pg-chime-btn" + (chimeMuted ? " is-muted" : ""),
+        "aria-pressed": chimeMuted ? "true" : "false",
+        "aria-label": chimeMuted ? "Milestone chime muted. Enable sound" : "Milestone chime on. Mute sound",
+        title: chimeMuted ? "Milestone chime muted (click to unmute)" : "Milestone chime on (click to mute)",
+        onclick: () => {
+          if (h && typeof h.toggleChime === "function") h.toggleChime();
+          else if (H && typeof H.toggleChime === "function") H.toggleChime();
+        },
+      },
+      bellSvg,
+      el("span", { class: "sr-only", text: chimeMuted ? "Unmute chime" : "Mute chime" })
+    );
     return el(
       "div",
       { class: "wrap pg-bar-in" },
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
       el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen && !chainFilter ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
       el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
-      el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }), barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }), mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet) : null, chainButton("pg-sol-toggle", "Solana", "sol", "Open the Solana swaps", () => { closePanels("sol"); if (window.NoidSolPanel) window.NoidSolPanel.toggle(); }, window.NoidSolPanel), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, window.NoidBtcPanel) : null),
-      el("div", { class: "pg-tools" }, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), menu)
+      el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, solMainnetTag, barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }), barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }), mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet) : null, chainButton("pg-sol-toggle", "Solana", "sol", solTitle, () => { closePanels("sol"); const sp = solPanelApi(); if (sp && typeof sp.toggle === "function") sp.toggle(); else if (sp && typeof sp.open === "function") sp.open(); }, solPanel, nodes.solana.level), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, window.NoidBtcPanel) : null),
+      el("div", { class: "pg-tools" }, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), chimeBtn, menu)
     );
   }
 
@@ -238,38 +305,93 @@
 
   const ic = (name, extra) => (H.icon ? H.icon(name, extra) : null);
   const glyph = (coin) => (H.coinGlyph ? H.coinGlyph(coin, "sm") : null);
-  const COIN_TIC = Object.freeze({ noid: "NOID", eth: "ETH", usdt: "USDT", usdc: "USDC" });
+  const COIN_TIC = Object.freeze({ noid: "NOID", eth: "ETH", usdt: "USDT", usdc: "USDC", sol: "SOL" });
   /** One half of the pair of a row: the coin glyph's partner, the figure in mono and the ticker in the coin's colour. `half` is { text, coin } from the summary; anything else is not drawn. */
   const validHalf = (x) => !!(x && typeof x === "object" && Object.prototype.hasOwnProperty.call(COIN_TIC, x.coin) && typeof x.text === "string" && /^[0-9][0-9.]{0,38}$/.test(x.text));
   const amountOf = (half) => H.el("span", { class: `amt ${half.coin}` }, H.el("span", { class: "num", text: half.text }), H.el("span", { class: "tic", text: COIN_TIC[half.coin] || "ETH" }));
   // a swap that ended but still needs the person (a sweep that stopped) is not under the "Ended" divider: it stays with the swaps that need attention
   const isEnded = (s) => !s.active && !!s.phase && !s.needs_you;
-  const CHAIN_NAME = Object.freeze({ noid: "Parano1d", eth: "Ethereum" });
-  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", usdt: "eth", usdc: "eth" });
+  const CHAIN_NAME = Object.freeze({ noid: "Parano1d", eth: "Ethereum", sol: "Solana" });
+  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", usdt: "eth", usdc: "eth", sol: "sol" });
+  const isSolSwapItem = (s) => !!(s && (s._chain === "sol" || s.chain === "solana"));
   /** True when the swap has a leg on that chain. A swap whose legs the page cannot read is never hidden by a filter. */
-  const onChain = (s, chain) => !(validHalf(s.give) && validHalf(s.get)) || CHAIN_OF_COIN[s.give.coin] === chain || CHAIN_OF_COIN[s.get.coin] === chain;
+  const onChain = (s, chain) => {
+    if (chain === "sol") return isSolSwapItem(s);
+    if (isSolSwapItem(s)) return chain === "noid";
+    return !(validHalf(s.give) && validHalf(s.get)) || CHAIN_OF_COIN[s.give.coin] === chain || CHAIN_OF_COIN[s.get.coin] === chain;
+  };
+
+  function normalizeSolEntry(s) {
+    const active = isSolSwapActive(s);
+    const needs = solSwapNeedsYou(s);
+    const asset = typeof s.asset === "string" && s.asset ? s.asset.toUpperCase() : "SOL";
+    const role = s.role === "bob" ? "bob" : "alice";
+    const otherCoin = asset === "USDC" ? "usdc" : asset === "USDT" ? "usdt" : "sol";
+    const amtNoid = typeof s.amount_noid === "string" && /^[0-9][0-9.]{0,38}$/.test(s.amount_noid) ? s.amount_noid : null;
+    const amtOther = typeof s.amount_other === "string" && /^[0-9][0-9.]{0,38}$/.test(s.amount_other) ? s.amount_other : null;
+    const give = amtNoid && amtOther ? (role === "alice" ? { text: amtNoid, coin: "noid" } : { text: amtOther, coin: otherCoin }) : null;
+    const get = amtNoid && amtOther ? (role === "alice" ? { text: amtOther, coin: otherCoin } : { text: amtNoid, coin: "noid" }) : null;
+    const state = typeof s.state === "string" && s.state ? s.state : "unknown";
+    return {
+      _chain: "sol",
+      id: String(s.id || ""),
+      swap: `sol:${String(s.id || "")}`,
+      chain: "solana",
+      asset,
+      role,
+      label: typeof s.name === "string" && s.name ? s.name : `Solana ${asset} swap`,
+      phase: state,
+      summary: typeof s.summary === "string" && s.summary ? s.summary : null,
+      cluster: typeof s.cluster === "string" && s.cluster ? s.cluster : null,
+      network: s.mainnet === true ? "mainnet" : "test",
+      active,
+      needs_you: needs,
+      in_contract: s.at_stake === true,
+      created_at: Number(s.updated_at) || 0,
+      give,
+      get,
+    };
+  }
+
+  function unifiedSwaps(prog) {
+    const eth = Array.isArray(prog && prog.swaps) ? prog.swaps : [];
+    const sol = Array.isArray(prog && prog.sol_swaps) ? prog.sol_swaps.filter((s) => s && typeof s === "object" && typeof s.id === "string" && s.id).map(normalizeSolEntry) : [];
+    return sortSwaps(eth.concat(sol));
+  }
+
+  function openSolSwap(id) {
+    const api = solPanelApi();
+    if (!api) return;
+    if (typeof api.openSwap === "function") return api.openSwap(id);
+    if (typeof api.open === "function") return api.open();
+  }
 
   function swapRow(s, h) {
     const el = H.el;
+    const isSol = isSolSwapItem(s);
     const chips = [];
     if (s.network === "mainnet") chips.push(el("span", { class: "tag real", text: "Mainnet" }));
-    if (isErc20Asset(s.asset)) chips.push(el("span", { class: `tag pill-${s.asset.toLowerCase()}`, text: `${s.asset} ERC-20` }));
+    if (!isSol && isErc20Asset(s.asset)) chips.push(el("span", { class: `tag pill-${s.asset.toLowerCase()}`, text: `${s.asset} ERC-20` }));
+    if (isSol && s.asset && s.asset !== "SOL") chips.push(el("span", { class: `tag pill-${s.asset.toLowerCase()}`, text: `${s.asset} SPL` }));
     if (s.needs_you) chips.push(H.chip("accent", "Needs you"));
     if (s.in_contract) chips.push(H.chip("warn", "Coins are in the contract"));
     if (s.refused) chips.push(H.chip("warn", "Read only"));
-    else if (isEnded(s)) chips.push(H.chip(s.phase === "done" ? "ok" : "quiet", "Ended"));
+    else if (isEnded(s)) chips.push(H.chip(s.phase === "done" || s.phase === "settled" ? "ok" : "quiet", "Ended"));
+    const chainBadge = el("span", { class: `pg-chain-badge chain-${isSol ? "sol" : "eth"}`, text: isSol ? "Solana" : "Ethereum" });
+    const roleMeta = el("span", { class: "pg-row-sub" }, el("span", { class: "pg-role", text: roleWords(s.role, s.asset) }), chainBadge);
     // the label is also the swap's name for a screen reader: with the pair drawn (which is hidden from one) it stays as a word that only a screen reader sees
     const main = validHalf(s.give) && validHalf(s.get)
-      ? el("span", { class: "pg-row-main" }, el("span", { class: "sr-only", text: s.label || "A swap" }), el("span", { class: "pg-pair", "aria-hidden": "true" }, glyph(s.give.coin), amountOf(s.give), ic("arrowR"), glyph(s.get.coin), amountOf(s.get)), el("span", { class: "pg-role", text: roleWords(s.role, s.asset) }))
-      : el("span", { class: "pg-row-main" }, el("strong", { class: "pg-label", text: s.label || "A swap" }), el("span", { class: "pg-role", text: roleWords(s.role, s.asset) }));
+      ? el("span", { class: "pg-row-main" }, el("span", { class: "sr-only", text: s.label || "A swap" }), el("span", { class: "pg-pair", "aria-hidden": "true" }, glyph(s.give.coin), amountOf(s.give), ic("arrowR"), glyph(s.get.coin), amountOf(s.get)), roleMeta)
+      : el("span", { class: "pg-row-main" }, el("strong", { class: "pg-label", text: s.label || "A swap" }), roleMeta);
+    const stateText = isSol ? s.summary || s.phase.replace(/_/g, " ") : s.unstarted === true && !s.active ? "Ended before it started" : phaseWord(s.role, s.phase);
     return el(
       "li",
-      { class: "pg-swap" + (s.needs_you ? " needs" : "") + (isEnded(s) ? " ended" : "") },
+      { class: "pg-swap" + (isSol ? " pg-swap-sol" : "") + (s.needs_you ? " needs" : "") + (isEnded(s) ? " ended" : ""), dataset: { chain: isSol ? "solana" : "ethereum", ...(isSol ? { solSwap: s.id } : {}) } },
       el(
         "button",
-        { type: "button", class: "pg-row", onclick: () => h.openSwap(s.swap) },
+        { type: "button", class: "pg-row", onclick: () => (isSol ? openSolSwap(s.id) : h.openSwap(s.swap)) },
         main,
-        el("span", { class: "pg-row-state" }, s.refused ? null : el("span", { text: s.unstarted === true && !s.active ? "Ended before it started" : phaseWord(s.role, s.phase) }), s.until_text ? el("span", { class: "pg-until", text: s.until_text }) : null),
+        el("span", { class: "pg-row-state" }, s.refused ? null : el("span", { text: stateText }), s.until_text ? el("span", { class: "pg-until", text: s.until_text }) : null),
         el("span", { class: "pg-row-chips" }, ...chips),
         ic("chevR", "go"),
         s.refused ? el("span", { class: "pg-refused", text: `This folder is read only: ${s.refused}` }) : null
@@ -407,13 +529,43 @@
   function swapList(prog, h) {
     const el = H.el;
     if (limitsOpen) return limitsScreen(prog, h);
-    const swaps = sortSwaps(prog && prog.swaps);
+    const swaps = unifiedSwaps(prog);
     const shown = chainFilter ? swaps.filter((x) => onChain(x, chainFilter)) : swaps;
     const ns = (prog && prog.new_swap_allowed) || { ok: false, why: "The program did not say." };
     const v = vaultNotes(prog);
     const noKey = !(H.state && H.state.token);
     const root = el("section", { class: "pg-list", "aria-labelledby": "pg-h-swaps" });
-    root.appendChild(el("div", { class: "card-head" }, el("h1", { id: "pg-h-swaps", text: "Your swaps" }), el("div", { class: "right" }, el("button", { type: "button", class: "btn", id: "pg-practice", onclick: () => h.go("practice") }, "Practice swap"), el("button", { type: "button", class: "btn", id: "pg-post-offer", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new", { offer: true }) }, "Post an offer"), el("button", { type: "button", class: "btn primary", id: "pg-new", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new") }, ic("plus"), "New swap"))));
+    const pill = (id, key, label) =>
+      el(
+        "button",
+        {
+          id,
+          type: "button",
+          class: "pg-chain-pill" + ((key === null ? chainFilter === null : chainFilter === key) ? " is-active" : ""),
+          dataset: { chainFilter: key || "all" },
+          "aria-pressed": (key === null ? chainFilter === null : chainFilter === key) ? "true" : "false",
+          onclick: () => {
+            chainFilter = key;
+            return h.go("list");
+          },
+          text: label,
+        }
+      );
+    const headerPills = el("div", { class: "pg-chain-pills", role: "group", "aria-label": "Filter swaps by chain" }, pill("pg-pill-all", null, "All"), pill("pg-pill-eth", "eth", "Ethereum"), pill("pg-pill-sol", "sol", "Solana"));
+    root.appendChild(
+      el(
+        "div",
+        { class: "card-head pg-list-head" },
+        el("div", { class: "pg-list-title" }, el("h1", { id: "pg-h-swaps", text: "Your swaps" }), headerPills),
+        el(
+          "div",
+          { class: "right" },
+          el("button", { type: "button", class: "btn", id: "pg-practice", onclick: () => h.go("practice") }, "Practice swap"),
+          el("button", { type: "button", class: "btn", id: "pg-post-offer", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new", { offer: true }) }, "Post an offer"),
+          el("button", { type: "button", class: "btn primary", id: "pg-new", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new") }, ic("plus"), "New swap")
+        )
+      )
+    );
     if (noKey) root.appendChild(el("p", { class: "pg-why", id: "pg-new-why", text: KEY_LOST_PROGRAM }));
     else if (!ns.ok) root.appendChild(el("p", { class: "pg-why", id: "pg-new-why", text: ns.why || "A new swap cannot start now." }));
     const notice = noticeBox(prog && prog.update);
@@ -427,7 +579,26 @@
       );
     }
     if (!swaps.length) {
-      root.appendChild(el("div", { class: "pg-empty" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }), el("h2", { text: "No swaps yet" }), el("p", { text: "Make one with New swap, or take an offer from the Offers screen." })));
+      const openOffers = () => {
+        const d = typeof document !== "undefined" && document && typeof document.getElementById === "function" ? document : null;
+        const btn = d ? d.getElementById("pg-ob-toggle") || d.getElementById("orderbook-toggle") : null;
+        if (btn && typeof btn.click === "function") btn.click();
+      };
+      root.appendChild(
+        el(
+          "div",
+          { class: "pg-empty" },
+          el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }),
+          el("h2", { text: "No swaps yet" }),
+          el("p", { text: "Make one with New swap, or take an offer from the Offers screen." }),
+          el(
+            "div",
+            { class: "pg-empty-actions" },
+            el("button", { type: "button", class: "btn primary", id: "pg-empty-new", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new") }, ic("plus"), "New swap"),
+            el("button", { type: "button", class: "btn pg-empty-offers", id: "pg-empty-offers", onclick: openOffers }, "Browse live offers")
+          )
+        )
+      );
       root.appendChild(firstStartGuide(prog, h.go, h));
     } else {
       // the swaps that are over follow a one-line "Ended"; a swap the program cannot read (no phase) stays above it

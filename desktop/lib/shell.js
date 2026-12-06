@@ -427,6 +427,8 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       autoStart: !cmd.selfTest,
       // L4: the mainnet endpoints are asked only while a run of the runs folder is a production run (or the page asked for the production fee: wantMainnet)
       mainnetWanted: () => hasProductionRun(path.join(dataDir, "runs"), fs),
+      solDir: cmd.selfTest ? null : path.join(dataDir, "sol"),
+      fsApi: fs,
     });
 
     // The notify-only update check (updatecheck.js): never in the self-test, which asks no network for anything.

@@ -90,6 +90,7 @@ const STATIC = {
   "/marketref.js": ["lib/marketref.js", "text/javascript; charset=utf-8"],
   "/limitstext.js": ["lib/limitstext.js", "text/javascript; charset=utf-8"],
   "/needtext.js": ["lib/needtext.js", "text/javascript; charset=utf-8"],
+  "/qr.js": ["lib/qr.js", "text/javascript; charset=utf-8"],
   "/launch.css": ["launch.css", "text/css; charset=utf-8"],
   "/actions.js": ["actions.js", "text/javascript; charset=utf-8"],
   "/program.js": ["program.js", "text/javascript; charset=utf-8"],
@@ -1074,18 +1075,200 @@ function withFeeAges(s, now = Date.now()) {
   return { ...s, eth };
 }
 
+const DEFAULT_SOLANA_NODE = Object.freeze({ state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null });
+const SOLANA_NODE_STATES = new Set(["ok", "down", "off"]);
+
+function sanitizeSolanaWhy(raw) {
+  if (typeof raw !== "string") return null;
+  let text = typeof solOps.scrubUrlCreds === "function" ? solOps.scrubUrlCreds(raw) : raw;
+  text = text
+    .replace(/\b(?:https?|wss?):\/\/\S+/gi, "[rpc]")
+    .replace(/[A-Za-z0-9_-]{32,}/g, (m) => (/^[0-9a-fA-F]{32,}$/.test(m) || m.length >= 44 ? "[redacted]" : m))
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .trim();
+  if (!text) return null;
+  return text.length > 160 ? text.slice(0, 159) + "…" : text;
+}
+
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function sanitizeSolanaNode(raw) {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_SOLANA_NODE };
+  const state = typeof raw.state === "string" && SOLANA_NODE_STATES.has(raw.state) ? raw.state : "off";
+  const cluster = typeof raw.cluster === "string" && /^[a-z0-9._-]{1,32}$/i.test(raw.cluster.trim()) ? raw.cluster.trim().toLowerCase() : null;
+  const slot = typeof raw.slot === "number" && Number.isSafeInteger(raw.slot) && raw.slot >= 0 ? raw.slot : null;
+  const rpcCount = typeof raw.rpc_count === "number" && Number.isSafeInteger(raw.rpc_count) && raw.rpc_count >= 0 ? raw.rpc_count : 0;
+  let checkedAt = null;
+  if (typeof raw.checked_at === "number" && Number.isFinite(raw.checked_at) && raw.checked_at >= 0) checkedAt = raw.checked_at;
+  else if (typeof raw.checked_at === "string" && ISO_TS_RE.test(raw.checked_at.trim())) checkedAt = raw.checked_at.trim();
+  const why = sanitizeSolanaWhy(raw.why);
+  return { state, cluster, slot, rpc_count: rpcCount, checked_at: checkedAt, why };
+}
+
 function programNodeStatus(program) {
-  const fallback = { noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null }, eth: { state: "error", chain_id: null, endpoints: 0, checked_at: null } };
+  const fallback = {
+    noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null },
+    eth: { state: "error", chain_id: null, endpoints: 0, checked_at: null },
+    solana: { ...DEFAULT_SOLANA_NODE },
+  };
   try {
     const s = typeof program.nodeStatus === "function" ? program.nodeStatus() : null;
-    return s && typeof s === "object" ? withFeeAges(s) : fallback;
+    if (!s || typeof s !== "object") return fallback;
+    const base = withFeeAges(s);
+    return { ...base, solana: sanitizeSolanaNode(s.solana) };
   } catch {
     return fallback;
   }
 }
 
+const SOL_SWAP_CACHE_MAX = 500;
+const SOL_SWAP_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sol\.json$/;
+const SOL_MAX_SCANNED_FILES = Number.isSafeInteger(solOps.MAX_SOL_SWAPS) && solOps.MAX_SOL_SWAPS > 0 ? solOps.MAX_SOL_SWAPS : 250;
+const SOL_MAX_FILE_BYTES = 1048576;
+const solSwapFileCache = new Map(); // realTarget -> { mtimeMs, size, ctimeMs, ino, createdAt, entry }
+
+function cacheSolSwapEntry(filePath, record) {
+  if (solSwapFileCache.has(filePath)) solSwapFileCache.delete(filePath);
+  else if (solSwapFileCache.size >= SOL_SWAP_CACHE_MAX) {
+    const oldest = solSwapFileCache.keys().next().value;
+    if (oldest !== undefined) solSwapFileCache.delete(oldest);
+  }
+  solSwapFileCache.set(filePath, record);
+}
+
+/** Sanitized Solana swap summaries for GET /api/program: strictly non-secret fields (no addresses, keys, RPC URLs or paths). Fails safely to []. */
+function programSolSwaps(program, solDeps) {
+  try {
+    const baseDataDir = (program && program.dataDir) || (program && program.runsDir ? path.dirname(program.runsDir) : null);
+    const solDir = (solDeps && typeof solDeps.solDir === "string" && solDeps.solDir) || (baseDataDir ? path.join(baseDataDir, "sol") : null);
+    const fsMod = (solDeps && solDeps.fs) || fs;
+    if (!solDir) return [];
+    const resolvedDir = path.resolve(solDir);
+    let dirSt;
+    try {
+      dirSt = fsMod.lstatSync(resolvedDir);
+    } catch {
+      return [];
+    }
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+    const realDir = fsMod.realpathSync(resolvedDir);
+    const entries = fsMod.readdirSync(realDir).sort();
+    const useCache = fsMod === fs;
+    const items = [];
+    let scanned = 0;
+    for (const name of entries) {
+      if (!SOL_SWAP_FILE_RE.test(name) || name.includes("..")) continue;
+      if (++scanned > SOL_MAX_SCANNED_FILES) break;
+      const candidate = path.join(realDir, name);
+      if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) continue;
+      let st;
+      try {
+        st = fsMod.lstatSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size > SOL_MAX_FILE_BYTES) continue;
+      let realTarget;
+      try {
+        realTarget = fsMod.realpathSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) continue;
+
+      const cached = useCache ? solSwapFileCache.get(realTarget) : null;
+      if (
+        cached &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.size === st.size &&
+        cached.ctimeMs === st.ctimeMs &&
+        cached.ino === st.ino
+      ) {
+        solSwapFileCache.delete(realTarget);
+        solSwapFileCache.set(realTarget, cached);
+        if (cached.entry) items.push({ createdAt: cached.createdAt, entry: { ...cached.entry } });
+        continue;
+      }
+
+      let s;
+      try {
+        s = solOps.readSolSwapPublic(realTarget, { fs: fsMod });
+      } catch {
+        if (useCache) {
+          cacheSolSwapEntry(realTarget, {
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            ctimeMs: st.ctimeMs,
+            ino: st.ino,
+            createdAt: 0,
+            entry: null,
+          });
+        }
+        continue;
+      }
+
+      let entry = null;
+      let createdAt = 0;
+      if (s && typeof s === "object" && !s.error && typeof s.id === "string" && s.id) {
+        const role = s.role === "alice" || s.role === "bob" ? s.role : null;
+        if (role) {
+          const asset = typeof s.symbol === "string" && s.symbol ? s.symbol.toUpperCase() : s.isNative ? "SOL" : "USDC";
+          const cluster = typeof s.cluster === "string" && s.cluster ? s.cluster.toLowerCase() : null;
+          const mainnet = cluster === "mainnet" || cluster === "mainnet-beta" || s.network === "mainnet" || s.profile === "sol-mainnet";
+          const state = typeof s.phase === "string" && s.phase ? s.phase : "unknown";
+          const stake = typeof solOps.solSwapToAtStake === "function" ? solOps.solSwapToAtStake(s) : null;
+          const active = stake ? stake.active === true : s.isTerminal !== true;
+          const atStake = Boolean(stake && stake.in_contract === true);
+          const needsYou = Boolean(stake && stake.needs_you === true);
+          const amountNoid = typeof s.noidAmount === "string" && s.noidAmount ? s.noidAmount : null;
+          const amountOther = typeof s.solAmount === "string" && s.solAmount ? s.solAmount : null;
+          const name =
+            role === "alice"
+              ? `You sell ${amountNoid || "?"} NOID for ${amountOther || "?"} ${asset}`
+              : `You sell ${amountOther || "?"} ${asset} for ${amountNoid || "?"} NOID`;
+          const rawSummary = s.nextAction && typeof s.nextAction.label === "string" ? s.nextAction.label : active ? `Solana ${state.replace(/_/g, " ")}` : `Ended (${state.replace(/_/g, " ")})`;
+          const summary = sanitizeSolanaWhy(rawSummary) || state;
+          createdAt = Number.isSafeInteger(s.createdAt) ? s.createdAt : 0;
+          const updatedAt = Number.isFinite(st.mtimeMs) ? Math.floor(st.mtimeMs / 1000) : Number.isSafeInteger(s.createdAt) ? s.createdAt : null;
+          entry = {
+            id: s.id,
+            name,
+            chain: "solana",
+            asset,
+            role,
+            state,
+            cluster,
+            mainnet,
+            at_stake: atStake,
+            needs_you: needsYou,
+            summary,
+            updated_at: updatedAt,
+            amount_noid: amountNoid,
+            amount_other: amountOther,
+          };
+        }
+      }
+      if (useCache) {
+        cacheSolSwapEntry(realTarget, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          ctimeMs: st.ctimeMs,
+          ino: st.ino,
+          createdAt,
+          entry,
+        });
+      }
+      if (entry) items.push({ createdAt, entry: { ...entry } });
+    }
+    items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || String(a.entry.id).localeCompare(String(b.entry.id)));
+    return items.map((it) => it.entry);
+  } catch {
+    return [];
+  }
+}
+
 /** The answer of GET /api/program (spec I9). Nothing secret: no key, no address, no node URL. */
-function programPayload(program, swapSet) {
+function programPayload(program, swapSet, solDeps) {
   swapSet.scanIfStale();
   const vault = program.vault;
   let ready = { ok: false, why: "the vault cannot be read" };
@@ -1124,6 +1307,7 @@ function programPayload(program, swapSet) {
     vault: { ready: !!(ready && ready.ok), recovery_confirmed: confirmed, why: ready && ready.ok ? null : (ready && ready.why) || null },
     new_swap_allowed: { ok: !!(allowed && allowed.ok), why: allowed && allowed.ok ? null : (allowed && allowed.why) || null },
     swaps,
+    sol_swaps: programSolSwaps(program, solDeps),
     board: { enabled: !!(ps && ps.board.relays.length >= 2), slot: slot ? slot.id : null },
     update,
     form: { profiles: formProfileView(ps), roles: ["alice", "bob"], assets: [...ASSETS] },
@@ -2688,7 +2872,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             /* the ask is a convenience */
           }
         }
-        return send(res, 200, programPayload(program, swapSet));
+        return send(res, 200, programPayload(program, swapSet, solDeps));
       }
       if (p === "/api/practice") return send(res, 200, practice.get(practiceHost, practiceNow()));
       if (p === "/api/market") {
@@ -2942,6 +3126,6 @@ async function startProgramServer(program, deps = {}) {
   return { scheme: SCHEME_NAME, token, swapSet, handler, mark, maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)), stop };
 }
 
-module.exports = { bobCanLock, withFeeAges, createServer, parseArgs, collectSwap, collectAll, readStatusFile, LiveSources, MockSources, hostOk, originOk, runnerConfig, startProgramServer, pagePathRewriter, schemeHostOk, schemeOriginOk, SCHEME_ORIGIN, CSP_SCHEME };
+module.exports = { bobCanLock, withFeeAges, programNodeStatus, programPayload, createServer, parseArgs, collectSwap, collectAll, readStatusFile, LiveSources, MockSources, hostOk, originOk, runnerConfig, startProgramServer, pagePathRewriter, schemeHostOk, schemeOriginOk, SCHEME_ORIGIN, CSP_SCHEME };
 
 if (require.main === module) main();

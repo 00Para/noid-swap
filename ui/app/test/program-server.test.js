@@ -150,7 +150,7 @@ test("GET /api/program: version, test network, node status, vault, new-swap perm
     assert.equal(r.status, 200);
     const p = r.body;
     assert.deepEqual([p.version, p.network], ["0.1.0", "test"]);
-    assert.deepEqual(p.node, env.node);
+    assert.deepEqual(p.node, { ...env.node, solana: { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null } });
     assert.deepEqual(p.vault, { ready: true, recovery_confirmed: true, why: null });
     assert.deepEqual(p.new_swap_allowed, { ok: true, why: null });
     assert.deepEqual(p.swaps.map((s) => s.swap).sort(), [a.id, b.id].sort());

@@ -308,8 +308,8 @@ test("2. DOM rendering: Buy/Sell NOID tables, side tabs, Maker dry-run/live/halt
   const tabs = root.querySelectorAll(".ob-tab");
   assert.equal(tabs.length, 3);
   assert.match(squash(textOf(tabs[0])), /All 2/);
-  assert.match(squash(textOf(tabs[1])), /Buy NOID 1/);
-  assert.match(squash(textOf(tabs[2])), /Sell NOID 1/);
+  assert.match(squash(textOf(tabs[1])), /Sell NOID 1/);
+  assert.match(squash(textOf(tabs[2])), /Buy NOID 1/);
 
   // Both sides rendered with issuer freeze-key chips on USDC and USDT
   assert.match(fullText, /Issuer freeze key \(Circle\)/);
@@ -1555,7 +1555,7 @@ test("11d. [0.5.0] Take this offer: an open Ethereum or Solana offer that carrie
     view: { pair: null, totals: { bid_noid_display: "0", ask_noid_display: "0", bid_noid_micro: "0", ask_noid_micro: "0" }, warnings: [], sides: { bids: [mk("a", { invite: "no1dinv1:TAKE_ME_CODE" }), mk("b", { invite: null }), mk("c", { invite: "no1dinv1:TAKEN_CODE", status: "taken" })], asks: [] } },
     maker: null,
   };
-  const takeButtons = (root) => root.all((n) => n.tag === "button" && squash(textOf(n)) === "Take this offer");
+  const takeButtons = (root) => root.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-offer");
   const fetchFn = async () => ({ ok: true, status: 200, json: async () => snapshot });
 
   // no hook (the classic page): no button, Copy invite stays
