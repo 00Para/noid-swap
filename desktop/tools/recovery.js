@@ -6,6 +6,7 @@
  *
  *   node desktop/tools/recovery.js secret                       the recovery code on stdin; prints the install secret as 64 hex characters
  *   node desktop/tools/recovery.js passphrase <run folder>        the recovery code on stdin; prints that run folder's swap passphrase
+ *   node desktop/tools/recovery.js sol-passphrase <swap name>     the recovery code on stdin; prints that Solana swap or offer key's passphrase
  *   node desktop/tools/recovery.js backup-open <file> <outdir>    the recovery code on stdin; decrypts a .no1dbackup file into a new folder <outdir>
  *
  * The code is read from STDIN only, never from an argument, so it is not left in a shell history. The secret and the passphrase are printed on stdout,
@@ -76,6 +77,18 @@ function passphraseOf(S, runDir, io, note) {
   } finally {
     key.fill(0);
   }
+}
+
+/** Derives the vault passphrase for a Solana swap or offer key (matches ui/app/server.js solVaultRunId). */
+function solPassphraseOf(S, swapName) {
+  if (typeof swapName !== "string") throw new Error("swap name is required");
+  const trimmed = swapName.trim();
+  const stem = trimmed.endsWith(".sol.json") ? trimmed.slice(0, -".sol.json".length) : trimmed;
+  if (!stem || stem.length > 120 || !/^[A-Za-z0-9._-]+$/.test(stem) || stem === "." || stem === ".." || stem.includes("..")) {
+    throw new Error("swap name is not valid (use the swap name such as offer-aaaaaaaaaaaa)");
+  }
+  const runId = derive.isRunId(stem) ? stem : crypto.createHash("sha256").update(`no1d-swap/sol/v1\0${stem}`).digest("hex").slice(0, 32);
+  return derive.passphrase(S, runId);
 }
 
 /**
@@ -177,12 +190,12 @@ function backupOpen(S, backupPath, outDir, io = fs) {
 function main(argv, { stdin, stdout, stderr, io = fs } = {}) {
   const [cmd, arg, arg2] = argv;
   const usage = () => {
-    stderr("usage: recovery.js secret | recovery.js passphrase <run folder> | recovery.js backup-open <file> <outdir>   (the recovery code on stdin)");
+    stderr("usage: recovery.js secret | recovery.js passphrase <run folder> | recovery.js sol-passphrase <swap name> | recovery.js backup-open <file> <outdir>   (the recovery code on stdin)");
     return 2;
   };
-  if (cmd !== "secret" && cmd !== "passphrase" && cmd !== "backup-open") return usage();
+  if (cmd !== "secret" && cmd !== "passphrase" && cmd !== "sol-passphrase" && cmd !== "backup-open") return usage();
   if (cmd === "secret" && argv.length !== 1) return usage();
-  if (cmd === "passphrase" && (argv.length !== 2 || !arg)) return usage();
+  if ((cmd === "passphrase" || cmd === "sol-passphrase") && (argv.length !== 2 || !arg)) return usage();
   if (cmd === "backup-open" && (argv.length !== 3 || !arg || !arg2)) return usage();
   let text;
   try {
@@ -209,6 +222,10 @@ function main(argv, { stdin, stdout, stderr, io = fs } = {}) {
       stdout(`opened ${info.run_id} (${info.role}, ${info.profile}, phase ${info.phase}, ${info.files} files${info.home ? `, ${info.home} home records` : ""})`);
       return 0;
     }
+    if (cmd === "sol-passphrase") {
+      stdout(solPassphraseOf(S, arg));
+      return 0;
+    }
     stdout(passphraseOf(S, path.resolve(arg), io, stderr));
     return 0;
   } catch (e) {
@@ -219,7 +236,7 @@ function main(argv, { stdin, stdout, stderr, io = fs } = {}) {
   }
 }
 
-module.exports = { main, passphraseOf, backupOpen };
+module.exports = { main, passphraseOf, solPassphraseOf, backupOpen };
 
 if (require.main === module) {
   const code = main(process.argv.slice(2), {

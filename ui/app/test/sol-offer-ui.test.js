@@ -120,6 +120,7 @@ test("Prepare the offer sends the coin, the two amounts and your NOID address an
   assert.ok(t.includes(BOB_SOL), "the offer's own Solana address");
   assert.ok(t.includes(REFUND));
   assert.ok(t.includes(MY_NOID));
+  assert.match(squash(textOf(page.byId(`sol-offer-fund-warn-${ID}`))), /Do not send SOL or USDC to this address until someone takes the offer and you make the swap\./);
   const box = squash(textOf(page.byId(`sol-offer-keybox-${ID}`)));
   assert.match(box, /new Solana address for this offer/);
   assert.match(box, /sealed on this computer/);
@@ -153,8 +154,8 @@ test("the post: a preview first, with exactly what is published and who sees it;
   const { page, srv } = await openOffer();
   await fill(page);
   await prepare(page);
-  await type(page, "sol-offer-note", "  hello  ");
-  await page.byId("sol-offer-preview").click();
+  await type(page, `sol-offer-note-${ID}`, "  hello  ");
+  await page.byId(`sol-offer-preview-${ID}`).click();
   await page.flush();
   assert.deepEqual(srv.st.calls.at(-1), ["preview", { offer: ID, note: "  hello  ", mark_taken: true }]);
   assert.equal(srv.st.calls.filter((c) => c[0] === "post").length, 0, "a preview is not a post");
@@ -162,15 +163,15 @@ test("the post: a preview first, with exactly what is published and who sees it;
   assert.match(board, /exactly what will be published/);
   assert.ok(board.includes("Solana mainnet") && board.includes(REFUND));
   assert.ok(board.includes("nos.lol, relay.primal.net, relay.snort.social"));
-  assert.match(squash(textOf(page.byId("sol-offer-say"))), /three public relays\. The relays see your IP address\. Anyone can read it\. Nothing secret is sent\./);
+  assert.match(squash(textOf(page.byId(`sol-offer-say-${ID}`))), /three public relays\. The relays see your IP address\. Anyone can read it\. Nothing secret is sent\./);
   // Back returns to the note; nothing was sent
-  await page.byId("sol-offer-back-to-note").click();
+  await page.byId(`sol-offer-back-to-note-${ID}`).click();
   await page.flush();
-  assert.equal(page.byId("sol-offer-publish"), null);
-  assert.equal(page.byId("sol-offer-note").value, "  hello  ", "the note is kept");
-  await page.byId("sol-offer-preview").click();
+  assert.equal(page.byId(`sol-offer-publish-${ID}`), null);
+  assert.equal(page.byId(`sol-offer-note-${ID}`).value, "  hello  ", "the note is kept");
+  await page.byId(`sol-offer-preview-${ID}`).click();
   await page.flush();
-  await page.byId("sol-offer-publish").click();
+  await page.byId(`sol-offer-publish-${ID}`).click();
   await page.flush();
   assert.deepEqual(srv.st.calls.at(-1), ["post", { offer: ID, note: "hello", mark_taken: true, digest: "d".repeat(32) }], "the digest of the preview, the note as the preview cleaned it");
   assert.match(squash(textOf(page.byId(`sol-offer-board-${ID}`))), /Your offer is up: 3 of 3 relays took it\. It stays until /);
@@ -178,19 +179,21 @@ test("the post: a preview first, with exactly what is published and who sees it;
   assert.match(squash(textOf(page.byId(`sol-offer-board-${ID}`))), /marks it taken when the other person's NOID funding is seen/);
   // the withdrawal asks first and says what it does
   const before = srv.st.calls.length;
-  await page.byId("sol-offer-withdraw").click();
+  await page.byId(`sol-offer-withdraw-${ID}`).click();
   await page.flush();
   assert.equal(srv.st.calls.length, before, "the first click sends nothing");
-  assert.match(squash(textOf(page.byId("sol-offer-withdraw-say"))), /marks your offer withdrawn and asks the three public relays to delete it\. Relays may keep copies/);
-  await page.byId("sol-offer-withdraw-back").click();
+  assert.match(squash(textOf(page.byId(`sol-offer-withdraw-say-${ID}`))), /marks your offer withdrawn and asks the three public relays to delete it\. Relays may keep copies/);
+  await page.byId(`sol-offer-withdraw-back-${ID}`).click();
   await page.flush();
   assert.equal(srv.st.calls.length, before);
-  await page.byId("sol-offer-withdraw").click();
+  await page.byId(`sol-offer-withdraw-${ID}`).click();
   await page.flush();
-  await page.byId("sol-offer-withdraw-confirm").click();
+  await page.byId(`sol-offer-withdraw-confirm-${ID}`).click();
   await page.flush();
   assert.deepEqual(srv.st.calls.at(-1), ["status", { offer: ID, status: "closed", withdraw: true, d: "e".repeat(32) }]);
   assert.match(squash(textOf(page.byId(`sol-offer-board-${ID}`))), /Your offer is withdrawn/);
+  // withdrawing from the public board does NOT lock the seller out of making the swap with their partner
+  assert.equal(page.byId(`sol-offer-make-swap-${ID}`).disabled, false, "withdrawn offer can still make a swap");
 });
 
 test("the swap made from the offer: the other person's file is pasted, the request carries the offer and the file only, and the page goes on to the swap", async () => {
@@ -258,8 +261,34 @@ test("a key file that is missing is said, and neither the post nor the swap can 
   await fill(page);
   await prepare(page);
   assert.match(textOf(page.byId(`sol-offer-keybox-${ID}`)), /The key file is missing from this folder/);
-  assert.equal(page.byId("sol-offer-preview").disabled, true);
+  assert.equal(page.byId(`sol-offer-preview-${ID}`).disabled, true);
   assert.equal(page.byId(`sol-offer-make-swap-${ID}`).disabled, true);
+});
+
+test("audit regressions: open() and openWithInvite() leave the offer screen; an offer whose swap already exists shows Open this swap", async () => {
+  const { page } = await openOffer({ caps: { swaps: [{ id: SWAP, role: "bob", phase: "created", network: "mainnet", asset: "sol", hasSolKey: true }] } });
+  await fill(page);
+  await prepare(page);
+  assert.equal(page.byId(`sol-offer-make-swap-${ID}`), null, "bundle form is replaced when swap exists");
+  const openBtn = page.byId(`sol-offer-open-swap-${ID}`);
+  assert.ok(openBtn, "Open this swap button shown");
+  await openBtn.click();
+  await page.flush();
+  assert.equal(page.window.NoidSolPanel.getState().offer.on, false);
+  assert.equal(page.window.NoidSolPanel.getState().selectedSwapId, SWAP);
+  // open() and openWithInvite() from offer screen must reset offerUi.on
+  await page.window.NoidSolPanel.openWithAsset("sol", { offer: true });
+  await page.flush();
+  assert.ok(page.byId("sol-offer-screen"));
+  await page.window.NoidSolPanel.open();
+  await page.flush();
+  assert.equal(page.byId("sol-offer-screen"), null, "open() leaves offer screen");
+  await page.window.NoidSolPanel.openWithAsset("sol", { offer: true });
+  await page.flush();
+  assert.ok(page.byId("sol-offer-screen"));
+  await page.window.NoidSolPanel.openWithInvite({ v: 3, chain: "solana", network: "mainnet", asset: "SOL", noid_micronoid: "10000000", sol_amount_units: "500000000", bob_noid: MY_NOID, bob_sol: BOB_SOL });
+  await page.flush();
+  assert.equal(page.byId("sol-offer-screen"), null, "openWithInvite() leaves offer screen");
 });
 
 test("no word of Bitcoin on the offer screen or in its code, and the code makes no request of its own to anything but the program's routes", async () => {

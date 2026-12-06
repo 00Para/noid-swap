@@ -199,3 +199,27 @@ test("T-D5 + audit L-4: backup-open writes restored.json; round trip, mode 0600,
   assert.equal(pp.status, 0, pp.stderr);
   assert.equal(pp.stdout.trim(), "1390979abfa070d153819225d0f04fe3dba89cd5c662d7bdb845ed2b534fe8b1");
 });
+
+test("sol-passphrase: derives the exact passphrase for a Solana offer or swap name, and refuses invalid names", () => {
+  const crypto = require("crypto");
+  const swapName = "offer-aaaaaaaaaaaa";
+  const expectedRunId = crypto.createHash("sha256").update(`no1d-swap/sol/v1\0${swapName}`).digest("hex").slice(0, 32);
+  const expectedPass = derive.passphrase(S, expectedRunId);
+  const r1 = run(["sol-passphrase", swapName], CODE);
+  assert.deepEqual([r1.code, r1.out, r1.err], [0, [expectedPass], []]);
+  const r2 = run(["sol-passphrase", `${swapName}.sol.json`], CODE);
+  assert.deepEqual([r2.code, r2.out, r2.err], [0, [expectedPass], []]);
+  // 32-hex runId passes through directly (matches server.js solVaultRunId)
+  const rHex = run(["sol-passphrase", R], CODE);
+  assert.deepEqual([rHex.code, rHex.out, rHex.err], [0, [derive.passphrase(S, R)], []]);
+  // invalid / traversal names refused
+  for (const bad of ["../etc", "a/b", "..", ".", "bad name", ""]) {
+    const rb = run(["sol-passphrase", bad], CODE);
+    assert.ok(rb.code === 1 || rb.code === 2, `refused ${JSON.stringify(bad)}`);
+    assert.deepEqual(rb.out, []);
+  }
+  // real CLI process
+  const proc = childProcess.spawnSync(process.execPath, [TOOL, "sol-passphrase", swapName], { input: CODE, encoding: "utf8" });
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.equal(proc.stdout.trim(), expectedPass);
+});

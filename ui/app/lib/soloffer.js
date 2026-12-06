@@ -261,6 +261,12 @@ function createSolOffers(o) {
   }
 
   const FIELDS = new Set(["asset", "noid_amount", "amount", "bob_noid"]);
+  let preparing = Promise.resolve();
+  const serializePrepare = (fn) => {
+    const run = preparing.then(fn, fn);
+    preparing = run.then(() => {}, () => {});
+    return run;
+  };
   return {
     poster,
     root,
@@ -269,72 +275,82 @@ function createSolOffers(o) {
      * that a caller names), makes the offer's own Solana key, builds the canonical invitation code with that key's address, checks it with the terms above, keeps it in a folder of its own
      * and sends nothing. The same terms prepared again, while the first offer was not posted, give the same offer (and no second key).
      */
-    async prepare(fields) {
-      if (!fields || typeof fields !== "object" || Array.isArray(fields) || Object.getPrototypeOf(fields) !== Object.prototype) no(400, "The offer's fields must be a plain object.");
-      for (const k of Object.getOwnPropertyNames(fields)) if (!FIELDS.has(k)) no(400, `The offer takes the coin, the two amounts and your Parano1d address only (not "${clean(k).slice(0, 40)}").`);
-      const asset = typeof fields.asset === "string" ? fields.asset.trim().toUpperCase() : "";
-      if (asset === "USDT") no(422, "USDT on Solana is not offered in this release.");
-      if (!Object.prototype.hasOwnProperty.call(ASSETS, asset)) no(422, "Choose SOL or USDC.");
-      const spec = ASSETS[asset];
-      const noid = unitsOf(fields.noid_amount, 6, "NOID amount");
-      const units = unitsOf(fields.amount, spec.decimals, `${asset} amount`);
-      const bobNoid = typeof fields.bob_noid === "string" ? fields.bob_noid.trim() : fields.bob_noid;
-      const build = (bobSol) => {
-        let code;
-        try {
-          code = solInv.encodeSolInvite(
-            solInv.buildSolInvitation({ network: NETWORK, asset, mint: spec.mint, program: PROGRAM, contract_version: CONTRACT_VERSION, noid_micronoid: noid.toString(), sol_amount_units: units.toString(), bob_noid: bobNoid, bob_sol: bobSol })
-          );
-        } catch (e) {
-          no(422, clean((e && e.message) || "That offer cannot be made."));
+    prepare(fields) {
+      return serializePrepare(async () => {
+        if (!fields || typeof fields !== "object" || Array.isArray(fields) || Object.getPrototypeOf(fields) !== Object.prototype) no(400, "The offer's fields must be a plain object.");
+        for (const k of Object.getOwnPropertyNames(fields)) if (!FIELDS.has(k)) no(400, `The offer takes the coin, the two amounts and your Parano1d address only (not "${clean(k).slice(0, 40)}").`);
+        const asset = typeof fields.asset === "string" ? fields.asset.trim().toUpperCase() : "";
+        if (asset === "USDT") no(422, "USDT on Solana is not offered in this release.");
+        if (!Object.prototype.hasOwnProperty.call(ASSETS, asset)) no(422, "Choose SOL or USDC.");
+        const spec = ASSETS[asset];
+        const noid = unitsOf(fields.noid_amount, 6, "NOID amount");
+        const units = unitsOf(fields.amount, spec.decimals, `${asset} amount`);
+        const bobNoid = typeof fields.bob_noid === "string" ? fields.bob_noid.trim() : fields.bob_noid;
+        const build = (bobSol) => {
+          let code;
+          try {
+            code = solInv.encodeSolInvite(
+              solInv.buildSolInvitation({ network: NETWORK, asset, mint: spec.mint, program: PROGRAM, contract_version: CONTRACT_VERSION, noid_micronoid: noid.toString(), sol_amount_units: units.toString(), bob_noid: bobNoid, bob_sol: bobSol })
+            );
+          } catch (e) {
+            no(422, clean((e && e.message) || "That offer cannot be made."));
+          }
+          solTermsOf(code); // the last gate: the same check the preview, the post and every read make
+          return code;
+        };
+        // the terms are checked once before a key is made (a stand-in address), so a refused offer never makes a key
+        build(STAND_IN_SOL);
+        ensureRoot();
+        const ids = entries();
+        for (const id of ids) {
+          const dir = path.join(root, id);
+          const rec = readOffer(dir);
+          const i = rec && rec.terms.invite;
+          if (i && i.asset === asset && i.noid_micronoid === noid.toString() && i.sol_amount_units === units.toString() && i.bob_noid === bobNoid && lstat(path.join(dir, offerpost.FILE)) === null && keyThere(dir)) return viewOf(dir, rec); // never posted: the same offer
         }
-        solTermsOf(code); // the last gate: the same check the preview, the post and every read make
-        return code;
-      };
-      // the terms are checked once before a key is made (a stand-in address), so a refused offer never makes a key
-      build(STAND_IN_SOL);
-      ensureRoot();
-      const ids = entries();
-      for (const id of ids) {
+        if (ids.length >= MAX_OFFER_DIRS) no(409, `There are too many prepared offers (${MAX_OFFER_DIRS}). Move old folders out of sol-offers/ first.`);
+        if (typeof o.makeKey !== "function") no(409, "A Solana address cannot be made for the offer here.");
+        const id = crypto.randomBytes(16).toString("hex");
         const dir = path.join(root, id);
-        const rec = readOffer(dir);
-        const i = rec && rec.terms.invite;
-        if (i && i.asset === asset && i.noid_micronoid === noid.toString() && i.sol_amount_units === units.toString() && i.bob_noid === bobNoid && lstat(path.join(dir, offerpost.FILE)) === null && keyThere(dir)) return viewOf(dir, rec); // never posted: the same offer
-      }
-      if (ids.length >= MAX_OFFER_DIRS) no(409, "There are too many prepared offers. Withdraw or remove some first.");
-      if (typeof o.makeKey !== "function") no(409, "A Solana address cannot be made for the offer here.");
-      const id = crypto.randomBytes(16).toString("hex");
-      const dir = path.join(root, id);
-      try {
-        makeDir(dir);
-      } catch {
-        no(500, "The offer could not be saved. Nothing was posted.");
-      }
-      let key;
-      try {
-        key = await o.makeKey({ id, dir, swapId: swapNameOf(id) });
-      } catch (e) {
-        // a folder that is still empty goes (it has no key); one that holds anything stays. This is the only removal in this module.
         try {
-          fs.rmdirSync(dir);
+          makeDir(dir);
         } catch {
-          /* not empty, or already gone: left as it is */
+          no(500, "The offer could not be saved. Nothing was posted.");
         }
-        const st = e && Number.isInteger(e.status) ? e.status : 0;
-        if (st >= 400 && st < 500) no(st, clean((e && e.message) || "The offer's Solana address could not be made."));
-        no(500, "The offer's Solana address could not be made. Nothing was posted.");
-      }
-      if (!key || typeof key.pubkey !== "string" || !keyThere(dir)) no(500, "The offer's Solana address could not be made. Nothing was posted.");
-      let code;
-      try {
-        code = build(key.pubkey);
-        fs.writeFileSync(path.join(dir, OFFER_FILE), JSON.stringify({ v: 1, id, code, created_at: nowS() }) + "\n", { flag: "wx", mode: 0o600 });
-      } catch (e) {
-        // the folder now holds a key: it is left alone, whatever happened
-        if (e instanceof offerpost.OfferPostError) throw e;
-        no(500, "The offer could not be saved. Nothing was posted.");
-      }
-      return viewOf(dir, readOffer(dir));
+        let key;
+        try {
+          key = await o.makeKey({ id, dir, swapId: swapNameOf(id) });
+        } catch (e) {
+          // a folder that is still empty goes (it has no key); one that holds anything stays. This is the only removal in this module.
+          try {
+            fs.rmdirSync(dir);
+          } catch {
+            /* not empty, or already gone: left as it is */
+          }
+          const st = e && Number.isInteger(e.status) ? e.status : 0;
+          if (st >= 400 && st < 500) no(st, clean((e && e.message) || "The offer's Solana address could not be made."));
+          no(500, "The offer's Solana address could not be made. Nothing was posted.");
+        }
+        if (!key || typeof key.pubkey !== "string" || !keyThere(dir)) no(500, "The offer's Solana address could not be made. Nothing was posted.");
+        let code;
+        const dst = path.join(dir, OFFER_FILE);
+        const tmp = path.join(dir, `.${OFFER_FILE}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+        try {
+          code = build(key.pubkey);
+          fs.writeFileSync(tmp, JSON.stringify({ v: 1, id, code, created_at: nowS() }) + "\n", { flag: "wx", mode: 0o600 });
+          fs.renameSync(tmp, dst);
+        } catch (e) {
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            /* tmp was never created or already moved */
+          }
+          // the folder now holds a key: it is left alone, whatever happened
+          if (e instanceof offerpost.OfferPostError) throw e;
+          no(500, "The offer could not be saved. Nothing was posted.");
+        }
+        return viewOf(dir, readOffer(dir));
+      });
     },
     /** The offers of this computer, newest first (at most 50): no key, no code. */
     list() {

@@ -840,10 +840,13 @@ test("the offer's folder and its key are never deleted: post, taken, withdraw, s
   await store.prepare(FIELDS({ amount: "0.7" }));
   same();
   assert.ok(fs.existsSync(dir));
-  // the source: no removal, move or truncation anywhere but one rmdir (an empty folder, after a key that could not be made)
+  // the source: no removal, move or truncation anywhere but one rmdir (an empty folder, after a key that could not be made) and atomic temp-file write for offer.json
   const strip = (t) => t.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   const verbs = (t) => (strip(t).match(/\b(?:unlink|rm|rmdir|rename|truncate|copyFile|cp|writev|ftruncate)(?:Sync)?\s*\(/g) || []).map((x) => x.replace(/\s/g, ""));
-  assert.deepEqual(verbs(fs.readFileSync(path.join(__dirname, "..", "lib", "soloffer.js"), "utf8")), ["rmdirSync("]);
+  const solofferSrc = strip(fs.readFileSync(path.join(__dirname, "..", "lib", "soloffer.js"), "utf8"));
+  assert.deepEqual(verbs(solofferSrc), ["rmdirSync(", "renameSync(", "unlinkSync("]);
+  assert.match(solofferSrc, /renameSync\(tmp, dst\)/);
+  assert.match(solofferSrc, /unlinkSync\(tmp\)/);
   const ops = fs.readFileSync(path.join(__dirname, "..", "lib", "sol-ops.js"), "utf8");
   const mk = ops.slice(ops.indexOf("async function makeOfferKey"), ops.indexOf("async function keygenAndCreateSwap"));
   assert.ok(mk.length > 200 && verbs(mk).length === 0, "makeOfferKey removes nothing");
@@ -852,4 +855,18 @@ test("the offer's folder and its key are never deleted: post, taken, withdraw, s
   assert.deepEqual(verbs(post), ["renameSync(", "unlinkSync("]);
   assert.match(post, /renameSync\(tmp, fileOf\(dir\)\)/);
   assert.match(post, /unlinkSync\(tmp\)/);
+});
+
+test("concurrent prepare calls with identical terms are serialized and create only one key/folder", async () => {
+  let calls = 0;
+  const makeKey = async ({ dir }) => {
+    calls += 1;
+    await new Promise((r) => setTimeout(r, 25));
+    fs.writeFileSync(path.join(dir, so.KEY_FILE), '{"v":1,"sealed":"x"}\n', { flag: "wx", mode: 0o600 });
+    return { pubkey: BOB_SOL, keyFile: path.join(dir, so.KEY_FILE) };
+  };
+  const { store } = make({ makeKey });
+  const [a, b] = await Promise.all([store.prepare(FIELDS()), store.prepare(FIELDS())]);
+  assert.equal(calls, 1, "makeKey must only run once for concurrent identical prepares");
+  assert.equal(a.offer, b.offer);
 });

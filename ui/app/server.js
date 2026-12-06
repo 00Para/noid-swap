@@ -2339,24 +2339,24 @@ async function solOfferRoute(solOffers, solDeps, p, body) {
     if (!solOffers) return refuse(409, "Offers are not available here.");
     const allowed = SOL_OFFER_KEYS[p];
     for (const k of Object.getOwnPropertyNames(body)) if (!allowed.includes(k)) return refuse(400, `unknown field "${String(k).replace(/[^\x20-\x7e]/g, "?").slice(0, 40)}"`);
-    const pause = () => {
-      if (solDeps && typeof solDeps.beforeEncode === "function") solDeps.beforeEncode();
+    const pause = async () => {
+      if (solDeps && typeof solDeps.beforeEncode === "function") await solDeps.beforeEncode();
     };
     if (p === "/api/sol/offer/prepare") {
-      pause();
+      await pause();
       return { status: 200, body: { ok: true, offer: await solOffers.prepare({ ...body }) } };
     }
     if (typeof body.offer !== "string") return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
     if (body.mark_taken !== undefined && typeof body.mark_taken !== "boolean") return refuse(400, "mark_taken is true or false");
     if (p === "/api/sol/offer/preview") return { status: 200, body: { ok: true, preview: solOffers.preview({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false }) } };
     if (p === "/api/sol/offer/post") {
-      pause();
+      await pause();
       return { status: 200, body: { ok: true, offer: await solOffers.post({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false, confirm: body.digest }) } };
     }
     const status = ["closed", "taken", "open"].includes(body.status) ? body.status : null;
     if (!status) return refuse(400, "status must be open (send it again), taken or closed");
     if (body.withdraw !== undefined && typeof body.withdraw !== "boolean") return refuse(400, "withdraw is true or false");
-    if (status === "open") pause(); // sending the open note again is a post; withdrawing and "taken" never wait on a notice
+    if (status === "open") await pause(); // sending the open note again is a post; withdrawing and "taken" never wait on a notice
     const v = await solOffers.setStatus({ offer: body.offer, status, withdraw: status === "closed" && body.withdraw === true, d: body.d });
     return { status: 200, body: { ok: true, offer: v } };
   } catch (e) {

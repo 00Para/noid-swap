@@ -1738,6 +1738,7 @@ async function makeOfferKey(params, deps = {}) {
   const offerDir = params.offerDir;
   const swapId = normalizeSwapFilename(params.swapId).slice(0, -".sol.json".length);
   if (typeof offerDir !== "string" || !path.isAbsolute(offerDir)) throw solError("offerDir must be an absolute folder", { status: 400 });
+  assertPlainDirectory(offerDir, "offerDir", fsMod);
   const pinned = solInvitation.SOL_PINNED_PROGRAMS.mainnet;
   if (typeof pinned !== "string") throw solError("Solana mainnet is not available in this release", { status: 409, code: "MAINNET_NOT_DEPLOYED" });
   const policy = resolveSolPolicy({ profile: "sol-mainnet", asset: "sol", programId: pinned });

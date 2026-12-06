@@ -1848,17 +1848,17 @@
       wrap.appendChild(makeEl("h4", { text: "Your offer on the offers board" }));
       wrap.appendChild(makeEl("p", { class: "plain", role: "status", text: line }));
       const row = makeEl("div", { class: "sol-btn-row" });
-      if (p.pending) row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-again", disabled: st.busy ? true : null, onclick: () => onOfferStatus(o.offer, p.status, p.status === "closed" && p.withdraw_requested === true, p.d), text: "Try again" }));
-      else if (p.status === "closed" && p.delete_error) row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-delete-again", disabled: st.busy ? true : null, onclick: () => onOfferStatus(o.offer, "closed", true, p.d), text: "Try deletion again" }));
+      if (p.pending) row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-again-${o.offer}`, disabled: st.busy ? true : null, onclick: () => onOfferStatus(o.offer, p.status, p.status === "closed" && p.withdraw_requested === true, p.d), text: "Try again" }));
+      else if (p.status === "closed" && p.delete_error) row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-delete-again-${o.offer}`, disabled: st.busy ? true : null, onclick: () => onOfferStatus(o.offer, "closed", true, p.d), text: "Try deletion again" }));
       const openBranch = p.status === "open" || (p.pending && p.status !== "closed");
       if (!openBranch) st.confirmWithdraw = false;
       if (openBranch) {
         if (st.confirmWithdraw) {
-          wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: "sol-offer-withdraw-say", text: OFFER_WITHDRAW_SAY }));
-          row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-withdraw-confirm", disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; return onOfferStatus(o.offer, "closed", true, p.d); }, text: "Withdraw offer" }));
-          row.appendChild(makeEl("button", { type: "button", class: "btn ghost sm", id: "sol-offer-withdraw-back", disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; render(); }, text: "Back" }));
+          wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: `sol-offer-withdraw-say-${o.offer}`, text: OFFER_WITHDRAW_SAY }));
+          row.appendChild(makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-withdraw-confirm-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; return onOfferStatus(o.offer, "closed", true, p.d); }, text: "Withdraw offer" }));
+          row.appendChild(makeEl("button", { type: "button", class: "btn ghost sm", id: `sol-offer-withdraw-back-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = false; render(); }, text: "Back" }));
         } else {
-          row.appendChild(makeEl("button", { type: "button", class: "btn sm", id: "sol-offer-withdraw", disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = true; render(); }, text: "Withdraw offer" }));
+          row.appendChild(makeEl("button", { type: "button", class: "btn sm", id: `sol-offer-withdraw-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.confirmWithdraw = true; render(); }, text: "Withdraw offer" }));
         }
       }
       if (row.children.length) wrap.appendChild(row);
@@ -1873,24 +1873,24 @@
     if (!st.preview) {
       wrap.appendChild(makeEl("p", { class: "plain", text: "Optional. The public offers board (no1dswap.github.io) lists offers so that someone can find yours. You do not need it if you already have someone to swap with." }));
       wrap.appendChild(makeEl("p", { class: "plain dim", text: "This uses the network, and only when you confirm on the next step." }));
-      const note = makeEl("input", { type: "text", id: "sol-offer-note", name: "offer_note", class: "sol-input", maxlength: "140", autocomplete: "off", spellcheck: "false", placeholder: "A short note (optional)", "aria-label": "A short note for the offer (optional)", oninput: (ev) => { st.note = ev.target.value; } });
+      const note = makeEl("input", { type: "text", id: `sol-offer-note-${o.offer}`, name: "offer_note", class: "sol-input", maxlength: "140", autocomplete: "off", spellcheck: "false", placeholder: "A short note (optional)", "aria-label": "A short note for the offer (optional)", oninput: (ev) => { st.note = ev.target.value; } });
       note.value = st.note;
-      const tick = makeEl("input", { type: "checkbox", id: "sol-offer-mark", name: "offer_mark_taken", checked: st.mark ? true : null, onchange: (ev) => { st.mark = ev.target.checked === true; } });
+      const tick = makeEl("input", { type: "checkbox", id: `sol-offer-mark-${o.offer}`, name: "offer_mark_taken", checked: st.mark ? true : null, onchange: (ev) => { st.mark = ev.target.checked === true; } });
       wrap.appendChild(makeEl("div", { class: "sol-field full" }, note));
-      wrap.appendChild(makeEl("label", { class: "sol-check", for: "sol-offer-mark" }, tick, "Mark it taken when the other person's NOID funding is seen"));
-      wrap.appendChild(makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-preview", disabled: st.busy || o.key_ready === false ? true : null, onclick: () => onOfferPreview(o.offer), text: "Post to the offers board…" })));
+      wrap.appendChild(makeEl("label", { class: "sol-check", for: `sol-offer-mark-${o.offer}` }, tick, "Mark it taken when the other person's NOID funding is seen"));
+      wrap.appendChild(makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-preview-${o.offer}`, disabled: st.busy || o.key_ready === false ? true : null, onclick: () => onOfferPreview(o.offer), text: "Post to the offers board…" })));
     } else {
       const pv = st.preview;
       wrap.appendChild(makeEl("p", { class: "plain", text: "This is exactly what will be published:" }));
       wrap.appendChild(offerFacts(pv.lines.map((ln) => [ln.k, ln.v, true])));
       wrap.appendChild(makeEl("p", { class: "plain", text: `Relays: ${pv.relays.map((u) => String(u).replace("wss://", "")).join(", ")}` }));
-      wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: "sol-offer-say", text: OFFER_SAY }));
+      wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: `sol-offer-say-${o.offer}`, text: OFFER_SAY }));
       wrap.appendChild(
         makeEl(
           "div",
           { class: "sol-btn-row" },
-          makeEl("button", { type: "button", class: "sol-btn-primary", id: "sol-offer-publish", disabled: st.busy ? true : null, onclick: () => onOfferPost(o.offer), text: "Publish offer" }),
-          makeEl("button", { type: "button", class: "btn ghost sm", id: "sol-offer-back-to-note", disabled: st.busy ? true : null, onclick: () => { st.preview = null; st.msg = ""; render(); }, text: "Back" })
+          makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-publish-${o.offer}`, disabled: st.busy ? true : null, onclick: () => onOfferPost(o.offer), text: "Publish offer" }),
+          makeEl("button", { type: "button", class: "btn ghost sm", id: `sol-offer-back-to-note-${o.offer}`, disabled: st.busy ? true : null, onclick: () => { st.preview = null; st.msg = ""; render(); }, text: "Back" })
         )
       );
     }
@@ -1901,6 +1901,16 @@
   /** The swap made from the offer: Bob pastes the other person's file; the offer fixes the name, the terms, the Solana address and the sealed key. */
   function renderOfferSwap(o) {
     const st = offerState(o.offer);
+    const existing = Array.isArray(ui.swaps) ? ui.swaps.find((s) => s && s.id === o.swap_name) : null;
+    if (existing) {
+      return makeEl(
+        "div",
+        { class: "sol-offer-swap" },
+        makeEl("h4", { text: "Swap made from this offer" }),
+        makeEl("p", { class: "plain", text: `Swap ${o.swap_name} is already made from this offer.` }),
+        makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-open-swap-${o.offer}`, onclick: () => { offerUi.on = false; ui.selectedSwapId = o.swap_name; render(); }, text: "Open this swap" }))
+      );
+    }
     const area = makeEl("textarea", { id: `sol-offer-bundle-${o.offer}`, name: "offer_bundle_json", class: "sol-textarea", placeholder: "Paste the contents of the other person's .bundle.json file", oninput: (ev) => { st.bundle = ev.target.value; } });
     area.value = st.bundle;
     return makeEl(
@@ -1909,7 +1919,7 @@
       makeEl("h4", { text: "When someone takes the offer" }),
       makeEl("p", { class: "plain", text: `The other person sends you a file. Paste it here: the program makes your swap from this offer, with this offer's terms and Solana address (${o.swap_name}). Before you lock, send the ${o.asset} to that address.` }),
       makeEl("div", { class: "sol-field full" }, makeEl("label", { for: `sol-offer-bundle-${o.offer}`, text: "The other person's file (paste its contents)" }), area),
-      makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-make-swap-${o.offer}`, disabled: st.busy || o.key_ready === false || (o.posted && o.posted.status === "closed") ? true : null, onclick: () => onOfferMakeSwap(o.offer), text: "Make the swap from this offer" }))
+      makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-make-swap-${o.offer}`, disabled: st.busy || o.key_ready === false ? true : null, onclick: () => onOfferMakeSwap(o.offer), text: "Make the swap from this offer" }))
     );
   }
 
@@ -1928,6 +1938,7 @@
         ["Your Parano1d address", o.bob_noid, true],
         ["Refund deadlines", o.refund],
       ]),
+      makeEl("p", { class: "plain dim", id: `sol-offer-fund-warn-${o.offer}`, text: "Do not send SOL or USDC to this address until someone takes the offer and you make the swap." }),
       offerKeyBox(o),
       renderOfferBoard(o),
       renderOfferSwap(o),
@@ -1978,7 +1989,7 @@
         mk("sol-offer-bob-noid", "offer_bob_noid", "Your Parano1d address (where the NOID you buy goes)", "Your Parano1d address", "bobNoid")
       ),
       makeEl("p", { class: "plain", id: "sol-offer-keysay", text: "The program makes a new Solana address for this offer and keeps its key sealed on this computer. That key is not in your backup file (.no1dbackup): after you press the button, the offer shows where it is kept and how to keep it." }),
-      makeEl("p", { class: "plain dim", text: `Refund deadlines: ${"Solana about 1 hour, NOID about 4 hours 34 minutes"}. Nothing is sent to any chain or relay by this button.` }),
+      makeEl("p", { class: "plain dim", text: "Refund deadlines: Solana about 1 hour, NOID about 4 hours 34 minutes. Nothing is sent to any chain or relay by this button." }),
       makeEl("div", { class: "sol-btn-row" }, makeEl("button", { id: "sol-offer-prepare", type: "button", class: "sol-btn-primary", disabled: offerUi.busy || blocked || locked ? true : null, onclick: () => onOfferPrepare(), text: "Prepare the offer" })),
       offerUi.msg ? makeEl("p", { class: "attn", role: "alert", id: "sol-offer-msg", text: offerUi.msg }) : null
     );
@@ -2078,6 +2089,7 @@
   }
 
   async function open() {
+    offerUi.on = false;
     ui.open = true;
     render();
     if (!ui.loadedOnce && !ui.loading) {
@@ -2114,6 +2126,7 @@
   }
 
   async function openWithInvite(payload) {
+    offerUi.on = false;
     fillFromInvitePayload(payload);
     setNotice("ok", "Loaded Solana v3 invitation into Create Swap form.");
     setLog("ok", payload);
