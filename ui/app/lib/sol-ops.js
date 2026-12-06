@@ -740,6 +740,23 @@ function expectedConfirmText(swap, actionKind) {
 }
 
 /**
+ * Deterministic confirmation text required before broadcasting a Solana sweep (`send: true`).
+ * Format: `SWEEP <ASSET> TO <FIRST6>...<LAST6> ON <CLUSTER>` (binds asset, destination, and cluster).
+ */
+function expectedSweepConfirmText(swap, { asset, to }) {
+  const a = String(asset || "sol").trim().toLowerCase();
+  if (!SOL_ASSETS.includes(a)) {
+    throw solError(`Unsupported sweep asset "${stripControlChars(asset)}"`, { status: 400 });
+  }
+  const dest = typeof to === "string" ? to.trim() : "";
+  if (dest.length < 16) {
+    throw solError("Destination Solana address is required for sweep confirmation", { status: 400 });
+  }
+  const shortTo = `${dest.slice(0, 6)}...${dest.slice(-6)}`;
+  return `SWEEP ${a.toUpperCase()} TO ${shortTo} ON ${confirmClusterLabel(swap)}`;
+}
+
+/**
  * Verify exact typed confirmation text for live broadcasts (`send: true`).
  * @param {object} swap
  * @param {string} actionKind
@@ -2992,11 +3009,14 @@ function checkKeyPipedResults({ emitRes, liveRes, action, send, scrubOpts }) {
     });
   }
   if (emitRes && emitRes.code !== 0 && (!liveRes || liveRes.code !== 0 || liveRes.error || liveRes.timedOut)) {
-    const errDetail = scrubUrlCreds(emitRes.stderr || (liveRes && liveRes.stderr) || "key emit failed", scrubOpts);
-    throw solError(`Failed to emit Solana swap key: ${errDetail}`, {
-      status: 400,
-      maybeSent: false,
-    });
+    const isBrokenPipe = typeof emitRes.stderr === "string" && /broken pipe|epipe/i.test(emitRes.stderr);
+    if (!isBrokenPipe || !(liveRes && liveRes.stderr && liveRes.stderr.trim())) {
+      const errDetail = scrubUrlCreds(emitRes.stderr || (liveRes && liveRes.stderr) || "key emit failed", scrubOpts);
+      throw solError(`Failed to emit Solana swap key: ${errDetail}`, {
+        status: 400,
+        maybeSent: false,
+      });
+    }
   }
   if (liveRes && liveRes.timedOut) {
     throw solError(`live.js ${action} timed out`, {
@@ -3363,7 +3383,114 @@ function getCapabilities(solDir, deps = {}) {
     solDirConfigured: Boolean(solDir),
     passphraseReady: Boolean(passphraseStatus.ready),
     passphraseStatus,
+    noidWalletConfigured: Boolean(deps.walletPath),
     programMode: Boolean(deps.programMode),
+  };
+}
+
+/**
+ * Sweep SOL or allowlisted SPL token (USDC/USDT) out of a swap file's sealed Solana key
+ * to a user-provided destination Solana address via `swap-cli sol solkey emit` piped into
+ * `live.js sweep --key-stdin` (raw key bytes never touch disk or JS strings).
+ * Defaults to dry-run (`send !== true`); `send: true` requires exact `expectedSweepConfirmText`.
+ */
+async function runSolSweep(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const solDir = params.solDir || deps.solDir;
+  const swapPath = containSolSwapPath(solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+
+  if (!swap.hasSolKey) {
+    throw solError(`Swap file "${swap.id}" has no sealed Solana key to sweep`, { status: 409 });
+  }
+
+  const asset = String(params.asset || "sol").trim().toLowerCase();
+  if (!SOL_ASSETS.includes(asset)) {
+    throw solError(`Unsupported sweep asset "${stripControlChars(params.asset)}" (expected sol, usdc, or usdt)`, { status: 400 });
+  }
+  const policy = resolveSolPolicy({ profile: swap.profile, asset, programId: swap.programId });
+  const to = validateSolPartyPubkey(params.to, "to", policy);
+  if (swap.solKeyPubkey && to === swap.solKeyPubkey) {
+    throw solError("Destination Solana address must be different from the swap's own Solana address", { status: 400 });
+  }
+
+  const send = params.send === true;
+  const expectedConfirm = expectedSweepConfirmText(swap, { asset, to });
+  if (send) {
+    const typed = typeof params.typedConfirm === "string" ? params.typedConfirm.trim() : "";
+    if (typed !== expectedConfirm) {
+      throw solError(`Typed confirmation mismatch. Expected exact text: ${expectedConfirm}`, {
+        status: 400,
+        code: "CONFIRM_REQUIRED",
+        expectedConfirm,
+      });
+    }
+  }
+
+  const { args: rpcArgs, urls } = buildLiveRpcFlags({
+    profile: swap.profile,
+    rpc: params.rpc,
+    rpc2: params.rpc2,
+    allowSingleRpc: params.allowSingleRpc,
+    allowPlainHttp: params.allowPlainHttp,
+    genesisHash: params.genesisHash,
+    commitment: params.commitment,
+  });
+
+  const liveArgs = ["sweep", "--to", to, "--asset", asset, "--key-stdin", ...rpcArgs];
+  if (!isMainnetLike(swap.profile) && (params.allowPlainHttp === true || urls.some((u) => u.toLowerCase().startsWith("http://")))) {
+    liveArgs.push("--allow-plain-http");
+  }
+  if (params.closeAta === false) liveArgs.push("--no-close-ata");
+  if (params.forceSolWithTokens === true) liveArgs.push("--force-sol-with-tokens");
+  if (params.maxPriorityFee !== undefined && params.maxPriorityFee !== null) {
+    const s = String(params.maxPriorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("max_priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--max-priority-fee", s);
+  }
+  if (params.priorityFee !== undefined && params.priorityFee !== null) {
+    const s = String(params.priorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--priority-fee", s);
+  }
+  if (send) liveArgs.push("--send");
+
+  if (typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(path.dirname(swapPath), { swapId: swap.id, action: "sweep", send });
+  }
+
+  const passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: "sweep" });
+  const scrubOpts = { urls, secrets: [passphrase] };
+
+  const { emitRes, liveRes } = await runKeyPipedLiveCommand({
+    tools,
+    swapPath,
+    passphrase,
+    liveArgs,
+    noidSwapHome: deps.noidSwapHome,
+    deps,
+  });
+
+  checkKeyPipedResults({ emitRes, liveRes, action: "sweep", send, scrubOpts });
+  const parsed = parseJsonToolOutput(liveRes, "live.js sweep", scrubOpts);
+
+  return {
+    ok: true,
+    id: swap.id,
+    action: "sweep",
+    asset,
+    to,
+    dryRun: !send,
+    send,
+    expectedConfirm,
+    result: secrets.redactDeep(parsed),
+    swap: readSolSwapPublic(swapPath, { fs: fsMod }),
   };
 }
 
@@ -3382,6 +3509,7 @@ function createSolOps(deps = {}) {
     formatUnits,
     issuerFreezeWarning,
     expectedConfirmText,
+    expectedSweepConfirmText,
     verifyTypedConfirm,
     parseSolInvitationInput,
     buildAndEncodeSolInvitation,
@@ -3402,6 +3530,7 @@ function createSolOps(deps = {}) {
     runSolCheckProgram: (params) => runSolCheckProgram(params, deps),
     runSolClaimNoid: (params) => runSolClaimNoid(withSolDir(params), deps),
     runSolHtlcAction: (params) => runSolHtlcAction(withSolDir(params), deps),
+    runSolSweep: (params) => runSolSweep(withSolDir(params), deps),
   };
 }
 
@@ -3432,6 +3561,7 @@ module.exports = {
 
   // Confirmations
   expectedConfirmText,
+  expectedSweepConfirmText,
   verifyTypedConfirm,
 
   // Invitations
@@ -3454,6 +3584,7 @@ module.exports = {
   runSolCheckProgram,
   runSolClaimNoid,
   runSolHtlcAction,
+  runSolSweep,
 
   // Process helpers (exported for unit tests)
   runSpawnCaptured,

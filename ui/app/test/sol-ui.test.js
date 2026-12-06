@@ -828,7 +828,7 @@ test("frontend DOM: lazy boot invariant, #sol-toggle, Program Mode #pg-sol-toggl
 
   const solCalls = [];
   const capPayload = {
-    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE, walletPath: "/fake/wallet.json" }),
     solDirConfigured: true,
     solDirExists: true,
     swaps: [publicSwap],
@@ -1550,4 +1550,119 @@ test("Program Mode wires Solana swaps into SwapSet.atStake() and fires emitStake
   assert.equal(env.stakes.length, 4, "atStakeChanged must fire immediately on terminal transition");
   assert.equal(env.stakes[3][0].active, false);
   assert.equal(env.stakes[3][0].in_contract, false);
+});
+
+test("0.4.1 safety DOM: Sweep UI, backup warnings, maxPriorityFee override, Alice NOID refund guide, and Parano1d RPC prefill + mainnet 2-node label", async () => {
+  const swapFileDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-safe-"));
+  const swapPath = path.join(swapFileDir, "safe-usdc-1.sol.json");
+  fs.writeFileSync(swapPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-mainnet", asset: "usdc", phase: "settled" })), "utf8");
+  const publicSwap = solOps.readSolSwapPublic(swapPath);
+  fs.rmSync(swapFileDir, { recursive: true, force: true });
+
+  const calls = [];
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [publicSwap],
+    count: 1,
+    programMode: true,
+  };
+  assert.equal(capPayload.noidWalletConfigured, false);
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({
+      status: 200,
+      body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_rpc2: "https://noid2.example", noid_payout: ALICE_NOID } },
+    }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/safe-usdc-1": () => ({ status: 200, body: { ok: true, swap: publicSwap } }),
+    "POST /api/sol/swaps/action": (u, body) => {
+      calls.push(["action", body]);
+      return { status: 200, body: { ok: true, swap: publicSwap } };
+    },
+    "POST /api/sol/swaps/sweep": (u, body) => {
+      calls.push(["sweep", body]);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: "safe-usdc-1",
+          dryRun: !body.send,
+          send: Boolean(body.send),
+          result: {
+            ok: true,
+            asset: body.asset,
+            symbol: String(body.asset).toUpperCase(),
+            from: publicSwap.solKeyPubkey,
+            to: body.to,
+            amount: "25.000000",
+            feeLamports: "5100",
+            createsDestinationAta: false,
+            closesSourceAta: true,
+            reclaimedRentLamports: "2039280",
+            sent: Boolean(body.send),
+          },
+        },
+      };
+    },
+  };
+  const page = await loadPage({ fetch: F.router(routes) });
+  await page.window.NoidSolPanel.open();
+  await page.flush();
+
+  // 1. Parano1d RPCs prefilled from /api/settings + mainnet 2nd-node label is required (not optional)
+  assert.equal(page.byId("sol-noid-rpc").value, "http://127.0.0.1:9601");
+  assert.equal(page.byId("sol-noid-rpc-secondary").value, "https://noid2.example");
+  assert.match(page.byId("sol-noid-rpc-secondary").attrs.placeholder, /required on mainnet/i);
+
+  // 2. Backup warnings shown on Create Swap and Swap Inspector
+  assert.match(textOf(page.byId("sol-create-key-warn")), /NOT included in your backup file \(\.no1dbackup\)/);
+  assert.match(textOf(page.byId("sol-inspector-key-warn")), /sol\/safe-usdc-1\.sol\.json/);
+  assert.match(textOf(page.byId("sol-inspector-key-warn")), /sol-passphrase safe-usdc-1/);
+
+  // 3. Alice NOID refund guide shown and broken buttons disabled when noidWalletConfigured === false
+  page.byId("sol-action-kind").value = "claim_noid";
+  await page.byId("sol-action-kind").fire("change");
+  assert.ok(page.byId("sol-alice-noid-refund-guide"));
+  assert.match(textOf(page.byId("sol-alice-noid-refund-guide")), /does not hold your Parano1d wallet key/i);
+  assert.equal(page.byId("sol-action-dryrun-btn").disabled, true);
+  assert.equal(page.byId("sol-review-open-btn").disabled, true);
+
+  // 4. maxPriorityFee override forwarded on HTLC action
+  page.byId("sol-action-kind").value = "claim";
+  await page.byId("sol-action-kind").fire("change");
+  page.byId("sol-op-priority-fee").value = "250000";
+  await page.byId("sol-op-priority-fee").fire("input");
+  page.byId("sol-op-max-priority-fee").value = "500000";
+  await page.byId("sol-op-max-priority-fee").fire("input");
+  await page.byId("sol-action-dryrun-btn").click();
+  await page.flush();
+  const actCall = calls.find((c) => c[0] === "action");
+  assert.equal(actCall[1].priorityFee, "250000");
+  assert.equal(actCall[1].maxPriorityFee, "500000");
+
+  // 5. Sweep UI: dry-run preview + live confirmation + send
+  assert.ok(page.byId("sol-sweep-section"));
+  assert.equal(page.byId("sol-sweep-asset").value, "usdc");
+  page.byId("sol-sweep-to").value = TEST_BOB_SOL;
+  await page.byId("sol-sweep-to").fire("input");
+  const expectedPhrase = `SWEEP USDC TO ${TEST_BOB_SOL.slice(0, 6)}...${TEST_BOB_SOL.slice(-6)} ON MAINNET`;
+  assert.equal(page.text("sol-sweep-expected-confirm"), expectedPhrase);
+  assert.equal(page.byId("sol-sweep-send-btn").disabled, true);
+  await page.byId("sol-sweep-dryrun-btn").click();
+  await page.flush();
+  assert.ok(page.byId("sol-sweep-preview"));
+  assert.match(textOf(page.byId("sol-sweep-preview")), /25\.000000/);
+  page.byId("sol-sweep-confirm").value = expectedPhrase;
+  await page.byId("sol-sweep-confirm").fire("input");
+  assert.equal(page.byId("sol-sweep-send-btn").disabled, false);
+  await page.byId("sol-sweep-send-btn").click();
+  await page.flush();
+  const liveSweep = calls.filter((c) => c[0] === "sweep").at(-1);
+  assert.equal(liveSweep[1].send, true);
+  assert.equal(liveSweep[1].asset, "usdc");
+  assert.equal(liveSweep[1].to, TEST_BOB_SOL);
+  assert.equal(liveSweep[1].typedConfirm, expectedPhrase);
 });

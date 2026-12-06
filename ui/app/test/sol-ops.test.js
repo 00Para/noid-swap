@@ -1443,3 +1443,78 @@ test("LOW-1: sol-rehearsal fails closed with HTTP 400 when rpc is omitted across
   );
   assert.equal(spawned, 0, "must fail closed before spawning any child process");
 });
+
+test("0.4.1 safety: runSolSweep pipes solkey emit into live.js sweep, enforces typed confirm, refuses self-sweep/missing key, and reports noidWalletConfigured", async (t) => {
+  const root = makeTempSolDir(t);
+  const swapObj = makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "usdc", phase: "settled" });
+  fs.writeFileSync(path.join(root, "sw1.sol.json"), JSON.stringify(swapObj), "utf8");
+  const noKeyObj = makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "settled", hasSolKey: false });
+  delete noKeyObj.sol_key;
+  fs.writeFileSync(path.join(root, "nokey.sol.json"), JSON.stringify(noKeyObj), "utf8");
+
+  assert.equal(solOps.getCapabilities(root).noidWalletConfigured, false);
+  assert.equal(solOps.getCapabilities(root, { walletPath: "/tmp/fake.wallet" }).noidWalletConfigured, true);
+
+  const dest = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x77)).publicKey32);
+  const pubSwap = solOps.readSolSwapPublic(path.join(root, "sw1.sol.json"));
+  const expected = solOps.expectedSweepConfirmText(pubSwap, { asset: "usdc", to: dest });
+  assert.equal(expected, `SWEEP USDC TO ${dest.slice(0, 6)}...${dest.slice(-6)} ON DEVNET`);
+
+  const spawnCalls = [];
+  const fakeSpawn = (bin, args) => {
+    spawnCalls.push({ bin, args });
+    const EventEmitter = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const ch = new EventEmitter();
+    ch.stdin = new PassThrough();
+    ch.stdout = new PassThrough();
+    ch.stderr = new PassThrough();
+    ch.kill = () => {};
+    process.nextTick(() => {
+      if (args[0] === "sol" && args[1] === "solkey") {
+        ch.stdout.end("ab".repeat(32) + "\n");
+      } else {
+        ch.stdout.end(JSON.stringify({ ok: true, command: "sweep", asset: "usdc", to: dest, sent: args.includes("--send"), feeLamports: "5100", amountUnits: "25000000" }) + "\n");
+      }
+      ch.stderr.end();
+      ch.emit("close", 0, null);
+    });
+    return ch;
+  };
+  const deps = { solDir: root, passphrase: PASSPHRASE, spawn: fakeSpawn, swapCliPath: "/fake/swap-cli", liveJsPath: "/fake/live.js" };
+
+  // Missing sealed key -> 409
+  await assert.rejects(
+    () => solOps.runSolSweep({ id: "nokey", to: dest, asset: "sol", rpc: "https://api.devnet.solana.com", allowSingleRpc: true }, deps),
+    (e) => e.status === 409 && /no sealed Solana key/i.test(e.message)
+  );
+  // Self-sweep -> 400
+  await assert.rejects(
+    () => solOps.runSolSweep({ id: "sw1", to: pubSwap.solKeyPubkey, asset: "sol", rpc: "https://api.devnet.solana.com", allowSingleRpc: true }, deps),
+    (e) => e.status === 400 && /must be different/i.test(e.message)
+  );
+  // Missing typed confirm on send=true -> 400 CONFIRM_REQUIRED
+  await assert.rejects(
+    () => solOps.runSolSweep({ id: "sw1", to: dest, asset: "usdc", send: true, rpc: "https://api.devnet.solana.com", allowSingleRpc: true }, deps),
+    (e) => e.status === 400 && e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === expected
+  );
+  // Dry-run succeeds without --send and forwards --max-priority-fee
+  const dry = await solOps.runSolSweep(
+    { id: "sw1", to: dest, asset: "usdc", send: false, rpc: "https://api.devnet.solana.com", allowSingleRpc: true, priorityFee: "250000", maxPriorityFee: "500000" },
+    deps
+  );
+  assert.equal(dry.ok, true);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.expectedConfirm, expected);
+  const liveCall = spawnCalls.find((c) => c.args.includes("sweep"));
+  assert.ok(liveCall.args.includes("--max-priority-fee") && liveCall.args.includes("500000"));
+  assert.equal(liveCall.args.includes("--send"), false);
+  // Live send succeeds with exact typedConfirm
+  const live = await solOps.runSolSweep(
+    { id: "sw1", to: dest, asset: "usdc", send: true, typedConfirm: expected, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    deps
+  );
+  assert.equal(live.ok, true);
+  assert.equal(live.send, true);
+  assert.equal(live.result.sent, true);
+});

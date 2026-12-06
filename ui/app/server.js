@@ -969,6 +969,7 @@ const SOL_BODY_MAX = {
   "/api/sol/swaps/tick": 4096,
   "/api/sol/swaps/status": 4096,
   "/api/sol/swaps/action": 4096,
+  "/api/sol/swaps/sweep": 4096,
 };
 const SOL_ALWAYS_MUTATING_POSTS = new Set([
   "/api/sol/swaps/create",
@@ -979,6 +980,7 @@ function isSolMutatingPost(p, body) {
   if (SOL_ALWAYS_MUTATING_POSTS.has(p)) return true;
   if (p === "/api/sol/swaps/tick") return Boolean(body && body.write === true);
   if (p === "/api/sol/swaps/action") return Boolean(body && body.send === true);
+  if (p === "/api/sol/swaps/sweep") return Boolean(body && body.send === true);
   return false;
 }
 const PROGRAM_BTC_BODY_MAX = Object.fromEntries(
@@ -2372,6 +2374,7 @@ const SOL_STAKE_MUTATING_POSTS = new Set([
   "/api/sol/swaps/selftest",
   "/api/sol/swaps/tick",
   "/api/sol/swaps/action",
+  "/api/sol/swaps/sweep",
 ]);
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */

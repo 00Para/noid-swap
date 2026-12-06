@@ -1063,15 +1063,116 @@ function validateBtcAddress(val, network) {
 
 // ------------------------------------------------------------------ Invite Cross-Check
 
+const DECIMAL_STR_RE = /^(?:0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
+
+function eqAddr(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+function isValidDecimalString(s, maxPlaces) {
+  if (typeof s !== "string" || s.length === 0 || s.length > 64) return false;
+  const m = DECIMAL_STR_RE.exec(s);
+  if (!m) return false;
+  if (m[1] !== undefined && m[1].length > maxPlaces) return false;
+  return true;
+}
+
+/**
+ * Normalize parsed Ethereum invitation fields returned by `invitation.parseCode` into a unified
+ * v1 (native ETH, 18 decimals) or v2 (ERC-20 USDT/USDC, 6 decimals) descriptor.
+ * Always fails closed (`{ ok: false, code: "INVITE_MALFORMED", why }`) and never throws.
+ */
+function classifyEthInviteFields(f) {
+  const bad = (why) => ({ ok: false, code: "INVITE_MALFORMED", why });
+  if (!f || typeof f !== "object" || Array.isArray(f)) {
+    return bad("Parsed Ethereum invitation fields must be an object.");
+  }
+  if (typeof f.profile !== "string" || (f.profile !== "production" && f.profile !== "sepolia")) {
+    return bad("Parsed Ethereum invitation has missing or invalid profile.");
+  }
+  if (typeof f.contract !== "string" || f.contract.length === 0) {
+    return bad("Parsed Ethereum invitation is missing contract address.");
+  }
+  if (typeof f.bob_noid !== "string" || f.bob_noid.length === 0) {
+    return bad("Parsed Ethereum invitation is missing bob_noid.");
+  }
+  if (typeof f.bob_eth !== "string" || f.bob_eth.length === 0) {
+    return bad("Parsed Ethereum invitation is missing bob_eth.");
+  }
+  if (!isValidDecimalString(f.noid_amount, NOID_DECIMALS) || decimalToInt(f.noid_amount, NOID_DECIMALS) <= 0n) {
+    return bad("Parsed Ethereum invitation has missing, zero, or malformed noid_amount.");
+  }
+  if (f.contract_version !== "1" && f.contract_version !== "2" && f.contract_version !== 1 && f.contract_version !== 2) {
+    return bad("Parsed Ethereum invitation has invalid contract_version.");
+  }
+
+  if (Object.prototype.hasOwnProperty.call(f, "eth_asset") && f.eth_asset !== undefined) {
+    if (typeof f.eth_asset !== "string" || (f.eth_asset !== "USDT" && f.eth_asset !== "USDC")) {
+      return bad(`Unsupported v2 Ethereum invitation asset "${String(f.eth_asset)}".`);
+    }
+    if (typeof f.token_amount !== "string" || !isValidDecimalString(f.token_amount, 6) || decimalToInt(f.token_amount, 6) <= 0n) {
+      return bad("Parsed v2 Ethereum ERC-20 invitation has missing, zero, or malformed token_amount.");
+    }
+    if (typeof f.eth_token !== "string" || f.eth_token.length === 0) {
+      return bad("Parsed v2 Ethereum ERC-20 invitation is missing eth_token.");
+    }
+    if (f.eth_amount !== undefined) {
+      return bad("Parsed v2 Ethereum ERC-20 invitation must not carry eth_amount.");
+    }
+    return {
+      ok: true,
+      v: 2,
+      asset: f.eth_asset,
+      decimals: 6,
+      amountDec: f.token_amount,
+      token: f.eth_token,
+      isErc20: true,
+    };
+  }
+
+  if (typeof f.eth_amount !== "string" || !isValidDecimalString(f.eth_amount, 18) || decimalToInt(f.eth_amount, 18) <= 0n) {
+    return bad("Parsed v1 Ethereum invitation has missing, zero, or malformed eth_amount.");
+  }
+  if (f.token_amount !== undefined || f.eth_token !== undefined) {
+    return bad("Parsed v1 Ethereum invitation must not carry ERC-20 token fields.");
+  }
+  return {
+    ok: true,
+    v: 1,
+    asset: "ETH",
+    decimals: 18,
+    amountDec: f.eth_amount,
+    token: null,
+    isErc20: false,
+  };
+}
+
 function crossCheckOrderInvite(inviteCode, order, opts = {}) {
   if (typeof inviteCode !== "string") {
     return { ok: false, code: "INVALID_INVITE", why: "invite must be a no1dinv1: string." };
   }
+  if (!isPlainObject(order)) {
+    return { ok: false, code: "INVALID_ORDER", why: "order must be a plain object." };
+  }
+  const orderNoidRes = parsePositiveBigIntField(order.noid_micro, "order.noid_micro");
+  if (!orderNoidRes.ok) {
+    return { ok: false, code: "INVALID_ORDER", why: orderNoidRes.why };
+  }
+  const orderQuoteRes = parsePositiveBigIntField(order.quote_units, "order.quote_units");
+  if (!orderQuoteRes.ok) {
+    return { ok: false, code: "INVALID_ORDER", why: orderQuoteRes.why };
+  }
+  if (typeof order.maker_noid !== "string" || typeof order.maker_quote_addr !== "string") {
+    return { ok: false, code: "INVALID_ORDER", why: "order maker_noid and maker_quote_addr must be strings." };
+  }
+  const orderNoidMicro = orderNoidRes.value;
+  const orderQuoteUnits = orderQuoteRes.value;
+
   const trimmed = inviteCode.trim();
   if (trimmed !== inviteCode || !trimmed.startsWith("no1dinv1:")) {
     return { ok: false, code: "INVALID_INVITE", why: "invite tag must be a canonical no1dinv1: code." };
   }
-  // v1 ETH, v3 SOL, and v4 BTC invitations encode Bob's terms (Bob gives quote, gets NOID -> buy-noid).
+  // v1/v2 ETH, v3 SOL, and v4 BTC invitations encode Bob's terms (Bob gives quote, gets NOID -> buy-noid).
   if (order.side !== "buy-noid") {
     return {
       ok: false,
@@ -1081,39 +1182,68 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
   }
 
   if (order.chain === "eth") {
-    if (order.asset !== "ETH") {
-      return {
-        ok: false,
-        code: "INVITE_ASSET_MISMATCH",
-        why: `v1 Ethereum invitation only supports ETH, not ${order.asset}.`,
-      };
-    }
     const dec = invitation.parseCode(inviteCode);
     if (!dec.ok) return { ok: false, code: "INVALID_INVITE", why: `Invalid ETH invitation: ${dec.why}` };
     const f = dec.fields;
+    const info = classifyEthInviteFields(f);
+    if (!info.ok) return { ok: false, code: info.code, why: info.why };
+    if (info.asset !== order.asset) {
+      return {
+        ok: false,
+        code: "INVITE_ASSET_MISMATCH",
+        why: `Ethereum invitation asset (${info.asset}) does not match order asset (${order.asset}).`,
+      };
+    }
     const invNet = f.profile === "production" ? "mainnet" : f.profile;
     if (invNet !== order.network) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite network does not match order network." };
     }
-    const pin = PINNED_CONTRACT[f.profile];
-    if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) {
-      return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
+    const specRes = resolveOrderSpec("eth", order.network, order.asset, opts);
+    if (!specRes.ok) return { ok: false, code: specRes.code, why: specRes.why };
+    const { netSpec, assetSpec } = specRes;
+    if (info.isErc20) {
+      if (typeof netSpec.pinnedErc20Contract !== "string" || !eqAddr(f.contract, netSpec.pinnedErc20Contract)) {
+        return {
+          ok: false,
+          code: "INVITE_UNPINNED",
+          why: "Invite does not use the pinned Ethereum ERC-20 HTLC contract.",
+        };
+      }
+      if (typeof assetSpec.tokenAddress !== "string" || !eqAddr(info.token, assetSpec.tokenAddress)) {
+        return {
+          ok: false,
+          code: "INVITE_TOKEN_MISMATCH",
+          why: `Invite ERC-20 token address does not match pinned ${order.asset} token on ${order.network}.`,
+        };
+      }
+      if (order.network === "mainnet" && String(f.contract_version) !== "1") {
+        return {
+          ok: false,
+          code: "INVITE_MISMATCH",
+          why: "Mainnet ERC-20 invitation requires contract_version 1.",
+        };
+      }
+    } else {
+      const pin = netSpec.pinnedContract;
+      if (typeof pin !== "string" || !eqAddr(f.contract, pin)) {
+        return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
+      }
     }
     if (Number(f.contract_version) !== order.contract_version) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
     }
     const invNoidMicro = decimalToInt(f.noid_amount, NOID_DECIMALS);
-    const invQuoteUnits = decimalToInt(f.eth_amount, 18);
-    if (invNoidMicro !== order.noid_micro) {
+    const invQuoteUnits = decimalToInt(info.amountDec, assetSpec.decimals);
+    if (invNoidMicro !== orderNoidMicro) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micro does not match order." };
     }
-    if (invQuoteUnits !== order.quote_units) {
+    if (invQuoteUnits !== orderQuoteUnits) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite quote_units does not match order." };
     }
     if (f.bob_noid !== order.maker_noid) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite bob_noid does not match order maker_noid." };
     }
-    if (f.bob_eth.toLowerCase() !== order.maker_quote_addr.toLowerCase()) {
+    if (!eqAddr(f.bob_eth, order.maker_quote_addr)) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite bob_eth does not match order maker_quote_addr." };
     }
     return { ok: true };
@@ -1136,10 +1266,10 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     if (inv.contract_version !== order.contract_version) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
     }
-    if (BigInt(inv.noid_micronoid) !== order.noid_micro) {
+    if (BigInt(inv.noid_micronoid) !== orderNoidMicro) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micronoid does not match order noid_micro." };
     }
-    if (BigInt(inv.sol_amount_units) !== order.quote_units) {
+    if (BigInt(inv.sol_amount_units) !== orderQuoteUnits) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite sol_amount_units does not match order quote_units." };
     }
     if (inv.bob_noid !== order.maker_noid) {
@@ -1171,10 +1301,10 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     if (inv.contract_version !== order.contract_version) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
     }
-    if (BigInt(inv.noid_micronoid) !== order.noid_micro) {
+    if (BigInt(inv.noid_micronoid) !== orderNoidMicro) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micronoid does not match order noid_micro." };
     }
-    if (BigInt(inv.btc_sats) !== order.quote_units) {
+    if (BigInt(inv.btc_sats) !== orderQuoteUnits) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite btc_sats does not match order quote_units." };
     }
     if (inv.bob_noid !== order.maker_noid) {
@@ -3289,6 +3419,8 @@ module.exports = {
   validateQuoteAddress,
   validateBtcPubkey,
   validateBtcAddress,
+  classifyEthInviteFields,
+  crossCheckOrderInvite,
   validateOrderTerms,
 
   // Event codec

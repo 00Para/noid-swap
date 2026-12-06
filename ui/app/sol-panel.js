@@ -81,10 +81,23 @@
       action: "lock",
       timelock: "",
       priorityFee: "",
+      maxPriorityFee: "",
       typedConfirm: "",
       tickLockId: "",
     },
+    sweepForm: {
+      swapId: "",
+      asset: "sol",
+      to: "",
+      typedConfirm: "",
+      dryRun: null,
+    },
   };
+
+  const SOL_DATA_FOLDER_SAY = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
+  const SOL_KEY_BACKUP_SAY =
+    "This swap's sealed Solana key lives inside sol/<swap>.sol.json in the program's data folder and is NOT included in your backup file (.no1dbackup). " +
+    "Copy that .sol.json file somewhere safe and keep your recovery code (offline recovery: desktop/tools/recovery.js sol-passphrase <swap-name>).";
 
   function byId(id) {
     return typeof document !== "undefined" ? document.getElementById(id) : null;
@@ -341,11 +354,28 @@
     }
   }
 
+  async function prefillNoidRpcsFromSettings() {
+    if (ui.config.noidRpc.trim() && ui.config.noidRpc2.trim()) return;
+    try {
+      const r = await apiJson("GET", "/api/settings");
+      const s = r && r.settings;
+      if (!s || typeof s !== "object") return;
+      if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
+        ui.config.noidRpc = s.noid_rpc.trim();
+      }
+      if (!ui.config.noidRpc2.trim() && typeof s.noid_rpc2 === "string" && s.noid_rpc2.trim()) {
+        ui.config.noidRpc2 = s.noid_rpc2.trim();
+      }
+    } catch {
+      /* standalone mode or test router without /api/settings */
+    }
+  }
+
   async function refresh() {
     ui.loading = true;
     render();
     try {
-      const cap = await apiJson("GET", "/api/sol/state");
+      const [cap] = await Promise.all([apiJson("GET", "/api/sol/state"), prefillNoidRpcsFromSettings()]);
       ui.capabilities = cap;
       applyReleaseDefaults();
       ui.loadedOnce = true;
@@ -749,6 +779,7 @@
       if (send) body.typedConfirm = ui.opForm.typedConfirm.trim();
       if (ui.opForm.timelock.trim() && backendAction === "lock") body.timelock = ui.opForm.timelock.trim();
       if (ui.opForm.priorityFee.trim() && backendAction !== "claim_noid") body.priorityFee = ui.opForm.priorityFee.trim();
+      if (ui.opForm.maxPriorityFee.trim() && backendAction !== "claim_noid") body.maxPriorityFee = ui.opForm.maxPriorityFee.trim();
 
       if (backendAction === "claim_noid") {
         body.noidRpc = ui.config.noidRpc.trim();
@@ -769,6 +800,69 @@
         ui.swaps = ui.swaps.map((s) => (s && s.id === res.swap.id ? res.swap : s));
       }
       setNotice("ok", `${actionLabel} (${send ? "LIVE SEND" : "dry-run"}) succeeded for ${swap.id}.`);
+      setLog("ok", res);
+    });
+  }
+
+  function expectedSweepConfirm(swap) {
+    const dest = ui.sweepForm.to.trim();
+    if (!swap || dest.length < 16) return "";
+    const assetUpper = String(ui.sweepForm.asset || "sol").trim().toUpperCase();
+    const prof = String(swap.profile || "").toLowerCase();
+    const clusterLabel = prof === "sol-mainnet" ? "MAINNET" : prof === "sol-rehearsal" ? "REHEARSAL" : "DEVNET";
+    return `SWEEP ${assetUpper} TO ${dest.slice(0, 6)}...${dest.slice(-6)} ON ${clusterLabel}`;
+  }
+
+  async function onSweep(send) {
+    const swap = ui.selectedSwap;
+    if (!swap || !swap.hasSolKey) return;
+    if (isSwapMainnetBlocked(swap)) {
+      setNotice("danger", "Mainnet is fail-closed: cannot sweep on Mainnet.");
+      render();
+      return;
+    }
+    const to = ui.sweepForm.to.trim();
+    if (!to) {
+      setNotice("warn", "Enter the destination Solana address to sweep to.");
+      render();
+      return;
+    }
+    if (!ui.config.rpc.trim()) {
+      setNotice("warn", "Solana RPC URL is required to sweep.");
+      render();
+      return;
+    }
+    const expected = expectedSweepConfirm(swap);
+    if (send && (!expected || ui.sweepForm.typedConfirm.trim() !== expected)) {
+      setNotice("danger", `Typed confirmation must match "${expected}" exactly before live sweep.`);
+      render();
+      return;
+    }
+    await runBusy(async () => {
+      const body = {
+        id: swap.id,
+        to,
+        asset: ui.sweepForm.asset || "sol",
+        send: Boolean(send),
+        rpc: ui.config.rpc.trim(),
+      };
+      if (ui.config.rpc2.trim()) body.rpc2 = ui.config.rpc2.trim();
+      if (send) body.typedConfirm = ui.sweepForm.typedConfirm.trim();
+      if (ui.opForm.priorityFee.trim()) body.priorityFee = ui.opForm.priorityFee.trim();
+      if (ui.opForm.maxPriorityFee.trim()) body.maxPriorityFee = ui.opForm.maxPriorityFee.trim();
+      if (swap.profile !== "sol-mainnet") {
+        if (ui.config.allowSingleRpc) body.allowSingleRpc = true;
+        if (ui.config.allowPlainHttp) body.allowPlainHttp = true;
+      }
+      const res = await apiJson("POST", "/api/sol/swaps/sweep", body);
+      if (send) {
+        ui.sweepForm.typedConfirm = "";
+        ui.sweepForm.dryRun = null;
+        setNotice("ok", `Swept ${String(body.asset).toUpperCase()} from ${swap.id} to ${to.slice(0, 6)}…${to.slice(-6)}.`);
+      } else {
+        ui.sweepForm.dryRun = res;
+        setNotice("ok", `Sweep check passed for ${swap.id} (nothing sent). Review the amounts below to confirm.`);
+      }
       setLog("ok", res);
     });
   }
@@ -971,7 +1065,7 @@
       type: "text",
       name: "noid_rpc_2",
       value: ui.config.noidRpc2,
-      placeholder: "A second Parano1d node (optional)",
+      placeholder: mainnetSelected ? "Second Parano1d node (required on mainnet)" : "A second Parano1d node (optional on testnets)",
       oninput: (ev) => {
         ui.config.noidRpc2 = ev.target.value;
       },
@@ -1010,7 +1104,7 @@
     });
 
     const mainnetNote = mainnetSelected
-      ? "Mainnet uses real funds. The release has already chosen the network, the swap program and two independent Solana connections for you."
+      ? "Mainnet uses real funds. Mainnet requires 2 distinct Solana connections and 2 distinct Parano1d connections."
       : "A test network: nothing here is real money.";
     return makeEl(
       "section",
@@ -1249,6 +1343,10 @@
         bundleArea
       ),
       makeEl("label", { class: "sol-check" }, sealChk, "Make a fresh Solana address for this swap (its key stays sealed on this computer)"),
+      makeEl(
+        "p",
+        { id: "sol-create-key-warn", class: "sol-hint", role: "note", text: `${SOL_KEY_BACKUP_SAY} Data folder: ${SOL_DATA_FOLDER_SAY}` }
+      ),
       makeEl("div", { class: "sol-btn-row" }, createBtn)
     );
   }
@@ -1486,11 +1584,29 @@
     });
     feeInp.value = ui.opForm.priorityFee;
 
+    const maxFeeInp = makeEl("input", {
+      id: "sol-op-max-priority-fee",
+      class: "sol-input",
+      type: "text",
+      name: "op_max_priority_fee",
+      value: ui.opForm.maxPriorityFee,
+      placeholder: "Default 100000 (up to 10000000)",
+      oninput: (ev) => {
+        ui.opForm.maxPriorityFee = ev.target.value;
+      },
+    });
+    maxFeeInp.value = ui.opForm.maxPriorityFee;
+
+    const aliceRefundNoWallet =
+      ui.opForm.action === "claim_noid" &&
+      swap.role === "alice" &&
+      Boolean(ui.capabilities && ui.capabilities.noidWalletConfigured === false);
+
     const dryRunBtn = makeEl("button", {
       id: "sol-action-dryrun-btn",
       type: "button",
       class: "btn ghost sm",
-      disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+      disabled: ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet ? true : null,
       onclick: () => onHtlcAction(false),
       text: "Check first (nothing is sent)",
     });
@@ -1502,7 +1618,7 @@
       id: "sol-action-send-btn",
       type: "button",
       class: "sol-btn-danger",
-      disabled: ui.busy || isSwapMainnetBlocked(swap) || !confirmMatched ? true : null,
+      disabled: ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !confirmMatched ? true : null,
       onclick: () => onHtlcAction(true),
       text: "Send now",
     });
@@ -1519,7 +1635,7 @@
         const matchedNow = Boolean(expected) && ui.opForm.typedConfirm.trim() === expected;
         const btn = byId("sol-action-send-btn");
         if (btn) {
-          const dis = ui.busy || isSwapMainnetBlocked(swap) || !matchedNow;
+          const dis = ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !matchedNow;
           btn.disabled = dis;
           if (dis) btn.setAttribute("disabled", "");
           else btn.removeAttribute("disabled");
@@ -1537,7 +1653,7 @@
     const reviewWhere = reviewNet === "MAINNET" ? "Solana mainnet: real funds" : reviewNet === "DEVNET" ? "Solana devnet: a test network" : reviewNet === "REHEARSAL" ? "A rehearsal network on this computer" : reviewNet || "unknown";
     const reviewAct = ui.opForm.action;
     const reviewAddr = (label, v) => (v ? kv(label, v) : null);
-    const reviewBlocked = ui.busy || isSwapMainnetBlocked(swap) || !expected;
+    const reviewBlocked = ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !expected;
     const reviewOpenBtn = makeEl("button", {
       id: "sol-review-open-btn",
       type: "button",
@@ -1600,12 +1716,185 @@
       : makeEl("div", { id: "sol-review", class: "sol-btn-row" }, reviewOpenBtn);
 
     const claimNoidNote =
-      ui.opForm.action === "claim_noid"
-        ? makeEl("p", {
-            class: "sol-hint",
-            text: "claim_noid sends to the Parano1d node: you claim the NOID with the revealed secret, or, if you gave NOID, you refund it (this needs the server's --wallet-path).",
+      aliceRefundNoWallet
+        ? makeEl(
+            "div",
+            { id: "sol-alice-noid-refund-guide", class: "sol-banner warn", role: "alert" },
+            makeEl("div", { class: "sol-banner-title", text: "Refund your NOID from your own Parano1d wallet" }),
+            makeEl("div", {
+              class: "sol-banner-body",
+              text:
+                `This desktop app does not hold your Parano1d wallet key. After Parano1d block ${swap.deadlineHeight || "(deadline)"} ` +
+                `use the Parano1d wallet holding ${swap.aliceNoid || "your NOID address"} (contract root: ${swap.contractRoot || "in swap file"}), ` +
+                `or run: swap-cli sol claim --swap ${swap.id}.sol.json --wallet <your-wallet> --noid-rpc <url1> --noid-rpc-2 <url2> --submit`,
+            })
+          )
+        : ui.opForm.action === "claim_noid"
+          ? makeEl("p", {
+              class: "sol-hint",
+              text: "claim_noid sends to the Parano1d node: you claim the NOID with the revealed secret, or, if you gave NOID, you refund it (this needs the server's --wallet-path).",
+            })
+          : null;
+
+    if (ui.sweepForm.swapId !== swap.id) {
+      ui.sweepForm.swapId = swap.id;
+      ui.sweepForm.asset = swap.asset === "usdc" || swap.asset === "usdt" ? swap.asset : "sol";
+      ui.sweepForm.typedConfirm = "";
+      ui.sweepForm.dryRun = null;
+    }
+
+    const sweepSection = swap.hasSolKey
+      ? (() => {
+          const sweepAssets = swap.asset === "usdc" ? ["usdc", "sol"] : swap.asset === "usdt" ? ["usdt", "sol"] : ["sol"];
+          if (!sweepAssets.includes(ui.sweepForm.asset)) ui.sweepForm.asset = sweepAssets[0];
+          const sweepAssetSel = makeEl(
+            "select",
+            {
+              id: "sol-sweep-asset",
+              class: "sol-select",
+              name: "sweep_asset",
+              onchange: (ev) => {
+                ui.sweepForm.asset = ev.target.value;
+                ui.sweepForm.typedConfirm = "";
+                ui.sweepForm.dryRun = null;
+                render();
+              },
+            },
+            ...sweepAssets.map((a) => makeEl("option", { value: a, selected: ui.sweepForm.asset === a ? true : null, text: a.toUpperCase() }))
+          );
+          sweepAssetSel.value = ui.sweepForm.asset;
+          const sweepToInp = makeEl("input", {
+            id: "sol-sweep-to",
+            class: "sol-input",
+            type: "text",
+            name: "sweep_to",
+            value: ui.sweepForm.to,
+            placeholder: "Your own Solana wallet address (Base58)",
+            autocomplete: "off",
+            spellcheck: "false",
+            oninput: (ev) => {
+              ui.sweepForm.to = ev.target.value;
+              ui.sweepForm.dryRun = null;
+              const prevEl = byId("sol-sweep-preview");
+              if (prevEl && typeof prevEl.remove === "function") prevEl.remove();
+              const expNow = expectedSweepConfirm(swap);
+              const expEl = byId("sol-sweep-expected-confirm");
+              if (expEl) expEl.textContent = expNow || "Enter destination Solana address above";
+              const btn = byId("sol-sweep-send-btn");
+              if (btn) {
+                const matchedNow = Boolean(expNow) && ui.sweepForm.typedConfirm.trim() === expNow;
+                const dis = ui.busy || isSwapMainnetBlocked(swap) || !matchedNow;
+                btn.disabled = dis;
+                if (dis) btn.setAttribute("disabled", "");
+                else btn.removeAttribute("disabled");
+              }
+            },
+          });
+          sweepToInp.value = ui.sweepForm.to;
+          const sweepExpected = expectedSweepConfirm(swap);
+          const sweepConfirmMatched = Boolean(sweepExpected) && ui.sweepForm.typedConfirm.trim() === sweepExpected;
+          const sweepConfirmInp = makeEl("input", {
+            id: "sol-sweep-confirm",
+            class: "sol-input",
+            type: "text",
+            name: "sweep_confirm",
+            value: ui.sweepForm.typedConfirm,
+            placeholder: sweepExpected || "Enter destination address above first",
+            oninput: (ev) => {
+              ui.sweepForm.typedConfirm = ev.target.value;
+              const expNow = expectedSweepConfirm(swap);
+              const matchedNow = Boolean(expNow) && ui.sweepForm.typedConfirm.trim() === expNow;
+              const btn = byId("sol-sweep-send-btn");
+              if (btn) {
+                const dis = ui.busy || isSwapMainnetBlocked(swap) || !matchedNow;
+                btn.disabled = dis;
+                if (dis) btn.setAttribute("disabled", "");
+                else btn.removeAttribute("disabled");
+              }
+            },
+          });
+          sweepConfirmInp.value = ui.sweepForm.typedConfirm;
+          const dr = ui.sweepForm.dryRun && ui.sweepForm.dryRun.result;
+          const sweepDrySummary = dr
+            ? makeEl(
+                "div",
+                { id: "sol-sweep-preview", class: "sol-review-box", role: "status" },
+                makeEl("div", { class: "sol-kv" },
+                  kv("From", dr.from || swap.solKeyPubkey || ""),
+                  kv("To", dr.to || ui.sweepForm.to.trim()),
+                  dr.asset === "sol"
+                    ? kv("Sweep amount (lamports)", String(dr.sweepLamports || "0"))
+                    : kv(`Sweep amount (${dr.symbol || String(dr.asset || "").toUpperCase()})`, String(dr.amount || dr.amountUnits || "0")),
+                  kv("Network fee (lamports)", String(dr.feeLamports || "0")),
+                  dr.createsDestinationAta ? kv("Creates destination token account", "Yes (rent paid from swap SOL)") : null,
+                  dr.closesSourceAta ? kv("Closes empty source token account", `Yes (reclaims ${dr.reclaimedRentLamports || "0"} lamports)`) : null
+                )
+              )
+            : null;
+          return makeEl(
+            "details",
+            { class: "sol-adv", id: "sol-sweep-section", open: swap.isTerminal ? true : null },
+            makeEl("summary", { text: "Withdraw from swap address (Sweep to your wallet)" }),
+            !swap.isTerminal
+              ? makeEl("div", { class: "sol-banner warn", role: "alert" },
+                  makeEl("div", { class: "sol-banner-body", text: `This swap is still in progress (${swap.phase}). Only sweep after the swap finishes or if you are rescuing unused coins.` }))
+              : null,
+            swap.asset === "usdc" || swap.asset === "usdt"
+              ? makeEl("p", { class: "sol-hint", text: `Sweep ${swap.asset.toUpperCase()} first (this also reclaims token account rent back into this address), then sweep SOL.` })
+              : null,
+            makeEl(
+              "div",
+              { class: "sol-form-grid" },
+              makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-sweep-asset", text: "Coin to sweep" }), sweepAssetSel),
+              makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-sweep-to", text: "Destination Solana address" }), sweepToInp)
+            ),
+            makeEl(
+              "div",
+              { class: "sol-btn-row" },
+              makeEl("button", {
+                id: "sol-sweep-dryrun-btn",
+                type: "button",
+                class: "btn ghost sm",
+                disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+                onclick: () => onSweep(false),
+                text: "Check sweep first (nothing is sent)",
+              })
+            ),
+            sweepDrySummary,
+            makeEl(
+              "div",
+              { class: "sol-send-guard" },
+              makeEl("div", { class: "sol-kv-k", text: "Type this exact phrase to send the sweep" }),
+              makeEl("div", { id: "sol-sweep-expected-confirm", class: "sol-confirm-expected", text: sweepExpected || "Enter destination Solana address above" }),
+              makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-sweep-confirm", text: "Type exact confirmation phrase above" }), sweepConfirmInp),
+              makeEl(
+                "div",
+                { class: "sol-btn-row" },
+                makeEl("button", {
+                  id: "sol-sweep-send-btn",
+                  type: "button",
+                  class: "sol-btn-danger",
+                  disabled: ui.busy || isSwapMainnetBlocked(swap) || !sweepConfirmMatched ? true : null,
+                  onclick: () => onSweep(true),
+                  text: "Sweep now",
+                })
+              )
+            )
+          );
+        })()
+      : null;
+
+    const inspectorKeyWarn = swap.hasSolKey
+      ? makeEl(
+          "div",
+          { id: "sol-inspector-key-warn", class: "sol-banner warn", role: "note" },
+          makeEl("div", { class: "sol-banner-title", text: "Backup notice for this Solana swap key" }),
+          makeEl("div", {
+            class: "sol-banner-body",
+            text: `File: sol/${swap.id}.sol.json (${SOL_DATA_FOLDER_SAY}). NOT in your .no1dbackup file. Copy this file and keep your recovery code (offline recovery: desktop/tools/recovery.js sol-passphrase ${swap.id}).`,
           })
-        : null;
+        )
+      : null;
 
     return makeEl(
       "section",
@@ -1657,7 +1946,8 @@
               timelockInp
             )
           : null,
-        ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override" }), feeInp) : null
+        ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-priority-fee", text: "Priority Fee Override (micro-lamports/CU)" }), feeInp) : null,
+        ui.opForm.action !== "claim_noid" ? makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-op-max-priority-fee", text: "Max Fee Cap (micro-lamports/CU, default 100000)" }), maxFeeInp) : null
       ),
       claimNoidNote,
       makeEl("div", { class: "sol-btn-row" }, dryRunBtn),
@@ -1674,7 +1964,9 @@
           makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-live-confirm-text", text: "Type exact confirmation phrase above" }), confirmInp),
           makeEl("div", { class: "sol-btn-row" }, sendBtn)
         )
-      )
+      ),
+      inspectorKeyWarn,
+      sweepSection
     );
   }
 

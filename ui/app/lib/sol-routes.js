@@ -51,6 +51,7 @@ const SOL_POST_ROUTES = Object.freeze([
   "/api/sol/swaps/tick",
   "/api/sol/swaps/status",
   "/api/sol/swaps/action",
+  "/api/sol/swaps/sweep",
 ]);
 
 const ROUTE_ALLOWLISTS = Object.freeze({
@@ -236,6 +237,31 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "fee",
     "ignore_rotation_guard",
     "ignoreRotationGuard",
+  ]),
+  "/api/sol/swaps/sweep": new Set([
+    "id",
+    "to",
+    "asset",
+    "close_ata",
+    "closeAta",
+    "force_sol_with_tokens",
+    "forceSolWithTokens",
+    "send",
+    "typed_confirm",
+    "typedConfirm",
+    "rpc",
+    "rpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
+    "priority_fee",
+    "priorityFee",
+    "max_priority_fee",
+    "maxPriorityFee",
   ]),
 });
 
@@ -750,6 +776,45 @@ function createSolRoutes(opts = {}) {
           maxAttempts: optIntOrNumericStr(pickAlias(body, "max_attempts", "maxAttempts"), "max_attempts"),
           andClose,
           allowNoIntent: optBool(pickAlias(body, "allow_no_intent", "allowNoIntent"), "allow_no_intent"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/sweep": {
+        const id = reqString(body.id, "id");
+        const to = reqString(body.to, "to");
+        const asset = optString(body.asset, "asset") || "sol";
+        const send = optBool(body.send, "send") === true;
+        const typedConfirm = optString(pickAlias(body, "typedConfirm", "typed_confirm"), "typedConfirm");
+
+        const swap = ops.getSwap(id);
+        solOpsModule.assertMainnetFailClosed(swap.profile);
+        if (send) {
+          const expected = ops.expectedSweepConfirmText(swap, { asset, to });
+          if (typeof typedConfirm !== "string" || typedConfirm.trim() !== expected) {
+            throw httpError(400, `typedConfirm is required when send=true (expected: ${expected})`, {
+              code: "CONFIRM_REQUIRED",
+              expectedConfirm: expected,
+            });
+          }
+        }
+
+        const res = await ops.runSolSweep({
+          id,
+          to,
+          asset,
+          send,
+          typedConfirm,
+          closeAta: optBool(pickAlias(body, "close_ata", "closeAta"), "close_ata"),
+          forceSolWithTokens: optBool(pickAlias(body, "force_sol_with_tokens", "forceSolWithTokens"), "force_sol_with_tokens"),
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+          priorityFee: optIntOrNumericStr(pickAlias(body, "priority_fee", "priorityFee"), "priority_fee"),
+          maxPriorityFee: optIntOrNumericStr(pickAlias(body, "max_priority_fee", "maxPriorityFee"), "max_priority_fee"),
         });
         return { status: 200, body: res };
       }

@@ -2434,3 +2434,41 @@ test("17. [Step 4B] Bitcoin Mainnet fail-closed, cross-chain asset refusal, btc_
     );
   }
 });
+
+test("18. v2 Ethereum ERC-20 (USDT/USDC) invites pass crossCheckOrderInvite and fail closed on wrong token/contract/asset", () => {
+  const usdtSpec = ob.resolveOrderSpec("eth", "mainnet", "USDT");
+  const usdcSpec = ob.resolveOrderSpec("eth", "mainnet", "USDC");
+  const ethMain = usdtSpec.netSpec;
+  const mkSettings = (over = {}) => ({
+    ...makeSettings({ role: "bob", profile: "production", chain_id: 1, contract: ethMain.pinnedErc20Contract, amount_micronoid: "100000000", amount_wei: "0", alice_noid: null, alice_eth: null, bob_eth: null }),
+    v: 2,
+    contract_version: 1,
+    eth_asset: "USDT",
+    eth_token: usdtSpec.assetSpec.tokenAddress,
+    eth_token_amount: "25000000",
+    ...over,
+  });
+  const usdtCode = inv.encodeCode(mkSettings(), BOB_ETH);
+  const baseOrder = {
+    side: "buy-noid",
+    chain: "eth",
+    network: "mainnet",
+    asset: "USDT",
+    contract_version: 1,
+    noid_micro: 100_000_000n,
+    quote_units: 25_000_000n,
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BOB_ETH,
+  };
+  assert.deepEqual(ob.crossCheckOrderInvite(usdtCode, baseOrder), { ok: true });
+  const wrongAsset = ob.crossCheckOrderInvite(usdtCode, { ...baseOrder, asset: "USDC" });
+  assert.equal(wrongAsset.ok, false);
+  assert.equal(wrongAsset.code, "INVITE_ASSET_MISMATCH");
+  const usdcCode = inv.encodeCode(mkSettings({ eth_asset: "USDC", eth_token: usdcSpec.assetSpec.tokenAddress }), BOB_ETH);
+  assert.deepEqual(ob.crossCheckOrderInvite(usdcCode, { ...baseOrder, asset: "USDC" }), { ok: true });
+  assert.equal(ob.crossCheckOrderInvite(usdcCode, baseOrder).code, "INVITE_ASSET_MISMATCH");
+  // Wrong amount mismatch
+  assert.equal(ob.crossCheckOrderInvite(usdtCode, { ...baseOrder, quote_units: 26_000_000n }).code, "INVITE_MISMATCH");
+  // Wrong contract_version
+  assert.equal(ob.crossCheckOrderInvite(usdtCode, { ...baseOrder, contract_version: 2 }).code, "INVITE_MISMATCH");
+});

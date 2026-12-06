@@ -699,3 +699,29 @@ test("LOW-1 & LOW-2: sol-rehearsal with omitted rpc fails closed (400) across ch
   assert.equal(okEnc.status, 200);
   assert.equal(okEnc.body.ok, true);
 });
+
+test("0.4.1 safety: POST /api/sol/swaps/sweep enforces allowlist, secret rejection, and typedConfirm gate", async (t) => {
+  const app = await startTestServer(t);
+  const sw = makeSwapFile({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "settled" });
+  fs.writeFileSync(path.join(app.solDir, "sw-route.sol.json"), JSON.stringify(sw), "utf8");
+
+  // Unknown field -> 400
+  const badField = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "sw-route", to: TEST_BOB_SOL, asset: "sol", unknownField: 1 },
+  });
+  assert.equal(badField.status, 400);
+
+  // Secret field -> 400
+  const badSec = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "sw-route", to: TEST_BOB_SOL, asset: "sol", passphrase: "leak" },
+  });
+  assert.equal(badSec.status, 400);
+
+  // send=true without typedConfirm -> 400 CONFIRM_REQUIRED
+  const noConf = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "sw-route", to: TEST_BOB_SOL, asset: "sol", send: true, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+  });
+  assert.equal(noConf.status, 400);
+  assert.equal(noConf.body.code, "CONFIRM_REQUIRED");
+  assert.match(noConf.body.expectedConfirm, /^SWEEP SOL TO /);
+});

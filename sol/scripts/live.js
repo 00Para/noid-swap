@@ -7,7 +7,7 @@
  *   node sol/scripts/live.js <command> [flags]
  *
  * Commands:
- *   keygen, address, balance, status, watch, lock, claim, refund, close, check-program
+ *   keygen, address, balance, status, watch, lock, claim, refund, close, check-program, sweep
  *
  * Safety invariants (enforced in BOTH dry-run and --send; --send is the ONLY thing that broadcasts):
  *   - Dual-RPC consensus (>= 2 distinct endpoints by default) + mandatory `getGenesisHash` chain
@@ -83,6 +83,9 @@ const {
   buildRefundIx,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
+  buildSplCloseAccountIx,
+  buildSplTransferCheckedIx,
+  buildSystemTransferIx,
   computeLockId,
   createSolanaRpcClient,
   decodePubkey,
@@ -116,8 +119,12 @@ const DEFAULT_LOCK_CU_ESTIMATE = 203_000;
 const DEFAULT_REFUND_CU_ESTIMATE = 203_000;
 const DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE = 403_000;
 const DEFAULT_CLOSE_CU_ESTIMATE = 203_000;
+const DEFAULT_SWEEP_SOL_CU = 50_000;
+const DEFAULT_SWEEP_SPL_CU = 100_000;
+const DEFAULT_SWEEP_SPL_CREATE_ATA_CU = 150_000;
 const DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS = 1_000n;
 const DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS = 100_000n;
+const MAX_SWEEP_PRIORITY_FEE_MICRO_LAMPORTS = 10_000_000n;
 const DEFAULT_MAX_SEND_ATTEMPTS = 3;
 const DEFAULT_WATCH_INTERVAL_SECS = 2;
 const DEFAULT_WATCH_TIMEOUT_SECS = 600;
@@ -555,14 +562,21 @@ function validateProgramIdArg(args, env = {}) {
 }
 
 function resolveKeyPathArg(args) {
-  if (args.key !== undefined && args.keyFile !== undefined) {
-    if (path.resolve(args.key) !== path.resolve(args.keyFile)) {
-      throw new UserError("--key and --key-file disagree; provide only --key");
+  const candidates = [];
+  if (args.key !== undefined) candidates.push(["--key", path.resolve(args.key)]);
+  if (args.keyFile !== undefined) candidates.push(["--key-file", path.resolve(args.keyFile)]);
+  if (args.keypair !== undefined) candidates.push(["--keypair", path.resolve(args.keypair)]);
+  for (let i = 1; i < candidates.length; i++) {
+    if (candidates[i][1] !== candidates[0][1]) {
+      throw new UserError(
+        `${candidates[0][0]} and ${candidates[i][0]} disagree; provide only one key file`
+      );
     }
   }
-  const raw = args.key !== undefined ? args.key : args.keyFile;
-  if (!raw) throw new UserError("missing required --key FILE (or pass --key-stdin)");
-  return path.resolve(raw);
+  if (candidates.length === 0) {
+    throw new UserError("missing required --key FILE (or pass --key-stdin)");
+  }
+  return candidates[0][1];
 }
 
 function zeroizeKeypair(kp) {
@@ -830,11 +844,14 @@ async function readStdinKey(ctx) {
  * Resolve signing keypair from either `--key`/`--key-file` OR `--key-stdin` (mutually exclusive).
  */
 async function resolveKeypair(ctx, args, fsMod = nodeFs) {
-  const hasKeyFile = args.key !== undefined || args.keyFile !== undefined;
+  const hasKeyFile =
+    args.key !== undefined || args.keyFile !== undefined || args.keypair !== undefined;
   const hasKeyStdin = Boolean(args.keyStdin);
   if (hasKeyStdin && hasKeyFile) {
+    const label =
+      args.key !== undefined || args.keyFile !== undefined ? "--key/--key-file" : "--keypair";
     throw new UserError(
-      "refusing both --key/--key-file and --key-stdin: provide exactly one key source"
+      `refusing both ${label} and --key-stdin: provide exactly one key source`
     );
   }
   if (hasKeyStdin) {
@@ -1615,7 +1632,12 @@ function resolveDevnetGenesisOverride(cluster, rawGenesisHash, profile = null) {
   return canonical;
 }
 
-function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports, warnings = null } = {}) {
+function buildRpcClient(
+  ctx,
+  args,
+  cluster,
+  { maxPriorityFeeMicroLamports, timeoutMs, warnings = null } = {}
+) {
   let expectedGenesisHash;
   if (args.genesisHash !== undefined) {
     expectedGenesisHash = resolveDevnetGenesisOverride(cluster, args.genesisHash);
@@ -1646,7 +1668,7 @@ function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports, warni
       : maxFee;
 
   try {
-    return createSolanaRpcClient({
+    const clientOpts = {
       endpoints,
       cluster,
       expectedGenesisHash,
@@ -1654,7 +1676,11 @@ function buildRpcClient(ctx, args, cluster, { maxPriorityFeeMicroLamports, warni
       fetchFn: ctx && ctx.fetchFn ? ctx.fetchFn : globalThis.fetch,
       defaultPriorityFeeMicroLamports: defaultFee,
       maxPriorityFeeMicroLamports: maxFee,
-    });
+    };
+    if (timeoutMs !== undefined) {
+      clientOpts.timeoutMs = timeoutMs;
+    }
+    return createSolanaRpcClient(clientOpts);
   } catch (e) {
     throw new UserError(e.message);
   }
@@ -4222,6 +4248,647 @@ async function checkProgram(ctx, args) {
   };
 }
 
+/**
+ * 11. `sweep`: fail-closed wallet sweep for Native SOL (`--asset sol`, default) or allowlisted
+ * SPL Token v1 stablecoins (`--asset usdc|usdt`), dry-run by default (`--send` required to sign
+ * and broadcast).
+ */
+async function sweep(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const cluster = normalizeCluster(args.cluster, env);
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const send = Boolean(args.send);
+  const allowPlainHttp = Boolean(args.allowPlainHttp);
+  const forceSolWithTokens = Boolean(args.forceSolWithTokens);
+
+  if (args.closeAta && args.noCloseAta) {
+    throw new UserError("cannot specify both --close-ata and --no-close-ata");
+  }
+  const closeAta = args.noCloseAta ? false : true;
+
+  // Mainnet dual-RPC & HTTPS transport gates (before any RPC call).
+  if (args.allowSingleRpc && cluster === "mainnet-beta") {
+    throw new UserError(
+      "--allow-single-rpc is forbidden on mainnet-beta: dual-RPC consensus (>= 2 distinct endpoints) is mandatory"
+    );
+  }
+  if (allowPlainHttp && cluster === "mainnet-beta") {
+    throw new UserError(
+      "--allow-plain-http is forbidden on mainnet-beta: https:// RPC endpoints are mandatory"
+    );
+  }
+  if (!(ctx && ctx.rpcClient)) {
+    const endpoints = resolveRpcEndpoints(cluster, args, env);
+    for (const rawEp of endpoints) {
+      let parsedEp;
+      try {
+        parsedEp = new URL(rawEp);
+      } catch {
+        throw new UserError(`invalid RPC URL: ${redactEndpointUrl(rawEp)}`);
+      }
+      if (parsedEp.protocol === "http:") {
+        if (cluster === "mainnet-beta") {
+          throw new UserError(
+            `refusing plain http:// RPC endpoint ${redactEndpointUrl(rawEp)} on mainnet-beta (https:// required)`
+          );
+        }
+        if (!allowPlainHttp) {
+          throw new UserError(
+            `refusing plain http:// RPC endpoint ${redactEndpointUrl(rawEp)} without --allow-plain-http (https:// required)`
+          );
+        }
+      }
+    }
+  }
+
+  // Validate --max-send-attempts / --max-attempts
+  if (args.maxSendAttempts !== undefined && args.maxAttempts !== undefined) {
+    const a = parseSafeUint("--max-send-attempts", args.maxSendAttempts, { min: 1, max: 10 });
+    const b = parseSafeUint("--max-attempts", args.maxAttempts, { min: 1, max: 10 });
+    if (a !== b) {
+      throw new UserError("--max-send-attempts and --max-attempts disagree");
+    }
+  }
+  const maxAttempts = parseSafeUint(
+    args.maxSendAttempts !== undefined ? "--max-send-attempts" : "--max-attempts",
+    args.maxSendAttempts !== undefined
+      ? args.maxSendAttempts
+      : args.maxAttempts !== undefined
+        ? args.maxAttempts
+        : DEFAULT_MAX_SEND_ATTEMPTS,
+    { min: 1, max: 10 }
+  );
+
+  // Validate --confirm-timeout-s / --confirm-timeout-secs
+  if (args.confirmTimeoutS !== undefined && args.confirmTimeoutSecs !== undefined) {
+    const a = parseSafeUint("--confirm-timeout-s", args.confirmTimeoutS, { min: 1, max: 3600 });
+    const b = parseSafeUint("--confirm-timeout-secs", args.confirmTimeoutSecs, {
+      min: 1,
+      max: 3600,
+    });
+    if (a !== b) {
+      throw new UserError("--confirm-timeout-s and --confirm-timeout-secs disagree");
+    }
+  }
+  const confirmTimeoutSecsArg =
+    args.confirmTimeoutS !== undefined ? args.confirmTimeoutS : args.confirmTimeoutSecs;
+  const { confirmTimeoutMs, confirmPollMs } = resolveConfirmTiming(ctx, {
+    confirmTimeoutSecs: confirmTimeoutSecsArg,
+    confirmPollMs: args.confirmPollMs,
+  });
+
+  const timeoutMs =
+    args.timeoutMs !== undefined
+      ? parseSafeUint("--timeout-ms", args.timeoutMs, { min: 1, max: 600_000 })
+      : undefined;
+
+  // Priority fee cap enforcement (default 100_000, caller may raise up to 10_000_000 microLamports/CU).
+  const maxPriorityFee =
+    args.maxPriorityFee !== undefined
+      ? parseU64Arg("--max-priority-fee", args.maxPriorityFee, {
+          min: 0n,
+          max: MAX_SWEEP_PRIORITY_FEE_MICRO_LAMPORTS,
+        })
+      : DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS;
+  let explicitPriorityFee = null;
+  if (args.priorityFee !== undefined) {
+    explicitPriorityFee = parseU64Arg("--priority-fee", args.priorityFee);
+    if (explicitPriorityFee > maxPriorityFee) {
+      throw new UserError(
+        `--priority-fee ${explicitPriorityFee} microLamports/CU exceeds --max-priority-fee cap ${maxPriorityFee}`
+      );
+    }
+  }
+
+  const explicitComputeUnits =
+    args.computeUnits !== undefined
+      ? parseSafeUint("--compute-units", args.computeUnits, {
+          min: 1,
+          max: SOLANA_MAX_COMPUTE_UNITS,
+        })
+      : null;
+
+  // Resolve allowlisted asset & optional --mint cross-check.
+  let assetInfo;
+  if (args.asset !== undefined) {
+    assetInfo = resolveAsset(cluster, args.asset);
+    if (args.mint !== undefined) {
+      const mintBuf = parsePubkeyArg("--mint", args.mint);
+      if (!mintBuf.equals(assetInfo.mint)) {
+        throw new UserError(
+          `--mint ${encodePubkey(mintBuf)} does not match allowlisted ${assetInfo.symbol} mint ${assetInfo.mintB58} on ${cluster}`
+        );
+      }
+    }
+  } else if (args.mint !== undefined) {
+    const mintBuf = parsePubkeyArg("--mint", args.mint);
+    assetInfo = lookupAssetByMint(cluster, mintBuf);
+    if (!assetInfo) {
+      throw new UserError(
+        `--mint ${encodePubkey(mintBuf)} is not allowlisted on ${cluster} (only pinned cluster SPL Token v1 mints are permitted)`
+      );
+    }
+  } else {
+    assetInfo = resolveAsset(cluster, "sol");
+  }
+
+  // Validate --to: canonical Base58 32-byte pubkey, not reserved/SystemProgram, strictly on Ed25519 curve.
+  const toBuf = parsePubkeyArg("--to", need(args, "to"));
+  const toB58 = encodePubkey(toBuf);
+  if (isReservedPartyPubkey(toBuf)) {
+    throw new UserError(
+      `refusing reserved Solana system/program/mint address as --to destination: ${toB58}`
+    );
+  }
+  if (!isOnEd25519Curve(toBuf)) {
+    throw new UserError(
+      `refusing off-curve --to pubkey ${toB58}: PDAs and off-curve program addresses cannot sign and would permanently strand swept funds`
+    );
+  }
+
+  const { kp: fromKp } = await resolveKeypair(ctx, args, fsMod);
+  try {
+    const fromBuf = fromKp.publicKey32;
+    const fromB58 = encodePubkey(fromBuf);
+
+    if (fromBuf.equals(toBuf)) {
+      throw new UserError(
+        `refusing self-sweep: --to (${toB58}) must not equal signer address (${fromB58})`
+      );
+    }
+
+    const client = buildRpcClient(ctx, args, cluster, {
+      maxPriorityFeeMicroLamports: maxPriorityFee,
+      timeoutMs,
+      warnings,
+    });
+    const sleepFn = (ctx && ctx.sleepFn) || defaultSleep;
+
+    // -------------------- NATIVE SOL SWEEP --------------------
+    if (assetInfo.isNative) {
+      const [fromSol, destSol, destAcctInfo, rentProfile] = await Promise.all([
+        client.getBalance(fromB58, { commitment }),
+        client.getBalance(toB58, { commitment }),
+        client.getAccountInfo(toB58, { commitment }),
+        getClusterRentProfile(client, { commitment }),
+      ]);
+
+      const assertPlainSystemDest = (info) => {
+        if (info === null) return;
+        if (info.executable) {
+          throw new UserError(`refusing executable program account ${toB58} as sweep destination`);
+        }
+        const sysOwner = encodePubkey(SYSTEM_PROGRAM_ID);
+        if (info.owner && info.owner !== sysOwner) {
+          throw new UserError(
+            `refusing non-System program-owned account ${toB58} (owner ${info.owner}) as sweep destination`
+          );
+        }
+        if (info.data && info.data.length > 0) {
+          throw new UserError(
+            `refusing data-bearing account ${toB58} (${info.data.length} bytes) as sweep destination`
+          );
+        }
+      };
+      assertPlainSystemDest(destAcctInfo);
+
+      if (forceSolWithTokens) {
+        warnings.push(
+          "WARNING [--force-sol-with-tokens]: skipping SPL token balance guard before SOL sweep"
+        );
+      } else {
+        const splAssets = Object.values(CLUSTER_ASSETS[cluster]).filter((a) => !a.isNative);
+        const ataStates = await Promise.all(
+          splAssets.map(async (splAsset) => {
+            const { pubkey: ataBuf } = findAssociatedTokenAddressSync(fromBuf, splAsset.mint);
+            const taState = await client.getSplAccountState(encodePubkey(ataBuf), { commitment });
+            return { splAsset, taState };
+          })
+        );
+        const nonZero = ataStates.filter(({ taState }) => taState !== null && taState.amount > 0n);
+        if (nonZero.length > 0) {
+          const details = nonZero
+            .map(
+              ({ splAsset, taState }) =>
+                `${splAsset.symbol} (${formatUnits(taState.amount, splAsset.decimals)}, ${taState.amount} units)`
+            )
+            .join(", ");
+          throw new UserError(
+            `refusing SOL sweep while wallet still holds SPL tokens (${details}): sweep USDC/USDT first before sweeping SOL (SOL is required to pay SPL transfer fees), or pass --force-sol-with-tokens to override`
+          );
+        }
+      }
+
+      const computeUnits =
+        explicitComputeUnits !== null ? explicitComputeUnits : DEFAULT_SWEEP_SOL_CU;
+      const feeChoice = await resolveInitialPriorityFee(
+        client,
+        explicitPriorityFee,
+        maxPriorityFee,
+        [fromB58, toB58]
+      );
+
+      const balanceLamports = fromSol.lamports;
+      const destBalanceLamports = destSol.lamports;
+
+      const computeSolAmounts = (priorityFeeMicroLamports) => {
+        const feeLamports = estimateTxFeeLamports(computeUnits, priorityFeeMicroLamports, 1);
+        const sweepLamports = balanceLamports - feeLamports;
+        if (sweepLamports <= 0n) {
+          throw new UserError(
+            `insufficient SOL balance to sweep: have ${balanceLamports} lamports, tx fee requires ${feeLamports} lamports`
+          );
+        }
+        if (destBalanceLamports === 0n && sweepLamports < rentProfile.zeroByteRent) {
+          throw new UserError(
+            `SOL sweep amount (${sweepLamports} lamports) is below rent-exemption minimum ${rentProfile.zeroByteRent} lamports for zero-balance destination ${toB58}`
+          );
+        }
+        if (sweepLamports < rentProfile.zeroByteRent) {
+          throw new UserError(
+            `SOL balance after fee (${sweepLamports} lamports) is below rent-exemption minimum ${rentProfile.zeroByteRent} lamports (Solana validate_fee_payer requires balance - fee >= rent)`
+          );
+        }
+        if (destBalanceLamports + sweepLamports < rentProfile.zeroByteRent) {
+          throw new UserError(
+            `destination post-sweep SOL balance (${destBalanceLamports + sweepLamports} lamports) would be below rent-exemption minimum ${rentProfile.zeroByteRent} lamports`
+          );
+        }
+        return { feeLamports, sweepLamports };
+      };
+
+      let lastComputed = computeSolAmounts(feeChoice.microLamports);
+
+      const exec = await executeSignedTransaction(ctx, {
+        client,
+        send,
+        feePayer: fromBuf,
+        signers: [fromKp],
+        initialPriorityFee: feeChoice.microLamports,
+        maxPriorityFee,
+        maxAttempts,
+        confirmCommitment: commitment,
+        confirmTimeoutMs,
+        confirmPollMs,
+        buildInstructions: ({ priorityFeeMicroLamports }) => {
+          lastComputed = computeSolAmounts(priorityFeeMicroLamports);
+          return [
+            buildSetComputeUnitLimitIx(computeUnits),
+            buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+            buildSystemTransferIx({
+              fromPubkey: fromBuf,
+              toPubkey: toBuf,
+              lamports: lastComputed.sweepLamports,
+            }),
+          ];
+        },
+        checkSettledOnRetry: async () => {
+          const curConfirmed = await client.getBalance(fromB58, { commitment: "confirmed" });
+          if (curConfirmed.lamports !== 0n) {
+            return { settled: false };
+          }
+          if (commitment !== "finalized") {
+            return { settled: true, commitment: "confirmed" };
+          }
+          const graceMs = Math.min(confirmTimeoutMs || 15_000, 15_000);
+          const pollInterval =
+            confirmPollMs !== undefined ? confirmPollMs : DEFAULT_CONFIRM_POLL_MS;
+          const deadline = Date.now() + graceMs;
+          while (true) {
+            try {
+              const curFinal = await client.getBalance(fromB58, { commitment: "finalized" });
+              if (curFinal.lamports === 0n) {
+                return { settled: true, commitment: "finalized" };
+              }
+            } catch (e) {
+              if (e instanceof UserError) throw e;
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              return { settled: true, commitment: "confirmed" };
+            }
+            await sleepFn(Math.min(pollInterval, remaining));
+          }
+        },
+      });
+
+      const out = {
+        ok: true,
+        command: "sweep",
+        dryRun: exec.dryRun,
+        cluster,
+        asset: "sol",
+        from: fromB58,
+        to: toB58,
+        balanceLamports: balanceLamports.toString(),
+        sweepLamports: lastComputed.sweepLamports.toString(),
+        feeLamports: lastComputed.feeLamports.toString(),
+        destinationBalanceLamports: destBalanceLamports.toString(),
+        computeUnits,
+        priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+        maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+        priorityFeeSource: feeChoice.source,
+        simulated: Boolean(exec.simulation && exec.simulation.ok),
+        sent: exec.sent,
+        confirmed: exec.confirmed,
+        signature: exec.signature,
+        simulation: exec.simulation,
+        attempts: exec.attempts,
+        warnings,
+      };
+      if (exec.settledViaStateCheck) {
+        out.settledViaStateCheck = true;
+        out.confirmationCommitment = exec.confirmationCommitment;
+      }
+      return out;
+    }
+
+    // -------------------- SPL TOKEN v1 SWEEP (USDC / USDT) --------------------
+    const { pubkey: sourceAtaBuf } = findAssociatedTokenAddressSync(fromBuf, assetInfo.mint);
+    const sourceAtaB58 = encodePubkey(sourceAtaBuf);
+    const { pubkey: destAtaBuf } = findAssociatedTokenAddressSync(toBuf, assetInfo.mint);
+    const destAtaB58 = encodePubkey(destAtaBuf);
+
+    const [fromSol, destAcctInfo, mintState, sourceTaState, destTaState, rentProfile] =
+      await Promise.all([
+        client.getBalance(fromB58, { commitment }),
+        client.getAccountInfo(toB58, { commitment }),
+        client.getSplMintState(assetInfo.mintB58, { commitment }),
+        client.getSplAccountState(sourceAtaB58, { commitment }),
+        client.getSplAccountState(destAtaB58, { commitment }),
+        getClusterRentProfile(client, { commitment }),
+      ]);
+
+    if (destAcctInfo !== null) {
+      if (destAcctInfo.executable) {
+        throw new UserError(`refusing executable program account ${toB58} as sweep destination`);
+      }
+      const sysOwner = encodePubkey(SYSTEM_PROGRAM_ID);
+      if (destAcctInfo.owner && destAcctInfo.owner !== sysOwner) {
+        throw new UserError(
+          `refusing non-System program-owned account ${toB58} (owner ${destAcctInfo.owner}) as sweep destination`
+        );
+      }
+      if (destAcctInfo.data && destAcctInfo.data.length > 0) {
+        throw new UserError(
+          `refusing data-bearing account ${toB58} (${destAcctInfo.data.length} bytes) as sweep destination`
+        );
+      }
+    }
+
+    if (mintState === null || !mintState.isInitialized) {
+      throw new UserError(`SPL mint ${assetInfo.mintB58} does not exist or is uninitialized`);
+    }
+    if (mintState.decimals !== assetInfo.decimals) {
+      throw new UserError(
+        `SPL mint ${assetInfo.mintB58} decimals mismatch: expected ${assetInfo.decimals}, got ${mintState.decimals}`
+      );
+    }
+    let stablecoinIssuerFreezeRisk = false;
+    let mintFreezeAuthority = null;
+    if (mintState.hasFreezeAuthority) {
+      stablecoinIssuerFreezeRisk = true;
+      mintFreezeAuthority = mintState.freezeAuthorityB58;
+      warnings.push(
+        `WARNING [stablecoinIssuerFreezeRisk]: ${assetInfo.symbol} mint ${assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+      );
+    }
+
+    if (sourceTaState === null) {
+      throw new UserError(`source ${assetInfo.symbol} ATA ${sourceAtaB58} does not exist`);
+    }
+    if (sourceTaState.isFrozen) {
+      throw new UserError(
+        `refusing sweep: source ${assetInfo.symbol} ATA ${sourceAtaB58} is FROZEN`
+      );
+    }
+    if (sourceTaState.state !== SplAccountState.Initialized) {
+      throw new UserError(
+        `refusing sweep: source ${assetInfo.symbol} ATA ${sourceAtaB58} state is ${sourceTaState.stateName}, expected Initialized`
+      );
+    }
+    if (!sourceTaState.mint.equals(assetInfo.mint)) {
+      throw new UserError(
+        `source ATA ${sourceAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(sourceTaState.mint)}`
+      );
+    }
+    if (!sourceTaState.owner.equals(fromBuf)) {
+      throw new UserError(
+        `source ATA ${sourceAtaB58} owner mismatch: expected ${fromB58}, got ${encodePubkey(sourceTaState.owner)}`
+      );
+    }
+    if (sourceTaState.amount <= 0n) {
+      throw new UserError(
+        `source ${assetInfo.symbol} ATA ${sourceAtaB58} has zero balance (nothing to sweep)`
+      );
+    }
+    if (
+      closeAta &&
+      sourceTaState.closeAuthority !== null &&
+      !sourceTaState.closeAuthority.equals(fromBuf)
+    ) {
+      throw new UserError(
+        `cannot close source ATA ${sourceAtaB58}: closeAuthority is ${encodePubkey(sourceTaState.closeAuthority)}, not signer ${fromB58} (pass --no-close-ata to transfer without closing)`
+      );
+    }
+
+    let createsDestinationAta = false;
+    let createAtaIx = null;
+    if (destTaState !== null) {
+      if (destTaState.isFrozen) {
+        throw new UserError(
+          `refusing sweep: destination ${assetInfo.symbol} ATA ${destAtaB58} is FROZEN`
+        );
+      }
+      if (destTaState.state !== SplAccountState.Initialized) {
+        throw new UserError(
+          `refusing sweep: destination ${assetInfo.symbol} ATA ${destAtaB58} state is ${destTaState.stateName}, expected Initialized`
+        );
+      }
+      if (!destTaState.mint.equals(assetInfo.mint)) {
+        throw new UserError(
+          `destination ATA ${destAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(destTaState.mint)}`
+        );
+      }
+      if (!destTaState.owner.equals(toBuf)) {
+        throw new UserError(
+          `destination ATA ${destAtaB58} owner mismatch: expected ${toB58}, got ${encodePubkey(destTaState.owner)}`
+        );
+      }
+    } else {
+      createsDestinationAta = true;
+      createAtaIx = buildCreateAtaIdempotentIx({
+        payer: fromBuf,
+        owner: toBuf,
+        mint: assetInfo.mint,
+      });
+      if (!createAtaIx.ata.equals(destAtaBuf)) {
+        throw new UserError("internal error: derived destination ATA mismatch");
+      }
+    }
+
+    const computeUnits =
+      explicitComputeUnits !== null
+        ? explicitComputeUnits
+        : createsDestinationAta
+          ? DEFAULT_SWEEP_SPL_CREATE_ATA_CU
+          : DEFAULT_SWEEP_SPL_CU;
+
+    const feeChoice = await resolveInitialPriorityFee(
+      client,
+      explicitPriorityFee,
+      maxPriorityFee,
+      [sourceAtaB58, destAtaB58, assetInfo.mintB58]
+    );
+
+    const solBalanceLamports = fromSol.lamports;
+    const reclaimedRentLamports = closeAta ? sourceTaState.lamports : 0n;
+    const upfrontAtaRent = createsDestinationAta ? rentProfile.ataRent : 0n;
+
+    const checkSplSolSufficiency = (priorityFeeMicroLamports) => {
+      const feeLamports = estimateTxFeeLamports(computeUnits, priorityFeeMicroLamports, 1);
+      const requiredUpfront = feeLamports + upfrontAtaRent;
+      if (solBalanceLamports < requiredUpfront) {
+        throw new UserError(
+          `insufficient SOL balance for ${assetInfo.symbol} sweep: have ${solBalanceLamports} lamports, need at least ${requiredUpfront} (fee ${feeLamports}${createsDestinationAta ? ` + destination ATA rent ${upfrontAtaRent}` : ""})`
+        );
+      }
+      const afterFee = solBalanceLamports - feeLamports;
+      if (afterFee !== 0n && afterFee < rentProfile.zeroByteRent) {
+        throw new UserError(
+          `signer post-fee SOL balance (${afterFee} lamports) is below rent-exemption minimum ${rentProfile.zeroByteRent} lamports (Solana validate_fee_payer would reject the transaction)`
+        );
+      }
+      const postTxSol = solBalanceLamports - requiredUpfront + reclaimedRentLamports;
+      if (postTxSol !== 0n && postTxSol < rentProfile.zeroByteRent) {
+        throw new UserError(
+          `signer post-tx SOL balance (${postTxSol} lamports) is below rent-exemption minimum ${rentProfile.zeroByteRent} lamports (Solana rent-exemption check would reject the transaction)`
+        );
+      }
+      return feeLamports;
+    };
+
+    let lastFeeLamports = checkSplSolSufficiency(feeChoice.microLamports);
+
+    const transferIx = buildSplTransferCheckedIx({
+      sourceTa: sourceAtaBuf,
+      mint: assetInfo.mint,
+      destinationTa: destAtaBuf,
+      owner: fromBuf,
+      amount: sourceTaState.amount,
+      decimals: assetInfo.decimals,
+    });
+    const closeSourceAtaIx = closeAta
+      ? buildSplCloseAccountIx({
+          account: sourceAtaBuf,
+          destination: fromBuf,
+          owner: fromBuf,
+        })
+      : null;
+
+    const exec = await executeSignedTransaction(ctx, {
+      client,
+      send,
+      feePayer: fromBuf,
+      signers: [fromKp],
+      initialPriorityFee: feeChoice.microLamports,
+      maxPriorityFee,
+      maxAttempts,
+      confirmCommitment: commitment,
+      confirmTimeoutMs,
+      confirmPollMs,
+      buildInstructions: ({ priorityFeeMicroLamports }) => {
+        lastFeeLamports = checkSplSolSufficiency(priorityFeeMicroLamports);
+        const instructions = [
+          buildSetComputeUnitLimitIx(computeUnits),
+          buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
+        ];
+        if (createAtaIx) instructions.push(createAtaIx);
+        instructions.push(transferIx);
+        if (closeSourceAtaIx) instructions.push(closeSourceAtaIx);
+        return instructions;
+      },
+      checkSettledOnRetry: async () => {
+        const isSettledState = (ta) => (closeAta ? ta === null : ta !== null && ta.amount === 0n);
+        const curConfirmed = await client.getSplAccountState(sourceAtaB58, {
+          commitment: "confirmed",
+        });
+        if (!isSettledState(curConfirmed)) {
+          return { settled: false };
+        }
+        if (commitment !== "finalized") {
+          return { settled: true, commitment: "confirmed" };
+        }
+        const graceMs = Math.min(confirmTimeoutMs || 15_000, 15_000);
+        const pollInterval =
+          confirmPollMs !== undefined ? confirmPollMs : DEFAULT_CONFIRM_POLL_MS;
+        const deadline = Date.now() + graceMs;
+        while (true) {
+          try {
+            const curFinal = await client.getSplAccountState(sourceAtaB58, {
+              commitment: "finalized",
+            });
+            if (isSettledState(curFinal)) {
+              return { settled: true, commitment: "finalized" };
+            }
+          } catch (e) {
+            if (e instanceof UserError) throw e;
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            return { settled: true, commitment: "confirmed" };
+          }
+          await sleepFn(Math.min(pollInterval, remaining));
+        }
+      },
+    });
+
+    const out = {
+      ok: true,
+      command: "sweep",
+      dryRun: exec.dryRun,
+      cluster,
+      asset: assetInfo.asset,
+      symbol: assetInfo.symbol,
+      mint: assetInfo.mintB58,
+      decimals: assetInfo.decimals,
+      from: fromB58,
+      to: toB58,
+      sourceAta: sourceAtaB58,
+      destinationAta: destAtaB58,
+      amountUnits: sourceTaState.amount.toString(),
+      amount: formatUnits(sourceTaState.amount, assetInfo.decimals),
+      createsDestinationAta,
+      closesSourceAta: closeAta,
+      reclaimedRentLamports: reclaimedRentLamports.toString(),
+      feeLamports: lastFeeLamports.toString(),
+      solBalanceLamports: solBalanceLamports.toString(),
+      computeUnits,
+      priorityFeeMicroLamports: exec.priorityFeeMicroLamports,
+      maxPriorityFeeMicroLamports: maxPriorityFee.toString(),
+      priorityFeeSource: feeChoice.source,
+      simulated: Boolean(exec.simulation && exec.simulation.ok),
+      sent: exec.sent,
+      confirmed: exec.confirmed,
+      signature: exec.signature,
+      simulation: exec.simulation,
+      attempts: exec.attempts,
+      stablecoinIssuerFreezeRisk,
+      mintFreezeAuthority,
+      warnings,
+    };
+    if (exec.settledViaStateCheck) {
+      out.settledViaStateCheck = true;
+      out.confirmationCommitment = exec.confirmationCommitment;
+    }
+    return out;
+  } finally {
+    zeroizeKeypair(fromKp);
+  }
+}
+
 // ------------------------------------------------------------------ CLI Parsing & Dispatch
 
 const RPC_FLAGS = {
@@ -4353,6 +5020,28 @@ const SPECS = nullProtoMap({
   "check-program": Object.freeze({
     flags: nullProtoMap({ ...RPC_FLAGS, "program-id": "v" }),
   }),
+  sweep: Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      ...TX_SEND_FLAGS,
+      "allow-plain-http": "b",
+      to: "v",
+      asset: "v",
+      mint: "v",
+      "close-ata": "b",
+      "no-close-ata": "b",
+      "force-sol-with-tokens": "b",
+      "compute-units": "v",
+      key: "v",
+      "key-file": "v",
+      keypair: "v",
+      "key-stdin": "b",
+      json: "b",
+      "timeout-ms": "v",
+      "confirm-timeout-s": "v",
+      "max-send-attempts": "v",
+    }),
+  }),
 });
 
 const COMMANDS = nullProtoMap({
@@ -4366,6 +5055,7 @@ const COMMANDS = nullProtoMap({
   refund,
   close,
   "check-program": checkProgram,
+  sweep,
 });
 
 const camel = (s) => s.replace(/-([a-z0-9])/g, (_, c) => c.toUpperCase());
@@ -4388,6 +5078,7 @@ function formatHelp() {
     "  refund          Simulate non-broadcastable dry-run or (--send) broadcast Refund (optional --and-close)",
     "  close           Simulate non-broadcastable dry-run or (--send) broadcast Close to reclaim escrow_pda rent",
     "  check-program   Verify dual-RPC cluster genesis hash and HTLC program immutability",
+    "  sweep           Fail-closed sweep of Native SOL or allowlisted SPL USDC/USDT to an Ed25519 --to address",
     "",
     "Common flags:",
     "  --swap FILE                     Bind read-only to a swap-cli Solana swap file (never modified)",
@@ -4410,7 +5101,7 @@ function formatHelp() {
   ].join("\n");
 }
 
-function assertNotForbiddenFlag(rawName) {
+function assertNotForbiddenFlag(rawName, command = null) {
   if (/^(secret|preimage|revealed-secret|s|x)$/.test(rawName)) {
     throw new UserError(
       "the swap secret is never accepted on the command line (argv leaks via ps/history): use --secret-file FILE or pipe it on non-TTY stdin"
@@ -4421,7 +5112,7 @@ function assertNotForbiddenFlag(rawName) {
       `--${rawName} is forbidden (audit INFO-1): durable nonces must NEVER be used for HTLC transactions; always use a fresh getLatestBlockhash`
     );
   }
-  if (rawName === "mint" || rawName === "token-program") {
+  if (rawName === "token-program" || (rawName === "mint" && command !== "sweep")) {
     throw new UserError(
       `--${rawName} is forbidden: arbitrary mints and custom token programs (including Token-2022) are rejected; use --asset sol|usdt|usdc`
     );
@@ -4437,15 +5128,16 @@ function parseArgs(argv) {
   }
 
   // Scan ALL tokens for forbidden secret/nonce/mint flags first so they fail closed regardless of position.
+  const rawCommand = typeof argv[0] === "string" ? argv[0] : null;
   for (const tok of argv) {
     if (typeof tok !== "string") continue;
     if (tok.startsWith("--")) {
       const body = tok.slice(2);
       const eq = body.indexOf("=");
       const name = (eq >= 0 ? body.slice(0, eq) : body).toLowerCase();
-      assertNotForbiddenFlag(name);
+      assertNotForbiddenFlag(name, rawCommand);
     } else if (/^-[sx](=|$)/i.test(tok)) {
-      assertNotForbiddenFlag(tok.slice(1, 2).toLowerCase());
+      assertNotForbiddenFlag(tok.slice(1, 2).toLowerCase(), rawCommand);
     }
   }
 
@@ -4475,7 +5167,7 @@ function parseArgs(argv) {
       const eq = body.indexOf("=");
       const name = eq >= 0 ? body.slice(0, eq) : body;
       const inlineVal = eq >= 0 ? body.slice(eq + 1) : undefined;
-      assertNotForbiddenFlag(name.toLowerCase());
+      assertNotForbiddenFlag(name.toLowerCase(), command);
 
       if (!Object.prototype.hasOwnProperty.call(spec.flags, name)) {
         throw new UserError(`unknown flag --${scrubSensitiveToken(name)} for "${command}"`);
@@ -4591,6 +5283,7 @@ module.exports = {
   refund,
   close,
   checkProgram,
+  sweep,
 
   // Guards & helpers
   UserError,
@@ -4627,10 +5320,14 @@ module.exports = {
   DEFAULT_REFUND_CU_ESTIMATE,
   DEFAULT_REFUND_AND_CLOSE_CU_ESTIMATE,
   DEFAULT_CLOSE_CU_ESTIMATE,
+  DEFAULT_SWEEP_SOL_CU,
+  DEFAULT_SWEEP_SPL_CU,
+  DEFAULT_SWEEP_SPL_CREATE_ATA_CU,
   MIN_CLAIM_COMPUTE_UNITS,
   SOLANA_MAX_COMPUTE_UNITS,
   DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS,
   DEFAULT_MAX_PRIORITY_FEE_MICRO_LAMPORTS,
+  MAX_SWEEP_PRIORITY_FEE_MICRO_LAMPORTS,
   DEFAULT_MAX_SEND_ATTEMPTS,
   DEFAULT_WATCH_MAX_CONSECUTIVE_ERRORS,
   ATA_RENT_LAMPORTS,
