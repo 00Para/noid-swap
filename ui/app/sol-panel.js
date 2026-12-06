@@ -59,6 +59,8 @@
       rpc2: "",
       noidRpc: "",
       noidRpc2: "",
+      noidRpc2IsRemote: false,
+      solRpc2IsRemote: false,
       allowSingleRpc: true,
       allowPlainHttp: false,
     },
@@ -116,6 +118,32 @@
       filename: "",
       text: "",
     },
+    depositPlan: {
+      swapId: "",
+      loading: false,
+      plan: null,
+      error: "",
+    },
+    autopilot: {
+      swapId: "",
+      loading: false,
+      data: null,
+      error: "",
+    },
+    autopilotReqSeq: 0,
+    autopilotForm: {
+      swapId: "",
+      open: false,
+      statements: {},
+      typedAmount: "",
+      autoSweep: false,
+      sweepTo: "",
+    },
+    backupBox: {
+      swapId: "",
+      kind: "",
+      text: "",
+    },
   };
 
   const NEXT_KIND_TO_ACTION = {
@@ -156,7 +184,7 @@
 
   const SOL_DATA_FOLDER_SAY = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
   const SOL_KEY_BACKUP_SAY =
-    "Back up this swap's Solana key file (sol/<swap>.sol.json) from your app data folder — it is NOT included in your backup file (.no1dbackup) and is needed for offline recovery.";
+    "Save an encrypted Solana backup (.no1dbackup) right from the swap screen once created. This swap's Solana key file (sol/<swap>.sol.json) is NOT included in your backup file (.no1dbackup) for Ethereum swaps and is needed for offline recovery.";
 
   function byId(id) {
     return typeof document !== "undefined" ? document.getElementById(id) : null;
@@ -240,7 +268,13 @@
   }
 
   function isSwapMainnetBlocked(swap) {
-    if (!swap || swap.profile !== "sol-mainnet") return false;
+    if (!swap) return false;
+    const isMainnet =
+      swap.profile === "sol-mainnet" ||
+      swap.network === "mainnet" ||
+      swap.cluster === "mainnet-beta" ||
+      swap.cluster === "mainnet";
+    if (!isMainnet) return false;
     if (!ui.capabilities) return true;
     return ui.capabilities.mainnetBlocked !== false;
   }
@@ -400,9 +434,91 @@
     ui.v3Box.summary = summaryParts.join(" | ");
   }
 
+  function isSwapTerminal(swap) {
+    if (!swap) return false;
+    if (swap.isTerminal === true) return true;
+    const p = String(swap.phase || "").toLowerCase();
+    return p === "settled" || p === "done" || p === "refunded" || p === "aborted" || p === "lost";
+  }
+
+  function isSwapAutopilotArmed(swap) {
+    if (!swap || !swap.id || !ui.autopilot || ui.autopilot.swapId !== swap.id) return false;
+    const ap = ui.autopilot.data;
+    return Boolean(ap && ap.armed === true && ap.valid !== false);
+  }
+
+  function resetPerSwapState(nextSwapId) {
+    const id = typeof nextSwapId === "string" ? nextSwapId : "";
+    ui.autopilotReqSeq = (ui.autopilotReqSeq || 0) + 1;
+    ui.opForm.typedConfirm = "";
+    ui.opForm.tickLockId = "";
+    ui.reviewKey = "";
+    ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
+    ui.bundleExport = { swapId: "", filename: "", text: "" };
+    ui.depositPlan = { swapId: id, loading: false, plan: null, error: "" };
+    ui.autopilot = { swapId: id, loading: false, data: null, error: "" };
+    ui.autopilotForm = { swapId: id, open: false, statements: {}, typedAmount: "", autoSweep: false, sweepTo: "" };
+    ui.backupBox = { swapId: id, kind: "", text: "" };
+  }
+
+  function interpretBackupStatus(res, label) {
+    const st = res && typeof res.status === "string" ? res.status.trim().toLowerCase() : "";
+    const detail = res && typeof res.error === "string" && res.error.trim() ? res.error.trim() : "";
+    if (st === "saved") {
+      return { kind: "ok", text: label === "offer backup" ? "Encrypted offer backup saved." : "Encrypted backup saved." };
+    }
+    if (st === "cancelled") {
+      return { kind: "warn", text: label === "offer backup" ? "Offer backup cancelled." : "Backup cancelled." };
+    }
+    if (st === "busy") {
+      return { kind: "warn", text: "Another backup save is already open. Finish it and try again." };
+    }
+    if (st === "refused") {
+      return { kind: "danger", text: detail || `Refused to save ${label} — check that signing is unlocked.` };
+    }
+    if (st === "cannot_write") {
+      return { kind: "danger", text: detail || `Could not write ${label} to the chosen location.` };
+    }
+    return { kind: "danger", text: detail || `Could not save ${label}.` };
+  }
+
+  async function loadSwapAutopilot(id) {
+    const seq = (ui.autopilotReqSeq = (ui.autopilotReqSeq || 0) + 1);
+    if (!id) {
+      ui.autopilot = { swapId: "", loading: false, data: null, error: "" };
+      return;
+    }
+    const prevData = ui.autopilot.swapId === id ? ui.autopilot.data : null;
+    ui.autopilot = { swapId: id, loading: true, data: prevData, error: "" };
+    try {
+      const res = await apiJson("GET", `/api/sol/swaps/${encodeURIComponent(id)}/autopilot`);
+      if (ui.selectedSwapId !== id || ui.autopilotReqSeq !== seq) return;
+      ui.autopilot = {
+        swapId: id,
+        loading: false,
+        data: res && res.autopilot && typeof res.autopilot === "object" ? res.autopilot : null,
+        error: "",
+      };
+    } catch (e) {
+      if (ui.selectedSwapId !== id || ui.autopilotReqSeq !== seq) return;
+      const st = e && typeof e.status === "number" ? e.status : 0;
+      if (st === 404 || st === 405 || st === 503) {
+        ui.autopilot = { swapId: id, loading: false, data: null, error: "" };
+      } else {
+        ui.autopilot = {
+          swapId: id,
+          loading: false,
+          data: null,
+          error: (e && e.message) || "Could not load Solana autopilot status.",
+        };
+      }
+    }
+  }
+
   async function loadSwapDetail(id) {
     if (!id) {
       ui.selectedSwap = null;
+      resetPerSwapState("");
       return;
     }
     const detail = await apiJson("GET", `/api/sol/swaps/${encodeURIComponent(id)}`);
@@ -414,6 +530,9 @@
         ? ui.swaps.map((s) => (s && s.id === detail.swap.id ? detail.swap : s))
         : [detail.swap, ...ui.swaps];
       syncActionFromNext(detail.swap);
+    }
+    if (ui.selectedSwapId === id) {
+      await loadSwapAutopilot(id);
     }
   }
 
@@ -428,6 +547,9 @@
       }
       if (!ui.config.noidRpc2.trim() && typeof s.noid_rpc2 === "string" && s.noid_rpc2.trim()) {
         ui.config.noidRpc2 = s.noid_rpc2.trim();
+      }
+      if (s.noid_rpc2_remote === true) {
+        ui.config.noidRpc2IsRemote = true;
       }
     } catch {
       /* standalone mode or test router without /api/settings */
@@ -462,12 +584,13 @@
         }
       }
       if (ui.selectedSwapId !== prevSelectedId) {
-        ui.opForm.tickLockId = "";
-        ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
-        ui.bundleExport = { swapId: "", filename: "", text: "" };
+        resetPerSwapState(ui.selectedSwapId || "");
       }
       if (ui.selectedSwap) {
         syncActionFromNext(ui.selectedSwap);
+      }
+      if (ui.selectedSwapId) {
+        await loadSwapAutopilot(ui.selectedSwapId);
       }
     } catch (e) {
       setNotice("danger", e && e.message ? e.message : "Could not load Solana state.");
@@ -663,11 +786,13 @@
       };
       const res = await apiJson("POST", "/api/sol/swaps/create", body);
       ui.createForm.bundleText = "";
-      ui.opForm.tickLockId = "";
       if (res && res.swap && res.swap.id) {
         ui.selectedSwapId = res.swap.id;
         ui.selectedSwap = res.swap;
+        resetPerSwapState(res.swap.id);
         syncActionFromNext(res.swap);
+      } else {
+        ui.opForm.tickLockId = "";
       }
       ui.activeTab = "swaps";
       setNotice("ok", `Created Solana swap ${res && res.swap ? res.swap.id : body.id}.`);
@@ -680,6 +805,7 @@
       if (ui.selectedSwapId) {
         const latest = ui.swaps.find((s) => s && s.id === ui.selectedSwapId);
         if (latest) ui.selectedSwap = latest;
+        await loadSwapAutopilot(ui.selectedSwapId);
       }
     });
   }
@@ -824,6 +950,215 @@
     });
   }
 
+  async function onCheckDepositPlan() {
+    const swap = ui.selectedSwap;
+    if (!swap || isSwapTerminal(swap)) return;
+    if (isSwapMainnetBlocked(swap)) {
+      const msg = "Mainnet is fail-closed: deposit & rent check is disabled.";
+      ui.depositPlan = { swapId: swap.id, loading: false, plan: null, error: msg };
+      setNotice("danger", msg);
+      render();
+      return;
+    }
+    if (!ui.config.rpc.trim()) {
+      const msg = "Solana RPC URL is required to check deposit & rent readiness. Configure it in Settings & RPCs.";
+      ui.depositPlan = { swapId: swap.id, loading: false, plan: null, error: msg };
+      setNotice("warn", msg);
+      render();
+      return;
+    }
+    const reqSwapId = swap.id;
+    await runBusy(async () => {
+      ui.depositPlan = {
+        swapId: reqSwapId,
+        loading: true,
+        plan: ui.depositPlan.swapId === reqSwapId ? ui.depositPlan.plan : null,
+        error: "",
+      };
+      render();
+      const body = {
+        id: reqSwapId,
+        sol_rpc: ui.config.rpc.trim(),
+      };
+      if (ui.config.rpc2.trim()) body.sol_rpc_2 = ui.config.rpc2.trim();
+      if (swap.profile !== "sol-mainnet") {
+        if (ui.config.allowSingleRpc) body.allow_single_rpc = true;
+        if (ui.config.allowPlainHttp) body.allow_plain_http = true;
+      }
+      if (ui.opForm.priorityFee.trim()) body.priority_fee = ui.opForm.priorityFee.trim();
+      if (ui.opForm.maxPriorityFee.trim()) body.max_priority_fee = ui.opForm.maxPriorityFee.trim();
+      try {
+        const res = await apiJson("POST", "/api/sol/swaps/deposit-plan", body);
+        if (ui.selectedSwapId !== reqSwapId) return;
+        ui.depositPlan = {
+          swapId: reqSwapId,
+          loading: false,
+          plan: res && res.plan && typeof res.plan === "object" ? res.plan : res,
+          error: "",
+        };
+        setNotice("ok", `Checked deposit & rent readiness for ${reqSwapId}.`);
+        setLog("ok", res);
+      } catch (e) {
+        const msg = e && e.message ? e.message : "Could not check deposit & rent readiness.";
+        if (ui.selectedSwapId === reqSwapId) {
+          ui.depositPlan = { swapId: reqSwapId, loading: false, plan: null, error: msg };
+        }
+        setNotice("danger", msg);
+        setLog("err", (e && e.data) || { ok: false, error: msg, code: e && e.code ? e.code : undefined });
+      }
+    });
+  }
+
+  function canArmAutopilot(swap, ap) {
+    if (!swap || !ap || isSwapTerminal(swap)) return false;
+    if (ui.busy || isSwapMainnetBlocked(swap)) return false;
+    if (ui.autopilotForm.swapId !== swap.id) return false;
+    const reqStmts = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+    for (const st of reqStmts) {
+      if (!st || !st.id || ui.autopilotForm.statements[st.id] !== true) return false;
+    }
+    if (!ui.autopilotForm.typedAmount.trim()) return false;
+    if (ui.autopilotForm.autoSweep && !ui.autopilotForm.sweepTo.trim()) return false;
+    return true;
+  }
+
+  function syncAutopilotArmButton(swap, ap) {
+    const btn = byId("sol-autopilot-arm-btn");
+    if (!btn) return;
+    const dis = !canArmAutopilot(swap, ap);
+    btn.disabled = dis;
+    if (dis) btn.setAttribute("disabled", "");
+    else btn.removeAttribute("disabled");
+  }
+
+  async function onAutopilotArm() {
+    const swap = ui.selectedSwap;
+    const ap = ui.autopilot && ui.autopilot.swapId === (swap && swap.id) ? ui.autopilot.data : null;
+    if (!swap || !ap || isSwapTerminal(swap)) return;
+    if (isSwapMainnetBlocked(swap)) {
+      setNotice("danger", "Mainnet is fail-closed: cannot turn on Autopilot on Mainnet.");
+      render();
+      return;
+    }
+    if (!canArmAutopilot(swap, ap)) {
+      setNotice("warn", "Confirm all required statements and type the expected amount before turning on Autopilot.");
+      render();
+      return;
+    }
+    const reqSwapId = swap.id;
+    const reqStmts = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+    const statements = {};
+    for (const st of reqStmts) {
+      if (st && st.id && ui.autopilotForm.statements[st.id] === true) statements[st.id] = true;
+    }
+    const body = {
+      id: reqSwapId,
+      statements,
+      typed_amount: ui.autopilotForm.typedAmount.trim(),
+      auto_sweep: Boolean(ui.autopilotForm.autoSweep),
+    };
+    if (body.auto_sweep && ui.autopilotForm.sweepTo.trim()) {
+      body.sweep_to = ui.autopilotForm.sweepTo.trim();
+    }
+    if (ui.config.rpc.trim()) body.sol_rpc = ui.config.rpc.trim();
+    if (ui.config.rpc2.trim()) body.sol_rpc_2 = ui.config.rpc2.trim();
+    if (ui.config.noidRpc.trim()) body.noid_rpc = ui.config.noidRpc.trim();
+    if (ui.config.noidRpc2.trim()) body.noid_rpc_2 = ui.config.noidRpc2.trim();
+    if (ui.config.noidRpc2IsRemote) body.noid_rpc2_is_remote = true;
+    if (ui.config.solRpc2IsRemote) body.sol_rpc2_is_remote = true;
+    if (swap.profile !== "sol-mainnet") {
+      if (ui.config.allowSingleRpc) body.allow_single_rpc = true;
+      if (ui.config.allowPlainHttp) body.allow_plain_http = true;
+    }
+    await runBusy(async () => {
+      const seq = (ui.autopilotReqSeq = (ui.autopilotReqSeq || 0) + 1);
+      const res = await apiJson("POST", "/api/sol/swaps/autopilot/arm", body);
+      if (ui.selectedSwapId !== reqSwapId || ui.autopilotReqSeq !== seq) return;
+      ui.autopilot = {
+        swapId: reqSwapId,
+        loading: false,
+        data: res && res.autopilot && typeof res.autopilot === "object" ? res.autopilot : ap,
+        error: "",
+      };
+      ui.autopilotForm = { swapId: reqSwapId, open: false, statements: {}, typedAmount: "", autoSweep: false, sweepTo: "" };
+      setNotice("ok", `Autopilot turned on for ${reqSwapId}.`);
+      setLog("ok", res);
+    });
+  }
+
+  async function onAutopilotDisarm() {
+    const swap = ui.selectedSwap;
+    if (!swap) return;
+    const reqSwapId = swap.id;
+    await runBusy(async () => {
+      const seq = (ui.autopilotReqSeq = (ui.autopilotReqSeq || 0) + 1);
+      const res = await apiJson("POST", "/api/sol/swaps/autopilot/disarm", { id: reqSwapId });
+      if (ui.selectedSwapId !== reqSwapId || ui.autopilotReqSeq !== seq) return;
+      ui.autopilot = {
+        swapId: reqSwapId,
+        loading: false,
+        data: res && res.autopilot && typeof res.autopilot === "object" ? res.autopilot : null,
+        error: "",
+      };
+      setNotice("ok", `Autopilot turned off for ${reqSwapId}.`);
+      setLog("ok", res);
+    });
+  }
+
+  async function onAutopilotClearNeedsYou() {
+    const swap = ui.selectedSwap;
+    if (!swap) return;
+    if (isSwapMainnetBlocked(swap)) {
+      setNotice("danger", "Mainnet is fail-closed: cannot resume Autopilot on Mainnet.");
+      render();
+      return;
+    }
+    const reqSwapId = swap.id;
+    await runBusy(async () => {
+      const seq = (ui.autopilotReqSeq = (ui.autopilotReqSeq || 0) + 1);
+      const res = await apiJson("POST", "/api/sol/swaps/autopilot/clear-needs-you", { id: reqSwapId });
+      if (ui.selectedSwapId !== reqSwapId || ui.autopilotReqSeq !== seq) return;
+      ui.autopilot = {
+        swapId: reqSwapId,
+        loading: false,
+        data: res && res.autopilot && typeof res.autopilot === "object" ? res.autopilot : null,
+        error: "",
+      };
+      setNotice("ok", `Cleared autopilot hold for ${reqSwapId}.`);
+      setLog("ok", res);
+    });
+  }
+
+  async function onBackupSwap() {
+    const swap = ui.selectedSwap;
+    if (!swap) return;
+    if (isSwapMainnetBlocked(swap)) {
+      const msg = "Mainnet is fail-closed: encrypted backup export is disabled.";
+      ui.backupBox = { swapId: swap.id, kind: "danger", text: msg };
+      setNotice("danger", msg);
+      render();
+      return;
+    }
+    const reqSwapId = swap.id;
+    await runBusy(async () => {
+      try {
+        const res = await apiJson("POST", "/api/sol/swaps/backup", { id: reqSwapId });
+        if (ui.selectedSwapId !== reqSwapId) return;
+        const out = interpretBackupStatus(res, "backup");
+        ui.backupBox = { swapId: reqSwapId, kind: out.kind, text: out.text };
+        setNotice(out.kind, out.text);
+        setLog(out.kind === "danger" ? "err" : "ok", res);
+      } catch (e) {
+        const msg = e && e.message ? e.message : "Could not save encrypted backup.";
+        if (ui.selectedSwapId === reqSwapId) {
+          ui.backupBox = { swapId: reqSwapId, kind: "danger", text: msg };
+        }
+        setNotice("danger", msg);
+        setLog("err", (e && e.data) || { ok: false, error: msg, code: e && e.code ? e.code : undefined });
+      }
+    });
+  }
+
   async function onCopyBundle() {
     const swap = ui.selectedSwap;
     if (!swap || swap.role !== "alice") return;
@@ -879,6 +1214,11 @@
     if (!swap) return;
     if (isSwapMainnetBlocked(swap)) {
       setNotice("danger", "Mainnet is fail-closed: cannot execute Mainnet HTLC actions.");
+      render();
+      return;
+    }
+    if (send && isSwapAutopilotArmed(swap)) {
+      setNotice("warn", "Autopilot is ON — turn off Autopilot before sending manual transactions or sweeps.");
       render();
       return;
     }
@@ -954,6 +1294,11 @@
     if (!swap || !swap.hasSolKey) return;
     if (isSwapMainnetBlocked(swap)) {
       setNotice("danger", "Mainnet is fail-closed: cannot sweep on Mainnet.");
+      render();
+      return;
+    }
+    if (send && isSwapAutopilotArmed(swap)) {
+      setNotice("warn", "Autopilot is ON — turn off Autopilot before sending manual transactions or sweeps.");
       render();
       return;
     }
@@ -1936,11 +2281,7 @@
               onclick: () => {
                 ui.selectedSwapId = sw.id;
                 ui.selectedSwap = sw;
-                ui.opForm.typedConfirm = "";
-                ui.opForm.tickLockId = "";
-                ui.reviewKey = "";
-                ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
-                ui.bundleExport = { swapId: "", filename: "", text: "" };
+                resetPerSwapState(sw.id);
                 syncActionFromNext(sw);
                 loadSwapDetail(sw.id).then(() => render()).catch(() => render());
                 render();
@@ -2090,7 +2431,7 @@
           "div",
           { class: "sol-alert-item" },
           makeEl("span", { class: "sol-alert-tag backup", text: "Key backup" }),
-          makeEl("span", { text: "Back up this swap's Solana key file from your app data folder — it is not in your .no1dbackup file and is needed for offline recovery." })
+          makeEl("span", { text: "Save an encrypted backup (.no1dbackup) below. Back up this swap's Solana key file from your app data folder as well for offline recovery." })
         )
       );
     }
@@ -2101,6 +2442,425 @@
       { id: "sol-stage-alerts", class: hasRisk ? "sol-alert-strip has-risk" : "sol-alert-strip", role: "note" },
       ...items
     );
+  }
+
+  function formatAutopilotStep(step) {
+    const s = String(step || "").trim().toLowerCase();
+    if (!s) return "";
+    const map = {
+      armed: "Armed — watching swap",
+      selftest: "Safety self-check passed",
+      waiting_deposit: "Waiting for deposit",
+      waiting_lock_sync: "Waiting for escrow lock confirmation",
+      waiting_rpc: "Waiting for RPC connection",
+      waiting_confirmation: "Waiting for on-chain confirmation",
+      lock: "Locked on Solana",
+      claim: "Claimed on Solana",
+      claim_noid: "Claimed NOID",
+      claim_noid_manual: "Waiting for manual NOID claim",
+      sweep_spl: "Swept token to personal wallet",
+      sweep_sol: "Swept SOL to personal wallet",
+      swept_done: "Auto-sweep complete",
+      done: "Swap complete",
+    };
+    if (Object.prototype.hasOwnProperty.call(map, s)) return map[s];
+    return s.replace(/_/g, " ");
+  }
+
+  function renderDepositPlanCard(swap) {
+    if (!swap || isSwapTerminal(swap)) return null;
+    const sameSwap = ui.depositPlan && ui.depositPlan.swapId === swap.id;
+    const loading = Boolean(sameSwap && ui.depositPlan.loading);
+    const plan = sameSwap ? ui.depositPlan.plan : null;
+    const errText = sameSwap ? ui.depositPlan.error : "";
+    const sym = swap.symbol || String(swap.asset || "SOL").toUpperCase();
+    const kv = (k, v) =>
+      makeEl("div", { class: "sol-kv-item" }, makeEl("span", { class: "sol-kv-k", text: k }), makeEl("span", { class: "sol-kv-v", text: v || "—" }));
+
+    const checkBtn = makeEl("button", {
+      id: "sol-deposit-plan-btn",
+      type: "button",
+      class: "btn ghost sm",
+      disabled: ui.busy || loading || isSwapMainnetBlocked(swap) ? true : null,
+      onclick: () => onCheckDepositPlan(),
+      text: loading ? "Checking…" : "Check deposit & rent",
+    });
+
+    const statusBadge = plan
+      ? makeEl("span", {
+          id: "sol-deposit-plan-status",
+          class: plan.ready === true ? "sol-pill ok" : "sol-pill warn",
+          text: plan.ready === true ? "Deposit ready ✓" : "Shortfall",
+        })
+      : null;
+
+    const kids = [
+      makeEl(
+        "div",
+        { class: "sol-plan-head" },
+        makeEl("div", { class: "sol-plan-title-row" }, makeEl("span", { class: "sol-deposit-title", text: "Deposit & Rent Readiness" }), statusBadge),
+        checkBtn
+      ),
+    ];
+
+    if (errText) {
+      kids.push(
+        makeEl(
+          "div",
+          { id: "sol-deposit-plan-error", class: "sol-banner danger", role: "alert" },
+          makeEl("div", { class: "sol-banner-body", text: errText })
+        )
+      );
+    }
+
+    if (plan) {
+      const solReq = plan.sol_required_sol ?? plan.sol_required ?? "0";
+      const solBal = plan.sol_balance_sol ?? plan.sol_balance ?? "0";
+      const solShort = plan.sol_shortfall_sol ?? plan.sol_shortfall ?? "0";
+      const solShortLamports = String(plan.sol_shortfall_lamports ?? "0");
+      const tokReq = plan.token_required_display ?? plan.token_required ?? "0";
+      const tokBal = plan.token_balance_display ?? plan.token_balance ?? "0";
+      const tokShort = plan.token_shortfall_display ?? plan.token_shortfall ?? "0";
+      const tokShortUnits = String(plan.token_shortfall_units ?? "0");
+      const isSpl = swap.asset === "usdc" || swap.asset === "usdt" || (plan.asset && String(plan.asset).toLowerCase() !== "sol");
+      const showTokenRow = Boolean(
+        isSpl &&
+          (String(plan.token_required_units || "0") !== "0" ||
+            tokShortUnits !== "0" ||
+            String(plan.token_balance_units || "0") !== "0" ||
+            Number(tokReq) > 0 ||
+            Number(tokShort) > 0 ||
+            Number(tokBal) > 0)
+      );
+
+      if (plan.ready !== true) {
+        const missing = [];
+        if (solShortLamports !== "0" || Number(solShort) > 0) missing.push(`${solShort} SOL`);
+        if (showTokenRow && (tokShortUnits !== "0" || Number(tokShort) > 0)) missing.push(`${tokShort} ${sym}`);
+        const shortText = plan.ata_frozen
+          ? `Token account is frozen by the ${sym} issuer and cannot transfer.`
+          : missing.length
+            ? `Missing ${missing.join(" and ")} on your Solana deposit address.`
+            : "Deposit balance does not yet cover the required amount, rent, and fees.";
+        kids.push(
+          makeEl(
+            "div",
+            { id: "sol-deposit-plan-shortfall", class: "sol-plan-shortfall", role: "status" },
+            makeEl("span", { text: shortText })
+          )
+        );
+      }
+
+      kids.push(
+        makeEl(
+          "div",
+          { class: "sol-kv" },
+          kv("SOL required", `${solReq} SOL`),
+          kv("SOL balance", `${solBal} SOL`),
+          showTokenRow ? kv(`${sym} required`, `${tokReq} ${sym}`) : null,
+          showTokenRow ? kv(`${sym} balance`, `${tokBal} ${sym}`) : null
+        )
+      );
+
+      if (Array.isArray(plan.breakdown) && plan.breakdown.length > 0) {
+        kids.push(
+          makeEl(
+            "table",
+            { id: "sol-deposit-plan-breakdown", class: "sol-plan-table", "aria-label": "Deposit and rent breakdown" },
+            makeEl(
+              "thead",
+              {},
+              makeEl("tr", {}, makeEl("th", { scope: "col", text: "Item" }), makeEl("th", { scope: "col", class: "sol-plan-num", text: "Amount (SOL)" }))
+            ),
+            makeEl(
+              "tbody",
+              {},
+              ...plan.breakdown.map((row) =>
+                makeEl(
+                  "tr",
+                  {},
+                  makeEl("td", { text: String((row && row.label) || "") }),
+                  makeEl("td", { class: "sol-plan-num", text: `${String((row && row.sol) ?? "0")} SOL` })
+                )
+              )
+            )
+          )
+        );
+      }
+
+      if (Array.isArray(plan.warnings) && plan.warnings.length > 0) {
+        kids.push(makeEl("p", { class: "sol-hint", text: plan.warnings.join(" | ") }));
+      }
+      if (plan.checked_at) {
+        kids.push(makeEl("p", { class: "sol-hint", text: `Checked at ${plan.checked_at}` }));
+      }
+    } else if (!errText) {
+      kids.push(
+        makeEl("p", {
+          class: "sol-hint",
+          text: "Check your live Solana balance against exact escrow rent, token account rent, and transaction fee requirements.",
+        })
+      );
+    }
+
+    return makeEl("div", { id: "sol-deposit-plan-card", class: "sol-deposit-plan-card" }, ...kids);
+  }
+
+  function renderAutopilotCard(swap) {
+    if (!swap) return null;
+    if (ui.autopilotForm.swapId !== swap.id) {
+      ui.autopilotForm = { swapId: swap.id, open: false, statements: {}, typedAmount: "", autoSweep: false, sweepTo: "" };
+    }
+    const sameSwap = ui.autopilot && ui.autopilot.swapId === swap.id;
+    const ap = sameSwap ? ui.autopilot.data : null;
+    const errText = sameSwap ? ui.autopilot.error : "";
+    if (!ap && !errText) return null;
+
+    const kv = (k, v) =>
+      makeEl("div", { class: "sol-kv-item" }, makeEl("span", { class: "sol-kv-k", text: k }), makeEl("span", { class: "sol-kv-v", text: v || "—" }));
+
+    const isArmed = Boolean(ap && ap.armed === true && ap.valid !== false);
+    const needsYou = Boolean(ap && ap.needs_you === true);
+    const stoppedReason = ap && !isArmed && typeof ap.invalid_reason === "string" && ap.invalid_reason.trim() ? ap.invalid_reason.trim() : "";
+
+    let pillCls = "sol-pill";
+    let pillText = "Manual mode";
+    let cardStateCls = "";
+    if (needsYou) {
+      pillCls = "sol-pill warn";
+      pillText = "Needs attention";
+      cardStateCls = "is-needs-you";
+    } else if (isArmed) {
+      pillCls = "sol-pill ok";
+      pillText = "Autopilot ON";
+      cardStateCls = "is-armed";
+    } else if (stoppedReason) {
+      pillCls = "sol-pill danger";
+      pillText = "Autopilot stopped";
+      cardStateCls = "is-stopped";
+    }
+
+    const kids = [
+      makeEl(
+        "div",
+        { class: "sol-ap-head" },
+        makeEl("span", { class: "sol-deposit-title", text: "Autopilot" }),
+        makeEl("span", { id: "sol-autopilot-status", class: pillCls, text: pillText })
+      ),
+    ];
+
+    if (errText) {
+      kids.push(
+        makeEl(
+          "div",
+          { id: "sol-autopilot-error", class: "sol-banner danger", role: "alert" },
+          makeEl("div", { class: "sol-banner-body", text: errText })
+        )
+      );
+    }
+
+    if (ap) {
+      if (needsYou) {
+        kids.push(
+          makeEl(
+            "div",
+            { id: "sol-autopilot-needs-you", class: "sol-banner warn", role: "alert" },
+            makeEl("div", { class: "sol-banner-title", text: "Autopilot paused — needs your attention" }),
+            makeEl("div", {
+              class: "sol-banner-body",
+              text: ap.needs_you_reason || "An automated step paused for review. Check chain state before continuing.",
+            }),
+            makeEl(
+              "div",
+              { class: "sol-btn-row" },
+              makeEl("button", {
+                id: "sol-autopilot-clear-btn",
+                type: "button",
+                class: "btn sm",
+                disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+                onclick: () => onAutopilotClearNeedsYou(),
+                text: "I have dealt with it",
+              })
+            )
+          )
+        );
+      }
+
+      if (stoppedReason) {
+        kids.push(
+          makeEl(
+            "div",
+            { id: "sol-autopilot-invalid", class: "sol-banner danger", role: "alert" },
+            makeEl("div", { class: "sol-banner-title", text: "Autopilot stopped" }),
+            makeEl("div", { class: "sol-banner-body", text: stoppedReason })
+          )
+        );
+      }
+
+      if (isArmed) {
+        const armedFacts = [];
+        if (ap.last_step) armedFacts.push(kv("Last step", formatAutopilotStep(ap.last_step)));
+        if (ap.auto_sweep && ap.sweep_to) {
+          armedFacts.push(kv("Auto-sweep destination", ap.sweep_to));
+        } else {
+          armedFacts.push(kv("Auto-sweep", "Off (manual sweep after completion)"));
+        }
+        if (ap.last_tick_at) {
+          const tsSec = Number(ap.last_tick_at) > 1e12 ? Math.floor(Number(ap.last_tick_at) / 1000) : Number(ap.last_tick_at);
+          if (Number.isFinite(tsSec) && tsSec > 0) armedFacts.push(kv("Last checked", fmtClock(tsSec)));
+        }
+        kids.push(makeEl("div", { class: "sol-kv" }, ...armedFacts));
+        if (ap.last_error && !needsYou) {
+          kids.push(makeEl("p", { class: "sol-hint", text: `Last note: ${ap.last_error}` }));
+        }
+        kids.push(
+          makeEl(
+            "div",
+            { class: "sol-btn-row" },
+            makeEl("button", {
+              id: "sol-autopilot-disarm-btn",
+              type: "button",
+              class: "btn sm",
+              disabled: ui.busy ? true : null,
+              onclick: () => onAutopilotDisarm(),
+              text: "Turn off Autopilot",
+            })
+          )
+        );
+      } else {
+        kids.push(
+          makeEl("p", {
+            class: "sol-hint",
+            text: isSwapTerminal(swap)
+              ? "This swap is finished. Autopilot is off."
+              : "Background watcher active — checks swap progress automatically without sending funds.",
+          })
+        );
+        if (!isSwapTerminal(swap)) {
+          const reqStmts = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+          const stmtNodes = reqStmts.map((st) => {
+            const cb = makeEl("input", {
+              id: `sol-ap-stmt-${st.id}`,
+              type: "checkbox",
+              name: `ap_stmt_${st.id}`,
+              checked: ui.autopilotForm.statements[st.id] === true ? true : null,
+              onchange: (ev) => {
+                ui.autopilotForm.statements[st.id] = Boolean(ev.target.checked);
+                syncAutopilotArmButton(swap, ap);
+              },
+            });
+            return makeEl("label", { class: "sol-check sol-ap-stmt", for: `sol-ap-stmt-${st.id}` }, cb, makeEl("span", { text: st.text }));
+          });
+
+          const expectedTyped = typeof ap.expected_typed === "string" && ap.expected_typed.trim() ? ap.expected_typed.trim() : "";
+          const typedInp = makeEl("input", {
+            id: "sol-ap-typed",
+            class: "sol-input",
+            type: "text",
+            name: "ap_typed_amount",
+            value: ui.autopilotForm.typedAmount,
+            placeholder: expectedTyped || "Type exact amount",
+            autocomplete: "off",
+            spellcheck: "false",
+            oninput: (ev) => {
+              ui.autopilotForm.typedAmount = ev.target.value;
+              syncAutopilotArmButton(swap, ap);
+            },
+          });
+          typedInp.value = ui.autopilotForm.typedAmount;
+
+          const autoSweepEnabled = Boolean(ui.autopilotForm.autoSweep);
+          const autoSweepChk = makeEl("input", {
+            id: "sol-ap-autosweep",
+            type: "checkbox",
+            name: "ap_auto_sweep",
+            checked: autoSweepEnabled ? true : null,
+            disabled: swap.hasSolKey === false ? true : null,
+            onchange: (ev) => {
+              ui.autopilotForm.autoSweep = Boolean(ev.target.checked);
+              ui.autopilotForm.open = true;
+              render();
+            },
+          });
+          const sweepToInp = makeEl("input", {
+            id: "sol-ap-sweep-to",
+            class: "sol-input",
+            type: "text",
+            name: "ap_sweep_to",
+            value: ui.autopilotForm.sweepTo,
+            placeholder: "Your personal Solana address (Base58)",
+            autocomplete: "off",
+            spellcheck: "false",
+            disabled: autoSweepEnabled && swap.hasSolKey !== false ? null : true,
+            oninput: (ev) => {
+              ui.autopilotForm.sweepTo = ev.target.value;
+              syncAutopilotArmButton(swap, ap);
+            },
+          });
+          sweepToInp.value = ui.autopilotForm.sweepTo;
+
+          const sweepToField = makeEl(
+            "div",
+            { class: "sol-field full", hidden: autoSweepEnabled && swap.hasSolKey !== false ? null : true },
+            makeEl("label", { for: "sol-ap-sweep-to", text: "Destination Solana wallet address" }),
+            sweepToInp
+          );
+
+          const armBtn = makeEl("button", {
+            id: "sol-autopilot-arm-btn",
+            type: "button",
+            class: "sol-btn-primary",
+            disabled: !canArmAutopilot(swap, ap) ? true : null,
+            onclick: () => onAutopilotArm(),
+            text: "Turn on Autopilot",
+          });
+
+          kids.push(
+            makeEl(
+              "details",
+              {
+                id: "sol-autopilot-setup",
+                class: "sol-ap-setup",
+                open: ui.autopilotForm.open ? true : null,
+                ontoggle: (ev) => {
+                  ui.autopilotForm.open = Boolean(ev && ev.target && ev.target.open);
+                },
+              },
+              makeEl("summary", { text: "Turn on Autopilot" }),
+              makeEl(
+                "div",
+                { class: "sol-ap-setup-body" },
+                makeEl("p", {
+                  class: "sol-hint",
+                  text: "Terms-bound approval: each step runs a dry-run first and stops immediately if anything is unclear.",
+                }),
+                stmtNodes.length ? makeEl("div", { class: "sol-ap-stmts" }, ...stmtNodes) : null,
+                makeEl(
+                  "div",
+                  { class: "sol-field full" },
+                  makeEl("label", { for: "sol-ap-typed", text: "Type the exact amount to confirm" }),
+                  expectedTyped
+                    ? makeEl("div", { id: "sol-ap-expected", class: "sol-ap-expected", text: `Expected: ${expectedTyped}` })
+                    : null,
+                  typedInp
+                ),
+                swap.hasSolKey !== false
+                  ? makeEl(
+                      "div",
+                      { class: "sol-ap-sweep-opt" },
+                      makeEl("label", { class: "sol-check", for: "sol-ap-autosweep" }, autoSweepChk, "Auto-sweep funds to my personal Solana wallet when finished"),
+                      sweepToField
+                    )
+                  : null,
+                makeEl("div", { class: "sol-btn-row" }, armBtn)
+              )
+            )
+          );
+        }
+      }
+    }
+
+    return makeEl("div", { id: "sol-autopilot-card", class: `sol-autopilot-card ${cardStateCls}`.trim() }, ...kids);
   }
 
   function renderLogPre() {
@@ -2287,6 +3047,25 @@
           })()
         : null;
 
+    const backupBtn = makeEl("button", {
+      id: "sol-backup-btn",
+      type: "button",
+      class: "btn ghost sm",
+      disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+      onclick: () => onBackupSwap(),
+      text: "Save encrypted backup (.no1dbackup)",
+    });
+
+    const backupStatusEl =
+      ui.backupBox && ui.backupBox.swapId === swap.id && ui.backupBox.text
+        ? makeEl("p", {
+            id: "sol-backup-status",
+            class: `sol-backup-status ${ui.backupBox.kind || ""}`.trim(),
+            role: ui.backupBox.kind === "danger" ? "alert" : "status",
+            text: ui.backupBox.text,
+          })
+        : null;
+
     const sweepJumpBtn = swap.hasSolKey
       ? makeEl("button", {
           id: "sol-sweep-jump-btn",
@@ -2400,6 +3179,17 @@
       ui.opForm.action === "claim_noid" &&
       swap.role === "alice" &&
       Boolean(ui.capabilities && ui.capabilities.noidWalletConfigured === false);
+    const autopilotArmed = isSwapAutopilotArmed(swap);
+    const autopilotManualGuard = autopilotArmed
+      ? makeEl(
+          "div",
+          { id: "sol-autopilot-manual-guard", class: "sol-banner warn", role: "status" },
+          makeEl("div", {
+            class: "sol-banner-body",
+            text: "Autopilot is ON — turn off Autopilot before sending manual transactions or sweeps.",
+          })
+        )
+      : null;
 
     const dryRunBtn = makeEl("button", {
       id: "sol-action-dryrun-btn",
@@ -2417,7 +3207,7 @@
       id: "sol-action-send-btn",
       type: "button",
       class: "sol-btn-danger",
-      disabled: ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !confirmMatched ? true : null,
+      disabled: ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || autopilotArmed || !confirmMatched ? true : null,
       onclick: () => onHtlcAction(true),
       text: "Send now",
     });
@@ -2434,7 +3224,7 @@
         const matchedNow = Boolean(expected) && ui.opForm.typedConfirm.trim() === expected;
         const btn = byId("sol-action-send-btn");
         if (btn) {
-          const dis = ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || !matchedNow;
+          const dis = ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNoWallet || isSwapAutopilotArmed(swap) || !matchedNow;
           btn.disabled = dis;
           if (dis) btn.setAttribute("disabled", "");
           else btn.removeAttribute("disabled");
@@ -2486,7 +3276,7 @@
       id: "sol-review-send-btn",
       type: "button",
       class: reviewOnMainStage && !reviewIsDanger ? "sol-btn-due" : "sol-btn-danger",
-      disabled: reviewBlocked ? true : null,
+      disabled: reviewBlocked || autopilotArmed ? true : null,
       onclick: async () => {
         ui.opForm.typedConfirm = expected;
         ui.reviewKey = "";
@@ -2677,7 +3467,7 @@
               const btn = byId("sol-sweep-send-btn");
               if (btn) {
                 const matchedNow = Boolean(expNow) && ui.sweepForm.typedConfirm.trim() === expNow;
-                const dis = ui.busy || isSwapMainnetBlocked(swap) || !matchedNow;
+                const dis = ui.busy || isSwapMainnetBlocked(swap) || isSwapAutopilotArmed(swap) || !matchedNow;
                 btn.disabled = dis;
                 if (dis) btn.setAttribute("disabled", "");
                 else btn.removeAttribute("disabled");
@@ -2700,7 +3490,7 @@
               const matchedNow = Boolean(expNow) && ui.sweepForm.typedConfirm.trim() === expNow;
               const btn = byId("sol-sweep-send-btn");
               if (btn) {
-                const dis = ui.busy || isSwapMainnetBlocked(swap) || !matchedNow;
+                const dis = ui.busy || isSwapMainnetBlocked(swap) || isSwapAutopilotArmed(swap) || !matchedNow;
                 btn.disabled = dis;
                 if (dis) btn.setAttribute("disabled", "");
                 else btn.removeAttribute("disabled");
@@ -2763,7 +3553,7 @@
                   id: "sol-sweep-send-btn",
                   type: "button",
                   class: "sol-btn-danger",
-                  disabled: ui.busy || isSwapMainnetBlocked(swap) || !sweepConfirmMatched ? true : null,
+                  disabled: ui.busy || isSwapMainnetBlocked(swap) || autopilotArmed || !sweepConfirmMatched ? true : null,
                   onclick: () => onSweep(true),
                   text: "Confirm Sweep",
                 })
@@ -2830,7 +3620,7 @@
           makeEl("div", { class: "sol-banner-title", text: "Offline recovery & key file location" }),
           makeEl("div", {
             class: "sol-banner-body",
-            text: `File: sol/${swap.id}.sol.json (${SOL_DATA_FOLDER_SAY}). NOT in your .no1dbackup file. Copy this file and keep your recovery code (offline recovery: sol-passphrase ${swap.id}).`,
+            text: `File: sol/${swap.id}.sol.json (${SOL_DATA_FOLDER_SAY}). Use "Save encrypted backup (.no1dbackup)" above, or copy this file manually and keep your recovery code (offline recovery: sol-passphrase ${swap.id}).`,
           })
         )
       : null;
@@ -2949,13 +3739,17 @@
         { id: "sol-stage-action", class: "sol-stage-action" },
         makeEl("div", { class: "sol-stage-headline", text: stage.headline }),
         makeEl("p", { class: "sol-stage-detail", text: stage.detail }),
+        autopilotManualGuard,
         ...primaryControls,
-        makeEl("div", { id: "sol-checks", class: "sol-btn-row sol-stage-secondary" }, tickWriteBtn, balanceBtn, copyBundleBtn, sweepJumpBtn)
+        makeEl("div", { id: "sol-checks", class: "sol-btn-row sol-stage-secondary" }, tickWriteBtn, balanceBtn, copyBundleBtn, backupBtn, sweepJumpBtn),
+        backupStatusEl
       ),
       balanceBox,
       aliceBundleArea,
       solDepositBox,
+      renderDepositPlanCard(swap),
       renderFundNoidBox(swap),
+      renderAutopilotCard(swap),
       sweepSection,
       detailsAdvanced
     );
@@ -3000,6 +3794,8 @@
         sweepDryRun: null,
         sweepMsg: "",
         sweepOk: "",
+        backupKind: "",
+        backupMsg: "",
       });
     }
     return offerUi.per.get(id);
@@ -3102,9 +3898,30 @@
       ui.activeTab = "swaps";
       ui.selectedSwapId = r.swap.id;
       ui.selectedSwap = r.swap;
+      resetPerSwapState(r.swap.id);
       syncActionFromNext(r.swap);
       setNotice("ok", `The swap ${r.swap.id} was made from your offer, with the offer's Solana address and key. ${String(r.swap.asset || "").toLowerCase() === "sol" ? "Send the SOL to that address before you lock, with a little extra for the network fees: that address pays them." : `Send the ${String(r.swap.asset || "").toUpperCase() || "coins"} to that address before you lock, and a little SOL as well: that address pays the network fees.`}`);
       await refresh();
+    }
+  }
+  async function onOfferBackup(o) {
+    const st = offerState(o.offer);
+    if (st.busy || isMainnetBlocked(true)) return;
+    st.busy = true;
+    st.backupKind = "";
+    st.backupMsg = "";
+    render();
+    try {
+      const res = await apiJson("POST", "/api/sol/offer/backup", { offer: o.offer });
+      const out = interpretBackupStatus(res, "offer backup");
+      st.backupKind = out.kind;
+      st.backupMsg = out.text;
+    } catch (e) {
+      st.backupKind = "danger";
+      st.backupMsg = (e && e.message) || "Could not save encrypted offer backup.";
+    } finally {
+      st.busy = false;
+      render();
     }
   }
   function expectedOfferSweepConfirm(asset, to) {
@@ -3176,8 +3993,48 @@
     return makeEl("div", { class: "sol-banners" }, ...list);
   }
   const offerFacts = (rows) => makeEl("dl", { class: "sol-offer-facts" }, ...rows.map(([k, v, mono]) => makeEl("div", {}, makeEl("dt", { text: k }), makeEl("dd", { class: mono ? "mono" : "", text: v }))));
-  const offerKeyBox = (o) =>
-    makeEl("div", { class: "sol-offer-keybox", id: `sol-offer-keybox-${o.offer}`, role: "note" }, makeEl("p", { class: "plain", text: OFFER_KEY_SAY }), offerFacts([["Folder", o.folder || "the offer's folder", true], ["Inside the program's data folder", OFFER_DATA_FOLDER, false], ["Key file", "sol-key.json", true], ["Swap name", o.swap_name, true]]), o.key_ready === false ? makeEl("p", { class: "plain stop-rule", role: "alert", text: "The key file is missing from this folder. Put it back before you use this offer: a swap cannot be made without it." }) : null);
+  const offerKeyBox = (o) => {
+    const st = offerState(o.offer);
+    const blocked = isMainnetBlocked(true);
+    return makeEl(
+      "div",
+      { class: "sol-offer-keybox", id: `sol-offer-keybox-${o.offer}`, role: "note" },
+      makeEl("p", { class: "plain", text: OFFER_KEY_SAY }),
+      offerFacts([
+        ["Folder", o.folder || "the offer's folder", true],
+        ["Inside the program's data folder", OFFER_DATA_FOLDER, false],
+        ["Key file", "sol-key.json", true],
+        ["Swap name", o.swap_name, true],
+      ]),
+      makeEl(
+        "div",
+        { class: "sol-btn-row" },
+        makeEl("button", {
+          type: "button",
+          class: "btn sm",
+          id: `sol-offer-backup-btn-${o.offer}`,
+          disabled: st.busy || blocked || o.key_ready === false ? true : null,
+          onclick: () => onOfferBackup(o),
+          text: "Save encrypted offer backup",
+        })
+      ),
+      st.backupMsg
+        ? makeEl("p", {
+            id: `sol-offer-backup-status-${o.offer}`,
+            class: `sol-backup-status ${st.backupKind || ""}`.trim(),
+            role: st.backupKind === "danger" ? "alert" : "status",
+            text: st.backupMsg,
+          })
+        : null,
+      o.key_ready === false
+        ? makeEl("p", {
+            class: "plain stop-rule",
+            role: "alert",
+            text: "The key file is missing from this folder. Put it back before you use this offer: a swap cannot be made without it.",
+          })
+        : null
+    );
+  };
 
   /** The "Post to the offers board" part of one prepared offer, as the Ethereum swap card has it: a note, the tick, a preview of exactly what is published, then the click. */
   function renderOfferBoard(o) {
@@ -3269,7 +4126,9 @@
               ui.activeTab = "swaps";
               ui.selectedSwapId = o.swap_name;
               ui.selectedSwap = existing;
+              resetPerSwapState(o.swap_name);
               syncActionFromNext(existing);
+              loadSwapDetail(o.swap_name).then(() => render()).catch(() => render());
               render();
             },
             text: "Open this swap",
@@ -3507,7 +4366,7 @@
         mk("sol-offer-amount", "offer_amount", `${COIN} you give`, coin === "sol" ? "0.5" : "100", "amount", OFFER_LIMIT_TEXT[coin]),
         mk("sol-offer-bob-noid", "offer_bob_noid", "Your Parano1d address (where the NOID you buy goes)", "Your Parano1d address", "bobNoid")
       ),
-      makeEl("p", { class: "plain", id: "sol-offer-keysay", text: "The program makes a new Solana address for this offer and keeps its key sealed on this computer. That key is not in your backup file (.no1dbackup): after you press the button, the offer shows where it is kept and how to keep it." }),
+      makeEl("p", { class: "plain", id: "sol-offer-keysay", text: "The program makes a new Solana address for this offer and keeps its key sealed on this computer. That key is not in your backup file (.no1dbackup): after you press the button, the offer shows where it is kept and lets you save a dedicated encrypted offer backup." }),
       makeEl("p", { class: "plain dim", text: "Refund deadlines: Solana about 1 hour, NOID about 4 hours 34 minutes. Nothing is sent to any chain or relay by this button." }),
       makeEl("div", { class: "sol-btn-row" }, makeEl("button", { id: "sol-offer-prepare", type: "button", class: "sol-btn-primary", disabled: offerUi.busy || blocked || locked ? true : null, onclick: () => onOfferPrepare(), text: "Prepare the offer" })),
       offerUi.msg ? makeEl("p", { class: "attn", role: "alert", id: "sol-offer-msg", text: offerUi.msg }) : null
@@ -3708,11 +4567,7 @@
       } else {
         ui.selectedSwap = null;
       }
-      ui.opForm.typedConfirm = "";
-      ui.opForm.tickLockId = "";
-      ui.reviewKey = "";
-      ui.balanceBox = { swapId: "", address: "", asset: "", balance: null };
-      ui.bundleExport = { swapId: "", filename: "", text: "" };
+      resetPerSwapState(targetId);
     }
     render();
     if (!ui.loadedOnce && !ui.loading) {
@@ -3721,10 +4576,12 @@
     if (targetId) {
       const found = ui.swaps.find((s) => s && s.id === targetId && !s.error);
       if (found) {
+        if (ui.selectedSwapId !== found.id) resetPerSwapState(found.id);
         ui.selectedSwapId = found.id;
         ui.selectedSwap = found;
         syncActionFromNext(found);
       } else {
+        if (ui.selectedSwapId !== targetId) resetPerSwapState(targetId);
         ui.selectedSwapId = targetId;
       }
       try {
@@ -3734,6 +4591,10 @@
           const firstValid = ui.swaps.find((s) => s && s.id && !s.error) || null;
           ui.selectedSwapId = firstValid ? firstValid.id : null;
           ui.selectedSwap = firstValid;
+          resetPerSwapState(firstValid ? firstValid.id : "");
+          if (firstValid) {
+            await loadSwapAutopilot(firstValid.id);
+          }
         }
       }
       render();
@@ -3805,6 +4666,8 @@
       programId: ui.config.programId,
       mainnetBlocked: isMainnetBlocked(),
       createForm: { ...ui.createForm },
+      depositPlan: { ...ui.depositPlan },
+      autopilot: { ...ui.autopilot },
       offer: { on: offerUi.on, coin: offerUi.coin, offers: offerUi.list.length },
       notice: ui.notice,
       log: { ...ui.log },

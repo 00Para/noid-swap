@@ -577,3 +577,87 @@ test("POST /api/sol/offer/sweep rescues coins from an offer's sealed key file wi
     await env.cleanup();
   }
 });
+
+test("POST /api/sol/offer/backup seals real offer .no1dbackup payload, hides target path & secrets, and enforces allowlist, vault & read-only guards", async () => {
+  const backupfile = require(path.join(REPO, "desktop", "lib", "backupfile.js"));
+  const solBackup = require("../lib/sol-backup");
+  const env = makeEnv();
+  const log = [];
+  const SECRET_TARGET = "/mnt/external/secret-drive/offer.no1dbackup";
+  let saveMode = "saved";
+  let sealedRecord = null;
+  try {
+    env.program.sealBackup = (runId, payload) => {
+      const plain = backupfile.buildPlain(payload);
+      sealedRecord = { runId, plain: JSON.parse(plain.toString("utf8")) };
+      return Buffer.from(JSON.stringify({ runId, sealed: true }), "utf8");
+    };
+    env.program.saveBackup = async (runId, bytes) => {
+      assert.ok(Buffer.isBuffer(bytes) && bytes.length > 0);
+      assert.equal(runId, sealedRecord.runId);
+      if (saveMode === "saved") return { status: "saved", target: SECRET_TARGET };
+      return { status: saveMode, target: null };
+    };
+
+    const { api } = await env.start({ offerPublisher: stub(), sol: mockSol(log) });
+    const o = (await api("POST", "/api/sol/offer/prepare", PREPARE())).body.offer;
+
+    // Unknown field / secret key / bad offer id / missing offer
+    assert.equal((await api("POST", "/api/sol/offer/backup", { offer: o.offer, extra: 1 })).status, 400);
+    assert.equal((await api("POST", "/api/sol/offer/backup", { offer: o.offer, passphrase: "bad" })).status, 400);
+    assert.equal((await api("POST", "/api/sol/offer/backup", { offer: "not-hex" })).status, 400);
+    assert.equal((await api("POST", "/api/sol/offer/backup", { offer: "0".repeat(32) })).status, 404);
+
+    // Locked vault -> 409
+    env.vaultState.ready = false;
+    assert.equal((await api("POST", "/api/sol/offer/backup", { offer: o.offer })).status, 409);
+    env.vaultState.ready = true;
+
+    // Folder guard failure -> 409 (L-2)
+    env.guard.ok = false;
+    env.guard.why = "Offer folder access check failed";
+    const fgFail = await api("POST", "/api/sol/offer/backup", { offer: o.offer });
+    assert.equal(fgFail.status, 409);
+    assert.equal(fgFail.body.ok, false);
+    assert.match(fgFail.body.error, /access check failed/i);
+    env.guard.ok = true;
+    env.guard.why = null;
+
+    // Success -> 200 { ok: true, status: "saved" }, zero path/secret leak, canonical payload verified by real backupfile.buildPlain
+    const okRes = await api("POST", "/api/sol/offer/backup", { offer: o.offer });
+    assert.equal(okRes.status, 200, JSON.stringify(okRes.body));
+    assert.deepEqual(okRes.body, { ok: true, status: "saved" });
+    assert.ok(!okRes.text.includes(SECRET_TARGET), "save target path must never leak");
+    assert.ok(!okRes.text.includes("SEALED_KEY_BYTES"), "sealed key bytes must never leak");
+    assert.equal(sealedRecord.plain.kind, solBackup.SOL_OFFER_KIND);
+    assert.equal(sealedRecord.plain.offer_id, o.offer);
+    assert.equal(sealedRecord.plain.swap_name, o.swap_name);
+    assert.equal(sealedRecord.runId, solBackup.solBackupRunId(o.swap_name));
+
+    // Cancelled -> 200 { ok: true, status: "cancelled" }
+    saveMode = "cancelled";
+    const cancelRes = await api("POST", "/api/sol/offer/backup", { offer: o.offer });
+    assert.equal(cancelRes.status, 200);
+    assert.deepEqual(cancelRes.body, { ok: true, status: "cancelled" });
+
+    // Busy / cannot_write / refused -> 409
+    for (const st of ["busy", "cannot_write", "refused"]) {
+      saveMode = st;
+      const errRes = await api("POST", "/api/sol/offer/backup", { offer: o.offer });
+      assert.equal(errRes.status, 409, st);
+    }
+
+    // Read-only mode refuses offer backup with 403
+    const envRo = makeEnv();
+    try {
+      const { api: roApi } = await envRo.start({ offerPublisher: stub(), sol: { ...mockSol([]), readOnly: true } });
+      const roOffer = (await roApi("POST", "/api/sol/offer/prepare", PREPARE())).body.offer;
+      const roBk = await roApi("POST", "/api/sol/offer/backup", { offer: roOffer.offer });
+      assert.equal(roBk.status, 403);
+    } finally {
+      await envRo.cleanup();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});

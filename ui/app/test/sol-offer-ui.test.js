@@ -75,6 +75,12 @@ function fakeServer(over = {}) {
         },
       });
     },
+    "POST /api/sol/offer/backup": (u, body) => {
+      record("backup", body);
+      const status = typeof over.backupStatus === "function" ? over.backupStatus(body) : over.backupStatus || "saved";
+      if (status === "http_error") return { status: 500, body: { ok: false, error: "Could not access disk" } };
+      return ok({ status });
+    },
   };
   return { st, routes };
 }
@@ -321,7 +327,7 @@ test("no word of Bitcoin on the offer screen or in its code, and the code makes 
   assert.ok(block.length > 5000);
   assert.doesNotMatch(block, /bitcoin|btc|sats|signet/i);
   const urls = [...block.matchAll(/apiJson\("(?:GET|POST)",\s*"([^"]+)"/g)].map((m) => m[1]).sort();
-  assert.deepEqual(urls, ["/api/settings", "/api/sol/offer/post", "/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/status", "/api/sol/offer/sweep", "/api/sol/offers", "/api/sol/swaps/create"]);
+  assert.deepEqual(urls, ["/api/settings", "/api/sol/offer/backup", "/api/sol/offer/post", "/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/status", "/api/sol/offer/sweep", "/api/sol/offers", "/api/sol/swaps/create"]);
   assert.doesNotMatch(block, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b/);
 });
 
@@ -375,4 +381,64 @@ test("v0.5.0 sub-navigation reaches Solana offers in 1 click from the Solana pan
   await page.flush();
   assert.ok(page.byId("sol-offer-screen"));
   assert.equal(squash(textOf(page.byId("sol-offer-line"))), "You give USDC and get NOID. Nothing is posted until you confirm.");
+});
+
+test("v0.5.0 Track 2C: offer card includes one-click Save encrypted offer backup button with saved/cancelled/error feedback, mainnetBlocked & keyReady guards, and zero sol-offers / CSP violations", async () => {
+  let nextStatus = "saved";
+  const { page, srv } = await openOffer({ backupStatus: () => nextStatus });
+  await fill(page);
+  await prepare(page);
+
+  const btn = page.byId(`sol-offer-backup-btn-${ID}`);
+  assert.ok(btn, "Save encrypted offer backup button exists on offer card");
+  assert.equal(textOf(btn), "Save encrypted offer backup");
+  assert.equal(btn.disabled, false);
+
+  // Saved
+  await btn.click();
+  await page.flush();
+  assert.deepEqual(srv.st.calls.at(-1), ["backup", { offer: ID }]);
+  assert.equal(textOf(page.byId(`sol-offer-backup-status-${ID}`)), "Encrypted offer backup saved.");
+  assert.equal(page.byId(`sol-offer-backup-status-${ID}`).classList.contains("ok"), true);
+
+  // Cancelled
+  nextStatus = "cancelled";
+  await page.byId(`sol-offer-backup-btn-${ID}`).click();
+  await page.flush();
+  assert.equal(textOf(page.byId(`sol-offer-backup-status-${ID}`)), "Offer backup cancelled.");
+  assert.equal(page.byId(`sol-offer-backup-status-${ID}`).classList.contains("warn"), true);
+
+  // Refused / HTTP error
+  nextStatus = "cannot_write";
+  await page.byId(`sol-offer-backup-btn-${ID}`).click();
+  await page.flush();
+  assert.match(textOf(page.byId(`sol-offer-backup-status-${ID}`)), /Could not write offer backup/i);
+  assert.equal(page.byId(`sol-offer-backup-status-${ID}`).classList.contains("danger"), true);
+
+  nextStatus = "http_error";
+  await page.byId(`sol-offer-backup-btn-${ID}`).click();
+  await page.flush();
+  assert.match(textOf(page.byId(`sol-offer-backup-status-${ID}`)), /Could not access disk/);
+
+  // keyReady === false disables backup button
+  const missingKey = await openOffer({ keyReady: false });
+  await fill(missingKey.page);
+  await prepare(missingKey.page);
+  assert.equal(missingKey.page.byId(`sol-offer-backup-btn-${ID}`).disabled, true);
+
+  // mainnetBlocked === true disables offer backup button even when an offer is already listed
+  const existingOffer = { offer: ID, chain: "solana", network: "mainnet", asset: "SOL", noid_amount: "10", amount: "0.5", bob_sol: BOB_SOL, bob_noid: MY_NOID, swap_name: SWAP, key_ready: true, folder: `offer-dir/${ID}`, refund: REFUND, created_at: 1800000000, posted: null };
+  const blockedSrv = fakeServer({ caps: { mainnetBlocked: true } });
+  blockedSrv.st.offers = [existingOffer];
+  const blockedPage = await loadPage({ fetch: F.router(blockedSrv.routes) });
+  await blockedPage.window.NoidSolPanel.openWithAsset("sol", { offer: true });
+  await blockedPage.flush();
+  assert.equal(blockedPage.byId(`sol-offer-backup-btn-${ID}`).disabled, true, "mainnetBlocked must disable offer backup button");
+
+  // Static guards on sol-panel.js and sol.css
+  const panelSrc = fs.readFileSync(path.join(APP, "sol-panel.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(APP, "sol.css"), "utf8");
+  assert.equal(panelSrc.includes("sol-offers"), false, 'sol-panel.js must NEVER contain "sol-offers"');
+  assert.equal(cssSrc.includes("sol-offers"), false, 'sol.css must NEVER contain "sol-offers"');
+  assert.doesNotMatch(panelSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|setAttribute\(\s*["']style/);
 });

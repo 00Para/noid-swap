@@ -7,7 +7,7 @@
  *   node sol/scripts/live.js <command> [flags]
  *
  * Commands:
- *   keygen, address, balance, status, watch, lock, claim, refund, close, check-program, sweep
+ *   keygen, address, balance, deposit-plan, status, watch, lock, claim, refund, close, check-program, sweep
  *
  * Safety invariants (enforced in BOTH dry-run and --send; --send is the ONLY thing that broadcasts):
  *   - Dual-RPC consensus (>= 2 distinct endpoints by default) + mandatory `getGenesisHash` chain
@@ -177,6 +177,7 @@ const SWAP_REQUIRED_ROLE = nullProtoMap({
   close: "bob",
   status: null,
   watch: null,
+  "deposit-plan": null,
 });
 
 const SWAP_REFUSED_PHASES = nullProtoMap({
@@ -188,6 +189,7 @@ const SWAP_REFUSED_PHASES = nullProtoMap({
   close: Object.freeze(new Set(["created", "noid_funded", "sol_locked"])),
   status: Object.freeze(new Set()),
   watch: Object.freeze(new Set()),
+  "deposit-plan": Object.freeze(new Set()),
 });
 
 const SWAP_EXPECTED_INTENT = nullProtoMap({
@@ -197,6 +199,7 @@ const SWAP_EXPECTED_INTENT = nullProtoMap({
   close: "close_sol",
   status: null,
   watch: null,
+  "deposit-plan": null,
 });
 
 const MAX_U64 = (1n << 64n) - 1n;
@@ -2638,6 +2641,381 @@ async function balance(ctx, args) {
   return result;
 }
 
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/\.+$/, "");
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+}
+
+function toNonNegBigInt(name, raw) {
+  if (typeof raw === "bigint") {
+    if (raw < 0n) throw new UserError(`${name} must be a non-negative integer`);
+    return raw;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new UserError(`${name} must be a non-negative safe integer`);
+    }
+    return BigInt(raw);
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!/^\d+$/.test(s)) {
+      throw new UserError(`${name} must be a non-negative base-10 integer`);
+    }
+    return BigInt(s);
+  }
+  throw new UserError(`${name} must be a non-negative integer or BigInt`);
+}
+
+/**
+ * Pure exact-BigInt deposit & rent planner for Solana HTLC swaps (100% read-only, zero I/O).
+ *
+ * Formulas (all exact BigInt lamports / token base units):
+ * - Bob (SOL): swap_amount + escrowRent + txFee + zeroByteRent (0 if escrowAlreadyLocked)
+ * - Bob (USDC/USDT): token = swap_amount; SOL = escrowRent + ataRent + txFee + zeroByteRent (0 if escrowAlreadyLocked)
+ * - Alice (SOL): SOL = txFee + zeroByteRent (validates fee-payer rent safety before Claim)
+ * - Alice (USDC/USDT): SOL = (ataExists ? 0 : ataRent) + txFee + zeroByteRent
+ */
+function computeDepositPlan(input) {
+  if (!input || typeof input !== "object") {
+    throw new UserError("computeDepositPlan requires an options object");
+  }
+  const role = String(input.role || "").trim().toLowerCase();
+  if (role !== "bob" && role !== "alice") {
+    throw new UserError(`invalid role "${role}": expected "bob" or "alice"`);
+  }
+  const asset = String(input.asset || "").trim().toLowerCase();
+  if (asset !== "sol" && asset !== "usdc" && asset !== "usdt") {
+    throw new UserError(`invalid asset "${asset}": expected "sol", "usdc", or "usdt"`);
+  }
+  const isNative = asset === "sol";
+  const symbol = asset.toUpperCase();
+  const decimals = Number.isInteger(input.decimals) ? input.decimals : isNative ? 9 : 6;
+  const cluster = input.cluster ? String(input.cluster) : DEFAULT_CLUSTER;
+  const depositAddress =
+    typeof input.depositAddress === "string" ? input.depositAddress : null;
+
+  const swapAmount = toNonNegBigInt("swapAmountUnits", input.swapAmountUnits ?? 0n);
+  const solBalance = toNonNegBigInt("solBalanceLamports", input.solBalanceLamports ?? 0n);
+  const tokenBalance = isNative
+    ? 0n
+    : toNonNegBigInt("tokenBalanceUnits", input.tokenBalanceUnits ?? 0n);
+  const zeroByteRent = toNonNegBigInt(
+    "zeroByteRent",
+    input.zeroByteRent !== undefined ? input.zeroByteRent : SOLANA_RENT_EXEMPT_ZERO_BYTES
+  );
+  const escrowRent = toNonNegBigInt(
+    "escrowRent",
+    input.escrowRent !== undefined ? input.escrowRent : ESCROW_RENT_LAMPORTS
+  );
+  const ataRent = toNonNegBigInt(
+    "ataRent",
+    input.ataRent !== undefined ? input.ataRent : ATA_RENT_LAMPORTS
+  );
+  const txFee = toNonNegBigInt("txFeeLamports", input.txFeeLamports ?? BASE_TX_FEE_LAMPORTS);
+
+  const escrowAlreadyLocked = Boolean(input.escrowAlreadyLocked);
+  const ataExists = isNative ? null : Boolean(input.ataExists);
+  const ataFrozen = isNative ? false : Boolean(input.ataFrozen);
+  const warnings = Array.isArray(input.warnings) ? input.warnings.slice() : [];
+
+  let solRequired = 0n;
+  let tokenRequired = 0n;
+  const breakdown = [];
+  const addLine = (label, lamports) => {
+    breakdown.push({
+      label,
+      lamports: lamports.toString(),
+      sol: formatUnits(lamports, 9),
+    });
+  };
+
+  if (role === "bob") {
+    if (escrowAlreadyLocked) {
+      solRequired = 0n;
+      tokenRequired = 0n;
+    } else if (isNative) {
+      solRequired = swapAmount + escrowRent + txFee + zeroByteRent;
+      addLine("Swap amount (SOL)", swapAmount);
+      addLine("Escrow PDA rent (228 bytes)", escrowRent);
+      addLine("Estimated lock transaction fee", txFee);
+      addLine("Fee-payer rent-exempt buffer (0 bytes)", zeroByteRent);
+    } else {
+      tokenRequired = swapAmount;
+      solRequired = escrowRent + ataRent + txFee + zeroByteRent;
+      addLine("Escrow PDA rent (228 bytes)", escrowRent);
+      addLine("Escrow vault ATA rent (165 bytes)", ataRent);
+      addLine("Estimated lock transaction fee", txFee);
+      addLine("Fee-payer rent-exempt buffer (0 bytes)", zeroByteRent);
+    }
+  } else {
+    tokenRequired = 0n;
+    if (isNative) {
+      solRequired = txFee + zeroByteRent;
+      addLine("Estimated claim transaction fee", txFee);
+      addLine("Fee-payer rent-exempt buffer (0 bytes)", zeroByteRent);
+    } else if (!ataExists) {
+      solRequired = ataRent + txFee + zeroByteRent;
+      addLine("Destination ATA rent (165 bytes)", ataRent);
+      addLine("Estimated claim transaction fee", txFee);
+      addLine("Fee-payer rent-exempt buffer (0 bytes)", zeroByteRent);
+    } else {
+      solRequired = txFee + zeroByteRent;
+      addLine("Estimated claim transaction fee", txFee);
+      addLine("Fee-payer rent-exempt buffer (0 bytes)", zeroByteRent);
+    }
+  }
+
+  const solShortfall = solBalance >= solRequired ? 0n : solRequired - solBalance;
+  const tokenShortfall = tokenBalance >= tokenRequired ? 0n : tokenRequired - tokenBalance;
+  const ready =
+    role === "bob" && escrowAlreadyLocked
+      ? true
+      : solShortfall === 0n && tokenShortfall === 0n && !ataFrozen;
+
+  const checkedAt =
+    typeof input.checkedAt === "string" && input.checkedAt.length > 0
+      ? input.checkedAt
+      : new Date().toISOString();
+
+  const priorityFeeStr =
+    input.priorityFeeMicroLamports !== undefined && input.priorityFeeMicroLamports !== null
+      ? toNonNegBigInt("priorityFeeMicroLamports", input.priorityFeeMicroLamports).toString()
+      : null;
+
+  return {
+    ok: true,
+    command: "deposit-plan",
+    ready,
+    role,
+    asset,
+    symbol,
+    decimals,
+    is_native: isNative,
+    cluster,
+    deposit_address: depositAddress,
+    sol_required_lamports: solRequired.toString(),
+    sol_required: formatUnits(solRequired, 9),
+    sol_balance_lamports: solBalance.toString(),
+    sol_balance: formatUnits(solBalance, 9),
+    sol_shortfall_lamports: solShortfall.toString(),
+    sol_shortfall: formatUnits(solShortfall, 9),
+    token_required_units: tokenRequired.toString(),
+    token_required: isNative ? "0" : formatUnits(tokenRequired, decimals),
+    token_balance_units: tokenBalance.toString(),
+    token_balance: isNative ? "0" : formatUnits(tokenBalance, decimals),
+    token_shortfall_units: tokenShortfall.toString(),
+    token_shortfall: isNative ? "0" : formatUnits(tokenShortfall, decimals),
+    breakdown,
+    escrow_already_locked: escrowAlreadyLocked,
+    escrow_pda: input.escrowPda || null,
+    escrow_status: input.escrowStatus || null,
+    ata: isNative ? null : input.ataAddress || null,
+    ata_exists: ataExists,
+    ata_frozen: ataFrozen,
+    mint: input.tokenMint || null,
+    rent_profile: {
+      zero_byte_rent_lamports: zeroByteRent.toString(),
+      ata_rent_lamports: ataRent.toString(),
+      escrow_rent_lamports: escrowRent.toString(),
+    },
+    tx_fee_lamports: txFee.toString(),
+    compute_units: Number.isInteger(input.computeUnits) ? input.computeUnits : null,
+    priority_fee_micro_lamports: priorityFeeStr,
+    checked_at: checkedAt,
+    warnings,
+  };
+}
+
+/**
+ * 3b. `deposit-plan`: 100% read-only dual-RPC deposit & rent requirement calculator for a swap.
+ * NEVER loads a private key, NEVER signs, and NEVER broadcasts transactions.
+ */
+async function depositPlan(ctx, rawArgs) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const env = (ctx && ctx.env) || process.env;
+  const nowFn = (ctx && ctx.nowFn) || Date.now;
+
+  need(rawArgs, "swap");
+  const { args, sw, cluster } = bindSwap(rawArgs, "deposit-plan", { env, fsMod });
+  const warnings = [];
+  const commitment = resolveCommitment(cluster, args.commitment, warnings);
+  const allowPlainHttp = Boolean(args.allowPlainHttp);
+
+  if (args.allowSingleRpc && cluster === "mainnet-beta") {
+    throw new UserError(
+      "--allow-single-rpc is forbidden on mainnet-beta: dual-RPC consensus (>= 2 distinct endpoints) is mandatory"
+    );
+  }
+  if (allowPlainHttp && cluster === "mainnet-beta") {
+    throw new UserError(
+      "--allow-plain-http is forbidden on mainnet-beta: https:// RPC endpoints are mandatory"
+    );
+  }
+  if (!(ctx && ctx.rpcClient)) {
+    const endpoints = resolveRpcEndpoints(cluster, args, env);
+    for (const rawEp of endpoints) {
+      let parsedEp;
+      try {
+        parsedEp = new URL(rawEp);
+      } catch {
+        throw new UserError(`invalid RPC URL: ${redactEndpointUrl(rawEp)}`);
+      }
+      if (parsedEp.protocol === "http:") {
+        if (cluster === "mainnet-beta") {
+          throw new UserError(
+            `refusing plain http:// RPC endpoint ${redactEndpointUrl(rawEp)} on mainnet-beta (https:// required)`
+          );
+        }
+        if (!allowPlainHttp && !isLoopbackHostname(parsedEp.hostname)) {
+          throw new UserError(
+            `refusing plain http:// RPC endpoint ${redactEndpointUrl(rawEp)} without --allow-plain-http (https:// required)`
+          );
+        }
+      }
+    }
+  }
+
+  const { maxPriorityFee, explicitPriorityFee } = parseFeeLimits(args);
+
+  // Determine deposit / fee-payer public key strictly from --wallet-pubkey or public swap fields (NEVER private keys).
+  const swapRoleBuf =
+    sw.solKeyPubkeyBuf !== null
+      ? sw.solKeyPubkeyBuf
+      : sw.role === "bob"
+        ? sw.bobSenderBuf
+        : sw.aliceReceiverBuf;
+  let walletBuf;
+  if (args.walletPubkey !== undefined) {
+    walletBuf = parsePubkeyArg("--wallet-pubkey", args.walletPubkey);
+    if (isReservedPartyPubkey(walletBuf)) {
+      throw new UserError(
+        `refusing reserved Solana system/program/mint address as --wallet-pubkey: ${encodePubkey(walletBuf)}`
+      );
+    }
+    if (!walletBuf.equals(swapRoleBuf)) {
+      warnings.push(
+        `WARNING: --wallet-pubkey ${encodePubkey(walletBuf)} differs from swap ${sw.role} address ${encodePubkey(swapRoleBuf)}`
+      );
+    }
+  } else {
+    walletBuf = swapRoleBuf;
+  }
+  const walletB58 = encodePubkey(walletBuf);
+
+  // Derive lockId / escrow PDA if timelock or observed/intent lock_id is available so we can check if already locked.
+  let lockIdBuf = null;
+  if (sw.observedLockIdBuf !== null) {
+    lockIdBuf = sw.observedLockIdBuf;
+  } else if (sw.pendingIntent !== null) {
+    lockIdBuf = sw.pendingIntent.lockIdBuf;
+  } else if (sw.agreedTimelock !== null) {
+    lockIdBuf = computeLockId({
+      sender: sw.bobSenderBuf,
+      receiver: sw.aliceReceiverBuf,
+      mint: sw.mintBuf,
+      amount: sw.amountUnits,
+      lockAddr: sw.hashlockBuf,
+      timelock: sw.agreedTimelock,
+    });
+  }
+  const escrowPdaB58 =
+    lockIdBuf !== null ? encodePubkey(deriveEscrowPda(sw.programIdBuf, lockIdBuf).pubkey) : null;
+
+  const client = buildRpcClient(ctx, args, cluster, {
+    maxPriorityFeeMicroLamports: maxPriorityFee,
+    warnings,
+  });
+
+  const computeUnits = sw.role === "bob" ? DEFAULT_LOCK_CU_ESTIMATE : DEFAULT_COMPUTE_UNITS;
+  const priorityAccounts = [sw.programIdB58, walletB58];
+  if (escrowPdaB58) priorityAccounts.push(escrowPdaB58);
+
+  const ataB58 = sw.assetInfo.isNative
+    ? null
+    : encodePubkey(findAssociatedTokenAddressSync(walletBuf, sw.assetInfo.mint).pubkey);
+
+  const [rentProfile, feeChoice, solBal, lockState, splState, mintState] = await Promise.all([
+    getClusterRentProfile(client, { commitment }),
+    resolveInitialPriorityFee(client, explicitPriorityFee, maxPriorityFee, priorityAccounts),
+    client.getBalance(walletB58, { commitment }),
+    lockIdBuf !== null
+      ? client.getEscrowLock(sw.programIdB58, lockIdBuf, { commitment })
+      : Promise.resolve(null),
+    ataB58 !== null
+      ? client.getSplAccountState(ataB58, { commitment })
+      : Promise.resolve(null),
+    !sw.assetInfo.isNative
+      ? client.getSplMintState(sw.assetInfo.mintB58, { commitment })
+      : Promise.resolve(null),
+  ]);
+
+  let tokenBalanceUnits = 0n;
+  let ataExists = false;
+  let ataFrozen = false;
+
+  if (!sw.assetInfo.isNative) {
+    if (mintState && mintState.hasFreezeAuthority) {
+      warnings.push(
+        `WARNING [stablecoinIssuerFreezeRisk]: ${sw.assetInfo.symbol} mint ${sw.assetInfo.mintB58} has active freezeAuthority ${mintState.freezeAuthorityB58}`
+      );
+    }
+    if (splState !== null) {
+      if (!splState.mint.equals(sw.assetInfo.mint)) {
+        throw new UserError(
+          `ATA ${ataB58} mint mismatch: expected ${sw.assetInfo.mintB58}, got ${encodePubkey(splState.mint)}`
+        );
+      }
+      if (!splState.owner.equals(walletBuf)) {
+        throw new UserError(
+          `ATA ${ataB58} owner mismatch: expected ${walletB58}, got ${encodePubkey(splState.owner)}`
+        );
+      }
+      ataExists = true;
+      tokenBalanceUnits = splState.amount;
+      ataFrozen = Boolean(splState.isFrozen);
+      if (ataFrozen) {
+        warnings.push(
+          `CRITICAL: ${sw.assetInfo.symbol} ATA ${ataB58} is FROZEN (transfers will fail on-chain)`
+        );
+      }
+    }
+  }
+
+  const txFeeLamports = estimateTxFeeLamports(computeUnits, feeChoice.microLamports, 1);
+
+  const plan = computeDepositPlan({
+    role: sw.role,
+    asset: sw.asset,
+    decimals: sw.assetInfo.decimals,
+    cluster,
+    depositAddress: walletB58,
+    swapAmountUnits: sw.amountUnits,
+    solBalanceLamports: solBal.lamports,
+    tokenBalanceUnits,
+    ataExists,
+    ataFrozen,
+    ataAddress: ataB58,
+    tokenMint: sw.assetInfo.mintB58,
+    escrowAlreadyLocked: lockState !== null,
+    escrowPda: lockState ? lockState.escrowPdaB58 : escrowPdaB58,
+    escrowStatus: lockState ? lockState.statusName : null,
+    zeroByteRent: rentProfile.zeroByteRent,
+    escrowRent: rentProfile.escrowRent,
+    ataRent: rentProfile.ataRent,
+    txFeeLamports,
+    computeUnits,
+    priorityFeeMicroLamports: feeChoice.microLamports,
+    checkedAt: new Date(nowFn()).toISOString(),
+    warnings,
+  });
+
+  plan.commitment = commitment;
+  plan.priority_fee_source = feeChoice.source;
+  plan.swap = formatSwapSummary(sw);
+  return plan;
+}
+
 /**
  * 4. `status`: dual-RPC consensus clock, program immutability, escrow lock state, SPL vault &
  * mint freeze authority, timing gates, and verified `revealed_secret` hash (raw secret NEVER
@@ -4930,6 +5308,16 @@ const SPECS = nullProtoMap({
     flags: nullProtoMap({ ...RPC_FLAGS, address: "v", key: "v", "key-file": "v", asset: "v" }),
     positional: "address",
   }),
+  "deposit-plan": Object.freeze({
+    flags: nullProtoMap({
+      ...RPC_FLAGS,
+      swap: "v",
+      "allow-plain-http": "b",
+      "priority-fee": "v",
+      "max-priority-fee": "v",
+      "wallet-pubkey": "v",
+    }),
+  }),
   status: Object.freeze({
     flags: nullProtoMap({
       ...RPC_FLAGS,
@@ -5048,6 +5436,7 @@ const COMMANDS = nullProtoMap({
   keygen,
   address,
   balance,
+  "deposit-plan": depositPlan,
   status,
   watch,
   lock,
@@ -5071,6 +5460,7 @@ function formatHelp() {
     "  keygen          Generate a fresh Ed25519 Solana keypair (--out FILE mode 0600, or --stdout pipe)",
     "  address         Print canonical Base58 public key for --key FILE or --key-stdin [--expect BASE58]",
     "  balance         Dual-RPC SOL balance (+ optional --asset usdt|usdc ATA balance & frozen status)",
+    "  deposit-plan    Read-only dual-RPC deposit, rent & fee calculator for a --swap FILE (zero private keys)",
     "  status          Dual-RPC consensus clock, program immutability, escrow lock, SPL vault & reveal status",
     "  watch           Poll dual-RPC getEscrowLock until Claimed (Poseidon2b-verified), Refunded, or timeout",
     "  lock            Simulate non-broadcastable dry-run or (--send) broadcast InitLock (SOL / USDT / USDC)",
@@ -5276,6 +5666,7 @@ module.exports = {
   keygen,
   address,
   balance,
+  depositPlan,
   status,
   watch,
   lock,
@@ -5287,6 +5678,7 @@ module.exports = {
 
   // Guards & helpers
   UserError,
+  computeDepositPlan,
   loadKeypair,
   parseKeypairText,
   resolveKeypair,

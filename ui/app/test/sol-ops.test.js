@@ -1703,3 +1703,232 @@ test("0.4.1 polish: runSolBalance, readSolBundle, and runSolKeyFileSweep enforce
     (e) => e.status === 400 && /symlink/i.test(e.message)
   );
 });
+
+test("Track 2C: runSolDepositPlan verifies exact flags against real sol/scripts/live.js parseArgs, enriches display fields, and enforces fail-closed guards", async (t) => {
+  const realLive = require(path.join(REPO, "sol", "scripts", "live.js"));
+  const dir = makeTempSolDir(t);
+
+  const devBobPath = path.join(dir, "bob-sol.sol.json");
+  fs.writeFileSync(devBobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })), "utf8");
+
+  const devUsdcPath = path.join(dir, "bob-usdc.sol.json");
+  fs.writeFileSync(devUsdcPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "noid_funded", sol_amount_units: "25500000" })), "utf8");
+
+  const mainnetPath = path.join(dir, "main-sol.sol.json");
+  fs.writeFileSync(
+    mainnetPath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-mainnet",
+        asset: "sol",
+        phase: "noid_funded",
+        program_id: solInv.SOL_PINNED_PROGRAMS.mainnet,
+      })
+    ),
+    "utf8"
+  );
+
+  // Symlinked swap refused
+  const symSwapPath = path.join(dir, "sym-swap.sol.json");
+  fs.symlinkSync(devBobPath, symSwapPath);
+
+  const calls = [];
+  const fakeExecFile = (bin, args, opts, cb) => {
+    calls.push({ bin, args: [...args], env: { ...(opts && opts.env) } });
+    // Contract check: real sol/scripts/live.js parseArgs MUST accept every flag we emit!
+    const parsedCli = realLive.parseArgs(args.slice(1));
+    assert.equal(parsedCli.command, "deposit-plan");
+    assert.ok(!args.includes("--key") && !args.includes("--key-stdin") && !args.includes("--send") && !args.includes("--secret-file"));
+    assert.equal(opts && opts.env && opts.env.SWAP_PASSPHRASE, undefined, "no passphrase env for read-only deposit-plan");
+
+    const isUsdc = parsedCli.args.swap.endsWith("bob-usdc.sol.json");
+    const isMain = parsedCli.args.swap.endsWith("main-sol.sol.json");
+    const rawPlan = {
+      ok: true,
+      command: "deposit-plan",
+      ready: !isUsdc,
+      role: "bob",
+      asset: isUsdc ? "usdc" : "sol",
+      symbol: isUsdc ? "USDC" : "SOL",
+      decimals: isUsdc ? 6 : 9,
+      is_native: !isUsdc,
+      cluster: isMain ? "mainnet-beta" : "devnet",
+      deposit_address: TEST_BOB_SOL,
+      sol_required_lamports: isUsdc ? "5425160" : "103390880",
+      sol_required: isUsdc ? "0.005425160" : "0.103390880",
+      sol_balance_lamports: isUsdc ? "2000000" : "150000000",
+      sol_balance: isUsdc ? "0.002000000" : "0.150000000",
+      sol_shortfall_lamports: isUsdc ? "3425160" : "0",
+      sol_shortfall: isUsdc ? "0.003425160" : "0.000000000",
+      token_required_units: isUsdc ? "25500000" : "0",
+      token_required: isUsdc ? "25.500000" : "0",
+      token_balance_units: isUsdc ? "10000000" : "0",
+      token_balance: isUsdc ? "10.000000" : "0",
+      token_shortfall_units: isUsdc ? "15500000" : "0",
+      token_shortfall: isUsdc ? "15.500000" : "0",
+      breakdown: [
+        { label: "Escrow PDA rent (228 bytes)", lamports: "2480000", sol: "0.002480000" },
+        { label: "Estimated lock transaction fee", lamports: "5000", sol: "0.000005000" },
+      ],
+      escrow_already_locked: false,
+      checked_at: "2026-12-06T12:00:00.000Z",
+      warnings: ["Check https://rpc-a.example/v2/TOP_SECRET_KEY?api-key=LEAK99"],
+      swap: { file: parsedCli.args.swap, role: "bob", profile: isMain ? "sol-mainnet" : "sol-devnet" },
+    };
+    cb(null, JSON.stringify(rawPlan) + "\n", "");
+  };
+
+  // 1. Devnet dual-RPC + priority fees -> exact flags verified by real live.parseArgs
+  const resSol = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "bob-sol",
+    solRpc: "https://rpc-a.example/v2/TOP_SECRET_KEY?api-key=LEAK99",
+    solRpc2: "https://rpc-b.example",
+    priorityFee: "5000",
+    maxPriorityFee: "50000",
+    liveJsPath: path.join(REPO, "sol", "scripts", "live.js"),
+    nodeBin: process.execPath,
+    timeoutMs: 15000,
+    execFile: fakeExecFile,
+  });
+  assert.equal(resSol.ok, true, JSON.stringify(resSol));
+  assert.equal(resSol.plan.ready, true);
+  assert.equal(resSol.plan.deposit_address, TEST_BOB_SOL);
+  assert.equal(resSol.plan.asset, "sol");
+  assert.equal(resSol.plan.role, "bob");
+  assert.equal(resSol.plan.cluster, "devnet");
+  assert.equal(resSol.plan.sol_required_lamports, "103390880");
+  assert.equal(resSol.plan.sol_required_sol, "0.10339088");
+  assert.equal(resSol.plan.sol_balance_lamports, "150000000");
+  assert.equal(resSol.plan.sol_balance_sol, "0.15");
+  assert.equal(resSol.plan.sol_shortfall_lamports, "0");
+  assert.equal(resSol.plan.sol_shortfall_sol, "0");
+  assert.equal(resSol.plan.token_required_units, "0");
+  assert.equal(resSol.plan.token_required_display, "0");
+  assert.equal(resSol.plan.token_balance_units, "0");
+  assert.equal(resSol.plan.token_balance_display, "0");
+  assert.equal(resSol.plan.token_shortfall_units, "0");
+  assert.equal(resSol.plan.token_shortfall_display, "0");
+  assert.equal(resSol.plan.checked_at, "2026-12-06T12:00:00.000Z");
+  assert.equal(resSol.plan.breakdown.length, 2);
+  assert.equal(resSol.plan.swap.file, undefined, "absolute swap file path must not leak");
+  assert.ok(!JSON.stringify(resSol).includes("TOP_SECRET_KEY"), "RPC path secret must be scrubbed");
+  assert.ok(!JSON.stringify(resSol).includes("LEAK99"), "RPC query secret must be scrubbed");
+  assert.ok(calls[0].args.includes("--priority-fee") && calls[0].args.includes("5000"));
+  assert.ok(calls[0].args.includes("--max-priority-fee") && calls[0].args.includes("50000"));
+
+  // 2. Devnet USDC with single-RPC + allow-plain-http -> display fields & flags verified
+  const resUsdc = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "bob-usdc",
+    solRpc: "http://10.0.0.5:8899",
+    allowSingleRpc: true,
+    allowPlainHttp: true,
+    execFile: fakeExecFile,
+  });
+  assert.equal(resUsdc.ok, true, JSON.stringify(resUsdc));
+  assert.equal(resUsdc.plan.ready, false);
+  assert.equal(resUsdc.plan.sol_shortfall_sol, "0.00342516");
+  assert.equal(resUsdc.plan.token_required_units, "25500000");
+  assert.equal(resUsdc.plan.token_required_display, "25.5");
+  assert.equal(resUsdc.plan.token_balance_units, "10000000");
+  assert.equal(resUsdc.plan.token_balance_display, "10");
+  assert.equal(resUsdc.plan.token_shortfall_units, "15500000");
+  assert.equal(resUsdc.plan.token_shortfall_display, "15.5");
+  assert.ok(calls[1].args.includes("--allow-single-rpc"));
+  assert.ok(calls[1].args.includes("--allow-plain-http"));
+
+  // 3. Mainnet defaults to dual HTTPS RPCs and NEVER passes --allow-single-rpc or --allow-plain-http
+  const resMain = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "main-sol",
+    execFile: fakeExecFile,
+  });
+  assert.equal(resMain.ok, true, JSON.stringify(resMain));
+  assert.equal(resMain.plan.cluster, "mainnet-beta");
+  assert.ok(!calls[2].args.includes("--allow-single-rpc"));
+  assert.ok(!calls[2].args.includes("--allow-plain-http"));
+
+  // 4. Mainnet fails closed on allowSingleRpc, allowPlainHttp, single RPC, or plain http://
+  const mainSingleFlag = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "main-sol",
+    solRpc: "https://rpc-a.example",
+    solRpc2: "https://rpc-b.example",
+    allowSingleRpc: true,
+    execFile: fakeExecFile,
+  });
+  assert.equal(mainSingleFlag.ok, false);
+  assert.equal(mainSingleFlag.code, "INVALID_RPC");
+
+  const mainPlainFlag = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "main-sol",
+    solRpc: "https://rpc-a.example",
+    solRpc2: "https://rpc-b.example",
+    allowPlainHttp: true,
+    execFile: fakeExecFile,
+  });
+  assert.equal(mainPlainFlag.ok, false);
+  assert.equal(mainPlainFlag.code, "INVALID_RPC");
+
+  const mainOneRpc = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "main-sol",
+    solRpc: "https://rpc-a.example",
+    execFile: fakeExecFile,
+  });
+  assert.equal(mainOneRpc.ok, false);
+  assert.equal(mainOneRpc.code, "INVALID_RPC");
+
+  const mainHttpRpc = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "main-sol",
+    solRpc: "http://127.0.0.1:8899",
+    solRpc2: "https://rpc-b.example",
+    execFile: fakeExecFile,
+  });
+  assert.equal(mainHttpRpc.ok, false);
+  assert.equal(mainHttpRpc.code, "INVALID_RPC");
+
+  // 5. Symlink, traversal, missing swap, and invalid priority fee fail closed
+  const symRes = await solOps.runSolDepositPlan({ solDir: dir, id: "sym-swap", solRpc: "https://rpc-a.example", allowSingleRpc: true, execFile: fakeExecFile });
+  assert.equal(symRes.ok, false);
+  assert.match(symRes.error, /symlink/i);
+
+  const travRes = await solOps.runSolDepositPlan({ solDir: dir, id: "../etc/passwd", execFile: fakeExecFile });
+  assert.equal(travRes.ok, false);
+
+  const missingRes = await solOps.runSolDepositPlan({ solDir: dir, id: "does-not-exist", execFile: fakeExecFile });
+  assert.equal(missingRes.ok, false);
+  assert.equal(missingRes.code, "SWAP_NOT_FOUND");
+
+  const badFeeRes = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "bob-sol",
+    solRpc: "https://rpc-a.example",
+    allowSingleRpc: true,
+    priorityFee: "50000",
+    maxPriorityFee: "10000",
+    execFile: fakeExecFile,
+  });
+  assert.equal(badFeeRes.ok, false);
+  assert.equal(badFeeRes.code, "INVALID_FEE");
+
+  // 6. Error redaction when child process fails with RPC credentials in stderr
+  const errRes = await solOps.runSolDepositPlan({
+    solDir: dir,
+    id: "bob-sol",
+    solRpc: "https://rpc-a.example/v2/SECRET_PATH_TOKEN?api-key=SECRET_QUERY",
+    allowSingleRpc: true,
+    execFile: (_bin, _args, _opts, cb) => {
+      const err = new Error("exit 1");
+      err.code = 1;
+      cb(err, "", "RPC error https://rpc-a.example/v2/SECRET_PATH_TOKEN?api-key=SECRET_QUERY failed");
+    },
+  });
+  assert.equal(errRes.ok, false);
+  assert.ok(!errRes.error.includes("SECRET_PATH_TOKEN"));
+  assert.ok(!errRes.error.includes("SECRET_QUERY"));
+});

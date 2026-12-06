@@ -134,6 +134,7 @@ function backupOpen(S, backupPath, outDir, io = fs) {
     if (plain) plain.fill(0);
   }
 
+  const home = Array.isArray(parsed.home) ? parsed.home : [];
   let created = false;
   try {
     io.mkdirSync(outDir, { recursive: false, mode: 0o700 });
@@ -146,8 +147,8 @@ function backupOpen(S, backupPath, outDir, io = fs) {
       const actualSha = crypto.createHash("sha256").update(io.readFileSync(dst)).digest("hex");
       if (actualSha !== ent.sha256) throw new Error("checksum mismatch after writing extracted file");
     }
-    if (Array.isArray(parsed.home) && parsed.home.length > 0) {
-      for (const ent of parsed.home) {
+    if (home.length > 0) {
+      for (const ent of home) {
         const dst = path.join(outDir, "home", ...ent.path.split("/"));
         io.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
         io.writeFileSync(dst, ent.bytes, { flag: "wx", mode: 0o600 });
@@ -159,7 +160,7 @@ function backupOpen(S, backupPath, outDir, io = fs) {
     // hand and moved into runs/ must run under the same gates (audit of 0.2.0, L-4). first_read stays null: the funding pause holds until the first good tick fills it.
     io.writeFileSync(
       path.join(outDir, "restored.json"),
-      `${JSON.stringify({ v: 1, restored_at: new Date().toISOString(), backup_seq: parsed.seq, backup_made_at: parsed.made_at, backup_phase: parsed.phase, first_read: null }, null, 2)}
+      `${JSON.stringify({ v: 1, restored_at: new Date().toISOString(), backup_seq: parsed.seq, backup_made_at: parsed.made_at, backup_phase: parsed.phase ?? null, first_read: null }, null, 2)}
 `,
       { flag: "wx", mode: 0o600 },
     );
@@ -174,15 +175,25 @@ function backupOpen(S, backupPath, outDir, io = fs) {
       }
     }
     throw e;
+  } finally {
+    for (const ent of parsed.files) {
+      if (ent && Buffer.isBuffer(ent.bytes)) ent.bytes.fill(0);
+    }
+    for (const ent of home) {
+      if (ent && Buffer.isBuffer(ent.bytes)) ent.bytes.fill(0);
+    }
   }
 
   return {
+    kind: parsed.kind,
     run_id: parsed.run_id,
-    role: parsed.role,
+    swap_name: parsed.swap_name ?? null,
+    offer_id: parsed.offer_id ?? null,
+    role: parsed.role ?? null,
     profile: parsed.profile,
-    phase: parsed.phase,
+    phase: parsed.phase ?? null,
     files: parsed.files.length,
-    home: parsed.home.length,
+    home: home.length,
   };
 }
 
@@ -219,7 +230,13 @@ function main(argv, { stdin, stdout, stderr, io = fs } = {}) {
     }
     if (cmd === "backup-open") {
       const info = backupOpen(S, path.resolve(arg), path.resolve(arg2), io);
-      stdout(`opened ${info.run_id} (${info.role}, ${info.profile}, phase ${info.phase}, ${info.files} files${info.home ? `, ${info.home} home records` : ""})`);
+      if (info.kind === backupfile.SOL_SWAP_KIND) {
+        stdout(`opened ${info.kind} ${info.swap_name} (${info.role}, ${info.profile}, phase ${info.phase}, ${info.files} files, ${info.home} home records)`);
+      } else if (info.kind === backupfile.SOL_OFFER_KIND) {
+        stdout(`opened ${info.kind} ${info.offer_id} (swap ${info.swap_name}, ${info.profile}, ${info.files} files, ${info.home} home records)`);
+      } else {
+        stdout(`opened ${info.run_id} (${info.role}, ${info.profile}, phase ${info.phase}, ${info.files} files${info.home ? `, ${info.home} home records` : ""})`);
+      }
       return 0;
     }
     if (cmd === "sol-passphrase") {

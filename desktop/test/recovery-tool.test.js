@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const childProcess = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { main } = require("../tools/recovery");
+const { main, backupOpen } = require("../tools/recovery");
 const derive = require("../lib/derive");
 const rc = require("../lib/recoverycode");
 const sealed = require("../lib/sealed");
@@ -222,4 +222,156 @@ test("sol-passphrase: derives the exact passphrase for a Solana offer or swap na
   const proc = childProcess.spawnSync(process.execPath, [TOOL, "sol-passphrase", swapName], { input: CODE, encoding: "utf8" });
   assert.equal(proc.status, 0, proc.stderr);
   assert.equal(proc.stdout.trim(), expectedPass);
+});
+
+test("M-2: backupOpen and CLI backup-open cleanly open real sealed Solana swap and Solana offer .no1dbackup files", () => {
+  const work = tmpDir("no1d-sol-bopen-");
+
+  // --- 1. Real sealed Solana swap .no1dbackup ---
+  const swapName = "sol-bob-mainnet-77";
+  const swapRunId = backupfile.solBackupRunId(swapName);
+  const swapBytes = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      chain: "solana",
+      role: "bob",
+      phase: "sol_locked",
+      public: { sol: { profile: "sol-mainnet", asset: "sol", amount_units: "500000000" } },
+      sol_key: { pubkey: "EMtq5F54UxgEwYx1bmZpRJXNodBPPqjFekwQZNjpzH3w", sealed: { ct: "SOL-SWAP-SECRET-CANARY" } },
+    }) + "\n",
+  );
+  const solKeyBytes = Buffer.from(JSON.stringify({ version: 1, sealed: { ct: "SOL-KEY-SECRET-CANARY" } }) + "\n");
+  const bundleBytes = Buffer.from(JSON.stringify({ v: 1, chain: "solana", hashlock: "c".repeat(64) }) + "\n");
+
+  const swapPlain = backupfile.buildPlain({
+    kind: backupfile.SOL_SWAP_KIND,
+    madeBy: "0.5.0",
+    madeAt: "2026-12-06T12:00:00Z",
+    seq: 2,
+    runId: swapRunId,
+    swapName,
+    role: "bob",
+    profile: "sol-mainnet",
+    chainId: 0,
+    phase: "sol_locked",
+    safetyDigest: "d".repeat(64),
+    files: [
+      { path: `${swapName}.sol.json`, bytes: swapBytes },
+      { path: `${swapName}.sol.json.solkey.json`, bytes: solKeyBytes },
+      { path: `${swapName}.bundle.json`, bytes: bundleBytes },
+    ],
+  });
+  const swapBkKey = derive.backupKey(S, swapRunId);
+  const swapEnv = sealed.seal({ key: swapBkKey, label: backupfile.SEALED_LABEL, runId: swapRunId, fileName: backupfile.SEALED_NAME, plain: swapPlain });
+  swapBkKey.fill(0);
+  swapPlain.fill(0);
+  const swapBkPath = path.join(work, "sol-swap.no1dbackup");
+  fs.writeFileSync(swapBkPath, backupfile.formatOuter({ runId: swapRunId, sealedEnvelope: swapEnv }), "utf8");
+
+  // Direct backupOpen() call on Solana swap backup
+  const swapOutDirect = path.join(work, "sol-swap-direct");
+  const swapInfo = backupOpen(S, swapBkPath, swapOutDirect);
+  assert.deepEqual(swapInfo, {
+    kind: backupfile.SOL_SWAP_KIND,
+    run_id: swapRunId,
+    swap_name: swapName,
+    offer_id: null,
+    role: "bob",
+    profile: "sol-mainnet",
+    phase: "sol_locked",
+    files: 3,
+    home: 0,
+  });
+  assert.deepEqual(fs.readFileSync(path.join(swapOutDirect, `${swapName}.sol.json`)), swapBytes);
+  assert.deepEqual(fs.readFileSync(path.join(swapOutDirect, `${swapName}.sol.json.solkey.json`)), solKeyBytes);
+  assert.deepEqual(fs.readFileSync(path.join(swapOutDirect, `${swapName}.bundle.json`)), bundleBytes);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(swapOutDirect, "vault-check.json"), "utf8")).check, derive.keyCheck(S));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(swapOutDirect, "restored.json"), "utf8")).backup_phase, "sol_locked");
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(path.join(swapOutDirect, `${swapName}.sol.json`)).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.join(swapOutDirect, `${swapName}.sol.json.solkey.json`)).mode & 0o777, 0o600);
+  }
+
+  // Real CLI subprocess for Solana swap backup
+  const swapOutCli = path.join(work, "sol-swap-cli");
+  const swapProc = childProcess.spawnSync(process.execPath, [TOOL, "backup-open", swapBkPath, swapOutCli], { input: `${CODE}\n`, encoding: "utf8" });
+  assert.equal(swapProc.status, 0, swapProc.stderr);
+  assert.match(swapProc.stdout, /no1d-sol-swap-backup/);
+  assert.match(swapProc.stdout, new RegExp(swapName));
+  assert.match(swapProc.stdout, /sol-mainnet/);
+  assert.match(swapProc.stdout, /3 files/);
+  assert.match(swapProc.stdout, /0 home records/);
+  assert.equal(swapProc.stdout.includes("undefined"), false);
+  assert.equal(swapProc.stdout.includes("SOL-SWAP-SECRET-CANARY"), false);
+  assert.equal(swapProc.stdout.includes("SOL-KEY-SECRET-CANARY"), false);
+  assert.equal(swapProc.stdout.includes(S.toString("hex")), false);
+
+  // --- 2. Real sealed Solana offer .no1dbackup ---
+  const offerId = "abcdef0123456789abcdef0123456789";
+  const offerSwapName = `offer-${offerId.slice(0, 12)}`;
+  const offerRunId = backupfile.solBackupRunId(offerSwapName);
+  const offerBytes = Buffer.from(JSON.stringify({ v: 1, id: offerId, code: "no1dinv1:dummy", created_at: 1796550000 }) + "\n");
+  const offerKeyBytes = Buffer.from(JSON.stringify({ version: 1, sealed: { ct: "SOL-OFFER-KEY-CANARY" } }) + "\n");
+  const offerPostBytes = Buffer.from(JSON.stringify({ v: 1, status: "open" }) + "\n");
+
+  const offerPlain = backupfile.buildPlain({
+    kind: backupfile.SOL_OFFER_KIND,
+    madeBy: "0.5.0",
+    madeAt: "2026-12-06T12:30:00Z",
+    seq: 1,
+    runId: offerRunId,
+    offerId,
+    swapName: offerSwapName,
+    profile: "sol-mainnet",
+    chainId: 0,
+    safetyDigest: "e".repeat(64),
+    files: [
+      { path: "offer.json", bytes: offerBytes },
+      { path: "sol-key.json", bytes: offerKeyBytes },
+      { path: "offer-post.json", bytes: offerPostBytes },
+    ],
+  });
+  const offerBkKey = derive.backupKey(S, offerRunId);
+  const offerEnv = sealed.seal({ key: offerBkKey, label: backupfile.SEALED_LABEL, runId: offerRunId, fileName: backupfile.SEALED_NAME, plain: offerPlain });
+  offerBkKey.fill(0);
+  offerPlain.fill(0);
+  const offerBkPath = path.join(work, "sol-offer.no1dbackup");
+  fs.writeFileSync(offerBkPath, backupfile.formatOuter({ runId: offerRunId, sealedEnvelope: offerEnv }), "utf8");
+
+  // Direct backupOpen() call on Solana offer backup (no home, no registry, no role, no phase!)
+  const offerOutDirect = path.join(work, "sol-offer-direct");
+  const offerInfo = backupOpen(S, offerBkPath, offerOutDirect);
+  assert.deepEqual(offerInfo, {
+    kind: backupfile.SOL_OFFER_KIND,
+    run_id: offerRunId,
+    swap_name: offerSwapName,
+    offer_id: offerId,
+    role: null,
+    profile: "sol-mainnet",
+    phase: null,
+    files: 3,
+    home: 0,
+  });
+  assert.deepEqual(fs.readFileSync(path.join(offerOutDirect, "offer.json")), offerBytes);
+  assert.deepEqual(fs.readFileSync(path.join(offerOutDirect, "sol-key.json")), offerKeyBytes);
+  assert.deepEqual(fs.readFileSync(path.join(offerOutDirect, "offer-post.json")), offerPostBytes);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(offerOutDirect, "vault-check.json"), "utf8")).check, derive.keyCheck(S));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(offerOutDirect, "restored.json"), "utf8")).backup_phase, null);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(path.join(offerOutDirect, "sol-key.json")).mode & 0o777, 0o600);
+  }
+
+  // Real CLI subprocess for Solana offer backup
+  const offerOutCli = path.join(work, "sol-offer-cli");
+  const offerProc = childProcess.spawnSync(process.execPath, [TOOL, "backup-open", offerBkPath, offerOutCli], { input: `${CODE}\n`, encoding: "utf8" });
+  assert.equal(offerProc.status, 0, offerProc.stderr);
+  assert.match(offerProc.stdout, /no1d-sol-offer-backup/);
+  assert.match(offerProc.stdout, new RegExp(offerId));
+  assert.match(offerProc.stdout, new RegExp(offerSwapName));
+  assert.match(offerProc.stdout, /sol-mainnet/);
+  assert.match(offerProc.stdout, /3 files/);
+  assert.match(offerProc.stdout, /0 home records/);
+  assert.equal(offerProc.stdout.includes("undefined"), false);
+  assert.equal(offerProc.stdout.includes("SOL-OFFER-KEY-CANARY"), false);
+  assert.equal(offerProc.stdout.includes(S.toString("hex")), false);
 });

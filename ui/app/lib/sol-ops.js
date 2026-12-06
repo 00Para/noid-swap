@@ -2513,6 +2513,237 @@ async function runSolBalance(params, deps = {}) {
   };
 }
 
+const MAX_U64 = (1n << 64n) - 1n;
+
+function depositPlanFail(error, code, status = 400, scrubOpts = {}) {
+  const cleanMsg = scrubUrlCreds(String(error || "Deposit plan failed"), scrubOpts);
+  const out = {
+    ok: false,
+    error: cleanMsg,
+    code: typeof code === "string" && code ? code : "DEPOSIT_PLAN_FAILED",
+  };
+  Object.defineProperty(out, "status", { value: status, enumerable: false });
+  return out;
+}
+
+function normalizeDepositPlan(raw, swap, urls) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw solError("live.js deposit-plan returned unexpected shape", { status: 500, code: "INVALID_OUTPUT" });
+  }
+  const asset = String(raw.asset || swap.asset || "sol").trim().toLowerCase();
+  const isNative = asset === "sol";
+  const decimals = Number.isInteger(raw.decimals) ? raw.decimals : isNative ? 9 : 6;
+  const pickUint = (v) => {
+    const s = String(v ?? "0").trim();
+    return UINT_RE.test(s) ? s : "0";
+  };
+
+  const solReq = pickUint(raw.sol_required_lamports);
+  const solBal = pickUint(raw.sol_balance_lamports);
+  const solShort = pickUint(raw.sol_shortfall_lamports);
+  const tokReq = isNative ? "0" : pickUint(raw.token_required_units);
+  const tokBal = isNative ? "0" : pickUint(raw.token_balance_units);
+  const tokShort = isNative ? "0" : pickUint(raw.token_shortfall_units);
+
+  const fallbackAddr =
+    swap.hasSolKey && swap.solKeyPubkey
+      ? swap.solKeyPubkey
+      : swap.role === "alice"
+        ? swap.aliceReceiver
+        : swap.bobSender;
+
+  const warnings = Array.isArray(raw.warnings)
+    ? raw.warnings.map((w) => scrubUrlCreds(w, { urls }))
+    : [];
+
+  const breakdown = Array.isArray(raw.breakdown)
+    ? raw.breakdown
+        .filter((b) => b && typeof b === "object")
+        .map((b) => {
+          const lamports = pickUint(b.lamports);
+          return {
+            label: stripControlChars(String(b.label || "")),
+            lamports,
+            sol: formatUnits(lamports, 9),
+          };
+        })
+    : [];
+
+  const copy = { ...raw };
+  if (copy.swap && typeof copy.swap === "object") {
+    const { file: _omitFile, ...safeSwapSummary } = copy.swap;
+    void _omitFile;
+    copy.swap = safeSwapSummary;
+  }
+
+  const enriched = {
+    ...copy,
+    ok: true,
+    command: "deposit-plan",
+    ready: Boolean(raw.ready),
+    role: typeof raw.role === "string" && raw.role ? raw.role : swap.role,
+    asset,
+    symbol: typeof raw.symbol === "string" && raw.symbol ? raw.symbol : asset.toUpperCase(),
+    decimals,
+    is_native: isNative,
+    cluster: typeof raw.cluster === "string" && raw.cluster ? raw.cluster : profileMeta(swap.profile).cluster,
+    deposit_address: typeof raw.deposit_address === "string" && raw.deposit_address ? raw.deposit_address : fallbackAddr,
+    sol_required_lamports: solReq,
+    sol_required_sol: formatUnits(solReq, 9),
+    sol_balance_lamports: solBal,
+    sol_balance_sol: formatUnits(solBal, 9),
+    sol_shortfall_lamports: solShort,
+    sol_shortfall_sol: formatUnits(solShort, 9),
+    token_required_units: tokReq,
+    token_required_display: isNative ? "0" : formatUnits(tokReq, decimals),
+    token_balance_units: tokBal,
+    token_balance_display: isNative ? "0" : formatUnits(tokBal, decimals),
+    token_shortfall_units: tokShort,
+    token_shortfall_display: isNative ? "0" : formatUnits(tokShort, decimals),
+    breakdown,
+    checked_at: typeof raw.checked_at === "string" && raw.checked_at ? raw.checked_at : new Date().toISOString(),
+    warnings,
+  };
+
+  const cleanPlan = secrets.redactDeep(enriched);
+  if (secrets.hasSecretField(cleanPlan)) {
+    throw solError("Internal guard: secret field leaked from deposit-plan output", {
+      status: 500,
+      code: "SECRET_LEAK_GUARD",
+    });
+  }
+  return cleanPlan;
+}
+
+/**
+ * Execute `sol/scripts/live.js deposit-plan` (strictly read-only, zero key stdin piping).
+ * Validates swap id/containment, enforces mainnet dual-RPC & HTTPS rules, passes exact
+ * `live.js deposit-plan` flags, normalizes BigInt + human display fields, and returns
+ * `{ ok: true, plan }` or `{ ok: false, error, code }` (with non-enumerable `.status`).
+ */
+async function runSolDepositPlan(params, deps = {}) {
+  const p = params && typeof params === "object" ? params : {};
+  const effectiveDeps = {
+    ...(deps && typeof deps === "object" ? deps : {}),
+    ...(p.liveJsPath !== undefined ? { liveJsPath: p.liveJsPath } : {}),
+    ...(p.nodeBin !== undefined ? { nodePath: p.nodeBin } : {}),
+    ...(p.nodePath !== undefined ? { nodePath: p.nodePath } : {}),
+    ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
+    ...(p.fs !== undefined ? { fs: p.fs } : {}),
+    ...(p.execFile !== undefined ? { execFile: p.execFile } : {}),
+    ...(p.spawn !== undefined ? { spawn: p.spawn } : {}),
+  };
+
+  const rpcInput = p.solRpc !== undefined ? p.solRpc : p.rpc;
+  const rpc2Input = p.solRpc2 !== undefined ? p.solRpc2 : p.rpc2;
+  const rawCandidateUrls = [
+    ...(Array.isArray(rpcInput) ? rpcInput : [rpcInput]),
+    rpc2Input,
+  ].filter((u) => typeof u === "string" && u.length > 0);
+  let urls = [...rawCandidateUrls];
+
+  try {
+    const fsMod = effectiveDeps.fs || fs;
+    const tools = resolveToolPaths(effectiveDeps);
+    const swapPath = containSolSwapPath(p.solDir || effectiveDeps.solDir, p.id, { mustExist: true, fs: fsMod });
+    const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+    assertMainnetFailClosed(swap.profile);
+
+    const mainnet = isMainnetLike(swap.profile);
+    if (mainnet && p.allowPlainHttp === true) {
+      return depositPlanFail("sol-mainnet forbids --allow-plain-http for Solana", "INVALID_RPC", 400, { urls });
+    }
+    if (mainnet && p.allowSingleRpc === true) {
+      return depositPlanFail("sol-mainnet forbids --allow-single-rpc for Solana", "INVALID_RPC", 400, { urls });
+    }
+
+    const hasRpcInput =
+      (Array.isArray(rpcInput) && rpcInput.some((u) => typeof u === "string" && u.length > 0)) ||
+      (typeof rpcInput === "string" && rpcInput.length > 0);
+    const hasRpc2Input = typeof rpc2Input === "string" && rpc2Input.length > 0;
+    const useMainnetDefaults = mainnet && !hasRpcInput && !hasRpc2Input;
+
+    let rpcFlags;
+    try {
+      rpcFlags = buildLiveRpcFlags({
+        profile: swap.profile,
+        rpc: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[0] : rpcInput,
+        rpc2: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[1] : rpc2Input,
+        allowSingleRpc: p.allowSingleRpc,
+        allowPlainHttp: p.allowPlainHttp,
+        genesisHash: p.genesisHash,
+        commitment: p.commitment,
+      });
+    } catch (e) {
+      return depositPlanFail(
+        (e && e.message) || "Invalid Solana RPC configuration",
+        (e && e.code) || "INVALID_RPC",
+        (e && e.status) || 400,
+        { urls }
+      );
+    }
+    urls = Array.from(new Set([...rawCandidateUrls, ...rpcFlags.urls]));
+    if (mainnet && rpcFlags.urls.some((u) => u.toLowerCase().startsWith("http://"))) {
+      return depositPlanFail(
+        "sol-mainnet requires https:// Solana RPC endpoints (plain http:// refused)",
+        "INVALID_RPC",
+        400,
+        { urls }
+      );
+    }
+
+    const args = [tools.liveJsPath, "deposit-plan", "--swap", swapPath, ...rpcFlags.args];
+    if (!mainnet && p.allowPlainHttp === true) {
+      args.push("--allow-plain-http");
+    }
+
+    let maxFeeVal = null;
+    if (p.maxPriorityFee !== undefined && p.maxPriorityFee !== null && p.maxPriorityFee !== "") {
+      const s = String(p.maxPriorityFee).trim();
+      if (!UINT_RE.test(s) || BigInt(s) > MAX_U64) {
+        return depositPlanFail("max_priority_fee must be a valid non-negative integer", "INVALID_FEE", 400, { urls });
+      }
+      maxFeeVal = BigInt(s);
+      args.push("--max-priority-fee", s);
+    }
+    if (p.priorityFee !== undefined && p.priorityFee !== null && p.priorityFee !== "") {
+      const s = String(p.priorityFee).trim();
+      if (!UINT_RE.test(s) || BigInt(s) > MAX_U64) {
+        return depositPlanFail("priority_fee must be a valid non-negative integer", "INVALID_FEE", 400, { urls });
+      }
+      const feeVal = BigInt(s);
+      if (maxFeeVal !== null && feeVal > maxFeeVal) {
+        return depositPlanFail("priority_fee must not exceed max_priority_fee", "INVALID_FEE", 400, { urls });
+      }
+      args.push("--priority-fee", s);
+    }
+
+    const res = await execTool(
+      tools.nodePath,
+      args,
+      { toolKind: "liveJs", cwd: path.dirname(swapPath), timeoutMs: effectiveDeps.timeoutMs },
+      effectiveDeps
+    );
+    const parsed = parseJsonToolOutput(res, "live.js deposit-plan", { urls });
+    const plan = normalizeDepositPlan(parsed, swap, urls);
+    return { ok: true, plan };
+  } catch (e) {
+    const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    const code =
+      (e && typeof e.code === "string" && e.code) ||
+      (status === 404
+        ? "SWAP_NOT_FOUND"
+        : status === 504
+          ? "TIMEOUT"
+          : status === 409
+            ? "CONFLICT"
+            : status === 500
+              ? "EXEC_FAILED"
+              : "DEPOSIT_PLAN_FAILED");
+    return depositPlanFail((e && e.message) || "live.js deposit-plan failed", code, status, { urls });
+  }
+}
+
 const MAX_BUNDLE_FILE_BYTES = 65536;
 
 /**
@@ -3851,6 +4082,7 @@ function createSolOps(deps = {}) {
     runSolTick: (params) => runSolTick(withSolDir(params), deps),
     runSolStatus: (params) => runSolStatus(withSolDir(params), deps),
     runSolBalance: (params) => runSolBalance(withSolDir(params), deps),
+    runSolDepositPlan: (params) => runSolDepositPlan(withSolDir(params), deps),
     runSolCheckProgram: (params) => runSolCheckProgram(params, deps),
     runSolClaimNoid: (params) => runSolClaimNoid(withSolDir(params), deps),
     runSolHtlcAction: (params) => runSolHtlcAction(withSolDir(params), deps),
@@ -3862,6 +4094,7 @@ function createSolOps(deps = {}) {
 module.exports = {
   // Constants
   DEVNET_SUGGESTED_PROGRAM_ID,
+  SOL_MAINNET_DEFAULT_RPCS,
   SOL_PROFILES,
   SOL_ASSETS,
   SOL_HTLC_ACTIONS,
@@ -3909,6 +4142,7 @@ module.exports = {
   runSolTick,
   runSolStatus,
   runSolBalance,
+  runSolDepositPlan,
   runSolCheckProgram,
   runSolClaimNoid,
   runSolHtlcAction,

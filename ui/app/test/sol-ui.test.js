@@ -2298,3 +2298,736 @@ test("v0.5.0 Track 1 audit regressions (H-2, M-2, L-2): openSwap clears stale sw
   assert.equal(pageOfferSlow.byId("sol-offer-prepare").disabled, false);
   assert.equal(pageOfferSlow.byId(`sol-offer-sweep-check-${offerId}`).disabled, false);
 });
+
+test("v0.5.0 Track 2C: live Deposit & Rent Readiness calculator renders Deposit ready, shortfall, itemized breakdown, RPC error, terminal omission, and clears cleanly on swap switch", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-deposit-plan-ui-");
+  const readyPath = path.join(tmpDir, "dp-ready-bob.sol.json");
+  const shortPath = path.join(tmpDir, "dp-short-bob.sol.json");
+  const donePath = path.join(tmpDir, "dp-settled.sol.json");
+  fs.writeFileSync(readyPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  fs.writeFileSync(shortPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  fs.writeFileSync(donePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "settled", solKeyPubkey: TEST_ALICE_SOL })), "utf8");
+
+  const swReady = solOps.readSolSwapPublic(readyPath);
+  const swShort = solOps.readSolSwapPublic(shortPath);
+  const swDone = solOps.readSolSwapPublic(donePath);
+
+  const planCalls = [];
+  let failPlan = false;
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [swReady, swShort, swDone],
+    count: 3,
+    programMode: false,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
+    "GET /api/health": () => ({ status: 200, body: { ok: true, mode: "demo", swaps: [], operator: { start_in_demo: true } } }),
+    "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/dp-ready-bob": () => ({ status: 200, body: { ok: true, swap: swReady } }),
+    "GET /api/sol/swaps/dp-short-bob": () => ({ status: 200, body: { ok: true, swap: swShort } }),
+    "GET /api/sol/swaps/dp-settled": () => ({ status: 200, body: { ok: true, swap: swDone } }),
+    "POST /api/sol/swaps/deposit-plan": (_u, body) => {
+      planCalls.push(body);
+      if (failPlan) {
+        return { status: 502, body: { ok: false, error: "Solana RPC unreachable" } };
+      }
+      if (body.id === "dp-ready-bob") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            plan: {
+              ready: true,
+              deposit_address: TEST_BOB_SOL,
+              asset: "usdc",
+              role: "bob",
+              cluster: "devnet",
+              sol_required_lamports: "5413200",
+              sol_required_sol: "0.0054132",
+              sol_balance_lamports: "10000000",
+              sol_balance_sol: "0.01",
+              sol_shortfall_lamports: "0",
+              sol_shortfall_sol: "0",
+              token_required_units: "25000000",
+              token_required_display: "25",
+              token_balance_units: "25000000",
+              token_balance_display: "25",
+              token_shortfall_units: "0",
+              token_shortfall_display: "0",
+              breakdown: [
+                { label: "Escrow rent", lamports: "2477520", sol: "0.00247752" },
+                { label: "Token account rent", lamports: "2039280", sol: "0.00203928" },
+                { label: "Network fee", lamports: "5520", sol: "0.00000552" },
+                { label: "Rent-exemption buffer", lamports: "890880", sol: "0.00089088" },
+              ],
+              checked_at: "2026-12-06T17:00:00Z",
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          plan: {
+            ready: false,
+            deposit_address: TEST_BOB_SOL,
+            asset: "usdc",
+            role: "bob",
+            cluster: "devnet",
+            sol_required_lamports: "5413200",
+            sol_required_sol: "0.0054132",
+            sol_balance_lamports: "913200",
+            sol_balance_sol: "0.0009132",
+            sol_shortfall_lamports: "4500000",
+            sol_shortfall_sol: "0.0045",
+            token_required_units: "25000000",
+            token_required_display: "25",
+            token_balance_units: "0",
+            token_balance_display: "0",
+            token_shortfall_units: "25000000",
+            token_shortfall_display: "25",
+            breakdown: [
+              { label: "Escrow rent", lamports: "2477520", sol: "0.00247752" },
+              { label: "Token account rent", lamports: "2039280", sol: "0.00203928" },
+              { label: "Network fee", lamports: "5520", sol: "0.00000552" },
+              { label: "Rent-exemption buffer", lamports: "890880", sol: "0.00089088" },
+            ],
+            checked_at: "2026-12-06T17:01:00Z",
+          },
+        },
+      };
+    },
+  };
+
+  const page = await loadPage({ hash: "#token=dp-tok", fetch: F.router(routes) });
+  await page.window.No1dSol.openSwap("dp-ready-bob");
+  await page.flush();
+
+  assert.ok(page.byId("sol-deposit-plan-card"), "#sol-deposit-plan-card renders on active swap");
+  assert.ok(page.byId("sol-deposit-plan-btn"), "#sol-deposit-plan-btn renders on active swap");
+  assert.equal(page.byId("sol-deposit-plan-btn").classList.contains("sol-btn-due"), false, "never steals amber --due");
+
+  // Missing RPC shows inline error cleanly without firing POST
+  page.byId("sol-profile-select").value = "sol-devnet";
+  await page.byId("sol-profile-select").fire("change");
+  page.byId("sol-rpc-primary").value = "";
+  await page.byId("sol-rpc-primary").fire("input");
+  await page.byId("sol-deposit-plan-btn").click();
+  await page.flush();
+  assert.equal(planCalls.length, 0);
+  assert.match(textOf(page.byId("sol-deposit-plan-error")), /Solana RPC URL is required/i);
+
+  // Configure RPC + single-RPC (devnet) + priority fees and run deposit plan check -> Deposit ready + itemized breakdown
+  page.byId("sol-rpc-primary").value = "https://api.devnet.solana.com";
+  await page.byId("sol-rpc-primary").fire("input");
+  page.byId("sol-allow-single-rpc").checked = true;
+  await page.byId("sol-allow-single-rpc").fire("change");
+  page.byId("sol-op-priority-fee").value = "10000";
+  await page.byId("sol-op-priority-fee").fire("input");
+  page.byId("sol-op-max-priority-fee").value = "50000";
+  await page.byId("sol-op-max-priority-fee").fire("input");
+
+  await page.byId("sol-deposit-plan-btn").click();
+  await page.flush();
+  assert.equal(planCalls.length, 1);
+  assert.equal(planCalls[0].id, "dp-ready-bob");
+  assert.equal(planCalls[0].sol_rpc, "https://api.devnet.solana.com");
+  assert.equal("sol_rpc_2" in planCalls[0], false, "blank optional sol_rpc_2 must be omitted");
+  assert.equal(planCalls[0].allow_single_rpc, true);
+  assert.equal(planCalls[0].priority_fee, "10000");
+  assert.equal(planCalls[0].max_priority_fee, "50000");
+
+  assert.equal(textOf(page.byId("sol-deposit-plan-status")), "Deposit ready ✓");
+  assert.equal(page.byId("sol-deposit-plan-status").classList.contains("ok"), true);
+  assert.equal(page.byId("sol-deposit-plan-shortfall"), null);
+  const breakdownText = textOf(page.byId("sol-deposit-plan-breakdown"));
+  assert.match(breakdownText, /Escrow rent/);
+  assert.match(breakdownText, /0\.00247752 SOL/);
+  assert.match(breakdownText, /Token account rent/);
+  assert.match(breakdownText, /0\.00203928 SOL/);
+  assert.match(breakdownText, /Network fee/);
+  assert.match(breakdownText, /Rent-exemption buffer/);
+
+  // Switching to Swap B immediately clears Swap A's deposit plan!
+  await page.window.No1dSol.openSwap("dp-short-bob");
+  await page.flush();
+  assert.equal(page.byId("sol-deposit-plan-status"), null, "Swap A plan must not flash on Swap B");
+  assert.equal(page.byId("sol-deposit-plan-breakdown"), null, "Swap A breakdown must clear on switch");
+
+  // Check deposit plan on Swap B -> renders Shortfall with exact missing SOL & USDC
+  await page.byId("sol-deposit-plan-btn").click();
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-deposit-plan-status")), "Shortfall");
+  assert.equal(page.byId("sol-deposit-plan-status").classList.contains("warn"), true);
+  const shortText = textOf(page.byId("sol-deposit-plan-shortfall"));
+  assert.match(shortText, /0\.0045 SOL/);
+  assert.match(shortText, /25 USDC/);
+  assert.ok(page.byId("sol-deposit-plan-breakdown"));
+
+  // RPC failure renders clean inline error
+  failPlan = true;
+  await page.byId("sol-deposit-plan-btn").click();
+  await page.flush();
+  assert.match(textOf(page.byId("sol-deposit-plan-error")), /Solana RPC unreachable/);
+
+  // Terminal swap hides Deposit & Rent Readiness card cleanly
+  await page.window.No1dSol.openSwap("dp-settled");
+  await page.flush();
+  assert.equal(page.byId("sol-deposit-plan-card"), null);
+});
+
+test("v0.5.0 Track 2C: Solana Autopilot arm/disarm/needs_you/clear flow, optional auto_sweep, swap-switch reset, and mainnetBlocked guard", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-ap-ui-");
+  const bobPath = path.join(tmpDir, "ap-bob-usdc.sol.json");
+  const alicePath = path.join(tmpDir, "ap-alice-sol.sol.json");
+  const mainPath = path.join(tmpDir, "ap-main-blocked.sol.json");
+  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  fs.writeFileSync(alicePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "created", solKeyPubkey: TEST_ALICE_SOL })), "utf8");
+  fs.writeFileSync(mainPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-mainnet", asset: "sol", phase: "noid_funded", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+
+  const swBob = solOps.readSolSwapPublic(bobPath);
+  const swAlice = solOps.readSolSwapPublic(alicePath);
+  const swMain = solOps.readSolSwapPublic(mainPath);
+
+  const bobStmts = [
+    { id: "stay_on", text: "This computer stays on and awake until the swap is over." },
+    { id: "no_manual_steps", text: "No step of this swap is sent by hand outside No1d Swap while Solana autopilot is on." },
+    { id: "spl_freeze_risk", text: "I understand that while the Solana escrow program has no admin key, the token issuer holds freeze authority on USDC and can freeze token accounts mid-swap." },
+  ];
+  const aliceStmts = [
+    { id: "stay_on", text: "This computer stays on and awake until the swap is over." },
+    { id: "no_manual_steps", text: "No step of this swap is sent by hand outside No1d Swap while Solana autopilot is on." },
+  ];
+
+  const apState = {
+    "ap-bob-usdc": {
+      armed: false,
+      valid: false,
+      invalid_reason: null,
+      needs_you: false,
+      needs_you_reason: null,
+      auto_sweep: false,
+      sweep_to: null,
+      last_tick_at: null,
+      last_step: null,
+      last_error: null,
+      statements_required: bobStmts,
+      expected_typed: "25 USDC",
+    },
+    "ap-alice-sol": {
+      armed: true,
+      valid: true,
+      invalid_reason: null,
+      needs_you: true,
+      needs_you_reason: "Broadcast timed out — verify on-chain before continuing.",
+      auto_sweep: false,
+      sweep_to: null,
+      last_tick_at: 1735000100,
+      last_step: "claim_noid",
+      last_error: "HTTP 504 timeout",
+      statements_required: aliceStmts,
+      expected_typed: "10 NOID",
+    },
+    "ap-main-blocked": {
+      armed: false,
+      valid: false,
+      invalid_reason: "Swap terms changed since approval — autopilot invalidated",
+      needs_you: false,
+      needs_you_reason: null,
+      auto_sweep: false,
+      sweep_to: null,
+      last_tick_at: null,
+      last_step: null,
+      last_error: null,
+      statements_required: aliceStmts,
+      expected_typed: "0.1 SOL",
+    },
+  };
+
+  const apCalls = [];
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [swBob, swAlice],
+    count: 2,
+    programMode: true,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601", noid_payout: ALICE_NOID } } }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/ap-bob-usdc": () => ({ status: 200, body: { ok: true, swap: swBob } }),
+    "GET /api/sol/swaps/ap-alice-sol": () => ({ status: 200, body: { ok: true, swap: swAlice } }),
+    "GET /api/sol/swaps/ap-bob-usdc/autopilot": () => ({ status: 200, body: { ok: true, autopilot: apState["ap-bob-usdc"] } }),
+    "GET /api/sol/swaps/ap-alice-sol/autopilot": () => ({ status: 200, body: { ok: true, autopilot: apState["ap-alice-sol"] } }),
+    "POST /api/sol/swaps/autopilot/arm": (_u, body) => {
+      apCalls.push(["arm", body]);
+      apState[body.id] = {
+        ...apState[body.id],
+        armed: true,
+        valid: true,
+        invalid_reason: null,
+        needs_you: false,
+        needs_you_reason: null,
+        auto_sweep: Boolean(body.auto_sweep),
+        sweep_to: body.auto_sweep ? body.sweep_to : null,
+        last_step: "armed",
+      };
+      return { status: 200, body: { ok: true, autopilot: apState[body.id] } };
+    },
+    "POST /api/sol/swaps/autopilot/disarm": (_u, body) => {
+      apCalls.push(["disarm", body]);
+      apState[body.id] = { ...apState[body.id], armed: false, valid: false, last_step: "disarmed" };
+      return { status: 200, body: { ok: true, autopilot: apState[body.id] } };
+    },
+    "POST /api/sol/swaps/autopilot/clear-needs-you": (_u, body) => {
+      apCalls.push(["clear", body]);
+      apState[body.id] = { ...apState[body.id], needs_you: false, needs_you_reason: null, last_error: null };
+      return { status: 200, body: { ok: true, autopilot: apState[body.id] } };
+    },
+  };
+
+  const page = await loadPage({ hash: "#token=ap-tok", fetch: F.router(routes) });
+  await page.window.No1dSol.openSwap("ap-bob-usdc");
+  await page.flush();
+
+  // 1. Unarmed swap renders Manual mode + setup form + all inputs pass security scan
+  assert.ok(page.byId("sol-autopilot-card"));
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Manual mode");
+  assert.ok(page.byId("sol-autopilot-setup"));
+  assert.match(textOf(page.byId("sol-ap-expected")), /25 USDC/);
+  assert.equal(page.byId("sol-autopilot-arm-btn").disabled, true);
+  assert.equal(page.byId("sol-ap-sweep-to").disabled, true);
+  for (const c of page.byId("sol-root").all((n) => n.tag === "input" || n.tag === "textarea" || n.tag === "select")) {
+    const sig = `${c.attrs.type || ""} ${c.attrs.id || ""} ${c.attrs.name || ""} ${c.attrs.placeholder || ""}`;
+    assert.doesNotMatch(sig, /pass(word|phrase)?|secret|recovery|mnemonic|seed|private|invite|\bkey\b|token/i, sig);
+  }
+  for (const lbl of page.byId("sol-root").all((n) => n.tag === "label")) {
+    assert.doesNotMatch(textOf(lbl), /passphrase|recovery code|private key|invite secret|master secret/i, textOf(lbl));
+  }
+
+  // Fill statements + typed amount + auto_sweep, then test swap-switch reset before arming
+  for (const st of bobStmts) {
+    const cb = page.byId(`sol-ap-stmt-${st.id}`);
+    cb.checked = true;
+    await cb.fire("change");
+  }
+  assert.equal(page.byId("sol-autopilot-arm-btn").disabled, true, "arm stays disabled while typed amount is empty");
+  page.byId("sol-ap-typed").value = "25 USDC";
+  await page.byId("sol-ap-typed").fire("input");
+  assert.equal(page.byId("sol-autopilot-arm-btn").disabled, false);
+
+  page.byId("sol-ap-autosweep").checked = true;
+  await page.byId("sol-ap-autosweep").fire("change");
+  assert.equal(page.byId("sol-ap-sweep-to").disabled, false, "checking auto_sweep enables #sol-ap-sweep-to");
+  assert.equal(page.byId("sol-autopilot-arm-btn").disabled, true, "arm disabled until sweep_to destination is entered");
+  page.byId("sol-ap-sweep-to").value = TEST_ALICE_SOL;
+  await page.byId("sol-ap-sweep-to").fire("input");
+  assert.equal(page.byId("sol-autopilot-arm-btn").disabled, false);
+
+  // Switch to ap-alice-sol: shows Needs attention + clear button, maps claim_noid cleanly (zero dev jargon!)
+  await page.window.No1dSol.openSwap("ap-alice-sol");
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Needs attention");
+  assert.match(textOf(page.byId("sol-autopilot-needs-you")), /Broadcast timed out/);
+  assert.match(textOf(page.byId("sol-autopilot-card")), /Claimed NOID/);
+  assert.doesNotMatch(textOf(page.byId("sol-autopilot-card")), /claim_noid/, "raw step key must not leak to primary stage");
+
+  // Clear needs_you -> POST /api/sol/swaps/autopilot/clear-needs-you -> switches to Autopilot ON
+  await page.byId("sol-autopilot-clear-btn").click();
+  await page.flush();
+  assert.deepEqual(apCalls.at(-1), ["clear", { id: "ap-alice-sol" }]);
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Autopilot ON");
+  assert.equal(page.byId("sol-autopilot-needs-you"), null);
+
+  // Disarm -> POST /api/sol/swaps/autopilot/disarm -> back to Manual mode
+  await page.byId("sol-autopilot-disarm-btn").click();
+  await page.flush();
+  assert.deepEqual(apCalls.at(-1), ["disarm", { id: "ap-alice-sol" }]);
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Manual mode");
+
+  // Switch back to ap-bob-usdc -> previous form inputs were cleanly reset!
+  await page.window.No1dSol.openSwap("ap-bob-usdc");
+  await page.flush();
+  assert.equal(page.byId("sol-ap-typed").value, "", "typed amount must reset on swap switch");
+  assert.equal(page.byId("sol-ap-autosweep").checked, false, "auto_sweep must reset on swap switch");
+  assert.equal(page.byId("sol-ap-sweep-to").value, "", "sweep_to must reset on swap switch");
+  assert.equal(page.byId("sol-ap-sweep-to").disabled, true);
+
+  // Configure devnet RPC and arm with auto_sweep -> POST /api/sol/swaps/autopilot/arm
+  page.byId("sol-profile-select").value = "sol-devnet";
+  await page.byId("sol-profile-select").fire("change");
+  page.byId("sol-rpc-primary").value = "https://api.devnet.solana.com";
+  await page.byId("sol-rpc-primary").fire("input");
+  for (const st of bobStmts) {
+    const cb = page.byId(`sol-ap-stmt-${st.id}`);
+    cb.checked = true;
+    await cb.fire("change");
+  }
+  page.byId("sol-ap-typed").value = "25 USDC";
+  await page.byId("sol-ap-typed").fire("input");
+  page.byId("sol-ap-autosweep").checked = true;
+  await page.byId("sol-ap-autosweep").fire("change");
+  page.byId("sol-ap-sweep-to").value = TEST_ALICE_SOL;
+  await page.byId("sol-ap-sweep-to").fire("input");
+
+  await page.byId("sol-autopilot-arm-btn").click();
+  await page.flush();
+  const [armTag, armBody] = apCalls.at(-1);
+  assert.equal(armTag, "arm");
+  assert.equal(armBody.id, "ap-bob-usdc");
+  assert.deepEqual(armBody.statements, { stay_on: true, no_manual_steps: true, spl_freeze_risk: true });
+  assert.equal(armBody.typed_amount, "25 USDC");
+  assert.equal(armBody.auto_sweep, true);
+  assert.equal(armBody.sweep_to, TEST_ALICE_SOL);
+  assert.equal(armBody.sol_rpc, "https://api.devnet.solana.com");
+  assert.equal(armBody.noid_rpc, "http://127.0.0.1:9601");
+  assert.equal("sol_rpc_2" in armBody, false, "blank optional sol_rpc_2 must be omitted");
+  assert.equal("noid_rpc_2" in armBody, false, "blank optional noid_rpc_2 must be omitted");
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Autopilot ON");
+  assert.match(textOf(page.byId("sol-autopilot-card")), new RegExp(TEST_ALICE_SOL));
+  assert.ok(page.byId("sol-autopilot-disarm-btn"));
+
+  // Mainnet fail-closed guard + Autopilot stopped (invalid_reason) display
+  const blockedPage = await loadPage({
+    hash: "#token=ap-blocked",
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog() }),
+      "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1 } } }),
+      "GET /api/sol/state": () => ({
+        status: 200,
+        body: {
+          ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+          mainnetBlocked: true,
+          solDirConfigured: true,
+          swaps: [swMain],
+          count: 1,
+        },
+      }),
+      "GET /api/sol/swaps/ap-main-blocked": () => ({ status: 200, body: { ok: true, swap: swMain } }),
+      "GET /api/sol/swaps/ap-main-blocked/autopilot": () => ({ status: 200, body: { ok: true, autopilot: apState["ap-main-blocked"] } }),
+    }),
+  });
+  await blockedPage.window.No1dSol.openSwap("ap-main-blocked");
+  await blockedPage.flush();
+  assert.equal(textOf(blockedPage.byId("sol-autopilot-status")), "Autopilot stopped");
+  assert.match(textOf(blockedPage.byId("sol-autopilot-invalid")), /Swap terms changed/);
+  for (const st of aliceStmts) {
+    const cb = blockedPage.byId(`sol-ap-stmt-${st.id}`);
+    cb.checked = true;
+    await cb.fire("change");
+  }
+  blockedPage.byId("sol-ap-typed").value = "0.1 SOL";
+  await blockedPage.byId("sol-ap-typed").fire("input");
+  assert.equal(blockedPage.byId("sol-autopilot-arm-btn").disabled, true, "mainnetBlocked must strictly disable Autopilot arm");
+  assert.equal(blockedPage.byId("sol-deposit-plan-btn").disabled, true, "mainnetBlocked must strictly disable Deposit & Rent check");
+  assert.equal(blockedPage.byId("sol-backup-btn").disabled, true, "mainnetBlocked must strictly disable swap backup button");
+});
+
+test("v0.5.0 Track 2C: one-click encrypted swap backup (#sol-backup-btn), swap-switch reset, zero 'sol-offers' strings, and strict CSP compliance", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-backup-ui-");
+  const swAPath = path.join(tmpDir, "bk-swap-a.sol.json");
+  const swBPath = path.join(tmpDir, "bk-swap-b.sol.json");
+  fs.writeFileSync(swAPath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "created" })), "utf8");
+  fs.writeFileSync(swBPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "usdc", phase: "settled", solKeyPubkey: TEST_BOB_SOL })), "utf8");
+  const swA = solOps.readSolSwapPublic(swAPath);
+  const swB = solOps.readSolSwapPublic(swBPath);
+
+  let nextStatus = "saved";
+  const backupCalls = [];
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [swA, swB],
+    count: 2,
+    programMode: true,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog() }),
+    "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1 } } }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/bk-swap-a": () => ({ status: 200, body: { ok: true, swap: swA } }),
+    "GET /api/sol/swaps/bk-swap-b": () => ({ status: 200, body: { ok: true, swap: swB } }),
+    "POST /api/sol/swaps/backup": (_u, body) => {
+      backupCalls.push(body);
+      if (nextStatus === "error") {
+        return { status: 500, body: { ok: false, error: "Disk full" } };
+      }
+      return { status: 200, body: { ok: true, status: nextStatus } };
+    },
+  };
+
+  const page = await loadPage({ hash: "#token=bk-tok", fetch: F.router(routes) });
+  await page.window.No1dSol.openSwap("bk-swap-a");
+  await page.flush();
+
+  const btn = page.byId("sol-backup-btn");
+  assert.ok(btn, "#sol-backup-btn rendered in swap action bar");
+  assert.equal(textOf(btn), "Save encrypted backup (.no1dbackup)");
+
+  // Saved
+  await btn.click();
+  await page.flush();
+  assert.deepEqual(backupCalls, [{ id: "bk-swap-a" }]);
+  assert.equal(textOf(page.byId("sol-backup-status")), "Encrypted backup saved.");
+  assert.equal(page.byId("sol-backup-status").classList.contains("ok"), true);
+
+  // Cancelled
+  nextStatus = "cancelled";
+  await page.byId("sol-backup-btn").click();
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-backup-status")), "Backup cancelled.");
+  assert.equal(page.byId("sol-backup-status").classList.contains("warn"), true);
+
+  // Error
+  nextStatus = "error";
+  await page.byId("sol-backup-btn").click();
+  await page.flush();
+  assert.match(textOf(page.byId("sol-backup-status")), /Disk full/);
+  assert.equal(page.byId("sol-backup-status").classList.contains("danger"), true);
+
+  // Switching swaps clears backup status cleanly (and terminal swaps still allow backup export)
+  nextStatus = "saved";
+  await page.window.No1dSol.openSwap("bk-swap-b");
+  await page.flush();
+  assert.equal(page.byId("sol-backup-status"), null, "Swap A backup status must clear on switch");
+  assert.equal(page.byId("sol-backup-btn").disabled, false);
+  await page.byId("sol-backup-btn").click();
+  await page.flush();
+  assert.deepEqual(backupCalls.at(-1), { id: "bk-swap-b" });
+  assert.equal(textOf(page.byId("sol-backup-status")), "Encrypted backup saved.");
+
+  // Static repo guards: ZERO "sol-offers" strings & ZERO CSP violations in sol-panel.js & sol.css
+  const solPanelRaw = fs.readFileSync(path.join(APP, "sol-panel.js"), "utf8");
+  const solCssRaw = fs.readFileSync(path.join(APP, "sol.css"), "utf8");
+  assert.equal(solPanelRaw.includes("sol-offers"), false, 'sol-panel.js must NEVER contain "sol-offers"');
+  assert.equal(solCssRaw.includes("sol-offers"), false, 'sol.css must NEVER contain "sol-offers"');
+  const solPanelNoComments = solPanelRaw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+  assert.doesNotMatch(
+    solPanelNoComments,
+    /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|setAttribute\(\s*["']style|\bon\w+\s*=\s*["']|<script/i
+  );
+  assert.doesNotMatch(solCssRaw, /url\(\s*["']?https?:/i);
+});
+
+test("audit H-1 & L-2 DOM: armed autopilot disables manual send/sweep with #sol-autopilot-manual-guard, monotonic autopilotReqSeq ignores stale GET after arm/disarm, and restoreForm routes sol: swap to No1dSol.openSwap", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-sol-h1l2-ui-");
+  const bobPath = path.join(tmpDir, "guard-bob.sol.json");
+  const bobRaw = makeSolSwapJson({
+    role: "bob",
+    profile: "sol-devnet",
+    asset: "sol",
+    phase: "noid_funded",
+    solKeyPubkey: TEST_BOB_SOL,
+  });
+  bobRaw.noid_funded_final = true;
+  bobRaw.client_r_selftest_passed = true;
+  fs.writeFileSync(bobPath, JSON.stringify(bobRaw), "utf8");
+  const swBob = solOps.readSolSwapPublic(bobPath);
+
+  const stmts = [
+    { id: "stay_on", text: "This computer stays on and awake until the swap is over." },
+    { id: "no_manual_steps", text: "No step of this swap is sent by hand outside No1d Swap while Solana autopilot is on." },
+  ];
+  let apCurrent = {
+    armed: false,
+    valid: false,
+    invalid_reason: null,
+    needs_you: false,
+    needs_you_reason: null,
+    auto_sweep: false,
+    sweep_to: null,
+    last_tick_at: null,
+    last_step: null,
+    last_error: null,
+    statements_required: stmts,
+    expected_typed: "0.1 SOL",
+  };
+
+  let heldGetResolvers = [];
+  let holdNextGet = false;
+  const actionOrSweepSends = [];
+
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [swBob],
+    count: 1,
+    programMode: true,
+  };
+
+  const routes = {
+    "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
+    "GET /api/settings": () => ({ status: 200, body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:9601" } } }),
+    "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    "GET /api/sol/swaps/guard-bob": () => ({ status: 200, body: { ok: true, swap: swBob } }),
+    "GET /api/sol/swaps/guard-bob/autopilot": async () => {
+      if (holdNextGet) {
+        holdNextGet = false;
+        const snapshot = { ...apCurrent };
+        return await new Promise((resolve) => {
+          heldGetResolvers.push(() => resolve({ status: 200, body: { ok: true, autopilot: snapshot } }));
+        });
+      }
+      return { status: 200, body: { ok: true, autopilot: { ...apCurrent } } };
+    },
+    "POST /api/sol/swaps/autopilot/arm": () => {
+      apCurrent = { ...apCurrent, armed: true, valid: true, last_step: "armed" };
+      return { status: 200, body: { ok: true, autopilot: { ...apCurrent } } };
+    },
+    "POST /api/sol/swaps/autopilot/disarm": () => {
+      apCurrent = { ...apCurrent, armed: false, valid: false, last_step: "disarmed" };
+      return { status: 200, body: { ok: true, autopilot: { ...apCurrent } } };
+    },
+    "POST /api/sol/swaps/action": (_u, body) => {
+      if (body.send) actionOrSweepSends.push(["action", body]);
+      return { status: 200, body: { ok: true, swap: swBob } };
+    },
+    "POST /api/sol/swaps/sweep": (_u, body) => {
+      if (body.send) actionOrSweepSends.push(["sweep", body]);
+      return { status: 200, body: { ok: true, result: { ok: true } } };
+    },
+    "POST /api/backup/restore": () => ({
+      status: 200,
+      body: {
+        ok: true,
+        swap: "sol:guard-bob",
+        kind: "no1d-sol-swap-backup",
+        swap_name: "guard-bob",
+        offer_id: null,
+        restored: true,
+      },
+    }),
+  };
+
+  const page = await loadPage({ hash: "#token=h1l2-tok", fetch: F.router(routes) });
+  await page.window.No1dSol.openSwap("guard-bob");
+  await page.flush();
+
+  // Configure devnet RPC and sweep inputs while unarmed
+  page.byId("sol-profile-select").value = "sol-devnet";
+  await page.byId("sol-profile-select").fire("change");
+  page.byId("sol-rpc-primary").value = "https://api.devnet.solana.com";
+  await page.byId("sol-rpc-primary").fire("input");
+
+  // Unarmed: no guard notice; review send & sweep send unlock normally
+  assert.equal(page.byId("sol-autopilot-manual-guard"), null);
+  await page.byId("sol-review-open-btn").click();
+  await page.flush();
+  assert.equal(page.byId("sol-review-send-btn").disabled, false, "review send enabled while unarmed");
+
+  page.byId("sol-sweep-to").value = TEST_ALICE_SOL;
+  await page.byId("sol-sweep-to").fire("input");
+  const sweepPhrase = `SWEEP SOL TO ${TEST_ALICE_SOL.slice(0, 6)}...${TEST_ALICE_SOL.slice(-6)} ON DEVNET`;
+  page.byId("sol-sweep-confirm").value = sweepPhrase;
+  await page.byId("sol-sweep-confirm").fire("input");
+  assert.equal(page.byId("sol-sweep-send-btn").disabled, false, "sweep send enabled while unarmed");
+
+  // L-2 race test #1: start a slow GET /autopilot (captures stale armed:false), then ARM before slow GET completes!
+  holdNextGet = true;
+  const refreshPromise1 = page.window.No1dSol.refresh();
+  await page.flush();
+  assert.equal(heldGetResolvers.length, 1, "slow GET /autopilot is in flight");
+
+  // Fill autopilot form & click Arm while slow GET is still pending
+  for (const st of stmts) {
+    const cb = page.byId(`sol-ap-stmt-${st.id}`);
+    cb.checked = true;
+    await cb.fire("change");
+  }
+  page.byId("sol-ap-typed").value = "0.1 SOL";
+  await page.byId("sol-ap-typed").fire("input");
+  await page.byId("sol-autopilot-arm-btn").click();
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Autopilot ON");
+
+  // Now resolve the stale slow GET (armed:false) -> MUST be ignored by monotonic autopilotReqSeq!
+  heldGetResolvers.shift()();
+  await refreshPromise1;
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Autopilot ON", "stale GET /autopilot must never overwrite fresher arm result");
+
+  // H-1: Armed guard notice rendered, manual send & sweep triggers disabled (even after re-typing confirm phrases), safe controls stay enabled!
+  const guardEl = page.byId("sol-autopilot-manual-guard");
+  assert.ok(guardEl, "#sol-autopilot-manual-guard must render while autopilot is armed");
+  assert.match(textOf(guardEl), /Autopilot is ON — turn off Autopilot before sending manual transactions or sweeps\./);
+
+  // Open review panel and verify #sol-review-send-btn is disabled
+  if (!page.byId("sol-review-send-btn")) {
+    await page.byId("sol-review-open-btn").click();
+    await page.flush();
+  }
+  assert.equal(page.byId("sol-review-send-btn").disabled, true, "#sol-review-send-btn must be disabled while armed");
+
+  // Re-type manual typed confirm & sweep confirm -> oninput MUST NOT re-enable send buttons while armed!
+  page.byId("sol-live-confirm-text").value = swBob.expectedConfirms.lock;
+  await page.byId("sol-live-confirm-text").fire("input");
+  assert.equal(page.byId("sol-action-send-btn").disabled, true, "#sol-action-send-btn must stay disabled while armed");
+
+  page.byId("sol-sweep-confirm").value = sweepPhrase;
+  await page.byId("sol-sweep-confirm").fire("input");
+  assert.equal(page.byId("sol-sweep-send-btn").disabled, true, "#sol-sweep-send-btn must stay disabled while armed");
+  assert.equal(actionOrSweepSends.length, 0);
+
+  // Safe controls MUST remain enabled while armed!
+  assert.equal(page.byId("sol-autopilot-disarm-btn").disabled, false, "Turn off Autopilot stays enabled");
+  assert.equal(page.byId("sol-tick-write-btn").disabled, false, "Refresh progress stays enabled");
+  assert.equal(page.byId("sol-balance-btn").disabled, false, "Check balance stays enabled");
+  assert.equal(page.byId("sol-deposit-plan-btn").disabled, false, "Check deposit & rent stays enabled");
+  assert.equal(page.byId("sol-backup-btn").disabled, false, "Save encrypted backup stays enabled");
+
+  // L-2 race test #2: start a slow GET /autopilot (captures stale armed:true), then DISARM before slow GET completes!
+  holdNextGet = true;
+  const refreshPromise2 = page.window.No1dSol.refresh();
+  await page.flush();
+  assert.equal(heldGetResolvers.length, 1, "second slow GET /autopilot is in flight");
+
+  await page.byId("sol-autopilot-disarm-btn").click();
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Manual mode");
+
+  // Resolve stale GET (armed:true) -> MUST be ignored!
+  heldGetResolvers.shift()();
+  await refreshPromise2;
+  await page.flush();
+  assert.equal(textOf(page.byId("sol-autopilot-status")), "Manual mode", "stale GET /autopilot must never overwrite fresher disarm result");
+  assert.equal(page.byId("sol-autopilot-manual-guard"), null, "manual guard clears once disarmed");
+  assert.equal(page.byId("sol-sweep-send-btn").disabled, false, "sweep send re-enables once disarmed");
+
+  // L-2: program.js restoreForm "Open this swap" routes sol:<name> to No1dSol.openSwap (not ETH h.restored)
+  const openedSolIds = [];
+  const ethRestoredIds = [];
+  let cancelCount = 0;
+  const origOpenSwap = page.window.No1dSol.openSwap;
+  page.window.No1dSol.openSwap = async (id) => {
+    openedSolIds.push(id);
+    return origOpenSwap(id);
+  };
+  const rf = page.window.NoidProgram.restoreForm(F.prog(), {
+    restored: (id) => ethRestoredIds.push(id),
+    cancel: () => {
+      cancelCount++;
+    },
+  });
+  page.byId("pg-root").appendChild(rf.node);
+  await rf.runRestore();
+  await page.flush();
+  const openBtn = page.byId("pg-restore-open");
+  assert.ok(openBtn, "#pg-restore-open button rendered after Solana swap restore");
+  await openBtn.click();
+  await page.flush();
+  assert.deepEqual(openedSolIds, ["sol:guard-bob"], "Restore Open button must open sol:<name> via No1dSol.openSwap");
+  assert.equal(cancelCount, 1, "Restore Open button leaves restore form cleanly before opening Solana panel");
+  assert.deepEqual(ethRestoredIds, [], "Restore Open button must NOT pass sol: id to ETH h.restored");
+});

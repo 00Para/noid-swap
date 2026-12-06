@@ -64,6 +64,8 @@ const soloffer = require("./lib/soloffer");
 const { createOrderbookRoutes, ORDERBOOK_BODY_MAX, ORDERBOOK_POST_PATHS } = require("./lib/orderbook-routes");
 const { recordCloseTxid, RECORD_CLOSE_ID } = require("./lib/stepexec");
 const programsettings = require("./lib/programsettings");
+const runsettings = require("./lib/runsettings");
+const { applyNodeOverrides } = require("./lib/restore");
 const newSwapNotice = require("./lib/newswapnotice");
 const payoutHistory = require("./lib/payouthistory");
 const Launch = require("./lib/launchfacts");
@@ -71,6 +73,8 @@ const marketfetch = require("./lib/marketfetch");
 const { ETH_RE: WALLET_ETH_RE, NOID_RE: WALLET_NOID_RE } = require("./lib/walletrun");
 const solOps = require("./lib/sol-ops");
 const solRoutes = require("./lib/sol-routes");
+const solBackup = require("./lib/sol-backup");
+const { createSolAutopilot } = require("./lib/sol-autopilot");
 const btcOps = require("./lib/btc-ops");
 const btcRoutes = require("./lib/btc-routes");
 
@@ -640,7 +644,38 @@ function createServer(opts) {
       powBits: opts.orderbookPowBits !== undefined ? opts.orderbookPowBits : obDeps.powBits,
       minPowBits: opts.orderbookMinPowBits !== undefined ? opts.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const solHandler = solRoutes.createSolRoutes({ ...createStandaloneSolDeps(opts), authToken: null, send });
+  const standaloneSolDeps = createStandaloneSolDeps(opts);
+  const standaloneSolOps = standaloneSolDeps.solOps || solOps.createSolOps(standaloneSolDeps);
+  let solAutopilot = null;
+  let solRpcConfigSetter = null;
+  let solRpcHintListener = null;
+  if (opts.solAutopilot !== null && standaloneSolDeps.solAutopilot !== null) {
+    if (opts.solAutopilot && typeof opts.solAutopilot.status === "function") {
+      solAutopilot = opts.solAutopilot;
+    } else if (standaloneSolDeps.solAutopilot && typeof standaloneSolDeps.solAutopilot.status === "function") {
+      solAutopilot = standaloneSolDeps.solAutopilot;
+    } else if (standaloneSolDeps.solDir) {
+      const apBundle = createServerSolAutopilot({
+        solDeps: standaloneSolDeps,
+        solOpsInst: standaloneSolOps,
+        program: null,
+        intervalMs: opts.solAutopilotIntervalMs,
+        tickCooldownMs: opts.solAutopilotTickCooldownMs,
+      });
+      solAutopilot = apBundle.autopilot;
+      solRpcConfigSetter = apBundle.setSolRpcConfig;
+      solRpcHintListener = apBundle.onSolRpcHint;
+    }
+  }
+  const solHandler = solRoutes.createSolRoutes({
+    ...standaloneSolDeps,
+    solOps: standaloneSolOps,
+    solAutopilot,
+    setSolRpcConfig: standaloneSolDeps.setSolRpcConfig || solRpcConfigSetter,
+    onSolRpcHint: standaloneSolDeps.onSolRpcHint || solRpcHintListener,
+    authToken: null,
+    send,
+  });
   const btcHandler = btcRoutes.createBtcRoutes({ ...createStandaloneBtcDeps(opts), authToken: null, send });
   // The request function of terminal mode, a plain (req, res) handler. Program mode has its own, programRequestHandler below, for the private scheme.
   const requestHandler = async (req, res) => {
@@ -823,6 +858,7 @@ function createServer(opts) {
   server.runner = runner;
   server.actions = actions;
   server.autopilot = autopilot;
+  server.solAutopilot = solAutopilot;
   server.boardHost = boardHost;
   server.orderbookRoutes = orderbookRoutes;
   // The autopilot's timer exists only in the actions mode: one step every 3 s (it does nothing without an approval file, and nothing while an action runs).
@@ -839,6 +875,23 @@ function createServer(opts) {
     }, opts.autopilotIntervalMs || STEP_MS);
     autopilotTimer.unref();
     server.on("close", () => clearInterval(autopilotTimer));
+  }
+  const shouldStartStandaloneSolAutopilot =
+    opts.solAutopilotAutoStart === true ||
+    (opts.allowActions === true &&
+      opts.solAutopilotAutoStart !== false &&
+      standaloneSolDeps.solAutopilotAutoStart !== false &&
+      opts.autopilotIntervalMs !== 0);
+  if (solAutopilot && typeof solAutopilot.start === "function" && shouldStartStandaloneSolAutopilot) {
+    solAutopilot.start();
+  }
+  if (solAutopilot && typeof solAutopilot.stop === "function") {
+    server.on("close", () => solAutopilot.stop());
+    const origServerClose = server.close.bind(server);
+    server.close = (cb) => {
+      solAutopilot.stop();
+      return origServerClose(cb);
+    };
   }
   server.autopilotTimer = autopilotTimer;
   server.runLock = runLock;
@@ -970,13 +1023,23 @@ const SOL_BODY_MAX = {
   "/api/sol/swaps/tick": 4096,
   "/api/sol/swaps/status": 4096,
   "/api/sol/swaps/balance": 4096,
+  "/api/sol/swaps/deposit-plan": 4096,
   "/api/sol/swaps/action": 4096,
   "/api/sol/swaps/sweep": 4096,
+  "/api/sol/swaps/autopilot/arm": 4096,
+  "/api/sol/swaps/autopilot/disarm": 1024,
+  "/api/sol/swaps/autopilot/clear-needs-you": 1024,
+  "/api/sol/swaps/backup": 1024,
 };
 const SOL_ALWAYS_MUTATING_POSTS = new Set([
   "/api/sol/swaps/create",
   "/api/sol/swaps/intent",
   "/api/sol/swaps/selftest",
+  "/api/sol/swaps/autopilot/arm",
+  "/api/sol/swaps/autopilot/disarm",
+  "/api/sol/swaps/autopilot/clear-needs-you",
+  "/api/sol/swaps/backup",
+  "/api/sol/offer/backup",
 ]);
 function isSolMutatingPost(p, body) {
   if (SOL_ALWAYS_MUTATING_POSTS.has(p)) return true;
@@ -1000,6 +1063,7 @@ const PROGRAM_BODY_MAX = {
   "/api/sol/offer/post": 2048,
   "/api/sol/offer/status": 2048,
   "/api/sol/offer/sweep": 4096,
+  "/api/sol/offer/backup": 1024,
   ...ORDERBOOK_BODY_MAX,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
@@ -2533,19 +2597,920 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
   }
 }
 
+const SOL_DEVNET_DEFAULT_RPCS = Object.freeze([
+  "https://api.devnet.solana.com",
+  "https://rpc.ankr.com/solana_devnet",
+]);
+
+function cleanBackupVersion(v) {
+  return typeof v === "string" && /^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(v) ? v : undefined;
+}
+
+async function sealAndSaveSolBackup(program, built) {
+  const vr =
+    program && typeof program.vaultReady === "function"
+      ? program.vaultReady()
+      : program && program.vault && typeof program.vault.ready === "function"
+        ? program.vault.ready()
+        : { ok: false };
+  if (!vr || !vr.ok) {
+    return { status: 409, body: { ok: false, error: "The vault is locked. Open the vault first." } };
+  }
+  if (!program || typeof program.sealBackup !== "function" || typeof program.saveBackup !== "function") {
+    return { status: 409, body: { ok: false, error: "Backup saving is available in the desktop program only." } };
+  }
+  let bytes = null;
+  try {
+    bytes = program.sealBackup(built.runId, built.payload);
+  } catch (e) {
+    return {
+      status: 409,
+      body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "The backup could not be sealed.") },
+    };
+  }
+  let res;
+  try {
+    res = await program.saveBackup(built.runId, bytes);
+  } catch {
+    return { status: 409, body: { ok: false, error: "Could not save the backup file." } };
+  } finally {
+    if (Buffer.isBuffer(bytes)) bytes.fill(0);
+  }
+  if (!res || res.status === "cancelled") {
+    return { status: 200, body: { ok: true, status: "cancelled" } };
+  }
+  if (res.status === "busy") {
+    return { status: 409, body: { ok: false, error: "Close the other save dialog first." } };
+  }
+  if (res.status === "cannot_write") {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: "Could not write there (a drive may not be answering). Choose another folder or restart No1d Swap.",
+      },
+    };
+  }
+  if (res.status !== "saved") {
+    return { status: 409, body: { ok: false, error: "Choose a folder outside No1d Swap's data folder." } };
+  }
+  return { status: 200, body: { ok: true, status: "saved" } };
+}
+
+function createBackupSolSwapFn({ program, solDeps, now }) {
+  return async (swapId) => {
+    if (solDeps && solDeps.readOnly === true) {
+      return { status: 403, body: { ok: false, error: "the actions mode is off (read-only)" } };
+    }
+    if (solDeps && typeof solDeps.checkFolderGuard === "function") {
+      try {
+        await solDeps.checkFolderGuard(solDeps.solDir, { swapId, action: "backup" });
+      } catch (e) {
+        return {
+          status: (e && e.status) || 409,
+          body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "Folder guard check failed.") },
+        };
+      }
+    }
+    let built;
+    try {
+      built = solBackup.buildSolSwapBackupPayload({
+        solDir: solDeps.solDir,
+        swapId,
+        version: cleanBackupVersion(program && program.version),
+        now: typeof now === "function" ? now : undefined,
+        fs: solDeps.fs,
+      });
+    } catch (e) {
+      const msg = (e && e.message) || "Unable to build Solana swap backup.";
+      const st = /not found|does not exist/i.test(msg) ? 404 : /must be a valid/i.test(msg) ? 400 : 409;
+      return { status: st, body: { ok: false, error: solOps.scrubUrlCreds(msg) } };
+    }
+    return sealAndSaveSolBackup(program, built);
+  };
+}
+
+function normalizeRpcScalarPair(rpc, rpc2) {
+  const urls = [];
+  if (Array.isArray(rpc)) {
+    for (const u of rpc) {
+      if (typeof u === "string" && u.trim()) urls.push(u.trim());
+    }
+  } else if (typeof rpc === "string" && rpc.trim()) {
+    urls.push(rpc.trim());
+  }
+  if (typeof rpc2 === "string" && rpc2.trim()) {
+    urls.push(rpc2.trim());
+  }
+  return {
+    rpc: urls[0] || null,
+    rpc2: urls[1] || null,
+    hasAny: urls.length > 0,
+  };
+}
+
+function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, intervalMs, tickCooldownMs } = {}) {
+  const rpcHints = new Map();
+  const profileRpcHints = new Map();
+
+  const readProgramSettings = () => {
+    if (!program) return null;
+    try {
+      if (typeof program.settings === "function") {
+        const s = program.settings();
+        if (s && typeof s === "object") return s;
+      }
+    } catch {
+      /* fallback to loadSafe */
+    }
+    if (typeof program.dataDir === "string" && program.dataDir) {
+      try {
+        const safe = programsettings.loadSafe(program.dataDir);
+        if (safe && safe.settings) return safe.settings;
+      } catch {
+        /* ignore */
+      }
+    }
+    return null;
+  };
+
+  const setSolRpcConfig = (swapId, hint) => {
+    if (typeof swapId !== "string" || !swapId || !hint || typeof hint !== "object") return;
+    const prev = rpcHints.get(swapId) || {};
+    const next = { ...prev };
+    const hasSolKey =
+      Object.prototype.hasOwnProperty.call(hint, "solRpc") ||
+      Object.prototype.hasOwnProperty.call(hint, "solRpc2");
+    if (hasSolKey) {
+      const sol = normalizeRpcScalarPair(hint.solRpc, hint.solRpc2);
+      if (sol.hasAny) {
+        next.solRpc = sol.rpc;
+        next.solRpc2 = sol.rpc2;
+      }
+    }
+    const hasNoidKey =
+      Object.prototype.hasOwnProperty.call(hint, "noidRpc") ||
+      Object.prototype.hasOwnProperty.call(hint, "noidRpc2");
+    if (hasNoidKey) {
+      const noid = normalizeRpcScalarPair(hint.noidRpc, hint.noidRpc2);
+      if (noid.hasAny) {
+        next.noidRpc = noid.rpc;
+        next.noidRpc2 = noid.rpc2;
+      }
+    }
+    if (hint.noidRpc2IsRemote !== undefined) next.noidRpc2IsRemote = Boolean(hint.noidRpc2IsRemote);
+    if (hint.solRpc2IsRemote !== undefined) next.solRpc2IsRemote = Boolean(hint.solRpc2IsRemote);
+    if (hint.allowSingleRpc !== undefined) next.allowSingleRpc = Boolean(hint.allowSingleRpc);
+    if (hint.allowPlainHttp !== undefined) next.allowPlainHttp = Boolean(hint.allowPlainHttp);
+    rpcHints.set(swapId, next);
+  };
+
+  const onSolRpcHint = (profile, params) => {
+    if (typeof profile !== "string" || !profile || !params || typeof params !== "object") return;
+    const mainnet = profile === "sol-mainnet";
+    const prev = profileRpcHints.get(profile) || {};
+    const next = { ...prev };
+    const sol = normalizeRpcScalarPair(params.solRpc, params.solRpc2);
+    if (sol.hasAny) {
+      next.solRpc = sol.rpc;
+      next.solRpc2 = sol.rpc2;
+    }
+    const noid = normalizeRpcScalarPair(params.noidRpc, params.noidRpc2);
+    if (noid.hasAny) {
+      next.noidRpc = noid.rpc;
+      next.noidRpc2 = noid.rpc2;
+    }
+    if (params.noidRpc2IsRemote !== undefined) next.noidRpc2IsRemote = Boolean(params.noidRpc2IsRemote);
+    if (params.solRpc2IsRemote !== undefined) next.solRpc2IsRemote = Boolean(params.solRpc2IsRemote);
+    if (!mainnet && params.allowSingleRpc !== undefined) next.allowSingleRpc = Boolean(params.allowSingleRpc);
+    if (!mainnet && params.allowPlainHttp !== undefined) next.allowPlainHttp = Boolean(params.allowPlainHttp);
+    profileRpcHints.set(profile, next);
+  };
+
+  const getRpcConfig = (swap) => {
+    if (solDeps && typeof solDeps.getRpcConfig === "function") {
+      const custom = solDeps.getRpcConfig(swap);
+      if (!custom || typeof custom !== "object") return custom;
+      const solN = normalizeRpcScalarPair(custom.solRpc, custom.solRpc2);
+      const noidN = normalizeRpcScalarPair(custom.noidRpc, custom.noidRpc2);
+      return {
+        ...custom,
+        solRpc: solN.rpc,
+        solRpc2: solN.rpc2,
+        noidRpc: noidN.rpc,
+        noidRpc2: noidN.rpc2,
+      };
+    }
+    if (!swap || typeof swap !== "object") return null;
+    const mainnet = swap.profile === "sol-mainnet";
+    const devnet = swap.profile === "sol-devnet";
+    const hint = rpcHints.get(swap.id) || null;
+    const profHint = profileRpcHints.get(swap.profile) || null;
+    const ps = readProgramSettings();
+
+    const defaultSolRpc = mainnet
+      ? solOps.SOL_MAINNET_DEFAULT_RPCS[0]
+      : devnet
+        ? SOL_DEVNET_DEFAULT_RPCS[0]
+        : null;
+    const defaultSolRpc2 = mainnet
+      ? solOps.SOL_MAINNET_DEFAULT_RPCS[1]
+      : devnet
+        ? SOL_DEVNET_DEFAULT_RPCS[1]
+        : null;
+
+    const hintSol = hint ? normalizeRpcScalarPair(hint.solRpc, hint.solRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const profSol = profHint ? normalizeRpcScalarPair(profHint.solRpc, profHint.solRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    let solRpc;
+    let solRpc2;
+    if (hintSol.hasAny) {
+      solRpc = hintSol.rpc;
+      solRpc2 = hintSol.rpc2;
+    } else if (profSol.hasAny) {
+      solRpc = profSol.rpc;
+      solRpc2 = profSol.rpc2;
+    } else {
+      solRpc = defaultSolRpc;
+      solRpc2 = defaultSolRpc2;
+    }
+
+    const hintNoid = hint ? normalizeRpcScalarPair(hint.noidRpc, hint.noidRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const profNoid = profHint ? normalizeRpcScalarPair(profHint.noidRpc, profHint.noidRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const psNoid = ps ? normalizeRpcScalarPair(ps.noid_rpc, ps.noid_rpc2) : { hasAny: false, rpc: null, rpc2: null };
+    let noidRpc;
+    let noidRpc2;
+    if (hintNoid.hasAny) {
+      noidRpc = hintNoid.rpc;
+      noidRpc2 = hintNoid.rpc2;
+    } else if (profNoid.hasAny) {
+      noidRpc = profNoid.rpc;
+      noidRpc2 = profNoid.rpc2;
+    } else {
+      noidRpc = psNoid.rpc;
+      noidRpc2 = psNoid.rpc2;
+    }
+
+    const noidRpc2IsRemote =
+      hint && hint.noidRpc2IsRemote !== undefined
+        ? Boolean(hint.noidRpc2IsRemote)
+        : profHint && profHint.noidRpc2IsRemote !== undefined
+          ? Boolean(profHint.noidRpc2IsRemote)
+          : Boolean(ps && ps.noid_rpc2_remote);
+    const solRpc2IsRemote =
+      hint && hint.solRpc2IsRemote !== undefined
+        ? Boolean(hint.solRpc2IsRemote)
+        : Boolean(profHint && profHint.solRpc2IsRemote);
+    const allowSingleRpc = mainnet
+      ? false
+      : Boolean((hint && hint.allowSingleRpc) ?? (profHint && profHint.allowSingleRpc) ?? false);
+    const allowPlainHttp = mainnet
+      ? false
+      : Boolean((hint && hint.allowPlainHttp) ?? (profHint && profHint.allowPlainHttp) ?? false);
+
+    return {
+      solRpc,
+      solRpc2,
+      noidRpc,
+      noidRpc2,
+      noidRpc2IsRemote,
+      solRpc2IsRemote,
+      allowSingleRpc,
+      allowPlainHttp,
+      mainnetBlocked: Boolean(swap.mainnetBlocked),
+      noidWalletConfigured: Boolean(solDeps && solDeps.walletPath),
+    };
+  };
+
+  const autopilot = createSolAutopilot({
+    solDir: solDeps.solDir,
+    liveJsPath: solDeps.liveJsPath,
+    fs: solDeps.fs,
+    now,
+    intervalMs: intervalMs !== undefined ? intervalMs : solDeps.solAutopilotIntervalMs,
+    tickCooldownMs: tickCooldownMs !== undefined ? tickCooldownMs : solDeps.solAutopilotTickCooldownMs,
+    listSwaps: () => {
+      try {
+        return solOpsInst.listSolSwaps().swaps;
+      } catch (e) {
+        if (e && e.status === 404) return [];
+        throw e;
+      }
+    },
+    readSwap: (id) => solOpsInst.getSwap(id),
+    getRpcConfig,
+    runTick: (swap, rpcCfg) =>
+      solOpsInst.runSolTick({
+        id: swap.id,
+        write: true,
+        noidRpc: rpcCfg.noidRpc,
+        noidRpc2: rpcCfg.noidRpc2,
+        noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+        solRpc: rpcCfg.solRpc,
+        solRpc2: rpcCfg.solRpc2,
+        solRpc2IsRemote: rpcCfg.solRpc2IsRemote,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      }),
+    runSelftest: (swap, rpcCfg) =>
+      solOpsInst.runSolSelftest({
+        id: swap.id,
+        noidRpc: rpcCfg.noidRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      }),
+    runDepositPlan: async (swap, rpcCfg) => {
+      const r = await solOpsInst.runSolDepositPlan({
+        id: swap.id,
+        solRpc: rpcCfg.solRpc,
+        solRpc2: rpcCfg.solRpc2,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      });
+      if (!r || r.ok !== true) {
+        throw new Error((r && r.error) || "Solana deposit-plan failed");
+      }
+      return r.plan;
+    },
+    runAction: (swap, action, rpcCfg, extra = {}) => {
+      if (action === "claim_noid") {
+        return solOpsInst.runSolClaimNoid({
+          id: swap.id,
+          send: extra.send === true,
+          typedConfirm: extra.typedConfirm,
+          noidRpc: rpcCfg.noidRpc,
+          noidRpc2: rpcCfg.noidRpc2,
+          noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+          allowSingleRpc: rpcCfg.allowSingleRpc,
+          allowPlainHttp: rpcCfg.allowPlainHttp,
+        });
+      }
+      return solOpsInst.runSolHtlcAction({
+        id: swap.id,
+        action,
+        send: extra.send === true,
+        typedConfirm: extra.typedConfirm,
+        rpc: rpcCfg.solRpc,
+        rpc2: rpcCfg.solRpc2,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      });
+    },
+    runSweep: (swap, asset, to, rpcCfg, extra = {}) =>
+      solOpsInst.runSolSweep({
+        id: swap.id,
+        asset,
+        to,
+        send: extra.send === true,
+        typedConfirm: extra.typedConfirm,
+        closeAta: extra.closeAta,
+        rpc: rpcCfg.solRpc,
+        rpc2: rpcCfg.solRpc2,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      }),
+    notify: program && typeof program.notify === "function" ? (kind, swapId) => program.notify(kind, swapId) : () => {},
+  });
+
+  return { autopilot, setSolRpcConfig, onSolRpcHint };
+}
+
+function ethRunAlreadyOnComputer(program, swapSet, runId, fsMod = fs) {
+  if (typeof runId !== "string" || !SWAP_ID_RE.test(runId)) return false;
+  if (swapSet && swapSet.restorer && typeof swapSet.restorer.alreadyOnComputer === "function") {
+    if (swapSet.restorer.alreadyOnComputer(runId)) return true;
+  }
+  if (swapSet && typeof swapSet.get === "function" && swapSet.get(runId)) return true;
+  if (program && typeof program.runsDir === "string" && program.runsDir) {
+    for (const p of [path.join(program.runsDir, runId), path.join(program.runsDir, ".ended", runId)]) {
+      try {
+        fsMod.lstatSync(p);
+        return true;
+      } catch (e) {
+        if (!e || e.code !== "ENOENT") return true;
+      }
+    }
+  }
+  return false;
+}
+
+function validateEthBackupParsed(parsed, nodeOverrides) {
+  const runEnt = Array.isArray(parsed && parsed.files) ? parsed.files.find((f) => f && f.path === "run.json") : null;
+  if (!runEnt || !Buffer.isBuffer(runEnt.bytes)) {
+    throw Object.assign(new Error("This file is damaged. Try another copy."), { code: "damaged" });
+  }
+  let runObj;
+  try {
+    runObj = runsettings.parse(runEnt.bytes.toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("This file is damaged. Try another copy."), { code: "damaged" });
+  }
+  if (runObj.board || runObj.handover) {
+    throw Object.assign(new Error("Board swaps cannot be restored in this version."), { code: "unsupported" });
+  }
+  const ov = applyNodeOverrides(runObj, nodeOverrides);
+  if (!ov.ok) {
+    throw Object.assign(new Error(ov.why), { code: "invalid_node" });
+  }
+  if (typeof runsettings.validate === "function") {
+    const probs = runsettings.validate(ov.runObj);
+    if (!Array.isArray(probs) || probs.length) {
+      throw Object.assign(new Error("This backup's settings are not valid for this program."), { code: "invalid_settings" });
+    }
+  }
+}
+
+function precheckSolRestoreTarget({ parsed, solDir, solOffersDir, fsMod = fs }) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Object.assign(new Error("Parsed backup payload is required."), { code: "invalid_backup" });
+  }
+  const kind = parsed.kind;
+  if (kind !== solBackup.SOL_SWAP_KIND && kind !== solBackup.SOL_OFFER_KIND) {
+    throw Object.assign(new Error("Backup is not a Solana swap or offer backup."), { code: "invalid_kind" });
+  }
+  const swapName = parsed.swap_name;
+  let expectedRunId;
+  try {
+    expectedRunId = solBackup.solBackupRunId(swapName);
+  } catch {
+    throw Object.assign(new Error("Backup has invalid swap_name."), { code: "invalid_backup" });
+  }
+  if (typeof parsed.run_id !== "string" || expectedRunId !== parsed.run_id) {
+    throw Object.assign(new Error("Backup run_id does not match swap_name."), { code: "run_id_mismatch" });
+  }
+  if (!Array.isArray(parsed.files) || parsed.files.length === 0) {
+    throw Object.assign(new Error("Backup contains no files."), { code: "invalid_backup" });
+  }
+  const offerAllowed = new Set(solBackup.SOL_OFFER_CANDIDATE_FILES || ["offer.json", "sol-key.json", "offer-post.json"]);
+  const swapSuffixes = solBackup.SOL_SWAP_CANDIDATE_SUFFIXES || [".sol.json", ".sol.json.solkey.json", ".bundle.json"];
+  const seen = new Set();
+  for (const ent of parsed.files) {
+    const name = ent && ent.path;
+    if (
+      typeof name !== "string" ||
+      !name ||
+      name.includes("/") ||
+      name.includes("\\") ||
+      name.includes("\0") ||
+      name.includes("..") ||
+      /^[A-Za-z]:/.test(name) ||
+      path.basename(name) !== name
+    ) {
+      throw Object.assign(new Error("Backup contains a disallowed file path."), { code: "disallowed_path" });
+    }
+    const allowed =
+      kind === solBackup.SOL_SWAP_KIND
+        ? swapSuffixes.some((s) => name === `${swapName}${s}`)
+        : offerAllowed.has(name);
+    if (!allowed) {
+      throw Object.assign(new Error("Backup contains a disallowed file path."), { code: "disallowed_path" });
+    }
+    if (seen.has(name)) {
+      throw Object.assign(new Error(`Backup contains duplicate file entry: ${name}.`), { code: "invalid_backup" });
+    }
+    seen.add(name);
+  }
+
+  const inspectExistingPlainDir = (dirPath, label) => {
+    if (typeof dirPath !== "string" || dirPath.trim() === "" || dirPath.includes("\0")) {
+      throw Object.assign(new Error(`${label} is required.`), { code: "invalid_target" });
+    }
+    const resolved = path.resolve(dirPath);
+    let st = null;
+    try {
+      st = fsMod.lstatSync(resolved);
+    } catch (e) {
+      if (e && e.code === "ENOENT") return null;
+      throw Object.assign(new Error(`Unable to inspect ${label}.`), { code: "io_error" });
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw Object.assign(new Error("Refusing symlink or non-directory restore target."), { code: "symlink_refused" });
+    }
+    return fsMod.realpathSync(resolved);
+  };
+
+  // Validate solDir symlink safety for both swap and offer restores (offer restore also writes sol/vault-check.json).
+  const realSolDir = solDir ? inspectExistingPlainDir(solDir, "solDir") : null;
+
+  let realTargetDir = null;
+  if (kind === solBackup.SOL_SWAP_KIND) {
+    if (typeof solDir !== "string" || solDir.trim() === "" || solDir.includes("\0")) {
+      throw Object.assign(new Error("Target directory path is required."), { code: "invalid_target" });
+    }
+    realTargetDir = realSolDir;
+  } else {
+    if (typeof parsed.offer_id !== "string" || !SWAP_ID_RE.test(parsed.offer_id)) {
+      throw Object.assign(new Error("Offer backup has invalid offer_id."), { code: "invalid_backup" });
+    }
+    if (swapName !== `offer-${parsed.offer_id.slice(0, 12)}`) {
+      throw Object.assign(new Error("Offer backup swap_name does not match offer_id."), { code: "run_id_mismatch" });
+    }
+    const realRoot = inspectExistingPlainDir(solOffersDir, "solOffersDir");
+    if (realRoot) {
+      const offerDirPath = path.join(realRoot, parsed.offer_id);
+      if (path.dirname(offerDirPath) !== realRoot) {
+        throw Object.assign(new Error("Offer restore path escapes target directory."), { code: "invalid_target" });
+      }
+      const realOfferDir = inspectExistingPlainDir(offerDirPath, "offerDir");
+      if (realOfferDir) {
+        if (path.dirname(realOfferDir) !== realRoot) {
+          throw Object.assign(new Error("Resolved offer directory escapes target directory."), { code: "symlink_refused" });
+        }
+        realTargetDir = realOfferDir;
+      }
+    }
+  }
+
+  if (realTargetDir) {
+    for (const ent of parsed.files) {
+      const dst = path.join(realTargetDir, ent.path);
+      if (path.dirname(dst) !== realTargetDir) {
+        throw Object.assign(new Error(`Restore path escapes target directory: ${ent.path}.`), { code: "disallowed_path" });
+      }
+      let st = null;
+      try {
+        st = fsMod.lstatSync(dst);
+      } catch (e) {
+        if (!e || e.code !== "ENOENT") {
+          throw Object.assign(new Error(`Cannot inspect destination file: ${ent.path}.`), { code: "io_error" });
+        }
+      }
+      if (st !== null) {
+        throw Object.assign(
+          new Error(
+            st.isSymbolicLink()
+              ? `Refusing to overwrite symlink at ${ent.path}.`
+              : `Refusing to overwrite existing file: ${ent.path}.`
+          ),
+          { code: "already_exists" }
+        );
+      }
+    }
+  }
+}
+
+function verifySolVaultCheckFile(checkPath, expectedCheck, fsMod = fs) {
+  let lst;
+  try {
+    lst = fsMod.lstatSync(checkPath);
+  } catch (e) {
+    if (e && e.code === "ENOENT") return { exists: false };
+    throw Object.assign(new Error("Solana folder vault-check.json cannot be inspected."), { code: "vault_check_mismatch" });
+  }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 1 || lst.size > 4096) {
+    throw Object.assign(new Error("Solana folder vault-check.json failed safety checks."), { code: "vault_check_mismatch" });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fsMod.readFileSync(checkPath, "utf8"));
+  } catch {
+    throw Object.assign(new Error("Solana folder vault-check.json is damaged or unreadable."), { code: "vault_check_mismatch" });
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    parsed.v !== 1 ||
+    Object.keys(parsed).length !== 2 ||
+    typeof parsed.check !== "string" ||
+    parsed.check !== expectedCheck
+  ) {
+    throw Object.assign(new Error("Solana folder vault-check.json does not match the active vault key."), {
+      code: "vault_check_mismatch",
+    });
+  }
+  return { exists: true };
+}
+
+function ensureSolVaultCheck({ solDir, keyCheck, makeOwnerOnlyDir, fsMod = fs }) {
+  if (!solDir || typeof solDir !== "string" || !keyCheck || !/^[0-9a-f]{16}$/.test(keyCheck)) return;
+  const resolved = path.resolve(solDir);
+  let st = null;
+  try {
+    st = fsMod.lstatSync(resolved);
+  } catch (e) {
+    if (!e || e.code !== "ENOENT") {
+      throw Object.assign(new Error("Unable to inspect Solana directory for vault-check.json."), { code: "io_error" });
+    }
+  }
+  if (st === null) {
+    if (typeof makeOwnerOnlyDir === "function") makeOwnerOnlyDir(resolved);
+    else fsMod.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    st = fsMod.lstatSync(resolved);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw Object.assign(new Error("Refusing symlink or non-directory Solana folder."), { code: "symlink_refused" });
+  }
+  const realSolDir = fsMod.realpathSync(resolved);
+  const checkPath = path.join(realSolDir, "vault-check.json");
+  try {
+    fsMod.writeFileSync(checkPath, JSON.stringify({ v: 1, check: keyCheck }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  } catch (e) {
+    if (!e || e.code !== "EEXIST") throw e;
+    verifySolVaultCheckFile(checkPath, keyCheck, fsMod);
+  }
+}
+
+async function unifiedRestoreBackup({ program, swapSet, solDeps, solOffers, nodeOverrides, handoffBox }) {
+  if (handoffBox && handoffBox.inFlight === true) {
+    return { ok: false, status: 409, code: "restore_busy", error: "A backup restore is already in progress." };
+  }
+  if (handoffBox) handoffBox.inFlight = true;
+  try {
+    if (
+      !program ||
+      typeof program.inspectBackupFile !== "function" ||
+      typeof program.openBackupFile !== "function" ||
+      typeof program.chooseBackupFile !== "function"
+    ) {
+      return await swapSet.restoreBackup({ nodeOverrides });
+    }
+
+    const chosen = await program.chooseBackupFile();
+    if (!chosen) {
+      return { ok: false, status: 200, code: "cancelled", error: "cancelled" };
+    }
+
+    let outer;
+    try {
+      outer = program.inspectBackupFile(chosen);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 422,
+        code: (e && e.code) || "damaged",
+        error: (e && e.message) || "This file is damaged. Try another copy.",
+      };
+    }
+
+    if (outer && typeof outer.runId === "string" && ethRunAlreadyOnComputer(program, swapSet, outer.runId)) {
+      return { ok: false, status: 409, code: "already_here", error: "This swap is already on this computer." };
+    }
+
+    const fsMod = (solDeps && solDeps.fs) || fs;
+    const effectiveSolDir =
+      (solDeps && solDeps.solDir) ||
+      (program && typeof program.dataDir === "string" && program.dataDir ? path.join(program.dataDir, "sol") : null);
+    const effectiveSolOffersDir = solOffers ? solOffers.root : null;
+
+    let opened;
+    try {
+      opened = await program.openBackupFile(chosen, {
+        deferAdopt: true,
+        validateParsed: (parsed) => {
+          try {
+            if (parsed && (parsed.kind === solBackup.SOL_SWAP_KIND || parsed.kind === solBackup.SOL_OFFER_KIND)) {
+              if (solDeps && solDeps.readOnly === true) {
+                throw Object.assign(new Error("the actions mode is off (read-only)"), { code: "read_only" });
+              }
+              precheckSolRestoreTarget({
+                parsed,
+                solDir: effectiveSolDir,
+                solOffersDir: effectiveSolOffersDir,
+                fsMod,
+              });
+            } else {
+              validateEthBackupParsed(parsed, nodeOverrides);
+            }
+          } catch (valErr) {
+            solBackup.zeroParsedBackup(parsed);
+            throw valErr;
+          }
+        },
+      });
+    } catch (e) {
+      const code = (e && e.code) || "open_failed";
+      const status =
+        code === "cancelled"
+          ? 200
+          : code === "read_only"
+            ? 403
+            : code === "other-install" || code === "already_exists" || code === "already_here" || code === "vault_check_mismatch"
+              ? 409
+              : code === "io_error"
+                ? 500
+                : 422;
+      return { ok: false, status, code, error: (e && e.message) || "This backup could not be opened." };
+    }
+
+    const parsed = opened && opened.parsed;
+    const pendingAdopt = (opened && opened.pendingAdopt) || null;
+
+    if (parsed && (parsed.kind === solBackup.SOL_SWAP_KIND || parsed.kind === solBackup.SOL_OFFER_KIND)) {
+      let adopted = opened.adopted === true;
+      let res = null;
+      let offerDirExistedBefore = false;
+      const rollbackWrittenFiles = () => {
+        if (!res || !res.ok || !Array.isArray(res.files)) return;
+        try {
+          const targetDir =
+            res.kind === solBackup.SOL_SWAP_KIND
+              ? effectiveSolDir
+              : effectiveSolOffersDir && res.offer_id
+                ? path.join(effectiveSolOffersDir, res.offer_id)
+                : null;
+          if (!targetDir) return;
+          for (const rel of res.files) {
+            try {
+              fsMod.unlinkSync(path.join(targetDir, rel));
+            } catch {
+              /* best-effort rollback */
+            }
+          }
+          if (res.kind === solBackup.SOL_OFFER_KIND && !offerDirExistedBefore) {
+            try {
+              fsMod.rmdirSync(targetDir);
+            } catch {
+              /* ignore if non-empty */
+            }
+          }
+        } catch {
+          /* best-effort rollback */
+        }
+      };
+
+      try {
+        if (solDeps && solDeps.readOnly === true) {
+          return { ok: false, status: 403, code: "read_only", error: "the actions mode is off (read-only)" };
+        }
+        const readVaultKeyCheck = () => {
+          if (!program.vault || typeof program.vault.keyCheck !== "function") return null;
+          try {
+            return program.vault.keyCheck();
+          } catch {
+            return null;
+          }
+        };
+        // Read pendingAdopt.keyCheck() BEFORE commit() (commit() zeroes & invalidates pendingAdopt).
+        const adoptedCheck =
+          pendingAdopt && typeof pendingAdopt.keyCheck === "function" ? pendingAdopt.keyCheck() : null;
+        const expectedCheck = adoptedCheck || readVaultKeyCheck();
+
+        // Pre-check any existing sol/vault-check.json matches before touching disk or committing adoption.
+        if (expectedCheck && /^[0-9a-f]{16}$/.test(expectedCheck) && effectiveSolDir) {
+          let solDirSt = null;
+          try {
+            solDirSt = fsMod.lstatSync(path.resolve(effectiveSolDir));
+          } catch (e) {
+            if (!e || e.code !== "ENOENT") {
+              throw Object.assign(new Error("Unable to inspect Solana directory."), { code: "io_error" });
+            }
+          }
+          if (solDirSt) {
+            if (solDirSt.isSymbolicLink() || !solDirSt.isDirectory()) {
+              throw Object.assign(new Error("Refusing symlink or non-directory Solana folder."), { code: "symlink_refused" });
+            }
+            verifySolVaultCheckFile(path.join(fsMod.realpathSync(path.resolve(effectiveSolDir)), "vault-check.json"), expectedCheck, fsMod);
+          }
+        }
+
+        // Pre-check none of the Solana restore target files exist before writing or committing.
+        precheckSolRestoreTarget({
+          parsed,
+          solDir: effectiveSolDir,
+          solOffersDir: effectiveSolOffersDir,
+          fsMod,
+        });
+
+        if (parsed.kind === solBackup.SOL_OFFER_KIND && effectiveSolOffersDir && parsed.offer_id) {
+          try {
+            fsMod.lstatSync(path.join(path.resolve(effectiveSolOffersDir), parsed.offer_id));
+            offerDirExistedBefore = true;
+          } catch {
+            offerDirExistedBefore = false;
+          }
+        }
+
+        const makeOwnerOnlyDir =
+          typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : undefined;
+        res = solBackup.restoreSolBackup({
+          parsed,
+          solDir: effectiveSolDir,
+          solOffersDir: effectiveSolOffersDir,
+          makeOwnerOnlyDir,
+          fs: fsMod,
+        });
+        if (!res || res.ok !== true) {
+          const code = (res && res.code) || "restore_failed";
+          const status = code === "already_exists" ? 409 : code === "io_error" ? 500 : 422;
+          return {
+            ok: false,
+            status,
+            code,
+            error: (res && res.error) || "Solana backup could not be restored.",
+          };
+        }
+
+        if (pendingAdopt && typeof pendingAdopt.commit === "function") {
+          try {
+            await pendingAdopt.commit();
+            adopted = true;
+          } catch (commitErr) {
+            rollbackWrittenFiles();
+            throw commitErr;
+          }
+        }
+
+        const finalKeyCheck = adoptedCheck || readVaultKeyCheck();
+        if (finalKeyCheck && /^[0-9a-f]{16}$/.test(finalKeyCheck) && effectiveSolDir) {
+          try {
+            ensureSolVaultCheck({
+              solDir: effectiveSolDir,
+              keyCheck: finalKeyCheck,
+              makeOwnerOnlyDir,
+              fsMod,
+            });
+          } catch (vcErr) {
+            rollbackWrittenFiles();
+            throw vcErr;
+          }
+        }
+
+        if (swapSet && typeof swapSet.emitStake === "function") {
+          try {
+            swapSet.emitStake();
+          } catch {
+            /* ignore */
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          swap: res.kind === solBackup.SOL_SWAP_KIND ? `sol:${res.swap_name}` : null,
+          kind: res.kind,
+          swap_name: res.swap_name,
+          offer_id: res.offer_id,
+          files: res.files,
+          restored: true,
+          adopted,
+        };
+      } catch (e) {
+        const code = (e && e.code) || "restore_failed";
+        const status =
+          code === "other-install" || code === "already_exists" || code === "vault_check_mismatch"
+            ? 409
+            : code === "io_error"
+              ? 500
+              : 422;
+        return { ok: false, status, code, error: (e && e.message) || "Solana backup could not be restored." };
+      } finally {
+        if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+          try {
+            pendingAdopt.discard();
+          } catch {
+            /* ignore */
+          }
+        }
+        solBackup.zeroParsedBackup(parsed);
+      }
+    }
+
+    // Standard ETH swap backup: hand off cleanly to SwapSet / restore.js without prompting twice.
+    if (handoffBox) {
+      handoffBox.current = { filePath: chosen, opened };
+      try {
+        return await swapSet.restoreBackup({ filePath: chosen, nodeOverrides });
+      } finally {
+        if (handoffBox.current && handoffBox.current.opened === opened) {
+          handoffBox.current = null;
+          if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+            try {
+              pendingAdopt.discard();
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        solBackup.zeroParsedBackup(parsed);
+      }
+    }
+
+    if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+      try {
+        pendingAdopt.discard();
+      } catch {
+        /* ignore */
+      }
+    }
+    solBackup.zeroParsedBackup(parsed);
+    return await swapSet.restoreBackup({ filePath: chosen, nodeOverrides });
+  } finally {
+    if (handoffBox) handoffBox.inFlight = false;
+  }
+}
+
 // ---- "Post an offer" for Solana (lib/soloffer.js): prepare (the program builds the code from the person's fields), preview, post and status, each naming the offer by its id and never carrying a code
 
-const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status", "/api/sol/offer/sweep"]);
+const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status", "/api/sol/offer/sweep", "/api/sol/offer/backup"]);
 const SOL_OFFER_KEYS = {
   "/api/sol/offer/prepare": ["asset", "noid_amount", "amount", "bob_noid"],
   "/api/sol/offer/preview": ["offer", "note", "mark_taken"],
   "/api/sol/offer/post": ["offer", "note", "mark_taken", "digest"],
   "/api/sol/offer/status": ["offer", "status", "withdraw", "d"],
   "/api/sol/offer/sweep": ["offer", "to", "asset", "send", "typed_confirm", "rpc", "rpc2", "priority_fee", "max_priority_fee"],
+  "/api/sol/offer/backup": ["offer"],
 };
 
-/** POST /api/sol/offer/prepare | preview | post | status | sweep. Only the keys of each route are taken; a new offer or a new post waits for the program's pause notice, a withdrawal or rescue sweep never does. */
-async function solOfferRoute(solOffers, solDeps, p, body) {
+/** POST /api/sol/offer/prepare | preview | post | status | sweep | backup. Only the keys of each route are taken; a new offer or a new post waits for the program's pause notice, a withdrawal, rescue sweep, or backup never does. */
+async function solOfferRoute(solOffers, solDeps, p, body, program) {
   const refuse = (status, error, extra) => ({ status, body: extra ? { error, ...extra } : { error } });
   try {
     if (!solOffers) return refuse(409, "Offers are not available here.");
@@ -2559,6 +3524,38 @@ async function solOfferRoute(solOffers, solDeps, p, body) {
       return { status: 200, body: { ok: true, offer: await solOffers.prepare({ ...body }) } };
     }
     if (typeof body.offer !== "string") return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
+    if (p === "/api/sol/offer/backup") {
+      if (solDeps && solDeps.readOnly === true) {
+        return refuse(403, "the actions mode is off (read-only)");
+      }
+      if (!SWAP_ID_RE.test(body.offer)) {
+        return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
+      }
+      if (solDeps && typeof solDeps.checkFolderGuard === "function") {
+        try {
+          await solDeps.checkFolderGuard(solOffers.root, { offerId: body.offer, action: "backup" });
+        } catch (e) {
+          return {
+            status: (e && e.status) || 409,
+            body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "Folder guard check failed.") },
+          };
+        }
+      }
+      solOffers.keyFor(body.offer);
+      let built;
+      try {
+        built = solBackup.buildSolOfferBackupPayload({
+          solOffersDir: solOffers.root,
+          offerId: body.offer,
+          version: cleanBackupVersion(program && program.version),
+        });
+      } catch (e) {
+        const msg = (e && e.message) || "Unable to build Solana offer backup.";
+        const st = /not found|does not exist/i.test(msg) ? 404 : /32 lower-case/i.test(msg) ? 400 : 409;
+        return { status: st, body: { ok: false, error: solOps.scrubUrlCreds(msg) } };
+      }
+      return sealAndSaveSolBackup(program, built);
+    }
     if (p === "/api/sol/offer/sweep") {
       if (solDeps && solDeps.readOnly === true && body.send === true) {
         return refuse(403, "the actions mode is off (read-only)");
@@ -2638,10 +3635,13 @@ const SOL_STAKE_MUTATING_POSTS = new Set([
   "/api/sol/swaps/tick",
   "/api/sol/swaps/action",
   "/api/sol/swaps/sweep",
+  "/api/sol/swaps/autopilot/arm",
+  "/api/sol/swaps/autopilot/disarm",
+  "/api/sol/swaps/autopilot/clear-needs-you",
 ]);
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
-function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts, solOffers) {
+function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts, solOffers, handoffBox) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
   const practiceHost = (practiceCtx && practiceCtx.host) || practice.createHost();
   const practiceNow = () => Math.floor((practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now() : Date.now()) / 1000);
@@ -2650,8 +3650,42 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
   const forPage = (body) => programWords(forPaths(body)); // no path of the data or home folder, and the program's words instead of the console's
   const send = (res, status, body, type) => sendWith(CSP_SCHEME, res, status, body !== null && typeof body === "object" && !Buffer.isBuffer(body) ? forPage(body) : body, type); // every answer of program mode carries the scheme's policy, and no path of the data or home folder (the page's own files, a string or a Buffer, are sent as they are)
   const solDeps = solOpts && solOpts.programMode === true && typeof solOpts.ensureSolDir === "function" ? solOpts : createProgramSolDeps(program, solOpts);
-  const solHandler = solRoutes.createSolRoutes({ ...solDeps, authToken: null, send, offerKeys: solOffers || null });
+  const solOpsInst = solDeps.solOps || solOps.createSolOps(solDeps);
+  let solAutopilot = solDeps.solAutopilot !== undefined ? solDeps.solAutopilot : null;
+  let setSolRpcConfig = solDeps.setSolRpcConfig || null;
+  let onSolRpcHint = solDeps.onSolRpcHint || null;
+  if (solAutopilot === null && solDeps.solAutopilot !== null && solDeps.solDir) {
+    const apBundle = createServerSolAutopilot({
+      solDeps,
+      solOpsInst,
+      program,
+      now: practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now : undefined,
+    });
+    solAutopilot = apBundle.autopilot;
+    setSolRpcConfig = setSolRpcConfig || apBundle.setSolRpcConfig;
+    onSolRpcHint = onSolRpcHint || apBundle.onSolRpcHint;
+  }
+  const backupSolSwap =
+    typeof solDeps.backupSolSwap === "function"
+      ? solDeps.backupSolSwap
+      : createBackupSolSwapFn({
+          program,
+          solDeps,
+          now: practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now : undefined,
+        });
+  const solHandler = solRoutes.createSolRoutes({
+    ...solDeps,
+    solOps: solOpsInst,
+    solAutopilot,
+    setSolRpcConfig,
+    onSolRpcHint,
+    backupSolSwap,
+    authToken: null,
+    send,
+    offerKeys: solOffers || null,
+  });
   const btcHandler = btcRoutes.createBtcRoutes({ ...createProgramBtcDeps(program, btcOpts), allowReceiptBase64: false, authToken: null, send });
+  const restoreHandoffBox = handoffBox || { current: null, inFlight: false };
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
     if (practice.isPracticeId(id)) {
@@ -2779,7 +3813,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             return send(res, out.status, out.body);
           }
           if (p === "/api/backup/restore") {
-            const out = await swapSet.restoreBackup({
+            const out = await unifiedRestoreBackup({
+              program,
+              swapSet,
+              solDeps,
+              solOffers,
+              handoffBox: restoreHandoffBox,
               nodeOverrides: body && body.node_overrides && typeof body.node_overrides === "object" ? body.node_overrides : null,
             });
             return send(res, out.status || (out.ok ? 200 : 422), out);
@@ -2811,10 +3850,13 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             return send(res, 200, { ok: true, swap: id });
           }
           if (SOL_OFFER_POSTS.has(p)) {
-            const out = await solOfferRoute(solOffers, solDeps, p, body);
+            const out = await solOfferRoute(solOffers, solDeps, p, body, program);
             return send(res, out.status, out.body);
           }
           if (p.startsWith("/api/sol/")) {
+            if (solDeps && solDeps.readOnly === true && isSolMutatingPost(p, body)) {
+              return send(res, 403, { ok: false, error: "the actions mode is off (read-only)" });
+            }
             if (await solHandler.handlePost(req, res, p, body)) {
               if (SOL_STAKE_MUTATING_POSTS.has(p)) swapSet.emitStake();
               return;
@@ -2958,7 +4000,72 @@ async function startProgramServer(program, deps = {}) {
         ? () => [...solAtStake(), ...(deps.extraAtStake() || [])]
         : solAtStake,
   };
-  const swapSet = new SwapSet({ program, deps: swapSetDeps });
+  const handoffBox = { current: null, inFlight: false };
+  const programForSwapSet = new Proxy(program, {
+    get(target, prop) {
+      if (prop === "openBackupFile" && handoffBox.current) {
+        return async (filePath, openOpts = {}) => {
+          if (handoffBox.current && handoffBox.current.filePath === filePath) {
+            const cached = handoffBox.current;
+            handoffBox.current = null;
+            if (openOpts && typeof openOpts.validateParsed === "function") {
+              try {
+                await openOpts.validateParsed(cached.opened.parsed);
+              } catch (e) {
+                if (cached.opened && cached.opened.pendingAdopt && typeof cached.opened.pendingAdopt.discard === "function") {
+                  try {
+                    cached.opened.pendingAdopt.discard();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+                solBackup.zeroParsedBackup(cached.opened && cached.opened.parsed);
+                throw e;
+              }
+            }
+            return cached.opened;
+          }
+          return target.openBackupFile(filePath, openOpts);
+        };
+      }
+      return Reflect.get(target, prop, target);
+    },
+  });
+  const swapSet = new SwapSet({ program: programForSwapSet, deps: swapSetDeps });
+  const programSolOpsInst = programSolDeps.solOps || solOps.createSolOps(programSolDeps);
+  let solAutopilot = null;
+  let solRpcConfigSetter = programSolDeps.setSolRpcConfig || null;
+  let solRpcHintListener = programSolDeps.onSolRpcHint || null;
+  if (deps.solAutopilot !== null && programSolDeps.solAutopilot !== null) {
+    if (deps.solAutopilot && typeof deps.solAutopilot.status === "function") {
+      solAutopilot = deps.solAutopilot;
+    } else if (programSolDeps.solAutopilot && typeof programSolDeps.solAutopilot.status === "function") {
+      solAutopilot = programSolDeps.solAutopilot;
+    } else if (programSolDeps.solDir) {
+      const apBundle = createServerSolAutopilot({
+        solDeps: programSolDeps,
+        solOpsInst: programSolOpsInst,
+        program,
+        now: deps.now,
+        intervalMs: deps.solAutopilotIntervalMs,
+        tickCooldownMs: deps.solAutopilotTickCooldownMs,
+      });
+      solAutopilot = apBundle.autopilot;
+      solRpcConfigSetter = solRpcConfigSetter || apBundle.setSolRpcConfig;
+      solRpcHintListener = solRpcHintListener || apBundle.onSolRpcHint;
+    }
+  }
+  const wiredProgramSolDeps = {
+    ...programSolDeps,
+    solOps: programSolOpsInst,
+    solAutopilot,
+    setSolRpcConfig: solRpcConfigSetter,
+    onSolRpcHint: solRpcHintListener,
+    backupSolSwap:
+      typeof programSolDeps.backupSolSwap === "function"
+        ? programSolDeps.backupSolSwap
+        : createBackupSolSwapFn({ program, solDeps: programSolDeps, now: deps.now }),
+  };
   const token = crypto.randomBytes(24).toString("hex");
   const state = { runToken: token, stopped: false };
   const market = deps.market || marketfetch.createMarketFetcher();
@@ -3094,7 +4201,7 @@ async function startProgramServer(program, deps = {}) {
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, programSolDeps, deps.btc || null, solOffers);
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, wiredProgramSolDeps, deps.btc || null, solOffers, handoffBox);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;
@@ -3106,12 +4213,21 @@ async function startProgramServer(program, deps = {}) {
     }, deps.timerMs || STEP_MS);
     timer.unref();
   }
+  const shouldStartSolAutopilot =
+    deps.solAutopilotAutoStart === true ||
+    (deps.solAutopilotAutoStart !== false &&
+      programSolDeps.solAutopilotAutoStart !== false &&
+      deps.timerMs !== 0);
+  if (solAutopilot && typeof solAutopilot.start === "function" && shouldStartSolAutopilot) {
+    solAutopilot.start();
+  }
   let stopped = null;
   const stop = () => {
     if (!stopped) {
       state.stopped = true;
       stopped = (async () => {
         if (timer) clearInterval(timer);
+        if (solAutopilot && typeof solAutopilot.stop === "function") solAutopilot.stop();
         process.removeListener("exit", releaseOrderbookLock);
         releaseOrderbookLock();
         await swapSet.stopAll();
@@ -3123,7 +4239,7 @@ async function startProgramServer(program, deps = {}) {
     Object.defineProperty(req, FROM_ADAPTER, { value: true, enumerable: false, configurable: false, writable: false });
     return req;
   };
-  return { scheme: SCHEME_NAME, token, swapSet, handler, mark, maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)), stop };
+  return { scheme: SCHEME_NAME, token, swapSet, solAutopilot, handler, mark, maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)), stop };
 }
 
 module.exports = { bobCanLock, withFeeAges, programNodeStatus, programPayload, createServer, parseArgs, collectSwap, collectAll, readStatusFile, LiveSources, MockSources, hostOk, originOk, runnerConfig, startProgramServer, pagePathRewriter, schemeHostOk, schemeOriginOk, SCHEME_ORIGIN, CSP_SCHEME };

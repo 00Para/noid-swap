@@ -1943,15 +1943,29 @@
           );
         }
       }
+      const isSolSwap = typeof res.swap === "string" && res.swap.startsWith("sol:");
+      const isSolOffer = !isSolSwap && res.kind === "no1d-sol-offer-backup";
       const openBtn = el(
         "button",
         {
           type: "button",
           class: "btn primary",
           id: "pg-restore-open",
-          onclick: () => (h && typeof h.restored === "function" ? h.restored(res.swap) : null),
+          onclick: async () => {
+            const solApi = typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel : null;
+            if (isSolSwap && solApi && typeof solApi.openSwap === "function") {
+              if (h && typeof h.cancel === "function") await h.cancel();
+              return solApi.openSwap(res.swap);
+            }
+            if (isSolOffer) {
+              if (h && typeof h.cancel === "function") await h.cancel();
+              if (solApi && typeof solApi.openOffer === "function") return solApi.openOffer();
+              return null;
+            }
+            return h && typeof h.restored === "function" ? h.restored(res.swap) : null;
+          },
         },
-        "Open this swap"
+        isSolOffer ? "Open Solana offers" : "Open this swap"
       );
       statusBox.appendChild(el("div", { class: "row" }, openBtn));
       chooseBtn.hidden = true;
