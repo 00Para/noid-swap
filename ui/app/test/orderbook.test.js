@@ -2472,3 +2472,400 @@ test("18. v2 Ethereum ERC-20 (USDT/USDC) invites pass crossCheckOrderInvite and 
   // Wrong contract_version
   assert.equal(ob.crossCheckOrderInvite(usdtCode, { ...baseOrder, contract_version: 2 }).code, "INVITE_MISMATCH");
 });
+
+// ------------------------------------------------------------------ 19. Track 3B: Companion Handover Capability Note Protocol
+
+test("19. Companion handover capability note: build/parse PoW>=16, order-independent join, spoof rejection, close, adversarial checks, bounded cap map & orderbook-view", async () => {
+  const obView = require("../lib/orderbook-view");
+  const { FakeNetwork } = require("./board-fake-relay");
+
+  assert.equal(ob.HANDOVER_CAP_KIND, 32872);
+  assert.equal(ob.HANDOVER_CAP_TAG, "no1d-swap-handover-v1");
+  assert.equal(ob.HANDOVER_CAP_POW_BITS, 16);
+  assert.equal(ob.HANDOVER_CAP_MAX_MAP, 2000);
+
+  // Filters: default orderbookFilters stays 2 filters (v0.4.x backward compat); opt-in + orderbookCapFilter target kind 32872.
+  const capFilter = ob.orderbookCapFilter({ now: NOW });
+  assert.deepEqual(capFilter.kinds, [32872]);
+  assert.deepEqual(capFilter["#t"], ["no1d-swap-handover-v1"]);
+  const withCaps = ob.orderbookFilters({ now: NOW, includeHandoverCaps: true });
+  assert.equal(withCaps.length, 3);
+  assert.deepEqual(withCaps[2], capFilter);
+
+  const makerSk = note.generateSecretKey();
+  const makerPrivHex = makerSk.toString("hex");
+  const hSk = note.generateSecretKey();
+  const hpub = note.getPublicKey(hSk);
+  const d = ob.newOrderId();
+
+  // Build main v2 offer event (exact unchanged schema, zero handover tags on offer!)
+  const offerEv = ob.buildOrderEvent({
+    ...makeOrderParams(),
+    secret: makerSk,
+    d,
+    now: NOW,
+    powBits: 4,
+  });
+  assert.equal(offerEv.tags.some((t) => t[0] === "hpub" || t[0] === "hv"), false);
+
+  // Build companion capability note with default PoW >= 16 bits!
+  const capEv16 = await ob.buildHandoverCapEventAsync({
+    privkeyHex: makerPrivHex,
+    d,
+    offerId: offerEv.id,
+    hpub,
+    status: "open",
+    expiration: NOW + 3600,
+    nowSec: NOW + 1,
+    // default powBits = 16
+  });
+  assert.equal(capEv16.kind, 32872);
+  assert.equal(capEv16.pubkey, offerEv.pubkey);
+  assert.equal(capEv16.content, "");
+  assert.ok(pow.difficultyOf(capEv16) >= 16);
+
+  const parsedCap = ob.parseHandoverCapEvent(capEv16, { nowSec: NOW + 1 });
+  assert.equal(parsedCap.ok, true, parsedCap.reason);
+  assert.equal(parsedCap.cap.d, d);
+  assert.equal(parsedCap.cap.offerId, offerEv.id);
+  assert.equal(parsedCap.cap.hpub, hpub);
+  assert.equal(parsedCap.cap.hv, 1);
+  assert.equal(parsedCap.cap.status, "open");
+  assert.ok(parsedCap.cap.pow_bits >= 16);
+
+  // Verify NIP-33 relay co-existence: publishing offer (32871) and cap (32872) with SAME pubkey & SAME d keeps BOTH on FakeRelay!
+  const fakeNet = new FakeNetwork();
+  const relay = fakeNet.add("wss://nos.lol");
+  relay.store(offerEv);
+  relay.store(capEv16);
+  assert.equal(relay.eventList.length, 2, "kind 32872 cap must NEVER overwrite kind 32871 offer on NIP-33 relays");
+  assert.ok(relay.events.has(offerEv.id));
+  assert.ok(relay.events.has(capEv16.id));
+
+  // Order-independent join: (a) offer then cap, AND (b) cap then offer!
+  const bookOfferFirst = ob.createOrderbook({ minPowBits: 4, now: () => NOW + 2 });
+  bookOfferFirst.ingest(offerEv);
+  assert.equal(bookOfferFirst.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" }).bids[0].handover, null);
+  bookOfferFirst.ingest(capEv16);
+  const snap1 = bookOfferFirst.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" });
+  assert.deepEqual(snap1.bids[0].handover, { v: 1, pub: hpub });
+  assert.deepEqual(bookOfferFirst.getOrder(offerEv.pubkey, d).handover, { v: 1, pub: hpub });
+  // orderbook-view exposes handover cleanly
+  const view1 = obView.buildOrderbookView(snap1, { now: NOW + 2 });
+  assert.deepEqual(view1.sides.bids[0].handover, { v: 1, pub: hpub });
+  assert.ok(JSON.stringify(view1).includes(hpub));
+
+  const bookCapFirst = ob.createOrderbook({ minPowBits: 4, now: () => NOW + 2 });
+  bookCapFirst.ingest(capEv16);
+  bookCapFirst.ingest(offerEv);
+  const snap2 = bookCapFirst.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" });
+  assert.deepEqual(snap2.bids[0].handover, { v: 1, pub: hpub });
+
+  // Spoofing attack: DIFFERENT pubkey signs a valid cap referencing maker's exact (d, offerEv.id) -> MUST NOT hijack offer!
+  const attackerSk = note.generateSecretKey();
+  const attackerHpub = note.getPublicKey(note.generateSecretKey());
+  const spoofCap = await ob.buildHandoverCapEventAsync({
+    privkeyHex: attackerSk.toString("hex"),
+    d,
+    offerId: offerEv.id,
+    hpub: attackerHpub,
+    status: "open",
+    expiration: NOW + 3600,
+    nowSec: NOW + 10,
+    powBits: 4,
+  });
+  const bookSpoof = ob.createOrderbook({ minPowBits: 4, now: () => NOW + 11 });
+  bookSpoof.ingestMany([offerEv, spoofCap]);
+  const snapSpoof = bookSpoof.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" });
+  assert.equal(snapSpoof.bids[0].handover, null, "spoofed cap from different pubkey must never attach to maker's offer");
+
+  // Mismatched offerId (`e` tag) by SAME pubkey -> does NOT attach!
+  const wrongECap = await ob.buildHandoverCapEventAsync({
+    privkeyHex: makerPrivHex,
+    d,
+    offerId: "f".repeat(64),
+    hpub,
+    status: "open",
+    expiration: NOW + 3600,
+    nowSec: NOW + 10,
+    powBits: 4,
+  });
+  const bookWrongE = ob.createOrderbook({ minPowBits: 4, now: () => NOW + 11 });
+  bookWrongE.ingestMany([offerEv, wrongECap]);
+  assert.equal(bookWrongE.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" }).bids[0].handover, null);
+
+  // Closing capability note clears order.handover to null, and replaying older open cap cannot resurrect it!
+  const closeCap = await ob.buildHandoverCapEventAsync({
+    privkeyHex: makerPrivHex,
+    d,
+    offerId: offerEv.id,
+    hpub,
+    status: "closed",
+    expiration: NOW + 3600,
+    nowSec: NOW + 20,
+    powBits: 4,
+  });
+  bookOfferFirst.ingest(closeCap, { now: NOW + 21 });
+  assert.equal(bookOfferFirst.snapshot({ chain: "eth", network: "sepolia", asset: "ETH", now: NOW + 21 }).bids[0].handover, null);
+  const viewClosed = obView.buildOrderbookView(bookOfferFirst.snapshot({ chain: "eth", network: "sepolia", asset: "ETH", now: NOW + 21 }), { now: NOW + 21 });
+  assert.equal(viewClosed.sides.bids[0].handover, null);
+  // Replay older open cap -> superseded
+  const replayRes = bookOfferFirst.ingest(capEv16, { now: NOW + 22 });
+  assert.equal(replayRes.action, "superseded");
+  assert.equal(bookOfferFirst.snapshot({ chain: "eth", network: "sepolia", asset: "ETH", now: NOW + 22 }).bids[0].handover, null);
+
+  // Expired capability note clears handover to null
+  const shortCap = await ob.buildHandoverCapEventAsync({
+    privkeyHex: makerPrivHex,
+    d,
+    offerId: offerEv.id,
+    hpub,
+    status: "open",
+    expiration: NOW + 60,
+    nowSec: NOW + 30,
+    powBits: 4,
+  });
+  const bookExp = ob.createOrderbook({ minPowBits: 4, now: () => NOW + 35 });
+  bookExp.ingestMany([offerEv, shortCap]);
+  assert.deepEqual(bookExp.snapshot({ chain: "eth", network: "sepolia", asset: "ETH", now: NOW + 35 }).bids[0].handover, { v: 1, pub: hpub });
+  assert.equal(bookExp.snapshot({ chain: "eth", network: "sepolia", asset: "ETH", now: NOW + 61 }).bids[0].handover, null);
+
+  // Legacy offer without companion cap -> unchanged with handover: null; legacy offer WITH companion cap -> attaches cleanly!
+  const sepoliaBob = makeSettings({
+    role: "bob",
+    contract: SEPOLIA_CONTRACT,
+    amount_micronoid: "10000000",
+    amount_wei: "2000000000000000",
+    alice_noid: null,
+    alice_eth: null,
+    bob_eth: null,
+  });
+  const legacySk = note.generateSecretKey();
+  const legacyD = ob.newOrderId();
+  const legacyEv = op.buildEvent({
+    secret: legacySk,
+    d: legacyD,
+    status: "open",
+    code: inv.encodeCode(sepoliaBob, BOB_ETH),
+    note: "legacy untouched",
+    now: NOW,
+    expiresAt: NOW + 3600,
+    powBits: 4,
+  });
+  const bookLeg = ob.createOrderbook({ minPowBits: 4, now: () => NOW + 5 });
+  bookLeg.ingest(legacyEv);
+  const legSnap0 = bookLeg.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" });
+  assert.equal(legSnap0.bids[0].legacy, true);
+  assert.equal(legSnap0.bids[0].handover, null);
+  assert.equal(obView.buildOrderbookView(legSnap0, { now: NOW + 5 }).sides.bids[0].handover, null);
+
+  const legacyCap = await ob.buildHandoverCapEventAsync({
+    privkeyHex: legacySk.toString("hex"),
+    d: legacyD,
+    offerId: legacyEv.id,
+    hpub,
+    status: "open",
+    expiration: NOW + 3600,
+    nowSec: NOW + 2,
+    powBits: 4,
+  });
+  bookLeg.ingest(legacyCap);
+  assert.deepEqual(bookLeg.snapshot({ chain: "eth", network: "sepolia", asset: "ETH" }).bids[0].handover, { v: 1, pub: hpub });
+
+  // Adversarial capability events rejected by parseHandoverCapEvent:
+  const baseTags = [
+    ["d", d],
+    ["t", ob.HANDOVER_CAP_TAG],
+    ["e", offerEv.id],
+    ["hpub", hpub],
+    ["hv", "1"],
+    ["status", "open"],
+    ["expiration", String(NOW + 3600)],
+  ];
+  const signCapRaw = (over = {}, bits = 4) =>
+    buildSignedRaw(
+      makerSk,
+      {
+        kind: ob.HANDOVER_CAP_KIND,
+        created_at: NOW,
+        tags: baseTags,
+        content: "",
+        ...over,
+      },
+      bits,
+    );
+
+  // Unknown tag (e.g. untrusted relay URL!)
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ tags: [...baseTags, ["relay", "wss://evil.example"]] }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  // Duplicate tag
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ tags: [...baseTags, ["hpub", hpub]] }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  // Non-empty content
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ content: "evil" }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  // Wrong kind (32871)
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ kind: ob.ORDERBOOK_KIND }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  // Low PoW (8 bits vs default 16)
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({}, 8), { nowSec: NOW }).ok, false);
+  // Invalid hpub: all-zero (not on secp256k1), non-hex, off-curve x=5 (5^3+7=132 -> check known invalid x=0 and x=p)
+  for (const badHpub of ["0".repeat(64), "f".repeat(64), "not-hex", hpub.toUpperCase()]) {
+    const badTags = baseTags.map((t) => (t[0] === "hpub" ? ["hpub", badHpub] : t));
+    assert.equal(ob.parseHandoverCapEvent(signCapRaw({ tags: badTags }), { nowSec: NOW, minPowBits: 4 }).ok, false, `bad hpub ${badHpub}`);
+  }
+  // Wrong hv ("2") and invalid status ("taken")
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ tags: baseTags.map((t) => (t[0] === "hv" ? ["hv", "2"] : t)) }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ tags: baseTags.map((t) => (t[0] === "status" ? ["status", "taken"] : t)) }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  // Bad e tag
+  assert.equal(ob.parseHandoverCapEvent(signCapRaw({ tags: baseTags.map((t) => (t[0] === "e" ? ["e", "short"] : t)) }), { nowSec: NOW, minPowBits: 4 }).ok, false);
+  // Forged signature
+  const forgedCap = { ...capEv16, sig: capEv16.sig.slice(0, -1) + (capEv16.sig.endsWith("0") ? "1" : "0") };
+  assert.equal(ob.parseHandoverCapEvent(forgedCap, { nowSec: NOW + 1 }).ok, false);
+
+  // Bounded capability map prevents memory DoS
+  const tinyBook = ob.createOrderbook({ minPowBits: 4, maxHandoverCaps: 2, maxCapsPerPubkey: 2, now: () => NOW });
+  for (let i = 0; i < 2; i++) {
+    const sk = note.generateSecretKey();
+    const ev = await ob.buildHandoverCapEventAsync({
+      privkeyHex: sk.toString("hex"),
+      d: ob.newOrderId(),
+      offerId: crypto.randomBytes(32).toString("hex"),
+      hpub,
+      expiration: NOW + 3600,
+      nowSec: NOW,
+      powBits: 4,
+    });
+    assert.equal(tinyBook.ingest(ev).ok, true);
+  }
+  const overflowCap = await ob.buildHandoverCapEventAsync({
+    privkeyHex: note.generateSecretKey().toString("hex"),
+    d: ob.newOrderId(),
+    offerId: crypto.randomBytes(32).toString("hex"),
+    hpub,
+    expiration: NOW + 3600,
+    nowSec: NOW,
+    powBits: 4,
+  });
+  const overRes = tinyBook.ingest(overflowCap);
+  assert.equal(overRes.ok, false);
+  assert.match(overRes.reason, /capacity/i);
+  assert.equal(tinyBook.stats().handoverCaps, 2);
+});
+
+test("20. [M-2] Live-order handover capability evicts oldest PoW-16 orphan cap when handoverCaps is full; rejects when all slots hold live-order caps", async () => {
+  const hpub1 = note.getPublicKey(note.generateSecretKey());
+  const hpub2 = note.getPublicKey(note.generateSecretKey());
+  const hpub3 = note.getPublicKey(note.generateSecretKey());
+  const book = ob.createOrderbook({
+    minPowBits: 4,
+    capMinPowBits: 16,
+    maxHandoverCaps: 2,
+    maxCapsPerPubkey: 2,
+    now: () => NOW + 2,
+  });
+
+  // 1. Fill handoverCaps to capacity (2) with PoW-16 orphan caps (no matching orders in slots)
+  for (let i = 0; i < 2; i++) {
+    const orphanSk = note.generateSecretKey();
+    const orphanCap = await ob.buildHandoverCapEventAsync({
+      privkeyHex: orphanSk.toString("hex"),
+      d: ob.newOrderId(),
+      offerId: crypto.randomBytes(32).toString("hex"),
+      hpub: hpub1,
+      expiration: NOW + 3600,
+      nowSec: NOW,
+      // default PoW-16
+    });
+    assert.ok(pow.difficultyOf(orphanCap) >= 16);
+    assert.equal(book.ingest(orphanCap).ok, true);
+  }
+  assert.equal(book.stats().handoverCaps, 2);
+
+  // Another PoW-16 orphan cap must still be rejected while table is full
+  const extraOrphan = await ob.buildHandoverCapEventAsync({
+    privkeyHex: note.generateSecretKey().toString("hex"),
+    d: ob.newOrderId(),
+    offerId: crypto.randomBytes(32).toString("hex"),
+    hpub: hpub1,
+    expiration: NOW + 3600,
+    nowSec: NOW,
+  });
+  const extraOrphanRes = book.ingest(extraOrphan);
+  assert.equal(extraOrphanRes.ok, false);
+  assert.match(extraOrphanRes.reason, /capacity/i);
+
+  // 2. Legitimate live open order + PoW-16 companion cap evicts oldest orphan and is accepted cleanly!
+  const maker1Sk = note.generateSecretKey();
+  const d1 = ob.newOrderId();
+  const offer1 = ob.buildOrderEvent({
+    ...makeOrderParams(),
+    secret: maker1Sk,
+    d: d1,
+    now: NOW,
+    powBits: 4,
+  });
+  assert.equal(book.ingest(offer1).ok, true);
+  const cap1 = await ob.buildHandoverCapEventAsync({
+    privkeyHex: maker1Sk.toString("hex"),
+    d: d1,
+    offerId: offer1.id,
+    hpub: hpub1,
+    expiration: NOW + 3600,
+    nowSec: NOW + 1,
+  });
+  assert.ok(pow.difficultyOf(cap1) >= 16);
+  const cap1Res = book.ingest(cap1);
+  assert.equal(cap1Res.ok, true, cap1Res.reason);
+  assert.equal(cap1Res.action, "inserted");
+  assert.equal(book.stats().handoverCaps, 2);
+  assert.deepEqual(book.getOrder(offer1.pubkey, d1).handover, { v: 1, pub: hpub1 });
+
+  // 3. Second live open order + PoW-16 cap evicts the remaining orphan!
+  const maker2Sk = note.generateSecretKey();
+  const d2 = ob.newOrderId();
+  const offer2 = ob.buildOrderEvent({
+    ...makeOrderParams(),
+    secret: maker2Sk,
+    d: d2,
+    now: NOW,
+    powBits: 4,
+  });
+  assert.equal(book.ingest(offer2).ok, true);
+  const cap2 = await ob.buildHandoverCapEventAsync({
+    privkeyHex: maker2Sk.toString("hex"),
+    d: d2,
+    offerId: offer2.id,
+    hpub: hpub2,
+    expiration: NOW + 3600,
+    nowSec: NOW + 1,
+  });
+  const cap2Res = book.ingest(cap2);
+  assert.equal(cap2Res.ok, true, cap2Res.reason);
+  assert.equal(book.stats().handoverCaps, 2);
+  assert.deepEqual(book.getOrder(offer1.pubkey, d1).handover, { v: 1, pub: hpub1 });
+  assert.deepEqual(book.getOrder(offer2.pubkey, d2).handover, { v: 1, pub: hpub2 });
+
+  // 4. Now ALL maxHandoverCaps=2 entries are bound to live orders -> a 3rd live order's cap fails closed without evicting live caps!
+  const maker3Sk = note.generateSecretKey();
+  const d3 = ob.newOrderId();
+  const offer3 = ob.buildOrderEvent({
+    ...makeOrderParams(),
+    secret: maker3Sk,
+    d: d3,
+    now: NOW,
+    powBits: 4,
+  });
+  assert.equal(book.ingest(offer3).ok, true);
+  const cap3 = await ob.buildHandoverCapEventAsync({
+    privkeyHex: maker3Sk.toString("hex"),
+    d: d3,
+    offerId: offer3.id,
+    hpub: hpub3,
+    expiration: NOW + 3600,
+    nowSec: NOW + 1,
+  });
+  const cap3Res = book.ingest(cap3);
+  assert.equal(cap3Res.ok, false);
+  assert.match(cap3Res.reason, /capacity/i);
+  assert.equal(book.stats().handoverCaps, 2);
+  assert.deepEqual(book.getOrder(offer1.pubkey, d1).handover, { v: 1, pub: hpub1 });
+  assert.deepEqual(book.getOrder(offer2.pubkey, d2).handover, { v: 1, pub: hpub2 });
+  assert.equal(book.getOrder(offer3.pubkey, d3).handover, null);
+});

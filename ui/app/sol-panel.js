@@ -172,6 +172,13 @@
     }
   }
 
+  function formatCheckLineHex(raw) {
+    if (typeof raw !== "string") return "";
+    const clean = raw.replace(/\s+/g, "").toLowerCase();
+    if (!/^[0-9a-f]{16}$/.test(clean)) return "";
+    return clean.match(/.{4}/g).join(" ");
+  }
+
   function formatLamportsSol(raw) {
     const s = String(raw ?? "0").trim();
     if (!/^\d+$/.test(s)) return s;
@@ -3697,6 +3704,11 @@
       )
     );
 
+    const handoverCheckLine =
+      swap.handover && swap.handover.verified === true && typeof swap.handover.check_line === "string"
+        ? formatCheckLineHex(swap.handover.check_line)
+        : "";
+
     return makeEl(
       "section",
       { id: "sol-inspector", class: stageCls },
@@ -3724,6 +3736,13 @@
           makeEl("span", { class: assetPillClass(swap.asset) }, mark(String(swap.asset || "").toLowerCase()), sym),
           makeEl("span", { id: "sol-stage-status", class: phasePillCls, text: phaseDisplay(swap.phase) }),
           makeEl("span", { class: "sol-pill", text: profileDisplay(swap.profile) }),
+          handoverCheckLine
+            ? makeEl("span", {
+                id: "sol-handover-verified-pill",
+                class: "sol-pill ok sol-handover-pill",
+                text: `Handshake verified · Check line: ${handoverCheckLine}`,
+              })
+            : null,
           countdown
             ? makeEl("span", {
                 id: "sol-deadline-countdown",
@@ -3783,6 +3802,7 @@
       offerUi.per.set(id, {
         note: "",
         mark: true,
+        enableHandover: true,
         preview: null,
         confirmWithdraw: false,
         bundle: "",
@@ -3866,7 +3886,15 @@
     const st = offerState(id);
     const pv = st.preview;
     if (!pv) return;
-    const r = await offerRun(st, () => apiJson("POST", "/api/sol/offer/post", { offer: id, note: pv.note, mark_taken: pv.mark_taken, digest: pv.digest }));
+    const r = await offerRun(st, () =>
+      apiJson("POST", "/api/sol/offer/post", {
+        offer: id,
+        note: pv.note,
+        mark_taken: pv.mark_taken,
+        digest: pv.digest,
+        enable_handover: st.enableHandover !== false,
+      })
+    );
     if (r) {
       st.preview = null;
       await loadOffers();
@@ -4082,13 +4110,24 @@
       const note = makeEl("input", { type: "text", id: `sol-offer-note-${o.offer}`, name: "offer_note", class: "sol-input", maxlength: "140", autocomplete: "off", spellcheck: "false", placeholder: "A short note (optional)", "aria-label": "A short note for the offer (optional)", oninput: (ev) => { st.note = ev.target.value; } });
       note.value = st.note;
       const tick = makeEl("input", { type: "checkbox", id: `sol-offer-mark-${o.offer}`, name: "offer_mark_taken", checked: st.mark ? true : null, onchange: (ev) => { st.mark = ev.target.checked === true; } });
+      const handoverTick = makeEl("input", {
+        type: "checkbox",
+        id: `sol-offer-handover-${o.offer}`,
+        name: "offer_enable_handover",
+        checked: st.enableHandover !== false ? true : null,
+        onchange: (ev) => {
+          st.enableHandover = ev.target.checked === true;
+        },
+      });
       wrap.appendChild(makeEl("div", { class: "sol-field full" }, note));
       wrap.appendChild(makeEl("label", { class: "sol-check", for: `sol-offer-mark-${o.offer}` }, tick, "Mark it taken when the other person's NOID funding is seen"));
+      wrap.appendChild(makeEl("label", { class: "sol-check", for: `sol-offer-handover-${o.offer}` }, handoverTick, "Enable automatic encrypted handover (keep app open)"));
       wrap.appendChild(makeEl("div", { class: "sol-btn-row" }, makeEl("button", { type: "button", class: "sol-btn-primary", id: `sol-offer-preview-${o.offer}`, disabled: st.busy || o.key_ready === false ? true : null, onclick: () => onOfferPreview(o.offer), text: "Post to the offers board…" })));
     } else {
       const pv = st.preview;
       wrap.appendChild(makeEl("p", { class: "plain", text: "This is exactly what will be published:" }));
       wrap.appendChild(offerFacts(pv.lines.map((ln) => [ln.k, ln.v, true])));
+      wrap.appendChild(makeEl("p", { class: "plain dim", text: st.enableHandover !== false ? "Automatic encrypted handover: enabled (keep this app open for automatic file exchange)." : "Automatic encrypted handover: off (manual file exchange only)." }));
       wrap.appendChild(makeEl("p", { class: "plain", text: `Relays: ${pv.relays.map((u) => String(u).replace("wss://", "")).join(", ")}` }));
       wrap.appendChild(makeEl("p", { class: "plain stop-rule", id: `sol-offer-say-${o.offer}`, text: OFFER_SAY }));
       wrap.appendChild(

@@ -154,6 +154,7 @@ const USAGE: &str = "usage:
                          --amount-micronoid N --fee-estimate N --h-create N [--timelock N]
                          [--passphrase-file FILE | --passphrase-env VAR]
   swap-cli sol new-bob --bundle BUNDLE --out FILE [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol bundle FILE [--json]
   swap-cli sol solkey new|address|emit --swap FILE [--pubkey PK] [--seed-stdin] [--passphrase-file FILE | --passphrase-env VAR]
   swap-cli sol secret --swap FILE [--passphrase-file FILE | --passphrase-env VAR]
   swap-cli sol intent set|clear --swap FILE [--kind lock_sol|reveal_sol|refund_sol|close_sol --lock-id HEX --escrow-pda PK --timelock N --signature SIG]
@@ -213,6 +214,7 @@ const BOOL_FLAGS: &[&str] = &[
     "seed-stdin",
     "write",
     "force",
+    "json",
 ];
 
 fn main() {
@@ -323,6 +325,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "ignore-rotation-guard",
     "import-wallet-secret",
     "intent-out",
+    "json",
     "key",
     "key-stdin",
     "kind",
@@ -2464,6 +2467,7 @@ fn sol_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<(
         "gates" => sol_gates_cmd(flags),
         "new-alice" => sol_new_alice_cmd(flags),
         "new-bob" => sol_new_bob_cmd(flags),
+        "bundle" => sol_bundle_cmd(&positional[1..], flags),
         "solkey" => sol_solkey_cmd(&positional[1..], flags),
         "secret" => sol_secret_cmd(&positional[1..], flags),
         "intent" => sol_intent_cmd(&positional[1..], flags),
@@ -2777,6 +2781,149 @@ fn sol_new_bob_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "public_digest": format!("0x{}", hex::encode(public.digest())),
         "sol_key_attached": file.sol_key.is_some(),
     }))
+}
+
+const MAX_SOL_BUNDLE_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(serde::Deserialize)]
+struct SolBundleFileProbe {
+    #[serde(default)]
+    public: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    chain: Option<String>,
+}
+
+/// Read ONLY the verified public section (`SolSwapPublic`) from a Solana swap file (`.sol.json`)
+/// or standalone bundle file (`.bundle.json`).
+///
+/// Read-only, requires NO passphrase, never decrypts secrets, zeroizes raw read bytes, and
+/// sanitizes parse errors so secret fields can never leak into stderr.
+fn read_sol_public_bounded(path: &Path) -> Res<swap_cli::sol_swapfile::SolSwapPublic> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_SOL_BUNDLE_FILE_BYTES {
+        return Err(format!(
+            "{}: file exceeds maximum allowed {MAX_SOL_BUNDLE_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    f.take(MAX_SOL_BUNDLE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_SOL_BUNDLE_FILE_BYTES {
+        return Err(format!(
+            "{}: file exceeds maximum allowed {MAX_SOL_BUNDLE_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+
+    let probe: SolBundleFileProbe = serde_json::from_slice(&raw).map_err(|_| {
+        format!(
+            "{}: invalid JSON (expected a Solana swap file or bundle object; content not shown)",
+            path.display()
+        )
+    })?;
+
+    if probe.public.is_some() {
+        match probe.chain.as_deref() {
+            Some(c) if c == swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN => {}
+            Some(_) => {
+                return Err(format!(
+                    "{}: not a Solana swap file (expected chain {:?})",
+                    path.display(),
+                    swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{}: missing chain field (expected a Solana swap file with chain {:?})",
+                    path.display(),
+                    swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN
+                ));
+            }
+        }
+        let file: swap_cli::sol_swapfile::SolSwapFile = serde_json::from_slice(&raw).map_err(|_| {
+            format!(
+                "{}: malformed Solana swap file JSON (duplicate keys or invalid fields; content not shown)",
+                path.display()
+            )
+        })?;
+        file.validate().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(file.public.clone())
+    } else {
+        let public: swap_cli::sol_swapfile::SolSwapPublic =
+            serde_json::from_slice(&raw).map_err(|_| {
+                format!(
+                    "{}: malformed Solana bundle JSON (duplicate keys or invalid fields; content not shown)",
+                    path.display()
+                )
+            })?;
+        public
+            .verify_terms()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(public)
+    }
+}
+
+fn sol_bundle_format(public: &swap_cli::sol_swapfile::SolSwapPublic, as_json: bool) -> Res<String> {
+    let digest_hex = hex::encode(public.digest());
+    let check_hex = &digest_hex[..16];
+    let opening_hex_len = public.opening_hex.chars().count();
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "chain": swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN,
+            "bundle_digest": digest_hex,
+            "bundle_check": check_hex,
+            "opening_hex_len": opening_hex_len,
+            "public": public,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(format!(
+            "bundle check: {check_hex} (opening_hex {opening_hex_len} characters)\nbundle digest: {digest_hex}"
+        ))
+    }
+}
+
+fn sol_bundle_target<'a>(
+    positional: &'a [String],
+    flags: &'a HashMap<String, Vec<String>>,
+) -> Res<&'a str> {
+    check_allowed_flags("sol bundle", flags, &["swap", "bundle", "json"])?;
+    if positional.len() > 1 {
+        return Err("`swap-cli sol bundle` accepts exactly one file path".into());
+    }
+    let mut sources: Vec<&'a str> = Vec::new();
+    if let Some(p) = positional.first() {
+        sources.push(p.as_str());
+    }
+    for flag_name in ["swap", "bundle"] {
+        if let Some(vals) = flags.get(flag_name) {
+            if vals.len() != 1 || vals[0] == "true" {
+                return Err(format!("--{flag_name} requires exactly one file path"));
+            }
+            sources.push(vals[0].as_str());
+        }
+    }
+    match sources.as_slice() {
+        [only] => Ok(*only),
+        [] => Err("`swap-cli sol bundle` requires a Solana swap file or bundle file path".into()),
+        _ => Err("`swap-cli sol bundle` accepts exactly one file path (positional, --swap, or --bundle)".into()),
+    }
+}
+
+fn sol_bundle_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    let target = sol_bundle_target(positional, flags)?;
+    let public = read_sol_public_bounded(Path::new(target))?;
+    let as_json = flags.contains_key("json");
+    let out = sol_bundle_format(&public, as_json)?;
+    println!("{out}");
+    Ok(())
 }
 
 fn sol_solkey_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
@@ -5286,5 +5433,248 @@ mod tests {
         assert!(parse_sol_genesis_hash_override(&bad, SolProfileName::SolDevnet)
             .unwrap_err()
             .contains("--sol-genesis-hash: invalid Base58"));
+    }
+
+    #[test]
+    fn sol_bundle_reads_swapfile_and_bundle_deterministically_with_zero_secret_leakage() {
+        use swap_cli::secret::Secret;
+        use swap_cli::sol_params::{SolAsset, SolProfileName};
+        use swap_cli::sol_swapfile::{SolSwapFile, SolSwapPublic};
+        use swap_cli::solkey::{parse_seed, pubkey_b58, SolKey};
+        use swap_cli::swapfile::{KdfParams, Passphrase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let alice_path = dir.path().join("alice.sol.json");
+        let bob_path = dir.path().join("bob.sol.json");
+        let bundle_path = dir.path().join("alice.bundle.json");
+
+        let claim_secret_bytes = [0x42u8; 32];
+        let claim_secret_hex = hex::encode(claim_secret_bytes);
+        let sol_seed_hex = "55".repeat(32);
+        let pass_str = "super-secret-passphrase-never-leaked-99";
+        let secret = Secret::from_bytes(claim_secret_bytes);
+        let pass = Passphrase::new(pass_str);
+        let kdf = KdfParams::fast_for_tests();
+
+        let public = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Usdc,
+            5_000_000,
+            &pubkey_b58(&[0x11; 32]),
+            &pubkey_b58(&[0x22; 32]),
+            &pubkey_b58(&[0x33; 32]),
+            Some(1_750_003_600),
+            &htlc_harness::addr([0xaa; 32]),
+            &htlc_harness::addr([0xbb; 32]),
+            10_000_000,
+            10_000,
+            params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let expected_digest = hex::encode(public.digest());
+        assert_eq!(expected_digest.len(), 64);
+        assert!(expected_digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let mut alice = SolSwapFile::new_alice(public.clone(), &secret, &pass, &kdf, 1_750_000_000).unwrap();
+        let alice_key = SolKey::new(parse_seed(&sol_seed_hex).unwrap(), [0x22u8; 32]).unwrap();
+        alice.attach_sol_key(&alice_key, &pass, &kdf).unwrap();
+        let sealed_ct = alice.sealed_secret.as_ref().unwrap().ciphertext.clone();
+        let solkey_ct = alice.sol_key.as_ref().unwrap().sealed.ciphertext.clone();
+        alice.save_new(&alice_path).unwrap();
+
+        let mut bob = SolSwapFile::new_bob(public.clone(), None, 1_750_000_010).unwrap();
+        bob.record_revealed_secret(&claim_secret_bytes).unwrap();
+        bob.save_new(&bob_path).unwrap();
+
+        std::fs::write(&bundle_path, serde_json::to_vec_pretty(&public).unwrap()).unwrap();
+
+        // All three inputs (Alice swap file, Bob swap file, standalone bundle) produce identical canonical digest & check line.
+        let expected_plain = format!(
+            "bundle check: {} (opening_hex {} characters)\nbundle digest: {}",
+            &expected_digest[..16],
+            public.opening_hex.chars().count(),
+            expected_digest
+        );
+        for p in [&alice_path, &bob_path, &bundle_path] {
+            let loaded = read_sol_public_bounded(p).unwrap();
+            assert_eq!(loaded, public);
+            let plain = sol_bundle_format(&loaded, false).unwrap();
+            assert_eq!(plain, expected_plain);
+
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].starts_with(&format!("bundle check: {} ", &expected_digest[..16])));
+            assert_eq!(lines[1], format!("bundle digest: {expected_digest}"));
+
+            let json_text = sol_bundle_format(&loaded, true).unwrap();
+            let j: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+            assert_eq!(j["chain"], "solana");
+            assert_eq!(j["bundle_digest"], expected_digest);
+            assert_eq!(j["bundle_check"], &expected_digest[..16]);
+            assert_eq!(j["opening_hex_len"], public.opening_hex.chars().count() as u64);
+
+            // Zero secret/ciphertext/passphrase leakage in plain or JSON output.
+            for out in [&plain, &json_text] {
+                assert!(!out.contains(&claim_secret_hex), "claim secret leaked");
+                assert!(!out.contains(&sol_seed_hex), "sol key seed leaked");
+                assert!(!out.contains(&sealed_ct), "sealed_secret ciphertext leaked");
+                assert!(!out.contains(&solkey_ct), "sol_key ciphertext leaked");
+                assert!(!out.contains(pass_str), "passphrase leaked");
+                assert!(!out.contains("sealed_secret"), "sealed_secret key leaked");
+                assert!(!out.contains("revealed_secret_hex"), "revealed_secret_hex key leaked");
+            }
+        }
+
+        // End-to-end `run()` CLI dispatch succeeds with NO passphrase env var for positional, --swap, --bundle, and --json.
+        let s = |x: &str| x.to_string();
+        let a_str = alice_path.to_str().unwrap();
+        let b_str = bundle_path.to_str().unwrap();
+        run(&[s("sol"), s("bundle"), s(a_str)]).unwrap();
+        run(&[s("sol"), s("bundle"), s(b_str)]).unwrap();
+        run(&[s("sol"), s("bundle"), s("--swap"), s(a_str)]).unwrap();
+        run(&[s("sol"), s("bundle"), s("--bundle"), s(b_str), s("--json")]).unwrap();
+    }
+
+    #[test]
+    fn sol_bundle_fails_closed_on_malformed_tampered_missing_and_detects_term_changes() {
+        use swap_cli::secret::Secret;
+        use swap_cli::sol_params::{SolAsset, SolProfileName};
+        use swap_cli::sol_swapfile::{SolSwapFile, SolSwapPublic};
+        use swap_cli::solkey::pubkey_b58;
+        use swap_cli::swapfile::{KdfParams, Passphrase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.sol.json");
+        assert!(read_sol_public_bounded(&missing).is_err());
+
+        // Directory is refused.
+        assert!(read_sol_public_bounded(dir.path()).unwrap_err().contains("not a regular file"));
+
+        // Malformed JSON containing a canary secret fails closed and NEVER leaks the canary.
+        let canary = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef";
+        let malformed = dir.path().join("malformed.sol.json");
+        std::fs::write(&malformed, format!("{{\"sealed_secret\":\"{canary}\", broken")).unwrap();
+        let err = read_sol_public_bounded(&malformed).unwrap_err();
+        assert!(err.contains("invalid JSON"), "{err}");
+        assert!(!err.contains(canary), "secret canary leaked in parse error: {err}");
+
+        // Non-object JSON fails closed.
+        let arr_path = dir.path().join("array.json");
+        std::fs::write(&arr_path, "[1, 2, 3]").unwrap();
+        assert!(read_sol_public_bounded(&arr_path).is_err());
+
+        // Malformed swapfile with wrong typed secret field fails closed without leaking secret canary.
+        let bad_swap = dir.path().join("bad-swap.sol.json");
+        std::fs::write(
+            &bad_swap,
+            format!("{{\"version\":1,\"chain\":\"solana\",\"role\":\"alice\",\"public\":{{}},\"revealed_secret_hex\":\"{canary}\"}}"),
+        )
+        .unwrap();
+        let err = read_sol_public_bounded(&bad_swap).unwrap_err();
+        assert!(!err.contains(canary), "secret canary leaked in swapfile error: {err}");
+
+        // Non-Solana swap file (`chain: "ethereum"`) fails closed.
+        let eth_like = dir.path().join("eth-like.json");
+        std::fs::write(&eth_like, r#"{"version":1,"chain":"ethereum","public":{}}"#).unwrap();
+        assert!(read_sol_public_bounded(&eth_like)
+            .unwrap_err()
+            .contains("not a Solana swap file"));
+
+        // Build a valid Solana bundle & swap file to test tampering.
+        let secret = Secret::from_bytes([0x43u8; 32]);
+        let public = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &pubkey_b58(&[0x11; 32]),
+            &pubkey_b58(&[0x22; 32]),
+            &pubkey_b58(&[0x33; 32]),
+            None,
+            &htlc_harness::addr([0xaa; 32]),
+            &htlc_harness::addr([0xbb; 32]),
+            10_000_000,
+            10_000,
+            params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let orig_digest = hex::encode(public.digest());
+
+        // 1) Tampered hashlock / opening breaks `verify_terms()` -> fails closed!
+        let mut bad_hl = public.clone();
+        bad_hl.hashlock[0] ^= 0x01;
+        let bad_hl_path = dir.path().join("bad-hl.bundle.json");
+        std::fs::write(&bad_hl_path, serde_json::to_vec_pretty(&bad_hl).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_hl_path).is_err());
+
+        // 2) Tampered deadline_height or opening_hex without rebuilding opening breaks `verify_terms()` -> fails closed!
+        let mut bad_deadline = public.clone();
+        bad_deadline.deadline_height += 1;
+        let bad_deadline_path = dir.path().join("bad-deadline.bundle.json");
+        std::fs::write(&bad_deadline_path, serde_json::to_vec_pretty(&bad_deadline).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_deadline_path).is_err());
+
+        let mut bad_opening = public.clone();
+        bad_opening.opening_hex.replace_range(0..2, if bad_opening.opening_hex.starts_with("ff") { "00" } else { "ff" });
+        let bad_opening_path = dir.path().join("bad-opening.bundle.json");
+        std::fs::write(&bad_opening_path, serde_json::to_vec_pretty(&bad_opening).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_opening_path).is_err());
+
+        // 3) Duplicate JSON key in bundle fails closed!
+        let orig_bundle_text = serde_json::to_string_pretty(&public).unwrap();
+        let dup_key_text = orig_bundle_text.replacen('{', "{\"amount_micronoid\": 1,", 1);
+        let dup_path = dir.path().join("dup.bundle.json");
+        std::fs::write(&dup_path, &dup_key_text).unwrap();
+        assert!(read_sol_public_bounded(&dup_path).is_err());
+
+        // 4) Valid term changes (`sol.amount_units` +1 or `amount_micronoid` +1) MUST change the digest and check line!
+        for (tag, altered) in [
+            ("sol-amt", {
+                let mut p = public.clone();
+                p.sol.amount_units += 1;
+                p
+            }),
+            ("noid-amt", {
+                let mut p = public.clone();
+                p.amount_micronoid += 1;
+                p
+            }),
+        ] {
+            let altered_path = dir.path().join(format!("altered-{tag}.bundle.json"));
+            std::fs::write(&altered_path, serde_json::to_vec_pretty(&altered).unwrap()).unwrap();
+            let loaded_altered = read_sol_public_bounded(&altered_path).unwrap();
+            let altered_digest = hex::encode(loaded_altered.digest());
+            assert_ne!(altered_digest, orig_digest, "{tag}: digest must change");
+            assert_ne!(&altered_digest[..16], &orig_digest[..16], "{tag}: check prefix must change");
+            let altered_out = sol_bundle_format(&loaded_altered, false).unwrap();
+            assert!(altered_out.contains(&format!("bundle digest: {altered_digest}")));
+            assert!(altered_out.contains(&format!("bundle check: {} ", &altered_digest[..16])));
+        }
+        let altered_path = dir.path().join("altered-sol-amt.bundle.json");
+
+        // 5) Tampered swapfile with invalid chain/terms fails closed without leaking secret.
+        let pass = Passphrase::new("pw-test-bundle-123456");
+        let mut alice = SolSwapFile::new_alice(
+            public,
+            &secret,
+            &pass,
+            &KdfParams::fast_for_tests(),
+            1_750_000_000,
+        )
+        .unwrap();
+        alice.public.sol.mint = pubkey_b58(&[0x99; 32]);
+        let bad_mint_swap = dir.path().join("bad-mint.sol.json");
+        std::fs::write(&bad_mint_swap, serde_json::to_vec_pretty(&alice).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_mint_swap).is_err());
+
+        // 6) CLI flag discipline: disallowed flags & ambiguous targets fail closed.
+        let s = |x: &str| x.to_string();
+        let p = altered_path.to_str().unwrap();
+        assert!(run(&[s("sol"), s("bundle")]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s(p)]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s("--swap"), s(p)]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s("--passphrase-env"), s("SWAP_PASSPHRASE")]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s("--write")]).is_err());
     }
 }

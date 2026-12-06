@@ -146,6 +146,23 @@
     return W && Object.prototype.hasOwnProperty.call(W, id) ? upFirst(W[id]) : String(id || "A step");
   }
 
+  /** Extract & format a verified 16-hex automatic handover check line from view/payload, or null (fail-closed). */
+  function verifiedHandoverCheckLine(view, payload) {
+    const cands = [
+      view && view.handover,
+      view && view.board,
+      payload && payload.handover,
+      payload && payload.program && payload.program.handover,
+      payload && payload.actions && payload.actions.handover,
+    ];
+    for (const h of cands) {
+      if (!h || typeof h !== "object" || h.verified !== true) continue;
+      const raw = typeof h.check_line === "string" ? h.check_line.replace(/\s+/g, "").toLowerCase() : "";
+      if (/^[0-9a-f]{16}$/.test(raw)) return raw.match(/.{4}/g).join(" ");
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------------ plan (data only)
   /**
    * What the card says. input: { payload, role, view, error, now }. `view` is the view model of the swap page (null before its first reading, or when there is none).
@@ -161,7 +178,7 @@
    *   claims     the boxes the card draws itself: { handover, autopilot, spend, step }; today's page does not draw them a second time (they carry element ids)
    */
   function plan(input) {
-    const m = { drawn: false, kind: null, tone: null, foot: null, picture: null, stage: -1, asset: "ETH", headline: "", status: "", reasons: [], action: { kind: "none" }, safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false, lockBy: null, late: null, noticeInfo: false }, timesNote: null, statusAddr: null, bobLock: null, claims: {}, forceOpen: false, lookSig: "", view: null, role: input.role, recordClose: false, sweepPending: false, clock: null };
+    const m = { drawn: false, kind: null, tone: null, foot: null, picture: null, stage: -1, asset: "ETH", headline: "", status: "", reasons: [], action: { kind: "none" }, safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false, lockBy: null, late: null, noticeInfo: false }, timesNote: null, statusAddr: null, bobLock: null, claims: {}, forceOpen: false, lookSig: "", view: null, role: input.role, recordClose: false, sweepPending: false, clock: null, handoverCheckLine: null };
     const Ac = A();
     if (!Ac || !Ac.card) return m;
     const payload = input.payload || null;
@@ -199,6 +216,7 @@
     // the page's own builders take a view; before the first reading it is the synthetic one the first screen uses
     const boxView = pre ? { role, phase: { id: phaseId } } : view;
     m.view = boxView;
+    m.handoverCheckLine = verifiedHandoverCheckLine(input.view || view, payload);
     const amt = amounts(payload, view);
     const asset = amt.asset || "ETH";
     const isErc20 = isErc20Asset(asset);
@@ -1547,7 +1565,7 @@
     if (!o || !PG || typeof PG.offerPreview !== "function") return null;
     const swapId = (H.state && H.state.swap) || "";
     const noKey = !(H.state && H.state.token);
-    if (!offerUi.has(swapId)) offerUi.set(swapId, { note: "", mark: true, preview: null, busy: false, msg: "" });
+    if (!offerUi.has(swapId)) offerUi.set(swapId, { note: "", mark: true, enableHandover: true, preview: null, busy: false, msg: "" });
     const st = offerUi.get(swapId);
     // a swap begun with "Post an offer" and not yet posted: the block is drawn first and highlighted
     const first = typeof PG.isOfferFirst === "function" && PG.isOfferFirst(swapId) && o.can_post === true && !(o.posted && !o.posted.expired);
@@ -1654,12 +1672,22 @@
         cb.addEventListener("change", () => {
           st.mark = cb.checked === true;
         });
+        const handoverCb = H.el("input", {
+          type: "checkbox",
+          id: "sc-offer-handover",
+          checked: st.enableHandover !== false ? true : null,
+        });
+        handoverCb.addEventListener("change", () => {
+          st.enableHandover = handoverCb.checked === true;
+        });
         wrap.appendChild(H.el("div", { class: "row" }, inp));
         wrap.appendChild(H.el("label", { class: "ack", for: "offer-mark" }, cb, " Mark it taken when the swap starts"));
+        wrap.appendChild(H.el("label", { class: "ack", for: "sc-offer-handover" }, handoverCb, " Enable automatic encrypted handover (keep app open)"));
         const go = H.el("button", { type: "button", class: "btn sm primary", id: "offer-preview", disabled: noKey || st.busy ? true : null }, "Post to the offers board…");
         go.addEventListener("click", async () => {
           st.note = inp.value;
           st.mark = cb.checked === true;
+          st.enableHandover = handoverCb.checked === true;
           const r = await run(() => PG.offerPreview(swapId, st.note, st.mark));
           if (r.ok && r.json && r.json.preview) st.preview = r.json.preview;
           draw();
@@ -1671,11 +1699,20 @@
         const dl = H.el("dl", { class: "facts left" });
         for (const ln of pv.lines) dl.appendChild(H.el("div", {}, H.el("dt", { text: ln.k }), H.el("dd", { class: "mono", text: ln.v })));
         wrap.appendChild(dl);
+        wrap.appendChild(
+          H.el("p", {
+            class: "plain dim",
+            text:
+              st.enableHandover !== false
+                ? "Automatic encrypted handover: enabled (keep this app open for automatic file exchange)."
+                : "Automatic encrypted handover: off (manual file exchange only).",
+          })
+        );
         wrap.appendChild(H.el("p", { class: "plain", text: `Relays: ${pv.relays.map((u) => u.replace("wss://", "")).join(", ")}` }));
         wrap.appendChild(H.el("p", { class: "plain stop-rule", id: "offer-say", text: OFFER_SAY }));
         const pub = H.el("button", { type: "button", class: "btn sm primary", id: "offer-publish", disabled: noKey || st.busy ? true : null }, "Publish offer");
         pub.addEventListener("click", async () => {
-          const r = await run(() => PG.offerPost(swapId, pv.note, pv.mark_taken, pv.digest));
+          const r = await run(() => PG.offerPost(swapId, pv.note, pv.mark_taken, pv.digest, { enable_handover: st.enableHandover !== false }));
           if (r.ok) st.preview = null;
           await after();
         });
@@ -1924,6 +1961,16 @@
     root.appendChild(H.el("p", { class: "sc-status" + (m.kind === "look" ? " look" : ""), role: "status" }, coinText(m.status), m.statusAddr ? [" ", H.addrWhole ? H.addrWhole(m.statusAddr.addr, m.statusAddr.label) : H.short(m.statusAddr.addr)] : null));
     const clk = clockLine(m);
     if (clk) root.appendChild(clk);
+    const hcl = m.handoverCheckLine || verifiedHandoverCheckLine(m.view, payload);
+    if (hcl) {
+      root.appendChild(
+        H.el(
+          "p",
+          { id: "sc-handover-verified-pill", class: "sc-clock sc-handover-pill", role: "status" },
+          H.el("span", { class: "chip track", text: `Handshake verified · Check line: ${hcl}` })
+        )
+      );
+    }
     const finNow = typeof H.nowS === "function" ? H.nowS() : Math.floor(Date.now() / 1000);
     const fin = m.kind !== "look" && payload ? finalityProgress(payload, m.view, m.role, finNow) : null;
     if (fin) {

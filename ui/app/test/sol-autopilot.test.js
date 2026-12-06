@@ -1280,3 +1280,203 @@ test("12. [L-1] Strictly fail-closed pre-broadcast re-read: deleting or corrupti
     env.cleanup();
   }
 });
+
+// ================================================================== 8. Track 3C Handover Gate & Amendment F revokeUnstarted
+
+test("13. Track 3C: readHandover + solBoardReasons gates Bob lock on handover swaps, never blocks claim/claim_noid/sweep", async () => {
+  const env = makeEnv();
+  try {
+    const DIGEST = "aa".repeat(32);
+    let swap = makeSwap({
+      id: "ho-bob",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+      handover: true,
+    });
+    let handoverState = {
+      handover: { sig_verified: false, checked_digest: DIGEST, files_changed: false, stopped: false, bob_sender: swap.bobSender },
+      bundleDigest: DIGEST,
+    };
+    const actions = [];
+
+    const ap = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      readSwap: () => swap,
+      getRpcConfig: () => defaultRpcCfg(),
+      readHandover: () => handoverState,
+      runDepositPlan: async () => ({ ready: true, escrow_already_locked: false }),
+      runAction: async (_s, action, _rpc, extra) => {
+        actions.push({ action, send: extra.send });
+        return { ok: true, sent: extra.send };
+      },
+    });
+    ap.arm({
+      swapId: "ho-bob",
+      statements: allStatementsFor(swap),
+      typedAmount: "0.5 SOL",
+    });
+
+    // 1. Unverified signature -> lock refused!
+    let r = await ap.stepSwap("ho-bob");
+    assert.equal(r.action, "waiting_handover");
+    assert.ok(r.reasons.some((x) => x.code === "handover_check_sender"));
+    assert.equal(actions.length, 0);
+
+    // 2. Digest mismatch -> lock refused!
+    handoverState = {
+      handover: { sig_verified: true, checked_digest: "bb".repeat(32), files_changed: false, stopped: false, bob_sender: swap.bobSender },
+      bundleDigest: DIGEST,
+    };
+    r = await ap.stepSwap("ho-bob");
+    assert.equal(r.action, "waiting_handover");
+    assert.ok(r.reasons.some((x) => x.code === "handover_digest_mismatch"));
+    assert.equal(actions.length, 0);
+
+    // 3. files_changed === true -> lock refused!
+    handoverState = {
+      handover: { sig_verified: true, checked_digest: DIGEST, files_changed: true, stopped: false, bob_sender: swap.bobSender },
+      bundleDigest: DIGEST,
+    };
+    r = await ap.stepSwap("ho-bob");
+    assert.equal(r.action, "waiting_handover");
+    assert.ok(r.reasons.some((x) => x.code === "handover_digest_stale"));
+    assert.equal(actions.length, 0);
+
+    // 4. Stopped handover -> lock refused!
+    handoverState = {
+      handover: { sig_verified: true, checked_digest: DIGEST, files_changed: false, stopped: true, bob_sender: swap.bobSender },
+      bundleDigest: DIGEST,
+    };
+    r = await ap.stepSwap("ho-bob");
+    assert.equal(r.action, "waiting_handover");
+    assert.ok(r.reasons.some((x) => x.code === "board_stopped"));
+    assert.equal(actions.length, 0);
+
+    // 5. Verified matching digest -> lock proceeds (dry-run then send)!
+    handoverState = {
+      handover: { sig_verified: true, checked_digest: DIGEST, files_changed: false, stopped: false, bob_sender: swap.bobSender },
+      bundleDigest: DIGEST,
+    };
+    r = await ap.stepSwap("ho-bob");
+    assert.equal(r.action, "lock");
+    assert.deepEqual(actions, [
+      { action: "lock", send: false },
+      { action: "lock", send: true },
+    ]);
+
+    // 6. Amendment F: even if handover later stops, Bob's claim_noid MUST STILL proceed!
+    handoverState = {
+      handover: { sig_verified: false, checked_digest: null, files_changed: true, stopped: true },
+      bundleDigest: null,
+    };
+    swap = { ...swap, phase: "sol_claimed", hasRevealedSecret: true };
+    r = await ap.stepSwap("ho-bob");
+    assert.equal(r.action, "claim_noid");
+    assert.equal(actions.some((a) => a.action === "claim_noid" && a.send === true), true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("14. Track 3C: revokeUnstarted(swapId, reason) disarms unstarted swaps while keeping watcher running, and NEVER disarms started/claiming/sweeping swaps (Amendment F)", async () => {
+  const env = makeEnv();
+  try {
+    let bobSwap = makeSwap({
+      id: "rev-bob",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+    });
+    let lockedBob = makeSwap({
+      id: "locked-bob",
+      role: "bob",
+      asset: "sol",
+      phase: "sol_locked",
+      observedLockId: "cc".repeat(32),
+    });
+    let aliceClaim = makeSwap({
+      id: "claim-alice",
+      role: "alice",
+      asset: "sol",
+      phase: "sol_locked",
+    });
+    let settledBob = makeSwap({
+      id: "sweep-bob",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+    });
+
+    const swaps = {
+      "rev-bob": () => bobSwap,
+      "locked-bob": () => lockedBob,
+      "claim-alice": () => aliceClaim,
+      "sweep-bob": () => settledBob,
+    };
+
+    const ap = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      listSwaps: () => Object.values(swaps).map((fn) => fn()),
+      readSwap: (id) => (swaps[id] ? swaps[id]() : null),
+      getRpcConfig: () => defaultRpcCfg(),
+      intervalMs: 60_000,
+    });
+
+    ap.arm({ swapId: "rev-bob", statements: allStatementsFor(bobSwap), typedAmount: "0.5 SOL" });
+    ap.arm({ swapId: "locked-bob", statements: allStatementsFor(lockedBob), typedAmount: "0.5 SOL" });
+    ap.arm({ swapId: "claim-alice", statements: allStatementsFor(aliceClaim), typedAmount: "50 NOID" });
+    ap.arm({
+      swapId: "sweep-bob",
+      statements: allStatementsFor(settledBob),
+      typedAmount: "0.5 SOL",
+      autoSweep: true,
+      sweepTo: PAYOUT_BOB_B58,
+    });
+    settledBob = { ...settledBob, phase: "settled" };
+
+    ap.start();
+    assert.equal(ap.isRunning(), true);
+
+    try {
+      // 1. Unstarted Bob swap -> disarms cleanly AND keeps background watcher running!
+      const r1 = ap.revokeUnstarted("rev-bob", "handover_cancelled");
+      assert.equal(r1.ok, true);
+      assert.equal(r1.revoked, true);
+      assert.equal(r1.started, false);
+      assert.equal(r1.ends_swap, false);
+      assert.equal(r1.watcher_running, true);
+      assert.equal(ap.isArmed("rev-bob"), false);
+      assert.equal(ap.isRunning(), true, "watcher MUST keep running after revokeUnstarted");
+
+      // 2. Already-locked Bob swap -> MUST NOT disarm!
+      const r2 = ap.revokeUnstarted("locked-bob", "handover_cancelled");
+      assert.equal(r2.revoked, false);
+      assert.equal(r2.started, true);
+      assert.equal(ap.isArmed("locked-bob"), true);
+
+      // 3. Alice in sol_locked (ready to claim!) -> MUST NOT disarm!
+      const r3 = ap.revokeUnstarted("claim-alice", "handover_cancelled");
+      assert.equal(r3.revoked, false);
+      assert.equal(r3.started, true);
+      assert.equal(ap.isArmed("claim-alice"), true);
+
+      // 4. Settled Bob waiting on auto-sweep -> MUST NOT disarm!
+      const r4 = ap.revokeUnstarted("sweep-bob", "handover_cancelled");
+      assert.equal(r4.revoked, false);
+      assert.equal(r4.started, true);
+      assert.equal(ap.isArmed("sweep-bob"), true);
+    } finally {
+      ap.stop();
+    }
+    assert.equal(ap.isRunning(), false);
+  } finally {
+    env.cleanup();
+  }
+});

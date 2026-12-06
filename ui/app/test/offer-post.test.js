@@ -1011,3 +1011,92 @@ test("L-LOW-8: republish near expiry (old.expires_at <= createdAt) returns 409 i
   fs.writeFileSync(path.join(dir, op.FILE), JSON.stringify({ ...st, last_created_at: st.expires_at - 1 }) + "\n", { mode: 0o600 });
   await assert.rejects(() => p.republish({ dir, code: CODE }), (e) => e.status === 409 && /expired/.test(e.message));
 });
+
+test("Track 3C: opt-in handoverPub leaves kind 32871 byte-for-byte unchanged, publishes companion kind 32872, closes it on withdraw, and NEVER stores hsec in offer-post.json", async () => {
+  const orderbook = require("../lib/orderbook");
+  const clock = { now: NOW };
+  const dirBase = tmpDir();
+  const dirHand = tmpDir();
+  const pubBase = stub();
+  const pubHand = stub();
+  const pBase = op.createPoster({ publish: pubBase, now: () => clock.now });
+  const pHand = op.createPoster({ publish: pubHand, now: () => clock.now });
+  const o = { code: CODE, note: "fast fill", markTaken: true };
+  const hpub = note.getPublicKey(note.generateSecretKey());
+
+  await pBase.post({ dir: dirBase, ...o, confirm: confirmFor(o) });
+  const res = await pHand.post({ dir: dirHand, ...o, confirm: confirmFor(o), handoverPub: hpub });
+
+  // 1. kind 32871 event has identical shape/tags (byte-for-byte unchanged schema — zero handover tags on 32871!)
+  assert.equal(pubBase.sent.length, 1);
+  assert.equal(pubHand.sent.length, 2, "must publish kind 32871 + companion kind 32872");
+  const baseEv = pubBase.sent[0];
+  const mainEv = pubHand.sent[0];
+  const capEv = pubHand.sent[1];
+  assert.equal(mainEv.kind, 32871);
+  assert.equal(crawler(mainEv, NOW).ok, true, "kind 32871 passes legacy crawler unchanged");
+  assert.equal(mainEv.tags.some((t) => t[0] === "hpub" || t[0] === "handover" || t[0] === "handover_v"), false, "ZERO handover tags on kind 32871");
+  // Compare every tag except ephemeral random `d` and PoW `nonce` (identical tag set & order)
+  const stripVar = (tags) => tags.map((t) => (t[0] === "d" ? ["d", "<D>"] : t[0] === "nonce" ? ["nonce", "<N>", t[2]] : t));
+  assert.deepEqual(stripVar(mainEv.tags), stripVar(baseEv.tags), "kind 32871 tags must be identical to non-handover post");
+
+  // 2. Companion kind 32872 event verifies cleanly and attaches handover = { v: 1, pub: hpub } in Orderbook!
+  assert.equal(capEv.kind, 32872);
+  assert.equal(note.verifyEvent(capEv), true);
+  assert.equal(capEv.pubkey, mainEv.pubkey, "companion kind 32872 must be signed by same posting pubkey");
+  assert.equal(one(capEv, "t"), "no1d-swap-handover-v1");
+  assert.equal(one(capEv, "d"), one(mainEv, "d"));
+  assert.equal(one(capEv, "e"), mainEv.id);
+  assert.equal(one(capEv, "hpub"), hpub);
+  assert.equal(one(capEv, "status"), "open");
+  assert.equal(res.handover_enabled, true);
+  assert.equal(res.handover_pub, hpub);
+  assert.equal(res.offer_id, mainEv.id);
+
+  const book = orderbook.createOrderbook({ now: () => clock.now });
+  assert.equal(book.ingest(mainEv, { now: NOW }).ok, true);
+  assert.equal(book.ingest(capEv, { now: NOW }).ok, true);
+  const snap = book.snapshot({ now: NOW });
+  assert.equal(snap.bids.length + snap.asks.length, 1);
+  const row = snap.bids[0] || snap.asks[0];
+  assert.deepEqual(row.handover, { v: 1, pub: hpub });
+
+  // 3. offer-post.json NEVER contains hsec or any handover secret
+  const rawSidecar = fs.readFileSync(path.join(dirHand, op.FILE), "utf8");
+  const st = JSON.parse(rawSidecar);
+  assert.equal(st.handover_pub, hpub);
+  assert.equal(st.handover_enabled, true);
+  assert.equal("hsec" in st, false);
+  assert.equal("takeKey" in st, false);
+  assert.equal("handover_sec" in st, false);
+  assert.doesNotMatch(rawSidecar, /\bhsec\b|\btakeKey\b|\btake_key\b|\bhandover_sec\b/i);
+
+  // 4. withdraw() publishes closed kind 32871 + closed companion kind 32872 + kind 5 deletion
+  clock.now += 5;
+  const wRes = await pHand.withdraw({ dir: dirHand });
+  assert.equal(wRes.status, "closed");
+  const closed32871 = pubHand.sent.find((e) => e.kind === 32871 && one(e, "status") === "closed");
+  const closed32872 = pubHand.sent.find((e) => e.kind === 32872 && one(e, "status") === "closed");
+  const del5 = pubHand.sent.find((e) => e.kind === 5);
+  assert.ok(closed32871, "must publish closed kind 32871");
+  assert.ok(closed32872, "must publish closed companion kind 32872");
+  assert.equal(note.verifyEvent(closed32872), true);
+  assert.equal(one(closed32872, "d"), one(mainEv, "d"));
+  assert.equal(one(closed32872, "hpub"), hpub);
+  assert.ok(del5, "withdraw must also publish NIP-09 kind 5 deletion");
+
+  // 5. Rejects invalid handoverPub and forbidden secret keys (`hsec`, `takeKey`)
+  const dirBad = tmpDir();
+  await assert.rejects(
+    () => pHand.post({ dir: dirBad, ...o, confirm: confirmFor(o), handoverPub: "zz".repeat(32) }),
+    (e) => e.status === 400,
+  );
+  await assert.rejects(
+    () => pHand.post({ dir: dirBad, ...o, confirm: confirmFor(o), handoverPub: hpub, hsec: "aa".repeat(32) }),
+    (e) => e.status === 400,
+  );
+  await assert.rejects(
+    () => pHand.post({ dir: dirBad, ...o, confirm: confirmFor(o), handoverPub: hpub, takeKey: "bb".repeat(32) }),
+    (e) => e.status === 400,
+  );
+});

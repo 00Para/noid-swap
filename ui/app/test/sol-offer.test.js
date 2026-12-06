@@ -870,3 +870,80 @@ test("concurrent prepare calls with identical terms are serialized and create on
   assert.equal(calls, 1, "makeKey must only run once for concurrent identical prepares");
   assert.equal(a.offer, b.offer);
 });
+
+test("Track 3C: Solana offer opt-in handoverPub keeps kind 32871 unchanged, publishes companion kind 32872, closes it on withdraw(), and never stores hsec", async () => {
+  const { store: storeBase, pub: pubBase } = make();
+  const { store: storeHand, root: rootHand, pub: pubHand, clock } = make();
+  const vBase = await storeBase.prepare(FIELDS());
+  const vHand = await storeHand.prepare(FIELDS());
+  const hpub = note.getPublicKey(note.generateSecretKey());
+
+  await storeBase.post({
+    offer: vBase.offer,
+    note: "sol fast",
+    markTaken: true,
+    confirm: confirmOf(storeBase, vBase.offer, { note: "sol fast", markTaken: true }),
+  });
+  const posted = await storeHand.post({
+    offer: vHand.offer,
+    note: "sol fast",
+    markTaken: true,
+    confirm: confirmOf(storeHand, vHand.offer, { note: "sol fast", markTaken: true }),
+    handoverPub: hpub,
+  });
+
+  assert.equal(pubBase.sent.length, 1);
+  assert.equal(pubHand.sent.length, 2, "must publish kind 32871 + companion kind 32872");
+  const baseEv = pubBase.sent[0];
+  const mainEv = pubHand.sent[0];
+  const capEv = pubHand.sent[1];
+
+  const stripVar = (tags) => tags.map((t) => (t[0] === "d" ? ["d", "<D>"] : t[0] === "nonce" ? ["nonce", "<N>", t[2]] : t));
+  assert.deepEqual(stripVar(mainEv.tags), stripVar(baseEv.tags), "Solana kind 32871 tags must be byte-for-byte identical");
+  assert.equal(mainEv.tags.some((t) => t[0] === "hpub" || t[0] === "handover"), false);
+
+  const tag1 = (ev, name) => {
+    const m = ev.tags.filter((t) => t[0] === name);
+    return m.length === 1 ? m[0][1] : null;
+  };
+  assert.equal(capEv.kind, 32872);
+  assert.equal(note.verifyEvent(capEv), true);
+  assert.equal(capEv.pubkey, mainEv.pubkey);
+  assert.equal(tag1(capEv, "t"), "no1d-swap-handover-v1");
+  assert.equal(tag1(capEv, "d"), tag1(mainEv, "d"));
+  assert.equal(tag1(capEv, "e"), mainEv.id);
+  assert.equal(tag1(capEv, "hpub"), hpub);
+  assert.equal(tag1(capEv, "status"), "open");
+  assert.equal(posted.handover_enabled, true);
+  assert.equal(posted.handover_pub, hpub);
+  assert.equal(posted.offer_id, mainEv.id);
+
+  const rawSidecar = fs.readFileSync(path.join(rootHand, vHand.offer, op.FILE), "utf8");
+  assert.doesNotMatch(rawSidecar, /\bhsec\b|\btakeKey\b|\btake_key\b|\bhandover_sec\b/i);
+
+  // withdraw() closes companion kind 32872 alongside kind 32871 + kind 5 deletion
+  clock.now += 10;
+  const wRes = await storeHand.withdraw({ offer: vHand.offer });
+  assert.equal(wRes.status, "closed");
+  const closedCap = pubHand.sent.find((e) => e.kind === 32872 && tag1(e, "status") === "closed");
+  assert.ok(closedCap, "withdraw() must close companion kind 32872");
+  assert.equal(note.verifyEvent(closedCap), true);
+  assert.equal(tag1(closedCap, "d"), tag1(mainEv, "d"));
+  assert.equal(tag1(closedCap, "hpub"), hpub);
+  assert.ok(pubHand.sent.some((e) => e.kind === 5), "withdraw() must emit NIP-09 kind 5 deletion");
+
+  // Secret key rejection on soloffer.post()
+  const vBad = await storeHand.prepare(FIELDS({ amount: "0.9" }));
+  await assert.rejects(
+    () =>
+      storeHand.post({
+        offer: vBad.offer,
+        note: "",
+        markTaken: false,
+        confirm: confirmOf(storeHand, vBad.offer, { note: "", markTaken: false }),
+        handoverPub: hpub,
+        hsec: "11".repeat(32),
+      }),
+    (e) => e.status === 400,
+  );
+});

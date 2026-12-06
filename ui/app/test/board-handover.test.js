@@ -931,3 +931,350 @@ test("through the fake relays: reordered delivery (held, released newest first) 
   noEndActions(pair);
   wire.stop();
 });
+
+// ---------------------------------------------------------------------------------------------- Track 3B: multi-chain (Solana Ed25519) & expectedBob
+const crypto = require("node:crypto");
+const solInv = require("../lib/sol-invitation");
+const { toChecksum } = require("../lib/walletrun");
+
+function makeEd25519Party() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  // SubjectPublicKeyInfo DER for Ed25519 has a fixed 12-byte header followed by the 32-byte raw pubkey.
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spki.subarray(spki.length - 32);
+  const address = solInv.encodePubkey(rawPub);
+  return {
+    address,
+    publicKey,
+    privateKey,
+    sign: (text) => "0x" + crypto.sign(null, Buffer.from(text, "utf8"), privateKey).toString("hex"),
+  };
+}
+
+function verifyEd25519(text, sigHex, address) {
+  if (typeof sigHex !== "string" || !H.SOL_SIG_RE.test(sigHex)) return false;
+  let rawPub;
+  try {
+    rawPub = solInv.decodePubkey(address);
+  } catch {
+    return false;
+  }
+  const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+  const keyObj = crypto.createPublicKey({ key: Buffer.concat([spkiPrefix, rawPub]), format: "der", type: "spki" });
+  return crypto.verify(null, Buffer.from(text, "utf8"), keyObj, Buffer.from(sigHex.slice(2), "hex")) === true;
+}
+
+function findOffCurveSolPubkey() {
+  for (let i = 0; i < 1000; i++) {
+    const buf = crypto.createHash("sha256").update(`handover-off-curve:${i}`).digest();
+    const b58 = solInv.encodePubkey(buf);
+    if (!solInv.isReservedSolanaPubkey(b58) && !solInv.isOnEd25519Curve(buf)) return b58;
+  }
+  throw new Error("no off-curve pubkey found");
+}
+
+function makeSolOffer(programId, mint = null) {
+  const secret = N.generateSecretKey();
+  const pubkey = N.getPublicKey(secret);
+  const id = sha("sol-offer:" + pubkey);
+  return {
+    secret,
+    offer: {
+      id,
+      pubkey,
+      termsKey: "sol-terms-v1",
+      terms: { side: "buy-noid", chain: "sol", network: "devnet", asset: mint ? "USDC" : "SOL", program: programId, ...(mint ? { mint } : {}) },
+    },
+  };
+}
+
+test("multi-chain signingText: backward-compatible 2-arg default (evm) and explicit domain separation (no1d-swap-v1 vs no1d-swap-sol-v1)", () => {
+  const t = { offer: "a".repeat(64), take: "b".repeat(64), bob_noid: ADDR.bobNoid, bob_sender: ADDR.bobEth, digest: "c".repeat(64) };
+  assert.equal(signingText("addresses", t), signingText("addresses", t, "evm"));
+  assert.equal(signingText("checked", t), signingText("checked", t, "evm"));
+  assert.equal(signingText("addresses", t, "sol"), ["no1d-swap-sol-v1 addresses", t.offer, t.take, t.bob_noid, t.bob_sender].join("\n"));
+  assert.equal(signingText("checked", t, "sol"), ["no1d-swap-sol-v1 checked", t.offer, t.take, t.digest].join("\n"));
+  assert.notEqual(signingText("addresses", t, "evm"), signingText("addresses", t, "sol"));
+  assert.notEqual(signingText("checked", t, "evm"), signingText("checked", t, "sol"));
+  assert.throws(() => signingText("addresses", t, "btc"), /chainFamily/);
+});
+
+test("Solana parseMessage & solAddressProblem: 64B lowercase Ed25519 sigs, canonical on-curve Base58, cross-chain rejections", () => {
+  const bobSol = makeEd25519Party();
+  const offCurve = findOffCurveSolPubkey();
+  const validSolSig = bobSol.sign("hello");
+  assert.equal(H.SOL_SIG_RE.test(validSolSig), true);
+  assert.equal(validSolSig.length, 2 + 128);
+
+  const mkMsg = (type, body) => JSON.stringify({ v: 1, swap: "a".repeat(64), taker: "b".repeat(64), seq: 2, type, body });
+  // Valid Solana bob_addresses & checked
+  assert.equal(parseMessage(mkMsg("bob_addresses", { bob_noid: ADDR.bobNoid, bob_sender: bobSol.address, sig: validSolSig }), "sol").ok, true);
+  assert.equal(parseMessage(mkMsg("checked", { digest: "d".repeat(64), sig: validSolSig }), "sol").ok, true);
+
+  // Cross-chain rejections: Solana msg fails EVM parser; EVM msg fails Solana parser
+  assert.equal(parseMessage(mkMsg("bob_addresses", { bob_noid: ADDR.bobNoid, bob_sender: bobSol.address, sig: validSolSig }), "evm").ok, false);
+  assert.equal(parseMessage(mkMsg("checked", { digest: "d".repeat(64), sig: validSolSig }), "evm").ok, false);
+  assert.equal(parseMessage(mkMsg("bob_addresses", { bob_noid: ADDR.bobNoid, bob_sender: ADDR.bobEth, sig: fakeSign("x", ADDR.bobEth) }), "sol").ok, false);
+  assert.equal(parseMessage(mkMsg("checked", { digest: "d".repeat(64), sig: fakeSign("x", ADDR.bobEth) }), "sol").ok, false);
+
+  // Uppercase Ed25519 sig rejected (must be lowercase 64B hex)
+  assert.equal(parseMessage(mkMsg("bob_addresses", { bob_noid: ADDR.bobNoid, bob_sender: bobSol.address, sig: "0x" + validSolSig.slice(2).toUpperCase() }), "sol").ok, false);
+  assert.equal(parseMessage(mkMsg("checked", { digest: "d".repeat(64), sig: "0x" + validSolSig.slice(2).toUpperCase() }), "sol").ok, false);
+
+  // Invalid / off-curve / reserved / injection Solana addresses rejected
+  for (const badAddr of [
+    offCurve,
+    solInv.SYSTEM_PROGRAM_ID_B58,
+    solInv.SPL_TOKEN_PROGRAM_ID_B58,
+    solInv.MAINNET_USDC_MINT_B58,
+    "SysvarC1ock11111111111111111111111111111111",
+    bobSol.address + "'; rm -rf /",
+    bobSol.address + "\n",
+    "0OIl" + bobSol.address.slice(4),
+    "111111",
+    "",
+  ]) {
+    assert.ok(H.solAddressProblem(badAddr) !== null, `must reject ${badAddr}`);
+    assert.equal(parseMessage(mkMsg("bob_addresses", { bob_noid: ADDR.bobNoid, bob_sender: badAddr, sig: validSolSig }), "sol").ok, false, badAddr);
+  }
+});
+
+for (const bundleShape of ["public.sol", "sol"]) {
+  test(`Solana full handover flow (${bundleShape} bundle shape) with real Ed25519 signatures and expectedBob`, () => {
+    const programId = makeEd25519Party().address;
+    const alicePayoutSol = makeEd25519Party();
+    const aliceWalletSol = makeEd25519Party();
+    const bobWalletSol = makeEd25519Party();
+    const made = makeSolOffer(programId);
+    const takeSecret = N.generateSecretKey();
+    const takePub = N.getPublicKey(takeSecret);
+    const now = 1_800_000_100;
+
+    const bob = new Handover({
+      role: "bob",
+      maker: true,
+      chainFamily: "sol",
+      offer: made.offer,
+      ourKey: made.offer.pubkey,
+      verify: verifyEd25519,
+      own: { bobNoid: ADDR.bobNoid },
+      hcLeadMax: 60,
+    });
+    const alice = new Handover({
+      role: "alice",
+      maker: false,
+      chainFamily: "sol",
+      offer: made.offer,
+      ourKey: takePub,
+      verify: verifyEd25519,
+      own: { noidPayout: ADDR.aliceNoidPayout, solPayout: alicePayoutSol.address },
+      expectedBob: { bob_noid: ADDR.bobNoid, bob_sender: bobWalletSol.address },
+    });
+
+    bob.fact("nothing_funded", true, now);
+    alice.fact("nothing_funded", true, now);
+    bob.start(now);
+
+    // 1. Alice sends take
+    const aStart = alice.start(now);
+    assert.equal(aStart.send.length, 1);
+    assert.equal(aStart.send[0].type, "take");
+
+    // 2. Bob receives take -> accept + wallet_setup
+    const bTake = bob.receive({ from: takePub, content: aStart.send[0].content, at: now });
+    assert.equal(bTake.send[0].type, "accept");
+    assert.ok(bTake.actions.some((a) => a.action === "wallet_setup" && a.args.role === "bob"));
+
+    // 3. Alice receives accept -> await_addresses
+    const aAcc = alice.receive({ from: made.offer.pubkey, content: bTake.send[0].content, at: now });
+    assert.equal(alice.phase, "await_addresses");
+    assert.ok(aAcc.actions.some((a) => a.action === "start_run_folder"));
+
+    // 4. Bob wallet_setup -> sign_message with no1d-swap-sol-v1 domain
+    const bWallet = bob.helperResult("wallet_setup_bob", { bob_sol: bobWalletSol.address }, now);
+    const signAddrAct = bWallet.actions.find((a) => a.action === "sign_message");
+    assert.ok(signAddrAct);
+    assert.ok(signAddrAct.args.text.startsWith("no1d-swap-sol-v1 addresses\n"));
+    const bSignedAddr = bob.helperResult("sign_message", { purpose: "addresses", signature: bobWalletSol.sign(signAddrAct.args.text) }, now);
+    assert.equal(bSignedAddr.send[0].type, "bob_addresses");
+
+    // 5. Alice receives bob_addresses -> verifies Ed25519 + expectedBob -> wallet_setup_alice -> prepare_alice
+    const aBobAddr = alice.receive({ from: made.offer.pubkey, content: bSignedAddr.send[0].content, at: now });
+    assert.equal(alice.phase, "alice_setup");
+    assert.ok(aBobAddr.actions.some((a) => a.action === "wallet_setup" && a.args.role === "alice"));
+    const aWallet = alice.helperResult("wallet_setup_alice", { alice_noid: ADDR.aliceNoid, alice_sol: aliceWalletSol.address }, now);
+    const prepAct = aWallet.actions.find((a) => a.action === "prepare_alice");
+    assert.deepEqual(prepAct.args, { bob_noid: ADDR.bobNoid, bob_sol: bobWalletSol.address });
+
+    // 6. Alice prepares Solana bundle -> sends bundle
+    const solPublic = { h_create: 5030, bob_noid: ADDR.bobNoid, sol: { bob_sender: bobWalletSol.address, alice_receiver: aliceWalletSol.address, program_id: programId } };
+    const bundleObj = bundleShape === "public.sol" ? { version: 1, chain: "solana", public: solPublic } : solPublic;
+    const bundleText = JSON.stringify(bundleObj);
+    const digest = sha(bundleText);
+    const aPrep = alice.helperResult("prepare_alice", { bundle_text: bundleText, digest }, now);
+    assert.equal(aPrep.send[0].type, "bundle");
+
+    // 7. Bob receives bundle -> reads tip -> writes bundle once -> joins -> ready -> signs checked
+    const bBundle = bob.receive({ from: takePub, content: aPrep.send[0].content, at: now });
+    assert.equal(bob.phase, "bundle_wait_tip");
+    const bTip = bob.fact("tip", 5000, now);
+    assert.ok(bTip.actions.some((a) => a.action === "write_bundle_file" && a.args.once === true));
+    assert.ok(bTip.actions.some((a) => a.action === "join_bob"));
+    const bJoin = bob.helperResult("join_bob", { exit_code: 0, digest }, now);
+    assert.equal(bob.phase, "await_ready");
+    assert.equal(bJoin.send.length, 0);
+
+    bob.fact("bob_deposit_covered", true, now);
+    const bReady = bob.fact("bob_approval_in_force", true, now);
+    const signChkAct = bReady.actions.find((a) => a.action === "sign_message");
+    assert.ok(signChkAct);
+    assert.ok(signChkAct.args.text.startsWith("no1d-swap-sol-v1 checked\n"));
+    const bChecked = bob.helperResult("sign_message", { purpose: "checked", signature: bobWalletSol.sign(signChkAct.args.text) }, now);
+    assert.equal(bChecked.send[0].type, "checked");
+
+    // 8. Alice receives checked -> verifies Ed25519 + digest -> records handover check
+    const aChecked = alice.receive({ from: made.offer.pubkey, content: bChecked.send[0].content, at: now });
+    assert.equal(alice.phase, "checked");
+    const chkAct = aChecked.actions.find((a) => a.action === "record_handover_check");
+    assert.deepEqual(chkAct.args, { digest, peer_key: made.offer.pubkey, bob_sender: bobWalletSol.address });
+  });
+}
+
+test("Solana cross-chain domain mismatch & wrong bundle shape are strictly refused", () => {
+  const programId = makeEd25519Party().address;
+  const alicePayoutSol = makeEd25519Party();
+  const bobWalletSol = makeEd25519Party();
+  const made = makeSolOffer(programId);
+  const takePub = N.getPublicKey(N.generateSecretKey());
+  const now = 1_800_000_200;
+
+  // Domain mismatch: Bob signs EVM domain text (`no1d-swap-v1 addresses`) with Ed25519 key -> Alice refuses!
+  const alice = new Handover({
+    role: "alice",
+    maker: false,
+    chainFamily: "sol",
+    offer: made.offer,
+    ourKey: takePub,
+    verify: verifyEd25519,
+    own: { noidPayout: ADDR.aliceNoidPayout, solPayout: alicePayoutSol.address },
+    expectedBob: { bob_noid: ADDR.bobNoid, bob_sender: bobWalletSol.address },
+  });
+  alice.fact("nothing_funded", true, now);
+  alice.start(now);
+  alice.receive({ from: made.offer.pubkey, content: JSON.stringify({ v: 1, swap: made.offer.id, taker: takePub, seq: 1, type: "accept", body: {} }), at: now });
+
+  const evmDomainText = signingText("addresses", { offer: made.offer.id, take: takePub, bob_noid: ADDR.bobNoid, bob_sender: bobWalletSol.address }, "evm");
+  const wrongDomainSig = bobWalletSol.sign(evmDomainText);
+  const res = alice.receive({
+    from: made.offer.pubkey,
+    content: JSON.stringify({ v: 1, swap: made.offer.id, taker: takePub, seq: 2, type: "bob_addresses", body: { bob_noid: ADDR.bobNoid, bob_sender: bobWalletSol.address, sig: wrongDomainSig } }),
+    at: now,
+  });
+  assert.equal(alice.phase, "stopped");
+  assert.equal(JSON.parse(res.send[0].content).body.code, "bad_addresses");
+  assert.match(alice.stopped.reason, /signature/);
+
+  // Wrong bundle shape (EVM bundle sent to Solana Bob) is refused!
+  const bob = new Handover({
+    role: "bob",
+    maker: true,
+    chainFamily: "sol",
+    offer: made.offer,
+    ourKey: made.offer.pubkey,
+    verify: verifyEd25519,
+    own: { bobNoid: ADDR.bobNoid },
+    hcLeadMax: 60,
+  });
+  bob.fact("nothing_funded", true, now);
+  bob.start(now);
+  bob.receive({ from: takePub, content: JSON.stringify({ v: 1, swap: made.offer.id, taker: takePub, seq: 1, type: "take", body: { offer: made.offer.id } }), at: now });
+  const bw = bob.helperResult("wallet_setup_bob", { bob_sol: bobWalletSol.address }, now);
+  const sigText = bw.actions.find((a) => a.action === "sign_message").args.text;
+  bob.helperResult("sign_message", { purpose: "addresses", signature: bobWalletSol.sign(sigText) }, now);
+  const evmBundle = JSON.stringify({ params: { h_create: 5030, bob_noid: ADDR.bobNoid, eth: { bob_sender: ADDR.bobEth } } });
+  const bRef = bob.receive({ from: takePub, content: JSON.stringify({ v: 1, swap: made.offer.id, taker: takePub, seq: 2, type: "bundle", body: { bundle: evmBundle, digest: sha(evmBundle) } }), at: now });
+  assert.equal(bob.phase, "stopped");
+  assert.deepEqual(JSON.parse(bRef.send[0].content).body, { code: "bundle", exit: null });
+});
+
+test("expectedBob bait-and-switch refusal on BOTH EVM and Solana (constructor validation + runtime cancel code bad_addresses)", () => {
+  // Constructor validation
+  const madeEvm = makeOffer("buy-noid");
+  const takePub = N.getPublicKey(N.generateSecretKey());
+  const baseEvmAlice = {
+    role: "alice",
+    maker: false,
+    offer: madeEvm.offer,
+    ourKey: takePub,
+    verify: fakeVerify,
+    own: { noidPayout: ADDR.aliceNoidPayout, ethPayout: ADDR.aliceEthPayout },
+  };
+  assert.throws(() => new Handover({ ...baseEvmAlice, expectedBob: { bob_noid: "bad", bob_sender: ADDR.bobEth } }), /expectedBob/);
+  assert.throws(() => new Handover({ ...baseEvmAlice, expectedBob: { bob_noid: ADDR.bobNoid, bob_sender: "not-eth" } }), /expectedBob/);
+  assert.throws(() => new Handover({ ...baseEvmAlice, expectedBob: [] }), /expectedBob/);
+
+  // EVM: matching expectedBob (checksummed vs lowercase) succeeds
+  const checkBobEth = toChecksum(ADDR.bobEth);
+  const goodEvm = new Handover({ ...baseEvmAlice, expectedBob: { bob_noid: ADDR.bobNoid, bob_sender: checkBobEth } });
+  goodEvm.fact("nothing_funded", true, 1_800_000_100);
+  goodEvm.start(1_800_000_100);
+  goodEvm.receive({ from: madeEvm.offer.pubkey, content: JSON.stringify({ v: 1, swap: madeEvm.offer.id, taker: takePub, seq: 1, type: "accept", body: {} }), at: 1_800_000_100 });
+  const okText = signingText("addresses", { offer: madeEvm.offer.id, take: takePub, bob_noid: ADDR.bobNoid, bob_sender: ADDR.bobEth });
+  goodEvm.receive({
+    from: madeEvm.offer.pubkey,
+    content: JSON.stringify({ v: 1, swap: madeEvm.offer.id, taker: takePub, seq: 2, type: "bob_addresses", body: { bob_noid: ADDR.bobNoid, bob_sender: ADDR.bobEth, sig: fakeSign(okText, ADDR.bobEth) } }),
+    at: 1_800_000_100,
+  });
+  assert.equal(goodEvm.phase, "alice_setup");
+
+  // EVM bait-and-switch: attacker swaps bob_sender OR bob_noid with valid attacker signature -> immediate cancel("bad_addresses"), zero prepare
+  for (const swapped of [
+    { bob_noid: ADDR.bobNoid, bob_sender: ethAddress("attacker-bait") },
+    { bob_noid: noidAddress("attacker-bait"), bob_sender: checkBobEth },
+  ]) {
+    const victim = new Handover({ ...baseEvmAlice, expectedBob: { bob_noid: ADDR.bobNoid, bob_sender: checkBobEth } });
+    victim.fact("nothing_funded", true, 1_800_000_100);
+    victim.start(1_800_000_100);
+    victim.receive({ from: madeEvm.offer.pubkey, content: JSON.stringify({ v: 1, swap: madeEvm.offer.id, taker: takePub, seq: 1, type: "accept", body: {} }), at: 1_800_000_100 });
+    const txt = signingText("addresses", { offer: madeEvm.offer.id, take: takePub, ...swapped });
+    const out = victim.receive({
+      from: madeEvm.offer.pubkey,
+      content: JSON.stringify({ v: 1, swap: madeEvm.offer.id, taker: takePub, seq: 2, type: "bob_addresses", body: { ...swapped, sig: fakeSign(txt, swapped.bob_sender) } }),
+      at: 1_800_000_100,
+    });
+    assert.equal(victim.phase, "stopped");
+    assert.equal(JSON.parse(out.send[0].content).body.code, "bad_addresses");
+    assert.ok(!out.actions.some((a) => a.action === "wallet_setup" || a.action === "prepare_alice"));
+    assert.equal(out.stopped.endsSwap, false);
+    assert.equal(out.stopped.keepWatching, true);
+  }
+
+  // Solana bait-and-switch: attacker sends a different valid Ed25519 pubkey signed by attacker -> immediate cancel("bad_addresses")
+  const programId = makeEd25519Party().address;
+  const alicePayoutSol = makeEd25519Party();
+  const realBobSol = makeEd25519Party();
+  const attackerBobSol = makeEd25519Party();
+  const madeSol = makeSolOffer(programId);
+  const solVictim = new Handover({
+    role: "alice",
+    maker: false,
+    chainFamily: "sol",
+    offer: madeSol.offer,
+    ourKey: takePub,
+    verify: verifyEd25519,
+    own: { noidPayout: ADDR.aliceNoidPayout, solPayout: alicePayoutSol.address },
+    expectedBob: { bob_noid: ADDR.bobNoid, bob_sender: realBobSol.address },
+  });
+  solVictim.fact("nothing_funded", true, 1_800_000_100);
+  solVictim.start(1_800_000_100);
+  solVictim.receive({ from: madeSol.offer.pubkey, content: JSON.stringify({ v: 1, swap: madeSol.offer.id, taker: takePub, seq: 1, type: "accept", body: {} }), at: 1_800_000_100 });
+  const atkTxt = signingText("addresses", { offer: madeSol.offer.id, take: takePub, bob_noid: ADDR.bobNoid, bob_sender: attackerBobSol.address }, "sol");
+  const solOut = solVictim.receive({
+    from: madeSol.offer.pubkey,
+    content: JSON.stringify({ v: 1, swap: madeSol.offer.id, taker: takePub, seq: 2, type: "bob_addresses", body: { bob_noid: ADDR.bobNoid, bob_sender: attackerBobSol.address, sig: attackerBobSol.sign(atkTxt) } }),
+    at: 1_800_000_100,
+  });
+  assert.equal(solVictim.phase, "stopped");
+  assert.equal(JSON.parse(solOut.send[0].content).body.code, "bad_addresses");
+  assert.ok(!solOut.actions.some((a) => a.action === "wallet_setup" || a.action === "prepare_alice"));
+});

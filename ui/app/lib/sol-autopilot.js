@@ -765,6 +765,8 @@ function createSolAutopilot(opts = {}) {
   const runDepositPlanFn = typeof opts.runDepositPlan === "function" ? opts.runDepositPlan : null;
   const runActionFn = typeof opts.runAction === "function" ? opts.runAction : null;
   const runSweepFn = typeof opts.runSweep === "function" ? opts.runSweep : null;
+  const readHandoverFn = typeof opts.readHandover === "function" ? opts.readHandover : null;
+  const readBundleDigestFn = typeof opts.readBundleDigest === "function" ? opts.readBundleDigest : null;
   const notifyFn = typeof opts.notify === "function" ? opts.notify : () => {};
 
   const inFlight = new Set();
@@ -798,6 +800,99 @@ function createSolAutopilot(opts = {}) {
     } catch {
       return null;
     }
+  }
+
+  function isMarkedHandoverSwap(swap) {
+    if (!swap || typeof swap !== "object") return false;
+    if (swap.handover === true || swap.isHandover === true || swap.handover === "board") return true;
+    if (swap.handover && typeof swap.handover === "object" && swap.handover.on === true) return true;
+    return false;
+  }
+
+  async function evaluateSolHandoverGate(swap, id, spendKind) {
+    const marked = isMarkedHandoverSwap(swap);
+    if (!marked && !readHandoverFn) {
+      return { gated: false, reasons: [] };
+    }
+    let raw = null;
+    if (readHandoverFn) {
+      try {
+        raw = await readHandoverFn(swap, id);
+      } catch (err) {
+        return {
+          gated: true,
+          reasons: [
+            {
+              code: "handover_check_missing",
+              text: `Unable to read Solana handover verification state: ${scrubErrorText(err, null)}`,
+            },
+          ],
+        };
+      }
+    }
+    if (!marked && (!raw || (typeof raw === "object" && raw.on === false))) {
+      return { gated: false, reasons: [] };
+    }
+    const handover =
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? raw.handover && typeof raw.handover === "object"
+          ? raw.handover
+          : raw.facts && typeof raw.facts === "object"
+            ? raw.facts
+            : raw
+        : null;
+    let bundleDigest =
+      raw && typeof raw === "object"
+        ? typeof raw.bundleDigest === "string"
+          ? raw.bundleDigest
+          : typeof raw.bundle_digest === "string"
+            ? raw.bundle_digest
+            : null
+        : null;
+    if (!bundleDigest && handover && typeof handover === "object") {
+      if (typeof handover.bundleDigest === "string") bundleDigest = handover.bundleDigest;
+      else if (typeof handover.bundle_digest === "string") bundleDigest = handover.bundle_digest;
+    }
+    if (!bundleDigest && readBundleDigestFn) {
+      try {
+        const dRes = await readBundleDigestFn(swap, id);
+        if (typeof dRes === "string") bundleDigest = dRes;
+        else if (dRes && typeof dRes === "object" && typeof dRes.bundle_digest === "string") {
+          bundleDigest = dRes.bundle_digest;
+        }
+      } catch {
+        bundleDigest = null;
+      }
+    }
+    if (!bundleDigest && swap && typeof swap === "object") {
+      if (typeof swap.bundleDigest === "string") bundleDigest = swap.bundleDigest;
+      else if (typeof swap.bundle_digest === "string") bundleDigest = swap.bundle_digest;
+    }
+    const reasons = solOps.solBoardReasons({
+      swap,
+      handover,
+      bundleDigest,
+      spendKind,
+      nowS: Math.floor(nowFn() / 1000),
+    });
+    return { gated: true, reasons };
+  }
+
+  function hasSwapSendStarted(swap, record, id) {
+    if (inFlight.has(id)) return true;
+    const sent = record && Array.isArray(record.sent_actions) ? record.sent_actions : [];
+    if (sent.length > 0) return true;
+    if (!swap || typeof swap !== "object") return false;
+    if (swap.pendingIntent) return true;
+    if (swap.observedLockId) return true;
+    if (swap.hasRevealedSecret === true) return true;
+    if (swap.role === "bob") {
+      return swap.phase !== "created" && swap.phase !== "noid_funded";
+    }
+    if (swap.role === "alice") {
+      return swap.phase !== "created";
+    }
+    return true;
   }
 
   function validateRecordFresh(swap, record) {
@@ -1011,6 +1106,57 @@ function createSolAutopilot(opts = {}) {
     return status(id);
   }
 
+  /**
+   * Amendment F: disarms Solana autopilot ONLY if no coins-in send has started for this swap.
+   * NEVER stops the background watcher, claim, claim_noid, refund, close, or post-swap auto-sweep.
+   */
+  function revokeUnstarted(swapId, reason = "handover_stopped") {
+    const id = validateSwapId(swapId);
+    const cleanReason = solOps.stripControlChars(String(reason || "handover_stopped")).slice(0, MAX_REASON_LEN);
+    const fileRes = readApprovalFile(solDir, id, fsMod);
+    const record = fileRes.exists && !fileRes.error ? fileRes.value : null;
+    const swap = safeReadSwap(id);
+    const started = hasSwapSendStarted(swap, record, id);
+
+    if (!record || record.armed !== true) {
+      return {
+        ok: true,
+        swap_id: id,
+        revoked: false,
+        started,
+        reason: "not_armed",
+        ends_swap: false,
+        watcher_running: timer !== null,
+        status: status(id),
+      };
+    }
+
+    if (started || !swap) {
+      return {
+        ok: true,
+        swap_id: id,
+        revoked: false,
+        started: true,
+        reason: "already_started",
+        ends_swap: false,
+        watcher_running: timer !== null,
+        status: status(id),
+      };
+    }
+
+    disarmInternal(id, cleanReason, { invalidReason: null, lastStep: "revoked_unstarted" });
+    return {
+      ok: true,
+      swap_id: id,
+      revoked: true,
+      started: false,
+      reason: cleanReason,
+      ends_swap: false,
+      watcher_running: timer !== null,
+      status: status(id),
+    };
+  }
+
   function clearNeedsYou(swapId) {
     const id = validateSwapId(swapId);
     persistPatch(id, {
@@ -1150,6 +1296,19 @@ function createSolAutopilot(opts = {}) {
     if (!recheck.valid) {
       disarmInternal(swap.id, recheck.reason, { invalidReason: recheck.reason });
       return { swapId: swap.id, action: "disarmed_tamper", reason: recheck.reason };
+    }
+    if (action === "lock") {
+      const handoverRecheck = await evaluateSolHandoverGate(freshSwap, freshSwap.id, "lock_sol");
+      if (handoverRecheck.reasons.length > 0) {
+        const codes = handoverRecheck.reasons.map((r) => r.code).join(",");
+        persistPatch(freshSwap.id, { last_step: "waiting_handover", last_error: null });
+        return {
+          swapId: freshSwap.id,
+          action: "waiting_handover",
+          reasons: handoverRecheck.reasons,
+          reason: codes,
+        };
+      }
     }
 
     const confirmKind = action === "claim_noid" && freshSwap.role === "alice" ? "refund_noid" : action;
@@ -1521,7 +1680,7 @@ function createSolAutopilot(opts = {}) {
         }
       }
 
-      // ---- Step 2: Bob lock (deposit-plan check -> wait or dry-run then send) ----
+      // ---- Step 2: Bob lock (handover gate -> deposit-plan check -> wait or dry-run then send) ----
       if (
         swap.role === "bob" &&
         swap.phase === "noid_funded" &&
@@ -1530,6 +1689,17 @@ function createSolAutopilot(opts = {}) {
       ) {
         if (sentActions.has("lock")) {
           return { swapId: id, action: "waiting_confirmation", pending_action: "lock" };
+        }
+        const handoverGate = await evaluateSolHandoverGate(swap, id, "lock_sol");
+        if (handoverGate.reasons.length > 0) {
+          const codes = handoverGate.reasons.map((r) => r.code).join(",");
+          persistPatch(id, { last_step: "waiting_handover", last_error: null });
+          return {
+            swapId: id,
+            action: "waiting_handover",
+            reasons: handoverGate.reasons,
+            reason: codes,
+          };
         }
         const solRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: false, requireSol: true });
         if (!solRpcCheck.ok) {
@@ -1681,6 +1851,7 @@ function createSolAutopilot(opts = {}) {
   return {
     arm,
     disarm,
+    revokeUnstarted,
     clearNeedsYou,
     status,
     stepSwap,

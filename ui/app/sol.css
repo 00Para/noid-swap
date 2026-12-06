@@ -1046,3 +1046,13 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-backup-status.ok { color: var(--safe); font-weight: 500; }
 .sol-backup-status.warn { color: var(--due); }
 .sol-backup-status.danger { color: var(--alarm); font-weight: 500; }
+
+/* Verified handover check-line pill (v0.5.0 Track 3C) */
+.sol-pill.sol-handover-pill {
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

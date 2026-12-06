@@ -170,7 +170,13 @@ function solPreviewOf({ code, note, markTaken }) {
 function createSolOffers(o) {
   if (!o || typeof o.rootDir !== "string" || !path.isAbsolute(o.rootDir)) throw new Error("createSolOffers: rootDir must be an absolute path");
   const nowS = o.now || (() => Math.floor(Date.now() / 1000));
-  const poster = offerpost.createPoster({ publish: o.publish, now: o.now, previewOf: solPreviewOf, termsOf: solTermsOf });
+  const poster = offerpost.createPoster({
+    publish: o.publish,
+    now: o.now,
+    previewOf: solPreviewOf,
+    termsOf: solTermsOf,
+    ...(o.handoverCapPowBits !== undefined ? { handoverCapPowBits: o.handoverCapPowBits } : {}),
+  });
   const root = o.rootDir;
   const makeDir = typeof o.makeDir === "function" ? o.makeDir : (d) => fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 
@@ -370,10 +376,24 @@ function createSolOffers(o) {
       const { rec } = offerOf(offer);
       return solPreviewOf({ code: rec.code, note, markTaken });
     },
-    /** Posts the open offer; `confirm` must be the preview's digest. */
-    async post({ offer, note, markTaken, confirm }) {
+    /** Posts the open offer; `confirm` must be the preview's digest. Optional `handoverPub` publishes a companion kind 32872 capability note (never stores hsec). */
+    async post(opts) {
+      if (!opts || typeof opts !== "object") no(400, "offer post options are required");
+      for (const k of Object.getOwnPropertyNames(opts)) {
+        if (k === "hsec" || k === "handoverSec" || k === "handover_sec" || k === "takeKey" || k === "take_key") {
+          no(400, "handover secret keys must never be stored in offer-post.json");
+        }
+      }
+      const { offer, note, markTaken, confirm, handoverPub } = opts;
       const { dir, rec } = offerOf(offer);
-      const v = await poster.post({ dir, code: rec.code, note, markTaken, confirm });
+      const v = await poster.post({
+        dir,
+        code: rec.code,
+        note,
+        markTaken,
+        confirm,
+        ...(handoverPub !== undefined ? { handoverPub } : {}),
+      });
       return { offer: rec.id, ...v };
     },
     /** "taken" or "closed" (a newer note with the same key), or "open" to send the open note again when no relay took it. */
@@ -385,6 +405,10 @@ function createSolOffers(o) {
       }
       const v = status === "open" ? await poster.republish({ dir, code: rec.code }) : await poster.setStatus({ dir, status, withdraw: withdraw === true });
       return { offer: rec.id, ...v };
+    },
+    /** Explicit withdrawal helper: publishes closed kind 32871 note (+ companion kind 32872 closed note when handover was enabled) and NIP-09 deletion. */
+    async withdraw({ offer, d } = {}) {
+      return this.setStatus({ offer, status: "closed", withdraw: true, d });
     },
     /** The state of one offer (no key, no code). */
     view(id) {

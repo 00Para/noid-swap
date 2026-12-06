@@ -21,6 +21,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
 const secrets = require("./secrets");
@@ -4047,6 +4048,499 @@ async function runSolKeyFileSweep(params, deps = {}) {
   };
 }
 
+// ------------------------------------------------------------------ Handover Digest, Sign/Verify & Gate Helpers (Track 3C)
+
+const SOL_HANDOVER_PREFIX = "no1d-swap-sol-v1 ";
+const SOL_HANDOVER_DOMAIN_ADDRESSES = "no1d-swap-sol-v1 addresses";
+const SOL_HANDOVER_DOMAIN_CHECKED = "no1d-swap-sol-v1 checked";
+const SOL_HANDOVER_MAX_BYTES = 512;
+const SOL_HANDOVER_HEX64_RE = /^[0-9a-f]{64}$/;
+const SOL_HANDOVER_SIG_RE = /^0x[0-9a-f]{128}$/;
+const SOL_BOARD_FRESH_S = 120;
+const SOL_BOARD_REVOKABLE = new Set(["fund_noid", "lock_sol"]);
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+
+function isCanonicalEd25519Sig64(sig64) {
+  if (!Buffer.isBuffer(sig64) || sig64.length !== 64) return false;
+  let s = 0n;
+  for (let i = 63; i >= 32; i--) {
+    s = (s << 8n) | BigInt(sig64[i]);
+  }
+  return s < ED25519_L;
+}
+
+/**
+ * Domain-locked validation for Solana handover signing messages BEFORE touching any key or passphrase.
+ * Accepts ONLY canonical `no1d-swap-sol-v1 addresses` (5 lines) or `no1d-swap-sol-v1 checked` (4 lines).
+ */
+function validateSolHandoverMessageText(message) {
+  if (typeof message !== "string") {
+    throw solError('Refusing handover message: expected a UTF-8 string starting with "no1d-swap-sol-v1 "', {
+      status: 400,
+      code: "INVALID_HANDOVER_MESSAGE",
+    });
+  }
+  if (!message.startsWith(SOL_HANDOVER_PREFIX)) {
+    throw solError('Refusing handover message: message must start with "no1d-swap-sol-v1 "', {
+      status: 400,
+      code: "INVALID_HANDOVER_MESSAGE",
+    });
+  }
+  const bytes = Buffer.from(message, "utf8");
+  if (bytes.length === 0 || bytes.length > SOL_HANDOVER_MAX_BYTES) {
+    throw solError(`Refusing handover message: length ${bytes.length} outside 1..${SOL_HANDOVER_MAX_BYTES} bytes`, {
+      status: 400,
+      code: "INVALID_HANDOVER_MESSAGE",
+    });
+  }
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b !== 0x0a && (b < 0x20 || b > 0x7e)) {
+      throw solError("Refusing handover message: only printable ASCII and LF are permitted", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+  }
+  const lines = message.split("\n");
+  if (lines[0] === SOL_HANDOVER_DOMAIN_ADDRESSES) {
+    if (lines.length !== 5) {
+      throw solError("Refusing handover addresses message: expected exactly 5 lines", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    const [, offer, take, bobNoid, bobSender] = lines;
+    if (!SOL_HANDOVER_HEX64_RE.test(offer) || !SOL_HANDOVER_HEX64_RE.test(take)) {
+      throw solError("Refusing handover addresses message: offer and take must be 64 lower-case hex", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    const decNoid = decodeBech32m(bobNoid, "o", 32);
+    if (!decNoid.ok || decNoid.bytes.every((b) => b === 0)) {
+      throw solError("Refusing handover addresses message: invalid bob_noid address", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    if (bobSender.trim() !== bobSender) {
+      throw solError("Refusing handover addresses message: bob_sender has whitespace", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    let pkBytes;
+    try {
+      pkBytes = solInvitation.decodePubkey(bobSender);
+    } catch {
+      throw solError("Refusing handover addresses message: invalid bob_sender Base58 pubkey", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    if (pkBytes.every((b) => b === 0) || solInvitation.isReservedSolanaPubkey(bobSender) || !solInvitation.isOnEd25519Curve(pkBytes)) {
+      throw solError("Refusing handover addresses message: bob_sender is reserved or off-curve", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    return { purpose: "addresses", offer, take, bobNoid, bobSender, bytes };
+  }
+  if (lines[0] === SOL_HANDOVER_DOMAIN_CHECKED) {
+    if (lines.length !== 4) {
+      throw solError("Refusing handover checked message: expected exactly 4 lines", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    const [, offer, take, digest] = lines;
+    if (!SOL_HANDOVER_HEX64_RE.test(offer) || !SOL_HANDOVER_HEX64_RE.test(take) || !SOL_HANDOVER_HEX64_RE.test(digest)) {
+      throw solError("Refusing handover checked message: offer, take, and digest must be 64 lower-case hex", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    return { purpose: "checked", offer, take, digest, bytes };
+  }
+  throw solError(`Refusing handover message: unsupported domain header (expected "${SOL_HANDOVER_DOMAIN_ADDRESSES}" or "${SOL_HANDOVER_DOMAIN_CHECKED}")`, {
+    status: 400,
+    code: "INVALID_HANDOVER_MESSAGE",
+  });
+}
+
+function verifySolHandoverEd25519Direct(message, signer, signature) {
+  try {
+    validateSolHandoverMessageText(message);
+  } catch (e) {
+    return { ok: false, valid: false, error: (e && e.message) || "invalid handover message" };
+  }
+  if (typeof signer !== "string" || signer.length === 0 || signer.trim() !== signer) {
+    return { ok: false, valid: false, error: "invalid signer: must be a canonical Base58 Solana pubkey" };
+  }
+  let pubBytes;
+  try {
+    pubBytes = solInvitation.decodePubkey(signer);
+  } catch {
+    return { ok: false, valid: false, error: "invalid signer: must be a canonical Base58 32-byte Solana pubkey" };
+  }
+  if (pubBytes.every((b) => b === 0) || solInvitation.isReservedSolanaPubkey(signer) || !solInvitation.isOnEd25519Curve(pubBytes)) {
+    return { ok: false, valid: false, error: "invalid signer: reserved or off-curve Solana pubkey refused" };
+  }
+  if (typeof signature !== "string" || !SOL_HANDOVER_SIG_RE.test(signature)) {
+    return { ok: false, valid: false, error: "invalid signature: must be 0x followed by 128 lower-case hex characters" };
+  }
+  const sig64 = Buffer.from(signature.slice(2), "hex");
+  if (!isCanonicalEd25519Sig64(sig64)) {
+    return { ok: false, valid: false, error: "invalid signature: non-canonical Ed25519 signature scalar" };
+  }
+  try {
+    const keyObj = crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, pubBytes]), format: "der", type: "spki" });
+    const verified = crypto.verify(null, Buffer.from(message, "utf8"), keyObj, sig64) === true;
+    if (!verified) {
+      return { ok: false, valid: false, error: "Ed25519 signature verification failed" };
+    }
+    return { ok: true, valid: true, signer };
+  } catch {
+    return { ok: false, valid: false, error: "Ed25519 signature verification failed" };
+  }
+}
+
+function containRegularPlainFile(filePath, label, fsMod = fs, maxBytes = MAX_SWAP_FILE_BYTES) {
+  if (typeof filePath !== "string" || !path.isAbsolute(filePath) || filePath.includes("\0")) {
+    throw solError(`${label} must be an absolute path without null bytes`, { status: 400 });
+  }
+  const realDir = assertPlainDirectory(path.dirname(filePath), `${label} dir`, fsMod);
+  const base = path.basename(filePath);
+  if (!base || base === "." || base === ".." || base.includes("/") || base.includes("\\")) {
+    throw solError(`${label} has an invalid filename`, { status: 400 });
+  }
+  const candidate = path.join(realDir, base);
+  if (path.dirname(candidate) !== realDir) {
+    throw solError(`${label} escapes its parent directory`, { status: 400 });
+  }
+  let st;
+  try {
+    st = fsMod.lstatSync(candidate);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      throw solError(`${label} not found`, { status: 404 });
+    }
+    throw solError(`Unable to inspect ${label}`, { status: 400 });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size < 1 || st.size > maxBytes) {
+    throw solError(`Refusing symlink, non-regular, empty, or oversized ${label}`, { status: 400 });
+  }
+  const realTarget = fsMod.realpathSync(candidate);
+  if (path.dirname(realTarget) !== realDir) {
+    throw solError(`Resolved ${label} escapes its parent directory`, { status: 400 });
+  }
+  return realTarget;
+}
+
+/**
+ * Read-only, passphrase-free Solana bundle digest computation via `swap-cli sol bundle <file> --json`.
+ * Refuses symlinks and oversized/escaped files; returns `{ ok: true, bundle_digest, bundle_check, opening_hex_len }`.
+ */
+async function runSolBundleDigest(params = {}, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapCliPath = params.swapCliBin || tools.swapCliPath;
+  const solDir = params.solDir || deps.solDir;
+
+  let targetPath;
+  if (params.id !== undefined && params.id !== null) {
+    const rawId = String(params.id);
+    if (params.bundle === true || rawId.endsWith(".bundle.json")) {
+      const realDir = assertPlainDirectory(solDir, "solDir", fsMod);
+      const stem = rawId.endsWith(".bundle.json") ? rawId.slice(0, -".bundle.json".length) : rawId;
+      const candidate = containSiblingFile(realDir, stem, ".bundle.json", fsMod);
+      targetPath = containRegularPlainFile(candidate, "Solana bundle file", fsMod, MAX_SWAP_FILE_BYTES);
+    } else {
+      targetPath = containSolSwapPath(solDir, rawId, { mustExist: true, fs: fsMod });
+    }
+  } else if (typeof params.filePath === "string" && params.filePath.length > 0) {
+    targetPath = containRegularPlainFile(params.filePath, "Solana bundle/swap file", fsMod, MAX_SWAP_FILE_BYTES);
+  } else {
+    throw solError("runSolBundleDigest requires either id (with solDir) or filePath", { status: 400 });
+  }
+
+  const res = await execTool(
+    swapCliPath,
+    ["sol", "bundle", targetPath, "--json"],
+    {
+      toolKind: "swapCli",
+      noidSwapHome: deps.noidSwapHome,
+      cwd: path.dirname(targetPath),
+      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    },
+    deps
+  );
+  const parsed = parseJsonToolOutput(res, "swap-cli sol bundle");
+  const bundleDigest = parsed && typeof parsed.bundle_digest === "string" ? parsed.bundle_digest : null;
+  const bundleCheck = parsed && typeof parsed.bundle_check === "string" ? parsed.bundle_check : null;
+  const openingHexLen = parsed && Number.isSafeInteger(parsed.opening_hex_len) ? parsed.opening_hex_len : null;
+  if (
+    !bundleDigest ||
+    !SOL_HANDOVER_HEX64_RE.test(bundleDigest) ||
+    !bundleCheck ||
+    !/^[0-9a-f]{16}$/.test(bundleCheck) ||
+    bundleCheck !== bundleDigest.slice(0, 16) ||
+    openingHexLen === null ||
+    openingHexLen <= 0
+  ) {
+    throw solError("swap-cli sol bundle returned malformed digest metadata", { status: 500 });
+  }
+  return {
+    ok: true,
+    bundle_digest: bundleDigest,
+    bundle_check: bundleCheck,
+    opening_hex_len: openingHexLen,
+  };
+}
+
+/**
+ * Domain-locked Solana Ed25519 handover message signing via zero-disk pipe:
+ * `swap-cli sol solkey emit` -> `sol/scripts/live.js sign-message --keypair-stdin --message <msg>`.
+ * Strictly validates `message` starts with `"no1d-swap-sol-v1 "` and matches canonical handover
+ * tuple format BEFORE touching any key or passphrase.
+ */
+async function runSolSignMessage(params = {}, deps = {}) {
+  const fsMod = deps.fs || fs;
+  // Domain lock BEFORE touching any key file, folder guard, or passphrase!
+  validateSolHandoverMessageText(params.message);
+
+  const baseTools = resolveToolPaths(deps);
+  const tools = {
+    ...baseTools,
+    swapCliPath: params.swapCliBin || baseTools.swapCliPath,
+    liveJsPath: params.liveJsPath || baseTools.liveJsPath,
+    nodePath: params.nodeBin || baseTools.nodePath,
+  };
+
+  let targetPath;
+  let swapId;
+  if (typeof params.keyFilePath === "string" && params.keyFilePath.length > 0) {
+    targetPath = containRegularPlainFile(params.keyFilePath, "sealed Solana key file", fsMod, MAX_SWAP_FILE_BYTES);
+    swapId = params.id ? normalizeSwapFilename(params.id).slice(0, -".sol.json".length) : path.basename(targetPath);
+  } else {
+    const solDir = params.solDir || deps.solDir;
+    targetPath = containSolSwapPath(solDir, params.id, { mustExist: true, fs: fsMod });
+    const swap = readSolSwapPublic(targetPath, { fs: fsMod });
+    if (!swap.hasSolKey) {
+      throw solError(`Swap file "${swap.id}" has no sealed Solana key for signing`, { status: 409 });
+    }
+    swapId = swap.id;
+  }
+
+  if (typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(path.dirname(targetPath), { swapId, action: "sign_message" });
+  }
+
+  let passphrase;
+  if (typeof params.passphrase === "string") {
+    if (params.passphrase.length < 12 || params.passphrase.includes("\0")) {
+      throw solError("Passphrase must be at least 12 characters without null bytes", {
+        status: 409,
+        code: "PASSPHRASE_UNAVAILABLE",
+      });
+    }
+    passphrase = params.passphrase;
+  } else {
+    passphrase = await resolvePassphrase(deps, { swapId, swapPath: targetPath, role: "bob", action: "sign_message" });
+  }
+
+  const scrubOpts = { secrets: [passphrase] };
+  const { emitRes, liveRes } = await runKeyPipedLiveCommand({
+    tools,
+    swapPath: targetPath,
+    passphrase,
+    liveArgs: ["sign-message", "--keypair-stdin", "--message", params.message],
+    noidSwapHome: deps.noidSwapHome,
+    ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    deps,
+  });
+
+  checkKeyPipedResults({ emitRes, liveRes, action: "sign-message", send: false, scrubOpts });
+  const parsed = parseJsonToolOutput(liveRes, "live.js sign-message", scrubOpts);
+  if (
+    !parsed ||
+    parsed.ok !== true ||
+    typeof parsed.signer !== "string" ||
+    typeof parsed.signature !== "string" ||
+    !SOL_HANDOVER_SIG_RE.test(parsed.signature)
+  ) {
+    throw solError("live.js sign-message returned unexpected shape", { status: 500 });
+  }
+
+  const selfCheck = verifySolHandoverEd25519Direct(params.message, parsed.signer, parsed.signature);
+  if (!selfCheck.ok || !selfCheck.valid) {
+    throw solError(`live.js sign-message output failed offline verification: ${selfCheck.error || "invalid"}`, {
+      status: 500,
+    });
+  }
+
+  return {
+    ok: true,
+    signer: parsed.signer,
+    signature: parsed.signature,
+  };
+}
+
+/**
+ * Read-only, key-free Ed25519 handover message verification.
+ * Uses pure-JS `verifyHandoverMessage` from `sol/scripts/live.js` directly in-process for fast
+ * deterministic verification by default, or invokes `live.js verify-message` when `useSubprocess`
+ * or custom `spawn`/`execFile` test hooks are supplied.
+ */
+async function runSolVerifyMessage(params = {}, deps = {}) {
+  if (!params || typeof params !== "object") {
+    return { ok: false, valid: false, error: "verification parameters are required" };
+  }
+  const { signer, signature, message, liveJsPath, nodeBin, timeoutMs, useSubprocess } = params;
+  if (typeof message !== "string" || typeof signer !== "string" || typeof signature !== "string") {
+    return { ok: false, valid: false, error: "signer, signature, and message must be strings" };
+  }
+
+  const shouldSpawn = useSubprocess === true || typeof deps.spawn === "function" || typeof deps.execFile === "function";
+  if (shouldSpawn) {
+    const baseTools = resolveToolPaths(deps);
+    const nodeExec = nodeBin || baseTools.nodePath;
+    const liveScript = liveJsPath || baseTools.liveJsPath;
+    const res = await execTool(
+      nodeExec,
+      [liveScript, "verify-message", "--signer", signer, "--signature", signature, "--message", message],
+      {
+        toolKind: "liveJs",
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
+      deps
+    );
+    if (res.error) {
+      return { ok: false, valid: false, error: scrubUrlCreds(res.error.message || res.error) };
+    }
+    if (res.timedOut) {
+      return { ok: false, valid: false, error: "live.js verify-message timed out" };
+    }
+    try {
+      const parsed = JSON.parse(String(res.stdout || "").trim());
+      if (parsed && parsed.ok === true && parsed.valid === true && typeof parsed.signer === "string") {
+        return { ok: true, valid: true, signer: parsed.signer };
+      }
+      return {
+        ok: false,
+        valid: false,
+        error: scrubUrlCreds((parsed && parsed.error) || res.stderr || "signature verification failed"),
+      };
+    } catch {
+      return {
+        ok: false,
+        valid: false,
+        error: scrubUrlCreds(res.stderr || "live.js verify-message produced invalid JSON"),
+      };
+    }
+  }
+
+  try {
+    const resolvedLive = liveJsPath || deps.liveJsPath || path.join(REPO_ROOT, "sol", "scripts", "live.js");
+    const liveMod = require(resolvedLive);
+    if (liveMod && typeof liveMod.verifyHandoverMessage === "function") {
+      return liveMod.verifyHandoverMessage(message, signer, signature);
+    }
+  } catch {
+    // Fall back to direct Node crypto Ed25519 verification with identical domain/scalar checks.
+  }
+  return verifySolHandoverEd25519Direct(message, signer, signature);
+}
+
+/**
+ * Mirrors `gate.js:boardReasons()` for Solana handover swaps.
+ * Refuses coins-in spends (`fund_noid`, `lock_sol`) unless `handover.sig_verified === true`,
+ * `handover.checked_digest === bundleDigest`, `handover.files_changed !== true`, and the handover
+ * was not stopped before this step started (Amendment F: never blocks claim/refund/close/sweeps).
+ *
+ * @param {{ swap?: object, handover?: object|null, bundleDigest?: string|null, spendKind?: string, nowS?: number }} ctx
+ * @returns {Array<{ code: string, text: string }>}
+ */
+function solBoardReasons({ swap, handover, bundleDigest, spendKind, nowS } = {}) {
+  const reasons = [];
+  const no = (code, text) => reasons.push({ code, text });
+
+  let kind = spendKind;
+  if (kind === "lock") kind = "lock_sol";
+  if (kind === undefined || kind === null) {
+    kind = swap && swap.role === "bob" ? "lock_sol" : "fund_noid";
+  }
+  // Amendment F: handover rules gate ONLY coins-in steps (`fund_noid`, `lock_sol`), never exits or sweeps.
+  if (!SOL_BOARD_REVOKABLE.has(kind)) {
+    return reasons;
+  }
+
+  if (!handover || typeof handover !== "object" || Array.isArray(handover)) {
+    no("handover_check_missing", "Solana handover check record is missing: verified counterparty check is required before funding or locking.");
+    return reasons;
+  }
+
+  const started = handover.started && typeof handover.started === "object" ? handover.started : null;
+  if (Boolean(handover.stopped) && !(started && started[kind] === true)) {
+    no("board_stopped", "The handover stopped for this swap before this step started: unstarted funding or lock is refused (watch and recovery continue).");
+  }
+
+  if (handover.files_changed === true) {
+    no("handover_digest_stale", "A Solana swap or bundle file changed after the handover digest was checked.");
+  }
+
+  const chk = handover.check && typeof handover.check === "object" ? handover.check : null;
+  const sigVerified =
+    handover.sig_verified === true ||
+    handover.sigVerified === true ||
+    (chk !== null && (chk.sig_verified === true || chk.sigVerified === true));
+  if (!sigVerified) {
+    no("handover_check_sender", "Bob's Ed25519 handover signature has not been verified.");
+  }
+
+  const swapBobSender = swap && typeof swap.bobSender === "string" && swap.bobSender ? swap.bobSender : null;
+  const handoverSigner =
+    typeof handover.bob_sender === "string" && handover.bob_sender
+      ? handover.bob_sender
+      : typeof handover.bobSender === "string" && handover.bobSender
+        ? handover.bobSender
+        : typeof handover.signer === "string" && handover.signer
+          ? handover.signer
+          : chk && typeof chk.bob_sender === "string" && chk.bob_sender
+            ? chk.bob_sender
+            : chk && typeof chk.bobSender === "string" && chk.bobSender
+              ? chk.bobSender
+              : null;
+  if (swapBobSender && (!handoverSigner || handoverSigner !== swapBobSender)) {
+    no("handover_check_sender", "Handover signature signer is missing or does not match the swap's bob_sender Solana key.");
+  }
+
+  const checkedDigest =
+    typeof handover.checked_digest === "string"
+      ? handover.checked_digest
+      : chk && typeof chk.digest === "string"
+        ? chk.digest
+        : null;
+  if (typeof bundleDigest !== "string" || !SOL_HANDOVER_HEX64_RE.test(bundleDigest)) {
+    no("handover_digest_missing", "Local Solana bundle digest is missing or invalid.");
+  } else if (!checkedDigest || !SOL_HANDOVER_HEX64_RE.test(checkedDigest)) {
+    no("handover_check_missing", "Verified handover checked_digest is missing.");
+  } else if (checkedDigest !== bundleDigest) {
+    no("handover_digest_mismatch", "Handover checked_digest does not match the swap file's bundle digest.");
+  }
+
+  if (Number.isFinite(handover.at_ms) && Number.isFinite(nowS)) {
+    const age = nowS - Math.floor(handover.at_ms / 1000);
+    if (!Number.isFinite(age) || age > SOL_BOARD_FRESH_S || age < -10) {
+      no("handover_digest_stale", `Handover check record is ${Number.isFinite(age) ? age + " s old" : "of unknown age"}; it must be younger than ${SOL_BOARD_FRESH_S} s.`);
+    }
+  }
+
+  return reasons;
+}
+
 function createSolOps(deps = {}) {
   const solDir = deps.solDir;
   const withSolDir = (p = {}) => ({ ...p, solDir: p.solDir || solDir });
@@ -4088,6 +4582,10 @@ function createSolOps(deps = {}) {
     runSolHtlcAction: (params) => runSolHtlcAction(withSolDir(params), deps),
     runSolSweep: (params) => runSolSweep(withSolDir(params), deps),
     runSolKeyFileSweep: (params) => runSolKeyFileSweep(params, deps),
+    runSolBundleDigest: (params) => runSolBundleDigest(withSolDir(params), deps),
+    runSolSignMessage: (params) => runSolSignMessage(withSolDir(params), deps),
+    runSolVerifyMessage: (params) => runSolVerifyMessage(params, deps),
+    solBoardReasons,
   };
 }
 
@@ -4148,6 +4646,11 @@ module.exports = {
   runSolHtlcAction,
   runSolSweep,
   runSolKeyFileSweep,
+  runSolBundleDigest,
+  runSolSignMessage,
+  runSolVerifyMessage,
+  solBoardReasons,
+  validateSolHandoverMessageText,
 
   // Process helpers (exported for unit tests)
   runSpawnCaptured,

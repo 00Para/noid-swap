@@ -42,7 +42,12 @@ const {
   previewOrder: previewTwoSided,
   buildOrderEvent: buildTwoSidedEvent,
   buildOrderEventAsync: buildTwoSidedEventAsync,
+  buildHandoverCapEvent,
+  buildHandoverCapEventAsync,
+  HANDOVER_CAP_KIND,
+  HANDOVER_CAP_TAG,
 } = require("./orderbook");
+const btcInv = require("./btc-invitation");
 
 const OFFER_KIND = 32871;
 const DELETE_KIND = 5; // NIP-09, sent only when the person withdraws an offer
@@ -137,6 +142,20 @@ function decimalToInt(text, places) {
 
 const newId = () => crypto.randomBytes(16).toString("hex");
 
+const FORBIDDEN_HANDOVER_SECRET_KEYS = new Set(["hsec", "handoverSec", "handover_sec", "takeKey", "take_key", "secret", "privkey", "privateKey"]);
+
+/** Validate an optional 64-hex x-only secp256k1 handover public key (never a secret). */
+function validateHandoverPub(hpub) {
+  if (hpub === undefined || hpub === null) return null;
+  if (typeof hpub !== "string" || !note.isHex64(hpub)) {
+    no(400, "handoverPub must be a valid 64 lower-case hex x-only public key.");
+  }
+  if (!btcInv.validateCompressedPubkey("02" + hpub, { requireCanonicalLowerHex: true }).ok) {
+    no(400, "handoverPub must be a valid x-only secp256k1 public key.");
+  }
+  return hpub;
+}
+
 /** The preview: exactly what will be published, as lines the page shows, and the digest that the confirm must carry. */
 function previewOf({ code, note: rawNote, markTaken }) {
   const clean = cleanNote(rawNote);
@@ -225,6 +244,8 @@ function readState(dir) {
     if (!st.isFile() || st.isSymbolicLink() || st.size > 8192) return null;
     const j = JSON.parse(fs.readFileSync(fileOf(dir), "utf8"));
     if (!j || j.v !== 1 || !/^[0-9a-f]{32}$/.test(j.d) || !note.isHex64(j.secret) || !STATUSES.includes(j.status) || !STATUSES.includes(j.published_status || "open")) return null;
+    if (Object.prototype.hasOwnProperty.call(j, "hsec") || Object.prototype.hasOwnProperty.call(j, "handover_sec") || Object.prototype.hasOwnProperty.call(j, "take_key") || Object.prototype.hasOwnProperty.call(j, "takeKey")) return null;
+    if (j.handover_pub !== undefined && j.handover_pub !== null && !note.isHex64(j.handover_pub)) return null;
     if (note.getPublicKey(j.secret) !== j.pub) return null;
     return j;
   } catch {
@@ -257,8 +278,15 @@ function deleteLine(st) {
 /** The page's view of a stored state: no key, no code. */
 function viewOf(st, now) {
   if (!st) return null;
+  const offerId =
+    typeof st.handover_offer_id === "string" && note.isHex64(st.handover_offer_id)
+      ? st.handover_offer_id
+      : Array.isArray(st.ids) && st.ids.length > 0 && note.isHex64(st.ids[st.ids.length - 1])
+        ? st.ids[st.ids.length - 1]
+        : null;
   return {
     d: st.d,
+    offer_id: offerId,
     status: st.status,
     published_status: st.published_status || null,
     accepted: st.accepted || 0,
@@ -273,6 +301,8 @@ function viewOf(st, now) {
     withdraw_requested: st.withdraw_requested === true,
     delete_error: st.status === "closed" ? st.delete_error || null : null,
     delete_line: st.status === "closed" ? deleteLine(st) : null,
+    handover_enabled: st.handover_enabled === true,
+    handover_pub: typeof st.handover_pub === "string" ? st.handover_pub : null,
   };
 }
 
@@ -289,8 +319,35 @@ function createPoster(o) {
   const publish = o.publish;
   const previewFor = typeof o.previewOf === "function" ? o.previewOf : previewOf;
   const termsFor = typeof o.termsOf === "function" ? o.termsOf : termsOf;
+  const capPowBits = o.handoverCapPowBits;
   const busy = new Set();
   const auto = new Map(); // dir -> { tries, next }
+
+  async function sendHandoverCap({ secret, d, offerId, hpub, status, now, expiresAt }) {
+    const capEv = await buildHandoverCapEventAsync({
+      secret,
+      d,
+      offerId,
+      hpub,
+      status,
+      nowSec: now,
+      expiration: expiresAt,
+      ...(capPowBits !== undefined ? { powBits: capPowBits } : {}),
+    });
+    let res = null;
+    let err = null;
+    try {
+      res = await publish(capEv);
+    } catch (e) {
+      err = (e && e.message ? String(e.message) : "the relays could not be reached").slice(0, 120);
+    }
+    const accepted = res && Number.isInteger(res.accepted) ? res.accepted : 0;
+    return {
+      accepted,
+      error: accepted > 0 ? null : err || "No relay accepted the handover capability note.",
+      id: capEv.id,
+    };
+  }
 
   async function send(dir, st, ev) {
     let res = null;
@@ -319,7 +376,15 @@ function createPoster(o) {
   }
 
   /** Posts the open offer. `confirm` must be the preview's digest for exactly this code, note and choice. */
-  function post({ dir, code, note: rawNote, markTaken, confirm }) {
+  async function post(opts) {
+    if (!opts || typeof opts !== "object") no(400, "offer options are required");
+    for (const k of Object.getOwnPropertyNames(opts)) {
+      if (FORBIDDEN_HANDOVER_SECRET_KEYS.has(k)) {
+        no(400, "handover secret keys must never be passed to offerpost or stored in offer-post.json");
+      }
+    }
+    const { dir, code, note: rawNote, markTaken, confirm, handoverPub } = opts;
+    const hpub = validateHandoverPub(handoverPub);
     return guard(dir, async () => {
       const prev = previewFor({ code, note: rawNote, markTaken });
       if (typeof confirm !== "string" || confirm !== prev.digest) no(409, "Nothing was posted: look at the preview again and confirm it.");
@@ -329,10 +394,46 @@ function createPoster(o) {
       if (old && old.status !== "open" && old.expires_at > now) no(409, "This swap's offer was withdrawn or taken. It is not posted again.");
       const secret = note.generateSecretKey(); // a fresh key for this offer: nothing of the swap or the vault is used
       try {
-        const st = { v: 1, d: newId(), secret: secret.toString("hex"), pub: note.getPublicKey(secret), status: "open", published_status: null, created_at: now, expires_at: now + EXPIRY_S, last_created_at: 0, mark_taken: prev.mark_taken, note: prev.note, accepted: 0, error: null };
+        const st = {
+          v: 1,
+          d: newId(),
+          secret: secret.toString("hex"),
+          pub: note.getPublicKey(secret),
+          status: "open",
+          published_status: null,
+          created_at: now,
+          expires_at: now + EXPIRY_S,
+          last_created_at: 0,
+          mark_taken: prev.mark_taken,
+          note: prev.note,
+          accepted: 0,
+          error: null,
+          ...(hpub ? { handover_pub: hpub, handover_enabled: true } : {}),
+        };
         writeState(dir, st); // the key is kept before anything is sent
         const ev = await buildEventAsync({ secret, d: st.d, status: "open", code, note: prev.note, now, expiresAt: st.expires_at });
-        const out = await send(dir, st, ev);
+        let out = await send(dir, st, ev);
+        if (hpub) {
+          const cap = await sendHandoverCap({
+            secret,
+            d: st.d,
+            offerId: ev.id,
+            hpub,
+            status: "open",
+            now,
+            expiresAt: st.expires_at,
+          });
+          const next = {
+            ...out,
+            handover_pub: hpub,
+            handover_enabled: true,
+            handover_offer_id: ev.id,
+            handover_cap_accepted: cap.accepted,
+            handover_cap_error: cap.error,
+          };
+          writeState(dir, next);
+          out = next;
+        }
         return viewOf(out, nowS());
       } finally {
         secret.fill(0);
@@ -356,6 +457,37 @@ function createPoster(o) {
       try {
         const ev = await buildEventAsync({ secret, d: old.d, status, now: createdAt, expiresAt });
         let out = await send(dir, st, ev);
+        // When an offer advertised a companion kind 32872 handover capability, publish a matching closed capability note on close/withdraw.
+        if (status === "closed" && old.handover_enabled === true && typeof old.handover_pub === "string" && note.isHex64(old.handover_pub)) {
+          const capOfferId =
+            typeof old.handover_offer_id === "string" && note.isHex64(old.handover_offer_id)
+              ? old.handover_offer_id
+              : Array.isArray(old.ids)
+                ? old.ids.find((x) => note.isHex64(x))
+                : null;
+          if (capOfferId) {
+            try {
+              const capClose = await sendHandoverCap({
+                secret,
+                d: old.d,
+                offerId: capOfferId,
+                hpub: old.handover_pub,
+                status: "closed",
+                now: createdAt,
+                expiresAt,
+              });
+              const nextCap = {
+                ...out,
+                handover_cap_closed_accepted: capClose.accepted,
+                handover_cap_closed_error: capClose.error,
+              };
+              writeState(dir, nextCap);
+              out = nextCap;
+            } catch {
+              /* companion close is best-effort: the closed offer note stands */
+            }
+          }
+        }
         // an explicit withdrawal (the person's click, never "taken", never automatic) also asks the relays to delete the prior open/taken notes (never the closed tombstone itself); a failure here touches nothing else
         if (status === "closed" && withdraw === true) {
           try {
@@ -382,6 +514,11 @@ function createPoster(o) {
     });
   }
 
+  /** Explicit withdrawal helper: publishes closed kind 32871 note (+ companion kind 32872 closed note when handover was enabled) and NIP-09 deletion. */
+  function withdraw({ dir }) {
+    return setStatus({ dir, status: "closed", withdraw: true });
+  }
+
   /** Sends the open offer again (same key, same `d`, a newer note) when no relay took it: the retry of a post that failed, or a refresh of one that is still open. */
   function republish({ dir, code }) {
     return guard(dir, async () => {
@@ -394,8 +531,29 @@ function createPoster(o) {
       if (old.expires_at <= createdAt) no(409, "This offer has expired by itself. Post a new one.");
       const secret = Buffer.from(old.secret, "hex");
       try {
-        const ev = await buildEventAsync({ secret, d: old.d, status: "open", code, note: old.note || "", now: createdAt, expiresAt: Math.min(old.expires_at, createdAt + EXPIRY_S) });
-        return viewOf(await send(dir, old, ev), nowS());
+        const expAt = Math.min(old.expires_at, createdAt + EXPIRY_S);
+        const ev = await buildEventAsync({ secret, d: old.d, status: "open", code, note: old.note || "", now: createdAt, expiresAt: expAt });
+        let out = await send(dir, old, ev);
+        if (old.handover_enabled === true && typeof old.handover_pub === "string" && note.isHex64(old.handover_pub)) {
+          const cap = await sendHandoverCap({
+            secret,
+            d: old.d,
+            offerId: ev.id,
+            hpub: old.handover_pub,
+            status: "open",
+            now: createdAt,
+            expiresAt: expAt,
+          });
+          const next = {
+            ...out,
+            handover_offer_id: ev.id,
+            handover_cap_accepted: cap.accepted,
+            handover_cap_error: cap.error,
+          };
+          writeState(dir, next);
+          out = next;
+        }
+        return viewOf(out, nowS());
       } finally {
         secret.fill(0);
       }
@@ -439,7 +597,7 @@ function createPoster(o) {
     }
   }
 
-  return { post, setStatus, republish, autoTaken, autoClose, view: (dir) => viewOf(readState(dir), nowS()), state: readState };
+  return { post, setStatus, withdraw, republish, autoTaken, autoClose, view: (dir) => viewOf(readState(dir), nowS()), state: readState };
 }
 
 // ------------------------------------------------------------------------------------------------ the real publisher
@@ -457,4 +615,4 @@ function relayPublisher(deps = {}) {
   };
 }
 
-module.exports = { OFFER_KIND, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, no, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, buildEvent, buildEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher, previewTwoSided, buildTwoSidedEvent, buildTwoSidedEventAsync };
+module.exports = { OFFER_KIND, HANDOVER_CAP_KIND, HANDOVER_CAP_TAG, BOARD_TAG, RELAYS, MIN_POW_BITS, EXPIRY_S, NOTE_MAX, FILE, SPECS, OfferPostError, no, sanitizeDisplayText, cleanNote, termsOf, previewOf, digestOf, validateHandoverPub, buildEvent, buildEventAsync, buildHandoverCapEvent, buildHandoverCapEventAsync, buildDeleteEvent, DELETE_KIND, readState, viewOf, createPoster, relayPublisher, previewTwoSided, buildTwoSidedEvent, buildTwoSidedEventAsync };

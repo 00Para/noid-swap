@@ -247,3 +247,65 @@ test("settings source: role, wallet run, board run, production and the role rule
     fs.rmSync(d, { recursive: true, force: true });
   }
 });
+
+test("H-2 programsettings: optional sol_payout validates canonical on-curve Base58 pubkey and stays backward-compatible with legacy settings.json", () => {
+  const solInv = require("../lib/sol-invitation");
+  const { publicKey } = crypto.generateKeyPairSync("ed25519");
+  const validSol = solInv.encodePubkey(publicKey.export({ type: "spki", format: "der" }).subarray(-32));
+  // Deterministic off-curve 32-byte pubkey (PDA-like)
+  let offCurveSol = null;
+  for (let i = 1; i < 256; i++) {
+    const buf = crypto.createHash("sha256").update(`off-curve-test-${i}`).digest();
+    if (!solInv.isOnEd25519Curve(buf)) {
+      offCurveSol = solInv.encodePubkey(buf);
+      break;
+    }
+  }
+  assert.ok(offCurveSol, "found deterministic off-curve pubkey");
+
+  // Defaults include sol_payout: null
+  const def = PS.defaults();
+  assert.equal(def.sol_payout, null);
+  assert.deepEqual(PS.validate(def), {});
+
+  // Valid on-curve address accepted via merge, validate, save, load
+  const d = tmp();
+  try {
+    const merged = PS.merge(def, { sol_payout: validSol });
+    assert.equal(merged.sol_payout, validSol);
+    assert.deepEqual(PS.validate(merged), {});
+    PS.save(d, merged);
+    const loaded = PS.load(d);
+    assert.equal(loaded.sol_payout, validSol);
+
+    // Clearing back to null succeeds
+    const cleared = PS.merge(loaded, { sol_payout: null });
+    assert.equal(cleared.sol_payout, null);
+    assert.deepEqual(PS.validate(cleared), {});
+
+    // Invalid sol_payout values fail closed
+    for (const [label, badVal] of [
+      ["non-string number", 12345],
+      ["empty string", ""],
+      ["invalid Base58 chars", "0OIl".repeat(11)],
+      ["zero pubkey / System Program", "11111111111111111111111111111111"],
+      ["reserved SPL Token Program", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+      ["off-curve PDA pubkey", offCurveSol],
+      ["padded whitespace", ` ${validSol} `],
+    ]) {
+      const errs = PS.validate({ ...def, sol_payout: badVal });
+      assert.ok(errs.sol_payout, `expected sol_payout error for ${label}`);
+    }
+
+    // Legacy settings.json lacking sol_payout loads cleanly and backfills sol_payout: null
+    const legacy = { ...def };
+    delete legacy.sol_payout;
+    fs.writeFileSync(path.join(d, PS.FILE), JSON.stringify(legacy, null, 2) + "\n", { mode: 0o600 });
+    const safe = PS.loadSafe(d);
+    assert.equal(safe.ok, true);
+    assert.equal(safe.settings.sol_payout, null);
+    assert.equal(PS.load(d).sol_payout, null);
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});

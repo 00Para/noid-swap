@@ -2016,7 +2016,21 @@
     return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
   };
   const offerPreview = (swap, note, markTaken) => offerCall("/api/offerpost/preview", { swap, note, mark_taken: markTaken === true });
-  const offerPost = (swap, note, markTaken, digest) => offerCall("/api/offerpost/post", { swap, note, mark_taken: markTaken === true, digest });
+  const offerPost = (swap, note, markTaken, digest, opts) => {
+    const enableHandover =
+      typeof opts === "boolean"
+        ? opts
+        : opts && typeof opts === "object" && typeof opts.enable_handover === "boolean"
+          ? opts.enable_handover
+          : undefined;
+    return offerCall("/api/offerpost/post", {
+      swap,
+      note,
+      mark_taken: markTaken === true,
+      digest,
+      ...(typeof enableHandover === "boolean" ? { enable_handover: enableHandover } : {}),
+    });
+  };
   const offerStatus = (swap, status, withdraw, d) =>
     offerCall("/api/offerpost/status", {
       swap,

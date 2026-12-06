@@ -549,6 +549,21 @@ function checkAuth(req, method, opts) {
   return null;
 }
 
+function sanitizeSolHandoverView(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.stopped === true) return null;
+  const isVerified = raw.verified === true || raw.sig_verified === true;
+  if (!isVerified) return null;
+  const rawLine =
+    typeof raw.check_line === "string"
+      ? raw.check_line.trim().toLowerCase()
+      : typeof raw.checked_digest === "string" && /^[0-9a-f]{64}$/.test(raw.checked_digest)
+        ? raw.checked_digest.slice(0, 16)
+        : "";
+  if (!/^[0-9a-f]{16}$/.test(rawLine)) return null;
+  return { verified: true, check_line: rawLine };
+}
+
 /**
  * Create Solana UI backend route handlers.
  * @param {object} [opts]
@@ -655,11 +670,21 @@ function createSolRoutes(opts = {}) {
         throw httpError(400, "Malformed swap id encoding");
       }
       const swap = ops.getSwap(decoded);
+      let handover = null;
+      if (typeof opts.readSolHandover === "function") {
+        try {
+          handover = sanitizeSolHandoverView(await opts.readSolHandover(decoded, swap));
+        } catch {
+          handover = null;
+        }
+      }
+      const swapOut = handover ? { ...swap, handover } : swap;
       return {
         status: 200,
         body: {
           ok: true,
-          swap,
+          swap: swapOut,
+          ...(handover ? { handover } : {}),
           nextAction: swap.nextAction,
           fundNoid: swap.fundNoid,
           expectedConfirms: swap.expectedConfirms,

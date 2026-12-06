@@ -1932,3 +1932,309 @@ test("Track 2C: runSolDepositPlan verifies exact flags against real sol/scripts/
   assert.ok(!errRes.error.includes("SECRET_PATH_TOKEN"));
   assert.ok(!errRes.error.includes("SECRET_QUERY"));
 });
+
+test("Track 3C: runSolBundleDigest, runSolSignMessage, runSolVerifyMessage, and solBoardReasons enforce domain lock, symlink refusal, zero-disk pipe, and Amendment F", async (t) => {
+  const liveSol = require(path.join(REPO, "sol", "scripts", "live.js"));
+
+  const dir = makeTempSolDir(t);
+  const digestHex = "ab".repeat(32);
+  const checkHex = digestHex.slice(0, 16);
+  const swapPath = path.join(dir, "bob-handover.sol.json");
+  const swapRaw = makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol" });
+  fs.writeFileSync(swapPath, JSON.stringify(swapRaw, null, 2), { mode: 0o600 });
+  fs.symlinkSync(swapPath, path.join(dir, "sym-handover.sol.json"));
+
+  // 1. runSolBundleDigest: invokes `swap-cli sol bundle <file> --json` passphrase-free, refuses symlinks & malformed output
+  let seenBundleArgs = null;
+  let seenBundleEnv = null;
+  const fakeBundleExec = (_bin, args, opts, cb) => {
+    seenBundleArgs = args;
+    seenBundleEnv = opts && opts.env;
+    cb(
+      null,
+      JSON.stringify({
+        chain: "solana",
+        bundle_digest: digestHex,
+        bundle_check: checkHex,
+        opening_hex_len: 128,
+        public: { amount_micronoid: 50000000 },
+      }),
+      "",
+    );
+  };
+  const dRes = await solOps.runSolBundleDigest(
+    { solDir: dir, id: "bob-handover", swapCliBin: "/fake/swap-cli" },
+    { execFile: fakeBundleExec },
+  );
+  assert.deepEqual(dRes, {
+    ok: true,
+    bundle_digest: digestHex,
+    bundle_check: checkHex,
+    opening_hex_len: 128,
+  });
+  assert.equal(seenBundleArgs[0], "sol");
+  assert.equal(seenBundleArgs[1], "bundle");
+  assert.equal(seenBundleArgs[3], "--json");
+  assert.equal("SWAP_PASSPHRASE" in (seenBundleEnv || {}), false, "bundle digest must be passphrase-free");
+
+  // Symlink refused
+  await assert.rejects(
+    () => solOps.runSolBundleDigest({ solDir: dir, id: "sym-handover" }, { execFile: fakeBundleExec }),
+    (e) => e.status === 400 && /symlink/i.test(e.message),
+  );
+  // Malformed digest/check mismatch refused
+  await assert.rejects(
+    () =>
+      solOps.runSolBundleDigest(
+        { solDir: dir, id: "bob-handover" },
+        {
+          execFile: (_b, _a, _o, cb) =>
+            cb(null, JSON.stringify({ bundle_digest: digestHex, bundle_check: "0000000000000000", opening_hex_len: 128 }), ""),
+        },
+      ),
+    (e) => e.status === 500 && /malformed/i.test(e.message),
+  );
+
+  // 2. runSolSignMessage: strictly validates `"no1d-swap-sol-v1 "` domain BEFORE touching any key or passphrase!
+  const { signingText } = require("../lib/board/handover");
+  let keyTouched = false;
+  const validAddrMsg = signingText("addresses", { offer: "aa".repeat(32), take: "bb".repeat(32), bob_noid: BOB_NOID, bob_sender: TEST_BOB_SOL }, "sol");
+  const validCheckedMsg = signingText("checked", { offer: "aa".repeat(32), take: "bb".repeat(32), digest: digestHex }, "sol");
+  for (const badMsg of [
+    signingText("checked", { offer: "aa".repeat(32), take: "bb".repeat(32), digest: digestHex }, "evm"),
+    "arbitrary Solana transaction payload",
+    "",
+    validAddrMsg + "\nInjected: line",
+    "no1d-swap-sol-v1 evil\n" + "aa".repeat(32),
+  ]) {
+    await assert.rejects(
+      () =>
+        solOps.runSolSignMessage(
+          { solDir: dir, id: "bob-handover", message: badMsg },
+          {
+            getPassphrase: async () => {
+              keyTouched = true;
+              return "super-secret-passphrase-1234";
+            },
+          },
+        ),
+      (e) => e.status === 400,
+      `must reject non-domain message: ${JSON.stringify(badMsg)}`,
+    );
+  }
+  assert.equal(keyTouched, false, "domain rejection must happen BEFORE touching key or passphrase");
+
+  // 3. runSolSignMessage zero-disk pipe (swap-cli sol solkey emit -> live.js sign-message --keypair-stdin) + real Ed25519 sign & verify!
+  const seed32 = Buffer.alloc(32, 0x42);
+  const kp = solEd25519.keypairFromSeed(seed32);
+  const signerB58 = solBase58.encodePubkey(kp.publicKey32);
+  const seedHex64 = seed32.toString("hex");
+  let pipedKeyInput = null;
+  let seenEmitArgs = null;
+  let seenLiveArgs = null;
+  const fakeSpawn = (bin, args) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => {};
+    if (args[0] === "sol" && args[1] === "solkey" && args[2] === "emit") {
+      seenEmitArgs = args;
+      setImmediate(() => {
+        child.stdout.end(seedHex64 + "\n");
+        child.stderr.end();
+        child.emit("close", 0, null);
+      });
+    } else {
+      seenLiveArgs = args;
+      const chunks = [];
+      child.stdin.on("data", (c) => chunks.push(c));
+      child.stdin.on("end", () => {
+        pipedKeyInput = Buffer.concat(chunks).toString("utf8").trim();
+        const msgIdx = args.indexOf("--message");
+        const msgText = args[msgIdx + 1];
+        const signed = liveSol.signHandoverMessage(msgText, Buffer.from(pipedKeyInput, "hex"));
+        child.stdout.end(JSON.stringify(signed));
+        child.stderr.end();
+        child.emit("close", 0, null);
+      });
+    }
+    return child;
+  };
+  const signRes = await solOps.runSolSignMessage(
+    {
+      solDir: dir,
+      id: "bob-handover",
+      message: validCheckedMsg,
+      passphrase: "test-vault-passphrase-1234",
+      swapCliBin: "/fake/swap-cli",
+    },
+    { spawn: fakeSpawn },
+  );
+  assert.equal(signRes.ok, true);
+  assert.equal(signRes.signer, signerB58);
+  assert.match(signRes.signature, /^0x[0-9a-f]{128}$/);
+  assert.deepEqual(seenEmitArgs.slice(0, 3), ["sol", "solkey", "emit"]);
+  assert.equal(seenLiveArgs.includes("sign-message"), true);
+  assert.equal(seenLiveArgs.includes("--keypair-stdin"), true);
+  assert.equal(pipedKeyInput, seedHex64, "32-byte seed hex must be piped via stdin");
+
+  // 4. runSolVerifyMessage (in-process & subprocess): accepts valid, rejects tampered/wrong signer/bad domain
+  const vOk = await solOps.runSolVerifyMessage({
+    signer: signRes.signer,
+    signature: signRes.signature,
+    message: validCheckedMsg,
+  });
+  assert.equal(vOk.ok, true);
+  assert.equal(vOk.valid, true);
+  assert.equal(vOk.signer, signerB58);
+
+  const vTampered = await solOps.runSolVerifyMessage({
+    signer: signRes.signer,
+    signature: signRes.signature,
+    message: validCheckedMsg.replace(digestHex, "cd".repeat(32)),
+  });
+  assert.equal(vTampered.valid, false);
+
+  const otherSigner = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x99)).publicKey32);
+  const vWrongSigner = await solOps.runSolVerifyMessage({
+    signer: otherSigner,
+    signature: signRes.signature,
+    message: validCheckedMsg,
+  });
+  assert.equal(vWrongSigner.valid, false);
+
+  const vBadDomain = await solOps.runSolVerifyMessage({
+    signer: signRes.signer,
+    signature: signRes.signature,
+    message: "not a handover message",
+  });
+  assert.equal(vBadDomain.valid, false);
+
+  // 5. solBoardReasons: enforces sig_verified, checked_digest === bundleDigest, !files_changed, !stopped; Amendment F never blocks exits/sweeps
+  const swapPub = solOps.readSolSwapPublic(swapPath);
+  const goodHandover = {
+    sig_verified: true,
+    checked_digest: digestHex,
+    bob_sender: TEST_BOB_SOL,
+    files_changed: false,
+    stopped: false,
+    at_ms: 1_800_000_000_000,
+  };
+  assert.deepEqual(
+    solOps.solBoardReasons({ swap: swapPub, handover: goodHandover, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_010 }),
+    [],
+  );
+  assert.deepEqual(
+    solOps.solBoardReasons({ swap: swapPub, handover: goodHandover, bundleDigest: digestHex, spendKind: "fund_noid", nowS: 1_800_000_010 }),
+    [],
+  );
+
+  // Failure modes
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: null, bundleDigest: digestHex, spendKind: "lock_sol" }).some((r) => r.code === "handover_check_missing"),
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, sig_verified: false }, bundleDigest: digestHex, spendKind: "lock_sol" }).some((r) => r.code === "handover_check_sender"),
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, bob_sender: otherSigner }, bundleDigest: digestHex, spendKind: "lock_sol" }).some((r) => r.code === "handover_check_sender"),
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, checked_digest: "ee".repeat(32) }, bundleDigest: digestHex, spendKind: "lock_sol" }).some((r) => r.code === "handover_digest_mismatch"),
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, files_changed: true }, bundleDigest: digestHex, spendKind: "lock_sol" }).some((r) => r.code === "handover_digest_stale"),
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, stopped: true }, bundleDigest: digestHex, spendKind: "lock_sol" }).some((r) => r.code === "board_stopped"),
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: goodHandover, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_200 }).some((r) => r.code === "handover_digest_stale"),
+  );
+
+  // [C-3 & L-2] Regression: stop-object blocks lock_sol/fund_noid, camelCase sigVerified works, omitted handoverSigner fails closed!
+  const stopObject = {
+    code: "cancelled_here",
+    reason: "cancelled here",
+    at: 1_800_000_005,
+    nothingFunded: true,
+    endsSwap: false,
+    keepWatching: true,
+    keepRecovery: true,
+  };
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, stopped: stopObject }, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_010 }).some((r) => r.code === "board_stopped"),
+    "non-null stop object from OrderbookHandoverManager must block unstarted lock_sol",
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...goodHandover, stopped: stopObject }, bundleDigest: digestHex, spendKind: "fund_noid", nowS: 1_800_000_010 }).some((r) => r.code === "board_stopped"),
+    "non-null stop object from OrderbookHandoverManager must block unstarted fund_noid",
+  );
+  assert.deepEqual(
+    solOps.solBoardReasons({
+      swap: swapPub,
+      handover: { ...goodHandover, stopped: stopObject, started: { lock_sol: true } },
+      bundleDigest: digestHex,
+      spendKind: "lock_sol",
+      nowS: 1_800_000_010,
+    }),
+    [],
+    "Amendment F: already-started lock_sol is not blocked by stop object",
+  );
+
+  // camelCase sigVerified: true (top-level and nested in check) works cleanly
+  const camelTopHandover = {
+    sigVerified: true,
+    checked_digest: digestHex,
+    bobSender: TEST_BOB_SOL,
+    files_changed: false,
+    stopped: null,
+    at_ms: 1_800_000_000_000,
+  };
+  assert.deepEqual(
+    solOps.solBoardReasons({ swap: swapPub, handover: camelTopHandover, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_010 }),
+    [],
+    "camelCase top-level sigVerified:true must be accepted",
+  );
+  const managerShapeHandover = {
+    stopped: null,
+    check: {
+      digest: digestHex,
+      bobSender: TEST_BOB_SOL,
+      sigVerified: true,
+    },
+    at_ms: 1_800_000_000_000,
+  };
+  assert.deepEqual(
+    solOps.solBoardReasons({ swap: swapPub, handover: managerShapeHandover, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_010 }),
+    [],
+    "OrderbookHandoverManager nested check.sigVerified:true must be accepted",
+  );
+
+  // L-2: Omitted or empty handoverSigner fails closed when swap.bobSender is known!
+  const missingSignerHandover = {
+    sig_verified: true,
+    checked_digest: digestHex,
+    files_changed: false,
+    stopped: false,
+    at_ms: 1_800_000_000_000,
+  };
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: missingSignerHandover, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_010 }).some((r) => r.code === "handover_check_sender"),
+    "omitted handoverSigner must fail closed when swap.bobSender is known",
+  );
+  assert.ok(
+    solOps.solBoardReasons({ swap: swapPub, handover: { ...missingSignerHandover, bob_sender: "" }, bundleDigest: digestHex, spendKind: "lock_sol", nowS: 1_800_000_010 }).some((r) => r.code === "handover_check_sender"),
+    "empty handoverSigner must fail closed when swap.bobSender is known",
+  );
+
+  // Amendment F: claim, claim_noid, refund, close, sweep are NEVER refused even when handover is stopped/unverified!
+  for (const safeKind of ["claim", "claim_noid", "refund", "close", "sweep_sol", "sweep_spl"]) {
+    assert.deepEqual(
+      solOps.solBoardReasons({ swap: swapPub, handover: { stopped: stopObject, sig_verified: false, files_changed: true }, bundleDigest: null, spendKind: safeKind }),
+      [],
+      `Amendment F: ${safeKind} must never be blocked by handover`,
+    );
+  }
+});

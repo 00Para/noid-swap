@@ -199,7 +199,7 @@ test("the post: a preview first, with exactly what is published and who sees it;
   await page.flush();
   await page.byId(`sol-offer-publish-${ID}`).click();
   await page.flush();
-  assert.deepEqual(srv.st.calls.at(-1), ["post", { offer: ID, note: "hello", mark_taken: true, digest: "d".repeat(32) }], "the digest of the preview, the note as the preview cleaned it");
+  assert.deepEqual(srv.st.calls.at(-1), ["post", { offer: ID, note: "hello", mark_taken: true, digest: "d".repeat(32), enable_handover: true }], "the digest of the preview, the note as the preview cleaned it, and default enable_handover");
   assert.match(squash(textOf(page.byId(`sol-offer-board-${ID}`))), /Your offer is up: 3 of 3 relays took it\. It stays until /);
   assert.match(squash(textOf(page.byId(`sol-offer-card-${ID}`))), /Up on the board/);
   assert.match(squash(textOf(page.byId(`sol-offer-board-${ID}`))), /marks it taken when the other person's NOID funding is seen/);

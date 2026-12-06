@@ -36,9 +36,11 @@
  */
 
 const { isHex64 } = require("./note");
-const { ethAddressProblem, noidAddressProblem } = require("../walletrun");
+const { ethAddressProblem, noidAddressProblem, toChecksum } = require("../walletrun");
+const { decodePubkey, isOnEd25519Curve, isReservedSolanaPubkey } = require("../sol-invitation");
 
 const VERSION = 1;
+const CHAIN_FAMILIES = Object.freeze(["evm", "sol"]);
 const MAX_CONTENT_CHARS = 60000;
 const MAX_BUNDLE_CHARS = 40000;
 const MAX_PENDING = 8;
@@ -46,7 +48,69 @@ const MAX_HELD_BYTES = 128 * 1024;
 const MAX_SEQ = 64;
 const MAX_DECLINES = 16;
 const SIG_RE = /^0x[0-9a-fA-F]{130}$/;
+const SOL_SIG_RE = /^0x[0-9a-f]{128}$/;
 const TXID_RE = /^(0x)?[0-9a-fA-F]{64}$/;
+
+function isAllZero32(buf) {
+  let acc = 0;
+  for (let i = 0; i < 32; i++) acc |= buf[i];
+  return acc === 0;
+}
+
+function normalizeChainFamily(chainFamily) {
+  if (chainFamily === undefined) return "evm";
+  if (chainFamily === "evm" || chainFamily === "sol") return chainFamily;
+  throw new Error("chainFamily");
+}
+
+/** A canonical 32-byte Base58 Solana public key, non-zero, non-reserved, and on the Ed25519 curve. Returns an error text or null. */
+function solAddressProblem(addr) {
+  if (typeof addr !== "string" || addr.length < 32 || addr.length > 44) return "canonical 32-byte Base58 Solana public key";
+  let bytes;
+  try {
+    bytes = decodePubkey(addr);
+  } catch {
+    return "not a valid canonical 32-byte Base58 Solana public key";
+  }
+  if (isAllZero32(bytes)) return "all-zero Solana public key";
+  if (isReservedSolanaPubkey(addr)) return "reserved Solana public key";
+  if (!isOnEd25519Curve(bytes)) return "off-curve Solana public key";
+  return null;
+}
+
+function senderAddressProblem(addr, chainFamily = "evm") {
+  return chainFamily === "sol" ? solAddressProblem(addr) : ethAddressProblem(addr);
+}
+
+function sigValidForChain(sig, chainFamily = "evm") {
+  return typeof sig === "string" && (chainFamily === "sol" ? SOL_SIG_RE.test(sig) : SIG_RE.test(sig));
+}
+
+function sameExpectedSender(actual, expected, chainFamily = "evm") {
+  if (typeof actual !== "string" || typeof expected !== "string") return false;
+  if (chainFamily === "sol") return actual === expected;
+  if (ethAddressProblem(actual) || ethAddressProblem(expected)) return false;
+  const ca = toChecksum(actual);
+  const ce = toChecksum(expected);
+  return ca !== null && ce !== null && ca === ce;
+}
+
+function extractBundleFields(bundle, chainFamily = "evm") {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) return null;
+  if (chainFamily === "sol") {
+    const hasPublic = bundle.public && typeof bundle.public === "object" && !Array.isArray(bundle.public);
+    const hasTopSol = bundle.sol && typeof bundle.sol === "object" && !Array.isArray(bundle.sol);
+    const hasParams = bundle.params && typeof bundle.params === "object" && !Array.isArray(bundle.params);
+    // Reject ambiguous multi-root Solana bundles so handover.js and swap-cli can never disagree on bob_sender.
+    if (Number(Boolean(hasPublic)) + Number(Boolean(hasTopSol)) + Number(Boolean(hasParams)) !== 1) return null;
+    const root = hasPublic ? bundle.public : hasTopSol ? bundle : bundle.params;
+    if (!root || !root.sol || typeof root.sol !== "object" || Array.isArray(root.sol)) return null;
+    return { hCreate: root.h_create, bobNoid: root.bob_noid, bobSender: root.sol.bob_sender };
+  }
+  const p = bundle.params;
+  if (!p || typeof p !== "object" || Array.isArray(p) || !p.eth || typeof p.eth !== "object" || Array.isArray(p.eth)) return null;
+  return { hCreate: p.h_create, bobNoid: p.bob_noid, bobSender: p.eth.bob_sender };
+}
 
 const DEFAULT_LIMITS = Object.freeze({
   acceptS: 120, // the maker answers a take
@@ -82,23 +146,25 @@ const bodyProblem = {
   take: (b) => (!isHex64(b.offer) ? "offer id" : b.proof !== undefined && !isHex64(b.proof) ? "proof" : null),
   accept: () => null,
   decline: (b) => (DECLINE_REASONS.includes(b.reason) ? null : "reason"),
-  bob_addresses: (b) => {
+  bob_addresses: (b, cf) => {
     if (noidAddressProblem(b.bob_noid)) return "bob_noid";
-    if (ethAddressProblem(b.bob_sender)) return "bob_sender";
-    return typeof b.sig === "string" && SIG_RE.test(b.sig) ? null : "sig";
+    if (senderAddressProblem(b.bob_sender, cf)) return "bob_sender";
+    return sigValidForChain(b.sig, cf) ? null : "sig";
   },
   bundle: (b) => (typeof b.bundle !== "string" || b.bundle.length < 2 || b.bundle.length > MAX_BUNDLE_CHARS ? "bundle size" : !/^[0-9a-f]{64}$/.test(b.digest) ? "digest" : null),
-  checked: (b) => (!/^[0-9a-f]{64}$/.test(b.digest) ? "digest" : typeof b.sig !== "string" || !SIG_RE.test(b.sig) ? "sig" : null),
+  checked: (b, cf) => (!/^[0-9a-f]{64}$/.test(b.digest) ? "digest" : sigValidForChain(b.sig, cf) ? null : "sig"),
   refused: (b) => (!REFUSED_CODES.includes(b.code) ? "code" : b.exit !== null && !(Number.isInteger(b.exit) && b.exit >= 0 && b.exit <= 255) ? "exit" : null),
   funded: (b) => (typeof b.txid === "string" && TXID_RE.test(b.txid) ? null : "txid"),
   cancel: (b) => (CANCEL_CODES.includes(b.code) ? null : "code"),
   done: (b) => (DONE_PHASES.includes(b.phase) ? null : "phase"),
 };
 
-/** The text a personal-message signature covers (amendment D): the domain line, the offer note id, the take key, then the tuple. */
-function signingText(purpose, t) {
-  if (purpose === "addresses") return ["no1d-swap-v1 addresses", t.offer, t.take, t.bob_noid, t.bob_sender].join("\n");
-  if (purpose === "checked") return ["no1d-swap-v1 checked", t.offer, t.take, t.digest].join("\n");
+/** The text a signature covers (amendment D): domain-separated by chainFamily (`no1d-swap-v1` EVM vs `no1d-swap-sol-v1` Solana), the offer note id, the take key, then the tuple. */
+function signingText(purpose, t, chainFamily = "evm") {
+  const cf = normalizeChainFamily(chainFamily);
+  const domain = cf === "sol" ? "no1d-swap-sol-v1" : "no1d-swap-v1";
+  if (purpose === "addresses") return [`${domain} addresses`, t.offer, t.take, t.bob_noid, t.bob_sender].join("\n");
+  if (purpose === "checked") return [`${domain} checked`, t.offer, t.take, t.digest].join("\n");
   throw new Error("unknown signing purpose");
 }
 
@@ -108,9 +174,12 @@ function canon(v) {
   return JSON.stringify(v);
 }
 
-/** Parses the content of a rumor into a message, or says why not. Strict: exact keys, exact body keys, values by type. */
-function parseMessage(content) {
+/** Parses the content of a rumor into a message, or says why not. Strict: exact keys, exact body keys, values by type and chainFamily. */
+function parseMessage(content, chainFamilyOrOpts = "evm") {
   const bad = (reason) => ({ ok: false, reason });
+  const rawCf = chainFamilyOrOpts && typeof chainFamilyOrOpts === "object" ? chainFamilyOrOpts.chainFamily : chainFamilyOrOpts;
+  const cf = rawCf === undefined ? "evm" : rawCf;
+  if (cf !== "evm" && cf !== "sol") return bad("chain");
   if (typeof content !== "string" || content.length > MAX_CONTENT_CHARS) return bad("size");
   let m;
   try {
@@ -129,7 +198,7 @@ function parseMessage(content) {
   if (!m.body || typeof m.body !== "object" || Array.isArray(m.body)) return bad("body");
   const bk = Object.keys(m.body);
   if (!spec.req.every((k) => bk.includes(k)) || !bk.every((k) => spec.req.includes(k) || spec.opt.includes(k))) return bad("body keys");
-  const why = bodyProblem[m.type](m.body);
+  const why = bodyProblem[m.type](m.body, cf);
   if (why) return bad("body: " + why);
   return { ok: true, msg: m };
 }
@@ -161,10 +230,13 @@ class Handover {
    * @param {boolean} [cfg.requireTakeProof] maker on a private board
    * @param {(offerId:string, takeKey:string, proof:string)=>boolean} [cfg.verifyTakeProof]
    * @param {string} [cfg.takeProof] taker on a private board: the proof to put in the take
+   * @param {"evm"|"sol"} [cfg.chainFamily] default "evm"
+   * @param {{bob_noid:string, bob_sender:string}|null} [cfg.expectedBob] Alice: expected Bob addresses from the verified offer/invite (defeats bait-and-switch)
    * @param {object} [state] a snapshot() to continue from
    */
   constructor(cfg, state = null) {
     if (!cfg || (cfg.role !== "alice" && cfg.role !== "bob")) throw new Error("role");
+    const chainFamily = normalizeChainFamily(cfg.chainFamily);
     if (typeof cfg.verify !== "function") throw new Error("a signature verifier is required: nothing is accepted without one");
     if (!cfg.offer || !isHex64(cfg.offer.id) || !isHex64(cfg.offer.pubkey) || typeof cfg.offer.termsKey !== "string") throw new Error("offer");
     if (!isHex64(cfg.ourKey)) throw new Error("ourKey");
@@ -174,10 +246,19 @@ class Handover {
       if (noidAddressProblem(cfg.own && cfg.own.bobNoid)) throw new Error("Bob's own NOID address is missing or invalid");
       if (!Number.isSafeInteger(cfg.hcLeadMax) || cfg.hcLeadMax < 0) throw new Error("hcLeadMax");
     } else {
-      if (noidAddressProblem(cfg.own && cfg.own.noidPayout) || ethAddressProblem(cfg.own && cfg.own.ethPayout)) throw new Error("Alice's own payout addresses are missing or invalid");
+      const payout = ownQuotePayout(cfg, chainFamily);
+      if (noidAddressProblem(cfg.own && cfg.own.noidPayout) || senderAddressProblem(payout, chainFamily)) throw new Error("Alice's own payout addresses are missing or invalid");
+    }
+    let expectedBob = null;
+    if (cfg.expectedBob !== undefined && cfg.expectedBob !== null) {
+      if (typeof cfg.expectedBob !== "object" || Array.isArray(cfg.expectedBob)) throw new Error("expectedBob");
+      if (noidAddressProblem(cfg.expectedBob.bob_noid) || senderAddressProblem(cfg.expectedBob.bob_sender, chainFamily)) {
+        throw new Error("expectedBob addresses are missing or invalid");
+      }
+      expectedBob = { bob_noid: cfg.expectedBob.bob_noid, bob_sender: cfg.expectedBob.bob_sender };
     }
     if (cfg.maker && cfg.requireTakeProof && typeof cfg.verifyTakeProof !== "function") throw new Error("a private board needs verifyTakeProof");
-    this.cfg = { hcBehind: 5, ...cfg, limits: { ...DEFAULT_LIMITS, ...(cfg.limits || {}) } };
+    this.cfg = { hcBehind: 5, ...cfg, chainFamily, expectedBob, limits: { ...DEFAULT_LIMITS, ...(cfg.limits || {}) } };
     for (const [k, v] of Object.entries(this.cfg.limits)) if (!(Number.isInteger(v) && v > 0 && v <= 86400)) throw new Error("limit " + k);
     this.s = state
       ? JSON.parse(JSON.stringify(state))
@@ -403,7 +484,7 @@ class Handover {
     const s = this.s;
     const { from, content, at } = inp;
     if (s.stopped || s.finished || !isHex64(from) || !Number.isFinite(at)) return out;
-    const p = parseMessage(content);
+    const p = parseMessage(content, this.cfg.chainFamily);
     if (s.phase === "idle") return out; // not started
     // a maker that has no taker yet, or that is asked by somebody else
     if (this.cfg.maker && (s.peerKey === null || from !== s.peerKey)) {
@@ -449,7 +530,7 @@ class Handover {
     while (!s.stopped && s.pending[s.expected]) {
       const held = s.pending[s.expected];
       delete s.pending[s.expected];
-      const hp = parseMessage(held.canon);
+      const hp = parseMessage(held.canon, this.cfg.chainFamily);
       if (!hp.ok) continue;
       this.accept(out, hp.msg, held.canon, at);
     }
@@ -565,16 +646,23 @@ class Handover {
   }
 
   // ------------------------------------------------------------------------------------------------ Bob
+  bobSender() {
+    if (!this.s.bob) return null;
+    return this.cfg.chainFamily === "sol" ? this.s.bob.sol : this.s.bob.eth;
+  }
+
   onBobWallet(out, r, at) {
     const s = this.s;
     if (this.cfg.role !== "bob" || s.phase !== "bob_setup") return this.ignoreResult(out, "wallet_setup_bob");
-    if (ethAddressProblem(r.bob_eth)) {
+    const cf = this.cfg.chainFamily;
+    const addr = cf === "sol" ? (r.bob_sol !== undefined ? r.bob_sol : r.bob_sender) : (r.bob_eth !== undefined ? r.bob_eth : r.bob_sender);
+    if (senderAddressProblem(addr, cf)) {
       this.stop(out, "Bob's wallet address is not valid", at, { cancel: "helper" });
       return out;
     }
-    s.bob = { noid: this.cfg.own.bobNoid, eth: r.bob_eth };
+    s.bob = cf === "sol" ? { noid: this.cfg.own.bobNoid, sol: addr } : { noid: this.cfg.own.bobNoid, eth: addr };
     this.go("bob_signing_addresses", at);
-    this.act(out, "sign_message", { purpose: "addresses", text: signingText("addresses", { offer: s.swapId, take: s.takeKey, bob_noid: s.bob.noid, bob_sender: s.bob.eth }) });
+    this.act(out, "sign_message", { purpose: "addresses", text: signingText("addresses", { offer: s.swapId, take: s.takeKey, bob_noid: s.bob.noid, bob_sender: addr }, cf) });
     return out;
   }
 
@@ -585,12 +673,12 @@ class Handover {
 
   onSigned(out, r, at) {
     const s = this.s;
-    if (typeof r.signature !== "string" || !SIG_RE.test(r.signature)) {
+    if (!sigValidForChain(r.signature, this.cfg.chainFamily)) {
       if (["bob_signing_addresses", "bob_signing_checked"].includes(s.phase)) this.stop(out, "the signature from the helper is not valid", at, { cancel: "helper" });
       return out;
     }
     if (s.phase === "bob_signing_addresses" && r.purpose === "addresses") {
-      this.emit(out, "bob_addresses", { bob_noid: s.bob.noid, bob_sender: s.bob.eth, sig: r.signature });
+      this.emit(out, "bob_addresses", { bob_noid: s.bob.noid, bob_sender: this.bobSender(), sig: r.signature });
       this.go("addresses_sent", at);
       return out;
     }
@@ -617,15 +705,17 @@ class Handover {
       this.stop(out, "the bundle is not JSON", at);
       return true;
     }
-    const hc = bundle && bundle.params && bundle.params.h_create;
-    const sender = bundle && bundle.params && bundle.params.eth && bundle.params.eth.bob_sender;
-    const okShape = bundle && typeof bundle === "object" && Number.isSafeInteger(hc) && bundle.params.bob_noid === s.bob.noid && typeof sender === "string" && lc(sender) === lc(s.bob.eth);
+    const cf = this.cfg.chainFamily;
+    const fields = extractBundleFields(bundle, cf);
+    const bobSender = this.bobSender();
+    const senderMatch = fields && typeof fields.bobSender === "string" && (cf === "sol" ? fields.bobSender === bobSender : lc(fields.bobSender) === lc(bobSender));
+    const okShape = Boolean(fields && Number.isSafeInteger(fields.hCreate) && fields.bobNoid === s.bob.noid && senderMatch);
     if (!okShape) {
       this.emit(out, "refused", { code: "bundle", exit: null });
       this.stop(out, "the bundle is not built for Bob's addresses", at);
       return true;
     }
-    s.bundle = { text: b.bundle, digest: b.digest, hCreate: hc };
+    s.bundle = { text: b.bundle, digest: b.digest, hCreate: fields.hCreate };
     this.go("bundle_wait_tip", at);
     if (s.facts.tip === null) this.act(out, "read_tip", {});
     else this.bundleCheck(out, at);
@@ -675,7 +765,7 @@ class Handover {
     if (s.stopped || s.phase !== "await_ready") return;
     if (!(s.facts.bobDepositCovered && s.facts.bobApprovalInForce)) return;
     this.go("bob_signing_checked", at);
-    this.act(out, "sign_message", { purpose: "checked", text: signingText("checked", { offer: s.swapId, take: s.takeKey, digest: s.bundle.digest }) });
+    this.act(out, "sign_message", { purpose: "checked", text: signingText("checked", { offer: s.swapId, take: s.takeKey, digest: s.bundle.digest }, this.cfg.chainFamily) });
   }
 
   // ------------------------------------------------------------------------------------------------ Alice
@@ -690,15 +780,31 @@ class Handover {
   onBobAddresses(out, b, at) {
     const s = this.s;
     const own = this.cfg.own;
+    const cf = this.cfg.chainFamily;
     const refuse = (why) => {
       this.stop(out, why, at, { cancel: "bad_addresses" });
       return true;
     };
-    // the patterns were checked when the message was read; the equality refusals and the signature now (amendment C, D)
-    if (lc(b.bob_sender) === lc(own.ethPayout) || lc(b.bob_sender) === lc(contractOf(this.cfg))) return refuse("Bob's Ethereum address equals one of Alice's or the contract");
+    // the patterns were checked when the message was read; the equality refusals, expectedBob, and the signature now (amendment C, D)
+    if (cf === "sol") {
+      const payout = ownQuotePayout(this.cfg, cf);
+      const prog = contractOf(this.cfg, cf);
+      const mint = mintOf(this.cfg);
+      if (b.bob_sender === payout || (prog && b.bob_sender === prog) || (mint && b.bob_sender === mint)) {
+        return refuse("Bob's Solana address equals one of Alice's, the program, or the mint");
+      }
+    } else if (lc(b.bob_sender) === lc(own.ethPayout) || lc(b.bob_sender) === lc(contractOf(this.cfg, cf))) {
+      return refuse("Bob's Ethereum address equals one of Alice's or the contract");
+    }
     if (b.bob_noid === own.noidPayout) return refuse("Bob's NOID address equals Alice's payout address");
-    if (!this.verifySig(signingText("addresses", { offer: s.swapId, take: s.takeKey, bob_noid: b.bob_noid, bob_sender: b.bob_sender }), b.sig, b.bob_sender)) return refuse("the signature on Bob's addresses is not valid");
-    s.bob = { noid: b.bob_noid, eth: b.bob_sender };
+    if (this.cfg.expectedBob) {
+      if (b.bob_noid !== this.cfg.expectedBob.bob_noid) return refuse("Bob's NOID address does not match expectedBob");
+      if (!sameExpectedSender(b.bob_sender, this.cfg.expectedBob.bob_sender, cf)) {
+        return refuse("Bob's sender address does not match expectedBob");
+      }
+    }
+    if (!this.verifySig(signingText("addresses", { offer: s.swapId, take: s.takeKey, bob_noid: b.bob_noid, bob_sender: b.bob_sender }, cf), b.sig, b.bob_sender)) return refuse("the signature on Bob's addresses is not valid");
+    s.bob = cf === "sol" ? { noid: b.bob_noid, sol: b.bob_sender } : { noid: b.bob_noid, eth: b.bob_sender };
     this.go("alice_setup", at);
     this.act(out, "wallet_setup", { role: "alice" });
     return true;
@@ -707,18 +813,22 @@ class Handover {
   onAliceWallet(out, r, at) {
     const s = this.s;
     if (this.cfg.role !== "alice" || s.phase !== "alice_setup") return this.ignoreResult(out, "wallet_setup_alice");
-    if (noidAddressProblem(r.alice_noid) || ethAddressProblem(r.alice_eth)) {
+    const cf = this.cfg.chainFamily;
+    const aliceSender = cf === "sol" ? (r.alice_sol !== undefined ? r.alice_sol : r.alice_receiver) : r.alice_eth;
+    if (noidAddressProblem(r.alice_noid) || senderAddressProblem(aliceSender, cf)) {
       this.stop(out, "Alice's wallet addresses are not valid", at, { cancel: "helper" });
       return out;
     }
-    if (s.bob.noid === r.alice_noid || lc(s.bob.eth) === lc(r.alice_eth)) {
+    const bobSender = this.bobSender();
+    const senderEq = cf === "sol" ? bobSender === aliceSender : lc(bobSender) === lc(aliceSender);
+    if (s.bob.noid === r.alice_noid || senderEq) {
       this.stop(out, "Bob's address equals Alice's own address", at, { cancel: "bad_addresses" });
       return out;
     }
-    s.aliceWallet = { noid: r.alice_noid, eth: r.alice_eth };
+    s.aliceWallet = cf === "sol" ? { noid: r.alice_noid, sol: aliceSender } : { noid: r.alice_noid, eth: aliceSender };
     this.go("preparing", at);
     // the ONLY two values of a message that reach a shell file
-    this.act(out, "prepare_alice", { bob_noid: s.bob.noid, bob_eth: s.bob.eth });
+    this.act(out, "prepare_alice", cf === "sol" ? { bob_noid: s.bob.noid, bob_sol: s.bob.sol } : { bob_noid: s.bob.noid, bob_eth: s.bob.eth });
     return out;
   }
 
@@ -741,20 +851,37 @@ class Handover {
 
   onChecked(out, b, at) {
     const s = this.s;
+    const bobSender = this.bobSender();
     const refuse = (why, code) => {
       this.stop(out, why, at, { cancel: code });
       return true;
     };
-    if (!this.verifySig(signingText("checked", { offer: s.swapId, take: s.takeKey, digest: b.digest }), b.sig, s.bob.eth)) return refuse("the signature on Bob's answer is not valid", "bad_message");
+    if (!this.verifySig(signingText("checked", { offer: s.swapId, take: s.takeKey, digest: b.digest }, this.cfg.chainFamily), b.sig, bobSender)) return refuse("the signature on Bob's answer is not valid", "bad_message");
     if (b.digest !== s.bundle.digest) return refuse("Bob's digest differs from the bundle that was sent", "digest");
     this.go("checked", at);
-    this.act(out, "record_handover_check", { digest: b.digest, peer_key: s.peerKey, bob_sender: s.bob.eth });
+    this.act(out, "record_handover_check", { digest: b.digest, peer_key: s.peerKey, bob_sender: bobSender });
     return true;
   }
 }
 
-function contractOf(cfg) {
-  return cfg.offer && cfg.offer.terms && cfg.offer.terms.htlc ? cfg.offer.terms.htlc : "0x";
+function ownQuotePayout(cfg, chainFamily = "evm") {
+  if (!cfg || !cfg.own) return undefined;
+  if (chainFamily === "sol") return cfg.own.solPayout !== undefined ? cfg.own.solPayout : cfg.own.quotePayout;
+  return cfg.own.ethPayout;
 }
 
-module.exports = { Handover, parseMessage, signingText, canon, ACTIONS, DEFAULT_LIMITS, CANCEL_CODES, REFUSED_CODES, DECLINE_REASONS, DONE_PHASES, VERSION, MAX_BUNDLE_CHARS };
+function contractOf(cfg, chainFamily = "evm") {
+  const terms = cfg && cfg.offer && cfg.offer.terms;
+  if (chainFamily === "sol") {
+    if (!terms) return "";
+    return terms.program || terms.program_id || terms.htlc || "";
+  }
+  return terms && terms.htlc ? terms.htlc : "0x";
+}
+
+function mintOf(cfg) {
+  const terms = cfg && cfg.offer && cfg.offer.terms;
+  return terms && typeof terms.mint === "string" ? terms.mint : "";
+}
+
+module.exports = { Handover, parseMessage, signingText, canon, ACTIONS, DEFAULT_LIMITS, CANCEL_CODES, REFUSED_CODES, DECLINE_REASONS, DONE_PHASES, VERSION, MAX_BUNDLE_CHARS, CHAIN_FAMILIES, SIG_RE, SOL_SIG_RE, solAddressProblem };

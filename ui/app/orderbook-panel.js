@@ -62,9 +62,37 @@
 
   const CHAIN_LABELS = Object.freeze({
     eth: "Ethereum",
+    base: "Base",
+    optimism: "Optimism",
+    arbitrum: "Arbitrum",
+    polygon: "Polygon",
+    bsc: "BNB Smart Chain",
     sol: "Solana",
     btc: "Bitcoin",
   });
+
+  const EVM_PROFILE_TO_CHAIN_NET = Object.freeze({
+    production: Object.freeze({ chain: "eth", network: "mainnet", nativeAsset: "ETH" }),
+    sepolia: Object.freeze({ chain: "eth", network: "sepolia", nativeAsset: "ETH" }),
+    base: Object.freeze({ chain: "base", network: "mainnet", nativeAsset: "ETH" }),
+    "base-sepolia": Object.freeze({ chain: "base", network: "sepolia", nativeAsset: "ETH" }),
+    optimism: Object.freeze({ chain: "optimism", network: "mainnet", nativeAsset: "ETH" }),
+    "optimism-sepolia": Object.freeze({ chain: "optimism", network: "sepolia", nativeAsset: "ETH" }),
+    arbitrum: Object.freeze({ chain: "arbitrum", network: "mainnet", nativeAsset: "ETH" }),
+    "arbitrum-sepolia": Object.freeze({ chain: "arbitrum", network: "sepolia", nativeAsset: "ETH" }),
+    polygon: Object.freeze({ chain: "polygon", network: "mainnet", nativeAsset: "POL" }),
+    "polygon-amoy": Object.freeze({ chain: "polygon", network: "amoy", nativeAsset: "POL" }),
+    bsc: Object.freeze({ chain: "bsc", network: "mainnet", nativeAsset: "BNB" }),
+    "bsc-testnet": Object.freeze({ chain: "bsc", network: "testnet", nativeAsset: "BNB" }),
+  });
+
+  function quoteDecimalsFor(chain, asset) {
+    const c = String(chain || "").toLowerCase();
+    const a = String(asset || "").toUpperCase();
+    if (c === "bsc" && (a === "USDT" || a === "USDC")) return 18;
+    if (a === "BNB" || a === "POL") return 18;
+    return Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, a) ? ASSET_DECIMALS[a] : null;
+  }
 
   const CHAIN_NETWORKS = Object.freeze({
     eth: Object.freeze(["mainnet", "sepolia"]),
@@ -104,8 +132,140 @@
   const DEC_RE = /^(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
   const NONNEG_INT_RE = /^(?:0|[1-9][0-9]{0,39})$/;
   const POSITIVE_INT_RE = /^[1-9][0-9]{0,39}$/;
+  const HEX64_RE = /^[0-9a-f]{64}$/;
+  const CHECK_LINE_HEX_RE = /^[0-9a-f]{16}$/;
+  const HANDOVER_POLL_MS_DEFAULT = 2500;
+  const HANDOVER_TERMINAL_STATES = new Set([
+    "verified",
+    "checked",
+    "finished",
+    "complete",
+    "done",
+    "cancelled",
+    "canceled",
+    "failed",
+    "error",
+    "stopped",
+    "declined",
+    "expired",
+    "timeout",
+  ]);
   // Strip ASCII C0/DEL, C1 controls, soft hyphen, Arabic letter mark, and all Unicode Format (\p{Cf}) chars.
   const UNSAFE_DISPLAY_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\p{Cf}]/gu;
+
+  /** Validate v1 handover capability metadata attached to an orderbook row. */
+  function validHandover(order) {
+    if (
+      order &&
+      typeof order === "object" &&
+      order.handover &&
+      typeof order.handover === "object" &&
+      !Array.isArray(order.handover) &&
+      order.handover.v === 1 &&
+      typeof order.handover.pub === "string" &&
+      HEX64_RE.test(order.handover.pub)
+    ) {
+      return { v: 1, pub: order.handover.pub };
+    }
+    return null;
+  }
+
+  /** Format a 16-hex check line into four crisp 4-hex groups (`xxxx xxxx xxxx xxxx`), or "" if invalid. */
+  function formatCheckLine(raw) {
+    if (typeof raw !== "string") return "";
+    const clean = raw.replace(/\s+/g, "").toLowerCase();
+    if (!CHECK_LINE_HEX_RE.test(clean)) return "";
+    return clean.match(/.{4}/g).join(" ");
+  }
+
+  /** Resolve canonical 64-hex offer_id for handover API calls (preferring event id over 32-hex d-tag). */
+  function resolveHandoverOfferId(order) {
+    if (!order || typeof order !== "object") return "";
+    for (const cand of [order.offer_id, order.id, order.order_id, order.d]) {
+      const s = safeText(cand || "", 64).toLowerCase();
+      if (HEX64_RE.test(s)) return s;
+    }
+    return safeText(order.offer_id || order.id || order.order_id || order.d || "", 64);
+  }
+
+  function isHandoverTerminal(session) {
+    if (!session || typeof session !== "object") return true;
+    if (session.verified === true) return true;
+    const st = String(session.state || "").toLowerCase().trim();
+    return HANDOVER_TERMINAL_STATES.has(st);
+  }
+
+  function handoverStateTone(session) {
+    if (!session || typeof session !== "object") return "cancelled";
+    if (session.verified === true) return "verified";
+    const st = String(session.state || "").toLowerCase().trim();
+    if (st === "verified" || st === "checked" || st === "finished" || st === "complete" || st === "done") return "verified";
+    if (st === "cancelled" || st === "canceled") return "cancelled";
+    if (st === "failed" || st === "error" || st === "stopped" || st === "declined" || st === "expired" || st === "timeout") return "failed";
+    return "active";
+  }
+
+  function handoverStepLabel(session) {
+    if (!session || typeof session !== "object") return "Handshake ended";
+    const custom = safeText(session.step_label || "", 120);
+    if (custom) return custom;
+    if (session.verified === true) return "Check line verified ✓";
+    const st = String(session.state || "").toLowerCase().trim();
+    const map = {
+      waiting: "Waiting for maker",
+      waiting_maker: "Waiting for maker",
+      await_maker: "Waiting for maker",
+      take_sent: "Waiting for maker",
+      open: "Waiting for maker",
+      verifying: "Verifying maker signature",
+      verifying_maker: "Verifying maker signature",
+      verifying_signature: "Verifying maker signature",
+      await_sig: "Verifying maker signature",
+      preparing: "Preparing swap file",
+      preparing_swap: "Preparing swap file",
+      await_prepare: "Preparing swap file",
+      exchanging: "Exchanging bundle",
+      exchanging_bundle: "Exchanging bundle",
+      bundle_sent: "Exchanging bundle",
+      await_checked: "Exchanging bundle",
+      verified: "Check line verified ✓",
+      checked: "Check line verified ✓",
+      finished: "Check line verified ✓",
+      complete: "Check line verified ✓",
+      done: "Check line verified ✓",
+      cancelled: "Cancelled",
+      canceled: "Cancelled",
+      failed: "Failed",
+      error: "Failed",
+      stopped: "Failed",
+      declined: "Failed",
+      expired: "Failed",
+      timeout: "Failed",
+    };
+    return Object.prototype.hasOwnProperty.call(map, st) ? map[st] : "Waiting for maker";
+  }
+
+  function normalizeHandoverSession(raw, prev) {
+    const s = raw && typeof raw === "object" ? raw : {};
+    const p = prev && typeof prev === "object" ? prev : {};
+    const chainRaw = safeText(s.chain_family || p.chain_family || "", 16).toLowerCase();
+    const chainFamily = chainRaw === "sol" || chainRaw === "solana" ? "sol" : "evm";
+    const checkRaw = typeof s.check_line === "string" ? s.check_line : typeof p.check_line === "string" ? p.check_line : "";
+    const checkFormatted = formatCheckLine(checkRaw);
+    const verified = s.verified === true || (s.verified === undefined && p.verified === true);
+    return {
+      offer_id: safeText(s.offer_id || p.offer_id || "", 64),
+      role: safeText(s.role || p.role || "alice", 16) || "alice",
+      chain_family: chainFamily,
+      state: safeText(s.state || p.state || "waiting_maker", 32) || "waiting_maker",
+      step_label: safeText(s.step_label || "", 120),
+      check_line: checkFormatted ? checkRaw.replace(/\s+/g, "").toLowerCase() : null,
+      verified: verified === true,
+      swap_id: safeText(s.swap_id || p.swap_id || "", 128) || null,
+      error: safeText(s.error || "", 240) || null,
+      updated_at: typeof s.updated_at === "number" && Number.isFinite(s.updated_at) ? s.updated_at : p.updated_at || null,
+    };
+  }
 
   /**
    * Sanitize untrusted text for safe textContent display using Unicode codepoint slicing.
@@ -550,6 +710,12 @@
     const getDefaultAddresses = typeof o.getDefaultAddresses === "function" ? o.getDefaultAddresses : () => ({});
     const toast = typeof o.toast === "function" ? o.toast : () => {};
     const clipboard = o.clipboard || (typeof navigator !== "undefined" && navigator.clipboard ? navigator.clipboard : null);
+    const handoverPollMs =
+      typeof o.handoverPollMs === "number" && Number.isFinite(o.handoverPollMs) && o.handoverPollMs >= 10
+        ? Math.floor(o.handoverPollMs)
+        : HANDOVER_POLL_MS_DEFAULT;
+    const setTimeoutFn = typeof o.setTimeoutFn === "function" ? o.setTimeoutFn : typeof setTimeout === "function" ? setTimeout : null;
+    const clearTimeoutFn = typeof o.clearTimeoutFn === "function" ? o.clearTimeoutFn : typeof clearTimeout === "function" ? clearTimeout : null;
 
     const state = {
       open: !root.hidden,
@@ -576,9 +742,18 @@
       formError: null,
       preview: null, // { data, requestOrder }
       posted: [], // session posted orders: [{ order_id, pub, status, side, chain, network, asset, noid_display, quote_display }]
+      handoverReview: null, // explicit pre-handshake terms confirmation state (never auto-starts!)
+      handoverSession: null, // live handover session DTO from /api/orderbook/handover/*
+      handoverContext: null, // { order, invite, noidDisplay, quoteDisplay, asset, chain } for manual fallback
+      handoverCancelling: false,
+      handoverPollError: null,
     };
 
     let refreshSeq = 0;
+    let reviewSeq = 0;
+    let handoverSeq = 0;
+    let handoverPollTimer = null;
+    let handoverPollErrors = 0;
 
     function rehydrateActiveOrder(active) {
       if (!active || typeof active !== "object" || active.expired === true) return;
@@ -719,6 +894,421 @@
         return r || { ok: true };
       } catch {
         state.error = "The offer could not be opened. Copy the invitation and paste it into New swap.";
+        render();
+        return { ok: false, error: state.error };
+      }
+    }
+
+    function stopHandoverPoll() {
+      if (handoverPollTimer !== null && clearTimeoutFn) {
+        clearTimeoutFn(handoverPollTimer);
+      }
+      handoverPollTimer = null;
+    }
+
+    function scheduleHandoverPoll(seq) {
+      stopHandoverPoll();
+      if (!setTimeoutFn || !state.open || seq !== handoverSeq) return;
+      if (!state.handoverSession || isHandoverTerminal(state.handoverSession)) return;
+      handoverPollTimer = setTimeoutFn(() => {
+        handoverPollTimer = null;
+        return pollHandoverStatus(seq);
+      }, handoverPollMs);
+    }
+
+    async function pollHandoverStatus(expectedSeq) {
+      const seq = expectedSeq === undefined ? handoverSeq : expectedSeq;
+      if (!state.open || seq !== handoverSeq || !state.handoverSession || isHandoverTerminal(state.handoverSession)) {
+        stopHandoverPoll();
+        return null;
+      }
+      const offerId = state.handoverSession.offer_id;
+      if (!offerId) {
+        stopHandoverPoll();
+        return null;
+      }
+      try {
+        const res = await apiRequest(`/api/orderbook/handover/status?offer_id=${encodeURIComponent(offerId)}`, {
+          method: "GET",
+        });
+        if (!state.open || seq !== handoverSeq || !state.handoverSession) {
+          stopHandoverPoll();
+          return null;
+        }
+        const list = Array.isArray(res && res.sessions) ? res.sessions : res && res.session ? [res.session] : [];
+        const matched =
+          list.find((s) => s && typeof s === "object" && safeText(s.offer_id || "", 64) === offerId) ||
+          (list.length === 1 && list[0] && typeof list[0] === "object" ? list[0] : null);
+        if (matched) {
+          state.handoverSession = normalizeHandoverSession(matched, state.handoverSession);
+        }
+        handoverPollErrors = 0;
+        state.handoverPollError = null;
+        render();
+        if (isHandoverTerminal(state.handoverSession)) {
+          stopHandoverPoll();
+        } else {
+          scheduleHandoverPoll(seq);
+        }
+        return state.handoverSession;
+      } catch (e) {
+        if (!state.open || seq !== handoverSeq || !state.handoverSession) {
+          stopHandoverPoll();
+          return null;
+        }
+        handoverPollErrors += 1;
+        state.handoverPollError = safeText((e && e.message) || "Could not refresh handshake status.", 240);
+        render();
+        if (handoverPollErrors >= 5) {
+          stopHandoverPoll();
+        } else {
+          scheduleHandoverPoll(seq);
+        }
+        return null;
+      }
+    }
+
+    /**
+     * Open the explicit pre-handshake terms review panel (#ob-handover-review).
+     * Never sends POST /api/orderbook/handover/take until the user clicks "Confirm & Start Handshake".
+     */
+    async function openHandoverReview(order, inviteCode) {
+      if (!order || order.side === "sell-noid" || (order.side && order.side !== "buy-noid")) {
+        state.error = "Direct one-click take is only available for Sell NOID offers (maker buying NOID). Copy the invitation or start a new swap for a Buy NOID offer.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      const chain = safeText(order.chain || "", 16).toLowerCase();
+      if (chain === "btc") {
+        state.error = "Automatic encrypted handover is not available for Bitcoin offers.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      const cap = validHandover(order);
+      const code = safeText(inviteCode, 2048);
+      if (!cap || !code) {
+        return takeOffer(order, inviteCode);
+      }
+
+      const seq = ++reviewSeq;
+      const orderIsSol = chain === "sol";
+      const orderNetwork = safeText(order.network || "", 24).toLowerCase();
+      const asset = safeText(order.asset || "", 16).toUpperCase();
+      const quoteDecimals = quoteDecimalsFor(chain, asset);
+      const noidDisplay =
+        order.noid_display || order.noid_amount
+          ? safeText(order.noid_display || order.noid_amount, 48)
+          : order.noid_micro !== undefined && order.noid_micro !== null
+            ? formatBaseUnits(String(order.noid_micro), ASSET_DECIMALS.NOID)
+            : "—";
+      const quoteDisplay =
+        order.quote_display || order.quote_amount
+          ? safeText(order.quote_display || order.quote_amount, 48)
+          : order.quote_units !== undefined && order.quote_units !== null && quoteDecimals !== null
+            ? formatBaseUnits(String(order.quote_units), quoteDecimals)
+            : "—";
+      const network = safeText(order.network || "", 24);
+      const orderMakerNoid = safeText(order.maker_noid || "", 96);
+      const orderMakerQuote = safeText(order.maker_quote_addr || "", 96);
+      const fallbackContract = safeText(order.contract || order.program || "", 96);
+
+      const rev = {
+        seq,
+        order,
+        orderIsSol,
+        solPayout: "",
+        offerId: resolveHandoverOfferId(order),
+        invite: code,
+        handover: cap,
+        chain,
+        network,
+        asset,
+        noidDisplay,
+        quoteDisplay,
+        bobNoid: orderMakerNoid,
+        bobSender: orderMakerQuote,
+        programOrContract: fallbackContract,
+        programLabel: orderIsSol ? "Verified program" : "Verified contract",
+        freezeWarning: Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, asset) ? ISSUER_FREEZE_DETAIL[asset] : null,
+        verified: false,
+        mainnetBlocked: false,
+        loading: Boolean(fetchFn),
+        busy: false,
+        parseError: null,
+        mismatch: null,
+        submitError: null,
+      };
+      state.error = null;
+      state.handoverReview = rev;
+      render();
+
+      if (!fetchFn) {
+        rev.verified = false;
+        rev.parseError = "Invitation could not be verified by the server — use manual file mode.";
+        render();
+        return { ok: false, error: rev.parseError, review: rev };
+      }
+
+      try {
+        const res = await apiRequest("/api/invitation/parse", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code }),
+        });
+        if (!state.open || seq !== reviewSeq || !state.handoverReview) return { ok: false, stale: true };
+        if (!res || res.ok === false) {
+          rev.loading = false;
+          rev.verified = false;
+          rev.parseError = safeText((res && res.error) || "Invitation code could not be verified.", 240);
+          render();
+          return { ok: false, error: rev.parseError };
+        }
+        const f = res.fields && typeof res.fields === "object" ? res.fields : {};
+        const invObj = res.invite && typeof res.invite === "object" ? res.invite : {};
+        if (res.chain === "bitcoin" || f.v === 4) {
+          rev.loading = false;
+          rev.verified = false;
+          rev.mismatch = "Bitcoin invitations do not support automatic encrypted handover.";
+          render();
+          return { ok: false, error: rev.mismatch };
+        }
+        const inviteIsSol = res.chain === "solana" || f.v === 3;
+        if (orderIsSol !== inviteIsSol) {
+          rev.mismatch = "Invitation chain does not match this offer listing — refusing automatic handshake.";
+        }
+        const isSol = inviteIsSol;
+        let parsedNoidStr = "";
+        let parsedQuoteStr = "";
+        let parsedAsset = "";
+        if (isSol) {
+          rev.chain = "sol";
+          rev.programLabel = "Verified program";
+          rev.bobNoid = safeText(f.bob_noid || invObj.bob_noid || rev.bobNoid, 96);
+          rev.bobSender = safeText(f.bob_sol || invObj.bob_sol || rev.bobSender, 96);
+          rev.programOrContract = safeText(f.program || f.program_id || invObj.program || rev.programOrContract, 96);
+          parsedNoidStr = safeText(f.noid_amount || f.noidAmount || "", 48);
+          parsedQuoteStr = safeText(f.sol_amount || f.solAmount || "", 48);
+          parsedAsset = safeText(res.asset || f.asset || "", 16).toUpperCase();
+          if (parsedNoidStr) rev.noidDisplay = parsedNoidStr;
+          if (parsedQuoteStr) rev.quoteDisplay = parsedQuoteStr;
+          if (parsedAsset) rev.asset = parsedAsset;
+          const parsedSolNet = safeText(res.network || f.network || "", 24).toLowerCase();
+          if (parsedSolNet) rev.network = parsedSolNet;
+          if (!rev.mismatch && (!parsedSolNet || !orderNetwork || parsedSolNet !== orderNetwork)) {
+            rev.parseError = "Invitation network does not match this offer listing — refusing automatic handshake.";
+          }
+          rev.freezeWarning =
+            safeText(res.freezeWarning || f.freeze_warning || "", 240) ||
+            (Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, rev.asset) ? ISSUER_FREEZE_DETAIL[rev.asset] : null);
+          rev.mainnetBlocked = res.mainnetBlocked === true;
+        } else {
+          const prof = safeText(f.profile || "", 32).toLowerCase();
+          const evmSpec = Object.prototype.hasOwnProperty.call(EVM_PROFILE_TO_CHAIN_NET, prof)
+            ? EVM_PROFILE_TO_CHAIN_NET[prof]
+            : null;
+          if (evmSpec) {
+            rev.chain = evmSpec.chain;
+            rev.network = evmSpec.network;
+          }
+          rev.programLabel = "Verified contract";
+          rev.bobNoid = safeText(f.bob_noid || rev.bobNoid, 96);
+          rev.bobSender = safeText(f.bob_eth || rev.bobSender, 96);
+          rev.programOrContract = safeText(f.contract || rev.programOrContract, 96);
+          parsedNoidStr = safeText(f.noid_amount || "", 48);
+          parsedQuoteStr = safeText(f.token_amount || f.eth_amount || "", 48);
+          parsedAsset = safeText(f.eth_asset || "", 16).toUpperCase() || (evmSpec ? evmSpec.nativeAsset : "");
+          if (parsedNoidStr) rev.noidDisplay = parsedNoidStr;
+          if (parsedQuoteStr) rev.quoteDisplay = parsedQuoteStr;
+          if (parsedAsset) rev.asset = parsedAsset;
+          if (!rev.mismatch) {
+            if (!evmSpec) {
+              rev.parseError = "Invitation network profile is unsupported or unrecognized — refusing automatic handshake.";
+            } else if (!chain || evmSpec.chain !== chain) {
+              rev.parseError = "Invitation chain does not match this offer listing — refusing automatic handshake.";
+            } else if (!orderNetwork || evmSpec.network !== orderNetwork) {
+              rev.parseError = "Invitation network does not match this offer listing — refusing automatic handshake.";
+            }
+          }
+          rev.freezeWarning = Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, rev.asset)
+            ? ISSUER_FREEZE_DETAIL[rev.asset]
+            : null;
+          rev.mainnetBlocked = false;
+        }
+        const noidMismatch = Boolean(orderMakerNoid && rev.bobNoid && orderMakerNoid !== rev.bobNoid);
+        const senderMismatch = Boolean(
+          orderMakerQuote &&
+            rev.bobSender &&
+            (isSol ? orderMakerQuote !== rev.bobSender : orderMakerQuote.toLowerCase() !== rev.bobSender.toLowerCase()),
+        );
+        const assetMismatch = Boolean(asset && parsedAsset && asset !== parsedAsset);
+        let amountMismatch = false;
+        const parsedQuoteDecimals = quoteDecimalsFor(rev.chain, parsedAsset || asset);
+        if (parsedNoidStr && order.noid_micro !== undefined && order.noid_micro !== null && POSITIVE_INT_RE.test(String(order.noid_micro).trim())) {
+          const pn = decimalToBaseUnits(parsedNoidStr, ASSET_DECIMALS.NOID);
+          if (!pn.ok || pn.units !== String(order.noid_micro).trim()) amountMismatch = true;
+        }
+        if (parsedQuoteStr && !assetMismatch && parsedQuoteDecimals !== null && order.quote_units !== undefined && order.quote_units !== null && POSITIVE_INT_RE.test(String(order.quote_units).trim())) {
+          const pq = decimalToBaseUnits(parsedQuoteStr, parsedQuoteDecimals);
+          if (!pq.ok || pq.units !== String(order.quote_units).trim()) amountMismatch = true;
+        }
+        if (!rev.mismatch && !rev.parseError && (noidMismatch || senderMismatch)) {
+          rev.mismatch = "Invitation counterparty address does not match this offer listing — refusing automatic handshake.";
+        } else if (!rev.mismatch && !rev.parseError && (assetMismatch || amountMismatch)) {
+          rev.mismatch = "Invitation amounts or asset do not match this offer listing — refusing automatic handshake.";
+        }
+        rev.verified = !rev.parseError && !rev.mismatch;
+        rev.loading = false;
+        render();
+        return { ok: rev.verified && !rev.mainnetBlocked, review: rev };
+      } catch (e) {
+        if (!state.open || seq !== reviewSeq || !state.handoverReview) return { ok: false, stale: true };
+        const status = e && typeof e.status === "number" ? e.status : 0;
+        rev.loading = false;
+        rev.verified = false;
+        if (status === 404 || status === 405) {
+          rev.parseError = "Invitation could not be verified by the server — use manual file mode.";
+          render();
+          return { ok: false, error: rev.parseError, review: rev };
+        }
+        rev.parseError = safeText((e && e.message) || "Invitation code could not be verified.", 240);
+        render();
+        return { ok: false, error: rev.parseError };
+      }
+    }
+
+    async function confirmHandoverTake() {
+      const rev = state.handoverReview;
+      if (!rev || rev.busy || rev.loading || !rev.verified || rev.parseError || rev.mismatch || rev.mainnetBlocked) {
+        return { ok: false, error: (rev && (rev.mismatch || rev.parseError)) || "Review terms before starting handshake." };
+      }
+      if (!rev.order || rev.order.side === "sell-noid" || (rev.order.side && rev.order.side !== "buy-noid")) {
+        rev.submitError = "Direct one-click take is only available for Sell NOID offers (maker buying NOID).";
+        render();
+        return { ok: false, error: rev.submitError };
+      }
+      const cap = validHandover(rev.order);
+      if (!cap) {
+        rev.submitError = "Offer does not advertise a valid v1 handover key.";
+        render();
+        return { ok: false, error: rev.submitError };
+      }
+      if (rev.orderIsSol) {
+        const solInpEl = root && typeof root.querySelector === "function" ? root.querySelector("#ob-handover-sol-payout") : null;
+        if (solInpEl && typeof solInpEl.value === "string") {
+          rev.solPayout = solInpEl.value;
+        }
+      }
+      const solPayout = rev.orderIsSol && rev.chain === "sol" ? safeText(rev.solPayout || "", 128).trim() : "";
+      rev.busy = true;
+      rev.submitError = null;
+      render();
+      try {
+        const res = await apiRequest("/api/orderbook/handover/take", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            offer_id: rev.offerId,
+            invite: rev.invite,
+            chain: rev.chain,
+            asset: rev.asset,
+            handover_pub: cap.pub,
+            handover_v: 1,
+            role: "alice",
+            ...(solPayout ? { sol_payout: solPayout } : {}),
+          }),
+        });
+        const rawSession = res && res.session && typeof res.session === "object" ? res.session : {};
+        stopHandoverPoll();
+        const seq = ++handoverSeq;
+        handoverPollErrors = 0;
+        state.handoverPollError = null;
+        state.handoverCancelling = false;
+        state.handoverContext = {
+          order: rev.order,
+          invite: rev.invite,
+          noidDisplay: rev.noidDisplay,
+          quoteDisplay: rev.quoteDisplay,
+          asset: rev.asset,
+          chain: rev.chain,
+        };
+        state.handoverSession = normalizeHandoverSession(
+          {
+            offer_id: rev.offerId,
+            role: "alice",
+            chain_family: rev.chain === "sol" ? "sol" : "evm",
+            state: "waiting_maker",
+            ...rawSession,
+          },
+          null,
+        );
+        state.handoverReview = null;
+        render();
+        if (!isHandoverTerminal(state.handoverSession)) {
+          scheduleHandoverPoll(seq);
+        }
+        return { ok: true, session: state.handoverSession };
+      } catch (e) {
+        const msg = safeText((e && e.message) || "Could not start automatic handshake.", 240);
+        rev.busy = false;
+        rev.submitError = msg;
+        render();
+        return { ok: false, error: msg };
+      }
+    }
+
+    async function cancelHandover() {
+      const session = state.handoverSession;
+      if (!session || !session.offer_id || state.handoverCancelling) {
+        stopHandoverPoll();
+        return { ok: false, error: "No active handshake session." };
+      }
+      stopHandoverPoll();
+      handoverSeq += 1;
+      state.handoverCancelling = true;
+      state.handoverPollError = null;
+      render();
+      try {
+        const res = await apiRequest("/api/orderbook/handover/cancel", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ offer_id: session.offer_id }),
+        });
+        const nextRaw =
+          res && res.session && typeof res.session === "object"
+            ? res.session
+            : { ...session, state: "cancelled", step_label: "Cancelled", verified: false };
+        state.handoverSession = normalizeHandoverSession(nextRaw, session);
+        stopHandoverPoll();
+        return { ok: true, session: state.handoverSession };
+      } catch (e) {
+        const msg = safeText((e && e.message) || "Could not cancel handshake.", 240);
+        state.handoverPollError = msg;
+        return { ok: false, error: msg };
+      } finally {
+        state.handoverCancelling = false;
+        stopHandoverPoll();
+        render();
+      }
+    }
+
+    async function openHandoverSwap() {
+      const session = state.handoverSession;
+      if (!session || !session.swap_id) return { ok: false, error: "Swap ID is not ready yet." };
+      stopHandoverPoll();
+      if (typeof o.onOpenSwap !== "function") {
+        state.noticeMsg = `Swap ${safeText(session.swap_id, 64)} is ready in Your swaps.`;
+        render();
+        return { ok: false, error: state.noticeMsg };
+      }
+      try {
+        const r = await o.onOpenSwap(session.swap_id, session.chain_family);
+        if (r && r.ok === false) {
+          state.error = safeText(r.error || "Could not open the swap.", 240);
+          render();
+        }
+        return r || { ok: true };
+      } catch {
+        state.error = "Could not open the swap.";
         render();
         return { ok: false, error: state.error };
       }
@@ -1078,6 +1668,10 @@
     }
 
     function close() {
+      stopHandoverPoll();
+      handoverSeq += 1;
+      reviewSeq += 1;
+      state.handoverReview = null;
       state.open = false;
       root.hidden = true;
       clearNode(root);
@@ -1489,6 +2083,8 @@
           ? { ...order, side: expectedSide }
           : order;
       const canTakeBtc = buildBtcHandoffPayload(rowOrder) !== null;
+      const handoverCap = validHandover(rowOrder);
+      const showHandoverBadge = isBuy && chain.toLowerCase() !== "btc" && !isBtcRow(rowOrder) && Boolean(handoverCap);
 
       // Test networks are hidden in the release: the row names the chain and the coin only ("Ethereum · USDC").
       const pairParts = [chain ? (CHAIN_LABELS[chain] || chain) : null, testNetworksHidden() ? null : network || null, asset || null]
@@ -1502,6 +2098,13 @@
           "div",
           { class: "ob-cell-pair" },
           el("span", { class: `ob-badge asset-${assetClass(asset)}`, text: pairParts || "—" }),
+          showHandoverBadge
+            ? el("span", {
+                class: "ob-badge handover",
+                text: "Auto-handover",
+                title: "Supports automatic encrypted file handover over fixed relays",
+              })
+            : null,
           freezeNotice ? el("span", { class: "ob-freeze-chip", text: freezeNotice, title: ISSUER_FREEZE_DETAIL[asset] }) : null,
           order.off_market === true ? el("span", { class: "ob-badge warn", text: "Off-market" }) : null,
           order.partial_fill === true ? el("span", { class: "ob-badge", text: "Partial" }) : null,
@@ -1537,7 +2140,7 @@
               type: "button",
               class: "btn primary sm ob-take-cta",
               dataset: { obAction: "take-offer" },
-              onclick: () => takeOffer(rowOrder, inviteCode),
+              onclick: () => (handoverCap ? openHandoverReview(rowOrder, inviteCode) : takeOffer(rowOrder, inviteCode)),
             },
             takeLabel,
           ),
@@ -2049,6 +2652,329 @@
       );
     }
 
+    function renderGroupedAddr(rawAddr) {
+      const s = safeText(rawAddr, 128);
+      if (!s) return el("span", { text: "—" });
+      const groups = s.match(/.{1,4}/g) || [s];
+      return el(
+        "span",
+        { class: "ob-addr-grouped", title: s },
+        groups.map((g) => el("span", { class: "ob-addr-g", text: g })),
+      );
+    }
+
+    function renderHandoverReview() {
+      const rev = state.handoverReview;
+      if (!rev) return null;
+      const chainLabel = CHAIN_LABELS[rev.chain] || rev.chain || "—";
+      const netPart = testNetworksHidden() ? null : rev.network || null;
+      const chainText = [chainLabel, netPart, rev.asset || null].filter(Boolean).join(" · ");
+      const assetCls = assetClass(rev.asset);
+      const isSol = rev.chain === "sol";
+      const confirmBlocked =
+        rev.loading || rev.busy || !rev.verified || Boolean(rev.parseError) || Boolean(rev.mismatch) || rev.mainnetBlocked === true;
+
+      const kvRows = [
+        el(
+          "div",
+          {},
+          el("dt", { text: "Chain & asset" }),
+          el(
+            "dd",
+            {},
+            el("span", { class: `ob-badge asset-${assetCls}`, text: chainText }),
+            rev.verified
+              ? el("span", {
+                  class: "ob-badge live",
+                  text: isSol ? "Verified program" : "Verified contract",
+                })
+              : null,
+          ),
+        ),
+        el(
+          "div",
+          {},
+          el("dt", { text: isSol ? "Verified program" : "Verified contract" }),
+          el(
+            "dd",
+            {},
+            rev.programOrContract
+              ? renderGroupedAddr(rev.programOrContract)
+              : el("span", { text: rev.loading ? "Verifying invitation…" : "Verified by swap engine on start" }),
+          ),
+        ),
+        el(
+          "div",
+          {},
+          el("dt", { text: "Counterparty Parano1d (bob_noid)" }),
+          el("dd", {}, renderGroupedAddr(rev.bobNoid)),
+        ),
+        el(
+          "div",
+          {},
+          el("dt", { text: isSol ? "Counterparty Solana (bob_sender)" : `Counterparty ${CHAIN_LABELS[rev.chain] || "EVM"} (bob_sender)` }),
+          el("dd", {}, renderGroupedAddr(rev.bobSender)),
+        ),
+      ];
+
+      let solPayoutField = null;
+      if (rev.orderIsSol) {
+        const solInp = el("input", {
+          id: "ob-handover-sol-payout",
+          type: "text",
+          class: "ob-handover-input",
+          value: rev.solPayout || "",
+          placeholder: "Your Solana payout address (Base58)",
+          autocomplete: "off",
+          spellcheck: "false",
+          disabled: rev.busy ? true : null,
+        });
+        solInp.value = rev.solPayout || "";
+        const syncSolPayout = () => {
+          rev.solPayout = solInp.value;
+        };
+        solInp.addEventListener("input", syncSolPayout);
+        solInp.addEventListener("change", syncSolPayout);
+        solPayoutField = el(
+          "div",
+          { class: "ob-field ob-handover-payout-field" },
+          el("label", { for: "ob-handover-sol-payout", text: "Solana payout address (optional)" }),
+          solInp,
+          el("span", {
+            class: "ob-field-hint",
+            text: "Where your SOL/USDC will be received (saved in Settings or entered here).",
+          }),
+        );
+      }
+
+      return el(
+        "section",
+        {
+          id: "ob-handover-review",
+          class: "ob-handover-review",
+          role: "region",
+          "aria-label": "Confirm Automatic Handshake",
+        },
+        el(
+          "div",
+          { class: "ob-handover-head" },
+          el("h3", { text: "Confirm Automatic Handshake" }),
+          el("span", { class: "ob-badge handover", text: "Auto-handover" }),
+        ),
+        el(
+          "p",
+          { class: "ob-handover-direction" },
+          "You sell ",
+          el("strong", { class: "ob-cell-mono" }, rev.noidDisplay, " ", coinMark("noid"), el("span", { class: "ob-c-noid", text: "NOID" })),
+          " → You receive ",
+          el("strong", { class: "ob-cell-mono" }, rev.quoteDisplay, " ", coinMark(assetCls), el("span", { class: `ob-c-${assetCls}`, text: rev.asset || "" })),
+        ),
+        el("dl", { class: "ob-preview-kv" }, kvRows),
+        solPayoutField,
+        rev.freezeWarning ? el("p", { class: "ob-notice", role: "note", text: rev.freezeWarning }) : null,
+        el("p", {
+          class: "ob-handover-note",
+          text: "Encrypted handshake exchanges swap files automatically over fixed relays — no coins move until you approve.",
+        }),
+        rev.mainnetBlocked
+          ? el("p", {
+              class: "ob-alert",
+              role: "alert",
+              text: "Solana Mainnet is blocked in this build until a program ID is pinned.",
+            })
+          : null,
+        rev.parseError ? el("p", { class: "ob-alert", role: "alert", text: rev.parseError }) : null,
+        rev.mismatch ? el("p", { class: "ob-alert", role: "alert", text: rev.mismatch }) : null,
+        rev.submitError ? el("p", { class: "ob-alert", role: "alert", text: rev.submitError }) : null,
+        el(
+          "div",
+          { class: "ob-form-actions" },
+          el(
+            "button",
+            {
+              id: "ob-handover-confirm-btn",
+              type: "button",
+              class: "btn primary sm",
+              disabled: confirmBlocked ? true : null,
+              onclick: () => confirmHandoverTake(),
+            },
+            rev.busy ? "Starting handshake…" : rev.loading ? "Verifying invite…" : "Confirm & Start Handshake",
+          ),
+          el(
+            "button",
+            {
+              id: "ob-handover-manual-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: rev.busy ? true : null,
+              onclick: () => {
+                const targetOrder = rev.order;
+                const targetInvite = rev.invite;
+                reviewSeq += 1;
+                state.handoverReview = null;
+                render();
+                return takeOffer(targetOrder, targetInvite);
+              },
+            },
+            "Use manual file mode instead",
+          ),
+          el(
+            "button",
+            {
+              id: "ob-handover-review-cancel-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: rev.busy ? true : null,
+              onclick: () => {
+                reviewSeq += 1;
+                state.handoverReview = null;
+                render();
+              },
+            },
+            "Cancel",
+          ),
+        ),
+      );
+    }
+
+    function renderHandoverCard() {
+      const session = state.handoverSession;
+      if (!session) return null;
+      const tone = handoverStateTone(session);
+      const terminal = isHandoverTerminal(session);
+      const stepText = handoverStepLabel(session);
+      const groupedCheckLine = session.verified === true && session.check_line ? formatCheckLine(session.check_line) : "";
+      const ctx = state.handoverContext;
+      const badgeCls =
+        tone === "verified" ? "live" : tone === "failed" ? "danger" : tone === "cancelled" ? "dry-run" : "handover";
+      const badgeText =
+        tone === "verified"
+          ? "Check line verified ✓"
+          : tone === "failed"
+            ? "Failed"
+            : tone === "cancelled"
+              ? "Cancelled"
+              : "In progress";
+      const cardCls = `ob-handover-card is-${tone}`;
+
+      const actions = [];
+      if (session.verified === true && session.swap_id) {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-open-swap-btn",
+              type: "button",
+              class: "btn primary sm",
+              onclick: () => openHandoverSwap(),
+            },
+            "Open swap →",
+          ),
+        );
+      }
+      if (!terminal) {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-cancel-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: state.handoverCancelling ? true : null,
+              onclick: () => cancelHandover(),
+            },
+            state.handoverCancelling ? "Cancelling…" : "Cancel handshake",
+          ),
+        );
+      }
+      if (terminal && tone !== "verified" && ctx && ctx.order && ctx.invite && typeof o.onTakeOffer === "function") {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-fallback-manual-btn",
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => {
+                const targetOrder = ctx.order;
+                const targetInvite = ctx.invite;
+                stopHandoverPoll();
+                state.handoverSession = null;
+                state.handoverContext = null;
+                render();
+                return takeOffer(targetOrder, targetInvite);
+              },
+            },
+            "Use manual file mode instead",
+          ),
+        );
+      }
+      if (terminal) {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-dismiss-btn",
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => {
+                stopHandoverPoll();
+                state.handoverSession = null;
+                state.handoverContext = null;
+                state.handoverPollError = null;
+                render();
+              },
+            },
+            "Dismiss",
+          ),
+        );
+      }
+
+      return el(
+        "section",
+        {
+          id: "ob-handover-card",
+          class: cardCls,
+          role: "region",
+          "aria-label": "Automatic handshake progress",
+        },
+        el(
+          "div",
+          { class: "ob-handover-head" },
+          el("h3", { text: "Automatic Handshake" }),
+          el("span", { class: `ob-badge ${badgeCls}`, text: badgeText }),
+          ctx && ctx.noidDisplay && ctx.quoteDisplay && ctx.asset
+            ? el("span", {
+                class: "ob-handover-pair",
+                text: `${ctx.noidDisplay} NOID → ${ctx.quoteDisplay} ${ctx.asset}`,
+              })
+            : null,
+        ),
+        el("p", { id: "ob-handover-state", class: "ob-handover-step", role: "status", text: stepText }),
+        groupedCheckLine
+          ? el(
+              "div",
+              { class: "ob-handover-verified-box", role: "status" },
+              el("span", { class: "ob-handover-checkline-label", text: "Verified 16-digit Check Line" }),
+              el("code", { id: "ob-handover-checkline", class: "ob-handover-checkline", text: groupedCheckLine }),
+              el("span", {
+                class: "ob-handover-checkline-sub",
+                text: "Cryptographically matched against the maker's signed swap terms.",
+              }),
+            )
+          : null,
+        session.error ? el("p", { class: "ob-alert", role: "alert", text: session.error }) : null,
+        state.handoverPollError ? el("p", { class: "ob-notice", role: "note", text: state.handoverPollError }) : null,
+        actions.length > 0 ? el("div", { class: "ob-form-actions" }, actions) : null,
+        !terminal
+          ? el("p", {
+              class: "ob-handover-note",
+              text: "Cancelling stops only file exchange; any swap already started stays safe.",
+            })
+          : null,
+      );
+    }
+
     function render() {
       syncToggleButton();
       if (!state.open) return;
@@ -2136,6 +3062,8 @@
         state.error ? el("p", { id: "ob-error", class: "ob-alert", role: "alert", text: state.error }) : null,
         state.statusMsg ? el("p", { id: "ob-status", class: "ob-status-ok", role: "status", text: state.statusMsg }) : null,
         state.noticeMsg ? el("p", { id: "ob-notice", class: "ob-notice", role: "note", text: state.noticeMsg }) : null,
+        renderHandoverReview(),
+        renderHandoverCard(),
         renderSummaryStrip(snap),
         warningsBox,
         renderPostDrawer(),
@@ -2170,6 +3098,12 @@
       withdrawOrder,
       takeBtcQuote,
       takeOffer,
+      openHandoverReview,
+      confirmHandoverTake,
+      cancelHandover,
+      pollHandoverStatus,
+      stopHandoverPoll,
+      openHandoverSwap,
       postViaSwap,
     };
   }
@@ -2189,6 +3123,7 @@
       coinGlyph: H.coinGlyph, // the page's coin marks; without them the screen reads as before
       onTakeOffer: typeof H.onTakeOffer === "function" ? H.onTakeOffer : undefined, // set only in the program, where New swap exists
       onPostOffer: typeof H.onPostOffer === "function" ? H.onPostOffer : undefined, // set only in the program: an offer is posted from a prepared swap
+      onOpenSwap: typeof H.onOpenSwap === "function" ? H.onOpenSwap : undefined, // opens EVM or Solana swap after automatic handover completes
       getToken: () => (H.state && H.state.token ? String(H.state.token) : ""),
       getDefaultAddresses: () => {
         const out = {};
@@ -2209,6 +3144,9 @@
     NETWORK_ASSETS,
     ISSUER_FREEZE_LABEL,
     safeText,
+    validHandover,
+    formatCheckLine,
+    resolveHandoverOfferId,
     formatBaseUnits,
     decimalToBaseUnits,
     formatExpiry,

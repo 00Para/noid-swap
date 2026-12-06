@@ -77,6 +77,11 @@ function isAllZero32(buf) {
 const ORDERBOOK_KIND = 32871;
 const ORDERBOOK_TAG = "no1d-swap-orderbook-v2";
 const LEGACY_BOARD_TAG = "no1d-swap-web-v1";
+const HANDOVER_CAP_KIND = 32872;
+const HANDOVER_CAP_TAG = "no1d-swap-handover-v1";
+const HANDOVER_CAP_VERSION = "1";
+const HANDOVER_CAP_POW_BITS = 16;
+const HANDOVER_CAP_MAX_MAP = 2000;
 const DELETE_KIND = 5;
 const MIN_POW_BITS = 18;
 const LEGACY_MIN_POW_BITS = 16;
@@ -562,6 +567,35 @@ const LEGACY_STATUS_ALLOWED_TAG_SET = new Set([
   "expiration",
   "status",
   "nonce",
+]);
+
+const HANDOVER_CAP_STATUSES = Object.freeze(["open", "closed"]);
+const HANDOVER_CAP_REQUIRED_TAGS = Object.freeze([
+  "d",
+  "t",
+  "e",
+  "hpub",
+  "hv",
+  "status",
+  "expiration",
+]);
+const HANDOVER_CAP_ALLOWED_TAG_SET = new Set([
+  ...HANDOVER_CAP_REQUIRED_TAGS,
+  "nonce",
+]);
+const HANDOVER_CAP_BUILD_KEYS = new Set([
+  "privkeyHex",
+  "secret",
+  "d",
+  "offerId",
+  "hpub",
+  "status",
+  "expiration",
+  "expiresAt",
+  "expirySeconds",
+  "nowSec",
+  "now",
+  "powBits",
 ]);
 
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
@@ -1853,6 +1887,150 @@ async function buildOrderEventAsync(params, opts = {}) {
 }
 
 /**
+ * Check whether `hex` is a valid BIP-340 x-only secp256k1 public key (64 lower-case hex,
+ * 0 < x < p, and x^3 + 7 is a quadratic residue mod p).
+ */
+function isValidXOnlyPubkey(hex) {
+  if (!note.isHex64(hex)) return false;
+  return btcInv.validateCompressedPubkey("02" + hex, { requireCanonicalLowerHex: true }).ok === true;
+}
+
+function buildHandoverCapTemplate(params) {
+  if (!isPlainObject(params)) {
+    failErr(400, "Handover capability parameters must be a plain object.", "INVALID_PARAMS");
+  }
+  if (Object.getOwnPropertySymbols(params).length > 0) {
+    failErr(400, "Handover capability parameters must not contain symbol keys.", "UNKNOWN_KEY");
+  }
+  for (const k of Object.getOwnPropertyNames(params)) {
+    if (FORBIDDEN_PROTO_KEY_SET.has(k)) {
+      failErr(400, `Forbidden key "${k}".`, "PROTOTYPE_POLLUTION");
+    }
+    if (!HANDOVER_CAP_BUILD_KEYS.has(k)) {
+      failErr(400, `Unexpected handover capability parameter "${k}".`, "UNKNOWN_KEY");
+    }
+  }
+  const hasPriv = params.privkeyHex !== undefined && params.privkeyHex !== null;
+  const hasSec = params.secret !== undefined && params.secret !== null;
+  if (!hasPriv && !hasSec) {
+    failErr(400, "privkeyHex (or secret) is required.", "INVALID_KEY");
+  }
+  let secretBuf;
+  try {
+    secretBuf = note.secretBytes(hasPriv ? params.privkeyHex : params.secret);
+    if (hasPriv && hasSec) {
+      const otherBuf = note.secretBytes(params.secret);
+      try {
+        if (!crypto.timingSafeEqual(secretBuf, otherBuf)) {
+          failErr(400, "privkeyHex and secret do not match.", "INVALID_KEY");
+        }
+      } finally {
+        otherBuf.fill(0);
+      }
+    }
+  } catch (e) {
+    if (secretBuf) secretBuf.fill(0);
+    if (e instanceof OrderbookError) throw e;
+    failErr(400, "Invalid signing key for handover capability note.", "INVALID_KEY");
+  }
+
+  try {
+    const d = params.d;
+    if (typeof d !== "string" || !HEX32_RE.test(d)) {
+      failErr(400, "d must be 32 lower-case hex characters.", "INVALID_D");
+    }
+    const offerId = params.offerId;
+    if (!note.isHex64(offerId)) {
+      failErr(400, "offerId must be 64 lower-case hex characters.", "INVALID_OFFER_ID");
+    }
+    const hpub = params.hpub;
+    if (!isValidXOnlyPubkey(hpub)) {
+      failErr(400, "hpub must be a valid 64 lower-case hex x-only secp256k1 public key.", "INVALID_HPUB");
+    }
+    const status = params.status === undefined ? "open" : params.status;
+    if (typeof status !== "string" || !HANDOVER_CAP_STATUSES.includes(status)) {
+      failErr(400, 'status must be "open" or "closed".', "INVALID_STATUS");
+    }
+    const ts = resolveNow(params.nowSec !== undefined ? params.nowSec : params.now);
+    let exp;
+    if (params.expiration !== undefined) {
+      exp = params.expiration;
+    } else if (params.expiresAt !== undefined) {
+      exp = params.expiresAt;
+    } else if (params.expirySeconds !== undefined) {
+      if (!Number.isSafeInteger(params.expirySeconds) || params.expirySeconds <= 0 || params.expirySeconds > MAX_EXPIRY_S) {
+        failErr(400, `expirySeconds must be between 1 and ${MAX_EXPIRY_S}.`, "INVALID_EXPIRY");
+      }
+      exp = ts + params.expirySeconds;
+    } else {
+      exp = ts + MAX_EXPIRY_S;
+    }
+    if (!(Number.isSafeInteger(exp) && exp > ts && exp <= ts + MAX_EXPIRY_S)) {
+      failErr(400, `expiration must be in (nowSec, nowSec + ${MAX_EXPIRY_S}].`, "INVALID_EXPIRY");
+    }
+    const powBits = params.powBits === undefined ? HANDOVER_CAP_POW_BITS : params.powBits;
+    if (!Number.isInteger(powBits) || powBits < 0 || powBits > 40) {
+      failErr(400, "powBits must be an integer between 0 and 40.", "INVALID_POW");
+    }
+    const tags = [
+      ["d", d],
+      ["t", HANDOVER_CAP_TAG],
+      ["e", offerId],
+      ["hpub", hpub],
+      ["hv", HANDOVER_CAP_VERSION],
+      ["status", status],
+      ["expiration", String(exp)],
+    ];
+    return {
+      secretBuf,
+      pub: note.getPublicKey(secretBuf),
+      powBits,
+      template: { kind: HANDOVER_CAP_KIND, created_at: ts, tags, content: "" },
+    };
+  } catch (e) {
+    secretBuf.fill(0);
+    throw e;
+  }
+}
+
+/**
+ * Synchronously build, mine (NIP-13), and sign a companion handover capability note
+ * (`kind: 32872`, `t = "no1d-swap-handover-v1"`). Uses a dedicated addressable kind so it
+ * never collides with or overwrites the main `kind: 32871` offer event on NIP-33 relays.
+ */
+function buildHandoverCapEvent(params) {
+  const { secretBuf, pub, powBits, template } = buildHandoverCapTemplate(params);
+  try {
+    const mined = mine(template, pub, powBits, { maxIterations: 2 ** 26 });
+    const ev = note.finalizeEvent(mined, secretBuf);
+    if (Buffer.byteLength(JSON.stringify(ev), "utf8") > EVENT_MAX_BYTES) {
+      failErr(500, `Handover capability event exceeds ${EVENT_MAX_BYTES} bytes.`, "EVENT_TOO_LARGE");
+    }
+    return ev;
+  } finally {
+    secretBuf.fill(0);
+  }
+}
+
+/**
+ * Non-blocking async builder for a companion handover capability note (`kind: 32872`,
+ * `t = "no1d-swap-handover-v1"`, signed by the same offer pubkey and bound via `d` + `e`).
+ */
+async function buildHandoverCapEventAsync(params) {
+  const { secretBuf, pub, powBits, template } = buildHandoverCapTemplate(params);
+  try {
+    const mined = await mineAsync(template, pub, powBits, { maxIterations: 2 ** 26 });
+    const ev = note.finalizeEvent(mined, secretBuf);
+    if (Buffer.byteLength(JSON.stringify(ev), "utf8") > EVENT_MAX_BYTES) {
+      failErr(500, `Handover capability event exceeds ${EVENT_MAX_BYTES} bytes.`, "EVENT_TOO_LARGE");
+    }
+    return ev;
+  } finally {
+    secretBuf.fill(0);
+  }
+}
+
+/**
  * Build and sign a NIP-09 `kind: 5` deletion request for prior non-closed order events.
  */
 function buildOrderDeleteEvent({ secret, pub, d, ids = [], now, reason = "withdrawn" }) {
@@ -2401,6 +2579,71 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
 }
 
 /**
+ * Fail-closed verifier and parser for companion handover capability notes
+ * (`kind: 32872`, `t = "no1d-swap-handover-v1"`). Never throws on untrusted input.
+ *
+ * @param {object} ev
+ * @param {{ now?: number|(()=>number), nowSec?: number, minPowBits?: number, clockSkewS?: number }} [opts]
+ * @returns {{ ok: true, cap: object } | { ok: false, reason: string }}
+ */
+function parseHandoverCapEvent(ev, opts = {}) {
+  const bad = (reason) => ({ ok: false, reason });
+  const envCheck = checkRawEventEnvelope(ev);
+  if (!envCheck.ok) return bad(envCheck.reason);
+  if (ev.kind !== HANDOVER_CAP_KIND) return bad(`unexpected kind ${ev.kind}`);
+  if (ev.content !== "") return bad("handover capability event content must be empty");
+
+  const collected = collectStrictTags(ev, HANDOVER_CAP_ALLOWED_TAG_SET);
+  if (!collected.ok) return bad(collected.reason);
+  const tags = collected.map;
+
+  for (const reqKey of HANDOVER_CAP_REQUIRED_TAGS) {
+    if (!(reqKey in tags)) return bad(`missing required tag "${reqKey}"`);
+  }
+  if (tags.t !== HANDOVER_CAP_TAG) return bad("wrong handover capability topic tag");
+  if (typeof tags.d !== "string" || !HEX32_RE.test(tags.d)) return bad("invalid d tag");
+  if (!note.isHex64(tags.e)) return bad("invalid e tag");
+  if (!isValidXOnlyPubkey(tags.hpub)) return bad("invalid hpub tag");
+  if (tags.hv !== HANDOVER_CAP_VERSION) return bad("unsupported handover version");
+  if (!HANDOVER_CAP_STATUSES.includes(tags.status)) return bad("invalid status tag");
+
+  let now;
+  try {
+    now = resolveNow(opts && opts.nowSec !== undefined ? opts.nowSec : opts && opts.now);
+  } catch (e) {
+    return bad(e.message);
+  }
+  const clockSkewS =
+    opts && typeof opts.clockSkewS === "number" && Number.isSafeInteger(opts.clockSkewS) && opts.clockSkewS >= 0
+      ? opts.clockSkewS
+      : DEFAULT_CLOCK_SKEW_S;
+  const minPowBits =
+    opts && typeof opts.minPowBits === "number" && Number.isInteger(opts.minPowBits) && opts.minPowBits >= 0
+      ? opts.minPowBits
+      : HANDOVER_CAP_POW_BITS;
+
+  const timing = validateEventTimingAndPow(ev, tags.expiration, { now, clockSkewS, minPowBits });
+  if (!timing.ok) return bad(timing.reason);
+
+  return {
+    ok: true,
+    cap: {
+      id: ev.id,
+      pubkey: ev.pubkey,
+      d: tags.d,
+      offerId: tags.e,
+      hpub: tags.hpub,
+      hv: 1,
+      status: tags.status,
+      created_at: ev.created_at,
+      expiration: timing.exp,
+      pow_bits: timing.powBits,
+      tag: HANDOVER_CAP_TAG,
+    },
+  };
+}
+
+/**
  * Dispatch a raw Nostr board event cleanly between `ORDERBOOK_TAG` (v2 two-sided) and
  * `LEGACY_BOARD_TAG` (v1 Bob offer), returning `{ ok: true, order }` or `{ ok: false, reason }`.
  */
@@ -2418,14 +2661,24 @@ function parseAnyBoardEvent(ev, ctx = {}) {
   return { ok: false, reason: `unsupported board topic "${String(topic).slice(0, 32)}"` };
 }
 
-/** Subscription filters for pulling orderbook + legacy + deletion events from relays. */
-function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, since } = {}) {
+/** Subscription filter for pulling companion handover capability notes (`kind: 32872`). */
+function orderbookCapFilter({ now, since } = {}) {
+  const ts = resolveNow(now);
+  const floor = Number.isSafeInteger(since) ? since : ts - MAX_EXPIRY_S - DEFAULT_CLOCK_SKEW_S;
+  return { kinds: [HANDOVER_CAP_KIND], "#t": [HANDOVER_CAP_TAG], since: floor };
+}
+
+/** Subscription filters for pulling orderbook + legacy + deletion (+ optional handover capability) events from relays. */
+function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, includeHandoverCaps = false, since } = {}) {
   const ts = resolveNow(now);
   const floor = Number.isSafeInteger(since) ? since : ts - MAX_EXPIRY_S - DEFAULT_CLOCK_SKEW_S;
   const topics = includeLegacy ? [ORDERBOOK_TAG, LEGACY_BOARD_TAG] : [ORDERBOOK_TAG];
   const filters = [{ kinds: [ORDERBOOK_KIND], "#t": topics, since: floor }];
   if (includeDeletions) {
     filters.push({ kinds: [DELETE_KIND], "#k": [String(ORDERBOOK_KIND)], since: floor });
+  }
+  if (includeHandoverCaps) {
+    filters.push(orderbookCapFilter({ now: ts, since: floor }));
   }
   return filters;
 }
@@ -2528,6 +2781,20 @@ function createOrderbook(opts = {}) {
     typeof opts.maxDeletions === "number" && Number.isInteger(opts.maxDeletions) && opts.maxDeletions > 0
       ? opts.maxDeletions
       : DEFAULT_MAX_DELETIONS;
+  const maxHandoverCaps =
+    typeof opts.maxHandoverCaps === "number" && Number.isInteger(opts.maxHandoverCaps) && opts.maxHandoverCaps > 0
+      ? opts.maxHandoverCaps
+      : HANDOVER_CAP_MAX_MAP;
+  const maxCapsPerPubkey =
+    typeof opts.maxCapsPerPubkey === "number" && Number.isInteger(opts.maxCapsPerPubkey) && opts.maxCapsPerPubkey > 0
+      ? opts.maxCapsPerPubkey
+      : Math.min(maxHandoverCaps, Math.max(maxSlotsPerPubkey * 2, 48));
+  const capMinPowBits =
+    typeof opts.capMinPowBits === "number" && Number.isInteger(opts.capMinPowBits) && opts.capMinPowBits >= 0
+      ? opts.capMinPowBits
+      : typeof opts.minPowBits === "number" && Number.isInteger(opts.minPowBits) && opts.minPowBits >= 0
+        ? Math.min(opts.minPowBits, HANDOVER_CAP_POW_BITS)
+        : HANDOVER_CAP_POW_BITS;
   const parseCtxBase = {
     clockSkewS,
     ...(opts.minPowBits !== undefined ? { minPowBits: opts.minPowBits } : {}),
@@ -2545,6 +2812,9 @@ function createOrderbook(opts = {}) {
   const aDeletions = new Map();
   // NIP-09 `e` deletions keyed by `${pubkey}:${eventId}` -> max del.created_at (same pubkey only).
   const eDeletions = new Map();
+  // Companion handover capability notes keyed by `${pubkey}:${d}:${offerId}` -> latest parsed cap.
+  const handoverCaps = new Map();
+  const pubkeyCapCounts = new Map();
 
   function setSlot(slotKey, order) {
     if (!slots.has(slotKey)) {
@@ -2561,6 +2831,53 @@ function createOrderbook(opts = {}) {
     if (n <= 0) pubkeySlotCounts.delete(existing.pubkey);
     else pubkeySlotCounts.set(existing.pubkey, n);
     return true;
+  }
+
+  function setCap(capKey, cap) {
+    if (!handoverCaps.has(capKey)) {
+      pubkeyCapCounts.set(cap.pubkey, (pubkeyCapCounts.get(cap.pubkey) || 0) + 1);
+    }
+    handoverCaps.set(capKey, cap);
+  }
+
+  function deleteCap(capKey) {
+    const existing = handoverCaps.get(capKey);
+    if (!existing) return false;
+    handoverCaps.delete(capKey);
+    const n = (pubkeyCapCounts.get(existing.pubkey) || 1) - 1;
+    if (n <= 0) pubkeyCapCounts.delete(existing.pubkey);
+    else pubkeyCapCounts.set(existing.pubkey, n);
+    return true;
+  }
+
+  function handoverForOrder(order, now) {
+    if (!order || order.status !== "open") return null;
+    const cap = handoverCaps.get(`${order.pubkey}:${order.d}:${order.id}`);
+    if (!cap || cap.status !== "open" || cap.expiration <= now) return null;
+    return { v: cap.hv, pub: cap.hpub };
+  }
+
+  function isCapBoundToLiveOrder(cap, now) {
+    if (!cap) return false;
+    const order = slots.get(`${cap.pubkey}:${cap.d}`);
+    return Boolean(
+      order &&
+      order.id === cap.offerId &&
+      order.status === "open" &&
+      order.expiration > now &&
+      !isOrderDeleted(order)
+    );
+  }
+
+  function evictOldestOrphanCap(now, restrictPubkey = null) {
+    for (const [k, existingCap] of handoverCaps.entries()) {
+      if (restrictPubkey !== null && existingCap.pubkey !== restrictPubkey) continue;
+      if (!isCapBoundToLiveOrder(existingCap, now)) {
+        deleteCap(k);
+        return true;
+      }
+    }
+    return false;
   }
 
   function isOrderDeleted(order) {
@@ -2603,6 +2920,19 @@ function createOrderbook(opts = {}) {
     for (const [key, delCreatedAt] of eDeletions.entries()) {
       if (delCreatedAt + MAX_EXPIRY_S + clockSkewS <= now) {
         eDeletions.delete(key);
+        pruned++;
+      }
+    }
+    for (const [key, cap] of handoverCaps.entries()) {
+      if (cap.status === "closed") {
+        if (cap.created_at + MAX_EXPIRY_S + clockSkewS <= now && cap.expiration <= now) {
+          deleteCap(key);
+          pruned++;
+        }
+        continue;
+      }
+      if (cap.expiration <= now) {
+        deleteCap(key);
         pruned++;
       }
     }
@@ -2697,6 +3027,65 @@ function createOrderbook(opts = {}) {
       };
     }
 
+    if (ev.kind === HANDOVER_CAP_KIND) {
+      const parsed = parseHandoverCapEvent(ev, { now, clockSkewS, minPowBits: capMinPowBits });
+      if (!parsed.ok) return { ok: false, reason: parsed.reason };
+      const cap = parsed.cap;
+      const capKey = `${cap.pubkey}:${cap.d}:${cap.offerId}`;
+      const existing = handoverCaps.get(capKey);
+
+      if (existing) {
+        if (isNewerAddressable(cap, existing)) {
+          setCap(capKey, cap);
+          return {
+            ok: true,
+            kind: HANDOVER_CAP_KIND,
+            action: "replaced",
+            id: cap.id,
+            status: cap.status,
+          };
+        }
+        return {
+          ok: true,
+          kind: HANDOVER_CAP_KIND,
+          action: "superseded",
+          id: cap.id,
+          status: cap.status,
+        };
+      }
+
+      const pubCount = pubkeyCapCounts.get(cap.pubkey) || 0;
+      if (handoverCaps.size >= maxHandoverCaps || pubCount >= maxCapsPerPubkey) {
+        prune(now);
+      }
+      const matchesLiveOrder = isCapBoundToLiveOrder(cap, now);
+      if (matchesLiveOrder) {
+        while ((pubkeyCapCounts.get(cap.pubkey) || 0) >= maxCapsPerPubkey) {
+          if (!evictOldestOrphanCap(now, cap.pubkey)) break;
+        }
+      }
+      const postPubCount = pubkeyCapCounts.get(cap.pubkey) || 0;
+      if (postPubCount >= maxCapsPerPubkey) {
+        return { ok: false, reason: "per-pubkey handover capability capacity reached" };
+      }
+      if (handoverCaps.size >= maxHandoverCaps && matchesLiveOrder) {
+        while (handoverCaps.size >= maxHandoverCaps) {
+          if (!evictOldestOrphanCap(now)) break;
+        }
+      }
+      if (handoverCaps.size >= maxHandoverCaps) {
+        return { ok: false, reason: "orderbook handover capability capacity reached" };
+      }
+      setCap(capKey, cap);
+      return {
+        ok: true,
+        kind: HANDOVER_CAP_KIND,
+        action: "inserted",
+        id: cap.id,
+        status: cap.status,
+      };
+    }
+
     return { ok: false, reason: `unsupported event kind ${String(ev.kind)}` };
   }
 
@@ -2780,6 +3169,7 @@ function createOrderbook(opts = {}) {
 
       const entry = {
         ...order,
+        handover: handoverForOrder(order, now),
         deviationBps,
         offMarket,
         stale,
@@ -2885,15 +3275,22 @@ function createOrderbook(opts = {}) {
     ingestMany,
     prune,
     snapshot,
-    getOrder: (pubkey, d) => slots.get(`${pubkey}:${d}`) || null,
+    getOrder: (pubkey, d, nowArg) => {
+      const order = slots.get(`${pubkey}:${d}`) || null;
+      if (!order) return null;
+      const now = resolveNow(nowArg, clockFn);
+      return { ...order, handover: handoverForOrder(order, now) };
+    },
     stats: () => ({
       slots: slots.size,
       aDeletions: aDeletions.size,
       eDeletions: eDeletions.size,
+      handoverCaps: handoverCaps.size,
       maxOpenPerPubkey,
       maxSlots,
       maxSlotsPerPubkey,
       maxDeletions,
+      maxHandoverCaps,
     }),
   };
 }
@@ -3537,6 +3934,11 @@ module.exports = {
   ORDERBOOK_KIND,
   ORDERBOOK_TAG,
   LEGACY_BOARD_TAG,
+  HANDOVER_CAP_KIND,
+  HANDOVER_CAP_TAG,
+  HANDOVER_CAP_VERSION,
+  HANDOVER_CAP_POW_BITS,
+  HANDOVER_CAP_MAX_MAP,
   DELETE_KIND,
   MIN_POW_BITS,
   LEGACY_MIN_POW_BITS,
@@ -3585,10 +3987,14 @@ module.exports = {
   newOrderId,
   buildOrderEvent,
   buildOrderEventAsync,
+  buildHandoverCapEvent,
+  buildHandoverCapEventAsync,
   buildOrderDeleteEvent,
   parseOrderEvent,
   parseLegacyOfferEvent,
+  parseHandoverCapEvent,
   parseAnyBoardEvent,
+  orderbookCapFilter,
   orderbookFilters,
 
   // Aggregator

@@ -18,7 +18,25 @@ const fs = require("fs");
 const path = require("path");
 const { urlProblem, sameNodeUrl } = require("./runsettings");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
+const { decodePubkey, isOnEd25519Curve, isReservedSolanaPubkey } = require("./sol-invitation");
 const { PROGRAM_PROFILES: PROFILES, PROFILES: TEST_PROFILES } = require("./swapform");
+
+/** Canonical 32-byte Base58 non-zero non-reserved on-curve Ed25519 Solana payout address check (zero external deps). Returns error text or null. */
+function solAddressProblem(v) {
+  if (typeof v !== "string" || v.length < 32 || v.length > 44) return "a canonical 32-byte Base58 Solana address";
+  let bytes;
+  try {
+    bytes = decodePubkey(v);
+  } catch {
+    return "not a valid canonical 32-byte Base58 Solana address";
+  }
+  let nz = 0;
+  for (let i = 0; i < 32; i++) nz |= bytes[i];
+  if (nz === 0) return "the all-zero Solana address is refused";
+  if (isReservedSolanaPubkey(v)) return "a reserved Solana program, sysvar, or mint address is refused";
+  if (!isOnEd25519Curve(bytes)) return "an off-curve Solana address (PDA) cannot be used as a payout address";
+  return null;
+}
 
 const FILE = "settings.json";
 const CORE_ETH_PROFILES = Object.freeze(["sepolia", "rehearsal", "production"]);
@@ -61,6 +79,7 @@ function defaults() {
     noid_payout: null,
     eth_payout: null,
     eth_payout_profile: null,
+    sol_payout: null,
     bob_noid: null,
     board: { relays: [], lead_blocks: 60, fund_k: null, reserve_wei: null, allow_public: false, allow_local_test: false, min_pow_bits: 0, profile: "sepolia", contract_version: "1", pinned_htlc: {} },
     update_check: "ask",
@@ -159,9 +178,10 @@ function validate(o) {
     if (!(k in errs)) errs[k] = why;
   };
   if (!plain(o)) return { "": "the settings are not an object" };
-  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "bob_noid", "board", "update_check", "limits_read_version"];
+  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version"];
+  const optional = new Set(["sol_payout"]);
   for (const k of Object.keys(o)) if (!allowed.includes(k)) bad(k, "not a setting of this version");
-  for (const k of allowed) if (!Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
+  for (const k of allowed) if (!optional.has(k) && !Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
   if (Object.keys(errs).length) return errs;
   if (o.v !== 1) bad("v", "must be 1");
   const url = (k, v, { nullable, httpsOnly = false, loopback = false }) => {
@@ -212,11 +232,12 @@ function validate(o) {
   const addr = (k, v, kind) => {
     if (v === null) return;
     if (typeof v !== "string") return bad(k, "text or null expected");
-    const why = kind === "eth" ? ethAddressProblem(v) : noidAddressProblem(v);
+    const why = kind === "eth" ? ethAddressProblem(v) : kind === "sol" ? solAddressProblem(v) : noidAddressProblem(v);
     if (why) bad(k, why);
   };
   addr("noid_payout", o.noid_payout, "noid");
   addr("eth_payout", o.eth_payout, "eth");
+  if (Object.prototype.hasOwnProperty.call(o, "sol_payout")) addr("sol_payout", o.sol_payout, "sol");
   addr("bob_noid", o.bob_noid, "noid");
   // the network the saved Ethereum address was used on (R23-1): null is "not known", which on Ethereum mainnet means the address is never filled in by itself
   if (o.eth_payout_profile !== null && !(typeof o.eth_payout_profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, o.eth_payout_profile))) bad("eth_payout_profile", `one of ${Object.keys(PROFILES).join(", ")}, or null`);
@@ -253,6 +274,8 @@ function parseValid(text) {
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "limits_read_version")) o.limits_read_version = null;
   // a settings.json written before R23-1 has no `eth_payout_profile`: the network of the saved address is not known
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "eth_payout_profile")) o.eth_payout_profile = null;
+  // a settings.json written before v0.5.0 Track 3 has no `sol_payout`: null means not saved yet
+  if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "sol_payout")) o.sol_payout = null;
   if (plain(o) && plain(o.eth) && !Object.prototype.hasOwnProperty.call(o.eth, "production")) o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
   if (plain(o) && plain(o.eth)) {
     for (const prof of EXTRA_ETH_PROFILES) {
@@ -413,4 +436,4 @@ function merge(stored, patch) {
   return out;
 }
 
-module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };
+module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, solAddressProblem, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };

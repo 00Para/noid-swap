@@ -1948,3 +1948,170 @@ test("2b. a coin mark is drawn before NOID and before the other coin on every or
   assert.deepEqual(off.marks, [], "no helper, no marks");
   assert.equal(squash(textOf(off.root)), squash(textOf(on.root)), "the words are the same with and without the marks");
 });
+
+test("15. Track 3 audit regressions (H-4, H-2, L-5): multi-EVM chain/network fail-closed, 404/405 parse fail-closed, Solana payout input, and badge gating", async (t) => {
+  t.after(btcUiOn());
+  const VALID_HPUB = "c".repeat(64);
+  const SOL_PROG = "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU";
+  const BOB_SOL = "EMtq5F54UxgEwYx1bmZpRJXNodBPPqjFekwQZNjpzH3w";
+  const ALICE_SOL = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+
+  const doc = makeDoc();
+  const root = doc.createElement("section");
+  root.setAttribute("id", "ob-root");
+
+  const baseBid = {
+    id: "a".repeat(64),
+    d: "1".repeat(32),
+    side: "buy-noid",
+    chain: "base",
+    network: "mainnet",
+    asset: "USDC",
+    noid_micro: "10000000",
+    quote_units: "500000",
+    noid_display: "10",
+    quote_display: "0.5",
+    price_display: "0.05",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: ETH_BOB_CHECK,
+    source: "board",
+    expires_in_s: 900,
+    invite: "no1dinv1:BASE_BID",
+    handover: { v: 1, pub: VALID_HPUB },
+  };
+  const solBid = {
+    id: "b".repeat(64),
+    d: "2".repeat(32),
+    side: "buy-noid",
+    chain: "sol",
+    network: "mainnet",
+    asset: "SOL",
+    noid_micro: "10000000",
+    quote_units: "500000000",
+    noid_display: "10",
+    quote_display: "0.5",
+    price_display: "0.05",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: BOB_SOL,
+    source: "board",
+    expires_in_s: 900,
+    invite: "no1dinv1:SOL_BID",
+    handover: { v: 1, pub: VALID_HPUB },
+  };
+  const btcBid = {
+    id: "c".repeat(64),
+    d: "3".repeat(32),
+    side: "buy-noid",
+    chain: "btc",
+    network: "signet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    noid_display: "10",
+    quote_display: "0.001",
+    price_display: "0.0001",
+    maker_noid: BOB_NOID,
+    btc_pubkey: "02" + "11".repeat(32),
+    source: "board",
+    expires_in_s: 900,
+    invite: "no1dinv1:BTC_BID",
+    handover: { v: 1, pub: VALID_HPUB },
+  };
+  const ethAsk = {
+    id: "d".repeat(64),
+    d: "4".repeat(32),
+    side: "sell-noid",
+    chain: "eth",
+    network: "mainnet",
+    asset: "USDC",
+    noid_micro: "10000000",
+    quote_units: "500000",
+    noid_display: "10",
+    quote_display: "0.5",
+    price_display: "0.05",
+    maker_noid: BOB_NOID,
+    maker_quote_addr: ETH_BOB_CHECK,
+    source: "board",
+    expires_in_s: 900,
+    invite: "no1dinv1:ETH_ASK",
+    handover: { v: 1, pub: VALID_HPUB },
+  };
+
+  let parseMode = "sol";
+  const takeBodies = [];
+  const panel = Panel.createPanel({
+    doc,
+    root,
+    token: "tok-ob-reg",
+    onTakeOffer: async () => ({ ok: true }),
+    fetchFn: async (url, init = {}) => {
+      if (url.startsWith("/api/orderbook/snapshot")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, view: { warnings: [], sides: { bids: [baseBid, solBid, btcBid], asks: [ethAsk] } } }) };
+      }
+      if (url === "/api/invitation/parse") {
+        if (parseMode === "404") return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+        if (parseMode === "eth-prod") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              fields: { v: 2, profile: "production", contract: PINNED_ERC20_CONTRACT.production, eth_asset: "USDC", token_amount: "0.5", noid_amount: "10", bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            chain: "solana",
+            asset: "SOL",
+            network: "mainnet",
+            mainnetBlocked: false,
+            fields: { v: 3, profile: "sol-mainnet", program: SOL_PROG, noid_amount: "10", sol_amount: "0.5", bob_noid: BOB_NOID, bob_sol: BOB_SOL },
+          }),
+        };
+      }
+      if (url === "/api/orderbook/handover/take") {
+        const body = JSON.parse(init.body);
+        takeBodies.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, session: { offer_id: body.offer_id, state: "verified", verified: true, check_line: "a1b2c3d4e5f60718" } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    },
+  });
+
+  await panel.refresh();
+
+  // L-5: badge only on baseBid & solBid (NOT btcBid, NOT ethAsk)
+  const rowById = (id) => root.all((n) => n.tag === "tr" && n.dataset && n.dataset.orderId === id)[0];
+  assert.equal(rowById("1".repeat(32)).querySelectorAll(".ob-badge.handover").length, 1);
+  assert.equal(rowById("2".repeat(32)).querySelectorAll(".ob-badge.handover").length, 1);
+  assert.equal(rowById("3".repeat(32)).querySelectorAll(".ob-badge.handover").length, 0);
+  assert.equal(rowById("4".repeat(32)).querySelectorAll(".ob-badge.handover").length, 0);
+
+  // H-4: baseBid with Solana invite or Ethereum production invite or 404 parse all disable #ob-handover-confirm-btn
+  parseMode = "sol";
+  assert.equal((await panel.openHandoverReview(baseBid, baseBid.invite)).ok, false);
+  assert.equal(root.querySelector("#ob-handover-confirm-btn").disabled, true);
+
+  parseMode = "eth-prod";
+  assert.equal((await panel.openHandoverReview(baseBid, baseBid.invite)).ok, false);
+  assert.equal(root.querySelector("#ob-handover-confirm-btn").disabled, true);
+
+  parseMode = "404";
+  assert.equal((await panel.openHandoverReview(baseBid, baseBid.invite)).ok, false);
+  assert.equal(root.querySelector("#ob-handover-confirm-btn").disabled, true);
+
+  // H-2: solBid renders #ob-handover-sol-payout and sends trimmed sol_payout
+  parseMode = "sol";
+  assert.equal((await panel.openHandoverReview(solBid, solBid.invite)).ok, true);
+  const solInp = root.querySelector("#ob-handover-sol-payout");
+  assert.ok(solInp);
+  solInp.value = ` ${ALICE_SOL} `;
+  await solInp.fire("input");
+  await root.querySelector("#ob-handover-confirm-btn").click();
+  assert.equal(takeBodies.length, 1);
+  assert.equal(takeBodies[0].sol_payout, ALICE_SOL);
+});

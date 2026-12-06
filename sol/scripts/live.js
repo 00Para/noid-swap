@@ -7,7 +7,7 @@
  *   node sol/scripts/live.js <command> [flags]
  *
  * Commands:
- *   keygen, address, balance, deposit-plan, status, watch, lock, claim, refund, close, check-program, sweep
+ *   keygen, address, sign-message, verify-message, balance, deposit-plan, status, watch, lock, claim, refund, close, check-program, sweep
  *
  * Safety invariants (enforced in BOTH dry-run and --send; --send is the ONLY thing that broadcasts):
  *   - Dual-RPC consensus (>= 2 distinct endpoints by default) + mandatory `getGenesisHash` chain
@@ -101,8 +101,10 @@ const {
   poseidon2bAddrRaw,
   redactEndpointUrl,
   scrubUrlText,
+  signEd25519,
   signTransaction,
   validateCommitment,
+  verifyEd25519,
 } = sol;
 
 // ------------------------------------------------------------------ Constants
@@ -135,6 +137,17 @@ const ATA_RENT_LAMPORTS = VAULT_RENT_LAMPORTS; // 2_039_280n (165-byte SPL Token
 const BASE_TX_FEE_LAMPORTS = 5_000n;
 const MAX_STDIN_SECRET_BYTES = 4096;
 const MAX_STDIN_KEY_BYTES = 4096;
+
+// Strict domain-locked handover message signing/verification constants (NO arbitrary signing oracle!).
+const SOL_HANDOVER_DOMAIN_PREFIX = "no1d-swap-sol-v1 ";
+const SOL_HANDOVER_DOMAIN_ADDRESSES = "no1d-swap-sol-v1 addresses";
+const SOL_HANDOVER_DOMAIN_CHECKED = "no1d-swap-sol-v1 checked";
+const SOL_HANDOVER_MAX_BYTES = 512;
+const SOL_HANDOVER_HEX64_RE = /^[0-9a-f]{64}$/;
+const SOL_HANDOVER_NOID_RE = /^o1[0-9a-z]{20,100}$/;
+const SOL_HANDOVER_SIG_RE = /^0x[0-9a-fA-F]{128}$/;
+// RFC 8032 Ed25519 subgroup order L = 2^252 + 27742317777372353535851937790883648493.
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
 
 const SOL_SWAP_FILE_VERSION = 1;
 const SOL_SWAP_FILE_CHAIN = "solana";
@@ -834,37 +847,50 @@ async function readStdinSecret(ctx) {
   });
 }
 
-async function readStdinKey(ctx) {
+async function readStdinKey(ctx, label = "--key-stdin") {
   return readStdinLimited(ctx, {
     maxBytes: MAX_STDIN_KEY_BYTES,
     label: "key",
     ttyMessage:
-      "refusing interactive TTY stdin for --key-stdin: pipe key from `swap-cli sol solkey emit` on non-TTY stdin or pass --key FILE",
+      `refusing interactive TTY stdin for ${label}: pipe key from \`swap-cli sol solkey emit\` on non-TTY stdin or pass --key FILE`,
   });
 }
 
 /**
- * Resolve signing keypair from either `--key`/`--key-file` OR `--key-stdin` (mutually exclusive).
+ * Resolve signing keypair from either `--key`/`--key-file`/`--keypair` OR `--key-stdin`/`--keypair-stdin` (mutually exclusive).
  */
 async function resolveKeypair(ctx, args, fsMod = nodeFs) {
   const hasKeyFile =
     args.key !== undefined || args.keyFile !== undefined || args.keypair !== undefined;
   const hasKeyStdin = Boolean(args.keyStdin);
-  if (hasKeyStdin && hasKeyFile) {
+  const hasKeypairStdin = Boolean(args.keypairStdin);
+  if (hasKeyStdin && hasKeypairStdin) {
+    throw new UserError(
+      "refusing both --key-stdin and --keypair-stdin: provide only one stdin key flag"
+    );
+  }
+  const anyStdinKey = hasKeyStdin || hasKeypairStdin;
+  const stdinFlagLabel = hasKeypairStdin ? "--keypair-stdin" : "--key-stdin";
+  if (anyStdinKey && hasKeyFile) {
     const label =
       args.key !== undefined || args.keyFile !== undefined ? "--key/--key-file" : "--keypair";
     throw new UserError(
-      `refusing both ${label} and --key-stdin: provide exactly one key source`
+      `refusing both ${label} and ${stdinFlagLabel}: provide exactly one key source`
     );
   }
-  if (hasKeyStdin) {
-    const raw = await readStdinKey(ctx);
-    const kp = parseKeypairText(raw, "--key-stdin");
-    return { kp, source: "stdin", keyPath: null, keyLabel: "--key-stdin" };
+  if (anyStdinKey) {
+    const raw = await readStdinKey(ctx, stdinFlagLabel);
+    const kp = parseKeypairText(raw, stdinFlagLabel);
+    return { kp, source: "stdin", keyPath: null, keyLabel: stdinFlagLabel };
   }
   const keyPath = resolveKeyPathArg(args);
   const kp = loadKeypair(keyPath, fsMod);
-  return { kp, source: "file", keyPath, keyLabel: "--key" };
+  return {
+    kp,
+    source: "file",
+    keyPath,
+    keyLabel: args.keypair !== undefined ? "--keypair" : "--key",
+  };
 }
 
 /**
@@ -2559,6 +2585,518 @@ async function address(ctx, args) {
     out.matched = true;
   }
   return out;
+}
+
+// ------------------------------------------------------------------ Domain-Locked Handover Signing & Verification
+
+/**
+ * Strict domain gate for Solana handover Ed25519 signing & verification.
+ *
+ * SECURITY: NEVER allow `sign-message` to become an arbitrary message or Solana transaction
+ * signing oracle! Only these two exact multi-line UTF-8 handover tuples are accepted:
+ *
+ *   1) `no1d-swap-sol-v1 addresses\n<64-hex offer>\n<64-hex take>\n<o1... bob_noid>\n<base58 bob_sender>` (5 lines)
+ *   2) `no1d-swap-sol-v1 checked\n<64-hex offer>\n<64-hex take>\n<64-hex digest>` (4 lines)
+ *
+ * Enforces:
+ *   - UTF-8 string, 1..=512 bytes
+ *   - Printable ASCII (`0x20..=0x7e`) and LF (`0x0a`) ONLY — rejects NUL, CR, TAB, ESC, DEL, and all binary/non-ASCII bytes
+ *   - Exact domain header (`no1d-swap-sol-v1 addresses` or `no1d-swap-sol-v1 checked`)
+ *   - Exact line count (no trailing newline, no extra lines) and strict per-field format validation
+ */
+function validateSolHandoverMessage(text) {
+  if (typeof text !== "string") {
+    throw new UserError("refusing handover message: expected a UTF-8 string");
+  }
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length === 0) {
+    throw new UserError("refusing handover message: empty message");
+  }
+  if (bytes.length > SOL_HANDOVER_MAX_BYTES) {
+    throw new UserError(
+      `refusing handover message: ${bytes.length} bytes exceeds maximum allowed ${SOL_HANDOVER_MAX_BYTES} bytes`
+    );
+  }
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b !== 0x0a && (b < 0x20 || b > 0x7e)) {
+      throw new UserError(
+        `refusing handover message: forbidden control or non-ASCII byte (0x${b.toString(16).padStart(2, "0")}) at offset ${i}; only printable ASCII and \\n are permitted`
+      );
+    }
+  }
+  if (
+    !text.startsWith(`${SOL_HANDOVER_DOMAIN_ADDRESSES}\n`) &&
+    !text.startsWith(`${SOL_HANDOVER_DOMAIN_CHECKED}\n`)
+  ) {
+    throw new UserError(
+      `refusing handover message: must start with "${SOL_HANDOVER_DOMAIN_ADDRESSES}\\n" or "${SOL_HANDOVER_DOMAIN_CHECKED}\\n" (domain-locked; arbitrary messages and Solana transactions are never signed)`
+    );
+  }
+
+  const lines = text.split("\n");
+  if (lines[0] === SOL_HANDOVER_DOMAIN_ADDRESSES) {
+    if (lines.length !== 5) {
+      throw new UserError(
+        `refusing handover message (addresses): expected exactly 5 lines, got ${lines.length}`
+      );
+    }
+    const [, offer, take, bobNoid, bobSender] = lines;
+    if (!SOL_HANDOVER_HEX64_RE.test(offer)) {
+      throw new UserError(
+        "refusing handover message (addresses): line 2 (offer) must be 64 lowercase hex characters"
+      );
+    }
+    if (!SOL_HANDOVER_HEX64_RE.test(take)) {
+      throw new UserError(
+        "refusing handover message (addresses): line 3 (take) must be 64 lowercase hex characters"
+      );
+    }
+    if (!SOL_HANDOVER_NOID_RE.test(bobNoid)) {
+      throw new UserError(
+        "refusing handover message (addresses): line 4 (bob_noid) must be a valid Parano1d o1... address"
+      );
+    }
+    if (bobSender.trim() !== bobSender) {
+      throw new UserError(
+        "refusing handover message (addresses): line 5 (bob_sender) must not contain leading or trailing whitespace"
+      );
+    }
+    let bobSenderBuf;
+    try {
+      bobSenderBuf = decodePubkey(bobSender);
+    } catch {
+      throw new UserError(
+        "refusing handover message (addresses): line 5 (bob_sender) must be a valid canonical Base58 Solana pubkey"
+      );
+    }
+    for (const reserved of RESERVED_PARTY_PUBKEYS) {
+      if (bobSenderBuf.equals(reserved)) {
+        throw new UserError(
+          "refusing handover message (addresses): line 5 (bob_sender) must not be a reserved Solana program or mint pubkey"
+        );
+      }
+    }
+    if (!isOnEd25519Curve(bobSenderBuf)) {
+      throw new UserError(
+        "refusing handover message (addresses): line 5 (bob_sender) must lie on the Ed25519 curve (off-curve PDAs refused)"
+      );
+    }
+    return {
+      purpose: "addresses",
+      domain: SOL_HANDOVER_DOMAIN_ADDRESSES,
+      offer,
+      take,
+      bobNoid,
+      bobSender,
+      bytes,
+      sha256: sha256Hex(bytes),
+    };
+  }
+
+  if (lines[0] === SOL_HANDOVER_DOMAIN_CHECKED) {
+    if (lines.length !== 4) {
+      throw new UserError(
+        `refusing handover message (checked): expected exactly 4 lines, got ${lines.length}`
+      );
+    }
+    const [, offer, take, digest] = lines;
+    if (!SOL_HANDOVER_HEX64_RE.test(offer)) {
+      throw new UserError(
+        "refusing handover message (checked): line 2 (offer) must be 64 lowercase hex characters"
+      );
+    }
+    if (!SOL_HANDOVER_HEX64_RE.test(take)) {
+      throw new UserError(
+        "refusing handover message (checked): line 3 (take) must be 64 lowercase hex characters"
+      );
+    }
+    if (!SOL_HANDOVER_HEX64_RE.test(digest)) {
+      throw new UserError(
+        "refusing handover message (checked): line 4 (digest) must be 64 lowercase hex characters"
+      );
+    }
+    return {
+      purpose: "checked",
+      domain: SOL_HANDOVER_DOMAIN_CHECKED,
+      offer,
+      take,
+      digest,
+      bytes,
+      sha256: sha256Hex(bytes),
+    };
+  }
+
+  throw new UserError(
+    `refusing handover message: unsupported domain header (expected "${SOL_HANDOVER_DOMAIN_ADDRESSES}" or "${SOL_HANDOVER_DOMAIN_CHECKED}")`
+  );
+}
+
+/**
+ * RFC 8032 canonical Ed25519 signature scalar check: 64 bytes and little-endian `S < L`.
+ */
+function isCanonicalEd25519Signature(sig64) {
+  if (!(sig64 instanceof Uint8Array) || sig64.length !== 64) {
+    return false;
+  }
+  let s = 0n;
+  for (let i = 63; i >= 32; i--) {
+    s = (s << 8n) | BigInt(sig64[i]);
+  }
+  return s < ED25519_L;
+}
+
+/**
+ * Pure domain-locked Ed25519 handover message signer.
+ * Enforces `validateSolHandoverMessage(text)` BEFORE touching key material, self-verifies the
+ * produced signature against the derived pubkey, and zeroes temporary secret buffers in `finally`.
+ *
+ * @param {string} text
+ * @param {{ secretKey32: Uint8Array, publicKey32?: Uint8Array } | Uint8Array} keypairOrSeed
+ * @returns {{ ok: true, signer: string, signature: string }}
+ */
+function signHandoverMessage(text, keypairOrSeed) {
+  const parsed = validateSolHandoverMessage(text);
+
+  let rawSeed;
+  let claimedPub = null;
+  if (keypairOrSeed instanceof Uint8Array) {
+    rawSeed = keypairOrSeed;
+  } else if (
+    keypairOrSeed &&
+    typeof keypairOrSeed === "object" &&
+    keypairOrSeed.secretKey32 instanceof Uint8Array
+  ) {
+    rawSeed = keypairOrSeed.secretKey32;
+    if (keypairOrSeed.publicKey32 !== undefined) {
+      claimedPub = keypairOrSeed.publicKey32;
+    }
+  } else {
+    throw new UserError(
+      "invalid Ed25519 signing key: expected keypair object or 32-byte seed (key material not shown)"
+    );
+  }
+  if (rawSeed.length !== 32) {
+    throw new UserError(
+      "invalid Ed25519 signing seed: expected exactly 32 bytes (key material not shown)"
+    );
+  }
+
+  const seed32 = Buffer.from(rawSeed);
+  let derived = null;
+  try {
+    if (seed32.every((b) => b === 0)) {
+      throw new UserError("refusing all-zero Ed25519 seed (key material not shown)");
+    }
+    derived = keypairFromSeed(seed32);
+    if (claimedPub !== null) {
+      if (
+        !(claimedPub instanceof Uint8Array) ||
+        claimedPub.length !== 32 ||
+        !crypto.timingSafeEqual(claimedPub, derived.publicKey32)
+      ) {
+        throw new UserError(
+          "keypair publicKey32 does not match derived pubkey for seed (key material not shown)"
+        );
+      }
+    }
+    const signer = encodePubkey(derived.publicKey32);
+    if (parsed.purpose === "addresses" && parsed.bobSender !== signer) {
+      throw new UserError(
+        `refusing handover message (addresses): signing key ${signer} does not match claimed bob_sender ${parsed.bobSender}`
+      );
+    }
+    const sig64 = signEd25519(parsed.bytes, derived.secretKey32);
+    if (
+      !isCanonicalEd25519Signature(sig64) ||
+      !verifyEd25519(parsed.bytes, sig64, derived.publicKey32)
+    ) {
+      throw new Error("internal error: generated Ed25519 signature failed self-verification");
+    }
+    return {
+      ok: true,
+      signer,
+      signature: `0x${sig64.toString("hex")}`,
+    };
+  } finally {
+    seed32.fill(0);
+    zeroizeKeypair(derived);
+  }
+}
+
+/**
+ * Pure, read-only, key-free Ed25519 handover message verifier.
+ * Re-validates `validateSolHandoverMessage(text)` (fail closed) and verifies canonical Ed25519
+ * signature against `signerB58`. Never throws on invalid inputs; returns `{ ok, valid, ... }`.
+ *
+ * @param {string} text
+ * @param {string} signerB58
+ * @param {string} signatureHex
+ * @returns {{ ok: true, valid: true, signer: string } | { ok: false, valid: false, error: string }}
+ */
+function verifyHandoverMessage(text, signerB58, signatureHex) {
+  let parsed;
+  try {
+    parsed = validateSolHandoverMessage(text);
+  } catch (e) {
+    return {
+      ok: false,
+      valid: false,
+      error: e && typeof e.message === "string" ? e.message : "invalid handover message",
+    };
+  }
+
+  if (typeof signerB58 !== "string" || signerB58.length === 0 || signerB58.trim() !== signerB58) {
+    return {
+      ok: false,
+      valid: false,
+      error: "invalid signer: must be a canonical Base58 Solana pubkey without whitespace",
+    };
+  }
+  let signer32;
+  try {
+    signer32 = decodePubkey(signerB58);
+  } catch {
+    return {
+      ok: false,
+      valid: false,
+      error: "invalid signer: must be a canonical Base58 32-byte Solana pubkey",
+    };
+  }
+  for (const reserved of RESERVED_PARTY_PUBKEYS) {
+    if (signer32.equals(reserved)) {
+      return {
+        ok: false,
+        valid: false,
+        error: "invalid signer: reserved Solana program or mint pubkey refused",
+      };
+    }
+  }
+  if (!isOnEd25519Curve(signer32)) {
+    return {
+      ok: false,
+      valid: false,
+      error: "invalid signer: pubkey does not lie on the Ed25519 curve",
+    };
+  }
+  const signerCanonical = encodePubkey(signer32);
+  if (parsed.purpose === "addresses" && parsed.bobSender !== signerCanonical) {
+    return {
+      ok: false,
+      valid: false,
+      error: "invalid signer: signer pubkey does not match claimed bob_sender in addresses message",
+    };
+  }
+
+  if (typeof signatureHex !== "string" || !SOL_HANDOVER_SIG_RE.test(signatureHex)) {
+    return {
+      ok: false,
+      valid: false,
+      error: "invalid signature: must be 0x followed by exactly 128 hex characters (64 bytes)",
+    };
+  }
+  const sig64 = Buffer.from(signatureHex.slice(2), "hex");
+  if (!isCanonicalEd25519Signature(sig64)) {
+    return {
+      ok: false,
+      valid: false,
+      error: "invalid signature: non-canonical Ed25519 signature scalar (S >= L)",
+    };
+  }
+
+  const verified = verifyEd25519(parsed.bytes, sig64, signer32);
+  if (!verified) {
+    return {
+      ok: false,
+      valid: false,
+      error: "Ed25519 signature verification failed",
+    };
+  }
+  return {
+    ok: true,
+    valid: true,
+    signer: signerCanonical,
+  };
+}
+
+function decodeStrictAsciiMessageBytes(buf, label) {
+  if (!(buf instanceof Uint8Array) || buf.length === 0) {
+    throw new UserError(`${label}: empty message`);
+  }
+  if (buf.length > SOL_HANDOVER_MAX_BYTES) {
+    throw new UserError(
+      `${label}: ${buf.length} bytes exceeds maximum allowed ${SOL_HANDOVER_MAX_BYTES} bytes`
+    );
+  }
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b !== 0x0a && (b < 0x20 || b > 0x7e)) {
+      throw new UserError(
+        `${label}: forbidden control or non-ASCII byte (0x${b.toString(16).padStart(2, "0")}) at offset ${i}; only printable ASCII and \\n are permitted`
+      );
+    }
+  }
+  return Buffer.from(buf).toString("utf8");
+}
+
+function countMessageSources(args) {
+  let n = 0;
+  if (args.message !== undefined) n++;
+  if (args.messageHex !== undefined) n++;
+  if (args.messageFile !== undefined) n++;
+  if (args.messageStdin === true) n++;
+  return n;
+}
+
+async function readHandoverMessageArg(ctx, args, fsMod = nodeFs) {
+  const count = countMessageSources(args);
+  if (count === 0) {
+    throw new UserError(
+      "missing message: provide exactly one of --message, --message-hex, --message-file, or --message-stdin"
+    );
+  }
+  if (count > 1) {
+    throw new UserError(
+      "provide exactly one of --message, --message-hex, --message-file, or --message-stdin"
+    );
+  }
+  if (args.message !== undefined) {
+    return String(args.message);
+  }
+  if (args.messageHex !== undefined) {
+    const raw = String(args.messageHex);
+    if (!/^0x([0-9a-fA-F]{2})+$/.test(raw)) {
+      throw new UserError(
+        "--message-hex must be 0x followed by non-empty whole bytes in hex"
+      );
+    }
+    const byteLen = (raw.length - 2) / 2;
+    if (byteLen > SOL_HANDOVER_MAX_BYTES) {
+      throw new UserError(
+        `--message-hex is ${byteLen} bytes; exceeds maximum allowed ${SOL_HANDOVER_MAX_BYTES} bytes`
+      );
+    }
+    const buf = Buffer.from(raw.slice(2), "hex");
+    return decodeStrictAsciiMessageBytes(buf, "--message-hex");
+  }
+  if (args.messageFile !== undefined) {
+    const resolved = path.resolve(String(args.messageFile));
+    if (!fsMod.existsSync(resolved)) {
+      throw new UserError(`message file not found: ${resolved}`);
+    }
+    let st;
+    try {
+      st = fsMod.statSync(resolved);
+    } catch {
+      throw new UserError(`unable to stat message file: ${resolved}`);
+    }
+    if (!st || typeof st.isFile !== "function" || !st.isFile()) {
+      throw new UserError(`--message-file is not a regular file: ${resolved}`);
+    }
+    if (st.size > SOL_HANDOVER_MAX_BYTES) {
+      throw new UserError(
+        `--message-file (${st.size} bytes) exceeds maximum allowed ${SOL_HANDOVER_MAX_BYTES} bytes`
+      );
+    }
+    let buf;
+    try {
+      buf = fsMod.readFileSync(resolved);
+    } catch {
+      throw new UserError(`unable to read message file: ${resolved}`);
+    }
+    return decodeStrictAsciiMessageBytes(buf, "--message-file");
+  }
+  return readStdinLimited(ctx, {
+    maxBytes: SOL_HANDOVER_MAX_BYTES,
+    label: "message",
+    ttyMessage:
+      "refusing interactive TTY stdin for --message-stdin: pipe message on non-TTY stdin or pass --message / --message-hex / --message-file",
+  });
+}
+
+/**
+ * `sign-message`: offline, domain-locked Ed25519 handover message signing.
+ * Accepts `--keypair-stdin` (preferred zero-disk pipe from `swap-cli sol solkey emit`) /
+ * `--key-stdin` OR `--keypair` / `--key` / `--key-file`, plus exactly one of
+ * `--message`, `--message-hex`, `--message-file`, or `--message-stdin`.
+ * Never signs arbitrary text or Solana transactions; zeroes keypair in `finally`.
+ */
+async function signMessage(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  const hasKeyFile =
+    args.key !== undefined || args.keyFile !== undefined || args.keypair !== undefined;
+  const hasKeyStdin = Boolean(args.keyStdin);
+  const hasKeypairStdin = Boolean(args.keypairStdin);
+  if (hasKeyStdin && hasKeypairStdin) {
+    throw new UserError(
+      "refusing both --key-stdin and --keypair-stdin: provide only one stdin key flag"
+    );
+  }
+  const usesStdinKey = hasKeyStdin || hasKeypairStdin;
+  if (usesStdinKey && hasKeyFile) {
+    throw new UserError(
+      "refusing both key file and stdin key flag: provide exactly one key source"
+    );
+  }
+  if (!usesStdinKey && !hasKeyFile) {
+    throw new UserError(
+      "missing required key source: pass --keypair-stdin (preferred) or --keypair FILE"
+    );
+  }
+  if (usesStdinKey && args.messageStdin === true) {
+    throw new UserError(
+      "refusing --keypair-stdin/--key-stdin with --message-stdin: key and message must NEVER both be read from stdin"
+    );
+  }
+
+  // Enforce strict domain gate BEFORE reading or loading any private key!
+  const messageText = await readHandoverMessageArg(ctx, args, fsMod);
+  validateSolHandoverMessage(messageText);
+
+  const { kp } = await resolveKeypair(ctx, args, fsMod);
+  try {
+    return signHandoverMessage(messageText, kp);
+  } finally {
+    zeroizeKeypair(kp);
+  }
+}
+
+/**
+ * `verify-message`: 100% read-only, offline, key-free Ed25519 handover message verification.
+ * Accepts `--signer <base58>`, `--signature <0x+128hex>`, and one of `--message`,
+ * `--message-hex`, `--message-file`, or `--message-stdin`.
+ */
+async function verifyMessage(ctx, args) {
+  const fsMod = (ctx && ctx.fs) || nodeFs;
+  if (args.signer === undefined) {
+    throw new UserError("missing required --signer <base58 pubkey>");
+  }
+  if (args.signature === undefined) {
+    throw new UserError("missing required --signature <0x + 128 hex>");
+  }
+  const msgSourceCount = countMessageSources(args);
+  if (msgSourceCount === 0) {
+    throw new UserError(
+      "missing message: provide exactly one of --message, --message-hex, --message-file, or --message-stdin"
+    );
+  }
+  if (msgSourceCount > 1) {
+    throw new UserError(
+      "provide exactly one of --message, --message-hex, --message-file, or --message-stdin"
+    );
+  }
+
+  let messageText;
+  try {
+    messageText = await readHandoverMessageArg(ctx, args, fsMod);
+  } catch (e) {
+    return {
+      ok: false,
+      valid: false,
+      error: e && typeof e.message === "string" ? e.message : "invalid handover message",
+    };
+  }
+  return verifyHandoverMessage(messageText, String(args.signer), String(args.signature));
 }
 
 /**
@@ -5304,6 +5842,29 @@ const SPECS = nullProtoMap({
   address: Object.freeze({
     flags: nullProtoMap({ key: "v", "key-file": "v", "key-stdin": "b", expect: "v" }),
   }),
+  "sign-message": Object.freeze({
+    flags: nullProtoMap({
+      key: "v",
+      "key-file": "v",
+      keypair: "v",
+      "key-stdin": "b",
+      "keypair-stdin": "b",
+      message: "v",
+      "message-hex": "v",
+      "message-file": "v",
+      "message-stdin": "b",
+    }),
+  }),
+  "verify-message": Object.freeze({
+    flags: nullProtoMap({
+      signer: "v",
+      signature: "v",
+      message: "v",
+      "message-hex": "v",
+      "message-file": "v",
+      "message-stdin": "b",
+    }),
+  }),
   balance: Object.freeze({
     flags: nullProtoMap({ ...RPC_FLAGS, address: "v", key: "v", "key-file": "v", asset: "v" }),
     positional: "address",
@@ -5435,6 +5996,8 @@ const SPECS = nullProtoMap({
 const COMMANDS = nullProtoMap({
   keygen,
   address,
+  "sign-message": signMessage,
+  "verify-message": verifyMessage,
   balance,
   "deposit-plan": depositPlan,
   status,
@@ -5459,6 +6022,8 @@ function formatHelp() {
     "Commands:",
     "  keygen          Generate a fresh Ed25519 Solana keypair (--out FILE mode 0600, or --stdout pipe)",
     "  address         Print canonical Base58 public key for --key FILE or --key-stdin [--expect BASE58]",
+    "  sign-message    Offline domain-locked Ed25519 sign for no1d-swap-sol-v1 handover tuples (--keypair-stdin|--keypair)",
+    "  verify-message  Offline read-only Ed25519 verify for no1d-swap-sol-v1 handover tuples (--signer --signature)",
     "  balance         Dual-RPC SOL balance (+ optional --asset usdt|usdc ATA balance & frozen status)",
     "  deposit-plan    Read-only dual-RPC deposit, rent & fee calculator for a --swap FILE (zero private keys)",
     "  status          Dual-RPC consensus clock, program immutability, escrow lock, SPL vault & reveal status",
@@ -5584,7 +6149,14 @@ function parseArgs(argv) {
             throw new UserError(`--${name} requires a value`);
           }
         }
-        if (v.trim().length === 0) {
+        const allowEmptyForHandover =
+          (command === "verify-message" &&
+            (name === "message" ||
+              name === "message-hex" ||
+              name === "signature" ||
+              name === "signer")) ||
+          (command === "sign-message" && name === "message");
+        if (v.trim().length === 0 && !allowEmptyForHandover) {
           throw new UserError(`--${name} requires a non-empty value`);
         }
         if (kind === "m") {
@@ -5665,6 +6237,8 @@ module.exports = {
   // Commands
   keygen,
   address,
+  signMessage,
+  verifyMessage,
   balance,
   depositPlan,
   status,
@@ -5678,6 +6252,10 @@ module.exports = {
 
   // Guards & helpers
   UserError,
+  validateSolHandoverMessage,
+  signHandoverMessage,
+  verifyHandoverMessage,
+  isCanonicalEd25519Signature,
   computeDepositPlan,
   loadKeypair,
   parseKeypairText,
@@ -5726,6 +6304,10 @@ module.exports = {
   BASE_TX_FEE_LAMPORTS,
   MAX_STDIN_SECRET_BYTES,
   MAX_STDIN_KEY_BYTES,
+  SOL_HANDOVER_DOMAIN_PREFIX,
+  SOL_HANDOVER_DOMAIN_ADDRESSES,
+  SOL_HANDOVER_DOMAIN_CHECKED,
+  SOL_HANDOVER_MAX_BYTES,
   SOL_SWAP_FILE_VERSION,
   SOL_SWAP_FILE_CHAIN,
   NO_SWAP_WARNING,
@@ -5739,10 +6321,16 @@ module.exports = {
 };
 
 if (require.main === module) {
-  runCli(process.argv.slice(2)).catch((e) => {
-    const rawMsg = e instanceof UserError ? e.message : (e && e.message) || String(e);
-    const msg = scrubCliErrorText(rawMsg, process.argv.slice(2));
-    process.stderr.write(`error: ${msg}\n`);
-    process.exit(1);
-  });
+  runCli(process.argv.slice(2))
+    .then((result) => {
+      if (result && result.valid === false) {
+        process.exitCode = 3;
+      }
+    })
+    .catch((e) => {
+      const rawMsg = e instanceof UserError ? e.message : (e && e.message) || String(e);
+      const msg = scrubCliErrorText(rawMsg, process.argv.slice(2));
+      process.stderr.write(`error: ${msg}\n`);
+      process.exit(1);
+    });
 }

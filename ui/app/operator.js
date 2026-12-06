@@ -2365,7 +2365,30 @@
           await goScreen("new", { offer: true });
           return { ok: true };
         };
-        obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer });
+        const openHandoverSwap = async (swapId, chainFamily) => {
+          const id = typeof swapId === "string" ? swapId.trim() : "";
+          if (!id) return { ok: false, error: "Swap ID is not available yet." };
+          if (obPanel && typeof obPanel.close === "function") obPanel.close();
+          const family = String(chainFamily || "").toLowerCase();
+          if (family === "sol" || family === "solana" || id.startsWith("sol:")) {
+            await goScreen("list");
+            const solApi = typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel : null;
+            const cleanSolId = id.replace(/^sol:/, "");
+            if (solApi && typeof solApi.openSwap === "function") {
+              await solApi.openSwap(cleanSolId);
+              return { ok: true };
+            }
+            if (solApi && typeof solApi.open === "function") {
+              await solApi.open();
+              return { ok: true };
+            }
+            return { ok: false, error: "Solana swap panel is not available." };
+          }
+          if (!state.program || !window.NoidProgram) return { ok: false, error: "Open this swap from Your swaps." };
+          await openSwap(id);
+          return { ok: true };
+        };
+        obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer, onOpenSwap: openHandoverSwap });
       }
     }
     const solPanel = window.NoidSolPanel || window.No1dSol;

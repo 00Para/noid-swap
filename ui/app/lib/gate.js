@@ -416,6 +416,12 @@ function walletDepositReasons(spend, terms, w, nowS, no) {
 const BOARD_FRESH_S = 120;
 const BOARD_REVOKABLE = new Set(["fund_noid", "lock_eth"]);
 const lcs = (x) => String(x === null || x === undefined ? "" : x).toLowerCase();
+/** Strict non-negative base-10 integer parser (rejects whitespace, empty strings, booleans, floats, signs). */
+function parseStrictBigInt(v) {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "string" && /^\d+$/.test(v)) return BigInt(v);
+  return null;
+}
 function boardReasons(spend, run, tick, b, nowS, no) {
   const terms = run.terms || null;
   const f = b.facts;
@@ -448,15 +454,39 @@ function boardReasons(spend, run, tick, b, nowS, no) {
     if (!Number.isFinite(age) || age > BOARD_FRESH_S || age < -10) no("counterparty_deposit_stale", `Bob's balance was read ${Number.isFinite(age) ? age + " s ago" : "at an unknown time"}; it must be younger than ${BOARD_FRESH_S} s.`);
     if (!bobSender || lcs(cd.address) !== lcs(bobSender)) no("counterparty_deposit_address", "The balance read is not of the terms' bob_sender.");
     else {
-      let need = null;
-      let have = null;
-      try {
-        need = BigInt(terms.eth.amount_wei) + BigInt(f.reserve_wei);
-        have = BigInt(cd.balance_wei);
-      } catch {
-        /* not numbers: the reason below */
+      const asset = ethAssetOf(terms);
+      const isErc20 = asset === "USDT" || asset === "USDC";
+      if (isErc20) {
+        const expectedToken = terms && terms.eth ? terms.eth.token : null;
+        if (!expectedToken || !cd.token || lcs(cd.token) !== lcs(expectedToken)) {
+          no("counterparty_deposit_token", `The balance read is missing or does not match the swap's ${asset} token contract.`);
+        } else {
+          const rawNeed =
+            terms.eth.token_amount !== undefined && terms.eth.token_amount !== null
+              ? terms.eth.token_amount
+              : terms.eth.amount_wei;
+          const rawHave =
+            cd.token_balance !== undefined && cd.token_balance !== null
+              ? cd.token_balance
+              : cd.token_balance_units;
+          const needTokens = parseStrictBigInt(rawNeed);
+          const haveTokens = parseStrictBigInt(rawHave);
+          if (needTokens === null || needTokens <= 0n || haveTokens === null || haveTokens < needTokens) {
+            no("counterparty_deposit_short", `Bob's address holds less than the ${asset} token amount required by the swap (a screen, not a guarantee).`);
+          }
+        }
+        const needGas = parseStrictBigInt(f.reserve_wei);
+        const haveEth = parseStrictBigInt(cd.balance_wei);
+        if (needGas === null || needGas < 0n || haveEth === null || haveEth < needGas) {
+          no("counterparty_reserve_short", `Bob's address holds less ETH than the gas reserve the board asks for to approve, lock, and refund ${asset} (a screen, not a guarantee).`);
+        }
+      } else {
+        const amt = parseStrictBigInt(terms && terms.eth ? terms.eth.amount_wei : null);
+        const res = parseStrictBigInt(f.reserve_wei);
+        const have = parseStrictBigInt(cd.balance_wei);
+        const need = amt !== null && res !== null && amt >= 0n && res >= 0n ? amt + res : null;
+        if (need === null || have === null || have < 0n || have < need) no("counterparty_deposit_short", "Bob's address holds less than the ETH amount plus the reserve the board asks for (a screen, not a guarantee).");
       }
-      if (need === null || have === null || have < need) no("counterparty_deposit_short", "Bob's address holds less than the ETH amount plus the reserve the board asks for (a screen, not a guarantee).");
     }
   }
   const hc = terms ? terms.h_create : null;

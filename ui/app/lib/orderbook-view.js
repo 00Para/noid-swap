@@ -222,6 +222,16 @@ function toOrderDto(order, now, opts = {}) {
       ? BigInt(order.priceQuoteUnitsPerNoidScaled)
       : (quoteUnits * ob.PRICE_SCALE_MICRO) / noidMicro;
 
+  const handover =
+    order.handover &&
+    typeof order.handover === "object" &&
+    !Array.isArray(order.handover) &&
+    order.handover.v === 1 &&
+    typeof order.handover.pub === "string" &&
+    /^[0-9a-f]{64}$/.test(order.handover.pub)
+      ? { v: 1, pub: order.handover.pub }
+      : null;
+
   return {
     id: ob.sanitizeDisplayText(String(order.id || ""), 64),
     pubkey: ob.sanitizeDisplayText(String(order.pubkey || ""), 64),
@@ -250,6 +260,7 @@ function toOrderDto(order, now, opts = {}) {
       : {}),
     has_invite: Boolean(order.invite),
     invite: order.invite ? ob.sanitizeDisplayText(String(order.invite), 2048) : null,
+    handover,
     source: order.source === "maker" ? "maker" : "board",
     note: ob.sanitizeDisplayText(typeof order.note === "string" ? order.note : "", ob.NOTE_MAX),
     deviation_bps:
