@@ -75,7 +75,7 @@ test("a row whose figure is not known is left out (the caps), and the track reco
 });
 
 test("v0.5.0 Multi-EVM limits: BSC USDT/USDC surface Binance-Peg custodian risk and Polygon/BSC native assets use chain timing", () => {
-  assert.equal(LT.TRACK.version, "0.5.0");
+  assert.equal(LT.TRACK.version, "0.5.1");
   assert.equal(LT.TRACK.as_of, "2026-12-06");
   const bscUsdt = LT.rows({ profile: "bsc", asset: "USDT", max_noid: 20000, max_token: 2500 });
   const holds = bscUsdt.rows.find((r) => r.id === "holds");

@@ -650,6 +650,7 @@ body.program .wrap, body.program .foot { max-width: 1040px; }
 @media (max-width: 899px) { body.program .wrap, body.program .foot { padding-left: var(--s5); padding-right: var(--s5); } }
 @media (max-width: 559px) { body.program .wrap, body.program .foot { padding-left: var(--s4); padding-right: var(--s4); } }
 .pg-bar { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--rule); }
+body.program .pg-bar > .wrap { max-width: 1180px; }
 .pg-bar-in { display: flex; align-items: center; gap: var(--s5); height: 56px; padding-top: 0; padding-bottom: 0; }
 .pg-brand { display: flex; align-items: center; gap: var(--s2); flex: none; }
 .pg-brand .mark { width: 22px; height: 22px; }
@@ -660,7 +661,7 @@ body.program .wrap, body.program .foot { max-width: 1040px; }
 .pg-swaps-btn[aria-current="page"] { color: var(--text); }
 .pg-swaps-btn[aria-current="page"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--text); }
 .pg-count { font: 400 12.5px/1 var(--mono); color: var(--faint); white-space: nowrap; }
-.pg-status { display: flex; align-items: center; gap: var(--s3); margin-left: auto; min-width: 0; }
+.pg-status { display: flex; align-items: center; gap: 10px; margin-left: auto; min-width: 0; }
 .pg-status .chip { white-space: nowrap; }
 /* the network is a mode, not a state: it is drawn as a tag, whatever level the chip carries */
 .pg-status .chip.quiet { height: 22px; padding: 0 var(--s2); gap: 0; border: 1px solid var(--rule-2); border-radius: 4px; font-size: 12px; line-height: 1; color: var(--quiet); }
@@ -670,15 +671,16 @@ body.program .wrap, body.program .foot { max-width: 1040px; }
 .pg-bar-in #pg-ob-toggle { align-self: center; padding: 0 var(--s4); border-color: var(--rule-2); background: var(--panel); color: var(--text); font-weight: 600; }
 .pg-bar-in #pg-ob-toggle:hover { border-color: var(--quiet); background: var(--raise); }
 /* the top bar's node chips: the name beside the dot; the state words stay in sight only when a node needs a look (program.js barChip) */
-.pg-status .node-chip { gap: 0; }
+.pg-status .node-chip { gap: 0; font-size: 13px; }
 .pg-status .node-chip::before { margin-right: 6px; }
+.pg-status .node-chip svg.chain-glyph { margin-right: 5px; }
 .pg-status .chip.idle::before { background: none; box-shadow: inset 0 0 0 1px var(--ghost); }
 /* the bar never draws one thing under another, whatever the width and the words: from 560 px it is a grid whose status cell wraps inside itself (right-aligned) while
    the mark, "Your swaps", Refresh and Menu keep their places; under 980 px the status gets a row of its own below them */
 .pg-bar-in { height: auto; min-height: 56px; flex-wrap: wrap; row-gap: 0; }
 .pg-status { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--s1); }
 @media (min-width: 560px) {
-  .pg-bar-in { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers status tools"; column-gap: var(--s4); }
+  .pg-bar-in { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers status tools"; column-gap: var(--s3); }
   .pg-offers-btn { grid-area: offers; }
   .pg-brand { grid-area: brand; }
   .pg-swaps-btn { grid-area: swaps; }
@@ -706,6 +708,7 @@ body.program :is(h1, h2, h3, section, input, select, textarea, button, summary) 
   .pg-status { gap: var(--s2); }
   .pg-status .chip { font-size: 0; gap: 0; }
   .pg-status .node-chip::before { margin-right: 0; }
+  .pg-status .node-chip svg.chain-glyph { margin-right: 0; }
   .pg-status .chip.quiet { display: none; }
   .pg-swaps-btn .lbl { display: none; }
   .pg-menu > summary > span { display: none; }
@@ -1354,17 +1357,26 @@ body.program:has(main > :is(#ob-root, #sol-root, #btc-root):not([hidden])) #pg-s
 .chain-btn.danger::before { background: var(--alarm); box-shadow: none; }
 .chain-btn.attn::before { background: var(--due); box-shadow: none; }
 
-.pg-list-head { flex-wrap: wrap; gap: var(--s3); }
-.pg-list-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }
-.pg-chain-pills { display: inline-flex; align-items: center; gap: 4px; padding: 3px; border: 1px solid var(--rule); border-radius: 999px; background: var(--panel); }
-.pg-chain-pill { border: 0; background: transparent; color: var(--quiet); font: 500 12.5px/1 var(--sans); padding: 6px 11px; border-radius: 999px; cursor: pointer; transition: background .15s ease, color .15s ease; }
-.pg-chain-pill:hover { color: var(--text); }
+.pg-list-head { flex-wrap: wrap; gap: var(--s3); align-items: center; margin-bottom: var(--s3); }
+.pg-chain-bar { margin: 0 0 var(--s4); }
+.pg-list > .pg-why { margin: 0 0 var(--s4); }
+.pg-chain-pills { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px; border: 1px solid var(--rule); border-radius: 12px; background: var(--panel); max-width: 100%; }
+.pg-chain-pill { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--quiet); font: 500 12.5px/1 var(--sans); padding: 6px 11px; border-radius: 8px; cursor: pointer; white-space: nowrap; transition: background .15s ease, color .15s ease, box-shadow .15s ease; }
+.pg-chain-pill:hover { background: color-mix(in srgb, var(--raise) 65%, transparent); color: var(--text); }
 .pg-chain-pill.is-active { background: var(--raise); color: var(--text); box-shadow: inset 0 0 0 1px var(--rule-2); }
+.pg-chain-pill.chain-eth.is-active { color: var(--eth); background: color-mix(in srgb, var(--eth) 14%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--eth) 45%, var(--rule-2)); }
+.pg-chain-pill.chain-base.is-active { color: #6aa8ff; background: color-mix(in srgb, #0052ff 16%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #0052ff 55%, var(--rule-2)); }
+.pg-chain-pill.chain-optimism.is-active { color: #ff6b7a; background: color-mix(in srgb, #ff0420 15%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #ff0420 50%, var(--rule-2)); }
+.pg-chain-pill.chain-arbitrum.is-active { color: #5ec8ff; background: color-mix(in srgb, #12aaff 15%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #12aaff 50%, var(--rule-2)); }
+.pg-chain-pill.chain-polygon.is-active { color: #bc96ff; background: color-mix(in srgb, var(--pol) 18%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pol) 55%, var(--rule-2)); }
+.pg-chain-pill.chain-bsc.is-active { color: var(--bnb); background: color-mix(in srgb, var(--bnb) 14%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bnb) 50%, var(--rule-2)); }
+.pg-chain-pill.chain-sol.is-active { color: var(--sol); background: color-mix(in srgb, var(--sol) 16%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sol) 50%, var(--rule-2)); }
 .pg-chain-pill:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 
 .pg-row-sub { display: inline-flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
 svg.chain-glyph { width: 16px; height: 16px; flex: none; display: inline-block; vertical-align: middle; }
 svg.chain-glyph.sm { width: 14px; height: 14px; }
+svg.chain-glyph.md { width: 22px; height: 22px; }
 .pg-chain-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 999px; font: 600 11px/1.2 var(--sans); letter-spacing: .01em; border: 1px solid var(--rule-2); color: var(--quiet); }
 .pg-chain-badge.chain-eth { color: var(--eth); border-color: color-mix(in srgb, var(--eth) 45%, var(--rule-2)); }
 .pg-chain-badge.chain-base { color: #5b9dff; border-color: color-mix(in srgb, #0052ff 55%, var(--rule-2)); }
@@ -1374,8 +1386,48 @@ svg.chain-glyph.sm { width: 14px; height: 14px; }
 .pg-chain-badge.chain-bsc { color: var(--bnb); border-color: color-mix(in srgb, var(--bnb) 50%, var(--rule-2)); }
 .pg-chain-badge.chain-sol { color: var(--sol); border-color: color-mix(in srgb, var(--sol) 45%, var(--rule-2)); }
 
-.pg-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--s3); margin-top: var(--s4); }
+.pg-chain-strip { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s2); margin-top: var(--s2); }
+@media (max-width: 759px) { .pg-chain-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 479px) { .pg-chain-strip { grid-template-columns: minmax(0, 1fr); } }
+.pg-empty-chain-btn { display: flex; align-items: center; gap: var(--s3); min-width: 0; padding: 10px 12px; border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--bg); color: var(--text); text-align: left; cursor: pointer; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+.pg-empty-chain-btn:hover:not([disabled]) { background: var(--raise); border-color: var(--edge); }
+.pg-empty-chain-btn.chain-eth:hover:not([disabled]) { border-color: color-mix(in srgb, var(--eth) 65%, var(--rule-2)); background: color-mix(in srgb, var(--eth) 10%, var(--bg)); }
+.pg-empty-chain-btn.chain-base:hover:not([disabled]) { border-color: color-mix(in srgb, #3b82ff 70%, var(--rule-2)); background: color-mix(in srgb, #0052ff 12%, var(--bg)); }
+.pg-empty-chain-btn.chain-optimism:hover:not([disabled]) { border-color: color-mix(in srgb, #ff4d5e 65%, var(--rule-2)); background: color-mix(in srgb, #ff0420 11%, var(--bg)); }
+.pg-empty-chain-btn.chain-arbitrum:hover:not([disabled]) { border-color: color-mix(in srgb, #33b8ff 65%, var(--rule-2)); background: color-mix(in srgb, #12aaff 11%, var(--bg)); }
+.pg-empty-chain-btn.chain-polygon:hover:not([disabled]) { border-color: color-mix(in srgb, #a675ff 70%, var(--rule-2)); background: color-mix(in srgb, var(--pol) 14%, var(--bg)); }
+.pg-empty-chain-btn.chain-bsc:hover:not([disabled]) { border-color: color-mix(in srgb, var(--bnb) 65%, var(--rule-2)); background: color-mix(in srgb, var(--bnb) 10%, var(--bg)); }
+.pg-empty-chain-btn.chain-sol:hover:not([disabled]) { border-color: color-mix(in srgb, var(--sol) 65%, var(--rule-2)); background: color-mix(in srgb, var(--sol) 12%, var(--bg)); }
+.pg-empty-chain-btn[disabled] { opacity: .55; cursor: not-allowed; }
+.pg-empty-chain-meta { display: grid; gap: 2px; min-width: 0; }
+.pg-empty-chain-name { font: 600 13.5px/1.2 var(--display); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-empty-chain-assets { font: 400 11.5px/1.2 var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-empty-actions { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: var(--s3); margin-top: var(--s3); }
 .pg-empty-offers { border-color: var(--edge); color: var(--text); }
+
+.pg-filter-empty-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3) var(--s4); margin-top: var(--s4); padding: var(--s4) var(--s5); border: 1px solid var(--rule-2); border-radius: var(--r-panel); background: var(--panel); }
+.pg-filter-empty-head { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
+.pg-filter-empty-head p { margin: 0; color: var(--text); font-size: 14.5px; }
+.pg-filter-empty-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+
+/* v0.5.1 first-class 7-chain visual selector bar in New swap & Post an offer */
+.ns-chains-sec { padding-top: 0; border-top: 0; gap: var(--s3); }
+.ns-chains { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: var(--s2); }
+.ns-chain-btn { display: flex; align-items: center; gap: var(--s2); min-width: 0; min-height: 54px; padding: 9px 11px; border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--panel); color: var(--text); text-align: left; cursor: pointer; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease); }
+.ns-chain-btn:hover { background: var(--raise); border-color: var(--edge); }
+.ns-chain-btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.ns-chain-meta { display: grid; gap: 2px; min-width: 0; }
+.ns-chain-name { font: 600 13.5px/1.2 var(--display); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-chain-assets { font: 400 11px/1.2 var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ns-chain-btn[aria-pressed="true"] { background: var(--raise); border-color: var(--text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 35%, transparent); }
+.ns-chain-btn[aria-pressed="true"] .ns-chain-assets { color: var(--quiet); }
+.ns-chain-btn.chain-eth[aria-pressed="true"] { border-color: var(--eth); background: color-mix(in srgb, var(--eth) 12%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--eth) 45%, transparent); }
+.ns-chain-btn.chain-base[aria-pressed="true"] { border-color: #3b82ff; background: color-mix(in srgb, #0052ff 14%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #3b82ff 50%, transparent); }
+.ns-chain-btn.chain-optimism[aria-pressed="true"] { border-color: #ff4d5e; background: color-mix(in srgb, #ff0420 13%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #ff4d5e 45%, transparent); }
+.ns-chain-btn.chain-arbitrum[aria-pressed="true"] { border-color: #33b8ff; background: color-mix(in srgb, #12aaff 13%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #33b8ff 45%, transparent); }
+.ns-chain-btn.chain-polygon[aria-pressed="true"] { border-color: #a675ff; background: color-mix(in srgb, var(--pol) 16%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #a675ff 50%, transparent); }
+.ns-chain-btn.chain-bsc[aria-pressed="true"] { border-color: var(--bnb); background: color-mix(in srgb, var(--bnb) 12%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bnb) 45%, transparent); }
+.ns-chain-btn.chain-sol[aria-pressed="true"] { border-color: var(--sol); background: color-mix(in srgb, var(--sol) 14%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sol) 45%, transparent); }
 
 .btn.pg-chime-btn { width: 32px; min-height: 32px; padding: 0; }
 .pg-chime-btn.is-muted { color: var(--faint); opacity: .75; }

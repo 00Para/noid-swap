@@ -131,3 +131,219 @@ test("dynamic per-chain filter pills appear for non-L1 EVM profiles, render chai
   await multi.press("pg-pill-all");
   assert.equal(multi.rows(), 4);
 });
+
+test("v0.5.1: Your swaps shows all 7 chain filter pills + empty 7-chain launch grid when Multi-EVM profiles exist, routes directly to pre-selected network, and fails closed when EVM_L2_UI_ENABLED=false", async () => {
+  const PIN_L1 = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
+  const PIN_MULTI = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
+  const PIN_ERC20 = "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8";
+  const multiForm = {
+    assets: ["ETH", "USDT", "USDC"],
+    roles: ["alice", "bob"],
+    profiles: {
+      production: { chain: 1, mainnet: true, native_asset: "ETH", erc20_decimals: 6, max_noid: 20000, max_eth: 1, contract: PIN_L1, assets: { ETH: { contract: PIN_L1, deployed: true }, USDT: { contract: PIN_ERC20, token: "0xdac17f958d2ee523a2206206994597c13d831ec7", max_amount: 2500, deployed: true }, USDC: { contract: PIN_ERC20, token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", max_amount: 2500, deployed: true } } },
+      base: { chain: 8453, mainnet: true, native_asset: "ETH", erc20_decimals: 6, max_noid: 20000, max_eth: 1, contract: PIN_MULTI, assets: { ETH: { contract: PIN_MULTI, deployed: true }, USDC: { contract: PIN_ERC20, token: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", max_amount: 2500, deployed: true } } },
+      optimism: { chain: 10, mainnet: true, native_asset: "ETH", erc20_decimals: 6, max_noid: 20000, max_eth: 1, contract: PIN_MULTI },
+      arbitrum: { chain: 42161, mainnet: true, native_asset: "ETH", erc20_decimals: 6, max_noid: 20000, max_eth: 1, contract: PIN_MULTI },
+      polygon: { chain: 137, mainnet: true, native_asset: "POL", erc20_decimals: 6, max_noid: 20000, max_eth: 5000, contract: PIN_MULTI },
+      bsc: { chain: 56, mainnet: true, native_asset: "BNB", erc20_decimals: 18, fee_model: "legacy_gas_price", max_noid: 20000, max_eth: 5, contract: PIN_MULTI },
+    },
+  };
+  const emptyPage = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], sol_swaps: [], form: multiForm }) }),
+      "GET /api/settings": { ok: true, settings: { v: 1, eth_payout_profile: "production" } },
+    }),
+  });
+
+  // 1. All 7 chain filter pills + All render immediately even with 0 swaps, each with inline SVG glyph
+  const pills = emptyPage.byId("pg-root").all((n) => has(n, "pg-chain-pill"));
+  assert.deepEqual(
+    pills.map((n) => n.attrs.id),
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-optimism", "pg-pill-arbitrum", "pg-pill-polygon", "pg-pill-bsc", "pg-pill-sol"],
+  );
+  assert.equal(textOf(emptyPage.byId("pg-pill-bsc")).trim(), "BNB Chain");
+  for (const ck of ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]) {
+    assert.ok(emptyPage.byId(`pg-pill-${ck}`).querySelector(`svg.chain-glyph.chain-${ck}`), `${ck} pill renders inline SVG glyph`);
+  }
+
+  // 2. Empty state renders 7-chain interactive launch grid (#pg-empty-chains) and clicking Base pre-selects base in + New swap
+  const chainStrip = emptyPage.byId("pg-empty-chains");
+  assert.ok(chainStrip, "#pg-empty-chains rendered in empty state");
+  const chainBtns = chainStrip.all((n) => has(n, "pg-empty-chain-btn"));
+  assert.equal(chainBtns.length, 7);
+  for (const ck of ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]) {
+    const btn = emptyPage.byId(`pg-empty-chain-${ck}`);
+    assert.ok(btn && btn.querySelector(`svg.chain-glyph.chain-${ck}.md`), `${ck} empty launch card has md SVG glyph`);
+  }
+  await emptyPage.byId("pg-empty-chain-base").click();
+  await emptyPage.flush();
+  assert.equal(emptyPage.byId("ns-profile").value, "base", "clicking Base launch card opens New swap pre-selected on base");
+  assert.equal(emptyPage.byId("ns-contract").value, PIN_MULTI, "Base pinned HTLC prefilled");
+  assert.equal(emptyPage.byId("ns-chain-base").attrs["aria-pressed"], "true", "Base button active in #ns-chain-bar");
+  const baseTiles = emptyPage.byId("pg-root").all((n) => has(n, "ns-tile")).map((t) => textOf(t).replace(/\s+/g, " ").trim());
+  assert.deepEqual(baseTiles, ["ETH on Base", "USDC on Base"]);
+
+  // 3. Empty filter card when swaps exist on Ethereum but user filters to Base -> one-click New Base swap
+  const filteredPage = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [eth(SW(1), { profile: "production" })], form: multiForm }) }),
+      "GET /api/settings": { ok: true, settings: { v: 1, eth_payout_profile: "production" } },
+    }),
+  });
+  await filteredPage.byId("pg-pill-base").click();
+  await filteredPage.flush();
+  assert.ok(filteredPage.byId("pg-filter-empty-card"), "empty filter card rendered");
+  assert.equal(textOf(filteredPage.byId("pg-filter-none")).trim(), "No swaps with a leg on Base.");
+  assert.equal(textOf(filteredPage.byId("pg-filter-start")).trim(), "New Base swap");
+  await filteredPage.byId("pg-filter-start").click();
+  await filteredPage.flush();
+  assert.equal(filteredPage.byId("ns-profile").value, "base", "New Base swap CTA opens New swap pre-selected on base");
+
+  // 4. Fail-closed when EVM_L2_UI_ENABLED === false
+  const gatedPage = await loadPage({
+    patch: (win) => {
+      win.NoidRelease = Object.freeze({ BTC_UI_ENABLED: false, EVM_L2_UI_ENABLED: false, SOL_USDT_UI_ENABLED: false, SOL_START_ON_MAINNET: true, TEST_NETWORKS_HIDDEN: true });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], sol_swaps: [], form: multiForm }) }),
+    }),
+  });
+  assert.deepEqual(
+    gatedPage.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id),
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-sol"],
+    "EVM_L2_UI_ENABLED=false hides all L2 pills fail-closed",
+  );
+  assert.equal(gatedPage.byId("pg-empty-chains"), null, "EVM_L2_UI_ENABLED=false hides 7-chain empty launch grid fail-closed");
+});
+
+test("v0.5.1 audit (HIGH-2, MED-2, LOW-3, B.4): fail-closed Solana/L2 CTAs, partial profiles filter pills & cards, no duplicate Show all button, and openWithAsset routing", async () => {
+  const PIN_L1 = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
+  const PIN_MULTI = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
+  const partialForm = {
+    assets: ["ETH", "USDT", "USDC"],
+    roles: ["alice", "bob"],
+    profiles: {
+      production: { chain: 1, mainnet: true, native_asset: "ETH", erc20_decimals: 6, max_noid: 20000, max_eth: 1, contract: PIN_L1 },
+      base: { chain: 8453, mainnet: true, native_asset: "ETH", erc20_decimals: 6, max_noid: 20000, max_eth: 1, contract: PIN_MULTI },
+    },
+  };
+
+  // 1. MED-2: Partial profiles (production + base only) renders ONLY All/Ethereum/Base/Solana pills and Ethereum/Base/Solana empty cards
+  const partialPage = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ network: "mainnet", swaps: [], sol_swaps: [], form: partialForm }) }),
+    }),
+  });
+  assert.deepEqual(
+    partialPage.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id),
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-sol"],
+    "partial profiles only show backed L2 filter pills",
+  );
+  assert.deepEqual(
+    partialPage.byId("pg-empty-chains").all((n) => has(n, "pg-empty-chain-btn")).map((n) => n.attrs.id),
+    ["pg-empty-chain-eth", "pg-empty-chain-base", "pg-empty-chain-sol"],
+    "partial profiles only render backed empty launch cards",
+  );
+  // Top bar uses compact "Mainnet: real funds" when Multi-EVM profiles exist
+  const barTag = partialPage.byId("pg-bar").all((n) => has(n, "tag") && has(n, "real"))[0];
+  assert.equal(textOf(barTag).trim(), "Mainnet: real funds");
+
+  // LOW-3: #pg-empty-chain-sol calls openWithAsset("sol")
+  const solCalls = [];
+  partialPage.window.No1dSol = { getState: () => ({ open: false }), openWithAsset: (a) => solCalls.push(["openWithAsset", a]), open: () => solCalls.push(["open"]) };
+  await partialPage.byId("pg-empty-chain-sol").click();
+  assert.deepEqual(solCalls, [["openWithAsset", "sol"]]);
+
+  // 2. HIGH-2(a): ns.ok === false disables #pg-empty-chain-sol and omits #pg-filter-start for Solana
+  const blockedEmpty = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({
+        status: 200,
+        body: F.prog({ swaps: [], sol_swaps: [], form: partialForm, new_swap_allowed: { ok: false, why: "Confirm recovery code first." } }),
+      }),
+    }),
+  });
+  assert.equal(blockedEmpty.byId("pg-empty-chain-sol").disabled, true, "ns.ok=false disables #pg-empty-chain-sol");
+  assert.equal(blockedEmpty.byId("pg-empty-chain-base").disabled, true, "ns.ok=false disables #pg-empty-chain-base");
+
+  const blockedFiltered = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({
+        status: 200,
+        body: F.prog({ swaps: [eth(SW(1), { profile: "production" })], form: partialForm, new_swap_allowed: { ok: false, why: "Confirm recovery code first." } }),
+      }),
+    }),
+  });
+  await blockedFiltered.byId("pg-pill-sol").click();
+  await blockedFiltered.flush();
+  assert.equal(blockedFiltered.byId("pg-filter-start"), null, "ns.ok=false omits #pg-filter-start for Solana");
+  assert.equal(textOf(blockedFiltered.byId("pg-filter-none")).trim(), "No swaps with a leg on Solana.");
+
+  // 2b. HIGH-2(a) with noKey (missing token hash) disables #pg-empty-chain-sol & omits #pg-filter-start
+  const noKeyEmpty = await loadPage({
+    hash: "",
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], sol_swaps: [], form: partialForm }) }),
+    }),
+  });
+  assert.equal(noKeyEmpty.byId("pg-empty-chain-sol").disabled, true, "noKey disables #pg-empty-chain-sol");
+
+  // 3. HIGH-2(b): L2 chainFilter with EVM_L2_UI_ENABLED=false omits #pg-filter-start even when swaps exist
+  const gatedFiltered = await loadPage({
+    patch: (win) => {
+      win.NoidRelease = Object.freeze({ BTC_UI_ENABLED: false, EVM_L2_UI_ENABLED: false, SOL_USDT_UI_ENABLED: false, SOL_START_ON_MAINNET: true, TEST_NETWORKS_HIDDEN: true });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({
+        status: 200,
+        body: F.prog({
+          swaps: [eth(SW(1), { profile: "base", give: half("noid", "5"), get: half("eth", "0.001") })],
+          form: partialForm,
+        }),
+      }),
+    }),
+  });
+  // Select Base pill (present dynamically because of existing base swap), then remove base swap on refresh
+  await gatedFiltered.byId("pg-pill-base").click();
+  await gatedFiltered.flush();
+  assert.equal(gatedFiltered.byId("pg-root").all((n) => has(n, "pg-swap")).length, 1);
+
+  // Also test directly via program.swapList when chainFilter is active on a chain with 0 matching swaps and EVM_L2_UI_ENABLED=false
+  const gatedZeroBase = await loadPage({
+    patch: (win) => {
+      win.NoidRelease = Object.freeze({ BTC_UI_ENABLED: false, EVM_L2_UI_ENABLED: false, SOL_USDT_UI_ENABLED: false, SOL_START_ON_MAINNET: true, TEST_NETWORKS_HIDDEN: true });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({
+        status: 200,
+        body: F.prog({
+          swaps: [eth(SW(1), { profile: "production" }), eth(SW(2), { profile: "base" })],
+          form: partialForm,
+        }),
+      }),
+    }),
+  });
+  await gatedZeroBase.byId("pg-pill-base").click();
+  await gatedZeroBase.flush();
+  // Re-render swapList with only an Ethereum swap while chainFilter="base" remains set
+  const listNode = gatedZeroBase.window.NoidProgram.swapList(
+    F.prog({ swaps: [eth(SW(1), { profile: "production" })], form: partialForm }),
+    { go: () => {}, openSwap: () => {}, openProgram: () => {} },
+  );
+  assert.equal(listNode.all((n) => n.attrs.id === "pg-filter-start").length, 0, "EVM_L2_UI_ENABLED=false omits #pg-filter-start on L2 filter");
+
+  // 4. B.4 & LOW-3: #pg-filter-empty-card omits duplicate Show all swaps button and Solana CTA routes via openWithAsset("sol")
+  const solEmptyFilter = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [eth(SW(1), { profile: "production" })], form: partialForm }) }),
+    }),
+  });
+  await solEmptyFilter.byId("pg-pill-sol").click();
+  await solEmptyFilter.flush();
+  assert.ok(solEmptyFilter.byId("pg-filter-empty-card"));
+  assert.equal(solEmptyFilter.byId("pg-filter-show-all"), null, "no duplicate Show all swaps button inside empty filter card");
+  const filterSolCalls = [];
+  solEmptyFilter.window.No1dSol = { getState: () => ({ open: false }), openWithAsset: (a) => filterSolCalls.push(["openWithAsset", a]), open: () => filterSolCalls.push(["open"]) };
+  await solEmptyFilter.byId("pg-filter-start").click();
+  assert.deepEqual(filterSolCalls, [["openWithAsset", "sol"]]);
+});

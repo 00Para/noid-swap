@@ -245,9 +245,18 @@
     optimism: "Optimism",
     arbitrum: "Arbitrum",
     polygon: "Polygon",
-    bsc: "BSC",
+    bsc: "BNB Chain",
     sol: "Solana",
   });
+  const MAINNET_CHAIN_CARDS = Object.freeze([
+    { chain: "eth", profile: "production", name: "Ethereum", assets: "ETH · USDT · USDC" },
+    { chain: "base", profile: "base", name: "Base", assets: "ETH · USDC" },
+    { chain: "optimism", profile: "optimism", name: "Optimism", assets: "ETH · USDC · USDT" },
+    { chain: "arbitrum", profile: "arbitrum", name: "Arbitrum", assets: "ETH · USDC · USDT" },
+    { chain: "polygon", profile: "polygon", name: "Polygon", assets: "POL · USDC · USDT" },
+    { chain: "bsc", profile: "bsc", name: "BNB Chain", assets: "BNB · USDT · USDC" },
+    { chain: "sol", profile: "sol", name: "Solana", assets: "SOL · USDC" },
+  ]);
   const EVM_PROFILE_BADGE = Object.freeze({
     base: "Base",
     "base-sepolia": "Base Sepolia",
@@ -294,7 +303,8 @@
     const openMainnetSwaps = rawSwaps.filter((s) => s && s.network === "mainnet" && (s.active === true || !s.phase));
     const hasL1MainnetOpen = openMainnetSwaps.some((s) => !s.profile || s.profile === "production");
     const hasNonL1MainnetOpen = openMainnetSwaps.some((s) => typeof s.profile === "string" && s.profile !== "production" && MAINNET_PROFILE_SET.has(s.profile));
-    const mainnetTagText = hasNonL1MainnetOpen && !hasL1MainnetOpen ? "Mainnet: real funds" : "Ethereum mainnet: real funds";
+    const hasMultiEvmBar = evmL2UiEnabled() && Boolean(prog && prog.form && prog.form.profiles && EXTRA_EVM_MAINNET_KEYS.some((k) => Boolean(prog.form.profiles[k])));
+    const mainnetTagText = hasMultiEvmBar || (hasNonL1MainnetOpen && !hasL1MainnetOpen) ? "Mainnet: real funds" : "Ethereum mainnet: real funds";
     const activeTestSwaps = rawSwaps.filter((s) => s && s.active === true && s.network !== "mainnet");
     const hasL1TestActive = activeTestSwaps.some((s) => !s.profile || s.profile === "sepolia" || s.profile === "rehearsal");
     const testNetChipText = activeTestSwaps.length > 0 && !hasL1TestActive ? "EVM test network" : "Ethereum test network";
@@ -729,22 +739,28 @@
         key ? chainMark(key, "sm") : null,
         label
       );
-    const extraChainsPresent = EXTRA_EVM_MAINNET_KEYS.filter(
-      (ck) => swaps.some((s) => !isSolSwapItem(s) && swapChainKey(s) === ck) || chainFilter === ck
+    const formProfiles = (prog && prog.form && prog.form.profiles) || null;
+    const backedExtraMainnets = evmL2UiEnabled() && formProfiles ? EXTRA_EVM_MAINNET_KEYS.filter((k) => Boolean(formProfiles[k])) : [];
+    const hasMultiEvm = backedExtraMainnets.length > 0;
+    const extraChainsShown = EXTRA_EVM_MAINNET_KEYS.filter(
+      (ck) =>
+        backedExtraMainnets.includes(ck) ||
+        swaps.some((s) => !isSolSwapItem(s) && swapChainKey(s) === ck) ||
+        chainFilter === ck
     );
     const headerPills = el(
       "div",
       { class: "pg-chain-pills", role: "group", "aria-label": "Filter swaps by chain" },
       pill("pg-pill-all", null, "All"),
       pill("pg-pill-eth", "eth", "Ethereum"),
-      ...extraChainsPresent.map((ck) => pill(`pg-pill-${ck}`, ck, CHAIN_PILL_LABEL[ck] || CHAIN_NAME[ck])),
+      ...extraChainsShown.map((ck) => pill(`pg-pill-${ck}`, ck, CHAIN_PILL_LABEL[ck] || CHAIN_NAME[ck])),
       pill("pg-pill-sol", "sol", "Solana")
     );
     root.appendChild(
       el(
         "div",
         { class: "card-head pg-list-head" },
-        el("div", { class: "pg-list-title" }, el("h1", { id: "pg-h-swaps", text: "Your swaps" }), headerPills),
+        el("h1", { id: "pg-h-swaps", text: "Your swaps" }),
         el(
           "div",
           { class: "right" },
@@ -754,6 +770,7 @@
         )
       )
     );
+    root.appendChild(el("div", { class: "pg-chain-bar" }, headerPills));
     if (noKey) root.appendChild(el("p", { class: "pg-why", id: "pg-new-why", text: KEY_LOST_PROGRAM }));
     else if (!ns.ok) root.appendChild(el("p", { class: "pg-why", id: "pg-new-why", text: ns.why || "A new swap cannot start now." }));
     const notice = noticeBox(prog && prog.update);
@@ -772,13 +789,54 @@
         const btn = d ? d.getElementById("pg-ob-toggle") || d.getElementById("orderbook-toggle") : null;
         if (btn && typeof btn.click === "function") btn.click();
       };
+      const openSolFromList = () => {
+        if (!ns.ok || noKey) return;
+        const sp = solPanelApi();
+        if (!sp) return;
+        if (typeof sp.openWithAsset === "function") sp.openWithAsset("sol");
+        else if (typeof sp.open === "function") sp.open();
+      };
+      const emptyCards = hasMultiEvm
+        ? MAINNET_CHAIN_CARDS.filter((c) => c.chain === "sol" || Boolean(formProfiles && formProfiles[c.profile]))
+        : [];
+      const emptyChains = emptyCards.length
+        ? el(
+            "div",
+            { class: "pg-chain-strip", id: "pg-empty-chains", role: "group", "aria-label": "Start a swap by network" },
+            ...emptyCards.map((c) => {
+              const isSol = c.chain === "sol";
+              const disabled = isSol ? (ns.ok && !noKey && solPanelApi() ? null : true) : ns.ok && !noKey ? null : true;
+              return el(
+                "button",
+                {
+                  id: `pg-empty-chain-${c.chain}`,
+                  type: "button",
+                  class: `pg-empty-chain-btn chain-${c.chain}`,
+                  disabled,
+                  onclick: () => {
+                    if (isSol) openSolFromList();
+                    else h.go("new", { profile: c.profile });
+                  },
+                },
+                chainMark(c.chain, "md"),
+                el("span", { class: "pg-empty-chain-meta" }, el("span", { class: "pg-empty-chain-name", text: c.name }), el("span", { class: "pg-empty-chain-assets", text: c.assets }))
+              );
+            })
+          )
+        : null;
       root.appendChild(
         el(
           "div",
           { class: "pg-empty" },
           el("img", { class: "mark", src: "/mark.svg", alt: "", width: 44, height: 44 }),
           el("h2", { text: "No swaps yet" }),
-          el("p", { text: "Make one with New swap, or take an offer from the Offers screen." }),
+          el("p", {
+            class: "pg-empty-sub",
+            text: emptyCards.length
+              ? `Bridge-free atomic swaps between NOID and ${emptyCards.length} live mainnets — zero bridges, zero custody, 0% fees.`
+              : "Make one with New swap, or take an offer from the Offers screen.",
+          }),
+          emptyChains,
           el(
             "div",
             { class: "pg-empty-actions" },
@@ -800,7 +858,58 @@
         for (const s of over) ul.appendChild(swapRow(s, h));
       }
       root.appendChild(ul);
-      if (!shown.length) root.appendChild(el("p", { class: "plain", id: "pg-filter-none", text: `No swaps with a leg on ${CHAIN_NAME[chainFilter]}.` }));
+      if (!shown.length) {
+        const isExtraL2 = EXTRA_EVM_MAINNET_KEYS.includes(chainFilter);
+        const isSevenChain = chainFilter === "eth" || chainFilter === "sol" || isExtraL2;
+        const canStartFiltered =
+          chainFilter === "sol"
+            ? Boolean(ns.ok && !noKey && solPanelApi())
+            : isExtraL2
+              ? Boolean(ns.ok && !noKey && evmL2UiEnabled() && formProfiles && formProfiles[chainFilter])
+              : chainFilter === "eth"
+                ? Boolean(ns.ok && !noKey)
+                : false;
+        if (isSevenChain && canStartFiltered) {
+          const ctaName = CHAIN_PILL_LABEL[chainFilter] || CHAIN_NAME[chainFilter];
+          root.appendChild(
+            el(
+              "div",
+              { class: `pg-filter-empty-card chain-${chainFilter}`, id: "pg-filter-empty-card" },
+              el(
+                "div",
+                { class: "pg-filter-empty-head" },
+                chainMark(chainFilter, "md"),
+                el("p", { class: "plain", id: "pg-filter-none", text: `No swaps with a leg on ${CHAIN_NAME[chainFilter]}.` })
+              ),
+              el(
+                "div",
+                { class: "pg-filter-empty-actions" },
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn primary sm",
+                    id: "pg-filter-start",
+                    onclick: () => {
+                      if (chainFilter === "sol") {
+                        const sp = solPanelApi();
+                        if (!sp) return;
+                        if (typeof sp.openWithAsset === "function") sp.openWithAsset("sol");
+                        else if (typeof sp.open === "function") sp.open();
+                      } else {
+                        h.go("new", { profile: chainFilter === "eth" ? "production" : chainFilter });
+                      }
+                    },
+                  },
+                  `New ${ctaName} swap`
+                )
+              )
+            )
+          );
+        } else {
+          root.appendChild(el("p", { class: "plain", id: "pg-filter-none", text: `No swaps with a leg on ${CHAIN_NAME[chainFilter]}.` }));
+        }
+      }
     }
     const b = prog && prog.board;
     if (b && b.enabled === true) {
@@ -1139,7 +1248,6 @@
     };
     const str = (x) => (typeof x === "string" ? x : "");
     const profiles = (prog && prog.form && prog.form.profiles) || {};
-    const DEFAULT_PROFILE = profiles.production ? "production" : "sepolia";
     const formAssets = Array.isArray(prog && prog.form && prog.form.assets) ? prog.form.assets.filter((a) => a === "ETH" || a === "USDT" || a === "USDC") : [];
     const hasAssetChoice = formAssets.length > 1;
     const extraMainnets = evmL2UiEnabled() ? MULTI_EVM_MAINNET_PROFILES.filter(([k]) => Boolean(profiles[k])) : [];
@@ -1148,6 +1256,15 @@
     const formProfileOptions = hasExtraMainnets
       ? [NEW_PROFILES[0], ...extraMainnets, ...(testNetworksHidden() ? [] : [NEW_PROFILES[1], NEW_PROFILES[2], ...extraTests])]
       : NEW_PROFILES;
+    const allowedProfileKeys = new Set(formProfileOptions.map(([k]) => k));
+    const requestedProfile =
+      h &&
+      typeof h.initialProfile === "string" &&
+      allowedProfileKeys.has(h.initialProfile) &&
+      (!testNetworksHidden() || isMainnetProf(h.initialProfile))
+        ? h.initialProfile
+        : null;
+    const DEFAULT_PROFILE = requestedProfile || (profiles.production ? "production" : "sepolia");
     const nativeAssetOfProfile = (pName) => (profiles[pName] && typeof profiles[pName].native_asset === "string" && profiles[pName].native_asset) || (pName === "polygon" || pName === "polygon-amoy" ? "POL" : pName === "bsc" || pName === "bsc-testnet" ? "BNB" : "ETH");
     const erc20DecimalsOfProfile = (pName) => (profiles[pName] && Number.isInteger(profiles[pName].erc20_decimals) ? profiles[pName].erc20_decimals : pName === "bsc" || pName === "bsc-testnet" ? 18 : 6);
     const availableAssetsOfProfile = (pName) => {
@@ -1223,7 +1340,8 @@
       return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} ${native} per swap.` : "The program refuses more than its test limit and says how much that is.";
     };
     const noid = reg("noid_amount", field(F, "noid_amount", "You give", textInput(F, "noid_amount", "", "0"), amountHint(DEFAULT_PROFILE, "noid"), "amt amt-noid"));
-    const eth = reg("eth_amount", field(F, "eth_amount", "You get", textInput(F, "eth_amount", "", "0"), amountHint(DEFAULT_PROFILE, "eth"), "amt amt-eth"));
+    const eth = reg("eth_amount", field(F, "eth_amount", "You get", textInput(F, "eth_amount", "", "0"), amountHint(DEFAULT_PROFILE, "eth"), `amt amt-${curAsset.toLowerCase()}`));
+    eth.control.dataset.decimals = isErc20Asset(curAsset) ? String(erc20DecimalsOfProfile(DEFAULT_PROFILE)) : "18";
     const chainNoid = el("span", { class: "on", text: "on Parano1d" });
     const chainEth = el("span", { class: isMainnetProf(DEFAULT_PROFILE) ? "on real" : "on", text: PROFILE_ON[DEFAULT_PROFILE] });
     const tokenNote = el("p", { class: "ns-token-note", id: "ns-token-note", hidden: true });
@@ -1272,10 +1390,21 @@
     const tip = reg("priority_fee_gwei", field(F, "priority_fee_gwei", "Ethereum tip, gwei", textInput(F, "priority_fee_gwei", "", "0.01"), "Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On Ethereum mainnet empty uses 0.05 gwei."));
     const optional = el("details", { class: "newswap-opt", id: "ns-optional" }, el("summary", { text: "Optional settings (the defaults are right for most swaps)" }), el("div", { class: "form-grid" }, version.box, contract.box, optBlock.box, hcLead.box, gas.box, tip.box));
     const OPTIONAL_KEYS = ["contract_version", "contract", "deploy_block", "hc_lead", "gas_price_gwei", "priority_fee_gwei"];
-    // The network choice sits in a closed "Advanced" fold when only Ethereum L1 + testnets exist; when Multi-EVM mainnets (Base, Optimism, Arbitrum, Polygon, BSC) are enabled it opens so users can pick their mainnet.
+    // The network choice sits in a closed "Advanced" fold when only Ethereum L1 + testnets exist; when the 7-chain visual selector bar is active on release mainnets it stays collapsed unless test networks are shown or a testnet/error is active.
     const netAdv = el("details", { class: "newswap-opt ns-net", id: "ns-network-adv" }, el("summary", { text: hasExtraMainnets ? "Network (Ethereum, Base, Optimism, Arbitrum, Polygon, BSC)" : "Advanced: use a test network instead" }), profile.box);
-    if (hasExtraMainnets || DEFAULT_PROFILE !== "production") netAdv.open = true;
-    else if (testNetworksHidden()) netAdv.hidden = true;
+    if (hasExtraMainnets) {
+      if (testNetworksHidden() && isMainnetProf(DEFAULT_PROFILE)) {
+        netAdv.open = false;
+        netAdv.hidden = true;
+      } else {
+        netAdv.open = true;
+        netAdv.hidden = false;
+      }
+    } else if (DEFAULT_PROFILE !== "production") {
+      netAdv.open = true;
+    } else if (testNetworksHidden()) {
+      netAdv.hidden = true;
+    }
     // Almost nobody needs this tick: the program starts with two independent nodes per chain. It stays off, in a closed fold, and opens if the program's answer to a swap needs it.
     const singleFold = el("details", { class: "newswap-opt ns-single", id: "ns-single-fold" }, el("summary", { text: "Advanced: I only have one node per chain" }), el("label", { class: "ack", for: `${F}-single_node_ok` }, single, el("span", {}, " I accept a single node per chain for this swap. ", el("strong", { text: "Never tick this for a swap with someone you do not know:" }), " one node that lies can make the program act on a false chain. Leave it empty unless you control both sides.")));
     const general = el("p", { class: "attn", id: "ns-general", role: "alert" });
@@ -1298,7 +1427,7 @@
     let curRole = "alice";
     let bobTyped = false; // the person typed in "Other person's Parano1d address" (a fill by the program does not count)
     let invitation = false; // the form holds values filled from an invitation
-    let lastPin = pinOf(DEFAULT_PROFILE, "ETH");
+    let lastPin = pinOf(DEFAULT_PROFILE, curAsset);
     let refreshAll = () => {}; // set below: redraws the launch lines, the read-backs and the compare ticks
     let syncGo = () => {}; // set below
     let syncLimitsCard = () => {}; // set below
@@ -1377,6 +1506,7 @@
           tip.hint.textContent = `Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On ${netName} mainnet empty uses ${tipPh} gwei.`;
         }
       }
+      syncChainBar();
     };
     const syncContractNote = () => {
       const pin = pinOf(profile.control.value, curAsset);
@@ -1437,6 +1567,7 @@
     };
     let onAssetChanged = null;
     let syncEvmTiles = () => {};
+    let syncChainBar = () => {};
     const applyAsset = (asset, opts = {}) => {
       const pName = profile.control.value;
       const native = nativeAssetOfProfile(pName);
@@ -1484,9 +1615,66 @@
       bobNoid.label.textContent = BOB_NOID_LABEL[r] || BOB_NOID_LABEL.alice;
       if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(r, curAsset, nativeAssetOfProfile(profile.control.value));
     };
+    let clearingInvitation = false;
+    const pruneExtraProfileOptions = () => {
+      for (const opt of [...(profile.control.children || [])]) {
+        const v = opt && (opt.value || (opt.attrs && opt.attrs.value));
+        if (v && !allowedProfileKeys.has(v)) {
+          if (typeof opt.remove === "function") opt.remove();
+          else if (typeof profile.control.removeChild === "function") profile.control.removeChild(opt);
+        }
+      }
+    };
+    const clearInvitation = (nextProfile = DEFAULT_PROFILE) => {
+      if (clearingInvitation) return;
+      clearingInvitation = true;
+      try {
+        invitation = false;
+        inviteBox.classList.remove("filled");
+        noid.control.value = "";
+        eth.control.value = "";
+        bobEth.control.value = "";
+        bobNoid.control.value = "";
+        bobTyped = false;
+        version.control.value = "1";
+        pruneExtraProfileOptions();
+        const target =
+          typeof nextProfile === "string" &&
+          allowedProfileKeys.has(nextProfile) &&
+          (!testNetworksHidden() || isMainnetProf(nextProfile))
+            ? nextProfile
+            : DEFAULT_PROFILE;
+        profile.control.value = target;
+        const targetNative = nativeAssetOfProfile(target);
+        curAsset = targetNative;
+        invToken = null;
+        if (ethAsset) ethAsset.control.value = targetNative;
+        contract.control.value = pinOf(target, targetNative);
+        lastPin = pinOf(target, targetNative);
+        invNote.hidden = true;
+        invNote.textContent = "";
+        invCodeInput.value = "";
+        if (hasExtraMainnets && testNetworksHidden() && isMainnetProf(target) && !(by.profile && by.profile.err.textContent)) {
+          netAdv.open = false;
+          netAdv.hidden = true;
+        }
+        syncProfileFields();
+        if (hasExtraMainnets) syncEvmTiles();
+        applyAsset(targetNative, { keepContract: true });
+        syncEthPayout();
+        refreshAll();
+      } finally {
+        clearingInvitation = false;
+      }
+    };
     /** A network change replaces an empty or old-pin contract by the new pin (none: empties it and opens the optional settings). */
     const onNetwork = () => {
+      if (clearingInvitation) return;
       const pName = profile.control.value;
+      if (invitation) {
+        clearInvitation(pName);
+        return;
+      }
       const avail = availableAssetsOfProfile(pName);
       const native = nativeAssetOfProfile(pName);
       syncProfileFields();
@@ -1512,30 +1700,6 @@
       syncEthPayout();
       syncLimitsCard();
       syncGo();
-    };
-    const clearInvitation = () => {
-      invitation = false;
-      inviteBox.classList.remove("filled");
-      noid.control.value = "";
-      eth.control.value = "";
-      bobEth.control.value = "";
-      bobNoid.control.value = "";
-      bobTyped = false;
-      version.control.value = "1";
-      profile.control.value = DEFAULT_PROFILE;
-      const defNative = nativeAssetOfProfile(DEFAULT_PROFILE);
-      curAsset = defNative;
-      invToken = null;
-      if (ethAsset) ethAsset.control.value = defNative;
-      contract.control.value = pinOf(DEFAULT_PROFILE, defNative);
-      lastPin = pinOf(DEFAULT_PROFILE, defNative);
-      invNote.hidden = true;
-      invNote.textContent = "";
-      invCodeInput.value = "";
-      syncProfileFields();
-      applyAsset(defNative, { keepContract: true });
-      syncEthPayout();
-      refreshAll();
     };
     const onRole = () => {
       const r = role.control.value;
@@ -1948,6 +2112,9 @@
       if (!mainnet) {
         netAdv.hidden = false;
         netAdv.open = true; // a test network is chosen (an invitation for one, say): the person must see it
+      } else if (hasExtraMainnets && testNetworksHidden() && !(by.profile && by.profile.err.textContent)) {
+        netAdv.open = false;
+        netAdv.hidden = true;
       }
       if (limitsFold) limitsFold.hidden = !mainnet;
       drawMarket();
@@ -2033,6 +2200,69 @@
     // "Swap NOID with": one row of coins, each with its mark and its chain. The Ethereum coins set the form's asset; the Solana coins open
     // the Solana panel on that coin (a Solana swap has its own panel and its own file), so a person never hunts for a separate button.
     const solPanel = () => (typeof window !== "undefined" && window.NoidSolPanel && typeof window.NoidSolPanel.openWithAsset === "function" ? window.NoidSolPanel : null);
+    const chainBtns = [];
+    let chainSec = null;
+    if (hasExtraMainnets) {
+      const chainBar = el("div", { class: "ns-chains", id: "ns-chain-bar", role: "group", "aria-label": "Choose network" });
+      for (const c of MAINNET_CHAIN_CARDS) {
+        if (c.chain === "sol") {
+          if (!solPanel()) continue;
+          const btn = el(
+            "button",
+            {
+              id: "ns-chain-sol",
+              type: "button",
+              class: "ns-chain-btn chain-sol",
+              onclick: async () => {
+                if (h && h.cancel) h.cancel();
+                await solPanel().openWithAsset("sol", offerMode ? { offer: true } : undefined);
+              },
+            },
+            chainMark("sol", "md"),
+            el("span", { class: "ns-chain-meta" }, el("span", { class: "ns-chain-name", text: c.name }), el("span", { class: "ns-chain-assets", text: c.assets }))
+          );
+          chainBar.appendChild(btn);
+          continue;
+        }
+        if (!allowedProfileKeys.has(c.profile)) continue;
+        const btn = el(
+          "button",
+          {
+            id: `ns-chain-${c.profile}`,
+            type: "button",
+            class: `ns-chain-btn chain-${c.chain}`,
+            "aria-pressed": "false",
+            onclick: () => {
+              if (invitation) {
+                clearInvitation(c.profile);
+                return;
+              }
+              if (profile.control.value !== c.profile) {
+                profile.control.value = c.profile;
+                onNetwork();
+              } else {
+                syncChainBar();
+              }
+              refreshAll();
+            },
+          },
+          chainMark(c.chain, "md"),
+          el("span", { class: "ns-chain-meta" }, el("span", { class: "ns-chain-name", text: c.name }), el("span", { class: "ns-chain-assets", text: c.assets }))
+        );
+        chainBtns.push({ btn, profile: c.profile });
+        chainBar.appendChild(btn);
+      }
+      syncChainBar = () => {
+        const curProf = profile.control.value;
+        for (const item of chainBtns) {
+          const active = item.profile === curProf;
+          item.btn.setAttribute("aria-pressed", active ? "true" : "false");
+          item.btn.classList.toggle("is-active", active);
+        }
+      };
+      syncChainBar();
+      chainSec = el("section", { class: "ns-sec ns-chains-sec", id: "ns-chain-sec", "aria-labelledby": "ns-h-chain" }, el("h2", { id: "ns-h-chain", text: "Choose network" }), chainBar);
+    }
     const pickTiles = [];
     const pickRow = el("div", { class: "ns-tiles", role: "group", "aria-label": offerMode ? "You give" : "Swap NOID with" });
     const addTile = (chain, asset, chainLabel) => {
@@ -2067,7 +2297,7 @@
       const evmChainText = Object.prototype.hasOwnProperty.call(EVM_PROFILE_BADGE, pName) ? `on ${EVM_PROFILE_BADGE[pName]}` : "on Ethereum";
       const evmList = hasExtraMainnets ? availableAssetsOfProfile(pName) : ethAsset ? formAssets : ["ETH"];
       for (const a of evmList) addTile("eth", a, evmChainText);
-      if (solPanel()) for (const a of ["SOL", "USDC"]) addTile("sol", a); // a Solana swap has its own panel; for "Post an offer" the panel opens on its own offer screen (SOL or USDC)
+      if (!hasExtraMainnets && solPanel()) for (const a of ["SOL", "USDC"]) addTile("sol", a); // a Solana swap has its own panel; for "Post an offer" the panel opens on its own offer screen (SOL or USDC)
       if (onAssetChanged) onAssetChanged();
     };
     syncEvmTiles = buildPickTiles;
@@ -2083,6 +2313,7 @@
       { class: "pg-form ns", "aria-labelledby": "ns-h" },
       el("div", { class: "card-head" }, el("div", { class: "pg-headL" }, el("button", { type: "button", class: "pg-back", onclick: () => h && h.cancel && h.cancel() }, ic("chevL"), "Your swaps"), el("h1", { id: "ns-h", text: offerMode ? "Post an offer" : "New swap" })), el("div", { class: "right" }, mainnetTag, el("button", { type: "button", class: "btn sm", onclick: () => h && h.cancel && h.cancel() }, "Cancel"))),
       offerBox,
+      chainSec,
       pickSec,
       inviteBox,
       role.box,

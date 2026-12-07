@@ -1869,8 +1869,10 @@
         const st = await PG.loadSettings(); // only to fill the form: a failure leaves the fields empty
         if (myNav !== navSeq) return;
         const fromOffer = !!(opts && opts.offer === true);
+        const initialProfile = opts && typeof opts.profile === "string" ? opts.profile : null;
         state.pgForm = PG.newSwapForm(state.program, st.ok ? st.settings : null, {
           offer: fromOffer,
+          initialProfile,
           created: async (id, fields) => {
             const offerEligible = !fields || (fields.role === "bob" && fields.profile !== "rehearsal");
             if (fromOffer && offerEligible && typeof PG.markOfferFirst === "function") PG.markOfferFirst(id);

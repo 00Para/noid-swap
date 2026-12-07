@@ -1253,19 +1253,24 @@ test("v0.5.0 Track 5B UI: program.js New Swap exposes all 6 EVM mainnets with pi
     ["production", "base", "optimism", "arbitrum", "polygon", "bsc"],
     "New Swap offers all 6 pinned EVM mainnets (hiding testnets while TEST_NETWORKS_HIDDEN=true)",
   );
-  assert.equal(g("ns-network-adv").hidden, false);
-  assert.equal(g("ns-network-adv").open, true);
+  // v0.5.1: 7-chain visual selector bar replaces the buried dropdown on release mainnets; #ns-network-adv stays collapsed/hidden while #ns-profile remains in DOM and synced
+  assert.ok(g("ns-chain-bar"), "#ns-chain-bar rendered at top of New swap");
+  assert.equal(g("ns-network-adv").hidden, true);
+  assert.equal(g("ns-network-adv").open, false);
 
-  // Switch to Polygon -> POL native asset & pinned native HTLC
+  // Switch to Polygon -> POL native asset & pinned native HTLC (and #ns-chain-bar syncs)
   profSel.value = "polygon";
   await profSel.fire("change");
   assert.equal(g("ns-contract").value, PINNED_MULTI_NATIVE);
+  assert.equal(g("ns-chain-polygon").attrs["aria-pressed"], "true");
+  assert.equal(g("ns-chain-production").attrs["aria-pressed"], "false");
   assert.match(textOf(g("ns-mainnet-tag")), /Polygon PoS mainnet: real POL and real NOID/);
 
   // Switch to BSC -> BNB native asset, then USDT -> pinned ERC-20 V2 HTLC + 18-dec Binance-Peg note
   profSel.value = "bsc";
   await profSel.fire("change");
   assert.equal(g("ns-contract").value, PINNED_MULTI_NATIVE);
+  assert.equal(g("ns-chain-bsc").attrs["aria-pressed"], "true");
   assert.match(textOf(g("ns-mainnet-tag")), /BNB Smart Chain mainnet: real BNB and real NOID/);
   const usdtTile = root.all((n) => n.tag === "button" && n.className.includes("ns-tile") && textOf(n).includes("USDT"))[0];
   assert.ok(usdtTile, "BSC USDT tile rendered");
@@ -1274,6 +1279,243 @@ test("v0.5.0 Track 5B UI: program.js New Swap exposes all 6 EVM mainnets with pi
   assert.equal(g("ns-eth_amount").dataset.decimals, "18");
   assert.match(textOf(g("ns-token-note")), /18 decimals/);
   assert.match(textOf(g("ns-token-note")), /Binance-Peg/);
+});
+
+test("v0.5.1 UI: 7-chain visual selector bar in New swap & Post an offer switches networks/contracts/assets, routes Solana, syncs with #ns-profile, and fails closed when EVM_L2_UI_ENABLED=false", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const profiles = {};
+  for (const k of ALL_MAINNETS) {
+    const p = swapform.PROGRAM_PROFILES[k];
+    const specs = swapform.ASSET_SPECS[k] || {};
+    profiles[k] = {
+      chain: p.chain,
+      mainnet: true,
+      native_asset: p.native_asset,
+      fee_model: p.fee_model,
+      erc20_decimals: p.erc20_decimals,
+      max_noid: Number(p.max_noid_micro / 1_000_000n),
+      max_eth: Number(p.max_eth_wei / 10n ** 18n),
+      contract: swapform.PINNED_CONTRACT[k],
+      fee_cap_gwei: swapform.feeDefaultsFor(k).gas_price_gwei,
+      tip_gwei: swapform.feeDefaultsFor(k).priority_fee_gwei,
+      assets: Object.fromEntries(
+        Object.entries(specs).map(([sym, s]) => [
+          sym,
+          { contract: s.pinnedContract, token: s.token, issuer: s.issuer, max_amount: Number(s.maxAmount), deployed: Boolean(s.pinnedContract) },
+        ]),
+      ),
+    };
+  }
+  const caps = { ok: true, solDirConfigured: true, mainnetBlocked: false, passphraseStatus: { ready: true }, swaps: [] };
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ form: { assets: ["ETH", "USDT", "USDC"], roles: ["alice", "bob"], profiles } }) }),
+      "GET /api/settings": { ok: true, settings: { ...programsettings.defaults(), eth_payout_profile: "production" }, payout_history: [], payout_history_state: "ok" },
+      "GET /api/sol/state": { status: 200, body: caps },
+      "GET /api/sol/offers": { ok: true, offers: [] },
+    }),
+  });
+
+  // 1. + New swap renders all 7 chain cards with inline SVG chain logos
+  await page.byId("pg-new").click();
+  await page.flush();
+  const root = page.byId("pg-root");
+  const g = (id) => root.all((n) => n.attrs.id === id)[0];
+  const bar = g("ns-chain-bar");
+  assert.ok(bar, "#ns-chain-bar present in New swap");
+  const expectedIds = ["ns-chain-production", "ns-chain-base", "ns-chain-optimism", "ns-chain-arbitrum", "ns-chain-polygon", "ns-chain-bsc", "ns-chain-sol"];
+  assert.deepEqual(
+    bar.all((n) => n.className.split(/\s+/).includes("ns-chain-btn")).map((n) => n.attrs.id),
+    expectedIds,
+  );
+  for (const id of expectedIds) {
+    assert.ok(g(id).querySelector("svg.chain-glyph.md"), `${id} renders md inline SVG logo`);
+  }
+  assert.equal(g("ns-chain-production").attrs["aria-pressed"], "true");
+
+  // 2. Clicking Polygon card selects polygon + POL + pinned Multi-EVM HTLC + syncs #ns-profile
+  await g("ns-chain-polygon").click();
+  assert.equal(g("ns-profile").value, "polygon");
+  assert.equal(g("ns-chain-polygon").attrs["aria-pressed"], "true");
+  assert.equal(g("ns-chain-production").attrs["aria-pressed"], "false");
+  assert.equal(g("ns-contract").value, PINNED_MULTI_NATIVE);
+  assert.match(textOf(g("ns-mainnet-tag")), /Polygon PoS mainnet: real POL and real NOID/);
+
+  // 3. Clicking BNB Chain card selects bsc + BNB + hides priority tip + 18-dec USDT/USDC
+  await g("ns-chain-bsc").click();
+  assert.equal(g("ns-profile").value, "bsc");
+  assert.equal(g("ns-chain-bsc").attrs["aria-pressed"], "true");
+  assert.equal(g("ns-chain-polygon").attrs["aria-pressed"], "false");
+  assert.equal(g("ns-contract").value, PINNED_MULTI_NATIVE);
+  assert.equal(g("ns-priority_fee_gwei").parent.hidden, true, "BSC hides priority tip");
+  const bscUsdtTile = root.all((n) => n.tag === "button" && n.className.includes("ns-tile") && textOf(n).includes("USDT"))[0];
+  await bscUsdtTile.click();
+  assert.equal(g("ns-contract").value, PINNED_MULTI_ERC20);
+  assert.equal(g("ns-eth_amount").dataset.decimals, "18");
+
+  // 4. Post an offer also renders all 7 chain cards, and clicking Solana opens Solana offer screen
+  await page.byId("pg-bar").querySelector(".pg-swaps-btn").click();
+  await page.flush();
+  await page.byId("pg-post-offer").click();
+  await page.flush();
+  assert.ok(g("ns-chain-bar"), "#ns-chain-bar present in Post an offer");
+  assert.equal(g("ns-chain-bar").all((n) => n.className.split(/\s+/).includes("ns-chain-btn")).length, 7);
+  await g("ns-chain-sol").click();
+  await page.flush();
+  assert.equal(page.byId("sol-root").hidden, false, "Solana card opens Solana panel");
+  assert.ok(page.byId("sol-offer-screen"), "Solana card in Post an offer opens Solana offer screen");
+
+  // 5. Fail-closed: EVM_L2_UI_ENABLED=false hides #ns-chain-bar completely
+  const gated = await loadPage({
+    patch: (win) => {
+      win.NoidRelease = Object.freeze({ BTC_UI_ENABLED: false, EVM_L2_UI_ENABLED: false, SOL_USDT_UI_ENABLED: false, SOL_START_ON_MAINNET: true, TEST_NETWORKS_HIDDEN: true });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ form: { assets: ["ETH", "USDT", "USDC"], roles: ["alice", "bob"], profiles } }) }),
+      "GET /api/settings": { ok: true, settings: { ...programsettings.defaults(), eth_payout_profile: "production" }, payout_history: [], payout_history_state: "ok" },
+    }),
+  });
+  await gated.byId("pg-new").click();
+  await gated.flush();
+  assert.equal(gated.byId("ns-chain-bar"), null, "EVM_L2_UI_ENABLED=false hides #ns-chain-bar fail-closed");
+});
+
+test("v0.5.1 audit (HIGH-1, MED-1, LOW-1, LOW-2, LOW-3, offerMode): invitation cleared & extra options pruned on network switch, testnet initialProfile blocked, decimals initialized, offerMode switching works", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const profiles = {};
+  for (const k of ALL_MAINNETS) {
+    const p = swapform.PROGRAM_PROFILES[k];
+    const specs = swapform.ASSET_SPECS[k] || {};
+    profiles[k] = {
+      chain: p.chain,
+      mainnet: true,
+      native_asset: p.native_asset,
+      fee_model: p.fee_model,
+      erc20_decimals: p.erc20_decimals,
+      max_noid: Number(p.max_noid_micro / 1_000_000n),
+      max_eth: Number(p.max_eth_wei / 10n ** 18n),
+      contract: swapform.PINNED_CONTRACT[k],
+      fee_cap_gwei: swapform.feeDefaultsFor(k).gas_price_gwei,
+      tip_gwei: swapform.feeDefaultsFor(k).priority_fee_gwei,
+      assets: Object.fromEntries(
+        Object.entries(specs).map(([sym, s]) => [
+          sym,
+          { contract: s.pinnedContract, token: s.token, issuer: s.issuer, max_amount: Number(s.maxAmount), deployed: Boolean(s.pinnedContract) },
+        ]),
+      ),
+    };
+  }
+  const fullForm = { assets: ["ETH", "USDT", "USDC"], roles: ["alice", "bob"], profiles };
+  let inviteResp = null;
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ form: fullForm }) }),
+      "GET /api/settings": { ok: true, settings: { ...programsettings.defaults(), eth_payout_profile: "production" }, payout_history: [], payout_history_state: "ok" },
+      "POST /api/invitation/open": () => ({ status: 200, body: { ok: true, chosen: true, fields: inviteResp } }),
+    }),
+  });
+
+  await page.byId("pg-new").click();
+  await page.flush();
+  const root = page.byId("pg-root");
+  const g = (id) => root.all((n) => n.attrs.id === id)[0];
+
+  // LOW-3: #ns-chain-sol omits aria-pressed (it navigates rather than toggling pressed state)
+  assert.equal(g("ns-chain-sol").attrs["aria-pressed"], undefined, "#ns-chain-sol omits aria-pressed");
+
+  // HIGH-1: Load a Polygon invitation (500 POL), then click #ns-chain-production -> clears all invitation fields & resets to Ethereum PIN_L1
+  inviteResp = {
+    role: "alice",
+    profile: "polygon",
+    contract_version: "1",
+    eth_asset: "POL",
+    noid_amount: "250",
+    eth_amount: "500",
+    contract: PINNED_MULTI_NATIVE,
+    bob_noid: BOB_NOID,
+    bob_eth: BOB_ETH,
+  };
+  await g("ns-open-invitation").click();
+  await page.flush();
+  assert.equal(g("ns-profile").value, "polygon");
+  assert.equal(g("ns-eth_amount").value, "500");
+  assert.equal(g("ns-noid_amount").value, "250");
+  assert.equal(g("ns-bob_eth").value, BOB_ETH);
+  assert.equal(g("ns-inv-note").hidden, false);
+
+  await g("ns-chain-production").click();
+  assert.equal(g("ns-profile").value, "production");
+  assert.equal(g("ns-noid_amount").value, "", "HIGH-1: noid_amount cleared on network switch");
+  assert.equal(g("ns-eth_amount").value, "", "HIGH-1: eth_amount cleared on network switch");
+  assert.equal(g("ns-bob_eth").value, "", "HIGH-1: bob_eth cleared on network switch");
+  assert.equal(g("ns-bob_noid").value, "", "HIGH-1: bob_noid cleared on network switch");
+  assert.equal(g("ns-inv-note").hidden, true, "HIGH-1: invNote hidden after network switch");
+  assert.equal(g("ns-contract").value, PINNED_L1_NATIVE, "HIGH-1: contract reset to Ethereum pinned HTLC");
+  assert.equal(g("ns-chain-production").attrs["aria-pressed"], "true");
+  assert.equal(g("ns-chain-polygon").attrs["aria-pressed"], "false");
+
+  // HIGH-1 + LOW-2: Load a Sepolia invitation (appends <option value="sepolia"> and opens netAdv), then click #ns-chain-production -> prunes sepolia option and re-hides netAdv
+  inviteResp = {
+    role: "alice",
+    profile: "sepolia",
+    contract_version: "1",
+    noid_amount: "10",
+    eth_amount: "0.01",
+    contract: swapform.PINNED_CONTRACT.sepolia,
+    bob_noid: BOB_NOID,
+    bob_eth: BOB_ETH,
+  };
+  await g("ns-open-invitation").click();
+  await page.flush();
+  assert.equal(g("ns-profile").value, "sepolia");
+  assert.ok(g("ns-profile").children.some((o) => o.attrs.value === "sepolia"), "sepolia option dynamically appended");
+  assert.equal(g("ns-network-adv").hidden, false);
+  assert.equal(g("ns-network-adv").open, true);
+
+  await g("ns-chain-production").click();
+  assert.equal(g("ns-profile").value, "production");
+  assert.equal(g("ns-profile").children.some((o) => o.attrs.value === "sepolia"), false, "LOW-2: dynamically appended sepolia option pruned");
+  assert.equal(g("ns-network-adv").hidden, true, "netAdv re-hidden on mainnet after clearing testnet invite");
+  assert.equal(g("ns-network-adv").open, false);
+  assert.equal(g("ns-noid_amount").value, "");
+  assert.equal(g("ns-eth_amount").value, "");
+  assert.equal(g("ns-contract").value, PINNED_L1_NATIVE);
+
+  // MED-1: initialProfile="sepolia" with hasExtraMainnets===false && TEST_NETWORKS_HIDDEN===true is rejected (stays on production)
+  const l1OnlyForm = {
+    assets: ["ETH", "USDT", "USDC"],
+    roles: ["alice", "bob"],
+    profiles: {
+      production: profiles.production,
+      sepolia: { chain: 11155111, mainnet: false, native_asset: "ETH", erc20_decimals: 6, max_noid: 20, max_eth: 0.01, contract: swapform.PINNED_CONTRACT.sepolia },
+    },
+  };
+  const med1Form = page.window.NoidProgram.newSwapForm(
+    F.prog({ form: l1OnlyForm }),
+    { ...programsettings.defaults(), eth_payout_profile: "production" },
+    { initialProfile: "sepolia" },
+  );
+  assert.equal(med1Form.controls.profile.control.value, "production", "MED-1: testnet initialProfile rejected when TEST_NETWORKS_HIDDEN=true");
+
+  // LOW-1 & offerMode: initialProfile="polygon" sets dataset.decimals="18" immediately on mount, and offerMode switching Polygon -> Base updates offerLine, contract, and pickRow
+  const offerPolyForm = page.window.NoidProgram.newSwapForm(
+    F.prog({ form: fullForm }),
+    { ...programsettings.defaults(), eth_payout_profile: "production" },
+    { offer: true, initialProfile: "polygon" },
+  );
+  assert.equal(offerPolyForm.controls.eth.control.dataset.decimals, "18", "LOW-1: dataset.decimals initialized immediately on mount");
+  assert.equal(offerPolyForm.controls.profile.control.value, "polygon");
+  const offerLineNode = offerPolyForm.node.all((n) => n.attrs.id === "ns-offer-line")[0];
+  assert.match(textOf(offerLineNode), /You give POL and get NOID/);
+  const baseBtn = offerPolyForm.node.all((n) => n.attrs.id === "ns-chain-base")[0];
+  await baseBtn.click();
+  assert.equal(offerPolyForm.controls.profile.control.value, "base");
+  assert.match(textOf(offerLineNode), /You give ETH and get NOID/, "offerLine updated after Polygon -> Base switch");
+  assert.equal(offerPolyForm.controls.contract.control.value, PINNED_MULTI_NATIVE);
+  const basePickTexts = offerPolyForm.node.all((n) => n.tag === "button" && n.className.includes("ns-tile")).map((t) => textOf(t).replace(/\s+/g, " ").trim());
+  assert.deepEqual(basePickTexts, ["ETH on Base", "USDC on Base"]);
 });
 
 // =================================================================================================
