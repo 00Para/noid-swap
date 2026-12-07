@@ -14,7 +14,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { ethers } = require("ethers");
+const { ethers } = require("../../../eth/node_modules/ethers");
 
 const N = require("../lib/board/note");
 const G = require("../lib/board/giftwrap");
