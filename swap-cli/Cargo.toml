@@ -47,6 +47,11 @@ noid_chain = { path = "../vendor/parano1d/noid_chain" }
 # has the fast KDF, while `cargo build` and `cargo build --release` do not.
 swap_cli = { path = ".", features = ["dev"] }
 
-# Same as parano1d/harness so the shared CARGO_TARGET_DIR reuses its compiled vendor crates.
+# Keep crypto/zk dependencies at -O3 so tests stay fast while avoiding -O3 + huge PDB generation across test binaries.
 [profile.test]
+opt-level = 0
+debug = 0
+
+[profile.test.package."*"]
 opt-level = 3
+debug = 0

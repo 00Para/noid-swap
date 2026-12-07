@@ -20,8 +20,12 @@ const programsettings = require("../lib/programsettings");
 const production = require("../lib/production");
 const runsettings = require("../lib/runsettings");
 const launchfacts = require("../lib/launchfacts");
+const phases = require("../lib/phases");
+const gate = require("../lib/gate");
+const needtext = require("../lib/needtext");
 const viewmodel = require("../lib/viewmodel");
 const autopilot = require("../lib/autopilot");
+const quit = require("../../../desktop/lib/quit");
 const commonSteps = require("../lib/steps/common");
 const { createWatch } = require("../lib/steps/watch");
 const { ActionRunner } = require("../lib/actions");
@@ -46,14 +50,15 @@ const RUN_ID = "0123456789abcdef0123456789abcdef";
 const NEW_MAINNETS = ["base", "optimism", "arbitrum", "polygon", "bsc"];
 const NEW_TESTNETS = ["base-sepolia", "optimism-sepolia", "arbitrum-sepolia", "polygon-amoy", "bsc-testnet"];
 const ALL_MAINNETS = ["production", ...NEW_MAINNETS];
+const PINNED_L1_NATIVE = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
 const PINNED_MULTI_NATIVE = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
 const PINNED_MULTI_ERC20 = "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8";
 const EXPECTED_MAINNET_RPCS = {
-  base: { rpc: "https://mainnet.base.org", rpc2: "https://base-rpc.publicnode.com" },
+  base: { rpc: "https://base-rpc.publicnode.com", rpc2: "https://base.gateway.tenderly.co" },
   optimism: { rpc: "https://mainnet.optimism.io", rpc2: "https://optimism-rpc.publicnode.com" },
-  arbitrum: { rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum-one-rpc.publicnode.com" },
-  polygon: { rpc: "https://polygon.drpc.org", rpc2: "https://polygon-bor-rpc.publicnode.com" },
-  bsc: { rpc: "https://bsc-dataseed.binance.org", rpc2: "https://bsc-rpc.publicnode.com" },
+  arbitrum: { rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum.gateway.tenderly.co" },
+  polygon: { rpc: "https://polygon-bor-rpc.publicnode.com", rpc2: "https://polygon.gateway.tenderly.co" },
+  bsc: { rpc: "https://bsc-rpc.publicnode.com", rpc2: "https://bnb.gateway.tenderly.co" },
 };
 
 function baseRunFields(overrides = {}) {
@@ -143,11 +148,13 @@ test("swapform.js matches eth/scripts/evm-chains.js byte-for-byte across all 13 
 
   // Exact eth_start_margin values
   assert.equal(swapform.PROGRAM_PROFILES.production.eth_start_margin, 2400);
-  assert.equal(swapform.PROGRAM_PROFILES.base.eth_start_margin, 7200);
-  assert.equal(swapform.PROGRAM_PROFILES.optimism.eth_start_margin, 7200);
-  assert.equal(swapform.PROGRAM_PROFILES.polygon.eth_start_margin, 7200);
-  assert.equal(swapform.PROGRAM_PROFILES.arbitrum.eth_start_margin, 40000);
-  assert.equal(swapform.PROGRAM_PROFILES.bsc.eth_start_margin, 10000);
+  assert.equal(swapform.PROGRAM_PROFILES.sepolia.eth_start_margin, 2400);
+  assert.equal(swapform.PROGRAM_PROFILES.rehearsal.eth_start_margin, 2400);
+  assert.equal(swapform.PROGRAM_PROFILES.base.eth_start_margin, 1500);
+  assert.equal(swapform.PROGRAM_PROFILES.optimism.eth_start_margin, 1500);
+  assert.equal(swapform.PROGRAM_PROFILES.polygon.eth_start_margin, 1500);
+  assert.equal(swapform.PROGRAM_PROFILES.arbitrum.eth_start_margin, 4000);
+  assert.equal(swapform.PROGRAM_PROFILES.bsc.eth_start_margin, 1500);
 
   // MAINNET_PROFILES & MAINNET_CHAIN_IDS helpers
   assert.deepEqual([...swapform.MAINNET_PROFILES].sort(), ALL_MAINNETS.slice().sort());
@@ -664,7 +671,7 @@ test("programsettings.js wires live-tested dual public HTTPS RPC defaults and ba
 
   // Identical rpc/rpc2 or bad URL fails
   const dup = structuredClone(loaded);
-  dup.eth.base.rpc2 = "https://mainnet.base.org/path";
+  dup.eth.base.rpc2 = "https://base-rpc.publicnode.com/path";
   assert.ok(programsettings.validate(dup)["eth.base.rpc2"]);
 });
 
@@ -708,11 +715,11 @@ test("production.js enforces exact (profile, chain_id) match across mainnets so 
 
 test("runsettings.js enforces per-chain eth_start_margin, Polygon/BSC gas bounds, and fail-closed unpinned mainnets", () => {
   assert.equal(runsettings.ethStartMarginFor("production"), 2400);
-  assert.equal(runsettings.ethStartMarginFor("base"), 7200);
-  assert.equal(runsettings.ethStartMarginFor("optimism"), 7200);
-  assert.equal(runsettings.ethStartMarginFor("polygon"), 7200);
-  assert.equal(runsettings.ethStartMarginFor("arbitrum"), 40000);
-  assert.equal(runsettings.ethStartMarginFor("bsc"), 10000);
+  assert.equal(runsettings.ethStartMarginFor("base"), 1500);
+  assert.equal(runsettings.ethStartMarginFor("optimism"), 1500);
+  assert.equal(runsettings.ethStartMarginFor("polygon"), 1500);
+  assert.equal(runsettings.ethStartMarginFor("arbitrum"), 4000);
+  assert.equal(runsettings.ethStartMarginFor("bsc"), 1500);
 
   // Polygon gas bounds: 30..200 gwei tip, <= 1000 gwei cap
   const polyAmoyOk = baseRunFields({ profile: "polygon-amoy", gas_price_gwei: "500", priority_fee_gwei: "150", amount_wei: (50n * 10n ** 18n).toString() });
@@ -1274,25 +1281,31 @@ test("v0.5.0 Track 5B UI: program.js New Swap exposes all 6 EVM mainnets with pi
 //    M-3 (launchLines native/network labels), L-1 (SwapSet.validateForm early native pin guard)
 // =================================================================================================
 
-test("H-2: programsettings.js defaults Polygon primary to drpc + secondary publicnode and auto-migrates exact legacy swapped pair without touching custom RPCs", () => {
-  assert.deepEqual(programsettings.EXTRA_ETH_MAINNET_RPCS.polygon, {
-    rpc: "https://polygon.drpc.org",
-    rpc2: "https://polygon-bor-rpc.publicnode.com",
-  });
+test("H-2 / Wave B: programsettings.js ships 5 live-verified dual HTTPS RPC defaults and auto-migrates all earlier default pairs without touching custom RPCs", () => {
+  for (const prof of NEW_MAINNETS) {
+    assert.deepEqual(programsettings.EXTRA_ETH_MAINNET_RPCS[prof], EXPECTED_MAINNET_RPCS[prof], `${prof} live-verified pair`);
+  }
 
-  // Exact legacy swapped pair auto-migrates
-  const legacySwapped = programsettings.defaults();
-  legacySwapped.eth.polygon = {
+  // Earlier pre-launch default pairs on Base, Arbitrum, Polygon (both orders), and BSC auto-migrate
+  const legacyDefaults = programsettings.defaults();
+  legacyDefaults.eth.base = { rpc: "https://mainnet.base.org", rpc2: "https://base-rpc.publicnode.com" };
+  legacyDefaults.eth.arbitrum = { rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum-one-rpc.publicnode.com" };
+  legacyDefaults.eth.polygon = { rpc: "https://polygon.drpc.org", rpc2: "https://polygon-bor-rpc.publicnode.com" };
+  legacyDefaults.eth.bsc = { rpc: "https://bsc-dataseed.binance.org", rpc2: "https://bsc-rpc.publicnode.com" };
+  const migrated = programsettings.parseValid(JSON.stringify(legacyDefaults));
+  for (const prof of NEW_MAINNETS) {
+    assert.deepEqual(migrated.eth[prof], EXPECTED_MAINNET_RPCS[prof], `${prof} legacy default pair auto-migrated`);
+  }
+
+  // Earlier swapped Polygon pair also auto-migrates
+  const legacySwappedPoly = programsettings.defaults();
+  legacySwappedPoly.eth.polygon = {
     rpc: "https://polygon-bor-rpc.publicnode.com",
     rpc2: "https://polygon.drpc.org",
   };
-  const migrated = programsettings.parseValid(JSON.stringify(legacySwapped));
-  assert.deepEqual(migrated.eth.polygon, {
-    rpc: "https://polygon.drpc.org",
-    rpc2: "https://polygon-bor-rpc.publicnode.com",
-  });
+  assert.deepEqual(programsettings.parseValid(JSON.stringify(legacySwappedPoly)).eth.polygon, EXPECTED_MAINNET_RPCS.polygon);
 
-  // Custom RPCs (full custom or partial custom with publicnode primary) are NEVER touched
+  // Custom RPCs (full custom or partial custom with one default endpoint) are NEVER touched
   const custom1 = programsettings.defaults();
   custom1.eth.polygon = { rpc: "https://polygon-bor-rpc.publicnode.com", rpc2: "https://my-poly.example/rpc" };
   assert.deepEqual(programsettings.parseValid(JSON.stringify(custom1)).eth.polygon, custom1.eth.polygon);
@@ -1300,6 +1313,14 @@ test("H-2: programsettings.js defaults Polygon primary to drpc + secondary publi
   const custom2 = programsettings.defaults();
   custom2.eth.polygon = { rpc: "https://my-poly1.example/rpc", rpc2: "https://polygon.drpc.org" };
   assert.deepEqual(programsettings.parseValid(JSON.stringify(custom2)).eth.polygon, custom2.eth.polygon);
+
+  const customBase = programsettings.defaults();
+  customBase.eth.base = { rpc: "https://mainnet.base.org", rpc2: "https://my-base.example/rpc" };
+  assert.deepEqual(programsettings.parseValid(JSON.stringify(customBase)).eth.base, customBase.eth.base);
+
+  const customBsc = programsettings.defaults();
+  customBsc.eth.bsc = { rpc: "https://my-bsc.example/rpc", rpc2: "https://bsc-rpc.publicnode.com" };
+  assert.deepEqual(programsettings.parseValid(JSON.stringify(customBsc)).eth.bsc, customBsc.eth.bsc);
 });
 
 test("M-1, M-2, M-3: program.js sends per-chain ?want=mainnet-fee&profile=<p>, exposes Multi-EVM RPCs in collapsible Settings fold, and renders POL/BNB/network labels in launchLines()", async () => {
@@ -1538,4 +1559,329 @@ test("L-1: SwapSet.validateForm enforces PINNED_CONTRACT early on Base, Optimism
     assert.equal(wrongErc20Pin.ok, false, `${prof} ERC-20 pin on native swap must fail closed in validateForm`);
     assert.match(wrongErc20Pin.errors.contract, /pinned mainnet HTLC contract/i);
   }
+});
+
+// =================================================================================================
+// 10. Wave B Hardening: L1 native pin symmetry, SwapSet summary/atStake + quit.js, gate.js,
+//     phases/viewmodel/needtext/autopilot Multi-EVM & POL/BNB copy
+// =================================================================================================
+
+test("Wave B L-1 symmetry: Ethereum L1 (production, v=1) strictly enforces PINNED_CONTRACT.production in runsettings, invitation, and SwapSet.validateForm", () => {
+  // runsettings.validate
+  const l1Good = baseRunFields({ profile: "production", contract: PINNED_L1_NATIVE });
+  assert.deepEqual(runsettings.validate(l1Good, { create: true }), []);
+  assert.deepEqual(runsettings.validate(l1Good), []);
+
+  const l1Bad = baseRunFields({ profile: "production", contract: TEST_HTLC });
+  assert.ok(runsettings.validate(l1Bad, { create: true }).some((e) => /contract:.*pinned mainnet HTLC contract/.test(e)));
+  assert.ok(runsettings.validate(l1Bad).some((e) => /contract:.*pinned mainnet HTLC contract/.test(e)));
+
+  const l1Erc20OnNative = baseRunFields({ profile: "production", contract: swapform.PINNED_ERC20_CONTRACT.production });
+  assert.ok(runsettings.validate(l1Erc20OnNative).some((e) => /contract:.*pinned mainnet HTLC contract/.test(e)));
+
+  // invitation.parse
+  const goodInv = invitation.build(
+    { role: "bob", profile: "production", contract: PINNED_L1_NATIVE, contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", bob_noid: BOB_NOID },
+    BOB_ETH,
+  );
+  assert.equal(invitation.parse(goodInv).ok, true);
+
+  const tamperedInv = JSON.stringify({ ...JSON.parse(goodInv), contract: TEST_HTLC });
+  const parsedTampered = invitation.parse(tamperedInv);
+  assert.equal(parsedTampered.ok, false);
+  assert.match(parsedTampered.why, /\(contract\)/);
+
+  // SwapSet.validateForm
+  const ps = programsettings.defaults();
+  const set = new SwapSet({ program: { runsDir: os.tmpdir(), settings: () => ({ dir: os.tmpdir() }) } });
+  const baseForm = {
+    role: "bob",
+    profile: "production",
+    contract_version: "1",
+    noid_amount: "5",
+    eth_amount: "0.01",
+    bob_noid: BOB_NOID,
+    eth_payout: BOB_ETH,
+    single_node_ok: false,
+  };
+  assert.equal(set.validateForm({ ...baseForm, contract: PINNED_L1_NATIVE }, ps).ok, true);
+  const badForm = set.validateForm({ ...baseForm, contract: TEST_HTLC }, ps);
+  assert.equal(badForm.ok, false);
+  assert.match(badForm.errors.contract, /pinned mainnet HTLC contract/);
+});
+
+test("Wave B: SwapSet.summary() and atStake() emit profile, POL/BNB/ERC-20 asset, token_decimals, and feed quit.lineFor() accurately for BSC 18-dec USDT & POL/BNB", async () => {
+  const { makeEnv } = require("./program-harness");
+  const env = makeEnv();
+  try {
+    const set = new SwapSet({ program: env.program, deps: env.deps() });
+    const polyPol = set.create({
+      role: "bob",
+      profile: "polygon",
+      contract_version: "1",
+      noid_amount: "5",
+      eth_amount: "10",
+      contract: PINNED_MULTI_NATIVE,
+      bob_noid: BOB_NOID,
+      eth_payout: BOB_ETH,
+      single_node_ok: false,
+    });
+    const bscBnb = set.create({
+      role: "bob",
+      profile: "bsc",
+      contract_version: "1",
+      noid_amount: "5",
+      eth_amount: "0.5",
+      contract: PINNED_MULTI_NATIVE,
+      bob_noid: BOB_NOID,
+      eth_payout: BOB_ETH,
+      single_node_ok: false,
+    });
+    const bscUsdt = set.create({
+      role: "bob",
+      profile: "bsc",
+      eth_asset: "USDT",
+      contract_version: "1",
+      noid_amount: "5",
+      token_amount: "10",
+      contract: PINNED_MULTI_ERC20,
+      bob_noid: BOB_NOID,
+      eth_payout: BOB_ETH,
+      single_node_ok: false,
+    });
+    const polyUsdc = set.create({
+      role: "bob",
+      profile: "polygon",
+      eth_asset: "USDC",
+      contract_version: "1",
+      noid_amount: "5",
+      token_amount: "25",
+      contract: PINNED_MULTI_ERC20,
+      bob_noid: BOB_NOID,
+      eth_payout: BOB_ETH,
+      single_node_ok: false,
+    });
+
+    for (const id of [polyPol, bscBnb, bscUsdt, polyUsdc]) {
+      const sw = set.get(id);
+      env.swapFile({ dir: sw.dir }, "bob");
+      sw.snapshot = null;
+    }
+
+    const sPol = set.summary(set.get(polyPol));
+    assert.equal(sPol.profile, "polygon");
+    assert.equal(sPol.asset, "POL");
+    assert.equal(sPol.network, "mainnet");
+    assert.equal(sPol.give.coin, "pol");
+
+    const sBnb = set.summary(set.get(bscBnb));
+    assert.equal(sBnb.profile, "bsc");
+    assert.equal(sBnb.asset, "BNB");
+    assert.equal(sBnb.give.coin, "bnb");
+
+    const sBscUsdt = set.summary(set.get(bscUsdt));
+    assert.equal(sBscUsdt.profile, "bsc");
+    assert.equal(sBscUsdt.asset, "USDT");
+    assert.equal(sBscUsdt.token_decimals, 18);
+    assert.equal(sBscUsdt.quote_amount, "10");
+
+    const sPolyUsdc = set.summary(set.get(polyUsdc));
+    assert.equal(sPolyUsdc.profile, "polygon");
+    assert.equal(sPolyUsdc.asset, "USDC");
+    assert.equal(sPolyUsdc.token_decimals, 6);
+    assert.equal(sPolyUsdc.quote_amount, "25");
+
+    const stake = set.atStake();
+    const byId = (id) => stake.find((x) => x.swap_id === id);
+
+    const aPol = byId(polyPol);
+    assert.equal(aPol.profile, "polygon");
+    assert.equal(aPol.asset, "POL");
+    assert.equal(aPol.coins.asset, "POL");
+    assert.match(quit.lineFor(aPol), /^You sell POL: 10 POL committed to this swap/);
+
+    const aBnb = byId(bscBnb);
+    assert.equal(aBnb.profile, "bsc");
+    assert.equal(aBnb.asset, "BNB");
+    assert.equal(aBnb.coins.asset, "BNB");
+    assert.match(quit.lineFor(aBnb), /^You sell BNB: 0\.5 BNB committed to this swap/);
+
+    const aBscUsdt = byId(bscUsdt);
+    assert.equal(aBscUsdt.profile, "bsc");
+    assert.equal(aBscUsdt.asset, "USDT");
+    assert.equal(aBscUsdt.token_decimals, 18);
+    assert.equal(aBscUsdt.coins.token_decimals, 18);
+    assert.match(quit.lineFor(aBscUsdt), /^You sell USDT: 10 USDT committed to this swap/);
+    assert.doesNotMatch(quit.lineFor(aBscUsdt), /10000000000000/);
+
+    const aPolyUsdc = byId(polyUsdc);
+    assert.equal(aPolyUsdc.profile, "polygon");
+    assert.equal(aPolyUsdc.asset, "USDC");
+    assert.equal(aPolyUsdc.token_decimals, 6);
+    assert.match(quit.lineFor(aPolyUsdc), /^You sell USDC: 25 USDC committed to this swap/);
+
+    // Multi-EVM form validation error wording
+    const ps = programsettings.defaults();
+    const badPolyAmt = set.validateForm(
+      { role: "bob", profile: "polygon", contract_version: "1", noid_amount: "5", eth_amount: "0", contract: PINNED_MULTI_NATIVE, bob_noid: BOB_NOID, eth_payout: BOB_ETH, single_node_ok: false },
+      ps,
+    );
+    assert.match(badPolyAmt.errors.eth_amount, /decimal amount of POL/);
+    const badBscBobEth = set.validateForm(
+      { role: "bob", profile: "bsc", contract_version: "1", noid_amount: "5", eth_amount: "0.1", contract: PINNED_MULTI_NATIVE, bob_noid: BOB_NOID, bob_eth: BOB_ETH, eth_payout: BOB_ETH, single_node_ok: false },
+      ps,
+    );
+    assert.match(badBscBobEth.errors.bob_eth, /Bob's BNB Smart Chain address/);
+    const badPolySingle = set.validateForm(
+      { role: "bob", profile: "polygon", contract_version: "1", noid_amount: "5", eth_amount: "1", contract: PINNED_MULTI_NATIVE, bob_noid: BOB_NOID, eth_payout: BOB_ETH, single_node_ok: true },
+      ps,
+    );
+    assert.match(badPolySingle.errors.single_node_ok, /not on Polygon PoS mainnet/);
+
+    await set.stopAll();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("Wave B: gate.js uses BSC 18-dec fallback when token_decimals is absent and parameterizes Polygon/BSC/L2 copy", () => {
+  // BSC mainnet (56) and testnet (97) fallback to 18 decimals when token_decimals is absent
+  const bsc56Terms = { eth: { chain_id: 56, asset: "USDT", token_amount: "10000000000000000000" } };
+  const bsc97Terms = { eth: { chain_id: 97, asset: "USDC", token_amount: "2500000000000000000" } };
+  const poly137Terms = { eth: { chain_id: 137, asset: "USDC", token_amount: "25000000" } };
+  assert.deepEqual(gate.expectedAmount({ unit: "ETH" }, bsc56Terms), { text: "10 USDT", scaled: 10000000000000000000n, unit: "USDT" });
+  assert.deepEqual(gate.expectedAmount({ unit: "ETH" }, bsc97Terms), { text: "2.5 USDC", scaled: 2500000000000000000n, unit: "USDC" });
+  assert.deepEqual(gate.expectedAmount({ unit: "ETH" }, poly137Terms), { text: "25 USDC", scaled: 25000000000000000000n, unit: "USDC" });
+
+  // Parameterized describeSpend on Polygon POL and BSC BNB
+  const polyTerms = { profile: "polygon", amount_micronoid: "5000000", eth: { chain_id: 137, asset: "POL", amount_wei: "10000000000000000000", contract: PINNED_MULTI_NATIVE, alice_receiver: ALICE_ETH, bob_sender: BOB_ETH } };
+  const polyDesc = gate.describeSpend(gate.SPENDS["send-lock"], polyTerms, null);
+  assert.equal(polyDesc.title, "Lock 10.000 POL");
+  assert.match(polyDesc.lines.join(" "), /10\.000 POL leaves Bob's wallet .* on Polygon PoS chain 137/);
+  assert.doesNotMatch(polyDesc.title + " " + polyDesc.lines.join(" "), /\bETH\b|\bEthereum\b/);
+
+  const bscTerms = { profile: "bsc", amount_micronoid: "5000000", eth: { chain_id: 56, asset: "BNB", amount_wei: "500000000000000000", contract: PINNED_MULTI_NATIVE, alice_receiver: ALICE_ETH, bob_sender: BOB_ETH } };
+  const bscRefundDesc = gate.describeSpend(gate.SPENDS["send-refund-eth"], bscTerms, null);
+  assert.equal(bscRefundDesc.title, "Refund 0.500 BNB");
+  assert.match(bscRefundDesc.lines.join(" "), /0\.500 BNB moves from the HTLC contract .* \(chain 56\)/);
+  assert.doesNotMatch(bscRefundDesc.title + " " + bscRefundDesc.lines.join(" "), /\bETH\b|\bEthereum\b/);
+
+  const bscRevealDesc = gate.describeSpend(gate.SPENDS["send-reveal"], bscTerms, null);
+  assert.match(bscRevealDesc.title, /0\.500 BNB/);
+  assert.match(bscRevealDesc.lines.join(" "), /on BNB Smart Chain/);
+  assert.doesNotMatch(bscRevealDesc.title + " " + bscRevealDesc.lines.join(" "), /\bETH\b|\bEthereum\b/);
+
+  // Ethereum L1 copy remains byte-identical
+  const l1Terms = { profile: "production", amount_micronoid: "5000000", eth: { chain_id: 1, asset: "ETH", amount_wei: "1000000000000000", contract: PINNED_L1_NATIVE, alice_receiver: ALICE_ETH, bob_sender: BOB_ETH } };
+  const l1Desc = gate.describeSpend(gate.SPENDS["send-lock"], l1Terms, null);
+  assert.equal(l1Desc.title, "Lock 0.001 ETH");
+  assert.match(l1Desc.lines[0], /on Ethereum chain 1\./);
+});
+
+test("Wave B: phases.js, viewmodel.js, needtext.js, and autopilot.js render POL/BNB/USDC/USDT and chain names instead of hardcoded ETH/Ethereum", () => {
+  // phases.js
+  assert.equal(phases.phaseInfo("bob", "locked").label, "ETH locked, waiting for the other person's reveal");
+  assert.equal(phases.phaseInfo("bob", "locked", { profile: "production", asset: "ETH" }).label, "ETH locked, waiting for the other person's reveal");
+  assert.equal(phases.phaseInfo("bob", "locked", { profile: "polygon", asset: "POL" }).label, "POL locked, waiting for the other person's reveal");
+  assert.equal(phases.phaseInfo("bob", "locked", { profile: "bsc", asset: "BNB" }).label, "BNB locked, waiting for the other person's reveal");
+  assert.equal(phases.phaseInfo("bob", "locked", { profile: "polygon", asset: "USDC" }).label, "USDC locked, waiting for the other person's reveal");
+  assert.match(phases.phaseInfo("alice", "lock_seen", { profile: "polygon", asset: "POL" }).next, /budgets 5\)/);
+  assert.match(phases.phaseInfo("alice", "lock_seen", { profile: "base", asset: "ETH" }).next, /budgets 24\)/);
+  assert.match(phases.phaseInfo("alice", "lock_seen", { profile: "production", asset: "ETH" }).next, /usually 15 to 20 minutes; the engine budgets 19/);
+
+  // viewmodel.js
+  const polyInput = {
+    role: "bob",
+    now: 1_800_000_000,
+    terms: {
+      profile: "polygon",
+      profile_explicit: true,
+      amount_micronoid: "5000000",
+      deadline_height: 2000,
+      eth: { chain_id: 137, asset: "POL", amount_wei: "10000000000000000000", contract: PINNED_MULTI_NATIVE, alice_receiver: ALICE_ETH, bob_sender: BOB_ETH },
+    },
+    tick: {
+      now: 1_800_000_000,
+      phase_after: "locked",
+      action: { action: "wait", reason: "waiting for Alice" },
+      noid: { tip: 1000 },
+      eth: { latest: 55000000, finalized: 54999900, chain_id: 137, lock: { state: "locked", timelock: 1_800_007_200 } },
+      notes: [],
+      alerts: [],
+    },
+    tick_mtime: 1_800_000_000,
+  };
+  const vm = viewmodel.buildView(polyInput);
+  assert.equal(vm.phase.label, "POL locked, waiting for the other person's reveal");
+  assert.doesNotMatch(vm.phase.label, /\bETH\b/);
+  const legs = viewmodel.legsFor(vm, "bob");
+  assert.equal(legs.give.symbol, "POL");
+  assert.equal(legs.give.coin, "eth");
+  assert.equal(legs.get.symbol, "NOID");
+  assert.equal(legs.get.coin, "noid");
+  assert.doesNotMatch(JSON.stringify(vm.abort), /\bETH\b|\bEthereum\b/);
+  assert.match(JSON.stringify(vm.abort), /\bPOL\b/);
+
+  // needtext.js
+  const ntPol = needtext.parts(
+    { spend: "send-reveal-replace", label: "Re-send reveal", reason: "stuck", need_kind: "stuck" },
+    { role: "alice", asset: "USDC", header: { profile: "polygon", chain_id: 137, asset: "USDC" } },
+    1_800_000_000,
+  );
+  assert.match(ntPol.coins, /their USDC back/);
+  assert.ok(ntPol.steps.some((s) => /more POL in the swap key/.test(s)));
+  assert.doesNotMatch(ntPol.what + " " + ntPol.coins + " " + ntPol.steps.join(" "), /\bEthereum\b|\bETH\b/);
+
+  const ntBnb = needtext.parts(
+    { spend: "send-lock", label: "Lock", reason: "engine alert", need_kind: "engine_alert" },
+    { role: "bob", asset: "BNB", header: { profile: "bsc", chain_id: 56, asset: "BNB" } },
+    1_800_000_000,
+  );
+  assert.match(ntBnb.coins, /Your BNB is in this swap's own key/);
+  assert.doesNotMatch(ntBnb.what + " " + ntBnb.coins, /\bETH\b/);
+
+  const ntBnbRefund = needtext.parts(
+    { spend: "send-refund-eth", label: "Refund", reason: "refused", need_kind: "refused" },
+    { role: "bob", asset: "BNB", header: { profile: "bsc", chain_id: 56, asset: "BNB" } },
+    1_800_000_000,
+  );
+  assert.equal(ntBnbRefund.what, "Your BNB refund did not go through yet.");
+  assert.match(ntBnbRefund.coins, /take this BNB back/);
+  assert.doesNotMatch(ntBnbRefund.what + " " + ntBnbRefund.coins, /\bETH\b/);
+
+  // autopilot.js assetOf, depositCoinsFor, statementText, finishedNotes
+  const fakeAp = (profile) =>
+    Object.assign(Object.create(autopilot.Autopilot.prototype), {
+      programMode: () => true,
+      claimProfile: () => profile,
+      actions: { settingsSource: { load: () => ({ ok: true, settings: { profile } }) } },
+      nothingLeftNow: (id) => id === "send-sweep-eth-bob" || id === "send-sweep-token-bob",
+    });
+
+  const apPoly = fakeAp("polygon");
+  const polyPolRun = { terms: { profile: "polygon", eth: { chain_id: 137, asset: "POL" } } };
+  const polyUsdcRun = { terms: { profile: "polygon", eth: { chain_id: 137, asset: "USDC" } } };
+  assert.equal(apPoly.assetOf(polyPolRun), "POL");
+  assert.deepEqual(apPoly.depositCoinsFor("alice", polyPolRun), ["NOID", "POL"]);
+  assert.deepEqual(apPoly.depositCoinsFor("bob", polyPolRun), ["POL"]);
+  assert.equal(apPoly.assetOf(polyUsdcRun), "USDC");
+  assert.deepEqual(apPoly.depositCoinsFor("bob", polyUsdcRun), ["USDC", "POL"]);
+  const polyFinished = apPoly.finishedNotes("bob", polyPolRun);
+  assert.ok(polyFinished.some((s) => s.includes("Only dust POL is left in this swap's Polygon PoS key")));
+  assert.ok(polyFinished.some((s) => s.includes("No ERC-20 tokens are left in this swap's Polygon PoS key")));
+
+  const apBsc = fakeAp("bsc");
+  const bscBnbRun = { terms: { profile: "bsc", eth: { chain_id: 56, asset: "BNB" } } };
+  const bscUsdtRun = { terms: { profile: "bsc", eth: { chain_id: 56, asset: "USDT" } } };
+  assert.equal(apBsc.assetOf(bscBnbRun), "BNB");
+  assert.deepEqual(apBsc.depositCoinsFor("alice", bscBnbRun), ["NOID", "BNB"]);
+  assert.deepEqual(apBsc.depositCoinsFor("bob", bscBnbRun), ["BNB"]);
+  assert.equal(apBsc.assetOf(bscUsdtRun), "USDT");
+  assert.deepEqual(apBsc.depositCoinsFor("bob", bscUsdtRun), ["USDT", "BNB"]);
+  const bscFinished = apBsc.finishedNotes("bob", bscBnbRun);
+  assert.ok(bscFinished.some((s) => s.includes("Only dust BNB is left in this swap's BNB Smart Chain key")));
+
+  assert.match(autopilot.statementText("producer_share_ack", "One producer mined 50 %.", { asset: "POL", profile: "polygon" }), /protects my POL/);
+  assert.match(autopilot.statementText("producer_share_ack", "One producer mined 50 %.", { asset: "BNB", profile: "bsc" }), /protects my BNB/);
+  assert.match(autopilot.statementText("producer_share_ack", "One producer mined 50 %."), /protects my ETH/);
 });

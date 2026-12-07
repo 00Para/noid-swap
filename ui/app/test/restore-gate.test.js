@@ -16,6 +16,7 @@ const FS = require("../lib/firststeps");
 const BS = require("../lib/backupset");
 const { writeRestoredMarker, readRestoredMarker } = require("../lib/restore");
 const runsettings = require("../lib/runsettings");
+const { PINNED_CONTRACT } = require("../lib/swapform");
 
 const RUN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const CONTRACT = "0x1111111111111111111111111111111111111111";
@@ -104,13 +105,14 @@ function makeProgramRun({ role = "bob", profile = "production", phase = "locked"
   } else {
     fs.writeFileSync(path.join(dir, "alice.swap.json"), JSON.stringify({ role: "alice", profile }));
   }
+  const contractAddr = profile === "production" ? PINNED_CONTRACT.production : CONTRACT;
   const runObj = {
     v: 1,
     run_id: RUN_ID,
     role,
     profile,
     chain_id: profile === "production" ? 1 : 11155111,
-    contract: CONTRACT,
+    contract: contractAddr,
     lock_kind: "poseidon",
     variant: "raw",
     contract_version: 1,
@@ -177,7 +179,7 @@ function makeProgramRun({ role = "bob", profile = "production", phase = "locked"
 
   let clockMs = NOW_MS;
   let currentTick = makeTick(role, phase, tickExtra);
-  const terms = { ...TERMS, profile, eth: { ...TERMS.eth, chain_id: profile === "production" ? 1 : 11155111 } };
+  const terms = { ...TERMS, profile, eth: { ...TERMS.eth, chain_id: profile === "production" ? 1 : 11155111, contract: contractAddr } };
   const readRunFn = () => ({
     terms,
     object_file: { path: path.join(dir, "swap.object.json"), dir },

@@ -150,10 +150,20 @@ pub fn lock_word_of(kind: LockKind, preimage: &[u8; 32]) -> [u8; 32] {
     }
 }
 
-/// Blocks per `eth_getLogs` request when a node refuses the whole range of the `poseidon` sender query (public Sepolia and Ethereum mainnet RPCs cap a request at 10,000 blocks or more; this
-/// is the largest chunk; REVIEW-7 R7-1). The old rule that read a result of exactly 1,000 / 5,000 / 10,000 / 20,000 logs as truncated is gone: the query is for
-/// Bob's own sender, so its size does not depend on the other users of the contract.
-pub const DEFAULT_LOG_RANGE_MAX: u64 = 10_000;
+/// Blocks per `eth_getLogs` request when a node refuses the whole range (cleanly under public RPC
+/// 10,000-block limits on the first try; `get_logs_chunked` adaptively splits further down to
+/// [`MIN_LOG_RANGE`] if a stricter RPC rejects it; REVIEW-7 R7-1). The old rule that read a result
+/// of exactly 1,000 / 5,000 / 10,000 / 20,000 logs as truncated is gone: the query is for Bob's own
+/// sender, so its size does not depend on the other users of the contract.
+pub const DEFAULT_LOG_RANGE_MAX: u64 = 5_000;
+
+/// Minimum block span for adaptive binary-split chunking in `eth_getLogs`.
+/// If a node still fails at or below this span, return the error cleanly without looping.
+pub const MIN_LOG_RANGE: u64 = 100;
+
+/// Hard upper bound on total `eth_getLogs` chunk requests (including split retries) per scan,
+/// so a permanently broken or adversarial RPC can never cause an unbounded loop.
+pub const MAX_LOG_CHUNKS: usize = 200;
 
 /// How many skipped `Locked` logs are described one by one in [`EthObservation::ignored_logs`]; the rest are counted.
 pub const MAX_IGNORED_LOGS: usize = 8;
@@ -465,9 +475,11 @@ impl<R: JsonRpc> EthWatcher<R> {
         }
     }
 
-    /// L-LOW-5 / REVIEW-7 R7-1: run `eth_getLogs` over `[self.from_block, "latest"]` with a bounded
-    /// `self.log_range_max`-block (default 10,000) chunking fallback when the node refuses the full range
-    /// with a JSON-RPC error (e.g. a provider block-range limit). A transport error is never retried this way.
+    /// L-LOW-5 / REVIEW-7 R7-1: run `eth_getLogs` over `[self.from_block, "latest"]` with adaptive
+    /// binary-split chunking fallback when the node refuses the full range with a remote RPC error
+    /// (e.g. a provider block-range limit). Starts at `self.log_range_max` (default 5,000) and
+    /// halves down to [`MIN_LOG_RANGE`] (100) on repeated remote rejections, capped at
+    /// [`MAX_LOG_CHUNKS`] total chunk attempts. A transport error is never retried this way.
     fn get_logs_chunked(&self, topics: Value, latest_block: u64) -> Result<Vec<Value>, RpcError> {
         const M: &str = "eth_getLogs";
         let query = |from: &str, to: &str| -> Result<Vec<Value>, RpcError> {
@@ -489,22 +501,35 @@ impl<R: JsonRpc> EthWatcher<R> {
                         self.from_block
                     )));
                 }
-                const MAX_CHUNKS: usize = 512;
-                let step = self.log_range_max.max(1);
+                let mut step = self.log_range_max.max(1);
                 let mut all = Vec::new();
-                let mut start = self.from_block;
+                let mut cur = self.from_block;
                 let mut chunks: usize = 0;
-                while start <= latest_block {
+                while cur <= latest_block {
                     chunks += 1;
-                    if chunks > MAX_CHUNKS {
-                        return Err(RpcError::Decode(format!("eth_getLogs: scan exceeded {MAX_CHUNKS} chunks")));
+                    if chunks > MAX_LOG_CHUNKS {
+                        return Err(RpcError::Decode(format!(
+                            "eth_getLogs: scan exceeded {MAX_LOG_CHUNKS} chunks"
+                        )));
                     }
-                    let end = start.saturating_add(step - 1).min(latest_block);
-                    all.extend(query(&format!("0x{start:x}"), &format!("0x{end:x}"))?);
-                    if end == u64::MAX {
-                        break;
+                    let end = cur.saturating_add(step - 1).min(latest_block);
+                    match query(&format!("0x{cur:x}"), &format!("0x{end:x}")) {
+                        Ok(part) => {
+                            all.extend(part);
+                            if end == u64::MAX {
+                                break;
+                            }
+                            cur = end + 1;
+                        }
+                        Err(e @ RpcError::Remote { .. }) if step > MIN_LOG_RANGE && end > cur => {
+                            let cur_span = end.saturating_sub(cur).saturating_add(1);
+                            if cur_span <= MIN_LOG_RANGE {
+                                return Err(e);
+                            }
+                            step = (cur_span / 2).max(MIN_LOG_RANGE);
+                        }
+                        Err(e) => return Err(e),
                     }
-                    start = end + 1;
                 }
                 Ok(all)
             }
@@ -1158,5 +1183,194 @@ mod tests {
         // Different token produces a different lockId.
         let usdc_id = compute_lock_id_for(Some(&crate::params::MAINNET_USDC), &sender, &receiver, amount, &hashlock, timelock);
         assert_ne!(usdc_id, erc20_id);
+    }
+
+    #[test]
+    fn get_logs_chunked_splits_tenderly_1000_block_limit_automatically() {
+        use crate::watch::ScriptedRpc;
+        use std::sync::Mutex;
+
+        assert_eq!(DEFAULT_LOG_RANGE_MAX, 5_000);
+        let attempts: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let accepted: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        let rpc = ScriptedRpc(|method, params| {
+            assert_eq!(method, "eth_getLogs");
+            let f = &params[0];
+            let from = f["fromBlock"].as_str().unwrap().to_string();
+            let to = f["toBlock"].as_str().unwrap().to_string();
+            attempts.lock().unwrap().push((from.clone(), to.clone()));
+            if to == "latest" {
+                return Err(RpcError::Remote { code: -32602, message: "invalid params".into() });
+            }
+            let start = u64::from_str_radix(from.trim_start_matches("0x"), 16).unwrap();
+            let end = u64::from_str_radix(to.trim_start_matches("0x"), 16).unwrap();
+            let span = end - start + 1;
+            if span > 1_000 {
+                return Err(RpcError::Remote { code: -32602, message: "invalid params".into() });
+            }
+            accepted.lock().unwrap().push((start, end));
+            let mut logs = Vec::new();
+            for target in [2_000u64, 9_500u64] {
+                if start <= target && target <= end {
+                    logs.push(json!({"blockNumber": format!("0x{target:x}")}));
+                }
+            }
+            Ok(Value::Array(logs))
+        });
+
+        let w = EthWatcher::new(&rpc, [0x11; 20], [0u8; 32]).with_from_block(0);
+        let logs = w.get_logs_chunked(json!([]), 10_000).unwrap();
+        assert_eq!(logs, vec![json!({"blockNumber": "0x7d0"}), json!({"blockNumber": "0x251c"})]);
+
+        // Verify the automatic binary split sequence from 5000 -> 2500 -> 1250 -> 625.
+        let att = attempts.lock().unwrap();
+        assert_eq!(att[0], ("0x0".into(), "latest".into()));
+        let first_spans: Vec<u64> = att[1..5]
+            .iter()
+            .map(|(f, t)| {
+                let s = u64::from_str_radix(f.trim_start_matches("0x"), 16).unwrap();
+                let e = u64::from_str_radix(t.trim_start_matches("0x"), 16).unwrap();
+                assert_eq!(s, 0);
+                e - s + 1
+            })
+            .collect();
+        assert_eq!(first_spans, vec![5_000, 2_500, 1_250, 625]);
+
+        // Verify accepted ranges cover 0..=10_000 contiguously with no gaps or overlaps.
+        let acc = accepted.lock().unwrap();
+        assert_eq!(acc.first().unwrap().0, 0);
+        assert_eq!(acc.last().unwrap().1, 10_000);
+        for pair in acc.windows(2) {
+            assert_eq!(pair[1].0, pair[0].1 + 1);
+        }
+    }
+
+    #[test]
+    fn get_logs_chunked_splits_http_400_ranges_over_100_blocks_down_to_100() {
+        use crate::watch::ScriptedRpc;
+        use std::sync::Mutex;
+
+        let attempts: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let accepted: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        let rpc = ScriptedRpc(|method, params| {
+            assert_eq!(method, "eth_getLogs");
+            let f = &params[0];
+            let from = f["fromBlock"].as_str().unwrap().to_string();
+            let to = f["toBlock"].as_str().unwrap().to_string();
+            attempts.lock().unwrap().push((from.clone(), to.clone()));
+            if to == "latest" {
+                return Err(RpcError::Remote {
+                    code: 400,
+                    message: "HTTP 400: ranges over 100 blocks".into(),
+                });
+            }
+            let start = u64::from_str_radix(from.trim_start_matches("0x"), 16).unwrap();
+            let end = u64::from_str_radix(to.trim_start_matches("0x"), 16).unwrap();
+            let span = end - start + 1;
+            if span > 100 {
+                return Err(RpcError::Remote {
+                    code: 400,
+                    message: "HTTP 400: ranges over 100 blocks".into(),
+                });
+            }
+            accepted.lock().unwrap().push((start, end));
+            if start <= 4_950 && 4_950 <= end {
+                Ok(json!([{"blockNumber": "0x1356"}]))
+            } else {
+                Ok(json!([]))
+            }
+        });
+
+        let w = EthWatcher::new(&rpc, [0x22; 20], [0u8; 32]).with_from_block(0);
+        let logs = w.get_logs_chunked(json!([]), 5_000).unwrap();
+        assert_eq!(logs, vec![json!({"blockNumber": "0x1356"})]);
+
+        let att = attempts.lock().unwrap();
+        let split_spans: Vec<u64> = att[1..8]
+            .iter()
+            .map(|(f, t)| {
+                let s = u64::from_str_radix(f.trim_start_matches("0x"), 16).unwrap();
+                let e = u64::from_str_radix(t.trim_start_matches("0x"), 16).unwrap();
+                assert_eq!(s, 0);
+                e - s + 1
+            })
+            .collect();
+        assert_eq!(split_spans, vec![5_000, 2_500, 1_250, 625, 312, 156, 100]);
+
+        let acc = accepted.lock().unwrap();
+        assert_eq!(acc.first().unwrap().0, 0);
+        assert_eq!(acc.last().unwrap().1, 5_000);
+        for &(s, e) in acc.iter() {
+            assert!(e - s + 1 <= 100);
+        }
+        for pair in acc.windows(2) {
+            assert_eq!(pair[1].0, pair[0].1 + 1);
+        }
+    }
+
+    #[test]
+    fn get_logs_chunked_fails_cleanly_at_min_step_and_caps_total_chunks() {
+        use crate::watch::ScriptedRpc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Always fails even at step <= 100 -> stops cleanly without looping.
+        let calls = AtomicUsize::new(0);
+        let always_fail = ScriptedRpc(|_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(RpcError::Remote { code: -32000, message: "rpc broken".into() })
+        });
+        let w = EthWatcher::new(&always_fail, [0x33; 20], [0u8; 32]).with_from_block(0);
+        let err = w.get_logs_chunked(json!([]), 10_000).unwrap_err();
+        assert_eq!(err, RpcError::Remote { code: -32000, message: "rpc broken".into() });
+        // 1 full "latest" + 7 halving attempts (5000, 2500, 1250, 625, 312, 156, 100) = 8 calls.
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
+
+        // Starting with log_range_max <= 100 fails on the first chunk without splitting.
+        let calls_small = AtomicUsize::new(0);
+        let fail_small = ScriptedRpc(|_, _| {
+            calls_small.fetch_add(1, Ordering::Relaxed);
+            Err(RpcError::Remote { code: -32602, message: "still failing".into() })
+        });
+        let w_small = EthWatcher::new(&fail_small, [0x33; 20], [0u8; 32])
+            .with_from_block(0)
+            .with_log_range_max(100);
+        let err = w_small.get_logs_chunked(json!([]), 500).unwrap_err();
+        assert_eq!(err, RpcError::Remote { code: -32602, message: "still failing".into() });
+        assert_eq!(calls_small.load(Ordering::Relaxed), 2);
+
+        // Huge scan that exceeds MAX_LOG_CHUNKS fails cleanly with a bounded Decode error.
+        let chunk_calls = AtomicUsize::new(0);
+        let tight_rpc = ScriptedRpc(|_, params| {
+            chunk_calls.fetch_add(1, Ordering::Relaxed);
+            let f = &params[0];
+            let to = f["toBlock"].as_str().unwrap();
+            if to == "latest" {
+                return Err(RpcError::Remote { code: 400, message: "ranges over 100 blocks".into() });
+            }
+            let start = u64::from_str_radix(f["fromBlock"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+            let end = u64::from_str_radix(to.trim_start_matches("0x"), 16).unwrap();
+            if end - start + 1 > 100 {
+                return Err(RpcError::Remote { code: 400, message: "ranges over 100 blocks".into() });
+            }
+            Ok(json!([]))
+        });
+        let w_cap = EthWatcher::new(&tight_rpc, [0x33; 20], [0u8; 32]).with_from_block(0);
+        let err = w_cap.get_logs_chunked(json!([]), 50_000).unwrap_err();
+        assert!(
+            matches!(&err, RpcError::Decode(m) if m.contains(&format!("exceeded {MAX_LOG_CHUNKS} chunks"))),
+            "{err:?}"
+        );
+        // 1 full "latest" + MAX_LOG_CHUNKS chunk calls before halting on chunk MAX_LOG_CHUNKS + 1.
+        assert_eq!(chunk_calls.load(Ordering::Relaxed), 1 + MAX_LOG_CHUNKS);
+
+        // Transport errors are never retried or split.
+        let transport_calls = AtomicUsize::new(0);
+        let transport_fail = ScriptedRpc(|_, _| {
+            transport_calls.fetch_add(1, Ordering::Relaxed);
+            Err(RpcError::Transport("connection refused".into()))
+        });
+        let w_tr = EthWatcher::new(&transport_fail, [0x33; 20], [0u8; 32]).with_from_block(0);
+        assert!(matches!(w_tr.get_logs_chunked(json!([]), 10_000), Err(RpcError::Transport(_))));
+        assert_eq!(transport_calls.load(Ordering::Relaxed), 1);
     }
 }

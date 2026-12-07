@@ -293,3 +293,25 @@ test("the picture is a view: no element of it holds text outside a text, a span 
   }
   assert.equal(all.some((n) => n.tag === "script"), false);
 });
+
+test("drawPicture renders POL/BNB ticker and actual chain display name on Polygon PoS and BNB Smart Chain", async () => {
+  const page = await openSwap(F.SWAP_B, (r) => {
+    const p = cardPayload(r, {
+      phase: "locked",
+      line_match: LM,
+      autopilot: B_ON,
+      status: status("bob"),
+      tick: { lock: mkLock({ timelock: NOW + 3000 }), eth: { chain_id: 137 } },
+    });
+    p.terms = { ...p.terms, profile: "polygon", eth: { ...p.terms.eth, chain_id: 137, asset: "POL" } };
+    p.program = { ...p.program, profile: "polygon", asset: "POL" };
+    return p;
+  });
+  const svg = svgOf(mainPic(page));
+  assert.ok(svg, "picture drawn for Polygon PoS");
+  const texts = svg.all((n) => n.tag === "text").map((n) => n.textContent);
+  assert.ok(texts.includes("POL"), `expected POL track name, got ${texts.join(" | ")}`);
+  assert.ok(texts.includes("Polygon PoS"), `expected Polygon PoS chain subtitle, got ${texts.join(" | ")}`);
+  assert.ok(texts.includes("Your POL can come back"), `expected Bob POL mark label, got ${texts.join(" | ")}`);
+  assert.doesNotMatch(mainPic(page).querySelector(".tl-note").textContent, /\bEthereum\b/);
+});

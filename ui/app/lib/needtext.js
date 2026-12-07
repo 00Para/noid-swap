@@ -14,12 +14,23 @@
  * A time that is missing leaves its clause out: the text never guesses one. Display only: nothing here decides or sends.
  */
 (function (root, factory) {
-  if (typeof module === "object" && module.exports) module.exports = factory();
-  else root.NoidNeedText = factory();
-})(typeof self !== "undefined" ? self : this, function () {
+  if (typeof module === "object" && module.exports) module.exports = factory(require("./phases"));
+  else root.NoidNeedText = factory(root.NoidPhases);
+})(typeof self !== "undefined" ? self : this, function (P) {
   const BLOCK_S = 30; // the nominal Parano1d block, as the page counts
   const BLOCK_S_FAST = 20; // the engine's own count of blocks left in its notes
   const AFTER_D_BLOCKS = 20; // 19 for finality and 1 for the sweep: "back in your own address"
+
+  const copyOf = (view) => {
+    if (P && typeof P.chainCopyOf === "function") return P.chainCopyOf(view);
+    const hdr = view && view.header && typeof view.header === "object" ? view.header : null;
+    const raw = (view && view.asset) || (hdr && hdr.asset) || "";
+    const a = typeof raw === "string" ? raw.trim().toUpperCase() : "";
+    const prof = (view && (view.profile || view.explain_cutoff_profile)) || (hdr && hdr.profile) || "";
+    const native = prof === "polygon" || prof === "polygon-amoy" ? "POL" : prof === "bsc" || prof === "bsc-testnet" ? "BNB" : "ETH";
+    const asset = a === "USDT" || a === "USDC" || a === "POL" || a === "BNB" ? a : native;
+    return { asset, nativeAsset: native };
+  };
 
   // the step as a phrase inside a sentence, by spend id (replace variants and the three sweeps are folded in `base`)
   const STEP = {
@@ -130,7 +141,10 @@
     const id = base(entry.spend);
     if (!Object.prototype.hasOwnProperty.call(STEP, id)) return null;
     const kind = typeof entry.need_kind === "string" ? entry.need_kind : "refused";
-    const step = STEP[id];
+    const copy = copyOf(view);
+    const asset = copy.asset || "ETH";
+    const native = copy.nativeAsset || "ETH";
+    const step = id === "send-refund-eth" ? `your ${asset} refund` : STEP[id];
     const at = (t) => (t ? `about ${fmt(t.unix)}` : null);
     const out = { id: entry.spend, kind, what: "", coins: "", coins_level: "safe", until: null, until_unix: null, steps: stepsOf(kind), said: typeof entry.reason === "string" ? entry.reason : "" };
 
@@ -141,6 +155,8 @@
     } else if (kind === "outcome") out.what = KIND_WORDS.outcome(step);
     else if (kind === "stuck") out.what = KIND_WORDS.stuck(step);
     else if (kind === "engine_cutoff") out.what = KIND_WORDS.cutoff(step);
+    else if (id === "send-reveal") out.what = `Taking the ${asset} did not go through yet.`;
+    else if (id === "send-refund-eth") out.what = `Your ${asset} refund did not go through yet.`;
     else out.what = WHAT[id];
 
     // ---- your coins, and until when
@@ -153,37 +169,41 @@
         break;
       }
       case "send-lock": {
-        out.coins = kind === "outcome" ? "Safe. Your ETH is either in this swap's own key or locked in the contract; both can come back to you." : "Safe. Your ETH is in this swap's own key; nothing is locked yet.";
+        out.coins = kind === "outcome" ? `Safe. Your ${asset} is either in this swap's own key or locked in the contract; both can come back to you.` : `Safe. Your ${asset} is in this swap's own key; nothing is locked yet.`;
         t = noteTime(view);
-        if (t) out.until = `Your program can lock until about ${fmt(t.unix)}; after that the swap does not start and your ETH goes back to your own address.`;
+        if (t) out.until = `Your program can lock until about ${fmt(t.unix)}; after that the swap does not start and your ${asset} goes back to your own address.`;
         break;
       }
       case "send-reveal": {
         if (kind === "stuck" || kind === "outcome") {
-          // M1: the secret may already be public. Until the claim is mined before T_reveal, Bob can take his ETH back and close the NOID contract to himself: not safe, and the time is T_reveal, not the cutoff
+          // M1: the secret may already be public. Until the claim is mined before T_reveal, Bob can take his quote asset back and close the NOID contract to himself: not safe, and the time is T_reveal, not the cutoff
           t = rowTime(view, "t_reveal", now);
-          out.coins = t ? `Not safe yet. The secret may already be public. Your reveal must be in a block before ${at(t)}, or the other person can take the NOID as well as their ETH back.` : "Not safe yet. The secret may already be public. Your reveal must be in a block in time, or the other person can take the NOID as well as their ETH back.";
+          out.coins = t ? `Not safe yet. The secret may already be public. Your reveal must be in a block before ${at(t)}, or the other person can take the NOID as well as their ${asset} back.` : `Not safe yet. The secret may already be public. Your reveal must be in a block in time, or the other person can take the NOID as well as their ${asset} back.`;
           out.coins_level = "danger";
           // the coins sentence already carries the time (until_unix is still set below): no second line that says it again
           // an unknown outcome has no transaction to replace, so its steps stay the outcome steps (look it up first)
-          if (kind === "stuck") out.steps = REVEAL_STUCK_STEPS;
+          if (kind === "stuck") {
+            out.steps = native === "ETH"
+              ? REVEAL_STUCK_STEPS
+              : ["Re-send it now from the box on this page, at a higher fee cap.", `If the box asks for more ${native} in the swap key, send it first.`, "Press I have dealt with it after it is mined."];
+          }
           break;
         }
         const back = aliceBack(view, now);
-        out.coins = `Safe. Your NOID is locked${back ? `, and if the ETH is not taken in time it is back by ${at(back)}` : ""}.`;
+        out.coins = `Safe. Your NOID is locked${back ? `, and if the ${asset} is not taken in time it is back by ${at(back)}` : ""}.`;
         t = rowTime(view, "reveal_cutoff", now);
-        if (t) out.until = `The ETH can be taken until about ${fmt(t.unix)}.`;
+        if (t) out.until = `The ${asset} can be taken until about ${fmt(t.unix)}.`;
         break;
       }
       case "send-claim": {
         t = rowTime(view, "claim_target", now);
-        out.coins = `Not safe yet. The other person has the ETH${t ? `; your claim must be in a block before ${at(t)}` : ""}.`;
+        out.coins = `Not safe yet. The other person has the ${asset}${t ? `; your claim must be in a block before ${at(t)}` : ""}.`;
         out.coins_level = "danger";
         if (t) out.until = `The claim has to be in a block before about ${fmt(t.unix)}.`;
         break;
       }
       case "send-refund-eth":
-        out.coins = "Safe. Only you can take this ETH back now, and it stays in the contract until you do.";
+        out.coins = `Safe. Only you can take this ${asset} back now, and it stays in the contract until you do.`;
         break;
       case "send-recover":
         out.coins = "Safe. Only you can take this NOID back now, and it stays in the contract until you do.";

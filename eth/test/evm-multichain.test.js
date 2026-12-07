@@ -1367,4 +1367,168 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
       expect(res.gasTotal).to.equal((baseGas + expectedPadded).toString());
     });
   });
+
+  describe("8. Adaptive binary-split getLogsChunked", () => {
+    it("defaults LOG_RANGE_MAX to 5000 and auto-splits down to <=1000 blocks on invalid params", async () => {
+      expect(live.LOG_RANGE_MAX).to.equal(5000);
+      const attempts = [];
+      const accepted = [];
+      const mockProvider = {
+        getLogs: async (f) => {
+          const span = f.toBlock - f.fromBlock + 1;
+          attempts.push([f.fromBlock, f.toBlock, span]);
+          if (span > 1000) {
+            const err = new Error("invalid params");
+            err.code = -32602;
+            throw err;
+          }
+          accepted.push([f.fromBlock, f.toBlock]);
+          const found = [];
+          for (const b of [2000, 9500]) {
+            if (f.fromBlock <= b && b <= f.toBlock) found.push({ blockNumber: b });
+          }
+          return found;
+        },
+      };
+
+      const logs = await live.getLogsChunked(mockProvider, { address: "0x0" }, 0, 10000);
+      expect(logs).to.deep.equal([{ blockNumber: 2000 }, { blockNumber: 9500 }]);
+      expect(attempts.slice(0, 4).map((a) => a[2])).to.deep.equal([5000, 2500, 1250, 625]);
+      expect(accepted[0][0]).to.equal(0);
+      expect(accepted[accepted.length - 1][1]).to.equal(10000);
+      for (let i = 1; i < accepted.length; i++) {
+        expect(accepted[i][0]).to.equal(accepted[i - 1][1] + 1);
+      }
+    });
+
+    it("auto-splits down to 100 blocks on HTTP 400/413 or ranges-over-100 rejections", async () => {
+      const attempts = [];
+      const accepted = [];
+      const mockProvider = {
+        getLogs: async (f) => {
+          const span = f.toBlock - f.fromBlock + 1;
+          attempts.push([f.fromBlock, f.toBlock, span]);
+          if (span > 100) {
+            const err = new Error("server response 400 Bad Request");
+            err.info = { responseStatus: "400 Bad Request", responseBody: "ranges over 100 blocks" };
+            throw err;
+          }
+          accepted.push([f.fromBlock, f.toBlock]);
+          return f.fromBlock <= 4950 && 4950 <= f.toBlock ? [{ blockNumber: 4950 }] : [];
+        },
+      };
+
+      const logs = await live.getLogsChunked(mockProvider, { address: "0x0" }, 0, 5000);
+      expect(logs).to.deep.equal([{ blockNumber: 4950 }]);
+      expect(attempts.slice(0, 7).map((a) => a[2])).to.deep.equal([5000, 2500, 1250, 625, 312, 156, 100]);
+      expect(accepted[0][0]).to.equal(0);
+      expect(accepted[accepted.length - 1][1]).to.equal(5000);
+      for (const [s, e] of accepted) {
+        expect(e - s + 1).to.be.lte(100);
+      }
+      for (let i = 1; i < accepted.length; i++) {
+        expect(accepted[i][0]).to.equal(accepted[i - 1][1] + 1);
+      }
+    });
+
+    it("fails cleanly without looping when <=100 blocks still fails, on non-range errors, or when chunk cap is exceeded", async () => {
+      // Permanent HTTP 413 failure even at <=100 blocks -> halts after 7 halving attempts.
+      let failCalls = 0;
+      const always413 = {
+        getLogs: async () => {
+          failCalls += 1;
+          const err = new Error("Payload Too Large");
+          err.status = 413;
+          throw err;
+        },
+      };
+      await expect(live.getLogsChunked(always413, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(/Payload Too Large/);
+      expect(failCalls).to.equal(7); // 5000, 2500, 1250, 625, 312, 156, 100
+
+      // Non-range transport error -> fails immediately on the first call without splitting.
+      let netCalls = 0;
+      const netErr = {
+        getLogs: async () => {
+          netCalls += 1;
+          throw new Error("ECONNREFUSED 127.0.0.1:8545");
+        },
+      };
+      await expect(live.getLogsChunked(netErr, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(/ECONNREFUSED/);
+      expect(netCalls).to.equal(1);
+
+      // Scan exceeding chunk cap fails cleanly with bounded RPC count.
+      let capCalls = 0;
+      const capProv = {
+        getLogs: async (f) => {
+          capCalls += 1;
+          if (f.toBlock - f.fromBlock + 1 > 100) {
+            throw new Error("limit exceeded: ranges over 100 blocks");
+          }
+          return [];
+        },
+      };
+      await expect(live.getLogsChunked(capProv, { address: "0x0" }, 0, 50000)).to.be.rejectedWith(/exceeded 200 chunks/);
+      expect(capCalls).to.equal(200);
+    });
+
+    it("does NOT split-retry on HTTP 429 Too Many Requests or other non-400/413 HTTP errors (401/403/5xx)", async () => {
+      // HTTP 429 via numeric status + rate-limit text matching generic /exceeded|too many/ -> fails immediately on call 1.
+      let calls429Status = 0;
+      const prov429Status = {
+        getLogs: async () => {
+          calls429Status += 1;
+          const err = new Error("429 Too Many Requests: rate limit exceeded");
+          err.status = 429;
+          throw err;
+        },
+      };
+      await expect(live.getLogsChunked(prov429Status, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(/429 Too Many Requests/);
+      expect(calls429Status).to.equal(1);
+
+      // HTTP 429 via ethers-style info.responseStatus -> fails immediately on call 1.
+      let calls429Resp = 0;
+      const prov429Resp = {
+        getLogs: async () => {
+          calls429Resp += 1;
+          const err = new Error("server response 429 Too Many Requests");
+          err.info = { responseStatus: "429 Too Many Requests", responseBody: "Too Many Requests" };
+          throw err;
+        },
+      };
+      await expect(live.getLogsChunked(prov429Resp, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(/429 Too Many Requests/);
+      expect(calls429Resp).to.equal(1);
+
+      // HTTP 401, 403, and 503 with range-like body text -> never split-retried.
+      for (const code of [401, 403, 500, 503]) {
+        let calls = 0;
+        const prov = {
+          getLogs: async () => {
+            calls += 1;
+            const err = new Error(`HTTP ${code}: quota exceeded`);
+            err.info = { responseStatus: `${code} Error`, responseBody: "limit exceeded" };
+            throw err;
+          },
+        };
+        await expect(live.getLogsChunked(prov, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(new RegExp(`HTTP ${code}`));
+        expect(calls, `HTTP ${code} must fail on first attempt`).to.equal(1);
+      }
+
+      // HTTP 200 OK carrying JSON-RPC -32602 range error still auto-splits cleanly.
+      let calls200 = 0;
+      const prov200 = {
+        getLogs: async (f) => {
+          calls200 += 1;
+          if (f.toBlock - f.fromBlock + 1 > 1000) {
+            const err = new Error("invalid params");
+            err.code = -32602;
+            err.info = { responseStatus: "200 OK" };
+            throw err;
+          }
+          return [];
+        },
+      };
+      expect(await live.getLogsChunked(prov200, { address: "0x0" }, 0, 1500)).to.deep.equal([]);
+      expect(calls200).to.be.greaterThan(1);
+    });
+  });
 });

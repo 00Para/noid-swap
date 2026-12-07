@@ -234,7 +234,7 @@
 
   const SOL_DATA_FOLDER_SAY = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
   const SOL_KEY_BACKUP_SAY =
-    "Save an encrypted Solana backup (.no1dbackup) right from the swap screen once created. This swap's Solana key file (sol/<swap>.sol.json) is NOT included in your backup file (.no1dbackup) for Ethereum swaps and is needed for offline recovery.";
+    "Save an encrypted Solana backup (.no1dbackup) right from the swap screen once created. This swap's Solana key file (sol/<swap>.sol.json) is NOT included in your backup file (.no1dbackup) for EVM swaps and is needed for offline recovery.";
 
   function byId(id) {
     return typeof document !== "undefined" ? document.getElementById(id) : null;
@@ -257,6 +257,9 @@
       } else if (k === "selected") {
         node.selected = true;
         node.setAttribute("selected", "");
+      } else if (k === "readOnly" || k === "readonly") {
+        node.readOnly = true;
+        node.setAttribute("readonly", "");
       } else {
         node.setAttribute(k, v === true ? "" : String(v));
       }
@@ -1505,6 +1508,15 @@
     return H && typeof H.coinGlyph === "function" ? H.coinGlyph(coin, "sm") : null;
   }
 
+  /** Optional chain SVG mark (guarded cleanly when chainGlyph is unavailable). */
+  function chainMark(chain, size = "sm") {
+    const fn =
+      (H && typeof H.chainGlyph === "function" && H.chainGlyph) ||
+      (typeof window !== "undefined" && window.NoidActions && typeof window.NoidActions.chainGlyph === "function" && window.NoidActions.chainGlyph) ||
+      null;
+    return fn ? fn(chain, size) : null;
+  }
+
   function assetPillClass(asset) {
     if (asset === "usdc") return "sol-pill asset-usdc";
     if (asset === "usdt") return "sol-pill asset-usdt";
@@ -2044,8 +2056,10 @@
       type: "text",
       name: "program_id",
       value: ui.config.programId,
+      readOnly: mainnetSelected ? true : null,
       placeholder: mainnetSelected ? (pinnedMainnetProg || "No pinned Mainnet program ID") : DEFAULT_DEVNET_PROGRAM_ID,
       oninput: (ev) => {
+        if (ui.config.profile === "sol-mainnet") return;
         ui.config.programId = ev.target.value;
       },
     });
@@ -2143,11 +2157,22 @@
       { class: "sol-card", id: "sol-adv" },
       makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Solana RPCs & network settings" }), checkBtn),
       makeEl("p", { class: "sol-hint", text: mainnetNote }),
+      makeEl("p", {
+        id: "sol-session-note",
+        class: "sol-hint",
+        text: "Solana RPC settings here apply for the current session only. To save a default Solana payout address across restarts, open Settings from the top menu.",
+      }),
       makeEl(
         "div",
         { class: "sol-form-grid" },
         makeEl("div", { class: "sol-field" }, makeEl("label", { for: "sol-profile-select", text: "Network" }), profileSel),
-        makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }), progInput),
+        makeEl(
+          "div",
+          { class: "sol-field full" },
+          makeEl("label", { for: "sol-program-id", text: "Swap program (address)" }),
+          progInput,
+          mainnetSelected ? makeEl("span", { id: "sol-program-id-hint", class: "sol-hint", text: "Pinned on mainnet" }) : null
+        ),
         makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-primary", text: "Solana connection 1" }), rpcInput),
         makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-rpc-secondary", text: "Solana connection 2" }), rpc2Input),
         makeEl("div", { class: "sol-field full" }, makeEl("label", { for: "sol-noid-rpc", text: "Parano1d connection 1" }), noidRpcInput),
@@ -4862,7 +4887,7 @@
         "div",
         { class: "sol-title-wrap" },
         makeEl("button", { id: "sol-offer-close", type: "button", class: "pg-back", "aria-label": "Back to your swaps", onclick: () => close(), text: "← Your swaps" }),
-        makeEl("h2", { class: "sol-title", id: "sol-offer-title" }, mark("noid"), mark("sol"), " Post an offer"),
+        makeEl("h2", { class: "sol-title", id: "sol-offer-title" }, mark("noid"), chainMark("sol", "sm") || mark("sol"), " Post an offer"),
         makeEl("p", { class: "sol-subtitle", id: "sol-offer-line", text: `You give ${COIN} and get NOID. Nothing is posted until you confirm.` })
       ),
       makeEl("div", { class: "sol-head-tools" }, makeEl("span", { class: "sol-pill ok", text: "Solana mainnet" }))
@@ -4960,7 +4985,7 @@
         "div",
         { class: "sol-title-wrap" },
         closeBtn,
-        makeEl("h2", { class: "sol-title" }, mark("noid"), mark("sol"), " Swap NOID for Solana"),
+        makeEl("h2", { class: "sol-title" }, mark("noid"), chainMark("sol", "sm") || mark("sol"), " Swap NOID for Solana"),
         makeEl("p", {
           class: "sol-subtitle",
           text: "Swap NOID for SOL or USDC directly. There is no bridge, and nobody holds your coins.",

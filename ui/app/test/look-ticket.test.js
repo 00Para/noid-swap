@@ -293,3 +293,119 @@ test("legsFor: a note that needs a time uses the caller's words for it, and says
   assert.equal(V.legsFor({ phase: { id: "locked" } }, "bob", { about }).give.note, "If she does not reveal, it is back by about 15:23.");
   assert.equal(V.legsFor({ phase: { id: "funding_final" } }, "bob", { about }).get.note, "The other person can take it back after about 16:22.");
 });
+
+test("POL and BNB swaps keep full amount, coin glyph, chain label, swap bar, and finality copy in ticket and card", async () => {
+  const cases = [
+    {
+      profile: "polygon",
+      chainId: 137,
+      asset: "POL",
+      coin: "pol",
+      chainName: "Polygon PoS",
+      wei: "5000000000000000000",
+      amtText: "5",
+      label: "You sell 5 NOID for 5 POL",
+    },
+    {
+      profile: "bsc",
+      chainId: 56,
+      asset: "BNB",
+      coin: "bnb",
+      chainName: "BNB Smart Chain",
+      wei: "250000000000000000",
+      amtText: "0.25",
+      label: "You sell 5 NOID for 0.25 BNB",
+    },
+  ];
+  for (const tc of cases) {
+    const prog = F.prog();
+    prog.swaps[0] = {
+      ...prog.swaps[0],
+      network: "mainnet",
+      profile: tc.profile,
+      chain_id: tc.chainId,
+      asset: tc.asset,
+      label: tc.label,
+      give: { coin: "noid", text: "5" },
+      get: { coin: tc.coin, text: tc.amtText },
+    };
+    const page = await openSwap(
+      F.SWAP_A,
+      (r) => {
+        const p = cardPayload(r, {
+          phase: "lock_seen",
+          line_match: LM,
+          autopilot: { alice: ON("alice", { expected_typed: "5 NOID", gets_text: `${tc.amtText} ${tc.asset}` }), bob: null },
+          status: status("alice"),
+          tick: { lock: mkLock({ timelock: NOW + 3600, amount_wei: tc.wei }), eth: { chain_id: tc.chainId } },
+        });
+        p.terms = { ...p.terms, profile: tc.profile, eth: { ...p.terms.eth, chain_id: tc.chainId, asset: tc.asset, amount_wei: tc.wei } };
+        p.program = { ...p.program, profile: tc.profile, asset: tc.asset, summary: { network: "mainnet", profile: tc.profile, asset: tc.asset } };
+        return p;
+      },
+      { "GET /api/program": () => ({ status: 200, body: prog }) }
+    );
+    const tk = tkOf(page);
+    const tkLegs = tk.all((n) => has(n, "tk-leg"));
+    assert.equal(tkLegs.length, 2, tc.asset);
+    const quoteLeg = tkLegs[1];
+    assert.ok(has(quoteLeg, tc.coin), `${tc.asset} ticket leg has class ${tc.coin} (got ${quoteLeg.className})`);
+    assert.equal(quoteLeg.querySelector(".num").textContent, tc.amtText, `${tc.asset} ticket amount`);
+    assert.equal(quoteLeg.querySelector(".tic").textContent, tc.asset, `${tc.asset} ticket ticker`);
+    assert.equal(quoteLeg.querySelector(".v").children[0].tag, "svg", `${tc.asset} coin glyph`);
+    assert.ok(quoteLeg.querySelector(".v").children[0].className.includes(tc.coin), `${tc.asset} glyph class`);
+    assert.match(squash(textOf(quoteLeg.querySelector(".k"))), new RegExp(`on ${tc.chainName}`), `${tc.asset} leg chain name`);
+    const facts = tk.querySelector("dl");
+    assert.equal(facts.children[0].querySelector("dt").textContent, `Your ${tc.asset} goes to`);
+
+    // Swap bar shows actual chain + real POL/BNB
+    const barTxt = squash(textOf(page.byId("pg-swapbar")));
+    assert.match(barTxt, new RegExp(`${tc.chainName}: real ${tc.asset} and real NOID`), `${tc.asset} swap bar`);
+
+    // Stage card lock_seen finality copy & progress bar use actual chain name & 5 min finality
+    const cardTxt = card(page);
+    assert.match(cardTxt, new RegExp(`Waiting until ${tc.chainName} finalizes it, usually about 5 minutes`), `${tc.asset} lock_seen finality copy`);
+    assert.match(cardTxt, new RegExp(`${tc.chainName} finality`), `${tc.asset} finality progress bar label`);
+
+    // Details swap-head renders actual chain name & asset ticker
+    const headTxt = squash(textOf(page.byId("swap-head")));
+    assert.match(headTxt, new RegExp(tc.chainName), `${tc.asset} details header chain name`);
+    assert.match(headTxt, new RegExp(`${tc.amtText}.*${tc.asset}`), `${tc.asset} details header amount`);
+  }
+});
+
+test("drawTicket surfaces Binance-Peg custody advisory on BSC USDT swaps instead of native Tether", async () => {
+  const bscUsdt = "0x55d398326f99059fF775485246999027B3197955";
+  const prog = F.prog();
+  prog.swaps[1] = {
+    ...prog.swaps[1],
+    network: "mainnet",
+    profile: "bsc",
+    chain_id: 56,
+    asset: "USDT",
+    label: "You sell 10 USDT for 5 NOID",
+    give: { coin: "usdt", text: "10" },
+    get: { coin: "noid", text: "5" },
+  };
+  const page = await openSwap(
+    F.SWAP_B,
+    (r) => {
+      const p = cardPayload(r, {
+        phase: "funding_final",
+        line_match: LM,
+        autopilot: { alice: null, bob: ON("bob", { expected_typed: "10 USDT", gets_text: "5 NOID" }) },
+        status: status("bob"),
+        tick: { eth: { chain_id: 56 } },
+      });
+      p.terms = { ...p.terms, profile: "bsc", eth: { ...p.terms.eth, chain_id: 56, asset: "USDT", token: bscUsdt, token_decimals: 18, token_amount: "10000000000000000000", amount_wei: "0" } };
+      p.program = { ...p.program, profile: "bsc", asset: "USDT", quote_amount: "10", summary: { network: "mainnet", profile: "bsc", asset: "USDT" } };
+      return p;
+    },
+    { "GET /api/program": () => ({ status: 200, body: prog }) }
+  );
+  const trust = tkOf(page).all((n) => has(n, "tk-trust"))[0];
+  assert.ok(trust && has(trust, "erc20"));
+  assert.match(trust.textContent, /Binance-Peg/);
+  assert.match(trust.textContent, /custodied by Binance/);
+  assert.doesNotMatch(trust.textContent, /Tether controls freeze/);
+});

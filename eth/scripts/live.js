@@ -333,7 +333,11 @@ const RESERVE_FLOOR_WEI = 10n ** 9n;
 const ALLOWED_CHAIN_IDS = new Set([...TESTNET_CHAIN_IDS]);
 const MAINNET_WARNING = "warning: --mainnet is in effect: this command can spend real funds on a mainnet EVM chain\n";
 const GWEI = 10n ** 9n;
-const LOG_RANGE_MAX = 50000; // blocks per eth_getLogs request: the cap of public Sepolia RPCs
+const LOG_RANGE_MAX = 5000; // blocks per eth_getLogs request: cleanly under public RPC caps; auto-splits down to LOG_RANGE_MIN
+const LOG_RANGE_MIN = 100;
+const LOG_MAX_CHUNKS = 200;
+const LOG_RANGE_LIMIT_RE =
+  /ranges?\s+over|block\s+range|range\s+limit|invalid\s+params|limit\s+exceeded|exceeded|too\s+large|too\s+many(?!\s+requests\b)|more\s+than|max(?:imum)?\s+(?:block\s+)?range|payload\s+too\s+large|entity\s+too\s+large|http\s*(?:status\s*|error\s*)?(?:400|413)\b|status(?:\s+code)?\s*[:=]?\s*(?:400|413)\b|server\s+response\s+(?:400|413)\b/i;
 const DEFAULT_MARGIN_S = 1800; // M_A, docs/protocol-design.md section 4.3
 // REVIEW-4 R4-3: swap-cli history events that show Alice's secret may already be public (engine.rs `secret_may_be_public`).
 // (+ REVIEW-6 R6-3 `reveal_reverted_seen`: a claim of this lock was mined and reverted, so its calldata published the secret.)
@@ -3729,14 +3733,54 @@ async function verifyTarget(provider, args, contractAddr) {
   return { chainId: actual, codeHash };
 }
 
-/** eth_getLogs in ranges of at most `maxRange` blocks (inclusive bounds), oldest first. */
+function isLogRangeLimitError(e) {
+  if (!e) return false;
+  const statuses = [e.status, e.statusCode, e.info && e.info.status, e.info && e.info.statusCode];
+  const respStatus = e.info && typeof e.info.responseStatus === "string" ? e.info.responseStatus : null;
+  const respMatch = respStatus ? /^\s*(\d{3})\b/.exec(respStatus) : null;
+  if (respMatch) statuses.push(Number(respMatch[1]));
+  const httpStatuses = statuses.filter((s) => typeof s === "number" && Number.isInteger(s) && s >= 400 && s <= 599);
+  if (httpStatuses.some((s) => s !== 400 && s !== 413)) return false;
+  if (httpStatuses.some((s) => s === 400 || s === 413)) return true;
+  const codes = [e.code, e.error && e.error.code, e.info && e.info.error && e.info.error.code];
+  if (codes.some((c) => c === -32602 || c === -32005)) return true;
+  const texts = [
+    e.message,
+    e.shortMessage,
+    e.error && e.error.message,
+    e.info && e.info.error && e.info.error.message,
+    e.info && e.info.responseBody,
+    respStatus,
+  ];
+  return texts.some((t) => typeof t === "string" && LOG_RANGE_LIMIT_RE.test(t));
+}
+
+/** eth_getLogs in ranges of at most `maxRange` blocks (inclusive bounds), oldest first, with adaptive binary-split chunking down to LOG_RANGE_MIN. */
 async function getLogsChunked(provider, filter, fromBlock, toBlock, maxRange = LOG_RANGE_MAX, check = null) {
   const out = [];
-  for (let start = fromBlock; start <= toBlock; start += maxRange) {
-    const end = Math.min(start + maxRange - 1, toBlock);
-    const part = await provider.getLogs({ ...filter, fromBlock: start, toBlock: end });
-    if (check) check(part, start, end);
+  let step = Math.max(1, Number(maxRange) || LOG_RANGE_MAX);
+  let cur = fromBlock;
+  let chunks = 0;
+  while (cur <= toBlock) {
+    chunks += 1;
+    if (chunks > LOG_MAX_CHUNKS) {
+      throw new UserError(`eth_getLogs scan exceeded ${LOG_MAX_CHUNKS} chunks (range ${fromBlock}..${toBlock}, step ${step})`);
+    }
+    const end = Math.min(cur + step - 1, toBlock);
+    let part;
+    try {
+      part = await provider.getLogs({ ...filter, fromBlock: cur, toBlock: end });
+    } catch (e) {
+      const curSpan = end - cur + 1;
+      if (isLogRangeLimitError(e) && step > LOG_RANGE_MIN && curSpan > LOG_RANGE_MIN && end > cur) {
+        step = Math.max(LOG_RANGE_MIN, Math.floor(curSpan / 2));
+        continue;
+      }
+      throw e;
+    }
+    if (check) check(part, cur, end);
     out.push(...part);
+    cur = end + 1;
   }
   return out;
 }

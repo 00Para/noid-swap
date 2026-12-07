@@ -144,8 +144,25 @@ function tokenText(units, decimals = 6) {
 }
 
 function ethAssetOf(terms) {
-  const a = terms && terms.eth && typeof terms.eth.asset === "string" ? terms.eth.asset.trim().toUpperCase() : "ETH";
-  return a === "USDT" || a === "USDC" || a === "POL" || a === "BNB" ? a : "ETH";
+  return P.chainCopyOf(terms).asset;
+}
+
+function nativeAssetOfTerms(terms) {
+  return P.chainCopyOf(terms).nativeAsset;
+}
+
+function chainNameOfTerms(terms) {
+  return P.chainCopyOf(terms).chainName;
+}
+
+function nextFor(kind, terms) {
+  const base = NEXT[kind] || "";
+  if (!base || !terms) return base;
+  const copy = P.chainCopyOf(terms);
+  if (kind === "sweep_token") {
+    return copy.nativeAsset === "ETH" ? base : base.replace(/\bETH\b/g, copy.nativeAsset);
+  }
+  return P.formatCopy(base, copy);
 }
 
 /** What moves, as the operator must type it: "0.001 ETH", "500 USDT", "500 USDC", "10 POL", "0.5 BNB", or "10 NOID". null when the terms do not say. */
@@ -156,7 +173,9 @@ function expectedAmount(spend, terms) {
       if (asset === "USDT" || asset === "USDC") {
         const units = terms && terms.eth && (terms.eth.token_amount ?? terms.eth.amount_wei);
         if (units === null || units === undefined) return null;
-        const dec = terms && terms.eth && Number.isInteger(terms.eth.token_decimals) ? terms.eth.token_decimals : 6;
+        const chainId = terms && terms.eth ? Number(terms.eth.chain_id) : null;
+        const isBsc = chainId === 56 || chainId === 97 || (terms && (terms.profile === "bsc" || terms.profile === "bsc-testnet"));
+        const dec = terms && terms.eth && Number.isInteger(terms.eth.token_decimals) ? terms.eth.token_decimals : (isBsc ? 18 : 6);
         return { text: `${tokenText(units, dec)} ${asset}`, scaled: BigInt(units) * 10n ** BigInt(18 - dec), unit: asset };
       }
       const wei = terms && terms.eth && terms.eth.amount_wei;
@@ -189,6 +208,9 @@ function iso(unix) {
 function describeSpend(spend, terms, tick, opts = {}) {
   const t = terms || {};
   const eth = t.eth || {};
+  const copy = P.chainCopyOf(terms);
+  const chainName = copy.chainName;
+  const native = copy.nativeAsset;
   const amt = expectedAmount(spend, terms);
   const a = amt ? amt.text : "an amount the terms do not state";
   const ep = engineParams(tick, spend.kind);
@@ -208,15 +230,15 @@ function describeSpend(spend, terms, tick, opts = {}) {
       lines.push("Only the owner of the claim secret can close the contract, and only to Bob (before D); from D on Alice can take it back. Do it only after Bob has verified the bundle.");
       break;
     case "lock_eth": {
-      const asset = ethAssetOf(terms);
+      const asset = copy.asset;
       title = `Lock ${a}`;
-      lines.push(`${a} leaves Bob's wallet (${eth.bob_sender}) and goes into the HTLC contract ${eth.contract} on Ethereum chain ${chain}. This is a real transaction and costs gas.`);
+      lines.push(`${a} leaves Bob's wallet (${eth.bob_sender}) and goes into the HTLC contract ${eth.contract} on ${chainName} chain ${chain}. This is a real transaction and costs gas.`);
       lines.push(`Only Alice's address (${eth.alice_receiver}) can take it, and only by publishing the secret before T_reveal${tRev ? ` (${iso(tRev)})` : ""}. If she does not, Bob can take the ${asset} back after T_reveal.`);
       break;
     }
     case "reveal_eth":
       title = spend.replace ? `Re-send the stuck reveal (${a})` : `Reveal the secret and claim ${a}`;
-      lines.push(`${a} moves from the HTLC contract ${eth.contract} (chain ${chain}) to Alice's address ${eth.alice_receiver}. The claim PUBLISHES THE SECRET on Ethereum: from the moment it is in the mempool, Bob can use it to claim Alice's NOID.`);
+      lines.push(`${a} moves from the HTLC contract ${eth.contract} (chain ${chain}) to Alice's address ${eth.alice_receiver}. The claim PUBLISHES THE SECRET on ${chainName}: from the moment it is in the mempool, Bob can use it to claim Alice's NOID.`);
       lines.push(spend.replace ? "This re-sends the claim that is already pending, at the same nonce with a higher fee. It does not create a second claim." : "Do it only inside the window: after the reveal cutoff a late claim can lose both legs. Never send it twice.");
       break;
     case "claim_noid":
@@ -235,15 +257,15 @@ function describeSpend(spend, terms, tick, opts = {}) {
       lines.push(`The amount is not known in advance (what is left of the deposit); type the swap's amount (${a}) to confirm you mean to sweep this swap's wallet.`);
       break;
     case "sweep_token": {
-      const asset = ethAssetOf(terms);
+      const asset = copy.asset;
       title = `Send what is left of ${asset} to your own address`;
-      lines.push(`All ${asset} tokens held by this swap's Ethereum key (${spend.role === "alice" ? eth.alice_receiver : eth.bob_sender}) go to your Ethereum payout address first, before leftover ETH gas is swept. The tool refuses while a lock of this swap is open or the key has a pending transaction.`);
+      lines.push(`All ${asset} tokens held by this swap's ${chainName} key (${spend.role === "alice" ? eth.alice_receiver : eth.bob_sender}) go to your ${chainName} payout address first, before leftover ${native} gas is swept. The tool refuses while a lock of this swap is open or the key has a pending transaction.`);
       lines.push(`Type the swap's amount (${a}) to confirm you mean to sweep this swap's ${asset} tokens.`);
       break;
     }
     case "sweep_eth":
-      title = "Send what is left of the Ethereum key to your own address";
-      lines.push(`Everything this swap's own Ethereum key holds (${spend.role === "alice" ? eth.alice_receiver : eth.bob_sender}), minus the fee, goes to the payout address you gave when the swap was made. The tool refuses while a lock of this swap is open, a step is held or the key has a pending transaction.`);
+      title = `Send what is left of the ${chainName} key to your own address`;
+      lines.push(`Everything this swap's own ${chainName} key holds (${spend.role === "alice" ? eth.alice_receiver : eth.bob_sender}), minus the fee, goes to the payout address you gave when the swap was made. The tool refuses while a lock of this swap is open, a step is held or the key has a pending transaction.`);
       lines.push(`The amount is not known in advance; type the swap's amount (${a}) to confirm you mean to sweep this swap's key.`);
       break;
     case "refund_eth":
@@ -257,7 +279,7 @@ function describeSpend(spend, terms, tick, opts = {}) {
   if (!spend.replace && spend.kind !== "claim_noid" && tick && tick.intent && tick.intent.status === "held") {
     lines.push("The engine froze this step on an earlier tick. If you already sent it from a terminal, do not send it again here.");
   }
-  return { title, lines, expected_typed: amt ? amt.text : null, next: NEXT[spend.kind] || "" };
+  return { title, lines, expected_typed: amt ? amt.text : null, next: nextFor(spend.kind, terms) };
 }
 
 /**
@@ -292,18 +314,19 @@ function revealCutoffPassed(tick) {
 }
 
 /** Evidence in the tick that the spend of this kind is already out / on chain. */
-function tickEvidence(spend, tick) {
+function tickEvidence(spend, tick, terms) {
   const eth = (tick && tick.eth) || {};
+  const chainName = chainNameOfTerms(terms || (tick && tick.swap_terms) || (tick && tick.eth ? { eth: tick.eth } : null));
   if (spend.kind === "fund_noid") {
     const n = (tick && tick.noid) || {};
     if (n.instance || (n.instance_count || 0) > 0 || (n.pending_calls && n.pending_calls.length)) return "the contract already has an instance (or a call pending) at the root";
     return tick && tick.phase_after && tick.phase_after !== "created" ? `this file is already past "created" (phase ${tick.phase_after})` : null;
   }
-  if (spend.kind === "lock_eth") return eth.lock ? "Bob's lock is already visible on Ethereum" : null;
+  if (spend.kind === "lock_eth") return eth.lock ? `Bob's lock is already visible on ${chainName}` : null;
   if (spend.kind === "reveal_eth") {
-    if (eth.pending_preimage) return "the claim is already in the Ethereum mempool";
+    if (eth.pending_preimage) return `the claim is already in the ${chainName} mempool`;
     if (eth.claimed) return "the lock is already claimed";
-    if (revealMaybePending(tick)) return "a send from Alice's swap Ethereum key is waiting at nonce 0 (the reveal may be pending)";
+    if (revealMaybePending(tick)) return `a send from Alice's swap ${chainName} key is waiting at nonce 0 (the reveal may be pending)`;
     return null;
   }
   if (spend.kind === "refund_eth") return eth.refunded ? "the lock is already refunded" : null;
@@ -353,7 +376,10 @@ function relevantFor(spend, tick, sentHash) {
 function walletDepositReasons(spend, terms, w, nowS, no) {
   const st = w.status || null;
   const eth = terms.eth || {};
-  const asset = ethAssetOf(terms);
+  const copy = P.chainCopyOf(terms);
+  const asset = copy.asset;
+  const native = copy.nativeAsset;
+  const chainName = copy.chainName;
   const isErc20 = asset === "USDT" || asset === "USDC";
   if (!st || st.ok !== true || !st.eth) {
     no("reserve_missing", st && st.problems && st.problems.length ? `The wallet status of this run is not clean (${st.problems.slice(0, 2).join("; ")}), so the deposit and the fee reserve are not known.` : "No clean wallet status of this run has been read yet: the deposit and the fee reserve are not known.");
@@ -361,7 +387,7 @@ function walletDepositReasons(spend, terms, w, nowS, no) {
   }
   const own = spend.role === "alice" ? eth.alice_receiver : eth.bob_sender;
   if (!own || String(st.eth.address).toLowerCase() !== String(own).toLowerCase() || st.eth.key_checked !== true) {
-    no("reserve_missing", "The wallet status is not about this swap's own Ethereum address (or it does not say the key was checked against it).");
+    no("reserve_missing", `The wallet status is not about this swap's own ${chainName} address (or it does not say the key was checked against it).`);
     return;
   }
   if (spend.role === "alice" && (!st.noid || !terms.alice_noid || st.noid.address !== terms.alice_noid)) {
@@ -376,7 +402,7 @@ function walletDepositReasons(spend, terms, w, nowS, no) {
       String(st.token.token).toLowerCase() !== String(eth.token).toLowerCase() ||
       st.token.key_checked !== true
     ) {
-      no("reserve_missing", `The wallet status is missing a key-checked ${asset} balance for this swap's Ethereum address and token contract.`);
+      no("reserve_missing", `The wallet status is missing a key-checked ${asset} balance for this swap's ${chainName} address and token contract.`);
       return;
     }
   }
@@ -384,10 +410,10 @@ function walletDepositReasons(spend, terms, w, nowS, no) {
   if (!Number.isFinite(ageS) || ageS > RESERVE_FRESH_S || ageS < -10) no("reserve_stale", `The newest wallet status is ${Number.isFinite(ageS) ? ageS + " s old" : "of unknown age"}; it must be younger than ${RESERVE_FRESH_S} s.`);
   if (spend.kind === "lock_eth" && isErc20) {
     if (st.token.covered !== true) {
-      no("deposit_short", `Bob's Ethereum key holds ${st.token.balance} of ${st.token.required} ${asset} base units (short by ${st.token.shortfall}): the ${asset} deposit has not arrived.`);
+      no("deposit_short", `Bob's ${chainName} key holds ${st.token.balance} of ${st.token.required} ${asset} base units (short by ${st.token.shortfall}): the ${asset} deposit has not arrived.`);
     }
     if (st.eth.covered !== true) {
-      no("reserve_short", `The Ethereum key holds less ETH than it needs for gas (${st.eth.balance_wei} wei of ${st.eth.required_wei} wei: approve, lock and refund fee reserve); it is short by ${st.eth.shortfall_wei} wei.`);
+      no("reserve_short", `The ${chainName} key holds less ${native} than it needs for gas (${st.eth.balance_wei} wei of ${st.eth.required_wei} wei: approve, lock and refund fee reserve); it is short by ${st.eth.shortfall_wei} wei.`);
     }
   } else if (st.eth.covered !== true) {
     let amountWei = null;
@@ -398,8 +424,8 @@ function walletDepositReasons(spend, terms, w, nowS, no) {
     } catch {
       /* not numbers: the generic reason below */
     }
-    if (spend.kind === "lock_eth" && amountWei !== null && balanceWei !== null && balanceWei < amountWei) no("deposit_short", "Bob's Ethereum key holds less than the amount to lock: the deposit has not arrived (an exchange withdrawal can take longer than the swap's window).");
-    else no("reserve_short", `The Ethereum key holds less than it needs (${st.eth.balance_wei} wei of ${st.eth.required_wei} wei: the ${spend.kind === "lock_eth" ? "amount and the lock's and refund's fee reserve" : "reveal's fee reserve"}); it is short by ${st.eth.shortfall_wei} wei.`);
+    if (spend.kind === "lock_eth" && amountWei !== null && balanceWei !== null && balanceWei < amountWei) no("deposit_short", `Bob's ${chainName} key holds less than the amount to lock: the deposit has not arrived (an exchange withdrawal can take longer than the swap's window).`);
+    else no("reserve_short", `The ${chainName} key holds less than it needs (${st.eth.balance_wei} wei of ${st.eth.required_wei} wei: the ${spend.kind === "lock_eth" ? "amount and the lock's and refund's fee reserve" : "reveal's fee reserve"}); it is short by ${st.eth.shortfall_wei} wei.`);
   }
   if (spend.kind === "fund_noid" && st.noid.covers !== true) no("deposit_short", `The NOID wallet holds ${st.noid.plain_micronoid} micro-NOID of plain coins; the funding needs ${st.noid.need_micronoid} (the amount and its fee). The deposit has not arrived (an exchange withdrawal can take longer than the swap's window).`);
 }
@@ -454,7 +480,9 @@ function boardReasons(spend, run, tick, b, nowS, no) {
     if (!Number.isFinite(age) || age > BOARD_FRESH_S || age < -10) no("counterparty_deposit_stale", `Bob's balance was read ${Number.isFinite(age) ? age + " s ago" : "at an unknown time"}; it must be younger than ${BOARD_FRESH_S} s.`);
     if (!bobSender || lcs(cd.address) !== lcs(bobSender)) no("counterparty_deposit_address", "The balance read is not of the terms' bob_sender.");
     else {
-      const asset = ethAssetOf(terms);
+      const copy = P.chainCopyOf(terms);
+      const asset = copy.asset;
+      const native = copy.nativeAsset;
       const isErc20 = asset === "USDT" || asset === "USDC";
       if (isErc20) {
         const expectedToken = terms && terms.eth ? terms.eth.token : null;
@@ -478,14 +506,14 @@ function boardReasons(spend, run, tick, b, nowS, no) {
         const needGas = parseStrictBigInt(f.reserve_wei);
         const haveEth = parseStrictBigInt(cd.balance_wei);
         if (needGas === null || needGas < 0n || haveEth === null || haveEth < needGas) {
-          no("counterparty_reserve_short", `Bob's address holds less ETH than the gas reserve the board asks for to approve, lock, and refund ${asset} (a screen, not a guarantee).`);
+          no("counterparty_reserve_short", `Bob's address holds less ${native} than the gas reserve the board asks for to approve, lock, and refund ${asset} (a screen, not a guarantee).`);
         }
       } else {
         const amt = parseStrictBigInt(terms && terms.eth ? terms.eth.amount_wei : null);
         const res = parseStrictBigInt(f.reserve_wei);
         const have = parseStrictBigInt(cd.balance_wei);
         const need = amt !== null && res !== null && amt >= 0n && res >= 0n ? amt + res : null;
-        if (need === null || have === null || have < 0n || have < need) no("counterparty_deposit_short", "Bob's address holds less than the ETH amount plus the reserve the board asks for (a screen, not a guarantee).");
+        if (need === null || have === null || have < 0n || have < need) no("counterparty_deposit_short", `Bob's address holds less than the ${asset} amount plus the reserve the board asks for (a screen, not a guarantee).`);
       }
     }
   }
@@ -533,7 +561,7 @@ function evaluateSpend(spend, ctx) {
     const alert = E.alertText(tick);
     if (alert && ALERT_REFUSES.has(spend.kind)) no("engine_alert", `The engine's tick carries an ALERT: ${alert}`);
     const it = tick.intent && tick.intent.intent;
-    const evidence = tickEvidence(spend, tick) || (ctx.sentHash ? (spend.kind === "fund_noid" ? `funding is already done or acknowledged: ${ctx.sentHash}` : `a transaction was already sent (${ctx.sentHash.slice(0, 12)}…)`) : null);
+    const evidence = tickEvidence(spend, tick, terms) || (ctx.sentHash ? (spend.kind === "fund_noid" ? `funding is already done or acknowledged: ${ctx.sentHash}` : `a transaction was already sent (${ctx.sentHash.slice(0, 12)}…)`) : null);
     if (spend.kind === "fund_noid" && terms) {
       const want = terms.amount_micronoid;
       const got = engineParams(tick, "fund_noid").amount_micronoid;
@@ -546,7 +574,7 @@ function evaluateSpend(spend, ctx) {
       const isErc20 = !!(terms && terms.eth && (terms.eth.asset === "USDT" || terms.eth.asset === "USDC" || terms.eth.token));
       if (spend.kind === "sweep_token" && !isErc20) no("not_erc20", "ERC-20 token sweep applies only to USDT/USDC swaps.");
       if (spend.kind === "sweep_eth" && isErc20 && ctx.tokenSweptOrZero !== true) {
-        no("token_sweep_first", `Sweep the ${ethAssetOf(terms)} tokens first (or confirm zero token balance) before sweeping leftover ETH.`);
+        no("token_sweep_first", `Sweep the ${ethAssetOf(terms)} tokens first (or confirm zero token balance) before sweeping leftover ${nativeAssetOfTerms(terms)}.`);
       }
     } else if (spend.kind === "claim_noid") {
       const named = tick.action && tick.action.action === "claim_noid";

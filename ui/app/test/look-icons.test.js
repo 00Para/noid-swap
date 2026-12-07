@@ -82,4 +82,105 @@ test("the SOL mark is a solid disc with three tilted bars, different in shape fr
 test("the table cannot be changed from the page: the names list is frozen", async () => {
   const pg = await boot();
   assert.ok(Object.isFrozen(pg.window.NoidActions.ICON_NAMES));
+  assert.ok(Object.isFrozen(pg.window.NoidActions.CHAIN_NAMES));
+});
+
+test("POL and BNB coin glyphs are solid 20-unit svgs with distinct cuts from all other coins", async () => {
+  const pg = await boot();
+  const A = pg.window.NoidActions;
+  const cut = (c) => A.coinGlyph(c).children.slice(1).map((n) => n.getAttribute("d")).join("|");
+  for (const c of ["pol", "bnb"]) {
+    const g = A.coinGlyph(c, "sm");
+    assert.ok(g, c);
+    assert.equal(g.tag, "svg", c);
+    assert.equal(g.className, `coin solid ${c} sm`, c);
+    assert.equal(g.getAttribute("viewBox"), "0 0 20 20", c);
+    assert.equal(g.getAttribute("aria-hidden"), "true", c);
+    assert.equal(g.getAttribute("focusable"), "false", c);
+    assert.equal(g.attrs.style, undefined, `${c}: no inline style`);
+    assert.equal(textOf(g).trim(), "", `${c}: no text`);
+    assert.equal(g.children[0].className, "disc", c);
+    assert.ok(g.children.length >= 3, `${c} has multi-path cut`);
+    for (const child of g.children.slice(1)) {
+      assert.equal(child.tag, "path", c);
+      assert.equal(child.className, "cut", c);
+      assert.equal(child.attrs.style, undefined, `${c} child: no inline style`);
+    }
+  }
+  const all = ["noid", "eth", "usdt", "usdc", "pol", "bnb", "sol"];
+  for (let i = 0; i < all.length; i++) {
+    for (let j = i + 1; j < all.length; j++) {
+      assert.notEqual(cut(all[i]), cut(all[j]), `${all[i]} differs from ${all[j]}`);
+    }
+  }
+});
+
+test("chainGlyph renders CSP-safe inline SVGs for all 7 live chains and aliases, and operator.js exposes chainGlyph in H helpers", async () => {
+  const receivedHelpers = {};
+  const pg = await loadPage({
+    fetch: async (url) => (url.startsWith("/api/program") ? { status: 200, body: F.prog({ swaps: [] }) } : { status: 404, body: {} }),
+    patch(sb) {
+      for (const name of ["NoidProgram", "NoidStage", "NoidOrderbookPanel", "NoidActions"]) {
+        const mod = sb[name];
+        if (mod && typeof mod.init === "function") {
+          const orig = mod.init;
+          mod.init = (h) => {
+            receivedHelpers[name] = typeof h.chainGlyph === "function";
+            return orig(h);
+          };
+        }
+      }
+    },
+  });
+  const A = pg.window.NoidActions;
+  assert.equal(typeof A.chainGlyph, "function");
+  assert.deepEqual([...A.CHAIN_NAMES].sort(), ["arbitrum", "base", "bsc", "eth", "optimism", "polygon", "sol"]);
+  const cases = [
+    ["eth", "eth"],
+    ["ethereum", "eth"],
+    ["production", "eth"],
+    ["sepolia", "eth"],
+    ["base", "base"],
+    ["optimism", "optimism"],
+    ["arbitrum", "arbitrum"],
+    ["polygon", "polygon"],
+    ["bsc", "bsc"],
+    ["sol", "sol"],
+    ["solana", "sol"],
+  ];
+  for (const [input, canonical] of cases) {
+    const svg = A.chainGlyph(input, "sm");
+    assert.ok(svg, input);
+    assert.equal(svg.tag, "svg", input);
+    assert.equal(svg.className, `chain-glyph chain-${canonical} sm`, input);
+    assert.equal(svg.getAttribute("viewBox"), "0 0 20 20", input);
+    assert.equal(svg.getAttribute("aria-hidden"), "true", input);
+    assert.equal(svg.getAttribute("focusable"), "false", input);
+    assert.equal(svg.attrs.style, undefined, `${input}: no inline style`);
+    assert.equal(textOf(svg).trim(), "", `${input}: no text`);
+    assert.ok(svg.children.length >= 2, `${input} has multi-path/color vector nodes`);
+    for (const c of svg.children) {
+      assert.ok(["path", "circle", "rect"].includes(c.tag), `${input}: ${c.tag}`);
+      assert.equal(c.attrs.style, undefined, `${input} child: no inline style`);
+    }
+  }
+  for (const bad of ["", "nope", "toString", "__proto__", "constructor", null, undefined, 42]) {
+    assert.equal(A.chainGlyph(bad), null, String(bad));
+  }
+  // operator.js wires chainGlyph into H helpers for Wave D consumers
+  assert.equal(receivedHelpers.NoidProgram, true, "NoidProgram.init receives H.chainGlyph");
+  assert.equal(receivedHelpers.NoidStage, true, "NoidStage.init receives H.chainGlyph");
+  assert.equal(receivedHelpers.NoidActions, true, "NoidActions.init receives H.chainGlyph");
+
+  // Stylesheets define --pol, --bnb, solid coin colors, chain-glyph sizing, and all 7 chain badge accents
+  const fs = require("fs");
+  const path = require("path");
+  const opCss = fs.readFileSync(path.join(__dirname, "..", "operator.css"), "utf8");
+  const launchCss = fs.readFileSync(path.join(__dirname, "..", "launch.css"), "utf8");
+  for (const tok of ["--pol: #8247e5", "--bnb: #f0b90b", "svg.coin.solid.pol", "svg.coin.solid.bnb", "svg.chain-glyph", ".pg-chain-badge.chain-eth", ".pg-chain-badge.chain-base", ".pg-chain-badge.chain-optimism", ".pg-chain-badge.chain-arbitrum", ".pg-chain-badge.chain-polygon", ".pg-chain-badge.chain-bsc", ".pg-chain-badge.chain-sol"]) {
+    assert.ok(opCss.includes(tok), `operator.css must define ${tok}`);
+  }
+  for (const tok of ["svg.coin.solid.pol", "svg.coin.solid.bnb", "svg.chain-glyph"]) {
+    assert.ok(launchCss.includes(tok), `launch.css must define ${tok}`);
+  }
 });

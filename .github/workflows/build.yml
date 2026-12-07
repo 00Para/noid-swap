@@ -90,6 +90,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Exclude workspace and temp directory from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop } catch {}
+
       # The chain's source ships in this repository (vendor/parano1d) and the build uses it as it is. This step
       # proves that it is the upstream source at the fixed commit: it clones upstream into a folder OUTSIDE the
       # workspace and compares every file's bytes. A file on one side only, or one different byte, fails the job.
@@ -625,6 +631,12 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Exclude workspace and temp directory from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop } catch {}
 
       # TO PIN: actions/setup-node v4 (same pin as above)
       - name: Set up Node 24

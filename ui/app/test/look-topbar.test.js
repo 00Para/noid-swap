@@ -61,3 +61,48 @@ test("top bar: with no open swap there is no network chip (it describes open swa
   const chips = bar.all((n) => has(n, "chip"));
   assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected", "Solana"]);
 });
+
+test("top bar: degraded non-L1 EVM profile surfaces specific chain chip without misblaming Ethereum, updates mainnet tag when only non-L1 mainnets are open, and reacts in signature()", async () => {
+  const node = {
+    noid: { state: "ok", tip: 280000, chain_checked: true, ok_since_start: true, checked_at: 1 },
+    eth: {
+      state: "unreachable",
+      chain_id: 1,
+      endpoints: 2,
+      checked_at: 1,
+      production: { state: "idle" },
+      profiles: {
+        sepolia: { state: "ok", endpoints: 2, chain_id: 11155111 },
+        production: { state: "idle" },
+        polygon: { state: "unreachable", endpoints: 0, chain_id: null },
+        bsc: { state: "ok", endpoints: 2, chain_id: 56 },
+      },
+      fees: {
+        polygon: { base_fee_wei: "30000000000", block: 55000000, at: 1000, profile: "polygon", age_s: 5, stale: false },
+      },
+    },
+  };
+  const polySwap = F.summary({ swap: F.SWAP_A, network: "mainnet", profile: "polygon", asset: "POL", active: true, phase: "created" });
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ network: "mainnet", node, swaps: [polySwap] }) }) }) });
+  const bar = page.byId("pg-bar");
+  const tag = bar.all((n) => has(n, "tag") && has(n, "real"))[0];
+  assert.equal(textOf(tag).trim(), "Mainnet: real funds", "non-L1-only mainnet uses Mainnet: real funds");
+
+  const chips = bar.all((n) => has(n, "chip"));
+  const chipTexts = chips.map((c) => textOf(c).trim());
+  assert.ok(chipTexts.includes("Ethereum: connected"), `Ethereum should stay connected, got: ${chipTexts.join(" | ")}`);
+  assert.ok(chipTexts.includes("Polygon: not reachable"), `Polygon should surface its own degraded status, got: ${chipTexts.join(" | ")}`);
+  const polyChip = chips.find((c) => textOf(c).includes("Polygon: not reachable"));
+  assert.ok(has(polyChip, "danger") && has(polyChip, "chain-polygon"), polyChip.className);
+  assert.ok(polyChip.querySelector("svg.chain-glyph.chain-polygon"), "degraded Polygon chip renders Polygon SVG mark");
+
+  // signature() reacts to node.eth.profiles health changes and non-L1 fee staleness
+  const NP = page.window.NoidProgram;
+  const p1 = F.prog({ network: "mainnet", node, swaps: [polySwap] });
+  const p2 = JSON.parse(JSON.stringify(p1));
+  p2.node.eth.profiles.polygon.state = "ok";
+  assert.notEqual(NP.signature(p1), NP.signature(p2), "signature reacts to node.eth.profiles state transition");
+  const p3 = JSON.parse(JSON.stringify(p1));
+  p3.node.eth.fees.polygon.stale = true;
+  assert.notEqual(NP.signature(p1), NP.signature(p3), "signature reacts to non-L1 fee stale flip");
+});

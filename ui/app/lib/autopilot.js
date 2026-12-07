@@ -30,7 +30,8 @@ const path = require("path");
 const crypto = require("crypto");
 const { pathCandidates } = require("./runfolder");
 const runsettings = require("./runsettings");
-const { MAINNET_PROFILES, erc20DecimalsOf } = require("./swapform");
+const { MAINNET_PROFILES, erc20DecimalsOf, nativeAssetOf, profileByChainId } = require("./swapform");
+const P = require("./phases");
 const { TOOL_KEYS, stepCodeHash } = require("./toolhash");
 const { ALL_SPENDS: SPEND_TABLE, factsReady, expectedAmount, typedMatches, sweepReady, revealMaybePending, ENDED_PHASES, LINE_MATCH_MISSING, TICK_FRESH_S } = require("./gate");
 const E = require("./enginetext");
@@ -125,15 +126,20 @@ const shareOf = (sc) => (sc && sc.ok ? sc.sentence : null);
 const BSC_STABLECOIN_STATEMENT =
   "I understand that while the swap HTLC contracts have no admin key, {ASSET} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native {ISSUER}), carrying custodian, bridge, freeze, blacklist and upgrade risk, and {ASSET} can lose its $1 peg.";
 const statementText = (id, share, opts = {}) => {
-  const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "USDT";
+  const rawAsset = opts && typeof opts.asset === "string" && opts.asset.trim() ? opts.asset.trim().toUpperCase() : null;
   const asset = rawAsset === "USDC" ? "USDC" : "USDT";
   const issuer = asset === "USDC" ? "Circle" : "Tether";
   const isBsc = opts && (opts.profile === "bsc" || opts.profile === "bsc-testnet");
   const template = id === "stablecoin_issuer_risk" && isBsc ? BSC_STABLECOIN_STATEMENT : String(STATEMENTS[id]);
-  return template
+  let text = template
     .replace("{SHARE}", share === null || share === undefined ? SHARE_UNKNOWN_SENTENCE : share)
     .replace(/\{ASSET\}/g, asset)
     .replace(/\{ISSUER\}/g, issuer);
+  if (id === "producer_share_ack") {
+    const quote = rawAsset || (opts && opts.profile ? nativeAssetOf(opts.profile) : "ETH");
+    if (quote && quote !== "ETH") text = text.replace("my ETH", `my ${quote}`);
+  }
+  return text;
 };
 
 const sha256 = (x) => crypto.createHash("sha256").update(x).digest("hex");
@@ -845,12 +851,16 @@ class Autopilot {
     if (a.boardRun().ambiguous) this.refuse(role, 422, "run_mode", "env.local.sh mentions HANDOVER in a way this console cannot read, so it cannot tell a board run from another one: fix the file first.");
     if (board && !(a.board && typeof a.board.identity === "function" && a.board.identity())) this.refuse(role, 422, "board_identity_missing", "This is a board run, but the board has no offer and counterparty for it (no handover file, or the board is not running on this console): there is nothing to approve.");
     if (wallet && (!wr.noid_payout || !wr.eth_payout) && role === "alice") this.refuse(role, 422, "payout_missing", "A wallet run needs both payout addresses (NOID_PAYOUT and ETH_PAYOUT) in env.local.sh before it is approved: they decide where the leftovers go.");
-    if (wallet && !wr.eth_payout) this.refuse(role, 422, "payout_missing", "A wallet run needs ETH_PAYOUT in env.local.sh before it is approved: it decides where the leftover ETH goes.");
+    if (wallet && !wr.eth_payout) this.refuse(role, 422, "payout_missing", `A wallet run needs ETH_PAYOUT in env.local.sh before it is approved: it decides where the leftover ${this.nativeAsset(run)} goes.`);
     // program mode outside a board run: Bob's own check of Alice's file must have passed, and both roles confirm the line match before they approve (the record is written by the page)
     const program = this.programMode();
-    // Ethereum mainnet (program mode only): the board never runs there, and Bob's approval carries the producer-share statement while lock is ahead
-    const mainnet = program && this.mainnetSettings() !== null;
-    if (mainnet && (a.boardRun().on || a.boardRun().ambiguous)) this.refuse(role, 422, "board_mainnet", "The board does not run on Ethereum mainnet: there is nothing to approve here.");
+    // Mainnet (program mode only): the board never runs there, and Bob's approval carries the producer-share statement while lock is ahead
+    const mainnetSt = program ? this.mainnetSettings() : null;
+    const mainnet = mainnetSt !== null;
+    if (mainnet && (a.boardRun().on || a.boardRun().ambiguous)) {
+      const netName = mainnetSt.profile === "production" ? "Ethereum mainnet" : `${P.chainCopyOf(mainnetSt.profile).chainName} mainnet`;
+      this.refuse(role, 422, "board_mainnet", `The board does not run on ${netName}: there is nothing to approve here.`);
+    }
     const coinsIn = this.coinsInAhead(role, run);
     const restored = this.restoredInfo();
     let share = null;
@@ -878,7 +888,7 @@ class Autopilot {
     if (!exp) this.refuse(role, 422, "amount_unknown", "The terms do not state the amount to confirm.");
     if (!typedMatches(spend, run.terms, typed)) this.refuse(role, 422, "typed", `The typed amount does not match (type ${exp.text}).`);
     const asset = this.assetOf(run);
-    const profile = this.claimProfile() || (run && run.terms && run.terms.profile) || null;
+    const profile = this.profileOf(run);
     const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset });
     const missing = reqStmts.filter((k) => statements[k] !== true);
     if (missing.length) {
@@ -1168,22 +1178,42 @@ class Autopilot {
     return { note: note ? note.trim() : null, level: !note ? "quiet" : allowed ? "warn" : E.lockByLevel(note), seconds, tickNow: tick.now, over, overText: note ? note.trim() : isAbort && typeof act.reason === "string" ? act.reason.slice(0, 160) : null, unsure: isAbort && !heightAbort };
   }
 
-  /** The quote asset of this swap (`"ETH"`, `"USDT"`, or `"USDC"`). */
-  assetOf(run) {
+  /** The EVM profile of this swap, from settings, terms.profile, or terms.eth.chain_id. */
+  profileOf(run) {
     const eth = run && run.terms && run.terms.eth;
-    if (eth && (eth.asset === "USDT" || eth.asset === "USDC")) return eth.asset;
-    if (this.programMode() && this.actions.settingsSource) {
-      const l = this.actions.settingsSource.load();
-      if (l.ok && l.settings && (l.settings.eth_asset === "USDT" || l.settings.eth_asset === "USDC")) return l.settings.eth_asset;
-    }
-    return "ETH";
+    return this.claimProfile() || (run && run.terms && run.terms.profile) || (eth && Number.isSafeInteger(eth.chain_id) ? profileByChainId(eth.chain_id) : null);
   }
 
-  /** Dynamic deposit coins for one role (`[asset, "ETH"]` for ERC-20 Bob, `["ETH"]` for native ETH Bob, `["NOID", "ETH"]` for Alice). */
+  /** The native gas coin of this swap's EVM chain (`"ETH"`, `"POL"`, or `"BNB"`). */
+  nativeAsset(run) {
+    const prof = this.profileOf(run);
+    return prof ? nativeAssetOf(prof) : "ETH";
+  }
+
+  /** The quote asset of this swap (`"ETH"`, `"POL"`, `"BNB"`, `"USDT"`, or `"USDC"`). */
+  assetOf(run) {
+    const eth = run && run.terms && run.terms.eth;
+    if (eth && typeof eth.asset === "string") {
+      const u = eth.asset.trim().toUpperCase();
+      if (u === "USDT" || u === "USDC" || u === "POL" || u === "BNB") return u;
+    }
+    if (this.programMode() && this.actions.settingsSource) {
+      const l = this.actions.settingsSource.load();
+      if (l.ok && l.settings) {
+        const raw = typeof l.settings.eth_asset === "string" ? l.settings.eth_asset.trim().toUpperCase() : "";
+        if (raw === "USDT" || raw === "USDC" || raw === "POL" || raw === "BNB") return raw;
+        if (l.settings.profile) return nativeAssetOf(l.settings.profile);
+      }
+    }
+    return this.nativeAsset(run);
+  }
+
+  /** Dynamic deposit coins for one role (`[asset, native]` for ERC-20 Bob, `[asset]` for native Bob, `["NOID", native]` for Alice). */
   depositCoinsFor(role, run) {
-    if (role === "alice") return DEPOSIT_COINS.alice;
+    const native = this.nativeAsset(run);
+    if (role === "alice") return ["NOID", native];
     const asset = this.assetOf(run);
-    return asset === "USDT" || asset === "USDC" ? [asset, "ETH"] : DEPOSIT_COINS.bob;
+    return asset === "USDT" || asset === "USDC" ? [asset, native] : [asset];
   }
 
   /**
@@ -1299,9 +1329,10 @@ class Autopilot {
           if (!margin) continue;
           this.clearDeposit(role, CLOSED_ID, "the engine no longer says it is too late");
         }
+        const tokProf = this.profileOf(run);
         const tokDec = (run && run.terms && run.terms.eth && Number.isInteger(run.terms.eth.token_decimals))
           ? run.terms.eth.token_decimals
-          : erc20DecimalsOf(this.claimProfile());
+          : erc20DecimalsOf(tokProf);
         for (const coin of this.depositCoinsFor(role, run)) {
           const id = `deposit-${coin.toLowerCase()}`;
           const i = this.deposit[role].findIndex((e) => e.spend === id);
@@ -1385,11 +1416,11 @@ class Autopilot {
           ...(this.programMode() ? { version_changed: !!ap.version_changed, downtime_expired: !!ap.downtime_expired, backup_suggested: backupSuggested, why: ap.in_force ? null : ap.why || null } : {}),
           doing: ap.in_force ? st.doing : null,
           waiting_reason: ap.in_force ? st.waiting_reason : null,
-          finished_notes: ap.in_force ? this.finishedNotes(role) : [],
+          finished_notes: ap.in_force ? this.finishedNotes(role, run) : [],
           needs_you: ap.exists || this.needs[role].length ? this.needViews(role, !!ap.in_force) : [],
           funding_statements_valid_until: role === "alice" && !wallet && this.fundingStatementsValid(nowMs) ? Math.floor((this.fundingStatements.at_ms + FUNDING_WINDOW_MS) / 1000) : null,
           expected_typed: exp ? exp.text : null,
-          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run) }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.claimProfile() || (run && run.terms && run.terms.profile) || null }) })),
+          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run) }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
           ...(role === "bob" && this.programMode() ? { late_claim: this.lateClaim() } : {}),
           ...(role === "bob" && this.mainnetSettings() !== null && run ? { producer_screen: (({ ok, why, share_text, known, level, warning }) => ({ ok, why: why || null, share_text: share_text || null, known: known === true, level: level || null, warning: warning || null }))(this.bobScreen(run, nowMs)) } : {}),
           // a restored copy whose own coins are already in: the page asks for no deposit (rehearsal F4); false for every swap that was not restored
@@ -1465,8 +1496,12 @@ class Autopilot {
   }
 
   /** The finished lines for the page: one per sweep of this role that ended as "nothing left". */
-  finishedNotes(role) {
-    return AUTO_ORDER.filter((id) => SPEND_TABLE[id].role === role && NOTHING_LEFT_TEXT[id] && this.nothingLeftNow(id)).map((id) => NOTHING_LEFT_TEXT[id]);
+  finishedNotes(role, run) {
+    const prof = this.profileOf(run);
+    const copy = P.chainCopyOf(prof ? { profile: prof } : (run && run.terms) || null);
+    return AUTO_ORDER.filter((id) => SPEND_TABLE[id].role === role && NOTHING_LEFT_TEXT[id] && this.nothingLeftNow(id)).map((id) =>
+      P.formatCopy(NOTHING_LEFT_TEXT[id], { ...copy, asset: copy.nativeAsset }),
+    );
   }
 
   /**

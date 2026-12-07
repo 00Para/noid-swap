@@ -26,7 +26,7 @@ const RUN_ID = "0123456789abcdef0123456789abcdef";
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "mainnet-"));
 
 const prodBase = () => ({
-  profile: "production", chain_id: 1, contract: E("1"), lock_kind: "poseidon", variant: "raw", contract_version: 1,
+  profile: "production", chain_id: 1, contract: form.PINNED_CONTRACT.production, lock_kind: "poseidon", variant: "raw", contract_version: 1,
   amount_micronoid: "5000000", amount_wei: "1000000000000000",
   noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false,
   eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60,
@@ -275,7 +275,7 @@ test("the board host refuses mainnet explicitly: its own settings, run.json's pr
 // ---------------------------------------------------------------- the invitation
 
 test("invitation: mainnet is made with the production caps and read back; version 2, a cap overshoot and an unknown network are refused", () => {
-  const s = { role: "bob", profile: "production", contract: E("1"), contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", bob_noid: A3 };
+  const s = { role: "bob", profile: "production", contract: form.PINNED_CONTRACT.production, contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", bob_noid: A3 };
   const text = inv.build(s, E("2"));
   assert.match(text, /"network": "mainnet"/);
   const r = inv.parse(text);
@@ -300,7 +300,7 @@ test("invitation: mainnet is made with the production caps and read back; versio
 const { makeEnv } = require("./program-harness");
 const { SwapSet } = require("../lib/swapset");
 
-const MAIN = { profile: "production", chain_id: 1, contract_version: 1, gas_price_gwei: "1", priority_fee_gwei: "0.05", eth_rpc2: "https://rpc.mevblocker.io" };
+const MAIN = { profile: "production", chain_id: 1, contract: form.PINNED_CONTRACT.production, contract_version: 1, gas_price_gwei: "1", priority_fee_gwei: "0.05", eth_rpc2: "https://rpc.mevblocker.io" };
 const tickOf = (chain) => ({ eth: { chain_id: chain }, swap_terms: { eth: { chain_id: chain } }, phase_after: "created" });
 
 test("program mode: a valid production run.json is opened and acted on; a tick or a bundle naming another network refuses it, and a Sepolia swap refuses a chain-1 tick", async () => {
@@ -389,7 +389,7 @@ test("the mainnet NOID cap is 20,000 NOID: exactly the cap is accepted, one micr
   assert.equal(form.PROGRAM_PROFILES.production.max_noid_micro, 20_000_000_000n);
   assert.deepEqual(rs.validate(aliceP({ amount_micronoid: "20000000000" })), []);
   assert.deepEqual(keys(aliceP({ amount_micronoid: "20000000001" })), ["amount_micronoid"]);
-  const text = JSON.parse(inv.build({ role: "bob", profile: "production", contract: E("1"), contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", bob_noid: A3 }, E("2")));
+  const text = JSON.parse(inv.build({ role: "bob", profile: "production", contract: form.PINNED_CONTRACT.production, contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", bob_noid: A3 }, E("2")));
   assert.equal(inv.parse(JSON.stringify({ ...text, noid_micronoid: "20000000000" })).ok, true);
   assert.equal(inv.parse(JSON.stringify({ ...text, noid_micronoid: "20000000001" })).ok, false);
   // the test networks keep 20 NOID

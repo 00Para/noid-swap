@@ -2550,3 +2550,92 @@ test("17. [H-3] Multi-EVM chains gated on EVM_L2_UI_ENABLED, Base omits USDT, PO
     else globalThis.NoidRelease = prev;
   }
 });
+
+test("18. [Wave D] Orderbook renders asset-pol/asset-bnb & ob-c-pol/ob-c-bnb classes, chainGlyph marks in badges/pills, and updated multi-asset tab subtexts", async () => {
+  const prev = globalThis.NoidRelease;
+  try {
+    globalThis.NoidRelease = Object.freeze({ BTC_UI_ENABLED: false, EVM_L2_UI_ENABLED: true, TEST_NETWORKS_HIDDEN: true });
+    const doc = makeDoc();
+    const root = doc.createElement("div");
+    const mockChainGlyph = (chain, size) => {
+      const svg = doc.createElement("svg");
+      svg.className = `chain-glyph chain-${chain} ${size || "sm"}`;
+      svg.setAttribute("aria-hidden", "true");
+      return svg;
+    };
+    const polBid = {
+      order_id: "1".repeat(32),
+      side: "buy-noid",
+      chain: "polygon",
+      network: "mainnet",
+      asset: "POL",
+      noid_micro: "10000000",
+      quote_units: "50000000000000000000",
+      noid_display: "10",
+      quote_display: "50",
+      price_display: "5 POL/NOID",
+      source: "board",
+      expires_in_s: 900,
+    };
+    const bnbAsk = {
+      order_id: "2".repeat(32),
+      side: "sell-noid",
+      chain: "bsc",
+      network: "mainnet",
+      asset: "BNB",
+      noid_micro: "10000000",
+      quote_units: "10000000000000000",
+      noid_display: "10",
+      quote_display: "0.01",
+      price_display: "0.001 BNB/NOID",
+      source: "board",
+      expires_in_s: 900,
+    };
+    const seenUrls = [];
+    const panel = Panel.createPanel({
+      doc,
+      root,
+      chainGlyph: mockChainGlyph,
+      getToken: () => "tok",
+      fetchFn: async (url) => {
+        seenUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, view: { sides: { bids: [polBid], asks: [bnbAsk] }, warnings: [] } }),
+        };
+      },
+    });
+    await panel.open();
+
+    // POL & BNB badge + amount ticker classes + chainGlyph SVGs
+    const polBadge = root.querySelector(".ob-badge.asset-pol.chain-polygon");
+    assert.ok(polBadge, "POL badge uses .asset-pol.chain-polygon");
+    assert.ok(polBadge.querySelector("svg.chain-glyph.chain-polygon"), "POL badge includes Polygon chain glyph");
+    assert.ok(root.querySelector(".ob-c-pol"), "POL amount uses .ob-c-pol");
+    const bnbBadge = root.querySelector(".ob-badge.asset-bnb.chain-bsc");
+    assert.ok(bnbBadge, "BNB badge uses .asset-bnb.chain-bsc");
+    assert.ok(bnbBadge.querySelector("svg.chain-glyph.chain-bsc"), "BNB badge includes BSC chain glyph");
+    assert.ok(root.querySelector(".ob-c-bnb"), "BNB amount uses .ob-c-bnb");
+
+    // Chain filter pills render with chainGlyph and sync filter clicks
+    const bscPill = root.querySelector(".ob-chain-pill.chain-bsc");
+    assert.ok(bscPill && bscPill.querySelector("svg.chain-glyph.chain-bsc"), "BSC filter pill carries BSC SVG glyph");
+    await bscPill.click();
+    assert.equal(panel.state.filters.chain, "bsc");
+    assert.ok(seenUrls.some((u) => u.includes("chain=bsc")));
+
+    // Multi-asset taker tab subtexts include POL / BNB / USDT alongside ETH / USDC / SOL
+    const tabs = root.querySelectorAll(".ob-tab");
+    assert.match(squash(textOf(tabs[1])), /ETH \/ POL \/ BNB \/ USDC \/ USDT \/ SOL/);
+    assert.match(squash(textOf(tabs[2])), /ETH \/ POL \/ BNB \/ USDC \/ USDT \/ SOL/);
+
+    // CSS defines #8247e5 (Polygon) and #f0b90b (BNB) for .ob-badge.asset-pol/.asset-bnb & .ob-c-pol/.ob-c-bnb
+    const css = fs.readFileSync(path.join(__dirname, "..", "orderbook.css"), "utf8");
+    assert.ok(css.includes("#8247e5") && css.includes(".ob-badge.asset-pol") && css.includes(".ob-c-pol"));
+    assert.ok(css.includes("#f0b90b") && css.includes(".ob-badge.asset-bnb") && css.includes(".ob-c-bnb"));
+  } finally {
+    if (prev === undefined) delete globalThis.NoidRelease;
+    else globalThis.NoidRelease = prev;
+  }
+});

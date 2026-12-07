@@ -237,13 +237,158 @@
     refund_noid: { label: "Take the NOID back", spending: true, chain: "noid", roles: ["alice"], plain: "Close the Parano1d contract back to your address (allowed from D on) with the wallet." },
   };
 
-  function phaseInfo(role, id) {
-    const r = PHASES[role] || {};
-    return r[id] || null;
+  // ------------------------------------------------------------ multi-EVM chain copy
+  const DEFAULT_FINALITY_TEXT = "usually 15 to 20 minutes; the engine budgets 19";
+  const CHAIN_META = Object.freeze({
+    production: Object.freeze({ chainName: "Ethereum", nativeAsset: "ETH", finalityText: DEFAULT_FINALITY_TEXT }),
+    sepolia: Object.freeze({ chainName: "Ethereum", nativeAsset: "ETH", finalityText: DEFAULT_FINALITY_TEXT }),
+    rehearsal: Object.freeze({ chainName: "Ethereum", nativeAsset: "ETH", finalityText: DEFAULT_FINALITY_TEXT }),
+    base: Object.freeze({ chainName: "Base", nativeAsset: "ETH", finalityText: "usually 15 to 25 minutes; the engine budgets 24" }),
+    "base-sepolia": Object.freeze({ chainName: "Base", nativeAsset: "ETH", finalityText: "usually 15 to 25 minutes; the engine budgets 24" }),
+    optimism: Object.freeze({ chainName: "Optimism", nativeAsset: "ETH", finalityText: "usually 15 to 25 minutes; the engine budgets 24" }),
+    "optimism-sepolia": Object.freeze({ chainName: "Optimism", nativeAsset: "ETH", finalityText: "usually 15 to 25 minutes; the engine budgets 24" }),
+    arbitrum: Object.freeze({ chainName: "Arbitrum One", nativeAsset: "ETH", finalityText: "usually 15 to 25 minutes; the engine budgets 24" }),
+    "arbitrum-sepolia": Object.freeze({ chainName: "Arbitrum One", nativeAsset: "ETH", finalityText: "usually 15 to 25 minutes; the engine budgets 24" }),
+    polygon: Object.freeze({ chainName: "Polygon PoS", nativeAsset: "POL", finalityText: "usually 2 to 5 minutes; the engine budgets 5" }),
+    "polygon-amoy": Object.freeze({ chainName: "Polygon PoS", nativeAsset: "POL", finalityText: "usually 2 to 5 minutes; the engine budgets 5" }),
+    bsc: Object.freeze({ chainName: "BNB Smart Chain", nativeAsset: "BNB", finalityText: "usually 1 to 5 minutes; the engine budgets 5" }),
+    "bsc-testnet": Object.freeze({ chainName: "BNB Smart Chain", nativeAsset: "BNB", finalityText: "usually 1 to 5 minutes; the engine budgets 5" }),
+  });
+  const CHAIN_ID_TO_PROFILE = Object.freeze({
+    1: "production",
+    11155111: "sepolia",
+    31337: "rehearsal",
+    1337: "rehearsal",
+    8453: "base",
+    84532: "base-sepolia",
+    10: "optimism",
+    11155420: "optimism-sepolia",
+    42161: "arbitrum",
+    421614: "arbitrum-sepolia",
+    137: "polygon",
+    80002: "polygon-amoy",
+    56: "bsc",
+    97: "bsc-testnet",
+  });
+
+  function chainCopyOf(ctx) {
+    let profile = null;
+    let chainId = null;
+    let rawAsset = null;
+    if (typeof ctx === "string") {
+      profile = ctx.trim().toLowerCase() || null;
+    } else if (ctx && typeof ctx === "object") {
+      const hdr = ctx.header && typeof ctx.header === "object" ? ctx.header : null;
+      const trm = ctx.terms && typeof ctx.terms === "object" ? ctx.terms : null;
+      const eth = ctx.eth && typeof ctx.eth === "object"
+        ? ctx.eth
+        : hdr && hdr.eth && typeof hdr.eth === "object"
+          ? hdr.eth
+          : trm && trm.eth && typeof trm.eth === "object"
+            ? trm.eth
+            : null;
+      const p = ctx.profile || (hdr && hdr.profile) || (trm && trm.profile) || ctx.explain_cutoff_profile || null;
+      if (typeof p === "string" && p.trim()) profile = p.trim().toLowerCase();
+      const cid = ctx.chain_id !== undefined && ctx.chain_id !== null
+        ? ctx.chain_id
+        : ctx.chainId !== undefined && ctx.chainId !== null
+          ? ctx.chainId
+          : hdr && hdr.chain_id !== undefined && hdr.chain_id !== null
+            ? hdr.chain_id
+            : trm && trm.chain_id !== undefined && trm.chain_id !== null
+              ? trm.chain_id
+              : eth && eth.chain_id !== undefined && eth.chain_id !== null
+                ? eth.chain_id
+                : eth && eth.chainId !== undefined && eth.chainId !== null
+                  ? eth.chainId
+                  : null;
+      const nCid = typeof cid === "bigint"
+        ? Number(cid)
+        : typeof cid === "string" && /^\d{1,12}$/.test(cid)
+          ? Number(cid)
+          : typeof cid === "number" && Number.isFinite(cid)
+            ? cid
+            : null;
+      if (nCid !== null) chainId = nCid;
+      const a = ctx.asset || ctx.eth_asset || (hdr && hdr.asset) || (trm && (trm.asset || trm.eth_asset)) || (eth && eth.asset) || null;
+      if (typeof a === "string" && a.trim()) rawAsset = a.trim().toUpperCase();
+    }
+    if ((!profile || !Object.prototype.hasOwnProperty.call(CHAIN_META, profile)) && chainId !== null && Object.prototype.hasOwnProperty.call(CHAIN_ID_TO_PROFILE, chainId)) {
+      profile = CHAIN_ID_TO_PROFILE[chainId];
+    }
+    const meta = (profile && Object.prototype.hasOwnProperty.call(CHAIN_META, profile) ? CHAIN_META[profile] : null) || CHAIN_META.production;
+    let chainName = meta.chainName;
+    let nativeAsset = meta.nativeAsset;
+    let finalityText = meta.finalityText;
+    let asset = meta.nativeAsset;
+    if (rawAsset === "USDT" || rawAsset === "USDC" || rawAsset === "POL" || rawAsset === "BNB") {
+      asset = rawAsset;
+    }
+    if (!profile && chainId === null) {
+      if (asset === "POL") {
+        chainName = CHAIN_META.polygon.chainName;
+        nativeAsset = "POL";
+        finalityText = CHAIN_META.polygon.finalityText;
+      } else if (asset === "BNB") {
+        chainName = CHAIN_META.bsc.chainName;
+        nativeAsset = "BNB";
+        finalityText = CHAIN_META.bsc.finalityText;
+      }
+    }
+    return { profile, chainId, chainName, nativeAsset, asset, finalityText };
   }
 
-  function actionInfo(kind) {
-    return ACTIONS[kind] || { label: String(kind || "unknown"), spending: false, plain: "The UI does not recognise this action. Trust the engine's reason." };
+  function formatCopy(text, copy) {
+    if (typeof text !== "string" || !copy) return text;
+    let out = text;
+    if (copy.finalityText && copy.finalityText !== DEFAULT_FINALITY_TEXT) {
+      out = out.replace(/usually 15 to 20 minutes; the engine budgets 19/g, copy.finalityText);
+    }
+    if (copy.chainName && copy.chainName !== "Ethereum") {
+      out = out.replace(/\bEthereum\b/g, copy.chainName);
+    }
+    if (copy.asset && copy.asset !== "ETH") {
+      out = out.replace(/\bETH\b/g, copy.asset);
+    }
+    return out;
+  }
+
+  function timelineInfo(role, ctx) {
+    const tl = TIMELINE[role] || null;
+    if (!tl || !ctx) return tl;
+    const copy = chainCopyOf(ctx);
+    if (copy.chainName === "Ethereum" && copy.asset === "ETH") return tl;
+    return {
+      main: tl.main.map((n) => ({ ...n, label: formatCopy(n.label, copy) })),
+      recovery: tl.recovery.map((n) => ({ ...n, label: formatCopy(n.label, copy) })),
+      extra: tl.extra,
+    };
+  }
+
+  function phaseInfo(role, id, ctx) {
+    const r = PHASES[role] || {};
+    const base = r[id] || null;
+    if (!base || !ctx) return base;
+    const copy = chainCopyOf(ctx);
+    if (copy.chainName === "Ethereum" && copy.asset === "ETH" && copy.finalityText === DEFAULT_FINALITY_TEXT) return base;
+    return {
+      label: formatCopy(base.label, copy),
+      happening: formatCopy(base.happening, copy),
+      next: formatCopy(base.next, copy),
+      nothing: formatCopy(base.nothing, copy),
+    };
+  }
+
+  function actionInfo(kind, ctx) {
+    const base = ACTIONS[kind] || { label: String(kind || "unknown"), spending: false, plain: "The UI does not recognise this action. Trust the engine's reason." };
+    if (!ctx || !ACTIONS[kind]) return base;
+    const copy = chainCopyOf(ctx);
+    if (copy.chainName === "Ethereum" && copy.asset === "ETH") return base;
+    return {
+      ...base,
+      label: formatCopy(base.label, copy),
+      plain: formatCopy(base.plain, copy),
+    };
   }
 
   const TERMINAL = { alice: ["refunded", "lost", "aborted"], bob: ["refunded", "aborted"] };
@@ -256,5 +401,5 @@
     return Object.keys(PHASES[role] || {});
   }
 
-  return { TIMELINE, PHASES, ACTIONS, phaseInfo, actionInfo, isTerminal, phaseIds };
+  return { TIMELINE, PHASES, ACTIONS, CHAIN_META, CHAIN_ID_TO_PROFILE, chainCopyOf, formatCopy, timelineInfo, phaseInfo, actionInfo, isTerminal, phaseIds };
 });

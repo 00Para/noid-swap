@@ -23,11 +23,14 @@ function formatEth(wei) {
   return trimDecimal((n / 10n ** 18n).toString(), (n % 10n ** 18n).toString().padStart(18, "0"));
 }
 
-/** "25000000" base units (6 decimals: USDT/USDC) -> "25". null on bad input. */
-function formatToken(units) {
+/** "25000000" base units (6 decimals default; 18 decimals on BSC) -> "25". null on bad input. */
+function formatToken(units, decimals = 6) {
   if (typeof units !== "string" || !/^\d+$/.test(units)) return null;
+  const d = Number.isInteger(decimals) && decimals >= 0 && decimals <= 18 ? decimals : 6;
   const n = BigInt(units);
-  return trimDecimal((n / 1000000n).toString(), (n % 1000000n).toString().padStart(6, "0"));
+  if (d === 0) return n.toString();
+  const scale = 10n ** BigInt(d);
+  return trimDecimal((n / scale).toString(), (n % scale).toString().padStart(d, "0"));
 }
 
 /** "1500000000" lamports (9 decimals: SOL) -> "1.5". null on bad input. */
@@ -50,20 +53,36 @@ function untilPhrase(s) {
   return "until a time the program cannot read now";
 }
 
+function nativeUnitFor(s, upperAsset) {
+  if (upperAsset === "POL" || upperAsset === "BNB" || upperAsset === "ETH") return upperAsset;
+  const prof = s && typeof s.profile === "string" ? s.profile.trim().toLowerCase() : "";
+  if (prof === "polygon" || prof === "polygon-amoy") return "POL";
+  if (prof === "bsc" || prof === "bsc-testnet") return "BNB";
+  return "ETH";
+}
+
+function tokenDecimalsFor(s) {
+  const rawDec = s && s.coins && Number.isInteger(s.coins.token_decimals) ? s.coins.token_decimals : s && Number.isInteger(s.token_decimals) ? s.token_decimals : null;
+  if (rawDec !== null && rawDec >= 0 && rawDec <= 18) return rawDec;
+  const prof = s && typeof s.profile === "string" ? s.profile.trim().toLowerCase() : "";
+  if (prof === "bsc" || prof === "bsc-testnet") return 18;
+  return 6;
+}
+
 /** One line per swap, built only from the fixed AtStake fields: "You sell NOID: 5 NOID in the contract until about 14:20". */
 function lineFor(s) {
   const rawAsset = (s && (s.asset || (s.coins && s.coins.asset))) || null;
   const upperAsset = typeof rawAsset === "string" ? rawAsset.trim().toUpperCase() : null;
   const isSol = upperAsset === "SOL";
   const isToken = upperAsset === "USDT" || upperAsset === "USDC";
-  const bobUnit = isSol ? "SOL" : isToken ? upperAsset : "ETH";
+  const bobUnit = isSol ? "SOL" : isToken ? upperAsset : nativeUnitFor(s, upperAsset);
   const role = s.role === "bob" ? `You sell ${bobUnit}` : "You sell NOID";
   let coin = null;
   if (s.role === "bob") {
     if (isSol) {
       coin = formatSol(s.coins && (s.coins.sol_lamports ?? s.coins.sol_units));
     } else if (isToken) {
-      coin = formatToken(s.coins && (s.coins.token_amount ?? s.coins.sol_units));
+      coin = formatToken(s.coins && (s.coins.token_amount ?? s.coins.sol_units), tokenDecimalsFor(s));
     } else {
       coin = formatEth(s.coins && s.coins.eth_wei);
     }

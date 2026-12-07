@@ -91,3 +91,43 @@ test("when no swap has a leg on the chain the list says so instead of showing an
   assert.equal(rows(), 0);
   assert.equal(textOf(page.byId("pg-filter-none")).trim(), "No swaps with a leg on Ethereum.");
 });
+
+test("dynamic per-chain filter pills appear for non-L1 EVM profiles, render chain glyphs, and filter accurately by s.profile", async () => {
+  const l1Only = await bar([eth(SW(1), { profile: "production" })]);
+  assert.deepEqual(
+    l1Only.page.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id),
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-sol"],
+    "L1-only swaps keep default All | Ethereum | Solana pills",
+  );
+
+  const swaps = [
+    eth(SW(1), { profile: "production" }),
+    eth(SW(2), { profile: "base", give: half("noid", "10"), get: half("eth", "0.002") }),
+    eth(SW(3), { profile: "polygon", asset: "POL", role: "bob", give: half("pol", "50"), get: half("noid", "10") }),
+    eth(SW(4), { profile: "bsc", asset: "BNB", give: half("noid", "10"), get: half("bnb", "0.02") }),
+  ];
+  const multi = await bar(swaps);
+  const pillIds = multi.page.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id);
+  assert.deepEqual(pillIds, ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-polygon", "pg-pill-bsc", "pg-pill-sol"]);
+  assert.ok(multi.page.byId("pg-pill-polygon").querySelector("svg.chain-glyph.chain-polygon"), "Polygon filter pill renders chain glyph");
+  const baseBadge = multi.page.byId("pg-root").querySelector(".pg-chain-badge.chain-base");
+  const polyBadge = multi.page.byId("pg-root").querySelector(".pg-chain-badge.chain-polygon");
+  const bscBadge = multi.page.byId("pg-root").querySelector(".pg-chain-badge.chain-bsc");
+  assert.ok(baseBadge && baseBadge.querySelector("svg.chain-glyph.chain-base"), "Base row badge has chain-base class + SVG");
+  assert.ok(polyBadge && polyBadge.querySelector("svg.chain-glyph.chain-polygon"), "Polygon row badge has chain-polygon class + SVG");
+  assert.ok(bscBadge && bscBadge.querySelector("svg.chain-glyph.chain-bsc"), "BSC row badge has chain-bsc class + SVG");
+
+  await multi.press("pg-pill-polygon");
+  assert.equal(multi.rows(), 1);
+  assert.match(textOf(multi.line()), /Your swaps on Polygon PoS\s*1 of 4/);
+
+  await multi.press("pg-pill-base");
+  assert.equal(multi.rows(), 1);
+  assert.match(textOf(multi.line()), /Your swaps on Base\s*1 of 4/);
+
+  await multi.press("pg-pill-eth");
+  assert.equal(multi.rows(), 1, "Ethereum pill filters to L1 swaps only when L2 swaps exist");
+
+  await multi.press("pg-pill-all");
+  assert.equal(multi.rows(), 4);
+});

@@ -30,8 +30,9 @@ const { WNA } = require("./wallet-harness");
 const F = require("./actions-fixtures");
 
 const E = (c) => "0x" + c.repeat(40);
+const PINNED_L1 = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
 const TX = "0x" + "ab".repeat(32);
-const MAIN = { profile: "production", chain_id: 1, contract_version: 1, gas_price_gwei: "1", priority_fee_gwei: "0.05", eth_rpc2: "https://rpc.mevblocker.io" };
+const MAIN = { profile: "production", chain_id: 1, contract: PINNED_L1, contract_version: 1, gas_price_gwei: "1", priority_fee_gwei: "0.05", eth_rpc2: "https://rpc.mevblocker.io" };
 
 // ---------------------------------------------------------------- L1, L2, L3
 
@@ -44,7 +45,7 @@ test("L1: a node address counts as this machine's own only when it is written wi
   assert.equal(rs.isLoopbackUrl("http://evil.example"), false);
   assert.equal(rs.isLoopbackUrl(null), false);
   // so a Bob production run.json with an https loopback node and no second node is refused by the schema (swap-cli would refuse it later)
-  const bob = { v: 1, run_id: "0123456789abcdef0123456789abcdef", role: "bob", profile: "production", chain_id: 1, contract: E("1"), lock_kind: "poseidon", variant: "raw", contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", alice_noid: null, bob_noid: "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg", alice_eth: null, bob_eth: null, noid_payout: null, eth_payout: E("4"), noid_rpc: "https://localhost:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false, eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60, gas_price_gwei: "1", priority_fee_gwei: "0.05", deploy_block: null, eth_start_margin: 2400, hc_lead: 50, lock_precheck_timeout_s: null, handover: null, alert_url: null };
+  const bob = { v: 1, run_id: "0123456789abcdef0123456789abcdef", role: "bob", profile: "production", chain_id: 1, contract: PINNED_L1, lock_kind: "poseidon", variant: "raw", contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", alice_noid: null, bob_noid: "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg", alice_eth: null, bob_eth: null, noid_payout: null, eth_payout: E("4"), noid_rpc: "https://localhost:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false, eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60, gas_price_gwei: "1", priority_fee_gwei: "0.05", deploy_block: null, eth_start_margin: 2400, hc_lead: 50, lock_precheck_timeout_s: null, handover: null, alert_url: null };
   assert.ok(rs.validate(bob).some((p) => p.startsWith("noid_rpc2")));
   assert.deepEqual(rs.validate({ ...bob, noid_rpc: "http://127.0.0.1:9601" }), []);
 });
@@ -54,7 +55,7 @@ test("L2: Bob's statement says he read the producer warning and accepts the risk
 });
 
 test("L3: on mainnet the tip is at most 2 gwei and at most the cap, in the schema and in the form; a test network keeps its own rules", async () => {
-  const base = { v: 1, run_id: "0123456789abcdef0123456789abcdef", role: "alice", profile: "production", chain_id: 1, contract: E("1"), lock_kind: "poseidon", variant: "raw", contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", alice_noid: null, bob_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2", alice_eth: null, bob_eth: E("2"), noid_payout: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk", eth_payout: E("4"), noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false, eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60, gas_price_gwei: "50", priority_fee_gwei: "2", deploy_block: null, eth_start_margin: 2400, hc_lead: 50, lock_precheck_timeout_s: null, handover: null, alert_url: null };
+  const base = { v: 1, run_id: "0123456789abcdef0123456789abcdef", role: "alice", profile: "production", chain_id: 1, contract: PINNED_L1, lock_kind: "poseidon", variant: "raw", contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", alice_noid: null, bob_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2", alice_eth: null, bob_eth: E("2"), noid_payout: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk", eth_payout: E("4"), noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false, eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60, gas_price_gwei: "50", priority_fee_gwei: "2", deploy_block: null, eth_start_margin: 2400, hc_lead: 50, lock_precheck_timeout_s: null, handover: null, alert_url: null };
   assert.deepEqual(rs.validate(base, { create: true }), [], "2 gwei is the limit");
   // (fix round 2, L8) the mainnet tip limit is checked when a swap is made, not when its run.json is loaded
   assert.deepEqual(rs.validate({ ...base, priority_fee_gwei: "50" }), [], "a loaded file with a larger tip still loads");
@@ -69,7 +70,7 @@ test("L3: on mainnet the tip is at most 2 gwei and at most the cap, in the schem
   const env = makeEnv();
   try {
     const set = new SwapSet({ program: env.program, deps: env.deps() });
-    const FORM = (o = {}) => ({ role: "alice", profile: "production", contract_version: 1, noid_amount: "5", eth_amount: "0.001", contract: E("1"), bob_noid: base.bob_noid, bob_eth: E("2"), noid_payout: base.noid_payout, eth_payout: E("4"), single_node_ok: false, ...o });
+    const FORM = (o = {}) => ({ role: "alice", profile: "production", contract_version: 1, noid_amount: "5", eth_amount: "0.001", contract: PINNED_L1, bob_noid: base.bob_noid, bob_eth: E("2"), noid_payout: base.noid_payout, eth_payout: E("4"), single_node_ok: false, ...o });
     const ps = programsettings.defaults();
     assert.equal(set.validateForm(FORM(), ps).ok, true, "the defaults pass");
     assert.match(set.validateForm(FORM({ gas_price_gwei: "50", priority_fee_gwei: "50" }), ps).errors.priority_fee_gwei, /at most 2 gwei on Ethereum mainnet/);
@@ -83,7 +84,7 @@ test("L3: on mainnet the tip is at most 2 gwei and at most the cap, in the schem
 });
 
 test("L8 (fix round 2): the loopback-only http:// rule, the mainnet tip limit and the mainnet cap limit apply when a swap is made, never when its run.json is loaded", () => {
-  const alice = { v: 1, run_id: "0123456789abcdef0123456789abcdef", role: "alice", profile: "production", chain_id: 1, contract: E("1"), lock_kind: "poseidon", variant: "raw", contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", alice_noid: null, bob_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2", alice_eth: null, bob_eth: E("2"), noid_payout: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk", eth_payout: E("4"), noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false, eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60, gas_price_gwei: "1", priority_fee_gwei: "0.05", deploy_block: null, eth_start_margin: 2400, hc_lead: 50, lock_precheck_timeout_s: null, handover: null, alert_url: null };
+  const alice = { v: 1, run_id: "0123456789abcdef0123456789abcdef", role: "alice", profile: "production", chain_id: 1, contract: PINNED_L1, lock_kind: "poseidon", variant: "raw", contract_version: 1, amount_micronoid: "5000000", amount_wei: "1000000000000000", alice_noid: null, bob_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2", alice_eth: null, bob_eth: E("2"), noid_payout: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk", eth_payout: E("4"), noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, eth_rpc2_remote: false, single_node_ok: false, eth_rpc: "https://ethereum-rpc.publicnode.com", eth_rpc2: "https://rpc.mevblocker.io", rpc_timeout_s: 60, gas_price_gwei: "1", priority_fee_gwei: "0.05", deploy_block: null, eth_start_margin: 2400, hc_lead: 50, lock_precheck_timeout_s: null, handover: null, alert_url: null };
   const create = (o) => rs.validate({ ...alice, ...o }, { create: true });
   const load = (o) => rs.validate({ ...alice, ...o });
   // a node on another host written with http://
@@ -123,7 +124,7 @@ test("L8 (fix round 2): the new swap form says why a mainnet cap above 100 gwei 
   const env = makeEnv();
   try {
     const set = new SwapSet({ program: env.program, deps: env.deps() });
-    const FORM = (o = {}) => ({ role: "alice", profile: "production", contract_version: 1, noid_amount: "5", eth_amount: "0.001", contract: E("1"), bob_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2", bob_eth: E("2"), noid_payout: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk", eth_payout: E("4"), single_node_ok: false, ...o });
+    const FORM = (o = {}) => ({ role: "alice", profile: "production", contract_version: 1, noid_amount: "5", eth_amount: "0.001", contract: PINNED_L1, bob_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2", bob_eth: E("2"), noid_payout: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk", eth_payout: E("4"), single_node_ok: false, ...o });
     const ps = programsettings.defaults();
     assert.equal(set.validateForm(FORM({ gas_price_gwei: "100" }), ps).ok, true);
     assert.match(set.validateForm(FORM({ gas_price_gwei: "101" }), ps).errors.gas_price_gwei, /at most 100 gwei for a new swap on Ethereum mainnet/);

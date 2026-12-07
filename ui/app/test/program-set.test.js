@@ -300,11 +300,13 @@ test("new swap: every error is by form field; production, unknown fields, an uns
       assert.fail("expected a refusal");
     };
     assert.match(errors(FORM({ profile: "bogus" })).profile, /one of/);
-    // Ethereum mainnet: the caps (one above each), version 1 only and no single-node switch are refused by field
-    assert.match(errors(FORM({ profile: "production", noid_amount: "20000.000001" })).noid_amount, /cap|over/);
-    assert.match(errors(FORM({ profile: "production", eth_amount: "1.000000000000000001" })).eth_amount, /cap|over/);
-    assert.match(errors(FORM({ profile: "production", contract_version: 2 })).contract_version, /1 only/);
-    assert.match(errors(FORM({ profile: "production", single_node_ok: true })).single_node_ok, /not on Ethereum mainnet/);
+    // Ethereum mainnet: the caps (one above each), pinned native contract, version 1 only and no single-node switch are refused by field
+    const L1_PIN = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
+    assert.match(errors(FORM({ profile: "production", contract: L1_PIN, noid_amount: "20000.000001" })).noid_amount, /cap|over/);
+    assert.match(errors(FORM({ profile: "production", contract: L1_PIN, eth_amount: "1.000000000000000001" })).eth_amount, /cap|over/);
+    assert.match(errors(FORM({ profile: "production", contract: L1_PIN, contract_version: 2 })).contract_version, /1 only/);
+    assert.match(errors(FORM({ profile: "production", contract: L1_PIN, single_node_ok: true })).single_node_ok, /not on Ethereum mainnet/);
+    assert.match(errors(FORM({ profile: "production" })).contract, /pinned mainnet HTLC contract/);
     assert.match(errors(FORM({ extra: "x" })).extra, /unknown field/);
     const f = FORM();
     delete f.single_node_ok;
@@ -374,7 +376,7 @@ test("atStake: active needs a swap file and a phase that is not ended; in_contra
     assert.equal(find(a.id).in_contract, false);
     setPhase(a, "alice", "funding_submitted");
     const x = find(a.id);
-    assert.deepEqual([x.active, x.in_contract, x.phase, x.coins, x.role], [true, true, "funding_submitted", { noid_micronoid: String(F.TERMS.amount_micronoid), eth_wei: null }, "alice"]);
+    assert.deepEqual([x.active, x.in_contract, x.phase, x.coins, x.role, x.profile, x.asset], [true, true, "funding_submitted", { noid_micronoid: String(F.TERMS.amount_micronoid), eth_wei: null, asset: "ETH" }, "alice", "sepolia", "ETH"]);
     assert.equal(typeof x.until_unix, "number");
     assert.match(x.until_text, /^back by about \d\d:\d\d/);
     setPhase(a, "alice", "refunded");
@@ -387,7 +389,7 @@ test("atStake: active needs a swap file and a phase that is not ended; in_contra
     assert.deepEqual([find(b.id).active, find(b.id).in_contract], [true, false]);
     setPhase(b, "bob", "lock_submitted", { lock: { ...require("./helpers").mkLock({ timelock: 1_900_000_000 }) } });
     const y = find(b.id);
-    assert.deepEqual([y.in_contract, y.coins, y.until_unix], [true, { noid_micronoid: null, eth_wei: "1000000000000000" }, 1_900_000_000]);
+    assert.deepEqual([y.in_contract, y.coins, y.until_unix, y.profile, y.asset], [true, { noid_micronoid: null, eth_wei: "1000000000000000", asset: "ETH" }, 1_900_000_000, "sepolia", "ETH"]);
     setPhase(b, "bob", "refunded");
     assert.equal(find(b.id).active, false);
     // a wallet-funded marker is a coin in play even before the tick shows the funding

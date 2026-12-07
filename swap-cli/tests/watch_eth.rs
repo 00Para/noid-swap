@@ -676,7 +676,7 @@ fn l_low_5_discover_lock_ids_and_read_logs_chunk_on_range_limit_error() {
             }
             let start = u64::from_str_radix(from.trim_start_matches("0x"), 16).unwrap();
             let end = u64::from_str_radix(to.trim_start_matches("0x"), 16).unwrap();
-            assert!(end - start < 10_000, "chunk span exceeded 10,000: {start}..={end}");
+            assert!(end - start < 5_000, "chunk span exceeded 5,000: {start}..={end}");
             // Return the Locked log in the first chunk (block 0x2).
             if start <= 2 && 2 <= end {
                 Ok(json!([locked_log.clone()]))
@@ -696,11 +696,14 @@ fn l_low_5_discover_lock_ids_and_read_logs_chunk_on_range_limit_error() {
         .unwrap();
     assert_eq!(obs.lock.as_ref().map(|l| l.lock_id), Some(id));
     let ranges = log_ranges.lock().unwrap();
-    // Both `discover_lock_ids` and `read_logs` tried "latest" then chunked 0..=9999, 10000..=19999, 20000..=25000 (4 calls each = 8 total).
-    assert_eq!(ranges.len(), 8, "expected 2*(1 full + 3 chunks): {ranges:?}");
+    // Both `discover_lock_ids` and `read_logs` tried "latest" then chunked in 5,000-block steps up to 25,000 (7 calls each = 14 total).
+    assert_eq!(ranges.len(), 14, "expected 2*(1 full + 6 chunks): {ranges:?}");
     assert_eq!(ranges[0].1, "latest");
-    assert_eq!(ranges[1], ("0x0".into(), "0x270f".into()));
-    assert_eq!(ranges[2], ("0x2710".into(), "0x4e1f".into()));
-    assert_eq!(ranges[3], ("0x4e20".into(), "0x61a8".into()));
-    assert_eq!(ranges[4].1, "latest");
+    assert_eq!(ranges[1], ("0x0".into(), "0x1387".into()));
+    assert_eq!(ranges[2], ("0x1388".into(), "0x270f".into()));
+    assert_eq!(ranges[3], ("0x2710".into(), "0x3a97".into()));
+    assert_eq!(ranges[4], ("0x3a98".into(), "0x4e1f".into()));
+    assert_eq!(ranges[5], ("0x4e20".into(), "0x61a7".into()));
+    assert_eq!(ranges[6], ("0x61a8".into(), "0x61a8".into()));
+    assert_eq!(ranges[7].1, "latest");
 }

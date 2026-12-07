@@ -195,8 +195,11 @@ impl JsonRpc for ExecJsonRpc {
             }
             other => {
                 // `--fail-with-body` keeps the body of a 4xx/5xx: a JSON-RPC error in it is the node's answer.
-                if let Err(e @ RpcError::Remote { .. }) = parse_rpc_response(&out, id) {
-                    return Err(e);
+                // HTTP 400/413 responses carrying a JSON `"error"` field or plain-text range-limit rejection
+                // are also classified as `RpcError::Remote` so `get_logs_chunked` can adaptively split.
+                let http_status = if other == Some(22) { http_status_from_curl_stderr(&err_text) } else { None };
+                if let Some(remote) = classify_http_remote(http_status, &out, &err_text, id) {
+                    return Err(remote);
                 }
                 let label = match other {
                     Some(6) | Some(7) => "connect ".to_string(),
@@ -234,6 +237,99 @@ impl JsonRpc for ExecJsonRpc {
             ))),
         }
     }
+}
+
+/// Parse the 3-digit HTTP status code from curl's exit-22 stderr
+/// (e.g. `"curl: (22) The requested URL returned error: 400"` or `"...: 413 Payload Too Large"`).
+fn http_status_from_curl_stderr(err_text: &str) -> Option<u16> {
+    let lower = err_text.to_ascii_lowercase();
+    let rest = lower.split_once("returned error:")?.1.trim_start();
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    if digits.len() == 3 {
+        digits.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_range_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "ranges over",
+        "block range",
+        "exceeded",
+        "too large",
+        "invalid params",
+        "range limit",
+        "too many",
+        "more than",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Classify a non-zero curl response as `RpcError::Remote` when the body is a JSON-RPC error object
+/// or an HTTP 400/413 carrying a JSON `"error"` field or plain-text range-limit rejection.
+fn classify_http_remote(http_status: Option<u16>, out: &[u8], err_text: &str, id: u64) -> Option<RpcError> {
+    if let Ok(v) = serde_json::from_slice::<Value>(out) {
+        if let Some(obj) = v.as_object() {
+            if let Some(err) = obj.get("error").filter(|e| !e.is_null()) {
+                if let Some(err_obj) = err.as_object() {
+                    if let Some(msg) = err_obj.get("message").and_then(Value::as_str) {
+                        let raw_code = err_obj.get("code").and_then(Value::as_i64);
+                        let code = raw_code.unwrap_or_else(|| http_status.map_or(0, i64::from));
+                        let message = match (raw_code, http_status) {
+                            (None, Some(st @ (400 | 413))) => format!("HTTP {st}: {msg}"),
+                            _ => msg.to_string(),
+                        };
+                        return Some(RpcError::Remote { code, message });
+                    }
+                }
+                if let Some(st @ (400 | 413)) = http_status {
+                    let detail = err.as_str().map(str::to_string).unwrap_or_else(|| snippet(out));
+                    return Some(RpcError::Remote {
+                        code: i64::from(st),
+                        message: format!("HTTP {st}: {detail}"),
+                    });
+                }
+            }
+        } else if let Some(st @ (400 | 413)) = http_status {
+            if let Some(arr) = v.as_array() {
+                if let Some(err) = arr.iter().find_map(|item| item.get("error").filter(|e| !e.is_null())) {
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(i64::from(st));
+                    let detail = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| err.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| snippet(out));
+                    return Some(RpcError::Remote {
+                        code,
+                        message: format!("HTTP {st}: {detail}"),
+                    });
+                }
+            }
+        }
+    }
+    if let Err(e @ RpcError::Remote { .. }) = parse_rpc_response(out, id) {
+        return Some(e);
+    }
+    if let Some(st @ (400 | 413)) = http_status {
+        let probe = String::from_utf8_lossy(&out[..out.len().min(4096)]);
+        if !probe.trim().is_empty() && is_range_limit_text(&probe) {
+            return Some(RpcError::Remote {
+                code: i64::from(st),
+                message: format!("HTTP {st}: {}", snippet(out)),
+            });
+        }
+        if st == 413 && probe.trim().is_empty() && is_range_limit_text(err_text) {
+            return Some(RpcError::Remote {
+                code: 413,
+                message: format!("HTTP 413: {err_text}"),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(all(test, unix))]
@@ -398,6 +494,55 @@ mod tests {
         }
         // An empty batch needs no program.
         assert_eq!(ExecJsonRpc::new("http://x", Some("/nonexistent/curl")).call_batch("m", &[]).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn http_400_and_413_error_or_range_limit_bodies_map_to_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        // Plain-text HTTP 400 range-limit rejection.
+        let prog = fake(
+            dir.path(),
+            "http400_plain",
+            "echo 'eth_getLogs ranges over 100 blocks are not supported'; echo 'curl: (22) The requested URL returned error: 400' >&2; exit 22",
+        );
+        let e = ExecJsonRpc::new("http://x", Some(&prog)).call("eth_getLogs", json!([])).unwrap_err();
+        assert!(
+            matches!(&e, RpcError::Remote { code: 400, message } if message.contains("HTTP 400") && message.contains("ranges over 100 blocks")),
+            "{e:?}"
+        );
+
+        // Non-standard JSON body with string `"error"` on HTTP 400.
+        let prog = fake(
+            dir.path(),
+            "http400_json_str",
+            r#"echo '{"error":"block range exceeded"}'; echo 'curl: (22) The requested URL returned error: 400 Bad Request' >&2; exit 22"#,
+        );
+        let e = ExecJsonRpc::new("http://x", Some(&prog)).call("eth_getLogs", json!([])).unwrap_err();
+        assert!(
+            matches!(&e, RpcError::Remote { code: 400, message } if message.contains("HTTP 400") && message.contains("block range exceeded")),
+            "{e:?}"
+        );
+
+        // Plain-text HTTP 413 Payload Too Large.
+        let prog = fake(
+            dir.path(),
+            "http413_plain",
+            "echo 'Payload Too Large'; echo 'curl: (22) The requested URL returned error: 413' >&2; exit 22",
+        );
+        let e = ExecJsonRpc::new("http://x", Some(&prog)).call("eth_getLogs", json!([])).unwrap_err();
+        assert!(
+            matches!(&e, RpcError::Remote { code: 413, message } if message.contains("HTTP 413") && message.contains("Payload Too Large")),
+            "{e:?}"
+        );
+
+        // Unrelated HTTP 400 without `"error"` JSON key or range-limit text remains Transport.
+        let prog = fake(
+            dir.path(),
+            "http400_other",
+            "echo '<html>Bad Request</html>'; echo 'curl: (22) The requested URL returned error: 400' >&2; exit 22",
+        );
+        let e = ExecJsonRpc::new("http://x", Some(&prog)).call("eth_getLogs", json!([])).unwrap_err();
+        assert!(matches!(&e, RpcError::Transport(m) if m.contains("exit code 22")), "{e:?}");
     }
 
     #[test]

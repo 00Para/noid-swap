@@ -83,6 +83,12 @@
     btc: "Bitcoin",
   });
 
+  function chainClassSuffix(chain) {
+    if (typeof chain !== "string") return "";
+    const c = chain.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(CHAIN_LABELS, c) ? ` chain-${c}` : "";
+  }
+
   const EVM_PROFILE_TO_CHAIN_NET = Object.freeze({
     production: Object.freeze({ chain: "eth", network: "mainnet", nativeAsset: "ETH" }),
     sepolia: Object.freeze({ chain: "eth", network: "sepolia", nativeAsset: "ETH" }),
@@ -513,6 +519,8 @@
 
   function assetClass(asset) {
     const a = String(asset || "").toUpperCase();
+    if (a === "POL") return "pol";
+    if (a === "BNB") return "bnb";
     if (a === "USDT") return "usdt";
     if (a === "USDC") return "usdc";
     if (a === "SOL") return "sol";
@@ -796,6 +804,15 @@
     const o = opts && typeof opts === "object" ? opts : {};
     /** The coin's mark (a small solid shape, hidden from a screen reader) or nothing when the page has no glyph helper or the coin has none. */
     const coinMark = (coin) => (typeof o.coinGlyph === "function" ? o.coinGlyph(coin, "sm") : null);
+    /** The chain's mark (guarded if absent so tests without chainGlyph still render cleanly). */
+    const chainMark = (chain, size = "sm") => {
+      const fn =
+        (typeof o.chainGlyph === "function" && o.chainGlyph) ||
+        (typeof window !== "undefined" && window.NoidActions && typeof window.NoidActions.chainGlyph === "function" && window.NoidActions.chainGlyph) ||
+        (typeof globalThis !== "undefined" && globalThis.NoidActions && typeof globalThis.NoidActions.chainGlyph === "function" && globalThis.NoidActions.chainGlyph) ||
+        null;
+      return fn ? fn(chain, size) : null;
+    };
     const doc = o.doc || (typeof document !== "undefined" ? document : null);
     if (!doc) throw new Error("createPanel requires a document");
     const root = o.root;
@@ -1913,7 +1930,7 @@
             "tr",
             { dataset: { quoteId: safeText(q.quote_id || "", 128) } },
             el("td", {}, el("span", { class: `ob-badge ${isBuy ? "buy" : "sell"}`, text: isBuy ? "Buy NOID" : "Sell NOID" })),
-            el("td", {}, el("span", { class: `ob-badge asset-${assetClass(qAsset)}`, text: pairText })),
+            el("td", {}, el("span", { class: `ob-badge asset-${assetClass(qAsset)}${chainClassSuffix(qChain)}` }, qChain ? chainMark(qChain.toLowerCase(), "sm") : null, pairText)),
             el("td", { class: "ob-cell-mono" }, el("span", { text: qNoidDisplay }), " ", coinMark("noid"), el("span", { class: "ob-c-noid", text: "NOID" })),
             el(
               "td",
@@ -2034,12 +2051,51 @@
         "div",
         { class: "ob-tabs", role: "tablist", "aria-label": "Offer sides" },
         makeTab("all", "All", totalCount),
-        makeTab("buy-noid", "Sell NOID", buyCount, "Swap your NOID for ETH / USDC / SOL"),
-        makeTab("sell-noid", "Buy NOID", sellCount, "Swap ETH / USDC / SOL for NOID"),
+        makeTab("buy-noid", "Sell NOID", buyCount, "Swap your NOID for ETH / POL / BNB / USDC / USDT / SOL"),
+        makeTab("sell-noid", "Buy NOID", sellCount, "Swap ETH / POL / BNB / USDC / USDT / SOL for NOID"),
       );
 
       const networkOptions = filterNetworkOptionsFor(state.filters.chain);
       const assetOptions = filterAssetOptionsFor(state.filters.chain);
+      const chainFilterOptions = [
+        ["", "All"],
+        ["eth", "Ethereum"],
+        ...(evmL2UiEnabled() ? EVM_L2_CHAINS.map((c) => [c, CHAIN_LABELS[c]]) : []),
+        ["sol", "Solana"],
+        ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
+      ];
+      const applyChainFilter = (v) => {
+        state.filters.chain = v;
+        const validNets = filterNetworkOptionsFor(v)
+          .filter(([, , dis]) => !dis)
+          .map(([nv]) => nv);
+        if (state.filters.network && !validNets.includes(state.filters.network)) {
+          state.filters.network = "";
+        }
+        const validAssets = filterAssetOptionsFor(v).map(([av]) => av);
+        if (state.filters.asset && !validAssets.includes(state.filters.asset)) {
+          state.filters.asset = "";
+        }
+        refresh();
+      };
+      const chainPills = el(
+        "div",
+        { class: "ob-chain-pills", role: "group", "aria-label": "Filter offers by chain" },
+        chainFilterOptions.map(([val, label]) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "ob-chain-pill" + (val ? ` chain-${val}` : "") + (state.filters.chain === val ? " is-active" : ""),
+              dataset: { obChain: val || "all" },
+              "aria-pressed": state.filters.chain === val ? "true" : "false",
+              onclick: () => applyChainFilter(val),
+            },
+            val ? chainMark(val, "sm") : null,
+            label,
+          ),
+        ),
+      );
 
       const filters = el(
         "div",
@@ -2047,28 +2103,9 @@
         renderSelect(
           "ob-filter-chain",
           "Chain",
-          [
-            ["", "All"],
-            ["eth", "Ethereum"],
-            ...(evmL2UiEnabled() ? EVM_L2_CHAINS.map((c) => [c, CHAIN_LABELS[c]]) : []),
-            ["sol", "Solana"],
-            ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
-          ],
+          chainFilterOptions,
           state.filters.chain,
-          (v) => {
-            state.filters.chain = v;
-            const validNets = filterNetworkOptionsFor(v)
-              .filter(([, , dis]) => !dis)
-              .map(([nv]) => nv);
-            if (state.filters.network && !validNets.includes(state.filters.network)) {
-              state.filters.network = "";
-            }
-            const validAssets = filterAssetOptionsFor(v).map(([av]) => av);
-            if (state.filters.asset && !validAssets.includes(state.filters.asset)) {
-              state.filters.asset = "";
-            }
-            refresh();
-          },
+          applyChainFilter,
         ),
         testNetworksHidden()
           ? null
@@ -2105,7 +2142,7 @@
         ),
       );
 
-      return el("div", { class: "ob-controls" }, tabs, filters);
+      return el("div", { class: "ob-controls" }, tabs, chainPills, filters);
     }
 
     function renderSummaryStrip(snap) {
@@ -2216,7 +2253,7 @@
         el(
           "div",
           { class: "ob-cell-pair" },
-          el("span", { class: `ob-badge asset-${assetClass(asset)}`, text: pairParts || "—" }),
+          el("span", { class: `ob-badge asset-${assetClass(asset)}${chainClassSuffix(chain)}` }, chain ? chainMark(chain.toLowerCase(), "sm") : null, pairParts || "—"),
           showHandoverBadge
             ? el("span", {
                 class: "ob-badge handover",
@@ -2805,7 +2842,7 @@
           el(
             "dd",
             {},
-            el("span", { class: `ob-badge asset-${assetCls}`, text: chainText }),
+            el("span", { class: `ob-badge asset-${assetCls}${chainClassSuffix(rev.chain)}` }, rev.chain ? chainMark(rev.chain.toLowerCase(), "sm") : null, chainText),
             rev.verified
               ? el("span", {
                   class: "ob-badge live",
@@ -3159,7 +3196,7 @@
               "Sell NOID",
               snap.bids,
               snap.totals ? snap.totals.bid_noid_display : null,
-              "Swap your NOID for ETH / USDC / SOL",
+              "Swap your NOID for ETH / POL / BNB / USDC / USDT / SOL",
             )
           : null,
         showSell
@@ -3168,7 +3205,7 @@
               "Buy NOID",
               snap.asks,
               snap.totals ? snap.totals.ask_noid_display : null,
-              "Swap ETH / USDC / SOL for NOID",
+              "Swap ETH / POL / BNB / USDC / USDT / SOL for NOID",
             )
           : null,
       );
@@ -3248,6 +3285,7 @@
       el: H.el,
       toast: H.toast,
       coinGlyph: H.coinGlyph, // the page's coin marks; without them the screen reads as before
+      chainGlyph: H.chainGlyph, // optional chain SVG marks; safely ignored when absent
       onTakeOffer: typeof H.onTakeOffer === "function" ? H.onTakeOffer : undefined, // set only in the program, where New swap exists
       onPostOffer: typeof H.onPostOffer === "function" ? H.onPostOffer : undefined, // set only in the program: an offer is posted from a prepared swap
       onOpenSwap: typeof H.onOpenSwap === "function" ? H.onOpenSwap : undefined, // opens EVM or Solana swap after automatic handover completes

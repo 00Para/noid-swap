@@ -44,16 +44,31 @@ const EXTRA_ETH_PROFILES = Object.freeze(Object.keys(PROFILES).filter((k) => !CO
 // What each mainnet endpoint sees (shown beside the setting): this machine's IP address, the swap key's address, the contract, the lock id, the timing and, at the sweep, the payout address.
 const PRODUCTION_ETH_RPC = "https://ethereum-rpc.publicnode.com";
 const PRODUCTION_ETH_RPC2 = "https://rpc.mevblocker.io";
-// Live-tested distinct zero-key public HTTPS RPC pairs for the 5 deployed Multi-EVM mainnets (verified HTTP 200 eth_chainId + latest + finalized + eth_getCode).
+// Empirically live-verified distinct zero-key public HTTPS RPC pairs for the 5 deployed Multi-EVM mainnets
+// (verified eth_chainId + latest + finalized + eth_getCode + eth_getLogs 1,000-5,000 blocks).
 const EXTRA_ETH_MAINNET_RPCS = Object.freeze({
-  base: Object.freeze({ rpc: "https://mainnet.base.org", rpc2: "https://base-rpc.publicnode.com" }),
+  base: Object.freeze({ rpc: "https://base-rpc.publicnode.com", rpc2: "https://base.gateway.tenderly.co" }),
   optimism: Object.freeze({ rpc: "https://mainnet.optimism.io", rpc2: "https://optimism-rpc.publicnode.com" }),
-  arbitrum: Object.freeze({ rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum-one-rpc.publicnode.com" }),
-  polygon: Object.freeze({ rpc: "https://polygon.drpc.org", rpc2: "https://polygon-bor-rpc.publicnode.com" }),
-  bsc: Object.freeze({ rpc: "https://bsc-dataseed.binance.org", rpc2: "https://bsc-rpc.publicnode.com" }),
+  arbitrum: Object.freeze({ rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum.gateway.tenderly.co" }),
+  polygon: Object.freeze({ rpc: "https://polygon-bor-rpc.publicnode.com", rpc2: "https://polygon.gateway.tenderly.co" }),
+  bsc: Object.freeze({ rpc: "https://bsc-rpc.publicnode.com", rpc2: "https://bnb.gateway.tenderly.co" }),
 });
-const LEGACY_POLYGON_SWAPPED_RPC = "https://polygon-bor-rpc.publicnode.com";
-const LEGACY_POLYGON_SWAPPED_RPC2 = "https://polygon.drpc.org";
+// Earlier pre-launch default pairs that auto-migrate to EXTRA_ETH_MAINNET_RPCS in parseValid() without ever touching custom user RPCs.
+const LEGACY_ETH_MAINNET_RPCS = Object.freeze({
+  base: Object.freeze([
+    Object.freeze({ rpc: "https://mainnet.base.org", rpc2: "https://base-rpc.publicnode.com" }),
+  ]),
+  arbitrum: Object.freeze([
+    Object.freeze({ rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum-one-rpc.publicnode.com" }),
+  ]),
+  polygon: Object.freeze([
+    Object.freeze({ rpc: "https://polygon.drpc.org", rpc2: "https://polygon-bor-rpc.publicnode.com" }),
+    Object.freeze({ rpc: "https://polygon-bor-rpc.publicnode.com", rpc2: "https://polygon.drpc.org" }),
+  ]),
+  bsc: Object.freeze([
+    Object.freeze({ rpc: "https://bsc-dataseed.binance.org", rpc2: "https://bsc-rpc.publicnode.com" }),
+  ]),
+});
 function defaultEthProfile(prof) {
   if (Object.prototype.hasOwnProperty.call(EXTRA_ETH_MAINNET_RPCS, prof)) {
     const d = EXTRA_ETH_MAINNET_RPCS[prof];
@@ -307,13 +322,12 @@ function parseValid(text) {
         // Legacy pre-pinning settings.json stored { rpc: null, rpc2: null } for undeployed EVM mainnets: backfill live-tested dual public HTTPS defaults.
         o.eth[prof] = defaultEthProfile(prof);
       } else if (
-        prof === "polygon" &&
-        plain(o.eth.polygon) &&
-        o.eth.polygon.rpc === LEGACY_POLYGON_SWAPPED_RPC &&
-        o.eth.polygon.rpc2 === LEGACY_POLYGON_SWAPPED_RPC2
+        Object.prototype.hasOwnProperty.call(LEGACY_ETH_MAINNET_RPCS, prof) &&
+        plain(o.eth[prof]) &&
+        LEGACY_ETH_MAINNET_RPCS[prof].some((pair) => o.eth[prof].rpc === pair.rpc && o.eth[prof].rpc2 === pair.rpc2)
       ) {
-        // Auto-migrate pre-fix Polygon default pair (publicnode primary -> drpc primary) while never touching custom user RPCs.
-        o.eth.polygon = defaultEthProfile("polygon");
+        // Auto-migrate earlier pre-launch default RPC pairs to live-verified dual HTTPS defaults while never touching custom user RPCs.
+        o.eth[prof] = defaultEthProfile(prof);
       }
     }
   }

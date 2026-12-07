@@ -292,6 +292,7 @@
   // the icons are built by actions.js (one table); an icon is only decoration, so a page without that script simply has none
   const icon = (name, extra) => (window.NoidActions && window.NoidActions.icon ? window.NoidActions.icon(name, extra) : null);
   const coinGlyph = (coin, extra) => (window.NoidActions && window.NoidActions.coinGlyph ? window.NoidActions.coinGlyph(coin, extra) : null);
+  const chainGlyph = (chain, extra) => (window.NoidActions && window.NoidActions.chainGlyph ? window.NoidActions.chainGlyph(chain, extra) : null);
   const clear = (n) => {
     if (n) {
       if (n._picKey) n._picKey = "";
@@ -444,8 +445,139 @@
 
   const chip = (cls, text, title) => el("span", { class: "chip " + cls, title: title || null }, text);
   /** The page's own sentences with the coin names in their coin's colour (the text itself is unchanged); the engine's words are never passed through this. */
-  const coinClass = (p) => (p === "NOID" ? "c-noid" : p === "USDT" ? "c-usdt" : p === "USDC" ? "c-usdc" : "c-eth");
-  const coin = (s) => String(s).split(/\b(NOID|ETH|USDT|USDC)\b/).map((p) => (p === "NOID" || p === "ETH" || p === "USDT" || p === "USDC" ? el("span", { class: coinClass(p), text: p }) : p));
+  const coinClass = (p) => (p === "NOID" ? "c-noid" : p === "USDT" ? "c-usdt" : p === "USDC" ? "c-usdc" : p === "POL" ? "c-pol" : p === "BNB" ? "c-bnb" : p === "SOL" ? "c-sol" : "c-eth");
+  const coin = (s) => String(s).split(/\b(NOID|ETH|POL|BNB|SOL|USDT|USDC)\b/).map((p) => (p === "NOID" || p === "ETH" || p === "POL" || p === "BNB" || p === "SOL" || p === "USDT" || p === "USDC" ? el("span", { class: coinClass(p), text: p }) : p));
+
+  const EVM_CHAIN_NAME = Object.freeze({
+    production: "Ethereum",
+    sepolia: "Ethereum",
+    rehearsal: "Ethereum",
+    base: "Base",
+    "base-sepolia": "Base",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism",
+    arbitrum: "Arbitrum One",
+    "arbitrum-sepolia": "Arbitrum One",
+    polygon: "Polygon PoS",
+    "polygon-amoy": "Polygon PoS",
+    bsc: "BNB Smart Chain",
+    "bsc-testnet": "BNB Smart Chain",
+  });
+  const EVM_NET_LABEL = Object.freeze({
+    production: "Ethereum mainnet",
+    sepolia: "Ethereum Sepolia",
+    rehearsal: "rehearsal chain",
+    base: "Base",
+    "base-sepolia": "Base Sepolia",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism Sepolia",
+    arbitrum: "Arbitrum One",
+    "arbitrum-sepolia": "Arbitrum Sepolia",
+    polygon: "Polygon PoS",
+    "polygon-amoy": "Polygon Amoy",
+    bsc: "BNB Smart Chain",
+    "bsc-testnet": "BSC Testnet",
+  });
+  const EVM_MAINNET_PROFILES = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const EVM_PROFILE_BY_CHAIN_ID = Object.freeze({
+    1: "production",
+    11155111: "sepolia",
+    8453: "base",
+    84532: "base-sepolia",
+    10: "optimism",
+    11155420: "optimism-sepolia",
+    42161: "arbitrum",
+    421614: "arbitrum-sepolia",
+    137: "polygon",
+    80002: "polygon-amoy",
+    56: "bsc",
+    97: "bsc-testnet",
+  });
+  const isKnownQuote = (a) => a === "USDT" || a === "USDC" || a === "POL" || a === "BNB" || a === "SOL";
+  function evmProfileOf(view, s) {
+    const p = state.payload || null;
+    const cands = [
+      s && s.profile,
+      view && view.header && view.header.profile,
+      p && p.program && p.program.launch && p.program.launch.profile,
+      p && p.terms && p.terms.profile,
+      p && p.program && p.program.profile,
+      p && p.program && p.program.summary && p.program.summary.profile,
+    ];
+    for (const c of cands) {
+      if (typeof c === "string") {
+        const k = c.trim().toLowerCase();
+        if (k && Object.prototype.hasOwnProperty.call(EVM_CHAIN_NAME, k)) return k;
+      }
+    }
+    const cidCands = [
+      s && s.chain_id,
+      view && view.header && view.header.eth && view.header.eth.chain_id,
+      p && p.terms && p.terms.eth && p.terms.eth.chain_id,
+    ];
+    for (const cid of cidCands) {
+      const n = Number(cid);
+      if (cid !== null && cid !== undefined && cid !== "" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_BY_CHAIN_ID, n)) {
+        return EVM_PROFILE_BY_CHAIN_ID[n];
+      }
+    }
+    return null;
+  }
+  function evmChainName(view, s) {
+    const prof = evmProfileOf(view, s);
+    return (prof && EVM_CHAIN_NAME[prof]) || "Ethereum";
+  }
+  function evmNativeCoin(view, s) {
+    const prof = evmProfileOf(view, s);
+    if (prof === "polygon" || prof === "polygon-amoy") return "POL";
+    if (prof === "bsc" || prof === "bsc-testnet") return "BNB";
+    return "ETH";
+  }
+  function evmQuoteAsset(view, s) {
+    const p = state.payload || null;
+    const cands = [
+      s && s.asset,
+      view && view.header && view.header.asset,
+      view && view.asset,
+      p && p.terms && p.terms.eth && p.terms.eth.asset,
+      p && p.program && p.program.asset,
+      p && p.program && p.program.launch && p.program.launch.asset,
+    ];
+    for (const c of cands) {
+      if (typeof c === "string") {
+        const u = c.trim().toUpperCase();
+        if (isKnownQuote(u)) return u;
+      }
+    }
+    if (s) {
+      for (const leg of [s.give, s.get]) {
+        if (leg && typeof leg.coin === "string") {
+          const u = leg.coin.trim().toUpperCase();
+          if (isKnownQuote(u)) return u;
+        }
+      }
+    }
+    return evmNativeCoin(view, s);
+  }
+  function evmTokenDecimals(params, view) {
+    const okDec = (v) => {
+      const n = Number(v);
+      return v !== null && v !== undefined && v !== "" && Number.isInteger(n) && n >= 0 && n <= 18 ? n : null;
+    };
+    const fromParams = okDec(params && (params.token_decimals ?? params.decimals));
+    if (fromParams !== null) return fromParams;
+    const p = state.payload || null;
+    const fromTerms = okDec(p && p.terms && p.terms.eth && p.terms.eth.token_decimals);
+    if (fromTerms !== null) return fromTerms;
+    if (view && view.header && (view.header.asset === "USDT" || view.header.asset === "USDC")) {
+      const fromHdr = okDec(view.header.token_decimals);
+      if (fromHdr !== null) return fromHdr;
+    }
+    const prof = (params && typeof params.profile === "string" && params.profile) || evmProfileOf(view);
+    const cid = (params && params.chain_id) ?? (view && view.header && view.header.eth && view.header.eth.chain_id) ?? (p && p.terms && p.terms.eth && p.terms.eth.chain_id);
+    if (prof === "bsc" || prof === "bsc-testnet" || Number(cid) === 56 || Number(cid) === 97) return 18;
+    return 6;
+  }
 
   // ------------------------------------------------------------ data
   async function getJson(url, init) {
@@ -628,13 +760,14 @@
     const h = view.header;
     const root = clear($("swap-head"));
     const leg = (cls, chainName, verb, amount, unit, sub) => el("div", { class: "leg " + cls }, el("div", { class: "label" }, el("span", { class: "dot " + cls, "aria-hidden": "true" }), el("span", { text: chainName }), el("span", { class: "dim", text: verb })), el("div", { class: "amt" }, amount || "—", el("span", { class: "unit", text: unit })), el("div", { class: "dim mono sub", text: sub }));
-    const ethAsset = h.asset === "USDT" || h.asset === "USDC" ? h.asset : "ETH";
+    const ethAsset = evmQuoteAsset(view);
     const isErc20 = ethAsset === "USDT" || ethAsset === "USDC";
     const ethCls = ethAsset.toLowerCase();
-    const ethAmount = isErc20 ? h.quote_amount : h.amount_eth;
+    const chainLabel = evmChainName(view);
+    const ethAmount = isErc20 ? h.quote_amount : h.amount_eth || h.quote_amount;
     const ethSub = [h.eth.chain_id ? `chain ${h.eth.chain_id}` : "", isErc20 && h.issuer ? `${h.issuer} ERC-20` : ""].filter(Boolean).join(" · ");
     const legNoid = leg("noid", "Parano1d", view.role === "alice" ? "you give" : "you get", h.amount_noid, "NOID", h.alice_noid && view.role === "bob" ? `from Alice ${short(h.alice_noid)}` : h.bob_noid && view.role === "alice" ? `to Bob ${short(h.bob_noid)}` : "");
-    const legEth = leg(ethCls, "Ethereum", view.role === "alice" ? "you get" : "you give", ethAmount, ethAsset, ethSub);
+    const legEth = leg(ethCls, chainLabel, view.role === "alice" ? "you get" : "you give", ethAmount, ethAsset, ethSub);
     const st = STATUS_CHIP[view.status] || STATUS_CHIP.unknown;
     const phaseChip = view.phase ? chip("", view.phase.label, "engine phase: " + view.phase.id) : null;
     const assetTag = isErc20 ? el("span", { class: `tag pill-${ethCls}`, text: `${ethAsset} ERC-20` }) : null;
@@ -659,8 +792,9 @@
     caps.appendChild(
       el("span", { class: "capsule " + noidCls, title: "Parano1d tip as last observed by the tick" }, el("span", { class: "dot " + (h.noid.state === "unknown" ? "unknown" : h.noid.state) }), part(el("strong", { text: "Parano1d" }), " height ", h.noid.tip === null ? "—" : group(h.noid.tip), h.noid.tip_estimate !== null && h.noid.tip_estimate !== h.noid.tip && h.tick.age_s !== null && h.tick.age_s <= V.TICK_DEAD_S ? ` (≈ ${group(h.noid.tip_estimate)} now)` : ""), part("observed ", ageText(h.noid.age_s)), h.noid.single ? part("1 node") : h.noid.second ? part("2 nodes") : null)
     );
+    const evmName = evmChainName(view);
     caps.appendChild(
-      el("span", { class: "capsule " + (h.eth.state === "attn" ? "stale" : ""), title: "Ethereum head as last observed by the tick" }, el("span", { class: "dot " + (h.eth.state === "unknown" ? "unknown" : h.eth.state) }), part(el("strong", { text: "Ethereum" }), " block ", h.eth.block === null || h.eth.block === undefined ? "—" : group(h.eth.block), h.eth.finalized ? ` (final ${group(h.eth.finalized)})` : ""), part("chain clock ", clock(h.eth.time)), part("observed ", ageText(h.eth.age_s)), h.eth.single ? part("1 node") : h.eth.second ? part("2 nodes") : null)
+      el("span", { class: "capsule " + (h.eth.state === "attn" ? "stale" : ""), title: `${evmName} head as last observed by the tick` }, el("span", { class: "dot " + (h.eth.state === "unknown" ? "unknown" : h.eth.state) }), part(el("strong", { text: evmName }), " block ", h.eth.block === null || h.eth.block === undefined ? "—" : group(h.eth.block), h.eth.finalized ? ` (final ${group(h.eth.finalized)})` : ""), part("chain clock ", clock(h.eth.time)), part("observed ", ageText(h.eth.age_s)), h.eth.single ? part("1 node") : h.eth.second ? part("2 nodes") : null)
     );
     const t = h.tick;
     caps.appendChild(
@@ -699,7 +833,8 @@
     for (const b of bNodes) root.appendChild(b);
     if (!view.alarms.length) {
       if (view.status === "lost") {
-        root.appendChild(el("div", { class: "alarm danger", role: "alert", dataset: { id: "lost" } }, el("span", { class: "lv", text: "danger" }), el("span", { class: "tx", text: "Both legs are lost: the ETH was refunded and the NOID was closed with the public secret. Nothing can be recovered on chain." })));
+        const lostAsset = evmQuoteAsset(view);
+        root.appendChild(el("div", { class: "alarm danger", role: "alert", dataset: { id: "lost" } }, el("span", { class: "lv", text: "danger" }), el("span", { class: "tx", text: `Both legs are lost: the ${lostAsset} was refunded and the NOID was closed with the public secret. Nothing can be recovered on chain.` })));
         return;
       }
       root.appendChild(el("div", { class: "alarm-none" }, el("span", { class: "dot ok", "aria-hidden": "true" }), " No alarms: observations are fresh, the engine flags nothing."));
@@ -717,20 +852,23 @@
   // ------------------------------------------------------------ render: next action
   const HELPER_FOR = { lock_eth: "dry-lock", reveal_eth: "dry-reveal", refund_eth: "dry-refund-eth", claim_noid: "dry-claim", fund_noid: "check-object" };
 
-  function paramRows(a) {
+  function paramRows(a, view) {
     const rows = [];
     const p = a.params || {};
     const rawAsset = typeof p.asset === "string" ? p.asset.trim().toUpperCase() : "";
     const pAsset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : null;
+    const nativeAsset = rawAsset === "POL" || rawAsset === "BNB" || rawAsset === "SOL" ? rawAsset : evmNativeCoin(view);
+    const tokDec = evmTokenDecimals(p, view);
+    const viewErc20 = view && (view.asset === "USDT" || view.asset === "USDC") ? view.asset : null;
     const add = (k, v, node) => rows.push([k, node || String(v)]);
     for (const [k, v] of Object.entries(p)) {
       if (v === "[withheld]") continue;
       if (k === "amount_micronoid") add("amount", "", el("span", {}, coin(`${V.noidText(v)} NOID`)));
       else if (k === "amount_wei") {
-        if (pAsset && V.tokenText) add("amount", "", el("span", {}, coin(`${V.tokenText(v, 6)} ${pAsset}`)));
-        else add("amount", "", el("span", {}, coin(`${V.ethText(v)} ETH`)));
+        if (pAsset && V.tokenText) add("amount", "", el("span", {}, coin(`${V.tokenText(v, tokDec)} ${pAsset}`)));
+        else add("amount", "", el("span", {}, coin(`${V.ethText(v)} ${nativeAsset}`)));
       } else if (k === "token_amount") {
-        add("amount", "", el("span", {}, coin(`${V.tokenText ? V.tokenText(v, 6) : v} ${pAsset || "USDT"}`)));
+        add("amount", "", el("span", {}, coin(`${V.tokenText ? V.tokenText(v, tokDec) : v} ${pAsset || viewErc20 || "USDT"}`)));
       }
       else if (k === "t_reveal") add("T_reveal", "", el("span", {}, `${v} `, el("span", { class: "dim", text: `(${dayClock(v)})` })));
       else if (/hash|lock_id|receiver|txid/.test(k) && typeof v === "string") add(k.replace(/_/g, " "), "", copyButton(v, k));
@@ -849,7 +987,7 @@
     if (a.stale && a.kind !== "wait") say.appendChild(el("p", { class: "plain" }, chip("attn", "stale tick"), " This decision comes from an old tick. Do not act on it until a fresh tick (watch loop, or Refresh tick) shows the same step."));
     if (a.withheld) say.appendChild(el("p", { class: "plain" }, chip("attn", "withheld"), " ", a.withheld_note));
 
-    const rows = a.actionable ? paramRows(a) : [];
+    const rows = a.actionable ? paramRows(a, view) : [];
     let paramsDl = null;
     if (rows.length) {
       paramsDl = el("dl", { class: "kv" });
@@ -1094,14 +1232,20 @@
       return /^≈ /.test(c) ? `in about ${c.slice(2)}` : `in ${c}`;
     };
     // the main view leaves out the two cutoffs of the reveal while the reveal's own "start by" is drawn (they stay in Details and in Deadlines)
+    const ethAsset = evmQuoteAsset(view);
+    const chainName = { noid: "Parano1d", eth: evmChainName(view) };
     const hasStart = p.marks.some((m) => m.row_id === "reveal_start_by");
     const marks = main && hasStart ? p.marks.filter((m) => m.row_id !== "reveal_cutoff" && m.row_id !== "reveal_resend_cutoff") : p.marks;
-    const mname = (m) => `${(main && MARK_PLAIN[view.role] && MARK_PLAIN[view.role][m.row_id]) || m.short}${m.estimate ? " (expected)" : ""}`;
+    const plainMark = (m) => {
+      if (!main || !MARK_PLAIN[view.role] || !MARK_PLAIN[view.role][m.row_id]) return m.short;
+      if (view.role === "bob" && m.row_id === "t_reveal" && ethAsset !== "ETH") return `Your ${ethAsset} can come back`;
+      return MARK_PLAIN[view.role][m.row_id];
+    };
+    const mname = (m) => `${plainMark(m)}${m.estimate ? " (expected)" : ""}`;
     const msub = (m) => (main ? when(m.row_id) : countdown(m.row_id));
     const endId = (t) => (t.chain === "noid" ? "d" : "t_reveal");
     const endName = (t) => (t.chain === "noid" ? "D" : "T_reveal");
     const bandMark = act && p.band ? marks.find((m) => m.at_s === p.band.to_s) || null : null;
-    const ethAsset = (view.header && (view.header.asset === "USDT" || view.header.asset === "USDC") ? view.header.asset : null) || (view.asset === "USDT" || view.asset === "USDC" ? view.asset : "ETH");
     // Measure container width before touching DOM to avoid forced reflows and skip redundant redraws when displayed strings & width are unchanged
     const existingPlot = root.querySelector ? root.querySelector(".pic") : null;
     const avail = (existingPlot && existingPlot.clientWidth) || root.clientWidth || (main ? 616 : 1000);
@@ -1113,6 +1257,7 @@
       W,
       view.role,
       ethAsset,
+      chainName.eth,
       !!p.stale,
       !!(act && p.band),
       bandMark ? bandMark.row_id : "",
@@ -1125,7 +1270,7 @@
 
     // the sentence: the drawing's label for a screen reader and, on the main view, the line under it
     const word = (t) => (main ? TRACK_PLAIN[t.state] : TRACK_WORD[t.state]);
-    const trackSentence = (t) => `${CHAIN_NAME[t.chain]}: ${word(t)}${!main && t.end_s !== null ? `, until ${endName(t)} (${countdown(endId(t))})` : ""}`;
+    const trackSentence = (t) => `${chainName[t.chain] || CHAIN_NAME[t.chain]}: ${word(t)}${!main && t.end_s !== null ? `, until ${endName(t)} (${countdown(endId(t))})` : ""}`;
     const sentence = `${main ? "The two locks from now" : "Two locks from now"}${p.stale ? (main ? ", from an old reading" : ", from an old tick") : ""}. ${p.tracks.map(trackSentence).join(". ")}. ${marks.map((m) => `${mname(m)} ${main ? when(m.row_id) : countdown(m.row_id)}`).join("; ")}.`;
 
     // ---- the frame
@@ -1188,7 +1333,7 @@
     for (const t of p.tracks) {
       const y = trackY[t.chain];
       svg.appendChild(svgEl("text", { class: "name c-" + (t.chain === "noid" ? "noid" : ethCls), x: 0, y: y + 4 }, t.chain === "noid" ? "NOID" : ethAsset));
-      svg.appendChild(svgEl("text", { class: "sub", x: 0, y: y + 20 }, CHAIN_NAME[t.chain]));
+      svg.appendChild(svgEl("text", { class: "sub", x: 0, y: y + 20 }, chainName[t.chain] || CHAIN_NAME[t.chain]));
       const ex = t.end_s !== null ? x(t.end_s) : null;
       if (t.state === "none" || t.state === "sent") svg.appendChild(svgEl("line", { class: `lock ${t.state} ${t.chain}`, x1: plotL, y1: y, x2: ex !== null ? Math.max(plotL + 2, ex) : plotL + 80, y2: y }));
       else if (t.state === "final" || t.state === "pending") {
@@ -1247,7 +1392,7 @@
     };
     const item = (cls, whenText, whatText, endsChain) => el("li", { class: cls || null }, railsFor(endsChain), el("span", { class: "tx" }, el("span", { class: "when", text: whenText }), el("span", { class: "what", text: whatText })));
     list.appendChild(item("now", "now", p.stale ? (main ? "from an old reading" : "from an old tick") : "as the chains show it", null));
-    for (const t of p.tracks) if (wordOf[t.chain]) list.appendChild(item("word " + t.chain, CHAIN_NAME[t.chain], wordOf[t.chain], null));
+    for (const t of p.tracks) if (wordOf[t.chain]) list.appendChild(item("word " + t.chain, chainName[t.chain] || CHAIN_NAME[t.chain], wordOf[t.chain], null));
     for (const m of marks) {
       const endsHere = p.tracks.some((t) => t.chain === m.chain && t.end_s !== null && t.end_s === m.at_s);
       list.appendChild(item([m === bandMark ? "due" : "", m.estimate ? "est" : ""].filter(Boolean).join(" "), msub(m), mname(m), endsHere ? m.chain : null));
@@ -1860,10 +2005,12 @@
   function renderSwapBar() {
     const bar = clear($("pg-swapbar"));
     const s = ((state.program && state.program.swaps) || []).find((x) => x && x.swap === state.swap) || null;
-    const swapAsset = s && (s.asset === "USDT" || s.asset === "USDC") ? s.asset : "ETH";
+    const swapAsset = evmQuoteAsset(state.view, s);
     const isErc20 = swapAsset === "USDT" || swapAsset === "USDC";
+    const prof = evmProfileOf(state.view, s);
+    const netLabel = (prof && EVM_MAINNET_PROFILES.has(prof) && EVM_NET_LABEL[prof]) || "Ethereum mainnet";
     bar.hidden = false;
-    const row = el("div", { class: "pg-swapbar-in" }, el("button", { type: "button", class: "pg-back", onclick: () => goScreen("list") }, icon("chevL"), "Your swaps"), s ? el("span", { class: "sep", "aria-hidden": "true", text: "/" }) : null, s ? el("strong", { class: "pg-label here", text: s.label || "A swap" }) : null, s && isErc20 ? el("span", { class: `tag pill-${swapAsset.toLowerCase()}`, text: `${swapAsset} ERC-20` }) : null, s && s.network === "mainnet" ? el("span", { class: "tag real", text: `Ethereum mainnet: real ${swapAsset} and real NOID` }) : null);
+    const row = el("div", { class: "pg-swapbar-in" }, el("button", { type: "button", class: "pg-back", onclick: () => goScreen("list") }, icon("chevL"), "Your swaps"), s ? el("span", { class: "sep", "aria-hidden": "true", text: "/" }) : null, s ? el("strong", { class: "pg-label here", text: s.label || "A swap" }) : null, s && isErc20 ? el("span", { class: `tag pill-${swapAsset.toLowerCase()}`, text: `${swapAsset} ERC-20` }) : null, s && s.network === "mainnet" ? el("span", { class: "tag real", text: `${netLabel}: real ${swapAsset} and real NOID` }) : null);
     bar.appendChild(row);
     if (s && s.refused) bar.appendChild(el("div", {}, el("p", { class: "alarm danger", role: "alert" }, icon("alert"), el("span", { class: "lv", text: "Read only" }), el("span", { class: "tx", text: `This swap's folder is read only: ${s.refused}. Nothing can be run from here.` }))));
   }
@@ -2307,11 +2454,11 @@
     }
     if (state.program) {
       document.body.classList.add("program");
-      window.NoidProgram.init({ el, chip, copyButton, addrWhole, state, phaseLabel, icon, coinGlyph, toast, chimeMuted: isChimeMuted, toggleChime });
+      window.NoidProgram.init({ el, chip, copyButton, addrWhole, state, phaseLabel, icon, coinGlyph, chainGlyph, toast, chimeMuted: isChimeMuted, toggleChime });
       // the card of one swap, one stage at a time (stagecard.js): its helpers are the page's own
-      if (window.NoidStage) window.NoidStage.init({ el, chip, short, state, nowS, icon, coinGlyph, copyButton, addrWhole, reload: load, leaveToList: async () => { await goScreen("list"); await load(true); } });
+      if (window.NoidStage) window.NoidStage.init({ el, chip, short, state, nowS, icon, coinGlyph, chainGlyph, copyButton, addrWhole, reload: load, leaveToList: async () => { await goScreen("list"); await load(true); } });
       // the practice swap's screens: no copy button and no address helper is handed over (nothing in the practice can be copied or paid)
-      if (window.NoidPractice) window.NoidPractice.init({ el, chip, icon, coinGlyph, state, reload: load, buildView: practiceView });
+      if (window.NoidPractice) window.NoidPractice.init({ el, chip, icon, coinGlyph, chainGlyph, state, reload: load, buildView: practiceView });
       const skip = document.getElementById("skip-link");
       if (skip) skip.setAttribute("href", "#pg-card");
     } else {
@@ -2388,14 +2535,14 @@
           await openSwap(id);
           return { ok: true };
         };
-        obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer, onOpenSwap: openHandoverSwap });
+        obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, chainGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer, onOpenSwap: openHandoverSwap });
       }
     }
     const solPanel = window.NoidSolPanel || window.No1dSol;
-    if (solPanel && typeof solPanel.init === "function") solPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph });
+    if (solPanel && typeof solPanel.init === "function") solPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph, chainGlyph });
     if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
     if (window.NoidActions) {
-      window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
+      window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, chainGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
       const foot = $("foot-note");
       if (foot && state.program) foot.textContent = PROGRAM_NOTE;
       else if (foot && op.actions_enabled) foot.textContent = "Actions mode: this page can run the fixed helpers of scripts/live through WSL. Anything that sends to a chain needs a fresh dry run, the engine's tick naming that step and a typed confirmation, and every action is written to the audit log. It still never opens a *.swap.json, a key file or a passphrase, and never shows the secret or a transaction opening.";

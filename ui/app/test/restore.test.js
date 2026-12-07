@@ -10,6 +10,7 @@ const { createVault } = require("../../../desktop/lib/vault");
 const { createProgram } = require("../../../desktop/lib/program");
 const BS = require("../lib/backupset");
 const { createRestorer, readRestoredMarker } = require("../lib/restore");
+const { PINNED_CONTRACT } = require("../lib/swapform");
 
 const RUN_ID = "0123456789abcdef0123456789abcdef";
 const HASHLOCK = "a".repeat(64);
@@ -77,7 +78,7 @@ async function makeInstall(dataDir, { codeToType = null, aclCalls = [] } = {}) {
 // A complete run.json the settings rules accept (restore now refuses an invalid one; audit of 0.2.0, L-1).
 function defaultRunObj(role, profile, chainId) {
   const own = role === "alice" ? { alice_noid: null, alice_eth: null } : { bob_eth: null };
-  const prod = profile === "production" ? { gas_price_gwei: "1", eth_rpc2: "https://eth2.example" } : {};
+  const prod = profile === "production" ? { contract: PINNED_CONTRACT.production, gas_price_gwei: "1", eth_rpc2: "https://eth2.example" } : {};
   return makeSettings({ run_id: RUN_ID, role, profile, chain_id: chainId, ...own, ...prod });
 }
 

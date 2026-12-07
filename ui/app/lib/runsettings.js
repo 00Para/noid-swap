@@ -60,7 +60,7 @@ function assetOf(s) {
   return nativeAssetOf(s && s.profile);
 }
 
-/** Recommended log-start block margin for a profile (2400 L1, 7200 Base/OP/Polygon, 40000 Arbitrum, 10000 BSC). */
+/** Recommended log-start block margin for a profile (2400 L1, 1500 Base/OP/Polygon/BSC, 4000 Arbitrum). */
 function ethStartMarginFor(profile) {
   if (typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, profile)) {
     const m = PROFILES[profile].eth_start_margin;
@@ -224,7 +224,7 @@ function productionRules(o, p, create) {
     const pin = PINNED_ERC20_CONTRACT[o.profile] || null;
     if (!pin) p("contract", ERC20_MAINNET_UNDEPLOYED_MSG);
     else if (typeof o.contract === "string" && o.contract.toLowerCase() !== pin.toLowerCase()) p("contract", "must be the pinned mainnet ERC-20 HTLC contract");
-  } else if (o.profile !== "production") {
+  } else {
     const pin = PINNED_CONTRACT[o.profile] || null;
     if (!pin) p("contract", NATIVE_MAINNET_UNDEPLOYED_MSG);
     else if (typeof o.contract === "string" && o.contract.toLowerCase() !== pin.toLowerCase()) p("contract", "must be the pinned mainnet HTLC contract");

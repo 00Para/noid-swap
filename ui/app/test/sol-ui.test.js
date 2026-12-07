@@ -507,13 +507,15 @@ test("program mode: POST /api/invitation/parse supports ETH v1/v2 & Solana v3, s
     sol: makeMockCliDeps(solDir, { passphraseLog }),
   });
 
-  // Assert exact maxBody contract from program-server.test.js & unmodified swapset.summary() keys
+  // Assert exact maxBody contract from program-server.test.js & swapset.summary() keys (including profile & asset)
   assert.equal(srv.maxBody, 16384);
   const summary = srv.swapSet.summary(srv.swapSet.get(existingEthSwap.id));
   assert.deepEqual(Object.keys(summary), [
     "swap",
     "network",
+    "profile",
     "role",
+    "asset",
     "label",
     "give",
     "get",
@@ -3793,4 +3795,50 @@ test("v0.5.0 Track 4 audit regressions (HIGH-1, MEDIUM-1, LOW-1): blank noid_pay
   await page.window.No1dSol.openSwap("alice-plain");
   await page.flush();
   assert.equal(page.byId("sol-ap-noid-sweep-note"), null);
+});
+
+test("Wave D Solana polish: readOnly mainnet program ID with Pinned on mainnet hint, session RPC note, EVM backup wording, and chainGlyph in header", async () => {
+  const capPayload = {
+    ...solOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    solDirConfigured: true,
+    solDirExists: true,
+    swaps: [],
+    count: 0,
+    programMode: true,
+  };
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/sol/state": () => ({ status: 200, body: capPayload }),
+    }),
+  });
+  await page.byId("pg-sol-toggle").click();
+  await page.flush();
+
+  // Header renders Solana chain SVG mark when chainGlyph is available
+  const titleEl = page.byId("sol-root").querySelector(".sol-title");
+  assert.ok(titleEl && titleEl.querySelector("svg.chain-glyph.chain-sol"), "Solana panel header renders chainGlyph('sol', 'sm')");
+
+  // Switch to Settings tab: mainnet program ID is readOnly with "Pinned on mainnet" hint + session RPC note
+  await page.window.No1dSol.setTab("settings");
+  await page.flush();
+  const profSel = page.byId("sol-profile-select");
+  profSel.value = "sol-mainnet";
+  await profSel.fire("change");
+  await page.flush();
+
+  const progInp = page.byId("sol-program-id");
+  assert.equal(progInp.readOnly, true, "#sol-program-id must be readOnly on sol-mainnet");
+  assert.equal(progInp.getAttribute("readonly"), "", "#sol-program-id must set readonly attribute on sol-mainnet");
+  const pinnedBefore = progInp.value;
+  progInp.value = "FakeProgramId1111111111111111111111111111111";
+  await progInp.fire("input");
+  assert.equal(page.window.No1dSol.getState().programId, pinnedBefore, "mainnet oninput must not mutate pinned programId");
+  assert.equal(textOf(page.byId("sol-program-id-hint")).trim(), "Pinned on mainnet");
+  assert.match(textOf(page.byId("sol-session-note")), /current session/i);
+
+  // Backup wording uses "for EVM swaps" (no hardcoded "for Ethereum swaps")
+  const src = fs.readFileSync(path.join(APP, "sol-panel.js"), "utf8");
+  assert.ok(src.includes("for EVM swaps"), "sol-panel.js backup copy says 'for EVM swaps'");
+  assert.equal(src.includes("for Ethereum swaps"), false, "sol-panel.js drops 'for Ethereum swaps'");
 });

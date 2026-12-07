@@ -11,7 +11,11 @@
 svg.coin.solid { fill: currentColor; stroke: none; }
 svg.coin.solid.noid { color: var(--noid); }
 svg.coin.solid.eth { color: var(--eth); }
+svg.coin.solid.pol { color: var(--pol); }
+svg.coin.solid.bnb { color: var(--bnb); }
 svg.coin.solid .cut { fill: none; stroke: var(--panel); stroke-width: 1.6; stroke-linecap: butt; }
+svg.chain-glyph { width: 16px; height: 16px; flex: none; display: inline-block; vertical-align: middle; }
+svg.chain-glyph.sm { width: 14px; height: 14px; }
 
 /* R6: the mainnet tag, inverted ink with words (16.8:1 contrast), so the difference never rests on colour alone */
 .tag.real { background: var(--text); color: var(--bg); border-color: transparent; font-weight: 600; }

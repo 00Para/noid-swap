@@ -18,10 +18,20 @@
   };
 
   // ------------------------------------------------------------------ fixed words
+  const PROFILE_NATIVE_ASSET = Object.freeze({
+    polygon: "POL",
+    "polygon-amoy": "POL",
+    bsc: "BNB",
+    "bsc-testnet": "BNB",
+  });
   const ROLE_WORDS = { alice: "You sell NOID", bob: "You sell ETH" };
   const isErc20Asset = (a) => a === "USDT" || a === "USDC";
-  const roleWords = (role, asset) => {
-    if (role === "bob" && (isErc20Asset(asset) || asset === "SOL" || asset === "POL" || asset === "BNB")) return `You sell ${asset}`;
+  const roleWords = (role, asset, profile) => {
+    if (role === "bob") {
+      const a = typeof asset === "string" ? asset.trim().toUpperCase() : "";
+      if (isErc20Asset(a) || a === "SOL" || a === "POL" || a === "BNB" || a === "ETH") return `You sell ${a}`;
+      if (typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROFILE_NATIVE_ASSET, profile)) return `You sell ${PROFILE_NATIVE_ASSET[profile]}`;
+    }
     return ROLE_WORDS[role] || "Role not known";
   };
 
@@ -45,10 +55,17 @@
     };
     // `eth.production` is the mainnet endpoints' own state: { state: "idle" } while no mainnet swap or form asks for them (drawn quietly, never as an error)
     const prod = node && node.eth && node.eth.production && typeof node.eth.production === "object" ? one(node.eth.production, ETH_WORDS) : null;
+    const rawProfs = node && node.eth && node.eth.profiles && typeof node.eth.profiles === "object" ? node.eth.profiles : null;
+    const profiles = {};
+    if (rawProfs) {
+      for (const [k, v] of Object.entries(rawProfs)) {
+        if (v && typeof v === "object") profiles[k] = one(v, ETH_WORDS);
+      }
+    }
     const solRaw = node && node.solana && typeof node.solana === "object" ? node.solana : null;
     const solSt = solRaw && typeof solRaw.state === "string" && Object.prototype.hasOwnProperty.call(SOL_WORDS, solRaw.state) ? solRaw.state : "off";
     const sol = { state: solSt, word: SOL_WORDS[solSt], level: solSt === "ok" ? "ok" : solSt === "down" ? "danger" : "idle" };
-    return { noid: one(node && node.noid, NOID_WORDS), eth: one(node && node.eth, ETH_WORDS), mainnet: prod, solana: sol };
+    return { noid: one(node && node.noid, NOID_WORDS), eth: one(node && node.eth, ETH_WORDS), mainnet: prod, profiles, solana: sol };
   }
 
   const UPDATE_WORDS = { not_configured: "Update check: not set up in this version", off: "Update check: off", none: "You have the newest version", current: "You have the newest version", available: "A new version is available", checking: "Checking for a new version", error: "The update check did not work", unknown: "Not checked yet", ask: "Not checked yet", newer: "A new version is available", never: "Not checked yet", skipped_active: "Not checked: a swap was active", unverified: "A newer release is listed but its signature does not check: do not install it.", release_check_not_configured: "This version cannot check for updates." };
@@ -61,24 +78,29 @@
     return { state: st, text: UPDATE_WORDS[st] + (isNew && latest ? `: ${latest}` : "") + (isNew ? ". Compare the installer's SHA-256 with the signed value in the menu's update check before installing." : ""), url: isNew ? url : null };
   }
 
+  const chainMark = (chain, size = "sm") => (H && typeof H.chainGlyph === "function" ? H.chainGlyph(chain, size) : null);
+
   /** The chip of one node in words (the top bar and the first-start guide draw the same one). */
   const nodeChip = (name, w) => w.state === "idle" ? H.chip("idle", `${name}: not checked`) : H.chip(w.level === "ok" ? "ok" : w.level === "danger" ? "danger" : "attn", `${name}: ${w.word}`);
   /**
    * The top bar's chip of one node: the same words, in two parts. While the node is fine (connected) or not asked for (not checked), only its name is drawn beside the
    * dot and the state stays for a screen reader and in the title; a node that needs a look keeps its words in sight. The bar then fits one row with four chips.
    */
-  const barChip = (name, w, pick) => {
+  const barChip = (name, w, pick, chainKey) => {
     const idle = w.state === "idle";
     const level = idle ? "idle" : w.level === "ok" ? "ok" : w.level === "danger" ? "danger" : "attn";
     const label = name; // a chip names a chain (Parano1d, Ethereum, Solana); "mainnet" is a fact about the network and lives in the tag beside them, never in a chip of its own
     const word = idle ? "not checked" : w.word;
     const calm = level === "ok" || level === "idle" || w.state === "ok";
-    // the name is the chip's own text and the state one span after it, so the chip's text is exactly "Name: state" (no space before the colon)
-    const chain = name === "Parano1d" ? "chain-noid" : "chain-eth";
+    const ck = chainKey || (name === "Parano1d" ? "noid" : "eth");
+    const chain = `chain-${ck}`;
+    const mark = chainMark(ck, "sm");
     const state = H.el("span", { class: calm ? "node-state sr-only" : "node-state", text: `: ${word}` });
+    // the name is the chip's own text and the state one span after it, so the chip's text is exactly "Name: state" (no space before the colon)
+    const labelKids = mark ? [mark, H.el("span", { class: "node-label", text: label }, state)] : [state];
     // a chain's chip with a `pick` is a button: it shows the person's swaps on that chain (a second press shows them all again); the status dot keeps its meaning
-    if (pick) return H.el("button", { id: `pg-chain-${pick.chain}`, type: "button", class: `chip ${level} node-chip ${chain} node-btn`, title: `${label}: ${word}. Show your swaps on ${label}`, "aria-pressed": chainFilter === pick.chain ? "true" : "false", onclick: pick.onclick, text: label }, state);
-    return H.el("span", { class: `chip ${level} node-chip ${chain}`, title: `${label}: ${word}`, text: label }, state);
+    if (pick) return H.el("button", { id: `pg-chain-${pick.chain}`, type: "button", class: `chip ${level} node-chip ${chain} node-btn`, title: `${label}: ${word}. Show your swaps on ${label}`, "aria-pressed": chainFilter === pick.chain ? "true" : "false", onclick: pick.onclick, ...(mark ? {} : { text: label }) }, ...labelKids);
+    return H.el("span", { class: `chip ${level} node-chip ${chain}`, title: `${label}: ${word}`, ...(mark ? {} : { text: label }) }, ...labelKids);
   };
 
   /**
@@ -88,7 +110,8 @@
   const solPanelApi = () => (typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel || null : null);
   const chainButton = (id, name, chain, title, onclick, panel, level) => {
     const lv = level === "ok" || level === "danger" || level === "attn" ? level : "idle";
-    return H.el("button", { id, type: "button", class: `chip ${lv} node-chip chain-btn chain-${chain}`, title, "aria-expanded": panel && typeof panel.getState === "function" && panel.getState().open ? "true" : "false", onclick, text: name });
+    const mark = chainMark(chain, "sm");
+    return H.el("button", { id, type: "button", class: `chip ${lv} node-chip chain-btn chain-${chain}`, title, "aria-expanded": panel && typeof panel.getState === "function" && panel.getState().open ? "true" : "false", onclick, ...(mark ? {} : { text: name }) }, mark, mark ? H.el("span", { text: name }) : null);
   };
 
   const SOL_ENDED_STATES = new Set(["settled", "refunded", "aborted", "lost", "done"]);
@@ -130,13 +153,22 @@
             ? {
                 state: n.eth.state,
                 production: n.eth.production && typeof n.eth.production === "object" ? { state: n.eth.production.state } : null,
+                profiles:
+                  n.eth.profiles && typeof n.eth.profiles === "object"
+                    ? Object.fromEntries(
+                        Object.keys(n.eth.profiles)
+                          .sort()
+                          .map((k) => [k, n.eth.profiles[k] && typeof n.eth.profiles[k] === "object" ? n.eth.profiles[k].state || null : null])
+                      )
+                    : null,
                 fee_stale: !!(n.eth.fee && n.eth.fee.stale),
                 fees_stale:
                   n.eth.fees && typeof n.eth.fees === "object"
-                    ? {
-                        production: !!(n.eth.fees.production && n.eth.fees.production.stale),
-                        sepolia: !!(n.eth.fees.sepolia && n.eth.fees.sepolia.stale),
-                      }
+                    ? Object.fromEntries(
+                        Object.keys(n.eth.fees)
+                          .sort()
+                          .map((k) => [k, !!(n.eth.fees[k] && n.eth.fees[k].stale)])
+                      )
                     : null,
               }
             : null,
@@ -164,6 +196,81 @@
   const errorText = (r) => (r.json && typeof r.json.error === "string" && r.json.error) || `HTTP ${r.status}`;
 
   // ------------------------------------------------------------------ the top bar
+  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+  const evmL2UiEnabled = () => !!(window.NoidRelease && window.NoidRelease.EVM_L2_UI_ENABLED === true);
+  const MAINNET_PROFILE_SET = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const isMainnetProf = (p) => typeof p === "string" && MAINNET_PROFILE_SET.has(p);
+  const EXTRA_EVM_MAINNET_KEYS = Object.freeze(["base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const EXTRA_EVM_TEST_KEYS = Object.freeze(["base-sepolia", "optimism-sepolia", "arbitrum-sepolia", "polygon-amoy", "bsc-testnet"]);
+  const EVM_PROFILE_CHAIN_KEY = Object.freeze({
+    production: "eth",
+    sepolia: "eth",
+    rehearsal: "eth",
+    base: "base",
+    "base-sepolia": "base",
+    optimism: "optimism",
+    "optimism-sepolia": "optimism",
+    arbitrum: "arbitrum",
+    "arbitrum-sepolia": "arbitrum",
+    polygon: "polygon",
+    "polygon-amoy": "polygon",
+    bsc: "bsc",
+    "bsc-testnet": "bsc",
+  });
+  const EXTRA_EVM_CHIP_LABEL = Object.freeze({
+    base: "Base",
+    "base-sepolia": "Base Sepolia",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism Sepolia",
+    arbitrum: "Arbitrum",
+    "arbitrum-sepolia": "Arbitrum Sepolia",
+    polygon: "Polygon",
+    "polygon-amoy": "Polygon Amoy",
+    bsc: "BSC",
+    "bsc-testnet": "BSC Testnet",
+  });
+  const CHAIN_NAME = Object.freeze({
+    noid: "Parano1d",
+    eth: "Ethereum",
+    base: "Base",
+    optimism: "Optimism",
+    arbitrum: "Arbitrum One",
+    polygon: "Polygon PoS",
+    bsc: "BNB Smart Chain",
+    sol: "Solana",
+  });
+  const CHAIN_PILL_LABEL = Object.freeze({
+    eth: "Ethereum",
+    base: "Base",
+    optimism: "Optimism",
+    arbitrum: "Arbitrum",
+    polygon: "Polygon",
+    bsc: "BSC",
+    sol: "Solana",
+  });
+  const EVM_PROFILE_BADGE = Object.freeze({
+    base: "Base",
+    "base-sepolia": "Base Sepolia",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism Sepolia",
+    arbitrum: "Arbitrum One",
+    "arbitrum-sepolia": "Arbitrum Sepolia",
+    polygon: "Polygon PoS",
+    "polygon-amoy": "Polygon Amoy",
+    bsc: "BNB Smart Chain",
+    "bsc-testnet": "BSC Testnet",
+  });
+  const isSolSwapItem = (s) => !!(s && (s._chain === "sol" || s.chain === "solana"));
+  const swapChainKey = (s) => {
+    if (isSolSwapItem(s)) return "sol";
+    if (s && typeof s.profile === "string" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_CHAIN_KEY, s.profile)) {
+      return EVM_PROFILE_CHAIN_KEY[s.profile];
+    }
+    if (s && ((s.give && s.give.coin === "pol") || (s.get && s.get.coin === "pol") || s.asset === "POL")) return "polygon";
+    if (s && ((s.give && s.give.coin === "bnb") || (s.get && s.get.coin === "bnb") || s.asset === "BNB")) return "bsc";
+    return "eth";
+  };
+
   /** What a menu item asks the program to open: its own window (never this page). */
   const OPEN_ITEMS = [
     ["recovery-code", "Recovery code"],
@@ -180,17 +287,46 @@
   function topBar(prog, ui, h) {
     const el = H.el;
     const nodes = nodeWords(prog && prog.node);
-    const ethActive = activeCount(prog && prog.swaps);
+    const rawSwaps = Array.isArray(prog && prog.swaps) ? prog.swaps : [];
+    const ethActive = activeCount(rawSwaps);
     const solActive = activeSolCount(prog && prog.sol_swaps);
     const n = ethActive + solActive;
-    // R6: Ethereum mainnet is a mode, not a danger: an inverted tag with words, so the difference never rests on colour alone. The NOID is real on every network, so a test network says it is the Ethereum side that is a test.
-    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: "Ethereum mainnet: real funds" }) : prog && prog.network === "test" ? (ethActive > 0 ? H.chip("quiet", "Ethereum test network") : null) : H.chip("danger", "Network not recognised");
+    const openMainnetSwaps = rawSwaps.filter((s) => s && s.network === "mainnet" && (s.active === true || !s.phase));
+    const hasL1MainnetOpen = openMainnetSwaps.some((s) => !s.profile || s.profile === "production");
+    const hasNonL1MainnetOpen = openMainnetSwaps.some((s) => typeof s.profile === "string" && s.profile !== "production" && MAINNET_PROFILE_SET.has(s.profile));
+    const mainnetTagText = hasNonL1MainnetOpen && !hasL1MainnetOpen ? "Mainnet: real funds" : "Ethereum mainnet: real funds";
+    const activeTestSwaps = rawSwaps.filter((s) => s && s.active === true && s.network !== "mainnet");
+    const hasL1TestActive = activeTestSwaps.some((s) => !s.profile || s.profile === "sepolia" || s.profile === "rehearsal");
+    const testNetChipText = activeTestSwaps.length > 0 && !hasL1TestActive ? "EVM test network" : "Ethereum test network";
+    // R6: Mainnet is a mode, not a danger: an inverted tag with words, so the difference never rests on colour alone. The NOID is real on every network, so a test network says it is the EVM side that is a test.
+    const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: mainnetTagText }) : prog && prog.network === "test" ? (ethActive > 0 ? H.chip("quiet", testNetChipText) : null) : H.chip("danger", "Network not recognised");
     const solMainnetActive = hasSolMainnetActive(prog);
     const solMainnetTag = solMainnetActive ? el("span", { class: "tag real", id: "pg-sol-mainnet-tag", text: "Solana mainnet: real funds" }) : null;
-    // on mainnet the one Ethereum chip carries the worse of the two reads (the program's own endpoints and the mainnet ones); only a session on a test network keeps the mainnet endpoints' chip, named for what it is
+    // on mainnet the one Ethereum chip carries the worse of the two reads (the program's own endpoints and the mainnet ones); only a session on a test network keeps the mainnet endpoints' chip, named for what it is.
+    // When a specific non-L1 EVM profile (Base, Optimism, Arbitrum, Polygon, BSC) is degraded while Ethereum L1 is healthy/idle, surface that specific chain chip instead of misblaming Ethereum.
     const RANK = { quiet: 0, ok: 1, attn: 2, danger: 3 };
     const onMainnet = !!(prog && prog.network === "mainnet");
-    const ethBarWords = onMainnet && nodes.mainnet && (RANK[nodes.mainnet.level] || 0) > (RANK[nodes.eth.level] || 0) ? nodes.mainnet : nodes.eth;
+    const degradedExtra = [];
+    for (const p of [...EXTRA_EVM_MAINNET_KEYS, ...EXTRA_EVM_TEST_KEYS]) {
+      const w = nodes.profiles && nodes.profiles[p];
+      if (w && w.state !== "idle" && (RANK[w.level] || 0) >= 2) {
+        degradedExtra.push({ profile: p, chain: EVM_PROFILE_CHAIN_KEY[p] || "eth", label: EXTRA_EVM_CHIP_LABEL[p] || p, words: w });
+      }
+    }
+    let ethBarWords = onMainnet && nodes.mainnet && (RANK[nodes.mainnet.level] || 0) > (RANK[nodes.eth.level] || 0) ? nodes.mainnet : nodes.eth;
+    if (degradedExtra.length > 0) {
+      const l1Reads = [];
+      for (const k of ["production", "sepolia", "rehearsal"]) {
+        const w = nodes.profiles && nodes.profiles[k];
+        if (w && w.state !== "idle") l1Reads.push(w);
+      }
+      if (nodes.mainnet && nodes.mainnet.state !== "idle" && !(nodes.profiles && nodes.profiles.production)) l1Reads.push(nodes.mainnet);
+      if (l1Reads.length > 0) {
+        ethBarWords = l1Reads.reduce((worst, cur) => ((RANK[cur.level] || 0) > (RANK[worst.level] || 0) ? cur : worst), l1Reads[0]);
+      } else {
+        ethBarWords = { state: "idle", word: ETH_WORDS.idle, level: "quiet" };
+      }
+    }
     const mainnetOnTest = !!(nodes.mainnet && !onMainnet);
     if (ui && ui.screen && ui.screen !== "list") {
       limitsOpen = false;
@@ -286,13 +422,25 @@
       bellSvg,
       el("span", { class: "sr-only", text: chimeMuted ? "Unmute chime" : "Mute chime" })
     );
+    const hasSwapOnChain = (ck) => rawSwaps.some((s) => !isSolSwapItem(s) && swapChainKey(s) === ck);
     return el(
       "div",
       { class: "wrap pg-bar-in" },
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
       el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen && !chainFilter ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
       el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
-      el("div", { class: "pg-status", "aria-label": "Network and nodes" }, net, solMainnetTag, barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }), barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }), mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet) : null, chainButton("pg-sol-toggle", "Solana", "sol", solTitle, () => { closePanels("sol"); const sp = solPanelApi(); if (sp && typeof sp.toggle === "function") sp.toggle(); else if (sp && typeof sp.open === "function") sp.open(); }, solPanel, nodes.solana.level), window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, window.NoidBtcPanel) : null),
+      el(
+        "div",
+        { class: "pg-status", "aria-label": "Network and nodes" },
+        net,
+        solMainnetTag,
+        barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }, "noid"),
+        barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }, "eth"),
+        ...degradedExtra.map((d) => barChip(d.label, d.words, hasSwapOnChain(d.chain) ? { chain: d.chain, onclick: showChain(d.chain) } : null, d.chain)),
+        mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet, null, "eth") : null,
+        chainButton("pg-sol-toggle", "Solana", "sol", solTitle, () => { closePanels("sol"); const sp = solPanelApi(); if (sp && typeof sp.toggle === "function") sp.toggle(); else if (sp && typeof sp.open === "function") sp.open(); }, solPanel, nodes.solana.level),
+        window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, window.NoidBtcPanel) : null
+      ),
       el("div", { class: "pg-tools" }, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), chimeBtn, menu)
     );
   }
@@ -311,26 +459,18 @@
   const amountOf = (half) => H.el("span", { class: `amt ${half.coin}` }, H.el("span", { class: "num", text: half.text }), H.el("span", { class: "tic", text: COIN_TIC[half.coin] || "ETH" }));
   // a swap that ended but still needs the person (a sweep that stopped) is not under the "Ended" divider: it stays with the swaps that need attention
   const isEnded = (s) => !s.active && !!s.phase && !s.needs_you;
-  const CHAIN_NAME = Object.freeze({ noid: "Parano1d", eth: "Ethereum", sol: "Solana" });
   const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", pol: "eth", bnb: "eth", usdt: "eth", usdc: "eth", sol: "sol" });
-  const EVM_PROFILE_BADGE = Object.freeze({
-    base: "Base",
-    "base-sepolia": "Base Sepolia",
-    optimism: "Optimism",
-    "optimism-sepolia": "Optimism Sepolia",
-    arbitrum: "Arbitrum One",
-    "arbitrum-sepolia": "Arbitrum Sepolia",
-    polygon: "Polygon PoS",
-    "polygon-amoy": "Polygon Amoy",
-    bsc: "BNB Smart Chain",
-    "bsc-testnet": "BSC Testnet",
-  });
-  const isSolSwapItem = (s) => !!(s && (s._chain === "sol" || s.chain === "solana"));
   /** True when the swap has a leg on that chain. A swap whose legs the page cannot read is never hidden by a filter. */
   const onChain = (s, chain) => {
     if (chain === "sol") return isSolSwapItem(s);
     if (isSolSwapItem(s)) return chain === "noid";
-    return !(validHalf(s.give) && validHalf(s.get)) || CHAIN_OF_COIN[s.give.coin] === chain || CHAIN_OF_COIN[s.get.coin] === chain;
+    if (chain === "noid") return !(validHalf(s.give) && validHalf(s.get)) || s.give.coin === "noid" || s.get.coin === "noid";
+    const key = swapChainKey(s);
+    if (chain === "eth") {
+      if (!(validHalf(s.give) && validHalf(s.get))) return key === "eth";
+      return key === "eth" && (CHAIN_OF_COIN[s.give.coin] === "eth" || CHAIN_OF_COIN[s.get.coin] === "eth");
+    }
+    return key === chain;
   };
 
   function normalizeSolEntry(s) {
@@ -390,8 +530,9 @@
     if (s.refused) chips.push(H.chip("warn", "Read only"));
     else if (isEnded(s)) chips.push(H.chip(s.phase === "done" || s.phase === "settled" ? "ok" : "quiet", "Ended"));
     const evmBadgeText = !isSol && typeof s.profile === "string" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_BADGE, s.profile) ? EVM_PROFILE_BADGE[s.profile] : "Ethereum";
-    const chainBadge = el("span", { class: `pg-chain-badge chain-${isSol ? "sol" : "eth"}`, text: isSol ? "Solana" : evmBadgeText });
-    const roleMeta = el("span", { class: "pg-row-sub" }, el("span", { class: "pg-role", text: roleWords(s.role, s.asset) }), chainBadge);
+    const rowChainKey = swapChainKey(s);
+    const chainBadge = el("span", { class: `pg-chain-badge chain-${rowChainKey}` }, chainMark(rowChainKey, "sm"), isSol ? "Solana" : evmBadgeText);
+    const roleMeta = el("span", { class: "pg-row-sub" }, el("span", { class: "pg-role", text: roleWords(s.role, s.asset, s.profile) }), chainBadge);
     // the label is also the swap's name for a screen reader: with the pair drawn (which is hidden from one) it stays as a word that only a screen reader sees
     const main = validHalf(s.give) && validHalf(s.get)
       ? el("span", { class: "pg-row-main" }, el("span", { class: "sr-only", text: s.label || "A swap" }), el("span", { class: "pg-pair", "aria-hidden": "true" }, glyph(s.give.coin), amountOf(s.give), ic("arrowR"), glyph(s.get.coin), amountOf(s.get)), roleMeta)
@@ -438,7 +579,7 @@
       row(
         "pg-ck-eth",
         nodes.eth.state === "ok",
-        "Ethereum connection",
+        "Ethereum / EVM connection",
         nodes.eth.state === "ok" ? "Connected." : `Not connected yet (${nodes.eth.word}). The connection is set in Settings.`,
         nodes.eth.state === "ok" ? null : el("button", { type: "button", class: "btn sm", id: "pg-ck-eth-fix", onclick: () => (guideGo ? guideGo("settings") : null) }, "Open Settings")
       ),
@@ -466,16 +607,37 @@
     const noid = nodes.noid;
     const li = (...kids) => el("li", {}, ...kids);
     const checklist = readyChecklist(prog, nodes, guideGo, h);
+    const hasMultiEvmGuide = evmL2UiEnabled() && Boolean(prog && prog.form && prog.form.profiles && EXTRA_EVM_MAINNET_KEYS.some((k) => Boolean(prog.form.profiles[k])));
     const steps = el(
       "ol",
       { id: "pg-guide-list" },
-        li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
-        li("An Ethereum wallet and its address. The ETH, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."),
-        li("Real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. If you sell NOID, a little ETH in your Ethereum wallet is enough: it pays one fee."),
-        li("If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees."),
-        li("The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."),
-        li("To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ETH, USDT, or USDC posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID copies a code from the board and pastes it into New swap."),
-        li("About an hour with both computers on and awake.")
+      li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
+      li(
+        hasMultiEvmGuide
+          ? "An EVM wallet (Ethereum, Base, Optimism, Arbitrum One, Polygon PoS, or BNB Smart Chain) and its 0x address. The ETH, POL, BNB, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."
+          : "An Ethereum wallet and its address. The ETH, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."
+      ),
+      li(
+        hasMultiEvmGuide
+          ? "Real ETH, POL, BNB, USDT, or USDC and real NOID (fixed caps per swap by network). Start small. If you sell NOID, a little native gas coin (ETH, POL, or BNB) in your wallet is enough: it pays one fee."
+          : "Real ETH, USDT, or USDC and real NOID, at most 1 ETH, 2,500 USDT/USDC, and 20,000 NOID per swap. Start small. If you sell NOID, a little ETH in your Ethereum wallet is enough: it pays one fee."
+      ),
+      li(
+        hasMultiEvmGuide
+          ? "If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, POL, BNB, USDT, or USDC: the amount to swap and a little native gas coin for two fees."
+          : "If you sell NOID: the NOID to swap and a little more for the fee, in the Parano1d wallet app. If you sell ETH, USDT, or USDC: the amount to swap and a little ETH for two fees."
+      ),
+      li(
+        hasMultiEvmGuide
+          ? "The amounts, agreed with the other person. The one who sells ETH, POL, BNB, USDT, or USDC makes the swap first and sends the other an invitation file."
+          : "The amounts, agreed with the other person. The one who sells ETH, USDT, or USDC makes the swap first and sends the other an invitation file."
+      ),
+      li(
+        `To find a partner: offers are posted and seen on the offers board, https://no1dswap.github.io/. Only the one who sells ${
+          hasMultiEvmGuide ? "ETH, POL, BNB, USDT, or USDC" : "ETH, USDT, or USDC"
+        } posts, with Post an offer on this page and then Post to the offers board on the swap card. The one who sells NOID copies a code from the board and pastes it into New swap.`
+      ),
+      li("About an hour with both computers on and awake.")
     );
     return el(
       "section",
@@ -556,17 +718,28 @@
         {
           id,
           type: "button",
-          class: "pg-chain-pill" + ((key === null ? chainFilter === null : chainFilter === key) ? " is-active" : ""),
+          class: "pg-chain-pill" + (key ? ` chain-${key}` : "") + ((key === null ? chainFilter === null : chainFilter === key) ? " is-active" : ""),
           dataset: { chainFilter: key || "all" },
           "aria-pressed": (key === null ? chainFilter === null : chainFilter === key) ? "true" : "false",
           onclick: () => {
             chainFilter = key;
             return h.go("list");
           },
-          text: label,
-        }
+        },
+        key ? chainMark(key, "sm") : null,
+        label
       );
-    const headerPills = el("div", { class: "pg-chain-pills", role: "group", "aria-label": "Filter swaps by chain" }, pill("pg-pill-all", null, "All"), pill("pg-pill-eth", "eth", "Ethereum"), pill("pg-pill-sol", "sol", "Solana"));
+    const extraChainsPresent = EXTRA_EVM_MAINNET_KEYS.filter(
+      (ck) => swaps.some((s) => !isSolSwapItem(s) && swapChainKey(s) === ck) || chainFilter === ck
+    );
+    const headerPills = el(
+      "div",
+      { class: "pg-chain-pills", role: "group", "aria-label": "Filter swaps by chain" },
+      pill("pg-pill-all", null, "All"),
+      pill("pg-pill-eth", "eth", "Ethereum"),
+      ...extraChainsPresent.map((ck) => pill(`pg-pill-${ck}`, ck, CHAIN_PILL_LABEL[ck] || CHAIN_NAME[ck])),
+      pill("pg-pill-sol", "sol", "Solana")
+    );
     root.appendChild(
       el(
         "div",
@@ -710,7 +883,7 @@
     const [w, f = ""] = text.split(".");
     return BigInt(w) * 10n ** BigInt(decimals) + BigInt(f.padEnd(decimals, "0") || "0");
   }
-  const STEP_WORDS = { approve: "the token approval", lock: "the lock", reveal: "the reveal", refund: "the refund", sweep: "the sweep", erc20Sweep: "the token sweep", ethSweep: "the ETH sweep" };
+  const STEP_WORDS = { approve: "the token approval", lock: "the lock", reveal: "the reveal", refund: "the refund", sweep: "the sweep", erc20Sweep: "the token sweep", ethSweep: "the gas-coin sweep" };
   const PROFILE_NETWORK_NAME = Object.freeze({
     production: "Ethereum",
     sepolia: "Ethereum",
@@ -746,13 +919,14 @@
     const tokenDec = Number.isInteger(prof.erc20_decimals) ? prof.erc20_decimals : 6;
     const fp = i.formProfile || {};
     const mainnet = prof.mainnet === true || i.profile === "production";
+    const isLegacyGas = prof.fee_model === "legacy_gas_price" || fp.fee_model === "legacy_gas_price" || i.profile === "bsc" || i.profile === "bsc-testnet";
     // an empty gas field: mainnet starts with its own cap; a test network's estimate uses the program's default cap and says so (the real send takes the node's own suggestion, which is far below it)
     const typedGas = typeof i.gas === "string" && i.gas ? i.gas : "";
     const defaultGas = !typedGas && !mainnet && typeof fp.estimate_cap_gwei === "string" ? fp.estimate_cap_gwei : "";
     const gasTxt = typedGas || (mainnet && typeof fp.fee_cap_gwei === "string" ? fp.fee_cap_gwei : "") || defaultGas;
     const capIsDefault = defaultGas !== "" && gasTxt === defaultGas;
-    let tipTxt = typeof i.tip === "string" ? i.tip : "";
-    if (!tipTxt && mainnet && typeof fp.tip_gwei === "string") {
+    let tipTxt = isLegacyGas ? "" : typeof i.tip === "string" ? i.tip : "";
+    if (!isLegacyGas && !tipTxt && mainnet && typeof fp.tip_gwei === "string") {
       const g = lf.gweiToWei(gasTxt);
       const t = lf.gweiToWei(fp.tip_gwei);
       if (g !== null && t !== null && g >= t) tipTxt = fp.tip_gwei;
@@ -848,9 +1022,21 @@
       // the arithmetic in words
       const stepLabel = (id) => (id === "ethSweep" ? `the ${nativeAsset} sweep` : STEP_WORDS[id] || id);
       const steps = (list) => list.map((s) => `${stepLabel(s.id)} (about ${gasText(s.gas)} gas)`).join(", ");
-      out.fees_fold.push(`Each step costs the gas it used on real swaps, times the price of a gas: ${netName}'s base fee now plus your tip, never more than your fee cap.`);
-      out.fees_fold.push(fresh ? `Base fee now: ${lf.weiToGwei(baseWei)} gwei (block ${fee.block === null ? "not known" : gasText(fee.block)}, read ${ageS} s ago).` : `${netName}'s base fee is not read yet, or the reading is more than two minutes old, so only the most the fees can come to is shown.`);
-      out.fees_fold.push(`Your tip: ${tipWei === null ? "none" : lf.weiToGwei(tipWei) + " gwei"}. ${capIsDefault ? `No fee cap is set; this estimate uses the default of ${capText} gwei.` : `Your fee cap: ${capText} gwei.`}`);
+      out.fees_fold.push(
+        isLegacyGas
+          ? `Each step costs the gas it used on real swaps, times ${netName}'s gas price, never more than your fee cap.`
+          : `Each step costs the gas it used on real swaps, times the price of a gas: ${netName}'s base fee now plus your tip, never more than your fee cap.`
+      );
+      out.fees_fold.push(
+        fresh
+          ? `${isLegacyGas ? "Gas price" : "Base fee"} now: ${lf.weiToGwei(baseWei)} gwei (block ${fee.block === null ? "not known" : gasText(fee.block)}, read ${ageS} s ago).`
+          : `${netName}'s ${isLegacyGas ? "gas price" : "base fee"} is not read yet, or the reading is more than two minutes old, so only the most the fees can come to is shown.`
+      );
+      out.fees_fold.push(
+        isLegacyGas
+          ? `${netName} uses a legacy gas price (no priority tip). ${capIsDefault ? `No fee cap is set; this estimate uses the default of ${capText} gwei.` : `Your fee cap: ${capText} gwei.`}`
+          : `Your tip: ${tipWei === null ? "none" : lf.weiToGwei(tipWei) + " gwei"}. ${capIsDefault ? `No fee cap is set; this estimate uses the default of ${capText} gwei.` : `Your fee cap: ${capText} gwei.`}`
+      );
       out.fees_fold.push(`If the swap completes you send: ${steps(happy.eth_steps)}.`);
       out.fees_fold.push(`If it stops you send: ${steps(f.stopped.eth_steps)}.`);
       out.fees_fold.push("The sweep sends what is left of the swap's key to your own address. It is counted at the fee cap, because the part of the cap it does not use stays in the swap's key.");
@@ -869,8 +1055,6 @@
   // ------------------------------------------------------------------ the new-swap form
   /** The networks the form offers: Ethereum mainnet first (real funds, with caps per swap), then the two test networks. */
   /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): a new swap starts on mainnet and the test-network choice is not shown; the practice swap is how people try things. A page without the flag shows it. */
-  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true);
-  const evmL2UiEnabled = () => !!(window.NoidRelease && window.NoidRelease.EVM_L2_UI_ENABLED === true);
   const NEW_PROFILES = [["production", "Ethereum mainnet (ETH, USDT, USDC)"], ["sepolia", "Sepolia (Ethereum test network)"], ["rehearsal", "Rehearsal (local test chain)"]];
   const MULTI_EVM_MAINNET_PROFILES = [
     ["base", "Base (ETH, USDC)"],
@@ -886,8 +1070,6 @@
     ["polygon-amoy", "Polygon Amoy (test network)"],
     ["bsc-testnet", "BSC Testnet (test network)"],
   ];
-  const MAINNET_PROFILE_SET = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
-  const isMainnetProf = (p) => typeof p === "string" && MAINNET_PROFILE_SET.has(p);
   const ASSET_LABELS = Object.freeze({ ETH: "ETH (native Ether)", POL: "POL (native Polygon)", BNB: "BNB (native BNB)", USDT: "USDT (Tether ERC-20)", USDC: "USDC (Circle ERC-20)" });
   const ERC20_UNDEPLOYED_MSG = "ERC-20 mainnet HTLC is not yet deployed";
   const PIN_HINT = "The program's own contract on this network. Change it only if you and the other person agreed on another one; the program checks the contract's code before any lock.";
@@ -898,16 +1080,21 @@
   const OFFER_STEPS = ["Fill in the offer and press Prepare the offer.", "Your swap opens with Post to the offers board at the top. Confirm there to post it."];
   const OFFER_END = "Every value is checked by the program before anything is made. Preparing the offer posts nothing and sends nothing to any chain; coins move only after someone takes your offer, you approve and you deposit.";
   const CONTRACT_NOTE = "This contract is not the program's own for this network. Use it only if you agreed on it with the other person.";
-  const ETH_MAINNET_HINT = "Enter your Ethereum mainnet address. The one saved in Settings was used on a test network, or its network is not known.";
-  const ETH_PAYOUT_HINT = {
-    alice: "The ETH you get is sent here at the end, with anything left over. Use your own wallet, not an exchange deposit address.",
-    bob: "What is left of this swap's ETH is sent here at the end. Use your own wallet, not an exchange deposit address.",
+  const ethMainnetHintFor = (profileName) => {
+    const tagNet = PROFILE_TAG_NAME[profileName] || "Ethereum mainnet";
+    return `Enter your ${tagNet} address. The one saved in Settings was used on a test network, or its network is not known.`;
   };
-  const ethPayoutHintFor = (role, asset) => {
-    if (!isErc20Asset(asset)) return ETH_PAYOUT_HINT[role] || ETH_PAYOUT_HINT.alice;
+  const ethPayoutHintFor = (role, asset, nativeAsset = "ETH") => {
+    const native = nativeAsset || "ETH";
+    if (!isErc20Asset(asset)) {
+      const coin = asset || native;
+      return role === "bob"
+        ? `What is left of this swap's ${coin} is sent here at the end. Use your own wallet, not an exchange deposit address.`
+        : `The ${coin} you get is sent here at the end, with anything left over. Use your own wallet, not an exchange deposit address.`;
+    }
     return role === "bob"
-      ? `Any refunded ${asset} and leftover ETH gas are sent here at the end. Use your own wallet, not an exchange deposit address.`
-      : `The ${asset} you get and any leftover ETH gas are sent here at the end. Use your own wallet, not an exchange deposit address.`;
+      ? `Any refunded ${asset} and leftover ${native} gas are sent here at the end. Use your own wallet, not an exchange deposit address.`
+      : `The ${asset} you get and any leftover ${native} gas are sent here at the end. Use your own wallet, not an exchange deposit address.`;
   };
   // what the Ethereum block says under its figure, by the network chosen
   const PROFILE_ON = {
@@ -990,21 +1177,22 @@
     const sameAddr = (a, b) => a.toLowerCase() === b.toLowerCase();
     const prefillBobNoid = (r) => (r === "alice" ? "" : str(S.bob_noid) || str(S.noid_payout));
 
-    const role = reg("role", field(F, "role", "Your side", selectInput(F, "role", [["alice", "I sell NOID and get ETH"], ["bob", "I sell ETH and get NOID"]], "alice"), "Pick the side you are on. It cannot be changed once the swap is made."));
+    const role = reg("role", field(F, "role", "Your side", selectInput(F, "role", [["alice", `I sell NOID and get ${curAsset}`], ["bob", `I sell ${curAsset} and get NOID`]], "alice"), "Pick the side you are on. It cannot be changed once the swap is made."));
+    const initNetName = PROFILE_NETWORK_NAME[DEFAULT_PROFILE] || "Ethereum";
     const ethAsset = hasAssetChoice
       ? reg(
           "eth_asset",
           field(
             F,
             "eth_asset",
-            "Ethereum asset",
+            `${initNetName} asset`,
             selectInput(
               F,
               "eth_asset",
               formAssets.map((a) => [a, ASSET_LABELS[a] || a]),
-              "ETH"
+              curAsset
             ),
-            "Choose ETH, USDT (Tether ERC-20), or USDC (Circle ERC-20) on Ethereum."
+            `Choose ${formAssets.map((a) => ASSET_LABELS[a] || a).join(", ")} on ${initNetName}.`
           )
         )
       : null;
@@ -1054,16 +1242,16 @@
       nameAmount(f, coin);
     };
     amountBlock(noid, "noid", chainNoid);
-    amountBlock(eth, "eth", chainEth);
+    amountBlock(eth, curAsset.toLowerCase(), chainEth);
     const bobNoid = reg("bob_noid", field(F, "bob_noid", BOB_NOID_LABEL.alice, textInput(F, "bob_noid", "", "o1…"), "Where the NOID goes when the swap completes.", "code"));
-    const bobEth = reg("bob_eth", field(F, "bob_eth", "Other person's Ethereum address", textInput(F, "bob_eth", "", "0x…"), "The address the other person's program shows after it makes their key for this swap.", "code"));
+    const bobEth = reg("bob_eth", field(F, "bob_eth", `Other person's ${initNetName} address`, textInput(F, "bob_eth", "", "0x…"), "The address the other person's program shows after it makes their key for this swap.", "code"));
     const noidPay = reg("noid_payout", field(F, "noid_payout", "Your Parano1d address for what is left", textInput(F, "noid_payout", S.noid_payout, "o1…"), "If the swap does not go through, your NOID comes back to this address.", "code"));
     // R23-1: on mainnet the saved address fills the field only when it was used on mainnet (a settings file with no network noted means "not known": never filled in)
     const ethSaved = str(S.eth_payout);
     const ethSavedUsable = (p) => ethSaved !== "" && (!isMainnetProf(p) || isMainnetProf(S.eth_payout_profile));
     const initEth = ethSavedUsable(DEFAULT_PROFILE) ? ethSaved : "";
-    const ethPay = reg("eth_payout", field(F, "eth_payout", "Your Ethereum address", textInput(F, "eth_payout", initEth, "0x…"), ETH_PAYOUT_HINT.alice, "code"));
-    const ethMainnetHint = el("p", { class: "hist new", id: "ns-eth_payout-mainnet-hint", role: "status", hidden: true, text: ETH_MAINNET_HINT });
+    const ethPay = reg("eth_payout", field(F, "eth_payout", `Your ${initNetName} address`, textInput(F, "eth_payout", initEth, "0x…"), ethPayoutHintFor("alice", curAsset, nativeAssetOfProfile(DEFAULT_PROFILE)), "code"));
+    const ethMainnetHint = el("p", { class: "hist new", id: "ns-eth_payout-mainnet-hint", role: "status", hidden: true, text: ethMainnetHintFor(DEFAULT_PROFILE) });
     ethPay.box.appendChild(ethMainnetHint);
     ethPay.control.setAttribute("aria-describedby", `${ethPay.control.getAttribute("aria-describedby") || ""} ns-eth_payout-mainnet-hint`.trim());
     let ethFilled = initEth; // what the program last put in the field: a value that differs from it was typed (or pasted) by the person and stays
@@ -1120,6 +1308,76 @@
     let mainnetTag = null; // set below
     if (!lastPin) optional.open = true; // no contract of our own on this network: the person has to see the field
 
+    const isLegacyGasProfile = (pName) => (profiles[pName] && profiles[pName].fee_model === "legacy_gas_price") || pName === "bsc" || pName === "bsc-testnet";
+    const setPlaceholder = (ctl, ph) => {
+      ctl.placeholder = ph;
+      if (typeof ctl.setAttribute === "function") ctl.setAttribute("placeholder", ph);
+    };
+    const syncProfileFields = () => {
+      const pName = profile.control.value;
+      const fp = profiles[pName] || null;
+      const netName = PROFILE_NETWORK_NAME[pName] || "Ethereum";
+      const nativeAsset = nativeAssetOfProfile(pName);
+      const isMain = isMainnetProf(pName);
+      const legacy = isLegacyGasProfile(pName);
+      const capDefault =
+        (fp && typeof fp.fee_cap_gwei === "string" && fp.fee_cap_gwei) ||
+        (fp && typeof fp.estimate_cap_gwei === "string" && fp.estimate_cap_gwei) ||
+        (pName === "polygon" || pName === "polygon-amoy" ? "100" : legacy ? "5" : isMain ? "1" : "20");
+      const tipDefault = legacy
+        ? null
+        : (fp && typeof fp.tip_gwei === "string" && fp.tip_gwei) ||
+          (pName === "polygon" || pName === "polygon-amoy" ? "30" : isMain ? "0.05" : "0.01");
+
+      if (bobEth.label) bobEth.label.textContent = `Other person's ${netName} address`;
+      if (ethPay.label) ethPay.label.textContent = `Your ${netName} address`;
+      if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(role.control.value, curAsset, nativeAsset);
+      ethMainnetHint.textContent = ethMainnetHintFor(pName);
+      if (contract.label) contract.label.textContent = `${netName} contract`;
+      if (optBlock.hint) optBlock.hint.textContent = `Optional. The first ${netName} block the tool scans for this swap's contract events; empty lets the tool pick a recent one. Never a block after the lock.`;
+      if (ethAsset) {
+        if (ethAsset.label) ethAsset.label.textContent = `${netName} asset`;
+        const avail = pName === "production" || pName === "sepolia" || pName === "rehearsal" ? formAssets : availableAssetsOfProfile(pName);
+        if (ethAsset.hint) ethAsset.hint.textContent = `Choose ${avail.map((a) => ASSET_LABELS[a] || a).join(", ")} on ${netName}.`;
+        const curOpts = [...(ethAsset.control.children || [])].map((o) => (o.attrs && o.attrs.value) || o.value);
+        if (curOpts.join("|") !== avail.join("|")) {
+          while (ethAsset.control.firstChild) ethAsset.control.removeChild(ethAsset.control.firstChild);
+          for (const a of avail) ethAsset.control.appendChild(el("option", { value: a, selected: a === curAsset ? true : null }, ASSET_LABELS[a] || a));
+        }
+        if (avail.includes(curAsset)) ethAsset.control.value = curAsset;
+      }
+
+      if (gas.label) gas.label.textContent = `${netName} gas price, gwei`;
+      setPlaceholder(gas.control, capDefault);
+      if (gas.hint) {
+        if (legacy) {
+          gas.hint.textContent = isMain
+            ? `On ${netName} mainnet this is the legacy gas price (paid in ${nativeAsset}, no priority tip): empty uses ${capDefault} gwei.`
+            : `Optional on ${netName} test network. Legacy gas price paid in ${nativeAsset} (no priority tip): empty uses ${capDefault} gwei.`;
+        } else {
+          gas.hint.textContent = isMain
+            ? `On ${netName} mainnet this is the fee cap, the most you will pay per gas (in ${nativeAsset}): empty uses ${capDefault} gwei.`
+            : `Optional on the test networks. On ${netName} mainnet this is the fee cap, the most you will pay per gas (in ${nativeAsset}): empty uses ${capDefault} gwei.`;
+        }
+      }
+
+      if (tip.label) tip.label.textContent = `${netName} tip, gwei`;
+      if (legacy) {
+        tip.control.value = "";
+        tip.err.textContent = "";
+        if (typeof tip.control.removeAttribute === "function") tip.control.removeAttribute("aria-invalid");
+        tip.box.hidden = true;
+        if (typeof tip.box.setAttribute === "function") tip.box.setAttribute("hidden", "");
+      } else {
+        tip.box.hidden = false;
+        if (typeof tip.box.removeAttribute === "function") tip.box.removeAttribute("hidden");
+        const tipPh = tipDefault || "0.01";
+        setPlaceholder(tip.control, tipPh);
+        if (tip.hint) {
+          tip.hint.textContent = `Optional, needs the gas price above and not above it. A lock cannot be replaced, so give it a generous tip. On ${netName} mainnet empty uses ${tipPh} gwei.`;
+        }
+      }
+    };
     const syncContractNote = () => {
       const pin = pinOf(profile.control.value, curAsset);
       const c = val(contract.control);
@@ -1159,13 +1417,15 @@
     };
     // the saved Ethereum address follows the network until the person types in the field
     const syncEthPayout = (fill = true) => {
-      const usable = ethSavedUsable(profile.control.value);
+      const pName = profile.control.value;
+      const usable = ethSavedUsable(pName);
       if (fill && val(ethPay.control) === ethFilled) {
         ethFilled = usable ? ethSaved : "";
         ethPay.control.value = ethFilled;
       }
       const cur = val(ethPay.control);
-      ethMainnetHint.hidden = !(isMainnetProf(profile.control.value) && ethSaved !== "" && !usable && (cur === "" || sameAddr(cur, ethSaved)));
+      ethMainnetHint.textContent = ethMainnetHintFor(pName);
+      ethMainnetHint.hidden = !(isMainnetProf(pName) && ethSaved !== "" && !usable && (cur === "" || sameAddr(cur, ethSaved)));
     };
     const syncRoleOptionLabels = () => {
       const opts = role.control.children || [];
@@ -1185,11 +1445,11 @@
       if (!opts.keepInvToken) invToken = null;
       if (ethAsset && ethAsset.control.value !== curAsset) ethAsset.control.value = curAsset;
       const coin = curAsset === "ETH" ? "eth" : curAsset.toLowerCase();
-      eth.box.className = `field amt amt-${coin === "pol" || coin === "bnb" ? "eth" : coin}`;
+      eth.box.className = `field amt amt-${coin}`;
       amountBlock(eth, coin, chainEth, isErc20Asset(curAsset) ? tokenNote : null);
       eth.control.dataset.decimals = isErc20Asset(curAsset) ? String(erc20DecimalsOfProfile(pName)) : "18";
       syncRoleOptionLabels();
-      if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(role.control.value, curAsset);
+      if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(role.control.value, curAsset, native);
       if (!opts.keepContract) {
         const pin = pinOf(pName, curAsset);
         const c = val(contract.control);
@@ -1222,16 +1482,18 @@
       nameAmount(eth, curAsset === "ETH" ? "eth" : curAsset.toLowerCase());
       if (root) root.classList.toggle("is-bob", r === "bob");
       bobNoid.label.textContent = BOB_NOID_LABEL[r] || BOB_NOID_LABEL.alice;
-      if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(r, curAsset);
+      if (ethPay.hint) ethPay.hint.textContent = ethPayoutHintFor(r, curAsset, nativeAssetOfProfile(profile.control.value));
     };
     /** A network change replaces an empty or old-pin contract by the new pin (none: empties it and opens the optional settings). */
     const onNetwork = () => {
       const pName = profile.control.value;
       const avail = availableAssetsOfProfile(pName);
       const native = nativeAssetOfProfile(pName);
+      syncProfileFields();
       if (hasExtraMainnets) syncEvmTiles();
       if (!avail.includes(curAsset)) {
         applyAsset(native);
+        syncProfileFields();
         syncEthPayout();
         return;
       }
@@ -1261,15 +1523,17 @@
       bobTyped = false;
       version.control.value = "1";
       profile.control.value = DEFAULT_PROFILE;
-      curAsset = "ETH";
+      const defNative = nativeAssetOfProfile(DEFAULT_PROFILE);
+      curAsset = defNative;
       invToken = null;
-      if (ethAsset) ethAsset.control.value = "ETH";
-      contract.control.value = pinOf(DEFAULT_PROFILE, "ETH");
-      lastPin = pinOf(DEFAULT_PROFILE, "ETH");
+      if (ethAsset) ethAsset.control.value = defNative;
+      contract.control.value = pinOf(DEFAULT_PROFILE, defNative);
+      lastPin = pinOf(DEFAULT_PROFILE, defNative);
       invNote.hidden = true;
       invNote.textContent = "";
       invCodeInput.value = "";
-      applyAsset("ETH", { keepContract: true });
+      syncProfileFields();
+      applyAsset(defNative, { keepContract: true });
       syncEthPayout();
       refreshAll();
     };
@@ -1299,6 +1563,7 @@
     }
     applyRole("alice");
     bobNoid.control.value = prefillBobNoid("alice");
+    syncProfileFields();
     syncEthPayout(false);
     // "Post an offer" is its own screen on the same checked form: the side is fixed to Bob (the side picker is not shown, so it cannot be turned into an ordinary swap by accident)
     if (offerMode) {
@@ -1351,8 +1616,10 @@
       version.control.value = f.contract_version === "2" ? "2" : "1";
       const invAsset = isErc20Asset(f.eth_asset) ? f.eth_asset : nativeAssetOfProfile(targetProf);
       invToken = isErc20Asset(invAsset) && typeof f.eth_token === "string" && f.eth_token ? f.eth_token : null;
+      syncProfileFields();
       if (hasExtraMainnets) syncEvmTiles();
       applyAsset(invAsset, { keepContract: true, keepInvToken: true });
+      syncProfileFields();
       noid.control.value = str(f.noid_amount);
       eth.control.value = isErc20Asset(invAsset) ? str(f.token_amount) : str(f.eth_amount);
       contract.control.value = str(f.contract);
@@ -1460,7 +1727,9 @@
         single_node_ok: !!single.checked,
       };
       if (!bob) f.bob_eth = val(bobEth.control);
-      for (const [k, c] of [["deploy_block", optBlock], ["hc_lead", hcLead], ["gas_price_gwei", gas], ["priority_fee_gwei", tip]]) if (val(c.control)) f[k] = val(c.control);
+      const optPairs = [["deploy_block", optBlock], ["hc_lead", hcLead], ["gas_price_gwei", gas]];
+      if (!isLegacyGasProfile(profile.control.value)) optPairs.push(["priority_fee_gwei", tip]);
+      for (const [k, c] of optPairs) if (val(c.control)) f[k] = val(c.control);
       return { fields: f, remember: !!remember.checked };
     };
     const go = H.el("button", { type: "button", class: "btn primary", id: "ns-go", disabled: !H.state.token ? true : null }, offerMode ? "Prepare the offer" : "Make the swap");
@@ -1653,7 +1922,7 @@
     };
     warnsBox.appendChild(loudBox);
     warnsBox.appendChild(capBox);
-    mainnetTag = el("span", { class: "tag real", id: "ns-mainnet-tag", hidden: true, text: "Ethereum mainnet: real ETH and real NOID" });
+    mainnetTag = el("span", { class: "tag real", id: "ns-mainnet-tag", hidden: true, text: `${PROFILE_TAG_NAME[DEFAULT_PROFILE] || "Ethereum mainnet"}: real ${curAsset} and real NOID` });
     const limitsFold = window.NoidLimits ? el("details", { class: "newswap-opt", id: "ns-limits", hidden: true }, el("summary", { text: "Limits and risks" }), window.NoidLimits.card(el, limitsFacts(prog, curAsset, profile.control.value), { level: 3 })) : null;
     syncLimitsCard = () => {
       if (!limitsFold || !window.NoidLimits) return;
@@ -1772,7 +2041,7 @@
         "button",
         {
           type: "button",
-          class: `ns-tile ${coin === "pol" || coin === "bnb" ? "eth" : coin}`,
+          class: `ns-tile ${coin}`,
           "aria-pressed": "false",
           onclick: async () => {
             if (chain === "eth") {
@@ -1784,7 +2053,7 @@
             }
           },
         },
-        glyph(coin === "pol" || coin === "bnb" ? "eth" : coin),
+        glyph(coin),
         el("span", { class: "ns-tile-t", text: asset }),
         el("span", { class: "ns-tile-s", text: chain === "eth" ? chainLabel || "on Ethereum" : "on Solana" })
       );
@@ -1856,8 +2125,9 @@
     { path: ["rpc_timeout_s"], label: "Seconds to wait for a node", kind: "int" },
     { group: "Your addresses", line: "They fill the form of a new swap.", one: true },
     T(["noid_payout"], "Your Parano1d address (when you sell NOID: what is left comes back here)", "", { nullable: true }),
-    T(["eth_payout"], "Your Ethereum address (the ETH, USDT, or USDC you get, or what is left, goes here)", "", { nullable: true }),
-    T(["bob_noid"], "Your Parano1d address for the NOID you buy (when you sell ETH, USDT, or USDC)", "", { nullable: true }),
+    T(["eth_payout"], "Your Ethereum address (the ETH, USDT, or USDC you get, or what is left, goes here)", "", { nullable: true, multiLabel: "Your EVM address (the ETH, POL, BNB, USDT, or USDC you get, or what is left, goes here)" }),
+    T(["bob_noid"], "Your Parano1d address for the NOID you buy (when you sell ETH, USDT, or USDC)", "", { nullable: true, multiLabel: "Your Parano1d address for the NOID you buy (when you sell ETH, POL, BNB, USDT, or USDC)" }),
+    T(["sol_payout"], "Default Solana payout address", "Optional Base58 Solana address used when receiving SOL or USDC.", { nullable: true, optional: true }),
     { group: "Updates", line: "The program never installs anything by itself." },
     { path: ["update_check"], label: "Check for a new version", kind: "select", options: [["ask", "Ask me"], ["daily", "Once a day"], ["off", "Never"]] },
     // the closed fold "Advanced": the test networks and the offer board
@@ -1917,6 +2187,7 @@
     const grid = el("div", { class: "form-grid" });
     let sect = null;
     const sections = [];
+    const hasMultiEvmSettings = evmL2UiEnabled() && Boolean(S.eth && EXTRA_EVM_MAINNET_KEYS.some((k) => Boolean(S.eth[k])));
     const activeSpecs = evmL2UiEnabled() ? [...SETTINGS_FIELDS, ...MULTI_EVM_SETTINGS_FIELDS] : SETTINGS_FIELDS;
     for (const spec of activeSpecs) {
       if (spec.group) {
@@ -1932,7 +2203,8 @@
       else if (spec.kind === "lines") control = el("textarea", { id: `${F}-${key}`, name: key, rows: 3, autocomplete: "off", spellcheck: "false", value: Array.isArray(cur) ? cur.join("\n") : "" });
       else control = textInput(F, key, cur);
       if (spec.kind === "lines" && Array.isArray(cur)) control.value = cur.join("\n");
-      const f = field(F, key, spec.label, control, spec.hint, spec.kind === "check" ? "check" : "");
+      const fieldLabel = hasMultiEvmSettings && spec.multiLabel ? spec.multiLabel : spec.label;
+      const f = field(F, key, fieldLabel, control, spec.hint, spec.kind === "check" ? "check" : "");
       for (const k of [spec.path.join("."), key, spec.path.length === 1 ? spec.path[0] : null]) if (k) by[k] = f;
       ctl.push({ spec, control, f, advanced: sect.advanced === true, multichain: sect.multichain === true });
       sect.grid.appendChild(f.box);
@@ -1959,7 +2231,7 @@
           if (spec.kind === "int") v = t === "" ? (spec.nullable ? null : "") : /^\d+$/.test(t) ? Number(t) : t;
           else v = t === "" ? (spec.nullable ? null : "") : t;
         }
-        if (spec.multichain && getPath(S, spec.path) === undefined && v === null) continue;
+        if ((spec.multichain || spec.optional) && getPath(S, spec.path) === undefined && v === null) continue;
         setPath(out, spec.path, v);
       }
       if (alertOff.checked) out.alert_url = null;
@@ -2045,7 +2317,7 @@
       { class: "deposit-details fact-fold", id: "pg-restore-nodes" },
       el("summary", { text: "Parano1d node addresses on this computer (optional)" }),
       el("p", { class: "plain dim", text: "Leave blank to use the node address stored in the backup. Set it here if this computer runs its Parano1d node on another port or address." }),
-      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On Ethereum mainnet, if you sell ETH, USDT or USDC, your node must be a local address (http://127.0.0.1:...).").box,
+      field("restore", "noid_rpc", "Parano1d node address", rpc1, "On mainnet, if you sell ETH, POL, BNB, USDT, USDC, or SOL, your node must be a local address (http://127.0.0.1:...).").box,
       field("restore", "noid_rpc2", "Second Parano1d node (optional)", rpc2, "Leave blank if you use one node.").box
     );
 

@@ -31,6 +31,7 @@ const { createRunJsonSource, readSlot } = require("./settingsource");
 const { createToolHasher } = require("./toolhash");
 const { PROFILES, PROGRAM_PROFILES, MAINNET_PROFILES, PRODUCTION_FEE_DEFAULTS, feeDefaultsFor, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, NATIVE_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor, nativeAssetOf, erc20DecimalsOf } = require("./swapform");
 const { ENDED_PHASES, ALL_SPENDS } = require("./gate");
+const { chainCopyOf } = require("./phases");
 const needtext = require("./needtext");
 const launchfacts = require("./launchfacts");
 const { readRun } = require("./runfolder");
@@ -553,7 +554,7 @@ class SwapSet {
 
   /** Facts of one swap: role, settings, swap file, phase, active, in_contract, needs_you, until. Never throws. */
   facts(swap) {
-    const f = { swap: swap.id, network: null, role: null, settings: null, asset: null, token: null, issuer: null, quote_amount: null, label: "", give: null, get: null, phase: null, active: false, in_contract: false, needs_you: false, needs_own: false, late_claim: false, ended: false, unstarted: false, until_unix: null, until_text: null, refused: swap.refused || null, created_at: swap.createdAt || 0 };
+    const f = { swap: swap.id, network: null, profile: null, role: null, settings: null, asset: null, token: null, token_decimals: null, issuer: null, quote_amount: null, label: "", give: null, get: null, phase: null, active: false, in_contract: false, needs_you: false, needs_own: false, late_claim: false, ended: false, unstarted: false, until_unix: null, until_text: null, refused: swap.refused || null, created_at: swap.createdAt || 0 };
     if (!swap.runner) {
       f.label = "A folder this program did not open";
       return f;
@@ -562,16 +563,19 @@ class SwapSet {
       const l = swap.settingsSource.load();
       const s = l.ok ? l.settings : null;
       f.settings = s;
+      f.profile = s ? s.profile : null;
       f.network = s ? (MAINNET_PROFILES.has(s.profile) ? "mainnet" : "test") : null;
       f.role = s ? s.role : swap.slot ? swap.slot.role : null;
       if (s) {
         const isErc20 = s.v === 2 || isErc20Asset(s.eth_asset);
         const asset = isErc20 ? s.eth_asset : nativeAssetOf(s.profile);
-        const quote = isErc20 ? intToDecimal(s.eth_token_amount, erc20DecimalsOf(s.profile)) : weiToDec(s.amount_wei);
+        const tokenDecimals = isErc20 ? erc20DecimalsOf(s.profile) : null;
+        const quote = isErc20 ? intToDecimal(s.eth_token_amount, tokenDecimals) : weiToDec(s.amount_wei);
         const quoteCoin = asset.toLowerCase();
         const spec = assetSpecFor(s.profile, asset);
         f.asset = asset;
         f.token = isErc20 ? s.eth_token : null;
+        f.token_decimals = tokenDecimals;
         f.issuer = spec ? spec.issuer : asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
         f.quote_amount = quote;
         const noid = microToDec(s.amount_micronoid);
@@ -637,8 +641,8 @@ class SwapSet {
 
   summary(swap) {
     const f = this.facts(swap);
-    const erc20 = isErc20Asset(f.asset) ? { asset: f.asset, token: f.token, issuer: f.issuer, quote_amount: f.quote_amount } : {};
-    return { swap: f.swap, network: f.network, role: f.role, ...erc20, label: f.label, give: f.give, get: f.get, phase: f.phase, active: f.active, in_contract: f.in_contract, needs_you: f.needs_you, until_text: f.until_text, refused: f.refused, created_at: f.created_at, unstarted: f.unstarted };
+    const erc20 = isErc20Asset(f.asset) ? { token: f.token, token_decimals: f.token_decimals, issuer: f.issuer, quote_amount: f.quote_amount } : {};
+    return { swap: f.swap, network: f.network, profile: f.profile, role: f.role, asset: f.asset, ...erc20, label: f.label, give: f.give, get: f.get, phase: f.phase, active: f.active, in_contract: f.in_contract, needs_you: f.needs_you, until_text: f.until_text, refused: f.refused, created_at: f.created_at, unstarted: f.unstarted };
   }
 
   list() {
@@ -652,11 +656,14 @@ class SwapSet {
       if (!f.settings || (f.role !== "alice" && f.role !== "bob")) continue;
       const isErc20 = isErc20Asset(f.asset);
       const coins = isErc20
-        ? { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: null, asset: f.asset, token: f.token, token_amount: f.role === "bob" ? f.settings.eth_token_amount : null }
-        : { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: f.role === "bob" ? f.settings.amount_wei : null };
+        ? { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: null, asset: f.asset, token: f.token, token_decimals: f.token_decimals, token_amount: f.role === "bob" ? f.settings.eth_token_amount : null }
+        : { noid_micronoid: f.role === "alice" ? f.settings.amount_micronoid : null, eth_wei: f.role === "bob" ? f.settings.amount_wei : null, asset: f.asset };
       out.push({
         swap_id: swap.id,
+        profile: f.profile,
         role: f.role,
+        asset: f.asset,
+        ...(isErc20 ? { token_decimals: f.token_decimals } : {}),
         phase: f.phase,
         active: f.active,
         in_contract: f.in_contract,
@@ -1280,10 +1287,12 @@ class SwapSet {
       if (isErc20 && !PINNED_ERC20_CONTRACT[profile]) errors.contract = ERC20_MAINNET_UNDEPLOYED_MSG;
       else if (!isErc20 && !PINNED_CONTRACT[profile]) errors.contract = NATIVE_MAINNET_UNDEPLOYED_MSG;
     }
-    // Ethereum mainnet: version 1 only, the two-node rule (no single-node switch); run.json's schema holds the same rules (and the caps), these give the form field-level words
+    const chainCopy = chainCopyOf(profile);
+    const netName = profile === "production" ? "Ethereum mainnet" : `${chainCopy.chainName} mainnet`;
+    // Mainnet: version 1 only, the two-node rule (no single-node switch); run.json's schema holds the same rules (and the caps), these give the form field-level words
     if (mainnet && !errors.profile) {
-      if (raw.contract_version !== undefined && String(raw.contract_version).trim() !== "1") errors.contract_version = "1 only on Ethereum mainnet";
-      if (raw.single_node_ok === true) errors.single_node_ok = "not on Ethereum mainnet: it has two nodes of its own";
+      if (raw.contract_version !== undefined && String(raw.contract_version).trim() !== "1") errors.contract_version = `1 only on ${netName}`;
+      if (raw.single_node_ok === true) errors.single_node_ok = `not on ${netName}: it has two nodes of its own`;
     }
     let cv = raw.contract_version;
     if (typeof cv === "string") cv = cv.trim() === "1" ? 1 : cv.trim() === "2" ? 2 : cv;
@@ -1293,7 +1302,11 @@ class SwapSet {
     const noid = need("noid_amount");
     if (noid !== null) {
       if (!NOID_DEC.test(noid) || decimalToInt(noid, 6) === 0n) errors.noid_amount = "a decimal amount of NOID, more than zero, at most 6 decimals";
-      else micro = decimalToInt(noid, 6).toString();
+      else {
+        const microVal = decimalToInt(noid, 6);
+        if (profSpec && microVal > profSpec.max_noid_micro) errors.noid_amount = `over the cap of the ${profile} profile (micro-NOID)`;
+        else micro = microVal.toString();
+      }
     }
     let wei = null;
     let tokenUnits = null;
@@ -1341,20 +1354,25 @@ class SwapSet {
       if (str("token_amount")) errors.token_amount = "only used for USDT or USDC swaps";
       const eth = need("eth_amount");
       if (eth !== null) {
-        if (!ETH_DEC.test(eth) || decimalToInt(eth, 18) === 0n) errors.eth_amount = "a decimal amount of ETH, more than zero, at most 18 decimals";
-        else wei = decimalToInt(eth, 18).toString();
+        if (!ETH_DEC.test(eth) || decimalToInt(eth, 18) === 0n) errors.eth_amount = `a decimal amount of ${ethAsset}, more than zero, at most 18 decimals`;
+        else {
+          const weiVal = decimalToInt(eth, 18);
+          if (profSpec && weiVal > profSpec.max_eth_wei) errors.eth_amount = `over the cap of the ${profile} profile (wei)`;
+          else wei = weiVal.toString();
+        }
       }
     }
     const contract = need("contract");
     if (contract !== null && !errors.contract && ethAddressProblem(contract)) errors.contract = ethAddressProblem(contract);
     if (isErc20 && contract !== null && !errors.contract) {
       const nativePin = profile && PINNED_CONTRACT[profile];
+      const nativeCoin = profile ? nativeAssetOf(profile) : "ETH";
       if (ethToken && contract.toLowerCase() === ethToken.toLowerCase()) errors.contract = "contract cannot equal the ERC-20 token address";
-      else if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = "ERC-20 swap cannot target the native-ETH HTLC contract";
+      else if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = `ERC-20 swap cannot target the native-${nativeCoin} HTLC contract`;
       else if (mainnet && PINNED_ERC20_CONTRACT[profile] && contract.toLowerCase() !== PINNED_ERC20_CONTRACT[profile].toLowerCase()) {
         errors.contract = "must be the pinned mainnet ERC-20 HTLC contract";
       }
-    } else if (!isErc20 && contract !== null && !errors.contract && mainnet && profile !== "production") {
+    } else if (!isErc20 && contract !== null && !errors.contract && mainnet) {
       const nativePin = profile && PINNED_CONTRACT[profile];
       if (!nativePin) errors.contract = NATIVE_MAINNET_UNDEPLOYED_MSG;
       else if (contract.toLowerCase() !== nativePin.toLowerCase()) errors.contract = "must be the pinned mainnet HTLC contract";
@@ -1375,7 +1393,7 @@ class SwapSet {
       bobNoid = need("bob_noid");
       const p = str("noid_payout");
       noidPayout = p === null || p === "" ? null : p;
-      if (str("bob_eth")) errors.bob_eth = "Bob's Ethereum address is the swap key the program makes for him";
+      if (str("bob_eth")) errors.bob_eth = `Bob's ${chainCopy.chainName} address is the swap key the program makes for him`;
     }
     if (bobNoid !== null && noidAddressProblem(bobNoid)) errors.bob_noid = noidAddressProblem(bobNoid);
     if (noidPayout !== null && noidAddressProblem(noidPayout)) errors.noid_payout = noidAddressProblem(noidPayout);
@@ -1421,7 +1439,6 @@ class SwapSet {
         if (decimalToInt(gas, 9) >= decimalToInt(feeDef.priority_fee_gwei, 9)) tip = feeDef.priority_fee_gwei;
       }
     }
-    const netName = profile === "production" ? "Ethereum mainnet" : `${profile} mainnet`;
     if (mainnet && gas !== null && !errors.gas_price_gwei && decimalToInt(gas, 9) > maxCapGwei * 10n ** 9n) errors.gas_price_gwei = "at most " + maxCapGwei + " gwei for a new swap on " + netName + ": it is only the most you allow per gas";
     if (mainnet && isLegacyGas && tip !== null && !errors.priority_fee_gwei) errors.priority_fee_gwei = "not used on legacy-gas networks";
     if (mainnet && !isLegacyGas && tip !== null && gas !== null && !errors.priority_fee_gwei && !errors.gas_price_gwei) {

@@ -544,8 +544,8 @@ test("3. Orderbook fixes cognitive inversion, removes duplicate Close, upgrades 
   // Taker-perspective tabs with clear subtext
   const tabs = root.querySelectorAll(".ob-tab");
   assert.equal(tabs.length, 3);
-  assert.match(squash(textOf(tabs[1])), /Sell NOID 1 Swap your NOID for ETH \/ USDC \/ SOL/);
-  assert.match(squash(textOf(tabs[2])), /Buy NOID 1 Swap ETH \/ USDC \/ SOL for NOID/);
+  assert.match(squash(textOf(tabs[1])), /Sell NOID 1 Swap your NOID for ETH \/ POL \/ BNB \/ USDC \/ USDT \/ SOL/);
+  assert.match(squash(textOf(tabs[2])), /Buy NOID 1 Swap ETH \/ POL \/ BNB \/ USDC \/ USDT \/ SOL for NOID/);
 
   // L-1: Summary strip uses taker-perspective labels and side-table header classes match row badges
   const summaryText = squash(textOf(root.querySelector(".ob-summary")));

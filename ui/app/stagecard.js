@@ -35,12 +35,123 @@
   // engine's own caution notes ("fail closed", "stale": a step that is not offered yet) and the warnings about a single node are in Details only.
   const LOOK_ATTN = /^(tick-stale|stale-|second-|noid-disagree|noid-instance-disagree|eth-lag|eth-head-old|noid-head-old|file-behind-chain|event-)/;
 
+  const CHAIN_BY_ID = Object.freeze({
+    1: "production",
+    11155111: "sepolia",
+    8453: "base",
+    84532: "base-sepolia",
+    10: "optimism",
+    11155420: "optimism-sepolia",
+    42161: "arbitrum",
+    421614: "arbitrum-sepolia",
+    137: "polygon",
+    80002: "polygon-amoy",
+    56: "bsc",
+    97: "bsc-testnet",
+  });
+  const PROFILE_CHAIN_NAME = Object.freeze({
+    production: "Ethereum",
+    sepolia: "Ethereum",
+    rehearsal: "Ethereum",
+    base: "Base",
+    "base-sepolia": "Base",
+    optimism: "Optimism",
+    "optimism-sepolia": "Optimism",
+    arbitrum: "Arbitrum One",
+    "arbitrum-sepolia": "Arbitrum One",
+    polygon: "Polygon PoS",
+    "polygon-amoy": "Polygon PoS",
+    bsc: "BNB Smart Chain",
+    "bsc-testnet": "BNB Smart Chain",
+  });
   const trimFrac = (s) => (String(s).includes(".") ? String(s).replace(/0+$/, "").replace(/\.$/, "") : String(s));
   const isErc20Asset = (a) => a === "USDT" || a === "USDC";
-  const issuerOf = (a) => (a === "USDT" ? "Tether" : a === "USDC" ? "Circle" : null);
+  const isKnownQuote = (a) => a === "USDT" || a === "USDC" || a === "POL" || a === "BNB" || a === "SOL";
+  const isBscCtx = (profile, chainId) => profile === "bsc" || profile === "bsc-testnet" || Number(chainId) === 56 || Number(chainId) === 97;
+  const isPolygonCtx = (profile, chainId) => profile === "polygon" || profile === "polygon-amoy" || Number(chainId) === 137 || Number(chainId) === 80002;
+  const issuerOf = (a, profile, chainId) => {
+    if (a === "USDT" || a === "USDC") {
+      if (isBscCtx(profile, chainId)) return "Binance-Peg";
+      return a === "USDT" ? "Tether" : "Circle";
+    }
+    return null;
+  };
   const coinClassOf = (tic) => {
-    const u = String(tic || "").toUpperCase();
-    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : "eth";
+    const u = String(tic || "").trim().toUpperCase();
+    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : u === "POL" ? "pol" : u === "BNB" ? "bnb" : u === "SOL" ? "sol" : "eth";
+  };
+  const chainIdOf = (payload, view) => {
+    const Ac = A();
+    if (Ac && Ac.launch && typeof Ac.launch.swapChainIdOf === "function") return Ac.launch.swapChainIdOf(payload, view);
+    const cands = [view && view.header && view.header.eth && view.header.eth.chain_id, payload && payload.terms && payload.terms.eth && payload.terms.eth.chain_id];
+    for (const c of cands) {
+      const n = Number(c);
+      if (c !== null && c !== undefined && c !== "" && Number.isInteger(n) && n > 0) return n;
+    }
+    return null;
+  };
+  const profileOf = (payload, view) => {
+    const Ac = A();
+    if (Ac && Ac.launch && typeof Ac.launch.swapProfileOf === "function") return Ac.launch.swapProfileOf(payload, view);
+    const cands = [payload && payload.program && payload.program.launch && payload.program.launch.profile, view && view.header && view.header.profile, payload && payload.terms && payload.terms.profile, payload && payload.program && payload.program.profile];
+    for (const c of cands) {
+      if (typeof c === "string") {
+        const p = c.trim().toLowerCase();
+        if (p && Object.prototype.hasOwnProperty.call(PROFILE_CHAIN_NAME, p)) return p;
+      }
+    }
+    const cid = chainIdOf(payload, view);
+    return cid !== null && Object.prototype.hasOwnProperty.call(CHAIN_BY_ID, cid) ? CHAIN_BY_ID[cid] : null;
+  };
+  const chainNameOf = (payload, view) => {
+    const Ac = A();
+    if (Ac && Ac.launch && typeof Ac.launch.swapChainNameOf === "function") return Ac.launch.swapChainNameOf(payload, view);
+    const p = profileOf(payload, view);
+    return (p && PROFILE_CHAIN_NAME[p]) || "Ethereum";
+  };
+  const nativeCoinOf = (payload, view) => {
+    const Ac = A();
+    if (Ac && Ac.launch && typeof Ac.launch.nativeCoinOf === "function") return Ac.launch.nativeCoinOf(payload, view);
+    const p = profileOf(payload, view);
+    const cid = chainIdOf(payload, view);
+    if (isPolygonCtx(p, cid)) return "POL";
+    if (isBscCtx(p, cid)) return "BNB";
+    return "ETH";
+  };
+  const tokenDecimalsOf = (payload, view, tokenObj) => {
+    const Ac = A();
+    if (Ac && Ac.launch && typeof Ac.launch.tokenDecimalsOf === "function") return Ac.launch.tokenDecimalsOf(payload, view, tokenObj);
+    const okDec = (v) => {
+      const n = Number(v);
+      return v !== null && v !== undefined && v !== "" && Number.isInteger(n) && n >= 0 && n <= 18 ? n : null;
+    };
+    const fromTok = tokenObj ? okDec(tokenObj.decimals ?? tokenObj.token_decimals) : null;
+    if (fromTok !== null) return fromTok;
+    const fromTerms = okDec(payload && payload.terms && payload.terms.eth && payload.terms.eth.token_decimals);
+    if (fromTerms !== null) return fromTerms;
+    if (view && view.header && isErc20Asset(view.header.asset)) {
+      const fromHdr = okDec(view.header.token_decimals);
+      if (fromHdr !== null) return fromHdr;
+    }
+    return isBscCtx(profileOf(payload, view), chainIdOf(payload, view)) ? 18 : 6;
+  };
+  const finalityWaitOf = (payload, view) => {
+    const p = profileOf(payload, view);
+    if (!p || p === "production" || p === "sepolia" || p === "rehearsal") return "usually 15 to 20 minutes";
+    const lf = LF();
+    const sec = lf && lf.PROFILES && lf.PROFILES[p] && Number.isFinite(lf.PROFILES[p].eth_finality_s) ? lf.PROFILES[p].eth_finality_s : null;
+    if (sec !== null) return `usually about ${Math.max(1, Math.round(sec / 60))} minutes`;
+    return isPolygonCtx(p, null) || isBscCtx(p, null) ? "usually about 5 minutes" : "usually about 24 minutes";
+  };
+  const finalityApproxOf = (payload, view) => {
+    const Ac = A();
+    if (Ac && Ac.launch && typeof Ac.launch.finalityApproxOf === "function") return Ac.launch.finalityApproxOf(payload, view);
+    const p = profileOf(payload, view);
+    if (!p || p === "production" || p === "sepolia" || p === "rehearsal") return "about 19 minutes";
+    const lf = LF();
+    const sec = lf && lf.PROFILES && lf.PROFILES[p] && Number.isFinite(lf.PROFILES[p].eth_finality_s) ? lf.PROFILES[p].eth_finality_s : null;
+    if (sec !== null) return `about ${Math.max(1, Math.round(sec / 60))} minutes`;
+    return isPolygonCtx(p, null) || isBscCtx(p, null) ? "about 5 minutes" : "about 24 minutes";
   };
   const assetOf = (payload, view) => {
     const Ac = A();
@@ -48,9 +159,9 @@
     const cand = [payload && payload.terms && payload.terms.eth && payload.terms.eth.asset, payload && payload.program && payload.program.asset, view && view.asset, view && view.header && view.header.asset];
     for (const c of cand) {
       const u = typeof c === "string" ? c.trim().toUpperCase() : "";
-      if (u === "USDT" || u === "USDC") return u;
+      if (isKnownQuote(u)) return u;
     }
-    return "ETH";
+    return nativeCoinOf(payload, view);
   };
   const noidOf = (micro) => {
     try {
@@ -59,10 +170,10 @@
       return null;
     }
   };
-  const ethOf = (wei) => {
+  const ethOf = (wei, coin = "ETH") => {
     try {
       const t = wei === null || wei === undefined ? null : V().ethText(wei);
-      return t === null ? null : `${trimFrac(t)} ETH`;
+      return t === null ? null : `${trimFrac(t)} ${coin}`;
     } catch {
       return null;
     }
@@ -77,7 +188,7 @@
     }
   };
 
-  /** The two amounts of the swap as words ("5 NOID", "0.001 ETH", "25 USDT"): from the view when there is one, else from the terms of the payload. */
+  /** The two amounts of the swap as words ("5 NOID", "0.001 ETH", "25 USDT", "5 POL", "0.1 BNB"): from the view when there is one, else from the terms of the payload. */
   function amounts(payload, view) {
     const t = (payload && payload.terms) || {};
     const h = view && view.header;
@@ -86,9 +197,11 @@
     let quote;
     if (isErc20Asset(asset)) {
       const q = (h && h.quote_amount) || (payload && payload.program && payload.program.quote_amount);
-      quote = q ? `${trimFrac(q)} ${asset}` : tokenOf(t.eth && t.eth.token_amount, asset, (t.eth && t.eth.token_decimals) || 6);
+      quote = q ? `${trimFrac(q)} ${asset}` : tokenOf(t.eth && t.eth.token_amount, asset, tokenDecimalsOf(payload, view));
     } else {
-      quote = h && h.amount_eth ? `${trimFrac(h.amount_eth)} ETH` : ethOf(t.eth && t.eth.amount_wei);
+      const tic = asset === "POL" || asset === "BNB" || asset === "SOL" ? asset : "ETH";
+      const q = (h && (h.amount_eth || h.quote_amount)) || (payload && payload.program && payload.program.quote_amount);
+      quote = q ? `${trimFrac(q)} ${tic}` : ethOf(t.eth && t.eth.amount_wei, tic);
     }
     return { noid, eth: quote, quote, asset };
   }
@@ -98,12 +211,19 @@
     const out = { noid: null, eth: null, quote: null, asset: "ETH" };
     const st = H && H.state;
     const s = st && st.program && Array.isArray(st.program.swaps) ? st.program.swaps.find((x) => x && x.swap === st.swap) : null;
-    if (s && isErc20Asset(s.asset)) out.asset = s.asset;
+    if (s && typeof s.asset === "string") {
+      const u = s.asset.trim().toUpperCase();
+      if (isKnownQuote(u) || u === "ETH") out.asset = u;
+    } else if (s && typeof s.profile === "string") {
+      if (isPolygonCtx(s.profile, s.chain_id)) out.asset = "POL";
+      else if (isBscCtx(s.profile, s.chain_id)) out.asset = "BNB";
+    }
     for (const h of s ? [s.give, s.get] : []) {
       if (!h || typeof h.text !== "string" || !/^[0-9][0-9.]*$/.test(h.text)) continue;
-      if (h.coin === "noid") out.noid = `${trimFrac(h.text)} NOID`;
-      else if (h.coin === "eth" || h.coin === "usdt" || h.coin === "usdc") {
-        const tic = h.coin === "usdt" ? "USDT" : h.coin === "usdc" ? "USDC" : "ETH";
+      const c = typeof h.coin === "string" ? h.coin.trim().toLowerCase() : "";
+      if (c === "noid") out.noid = `${trimFrac(h.text)} NOID`;
+      else if (c === "eth" || c === "usdt" || c === "usdc" || c === "pol" || c === "bnb" || c === "sol") {
+        const tic = c.toUpperCase();
         out.eth = `${trimFrac(h.text)} ${tic}`;
         out.quote = out.eth;
         out.asset = tic;
@@ -220,6 +340,8 @@
     const amt = amounts(payload, view);
     const asset = amt.asset || "ETH";
     const isErc20 = isErc20Asset(asset);
+    const nativeCoin = nativeCoinOf(payload, view);
+    const chainName = chainNameOf(payload, view);
     m.asset = asset;
     const funded = role === "alice" && Ac.card.fundingRecorded(a);
     const own = payload.program && typeof payload.program.own_noid === "string" && payload.program.own_noid ? payload.program.own_noid : null;
@@ -308,7 +430,7 @@
     };
 
     // a swap that ended before it started but whose wallet or key holds coins, or whose wallet cannot be read, is never shown as quietly ended: it needs a look, with the way back
-    if (unst && unst.holds !== "nothing") unplaced.push(unstartedHeldWords(unst, role, Ac, asset));
+    if (unst && unst.holds !== "nothing") unplaced.push(unstartedHeldWords(unst, role, Ac, asset, payload, view));
     if (unplaced.length) look(...unplaced);
     else if (unst) placeUnstarted();
     else if (pre && !payloadHasSwapFile(payload, role, Ac)) placeSetup();
@@ -347,7 +469,7 @@
           m.forceOpen = true;
           return null;
         }
-        set("setup", "Setting up this swap", `${role === "alice" ? "Making this swap's own wallet." : "Making this swap's own Ethereum key."} Nothing is sent.${f.make.waiting ? ` Waiting: ${f.make.waiting}.` : ""}`);
+        set("setup", "Setting up this swap", `${role === "alice" ? "Making this swap's own wallet." : `Making this swap's own ${chainName} key.`} Nothing is sent.${f.make.waiting ? ` Waiting: ${f.make.waiting}.` : ""}`);
         return null;
       }
       if (role === "alice") {
@@ -392,33 +514,33 @@
               if (!tokenSwept) {
                 m.sweepPending = true;
                 const sent = !!(st && st.sweep_sent);
-                set("settled", "Swap settled", sent ? `${amt.quote || `Your ${asset}`} is in this swap's own key. Sweeping ${asset} to your own address first (before leftover ETH gas).` : `${amt.quote || `Your ${asset}`} is in this swap's own key. The program sweeps ${asset} first, then leftover ETH gas, to your own address`);
-                if (!sent && w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: "your Ethereum address" };
+                set("settled", "Swap settled", sent ? `${amt.quote || `Your ${asset}`} is in this swap's own key. Sweeping ${asset} to your own address first (before leftover ${nativeCoin} gas).` : `${amt.quote || `Your ${asset}`} is in this swap's own key. The program sweeps ${asset} first, then leftover ${nativeCoin} gas, to your own address`);
+                if (!sent && w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: `your ${chainName} address` };
                 else if (!sent) m.status += ".";
                 return finishTerminal();
               }
               if (!ethSwept) {
                 m.sweepPending = true;
                 const sent = !!(st && st.sweep_sent);
-                set("settled", "Swap settled", sent ? `Your ${asset} was sent. Sweeping leftover ETH gas to your own address now.` : `Your ${asset} was sent. The program is sweeping leftover ETH gas to your own address`);
-                if (!sent && w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: "your Ethereum address" };
+                set("settled", "Swap settled", sent ? `Your ${asset} was sent. Sweeping leftover ${nativeCoin} gas to your own address now.` : `Your ${asset} was sent. The program is sweeping leftover ${nativeCoin} gas to your own address`);
+                if (!sent && w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: `your ${chainName} address` };
                 else if (!sent) m.status += ".";
                 return finishTerminal();
               }
               set("done", "Swap complete", `${amt.quote || `Your ${asset}`} was sent to ${w && w.eth_payout ? "" : "your own address."}`.trim());
-              if (w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: "your Ethereum address" };
+              if (w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: `your ${chainName} address` };
             } else {
               const sweptOwn = !!(swept.eth_alice || (st && st.sweep_done));
               if (!sweptOwn) {
                 m.sweepPending = true;
                 const sent = !!(st && st.sweep_sent);
-                set("settled", "Swap settled", sent ? `${amt.eth || "Your ETH"} is in this swap's own key. Sending to your own address now.` : `${amt.eth || "Your ETH"} is in this swap's own key. The program is sending it to your own address`);
-                if (!sent && w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: "your Ethereum address" };
+                set("settled", "Swap settled", sent ? `${amt.eth || `Your ${asset}`} is in this swap's own key. Sending to your own address now.` : `${amt.eth || `Your ${asset}`} is in this swap's own key. The program is sending it to your own address`);
+                if (!sent && w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: `your ${chainName} address` };
                 else if (!sent) m.status += ".";
                 return finishTerminal();
               }
-              set("done", "Swap complete", `${amt.eth || "Your ETH"} was sent to ${w && w.eth_payout ? "" : "your own address."}`.trim());
-              if (w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: "your Ethereum address" };
+              set("done", "Swap complete", `${amt.eth || `Your ${asset}`} was sent to ${w && w.eth_payout ? "" : "your own address."}`.trim());
+              if (w && w.eth_payout) m.statusAddr = { addr: w.eth_payout, label: `your ${chainName} address` };
             }
           } else {
             set("done", "Swap complete", `${amt.noid || "Your NOID"} was sent to ${own ? "" : "your Parano1d address."}`.trim());
@@ -435,7 +557,7 @@
           const coins = view.coins_at_contract && view.coins_at_contract.instances ? view.coins_at_contract.instances.length : 0;
           const lockOpen = role === "bob" && openEthLock(payload, role);
           if (lockOpen) {
-            look(`Your ${asset} may still be locked on Ethereum: the engine ended this swap file. Read its reason and the contract in Details.`);
+            look(`Your ${asset} may still be locked on ${chainName}: the engine ended this swap file. Read its reason and the contract in Details.`);
             return null;
           }
           const reason = view.action && view.action.reason ? ` The engine says: ${view.action.reason}` : "";
@@ -480,12 +602,12 @@
           else set("swap", "Waiting for the other person's funding", "Deposit received. Nothing of yours is locked yet.");
           return null;
         }
-        const words = Ac.card.depositWords(a, role);
+        const words = Ac.card.depositWords(a, role, payload);
         // the step waits only for this deposit when Bob's funding is final, or Alice's funding window is running: say so, with the engine's own words about the time or the margin
         const E = window.NoidEngineText;
         const lbSay = lb ? ` The engine says: ${plainEngine(lb.text)}` : "";
-        let say = role === "alice" ? "The program starts as soon as both deposits are seen." : isErc20 ? `Your lock goes out once the other person's funding is final and both your ${asset} and ETH gas deposits are seen.` : "Your lock goes out once the other person's funding is final and your deposit is seen.";
-        if (role === "bob" && id === "funding_final") say = isErc20 ? `The other person's funding is final: your lock waits only for your ${asset} and ETH gas deposits.${lbSay}` : `The other person's funding is final: your lock waits only for your deposit.${lbSay}`;
+        let say = role === "alice" ? "The program starts as soon as both deposits are seen." : isErc20 ? `Your lock goes out once the other person's funding is final and both your ${asset} and ${nativeCoin} gas deposits are seen.` : "Your lock goes out once the other person's funding is final and your deposit is seen.";
+        if (role === "bob" && id === "funding_final") say = isErc20 ? `The other person's funding is final: your lock waits only for your ${asset} and ${nativeCoin} gas deposits.${lbSay}` : `The other person's funding is final: your lock waits only for your deposit.${lbSay}`;
         else if (role === "alice" && lb && E && typeof E.fundingBlocksLeft === "function" && E.fundingBlocksLeft(lb.text) !== null && E.fundingBlocksLeft(lb.text) >= 0) say = `The funding waits only for this deposit.${lbSay}`;
         set("deposit", words ? `Deposit ${words}` : "Wait before you deposit", say, { kind: "deposit" });
         return null;
@@ -518,25 +640,25 @@
         else if (id === "funding_final") {
           // R4: the clock time is the deadline's row plus 20 blocks (19 for finality, 1 for the sweep), at the nominal 30 s a block
           const back = NT() ? NT().aliceBack(view, now) : null;
-          const waitBobLock = isErc20 ? `Waiting for the other person to lock their ${asset}` : "Waiting for the other person to lock their ETH";
+          const waitBobLock = asset === "ETH" ? "Waiting for the other person to lock their ETH" : `Waiting for the other person to lock their ${asset}`;
           if (back && !back.passed) {
             set("swap", waitBobLock, `If the other person does not lock: your NOID is back by about ${A().card.hhmm(back.unix)}.`);
             m.timesNote = "alice";
           } else set("swap", waitBobLock, "If the other person does not lock: your NOID comes back after the deadline.");
-        } else if (id === "lock_seen") set("swap", "The other person's lock is seen", "Waiting until Ethereum finalizes it, usually 15 to 20 minutes. Revealing earlier would be a risk.");
+        } else if (id === "lock_seen") set("swap", "The other person's lock is seen", `Waiting until ${chainName} finalizes it, ${finalityWaitOf(payload, view)}. Revealing earlier would be a risk.`);
         else if (id === "lock_final") {
           const late = timePassed(id);
           if (late) return look(late);
           const t = rowTime(view, "reveal_start_by", now) || rowTime(view, "reveal_cutoff", now);
-          set("swap", isErc20 ? `The other person locked. Collecting your ${asset}` : "The other person locked. Collecting your ETH", `The program reveals the secret on Ethereum${t && !t.passed ? " before " + about(t) : ""}.`);
+          set("swap", asset === "ETH" ? "The other person locked. Collecting your ETH" : `The other person locked. Collecting your ${asset}`, `The program reveals the secret on ${chainName}${t && !t.passed ? " before " + about(t) : ""}.`);
         } else if (id === "reveal_submitted") set("swap", "Your reveal was sent", "Waiting for it to be mined.");
-        else set("swap", "Your reveal is mined", "Waiting until Ethereum finalizes it.");
+        else set("swap", "Your reveal is mined", `Waiting until ${chainName} finalizes it.`);
         return null;
       }
       if (id === "lock_submitted") set("swap", "Your lock is being sent", "Waiting for it to be mined. It is never sent twice.");
       else if (id === "locked") {
         const t = rowTime(view, "t_reveal", now);
-        const yourLocked = isErc20 ? `Your ${asset} is locked` : "Your ETH is locked";
+        const yourLocked = asset === "ETH" ? "Your ETH is locked" : `Your ${asset} is locked`;
         if (t && t.passed) set("swap", yourLocked, `Your ${asset} can be refunded now. The program does it when the engine says so.`);
         else {
           // R4: Alice's last moment to take the asset plus Ethereum's finality and one more minute (the profile's own figure), as a clock time
@@ -657,6 +779,9 @@
   function doneFacts(a, role, amt, swept, own, payload) {
     const asset = amt.asset || "ETH";
     const isErc20 = isErc20Asset(asset);
+    const nativeCoin = nativeCoinOf(payload, null);
+    const chainName = chainNameOf(payload, null);
+    const profile = profileOf(payload, null);
     const G = AMOUNT_RE.exec(String((role === "alice" ? amt.noid : amt.eth) || ""));
     const T = AMOUNT_RE.exec(String((role === "alice" ? amt.eth : amt.noid) || ""));
     if (!G || !T) return null;
@@ -667,31 +792,31 @@
     const lp = Ac.launch && Ac.launch.launchOf ? Ac.launch.launchOf(payload) : null;
     const st = prg && prg.settlement && typeof prg.settlement === "object" ? prg.settlement : null;
     const aliceOwnReached = isErc20 ? !!(swept.token_alice || (st && st.token_sweep_done)) : !!(swept.eth_alice || (st && st.sweep_done));
-    const on = role === "alice" ? ["for the other person, on Parano1d", aliceOwnReached ? "sent to your own Ethereum address" : "in this swap's own Ethereum key"] : ["paid to the other person on Ethereum", own ? "sent to your own Parano1d address" : "on Parano1d"];
+    const on = role === "alice" ? ["for the other person, on Parano1d", aliceOwnReached ? `sent to your own ${chainName} address` : `in this swap's own ${chainName} key`] : [`paid to the other person on ${chainName}`, own ? "sent to your own Parano1d address" : "on Parano1d"];
     // R7: the rate, the total fees, the time (from lib/settlement.js, read-only facts; a row with no data is not made)
-    const rp = lp && L ? L.rateParts(lp.rate) : null;
+    const rp = lp && L ? L.rateParts(lp.rate, profile) : null;
     if (rp) rows.push({ label: "Rate", value: rp.join("; ") });
     if (st && st.fees && Ac.launch) {
       const e = Ac.launch.ethTxt(st.fees.eth_wei);
       const n = Ac.launch.noidTxt(st.fees.noid_micro);
       const sh = typeof st.fees.share_bp === "number" && L ? L.pct(st.fees.share_bp) : null;
-      if (e !== null && n !== null) rows.push({ label: "Network fees, total", value: `${e} ETH and ${n} NOID${sh ? ` (${sh} % of what you swapped)` : ""}` });
+      if (e !== null && n !== null) rows.push({ label: "Network fees, total", value: `${e} ${nativeCoin} and ${n} NOID${sh ? ` (${sh} % of what you swapped)` : ""}` });
     } else if (st && !st.receipts_failed && st.receipts_pending > 0) rows.push({ label: "Network fees, total", value: "still reading one receipt" });
     if (st && Number.isFinite(st.time_min) && st.time_min > 0) rows.push({ label: "Time", value: `${st.time_min} min from your first deposit step to settled` });
     const tsw = isErc20 ? tokenSweepOf(a, role) : null;
     if (tsw) {
-      const sent = tokenOf(tsw.amount, asset, 6);
-      const tfee = tsw.feeWei ? ethOf(tsw.feeWei) : null;
+      const sent = tokenOf(tsw.amount, asset, tokenDecimalsOf(payload, null));
+      const tfee = tsw.feeWei ? ethOf(tsw.feeWei, nativeCoin) : null;
       if (sent) rows.push({ label: role === "alice" ? `${asset} reached your address` : `Left over ${asset}, sent to you`, value: tsw.payout ? `${sent} to ${H.short(tsw.payout)}` : sent });
       if (tfee) rows.push({ label: `Network fee of the ${asset} transfer`, value: tfee });
     }
     const sw = ethSweepOf(a, role);
     if (sw) {
-      const left = ethOf(sw.valueWei);
-      const fee = sw.feeWei ? ethOf(sw.feeWei) : null;
-      // Alice's native ETH sweep carries the swap's own ETH with the rest of her key; for ERC-20 swaps (and for Bob) the ETH sweep carries only leftover gas
+      const left = ethOf(sw.valueWei, nativeCoin);
+      const fee = sw.feeWei ? ethOf(sw.feeWei, nativeCoin) : null;
+      // Alice's native sweep carries the swap's own native coin with the rest of her key; for ERC-20 swaps (and for Bob) the native sweep carries only leftover gas
       if (left) rows.push({ label: role === "alice" && !isErc20 ? "Reached your address" : "Left over, sent to you", value: sw.payout ? `${left} to ${H.short(sw.payout)}` : left });
-      if (fee) rows.push({ label: tsw ? "Network fee of the ETH transfer" : "Network fee of that transfer", value: fee });
+      if (fee) rows.push({ label: tsw ? `Network fee of the ${nativeCoin} transfer` : "Network fee of that transfer", value: fee });
     }
     // Alice's NOID wallet sweep, from the report lines the step printed (the amount that went to her address and the fee of that transfer)
     const ns = role === "alice" ? noidSweepOf(a) : null;
@@ -701,12 +826,12 @@
       if (left) rows.push({ label: sw ? "Left over NOID, sent to you (confirming)" : "Left over, sent to you (confirming)", value: ns.payout ? `${left} to ${H.short(ns.payout)}` : left });
       if (fee) rows.push({ label: sw ? "Network fee of the NOID transfer" : "Network fee of that transfer", value: fee });
     }
-    // Bob's leftover ETH is swept by the program after the swap: until its marker exists (or ERC-20 dust is confirmed) the row says so (the amount is not known)
-    if (role === "bob" && !swept.eth_bob && !sw && !(isErc20 && st && st.eth_sweep_dust)) rows.push({ label: "Left over ETH, sending to you (confirming)", value: "to your own Ethereum address" });
-    // what the sweep could not send (too small to pay its own fee), from a wallet status read after the sweep (or confirmed ERC-20 ETH dust)
+    // Bob's leftover gas is swept by the program after the swap: until its marker exists (or ERC-20 dust is confirmed) the row says so (the amount is not known)
+    if (role === "bob" && !swept.eth_bob && !sw && !(isErc20 && st && st.eth_sweep_dust)) rows.push({ label: `Left over ${nativeCoin}, sending to you (confirming)`, value: `to your own ${chainName} address` });
+    // what the sweep could not send (too small to pay its own fee), from a wallet status read after the sweep (or confirmed ERC-20 dust)
     const leftWeiRow = st && st.left_wei && Ac.launch ? ethExactOf(st.left_wei) : null;
-    if (leftWeiRow) rows.push({ label: "Left in this swap's key", value: `${leftWeiRow} ETH, too small to send back` });
-    else if (isErc20 && st && st.eth_sweep_dust && !sw) rows.push({ label: "Left in this swap's key", value: "dust ETH, too small to send back" });
+    if (leftWeiRow) rows.push({ label: "Left in this swap's key", value: `${leftWeiRow} ${nativeCoin}, too small to send back` });
+    else if (isErc20 && st && st.eth_sweep_dust && !sw) rows.push({ label: "Left in this swap's key", value: `dust ${nativeCoin}, too small to send back` });
     // the two blocks are the swap itself, the approval's "after fees" figure is not counted again: this line says where the fees were taken from, with no figure of its own
     const note = role === "alice" ? (sw ? "The amounts above are the swap itself. What reached your address, after the fee of the last transfer, is below." : "The amounts above are the swap itself. Network fees were paid from the fee deposit.") : "The amounts above are the swap itself, before the Parano1d fee of your claim.";
     return { gave: { text: G[0], num: G[1], tic: G[2], on: on[0] }, got: { text: T[0], num: T[1], tic: T[2], on: on[1] }, rows, note };
@@ -892,17 +1017,19 @@
   };
 
   /** The words of a swap that ended before it started while its own wallet or key holds coins (or cannot be read): what it holds and how it comes back. Display only. */
-  function unstartedHeldWords(u, role, Ac, asset) {
+  function unstartedHeldWords(u, role, Ac, asset, payload, view) {
     const a = asset || "ETH";
+    const nativeCoin = nativeCoinOf(payload, view);
     const head = `This swap ended before it started: ${role === "alice" ? "the time to deposit has passed" : `the time to lock your ${a} has passed`} and nothing was locked.`;
     if (u.holds === "funds" && u.held) {
       const parts = [];
+      const tokDec = tokenDecimalsOf(payload, view, u.held);
       const noid = u.held.noid_micronoid ? Ac.card.noidFigure(u.held.noid_micronoid) : null;
-      const tok = isErc20Asset(a) && u.held.token_amount && Ac.card.tokenFigure ? Ac.card.tokenFigure(u.held.token_amount) : null;
+      const tok = isErc20Asset(a) && u.held.token_amount && Ac.card.tokenFigure ? Ac.card.tokenFigure(u.held.token_amount, tokDec) : null;
       const eth = u.held.eth_wei ? Ac.card.ethFigure(u.held.eth_wei) : null;
       if (noid) parts.push(`${noid} NOID`);
       if (tok) parts.push(`${tok} ${a}`);
-      if (eth) parts.push(`${eth} ETH`);
+      if (eth) parts.push(`${eth} ${nativeCoin}`);
       const what = parts.length ? parts.join(" and ") : "coins";
       return `${head} This swap's own ${role === "alice" && u.held.noid_micronoid ? "wallet and key hold" : "key holds"} about ${what}: that is yours. The program records the end of the swap on its next readings, and the step that sends it to your own address shows here then. Details lists the addresses.`;
     }
@@ -939,8 +1066,8 @@
   }
 
   // ------------------------------------------------------------------ draw
-  const coinTextClass = (p) => (p === "NOID" ? "c-noid" : p === "USDT" ? "c-usdt" : p === "USDC" ? "c-usdc" : "c-eth");
-  const coinText = (s) => String(s).split(/\b(NOID|ETH|USDT|USDC)\b/).map((p) => (p === "NOID" || p === "ETH" || p === "USDT" || p === "USDC" ? H.el("span", { class: coinTextClass(p), text: p }) : p));
+  const coinTextClass = (p) => (p === "NOID" ? "c-noid" : p === "USDT" ? "c-usdt" : p === "USDC" ? "c-usdc" : p === "POL" ? "c-pol" : p === "BNB" ? "c-bnb" : p === "SOL" ? "c-sol" : "c-eth");
+  const coinText = (s) => String(s).split(/\b(NOID|ETH|POL|BNB|SOL|USDT|USDC)\b/).map((p) => (p === "NOID" || p === "ETH" || p === "POL" || p === "BNB" || p === "SOL" || p === "USDT" || p === "USDC" ? H.el("span", { class: coinTextClass(p), text: p }) : p));
 
   const ic = (name) => (H && H.icon ? H.icon(name) : null);
 
@@ -1087,7 +1214,8 @@
     const hdrEth = view && view.header && view.header.eth ? view.header.eth : null;
     const lockBlock = eth.lock ? finInt(eth.lock.block_number) : null;
     const finalized = finInt(eth.finalized_block !== undefined && eth.finalized_block !== null ? eth.finalized_block : hdrEth && hdrEth.finalized);
-    const profKey = (view && view.header && view.header.profile) || (payload && payload.terms && payload.terms.profile) || null;
+    const profKey = profileOf(payload, view);
+    const finChainName = chainNameOf(payload, view);
     const lf = LF();
     const finSec = lf && profKey && lf.PROFILES && lf.PROFILES[profKey] && Number.isFinite(lf.PROFILES[profKey].eth_finality_s) ? lf.PROFILES[profKey].eth_finality_s : 1140;
     const blockSec = finSec <= 360 ? 3 : 12;
@@ -1107,7 +1235,7 @@
       const eta = finEta(Math.min(finSec, blocksLeft * blockSec));
       return {
         kind: "eth",
-        label: "Ethereum finality",
+        label: `${finChainName} finality`,
         value: done,
         max: span,
         detail: `Finalized block ${finGroup(finalized)} / ${finGroup(lockBlock)} · ~${pct}% · ${eta}`,
@@ -1126,7 +1254,7 @@
     const eta = finEta(Math.max(0, finSec - elapsed));
     return {
       kind: "eth",
-      label: "Ethereum finality",
+      label: `${finChainName} finality`,
       value: pct,
       max: 100,
       detail: `Finality progress: ~${pct}% · ${eta}`,
@@ -1774,6 +1902,7 @@
       }
     }
     if (rs.stuck_reveal === true) {
+      const chainName = chainNameOf(payload, m.view);
       out.push(
         H.el(
           "div",
@@ -1782,7 +1911,7 @@
           H.el("span", { class: "lv", text: "Stuck reveal" }),
           H.el("span", {
             class: "tx",
-            text: "A send from this swap's Ethereum key is waiting at nonce 0 (the reveal may be stuck in the pool and the secret may be public). Re-send it with a higher fee cap from the box below; the autopilot never re-sends by itself.",
+            text: `A send from this swap's ${chainName} key is waiting at nonce 0 (the reveal may be stuck in the pool and the secret may be public). Re-send it with a higher fee cap from the box below; the autopilot never re-sends by itself.`,
           })
         )
       );
@@ -1980,7 +2109,9 @@
       lastFinCtx = null;
     }
     if (m.timesNote) {
-      const lines = ["Parano1d blocks come about every 30 seconds; faster blocks bring it sooner.", m.timesNote === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : `Your ${m.asset || "ETH"}'s time is the other person's last moment to take it, plus Ethereum's finality (about 19 minutes) and one more minute.`];
+      const chainName = chainNameOf(payload, m.view);
+      const finApprox = finalityApproxOf(payload, m.view);
+      const lines = ["Parano1d blocks come about every 30 seconds; faster blocks bring it sooner.", m.timesNote === "alice" ? "Your NOID's time is the deadline plus 20 blocks: 19 for finality and 1 for the sweep." : `Your ${m.asset || "ETH"}'s time is the other person's last moment to take it, plus ${chainName}'s finality (${finApprox}) and one more minute.`];
       root.appendChild(H.el("details", { class: "deposit-details fact-fold times-fold" }, H.el("summary", { text: "How the times are counted" }), H.el("ul", { class: "fold-list" }, ...lines.map((t) => H.el("li", { text: t })))));
     }
     if (m.kind === "look" && m.reasons.length) {
@@ -2014,7 +2145,7 @@
 
   // ------------------------------------------------------------------ the ticket: the two legs of this swap
   const LINE_OF = { none: "none", sent: "sent", pending: "pending", final: "final", secret_public: "final", closing: "pending", closed: "settled", released: "released", unknown: "none" };
-  const AMOUNT_RE = /^([0-9][0-9.,]*) (NOID|ETH|USDT|USDC)$/;
+  const AMOUNT_RE = /^([0-9][0-9.,]*) (NOID|ETH|POL|BNB|SOL|USDT|USDC)$/;
   const groupHex = (hex) => (/^[0-9a-f]{16}$/.test(hex) ? hex.match(/.{4}/g).join(" ") : String(hex));
 
   /**
@@ -2029,7 +2160,7 @@
     const a = payload.actions;
     const now = typeof H.nowS === "function" ? H.nowS() : 0;
     const view = m.view || null;
-    if (m.kind === "done" && view && Array.isArray(view.receipts)) return receiptsTicket(view, role, a);
+    if (m.kind === "done" && view && Array.isArray(view.receipts)) return receiptsTicket(view, role, a, payload);
     // "alice_back" and "bob_back" are the card's own "back by about" times (the same function), the rest are deadline rows
     const lpT = Ac.launch && Ac.launch.launchOf ? Ac.launch.launchOf(payload) : null;
     const profT = lpT && LF() && LF().PROFILES[lpT.profile] ? LF().PROFILES[lpT.profile] : null;
@@ -2046,16 +2177,17 @@
     const sum = summaryAmounts();
     amts.noid = amts.noid || sum.noid;
     amts.eth = amts.eth || sum.eth;
-    const asset = isErc20Asset(amts.asset) ? amts.asset : isErc20Asset(m.asset) ? m.asset : isErc20Asset(sum.asset) ? sum.asset : "ETH";
+    const asset = isKnownQuote(amts.asset) ? amts.asset : isKnownQuote(m.asset) ? m.asset : isKnownQuote(sum.asset) ? sum.asset : assetOf(payload, view);
     const isErc20 = isErc20Asset(asset);
+    const chainName = chainNameOf(payload, view);
     const leg = (l, caption) => {
       const isNoid = l.coin === "noid";
-      const c = isNoid ? "noid" : coinClassOf(l.symbol || asset);
+      const c = isNoid ? "noid" : coinClassOf(asset);
       const m2 = AMOUNT_RE.exec(String((isNoid ? amts.noid : amts.eth) || ""));
       return H.el(
         "div",
         { class: `tk-leg ${c}` },
-        H.el("p", { class: "k" }, H.el("span", { text: caption }), H.el("span", { text: isNoid ? "on Parano1d" : "on Ethereum" })),
+        H.el("p", { class: "k" }, H.el("span", { text: caption }), H.el("span", { text: isNoid ? "on Parano1d" : c === "sol" ? "on Solana" : `on ${chainName}` })),
         m2 ? H.el("p", { class: "v" }, H.coinGlyph ? H.coinGlyph(c) : null, H.el("span", { class: "num", text: m2[1] }), H.el("span", { class: "tic", text: m2[2] })) : null,
         H.el("div", { class: `lockline ${LINE_OF[l.state] || "none"}`, "aria-hidden": "true" }),
         H.el("p", { class: "st" }, l.state === "closed" ? ic("check") : null, H.el("span", { text: l.words })),
@@ -2067,14 +2199,24 @@
     const rows = [];
     const x = (a.autopilot && a.autopilot[role]) || null;
     const p = x && x.payouts;
-    const mine = role === "alice" ? { label: isErc20 ? `Your ${asset} goes to` : "Your ETH goes to", addr: p && p.eth, what: "your Ethereum address" } : { label: "Your NOID goes to", addr: p && p.noid, what: "your Parano1d address" };
+    const mine = role === "alice" ? { label: asset === "ETH" ? "Your ETH goes to" : `Your ${asset} goes to`, addr: p && p.eth, what: `your ${chainName} address` } : { label: "Your NOID goes to", addr: p && p.noid, what: "your Parano1d address" };
     if (typeof mine.addr === "string" && mine.addr) rows.push(H.el("div", {}, H.el("dt", { text: mine.label }), H.el("dd", {}, H.addrWhole ? H.addrWhole(mine.addr, mine.what) : H.copyButton(mine.addr, mine.what))));
     const cl = Ac.card.checkLineOf(a, role);
     if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono cl-done", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: "compared with the other person" }))));
     if (rows.length) out.push(H.el("dl", { class: "facts" }, ...rows));
     if (isErc20) {
-      const issuer = issuerOf(asset);
-      out.push(H.el("p", { class: "tk-trust erc20", text: `Swap HTLC contract has no admin key; however, ${issuer} controls freeze and blacklist keys on ${asset} and ${asset} can lose its $1 peg.` }));
+      const prof = profileOf(payload, view);
+      const cid = chainIdOf(payload, view);
+      const bsc = isBscCtx(prof, cid);
+      const issuer = issuerOf(asset, prof, cid);
+      out.push(
+        H.el("p", {
+          class: "tk-trust erc20",
+          text: bsc
+            ? `Swap HTLC contract has no admin key; however, ${asset} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native Tether/Circle) carrying custodian, bridge, freeze, and $1 depeg risk.`
+            : `Swap HTLC contract has no admin key; however, ${issuer} controls freeze and blacklist keys on ${asset} and ${asset} can lose its $1 peg.`,
+        })
+      );
     } else {
       out.push(H.el("p", { class: "tk-trust", text: "Non-custodial: your coins are held by this swap's own wallet and contracts, never by a third party." }));
     }
@@ -2088,20 +2230,22 @@
   };
 
   /** The finished swap: the transaction ids the chains showed (the page's receipts of the two chains), each under its plain name, shortened with a copy button (the ids are whole on the button). */
-  function receiptsTicket(view, role, a) {
+  function receiptsTicket(view, role, a, payload) {
     const names = RECEIPT_NAME[role] || RECEIPT_NAME.alice;
-    const items = view.receipts.filter((r) => r && r.chain && !r.plain && (r.group === "Parano1d" || r.group === "Ethereum"));
-    const rows = items.map((r) => ({ label: (r.kind && Object.prototype.hasOwnProperty.call(names, r.kind) && names[r.kind]) || r.label, value: r.value }));
-    // the sweeps that sent claimed/refunded tokens and leftover ETH to the person's own address, from their result files (token sweep strictly first)
+    const chainName = chainNameOf(payload, view);
+    const fmtName = (label) => (chainName === "Ethereum" ? label : String(label).replace(/on Ethereum\b/g, `on ${chainName}`));
+    const items = view.receipts.filter((r) => r && r.chain && !r.plain && (r.group === "Parano1d" || r.group === "Ethereum" || r.group === chainName));
+    const rows = items.map((r) => ({ label: fmtName((r.kind && Object.prototype.hasOwnProperty.call(names, r.kind) && names[r.kind]) || r.label), value: r.value }));
+    // the sweeps that sent claimed/refunded tokens and leftover gas to the person's own address, from their result files (token sweep strictly first)
     for (const j of ((a && a.jobs) || []).filter((x) => x && x.id === `send-sweep-token-${role}` && x.state === "done" && x.ok === true)) {
       const f = Array.isArray(j.files) ? j.files[0] : null;
       const tx = f && f.summary && f.summary.txHash;
-      if (typeof tx === "string" && /^0x[0-9a-fA-F]{64}$/.test(tx) && !rows.some((r) => r.value === tx)) rows.push({ label: "Token sweep to your address, on Ethereum", value: tx });
+      if (typeof tx === "string" && /^0x[0-9a-fA-F]{64}$/.test(tx) && !rows.some((r) => r.value === tx)) rows.push({ label: `Token sweep to your address, on ${chainName}`, value: tx });
     }
     for (const j of ((a && a.jobs) || []).filter((x) => x && x.id === `send-sweep-eth-${role}` && x.state === "done" && x.ok === true)) {
       const f = Array.isArray(j.files) ? j.files[0] : null;
       const tx = f && f.summary && f.summary.txHash;
-      if (typeof tx === "string" && /^0x[0-9a-fA-F]{64}$/.test(tx) && !rows.some((r) => r.value === tx)) rows.push({ label: "Sweep to your address, on Ethereum", value: tx });
+      if (typeof tx === "string" && /^0x[0-9a-fA-F]{64}$/.test(tx) && !rows.some((r) => r.value === tx)) rows.push({ label: `Sweep to your address, on ${chainName}`, value: tx });
     }
     const out = [H.el("h2", { text: "Receipts" })];
     if (rows.length) out.push(H.el("dl", { class: "facts" }, ...rows.map((r) => H.el("div", {}, H.el("dt", { text: r.label }), H.el("dd", {}, H.copyButton(r.value, r.label))))));

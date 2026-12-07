@@ -188,3 +188,94 @@ test("quit guard, tray tooltip, keep-awake, and login item handle active vs ende
   assert.equal(electron2.dialog.boxes.length, 0);
   assert.equal(accepted, 1);
 });
+
+test("BSC 18-dec ERC-20 quit guard formats 10 USDT cleanly (never 10000000000000 USDT) and Polygon/BSC native swaps show POL/BNB", async () => {
+  assert.equal(formatToken("10000000000000000000", 18), "10");
+  assert.equal(formatToken("12500000000000000000", 18), "12.5");
+  assert.equal(formatToken("1", 18), "0.000000000000000001");
+  assert.equal(formatToken("25000000", 6), "25");
+
+  const bscUsdt = {
+    swap_id: ID1,
+    profile: "bsc",
+    role: "bob",
+    asset: "USDT",
+    token_decimals: 18,
+    phase: "locked",
+    active: true,
+    in_contract: true,
+    coins: { noid_micronoid: null, eth_wei: null, asset: "USDT", token_decimals: 18, token_amount: "10000000000000000000" },
+    until_unix: null,
+    until_text: "about 15:00",
+    needs_you: false,
+  };
+  const bscUsdcProfileFallback = {
+    swap_id: ID2,
+    profile: "bsc",
+    role: "bob",
+    asset: "USDC",
+    phase: "locked",
+    active: true,
+    in_contract: false,
+    coins: { noid_micronoid: null, eth_wei: null, asset: "USDC", token_amount: "10000000000000000000" },
+    until_unix: null,
+    until_text: "about 15:30",
+    needs_you: false,
+  };
+  const polyPol = {
+    swap_id: "3".repeat(32),
+    profile: "polygon",
+    role: "bob",
+    asset: "POL",
+    phase: "locked",
+    active: true,
+    in_contract: true,
+    coins: { noid_micronoid: null, eth_wei: "10000000000000000000", asset: "POL" },
+    until_unix: null,
+    until_text: "about 16:00",
+    needs_you: false,
+  };
+  const bscBnb = {
+    swap_id: "4".repeat(32),
+    profile: "bsc",
+    role: "bob",
+    asset: "BNB",
+    phase: "locked",
+    active: true,
+    in_contract: true,
+    coins: { noid_micronoid: null, eth_wei: "500000000000000000", asset: "BNB" },
+    until_unix: null,
+    until_text: "about 16:15",
+    needs_you: false,
+  };
+  const polyProfileOnly = {
+    swap_id: "5".repeat(32),
+    profile: "polygon-amoy",
+    role: "bob",
+    phase: "locked",
+    active: true,
+    in_contract: false,
+    coins: { noid_micronoid: null, eth_wei: "2000000000000000000" },
+    until_unix: null,
+    until_text: "about 16:30",
+    needs_you: false,
+  };
+
+  assert.equal(lineFor(bscUsdt), "You sell USDT: 10 USDT in the contract until about 15:00");
+  assert.doesNotMatch(lineFor(bscUsdt), /10000000000000/);
+  assert.equal(lineFor(bscUsdcProfileFallback), "You sell USDC: 10 USDC committed to this swap until about 15:30");
+  assert.equal(lineFor(polyPol), "You sell POL: 10 POL in the contract until about 16:00");
+  assert.equal(lineFor(bscBnb), "You sell BNB: 0.5 BNB in the contract until about 16:15");
+  assert.equal(lineFor(polyProfileOnly), "You sell POL: 2 POL committed to this swap until about 16:30");
+
+  const electron = createFakeElectron({ messageBoxAnswers: [0] });
+  const g = createQuitGuard({ electron, getList: () => [bscUsdt, polyPol, bscBnb] });
+  g.install();
+  electron.app.quit();
+  await tick();
+  assert.equal(electron.dialog.boxes.length, 1);
+  assert.match(electron.dialog.boxes[0].detail, /You sell USDT: 10 USDT in the contract/);
+  assert.match(electron.dialog.boxes[0].detail, /You sell POL: 10 POL in the contract/);
+  assert.match(electron.dialog.boxes[0].detail, /You sell BNB: 0\.5 BNB in the contract/);
+  assert.doesNotMatch(electron.dialog.boxes[0].detail, /You sell ETH|10000000000000/);
+});

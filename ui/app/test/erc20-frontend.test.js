@@ -1268,7 +1268,180 @@ test("static security audit: zero innerHTML/outerHTML/insertAdjacentHTML/eval/Fu
   const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
   assert.ok(!/\bstyle\s*=\s*["']/.test(html), "index.html must have zero inline style= attributes");
   const css = fs.readFileSync(path.join(dir, "operator.css"), "utf8");
-  for (const token of ["--usdt:", "--usdc:", ".coin-usdt", ".coin-usdc", ".pill-usdt", ".pill-usdc", ".issuer-risk-banner", ".tk-trust.erc20"]) {
+  for (const token of ["--usdt:", "--usdc:", "--pol:", "--bnb:", ".coin-usdt", ".coin-usdc", ".coin-pol", ".coin-bnb", ".pill-usdt", ".pill-usdc", ".pill-pol", ".pill-bnb", ".issuer-risk-banner", ".tk-trust.erc20", "svg.chain-glyph"]) {
     assert.ok(css.includes(token), `operator.css must define ${token}`);
   }
+});
+
+// ====================================================================
+// 12. Wave C: BSC 18-decimal display & copy-amount + limitsFactsOf + copy sweep
+// ====================================================================
+test("BSC 18-decimal 10 USDT renders and copies as '10' (never '10000000000000') across actions.js, stagecard.js, and operator.js", async () => {
+  const BSC_USDT = "0x55d398326f99059fF775485246999027B3197955";
+  const SWAP_BSC_B = "b5".repeat(16);
+  const prog = erc20Prog();
+  prog.form.profiles.bsc = {
+    chain: 56,
+    contract: MAIN_ETH_HTLC,
+    max_noid: "20000",
+    max_eth: "1",
+    assets: {
+      BNB: { asset: "BNB", symbol: "BNB", decimals: 18, is_erc20: false, token: null, issuer: null, contract: MAIN_ETH_HTLC, deployed: true, max_amount: "1", max_base_units: "1000000000000000000" },
+      USDT: { asset: "USDT", symbol: "USDT", decimals: 18, is_erc20: true, token: BSC_USDT, issuer: "Binance-Peg", contract: MAIN_ERC20_HTLC, deployed: true, max_amount: "2500", max_base_units: "2500000000000000000000" },
+    },
+  };
+  prog.swaps.push(
+    F.summary({
+      swap: SWAP_BSC_B,
+      role: "bob",
+      network: "mainnet",
+      profile: "bsc",
+      chain_id: 56,
+      asset: "USDT",
+      token: BSC_USDT,
+      issuer: "Binance-Peg",
+      quote_amount: "10",
+      label: "You sell 10 USDT for 40 NOID",
+      give: { coin: "usdt", text: "10" },
+      get: { coin: "noid", text: "40" },
+      active: true,
+      phase: "funding_final",
+    })
+  );
+
+  // Deposit phase: Bob needs 10 USDT (10e18 base units) and holds 4 USDT (4e18), short 6 USDT (6e18); omit token.decimals on status to also test BSC chain_id/profile fallback!
+  const bscPayload = erc20RunPayload("bob", "USDT", {
+    phase: "funding_final",
+    line_match: H.LM,
+    status: {
+      at: NOW,
+      age_s: 5,
+      ok: true,
+      problems: [],
+      show: true,
+      noid: null,
+      token: {
+        asset: "USDT",
+        token: BSC_USDT,
+        address: BOB_ETH_KEY,
+        required: "10000000000000000000",
+        balance: "4000000000000000000",
+        shortfall: "6000000000000000000",
+        covered: false,
+      },
+      eth: {
+        address: BOB_ETH_KEY,
+        required_wei: "5000000000000000",
+        reserve_wei: "5000000000000000",
+        amount_wei: "0",
+        balance_wei: "5000000000000000",
+        shortfall_wei: "0",
+        covered: true,
+        key_checked: true,
+      },
+    },
+    tick: {
+      eth: { chain_id: 56 },
+      action: {
+        action: "lock_eth",
+        reason: "funding final",
+        asset: "USDT",
+        token_amount: "10000000000000000000",
+      },
+    },
+    apBob: { on: true, doing: "Waiting for deposit.", expected_typed: "10 USDT", gets_text: "40 NOID" },
+  });
+  bscPayload.terms = {
+    ...bscPayload.terms,
+    profile: "bsc",
+    eth: {
+      ...bscPayload.terms.eth,
+      chain_id: 56,
+      asset: "USDT",
+      token: BSC_USDT,
+      token_decimals: 18,
+      token_amount: "10000000000000000000",
+      amount_wei: "0",
+    },
+  };
+  bscPayload.program = {
+    ...bscPayload.program,
+    swap: SWAP_BSC_B,
+    profile: "bsc",
+    asset: "USDT",
+    token: BSC_USDT,
+    issuer: "Binance-Peg",
+    quote_amount: "10",
+    launch: L.launch({
+      profile: "bsc",
+      role: "bob",
+      asset: "USDT",
+      tokenDecimals: 18,
+      amountMicro: 40_000_000,
+      tokenAmount: "10000000000000000000",
+      amountWei: "0",
+      capGwei: "5",
+      tipGwei: "1",
+      baseFee: { base_fee_wei: "1000000000", block: 999, at: Date.now() },
+      nowMs: Date.now(),
+      fundingFeeMicro: null,
+      maxFeeMicro: 50000,
+    }),
+    summary: { network: "mainnet", profile: "bsc", asset: "USDT" },
+  };
+
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: prog }),
+      "GET /api/run": () => ({ status: 200, body: bscPayload }),
+    }),
+  });
+  const rows = page.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"));
+  await rows[rows.length - 1].click();
+  await page.flush();
+
+  const Ac = page.window.NoidActions;
+  // 1. Direct tokenFigure & limitsFactsOf checks
+  assert.equal(Ac.card.tokenFigure("10000000000000000000", 18), "10");
+  assert.equal(Ac.card.tokenFigure("10500000000000000000", 18), "10.5");
+  assert.equal(Ac.card.tokenFigure("10000000", 6), "10");
+  assert.equal(Ac.card.depositWords(bscPayload.actions, "bob", bscPayload), "10 USDT and 0.005 BNB");
+  const lf = Ac.launch.limitsFactsOf(bscPayload);
+  assert.equal(lf.profile, "bsc", "limitsFactsOf passes actual swap profile 'bsc', not hardcoded 'production'");
+  assert.equal(lf.asset, "USDT");
+  assert.equal(lf.max_token, 2500);
+
+  // 2. Stage card deposit headline, depositCompact amount, Copy amount button, shortLine, and BSC copy
+  const cardTxt = squash(textOf(page.byId("pg-card")));
+  assert.match(cardTxt, /Deposit 10 USDT and 0\.005 BNB/);
+  assert.doesNotMatch(cardTxt, /10000000000000/, "never displays 1e13 USDT!");
+  assert.match(cardTxt, /USDT to deposit \(ERC-20 on BNB Smart Chain\)/);
+  assert.match(cardTxt, /BNB to deposit \(for gas\)/);
+  assert.match(cardTxt, /Short: this key holds 4 USDT of 10 USDT; send 6 USDT more\./);
+  const copyAmtBtn = page.byId("pg-card").all((n) => n.tag === "button" && n.attrs["aria-label"] === "Copy the USDT amount: 10")[0];
+  assert.ok(copyAmtBtn, "Copy amount button copies exact '10', not '10000000000000'");
+
+  // 3. operator.js paramRows in Details renders '10 USDT' (not '10000000000000 USDT')
+  const actionTxt = squash(textOf(page.byId("next-action")));
+  assert.match(actionTxt, /\b10 USDT\b/);
+  assert.doesNotMatch(actionTxt, /10000000000000/);
+
+  // 4. stagecard.js plan() unstartedHeldWords with 18-dec BSC USDT held renders '10 USDT' (not '10000000000000')
+  const heldPayload = JSON.parse(JSON.stringify(bscPayload));
+  heldPayload.terms.eth.token_decimals = undefined; // force chain_id: 56 -> 18 fallback!
+  heldPayload.program.unstarted = { ended: true, holds: "funds", held: { token_amount: "10000000000000000000", eth_wei: "5000000000000000" } };
+  const heldPlan = page.window.NoidStage.plan({ payload: heldPayload, role: "bob", view: page.window.NoidView.buildView({ role: "bob", now: NOW, tick: heldPayload.roles.bob.tick, tick_mtime: NOW - 3, terms: heldPayload.terms, helpers: [], verify: null, commands: {}, program: true }), error: null, now: NOW });
+  assert.equal(heldPlan.kind, "look");
+  assert.match(heldPlan.reasons.join(" "), /about 10 USDT and 0\.005 BNB/);
+  assert.doesNotMatch(heldPlan.reasons.join(" "), /10000000000000/);
+
+  // 5. Approval screen on BSC USDT shows Binance-Peg custody advisory and 5-minute finality (not 19 minutes)
+  const apPayload = JSON.parse(JSON.stringify(bscPayload));
+  apPayload.actions.autopilot.bob.on = false;
+  apPayload.program.limits_read = true;
+  const apBox = Ac.autopilotBlock({ role: "bob", phase: { id: "funding_final" } }, apPayload);
+  const apTxt = squash(textOf(apBox));
+  assert.match(apTxt, /Binance-Peg/);
+  assert.match(apTxt, /BNB Smart Chain's finality \(about 5 minutes\)/);
+  assert.doesNotMatch(apTxt, /about 19 minutes/);
 });

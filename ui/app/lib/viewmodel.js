@@ -249,6 +249,7 @@
     const stale = tickAge !== null && tickAge > TICK_STALE_S;
     const dead = tickAge === null || tickAge > TICK_DEAD_S;
     const gates = PROFILES[profile] || PROFILES.production;
+    const copy = P.chainCopyOf({ profile: (terms && terms.profile) || profile, chain_id: terms && terms.chain_id, asset: terms && terms.asset });
     const lock = lockOf(tick);
     const eth = (tick && tick.eth) || {};
     const lockClosed = !!(eth.claimed || eth.refunded || (lock && (lock.claimed || lock.refunded)));
@@ -266,7 +267,7 @@
     };
     const timeRow = (id, label, plain, target, extra = {}) => {
       if (target === null || target === undefined) {
-        out.push({ id, kind: "time", label, plain, target: null, state: "unknown", note: "no Ethereum lock seen yet", ...extra });
+        out.push({ id, kind: "time", label, plain, target: null, state: "unknown", note: `no ${copy.chainName} lock seen yet`, ...extra });
         return;
       }
       const secs = est.eth_time === null ? null : target - est.eth_time;
@@ -301,10 +302,10 @@
     if (tReveal === null && tick && tick.intent && tick.intent.intent && tick.intent.intent.params) tReveal = num(tick.intent.intent.params.t_reveal);
     if (tReveal === null && tick && tick.action && num(tick.action.t_reveal) !== null) tReveal = tick.action.t_reveal;
     const revealRelevant = !lockClosed && !P.isTerminal(role, phaseId);
-    const quoteLabel = terms && (terms.asset === "USDT" || terms.asset === "USDC") ? terms.asset : "ETH";
+    const quoteLabel = copy.asset;
     timeRow(
       "t_reveal",
-      "T_reveal (Ethereum time)",
+      `T_reveal (${copy.chainName} time)`,
       `Until this moment only the secret can claim Bob's ${quoteLabel}; from then on Bob can refund it.`,
       tReveal,
       { relevant: revealRelevant, window_s: gates.w_a_s }
@@ -387,8 +388,8 @@
   }
 
   // ------------------------------------------------------------ timeline
-  function timelineFor(role, phaseId) {
-    const tl = P.TIMELINE[role];
+  function timelineFor(role, phaseId, ctx) {
+    const tl = P.timelineInfo ? P.timelineInfo(role, ctx) : P.TIMELINE[role];
     if (!tl) return { main: [], recovery: [], extra: null, on_recovery: false };
     const idx = (list) => list.findIndex((n) => n.phases.includes(phaseId));
     const mainIdx = idx(tl.main);
@@ -530,11 +531,13 @@
     const rows = [];
     const you = [];
     const row = (who, where, fate) => rows.push({ who, where, fate });
-    const quoteLabel = ctx && (ctx.asset === "USDT" || ctx.asset === "USDC") ? ctx.asset : "ETH";
+    const copy = P.chainCopyOf(ctx);
+    const quoteLabel = copy.asset;
+    const chainName = copy.chainName;
     const A = "Alice's NOID";
     const B = `Bob's ${quoteLabel}`;
     const aliceBackAtD = `Alice takes it back with her wallet from ${dTxt}${inD}.`;
-    const bobRefund = "Bob refunds it once Ethereum time passes T_reveal.";
+    const bobRefund = `Bob refunds it once ${chainName} time passes T_reveal.`;
     let headline = "";
     switch (phaseId) {
       case "created":
@@ -554,9 +557,9 @@
           headline = "The console does not know whether anything is at the contract: the last tick has no instance information.";
           row(A, "Unknown to the console.", "Look at the wallet's contract instances and at the engine's notes.");
         }
-        if (ctx.lock) row(B, "A matching Ethereum lock is listed by the last tick.", "See the engine's reason and notes for what happens to it.");
-        else if (ctx.eth_known) row(B, "The last tick lists no matching lock on Ethereum.", "That is what the node said then; the console does not claim more.");
-        else row(B, "Unknown to the console.", "The last tick has no Ethereum information.");
+        if (ctx.lock) row(B, `A matching ${chainName} lock is listed by the last tick.`, "See the engine's reason and notes for what happens to it.");
+        else if (ctx.eth_known) row(B, `The last tick lists no matching lock on ${chainName}.`, "That is what the node said then; the console does not claim more.");
+        else row(B, "Unknown to the console.", `The last tick has no ${chainName} information.`);
         break;
       }
       case "funding_submitted":
@@ -582,11 +585,11 @@
           headline = "Both legs are committed. If nobody finishes the swap, both sides refund and nobody loses.";
           row(A, "In the Parano1d contract. Alice has not revealed the secret.", aliceBackAtD);
         }
-        row(B, "In the Ethereum contract.", bobRefund + (ctx.t_reveal_s_left !== null ? ` That is ${ctx.t_reveal_s_left > 0 ? "in about " + fmtDur(ctx.t_reveal_s_left) : "now possible"}.` : ""));
+        row(B, `In the ${chainName} contract.`, bobRefund + (ctx.t_reveal_s_left !== null ? ` That is ${ctx.t_reveal_s_left > 0 ? "in about " + fmtDur(ctx.t_reveal_s_left) : "now possible"}.` : ""));
         break;
       case "reveal_submitted":
         headline = "The secret is already public in Alice's pending claim. Watch this closely.";
-        row(B, "In the Ethereum contract. If Alice's claim is mined, it is hers.", "If her claim never lands, Bob refunds it after " + trTxt + ".");
+        row(B, `In the ${chainName} contract. If Alice's claim is mined, it is hers.`, "If her claim never lands, Bob refunds it after " + trTxt + ".");
         row(A, "In the Parano1d contract. Bob can now close it to himself with the public secret.", `If Bob does not, Alice takes it back from ${dTxt}${inD}. If her claim fails AND Bob both refunds and claims, she loses both legs.`);
         break;
       case "revealed":
@@ -594,7 +597,7 @@
       case "claim_submitted":
       case "claim_included":
         headline = role === "bob" ? `The secret is public. Alice's ${quoteLabel} is gone from the contract; the NOID is yours only if your claim is final before D.` : `The secret is public. The ${quoteLabel} is yours; Bob decides whether the NOID is his.`;
-        row(B, "Claimed by Alice on Ethereum (or about to be).", "Stays Alice's.");
+        row(B, `Claimed by Alice on ${chainName} (or about to be).`, "Stays Alice's.");
         row(A, "In the Parano1d contract until Bob's close is final.", `If Bob's claim is final before ${dTxt}${inD}, it is his. If not, Alice takes it back from ${dTxt}, so Bob would lose both.`);
         break;
       case "done":
@@ -610,7 +613,7 @@
           row(A, "Your recovery close is sent or included.", "Back in your wallet once 18 blocks old. Keep the secret private until then.");
           row(B, "Bob refunds it after T_reveal (or already did).", "Back in Bob's wallet.");
         } else {
-          row(B, "Your refund is sent or mined.", "Back in your wallet once Ethereum finalizes it.");
+          row(B, "Your refund is sent or mined.", `Back in your wallet once ${chainName} finalizes it.`);
           row(A, "In the Parano1d contract.", aliceBackAtD);
         }
         break;
@@ -643,16 +646,17 @@
   // ------------------------------------------------------------ commands
   function commandsFor(role, kind, ctx) {
     const bin = ctx.bin || "$L/bin";
+    const copy = P.chainCopyOf(ctx);
     const out = [];
     const sh = (script, args) => `bash ${bin}/${script}${args ? " " + args : ""}`;
     switch (kind) {
       case "lock_eth":
         out.push({ id: "dry", label: "Dry run", cmd: sh("lock.sh", "--dry-run"), kind: "dry", note: "Checks every term against your swap file; sends nothing." });
-        out.push({ id: "send", label: "Lock for real", cmd: sh("lock.sh"), kind: "send", note: "Locks real ETH. Needs your go-ahead; use only after the dry run is clean and still fresh." });
+        out.push({ id: "send", label: "Lock for real", cmd: sh("lock.sh"), kind: "send", note: `Locks real ${copy.asset}. Needs your go-ahead; use only after the dry run is clean and still fresh.` });
         break;
       case "reveal_eth":
         out.push({ id: "dry", label: "Dry run", cmd: sh("reveal.sh", "--dry-run"), kind: "dry", note: "Needs no secret; checks the lock, the fee cap and the cutoff." });
-        out.push({ id: "send", label: "Reveal for real", cmd: sh("reveal.sh"), kind: "send", note: "Publishes the secret on Ethereum. Needs your go-ahead; inside the window only." });
+        out.push({ id: "send", label: "Reveal for real", cmd: sh("reveal.sh"), kind: "send", note: `Publishes the secret on ${copy.chainName}. Needs your go-ahead; inside the window only.` });
         out.push({ id: "replace", label: "If the claim is stuck", cmd: sh("reveal.sh", "--replace"), kind: "send", note: "Re-sends the same claim at the same nonce with a higher fee. Raise MAX_FEE_GWEI first." });
         break;
       case "claim_noid":
@@ -742,7 +746,8 @@
     if (kind === "reveal_eth" && terms.alice_receiver && s.receiver) checks.push({ name: "receiver is Alice's address in the terms", ok: eq(s.receiver, terms.alice_receiver) });
     if (kind === "lock_eth") {
       if (isErc20) {
-        if (s.valueWei !== undefined && s.valueWei !== null) checks.push({ name: "ETH value is 0 (ERC-20 lock)", ok: String(s.valueWei) === "0" });
+        const nativeCoin = P.chainCopyOf(terms).nativeAsset;
+        if (s.valueWei !== undefined && s.valueWei !== null) checks.push({ name: `${nativeCoin} value is 0 (ERC-20 lock)`, ok: String(s.valueWei) === "0" });
         if (terms.token && s.token) checks.push({ name: "token is the allowlisted token in the terms", ok: eq(s.token, terms.token) });
         const expectedAmt = terms.token_amount || (act && act.params.amount_wei);
         const gotAmt = s.tokenAmount !== undefined && s.tokenAmount !== null ? s.tokenAmount : s.amountWei;
@@ -792,19 +797,20 @@
     const ev = (n) => (n && (num(n.observed_at) !== null ? (num(tick.now) !== null ? tick.now - n.observed_at : null) : null));
     const noid = tick.noid || {};
     const eth = tick.eth || {};
+    const chainName = P.chainCopyOf(terms).chainName;
     // observations inside the tick
-    for (const [name, o] of [["Parano1d", noid], ["Ethereum", eth]]) {
+    for (const [idKey, name, o] of [["Parano1d", "Parano1d", noid], ["Ethereum", chainName, eth]]) {
       const a = ev(o);
-      if (a !== null && a > OBS_WARN_S) add("attn", `stale-${name}`, `The ${name} observation was already ${fmtDur(a)} old when the tick ran (stale: the engine fails closed).`);
-      if (o.second_error) add("attn", `second-${name}`, `The second ${name} node could not be read: ${String(o.second_error).slice(0, 160)}`);
-      else if (o.single_node_ok) add("warn", `single-${name}`, `Single ${name} node (--single-node-ok): the second-node cross-checks are off.`);
-      else if (!o.second && tick.sources && !tick.sources[name === "Parano1d" ? "noid_second" : "eth_second"]) add("warn", `single-${name}`, `Only one ${name} node is configured. The engine's notes say whether the next step needs a second one (the production profile does, and a second Ethereum node that cannot be read holds Bob's lock).`);
+      if (a !== null && a > OBS_WARN_S) add("attn", `stale-${idKey}`, `The ${name} observation was already ${fmtDur(a)} old when the tick ran (stale: the engine fails closed).`);
+      if (o.second_error) add("attn", `second-${idKey}`, `The second ${name} node could not be read: ${String(o.second_error).slice(0, 160)}`);
+      else if (o.single_node_ok) add("warn", `single-${idKey}`, `Single ${name} node (--single-node-ok): the second-node cross-checks are off.`);
+      else if (!o.second && tick.sources && !tick.sources[idKey === "Parano1d" ? "noid_second" : "eth_second"]) add("warn", `single-${idKey}`, `Only one ${name} node is configured. The engine's notes say whether the next step needs a second one (the production profile does, and a second ${chainName} node that cannot be read holds Bob's lock).`);
     }
     // node lag
     if (noid.second && num(noid.second.tip) !== null && num(noid.tip) !== null && Math.abs(noid.second.tip - noid.tip) > 2) add("attn", "noid-disagree", `The two Parano1d nodes disagree on the tip: ${group(noid.tip)} vs ${group(noid.second.tip)}.`);
     if (noid.second && noid.second.instance_count !== undefined && noid.instance_count !== undefined && noid.second.instance_count !== noid.instance_count) add("attn", "noid-instance-disagree", "The two Parano1d nodes disagree about the contract instances.");
-    if (eth.second && num(eth.second.latest_timestamp) !== null && num(eth.latest_timestamp) !== null && Math.abs(eth.second.latest_timestamp - eth.latest_timestamp) > 120) add("attn", "eth-lag", `The two Ethereum nodes differ in chain time by ${fmtDur(Math.abs(eth.second.latest_timestamp - eth.latest_timestamp))}: one lags.`);
-    if (num(tick.now) !== null && num(eth.latest_timestamp) !== null && tick.now - eth.latest_timestamp > ETH_HEAD_LAG_S) add("attn", "eth-head-old", `The Ethereum head is ${fmtDur(tick.now - eth.latest_timestamp)} behind the clock: the node lags, so nothing it says about T_reveal is safe.`);
+    if (eth.second && num(eth.second.latest_timestamp) !== null && num(eth.latest_timestamp) !== null && Math.abs(eth.second.latest_timestamp - eth.latest_timestamp) > 120) add("attn", "eth-lag", `The two ${chainName} nodes differ in chain time by ${fmtDur(Math.abs(eth.second.latest_timestamp - eth.latest_timestamp))}: one lags.`);
+    if (num(tick.now) !== null && num(eth.latest_timestamp) !== null && tick.now - eth.latest_timestamp > ETH_HEAD_LAG_S) add("attn", "eth-head-old", `The ${chainName} head is ${fmtDur(tick.now - eth.latest_timestamp)} behind the clock: the node lags, so nothing it says about T_reveal is safe.`);
     if (num(tick.now) !== null && num(noid.tip_time) !== null && tick.now - noid.tip_time > ETH_HEAD_LAG_S) add("attn", "noid-head-old", `The Parano1d tip block is ${fmtDur(tick.now - noid.tip_time)} old: the node may be stuck or the chain slow.`);
     // engine flags
     for (const n of tick.notes || []) {
@@ -829,15 +835,15 @@
     // chain surprises
     if (noid.instance_count > 1) add("danger", "many-instances", `${noid.instance_count} instances at the contract root. Never normal.`);
     if (noid.instance_matches_opening === false) add("danger", "opening-mismatch", "The funded instance does not match your opening.");
-    if (eth.lock_count > 1) add("danger", "many-locks", `${eth.lock_count} matching Ethereum locks.`);
+    if (eth.lock_count > 1) add("danger", "many-locks", `${eth.lock_count} matching ${chainName} locks.`);
     // A file that never saw the lock while the chain shows it settled: this role ran on another machine (the unused copy that prepare.sh makes
     // for the other role ticks on, and ends up "waiting" or "aborted"), or the copy is old. What this page says for it is not about the swap.
     const PRE_LOCK = { alice: ["created", "funding_submitted", "funded", "funding_final"], bob: ["received", "funded", "funding_final", "aborted"] };
     const lk = eth.lock;
     if (lk && (lk.claimed === true || lk.refunded === true) && (PRE_LOCK[role] || []).includes(tick.phase_after)) {
       // a copy restored here from an older backup (the restore marker, rehearsal run 24 F9): the chains moved on while it was away, and this machine is the one that runs it
-      if (restored === true) add("attn", "file-behind-chain", `This copy was restored from a backup made at "${tick.phase_after}", and the chains have moved on: the Ethereum lock of this swap is already ${lk.claimed ? "claimed" : "refunded"}. The program reads the chains and catches up by itself (after the approval, if it is not given yet); until then this page shows no step. Do not deposit again.`);
-      else add("attn", "file-behind-chain", `This role's file is at "${tick.phase_after}", but the Ethereum lock of this swap is already ${lk.claimed ? "claimed" : "refunded"}. ${role === "alice" ? "Alice" : "Bob"} was probably driven from another machine, or this copy is old: what this page shows for this role is not the state of the swap. Look at the machine that ran it.`);
+      if (restored === true) add("attn", "file-behind-chain", `This copy was restored from a backup made at "${tick.phase_after}", and the chains have moved on: the ${chainName} lock of this swap is already ${lk.claimed ? "claimed" : "refunded"}. The program reads the chains and catches up by itself (after the approval, if it is not given yet); until then this page shows no step. Do not deposit again.`);
+      else add("attn", "file-behind-chain", `This role's file is at "${tick.phase_after}", but the ${chainName} lock of this swap is already ${lk.claimed ? "claimed" : "refunded"}. ${role === "alice" ? "Alice" : "Bob"} was probably driven from another machine, or this copy is old: what this page shows for this role is not the state of the swap. Look at the machine that ran it.`);
     }
     for (const e of tick.events || []) {
       const n = e && e.event;
@@ -845,7 +851,7 @@
     }
     // terms vs chain
     const lock = eth.lock;
-    if (lock && terms.hashlock && lock.hashlock && String(lock.hashlock).toLowerCase() !== String(terms.hashlock).toLowerCase()) add("danger", "hashlock-mismatch", "The Ethereum lock's hashlock differs from the bundle's.");
+    if (lock && terms.hashlock && lock.hashlock && String(lock.hashlock).toLowerCase() !== String(terms.hashlock).toLowerCase()) add("danger", "hashlock-mismatch", `The ${chainName} lock's hashlock differs from the bundle's.`);
     if (num(eth.chain_id) !== null && terms.chain_id !== null && eth.chain_id !== terms.chain_id) add("danger", "chain-mismatch", `The node reports chain id ${eth.chain_id}, the terms say ${terms.chain_id}.`);
     if (num(tick.exit_code) === null && loop && loop.entries && loop.entries.length) {
       const last = loop.entries[loop.entries.length - 1];
@@ -864,21 +870,22 @@
   // ------------------------------------------------------------ receipts
   function receiptsFor(tick, terms, helpers, verify) {
     const r = [];
+    const chainName = P.chainCopyOf(terms).chainName;
     const add = (group, label, value, extra = {}) => {
       if (value !== undefined && value !== null && value !== "") r.push({ group, label, value: String(value), ...extra });
     };
     if (terms.hashlock) add("Terms", "Hashlock H", terms.hashlock);
     if (terms.contract_root) add("Terms", "Parano1d contract root", terms.contract_root, { chain: "noid" });
-    if (terms.eth_contract) add("Terms", "Ethereum HTLC contract", terms.eth_contract, { chain: "eth" });
+    if (terms.eth_contract) add("Terms", `${chainName} HTLC contract`, terms.eth_contract, { chain: "eth" });
     if (terms.asset === "USDT" || terms.asset === "USDC") {
-      add("Terms", "Ethereum asset", terms.issuer ? `${terms.asset} (${terms.issuer})` : terms.asset);
+      add("Terms", `${chainName} asset`, terms.issuer ? `${terms.asset} (${terms.issuer})` : terms.asset);
       if (terms.token) add("Terms", "ERC-20 token contract", terms.token, { chain: "eth" });
     }
-    if (terms.chain_id !== null) add("Terms", "Ethereum chain id", terms.chain_id);
+    if (terms.chain_id !== null) add("Terms", `${chainName} chain id`, terms.chain_id);
     if (terms.alice_noid) add("Terms", "Alice's Parano1d address", terms.alice_noid, { chain: "noid" });
     if (terms.bob_noid) add("Terms", "Bob's Parano1d address", terms.bob_noid, { chain: "noid" });
-    if (terms.alice_receiver) add("Terms", "Alice's Ethereum address", terms.alice_receiver, { chain: "eth" });
-    if (terms.bob_sender) add("Terms", "Bob's Ethereum address", terms.bob_sender, { chain: "eth" });
+    if (terms.alice_receiver) add("Terms", `Alice's ${chainName} address`, terms.alice_receiver, { chain: "eth" });
+    if (terms.bob_sender) add("Terms", `Bob's ${chainName} address`, terms.bob_sender, { chain: "eth" });
     if (verify) add("Proof", "Equivalence receipt", verify.ok ? "verified (sha256(m) = H and Addr(m) = A)" : "verifier output has no OK line", { plain: true, ok: verify.ok });
     const noid = (tick && tick.noid) || {};
     const eth = (tick && tick.eth) || {};
@@ -887,12 +894,12 @@
     if (noid.confirmed_tx) add("Parano1d", `Tracked transaction (confirmed at ${group(noid.confirmed_tx.height)})`, noid.confirmed_tx.txid, { chain: "noid", kind: "noid_tx" });
     for (const p of noid.pending_calls || []) add("Parano1d", "Pending call in the mempool", p.txid, { chain: "noid", kind: "noid_pending" });
     if (eth.lock) {
-      add("Ethereum", "Lock id", eth.lock.lock_id, { chain: "eth", kind: "lock_id" });
-      add("Ethereum", `Lock transaction (block ${group(eth.lock.block_number)})`, eth.lock.tx_hash, { chain: "eth", kind: "lock_tx" });
+      add(chainName, "Lock id", eth.lock.lock_id, { chain: "eth", kind: "lock_id" });
+      add(chainName, `Lock transaction (block ${group(eth.lock.block_number)})`, eth.lock.tx_hash, { chain: "eth", kind: "lock_tx" });
     }
-    if (eth.claimed) add("Ethereum", `Claim transaction (block ${group(eth.claimed.block_number)})`, eth.claimed.tx_hash, { chain: "eth", kind: "claim_tx" });
-    if (eth.refunded) add("Ethereum", `Refund transaction (block ${group(eth.refunded.block_number)})`, eth.refunded.tx_hash, { chain: "eth", kind: "refund_tx" });
-    if (eth.pending_preimage) add("Ethereum", "Pending claim transaction", eth.pending_preimage.tx_hash, { chain: "eth", kind: "claim_pending" });
+    if (eth.claimed) add(chainName, `Claim transaction (block ${group(eth.claimed.block_number)})`, eth.claimed.tx_hash, { chain: "eth", kind: "claim_tx" });
+    if (eth.refunded) add(chainName, `Refund transaction (block ${group(eth.refunded.block_number)})`, eth.refunded.tx_hash, { chain: "eth", kind: "refund_tx" });
+    if (eth.pending_preimage) add(chainName, "Pending claim transaction", eth.pending_preimage.tx_hash, { chain: "eth", kind: "claim_pending" });
     for (const h of helpers || []) {
       const s = h.summary || {};
       if (h.dry === false && s.approveTxHash) add("Helper output", "approve result", s.approveTxHash, { chain: "eth" });
@@ -1200,7 +1207,8 @@
   function legsFor(view, role, opts) {
     const r = role === "bob" ? "bob" : "alice";
     const about = opts && typeof opts.about === "function" ? opts.about : () => null;
-    const asset = view && (view.asset === "USDT" || view.asset === "USDC") ? view.asset : "ETH";
+    const copy = P.chainCopyOf(view);
+    const asset = copy.asset;
     const coins = r === "alice" ? ["noid", "eth"] : ["eth", "noid"]; // [give, get]
     const syms = r === "alice" ? ["NOID", asset] : [asset, "NOID"];
     const unknown = () => ({ give: { coin: coins[0], symbol: syms[0], ...UNKNOWN_LEG }, get: { coin: coins[1], symbol: syms[1], ...UNKNOWN_LEG }, public: false });
@@ -1232,7 +1240,7 @@
         const t = about("reveal_start_by") || about("reveal_cutoff");
         return t ? `The reveal is due before ${t}.` : null;
       }
-      return n;
+      return P.formatCopy(n, copy);
     };
     // an aborted swap, in the card's own words: Alice's NOID at the contract comes back after the deadline; with nothing locked, nothing is at stake
     if (id === "aborted") {
@@ -1274,13 +1282,14 @@
 
     const tTick = tickTime(tick, input.tick_mtime);
     const tickAge = tTick === null ? null : Math.max(0, now - tTick);
+    const copyCtx = { profile: profileId, chain_id: terms.chain_id, asset: terms.asset };
     const phaseId = (tick && tick.phase_after) || (lastLoop && lastLoop.phase_after) || null;
     const phaseSource = tick && tick.phase_after ? "tick" : lastLoop && lastLoop.phase_after ? "loop" : null;
-    const info = phaseId ? P.phaseInfo(role, phaseId) : null;
+    const info = phaseId ? P.phaseInfo(role, phaseId, copyCtx) : null;
 
     const act = actionOf(tick);
     const kind = act ? act.kind : lastLoop ? lastLoop.action : null;
-    const actInfo = P.actionInfo(kind);
+    const actInfo = P.actionInfo(kind, copyCtx);
     const intent = tick && tick.intent && tick.intent.status && tick.intent.status !== "none" ? tick.intent : null;
 
     // A `done` swap with a leg left to refund is not "finished". Structured facts first (the engine's own `has_leftover_leg` reads the same two), the reason's words second.
@@ -1311,6 +1320,9 @@
       slot: instance ? instance.slot_index : null,
       creation: instance ? instance.creation_id : null,
       amount_text: terms.amount_micronoid !== null ? noidText(terms.amount_micronoid) : null,
+      profile: profileId,
+      chain_id: terms.chain_id,
+      asset: terms.asset,
     };
     const commandKind = spending ? kind : heldKind;
     const commands = commandKind ? commandsFor(role, commandKind, cmdCtx) : [];
@@ -1343,6 +1355,8 @@
     const ethTick = (tick && tick.eth) || {};
     const secretMayBePublic = role === "alice" && (phaseId === "lock_seen" || phaseId === "lock_final") && !!(ethTick.pending_preimage || ethTick.claimed || (tick && tick.reveal_maybe_pending === true) || revealMaybePendingCopy(tick) || (ethTick.lock && ethTick.lock.claimed) || (intent && intent.status === "held" && intent.intent && intent.intent.action === "reveal_eth"));
     const abort = abortPanel(role, phaseId, {
+      profile: profileId,
+      chain_id: terms.chain_id,
       asset,
       secret_may_be_public: secretMayBePublic,
       d,
@@ -1376,7 +1390,7 @@
     if (terms.custodian_warning) alarms = alarms.concat([{ level: "warn", id: "bsc-custodian-risk", text: terms.custodian_warning }]);
     if (production) alarms = [{ level: "danger", id: "production", text: PRODUCTION_TEXT }].concat(alarms);
     const heldParams = intent && intent.intent && intent.intent.params ? intent.intent.params : null;
-    const timeline = phaseId ? timelineFor(role, phaseId) : null;
+    const timeline = phaseId ? timelineFor(role, phaseId, copyCtx) : null;
     const clock = clockFor(dl.rows, commandKind);
     const phaseView = phaseId ? { id: phaseId, known: !!info, terminal: P.isTerminal(role, phaseId) } : null;
     return {

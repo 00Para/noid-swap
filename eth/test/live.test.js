@@ -886,7 +886,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
       await expect(live.lock(provider, alice, { ...(await lockArgs(sha256Raw(rand32()))), fromBlock: String(latest + 5) })).to.be.rejectedWith(/beyond the latest block/);
     });
 
-    it("scans in eth_getLogs ranges of at most 50,000 blocks and still finds a lock 100,000 blocks back", async () => {
+    it("scans in eth_getLogs ranges of at most 5,000 blocks and still finds a lock 100,000 blocks back", async () => {
       const snap = await provider.send("evm_snapshot", []);
       try {
         const first = await newLock();
@@ -894,8 +894,8 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
         const calls = [];
         const rec = wrap({ getLogs: async (f) => { calls.push(f); return provider.getLogs(f); } });
         await expect(live.lock(rec, alice, { ...(await lockArgs(first.hashlock, { tReveal: String((await latestTs()) + HOUR) })), fromBlock: "0" })).to.be.rejectedWith(/already exists/);
-        expect(calls.length).to.be.gte(3);
-        for (const f of calls) expect(f.toBlock - f.fromBlock + 1).to.be.lte(50000);
+        expect(calls.length).to.be.gte(20);
+        for (const f of calls) expect(f.toBlock - f.fromBlock + 1).to.be.lte(5000);
         expect(calls[0].fromBlock).to.equal(0);
         for (let i = 1; i < calls.length; i++) expect(calls[i].fromBlock).to.equal(calls[i - 1].toBlock + 1);
       } finally {
@@ -903,11 +903,11 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
       }
     });
 
-    it("getLogsChunked covers [from, to] exactly in <= 50,000-block ranges", async () => {
+    it("getLogsChunked covers [from, to] exactly in <= 5,000-block ranges", async () => {
       const calls = [];
       const fake = { getLogs: async (f) => { calls.push([f.fromBlock, f.toBlock]); return [{ b: f.fromBlock }]; } };
-      const out = await live.getLogsChunked(fake, { address: "0x0" }, 0, 120000);
-      expect(calls).to.deep.equal([[0, 49999], [50000, 99999], [100000, 120000]]);
+      const out = await live.getLogsChunked(fake, { address: "0x0" }, 0, 12000);
+      expect(calls).to.deep.equal([[0, 4999], [5000, 9999], [10000, 12000]]);
       expect(out).to.have.length(3);
       calls.length = 0;
       await live.getLogsChunked(fake, {}, 7, 7);
@@ -916,9 +916,9 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
       await live.getLogsChunked(fake, {}, 8, 7);
       expect(calls).to.deep.equal([]);
       calls.length = 0;
-      await live.getLogsChunked(fake, {}, 0, 49999);
-      expect(calls).to.deep.equal([[0, 49999]]);
-      expect(live.LOG_RANGE_MAX).to.equal(50000);
+      await live.getLogsChunked(fake, {}, 0, 4999);
+      expect(calls).to.deep.equal([[0, 4999]]);
+      expect(live.LOG_RANGE_MAX).to.equal(5000);
     });
 
     it("findDeploymentBlock finds the deployment block; a node without history makes the scan start at 0", async () => {

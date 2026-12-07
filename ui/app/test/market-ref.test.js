@@ -18,6 +18,7 @@ const { openSwap, AP, LM, status, cardPayload, has, F, OWN_NOID, SW_A } = (() =>
 })();
 const { makeEnv } = require("./program-harness");
 const programsettings = require("../lib/programsettings");
+const { PINNED_CONTRACT } = require("../lib/swapform");
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -324,7 +325,7 @@ function fakeMarket(state = "ok") {
   };
   return m;
 }
-const MAIN = { profile: "production", chain_id: 1, contract_version: 1, gas_price_gwei: "1", priority_fee_gwei: "0.05", eth_rpc2: "https://rpc.mevblocker.io" };
+const MAIN = { profile: "production", chain_id: 1, contract: PINNED_CONTRACT.production, contract_version: 1, gas_price_gwei: "1", priority_fee_gwei: "0.05", eth_rpc2: "https://rpc.mevblocker.io" };
 
 test("server: GET /api/market answers the program's reading; with the update check set to Never it answers \"off\" and reads nothing", async () => {
   const env = makeEnv();

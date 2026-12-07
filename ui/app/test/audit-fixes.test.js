@@ -7,6 +7,7 @@ const path = require("node:path");
 const { HttpJsonRpc } = require("../lib/rpc.js");
 const ps = require("../lib/programsettings.js");
 const rs = require("../lib/runsettings.js");
+const { PINNED_CONTRACT } = require("../lib/swapform.js");
 
 test("actions.js trimZeros keeps fractional digits and groupAmt requires a literal decimal dot", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "actions.js"), "utf8");
@@ -211,7 +212,7 @@ test("runsettings: on mainnet Bob's one Parano1d node must be written as 127.0.0
     role: "bob",
     profile: "production",
     chain_id: 1,
-    contract: "0x" + "11".repeat(20),
+    contract: PINNED_CONTRACT.production,
     lock_kind: "poseidon",
     variant: "raw",
     contract_version: 1,

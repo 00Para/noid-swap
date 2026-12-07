@@ -561,3 +561,96 @@ test("the program signature leaves out the base fee's growing age, so a poll tha
   b.node.eth.fees.production.stale = true;
   assert.notEqual(NP.signature(b), NP.signature(a), "the stale flag is drawn and redraws once when it flips");
 });
+
+test("Wave D: BSC hides/clears priority tip, Polygon/BSC/Base get dynamic gas/address copy and real POL/BNB glyphs, and Settings wires optional sol_payout", async () => {
+  const multiProfiles = {
+    production: { chain: 1, mainnet: true, native_asset: "ETH", fee_model: "eip1559", max_noid: 20000, max_eth: 1, contract: PIN, fee_cap_gwei: "1", tip_gwei: "0.05" },
+    base: { chain: 8453, mainnet: true, native_asset: "ETH", fee_model: "op_stack_l1_fee", max_noid: 20000, max_eth: 1, contract: PIN, fee_cap_gwei: "1", tip_gwei: "0.05" },
+    polygon: { chain: 137, mainnet: true, native_asset: "POL", fee_model: "eip1559", max_noid: 20000, max_eth: 5000, contract: PIN, fee_cap_gwei: "100", tip_gwei: "30" },
+    bsc: { chain: 56, mainnet: true, native_asset: "BNB", fee_model: "legacy_gas_price", max_noid: 20000, max_eth: 5, contract: PIN, fee_cap_gwei: "5", tip_gwei: null },
+  };
+  const postedNewSwap = [];
+  const postedSettings = [];
+  const SOL_PAYOUT = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+  const multiSettings = {
+    ...SETTINGS,
+    eth: { ...SETTINGS.eth, base: { rpc: "https://base.example", rpc2: null }, polygon: { rpc: "https://poly.example", rpc2: null }, bsc: { rpc: "https://bsc.example", rpc2: null } },
+    eth_payout_profile: "production",
+    sol_payout: null,
+  };
+  const f = await formPage({
+    prog: progFor({ form: { assets: ["ETH", "USDT", "USDC"], roles: ["alice", "bob"], profiles: multiProfiles } }),
+    settings: multiSettings,
+    routes: {
+      "POST /api/newswap": (_u, body) => {
+        postedNewSwap.push(body);
+        return { status: 200, body: { ok: true, swap: F.SWAP_A } };
+      },
+      "POST /api/settings": (_u, body) => {
+        postedSettings.push(body);
+        return { status: 200, body: { ok: true, settings: body } };
+      },
+    },
+  });
+
+  // Switch to Polygon: real POL glyph + Polygon gas/tip/address copy
+  await f.pickProfile("polygon");
+  const labelOf = (id) => norm(textOf(f.root.all((n) => n.tag === "label" && n.attrs.for === id)[0]));
+  assert.equal(labelOf("ns-gas_price_gwei"), "Polygon PoS gas price, gwei");
+  assert.equal(f.g("ns-gas_price_gwei").attrs.placeholder, "100");
+  assert.match(f.text("ns-hint-gas_price_gwei"), /Polygon PoS.*POL.*100 gwei/);
+  assert.equal(labelOf("ns-priority_fee_gwei"), "Polygon PoS tip, gwei");
+  assert.equal(f.g("ns-priority_fee_gwei").parent.hidden, false);
+  assert.equal(f.g("ns-priority_fee_gwei").attrs.placeholder, "30");
+  assert.equal(labelOf("ns-eth_payout"), "Your Polygon PoS address");
+  assert.equal(labelOf("ns-bob_eth"), "Other person's Polygon PoS address");
+  assert.match(f.text("ns-hint-eth_payout"), /The POL you get is sent here/);
+  assert.ok(f.root.querySelector(".amt-pol"), "Polygon convert block uses amt-pol");
+  assert.ok(f.root.querySelector(".ns-tile.pol"), "Polygon tile uses .pol class");
+  assert.ok(f.root.querySelector("svg.coin.solid.pol"), "Polygon renders real POL coin glyph");
+
+  // Type a priority tip on Polygon, then switch to BSC: tip MUST hide AND clear so it cannot fail validation!
+  await f.type("ns-priority_fee_gwei", "35");
+  assert.equal(f.g("ns-priority_fee_gwei").value, "35");
+  await f.pickProfile("bsc");
+  assert.equal(labelOf("ns-gas_price_gwei"), "BNB Smart Chain gas price, gwei");
+  assert.equal(f.g("ns-gas_price_gwei").attrs.placeholder, "5");
+  assert.match(f.text("ns-hint-gas_price_gwei"), /legacy gas price.*BNB.*5 gwei/i);
+  assert.equal(f.g("ns-priority_fee_gwei").parent.hidden, true, "BSC hides priority tip field");
+  assert.equal(f.g("ns-priority_fee_gwei").value, "", "BSC clears priority tip value");
+  assert.equal(labelOf("ns-eth_payout"), "Your BNB Smart Chain address");
+  assert.match(f.text("ns-hint-eth_payout"), /The BNB you get is sent here/);
+  assert.ok(f.root.querySelector(".amt-bnb"), "BSC convert block uses amt-bnb");
+  assert.ok(f.root.querySelector(".ns-tile.bnb"), "BSC tile uses .bnb class");
+  assert.ok(f.root.querySelector("svg.coin.solid.bnb"), "BSC renders real BNB coin glyph");
+
+  // Submitting on BSC omits priority_fee_gwei even if the hidden control were mutated
+  f.g("ns-priority_fee_gwei").value = "99";
+  await f.type("ns-noid_amount", "5");
+  await f.type("ns-eth_amount", "0.05");
+  await f.type("ns-bob_noid", OTHER_NOID);
+  await f.type("ns-bob_eth", MY_ETH);
+  for (const cb of f.root.all((n) => n.tag === "input" && n.attrs.type === "checkbox" && n.attrs.id && n.attrs.id.startsWith("ns-tick-"))) {
+    cb.checked = true;
+    await cb.fire("change");
+  }
+  await f.g("ns-go").click();
+  await f.page.flush();
+  assert.equal(postedNewSwap.length, 1);
+  assert.equal(postedNewSwap[0].fields.profile, "bsc");
+  assert.equal("priority_fee_gwei" in postedNewSwap[0].fields, false, "BSC submit must omit priority_fee_gwei");
+
+  // Switching to Base restores tip field with Base label/defaults
+  await f.page.byId("pg-bar").all((n) => n.tag === "button" && textOf(n).includes("Settings"))[0].click();
+  await f.page.flush();
+  const stRoot = f.page.byId("pg-root");
+  const sg = (id) => stRoot.all((n) => n.attrs.id === id)[0];
+  assert.ok(sg("st-sol_payout"), "Settings renders #st-sol_payout");
+  assert.equal(norm(textOf(stRoot.all((n) => n.tag === "label" && n.attrs.for === "st-sol_payout")[0])), "Default Solana payout address");
+  assert.match(norm(textOf(stRoot.all((n) => n.tag === "label" && n.attrs.for === "st-eth_payout")[0])), /POL, BNB/);
+  sg("st-sol_payout").value = SOL_PAYOUT;
+  await sg("st-go").click();
+  await f.page.flush();
+  assert.equal(postedSettings.length, 1);
+  assert.equal(postedSettings[0].sol_payout, SOL_PAYOUT);
+});

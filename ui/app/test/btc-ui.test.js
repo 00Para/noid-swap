@@ -770,7 +770,9 @@ test("program mode: /api/invitation/parse routes ETH v1, ERC-20 v2, BTC v4 & BTC
   assert.deepEqual(Object.keys(summary), [
     "swap",
     "network",
+    "profile",
     "role",
+    "asset",
     "label",
     "give",
     "get",

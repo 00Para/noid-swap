@@ -65,6 +65,7 @@ const WORDS = Object.freeze({
   NETWORK: "This invitation is for a network this program does not use for invitations (Sepolia or Ethereum mainnet only). Nothing was filled.",
   CAPS: "The amounts in this invitation are above this program's limit for that network. Nothing was filled.",
   VERSION: "This invitation asks for a contract version that is not used on Ethereum mainnet (version 1 only). Nothing was filled.",
+  PINNED_CONTRACT: "This invitation does not use the program's pinned contract (contract). Nothing was filled.",
   value: (field) => `That invitation has a value this program cannot use (${field}). Nothing was filled.`,
 });
 
@@ -205,7 +206,7 @@ function parse(text) {
     const nativePin = PINNED_CONTRACT[profile];
     if (nativePin && o.contract.toLowerCase() === nativePin.toLowerCase()) return no(WORDS.value("contract"));
     if (isMain && o.contract.toLowerCase() !== PINNED_ERC20_CONTRACT[profile].toLowerCase()) {
-      return no(WORDS.value("contract"));
+      return no(WORDS.PINNED_CONTRACT);
     }
     if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
     const tokenRe = assetSpec.decimals > 6 ? TOKEN_UNITS_18 : TOKEN_UNITS_6;
@@ -242,8 +243,8 @@ function parse(text) {
   for (const k of ["contract", "noid_micronoid", "eth_wei", "bob_noid", "bob_eth"]) if (typeof o[k] !== "string") return no(WORDS.value(k));
   if (ethAddressProblem(o.contract)) return no(WORDS.value("contract"));
   if (/^0x0{40}$/i.test(o.contract)) return no(WORDS.value("contract"));
-  if (isMain && profile !== "production" && o.contract.toLowerCase() !== PINNED_CONTRACT[profile].toLowerCase()) {
-    return no(WORDS.value("contract"));
+  if (isMain && o.contract.toLowerCase() !== PINNED_CONTRACT[profile].toLowerCase()) {
+    return no(WORDS.PINNED_CONTRACT);
   }
   if (!NOID_MICRO.test(o.noid_micronoid)) return no(WORDS.value("noid_micronoid"));
   if (!ETH_WEI.test(o.eth_wei)) return no(WORDS.value("eth_wei"));
