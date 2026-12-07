@@ -8,7 +8,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const evmChains = require("../../eth/scripts/evm-chains");
+const swapform = require("../../ui/app/lib/swapform");
 const nodecheck = require("../lib/nodecheck");
 const backupfile = require("../lib/backupfile");
 const codehash = require("../scripts/codehash-check");
@@ -42,9 +42,17 @@ const goodNoid = () => ({
 // 1. nodecheck.js — Multi-EVM CHAIN_IDS, lazy polling, and BSC legacy eth_gasPrice fallback
 // =================================================================================================
 
-test("nodecheck.js CHAIN_IDS match eth/scripts/evm-chains.js byte-for-byte", () => {
-  for (const [profile, chain] of Object.entries(evmChains.EVM_CHAINS)) {
-    assert.equal(BigInt(nodecheck.CHAIN_IDS[profile]), chain.chainId, `nodecheck CHAIN_IDS.${profile}`);
+test("nodecheck.js CHAIN_IDS match swapform.PROGRAM_PROFILES and eth/scripts/evm-chains.js byte-for-byte", () => {
+  // Zero-dependency parity against ui/app/lib/swapform.js (desktop tests run before eth/node_modules is installed in CI)
+  for (const [profile, spec] of Object.entries(swapform.PROGRAM_PROFILES)) {
+    assert.equal(nodecheck.CHAIN_IDS[profile], spec.chain, `nodecheck CHAIN_IDS.${profile}`);
+  }
+  // Also cross-check eth/scripts/evm-chains.js chainId declarations without requiring ethers
+  const evmChainsSrc = fs.readFileSync(path.join(__dirname, "..", "..", "eth", "scripts", "evm-chains.js"), "utf8");
+  for (const [profile, chainId] of Object.entries(nodecheck.CHAIN_IDS)) {
+    const escaped = profile.replace(/-/g, "\\-");
+    const re = new RegExp(`(?:"${escaped}"|\\b${escaped})\\s*:\\s*(?:Object\\.freeze\\()?\\{[\\s\\S]{0,200}?chainId\\s*:\\s*${chainId}n\\b`);
+    assert.match(evmChainsSrc, re, `eth/scripts/evm-chains.js declares ${profile} chainId ${chainId}n`);
   }
 });
 

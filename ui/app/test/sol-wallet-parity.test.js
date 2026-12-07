@@ -38,8 +38,15 @@ const solBase58 = require("../../../sol/src/base58");
 const solEd25519 = require("../../../sol/src/ed25519");
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
-const SWAP_CLI_BIN =
-  process.env.SWAP_CLI_BIN || path.resolve(REPO_ROOT, "swap-cli/target/debug/swap-cli");
+const SWAP_CLI_EXE = process.platform === "win32" ? "swap-cli.exe" : "swap-cli";
+const SWAP_CLI_BIN = (() => {
+  if (process.env.SWAP_CLI_BIN) return process.env.SWAP_CLI_BIN;
+  const dbg = path.resolve(REPO_ROOT, "swap-cli", "target", "debug", SWAP_CLI_EXE);
+  if (fs.existsSync(dbg)) return dbg;
+  const rel = path.resolve(REPO_ROOT, "swap-cli", "target", "release", SWAP_CLI_EXE);
+  if (fs.existsSync(rel)) return rel;
+  return dbg;
+})();
 
 const ALICE_NOID_PAYOUT = noidAddress(0x31);
 const BOB_NOID = noidAddress(0x22);

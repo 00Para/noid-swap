@@ -3419,7 +3419,15 @@ test("52. LOW-5 & LOW-7: lock rejects reserved/PDA/executable receivers; SPL ref
 
 // ================================================================== --key-stdin, --expect, keygen --stdout, --swap FILE & Cross-Language Integration
 
-const SWAP_CLI_BIN = process.env.SWAP_CLI_BIN || path.resolve(__dirname, "../../swap-cli/target/debug/swap-cli");
+const SWAP_CLI_EXE = process.platform === "win32" ? "swap-cli.exe" : "swap-cli";
+const SWAP_CLI_BIN = (() => {
+  if (process.env.SWAP_CLI_BIN) return process.env.SWAP_CLI_BIN;
+  const dbg = path.resolve(__dirname, "../../swap-cli/target/debug", SWAP_CLI_EXE);
+  if (fs.existsSync(dbg)) return dbg;
+  const rel = path.resolve(__dirname, "../../swap-cli/target/release", SWAP_CLI_EXE);
+  if (fs.existsSync(rel)) return rel;
+  return dbg;
+})();
 const ALICE_NOID_TEST = "o1qjnr505ua8gg63enxsjq9a4rsvlfg3nkx7zy5pfsdudy9ktuajlq786367";
 const BOB_NOID_TEST = "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg";
 

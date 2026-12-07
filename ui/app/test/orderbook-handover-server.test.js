@@ -1530,7 +1530,8 @@ test("12. [M-1] Republish unregisters old offer_id & registers new offer_id (EVM
     };
     const server = serverMod.createServer({
       config: cfgPath,
-      runDirs: [tmpDir],
+      runDirs: [],
+      solDir: tmpDir,
       auditDir: tmpDir,
       runNumber: 1,
       allowActions: true,
