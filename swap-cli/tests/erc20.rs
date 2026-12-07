@@ -117,7 +117,11 @@ fn erc20_allowlist_caps_and_swap_public_validation() {
             // Exact cap passes.
             let eth = EthParams {
                 chain_id,
-                contract: CONTRACT_ADDR,
+                contract: if profile.is_mainnet() {
+                    swap_cli::params::pinned_htlc_address(profile, asset).expect("mainnet pinned ERC-20 contract")
+                } else {
+                    CONTRACT_ADDR
+                },
                 code_hash: None,
                 lock_kind: LockKind::Poseidon,
                 asset,
@@ -229,7 +233,11 @@ fn erc20_allowlist_caps_and_swap_public_validation() {
         // Native ETH with Some(token) is refused.
         let mut eth_with_tok = EthParams {
             chain_id,
-            contract: CONTRACT_ADDR,
+            contract: if profile.is_mainnet() {
+                swap_cli::params::pinned_htlc_address(profile, EthAsset::Eth).expect("mainnet pinned native ETH contract")
+            } else {
+                CONTRACT_ADDR
+            },
             code_hash: None,
             lock_kind: LockKind::Poseidon,
             asset: EthAsset::Eth,
@@ -250,7 +258,7 @@ fn erc20_allowlist_caps_and_swap_public_validation() {
     // Cross-profile token (Sepolia USDT on Production) is refused.
     let cross_eth = EthParams {
         chain_id: 1,
-        contract: CONTRACT_ADDR,
+        contract: swap_cli::params::MAINNET_HTLC_POSEIDON_ERC20,
         code_hash: None,
         lock_kind: LockKind::Poseidon,
         asset: EthAsset::Usdt,

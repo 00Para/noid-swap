@@ -202,7 +202,7 @@ fn lock_matches(file: &SwapFile, eth: &EthObservation, lock: &EthLock, want_t_re
         return Err("sender is not B_eth".into());
     }
     if lock.amount_wei != p.amount_wei {
-        return Err(format!("amount {} {} != agreed {}", lock.amount_wei, p.asset.unit_name(), p.amount_wei));
+        return Err(format!("amount {} {} != agreed {}", lock.amount_wei, p.asset.unit_name_for_profile(file.public.params.profile), p.amount_wei));
     }
     if let Some(t) = want_t_reveal {
         if lock.timelock != t {
@@ -1208,8 +1208,13 @@ fn spend_blocker(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: 
             if let Err(e) = lock_matches(file, eth, &lock, None) {
                 return Some(format!("the lock does not match the agreed terms: {e}"));
             }
-            if !eth.lock_finalized_id(lock_id) {
-                return Some("the lock is not finalized".into());
+            let min_confs = file.public.params.profile.gates().min_eth_confirmations;
+            if !eth.lock_finalized_id_with_min_confs(lock_id, min_confs) {
+                return Some(if min_confs > 0 {
+                    format!("the lock is not finalized (requires finalized block >= lock block and at least {min_confs} confirmations)")
+                } else {
+                    "the lock is not finalized".into()
+                });
             }
         }
     }
@@ -1417,12 +1422,11 @@ fn eth_nodes_agree(file: &SwapFile, eth: &EthObservation, second: &EthObservatio
         differs.push("hashlock".to_string());
     }
     if other.amount_wei != lock.amount_wei {
+        let unit = p.asset.unit_name_for_profile(file.public.params.profile);
         differs.push(format!(
-            "amount (node 1 {} {}, node 2 {} {})",
+            "amount (node 1 {} {unit}, node 2 {} {unit})",
             lock.amount_wei,
-            p.asset.unit_name(),
             other.amount_wei,
-            p.asset.unit_name()
         ));
     }
     if other.receiver != lock.receiver {
@@ -1455,17 +1459,44 @@ fn eth_nodes_agree(file: &SwapFile, eth: &EthObservation, second: &EthObservatio
     if !differs.is_empty() {
         return Err(format!("the two eth nodes disagree about the lock {}: {} (F5)", short_id(&lock.lock_id), differs.join("; ")));
     }
+    let gates = file.public.params.profile.gates();
     let (Some(a), Some(b)) = (eth.finalized_block, second.finalized_block) else {
         return Err(format!(
             "finalized height unknown on a node (node 1 {:?}, node 2 {:?}): both must report one before the reveal (F5)",
             eth.finalized_block, second.finalized_block
         ));
     };
+    // Multi-EVM L2 F5 finalized agreement (defense in depth):
+    // 1. Block-height skew must stay within `gates.max_eth_finalized_diff_blocks` (64 on L1, 400 on Base/OP/Polygon,
+    //    3,200 on Arbitrum, 1,024 on BSC), preventing a spoofed timestamp from hiding a far-behind finalized height.
+    // 2. On every mainnet profile, both nodes MUST report `finalized_timestamp` (matching `bob_lock_gone_for_good`)
+    //    so a misconfigured or malicious node cannot omit it to bypass the 768 s time-skew check.
+    //    Whenever both nodes report `finalized_timestamp`, time skew must stay within `gates.max_eth_finalized_diff_s`
+    //    (768 s = 2 L1 epochs across every EVM chain).
     let diff = a.abs_diff(b);
-    if diff > MAX_ETH_FINALIZED_DIFF {
+    if diff > gates.max_eth_finalized_diff_blocks {
         return Err(format!(
-            "the two eth nodes' finalized heights are {diff} blocks apart (limit {MAX_ETH_FINALIZED_DIFF}): node 1 at {a}, node 2 at {b} (F5)"
+            "the two eth nodes' finalized heights are {diff} blocks apart (limit {}): node 1 at {a}, node 2 at {b} (F5)",
+            gates.max_eth_finalized_diff_blocks
         ));
+    }
+    match (eth.finalized_timestamp, second.finalized_timestamp) {
+        (Some(ts1), Some(ts2)) => {
+            let ts_diff = ts1.abs_diff(ts2);
+            if ts_diff > gates.max_eth_finalized_diff_s {
+                return Err(format!(
+                    "the two eth nodes' finalized timestamps are {ts_diff} s apart (limit {} s): node 1 at {ts1} (block {a}), node 2 at {ts2} (block {b}) (F5)",
+                    gates.max_eth_finalized_diff_s
+                ));
+            }
+        }
+        (t1, t2) if file.public.params.profile.is_mainnet() => {
+            return Err(format!(
+                "finalized block time unknown on a node (node 1 {t1:?}, node 2 {t2:?}): the {} profile requires both nodes to report one before the reveal (F5)",
+                file.public.params.profile
+            ));
+        }
+        _ => {}
     }
     let lower = a.min(b);
     let lock_block = lock.block_number.max(other.block_number);
@@ -1479,6 +1510,16 @@ fn eth_nodes_agree(file: &SwapFile, eth: &EthObservation, second: &EthObservatio
             "the lock is final on one node only: finalized node 1 {a}, node 2 {b}, the lock is in block {} (node 1) / {} (node 2) (the lower height decides; F5)",
             lock.block_number, other.block_number
         ));
+    }
+    if gates.min_eth_confirmations > 0 {
+        let lower_head = eth.latest_block.min(second.latest_block);
+        let confs = lower_head.saturating_sub(lock_block);
+        if confs < gates.min_eth_confirmations {
+            return Err(format!(
+                "the lock has only {confs} confirmations on the lower head (node 1 head {}, node 2 head {}, lock block {lock_block}), below the {} profile's minimum of {} confirmations (F5)",
+                eth.latest_block, second.latest_block, gates.name, gates.min_eth_confirmations
+            ));
+        }
     }
     Ok(())
 }
@@ -1682,7 +1723,9 @@ fn alice_fact(
                 }
             }
         }
-        A::LockSeen { lock, .. } => eth.lock_finalized_id(&lock.lock_id).then_some(Event::EthLockFinal),
+        A::LockSeen { lock, .. } => eth
+            .lock_finalized_id_with_min_confs(&lock.lock_id, file.public.params.profile.gates().min_eth_confirmations)
+            .then_some(Event::EthLockFinal),
         A::LockFinal { instance, lock } => match eth.claimed.as_ref().filter(|c| c.lock_id == lock.lock_id) {
             Some(c) => Some(Event::EthClaimMined { block_number: c.block_number }),
             // CHAOS F-12: on the CLI path the operator sends the reveal, so the phase stays `lock_final`; a reveal that was decided
@@ -1712,7 +1755,8 @@ fn alice_fact(
                     ));
                     return Some(Event::EthClaimMined { block_number: c.block_number });
                 }
-                (eth.finalized_block? >= *block_number).then_some(Event::EthClaimFinal)
+                eth.block_finalized(*block_number, file.public.params.profile.gates().min_eth_confirmations)
+                    .then_some(Event::EthClaimFinal)
             }
             None if eth.latest_block >= *block_number => {
                 notes.push(format!(
@@ -2184,7 +2228,7 @@ fn alice_both_legs_lost(
     notes: &mut Vec<String>,
 ) -> Option<Event> {
     let r = eth.refunded.as_ref().filter(|r| r.lock_id == lock.lock_id)?;
-    if eth.finalized_block? < r.block_number {
+    if !eth.block_finalized(r.block_number, file.public.params.profile.gates().min_eth_confirmations) {
         return None;
     }
     let d = file.public.params.deadline_height;
@@ -2743,7 +2787,7 @@ fn alice_action(
                     Some(r) => format!(
                         "at ETH block {} ({})",
                         r.block_number,
-                        if eth.finalized_block.is_some_and(|f| f >= r.block_number) { "final" } else { "not final yet" }
+                        if eth.block_finalized(r.block_number, file.public.params.profile.gates().min_eth_confirmations) { "final" } else { "not final yet" }
                     ),
                     None => "at an ETH block this observation no longer shows".to_string(),
                 };
@@ -3245,7 +3289,9 @@ fn bob_fact(
                     ));
                     return Some(Event::EthRefundMined { block_number: r.block_number });
                 }
-                return eth.finalized_block.filter(|f| *f >= *block_number).map(|_| Event::EthRefundFinal);
+                return eth
+                    .block_finalized(*block_number, file.public.params.profile.gates().min_eth_confirmations)
+                    .then_some(Event::EthRefundFinal);
             }
             if let Some(seen) = bob_preimage_fact(file, lock, noid, eth, now, notes) {
                 return seen;
@@ -3643,10 +3689,13 @@ fn bob_lock_gone_for_good(file: &SwapFile, lock: &LockSummary, eth: &EthObservat
         ));
     }
     // CHAOS m6: where the node reports the FINALIZED block's time, that time must have reached T_reveal too (the head time above is the floor); under
-    // `production` it must be reported.
-    if file.public.params.profile == params::ProfileName::Production {
+    // every mainnet profile it must be reported.
+    if file.public.params.profile.is_mainnet() {
         if let Some((name, _)) = nodes.iter().find(|(_, e)| e.finalized_timestamp.is_none()) {
-            return LockGone::NotYet(format!("the {name} Ethereum node does not report the finalized block's time, which the production profile requires before it says that the lock is gone"));
+            return LockGone::NotYet(format!(
+                "the {name} Ethereum node does not report the finalized block's time, which the {} profile requires before it says that the lock is gone",
+                file.public.params.profile
+            ));
         }
     }
     if let Some((name, t)) = nodes.iter().find_map(|(n, e)| e.finalized_timestamp.filter(|t| *t < lock.t_reveal).map(|t| (*n, t))) {
@@ -3683,8 +3732,14 @@ fn eth_leg_not_settled(file: &SwapFile, lock: &LockSummary, eth: &EthObservation
         (true, Some(first)) => first.min(b),
         _ => b,
     });
+    let min_confs = file.public.params.profile.gates().min_eth_confirmations;
     match (closed_at, eth.finalized_block) {
-        (Some(b), Some(f)) if f >= b => None,
+        (Some(b), Some(_)) if eth.block_finalized(b, min_confs) => None,
+        (Some(b), Some(f)) if f >= b => Some(format!(
+            "the ETH lock was closed at block {b}, which has only {} confirmations (head {}, requires {min_confs})",
+            eth.latest_block.saturating_sub(b),
+            eth.latest_block
+        )),
         (Some(b), f) => Some(format!("the ETH lock was closed at block {b}, which is not final yet (finalized block {})", f.map_or_else(|| "unknown".to_string(), |f| f.to_string()))),
         (None, _) => Some("the block that closed the ETH lock is unknown".to_string()),
     }
@@ -6264,5 +6319,282 @@ mod tests {
         s2.observed_at = Some(t - 500);
         n.second = Some(Box::new(s2));
         assert!(matches!(&super::decide(&file, &n, &e, t).action, Action::Wait { reason } if reason.contains("second node") && reason.contains("stale")));
+    }
+
+    /// Helper: Alice swap file on a given profile in `LockFinal` phase, ready to evaluate `reveal_eth` against dual EthObservations.
+    fn alice_at_lock_final_for_profile(
+        profile: params::ProfileName,
+        lock_block: u64,
+        t_now: u64,
+    ) -> (SwapFile, NoidObservation, EthLock, u64) {
+        let s = Secret::generate().unwrap();
+        let pub_ = crate::swapfile::example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, LockKind::Poseidon);
+        let mut file = SwapFile::new_alice(pub_, &s, &Passphrase::new("test-passphrase-123"), &KdfParams::fast_for_tests(), 0).unwrap();
+        let inst = funded(300_005, 10_000_000).instance.unwrap();
+        file.apply(&Event::NoidInstanceSeen { instance: inst, tip: 300_005 }, 0).unwrap();
+        file.apply(&Event::NoidFundingFinal { tip: 300_023 }, 0).unwrap();
+        let t_reveal = t_now + profile.gates().w_a_s;
+        let ep = &file.public.params.eth;
+        let lock_id = compute_lock_id_for(ep.token.as_ref(), &ep.bob_sender, &ep.alice_receiver, ep.amount_wei, &file.public.hashlock, t_reveal);
+        let lock = EthLock {
+            lock_id,
+            sender: ep.bob_sender,
+            receiver: ep.alice_receiver,
+            token: ep.token,
+            hashlock: file.public.hashlock,
+            amount_wei: ep.amount_wei,
+            timelock: t_reveal,
+            claimed: false,
+            refunded: false,
+            block_number: lock_block,
+            tx_hash: [0x22; 32],
+            block_timestamp: Some(t_now),
+            sender_is_eoa: Some(true),
+            receiver_is_eoa: Some(true),
+        };
+        file.apply(&Event::EthLockSeen { lock: summary(&lock) }, t_now).unwrap();
+        file.apply(&Event::EthLockFinal, t_now).unwrap();
+        let mut noid = funded(300_030, 10_000_000);
+        noid.observed_at = Some(t_now);
+        noid.tip_time = Some(t_now);
+        (file, noid, lock, t_reveal)
+    }
+
+    fn make_eth_obs(
+        file: &SwapFile,
+        lock: &EthLock,
+        latest_block: u64,
+        finalized_block: u64,
+        finalized_ts: Option<u64>,
+        t_now: u64,
+    ) -> EthObservation {
+        EthObservation {
+            observed_at: Some(t_now),
+            chain_id: Some(file.public.params.eth.chain_id),
+            contract_code_hash: file.public.params.eth.code_hash,
+            latest_block,
+            latest_timestamp: t_now,
+            finalized_block: Some(finalized_block),
+            finalized_timestamp: finalized_ts,
+            lock: Some(lock.clone()),
+            locks: vec![lock.clone()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn arbitrum_1536_block_epoch_jump_passes_time_based_f5_and_fails_above_768s() {
+        let t = 1_800_000_000;
+        let lock_block = 300_000_000;
+        let (file, noid, lock, _) = alice_at_lock_final_for_profile(params::ProfileName::Arbitrum, lock_block, t);
+
+        // Two Arbitrum RPCs 1,536 blocks apart (~384 s = 1 L1 epoch at 250 ms/block):
+        // passes time-based F5 agreement because 384 s <= 768 s!
+        let mut eth1 = make_eth_obs(&file, &lock, lock_block + 5_000, lock_block + 1_536, Some(t - 100), t);
+        let eth2 = make_eth_obs(&file, &lock, lock_block + 5_000, lock_block, Some(t - 484), t);
+        eth1.second = Some(Box::new(eth2));
+        let d = super::decide(&file, &noid, &eth1, t);
+        assert_eq!(d.action.kind(), "reveal_eth", "1,536-block Arbitrum epoch jump (384 s) must pass F5: {:?}", d.action);
+
+        // Exactly at 768 s boundary passes.
+        let mut eth2_768 = make_eth_obs(&file, &lock, lock_block + 5_000, lock_block, Some(t - 100 - 768), t);
+        eth1.second = Some(Box::new(eth2_768.clone()));
+        assert_eq!(super::decide(&file, &noid, &eth1, t).action.kind(), "reveal_eth");
+
+        // 769 s apart (> 768 s) MUST fail F5!
+        eth2_768.finalized_timestamp = Some(t - 100 - 769);
+        eth1.second = Some(Box::new(eth2_768));
+        let d = super::decide(&file, &noid, &eth1, t);
+        assert!(
+            matches!(&d.action, Action::Wait { reason } if reason.contains("finalized timestamps are 769 s apart (limit 768 s)")),
+            "769 s skew must be refused: {:?}",
+            d.action
+        );
+
+        // Even with identical finalized timestamps, Arbitrum's 3,200-block defense-in-depth cap is still enforced.
+        let mut eth_block_cap = make_eth_obs(&file, &lock, lock_block + 5_000, lock_block + 3_200, Some(t - 100), t);
+        let eth_block_cap2 = make_eth_obs(&file, &lock, lock_block + 5_000, lock_block, Some(t - 100), t);
+        eth_block_cap.second = Some(Box::new(eth_block_cap2.clone()));
+        assert_eq!(super::decide(&file, &noid, &eth_block_cap, t).action.kind(), "reveal_eth");
+
+        eth_block_cap.finalized_block = Some(lock_block + 3_201);
+        eth_block_cap.second = Some(Box::new(eth_block_cap2));
+        let d = super::decide(&file, &noid, &eth_block_cap, t);
+        assert!(
+            matches!(&d.action, Action::Wait { reason } if reason.contains("finalized heights are 3201 blocks apart (limit 3200)")),
+            "3,201-block Arbitrum defense-in-depth limit must be refused: {:?}",
+            d.action
+        );
+
+        // On non-mainnet (ArbitrumSepolia), omitting finalized_timestamp falls back to the 3,200-block limit.
+        let (sep_file, sep_noid, sep_lock, _) =
+            alice_at_lock_final_for_profile(params::ProfileName::ArbitrumSepolia, lock_block, t);
+        let mut sep_no_ts = make_eth_obs(&sep_file, &sep_lock, lock_block + 5_000, lock_block + 3_200, None, t);
+        let sep_no_ts2 = make_eth_obs(&sep_file, &sep_lock, lock_block + 5_000, lock_block, None, t);
+        sep_no_ts.second = Some(Box::new(sep_no_ts2.clone()));
+        assert_eq!(super::decide(&sep_file, &sep_noid, &sep_no_ts, t).action.kind(), "reveal_eth");
+
+        sep_no_ts.finalized_block = Some(lock_block + 3_201);
+        sep_no_ts.second = Some(Box::new(sep_no_ts2));
+        let d = super::decide(&sep_file, &sep_noid, &sep_no_ts, t);
+        assert!(
+            matches!(&d.action, Action::Wait { reason } if reason.contains("finalized heights are 3201 blocks apart (limit 3200)")),
+            "3,201-block ArbitrumSepolia fallback must be refused: {:?}",
+            d.action
+        );
+    }
+
+    #[test]
+    fn mainnet_eth_nodes_agree_refuses_missing_finalized_timestamp() {
+        let t = 1_800_000_000;
+        let lock_block = 50_000_000;
+        for profile in [
+            params::ProfileName::Production,
+            params::ProfileName::Base,
+            params::ProfileName::Optimism,
+            params::ProfileName::Arbitrum,
+            params::ProfileName::Polygon,
+            params::ProfileName::Bsc,
+        ] {
+            let (file, noid, lock, _) = alice_at_lock_final_for_profile(profile, lock_block, t);
+            let head = lock_block + profile.gates().min_eth_confirmations + 100;
+
+            for (ts1, ts2, label) in [
+                (None, Some(t - 100), "node 1 missing"),
+                (Some(t - 100), None, "node 2 missing"),
+                (None, None, "both nodes missing"),
+            ] {
+                let mut eth1 = make_eth_obs(&file, &lock, head, lock_block, ts1, t);
+                let eth2 = make_eth_obs(&file, &lock, head, lock_block, ts2, t);
+                eth1.second = Some(Box::new(eth2));
+                let d = super::decide(&file, &noid, &eth1, t);
+                assert!(
+                    matches!(&d.action, Action::Wait { reason } if reason.contains("finalized block time unknown on a node") && reason.contains(profile.as_str())),
+                    "{profile} ({label}): must refuse reveal without finalized_timestamp on both nodes: {:?}",
+                    d.action
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_64_conf_and_bsc_30_conf_floors_are_enforced() {
+        let t = 1_800_000_000;
+        let lock_block = 50_000_000;
+
+        for (profile, min_confs) in [(params::ProfileName::Polygon, 64u64), (params::ProfileName::Bsc, 30u64)] {
+            // 1. In LockSeen phase: finalized_block >= lock_block with (min_confs - 1) confirmations MUST NOT advance to EthLockFinal.
+            let s = Secret::generate().unwrap();
+            let pub_ = crate::swapfile::example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, LockKind::Poseidon);
+            let mut file = SwapFile::new_alice(pub_, &s, &Passphrase::new("test-passphrase-123"), &KdfParams::fast_for_tests(), 0).unwrap();
+            let inst = funded(300_005, 10_000_000).instance.unwrap();
+            file.apply(&Event::NoidInstanceSeen { instance: inst, tip: 300_005 }, 0).unwrap();
+            file.apply(&Event::NoidFundingFinal { tip: 300_023 }, 0).unwrap();
+            let t_reveal = t + profile.gates().w_a_s;
+            let ep = &file.public.params.eth;
+            let lock_id = compute_lock_id_for(ep.token.as_ref(), &ep.bob_sender, &ep.alice_receiver, ep.amount_wei, &file.public.hashlock, t_reveal);
+            let lock = EthLock {
+                lock_id,
+                sender: ep.bob_sender,
+                receiver: ep.alice_receiver,
+                token: ep.token,
+                hashlock: file.public.hashlock,
+                amount_wei: ep.amount_wei,
+                timelock: t_reveal,
+                claimed: false,
+                refunded: false,
+                block_number: lock_block,
+                tx_hash: [0x33; 32],
+                block_timestamp: Some(t),
+                sender_is_eoa: Some(true),
+                receiver_is_eoa: Some(true),
+            };
+            file.apply(&Event::EthLockSeen { lock: summary(&lock) }, t).unwrap();
+            let mut noid = funded(300_030, 10_000_000);
+            noid.observed_at = Some(t);
+            noid.tip_time = Some(t);
+
+            let mut eth_short = make_eth_obs(&file, &lock, lock_block + min_confs - 1, lock_block, Some(t), t);
+            eth_short.second = Some(Box::new(eth_short.clone()));
+            let d = super::decide(&file, &noid, &eth_short, t);
+            assert!(
+                !d.events.contains(&Event::EthLockFinal),
+                "{profile}: {} confs must not emit EthLockFinal",
+                min_confs - 1
+            );
+            assert_ne!(d.action.kind(), "reveal_eth", "{profile}: {} confs must not reveal", min_confs - 1);
+
+            // At exactly min_confs confirmations on BOTH nodes: emits EthLockFinal and offers reveal_eth!
+            let mut eth_ok = make_eth_obs(&file, &lock, lock_block + min_confs, lock_block, Some(t), t);
+            eth_ok.second = Some(Box::new(eth_ok.clone()));
+            let d = super::decide(&file, &noid, &eth_ok, t);
+            assert!(d.events.contains(&Event::EthLockFinal), "{profile}: {min_confs} confs must emit EthLockFinal");
+            assert_eq!(d.action.kind(), "reveal_eth", "{profile}: {min_confs} confs must offer reveal_eth: {:?}", d.action);
+
+            // 2. Even if already in LockFinal, if primary has min_confs but second node has min_confs - 1, F5 refuses!
+            file.apply(&Event::EthLockFinal, t).unwrap();
+            let eth2_short = make_eth_obs(&file, &lock, lock_block + min_confs - 1, lock_block, Some(t), t);
+            let mut eth_split = make_eth_obs(&file, &lock, lock_block + min_confs, lock_block, Some(t), t);
+            eth_split.second = Some(Box::new(eth2_short));
+            let d = super::decide(&file, &noid, &eth_split, t);
+            assert!(
+                matches!(&d.action, Action::Wait { reason } if reason.contains("confirmations on the lower head")),
+                "{profile}: second node below {min_confs} confs must wait: {:?}",
+                d.action
+            );
+        }
+    }
+
+    #[test]
+    fn mainnet_profiles_require_finalized_timestamp_before_declaring_lock_gone() {
+        let t = 1_800_000_000;
+        for profile in [
+            params::ProfileName::Base,
+            params::ProfileName::Optimism,
+            params::ProfileName::Arbitrum,
+            params::ProfileName::Polygon,
+            params::ProfileName::Bsc,
+        ] {
+            let s = Secret::generate().unwrap();
+            let pub_ = crate::swapfile::example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, LockKind::Poseidon);
+            let terms = crate::swapfile::example_bob_terms(&pub_);
+            let file = SwapFile::new_bob_with(pub_, &terms, None, 0).unwrap();
+            let t_reveal = t;
+            let now_check = t_reveal + profile.gates().eth_finality_s + 100;
+            let lock = summary(&EthLock {
+                lock_id: [0x99; 32],
+                sender: file.public.params.eth.bob_sender,
+                receiver: file.public.params.eth.alice_receiver,
+                token: None,
+                hashlock: file.public.hashlock,
+                amount_wei: file.public.params.eth.amount_wei,
+                timelock: t_reveal,
+                claimed: false,
+                refunded: false,
+                block_number: 100,
+                tx_hash: [0x44; 32],
+                block_timestamp: Some(t),
+                sender_is_eoa: Some(true),
+                receiver_is_eoa: Some(true),
+            });
+            let eth = EthObservation {
+                observed_at: Some(now_check),
+                chain_id: Some(profile.default_chain_id()),
+                contract_code_hash: file.public.params.eth.code_hash,
+                latest_block: 500,
+                latest_timestamp: now_check,
+                finalized_block: Some(400),
+                finalized_timestamp: None,
+                single_node_ok: true,
+                ..Default::default()
+            };
+            match bob_lock_gone_for_good(&file, &lock, &eth, now_check) {
+                LockGone::NotYet(why) => assert!(
+                    why.contains("does not report the finalized block's time") && why.contains(profile.as_str()),
+                    "{profile}: {why}"
+                ),
+                LockGone::ForGood(msg) => panic!("{profile} must not declare lock gone without finalized_timestamp: {msg}"),
+            }
+        }
     }
 }

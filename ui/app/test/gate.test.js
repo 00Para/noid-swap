@@ -210,3 +210,125 @@ test("send-fund: offered only for a recorded or held fund_noid intent, never whe
   assert.ok(codes(r).includes("already_sent"));
   assert.match(r.reasons.find((x) => x.code === "already_sent").text, /funding is already done or acknowledged: 2026-11-06T11:46:09Z/);
 });
+
+test("Track 3C: boardReasons screens BOTH ERC-20 token balance and ETH gas reserve for USDT/USDC handover swaps without altering native ETH", () => {
+  const spend = SPENDS["send-fund"];
+  const USDT_TOKEN = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+  const USDC_TOKEN = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+  const DG = "de".repeat(32);
+  const PEER = "b2".repeat(32);
+
+  function mkErc20BoardCtx(asset, token, cpOver = {}) {
+    const base = good(spend);
+    const terms = {
+      ...base.run.terms,
+      eth: {
+        ...base.run.terms.eth,
+        asset,
+        token,
+        token_decimals: 6,
+        token_amount: "500000000", // 500 USDT/USDC
+        amount_wei: "500000000",
+      },
+    };
+    const run = {
+      ...base.run,
+      terms,
+      bundle_file: { name: "alice.bundle.json" },
+    };
+    const board = {
+      on: true,
+      ambiguous: false,
+      facts: {
+        stopped: false,
+        started: { fund_noid: false, lock_eth: false },
+        peer_key: PEER,
+        check: { digest: DG, peer_key: PEER, bob_sender: F.E.bob_sender, sig_verified: true, at: 1 },
+        swap_digest: { at_ms: NOW_MS, digest: DG, run_file: "same", public_file: "same" },
+        counterparty: {
+          at_ms: NOW_MS,
+          address: F.E.bob_sender,
+          token,
+          token_balance: "500000000",
+          balance_wei: "2000000000000000",
+          ...cpOver,
+        },
+        reserve_wei: "2000000000000000",
+        fund_k: 30,
+      },
+    };
+    return { ...base, run, board, bobCheck: false };
+  }
+
+  // 1. USDT & USDC pass when token contract, token balance, and ETH gas reserve all satisfy requirements
+  for (const [asset, token] of [
+    ["USDT", USDT_TOKEN],
+    ["USDC", USDC_TOKEN],
+  ]) {
+    const ok = evaluateSpend(spend, mkErc20BoardCtx(asset, token));
+    assert.deepEqual(codes(ok), [], `${asset} should pass when both token balance and gas reserve are covered`);
+    assert.equal(ok.ok, true);
+  }
+
+  // 2. Wrong or missing token contract -> counterparty_deposit_token
+  const wrongToken = evaluateSpend(spend, mkErc20BoardCtx("USDT", USDT_TOKEN, { token: USDC_TOKEN }));
+  assert.ok(codes(wrongToken).includes("counterparty_deposit_token"), codes(wrongToken).join(","));
+
+  const missingToken = evaluateSpend(spend, mkErc20BoardCtx("USDC", USDC_TOKEN, { token: null }));
+  assert.ok(codes(missingToken).includes("counterparty_deposit_token"), codes(missingToken).join(","));
+
+  // 3. Short ERC-20 token balance -> counterparty_deposit_short
+  const shortTokens = evaluateSpend(spend, mkErc20BoardCtx("USDT", USDT_TOKEN, { token_balance: "499999999" }));
+  assert.ok(codes(shortTokens).includes("counterparty_deposit_short"), codes(shortTokens).join(","));
+  assert.ok(!codes(shortTokens).includes("counterparty_reserve_short"));
+
+  // 4. Short ETH gas reserve (even with plenty of tokens) -> counterparty_reserve_short
+  const shortGas = evaluateSpend(
+    spend,
+    mkErc20BoardCtx("USDC", USDC_TOKEN, { token_balance: "900000000", balance_wei: "1999999999999999" }),
+  );
+  assert.ok(codes(shortGas).includes("counterparty_reserve_short"), codes(shortGas).join(","));
+  assert.ok(!codes(shortGas).includes("counterparty_deposit_short"));
+
+  // 5. Both short -> reports both codes
+  const bothShort = evaluateSpend(
+    spend,
+    mkErc20BoardCtx("USDT", USDT_TOKEN, { token_balance: "100", balance_wei: "0" }),
+  );
+  assert.ok(codes(bothShort).includes("counterparty_deposit_short"));
+  assert.ok(codes(bothShort).includes("counterparty_reserve_short"));
+
+  // 6. [L-1] Non-strict BigInt inputs ("   ", "", false, true, floats, negative strings) MUST fail closed, never coerce to 0n!
+  for (const badVal of ["   ", "", false, true, 1.5, "-1", "0x10", " 500000000 "]) {
+    const badReserveCtx = mkErc20BoardCtx("USDC", USDC_TOKEN, { balance_wei: "0" });
+    badReserveCtx.board.facts.reserve_wei = badVal;
+    const resBadReserve = evaluateSpend(spend, badReserveCtx);
+    assert.ok(
+      codes(resBadReserve).includes("counterparty_reserve_short"),
+      `reserve_wei=${JSON.stringify(badVal)} must fail closed with counterparty_reserve_short, got ${codes(resBadReserve).join(",")}`,
+    );
+
+    const badEthBalCtx = mkErc20BoardCtx("USDT", USDT_TOKEN, { balance_wei: badVal });
+    badEthBalCtx.board.facts.reserve_wei = "0";
+    const resBadEthBal = evaluateSpend(spend, badEthBalCtx);
+    assert.ok(
+      codes(resBadEthBal).includes("counterparty_reserve_short"),
+      `balance_wei=${JSON.stringify(badVal)} must fail closed with counterparty_reserve_short, got ${codes(resBadEthBal).join(",")}`,
+    );
+
+    const badTokBalCtx = mkErc20BoardCtx("USDT", USDT_TOKEN, { token_balance: badVal });
+    const resBadTokBal = evaluateSpend(spend, badTokBalCtx);
+    assert.ok(
+      codes(resBadTokBal).includes("counterparty_deposit_short"),
+      `token_balance=${JSON.stringify(badVal)} must fail closed with counterparty_deposit_short, got ${codes(resBadTokBal).join(",")}`,
+    );
+
+    const badTokAmtCtx = mkErc20BoardCtx("USDC", USDC_TOKEN);
+    badTokAmtCtx.run.terms.eth.token_amount = badVal;
+    const resBadTokAmt = evaluateSpend(spend, badTokAmtCtx);
+    assert.ok(
+      codes(resBadTokAmt).includes("counterparty_deposit_short"),
+      `token_amount=${JSON.stringify(badVal)} must fail closed with counterparty_deposit_short, got ${codes(resBadTokAmt).join(",")}`,
+    );
+  }
+});

@@ -114,23 +114,115 @@ use serde::{Deserialize, Serialize};
 /// (a file with no `profile` field is a production file, which keeps files written before profiles
 /// existed, and the digest their secrets are sealed to, unchanged); `rehearsal` and `sepolia` are written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ProfileName {
     #[default]
     Production,
     Rehearsal,
     Sepolia,
+    Base,
+    BaseSepolia,
+    Optimism,
+    OptimismSepolia,
+    Arbitrum,
+    ArbitrumSepolia,
+    Polygon,
+    PolygonAmoy,
+    Bsc,
+    BscTestnet,
 }
 
 impl ProfileName {
-    pub fn is_production(&self) -> bool {
+    /// Every supported EVM profile.
+    pub const ALL: &'static [ProfileName] = &[
+        ProfileName::Production,
+        ProfileName::Rehearsal,
+        ProfileName::Sepolia,
+        ProfileName::Base,
+        ProfileName::BaseSepolia,
+        ProfileName::Optimism,
+        ProfileName::OptimismSepolia,
+        ProfileName::Arbitrum,
+        ProfileName::ArbitrumSepolia,
+        ProfileName::Polygon,
+        ProfileName::PolygonAmoy,
+        ProfileName::Bsc,
+        ProfileName::BscTestnet,
+    ];
+
+    /// Whether this is the default (`production`) profile, omitted from serialized swap files so
+    /// pre-profile v0.2.x files keep identical bytes and digests. Every non-default profile —
+    /// including other mainnets (`base`, `optimism`, `arbitrum`, `polygon`, `bsc`) — is ALWAYS written.
+    pub fn is_default(&self) -> bool {
         matches!(self, ProfileName::Production)
     }
 
+    /// Whether this profile runs on a real-value mainnet EVM chain (`production`, `base`, `optimism`,
+    /// `arbitrum`, `polygon`, `bsc`) and therefore enforces all production safety gates.
+    pub fn is_mainnet(&self) -> bool {
+        matches!(
+            self,
+            ProfileName::Production
+                | ProfileName::Base
+                | ProfileName::Optimism
+                | ProfileName::Arbitrum
+                | ProfileName::Polygon
+                | ProfileName::Bsc
+        )
+    }
+
+    /// Alias for [`ProfileName::is_mainnet`]: all mainnet EVM profiles enforce full production gates.
+    pub fn is_production(&self) -> bool {
+        self.is_mainnet()
+    }
+
     /// REVIEW-3 F5: the profiles whose `lock_eth` / `reveal_eth` need a second, independent node (or `--single-node-ok`).
-    /// `sepolia` counts: a stranger's swap there has real value on the NOID side. `rehearsal` (a local chain) does not.
+    /// Every real network (all mainnets and public testnets) requires two nodes: a stranger's swap on a public testnet
+    /// still has real value on the NOID side. Only `rehearsal` (a local Hardhat chain) does not.
     pub fn requires_second_node(&self) -> bool {
-        matches!(self, ProfileName::Production | ProfileName::Sepolia)
+        !matches!(self, ProfileName::Rehearsal)
+    }
+
+    /// The native gas/value asset of this profile's EVM chain (`eth`, `pol`, or `bnb`).
+    pub fn native_asset(self) -> EthAsset {
+        match self {
+            ProfileName::Polygon | ProfileName::PolygonAmoy => EthAsset::Pol,
+            ProfileName::Bsc | ProfileName::BscTestnet => EthAsset::Bnb,
+            ProfileName::Production
+            | ProfileName::Rehearsal
+            | ProfileName::Sepolia
+            | ProfileName::Base
+            | ProfileName::BaseSepolia
+            | ProfileName::Optimism
+            | ProfileName::OptimismSepolia
+            | ProfileName::Arbitrum
+            | ProfileName::ArbitrumSepolia => EthAsset::Eth,
+        }
+    }
+
+    /// Whether ERC-20 swaps on this profile use `HTLCPoseidonERC20V2` (`true` for all multi-EVM
+    /// L2/PoS/PoSA chains and testnets) rather than the original L1/Sepolia/Rehearsal `HTLCPoseidonERC20`.
+    pub fn uses_erc20_v2(self) -> bool {
+        !matches!(self, ProfileName::Production | ProfileName::Sepolia | ProfileName::Rehearsal)
+    }
+
+    /// Canonical EVM chain ID for this profile.
+    pub fn default_chain_id(self) -> u64 {
+        match self {
+            ProfileName::Production => 1,
+            ProfileName::Rehearsal => 31_337,
+            ProfileName::Sepolia => 11_155_111,
+            ProfileName::Base => 8_453,
+            ProfileName::BaseSepolia => 84_532,
+            ProfileName::Optimism => 10,
+            ProfileName::OptimismSepolia => 11_155_420,
+            ProfileName::Arbitrum => 42_161,
+            ProfileName::ArbitrumSepolia => 421_614,
+            ProfileName::Polygon => 137,
+            ProfileName::PolygonAmoy => 80_002,
+            ProfileName::Bsc => 56,
+            ProfileName::BscTestnet => 97,
+        }
     }
 
     /// The numbers of this profile.
@@ -139,6 +231,16 @@ impl ProfileName {
             ProfileName::Production => &PRODUCTION,
             ProfileName::Rehearsal => &REHEARSAL,
             ProfileName::Sepolia => &SEPOLIA,
+            ProfileName::Base => &BASE,
+            ProfileName::BaseSepolia => &BASE_SEPOLIA,
+            ProfileName::Optimism => &OPTIMISM,
+            ProfileName::OptimismSepolia => &OPTIMISM_SEPOLIA,
+            ProfileName::Arbitrum => &ARBITRUM,
+            ProfileName::ArbitrumSepolia => &ARBITRUM_SEPOLIA,
+            ProfileName::Polygon => &POLYGON,
+            ProfileName::PolygonAmoy => &POLYGON_AMOY,
+            ProfileName::Bsc => &BSC,
+            ProfileName::BscTestnet => &BSC_TESTNET,
         }
     }
 
@@ -147,6 +249,16 @@ impl ProfileName {
             ProfileName::Production => "production",
             ProfileName::Rehearsal => "rehearsal",
             ProfileName::Sepolia => "sepolia",
+            ProfileName::Base => "base",
+            ProfileName::BaseSepolia => "base-sepolia",
+            ProfileName::Optimism => "optimism",
+            ProfileName::OptimismSepolia => "optimism-sepolia",
+            ProfileName::Arbitrum => "arbitrum",
+            ProfileName::ArbitrumSepolia => "arbitrum-sepolia",
+            ProfileName::Polygon => "polygon",
+            ProfileName::PolygonAmoy => "polygon-amoy",
+            ProfileName::Bsc => "bsc",
+            ProfileName::BscTestnet => "bsc-testnet",
         }
     }
 }
@@ -164,37 +276,62 @@ impl FromStr for ProfileName {
             "production" => Ok(ProfileName::Production),
             "rehearsal" => Ok(ProfileName::Rehearsal),
             "sepolia" => Ok(ProfileName::Sepolia),
-            other => Err(format!("unknown profile {other:?} (expected production, rehearsal or sepolia)")),
+            "base" => Ok(ProfileName::Base),
+            "base-sepolia" => Ok(ProfileName::BaseSepolia),
+            "optimism" => Ok(ProfileName::Optimism),
+            "optimism-sepolia" => Ok(ProfileName::OptimismSepolia),
+            "arbitrum" => Ok(ProfileName::Arbitrum),
+            "arbitrum-sepolia" => Ok(ProfileName::ArbitrumSepolia),
+            "polygon" => Ok(ProfileName::Polygon),
+            "polygon-amoy" => Ok(ProfileName::PolygonAmoy),
+            "bsc" => Ok(ProfileName::Bsc),
+            "bsc-testnet" => Ok(ProfileName::BscTestnet),
+            other => Err(format!(
+                "unknown profile {other:?} (expected production, rehearsal, sepolia, base, base-sepolia, optimism, optimism-sepolia, arbitrum, arbitrum-sepolia, polygon, polygon-amoy, bsc or bsc-testnet)"
+            )),
         }
     }
 }
 
 // ---------------------------------------------------------------- Ethereum assets & token allowlist
 
-/// Which Ethereum-side asset is locked in the HTLC: native ETH (default, omitted from serialized
-/// swap files and bundles so v0.2.x files keep identical bytes and digests) or an allowlisted
-/// 6-decimal ERC-20 stablecoin (`usdt`, `usdc`) locked in `HTLCPoseidonERC20.sol`.
+/// Which EVM-side asset is locked in the HTLC: native ETH (default, omitted from serialized swap
+/// files and bundles so v0.2.x files keep identical bytes and digests), native POL (`pol`, Polygon),
+/// native BNB (`bnb`, BNB Smart Chain), or an allowlisted ERC-20 stablecoin (`usdt`, `usdc`) locked
+/// in `HTLCPoseidonERC20.sol` (Ethereum L1/Sepolia/Rehearsal) or `HTLCPoseidonERC20V2.sol` (multi-EVM).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EthAsset {
     #[default]
     Eth,
+    Pol,
+    Bnb,
     Usdt,
     Usdc,
 }
 
 impl EthAsset {
+    /// Whether this is native ETH (used for serde `skip_serializing_if` to preserve v0.2.x wire format).
+    /// Non-ETH native assets (`pol`, `bnb`) are always serialized explicitly.
     pub fn is_eth(&self) -> bool {
         matches!(self, EthAsset::Eth)
     }
 
+    /// Whether this is a native chain currency (`eth`, `pol`, or `bnb`), locked directly in `HTLCPoseidonV2` / `HTLC`.
+    pub fn is_native(&self) -> bool {
+        matches!(self, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb)
+    }
+
+    /// Whether this is an ERC-20 token (`usdt` or `usdc`).
     pub fn is_erc20(&self) -> bool {
-        !self.is_eth()
+        matches!(self, EthAsset::Usdt | EthAsset::Usdc)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             EthAsset::Eth => "eth",
+            EthAsset::Pol => "pol",
+            EthAsset::Bnb => "bnb",
             EthAsset::Usdt => "usdt",
             EthAsset::Usdc => "usdc",
         }
@@ -203,24 +340,73 @@ impl EthAsset {
     pub fn ticker(self) -> &'static str {
         match self {
             EthAsset::Eth => "ETH",
+            EthAsset::Pol => "POL",
+            EthAsset::Bnb => "BNB",
             EthAsset::Usdt => "USDT",
             EthAsset::Usdc => "USDC",
         }
     }
 
+    /// Default decimals (`18` for native assets, `6` for standard ERC-20 USDT/USDC).
+    /// Prefer [`EthAsset::decimals_for_profile`] whenever a [`ProfileName`] is known (BSC USDT/USDC use 18 decimals).
     pub fn decimals(self) -> u8 {
         match self {
-            EthAsset::Eth => 18,
+            EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb => 18,
             EthAsset::Usdt | EthAsset::Usdc => 6,
+        }
+    }
+
+    /// Decimals of this asset on `profile`: `18` for native assets (`eth`, `pol`, `bnb`) AND for
+    /// Binance-Peg `usdt`/`usdc` on `bsc` / `bsc-testnet`; `6` for `usdt`/`usdc` on all other profiles.
+    pub fn decimals_for_profile(self, profile: ProfileName) -> u8 {
+        match (self, profile) {
+            (EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb, _) => 18,
+            (EthAsset::Usdt | EthAsset::Usdc, ProfileName::Bsc | ProfileName::BscTestnet) => 18,
+            (EthAsset::Usdt | EthAsset::Usdc, _) => 6,
         }
     }
 
     pub fn unit_name(self) -> &'static str {
         match self {
-            EthAsset::Eth => "wei",
+            EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb => "wei",
             EthAsset::Usdt => "micro-USDT",
             EthAsset::Usdc => "micro-USDC",
         }
+    }
+
+    pub fn unit_name_for_profile(self, profile: ProfileName) -> &'static str {
+        match (self, profile) {
+            (EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb, _) => "wei",
+            (EthAsset::Usdt, ProfileName::Bsc | ProfileName::BscTestnet) => "base-USDT",
+            (EthAsset::Usdc, ProfileName::Bsc | ProfileName::BscTestnet) => "base-USDC",
+            (EthAsset::Usdt, _) => "micro-USDT",
+            (EthAsset::Usdc, _) => "micro-USDC",
+        }
+    }
+
+    /// Fail-closed check that `self` is valid on `profile`:
+    /// - `pol` only on `polygon` / `polygon-amoy`;
+    /// - `bnb` only on `bsc` / `bsc-testnet`;
+    /// - `eth` only on ETH-native profiles (`production`, `sepolia`, `rehearsal`, `base*`, `optimism*`, `arbitrum*`);
+    /// - `usdt` / `usdc` only where [`allowed_token_address`] has an allowlisted contract.
+    pub fn validate_for_profile(self, profile: ProfileName) -> Result<(), String> {
+        if self.is_native() {
+            let expected = profile.native_asset();
+            if self != expected {
+                return Err(format!(
+                    "native asset `{self}` ({}) is not valid on the {profile} profile (expected native asset `{expected}`)",
+                    self.ticker()
+                ));
+            }
+            return Ok(());
+        }
+        if allowed_token_address(profile, self).is_none() {
+            return Err(format!(
+                "ERC-20 asset `{self}` ({}) is not allowlisted on the {profile} profile",
+                self.ticker()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -235,9 +421,11 @@ impl FromStr for EthAsset {
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
             "eth" => Ok(EthAsset::Eth),
+            "pol" => Ok(EthAsset::Pol),
+            "bnb" => Ok(EthAsset::Bnb),
             "usdt" => Ok(EthAsset::Usdt),
             "usdc" => Ok(EthAsset::Usdc),
-            other => Err(format!("unknown Ethereum asset {other:?} (expected eth, usdt or usdc)")),
+            other => Err(format!("unknown Ethereum asset {other:?} (expected eth, pol, bnb, usdt or usdc)")),
         }
     }
 }
@@ -258,6 +446,58 @@ pub const SEPOLIA_USDT: [u8; 20] = [
 pub const SEPOLIA_USDC: [u8; 20] = [
     0x1c, 0x7d, 0x4b, 0x19, 0x6c, 0xb0, 0xc7, 0xb0, 0x1d, 0x74, 0x3f, 0xbc, 0x61, 0x16, 0xa9, 0x02, 0x37, 0x9c, 0x72, 0x38,
 ];
+/// Base Mainnet Circle USD Coin (USDC, 6 decimals): `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`.
+pub const BASE_USDC: [u8; 20] = [
+    0x83, 0x35, 0x89, 0xfc, 0xd6, 0xed, 0xb6, 0xe0, 0x8f, 0x4c, 0x7c, 0x32, 0xd4, 0xf7, 0x1b, 0x54, 0xbd, 0xa0, 0x29, 0x13,
+];
+/// Base Sepolia Circle testnet USD Coin (USDC, 6 decimals): `0x036CbD53842c5426634e7929541eC2318f3dCF7e`.
+pub const BASE_SEPOLIA_USDC: [u8; 20] = [
+    0x03, 0x6c, 0xbd, 0x53, 0x84, 0x2c, 0x54, 0x26, 0x63, 0x4e, 0x79, 0x29, 0x54, 0x1e, 0xc2, 0x31, 0x8f, 0x3d, 0xcf, 0x7e,
+];
+/// Optimism Mainnet native Circle USD Coin (USDC, 6 decimals): `0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85`.
+pub const OPTIMISM_USDC: [u8; 20] = [
+    0x0b, 0x2c, 0x63, 0x9c, 0x53, 0x38, 0x13, 0xf4, 0xaa, 0x9d, 0x78, 0x37, 0xca, 0xf6, 0x26, 0x53, 0xd0, 0x97, 0xff, 0x85,
+];
+/// Optimism Mainnet canonical Tether USD (USDT, 6 decimals): `0x94b008aA00579c1307B0EF2c499aD98a8ce58e58`.
+pub const OPTIMISM_USDT: [u8; 20] = [
+    0x94, 0xb0, 0x08, 0xaa, 0x00, 0x57, 0x9c, 0x13, 0x07, 0xb0, 0xef, 0x2c, 0x49, 0x9a, 0xd9, 0x8a, 0x8c, 0xe5, 0x8e, 0x58,
+];
+/// Optimism Sepolia Circle testnet USD Coin (USDC, 6 decimals): `0x5fd84259d66Cd46123540766Be93DFE6D43130D7`.
+pub const OPTIMISM_SEPOLIA_USDC: [u8; 20] = [
+    0x5f, 0xd8, 0x42, 0x59, 0xd6, 0x6c, 0xd4, 0x61, 0x23, 0x54, 0x07, 0x66, 0xbe, 0x93, 0xdf, 0xe6, 0xd4, 0x31, 0x30, 0xd7,
+];
+/// Arbitrum One native Circle USD Coin (USDC, 6 decimals): `0xaf88d065e77c8cC2239327C5EDb3A432268e5831`.
+pub const ARBITRUM_USDC: [u8; 20] = [
+    0xaf, 0x88, 0xd0, 0x65, 0xe7, 0x7c, 0x8c, 0xc2, 0x23, 0x93, 0x27, 0xc5, 0xed, 0xb3, 0xa4, 0x32, 0x26, 0x8e, 0x58, 0x31,
+];
+/// Arbitrum One canonical Tether USD (USDT, 6 decimals): `0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9`.
+pub const ARBITRUM_USDT: [u8; 20] = [
+    0xfd, 0x08, 0x6b, 0xc7, 0xcd, 0x5c, 0x48, 0x1d, 0xcc, 0x9c, 0x85, 0xeb, 0xe4, 0x78, 0xa1, 0xc0, 0xb6, 0x9f, 0xcb, 0xb9,
+];
+/// Arbitrum Sepolia Circle testnet USD Coin (USDC, 6 decimals): `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d`.
+pub const ARBITRUM_SEPOLIA_USDC: [u8; 20] = [
+    0x75, 0xfa, 0xf1, 0x14, 0xea, 0xfb, 0x1b, 0xdb, 0xe2, 0xf0, 0x31, 0x6d, 0xf8, 0x93, 0xfd, 0x58, 0xce, 0x46, 0xaa, 0x4d,
+];
+/// Polygon PoS native Circle USD Coin (USDC, 6 decimals): `0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359`.
+pub const POLYGON_USDC: [u8; 20] = [
+    0x3c, 0x49, 0x9c, 0x54, 0x2c, 0xef, 0x5e, 0x38, 0x11, 0xe1, 0x19, 0x2c, 0xe7, 0x0d, 0x8c, 0xc0, 0x3d, 0x5c, 0x33, 0x59,
+];
+/// Polygon PoS Tether USD (USDT, 6 decimals): `0xc2132D05D31c914a87C6611C10748AEb04B58e8F`.
+pub const POLYGON_USDT: [u8; 20] = [
+    0xc2, 0x13, 0x2d, 0x05, 0xd3, 0x1c, 0x91, 0x4a, 0x87, 0xc6, 0x61, 0x1c, 0x10, 0x74, 0x8a, 0xeb, 0x04, 0xb5, 0x8e, 0x8f,
+];
+/// Polygon Amoy Circle testnet USD Coin (USDC, 6 decimals): `0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582`.
+pub const POLYGON_AMOY_USDC: [u8; 20] = [
+    0x41, 0xe9, 0x4e, 0xb0, 0x19, 0xc0, 0x76, 0x2f, 0x9b, 0xfc, 0xf9, 0xfb, 0x1e, 0x58, 0x72, 0x5b, 0xfb, 0x0e, 0x75, 0x82,
+];
+/// BNB Smart Chain Binance-Peg Tether USD (USDT, 18 decimals): `0x55d398326f99059fF775485246999027B3197955`.
+pub const BSC_USDT: [u8; 20] = [
+    0x55, 0xd3, 0x98, 0x32, 0x6f, 0x99, 0x05, 0x9f, 0xf7, 0x75, 0x48, 0x52, 0x46, 0x99, 0x90, 0x27, 0xb3, 0x19, 0x79, 0x55,
+];
+/// BNB Smart Chain Binance-Peg USD Coin (USDC, 18 decimals): `0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d`.
+pub const BSC_USDC: [u8; 20] = [
+    0x8a, 0xc7, 0x6a, 0x51, 0xcc, 0x95, 0x0d, 0x98, 0x22, 0xd6, 0x8b, 0x83, 0xfe, 0x1a, 0xd9, 0x7b, 0x32, 0xcd, 0x58, 0x0d,
+];
 /// Local Hardhat / rehearsal USDT (Hardhat Account #0, nonce 0): `0x5FbDB2315678afecb367f032d93F642f64180aa3`.
 pub const LOCAL_USDT: [u8; 20] = [
     0x5f, 0xbd, 0xb2, 0x31, 0x56, 0x78, 0xaf, 0xec, 0xb3, 0x67, 0xf0, 0x32, 0xd9, 0x3f, 0x64, 0x2f, 0x64, 0x18, 0x0a, 0xa3,
@@ -267,16 +507,37 @@ pub const LOCAL_USDC: [u8; 20] = [
     0xe7, 0xf1, 0x72, 0x5e, 0x77, 0x34, 0xce, 0x28, 0x8f, 0x83, 0x67, 0xe1, 0xbb, 0x14, 0x3e, 0x90, 0xbb, 0x3f, 0x05, 0x12,
 ];
 
-/// Allowlisted ERC-20 token contract address for `(profile, asset)`, or `None` for native ETH.
+/// Allowlisted ERC-20 token contract address for `(profile, asset)`, or `None` for native assets
+/// and any chain/token pair without a canonical allowlisted deployment (fail closed; mirrors
+/// `eth/contracts/HTLCPoseidonERC20V2.sol::isAllowedToken`).
 pub fn allowed_token_address(profile: ProfileName, asset: EthAsset) -> Option<[u8; 20]> {
     match (profile, asset) {
-        (_, EthAsset::Eth) => None,
+        (_, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => None,
         (ProfileName::Production, EthAsset::Usdt) => Some(MAINNET_USDT),
         (ProfileName::Production, EthAsset::Usdc) => Some(MAINNET_USDC),
         (ProfileName::Sepolia, EthAsset::Usdt) => Some(SEPOLIA_USDT),
         (ProfileName::Sepolia, EthAsset::Usdc) => Some(SEPOLIA_USDC),
         (ProfileName::Rehearsal, EthAsset::Usdt) => Some(LOCAL_USDT),
         (ProfileName::Rehearsal, EthAsset::Usdc) => Some(LOCAL_USDC),
+        (ProfileName::Base, EthAsset::Usdc) => Some(BASE_USDC),
+        (ProfileName::Base, EthAsset::Usdt) => None,
+        (ProfileName::BaseSepolia, EthAsset::Usdc) => Some(BASE_SEPOLIA_USDC),
+        (ProfileName::BaseSepolia, EthAsset::Usdt) => None,
+        (ProfileName::Optimism, EthAsset::Usdc) => Some(OPTIMISM_USDC),
+        (ProfileName::Optimism, EthAsset::Usdt) => Some(OPTIMISM_USDT),
+        (ProfileName::OptimismSepolia, EthAsset::Usdc) => Some(OPTIMISM_SEPOLIA_USDC),
+        (ProfileName::OptimismSepolia, EthAsset::Usdt) => None,
+        (ProfileName::Arbitrum, EthAsset::Usdc) => Some(ARBITRUM_USDC),
+        (ProfileName::Arbitrum, EthAsset::Usdt) => Some(ARBITRUM_USDT),
+        (ProfileName::ArbitrumSepolia, EthAsset::Usdc) => Some(ARBITRUM_SEPOLIA_USDC),
+        (ProfileName::ArbitrumSepolia, EthAsset::Usdt) => None,
+        (ProfileName::Polygon, EthAsset::Usdc) => Some(POLYGON_USDC),
+        (ProfileName::Polygon, EthAsset::Usdt) => Some(POLYGON_USDT),
+        (ProfileName::PolygonAmoy, EthAsset::Usdc) => Some(POLYGON_AMOY_USDC),
+        (ProfileName::PolygonAmoy, EthAsset::Usdt) => None,
+        (ProfileName::Bsc, EthAsset::Usdt) => Some(BSC_USDT),
+        (ProfileName::Bsc, EthAsset::Usdc) => Some(BSC_USDC),
+        (ProfileName::BscTestnet, EthAsset::Usdt | EthAsset::Usdc) => None,
     }
 }
 
@@ -439,14 +700,24 @@ pub struct Gates {
     pub d_offset: u64,
     /// Refuse a swap of more than this many micro-NOID (`None` = no cap).
     pub max_noid_micro: Option<u64>,
-    /// Refuse a swap of more than this many wei (`None` = no cap).
+    /// Refuse a swap of more than this many native wei (ETH, POL, or BNB; `None` = no cap).
     pub max_eth_wei: Option<u128>,
-    /// Refuse an ERC-20 USDT swap of more than this many 6-decimal base units (`None` = no cap).
+    /// Refuse an ERC-20 USDT swap of more than this many base units (`10^-6` on ETH/L2/Polygon, `10^-18` on BSC; `None` = no cap).
     pub max_usdt_units: Option<u128>,
-    /// Refuse an ERC-20 USDC swap of more than this many 6-decimal base units (`None` = no cap).
+    /// Refuse an ERC-20 USDC swap of more than this many base units (`10^-6` on ETH/L2/Polygon, `10^-18` on BSC; `None` = no cap).
     pub max_usdc_units: Option<u128>,
     /// Refuse any Ethereum chain id not in this list (`None` = any).
     pub eth_chain_ids: Option<&'static [u64]>,
+    /// Minimum head-minus-lock block confirmation floor on top of `finalized_block >= lock_block`
+    /// (`0` on Ethereum L1/L2s where `finalized` is L1 Casper-FFG; `64` on Polygon PoS, `30` on BSC PoSA).
+    pub min_eth_confirmations: u64,
+    /// Maximum allowed finalized-block timestamp skew between two independent EVM RPCs (seconds; 768 s = 2 L1 epochs).
+    pub max_eth_finalized_diff_s: u64,
+    /// Maximum finalized-block height difference between two independent EVM RPCs
+    /// (64 on Ethereum L1, 400 on Base/OP/Polygon, 3,200 on Arbitrum, 1,024 on BSC).
+    /// Enforced alongside `max_eth_finalized_diff_s` (and acts as the fallback on non-mainnet
+    /// profiles when either RPC omits `finalized_timestamp`).
+    pub max_eth_finalized_diff_blocks: u64,
     /// Producer-concentration screen (threat T21, `docs/bob-concentration-gate.md`): the long window, in Parano1d blocks (about 24 hours).
     pub producer_window_long: u64,
     /// The short window (about 6 hours, the span of a swap). Both windows must pass.
@@ -488,6 +759,9 @@ pub const PRODUCTION: Gates = Gates {
     max_usdt_units: Some(2_500_000_000),
     max_usdc_units: Some(2_500_000_000),
     eth_chain_ids: Some(&[1]),
+    min_eth_confirmations: 0,
+    max_eth_finalized_diff_s: 768,
+    max_eth_finalized_diff_blocks: 64,
     producer_window_long: 2_880,
     producer_window_short: 720,
     producer_limit_permille: 350,
@@ -523,6 +797,9 @@ pub const REHEARSAL: Gates = Gates {
     max_usdt_units: Some(25_000_000),
     max_usdc_units: Some(25_000_000),
     eth_chain_ids: Some(&[31_337]),
+    min_eth_confirmations: 0,
+    max_eth_finalized_diff_s: 768,
+    max_eth_finalized_diff_blocks: 64,
     producer_window_long: 2_880,
     producer_window_short: 720,
     producer_limit_permille: 280,
@@ -559,11 +836,181 @@ pub const SEPOLIA: Gates = Gates {
     max_usdt_units: Some(25_000_000),
     max_usdc_units: Some(25_000_000),
     eth_chain_ids: Some(&[11_155_111]),
+    min_eth_confirmations: 0,
+    max_eth_finalized_diff_s: 768,
+    max_eth_finalized_diff_blocks: 64,
     producer_window_long: 2_880,
     producer_window_short: 720,
     producer_limit_permille: 280,
     producer_top_two_permille: 500,
     producer_gate_enforced: false,
+};
+
+/// Base Mainnet (OP Stack L2, chain 8453): L1-derived finality (1,440 s), M_A 2,100 s, W_A 7,200 s.
+/// Caps: 20,000 NOID, 1 ETH, 2,500 USDC (6-dec; USDT not allowlisted on Base).
+pub const BASE: Gates = Gates {
+    name: ProfileName::Base,
+    tau_fast_s: 20,
+    w_a_s: 7_200,
+    w_a_min_s: 5_400,
+    m_a_s: 2_100,
+    delta_detect_s: 300,
+    p_auth_budget_s: 20,
+    eth_finality_s: 1_440,
+    de_s: 120,
+    ra_s: 120,
+    tx_grace_s: 600,
+    min_cancel_age_s: 600,
+    abort_after_cancel_s: 3_600,
+    b_epoch_budget: 144,
+    b_fee: 60,
+    b_final: 19,
+    b_safety: 31,
+    b_fund: 10,
+    b_bob: 60,
+    margin: 18,
+    d_offset: 738,
+    max_noid_micro: Some(20_000_000_000),
+    max_eth_wei: Some(1_000_000_000_000_000_000),
+    max_usdt_units: Some(2_500_000_000),
+    max_usdc_units: Some(2_500_000_000),
+    eth_chain_ids: Some(&[8_453]),
+    min_eth_confirmations: 0,
+    max_eth_finalized_diff_s: 768,
+    max_eth_finalized_diff_blocks: 400,
+    producer_window_long: 2_880,
+    producer_window_short: 720,
+    producer_limit_permille: 350,
+    producer_top_two_permille: 500,
+    producer_gate_enforced: true,
+};
+
+/// Base Sepolia testnet (chain 84532): same L2 timing envelope as Base, testnet caps (20 NOID, 0.01 ETH, 25 USDC).
+pub const BASE_SEPOLIA: Gates = Gates {
+    name: ProfileName::BaseSepolia,
+    max_noid_micro: Some(20_000_000),
+    max_eth_wei: Some(10_000_000_000_000_000),
+    max_usdt_units: Some(25_000_000),
+    max_usdc_units: Some(25_000_000),
+    eth_chain_ids: Some(&[84_532]),
+    producer_limit_permille: 280,
+    producer_gate_enforced: false,
+    ..BASE
+};
+
+/// Optimism Mainnet (OP Stack L2, chain 10): L1-derived finality (1,440 s), M_A 2,100 s, W_A 7,200 s.
+/// Caps: 20,000 NOID, 1 ETH, 2,500 USDT/USDC (6-dec).
+pub const OPTIMISM: Gates = Gates {
+    name: ProfileName::Optimism,
+    eth_chain_ids: Some(&[10]),
+    max_eth_finalized_diff_blocks: 400,
+    ..BASE
+};
+
+/// Optimism Sepolia testnet (chain 11155420): same L2 timing envelope, testnet caps (20 NOID, 0.01 ETH, 25 USDC).
+pub const OPTIMISM_SEPOLIA: Gates = Gates {
+    name: ProfileName::OptimismSepolia,
+    eth_chain_ids: Some(&[11_155_420]),
+    ..BASE_SEPOLIA
+};
+
+/// Arbitrum One (Nitro L2, chain 42161): L1-derived finality (1,440 s), M_A 2,100 s, W_A 7,200 s.
+/// 250 ms L2 blocks => 3,200-block fallback finalized-diff limit (~2 L1 epochs); time-based 768 s check is primary.
+/// Caps: 20,000 NOID, 1 ETH, 2,500 USDT/USDC (6-dec).
+pub const ARBITRUM: Gates = Gates {
+    name: ProfileName::Arbitrum,
+    eth_chain_ids: Some(&[42_161]),
+    max_eth_finalized_diff_blocks: 3_200,
+    ..BASE
+};
+
+/// Arbitrum Sepolia testnet (chain 421614): same L2 timing envelope, testnet caps (20 NOID, 0.01 ETH, 25 USDC).
+pub const ARBITRUM_SEPOLIA: Gates = Gates {
+    name: ProfileName::ArbitrumSepolia,
+    eth_chain_ids: Some(&[421_614]),
+    max_eth_finalized_diff_blocks: 3_200,
+    ..BASE_SEPOLIA
+};
+
+/// Polygon PoS Mainnet (chain 137): PoS fast finality (300 s budget) + 64-confirmation floor.
+/// Caps: 20,000 NOID, 5,000 POL, 2,500 USDT/USDC (6-dec).
+pub const POLYGON: Gates = Gates {
+    name: ProfileName::Polygon,
+    tau_fast_s: 20,
+    w_a_s: 3_600,
+    w_a_min_s: 2_400,
+    m_a_s: 900,
+    delta_detect_s: 180,
+    p_auth_budget_s: 20,
+    eth_finality_s: 300,
+    de_s: 120,
+    ra_s: 120,
+    tx_grace_s: 480,
+    min_cancel_age_s: 600,
+    abort_after_cancel_s: 1_800,
+    b_epoch_budget: 144,
+    b_fee: 60,
+    b_final: 19,
+    b_safety: 31,
+    b_fund: 10,
+    b_bob: 60,
+    margin: 18,
+    d_offset: 552,
+    max_noid_micro: Some(20_000_000_000),
+    max_eth_wei: Some(5_000_000_000_000_000_000_000),
+    max_usdt_units: Some(2_500_000_000),
+    max_usdc_units: Some(2_500_000_000),
+    eth_chain_ids: Some(&[137]),
+    min_eth_confirmations: 64,
+    max_eth_finalized_diff_s: 768,
+    max_eth_finalized_diff_blocks: 400,
+    producer_window_long: 2_880,
+    producer_window_short: 720,
+    producer_limit_permille: 350,
+    producer_top_two_permille: 500,
+    producer_gate_enforced: true,
+};
+
+/// Polygon Amoy testnet (chain 80002): 16-confirmation floor, testnet caps (20 NOID, 50 POL, 25 USDC).
+pub const POLYGON_AMOY: Gates = Gates {
+    name: ProfileName::PolygonAmoy,
+    max_noid_micro: Some(20_000_000),
+    max_eth_wei: Some(50_000_000_000_000_000_000),
+    max_usdt_units: Some(25_000_000),
+    max_usdc_units: Some(25_000_000),
+    eth_chain_ids: Some(&[80_002]),
+    min_eth_confirmations: 16,
+    producer_limit_permille: 280,
+    producer_gate_enforced: false,
+    ..POLYGON
+};
+
+/// BNB Smart Chain Mainnet (chain 56): PoSA fast finality (300 s budget) + 30-confirmation floor.
+/// Caps: 20,000 NOID, 5 BNB, 2,500 USDT/USDC (18-decimal Binance-Peg tokens!).
+pub const BSC: Gates = Gates {
+    name: ProfileName::Bsc,
+    max_eth_wei: Some(5_000_000_000_000_000_000),
+    max_usdt_units: Some(2_500_000_000_000_000_000_000),
+    max_usdc_units: Some(2_500_000_000_000_000_000_000),
+    eth_chain_ids: Some(&[56]),
+    min_eth_confirmations: 30,
+    max_eth_finalized_diff_s: 768,
+    max_eth_finalized_diff_blocks: 1_024,
+    ..POLYGON
+};
+
+/// BNB Smart Chain Testnet (chain 97): 15-confirmation floor, testnet caps (20 NOID, 0.05 BNB; no allowlisted ERC-20).
+pub const BSC_TESTNET: Gates = Gates {
+    name: ProfileName::BscTestnet,
+    max_noid_micro: Some(20_000_000),
+    max_eth_wei: Some(50_000_000_000_000_000),
+    max_usdt_units: Some(25_000_000_000_000_000_000),
+    max_usdc_units: Some(25_000_000_000_000_000_000),
+    eth_chain_ids: Some(&[97]),
+    min_eth_confirmations: 15,
+    producer_limit_permille: 280,
+    producer_gate_enforced: false,
+    ..BSC
 };
 
 // ---------------------------------------------------------------- chain facts and production values
@@ -663,12 +1110,190 @@ pub const HTLC_POSEIDON_ERC20_CODE_HASH: [u8; 32] = [
     0x52, 0x2b, 0x74, 0xac, 0xeb, 0x02, 0x11, 0x26, 0x81, 0x23, 0xde, 0x1f, 0x84, 0x0d, 0xd6, 0x24,
 ];
 
-/// The code hash a swap file of this `(lock_kind, asset)` pair must pin.
-/// ERC-20 (`usdt` / `usdc`) is supported only with `LockKind::Poseidon` (`HTLCPoseidonERC20`).
+/// `keccak256` of the runtime code of `eth/contracts/HTLCPoseidonERC20V2.sol` (the artifact's `deployedBytecode`, 18,053 bytes, Hardhat with
+/// solc 0.8.24, optimizer 200, `cancun`), `0x3d9a5ca2..36fb3`. The code hash for multi-EVM ERC-20 (`usdt` / `usdc`) swaps on Base, Optimism,
+/// Arbitrum One, Polygon PoS, BNB Smart Chain, and their testnets (zero constructor args and zero immutables; compile-time chain-dispatched
+/// token allowlist). A unit test compares it with the local artifact whenever `eth/artifacts` has been compiled.
+pub const HTLC_POSEIDON_ERC20_V2_CODE_HASH: [u8; 32] = [
+    0x3d, 0x9a, 0x5c, 0xa2, 0x19, 0x33, 0xca, 0x24, 0xec, 0x32, 0x3a, 0x6b, 0x46, 0xf5, 0xb6, 0xc5,
+    0xc0, 0x61, 0xaa, 0x29, 0xd5, 0xad, 0xdd, 0x3f, 0x51, 0x8a, 0xe5, 0x33, 0x26, 0xa3, 0x6f, 0xb3,
+];
+
+// ---------------------------------------------------------------- pinned HTLC contract deployments
+
+/// Pinned Ethereum Mainnet (`production`, chain 1) native ETH `HTLCPoseidonV2` deployment (EIP-55).
+pub const MAINNET_HTLC_POSEIDON_V2_STR: &str = "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70";
+pub const MAINNET_HTLC_POSEIDON_V2: [u8; 20] = [
+    0x4e, 0x36, 0x4c, 0xc8, 0x6e, 0xdb, 0xf3, 0x07, 0xcc, 0x6f, 0x33, 0x6f, 0x3a, 0x72, 0xe1, 0xa2, 0x4d, 0x28, 0x4d, 0x70,
+];
+/// Pinned Ethereum Mainnet (`production`, chain 1) ERC-20 `HTLCPoseidonERC20` deployment (EIP-55).
+pub const MAINNET_HTLC_POSEIDON_ERC20_STR: &str = "0x921f6A054D99cAf681D74Ca1508476B914F98507";
+pub const MAINNET_HTLC_POSEIDON_ERC20: [u8; 20] = [
+    0x92, 0x1f, 0x6a, 0x05, 0x4d, 0x99, 0xca, 0xf6, 0x81, 0xd7, 0x4c, 0xa1, 0x50, 0x84, 0x76, 0xb9, 0x14, 0xf9, 0x85, 0x07,
+];
+/// Pinned Ethereum Sepolia (`sepolia`, chain 11155111) native ETH `HTLCPoseidonV2` deployment (EIP-55).
+pub const SEPOLIA_HTLC_POSEIDON_V2_STR: &str = "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF";
+pub const SEPOLIA_HTLC_POSEIDON_V2: [u8; 20] = [
+    0x48, 0xce, 0x4d, 0x6c, 0xf3, 0xc1, 0x75, 0x73, 0x75, 0x32, 0x01, 0x7e, 0x82, 0xb9, 0x26, 0x1b, 0x51, 0xf8, 0xe5, 0xef,
+];
+/// Pinned Ethereum Sepolia (`sepolia`, chain 11155111) ERC-20 `HTLCPoseidonERC20` deployment (EIP-55).
+pub const SEPOLIA_HTLC_POSEIDON_ERC20_STR: &str = "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33";
+pub const SEPOLIA_HTLC_POSEIDON_ERC20: [u8; 20] = [
+    0xdd, 0x5e, 0x29, 0xc8, 0x7d, 0xa2, 0x46, 0x5e, 0x0e, 0xcf, 0x7c, 0xc7, 0x80, 0x5a, 0x6f, 0xbf, 0xbf, 0x60, 0x8b, 0x33,
+];
+/// Dual-RPC verified multi-EVM mainnet native `HTLCPoseidonV2` deployment (identical across
+/// Base `8453`, Optimism `10`, Arbitrum One `42161`, Polygon PoS `137`, BNB Smart Chain `56`; EIP-55).
+pub const MULTI_EVM_HTLC_POSEIDON_V2_STR: &str = "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733";
+pub const MULTI_EVM_HTLC_POSEIDON_V2: [u8; 20] = [
+    0xa3, 0x79, 0x60, 0xe5, 0xfc, 0x51, 0xa9, 0x0c, 0xa3, 0x97, 0xc5, 0x22, 0x1b, 0xfb, 0x74, 0x22, 0xeb, 0xc7, 0x77, 0x33,
+];
+/// Dual-RPC verified multi-EVM mainnet ERC-20 `HTLCPoseidonERC20V2` deployment (identical across
+/// Base `8453`, Optimism `10`, Arbitrum One `42161`, Polygon PoS `137`, BNB Smart Chain `56`; EIP-55).
+pub const MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR: &str = "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8";
+pub const MULTI_EVM_HTLC_POSEIDON_ERC20_V2: [u8; 20] = [
+    0x7a, 0x39, 0xa9, 0x89, 0xe4, 0x23, 0xa3, 0x4f, 0xe9, 0xf0, 0x00, 0xdb, 0xad, 0x90, 0xa6, 0x6d, 0xa6, 0xa7, 0xaf, 0xe8,
+];
+
+/// Pinned HTLC deployment address (`[u8; 20]`) for `(profile, asset)`, or `None` when no deployment is
+/// pinned (local/testnets other than Sepolia, or any invalid/unallowlisted `(profile, asset)` pair).
+pub fn pinned_htlc_address(profile: ProfileName, asset: EthAsset) -> Option<[u8; 20]> {
+    if asset.validate_for_profile(profile).is_err() {
+        return None;
+    }
+    match (profile, asset.is_native()) {
+        (ProfileName::Production, true) => Some(MAINNET_HTLC_POSEIDON_V2),
+        (ProfileName::Production, false) => Some(MAINNET_HTLC_POSEIDON_ERC20),
+        (ProfileName::Sepolia, true) => Some(SEPOLIA_HTLC_POSEIDON_V2),
+        (ProfileName::Sepolia, false) => Some(SEPOLIA_HTLC_POSEIDON_ERC20),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            true,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_V2),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            false,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+        _ => None,
+    }
+}
+
+/// Pinned HTLC deployment address (EIP-55 checksummed `&'static str`) for `(profile, asset)`, or `None`.
+pub fn pinned_htlc_address_str(profile: ProfileName, asset: EthAsset) -> Option<&'static str> {
+    if asset.validate_for_profile(profile).is_err() {
+        return None;
+    }
+    match (profile, asset.is_native()) {
+        (ProfileName::Production, true) => Some(MAINNET_HTLC_POSEIDON_V2_STR),
+        (ProfileName::Production, false) => Some(MAINNET_HTLC_POSEIDON_ERC20_STR),
+        (ProfileName::Sepolia, true) => Some(SEPOLIA_HTLC_POSEIDON_V2_STR),
+        (ProfileName::Sepolia, false) => Some(SEPOLIA_HTLC_POSEIDON_ERC20_STR),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            true,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_V2_STR),
+        (
+            ProfileName::Base
+            | ProfileName::Optimism
+            | ProfileName::Arbitrum
+            | ProfileName::Polygon
+            | ProfileName::Bsc,
+            false,
+        ) => Some(MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR),
+        _ => None,
+    }
+}
+
+/// Fail-closed check that `contract` matches the pinned HTLC deployment for `(profile, asset)`.
+///
+/// - On every mainnet (`production`, `base`, `optimism`, `arbitrum`, `polygon`, `bsc`), no unknown or
+///   overridden contract address is permitted: `contract` must match [`pinned_htlc_address`] exactly.
+/// - On testnets and rehearsal, custom deployments remain allowed (still rejecting invalid `(profile, asset)`
+///   pairs and the all-zero address) because runtime code-hash pinning verifies the contract bytecode.
+pub fn check_pinned_htlc_address(
+    profile: ProfileName,
+    asset: EthAsset,
+    contract: [u8; 20],
+) -> Result<(), String> {
+    asset.validate_for_profile(profile)?;
+    if contract == [0u8; 20] {
+        return Err(format!(
+            "all-zero HTLC contract address is refused on {profile} for asset `{asset}`"
+        ));
+    }
+    if profile.is_mainnet() {
+        let Some(expected) = pinned_htlc_address(profile, asset) else {
+            return Err(format!(
+                "no pinned mainnet HTLC contract for ({profile}, `{asset}`): refusing"
+            ));
+        };
+        if contract != expected {
+            let expected_str = pinned_htlc_address_str(profile, asset).unwrap_or("unknown");
+            return Err(format!(
+                "contract 0x{} is not the pinned {profile} mainnet HTLC for `{asset}` ({expected_str}): mainnet overrides are refused",
+                hex::encode(contract)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The code hash a swap file of this `(profile, lock_kind, asset)` triple must pin.
+/// - Native assets (`eth`, `pol`, `bnb`): `HTLC_CODE_HASH` (`sha256`) or `HTLC_POSEIDON_V2_CODE_HASH` (`poseidon`).
+/// - ERC-20 (`usdt`, `usdc`): `poseidon` only; `HTLC_POSEIDON_ERC20_CODE_HASH` on `production`/`sepolia`/`rehearsal`,
+///   and `HTLC_POSEIDON_ERC20_V2_CODE_HASH` on all multi-EVM profiles (Base/Optimism/Arbitrum/Polygon/BSC + testnets).
+pub fn code_hash_for_profile_asset(
+    profile: ProfileName,
+    kind: crate::secret::LockKind,
+    asset: EthAsset,
+) -> Result<[u8; 32], String> {
+    match (kind, asset) {
+        (crate::secret::LockKind::Sha256, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => {
+            asset.validate_for_profile(profile)?;
+            Ok(HTLC_CODE_HASH)
+        }
+        (crate::secret::LockKind::Poseidon, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => {
+            asset.validate_for_profile(profile)?;
+            Ok(HTLC_POSEIDON_V2_CODE_HASH)
+        }
+        (crate::secret::LockKind::Poseidon, EthAsset::Usdt | EthAsset::Usdc) => {
+            asset.validate_for_profile(profile)?;
+            if profile.uses_erc20_v2() {
+                Ok(HTLC_POSEIDON_ERC20_V2_CODE_HASH)
+            } else {
+                Ok(HTLC_POSEIDON_ERC20_CODE_HASH)
+            }
+        }
+        (crate::secret::LockKind::Sha256, EthAsset::Usdt | EthAsset::Usdc) => {
+            let contract = if profile.uses_erc20_v2() {
+                "HTLCPoseidonERC20V2"
+            } else {
+                "HTLCPoseidonERC20"
+            };
+            Err(format!(
+                "ERC-20 asset `{asset}` requires --eth-lock-kind poseidon ({contract}); the sha256 lock kind supports native assets only"
+            ))
+        }
+    }
+}
+
+/// The code hash a swap file of this `(lock_kind, asset)` pair must pin (Ethereum L1/Sepolia/Rehearsal V1 default).
+/// Prefer [`code_hash_for_profile_asset`] whenever the [`ProfileName`] is known.
 pub fn code_hash_for_asset(kind: crate::secret::LockKind, asset: EthAsset) -> Result<[u8; 32], String> {
     match (kind, asset) {
-        (crate::secret::LockKind::Sha256, EthAsset::Eth) => Ok(HTLC_CODE_HASH),
-        (crate::secret::LockKind::Poseidon, EthAsset::Eth) => Ok(HTLC_POSEIDON_V2_CODE_HASH),
+        (crate::secret::LockKind::Sha256, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => Ok(HTLC_CODE_HASH),
+        (crate::secret::LockKind::Poseidon, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => Ok(HTLC_POSEIDON_V2_CODE_HASH),
         (crate::secret::LockKind::Poseidon, EthAsset::Usdt | EthAsset::Usdc) => Ok(HTLC_POSEIDON_ERC20_CODE_HASH),
         (crate::secret::LockKind::Sha256, EthAsset::Usdt | EthAsset::Usdc) => Err(format!(
             "ERC-20 asset `{asset}` requires --eth-lock-kind poseidon (HTLCPoseidonERC20); the sha256 lock kind supports native ETH only"
@@ -782,9 +1407,9 @@ impl fmt::Display for GateError {
             GateError::AssetAmountAboveCap { profile, asset, units, cap } => write!(
                 f,
                 "the {profile} profile refuses {units} {}: its cap is {cap} {} ({} {})",
-                asset.unit_name(),
-                asset.unit_name(),
-                cap / 10u128.pow(u32::from(asset.decimals())),
+                asset.unit_name_for_profile(*profile),
+                asset.unit_name_for_profile(*profile),
+                cap / 10u128.pow(u32::from(asset.decimals_for_profile(*profile))),
                 asset.ticker()
             ),
             GateError::ChainNotAllowed { profile, chain_id, allowed } => {
@@ -950,10 +1575,11 @@ impl Gates {
         self.b_fund + self.b_final + self.b_bob + self.rhs_i1_eth_for_window(self.w_a_s) + self.margin
     }
 
-    /// The per-swap amount cap for `asset` in its base units (`10^-18` wei for ETH, `10^-6` base units for USDT/USDC).
+    /// The per-swap amount cap for `asset` in its base units (`10^-18` wei for native ETH/POL/BNB,
+    /// `10^-6` for ERC-20 USDT/USDC on ETH/L2/Polygon, `10^-18` for Binance-Peg USDT/USDC on BSC).
     pub fn max_eth_asset_units(&self, asset: EthAsset) -> Option<u128> {
         match asset {
-            EthAsset::Eth => self.max_eth_wei,
+            EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb => self.max_eth_wei,
             EthAsset::Usdt => self.max_usdt_units,
             EthAsset::Usdc => self.max_usdc_units,
         }
@@ -977,7 +1603,7 @@ impl Gates {
             if amount_units > cap {
                 return Err(match asset {
                     EthAsset::Eth => GateError::EthAmountAboveCap { profile: self.name, wei: amount_units, cap },
-                    EthAsset::Usdt | EthAsset::Usdc => GateError::AssetAmountAboveCap {
+                    EthAsset::Pol | EthAsset::Bnb | EthAsset::Usdt | EthAsset::Usdc => GateError::AssetAmountAboveCap {
                         profile: self.name,
                         asset,
                         units: amount_units,
@@ -1118,18 +1744,21 @@ impl Gates {
                 return bad(format!("producer {what} {limit} permille is outside 1..=999"));
             }
         }
-        // Only the production profile enforces; the others warn (owner decision D3).
-        if self.producer_gate_enforced != (self.name == ProfileName::Production) {
-            return bad("the producer screen is enforced under the production profile and warns under every other one".into());
+        // Every mainnet profile enforces; testnets and rehearsal warn (owner decision D3).
+        if self.producer_gate_enforced != self.name.is_mainnet() {
+            return bad("the producer screen is enforced under every mainnet profile and warns under testnets/rehearsal".into());
         }
-        // Every profile carries all caps (NOID, ETH, USDT, USDC, and chain id).
+        if self.max_eth_finalized_diff_s == 0 || self.max_eth_finalized_diff_blocks == 0 {
+            return bad("max_eth_finalized_diff_s and max_eth_finalized_diff_blocks must be non-zero".into());
+        }
+        // Every profile carries all caps (NOID, native, USDT, USDC, and chain id).
         let capped = self.max_noid_micro.is_some()
             && self.max_eth_wei.is_some()
             && self.max_usdt_units.is_some()
             && self.max_usdc_units.is_some()
             && self.eth_chain_ids.is_some();
         if !capped {
-            return bad("every profile (production, rehearsal, sepolia) must cap the NOID amount, the ETH/USDT/USDC amounts and the chain".into());
+            return bad("every profile must cap the NOID amount, the native/USDT/USDC amounts and the chain".into());
         }
         Ok(())
     }
@@ -1868,6 +2497,337 @@ mod tests {
         assert!(noid_final(d - 1, d - 19) && alice_refund_ready(d - 1, d));
         // ... and a claim one block later is not.
         assert!(!noid_final(d - 1, d - 18));
+    }
+
+    /// The compiled-in code hash of `HTLCPoseidonERC20V2.sol` is the keccak256 of the local artifact's `deployedBytecode`.
+    /// Skipped (with a note) when `eth/artifacts` has not been compiled on this machine.
+    #[test]
+    fn htlc_poseidon_erc20_v2_code_hash_is_the_local_artifacts_runtime_code_hash() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../eth/artifacts/contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("SKIPPED: {} does not exist (run `npx hardhat compile` in eth/)", path.display());
+            return;
+        };
+        let artifact: serde_json::Value = serde_json::from_str(&text).expect("artifact is JSON");
+        let code = artifact["deployedBytecode"].as_str().expect("artifact has deployedBytecode");
+        let bytes = hex::decode(code.trim_start_matches("0x")).expect("deployedBytecode is hex");
+        assert_eq!(bytes.len(), 18_053);
+        assert_eq!(
+            crate::watch::eth::keccak256(&bytes),
+            HTLC_POSEIDON_ERC20_V2_CODE_HASH,
+            "HTLC_POSEIDON_ERC20_V2_CODE_HASH is stale: eth/contracts/HTLCPoseidonERC20V2.sol (or Poseidon2b.sol) was recompiled to other code"
+        );
+        assert_eq!(
+            hex::encode(HTLC_POSEIDON_ERC20_V2_CODE_HASH),
+            "3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3"
+        );
+        // All four pinned code hashes are strictly distinct.
+        let distinct: std::collections::HashSet<[u8; 32]> = [
+            HTLC_CODE_HASH,
+            HTLC_POSEIDON_V2_CODE_HASH,
+            HTLC_POSEIDON_ERC20_CODE_HASH,
+            HTLC_POSEIDON_ERC20_V2_CODE_HASH,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct.len(), 4);
+    }
+
+    #[test]
+    fn all_thirteen_profiles_validate_and_round_trip() {
+        assert_eq!(ProfileName::ALL.len(), 13);
+        for &p in ProfileName::ALL {
+            let g = p.gates();
+            assert_eq!(g.name, p);
+            g.validate().unwrap_or_else(|e| panic!("{p} failed Gates::validate(): {e}"));
+            assert_eq!(p.as_str().parse::<ProfileName>(), Ok(p));
+            assert_eq!(p.to_string(), p.as_str());
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(json, format!("\"{}\"", p.as_str()));
+            assert_eq!(serde_json::from_str::<ProfileName>(&json).unwrap(), p);
+            assert_eq!(g.eth_chain_ids, Some(&[p.default_chain_id()][..]));
+            assert_eq!(g.producer_gate_enforced, p.is_mainnet());
+            assert_eq!(p.is_production(), p.is_mainnet());
+            assert_eq!(p.requires_second_node(), p != ProfileName::Rehearsal);
+            assert_eq!(p.is_default(), p == ProfileName::Production);
+        }
+        // Mainnet set is exactly the 6 real-value EVM chains.
+        for p in [
+            ProfileName::Production,
+            ProfileName::Base,
+            ProfileName::Optimism,
+            ProfileName::Arbitrum,
+            ProfileName::Polygon,
+            ProfileName::Bsc,
+        ] {
+            assert!(p.is_mainnet(), "{p} must be mainnet");
+            assert!(p.gates().producer_gate_enforced, "{p} must enforce producer gate");
+        }
+        for p in [
+            ProfileName::Rehearsal,
+            ProfileName::Sepolia,
+            ProfileName::BaseSepolia,
+            ProfileName::OptimismSepolia,
+            ProfileName::ArbitrumSepolia,
+            ProfileName::PolygonAmoy,
+            ProfileName::BscTestnet,
+        ] {
+            assert!(!p.is_mainnet(), "{p} must not be mainnet");
+            assert!(!p.gates().producer_gate_enforced, "{p} must not enforce producer gate");
+        }
+        // Broken producer_gate_enforced on a new mainnet profile is rejected by validate().
+        assert!(matches!(
+            Gates { producer_gate_enforced: false, ..BASE }.validate(),
+            Err(GateError::BadProfile(_))
+        ));
+        assert!(matches!(
+            Gates { producer_gate_enforced: true, ..BASE_SEPOLIA }.validate(),
+            Err(GateError::BadProfile(_))
+        ));
+        assert!(matches!(
+            Gates { max_eth_finalized_diff_s: 0, ..ARBITRUM }.validate(),
+            Err(GateError::BadProfile(_))
+        ));
+        assert!(matches!(
+            Gates { max_eth_finalized_diff_blocks: 0, ..POLYGON }.validate(),
+            Err(GateError::BadProfile(_))
+        ));
+    }
+
+    #[test]
+    fn multi_evm_allowlist_code_hashes_decimals_and_caps() {
+        let hex20 = |s: &str| -> [u8; 20] {
+            hex::decode(s.trim_start_matches("0x")).unwrap().try_into().unwrap()
+        };
+        // Exact canonical addresses matching eth/contracts/HTLCPoseidonERC20V2.sol
+        assert_eq!(allowed_token_address(ProfileName::Base, EthAsset::Usdc), Some(hex20("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")));
+        assert_eq!(allowed_token_address(ProfileName::Base, EthAsset::Usdt), None);
+        assert_eq!(allowed_token_address(ProfileName::BaseSepolia, EthAsset::Usdc), Some(hex20("0x036CbD53842c5426634e7929541eC2318f3dCF7e")));
+        assert_eq!(allowed_token_address(ProfileName::BaseSepolia, EthAsset::Usdt), None);
+        assert_eq!(allowed_token_address(ProfileName::Optimism, EthAsset::Usdc), Some(hex20("0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85")));
+        assert_eq!(allowed_token_address(ProfileName::Optimism, EthAsset::Usdt), Some(hex20("0x94b008aA00579c1307B0EF2c499aD98a8ce58e58")));
+        assert_eq!(allowed_token_address(ProfileName::OptimismSepolia, EthAsset::Usdc), Some(hex20("0x5fd84259d66Cd46123540766Be93DFE6D43130D7")));
+        assert_eq!(allowed_token_address(ProfileName::OptimismSepolia, EthAsset::Usdt), None);
+        assert_eq!(allowed_token_address(ProfileName::Arbitrum, EthAsset::Usdc), Some(hex20("0xaf88d065e77c8cC2239327C5EDb3A432268e5831")));
+        assert_eq!(allowed_token_address(ProfileName::Arbitrum, EthAsset::Usdt), Some(hex20("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9")));
+        assert_eq!(allowed_token_address(ProfileName::ArbitrumSepolia, EthAsset::Usdc), Some(hex20("0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d")));
+        assert_eq!(allowed_token_address(ProfileName::ArbitrumSepolia, EthAsset::Usdt), None);
+        assert_eq!(allowed_token_address(ProfileName::Polygon, EthAsset::Usdc), Some(hex20("0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359")));
+        assert_eq!(allowed_token_address(ProfileName::Polygon, EthAsset::Usdt), Some(hex20("0xc2132D05D31c914a87C6611C10748AEb04B58e8F")));
+        assert_eq!(allowed_token_address(ProfileName::PolygonAmoy, EthAsset::Usdc), Some(hex20("0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582")));
+        assert_eq!(allowed_token_address(ProfileName::PolygonAmoy, EthAsset::Usdt), None);
+        assert_eq!(allowed_token_address(ProfileName::Bsc, EthAsset::Usdt), Some(hex20("0x55d398326f99059fF775485246999027B3197955")));
+        assert_eq!(allowed_token_address(ProfileName::Bsc, EthAsset::Usdc), Some(hex20("0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d")));
+        assert_eq!(allowed_token_address(ProfileName::BscTestnet, EthAsset::Usdt), None);
+        assert_eq!(allowed_token_address(ProfileName::BscTestnet, EthAsset::Usdc), None);
+
+        // Code hash dispatch: V1 ERC-20 on L1/Sepolia/Rehearsal, V2 ERC-20 on all multi-EVM chains.
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Production, crate::secret::LockKind::Poseidon, EthAsset::Usdc).unwrap(),
+            HTLC_POSEIDON_ERC20_CODE_HASH
+        );
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Base, crate::secret::LockKind::Poseidon, EthAsset::Usdc).unwrap(),
+            HTLC_POSEIDON_ERC20_V2_CODE_HASH
+        );
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Optimism, crate::secret::LockKind::Poseidon, EthAsset::Usdt).unwrap(),
+            HTLC_POSEIDON_ERC20_V2_CODE_HASH
+        );
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Arbitrum, crate::secret::LockKind::Poseidon, EthAsset::Usdt).unwrap(),
+            HTLC_POSEIDON_ERC20_V2_CODE_HASH
+        );
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Polygon, crate::secret::LockKind::Poseidon, EthAsset::Pol).unwrap(),
+            HTLC_POSEIDON_V2_CODE_HASH
+        );
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Bsc, crate::secret::LockKind::Poseidon, EthAsset::Bnb).unwrap(),
+            HTLC_POSEIDON_V2_CODE_HASH
+        );
+        assert_eq!(
+            code_hash_for_profile_asset(ProfileName::Bsc, crate::secret::LockKind::Poseidon, EthAsset::Usdt).unwrap(),
+            HTLC_POSEIDON_ERC20_V2_CODE_HASH
+        );
+        // Cross-profile refusals.
+        assert!(EthAsset::Pol.validate_for_profile(ProfileName::Base).is_err());
+        assert!(EthAsset::Pol.validate_for_profile(ProfileName::Production).is_err());
+        assert!(EthAsset::Pol.validate_for_profile(ProfileName::Bsc).is_err());
+        assert!(EthAsset::Bnb.validate_for_profile(ProfileName::Production).is_err());
+        assert!(EthAsset::Bnb.validate_for_profile(ProfileName::Polygon).is_err());
+        assert!(EthAsset::Bnb.validate_for_profile(ProfileName::Arbitrum).is_err());
+        assert!(EthAsset::Eth.validate_for_profile(ProfileName::Polygon).is_err());
+        assert!(EthAsset::Eth.validate_for_profile(ProfileName::PolygonAmoy).is_err());
+        assert!(EthAsset::Eth.validate_for_profile(ProfileName::Bsc).is_err());
+        assert!(EthAsset::Eth.validate_for_profile(ProfileName::BscTestnet).is_err());
+        assert!(EthAsset::Usdt.validate_for_profile(ProfileName::Base).is_err());
+        assert!(EthAsset::Usdc.validate_for_profile(ProfileName::BscTestnet).is_err());
+        assert!(code_hash_for_profile_asset(ProfileName::Base, crate::secret::LockKind::Poseidon, EthAsset::Pol).is_err());
+        assert!(code_hash_for_profile_asset(ProfileName::Production, crate::secret::LockKind::Poseidon, EthAsset::Bnb).is_err());
+        assert!(code_hash_for_profile_asset(ProfileName::Base, crate::secret::LockKind::Poseidon, EthAsset::Usdt).is_err());
+
+        // Decimals: 18 for native assets AND for USDT/USDC on BSC/BSC Testnet; 6 for USDT/USDC elsewhere.
+        for &p in ProfileName::ALL {
+            assert_eq!(EthAsset::Eth.decimals_for_profile(p), 18);
+            assert_eq!(EthAsset::Pol.decimals_for_profile(p), 18);
+            assert_eq!(EthAsset::Bnb.decimals_for_profile(p), 18);
+            let expected_erc20_dec = if matches!(p, ProfileName::Bsc | ProfileName::BscTestnet) { 18 } else { 6 };
+            assert_eq!(EthAsset::Usdt.decimals_for_profile(p), expected_erc20_dec, "{p}");
+            assert_eq!(EthAsset::Usdc.decimals_for_profile(p), expected_erc20_dec, "{p}");
+        }
+
+        // BSC 18-decimal USDT/USDC cap checks (2,500 * 10^18) and display formatting.
+        let bsc_cap: u128 = 2_500u128 * 10u128.pow(18);
+        for asset in [EthAsset::Usdt, EthAsset::Usdc] {
+            assert_eq!(BSC.max_eth_asset_units(asset), Some(bsc_cap));
+            assert_eq!(BSC.check_caps_for_asset(10_000_000, asset, bsc_cap, 56), Ok(()));
+            let err = BSC.check_caps_for_asset(10_000_000, asset, bsc_cap + 1, 56).unwrap_err();
+            assert_eq!(
+                err,
+                GateError::AssetAmountAboveCap { profile: ProfileName::Bsc, asset, units: bsc_cap + 1, cap: bsc_cap }
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("2500 {}", asset.ticker())), "unexpected BSC cap error: {msg}");
+        }
+        // Native POL & BNB caps.
+        assert_eq!(POLYGON.check_caps_for_asset(10_000_000, EthAsset::Pol, 5_000u128 * 10u128.pow(18), 137), Ok(()));
+        assert!(matches!(
+            POLYGON.check_caps_for_asset(10_000_000, EthAsset::Pol, 5_000u128 * 10u128.pow(18) + 1, 137),
+            Err(GateError::AssetAmountAboveCap { profile: ProfileName::Polygon, asset: EthAsset::Pol, .. })
+        ));
+        assert_eq!(BSC.check_caps_for_asset(10_000_000, EthAsset::Bnb, 5u128 * 10u128.pow(18), 56), Ok(()));
+        assert!(matches!(
+            BSC.check_caps_for_asset(10_000_000, EthAsset::Bnb, 5u128 * 10u128.pow(18) + 1, 56),
+            Err(GateError::AssetAmountAboveCap { profile: ProfileName::Bsc, asset: EthAsset::Bnb, .. })
+        ));
+        assert_eq!(BSC_TESTNET.max_eth_wei, Some(50_000_000_000_000_000));
+        assert_eq!(BSC_TESTNET.check_caps_for_asset(10_000_000, EthAsset::Bnb, 50_000_000_000_000_000, 97), Ok(()));
+        assert!(matches!(
+            BSC_TESTNET.check_caps_for_asset(10_000_000, EthAsset::Bnb, 50_000_000_000_000_001, 97),
+            Err(GateError::AssetAmountAboveCap { profile: ProfileName::BscTestnet, asset: EthAsset::Bnb, .. })
+        ));
+        // Confirmation floors and finalized diff limits.
+        assert_eq!(POLYGON.min_eth_confirmations, 64);
+        assert_eq!(POLYGON_AMOY.min_eth_confirmations, 16);
+        assert_eq!(BSC.min_eth_confirmations, 30);
+        assert_eq!(BSC_TESTNET.min_eth_confirmations, 15);
+        assert_eq!(ARBITRUM.max_eth_finalized_diff_blocks, 3_200);
+        assert_eq!(BASE.max_eth_finalized_diff_blocks, 400);
+        assert_eq!(OPTIMISM.max_eth_finalized_diff_blocks, 400);
+        assert_eq!(BSC.max_eth_finalized_diff_blocks, 1_024);
+    }
+
+    #[test]
+    fn pinned_mainnet_htlc_contracts_and_overrides_refused() {
+        let eip55 = |bytes: [u8; 20]| -> String {
+            let lower = hex::encode(bytes);
+            let hash = crate::watch::eth::keccak256(lower.as_bytes());
+            let mut out = String::with_capacity(42);
+            out.push_str("0x");
+            for (i, ch) in lower.chars().enumerate() {
+                let nibble = if i % 2 == 0 { hash[i / 2] >> 4 } else { hash[i / 2] & 0x0f };
+                if ch.is_ascii_alphabetic() && nibble >= 8 {
+                    out.push(ch.to_ascii_uppercase());
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        };
+
+        // Every pinned constant matches its exact EIP-55 checksum string.
+        assert_eq!(eip55(MAINNET_HTLC_POSEIDON_V2), MAINNET_HTLC_POSEIDON_V2_STR);
+        assert_eq!(MAINNET_HTLC_POSEIDON_V2_STR, "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70");
+        assert_eq!(eip55(MAINNET_HTLC_POSEIDON_ERC20), MAINNET_HTLC_POSEIDON_ERC20_STR);
+        assert_eq!(MAINNET_HTLC_POSEIDON_ERC20_STR, "0x921f6A054D99cAf681D74Ca1508476B914F98507");
+        assert_eq!(eip55(SEPOLIA_HTLC_POSEIDON_V2), SEPOLIA_HTLC_POSEIDON_V2_STR);
+        assert_eq!(SEPOLIA_HTLC_POSEIDON_V2_STR, "0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF");
+        assert_eq!(eip55(SEPOLIA_HTLC_POSEIDON_ERC20), SEPOLIA_HTLC_POSEIDON_ERC20_STR);
+        assert_eq!(SEPOLIA_HTLC_POSEIDON_ERC20_STR, "0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33");
+        assert_eq!(eip55(MULTI_EVM_HTLC_POSEIDON_V2), MULTI_EVM_HTLC_POSEIDON_V2_STR);
+        assert_eq!(MULTI_EVM_HTLC_POSEIDON_V2_STR, "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733");
+        assert_eq!(eip55(MULTI_EVM_HTLC_POSEIDON_ERC20_V2), MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR);
+        assert_eq!(MULTI_EVM_HTLC_POSEIDON_ERC20_V2_STR, "0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8");
+
+        // Ethereum L1 & Sepolia remain unchanged.
+        assert_eq!(pinned_htlc_address(ProfileName::Production, EthAsset::Eth), Some(MAINNET_HTLC_POSEIDON_V2));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Production, EthAsset::Eth), Some("0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70"));
+        assert_eq!(pinned_htlc_address(ProfileName::Production, EthAsset::Usdt), Some(MAINNET_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address(ProfileName::Production, EthAsset::Usdc), Some(MAINNET_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Production, EthAsset::Usdc), Some("0x921f6A054D99cAf681D74Ca1508476B914F98507"));
+        assert_eq!(pinned_htlc_address(ProfileName::Sepolia, EthAsset::Eth), Some(SEPOLIA_HTLC_POSEIDON_V2));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Sepolia, EthAsset::Eth), Some("0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF"));
+        assert_eq!(pinned_htlc_address(ProfileName::Sepolia, EthAsset::Usdt), Some(SEPOLIA_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address(ProfileName::Sepolia, EthAsset::Usdc), Some(SEPOLIA_HTLC_POSEIDON_ERC20));
+        assert_eq!(pinned_htlc_address_str(ProfileName::Sepolia, EthAsset::Usdc), Some("0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33"));
+
+        // All 5 deployed multi-EVM mainnets pin exact EIP-55 native & ERC20V2 addresses.
+        let five_mainnets: &[(ProfileName, EthAsset, &[EthAsset])] = &[
+            (ProfileName::Base, EthAsset::Eth, &[EthAsset::Usdc]),
+            (ProfileName::Optimism, EthAsset::Eth, &[EthAsset::Usdt, EthAsset::Usdc]),
+            (ProfileName::Arbitrum, EthAsset::Eth, &[EthAsset::Usdt, EthAsset::Usdc]),
+            (ProfileName::Polygon, EthAsset::Pol, &[EthAsset::Usdt, EthAsset::Usdc]),
+            (ProfileName::Bsc, EthAsset::Bnb, &[EthAsset::Usdt, EthAsset::Usdc]),
+        ];
+        let attacker = [0xde; 20];
+        for &(profile, native, erc20s) in five_mainnets {
+            assert_eq!(pinned_htlc_address(profile, native), Some(MULTI_EVM_HTLC_POSEIDON_V2), "{profile} native");
+            assert_eq!(
+                pinned_htlc_address_str(profile, native),
+                Some("0xa37960E5Fc51A90CA397c5221BFB7422EBC77733"),
+                "{profile} native EIP-55"
+            );
+            assert_eq!(check_pinned_htlc_address(profile, native, MULTI_EVM_HTLC_POSEIDON_V2), Ok(()));
+            // Any override or cross-contract/cross-chain address on mainnet MUST be refused!
+            assert!(check_pinned_htlc_address(profile, native, attacker).is_err(), "{profile} native override");
+            assert!(check_pinned_htlc_address(profile, native, MAINNET_HTLC_POSEIDON_V2).is_err(), "{profile} L1 native refused");
+            assert!(check_pinned_htlc_address(profile, native, MULTI_EVM_HTLC_POSEIDON_ERC20_V2).is_err(), "{profile} erc20 contract refused for native");
+            assert!(check_pinned_htlc_address(profile, native, [0u8; 20]).is_err(), "{profile} zero refused");
+
+            for &tok in erc20s {
+                assert_eq!(pinned_htlc_address(profile, tok), Some(MULTI_EVM_HTLC_POSEIDON_ERC20_V2), "{profile} {tok}");
+                assert_eq!(
+                    pinned_htlc_address_str(profile, tok),
+                    Some("0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8"),
+                    "{profile} {tok} EIP-55"
+                );
+                assert_eq!(check_pinned_htlc_address(profile, tok, MULTI_EVM_HTLC_POSEIDON_ERC20_V2), Ok(()));
+                assert!(check_pinned_htlc_address(profile, tok, attacker).is_err(), "{profile} {tok} override");
+                assert!(check_pinned_htlc_address(profile, tok, MAINNET_HTLC_POSEIDON_ERC20).is_err(), "{profile} L1 erc20 refused");
+                assert!(check_pinned_htlc_address(profile, tok, MULTI_EVM_HTLC_POSEIDON_V2).is_err(), "{profile} native contract refused for {tok}");
+                assert!(check_pinned_htlc_address(profile, tok, [0u8; 20]).is_err(), "{profile} {tok} zero refused");
+            }
+        }
+        // Unallowlisted Base USDT remains None and refused.
+        assert_eq!(pinned_htlc_address(ProfileName::Base, EthAsset::Usdt), None);
+        assert_eq!(pinned_htlc_address_str(ProfileName::Base, EthAsset::Usdt), None);
+        assert!(check_pinned_htlc_address(ProfileName::Base, EthAsset::Usdt, MULTI_EVM_HTLC_POSEIDON_ERC20_V2).is_err());
+
+        // Ethereum L1 also refuses overrides & multi-EVM addresses.
+        assert_eq!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Eth, MAINNET_HTLC_POSEIDON_V2), Ok(()));
+        assert_eq!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Usdc, MAINNET_HTLC_POSEIDON_ERC20), Ok(()));
+        assert!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Eth, MULTI_EVM_HTLC_POSEIDON_V2).is_err());
+        assert!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Usdc, MULTI_EVM_HTLC_POSEIDON_ERC20_V2).is_err());
+        assert!(check_pinned_htlc_address(ProfileName::Production, EthAsset::Eth, attacker).is_err());
+
+        // Non-Sepolia testnets and rehearsal keep None pins and allow non-zero custom contracts.
+        for p in [
+            ProfileName::Rehearsal,
+            ProfileName::BaseSepolia,
+            ProfileName::OptimismSepolia,
+            ProfileName::ArbitrumSepolia,
+            ProfileName::PolygonAmoy,
+            ProfileName::BscTestnet,
+        ] {
+            let nat = p.native_asset();
+            assert_eq!(pinned_htlc_address(p, nat), None, "{p} native must stay unpinned");
+            assert_eq!(pinned_htlc_address_str(p, nat), None, "{p} native str must stay unpinned");
+            assert_eq!(pinned_htlc_address(p, EthAsset::Usdc), None, "{p} usdc must stay unpinned");
+            assert_eq!(check_pinned_htlc_address(p, nat, attacker), Ok(()));
+            assert!(check_pinned_htlc_address(p, nat, [0u8; 20]).is_err());
+        }
     }
 
     #[test]

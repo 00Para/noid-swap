@@ -26,6 +26,7 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 const { spawn } = require("child_process");
+const { MAINNET_PROFILES } = require("../swapform");
 
 // What reaches a child from the parent: the console's SAFE_ENV without HOME and USERPROFILE (those come from ctx.home).
 const PARENT_ENV_KEYS = ["PATH", "SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG"];
@@ -486,8 +487,8 @@ function walletNoidFlags(ctx) {
   return f;
 }
 
-/** True for a production run.json (Ethereum mainnet): the fee setting there is the mainnet fee cap, never a gas price. */
-const onMainnet = (settings) => !!settings && settings.profile === "production";
+/** True for any mainnet EVM run.json (`production`, `base`, `optimism`, `arbitrum`, `polygon`, `bsc`): the fee setting there is the mainnet fee cap, never a gas price. */
+const onMainnet = (settings) => !!settings && MAINNET_PROFILES.has(settings.profile);
 
 /**
  * live.js fee flags for an Ethereum spend. On a test network: --gas-price-gwei (and the tip). On production (run.json's gas_price_gwei is the mainnet fee cap): --mainnet --max-fee-gwei CAP
@@ -523,7 +524,7 @@ function reserveFeeFlags(settings) {
 const PRODUCER_ACK_PERMILLE = 650;
 function producerAckFlags(ctx) {
   const s = ctx && ctx.settings;
-  if (!s || s.profile !== "production" || s.role !== "bob" || !ctx || typeof ctx.producerAck !== "function") return [];
+  if (!s || !onMainnet(s) || s.role !== "bob" || !ctx || typeof ctx.producerAck !== "function") return [];
   let v = null;
   try {
     v = ctx.producerAck();
@@ -546,7 +547,7 @@ const READING_ONLY_NOTE = "Reading only: your approval is off, so nothing is rec
  */
 function readingOnlyForAck(ctx, role, phase, lockEverSent, lockIntentPending, ackFlags) {
   const s = ctx && ctx.settings;
-  if (!s || s.profile !== "production" || s.role !== "bob" || role !== "bob") return false;
+  if (!s || !onMainnet(s) || s.role !== "bob" || role !== "bob") return false;
   if ((Array.isArray(ackFlags) ? ackFlags : producerAckFlags(ctx)).length > 0) return false;
   if (phase !== null && phase !== undefined && !BOB_BEFORE_LOCK.has(phase)) return false;
   if (lockIntentPending !== true) return false;

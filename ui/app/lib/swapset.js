@@ -29,8 +29,8 @@ const { createStepExecutor } = require("./stepexec");
 const { FirstSteps, wantedFor } = require("./firststeps");
 const { createRunJsonSource, readSlot } = require("./settingsource");
 const { createToolHasher } = require("./toolhash");
-const { PROFILES, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor } = require("./swapform");
-const { ENDED_PHASES } = require("./gate");
+const { PROFILES, PROGRAM_PROFILES, MAINNET_PROFILES, PRODUCTION_FEE_DEFAULTS, feeDefaultsFor, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, NATIVE_MAINNET_UNDEPLOYED_MSG, ASSETS, decimalToInt, intToDecimal, pinFor, normalizeAsset, isErc20Asset, assetSpecFor, nativeAssetOf, erc20DecimalsOf } = require("./swapform");
+const { ENDED_PHASES, ALL_SPENDS } = require("./gate");
 const needtext = require("./needtext");
 const launchfacts = require("./launchfacts");
 const { readRun } = require("./runfolder");
@@ -49,10 +49,33 @@ const ID_RE = /^[0-9a-f]{32}$/;
 const PRACTICE_PREFIX = "practice-"; // the id of a practice swap (lib/practice.js): the real routes and this set never take one
 const BLOCK_S = 30;
 const UNSTARTED_GRACE_S = 600; // R23-3: how long a swap that ended before it started stays "active" after the program first saw it end (a deposit may still be in a mempool)
+// 0.4.1: what the folder of a swap that has not started may hold, and nothing else: the new-swap form's files, the Set up step's log start and empty folders, the program's audit log
+const REMOVABLE_FILES = new Set(["run.json", "written-by.json", "vault-check.json", "board-slot.json", "ui-console.lock", "eth-deploy-block.txt"]);
+// the swap's own wallet, made by the first steps before any swap file: its addresses and its sealed key files. The program cannot read the balance of a wallet before a swap file exists, so a folder
+// with these is removed only when the person says no coins were sent to it (REMOVE_WHY.ack); a funding marker is a swap that began
+const REMOVABLE_WALLET_FILE = "wallet-addresses.txt";
+const REMOVABLE_WALLET_DIR = "wallet-setup";
+const REMOVABLE_EMPTY_DIRS = new Set(["bob", "rec"]);
+const REMOVABLE_AUDIT_FILES = new Set(["ui-audit.jsonl"]);
+// the words of a refusal to remove a swap, fixed: the card shows them as they are
+const REMOVE_WHY = Object.freeze({
+  not_open: "This swap's folder is not open here, so it cannot be removed.",
+  readonly: "This swap is open for reading only here (another window may hold it), so it cannot be removed.",
+  running: "A step of this swap is running. Wait until it has ended.",
+  began: "This swap has already begun, so it cannot be removed.",
+  wallet: "This swap has been funded, so it cannot be removed.",
+  offer: "An offer from this swap is still on the offers board, so it cannot be removed. Withdraw the offer first.",
+  ack: "Say first that you have sent no coins to this swap's own address.",
+  handover: "This swap is open on the offers board, so it cannot be removed.",
+  folder: "This swap's folder holds more than a swap that has not started, so it cannot be removed.",
+  record: "This swap's record cannot be read in full, so it cannot be removed.",
+  lock: "This program does not hold this swap's folder any more, so it cannot be removed.",
+  moved: "The swap's folder could not be moved, so nothing was removed.",
+});
 const SNAPSHOT_MS = 2500;
 const SCAN_STALE_MS = 5000;
 const NOID_DEC = /^(0|[1-9]\d{0,4})(\.\d{1,6})?$/; // up to five whole digits: the mainnet cap is 20,000 NOID
-const ETH_DEC = /^(0|[1-9]\d{0,1})(\.\d{1,18})?$/;
+const ETH_DEC = /^(0|[1-9]\d{0,5})(\.\d{1,18})?$/;
 const TOKEN_DEC = /^(0|[1-9]\d{0,5})(\.\d{1,6})?$/; // 6-decimal USDT/USDC (mainnet cap 2,500)
 const GWEI_DEC = /^(0|[1-9]\d{0,3})(\.\d{1,9})?$/;
 const WHOLE = /^[1-9]\d{0,15}$/;
@@ -65,6 +88,7 @@ const IN_CONTRACT = {
   alice: new Set(["funding_submitted", "funded", "funding_final", "lock_seen", "lock_final", "reveal_submitted", "revealed", "refund_submitted", "refund_included"]),
   bob: new Set(["lock_submitted", "locked", "secret_seen", "claim_submitted", "claim_included", "refund_submitted", "refund_mined"]),
 };
+const ALICE_PRE_LOCK_PHASES = new Set(["init", "created", "funding_submitted", "funded", "funding_final"]);
 
 /** The board's pinned contracts: the settings' own table, with the profile's chain set to `pinFor` (the override when set, else the program's pin) when there is one. */
 function boardPins(b, ps) {
@@ -139,6 +163,7 @@ class SwapSet {
     this.swaps = new Map(); // id -> Swap
     this.refusedFolders = [];
     this.lastScan = 0;
+    this.hasScanned = false;
     this.watchesStarted = false;
     this.lastStake = null;
     this.onAtStake = typeof program.atStakeChanged === "function" ? (l) => program.atStakeChanged(l) : null;
@@ -179,6 +204,7 @@ class SwapSet {
 
   // ------------------------------------------------------------------------------------------------ opening folders
   scan() {
+    const isStartupScan = !this.hasScanned;
     const opened = [];
     const refused = [];
     let names = [];
@@ -190,10 +216,12 @@ class SwapSet {
     for (const name of names.sort()) {
       if (name.startsWith(".")) continue; // .ended and the like: never a swap
       if (name.startsWith(PRACTICE_PREFIX)) continue; // a practice swap lives in memory only (lib/practice.js): a folder of that name is never opened, listed or refused
+      let startupSeeded = isStartupScan;
       if (this.swaps.has(name)) {
         const s = this.swaps.get(name);
         if (s.refused && !s.runner) {
           // a refused folder is looked at again: the reason may be gone (the vault is open now, a newer program was installed)
+          startupSeeded = s.startupSeeded !== false;
           this.swaps.delete(name);
         } else continue;
       }
@@ -201,12 +229,13 @@ class SwapSet {
         refused.push({ folder: name.slice(0, 80), why: "not a swap folder of this program (its name is not a swap id)" });
         continue;
       }
-      const r = this.open(name);
+      const r = this.open(name, { startupSeeded });
       if (r.ok) opened.push(name);
       else refused.push({ folder: name, why: r.why });
     }
     this.refusedFolders = refused;
     this.lastScan = this.now();
+    this.hasScanned = true;
     return { opened, refused };
   }
 
@@ -214,8 +243,8 @@ class SwapSet {
     if (this.now() - this.lastScan >= ms) this.scan();
   }
 
-  refuseFolder(name, why, dir) {
-    const swap = { id: name, dir, runner: null, refused: why, readOnly: true, createdAt: this.createdAt(dir) };
+  refuseFolder(name, why, dir, { startupSeeded = true } = {}) {
+    const swap = { id: name, dir, runner: null, refused: why, readOnly: true, createdAt: this.createdAt(dir), startupSeeded: startupSeeded !== false };
     this.swaps.set(name, swap);
     return { ok: false, why };
   }
@@ -230,20 +259,21 @@ class SwapSet {
   }
 
   /** Opens one run folder. Returns { ok:true, swap } or { ok:false, why } (the folder is then kept in the set as a refused entry, without a runner). */
-  open(name) {
+  open(name, { startupSeeded = true } = {}) {
     if (typeof name === "string" && name.startsWith(PRACTICE_PREFIX)) return { ok: false, why: "a practice swap is not a swap" };
     const dir = path.join(this.program.runsDir, name);
+    const seedOpt = { startupSeeded };
     let st;
     try {
       st = fs.lstatSync(dir);
     } catch {
       return { ok: false, why: "the folder cannot be read" };
     }
-    if (st.isSymbolicLink() || !st.isDirectory()) return this.refuseFolder(name, "not a plain folder", dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return this.refuseFolder(name, "not a plain folder", dir, seedOpt);
     const slot = readSlot(dir);
     const hasRunJson = fs.existsSync(path.join(dir, runsettings.FILE));
-    if (!slot && !hasRunJson) return this.refuseFolder(name, "no run.json: this is not a swap folder of this program", dir);
-    if (slot && slot.run_id !== name) return this.refuseFolder(name, "its board slot file names another run id: import it", dir);
+    if (!slot && !hasRunJson) return this.refuseFolder(name, "no run.json: this is not a swap folder of this program", dir, seedOpt);
+    if (slot && slot.run_id !== name) return this.refuseFolder(name, "its board slot file names another run id: import it", dir, seedOpt);
     let loaded = null;
     let loadErr = null;
     if (hasRunJson) {
@@ -255,8 +285,8 @@ class SwapSet {
     }
     let readOnly = null; // a reason when the folder is opened for reading only
     if (loaded) {
-      if (loaded.run_id !== name) return this.refuseFolder(name, "named differently from its run id: import it", dir);
-      if (slot && slot.role !== loaded.role) return this.refuseFolder(name, "its board slot and its run.json name different roles", dir);
+      if (loaded.run_id !== name) return this.refuseFolder(name, "named differently from its run id: import it", dir, seedOpt);
+      if (slot && slot.role !== loaded.role) return this.refuseFolder(name, "its board slot and its run.json name different roles", dir, seedOpt);
     } else if (hasRunJson) {
       // production, unreadable or not passing its schema: shown, every action refused (the settings source says why for each)
       readOnly = runsettings.productionReason(dir) || "run.json cannot be used";
@@ -267,9 +297,9 @@ class SwapSet {
       const wb = readSmallJson(path.join(dir, "written-by.json"));
       const mine = versionTuple(this.program.version);
       const theirs = wb && wb.v === 1 ? versionTuple(wb.program_version) : null;
-      if (!mine) return this.refuseFolder(name, "the program's own version is not readable", dir);
-      if (!theirs) return this.refuseFolder(name, "no usable written-by.json: not made by this program, import it", dir);
-      if (cmpVersion(theirs, mine) > 0) return this.refuseFolder(name, "made by a newer version of this program: update the program", dir);
+      if (!mine) return this.refuseFolder(name, "the program's own version is not readable", dir, seedOpt);
+      if (!theirs) return this.refuseFolder(name, "no usable written-by.json: not made by this program, import it", dir, seedOpt);
+      if (cmpVersion(theirs, mine) > 0) return this.refuseFolder(name, "made by a newer version of this program: update the program", dir, seedOpt);
       if (cmpVersion(theirs, mine) < 0) {
         try {
           fs.writeFileSync(path.join(dir, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`, { mode: 0o600 });
@@ -279,9 +309,9 @@ class SwapSet {
       }
       // vault-check.json: made by this installation
       const key = this.vaultCheck();
-      if (!key) return this.refuseFolder(name, "the program's key store is not open, so this folder cannot be checked yet", dir);
+      if (!key) return this.refuseFolder(name, "the program's key store is not open, so this folder cannot be checked yet", dir, seedOpt);
       const vc = readSmallJson(path.join(dir, "vault-check.json"));
-      if (!vc || vc.v !== 1 || vc.check !== key) return this.refuseFolder(name, "made by another installation: restore its recovery code", dir);
+      if (!vc || vc.v !== 1 || vc.check !== key) return this.refuseFolder(name, "made by another installation: restore its recovery code", dir, seedOpt);
     }
     const pub = path.join(dir, "pub");
     try {
@@ -289,7 +319,7 @@ class SwapSet {
       // a link in its place would put the audit log outside the folder (mkdir follows it)
       if (!fs.lstatSync(pub).isDirectory()) throw new Error("pub is not a plain folder");
     } catch {
-      return this.refuseFolder(name, "the folder's pub/ cannot be made, or it is a link or a file", dir);
+      return this.refuseFolder(name, "the folder's pub/ cannot be made, or it is a link or a file", dir, seedOpt);
     }
     // the folder guard (owner-only access): a folder that fails it is shown, every action is refused by the executor's check
     // the run lock: a folder another process holds is read-only
@@ -330,7 +360,7 @@ class SwapSet {
       } catch {
         /* nothing */
       }
-      return this.refuseFolder(name, `the folder cannot be opened (${String((e && e.message) || "error").slice(0, 120)})`, dir);
+      return this.refuseFolder(name, `the folder cannot be opened (${String((e && e.message) || "error").slice(0, 120)})`, dir, seedOpt);
     }
     swap.autopilot = new Autopilot(swap.runner);
     // the first steps that send nothing (the setup chain, the check line) and the watch under rule W: for every swap with a runner; a board slot's setup is the board host's own
@@ -343,7 +373,7 @@ class SwapSet {
     const g = swap.folderGuard();
     if (g && g.ok !== true && !swap.refused) swap.refused = `this folder is not private to you: ${g.why || "its access rules are not owner-only"}`;
     swap.snapshot = null;
-    this.seedKinds(swap);
+    this.seedKinds(swap, seedOpt);
     this.swaps.set(name, swap);
     return { ok: true, swap };
   }
@@ -405,9 +435,8 @@ class SwapSet {
 
   /** The node, fee and time keys of a run.json that come from the program settings for a profile; the rest are runsettings.DEFAULTS. */
   runJsonBase(ps, profile) {
-    const D = runsettings.DEFAULTS;
     const eth = ps.eth[profile];
-    if (!eth) throw new Error("no settings for this profile");
+    if (!eth || !eth.rpc) throw new Error("no settings for this profile");
     return {
       noid_rpc: ps.noid_rpc,
       noid_rpc2: ps.noid_rpc2,
@@ -421,7 +450,7 @@ class SwapSet {
       gas_price_gwei: null,
       priority_fee_gwei: null,
       deploy_block: null,
-      eth_start_margin: D.eth_start_margin,
+      eth_start_margin: runsettings.ethStartMarginFor(profile),
       lock_precheck_timeout_s: null,
     };
   }
@@ -533,16 +562,17 @@ class SwapSet {
       const l = swap.settingsSource.load();
       const s = l.ok ? l.settings : null;
       f.settings = s;
-      f.network = s ? (s.profile === "production" ? "mainnet" : "test") : null;
+      f.network = s ? (MAINNET_PROFILES.has(s.profile) ? "mainnet" : "test") : null;
       f.role = s ? s.role : swap.slot ? swap.slot.role : null;
       if (s) {
         const isErc20 = s.v === 2 || isErc20Asset(s.eth_asset);
-        const asset = isErc20 ? s.eth_asset : "ETH";
-        const quote = isErc20 ? intToDecimal(s.eth_token_amount, 6) : weiToDec(s.amount_wei);
-        const quoteCoin = isErc20 ? asset.toLowerCase() : "eth";
+        const asset = isErc20 ? s.eth_asset : nativeAssetOf(s.profile);
+        const quote = isErc20 ? intToDecimal(s.eth_token_amount, erc20DecimalsOf(s.profile)) : weiToDec(s.amount_wei);
+        const quoteCoin = asset.toLowerCase();
+        const spec = assetSpecFor(s.profile, asset);
         f.asset = asset;
         f.token = isErc20 ? s.eth_token : null;
-        f.issuer = asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
+        f.issuer = spec ? spec.issuer : asset === "USDT" ? "Tether" : asset === "USDC" ? "Circle" : null;
         f.quote_amount = quote;
         const noid = microToDec(s.amount_micronoid);
         f.label = s.role === "alice" ? `You sell ${noid} NOID for ${quote} ${asset}` : `You sell ${quote} ${asset} for ${noid} NOID`;
@@ -651,10 +681,16 @@ class SwapSet {
     return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : a.swap_id > b.swap_id ? 1 : 0));
   }
 
-  /** What `needs_you` and `done` looked like at the start: the first tick after a start sends no notification for a state that was already there. */
-  seedKinds(swap) {
+  /** What `needs_you`, `done`, and phase looked like at the start: startup-seeded swaps send no notification for states already present on boot, while swaps created during the session notify on their first observed milestone tick. */
+  seedKinds(swap, { startupSeeded = true } = {}) {
     const f = this.facts(swap);
-    swap.lastKinds = { needs_you: f.needs_own, late_claim: f.late_claim, ended: f.ended };
+    swap.lastKinds = {
+      needs_you: f.needs_own,
+      late_claim: f.late_claim,
+      ended: f.ended,
+      phase: typeof f.phase === "string" ? f.phase : null,
+      startupSeeded: startupSeeded !== false,
+    };
   }
 
   emitStake() {
@@ -680,14 +716,36 @@ class SwapSet {
     for (const swap of this.swaps.values()) {
       if (!swap.runner || !swap.lastKinds) continue;
       const f = this.facts(swap);
-      try {
-        if (f.needs_own && !swap.lastKinds.needs_you) this.program.notify("needs_you", swap.id);
-        if (f.late_claim && !swap.lastKinds.late_claim) this.program.notify("alarm", swap.id);
-        if (f.ended && !swap.lastKinds.ended) this.program.notify("done", swap.id);
-      } catch {
-        /* a notification cannot stop the timer */
+      const prevPhase = typeof swap.lastKinds.phase === "string" ? swap.lastKinds.phase : null;
+      const wasStartupSeeded = swap.lastKinds.startupSeeded !== false;
+      const nextPhase = typeof f.phase === "string" ? f.phase : prevPhase;
+      const phaseChanged = typeof f.phase === "string" && f.phase !== prevPhase && (prevPhase !== null || !wasStartupSeeded);
+      const emit = (kind) => {
+        try {
+          this.program.notify(kind, swap.id);
+        } catch {
+          /* a notification cannot stop the timer */
+        }
+      };
+      if (f.needs_own && !swap.lastKinds.needs_you) emit("needs_you");
+      if (f.late_claim && !swap.lastKinds.late_claim) emit("alarm");
+      if (f.ended && !swap.lastKinds.ended) emit("done");
+      if (phaseChanged) {
+        if (f.role === "bob" && f.phase === "funded") emit("counterparty_funded");
+        else if (
+          f.role === "alice" &&
+          (f.phase === "lock_seen" || (f.phase === "lock_final" && (prevPhase === null || ALICE_PRE_LOCK_PHASES.has(prevPhase))))
+        ) {
+          emit("counterparty_locked");
+        } else if (f.role === "bob" && f.phase === "secret_seen") emit("secret_revealed");
       }
-      swap.lastKinds = { needs_you: f.needs_own, late_claim: f.late_claim, ended: f.ended };
+      swap.lastKinds = {
+        needs_you: f.needs_own,
+        late_claim: f.late_claim,
+        ended: f.ended,
+        phase: nextPhase,
+        startupSeeded: nextPhase === null ? wasStartupSeeded : false,
+      };
     }
   }
 
@@ -931,6 +989,153 @@ class SwapSet {
     }
   }
 
+  // ------------------------------------------------------------------------------------------------ removing a swap that never began (0.4.1)
+  /**
+   * What the folder of this swap holds, read against what a swap that has not started holds: `{ problem, wallet }`. `problem` is a REMOVE_WHY key or null; `wallet` says the swap's own wallet is in the folder.
+   * An allowlist: the new-swap form's files, the Set up step's log start, empty `bob/` and `rec/`, the audit log in `pub/`, the wallet's addresses file and its folder of plain key files, and the state
+   * of an offer that the person withdrew (status and published status both "closed"). A link, an unknown file, a file in a folder that must be empty, a funding marker, an offer that is still open, or a
+   * folder that cannot be listed refuses.
+   */
+  removalFolderReading(swap) {
+    let wallet = false;
+    try {
+      const names = fs.readdirSync(swap.dir);
+      for (const name of names) {
+        const full = path.join(swap.dir, name);
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) return { problem: "folder", wallet };
+        if (name === "wallet-funded.marker") return { problem: "wallet", wallet };
+        if (name === "orderbook-post.json") return { problem: "offer", wallet };
+        if (name === "offer-post.json") {
+          const state = st.isFile() ? require("./offerpost").readState(swap.dir) : null;
+          if (!state) return { problem: "folder", wallet }; // damaged or not a file: it could hold a live offer's key
+          // an offer the person withdrew (closed here and on the relays), or one whose time has run out (the board and the relays drop a note after its expiry): not up
+          const nowS = Math.floor((typeof this.now === "function" ? this.now() : Date.now()) / 1000);
+          const withdrawn = state.status === "closed" && (state.published_status || "open") === "closed";
+          const expired = Number.isFinite(state.expires_at) && state.expires_at <= nowS;
+          if (!withdrawn && !expired) return { problem: "offer", wallet };
+          continue;
+        }
+        if (REMOVABLE_FILES.has(name)) {
+          if (!st.isFile()) return { problem: "folder", wallet };
+          continue;
+        }
+        if (name === REMOVABLE_WALLET_FILE) {
+          if (!st.isFile()) return { problem: "folder", wallet };
+          wallet = true;
+          continue;
+        }
+        if (name === REMOVABLE_WALLET_DIR) {
+          if (!st.isDirectory()) return { problem: "folder", wallet };
+          const inner = fs.readdirSync(full);
+          if (inner.length > 16) return { problem: "folder", wallet };
+          for (const f of inner) if (!fs.lstatSync(path.join(full, f)).isFile()) return { problem: "folder", wallet };
+          wallet = true;
+          continue;
+        }
+        if (REMOVABLE_EMPTY_DIRS.has(name)) {
+          if (!st.isDirectory() || fs.readdirSync(full).length > 0) return { problem: "folder", wallet };
+          continue;
+        }
+        if (name === "pub") {
+          if (!st.isDirectory()) return { problem: "folder", wallet };
+          for (const inner of fs.readdirSync(full)) {
+            const ist = fs.lstatSync(path.join(full, inner));
+            if (!REMOVABLE_AUDIT_FILES.has(inner) || !ist.isFile()) return { problem: "folder", wallet };
+          }
+          continue;
+        }
+        return { problem: "folder", wallet };
+      }
+      return { problem: null, wallet };
+    } catch {
+      return { problem: "folder", wallet };
+    }
+  }
+
+  /**
+   * May this swap be taken off the list because it provably never began? `{ ok: true, wallet }` or `{ ok: false, why }` (REMOVE_WHY's fixed words; `mine` is the busy flag the caller holds, if any).
+   * It reads the folder and the program's own records and decides nothing from the page: no swap file of either role, no funding marker, no tick (no phase), no spend that was started or may have been
+   * sent (this process's jobs or the audit), no step running, no offer still on the board, no handover open on the board, and a folder that holds only what a new swap makes (`removalFolderReading`).
+   * `wallet` is true when the swap's own wallet is in the folder: the program cannot read its balance before a swap file exists, so the person's word is asked for (see `removeUnstarted`).
+   * Anything that cannot be read is a refusal. Never throws, changes nothing.
+   */
+  removalCheck(swap, mine = null) {
+    const no = (key) => ({ ok: false, why: REMOVE_WHY[key] });
+    try {
+      if (!swap || !swap.runner || !swap.dir) return no("not_open");
+      if (swap.readOnly || swap.refused) return no("readonly");
+      if ((swap.runner.busy && swap.runner.busy !== mine) || swap.stepping) return no("running");
+      try {
+        const fsv = swap.firstSteps && typeof swap.firstSteps.view === "function" ? swap.firstSteps.view() : null;
+        if (fsv && fsv.running) return no("running");
+      } catch {
+        return no("running");
+      }
+      if (swap.board && swap.board.hs) return no("handover");
+      if (this.swapFileOf(swap, "alice") || this.swapFileOf(swap, "bob")) return no("began");
+      const { problem, wallet } = this.removalFolderReading(swap);
+      if (problem) return no(problem);
+      const f = this.facts(swap);
+      if (f.phase !== null || f.active || f.ended || f.unstarted || f.needs_you || f.late_claim || f.in_contract) return no("began");
+      if (swap.runner.mayHaveSentIds().length > 0) return no("began");
+      for (const j of swap.runner.jobs || []) if (j && j.group === "spend") return no("began");
+      const { audit, auditOk } = this.auditOf(swap);
+      if (!Array.isArray(audit) || auditOk !== true) return no("record");
+      for (const r of audit) if (r && r.phase === "start" && typeof r.action === "string" && Object.prototype.hasOwnProperty.call(ALL_SPENDS, r.action)) return no("began");
+      return { ok: true, wallet };
+    } catch {
+      return no("record");
+    }
+  }
+
+  /**
+   * Takes a swap that never began off the list: the check above, the person's word when the swap's own wallet is in the folder (`o.walletAck === true`: "I have sent no coins to this swap's own address"),
+   * one line in the swap's own audit log (written first: when it cannot be written nothing is moved), then the folder moves to runs/.ended/ like any other retired folder (never deleted, its key
+   * files with it). The runner's busy flag is held for the moment of the move, so no step can start in between. Throws a 409 with the fixed words.
+   * @returns {{ ok: true, moved_to: string }}
+   */
+  removeUnstarted(swap, o = {}) {
+    const c = this.removalCheck(swap);
+    if (!c.ok) throw bad(409, c.why);
+    if (c.wallet && o.walletAck !== true) throw bad(409, REMOVE_WHY.ack);
+    const mine = { id: "remove-swap", job: -1, started_ms: this.now() };
+    swap.runner.busy = mine;
+    try {
+      // the check ran before the flag was taken: once more, now that no step can begin
+      const again = this.removalCheck(swap, mine);
+      if (!again.ok) throw bad(409, again.why);
+      const role = this.facts(swap).role;
+      try {
+        swap.runner.assertLock("remove-swap"); // the last look at the lock file before anything is written or moved, as for a spend and for recording a close
+      } catch {
+        throw bad(409, REMOVE_WHY.lock);
+      }
+      try {
+        swap.audit.append({ action: "remove-swap", role: role || "program", phase: "note", result: `removed before it began: nothing sent${again.wallet ? ", no coins sent to its own address (the person's word)" : ""}, folder moved to .ended` }); // at most 120 characters: the audit log keeps no more
+      } catch {
+        throw bad(409, REMOVE_WHY.record);
+      }
+      if (!this.retire(swap)) {
+        // the folder is still where it was: its own log says the removal did not happen (written before the swap is opened again, so the chain of lines goes on from this one)
+        try {
+          swap.audit.append({ action: "remove-swap", role: role || "program", phase: "note", result: "removal failed: the folder could not be moved; the swap stays" });
+        } catch {
+          /* the first line stands; the swap is still here */
+        }
+        try {
+          this.scan(); // retire forgot the swap before the move failed: it is looked at again, as it was
+        } catch {
+          /* the next scan finds it */
+        }
+        throw bad(500, REMOVE_WHY.moved);
+      }
+      return { ok: true, moved_to: ".ended" };
+    } finally {
+      if (swap.runner && swap.runner.busy === mine) swap.runner.busy = null;
+    }
+  }
+
   /** Makes a board slot: a run folder for one board swap before its run.json exists (spec 5.A.8). Returns the swap id. */
   createBoardSlot(role) {
     if (role !== "alice" && role !== "bob") throw bad(400, 'role must be "alice" or "bob"');
@@ -963,7 +1168,7 @@ class SwapSet {
       this.removeNew(dir);
       throw bad(500, "the board slot's folder could not be made");
     }
-    const r = this.open(id);
+    const r = this.open(id, { startupSeeded: false });
     if (!r.ok) {
       this.removeNew(dir);
       this.swaps.delete(id);
@@ -1032,7 +1237,7 @@ class SwapSet {
       this.removeNew(dir);
       throw bad(500, "the swap's folder could not be made");
     }
-    const r = this.open(id);
+    const r = this.open(id, { startupSeeded: false });
     if (!r.ok) {
       this.swaps.delete(id);
       throw bad(500, `the new swap could not be opened: ${r.why}`);
@@ -1059,19 +1264,21 @@ class SwapSet {
     if (role !== null && role !== "alice" && role !== "bob") errors.role = "alice or bob";
     const profile = need("profile");
     if (profile !== null && !Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile)) errors.profile = `one of ${Object.keys(PROGRAM_PROFILES).join(", ")}`;
-    const mainnet = profile === "production";
+    const profSpec = profile && Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, profile) ? PROGRAM_PROFILES[profile] : null;
+    const mainnet = MAINNET_PROFILES.has(profile);
     const rawAsset = str("eth_asset");
-    let ethAsset = "ETH";
+    let ethAsset = profile ? nativeAssetOf(profile) : "ETH";
     if (rawAsset !== null && rawAsset !== "") {
-      const norm = normalizeAsset(rawAsset);
-      if (!norm) errors.eth_asset = `one of ${ASSETS.join(", ")}`;
+      const norm = normalizeAsset(rawAsset, profile);
+      if (!norm) errors.eth_asset = `one of ${(profSpec ? profSpec.assets : ASSETS).join(", ")}`;
       else ethAsset = norm;
     }
     const isErc20 = isErc20Asset(ethAsset);
     const assetSpec = !errors.profile && !errors.eth_asset ? assetSpecFor(profile, ethAsset) : null;
-    // Fail-closed until the mainnet ERC-20 HTLC contract is deployed and pinned.
-    if (isErc20 && mainnet && !errors.profile && !PINNED_ERC20_CONTRACT.production) {
-      errors.contract = ERC20_MAINNET_UNDEPLOYED_MSG;
+    // Fail-closed until mainnet HTLC contracts are deployed and pinned.
+    if (mainnet && !errors.profile) {
+      if (isErc20 && !PINNED_ERC20_CONTRACT[profile]) errors.contract = ERC20_MAINNET_UNDEPLOYED_MSG;
+      else if (!isErc20 && !PINNED_CONTRACT[profile]) errors.contract = NATIVE_MAINNET_UNDEPLOYED_MSG;
     }
     // Ethereum mainnet: version 1 only, the two-node rule (no single-node switch); run.json's schema holds the same rules (and the caps), these give the form field-level words
     if (mainnet && !errors.profile) {
@@ -1100,12 +1307,14 @@ class SwapSet {
       }
       const amtField = rawTokAmt !== null && rawTokAmt !== "" ? "token_amount" : extraEth !== null && extraEth !== "" ? "eth_amount" : "token_amount";
       const amtStr = rawTokAmt !== null && rawTokAmt !== "" ? rawTokAmt : extraEth;
+      const dec = assetSpec ? assetSpec.decimals : 6;
+      const tokRe = dec > 6 ? ETH_DEC : TOKEN_DEC;
       if (amtStr === null || amtStr === "") {
         errors.token_amount = "required";
-      } else if (!TOKEN_DEC.test(amtStr) || decimalToInt(amtStr, 6) === 0n) {
-        errors[amtField] = `a decimal amount of ${ethAsset}, more than zero, at most 6 decimals`;
+      } else if (!tokRe.test(amtStr) || decimalToInt(amtStr, dec) === 0n) {
+        errors[amtField] = `a decimal amount of ${ethAsset}, more than zero, at most ${dec} decimals`;
       } else {
-        const units = decimalToInt(amtStr, 6);
+        const units = decimalToInt(amtStr, dec);
         if (assetSpec && units > assetSpec.maxBaseUnits) {
           errors[amtField] = `at most ${assetSpec.maxAmount} ${ethAsset} on ${profile}`;
         } else {
@@ -1142,9 +1351,13 @@ class SwapSet {
       const nativePin = profile && PINNED_CONTRACT[profile];
       if (ethToken && contract.toLowerCase() === ethToken.toLowerCase()) errors.contract = "contract cannot equal the ERC-20 token address";
       else if (nativePin && contract.toLowerCase() === nativePin.toLowerCase()) errors.contract = "ERC-20 swap cannot target the native-ETH HTLC contract";
-      else if (mainnet && PINNED_ERC20_CONTRACT.production && contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) {
+      else if (mainnet && PINNED_ERC20_CONTRACT[profile] && contract.toLowerCase() !== PINNED_ERC20_CONTRACT[profile].toLowerCase()) {
         errors.contract = "must be the pinned mainnet ERC-20 HTLC contract";
       }
+    } else if (!isErc20 && contract !== null && !errors.contract && mainnet && profile !== "production") {
+      const nativePin = profile && PINNED_CONTRACT[profile];
+      if (!nativePin) errors.contract = NATIVE_MAINNET_UNDEPLOYED_MSG;
+      else if (contract.toLowerCase() !== nativePin.toLowerCase()) errors.contract = "must be the pinned mainnet HTLC contract";
     }
     const ethPayout = need("eth_payout");
     if (ethPayout !== null && checksumProblem(ethPayout)) errors.eth_payout = checksumProblem(ethPayout);
@@ -1197,15 +1410,23 @@ class SwapSet {
     let gas = optGwei("gas_price_gwei");
     let tip = optGwei("priority_fee_gwei");
     // mainnet: the fee cap and the tip start at the program's defaults when left empty (both stay editable and are part of the approved bytes)
+    const isLegacyGas = profSpec && profSpec.fee_model === "legacy_gas_price";
+    const maxCapGwei = profSpec && profSpec.max_cap_gwei != null ? BigInt(profSpec.max_cap_gwei) : runsettings.MAINNET_CAP_MAX_GWEI;
+    const maxTipGwei = profSpec && profSpec.max_tip_gwei != null ? BigInt(profSpec.max_tip_gwei) : MAINNET_TIP_MAX_GWEI;
+    const minTipGwei = profSpec && profSpec.min_tip_gwei != null ? BigInt(profSpec.min_tip_gwei) : null;
+    const feeDef = feeDefaultsFor(profile);
     if (mainnet) {
-      if (gas === null && !errors.gas_price_gwei) gas = PRODUCTION_FEE_DEFAULTS.gas_price_gwei;
-      if (tip === null && !errors.priority_fee_gwei && !errors.gas_price_gwei && decimalToInt(gas, 9) >= decimalToInt(PRODUCTION_FEE_DEFAULTS.priority_fee_gwei, 9)) tip = PRODUCTION_FEE_DEFAULTS.priority_fee_gwei;
+      if (gas === null && !errors.gas_price_gwei) gas = feeDef.gas_price_gwei;
+      if (!isLegacyGas && tip === null && !errors.priority_fee_gwei && !errors.gas_price_gwei && feeDef.priority_fee_gwei !== null) {
+        if (decimalToInt(gas, 9) >= decimalToInt(feeDef.priority_fee_gwei, 9)) tip = feeDef.priority_fee_gwei;
+      }
     }
-    // mainnet: a new swap's fee cap is at most 100 gwei (checked when a swap is made, never when its run.json is loaded; a stuck step can be re-sent at a higher cap, up to 300)
-    if (mainnet && gas !== null && !errors.gas_price_gwei && decimalToInt(gas, 9) > runsettings.MAINNET_CAP_MAX_GWEI * 10n ** 9n) errors.gas_price_gwei = "at most " + runsettings.MAINNET_CAP_MAX_GWEI + " gwei for a new swap on Ethereum mainnet: it is only the most you allow per gas";
-    // mainnet: the tip is paid on every Ethereum step, so it has a mainnet-sized limit of its own (a slip of the decimal point must not be accepted)
-    if (mainnet && tip !== null && gas !== null && !errors.priority_fee_gwei && !errors.gas_price_gwei) {
-      if (decimalToInt(tip, 9) > MAINNET_TIP_MAX_GWEI * 10n ** 9n) errors.priority_fee_gwei = "at most " + MAINNET_TIP_MAX_GWEI + " gwei on Ethereum mainnet: the tip is paid on every step (0.05 is the usual figure; check the decimal point)";
+    const netName = profile === "production" ? "Ethereum mainnet" : `${profile} mainnet`;
+    if (mainnet && gas !== null && !errors.gas_price_gwei && decimalToInt(gas, 9) > maxCapGwei * 10n ** 9n) errors.gas_price_gwei = "at most " + maxCapGwei + " gwei for a new swap on " + netName + ": it is only the most you allow per gas";
+    if (mainnet && isLegacyGas && tip !== null && !errors.priority_fee_gwei) errors.priority_fee_gwei = "not used on legacy-gas networks";
+    if (mainnet && !isLegacyGas && tip !== null && gas !== null && !errors.priority_fee_gwei && !errors.gas_price_gwei) {
+      if (decimalToInt(tip, 9) > maxTipGwei * 10n ** 9n) errors.priority_fee_gwei = "at most " + maxTipGwei + " gwei on " + netName + ": the tip is paid on every step (0.05 is the usual figure; check the decimal point)";
+      else if (minTipGwei !== null && decimalToInt(tip, 9) < minTipGwei * 10n ** 9n) errors.priority_fee_gwei = "at least " + minTipGwei + " gwei on " + profile;
       else if (decimalToInt(tip, 9) > decimalToInt(gas, 9)) errors.priority_fee_gwei = "the tip cannot be above the fee cap";
     }
     if (Object.keys(errors).length) return { ok: false, errors };

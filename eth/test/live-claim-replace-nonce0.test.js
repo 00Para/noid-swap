@@ -257,8 +257,8 @@ describe("live.js claim --replace at nonce 0 on fresh per-swap key", function ()
 
   it("M-09: bare RPC pendingN = 1 without local/corroborated reveal evidence does NOT waive M_A, whereas history/sidecar/fee-record evidence applies T_reveal - DE", async function () {
     const s = await setupLock({ ttl: 7200 });
-    // Advance past M_A (default 1800 s before timelock) to 600 s before timelock (still well before T_reveal - 60 s).
-    await provider.send("evm_setNextBlockTimestamp", [s.tReveal - 600]);
+    // Advance past rehearsal M_A (300 s before timelock) to 180 s before timelock (still well before T_reveal - 60 s).
+    await provider.send("evm_setNextBlockTimestamp", [s.tReveal - 180]);
     await provider.send("evm_mine", []);
 
     const hidden = makeHiddenPendingProvider(s.alice.address, { latestNonce: 0, pendingNonce: 1 });

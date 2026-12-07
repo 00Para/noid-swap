@@ -700,3 +700,201 @@
   gap: var(--s2);
   font-family: var(--mono);
 }
+
+/* ---- Taker-perspective tabs, side subtitles, explicit CTA & technical details ---- */
+.ob-tab.has-sub {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 7px 12px;
+}
+
+.ob-tab-top {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ob-tab-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--faint);
+  line-height: 1.25;
+}
+
+.ob-tab[aria-selected="true"] .ob-tab-sub {
+  color: var(--quiet);
+}
+
+.ob-side-title-wrap {
+  display: grid;
+  gap: 2px;
+}
+
+.ob-side-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--faint);
+}
+
+.ob-take-cta {
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.ob-tech-details {
+  border-top: 1px solid var(--rule);
+  padding-top: var(--s2);
+}
+
+.ob-tech-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--quiet);
+  user-select: none;
+  list-style: disclosure-closed;
+}
+
+.ob-tech-details[open] > summary {
+  list-style: disclosure-open;
+  margin-bottom: var(--s2);
+}
+
+.ob-preview-tech {
+  padding-top: 4px;
+}
+
+/* ---- Automatic Encrypted Handover (Track 3C): Mint Badge, Terms Review & Live Progress ---- */
+.ob-badge.handover {
+  border-radius: 999px;
+  padding: 0 var(--s2);
+  color: var(--safe);
+  background: var(--safe-bg);
+  border-color: var(--safe-rule);
+}
+
+.ob-handover-review,
+.ob-handover-card {
+  padding: var(--s4);
+  background: var(--bg);
+  border: 1px solid var(--safe-rule);
+  border-left: 5px solid var(--safe);
+  border-radius: 0 var(--r-panel) var(--r-panel) 0;
+  display: grid;
+  gap: var(--s3);
+}
+
+.ob-handover-card.is-failed {
+  border-color: var(--alarm-rule);
+  border-left-color: var(--alarm);
+  background: var(--alarm-bg);
+}
+
+.ob-handover-card.is-cancelled {
+  border-color: var(--rule-2);
+  border-left-color: var(--quiet);
+}
+
+.ob-handover-card.is-verified {
+  border-color: var(--safe-rule);
+  border-left-color: var(--safe);
+  background: var(--safe-bg);
+}
+
+.ob-handover-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.ob-handover-head h3 {
+  font-family: var(--display);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ob-handover-pair {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--quiet);
+}
+
+.ob-handover-direction {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.ob-handover-step {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.ob-handover-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--quiet);
+  line-height: 1.45;
+}
+
+.ob-addr-grouped {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 5px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.ob-addr-g {
+  display: inline;
+}
+
+.ob-handover-verified-box {
+  display: grid;
+  gap: 6px;
+  padding: var(--s3) var(--s4);
+  background: var(--safe-bg);
+  border: 1px solid var(--safe-rule);
+  border-radius: var(--r-ctl);
+}
+
+.ob-handover-checkline-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--safe);
+}
+
+.ob-handover-checkline {
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--safe);
+  word-break: break-word;
+}
+
+.ob-handover-checkline-sub {
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+.ob-handover-payout-field {
+  max-width: 52ch;
+}
+
+.ob-handover-input {
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 13px;
+}

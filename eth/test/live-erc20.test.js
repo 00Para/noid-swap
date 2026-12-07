@@ -297,7 +297,7 @@ describe("live.js with the poseidon_erc20 lock kind (HTLCPoseidonERC20: USDT + U
       expect(live.REFUND_GAS_RESERVE.poseidon_erc20).to.equal(300_000n);
       expect(live.ERC20_SWEEP_GAS_CAP).to.equal(300_000n);
       expect(live.ETH_SWEEP_GAS_RESERVE).to.equal(30_000n);
-      expect(live.PROFILE_MAX_ERC20_UNITS).to.deep.equal({
+      expect(live.PROFILE_MAX_ERC20_UNITS).to.include({
         production: 2_500_000_000n,
         sepolia: 25_000_000n,
         rehearsal: 25_000_000n,

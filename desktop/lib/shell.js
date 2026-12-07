@@ -24,12 +24,13 @@
 const path = require("node:path");
 const nodefs = require("node:fs");
 const nodeos = require("node:os");
+const { AsyncLocalStorage } = require("node:async_hooks");
 
 const { createGuard } = require("./hardening");
 const { createMainWindow } = require("./window");
 const { createSecretUi } = require("./secretwin");
 const { createElectronKeyStore } = require("./keystore-electron");
-const { createNodeCheck, httpPost, hasProductionRun } = require("./nodecheck");
+const { createNodeCheck, httpPost, activeMainnetProfiles } = require("./nodecheck");
 const { createNotifier } = require("./notify");
 const { createCrashHandler } = require("./crash");
 const { createKeepAwake } = require("./keepawake");
@@ -425,8 +426,10 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       now,
       settings: cmd.selfTest ? () => ({ noid_rpc: "http://127.0.0.1:9601", eth: {} }) : () => programsettings.load(dataDir),
       autoStart: !cmd.selfTest,
-      // L4: the mainnet endpoints are asked only while a run of the runs folder is a production run (or the page asked for the production fee: wantMainnet)
-      mainnetWanted: () => hasProductionRun(path.join(dataDir, "runs"), fs),
+      // L4: mainnet endpoints are polled per-chain only for profiles with active runs (or explicitly requested via ?want=mainnet-fee[&profile=<p>])
+      mainnetWanted: () => activeMainnetProfiles(path.join(dataDir, "runs"), fs),
+      solDir: cmd.selfTest ? null : path.join(dataDir, "sol"),
+      fsApi: fs,
     });
 
     // The notify-only update check (updatecheck.js): never in the self-test, which asks no network for anything.
@@ -472,6 +475,14 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       else await dialog.showMessageBox(options);
     };
 
+    const wantProfileStore = new AsyncLocalStorage();
+    const programNodeCheck = {
+      status: () => nodeCheck.status(),
+      wantMainnet: (profile) => {
+        const p = typeof profile === "string" && profile ? profile : wantProfileStore.getStore();
+        return nodeCheck.wantMainnet(p || undefined);
+      },
+    };
     const program = createProgram({
       version,
       dataDir,
@@ -488,7 +499,7 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       folderGuard,
       makeOwnerOnlyDir: winacl.makeOwnerOnlyDir,
       programsettings,
-      nodeCheck,
+      nodeCheck: programNodeCheck,
       notify: (kind, swapId) => notifier.notify(kind, swapId),
       onAtStake: dispatchStake,
       chooseFile: async () => {
@@ -571,7 +582,23 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
     }
     let adapter;
     try {
-      adapter = scheme.createAdapter({ handler: server.handler, mark: server.mark, maxBody: server.maxBody });
+      const wrappedHandler = (req, res) => {
+        let reqProfile = null;
+        if (req && req.method === "GET" && typeof req.url === "string" && req.url.startsWith("/api/program?")) {
+          try {
+            const u = new URL(req.url, scheme.ORIGIN);
+            if (u.pathname === "/api/program" && u.searchParams.get("want") === "mainnet-fee") {
+              const p = u.searchParams.get("profile");
+              if (typeof p === "string" && p) reqProfile = p;
+            }
+          } catch {
+            /* malformed URL handled by server.handler */
+          }
+        }
+        if (reqProfile) return wantProfileStore.run(reqProfile, () => server.handler(req, res));
+        return server.handler(req, res);
+      };
+      adapter = scheme.createAdapter({ handler: wrappedHandler, mark: server.mark, maxBody: server.maxBody });
       scheme.attach({ electron, adapter });
     } catch {
       try {

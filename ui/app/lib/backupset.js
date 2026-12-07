@@ -17,6 +17,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { PROGRAM_PROFILES } = require("./swapform");
 
 const BACKUP_STATE_FILE = "backup-state.json";
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -246,7 +247,11 @@ function readSnapshot(runDir, role, { homeDir, tick, fs: fsm = fs } = {}) {
   }
 
   // 4. Read per-user home lock-sent record LAST (Bob only; F-29 forbids lock-sent entries in Alice backups).
-  const chainId = meta.chainId || Number(runObj.chain_id) || (runObj.profile === "production" ? 1 : 11155111);
+  const profChain =
+    runObj && typeof runObj.profile === "string" && Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, runObj.profile)
+      ? PROGRAM_PROFILES[runObj.profile].chain
+      : null;
+  const chainId = meta.chainId || Number(runObj.chain_id) || profChain || (runObj.profile === "production" ? 1 : 11155111);
   const home = [];
   if (role === "bob" && meta.bobSender && meta.hashlock) {
     const lockName = `${chainId}-${meta.bobSender}-${meta.hashlock}.json`;

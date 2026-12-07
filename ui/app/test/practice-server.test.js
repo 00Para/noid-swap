@@ -159,6 +159,7 @@ test("a practice id is refused by every real route, and a real swap id by every 
       ["/api/autopilot", { on: true, role: "alice", typed: "10 NOID", statements: {} }],
       ["/api/helper", { id: "tick-alice" }],
       ["/api/record-close", { txid: "ab".repeat(32) }],
+      ["/api/swap/remove", { confirm: true }],
       ["/api/bundle/save", {}],
       ["/api/invitation/save", {}],
     ]) {

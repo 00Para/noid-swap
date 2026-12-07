@@ -675,6 +675,99 @@ function buildSetComputeUnitPriceIx(microLamports) {
 }
 
 /**
+ * SystemProgram::Transfer (u32 LE tag 2 + u64 LE lamports).
+ * Keys: `[fromPubkey (signer, writable), toPubkey (writable)]`.
+ */
+function buildSystemTransferIx({ fromPubkey, toPubkey, lamports } = {}) {
+  const fromBuf = toPubkeyBuffer(fromPubkey, "fromPubkey");
+  const toBuf = toPubkeyBuffer(toPubkey, "toPubkey");
+  const amount = toU64BigInt(lamports, "lamports");
+  if (amount <= 0n) {
+    throw new RangeError("lamports must be greater than 0");
+  }
+  const data = Buffer.alloc(12);
+  data.writeUInt32LE(2, 0);
+  data.writeBigUInt64LE(amount, 4);
+  return {
+    programId: Buffer.from(SYSTEM_PROGRAM_ID),
+    keys: [
+      { pubkey: fromBuf, isSigner: true, isWritable: true },
+      { pubkey: toBuf, isSigner: false, isWritable: true },
+    ],
+    data,
+  };
+}
+
+/**
+ * SPL Token v1 `TransferChecked` (u8 tag 12 + u64 LE amount + u8 decimals).
+ * Keys: `[sourceTa (writable), mint (readonly), destinationTa (writable), owner (signer)]`.
+ */
+function buildSplTransferCheckedIx({
+  sourceTa,
+  mint,
+  destinationTa,
+  owner,
+  amount,
+  decimals,
+} = {}) {
+  const sourceTaBuf = toPubkeyBuffer(sourceTa, "sourceTa");
+  const mintBuf = toPubkeyBuffer(mint, "mint");
+  const destinationTaBuf = toPubkeyBuffer(destinationTa, "destinationTa");
+  const ownerBuf = toPubkeyBuffer(owner, "owner");
+  if (mintBuf.equals(NATIVE_SOL_MINT)) {
+    throw new Error("Cannot build SPL TransferChecked for NATIVE_SOL_MINT");
+  }
+  const amountU64 = toU64BigInt(amount, "amount");
+  if (amountU64 <= 0n) {
+    throw new RangeError("amount must be greater than 0");
+  }
+  if (
+    typeof decimals !== "number" ||
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > 18
+  ) {
+    throw new RangeError(`decimals must be an integer in 0..18, got ${decimals}`);
+  }
+  const data = Buffer.alloc(10);
+  data[0] = 12;
+  data.writeBigUInt64LE(amountU64, 1);
+  data[9] = decimals;
+  return {
+    programId: Buffer.from(SPL_TOKEN_PROGRAM_ID),
+    keys: [
+      { pubkey: sourceTaBuf, isSigner: false, isWritable: true },
+      { pubkey: mintBuf, isSigner: false, isWritable: false },
+      { pubkey: destinationTaBuf, isSigner: false, isWritable: true },
+      { pubkey: ownerBuf, isSigner: true, isWritable: false },
+    ],
+    data,
+  };
+}
+
+/**
+ * SPL Token v1 `CloseAccount` (u8 tag 9).
+ * Keys: `[account (writable), destination (writable), owner (signer)]`.
+ */
+function buildSplCloseAccountIx({ account, destination, owner } = {}) {
+  const accountBuf = toPubkeyBuffer(account, "account");
+  const destinationBuf = toPubkeyBuffer(destination, "destination");
+  const ownerBuf = toPubkeyBuffer(owner, "owner");
+  if (accountBuf.equals(destinationBuf)) {
+    throw new Error("CloseAccount account and destination must be distinct");
+  }
+  return {
+    programId: Buffer.from(SPL_TOKEN_PROGRAM_ID),
+    keys: [
+      { pubkey: accountBuf, isSigner: false, isWritable: true },
+      { pubkey: destinationBuf, isSigner: false, isWritable: true },
+      { pubkey: ownerBuf, isSigner: true, isWritable: false },
+    ],
+    data: Buffer.from([9]),
+  };
+}
+
+/**
  * Associated Token Account `CreateIdempotent` (tag 1, 6 accounts).
  * Only permits SPL Token v1 (`SPL_TOKEN_PROGRAM_ID`); rejects native SOL sentinel & Token-2022.
  */
@@ -976,6 +1069,9 @@ module.exports = {
   decodeTransaction,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
+  buildSystemTransferIx,
+  buildSplTransferCheckedIx,
+  buildSplCloseAccountIx,
   buildCreateAtaIdempotentIx,
   buildInitLockIx,
   buildClaimIx,

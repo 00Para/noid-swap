@@ -15,6 +15,16 @@
     production: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1140, hc_lead: 50, usual_min: 50 }),
     sepolia: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 302, b_post: 34, b_final: 19, w_a_s: 4200, eth_finality_s: 1140, hc_lead: 50, usual_min: 50 }),
     rehearsal: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 122, b_post: 34, b_final: 19, w_a_s: 600, eth_finality_s: 1140, hc_lead: 50, usual_min: 15 }),
+    base: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1440, hc_lead: 50, usual_min: 35, fee_model: "op_stack_l1_fee", native_asset: "ETH", erc20_decimals: 6, mainnet: true }),
+    "base-sepolia": Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1440, hc_lead: 50, usual_min: 35, fee_model: "op_stack_l1_fee", native_asset: "ETH", erc20_decimals: 6, mainnet: false }),
+    optimism: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1440, hc_lead: 50, usual_min: 35, fee_model: "op_stack_l1_fee", native_asset: "ETH", erc20_decimals: 6, mainnet: true }),
+    "optimism-sepolia": Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1440, hc_lead: 50, usual_min: 35, fee_model: "op_stack_l1_fee", native_asset: "ETH", erc20_decimals: 6, mainnet: false }),
+    arbitrum: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1440, hc_lead: 50, usual_min: 40, fee_model: "arbitrum_l1_gas", native_asset: "ETH", erc20_decimals: 6, mainnet: true }),
+    "arbitrum-sepolia": Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 738, b_post: 254, b_final: 19, w_a_s: 7200, eth_finality_s: 1440, hc_lead: 50, usual_min: 40, fee_model: "arbitrum_l1_gas", native_asset: "ETH", erc20_decimals: 6, mainnet: false }),
+    polygon: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 552, b_post: 254, b_final: 19, w_a_s: 3600, eth_finality_s: 300, hc_lead: 50, usual_min: 20, fee_model: "eip1559", native_asset: "POL", erc20_decimals: 6, mainnet: true }),
+    "polygon-amoy": Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 552, b_post: 254, b_final: 19, w_a_s: 3600, eth_finality_s: 300, hc_lead: 50, usual_min: 20, fee_model: "eip1559", native_asset: "POL", erc20_decimals: 6, mainnet: false }),
+    bsc: Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 552, b_post: 254, b_final: 19, w_a_s: 3600, eth_finality_s: 300, hc_lead: 50, usual_min: 20, fee_model: "legacy_gas_price", native_asset: "BNB", erc20_decimals: 18, mainnet: true }),
+    "bsc-testnet": Object.freeze({ tau_fast_s: 20, block_nom_s: 30, d_offset: 552, b_post: 254, b_final: 19, w_a_s: 3600, eth_finality_s: 300, hc_lead: 50, usual_min: 20, fee_model: "legacy_gas_price", native_asset: "BNB", erc20_decimals: 18, mainnet: false }),
   });
 
   // ---- gas: measured on the receipts of runs 11 to 14 (contract version 1; the refund is the dry-run estimate of runs 17 and 18) and the ceilings of eth/scripts/live.js
@@ -107,11 +117,12 @@
     const r = sig(v, pow10(18), o.exact ? 40 : o.digits || 6);
     return { text: groupDec(r.text), rounded: r.rounded };
   }
-  /** An amount of a 6-decimal ERC-20 token (USDT / USDC base units in), grouped: { text, rounded }. */
+  /** An amount of an ERC-20 token (6-dec default, or 18-dec on BSC via `o.decimals`), grouped: { text, rounded }. */
   function fmtToken(units, o = {}) {
     const v = big(units);
     if (v === null) return null;
-    const r = sig(v, pow10(6), o.exact ? 40 : o.digits || 6);
+    const dec = Number.isInteger(o.decimals) && o.decimals >= 0 && o.decimals <= 18 ? o.decimals : 6;
+    const r = sig(v, pow10(dec), o.exact ? 40 : o.digits || 6);
     return { text: groupDec(r.text), rounded: r.rounded };
   }
   /** Gwei text ("0.05") to wei (BigInt), or null. At most nine decimals. */
@@ -149,21 +160,26 @@
     if (isErc20) {
       return { asset: rawAsset, noid_in_quote: a.text, quote_in_noid: b.text, rounded: a.rounded || b.rounded };
     }
+    if (rawAsset && rawAsset !== "ETH") {
+      return { asset: rawAsset, noid_in_eth: a.text, eth_in_noid: b.text, rounded: a.rounded || b.rounded };
+    }
     return { noid_in_eth: a.text, eth_in_noid: b.text, rounded: a.rounded || b.rounded };
   }
 
   /**
    * The rate line as the two spans the page draws with a gap between them (never a dot): ["1 NOID = 0.0002 ETH", "1 ETH = 5,000 NOID"]; "about" follows the "=" when a figure was cut.
-   * Supports both native ETH (`noid_in_eth`/`eth_in_noid`) and ERC-20 (`asset`, `noid_in_quote`/`quote_in_noid`).
+   * Supports both native assets (`noid_in_eth`/`eth_in_noid`, optional `asset` for POL/BNB) and ERC-20 (`asset`, `noid_in_quote`/`quote_in_noid`).
    * @returns {string[]|null}
    */
-  function rateParts(r) {
+  function rateParts(r, profile) {
     if (!r) return null;
     const ab = r.rounded ? "about " : "";
     if (r.asset === "USDT" || r.asset === "USDC") {
       return [`1 NOID = ${ab}${groupDec(r.noid_in_quote)} ${r.asset}`, `1 ${r.asset} = ${ab}${groupDec(r.quote_in_noid)} NOID`];
     }
-    return [`1 NOID = ${ab}${groupDec(r.noid_in_eth)} ETH`, `1 ETH = ${ab}${groupDec(r.eth_in_noid)} NOID`];
+    const p = profile && PROFILES[profile];
+    const native = r.asset || (p && p.native_asset) || "ETH";
+    return [`1 NOID = ${ab}${groupDec(r.noid_in_eth)} ${native}`, `1 ${native} = ${ab}${groupDec(r.eth_in_noid)} NOID`];
   }
 
   const STEPS = {
@@ -373,8 +389,9 @@
   function launch(i) {
     const p = i && PROFILES[i.profile];
     if (!p || (i.role !== "alice" && i.role !== "bob")) return null;
-    const rawAsset = typeof i.asset === "string" ? i.asset.trim().toUpperCase() : "ETH";
-    const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : "ETH";
+    const nativeAsset = p.native_asset || "ETH";
+    const rawAsset = typeof i.asset === "string" && i.asset.trim() ? i.asset.trim().toUpperCase() : nativeAsset;
+    const asset = rawAsset === "USDT" || rawAsset === "USDC" ? rawAsset : nativeAsset;
     const isErc20 = asset === "USDT" || asset === "USDC";
     const micro = big(i.amountMicro);
     const quoteUnits = isErc20 ? big(i.tokenAmount !== undefined ? i.tokenAmount : i.amountWei) : big(i.amountWei);
@@ -394,18 +411,23 @@
     const happy = path("happy");
     const stopped = path("stopped");
     const bp = isErc20 || happy.eth_now_wei === null ? null : share(happy.eth_now_wei, quoteUnits, happy.noid_micro, micro);
-    // For ERC-20 swaps, Alice receives the full token amount (her ETH gas is paid separately from her ETH reserve, never subtracted from USDT/USDC).
+    const erc20Dec = Number.isInteger(i.tokenDecimals) && i.tokenDecimals >= 0 && i.tokenDecimals <= 18 ? i.tokenDecimals : (p.erc20_decimals || 6);
+    // For ERC-20 swaps, Alice receives the full token amount (her gas is paid separately from her native reserve, never subtracted from USDT/USDC).
     const gotAlice = isErc20
-      ? fmtToken(quoteUnits, { exact: true })
+      ? fmtToken(quoteUnits, { exact: true, decimals: erc20Dec })
       : happy.eth_now_wei === null
         ? null
         : fmtEth(quoteUnits - BigInt(happy.eth_now_wei));
     const gotBob = fmtNoid(micro - BigInt(happy.noid_micro), { exact: true });
     return {
       profile: i.profile,
-      mainnet: i.profile === "production",
-      ...(isErc20 ? { asset } : {}),
-      rate: isErc20 ? rate(micro, quoteUnits, { asset, quoteDecimals: 6 }) : rate(micro, quoteUnits),
+      mainnet: p.mainnet === true || i.profile === "production",
+      ...(isErc20 || asset !== "ETH" ? { asset } : {}),
+      rate: isErc20
+        ? rate(micro, quoteUnits, { asset, quoteDecimals: erc20Dec })
+        : asset !== "ETH"
+          ? rate(micro, quoteUnits, { asset })
+          : rate(micro, quoteUnits),
       fees: {
         happy,
         stopped,

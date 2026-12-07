@@ -48,7 +48,7 @@ const { demoPayload, scenarioList, FLAGS: DEMO_FLAGS } = require("./lib/demo");
 const { ReadOnlyRunner, validateConfig, TABLE: RUNNER_TABLE } = require("./lib/runner");
 const { ActionRunner, validateActionsConfig, runNumberOf, defaultRepoLiveDir, TABLE: ACTION_TABLE } = require("./lib/actions");
 const { AuditLog } = require("./lib/audit");
-const { validateForm, writeEnvLocal, envLocalState, PROFILES: FORM_PROFILES, ROLES: FORM_ROLES, LOCK_KINDS, pinFor, programPinFor, PROGRAM_PROFILES, PRODUCTION_FEE_DEFAULTS, ASSETS, ASSET_SPECS, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, isErc20Asset } = require("./lib/swapform");
+const { validateForm, writeEnvLocal, envLocalState, PROFILES: FORM_PROFILES, ROLES: FORM_ROLES, LOCK_KINDS, pinFor, programPinFor, PROGRAM_PROFILES, MAINNET_PROFILES, PRODUCTION_FEE_DEFAULTS, feeDefaultsFor, ASSETS, ASSET_SPECS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT, ERC20_MAINNET_UNDEPLOYED_MSG, NATIVE_MAINNET_UNDEPLOYED_MSG, isErc20Asset, nativeAssetOf } = require("./lib/swapform");
 const invitation = require("./lib/invitation");
 const { pathCandidates } = require("./lib/runfolder");
 const { handleActionPost, ACTION_POSTS } = require("./lib/actionroutes");
@@ -60,18 +60,29 @@ const { BoardHost } = require("./lib/board/host");
 const { SwapSet, ID_RE: SWAP_ID_RE, barNetwork } = require("./lib/swapset");
 const practice = require("./lib/practice");
 const offerpost = require("./lib/offerpost");
+const soloffer = require("./lib/soloffer");
+const orderbook = require("./lib/orderbook");
 const { createOrderbookRoutes, ORDERBOOK_BODY_MAX, ORDERBOOK_POST_PATHS } = require("./lib/orderbook-routes");
+const { RelayPool } = require("./lib/board/relay");
+const { OrderbookHandoverManager, expectedBobFromInvite, resolveChainFamily } = require("./lib/board/orderbook-handover");
+const { KeyStore } = require("./lib/board/keys");
+const { readHandover: readBoardHandoverFile, writeHandover: writeBoardHandoverFile } = require("./lib/board/handoverfile");
 const { recordCloseTxid, RECORD_CLOSE_ID } = require("./lib/stepexec");
 const programsettings = require("./lib/programsettings");
+const runsettings = require("./lib/runsettings");
+const { applyNodeOverrides } = require("./lib/restore");
 const newSwapNotice = require("./lib/newswapnotice");
 const payoutHistory = require("./lib/payouthistory");
 const Launch = require("./lib/launchfacts");
 const marketfetch = require("./lib/marketfetch");
-const { ETH_RE: WALLET_ETH_RE, NOID_RE: WALLET_NOID_RE } = require("./lib/walletrun");
+const { ETH_RE: WALLET_ETH_RE, NOID_RE: WALLET_NOID_RE, ethAddressProblem, noidAddressProblem } = require("./lib/walletrun");
 const solOps = require("./lib/sol-ops");
 const solRoutes = require("./lib/sol-routes");
+const solBackup = require("./lib/sol-backup");
+const { createSolAutopilot } = require("./lib/sol-autopilot");
 const btcOps = require("./lib/btc-ops");
 const btcRoutes = require("./lib/btc-routes");
+const btcInv = require("./lib/btc-invitation");
 
 const APP_DIR = __dirname;
 const UI_DIR = path.join(APP_DIR, "..");
@@ -89,6 +100,7 @@ const STATIC = {
   "/marketref.js": ["lib/marketref.js", "text/javascript; charset=utf-8"],
   "/limitstext.js": ["lib/limitstext.js", "text/javascript; charset=utf-8"],
   "/needtext.js": ["lib/needtext.js", "text/javascript; charset=utf-8"],
+  "/qr.js": ["lib/qr.js", "text/javascript; charset=utf-8"],
   "/launch.css": ["launch.css", "text/css; charset=utf-8"],
   "/actions.js": ["actions.js", "text/javascript; charset=utf-8"],
   "/program.js": ["program.js", "text/javascript; charset=utf-8"],
@@ -476,11 +488,13 @@ function runPayload(opts, runner, actions, board) {
   // A single-role console does not use the other role's files: whatever the run folder holds for it (an old copy, another machine's tick) is not shown.
   const role = opts.role || "both";
   if (role !== "both" && run.roles) run.roles = { ...run.roles, [role === "alice" ? "bob" : "alice"]: null };
+  const handover = opts.runDirs && opts.runDirs[0] ? readEvmHandoverPill(resolveDir(opts.runDirs[0])) : null;
   return {
     mode: "run",
     server_now: now,
     role,
     ...run,
+    ...(handover ? { handover } : {}),
     commands: { bin: cfg.binDir || "$L/bin", linux_run: cfg.runDir || null },
     runner: { enabled: !!runner, items: runner ? runner.describe() : [] },
     actions: actions ? { ...actions.view(run), form: formInfo(opts, actions) } : { enabled: false },
@@ -517,6 +531,1847 @@ function makeOrderbookAuditAdapter(auditInstance, role) {
       detail,
     });
   };
+}
+
+// ------------------------------------------------------------------ Orderbook Live Feed & One-Click Handover Routes (Track 3C)
+
+const ORDERBOOK_HANDOVER_RUN_ID = crypto.createHash("sha256").update("no1d-orderbook-handover-v1").digest("hex").slice(0, 32);
+const ORDERBOOK_HANDOVER_POST_PATHS = new Set(["/api/orderbook/handover/take", "/api/orderbook/handover/cancel"]);
+const ORDERBOOK_HANDOVER_BODY_MAX = Object.freeze({
+  "/api/orderbook/handover/take": 4096,
+  "/api/orderbook/handover/cancel": 1024,
+});
+const SWAP_OFFER_POST_RE = /^\/api\/swaps\/([^/]+)\/offer\/post$/;
+const HANDOVER_HEX64_RE = /^[0-9a-f]{64}$/;
+const HANDOVER_HEX16_RE = /^[0-9a-f]{16}$/;
+const HANDOVER_TAKE_KEYS = new Set(["offer_id", "invite", "chain", "asset", "handover_pub", "handover_v", "role", "sol_payout"]);
+const HANDOVER_CANCEL_KEYS = new Set(["offer_id"]);
+const OFFERPOST_POST_KEYS = new Set(["swap", "note", "mark_taken", "digest", "enable_handover"]);
+const SWAP_OFFER_POST_KEYS = new Set(["note", "mark_taken", "digest", "enable_handover"]);
+const HANDOVER_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HANDOVER_FORBIDDEN_SECRET_RE =
+  /^(?:hsec|handover_?sec|take_?key|privkey|private_?key|secret|secret_?key|nsec|mnemonic|passphrase|password|seed|seed_?hex|keypair|wif|xprv|preimage|sealed_?secret|opening_?hex|sol_?key|eth_?key|btc_?key|signing_?key)$/i;
+const EVM_PROFILE_TO_CHAIN = Object.freeze({
+  production: "eth",
+  sepolia: "eth",
+  rehearsal: "eth",
+  base: "base",
+  "base-sepolia": "base",
+  optimism: "optimism",
+  "optimism-sepolia": "optimism",
+  arbitrum: "arbitrum",
+  "arbitrum-sepolia": "arbitrum",
+  polygon: "polygon",
+  "polygon-amoy": "polygon",
+  bsc: "bsc",
+  "bsc-testnet": "bsc",
+});
+const HANDOVER_CHECKED_FILE = "handover-checked.json";
+const HANDOVER_META_MAX_BYTES = 16384;
+const HANDOVER_BUNDLE_MAX_BYTES = 65536;
+const SOL_HANDOVER_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NOID_LOOPBACK_RPC_RE = /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:\/[^\s#?]*)?$/i;
+const HANDOVER_TIP_MAX_BYTES = 1024 * 1024;
+
+const HANDOVER_STOP_LABELS = Object.freeze({
+  declined: "Counterparty declined the handshake (offer may be busy).",
+  cancelled_here: "Cancelled.",
+  cancelled_by_peer: "Counterparty cancelled the handshake.",
+  time_limit: "Handshake timed out before completion.",
+  bad_signature: "Counterparty signature verification failed.",
+  refused: "Counterparty refused the swap terms.",
+  h_create_range: "Swap height window out of range.",
+  digest_mismatch: "Bundle digest mismatch.",
+  bad_bundle: "Swap bundle failed verification.",
+  helper_failed: "Local swap helper failed.",
+  bad_addresses: "Counterparty addresses failed verification.",
+  bad_message: "Invalid handshake message received.",
+  other: "Handshake stopped.",
+});
+
+function hasForbiddenHandoverKeyDeep(value, depth = 0) {
+  if (depth > 8) return true;
+  if (value === null || typeof value !== "object") return false;
+  if (Object.getOwnPropertySymbols(value).length > 0) return true;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasForbiddenHandoverKeyDeep(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  for (const k of Object.getOwnPropertyNames(value)) {
+    if (HANDOVER_PROTO_KEYS.has(k) || HANDOVER_FORBIDDEN_SECRET_RE.test(k)) return true;
+    if (hasForbiddenHandoverKeyDeep(value[k], depth + 1)) return true;
+  }
+  return false;
+}
+
+function validateStrictHandoverObject(body, allowedKeys, label) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, status: 400, error: `${label} must be a JSON object.` };
+  }
+  const proto = Object.getPrototypeOf(body);
+  if (proto !== Object.prototype && proto !== null) {
+    return { ok: false, status: 400, error: `${label} must be a plain JSON object.` };
+  }
+  if (Object.getOwnPropertySymbols(body).length > 0 || hasForbiddenHandoverKeyDeep(body)) {
+    return { ok: false, status: 400, error: `${label} contains a disallowed or secret key.` };
+  }
+  for (const k of Object.getOwnPropertyNames(body)) {
+    if (!allowedKeys.has(k)) {
+      return { ok: false, status: 400, error: `Unexpected field "${String(k).replace(/[^\x20-\x7e]/g, "?").slice(0, 40)}" in ${label}.` };
+    }
+  }
+  return { ok: true };
+}
+
+function isValidHandoverPubHex(hex) {
+  if (typeof hex !== "string" || !HANDOVER_HEX64_RE.test(hex)) return false;
+  return btcInv.validateCompressedPubkey("02" + hex, { requireCanonicalLowerHex: true }).ok === true;
+}
+
+/**
+ * Live orderbook relay subscription over fixed `orderbook.RELAYS` with `{ includeHandoverCaps: true }`
+ * so companion `kind 32872` capability events are automatically ingested alongside `kind 32871` offers.
+ */
+function createOrderbookRelayFeed({ book, WebSocket, now, poolOpts } = {}) {
+  if (!book || typeof book.ingest !== "function") return null;
+  const resolveNowS = () => (typeof now === "function" ? now() : Math.floor(Date.now() / 1000));
+  let pool = null;
+  let sub = null;
+  let started = false;
+  const start = () => {
+    if (started) return;
+    const safeOpts = {};
+    if (poolOpts && typeof poolOpts === "object") {
+      if (poolOpts.backoff) safeOpts.backoff = poolOpts.backoff;
+      if (Number.isSafeInteger(poolOpts.publishTimeoutMs)) safeOpts.publishTimeoutMs = poolOpts.publishTimeoutMs;
+      if (Number.isSafeInteger(poolOpts.connectTimeoutMs)) safeOpts.connectTimeoutMs = poolOpts.connectTimeoutMs;
+    }
+    pool = new RelayPool({
+      ...safeOpts,
+      urls: [...orderbook.RELAYS],
+      WebSocket,
+      fetchInfo: null,
+    });
+    pool.on("error", () => {});
+    pool.on("event", (ev) => {
+      try {
+        book.ingest(ev, { now: resolveNowS() });
+      } catch {
+        /* invalid relay event ignored */
+      }
+    });
+    pool.start();
+    const filters = orderbook.orderbookFilters({ now: resolveNowS(), includeHandoverCaps: true });
+    sub = pool.subscribe(filters);
+    started = true;
+  };
+  const stop = () => {
+    started = false;
+    if (sub) {
+      try {
+        sub.close();
+      } catch {
+        /* closing */
+      }
+      sub = null;
+    }
+    if (pool) {
+      try {
+        pool.stop();
+      } catch {
+        /* closing */
+      }
+      pool = null;
+    }
+  };
+  const ready = (n = 1, timeoutMs = 5000) => (pool ? pool.ready(n, timeoutMs) : Promise.resolve());
+  return { start, stop, ready, isStarted: () => started };
+}
+
+async function buildOrdersResponse(orderbookRoutes, searchParams) {
+  const out = await orderbookRoutes.handleGet("/api/orderbook/snapshot", searchParams);
+  if (out.status !== 200 || !out.body || out.body.ok !== true) return out;
+  const view = out.body.view && typeof out.body.view === "object" ? out.body.view : null;
+  const sides = view && view.sides && typeof view.sides === "object" ? view.sides : view;
+  const bids = sides && Array.isArray(sides.bids) ? sides.bids : [];
+  const asks = sides && Array.isArray(sides.asks) ? sides.asks : [];
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      orders: [...bids, ...asks],
+      bids,
+      asks,
+      view,
+      active_order: out.body.active_order || null,
+      ...(out.body.maker ? { maker: out.body.maker } : {}),
+    },
+  };
+}
+
+function resolveHandoverSealer(program, deps) {
+  if (deps && deps.handoverSealer && typeof deps.handoverSealer.seal === "function" && typeof deps.handoverSealer.open === "function") {
+    return deps.handoverSealer;
+  }
+  if (!program || !program.vault || typeof program.vault.boardSealer !== "function") return null;
+  const vr = typeof program.vault.ready === "function" ? program.vault.ready() : { ok: false };
+  if (!vr || vr.ok !== true) return null;
+  try {
+    const sealer = program.vault.boardSealer(ORDERBOOK_HANDOVER_RUN_ID);
+    if (sealer && typeof sealer.seal === "function" && typeof sealer.open === "function") return sealer;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Generates (or reuses) a vault-sealed handover pubkey in `<dir>/board-keys.json` via `KeyStore`.
+ * Immediately zeroes the secret Buffer in memory and NEVER returns or stores `hsec`.
+ */
+function deriveSealedHandoverPub(dir, sealer, existingPub = null) {
+  if (!sealer || typeof sealer.seal !== "function" || typeof sealer.open !== "function") {
+    throw Object.assign(new Error("Unlock the vault before enabling automatic encrypted handover."), { status: 409, code: "VAULT_LOCKED" });
+  }
+  const keys = new KeyStore(dir, { sealer });
+  if (typeof existingPub === "string" && isValidHandoverPubHex(existingPub) && keys.has(existingPub)) {
+    return existingPub;
+  }
+  const created = keys.newKey();
+  const hpub = created.pub;
+  if (Buffer.isBuffer(created.secret)) created.secret.fill(0);
+  return hpub;
+}
+
+function offerIdOfOfferState(st) {
+  if (!st || typeof st !== "object") return null;
+  if (typeof st.offer_id === "string" && HANDOVER_HEX64_RE.test(st.offer_id)) return st.offer_id;
+  if (typeof st.handover_offer_id === "string" && HANDOVER_HEX64_RE.test(st.handover_offer_id)) return st.handover_offer_id;
+  if (Array.isArray(st.ids) && st.ids.length > 0) {
+    const last = st.ids[st.ids.length - 1];
+    if (typeof last === "string" && HANDOVER_HEX64_RE.test(last)) return last;
+  }
+  return null;
+}
+
+function normalizeSolHandoverStem(swapId) {
+  if (typeof swapId !== "string" || !swapId) return null;
+  if (swapId.includes("\0") || swapId.includes("/") || swapId.includes("\\") || swapId.includes("..") || /[\x00-\x1f\x7f]/.test(swapId)) {
+    return null;
+  }
+  const stripped = swapId.startsWith("sol:") ? swapId.slice(4) : swapId;
+  const stem = stripped.endsWith(".sol.json") ? stripped.slice(0, -".sol.json".length) : stripped;
+  if (!stem || !SOL_HANDOVER_STEM_RE.test(stem) || stem.toLowerCase().endsWith(".json")) return null;
+  return stem;
+}
+
+function buildSanitizedHandoverRecord({ offerId, role, chainFamily, digest, checkLine, bobSender, verifiedAt }) {
+  if (typeof digest !== "string" || !HANDOVER_HEX64_RE.test(digest)) {
+    throw new Error("checked_digest must be 64 lower-case hex characters");
+  }
+  const resolvedLine = typeof checkLine === "string" && HANDOVER_HEX16_RE.test(checkLine) ? checkLine : digest.slice(0, 16);
+  if (resolvedLine !== digest.slice(0, 16)) {
+    throw new Error("check_line does not match checked_digest prefix");
+  }
+  return {
+    v: 1,
+    offer_id: typeof offerId === "string" && HANDOVER_HEX64_RE.test(offerId) ? offerId : null,
+    role: role === "bob" ? "bob" : "alice",
+    chain_family: chainFamily === "sol" ? "sol" : "evm",
+    sig_verified: true,
+    checked_digest: digest,
+    check_line: resolvedLine,
+    bob_sender: typeof bobSender === "string" && bobSender.length > 0 ? bobSender : null,
+    verified_at: Number.isSafeInteger(verifiedAt) ? verifiedAt : nowS(),
+  };
+}
+
+function readJsonRegularFileStrict(dirPath, fileName, fsMod = fs) {
+  if (typeof dirPath !== "string" || !dirPath || dirPath.includes("\0")) return { exists: false, value: null };
+  const resolvedDir = path.resolve(dirPath);
+  let dirSt;
+  try {
+    dirSt = fsMod.lstatSync(resolvedDir);
+  } catch (e) {
+    if (e && e.code === "ENOENT") return { exists: false, value: null };
+    throw new Error("Handover directory cannot be inspected");
+  }
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+    throw new Error("Refusing symlink or non-directory handover folder");
+  }
+  const realDir = fsMod.realpathSync(resolvedDir);
+  const candidate = path.join(realDir, fileName);
+  if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) {
+    throw new Error("Handover file path escapes directory");
+  }
+  let st;
+  try {
+    st = fsMod.lstatSync(candidate);
+  } catch (e) {
+    if (e && e.code === "ENOENT") return { exists: false, value: null };
+    throw new Error("Handover file cannot be inspected");
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error("Refusing symlink or non-regular handover metadata file");
+  }
+  if (st.size < 2 || st.size > HANDOVER_META_MAX_BYTES) {
+    throw new Error("Handover metadata file size out of bounds");
+  }
+  const realTarget = fsMod.realpathSync(candidate);
+  if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) {
+    throw new Error("Resolved handover file escapes directory");
+  }
+  const parsed = parseJsonBody(fsMod.readFileSync(realTarget, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || hasForbiddenHandoverKeyDeep(parsed)) {
+    throw new Error("Handover metadata file failed schema checks");
+  }
+  return { exists: true, value: parsed };
+}
+
+function writeJsonRegularFileAtomic(dirPath, fileName, record, fsMod = fs) {
+  if (typeof dirPath !== "string" || !dirPath || dirPath.includes("\0")) {
+    throw new Error("Target handover directory is required");
+  }
+  const resolvedDir = path.resolve(dirPath);
+  const dirSt = fsMod.lstatSync(resolvedDir);
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+    throw new Error("Refusing to write handover metadata into symlink or non-directory");
+  }
+  const realDir = fsMod.realpathSync(resolvedDir);
+  const target = path.join(realDir, fileName);
+  if (!target.startsWith(realDir + path.sep) || path.dirname(target) !== realDir) {
+    throw new Error("Handover metadata target escapes directory");
+  }
+  try {
+    const existing = fsMod.lstatSync(target);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error("Refusing to overwrite symlink or non-regular handover metadata file");
+    }
+  } catch (e) {
+    if (!e || e.code !== "ENOENT") throw e;
+  }
+  const clean = buildSanitizedHandoverRecord({
+    offerId: record.offer_id,
+    role: record.role,
+    chainFamily: record.chain_family,
+    digest: record.checked_digest,
+    checkLine: record.check_line,
+    bobSender: record.bob_sender,
+    verifiedAt: record.verified_at,
+  });
+  const text = JSON.stringify(clean, null, 2) + "\n";
+  const tmpName = `.${fileName}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  const tmpPath = path.join(realDir, tmpName);
+  try {
+    fsMod.writeFileSync(tmpPath, text, { flag: "wx", mode: 0o600 });
+    fsMod.renameSync(tmpPath, target);
+  } catch (e) {
+    try {
+      fsMod.unlinkSync(tmpPath);
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw e;
+  }
+  return target;
+}
+
+function readSolHandoverRaw(solDir, swapId, fsMod = fs) {
+  const stem = normalizeSolHandoverStem(swapId);
+  if (!stem) throw new Error("Invalid Solana swap id for handover metadata");
+  const res = readJsonRegularFileStrict(solDir, `${stem}.sol.handover.json`, fsMod);
+  if (!res.exists) return null;
+  const v = res.value;
+  if (v.v !== 1 || v.chain_family !== "sol") {
+    throw new Error("Invalid Solana handover metadata version or chain_family");
+  }
+  return v;
+}
+
+function projectHandoverPill(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.stopped === true) return null;
+  const sigOk = raw.sig_verified === true || raw.verified === true;
+  if (!sigOk) return null;
+  const digest = typeof raw.checked_digest === "string" && HANDOVER_HEX64_RE.test(raw.checked_digest) ? raw.checked_digest : null;
+  const line = typeof raw.check_line === "string" && HANDOVER_HEX16_RE.test(raw.check_line) ? raw.check_line : digest ? digest.slice(0, 16) : null;
+  if (!line || (digest && line !== digest.slice(0, 16))) return null;
+  return { verified: true, check_line: line };
+}
+
+function readSolHandoverPill(solDir, swapId, fsMod = fs) {
+  try {
+    const raw = readSolHandoverRaw(solDir, swapId, fsMod);
+    return projectHandoverPill(raw);
+  } catch {
+    return null;
+  }
+}
+
+function writeSolHandoverAtomic(solDir, swapId, record, fsMod = fs) {
+  const stem = normalizeSolHandoverStem(swapId);
+  if (!stem) throw new Error("Invalid Solana swap id for handover metadata");
+  return writeJsonRegularFileAtomic(solDir, `${stem}.sol.handover.json`, { ...record, chain_family: "sol" }, fsMod);
+}
+
+function readEvmHandoverPill(runDir, fsMod = fs) {
+  try {
+    const res = readJsonRegularFileStrict(runDir, HANDOVER_CHECKED_FILE, fsMod);
+    if (!res.exists) return null;
+    if (res.value.v !== 1 || res.value.chain_family !== "evm") return null;
+    return projectHandoverPill(res.value);
+  } catch {
+    return null;
+  }
+}
+
+function writeEvmHandoverCheckedAtomic(runDir, record, fsMod = fs) {
+  return writeJsonRegularFileAtomic(runDir, HANDOVER_CHECKED_FILE, { ...record, chain_family: "evm" }, fsMod);
+}
+
+async function readLoopbackNoidTip(rpcUrl, { fetchImpl = fetch } = {}) {
+  if (typeof rpcUrl !== "string" || !NOID_LOOPBACK_RPC_RE.test(rpcUrl.trim())) {
+    throw new Error("noid_rpc must be a loopback http://127.0.0.1 or http://[::1] URL");
+  }
+  const cleanUrl = rpcUrl.trim();
+  const callMethod = async (method) => {
+    const res = await fetchImpl(cleanUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: [] }),
+      signal: AbortSignal.timeout(10000),
+      redirect: "error",
+    });
+    if (!res.ok) throw new Error(`Parano1d RPC HTTP ${res.status}`);
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > HANDOVER_TIP_MAX_BYTES) throw new Error("Parano1d RPC reply too large");
+    return JSON.parse(text);
+  };
+  for (const method of ["paranoid_blockCount", "getblockcount", "getchaininfo"]) {
+    let j;
+    try {
+      j = await callMethod(method);
+    } catch (e) {
+      if (method === "getchaininfo") throw e;
+      continue;
+    }
+    if (j && !j.error) {
+      const r = j.result;
+      const cand =
+        typeof r === "number"
+          ? r
+          : typeof r === "string" && /^[0-9]{1,15}$/.test(r)
+            ? Number(r)
+            : r && typeof r === "object"
+              ? r.blocks ?? r.height ?? r.tip ?? null
+              : null;
+      if (Number.isSafeInteger(cand) && cand >= 0) return cand;
+    }
+  }
+  throw new Error("Parano1d node did not return a usable block height");
+}
+
+function readProgramSettingsEffective(program) {
+  if (!program) return null;
+  if (typeof program.dataDir === "string" && program.dataDir) {
+    try {
+      const filePath = path.join(program.dataDir, programsettings.FILE);
+      if (fs.existsSync(filePath)) {
+        const loaded = programsettings.loadSafe(program.dataDir);
+        if (loaded && loaded.ok && loaded.settings) return loaded.settings;
+      }
+    } catch {
+      /* fall back to program.settings() */
+    }
+  }
+  if (typeof program.settings === "function") {
+    try {
+      const s = program.settings();
+      if (s && typeof s === "object") return s;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof program.dataDir === "string" && program.dataDir) {
+    try {
+      const loaded = programsettings.loadSafe(program.dataDir);
+      if (loaded && loaded.settings) return loaded.settings;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function resolveHandoverOwnPayouts({ program, deps, chainFamily, offerId, bodySolPayout = null }) {
+  let raw = null;
+  if (deps && typeof deps.handoverOwn === "function") {
+    raw = deps.handoverOwn({ chainFamily, offerId, program });
+  } else if (deps && deps.handoverOwn && typeof deps.handoverOwn === "object") {
+    raw = deps.handoverOwn;
+  } else {
+    const settings = readProgramSettingsEffective(program);
+    if (settings && typeof settings === "object") {
+      raw =
+        chainFamily === "sol"
+          ? { noidPayout: settings.noid_payout, solPayout: settings.sol_payout || settings.sol_address }
+          : { noidPayout: settings.noid_payout, ethPayout: settings.eth_payout };
+    }
+  }
+  const noidPayout =
+    raw && typeof raw.noidPayout === "string"
+      ? raw.noidPayout.trim()
+      : raw && typeof raw.noid_payout === "string"
+        ? raw.noid_payout.trim()
+        : "";
+  if (chainFamily === "sol") {
+    const fromRaw =
+      raw && typeof raw.solPayout === "string"
+        ? raw.solPayout.trim()
+        : raw && typeof raw.sol_payout === "string"
+          ? raw.sol_payout.trim()
+          : raw && typeof raw.quotePayout === "string"
+            ? raw.quotePayout.trim()
+            : "";
+    const solPayout = typeof bodySolPayout === "string" && bodySolPayout.trim() ? bodySolPayout.trim() : fromRaw;
+    if (!noidPayout || !solPayout) return null;
+    return { noidPayout, solPayout };
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const ethPayout =
+    typeof raw.ethPayout === "string"
+      ? raw.ethPayout.trim()
+      : typeof raw.eth_payout === "string"
+        ? raw.eth_payout.trim()
+        : "";
+  if (!noidPayout || !ethPayout) return null;
+  return { noidPayout, ethPayout };
+}
+
+/**
+ * Strictly projects an `OrderbookHandoverManager` session to the 10-field sanitized public schema.
+ * NEVER exposes `ourPub`, `peerKey`, `takeId`, `hsec`, `takeKey`, signatures, raw bundles, or file paths.
+ */
+function sanitizeHandoverSession(rawStatus, meta = null, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!rawStatus || typeof rawStatus !== "object") return null;
+  const offerId =
+    typeof rawStatus.offerId === "string" && HANDOVER_HEX64_RE.test(rawStatus.offerId)
+      ? rawStatus.offerId
+      : typeof rawStatus.offer_id === "string" && HANDOVER_HEX64_RE.test(rawStatus.offer_id)
+        ? rawStatus.offer_id
+        : null;
+  if (!offerId) return null;
+  const role = rawStatus.role === "bob" ? "bob" : "alice";
+  const chainFamily = rawStatus.chainFamily === "sol" || rawStatus.chain_family === "sol" ? "sol" : "evm";
+  const phase = typeof rawStatus.phase === "string" ? rawStatus.phase : "idle";
+  const stoppedObj = rawStatus.stopped && typeof rawStatus.stopped === "object" ? rawStatus.stopped : null;
+  const stopped = Boolean(rawStatus.stopped);
+  const check = rawStatus.check && typeof rawStatus.check === "object" ? rawStatus.check : null;
+
+  let checkLine = null;
+  if (check && typeof check.digest === "string" && HANDOVER_HEX64_RE.test(check.digest)) {
+    checkLine = check.digest.slice(0, 16);
+  } else if (check && typeof check.checkLine === "string" && HANDOVER_HEX16_RE.test(check.checkLine)) {
+    checkLine = check.checkLine;
+  } else if (check && typeof check.check_line === "string" && HANDOVER_HEX16_RE.test(check.check_line)) {
+    checkLine = check.check_line;
+  } else if (meta && typeof meta.localDigest === "string" && HANDOVER_HEX64_RE.test(meta.localDigest)) {
+    checkLine = meta.localDigest.slice(0, 16);
+  }
+
+  const sigExplicitFalse = Boolean(check && (check.sig_verified === false || check.sigVerified === false));
+  const sigOk = Boolean(check && (check.sig_verified === true || check.sigVerified === true));
+  const hasDigest = Boolean(check && typeof check.digest === "string" && HANDOVER_HEX64_RE.test(check.digest));
+  let verified = false;
+  if (role === "alice") {
+    verified = Boolean(sigOk && !stopped);
+  } else {
+    verified = Boolean(
+      !stopped &&
+        !sigExplicitFalse &&
+        (sigOk ||
+          ((rawStatus.finished === true || phase === "checked_sent" || phase === "watching" || phase === "finished") &&
+            hasDigest)),
+    );
+  }
+
+  let state = "waiting_maker";
+  let stepLabel = "Waiting for maker";
+  let error = null;
+
+  if (stopped) {
+    const code = stoppedObj && typeof stoppedObj.code === "string" ? stoppedObj.code : "other";
+    if (code === "cancelled_here" || code === "cancelled_by_peer") {
+      state = "cancelled";
+      stepLabel = "Cancelled";
+      error = code === "cancelled_by_peer" ? HANDOVER_STOP_LABELS.cancelled_by_peer : null;
+    } else {
+      state = "failed";
+      stepLabel = "Failed";
+      error = Object.prototype.hasOwnProperty.call(HANDOVER_STOP_LABELS, code)
+        ? HANDOVER_STOP_LABELS[code]
+        : HANDOVER_STOP_LABELS.other;
+    }
+  } else if (verified) {
+    state = "verified";
+    stepLabel = "Check line verified ✓";
+  } else if (phase === "bob_setup" || phase === "bob_signing_addresses" || phase === "addresses_sent") {
+    state = "verifying_maker";
+    stepLabel = "Verifying maker signature";
+  } else if (phase === "alice_setup" || phase === "preparing") {
+    state = "preparing_swap";
+    stepLabel = "Preparing swap file";
+  } else if (
+    phase === "bundle_sent" ||
+    phase === "bundle_wait_tip" ||
+    phase === "joining" ||
+    phase === "await_ready" ||
+    phase === "bob_signing_checked" ||
+    phase === "checked" ||
+    phase === "checked_sent" ||
+    phase === "funded_sent" ||
+    phase === "watching" ||
+    phase === "finished"
+  ) {
+    state = "exchanging_bundle";
+    stepLabel = "Exchanging bundle";
+  } else {
+    state = "waiting_maker";
+    stepLabel = "Waiting for maker";
+  }
+
+  const rawSwapId = (meta && typeof meta.swapId === "string" && meta.swapId) || (typeof rawStatus.swap_id === "string" && rawStatus.swap_id) || null;
+  const swapId = rawSwapId && /^[A-Za-z0-9._:-]{1,96}$/.test(rawSwapId) ? rawSwapId : null;
+  const updatedAt =
+    meta && Number.isSafeInteger(meta.updatedAt)
+      ? meta.updatedAt
+      : Number.isSafeInteger(rawStatus.updated_at)
+        ? rawStatus.updated_at
+        : nowSec;
+
+  return {
+    offer_id: offerId,
+    role,
+    chain_family: chainFamily,
+    state,
+    step_label: stepLabel,
+    check_line: checkLine,
+    verified,
+    swap_id: swapId,
+    error,
+    updated_at: updatedAt,
+  };
+}
+
+function isHandoverEntryActive(entry) {
+  if (!entry) return false;
+  const stopped = Boolean((entry.machine && entry.machine.stopped) || (entry.state && entry.state.stopped));
+  const finished = Boolean(entry.state && entry.state.finished === true);
+  return !stopped && !finished;
+}
+
+function selectLatestTaker(mgr, offerId) {
+  if (!mgr || !offerId) return null;
+  if (mgr.takers && typeof mgr.takers.values === "function") {
+    let bestActive = null;
+    let bestAny = null;
+    for (const t of mgr.takers.values()) {
+      if (!t || (t.offerId !== offerId && t.takeId !== offerId)) continue;
+      bestAny = t;
+      if (isHandoverEntryActive(t)) bestActive = t;
+    }
+    if (bestActive) return bestActive;
+    if (bestAny) return bestAny;
+  }
+  return typeof mgr.findTaker === "function" ? mgr.findTaker(offerId) : null;
+}
+
+function lookupLiveBookOrder(book, offerId, nowSec) {
+  if (!book || typeof book !== "object") return { hasLiveOrders: false, order: null };
+  let order = null;
+  if (typeof book.getOrderById === "function") {
+    try {
+      order = book.getOrderById(offerId, nowSec) || null;
+    } catch {
+      order = null;
+    }
+  } else if (typeof book.getOrder === "function" && book.getOrder.length === 1) {
+    try {
+      order = book.getOrder(offerId) || null;
+    } catch {
+      order = null;
+    }
+  }
+  let hasLiveOrders = false;
+  if (typeof book.snapshot === "function") {
+    try {
+      const snap = book.snapshot({ now: nowSec });
+      const allLive = [
+        ...(snap && Array.isArray(snap.bids) ? snap.bids : []),
+        ...(snap && Array.isArray(snap.asks) ? snap.asks : []),
+      ];
+      hasLiveOrders = allLive.length > 0;
+      if (!order) {
+        order = allLive.find((o) => o && o.id === offerId) || null;
+      }
+    } catch {
+      /* ignore snapshot failure */
+    }
+  }
+  return { hasLiveOrders, order };
+}
+
+function readWalletAddressesSafe(runDir) {
+  const out = { alice_noid: null, alice_eth: null, bob_eth: null };
+  if (typeof runDir !== "string" || !runDir) return out;
+  const file = path.join(runDir, "wallet-addresses.txt");
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 65536) return out;
+    const text = fs.readFileSync(file, "utf8");
+    for (const raw of text.split(/\r?\n/)) {
+      const i = raw.indexOf("=");
+      if (i < 1) continue;
+      const k = raw.slice(0, i);
+      const v = raw.slice(i + 1);
+      if (k === "ALICE_NOID" && WALLET_NOID_RE.test(v)) out.alice_noid = v;
+      else if (k === "ALICE_ETH" && WALLET_ETH_RE.test(v)) out.alice_eth = v;
+      else if (k === "BOB_ETH" && WALLET_ETH_RE.test(v)) out.bob_eth = v;
+    }
+  } catch {
+    /* file not present yet */
+  }
+  return out;
+}
+
+function readBundleFileSafe(filePath, fsMod = fs) {
+  const resolved = path.resolve(filePath);
+  const st = fsMod.lstatSync(resolved);
+  if (st.isSymbolicLink() || !st.isFile() || st.size < 2 || st.size > HANDOVER_BUNDLE_MAX_BYTES) {
+    throw new Error("Bundle file is missing, symlinked, or outside allowed size");
+  }
+  return fsMod.readFileSync(resolved, "utf8");
+}
+
+function parseDigestFromLines(text) {
+  if (typeof text !== "string" || !text) return null;
+  for (const line of text.split(/\r?\n/)) {
+    const m1 = /^board-digest: digest ([0-9a-f]{64})$/.exec(line.trim());
+    if (m1) return m1[1];
+    const m2 = /^bundle digest: ([0-9a-f]{64})$/.exec(line.trim());
+    if (m2) return m2[1];
+  }
+  return null;
+}
+
+/**
+ * Production callbacks for `OrderbookHandoverManager` wiring EVM (`swapSet` + `steps`) and
+ * Solana (`solOps` + `solOffers` + `solAutopilot`) end-to-end without any secret exposure.
+ */
+function createProgramHandoverCallbacks({
+  program = null,
+  swapSet = null,
+  solDeps = null,
+  solOps: solOpsInst = null,
+  solAutopilot = null,
+  offers = null,
+  solOffers = null,
+  sessionMeta = new Map(),
+  dataDir = null,
+  readNoidTip = null,
+  now = () => Date.now(),
+} = {}) {
+  void offers;
+  void dataDir;
+  const nowSec = () => Math.floor(now() / 1000);
+  const solFs = (solDeps && solDeps.fs) || fs;
+  const opsInst = solOpsInst || (solDeps && solDeps.solOps) || (solDeps ? solOps.createSolOps(solDeps) : null);
+
+  const ensureMeta = (offerId) => {
+    if (!offerId) return {};
+    let m = sessionMeta.get(offerId);
+    if (!m) {
+      m = { swapId: null, updatedAt: nowSec() };
+      sessionMeta.set(offerId, m);
+    }
+    return m;
+  };
+
+  const findEvmSwap = ({ swapId, runDir, dir, offerId } = {}) => {
+    if (!swapSet) return null;
+    if (typeof swapId === "string" && SWAP_ID_RE.test(swapId)) {
+      const s = swapSet.get(swapId);
+      if (s) return s;
+    }
+    const targetDir = runDir || dir;
+    if (typeof targetDir === "string" && targetDir) {
+      const resolved = path.resolve(targetDir);
+      for (const s of swapSet.swaps.values()) {
+        if (s && s.dir && path.resolve(s.dir) === resolved) return s;
+      }
+    }
+    if (typeof offerId === "string" && HANDOVER_HEX64_RE.test(offerId)) {
+      const m = sessionMeta.get(offerId);
+      if (m && typeof m.swapId === "string" && SWAP_ID_RE.test(m.swapId)) {
+        const s = swapSet.get(m.swapId);
+        if (s) return s;
+      }
+      for (const s of swapSet.swaps.values()) {
+        if (!s || !s.dir) continue;
+        const st = offerpost.readState(s.dir);
+        if (offerIdOfOfferState(st) === offerId) return s;
+      }
+    }
+    return null;
+  };
+
+  const findSolOfferKey = (ctx = {}) => {
+    if (!solOffers) return null;
+    const terms = ctx.terms && typeof ctx.terms === "object" ? ctx.terms : {};
+    const candidates = [];
+    if (typeof terms.solOfferId === "string" && SWAP_ID_RE.test(terms.solOfferId)) candidates.push(terms.solOfferId);
+    if (typeof ctx.solOfferId === "string" && SWAP_ID_RE.test(ctx.solOfferId)) candidates.push(ctx.solOfferId);
+    const dir = ctx.runDir || ctx.dir;
+    if (typeof dir === "string" && dir) {
+      const base = path.basename(dir);
+      if (SWAP_ID_RE.test(base)) candidates.push(base);
+    }
+    if (typeof ctx.offerId === "string" && SWAP_ID_RE.test(ctx.offerId)) candidates.push(ctx.offerId);
+    for (const id of candidates) {
+      try {
+        return solOffers.keyFor(id);
+      } catch {
+        /* try next candidate */
+      }
+    }
+    if (typeof ctx.offerId === "string" && HANDOVER_HEX64_RE.test(ctx.offerId) && typeof solOffers.list === "function") {
+      try {
+        const found = solOffers.list().find((item) => item && item.posted && item.posted.offer_id === ctx.offerId);
+        if (found && SWAP_ID_RE.test(found.offer)) return solOffers.keyFor(found.offer);
+      } catch {
+        /* not found */
+      }
+    }
+    return null;
+  };
+
+  async function readTip(ctx) {
+    if (typeof readNoidTip === "function") {
+      const raw = await readNoidTip(ctx);
+      const tip = typeof raw === "number" ? raw : raw && typeof raw === "object" ? raw.tip : null;
+      if (!Number.isSafeInteger(tip) || tip < 0) throw new Error("readTip returned invalid block height");
+      return tip;
+    }
+    const settings = readProgramSettingsEffective(program);
+    const rpcUrl = settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : null;
+    if (!rpcUrl) throw new Error("noid_rpc is not configured");
+    return readLoopbackNoidTip(rpcUrl);
+  }
+
+  async function walletSetup(arg = {}) {
+    const offerId = arg.offerId || arg.offer_id || null;
+    const meta = offerId ? ensureMeta(offerId) : {};
+    const role = arg.role === "bob" || arg.kind === "maker" ? "bob" : "alice";
+    const chainFamily = resolveChainFamily(arg.chainFamily || arg.chain_family || meta.chainFamily || "evm");
+
+    if (role === "bob") {
+      if (chainFamily === "sol") {
+        const k = findSolOfferKey(arg);
+        if (!k) throw new Error("Solana maker offer key not found");
+        const swapId = `sol:${k.swapId}`;
+        if (offerId) {
+          meta.swapId = swapId;
+          meta.updatedAt = nowSec();
+        }
+        return {
+          ok: true,
+          swapId,
+          swapName: k.swapId,
+          runDir: path.dirname(k.keyFile),
+          keyFilePath: k.keyFile,
+          bobNoid: k.bobNoid,
+          bobSender: k.pubkey,
+          bob_noid: k.bobNoid,
+          bob_sol: k.pubkey,
+          bob_sender: k.pubkey,
+        };
+      }
+      const swap = findEvmSwap({ swapId: arg.swapId || meta.swapId, runDir: arg.runDir || arg.dir, offerId });
+      if (!swap) throw new Error("EVM maker swap folder not found");
+      const loaded = swap.settingsSource ? swap.settingsSource.load() : null;
+      const settings = loaded && loaded.ok ? loaded.settings : null;
+      const bobNoid = (settings && settings.bob_noid) || arg.bobNoid || null;
+      const bobEth = invitation.readBobKeyAddress(swap.dir) || arg.bobSender || null;
+      if (!bobNoid || !bobEth) throw new Error("EVM maker addresses are not ready");
+      if (offerId) {
+        meta.swapId = swap.id;
+        meta.runDir = swap.dir;
+        meta.updatedAt = nowSec();
+      }
+      return {
+        ok: true,
+        swapId: swap.id,
+        runDir: swap.dir,
+        keyFilePath: path.join(swap.dir, "wallet-setup", "eth-key.json"),
+        bobNoid,
+        bobSender: bobEth,
+        bob_noid: bobNoid,
+        bob_eth: bobEth,
+        bob_sender: bobEth,
+      };
+    }
+
+    const own = arg.own || meta.own || null;
+    if (chainFamily === "sol") {
+      if (!own || noidAddressProblem(own.noidPayout) || programsettings.solAddressProblem(own.solPayout)) {
+        throw new Error("Alice Solana payout addresses are missing or invalid");
+      }
+      if (solDeps && typeof solDeps.ensureSolDir === "function") {
+        await solDeps.ensureSolDir(solDeps.solDir);
+      }
+      if (offerId) meta.updatedAt = nowSec();
+      return {
+        ok: true,
+        aliceNoid: own.noidPayout,
+        aliceSol: own.solPayout,
+        alice_noid: own.noidPayout,
+        alice_sol: own.solPayout,
+      };
+    }
+
+    // EVM Alice: create or locate run folder via swapSet.create(...) + run wallet-setup-alice if needed
+    const inviteCode = arg.invite || meta.invite;
+    if (typeof inviteCode !== "string" || !inviteCode) throw new Error("Verified EVM invitation is required");
+    const parsed = invitation.parseCode(inviteCode);
+    if (!parsed.ok) throw new Error(parsed.why || "Invalid EVM invitation");
+    const f = parsed.fields;
+    if (!own || noidAddressProblem(own.noidPayout) || ethAddressProblem(own.ethPayout)) {
+      throw new Error("Alice EVM payout addresses are missing or invalid");
+    }
+    let swap = findEvmSwap({ swapId: arg.swapId || meta.swapId, runDir: arg.runDir });
+    if (!swap) {
+      if (!swapSet || typeof swapSet.create !== "function") throw new Error("swapSet is unavailable");
+      const ps = typeof swapSet.programSettings === "function" ? swapSet.programSettings() : readProgramSettingsEffective(program);
+      const ethCfg = ps && ps.eth && ps.eth[f.profile];
+      const isMain = MAINNET_PROFILES.has(f.profile);
+      const singleNodeOk = isMain ? false : !(ethCfg && ethCfg.rpc2);
+      const formFields = {
+        role: "alice",
+        profile: f.profile,
+        contract_version: String(f.contract_version),
+        noid_amount: f.noid_amount,
+        contract: f.contract,
+        bob_noid: f.bob_noid,
+        bob_eth: f.bob_eth,
+        noid_payout: own.noidPayout,
+        eth_payout: own.ethPayout,
+        single_node_ok: singleNodeOk,
+        ...(f.eth_asset ? { eth_asset: f.eth_asset } : {}),
+        ...(f.eth_token ? { eth_token: f.eth_token } : {}),
+        ...(f.token_amount ? { token_amount: f.token_amount } : { eth_amount: f.eth_amount }),
+      };
+      const runId = swapSet.create(formFields);
+      swap = swapSet.get(runId);
+      if (!swap) throw new Error("Failed to open created Alice swap folder");
+    }
+    if (offerId) {
+      meta.swapId = swap.id;
+      meta.runDir = swap.dir;
+      meta.updatedAt = nowSec();
+    }
+    let addrs = readWalletAddressesSafe(swap.dir);
+    if (!addrs.alice_noid || !addrs.alice_eth) {
+      if (!swap.executor || typeof swap.executor.run !== "function") {
+        throw new Error("Alice swap executor is unavailable for wallet setup");
+      }
+      const wsRes = await swap.executor.run({ id: "wallet-setup-alice", group: "setup", role: "alice" });
+      if (!wsRes || wsRes.code !== 0) {
+        return { failed: true, exit_code: wsRes && Number.isInteger(wsRes.code) ? wsRes.code : null };
+      }
+      addrs = readWalletAddressesSafe(swap.dir);
+    }
+    if (!addrs.alice_noid || !addrs.alice_eth) {
+      return { failed: true };
+    }
+    return {
+      ok: true,
+      swapId: swap.id,
+      runDir: swap.dir,
+      aliceNoid: addrs.alice_noid,
+      aliceEth: addrs.alice_eth,
+      alice_noid: addrs.alice_noid,
+      alice_eth: addrs.alice_eth,
+    };
+  }
+
+  async function signMakerMessage(purpose, ctx = {}, textArg = undefined) {
+    const text = typeof textArg === "string" ? textArg : typeof ctx.text === "string" ? ctx.text : null;
+    if (typeof text !== "string" || !text) throw new Error("Signing text is required");
+    const chainFamily = resolveChainFamily(ctx.chainFamily || ctx.chain_family || (text.startsWith("no1d-swap-sol-v1 ") ? "sol" : "evm"));
+
+    if (chainFamily === "sol") {
+      if (!opsInst || typeof opsInst.runSolSignMessage !== "function") {
+        throw new Error("Solana signing helper is unavailable");
+      }
+      const k = findSolOfferKey(ctx);
+      const keyFilePath =
+        (typeof ctx.keyFilePath === "string" && ctx.keyFilePath) ||
+        (k && k.keyFile) ||
+        (typeof ctx.dir === "string" && ctx.dir ? path.join(ctx.dir, soloffer.KEY_FILE) : null);
+      const swapName =
+        (typeof ctx.swapName === "string" && ctx.swapName) ||
+        (k && k.swapId) ||
+        (ctx.terms && typeof ctx.terms.swapName === "string" ? ctx.terms.swapName : null);
+      if (!keyFilePath && !swapName) throw new Error("Solana maker key file is unavailable");
+      let passphrase;
+      if (solDeps && typeof solDeps.getPassphrase === "function") {
+        passphrase = await solDeps.getPassphrase({
+          swapId: swapName || (keyFilePath ? path.basename(path.dirname(keyFilePath)) : "offer"),
+          swapPath: keyFilePath,
+          role: "bob",
+          action: "sign_message",
+        });
+      } else if (program && program.vault && typeof program.vault.passphraseFor === "function" && solDeps && solDeps.solDir && swapName) {
+        passphrase = program.vault.passphraseFor(solDeps.solDir, solVaultRunId(swapName));
+      }
+      const res = await opsInst.runSolSignMessage({
+        solDir: solDeps ? solDeps.solDir : undefined,
+        ...(swapName ? { id: swapName } : {}),
+        ...(keyFilePath ? { keyFilePath } : {}),
+        message: text,
+        ...(typeof passphrase === "string" ? { passphrase } : {}),
+      });
+      if (!res || res.ok !== true || typeof res.signature !== "string") {
+        throw new Error("Solana handover signing failed");
+      }
+      const expectedSigner = ctx.bobSender || ctx.bob_sender || (k && k.pubkey) || null;
+      if (expectedSigner && res.signer && res.signer !== expectedSigner) {
+        throw new Error("Solana handover signer does not match expected bob_sender");
+      }
+      return { ok: true, signature: res.signature, signer: res.signer };
+    }
+
+    // EVM: invoke steps/boardsign.js through swap.executor.run (using vault passphrase for swap.id)
+    const swap = findEvmSwap({ swapId: ctx.swapId, runDir: ctx.runDir || ctx.dir, offerId: ctx.offerId || ctx.offer_id });
+    if (!swap || !swap.executor) throw new Error("EVM maker swap folder not found for signing");
+    const lines = text.split("\n");
+    const offerHex = lines.length >= 3 && HANDOVER_HEX64_RE.test(lines[1]) ? lines[1] : null;
+    const takeHex = lines.length >= 3 && HANDOVER_HEX64_RE.test(lines[2]) ? lines[2] : null;
+    if (!offerHex || !takeHex) throw new Error("Signing text does not carry valid offer id and take key");
+    // Ensure handover-bob.json carries swap_id and take_key as steps/boardsign.js requires.
+    const hb = readBoardHandoverFile(swap.dir, "bob");
+    const existingObj = hb && hb.value && typeof hb.value === "object" ? hb.value : { v: 1, role: "bob" };
+    if (existingObj.swap_id !== offerHex || existingObj.take_key !== takeHex) {
+      writeBoardHandoverFile(swap.dir, "bob", { ...existingObj, swap_id: offerHex, take_key: takeHex });
+    }
+    const stepId = purpose === "addresses" ? "board-sign-addresses" : "board-sign-checked";
+    const res = await swap.executor.run({ id: stepId, group: "sign", role: "bob" });
+    if (!res || res.code !== 0) {
+      throw new Error(`EVM board-sign (${purpose}) failed`);
+    }
+    let signature = null;
+    let signer = null;
+    for (const ln of String(res.stdout || "").split(/\r?\n/)) {
+      const ms = /^board-sign: signature (0x[0-9a-fA-F]{130})$/.exec(ln.trim());
+      if (ms) signature = ms[1];
+      const ma = /^board-sign: address (0x[0-9a-fA-F]{40})$/.exec(ln.trim());
+      if (ma) signer = ma[1];
+    }
+    if (!signature) throw new Error("EVM board-sign returned no valid signature");
+    const expectedSigner = ctx.bobSender || ctx.bob_sender || null;
+    if (expectedSigner && signer && signer.toLowerCase() !== expectedSigner.toLowerCase()) {
+      throw new Error("EVM board-sign address does not match bobSender");
+    }
+    return { ok: true, signature, signer };
+  }
+
+  async function prepareAlice(sessionCtx = {}, actionArgs = {}) {
+    const offerId = sessionCtx.offerId || sessionCtx.offer_id || null;
+    const meta = offerId ? ensureMeta(offerId) : {};
+    const chainFamily = resolveChainFamily(sessionCtx.chainFamily || sessionCtx.chain_family || meta.chainFamily || "evm");
+    const inviteCode = sessionCtx.invite || meta.invite;
+    const own = sessionCtx.own || meta.own || null;
+    const bobNoid = actionArgs.bob_noid || sessionCtx.bobNoid || sessionCtx.bob_noid || (meta.expectedBob && meta.expectedBob.bob_noid) || null;
+    const bobSender =
+      (chainFamily === "sol" ? actionArgs.bob_sol : actionArgs.bob_eth) ||
+      sessionCtx.bobSender ||
+      sessionCtx.bob_sender ||
+      (meta.expectedBob && meta.expectedBob.bob_sender) ||
+      null;
+
+    if (chainFamily === "sol") {
+      if (!opsInst || typeof opsInst.keygenAndCreateSwap !== "function" || typeof opsInst.runSolBundleDigest !== "function") {
+        throw new Error("Solana swap helpers are unavailable");
+      }
+      if (typeof inviteCode !== "string" || !inviteCode) throw new Error("Verified Solana invitation is required");
+      const pinnedPrograms = solDeps && solDeps.pinnedPrograms ? solDeps.pinnedPrograms : undefined;
+      const parsed = opsInst.parseSolInvitationInput
+        ? opsInst.parseSolInvitationInput(inviteCode, pinnedPrograms ? { pinnedPrograms } : undefined)
+        : solOps.parseSolInvitationInput(inviteCode, pinnedPrograms ? { pinnedPrograms } : undefined);
+      if (!parsed || !parsed.ok) throw new Error((parsed && parsed.why) || "Invalid Solana invitation");
+      const inv = parsed.invite;
+      if (bobNoid && bobNoid !== inv.bob_noid) throw new Error("bobNoid disagrees with verified Solana invitation");
+      if (bobSender && bobSender !== inv.bob_sol) throw new Error("bobSender disagrees with verified Solana invitation");
+      if (!own || noidAddressProblem(own.noidPayout) || programsettings.solAddressProblem(own.solPayout)) {
+        throw new Error("Alice Solana payout addresses are missing or invalid");
+      }
+      if (own.solPayout === inv.bob_sol) throw new Error("Alice solPayout must not equal bob_sol");
+
+      const baseName = `ho-${(offerId || crypto.randomBytes(8).toString("hex")).slice(0, 12)}`;
+      let swapName = baseName;
+      if (solDeps && solDeps.solDir && solFs.existsSync(path.join(solDeps.solDir, `${swapName}.sol.json`))) {
+        const suffix = typeof sessionCtx.takeId === "string" && /^[0-9a-f]{6,}$/.test(sessionCtx.takeId)
+          ? sessionCtx.takeId.slice(0, 6)
+          : crypto.randomBytes(3).toString("hex");
+        swapName = `${baseName}-${suffix}`;
+      }
+
+      let hCreate = null;
+      try {
+        hCreate = await readTip(sessionCtx);
+      } catch {
+        hCreate = null;
+      }
+      const settings = readProgramSettingsEffective(program);
+      const noidRpc = settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : undefined;
+
+      await opsInst.keygenAndCreateSwap({
+        id: swapName,
+        role: "alice",
+        profile: parsed.profile,
+        asset: String(parsed.asset || inv.asset || "SOL").toLowerCase(),
+        programId: inv.program,
+        aliceReceiver: own.solPayout,
+        bobSender: inv.bob_sol,
+        bobNoid: inv.bob_noid,
+        ...(own.noidPayout
+          ? { generateNoidWallet: true, noidPayout: own.noidPayout }
+          : { aliceNoid: own.noidPayout }),
+        amountMicronoid: inv.noid_micronoid,
+        solAmountUnits: inv.sol_amount_units,
+        ...(hCreate !== null ? { hCreate: String(hCreate) } : noidRpc ? { noidRpc } : {}),
+      });
+
+      const digRes = await opsInst.runSolBundleDigest({ id: swapName });
+      const digest = digRes && typeof digRes.bundle_digest === "string" ? digRes.bundle_digest : null;
+      if (!digest || !HANDOVER_HEX64_RE.test(digest)) throw new Error("Invalid Solana bundle digest");
+
+      let bundleText = null;
+      if (typeof opsInst.readSolBundle === "function") {
+        const bRes = opsInst.readSolBundle({ id: swapName });
+        if (bRes && typeof bRes.bundleText === "string") bundleText = bRes.bundleText;
+      }
+      if (!bundleText && solDeps && solDeps.solDir) {
+        bundleText = readBundleFileSafe(path.join(solDeps.solDir, `${swapName}.bundle.json`), solFs);
+      }
+      if (!bundleText) throw new Error("Alice Solana bundle file could not be read");
+
+      const fullSwapId = `sol:${swapName}`;
+      if (offerId) {
+        meta.swapId = fullSwapId;
+        meta.localDigest = digest;
+        meta.updatedAt = nowSec();
+      }
+      return { ok: true, bundle: bundleText, bundle_text: bundleText, digest, swapId: fullSwapId };
+    }
+
+    // EVM Alice: run steps/prepare.js + read alice.bundle.json + authoritative 64-hex digest
+    let swap = findEvmSwap({ swapId: sessionCtx.swapId || meta.swapId, runDir: sessionCtx.runDir });
+    if (!swap) {
+      const ws = await walletSetup({ ...sessionCtx, role: "alice", chainFamily: "evm", offerId, invite: inviteCode, own });
+      if (!ws || ws.failed || !ws.swapId) return { failed: true };
+      swap = findEvmSwap({ swapId: ws.swapId });
+    }
+    if (!swap || !swap.executor) throw new Error("EVM Alice swap folder is not ready");
+    const loaded = swap.settingsSource ? swap.settingsSource.load() : null;
+    if (loaded && loaded.ok && loaded.settings) {
+      if (bobNoid && loaded.settings.bob_noid !== bobNoid) throw new Error("bobNoid disagrees with run.json");
+      if (bobSender && loaded.settings.bob_eth && loaded.settings.bob_eth.toLowerCase() !== bobSender.toLowerCase()) {
+        throw new Error("bobSender disagrees with run.json");
+      }
+    }
+    const prepRes = await swap.executor.run({ id: "prepare", group: "setup", role: "alice" });
+    if (!prepRes || prepRes.code !== 0) {
+      return { failed: true, exit_code: prepRes && Number.isInteger(prepRes.code) ? prepRes.code : null };
+    }
+    const bundleText = readBundleFileSafe(path.join(swap.dir, "alice.bundle.json"));
+    let digest = null;
+    const digRes = await swap.executor.run({ id: "board-digest-alice", group: "readonly", role: "alice" });
+    if (digRes && digRes.code === 0) {
+      digest = parseDigestFromLines(digRes.stdout);
+    }
+    if (!digest) {
+      digest = parseDigestFromLines(prepRes.stdout) || parseDigestFromLines(prepRes.stderr);
+    }
+    if (!digest) {
+      try {
+        const errText = fs.readFileSync(path.join(swap.dir, "new-alice.err"), "utf8");
+        digest = parseDigestFromLines(errText);
+      } catch {
+        digest = null;
+      }
+    }
+    if (!digest || !HANDOVER_HEX64_RE.test(digest)) return { failed: true };
+    if (offerId) {
+      meta.swapId = swap.id;
+      meta.runDir = swap.dir;
+      meta.localDigest = digest;
+      meta.updatedAt = nowSec();
+    }
+    return { ok: true, bundle: bundleText, bundle_text: bundleText, digest, swapId: swap.id };
+  }
+
+  async function joinSwap(offerCtx = {}, bundlePathArg = undefined, bundleTextArg = undefined) {
+    const offerId = offerCtx.offerId || offerCtx.offer_id || null;
+    const meta = offerId ? ensureMeta(offerId) : {};
+    const chainFamily = resolveChainFamily(offerCtx.chainFamily || offerCtx.chain_family || meta.chainFamily || "evm");
+    const bundlePath = typeof bundlePathArg === "string" ? bundlePathArg : typeof offerCtx.bundlePath === "string" ? offerCtx.bundlePath : null;
+    const bundleText = typeof bundleTextArg === "string" ? bundleTextArg : typeof offerCtx.bundleText === "string" ? offerCtx.bundleText : null;
+
+    if (chainFamily === "sol") {
+      if (!opsInst || typeof opsInst.keygenAndCreateSwap !== "function" || typeof opsInst.runSolBundleDigest !== "function") {
+        return { failed: true };
+      }
+      const k = findSolOfferKey(offerCtx);
+      const swapName = (typeof offerCtx.swapName === "string" && offerCtx.swapName) || (k && k.swapId) || null;
+      const keyFilePath = (typeof offerCtx.keyFilePath === "string" && offerCtx.keyFilePath) || (k && k.keyFile) || null;
+      if (!k || !swapName || !keyFilePath) return { failed: true };
+      const resolvedBundle = bundleText || (bundlePath ? readBundleFileSafe(bundlePath, solFs) : null);
+      if (!resolvedBundle) return { failed: true };
+
+      const profile = (offerCtx.terms && typeof offerCtx.terms.profile === "string" && offerCtx.terms.profile) || "sol-mainnet";
+      await opsInst.keygenAndCreateSwap({
+        id: swapName,
+        role: "bob",
+        profile,
+        asset: String(k.asset || "SOL").toLowerCase(),
+        programId: k.program,
+        bobSender: k.pubkey,
+        bobNoid: k.bobNoid,
+        amountMicronoid: k.noidMicronoid,
+        solAmountUnits: k.solAmountUnits,
+        offerKey: { keyFile: keyFilePath, pubkey: k.pubkey },
+        bundle: resolvedBundle,
+      });
+      const digRes = await opsInst.runSolBundleDigest({ id: swapName });
+      const digest = digRes && typeof digRes.bundle_digest === "string" ? digRes.bundle_digest : null;
+      if (!digest || !HANDOVER_HEX64_RE.test(digest)) return { failed: true };
+      const fullSwapId = `sol:${swapName}`;
+      if (offerId) {
+        meta.swapId = fullSwapId;
+        meta.localDigest = digest;
+        meta.updatedAt = nowSec();
+      }
+      return { ok: true, exit_code: 0, digest, swapId: fullSwapId };
+    }
+
+    // EVM Bob: run steps/join.js on runDir with bundlePath + compute digest
+    const swap = findEvmSwap({ swapId: offerCtx.swapId || meta.swapId, runDir: offerCtx.runDir || offerCtx.dir, offerId });
+    if (!swap || !swap.executor || !bundlePath) return { failed: true };
+    const joinRes = await swap.executor.run({ id: "join", group: "setup", role: "bob" }, { bundlePath });
+    if (!joinRes || joinRes.code !== 0) {
+      return { failed: true, exit_code: joinRes && Number.isInteger(joinRes.code) ? joinRes.code : 8 };
+    }
+    let digest = parseDigestFromLines(joinRes.stdout);
+    if (!digest) {
+      const digRes = await swap.executor.run({ id: "board-digest-bob", group: "readonly", role: "bob" });
+      if (digRes && digRes.code === 0) digest = parseDigestFromLines(digRes.stdout);
+    }
+    if (!digest || !HANDOVER_HEX64_RE.test(digest)) return { failed: true, exit_code: 9 };
+    if (offerId) {
+      meta.swapId = swap.id;
+      meta.runDir = swap.dir;
+      meta.localDigest = digest;
+      meta.updatedAt = nowSec();
+    }
+    return { ok: true, exit_code: 0, digest, swapId: swap.id };
+  }
+
+  async function isReady(offerCtx = {}) {
+    const offerId = offerCtx.offerId || offerCtx.offer_id || null;
+    const meta = offerId ? sessionMeta.get(offerId) || {} : {};
+    const chainFamily = resolveChainFamily(offerCtx.chainFamily || offerCtx.chain_family || meta.chainFamily || "evm");
+
+    if (chainFamily === "sol") {
+      const k = findSolOfferKey(offerCtx);
+      const rawSwapId = offerCtx.swapId || meta.swapId || (k ? `sol:${k.swapId}` : null);
+      const swapName = normalizeSolHandoverStem(rawSwapId);
+      if (!swapName || !opsInst) return { depositCovered: false, approvalInForce: false };
+      let swap;
+      try {
+        swap = opsInst.getSwap(swapName);
+      } catch {
+        return { depositCovered: false, approvalInForce: false };
+      }
+      if (!swap || swap.role !== "bob") return { depositCovered: false, approvalInForce: false };
+      const expectedSender = offerCtx.bobSender || (k && k.pubkey) || null;
+      if (expectedSender && swap.bobSender !== expectedSender) {
+        return { depositCovered: false, approvalInForce: false };
+      }
+      const approvalInForce = Boolean(solAutopilot && typeof solAutopilot.isArmed === "function" && solAutopilot.isArmed(swapName));
+      if (!approvalInForce) return { depositCovered: false, approvalInForce: false };
+      let depositCovered = false;
+      if (typeof opsInst.runSolDepositPlan === "function") {
+        try {
+          const planRes = await opsInst.runSolDepositPlan({ id: swapName });
+          depositCovered = Boolean(planRes && planRes.ok === true && planRes.plan && planRes.plan.ready === true);
+        } catch {
+          depositCovered = false;
+        }
+      }
+      return { depositCovered, approvalInForce };
+    }
+
+    const swap = findEvmSwap({ swapId: offerCtx.swapId || meta.swapId, runDir: offerCtx.runDir || offerCtx.dir, offerId });
+    if (!swap || !swap.runner) return { depositCovered: false, approvalInForce: false };
+    let run = null;
+    try {
+      run = swap.runner.readRunFn(swap.runner.cfg.runDirs, nowSec());
+    } catch {
+      run = null;
+    }
+    const st = swap.runner.walletStatus && swap.runner.walletStatus.bob;
+    const bobSender = (run && run.terms && run.terms.eth ? run.terms.eth.bob_sender : null) || offerCtx.bobSender || null;
+    const depositCovered = Boolean(
+      st &&
+        st.ok &&
+        st.eth &&
+        st.eth.covered === true &&
+        bobSender &&
+        typeof st.eth.address === "string" &&
+        st.eth.address.toLowerCase() === bobSender.toLowerCase() &&
+        st.eth.key_checked === true &&
+        now() - st.at_ms <= 120 * 1000,
+    );
+    let approvalInForce = false;
+    try {
+      approvalInForce = Boolean(swap.autopilot && run && swap.autopilot.approvalState("bob", run).in_force);
+    } catch {
+      approvalInForce = false;
+    }
+    return { depositCovered, approvalInForce };
+  }
+
+  function onChecked(ctxOrObj = {}, checkArg = undefined) {
+    const check = checkArg && typeof checkArg === "object" ? checkArg : ctxOrObj;
+    const offerId = ctxOrObj.offerId || ctxOrObj.offer_id || check.offerId || check.offer_id || null;
+    const meta = offerId ? ensureMeta(offerId) : {};
+    const role =
+      ctxOrObj.role === "bob" || ctxOrObj.kind === "maker" || (!ctxOrObj.role && typeof ctxOrObj.d === "string")
+        ? "bob"
+        : "alice";
+    const chainFamily = resolveChainFamily(ctxOrObj.chainFamily || ctxOrObj.chain_family || meta.chainFamily || "evm");
+    const digest =
+      (typeof check.digest === "string" && HANDOVER_HEX64_RE.test(check.digest) && check.digest) ||
+      (typeof check.checked_digest === "string" && HANDOVER_HEX64_RE.test(check.checked_digest) && check.checked_digest) ||
+      (typeof ctxOrObj.digest === "string" && HANDOVER_HEX64_RE.test(ctxOrObj.digest) && ctxOrObj.digest) ||
+      null;
+    if (!digest) return { ok: false, error: "missing digest" };
+    const sigVerified =
+      role === "bob"
+        ? true
+        : Boolean(
+            check.sigVerified === true ||
+              check.sig_verified === true ||
+              ctxOrObj.sigVerified === true ||
+              ctxOrObj.sig_verified === true,
+          );
+    if (!sigVerified) return { ok: false, error: "signature not verified" };
+    const checkLine =
+      (typeof check.checkLine === "string" && HANDOVER_HEX16_RE.test(check.checkLine) && check.checkLine) ||
+      (typeof check.check_line === "string" && HANDOVER_HEX16_RE.test(check.check_line) && check.check_line) ||
+      digest.slice(0, 16);
+    if (checkLine !== digest.slice(0, 16)) return { ok: false, error: "check_line mismatch" };
+
+    const bobSender =
+      check.bobSender ||
+      check.bob_sender ||
+      ctxOrObj.bobSender ||
+      ctxOrObj.bob_sender ||
+      (meta.expectedBob && meta.expectedBob.bob_sender) ||
+      null;
+
+    let swapId = ctxOrObj.swapId || ctxOrObj.swap_id || meta.swapId || null;
+    if (!swapId) {
+      if (chainFamily === "sol") {
+        const k = findSolOfferKey(ctxOrObj);
+        if (k) swapId = `sol:${k.swapId}`;
+      } else {
+        const s = findEvmSwap({ runDir: ctxOrObj.runDir || ctxOrObj.dir, offerId });
+        if (s) swapId = s.id;
+      }
+    }
+
+    if (offerId) {
+      if (swapId) meta.swapId = swapId;
+      meta.localDigest = digest;
+      meta.checkLine = checkLine;
+      meta.verified = true;
+      meta.updatedAt = nowSec();
+    }
+
+    const record = buildSanitizedHandoverRecord({
+      offerId,
+      role,
+      chainFamily,
+      digest,
+      checkLine,
+      bobSender,
+      verifiedAt: nowSec(),
+    });
+
+    if (chainFamily === "sol") {
+      const stem = normalizeSolHandoverStem(swapId);
+      if (stem && solDeps && solDeps.solDir) {
+        if (typeof solDeps.ensureSolDir === "function") {
+          solDeps.ensureSolDir(solDeps.solDir);
+        }
+        writeSolHandoverAtomic(solDeps.solDir, stem, record, solFs);
+      }
+    } else {
+      const swap = findEvmSwap({ swapId, runDir: ctxOrObj.runDir || ctxOrObj.dir, offerId });
+      const targetDir = (swap && swap.dir) || ctxOrObj.runDir || meta.runDir || null;
+      if (targetDir && fs.existsSync(targetDir)) {
+        writeEvmHandoverCheckedAtomic(targetDir, record);
+      }
+    }
+    return { ok: true, swapId, digest, checkLine };
+  }
+
+  function revokeUnstarted(ctxOrObj = {}, stopInfoArg = undefined) {
+    const stopInfo = stopInfoArg && typeof stopInfoArg === "object" ? stopInfoArg : ctxOrObj;
+    const offerId = ctxOrObj.offerId || ctxOrObj.offer_id || null;
+    const meta = offerId ? sessionMeta.get(offerId) || {} : {};
+    const chainFamily = resolveChainFamily(ctxOrObj.chainFamily || ctxOrObj.chain_family || meta.chainFamily || "evm");
+    const reason =
+      (typeof stopInfo.reason === "string" && stopInfo.reason) ||
+      (typeof stopInfo.code === "string" && stopInfo.code) ||
+      (typeof ctxOrObj.reason === "string" && ctxOrObj.reason) ||
+      "handover_stopped";
+
+    if (chainFamily === "sol") {
+      const k = findSolOfferKey(ctxOrObj);
+      const rawSwapId = ctxOrObj.swapId || ctxOrObj.swap_id || meta.swapId || (k ? `sol:${k.swapId}` : null);
+      const stem = normalizeSolHandoverStem(rawSwapId);
+      if (stem && solAutopilot && typeof solAutopilot.revokeUnstarted === "function") {
+        return solAutopilot.revokeUnstarted(stem, reason);
+      }
+      return { ok: true, revoked: false, ends_swap: false };
+    }
+
+    // EVM: revoke unstarted autopilot approval ONLY if nothing funded/locked; NEVER stop watch/recovery/sweeps
+    if (stopInfo && stopInfo.nothingFunded === false) {
+      return { ok: true, revoked: false, ends_swap: false };
+    }
+    const swap = findEvmSwap({ swapId: ctxOrObj.swapId || ctxOrObj.swap_id || meta.swapId, runDir: ctxOrObj.runDir || ctxOrObj.dir, offerId });
+    if (!swap || !swap.autopilot || !swap.runner) return { ok: true, revoked: false, ends_swap: false };
+    const role = (swap.settingsSource && swap.settingsSource.role()) || (ctxOrObj.role === "bob" ? "bob" : "alice");
+    const f = swapSet && typeof swapSet.facts === "function" ? swapSet.facts(swap) : null;
+    const fundedMarker = fs.existsSync(path.join(swap.dir, "wallet-funded.marker"));
+    const lockSentMarker = fs.existsSync(path.join(swap.dir, "bob", "bob.swap.json.lock-sent"));
+    const started =
+      Boolean(f && f.in_contract === true) ||
+      fundedMarker ||
+      lockSentMarker ||
+      (typeof swap.runner.mayHaveSentIds === "function" && swap.runner.mayHaveSentIds().length > 0);
+    if (started) return { ok: true, revoked: false, ends_swap: false };
+    try {
+      const apFile = typeof swap.autopilot.readFile === "function" ? swap.autopilot.readFile(role) : null;
+      if (apFile && apFile.exists && typeof swap.autopilot.turnOff === "function") {
+        swap.autopilot.turnOff(role);
+        return { ok: true, revoked: true, ends_swap: false };
+      }
+    } catch {
+      /* best-effort Amendment F revocation */
+    }
+    return { ok: true, revoked: false, ends_swap: false };
+  }
+
+  return {
+    walletSetup,
+    signAddresses: (ctx, text) => signMakerMessage("addresses", ctx, text),
+    signChecked: (ctx, text) => signMakerMessage("checked", ctx, text),
+    prepareAlice,
+    readTip,
+    joinSwap,
+    isReady,
+    onChecked,
+    revokeUnstarted,
+  };
+}
+
+function createOrderbookHandoverRoutes({
+  program = null,
+  deps = {},
+  getManager,
+  getDataDir,
+  solDeps = null,
+  solAutopilot = null,
+  book = null,
+  sessionMeta: externalMeta = null,
+  isReadOnly = () => false,
+  now = () => Date.now(),
+} = {}) {
+  const sessionMeta = externalMeta instanceof Map ? externalMeta : new Map(); // offer_id -> { swapId, updatedAt, ... }
+  const nowSec = () => Math.floor(now() / 1000);
+
+  const listAllSanitized = (mgr, filterOfferId = null) => {
+    if (!mgr) return [];
+    const byKey = new Map(); // role:offerId -> { proj, active, updatedAt }
+    const consider = (entry) => {
+      if (!entry || !entry.offerId) return;
+      if (filterOfferId && entry.offerId !== filterOfferId) return;
+      const dedupKey = `${entry.role}:${entry.offerId}`;
+      const raw = mgr.getStatus(entry.kind === "taker" ? entry.takeId : entry.offerId);
+      const updatedAt = entry.state && Number.isSafeInteger(entry.state.updated_at) ? entry.state.updated_at : nowSec();
+      const meta = {
+        ...(sessionMeta.get(entry.offerId) || {}),
+        localDigest: entry.localDigest || null,
+        updatedAt,
+      };
+      const proj = sanitizeHandoverSession(raw, meta, nowSec());
+      if (!proj) return;
+      const active = isHandoverEntryActive(entry);
+      const prev = byKey.get(dedupKey);
+      if (
+        !prev ||
+        (active && !prev.active) ||
+        (active === prev.active && updatedAt >= prev.updatedAt)
+      ) {
+        byKey.set(dedupKey, { proj, active, updatedAt });
+      }
+    };
+    if (mgr.takers && typeof mgr.takers.values === "function") {
+      for (const t of mgr.takers.values()) consider(t);
+    }
+    if (mgr.makers && typeof mgr.makers.values === "function") {
+      for (const m of mgr.makers.values()) consider(m);
+    }
+    const out = [...byKey.values()].map((x) => x.proj);
+    if (out.length === 0 && filterOfferId && typeof mgr.getStatus === "function") {
+      const raw = mgr.getStatus(filterOfferId);
+      if (raw) {
+        const proj = sanitizeHandoverSession(raw, sessionMeta.get(filterOfferId) || null, nowSec());
+        if (proj) out.push(proj);
+      }
+    }
+    return out;
+  };
+
+  function handleGet(pathname, searchParams) {
+    if (pathname !== "/api/orderbook/handover/status") {
+      return { status: 404, body: { ok: false, error: "not found" } };
+    }
+    const keys = [...searchParams.keys()];
+    for (const k of keys) {
+      if (k !== "offer_id") {
+        return { status: 400, body: { ok: false, error: `Unknown query parameter "${String(k).replace(/[^\x20-\x7e]/g, "?").slice(0, 32)}".` } };
+      }
+    }
+    const vals = searchParams.getAll("offer_id");
+    if (vals.length > 1) {
+      return { status: 400, body: { ok: false, error: "Duplicate offer_id query parameter." } };
+    }
+    let filterOfferId = null;
+    if (vals.length === 1 && vals[0] !== "") {
+      if (!HANDOVER_HEX64_RE.test(vals[0])) {
+        return { status: 400, body: { ok: false, error: "offer_id must be 64 lower-case hexadecimal characters." } };
+      }
+      filterOfferId = vals[0];
+    }
+    const mgr = typeof getManager === "function" ? getManager({ create: false }) : null;
+    return { status: 200, body: { ok: true, sessions: listAllSanitized(mgr, filterOfferId) } };
+  }
+
+  async function handlePost(pathname, body) {
+    if (pathname === "/api/orderbook/handover/cancel") {
+      if (isReadOnly()) {
+        return { status: 403, body: { ok: false, error: "the actions mode is off (read-only)" } };
+      }
+      const check = validateStrictHandoverObject(body, HANDOVER_CANCEL_KEYS, "handover cancel request");
+      if (!check.ok) return { status: check.status, body: { ok: false, error: check.error } };
+      if (typeof body.offer_id !== "string" || !HANDOVER_HEX64_RE.test(body.offer_id)) {
+        return { status: 400, body: { ok: false, error: "offer_id must be 64 lower-case hexadecimal characters." } };
+      }
+      const mgr = typeof getManager === "function" ? getManager({ create: false }) : null;
+      if (!mgr) {
+        return { status: 404, body: { ok: false, error: "No active handover session for this offer." } };
+      }
+      const taker = selectLatestTaker(mgr, body.offer_id);
+      const maker = mgr.makers && typeof mgr.makers.get === "function" ? mgr.makers.get(body.offer_id) : null;
+      if (!taker && !maker) {
+        return { status: 404, body: { ok: false, error: "No active handover session for this offer." } };
+      }
+      if (taker) {
+        mgr.cancelTake(taker.takeId || body.offer_id, "user");
+      } else {
+        mgr.cancelMaker(body.offer_id, "user");
+      }
+      const meta = sessionMeta.get(body.offer_id) || null;
+      if (solAutopilot && typeof solAutopilot.revokeUnstarted === "function" && meta && typeof meta.swapId === "string" && meta.swapId.startsWith("sol:")) {
+        try {
+          solAutopilot.revokeUnstarted(meta.swapId.slice(4), "handover_cancelled");
+        } catch {
+          /* best-effort Amendment F unstarted revocation */
+        }
+      }
+      const sessions = listAllSanitized(mgr, body.offer_id);
+      return { status: 200, body: { ok: true, session: sessions[0] || null } };
+    }
+
+    if (pathname === "/api/orderbook/handover/take") {
+      if (isReadOnly()) {
+        return { status: 403, body: { ok: false, error: "the actions mode is off (read-only)" } };
+      }
+      const check = validateStrictHandoverObject(body, HANDOVER_TAKE_KEYS, "handover take request");
+      if (!check.ok) return { status: check.status, body: { ok: false, error: check.error } };
+
+      // Standing security invariant: refuse new swaps / takes when signed security pause notice is active!
+      if (program) {
+        const notice = newSwapNotice.read(program);
+        if (notice && notice.unsafe) {
+          return {
+            status: 403,
+            body: {
+              ok: false,
+              error: notice.why || "New swaps are paused in this version by a signed security notice.",
+              code: "NEW_SWAP_PAUSED",
+            },
+          };
+        }
+      }
+
+      if (typeof body.offer_id !== "string" || !HANDOVER_HEX64_RE.test(body.offer_id)) {
+        return { status: 400, body: { ok: false, error: "offer_id must be 64 lower-case hexadecimal characters." } };
+      }
+      if (body.handover_v !== 1) {
+        return { status: 400, body: { ok: false, error: "handover_v must be 1." } };
+      }
+      if (!isValidHandoverPubHex(body.handover_pub)) {
+        return { status: 400, body: { ok: false, error: "handover_pub must be a valid 64-hex x-only pubkey." } };
+      }
+      if (typeof body.invite !== "string" || body.invite.trim().length < 16 || body.invite.length > 3500 || !body.invite.trim().startsWith("no1dinv1:")) {
+        return { status: 400, body: { ok: false, error: "invite must be a canonical no1dinv1: invitation code." } };
+      }
+      if (typeof body.chain !== "string" || !body.chain.trim()) {
+        return { status: 400, body: { ok: false, error: "chain is required." } };
+      }
+      const rawChain = body.chain.trim().toLowerCase();
+      let chainFamily;
+      try {
+        chainFamily = resolveChainFamily(rawChain);
+      } catch {
+        return { status: 400, body: { ok: false, error: "Automatic encrypted handover is supported for EVM and Solana offers only." } };
+      }
+      if (body.role !== undefined && body.role !== "alice") {
+        return { status: 400, body: { ok: false, error: 'role must be "alice" for taking an offer.' } };
+      }
+      if (body.asset !== undefined && (typeof body.asset !== "string" || !/^[A-Za-z0-9]{2,12}$/.test(body.asset.trim()))) {
+        return { status: 400, body: { ok: false, error: "asset must be a valid asset symbol." } };
+      }
+      let bodySolPayout = null;
+      if (body.sol_payout !== undefined && body.sol_payout !== null) {
+        if (typeof body.sol_payout !== "string") {
+          return { status: 400, body: { ok: false, error: "sol_payout must be a canonical Base58 Solana address string." } };
+        }
+        if (chainFamily !== "sol") {
+          return { status: 400, body: { ok: false, error: "sol_payout is only supported for Solana offers." } };
+        }
+        const trimmedSol = body.sol_payout.trim();
+        const solProb = programsettings.solAddressProblem(trimmedSol);
+        if (solProb) {
+          return { status: 422, body: { ok: false, error: `Invalid sol_payout address: ${solProb}.` } };
+        }
+        bodySolPayout = trimmedSol;
+      }
+
+      const requestedAsset = typeof body.asset === "string" ? body.asset.trim().toUpperCase() : null;
+      const inviteCode = body.invite.trim();
+
+      // Canonical invite decode & expectedBob verification (bait-and-switch defense).
+      let expectedBob;
+      let parsedAsset = requestedAsset;
+      let solInviteProgram = null;
+      let solInviteMint = null;
+      const pinnedPrograms = solDeps && solDeps.pinnedPrograms ? solDeps.pinnedPrograms : undefined;
+      if (chainFamily === "sol") {
+        const parsed = solOps.parseSolInvitationInput(inviteCode, pinnedPrograms ? { pinnedPrograms } : undefined);
+        if (!parsed.ok) {
+          const st = parsed.code === "MAINNET_NOT_DEPLOYED" ? 409 : 422;
+          return { status: st, body: { ok: false, error: parsed.why || "Invalid Solana invitation code.", code: parsed.code } };
+        }
+        if (parsed.mainnetBlocked) {
+          return { status: 409, body: { ok: false, error: "Solana mainnet is not yet enabled.", code: "MAINNET_NOT_DEPLOYED" } };
+        }
+        const invAsset = String(parsed.asset || "").toUpperCase();
+        if (requestedAsset && requestedAsset !== invAsset) {
+          return { status: 422, body: { ok: false, error: `Invitation asset (${invAsset}) does not match requested asset (${requestedAsset}).` } };
+        }
+        parsedAsset = invAsset;
+        solInviteProgram = parsed.invite && parsed.invite.program ? parsed.invite.program : null;
+        solInviteMint = parsed.invite && parsed.invite.mint ? parsed.invite.mint : null;
+        try {
+          const eb = expectedBobFromInvite(inviteCode, "sol", pinnedPrograms ? { pinnedPrograms } : undefined);
+          expectedBob = { bob_noid: eb.bob_noid, bob_sender: eb.bob_sender };
+        } catch (e) {
+          return { status: 422, body: { ok: false, error: (e && e.message) || "Invalid Solana invitation code." } };
+        }
+      } else {
+        const parsed = invitation.parseCode(inviteCode);
+        if (!parsed.ok) {
+          return { status: 422, body: { ok: false, error: parsed.why || "Invalid EVM invitation code." } };
+        }
+        const invProfile = parsed.fields && typeof parsed.fields.profile === "string" ? parsed.fields.profile : null;
+        const invChain =
+          invProfile && Object.prototype.hasOwnProperty.call(EVM_PROFILE_TO_CHAIN, invProfile)
+            ? EVM_PROFILE_TO_CHAIN[invProfile]
+            : null;
+        if (!invChain) {
+          return { status: 422, body: { ok: false, error: "Unsupported EVM network in invitation." } };
+        }
+        if (rawChain !== "evm" && rawChain !== invChain) {
+          return {
+            status: 422,
+            body: { ok: false, error: `Requested chain (${rawChain}) does not match invitation chain (${invChain}).` },
+          };
+        }
+        const invAsset = String((parsed.fields && parsed.fields.eth_asset) || "ETH").toUpperCase();
+        if (requestedAsset && requestedAsset !== invAsset) {
+          return { status: 422, body: { ok: false, error: `Invitation asset (${invAsset}) does not match requested asset (${requestedAsset}).` } };
+        }
+        parsedAsset = invAsset;
+        try {
+          const eb = expectedBobFromInvite(inviteCode, "evm");
+          expectedBob = { bob_noid: eb.bob_noid, bob_sender: eb.bob_sender };
+        } catch (e) {
+          return { status: 422, body: { ok: false, error: (e && e.message) || "Invalid EVM invitation code." } };
+        }
+      }
+
+      // Live orderbook binding: prevent spoofed handover_pub or closed/mismatched offer takes whenever live book knows this offer or has live orders.
+      if (book) {
+        const { hasLiveOrders, order: liveOrder } = lookupLiveBookOrder(book, body.offer_id, nowSec());
+        if (liveOrder) {
+          if (liveOrder.status !== "open") {
+            return { status: 409, body: { ok: false, error: "This offer is no longer open in the live orderbook." } };
+          }
+          if (liveOrder.side !== "buy-noid") {
+            return { status: 422, body: { ok: false, error: "Automatic encrypted handover is only supported for buy-noid maker offers." } };
+          }
+          if (typeof liveOrder.invite !== "string" || liveOrder.invite !== inviteCode) {
+            return { status: 422, body: { ok: false, error: "Invitation code does not match the live orderbook offer." } };
+          }
+          if (!liveOrder.handover || typeof liveOrder.handover !== "object" || liveOrder.handover.v !== 1 || liveOrder.handover.pub !== body.handover_pub) {
+            return { status: 422, body: { ok: false, error: "handover_pub does not match the live orderbook's verified handover capability." } };
+          }
+        } else if (hasLiveOrders) {
+          return { status: 409, body: { ok: false, error: "Offer is not currently open in the live orderbook." } };
+        }
+      }
+
+      if (program && program.vault && typeof program.vault.newSwapAllowed === "function") {
+        let nsa;
+        try {
+          nsa = program.vault.newSwapAllowed();
+        } catch {
+          nsa = { ok: false, why: "the vault cannot be read" };
+        }
+        if (!nsa || nsa.ok !== true) {
+          return { status: 409, body: { ok: false, error: (nsa && nsa.why) || "a new swap is not allowed yet", code: "NEW_SWAP_BLOCKED" } };
+        }
+      }
+
+      const mgr = typeof getManager === "function" ? getManager({ create: true }) : null;
+      if (!mgr) {
+        return {
+          status: 409,
+          body: { ok: false, error: "Unlock the vault before starting an automatic encrypted handshake.", code: "VAULT_LOCKED" },
+        };
+      }
+
+      const existing = selectLatestTaker(mgr, body.offer_id);
+      if (existing && isHandoverEntryActive(existing)) {
+        return { status: 409, body: { ok: false, error: "A handshake for this offer is already in progress." } };
+      }
+
+      const own = resolveHandoverOwnPayouts({ program, deps, chainFamily, offerId: body.offer_id, bodySolPayout });
+      if (!own) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: "Set your payout addresses in Settings before starting an automatic encrypted handshake.",
+            code: "PAYOUT_ADDRESS_REQUIRED",
+          },
+        };
+      }
+      if (chainFamily === "sol") {
+        const spProb = programsettings.solAddressProblem(own.solPayout);
+        if (spProb) {
+          return { status: 422, body: { ok: false, error: `Invalid Solana payout address: ${spProb}.` } };
+        }
+        if (own.solPayout === expectedBob.bob_sender) {
+          return { status: 422, body: { ok: false, error: "sol_payout must not equal the maker's Solana sender address." } };
+        }
+        if ((solInviteProgram && own.solPayout === solInviteProgram) || (solInviteMint && own.solPayout === solInviteMint)) {
+          return { status: 422, body: { ok: false, error: "sol_payout must not equal the Solana program or token mint address." } };
+        }
+      }
+
+      const baseDir = typeof getDataDir === "function" ? getDataDir() : null;
+      if (typeof baseDir !== "string" || !baseDir) {
+        return { status: 409, body: { ok: false, error: "Handover data directory is not configured." } };
+      }
+      const makeOwnerDir = program && typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : null;
+      const handoverRoot = ensurePlainDirectorySync(path.join(baseDir, "handover"), "handoverDir", makeOwnerDir);
+      const sessionDir = ensurePlainDirectorySync(path.join(handoverRoot, body.offer_id), "handoverSessionDir", makeOwnerDir);
+
+      const prevMeta = sessionMeta.get(body.offer_id);
+      sessionMeta.set(body.offer_id, {
+        swapId: null,
+        updatedAt: nowSec(),
+        invite: inviteCode,
+        own,
+        expectedBob,
+        chainFamily,
+        rawChain,
+        asset: parsedAsset,
+        handoverPub: body.handover_pub,
+        sessionDir,
+      });
+
+      try {
+        mgr.startTake({
+          dir: sessionDir,
+          chainFamily,
+          invite: inviteCode,
+          expectedBob,
+          own,
+          ...(pinnedPrograms ? { pinnedPrograms } : {}),
+          order: {
+            id: body.offer_id,
+            chain: chainFamily === "sol" ? "sol" : rawChain,
+            asset: parsedAsset,
+            invite: inviteCode,
+            handover: { v: 1, pub: body.handover_pub },
+          },
+        });
+      } catch (e) {
+        if (prevMeta !== undefined) sessionMeta.set(body.offer_id, prevMeta);
+        else sessionMeta.delete(body.offer_id);
+        return { status: 422, body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "Handshake could not be started.") } };
+      }
+
+      const sessions = listAllSanitized(mgr, body.offer_id);
+      return { status: 200, body: { ok: true, session: sessions[0] || null } };
+    }
+
+    return { status: 404, body: { ok: false, error: "not found" } };
+  }
+
+  return { handleGet, handlePost, sessionMeta };
 }
 
 function createServer(opts) {
@@ -638,7 +2493,121 @@ function createServer(opts) {
       powBits: opts.orderbookPowBits !== undefined ? opts.orderbookPowBits : obDeps.powBits,
       minPowBits: opts.orderbookMinPowBits !== undefined ? opts.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const solHandler = solRoutes.createSolRoutes({ ...createStandaloneSolDeps(opts), authToken: null, send });
+  let standaloneOrderbookFeed = null;
+  if (orderbookRoutes && orderbookRoutes.book && (opts.orderbookWebSocket || opts.orderbookLive === true)) {
+    standaloneOrderbookFeed = createOrderbookRelayFeed({
+      book: orderbookRoutes.book,
+      WebSocket: opts.orderbookWebSocket,
+      now: opts.orderbookNow !== undefined ? opts.orderbookNow : obDeps.now,
+      poolOpts: opts.orderbookPoolOpts,
+    });
+    if (standaloneOrderbookFeed) standaloneOrderbookFeed.start();
+  }
+  const standaloneSolDeps = createStandaloneSolDeps(opts);
+  const standaloneSolOps = standaloneSolDeps.solOps || solOps.createSolOps(standaloneSolDeps);
+  let solAutopilot = null;
+  let solRpcConfigSetter = null;
+  let solRpcHintListener = null;
+  if (opts.solAutopilot !== null && standaloneSolDeps.solAutopilot !== null) {
+    if (opts.solAutopilot && typeof opts.solAutopilot.status === "function") {
+      solAutopilot = opts.solAutopilot;
+    } else if (standaloneSolDeps.solAutopilot && typeof standaloneSolDeps.solAutopilot.status === "function") {
+      solAutopilot = standaloneSolDeps.solAutopilot;
+    } else if (standaloneSolDeps.solDir) {
+      const apBundle = createServerSolAutopilot({
+        solDeps: standaloneSolDeps,
+        solOpsInst: standaloneSolOps,
+        program: null,
+        intervalMs: opts.solAutopilotIntervalMs,
+        tickCooldownMs: opts.solAutopilotTickCooldownMs,
+      });
+      solAutopilot = apBundle.autopilot;
+      solRpcConfigSetter = apBundle.setSolRpcConfig;
+      solRpcHintListener = apBundle.onSolRpcHint;
+    }
+  }
+  const standaloneHandoverSessionMeta = new Map();
+  const standaloneHandoverDataDir = () =>
+    (typeof opts.orderbookDataDir === "string" && opts.orderbookDataDir) ||
+    (opts.runDirs && opts.runDirs.length ? resolveDir(opts.runDirs[0]) : null);
+  const standaloneHandoverCallbacks =
+    opts.handoverCallbacks ||
+    createProgramHandoverCallbacks({
+      program: null,
+      swapSet: null,
+      solDeps: standaloneSolDeps,
+      solOps: standaloneSolOps,
+      solAutopilot,
+      sessionMeta: standaloneHandoverSessionMeta,
+      dataDir: standaloneHandoverDataDir(),
+      readNoidTip: opts.readTip || opts.readNoidTip || null,
+    });
+  let standaloneHandoverManager = opts.handoverManager || null;
+  let standaloneHandoverTimer = null;
+  let standaloneClosed = false;
+  const ensureStandaloneHandoverTimer = () => {
+    if (
+      standaloneClosed ||
+      standaloneHandoverTimer ||
+      !standaloneHandoverManager ||
+      opts.handoverIntervalMs === 0 ||
+      typeof standaloneHandoverManager.step !== "function"
+    ) {
+      return;
+    }
+    standaloneHandoverTimer = setInterval(() => {
+      try {
+        if (!standaloneClosed && standaloneHandoverManager && typeof standaloneHandoverManager.step === "function") {
+          standaloneHandoverManager.step();
+        }
+      } catch {
+        /* handover step must never crash the standalone server */
+      }
+    }, opts.handoverIntervalMs || opts.autopilotIntervalMs || STEP_MS);
+    if (typeof standaloneHandoverTimer.unref === "function") standaloneHandoverTimer.unref();
+  };
+  if (standaloneHandoverManager) ensureStandaloneHandoverTimer();
+  const getStandaloneHandoverManager = ({ create = false } = {}) => {
+    if (standaloneHandoverManager) {
+      ensureStandaloneHandoverTimer();
+      return standaloneHandoverManager;
+    }
+    if (!create) return null;
+    const sealer = resolveHandoverSealer(null, opts);
+    if (!sealer) return null;
+    standaloneHandoverManager = new OrderbookHandoverManager({
+      sealer,
+      WebSocket: opts.handoverWebSocket || opts.orderbookWebSocket,
+      poolOpts: opts.handoverPoolOpts,
+      callbacks: standaloneHandoverCallbacks,
+      verifySignature: opts.handoverVerifySignature,
+    });
+    ensureStandaloneHandoverTimer();
+    return standaloneHandoverManager;
+  };
+  const standaloneHandoverRoutes = createOrderbookHandoverRoutes({
+    program: null,
+    deps: opts,
+    getManager: getStandaloneHandoverManager,
+    getDataDir: standaloneHandoverDataDir,
+    solDeps: standaloneSolDeps,
+    solAutopilot,
+    book: orderbookRoutes ? orderbookRoutes.book : null,
+    sessionMeta: standaloneHandoverSessionMeta,
+    isReadOnly: () => !actions && !opts.allowActions,
+  });
+  const solHandler = solRoutes.createSolRoutes({
+    ...standaloneSolDeps,
+    solOps: standaloneSolOps,
+    solAutopilot,
+    setSolRpcConfig: standaloneSolDeps.setSolRpcConfig || solRpcConfigSetter,
+    onSolRpcHint: standaloneSolDeps.onSolRpcHint || solRpcHintListener,
+    readSolHandover:
+      standaloneSolDeps.readSolHandover ||
+      ((id) => readSolHandoverPill(standaloneSolDeps.solDir, id, standaloneSolDeps.fs)),
+    authToken: null,
+    send,
+  });
   const btcHandler = btcRoutes.createBtcRoutes({ ...createStandaloneBtcDeps(opts), authToken: null, send });
   // The request function of terminal mode, a plain (req, res) handler. Program mode has its own, programRequestHandler below, for the private scheme.
   const requestHandler = async (req, res) => {
@@ -702,6 +2671,23 @@ function createServer(opts) {
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
         const out = await orderbookRoutes.handlePost(p, body);
+        return send(res, out.status, out.body);
+      }
+
+      if (req.method === "POST" && ORDERBOOK_HANDOVER_POST_PATHS.has(p)) {
+        if (!actions && !opts.allowActions) return send(res, 403, { ok: false, error: "the actions mode is off (start with --allow-actions)" });
+        if (crossSiteRead(req)) return send(res, 403, { ok: false, error: "cross-site request refused" });
+        if (!originOk(req)) return send(res, 403, { ok: false, error: "cross-origin or missing Origin" });
+        if (!tokenOk(server, req)) return send(res, 401, { ok: false, error: "missing or wrong token" });
+        if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { ok: false, error: "application/json required" });
+        let body;
+        try {
+          body = parseJsonBody(await readBody(req, ORDERBOOK_HANDOVER_BODY_MAX[p] || 1024));
+        } catch (e) {
+          return send(res, e.status || 400, { ok: false, error: e.status ? e.message : "body is not JSON" });
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { ok: false, error: "body must be a JSON object" });
+        const out = await standaloneHandoverRoutes.handlePost(p, body);
         return send(res, out.status, out.body);
       }
 
@@ -801,6 +2787,14 @@ function createServer(opts) {
         const out = await orderbookRoutes.handleGet(p, url.searchParams);
         return send(res, out.status, out.body);
       }
+      if (p === "/api/orderbook/orders") {
+        const out = await buildOrdersResponse(orderbookRoutes, url.searchParams);
+        return send(res, out.status, out.body);
+      }
+      if (p === "/api/orderbook/handover/status") {
+        const out = standaloneHandoverRoutes.handleGet(p, url.searchParams);
+        return send(res, out.status, out.body);
+      }
       if (p === "/api/swaps") return send(res, 200, { mode: opts.mock ? "mock" : "live", ...(await collectAll(sources)) });
       const m = /^\/api\/swaps\/([a-z0-9-]+)$/.exec(p);
       if (m) {
@@ -821,6 +2815,7 @@ function createServer(opts) {
   server.runner = runner;
   server.actions = actions;
   server.autopilot = autopilot;
+  server.solAutopilot = solAutopilot;
   server.boardHost = boardHost;
   server.orderbookRoutes = orderbookRoutes;
   // The autopilot's timer exists only in the actions mode: one step every 3 s (it does nothing without an approval file, and nothing while an action runs).
@@ -838,6 +2833,34 @@ function createServer(opts) {
     autopilotTimer.unref();
     server.on("close", () => clearInterval(autopilotTimer));
   }
+  const shouldStartStandaloneSolAutopilot =
+    opts.solAutopilotAutoStart === true ||
+    (opts.allowActions === true &&
+      opts.solAutopilotAutoStart !== false &&
+      standaloneSolDeps.solAutopilotAutoStart !== false &&
+      opts.autopilotIntervalMs !== 0);
+  if (solAutopilot && typeof solAutopilot.start === "function" && shouldStartStandaloneSolAutopilot) {
+    solAutopilot.start();
+  }
+  const stopStandaloneAux = () => {
+    standaloneClosed = true;
+    if (standaloneHandoverTimer) {
+      clearInterval(standaloneHandoverTimer);
+      standaloneHandoverTimer = null;
+    }
+    if (solAutopilot && typeof solAutopilot.stop === "function") solAutopilot.stop();
+    if (standaloneOrderbookFeed) standaloneOrderbookFeed.stop();
+    if (standaloneHandoverManager && typeof standaloneHandoverManager.stop === "function") standaloneHandoverManager.stop();
+  };
+  server.on("close", stopStandaloneAux);
+  const origServerClose = server.close.bind(server);
+  server.close = (cb) => {
+    stopStandaloneAux();
+    return origServerClose(cb);
+  };
+  server.orderbookRelayFeed = standaloneOrderbookFeed;
+  server.getHandoverManager = getStandaloneHandoverManager;
+  server.getStandaloneHandoverTimer = () => standaloneHandoverTimer;
   server.autopilotTimer = autopilotTimer;
   server.runLock = runLock;
   if (runLock) server.on("close", () => runLock.release());
@@ -933,6 +2956,24 @@ async function recordCloseRoute(swap, body) {
   }
 }
 
+/**
+ * POST /api/swap/remove {"swap", "confirm": true, "wallet_ack": true?}: takes a swap that provably never began off the list (0.4.1). The request carries the swap, the person's confirmation and, when the
+ * swap's own wallet is in the folder, the person's word that no coins were sent to it (any other key is a 400). Every check is the swap set's own (`removalCheck`: no swap file, no funding, no tick, no step
+ * started, no offer still up, nothing running); a refusal is a 409 with fixed words and nothing is moved. The
+ * folder is moved to runs/.ended/, never deleted, and one line says so in the swap's own audit log. It sends nothing to any chain and needs no gate, typed amount or latch.
+ */
+function removeSwapRoute(swapSet, swap, body) {
+  for (const k of Object.keys(body)) if (k !== "swap" && k !== "confirm" && k !== "wallet_ack") return { status: 400, body: { error: "the request carries the swap and the confirmation only", removed: false } };
+  if (body.confirm !== true) return { status: 400, body: { error: "the removal needs the person's confirmation", removed: false } };
+  if (body.wallet_ack !== undefined && typeof body.wallet_ack !== "boolean") return { status: 400, body: { error: "wallet_ack is true or false", removed: false } };
+  try {
+    swapSet.removeUnstarted(swap, { walletAck: body.wallet_ack === true });
+    return { status: 200, body: { ok: true, removed: true } };
+  } catch (e) {
+    return { status: (e && e.status) || 500, body: { error: (e && e.message) || "The swap was not removed.", removed: false } };
+  }
+}
+
 // PROGRAM MODE (piece 4, step 4.5): the desktop shell calls startProgramServer(program). Steps run in-process (lib/stepexec.js), settings come from each swap's run.json,
 // several swaps run side by side (lib/swapset.js), and every request that acts names a swap id. Terminal mode above is unchanged.
 // ====================================================================================================================================================
@@ -949,17 +2990,32 @@ const SOL_BODY_MAX = {
   "/api/sol/swaps/selftest": 2048,
   "/api/sol/swaps/tick": 4096,
   "/api/sol/swaps/status": 4096,
+  "/api/sol/swaps/balance": 4096,
+  "/api/sol/swaps/noid-balance": 4096,
+  "/api/sol/swaps/deposit-plan": 4096,
   "/api/sol/swaps/action": 4096,
+  "/api/sol/swaps/sweep": 4096,
+  "/api/sol/swaps/autopilot/arm": 4096,
+  "/api/sol/swaps/autopilot/disarm": 1024,
+  "/api/sol/swaps/autopilot/clear-needs-you": 1024,
+  "/api/sol/swaps/backup": 1024,
 };
 const SOL_ALWAYS_MUTATING_POSTS = new Set([
   "/api/sol/swaps/create",
   "/api/sol/swaps/intent",
   "/api/sol/swaps/selftest",
+  "/api/sol/swaps/autopilot/arm",
+  "/api/sol/swaps/autopilot/disarm",
+  "/api/sol/swaps/autopilot/clear-needs-you",
+  "/api/sol/swaps/backup",
+  "/api/sol/offer/backup",
 ]);
 function isSolMutatingPost(p, body) {
   if (SOL_ALWAYS_MUTATING_POSTS.has(p)) return true;
   if (p === "/api/sol/swaps/tick") return Boolean(body && body.write === true);
   if (p === "/api/sol/swaps/action") return Boolean(body && body.send === true);
+  if (p === "/api/sol/swaps/sweep") return Boolean(body && body.send === true);
+  if (p === "/api/sol/offer/sweep") return Boolean(body && body.send === true);
   return false;
 }
 const PROGRAM_BTC_BODY_MAX = Object.fromEntries(
@@ -971,46 +3027,69 @@ const PROGRAM_BODY_MAX = {
   "/api/invitation/parse": 16384,
   "/api/offerpost/preview": 2048,
   "/api/offerpost/post": 2048,
+  "/api/sol/offer/prepare": 2048,
+  "/api/sol/offer/preview": 2048,
+  "/api/sol/offer/post": 2048,
+  "/api/sol/offer/status": 2048,
+  "/api/sol/offer/sweep": 4096,
+  "/api/sol/offer/backup": 1024,
   ...ORDERBOOK_BODY_MAX,
+  ...ORDERBOOK_HANDOVER_BODY_MAX,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
 };
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
+const releaseScope = require("./release-scope");
+const CORE_UI_EVM_PROFILES = new Set(["sepolia", "rehearsal", "production"]);
 const formProfileView = (settings) =>
   Object.fromEntries(
-    Object.entries(PROGRAM_PROFILES).map(([k, v]) => [
-      k,
-      {
-        chain: v.chain,
-        max_noid: Number(v.max_noid_micro) / 1e6,
-        max_eth: Number(v.max_eth_wei) / 1e18,
-        contract: programPinFor(k, settings) || null,
-        assets: Object.fromEntries(
-          ASSETS.map((a) => {
-            const sp = ASSET_SPECS[k][a];
-            const pin = programPinFor(k, settings, a) || null;
-            return [
-              a,
-              {
-                asset: sp.asset,
-                symbol: sp.symbol,
-                decimals: sp.decimals,
-                is_erc20: sp.isErc20,
-                token: sp.token,
-                issuer: sp.issuer,
-                contract: pin,
-                deployed: pin !== null || k === "rehearsal",
-                max_amount: sp.maxAmount,
-                max_base_units: sp.maxBaseUnits.toString(),
-              },
-            ];
-          }),
-        ),
-        ...(k === "production"
-          ? { mainnet: true, fee_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei, tip_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei }
-          : { estimate_cap_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei }),
-      },
-    ]),
+    Object.entries(PROGRAM_PROFILES)
+      .filter(([k]) => releaseScope.EVM_L2_UI_ENABLED === true || CORE_UI_EVM_PROFILES.has(k))
+      .map(([k, v]) => {
+      const specs = ASSET_SPECS[k] || {};
+      const isMain = MAINNET_PROFILES.has(k);
+      return [
+        k,
+        {
+          chain: v.chain,
+          native_asset: v.native_asset || "ETH",
+          fee_model: v.fee_model || "eip1559",
+          eth_start_margin: v.eth_start_margin || 2400,
+          erc20_decimals: v.erc20_decimals || 6,
+          max_noid: Number(v.max_noid_micro) / 1e6,
+          max_eth: Number(v.max_eth_wei) / 1e18,
+          contract: programPinFor(k, settings) || null,
+          assets: Object.fromEntries(
+            Object.keys(specs).map((a) => {
+              const sp = specs[a];
+              const pin = programPinFor(k, settings, a) || null;
+              return [
+                a,
+                {
+                  asset: sp.asset,
+                  symbol: sp.symbol,
+                  decimals: sp.decimals,
+                  is_erc20: sp.isErc20,
+                  token: sp.token,
+                  issuer: sp.issuer,
+                  contract: pin,
+                  deployed: pin !== null || k === "rehearsal",
+                  max_amount: sp.maxAmount,
+                  max_base_units: sp.maxBaseUnits.toString(),
+                },
+              ];
+            }),
+          ),
+          ...(isMain
+            ? {
+                mainnet: true,
+                fee_cap_gwei: feeDefaultsFor(k).gas_price_gwei,
+                tip_gwei: feeDefaultsFor(k).priority_fee_gwei,
+              }
+            : { estimate_cap_gwei: feeDefaultsFor(k).gas_price_gwei }),
+        },
+      ];
+    }),
   );
 
 /**
@@ -1030,18 +3109,200 @@ function withFeeAges(s, now = Date.now()) {
   return { ...s, eth };
 }
 
+const DEFAULT_SOLANA_NODE = Object.freeze({ state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null });
+const SOLANA_NODE_STATES = new Set(["ok", "down", "off"]);
+
+function sanitizeSolanaWhy(raw) {
+  if (typeof raw !== "string") return null;
+  let text = typeof solOps.scrubUrlCreds === "function" ? solOps.scrubUrlCreds(raw) : raw;
+  text = text
+    .replace(/\b(?:https?|wss?):\/\/\S+/gi, "[rpc]")
+    .replace(/[A-Za-z0-9_-]{32,}/g, (m) => (/^[0-9a-fA-F]{32,}$/.test(m) || m.length >= 44 ? "[redacted]" : m))
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .trim();
+  if (!text) return null;
+  return text.length > 160 ? text.slice(0, 159) + "…" : text;
+}
+
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function sanitizeSolanaNode(raw) {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_SOLANA_NODE };
+  const state = typeof raw.state === "string" && SOLANA_NODE_STATES.has(raw.state) ? raw.state : "off";
+  const cluster = typeof raw.cluster === "string" && /^[a-z0-9._-]{1,32}$/i.test(raw.cluster.trim()) ? raw.cluster.trim().toLowerCase() : null;
+  const slot = typeof raw.slot === "number" && Number.isSafeInteger(raw.slot) && raw.slot >= 0 ? raw.slot : null;
+  const rpcCount = typeof raw.rpc_count === "number" && Number.isSafeInteger(raw.rpc_count) && raw.rpc_count >= 0 ? raw.rpc_count : 0;
+  let checkedAt = null;
+  if (typeof raw.checked_at === "number" && Number.isFinite(raw.checked_at) && raw.checked_at >= 0) checkedAt = raw.checked_at;
+  else if (typeof raw.checked_at === "string" && ISO_TS_RE.test(raw.checked_at.trim())) checkedAt = raw.checked_at.trim();
+  const why = sanitizeSolanaWhy(raw.why);
+  return { state, cluster, slot, rpc_count: rpcCount, checked_at: checkedAt, why };
+}
+
 function programNodeStatus(program) {
-  const fallback = { noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null }, eth: { state: "error", chain_id: null, endpoints: 0, checked_at: null } };
+  const fallback = {
+    noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null },
+    eth: { state: "error", chain_id: null, endpoints: 0, checked_at: null },
+    solana: { ...DEFAULT_SOLANA_NODE },
+  };
   try {
     const s = typeof program.nodeStatus === "function" ? program.nodeStatus() : null;
-    return s && typeof s === "object" ? withFeeAges(s) : fallback;
+    if (!s || typeof s !== "object") return fallback;
+    const base = withFeeAges(s);
+    return { ...base, solana: sanitizeSolanaNode(s.solana) };
   } catch {
     return fallback;
   }
 }
 
+const SOL_SWAP_CACHE_MAX = 500;
+const SOL_SWAP_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sol\.json$/;
+const SOL_MAX_SCANNED_FILES = Number.isSafeInteger(solOps.MAX_SOL_SWAPS) && solOps.MAX_SOL_SWAPS > 0 ? solOps.MAX_SOL_SWAPS : 250;
+const SOL_MAX_FILE_BYTES = 1048576;
+const solSwapFileCache = new Map(); // realTarget -> { mtimeMs, size, ctimeMs, ino, createdAt, entry }
+
+function cacheSolSwapEntry(filePath, record) {
+  if (solSwapFileCache.has(filePath)) solSwapFileCache.delete(filePath);
+  else if (solSwapFileCache.size >= SOL_SWAP_CACHE_MAX) {
+    const oldest = solSwapFileCache.keys().next().value;
+    if (oldest !== undefined) solSwapFileCache.delete(oldest);
+  }
+  solSwapFileCache.set(filePath, record);
+}
+
+/** Sanitized Solana swap summaries for GET /api/program: strictly non-secret fields (no addresses, keys, RPC URLs or paths). Fails safely to []. */
+function programSolSwaps(program, solDeps) {
+  try {
+    const baseDataDir = (program && program.dataDir) || (program && program.runsDir ? path.dirname(program.runsDir) : null);
+    const solDir = (solDeps && typeof solDeps.solDir === "string" && solDeps.solDir) || (baseDataDir ? path.join(baseDataDir, "sol") : null);
+    const fsMod = (solDeps && solDeps.fs) || fs;
+    if (!solDir) return [];
+    const resolvedDir = path.resolve(solDir);
+    let dirSt;
+    try {
+      dirSt = fsMod.lstatSync(resolvedDir);
+    } catch {
+      return [];
+    }
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+    const realDir = fsMod.realpathSync(resolvedDir);
+    const entries = fsMod.readdirSync(realDir).sort();
+    const useCache = fsMod === fs;
+    const items = [];
+    let scanned = 0;
+    for (const name of entries) {
+      if (!SOL_SWAP_FILE_RE.test(name) || name.includes("..")) continue;
+      if (++scanned > SOL_MAX_SCANNED_FILES) break;
+      const candidate = path.join(realDir, name);
+      if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) continue;
+      let st;
+      try {
+        st = fsMod.lstatSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size > SOL_MAX_FILE_BYTES) continue;
+      let realTarget;
+      try {
+        realTarget = fsMod.realpathSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) continue;
+
+      const cached = useCache ? solSwapFileCache.get(realTarget) : null;
+      if (
+        cached &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.size === st.size &&
+        cached.ctimeMs === st.ctimeMs &&
+        cached.ino === st.ino
+      ) {
+        solSwapFileCache.delete(realTarget);
+        solSwapFileCache.set(realTarget, cached);
+        if (cached.entry) items.push({ createdAt: cached.createdAt, entry: { ...cached.entry } });
+        continue;
+      }
+
+      let s;
+      try {
+        s = solOps.readSolSwapPublic(realTarget, { fs: fsMod });
+      } catch {
+        if (useCache) {
+          cacheSolSwapEntry(realTarget, {
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            ctimeMs: st.ctimeMs,
+            ino: st.ino,
+            createdAt: 0,
+            entry: null,
+          });
+        }
+        continue;
+      }
+
+      let entry = null;
+      let createdAt = 0;
+      if (s && typeof s === "object" && !s.error && typeof s.id === "string" && s.id) {
+        const role = s.role === "alice" || s.role === "bob" ? s.role : null;
+        if (role) {
+          const asset = typeof s.symbol === "string" && s.symbol ? s.symbol.toUpperCase() : s.isNative ? "SOL" : "USDC";
+          const cluster = typeof s.cluster === "string" && s.cluster ? s.cluster.toLowerCase() : null;
+          const mainnet = cluster === "mainnet" || cluster === "mainnet-beta" || s.network === "mainnet" || s.profile === "sol-mainnet";
+          const state = typeof s.phase === "string" && s.phase ? s.phase : "unknown";
+          const stake = typeof solOps.solSwapToAtStake === "function" ? solOps.solSwapToAtStake(s) : null;
+          const active = stake ? stake.active === true : s.isTerminal !== true;
+          const atStake = Boolean(stake && stake.in_contract === true);
+          const needsYou = Boolean(stake && stake.needs_you === true);
+          const amountNoid = typeof s.noidAmount === "string" && s.noidAmount ? s.noidAmount : null;
+          const amountOther = typeof s.solAmount === "string" && s.solAmount ? s.solAmount : null;
+          const name =
+            role === "alice"
+              ? `You sell ${amountNoid || "?"} NOID for ${amountOther || "?"} ${asset}`
+              : `You sell ${amountOther || "?"} ${asset} for ${amountNoid || "?"} NOID`;
+          const rawSummary = s.nextAction && typeof s.nextAction.label === "string" ? s.nextAction.label : active ? `Solana ${state.replace(/_/g, " ")}` : `Ended (${state.replace(/_/g, " ")})`;
+          const summary = sanitizeSolanaWhy(rawSummary) || state;
+          createdAt = Number.isSafeInteger(s.createdAt) ? s.createdAt : 0;
+          const updatedAt = Number.isFinite(st.mtimeMs) ? Math.floor(st.mtimeMs / 1000) : Number.isSafeInteger(s.createdAt) ? s.createdAt : null;
+          entry = {
+            id: s.id,
+            name,
+            chain: "solana",
+            asset,
+            role,
+            state,
+            cluster,
+            mainnet,
+            at_stake: atStake,
+            needs_you: needsYou,
+            summary,
+            updated_at: updatedAt,
+            amount_noid: amountNoid,
+            amount_other: amountOther,
+          };
+        }
+      }
+      if (useCache) {
+        cacheSolSwapEntry(realTarget, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          ctimeMs: st.ctimeMs,
+          ino: st.ino,
+          createdAt,
+          entry,
+        });
+      }
+      if (entry) items.push({ createdAt, entry: { ...entry } });
+    }
+    items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || String(a.entry.id).localeCompare(String(b.entry.id)));
+    return items.map((it) => it.entry);
+  } catch {
+    return [];
+  }
+}
+
 /** The answer of GET /api/program (spec I9). Nothing secret: no key, no address, no node URL. */
-function programPayload(program, swapSet) {
+function programPayload(program, swapSet, solDeps) {
   swapSet.scanIfStale();
   const vault = program.vault;
   let ready = { ok: false, why: "the vault cannot be read" };
@@ -1080,6 +3341,7 @@ function programPayload(program, swapSet) {
     vault: { ready: !!(ready && ready.ok), recovery_confirmed: confirmed, why: ready && ready.ok ? null : (ready && ready.why) || null },
     new_swap_allowed: { ok: !!(allowed && allowed.ok), why: allowed && allowed.ok ? null : (allowed && allowed.why) || null },
     swaps,
+    sol_swaps: programSolSwaps(program, solDeps),
     board: { enabled: !!(ps && ps.board.relays.length >= 2), slot: slot ? slot.id : null },
     update,
     form: { profiles: formProfileView(ps), roles: ["alice", "bob"], assets: [...ASSETS] },
@@ -1132,8 +3394,9 @@ async function programRunPayload(program, swapSet, swap, market) {
   const ps = programsettings.loadSafe(program.dataDir);
   const summary = swapSet.summary(swap);
   const quoteAmt = summary.quote_amount || (summary.role === "alice" && summary.get ? summary.get.text : summary.role === "bob" && summary.give ? summary.give.text : null);
-  const prog = { swap: swap.id, refused: swap.refused || null, read_only: !!swap.readOnly, board_error: swap.boardError || null, summary, asset: summary.asset || (summary.give ? "ETH" : null), token: summary.token || null, issuer: summary.issuer || null, quote_amount: quoteAmt, own_noid: ownNoid(swap), notice: { unsafe: notice.unsafe, note: notice.note, note_unreadable: notice.note_unreadable }, limits_read: ps.ok && ps.settings.limits_read_version === program.version };
-  if (!swap.runner) return { mode: "run", server_now: now, role: null, program: prog, runner: { enabled: false, items: [] }, actions: { enabled: false }, board: null };
+  const handover = readEvmHandoverPill(swap.dir);
+  const prog = { swap: swap.id, refused: swap.refused || null, read_only: !!swap.readOnly, board_error: swap.boardError || null, summary, asset: summary.asset || (summary.give ? "ETH" : null), token: summary.token || null, issuer: summary.issuer || null, quote_amount: quoteAmt, own_noid: ownNoid(swap), notice: { unsafe: notice.unsafe, note: notice.note, note_unreadable: notice.note_unreadable }, limits_read: ps.ok && ps.settings.limits_read_version === program.version, ...(handover ? { handover } : {}) };
+  if (!swap.runner) return { mode: "run", server_now: now, role: null, program: prog, runner: { enabled: false, items: [] }, actions: { enabled: false }, board: null, ...(handover ? { handover } : {}) };
   const run = readRun([swap.dir, swap.pub], now);
   const role = swap.settingsSource.role();
   if (run.roles && role) run.roles = { ...run.roles, [role === "alice" ? "bob" : "alice"]: null };
@@ -1161,6 +3424,15 @@ async function programRunPayload(program, swapSet, swap, market) {
     if (un) prog.unstarted = { ended: true, holds: un.holds, held: un.held, reason: un.reason };
   } catch {
     prog.unstarted = null;
+  }
+  // 0.4.1: the card offers "Remove this swap" only when the swap set's own check says the swap provably never began (the same check the route runs again when the button is pressed)
+  try {
+    const rc = swapSet.removalCheck(swap);
+    prog.removable = rc.ok === true;
+    prog.removable_wallet = rc.ok === true && rc.wallet === true; // the swap's own wallet is in the folder: the dialog asks the person to say no coins were sent to it
+  } catch {
+    prog.removable = false;
+    prog.removable_wallet = false;
   }
   prog.offer_post = offerPostView(program, swapSet, swap, run, role, settings);
   prog.backup = typeof swapSet.backupStatus === "function" ? swapSet.backupStatus(swap, role, run, roleTick) : null;
@@ -1208,6 +3480,7 @@ async function programRunPayload(program, swapSet, swap, market) {
     actions: actionsView,
     board: swap.board ? swap.board.view() : null,
     program: prog,
+    ...(handover ? { handover } : {}),
   };
 }
 
@@ -1311,7 +3584,7 @@ const FILE_WORDS = Object.freeze({
 const fileRefusal = (status, error) => ({ status, body: { error } });
 
 /** The checks the two save routes share: the swap is open, not production, the role's own swap (and not read-only), not a board run. Returns a refusal or null. */
-function savePrecheck(swap, role, words) {
+function savePrecheck(swap, role, words, { allowOrderbookHandover = false } = {}) {
   if (!swap.runner) return fileRefusal(409, swap.refused || "this folder is not open");
   let production = null;
   try {
@@ -1332,6 +3605,23 @@ function savePrecheck(swap, role, words) {
     board = swap.runner.boardRun().on === true;
   } catch {
     board = true;
+  }
+  if (board && allowOrderbookHandover) {
+    // Track 3 orderbook handover writes handover-bob.json into a normal offer-posted swap folder;
+    // distinguish it from a legacy board-slot run (board-slot.json or run.json handover:"board").
+    try {
+      const loaded = swap.settingsSource.load();
+      const st = offerpost.readState(swap.dir);
+      const isLegacyBoard =
+        fs.existsSync(path.join(swap.dir, "board-slot.json")) ||
+        !loaded.ok ||
+        (loaded.settings && loaded.settings.handover === "board");
+      if (!isLegacyBoard && st && st.handover_enabled === true) {
+        board = false;
+      }
+    } catch {
+      /* fail closed */
+    }
   }
   if (board) return fileRefusal(409, words.board);
   return null;
@@ -1395,16 +3685,19 @@ async function bundleSaveRoute(program, swap) {
 }
 
 /** Shared precheck + payload builder for Bob's invitation (file save or copyable code). */
-function prepareInvitation(program, swap) {
+function prepareInvitation(program, swap, opts = {}) {
   // R2: a new swap is paused by a signed notice, and an invitation asks Alice to start one
   const notice = newSwapNotice.read(program);
   if (notice.unsafe) return { err: fileRefusal(409, notice.why) };
-  const no = savePrecheck(swap, "bob", { role: FILE_WORDS.invitation_role, board: FILE_WORDS.invitation_board });
+  const no = savePrecheck(swap, "bob", { role: FILE_WORDS.invitation_role, board: FILE_WORDS.invitation_board }, opts);
   if (no) return { err: no };
   const l = swap.settingsSource.load();
   if (!l.ok) return { err: fileRefusal(409, FILE_WORDS.invitation_bad) };
-  if (l.settings.profile !== "sepolia" && l.settings.profile !== "production") return { err: fileRefusal(409, FILE_WORDS.invitation_network) };
-  if (l.settings.profile === "production" && isErc20Asset(l.settings.eth_asset) && !PINNED_ERC20_CONTRACT.production) return { err: fileRefusal(409, ERC20_MAINNET_UNDEPLOYED_MSG) };
+  if (!invitation.networkForProfile(l.settings.profile)) return { err: fileRefusal(409, FILE_WORDS.invitation_network) };
+  if (MAINNET_PROFILES.has(l.settings.profile)) {
+    if (isErc20Asset(l.settings.eth_asset) && !PINNED_ERC20_CONTRACT[l.settings.profile]) return { err: fileRefusal(409, ERC20_MAINNET_UNDEPLOYED_MSG) };
+    if (!isErc20Asset(l.settings.eth_asset) && !PINNED_CONTRACT[l.settings.profile]) return { err: fileRefusal(409, NATIVE_MAINNET_UNDEPLOYED_MSG) };
+  }
   const key = invitation.readBobKeyAddress(swap.dir);
   if (!key) return { err: fileRefusal(409, FILE_WORDS.invitation_key) };
   return { settings: l.settings, key };
@@ -2197,23 +4490,30 @@ function offerPostView(program, swapSet, swap, run, role, settings) {
     const ph = tk && typeof tk.phase_after === "string" ? tk.phase_after : null;
     const open = ph === null || ph === "received";
     let why = null;
-    if (settings.profile === "production" && isErc20Asset(settings.eth_asset) && !PINNED_ERC20_CONTRACT.production) why = ERC20_MAINNET_UNDEPLOYED_MSG;
-    else if (!key) why = "The offer can be posted once the program has made this swap's key.";
+    if (MAINNET_PROFILES.has(settings.profile)) {
+      if (isErc20Asset(settings.eth_asset) && !PINNED_ERC20_CONTRACT[settings.profile]) why = ERC20_MAINNET_UNDEPLOYED_MSG;
+      else if (!isErc20Asset(settings.eth_asset) && !PINNED_CONTRACT[settings.profile]) why = NATIVE_MAINNET_UNDEPLOYED_MSG;
+    }
+    if (!why && !key) why = "The offer can be posted once the program has made this swap's key.";
     else if (!open) why = "Alice's funding is already seen, or the swap has ended: an offer is for a swap that has not started.";
     else if (swap.readOnly) why = "This swap is open read-only.";
-    return { can_post: !why && !(posted && !posted.expired), why, network: settings.profile === "production" ? "mainnet" : "sepolia", relays: [...offerpost.RELAYS], expiry_hours: 24, note_max: offerpost.NOTE_MAX, posted };
+    return { can_post: !why && !(posted && !posted.expired), why, network: invitation.networkForProfile(settings.profile), relays: [...offerpost.RELAYS], expiry_hours: 24, note_max: offerpost.NOTE_MAX, posted };
   } catch {
     return null;
   }
 }
 
 /** One pass of the automatic "taken" (the program's timer): for each Bob swap with an open offer whose choice was ticked, once Alice's funding is seen. Never throws. */
-function offerAutoPass(swapSet, offers) {
+function offerAutoPass(swapSet, offers, handoverCtx = null) {
   try {
     for (const swap of swapSet.swaps.values()) {
       if (!swap.runner || swap.readOnly || !swap.dir || !fs.existsSync(path.join(swap.dir, offerpost.FILE))) continue;
       const f = fundingSeenOf(swapSet, swap);
+      const prevOfferId = offerIdOfOfferState(offerpost.readState(swap.dir));
       if (f.phase === "aborted" && offers.autoClose({ dir: swap.dir })) {
+        if (prevOfferId && handoverCtx && typeof handoverCtx.unregisterMaker === "function") {
+          handoverCtx.unregisterMaker(prevOfferId);
+        }
         try {
           swap.audit.append({ action: "offer-status", role: "bob", phase: "note", result: "offer withdrawn: the swap has ended" });
         } catch {
@@ -2236,8 +4536,8 @@ function offerAutoPass(swapSet, offers) {
 const OFFER_WORDS_FAIL = "The offer could not be handled. Nothing of the swap was touched.";
 
 /** POST /api/offerpost/preview | post | status {swap, ...}: the preview of exactly what is published, the confirmed post, and taken/closed. */
-async function offerPostRoute(program, swap, offers, p, body, swapSet) {
-  const refuse = (status, error) => ({ status, body: { error } });
+async function offerPostRoute(program, swap, offers, p, body, swapSet, handoverCtx = null) {
+  const refuse = (status, error, extra) => ({ status, body: extra ? { error, ...extra } : { error } });
   try {
     const dir = swap.dir;
     if (p === "/api/offerpost/status") {
@@ -2246,9 +4546,10 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
       if (typeof swap.runner.assertLock === "function") swap.runner.assertLock("offer-status");
       const status = ["closed", "taken", "open"].includes(body.status) ? body.status : null;
       if (!status) return refuse(400, "status must be open (send it again), taken or closed");
+      const activeBefore = offerpost.readState(dir);
+      const prevOfferId = offerIdOfOfferState(activeBefore);
       if (body.d !== undefined && body.d !== null) {
-        const active = offerpost.readState(dir);
-        if (typeof body.d !== "string" || !active || active.d !== body.d) {
+        if (typeof body.d !== "string" || !activeBefore || activeBefore.d !== body.d) {
           return refuse(409, "This offer is no longer the active offer for this swap.");
         }
       }
@@ -2256,10 +4557,44 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
       if (status === "open") {
         const seenNow = fundingSeenOf(swapSet, swap);
         if (seenNow.phase !== null && seenNow.phase !== "received") return refuse(409, "Alice's funding is already seen, or the swap has ended: an offer is for a swap that has not started.");
-        const pre = prepareInvitation(program, swap);
+        const pre = prepareInvitation(program, swap, { allowOrderbookHandover: true });
         if (pre.err) return pre.err;
         v = await offers.republish({ dir, code: invitation.encodeCode(pre.settings, pre.key) });
-      } else v = await offers.setStatus({ dir, status, withdraw: status === "closed" && body.withdraw === true });
+        if (handoverCtx) {
+          if (prevOfferId && prevOfferId !== (v && v.offer_id) && typeof handoverCtx.unregisterMaker === "function") {
+            handoverCtx.unregisterMaker(prevOfferId);
+          }
+          if (
+            v &&
+            v.offer_id &&
+            v.handover_enabled === true &&
+            typeof v.handover_pub === "string" &&
+            isValidHandoverPubHex(v.handover_pub) &&
+            typeof handoverCtx.canRegisterMaker === "function" &&
+            handoverCtx.canRegisterMaker()
+          ) {
+            try {
+              handoverCtx.registerMaker({
+                offerId: v.offer_id,
+                d: v.d,
+                dir,
+                chainFamily: "evm",
+                bobNoid: pre.settings.bob_noid,
+                bobSender: pre.key,
+                hpub: v.handover_pub,
+                terms: { swapId: swap.id },
+              });
+            } catch {
+              /* maker re-registration failure must not hide the already-republished offer state */
+            }
+          }
+        }
+      } else {
+        v = await offers.setStatus({ dir, status, withdraw: status === "closed" && body.withdraw === true });
+        if (status === "closed" && handoverCtx && typeof handoverCtx.unregisterMaker === "function" && prevOfferId) {
+          handoverCtx.unregisterMaker(prevOfferId);
+        }
+      }
       try {
         swap.audit.append({ action: "offer-status", role: "bob", phase: "note", result: `offer ${status}: ${v.accepted} of ${v.total} relays took it` });
       } catch {
@@ -2267,16 +4602,54 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
       }
       return { status: 200, body: { ok: true, offer: v } };
     }
-    const pre = prepareInvitation(program, swap);
+    const pre = prepareInvitation(program, swap, { allowOrderbookHandover: true });
     if (pre.err) return pre.err;
     const f = fundingSeenOf(swapSet, swap);
     if (f.phase !== null && f.phase !== "received") return refuse(409, "Alice's funding is already seen, or the swap has ended: an offer is for a swap that has not started.");
     const code = invitation.encodeCode(pre.settings, pre.key);
     const args = { code, note: body.note, markTaken: body.mark_taken !== false };
     if (p === "/api/offerpost/preview") return { status: 200, body: { ok: true, preview: offerpost.previewOf(args) } };
+    const postCheck = validateStrictHandoverObject(body, OFFERPOST_POST_KEYS, "offer post request");
+    if (!postCheck.ok) return refuse(postCheck.status, postCheck.error);
+    if (body.enable_handover !== undefined && typeof body.enable_handover !== "boolean") {
+      return refuse(400, "enable_handover is true or false");
+    }
     if (!swap.runner || swap.readOnly) return refuse(409, swap.refused || "this folder is not open");
     if (typeof swap.runner.assertLock === "function") swap.runner.assertLock("offer-post");
-    const v = await offers.post({ dir, ...args, confirm: body.digest });
+    let handoverPub;
+    if (body.enable_handover === true) {
+      const pv = offerpost.previewOf(args);
+      if (typeof body.digest !== "string" || body.digest !== pv.digest) {
+        return refuse(409, "Review the offer again before posting it.");
+      }
+      if (!handoverCtx || typeof handoverCtx.deriveMakerHandoverPub !== "function") {
+        return refuse(409, "Unlock the vault before enabling automatic encrypted handover.", { code: "VAULT_LOCKED" });
+      }
+      const prev = offerpost.readState(dir);
+      handoverPub = handoverCtx.deriveMakerHandoverPub(dir, prev && prev.handover_pub);
+    }
+    const v = await offers.post({
+      dir,
+      ...args,
+      confirm: body.digest,
+      ...(handoverPub ? { handoverPub } : {}),
+    });
+    if (handoverPub && v && v.offer_id && handoverCtx && typeof handoverCtx.canRegisterMaker === "function" && handoverCtx.canRegisterMaker()) {
+      try {
+        handoverCtx.registerMaker({
+          offerId: v.offer_id,
+          d: v.d,
+          dir,
+          chainFamily: "evm",
+          bobNoid: pre.settings.bob_noid,
+          bobSender: pre.key,
+          hpub: handoverPub,
+          terms: { swapId: swap.id },
+        });
+      } catch {
+        /* maker registration failure must not hide the already-published offer state */
+      }
+    }
     try {
       swap.audit.append({ action: "offer-post", role: "bob", phase: "note", result: `offer posted: ${v.accepted} of ${v.total} relays took it` });
     } catch {
@@ -2285,8 +4658,1184 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet) {
     return { status: 200, body: { ok: true, offer: v } };
   } catch (e) {
     if (e instanceof offerpost.OfferPostError) return refuse(e.status, e.message);
-    if (e && Number.isInteger(e.status) && e.status >= 400 && e.status < 500) return refuse(e.status, e.message);
+    if (e && Number.isInteger(e.status) && e.status >= 400 && e.status < 500) return refuse(e.status, e.message, typeof e.code === "string" ? { code: e.code } : null);
     return refuse(500, OFFER_WORDS_FAIL);
+  }
+}
+
+const SOL_DEVNET_DEFAULT_RPCS = Object.freeze([
+  "https://api.devnet.solana.com",
+  "https://rpc.ankr.com/solana_devnet",
+]);
+
+function cleanBackupVersion(v) {
+  return typeof v === "string" && /^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(v) ? v : undefined;
+}
+
+async function sealAndSaveSolBackup(program, built) {
+  const vr =
+    program && typeof program.vaultReady === "function"
+      ? program.vaultReady()
+      : program && program.vault && typeof program.vault.ready === "function"
+        ? program.vault.ready()
+        : { ok: false };
+  if (!vr || !vr.ok) {
+    return { status: 409, body: { ok: false, error: "The vault is locked. Open the vault first." } };
+  }
+  if (!program || typeof program.sealBackup !== "function" || typeof program.saveBackup !== "function") {
+    return { status: 409, body: { ok: false, error: "Backup saving is available in the desktop program only." } };
+  }
+  let bytes = null;
+  try {
+    bytes = program.sealBackup(built.runId, built.payload);
+  } catch (e) {
+    return {
+      status: 409,
+      body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "The backup could not be sealed.") },
+    };
+  }
+  let res;
+  try {
+    res = await program.saveBackup(built.runId, bytes);
+  } catch {
+    return { status: 409, body: { ok: false, error: "Could not save the backup file." } };
+  } finally {
+    if (Buffer.isBuffer(bytes)) bytes.fill(0);
+  }
+  if (!res || res.status === "cancelled") {
+    return { status: 200, body: { ok: true, status: "cancelled" } };
+  }
+  if (res.status === "busy") {
+    return { status: 409, body: { ok: false, error: "Close the other save dialog first." } };
+  }
+  if (res.status === "cannot_write") {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: "Could not write there (a drive may not be answering). Choose another folder or restart No1d Swap.",
+      },
+    };
+  }
+  if (res.status !== "saved") {
+    return { status: 409, body: { ok: false, error: "Choose a folder outside No1d Swap's data folder." } };
+  }
+  return { status: 200, body: { ok: true, status: "saved" } };
+}
+
+function createBackupSolSwapFn({ program, solDeps, now }) {
+  return async (swapId) => {
+    if (solDeps && solDeps.readOnly === true) {
+      return { status: 403, body: { ok: false, error: "the actions mode is off (read-only)" } };
+    }
+    if (solDeps && typeof solDeps.checkFolderGuard === "function") {
+      try {
+        await solDeps.checkFolderGuard(solDeps.solDir, { swapId, action: "backup" });
+      } catch (e) {
+        return {
+          status: (e && e.status) || 409,
+          body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "Folder guard check failed.") },
+        };
+      }
+    }
+    let built;
+    try {
+      built = solBackup.buildSolSwapBackupPayload({
+        solDir: solDeps.solDir,
+        swapId,
+        version: cleanBackupVersion(program && program.version),
+        now: typeof now === "function" ? now : undefined,
+        fs: solDeps.fs,
+      });
+    } catch (e) {
+      const msg = (e && e.message) || "Unable to build Solana swap backup.";
+      const st = /not found|does not exist/i.test(msg) ? 404 : /must be a valid/i.test(msg) ? 400 : 409;
+      return { status: st, body: { ok: false, error: solOps.scrubUrlCreds(msg) } };
+    }
+    return sealAndSaveSolBackup(program, built);
+  };
+}
+
+function normalizeRpcScalarPair(rpc, rpc2) {
+  const urls = [];
+  if (Array.isArray(rpc)) {
+    for (const u of rpc) {
+      if (typeof u === "string" && u.trim()) urls.push(u.trim());
+    }
+  } else if (typeof rpc === "string" && rpc.trim()) {
+    urls.push(rpc.trim());
+  }
+  if (typeof rpc2 === "string" && rpc2.trim()) {
+    urls.push(rpc2.trim());
+  }
+  return {
+    rpc: urls[0] || null,
+    rpc2: urls[1] || null,
+    hasAny: urls.length > 0,
+  };
+}
+
+function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, intervalMs, tickCooldownMs } = {}) {
+  const rpcHints = new Map();
+  const profileRpcHints = new Map();
+
+  const readProgramSettings = () => {
+    if (!program) return null;
+    try {
+      if (typeof program.settings === "function") {
+        const s = program.settings();
+        if (s && typeof s === "object") return s;
+      }
+    } catch {
+      /* fallback to loadSafe */
+    }
+    if (typeof program.dataDir === "string" && program.dataDir) {
+      try {
+        const safe = programsettings.loadSafe(program.dataDir);
+        if (safe && safe.settings) return safe.settings;
+      } catch {
+        /* ignore */
+      }
+    }
+    return null;
+  };
+
+  const setSolRpcConfig = (swapId, hint) => {
+    if (typeof swapId !== "string" || !swapId || !hint || typeof hint !== "object") return;
+    const prev = rpcHints.get(swapId) || {};
+    const next = { ...prev };
+    const hasSolKey =
+      Object.prototype.hasOwnProperty.call(hint, "solRpc") ||
+      Object.prototype.hasOwnProperty.call(hint, "solRpc2");
+    if (hasSolKey) {
+      const sol = normalizeRpcScalarPair(hint.solRpc, hint.solRpc2);
+      if (sol.hasAny) {
+        next.solRpc = sol.rpc;
+        next.solRpc2 = sol.rpc2;
+      }
+    }
+    const hasNoidKey =
+      Object.prototype.hasOwnProperty.call(hint, "noidRpc") ||
+      Object.prototype.hasOwnProperty.call(hint, "noidRpc2");
+    if (hasNoidKey) {
+      const noid = normalizeRpcScalarPair(hint.noidRpc, hint.noidRpc2);
+      if (noid.hasAny) {
+        next.noidRpc = noid.rpc;
+        next.noidRpc2 = noid.rpc2;
+      }
+    }
+    if (hint.noidRpc2IsRemote !== undefined) next.noidRpc2IsRemote = Boolean(hint.noidRpc2IsRemote);
+    if (hint.solRpc2IsRemote !== undefined) next.solRpc2IsRemote = Boolean(hint.solRpc2IsRemote);
+    if (hint.allowSingleRpc !== undefined) next.allowSingleRpc = Boolean(hint.allowSingleRpc);
+    if (hint.allowPlainHttp !== undefined) next.allowPlainHttp = Boolean(hint.allowPlainHttp);
+    rpcHints.set(swapId, next);
+  };
+
+  const onSolRpcHint = (profile, params) => {
+    if (typeof profile !== "string" || !profile || !params || typeof params !== "object") return;
+    const mainnet = profile === "sol-mainnet";
+    const prev = profileRpcHints.get(profile) || {};
+    const next = { ...prev };
+    const sol = normalizeRpcScalarPair(params.solRpc, params.solRpc2);
+    if (sol.hasAny) {
+      next.solRpc = sol.rpc;
+      next.solRpc2 = sol.rpc2;
+    }
+    const noid = normalizeRpcScalarPair(params.noidRpc, params.noidRpc2);
+    if (noid.hasAny) {
+      next.noidRpc = noid.rpc;
+      next.noidRpc2 = noid.rpc2;
+    }
+    if (params.noidRpc2IsRemote !== undefined) next.noidRpc2IsRemote = Boolean(params.noidRpc2IsRemote);
+    if (params.solRpc2IsRemote !== undefined) next.solRpc2IsRemote = Boolean(params.solRpc2IsRemote);
+    if (!mainnet && params.allowSingleRpc !== undefined) next.allowSingleRpc = Boolean(params.allowSingleRpc);
+    if (!mainnet && params.allowPlainHttp !== undefined) next.allowPlainHttp = Boolean(params.allowPlainHttp);
+    profileRpcHints.set(profile, next);
+  };
+
+  const getRpcConfig = (swap) => {
+    if (solDeps && typeof solDeps.getRpcConfig === "function") {
+      const custom = solDeps.getRpcConfig(swap);
+      if (!custom || typeof custom !== "object") return custom;
+      const solN = normalizeRpcScalarPair(custom.solRpc, custom.solRpc2);
+      const noidN = normalizeRpcScalarPair(custom.noidRpc, custom.noidRpc2);
+      return {
+        ...custom,
+        solRpc: solN.rpc,
+        solRpc2: solN.rpc2,
+        noidRpc: noidN.rpc,
+        noidRpc2: noidN.rpc2,
+      };
+    }
+    if (!swap || typeof swap !== "object") return null;
+    const mainnet = swap.profile === "sol-mainnet";
+    const devnet = swap.profile === "sol-devnet";
+    const hint = rpcHints.get(swap.id) || null;
+    const profHint = profileRpcHints.get(swap.profile) || null;
+    const ps = readProgramSettings();
+
+    const defaultSolRpc = mainnet
+      ? solOps.SOL_MAINNET_DEFAULT_RPCS[0]
+      : devnet
+        ? SOL_DEVNET_DEFAULT_RPCS[0]
+        : null;
+    const defaultSolRpc2 = mainnet
+      ? solOps.SOL_MAINNET_DEFAULT_RPCS[1]
+      : devnet
+        ? SOL_DEVNET_DEFAULT_RPCS[1]
+        : null;
+
+    const hintSol = hint ? normalizeRpcScalarPair(hint.solRpc, hint.solRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const profSol = profHint ? normalizeRpcScalarPair(profHint.solRpc, profHint.solRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    let solRpc;
+    let solRpc2;
+    if (hintSol.hasAny) {
+      solRpc = hintSol.rpc;
+      solRpc2 = hintSol.rpc2;
+    } else if (profSol.hasAny) {
+      solRpc = profSol.rpc;
+      solRpc2 = profSol.rpc2;
+    } else {
+      solRpc = defaultSolRpc;
+      solRpc2 = defaultSolRpc2;
+    }
+
+    const hintNoid = hint ? normalizeRpcScalarPair(hint.noidRpc, hint.noidRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const profNoid = profHint ? normalizeRpcScalarPair(profHint.noidRpc, profHint.noidRpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const psNoid = ps ? normalizeRpcScalarPair(ps.noid_rpc, ps.noid_rpc2) : { hasAny: false, rpc: null, rpc2: null };
+    let noidRpc;
+    let noidRpc2;
+    if (hintNoid.hasAny) {
+      noidRpc = hintNoid.rpc;
+      noidRpc2 = hintNoid.rpc2;
+    } else if (profNoid.hasAny) {
+      noidRpc = profNoid.rpc;
+      noidRpc2 = profNoid.rpc2;
+    } else {
+      noidRpc = psNoid.rpc;
+      noidRpc2 = psNoid.rpc2;
+    }
+
+    const noidRpc2IsRemote =
+      hint && hint.noidRpc2IsRemote !== undefined
+        ? Boolean(hint.noidRpc2IsRemote)
+        : profHint && profHint.noidRpc2IsRemote !== undefined
+          ? Boolean(profHint.noidRpc2IsRemote)
+          : Boolean(ps && ps.noid_rpc2_remote);
+    const solRpc2IsRemote =
+      hint && hint.solRpc2IsRemote !== undefined
+        ? Boolean(hint.solRpc2IsRemote)
+        : Boolean(profHint && profHint.solRpc2IsRemote);
+    const allowSingleRpc = mainnet
+      ? false
+      : Boolean((hint && hint.allowSingleRpc) ?? (profHint && profHint.allowSingleRpc) ?? false);
+    const allowPlainHttp = mainnet
+      ? false
+      : Boolean((hint && hint.allowPlainHttp) ?? (profHint && profHint.allowPlainHttp) ?? false);
+
+    return {
+      solRpc,
+      solRpc2,
+      noidRpc,
+      noidRpc2,
+      noidRpc2IsRemote,
+      solRpc2IsRemote,
+      allowSingleRpc,
+      allowPlainHttp,
+      mainnetBlocked: Boolean(swap.mainnetBlocked),
+      noidWalletConfigured: Boolean(solDeps && solDeps.walletPath),
+    };
+  };
+
+  const autopilot = createSolAutopilot({
+    solDir: solDeps.solDir,
+    liveJsPath: solDeps.liveJsPath,
+    fs: solDeps.fs,
+    now,
+    intervalMs: intervalMs !== undefined ? intervalMs : solDeps.solAutopilotIntervalMs,
+    tickCooldownMs: tickCooldownMs !== undefined ? tickCooldownMs : solDeps.solAutopilotTickCooldownMs,
+    listSwaps: () => {
+      try {
+        return solOpsInst.listSolSwaps().swaps;
+      } catch (e) {
+        if (e && e.status === 404) return [];
+        throw e;
+      }
+    },
+    readSwap: (id) => solOpsInst.getSwap(id),
+    getRpcConfig,
+    runTick: (swap, rpcCfg, extra = {}) => {
+      const closedBy = (extra && extra.closedBy) || (rpcCfg && rpcCfg.closedBy) || undefined;
+      return solOpsInst.runSolTick({
+        id: swap.id,
+        write: true,
+        noidRpc: rpcCfg.noidRpc,
+        noidRpc2: rpcCfg.noidRpc2,
+        noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+        solRpc: rpcCfg.solRpc,
+        solRpc2: rpcCfg.solRpc2,
+        solRpc2IsRemote: rpcCfg.solRpc2IsRemote,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+        ...(closedBy ? { closedBy } : {}),
+      });
+    },
+    runSelftest: (swap, rpcCfg) =>
+      solOpsInst.runSolSelftest({
+        id: swap.id,
+        noidRpc: rpcCfg.noidRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      }),
+    runDepositPlan: async (swap, rpcCfg) => {
+      const r = await solOpsInst.runSolDepositPlan({
+        id: swap.id,
+        solRpc: rpcCfg.solRpc,
+        solRpc2: rpcCfg.solRpc2,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      });
+      if (!r || r.ok !== true) {
+        throw new Error((r && r.error) || "Solana deposit-plan failed");
+      }
+      return r.plan;
+    },
+    runNoidBalance: async (swap, rpcCfg) => {
+      const r = await solOpsInst.runSolNoidWalletBalance({
+        id: swap.id,
+        noidRpc: rpcCfg.noidRpc,
+        noidRpc2: rpcCfg.noidRpc2,
+        noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      });
+      if (!r || r.ok !== true) {
+        throw new Error((r && r.error) || "Parano1d swap wallet balance failed");
+      }
+      return r.balance;
+    },
+    runAction: (swap, action, rpcCfg, extra = {}) => {
+      const send = extra.send === true;
+      const confirmKind = action === "claim_noid" && swap && swap.role === "alice" ? "refund_noid" : action;
+      const typedConfirm =
+        extra.typedConfirm !== undefined && extra.typedConfirm !== null
+          ? extra.typedConfirm
+          : send
+            ? solOps.expectedConfirmText(swap, confirmKind)
+            : undefined;
+      const noidCommon = {
+        id: swap.id,
+        send,
+        typedConfirm,
+        noidRpc: rpcCfg.noidRpc,
+        noidRpc2: rpcCfg.noidRpc2,
+        noidRpc2IsRemote: rpcCfg.noidRpc2IsRemote,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      };
+      if (action === "claim_noid") {
+        return solOpsInst.runSolClaimNoid(noidCommon);
+      }
+      if (action === "fund_noid") {
+        return solOpsInst.runSolFundNoid(noidCommon);
+      }
+      if (action === "refund_noid") {
+        return solOpsInst.runSolRecoverNoid(noidCommon);
+      }
+      if (action === "sweep_noid") {
+        return solOpsInst.runSolSweepNoid(noidCommon);
+      }
+      return solOpsInst.runSolHtlcAction({
+        id: swap.id,
+        action,
+        send,
+        typedConfirm,
+        rpc: rpcCfg.solRpc,
+        rpc2: rpcCfg.solRpc2,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      });
+    },
+    runSweep: (swap, asset, to, rpcCfg, extra = {}) =>
+      solOpsInst.runSolSweep({
+        id: swap.id,
+        asset,
+        to,
+        send: extra.send === true,
+        typedConfirm: extra.typedConfirm,
+        closeAta: extra.closeAta,
+        rpc: rpcCfg.solRpc,
+        rpc2: rpcCfg.solRpc2,
+        allowSingleRpc: rpcCfg.allowSingleRpc,
+        allowPlainHttp: rpcCfg.allowPlainHttp,
+      }),
+    readHandover:
+      typeof solDeps.readHandover === "function"
+        ? solDeps.readHandover
+        : (_swap, id) => readSolHandoverRaw(solDeps.solDir, id, solDeps.fs),
+    readBundleDigest:
+      typeof solDeps.readBundleDigest === "function"
+        ? solDeps.readBundleDigest
+        : async (_swap, id) => {
+            const r = await solOpsInst.runSolBundleDigest({ id });
+            return r && typeof r.bundle_digest === "string" ? r.bundle_digest : null;
+          },
+    notify: program && typeof program.notify === "function" ? (kind, swapId) => program.notify(kind, swapId) : () => {},
+  });
+
+  return { autopilot, setSolRpcConfig, onSolRpcHint };
+}
+
+function ethRunAlreadyOnComputer(program, swapSet, runId, fsMod = fs) {
+  if (typeof runId !== "string" || !SWAP_ID_RE.test(runId)) return false;
+  if (swapSet && swapSet.restorer && typeof swapSet.restorer.alreadyOnComputer === "function") {
+    if (swapSet.restorer.alreadyOnComputer(runId)) return true;
+  }
+  if (swapSet && typeof swapSet.get === "function" && swapSet.get(runId)) return true;
+  if (program && typeof program.runsDir === "string" && program.runsDir) {
+    for (const p of [path.join(program.runsDir, runId), path.join(program.runsDir, ".ended", runId)]) {
+      try {
+        fsMod.lstatSync(p);
+        return true;
+      } catch (e) {
+        if (!e || e.code !== "ENOENT") return true;
+      }
+    }
+  }
+  return false;
+}
+
+function validateEthBackupParsed(parsed, nodeOverrides) {
+  const runEnt = Array.isArray(parsed && parsed.files) ? parsed.files.find((f) => f && f.path === "run.json") : null;
+  if (!runEnt || !Buffer.isBuffer(runEnt.bytes)) {
+    throw Object.assign(new Error("This file is damaged. Try another copy."), { code: "damaged" });
+  }
+  let runObj;
+  try {
+    runObj = runsettings.parse(runEnt.bytes.toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("This file is damaged. Try another copy."), { code: "damaged" });
+  }
+  if (runObj.board || runObj.handover) {
+    throw Object.assign(new Error("Board swaps cannot be restored in this version."), { code: "unsupported" });
+  }
+  const ov = applyNodeOverrides(runObj, nodeOverrides);
+  if (!ov.ok) {
+    throw Object.assign(new Error(ov.why), { code: "invalid_node" });
+  }
+  if (typeof runsettings.validate === "function") {
+    const probs = runsettings.validate(ov.runObj);
+    if (!Array.isArray(probs) || probs.length) {
+      throw Object.assign(new Error("This backup's settings are not valid for this program."), { code: "invalid_settings" });
+    }
+  }
+}
+
+function precheckSolRestoreTarget({ parsed, solDir, solOffersDir, fsMod = fs }) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Object.assign(new Error("Parsed backup payload is required."), { code: "invalid_backup" });
+  }
+  const kind = parsed.kind;
+  if (kind !== solBackup.SOL_SWAP_KIND && kind !== solBackup.SOL_OFFER_KIND) {
+    throw Object.assign(new Error("Backup is not a Solana swap or offer backup."), { code: "invalid_kind" });
+  }
+  const swapName = parsed.swap_name;
+  let expectedRunId;
+  try {
+    expectedRunId = solBackup.solBackupRunId(swapName);
+  } catch {
+    throw Object.assign(new Error("Backup has invalid swap_name."), { code: "invalid_backup" });
+  }
+  if (typeof parsed.run_id !== "string" || expectedRunId !== parsed.run_id) {
+    throw Object.assign(new Error("Backup run_id does not match swap_name."), { code: "run_id_mismatch" });
+  }
+  if (!Array.isArray(parsed.files) || parsed.files.length === 0) {
+    throw Object.assign(new Error("Backup contains no files."), { code: "invalid_backup" });
+  }
+  const offerAllowed = new Set(solBackup.SOL_OFFER_CANDIDATE_FILES || ["offer.json", "sol-key.json", "offer-post.json"]);
+  const swapSuffixes = solBackup.SOL_SWAP_CANDIDATE_SUFFIXES || [".sol.json", ".sol.json.solkey.json", ".bundle.json"];
+  const seen = new Set();
+  for (const ent of parsed.files) {
+    const name = ent && ent.path;
+    if (
+      typeof name !== "string" ||
+      !name ||
+      name.includes("/") ||
+      name.includes("\\") ||
+      name.includes("\0") ||
+      name.includes("..") ||
+      /^[A-Za-z]:/.test(name) ||
+      path.basename(name) !== name
+    ) {
+      throw Object.assign(new Error("Backup contains a disallowed file path."), { code: "disallowed_path" });
+    }
+    const allowed =
+      kind === solBackup.SOL_SWAP_KIND
+        ? swapSuffixes.some((s) => name === `${swapName}${s}`)
+        : offerAllowed.has(name);
+    if (!allowed) {
+      throw Object.assign(new Error("Backup contains a disallowed file path."), { code: "disallowed_path" });
+    }
+    if (seen.has(name)) {
+      throw Object.assign(new Error(`Backup contains duplicate file entry: ${name}.`), { code: "invalid_backup" });
+    }
+    seen.add(name);
+  }
+
+  const inspectExistingPlainDir = (dirPath, label) => {
+    if (typeof dirPath !== "string" || dirPath.trim() === "" || dirPath.includes("\0")) {
+      throw Object.assign(new Error(`${label} is required.`), { code: "invalid_target" });
+    }
+    const resolved = path.resolve(dirPath);
+    let st = null;
+    try {
+      st = fsMod.lstatSync(resolved);
+    } catch (e) {
+      if (e && e.code === "ENOENT") return null;
+      throw Object.assign(new Error(`Unable to inspect ${label}.`), { code: "io_error" });
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw Object.assign(new Error("Refusing symlink or non-directory restore target."), { code: "symlink_refused" });
+    }
+    return fsMod.realpathSync(resolved);
+  };
+
+  // Validate solDir symlink safety for both swap and offer restores (offer restore also writes sol/vault-check.json).
+  const realSolDir = solDir ? inspectExistingPlainDir(solDir, "solDir") : null;
+
+  let realTargetDir = null;
+  if (kind === solBackup.SOL_SWAP_KIND) {
+    if (typeof solDir !== "string" || solDir.trim() === "" || solDir.includes("\0")) {
+      throw Object.assign(new Error("Target directory path is required."), { code: "invalid_target" });
+    }
+    realTargetDir = realSolDir;
+  } else {
+    if (typeof parsed.offer_id !== "string" || !SWAP_ID_RE.test(parsed.offer_id)) {
+      throw Object.assign(new Error("Offer backup has invalid offer_id."), { code: "invalid_backup" });
+    }
+    if (swapName !== `offer-${parsed.offer_id.slice(0, 12)}`) {
+      throw Object.assign(new Error("Offer backup swap_name does not match offer_id."), { code: "run_id_mismatch" });
+    }
+    const realRoot = inspectExistingPlainDir(solOffersDir, "solOffersDir");
+    if (realRoot) {
+      const offerDirPath = path.join(realRoot, parsed.offer_id);
+      if (path.dirname(offerDirPath) !== realRoot) {
+        throw Object.assign(new Error("Offer restore path escapes target directory."), { code: "invalid_target" });
+      }
+      const realOfferDir = inspectExistingPlainDir(offerDirPath, "offerDir");
+      if (realOfferDir) {
+        if (path.dirname(realOfferDir) !== realRoot) {
+          throw Object.assign(new Error("Resolved offer directory escapes target directory."), { code: "symlink_refused" });
+        }
+        realTargetDir = realOfferDir;
+      }
+    }
+  }
+
+  if (realTargetDir) {
+    for (const ent of parsed.files) {
+      const dst = path.join(realTargetDir, ent.path);
+      if (path.dirname(dst) !== realTargetDir) {
+        throw Object.assign(new Error(`Restore path escapes target directory: ${ent.path}.`), { code: "disallowed_path" });
+      }
+      let st = null;
+      try {
+        st = fsMod.lstatSync(dst);
+      } catch (e) {
+        if (!e || e.code !== "ENOENT") {
+          throw Object.assign(new Error(`Cannot inspect destination file: ${ent.path}.`), { code: "io_error" });
+        }
+      }
+      if (st !== null) {
+        throw Object.assign(
+          new Error(
+            st.isSymbolicLink()
+              ? `Refusing to overwrite symlink at ${ent.path}.`
+              : `Refusing to overwrite existing file: ${ent.path}.`
+          ),
+          { code: "already_exists" }
+        );
+      }
+    }
+  }
+}
+
+function verifySolVaultCheckFile(checkPath, expectedCheck, fsMod = fs) {
+  let lst;
+  try {
+    lst = fsMod.lstatSync(checkPath);
+  } catch (e) {
+    if (e && e.code === "ENOENT") return { exists: false };
+    throw Object.assign(new Error("Solana folder vault-check.json cannot be inspected."), { code: "vault_check_mismatch" });
+  }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 1 || lst.size > 4096) {
+    throw Object.assign(new Error("Solana folder vault-check.json failed safety checks."), { code: "vault_check_mismatch" });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fsMod.readFileSync(checkPath, "utf8"));
+  } catch {
+    throw Object.assign(new Error("Solana folder vault-check.json is damaged or unreadable."), { code: "vault_check_mismatch" });
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    parsed.v !== 1 ||
+    Object.keys(parsed).length !== 2 ||
+    typeof parsed.check !== "string" ||
+    parsed.check !== expectedCheck
+  ) {
+    throw Object.assign(new Error("Solana folder vault-check.json does not match the active vault key."), {
+      code: "vault_check_mismatch",
+    });
+  }
+  return { exists: true };
+}
+
+function ensureSolVaultCheck({ solDir, keyCheck, makeOwnerOnlyDir, fsMod = fs }) {
+  if (!solDir || typeof solDir !== "string" || !keyCheck || !/^[0-9a-f]{16}$/.test(keyCheck)) return;
+  const resolved = path.resolve(solDir);
+  let st = null;
+  try {
+    st = fsMod.lstatSync(resolved);
+  } catch (e) {
+    if (!e || e.code !== "ENOENT") {
+      throw Object.assign(new Error("Unable to inspect Solana directory for vault-check.json."), { code: "io_error" });
+    }
+  }
+  if (st === null) {
+    if (typeof makeOwnerOnlyDir === "function") makeOwnerOnlyDir(resolved);
+    else fsMod.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    st = fsMod.lstatSync(resolved);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw Object.assign(new Error("Refusing symlink or non-directory Solana folder."), { code: "symlink_refused" });
+  }
+  const realSolDir = fsMod.realpathSync(resolved);
+  const checkPath = path.join(realSolDir, "vault-check.json");
+  try {
+    fsMod.writeFileSync(checkPath, JSON.stringify({ v: 1, check: keyCheck }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  } catch (e) {
+    if (!e || e.code !== "EEXIST") throw e;
+    verifySolVaultCheckFile(checkPath, keyCheck, fsMod);
+  }
+}
+
+async function unifiedRestoreBackup({ program, swapSet, solDeps, solOffers, nodeOverrides, handoffBox }) {
+  if (handoffBox && handoffBox.inFlight === true) {
+    return { ok: false, status: 409, code: "restore_busy", error: "A backup restore is already in progress." };
+  }
+  if (handoffBox) handoffBox.inFlight = true;
+  try {
+    if (
+      !program ||
+      typeof program.inspectBackupFile !== "function" ||
+      typeof program.openBackupFile !== "function" ||
+      typeof program.chooseBackupFile !== "function"
+    ) {
+      return await swapSet.restoreBackup({ nodeOverrides });
+    }
+
+    const chosen = await program.chooseBackupFile();
+    if (!chosen) {
+      return { ok: false, status: 200, code: "cancelled", error: "cancelled" };
+    }
+
+    let outer;
+    try {
+      outer = program.inspectBackupFile(chosen);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 422,
+        code: (e && e.code) || "damaged",
+        error: (e && e.message) || "This file is damaged. Try another copy.",
+      };
+    }
+
+    if (outer && typeof outer.runId === "string" && ethRunAlreadyOnComputer(program, swapSet, outer.runId)) {
+      return { ok: false, status: 409, code: "already_here", error: "This swap is already on this computer." };
+    }
+
+    const fsMod = (solDeps && solDeps.fs) || fs;
+    const effectiveSolDir =
+      (solDeps && solDeps.solDir) ||
+      (program && typeof program.dataDir === "string" && program.dataDir ? path.join(program.dataDir, "sol") : null);
+    const effectiveSolOffersDir = solOffers ? solOffers.root : null;
+
+    let opened;
+    try {
+      opened = await program.openBackupFile(chosen, {
+        deferAdopt: true,
+        validateParsed: (parsed) => {
+          try {
+            if (parsed && (parsed.kind === solBackup.SOL_SWAP_KIND || parsed.kind === solBackup.SOL_OFFER_KIND)) {
+              if (solDeps && solDeps.readOnly === true) {
+                throw Object.assign(new Error("the actions mode is off (read-only)"), { code: "read_only" });
+              }
+              precheckSolRestoreTarget({
+                parsed,
+                solDir: effectiveSolDir,
+                solOffersDir: effectiveSolOffersDir,
+                fsMod,
+              });
+            } else {
+              validateEthBackupParsed(parsed, nodeOverrides);
+            }
+          } catch (valErr) {
+            solBackup.zeroParsedBackup(parsed);
+            throw valErr;
+          }
+        },
+      });
+    } catch (e) {
+      const code = (e && e.code) || "open_failed";
+      const status =
+        code === "cancelled"
+          ? 200
+          : code === "read_only"
+            ? 403
+            : code === "other-install" || code === "already_exists" || code === "already_here" || code === "vault_check_mismatch"
+              ? 409
+              : code === "io_error"
+                ? 500
+                : 422;
+      return { ok: false, status, code, error: (e && e.message) || "This backup could not be opened." };
+    }
+
+    const parsed = opened && opened.parsed;
+    const pendingAdopt = (opened && opened.pendingAdopt) || null;
+
+    if (parsed && (parsed.kind === solBackup.SOL_SWAP_KIND || parsed.kind === solBackup.SOL_OFFER_KIND)) {
+      let adopted = opened.adopted === true;
+      let res = null;
+      let offerDirExistedBefore = false;
+      const rollbackWrittenFiles = () => {
+        if (!res || !res.ok || !Array.isArray(res.files)) return;
+        try {
+          const targetDir =
+            res.kind === solBackup.SOL_SWAP_KIND
+              ? effectiveSolDir
+              : effectiveSolOffersDir && res.offer_id
+                ? path.join(effectiveSolOffersDir, res.offer_id)
+                : null;
+          if (!targetDir) return;
+          for (const rel of res.files) {
+            try {
+              fsMod.unlinkSync(path.join(targetDir, rel));
+            } catch {
+              /* best-effort rollback */
+            }
+          }
+          if (res.kind === solBackup.SOL_OFFER_KIND && !offerDirExistedBefore) {
+            try {
+              fsMod.rmdirSync(targetDir);
+            } catch {
+              /* ignore if non-empty */
+            }
+          }
+        } catch {
+          /* best-effort rollback */
+        }
+      };
+
+      try {
+        if (solDeps && solDeps.readOnly === true) {
+          return { ok: false, status: 403, code: "read_only", error: "the actions mode is off (read-only)" };
+        }
+        const readVaultKeyCheck = () => {
+          if (!program.vault || typeof program.vault.keyCheck !== "function") return null;
+          try {
+            return program.vault.keyCheck();
+          } catch {
+            return null;
+          }
+        };
+        // Read pendingAdopt.keyCheck() BEFORE commit() (commit() zeroes & invalidates pendingAdopt).
+        const adoptedCheck =
+          pendingAdopt && typeof pendingAdopt.keyCheck === "function" ? pendingAdopt.keyCheck() : null;
+        const expectedCheck = adoptedCheck || readVaultKeyCheck();
+
+        // Pre-check any existing sol/vault-check.json matches before touching disk or committing adoption.
+        if (expectedCheck && /^[0-9a-f]{16}$/.test(expectedCheck) && effectiveSolDir) {
+          let solDirSt = null;
+          try {
+            solDirSt = fsMod.lstatSync(path.resolve(effectiveSolDir));
+          } catch (e) {
+            if (!e || e.code !== "ENOENT") {
+              throw Object.assign(new Error("Unable to inspect Solana directory."), { code: "io_error" });
+            }
+          }
+          if (solDirSt) {
+            if (solDirSt.isSymbolicLink() || !solDirSt.isDirectory()) {
+              throw Object.assign(new Error("Refusing symlink or non-directory Solana folder."), { code: "symlink_refused" });
+            }
+            verifySolVaultCheckFile(path.join(fsMod.realpathSync(path.resolve(effectiveSolDir)), "vault-check.json"), expectedCheck, fsMod);
+          }
+        }
+
+        // Pre-check none of the Solana restore target files exist before writing or committing.
+        precheckSolRestoreTarget({
+          parsed,
+          solDir: effectiveSolDir,
+          solOffersDir: effectiveSolOffersDir,
+          fsMod,
+        });
+
+        if (parsed.kind === solBackup.SOL_OFFER_KIND && effectiveSolOffersDir && parsed.offer_id) {
+          try {
+            fsMod.lstatSync(path.join(path.resolve(effectiveSolOffersDir), parsed.offer_id));
+            offerDirExistedBefore = true;
+          } catch {
+            offerDirExistedBefore = false;
+          }
+        }
+
+        const makeOwnerOnlyDir =
+          typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : undefined;
+        res = solBackup.restoreSolBackup({
+          parsed,
+          solDir: effectiveSolDir,
+          solOffersDir: effectiveSolOffersDir,
+          makeOwnerOnlyDir,
+          fs: fsMod,
+        });
+        if (!res || res.ok !== true) {
+          const code = (res && res.code) || "restore_failed";
+          const status = code === "already_exists" ? 409 : code === "io_error" ? 500 : 422;
+          return {
+            ok: false,
+            status,
+            code,
+            error: (res && res.error) || "Solana backup could not be restored.",
+          };
+        }
+
+        if (pendingAdopt && typeof pendingAdopt.commit === "function") {
+          try {
+            await pendingAdopt.commit();
+            adopted = true;
+          } catch (commitErr) {
+            rollbackWrittenFiles();
+            throw commitErr;
+          }
+        }
+
+        const finalKeyCheck = adoptedCheck || readVaultKeyCheck();
+        if (finalKeyCheck && /^[0-9a-f]{16}$/.test(finalKeyCheck) && effectiveSolDir) {
+          try {
+            ensureSolVaultCheck({
+              solDir: effectiveSolDir,
+              keyCheck: finalKeyCheck,
+              makeOwnerOnlyDir,
+              fsMod,
+            });
+          } catch (vcErr) {
+            rollbackWrittenFiles();
+            throw vcErr;
+          }
+        }
+
+        if (swapSet && typeof swapSet.emitStake === "function") {
+          try {
+            swapSet.emitStake();
+          } catch {
+            /* ignore */
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          swap: res.kind === solBackup.SOL_SWAP_KIND ? `sol:${res.swap_name}` : null,
+          kind: res.kind,
+          swap_name: res.swap_name,
+          offer_id: res.offer_id,
+          files: res.files,
+          restored: true,
+          adopted,
+        };
+      } catch (e) {
+        const code = (e && e.code) || "restore_failed";
+        const status =
+          code === "other-install" || code === "already_exists" || code === "vault_check_mismatch"
+            ? 409
+            : code === "io_error"
+              ? 500
+              : 422;
+        return { ok: false, status, code, error: (e && e.message) || "Solana backup could not be restored." };
+      } finally {
+        if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+          try {
+            pendingAdopt.discard();
+          } catch {
+            /* ignore */
+          }
+        }
+        solBackup.zeroParsedBackup(parsed);
+      }
+    }
+
+    // Standard ETH swap backup: hand off cleanly to SwapSet / restore.js without prompting twice.
+    if (handoffBox) {
+      handoffBox.current = { filePath: chosen, opened };
+      try {
+        return await swapSet.restoreBackup({ filePath: chosen, nodeOverrides });
+      } finally {
+        if (handoffBox.current && handoffBox.current.opened === opened) {
+          handoffBox.current = null;
+          if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+            try {
+              pendingAdopt.discard();
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        solBackup.zeroParsedBackup(parsed);
+      }
+    }
+
+    if (pendingAdopt && typeof pendingAdopt.discard === "function") {
+      try {
+        pendingAdopt.discard();
+      } catch {
+        /* ignore */
+      }
+    }
+    solBackup.zeroParsedBackup(parsed);
+    return await swapSet.restoreBackup({ filePath: chosen, nodeOverrides });
+  } finally {
+    if (handoffBox) handoffBox.inFlight = false;
+  }
+}
+
+// ---- "Post an offer" for Solana (lib/soloffer.js): prepare (the program builds the code from the person's fields), preview, post and status, each naming the offer by its id and never carrying a code
+
+const SOL_OFFER_POSTS = new Set(["/api/sol/offer/prepare", "/api/sol/offer/preview", "/api/sol/offer/post", "/api/sol/offer/status", "/api/sol/offer/sweep", "/api/sol/offer/backup"]);
+const SOL_OFFER_KEYS = {
+  "/api/sol/offer/prepare": ["asset", "noid_amount", "amount", "bob_noid"],
+  "/api/sol/offer/preview": ["offer", "note", "mark_taken"],
+  "/api/sol/offer/post": ["offer", "note", "mark_taken", "digest", "enable_handover"],
+  "/api/sol/offer/status": ["offer", "status", "withdraw", "d"],
+  "/api/sol/offer/sweep": ["offer", "to", "asset", "send", "typed_confirm", "rpc", "rpc2", "priority_fee", "max_priority_fee"],
+  "/api/sol/offer/backup": ["offer"],
+};
+
+/** POST /api/sol/offer/prepare | preview | post | status | sweep | backup. Only the keys of each route are taken; a new offer or a new post waits for the program's pause notice, a withdrawal, rescue sweep, or backup never does. */
+async function solOfferRoute(solOffers, solDeps, p, body, program, handoverCtx = null) {
+  const refuse = (status, error, extra) => ({ status, body: extra ? { error, ...extra } : { error } });
+  try {
+    if (!solOffers) return refuse(409, "Offers are not available here.");
+    const allowed = SOL_OFFER_KEYS[p];
+    for (const k of Object.getOwnPropertyNames(body)) if (!allowed.includes(k)) return refuse(400, `unknown field "${String(k).replace(/[^\x20-\x7e]/g, "?").slice(0, 40)}"`);
+    const pause = async () => {
+      if (solDeps && typeof solDeps.beforeEncode === "function") await solDeps.beforeEncode();
+    };
+    if (p === "/api/sol/offer/prepare") {
+      await pause();
+      return { status: 200, body: { ok: true, offer: await solOffers.prepare({ ...body }) } };
+    }
+    if (typeof body.offer !== "string") return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
+    if (p === "/api/sol/offer/backup") {
+      if (solDeps && solDeps.readOnly === true) {
+        return refuse(403, "the actions mode is off (read-only)");
+      }
+      if (!SWAP_ID_RE.test(body.offer)) {
+        return refuse(400, "offer must be an offer id: 32 lower-case hexadecimal characters");
+      }
+      if (solDeps && typeof solDeps.checkFolderGuard === "function") {
+        try {
+          await solDeps.checkFolderGuard(solOffers.root, { offerId: body.offer, action: "backup" });
+        } catch (e) {
+          return {
+            status: (e && e.status) || 409,
+            body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "Folder guard check failed.") },
+          };
+        }
+      }
+      solOffers.keyFor(body.offer);
+      let built;
+      try {
+        built = solBackup.buildSolOfferBackupPayload({
+          solOffersDir: solOffers.root,
+          offerId: body.offer,
+          version: cleanBackupVersion(program && program.version),
+        });
+      } catch (e) {
+        const msg = (e && e.message) || "Unable to build Solana offer backup.";
+        const st = /not found|does not exist/i.test(msg) ? 404 : /32 lower-case/i.test(msg) ? 400 : 409;
+        return { status: st, body: { ok: false, error: solOps.scrubUrlCreds(msg) } };
+      }
+      return sealAndSaveSolBackup(program, built);
+    }
+    if (p === "/api/sol/offer/sweep") {
+      if (solDeps && solDeps.readOnly === true && body.send === true) {
+        return refuse(403, "the actions mode is off (read-only)");
+      }
+      if (typeof body.to !== "string" || !body.to.trim()) return refuse(400, "to must be a destination Solana address");
+      if (body.asset !== undefined && typeof body.asset !== "string") return refuse(400, "asset must be a string");
+      if (body.send !== undefined && typeof body.send !== "boolean") return refuse(400, "send is true or false");
+      if (body.typed_confirm !== undefined && typeof body.typed_confirm !== "string") return refuse(400, "typed_confirm must be a string");
+      if (body.rpc !== undefined && typeof body.rpc !== "string") return refuse(400, "rpc must be a string");
+      if (body.rpc2 !== undefined && typeof body.rpc2 !== "string") return refuse(400, "rpc2 must be a string");
+      const optUintField = (v, name) => {
+        if (v === undefined || v === null) return undefined;
+        if (typeof v === "number") {
+          if (!Number.isSafeInteger(v) || v < 0) throw Object.assign(new Error(`${name} must be a non-negative integer`), { status: 400 });
+          return String(v);
+        }
+        if (typeof v === "string" && /^(?:0|[1-9][0-9]{0,29})$/.test(v.trim())) return v.trim();
+        throw Object.assign(new Error(`${name} must be a non-negative integer`), { status: 400 });
+      };
+      const priorityFee = optUintField(body.priority_fee, "priority_fee");
+      const maxPriorityFee = optUintField(body.max_priority_fee, "max_priority_fee");
+      const asset = typeof body.asset === "string" && body.asset.trim() ? body.asset.trim().toLowerCase() : "sol";
+      if (asset !== "sol" && asset !== "usdc") return refuse(400, "asset must be sol or usdc");
+      const k = solOffers.keyFor(body.offer);
+      const opsInst =
+        solDeps && solDeps.solOps && typeof solDeps.solOps.runSolKeyFileSweep === "function"
+          ? solDeps.solOps
+          : solOps.createSolOps(solDeps || {});
+      const out = await opsInst.runSolKeyFileSweep({
+        keyFile: k.keyFile,
+        pubkey: k.pubkey,
+        swapId: k.swapId,
+        profile: "sol-mainnet",
+        programId: k.program,
+        asset,
+        to: body.to.trim(),
+        send: body.send === true,
+        typedConfirm: body.typed_confirm,
+        rpc: body.rpc,
+        rpc2: body.rpc2,
+        priorityFee,
+        maxPriorityFee,
+      });
+      return { status: 200, body: { ...out, offer: k.offer } };
+    }
+    if (body.mark_taken !== undefined && typeof body.mark_taken !== "boolean") return refuse(400, "mark_taken is true or false");
+    if (p === "/api/sol/offer/preview") return { status: 200, body: { ok: true, preview: solOffers.preview({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false }) } };
+    if (p === "/api/sol/offer/post") {
+      if (body.enable_handover !== undefined && typeof body.enable_handover !== "boolean") {
+        return refuse(400, "enable_handover is true or false");
+      }
+      await pause();
+      let handoverPub;
+      let offerView = null;
+      if (body.enable_handover === true) {
+        const pv = solOffers.preview({ offer: body.offer, note: body.note, markTaken: body.mark_taken !== false });
+        if (typeof body.digest !== "string" || body.digest !== pv.digest) {
+          return refuse(409, "Review the offer again before posting it.");
+        }
+        if (!handoverCtx || typeof handoverCtx.deriveMakerHandoverPub !== "function") {
+          return refuse(409, "Unlock the vault before enabling automatic encrypted handover.", { code: "VAULT_LOCKED" });
+        }
+        offerView = solOffers.view(body.offer);
+        handoverPub = handoverCtx.deriveMakerHandoverPub(offerView.folder, offerView.posted && offerView.posted.handover_pub);
+      }
+      const v = await solOffers.post({
+        offer: body.offer,
+        note: body.note,
+        markTaken: body.mark_taken !== false,
+        confirm: body.digest,
+        ...(handoverPub ? { handoverPub } : {}),
+      });
+      if (handoverPub && offerView && v && v.offer_id && handoverCtx && typeof handoverCtx.canRegisterMaker === "function" && handoverCtx.canRegisterMaker()) {
+        try {
+          handoverCtx.registerMaker({
+            offerId: v.offer_id,
+            d: v.d,
+            dir: offerView.folder,
+            chainFamily: "sol",
+            bobNoid: offerView.bob_noid,
+            bobSender: offerView.bob_sol,
+            hpub: handoverPub,
+            terms: { solOfferId: offerView.offer, swapName: offerView.swap_name },
+          });
+        } catch {
+          /* maker registration failure must not hide the already-published offer state */
+        }
+      }
+      return { status: 200, body: { ok: true, offer: v } };
+    }
+    const status = ["closed", "taken", "open"].includes(body.status) ? body.status : null;
+    if (!status) return refuse(400, "status must be open (send it again), taken or closed");
+    if (body.withdraw !== undefined && typeof body.withdraw !== "boolean") return refuse(400, "withdraw is true or false");
+    if (status === "open") await pause(); // sending the open note again is a post; withdrawing and "taken" never wait on a notice
+    let beforeView = null;
+    let prevOfferId = null;
+    if (status === "closed" || status === "open") {
+      try {
+        beforeView = solOffers.view(body.offer);
+        prevOfferId = beforeView && beforeView.posted && beforeView.posted.offer_id ? beforeView.posted.offer_id : null;
+      } catch {
+        beforeView = null;
+        prevOfferId = null;
+      }
+    }
+    const v = await solOffers.setStatus({ offer: body.offer, status, withdraw: status === "closed" && body.withdraw === true, d: body.d });
+    if (status === "closed" && prevOfferId && handoverCtx && typeof handoverCtx.unregisterMaker === "function") {
+      handoverCtx.unregisterMaker(prevOfferId);
+    }
+    if (status === "open" && handoverCtx) {
+      if (prevOfferId && prevOfferId !== (v && v.offer_id) && typeof handoverCtx.unregisterMaker === "function") {
+        handoverCtx.unregisterMaker(prevOfferId);
+      }
+      if (
+        v &&
+        v.offer_id &&
+        v.handover_enabled === true &&
+        typeof v.handover_pub === "string" &&
+        isValidHandoverPubHex(v.handover_pub) &&
+        beforeView &&
+        typeof handoverCtx.canRegisterMaker === "function" &&
+        handoverCtx.canRegisterMaker()
+      ) {
+        try {
+          handoverCtx.registerMaker({
+            offerId: v.offer_id,
+            d: v.d,
+            dir: beforeView.folder,
+            chainFamily: "sol",
+            bobNoid: beforeView.bob_noid,
+            bobSender: beforeView.bob_sol,
+            hpub: v.handover_pub,
+            terms: { solOfferId: beforeView.offer, swapName: beforeView.swap_name },
+          });
+        } catch {
+          /* maker re-registration failure must not hide the already-republished offer state */
+        }
+      }
+    }
+    return { status: 200, body: { ok: true, offer: v } };
+  } catch (e) {
+    if (e instanceof offerpost.OfferPostError) return refuse(e.status, e.message);
+    if (e && ((Number.isInteger(e.status) && ((e.status >= 400 && e.status < 500) || e.status === 504)) || e.maybeSent === true)) {
+      const status = Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+      const msg = solOps.scrubUrlCreds((e && e.message) || "Solana offer request failed");
+      const extra = {};
+      if (typeof e.code === "string") extra.code = e.code;
+      if (typeof e.expectedConfirm === "string") extra.expectedConfirm = e.expectedConfirm;
+      if (typeof e.maybeSent === "boolean") extra.maybeSent = e.maybeSent;
+      return refuse(status, msg, Object.keys(extra).length ? extra : null);
+    }
+    return refuse(500, OFFER_WORDS_FAIL);
+  }
+}
+
+function reconcileClosedSolOfferHandovers(solOffers, handoverCtx) {
+  if (!solOffers || !handoverCtx || typeof handoverCtx.unregisterMaker !== "function") return;
+  try {
+    const items = typeof solOffers.list === "function" ? solOffers.list() : [];
+    for (const item of items) {
+      const posted = item && item.posted;
+      if (!posted || typeof posted.offer_id !== "string" || !HANDOVER_HEX64_RE.test(posted.offer_id)) continue;
+      if (posted.status === "closed" || posted.expired === true) {
+        handoverCtx.unregisterMaker(posted.offer_id);
+      }
+    }
+  } catch {
+    /* reconciled on next timer tick */
   }
 }
 
@@ -2296,10 +5845,14 @@ const SOL_STAKE_MUTATING_POSTS = new Set([
   "/api/sol/swaps/selftest",
   "/api/sol/swaps/tick",
   "/api/sol/swaps/action",
+  "/api/sol/swaps/sweep",
+  "/api/sol/swaps/autopilot/arm",
+  "/api/sol/swaps/autopilot/disarm",
+  "/api/sol/swaps/autopilot/clear-needs-you",
 ]);
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
-function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts) {
+function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts, solOffers, handoffBox, handoverCtx) {
   // the practice swap (lib/practice.js): one session in memory; its routes use no program object, no folder, no settings, no step and no network
   const practiceHost = (practiceCtx && practiceCtx.host) || practice.createHost();
   const practiceNow = () => Math.floor((practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now() : Date.now()) / 1000);
@@ -2308,8 +5861,45 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
   const forPage = (body) => programWords(forPaths(body)); // no path of the data or home folder, and the program's words instead of the console's
   const send = (res, status, body, type) => sendWith(CSP_SCHEME, res, status, body !== null && typeof body === "object" && !Buffer.isBuffer(body) ? forPage(body) : body, type); // every answer of program mode carries the scheme's policy, and no path of the data or home folder (the page's own files, a string or a Buffer, are sent as they are)
   const solDeps = solOpts && solOpts.programMode === true && typeof solOpts.ensureSolDir === "function" ? solOpts : createProgramSolDeps(program, solOpts);
-  const solHandler = solRoutes.createSolRoutes({ ...solDeps, authToken: null, send });
+  const solOpsInst = solDeps.solOps || solOps.createSolOps(solDeps);
+  let solAutopilot = solDeps.solAutopilot !== undefined ? solDeps.solAutopilot : null;
+  let setSolRpcConfig = solDeps.setSolRpcConfig || null;
+  let onSolRpcHint = solDeps.onSolRpcHint || null;
+  if (solAutopilot === null && solDeps.solAutopilot !== null && solDeps.solDir) {
+    const apBundle = createServerSolAutopilot({
+      solDeps,
+      solOpsInst,
+      program,
+      now: practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now : undefined,
+    });
+    solAutopilot = apBundle.autopilot;
+    setSolRpcConfig = setSolRpcConfig || apBundle.setSolRpcConfig;
+    onSolRpcHint = onSolRpcHint || apBundle.onSolRpcHint;
+  }
+  const backupSolSwap =
+    typeof solDeps.backupSolSwap === "function"
+      ? solDeps.backupSolSwap
+      : createBackupSolSwapFn({
+          program,
+          solDeps,
+          now: practiceCtx && typeof practiceCtx.now === "function" ? practiceCtx.now : undefined,
+        });
+  const solHandler = solRoutes.createSolRoutes({
+    ...solDeps,
+    solOps: solOpsInst,
+    solAutopilot,
+    setSolRpcConfig,
+    onSolRpcHint,
+    backupSolSwap,
+    readSolHandover:
+      solDeps.readSolHandover ||
+      ((id) => readSolHandoverPill(solDeps.solDir, id, solDeps.fs)),
+    authToken: null,
+    send,
+    offerKeys: solOffers || null,
+  });
   const btcHandler = btcRoutes.createBtcRoutes({ ...createProgramBtcDeps(program, btcOpts), allowReceiptBase64: false, authToken: null, send });
+  const restoreHandoffBox = handoffBox || { current: null, inFlight: false };
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
     if (practice.isPracticeId(id)) {
@@ -2343,7 +5933,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return send(res, 415, { error: "application/json required" });
         let body;
         try {
-          body = parseJsonBody(await readBody(req, PROGRAM_BODY_MAX[p] || 512));
+          const maxBytes = PROGRAM_BODY_MAX[p] || (SWAP_OFFER_POST_RE.test(p) ? 2048 : 512);
+          body = parseJsonBody(await readBody(req, maxBytes));
         } catch (e) {
           return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
         }
@@ -2437,7 +6028,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             return send(res, out.status, out.body);
           }
           if (p === "/api/backup/restore") {
-            const out = await swapSet.restoreBackup({
+            const out = await unifiedRestoreBackup({
+              program,
+              swapSet,
+              solDeps,
+              solOffers,
+              handoffBox: restoreHandoffBox,
               nodeOverrides: body && body.node_overrides && typeof body.node_overrides === "object" ? body.node_overrides : null,
             });
             return send(res, out.status || (out.ok ? 200 : 422), out);
@@ -2448,10 +6044,35 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const out = await recordCloseRoute(swap, body);
             return send(res, out.status, out.body);
           }
+          if (p === "/api/swap/remove") {
+            const swap = swapOf(body.swap, res);
+            if (!swap) return;
+            const out = removeSwapRoute(swapSet, swap, body);
+            return send(res, out.status, out.body);
+          }
           if (p === "/api/offerpost/preview" || p === "/api/offerpost/post" || p === "/api/offerpost/status") {
             const swap = swapOf(body.swap, res);
             if (!swap) return;
-            const out = await offerPostRoute(program, swap, offers, p, body, swapSet);
+            const out = await offerPostRoute(program, swap, offers, p, body, swapSet, handoverCtx);
+            return send(res, out.status, out.body);
+          }
+          const swapOfferMatch = SWAP_OFFER_POST_RE.exec(p);
+          if (swapOfferMatch) {
+            const check = validateStrictHandoverObject(body, SWAP_OFFER_POST_KEYS, "offer post request");
+            if (!check.ok) return send(res, check.status, { error: check.error });
+            let swapId;
+            try {
+              swapId = decodeURIComponent(swapOfferMatch[1]);
+            } catch {
+              return send(res, 400, { error: "swap must be a swap id: 32 lower-case hexadecimal characters" });
+            }
+            const swap = swapOf(swapId, res);
+            if (!swap) return;
+            const out = await offerPostRoute(program, swap, offers, "/api/offerpost/post", { ...body, swap: swap.id }, swapSet, handoverCtx);
+            return send(res, out.status, out.body);
+          }
+          if (handoverCtx && handoverCtx.routes && ORDERBOOK_HANDOVER_POST_PATHS.has(p)) {
+            const out = await handoverCtx.routes.handlePost(p, body);
             return send(res, out.status, out.body);
           }
           if (orderbookRoutes && ORDERBOOK_POST_PATHS.has(p)) {
@@ -2462,7 +6083,14 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const id = swapSet.createBoardSlot(body.role);
             return send(res, 200, { ok: true, swap: id });
           }
+          if (SOL_OFFER_POSTS.has(p)) {
+            const out = await solOfferRoute(solOffers, solDeps, p, body, program, handoverCtx);
+            return send(res, out.status, out.body);
+          }
           if (p.startsWith("/api/sol/")) {
+            if (solDeps && solDeps.readOnly === true && isSolMutatingPost(p, body)) {
+              return send(res, 403, { ok: false, error: "the actions mode is off (read-only)" });
+            }
             if (await solHandler.handlePost(req, res, p, body)) {
               if (SOL_STAKE_MUTATING_POSTS.has(p)) swapSet.emitStake();
               return;
@@ -2520,7 +6148,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             /* the ask is a convenience */
           }
         }
-        return send(res, 200, programPayload(program, swapSet));
+        return send(res, 200, programPayload(program, swapSet, solDeps));
       }
       if (p === "/api/practice") return send(res, 200, practice.get(practiceHost, practiceNow()));
       if (p === "/api/market") {
@@ -2529,7 +6157,17 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         return send(res, 200, await market.get());
       }
       if (orderbookRoutes && p === "/api/orderbook/snapshot") {
+        if (handoverCtx && typeof handoverCtx.ensureOrderbookFeed === "function") handoverCtx.ensureOrderbookFeed();
         const out = await orderbookRoutes.handleGet(p, url.searchParams);
+        return send(res, out.status, out.body);
+      }
+      if (orderbookRoutes && p === "/api/orderbook/orders") {
+        if (handoverCtx && typeof handoverCtx.ensureOrderbookFeed === "function") handoverCtx.ensureOrderbookFeed();
+        const out = await buildOrdersResponse(orderbookRoutes, url.searchParams);
+        return send(res, out.status, out.body);
+      }
+      if (handoverCtx && handoverCtx.routes && p === "/api/orderbook/handover/status") {
+        const out = handoverCtx.routes.handleGet(p, url.searchParams);
         return send(res, out.status, out.body);
       }
       if (p === "/api/run") {
@@ -2541,6 +6179,14 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         const cur = programsettings.loadSafe(program.dataDir);
         const hist = await payoutHistory.listView(program);
         return send(res, 200, { ok: true, settings: programsettings.view(cur.settings), problem: cur.ok ? null : cur.why, payout_history: hist.items, payout_history_state: hist.state });
+      }
+      if (p === "/api/sol/offers") {
+        if (!solOffers) return send(res, 200, { ok: true, offers: [] });
+        try {
+          return send(res, 200, { ok: true, offers: solOffers.list() });
+        } catch {
+          return send(res, 500, { error: "The offers could not be read." });
+        }
       }
       if (p.startsWith("/api/sol/")) {
         await solHandler.handleGet(req, res, p);
@@ -2598,11 +6244,96 @@ async function startProgramServer(program, deps = {}) {
         ? () => [...solAtStake(), ...(deps.extraAtStake() || [])]
         : solAtStake,
   };
-  const swapSet = new SwapSet({ program, deps: swapSetDeps });
+  const handoffBox = { current: null, inFlight: false };
+  const programForSwapSet = new Proxy(program, {
+    get(target, prop) {
+      if (prop === "openBackupFile" && handoffBox.current) {
+        return async (filePath, openOpts = {}) => {
+          if (handoffBox.current && handoffBox.current.filePath === filePath) {
+            const cached = handoffBox.current;
+            handoffBox.current = null;
+            if (openOpts && typeof openOpts.validateParsed === "function") {
+              try {
+                await openOpts.validateParsed(cached.opened.parsed);
+              } catch (e) {
+                if (cached.opened && cached.opened.pendingAdopt && typeof cached.opened.pendingAdopt.discard === "function") {
+                  try {
+                    cached.opened.pendingAdopt.discard();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+                solBackup.zeroParsedBackup(cached.opened && cached.opened.parsed);
+                throw e;
+              }
+            }
+            return cached.opened;
+          }
+          return target.openBackupFile(filePath, openOpts);
+        };
+      }
+      return Reflect.get(target, prop, target);
+    },
+  });
+  const swapSet = new SwapSet({ program: programForSwapSet, deps: swapSetDeps });
+  const programSolOpsInst = programSolDeps.solOps || solOps.createSolOps(programSolDeps);
+  let solAutopilot = null;
+  let solRpcConfigSetter = programSolDeps.setSolRpcConfig || null;
+  let solRpcHintListener = programSolDeps.onSolRpcHint || null;
+  if (deps.solAutopilot !== null && programSolDeps.solAutopilot !== null) {
+    if (deps.solAutopilot && typeof deps.solAutopilot.status === "function") {
+      solAutopilot = deps.solAutopilot;
+    } else if (programSolDeps.solAutopilot && typeof programSolDeps.solAutopilot.status === "function") {
+      solAutopilot = programSolDeps.solAutopilot;
+    } else if (programSolDeps.solDir) {
+      const apBundle = createServerSolAutopilot({
+        solDeps: programSolDeps,
+        solOpsInst: programSolOpsInst,
+        program,
+        now: deps.now,
+        intervalMs: deps.solAutopilotIntervalMs,
+        tickCooldownMs: deps.solAutopilotTickCooldownMs,
+      });
+      solAutopilot = apBundle.autopilot;
+      solRpcConfigSetter = solRpcConfigSetter || apBundle.setSolRpcConfig;
+      solRpcHintListener = solRpcHintListener || apBundle.onSolRpcHint;
+    }
+  }
+  const wiredProgramSolDeps = {
+    ...programSolDeps,
+    solOps: programSolOpsInst,
+    solAutopilot,
+    setSolRpcConfig: solRpcConfigSetter,
+    onSolRpcHint: solRpcHintListener,
+    backupSolSwap:
+      typeof programSolDeps.backupSolSwap === "function"
+        ? programSolDeps.backupSolSwap
+        : createBackupSolSwapFn({ program, solDeps: programSolDeps, now: deps.now }),
+    readSolHandover:
+      typeof programSolDeps.readSolHandover === "function"
+        ? programSolDeps.readSolHandover
+        : (id) => readSolHandoverPill(programSolDeps.solDir, id, programSolDeps.fs),
+  };
   const token = crypto.randomBytes(24).toString("hex");
   const state = { runToken: token, stopped: false };
   const market = deps.market || marketfetch.createMarketFetcher();
-  const offers = offerpost.createPoster({ publish: deps.offerPublisher || offerpost.relayPublisher(), now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined });
+  const offerPublisher = deps.offerPublisher || offerpost.relayPublisher();
+  const offers = offerpost.createPoster({
+    publish: offerPublisher,
+    now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined,
+    ...(deps.handoverCapPowBits !== undefined ? { handoverCapPowBits: deps.handoverCapPowBits } : {}),
+  });
+  // Solana offers (lib/soloffer.js): a folder each under <data>/sol-offers, outside the Solana swap folder
+  const solOffers = soloffer.createSolOffers({
+    rootDir: path.join(program.dataDir || path.dirname(program.runsDir), "sol-offers"),
+    publish: offerPublisher,
+    now: deps.now ? () => Math.floor(deps.now() / 1000) : undefined,
+    ...(deps.handoverCapPowBits !== undefined ? { handoverCapPowBits: deps.handoverCapPowBits } : {}),
+    makeDir: typeof program.makeOwnerOnlyDir === "function" ? (d) => program.makeOwnerOnlyDir(d) : undefined,
+    // the seller's Solana key (lib/sol-ops.js makeOfferKey): the program's own vault, tools and pause notice, exactly as for a swap made with a fresh address
+    makeKey: ({ dir, swapId }) => (programSolDeps.solOps && typeof programSolDeps.solOps.makeOfferKey === "function" ? programSolDeps.solOps : solOps.createSolOps(programSolDeps)).makeOfferKey({ offerDir: dir, swapId }),
+    listSwaps: () => (programSolDeps.solOps && typeof programSolDeps.solOps.listSolSwaps === "function" ? programSolDeps.solOps.listSolSwaps() : solOps.listSolSwaps(programSolDeps.solDir, { fs: programSolDeps.fs })).swaps,
+  });
   const orderbookDir =
     deps.orderbookDataDir !== undefined
       ? deps.orderbookDataDir
@@ -2723,16 +6454,144 @@ async function startProgramServer(program, deps = {}) {
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
     });
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, programSolDeps, deps.btc || null);
+  let orderbookRelayFeed = null;
+  const orderbookFeedBlocked = Boolean(
+    program.selfTest === true ||
+      deps.orderbookLive === false ||
+      !orderbookRoutes ||
+      !orderbookRoutes.book,
+  );
+  const orderbookFeedExplicit = Boolean(
+    !orderbookFeedBlocked && (deps.orderbookLive === true || deps.orderbookWebSocket),
+  );
+  const orderbookFeedEligible = Boolean(
+    !orderbookFeedBlocked &&
+      (orderbookFeedExplicit ||
+        (!deps.steps &&
+          !deps.orderbookBook &&
+          !deps.orderbookRoutes &&
+          !deps.offerPublisher &&
+          !deps.orderbookPublisher)),
+  );
+  const ensureOrderbookFeed = () => {
+    if (state.stopped || orderbookFeedBlocked || !orderbookFeedEligible) return null;
+    if (!orderbookRelayFeed) {
+      orderbookRelayFeed = createOrderbookRelayFeed({
+        book: orderbookRoutes.book,
+        WebSocket: deps.orderbookWebSocket,
+        now: deps.now ? () => Math.floor(deps.now() / 1000) : obDeps.now,
+        poolOpts: deps.orderbookPoolOpts,
+      });
+    }
+    if (orderbookRelayFeed && !orderbookRelayFeed.isStarted()) {
+      orderbookRelayFeed.start();
+    }
+    return orderbookRelayFeed;
+  };
+  // Never open unsolicited Nostr relay WebSockets at boot or during --self-test unless explicitly opted in.
+  if (orderbookFeedExplicit) {
+    ensureOrderbookFeed();
+  }
+  const handoverBaseDir = () =>
+    (typeof primaryOrderbookDir === "string" && primaryOrderbookDir) ||
+    (typeof program.dataDir === "string" && program.dataDir) ||
+    path.dirname(program.runsDir);
+  const handoverSessionMeta = new Map();
+  const defaultHandoverCallbacks = createProgramHandoverCallbacks({
+    program,
+    swapSet,
+    solDeps: wiredProgramSolDeps,
+    solOps: programSolOpsInst,
+    solAutopilot,
+    offers,
+    solOffers,
+    sessionMeta: handoverSessionMeta,
+    dataDir: handoverBaseDir(),
+    readNoidTip: deps.readTip || deps.readNoidTip || null,
+    now: typeof deps.now === "function" ? deps.now : () => Date.now(),
+  });
+  let handoverManager = deps.handoverManager || null;
+  const getHandoverManager = ({ create = false } = {}) => {
+    if (handoverManager) return handoverManager;
+    if (!create) return null;
+    const sealer = resolveHandoverSealer(program, deps);
+    if (!sealer) return null;
+    handoverManager = new OrderbookHandoverManager({
+      sealer,
+      WebSocket: deps.handoverWebSocket || deps.orderbookWebSocket,
+      now: deps.now,
+      poolOpts: deps.handoverPoolOpts,
+      callbacks: deps.handoverCallbacks || defaultHandoverCallbacks,
+      verifySignature: deps.handoverVerifySignature,
+    });
+    return handoverManager;
+  };
+  const handoverRoutes = createOrderbookHandoverRoutes({
+    program,
+    deps,
+    getManager: getHandoverManager,
+    getDataDir: handoverBaseDir,
+    solDeps: wiredProgramSolDeps,
+    solAutopilot,
+    book: orderbookRoutes ? orderbookRoutes.book : null,
+    sessionMeta: handoverSessionMeta,
+    isReadOnly: () => Boolean(program.readOnly === true || deps.handoverReadOnly === true || deps.readOnly === true),
+    now: typeof deps.now === "function" ? deps.now : () => Date.now(),
+  });
+  const handoverCtx = {
+    routes: handoverRoutes,
+    getManager: getHandoverManager,
+    ensureOrderbookFeed,
+    deriveMakerHandoverPub: (dir, existingPub) => {
+      const sealer = resolveHandoverSealer(program, deps);
+      return deriveSealedHandoverPub(dir, sealer, existingPub);
+    },
+    canRegisterMaker: () =>
+      Boolean(
+        deps.handoverManager ||
+          deps.handoverWebSocket ||
+          deps.orderbookWebSocket ||
+          deps.handoverLive === true ||
+          !deps.offerPublisher,
+      ),
+    registerMaker: (spec) => {
+      const mgr = getHandoverManager({ create: true });
+      if (!mgr || typeof mgr.registerOfferHandover !== "function") return null;
+      return mgr.registerOfferHandover(spec);
+    },
+    unregisterMaker: (offerId) => {
+      const mgr = getHandoverManager({ create: false });
+      if (!mgr || typeof mgr.unregisterOfferHandover !== "function") return false;
+      try {
+        return mgr.unregisterOfferHandover(offerId);
+      } catch {
+        return false;
+      }
+    },
+  };
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, wiredProgramSolDeps, deps.btc || null, solOffers, handoffBox, handoverCtx);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;
   if (deps.timerMs !== 0) {
     timer = setInterval(() => {
       swapSet.tick();
-      offerAutoPass(swapSet, offers);
+      offerAutoPass(swapSet, offers, handoverCtx);
+      solOffers.autoPass();
+      reconcileClosedSolOfferHandovers(solOffers, handoverCtx);
+      if (handoverManager && handoverManager.started && typeof handoverManager.step === "function") {
+        handoverManager.step();
+      }
     }, deps.timerMs || STEP_MS);
     timer.unref();
+  }
+  const shouldStartSolAutopilot =
+    deps.solAutopilotAutoStart === true ||
+    (deps.solAutopilotAutoStart !== false &&
+      programSolDeps.solAutopilotAutoStart !== false &&
+      deps.timerMs !== 0);
+  if (solAutopilot && typeof solAutopilot.start === "function" && shouldStartSolAutopilot) {
+    solAutopilot.start();
   }
   let stopped = null;
   const stop = () => {
@@ -2740,6 +6599,9 @@ async function startProgramServer(program, deps = {}) {
       state.stopped = true;
       stopped = (async () => {
         if (timer) clearInterval(timer);
+        if (solAutopilot && typeof solAutopilot.stop === "function") solAutopilot.stop();
+        if (orderbookRelayFeed) orderbookRelayFeed.stop();
+        if (handoverManager && typeof handoverManager.stop === "function") handoverManager.stop();
         process.removeListener("exit", releaseOrderbookLock);
         releaseOrderbookLock();
         await swapSet.stopAll();
@@ -2751,9 +6613,46 @@ async function startProgramServer(program, deps = {}) {
     Object.defineProperty(req, FROM_ADAPTER, { value: true, enumerable: false, configurable: false, writable: false });
     return req;
   };
-  return { scheme: SCHEME_NAME, token, swapSet, handler, mark, maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)), stop };
+  return {
+    scheme: SCHEME_NAME,
+    token,
+    swapSet,
+    solAutopilot,
+    orderbookRoutes,
+    get orderbookRelayFeed() {
+      return orderbookRelayFeed;
+    },
+    getHandoverManager,
+    handler,
+    mark,
+    maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)),
+    stop,
+  };
 }
 
-module.exports = { bobCanLock, withFeeAges, createServer, parseArgs, collectSwap, collectAll, readStatusFile, LiveSources, MockSources, hostOk, originOk, runnerConfig, startProgramServer, pagePathRewriter, schemeHostOk, schemeOriginOk, SCHEME_ORIGIN, CSP_SCHEME };
+module.exports = {
+  bobCanLock,
+  withFeeAges,
+  programNodeStatus,
+  programPayload,
+  createServer,
+  parseArgs,
+  collectSwap,
+  collectAll,
+  readStatusFile,
+  LiveSources,
+  MockSources,
+  hostOk,
+  originOk,
+  runnerConfig,
+  startProgramServer,
+  pagePathRewriter,
+  schemeHostOk,
+  schemeOriginOk,
+  SCHEME_ORIGIN,
+  CSP_SCHEME,
+  createProgramHandoverCallbacks,
+  sanitizeHandoverSession,
+};
 
 if (require.main === module) main();

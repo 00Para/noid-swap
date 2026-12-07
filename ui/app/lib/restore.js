@@ -19,6 +19,7 @@ const fs = require("fs");
 const path = require("path");
 const childProcess = require("child_process");
 const runsettings = require("./runsettings");
+const { MAINNET_PROFILES } = require("./swapform");
 const BS = require("./backupset");
 
 const RESTORED_FILE = "restored.json";
@@ -168,8 +169,8 @@ function applyNodeOverrides(runObj, overrides) {
       return { ok: false, why: "That node address is not valid: it must start with http:// or https://." };
     }
     // Mainnet Bob requires a local loopback Parano1d node (runsettings / nodecheck rule).
-    if (next.profile === "production" && next.role === "bob" && field === "noid_rpc" && !runsettings.isLoopbackUrl(val)) {
-      return { ok: false, why: "On Ethereum mainnet, when you sell ETH, USDT or USDC, your Parano1d node must be on this computer (127.0.0.1 or [::1])." };
+    if (MAINNET_PROFILES.has(next.profile) && next.role === "bob" && field === "noid_rpc" && !runsettings.isLoopbackUrl(val)) {
+      return { ok: false, why: "On mainnet, when you sell EVM coins, USDT or USDC, your Parano1d node must be on this computer (127.0.0.1 or [::1])." };
     }
     next[field] = val;
   }

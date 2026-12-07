@@ -561,6 +561,7 @@ fn f05_self_test_rejects_conflicting_flags_and_auto_uses_curl_block_count_for_ht
     let cast = swap_cli::htlc_harness::Cast::new();
     let mut eth = example_public(&secret, Variant::Raw).params.eth;
     eth.lock_kind = swap_cli::secret::LockKind::Poseidon;
+    eth.contract = swap_cli::params::MAINNET_HTLC_POSEIDON_V2;
     eth.code_hash = Some(swap_cli::params::HTLC_POSEIDON_V2_CODE_HASH);
     let public = swap_cli::swapfile::SwapPublic::build(
         &secret,

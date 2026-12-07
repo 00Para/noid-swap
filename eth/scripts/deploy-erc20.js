@@ -32,6 +32,7 @@ const fs = require("fs");
 const path = require("path");
 const { ethers } = require("ethers");
 const poseidon2b = require("./poseidon/poseidon2b.js");
+const evmChains = require("./evm-chains.js");
 
 const CHAIN_MAINNET = 1n;
 const CHAIN_SEPOLIA = 11155111n;
@@ -774,17 +775,17 @@ function planRepoEdits({ repoDir, siteRepoDir, usdt, htlc, codeHash, codeBytes =
       f.checkUsdtResidual = true;
     }
 
-    // 3. eth/scripts/live.js
+    // 3. eth/scripts/evm-chains.js
     {
-      const f = openTarget(repoDir, path.join("eth", "scripts", "live.js"), "repo");
+      const f = openTarget(repoDir, path.join("eth", "scripts", "evm-chains.js"), "repo");
       f.current = replaceExact(
         f.current,
-        /("11155111":\s*\{\r?\n[ \t]*usdt:\s*ethers\.getAddress\(")0x[0-9a-fA-F]{40}("\),)/g,
+        /(sepolia:\s*Object\.freeze\(\{[\s\S]*?tokens:\s*Object\.freeze\(\{\r?\n[ \t]*usdt:\s*tok\(")0x[0-9a-fA-F]{40}(",\s*6,\s*null\),)/g,
         wrapReplace(usdt),
         1,
-        "eth/scripts/live.js ALLOWED_ERC20_TOKENS[11155111].usdt"
+        "eth/scripts/evm-chains.js EVM_CHAINS.sepolia.tokens.usdt"
       );
-      f.edits.push(`ALLOWED_ERC20_TOKENS[11155111].usdt -> ${usdt}`);
+      f.edits.push(`EVM_CHAINS.sepolia.tokens.usdt -> ${usdt}`);
       f.checkUsdtResidual = true;
     }
 
@@ -1431,67 +1432,90 @@ async function deployHtlc({
   dryRun = false,
   mainnet = false,
   allowPlaceholder = false,
+  v2 = false,
 }) {
   if (!provider) throw new Error("deploy-htlc requires a provider (--rpc)");
   const network = await provider.getNetwork();
   const chainId = BigInt(network.chainId);
   assertExpectedChainId(chainId, expectedChainId);
 
-  if (mainnet && chainId !== CHAIN_MAINNET) {
+  const chainSpec = evmChains.chainById(chainId);
+  const isV1Chain = chainId === CHAIN_MAINNET || chainId === CHAIN_SEPOLIA || isLocalChain(chainId);
+  const useV2 = Boolean(v2) || (chainSpec !== null && !isV1Chain);
+
+  if (mainnet && (!chainSpec || !chainSpec.isMainnet)) {
     throw new Error(
-      `--mainnet was specified, but RPC returned chainId ${chainId} (expected Ethereum mainnet chainId 1)`
+      `--mainnet was specified, but RPC returned chainId ${chainId} (not a supported mainnet chain)`
     );
   }
-  if (chainId === CHAIN_MAINNET && !mainnet) {
-    throw new Error("Refusing Ethereum mainnet (chainId 1) HTLCPoseidonERC20 deploy without explicit --mainnet");
-  }
-  if (chainId !== CHAIN_MAINNET && chainId !== CHAIN_SEPOLIA && !isLocalChain(chainId)) {
+  if (chainSpec && chainSpec.isMainnet && !mainnet) {
     throw new Error(
-      `Unsupported chainId ${chainId}: HTLCPoseidonERC20 allowlist supports only mainnet (1), Sepolia (11155111), and local Hardhat (31337/1337)`
+      `Refusing ${chainSpec.name} (chainId ${chainId}) ${useV2 ? "HTLCPoseidonERC20V2" : "HTLCPoseidonERC20"} deploy without explicit --mainnet`
+    );
+  }
+  if (!chainSpec) {
+    throw new Error(
+      `Unsupported chainId ${chainId}: not in the supported EVM chain registry`
     );
   }
 
+  const contractName = useV2 ? "HTLCPoseidonERC20V2" : "HTLCPoseidonERC20";
   const artifact = loadArtifact(
     artifactsDir,
-    path.join("contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json")
+    path.join("contracts", `${contractName}.sol`, `${contractName}.json`)
   );
 
-  const contractSourcePath = path.join(repoDir, "eth", "contracts", "HTLCPoseidonERC20.sol");
+  const contractSourcePath = path.join(repoDir, "eth", "contracts", `${contractName}.sol`);
   assertArtifactFresh(artifact.artifactPath, [
     contractSourcePath,
     path.join(repoDir, "eth", "contracts", "Poseidon2b.sol"),
   ]);
-  const placeholder = detectSepoliaPlaceholder({ artifact, contractSourcePath });
 
-  if ((chainId === CHAIN_SEPOLIA || chainId === CHAIN_MAINNET) && placeholder.hasPlaceholder && !allowPlaceholder) {
-    throw new Error(
-      `Refusing HTLCPoseidonERC20 deploy on chainId ${chainId}: SEPOLIA_USDT is still the placeholder ${PLACEHOLDER_SEPOLIA_USDT} (detected in ${placeholder.locations.join(", ")}). Deploy SepoliaMockUSDT, run repin-sepolia --usdt <addr> --write, recompile, and repin --code-hash first (or pass --allow-placeholder to override).`
-    );
-  }
-
+  let params = null;
+  let paramsCodeHash = null;
+  let placeholder = { hasPlaceholder: false, locations: [] };
   const resolvedParamsPath = paramsPath || path.join(repoDir, "swap-cli", "src", "params.rs");
-  if (!fs.existsSync(resolvedParamsPath)) {
-    throw new Error(`params.rs not found at ${resolvedParamsPath}`);
-  }
-  const params = parseParamsRsConstants(fs.readFileSync(resolvedParamsPath, "utf8"));
 
-  if (artifact.runtimeCodeHash !== params.codeHash) {
-    throw new Error(
-      `HTLCPoseidonERC20 artifact runtime code hash (${artifact.runtimeCodeHash}) does not match HTLC_POSEIDON_ERC20_CODE_HASH in params.rs (${params.codeHash}). Re-pin params.rs before deploying.`
-    );
-  }
-
-  // Pre-deploy Sepolia bytecode check (M-7): confirm compiled bytecode actually contains params.sepoliaUsdt.
-  if (chainId === CHAIN_SEPOLIA && !allowPlaceholder) {
-    const deployedLower = artifact.deployedBytecode.toLowerCase();
-    const expectedUsdtHex = params.sepoliaUsdt.slice(2).toLowerCase();
-    const compactUsdtHex = expectedUsdtHex.replace(/^(?:00)+/, "");
-    const foundInBytecode =
-      deployedLower.includes(expectedUsdtHex) ||
-      (compactUsdtHex.length >= 32 && deployedLower.includes(compactUsdtHex));
-    if (!foundInBytecode) {
+  if (!useV2) {
+    placeholder = detectSepoliaPlaceholder({ artifact, contractSourcePath });
+    if ((chainId === CHAIN_SEPOLIA || chainId === CHAIN_MAINNET) && placeholder.hasPlaceholder && !allowPlaceholder) {
       throw new Error(
-        `Pre-deploy check failed: compiled HTLCPoseidonERC20 deployedBytecode does not embed params.rs SEPOLIA_USDT (${params.sepoliaUsdt}). Re-pin and recompile before deploying to Sepolia.`
+        `Refusing HTLCPoseidonERC20 deploy on chainId ${chainId}: SEPOLIA_USDT is still the placeholder ${PLACEHOLDER_SEPOLIA_USDT} (detected in ${placeholder.locations.join(", ")}). Deploy SepoliaMockUSDT, run repin-sepolia --usdt <addr> --write, recompile, and repin --code-hash first (or pass --allow-placeholder to override).`
+      );
+    }
+    if (!fs.existsSync(resolvedParamsPath)) {
+      throw new Error(`params.rs not found at ${resolvedParamsPath}`);
+    }
+    params = parseParamsRsConstants(fs.readFileSync(resolvedParamsPath, "utf8"));
+    paramsCodeHash = params.codeHash;
+    if (artifact.runtimeCodeHash !== params.codeHash) {
+      throw new Error(
+        `HTLCPoseidonERC20 artifact runtime code hash (${artifact.runtimeCodeHash}) does not match HTLC_POSEIDON_ERC20_CODE_HASH in params.rs (${params.codeHash}). Re-pin params.rs before deploying.`
+      );
+    }
+    // Pre-deploy Sepolia bytecode check (M-7): confirm compiled bytecode actually contains params.sepoliaUsdt.
+    if (chainId === CHAIN_SEPOLIA && !allowPlaceholder) {
+      const deployedLower = artifact.deployedBytecode.toLowerCase();
+      const expectedUsdtHex = params.sepoliaUsdt.slice(2).toLowerCase();
+      const compactUsdtHex = expectedUsdtHex.replace(/^(?:00)+/, "");
+      const foundInBytecode =
+        deployedLower.includes(expectedUsdtHex) ||
+        (compactUsdtHex.length >= 32 && deployedLower.includes(compactUsdtHex));
+      if (!foundInBytecode) {
+        throw new Error(
+          `Pre-deploy check failed: compiled HTLCPoseidonERC20 deployedBytecode does not embed params.rs SEPOLIA_USDT (${params.sepoliaUsdt}). Re-pin and recompile before deploying to Sepolia.`
+        );
+      }
+    }
+  } else {
+    if (!fs.existsSync(resolvedParamsPath)) {
+      throw new Error(`params.rs not found at ${resolvedParamsPath}`);
+    }
+    const paramsText = fs.readFileSync(resolvedParamsPath, "utf8");
+    paramsCodeHash = `0x${parseRustByteArray(paramsText, "HTLC_POSEIDON_ERC20_V2_CODE_HASH", 32).toLowerCase()}`;
+    if (artifact.runtimeCodeHash !== paramsCodeHash) {
+      throw new Error(
+        `HTLCPoseidonERC20V2 artifact runtime code hash (${artifact.runtimeCodeHash}) does not match HTLC_POSEIDON_ERC20_V2_CODE_HASH in params.rs (${paramsCodeHash}). Re-pin params.rs before deploying.`
       );
     }
   }
@@ -1504,15 +1528,16 @@ async function deployHtlc({
     const gasEstimate = await provider.estimateGas({ from: deployer, data: artifact.bytecode });
     return {
       mode: "dry-run",
-      contractName: "HTLCPoseidonERC20",
+      contractName,
       contract: predictedContract,
       predictedContract,
       chainId: Number(chainId),
+      profile: chainSpec.profile,
       deployer,
       nonce,
       gasEstimate: gasEstimate.toString(),
       codeHash: artifact.runtimeCodeHash,
-      paramsCodeHash: params.codeHash,
+      paramsCodeHash,
       placeholderDetected: placeholder.hasPlaceholder,
     };
   }
@@ -1522,12 +1547,13 @@ async function deployHtlc({
   }
 
   const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, signer);
-  const contract = await factory.deploy();
+  const deployOverrides = chainSpec.feeModel === "legacy_gas_price" ? { type: 0 } : {};
+  const contract = await factory.deploy(deployOverrides);
   const deployTx = contract.deploymentTransaction();
   if (!deployTx) {
-    throw new Error("HTLCPoseidonERC20 deployment returned no transaction handle");
+    throw new Error(`${contractName} deployment returned no transaction handle`);
   }
-  const receipt = assertTxReceipt(await deployTx.wait(), "HTLCPoseidonERC20 deployment");
+  const receipt = assertTxReceipt(await deployTx.wait(), `${contractName} deployment`);
   const address = ethers.getAddress(await contract.getAddress());
   if (!receipt.contractAddress || ethers.getAddress(receipt.contractAddress) !== address) {
     throw new Error(
@@ -1547,67 +1573,67 @@ async function deployHtlc({
     );
   }
 
-  // Post-deploy verification 2: matches HTLC_POSEIDON_ERC20_CODE_HASH in swap-cli/src/params.rs.
-  if (onchainCodeHash !== params.codeHash) {
+  // Post-deploy verification 2: matches pinned code hash in params.rs when present.
+  if (paramsCodeHash !== null && onchainCodeHash !== paramsCodeHash) {
     throw new Error(
-      `Post-deploy check failed: on-chain code hash ${onchainCodeHash} !== params.rs HTLC_POSEIDON_ERC20_CODE_HASH ${params.codeHash}`
+      `Post-deploy check failed: on-chain code hash ${onchainCodeHash} !== params.rs code hash ${paramsCodeHash}`
     );
   }
 
-  // Post-deploy verification 3: on-chain isAllowedToken(usdt), isAllowedToken(usdc), isAllowedToken(0).
+  // Post-deploy verification 3: on-chain isAllowedToken() for every allowlisted token on this chain, plus ZeroAddress === false.
   const verifyContract = new ethers.Contract(address, HTLC_ERC20_MINIMAL_ABI, provider);
-  let expectedUsdt;
-  let expectedUsdc;
-  if (chainId === CHAIN_MAINNET) {
-    expectedUsdt = CANONICAL_TOKENS.MAINNET_USDT;
-    expectedUsdc = CANONICAL_TOKENS.MAINNET_USDC;
-  } else if (chainId === CHAIN_SEPOLIA) {
-    expectedUsdt = params.sepoliaUsdt;
-    expectedUsdc = CANONICAL_TOKENS.SEPOLIA_USDC;
-    const onchainSepoliaUsdt = ethers.getAddress(await verifyContract.SEPOLIA_USDT());
-    if (onchainSepoliaUsdt !== expectedUsdt) {
-      throw new Error(
-        `Post-deploy check failed: on-chain SEPOLIA_USDT() (${onchainSepoliaUsdt}) !== params.rs SEPOLIA_USDT (${expectedUsdt})`
-      );
+  const expectedTokens = {};
+  if (!useV2) {
+    if (chainId === CHAIN_MAINNET) {
+      expectedTokens.usdt = CANONICAL_TOKENS.MAINNET_USDT;
+      expectedTokens.usdc = CANONICAL_TOKENS.MAINNET_USDC;
+    } else if (chainId === CHAIN_SEPOLIA) {
+      expectedTokens.usdt = params.sepoliaUsdt;
+      expectedTokens.usdc = CANONICAL_TOKENS.SEPOLIA_USDC;
+      const onchainSepoliaUsdt = ethers.getAddress(await verifyContract.SEPOLIA_USDT());
+      if (onchainSepoliaUsdt !== expectedTokens.usdt) {
+        throw new Error(
+          `Post-deploy check failed: on-chain SEPOLIA_USDT() (${onchainSepoliaUsdt}) !== params.rs SEPOLIA_USDT (${expectedTokens.usdt})`
+        );
+      }
+    } else {
+      expectedTokens.usdt = CANONICAL_TOKENS.LOCAL_USDT;
+      expectedTokens.usdc = CANONICAL_TOKENS.LOCAL_USDC;
     }
   } else {
-    expectedUsdt = CANONICAL_TOKENS.LOCAL_USDT;
-    expectedUsdc = CANONICAL_TOKENS.LOCAL_USDC;
+    for (const [sym, info] of Object.entries(chainSpec.tokens)) {
+      expectedTokens[sym] = info.address;
+    }
   }
 
-  const usdtAllowed = await verifyContract.isAllowedToken(expectedUsdt);
-  const usdcAllowed = await verifyContract.isAllowedToken(expectedUsdc);
+  for (const [, tokAddr] of Object.entries(expectedTokens)) {
+    const allowed = await verifyContract.isAllowedToken(tokAddr);
+    if (allowed !== true) {
+      throw new Error(`Post-deploy check failed: isAllowedToken(${tokAddr}) returned ${allowed}`);
+    }
+  }
   const zeroAllowed = await verifyContract.isAllowedToken(ethers.ZeroAddress);
-
-  if (usdtAllowed !== true) {
-    throw new Error(`Post-deploy check failed: isAllowedToken(${expectedUsdt}) returned ${usdtAllowed}`);
-  }
-  if (usdcAllowed !== true) {
-    throw new Error(`Post-deploy check failed: isAllowedToken(${expectedUsdc}) returned ${usdcAllowed}`);
-  }
   if (zeroAllowed !== false) {
     throw new Error(`Post-deploy check failed: isAllowedToken(ZeroAddress) returned ${zeroAllowed}`);
   }
 
   return {
     mode: "live",
-    contractName: "HTLCPoseidonERC20",
+    contractName,
     contract: address,
     txHash: receipt.hash,
     blockNumber: receipt.blockNumber,
     chainId: Number(chainId),
+    profile: chainSpec.profile,
     deployer,
     codeHash: onchainCodeHash,
-    paramsCodeHash: params.codeHash,
+    paramsCodeHash,
     gasUsed: receipt.gasUsed.toString(),
-    allowedTokens: {
-      usdt: expectedUsdt,
-      usdc: expectedUsdc,
-    },
+    allowedTokens: expectedTokens,
     nextStep:
-      chainId === CHAIN_SEPOLIA
+      !useV2 && chainId === CHAIN_SEPOLIA
         ? `node eth/scripts/deploy-erc20.js repin-sepolia --htlc ${address} --repo . --write`
-        : chainId === CHAIN_MAINNET
+        : !useV2 && chainId === CHAIN_MAINNET
           ? `node eth/scripts/deploy-erc20.js repin-mainnet --htlc ${address} --repo . --write`
           : null,
   };
@@ -1986,7 +2012,7 @@ const VALUE_FLAGS = new Set([
   "--chain-id",
 ]);
 
-const BOOL_FLAGS = new Set(["--key-stdin", "--dry-run", "--write", "--mainnet", "--allow-placeholder", "--mint", "--help", "-h"]);
+const BOOL_FLAGS = new Set(["--key-stdin", "--dry-run", "--write", "--mainnet", "--allow-placeholder", "--mint", "--v2", "--help", "-h"]);
 
 const SUBCOMMAND_FLAGS = Object.freeze({
   "deploy-mock-usdt": new Set(["--rpc", "--key-stdin", "--from", "--artifacts", "--repo", "--dry-run", "--chain-id", "--help", "-h"]),
@@ -2014,6 +2040,7 @@ const SUBCOMMAND_FLAGS = Object.freeze({
     "--dry-run",
     "--mainnet",
     "--allow-placeholder",
+    "--v2",
     "--chain-id",
     "--help",
     "-h",
@@ -2242,6 +2269,7 @@ async function runCli(argv, { env = process.env, stdin = process.stdin, stdout =
         dryRun,
         mainnet: Boolean(flags["--mainnet"]),
         allowPlaceholder: Boolean(flags["--allow-placeholder"]),
+        v2: Boolean(flags["--v2"]),
       });
     } else if (command === "canary") {
       const { provider, signer } = await resolveProviderAndSigner(flags, {

@@ -1011,3 +1011,282 @@ test("L-LOW-8: republish near expiry (old.expires_at <= createdAt) returns 409 i
   fs.writeFileSync(path.join(dir, op.FILE), JSON.stringify({ ...st, last_created_at: st.expires_at - 1 }) + "\n", { mode: 0o600 });
   await assert.rejects(() => p.republish({ dir, code: CODE }), (e) => e.status === 409 && /expired/.test(e.message));
 });
+
+test("Track 3C: opt-in handoverPub leaves kind 32871 byte-for-byte unchanged, publishes companion kind 32872, closes it on withdraw, and NEVER stores hsec in offer-post.json", async () => {
+  const orderbook = require("../lib/orderbook");
+  const clock = { now: NOW };
+  const dirBase = tmpDir();
+  const dirHand = tmpDir();
+  const pubBase = stub();
+  const pubHand = stub();
+  const pBase = op.createPoster({ publish: pubBase, now: () => clock.now });
+  const pHand = op.createPoster({ publish: pubHand, now: () => clock.now });
+  const o = { code: CODE, note: "fast fill", markTaken: true };
+  const hpub = note.getPublicKey(note.generateSecretKey());
+
+  await pBase.post({ dir: dirBase, ...o, confirm: confirmFor(o) });
+  const res = await pHand.post({ dir: dirHand, ...o, confirm: confirmFor(o), handoverPub: hpub });
+
+  // 1. kind 32871 event has identical shape/tags (byte-for-byte unchanged schema — zero handover tags on 32871!)
+  assert.equal(pubBase.sent.length, 1);
+  assert.equal(pubHand.sent.length, 2, "must publish kind 32871 + companion kind 32872");
+  const baseEv = pubBase.sent[0];
+  const mainEv = pubHand.sent[0];
+  const capEv = pubHand.sent[1];
+  assert.equal(mainEv.kind, 32871);
+  assert.equal(crawler(mainEv, NOW).ok, true, "kind 32871 passes legacy crawler unchanged");
+  assert.equal(mainEv.tags.some((t) => t[0] === "hpub" || t[0] === "handover" || t[0] === "handover_v"), false, "ZERO handover tags on kind 32871");
+  // Compare every tag except ephemeral random `d` and PoW `nonce` (identical tag set & order)
+  const stripVar = (tags) => tags.map((t) => (t[0] === "d" ? ["d", "<D>"] : t[0] === "nonce" ? ["nonce", "<N>", t[2]] : t));
+  assert.deepEqual(stripVar(mainEv.tags), stripVar(baseEv.tags), "kind 32871 tags must be identical to non-handover post");
+
+  // 2. Companion kind 32872 event verifies cleanly and attaches handover = { v: 1, pub: hpub } in Orderbook!
+  assert.equal(capEv.kind, 32872);
+  assert.equal(note.verifyEvent(capEv), true);
+  assert.equal(capEv.pubkey, mainEv.pubkey, "companion kind 32872 must be signed by same posting pubkey");
+  assert.equal(one(capEv, "t"), "no1d-swap-handover-v1");
+  assert.equal(one(capEv, "d"), one(mainEv, "d"));
+  assert.equal(one(capEv, "e"), mainEv.id);
+  assert.equal(one(capEv, "hpub"), hpub);
+  assert.equal(one(capEv, "status"), "open");
+  assert.equal(res.handover_enabled, true);
+  assert.equal(res.handover_pub, hpub);
+  assert.equal(res.offer_id, mainEv.id);
+
+  const book = orderbook.createOrderbook({ now: () => clock.now });
+  assert.equal(book.ingest(mainEv, { now: NOW }).ok, true);
+  assert.equal(book.ingest(capEv, { now: NOW }).ok, true);
+  const snap = book.snapshot({ now: NOW });
+  assert.equal(snap.bids.length + snap.asks.length, 1);
+  const row = snap.bids[0] || snap.asks[0];
+  assert.deepEqual(row.handover, { v: 1, pub: hpub });
+
+  // 3. offer-post.json NEVER contains hsec or any handover secret
+  const rawSidecar = fs.readFileSync(path.join(dirHand, op.FILE), "utf8");
+  const st = JSON.parse(rawSidecar);
+  assert.equal(st.handover_pub, hpub);
+  assert.equal(st.handover_enabled, true);
+  assert.equal("hsec" in st, false);
+  assert.equal("takeKey" in st, false);
+  assert.equal("handover_sec" in st, false);
+  assert.doesNotMatch(rawSidecar, /\bhsec\b|\btakeKey\b|\btake_key\b|\bhandover_sec\b/i);
+
+  // 4. withdraw() publishes closed kind 32871 + closed companion kind 32872 + kind 5 deletion
+  clock.now += 5;
+  const wRes = await pHand.withdraw({ dir: dirHand });
+  assert.equal(wRes.status, "closed");
+  const closed32871 = pubHand.sent.find((e) => e.kind === 32871 && one(e, "status") === "closed");
+  const closed32872 = pubHand.sent.find((e) => e.kind === 32872 && one(e, "status") === "closed");
+  const del5 = pubHand.sent.find((e) => e.kind === 5);
+  assert.ok(closed32871, "must publish closed kind 32871");
+  assert.ok(closed32872, "must publish closed companion kind 32872");
+  assert.equal(note.verifyEvent(closed32872), true);
+  assert.equal(one(closed32872, "d"), one(mainEv, "d"));
+  assert.equal(one(closed32872, "hpub"), hpub);
+  assert.ok(del5, "withdraw must also publish NIP-09 kind 5 deletion");
+
+  // 5. Rejects invalid handoverPub and forbidden secret keys (`hsec`, `takeKey`)
+  const dirBad = tmpDir();
+  await assert.rejects(
+    () => pHand.post({ dir: dirBad, ...o, confirm: confirmFor(o), handoverPub: "zz".repeat(32) }),
+    (e) => e.status === 400,
+  );
+  await assert.rejects(
+    () => pHand.post({ dir: dirBad, ...o, confirm: confirmFor(o), handoverPub: hpub, hsec: "aa".repeat(32) }),
+    (e) => e.status === 400,
+  );
+  await assert.rejects(
+    () => pHand.post({ dir: dirBad, ...o, confirm: confirmFor(o), handoverPub: hpub, takeKey: "bb".repeat(32) }),
+    (e) => e.status === 400,
+  );
+});
+
+test("H-3: Multi-EVM SPECS, preview & post work for Base, Optimism, Arbitrum One, Polygon PoS, and BNB Smart Chain (native + ERC-20 + 18-dec BSC), and reject Base USDT & over-cap amounts", async () => {
+  const { PROGRAM_PROFILES, ASSET_SPECS, PINNED_CONTRACT, PINNED_ERC20_CONTRACT } = require("../lib/swapform");
+
+  // 1. SPECS align with PROGRAM_PROFILES caps & versions: [1] for all 5 new mainnet profiles
+  for (const [profile, expectedLabel] of [
+    ["base", "Base mainnet"],
+    ["optimism", "Optimism mainnet"],
+    ["arbitrum", "Arbitrum One"],
+    ["polygon", "Polygon PoS"],
+    ["bsc", "BNB Smart Chain"],
+  ]) {
+    const spec = op.SPECS[profile];
+    assert.ok(spec, `SPECS.${profile} must exist`);
+    assert.equal(spec.network, profile);
+    assert.equal(spec.label, expectedLabel);
+    assert.equal(spec.maxNoidMicro, PROGRAM_PROFILES[profile].max_noid_micro);
+    assert.equal(spec.maxEthWei, PROGRAM_PROFILES[profile].max_eth_wei);
+    assert.deepEqual(spec.versions, [1]);
+  }
+
+  // 2. Native preview & post on all 5 Multi-EVM mainnets (at exact native caps: 1 ETH, 5000 POL, 5 BNB)
+  const nativeCases = [
+    ["base", "ETH", "1000000000000000000", "1 ETH"],
+    ["optimism", "ETH", "1000000000000000000", "1 ETH"],
+    ["arbitrum", "ETH", "1000000000000000000", "1 ETH"],
+    ["polygon", "POL", "5000000000000000000000", "5000 POL"],
+    ["bsc", "BNB", "5000000000000000000", "5 BNB"],
+  ];
+  for (const [profile, nativeAsset, maxWei, expectedGive] of nativeCases) {
+    const settings = makeSettings({
+      role: "bob",
+      profile,
+      chain_id: PROGRAM_PROFILES[profile].chain,
+      contract: PINNED_CONTRACT[profile],
+      contract_version: 1,
+      amount_micronoid: "20000000000",
+      amount_wei: maxWei,
+      alice_noid: null,
+      alice_eth: null,
+      bob_eth: null,
+    });
+    const code = inv.encodeCode(settings, BOB_ETH);
+    const pv = op.previewOf({ code, note: `${profile} native`, markTaken: true });
+    assert.equal(pv.network, profile);
+    assert.equal(pv.label, op.SPECS[profile].label);
+    assert.ok(pv.lines.some((l) => l.k === "You give" && l.v === expectedGive), `${profile} give line`);
+    if (nativeAsset !== "ETH") assert.equal(pv.asset, nativeAsset);
+
+    const pub = stub();
+    const { p } = poster(pub);
+    const posted = await p.post({ dir: tmpDir(), code, note: `${profile} native`, markTaken: true, confirm: pv.digest });
+    assert.equal(posted.status, "open");
+    assert.equal(pub.sent.length, 1);
+    assert.equal(one(pub.sent[0], "invite"), code);
+  }
+
+  // 3. ERC-20 preview & post across Base (USDC), Optimism (USDT/USDC), Arbitrum (USDT/USDC), Polygon (USDT/USDC), and BSC (18-dec USDT/USDC)
+  const erc20Cases = [
+    ["base", "USDC", "2500000000", "2500 USDC"],
+    ["optimism", "USDT", "2500000000", "2500 USDT"],
+    ["optimism", "USDC", "100500000", "100.5 USDC"],
+    ["arbitrum", "USDT", "2500000000", "2500 USDT"],
+    ["polygon", "USDT", "2500000000", "2500 USDT"],
+    ["bsc", "USDT", "2500000000000000000000", "2500 USDT"],
+    ["bsc", "USDC", "100123456789012345678", "100.123456789012345678 USDC"],
+  ];
+  for (const [profile, asset, units, expectedGive] of erc20Cases) {
+    const assetSpec = ASSET_SPECS[profile][asset];
+    const settings = {
+      ...makeSettings({
+        role: "bob",
+        profile,
+        chain_id: PROGRAM_PROFILES[profile].chain,
+        contract: PINNED_ERC20_CONTRACT[profile],
+        contract_version: 1,
+        amount_micronoid: "10000000",
+        alice_noid: null,
+        alice_eth: null,
+        bob_eth: null,
+      }),
+      v: 2,
+      eth_asset: asset,
+      eth_token: assetSpec.token,
+      eth_token_amount: units,
+    };
+    const code = inv.encodeCode(settings, BOB_ETH);
+    const pv = op.previewOf({ code, note: `${profile} ${asset}`, markTaken: false });
+    assert.equal(pv.network, profile);
+    assert.equal(pv.asset, asset);
+    assert.equal(pv.token, assetSpec.token);
+    assert.ok(pv.lines.some((l) => l.k === "You give" && l.v === expectedGive), `${profile} ${asset} give line`);
+    if (profile === "bsc") {
+      assert.ok(
+        pv.lines.some((l) => l.k === "Token custody" && /Binance-Peg/.test(l.v)),
+        "BSC stablecoin preview includes Binance-Peg custody advisory",
+      );
+    } else {
+      assert.equal(pv.lines.some((l) => l.k === "Token custody"), false);
+    }
+
+    const pub = stub();
+    const { p } = poster(pub);
+    const posted = await p.post({ dir: tmpDir(), code, note: `${profile} ${asset}`, markTaken: false, confirm: pv.digest });
+    assert.equal(posted.status, "open");
+    assert.equal(pub.sent.length, 1);
+    assert.equal(one(pub.sent[0], "invite"), code);
+  }
+
+  // 4. Refuses Base USDT, over-cap amounts (including 18-dec BSC +1 wei over 2500), and unsupported testnet profiles
+  const makeRawInviteCode = (obj) => {
+    const json = JSON.stringify(obj);
+    const data = Buffer.from(json, "utf8");
+    const chk = crypto.createHash("sha256").update(data).digest().subarray(0, 4);
+    return "no1dinv1:" + Buffer.concat([data, chk]).toString("base64url");
+  };
+
+  // Base USDT rejected (even as forged raw invite code)
+  const forgedBaseUsdt = makeRawInviteCode({
+    kind: "no1d-swap-invitation",
+    v: 2,
+    network: "base",
+    asset: "USDT",
+    token: ASSET_SPECS.optimism.USDT.token,
+    contract: PINNED_ERC20_CONTRACT.base,
+    contract_version: 1,
+    noid_micronoid: "10000000",
+    token_amount: "1000000",
+    bob_noid: BOB.bob_noid,
+    bob_eth: BOB_ETH,
+  });
+  assert.throws(() => op.termsOf(forgedBaseUsdt), (e) => e.status === 409);
+
+  // Over-cap native amounts rejected: >1 ETH on base, >5000 POL on polygon, >5 BNB on bsc
+  for (const [profile, overWei] of [
+    ["base", "1000000000000000001"],
+    ["polygon", "5000000000000000000001"],
+    ["bsc", "5000000000000000001"],
+  ]) {
+    const overNativeCode = makeRawInviteCode({
+      kind: "no1d-swap-invitation",
+      v: 1,
+      network: profile,
+      contract: PINNED_CONTRACT[profile],
+      contract_version: 1,
+      noid_micronoid: "10000000",
+      eth_wei: overWei,
+      bob_noid: BOB.bob_noid,
+      bob_eth: BOB_ETH,
+    });
+    assert.throws(() => op.termsOf(overNativeCode), (e) => e.status === 409, `${profile} over native cap refused`);
+  }
+
+  // Over-cap 18-dec BSC USDT (2500 + 1 base unit) rejected
+  const overBscUsdt = makeRawInviteCode({
+    kind: "no1d-swap-invitation",
+    v: 2,
+    network: "bsc",
+    asset: "USDT",
+    token: ASSET_SPECS.bsc.USDT.token,
+    contract: PINNED_ERC20_CONTRACT.bsc,
+    contract_version: 1,
+    noid_micronoid: "10000000",
+    token_amount: "2500000000000000000001",
+    bob_noid: BOB.bob_noid,
+    bob_eth: BOB_ETH,
+  });
+  assert.throws(() => op.termsOf(overBscUsdt), (e) => e.status === 409);
+
+  // Unsupported L2 testnet profile (`base-sepolia`) refused by offerpost SPECS with updated message
+  const baseSepoliaCode = inv.encodeCode(
+    makeSettings({
+      role: "bob",
+      profile: "base-sepolia",
+      chain_id: PROGRAM_PROFILES["base-sepolia"].chain,
+      contract: "0x" + "22".repeat(20),
+      contract_version: 1,
+      amount_micronoid: "10000000",
+      amount_wei: "1000000000000000",
+      alice_noid: null,
+      alice_eth: null,
+      bob_eth: null,
+    }),
+    BOB_ETH,
+  );
+  assert.throws(
+    () => op.termsOf(baseSepoliaCode),
+    (e) => e.status === 409 && /Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain/.test(e.message),
+  );
+});

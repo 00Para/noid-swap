@@ -9,14 +9,21 @@ const TEXTS = Object.freeze({
   alarm: "A swap needs you now.",
   needs_you: "A swap is waiting for you.",
   done: "A swap has finished.",
+  late_claim: "A swap needs you now.",
+  counterparty_funded: "Counterparty funded on Parano1d — waiting for finality.",
+  counterparty_locked: "Counterparty locked on-chain — waiting for finality.",
+  secret_revealed: "Secret revealed — claiming your funds now.",
+  deadline_closing: "Swap deadline is getting close — check your swap now.",
 });
 const TRAY_TEXT = "No1d Swap is still running in the tray because a swap is in progress. To quit, use Quit in the tray menu.";
 const CRASH_TEXT = "No1d Swap stopped after a second error. Open it again when you can.";
 const RATE_MS = 10 * 60 * 1000;
-const SWAP_ID = /^[0-9a-f]{32}$/;
+const SWAP_ID = /^(?:[0-9a-f]{32}|sol:(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
+const URGENT_KINDS = Object.freeze(new Set(["alarm", "late_claim", "secret_revealed", "deadline_closing"]));
 
 function createNotifier({ Notification, now = Date.now, onClick, title = "No1d Swap" }) {
-  const last = new Map();
+  const urgentLast = new Map();
+  const infoLast = new Map();
   const live = new Set(); // keeps a shown notification from being collected before the user clicks it
 
   function show(body, swapId) {
@@ -41,11 +48,12 @@ function createNotifier({ Notification, now = Date.now, onClick, title = "No1d S
     notify(kind, swapId) {
       if (!Object.prototype.hasOwnProperty.call(TEXTS, kind)) return false;
       const id = typeof swapId === "string" && SWAP_ID.test(swapId) ? swapId : null;
+      const bucket = URGENT_KINDS.has(kind) ? urgentLast : infoLast;
       const key = `${kind}|${id}`;
       const t = now();
-      const prev = last.get(key);
+      const prev = bucket.get(key);
       if (prev !== undefined && t - prev < RATE_MS) return false;
-      last.set(key, t);
+      bucket.set(key, t);
       return show(TEXTS[kind], id);
     },
     /** The second crash within ten minutes: not rate limited, no swap named. */
@@ -59,4 +67,4 @@ function createNotifier({ Notification, now = Date.now, onClick, title = "No1d S
   };
 }
 
-module.exports = { createNotifier, TEXTS, CRASH_TEXT, TRAY_TEXT, RATE_MS };
+module.exports = { createNotifier, TEXTS, CRASH_TEXT, TRAY_TEXT, RATE_MS, SWAP_ID, URGENT_KINDS };

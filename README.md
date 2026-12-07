@@ -1,8 +1,6 @@
 # No1d Swap
 
-A desktop program that swaps **NOID** (the coin of Parano1d) for **ETH**, **USDT**, or **USDC** (Ethereum) between two people, with no bridge in
-between. A contract on each chain holds the coins. Either both people get what they agreed on, or both get their own coins back
-after a deadline. Nobody else holds anybody's coins, and the contracts have no owner and no admin key.
+A desktop program for bridge-free atomic swaps between **NOID** (Parano1d) and **7 live mainnet networks** — **Ethereum L1**, **Base**, **Optimism**, **Arbitrum One**, **Polygon PoS**, **BNB Smart Chain**, and **Solana** — between two people, with no bridge and no custodian. A contract or immutable program on each chain holds the coins. Either both people get what they agreed on, or both get their own coins back after a deadline. Nobody else holds anybody's coins, and the HTLC contracts have no owner and no admin key.
 
 It is for **two people who have a reason to trust each other**, and for small amounts. Read "Limits and risks" before you use it.
 
@@ -10,6 +8,19 @@ The repository is called `noid-swap`. It holds the program, the swap tool behind
 logs of every real run.
 
 Documentation: https://00para.github.io/noid-swap-docs/
+
+**What's new in 0.5.0:**
+
+- **Multi-EVM Mainnet Launch (7 live networks total):** bridge-free swaps between **Parano1d (NOID)** and **Ethereum L1**, **Base**, **Optimism**, **Arbitrum One**, **Polygon PoS**, **BNB Smart Chain**, and **Solana** (native gas coins + allowlisted `USDT`/`USDC` stablecoins). All 5 new EVM mainnets are deployed, dual-RPC verified, and pinned in `swap-cli`, `eth/scripts/evm-chains.js`, and the desktop program (`HTLCPoseidonV2`: `0xa37960E5Fc51A90CA397c5221BFB7422EBC77733`, runtime hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`; `HTLCPoseidonERC20V2`: `0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8`, runtime hash `0x3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3`), with `HTLCPoseidonERC20V2` promoted to a required build-verified artifact.
+- **Unified `Your swaps` & UX leap:** unified EVM + Solana navigation under `Your swaps` (with chain filters), single-focus stage cards, inline SVG **Deposit QR codes** (zero external network fetches), **live finality progress** bars, taker-perspective Orderbook cards, Solana RPC health monitoring, and desktop milestone alerts.
+- **Solana Autopilot, Deposit Calculator, Managed Parano1d Swap-Wallet & `.no1dbackup` parity:** exact SOL/SPL + rent + fee **Deposit Calculator**, background watcher and terms-bound **Solana Autopilot**, **Managed Parano1d Swap-Wallet** (`fund`, `refund`, `sweep` directly from per-swap sealed NOID wallets), and encrypted **`.no1dbackup`** backup & restore parity covering Solana swaps, sidecar wallets, and posted offers.
+- **One-click encrypted Nostr `kind 32872` handover:** encrypted offer-to-swap bundle handover over Nostr relays (`kind 32872`) with Solana bundle digest binding and domain-locked Ed25519 signing, eliminating manual file passing when taking an offer.
+
+**What's new in 0.4.1:**
+
+- **Post Solana offers (`NOID ↔ SOL` and `NOID ↔ USDC`)** from the desktop app to the public offers board, with automatic per-offer sealed Solana keys (`sol-offers/<id>/sol-key.json`) and an in-app **rescue sweep** if coins are sent to an offer address.
+- **In-app Solana wallet & handoff tools:** live SOL + SPL USDC balance check (including ATA freeze status), SOL/SPL sweep preview & withdrawal directly from swap addresses, and one-click copy of Alice's `.bundle.json` swap file for her partner.
+- **Offline Solana recovery & UX polish:** `desktop/tools/recovery.js sol-passphrase <swap name>` for offline key recovery, explicit backup notices for `sol/*.sol.json` and offer keys (which live outside `.no1dbackup`), visible Swap Inspector check actions, auto-selected next step, and plain-language role labels.
 
 **What's new in 0.4.0:**
 
@@ -42,8 +53,12 @@ Documentation: https://00para.github.io/noid-swap-docs/
 
 The program shows the same card under "Limits and risks". In short:
 
-- **Caps per swap.** On Ethereum mainnet, at most **20,000 NOID and 1 ETH**. On the Sepolia test network, at most **20 NOID and
-  0.01 ETH**. The program refuses more. Parano1d has no test network, so the NOID is real money in every swap, also on Sepolia.
+- **Caps per swap (early mainnet limits).** The program enforces hard per-swap caps in both `swap-cli` and the desktop UI and refuses anything above them:
+  - **Ethereum L1, Base, Optimism, Arbitrum One:** at most **20,000 NOID**, **1 ETH**, and **2,500 USDT/USDC** (`USDC` only on Base).
+  - **Polygon PoS:** at most **20,000 NOID**, **5,000 POL**, and **2,500 USDT/USDC**.
+  - **BNB Smart Chain:** at most **20,000 NOID**, **5 BNB**, and **2,500 USDT/USDC** (18-decimal Binance-Peg tokens).
+  - **Solana Mainnet:** at most **500 NOID**, **25 SOL**, and **2,500 USDC** (SPL).
+  - **Test networks (Sepolia, Base/OP/Arbitrum Sepolia, Polygon Amoy, BSC Testnet, Solana Devnet, local rehearsal):** at most **20 NOID**, **0.01 ETH** (`50 POL`, `0.05 BNB`, `0.5 SOL`), and **25 USDT/USDC**. Parano1d has no test network, so the NOID is real money in every swap, including on testnets.
 - **Three ways to lose.**
   1. If you sell ETH and your computer is off after Alice takes the ETH: your program has at least about 75 minutes to claim the
      NOID. If it misses that, Alice can take the NOID back and you have lost the ETH.
@@ -121,9 +136,20 @@ contract.
 Ethereum mainnet is open only in the desktop program and only within the caps (including posting an invitation to the public web offers board). The terminal console, the built-in Nostr handover board, contract
 version 2, the stock-wallet variant and the SHA-256 lock stay test-only. Why a swap runs this way is below.
 
-**The Ethereum contracts on mainnet** (both deployed from single-use keys, with no owner, no admin key, no pause, no upgrade and no fee; both verified on Sourcify as `exact_match`, and both code hashes compiled into the swap tool, which refuses a contract with any other code):
-- **ETH (`HTLCPoseidonV2`)**: `0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70` (deployed 2026-11-20; [`eth/contracts/HTLCPoseidonV2.sol`](eth/contracts/HTLCPoseidonV2.sol); code hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`). On Sepolia: `0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF`.
-- **USDT / USDC (`HTLCPoseidonERC20`)**: `0x921f6A054D99cAf681D74Ca1508476B914F98507` (deployed 2026-12-01, block `26,537,894`, tx `0xc8393496e992ebbec3bf27a05544e6aab0c7e6ce0c6c713a5baa408be2787f74`; [`eth/contracts/HTLCPoseidonERC20.sol`](eth/contracts/HTLCPoseidonERC20.sol); Sourcify `exact_match` at [repo.sourcify.dev](https://repo.sourcify.dev/1/0x921f6A054D99cAf681D74Ca1508476B914F98507); code hash `0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624`; allowlisted mainnet tokens USDT `0xdAC17F958D2ee523a2206206994597C13D831ec7` and USDC `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`). On Sepolia: `0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`.
+**Live Mainnet Networks & Pinned Contracts (7 networks; zero admin keys, zero upgrades, zero protocol fees, all bytecode/ELF hashes compiled in and enforced fail-closed):**
+
+| Network | Chain / Cluster | Native Asset & Contract / Program | Allowlisted Stablecoins & Contract | Early Mainnet Caps |
+|---|---|---|---|---|
+| **Ethereum L1** | Chain `1` | **ETH** — `HTLCPoseidonV2` `0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70` (Sourcify `exact_match`; hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`) | **USDT / USDC** — `HTLCPoseidonERC20` `0x921f6A054D99cAf681D74Ca1508476B914F98507` (Sourcify `exact_match`; hash `0xb9237752a1eaca85e0d07a24d9861a63522b74aceb0211268123de1f840dd624`) | 20,000 NOID / 1 ETH / 2,500 USDT or USDC |
+| **Base** | Chain `8453` | **ETH** — `HTLCPoseidonV2` `0xa37960E5Fc51A90CA397c5221BFB7422EBC77733` (hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`) | **USDC** (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) — `HTLCPoseidonERC20V2` `0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8` (hash `0x3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3`) | 20,000 NOID / 1 ETH / 2,500 USDC |
+| **Optimism** | Chain `10` | **ETH** — `HTLCPoseidonV2` `0xa37960E5Fc51A90CA397c5221BFB7422EBC77733` (hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`) | **USDT / USDC** — `HTLCPoseidonERC20V2` `0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8` (hash `0x3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3`) | 20,000 NOID / 1 ETH / 2,500 USDT or USDC |
+| **Arbitrum One** | Chain `42161` | **ETH** — `HTLCPoseidonV2` `0xa37960E5Fc51A90CA397c5221BFB7422EBC77733` (hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`) | **USDT / USDC** — `HTLCPoseidonERC20V2` `0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8` (hash `0x3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3`) | 20,000 NOID / 1 ETH / 2,500 USDT or USDC |
+| **Polygon PoS** | Chain `137` | **POL** — `HTLCPoseidonV2` `0xa37960E5Fc51A90CA397c5221BFB7422EBC77733` (hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`) | **USDT / USDC** — `HTLCPoseidonERC20V2` `0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8` (hash `0x3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3`) | 20,000 NOID / 5,000 POL / 2,500 USDT or USDC |
+| **BNB Smart Chain** | Chain `56` | **BNB** — `HTLCPoseidonV2` `0xa37960E5Fc51A90CA397c5221BFB7422EBC77733` (hash `0xf510d2a368c730339fa7cf5e023bcf2429d5732793f043e03025780bb7043ff3`) | **USDT / USDC** (18-dec Binance-Peg) — `HTLCPoseidonERC20V2` `0x7a39A989e423a34Fe9f000dbad90A66Da6A7afE8` (hash `0x3d9a5ca21933ca24ec323a6b46f5b6c5c061aa29d5addd3f518ae53326a36fb3`) | 20,000 NOID / 5 BNB / 2,500 USDT or USDC |
+| **Solana** | `mainnet-beta` | **SOL** — `sol_htlc` `28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW` (upgrade authority revoked, dual-RPC ELF pinned) | **USDC** (SPL `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`) — same immutable `sol_htlc` program | 500 NOID / 25 SOL / 2,500 USDC |
+
+- **Sepolia testnet pins:** `HTLCPoseidonV2` `0x48Ce4D6cf3c175737532017e82B9261b51F8E5eF`, `HTLCPoseidonERC20` `0xDD5e29c87DA2465e0Ecf7cc7805a6fBFBf608B33`.
+- **No external third-party audit:** every security review in this repository was performed internally. Keep amounts small and within the early mainnet caps.
 
 ## Back up a swap, and restore it
 
@@ -164,11 +190,7 @@ Full design: [`docs/protocol-design.md`](docs/protocol-design.md).
 
 ## What it is not
 
-Not a bridge, no wrapped NOID, nobody holds anybody's coins. Pairwise trades only: NOID against ETH, USDT, or USDC (allowlisted
-only via `eth/contracts/HTLCPoseidonERC20.sol`; arbitrary ERC-20 tokens and the legacy `eth/contracts/HTLCERC20.sol` are refused,
-because a token that blocks or fails a payout could publish the secret without paying, and even USDT/USDC carry Tether/Circle
-freeze/blacklist/upgrade risk), or, from version 0.4.0, against SOL or USDC on Solana (pinned program and mints only). Not a market: the two people find each
-other and agree on a price elsewhere (or via an invitation posted from the program to the public web offers board). The program does not set a price. The built-in Nostr handover board (automatic offer matching and handover inside the console) stays test-only and is refused on mainnet.
+Not a bridge, no wrapped NOID, nobody holds anybody's coins. Pairwise trades only: NOID against native coins and allowlisted stablecoins (`ETH`, `POL`, `BNB`, `USDT`, `USDC` across Ethereum L1, Base, Optimism, Arbitrum One, Polygon PoS, and BNB Smart Chain via `HTLCPoseidonV2.sol`, `HTLCPoseidonERC20.sol`, and `HTLCPoseidonERC20V2.sol`; arbitrary ERC-20 tokens and legacy `HTLCERC20.sol` are refused because a token that blocks or fails a payout could publish the secret without paying, and even USDT/USDC carry Tether/Circle/Binance-Peg freeze, blacklist, upgrade, and depeg risk), or against `SOL` or allowlisted SPL `USDC` on Solana (pinned immutable program and mints only). Not a market: the two people agree on a price themselves; the program never sets a price. Encrypted offer-to-swap handovers (`kind 32872`) over Nostr relays carry only sealed swap invitations/bundles between the two counterparties.
 
 ## What has run
 
@@ -225,7 +247,7 @@ funding to Alice's side done. These rehearsals have no log in `docs/`.
 | `eth/` | Hardhat project: `HTLC.sol` (ETH), `HTLCERC20.sol`, `HTLCPoseidon.sol` + `Poseidon2b.sol`, `scripts/live.js` (deploy, lock, claim, refund, sweep on a test network or, with `--mainnet` and a fee cap, on Ethereum), `scripts/secret.js` | 562 on Windows (2 pending: two symlink tests skip there); the Linux and macOS count was not re-taken |
 | `parano1d/` | `contracts/htlc.pruv` (`HashTimeLock`), the v2 fixed-fee variant, example params (never fund them), a Rust harness that builds, proves and verifies real calls against the vendored node code | 37 (+1 ignored benchmark); `pruv verify` passes |
 | `equiv/` | The equivalence proof: `portable/` (no_std Poseidon2b + Derive + SHA-256), `reference/` (parity with the vendored code, 100,000 inputs), `zkvm/` (RISC Zero guest and host, `equiv-prove`) | 23 + 3 + 14; receipts proved and verified |
-| `btc/` | Prototype library, not part of the 0.4.0 program (not shown in the desktop program, mainnet gate closed) | 91 (`node --test`) |
+| `btc/` | Prototype library, not part of the 0.5.0 program (not shown in the desktop program, mainnet gate closed) | 91 (`node --test`) |
 | `scripts/live/` | The versioned live-run shell helpers (setup, prepare, fund, tick, watch, lock, reveal, claim, refund, recover, wallet): one script per step, nothing sent without an explicit flag | self-test 780 cases (bash 5.2, no network) |
 | `scripts/` | `setup.sh` / `setup.ps1` (build and test everything), `fetch-vendor.sh` | — |
 | `docs/protocol-design.md` | The protocol: roles, ETH and BTC flows, timeout inequalities with worked examples, the equivalence proof, the lock contract, threat model, parameters, open questions | design v1, timeouts re-derived from measurements |
@@ -244,9 +266,7 @@ Each component's `README.md` is the source of truth for that component.
 
 ## Status and warnings
 
-- **Caps.** 20,000 NOID and 1 ETH per swap on Ethereum mainnet; 20 NOID and 0.01 ETH on Sepolia and the rehearsal chain. The caps are
-  enforced in the swap's settings file and again in the swap tool's profile. `eth/scripts/live.js` refuses Ethereum mainnet unless
-  `--mainnet` is given with a fee cap and a swap file. Use amounts you can lose.
+- **Caps.** Early mainnet per-swap caps are enforced in both the desktop UI and `swap-cli`: 20,000 NOID and 1 ETH on Ethereum L1/Base/Optimism/Arbitrum One (5,000 POL on Polygon PoS, 5 BNB on BSC), 2,500 USDT/USDC across all supported EVM mainnets (`USDC` only on Base), and 500 NOID / 25 SOL / 2,500 USDC on Solana Mainnet; testnets stay at 20 NOID / 0.01 ETH (`50 POL`, `0.05 BNB`, `0.5 SOL`) / 25 USDT/USDC. `eth/scripts/live.js` refuses any mainnet chain unless `--mainnet` is given with a fee cap and a swap file. Use amounts you can lose.
 - **What opened on 2026-11-20, tested offline only.** Ethereum mainnet in the desktop program (version 0.1.5): the mainnet form,
   default fee cap 1 gwei, two public Ethereum endpoints, Bob's extra approval statement, the signed release notice; and the launch
   screens: addresses shown whole and read back after a copy, the rate, fees and worst-case times before the first click, a

@@ -31,6 +31,9 @@ const {
   buildRefundIx,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
+  buildSplCloseAccountIx,
+  buildSplTransferCheckedIx,
+  buildSystemTransferIx,
   buildDummySignedTransaction,
   buildTransaction,
   decodeShortVec,
@@ -574,4 +577,166 @@ test("MEDIUM-6 & INFO-3: legacy transaction sanitization parity and 1232-byte li
   assert.equal(decDummy.signaturesValid, false);
   assert.equal(decDummy.signatures.length, 1);
   assert.deepEqual(decDummy.signatures[0], Buffer.alloc(64, 0));
+});
+
+test("buildSystemTransferIx, buildSplTransferCheckedIx, and buildSplCloseAccountIx wire layouts, metas, round-trips, and validation", () => {
+  const fromKp = keypairFromSeed(Buffer.alloc(32, 0x71));
+  const toKp = keypairFromSeed(Buffer.alloc(32, 0x72));
+  const fromPk = fromKp.publicKey32;
+  const toPk = toKp.publicKey32;
+  const srcTa = findAssociatedTokenAddressSync(fromPk, MAINNET_USDC_MINT).pubkey;
+  const dstTa = findAssociatedTokenAddressSync(toPk, MAINNET_USDC_MINT).pubkey;
+  const blockhash = crypto.createHash("sha256").update("sweep-ix-bh").digest();
+
+  // 1. SystemProgram::Transfer (tag u32 LE = 2 + u64 LE lamports = 12 bytes)
+  const lamports = 1_234_567_890n;
+  const sysIx = buildSystemTransferIx({ fromPubkey: fromPk, toPubkey: toPk, lamports });
+  assert.deepEqual(sysIx.programId, SYSTEM_PROGRAM_ID);
+  assert.equal(sysIx.data.length, 12);
+  assert.equal(sysIx.data.readUInt32LE(0), 2);
+  assert.equal(sysIx.data.readBigUInt64LE(4), lamports);
+  assert.deepEqual(sysIx.keys, [
+    { pubkey: fromPk, isSigner: true, isWritable: true },
+    { pubkey: toPk, isSigner: false, isWritable: true },
+  ]);
+
+  // Validation errors for buildSystemTransferIx
+  assert.throws(() => buildSystemTransferIx({ fromPubkey: fromPk, toPubkey: toPk, lamports: 0n }), /greater than 0/i);
+  assert.throws(() => buildSystemTransferIx({ fromPubkey: fromPk, toPubkey: toPk, lamports: -1n }));
+  assert.throws(() => buildSystemTransferIx({ fromPubkey: fromPk, toPubkey: toPk, lamports: 1n << 64n }));
+  assert.throws(() => buildSystemTransferIx({ fromPubkey: "not-base58!!!", toPubkey: toPk, lamports: 1n }));
+  assert.throws(() => buildSystemTransferIx({ fromPubkey: fromPk, toPubkey: Buffer.alloc(16), lamports: 1n }));
+
+  // 2. SPL Token v1 TransferChecked (tag u8 = 12 + u64 LE amount + u8 decimals = 10 bytes)
+  const splAmount = 98_765_432n;
+  const xferIx = buildSplTransferCheckedIx({
+    sourceTa: srcTa,
+    mint: MAINNET_USDC_MINT,
+    destinationTa: dstTa,
+    owner: fromPk,
+    amount: splAmount,
+    decimals: 6,
+  });
+  assert.deepEqual(xferIx.programId, SPL_TOKEN_PROGRAM_ID);
+  assert.equal(xferIx.data.length, 10);
+  assert.equal(xferIx.data[0], 12);
+  assert.equal(xferIx.data.readBigUInt64LE(1), splAmount);
+  assert.equal(xferIx.data[9], 6);
+  assert.deepEqual(xferIx.keys, [
+    { pubkey: srcTa, isSigner: false, isWritable: true },
+    { pubkey: MAINNET_USDC_MINT, isSigner: false, isWritable: false },
+    { pubkey: dstTa, isSigner: false, isWritable: true },
+    { pubkey: fromPk, isSigner: true, isWritable: false },
+  ]);
+
+  // Boundary decimals 0 and 18 accepted; out-of-range decimals & bad amounts rejected
+  assert.equal(
+    buildSplTransferCheckedIx({
+      sourceTa: srcTa,
+      mint: MAINNET_USDC_MINT,
+      destinationTa: dstTa,
+      owner: fromPk,
+      amount: 1n,
+      decimals: 0,
+    }).data[9],
+    0
+  );
+  assert.equal(
+    buildSplTransferCheckedIx({
+      sourceTa: srcTa,
+      mint: MAINNET_USDC_MINT,
+      destinationTa: dstTa,
+      owner: fromPk,
+      amount: (1n << 64n) - 1n,
+      decimals: 18,
+    }).data[9],
+    18
+  );
+  assert.throws(
+    () =>
+      buildSplTransferCheckedIx({
+        sourceTa: srcTa,
+        mint: MAINNET_USDC_MINT,
+        destinationTa: dstTa,
+        owner: fromPk,
+        amount: 0n,
+        decimals: 6,
+      }),
+    /greater than 0/i
+  );
+  assert.throws(
+    () =>
+      buildSplTransferCheckedIx({
+        sourceTa: srcTa,
+        mint: NATIVE_SOL_MINT,
+        destinationTa: dstTa,
+        owner: fromPk,
+        amount: 1n,
+        decimals: 6,
+      }),
+    /NATIVE_SOL_MINT/i
+  );
+  for (const badDec of [-1, 19, 1.5, NaN, "6"]) {
+    assert.throws(() =>
+      buildSplTransferCheckedIx({
+        sourceTa: srcTa,
+        mint: MAINNET_USDC_MINT,
+        destinationTa: dstTa,
+        owner: fromPk,
+        amount: 1n,
+        decimals: badDec,
+      })
+    );
+  }
+
+  // 3. SPL Token v1 CloseAccount (tag u8 = 9 = 1 byte)
+  const closeTaIx = buildSplCloseAccountIx({
+    account: srcTa,
+    destination: fromPk,
+    owner: fromPk,
+  });
+  assert.deepEqual(closeTaIx.programId, SPL_TOKEN_PROGRAM_ID);
+  assert.deepEqual(closeTaIx.data, Buffer.from([9]));
+  assert.deepEqual(closeTaIx.keys, [
+    { pubkey: srcTa, isSigner: false, isWritable: true },
+    { pubkey: fromPk, isSigner: false, isWritable: true },
+    { pubkey: fromPk, isSigner: true, isWritable: false },
+  ]);
+  assert.throws(
+    () => buildSplCloseAccountIx({ account: srcTa, destination: srcTa, owner: fromPk }),
+    /distinct/i
+  );
+  assert.throws(() => buildSplCloseAccountIx({ account: "bad", destination: fromPk, owner: fromPk }));
+
+  // 4. Full SPL sweep transaction round-trip (CU limit + CU price + CreateAtaIdempotent + TransferChecked + CloseAccount)
+  const createAtaIx = buildCreateAtaIdempotentIx({
+    payer: fromPk,
+    owner: toPk,
+    mint: MAINNET_USDC_MINT,
+  });
+  const signedSpl = signTransaction({
+    feePayer: fromPk,
+    recentBlockhash: blockhash,
+    instructions: [
+      buildSetComputeUnitLimitIx(150_000),
+      buildSetComputeUnitPriceIx(1_000n),
+      createAtaIx,
+      xferIx,
+      closeTaIx,
+    ],
+    signers: [fromKp],
+  });
+  const decSpl = decodeTransaction(signedSpl.txBytes);
+  assert.equal(decSpl.signaturesValid, true);
+  assert.equal(decSpl.header.numRequiredSignatures, 1);
+  assert.equal(decSpl.instructions.length, 5);
+  assert.deepEqual(decSpl.instructions[3].programId, SPL_TOKEN_PROGRAM_ID);
+  assert.equal(decSpl.instructions[3].data[0], 12);
+  assert.equal(decSpl.instructions[3].data.readBigUInt64LE(1), splAmount);
+  assert.equal(decSpl.instructions[3].data[9], 6);
+  assert.deepEqual(decSpl.instructions[4].programId, SPL_TOKEN_PROGRAM_ID);
+  assert.deepEqual(decSpl.instructions[4].data, Buffer.from([9]));
+  // Owner/destination merged with feePayer as writable signer
+  assert.equal(decSpl.instructions[4].keys[1].isSigner, true);
+  assert.equal(decSpl.instructions[4].keys[1].isWritable, true);
 });

@@ -68,6 +68,10 @@ const ASSET_NORMALIZE = Object.freeze(
   Object.assign(Object.create(null), {
     ETH: "ETH",
     eth: "ETH",
+    POL: "POL",
+    pol: "POL",
+    BNB: "BNB",
+    bnb: "BNB",
     USDT: "USDT",
     usdt: "USDT",
     USDC: "USDC",
@@ -201,11 +205,17 @@ function formatQuoteSummary(order, opts = {}) {
 
 function issuerAdvisoryFor(chain, asset) {
   if (chain === "sol") return solInv.issuerFreezeWarning(asset);
-  if (chain === "eth" && asset === "USDT") {
-    return "USDT on Ethereum is issued by Tether, which retains blacklist/freeze authority over token balances.";
+  if (chain === "bsc" && (asset === "USDT" || asset === "USDC")) {
+    return `${asset} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.`;
   }
-  if (chain === "eth" && asset === "USDC") {
-    return "USDC on Ethereum is issued by Circle, which retains blacklist/freeze authority over token balances.";
+  if (chain && chain !== "btc" && chain in ob.CHAIN_SPECS) {
+    const label = ob.CHAIN_SPECS[chain].label;
+    if (asset === "USDT") {
+      return `USDT on ${label} is issued by Tether, which retains blacklist/freeze authority over token balances.`;
+    }
+    if (asset === "USDC") {
+      return `USDC on ${label} is issued by Circle, which retains blacklist/freeze authority over token balances.`;
+    }
   }
   return null;
 }
@@ -221,6 +231,16 @@ function toOrderDto(order, now, opts = {}) {
     order.priceQuoteUnitsPerNoidScaled !== undefined && order.priceQuoteUnitsPerNoidScaled !== null
       ? BigInt(order.priceQuoteUnitsPerNoidScaled)
       : (quoteUnits * ob.PRICE_SCALE_MICRO) / noidMicro;
+
+  const handover =
+    order.handover &&
+    typeof order.handover === "object" &&
+    !Array.isArray(order.handover) &&
+    order.handover.v === 1 &&
+    typeof order.handover.pub === "string" &&
+    /^[0-9a-f]{64}$/.test(order.handover.pub)
+      ? { v: 1, pub: order.handover.pub }
+      : null;
 
   return {
     id: ob.sanitizeDisplayText(String(order.id || ""), 64),
@@ -250,6 +270,7 @@ function toOrderDto(order, now, opts = {}) {
       : {}),
     has_invite: Boolean(order.invite),
     invite: order.invite ? ob.sanitizeDisplayText(String(order.invite), 2048) : null,
+    handover,
     source: order.source === "maker" ? "maker" : "board",
     note: ob.sanitizeDisplayText(typeof order.note === "string" ? order.note : "", ob.NOTE_MAX),
     deviation_bps:

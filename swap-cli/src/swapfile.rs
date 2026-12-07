@@ -171,15 +171,21 @@ impl EthParams {
 fn validate_eth_asset(profile: ProfileName, eth: &EthParams) -> Result<(), SwapFileError> {
     let inv = SwapFileError::Invalid;
     match eth.asset {
-        EthAsset::Eth => {
+        EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb => {
+            eth.asset.validate_for_profile(profile).map_err(inv)?;
             if eth.token.is_some() {
-                return Err(inv("eth.token must not be set for native ETH".into()));
+                return Err(inv(format!("eth.token must not be set for native {}", eth.asset.ticker())));
             }
         }
         EthAsset::Usdt | EthAsset::Usdc => {
             if eth.lock_kind != LockKind::Poseidon {
+                let contract = if profile.uses_erc20_v2() {
+                    "HTLCPoseidonERC20V2"
+                } else {
+                    "HTLCPoseidonERC20"
+                };
                 return Err(inv(format!(
-                    "ERC-20 asset `{}` requires --eth-lock-kind poseidon (HTLCPoseidonERC20); the sha256 lock kind supports native ETH only",
+                    "ERC-20 asset `{}` requires --eth-lock-kind poseidon ({contract}); the sha256 lock kind supports native assets only",
                     eth.asset
                 )));
             }
@@ -218,7 +224,7 @@ pub struct SwapParams {
     pub variant: Variant,
     /// The timing profile (`params::ProfileName`): every gate number is read from it. `production` is the
     /// default and is not written, so a file without the field is a production file and keeps its digest.
-    #[serde(default, skip_serializing_if = "ProfileName::is_production")]
+    #[serde(default, skip_serializing_if = "ProfileName::is_default")]
     pub profile: ProfileName,
     /// Which Parano1d contract holds the NOID (`params::ContractVersion`): `1` = `HashTimeLock`, `2` =
     /// `HashTimeLockV2` (every close pays exactly `max_fee`). `1` is the default and is not written, so a file
@@ -342,11 +348,11 @@ impl SwapPublic {
         if kind == LockKind::Poseidon && variant != Variant::Raw {
             return Err(SwapFileError::Invalid(poseidon_raw_only_message()));
         }
-        let pin = params::code_hash_for_asset(kind, eth.asset).map_err(SwapFileError::Invalid)?;
+        let pin = params::code_hash_for_profile_asset(profile, kind, eth.asset).map_err(SwapFileError::Invalid)?;
         match eth.code_hash {
             None => eth.code_hash = Some(pin),
             Some(h) if h == pin => {}
-            Some(h) => return Err(SwapFileError::Invalid(other_contract_message_for(kind, eth.asset, "eth.code_hash", &h))),
+            Some(h) => return Err(SwapFileError::Invalid(other_contract_message_for_profile(profile, kind, eth.asset, "eth.code_hash", &h))),
         }
         let d = g.alice_deadline_eth(h_create).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         g.check_i5(h_create, d).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
@@ -486,13 +492,22 @@ impl SwapPublic {
         if p.eth.amount_wei == 0 || p.eth.alice_receiver == [0u8; 20] || p.eth.bob_sender == [0u8; 20] {
             return Err(inv("eth params incomplete".into()));
         }
+        if p.eth.contract == [0u8; 20] {
+            return Err(inv(format!(
+                "all-zero HTLC contract address is refused on {} for asset `{}`",
+                p.profile, p.eth.asset
+            )));
+        }
+        if kind == LockKind::Poseidon {
+            params::check_pinned_htlc_address(p.profile, p.eth.asset, p.eth.contract).map_err(inv)?;
+        }
         // REVIEW-3 F1: one contract only. The pin must be the code hash compiled into this build (a missing pin included),
         // so a bundle or a file from a counterparty or another build that names a look-alike HTLC is refused here, on
         // `build`, `new-bob` and `load` alike.
-        let pin = params::code_hash_for_asset(kind, p.eth.asset).map_err(inv)?;
+        let pin = params::code_hash_for_profile_asset(p.profile, kind, p.eth.asset).map_err(inv)?;
         match p.eth.code_hash {
             Some(h) if h == pin => {}
-            Some(h) => return Err(inv(other_contract_message_for(kind, p.eth.asset, "eth.code_hash", &h))),
+            Some(h) => return Err(inv(other_contract_message_for_profile(p.profile, kind, p.eth.asset, "eth.code_hash", &h))),
             None => return Err(inv(format!("eth.code_hash is not pinned; this build pins 0x{} for lock kind {kind} / asset {} (REVIEW-3 F1)", hex::encode(pin), p.eth.asset))),
         }
         if p.eth.alice_receiver == p.eth.bob_sender {
@@ -541,9 +556,10 @@ impl SwapPublic {
         if p.eth.token != terms.eth_token {
             return Err(bad("eth.token (ERC-20 token contract address)"));
         }
-        if terms.eth_asset.is_eth() && terms.eth_token.is_some() {
-            return Err(SwapFileError::Invalid("your terms set eth.token for native ETH".into()));
+        if terms.eth_asset.is_native() && terms.eth_token.is_some() {
+            return Err(SwapFileError::Invalid(format!("your terms set eth.token for native {}", terms.eth_asset.ticker())));
         }
+        terms.eth_asset.validate_for_profile(terms.profile).map_err(SwapFileError::Invalid)?;
         if terms.eth_asset.is_erc20() && terms.eth_token != params::allowed_token_address(terms.profile, terms.eth_asset) {
             return Err(SwapFileError::Invalid(format!(
                 "your eth.token is not the allowlisted {} token for the {} profile",
@@ -573,13 +589,24 @@ impl SwapPublic {
         if p.eth.chain_id != terms.eth_chain_id {
             return Err(bad("eth.chain_id"));
         }
+        if terms.eth_contract == [0u8; 20] {
+            return Err(SwapFileError::Invalid(format!(
+                "all-zero HTLC contract address is refused on {} for asset `{}`",
+                terms.profile, terms.eth_asset
+            )));
+        }
+        if terms.lock_kind == LockKind::Poseidon {
+            params::check_pinned_htlc_address(terms.profile, terms.eth_asset, terms.eth_contract)
+                .map_err(SwapFileError::Invalid)?;
+        }
         if p.eth.contract != terms.eth_contract {
             return Err(bad("eth.contract (pinned HTLC deployment)"));
         }
         // REVIEW-3 F1: Bob's own terms must name the contract compiled into this build, and the bundle must pin the same.
-        let expected_pin = params::code_hash_for_asset(p.eth.lock_kind, p.eth.asset).map_err(SwapFileError::Invalid)?;
+        let expected_pin = params::code_hash_for_profile_asset(p.profile, p.eth.lock_kind, p.eth.asset).map_err(SwapFileError::Invalid)?;
         if terms.eth_code_hash != expected_pin {
-            return Err(SwapFileError::Invalid(other_contract_message_for(
+            return Err(SwapFileError::Invalid(other_contract_message_for_profile(
+                p.profile,
                 p.eth.lock_kind,
                 p.eth.asset,
                 "your eth.code_hash",
@@ -631,21 +658,25 @@ pub fn other_contract_message(what: &str, got: &[u8; 32]) -> String {
     other_contract_message_for(LockKind::Sha256, EthAsset::Eth, what, got)
 }
 
-/// [`other_contract_message`] for the code hash of a given `(lock_kind, asset)` pair.
-/// The three contracts (`HTLC`, `HTLCPoseidonV2`, `HTLCPoseidonERC20`) are never interchangeable.
-pub fn other_contract_message_for(kind: LockKind, asset: EthAsset, what: &str, got: &[u8; 32]) -> String {
+/// [`other_contract_message`] for the code hash of a given `(profile, lock_kind, asset)` triple.
+/// The contracts (`HTLC`, `HTLCPoseidonV2`, `HTLCPoseidonERC20`, `HTLCPoseidonERC20V2`) are never interchangeable.
+pub fn other_contract_message_for_profile(profile: ProfileName, kind: LockKind, asset: EthAsset, what: &str, got: &[u8; 32]) -> String {
     let (name, pin) = match (kind, asset) {
-        (LockKind::Sha256, EthAsset::Eth) => ("HTLC", params::HTLC_CODE_HASH),
-        (LockKind::Poseidon, EthAsset::Eth) => ("HTLCPoseidonV2", params::HTLC_POSEIDON_V2_CODE_HASH),
+        (LockKind::Sha256, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => ("HTLC", params::HTLC_CODE_HASH),
+        (LockKind::Poseidon, EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb) => ("HTLCPoseidonV2", params::HTLC_POSEIDON_V2_CODE_HASH),
+        (LockKind::Poseidon, EthAsset::Usdt | EthAsset::Usdc) if profile.uses_erc20_v2() => {
+            ("HTLCPoseidonERC20V2", params::HTLC_POSEIDON_ERC20_V2_CODE_HASH)
+        }
         (LockKind::Poseidon, EthAsset::Usdt | EthAsset::Usdc) => ("HTLCPoseidonERC20", params::HTLC_POSEIDON_ERC20_CODE_HASH),
         (LockKind::Sha256, EthAsset::Usdt | EthAsset::Usdc) => {
+            let contract = if profile.uses_erc20_v2() { "HTLCPoseidonERC20V2" } else { "HTLCPoseidonERC20" };
             return format!(
-                "{what} 0x{}: ERC-20 asset `{asset}` requires --eth-lock-kind poseidon (HTLCPoseidonERC20); the sha256 lock kind supports native ETH only",
+                "{what} 0x{}: ERC-20 asset `{asset}` requires --eth-lock-kind poseidon ({contract}); the sha256 lock kind supports native assets only",
                 hex::encode(got)
             );
         }
     };
-    if asset.is_eth() {
+    if asset.is_native() {
         format!(
             "{what} 0x{} is not the {name} code hash compiled into this build, 0x{}: a different value means a different contract, and no option accepts one (REVIEW-3 F1; the lock kind of this swap is {kind})",
             hex::encode(got),
@@ -658,6 +689,11 @@ pub fn other_contract_message_for(kind: LockKind, asset: EthAsset, what: &str, g
             hex::encode(pin)
         )
     }
+}
+
+/// [`other_contract_message`] for the code hash of a given `(lock_kind, asset)` pair (L1/V1 default).
+pub fn other_contract_message_for(kind: LockKind, asset: EthAsset, what: &str, got: &[u8; 32]) -> String {
+    other_contract_message_for_profile(ProfileName::Production, kind, asset, what, got)
 }
 
 /// Why the `poseidon` kind is refused for the stock-wallet variant (docs/poseidon-leg.md section 4).
@@ -1102,15 +1138,35 @@ impl WalletRecord {
 
     /// Seal `m` for the swap whose public digest is `public_digest`.
     pub fn seal(m: &Secret, address: &Address, payout: Option<&Address>, pass: &Passphrase, kdf: &KdfParams, public_digest: [u8; 32]) -> Result<Self, SwapFileError> {
+        Self::seal_with_label(AAD_LABEL_WALLET, m, address, payout, pass, kdf, public_digest)
+    }
+
+    /// Seal `m` with a dedicated domain-separation label (for example [`AAD_LABEL_WALLET`] on ETH
+    /// swap files vs [`crate::sol_swapfile::AAD_LABEL_SOL_WALLET`] on Solana swap files), binding
+    /// the AEAD ciphertext to `(label, public_digest, address, payout)`.
+    pub fn seal_with_label(
+        label: &[u8],
+        m: &Secret,
+        address: &Address,
+        payout: Option<&Address>,
+        pass: &Passphrase,
+        kdf: &KdfParams,
+        public_digest: [u8; 32],
+    ) -> Result<Self, SwapFileError> {
         let address = address.to_bech32();
         let payout = payout.map(Address::to_bech32);
-        let secret = EncryptedSecret::seal_labeled(m, pass, kdf, public_digest, AAD_LABEL_WALLET, &Self::context(&address, payout.as_deref()))?;
+        let secret = EncryptedSecret::seal_labeled(m, pass, kdf, public_digest, label, &Self::context(&address, payout.as_deref()))?;
         Ok(Self { address, secret, payout })
     }
 
     /// Open the wallet secret `m`; it must derive this record's address.
     pub fn open(&self, pass: &Passphrase, public_digest: [u8; 32]) -> Result<Secret, SwapFileError> {
-        let m = self.secret.open_labeled(pass, public_digest, AAD_LABEL_WALLET, &Self::context(&self.address, self.payout.as_deref()))?;
+        self.open_with_label(AAD_LABEL_WALLET, pass, public_digest)
+    }
+
+    /// Open the wallet secret `m` sealed under `label`; it must derive this record's address.
+    pub fn open_with_label(&self, label: &[u8], pass: &Passphrase, public_digest: [u8; 32]) -> Result<Secret, SwapFileError> {
+        let m = self.secret.open_labeled(pass, public_digest, label, &Self::context(&self.address, self.payout.as_deref()))?;
         if m.authority(Variant::Stock).to_bech32() != self.address {
             return Err(SwapFileError::SecretMismatch);
         }
@@ -1879,6 +1935,7 @@ pub fn example_public(secret: &Secret, variant: Variant) -> SwapPublic {
 /// 10 NOID and 0.01 ETH, which the caps accept.
 pub fn example_public_with(secret: &Secret, variant: Variant, profile: ProfileName) -> SwapPublic {
     let lock_kind = LockKind::Sha256;
+    let asset = profile.native_asset();
     let cast = htlc_harness::Cast::new();
     SwapPublic::build_with_profile(
         secret,
@@ -1890,15 +1947,15 @@ pub fn example_public_with(secret: &Secret, variant: Variant, profile: ProfileNa
         5_800,
         300_000,
         EthParams {
-            chain_id: match profile {
-                ProfileName::Rehearsal => 31_337,
-                ProfileName::Production => 1,
-                ProfileName::Sepolia => 11_155_111,
+            chain_id: profile.default_chain_id(),
+            contract: if lock_kind == LockKind::Poseidon && profile.is_mainnet() {
+                params::pinned_htlc_address(profile, asset).expect("mainnet poseidon pinned contract")
+            } else {
+                [0x11; 20]
             },
-            contract: [0x11; 20],
-            code_hash: Some(params::code_hash_for(lock_kind)),
+            code_hash: Some(params::code_hash_for_profile_asset(profile, lock_kind, asset).expect("native code hash")),
             lock_kind,
-            asset: EthAsset::Eth,
+            asset,
             token: None,
             amount_wei: 10u128.pow(16),
             alice_receiver: [0xa1; 20],
@@ -1921,6 +1978,7 @@ pub fn example_public_opts(secret: &Secret, variant: Variant, profile: ProfileNa
 /// [`example_public_opts`] for a given Ethereum lock kind (`poseidon`: raw variant only, the lock word is `Addr(s)`, the pin is the V2 code hash).
 pub fn example_public_kind(secret: &Secret, variant: Variant, profile: ProfileName, contract_version: ContractVersion, lock_kind: LockKind) -> SwapPublic {
     let cast = htlc_harness::Cast::new();
+    let asset = profile.native_asset();
     SwapPublic::build_with_options(
         secret,
         variant,
@@ -1932,15 +1990,15 @@ pub fn example_public_kind(secret: &Secret, variant: Variant, profile: ProfileNa
         5_800,
         300_000,
         EthParams {
-            chain_id: match profile {
-                ProfileName::Rehearsal => 31_337,
-                ProfileName::Production => 1,
-                ProfileName::Sepolia => 11_155_111,
+            chain_id: profile.default_chain_id(),
+            contract: if lock_kind == LockKind::Poseidon && profile.is_mainnet() {
+                params::pinned_htlc_address(profile, asset).expect("mainnet poseidon pinned contract")
+            } else {
+                [0x11; 20]
             },
-            contract: [0x11; 20],
-            code_hash: Some(params::code_hash_for(lock_kind)),
+            code_hash: Some(params::code_hash_for_profile_asset(profile, lock_kind, asset).expect("native code hash")),
             lock_kind,
-            asset: EthAsset::Eth,
+            asset,
             token: None,
             amount_wei: 10u128.pow(16),
             alice_receiver: [0xa1; 20],
@@ -1950,10 +2008,11 @@ pub fn example_public_kind(secret: &Secret, variant: Variant, profile: ProfileNa
     .expect("example public section builds")
 }
 
-/// Example ERC-20 (`usdt` or `usdc`, `poseidon` lock kind, raw variant) public section for tests: 10 USDT/USDC (`10_000_000` 6-decimal units).
+/// Example ERC-20 (`usdt` or `usdc`, `poseidon` lock kind, raw variant) public section for tests: 10 USDT/USDC in profile-native base units.
 pub fn example_public_erc20(secret: &Secret, profile: ProfileName, contract_version: ContractVersion, asset: EthAsset) -> SwapPublic {
     let cast = htlc_harness::Cast::new();
     let token = params::allowed_token_address(profile, asset);
+    let decimals = asset.decimals_for_profile(profile);
     SwapPublic::build_with_options(
         secret,
         Variant::Raw,
@@ -1965,17 +2024,17 @@ pub fn example_public_erc20(secret: &Secret, profile: ProfileName, contract_vers
         5_800,
         300_000,
         EthParams {
-            chain_id: match profile {
-                ProfileName::Rehearsal => 31_337,
-                ProfileName::Production => 1,
-                ProfileName::Sepolia => 11_155_111,
+            chain_id: profile.default_chain_id(),
+            contract: if profile.is_mainnet() {
+                params::pinned_htlc_address(profile, asset).expect("mainnet erc20 pinned contract")
+            } else {
+                [0x11; 20]
             },
-            contract: [0x11; 20],
-            code_hash: Some(params::code_hash_for_asset(LockKind::Poseidon, asset).expect("erc20 poseidon code hash")),
+            code_hash: Some(params::code_hash_for_profile_asset(profile, LockKind::Poseidon, asset).expect("erc20 poseidon code hash")),
             lock_kind: LockKind::Poseidon,
             asset,
             token,
-            amount_wei: 10_000_000,
+            amount_wei: 10u128 * 10u128.pow(u32::from(decimals)),
             alice_receiver: [0xa1; 20],
             bob_sender: [0xb0; 20],
         },
@@ -2564,5 +2623,214 @@ mod tests {
         let c1 = std::fs::read_to_string(&p1).unwrap().lines().filter(|l| l.starts_with(&hex_h)).count();
         let c2 = std::fs::read_to_string(&p2).unwrap().lines().filter(|l| l.starts_with(&hex_h)).count();
         assert_eq!((c1, c2), (1, 1), "each registry must contain exactly one entry for the hashlock");
+    }
+
+    #[test]
+    fn multi_evm_swapfiles_serialize_profile_asset_and_enforce_cross_profile_rules() {
+        let s = fresh();
+        let cast = htlc_harness::Cast::new();
+
+        // 1. All new mainnet profiles ALWAYS serialize `profile` explicitly (never omitted like `production`),
+        //    and `pol`/`bnb` ALWAYS serialize `asset` explicitly (never omitted like `eth`).
+        for profile in [
+            ProfileName::Base,
+            ProfileName::Optimism,
+            ProfileName::Arbitrum,
+            ProfileName::Polygon,
+            ProfileName::Bsc,
+        ] {
+            let p = example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, LockKind::Poseidon);
+            let json = serde_json::to_string(&p).unwrap();
+            assert!(json.contains(&format!("\"profile\":\"{}\"", profile.as_str())), "{profile}: {json}");
+            if matches!(profile, ProfileName::Polygon | ProfileName::Bsc) {
+                assert!(json.contains(&format!("\"asset\":\"{}\"", profile.native_asset().as_str())), "{profile}: {json}");
+            }
+            let back: SwapPublic = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, p);
+            back.check().unwrap();
+        }
+
+        // 2. ERC-20 swaps on multi-EVM profiles pin HTLC_POSEIDON_ERC20_V2_CODE_HASH (not V1).
+        for (profile, asset) in [
+            (ProfileName::Base, EthAsset::Usdc),
+            (ProfileName::Optimism, EthAsset::Usdt),
+            (ProfileName::Arbitrum, EthAsset::Usdc),
+            (ProfileName::Polygon, EthAsset::Usdt),
+            (ProfileName::Bsc, EthAsset::Usdt),
+            (ProfileName::Bsc, EthAsset::Usdc),
+        ] {
+            let p = example_public_erc20(&s, profile, ContractVersion::V2, asset);
+            assert_eq!(p.params.eth.code_hash, Some(params::HTLC_POSEIDON_ERC20_V2_CODE_HASH));
+            let json = serde_json::to_string(&p).unwrap();
+            let back: SwapPublic = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, p);
+            back.check().unwrap();
+            // Swapping V1 code hash into a multi-EVM ERC-20 file must fail check().
+            let mut wrong_v1 = p.clone();
+            wrong_v1.params.eth.code_hash = Some(params::HTLC_POSEIDON_ERC20_CODE_HASH);
+            assert!(wrong_v1.check().is_err(), "{profile} {asset} must refuse V1 ERC-20 code hash");
+        }
+
+        // 3. Cross-profile asset refusals: Pol on Base, Bnb on Production, Eth on Polygon, Usdt on Base.
+        let build_bad = |profile: ProfileName, asset: EthAsset, token: Option<[u8; 20]>| {
+            SwapPublic::build_with_options(
+                &s,
+                Variant::Raw,
+                profile,
+                ContractVersion::V2,
+                &cast.alice,
+                &cast.bob,
+                10_000_000,
+                5_800,
+                300_000,
+                EthParams {
+                    chain_id: profile.default_chain_id(),
+                    contract: [0x11; 20],
+                    code_hash: None,
+                    lock_kind: LockKind::Poseidon,
+                    asset,
+                    token,
+                    amount_wei: 1_000_000,
+                    alice_receiver: [0xa1; 20],
+                    bob_sender: [0xb0; 20],
+                },
+            )
+        };
+        assert!(build_bad(ProfileName::Base, EthAsset::Pol, None).is_err());
+        assert!(build_bad(ProfileName::Production, EthAsset::Bnb, None).is_err());
+        assert!(build_bad(ProfileName::Polygon, EthAsset::Eth, None).is_err());
+        assert!(build_bad(ProfileName::Bsc, EthAsset::Eth, None).is_err());
+        assert!(build_bad(ProfileName::Base, EthAsset::Usdt, Some(params::MAINNET_USDT)).is_err());
+        assert!(build_bad(ProfileName::BscTestnet, EthAsset::Usdt, Some(params::BSC_USDT)).is_err());
+
+        // 4. BSC 18-decimal USDT cap enforcement in SwapPublic::build_with_options.
+        let bsc_cap = 2_500u128 * 10u128.pow(18);
+        let mk_bsc_usdt = |amount: u128| {
+            SwapPublic::build_with_options(
+                &s,
+                Variant::Raw,
+                ProfileName::Bsc,
+                ContractVersion::V2,
+                &cast.alice,
+                &cast.bob,
+                10_000_000,
+                5_800,
+                300_000,
+                EthParams {
+                    chain_id: 56,
+                    contract: params::MULTI_EVM_HTLC_POSEIDON_ERC20_V2,
+                    code_hash: Some(params::HTLC_POSEIDON_ERC20_V2_CODE_HASH),
+                    lock_kind: LockKind::Poseidon,
+                    asset: EthAsset::Usdt,
+                    token: Some(params::BSC_USDT),
+                    amount_wei: amount,
+                    alice_receiver: [0xa1; 20],
+                    bob_sender: [0xb0; 20],
+                },
+            )
+        };
+        mk_bsc_usdt(bsc_cap).expect("2,500 18-dec USDT on BSC passes");
+        let err = mk_bsc_usdt(bsc_cap + 1).unwrap_err().to_string();
+        assert!(err.contains("2500 USDT"), "unexpected BSC cap error: {err}");
+    }
+
+    #[test]
+    fn check_and_check_bob_terms_enforce_pinned_mainnet_htlc_addresses_and_refuse_zero() {
+        let s = fresh();
+        let attacker = [0xde; 20];
+
+        // (a) All-zero contract address is ALWAYS refused (mainnet, testnet, rehearsal; Poseidon & Sha256).
+        for (profile, kind) in [
+            (ProfileName::Production, LockKind::Sha256),
+            (ProfileName::Production, LockKind::Poseidon),
+            (ProfileName::Rehearsal, LockKind::Sha256),
+            (ProfileName::Rehearsal, LockKind::Poseidon),
+            (ProfileName::Sepolia, LockKind::Poseidon),
+            (ProfileName::Base, LockKind::Poseidon),
+        ] {
+            let mut p = example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, kind);
+            let mut terms = example_bob_terms(&p);
+            p.params.eth.contract = [0u8; 20];
+            terms.eth_contract = [0u8; 20];
+            let err = p.check().unwrap_err().to_string();
+            assert!(err.contains("all-zero"), "{profile} {kind}: {err}");
+            let err_bob = p.check_bob_terms(&terms).unwrap_err().to_string();
+            assert!(err_bob.contains("all-zero"), "{profile} {kind} bob: {err_bob}");
+        }
+
+        // (b) Every mainnet profile (Production, Base, Optimism, Arbitrum, Polygon, Bsc) for LockKind::Poseidon
+        //     ACCEPTS the exact pinned address and REFUSES any attacker override or swapped native/ERC-20 pin.
+        let mainnets: &[(ProfileName, EthAsset, [u8; 20], [u8; 20])] = &[
+            (ProfileName::Production, EthAsset::Usdc, params::MAINNET_HTLC_POSEIDON_V2, params::MAINNET_HTLC_POSEIDON_ERC20),
+            (ProfileName::Base, EthAsset::Usdc, params::MULTI_EVM_HTLC_POSEIDON_V2, params::MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+            (ProfileName::Optimism, EthAsset::Usdc, params::MULTI_EVM_HTLC_POSEIDON_V2, params::MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+            (ProfileName::Arbitrum, EthAsset::Usdc, params::MULTI_EVM_HTLC_POSEIDON_V2, params::MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+            (ProfileName::Polygon, EthAsset::Usdc, params::MULTI_EVM_HTLC_POSEIDON_V2, params::MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+            (ProfileName::Bsc, EthAsset::Usdt, params::MULTI_EVM_HTLC_POSEIDON_V2, params::MULTI_EVM_HTLC_POSEIDON_ERC20_V2),
+        ];
+
+        for &(profile, erc20_asset, pinned_native, pinned_erc20) in mainnets {
+            // Native Poseidon swap: pinned accepted; attacker & ERC-20 pin refused.
+            let native_pub = example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, LockKind::Poseidon);
+            assert_eq!(native_pub.params.eth.contract, pinned_native);
+            let native_terms = example_bob_terms(&native_pub);
+            native_pub.check().expect("pinned native contract accepted");
+            native_pub.check_bob_terms(&native_terms).expect("pinned native bob terms accepted");
+
+            for (label, bad_addr) in [
+                ("attacker", attacker),
+                ("swapped-erc20-pin", pinned_erc20),
+            ] {
+                let mut bad_pub = native_pub.clone();
+                bad_pub.params.eth.contract = bad_addr;
+                let mut bad_terms = native_terms.clone();
+                bad_terms.eth_contract = bad_addr;
+
+                let err = bad_pub.check().unwrap_err().to_string();
+                assert!(err.contains("mainnet overrides are refused"), "{profile} native {label}: {err}");
+                let err_bob = bad_pub.check_bob_terms(&bad_terms).unwrap_err().to_string();
+                assert!(err_bob.contains("mainnet overrides are refused"), "{profile} native {label} bob: {err_bob}");
+                // Also refused if bundle has bad_addr while Bob's terms have the pinned address.
+                assert!(bad_pub.check_bob_terms(&native_terms).is_err(), "{profile} native {label} mismatch");
+            }
+
+            // ERC-20 Poseidon swap: pinned accepted; attacker & native pin refused.
+            let erc20_pub = example_public_erc20(&s, profile, ContractVersion::V2, erc20_asset);
+            assert_eq!(erc20_pub.params.eth.contract, pinned_erc20);
+            let erc20_terms = example_bob_terms(&erc20_pub);
+            erc20_pub.check().expect("pinned erc20 contract accepted");
+            erc20_pub.check_bob_terms(&erc20_terms).expect("pinned erc20 bob terms accepted");
+
+            for (label, bad_addr) in [
+                ("attacker", attacker),
+                ("swapped-native-pin", pinned_native),
+            ] {
+                let mut bad_pub = erc20_pub.clone();
+                bad_pub.params.eth.contract = bad_addr;
+                let mut bad_terms = erc20_terms.clone();
+                bad_terms.eth_contract = bad_addr;
+
+                let err = bad_pub.check().unwrap_err().to_string();
+                assert!(err.contains("mainnet overrides are refused"), "{profile} erc20 {label}: {err}");
+                let err_bob = bad_pub.check_bob_terms(&bad_terms).unwrap_err().to_string();
+                assert!(err_bob.contains("mainnet overrides are refused"), "{profile} erc20 {label} bob: {err_bob}");
+                assert!(bad_pub.check_bob_terms(&erc20_terms).is_err(), "{profile} erc20 {label} mismatch");
+            }
+        }
+
+        // (c) Non-mainnet testnets & rehearsal still accept custom non-zero deployments, and legacy Sha256
+        //     accepts non-zero contracts.
+        for profile in [ProfileName::Rehearsal, ProfileName::Sepolia, ProfileName::BaseSepolia] {
+            let mut p = example_public_kind(&s, Variant::Raw, profile, ContractVersion::V2, LockKind::Poseidon);
+            p.params.eth.contract = attacker;
+            let terms = example_bob_terms(&p);
+            p.check().expect("testnet/rehearsal custom non-zero contract allowed");
+            p.check_bob_terms(&terms).expect("testnet/rehearsal custom bob terms allowed");
+        }
+        let mut sha_prod = example_public_kind(&s, Variant::Raw, ProfileName::Production, ContractVersion::V1, LockKind::Sha256);
+        sha_prod.params.eth.contract = attacker;
+        let sha_terms = example_bob_terms(&sha_prod);
+        sha_prod.check().expect("legacy sha256 non-zero contract allowed");
+        sha_prod.check_bob_terms(&sha_terms).expect("legacy sha256 bob terms allowed");
     }
 }

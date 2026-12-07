@@ -237,12 +237,34 @@ const crypto = require("crypto");
 const { performance } = require("node:perf_hooks");
 const { ethers } = require("ethers");
 const bsend = require("./bounded-send.js");
+const evmChains = require("./evm-chains.js");
+const {
+  EVM_CHAINS,
+  MAINNET_CHAIN_IDS,
+  TESTNET_CHAIN_IDS,
+  ALLOWED_ERC20_TOKENS,
+  OP_GAS_PRICE_ORACLE_ADDR,
+  ARB_NODE_INTERFACE_ADDR,
+  chainById,
+  chainByProfile,
+  isMainnetChain,
+  isMainnetProfile,
+  erc20DecimalsFor,
+  safetyViewsFor,
+  sweepGasCapFor,
+  erc20SweepGasCapFor,
+  defaultTipWeiFor,
+  nativeSymbolFor,
+  usesErc20V2,
+  assertPinnedMainnetContract,
+} = evmChains;
 
 const ARTIFACT_PATHS = {
   sha256: path.join(__dirname, "..", "artifacts", "contracts", "HTLC.sol", "HTLC.json"),
   poseidon: path.join(__dirname, "..", "artifacts", "contracts", "HTLCPoseidonV2.sol", "HTLCPoseidonV2.json"),
   poseidon_erc20: path.join(__dirname, "..", "artifacts", "contracts", "HTLCPoseidonERC20.sol", "HTLCPoseidonERC20.json"),
 };
+const ERC20_V2_ARTIFACT_PATH = path.join(__dirname, "..", "artifacts", "contracts", "HTLCPoseidonERC20V2.sol", "HTLCPoseidonERC20V2.json");
 const LOCK_KINDS = Object.keys(ARTIFACT_PATHS);
 const isPoseidonKind = (k) => k === "poseidon" || k === "poseidon_erc20";
 const isErc20Kind = (k) => k === "poseidon_erc20";
@@ -259,26 +281,16 @@ const ERC20_IFACE = new ethers.Interface([
   "function isBlacklisted(address account) view returns (bool)",
   "function isBlackListed(address account) view returns (bool)",
 ]);
+const OP_GAS_PRICE_ORACLE_IFACE = new ethers.Interface([
+  "function getL1Fee(bytes memory _data) view returns (uint256)",
+]);
+const ARB_NODE_INTERFACE_IFACE = new ethers.Interface([
+  "function gasEstimateL1Component(address to, bool contractCreation, bytes calldata data) view returns (uint64 gasEstimateForL1, uint256 baseFee, uint256 l1BaseFeeEstimate)",
+]);
+const OP_L1_FEE_PAD_NUM = 2n;
+const ARB_DUMMY_SECRET = "0x" + "11".repeat(32);
+const ARB_MAX_L1_GAS_COMPONENT = 5_000_000n;
 const ERC20_DECIMALS = 6;
-// Compile-time chain-dispatched token allowlist mirroring HTLCPoseidonERC20.sol byte-for-byte.
-const ALLOWED_ERC20_TOKENS = {
-  "1": {
-    usdt: ethers.getAddress("0xdAC17F958D2ee523a2206206994597C13D831ec7"),
-    usdc: ethers.getAddress("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
-  },
-  "11155111": {
-    usdt: ethers.getAddress("0x1adE36a1905c705CE492c4889c0509D4F2e64467"),
-    usdc: ethers.getAddress("0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"),
-  },
-  "31337": {
-    usdt: ethers.getAddress("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
-    usdc: ethers.getAddress("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"),
-  },
-  "1337": {
-    usdt: ethers.getAddress("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
-    usdc: ethers.getAddress("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"),
-  },
-};
 // Review V2-6: HTLCPoseidonV2.claim needs about 0.50 - 0.55 M gas and refuses below MIN_CLAIM_GAS = 540,000; the tool sends it with a limit well above
 // both, and never estimates (an estimate would send the secret to the node). Unused gas is not charged: only limit x maxFee must be in the balance.
 const POSEIDON_CLAIM_GAS_LIMIT = 1_000_000n;
@@ -315,11 +327,11 @@ const RESERVE_DEN = 100n;
 // changes only the amount `reserve` asks for: the maximum fee of a real send and the fee a sweep uses are still chosen by feeCeiling and --gas-price-gwei, never by this.
 // On mainnet the cap is always typed (--max-fee-gwei), so nothing changes there.
 const RESERVE_FLOOR_WEI = 10n ** 9n;
-// Chains on which this tool will send transactions: Sepolia, Holesky, Hardhat/ganache-style local.
-// Ethereum mainnet (1) is refused unless the command carries --mainnet (see mainnetFlags); it is never in this set.
+// Chains on which this tool will send transactions without --mainnet: canonical EVM testnets and local chains.
+// Mainnet chains (1, 8453, 10, 42161, 137, 56) are refused unless the command carries --mainnet; never in this set.
 // Another chain needs an explicit allowChainId.
-const ALLOWED_CHAIN_IDS = new Set([11155111n, 17000n, 31337n, 1337n]);
-const MAINNET_WARNING = "warning: --mainnet is in effect: this command can spend real ETH on Ethereum mainnet (chainId 1)\n";
+const ALLOWED_CHAIN_IDS = new Set([...TESTNET_CHAIN_IDS]);
+const MAINNET_WARNING = "warning: --mainnet is in effect: this command can spend real funds on a mainnet EVM chain\n";
 const GWEI = 10n ** 9n;
 const LOG_RANGE_MAX = 50000; // blocks per eth_getLogs request: the cap of public Sepolia RPCs
 const DEFAULT_MARGIN_S = 1800; // M_A, docs/protocol-design.md section 4.3
@@ -330,23 +342,12 @@ const SECRET_PUBLIC_EVENTS = new Set(["reveal_submitted", "eth_claim_mined", "et
 const OTHER_ETH_SEND_EVENTS = new Set(["reveal_submitted", "eth_claim_mined", "eth_claim_final", "eth_refund_mined", "eth_refund_final", "eth_sweep_sent"]);
 // Ethereum node errors indicating a same-nonce replacement fee was rejected as under-priced.
 const UNDERPRICED_REPLACE_RE = /replacement transaction underpriced|transaction underpriced|underpriced|fee too low|max fee per gas less than|effective priority fee|gas price too low/i;
-// REVIEW-5 R5-1: DE (Ethereum inclusion delay, seconds) per swap-cli profile (params.rs `de_s`): the late cutoff is T_reveal - DE. Only the
-// fallback for a --replace of a reveal_eth intent recorded before REVIEW-5, which carries no `late_cutoff` of its own.
-const PROFILE_DE_S = { production: 120n, sepolia: 120n, rehearsal: 60n };
-// L-LOW-4: defense-in-depth per-swap ETH caps matching swap-cli/src/params.rs (`max_eth_wei`):
-// 1 ETH on production, 0.01 ETH on sepolia and rehearsal.
-const PROFILE_MAX_ETH_WEI = {
-  production: 1_000_000_000_000_000_000n,
-  sepolia: 10_000_000_000_000_000n,
-  rehearsal: 10_000_000_000_000_000n,
-};
-// Per-profile caps for allowlisted 6-decimal ERC-20 stablecoins (USDT / USDC):
-// 2,500 USDT/USDC on production, 25 USDT/USDC on sepolia and rehearsal.
-const PROFILE_MAX_ERC20_UNITS = {
-  production: 2_500_000_000n,
-  sepolia: 25_000_000n,
-  rehearsal: 25_000_000n,
-};
+// REVIEW-5 R5-1: DE (EVM inclusion delay, seconds) per swap-cli profile (derived from EVM_CHAINS).
+const PROFILE_DE_S = Object.fromEntries(Object.values(EVM_CHAINS).map((c) => [c.profile, c.deS]));
+// L-LOW-4: defense-in-depth per-swap native currency caps per profile (derived from EVM_CHAINS).
+const PROFILE_MAX_ETH_WEI = Object.fromEntries(Object.values(EVM_CHAINS).map((c) => [c.profile, c.maxNativeWei]));
+// Per-profile caps for allowlisted ERC-20 stablecoins in token base units (6 decimals on ETH/L2/Polygon, 18 decimals on BSC).
+const PROFILE_MAX_ERC20_UNITS = Object.fromEntries(Object.values(EVM_CHAINS).map((c) => [c.profile, c.maxErc20Units]));
 // REVIEW-4 R4-1: a same-nonce replacement must raise both fee fields by at least 12.5 % (geth requires 10 %).
 const bumped = (v) => (v * 1125n + 999n) / 1000n;
 
@@ -386,19 +387,32 @@ function kindOf(args) {
   if (!LOCK_KINDS.includes(k)) throw new UserError(`unknown lock kind "${k}" (${LOCK_KINDS.join(" or ")})`);
   return k;
 }
-function loadArtifact(kind = "sha256") {
-  const p = ARTIFACT_PATHS[kind];
-  if (!p) throw new UserError(`unknown lock kind "${kind}" (${LOCK_KINDS.join(" or ")})`);
+function loadArtifact(kind = "sha256", chainId = null) {
+  if (!ARTIFACT_PATHS[kind]) throw new UserError(`unknown lock kind "${kind}" (${LOCK_KINDS.join(" or ")})`);
+  const wantV2 = kind === "poseidon_erc20" && chainId !== null && chainId !== undefined && usesErc20V2(chainId);
+  const p = wantV2 ? ERC20_V2_ARTIFACT_PATH : ARTIFACT_PATHS[kind];
   if (!fs.existsSync(p)) {
-    const name = kind === "poseidon_erc20" ? "HTLCPoseidonERC20" : kind === "poseidon" ? "HTLCPoseidonV2" : "HTLC";
+    const name = wantV2 ? "HTLCPoseidonERC20V2" : kind === "poseidon_erc20" ? "HTLCPoseidonERC20" : kind === "poseidon" ? "HTLCPoseidonV2" : "HTLC";
     throw new UserError(`${name} artifact not found at ${p}; run "npx hardhat compile" in eth/ first`);
   }
   return JSON.parse(fs.readFileSync(p, "utf8"));
 }
-const htlcInterface = (kind = "sha256") => new ethers.Interface(loadArtifact(kind).abi);
-/** REVIEW-3 F1: keccak256 of the local artifact's runtime code: the one code hash this tool accepts for the contract of this lock kind. */
-function artifactCodeHash(kind = "sha256") {
-  return ethers.keccak256(loadArtifact(kind).deployedBytecode);
+const htlcInterface = (kind = "sha256", chainId = null) => new ethers.Interface(loadArtifact(kind, chainId).abi);
+/** REVIEW-3 F1: keccak256 of the local artifact's runtime code: the default code hash accepted for this lock kind on `chainId`. */
+function artifactCodeHash(kind = "sha256", chainId = null) {
+  return ethers.keccak256(loadArtifact(kind, chainId).deployedBytecode);
+}
+/** All local artifact code hashes accepted for `(kind, chainId)` (V2-only on non-L1/Sepolia/Local chains; V1 + optional V2 on L1/Sepolia/Local). */
+function acceptedArtifactCodeHashes(kind = "sha256", chainId = null) {
+  const primary = artifactCodeHash(kind, chainId);
+  if (kind !== "poseidon_erc20") return [primary];
+  if (chainId !== null && chainId !== undefined && usesErc20V2(chainId)) return [primary];
+  const out = [primary];
+  if (fs.existsSync(ERC20_V2_ARTIFACT_PATH)) {
+    const v2Hash = ethers.keccak256(JSON.parse(fs.readFileSync(ERC20_V2_ARTIFACT_PATH, "utf8")).deployedBytecode);
+    if (!out.includes(v2Hash)) out.push(v2Hash);
+  }
+  return out;
 }
 /** The lock word of a decoded Locked event / getLock record: `lockAddr` for HTLCPoseidonV2 / HTLCPoseidonERC20, `hashlock` for HTLC.sol. */
 const lockWordOf = (kind, obj) => (isPoseidonKind(kind) ? obj.lockAddr : obj.hashlock);
@@ -411,7 +425,7 @@ function localAddr(secretHex) {
 function localLockWord(kind, secretHex) {
   return isPoseidonKind(kind) ? localAddr(secretHex) : ethers.sha256(secretHex).toLowerCase();
 }
-/** Allowlisted 6-decimal ERC-20 tokens for `chainId` as `{ usdt, usdc }` (checksummed), or null if none exist on that chain. */
+/** Allowlisted ERC-20 tokens for `chainId` as `{ usdt?, usdc? }` (checksummed), or null if none exist on that chain. */
 function allowedErc20Tokens(chainId) {
   const entry = ALLOWED_ERC20_TOKENS[String(chainId)];
   return entry ? { ...entry } : null;
@@ -427,13 +441,14 @@ function tokenSymbolFor(chainId, addr) {
   } catch {
     return null;
   }
-  if (sameAddr(norm, allowed.usdt)) return "usdt";
-  if (sameAddr(norm, allowed.usdc)) return "usdc";
+  if (allowed.usdt && sameAddr(norm, allowed.usdt)) return "usdt";
+  if (allowed.usdc && sameAddr(norm, allowed.usdc)) return "usdc";
   return null;
 }
-/** Format 6-decimal ERC-20 base units as a human-readable decimal string. */
-function formatErc20Units(v) {
-  return ethers.formatUnits(BigInt(v), ERC20_DECIMALS);
+/** Format ERC-20 base units as a human-readable decimal string using per-(chainId, asset) decimals (6 on ETH/L2/Polygon, 18 on BSC). */
+function formatErc20Units(v, chainId = null, asset = null) {
+  const dec = chainId !== null && chainId !== undefined ? erc20DecimalsFor(chainId, asset) : ERC20_DECIMALS;
+  return ethers.formatUnits(BigInt(v), dec);
 }
 /** Validate that `tokenAddr` is allowlisted on `chainId` (and matches `expectedAsset` when provided). Rejects locally before any RPC call. */
 function assertAllowedErc20Token(chainId, tokenAddr, expectedAsset = null, flagName = "--token") {
@@ -444,8 +459,11 @@ function assertAllowedErc20Token(chainId, tokenAddr, expectedAsset = null, flagN
   }
   const asset = tokenSymbolFor(chainId, token);
   if (!asset) {
+    const allowedList = Object.entries(allowed)
+      .map(([sym, addr]) => `${sym}=${addr}`)
+      .join(", ");
     throw new UserError(
-      `refusing: token ${token} is not an allowlisted ERC-20 token on chain ${chainId} (allowed: usdt=${allowed.usdt}, usdc=${allowed.usdc})`
+      `refusing: token ${token} is not an allowlisted ERC-20 token on chain ${chainId} (allowed: ${allowedList})`
     );
   }
   if (expectedAsset !== null && expectedAsset !== undefined && String(expectedAsset).toLowerCase() !== asset) {
@@ -520,23 +538,15 @@ async function readErc20BoolView(provider, tokenAddr, fnName, fnArgs = [], block
   return { state: "ok", value: val === 1n };
 }
 /**
- * Required safety views for pinned known-ABI allowlisted tokens:
- *   - Mainnet USDC & Sepolia USDC (Circle FiatTokenV2_2): paused(), isBlacklisted(receiver), isBlacklisted(contract)
- *   - Mainnet USDT (TetherToken): paused(), isBlackListed(receiver), isBlackListed(contract)
- * Returns null for local/mock tokens (31337/1337, Sepolia test USDT, or unspecified), where genuine EVM
- * `unsupported` is permitted while `unreadable` and `malformed` still fail closed.
+ * Required safety views for pinned known-ABI allowlisted tokens across all EVM chains:
+ *   - Native Circle USDC (FiatTokenV2_2) on Ethereum, Sepolia, Base, Base Sepolia, Optimism,
+ *     Optimism Sepolia, Arbitrum, Arbitrum Sepolia, Polygon, Polygon Amoy: paused(), isBlacklisted()
+ *   - Ethereum Mainnet USDT (TetherToken): paused(), isBlackListed()
+ *   - Bridged L2 USDTs, Binance-Peg BSC tokens, and local/Sepolia mocks: null (genuine EVM revert
+ *     `unsupported` is permitted while `unreadable`, `malformed`, and `true` still fail closed).
  */
 function requiredErc20SafetyViews(chainId, asset) {
-  if (chainId === null || chainId === undefined || !asset) return null;
-  const cid = String(chainId);
-  const sym = String(asset).toLowerCase();
-  if ((cid === "1" || cid === "11155111") && sym === "usdc") {
-    return { paused: true, usdc: true, usdt: false };
-  }
-  if (cid === "1" && sym === "usdt") {
-    return { paused: true, usdc: false, usdt: true };
-  }
-  return null;
+  return safetyViewsFor(chainId, asset);
 }
 /**
  * Secret-free pre-reveal ERC-20 safety pre-flight before broadcasting `claim` on HTLCPoseidonERC20:
@@ -649,12 +659,254 @@ function erc20ClaimPreflightVerdict(pf, { replaced, when }) {
     `refusing: ERC-20 pre-reveal safety check failed (${when}): ${detail}; broadcasting claim would leak the secret into a reverting transaction; nothing was signed, nothing was sent`
   );
 }
+/** Effective gas price cap (wei) from a fee overrides object (maxFeePerGas for EIP-1559, gasPrice for legacy Type-0). */
+function feeCapOf(fees) {
+  if (!fees) return null;
+  if (fees.maxFeePerGas !== undefined && fees.maxFeePerGas !== null) return BigInt(fees.maxFeePerGas);
+  if (fees.gasPrice !== undefined && fees.gasPrice !== null) return BigInt(fees.gasPrice);
+  return null;
+}
+/** Resolve a chain registry entry from a chain object or chainId (returns null if unknown). */
+function chainSpecOf(chainOrId) {
+  if (!chainOrId) return null;
+  if (typeof chainOrId === "object" && typeof chainOrId.feeModel === "string") return chainOrId;
+  return chainById(chainOrId);
+}
+/** Defense-in-depth invariant: refuse before any L2 fee RPC call if a registered secret appears in calldata. */
+function assertNoSecretInHex(hex, where) {
+  if (typeof hex !== "string" || SECRETS.size === 0) return;
+  const lower = hex.toLowerCase();
+  for (const sec of SECRETS) {
+    if (sec && lower.includes(sec)) {
+      throw new Error(`internal safety refusal: registered secret detected in ${where} RPC payload`);
+    }
+  }
+}
+/** Build an unsigned Type-2 RLP transaction hex for OP Stack GasPriceOracle.getL1Fee(bytes). Never carries real secrets. */
+function buildUnsignedRlpForL1Fee({
+  chainId,
+  to = null,
+  value = 0n,
+  data = "0x",
+  nonce = 0,
+  gasLimit = 21_000n,
+  maxFeePerGas = GWEI,
+  maxPriorityFeePerGas = 1n,
+}) {
+  const cleanData = typeof data === "string" && data !== "" ? data : "0x";
+  assertNoSecretInHex(cleanData, "OP Stack getL1Fee");
+  const fee = BigInt(maxFeePerGas || GWEI);
+  const rawTip = BigInt(maxPriorityFeePerGas || 1n);
+  const tip = rawTip > fee ? fee : rawTip;
+  const tx = ethers.Transaction.from({
+    type: 2,
+    chainId: BigInt(chainId),
+    nonce: Number(nonce || 0),
+    to: to || null,
+    value: BigInt(value || 0n),
+    data: cleanData,
+    gasLimit: BigInt(gasLimit || 21_000n),
+    maxFeePerGas: fee,
+    maxPriorityFeePerGas: tip,
+  });
+  return tx.unsignedSerialized;
+}
+/** Query OP Stack GasPriceOracle.getL1Fee(unsignedRlp) and return `{ rawL1FeeWei, paddedL1FeeWei }` (2x padded). Fails closed. */
+async function readOpStackL1Fee(provider, unsignedRlpHex) {
+  assertNoSecretInHex(unsignedRlpHex, "OP Stack getL1Fee");
+  const data = OP_GAS_PRICE_ORACLE_IFACE.encodeFunctionData("getL1Fee", [unsignedRlpHex]);
+  let raw;
+  try {
+    raw = await provider.call({ to: OP_GAS_PRICE_ORACLE_ADDR, data });
+  } catch (e) {
+    if (isRedirectAnswer(e)) throw e;
+    throw new UserError(`refusing: OP Stack GasPriceOracle.getL1Fee() call failed (${explain(e)}); cannot size L1 data fee safely`);
+  }
+  if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(raw)) {
+    throw new UserError("refusing: OP Stack GasPriceOracle.getL1Fee() returned malformed data (expected 32-byte uint256)");
+  }
+  const rawL1FeeWei = OP_GAS_PRICE_ORACLE_IFACE.decodeFunctionResult("getL1Fee", raw)[0];
+  return { rawL1FeeWei, paddedL1FeeWei: rawL1FeeWei * OP_L1_FEE_PAD_NUM };
+}
+/** Query OP Stack L1 data fee for a specific transaction (substituting `secretSafeData` when provided). */
+async function estimateOpStackTxL1Fee(provider, chainId, tx, { gasLimit = 21_000n, fees = null, secretSafeData = null } = {}) {
+  const cap = feeCapOf(fees) || GWEI;
+  const tip = fees && fees.maxPriorityFeePerGas !== undefined && fees.maxPriorityFeePerGas !== null ? BigInt(fees.maxPriorityFeePerGas) : 1n;
+  const unsignedRlp = buildUnsignedRlpForL1Fee({
+    chainId,
+    to: tx && tx.to ? tx.to : null,
+    value: tx && tx.value !== undefined && tx.value !== null ? tx.value : 0n,
+    data: secretSafeData !== null && secretSafeData !== undefined ? secretSafeData : tx && tx.data ? tx.data : "0x",
+    nonce: tx && tx.nonce !== undefined && tx.nonce !== null ? tx.nonce : 0,
+    gasLimit,
+    maxFeePerGas: cap,
+    maxPriorityFeePerGas: tip,
+  });
+  return readOpStackL1Fee(provider, unsignedRlp);
+}
+/** Conservative OP Stack L1 data fee reserve across all transactions a swap role will execute (all dummy non-zero bytes, never real secrets). */
+async function estimateOpStackReserveL1Fee(provider, { chainId, role, kind, contractAddr, tokenAddr = null, fees = null }) {
+  const erc20 = isErc20Kind(kind);
+  const dummyAddr = "0x1111111111111111111111111111111111111111";
+  const dummyWord = ARB_DUMMY_SECRET;
+  const dummyAmount = 1_000_000_000_000_000_000n;
+  const dummyTimelock = 1_900_000_000n;
+  const iface = htlcInterface(kind, chainId);
+  const payloads = [];
+  if (role === "alice") {
+    payloads.push({
+      to: contractAddr,
+      value: 0n,
+      data: iface.encodeFunctionData("claim", [dummyWord, ARB_DUMMY_SECRET]),
+      gasLimit: erc20 ? POSEIDON_ERC20_CLAIM_GAS_LIMIT : kind === "poseidon" ? POSEIDON_CLAIM_GAS_LIMIT : SHA256_CLAIM_GAS_LIMIT,
+    });
+    if (erc20) {
+      payloads.push({
+        to: tokenAddr || dummyAddr,
+        value: 0n,
+        data: ERC20_IFACE.encodeFunctionData("transfer", [dummyAddr, dummyAmount]),
+        gasLimit: erc20SweepGasCapFor(chainId),
+      });
+      payloads.push({ to: dummyAddr, value: dummyAmount, data: "0x", gasLimit: ETH_SWEEP_GAS_RESERVE });
+    }
+  } else {
+    if (erc20) {
+      payloads.push({
+        to: tokenAddr || dummyAddr,
+        value: 0n,
+        data: ERC20_IFACE.encodeFunctionData("approve", [contractAddr, dummyAmount]),
+        gasLimit: APPROVE_GAS_RESERVE,
+      });
+      payloads.push({
+        to: contractAddr,
+        value: 0n,
+        data: iface.encodeFunctionData("newLock", [dummyWord, dummyTimelock, dummyAddr, tokenAddr || dummyAddr, dummyAmount]),
+        gasLimit: LOCK_GAS_RESERVE[kind],
+      });
+      payloads.push({
+        to: contractAddr,
+        value: 0n,
+        data: iface.encodeFunctionData("refund", [dummyWord]),
+        gasLimit: REFUND_GAS_RESERVE[kind],
+      });
+      payloads.push({
+        to: tokenAddr || dummyAddr,
+        value: 0n,
+        data: ERC20_IFACE.encodeFunctionData("transfer", [dummyAddr, dummyAmount]),
+        gasLimit: erc20SweepGasCapFor(chainId),
+      });
+      payloads.push({ to: dummyAddr, value: dummyAmount, data: "0x", gasLimit: ETH_SWEEP_GAS_RESERVE });
+    } else {
+      payloads.push({
+        to: contractAddr,
+        value: dummyAmount,
+        data: iface.encodeFunctionData("newLock", [dummyWord, dummyTimelock, dummyAddr]),
+        gasLimit: LOCK_GAS_RESERVE[kind],
+      });
+      payloads.push({
+        to: contractAddr,
+        value: 0n,
+        data: iface.encodeFunctionData("refund", [dummyWord]),
+        gasLimit: REFUND_GAS_RESERVE[kind],
+      });
+    }
+  }
+  const results = await Promise.all(
+    payloads.map((p) => estimateOpStackTxL1Fee(provider, chainId, p, { gasLimit: p.gasLimit, fees }))
+  );
+  const rawL1FeeWei = results.reduce((acc, r) => acc + r.rawL1FeeWei, 0n);
+  return { rawL1FeeWei, paddedL1FeeWei: rawL1FeeWei * OP_L1_FEE_PAD_NUM, txCount: payloads.length };
+}
+/**
+ * Query Arbitrum Nitro NodeInterface.gasEstimateL1Component(to, contractCreation, data) using secret-free calldata.
+ * Adds 25% margin rounded up (`ceil(gasEstimateForL1 * 1.25)`) and fails closed on errors or excessive values.
+ */
+async function readArbitrumL1GasComponent(provider, to, data, { contractCreation = false } = {}) {
+  const cleanData = typeof data === "string" && data !== "" ? data : "0x";
+  assertNoSecretInHex(cleanData, "Arbitrum NodeInterface.gasEstimateL1Component");
+  const callData = ARB_NODE_INTERFACE_IFACE.encodeFunctionData("gasEstimateL1Component", [to, Boolean(contractCreation), cleanData]);
+  let raw;
+  try {
+    raw = await provider.call({ to: ARB_NODE_INTERFACE_ADDR, data: callData });
+  } catch (e) {
+    if (isRedirectAnswer(e)) throw e;
+    throw new UserError(`refusing: Arbitrum NodeInterface.gasEstimateL1Component() call failed (${explain(e)}); cannot size L1 calldata gas safely`);
+  }
+  if (typeof raw !== "string" || raw.length < 194 || !/^0x[0-9a-fA-F]+$/.test(raw)) {
+    throw new UserError("refusing: Arbitrum NodeInterface.gasEstimateL1Component() returned malformed data");
+  }
+  let decoded;
+  try {
+    decoded = ARB_NODE_INTERFACE_IFACE.decodeFunctionResult("gasEstimateL1Component", raw);
+  } catch (e) {
+    throw new UserError(`refusing: Arbitrum NodeInterface.gasEstimateL1Component() decode failed (${explain(e)})`);
+  }
+  const gasEstimateForL1 = BigInt(decoded[0]);
+  const baseFee = BigInt(decoded[1]);
+  const l1BaseFeeEstimate = BigInt(decoded[2]);
+  if (gasEstimateForL1 > ARB_MAX_L1_GAS_COMPONENT) {
+    throw new UserError(
+      `refusing: Arbitrum NodeInterface reported gasEstimateForL1=${gasEstimateForL1}, exceeding safety cap ${ARB_MAX_L1_GAS_COMPONENT}`
+    );
+  }
+  const paddedL1Gas = (gasEstimateForL1 * 125n + 99n) / 100n;
+  return { gasEstimateForL1, paddedL1Gas, baseFee, l1BaseFeeEstimate };
+}
+/** Read legacy gasPrice via `eth_gasPrice` (fallback `getFeeData().gasPrice`). Never requires `baseFeePerGas`. */
+async function readLegacyGasPrice(provider) {
+  if (typeof provider.send === "function") {
+    try {
+      const raw = await provider.send("eth_gasPrice", []);
+      if (typeof raw === "string" && /^0x[0-9a-fA-F]+$/.test(raw)) {
+        const gp = BigInt(raw);
+        if (gp > 0n) return gp;
+      }
+    } catch (e) {
+      if (isRedirectAnswer(e)) throw e;
+    }
+  }
+  const fd = await provider.getFeeData();
+  if (fd && fd.gasPrice !== null && fd.gasPrice !== undefined && BigInt(fd.gasPrice) > 0n) {
+    return BigInt(fd.gasPrice);
+  }
+  return null;
+}
+/** Validate that a swap file under `--mainnet` binds to an exact `(profile, chainId)` mainnet pair in EVM_CHAINS. */
+function assertMainnetSwapProfile(sw) {
+  const byChain = chainById(sw.chainId);
+  const byProfile = chainByProfile(sw.profile);
+  if (!byChain || !byChain.isMainnet) {
+    const wantId = byProfile && byProfile.isMainnet ? byProfile.chainId : 1n;
+    throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not ${wantId}; refusing`);
+  }
+  if (sw.profile !== byChain.profile) {
+    throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not ${byChain.profile}; refusing`);
+  }
+  return byChain;
+}
+/**
+ * Fail-closed mainnet HTLC contract pin check: on any mainnet EVM chain (1, 8453, 10, 42161, 137, 56),
+ * Poseidon HTLC calls (`poseidon` / `poseidon_erc20`) MUST target the exact pinned deployment address.
+ */
+function enforcePinnedMainnetContract(chainId, contractAddr, kind) {
+  if (!isMainnetChain(chainId) || !isPoseidonKind(kind)) return;
+  try {
+    assertPinnedMainnetContract(chainId, contractAddr, kind);
+  } catch (e) {
+    throw new UserError(`${e.message}; refusing`);
+  }
+}
 /** Fee cap used for balance headroom checks: explicit cap from `fees`, else node suggestion. */
-async function effectiveFeeCap(provider, fees) {
-  let cap = fees && fees.maxFeePerGas !== undefined ? fees.maxFeePerGas : fees && fees.gasPrice !== undefined ? fees.gasPrice : null;
+async function effectiveFeeCap(provider, fees, chain = null) {
+  let cap = feeCapOf(fees);
   if (cap === null) {
-    const fd = await provider.getFeeData();
-    cap = fd.maxFeePerGas !== null && fd.maxFeePerGas !== undefined ? fd.maxFeePerGas : fd.gasPrice;
+    const spec = chainSpecOf(chain);
+    if (spec && spec.feeModel === "legacy_gas_price") {
+      cap = await readLegacyGasPrice(provider);
+    } else {
+      const fd = await provider.getFeeData();
+      cap = fd.maxFeePerGas !== null && fd.maxFeePerGas !== undefined ? fd.maxFeePerGas : fd.gasPrice;
+    }
   }
   return cap === undefined ? null : cap;
 }
@@ -746,19 +998,97 @@ function requireSwapOnMainnet(args) {
   }
 }
 
-function feeOverrides(args) {
+function feeOverrides(args, chain = null) {
   const { mainnet, capWei, tipWei } = mainnetFlags(args);
+  const spec = chainSpecOf(chain);
+  const legacy = spec !== null && spec.feeModel === "legacy_gas_price";
+  const maxFeeCapWei = spec && spec.maxFeeCapGwei !== null && spec.maxFeeCapGwei !== undefined ? spec.maxFeeCapGwei * GWEI : null;
+  const maxTipWei = spec && spec.maxTipGwei !== null && spec.maxTipGwei !== undefined ? spec.maxTipGwei * GWEI : null;
+  if (legacy) {
+    if (tipWei !== null) {
+      throw new UserError(`--priority-fee-gwei is not supported on ${spec.name} (legacy type-0 gasPrice chain); refusing`);
+    }
+    if (mainnet) {
+      if (maxFeeCapWei !== null && capWei > maxFeeCapWei) {
+        throw new UserError(
+          `--max-fee-gwei ${ethers.formatUnits(capWei, "gwei")} gwei exceeds ${spec.name} safety cap of ${spec.maxFeeCapGwei} gwei; refusing`
+        );
+      }
+      return { type: 0, gasPrice: capWei };
+    }
+    if (args.gasPriceGwei === undefined) return { type: 0 };
+    const s = String(args.gasPriceGwei);
+    if (!/^\d+(\.\d+)?$/.test(s)) throw new UserError("--gas-price-gwei must be a positive decimal number");
+    const max = ethers.parseUnits(s, "gwei");
+    if (max === 0n) throw new UserError("--gas-price-gwei must be > 0");
+    if (maxFeeCapWei !== null && max > maxFeeCapWei) {
+      throw new UserError(
+        `--gas-price-gwei ${ethers.formatUnits(max, "gwei")} gwei exceeds ${spec.name} safety cap of ${spec.maxFeeCapGwei} gwei; refusing`
+      );
+    }
+    return { type: 0, gasPrice: max };
+  }
+  const defaultTipWei = spec ? spec.defaultTipGwei * GWEI : GWEI;
+  const minTipWei = spec && spec.minTipGwei && spec.minTipGwei > 0n ? spec.minTipGwei * GWEI : 0n;
   // On mainnet the cap is the maxFeePerGas; the tip is --priority-fee-gwei when given (never above the cap, checked by mainnetFlags),
-  // else at most 1 gwei and never above the cap.
-  if (mainnet) return { maxFeePerGas: capWei, maxPriorityFeePerGas: tipWei !== null ? tipWei : capWei < GWEI ? capWei : GWEI };
+  // else at most the chain's defaultTipWei (1 gwei on Ethereum/L2s, 30 gwei on Polygon) and never above the cap.
+  if (mainnet) {
+    if (maxFeeCapWei !== null && capWei > maxFeeCapWei) {
+      throw new UserError(
+        `--max-fee-gwei ${ethers.formatUnits(capWei, "gwei")} gwei exceeds ${spec.name} safety cap of ${spec.maxFeeCapGwei} gwei; refusing`
+      );
+    }
+    if (maxTipWei !== null && tipWei !== null && tipWei > maxTipWei) {
+      throw new UserError(
+        `--priority-fee-gwei ${ethers.formatUnits(tipWei, "gwei")} gwei exceeds ${spec.name} safety tip cap of ${spec.maxTipGwei} gwei; refusing`
+      );
+    }
+    const effectiveTip = tipWei !== null ? tipWei : capWei < defaultTipWei ? capWei : defaultTipWei;
+    if (minTipWei > 0n) {
+      if (capWei < minTipWei) {
+        throw new UserError(
+          `--max-fee-gwei ${ethers.formatUnits(capWei, "gwei")} gwei is below ${spec.name} minimum validator tip floor of ${spec.minTipGwei} gwei; refusing`
+        );
+      }
+      if (effectiveTip < minTipWei) {
+        throw new UserError(
+          `--priority-fee-gwei ${ethers.formatUnits(effectiveTip, "gwei")} gwei is below ${spec.name} minimum validator tip floor of ${spec.minTipGwei} gwei; refusing`
+        );
+      }
+    }
+    return { maxFeePerGas: capWei, maxPriorityFeePerGas: effectiveTip };
+  }
   if (args.gasPriceGwei === undefined) return {};
   const s = String(args.gasPriceGwei);
   if (!/^\d+(\.\d+)?$/.test(s)) throw new UserError("--gas-price-gwei must be a positive decimal number");
   const max = ethers.parseUnits(s, "gwei");
   if (max === 0n) throw new UserError("--gas-price-gwei must be > 0");
   if (tipWei !== null && tipWei > max) throw tipAboveCap(tipWei, max);
-  // EIP-1559 fields: the override is the max fee; the tip is --priority-fee-gwei when given, else capped at 1 gwei.
-  return { maxFeePerGas: max, maxPriorityFeePerGas: tipWei !== null ? tipWei : max < GWEI ? max : GWEI };
+  if (maxFeeCapWei !== null && max > maxFeeCapWei) {
+    throw new UserError(
+      `--gas-price-gwei ${ethers.formatUnits(max, "gwei")} gwei exceeds ${spec.name} safety cap of ${spec.maxFeeCapGwei} gwei; refusing`
+    );
+  }
+  if (maxTipWei !== null && tipWei !== null && tipWei > maxTipWei) {
+    throw new UserError(
+      `--priority-fee-gwei ${ethers.formatUnits(tipWei, "gwei")} gwei exceeds ${spec.name} safety tip cap of ${spec.maxTipGwei} gwei; refusing`
+    );
+  }
+  // EIP-1559 fields: the override is the max fee; the tip is --priority-fee-gwei when given, else capped at chain defaultTipWei.
+  const effectiveTip = tipWei !== null ? tipWei : max < defaultTipWei ? max : defaultTipWei;
+  if (minTipWei > 0n) {
+    if (max < minTipWei) {
+      throw new UserError(
+        `--gas-price-gwei ${ethers.formatUnits(max, "gwei")} gwei is below ${spec.name} minimum validator tip floor of ${spec.minTipGwei} gwei; refusing`
+      );
+    }
+    if (effectiveTip < minTipWei) {
+      throw new UserError(
+        `--priority-fee-gwei ${ethers.formatUnits(effectiveTip, "gwei")} gwei is below ${spec.name} minimum validator tip floor of ${spec.minTipGwei} gwei; refusing`
+      );
+    }
+  }
+  return { maxFeePerGas: max, maxPriorityFeePerGas: effectiveTip };
 }
 
 /**
@@ -766,8 +1096,35 @@ function feeOverrides(args) {
  * must not get stuck) and for a replacement, 1 for lock / refund. Applies in --dry-run too. Returns the report that is
  * printed ({ baseFeeGwei, maxFeeGwei, ratio, minRatio }), or null when no cap was chosen (the node then prices the
  * transaction itself at 2 x base fee + tip) or the chain has no base fee and is not mainnet.
+ * On legacy chains (`feeModel === "legacy_gas_price"`, e.g. BSC), reads `eth_gasPrice` instead of `baseFeePerGas` and enforces `nodeGasPrice <= capWei`.
  */
-async function checkFeeCap(provider, fees, mult, mainnet, why, flagTip = null) {
+async function checkFeeCap(provider, fees, mult, mainnet, why, flagTip = null, chain = null) {
+  const spec = chainSpecOf(chain);
+  if (spec && spec.feeModel === "legacy_gas_price") {
+    const cap = feeCapOf(fees);
+    if (cap === null) return null;
+    const nodeGasPrice = await readLegacyGasPrice(provider);
+    if (nodeGasPrice === null) {
+      if (mainnet) throw new UserError(`refusing: ${spec.name} RPC returned no positive eth_gasPrice, so the fee cap cannot be checked`);
+      return null;
+    }
+    const report = {
+      feeModel: "legacy_gas_price",
+      nodeGasPriceWei: nodeGasPrice.toString(),
+      nodeGasPriceGwei: ethers.formatUnits(nodeGasPrice, "gwei"),
+      gasPriceWei: cap.toString(),
+      gasPriceGwei: ethers.formatUnits(cap, "gwei"),
+      maxFeeWei: cap.toString(),
+      maxFeeGwei: ethers.formatUnits(cap, "gwei"),
+      expectedGasPriceGwei: ethers.formatUnits(cap, "gwei"),
+    };
+    if (nodeGasPrice > cap) {
+      throw new UserError(
+        `refusing: ${spec.name} current eth_gasPrice ${report.nodeGasPriceGwei} gwei exceeds the fee cap ${report.maxFeeGwei} gwei: ${why}. Give a higher --max-fee-gwei (mainnet) or --gas-price-gwei`
+      );
+    }
+    return report;
+  }
   const cap = fees.maxFeePerGas;
   if (cap === undefined) return null;
   const blk = await latestBlock(provider);
@@ -797,15 +1154,29 @@ async function checkFeeCap(provider, fees, mult, mainnet, why, flagTip = null) {
         `cap / base fee = ${report.ratio}, the minimum is ${mult}): ${why}. Give a higher --max-fee-gwei (mainnet) or --gas-price-gwei`
     );
   }
+  // Chain-specific validator minimum tip floor (e.g. Polygon PoS / Amoy 30 gwei floor).
+  const minTipWei = spec && spec.minTipGwei && spec.minTipGwei > 0n ? spec.minTipGwei * GWEI : 0n;
+  if (minTipWei > 0n) {
+    if (cap < minTipWei) {
+      throw new UserError(
+        `refusing: the fee cap ${report.maxFeeGwei} gwei is below ${spec.name} minimum validator tip floor of ${spec.minTipGwei} gwei; refusing`
+      );
+    }
+    const effectiveTip = tip !== undefined && tip !== null ? tip : flagTip;
+    if (effectiveTip !== null && effectiveTip !== undefined && effectiveTip < minTipWei) {
+      throw new UserError(
+        `refusing: priority fee ${ethers.formatUnits(effectiveTip, "gwei")} gwei is below ${spec.name} minimum validator tip floor of ${spec.minTipGwei} gwei; refusing`
+      );
+    }
+  }
   // Floor for a typed tip (flagTip is the --priority-fee-gwei value, null without the flag): a tenth of the base fee, rounded up to a whole
-  // wei. A mistyped tip (0.0001 for 0.01) would leave the transaction pending, and a lock cannot be replaced. Not applied to the tip a
-  // replacement chooses (replacePlan passes no flagTip: it never tips less than min(cap, 1 gwei)), nor to deploy and send, which read no base fee.
-  // The floor is never above the tip the tool would use without the flag, min(cap, 1 gwei): at a base fee above 10 gwei a typed 1 gwei
-  // stays allowed, so the floor only ever stops a tip smaller than the default.
+  // wei. The floor is never above the chain's default tip without the flag, min(cap, defaultTipWei).
   if (flagTip !== null) {
+    const defaultTipWei = spec ? spec.defaultTipGwei * GWEI : GWEI;
     const tenth = (base + 9n) / 10n;
-    const noFlagTip = cap < GWEI ? cap : GWEI;
-    const floor = tenth < noFlagTip ? tenth : noFlagTip;
+    const noFlagTip = cap < defaultTipWei ? cap : defaultTipWei;
+    let floor = tenth < noFlagTip ? tenth : noFlagTip;
+    if (minTipWei > floor) floor = minTipWei;
     report.minPriorityFeeGwei = ethers.formatUnits(floor, "gwei");
     if (flagTip < floor) {
       throw new UserError(
@@ -946,14 +1317,14 @@ async function resolveReplaced(provider, signer, args, { name, contractAddr, loc
  * fresh per-swap key at nonce 0 (latest 0, pending 1), which raises the asked tip by 12.5 %, bounded by the cap (the node's own price when no cap is given on a test network).
  * Never a second nonce. `resolved` is the result of resolveReplaced when the caller has it already. Returns { fees, report }.
  */
-async function replacePlan(provider, signer, args, ctx, resolved) {
+async function replacePlan(provider, signer, args, ctx, resolved, chain = null) {
   const { mainnet } = mainnetFlags(args);
+  const spec = chainSpecOf(chain);
+  const legacy = spec !== null && spec.feeModel === "legacy_gas_price";
+  const defaultTipWei = spec ? spec.defaultTipGwei * GWEI : GWEI;
   const capFlag = mainnet ? "--max-fee-gwei" : "--gas-price-gwei";
   const res = resolved || (await resolveReplaced(provider, signer, args, ctx));
   const { nonce, old } = res;
-  const blk = await latestBlock(provider);
-  const base = blk.baseFeePerGas;
-  if ((base === null || base === undefined) && mainnet) throw new UserError("refusing: the latest block carries no baseFeePerGas, so the replacement fee cannot be checked against it");
   const floor = res.recordFloor || null;
   const g = (v) => ethers.formatUnits(v, "gwei");
   // What the fee record forces (review M-1): both fee fields over the highest this swap's key already signed at nonce 0, by the replacement margin.
@@ -961,10 +1332,74 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
   const floorTip = floor !== null && floor.maxTip !== null ? bumped(floor.maxTip) : 0n;
   const floorWords = () =>
     `this swap's key already signed a reveal at nonce 0 with a fee cap of ${floor.maxFee === null ? "unknown" : g(floor.maxFee) + " gwei"} and a tip of ${floor.maxTip === null ? "unknown" : g(floor.maxTip) + " gwei"} (record ${floor.file})`;
+  if (legacy) {
+    const nodeGasPrice = (await readLegacyGasPrice(provider)) || 0n;
+    const given = feeOverrides(args, spec);
+    if (res.nonceZeroFreshKey === true) {
+      if (given.gasPrice === undefined && floor !== null) {
+        const needCap = floorCap > nodeGasPrice ? floorCap : nodeGasPrice;
+        throw new UserError(`--replace: ${floorWords()}; a replacement must raise gasPrice by 12.5 %: give ${capFlag} of at least ${g(needCap)}; refusing`);
+      }
+      if (given.gasPrice === undefined) {
+        return {
+          fees: { type: 0, nonce: 0 },
+          report: {
+            feeCheck: null,
+            replace: { nonce: 0, replacesTx: null, nonceZeroFreshKey: true, oldFeeKnown: false, oldMaxFeeGwei: null, oldTipGwei: null, newMaxFeeGwei: null, newTipGwei: null },
+          },
+        };
+      }
+      const cap = given.gasPrice;
+      if (floor !== null && cap < floorCap) {
+        throw new UserError(`--replace: ${floorWords()}; gasPrice must be at least ${g(floorCap)} gwei, you gave ${g(cap)}; refusing`);
+      }
+      const feeCheck = await checkFeeCap(provider, { type: 0, gasPrice: cap }, 2n, mainnet, FEE_WHY.claim, null, spec);
+      return {
+        fees: { type: 0, gasPrice: cap, nonce: 0 },
+        report: {
+          feeCheck,
+          replace: { nonce: 0, replacesTx: null, nonceZeroFreshKey: true, oldFeeKnown: false, oldMaxFeeGwei: null, oldTipGwei: null, newMaxFeeGwei: g(cap), newTipGwei: null },
+        },
+      };
+    }
+    const oldGp = old.gasPrice !== null && old.gasPrice !== undefined ? old.gasPrice : old.maxFeePerGas;
+    let minCap = oldGp !== null && bumped(oldGp) > nodeGasPrice ? bumped(oldGp) : nodeGasPrice;
+    if (floorCap > minCap) minCap = floorCap;
+    const cap = given.gasPrice !== undefined ? given.gasPrice : minCap;
+    if (cap <= 0n) {
+      throw new UserError(
+        `--replace: cannot determine a positive gasPrice on ${spec.name} (node returned no positive eth_gasPrice and old gasPrice is unknown); give ${capFlag}; refusing`
+      );
+    }
+    if (cap < minCap) {
+      throw new UserError(
+        `--replace: the new gasPrice ${g(cap)} gwei is below the minimum ${g(minCap)} gwei (the larger of eth_gasPrice ${g(nodeGasPrice)} gwei and the old gasPrice ${oldGp === null ? "unknown" : g(oldGp) + " gwei"} + 12.5 %); refusing`
+      );
+    }
+    const feeCheck = await checkFeeCap(provider, { type: 0, gasPrice: cap }, 2n, mainnet, FEE_WHY.claim, null, spec);
+    return {
+      fees: { type: 0, gasPrice: cap, nonce },
+      report: {
+        feeCheck,
+        replace: {
+          nonce,
+          replacesTx: old.hash ? old.hash : null,
+          oldFeeKnown: true,
+          oldMaxFeeGwei: oldGp === null ? null : g(oldGp),
+          oldTipGwei: null,
+          newMaxFeeGwei: g(cap),
+          newTipGwei: null,
+        },
+      },
+    };
+  }
+  const blk = await latestBlock(provider);
+  const base = blk.baseFeePerGas;
+  if ((base === null || base === undefined) && mainnet) throw new UserError("refusing: the latest block carries no baseFeePerGas, so the replacement fee cannot be checked against it");
   if (res.nonceZeroFreshKey === true) {
-    const given = feeOverrides(args);
+    const given = feeOverrides(args, spec);
     if (given.maxFeePerGas === undefined && floor !== null) {
-      const needTip = floorTip > bumped(GWEI) ? floorTip : bumped(GWEI);
+      const needTip = floorTip > bumped(defaultTipWei) ? floorTip : bumped(defaultTipWei);
       const needCap = floorCap > needTip ? floorCap : needTip;
       throw new UserError(`--replace: ${floorWords()}; a replacement must raise both by 12.5 %: give ${capFlag} of at least ${g(needCap)} (the tip will be ${g(needTip)} gwei); refusing`);
     }
@@ -980,10 +1415,10 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
       };
     }
     const cap = given.maxFeePerGas;
-    // The old send's fees cannot be read here. It was priced by the same rule as a first send: the tip min(cap, 1 gwei), or the
+    // The old send's fees cannot be read here. It was priced by the same rule as a first send: the tip min(cap, defaultTipWei), or the
     // given tip when larger. Without a fee record, the asked tip is raised by 12.5 % and kept at or under the cap; with a fee
     // record (L-03), floorTip already applies the 12.5 % bump over the recorded tip, so compare floorTip against asked (matching old !== null).
-    const rule = cap < GWEI ? cap : GWEI;
+    const rule = cap < defaultTipWei ? cap : defaultTipWei;
     const flagTip = mainnetFlags(args).tipWei;
     const asked = flagTip !== null && flagTip > rule ? flagTip : rule;
     let tip = bumped(asked) < cap ? bumped(asked) : cap;
@@ -997,7 +1432,7 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
       }
       tip = needTip;
     }
-    const feeCheck = await checkFeeCap(provider, { maxFeePerGas: cap, maxPriorityFeePerGas: tip }, 2n, mainnet, FEE_WHY.claim);
+    const feeCheck = await checkFeeCap(provider, { maxFeePerGas: cap, maxPriorityFeePerGas: tip }, 2n, mainnet, FEE_WHY.claim, null, spec);
     const report = {
       feeCheck,
       replace: {
@@ -1020,18 +1455,14 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
   let minTip = oldTip !== null ? bumped(oldTip) : 0n;
   if (floorCap > minCap) minCap = floorCap;
   if (floorTip > minTip) minTip = floorTip;
-  const given = feeOverrides(args);
+  const given = feeOverrides(args, spec);
   const { tipWei: flagTip } = mainnetFlags(args);
   let cap;
   let tip;
   if (given.maxFeePerGas !== undefined) {
     cap = given.maxFeePerGas;
-    // A replacement is a rescue, so it never tips less than the rule that applies without the flag, min(cap, 1 gwei): a small
-    // --priority-fee-gwei is not used here. The tip is the larger of (the flag, if given, and that rule) and the old tip + 12.5 %.
-    // Both the flag (checked in mainnetFlags / feeOverrides) and the rule are at most the cap. The old tip + 12.5 % cannot pass the
-    // cap either: a pending transaction has old tip <= old cap, and the cap was already required to be >= old cap + 12.5 % (below).
-    // So the last refusal in this branch is a safeguard that no valid pending transaction reaches.
-    const rule = cap < GWEI ? cap : GWEI;
+    // A replacement is a rescue, so it never tips less than the rule that applies without the flag, min(cap, defaultTipWei).
+    const rule = cap < defaultTipWei ? cap : defaultTipWei;
     const asked = flagTip !== null && flagTip > rule ? flagTip : rule;
     tip = asked > minTip ? asked : minTip;
     if (cap < minCap) {
@@ -1040,12 +1471,12 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
           `(the larger of 2 x the latest base fee ${ethers.formatUnits(base || 0n, "gwei")} gwei and the old cap ${oldCap === null ? "unknown" : ethers.formatUnits(oldCap, "gwei") + " gwei"} + 12.5 %); refusing`
       );
     }
-    if (tip > cap) throw new UserError(`--replace: the replacement tip ${ethers.formatUnits(tip, "gwei")} gwei (the larger of min(cap, 1 gwei), the given tip and the old or recorded tip + 12.5 %) is above the fee cap ${ethers.formatUnits(cap, "gwei")} gwei; give ${capFlag} of at least ${ethers.formatUnits(tip, "gwei")}; refusing`);
+    if (tip > cap) throw new UserError(`--replace: the replacement tip ${ethers.formatUnits(tip, "gwei")} gwei (the larger of min(cap, ${ethers.formatUnits(defaultTipWei, "gwei")} gwei), the given tip and the old or recorded tip + 12.5 %) is above the fee cap ${ethers.formatUnits(cap, "gwei")} gwei; give ${capFlag} of at least ${ethers.formatUnits(tip, "gwei")}; refusing`);
   } else {
-    tip = minTip > GWEI ? minTip : GWEI;
+    tip = minTip > defaultTipWei ? minTip : defaultTipWei;
     cap = minCap > minByBase + tip ? minCap : minByBase + tip;
   }
-  const feeCheck = await checkFeeCap(provider, { maxFeePerGas: cap, maxPriorityFeePerGas: tip }, 2n, mainnet, FEE_WHY.claim);
+  const feeCheck = await checkFeeCap(provider, { maxFeePerGas: cap, maxPriorityFeePerGas: tip }, 2n, mainnet, FEE_WHY.claim, null, spec);
   const report = {
     feeCheck,
     replace: {
@@ -1061,17 +1492,18 @@ async function replacePlan(provider, signer, args, ctx, resolved) {
   return { fees: { maxFeePerGas: cap, maxPriorityFeePerGas: tip, nonce }, report };
 }
 
-/** Fees and report for one signing call: the --replace plan, or the cap checked against the base fee. `resolved`: see replacePlan. */
-async function feePlan(provider, signer, args, { name, contractAddr, lockId }, resolved) {
+/** Fees and report for one signing call: the --replace plan, or the cap checked against the base fee / gasPrice. `resolved`: see replacePlan. */
+async function feePlan(provider, signer, args, { name, contractAddr, lockId }, resolved, chain = null) {
   if (args.replaceTx !== undefined && args.replace !== true) throw new UserError("--replace-tx needs --replace; refusing");
+  const spec = chainSpecOf(chain) || (args && args.chainId !== undefined ? chainById(args.chainId) : null);
   if (args.replace === true) {
     if (name !== "claim" && name !== "refund") throw new UserError("--replace exists for claim and refund only; refusing");
-    return replacePlan(provider, signer, args, { name, contractAddr, lockId }, resolved);
+    return replacePlan(provider, signer, args, { name, contractAddr, lockId }, resolved, spec);
   }
   if (args.replace !== undefined && args.replace !== false) throw new UserError("--replace is a flag without a value");
-  const fees = feeOverrides(args);
+  const fees = feeOverrides(args, spec);
   const { mainnet, tipWei } = mainnetFlags(args);
-  const feeCheck = await checkFeeCap(provider, fees, name === "claim" ? 2n : 1n, mainnet, name === "claim" ? FEE_WHY.claim : FEE_WHY.other, tipWei);
+  const feeCheck = await checkFeeCap(provider, fees, name === "claim" ? 2n : 1n, mainnet, name === "claim" ? FEE_WHY.claim : FEE_WHY.other, tipWei, spec);
   return { fees, report: feeCheck ? { feeCheck } : {} };
 }
 
@@ -1129,13 +1561,33 @@ async function assertAllowedChain(provider, args) {
   const chainId = (await provider.getNetwork()).chainId;
   const { mainnet } = mainnetFlags(args);
   if (mainnet) {
+    if (args.chainId !== undefined && args.chainId !== null && args.chainId !== "") {
+      const wantCid = uint("--chain-id", args.chainId);
+      if (!isMainnetChain(wantCid)) {
+        throw new UserError(`--mainnet needs a mainnet --chain-id (got ${wantCid}); mainnet and test networks are never mixed; refusing`);
+      }
+      if (chainId !== wantCid) {
+        const wantSpec = chainById(wantCid);
+        throw new UserError(
+          `--mainnet is given but the node is chain ${chainId}, not ${wantSpec ? wantSpec.name : "chain"} (chainId ${wantCid}); mainnet and test networks are never mixed; refusing`
+        );
+      }
+      return chainId;
+    }
     if (chainId !== 1n) {
-      throw new UserError(`--mainnet is given but the node is chain ${chainId}, not Ethereum mainnet (chainId 1); mainnet and test networks are never mixed; refusing`);
+      throw new UserError(
+        `--mainnet is given but the node is chain ${chainId}, not Ethereum mainnet (chainId 1); mainnet and test networks are never mixed; refusing`
+      );
     }
     return chainId;
   }
   const extra = args.allowChainId !== undefined ? uint("allow-chain-id", args.allowChainId) : null;
-  if (chainId === 1n) throw new UserError("refusing to send transactions on Ethereum mainnet (chainId 1) without --mainnet (which also needs --max-fee-gwei)");
+  if (isMainnetChain(chainId)) {
+    const ch = chainById(chainId);
+    throw new UserError(
+      `refusing to send transactions on ${ch.name} (chainId ${chainId}) without --mainnet (which also needs --max-fee-gwei)`
+    );
+  }
   if (!ALLOWED_CHAIN_IDS.has(chainId) && chainId !== extra) {
     throw new UserError(
       `chainId ${chainId} is not a known test network (allowed: ${[...ALLOWED_CHAIN_IDS].join(", ")}); ` +
@@ -1292,16 +1744,35 @@ async function readSecret(args) {
 
 /**
  * The mainnet fee report for one transaction and the balance check. Refuses when the sender's balance is below
- * value + gas estimate x cap. All amounts in wei (decimal strings) plus an ETH rendering.
+ * value + gas estimate x cap (+ 2x padded L1 data fee on OP Stack chains). All amounts in wei (decimal strings) plus native rendering.
  */
-async function mainnetCosts(provider, from, req, gas, capWei) {
+async function mainnetCosts(provider, from, req, gas, capWei, { chain = null, secretSafeData = null, opL1FeeWei = null } = {}) {
+  const spec = chainSpecOf(chain);
+  const sym = spec ? spec.nativeSymbol : "ETH";
   const value = req.value || 0n;
-  const worst = gas * capWei;
+  let l1DataFeeRawWei = null;
+  let l1DataFeePaddedWei = 0n;
+  if (spec && spec.feeModel === "op_stack_l1_fee") {
+    if (opL1FeeWei !== null && opL1FeeWei !== undefined) {
+      l1DataFeePaddedWei = BigInt(opL1FeeWei);
+    } else {
+      const l1 = await estimateOpStackTxL1Fee(provider, spec.chainId, req, {
+        gasLimit: gas,
+        fees: { maxFeePerGas: capWei, maxPriorityFeePerGas: req.maxPriorityFeePerGas },
+        secretSafeData,
+      });
+      l1DataFeeRawWei = l1.rawL1FeeWei;
+      l1DataFeePaddedWei = l1.paddedL1FeeWei;
+    }
+  }
+  const worst = gas * capWei + l1DataFeePaddedWei;
   const required = value + worst;
   const balanceWei = await provider.getBalance(from);
   const costs = {
     maxFeeGwei: ethers.formatUnits(capWei, "gwei"),
     ...(req.maxPriorityFeePerGas !== undefined && req.maxPriorityFeePerGas !== null ? { priorityFeeGwei: ethers.formatUnits(req.maxPriorityFeePerGas, "gwei") } : {}),
+    ...(l1DataFeeRawWei !== null ? { l1DataFeeRawWei: l1DataFeeRawWei.toString() } : {}),
+    ...(l1DataFeePaddedWei > 0n ? { l1DataFeePaddedWei: l1DataFeePaddedWei.toString() } : {}),
     worstCaseFeeWei: worst.toString(),
     worstCaseFeeEth: ethers.formatEther(worst),
     requiredWei: required.toString(),
@@ -1310,27 +1781,48 @@ async function mainnetCosts(provider, from, req, gas, capWei) {
     senderBalanceEth: ethers.formatEther(balanceWei),
   };
   if (balanceWei < required) {
+    const l1Note = l1DataFeePaddedWei > 0n ? ` + 2x L1 data fee ${ethers.formatEther(l1DataFeePaddedWei)} ${sym}` : "";
     throw new UserError(
-      `refusing: the sender ${from} holds ${costs.senderBalanceEth} ETH but amount ${ethers.formatEther(value)} ETH + worst-case fee ` +
-        `${costs.worstCaseFeeEth} ETH (gas estimate ${gas} x ${costs.maxFeeGwei} gwei) = ${costs.requiredEth} ETH is needed`
+      `refusing: the sender ${from} holds ${costs.senderBalanceEth} ${sym} but amount ${ethers.formatEther(value)} ${sym} + worst-case fee ` +
+        `${costs.worstCaseFeeEth} ${sym} (gas estimate ${gas} x ${costs.maxFeeGwei} gwei${l1Note}) = ${costs.requiredEth} ${sym} is needed`
     );
   }
   return costs;
 }
 
-/** The balance must cover value + gasLimit x fee cap (the cap given, else the node's suggestion), checked before anything is signed. */
-async function requireFundsFor(provider, from, req, gasLimit) {
-  let cap = req.maxFeePerGas !== undefined ? req.maxFeePerGas : req.gasPrice;
-  if (cap === undefined || cap === null) {
-    const fd = await provider.getFeeData();
-    cap = fd.maxFeePerGas !== null && fd.maxFeePerGas !== undefined ? fd.maxFeePerGas : fd.gasPrice;
+/** The balance must cover value + gasLimit x fee cap (+ 2x padded L1 data fee on OP Stack), checked before anything is signed. */
+async function requireFundsFor(provider, from, req, gasLimit, { chain = null, secretSafeData = null, opL1FeeWei = null } = {}) {
+  const spec = chainSpecOf(chain);
+  const sym = spec ? spec.nativeSymbol : "ETH";
+  let cap = feeCapOf(req);
+  if (cap === null) {
+    if (spec && spec.feeModel === "legacy_gas_price") {
+      cap = await readLegacyGasPrice(provider);
+    } else {
+      const fd = await provider.getFeeData();
+      cap = fd.maxFeePerGas !== null && fd.maxFeePerGas !== undefined ? fd.maxFeePerGas : fd.gasPrice;
+    }
   }
   if (cap === undefined || cap === null) return;
-  const need = (req.value || 0n) + gasLimit * cap;
+  let l1DataFeePaddedWei = 0n;
+  if (spec && spec.feeModel === "op_stack_l1_fee") {
+    if (opL1FeeWei !== null && opL1FeeWei !== undefined) {
+      l1DataFeePaddedWei = BigInt(opL1FeeWei);
+    } else {
+      const l1 = await estimateOpStackTxL1Fee(provider, spec.chainId, req, {
+        gasLimit,
+        fees: { maxFeePerGas: cap, maxPriorityFeePerGas: req.maxPriorityFeePerGas },
+        secretSafeData,
+      });
+      l1DataFeePaddedWei = l1.paddedL1FeeWei;
+    }
+  }
+  const need = (req.value || 0n) + gasLimit * cap + l1DataFeePaddedWei;
   const bal = await provider.getBalance(from);
   if (bal < need) {
+    const l1Note = l1DataFeePaddedWei > 0n ? ` + 2x L1 data fee ${ethers.formatEther(l1DataFeePaddedWei)} ${sym}` : "";
     throw new UserError(
-      `refusing: the sender ${from} holds ${ethers.formatEther(bal)} ETH but gas limit ${gasLimit} x fee cap ${ethers.formatUnits(cap, "gwei")} gwei (+ value ${ethers.formatEther(req.value || 0n)} ETH) = ${ethers.formatEther(need)} ETH must be available, ` +
+      `refusing: the sender ${from} holds ${ethers.formatEther(bal)} ${sym} but gas limit ${gasLimit} x fee cap ${ethers.formatUnits(cap, "gwei")} gwei${l1Note} (+ value ${ethers.formatEther(req.value || 0n)} ${sym}) = ${ethers.formatEther(need)} ${sym} must be available, ` +
         `or the transaction would not be sent at all (unused gas is not charged)`
     );
   }
@@ -1561,7 +2053,14 @@ async function boundedBroadcast(provider, signer, args, toSend, opts) {
     throw new SendOutcomeError({ ...r, hash, closeConfirmed: res.closeConfirmed, rst: res.rst, killedByDeadline: res.killedByDeadline, clockJump: res.clockJump, timeBoundBroken: res.timeBoundBroken });
   }
   // Accepted by the node (or already known / already mined). Show the hash before the wait: a stuck transaction needs it for --replace-tx.
-  if (typeof args.onSent === "function") args.onSent({ hash, nonce: txObj.nonce, maxFeePerGas: txObj.maxFeePerGas, maxPriorityFeePerGas: txObj.maxPriorityFeePerGas });
+  if (typeof args.onSent === "function") {
+    args.onSent({
+      hash,
+      nonce: txObj.nonce,
+      maxFeePerGas: txObj.maxFeePerGas !== undefined && txObj.maxFeePerGas !== null ? txObj.maxFeePerGas : txObj.gasPrice,
+      maxPriorityFeePerGas: txObj.maxPriorityFeePerGas,
+    });
+  }
   // The block the replacement scan of resp.wait starts from is the one read BEFORE the write (preSend): a replacement mined between the write and now would
   // otherwise be missed and the wait could hang. Only without it (no preSend reading) is it read now.
   let startBlock = typeof opts.startBlock === "function" ? opts.startBlock() : null;
@@ -1583,6 +2082,7 @@ async function boundedBroadcast(provider, signer, args, toSend, opts) {
       nonce: txObj.nonce,
       maxFeePerGas: txObj.maxFeePerGas,
       maxPriorityFeePerGas: txObj.maxPriorityFeePerGas,
+      gasPrice: txObj.gasPrice,
       wait: (confirms) => provider.waitForTransaction(hash, confirms),
     };
   }
@@ -1610,9 +2110,10 @@ async function boundedBroadcast(provider, signer, args, toSend, opts) {
  */
 async function execute(provider, signer, args, tx, extra = {}, opts = {}) {
   const chainId = await assertAllowedChain(provider, args);
+  const chain = chainById(chainId);
   const { mainnet, capWei } = mainnetFlags(args);
   const from = await signer.getAddress();
-  const req = { ...tx, ...(opts.fees || feeOverrides(args)) }; // opts.fees: the checked / replacement fees (and nonce) of feePlan
+  const req = { ...tx, ...(opts.fees || feeOverrides(args, chain)) }; // opts.fees: the checked / replacement fees (and nonce) of feePlan
   // opts.fixedGas (the poseidon claim): the gas limit is chosen by the tool and nothing is ever estimated, because an estimate would send the
   // calldata (the secret) to the node before the claim itself (review V2-6). The limit is also what the balance must cover at the fee cap.
   const fixedGas = opts.fixedGas !== undefined && opts.fixedGas !== null ? BigInt(opts.fixedGas) : null;
@@ -1635,14 +2136,16 @@ async function execute(provider, signer, args, tx, extra = {}, opts = {}) {
   };
   let gas = null;
   let costs = {};
+  const feeCtx = { chain, secretSafeData: opts.secretSafeData, opL1FeeWei: opts.opL1FeeWei };
   if (mainnet) {
-    // Fee safety on chain 1, dry run or real: worst case = gas estimate x cap; the balance must cover value + worst case.
+    // Fee safety on any mainnet, dry run or real: worst case = gas estimate x cap (+ 2x L1 fee on OP Stack); balance must cover value + worst case.
     gas = await estimate();
-    costs = await mainnetCosts(provider, from, req, gas, req.maxFeePerGas === undefined ? capWei : req.maxFeePerGas);
+    const reqCap = feeCapOf(req);
+    costs = await mainnetCosts(provider, from, req, gas, reqCap === null ? capWei : reqCap, feeCtx);
   }
   if (replacing && gas === null && !args.dryRun) gas = await estimate();
   if (replacing && gas !== null) req.gasLimit = gas;
-  if (fixedGas !== null && !mainnet) await requireFundsFor(provider, from, req, fixedGas);
+  if (fixedGas !== null && !mainnet) await requireFundsFor(provider, from, req, fixedGas, feeCtx);
   if (args.dryRun) {
     if (gas === null) gas = await estimate();
     const data = req.data || "0x";
@@ -1721,7 +2224,7 @@ async function execute(provider, signer, args, tx, extra = {}, opts = {}) {
     resp = await signer.sendTransaction(toSend);
   }
   // The hash is shown before the wait: a stuck transaction needs it for --replace-tx. (The command line sets onSent.)
-  if (!sentShown && typeof args.onSent === "function") args.onSent({ hash: resp.hash, nonce: resp.nonce, maxFeePerGas: resp.maxFeePerGas, maxPriorityFeePerGas: resp.maxPriorityFeePerGas });
+  if (!sentShown && typeof args.onSent === "function") args.onSent({ hash: resp.hash, nonce: resp.nonce, maxFeePerGas: resp.maxFeePerGas !== undefined && resp.maxFeePerGas !== null ? resp.maxFeePerGas : resp.gasPrice, maxPriorityFeePerGas: resp.maxPriorityFeePerGas });
   let receipt;
   try {
     receipt = await resp.wait(confirmationsOf(args));
@@ -1809,7 +2312,7 @@ function checkProducerMemory(sw) {
   const latched = pos.lastLatch >= 0;
   const detected = found.marker !== null || found.history;
   if (!detected && !latched) return;
-  const production = sw.profile === "production";
+  const production = isMainnetProfile(sw.profile);
   const refusals = []; // texts of the memories that stand (production, no waiver after them)
   let needsApply = false; // the marker is there but the history holds no detection entry yet
   let latchStands = false; // the latch of this intent stands (nothing waives it)
@@ -1917,7 +2420,10 @@ function readSwapFile(file, want = null) {
     let lockKind = rawLockKind;
     let asset = null;
     let token = null;
-    if (rawToken !== null || (rawAsset !== null && rawAsset !== "eth")) {
+    const chainSpec = chainById(chainId);
+    const nativeSymLower = chainSpec ? chainSpec.nativeSymbol.toLowerCase() : "eth";
+    const isNativeAsset = rawAsset === null || rawAsset === "eth" || rawAsset === nativeSymLower;
+    if (rawToken !== null || !isNativeAsset) {
       if (rawAsset !== null && rawAsset !== "usdt" && rawAsset !== "usdc") {
         throw new UserError(`unknown eth.asset "${eth.asset}" (expected "usdt" or "usdc")`);
       }
@@ -2032,7 +2538,7 @@ function appendRevealFee(swapFile, lockId, txHash, tx) {
       lock_id: String(lockId).toLowerCase().replace(/^0x/, ""),
       tx_hash: txHash === null || txHash === undefined ? null : String(txHash).toLowerCase().replace(/^0x/, ""),
       nonce: 0,
-      max_fee_per_gas: num(tx.maxFeePerGas),
+      max_fee_per_gas: num(tx.maxFeePerGas !== undefined && tx.maxFeePerGas !== null ? tx.maxFeePerGas : tx.gasPrice),
       max_priority_fee_per_gas: num(tx.maxPriorityFeePerGas),
       at: Math.floor(Date.now() / 1000),
     }) + "\n";
@@ -3069,16 +3575,15 @@ function bindSwap(args, want) {
   const kind = sw.lockKind;
   const erc20 = isErc20Kind(kind);
   if (args.mainnet === true) {
-    // Mainnet: the file must be a mainnet production swap, whatever the flags say.
-    if (sw.chainId !== 1n) throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not 1; refusing`);
-    if (sw.profile !== "production") throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not production; refusing`);
+    // Mainnet: the file must bind to an exact (profile, chain_id) mainnet pair in EVM_CHAINS.
+    assertMainnetSwapProfile(sw);
   }
   if (erc20) {
     const maxUnits = Object.prototype.hasOwnProperty.call(PROFILE_MAX_ERC20_UNITS, sw.profile) ? PROFILE_MAX_ERC20_UNITS[sw.profile] : null;
     if (maxUnits !== null && sw.amountWei > maxUnits) {
       const sym = (sw.asset || "ERC20").toUpperCase();
       throw new UserError(
-        `--swap ${sw.file}: amount_wei ${sw.amountWei} (${formatErc20Units(sw.amountWei)} ${sym}) exceeds the ${sw.profile} profile cap of ${maxUnits} units (${formatErc20Units(maxUnits)} ${sym}); refusing`
+        `--swap ${sw.file}: amount_wei ${sw.amountWei} (${formatErc20Units(sw.amountWei, sw.chainId, sw.asset)} ${sym}) exceeds the ${sw.profile} profile cap of ${maxUnits} units (${formatErc20Units(maxUnits, sw.chainId, sw.asset)} ${sym}); refusing`
       );
     }
     assertAllowedErc20Token(sw.chainId, sw.token, sw.asset, "swap file token");
@@ -3089,19 +3594,30 @@ function bindSwap(args, want) {
     }
     const maxEthWei = Object.prototype.hasOwnProperty.call(PROFILE_MAX_ETH_WEI, sw.profile) ? PROFILE_MAX_ETH_WEI[sw.profile] : null;
     if (maxEthWei !== null && sw.amountWei > maxEthWei) {
+      const sym = nativeSymbolFor(sw.chainId);
       throw new UserError(
-        `--swap ${sw.file}: amount_wei ${sw.amountWei} (${ethers.formatEther(sw.amountWei)} ETH) exceeds the ${sw.profile} profile cap of ${maxEthWei} wei (${ethers.formatEther(maxEthWei)} ETH); refusing`
+        `--swap ${sw.file}: amount_wei ${sw.amountWei} (${ethers.formatEther(sw.amountWei)} ${sym}) exceeds the ${sw.profile} profile cap of ${maxEthWei} wei (${ethers.formatEther(maxEthWei)} ${sym}); refusing`
       );
     }
   }
   merged.chainId = agree("--chain-id", args.chainId, sw.chainId.toString(), sameUint);
   merged.contract = agree("--contract", args.contract, sw.contract, sameAddr);
+  enforcePinnedMainnetContract(sw.chainId, merged.contract, kind);
   // REVIEW-3 F1: the file must pin the code of this repo's artifact; a given --code-hash must agree with the file (and so with the artifact).
   if (sw.codeHash === null) throw new UserError(`--swap ${sw.file}: the file pins no code_hash; refusing`);
-  if (sw.codeHash !== artifactCodeHash(kind)) {
-    const label = kind === "poseidon_erc20" ? "HTLCPoseidonERC20 " : kind === "poseidon" ? "HTLCPoseidonV2 " : "";
+  const acceptedHashes = acceptedArtifactCodeHashes(kind, sw.chainId);
+  if (!acceptedHashes.includes(sw.codeHash)) {
+    const expectedHash = artifactCodeHash(kind, sw.chainId);
+    const label =
+      kind === "poseidon_erc20"
+        ? usesErc20V2(sw.chainId)
+          ? "HTLCPoseidonERC20V2 "
+          : "HTLCPoseidonERC20 "
+        : kind === "poseidon"
+          ? "HTLCPoseidonV2 "
+          : "";
     throw new UserError(
-      `the swap file pins code_hash ${sw.codeHash}, which is not the local ${label}artifact's ${artifactCodeHash(kind)} (a different value means a different contract); refusing`
+      `the swap file pins code_hash ${sw.codeHash}, which is not the local ${label}artifact's ${expectedHash} (a different value means a different contract); refusing`
     );
   }
   merged.codeHash = agree("--code-hash", args.codeHash, sw.codeHash, sameAddr);
@@ -3167,11 +3683,13 @@ function checkLockAgainstSwap(l, sw) {
  */
 function targetFlags(args) {
   const chainId = uint("--chain-id", need(args, "chainId", "chain-id"));
-  const fromArtifact = artifactCodeHash(kindOf(args));
+  const kind = kindOf(args);
+  const fromArtifact = artifactCodeHash(kind, chainId);
+  const accepted = acceptedArtifactCodeHashes(kind, chainId);
   let codeHash = fromArtifact;
   if (args.codeHash !== undefined && args.codeHash !== null && args.codeHash !== "") {
     codeHash = hex32("--code-hash", args.codeHash);
-    if (codeHash !== fromArtifact) {
+    if (!accepted.includes(codeHash)) {
       throw new UserError(`--code-hash ${codeHash} is not the code hash of this repo's compiled artifact, ${fromArtifact}: a different value means a different contract; refusing`);
     }
   }
@@ -3180,21 +3698,28 @@ function targetFlags(args) {
 
 /**
  * Before anything is sent (and in --dry-run): eth_chainId must equal --chain-id (and be an allowed test chain,
- * or exactly chain 1 with --mainnet and nothing else with it), and keccak256(eth_getCode(contract)) must equal the artifact's code hash (REVIEW-3 F1).
+ * or a registered mainnet chain with --mainnet and nothing else with it), and keccak256(eth_getCode(contract)) must equal the artifact's code hash (REVIEW-3 F1).
  */
 async function verifyTarget(provider, args, contractAddr) {
   const want = targetFlags(args);
   const actual = BigInt(await provider.send("eth_chainId", []));
   if (mainnetFlags(args).mainnet) {
-    if (want.chainId !== 1n) throw new UserError(`--mainnet needs --chain-id 1 (got ${want.chainId}); mainnet and test networks are never mixed; refusing`);
-    if (actual !== 1n) throw new UserError(`--mainnet is given but the RPC endpoint reports chain ${actual}, not 1; mainnet and test networks are never mixed; refusing`);
-  } else if (actual === 1n || want.chainId === 1n) {
-    throw new UserError("refusing to send transactions on Ethereum mainnet (chainId 1) without --mainnet (which also needs --max-fee-gwei)");
+    if (!isMainnetChain(want.chainId)) {
+      throw new UserError(`--mainnet needs a mainnet --chain-id (got ${want.chainId}); mainnet and test networks are never mixed; refusing`);
+    }
+    if (!isMainnetChain(actual)) {
+      throw new UserError(`--mainnet is given but the RPC endpoint reports chain ${actual}, not ${want.chainId}; mainnet and test networks are never mixed; refusing`);
+    }
+  } else if (isMainnetChain(actual) || isMainnetChain(want.chainId)) {
+    const cid = isMainnetChain(actual) ? actual : want.chainId;
+    const ch = chainById(cid);
+    throw new UserError(`refusing to send transactions on ${ch.name} (chainId ${cid}) without --mainnet (which also needs --max-fee-gwei)`);
   }
   if (actual !== want.chainId) {
     throw new UserError(`chain id mismatch: --chain-id is ${want.chainId} but the RPC endpoint reports ${actual}; refusing`);
   }
   await assertAllowedChain(provider, args);
+  enforcePinnedMainnetContract(actual, contractAddr, kindOf(args));
   const code = await provider.getCode(contractAddr);
   if (code === "0x") throw new UserError(`no contract code at ${contractAddr} on chain ${actual}; refusing`);
   const codeHash = ethers.keccak256(code);
@@ -3445,8 +3970,9 @@ async function balance(provider, _signer, args) {
     const tokBal = await erc20BalanceOf(provider, token, a);
     out.token = token;
     out.asset = asset;
+    out.tokenDecimals = erc20DecimalsFor(net.chainId, asset);
     out.tokenBalance = tokBal.toString();
-    out.tokenFormatted = formatErc20Units(tokBal);
+    out.tokenFormatted = formatErc20Units(tokBal, net.chainId, asset);
   }
   return out;
 }
@@ -3508,7 +4034,9 @@ async function verifyMessage(_provider, _signer, args) {
 async function deploy(provider, signer, args) {
   requireSigner(signer);
   mainnetFlags(args);
-  const artifact = loadArtifact(kindOf(args));
+  const kind = kindOf(args);
+  const deployChainId = args.chainId !== undefined ? uint("--chain-id", args.chainId) : null;
+  const artifact = loadArtifact(kind, deployChainId);
   const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, signer);
   const tx = await factory.getDeployTransaction();
   const from = await signer.getAddress();
@@ -3563,6 +4091,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   if (amount === 0n) throw new UserError("--amount-wei must be > 0");
   if (tReveal > 4102444800n) throw new UserError("--t-reveal looks like milliseconds; it is a UNIX timestamp in seconds");
   const wantTarget = targetFlags(args); // fail on a missing --chain-id, a wrong --code-hash or a missing artifact before touching the network
+  const wantChain = chainById(wantTarget.chainId);
   let tokenAddr = null;
   let asset = null;
   if (erc20) {
@@ -3571,17 +4100,22 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     tokenAddr = checked.token;
     asset = checked.asset;
     if (sameAddr(receiver, tokenAddr)) throw new UserError("--receiver cannot be the ERC-20 token contract address itself; refusing");
-    if (args.mainnet === true && amount > PROFILE_MAX_ERC20_UNITS.production) {
+    const maxErc20Cap = wantChain ? wantChain.maxErc20Units : PROFILE_MAX_ERC20_UNITS.production;
+    if (args.mainnet === true && amount > maxErc20Cap) {
       const sym = asset.toUpperCase();
+      const profName = wantChain ? wantChain.profile : "production";
       throw new UserError(
-        `--mainnet: --amount-wei ${amount} (${formatErc20Units(amount)} ${sym}) exceeds the production profile cap of ${PROFILE_MAX_ERC20_UNITS.production} units (${formatErc20Units(PROFILE_MAX_ERC20_UNITS.production)} ${sym}); refusing`
+        `--mainnet: --amount-wei ${amount} (${formatErc20Units(amount, wantTarget.chainId, asset)} ${sym}) exceeds the ${profName} profile cap of ${maxErc20Cap} units (${formatErc20Units(maxErc20Cap, wantTarget.chainId, asset)} ${sym}); refusing`
       );
     }
   } else {
     if (args.token !== undefined) throw new UserError("--token belongs to the poseidon_erc20 lock kind (--lock-kind poseidon_erc20); refusing");
-    if (args.mainnet === true && amount > PROFILE_MAX_ETH_WEI.production) {
+    const maxNativeCap = wantChain ? wantChain.maxNativeWei : PROFILE_MAX_ETH_WEI.production;
+    if (args.mainnet === true && amount > maxNativeCap) {
+      const sym = nativeSymbolFor(wantTarget.chainId);
+      const profName = wantChain ? wantChain.profile : "production";
       throw new UserError(
-        `--mainnet: --amount-wei ${amount} (${ethers.formatEther(amount)} ETH) exceeds the production profile cap of ${PROFILE_MAX_ETH_WEI.production} wei (${ethers.formatEther(PROFILE_MAX_ETH_WEI.production)} ETH); refusing`
+        `--mainnet: --amount-wei ${amount} (${ethers.formatEther(amount)} ${sym}) exceeds the ${profName} profile cap of ${maxNativeCap} wei (${ethers.formatEther(maxNativeCap)} ${sym}); refusing`
       );
     }
   }
@@ -3662,7 +4196,8 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     ? { to: contractAddr, data: iface.encodeFunctionData("newLock", [hashlock, tReveal, receiver, tokenAddr, amount]), value: 0n }
     : { to: contractAddr, data: iface.encodeFunctionData("newLock", [hashlock, tReveal, receiver]), value: amount };
   // REVIEW-4 R4-1: the fee cap must clear the latest base fee (also in --dry-run); --replace does not exist for lock.
-  const fp = await feePlan(provider, signer, args, { name: "newLock", contractAddr, lockId: expectedLockId });
+  const chain = chainById(target.chainId);
+  const fp = await feePlan(provider, signer, args, { name: "newLock", contractAddr, lockId: expectedLockId }, null, chain);
   const warnLockRecords = () => {
     const earlier = sw ? findLockSent(sw) : null;
     if (earlier !== null) process.stderr.write(`WARNING: the lock record ${earlier.file} exists (${earlier.why}); a real lock for this swap file would refuse (see the section "${CLEARING_NAME}" of scripts/live/README.md)\n`);
@@ -3705,7 +4240,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     if (tokenBalance < amount) {
       const sym = asset.toUpperCase();
       throw new UserError(
-        `refusing: sender ${sender} holds ${formatErc20Units(tokenBalance)} ${sym} (${tokenBalance} units) of token ${tokenAddr}, but ${formatErc20Units(amount)} ${sym} (${amount} units) is needed; nothing was sent`
+        `refusing: sender ${sender} holds ${formatErc20Units(tokenBalance, target.chainId, asset)} ${sym} (${tokenBalance} units) of token ${tokenAddr}, but ${formatErc20Units(amount, target.chainId, asset)} ${sym} (${amount} units) is needed; nothing was sent`
       );
     }
     const isFreshKey = Boolean((sw && sw.ethKey && !sw.ethKey.invalid) || args.keyStdin);
@@ -3738,22 +4273,42 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     };
     const checkCombinedEth = async (combinedGas) => {
       const { mainnet, capWei } = mainnetFlags(args);
-      if (mainnet) {
-        const cap = fp.fees.maxFeePerGas === undefined ? capWei : fp.fees.maxFeePerGas;
-        return mainnetCosts(provider, sender, { value: 0n, maxPriorityFeePerGas: fp.fees.maxPriorityFeePerGas }, combinedGas, cap);
+      let combinedOpL1FeeWei = 0n;
+      if (chain && chain.feeModel === "op_stack_l1_fee") {
+        const txsForL1 = [];
+        if (needsReset) txsForL1.push({ tx: resetApproveTx, gas: APPROVE_GAS_RESERVE });
+        if (needsApprove) txsForL1.push({ tx: approveTx, gas: APPROVE_GAS_RESERVE });
+        txsForL1.push({ tx, gas: LOCK_GAS_RESERVE.poseidon_erc20 });
+        const l1Fees = await Promise.all(
+          txsForL1.map((item) => estimateOpStackTxL1Fee(provider, target.chainId, item.tx, { gasLimit: item.gas, fees: fp.fees }))
+        );
+        combinedOpL1FeeWei = l1Fees.reduce((acc, f) => acc + f.paddedL1FeeWei, 0n);
       }
-      const feeCap = await effectiveFeeCap(provider, fp.fees);
+      if (mainnet) {
+        const cap = feeCapOf(fp.fees);
+        return mainnetCosts(
+          provider,
+          sender,
+          { value: 0n, maxPriorityFeePerGas: fp.fees.maxPriorityFeePerGas },
+          combinedGas,
+          cap === null ? capWei : cap,
+          { chain, opL1FeeWei: combinedOpL1FeeWei }
+        );
+      }
+      const feeCap = await effectiveFeeCap(provider, fp.fees, chain);
       if (feeCap !== null) {
-        const worstWei = combinedGas * feeCap;
+        const worstWei = combinedGas * feeCap + combinedOpL1FeeWei;
         if (ethBalance < worstWei) {
+          const sym = nativeSymbolFor(target.chainId);
+          const l1Note = combinedOpL1FeeWei > 0n ? ` + 2x L1 data fee ${ethers.formatEther(combinedOpL1FeeWei)} ${sym}` : "";
           throw new UserError(
-            `refusing: sender ${sender} holds ${ethers.formatEther(ethBalance)} ETH, which does not cover worst-case combined gas ` +
-              `${combinedGas} x ${ethers.formatUnits(feeCap, "gwei")} gwei = ${ethers.formatEther(worstWei)} ETH ` +
+            `refusing: sender ${sender} holds ${ethers.formatEther(ethBalance)} ${sym}, which does not cover worst-case combined gas ` +
+              `${combinedGas} x ${ethers.formatUnits(feeCap, "gwei")} gwei${l1Note} = ${ethers.formatEther(worstWei)} ${sym} ` +
               `(${needsApprove ? "approve + newLock" : "newLock"}); nothing was sent`
           );
         }
       }
-      return {};
+      return combinedOpL1FeeWei > 0n ? { l1DataFeePaddedWei: combinedOpL1FeeWei.toString() } : {};
     };
     if (args.dryRun) {
       warnLockRecords();
@@ -4238,12 +4793,12 @@ async function claim(provider, signer, args0) {
  * claim --dry-run without the secret on mainnet: the claim's gas is a fixed limit (never estimated, so the secret is not needed), so the worst case is
  * limit x cap and the balance is checked exactly as a real claim does; a balance below it refuses.
  */
-async function mainnetDryRunNote(provider, signer, args, fees, claimGas) {
+async function mainnetDryRunNote(provider, signer, args, fees, claimGas, { chain = null, to = null, secretSafeData = null } = {}) {
   const { capWei } = mainnetFlags(args);
   const from = await signer.getAddress();
-  const req = { value: 0n, maxPriorityFeePerGas: fees ? fees.maxPriorityFeePerGas : undefined };
-  const capGiven = fees && fees.maxFeePerGas !== undefined && fees.maxFeePerGas !== null ? fees.maxFeePerGas : capWei;
-  return mainnetCosts(provider, from, req, claimGas, capGiven);
+  const req = { to, value: 0n, maxPriorityFeePerGas: fees ? fees.maxPriorityFeePerGas : undefined };
+  const capGiven = feeCapOf(fees);
+  return mainnetCosts(provider, from, req, claimGas, capGiven !== null ? capGiven : capWei, { chain, secretSafeData });
 }
 
 /** Review V2-7: the poseidon claim is exactly selector + lock id + secret. Refuse to sign anything else (the message never shows the secret). */
@@ -4311,10 +4866,21 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
       );
     }
   }
+  const chain = chainById(target.chainId);
+  const profileChain = sw ? chainByProfile(sw.profile) : null;
+  let defaultChainMargin = BigInt(DEFAULT_MARGIN_S);
+  if (chain && chain.mAS !== undefined && profileChain && profileChain.mAS !== undefined) {
+    defaultChainMargin = chain.mAS >= profileChain.mAS ? chain.mAS : profileChain.mAS;
+  } else if (chain && chain.mAS !== undefined) {
+    defaultChainMargin = chain.mAS;
+  } else if (profileChain && profileChain.mAS !== undefined) {
+    defaultChainMargin = profileChain.mAS;
+  }
+  const effectiveMargin = marginGiven ? margin : defaultChainMargin;
   let claimGas = null;
   if (kind === "poseidon_erc20") {
-    // HTLCPoseidonERC20 states its own floor (1,050k) and recommendation (1,250k) as secret-free views. Fixed limit is 1,500,000.
-    const c = new ethers.Contract(contractAddr, htlcInterface(kind), provider);
+    // HTLCPoseidonERC20 / V2 states its own floor (1,050k) and recommendation (1,250k) as secret-free views. Fixed base limit is 1,500,000.
+    const c = new ethers.Contract(contractAddr, htlcInterface(kind, target.chainId), provider);
     const [minGas, recGas] = await Promise.all([c.MIN_CLAIM_GAS(), c.RECOMMENDED_CLAIM_GAS_LIMIT()]);
     if (minGas > 1_050_000n || recGas < 1_050_000n || recGas > POSEIDON_ERC20_CLAIM_GAS_LIMIT) {
       throw new UserError(
@@ -4324,7 +4890,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     claimGas = POSEIDON_ERC20_CLAIM_GAS_LIMIT;
   } else if (kind === "poseidon") {
     // The contract states its own floor and recommendation (views without the secret). The fixed limit must clear both.
-    const c = new ethers.Contract(contractAddr, htlcInterface(kind), provider);
+    const c = new ethers.Contract(contractAddr, htlcInterface(kind, target.chainId), provider);
     const [minGas, recGas] = await Promise.all([c.MIN_CLAIM_GAS(), c.RECOMMENDED_CLAIM_GAS_LIMIT()]);
     if (minGas > 540000n || recGas < 650000n || recGas > POSEIDON_CLAIM_GAS_LIMIT) {
       throw new UserError(
@@ -4336,6 +4902,13 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     // REVIEW-6 R6-8: the sha256 claim never goes through eth_estimateGas either (that request carries the calldata, i.e. the secret).
     claimGas = SHA256_CLAIM_GAS_LIMIT;
   }
+  // Secret-free dummy claim calldata (0x11 * 32) used ONLY for L2 L1-data-fee / L1-gas accounting; never touches or sends `secret`.
+  const dummyClaimCalldata = htlcInterface(kind, target.chainId).encodeFunctionData("claim", [lockId, ARB_DUMMY_SECRET]);
+  let arbL1Info = null;
+  if (chain && chain.feeModel === "arbitrum_l1_gas") {
+    arbL1Info = await readArbitrumL1GasComponent(provider, contractAddr, dummyClaimCalldata);
+    claimGas = claimGas + arbL1Info.paddedL1Gas;
+  }
   if (l.claimed) throw new UserError("lock is already claimed");
   if (l.refunded) throw new UserError("lock is already refunded");
   const blk = await latestBlock(provider);
@@ -4345,7 +4918,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   // F3 (I2): the reveal cutoff. The later of the wall clock and the chain clock is the stricter reading.
   const wall = BigInt(Math.floor(Date.now() / 1000));
   const now = wall > BigInt(blk.timestamp) ? wall : BigInt(blk.timestamp);
-  let cutoff = l.timelock - margin;
+  let cutoff = l.timelock - effectiveMargin;
   let cutoffRule = "timelock - margin";
   // REVIEW-5 R5-1/R5-2: --replace names a pending transaction of this signer for this very claim (found and identified, or the command
   // refuses). That transaction is the secret in the mempool: evidence that the secret may be public, with or without the file's history
@@ -4422,7 +4995,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   }
   if (now > cutoff) {
     throw new UserError(
-      `refusing: past the reveal cutoff. now ${now} > cutoff ${cutoff} (timelock ${l.timelock} - margin ${margin} s` +
+      `refusing: past the reveal cutoff. now ${now} > cutoff ${cutoff} (timelock ${l.timelock} - margin ${effectiveMargin} s` +
         `${intentCutoff !== null ? `, or the swap file's frozen cutoff ${intentCutoff}, ${lateResend ? "which rules because the secret may already be public" : "whichever is earlier"}` : ""}) ` +
         `(a late claim publishes the secret and lets the counterparty take both legs; use --margin-s only if you know the risk)` +
         (otherPreimageNote !== null ? ` Note: ${otherPreimageNote}` : "")
@@ -4475,10 +5048,24 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
       `refusing: the lock is not final yet. Locked in block ${ev.log.blockNumber}, finalized block is ${finalized.number}; wait and retry`
     );
   }
+  if (chain && chain.minConfirmations > 0) {
+    const confirmations = BigInt(blk.number) - BigInt(ev.log.blockNumber);
+    if (confirmations < BigInt(chain.minConfirmations)) {
+      throw new UserError(
+        `refusing: the lock has only ${confirmations} confirmation(s) on ${chain.name} (locked in block ${ev.log.blockNumber}, latest block ${blk.number}), below the minimum ${chain.minConfirmations} confirmations; wait and retry`
+      );
+    }
+  }
 
   const plan = {
     lockKind: kind,
     ...(claimGas !== null ? { gasLimit: claimGas.toString() } : {}),
+    ...(arbL1Info !== null
+      ? {
+          arbitrumL1GasEstimate: arbL1Info.gasEstimateForL1.toString(),
+          arbitrumL1GasPadded: arbL1Info.paddedL1Gas.toString(),
+        }
+      : {}),
     lockId,
     ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
     receiver: l.receiver,
@@ -4486,7 +5073,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     hashlock: l.hashlock,
     timelock: l.timelock.toString(),
     timelockIso: new Date(Number(l.timelock) * 1000).toISOString(),
-    marginS: margin.toString(),
+    marginS: effectiveMargin.toString(),
     swapFile: sw ? sw.realFile : null,
     revealCutoff: cutoff.toString(),
     revealCutoffRule: cutoffRule,
@@ -4518,7 +5105,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     ...(replaceSidecarNote(sw, replaced, null, sidecar) !== null ? { replaceSidecarNote: replaceSidecarNote(sw, replaced, null, sidecar) } : {}),
   };
   // REVIEW-4 R4-1: the fee cap (or the --replace plan) is decided and checked before anything is signed, also without the secret.
-  const fp = await feePlan(provider, signer, args, { name: "claim", contractAddr, lockId }, replaced);
+  const fp = await feePlan(provider, signer, args, { name: "claim", contractAddr, lockId }, replaced, chain);
   if (secret === null) {
     // --dry-run without the secret: all gates passed, but gas cannot be estimated without the real preimage.
     return {
@@ -4530,12 +5117,12 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
       valueWei: "0",
       gasEstimate: null,
       gasEstimateNote: `not estimated, ever: a ${kind} claim is sent with a fixed gas limit (${claimGas}) and never simulated (the secret would reach the node)`,
-      ...(mainnetFlags(args).mainnet ? await mainnetDryRunNote(provider, signer, args, fp.fees, claimGas) : {}),
+      ...(mainnetFlags(args).mainnet ? await mainnetDryRunNote(provider, signer, args, fp.fees, claimGas, { chain, to: contractAddr, secretSafeData: dummyClaimCalldata }) : {}),
       ...plan,
       ...fp.report,
     };
   }
-  const iface = htlcInterface(kind);
+  const iface = htlcInterface(kind, target.chainId);
   const tx = { to: contractAddr, data: iface.encodeFunctionData("claim", [lockId, secret]) };
   if (poseidon) assertPoseidonClaimCalldata(iface, tx.data, lockId, secret);
   let r;
@@ -4658,7 +5245,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
           `${sidecarWritten ? `the reveal sidecar ${sidecarWritten.file} stays` : "there is no reveal sidecar"}: run tick --apply now\n`
       );
     };
-    r = await execute(provider, signer, args, tx, { ...plan, ...fp.report }, { hideData: true, fees: fp.fees, fixedGas: claimGas === null ? undefined : claimGas, preSend, lastCheck, afterSend, boundedSend, onSignal, startBlock: () => (lastBlockRead ? lastBlockRead.number : null) });
+    r = await execute(provider, signer, args, tx, { ...plan, ...fp.report }, { hideData: true, fees: fp.fees, fixedGas: claimGas === null ? undefined : claimGas, secretSafeData: dummyClaimCalldata, preSend, lastCheck, afterSend, boundedSend, onSignal, startBlock: () => (lastBlockRead ? lastBlockRead.number : null) });
   } catch (e) {
     // REVIEW-6 R6-3: a claim that was mined and REVERTED (it came too late, or lost a race with the refund) paid nobody and still published the
     // secret in its calldata. Say so in the result, with the hash, instead of a bare failure: the caller must treat the secret as public.
@@ -4778,8 +5365,8 @@ async function refund(provider, signer, args0) {
         `latest block timestamp is ${blk.timestamp}; ${l.timelock - BigInt(blk.timestamp)} s to go`
     );
   }
-  const tx = { to: contractAddr, data: htlcInterface(kind).encodeFunctionData("refund", [lockId]) };
-  const fp = await feePlan(provider, signer, args, { name: "refund", contractAddr, lockId });
+  const tx = { to: contractAddr, data: htlcInterface(kind, target.chainId).encodeFunctionData("refund", [lockId]) };
+  const fp = await feePlan(provider, signer, args, { name: "refund", contractAddr, lockId }, null, chainById(target.chainId));
   const extra = {
     lockId,
     lockKind: kind,
@@ -4819,23 +5406,32 @@ const withMargin = (x) => (x * RESERVE_NUM + (RESERVE_DEN - 1n)) / RESERVE_DEN;
  * The fee ceiling a send would use: the cap given (--max-fee-gwei with --mainnet, --gas-price-gwei elsewhere), else the node's own suggestion (maxFeePerGas, else gasPrice).
  * Returns { capWei, source, fees } where `fees` is the fee-field object a send would carry ({} when the node's suggestion is only a number to reserve against).
  */
-async function feeCeiling(provider, args) {
-  const given = feeOverrides(args);
+async function feeCeiling(provider, args, chain = null) {
+  const spec = chainSpecOf(chain);
+  const given = feeOverrides(args, spec);
+  if (spec && spec.feeModel === "legacy_gas_price") {
+    if (given.gasPrice !== undefined) {
+      return { capWei: given.gasPrice, source: args.mainnet === true ? "--max-fee-gwei" : "--gas-price-gwei", fees: given };
+    }
+    const gp = await readLegacyGasPrice(provider);
+    if (gp === null) throw new UserError("the node gave no gasPrice suggestion; give --gas-price-gwei (or --max-fee-gwei with --mainnet) so there is a fee ceiling to reserve against");
+    return { capWei: gp, source: "the node's fee suggestion", fees: { type: 0, gasPrice: gp } };
+  }
   if (given.maxFeePerGas !== undefined) return { capWei: given.maxFeePerGas, source: args.mainnet === true ? "--max-fee-gwei" : "--gas-price-gwei", fees: given };
   const fd = await provider.getFeeData();
   const cap = fd.maxFeePerGas !== null && fd.maxFeePerGas !== undefined ? fd.maxFeePerGas : fd.gasPrice;
   if (cap === null || cap === undefined) throw new UserError("the node gave no fee suggestion; give --gas-price-gwei (or --max-fee-gwei with --mainnet) so there is a fee ceiling to reserve against");
-  const tip = fd.maxPriorityFeePerGas !== null && fd.maxPriorityFeePerGas !== undefined ? fd.maxPriorityFeePerGas : cap < GWEI ? cap : GWEI;
+  const defaultTipWei = spec ? spec.defaultTipGwei * GWEI : GWEI;
+  const tip = fd.maxPriorityFeePerGas !== null && fd.maxPriorityFeePerGas !== undefined ? fd.maxPriorityFeePerGas : cap < defaultTipWei ? cap : defaultTipWei;
   return { capWei: cap, source: "the node's fee suggestion", fees: { maxFeePerGas: cap, maxPriorityFeePerGas: tip < cap ? tip : cap } };
 }
 
 /** The swap file's chain and profile against --mainnet, and the node's chain against the file's: the one rule bindSwap applies, for the commands that take no intent. */
 async function requireSwapChain(provider, args, sw) {
   if (args.mainnet === true) {
-    if (sw.chainId !== 1n) throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not 1; refusing`);
-    if (sw.profile !== "production") throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not production; refusing`);
+    assertMainnetSwapProfile(sw);
   }
-  const chainId = await assertAllowedChain(provider, args);
+  const chainId = await assertAllowedChain(provider, { ...args, chainId: sw.chainId.toString() });
   if (chainId !== sw.chainId) throw new UserError(`chain id mismatch: the swap file is for chain ${sw.chainId} but the node reports ${chainId}; refusing`);
   return chainId;
 }
@@ -4874,8 +5470,10 @@ async function reserve(provider, signer, args) {
     }
   }
   const chainId = await requireSwapChain(provider, args, sw);
-  const ceiling = await feeCeiling(provider, args);
+  const chain = chainById(chainId);
+  const ceiling = await feeCeiling(provider, args, chain);
   const erc20 = isErc20Kind(kind);
+  const erc20SweepCap = erc20SweepGasCapFor(chainId);
   let parts;
   let gas;
   let amountWei;
@@ -4885,19 +5483,19 @@ async function reserve(provider, signer, args) {
     if (role === "alice") {
       parts = {
         claimGasLimit: POSEIDON_ERC20_CLAIM_GAS_LIMIT,
-        erc20SweepGasCeiling: ERC20_SWEEP_GAS_CAP,
+        erc20SweepGasCeiling: erc20SweepCap,
         ethSweepGasReserve: ETH_SWEEP_GAS_RESERVE,
       };
-      gas = POSEIDON_ERC20_CLAIM_GAS_LIMIT + ERC20_SWEEP_GAS_CAP + ETH_SWEEP_GAS_RESERVE;
+      gas = POSEIDON_ERC20_CLAIM_GAS_LIMIT + erc20SweepCap + ETH_SWEEP_GAS_RESERVE;
     } else {
       parts = {
         approveGasCeiling: APPROVE_GAS_RESERVE,
         lockGasCeiling: LOCK_GAS_RESERVE[kind],
         refundGasCeiling: REFUND_GAS_RESERVE[kind],
-        erc20SweepGasCeiling: ERC20_SWEEP_GAS_CAP,
+        erc20SweepGasCeiling: erc20SweepCap,
         ethSweepGasReserve: ETH_SWEEP_GAS_RESERVE,
       };
-      gas = APPROVE_GAS_RESERVE + LOCK_GAS_RESERVE[kind] + REFUND_GAS_RESERVE[kind] + ERC20_SWEEP_GAS_CAP + ETH_SWEEP_GAS_RESERVE;
+      gas = APPROVE_GAS_RESERVE + LOCK_GAS_RESERVE[kind] + REFUND_GAS_RESERVE[kind] + erc20SweepCap + ETH_SWEEP_GAS_RESERVE;
     }
     amountWei = 0n;
   } else {
@@ -4906,11 +5504,51 @@ async function reserve(provider, signer, args) {
     gas = role === "alice" ? claimGas : LOCK_GAS_RESERVE[kind] + REFUND_GAS_RESERVE[kind];
     amountWei = role === "bob" ? sw.amountWei : 0n;
   }
-  // The floor applies to the node's suggestion only; reserve = the larger of gas x ceiling x 1.25 and gas x floor.
+  let arbL1GasReserve = null;
+  if (chain && chain.feeModel === "arbitrum_l1_gas") {
+    const iface = htlcInterface(kind, chainId);
+    if (role === "alice") {
+      const dummyClaim = iface.encodeFunctionData("claim", [ARB_DUMMY_SECRET, ARB_DUMMY_SECRET]);
+      arbL1GasReserve = await readArbitrumL1GasComponent(provider, sw.contract, dummyClaim);
+    } else {
+      const dummyLock = erc20
+        ? iface.encodeFunctionData("newLock", [ARB_DUMMY_SECRET, 1_900_000_000n, sw.aliceReceiver, sw.token, sw.amountWei])
+        : iface.encodeFunctionData("newLock", [ARB_DUMMY_SECRET, 1_900_000_000n, sw.aliceReceiver]);
+      const dummyRefund = iface.encodeFunctionData("refund", [ARB_DUMMY_SECRET]);
+      const l1Calls = [
+        readArbitrumL1GasComponent(provider, sw.contract, dummyLock),
+        readArbitrumL1GasComponent(provider, sw.contract, dummyRefund),
+      ];
+      if (erc20) {
+        const dummyApprove = ERC20_IFACE.encodeFunctionData("approve", [sw.contract, sw.amountUnits]);
+        l1Calls.push(readArbitrumL1GasComponent(provider, sw.token, dummyApprove));
+      }
+      const l1Parts = await Promise.all(l1Calls);
+      arbL1GasReserve = {
+        gasEstimateForL1: l1Parts.reduce((acc, p) => acc + p.gasEstimateForL1, 0n),
+        paddedL1Gas: l1Parts.reduce((acc, p) => acc + p.paddedL1Gas, 0n),
+      };
+    }
+    gas = gas + arbL1GasReserve.paddedL1Gas;
+  }
+  let opL1FeeReserve = null;
+  if (chain && chain.feeModel === "op_stack_l1_fee") {
+    opL1FeeReserve = await estimateOpStackReserveL1Fee(provider, {
+      chainId,
+      role,
+      kind,
+      contractAddr: sw.contract,
+      tokenAddr: sw.token,
+      fees: ceiling.fees,
+    });
+  }
+  // The floor applies to the node's suggestion only; reserve = the larger of gas x ceiling x 1.25 and gas x floor, plus 2x padded OP Stack L1 data fee.
   const floorApplies = ceiling.source === "the node's fee suggestion";
   const floorWei = floorApplies ? gas * RESERVE_FLOOR_WEI : 0n;
   const marginWei = withMargin(gas * ceiling.capWei);
-  const reserveWei = marginWei > floorWei ? marginWei : floorWei;
+  const l2ReserveWei = marginWei > floorWei ? marginWei : floorWei;
+  const l1FeePaddedWei = opL1FeeReserve ? opL1FeeReserve.paddedL1FeeWei : 0n;
+  const reserveWei = l2ReserveWei + l1FeePaddedWei;
   const requiredWei = amountWei + reserveWei;
   const balanceWei = await provider.getBalance(key);
   const ethCovered = balanceWei >= requiredWei;
@@ -4950,6 +5588,18 @@ async function reserve(provider, signer, args) {
     margin: "1.25",
     reserveFloorWei: floorWei.toString(),
     reserveFloorApplied: floorWei > marginWei,
+    ...(opL1FeeReserve !== null
+      ? {
+          l1DataFeeRawWei: opL1FeeReserve.rawL1FeeWei.toString(),
+          l1DataFeePaddedWei: opL1FeeReserve.paddedL1FeeWei.toString(),
+        }
+      : {}),
+    ...(arbL1GasReserve !== null
+      ? {
+          arbitrumL1GasEstimate: arbL1GasReserve.gasEstimateForL1.toString(),
+          arbitrumL1GasPadded: arbL1GasReserve.paddedL1Gas.toString(),
+        }
+      : {}),
     reserveWei: reserveWei.toString(),
     requiredWei: requiredWei.toString(),
     balanceWei: balanceWei.toString(),
@@ -5038,16 +5688,23 @@ async function sweep(provider, signer, args0) {
   }
   const merged = { ...args0, lockKind: kind };
   if (args0.mainnet === true) {
-    if (sw.chainId !== 1n) throw new UserError(`--mainnet: the swap file's chain_id is ${sw.chainId}, not 1; refusing`);
-    if (sw.profile !== "production") throw new UserError(`--mainnet: the swap file's profile is ${sw.profile}, not production; refusing`);
+    assertMainnetSwapProfile(sw);
   }
   merged.chainId = agree("--chain-id", args0.chainId, sw.chainId.toString(), sameUint);
   if (sw.codeHash === null) throw new UserError(`--swap ${sw.file}: the file pins no code_hash; refusing`);
-  if (sw.codeHash !== artifactCodeHash(kind)) throw new UserError(`the swap file pins code_hash ${sw.codeHash}, which is not the local artifact's ${artifactCodeHash(kind)}; refusing`);
+  if (!acceptedArtifactCodeHashes(kind, sw.chainId).includes(sw.codeHash)) {
+    throw new UserError(`the swap file pins code_hash ${sw.codeHash}, which is not the local artifact's ${artifactCodeHash(kind, sw.chainId)}; refusing`);
+  }
   merged.codeHash = agree("--code-hash", args0.codeHash, sw.codeHash, sameAddr);
   if ((args0.fromBlock === undefined || args0.fromBlock === null || args0.fromBlock === "") && sw.ethFromBlock !== null) merged.fromBlock = sw.ethFromBlock.toString();
   const contractAddr = sw.contract;
   const target = await verifyTarget(provider, merged, contractAddr);
+  const chain = chainById(target.chainId);
+  const execArgs = { ...args0, chainId: target.chainId.toString() };
+  const sweepCap = sweepGasCapFor(target.chainId);
+  const erc20SweepCap = erc20SweepGasCapFor(target.chainId);
+  const nativeSym = nativeSymbolFor(target.chainId);
+  const isOpStack = chain !== null && chain.feeModel === "op_stack_l1_fee";
   if (erc20) {
     const tokenCode = await provider.getCode(sw.token);
     if (tokenCode === "0x") throw new UserError(`no contract code at token ${sw.token} on chain ${target.chainId}; refusing`);
@@ -5099,14 +5756,15 @@ async function sweep(provider, signer, args0) {
     if (!res.resolved) throw sweepRecordRefusal(found, res.detail);
   }
   // ---- the fee: pinned here, so that the amount is exactly the balance minus what the transaction may cost
-  const given = feeOverrides(args0);
+  const given = feeOverrides(args0, chain);
   let fees = given;
-  if (given.maxFeePerGas === undefined) {
-    const ceil = await feeCeiling(provider, args0);
+  if (feeCapOf(given) === null) {
+    const ceil = await feeCeiling(provider, args0, chain);
     fees = ceil.fees;
   }
+  const feeRate = feeCapOf(fees);
   const { mainnet, tipWei } = mainnetFlags(args0);
-  const feeCheck = await checkFeeCap(provider, fees, 1n, mainnet, FEE_WHY.other, tipWei);
+  const feeCheck = await checkFeeCap(provider, fees, 1n, mainnet, FEE_WHY.other, tipWei, chain);
   if (erc20) {
     // ---- strict ERC-20-first sweep: Phase 1 ERC-20 transfer -> confirm balanceOf == 0 -> Phase 2 native ETH sweep (unless --token-only)
     const [tokenBalance, balanceWei] = await Promise.all([
@@ -5126,19 +5784,23 @@ async function sweep(provider, signer, args0) {
       if (tokenBalance === 0n) {
         throw new UserError(`refusing: the key ${me} holds 0 ${sym} of token ${sw.token}: nothing to sweep`);
       }
-      const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance);
-      const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate);
-      const tokenFeeWei = tokenGasLimit * fees.maxFeePerGas;
+      const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
+      const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance, erc20SweepCap);
+      const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate, erc20SweepCap);
+      const tokenL1 = isOpStack
+        ? await estimateOpStackTxL1Fee(provider, target.chainId, tokenTx, { gasLimit: tokenGasLimit, fees })
+        : null;
+      const tokenL1FeeWei = tokenL1 ? tokenL1.paddedL1FeeWei : 0n;
+      const tokenFeeWei = tokenGasLimit * feeRate + tokenL1FeeWei;
       if (balanceWei < tokenFeeWei) {
         throw new UserError(
-          `refusing: the key ${me} holds ${ethers.formatEther(balanceWei)} ETH, which does not cover the ERC-20 sweep fee at the cap ` +
-            `(${tokenGasLimit} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(tokenFeeWei)} ETH); nothing was sent`
+          `refusing: the key ${me} holds ${ethers.formatEther(balanceWei)} ${nativeSym}, which does not cover the ERC-20 sweep fee at the cap ` +
+            `(${tokenGasLimit} gas x ${ethers.formatUnits(feeRate, "gwei")} gwei${tokenL1FeeWei > 0n ? ` + 2x L1 fee ${ethers.formatEther(tokenL1FeeWei)} ${nativeSym}` : ""} = ${ethers.formatEther(tokenFeeWei)} ${nativeSym}); nothing was sent`
         );
       }
-      const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
       const extra = {
         gasEstimate: tokenGasEstimate.toString(),
-        gasEstimateNote: `estimated by the node for this ERC-20 transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${ERC20_SWEEP_GAS_CAP}`,
+        gasEstimateNote: `estimated by the node for this ERC-20 transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${erc20SweepCap}`,
         lockKind: kind,
         tokenOnly: true,
         token: sw.token,
@@ -5151,6 +5813,7 @@ async function sweep(provider, signer, args0) {
           amount: tokenBalance.toString(),
           gasEstimate: tokenGasEstimate.toString(),
           gasLimit: tokenGasLimit.toString(),
+          ...(tokenL1 ? { l1DataFeeRawWei: tokenL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: tokenL1.paddedL1FeeWei.toString() } : {}),
           feeWei: tokenFeeWei.toString(),
         },
         ethSweep: { skipped: true, reason: "--token-only" },
@@ -5168,7 +5831,7 @@ async function sweep(provider, signer, args0) {
         },
         ...(feeCheck ? { feeCheck } : {}),
       };
-      const tr = await execute(provider, signer, args0, tokenTx, extra, { fees, fixedGas: tokenGasLimit });
+      const tr = await execute(provider, signer, execArgs, tokenTx, extra, { fees, fixedGas: tokenGasLimit, opL1FeeWei: tokenL1FeeWei });
       if (tr.dry) return tr.out;
       const postTokenBal = await erc20BalanceOf(provider, sw.token, me, tr.receipt.blockNumber);
       if (postTokenBal !== 0n) {
@@ -5195,7 +5858,8 @@ async function sweep(provider, signer, args0) {
           asset: sw.asset,
           amount: tokenBalance.toString(),
           gasLimit: tokenGasLimit.toString(),
-          feeCapWei: fees.maxFeePerGas.toString(),
+          feeCapWei: feeRate.toString(),
+          ...(tokenL1 ? { l1DataFeeRawWei: tokenL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: tokenL1.paddedL1FeeWei.toString() } : {}),
           remainingTokenBalance: "0",
         },
         ethSweep: { skipped: true, reason: "--token-only" },
@@ -5208,19 +5872,23 @@ async function sweep(provider, signer, args0) {
     let tokenSweepNonce = null;
     let tokenSweepBlock = null;
     if (tokenBalance > 0n) {
-      const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance);
-      const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate);
-      const tokenFeeWei = tokenGasLimit * fees.maxFeePerGas;
+      const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
+      const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance, erc20SweepCap);
+      const tokenGasLimit = erc20SweepGasLimit(tokenGasEstimate, erc20SweepCap);
+      const tokenL1 = isOpStack
+        ? await estimateOpStackTxL1Fee(provider, target.chainId, tokenTx, { gasLimit: tokenGasLimit, fees })
+        : null;
+      const tokenL1FeeWei = tokenL1 ? tokenL1.paddedL1FeeWei : 0n;
+      const tokenFeeWei = tokenGasLimit * feeRate + tokenL1FeeWei;
       if (balanceWei < tokenFeeWei) {
         throw new UserError(
-          `refusing: the key ${me} holds ${ethers.formatEther(balanceWei)} ETH, which does not cover the ERC-20 sweep fee at the cap ` +
-            `(${tokenGasLimit} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(tokenFeeWei)} ETH); nothing was sent`
+          `refusing: the key ${me} holds ${ethers.formatEther(balanceWei)} ${nativeSym}, which does not cover the ERC-20 sweep fee at the cap ` +
+            `(${tokenGasLimit} gas x ${ethers.formatUnits(feeRate, "gwei")} gwei${tokenL1FeeWei > 0n ? ` + 2x L1 fee ${ethers.formatEther(tokenL1FeeWei)} ${nativeSym}` : ""} = ${ethers.formatEther(tokenFeeWei)} ${nativeSym}); nothing was sent`
         );
       }
-      const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
       if (args0.dryRun) {
         const projectedRemainingWei = balanceWei - tokenFeeWei;
-        const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
+        const leastFeeWei = TRANSFER_GAS * feeRate;
         let ethSweepPlan;
         if (projectedRemainingWei <= leastFeeWei) {
           ethSweepPlan = {
@@ -5232,7 +5900,7 @@ async function sweep(provider, signer, args0) {
         } else {
           let ethGasEstimate = null;
           try {
-            ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
+            ethGasEstimate = await estimateSweepGas(provider, me, to, 1n, sweepCap);
           } catch (e) {
             if (e instanceof UserError && INSUFFICIENT_FUNDS_RE.test(e.message)) {
               ethSweepPlan = {
@@ -5245,8 +5913,12 @@ async function sweep(provider, signer, args0) {
             }
           }
           if (ethGasEstimate !== null) {
-            const ethGasLimit = sweepGasLimit(ethGasEstimate);
-            const ethFeeWei = ethGasLimit * fees.maxFeePerGas;
+            const ethGasLimit = sweepGasLimit(ethGasEstimate, sweepCap);
+            const ethL1 = isOpStack
+              ? await estimateOpStackTxL1Fee(provider, target.chainId, { to, value: projectedRemainingWei, data: "0x" }, { gasLimit: ethGasLimit, fees })
+              : null;
+            const ethL1FeeWei = ethL1 ? ethL1.paddedL1FeeWei : 0n;
+            const ethFeeWei = ethGasLimit * feeRate + ethL1FeeWei;
             if (projectedRemainingWei <= ethFeeWei) {
               ethSweepPlan = {
                 skipped: true,
@@ -5255,6 +5927,7 @@ async function sweep(provider, signer, args0) {
                 requiredFeeWei: ethFeeWei.toString(),
                 gasEstimate: ethGasEstimate.toString(),
                 gasLimit: ethGasLimit.toString(),
+                ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
               };
             } else {
               ethSweepPlan = {
@@ -5263,13 +5936,14 @@ async function sweep(provider, signer, args0) {
                 feeWei: ethFeeWei.toString(),
                 gasEstimate: ethGasEstimate.toString(),
                 gasLimit: ethGasLimit.toString(),
+                ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
               };
             }
           }
         }
         const extra = {
           gasEstimate: tokenGasEstimate.toString(),
-          gasEstimateNote: `estimated by the node for Phase 1 ERC-20 transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${ERC20_SWEEP_GAS_CAP}`,
+          gasEstimateNote: `estimated by the node for Phase 1 ERC-20 transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${erc20SweepCap}`,
           lockKind: kind,
           token: sw.token,
           asset: sw.asset,
@@ -5281,6 +5955,7 @@ async function sweep(provider, signer, args0) {
             amount: tokenBalance.toString(),
             gasEstimate: tokenGasEstimate.toString(),
             gasLimit: tokenGasLimit.toString(),
+            ...(tokenL1 ? { l1DataFeeRawWei: tokenL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: tokenL1.paddedL1FeeWei.toString() } : {}),
             feeWei: tokenFeeWei.toString(),
           },
           ethSweep: ethSweepPlan,
@@ -5298,10 +5973,10 @@ async function sweep(provider, signer, args0) {
           },
           ...(feeCheck ? { feeCheck } : {}),
         };
-        return (await execute(provider, signer, args0, tokenTx, extra, { fees, fixedGas: tokenGasLimit })).out;
+        return (await execute(provider, signer, execArgs, tokenTx, extra, { fees, fixedGas: tokenGasLimit, opL1FeeWei: tokenL1FeeWei })).out;
       }
       // Phase 1 real send: ERC-20 transfer first, then confirm post-balance == 0 before touching ETH!
-      const tr = await execute(provider, signer, args0, tokenTx, {}, { fees, fixedGas: tokenGasLimit });
+      const tr = await execute(provider, signer, execArgs, tokenTx, {}, { fees, fixedGas: tokenGasLimit, opL1FeeWei: tokenL1FeeWei });
       const postTokenBal = await erc20BalanceOf(provider, sw.token, me, tr.receipt.blockNumber);
       if (postTokenBal !== 0n) {
         throw new UserError(
@@ -5318,7 +5993,8 @@ async function sweep(provider, signer, args0) {
         asset: sw.asset,
         amount: tokenBalance.toString(),
         gasLimit: tokenGasLimit.toString(),
-        feeCapWei: fees.maxFeePerGas.toString(),
+        feeCapWei: feeRate.toString(),
+        ...(tokenL1 ? { l1DataFeeRawWei: tokenL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: tokenL1.paddedL1FeeWei.toString() } : {}),
         remainingTokenBalance: "0",
       };
     }
@@ -5327,9 +6003,9 @@ async function sweep(provider, signer, args0) {
     try {
       const ethBalanceNow = tokenSweepResult !== null ? await provider.getBalance(me, tokenSweepBlock) : balanceWei;
       const phase2Fees = tokenSweepNonce !== null ? { ...fees, nonce: tokenSweepNonce + 1 } : fees;
-      const nothingToSweepEth = (gas, feeWei) =>
+      const nothingToSweepEth = (gas, feeWei, l1FeeWei = 0n) =>
         new UserError(
-          `refusing: the key holds ${ethers.formatEther(ethBalanceNow)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`
+          `refusing: the key holds ${ethers.formatEther(ethBalanceNow)} ${nativeSym}, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(feeRate, "gwei")} gwei${l1FeeWei > 0n ? ` + 2x L1 fee ${ethers.formatEther(l1FeeWei)} ${nativeSym}` : ""} = ${ethers.formatEther(feeWei)} ${nativeSym}): nothing to sweep`
         );
       const dustSuccess = (ethSweep) => ({
         txHash: tokenSweepResult.txHash,
@@ -5346,7 +6022,7 @@ async function sweep(provider, signer, args0) {
         ethSweep,
         ...(feeCheck ? { feeCheck } : {}),
       });
-      const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
+      const leastFeeWei = TRANSFER_GAS * feeRate;
       if (ethBalanceNow <= leastFeeWei) {
         if (tokenSweepResult !== null) {
           return dustSuccess({
@@ -5360,7 +6036,7 @@ async function sweep(provider, signer, args0) {
       }
       let ethGasEstimate;
       try {
-        ethGasEstimate = await estimateSweepGas(provider, me, to, 1n);
+        ethGasEstimate = await estimateSweepGas(provider, me, to, 1n, sweepCap);
       } catch (e) {
         if (tokenSweepResult !== null && e instanceof UserError && INSUFFICIENT_FUNDS_RE.test(e.message)) {
           return dustSuccess({
@@ -5371,8 +6047,12 @@ async function sweep(provider, signer, args0) {
         }
         throw e;
       }
-      const ethGasLimit = sweepGasLimit(ethGasEstimate);
-      const ethFeeWei = ethGasLimit * fees.maxFeePerGas;
+      const ethGasLimit = sweepGasLimit(ethGasEstimate, sweepCap);
+      const ethL1 = isOpStack
+        ? await estimateOpStackTxL1Fee(provider, target.chainId, { to, value: ethBalanceNow, data: "0x", nonce: phase2Fees.nonce }, { gasLimit: ethGasLimit, fees: phase2Fees })
+        : null;
+      const ethL1FeeWei = ethL1 ? ethL1.paddedL1FeeWei : 0n;
+      const ethFeeWei = ethGasLimit * feeRate + ethL1FeeWei;
       if (ethBalanceNow <= ethFeeWei) {
         if (tokenSweepResult !== null) {
           return dustSuccess({
@@ -5382,19 +6062,21 @@ async function sweep(provider, signer, args0) {
             requiredFeeWei: ethFeeWei.toString(),
             gasEstimate: ethGasEstimate.toString(),
             gasLimit: ethGasLimit.toString(),
+            ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
           });
         }
-        throw nothingToSweepEth(ethGasLimit, ethFeeWei);
+        throw nothingToSweepEth(ethGasLimit, ethFeeWei, ethL1FeeWei);
       }
       const valueWei = ethBalanceNow - ethFeeWei;
       const ethExtra = {
         gasEstimate: ethGasEstimate.toString(),
-        gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${SWEEP_GAS_CAP}`,
+        gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${sweepCap}`,
         lockKind: kind,
         token: sw.token,
         asset: sw.asset,
         tokenAmount: "0",
         tokenSweep: { skipped: true, reason: "zero token balance" },
+        ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
         sweep: {
           role: sw.role,
           key: me,
@@ -5404,6 +6086,7 @@ async function sweep(provider, signer, args0) {
           tokenBalance: "0",
           balanceWei: ethBalanceNow.toString(),
           feeWei: ethFeeWei.toString(),
+          ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
           valueWei: valueWei.toString(),
           gasEstimate: ethGasEstimate.toString(),
           gasLimit: ethGasLimit.toString(),
@@ -5413,15 +6096,16 @@ async function sweep(provider, signer, args0) {
         },
         ...(feeCheck ? { feeCheck } : {}),
       };
-      const er = await execute(provider, signer, args0, { to, value: valueWei }, ethExtra, { fees: phase2Fees, fixedGas: ethGasLimit });
+      const er = await execute(provider, signer, execArgs, { to, value: valueWei }, ethExtra, { fees: phase2Fees, fixedGas: ethGasLimit, opL1FeeWei: ethL1FeeWei });
       if (er.dry) return er.out;
       const ethSweepResult = {
         skipped: false,
         txHash: er.receipt.hash,
         blockNumber: er.receipt.blockNumber,
         valueWei: valueWei.toString(),
-        feeCapWei: fees.maxFeePerGas.toString(),
+        feeCapWei: feeRate.toString(),
         gasLimit: ethGasLimit.toString(),
+        ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
         balanceBeforeWei: ethBalanceNow.toString(),
       };
       return {
@@ -5430,8 +6114,9 @@ async function sweep(provider, signer, args0) {
         from: er.from,
         to,
         valueWei: valueWei.toString(),
-        feeCapWei: fees.maxFeePerGas.toString(),
+        feeCapWei: feeRate.toString(),
         gasLimit: ethGasLimit.toString(),
+        ...(ethL1 ? { l1DataFeeRawWei: ethL1.rawL1FeeWei.toString(), l1DataFeePaddedWei: ethL1.paddedL1FeeWei.toString() } : {}),
         balanceBeforeWei: ethBalanceNow.toString(),
         role: sw.role,
         lockKind: kind,
@@ -5458,32 +6143,37 @@ async function sweep(provider, signer, args0) {
     }
   }
   const balanceWei = await provider.getBalance(me);
-  const nothingToSweep = (gas, feeWei) =>
-    new UserError(`refusing: the key holds ${ethers.formatEther(balanceWei)} ETH, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(fees.maxFeePerGas, "gwei")} gwei = ${ethers.formatEther(feeWei)} ETH): nothing to sweep`);
+  const nothingToSweep = (gas, feeWei, l1FeeWei = 0n) =>
+    new UserError(`refusing: the key holds ${ethers.formatEther(balanceWei)} ${nativeSym}, which does not exceed the fee of the transfer at the cap (${gas} gas x ${ethers.formatUnits(feeRate, "gwei")} gwei${l1FeeWei > 0n ? ` + 2x L1 fee ${ethers.formatEther(l1FeeWei)} ${nativeSym}` : ""} = ${ethers.formatEther(feeWei)} ${nativeSym}): nothing to sweep`);
   // The least a transfer can cost must be covered before the node is asked anything; since toRead.state === "none" has already been verified (the payout
   // has no code, so gas depends only on value > 0 and whether the recipient is empty), probe eth_estimateGas with 1 wei ("0x1") to leave full balance
   // headroom for the node's gas allowance ((balance - value) / baseFee) on empty payout addresses (~207,391 gas) and at 1x baseFee caps (F-11).
-  const leastFeeWei = TRANSFER_GAS * fees.maxFeePerGas;
+  const leastFeeWei = TRANSFER_GAS * feeRate;
   if (balanceWei <= leastFeeWei) throw nothingToSweep(TRANSFER_GAS, leastFeeWei);
-  const gasEstimate = await estimateSweepGas(provider, me, to, 1n);
-  const gasLimit = sweepGasLimit(gasEstimate);
-  const feeWei = gasLimit * fees.maxFeePerGas;
-  if (balanceWei <= feeWei) throw nothingToSweep(gasLimit, feeWei);
+  const gasEstimate = await estimateSweepGas(provider, me, to, 1n, sweepCap);
+  const gasLimit = sweepGasLimit(gasEstimate, sweepCap);
+  const l1Fee = isOpStack
+    ? await estimateOpStackTxL1Fee(provider, target.chainId, { to, value: balanceWei, data: "0x" }, { gasLimit, fees })
+    : null;
+  const paddedL1FeeWei = l1Fee ? l1Fee.paddedL1FeeWei : 0n;
+  const feeWei = gasLimit * feeRate + paddedL1FeeWei;
+  if (balanceWei <= feeWei) throw nothingToSweep(gasLimit, feeWei, paddedL1FeeWei);
   const valueWei = balanceWei - feeWei;
   const extra = {
     // execute() would print "not estimated" for a fixed limit; this one was estimated, so say what it is (top-level fields of the dry run are overridden by `extra`).
     gasEstimate: gasEstimate.toString(),
-    gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${SWEEP_GAS_CAP}`,
-    sweep: { role: sw.role, key: me, payout: to, balanceWei: balanceWei.toString(), feeWei: feeWei.toString(), valueWei: valueWei.toString(), gasEstimate: gasEstimate.toString(), gasLimit: gasLimit.toString(), locksSeen: seen, recordsResolved: records.length, phase: sw.phaseName },
+    gasEstimateNote: `estimated by the node for this transfer (eth_estimateGas); the gas limit is the estimate plus 20 %, at most ${sweepCap}`,
+    ...(l1Fee ? { l1DataFeeRawWei: l1Fee.rawL1FeeWei.toString(), l1DataFeePaddedWei: l1Fee.paddedL1FeeWei.toString() } : {}),
+    sweep: { role: sw.role, key: me, payout: to, balanceWei: balanceWei.toString(), feeWei: feeWei.toString(), ...(l1Fee ? { l1DataFeeRawWei: l1Fee.rawL1FeeWei.toString(), l1DataFeePaddedWei: l1Fee.paddedL1FeeWei.toString() } : {}), valueWei: valueWei.toString(), gasEstimate: gasEstimate.toString(), gasLimit: gasLimit.toString(), locksSeen: seen, recordsResolved: records.length, phase: sw.phaseName },
     ...(feeCheck ? { feeCheck } : {}),
   };
-  const r = await execute(provider, signer, args0, { to, value: valueWei }, extra, { fees, fixedGas: gasLimit });
+  const r = await execute(provider, signer, execArgs, { to, value: valueWei }, extra, { fees, fixedGas: gasLimit, opL1FeeWei: paddedL1FeeWei });
   if (r.dry) return r.out;
-  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, from: r.from, to, valueWei: valueWei.toString(), feeCapWei: fees.maxFeePerGas.toString(), gasLimit: gasLimit.toString(), balanceBeforeWei: balanceWei.toString(), role: sw.role, ...(feeCheck ? { feeCheck } : {}) };
+  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, from: r.from, to, valueWei: valueWei.toString(), feeCapWei: feeRate.toString(), gasLimit: gasLimit.toString(), ...(l1Fee ? { l1DataFeeRawWei: l1Fee.rawL1FeeWei.toString(), l1DataFeePaddedWei: l1Fee.paddedL1FeeWei.toString() } : {}), balanceBeforeWei: balanceWei.toString(), role: sw.role, ...(feeCheck ? { feeCheck } : {}) };
 }
 
-/** Gas estimate for an ERC-20 `transfer(to, amount)` sweep, capped at `ERC20_SWEEP_GAS_CAP` (200,000). */
-async function estimateErc20SweepGas(provider, tokenAddr, from, to, amount) {
+/** Gas estimate for an ERC-20 `transfer(to, amount)` sweep, capped at `cap` (default `ERC20_SWEEP_GAS_CAP`). */
+async function estimateErc20SweepGas(provider, tokenAddr, from, to, amount, cap = ERC20_SWEEP_GAS_CAP) {
   const data = ERC20_IFACE.encodeFunctionData("transfer", [to, amount]);
   let raw;
   try {
@@ -5501,8 +6191,8 @@ async function estimateErc20SweepGas(provider, tokenAddr, from, to, amount) {
     throw new UserError("refusing: the node's answer to the gas estimate of the ERC-20 sweep transfer is not a number; nothing was sent");
   }
   if (gas < TRANSFER_GAS) throw new UserError(`refusing: the node estimates ${gas} gas for the ERC-20 sweep transfer, below 21,000; nothing was sent`);
-  if (gas > ERC20_SWEEP_GAS_CAP) {
-    throw new UserError(`refusing: the node estimates ${gas} gas for the ERC-20 sweep transfer, above the limit of ${ERC20_SWEEP_GAS_CAP}; nothing was sent`);
+  if (gas > cap) {
+    throw new UserError(`refusing: the node estimates ${gas} gas for the ERC-20 sweep transfer, above the limit of ${cap}; nothing was sent`);
   }
   return gas;
 }
@@ -5517,17 +6207,17 @@ function erc20NewLockGasLimit(estimate) {
   return withFloor;
 }
 
-/** Signed gas limit for ERC-20 sweep: estimate + 20% (rounded up), capped at `ERC20_SWEEP_GAS_CAP`. */
-function erc20SweepGasLimit(estimate) {
+/** Signed gas limit for ERC-20 sweep: estimate + 20% (rounded up), capped at `cap` (default `ERC20_SWEEP_GAS_CAP`). */
+function erc20SweepGasLimit(estimate, cap = ERC20_SWEEP_GAS_CAP) {
   const padded = (estimate * SWEEP_GAS_MARGIN_NUM + SWEEP_GAS_MARGIN_DEN - 1n) / SWEEP_GAS_MARGIN_DEN;
-  return padded > ERC20_SWEEP_GAS_CAP ? ERC20_SWEEP_GAS_CAP : padded;
+  return padded > cap ? cap : padded;
 }
 
 /**
  * The gas the node says the sweep's own transfer costs (eth_estimateGas, from the key to the payout, with a 1-wei probe value; the payout has no code so gas depends only on value > 0 and empty-account creation). Refuses, and never falls back to a
- * fixed number, when the node errors, answers nothing usable, or the estimate is above SWEEP_GAS_CAP. A transfer cannot cost less than 21,000: a lower answer is refused as a lying node.
+ * fixed number, when the node errors, answers nothing usable, or the estimate is above `cap` (300,000 on L1, 2,000,000 on Arbitrum). A transfer cannot cost less than 21,000: a lower answer is refused as a lying node.
  */
-async function estimateSweepGas(provider, from, to, valueWei) {
+async function estimateSweepGas(provider, from, to, valueWei, cap = SWEEP_GAS_CAP) {
   let raw;
   try {
     raw = await provider.send("eth_estimateGas", [{ from, to, value: "0x" + valueWei.toString(16) }, "latest"]);
@@ -5544,16 +6234,16 @@ async function estimateSweepGas(provider, from, to, valueWei) {
     throw new UserError("refusing: the node's answer to the gas estimate of the sweep transfer is not a number; nothing was sent, and the sweep does not guess a gas limit");
   }
   if (gas < TRANSFER_GAS) throw new UserError(`refusing: the node estimates ${gas} gas for the sweep transfer, below the 21,000 of any transfer; nothing was sent`);
-  if (gas > SWEEP_GAS_CAP) {
-    throw new UserError(`refusing: the node estimates ${gas} gas for the sweep transfer, above the limit of ${SWEEP_GAS_CAP}: a payout that needs this much is probably a contract, and the program pays plain addresses only; nothing was sent`);
+  if (gas > cap) {
+    throw new UserError(`refusing: the node estimates ${gas} gas for the sweep transfer, above the limit of ${cap}: a payout that needs this much is probably a contract, and the program pays plain addresses only; nothing was sent`);
   }
   return gas;
 }
 
-/** The gas limit a sweep signs: the estimate plus 20 % (rounded up), never below 21,000 and never above SWEEP_GAS_CAP. The margin is always applied: a node's estimate for a plain transfer is not always exact (Hardhat answers 21,001), and unused gas is not charged. */
-function sweepGasLimit(estimate) {
+/** The gas limit a sweep signs: the estimate plus 20 % (rounded up), never below 21,000 and never above `cap` (default `SWEEP_GAS_CAP`). */
+function sweepGasLimit(estimate, cap = SWEEP_GAS_CAP) {
   const padded = (estimate * SWEEP_GAS_MARGIN_NUM + SWEEP_GAS_MARGIN_DEN - 1n) / SWEEP_GAS_MARGIN_DEN;
-  return padded > SWEEP_GAS_CAP ? SWEEP_GAS_CAP : padded;
+  return padded > cap ? cap : padded;
 }
 
 // Some providers echo the endpoint, with an API key in it, in their error text: anything that looks like an address (scheme://..., so ws:// and wss:// too) is cut out before the text is printed.
@@ -5615,7 +6305,7 @@ async function status(provider, _signer, args) {
     kind =
       LOCK_KINDS.find((k) => {
         try {
-          return artifactCodeHash(k) === h;
+          return acceptedArtifactCodeHashes(k, chainId).includes(h);
         } catch {
           return false;
         }
@@ -5744,7 +6434,7 @@ const SPECS = {
   address: { flags: { "key-file": "v", "key-stdin": "b", expect: "v" }, signer: true },
   "sign-message": { flags: { "key-file": "v", "key-stdin": "b", "message-hex": "v" }, signer: true },
   "verify-message": { flags: { address: "v", "message-hex": "v", signature: "v" }, signer: false },
-  deploy: { flags: { ...COMMON, ...KIND, "key-file": "v" }, signer: true },
+  deploy: { flags: { ...COMMON, ...KIND, "chain-id": "v", "key-file": "v" }, signer: true },
   lock: {
     flags: { ...COMMON, ...TARGET, ...KIND, "key-file": "v", "key-stdin": "b", contract: "v", token: "v", hashlock: "v", "lock-addr": "v", "t-reveal": "v", receiver: "v", "amount-wei": "v", swap: "v", "approved-intent": "v", "approved-terms": "v", "approved-at": "v" },
     signer: true,
@@ -5754,7 +6444,7 @@ const SPECS = {
     signer: true,
   },
   refund: { flags: { ...COMMON, ...KIND, "chain-id": "v", "code-hash": "v", "key-file": "v", "key-stdin": "b", contract: "v", token: "v", "lock-id": "v", swap: "v", replace: "b", "replace-tx": "v" }, signer: true },
-  send: { flags: { ...COMMON, "key-file": "v", to: "v", "amount-wei": "v" }, signer: true },
+  send: { flags: { ...COMMON, "chain-id": "v", "key-file": "v", to: "v", "amount-wei": "v" }, signer: true },
   sweep: { flags: { ...COMMON, ...TARGET, "key-file": "v", "key-stdin": "b", swap: "v", to: "v", "token-only": "b" }, signer: true },
   reserve: { flags: { role: "v", swap: "v", mainnet: "b", "max-fee-gwei": "v", "gas-price-gwei": "v", "allow-chain-id": "v", "key-file": "v", "key-stdin": "b" }, signer: true },
   status: { flags: { ...KIND, contract: "v", "lock-id": "v", "from-block": "v", "chain-id": "v", "code-hash": "v" }, signer: false },
@@ -5889,7 +6579,12 @@ module.exports = {
   POSEIDON_CLAIM_GAS_LIMIT, POSEIDON_ERC20_CLAIM_GAS_LIMIT, SHA256_CLAIM_GAS_LIMIT, APPROVE_GAS_RESERVE, ERC20_SWEEP_GAS_CAP, ETH_SWEEP_GAS_RESERVE, ERC20_DECIMALS,
   ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, erc20NewLockGasLimit, erc20SweepGasLimit, readErc20BoolView, readErc20ClaimPreflight,
   isPoseidonKind, isErc20Kind, LOCK_KINDS,
-  RevertedTx, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, kindOf, assertPoseidonClaimCalldata, htlcInterface,
+  RevertedTx, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, acceptedArtifactCodeHashes, kindOf, assertPoseidonClaimCalldata, htlcInterface,
+  EVM_CHAINS, MAINNET_CHAIN_IDS, TESTNET_CHAIN_IDS, chainById, chainByProfile, isMainnetChain, isMainnetProfile, erc20DecimalsFor, formatErc20Units, requiredErc20SafetyViews,
+  sweepGasCapFor, erc20SweepGasCapFor, defaultTipWeiFor, nativeSymbolFor, usesErc20V2,
+  OP_GAS_PRICE_ORACLE_ADDR, ARB_NODE_INTERFACE_ADDR, ARB_DUMMY_SECRET, ARB_MAX_L1_GAS_COMPONENT,
+  buildUnsignedRlpForL1Fee, readOpStackL1Fee, estimateOpStackTxL1Fee, estimateOpStackReserveL1Fee, readArbitrumL1GasComponent, readLegacyGasPrice,
+  feeOverrides, checkFeeCap, feeCeiling, feeCapOf, replacePlan, boundedBroadcast, assertMainnetSwapProfile,
 };
 
 if (require.main === module) {

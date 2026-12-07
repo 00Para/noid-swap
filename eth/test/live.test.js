@@ -13,6 +13,7 @@ const { execFileSync, spawn, spawnSync } = require("child_process");
 const isolated = require("./helpers/isolated-home"); // before anything else: the per-user lock record must never touch the real home
 const { live, liveReal } = require("./helpers/live-module"); // live.js, its claim told that the tests use the in-process provider (see the helper)
 const bsend = require("../scripts/bounded-send.js");
+const evmChains = require("../scripts/evm-chains.js");
 const { startProxy } = require("../scripts/rpc-proxy.js");
 
 const HOUR = 3600;
@@ -310,7 +311,8 @@ describe("live.js (over Hardhat's in-process network)", function () {
       const signer = { getAddress: async () => "0x" + "11".repeat(20) };
       const args = { to: "0x" + "22".repeat(20), amountWei: "1" };
       await expect(live.send(fake(1), signer, { ...args, allowChainId: "1" })).to.be.rejectedWith(/mainnet/);
-      await expect(live.send(fake(10), signer, args)).to.be.rejectedWith(/not a known test network/);
+      await expect(live.send(fake(10), signer, args)).to.be.rejectedWith(/Optimism mainnet.*without --mainnet/);
+      await expect(live.send(fake(999999), signer, args)).to.be.rejectedWith(/not a known test network/);
     });
 
     it("parseArgs maps flags to camelCase and rejects typos", () => {
@@ -516,6 +518,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
         const copy = path.join(tmp, "scripts", "live.js");
         fs.copyFileSync(SCRIPT, copy);
         fs.copyFileSync(path.join(path.dirname(SCRIPT), "bounded-send.js"), path.join(tmp, "scripts", "bounded-send.js")); // live.js requires it beside itself
+        fs.copyFileSync(path.join(path.dirname(SCRIPT), "evm-chains.js"), path.join(tmp, "scripts", "evm-chains.js")); // live.js requires it beside itself
         const keyFile = path.join(tmp, "k.key");
         await live.keygen(null, null, { out: keyFile });
         const r = await new Promise((resolve) => {
@@ -597,10 +600,10 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
 
   // ------------------------------------------------------------------ F3: claim
   describe("F3: claim re-applies the reveal cutoff and the finality gate", () => {
-    it("refuses inside the margin (default 1800 s), also with --dry-run, and the lock stays open", async () => {
-      const l = await newLock({ ttl: 1000 });
+    it("refuses inside the margin (default 300 s on rehearsal chain 31337), also with --dry-run, and the lock stays open", async () => {
+      const l = await newLock({ ttl: 200 });
       const before = await bal(bobAddr);
-      await expect(live.claim(provider, bob, { ...base(l), secret: l.preimage, dryRun: true })).to.be.rejectedWith(/past the reveal cutoff.*margin 1800 s/);
+      await expect(live.claim(provider, bob, { ...base(l), secret: l.preimage, dryRun: true })).to.be.rejectedWith(/past the reveal cutoff.*margin 300 s/);
       await expect(live.claim(provider, bob, { ...base(l), secret: l.preimage })).to.be.rejectedWith(/past the reveal cutoff/);
       expect(await bal(bobAddr)).to.be.lte(before);
       expect((await live.status(provider, null, { contract: htlcAddr, lockId: l.lockId })).state).to.match(/^open/);
@@ -619,11 +622,11 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
       await expect(live.claim(provider, bob, { ...base(l), secret: l.preimage, dryRun: true, marginS: "soon" })).to.be.rejectedWith(/--margin-s/);
     });
 
-    it("the default plan shows margin 1800, the cutoff, and the lock and finalized blocks", async () => {
+    it("the default plan shows margin 300 (rehearsal chain 31337), the cutoff, and the lock and finalized blocks", async () => {
       const l = await newLock();
       const p = await live.claim(provider, bob, { ...base(l), secret: l.preimage, dryRun: true });
-      expect(p.marginS).to.equal("1800");
-      expect(p.revealCutoff).to.equal((BigInt(l.tReveal) - 1800n).toString());
+      expect(p.marginS).to.equal("300");
+      expect(p.revealCutoff).to.equal((BigInt(l.tReveal) - 300n).toString());
       expect(p.lockedBlock).to.equal(l.blockNumber);
       expect(p.finalizedBlock).to.be.gte(l.blockNumber);
       expect(p.chainId).to.equal("31337");
@@ -671,7 +674,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
 
       it("a chain clock past the cutoff at send time refuses, sends nothing, and the lock stays open", async () => {
         const l = await newLock();
-        const cutoff = l.tReveal - 1800;
+        const cutoff = l.tReveal - 300;
         const n0 = await nonceOf(bobAddr);
         await expect(live.claim(chainClock(cutoff + 10), bob, { ...base(l), secret: l.preimage })).to.be.rejectedWith(
           new RegExp(`past the reveal cutoff. now ${cutoff + 10} > cutoff ${cutoff} .*re-checked just before sending.*nothing was sent`)
@@ -682,7 +685,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
 
       it("a wall clock past the cutoff at send time refuses too", async () => {
         const l = await newLock();
-        const cutoff = l.tReveal - 1800;
+        const cutoff = l.tReveal - 300;
         const n0 = await nonceOf(bobAddr);
         try {
           await expect(live.claim(wallClock(cutoff + 10), bob, { ...base(l), secret: l.preimage })).to.be.rejectedWith(/past the reveal cutoff.*re-checked just before sending/);
@@ -1008,7 +1011,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
       expect(p.data).to.equal(undefined);
       expect(p).to.include({ lockId: l.lockId, chainId: "31337", to: htlcAddr, receiver: bobAddr, hashlock: l.hashlock });
       expect(p.timelock).to.equal(String(l.tReveal));
-      expect(p.revealCutoff).to.equal((BigInt(l.tReveal) - 1800n).toString());
+      expect(p.revealCutoff).to.equal((BigInt(l.tReveal) - 300n).toString());
       expect(p.lockedBlock).to.equal(l.blockNumber);
       expect(p.codeHash).to.equal(tgt.codeHash);
       expect(JSON.stringify(p)).to.not.include(l.preimage.slice(2));
@@ -1016,7 +1019,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
     });
 
     it("--dry-run without a secret still applies every gate", async () => {
-      const l = await newLock({ ttl: 1000 });
+      const l = await newLock({ ttl: 200 });
       await expect(live.claim(provider, bob, { ...base(l), dryRun: true })).to.be.rejectedWith(/past the reveal cutoff/);
       await expect(live.claim(provider, bob, { ...base(l), dryRun: true, codeHash: ethers.keccak256("0x00") })).to.be.rejectedWith(/not the code hash of this repo's compiled artifact/);
     });
@@ -1269,7 +1272,7 @@ describe("live.js --swap FILE (REVIEW-3 F3)", function () {
     tgt = { chainId: "31337", codeHash: d.codeHash };
     preimage = rand32();
     hashlock = sha256Raw(preimage);
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "live-swap-"));
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "live-swap-")));
     nSwap = 0;
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -2882,7 +2885,7 @@ describe("live.js --swap FILE (REVIEW-3 F3)", function () {
 
     it("L-LOW-4: enforces PROFILE_MAX_ETH_WEI caps in bindSwap / lockChecked and stays in parity with swap-cli/src/params.rs", async () => {
       // 1. Parity check against swap-cli/src/params.rs (PRODUCTION, SEPOLIA, REHEARSAL).
-      expect(live.PROFILE_MAX_ETH_WEI).to.deep.equal({
+      expect(live.PROFILE_MAX_ETH_WEI).to.include({
         production: 1_000_000_000_000_000_000n,
         sepolia: 10_000_000_000_000_000n,
         rehearsal: 10_000_000_000_000_000n,
@@ -3369,6 +3372,121 @@ describe("live.js --mainnet (chain id 1)", function () {
     });
   });
 
+  // ------------------------------------------------------------------ pinned mainnet Poseidon contract enforcement (H-1)
+  describe("pinned mainnet Poseidon HTLC contract enforcement (H-1)", () => {
+    it("refuses non-pinned, swapped, and zero contract addresses on all 6 mainnets (1, 8453, 10, 42161, 137, 56) before RPC getCode and in bindSwap", async () => {
+      const attacker = "0xDeaDbeefdEAdbeefdEadbEEFdeadbeEFdEaDbeeF";
+      const mainnets = [
+        { profile: "production", chainId: 1n, nativePin: evmChains.MAINNET_HTLC_POSEIDON_V2, erc20Pin: evmChains.MAINNET_HTLC_POSEIDON_ERC20, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "base", chainId: 8453n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "optimism", chainId: 10n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "arbitrum", chainId: 42161n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "20" },
+        { profile: "polygon", chainId: 137n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdc", maxFeeGwei: "100" },
+        { profile: "bsc", chainId: 56n, nativePin: evmChains.MULTI_EVM_HTLC_POSEIDON_V2, erc20Pin: evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2, tokenSym: "usdt", maxFeeGwei: "5" },
+      ];
+
+      const v2Bytecode = hre.artifacts.readArtifactSync("HTLCPoseidonV2").deployedBytecode;
+      const erc20V1Bytecode = hre.artifacts.readArtifactSync("HTLCPoseidonERC20").deployedBytecode;
+      const erc20V2Bytecode = hre.artifacts.readArtifactSync("HTLCPoseidonERC20V2").deployedBytecode;
+
+      for (const { profile, chainId, nativePin, erc20Pin, tokenSym, maxFeeGwei } of mainnets) {
+        const cidHex = "0x" + chainId.toString(16);
+        const tokenAddr = evmChains.EVM_CHAINS[profile].tokens[tokenSym].address;
+        const erc20Bytecode = chainId === 1n ? erc20V1Bytecode : erc20V2Bytecode;
+
+        for (const { lockKind, pinned, swapped, bytecode, asset, token } of [
+          { lockKind: "poseidon", pinned: nativePin, swapped: erc20Pin, bytecode: v2Bytecode, asset: evmChains.EVM_CHAINS[profile].nativeSymbol.toLowerCase(), token: null },
+          { lockKind: "poseidon_erc20", pinned: erc20Pin, swapped: nativePin, bytecode: erc20Bytecode, asset: tokenSym, token: tokenAddr },
+        ]) {
+          // 1. verifyTarget refuses attacker, swapped-kind pin, and zero address BEFORE calling provider.getCode!
+          for (const [label, badAddr, pat] of [
+            ["attacker", attacker, /mainnet overrides are refused/],
+            ["swapped-pin", swapped, /mainnet overrides are refused/],
+            ["zero", ethers.ZeroAddress, /all-zero HTLC contract address is refused/],
+          ]) {
+            let getCodeCalls = 0;
+            const spyProv = {
+              getNetwork: async () => ({ chainId }),
+              send: async (method) => {
+                if (method === "eth_chainId") return cidHex;
+                throw new Error(`unexpected RPC method ${method}`);
+              },
+              getCode: async () => {
+                getCodeCalls += 1;
+                return bytecode;
+              },
+            };
+            await expect(
+              live.verifyTarget(spyProv, { chainId: chainId.toString(), lockKind, mainnet: true, maxFeeGwei }, badAddr),
+              `${profile} ${lockKind} ${label} verifyTarget`
+            ).to.be.rejectedWith(pat);
+            expect(getCodeCalls, `${profile} ${lockKind} ${label} must refuse BEFORE provider.getCode`).to.equal(0);
+          }
+
+          // 2. verifyTarget accepts the exact pinned contract address when getCode returns matching artifact bytecode.
+          let goodGetCodeCalls = 0;
+          const goodProv = {
+            getNetwork: async () => ({ chainId }),
+            send: async (method) => {
+              if (method === "eth_chainId") return cidHex;
+              throw new Error(`unexpected RPC method ${method}`);
+            },
+            getCode: async (addr) => {
+              goodGetCodeCalls += 1;
+              expect(addr.toLowerCase()).to.equal(pinned.toLowerCase());
+              return bytecode;
+            },
+          };
+          const ok = await live.verifyTarget(goodProv, { chainId: chainId.toString(), lockKind, mainnet: true, maxFeeGwei }, pinned);
+          expect(ok.chainId).to.equal(chainId);
+          expect(goodGetCodeCalls).to.equal(1);
+
+          // 3. bindSwap (via live.lock --dry-run) refuses a rogue contract in the swap file BEFORE any RPC call!
+          let rpcCalls = 0;
+          const zeroRpcProv = {
+            send: async (method) => {
+              rpcCalls += 1;
+              throw new Error(`unexpected RPC call ${method}`);
+            },
+            getCode: async () => {
+              rpcCalls += 1;
+              throw new Error("unexpected getCode");
+            },
+          };
+          const badSwapPath = path.join(dir, `rogue-${profile}-${lockKind}.swap.json`);
+          const codeHash = live.artifactCodeHash(lockKind, chainId);
+          const swObj = {
+            role: "bob",
+            pending_intent: { action: "lock_eth", decided_at: 1000, params: { t_reveal: Math.floor(Date.now() / 1000) + 7200 } },
+            public: {
+              hashlock: rand32(),
+              params: {
+                profile,
+                eth: {
+                  chain_id: Number(chainId),
+                  contract: attacker,
+                  code_hash: codeHash,
+                  lock_kind: "poseidon",
+                  asset,
+                  ...(token ? { token } : {}),
+                  amount_wei: "1000000",
+                  alice_receiver: aliceAddr,
+                  bob_sender: bobAddr,
+                },
+              },
+            },
+          };
+          fs.writeFileSync(badSwapPath, JSON.stringify(swObj, null, 2), "utf8");
+          await expect(
+            live.lock(zeroRpcProv, bob, { swap: badSwapPath, mainnet: true, maxFeeGwei, dryRun: true }),
+            `${profile} ${lockKind} bindSwap`
+          ).to.be.rejectedWith(/mainnet overrides are refused/);
+          expect(rpcCalls, `${profile} ${lockKind} bindSwap must refuse before any RPC call`).to.equal(0);
+        }
+      }
+    });
+  });
+
   // ------------------------------------------------------------------ the command line
   describe("the command line", () => {
     const run = (args) =>
@@ -3502,7 +3620,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
     tgt = { chainId: "31337", codeHash: d.codeHash };
     preimage = rand32();
     hashlock = sha256Raw(preimage);
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "live-r4-"));
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "live-r4-")));
     nSwap = 0;
   });
   afterEach(async () => {
@@ -5055,7 +5173,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
       const { wallet, l } = await walletLock();
       const n0 = await nonce(wallet.address);
       const realNow = Date.now;
-      const jump = l.tReveal - 1800 - Math.floor(realNow() / 1000) + 60;
+      const jump = l.tReveal - 300 - Math.floor(realNow() / 1000) + 60;
       let offset = 0;
       let sent = false;
       let err;

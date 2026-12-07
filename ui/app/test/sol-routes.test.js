@@ -96,7 +96,7 @@ function makeSwapFile({ role, profile = "sol-devnet", asset = "sol", phase = "no
   };
 }
 
-function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode } = {}) {
+function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode, solAutopilot, setSolRpcConfig, backupSolSwap } = {}) {
   const solDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-routes-test-"));
   t.after(() => fs.rmSync(solDir, { recursive: true, force: true }));
 
@@ -108,6 +108,58 @@ function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode }
   if (process.platform !== "win32") fs.chmodSync(walletPath, 0o600);
 
   const execFileFn = (_bin, args, _opts, cb) => {
+    if (args.includes("balance")) {
+      const addr = args[args.indexOf("--address") + 1];
+      const asset = args[args.indexOf("--asset") + 1];
+      cb(
+        null,
+        JSON.stringify({
+          cluster: "devnet",
+          address: addr,
+          solLamports: "12029130",
+          sol: "0.01202913",
+          commitment: "finalized",
+          warnings: [],
+          ...(asset === "usdc" ? { token: { asset: "usdc", symbol: "USDC", exists: true, amountUnits: "25000000", amount: "25", isFrozen: false } } : {}),
+        }) + "\n",
+        ""
+      );
+      return;
+    }
+    if (args.includes("deposit-plan")) {
+      cb(
+        null,
+        JSON.stringify({
+          ok: true,
+          command: "deposit-plan",
+          ready: true,
+          role: "bob",
+          asset: "sol",
+          symbol: "SOL",
+          decimals: 9,
+          is_native: true,
+          cluster: "devnet",
+          deposit_address: TEST_BOB_SOL,
+          sol_required_lamports: "103390880",
+          sol_required: "0.103390880",
+          sol_balance_lamports: "150000000",
+          sol_balance: "0.150000000",
+          sol_shortfall_lamports: "0",
+          sol_shortfall: "0.000000000",
+          token_required_units: "0",
+          token_required: "0",
+          token_balance_units: "0",
+          token_balance: "0",
+          token_shortfall_units: "0",
+          token_shortfall: "0",
+          breakdown: [{ label: "Swap amount (SOL)", lamports: "100000000", sol: "0.100000000" }],
+          checked_at: "2026-12-06T12:00:00.000Z",
+          warnings: [],
+        }) + "\n",
+        ""
+      );
+      return;
+    }
     if (args.includes("keygen")) {
       cb(null, JSON.stringify({ address: TEST_ALICE_SOL, seedHex: HEX64_A }) + "\n", "");
       return;
@@ -210,6 +262,9 @@ function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode }
     passphrase: PASSPHRASE,
     walletPath,
     beforeEncode,
+    solAutopilot,
+    setSolRpcConfig,
+    backupSolSwap,
     execFile: execFileFn,
     spawn: spawnFn,
     swapCliPath: "/fake/swap-cli",
@@ -698,4 +753,588 @@ test("LOW-1 & LOW-2: sol-rehearsal with omitted rpc fails closed (400) across ch
   const okEnc = await reqJson(app, "POST", "/api/sol/invitation/encode", { body: encBody });
   assert.equal(okEnc.status, 200);
   assert.equal(okEnc.body.ok, true);
+});
+
+test("0.4.1 safety: POST /api/sol/swaps/sweep enforces allowlist, secret rejection, and typedConfirm gate", async (t) => {
+  const app = await startTestServer(t);
+  const sw = makeSwapFile({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "settled" });
+  fs.writeFileSync(path.join(app.solDir, "sw-route.sol.json"), JSON.stringify(sw), "utf8");
+
+  // Unknown field -> 400
+  const badField = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "sw-route", to: TEST_BOB_SOL, asset: "sol", unknownField: 1 },
+  });
+  assert.equal(badField.status, 400);
+
+  // Secret field -> 400
+  const badSec = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "sw-route", to: TEST_BOB_SOL, asset: "sol", passphrase: "leak" },
+  });
+  assert.equal(badSec.status, 400);
+
+  // send=true without typedConfirm -> 400 CONFIRM_REQUIRED
+  const noConf = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "sw-route", to: TEST_BOB_SOL, asset: "sol", send: true, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+  });
+  assert.equal(noConf.status, 400);
+  assert.equal(noConf.body.code, "CONFIRM_REQUIRED");
+  assert.match(noConf.body.expectedConfirm, /^SWEEP SOL TO /);
+});
+
+test("0.4.1 polish: GET /api/sol/swaps/:id/bundle and POST /api/sol/swaps/balance enforce allowlists, auth, and fail-closed guards", async (t) => {
+  const app = await startTestServer(t);
+  const aliceSw = JSON.parse(fs.readFileSync(path.join(app.solDir, "alice1.sol.json"), "utf8"));
+  const pubBundle = { ...aliceSw.public, opening_hex: "bb".repeat(699) };
+  fs.writeFileSync(path.join(app.solDir, "alice1.bundle.json"), JSON.stringify(pubBundle, null, 2), "utf8");
+
+  // GET /api/sol/swaps/alice1/bundle returns bundleText + filename with CSP headers
+  const bRes = await reqJson(app, "GET", "/api/sol/swaps/alice1/bundle");
+  assert.equal(bRes.status, 200);
+  assert.equal(bRes.body.ok, true);
+  assert.equal(bRes.body.id, "alice1");
+  assert.equal(bRes.body.filename, "alice1.bundle.json");
+  assert.equal(JSON.parse(bRes.body.bundleText).opening_hex, "bb".repeat(699));
+  assert.ok(bRes.headers.get("content-security-policy"));
+
+  // GET /api/sol/swaps/bob1/bundle refused (400: Bob has no bundle)
+  const bobBundle = await reqJson(app, "GET", "/api/sol/swaps/bob1/bundle");
+  assert.equal(bobBundle.status, 400);
+
+  // Unauthenticated bundle GET refused (401)
+  const unauthBundle = await reqJson(app, "GET", "/api/sol/swaps/alice1/bundle", { token: "" });
+  assert.equal(unauthBundle.status, 401);
+
+  // POST /api/sol/swaps/balance works and returns formatted balance
+  const balOk = await reqJson(app, "POST", "/api/sol/swaps/balance", {
+    body: { id: "alice1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+  });
+  assert.equal(balOk.status, 200);
+  assert.equal(balOk.body.ok, true);
+  assert.equal(balOk.body.id, "alice1");
+  assert.equal(balOk.body.balance.solLamports, "12029130");
+
+  // POST /api/sol/swaps/balance rejects unknown field and secret field
+  const balUnknown = await reqJson(app, "POST", "/api/sol/swaps/balance", {
+    body: { id: "alice1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true, extra: 1 },
+  });
+  assert.equal(balUnknown.status, 400);
+  const balSecret = await reqJson(app, "POST", "/api/sol/swaps/balance", {
+    body: { id: "alice1", rpc: "https://api.devnet.solana.com", allowSingleRpc: true, passphrase: "bad" },
+  });
+  assert.equal(balSecret.status, 400);
+});
+
+test("Track 2C: deposit-plan, autopilot status/arm/disarm/clear-needs-you, and swap backup routes enforce allowlists, types, and security guards", async (t) => {
+  const { createSolAutopilot } = require("../lib/sol-autopilot");
+
+  // 1. Disabled autopilot -> 503, disabled backup -> 409
+  const appDisabled = startTestServer(t);
+  const disGet = await reqJson(appDisabled, "GET", "/api/sol/swaps/bob1/autopilot");
+  assert.equal(disGet.status, 503);
+  assert.match(disGet.body.error, /not enabled/i);
+  const disArm = await reqJson(appDisabled, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: { id: "bob1", statements: ["stay_on", "no_manual_steps"], typed_amount: "0.1 SOL" },
+  });
+  assert.equal(disArm.status, 503);
+  const disDisarm = await reqJson(appDisabled, "POST", "/api/sol/swaps/autopilot/disarm", { body: { id: "bob1" } });
+  assert.equal(disDisarm.status, 503);
+  const disClear = await reqJson(appDisabled, "POST", "/api/sol/swaps/autopilot/clear-needs-you", { body: { id: "bob1" } });
+  assert.equal(disClear.status, 503);
+  const disBackup = await reqJson(appDisabled, "POST", "/api/sol/swaps/backup", { body: { id: "bob1" } });
+  assert.equal(disBackup.status, 409);
+
+  // 2. Enabled autopilot + backup + RPC hint capture
+  const rpcHints = [];
+  const backupCalls = [];
+  const solDirForAp = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-routes-ap-"));
+  t.after(() => fs.rmSync(solDirForAp, { recursive: true, force: true }));
+  const sweepDest = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x77)).publicKey32);
+
+  let apRef = null;
+  const app = startTestServer(t, {
+    solAutopilot: {
+      status: (id) => apRef.status(id),
+      arm: (o) => apRef.arm(o),
+      disarm: (id, r) => apRef.disarm(id, r),
+      clearNeedsYou: (id) => apRef.clearNeedsYou(id),
+    },
+    setSolRpcConfig: (id, hint) => rpcHints.push({ id, hint }),
+    backupSolSwap: async (id) => {
+      backupCalls.push(id);
+      return { ok: true, status: "saved" };
+    },
+  });
+  apRef = createSolAutopilot({ solDir: app.solDir, liveJsPath: path.join(REPO, "sol", "scripts", "live.js") });
+
+  // POST /api/sol/swaps/deposit-plan
+  const dpOk = await reqJson(app, "POST", "/api/sol/swaps/deposit-plan", {
+    body: {
+      id: "bob1",
+      sol_rpc: "https://api.devnet.solana.com",
+      allow_single_rpc: true,
+      priority_fee: "1000",
+      max_priority_fee: "50000",
+    },
+  });
+  assert.equal(dpOk.status, 200, JSON.stringify(dpOk.body));
+  assert.equal(dpOk.body.ok, true);
+  assert.equal(dpOk.body.plan.ready, true);
+  assert.equal(dpOk.body.plan.sol_required_sol, "0.10339088");
+  assert.equal(dpOk.body.plan.deposit_address, TEST_BOB_SOL);
+
+  // deposit-plan rejects unknown field, secret field, proto pollution, mainnet single RPC
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/deposit-plan", { body: { id: "bob1", extra: 1 } })).status, 400);
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/deposit-plan", { body: { id: "bob1", passphrase: "bad" } })).status, 400);
+  assert.equal(
+    (await reqJson(app, "POST", "/api/sol/swaps/deposit-plan", { rawBody: '{"id":"bob1","__proto__":{"polluted":true}}' })).status,
+    400
+  );
+  const dpMainSingle = await reqJson(app, "POST", "/api/sol/swaps/deposit-plan", {
+    body: { id: "main1", sol_rpc: "https://api.mainnet-beta.solana.com", allow_single_rpc: true },
+  });
+  assert.equal(dpMainSingle.status, 400);
+
+  // GET /api/sol/swaps/:id/autopilot
+  const ap0 = await reqJson(app, "GET", "/api/sol/swaps/bob1/autopilot");
+  assert.equal(ap0.status, 200, JSON.stringify(ap0.body));
+  assert.equal(ap0.body.ok, true);
+  assert.equal(ap0.body.autopilot.armed, false);
+  assert.equal(ap0.body.autopilot.expected_typed, "0.1 SOL");
+
+  // Bad swap id on GET autopilot -> 400
+  assert.equal((await reqJson(app, "GET", "/api/sol/swaps/..%2Fbad/autopilot")).status, 400);
+
+  // Arm validation failures: wrong type (400), missing statements (422), wrong amount (422), mainnet allow_single_rpc (400)
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", { body: { id: "bob1", statements: "bad" } })).status, 400);
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", { body: { id: "bob1", statements: { stay_on: "yes" } } })).status, 400);
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", { body: { id: "bob1", unknown_key: 1 } })).status, 400);
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", { body: { id: "bob1", secret: "x" } })).status, 400);
+  assert.equal(
+    (await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", { rawBody: '{"id":"bob1","constructor":{"x":1}}' })).status,
+    400
+  );
+  const armMissingStmts = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: { id: "bob1", statements: ["stay_on"], typed_amount: "0.1 SOL" },
+  });
+  assert.equal(armMissingStmts.status, 422);
+  assert.equal(armMissingStmts.body.code, "STATEMENTS_REQUIRED");
+  const armWrongAmt = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: { id: "bob1", statements: ["stay_on", "no_manual_steps"], typed_amount: "99 SOL" },
+  });
+  assert.equal(armWrongAmt.status, 422);
+  assert.equal(armWrongAmt.body.code, "TYPED_AMOUNT_MISMATCH");
+  assert.equal(armWrongAmt.body.expected, "0.1 SOL");
+
+  // Mainnet arm rejects allow_single_rpc & allow_plain_http with 400
+  const mainArmBadRpc = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: {
+      id: "main1",
+      statements: ["stay_on", "no_manual_steps"],
+      typed_amount: "0.1 SOL",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(mainArmBadRpc.status, 400);
+
+  // Valid arm with auto_sweep + RPC hint -> 200 & records RPC hint
+  const armOk = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: {
+      id: "bob1",
+      statements: { stay_on: true, no_manual_steps: true },
+      typed_amount: "0.1 SOL",
+      auto_sweep: true,
+      sweep_to: sweepDest,
+      sol_rpc: "https://api.devnet.solana.com",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(armOk.status, 200, JSON.stringify(armOk.body));
+  assert.equal(armOk.body.ok, true);
+  assert.equal(armOk.body.autopilot.armed, true);
+  assert.equal(armOk.body.autopilot.valid, true);
+  assert.equal(armOk.body.autopilot.auto_sweep, true);
+  assert.equal(armOk.body.autopilot.sweep_to, sweepDest);
+  assert.equal(rpcHints.length, 1);
+  assert.equal(rpcHints[0].id, "bob1");
+  assert.equal(rpcHints[0].hint.solRpc, "https://api.devnet.solana.com");
+
+  // clear-needs-you & disarm + strict allowlists
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/clear-needs-you", { body: { id: "bob1", extra: 1 } })).status, 400);
+  const clrOk = await reqJson(app, "POST", "/api/sol/swaps/autopilot/clear-needs-you", { body: { id: "bob1" } });
+  assert.equal(clrOk.status, 200);
+  assert.equal(clrOk.body.ok, true);
+  assert.equal(clrOk.body.autopilot.needs_you, false);
+
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/disarm", { body: { id: "bob1", extra: 1 } })).status, 400);
+  const disarmOk = await reqJson(app, "POST", "/api/sol/swaps/autopilot/disarm", { body: { id: "bob1" } });
+  assert.equal(disarmOk.status, 200);
+  assert.equal(disarmOk.body.ok, true);
+  assert.equal(disarmOk.body.autopilot.armed, false);
+
+  // POST /api/sol/swaps/backup
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/backup", { body: { id: "bob1", extra: 1 } })).status, 400);
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/backup", { body: { id: "bob1", passphrase: "x" } })).status, 400);
+  const bkOk = await reqJson(app, "POST", "/api/sol/swaps/backup", { body: { id: "bob1" } });
+  assert.equal(bkOk.status, 200);
+  assert.deepEqual(bkOk.body, { ok: true, status: "saved" });
+  assert.deepEqual(backupCalls, ["bob1"]);
+});
+
+test("audit H-1 & M-1: manual send blocked with 409 autopilot_armed, mutating routes serialize via withSwapLock (409 swap_busy), and /arm normalizes arrays & rejects mainnet http://", async (t) => {
+  const { createSolAutopilot } = require("../lib/sol-autopilot");
+  const solBase58 = require(path.join(REPO, "sol", "src", "base58.js"));
+  const solEd25519 = require(path.join(REPO, "sol", "src", "ed25519.js"));
+  const sweepDest = solBase58.encodePubkey(solEd25519.keypairFromSeed(Buffer.alloc(32, 0x88)).publicKey32);
+
+  const rpcHints = [];
+  let apRef = null;
+  const app = startTestServer(t, {
+    solAutopilot: {
+      status: (id) => apRef.status(id),
+      arm: (o) => apRef.arm(o),
+      disarm: (id, r) => apRef.disarm(id, r),
+      clearNeedsYou: (id) => apRef.clearNeedsYou(id),
+      isArmed: (id) => apRef.isArmed(id),
+      isInFlight: (id) => apRef.isInFlight(id),
+      withSwapLock: (id, fn) => apRef.withSwapLock(id, fn),
+    },
+    setSolRpcConfig: (id, hint) => rpcHints.push({ id, hint }),
+  });
+  apRef = createSolAutopilot({ solDir: app.solDir, liveJsPath: path.join(REPO, "sol", "scripts", "live.js") });
+
+  // 1. M-1: mainnet /arm rejects http://127.0.0.1 Solana RPC & >2 URLs
+  const mainHttp = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: {
+      id: "main1",
+      statements: ["stay_on", "no_manual_steps"],
+      typed_amount: "0.1 SOL",
+      sol_rpc: ["http://127.0.0.1:8899", "https://api.mainnet-beta.solana.com"],
+    },
+  });
+  assert.equal(mainHttp.status, 400, JSON.stringify(mainHttp.body));
+  assert.match(mainHttp.body.error, /https:\/\//i);
+
+  const tooManyRpcs = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: {
+      id: "bob1",
+      statements: ["stay_on", "no_manual_steps"],
+      typed_amount: "0.1 SOL",
+      sol_rpc: ["https://r1.example", "https://r2.example"],
+      sol_rpc_2: "https://r3.example",
+    },
+  });
+  assert.equal(tooManyRpcs.status, 400);
+
+  // 2. M-1: array sol_rpc / noid_rpc normalized cleanly into scalar rpc + rpc2 in setSolRpcConfig
+  const armArr = await reqJson(app, "POST", "/api/sol/swaps/autopilot/arm", {
+    body: {
+      id: "bob1",
+      statements: ["stay_on", "no_manual_steps"],
+      typed_amount: "0.1 SOL",
+      sol_rpc: ["https://sol-a.example", "https://sol-b.example"],
+      noid_rpc: ["http://127.0.0.1:9601", "http://127.0.0.1:9602"],
+    },
+  });
+  assert.equal(armArr.status, 200, JSON.stringify(armArr.body));
+  assert.equal(rpcHints.length, 1);
+  assert.equal(rpcHints[0].hint.solRpc, "https://sol-a.example");
+  assert.equal(rpcHints[0].hint.solRpc2, "https://sol-b.example");
+  assert.equal(rpcHints[0].hint.noidRpc, "http://127.0.0.1:9601");
+  assert.equal(rpcHints[0].hint.noidRpc2, "http://127.0.0.1:9602");
+
+  // 3. H-1: While autopilot is ARMED on bob1, manual send:true on /action and /sweep MUST return 409 autopilot_armed!
+  const swapInfo = (await reqJson(app, "GET", "/api/sol/swaps/bob1")).body.swap;
+  const lockConfirm = swapInfo.expectedConfirms.lock;
+  const sweepConfirm = `SWEEP SOL TO ${sweepDest.slice(0, 6)}...${sweepDest.slice(-6)} ON DEVNET`;
+
+  const armedActionSend = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "bob1",
+      action: "lock",
+      send: true,
+      typedConfirm: lockConfirm,
+      rpc: "https://api.devnet.solana.com",
+      allowSingleRpc: true,
+    },
+  });
+  assert.equal(armedActionSend.status, 409, JSON.stringify(armedActionSend.body));
+  assert.equal(armedActionSend.body.ok, false);
+  assert.equal(armedActionSend.body.code, "autopilot_armed");
+
+  const armedSweepSend = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: {
+      id: "bob1",
+      to: sweepDest,
+      asset: "sol",
+      send: true,
+      typedConfirm: sweepConfirm,
+      rpc: "https://api.devnet.solana.com",
+      allowSingleRpc: true,
+    },
+  });
+  assert.equal(armedSweepSend.status, 409, JSON.stringify(armedSweepSend.body));
+  assert.equal(armedSweepSend.body.ok, false);
+  assert.equal(armedSweepSend.body.code, "autopilot_armed");
+
+  // Dry-runs (send: false) remain allowed while armed
+  const armedActionDry = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: { id: "bob1", action: "lock", send: false, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+  });
+  assert.equal(armedActionDry.status, 200, JSON.stringify(armedActionDry.body));
+  const armedSweepDry = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+    body: { id: "bob1", to: sweepDest, asset: "sol", send: false, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+  });
+  assert.equal(armedSweepDry.status, 200, JSON.stringify(armedSweepDry.body));
+
+  // Disarm bob1 so we can test withSwapLock serialization cleanly
+  assert.equal((await reqJson(app, "POST", "/api/sol/swaps/autopilot/disarm", { body: { id: "bob1" } })).status, 200);
+
+  // 4. H-1: While withSwapLock("bob1") is in-flight, all 5 mutating routes return 409 swap_busy; read-only tick stays 200!
+  let releaseLock = null;
+  const lockPromise = apRef.withSwapLock("bob1", () => new Promise((resolve) => { releaseLock = resolve; }));
+  assert.equal(apRef.isInFlight("bob1"), true);
+
+  try {
+    const busyAction = await reqJson(app, "POST", "/api/sol/swaps/action", {
+      body: { id: "bob1", action: "lock", send: false, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    });
+    assert.equal(busyAction.status, 409, JSON.stringify(busyAction.body));
+    assert.equal(busyAction.body.code, "swap_busy");
+
+    const busySweep = await reqJson(app, "POST", "/api/sol/swaps/sweep", {
+      body: { id: "bob1", to: sweepDest, asset: "sol", send: false, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+    });
+    assert.equal(busySweep.status, 409, JSON.stringify(busySweep.body));
+    assert.equal(busySweep.body.code, "swap_busy");
+
+    const busyTickWrite = await reqJson(app, "POST", "/api/sol/swaps/tick", {
+      body: {
+        id: "bob1",
+        write: true,
+        noidRpc: "http://127.0.0.1:9601",
+        solRpc: "https://api.devnet.solana.com",
+        allowSingleRpc: true,
+      },
+    });
+    assert.equal(busyTickWrite.status, 409, JSON.stringify(busyTickWrite.body));
+    assert.equal(busyTickWrite.body.code, "swap_busy");
+
+    const busyIntent = await reqJson(app, "POST", "/api/sol/swaps/intent", {
+      body: { id: "bob1", op: "clear", force: true },
+    });
+    assert.equal(busyIntent.status, 409, JSON.stringify(busyIntent.body));
+    assert.equal(busyIntent.body.code, "swap_busy");
+
+    const busySelftest = await reqJson(app, "POST", "/api/sol/swaps/selftest", {
+      body: { id: "bob1", noidRpc: "http://127.0.0.1:9601" },
+    });
+    assert.equal(busySelftest.status, 409, JSON.stringify(busySelftest.body));
+    assert.equal(busySelftest.body.code, "swap_busy");
+
+    // Read-only tick (write: false) is NOT blocked while locked
+    const readTick = await reqJson(app, "POST", "/api/sol/swaps/tick", {
+      body: {
+        id: "bob1",
+        write: false,
+        noidRpc: "http://127.0.0.1:9601",
+        solRpc: "https://api.devnet.solana.com",
+        allowSingleRpc: true,
+      },
+    });
+    assert.equal(readTick.status, 200, JSON.stringify(readTick.body));
+  } finally {
+    if (releaseLock) releaseLock("done");
+    await lockPromise;
+  }
+
+  // Once lock is released, mutating routes succeed again!
+  assert.equal(apRef.isInFlight("bob1"), false);
+  const afterRelease = await reqJson(app, "POST", "/api/sol/swaps/selftest", {
+    body: { id: "bob1", noidRpc: "http://127.0.0.1:9601" },
+  });
+  assert.equal(afterRelease.status, 200, JSON.stringify(afterRelease.body));
+});
+
+test("Track 4C: /api/sol/swaps/create wallet parity, /api/sol/swaps/noid-balance, and fund_noid/refund_noid/sweep_noid action routes", async (t) => {
+  const NOID_PAYOUT = noidAddress(0x33);
+  const NOID_WALLET_ADDR = noidAddress(0x44);
+  const state = {};
+  let nextActionMode = "ok";
+  let armedFlag = false;
+
+  const solDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-routes-4c-"));
+  t.after(() => fs.rmSync(solDir, { recursive: true, force: true }));
+
+  const aliceRaw = makeSwapFile({ role: "alice", phase: "created" });
+  aliceRaw.public.alice_noid = NOID_WALLET_ADDR;
+  aliceRaw.wallet = {
+    address: NOID_WALLET_ADDR,
+    payout: NOID_PAYOUT,
+    secret: { ciphertext: "DO_NOT_LEAK_WALLET_CT", nonce_hex: "cc".repeat(12) },
+  };
+  fs.writeFileSync(path.join(solDir, "alice-w.sol.json"), JSON.stringify(aliceRaw, null, 2), { mode: 0o600 });
+
+  const ops = solOps.createSolOps({
+    solDir,
+    passphrase: PASSPHRASE,
+    execFile: (_bin, args, _opts, cb) => {
+      if (args[0] === "wallet" && args[1] === "new") {
+        const outFile = args[args.indexOf("--out") + 1];
+        fs.writeFileSync(outFile, JSON.stringify({ address: NOID_WALLET_ADDR }), { mode: 0o600 });
+        return cb(null, JSON.stringify({ address: NOID_WALLET_ADDR, wallet_file: outFile }), "");
+      }
+      if (args[0] === "sol" && args[1] === "new-alice") {
+        const outSwap = args[args.indexOf("--out") + 1];
+        fs.writeFileSync(outSwap, JSON.stringify(aliceRaw, null, 2), { mode: 0o600 });
+        fs.writeFileSync(args[args.indexOf("--bundle") + 1], JSON.stringify(aliceRaw.public, null, 2), { mode: 0o600 });
+        return cb(null, JSON.stringify({ role: "alice", phase: "created" }), "");
+      }
+      if (args[0] === "sol" && args[1] === "wallet" && args[2] === "balance") {
+        return cb(
+          null,
+          JSON.stringify({
+            address: NOID_WALLET_ADDR,
+            payout: NOID_PAYOUT,
+            plain_micronoid: 10_050_000,
+            needed_micronoid: 10_050_000,
+            deposit_covers: true,
+            deposit_confirmed: true,
+            has_pending_record: false,
+          }),
+          ""
+        );
+      }
+      if (args[0] === "sol" && args[1] === "wallet" && args[2] === "address") {
+        return cb(null, JSON.stringify({ address: NOID_WALLET_ADDR, payout: NOID_PAYOUT }), "");
+      }
+      if (args[0] === "sol" && args[1] === "wallet" && ["fund", "recover", "sweep"].includes(args[2])) {
+        if (nextActionMode === "maybe_sent") {
+          const err = Object.assign(new Error("exit 1"), { code: 1 });
+          return cb(err, JSON.stringify({ step: args[2], outcome: "maybe_sent", summary: "timeout on submit" }), "MAYBE_SENT");
+        }
+        return cb(
+          null,
+          JSON.stringify({
+            step: args[2],
+            outcome: args.includes("--submit") ? "sent" : "dry_run",
+            txid: "ab".repeat(32),
+            summary: "ok",
+          }),
+          ""
+        );
+      }
+      return cb(new Error(`unexpected exec: ${args.join(" ")}`), "", "");
+    },
+  });
+
+  const solRoutes = createSolRoutes({
+    solOps: ops,
+    authToken: AUTH_TOKEN,
+    solAutopilot: {
+      isArmed: () => armedFlag,
+      withSwapLock: async (_id, fn) => fn(),
+    },
+  });
+
+  const requestHandler = (req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1:41999").pathname;
+    if (req.method === "GET") {
+      solRoutes.handleGet(req, res, pathname);
+      return;
+    }
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      solRoutes.handlePost(req, res, pathname, raw ? JSON.parse(raw) : {});
+    });
+  };
+  const app = { baseUrl: "http://127.0.0.1:41999", requestHandler, state };
+
+  // 1. POST /api/sol/swaps/create accepts generate_noid_wallet + noid_payout and hides wallet.secret
+  const cr = await reqJson(app, "POST", "/api/sol/swaps/create", {
+    body: {
+      id: "alice-new-w",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      alice_receiver: TEST_ALICE_SOL,
+      bob_sender: TEST_BOB_SOL,
+      bob_noid: BOB_NOID,
+      noid_amount: "10",
+      sol_amount: "0.1",
+      h_create: 1000,
+      generate_noid_wallet: true,
+      noid_payout: NOID_PAYOUT,
+    },
+  });
+  assert.equal(cr.status, 200, JSON.stringify(cr.body));
+  assert.equal(cr.body.swap.hasNoidWallet, true);
+  assert.equal(cr.body.swap.noidPayout, NOID_PAYOUT);
+  assert.equal(JSON.stringify(cr.body).includes("DO_NOT_LEAK_WALLET_CT"), false);
+
+  // 2. POST /api/sol/swaps/noid-balance works (and rejects unknown keys + secret keys)
+  const bal = await reqJson(app, "POST", "/api/sol/swaps/noid-balance", {
+    body: { id: "alice-w", noid_rpc: "http://127.0.0.1:9601", allow_single_rpc: true },
+  });
+  assert.equal(bal.status, 200, JSON.stringify(bal.body));
+  assert.equal(bal.body.balance.shortfall_micronoid, "0");
+  assert.equal(bal.body.balance.plain_noid, "10.05");
+
+  const balBadKey = await reqJson(app, "POST", "/api/sol/swaps/noid-balance", {
+    body: { id: "alice-w", noid_rpc: "http://127.0.0.1:9601", wallet_path: "/tmp/secret" },
+  });
+  assert.equal(balBadKey.status, 400);
+
+  // 3. POST /api/sol/swaps/action fund_noid / refund_noid / sweep_noid enforce typed confirm, armed guard, and maybeSent 504
+  const fundDry = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: { id: "alice-w", action: "fund_noid", send: false, noid_rpc: "http://127.0.0.1:9601", allow_single_rpc: true },
+  });
+  assert.equal(fundDry.status, 200, JSON.stringify(fundDry.body));
+  assert.equal(fundDry.body.dryRun, true);
+
+  const sweepPhrase = `SWEEP NOID TO ${NOID_PAYOUT.slice(0, 6)}...${NOID_PAYOUT.slice(-6)} ON DEVNET`;
+  const sweepSend = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "alice-w",
+      action: "sweep_noid",
+      send: true,
+      typedConfirm: sweepPhrase,
+      noid_rpc: "http://127.0.0.1:9601",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(sweepSend.status, 200, JSON.stringify(sweepSend.body));
+  assert.equal(sweepSend.body.sent, true);
+
+  // Armed autopilot blocks manual send with 409 autopilot_armed!
+  armedFlag = true;
+  const armedBlocked = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "alice-w",
+      action: "refund_noid",
+      send: true,
+      typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET",
+      noid_rpc: "http://127.0.0.1:9601",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(armedBlocked.status, 409);
+  assert.equal(armedBlocked.body.code, "autopilot_armed");
+  armedFlag = false;
+
+  // maybe_sent propagates HTTP 504 + maybeSent: true!
+  nextActionMode = "maybe_sent";
+  const maybeRes = await reqJson(app, "POST", "/api/sol/swaps/action", {
+    body: {
+      id: "alice-w",
+      action: "fund_noid",
+      send: true,
+      typedConfirm: "SEND FUND_NOID 10 NOID ON DEVNET",
+      noid_rpc: "http://127.0.0.1:9601",
+      allow_single_rpc: true,
+    },
+  });
+  assert.equal(maybeRes.status, 504, JSON.stringify(maybeRes.body));
+  assert.equal(maybeRes.body.ok, false);
+  assert.equal(maybeRes.body.maybeSent, true);
 });

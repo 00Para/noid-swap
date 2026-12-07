@@ -11,7 +11,7 @@
  *                                      package.json (no test, scripts, runtime, README)
  *   stage/ui/app/                      the console, without test/, mock/ and README files
  *   stage/eth/scripts/                 live.js and every local file it requires, found by following require()
- *   stage/eth/artifacts/contracts/..   HTLC.json, HTLCPoseidonV2.json and HTLCPoseidonERC20.json (the compiled contracts)
+ *   stage/eth/artifacts/contracts/..   HTLC.json, HTLCPoseidonV2.json, HTLCPoseidonERC20.json and HTLCPoseidonERC20V2.json (the compiled contracts)
  *   stage/eth/package.json + lock      from desktop/runtime/ (the workflow then runs npm ci --omit=dev --ignore-scripts there)
  *   stage/sol/scripts/live.js + src/   sol/scripts/live.js and every local file it requires under sol/ (zero npm deps)
  *   stage/btc/scripts + src/           btc/scripts/live.js and every local file it requires under btc/scripts and btc/src
@@ -213,6 +213,7 @@ const ARTIFACT_FILES = [
   "contracts/HTLC.sol/HTLC.json",
   "contracts/HTLCPoseidonV2.sol/HTLCPoseidonV2.json",
   "contracts/HTLCPoseidonERC20.sol/HTLCPoseidonERC20.json",
+  "contracts/HTLCPoseidonERC20V2.sol/HTLCPoseidonERC20V2.json",
 ];
 const SPEC_FILES = ["basis_tables.rs", "constants.rs", "lib.rs"];
 

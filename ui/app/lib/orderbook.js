@@ -41,7 +41,14 @@ const solInv = require("./sol-invitation");
 const btcInv = require("./btc-invitation");
 const { decodeBech32m } = require("./bech32");
 const { ethAddressProblem } = require("./walletrun");
-const { PINNED_CONTRACT, PINNED_ERC20_CONTRACT } = require("./swapform");
+const {
+  PROGRAM_PROFILES,
+  ASSET_SPECS,
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  nativeAssetOf,
+  erc20DecimalsOf,
+} = require("./swapform");
 const marketref = require("./marketref");
 
 // ------------------------------------------------------------------ Helpers
@@ -70,6 +77,11 @@ function isAllZero32(buf) {
 const ORDERBOOK_KIND = 32871;
 const ORDERBOOK_TAG = "no1d-swap-orderbook-v2";
 const LEGACY_BOARD_TAG = "no1d-swap-web-v1";
+const HANDOVER_CAP_KIND = 32872;
+const HANDOVER_CAP_TAG = "no1d-swap-handover-v1";
+const HANDOVER_CAP_VERSION = "1";
+const HANDOVER_CAP_POW_BITS = 16;
+const HANDOVER_CAP_MAX_MAP = 2000;
 const DELETE_KIND = 5;
 const MIN_POW_BITS = 18;
 const LEGACY_MIN_POW_BITS = 16;
@@ -120,6 +132,63 @@ const ETH_RESERVED_TOKEN_ADDRS = nullProtoMap({
     ETH_SEPOLIA_USDC_ADDR.toLowerCase(),
   ]),
 });
+
+const EVM_CHAINS_SET = new Set(["eth", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+
+const PROFILE_TO_EVM_CHAIN_NET = nullProtoMap({
+  production: Object.freeze({ chain: "eth", network: "mainnet" }),
+  sepolia: Object.freeze({ chain: "eth", network: "sepolia" }),
+  base: Object.freeze({ chain: "base", network: "mainnet" }),
+  "base-sepolia": Object.freeze({ chain: "base", network: "sepolia" }),
+  optimism: Object.freeze({ chain: "optimism", network: "mainnet" }),
+  "optimism-sepolia": Object.freeze({ chain: "optimism", network: "sepolia" }),
+  arbitrum: Object.freeze({ chain: "arbitrum", network: "mainnet" }),
+  "arbitrum-sepolia": Object.freeze({ chain: "arbitrum", network: "sepolia" }),
+  polygon: Object.freeze({ chain: "polygon", network: "mainnet" }),
+  "polygon-amoy": Object.freeze({ chain: "polygon", network: "amoy" }),
+  bsc: Object.freeze({ chain: "bsc", network: "mainnet" }),
+  "bsc-testnet": Object.freeze({ chain: "bsc", network: "testnet" }),
+});
+
+function buildEvmAssetsForProfile(profile) {
+  const src = ASSET_SPECS[profile];
+  const entries = Object.create(null);
+  for (const symbol of Object.keys(src)) {
+    const a = src[symbol];
+    entries[symbol] = Object.freeze({
+      asset: a.asset,
+      symbol: a.symbol,
+      decimals: a.decimals,
+      isNative: !a.isErc20,
+      mint: null,
+      tokenAddress: a.token,
+      issuer: a.issuer,
+      hasFreezeAuthority: a.isErc20,
+      minQuoteUnits: 1n,
+      maxQuoteUnits: a.maxBaseUnits,
+    });
+  }
+  return nullProtoMap(entries);
+}
+
+function buildEvmNetworkSpec({ chain, network, profile, label, isMainnet }) {
+  const prof = PROGRAM_PROFILES[profile];
+  return Object.freeze({
+    chain,
+    network,
+    profile,
+    label,
+    minNoidMicro: MIN_NOID_MICRO,
+    maxNoidMicro: prof.max_noid_micro,
+    contractVersions: Object.freeze([1, 2]),
+    legacyContractVersions: Object.freeze(isMainnet ? [1] : [1, 2]),
+    defaultContractVersion: 2,
+    pinnedContract: PINNED_CONTRACT[profile] || null,
+    pinnedErc20Contract: PINNED_ERC20_CONTRACT[profile] || null,
+    pinnedProgram: null,
+    assets: buildEvmAssetsForProfile(profile),
+  });
+}
 
 // Null-prototype frozen lookup tables for chains, networks, and quote assets.
 function buildSolAssetsForNetwork(network) {
@@ -252,6 +321,46 @@ const CHAIN_SPECS = nullProtoMap({
           }),
         }),
       }),
+    }),
+  }),
+  base: Object.freeze({
+    chain: "base",
+    label: "Base",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "base", network: "mainnet", profile: "base", label: "Base Mainnet", isMainnet: true }),
+      sepolia: buildEvmNetworkSpec({ chain: "base", network: "sepolia", profile: "base-sepolia", label: "Base Sepolia (testnet)", isMainnet: false }),
+    }),
+  }),
+  optimism: Object.freeze({
+    chain: "optimism",
+    label: "Optimism",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "optimism", network: "mainnet", profile: "optimism", label: "Optimism Mainnet", isMainnet: true }),
+      sepolia: buildEvmNetworkSpec({ chain: "optimism", network: "sepolia", profile: "optimism-sepolia", label: "Optimism Sepolia (testnet)", isMainnet: false }),
+    }),
+  }),
+  arbitrum: Object.freeze({
+    chain: "arbitrum",
+    label: "Arbitrum One",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "arbitrum", network: "mainnet", profile: "arbitrum", label: "Arbitrum One", isMainnet: true }),
+      sepolia: buildEvmNetworkSpec({ chain: "arbitrum", network: "sepolia", profile: "arbitrum-sepolia", label: "Arbitrum Sepolia (testnet)", isMainnet: false }),
+    }),
+  }),
+  polygon: Object.freeze({
+    chain: "polygon",
+    label: "Polygon PoS",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "polygon", network: "mainnet", profile: "polygon", label: "Polygon PoS", isMainnet: true }),
+      amoy: buildEvmNetworkSpec({ chain: "polygon", network: "amoy", profile: "polygon-amoy", label: "Polygon Amoy (testnet)", isMainnet: false }),
+    }),
+  }),
+  bsc: Object.freeze({
+    chain: "bsc",
+    label: "BNB Smart Chain",
+    networks: nullProtoMap({
+      mainnet: buildEvmNetworkSpec({ chain: "bsc", network: "mainnet", profile: "bsc", label: "BNB Smart Chain", isMainnet: true }),
+      testnet: buildEvmNetworkSpec({ chain: "bsc", network: "testnet", profile: "bsc-testnet", label: "BSC Testnet", isMainnet: false }),
     }),
   }),
   sol: Object.freeze({
@@ -458,6 +567,35 @@ const LEGACY_STATUS_ALLOWED_TAG_SET = new Set([
   "expiration",
   "status",
   "nonce",
+]);
+
+const HANDOVER_CAP_STATUSES = Object.freeze(["open", "closed"]);
+const HANDOVER_CAP_REQUIRED_TAGS = Object.freeze([
+  "d",
+  "t",
+  "e",
+  "hpub",
+  "hv",
+  "status",
+  "expiration",
+]);
+const HANDOVER_CAP_ALLOWED_TAG_SET = new Set([
+  ...HANDOVER_CAP_REQUIRED_TAGS,
+  "nonce",
+]);
+const HANDOVER_CAP_BUILD_KEYS = new Set([
+  "privkeyHex",
+  "secret",
+  "d",
+  "offerId",
+  "hpub",
+  "status",
+  "expiration",
+  "expiresAt",
+  "expirySeconds",
+  "nowSec",
+  "now",
+  "powBits",
 ]);
 
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
@@ -739,10 +877,29 @@ function refPriceFromMarketRef(ref, opts = {}) {
   let decimals;
   if (asset === "USDT" || asset === "USDC") {
     quoteUsdR = { num: 1n, den: 1n };
-    decimals = 6;
+    if (Number.isInteger(opts.decimals) && opts.decimals >= 0 && opts.decimals <= 18) {
+      decimals = opts.decimals;
+    } else if (opts.assetSpec && Number.isInteger(opts.assetSpec.decimals) && opts.assetSpec.decimals >= 0 && opts.assetSpec.decimals <= 18) {
+      decimals = opts.assetSpec.decimals;
+    } else if (typeof opts.chain === "string" && opts.chain in CHAIN_SPECS) {
+      const cSpec = CHAIN_SPECS[opts.chain];
+      const netKey = typeof opts.network === "string" && opts.network in cSpec.networks ? opts.network : "mainnet";
+      const aSpec = cSpec.networks[netKey] && cSpec.networks[netKey].assets && cSpec.networks[netKey].assets[asset];
+      decimals = aSpec && Number.isInteger(aSpec.decimals) ? aSpec.decimals : 6;
+    } else {
+      decimals = 6;
+    }
   } else if (asset === "ETH") {
     quoteUsdR = numberToExactRational(ref.eth_usd);
     if (!quoteUsdR) return { ok: false, reason: "missing or invalid eth_usd" };
+    decimals = 18;
+  } else if (asset === "POL") {
+    quoteUsdR = numberToExactRational(opts.polUsd !== undefined ? opts.polUsd : ref.pol_usd);
+    if (!quoteUsdR) return { ok: false, reason: "missing or invalid pol_usd" };
+    decimals = 18;
+  } else if (asset === "BNB") {
+    quoteUsdR = numberToExactRational(opts.bnbUsd !== undefined ? opts.bnbUsd : ref.bnb_usd);
+    if (!quoteUsdR) return { ok: false, reason: "missing or invalid bnb_usd" };
     decimals = 18;
   } else if (asset === "SOL") {
     quoteUsdR = numberToExactRational(opts.solUsd !== undefined ? opts.solUsd : ref.sol_usd);
@@ -883,6 +1040,17 @@ function resolveOrderSpec(chain, network, asset, opts = {}) {
     };
   }
   const assetSpec = netSpec.assets[asset];
+  // New EVM mainnets (Base, Optimism, Arbitrum, Polygon, BSC) ALWAYS fail closed until contracts are deployed & pinned.
+  if (EVM_CHAINS_SET.has(chain) && chain !== "eth" && network === "mainnet") {
+    const requiredPin = assetSpec.isNative ? netSpec.pinnedContract : netSpec.pinnedErc20Contract;
+    if (typeof requiredPin !== "string" || requiredPin.length === 0) {
+      return {
+        ok: false,
+        code: "MAINNET_NOT_DEPLOYED",
+        why: `${netSpec.label} ${assetSpec.isNative ? "HTLC" : "ERC-20 HTLC"} is disabled (fail-closed: mainnet contract is not yet deployed and pinned).`,
+      };
+    }
+  }
   return { ok: true, chainSpec, netSpec, assetSpec, pinnedProgram };
 }
 
@@ -914,7 +1082,7 @@ function validateQuoteAddress(chain, network, asset, addr, opts = {}) {
   if (!specRes.ok) return { ok: false, code: specRes.code, why: specRes.why };
   const { netSpec, assetSpec, pinnedProgram } = specRes;
 
-  if (chain === "eth") {
+  if (EVM_CHAINS_SET.has(chain)) {
     const problem = ethAddressProblem(addr);
     if (problem) {
       return { ok: false, code: "INVALID_QUOTE_ADDR", why: `Invalid Ethereum address: ${problem}.` };
@@ -937,8 +1105,11 @@ function validateQuoteAddress(chain, network, asset, addr, opts = {}) {
         why: "maker_quote_addr must not equal the pinned ERC-20 HTLC contract.",
       };
     }
-    const reservedTokens = ETH_RESERVED_TOKEN_ADDRS[network] || [];
-    if (reservedTokens.includes(lower)) {
+    const reservedTokens = chain === "eth" ? ETH_RESERVED_TOKEN_ADDRS[network] || [] : [];
+    const netTokens = Object.values(netSpec.assets)
+      .map((a) => (typeof a.tokenAddress === "string" ? a.tokenAddress.toLowerCase() : null))
+      .filter(Boolean);
+    if (reservedTokens.includes(lower) || netTokens.includes(lower)) {
       return {
         ok: false,
         code: "ADDRESS_COLLISION",
@@ -1063,15 +1234,119 @@ function validateBtcAddress(val, network) {
 
 // ------------------------------------------------------------------ Invite Cross-Check
 
+const DECIMAL_STR_RE = /^(?:0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
+
+function eqAddr(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+function isValidDecimalString(s, maxPlaces) {
+  if (typeof s !== "string" || s.length === 0 || s.length > 64) return false;
+  const m = DECIMAL_STR_RE.exec(s);
+  if (!m) return false;
+  if (m[1] !== undefined && m[1].length > maxPlaces) return false;
+  return true;
+}
+
+/**
+ * Normalize parsed Ethereum invitation fields returned by `invitation.parseCode` into a unified
+ * v1 (native ETH, 18 decimals) or v2 (ERC-20 USDT/USDC, 6 decimals) descriptor.
+ * Always fails closed (`{ ok: false, code: "INVITE_MALFORMED", why }`) and never throws.
+ */
+function classifyEthInviteFields(f) {
+  const bad = (why) => ({ ok: false, code: "INVITE_MALFORMED", why });
+  if (!f || typeof f !== "object" || Array.isArray(f)) {
+    return bad("Parsed Ethereum invitation fields must be an object.");
+  }
+  if (typeof f.profile !== "string" || !(f.profile in PROFILE_TO_EVM_CHAIN_NET)) {
+    return bad("Parsed Ethereum invitation has missing or invalid profile.");
+  }
+  if (typeof f.contract !== "string" || f.contract.length === 0) {
+    return bad("Parsed Ethereum invitation is missing contract address.");
+  }
+  if (typeof f.bob_noid !== "string" || f.bob_noid.length === 0) {
+    return bad("Parsed Ethereum invitation is missing bob_noid.");
+  }
+  if (typeof f.bob_eth !== "string" || f.bob_eth.length === 0) {
+    return bad("Parsed Ethereum invitation is missing bob_eth.");
+  }
+  if (!isValidDecimalString(f.noid_amount, NOID_DECIMALS) || decimalToInt(f.noid_amount, NOID_DECIMALS) <= 0n) {
+    return bad("Parsed Ethereum invitation has missing, zero, or malformed noid_amount.");
+  }
+  if (f.contract_version !== "1" && f.contract_version !== "2" && f.contract_version !== 1 && f.contract_version !== 2) {
+    return bad("Parsed Ethereum invitation has invalid contract_version.");
+  }
+
+  const nativeAsset = nativeAssetOf(f.profile);
+  const isErc20 = Object.prototype.hasOwnProperty.call(f, "eth_asset") && f.eth_asset !== undefined && (f.eth_asset === "USDT" || f.eth_asset === "USDC");
+  if (isErc20) {
+    const decimals = erc20DecimalsOf(f.profile);
+    if (typeof f.token_amount !== "string" || !isValidDecimalString(f.token_amount, decimals) || decimalToInt(f.token_amount, decimals) <= 0n) {
+      return bad("Parsed v2 Ethereum ERC-20 invitation has missing, zero, or malformed token_amount.");
+    }
+    if (typeof f.eth_token !== "string" || f.eth_token.length === 0) {
+      return bad("Parsed v2 Ethereum ERC-20 invitation is missing eth_token.");
+    }
+    if (f.eth_amount !== undefined) {
+      return bad("Parsed v2 Ethereum ERC-20 invitation must not carry eth_amount.");
+    }
+    return {
+      ok: true,
+      v: 2,
+      asset: f.eth_asset,
+      decimals,
+      amountDec: f.token_amount,
+      token: f.eth_token,
+      isErc20: true,
+    };
+  }
+  if (Object.prototype.hasOwnProperty.call(f, "eth_asset") && f.eth_asset !== undefined && f.eth_asset !== nativeAsset) {
+    return bad(`Unsupported Ethereum invitation asset "${String(f.eth_asset)}".`);
+  }
+
+  if (typeof f.eth_amount !== "string" || !isValidDecimalString(f.eth_amount, 18) || decimalToInt(f.eth_amount, 18) <= 0n) {
+    return bad("Parsed v1 Ethereum invitation has missing, zero, or malformed eth_amount.");
+  }
+  if (f.token_amount !== undefined || f.eth_token !== undefined) {
+    return bad("Parsed v1 Ethereum invitation must not carry ERC-20 token fields.");
+  }
+  return {
+    ok: true,
+    v: 1,
+    asset: nativeAsset,
+    decimals: 18,
+    amountDec: f.eth_amount,
+    token: null,
+    isErc20: false,
+  };
+}
+
 function crossCheckOrderInvite(inviteCode, order, opts = {}) {
   if (typeof inviteCode !== "string") {
     return { ok: false, code: "INVALID_INVITE", why: "invite must be a no1dinv1: string." };
   }
+  if (!isPlainObject(order)) {
+    return { ok: false, code: "INVALID_ORDER", why: "order must be a plain object." };
+  }
+  const orderNoidRes = parsePositiveBigIntField(order.noid_micro, "order.noid_micro");
+  if (!orderNoidRes.ok) {
+    return { ok: false, code: "INVALID_ORDER", why: orderNoidRes.why };
+  }
+  const orderQuoteRes = parsePositiveBigIntField(order.quote_units, "order.quote_units");
+  if (!orderQuoteRes.ok) {
+    return { ok: false, code: "INVALID_ORDER", why: orderQuoteRes.why };
+  }
+  if (typeof order.maker_noid !== "string" || typeof order.maker_quote_addr !== "string") {
+    return { ok: false, code: "INVALID_ORDER", why: "order maker_noid and maker_quote_addr must be strings." };
+  }
+  const orderNoidMicro = orderNoidRes.value;
+  const orderQuoteUnits = orderQuoteRes.value;
+
   const trimmed = inviteCode.trim();
   if (trimmed !== inviteCode || !trimmed.startsWith("no1dinv1:")) {
     return { ok: false, code: "INVALID_INVITE", why: "invite tag must be a canonical no1dinv1: code." };
   }
-  // v1 ETH, v3 SOL, and v4 BTC invitations encode Bob's terms (Bob gives quote, gets NOID -> buy-noid).
+  // v1/v2 ETH, v3 SOL, and v4 BTC invitations encode Bob's terms (Bob gives quote, gets NOID -> buy-noid).
   if (order.side !== "buy-noid") {
     return {
       ok: false,
@@ -1080,40 +1355,81 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     };
   }
 
-  if (order.chain === "eth") {
-    if (order.asset !== "ETH") {
-      return {
-        ok: false,
-        code: "INVITE_ASSET_MISMATCH",
-        why: `v1 Ethereum invitation only supports ETH, not ${order.asset}.`,
-      };
-    }
+  if (EVM_CHAINS_SET.has(order.chain)) {
     const dec = invitation.parseCode(inviteCode);
     if (!dec.ok) return { ok: false, code: "INVALID_INVITE", why: `Invalid ETH invitation: ${dec.why}` };
     const f = dec.fields;
-    const invNet = f.profile === "production" ? "mainnet" : f.profile;
-    if (invNet !== order.network) {
+    const info = classifyEthInviteFields(f);
+    if (!info.ok) return { ok: false, code: info.code, why: info.why };
+    if (info.asset !== order.asset) {
+      return {
+        ok: false,
+        code: "INVITE_ASSET_MISMATCH",
+        why: `Ethereum invitation asset (${info.asset}) does not match order asset (${order.asset}).`,
+      };
+    }
+    const mapped = PROFILE_TO_EVM_CHAIN_NET[f.profile];
+    if (!mapped || mapped.chain !== order.chain || mapped.network !== order.network) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite network does not match order network." };
     }
-    const pin = PINNED_CONTRACT[f.profile];
-    if (typeof pin !== "string" || pin.toLowerCase() !== f.contract.toLowerCase()) {
-      return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
+    const specRes = resolveOrderSpec(order.chain, order.network, order.asset, opts);
+    if (!specRes.ok) return { ok: false, code: specRes.code, why: specRes.why };
+    const { netSpec, assetSpec } = specRes;
+    if (info.isErc20) {
+      if (typeof netSpec.pinnedErc20Contract === "string") {
+        if (!eqAddr(f.contract, netSpec.pinnedErc20Contract)) {
+          return {
+            ok: false,
+            code: "INVITE_UNPINNED",
+            why: "Invite does not use the pinned Ethereum ERC-20 HTLC contract.",
+          };
+        }
+      } else if (order.network === "mainnet" || order.chain === "eth") {
+        return {
+          ok: false,
+          code: "INVITE_UNPINNED",
+          why: "Invite does not use the pinned Ethereum ERC-20 HTLC contract.",
+        };
+      }
+      if (typeof assetSpec.tokenAddress === "string" && !eqAddr(info.token, assetSpec.tokenAddress)) {
+        return {
+          ok: false,
+          code: "INVITE_TOKEN_MISMATCH",
+          why: `Invite ERC-20 token address does not match pinned ${order.asset} token on ${order.network}.`,
+        };
+      }
+      if (order.network === "mainnet" && String(f.contract_version) !== "1") {
+        return {
+          ok: false,
+          code: "INVITE_MISMATCH",
+          why: "Mainnet ERC-20 invitation requires contract_version 1.",
+        };
+      }
+    } else {
+      const pin = netSpec.pinnedContract;
+      if (typeof pin === "string") {
+        if (!eqAddr(f.contract, pin)) {
+          return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
+        }
+      } else if (order.network === "mainnet" || order.chain === "eth") {
+        return { ok: false, code: "INVITE_UNPINNED", why: "Invite does not use the pinned Ethereum HTLC contract." };
+      }
     }
     if (Number(f.contract_version) !== order.contract_version) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
     }
     const invNoidMicro = decimalToInt(f.noid_amount, NOID_DECIMALS);
-    const invQuoteUnits = decimalToInt(f.eth_amount, 18);
-    if (invNoidMicro !== order.noid_micro) {
+    const invQuoteUnits = decimalToInt(info.amountDec, assetSpec.decimals);
+    if (invNoidMicro !== orderNoidMicro) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micro does not match order." };
     }
-    if (invQuoteUnits !== order.quote_units) {
+    if (invQuoteUnits !== orderQuoteUnits) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite quote_units does not match order." };
     }
     if (f.bob_noid !== order.maker_noid) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite bob_noid does not match order maker_noid." };
     }
-    if (f.bob_eth.toLowerCase() !== order.maker_quote_addr.toLowerCase()) {
+    if (!eqAddr(f.bob_eth, order.maker_quote_addr)) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite bob_eth does not match order maker_quote_addr." };
     }
     return { ok: true };
@@ -1136,10 +1452,10 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     if (inv.contract_version !== order.contract_version) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
     }
-    if (BigInt(inv.noid_micronoid) !== order.noid_micro) {
+    if (BigInt(inv.noid_micronoid) !== orderNoidMicro) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micronoid does not match order noid_micro." };
     }
-    if (BigInt(inv.sol_amount_units) !== order.quote_units) {
+    if (BigInt(inv.sol_amount_units) !== orderQuoteUnits) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite sol_amount_units does not match order quote_units." };
     }
     if (inv.bob_noid !== order.maker_noid) {
@@ -1171,10 +1487,10 @@ function crossCheckOrderInvite(inviteCode, order, opts = {}) {
     if (inv.contract_version !== order.contract_version) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite contract_version does not match order." };
     }
-    if (BigInt(inv.noid_micronoid) !== order.noid_micro) {
+    if (BigInt(inv.noid_micronoid) !== orderNoidMicro) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite noid_micronoid does not match order noid_micro." };
     }
-    if (BigInt(inv.btc_sats) !== order.quote_units) {
+    if (BigInt(inv.btc_sats) !== orderQuoteUnits) {
       return { ok: false, code: "INVITE_MISMATCH", why: "Invite btc_sats does not match order quote_units." };
     }
     if (inv.bob_noid !== order.maker_noid) {
@@ -1571,6 +1887,150 @@ async function buildOrderEventAsync(params, opts = {}) {
 }
 
 /**
+ * Check whether `hex` is a valid BIP-340 x-only secp256k1 public key (64 lower-case hex,
+ * 0 < x < p, and x^3 + 7 is a quadratic residue mod p).
+ */
+function isValidXOnlyPubkey(hex) {
+  if (!note.isHex64(hex)) return false;
+  return btcInv.validateCompressedPubkey("02" + hex, { requireCanonicalLowerHex: true }).ok === true;
+}
+
+function buildHandoverCapTemplate(params) {
+  if (!isPlainObject(params)) {
+    failErr(400, "Handover capability parameters must be a plain object.", "INVALID_PARAMS");
+  }
+  if (Object.getOwnPropertySymbols(params).length > 0) {
+    failErr(400, "Handover capability parameters must not contain symbol keys.", "UNKNOWN_KEY");
+  }
+  for (const k of Object.getOwnPropertyNames(params)) {
+    if (FORBIDDEN_PROTO_KEY_SET.has(k)) {
+      failErr(400, `Forbidden key "${k}".`, "PROTOTYPE_POLLUTION");
+    }
+    if (!HANDOVER_CAP_BUILD_KEYS.has(k)) {
+      failErr(400, `Unexpected handover capability parameter "${k}".`, "UNKNOWN_KEY");
+    }
+  }
+  const hasPriv = params.privkeyHex !== undefined && params.privkeyHex !== null;
+  const hasSec = params.secret !== undefined && params.secret !== null;
+  if (!hasPriv && !hasSec) {
+    failErr(400, "privkeyHex (or secret) is required.", "INVALID_KEY");
+  }
+  let secretBuf;
+  try {
+    secretBuf = note.secretBytes(hasPriv ? params.privkeyHex : params.secret);
+    if (hasPriv && hasSec) {
+      const otherBuf = note.secretBytes(params.secret);
+      try {
+        if (!crypto.timingSafeEqual(secretBuf, otherBuf)) {
+          failErr(400, "privkeyHex and secret do not match.", "INVALID_KEY");
+        }
+      } finally {
+        otherBuf.fill(0);
+      }
+    }
+  } catch (e) {
+    if (secretBuf) secretBuf.fill(0);
+    if (e instanceof OrderbookError) throw e;
+    failErr(400, "Invalid signing key for handover capability note.", "INVALID_KEY");
+  }
+
+  try {
+    const d = params.d;
+    if (typeof d !== "string" || !HEX32_RE.test(d)) {
+      failErr(400, "d must be 32 lower-case hex characters.", "INVALID_D");
+    }
+    const offerId = params.offerId;
+    if (!note.isHex64(offerId)) {
+      failErr(400, "offerId must be 64 lower-case hex characters.", "INVALID_OFFER_ID");
+    }
+    const hpub = params.hpub;
+    if (!isValidXOnlyPubkey(hpub)) {
+      failErr(400, "hpub must be a valid 64 lower-case hex x-only secp256k1 public key.", "INVALID_HPUB");
+    }
+    const status = params.status === undefined ? "open" : params.status;
+    if (typeof status !== "string" || !HANDOVER_CAP_STATUSES.includes(status)) {
+      failErr(400, 'status must be "open" or "closed".', "INVALID_STATUS");
+    }
+    const ts = resolveNow(params.nowSec !== undefined ? params.nowSec : params.now);
+    let exp;
+    if (params.expiration !== undefined) {
+      exp = params.expiration;
+    } else if (params.expiresAt !== undefined) {
+      exp = params.expiresAt;
+    } else if (params.expirySeconds !== undefined) {
+      if (!Number.isSafeInteger(params.expirySeconds) || params.expirySeconds <= 0 || params.expirySeconds > MAX_EXPIRY_S) {
+        failErr(400, `expirySeconds must be between 1 and ${MAX_EXPIRY_S}.`, "INVALID_EXPIRY");
+      }
+      exp = ts + params.expirySeconds;
+    } else {
+      exp = ts + MAX_EXPIRY_S;
+    }
+    if (!(Number.isSafeInteger(exp) && exp > ts && exp <= ts + MAX_EXPIRY_S)) {
+      failErr(400, `expiration must be in (nowSec, nowSec + ${MAX_EXPIRY_S}].`, "INVALID_EXPIRY");
+    }
+    const powBits = params.powBits === undefined ? HANDOVER_CAP_POW_BITS : params.powBits;
+    if (!Number.isInteger(powBits) || powBits < 0 || powBits > 40) {
+      failErr(400, "powBits must be an integer between 0 and 40.", "INVALID_POW");
+    }
+    const tags = [
+      ["d", d],
+      ["t", HANDOVER_CAP_TAG],
+      ["e", offerId],
+      ["hpub", hpub],
+      ["hv", HANDOVER_CAP_VERSION],
+      ["status", status],
+      ["expiration", String(exp)],
+    ];
+    return {
+      secretBuf,
+      pub: note.getPublicKey(secretBuf),
+      powBits,
+      template: { kind: HANDOVER_CAP_KIND, created_at: ts, tags, content: "" },
+    };
+  } catch (e) {
+    secretBuf.fill(0);
+    throw e;
+  }
+}
+
+/**
+ * Synchronously build, mine (NIP-13), and sign a companion handover capability note
+ * (`kind: 32872`, `t = "no1d-swap-handover-v1"`). Uses a dedicated addressable kind so it
+ * never collides with or overwrites the main `kind: 32871` offer event on NIP-33 relays.
+ */
+function buildHandoverCapEvent(params) {
+  const { secretBuf, pub, powBits, template } = buildHandoverCapTemplate(params);
+  try {
+    const mined = mine(template, pub, powBits, { maxIterations: 2 ** 26 });
+    const ev = note.finalizeEvent(mined, secretBuf);
+    if (Buffer.byteLength(JSON.stringify(ev), "utf8") > EVENT_MAX_BYTES) {
+      failErr(500, `Handover capability event exceeds ${EVENT_MAX_BYTES} bytes.`, "EVENT_TOO_LARGE");
+    }
+    return ev;
+  } finally {
+    secretBuf.fill(0);
+  }
+}
+
+/**
+ * Non-blocking async builder for a companion handover capability note (`kind: 32872`,
+ * `t = "no1d-swap-handover-v1"`, signed by the same offer pubkey and bound via `d` + `e`).
+ */
+async function buildHandoverCapEventAsync(params) {
+  const { secretBuf, pub, powBits, template } = buildHandoverCapTemplate(params);
+  try {
+    const mined = await mineAsync(template, pub, powBits, { maxIterations: 2 ** 26 });
+    const ev = note.finalizeEvent(mined, secretBuf);
+    if (Buffer.byteLength(JSON.stringify(ev), "utf8") > EVENT_MAX_BYTES) {
+      failErr(500, `Handover capability event exceeds ${EVENT_MAX_BYTES} bytes.`, "EVENT_TOO_LARGE");
+    }
+    return ev;
+  } finally {
+    secretBuf.fill(0);
+  }
+}
+
+/**
  * Build and sign a NIP-09 `kind: 5` deletion request for prior non-closed order events.
  */
 function buildOrderDeleteEvent({ secret, pub, d, ids = [], now, reason = "withdrawn" }) {
@@ -1958,16 +2418,19 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
 
   const opts = ctx.pinnedPrograms ? { pinnedPrograms: ctx.pinnedPrograms } : {};
 
-  // Attempt v1 Ethereum invite first, then v3 Solana invite, then v4 Bitcoin invite.
+  // Attempt v1/v2 EVM invite first, then v3 Solana invite, then v4 Bitcoin invite.
   const ethDec = invitation.parseCode(inviteCode);
   if (ethDec.ok) {
     const f = ethDec.fields;
-    const network = f.profile === "production" ? "mainnet" : f.profile;
-    // An invitation for USDT or USDC (v: 2) names the token; every other one is plain ETH. The board shows both: a swap card posts either.
-    const asset = typeof f.eth_asset === "string" && f.eth_asset ? f.eth_asset : "ETH";
-    const isErc20 = asset !== "ETH";
-    const kind = isErc20 ? "ERC-20" : "ETH";
-    const specRes = resolveOrderSpec("eth", network, asset, opts);
+    const mapped = typeof f.profile === "string" && f.profile in PROFILE_TO_EVM_CHAIN_NET ? PROFILE_TO_EVM_CHAIN_NET[f.profile] : null;
+    if (!mapped) return bad(`legacy invite profile ${String(f.profile)} is not supported`);
+    const { chain, network } = mapped;
+    // An invitation for USDT or USDC (v: 2) names the token; every other one is the profile's native asset (ETH/POL/BNB).
+    const native = nativeAssetOf(f.profile);
+    const asset = typeof f.eth_asset === "string" && f.eth_asset ? f.eth_asset : native;
+    const isErc20 = asset === "USDT" || asset === "USDC";
+    const kind = isErc20 ? "ERC-20" : asset;
+    const specRes = resolveOrderSpec(chain, network, asset, opts);
     if (!specRes.ok) return bad(specRes.why);
     const { netSpec, assetSpec } = specRes;
     const cv = Number(f.contract_version);
@@ -1993,7 +2456,7 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
     }
     const noidCheck = validateNoidAddress(f.bob_noid);
     if (!noidCheck.ok) return bad(noidCheck.why);
-    const quoteCheck = validateQuoteAddress("eth", network, asset, f.bob_eth, opts);
+    const quoteCheck = validateQuoteAddress(chain, network, asset, f.bob_eth, opts);
     if (!quoteCheck.ok) return bad(quoteCheck.why);
 
     const priceNum = quoteUnits * PRICE_SCALE_MICRO;
@@ -2007,7 +2470,7 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
         expiration: timing.exp,
         pow_bits: timing.powBits,
         side: "buy-noid",
-        chain: "eth",
+        chain,
         network,
         asset,
         asset_decimals: assetSpec.decimals,
@@ -2116,6 +2579,71 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
 }
 
 /**
+ * Fail-closed verifier and parser for companion handover capability notes
+ * (`kind: 32872`, `t = "no1d-swap-handover-v1"`). Never throws on untrusted input.
+ *
+ * @param {object} ev
+ * @param {{ now?: number|(()=>number), nowSec?: number, minPowBits?: number, clockSkewS?: number }} [opts]
+ * @returns {{ ok: true, cap: object } | { ok: false, reason: string }}
+ */
+function parseHandoverCapEvent(ev, opts = {}) {
+  const bad = (reason) => ({ ok: false, reason });
+  const envCheck = checkRawEventEnvelope(ev);
+  if (!envCheck.ok) return bad(envCheck.reason);
+  if (ev.kind !== HANDOVER_CAP_KIND) return bad(`unexpected kind ${ev.kind}`);
+  if (ev.content !== "") return bad("handover capability event content must be empty");
+
+  const collected = collectStrictTags(ev, HANDOVER_CAP_ALLOWED_TAG_SET);
+  if (!collected.ok) return bad(collected.reason);
+  const tags = collected.map;
+
+  for (const reqKey of HANDOVER_CAP_REQUIRED_TAGS) {
+    if (!(reqKey in tags)) return bad(`missing required tag "${reqKey}"`);
+  }
+  if (tags.t !== HANDOVER_CAP_TAG) return bad("wrong handover capability topic tag");
+  if (typeof tags.d !== "string" || !HEX32_RE.test(tags.d)) return bad("invalid d tag");
+  if (!note.isHex64(tags.e)) return bad("invalid e tag");
+  if (!isValidXOnlyPubkey(tags.hpub)) return bad("invalid hpub tag");
+  if (tags.hv !== HANDOVER_CAP_VERSION) return bad("unsupported handover version");
+  if (!HANDOVER_CAP_STATUSES.includes(tags.status)) return bad("invalid status tag");
+
+  let now;
+  try {
+    now = resolveNow(opts && opts.nowSec !== undefined ? opts.nowSec : opts && opts.now);
+  } catch (e) {
+    return bad(e.message);
+  }
+  const clockSkewS =
+    opts && typeof opts.clockSkewS === "number" && Number.isSafeInteger(opts.clockSkewS) && opts.clockSkewS >= 0
+      ? opts.clockSkewS
+      : DEFAULT_CLOCK_SKEW_S;
+  const minPowBits =
+    opts && typeof opts.minPowBits === "number" && Number.isInteger(opts.minPowBits) && opts.minPowBits >= 0
+      ? opts.minPowBits
+      : HANDOVER_CAP_POW_BITS;
+
+  const timing = validateEventTimingAndPow(ev, tags.expiration, { now, clockSkewS, minPowBits });
+  if (!timing.ok) return bad(timing.reason);
+
+  return {
+    ok: true,
+    cap: {
+      id: ev.id,
+      pubkey: ev.pubkey,
+      d: tags.d,
+      offerId: tags.e,
+      hpub: tags.hpub,
+      hv: 1,
+      status: tags.status,
+      created_at: ev.created_at,
+      expiration: timing.exp,
+      pow_bits: timing.powBits,
+      tag: HANDOVER_CAP_TAG,
+    },
+  };
+}
+
+/**
  * Dispatch a raw Nostr board event cleanly between `ORDERBOOK_TAG` (v2 two-sided) and
  * `LEGACY_BOARD_TAG` (v1 Bob offer), returning `{ ok: true, order }` or `{ ok: false, reason }`.
  */
@@ -2133,14 +2661,24 @@ function parseAnyBoardEvent(ev, ctx = {}) {
   return { ok: false, reason: `unsupported board topic "${String(topic).slice(0, 32)}"` };
 }
 
-/** Subscription filters for pulling orderbook + legacy + deletion events from relays. */
-function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, since } = {}) {
+/** Subscription filter for pulling companion handover capability notes (`kind: 32872`). */
+function orderbookCapFilter({ now, since } = {}) {
+  const ts = resolveNow(now);
+  const floor = Number.isSafeInteger(since) ? since : ts - MAX_EXPIRY_S - DEFAULT_CLOCK_SKEW_S;
+  return { kinds: [HANDOVER_CAP_KIND], "#t": [HANDOVER_CAP_TAG], since: floor };
+}
+
+/** Subscription filters for pulling orderbook + legacy + deletion (+ optional handover capability) events from relays. */
+function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, includeHandoverCaps = false, since } = {}) {
   const ts = resolveNow(now);
   const floor = Number.isSafeInteger(since) ? since : ts - MAX_EXPIRY_S - DEFAULT_CLOCK_SKEW_S;
   const topics = includeLegacy ? [ORDERBOOK_TAG, LEGACY_BOARD_TAG] : [ORDERBOOK_TAG];
   const filters = [{ kinds: [ORDERBOOK_KIND], "#t": topics, since: floor }];
   if (includeDeletions) {
     filters.push({ kinds: [DELETE_KIND], "#k": [String(ORDERBOOK_KIND)], since: floor });
+  }
+  if (includeHandoverCaps) {
+    filters.push(orderbookCapFilter({ now: ts, since: floor }));
   }
   return filters;
 }
@@ -2243,6 +2781,20 @@ function createOrderbook(opts = {}) {
     typeof opts.maxDeletions === "number" && Number.isInteger(opts.maxDeletions) && opts.maxDeletions > 0
       ? opts.maxDeletions
       : DEFAULT_MAX_DELETIONS;
+  const maxHandoverCaps =
+    typeof opts.maxHandoverCaps === "number" && Number.isInteger(opts.maxHandoverCaps) && opts.maxHandoverCaps > 0
+      ? opts.maxHandoverCaps
+      : HANDOVER_CAP_MAX_MAP;
+  const maxCapsPerPubkey =
+    typeof opts.maxCapsPerPubkey === "number" && Number.isInteger(opts.maxCapsPerPubkey) && opts.maxCapsPerPubkey > 0
+      ? opts.maxCapsPerPubkey
+      : Math.min(maxHandoverCaps, Math.max(maxSlotsPerPubkey * 2, 48));
+  const capMinPowBits =
+    typeof opts.capMinPowBits === "number" && Number.isInteger(opts.capMinPowBits) && opts.capMinPowBits >= 0
+      ? opts.capMinPowBits
+      : typeof opts.minPowBits === "number" && Number.isInteger(opts.minPowBits) && opts.minPowBits >= 0
+        ? Math.min(opts.minPowBits, HANDOVER_CAP_POW_BITS)
+        : HANDOVER_CAP_POW_BITS;
   const parseCtxBase = {
     clockSkewS,
     ...(opts.minPowBits !== undefined ? { minPowBits: opts.minPowBits } : {}),
@@ -2260,6 +2812,9 @@ function createOrderbook(opts = {}) {
   const aDeletions = new Map();
   // NIP-09 `e` deletions keyed by `${pubkey}:${eventId}` -> max del.created_at (same pubkey only).
   const eDeletions = new Map();
+  // Companion handover capability notes keyed by `${pubkey}:${d}:${offerId}` -> latest parsed cap.
+  const handoverCaps = new Map();
+  const pubkeyCapCounts = new Map();
 
   function setSlot(slotKey, order) {
     if (!slots.has(slotKey)) {
@@ -2276,6 +2831,53 @@ function createOrderbook(opts = {}) {
     if (n <= 0) pubkeySlotCounts.delete(existing.pubkey);
     else pubkeySlotCounts.set(existing.pubkey, n);
     return true;
+  }
+
+  function setCap(capKey, cap) {
+    if (!handoverCaps.has(capKey)) {
+      pubkeyCapCounts.set(cap.pubkey, (pubkeyCapCounts.get(cap.pubkey) || 0) + 1);
+    }
+    handoverCaps.set(capKey, cap);
+  }
+
+  function deleteCap(capKey) {
+    const existing = handoverCaps.get(capKey);
+    if (!existing) return false;
+    handoverCaps.delete(capKey);
+    const n = (pubkeyCapCounts.get(existing.pubkey) || 1) - 1;
+    if (n <= 0) pubkeyCapCounts.delete(existing.pubkey);
+    else pubkeyCapCounts.set(existing.pubkey, n);
+    return true;
+  }
+
+  function handoverForOrder(order, now) {
+    if (!order || order.status !== "open") return null;
+    const cap = handoverCaps.get(`${order.pubkey}:${order.d}:${order.id}`);
+    if (!cap || cap.status !== "open" || cap.expiration <= now) return null;
+    return { v: cap.hv, pub: cap.hpub };
+  }
+
+  function isCapBoundToLiveOrder(cap, now) {
+    if (!cap) return false;
+    const order = slots.get(`${cap.pubkey}:${cap.d}`);
+    return Boolean(
+      order &&
+      order.id === cap.offerId &&
+      order.status === "open" &&
+      order.expiration > now &&
+      !isOrderDeleted(order)
+    );
+  }
+
+  function evictOldestOrphanCap(now, restrictPubkey = null) {
+    for (const [k, existingCap] of handoverCaps.entries()) {
+      if (restrictPubkey !== null && existingCap.pubkey !== restrictPubkey) continue;
+      if (!isCapBoundToLiveOrder(existingCap, now)) {
+        deleteCap(k);
+        return true;
+      }
+    }
+    return false;
   }
 
   function isOrderDeleted(order) {
@@ -2318,6 +2920,19 @@ function createOrderbook(opts = {}) {
     for (const [key, delCreatedAt] of eDeletions.entries()) {
       if (delCreatedAt + MAX_EXPIRY_S + clockSkewS <= now) {
         eDeletions.delete(key);
+        pruned++;
+      }
+    }
+    for (const [key, cap] of handoverCaps.entries()) {
+      if (cap.status === "closed") {
+        if (cap.created_at + MAX_EXPIRY_S + clockSkewS <= now && cap.expiration <= now) {
+          deleteCap(key);
+          pruned++;
+        }
+        continue;
+      }
+      if (cap.expiration <= now) {
+        deleteCap(key);
         pruned++;
       }
     }
@@ -2412,6 +3027,65 @@ function createOrderbook(opts = {}) {
       };
     }
 
+    if (ev.kind === HANDOVER_CAP_KIND) {
+      const parsed = parseHandoverCapEvent(ev, { now, clockSkewS, minPowBits: capMinPowBits });
+      if (!parsed.ok) return { ok: false, reason: parsed.reason };
+      const cap = parsed.cap;
+      const capKey = `${cap.pubkey}:${cap.d}:${cap.offerId}`;
+      const existing = handoverCaps.get(capKey);
+
+      if (existing) {
+        if (isNewerAddressable(cap, existing)) {
+          setCap(capKey, cap);
+          return {
+            ok: true,
+            kind: HANDOVER_CAP_KIND,
+            action: "replaced",
+            id: cap.id,
+            status: cap.status,
+          };
+        }
+        return {
+          ok: true,
+          kind: HANDOVER_CAP_KIND,
+          action: "superseded",
+          id: cap.id,
+          status: cap.status,
+        };
+      }
+
+      const pubCount = pubkeyCapCounts.get(cap.pubkey) || 0;
+      if (handoverCaps.size >= maxHandoverCaps || pubCount >= maxCapsPerPubkey) {
+        prune(now);
+      }
+      const matchesLiveOrder = isCapBoundToLiveOrder(cap, now);
+      if (matchesLiveOrder) {
+        while ((pubkeyCapCounts.get(cap.pubkey) || 0) >= maxCapsPerPubkey) {
+          if (!evictOldestOrphanCap(now, cap.pubkey)) break;
+        }
+      }
+      const postPubCount = pubkeyCapCounts.get(cap.pubkey) || 0;
+      if (postPubCount >= maxCapsPerPubkey) {
+        return { ok: false, reason: "per-pubkey handover capability capacity reached" };
+      }
+      if (handoverCaps.size >= maxHandoverCaps && matchesLiveOrder) {
+        while (handoverCaps.size >= maxHandoverCaps) {
+          if (!evictOldestOrphanCap(now)) break;
+        }
+      }
+      if (handoverCaps.size >= maxHandoverCaps) {
+        return { ok: false, reason: "orderbook handover capability capacity reached" };
+      }
+      setCap(capKey, cap);
+      return {
+        ok: true,
+        kind: HANDOVER_CAP_KIND,
+        action: "inserted",
+        id: cap.id,
+        status: cap.status,
+      };
+    }
+
     return { ok: false, reason: `unsupported event kind ${String(ev.kind)}` };
   }
 
@@ -2495,6 +3169,7 @@ function createOrderbook(opts = {}) {
 
       const entry = {
         ...order,
+        handover: handoverForOrder(order, now),
         deviationBps,
         offMarket,
         stale,
@@ -2600,15 +3275,22 @@ function createOrderbook(opts = {}) {
     ingestMany,
     prune,
     snapshot,
-    getOrder: (pubkey, d) => slots.get(`${pubkey}:${d}`) || null,
+    getOrder: (pubkey, d, nowArg) => {
+      const order = slots.get(`${pubkey}:${d}`) || null;
+      if (!order) return null;
+      const now = resolveNow(nowArg, clockFn);
+      return { ...order, handover: handoverForOrder(order, now) };
+    },
     stats: () => ({
       slots: slots.size,
       aDeletions: aDeletions.size,
       eDeletions: eDeletions.size,
+      handoverCaps: handoverCaps.size,
       maxOpenPerPubkey,
       maxSlots,
       maxSlotsPerPubkey,
       maxDeletions,
+      maxHandoverCaps,
     }),
   };
 }
@@ -2658,11 +3340,14 @@ function digestOrder(c) {
 
 function issuerWarningFor(chain, asset) {
   if (chain === "sol") return solInv.issuerFreezeWarning(asset);
-  if (chain === "eth" && asset === "USDT") {
-    return "USDT on Ethereum is issued by Tether, which retains blacklist/freeze authority over token balances.";
+  if (chain === "bsc" && (asset === "USDT" || asset === "USDC")) {
+    return `${asset} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.`;
   }
-  if (chain === "eth" && asset === "USDC") {
-    return "USDC on Ethereum is issued by Circle, which retains blacklist/freeze authority over token balances.";
+  if (EVM_CHAINS_SET.has(chain) && asset === "USDT") {
+    return `USDT on ${CHAIN_SPECS[chain].label} is issued by Tether, which retains blacklist/freeze authority over token balances.`;
+  }
+  if (EVM_CHAINS_SET.has(chain) && asset === "USDC") {
+    return `USDC on ${CHAIN_SPECS[chain].label} is issued by Circle, which retains blacklist/freeze authority over token balances.`;
   }
   return null;
 }
@@ -3249,6 +3934,11 @@ module.exports = {
   ORDERBOOK_KIND,
   ORDERBOOK_TAG,
   LEGACY_BOARD_TAG,
+  HANDOVER_CAP_KIND,
+  HANDOVER_CAP_TAG,
+  HANDOVER_CAP_VERSION,
+  HANDOVER_CAP_POW_BITS,
+  HANDOVER_CAP_MAX_MAP,
   DELETE_KIND,
   MIN_POW_BITS,
   LEGACY_MIN_POW_BITS,
@@ -3289,16 +3979,22 @@ module.exports = {
   validateQuoteAddress,
   validateBtcPubkey,
   validateBtcAddress,
+  classifyEthInviteFields,
+  crossCheckOrderInvite,
   validateOrderTerms,
 
   // Event codec
   newOrderId,
   buildOrderEvent,
   buildOrderEventAsync,
+  buildHandoverCapEvent,
+  buildHandoverCapEventAsync,
   buildOrderDeleteEvent,
   parseOrderEvent,
   parseLegacyOfferEvent,
+  parseHandoverCapEvent,
   parseAnyBoardEvent,
+  orderbookCapFilter,
   orderbookFilters,
 
   // Aggregator

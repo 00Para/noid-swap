@@ -14,22 +14,46 @@ const read = (...p) => fs.readFileSync(path.join(ROOT, ...p), "utf8");
 function rustProfile(text, name) {
   const m = new RegExp(`pub const ${name}: Gates = Gates \\{([\\s\\S]*?)\\n\\};`).exec(text);
   assert.ok(m, `${name} block found in params.rs`);
-  const o = {};
+  const spread = /\.\.([A-Z0-9_]+)\s*$/m.exec(m[1]);
+  const o = spread ? { ...rustProfile(text, spread[1]) } : {};
   for (const f of m[1].matchAll(/^\s*([a-z_0-9]+):\s*([0-9_]+),/gm)) o[f[1]] = Number(f[2].replace(/_/g, ""));
   return o;
 }
 
-test("the profile copies equal swap-cli/src/params.rs (the drift test): tau_fast, d_offset, b_final, w_a, finality and b_post = epoch + fee + final + safety", () => {
+const ALL_PROFILES = [
+  ["production", "PRODUCTION"],
+  ["sepolia", "SEPOLIA"],
+  ["rehearsal", "REHEARSAL"],
+  ["base", "BASE"],
+  ["base-sepolia", "BASE_SEPOLIA"],
+  ["optimism", "OPTIMISM"],
+  ["optimism-sepolia", "OPTIMISM_SEPOLIA"],
+  ["arbitrum", "ARBITRUM"],
+  ["arbitrum-sepolia", "ARBITRUM_SEPOLIA"],
+  ["polygon", "POLYGON"],
+  ["polygon-amoy", "POLYGON_AMOY"],
+  ["bsc", "BSC"],
+  ["bsc-testnet", "BSC_TESTNET"],
+];
+
+test("the profile copies equal swap-cli/src/params.rs across all 13 profiles (the drift test): tau_fast, d_offset, b_final, w_a, m_a, finality and b_post = epoch + fee + final + safety", () => {
   const params = read("swap-cli", "src", "params.rs");
-  for (const [name, rs] of [["production", "PRODUCTION"], ["sepolia", "SEPOLIA"], ["rehearsal", "REHEARSAL"]]) {
+  assert.equal(Object.keys(L.PROFILES).length, ALL_PROFILES.length);
+  assert.equal(Object.keys(VM.PROFILES).length, ALL_PROFILES.length);
+  for (const [name, rs] of ALL_PROFILES) {
     const r = rustProfile(params, rs);
     const c = L.PROFILES[name];
+    assert.ok(c, `launchfacts.PROFILES has ${name}`);
     assert.equal(c.tau_fast_s, r.tau_fast_s, `${name} tau_fast_s`);
     assert.equal(c.d_offset, r.d_offset, `${name} d_offset`);
     assert.equal(c.b_final, r.b_final, `${name} b_final`);
     assert.equal(c.w_a_s, r.w_a_s, `${name} w_a_s`);
     assert.equal(c.eth_finality_s, name === "rehearsal" ? 1140 : r.eth_finality_s, `${name} eth_finality_s`);
     assert.equal(c.b_post, r.b_epoch_budget + r.b_fee + r.b_final + r.b_safety, `${name} b_post`);
+    const v = VM.PROFILES[name];
+    assert.ok(v, `viewmodel.PROFILES has ${name}`);
+    assert.equal(v.w_a_s, r.w_a_s, `${name} viewmodel w_a_s`);
+    assert.equal(v.m_a_s, r.m_a_s, `${name} viewmodel m_a_s`);
   }
   // the nominal block time and the hc_lead default
   assert.match(params, /pub const TAU_NOM_S: u64 = 30;/);
@@ -38,8 +62,8 @@ test("the profile copies equal swap-cli/src/params.rs (the drift test): tau_fast
   for (const p of Object.values(L.PROFILES)) assert.equal(p.hc_lead, runsettings.DEFAULTS.hc_lead);
 });
 
-test("the profile copies agree with the profiles of lib/viewmodel.js (w_a_s); viewmodel.js is not touched", () => {
-  for (const name of ["production", "sepolia", "rehearsal"]) assert.equal(L.PROFILES[name].w_a_s, VM.PROFILES[name].w_a_s, name);
+test("the profile copies agree with the profiles of lib/viewmodel.js (w_a_s) across all 13 profiles", () => {
+  for (const [name] of ALL_PROFILES) assert.equal(L.PROFILES[name].w_a_s, VM.PROFILES[name].w_a_s, name);
 });
 
 test("the gas ceilings equal the constants of eth/scripts/live.js; the sweep ceiling is its SWEEP_GAS_CAP and the sweep figure is the gas limit it signs for a plain transfer (estimate 21,001 plus 20 %)", () => {

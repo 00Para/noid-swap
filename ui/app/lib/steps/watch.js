@@ -25,6 +25,7 @@ const fs = require("fs");
 const path = require("path");
 const C = require("./common");
 const { tick: realTick } = require("./tick");
+const { MAINNET_PROFILES } = require("../swapform");
 
 // [regex, most characters] of each part of the loop line, in the helper's order
 const PARTS = [
@@ -127,7 +128,7 @@ class Watch {
       ack = [];
     }
     try {
-      if (role !== "bob" || !ctx.settings || ctx.settings.profile !== "production" || !this.lockEverSent) return { readOnly: false, ack };
+      if (role !== "bob" || !ctx.settings || !MAINNET_PROFILES.has(ctx.settings.profile) || !this.lockEverSent) return { readOnly: false, ack };
       let phase = null;
       let pending = this.lastIntent.get(role) === true;
       const text = C.readTextCapped(path.join(ctx.runDir, `last-tick-${role}.json`), 64 * 1024 * 1024);

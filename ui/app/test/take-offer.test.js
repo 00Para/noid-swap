@@ -39,7 +39,7 @@ test("Take this offer: the Offers screen closes, New swap opens with the poster'
   assert.equal(ob.hidden, false);
   const take = ob.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-offer");
   assert.equal(take.length, 1, "one open offer with an invitation: one button");
-  assert.equal(textOf(take[0]).trim(), "Take this offer");
+  assert.equal(textOf(take[0]).trim(), "Sell 20000 NOID → Get 1 ETH");
   assert.match(textOf(ob).replace(/\s+/g, " "), /These people want NOID\. If you take one, you sell your NOID and get their coin\./, "the poster wants NOID, so the taker sells it: said above the rows");
   await take[0].click();
   await p.flush();

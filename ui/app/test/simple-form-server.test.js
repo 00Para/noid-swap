@@ -48,7 +48,17 @@ test("/api/program: the form's profiles carry the contract the program pins, or 
     let r = await api("GET", "/api/program");
     assert.equal(r.body.form.profiles.sepolia.contract, PIN);
     assert.equal(r.body.form.profiles.rehearsal.contract, null);
-    assert.deepEqual(Object.keys(r.body.form.profiles), ["sepolia", "rehearsal", "production"]);
+    assert.deepEqual(Object.keys(r.body.form.profiles), [
+      "sepolia", "rehearsal", "production",
+      "base", "base-sepolia",
+      "optimism", "optimism-sepolia",
+      "arbitrum", "arbitrum-sepolia",
+      "polygon", "polygon-amoy",
+      "bsc", "bsc-testnet",
+    ]);
+    for (const p of ["base", "optimism", "arbitrum", "polygon", "bsc"]) {
+      assert.equal(r.body.form.profiles[p].contract, "0xa37960E5Fc51A90CA397c5221BFB7422EBC77733", `${p} mainnet deployment pin`);
+    }
     assert.equal(r.body.form.profiles.production.contract, "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70", "the mainnet deployment of the committed artifact");
     assert.equal(r.body.form.profiles.production.chain, 1);
     assert.equal(r.body.form.profiles.production.max_noid, 20000);

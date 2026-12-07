@@ -2,7 +2,7 @@
 
 The shell of the desktop program (piece 4, step 4.7). It runs the console server in its main process, shows it in one hardened
 window, keeps the machine awake while coins are in a contract, comes back after a crash, and starts at login while a swap is
-active. This version works on the test networks and, within fixed limits per swap (1 ETH and 20,000 NOID), on Ethereum mainnet, where the coins are real.
+active. Version `0.5.0` supports test networks and **7 live mainnet networks** within fixed per-swap caps: **Ethereum L1**, **Base**, **Optimism**, **Arbitrum One**, **Polygon PoS**, **BNB Smart Chain** (native `ETH`/`POL`/`BNB` and allowlisted `USDT`/`USDC`), and **Solana** (`SOL` and SPL `USDC`). No external third-party audit has been performed; use small amounts within the early mainnet caps.
 
 All logic lives in plain modules under `lib/` that take the Electron module (or the parts they need) as an argument and are tested
 with `node --test` against a fake `electron` (`test/fake-electron.js`). **Only `main.js` and `preload-secret.js` may
@@ -326,6 +326,30 @@ printf '%s' "no1d-swap/v1/swap-passphrase/$RUN_ID" | openssl dgst -sha256 -mac H
 Two limits of that form: it puts the install secret in `openssl`'s argument list, which other programs of the same machine can read while it
 runs, and it gives a wrong passphrase for an imported folder (one with `passphrase.sealed`). Use it only to check the advised way.
 
+### Solana swaps, managed Parano1d swap-wallets, `.no1dbackup` parity & offer keys (0.5.0)
+
+In `0.5.0`, Solana swaps gain full parity with EVM swaps in the desktop program:
+
+- **Unified `Your swaps` & Deposit UX:** EVM and Solana swaps share `Your swaps` with chain filters, inline SVG deposit QR codes (rendered locally with zero network requests), live finality progress, and desktop milestone alerts.
+- **Solana Autopilot, Deposit Calculator & Managed Parano1d Swap-Wallet:** exact deposit-plan calculation (principal + rent + network fees), background dual-RPC watcher and terms-bound autopilot, plus managed per-swap Parano1d wallets (`fund`, `refund`, `sweep`) so Alice and Bob never expose their main NOID wallet.
+- **One-click encrypted Nostr `kind 32872` handover:** encrypted offer-to-swap bundle handover over Nostr relays (`kind 32872`) with Solana bundle digest verification and domain-locked Ed25519 signatures.
+- **Encrypted `.no1dbackup` parity:** `.no1dbackup` archives now seal Solana swaps, managed Parano1d swap-wallet sidecars, and posted Solana offers alongside EVM runs. Keep your paper recovery code separate from every `.no1dbackup` file.
+
+For offline recovery without the desktop app, derive the passphrase for a Solana swap or offer key (for a posted offer, `<swap name>` is `offer-<first 12 hex of offer id>`):
+
+```sh
+export SWAP_PASSPHRASE="$(node "$REPO/desktop/tools/recovery.js" sol-passphrase <swap name>)"
+# type the recovery code, then Enter and Ctrl+D
+```
+
+To dry-run or broadcast a sweep of SOL or allowlisted SPL tokens (`usdc`) out of a swap file or standalone offer `sol-key.json` without the desktop app (raw key bytes go over stdin pipe only, never to disk or argv):
+
+```sh
+"$SWAP_CLI" sol solkey emit --swap /path/to/sol-key-or-swap.json --passphrase-env SWAP_PASSPHRASE \
+  | node "$REPO/sol/scripts/live.js" sweep --key-stdin --to <dest-pubkey> --asset sol \
+      --cluster mainnet-beta --rpc https://api.mainnet-beta.solana.com --rpc-2 https://solana-rpc.publicnode.com [--send]
+```
+
 ## Save a copy and open an invitation (2026-11-19)
 
 Two dialogs of the program object (`lib/program.js`), used by the console's routes `/api/bundle/save`, `/api/invitation/save` and
@@ -461,4 +485,12 @@ Closing the window while a swap is active hides it to the tray on purpose (the q
 
 - Opening a backup on an installation that already has swaps under another recovery code (finished ones count too) is refused with words that name no impossible step: restore in a fresh user account on this computer, on another computer, or with the recovery tool (`lib/vault.js`, `secret/secret.js`; F-15).
 - The Help paragraph "If a swap cannot end" names Ethereum mainnet beside Sepolia for the check before `intent --cancel` (F-27).
+
+## Multi-EVM & `v0.5.0` packaging verification
+
+- `scripts/codehash-check.js` requires all four compiled EVM HTLC artifacts (`HTLC`, `HTLCPoseidonV2`, `HTLCPoseidonERC20`, and `HTLCPoseidonERC20V2`) and verifies every `deployedBytecode` hash against `swap-cli/src/params.rs` and its pinned constants (`HTLCPoseidonV2` `0xf510d2a3…43ff3`, `HTLCPoseidonERC20` `0xb9237752…dd624`, `HTLCPoseidonERC20V2` `0x3d9a5ca2…36fb3`).
+- `scripts/stage.js` packages `eth/scripts/evm-chains.js` and `HTLCPoseidonERC20V2.json` alongside `HTLCPoseidonV2.json` and `HTLCPoseidonERC20.json`.
+- `lib/nodecheck.js` monitors all configured EVM mainnet profiles (`production`, `base`, `optimism`, `arbitrum`, `polygon`, `bsc`) lazily when mainnet runs or fee checks are active, plus Solana dual-RPC health.
+- No external third-party audit has been conducted on the contracts, `swap-cli`, or the Electron shell; all reviews in this repository are internal.
+
 

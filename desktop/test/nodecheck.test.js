@@ -1,7 +1,21 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createNodeCheck, isLoopback, CHECKPOINT } = require("../lib/nodecheck");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {
+  createNodeCheck,
+  isLoopback,
+  isSafeRpcUrl,
+  activeMainnetProfiles,
+  CHECKPOINT,
+  MAINNET_WANTED_MS,
+  SOL_MAINNET_GENESIS,
+  SOL_DEVNET_GENESIS,
+  SOL_DEFAULT_RPCS,
+  detectActiveSolanaSwap,
+} = require("../lib/nodecheck");
 
 const NOW = 1_800_000_000_000;
 const NOW_S = NOW / 1000;
@@ -199,11 +213,11 @@ test("overlapping checks share one run", async () => {
   assert.equal(n, 1);
 });
 
-test("mainnet opening (2026-11-20): production is chain 1 in the node check, and the version is 0.4.0", () => {
+test("mainnet opening (2026-11-20): production is chain 1 in the node check, and the version is 0.5.0", () => {
   const nc = require("../lib/nodecheck");
   assert.equal(nc.CHAIN_IDS.production, 1);
   assert.equal(nc.CHAIN_IDS.sepolia, 11155111);
-  assert.equal(require("../package.json").version, "0.4.0");
+  assert.equal(require("../package.json").version, "0.5.0");
 });
 
 // ---------------------------------------------------------------- the base fee (launch spec 5.1)
@@ -281,4 +295,618 @@ test("the status never carries an endpoint address or a key", async () => {
   const c = make({ handlers: { [NOID]: goodNoid(), [ETH1]: withFee("0x64"), [ETH2]: withFee("0x64") } });
   const text = JSON.stringify(await c.checkOnce());
   assert.ok(!text.includes("example.invalid") && !text.includes("secret-api-key"));
+});
+
+// ---------------------------------------------------------------- Solana RPC health check
+
+const SOL1 = "https://sol-one.example.invalid/v2/secret-sol-key-1?api-key=SOLSECRET1";
+const SOL2 = "https://sol-two.example.invalid/v2/secret-sol-key-2?token=SOLSECRET2";
+const SOL_LOCAL = "http://127.0.0.1:8899";
+const SOL_LOCAL_GENESIS = "Loca1Net11111111111111111111111111111111111";
+const ISO_NOW = new Date(NOW).toISOString();
+
+const goodSol = (genesis = SOL_MAINNET_GENESIS, slot = 310_000_000) => ({
+  getGenesisHash: genesis,
+  getSlot: slot,
+});
+
+test("Solana health check: off by default when unconfigured and no active Solana swaps exist", async () => {
+  const log = [];
+  const c = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [ETH2]: goodEth() }, log),
+    now: () => NOW,
+    settings: baseSettings,
+    checkpoint: null,
+    autoStart: false,
+  });
+  assert.deepEqual(c.status().solana, { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null });
+  const s = await c.checkOnce();
+  assert.deepEqual(s.solana, { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null });
+  assert.equal(log.some((l) => l.method === "getGenesisHash" || l.method === "getSlot"), false);
+});
+
+test("Solana health check: ok on mainnet dual-RPC, devnet, and loopback rehearsal", async () => {
+  // Mainnet dual-RPC: conservative minimum slot, rpc_count 2, ISO checked_at
+  const log = [];
+  const mainCheck = createNodeCheck({
+    post: fakePost({
+      [NOID]: goodNoid(),
+      [ETH1]: goodEth(),
+      [SOL1]: goodSol(SOL_MAINNET_GENESIS, 320_000_015),
+      [SOL2]: goodSol(SOL_MAINNET_GENESIS, 320_000_010),
+    }, log),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1, rpc2: SOL2 } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sMain = await mainCheck.checkOnce();
+  assert.deepEqual(sMain.solana, {
+    state: "ok",
+    cluster: "mainnet",
+    slot: 320_000_010,
+    rpc_count: 2,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+  // Read-only methods only
+  const solCalls = log.filter((l) => l.url === SOL1 || l.url === SOL2);
+  assert.equal(solCalls.length, 4);
+  for (const call of solCalls) assert.ok(call.method === "getGenesisHash" || call.method === "getSlot");
+
+  // Devnet single-RPC via flat settings key
+  const devCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_DEVNET_GENESIS, 987654) }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), sol_rpc: SOL1 }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sDev = await devCheck.checkOnce();
+  assert.deepEqual(sDev.solana, {
+    state: "ok",
+    cluster: "devnet",
+    slot: 987654,
+    rpc_count: 1,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+
+  // Loopback rehearsal with custom genesis hash
+  const rehCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL_LOCAL]: goodSol(SOL_LOCAL_GENESIS, 42) }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rehearsal: { rpc: SOL_LOCAL } } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sReh = await rehCheck.checkOnce();
+  assert.deepEqual(sReh.solana, {
+    state: "ok",
+    cluster: "rehearsal",
+    slot: 42,
+    rpc_count: 1,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+});
+
+test("Solana health check: down states, cluster mismatch, disagreement, URL safety, and zero secret leakage", async () => {
+  assert.equal(isSafeRpcUrl("https://api.mainnet-beta.solana.com"), true);
+  assert.equal(isSafeRpcUrl("http://127.0.0.1:8899"), true);
+  assert.equal(isSafeRpcUrl("http://[::1]:8899"), true);
+  assert.equal(isSafeRpcUrl("http://localhost:8899"), false);
+  assert.equal(isSafeRpcUrl("http://remote.example:8899"), false);
+  assert.equal(isSafeRpcUrl("file:///etc/passwd"), false);
+
+  // 1. Unreachable / raw error with credentials is scrubbed completely
+  const secretErr = Object.assign(new Error(`connect failed https://user:pw99@${SOL1}`), { kind: "transport" });
+  const downCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: { getGenesisHash: secretErr } }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1 } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sDown = await downCheck.checkOnce();
+  assert.equal(sDown.solana.state, "down");
+  assert.equal(sDown.solana.slot, null);
+  assert.equal(sDown.solana.rpc_count, 1);
+  assert.equal(sDown.solana.checked_at, ISO_NOW);
+  assert.equal(sDown.solana.why, "Solana RPC unreachable");
+  const serialized = JSON.stringify(sDown);
+  for (const leak of ["sol-one", "secret-sol-key", "SOLSECRET1", "pw99", "user:", "http", "failed"]) {
+    assert.ok(!serialized.includes(leak), `status must not leak ${leak}`);
+  }
+
+  // 2. Dual-RPC cluster disagreement fails closed
+  const splitCheck = createNodeCheck({
+    post: fakePost({
+      [NOID]: goodNoid(),
+      [ETH1]: goodEth(),
+      [SOL1]: goodSol(SOL_MAINNET_GENESIS, 100),
+      [SOL2]: goodSol(SOL_DEVNET_GENESIS, 100),
+    }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1, rpc2: SOL2 } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sSplit = await splitCheck.checkOnce();
+  assert.equal(sSplit.solana.state, "down");
+  assert.equal(sSplit.solana.cluster, null);
+  assert.equal(sSplit.solana.slot, null);
+  assert.match(sSplit.solana.why, /disagree/i);
+
+  // 3. Expected mainnet cluster receiving devnet genesis fails closed
+  const wrongClusterCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_DEVNET_GENESIS, 55) }),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: SOL1, cluster: "mainnet" } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sWrong = await wrongClusterCheck.checkOnce();
+  assert.equal(sWrong.solana.state, "down");
+  assert.match(sWrong.solana.why, /mismatch/i);
+
+  // 4. Plain HTTP remote URL rejected BEFORE calling post()
+  const badLog = [];
+  const unsafeUrl = "http://remote-sol.example.invalid:8899/secret-path";
+  const unsafeCheck = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [unsafeUrl]: goodSol() }, badLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: unsafeUrl } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sUnsafe = await unsafeCheck.checkOnce();
+  assert.equal(sUnsafe.solana.state, "down");
+  assert.equal(sUnsafe.solana.rpc_count, 0);
+  assert.equal(badLog.some((l) => l.url === unsafeUrl), false, "unsafe plain HTTP remote RPC must never be called");
+  assert.ok(!JSON.stringify(sUnsafe).includes("remote-sol") && !JSON.stringify(sUnsafe).includes("secret-path"));
+});
+
+test("Solana health check: active sol/ swap triggers default cluster check; terminal swaps stay off", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-nc-sol-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Terminal swap only -> stays off, 0 Solana RPC requests
+  fs.writeFileSync(
+    path.join(dir, "done1.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "settled", public: { sol: { profile: "sol-devnet" } } }),
+  );
+  assert.equal(detectActiveSolanaSwap(dir).active, false);
+  const offLog = [];
+  const cOff = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth() }, offLog),
+    now: () => NOW,
+    settings: baseSettings,
+    solDir: dir,
+    checkpoint: null,
+    autoStart: false,
+  });
+  assert.equal((await cOff.checkOnce()).solana.state, "off");
+  assert.equal(offLog.some((l) => l.method === "getGenesisHash"), false);
+
+  // Active devnet swap -> checks default devnet RPC cleanly
+  fs.writeFileSync(
+    path.join(dir, "live1.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "sol_locked", public: { sol: { profile: "sol-devnet" } } }),
+  );
+  assert.deepEqual(detectActiveSolanaSwap(dir), { active: true, cluster: "devnet", profile: "sol-devnet" });
+  const cLive = createNodeCheck({
+    post: fakePost({
+      [NOID]: goodNoid(),
+      [ETH1]: goodEth(),
+      [SOL_DEFAULT_RPCS.devnet[0]]: goodSol(SOL_DEVNET_GENESIS, 1234567),
+    }),
+    now: () => NOW,
+    settings: baseSettings,
+    solDir: dir,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sLive = await cLive.checkOnce();
+  assert.deepEqual(sLive.solana, {
+    state: "ok",
+    cluster: "devnet",
+    slot: 1234567,
+    rpc_count: 1,
+    checked_at: ISO_NOW,
+    why: null,
+  });
+});
+
+test("Solana health check [M-3]: rejects credentialed URLs before post, refuses symlinked solDir, preserves L4 mainnet privacy, and never crosses clusters", async (t) => {
+  // 1. Credentialed RPC URLs rejected by isSafeRpcUrl and never passed to post()
+  assert.equal(isSafeRpcUrl("https://user:pass@sol.example.invalid"), false);
+  assert.equal(isSafeRpcUrl("https://user@sol.example.invalid"), false);
+  assert.equal(isSafeRpcUrl("https://:pass@sol.example.invalid"), false);
+  assert.equal(isSafeRpcUrl("http://user:pass@127.0.0.1:8899"), false);
+
+  const credLog = [];
+  const credUrl = "https://soluser:solpass@cred-sol.example.invalid/rpc";
+  const cCred = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [credUrl]: goodSol() }, credLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { rpc: credUrl } }),
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sCred = await cCred.checkOnce();
+  assert.equal(sCred.solana.state, "down");
+  assert.equal(sCred.solana.rpc_count, 0);
+  assert.equal(credLog.some((l) => l.url === credUrl || l.method === "getGenesisHash"), false, "credentialed URL must never be called");
+  const credJson = JSON.stringify(sCred);
+  for (const leak of ["soluser", "solpass", "cred-sol"]) {
+    assert.ok(!credJson.includes(leak), `status must not leak ${leak}`);
+  }
+
+  // 2. Symlinked solDir refused by detectActiveSolanaSwap and createNodeCheck
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-nc-sol-sym-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realSolDir = path.join(root, "real-sol");
+  const linkSolDir = path.join(root, "link-sol");
+  fs.mkdirSync(realSolDir);
+  fs.writeFileSync(
+    path.join(realSolDir, "live-main.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "sol_locked", public: { sol: { profile: "sol-mainnet" } } }),
+  );
+  fs.symlinkSync(realSolDir, linkSolDir, "dir");
+
+  assert.deepEqual(detectActiveSolanaSwap(linkSolDir), { active: false, cluster: null, profile: null });
+  const symLog = [];
+  const cSym = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL_DEFAULT_RPCS.mainnet[0]]: goodSol(SOL_MAINNET_GENESIS, 100) }, symLog),
+    now: () => NOW,
+    settings: baseSettings,
+    solDir: linkSolDir,
+    mainnetWanted: () => false,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sSym = await cSym.checkOnce();
+  assert.equal(sSym.solana.state, "off");
+  assert.equal(symLog.some((l) => l.method === "getGenesisHash"), false, "symlinked solDir must not trigger Solana RPC calls");
+
+  // 3. Profile-keyed settings.solana.mainnet NOT polled when useMainnet === false and no active mainnet Solana swap exists
+  const privLog = [];
+  const cPriv = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_MAINNET_GENESIS, 400_000_000) }, privLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { mainnet: { rpc: SOL1 } } }),
+    mainnetWanted: () => false,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sPriv = await cPriv.checkOnce();
+  assert.equal(sPriv.solana.state, "off");
+  assert.equal(privLog.some((l) => l.url === SOL1 || l.method === "getGenesisHash"), false, "mainnet profile must stay idle when useMainnet is false");
+
+  // And when useMainnet === true, settings.solana.mainnet IS polled
+  const mainWantedLog = [];
+  const cMainWanted = createNodeCheck({
+    post: fakePost({ [NOID]: goodNoid(), [ETH1]: goodEth(), [SOL1]: goodSol(SOL_MAINNET_GENESIS, 400_000_000) }, mainWantedLog),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { mainnet: { rpc: SOL1 } } }),
+    mainnetWanted: () => true,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sMainWanted = await cMainWanted.checkOnce();
+  assert.equal(sMainWanted.solana.state, "ok");
+  assert.equal(sMainWanted.solana.cluster, "mainnet");
+  assert.equal(mainWantedLog.some((l) => l.url === SOL1), true);
+
+  // 4. Active devnet swap NEVER falls through to settings.solana.mainnet (uses SOL_DEFAULT_RPCS.devnet instead)
+  const devSolDir = path.join(root, "dev-sol");
+  fs.mkdirSync(devSolDir);
+  fs.writeFileSync(
+    path.join(devSolDir, "dev1.sol.json"),
+    JSON.stringify({ version: 1, chain: "solana", phase: "noid_funded", public: { sol: { profile: "sol-devnet" } } }),
+  );
+  const crossLog = [];
+  const cCross = createNodeCheck({
+    post: fakePost(
+      {
+        [NOID]: goodNoid(),
+        [ETH1]: goodEth(),
+        [SOL1]: goodSol(SOL_MAINNET_GENESIS, 999_999),
+        [SOL_DEFAULT_RPCS.devnet[0]]: goodSol(SOL_DEVNET_GENESIS, 555_555),
+      },
+      crossLog,
+    ),
+    now: () => NOW,
+    settings: () => ({ ...baseSettings(), solana: { mainnet: { rpc: SOL1 } } }),
+    solDir: devSolDir,
+    mainnetWanted: () => true,
+    checkpoint: null,
+    autoStart: false,
+  });
+  const sCross = await cCross.checkOnce();
+  assert.equal(sCross.solana.state, "ok");
+  assert.equal(sCross.solana.cluster, "devnet");
+  assert.equal(sCross.solana.slot, 555_555);
+  assert.equal(crossLog.some((l) => l.url === SOL1), false, "active devnet swap must never fall through to settings.solana.mainnet");
+  assert.equal(crossLog.some((l) => l.url === SOL_DEFAULT_RPCS.devnet[0]), true);
+});
+
+// ---------------------------------------------------------------- M-1: Per-chain mainnet polling, parallel RPC checks, & ?want=mainnet-fee&profile=<p>
+
+test("M-1: activeMainnetProfiles scans run.json per-chain without leaking uninvolved mainnets or reading ended dot-runs", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-nc-active-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.deepEqual([...activeMainnetProfiles(dir)], []);
+  const mkRun = (name, obj) => {
+    fs.mkdirSync(path.join(dir, name), { recursive: true });
+    fs.writeFileSync(path.join(dir, name, "run.json"), typeof obj === "string" ? obj : JSON.stringify(obj));
+  };
+  mkRun("run-sep", { profile: "sepolia" });
+  mkRun("run-base-sep", { profile: "base-sepolia" });
+  mkRun(".ended-poly", { profile: "polygon" });
+  assert.deepEqual([...activeMainnetProfiles(dir)], []);
+
+  mkRun("run-l1", { profile: "production" });
+  assert.deepEqual([...activeMainnetProfiles(dir)], ["production"]);
+
+  mkRun("run-base", { profile: "base" });
+  assert.deepEqual([...activeMainnetProfiles(dir)].sort(), ["base", "production"]);
+});
+
+test("M-1: per-chain mainnet polling prevents IP leak to uninvolved chains and isolates eth.state from unrelated down RPCs", async () => {
+  const L1 = "https://l1.example.invalid";
+  const BASE = "https://base.example.invalid";
+  const POLY = "https://polygon.example.invalid";
+  const BSC = "https://bsc.example.invalid";
+  const log = [];
+  let clock = NOW;
+
+  const settings = () => ({
+    noid_rpc: NOID,
+    eth: {
+      sepolia: { rpc: ETH1, rpc2: null },
+      production: { rpc: L1, rpc2: null },
+      base: { rpc: BASE, rpc2: null },
+      polygon: { rpc: POLY, rpc2: null },
+      bsc: { rpc: BSC, rpc2: null },
+    },
+  });
+  const freshFee = (hexFee, number, id) => ({
+    eth_chainId: "0x" + id.toString(16),
+    eth_getBlockByNumber: () => ({ number, baseFeePerGas: hexFee, timestamp: "0x" + Math.floor(clock / 1000 - 5).toString(16) }),
+  });
+  const handlers = {
+    [NOID]: goodNoid(),
+    [ETH1]: freshFee("0x64", "0x10", 11155111),
+    [L1]: freshFee("0x12c", "0x20", 1),
+    [BASE]: freshFee("0x32", "0x30", 8453),
+    // Polygon and BSC are completely down / unreachable
+    [POLY]: { eth_chainId: transport() },
+    [BSC]: { eth_chainId: refused() },
+  };
+
+  // Only "production" has an active run -> Base, Polygon, BSC MUST NOT be contacted and eth.state MUST stay "ok"
+  const activeSet = new Set(["production"]);
+  const c = createNodeCheck({
+    post: fakePost(handlers, log),
+    now: () => clock,
+    settings,
+    checkpoint: null,
+    mainnetWanted: () => activeSet,
+    autoStart: false,
+  });
+
+  const s1 = await c.checkOnce();
+  assert.equal(s1.eth.state, "ok", "down uninvolved Polygon/BSC RPCs must NOT turn eth.state red");
+  assert.equal(s1.eth.production.state, "ok");
+  assert.equal(s1.eth.profiles.production.state, "ok");
+  assert.deepEqual(s1.eth.profiles.base, { state: "idle" });
+  assert.deepEqual(s1.eth.profiles.polygon, { state: "idle" });
+  assert.deepEqual(s1.eth.profiles.bsc, { state: "idle" });
+  assert.equal(log.some((l) => l.url === BASE || l.url === POLY || l.url === BSC), false, "zero IP leak to uninvolved chains");
+  assert.equal(log.some((l) => l.url === L1), true);
+
+  // Requesting Base fee via wantMainnet("base") polls Base without polling Polygon or BSC
+  activeSet.clear();
+  log.length = 0;
+  c.wantMainnet("base");
+  clock += 1000;
+  const s2 = await c.checkOnce();
+  assert.equal(s2.eth.state, "ok");
+  assert.deepEqual(s2.eth.production, { state: "idle" });
+  assert.deepEqual(s2.eth.profiles.production, { state: "idle" });
+  assert.equal(s2.eth.profiles.base.state, "ok");
+  assert.equal(s2.eth.profiles.base.chain_id, 8453);
+  assert.equal(s2.eth.fees.base.base_fee_wei, "50");
+  assert.equal(log.some((l) => l.url === BASE), true);
+  assert.equal(log.some((l) => l.url === L1 || l.url === POLY || l.url === BSC), false, "wantMainnet('base') must only poll Base");
+
+  // Unknown profile is safely ignored
+  c.wantMainnet("unknown-chain");
+  // After MAINNET_WANTED_MS expires, Base returns to idle and is not polled again
+  clock += MAINNET_WANTED_MS + 1000;
+  log.length = 0;
+  const s3 = await c.checkOnce();
+  assert.deepEqual(s3.eth.profiles.base, { state: "idle" });
+  assert.equal(log.some((l) => l.url === BASE), false);
+
+  // Default wantMainnet() without args still targets "production"
+  c.wantMainnet();
+  clock += 1000;
+  const s4 = await c.checkOnce();
+  assert.equal(s4.eth.production.state, "ok");
+  assert.equal(log.some((l) => l.url === L1), true);
+  assert.equal(log.some((l) => l.url === BASE || l.url === POLY || l.url === BSC), false);
+});
+
+test("M-1: checkEth runs multiple profiles and dual endpoints concurrently via Promise.all", async () => {
+  const L1A = "https://l1-a.example.invalid";
+  const L1B = "https://l1-b.example.invalid";
+  const BASEA = "https://base-a.example.invalid";
+  const BASEB = "https://base-b.example.invalid";
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const waiters = [];
+
+  const post = async (url, body) => {
+    if (url === NOID) {
+      if (body.method === "paranoid_blockCount") return { jsonrpc: "2.0", id: 1, result: 300000 };
+      return { jsonrpc: "2.0", id: 1, result: { height: body.params[0], hash: "cd".repeat(32), timestamp: NOW_S - 20 } };
+    }
+    if (body.method === "eth_chainId") {
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      // Hold until all 4 ETH endpoints have entered eth_chainId simultaneously (would deadlock if sequential!)
+      await new Promise((resolve) => {
+        waiters.push(resolve);
+        if (waiters.length === 4) {
+          for (const w of waiters) w();
+        }
+      });
+      inFlight -= 1;
+      const cid = url === L1A || url === L1B ? "0x1" : "0x2105";
+      return { jsonrpc: "2.0", id: 1, result: cid };
+    }
+    return { jsonrpc: "2.0", id: 1, result: { number: "0x10", baseFeePerGas: "0x64", timestamp: "0x" + (NOW_S - 5).toString(16) } };
+  };
+
+  const c = createNodeCheck({
+    post,
+    now: () => NOW,
+    settings: () => ({
+      noid_rpc: NOID,
+      eth: {
+        production: { rpc: L1A, rpc2: L1B },
+        base: { rpc: BASEA, rpc2: BASEB },
+      },
+    }),
+    profiles: () => ["production", "base"],
+    mainnetWanted: () => new Set(["production", "base"]),
+    checkpoint: null,
+    autoStart: false,
+  });
+
+  const s = await c.checkOnce();
+  assert.equal(s.eth.state, "ok");
+  assert.equal(s.eth.endpoints, 4);
+  assert.equal(maxInFlight, 4, "all 4 endpoints across both profiles must execute concurrently");
+});
+
+test("M-1: shell.js forwards GET /api/program?want=mainnet-fee&profile=base per-chain only after handler invokes wantMainnetFee", async () => {
+  const { createShell } = require("../lib/shell");
+  const { makeEnv, TOKEN, tick } = require("./shell-fixture");
+  const { MAIN_PARTITION } = require("../lib/window");
+  const wantCalls = [];
+  const polledUrls = [];
+  const L1_RPC = "https://l1-shell.example.invalid";
+  const BASE_RPC = "https://base-shell.example.invalid";
+  const POLY_RPC = "https://poly-shell.example.invalid";
+  const e = makeEnv();
+  const fsx = {
+    ...fs,
+    existsSync: (p) => (/curl(.exe)?$/.test(String(p)) ? true : fs.existsSync(p)),
+  };
+  const modules = {
+    ...e.modules,
+    programsettings: {
+      load: () => ({
+        noid_rpc: NOID,
+        eth: {
+          sepolia: { rpc: ETH1, rpc2: null },
+          production: { rpc: L1_RPC, rpc2: null },
+          base: { rpc: BASE_RPC, rpc2: null },
+          polygon: { rpc: POLY_RPC, rpc2: null },
+        },
+        update_check: "off",
+      }),
+      save: () => {},
+    },
+    server: {
+      startProgramServer: async (program) => {
+        return {
+          scheme: "no1d",
+          token: TOKEN,
+          mark: () => {},
+          maxBody: 16384,
+          handler: (req, res) => {
+            const u = new URL(req.url, "no1d://app");
+            if (req.headers["x-swap-token"] !== TOKEN) {
+              res.writeHead(401, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "unauthorized" }));
+              return;
+            }
+            if (u.pathname === "/api/program" && u.searchParams.get("want") === "mainnet-fee") {
+              program.wantMainnetFee();
+              wantCalls.push({ url: req.url });
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+          },
+          stop: async () => {},
+        };
+      },
+    },
+  };
+  const shell = createShell({
+    electron: e.electron,
+    argv: ["No1d Swap.exe"],
+    version: "0.5.0",
+    proc: e.proc,
+    modules,
+    deps: {
+      fs: fsx,
+      homedir: path.join(e.root, "home"),
+      now: () => NOW,
+      post: async (url, body) => {
+        polledUrls.push(url);
+        if (url === NOID) {
+          if (body.method === "paranoid_blockCount") return { jsonrpc: "2.0", id: 1, result: 300000 };
+          return { jsonrpc: "2.0", id: 1, result: { height: body.params[0], hash: CHECKPOINT.hash, timestamp: NOW_S - 20 } };
+        }
+        const cid = url === BASE_RPC ? "0x2105" : url === L1_RPC ? "0x1" : "0xaa36a7";
+        if (body.method === "eth_chainId") return { jsonrpc: "2.0", id: 1, result: cid };
+        return { jsonrpc: "2.0", id: 1, result: { number: "0x10", baseFeePerGas: "0x32", timestamp: "0x" + (NOW_S - 5).toString(16) } };
+      },
+    },
+  });
+  try {
+    const r = await shell.start();
+    assert.equal(r.state, "running");
+    await tick();
+    await tick();
+    const ses = e.electron.session.fromPartition(MAIN_PARTITION);
+    const adapter = ses.protocol.handlers.no1d;
+    assert.equal(typeof adapter, "function");
+
+    // Idle startup with no runs: none of L1, Base, or Polygon was contacted
+    assert.equal(polledUrls.includes(L1_RPC), false);
+    assert.equal(polledUrls.includes(BASE_RPC), false);
+    assert.equal(polledUrls.includes(POLY_RPC), false);
+
+    // 1. Unauthorized request must NOT wake nodeCheck
+    const unauth = await adapter(new Request("no1d://app/api/program?want=mainnet-fee&profile=base", { method: "GET" }));
+    assert.equal(unauth.status, 401);
+    assert.equal(wantCalls.length, 0);
+    await tick();
+    assert.equal(polledUrls.includes(BASE_RPC), false);
+
+    // 2. Authorized ?want=mainnet-fee&profile=base wakes ONLY Base (never L1 or Polygon)
+    const resBase = await adapter(
+      new Request("no1d://app/api/program?want=mainnet-fee&profile=base", {
+        method: "GET",
+        headers: { "x-swap-token": TOKEN },
+      }),
+    );
+    assert.equal(resBase.status, 200);
+    assert.equal(wantCalls.length, 1);
+    await tick();
+    await tick();
+    assert.equal(polledUrls.includes(BASE_RPC), true, "Base RPC polled after ?want=mainnet-fee&profile=base");
+    assert.equal(polledUrls.includes(L1_RPC), false, "Ethereum L1 RPC must NOT be polled for ?profile=base");
+    assert.equal(polledUrls.includes(POLY_RPC), false, "Polygon RPC must NOT be polled for ?profile=base");
+  } finally {
+    e.cleanup();
+  }
 });

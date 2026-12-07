@@ -22,9 +22,15 @@ const path = require("path");
 const crypto = require("crypto");
 const {
   PROGRAM_PROFILES: PROFILES,
+  MAINNET_PROFILES,
+  MAINNET_CHAIN_IDS,
+  isMainnetProfile,
+  isMainnetChain,
+  nativeAssetOf,
   PINNED_CONTRACT,
   PINNED_ERC20_CONTRACT,
   ERC20_MAINNET_UNDEPLOYED_MSG,
+  NATIVE_MAINNET_UNDEPLOYED_MSG,
   ERC20_ASSETS,
   assetSpecFor,
   isErc20Asset,
@@ -48,10 +54,31 @@ const ORDER = [
 const ERC20_KEYS = ["eth_asset", "eth_token", "eth_token_amount"];
 const ORDER_V2 = [...ORDER, ...ERC20_KEYS];
 
-/** Asset ticker for a settings object (`"ETH"` for v: 1, `"USDT"` | `"USDC"` for v: 2). */
+/** Asset ticker for a settings object (`"USDT"` | `"USDC"` for v: 2, else native asset `"ETH"` | `"POL"` | `"BNB"`). */
 function assetOf(s) {
   if (s && s.v === 2 && isErc20Asset(s.eth_asset)) return s.eth_asset;
-  return "ETH";
+  return nativeAssetOf(s && s.profile);
+}
+
+/** Recommended log-start block margin for a profile (2400 L1, 7200 Base/OP/Polygon, 40000 Arbitrum, 10000 BSC). */
+function ethStartMarginFor(profile) {
+  if (typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, profile)) {
+    const m = PROFILES[profile].eth_start_margin;
+    if (Number.isSafeInteger(m) && m >= 0) return m;
+  }
+  return DEFAULTS.eth_start_margin;
+}
+
+/** Per-profile gas fee bounds (`{ fee_model, min_tip_gwei, max_tip_gwei, max_cap_gwei }`). */
+function feeBoundsFor(profile) {
+  const p = typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, profile) ? PROFILES[profile] : null;
+  if (!p) return { fee_model: "eip1559", min_tip_gwei: null, max_tip_gwei: Number(MAINNET_TIP_MAX_GWEI), max_cap_gwei: Number(MAINNET_CAP_MAX_GWEI) };
+  return {
+    fee_model: p.fee_model || "eip1559",
+    min_tip_gwei: p.min_tip_gwei ?? null,
+    max_tip_gwei: p.max_tip_gwei ?? null,
+    max_cap_gwei: p.max_cap_gwei ?? null,
+  };
 }
 
 // what env.sh uses when a setting is not assigned (newSettings does not apply them; a caller that wants them takes them from here)
@@ -83,7 +110,7 @@ const DEFAULTS = Object.freeze({
 const RUN_ID = /^[0-9a-f]{32}$/;
 const ETH_ADDR = /^0x[0-9a-fA-F]{40}$/;
 const GWEI_DEC = /^(0|[1-9]\d{0,3})(\.\d{1,9})?$/;
-const AMOUNT = /^[1-9]\d{0,19}$/;
+const AMOUNT = /^[1-9]\d{0,24}$/;
 const URL_CHARS = /^[A-Za-z0-9\-._~:/?@&=+%[\]]+$/;
 const HOST = /^(?:\[[0-9A-Fa-f:]{2,45}\]|[A-Za-z0-9][A-Za-z0-9.-]{0,252})$/;
 const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
@@ -165,18 +192,42 @@ function isLoopbackUrl(s) {
 const MAINNET_TIP_MAX_GWEI = 2n; // the tip is paid on every Ethereum step, so it has a mainnet-sized limit of its own; the cap stays the person's
 const MAINNET_CAP_MAX_GWEI = 100n; // a new mainnet swap's fee cap; a re-send may go higher (lib/actions.js), the schema's own limit for a loaded file stays 1000
 function productionRules(o, p, create) {
-  if (o.gas_price_gwei === null) p("gas_price_gwei", "required on Ethereum mainnet: it is the fee cap (--max-fee-gwei)");
+  const prof = PROFILES[o.profile] || PROFILES.production;
+  const maxCapGwei = prof.max_cap_gwei !== null && prof.max_cap_gwei !== undefined ? BigInt(prof.max_cap_gwei) : MAINNET_CAP_MAX_GWEI;
+  const maxTipGwei = prof.max_tip_gwei !== null && prof.max_tip_gwei !== undefined ? BigInt(prof.max_tip_gwei) : MAINNET_TIP_MAX_GWEI;
+  const minTipGwei = prof.min_tip_gwei !== null && prof.min_tip_gwei !== undefined ? BigInt(prof.min_tip_gwei) : null;
+  const isLegacy = prof.fee_model === "legacy_gas_price";
+  const netName = o.profile === "production" ? "Ethereum mainnet" : `${o.profile} mainnet`;
+
+  if (o.gas_price_gwei === null) p("gas_price_gwei", `required on ${netName}: it is the fee cap (--max-fee-gwei)`);
   // L8 (fix round 2): the two tightenings of fix round 1 and the cap limit are checked when a swap is made, never when its run.json is loaded (a tighter load would block its refund and sweep)
-  if (create && typeof o.gas_price_gwei === "string" && GWEI_DEC.test(o.gas_price_gwei) && decimalToInt(o.gas_price_gwei, 9) > MAINNET_CAP_MAX_GWEI * 10n ** 9n) p("gas_price_gwei", `at most ${MAINNET_CAP_MAX_GWEI} gwei for a new swap on Ethereum mainnet (it is only the most you allow per gas; a stuck step can be re-sent at a higher cap later)`);
-  if (create && typeof o.priority_fee_gwei === "string" && GWEI_DEC.test(o.priority_fee_gwei) && decimalToInt(o.priority_fee_gwei, 9) > MAINNET_TIP_MAX_GWEI * 10n ** 9n) p("priority_fee_gwei", `at most ${MAINNET_TIP_MAX_GWEI} gwei on Ethereum mainnet: the tip is paid on every Ethereum step (0.05 is the usual figure; check the decimal point)`);
-  if (o.contract_version !== 1) p("contract_version", "must be 1 on Ethereum mainnet (version 2 has not run live)");
-  if (o.eth_rpc2 === null) p("eth_rpc2", "required on Ethereum mainnet: two Ethereum nodes from two operators");
-  if (o.single_node_ok !== false) p("single_node_ok", "must be false on Ethereum mainnet");
-  if (o.handover !== null) p("handover", "must be null on Ethereum mainnet: the board does not run there");
-  if (o.role === "bob" && o.noid_rpc2 === null && !isLoopbackUrl(o.noid_rpc)) p("noid_rpc2", "required for Bob on Ethereum mainnet unless his Parano1d node is on this machine, written as http://127.0.0.1 or http://[::1]: the producer check needs a second node");
+  if (create && typeof o.gas_price_gwei === "string" && GWEI_DEC.test(o.gas_price_gwei) && decimalToInt(o.gas_price_gwei, 9) > maxCapGwei * 10n ** 9n) {
+    p("gas_price_gwei", `at most ${maxCapGwei} gwei for a new swap on ${netName} (it is only the most you allow per gas; a stuck step can be re-sent at a higher cap later)`);
+  }
+  if (create && isLegacy && o.priority_fee_gwei !== null) {
+    p("priority_fee_gwei", `must be null on ${netName} (uses legacy gas price, not EIP-1559 priority fee)`);
+  }
+  if (create && !isLegacy && typeof o.priority_fee_gwei === "string" && GWEI_DEC.test(o.priority_fee_gwei)) {
+    const tipWei = decimalToInt(o.priority_fee_gwei, 9);
+    if (tipWei > maxTipGwei * 10n ** 9n) {
+      p("priority_fee_gwei", `at most ${maxTipGwei} gwei on ${netName}: the tip is paid on every step`);
+    } else if (minTipGwei !== null && tipWei < minTipGwei * 10n ** 9n) {
+      p("priority_fee_gwei", `at least ${minTipGwei} gwei on ${netName}`);
+    }
+  }
+  if (o.contract_version !== 1) p("contract_version", `must be 1 on ${netName} (version 2 has not run live)`);
+  if (o.eth_rpc2 === null) p("eth_rpc2", `required on ${netName}: two RPC nodes from two operators`);
+  if (o.single_node_ok !== false) p("single_node_ok", `must be false on ${netName}`);
+  if (o.handover !== null) p("handover", `must be null on ${netName}: the board does not run there`);
+  if (o.role === "bob" && o.noid_rpc2 === null && !isLoopbackUrl(o.noid_rpc)) p("noid_rpc2", `required for Bob on ${netName} unless his Parano1d node is on this machine, written as http://127.0.0.1 or http://[::1]: the producer check needs a second node`);
   if (o.v === 2) {
-    if (!PINNED_ERC20_CONTRACT.production) p("contract", ERC20_MAINNET_UNDEPLOYED_MSG);
-    else if (typeof o.contract === "string" && o.contract.toLowerCase() !== PINNED_ERC20_CONTRACT.production.toLowerCase()) p("contract", "must be the pinned mainnet ERC-20 HTLC contract");
+    const pin = PINNED_ERC20_CONTRACT[o.profile] || null;
+    if (!pin) p("contract", ERC20_MAINNET_UNDEPLOYED_MSG);
+    else if (typeof o.contract === "string" && o.contract.toLowerCase() !== pin.toLowerCase()) p("contract", "must be the pinned mainnet ERC-20 HTLC contract");
+  } else if (o.profile !== "production") {
+    const pin = PINNED_CONTRACT[o.profile] || null;
+    if (!pin) p("contract", NATIVE_MAINNET_UNDEPLOYED_MSG);
+    else if (typeof o.contract === "string" && o.contract.toLowerCase() !== pin.toLowerCase()) p("contract", "must be the pinned mainnet HTLC contract");
   }
 }
 
@@ -236,10 +287,10 @@ function validate(obj, { create = false } = {}) {
   if (o.role !== "alice" && o.role !== "bob") p("role", "alice or bob");
   const prof = typeof o.profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, o.profile) ? PROFILES[o.profile] : null;
   if (!prof) p("profile", `one of ${Object.keys(PROFILES).join(", ")}`);
-  if (!isInt(o.chain_id)) p("chain_id", "must be the chain of the profile (1 for production, 11155111 for sepolia, 31337 for rehearsal)");
+  if (!isInt(o.chain_id)) p("chain_id", "must be the chain of the profile");
   else if (prof && o.chain_id !== prof.chain) p("chain_id", "does not match the profile");
-  else if (!prof && o.chain_id === 1) p("chain_id", "chain 1 only with the production profile");
-  const production = o.profile === "production";
+  else if (!prof && isMainnetChain(o.chain_id)) p("chain_id", "mainnet chain id requires its matching mainnet profile");
+  const production = isMainnetProfile(o.profile);
   eth("contract", { nullable: false });
   if (o.lock_kind !== "poseidon") p("lock_kind", "must be poseidon");
   if (o.variant !== "raw") p("variant", "must be raw");
@@ -255,8 +306,9 @@ function validate(obj, { create = false } = {}) {
     if (o.amount_wei !== "0") p("amount_wei", "must be \"0\" for an ERC-20 swap");
     if (typeof o.eth_asset !== "string" || !ERC20_ASSETS.includes(o.eth_asset)) p("eth_asset", `one of ${ERC20_ASSETS.join(", ")}`);
     const spec = prof && ERC20_ASSETS.includes(o.eth_asset) ? assetSpecFor(o.profile, o.eth_asset) : null;
-    if (typeof o.eth_token !== "string" || !ETH_ADDR.test(o.eth_token) || ethAddressProblem(o.eth_token)) p("eth_token", "must be an EIP-55 allowlisted ERC-20 token address");
-    else if (spec && o.eth_token !== spec.token) p("eth_token", "must be the allowlisted EIP-55 token address for this asset and profile");
+    if (prof && ERC20_ASSETS.includes(o.eth_asset) && !spec) p("eth_asset", `${o.eth_asset} is not supported on ${o.profile}`);
+    if (typeof o.eth_token !== "string" || !ETH_ADDR.test(o.eth_token) || ethAddressProblem(o.eth_token) || /^0x0{40}$/i.test(o.eth_token)) p("eth_token", "must be an EIP-55 allowlisted ERC-20 token address");
+    else if (spec && spec.token !== null && o.eth_token !== spec.token) p("eth_token", "must be the allowlisted EIP-55 token address for this asset and profile");
     amount("eth_token_amount", spec ? spec.maxBaseUnits : 0n, spec ? `${spec.symbol} base units` : "token base units");
   } else {
     amount("amount_wei", prof ? prof.max_eth_wei : 0n, "wei");
@@ -323,6 +375,18 @@ function validate(obj, { create = false } = {}) {
   if (o.handover !== null && o.handover !== "board") p("handover", "board or null");
   url("alert_url", { nullable: true, httpsOnly: true });
   if (production) productionRules(o, p, create);
+  else if (create && prof) {
+    if (prof.max_cap_gwei != null && typeof o.gas_price_gwei === "string" && GWEI_DEC.test(o.gas_price_gwei) && decimalToInt(o.gas_price_gwei, 9) > BigInt(prof.max_cap_gwei) * 10n ** 9n) {
+      p("gas_price_gwei", `at most ${prof.max_cap_gwei} gwei on ${o.profile}`);
+    }
+    if (prof.fee_model === "legacy_gas_price" && o.priority_fee_gwei !== null) {
+      p("priority_fee_gwei", `must be null on ${o.profile} (uses legacy gas price, not EIP-1559 priority fee)`);
+    } else if (typeof o.priority_fee_gwei === "string" && GWEI_DEC.test(o.priority_fee_gwei)) {
+      const tipWei = decimalToInt(o.priority_fee_gwei, 9);
+      if (prof.max_tip_gwei != null && tipWei > BigInt(prof.max_tip_gwei) * 10n ** 9n) p("priority_fee_gwei", `at most ${prof.max_tip_gwei} gwei on ${o.profile}`);
+      else if (prof.min_tip_gwei != null && tipWei < BigInt(prof.min_tip_gwei) * 10n ** 9n) p("priority_fee_gwei", `at least ${prof.min_tip_gwei} gwei on ${o.profile}`);
+    }
+  }
   return probs;
 }
 
@@ -659,22 +723,23 @@ function lenientTokens(text) {
   return toks;
 }
 
-/** True when the raw text says production anywhere: a string or bare word `production`, or a chain key whose value is 1, duplicates and nesting included. */
+/** True when the raw text says a mainnet profile anywhere: a string naming a mainnet profile (`production`, `base`, `optimism`, `arbitrum`, `polygon`, `bsc`), bare word `production`, or a chain key whose value is a mainnet chain id, duplicates and nesting included. */
 function textSaysProduction(text) {
   const t = String(text).replace(/^﻿/, "");
   const toks = lenientTokens(t);
-  const isProd = (x) => String(x).trim().toLowerCase() === "production";
-  const isOne = (v) => {
+  const isProdStr = (x) => MAINNET_PROFILES.has(String(x).trim().toLowerCase());
+  const isProdWord = (x) => String(x).trim().toLowerCase() === "production";
+  const isMainChain = (v) => {
     const x = v.s !== undefined ? v.s.trim() : v.n !== undefined ? v.n : v.w;
     if (x === undefined || x === "") return false;
     const n = Number(String(x).replace(/_/g, ""));
-    return n === 1;
+    return MAINNET_CHAIN_IDS.has(n);
   };
   for (let k = 0; k < toks.length; k++) {
     const tk = toks[k];
-    if ((tk.s !== undefined && isProd(tk.s)) || (tk.w !== undefined && isProd(tk.w))) return true;
+    if ((tk.s !== undefined && isProdStr(tk.s)) || (tk.w !== undefined && isProdWord(tk.w))) return true;
     const key = tk.s !== undefined ? tk.s : tk.w;
-    if (key !== undefined && /^chain(?:_?id)?$/i.test(key.trim()) && toks[k + 1] && toks[k + 1].colon && toks[k + 2] && isOne(toks[k + 2])) return true;
+    if (key !== undefined && /^chain(?:_?id)?$/i.test(key.trim()) && toks[k + 1] && toks[k + 1].colon && toks[k + 2] && isMainChain(toks[k + 2])) return true;
   }
   return false;
 }
@@ -878,6 +943,8 @@ module.exports = {
   ERC20_KEYS,
   FIXED_AFTER_CREATE,
   assetOf,
+  ethStartMarginFor,
+  feeBoundsFor,
   DEFAULTS,
   FILE,
   MAX_BYTES,

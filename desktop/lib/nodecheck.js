@@ -21,12 +21,44 @@
  * transport failure; an error with `kind === "refused"` means the connection was refused. `httpPost` below is the real one.
  */
 
-const CHAIN_IDS = Object.freeze({ sepolia: 11155111, rehearsal: 31337, production: 1 });
+const CHAIN_IDS = Object.freeze({
+  sepolia: 11155111,
+  rehearsal: 31337,
+  production: 1,
+  base: 8453,
+  "base-sepolia": 84532,
+  optimism: 10,
+  "optimism-sepolia": 11155420,
+  arbitrum: 42161,
+  "arbitrum-sepolia": 421614,
+  polygon: 137,
+  "polygon-amoy": 80002,
+  bsc: 56,
+  "bsc-testnet": 97,
+});
+const MAINNET_PROFILES = Object.freeze(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
+const MAINNET_PROFILE_SET = new Set(MAINNET_PROFILES);
+const LEGACY_GAS_PROFILES = new Set(["bsc", "bsc-testnet"]);
 const NOID_BEHIND_S = 600;
 const ETH_BEHIND_S = 120;
 const REQUEST_TIMEOUT_MS = 8000;
 const MAINNET_WANTED_MS = 10 * 60 * 1000; // how long a page's ask for the production fee keeps the mainnet endpoints in the check
-const RUN_JSON_PRODUCTION = /"profile"\s*:\s*"production"/;
+const RUN_JSON_PROFILE = /"profile"\s*:\s*"(production|base|optimism|arbitrum|polygon|bsc)"/;
+
+// Pinned Solana genesis hashes (matching sol/src/codec.js byte-for-byte) and defaults when active Solana swaps exist.
+const SOL_MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const SOL_DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+const SOL_GENESIS_HASHES = Object.freeze({
+  mainnet: SOL_MAINNET_GENESIS,
+  devnet: SOL_DEVNET_GENESIS,
+});
+const SOL_DEFAULT_RPCS = Object.freeze({
+  mainnet: Object.freeze(["https://api.mainnet-beta.solana.com", "https://solana-rpc.publicnode.com"]),
+  devnet: Object.freeze(["https://api.devnet.solana.com"]),
+});
+const SOL_BASE58_HASH_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const SOL_TERMINAL_PHASES = new Set(["settled", "refunded", "aborted", "lost"]);
+const MAX_SOL_RPCS = 4;
 
 /**
  * The pinned Parano1d chain checkpoint { height, hash }: the block at height 279,370 (the v2.1 activation height), as
@@ -47,11 +79,80 @@ function isLoopback(url) {
   }
 }
 
+/** Remote RPC URLs must use HTTPS; plain HTTP is permitted only on literal loopback addresses (127.0.0.1 / [::1]). */
+function isSafeRpcUrl(url) {
+  if (typeof url !== "string" || url.length === 0 || url.length > 2048) return false;
+  if (/[\x00-\x1f\x7f\s]/.test(url)) return false;
+  try {
+    const u = new URL(url);
+    if (!u.hostname) return false;
+    if (u.username || u.password) return false;
+    if (u.protocol === "https:") return true;
+    if (u.protocol === "http:") return isLoopback(url);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeSolCluster(v) {
+  if (typeof v !== "string") return null;
+  const s = v.trim().toLowerCase();
+  if (s === "mainnet" || s === "mainnet-beta" || s === "sol-mainnet") return "mainnet";
+  if (s === "devnet" || s === "sol-devnet") return "devnet";
+  if (s === "rehearsal" || s === "localnet" || s === "sol-rehearsal" || s === "sol-localnet") return "rehearsal";
+  return null;
+}
+
 /**
- * Does any run of the runs folder say profile production? A plain look at each run.json's text (a file that fails the schema and says production counts: the check errs toward asking). Never
- * throws; a folder that cannot be read counts as no. Dot-names (ended runs) and anything that is not a folder with a small run.json are skipped.
+ * Scan `<dataDir>/sol` non-recursively for any active (non-terminal) `.sol.json` swap.
+ * Skips dotfiles, symlinks, and oversized files; never throws.
  */
-function hasProductionRun(runsDir, fsApi) {
+function detectActiveSolanaSwap(solDir, fsApi) {
+  const none = { active: false, cluster: null, profile: null };
+  if (typeof solDir !== "string" || !solDir) return none;
+  try {
+    const api = fsApi || require("fs");
+    const path = require("path");
+    const dirSt = api.lstatSync(solDir);
+    if (!dirSt || !dirSt.isDirectory() || (typeof dirSt.isSymbolicLink === "function" && dirSt.isSymbolicLink())) return none;
+    const names = api.readdirSync(solDir);
+    let best = null;
+    const rank = { mainnet: 3, devnet: 2, rehearsal: 1 };
+    let n = 0;
+    for (const name of names) {
+      if (name.startsWith(".") || !name.endsWith(".sol.json")) continue;
+      if (++n > 500) break;
+      try {
+        const file = path.join(solDir, name);
+        const st = api.lstatSync(file);
+        if ((typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) || !st.isFile() || st.size > 1024 * 1024) continue;
+        const raw = JSON.parse(api.readFileSync(file, "utf8"));
+        if (!raw || typeof raw !== "object" || raw.version !== 1 || raw.chain !== "solana") continue;
+        if (typeof raw.phase !== "string" || SOL_TERMINAL_PHASES.has(raw.phase)) continue;
+        const profile = raw.public && raw.public.sol && typeof raw.public.sol.profile === "string" ? raw.public.sol.profile : null;
+        const cluster = normalizeSolCluster(profile);
+        if (!best || (rank[cluster] || 0) > (rank[best.cluster] || 0)) {
+          best = { active: true, cluster, profile };
+          if (best.cluster === "mainnet") break;
+        }
+      } catch {
+        /* skip unreadable or malformed swap file */
+      }
+    }
+    return best || none;
+  } catch {
+    return none;
+  }
+}
+
+/**
+ * Return the Set of mainnet EVM profiles present in active run folders under `runsDir`.
+ * A plain look at each run.json's text (a file that fails the schema and names a mainnet profile still counts: the check errs toward asking).
+ * Never throws; a folder that cannot be read returns an empty Set. Dot-names (ended runs) and anything that is not a folder with a small run.json are skipped.
+ */
+function activeMainnetProfiles(runsDir, fsApi) {
+  const found = new Set();
   try {
     const api = fsApi || require("fs");
     const path = require("path");
@@ -63,15 +164,23 @@ function hasProductionRun(runsDir, fsApi) {
         const file = path.join(runsDir, name, "run.json");
         const st = api.statSync(file);
         if (!st.isFile() || st.size > 64 * 1024) continue;
-        if (RUN_JSON_PRODUCTION.test(api.readFileSync(file, "utf8"))) return true;
+        const m = RUN_JSON_PROFILE.exec(api.readFileSync(file, "utf8"));
+        if (m && MAINNET_PROFILE_SET.has(m[1])) found.add(m[1]);
       } catch {
         /* not a run folder with a run.json */
       }
     }
   } catch {
-    /* no runs folder: no */
+    /* no runs folder: empty */
   }
-  return false;
+  return found;
+}
+
+/**
+ * Does any run of the runs folder say a mainnet EVM profile? Never throws.
+ */
+function hasProductionRun(runsDir, fsApi) {
+  return activeMainnetProfiles(runsDir, fsApi).size > 0;
 }
 
 function num(v) {
@@ -137,7 +246,7 @@ function baseFeeOf(block) {
   return BigInt(v).toString(10);
 }
 
-async function checkEthEndpoint({ post, now, url, chainId, checkAge }) {
+async function checkEthEndpoint({ post, now, url, chainId, checkAge, profile }) {
   try {
     const id = num(await rpc(post, url, "eth_chainId", []));
     if (id === null) return { state: "error", chain_id: null };
@@ -147,7 +256,16 @@ async function checkEthEndpoint({ post, now, url, chainId, checkAge }) {
       const ts = block && typeof block === "object" ? num(block.timestamp) : null;
       if (ts === null) return { state: "error", chain_id: id };
       if (Math.floor(now() / 1000) - ts > ETH_BEHIND_S) return { state: "behind", chain_id: id };
-      const base = baseFeeOf(block);
+      let base = baseFeeOf(block);
+      // BSC / legacy-gas EVM chains have baseFeePerGas === 0 or omitted: fall back cleanly to eth_gasPrice.
+      if ((base === null || base === "0") && LEGACY_GAS_PROFILES.has(profile)) {
+        try {
+          const gp = await rpc(post, url, "eth_gasPrice", []);
+          if (typeof gp === "string" && HEX_QTY.test(gp)) base = BigInt(gp).toString(10);
+        } catch {
+          base = null;
+        }
+      }
       const number = num(block.number);
       return { state: "ok", chain_id: id, fee: base !== null && number !== null ? { base_fee_wei: base, block: number } : null };
     }
@@ -167,22 +285,32 @@ function worstOf(results) {
 
 async function checkEth({ post, now, settings, profiles }) {
   const eth = settings && typeof settings.eth === "object" && settings.eth ? settings.eth : {};
-  const results = [];
-  const fees = {};
-  const byProfile = {};
-  let endpoints = 0;
+  const tasks = [];
   for (const profile of profiles) {
     const chainId = CHAIN_IDS[profile];
     const p = eth[profile];
     if (!chainId || !p || typeof p !== "object") continue;
-    const mine = [];
-    for (const url of [p.rpc, p.rpc2]) {
-      if (typeof url !== "string" || !url) continue;
-      endpoints += 1;
+    const urls = [p.rpc, p.rpc2].filter((u) => typeof u === "string" && u);
+    if (!urls.length) continue;
+    tasks.push({ profile, chainId, urls });
+  }
+  const perProfile = await Promise.all(
+    tasks.map(async ({ profile, chainId, urls }) => {
       // A local rehearsal chain only makes a block when something is sent, so its block age says nothing.
-      const r = await checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal" });
+      const mine = await Promise.all(
+        urls.map((url) => checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal", profile })),
+      );
+      return { profile, mine };
+    }),
+  );
+  const results = [];
+  const fees = {};
+  const byProfile = {};
+  let endpoints = 0;
+  for (const { profile, mine } of perProfile) {
+    endpoints += mine.length;
+    for (const r of mine) {
       results.push(r);
-      mine.push(r);
       // the newest block of the profile's endpoints that answered well
       if (r.fee && (!fees[profile] || r.fee.block > fees[profile].block)) fees[profile] = r.fee;
     }
@@ -191,6 +319,213 @@ async function checkEth({ post, now, settings, profiles }) {
   if (!results.length) return { state: "unreachable", chain_id: null, endpoints, fees, by_profile: byProfile };
   const withId = results.find((r) => r.chain_id !== null);
   return { state: worstOf(results), chain_id: withId ? withId.chain_id : null, endpoints, fees, by_profile: byProfile };
+}
+
+function collectRpcStrings(list) {
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_SOL_RPCS) break;
+  }
+  return out;
+}
+
+function readSolProfileRpcs(obj, cluster) {
+  if (!obj || typeof obj !== "object") return [];
+  const keys = cluster === "mainnet"
+    ? ["mainnet", "sol-mainnet", "mainnet-beta"]
+    : cluster === "devnet"
+      ? ["devnet", "sol-devnet"]
+      : ["rehearsal", "sol-rehearsal", "localnet", "sol-localnet"];
+  for (const k of keys) {
+    const entry = obj[k];
+    if (!entry || typeof entry !== "object") continue;
+    const raw = [];
+    if (typeof entry.rpc === "string") raw.push(entry.rpc);
+    if (typeof entry.rpc2 === "string") raw.push(entry.rpc2);
+    if (Array.isArray(entry.rpcs)) raw.push(...entry.rpcs);
+    const urls = collectRpcStrings(raw);
+    if (urls.length > 0) return urls;
+  }
+  return [];
+}
+
+function resolveSolanaTargets(settings, solanaActive, useMainnet) {
+  const s = settings && typeof settings === "object" ? settings : {};
+  const active = solanaActive && typeof solanaActive === "object" && solanaActive.active === true ? solanaActive : null;
+  const activeCluster = active ? normalizeSolCluster(active.cluster || active.profile) : null;
+  const cfg = s.solana && typeof s.solana === "object" && !Array.isArray(s.solana)
+    ? s.solana
+    : s.sol && typeof s.sol === "object" && !Array.isArray(s.sol)
+      ? s.sol
+      : null;
+
+  let rawUrls = [];
+  let expectedCluster = null;
+
+  if (cfg) {
+    const direct = [];
+    if (typeof cfg.rpc === "string") direct.push(cfg.rpc);
+    if (typeof cfg.rpc2 === "string") direct.push(cfg.rpc2);
+    if (Array.isArray(cfg.rpcs)) direct.push(...cfg.rpcs);
+    rawUrls = collectRpcStrings(direct);
+    if (rawUrls.length > 0) {
+      expectedCluster = normalizeSolCluster(cfg.cluster || cfg.profile) || activeCluster;
+    } else {
+      // Profile-keyed settings (`settings.solana.mainnet`, `devnet`, `rehearsal`)
+      // When an active swap names a cluster, inspect ONLY that cluster (never fall through across clusters).
+      // When no active Solana swap exists, exclude mainnet unless useMainnet is true (L4 mainnet privacy).
+      const order = activeCluster
+        ? [activeCluster]
+        : useMainnet
+          ? ["mainnet", "devnet", "rehearsal"]
+          : ["devnet", "rehearsal"];
+      for (const cl of order) {
+        const urls = readSolProfileRpcs(cfg, cl);
+        if (urls.length > 0) {
+          rawUrls = urls;
+          expectedCluster = cl;
+          break;
+        }
+      }
+    }
+  }
+
+  if (rawUrls.length === 0) {
+    rawUrls = collectRpcStrings([s.sol_rpc, s.sol_rpc2, s.solana_rpc, s.solana_rpc2]);
+    if (rawUrls.length > 0) {
+      expectedCluster = normalizeSolCluster(s.sol_cluster || s.solana_cluster) || activeCluster;
+    }
+  }
+
+  if (rawUrls.length === 0 && active) {
+    if (Array.isArray(active.rpcs) && active.rpcs.length > 0) {
+      rawUrls = collectRpcStrings(active.rpcs);
+      expectedCluster = activeCluster;
+    } else if (activeCluster === "mainnet") {
+      rawUrls = [...SOL_DEFAULT_RPCS.mainnet];
+      expectedCluster = "mainnet";
+    } else if (activeCluster === "devnet") {
+      rawUrls = [...SOL_DEFAULT_RPCS.devnet];
+      expectedCluster = "devnet";
+    }
+  }
+
+  if (rawUrls.length === 0) {
+    return { active: false, urls: [], unsafeCount: 0, expectedCluster: null };
+  }
+
+  const urls = [];
+  let unsafeCount = 0;
+  for (const u of rawUrls) {
+    if (isSafeRpcUrl(u)) urls.push(u);
+    else unsafeCount += 1;
+  }
+  return { active: true, urls, unsafeCount, expectedCluster };
+}
+
+async function checkSolanaEndpoint({ post, url, expectedCluster }) {
+  try {
+    const genesis = await rpc(post, url, "getGenesisHash", []);
+    if (typeof genesis !== "string" || !SOL_BASE58_HASH_RE.test(genesis)) {
+      return { ok: false, reason: "rpc_error", cluster: null, genesis: null, slot: null };
+    }
+    let detected = null;
+    if (genesis === SOL_MAINNET_GENESIS) detected = "mainnet";
+    else if (genesis === SOL_DEVNET_GENESIS) detected = "devnet";
+    else if (isLoopback(url)) detected = "rehearsal";
+
+    if (detected === null) {
+      return { ok: false, reason: "unknown_cluster", cluster: null, genesis, slot: null };
+    }
+    if (expectedCluster && detected !== expectedCluster) {
+      return { ok: false, reason: "wrong_cluster", cluster: detected, genesis, slot: null };
+    }
+
+    const slot = await rpc(post, url, "getSlot", [{ commitment: "finalized" }]);
+    if (typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 0) {
+      return { ok: false, reason: "rpc_error", cluster: detected, genesis, slot: null };
+    }
+    return { ok: true, reason: null, cluster: detected, genesis, slot };
+  } catch (e) {
+    const reason = e && (e.kind === "refused" || e.kind === "transport") ? "unreachable" : "rpc_error";
+    return { ok: false, reason, cluster: null, genesis: null, slot: null };
+  }
+}
+
+const SOL_REASON_WHY = Object.freeze({
+  wrong_cluster: "Solana RPC cluster mismatch",
+  unknown_cluster: "Solana RPC returned an unrecognized cluster",
+  unreachable: "Solana RPC unreachable",
+  rpc_error: "Solana RPC returned an error",
+});
+const SOL_REASON_RANK = Object.freeze(["rpc_error", "unreachable", "unknown_cluster", "wrong_cluster"]);
+
+async function checkSolana({ post, now, settings, solanaActive = null, useMainnet = false }) {
+  const target = resolveSolanaTargets(settings, solanaActive, useMainnet);
+  if (!target.active) {
+    return { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null };
+  }
+  const checkedAt = new Date(now()).toISOString();
+  if (target.unsafeCount > 0) {
+    return {
+      state: "down",
+      cluster: target.expectedCluster,
+      slot: null,
+      rpc_count: target.urls.length,
+      checked_at: checkedAt,
+      why: "Solana RPC endpoint rejected by URL safety policy",
+    };
+  }
+
+  const results = await Promise.all(
+    target.urls.map((url) => checkSolanaEndpoint({ post, url, expectedCluster: target.expectedCluster })),
+  );
+
+  if (results.every((r) => r.ok)) {
+    const firstGenesis = results[0].genesis;
+    if (results.some((r) => r.genesis !== firstGenesis)) {
+      return {
+        state: "down",
+        cluster: null,
+        slot: null,
+        rpc_count: results.length,
+        checked_at: checkedAt,
+        why: "Solana RPC endpoints disagree on cluster",
+      };
+    }
+    const minSlot = results.reduce((m, r) => (r.slot < m ? r.slot : m), results[0].slot);
+    return {
+      state: "ok",
+      cluster: results[0].cluster,
+      slot: minSlot,
+      rpc_count: results.length,
+      checked_at: checkedAt,
+      why: null,
+    };
+  }
+
+  let worstReason = "rpc_error";
+  for (const r of results) {
+    if (!r.ok && SOL_REASON_RANK.indexOf(r.reason) > SOL_REASON_RANK.indexOf(worstReason)) {
+      worstReason = r.reason;
+    }
+  }
+  const seenClusters = new Set(results.map((r) => r.cluster).filter(Boolean));
+  const cluster = target.expectedCluster || (seenClusters.size === 1 ? [...seenClusters][0] : null);
+  return {
+    state: "down",
+    cluster,
+    slot: null,
+    rpc_count: results.length,
+    checked_at: checkedAt,
+    why: SOL_REASON_WHY[worstReason] || SOL_REASON_WHY.rpc_error,
+  };
 }
 
 /**
@@ -208,23 +543,44 @@ function createNodeCheck({
   post,
   now = Date.now,
   settings,
-  profiles = () => ["sepolia", "production"],
+  profiles = () => ["sepolia", ...MAINNET_PROFILES],
   intervalMs = 15000,
   checkpoint = CHECKPOINT,
   mainnetWanted = () => true,
+  solDir = null,
+  solanaWanted = null,
+  fsApi = null,
   autoStart = true,
   setIntervalFn = setInterval,
   clearIntervalFn = clearInterval,
 }) {
   let status = {
     noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null },
-    eth: { state: "unreachable", chain_id: null, endpoints: 0, checked_at: null, fee: null, fees: {}, production: { state: "idle" } },
+    eth: { state: "unreachable", chain_id: null, endpoints: 0, checked_at: null, fee: null, fees: {}, production: { state: "idle" }, profiles: {} },
+    solana: { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null },
   };
-  let mainnetUntil = 0; // the time up to which the page's ask for the production fee keeps the mainnet endpoints in the check
+  const wantedMainnetUntil = new Map(); // profile -> expiry ms for page-requested mainnet fees
   let okSinceStart = false;
   const lastFees = {}; // profile -> { base_fee_wei, block, at, profile }: the last good read, kept with its own time
   let timer = null;
   let running = null;
+
+  function resolveSolanaActive() {
+    if (typeof solanaWanted === "function") {
+      try {
+        const ans = solanaWanted();
+        if (ans && typeof ans === "object") return { active: ans.active === true, cluster: ans.cluster || null, profile: ans.profile || null, rpcs: Array.isArray(ans.rpcs) ? ans.rpcs : null };
+        if (ans === true) return { active: true, cluster: null, profile: null, rpcs: null };
+        return { active: false, cluster: null, profile: null, rpcs: null };
+      } catch {
+        return { active: false, cluster: null, profile: null, rpcs: null };
+      }
+    }
+    if (typeof solDir === "string" && solDir) {
+      return detectActiveSolanaSwap(solDir, fsApi);
+    }
+    return null;
+  }
 
   async function runOnce() {
     let s;
@@ -234,26 +590,60 @@ function createNodeCheck({
       s = {};
     }
     const t = now();
-    let asked = false;
+    const activeMainnets = new Set();
+    let askedAny = false;
     try {
-      asked = mainnetWanted() === true;
+      const ans = mainnetWanted();
+      if (ans === true) {
+        askedAny = true;
+        for (const p of MAINNET_PROFILES) activeMainnets.add(p);
+      } else if (ans && typeof ans[Symbol.iterator] === "function" && typeof ans !== "string") {
+        for (const p of ans) {
+          if (typeof p === "string" && MAINNET_PROFILE_SET.has(p)) {
+            activeMainnets.add(p);
+            askedAny = true;
+          }
+        }
+      }
     } catch {
-      asked = true; // an unreadable answer errs toward asking
+      askedAny = true; // an unreadable answer errs toward asking
+      for (const p of MAINNET_PROFILES) activeMainnets.add(p);
     }
-    const useMainnet = asked || t < mainnetUntil;
-    const wantedProfiles = profiles().filter((p) => p !== "production" || useMainnet);
-    const [noid, eth] = await Promise.all([
+    for (const [prof, until] of wantedMainnetUntil.entries()) {
+      if (t < until) activeMainnets.add(prof);
+      else wantedMainnetUntil.delete(prof);
+    }
+    const useMainnet = askedAny || activeMainnets.size > 0;
+    const configuredProfiles = profiles();
+    const wantedProfiles = configuredProfiles.filter((p) => !MAINNET_PROFILE_SET.has(p) || activeMainnets.has(p));
+    const solanaActive = resolveSolanaActive();
+    const [noid, eth, solana] = await Promise.all([
       checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
       checkEth({ post, now, settings: s, profiles: wantedProfiles }),
+      checkSolana({ post, now, settings: s, solanaActive, useMainnet }),
     ]);
     if (noid.state === "ok") okSinceStart = true;
     for (const [profile, f] of Object.entries(eth.fees || {})) lastFees[profile] = { base_fee_wei: f.base_fee_wei, block: f.block, at: t, profile };
     // the profile the page shows: Ethereum mainnet when it has been read, else the first read one in the order of the profiles
-    const order = ["production", ...profiles(), "sepolia", "rehearsal"];
+    const order = ["production", ...configuredProfiles, "sepolia", "rehearsal"];
     const shown = order.find((p) => lastFees[p]);
+    const ethProfiles = {};
+    for (const p of configuredProfiles) {
+      if (MAINNET_PROFILE_SET.has(p)) {
+        ethProfiles[p] = activeMainnets.has(p)
+          ? (eth.by_profile && eth.by_profile[p]) || { state: "unreachable", endpoints: 0, chain_id: null }
+          : { state: "idle" };
+      } else if (eth.by_profile && eth.by_profile[p]) {
+        ethProfiles[p] = eth.by_profile[p];
+      }
+    }
+    const productionStatus = activeMainnets.has("production")
+      ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null }
+      : { state: "idle" };
     status = {
       noid: { state: noid.state, tip: noid.tip, chain_checked: noid.chain_checked, ok_since_start: okSinceStart, checked_at: t },
-      eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: useMainnet ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null } : { state: "idle" } },
+      eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: productionStatus, profiles: ethProfiles },
+      solana,
     };
     return status;
   }
@@ -272,11 +662,17 @@ function createNodeCheck({
   return {
     status: () => JSON.parse(JSON.stringify(status)),
     checkOnce,
-    /** The page asked for the production fee (the new-swap form is set to mainnet): the mainnet endpoints are in the check for ten minutes. The first ask after an idle spell starts a check at once. */
-    wantMainnet() {
-      const was = now() < mainnetUntil;
-      mainnetUntil = now() + MAINNET_WANTED_MS;
-      if (!was && status.eth.production && status.eth.production.state === "idle" && autoStart) checkOnce().catch(() => {});
+    /** The page asked for a mainnet profile's fee (defaults to "production" when omitted): only that profile's endpoints are polled for ten minutes. The first ask after an idle spell starts a check at once. */
+    wantMainnet(profile) {
+      const target = profile === undefined || profile === null || profile === "" ? "production" : profile;
+      if (typeof target !== "string" || !MAINNET_PROFILE_SET.has(target)) return;
+      const t = now();
+      const was = t < (wantedMainnetUntil.get(target) || 0);
+      wantedMainnetUntil.set(target, t + MAINNET_WANTED_MS);
+      const curState = target === "production"
+        ? status.eth.production && status.eth.production.state
+        : status.eth.profiles && status.eth.profiles[target] ? status.eth.profiles[target].state : "idle";
+      if (!was && (!curState || curState === "idle") && autoStart) checkOnce().catch(() => {});
     },
     stop() {
       if (timer) clearIntervalFn(timer);
@@ -331,4 +727,24 @@ async function httpPost(url, body, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   }
 }
 
-module.exports = { createNodeCheck, httpPost, isLoopback, hasProductionRun, MAINNET_WANTED_MS, CHECKPOINT, CHAIN_IDS, NOID_BEHIND_S, ETH_BEHIND_S };
+module.exports = {
+  createNodeCheck,
+  httpPost,
+  isLoopback,
+  isSafeRpcUrl,
+  activeMainnetProfiles,
+  hasProductionRun,
+  detectActiveSolanaSwap,
+  checkSolana,
+  MAINNET_WANTED_MS,
+  MAINNET_PROFILES,
+  LEGACY_GAS_PROFILES,
+  CHECKPOINT,
+  CHAIN_IDS,
+  NOID_BEHIND_S,
+  ETH_BEHIND_S,
+  SOL_MAINNET_GENESIS,
+  SOL_DEVNET_GENESIS,
+  SOL_GENESIS_HASHES,
+  SOL_DEFAULT_RPCS,
+};

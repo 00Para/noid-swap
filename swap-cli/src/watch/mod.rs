@@ -820,11 +820,27 @@ pub struct EthObservation {
 }
 
 impl EthObservation {
+    /// Whether `block_number` is final under both the node's `finalized` tag and a minimum confirmation floor.
+    /// When `min_confirmations > 0` (Polygon PoS: 64, BSC PoSA: 30), requires BOTH `finalized_block >= block_number`
+    /// AND `latest_block.saturating_sub(block_number) >= min_confirmations`.
+    pub fn block_finalized(&self, block_number: u64, min_confirmations: u64) -> bool {
+        let Some(fin) = self.finalized_block else {
+            return false;
+        };
+        if fin < block_number {
+            return false;
+        }
+        if min_confirmations > 0 && self.latest_block.saturating_sub(block_number) < min_confirmations {
+            return false;
+        }
+        true
+    }
+
     /// Bob's lock is finalized when the finalized block number has reached its block.
     pub fn lock_finalized(&self) -> bool {
-        match (&self.lock, self.finalized_block) {
-            (Some(lock), Some(fin)) => fin >= lock.block_number,
-            _ => false,
+        match &self.lock {
+            Some(lock) => self.block_finalized(lock.block_number, 0),
+            None => false,
         }
     }
 
@@ -843,9 +859,15 @@ impl EthObservation {
 
     /// The lock `lock_id` is finalized when the finalized block number has reached its block.
     pub fn lock_finalized_id(&self, lock_id: &[u8; 32]) -> bool {
-        match (self.find_lock(lock_id), self.finalized_block) {
-            (Some(lock), Some(fin)) => fin >= lock.block_number,
-            _ => false,
+        self.lock_finalized_id_with_min_confs(lock_id, 0)
+    }
+
+    /// The lock `lock_id` is finalized when `finalized_block >= lock.block_number` AND (when `min_confirmations > 0`)
+    /// `latest_block.saturating_sub(lock.block_number) >= min_confirmations`.
+    pub fn lock_finalized_id_with_min_confs(&self, lock_id: &[u8; 32], min_confirmations: u64) -> bool {
+        match self.find_lock(lock_id) {
+            Some(lock) => self.block_finalized(lock.block_number, min_confirmations),
+            None => false,
         }
     }
 

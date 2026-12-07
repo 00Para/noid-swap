@@ -31,8 +31,9 @@ use crate::solkey::{parse_pubkey, parse_pubkey_strict, SolKey, SolKeyRecord};
 use crate::state::Role;
 use crate::swapfile::{
     atomic_write, atomic_write_new, ClientRSelfTest, EncryptedSecret, KdfParams, Passphrase,
-    SwapFileError,
+    SwapFileError, WalletRecord,
 };
+use crate::wallet::key::WalletKey;
 use crate::watch::hexbytes;
 
 pub const SOL_SWAPFILE_VERSION: u32 = 1;
@@ -40,6 +41,11 @@ pub const SOL_SWAPFILE_CHAIN: &str = "solana";
 
 /// Dedicated associated-data label for Alice's sealed claim secret in a Solana swap file.
 pub const AAD_LABEL_SOL_CLAIM_SECRET: &[u8] = b"noid-swap/sol-swapfile/v1/claim-secret";
+
+/// Dedicated associated-data label for Alice's sealed Parano1d swap wallet in a Solana swap file.
+/// Strictly separate from ETH [`crate::swapfile::AAD_LABEL_WALLET`], [`AAD_LABEL_SOL_CLAIM_SECRET`],
+/// and [`crate::solkey::AAD_LABEL_SOL_KEY`] so blobs can never cross-open.
+pub const AAD_LABEL_SOL_WALLET: &[u8] = b"noid-swap/sol-swapfile/v1/wallet-secret";
 
 /// Allowed Solana pending-intent action kinds.
 pub const SOL_INTENT_KINDS: [&str; 4] = ["lock_sol", "reveal_sol", "refund_sol", "close_sol"];
@@ -565,6 +571,10 @@ pub struct SolSwapFile {
     /// Optional throwaway Solana Ed25519 swap key for this role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sol_key: Option<SolKeyRecord>,
+    /// Alice's optional managed Parano1d swap wallet sealed under [`AAD_LABEL_SOL_WALLET`]
+    /// bound to `public.digest()`, `address`, and `payout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<WalletRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_lock_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -623,6 +633,7 @@ impl SolSwapFile {
             sealed_secret: Some(sealed),
             revealed_secret_hex: None,
             sol_key: None,
+            wallet: None,
             observed_lock_id: None,
             observed_timelock: None,
             observed_escrow_pda: None,
@@ -651,6 +662,7 @@ impl SolSwapFile {
             sealed_secret: None,
             revealed_secret_hex: None,
             sol_key: None,
+            wallet: None,
             observed_lock_id: None,
             observed_timelock: None,
             observed_escrow_pda: None,
@@ -706,12 +718,20 @@ impl SolSwapFile {
                 self.role_sol_pubkey_b58()
             )));
         }
-        // Alice's Solana swap key seed must NEVER equal her swap claim secret!
+        // Alice's Solana swap key seed must NEVER equal her swap claim secret or NOID swap wallet secret!
         if self.role == Role::Alice && self.sealed_secret.is_some() {
             let claim = self.decrypt_secret(pass)?;
             if ct_eq32(claim.bytes(), key.secret().bytes()) {
                 return Err(SwapFileError::Invalid(
                     "Solana swap key seed must not equal Alice's swap claim secret".into(),
+                ));
+            }
+        }
+        if self.role == Role::Alice && self.wallet.is_some() {
+            let noid_wallet = self.decrypt_noid_wallet(pass)?;
+            if ct_eq32(noid_wallet.master().bytes(), key.secret().bytes()) {
+                return Err(SwapFileError::Invalid(
+                    "Solana swap key seed must not equal Alice's Parano1d swap wallet secret".into(),
                 ));
             }
         }
@@ -731,6 +751,120 @@ impl SolSwapFile {
             .open(pass, self.public.digest())
             .map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         if key.pubkey_b58() != self.role_sol_pubkey_b58() {
+            return Err(SwapFileError::SecretMismatch);
+        }
+        Ok(key)
+    }
+
+    /// Seal Alice's managed Parano1d swap wallet into this Solana swap file under
+    /// [`AAD_LABEL_SOL_WALLET`], bound to `public.digest()`, `wallet.address`, and `payout`.
+    /// Refuses Bob role, refuses overwriting an existing wallet, refuses public test vectors,
+    /// verifies `wallet_secret != claim_secret` (and `!= sol_key` if attached) in constant time,
+    /// verifies `wallet.address == public.alice_noid`, and validates a distinct bech32m `payout`.
+    pub fn attach_noid_wallet(
+        &mut self,
+        key: &WalletKey,
+        payout: &str,
+        pass: &Passphrase,
+        kdf: &KdfParams,
+    ) -> Result<(), SwapFileError> {
+        if self.role != Role::Alice {
+            return Err(SwapFileError::Invalid(
+                "a Parano1d swap wallet belongs in Alice's Solana swap file only".into(),
+            ));
+        }
+        if self.wallet.is_some() {
+            return Err(SwapFileError::Invalid(
+                "this Solana swap file already has a sealed Parano1d swap wallet; refusing to overwrite"
+                    .into(),
+            ));
+        }
+        if key.master().is_public_test_vector() {
+            return Err(SwapFileError::PublicTestVector);
+        }
+        let claim = self.decrypt_secret(pass)?;
+        if ct_eq32(claim.bytes(), key.master().bytes()) {
+            return Err(SwapFileError::Invalid(
+                "Parano1d swap wallet secret must not equal Alice's swap claim secret".into(),
+            ));
+        }
+        if self.sol_key.is_some() {
+            let sol_key = self.decrypt_sol_key(pass)?;
+            if ct_eq32(sol_key.secret().bytes(), key.master().bytes()) {
+                return Err(SwapFileError::Invalid(
+                    "Parano1d swap wallet secret must not equal Alice's Solana swap key seed".into(),
+                ));
+            }
+        }
+        let addr = key.address();
+        if addr.to_bech32() != self.public.alice_noid {
+            return Err(SwapFileError::Invalid(format!(
+                "Parano1d swap wallet address {} does not match swap alice_noid {}",
+                addr.to_bech32(),
+                self.public.alice_noid
+            )));
+        }
+        if payout.trim() != payout {
+            return Err(SwapFileError::Invalid(
+                "wallet payout address must not have leading or trailing whitespace".into(),
+            ));
+        }
+        let payout_addr = Address::parse(payout)
+            .map_err(|e| SwapFileError::Invalid(format!("wallet payout address: {e}")))?;
+        let payout_bech = payout_addr.to_bech32();
+        if payout_addr == addr {
+            return Err(SwapFileError::Invalid(
+                "wallet payout address must differ from the swap wallet address".into(),
+            ));
+        }
+        if payout_bech == self.public.bob_noid {
+            return Err(SwapFileError::Invalid(
+                "wallet payout address must not equal bob_noid".into(),
+            ));
+        }
+        if payout_bech == self.public.contract_root {
+            return Err(SwapFileError::Invalid(
+                "wallet payout address must not equal contract_root".into(),
+            ));
+        }
+        if payout_bech == self.public.claim_authority {
+            return Err(SwapFileError::Invalid(
+                "wallet payout address must not equal claim_authority".into(),
+            ));
+        }
+        let rec = WalletRecord::seal_with_label(
+            AAD_LABEL_SOL_WALLET,
+            key.master(),
+            &addr,
+            Some(&payout_addr),
+            pass,
+            kdf,
+            self.public.digest(),
+        )?;
+        self.wallet = Some(rec);
+        self.validate()
+    }
+
+    /// Decrypt Alice's sealed Parano1d swap wallet strictly under [`AAD_LABEL_SOL_WALLET`]
+    /// and `self.public.digest()`.
+    pub fn decrypt_noid_wallet(&self, pass: &Passphrase) -> Result<WalletKey, SwapFileError> {
+        if self.role != Role::Alice {
+            return Err(SwapFileError::Invalid(
+                "a Parano1d swap wallet belongs in Alice's Solana swap file only".into(),
+            ));
+        }
+        let w = self.wallet.as_ref().ok_or_else(|| {
+            SwapFileError::Invalid(
+                "this Solana swap file has no sealed Parano1d swap wallet".into(),
+            )
+        })?;
+        let m = w.open_with_label(AAD_LABEL_SOL_WALLET, pass, self.public.digest())?;
+        if m.is_public_test_vector() {
+            return Err(SwapFileError::PublicTestVector);
+        }
+        let key = WalletKey::from_secret(m);
+        let derived = key.address().to_bech32();
+        if derived != self.public.alice_noid || derived != w.address {
             return Err(SwapFileError::SecretMismatch);
         }
         Ok(key)
@@ -1009,6 +1143,67 @@ impl SolSwapFile {
                     rec.pubkey,
                     self.role_sol_pubkey_b58()
                 )));
+            }
+        }
+        if let Some(w) = &self.wallet {
+            if self.role != Role::Alice {
+                return Err(SwapFileError::Invalid(
+                    "a Parano1d swap wallet belongs in Alice's Solana swap file only".into(),
+                ));
+            }
+            w.secret.kdf.check_bounds()?;
+            if w.secret.sealed_to != self.public.digest() {
+                return Err(SwapFileError::PublicSectionModified);
+            }
+            if w.address.trim() != w.address {
+                return Err(SwapFileError::Invalid(
+                    "wallet.address must not have leading or trailing whitespace".into(),
+                ));
+            }
+            let w_addr = Address::parse(&w.address)
+                .map_err(|e| SwapFileError::Invalid(format!("wallet.address: {e}")))?;
+            if w.address != self.public.alice_noid || w_addr.to_bech32() != self.public.alice_noid {
+                return Err(SwapFileError::Invalid(
+                    "wallet.address does not match public.alice_noid".into(),
+                ));
+            }
+            let Some(payout_str) = &w.payout else {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout is required for a Solana Parano1d swap wallet".into(),
+                ));
+            };
+            if payout_str.trim() != payout_str {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout must not have leading or trailing whitespace".into(),
+                ));
+            }
+            let payout_addr = Address::parse(payout_str)
+                .map_err(|e| SwapFileError::Invalid(format!("wallet.payout: {e}")))?;
+            let payout_bech = payout_addr.to_bech32();
+            if payout_bech != *payout_str {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout must be canonical lowercase bech32m".into(),
+                ));
+            }
+            if payout_addr == w_addr {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout must differ from wallet.address".into(),
+                ));
+            }
+            if payout_bech == self.public.bob_noid {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout must not equal public.bob_noid".into(),
+                ));
+            }
+            if payout_bech == self.public.contract_root {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout must not equal public.contract_root".into(),
+                ));
+            }
+            if payout_bech == self.public.claim_authority {
+                return Err(SwapFileError::Invalid(
+                    "wallet.payout must not equal public.claim_authority".into(),
+                ));
             }
         }
         if self.revealed_secret_hex.is_some() {
@@ -1455,5 +1650,214 @@ mod tests {
         let mut ws_pub = public;
         ws_pub.sol.alice_receiver = format!(" {}", ws_pub.sol.alice_receiver);
         assert!(ws_pub.verify_terms().is_err());
+    }
+
+    #[test]
+    fn noid_wallet_attach_decrypt_domain_separation_tamper_and_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alice-wallet.sol.json");
+        let pass = Passphrase::new("solana-wallet-passphrase-999");
+        let wrong_pass = Passphrase::new("wrong-passphrase-9999999");
+        let kdf = KdfParams::fast_for_tests();
+
+        let claim_secret = Secret::from_bytes([0x42u8; 32]);
+        let wallet_secret = Secret::from_bytes([0x77u8; 32]);
+        let wallet_key = WalletKey::from_secret(wallet_secret.clone());
+        let alice_noid = wallet_key.address();
+        let bob_noid = test_addr(0xbb);
+        let payout_addr = test_addr(0xcc);
+        let other_payout = test_addr(0xdd);
+        let prog = pubkey_b58(&[0x11u8; 32]);
+        let alice_sol = pubkey_b58(&[0x22u8; 32]);
+        let bob_sol = pubkey_b58(&[0x33u8; 32]);
+
+        let public = SolSwapPublic::build_alice(
+            &claim_secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &prog,
+            &alice_sol,
+            &bob_sol,
+            None,
+            &alice_noid,
+            &bob_noid,
+            10_000_000,
+            10_000,
+            crate::params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+
+        // 1. Bob role refuses attach_noid_wallet and validate() refuses wallet on Bob
+        let mut bob = SolSwapFile::new_bob(public.clone(), None, 1_750_000_000).unwrap();
+        assert!(bob
+            .attach_noid_wallet(&wallet_key, &payout_addr.to_bech32(), &pass, &kdf)
+            .is_err());
+
+        let mut alice =
+            SolSwapFile::new_alice(public.clone(), &claim_secret, &pass, &kdf, 1_750_000_000)
+                .unwrap();
+
+        // 2. Public test vector wallet secret refused
+        let tv_wallet = WalletKey::from_secret(Secret::from_bytes(htlc_harness::seq_bytes(0)));
+        assert_eq!(
+            alice.attach_noid_wallet(&tv_wallet, &payout_addr.to_bech32(), &pass, &kdf),
+            Err(SwapFileError::PublicTestVector)
+        );
+
+        // 3. wallet_secret == claim_secret refused (even when alice_noid matches claim_secret's stock addr)
+        let same_as_claim_wallet = WalletKey::from_secret(claim_secret.clone());
+        let same_pub = SolSwapPublic::build_alice(
+            &claim_secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &prog,
+            &alice_sol,
+            &bob_sol,
+            None,
+            &same_as_claim_wallet.address(),
+            &bob_noid,
+            10_000_000,
+            10_000,
+            crate::params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let mut same_alice =
+            SolSwapFile::new_alice(same_pub, &claim_secret, &pass, &kdf, 1_750_000_000).unwrap();
+        let err = same_alice
+            .attach_noid_wallet(&same_as_claim_wallet, &payout_addr.to_bech32(), &pass, &kdf)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("claim secret"), "{err}");
+
+        // 4. Mismatched wallet.address != public.alice_noid refused
+        let wrong_wallet = WalletKey::from_secret(Secret::from_bytes([0x88u8; 32]));
+        assert!(alice
+            .attach_noid_wallet(&wrong_wallet, &payout_addr.to_bech32(), &pass, &kdf)
+            .is_err());
+
+        // 5. Invalid/non-distinct payouts refused (whitespace, invalid bech32m, self, bob, contract_root, claim_authority)
+        for bad_payout in [
+            format!(" {}", payout_addr.to_bech32()),
+            "not-a-bech32m-address".to_string(),
+            alice_noid.to_bech32(),
+            bob_noid.to_bech32(),
+            public.contract_root.clone(),
+            public.claim_authority.clone(),
+        ] {
+            assert!(
+                alice.attach_noid_wallet(&wallet_key, &bad_payout, &pass, &kdf).is_err(),
+                "bad payout should be refused: {bad_payout}"
+            );
+        }
+
+        // 6. Valid attach, save_new, load, decrypt roundtrip
+        alice
+            .attach_noid_wallet(&wallet_key, &payout_addr.to_bech32(), &pass, &kdf)
+            .unwrap();
+
+        // 7. Overwrite refused
+        let err = alice
+            .attach_noid_wallet(&wallet_key, &other_payout.to_bech32(), &pass, &kdf)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+
+        // 8. Cross-key check: sol_key with same 32-byte seed as wallet_secret refused
+        let dup_sol_key = SolKey::new(wallet_secret.clone(), [0x22u8; 32]).unwrap();
+        assert!(alice.attach_sol_key(&dup_sol_key, &pass, &kdf).is_err());
+
+        alice.save_new(&path).unwrap();
+        let loaded = SolSwapFile::load(&path).unwrap();
+        let decrypted = loaded.decrypt_noid_wallet(&pass).unwrap();
+        assert_eq!(decrypted.master().bytes(), wallet_secret.bytes());
+        assert_eq!(decrypted.address(), alice_noid);
+        assert_eq!(
+            loaded.wallet.as_ref().unwrap().payout.as_deref(),
+            Some(payout_addr.to_bech32().as_str())
+        );
+
+        // Wrong passphrase fails
+        assert_eq!(loaded.decrypt_noid_wallet(&wrong_pass).unwrap_err(), SwapFileError::WrongPassphrase);
+
+        // 9. Strict domain separation:
+        //    - ETH `WalletRecord::open` (AAD_LABEL_WALLET) CANNOT open Solana WalletRecord
+        let sol_rec = loaded.wallet.as_ref().unwrap();
+        assert_eq!(
+            sol_rec.open(&pass, loaded.public.digest()),
+            Err(SwapFileError::WrongPassphrase)
+        );
+        //    - ETH `WalletRecord::seal` (AAD_LABEL_WALLET) CANNOT be opened by SolSwapFile::decrypt_noid_wallet
+        let eth_rec = WalletRecord::seal(
+            &wallet_secret,
+            &alice_noid,
+            Some(&payout_addr),
+            &pass,
+            &kdf,
+            loaded.public.digest(),
+        )
+        .unwrap();
+        let mut cross_file = loaded.clone();
+        cross_file.wallet = Some(eth_rec);
+        assert_eq!(
+            cross_file.decrypt_noid_wallet(&pass).unwrap_err(),
+            SwapFileError::WrongPassphrase
+        );
+        //    - Claim secret label CANNOT open wallet blob, and wallet label CANNOT open claim secret blob
+        assert_eq!(
+            sol_rec.open_with_label(AAD_LABEL_SOL_CLAIM_SECRET, &pass, loaded.public.digest()),
+            Err(SwapFileError::WrongPassphrase)
+        );
+        assert_eq!(
+            loaded
+                .sealed_secret
+                .as_ref()
+                .unwrap()
+                .open_labeled(&pass, loaded.public.digest(), AAD_LABEL_SOL_WALLET, &[]),
+            Err(SwapFileError::WrongPassphrase)
+        );
+
+        // 10. AAD tamper rejection:
+        //    - Modifying payout breaks AEAD tag even though the new payout passes structural validate()
+        let mut tampered_payout = loaded.clone();
+        tampered_payout.wallet.as_mut().unwrap().payout = Some(other_payout.to_bech32());
+        assert!(tampered_payout.validate().is_ok());
+        assert_eq!(
+            tampered_payout.decrypt_noid_wallet(&pass).unwrap_err(),
+            SwapFileError::WrongPassphrase
+        );
+
+        //    - Modifying public.contract_root breaks digest & AEAD even if sealed_to is rewritten
+        let mut tampered_root = loaded.clone();
+        tampered_root.public.contract_root = other_payout.to_bech32();
+        assert_eq!(
+            tampered_root.decrypt_noid_wallet(&pass).unwrap_err(),
+            SwapFileError::PublicSectionModified
+        );
+        tampered_root.wallet.as_mut().unwrap().secret.sealed_to = tampered_root.public.digest();
+        assert_eq!(
+            tampered_root.decrypt_noid_wallet(&pass).unwrap_err(),
+            SwapFileError::WrongPassphrase
+        );
+
+        //    - Modifying public.alice_noid breaks digest & AEAD
+        let mut tampered_alice = loaded.clone();
+        tampered_alice.public.alice_noid = other_payout.to_bech32();
+        tampered_alice.wallet.as_mut().unwrap().address = other_payout.to_bech32();
+        tampered_alice.wallet.as_mut().unwrap().secret.sealed_to = tampered_alice.public.digest();
+        assert_eq!(
+            tampered_alice.decrypt_noid_wallet(&pass).unwrap_err(),
+            SwapFileError::WrongPassphrase
+        );
+
+        // 11. Bob validate() rejects a manually injected wallet record
+        bob.wallet = loaded.wallet.clone();
+        assert!(bob.validate().is_err());
+
+        // 12. Missing payout on Alice wallet rejected by validate()
+        let mut missing_payout = loaded;
+        missing_payout.wallet.as_mut().unwrap().payout = None;
+        assert!(missing_payout.validate().is_err());
     }
 }

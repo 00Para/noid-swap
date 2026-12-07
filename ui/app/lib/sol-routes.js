@@ -35,12 +35,18 @@ const FORBIDDEN_HTTP_SECRET_KEYS = new Set([
   "privkey",
   "sealed",
   "sealed_secret",
+  "master_secret",
   "wallet_secret",
   "wallet_path",
   "walletpath",
 ]);
 
-const SOL_GET_ROUTES = Object.freeze(["/api/sol/state", "/api/sol/swaps/:id"]);
+const SOL_GET_ROUTES = Object.freeze([
+  "/api/sol/state",
+  "/api/sol/swaps/:id",
+  "/api/sol/swaps/:id/bundle",
+  "/api/sol/swaps/:id/autopilot",
+]);
 const SOL_POST_ROUTES = Object.freeze([
   "/api/sol/invitation/parse",
   "/api/sol/invitation/encode",
@@ -50,7 +56,15 @@ const SOL_POST_ROUTES = Object.freeze([
   "/api/sol/swaps/selftest",
   "/api/sol/swaps/tick",
   "/api/sol/swaps/status",
+  "/api/sol/swaps/balance",
+  "/api/sol/swaps/noid-balance",
+  "/api/sol/swaps/deposit-plan",
   "/api/sol/swaps/action",
+  "/api/sol/swaps/sweep",
+  "/api/sol/swaps/autopilot/arm",
+  "/api/sol/swaps/autopilot/disarm",
+  "/api/sol/swaps/autopilot/clear-needs-you",
+  "/api/sol/swaps/backup",
 ]);
 
 const ROUTE_ALLOWLISTS = Object.freeze({
@@ -121,6 +135,11 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "timelock",
     "generate_sol_key",
     "generateSolKey",
+    "generate_noid_wallet",
+    "generateNoidWallet",
+    "noid_payout",
+    "noidPayout",
+    "offer",
     "bundle",
     "bundle_id",
     "bundleId",
@@ -194,6 +213,32 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "claim_cutoff_secs",
     "claimCutoffSecs",
   ]),
+  "/api/sol/swaps/balance": new Set([
+    "id",
+    "asset",
+    "rpc",
+    "rpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
+  ]),
+  "/api/sol/swaps/noid-balance": new Set([
+    "id",
+    "noid_rpc",
+    "noidRpc",
+    "noid_rpc_2",
+    "noidRpc2",
+    "noid_rpc2_is_remote",
+    "noidRpc2IsRemote",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+  ]),
   "/api/sol/swaps/action": new Set([
     "id",
     "action",
@@ -236,6 +281,75 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "ignore_rotation_guard",
     "ignoreRotationGuard",
   ]),
+  "/api/sol/swaps/sweep": new Set([
+    "id",
+    "to",
+    "asset",
+    "close_ata",
+    "closeAta",
+    "force_sol_with_tokens",
+    "forceSolWithTokens",
+    "send",
+    "typed_confirm",
+    "typedConfirm",
+    "rpc",
+    "rpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "commitment",
+    "genesis_hash",
+    "genesisHash",
+    "priority_fee",
+    "priorityFee",
+    "max_priority_fee",
+    "maxPriorityFee",
+  ]),
+  "/api/sol/swaps/deposit-plan": new Set([
+    "id",
+    "sol_rpc",
+    "solRpc",
+    "sol_rpc_2",
+    "solRpc2",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+    "priority_fee",
+    "priorityFee",
+    "max_priority_fee",
+    "maxPriorityFee",
+  ]),
+  "/api/sol/swaps/autopilot/arm": new Set([
+    "id",
+    "statements",
+    "typed_amount",
+    "typedAmount",
+    "auto_sweep",
+    "autoSweep",
+    "sweep_to",
+    "sweepTo",
+    "sol_rpc",
+    "solRpc",
+    "sol_rpc_2",
+    "solRpc2",
+    "noid_rpc",
+    "noidRpc",
+    "noid_rpc_2",
+    "noidRpc2",
+    "noid_rpc2_is_remote",
+    "noidRpc2IsRemote",
+    "sol_rpc2_is_remote",
+    "solRpc2IsRemote",
+    "allow_single_rpc",
+    "allowSingleRpc",
+    "allow_plain_http",
+    "allowPlainHttp",
+  ]),
+  "/api/sol/swaps/autopilot/disarm": new Set(["id"]),
+  "/api/sol/swaps/autopilot/clear-needs-you": new Set(["id"]),
+  "/api/sol/swaps/backup": new Set(["id"]),
 });
 
 function httpError(status, message, extra = {}) {
@@ -371,6 +485,28 @@ function optRpcInput(val, fieldName) {
   throw httpError(400, `${fieldName} must be a URL string or array of URL strings`);
 }
 
+function normalizeRpcPair(rpc, rpc2, label = "RPC") {
+  const urls = [];
+  if (Array.isArray(rpc)) {
+    for (const item of rpc) {
+      if (typeof item === "string" && item.length > 0) urls.push(item);
+    }
+  } else if (typeof rpc === "string" && rpc.length > 0) {
+    urls.push(rpc);
+  }
+  if (typeof rpc2 === "string" && rpc2.length > 0) {
+    urls.push(rpc2);
+  }
+  if (urls.length > 2) {
+    throw httpError(400, `At most 2 ${label} RPC URLs are supported`);
+  }
+  return {
+    rpc: urls[0] || undefined,
+    rpc2: urls[1] || undefined,
+    urls,
+  };
+}
+
 function optStringArray(val, fieldName) {
   if (val === undefined || val === null) return undefined;
   if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) {
@@ -432,6 +568,21 @@ function checkAuth(req, method, opts) {
   return null;
 }
 
+function sanitizeSolHandoverView(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.stopped === true) return null;
+  const isVerified = raw.verified === true || raw.sig_verified === true;
+  if (!isVerified) return null;
+  const rawLine =
+    typeof raw.check_line === "string"
+      ? raw.check_line.trim().toLowerCase()
+      : typeof raw.checked_digest === "string" && /^[0-9a-f]{64}$/.test(raw.checked_digest)
+        ? raw.checked_digest.slice(0, 16)
+        : "";
+  if (!/^[0-9a-f]{16}$/.test(rawLine)) return null;
+  return { verified: true, check_line: rawLine };
+}
+
 /**
  * Create Solana UI backend route handlers.
  * @param {object} [opts]
@@ -442,9 +593,92 @@ function createSolRoutes(opts = {}) {
   const sendFn = typeof opts.send === "function" ? opts.send : defaultSend(opts.csp || DEFAULT_CSP);
   const scrub = typeof ops.scrubUrlCreds === "function" ? ops.scrubUrlCreds : solOpsModule.scrubUrlCreds;
 
+  function assertNotAutopilotArmedForManualSend(id) {
+    const ap = opts.solAutopilot;
+    if (ap && typeof ap.isArmed === "function" && ap.isArmed(id)) {
+      throw httpError(
+        409,
+        "Solana Autopilot is currently ON for this swap. Turn off Autopilot before sending manual transactions.",
+        { code: "autopilot_armed" }
+      );
+    }
+  }
+
+  async function withAutopilotSwapLock(id, fn) {
+    const ap = opts.solAutopilot;
+    if (!ap) return fn();
+    if (typeof ap.withSwapLock === "function") {
+      let called = false;
+      let result;
+      const lockRes = await ap.withSwapLock(id, async () => {
+        called = true;
+        result = await fn();
+        return result;
+      });
+      if (!called && lockRes && lockRes.busy === true) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            code: (typeof lockRes.code === "string" && lockRes.code) || "swap_busy",
+            error: scrub(
+              (typeof lockRes.error === "string" && lockRes.error) ||
+                "A Solana swap operation is already running for this swap."
+            ),
+          },
+        };
+      }
+      return called ? result : lockRes;
+    }
+    if (typeof ap.isInFlight === "function" && ap.isInFlight(id)) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          code: "swap_busy",
+          error: "A Solana swap operation is already running for this swap.",
+        },
+      };
+    }
+    return fn();
+  }
+
   async function dispatchGet(pathname) {
     if (pathname === "/api/sol/state") {
       return { status: 200, body: ops.getCapabilities() };
+    }
+    const bundleMatch = /^\/api\/sol\/swaps\/([^/]+)\/bundle$/.exec(pathname);
+    if (bundleMatch) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(bundleMatch[1]);
+      } catch {
+        throw httpError(400, "Malformed swap id encoding");
+      }
+      return {
+        status: 200,
+        body: ops.readSolBundle({ id: decoded }),
+      };
+    }
+    const autopilotMatch = /^\/api\/sol\/swaps\/([^/]+)\/autopilot$/.exec(pathname);
+    if (autopilotMatch) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(autopilotMatch[1]);
+      } catch {
+        throw httpError(400, "Malformed swap id encoding");
+      }
+      if (!opts.solAutopilot || typeof opts.solAutopilot.status !== "function") {
+        return {
+          status: 503,
+          body: { ok: false, error: "Solana autopilot is not enabled in this session." },
+        };
+      }
+      const autopilot = opts.solAutopilot.status(decoded);
+      return {
+        status: 200,
+        body: { ok: true, autopilot },
+      };
     }
     const match = /^\/api\/sol\/swaps\/([^/]+)$/.exec(pathname);
     if (match) {
@@ -455,11 +689,21 @@ function createSolRoutes(opts = {}) {
         throw httpError(400, "Malformed swap id encoding");
       }
       const swap = ops.getSwap(decoded);
+      let handover = null;
+      if (typeof opts.readSolHandover === "function") {
+        try {
+          handover = sanitizeSolHandoverView(await opts.readSolHandover(decoded, swap));
+        } catch {
+          handover = null;
+        }
+      }
+      const swapOut = handover ? { ...swap, handover } : swap;
       return {
         status: 200,
         body: {
           ok: true,
-          swap,
+          swap: swapOut,
+          ...(handover ? { handover } : {}),
           nextAction: swap.nextAction,
           fundNoid: swap.fundNoid,
           expectedConfirms: swap.expectedConfirms,
@@ -469,6 +713,40 @@ function createSolRoutes(opts = {}) {
       };
     }
     return null;
+  }
+
+  // The fields a swap made from a posted offer takes from the offer itself: a caller may not name them (a different amount or address would not be the offer's swap).
+  const OFFER_OWN_FIELDS = [
+    "id", "profile", "asset", "program_id", "programId", "bob_sender", "bobSender", "alice_noid", "aliceNoid", "bob_noid", "bobNoid", "amount_micronoid", "amountMicronoid",
+    "noid_amount", "noidAmount", "sol_amount_units", "solAmountUnits", "sol_amount", "solAmount", "fee_estimate", "feeEstimate", "h_create", "hCreate", "generate_sol_key", "generateSolKey",
+    "generate_noid_wallet", "generateNoidWallet", "noid_payout", "noidPayout",
+  ];
+  /** Bob's swap file from one of his own posted offers (0.4.1): the name, the terms, the Solana address and the sealed key all come from the offer's folder. */
+  async function createFromOffer(body, bundleVal) {
+    const offers = opts.offerKeys;
+    if (!offers || typeof offers.keyFor !== "function") throw httpError(409, "Offers are not available here.");
+    const offerId = reqString(body.offer, "offer");
+    if (reqString(body.role, "role") !== "bob") throw httpError(400, "A swap made from an offer is Bob's: the person who gives SOL or USDC.");
+    for (const k of OFFER_OWN_FIELDS) if (body[k] !== undefined) throw httpError(400, `A swap made from an offer takes its ${k} from the offer.`);
+    const k = offers.keyFor(offerId);
+    return ops.keygenAndCreateSwap({
+      id: k.swapId,
+      role: "bob",
+      profile: "sol-mainnet",
+      asset: k.asset.toLowerCase(),
+      programId: k.program,
+      bobSender: k.pubkey,
+      bobNoid: k.bobNoid,
+      amountMicronoid: k.noidMicronoid,
+      solAmountUnits: k.solAmountUnits,
+      aliceReceiver: optString(pickAlias(body, "alice_receiver", "aliceReceiver"), "alice_receiver"),
+      timelock: optIntOrNumericStr(body.timelock, "timelock"),
+      offerKey: { keyFile: k.keyFile, pubkey: k.pubkey },
+      bundle: bundleVal,
+      bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
+      noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+      allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+    });
   }
 
   async function dispatchPost(pathname, body) {
@@ -543,6 +821,7 @@ function createSolRoutes(opts = {}) {
         ) {
           throw httpError(400, "bundle must be a JSON object or JSON string");
         }
+        if (body.offer !== undefined) return { status: 200, body: await createFromOffer(body, bundleVal) };
         const res = await ops.keygenAndCreateSwap({
           id: reqString(body.id, "id"),
           role: reqString(body.role, "role"),
@@ -561,6 +840,8 @@ function createSolRoutes(opts = {}) {
           hCreate: optIntOrNumericStr(pickAlias(body, "h_create", "hCreate"), "h_create"),
           timelock: optIntOrNumericStr(body.timelock, "timelock"),
           generateSolKey: optBool(pickAlias(body, "generate_sol_key", "generateSolKey"), "generate_sol_key"),
+          generateNoidWallet: optBool(pickAlias(body, "generate_noid_wallet", "generateNoidWallet"), "generate_noid_wallet"),
+          noidPayout: optString(pickAlias(body, "noid_payout", "noidPayout"), "noid_payout"),
           bundle: bundleVal,
           bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
           noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
@@ -576,15 +857,18 @@ function createSolRoutes(opts = {}) {
           if (body.force !== undefined) {
             throw httpError(400, '"force" is only valid for op="clear"');
           }
-          const res = await ops.runSolIntentSet({
+          const params = {
             id,
             kind: reqString(body.kind, "kind"),
             lockId: reqString(pickAlias(body, "lock_id", "lockId"), "lock_id"),
             escrowPda: reqString(pickAlias(body, "escrow_pda", "escrowPda"), "escrow_pda"),
             timelock: optIntOrNumericStr(body.timelock, "timelock"),
             signature: optString(body.signature, "signature"),
+          };
+          return withAutopilotSwapLock(id, async () => {
+            const res = await ops.runSolIntentSet(params);
+            return { status: 200, body: res };
           });
-          return { status: 200, body: res };
         }
         if (op === "clear") {
           for (const extra of ["kind", "lock_id", "lockId", "escrow_pda", "escrowPda", "timelock", "signature"]) {
@@ -592,27 +876,31 @@ function createSolRoutes(opts = {}) {
               throw httpError(400, `"${extra}" is only valid for op="set"`);
             }
           }
-          const res = await ops.runSolIntentClear({
-            id,
-            force: optBool(body.force, "force"),
+          const force = optBool(body.force, "force");
+          return withAutopilotSwapLock(id, async () => {
+            const res = await ops.runSolIntentClear({ id, force });
+            return { status: 200, body: res };
           });
-          return { status: 200, body: res };
         }
         throw httpError(400, 'op must be "set" or "clear"');
       }
 
       case "/api/sol/swaps/selftest": {
-        const res = await ops.runSolSelftest({
-          id: reqString(body.id, "id"),
+        const id = reqString(body.id, "id");
+        const params = {
+          id,
           callHeight: optIntOrNumericStr(pickAlias(body, "call_height", "callHeight"), "call_height"),
           noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+        };
+        return withAutopilotSwapLock(id, async () => {
+          const res = await ops.runSolSelftest(params);
+          return { status: 200, body: res };
         });
-        return { status: 200, body: res };
       }
 
       case "/api/sol/swaps/tick": {
-        const res = await ops.runSolTick({
+        const tickParams = {
           id: reqString(body.id, "id"),
           write: optBool(body.write, "write"),
           noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
@@ -627,8 +915,15 @@ function createSolRoutes(opts = {}) {
           escrowPda: optString(pickAlias(body, "escrow_pda", "escrowPda"), "escrow_pda"),
           closedBy: optString(pickAlias(body, "closed_by", "closedBy"), "closed_by"),
           genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
-        });
-        return { status: 200, body: res };
+        };
+        const execTick = async () => {
+          const res = await ops.runSolTick(tickParams);
+          if (typeof opts.onSolRpcHint === "function" && res && res.swap) {
+            opts.onSolRpcHint(res.swap.profile, tickParams);
+          }
+          return { status: 200, body: res };
+        };
+        return tickParams.write === true ? withAutopilotSwapLock(tickParams.id, execTick) : execTick();
       }
 
       case "/api/sol/swaps/status": {
@@ -646,6 +941,229 @@ function createSolRoutes(opts = {}) {
         return { status: 200, body: res };
       }
 
+      case "/api/sol/swaps/balance": {
+        const res = await ops.runSolBalance({
+          id: reqString(body.id, "id"),
+          asset: optString(body.asset, "asset"),
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/noid-balance": {
+        const res = await ops.runSolNoidWalletBalance({
+          id: reqString(body.id, "id"),
+          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+          noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+        });
+        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/deposit-plan": {
+        const planParams = {
+          id: reqString(body.id, "id"),
+          solRpc: optRpcInput(pickAlias(body, "sol_rpc", "solRpc"), "sol_rpc"),
+          solRpc2: optString(pickAlias(body, "sol_rpc_2", "solRpc2"), "sol_rpc_2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          priorityFee: optIntOrNumericStr(pickAlias(body, "priority_fee", "priorityFee"), "priority_fee"),
+          maxPriorityFee: optIntOrNumericStr(pickAlias(body, "max_priority_fee", "maxPriorityFee"), "max_priority_fee"),
+        };
+        const res = await ops.runSolDepositPlan(planParams);
+        if (!res || res.ok !== true) {
+          const code = res && typeof res.code === "string" ? res.code : undefined;
+          const status =
+            res && Number.isInteger(res.status) && res.status >= 400 && res.status < 600
+              ? res.status
+              : code === "SWAP_NOT_FOUND"
+                ? 404
+                : code === "MAINNET_NOT_DEPLOYED"
+                  ? 409
+                  : code === "TIMEOUT"
+                    ? 504
+                    : 400;
+          return {
+            status,
+            body: {
+              ok: false,
+              error: scrub((res && res.error) || "Solana deposit plan failed"),
+              ...(code ? { code } : {}),
+            },
+          };
+        }
+        if (typeof opts.onSolRpcHint === "function" && res.plan) {
+          const prof = res.plan.swap && typeof res.plan.swap.profile === "string" ? res.plan.swap.profile : null;
+          if (prof) opts.onSolRpcHint(prof, planParams);
+        }
+        return { status: 200, body: { ok: true, plan: res.plan } };
+      }
+
+      case "/api/sol/swaps/autopilot/arm": {
+        if (!opts.solAutopilot || typeof opts.solAutopilot.arm !== "function") {
+          return {
+            status: 503,
+            body: { ok: false, error: "Solana autopilot is not enabled in this session." },
+          };
+        }
+        const id = reqString(body.id, "id");
+        const statements = body.statements;
+        if (statements !== undefined) {
+          if (Array.isArray(statements)) {
+            if (!statements.every((s) => typeof s === "string")) {
+              throw httpError(400, "statements array must contain only string ids");
+            }
+          } else if (statements !== null && typeof statements === "object") {
+            for (const k of Object.getOwnPropertyNames(statements)) {
+              if (typeof statements[k] !== "boolean") {
+                throw httpError(400, `statements["${solOpsModule.stripControlChars(k).slice(0, 40)}"] must be true or false`);
+              }
+            }
+          } else {
+            throw httpError(400, "statements must be an array of statement ids or a boolean map");
+          }
+        }
+        const typedAmount = optString(pickAlias(body, "typed_amount", "typedAmount"), "typed_amount");
+        const autoSweep = optBool(pickAlias(body, "auto_sweep", "autoSweep"), "auto_sweep") === true;
+        const sweepTo = optString(pickAlias(body, "sweep_to", "sweepTo"), "sweep_to") ?? null;
+
+        const rawSolRpc = optRpcInput(pickAlias(body, "sol_rpc", "solRpc"), "sol_rpc");
+        const rawSolRpc2 = optString(pickAlias(body, "sol_rpc_2", "solRpc2"), "sol_rpc_2");
+        const rawNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+        const rawNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+        const noidRpc2IsRemote = optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote");
+        const solRpc2IsRemote = optBool(pickAlias(body, "sol_rpc2_is_remote", "solRpc2IsRemote"), "sol_rpc2_is_remote");
+        const allowSingleRpc = optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc");
+        const allowPlainHttp = optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http");
+
+        const solPair = normalizeRpcPair(rawSolRpc, rawSolRpc2, "Solana");
+        const noidPair = normalizeRpcPair(rawNoidRpc, rawNoidRpc2, "Parano1d");
+        const solRpc = solPair.rpc;
+        const solRpc2 = solPair.rpc2;
+        const noidRpc = noidPair.rpc;
+        const noidRpc2 = noidPair.rpc2;
+
+        const hasSolRpc = solPair.urls.length > 0;
+        const hasNoidRpc = noidPair.urls.length > 0;
+        const hasAnyRpcHint =
+          hasSolRpc ||
+          hasNoidRpc ||
+          noidRpc2IsRemote !== undefined ||
+          solRpc2IsRemote !== undefined ||
+          allowSingleRpc !== undefined ||
+          allowPlainHttp !== undefined;
+
+        if (hasAnyRpcHint) {
+          const swap = ops.getSwap(id);
+          if (swap.profile === "sol-mainnet") {
+            if (allowSingleRpc === true) {
+              throw httpError(400, "sol-mainnet forbids allow_single_rpc");
+            }
+            if (allowPlainHttp === true) {
+              throw httpError(400, "sol-mainnet forbids allow_plain_http");
+            }
+          }
+          if (hasSolRpc) {
+            const checkedSol = solOpsModule.validateRpcList({
+              profile: swap.profile,
+              rpc: solRpc,
+              rpc2: solRpc2,
+              allowSingleRpc: allowSingleRpc === true,
+              allowPlainHttp: allowPlainHttp === true,
+              label: "Solana",
+            });
+            if (swap.profile === "sol-mainnet" && checkedSol.urls.some((u) => u.toLowerCase().startsWith("http://"))) {
+              throw httpError(400, "sol-mainnet requires https:// Solana RPC endpoints (plain http:// refused)");
+            }
+          }
+          if (hasNoidRpc) {
+            solOpsModule.validateRpcList({
+              profile: swap.profile,
+              rpc: noidRpc,
+              rpc2: noidRpc2,
+              allowSingleRpc: allowSingleRpc === true,
+              allowPlainHttp: allowPlainHttp === true,
+              label: "Parano1d",
+            });
+          }
+        }
+
+        const autopilot = opts.solAutopilot.arm({
+          swapId: id,
+          statements,
+          typedAmount,
+          autoSweep,
+          sweepTo,
+        });
+
+        if (hasAnyRpcHint && typeof opts.setSolRpcConfig === "function") {
+          opts.setSolRpcConfig(id, {
+            ...(hasSolRpc ? { solRpc, solRpc2: solRpc2 || null } : {}),
+            ...(hasNoidRpc ? { noidRpc, noidRpc2: noidRpc2 || null } : {}),
+            ...(noidRpc2IsRemote !== undefined ? { noidRpc2IsRemote } : {}),
+            ...(solRpc2IsRemote !== undefined ? { solRpc2IsRemote } : {}),
+            ...(allowSingleRpc !== undefined ? { allowSingleRpc } : {}),
+            ...(allowPlainHttp !== undefined ? { allowPlainHttp } : {}),
+          });
+        }
+
+        return { status: 200, body: { ok: true, autopilot } };
+      }
+
+      case "/api/sol/swaps/autopilot/disarm": {
+        if (!opts.solAutopilot || typeof opts.solAutopilot.disarm !== "function") {
+          return {
+            status: 503,
+            body: { ok: false, error: "Solana autopilot is not enabled in this session." },
+          };
+        }
+        const id = reqString(body.id, "id");
+        const autopilot = opts.solAutopilot.disarm(id, "user");
+        return { status: 200, body: { ok: true, autopilot } };
+      }
+
+      case "/api/sol/swaps/autopilot/clear-needs-you": {
+        if (!opts.solAutopilot || typeof opts.solAutopilot.clearNeedsYou !== "function") {
+          return {
+            status: 503,
+            body: { ok: false, error: "Solana autopilot is not enabled in this session." },
+          };
+        }
+        const id = reqString(body.id, "id");
+        const autopilot = opts.solAutopilot.clearNeedsYou(id);
+        return { status: 200, body: { ok: true, autopilot } };
+      }
+
+      case "/api/sol/swaps/backup": {
+        const id = reqString(body.id, "id");
+        if (typeof opts.backupSolSwap !== "function") {
+          return {
+            status: 409,
+            body: { ok: false, error: "Backup saving is available in the desktop program only." },
+          };
+        }
+        const out = await opts.backupSolSwap(id);
+        if (out && typeof out === "object" && Number.isInteger(out.status) && out.body && typeof out.body === "object") {
+          return { status: out.status, body: out.body };
+        }
+        if (out && typeof out === "object" && out.ok === false) {
+          const st = Number.isInteger(out.httpStatus) && out.httpStatus >= 400 && out.httpStatus < 600 ? out.httpStatus : 409;
+          return {
+            status: st,
+            body: { ok: false, error: scrub(out.error || "Solana swap backup failed") },
+          };
+        }
+        const statusStr = out && typeof out.status === "string" ? out.status : "saved";
+        return { status: 200, body: { ok: true, status: statusStr } };
+      }
+
       case "/api/sol/swaps/action": {
         const id = reqString(body.id, "id");
         const action = reqString(body.action, "action").trim().toLowerCase();
@@ -656,9 +1174,12 @@ function createSolRoutes(opts = {}) {
         const andClose = optBool(pickAlias(body, "and_close", "andClose"), "and_close");
         const typedConfirm = optString(pickAlias(body, "typedConfirm", "typed_confirm"), "typedConfirm");
 
-        // Pre-validate typedConfirm & Mainnet fail-closed guard at route layer too.
+        // Pre-validate typedConfirm, autopilot armed guard, & Mainnet fail-closed guard at route layer too.
         const swap = ops.getSwap(id);
         solOpsModule.assertMainnetFailClosed(swap.profile);
+        if (send) {
+          assertNotAutopilotArmedForManualSend(id);
+        }
         const confirmKind =
           action === "refund" && andClose === true
             ? "refund_close"
@@ -680,7 +1201,7 @@ function createSolRoutes(opts = {}) {
         }
 
         if (action === "claim_noid") {
-          const res = await ops.runSolClaimNoid({
+          const claimParams = {
             id,
             send,
             typedConfirm,
@@ -692,11 +1213,51 @@ function createSolRoutes(opts = {}) {
             allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
             fee: optIntOrNumericStr(body.fee, "fee"),
             ignoreRotationGuard: optBool(pickAlias(body, "ignore_rotation_guard", "ignoreRotationGuard"), "ignore_rotation_guard"),
+          };
+          return withAutopilotSwapLock(id, async () => {
+            if (send) assertNotAutopilotArmedForManualSend(id);
+            const res = await ops.runSolClaimNoid(claimParams);
+            return { status: 200, body: res };
           });
-          return { status: 200, body: res };
         }
 
-        const res = await ops.runSolHtlcAction({
+        if (action === "fund_noid" || action === "refund_noid" || action === "sweep_noid") {
+          const walletParams = {
+            id,
+            send,
+            typedConfirm,
+            noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+            noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+            noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+            submitRpcs: optStringArray(pickAlias(body, "submit_rpcs", "submitRpcs"), "submit_rpcs"),
+            allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+            allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          };
+          return withAutopilotSwapLock(id, async () => {
+            if (send) assertNotAutopilotArmedForManualSend(id);
+            const runner =
+              action === "fund_noid"
+                ? ops.runSolFundNoid
+                : action === "refund_noid"
+                  ? ops.runSolRecoverNoid
+                  : ops.runSolSweepNoid;
+            const res = await runner(walletParams);
+            if (res && (res.maybeSent === true || (res.result && res.result.outcome === "maybe_sent"))) {
+              return {
+                status: 504,
+                body: {
+                  ok: false,
+                  code: "MAYBE_SENT",
+                  maybeSent: true,
+                  error: scrub((res && res.error) || `${action} broadcast outcome is uncertain (maybe_sent)`),
+                },
+              };
+            }
+            return { status: 200, body: res };
+          });
+        }
+
+        const htlcParams = {
           id,
           action,
           send,
@@ -715,8 +1276,58 @@ function createSolRoutes(opts = {}) {
           maxAttempts: optIntOrNumericStr(pickAlias(body, "max_attempts", "maxAttempts"), "max_attempts"),
           andClose,
           allowNoIntent: optBool(pickAlias(body, "allow_no_intent", "allowNoIntent"), "allow_no_intent"),
+        };
+        return withAutopilotSwapLock(id, async () => {
+          if (send) assertNotAutopilotArmedForManualSend(id);
+          const res = await ops.runSolHtlcAction(htlcParams);
+          return { status: 200, body: res };
         });
-        return { status: 200, body: res };
+      }
+
+      case "/api/sol/swaps/sweep": {
+        const id = reqString(body.id, "id");
+        const to = reqString(body.to, "to");
+        const asset = optString(body.asset, "asset") || "sol";
+        const send = optBool(body.send, "send") === true;
+        const typedConfirm = optString(pickAlias(body, "typedConfirm", "typed_confirm"), "typedConfirm");
+
+        const swap = ops.getSwap(id);
+        solOpsModule.assertMainnetFailClosed(swap.profile);
+        if (send) {
+          assertNotAutopilotArmedForManualSend(id);
+        }
+        if (send) {
+          const expected = ops.expectedSweepConfirmText(swap, { asset, to });
+          if (typeof typedConfirm !== "string" || typedConfirm.trim() !== expected) {
+            throw httpError(400, `typedConfirm is required when send=true (expected: ${expected})`, {
+              code: "CONFIRM_REQUIRED",
+              expectedConfirm: expected,
+            });
+          }
+        }
+
+        const sweepParams = {
+          id,
+          to,
+          asset,
+          send,
+          typedConfirm,
+          closeAta: optBool(pickAlias(body, "close_ata", "closeAta"), "close_ata"),
+          forceSolWithTokens: optBool(pickAlias(body, "force_sol_with_tokens", "forceSolWithTokens"), "force_sol_with_tokens"),
+          rpc: optRpcInput(body.rpc, "rpc"),
+          rpc2: optString(body.rpc2, "rpc2"),
+          allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
+          allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
+          commitment: optString(body.commitment, "commitment"),
+          genesisHash: optString(pickAlias(body, "genesis_hash", "genesisHash"), "genesis_hash"),
+          priorityFee: optIntOrNumericStr(pickAlias(body, "priority_fee", "priorityFee"), "priority_fee"),
+          maxPriorityFee: optIntOrNumericStr(pickAlias(body, "max_priority_fee", "maxPriorityFee"), "max_priority_fee"),
+        };
+        return withAutopilotSwapLock(id, async () => {
+          if (send) assertNotAutopilotArmedForManualSend(id);
+          const res = await ops.runSolSweep(sweepParams);
+          return { status: 200, body: res };
+        });
       }
 
       default:
@@ -732,6 +1343,8 @@ function createSolRoutes(opts = {}) {
     };
     if (e && typeof e.code === "string") body.code = e.code;
     if (e && typeof e.expectedConfirm === "string") body.expectedConfirm = e.expectedConfirm;
+    if (e && typeof e.expected === "string") body.expected = e.expected;
+    if (e && Array.isArray(e.missing)) body.missing = e.missing;
     if (e && typeof e.maybeSent === "boolean") body.maybeSent = e.maybeSent;
     return { status, body };
   }

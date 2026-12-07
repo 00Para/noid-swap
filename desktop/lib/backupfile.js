@@ -9,12 +9,24 @@
  *   or cloud-duplicated file still opens.
  *
  * Inner plain text (UTF-8 JSON, <= 1 MiB):
- *   { "v": 1, "kind": "no1d-swap-backup", "made_by": "x.y.z", "made_at": "<UTC ISO>", "seq": <int>,
- *     "run_id": "<32 hex>", "role": "alice"|"bob", "profile": "sepolia"|"rehearsal"|"production", "chain_id": <int>,
- *     "phase": "<phase>", "safety_digest": "<64 hex>",
- *     "registry": { "hashlock": "<64 hex>", "role": "alice"|"bob" },
- *     "files": [ { "path": "...", "sha256": "<64 hex>", "b64": "<base64>" }, ... ],
- *     "home":  [ { "path": "lock-sent/<chain>-<40 hex>-<64 hex>.json", "sha256": "<64 hex>", "b64": "<base64>" } ] }
+ *   ETH swap (kind "no1d-swap-backup"):
+ *     { "v": 1, "kind": "no1d-swap-backup", "made_by": "x.y.z", "made_at": "<UTC ISO>", "seq": <int>,
+ *       "run_id": "<32 hex>", "role": "alice"|"bob", "profile": "sepolia"|"rehearsal"|"production"|..., "chain_id": <int>,
+ *       "phase": "<phase>", "safety_digest": "<64 hex>",
+ *       "registry": { "hashlock": "<64 hex>", "role": "alice"|"bob" },
+ *       "files": [ { "path": "...", "sha256": "<64 hex>", "b64": "<base64>" }, ... ],
+ *       "home":  [ { "path": "lock-sent/<chain>-<40 hex>-<64 hex>.json", "sha256": "<64 hex>", "b64": "<base64>" } ] }
+ *   Solana swap (kind "no1d-sol-swap-backup"):
+ *     { "v": 1, "kind": "no1d-sol-swap-backup", "made_by": "x.y.z", "made_at": "<UTC ISO>", "seq": <int>,
+ *       "run_id": "<32 hex>", "swap_name": "<stem>", "role": "alice"|"bob",
+ *       "profile": "sol-mainnet"|"sol-devnet"|"sol-rehearsal", "chain_id": 0,
+ *       "phase": "<phase>", "safety_digest": "<64 hex>",
+ *       "files": [ { "path": "<swap_name>.sol.json|...", "sha256": "<64 hex>", "b64": "<base64>" }, ... ] }
+ *   Solana offer (kind "no1d-sol-offer-backup"):
+ *     { "v": 1, "kind": "no1d-sol-offer-backup", "made_by": "x.y.z", "made_at": "<UTC ISO>", "seq": <int>,
+ *       "run_id": "<32 hex>", "offer_id": "<32 hex>", "swap_name": "offer-<12 hex>",
+ *       "profile": "sol-mainnet", "chain_id": 0, "safety_digest": "<64 hex>",
+ *       "files": [ { "path": "offer.json"|"sol-key.json"|"offer-post.json", "sha256": "<64 hex>", "b64": "<base64>" }, ... ] }
  */
 
 const crypto = require("crypto");
@@ -24,6 +36,8 @@ const { versionParts, compareParts } = require("./releasefile");
 const OUTER_VERSION = 1;
 const INNER_VERSION = 1;
 const INNER_KIND = "no1d-swap-backup";
+const SOL_SWAP_KIND = "no1d-sol-swap-backup";
+const SOL_OFFER_KIND = "no1d-sol-offer-backup";
 const SEALED_LABEL = "swap-backup";
 const SEALED_NAME = "swap-backup";
 const MAX_OUTER_BYTES = 4 * 1024 * 1024;
@@ -47,11 +61,87 @@ const INNER_KEYS = Object.freeze([
   "files",
   "home",
 ]);
+const SOL_SWAP_INNER_KEYS = Object.freeze([
+  "v",
+  "kind",
+  "made_by",
+  "made_at",
+  "seq",
+  "run_id",
+  "swap_name",
+  "role",
+  "profile",
+  "chain_id",
+  "phase",
+  "safety_digest",
+  "files",
+]);
+const SOL_OFFER_INNER_KEYS = Object.freeze([
+  "v",
+  "kind",
+  "made_by",
+  "made_at",
+  "seq",
+  "run_id",
+  "offer_id",
+  "swap_name",
+  "profile",
+  "chain_id",
+  "safety_digest",
+  "files",
+]);
 const ENTRY_KEYS = Object.freeze(["path", "sha256", "b64"]);
 const REGISTRY_KEYS = Object.freeze(["hashlock", "role"]);
 
 const ROLES = Object.freeze(["alice", "bob"]);
-const PROFILES = Object.freeze(["sepolia", "rehearsal", "production"]);
+const SOL_PROFILES = Object.freeze(["sol-mainnet", "sol-devnet", "sol-rehearsal"]);
+const SOL_SWAP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SOL_SWAP_ALICE_ONLY_SUFFIXES = Object.freeze([
+  ".sol.json.wallet-fund.json",
+  ".sol.json.wallet-recover.json",
+  ".sol.json.wallet-sweep.json",
+]);
+const SOL_SWAP_ALLOWED_SUFFIXES = Object.freeze([
+  ".sol.json",
+  ".sol.json.solkey.json",
+  ".bundle.json",
+  ...SOL_SWAP_ALICE_ONLY_SUFFIXES,
+]);
+const SOL_OFFER_ALLOWED_PATHS = Object.freeze([
+  "offer.json",
+  "sol-key.json",
+  "offer-post.json",
+]);
+const SOL_OFFER_ALLOWED_SET = new Set(SOL_OFFER_ALLOWED_PATHS);
+const PROFILES = Object.freeze([
+  "sepolia",
+  "rehearsal",
+  "production",
+  "base",
+  "base-sepolia",
+  "optimism",
+  "optimism-sepolia",
+  "arbitrum",
+  "arbitrum-sepolia",
+  "polygon",
+  "polygon-amoy",
+  "bsc",
+  "bsc-testnet",
+]);
+const PROFILE_CHAINS = Object.freeze({
+  production: 1,
+  sepolia: 11155111,
+  base: 8453,
+  "base-sepolia": 84532,
+  optimism: 10,
+  "optimism-sepolia": 11155420,
+  arbitrum: 42161,
+  "arbitrum-sepolia": 421614,
+  polygon: 137,
+  "polygon-amoy": 80002,
+  bsc: 56,
+  "bsc-testnet": 97,
+});
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX24 = /^[0-9a-f]{24}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
@@ -152,6 +242,61 @@ function isAllowedBackupPath(relPath) {
   if (typeof relPath !== "string" || !relPath) return false;
   if (relPath.includes("\\") || relPath.includes("\0") || relPath.includes("..") || relPath.startsWith("/") || /^[A-Za-z]:/.test(relPath)) return false;
   return ALLOWED_SET.has(relPath);
+}
+
+function isValidSolSwapName(name) {
+  if (typeof name !== "string" || !SOL_SWAP_NAME_RE.test(name)) return false;
+  if (name === "." || name === ".." || name.includes("..")) return false;
+  if (name.toLowerCase().endsWith(".json")) return false;
+  return true;
+}
+
+/**
+ * Deterministic 32-hex vault run_id for a Solana swap or offer name.
+ * Matches `ui/app/server.js:solVaultRunId` and `desktop/tools/recovery.js:solPassphraseOf` byte-for-byte.
+ */
+function solBackupRunId(swapName) {
+  if (typeof swapName !== "string" || !swapName) {
+    throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+  }
+  const stem = swapName.endsWith(".sol.json") ? swapName.slice(0, -".sol.json".length) : swapName;
+  if (!isValidSolSwapName(stem)) {
+    throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+  }
+  if (isRunId(stem)) return stem;
+  return crypto.createHash("sha256").update(`no1d-swap/sol/v1\0${stem}`).digest("hex").slice(0, 32);
+}
+
+function solSwapAllowedPaths(swapName, role) {
+  if (!isValidSolSwapName(swapName)) {
+    throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+  }
+  const suffixes =
+    role === "bob"
+      ? SOL_SWAP_ALLOWED_SUFFIXES.filter((s) => !SOL_SWAP_ALICE_ONLY_SUFFIXES.includes(s))
+      : SOL_SWAP_ALLOWED_SUFFIXES;
+  return Object.freeze(suffixes.map((s) => `${swapName}${s}`));
+}
+
+const SOL_SWAP_ALLOWED_PATHS = solSwapAllowedPaths;
+
+function isSolSwapAliceOnlyPath(relPath, swapName) {
+  if (typeof relPath !== "string" || !relPath || !isValidSolSwapName(swapName)) return false;
+  if (relPath.includes("/") || relPath.includes("\\") || relPath.includes("\0") || relPath.includes("..") || /^[A-Za-z]:/.test(relPath)) return false;
+  return SOL_SWAP_ALICE_ONLY_SUFFIXES.some((s) => relPath === `${swapName}${s}`);
+}
+
+function isAllowedSolSwapPath(relPath, swapName, role) {
+  if (typeof relPath !== "string" || !relPath || !isValidSolSwapName(swapName)) return false;
+  if (relPath.includes("/") || relPath.includes("\\") || relPath.includes("\0") || relPath.includes("..") || /^[A-Za-z]:/.test(relPath)) return false;
+  if (role !== undefined && role !== "alice" && isSolSwapAliceOnlyPath(relPath, swapName)) return false;
+  return SOL_SWAP_ALLOWED_SUFFIXES.some((s) => relPath === `${swapName}${s}`);
+}
+
+function isAllowedSolOfferPath(relPath) {
+  if (typeof relPath !== "string" || !relPath) return false;
+  if (relPath.includes("/") || relPath.includes("\\") || relPath.includes("\0") || relPath.includes("..") || /^[A-Za-z]:/.test(relPath)) return false;
+  return SOL_OFFER_ALLOWED_SET.has(relPath);
 }
 
 /** First duplicate key in a valid JSON text, or null. */
@@ -278,59 +423,142 @@ function checkEntry(entry, allowPath) {
 }
 
 function profileMatchesChain(profile, chainId) {
-  if (profile === "production") return chainId === 1;
-  if (profile === "sepolia") return chainId === 11155111;
-  return Number.isInteger(chainId) && chainId > 0;
+  if (Object.prototype.hasOwnProperty.call(PROFILE_CHAINS, profile)) {
+    return chainId === PROFILE_CHAINS[profile];
+  }
+  if (profile === "rehearsal") return Number.isInteger(chainId) && chainId > 0;
+  return false;
+}
+
+function pickField(obj, camel, snake) {
+  const hasC = Object.prototype.hasOwnProperty.call(obj, camel) && obj[camel] !== undefined;
+  const hasS = Object.prototype.hasOwnProperty.call(obj, snake) && obj[snake] !== undefined;
+  if (hasC && hasS && obj[camel] !== obj[snake]) {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
+  return hasC ? obj[camel] : hasS ? obj[snake] : undefined;
+}
+
+function normEntryList(arr) {
+  return (Array.isArray(arr) ? arr : []).map((it) => {
+    if (it && Buffer.isBuffer(it.bytes)) {
+      return { path: it.path, sha256: sha256Hex(it.bytes), b64: it.bytes.toString("base64") };
+    }
+    return { path: it && it.path, sha256: it && it.sha256, b64: it && it.b64 };
+  });
+}
+
+function finalizePlainBuf(inner, expectedRunId) {
+  const buf = Buffer.from(`${JSON.stringify(inner)}\n`, "utf8");
+  if (buf.length > MAX_PLAIN_BYTES) {
+    buf.fill(0);
+    throw new BackupFileError(WORDS.TOO_LARGE, "too_large");
+  }
+  try {
+    // Self-validate everything with the exact strict parser
+    parsePlain(buf, { expectedRunId });
+  } catch (e) {
+    buf.fill(0);
+    throw e;
+  }
+  return buf;
+}
+
+function buildSolSwapPlain(input) {
+  const runId = pickField(input, "runId", "run_id");
+  const swapName = pickField(input, "swapName", "swap_name");
+  const chainId = pickField(input, "chainId", "chain_id");
+  const files = normEntryList(input.files);
+  if (ROLES.includes(input.role) && input.role !== "alice" && isValidSolSwapName(swapName)) {
+    for (const ent of files) {
+      if (isSolSwapAliceOnlyPath(ent && ent.path, swapName)) {
+        throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+      }
+    }
+  }
+  const payload = {
+    v: INNER_VERSION,
+    kind: SOL_SWAP_KIND,
+    made_by: pickField(input, "madeBy", "made_by"),
+    made_at: pickField(input, "madeAt", "made_at"),
+    seq: input.seq,
+    run_id: runId,
+    swap_name: swapName,
+    role: input.role,
+    profile: input.profile,
+    chain_id: chainId !== undefined ? chainId : 0,
+    phase: input.phase,
+    safety_digest: pickField(input, "safetyDigest", "safety_digest"),
+    files,
+  };
+  return finalizePlainBuf(payload, runId);
 }
 
 /**
  * Validates and builds the inner backup payload Buffer (<= 1 MiB).
- * `files` and `home` entries may pass either `{ path, bytes }` or `{ path, sha256, b64 }`.
+ * Dispatches on `payload.kind`:
+ *   - undefined or "no1d-swap-backup" -> ETH swap backup (unchanged)
+ *   - "no1d-sol-swap-backup"          -> Solana swap backup
+ *   - "no1d-sol-offer-backup"         -> Solana offer backup
+ * `files` (and ETH `home`) entries may pass either `{ path, bytes }` or `{ path, sha256, b64 }`.
  */
-function buildPlain({ madeBy, madeAt, seq, runId, role, profile, chainId, phase, safetyDigest, registry, files, home = [] }) {
-  const normList = (arr) =>
-    (Array.isArray(arr) ? arr : []).map((it) => {
-      if (it && Buffer.isBuffer(it.bytes)) {
-        return { path: it.path, sha256: sha256Hex(it.bytes), b64: it.bytes.toString("base64") };
-      }
-      return { path: it && it.path, sha256: it && it.sha256, b64: it && it.b64 };
-    });
-  const payload = {
-    v: INNER_VERSION,
-    kind: INNER_KIND,
-    made_by: madeBy,
-    made_at: madeAt,
-    seq,
-    run_id: runId,
-    role,
-    profile,
-    chain_id: chainId,
-    phase,
-    safety_digest: safetyDigest,
-    registry,
-    files: normList(files),
-    home: normList(home),
-  };
-  const buf = Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
-  if (buf.length > MAX_PLAIN_BYTES) throw new BackupFileError(WORDS.TOO_LARGE, "too_large");
-  // Self-validate everything with the exact strict parser
-  parsePlain(buf, { expectedRunId: runId });
-  return buf;
+function buildPlain(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+  }
+  const kind = Object.prototype.hasOwnProperty.call(input, "kind") && input.kind !== undefined ? input.kind : INNER_KIND;
+
+  if (kind === INNER_KIND) {
+    const { madeBy, madeAt, seq, runId, role, profile, chainId, phase, safetyDigest, registry, files, home = [] } = input;
+    const payload = {
+      v: INNER_VERSION,
+      kind: INNER_KIND,
+      made_by: madeBy,
+      made_at: madeAt,
+      seq,
+      run_id: runId,
+      role,
+      profile,
+      chain_id: chainId,
+      phase,
+      safety_digest: safetyDigest,
+      registry,
+      files: normEntryList(files),
+      home: normEntryList(home),
+    };
+    return finalizePlainBuf(payload, runId);
+  }
+
+  if (kind === SOL_SWAP_KIND) {
+    return buildSolSwapPlain(input);
+  }
+
+  if (kind === SOL_OFFER_KIND) {
+    const runId = pickField(input, "runId", "run_id");
+    const offerId = pickField(input, "offerId", "offer_id");
+    const swapName = pickField(input, "swapName", "swap_name");
+    const chainId = pickField(input, "chainId", "chain_id");
+    const payload = {
+      v: INNER_VERSION,
+      kind: SOL_OFFER_KIND,
+      made_by: pickField(input, "madeBy", "made_by"),
+      made_at: pickField(input, "madeAt", "made_at"),
+      seq: input.seq,
+      run_id: runId,
+      offer_id: offerId,
+      swap_name: swapName,
+      profile: input.profile,
+      chain_id: chainId !== undefined ? chainId : 0,
+      safety_digest: pickField(input, "safetyDigest", "safety_digest"),
+      files: normEntryList(input.files),
+    };
+    return finalizePlainBuf(payload, runId);
+  }
+
+  throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
 }
 
-/**
- * Strictly parses and validates the decrypted backup payload.
- * Options:
- *   expectedRunId?: string        — must match inner run_id
- *   currentVersion?: string       — x.y.z; refuses made_by > currentVersion
- *   bobSender?: string            — optional 0x40-hex to pin the home lock-record sender
- * Returns parsed object with decoded `bytes` on each `files` and `home` item.
- */
-function parsePlain(input, opts = {}) {
-  const o = decodeStrictJson(input, MAX_PLAIN_BYTES, "too_large", WORDS.TOO_LARGE);
-  if (!hasExactKeys(o, INNER_KEYS)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
-  if (o.v !== INNER_VERSION || o.kind !== INNER_KIND) throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
-
+function checkCommonHeader(o, opts) {
   const madeByParts = versionParts(o.made_by);
   if (!madeByParts) throw new BackupFileError(WORDS.DAMAGED, "damaged");
   if (typeof opts.currentVersion === "string" && opts.currentVersion) {
@@ -345,6 +573,13 @@ function parsePlain(input, opts = {}) {
   if (!Number.isSafeInteger(o.seq) || o.seq < 0) throw new BackupFileError(WORDS.DAMAGED, "damaged");
   if (!isRunId(o.run_id)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
   if (opts.expectedRunId && o.run_id !== opts.expectedRunId) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+}
+
+function parseEthPlain(o, opts) {
+  if (!hasExactKeys(o, INNER_KEYS)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (o.v !== INNER_VERSION || o.kind !== INNER_KIND) throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+
+  checkCommonHeader(o, opts);
   if (!ROLES.includes(o.role)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
   if (!PROFILES.includes(o.profile)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
   if (!Number.isSafeInteger(o.chain_id) || o.chain_id <= 0 || !profileMatchesChain(o.profile, o.chain_id)) {
@@ -427,20 +662,214 @@ function parsePlain(input, opts = {}) {
   };
 }
 
+function parseSolSwapPlain(o, opts) {
+  if (!hasExactKeys(o, SOL_SWAP_INNER_KEYS)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (o.v !== INNER_VERSION || o.kind !== SOL_SWAP_KIND) throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+
+  checkCommonHeader(o, opts);
+  if (!isValidSolSwapName(o.swap_name)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (solBackupRunId(o.swap_name) !== o.run_id) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  if (!ROLES.includes(o.role)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (!SOL_PROFILES.includes(o.profile)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (o.chain_id !== 0) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  if (typeof o.phase !== "string" || !PHASE_RE.test(o.phase)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (typeof o.safety_digest !== "string" || !HEX64.test(o.safety_digest)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (!Array.isArray(o.files)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+
+  const seenFiles = new Set();
+  const files = [];
+  for (const raw of o.files) {
+    const ent = checkEntry(raw, (p) => isAllowedSolSwapPath(p, o.swap_name));
+    if (o.role !== "alice" && isSolSwapAliceOnlyPath(ent.path, o.swap_name)) {
+      throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+    }
+    if (seenFiles.has(ent.path)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+    seenFiles.add(ent.path);
+    files.push(ent);
+  }
+  const requiredSwap = `${o.swap_name}.sol.json`;
+  if (!seenFiles.has(requiredSwap)) {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+
+  // Validate <swap_name>.sol.json consistency with inner header
+  const swapEntry = files.find((f) => f.path === requiredSwap);
+  let swapObj;
+  try {
+    swapObj = JSON.parse(swapEntry.bytes.toString("utf8"));
+  } catch {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+  if (!swapObj || typeof swapObj !== "object" || Array.isArray(swapObj)) {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+  if (swapObj.chain !== undefined && swapObj.chain !== "solana") {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
+  if (swapObj.role !== undefined && swapObj.role !== o.role) {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
+  const swapPhase = typeof swapObj.phase === "string" ? swapObj.phase : typeof swapObj.state === "string" ? swapObj.state : undefined;
+  if (swapPhase !== undefined && swapPhase !== o.phase) {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
+  const swapProfile =
+    swapObj.public &&
+    typeof swapObj.public === "object" &&
+    !Array.isArray(swapObj.public) &&
+    swapObj.public.sol &&
+    typeof swapObj.public.sol === "object" &&
+    !Array.isArray(swapObj.public.sol) &&
+    swapObj.public.sol.profile !== undefined
+      ? swapObj.public.sol.profile
+      : swapObj.profile;
+  if (swapProfile !== undefined && swapProfile !== o.profile) {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
+
+  return {
+    v: o.v,
+    kind: o.kind,
+    made_by: o.made_by,
+    made_at: o.made_at,
+    seq: o.seq,
+    run_id: o.run_id,
+    swap_name: o.swap_name,
+    role: o.role,
+    profile: o.profile,
+    chain_id: o.chain_id,
+    phase: o.phase,
+    safety_digest: o.safety_digest,
+    files,
+  };
+}
+
+function parseSolOfferPlain(o, opts) {
+  if (!hasExactKeys(o, SOL_OFFER_INNER_KEYS)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (o.v !== INNER_VERSION || o.kind !== SOL_OFFER_KIND) throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+
+  checkCommonHeader(o, opts);
+  if (typeof o.offer_id !== "string" || !HEX32.test(o.offer_id)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (!isValidSolSwapName(o.swap_name)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (o.swap_name !== `offer-${o.offer_id.slice(0, 12)}`) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  if (solBackupRunId(o.swap_name) !== o.run_id) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  if (!SOL_PROFILES.includes(o.profile)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (o.profile !== "sol-mainnet") throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  if (o.chain_id !== 0) throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  if (typeof o.safety_digest !== "string" || !HEX64.test(o.safety_digest)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  if (!Array.isArray(o.files)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+
+  const seenFiles = new Set();
+  const files = [];
+  for (const raw of o.files) {
+    const ent = checkEntry(raw, isAllowedSolOfferPath);
+    if (seenFiles.has(ent.path)) throw new BackupFileError(WORDS.DAMAGED, "damaged");
+    seenFiles.add(ent.path);
+    files.push(ent);
+  }
+  if (!seenFiles.has("offer.json") || !seenFiles.has("sol-key.json")) {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+
+  // Validate offer.json and sol-key.json are parseable JSON objects (never inspecting or exposing sealed key contents)
+  const offerEntry = files.find((f) => f.path === "offer.json");
+  let offerObj;
+  try {
+    offerObj = JSON.parse(offerEntry.bytes.toString("utf8"));
+  } catch {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+  if (!offerObj || typeof offerObj !== "object" || Array.isArray(offerObj)) {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+  if (offerObj.id !== undefined && offerObj.id !== o.offer_id) {
+    throw new BackupFileError(WORDS.MISMATCH, "mismatch");
+  }
+  if (offerObj.v !== undefined && offerObj.v !== 1) {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+
+  const keyEntry = files.find((f) => f.path === "sol-key.json");
+  let keyObj;
+  try {
+    keyObj = JSON.parse(keyEntry.bytes.toString("utf8"));
+  } catch {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+  if (!keyObj || typeof keyObj !== "object" || Array.isArray(keyObj)) {
+    throw new BackupFileError(WORDS.DAMAGED, "damaged");
+  }
+
+  return {
+    v: o.v,
+    kind: o.kind,
+    made_by: o.made_by,
+    made_at: o.made_at,
+    seq: o.seq,
+    run_id: o.run_id,
+    offer_id: o.offer_id,
+    swap_name: o.swap_name,
+    profile: o.profile,
+    chain_id: o.chain_id,
+    safety_digest: o.safety_digest,
+    files,
+  };
+}
+
+/**
+ * Strictly parses and validates the decrypted backup payload.
+ * Dispatches cleanly on `kind`:
+ *   - "no1d-swap-backup"      -> ETH swap backup (100% unchanged)
+ *   - "no1d-sol-swap-backup"  -> Solana swap backup
+ *   - "no1d-sol-offer-backup" -> Solana offer backup
+ *   - anything else           -> BackupFileError(WORDS.NOT_BACKUP, "not_backup")
+ * Options:
+ *   expectedRunId?: string        — must match inner run_id
+ *   currentVersion?: string       — x.y.z; refuses made_by > currentVersion
+ *   bobSender?: string            — optional 0x40-hex to pin the ETH home lock-record sender
+ * Returns parsed object with decoded `bytes` on each file entry.
+ */
+function parsePlain(input, opts = {}) {
+  const o = decodeStrictJson(input, MAX_PLAIN_BYTES, "too_large", WORDS.TOO_LARGE);
+  if (!o || typeof o !== "object" || Array.isArray(o)) {
+    throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+  }
+  if (o.kind === INNER_KIND) return parseEthPlain(o, opts);
+  if (o.kind === SOL_SWAP_KIND) return parseSolSwapPlain(o, opts);
+  if (o.kind === SOL_OFFER_KIND) return parseSolOfferPlain(o, opts);
+  throw new BackupFileError(WORDS.NOT_BACKUP, "not_backup");
+}
+
 module.exports = {
   OUTER_VERSION,
   INNER_VERSION,
   INNER_KIND,
+  SOL_SWAP_KIND,
+  SOL_OFFER_KIND,
   SEALED_LABEL,
   SEALED_NAME,
   MAX_OUTER_BYTES,
   MAX_PLAIN_BYTES,
   ALLOWED_BACKUP_PATHS,
+  SOL_SWAP_ALICE_ONLY_SUFFIXES,
+  SOL_SWAP_ALLOWED_SUFFIXES,
+  SOL_SWAP_ALLOWED_PATHS,
+  SOL_OFFER_ALLOWED_PATHS,
+  PROFILES,
+  SOL_PROFILES,
+  PROFILE_CHAINS,
+  profileMatchesChain,
   WORDS,
   BackupFileError,
   sha256Hex,
   defaultBackupName,
   isAllowedBackupPath,
+  isValidSolSwapName,
+  solBackupRunId,
+  solSwapAllowedPaths,
+  isSolSwapAliceOnlyPath,
+  isAllowedSolSwapPath,
+  isAllowedSolOfferPath,
   canonicalSealedJson,
   formatOuter,
   parseOuter,

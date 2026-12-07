@@ -11,6 +11,7 @@ const fs = require("fs");
 const path = require("path");
 const { pathCandidates } = require("./runfolder");
 const { isProduction, PRODUCTION_TEXT } = require("./viewmodel");
+const { PROGRAM_PROFILES, MAINNET_PROFILES, MAINNET_CHAIN_IDS } = require("./swapform");
 
 const LINE = /^\s*(?:export\s+)?(PROFILE|CHAIN)=(?:'([^']{0,40})'|"([^"]{0,40})"|([^\s#;'"$`\\]{0,40}))\s*(?:#.*)?$/;
 
@@ -35,7 +36,12 @@ function envLocalNetwork(dir) {
       const v = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
       if (m[1] === "PROFILE") out.profile = v;
       else out.chain = v;
-      if ((m[1] === "PROFILE" && v === "production") || (m[1] === "CHAIN" && v === "1")) out.production = true;
+      if (
+        (m[1] === "PROFILE" && MAINNET_PROFILES.has(v)) ||
+        (m[1] === "CHAIN" && /^[0-9]{1,16}$/.test(v) && MAINNET_CHAIN_IDS.has(Number(v)))
+      ) {
+        out.production = true;
+      }
     }
     return out;
   }
@@ -70,13 +76,32 @@ const MIXED_TEXT = "This swap's files do not all name the same network as its se
  */
 function programNetworkReason(settings, run) {
   if (!settings || typeof settings.profile !== "string" || !Number.isInteger(settings.chain_id)) return MIXED_TEXT;
-  const wantMain = settings.profile === "production" || settings.chain_id === 1;
-  // a mix between Ethereum mainnet and anything else is refused; the test networks among themselves (Sepolia against the rehearsal chain) cannot cost real ETH and are not held against a swap
-  const clash = (chain) => chain !== undefined && chain !== null && (wantMain ? num(chain) !== 1 : num(chain) === 1 || num(chain) === null);
+  const prof = Object.prototype.hasOwnProperty.call(PROGRAM_PROFILES, settings.profile) ? PROGRAM_PROFILES[settings.profile] : null;
+  if (!prof || prof.chain !== settings.chain_id) return MIXED_TEXT;
+  const wantMain = MAINNET_PROFILES.has(settings.profile) || MAINNET_CHAIN_IDS.has(settings.chain_id);
+  // Mainnet profiles enforce exact (profile, chain_id) match so Base (8453), Arbitrum (42161), Ethereum (1), etc. can NEVER be mixed.
+  // Testnets refuse any mainnet profile or mainnet chain_id (and any unreadable chain_id); Sepolia/rehearsal remain tolerant among themselves.
+  const clash = (chain) => {
+    if (chain === undefined || chain === null) return false;
+    const n = num(chain);
+    if (n === null) return true;
+    if (wantMain) return n !== settings.chain_id;
+    if (MAINNET_CHAIN_IDS.has(n)) return true;
+    if (settings.profile !== "sepolia" && settings.profile !== "rehearsal" && n !== settings.chain_id) return true;
+    return false;
+  };
   const terms = run && run.terms;
   if (terms) {
     const p = terms.profile_explicit !== false && typeof terms.profile === "string" ? terms.profile : null;
-    if (p !== null && (wantMain ? p !== "production" : p === "production")) return MIXED_TEXT;
+    if (p !== null) {
+      if (wantMain) {
+        if (p !== settings.profile) return MIXED_TEXT;
+      } else if (MAINNET_PROFILES.has(p)) {
+        return MIXED_TEXT;
+      } else if (settings.profile !== "sepolia" && settings.profile !== "rehearsal" && p !== settings.profile) {
+        return MIXED_TEXT;
+      }
+    }
     if (clash(terms.chain_id)) return MIXED_TEXT;
   }
   const ticks = run && run.roles ? ["alice", "bob"].map((r) => run.roles[r] && run.roles[r].tick).filter(Boolean) : [];

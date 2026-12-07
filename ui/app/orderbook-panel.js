@@ -26,6 +26,8 @@
   const ASSET_DECIMALS = Object.freeze({
     NOID: 6,
     ETH: 18,
+    POL: 18,
+    BNB: 18,
     USDT: 6,
     USDC: 6,
     SOL: 9,
@@ -40,7 +42,14 @@
     return Boolean(r && r.NoidRelease && r.NoidRelease.BTC_UI_ENABLED === true);
   }
 
-  /** USDT on Solana is shown only when the release says so (v0.4.0 offers SOL and USDC there). Ethereum keeps ETH, USDT and USDC. */
+  /** Multi-EVM L2/sidechain choices (Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain) are shown when enabled by release-scope.js. */
+  function evmL2UiEnabled() {
+    const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
+    const rel = r && (r.NoidRelease || r.NO1D_RELEASE_SCOPE);
+    return Boolean(rel && rel.EVM_L2_UI_ENABLED === true);
+  }
+
+  /** USDT on Solana is shown only when the release says so (v0.5.0 offers SOL and USDC there). Ethereum keeps ETH, USDT and USDC. */
   function solUsdtUiEnabled() {
     const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
     return Boolean(r && r.NoidRelease && r.NoidRelease.SOL_USDT_UI_ENABLED === true);
@@ -60,24 +69,70 @@
     return Boolean(o && typeof o === "object" && (o.chain === "btc" || String(o.asset || "").toUpperCase() === "BTC"));
   }
 
+  const EVM_L2_CHAINS = Object.freeze(["base", "optimism", "arbitrum", "polygon", "bsc"]);
+  const EVM_CHAINS = new Set(["eth", ...EVM_L2_CHAINS]);
+
   const CHAIN_LABELS = Object.freeze({
     eth: "Ethereum",
+    base: "Base",
+    optimism: "Optimism",
+    arbitrum: "Arbitrum One",
+    polygon: "Polygon PoS",
+    bsc: "BNB Smart Chain",
     sol: "Solana",
     btc: "Bitcoin",
   });
 
+  const EVM_PROFILE_TO_CHAIN_NET = Object.freeze({
+    production: Object.freeze({ chain: "eth", network: "mainnet", nativeAsset: "ETH" }),
+    sepolia: Object.freeze({ chain: "eth", network: "sepolia", nativeAsset: "ETH" }),
+    base: Object.freeze({ chain: "base", network: "mainnet", nativeAsset: "ETH" }),
+    "base-sepolia": Object.freeze({ chain: "base", network: "sepolia", nativeAsset: "ETH" }),
+    optimism: Object.freeze({ chain: "optimism", network: "mainnet", nativeAsset: "ETH" }),
+    "optimism-sepolia": Object.freeze({ chain: "optimism", network: "sepolia", nativeAsset: "ETH" }),
+    arbitrum: Object.freeze({ chain: "arbitrum", network: "mainnet", nativeAsset: "ETH" }),
+    "arbitrum-sepolia": Object.freeze({ chain: "arbitrum", network: "sepolia", nativeAsset: "ETH" }),
+    polygon: Object.freeze({ chain: "polygon", network: "mainnet", nativeAsset: "POL" }),
+    "polygon-amoy": Object.freeze({ chain: "polygon", network: "amoy", nativeAsset: "POL" }),
+    bsc: Object.freeze({ chain: "bsc", network: "mainnet", nativeAsset: "BNB" }),
+    "bsc-testnet": Object.freeze({ chain: "bsc", network: "testnet", nativeAsset: "BNB" }),
+  });
+
+  function quoteDecimalsFor(chain, asset) {
+    const c = String(chain || "").toLowerCase();
+    const a = String(asset || "").toUpperCase();
+    if (c === "bsc" && (a === "USDT" || a === "USDC")) return 18;
+    if (a === "BNB" || a === "POL") return 18;
+    return Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, a) ? ASSET_DECIMALS[a] : null;
+  }
+
   const CHAIN_NETWORKS = Object.freeze({
     eth: Object.freeze(["mainnet", "sepolia"]),
+    base: Object.freeze(["mainnet", "sepolia"]),
+    optimism: Object.freeze(["mainnet", "sepolia"]),
+    arbitrum: Object.freeze(["mainnet", "sepolia"]),
+    polygon: Object.freeze(["mainnet", "amoy"]),
+    bsc: Object.freeze(["mainnet", "testnet"]),
     sol: Object.freeze(["mainnet", "devnet", "localnet"]),
     btc: Object.freeze(["signet", "regtest", "mainnet"]),
   });
 
-  const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "devnet", "localnet", "signet", "regtest"]);
-  const ALL_ASSETS = Object.freeze(["ETH", "USDT", "USDC", "SOL", "BTC"]);
+  const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "amoy", "testnet", "devnet", "localnet", "signet", "regtest"]);
+  const ALL_ASSETS = Object.freeze(["ETH", "POL", "BNB", "USDT", "USDC", "SOL", "BTC"]);
 
   const NETWORK_ASSETS = Object.freeze({
     "eth:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
     "eth:sepolia": Object.freeze(["ETH", "USDT", "USDC"]),
+    "base:mainnet": Object.freeze(["ETH", "USDC"]),
+    "base:sepolia": Object.freeze(["ETH", "USDC"]),
+    "optimism:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
+    "optimism:sepolia": Object.freeze(["ETH", "USDC"]),
+    "arbitrum:mainnet": Object.freeze(["ETH", "USDT", "USDC"]),
+    "arbitrum:sepolia": Object.freeze(["ETH", "USDC"]),
+    "polygon:mainnet": Object.freeze(["POL", "USDT", "USDC"]),
+    "polygon:amoy": Object.freeze(["POL", "USDC"]),
+    "bsc:mainnet": Object.freeze(["BNB", "USDT", "USDC"]),
+    "bsc:testnet": Object.freeze(["BNB"]),
     "sol:mainnet": Object.freeze(["SOL", "USDT", "USDC"]),
     "sol:devnet": Object.freeze(["SOL", "USDC"]),
     "sol:localnet": Object.freeze(["SOL", "USDC"]),
@@ -100,12 +155,164 @@
     USDC: "Circle controls USDC and retains blacklist/freeze authority over token balances.",
   });
 
+  function isBscStablecoin(chain, asset) {
+    const c = String(chain || "").toLowerCase();
+    const a = String(asset || "").toUpperCase();
+    return c === "bsc" && (a === "USDT" || a === "USDC");
+  }
+
+  function issuerFreezeLabelFor(chain, asset) {
+    const a = String(asset || "").toUpperCase();
+    if (isBscStablecoin(chain, a)) return "Binance-Peg custody risk";
+    return Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_LABEL, a) ? ISSUER_FREEZE_LABEL[a] : null;
+  }
+
+  function issuerFreezeDetailFor(chain, asset) {
+    const a = String(asset || "").toUpperCase();
+    if (isBscStablecoin(chain, a)) {
+      return `${a} on BNB Smart Chain is a Binance-Peg bridged token custodied by Binance (not native Tether/Circle), carrying custodian, bridge, freeze, and depeg risk.`;
+    }
+    return Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, a) ? ISSUER_FREEZE_DETAIL[a] : null;
+  }
+
   const MAX_DEC_INT_DIGITS = 24;
   const DEC_RE = /^(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
   const NONNEG_INT_RE = /^(?:0|[1-9][0-9]{0,39})$/;
   const POSITIVE_INT_RE = /^[1-9][0-9]{0,39}$/;
+  const HEX64_RE = /^[0-9a-f]{64}$/;
+  const CHECK_LINE_HEX_RE = /^[0-9a-f]{16}$/;
+  const HANDOVER_POLL_MS_DEFAULT = 2500;
+  const HANDOVER_TERMINAL_STATES = new Set([
+    "verified",
+    "checked",
+    "finished",
+    "complete",
+    "done",
+    "cancelled",
+    "canceled",
+    "failed",
+    "error",
+    "stopped",
+    "declined",
+    "expired",
+    "timeout",
+  ]);
   // Strip ASCII C0/DEL, C1 controls, soft hyphen, Arabic letter mark, and all Unicode Format (\p{Cf}) chars.
   const UNSAFE_DISPLAY_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\p{Cf}]/gu;
+
+  /** Validate v1 handover capability metadata attached to an orderbook row. */
+  function validHandover(order) {
+    if (
+      order &&
+      typeof order === "object" &&
+      order.handover &&
+      typeof order.handover === "object" &&
+      !Array.isArray(order.handover) &&
+      order.handover.v === 1 &&
+      typeof order.handover.pub === "string" &&
+      HEX64_RE.test(order.handover.pub)
+    ) {
+      return { v: 1, pub: order.handover.pub };
+    }
+    return null;
+  }
+
+  /** Format a 16-hex check line into four crisp 4-hex groups (`xxxx xxxx xxxx xxxx`), or "" if invalid. */
+  function formatCheckLine(raw) {
+    if (typeof raw !== "string") return "";
+    const clean = raw.replace(/\s+/g, "").toLowerCase();
+    if (!CHECK_LINE_HEX_RE.test(clean)) return "";
+    return clean.match(/.{4}/g).join(" ");
+  }
+
+  /** Resolve canonical 64-hex offer_id for handover API calls (preferring event id over 32-hex d-tag). */
+  function resolveHandoverOfferId(order) {
+    if (!order || typeof order !== "object") return "";
+    for (const cand of [order.offer_id, order.id, order.order_id, order.d]) {
+      const s = safeText(cand || "", 64).toLowerCase();
+      if (HEX64_RE.test(s)) return s;
+    }
+    return safeText(order.offer_id || order.id || order.order_id || order.d || "", 64);
+  }
+
+  function isHandoverTerminal(session) {
+    if (!session || typeof session !== "object") return true;
+    if (session.verified === true) return true;
+    const st = String(session.state || "").toLowerCase().trim();
+    return HANDOVER_TERMINAL_STATES.has(st);
+  }
+
+  function handoverStateTone(session) {
+    if (!session || typeof session !== "object") return "cancelled";
+    if (session.verified === true) return "verified";
+    const st = String(session.state || "").toLowerCase().trim();
+    if (st === "verified" || st === "checked" || st === "finished" || st === "complete" || st === "done") return "verified";
+    if (st === "cancelled" || st === "canceled") return "cancelled";
+    if (st === "failed" || st === "error" || st === "stopped" || st === "declined" || st === "expired" || st === "timeout") return "failed";
+    return "active";
+  }
+
+  function handoverStepLabel(session) {
+    if (!session || typeof session !== "object") return "Handshake ended";
+    const custom = safeText(session.step_label || "", 120);
+    if (custom) return custom;
+    if (session.verified === true) return "Check line verified ✓";
+    const st = String(session.state || "").toLowerCase().trim();
+    const map = {
+      waiting: "Waiting for maker",
+      waiting_maker: "Waiting for maker",
+      await_maker: "Waiting for maker",
+      take_sent: "Waiting for maker",
+      open: "Waiting for maker",
+      verifying: "Verifying maker signature",
+      verifying_maker: "Verifying maker signature",
+      verifying_signature: "Verifying maker signature",
+      await_sig: "Verifying maker signature",
+      preparing: "Preparing swap file",
+      preparing_swap: "Preparing swap file",
+      await_prepare: "Preparing swap file",
+      exchanging: "Exchanging bundle",
+      exchanging_bundle: "Exchanging bundle",
+      bundle_sent: "Exchanging bundle",
+      await_checked: "Exchanging bundle",
+      verified: "Check line verified ✓",
+      checked: "Check line verified ✓",
+      finished: "Check line verified ✓",
+      complete: "Check line verified ✓",
+      done: "Check line verified ✓",
+      cancelled: "Cancelled",
+      canceled: "Cancelled",
+      failed: "Failed",
+      error: "Failed",
+      stopped: "Failed",
+      declined: "Failed",
+      expired: "Failed",
+      timeout: "Failed",
+    };
+    return Object.prototype.hasOwnProperty.call(map, st) ? map[st] : "Waiting for maker";
+  }
+
+  function normalizeHandoverSession(raw, prev) {
+    const s = raw && typeof raw === "object" ? raw : {};
+    const p = prev && typeof prev === "object" ? prev : {};
+    const chainRaw = safeText(s.chain_family || p.chain_family || "", 16).toLowerCase();
+    const chainFamily = chainRaw === "sol" || chainRaw === "solana" ? "sol" : "evm";
+    const checkRaw = typeof s.check_line === "string" ? s.check_line : typeof p.check_line === "string" ? p.check_line : "";
+    const checkFormatted = formatCheckLine(checkRaw);
+    const verified = s.verified === true || (s.verified === undefined && p.verified === true);
+    return {
+      offer_id: safeText(s.offer_id || p.offer_id || "", 64),
+      role: safeText(s.role || p.role || "alice", 16) || "alice",
+      chain_family: chainFamily,
+      state: safeText(s.state || p.state || "waiting_maker", 32) || "waiting_maker",
+      step_label: safeText(s.step_label || "", 120),
+      check_line: checkFormatted ? checkRaw.replace(/\s+/g, "").toLowerCase() : null,
+      verified: verified === true,
+      swap_id: safeText(s.swap_id || p.swap_id || "", 128) || null,
+      error: safeText(s.error || "", 240) || null,
+      updated_at: typeof s.updated_at === "number" && Number.isFinite(s.updated_at) ? s.updated_at : p.updated_at || null,
+    };
+  }
 
   /**
    * Sanitize untrusted text for safe textContent display using Unicode codepoint slicing.
@@ -330,8 +537,15 @@
   }
 
   function isAssetDisallowedForChain(chain, asset) {
-    if (chain === "btc") return asset !== "BTC";
-    if (asset === "BTC") return chain !== "btc";
+    const c = String(chain || "").toLowerCase();
+    const a = String(asset || "").toUpperCase();
+    if (c === "btc") return a !== "BTC";
+    if (a === "BTC") return c !== "btc";
+    if (c === "sol") return a !== "SOL" && a !== "USDT" && a !== "USDC";
+    if (c === "base") return a !== "ETH" && a !== "USDC";
+    if (c === "eth" || c === "optimism" || c === "arbitrum") return a !== "ETH" && a !== "USDT" && a !== "USDC";
+    if (c === "polygon") return a !== "POL" && a !== "USDT" && a !== "USDC";
+    if (c === "bsc") return a !== "BNB" && a !== "USDT" && a !== "USDC";
     return false;
   }
 
@@ -346,7 +560,10 @@
       return NETWORK_ASSETS[key];
     }
     if (chain === "btc") return ["BTC"];
-    return chain === "sol" ? ["SOL", "USDC"] : ["ETH", "USDC"];
+    if (chain === "sol") return ["SOL", "USDC"];
+    if (chain === "polygon") return ["POL", "USDC"];
+    if (chain === "bsc") return ["BNB", "USDT", "USDC"];
+    return ["ETH", "USDC"];
   }
 
   function filterNetworkOptionsFor(chain) {
@@ -366,17 +583,32 @@
         ["mainnet", "mainnet", SOL_MAINNET_LOCKED],
       ];
     }
-    if (chain === "eth") {
+    if (chain === "eth" || chain === "base" || chain === "optimism" || chain === "arbitrum") {
       return [
         ["", "All"],
         ["mainnet", "mainnet"],
         ["sepolia", "sepolia"],
       ];
     }
+    if (chain === "polygon") {
+      return [
+        ["", "All"],
+        ["mainnet", "mainnet"],
+        ["amoy", "amoy"],
+      ];
+    }
+    if (chain === "bsc") {
+      return [
+        ["", "All"],
+        ["mainnet", "mainnet"],
+        ["testnet", "testnet"],
+      ];
+    }
     return [
       ["", "All"],
       ["mainnet", "mainnet"],
       ["sepolia", "sepolia"],
+      ...(evmL2UiEnabled() ? [["amoy", "amoy"], ["testnet", "testnet"]] : []),
       ["devnet", "devnet"],
       ["localnet", "localnet"],
       ...(btcUiEnabled() ? [["signet", "BTC (Signet)"], ["regtest", "BTC (Regtest)"]] : []),
@@ -385,11 +617,36 @@
 
   function filterAssetOptionsFor(chain) {
     if (chain === "btc") return [["", "All"], ["BTC", "BTC"]];
-    // in the release the dollar coin comes first: one price in dollars is read the same on both chains
-    if (chain === "eth") return testNetworksHidden() ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"], ["USDT", "USDT"]] : [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
-    if (chain === "sol") return testNetworksHidden() ? [["", "All"], ["USDC", "USDC"], ["SOL", "SOL"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])] : [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
+    // in the release the dollar coin comes first: one price in dollars is read the same on all chains
+    if (chain === "eth" || chain === "optimism" || chain === "arbitrum") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"], ["USDT", "USDT"]]
+        : [["", "All"], ["ETH", "ETH"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    }
+    if (chain === "base") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["ETH", "ETH"]]
+        : [["", "All"], ["ETH", "ETH"], ["USDC", "USDC"]];
+    }
+    if (chain === "polygon") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["POL", "POL"], ["USDT", "USDT"]]
+        : [["", "All"], ["POL", "POL"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    }
+    if (chain === "bsc") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["BNB", "BNB"], ["USDT", "USDT"]]
+        : [["", "All"], ["BNB", "BNB"], ["USDT", "USDT"], ["USDC", "USDC"]];
+    }
+    if (chain === "sol") {
+      return testNetworksHidden()
+        ? [["", "All"], ["USDC", "USDC"], ["SOL", "SOL"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])]
+        : [["", "All"], ["SOL", "SOL"], ["USDC", "USDC"], ...(solUsdtUiEnabled() ? [["USDT", "USDT"]] : [])];
+    }
     // all chains: in the release the dollar coin is listed first, the way it is on each chain
-    const all = ALL_ASSETS.filter((a) => a !== "BTC" || btcUiEnabled());
+    const all = ALL_ASSETS.filter(
+      (a) => (a !== "BTC" || btcUiEnabled()) && ((a !== "POL" && a !== "BNB") || evmL2UiEnabled()),
+    );
     return [["", "All"], ...(testNetworksHidden() ? [...all.filter((a) => a === "USDC"), ...all.filter((a) => a !== "USDC")] : all).map((a) => [a, a])];
   }
 
@@ -550,6 +807,12 @@
     const getDefaultAddresses = typeof o.getDefaultAddresses === "function" ? o.getDefaultAddresses : () => ({});
     const toast = typeof o.toast === "function" ? o.toast : () => {};
     const clipboard = o.clipboard || (typeof navigator !== "undefined" && navigator.clipboard ? navigator.clipboard : null);
+    const handoverPollMs =
+      typeof o.handoverPollMs === "number" && Number.isFinite(o.handoverPollMs) && o.handoverPollMs >= 10
+        ? Math.floor(o.handoverPollMs)
+        : HANDOVER_POLL_MS_DEFAULT;
+    const setTimeoutFn = typeof o.setTimeoutFn === "function" ? o.setTimeoutFn : typeof setTimeout === "function" ? setTimeout : null;
+    const clearTimeoutFn = typeof o.clearTimeoutFn === "function" ? o.clearTimeoutFn : typeof clearTimeout === "function" ? clearTimeout : null;
 
     const state = {
       open: !root.hidden,
@@ -576,16 +839,25 @@
       formError: null,
       preview: null, // { data, requestOrder }
       posted: [], // session posted orders: [{ order_id, pub, status, side, chain, network, asset, noid_display, quote_display }]
+      handoverReview: null, // explicit pre-handshake terms confirmation state (never auto-starts!)
+      handoverSession: null, // live handover session DTO from /api/orderbook/handover/*
+      handoverContext: null, // { order, invite, noidDisplay, quoteDisplay, asset, chain } for manual fallback
+      handoverCancelling: false,
+      handoverPollError: null,
     };
 
     let refreshSeq = 0;
+    let reviewSeq = 0;
+    let handoverSeq = 0;
+    let handoverPollTimer = null;
+    let handoverPollErrors = 0;
 
     function rehydrateActiveOrder(active) {
       if (!active || typeof active !== "object" || active.expired === true) return;
       const orderId = safeText(active.d || active.order_id || "", 64);
       if (!orderId) return;
       const asset = safeText(active.asset || "", 16).toUpperCase();
-      const quoteDec = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, asset) ? ASSET_DECIMALS[asset] : 6;
+      const quoteDec = quoteDecimalsFor(active.chain, asset) || 6;
       const rawStatus = safeText(active.status || "open", 24);
       let status;
       if (rawStatus === "closed" && (active.pending === true || active.published_status !== "closed")) {
@@ -623,7 +895,7 @@
         state.form.maker_noid = defaults.noid;
       }
       if (!state.form.maker_quote_addr) {
-        if (state.form.chain === "eth" && typeof defaults.eth === "string" && defaults.eth) {
+        if (EVM_CHAINS.has(state.form.chain) && typeof defaults.eth === "string" && defaults.eth) {
           state.form.maker_quote_addr = defaults.eth;
         } else if (state.form.chain === "sol" && typeof defaults.sol === "string" && defaults.sol) {
           state.form.maker_quote_addr = defaults.sol;
@@ -698,6 +970,18 @@
     // "Take this offer" (Ethereum and Solana rows): the offer already carries the poster's invitation code, so this hands that code to the New swap form, which reads it the way a pasted code is read.
     // Nothing is sent, nothing is started here: the person still checks every value on the form and confirms there.
     async function takeOffer(order, inviteCode) {
+      if (order && order.side === "sell-noid") {
+        state.error = "Direct one-click take is only available for Sell NOID offers (maker buying NOID). Copy the invitation or start a new swap for a Buy NOID offer.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      if (order && order.chain && order.asset && isAssetDisallowedForChain(order.chain, order.asset)) {
+        const cKey = safeText(order.chain, 16).toLowerCase();
+        const aKey = safeText(order.asset, 16).toUpperCase();
+        state.error = `${aKey} is not supported on ${CHAIN_LABELS[cKey] || cKey}.`;
+        render();
+        return { ok: false, error: state.error };
+      }
       const code = safeText(inviteCode, 2048);
       if (!code || typeof o.onTakeOffer !== "function") {
         state.error = "Copy the invitation and paste it into New swap.";
@@ -714,6 +998,425 @@
         return r || { ok: true };
       } catch {
         state.error = "The offer could not be opened. Copy the invitation and paste it into New swap.";
+        render();
+        return { ok: false, error: state.error };
+      }
+    }
+
+    function stopHandoverPoll() {
+      if (handoverPollTimer !== null && clearTimeoutFn) {
+        clearTimeoutFn(handoverPollTimer);
+      }
+      handoverPollTimer = null;
+    }
+
+    function scheduleHandoverPoll(seq) {
+      stopHandoverPoll();
+      if (!setTimeoutFn || !state.open || seq !== handoverSeq) return;
+      if (!state.handoverSession || isHandoverTerminal(state.handoverSession)) return;
+      handoverPollTimer = setTimeoutFn(() => {
+        handoverPollTimer = null;
+        return pollHandoverStatus(seq);
+      }, handoverPollMs);
+    }
+
+    async function pollHandoverStatus(expectedSeq) {
+      const seq = expectedSeq === undefined ? handoverSeq : expectedSeq;
+      if (!state.open || seq !== handoverSeq || !state.handoverSession || isHandoverTerminal(state.handoverSession)) {
+        stopHandoverPoll();
+        return null;
+      }
+      const offerId = state.handoverSession.offer_id;
+      if (!offerId) {
+        stopHandoverPoll();
+        return null;
+      }
+      try {
+        const res = await apiRequest(`/api/orderbook/handover/status?offer_id=${encodeURIComponent(offerId)}`, {
+          method: "GET",
+        });
+        if (!state.open || seq !== handoverSeq || !state.handoverSession) {
+          stopHandoverPoll();
+          return null;
+        }
+        const list = Array.isArray(res && res.sessions) ? res.sessions : res && res.session ? [res.session] : [];
+        const matched =
+          list.find((s) => s && typeof s === "object" && safeText(s.offer_id || "", 64) === offerId) ||
+          (list.length === 1 && list[0] && typeof list[0] === "object" ? list[0] : null);
+        if (matched) {
+          state.handoverSession = normalizeHandoverSession(matched, state.handoverSession);
+        }
+        handoverPollErrors = 0;
+        state.handoverPollError = null;
+        render();
+        if (isHandoverTerminal(state.handoverSession)) {
+          stopHandoverPoll();
+        } else {
+          scheduleHandoverPoll(seq);
+        }
+        return state.handoverSession;
+      } catch (e) {
+        if (!state.open || seq !== handoverSeq || !state.handoverSession) {
+          stopHandoverPoll();
+          return null;
+        }
+        handoverPollErrors += 1;
+        state.handoverPollError = safeText((e && e.message) || "Could not refresh handshake status.", 240);
+        render();
+        if (handoverPollErrors >= 5) {
+          stopHandoverPoll();
+        } else {
+          scheduleHandoverPoll(seq);
+        }
+        return null;
+      }
+    }
+
+    /**
+     * Open the explicit pre-handshake terms review panel (#ob-handover-review).
+     * Never sends POST /api/orderbook/handover/take until the user clicks "Confirm & Start Handshake".
+     */
+    async function openHandoverReview(order, inviteCode) {
+      if (!order || order.side === "sell-noid" || (order.side && order.side !== "buy-noid")) {
+        state.error = "Direct one-click take is only available for Sell NOID offers (maker buying NOID). Copy the invitation or start a new swap for a Buy NOID offer.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      const chain = safeText(order.chain || "", 16).toLowerCase();
+      if (chain === "btc") {
+        state.error = "Automatic encrypted handover is not available for Bitcoin offers.";
+        render();
+        return { ok: false, error: state.error };
+      }
+      if (order.asset && isAssetDisallowedForChain(chain, order.asset)) {
+        const aKey = safeText(order.asset, 16).toUpperCase();
+        state.error = `${aKey} is not supported on ${CHAIN_LABELS[chain] || chain}.`;
+        render();
+        return { ok: false, error: state.error };
+      }
+      const cap = validHandover(order);
+      const code = safeText(inviteCode, 2048);
+      if (!cap || !code) {
+        return takeOffer(order, inviteCode);
+      }
+
+      const seq = ++reviewSeq;
+      const orderIsSol = chain === "sol";
+      const orderNetwork = safeText(order.network || "", 24).toLowerCase();
+      const asset = safeText(order.asset || "", 16).toUpperCase();
+      const quoteDecimals = quoteDecimalsFor(chain, asset);
+      const noidDisplay =
+        order.noid_display || order.noid_amount
+          ? safeText(order.noid_display || order.noid_amount, 48)
+          : order.noid_micro !== undefined && order.noid_micro !== null
+            ? formatBaseUnits(String(order.noid_micro), ASSET_DECIMALS.NOID)
+            : "—";
+      const quoteDisplay =
+        order.quote_display || order.quote_amount
+          ? safeText(order.quote_display || order.quote_amount, 48)
+          : order.quote_units !== undefined && order.quote_units !== null && quoteDecimals !== null
+            ? formatBaseUnits(String(order.quote_units), quoteDecimals)
+            : "—";
+      const network = safeText(order.network || "", 24);
+      const orderMakerNoid = safeText(order.maker_noid || "", 96);
+      const orderMakerQuote = safeText(order.maker_quote_addr || "", 96);
+      const fallbackContract = safeText(order.contract || order.program || "", 96);
+
+      const rev = {
+        seq,
+        order,
+        orderIsSol,
+        solPayout: "",
+        offerId: resolveHandoverOfferId(order),
+        invite: code,
+        handover: cap,
+        chain,
+        network,
+        asset,
+        noidDisplay,
+        quoteDisplay,
+        bobNoid: orderMakerNoid,
+        bobSender: orderMakerQuote,
+        programOrContract: fallbackContract,
+        programLabel: orderIsSol ? "Verified program" : "Verified contract",
+        freezeWarning: issuerFreezeDetailFor(chain, asset),
+        verified: false,
+        mainnetBlocked: false,
+        loading: Boolean(fetchFn),
+        busy: false,
+        parseError: null,
+        mismatch: null,
+        submitError: null,
+      };
+      state.error = null;
+      state.handoverReview = rev;
+      render();
+
+      if (!fetchFn) {
+        rev.verified = false;
+        rev.parseError = "Invitation could not be verified by the server — use manual file mode.";
+        render();
+        return { ok: false, error: rev.parseError, review: rev };
+      }
+
+      try {
+        const res = await apiRequest("/api/invitation/parse", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code }),
+        });
+        if (!state.open || seq !== reviewSeq || !state.handoverReview) return { ok: false, stale: true };
+        if (!res || res.ok === false) {
+          rev.loading = false;
+          rev.verified = false;
+          rev.parseError = safeText((res && res.error) || "Invitation code could not be verified.", 240);
+          render();
+          return { ok: false, error: rev.parseError };
+        }
+        const f = res.fields && typeof res.fields === "object" ? res.fields : {};
+        const invObj = res.invite && typeof res.invite === "object" ? res.invite : {};
+        if (res.chain === "bitcoin" || f.v === 4) {
+          rev.loading = false;
+          rev.verified = false;
+          rev.mismatch = "Bitcoin invitations do not support automatic encrypted handover.";
+          render();
+          return { ok: false, error: rev.mismatch };
+        }
+        const inviteIsSol = res.chain === "solana" || f.v === 3;
+        if (orderIsSol !== inviteIsSol) {
+          rev.mismatch = "Invitation chain does not match this offer listing — refusing automatic handshake.";
+        }
+        const isSol = inviteIsSol;
+        let parsedNoidStr = "";
+        let parsedQuoteStr = "";
+        let parsedAsset = "";
+        if (isSol) {
+          rev.chain = "sol";
+          rev.programLabel = "Verified program";
+          rev.bobNoid = safeText(f.bob_noid || invObj.bob_noid || rev.bobNoid, 96);
+          rev.bobSender = safeText(f.bob_sol || invObj.bob_sol || rev.bobSender, 96);
+          rev.programOrContract = safeText(f.program || f.program_id || invObj.program || rev.programOrContract, 96);
+          parsedNoidStr = safeText(f.noid_amount || f.noidAmount || "", 48);
+          parsedQuoteStr = safeText(f.sol_amount || f.solAmount || "", 48);
+          parsedAsset = safeText(res.asset || f.asset || "", 16).toUpperCase();
+          if (parsedNoidStr) rev.noidDisplay = parsedNoidStr;
+          if (parsedQuoteStr) rev.quoteDisplay = parsedQuoteStr;
+          if (parsedAsset) rev.asset = parsedAsset;
+          const parsedSolNet = safeText(res.network || f.network || "", 24).toLowerCase();
+          if (parsedSolNet) rev.network = parsedSolNet;
+          if (!rev.mismatch && (!parsedSolNet || !orderNetwork || parsedSolNet !== orderNetwork)) {
+            rev.parseError = "Invitation network does not match this offer listing — refusing automatic handshake.";
+          }
+          rev.freezeWarning =
+            safeText(res.freezeWarning || f.freeze_warning || "", 240) ||
+            issuerFreezeDetailFor(rev.chain, rev.asset);
+          rev.mainnetBlocked = res.mainnetBlocked === true;
+        } else {
+          const prof = safeText(f.profile || "", 32).toLowerCase();
+          const evmSpec = Object.prototype.hasOwnProperty.call(EVM_PROFILE_TO_CHAIN_NET, prof)
+            ? EVM_PROFILE_TO_CHAIN_NET[prof]
+            : null;
+          if (evmSpec) {
+            rev.chain = evmSpec.chain;
+            rev.network = evmSpec.network;
+          }
+          rev.programLabel = "Verified contract";
+          rev.bobNoid = safeText(f.bob_noid || rev.bobNoid, 96);
+          rev.bobSender = safeText(f.bob_eth || rev.bobSender, 96);
+          rev.programOrContract = safeText(f.contract || rev.programOrContract, 96);
+          parsedNoidStr = safeText(f.noid_amount || "", 48);
+          parsedQuoteStr = safeText(f.token_amount || f.eth_amount || "", 48);
+          parsedAsset = safeText(f.eth_asset || "", 16).toUpperCase() || (evmSpec ? evmSpec.nativeAsset : "");
+          if (parsedNoidStr) rev.noidDisplay = parsedNoidStr;
+          if (parsedQuoteStr) rev.quoteDisplay = parsedQuoteStr;
+          if (parsedAsset) rev.asset = parsedAsset;
+          if (!rev.mismatch) {
+            if (!evmSpec) {
+              rev.parseError = "Invitation network profile is unsupported or unrecognized — refusing automatic handshake.";
+            } else if (!chain || evmSpec.chain !== chain) {
+              rev.parseError = "Invitation chain does not match this offer listing — refusing automatic handshake.";
+            } else if (!orderNetwork || evmSpec.network !== orderNetwork) {
+              rev.parseError = "Invitation network does not match this offer listing — refusing automatic handshake.";
+            }
+          }
+          rev.freezeWarning = issuerFreezeDetailFor(rev.chain, rev.asset);
+          rev.mainnetBlocked = false;
+        }
+        const noidMismatch = Boolean(orderMakerNoid && rev.bobNoid && orderMakerNoid !== rev.bobNoid);
+        const senderMismatch = Boolean(
+          orderMakerQuote &&
+            rev.bobSender &&
+            (isSol ? orderMakerQuote !== rev.bobSender : orderMakerQuote.toLowerCase() !== rev.bobSender.toLowerCase()),
+        );
+        const assetMismatch = Boolean(asset && parsedAsset && asset !== parsedAsset);
+        let amountMismatch = false;
+        const parsedQuoteDecimals = quoteDecimalsFor(rev.chain, parsedAsset || asset);
+        if (parsedNoidStr && order.noid_micro !== undefined && order.noid_micro !== null && POSITIVE_INT_RE.test(String(order.noid_micro).trim())) {
+          const pn = decimalToBaseUnits(parsedNoidStr, ASSET_DECIMALS.NOID);
+          if (!pn.ok || pn.units !== String(order.noid_micro).trim()) amountMismatch = true;
+        }
+        if (parsedQuoteStr && !assetMismatch && parsedQuoteDecimals !== null && order.quote_units !== undefined && order.quote_units !== null && POSITIVE_INT_RE.test(String(order.quote_units).trim())) {
+          const pq = decimalToBaseUnits(parsedQuoteStr, parsedQuoteDecimals);
+          if (!pq.ok || pq.units !== String(order.quote_units).trim()) amountMismatch = true;
+        }
+        if (!rev.mismatch && !rev.parseError && (noidMismatch || senderMismatch)) {
+          rev.mismatch = "Invitation counterparty address does not match this offer listing — refusing automatic handshake.";
+        } else if (!rev.mismatch && !rev.parseError && (assetMismatch || amountMismatch)) {
+          rev.mismatch = "Invitation amounts or asset do not match this offer listing — refusing automatic handshake.";
+        }
+        rev.verified = !rev.parseError && !rev.mismatch;
+        rev.loading = false;
+        render();
+        return { ok: rev.verified && !rev.mainnetBlocked, review: rev };
+      } catch (e) {
+        if (!state.open || seq !== reviewSeq || !state.handoverReview) return { ok: false, stale: true };
+        const status = e && typeof e.status === "number" ? e.status : 0;
+        rev.loading = false;
+        rev.verified = false;
+        if (status === 404 || status === 405) {
+          rev.parseError = "Invitation could not be verified by the server — use manual file mode.";
+          render();
+          return { ok: false, error: rev.parseError, review: rev };
+        }
+        rev.parseError = safeText((e && e.message) || "Invitation code could not be verified.", 240);
+        render();
+        return { ok: false, error: rev.parseError };
+      }
+    }
+
+    async function confirmHandoverTake() {
+      const rev = state.handoverReview;
+      if (!rev || rev.busy || rev.loading || !rev.verified || rev.parseError || rev.mismatch || rev.mainnetBlocked) {
+        return { ok: false, error: (rev && (rev.mismatch || rev.parseError)) || "Review terms before starting handshake." };
+      }
+      if (!rev.order || rev.order.side === "sell-noid" || (rev.order.side && rev.order.side !== "buy-noid")) {
+        rev.submitError = "Direct one-click take is only available for Sell NOID offers (maker buying NOID).";
+        render();
+        return { ok: false, error: rev.submitError };
+      }
+      const cap = validHandover(rev.order);
+      if (!cap) {
+        rev.submitError = "Offer does not advertise a valid v1 handover key.";
+        render();
+        return { ok: false, error: rev.submitError };
+      }
+      if (rev.orderIsSol) {
+        const solInpEl = root && typeof root.querySelector === "function" ? root.querySelector("#ob-handover-sol-payout") : null;
+        if (solInpEl && typeof solInpEl.value === "string") {
+          rev.solPayout = solInpEl.value;
+        }
+      }
+      const solPayout = rev.orderIsSol && rev.chain === "sol" ? safeText(rev.solPayout || "", 128).trim() : "";
+      rev.busy = true;
+      rev.submitError = null;
+      render();
+      try {
+        const res = await apiRequest("/api/orderbook/handover/take", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            offer_id: rev.offerId,
+            invite: rev.invite,
+            chain: rev.chain,
+            asset: rev.asset,
+            handover_pub: cap.pub,
+            handover_v: 1,
+            role: "alice",
+            ...(solPayout ? { sol_payout: solPayout } : {}),
+          }),
+        });
+        const rawSession = res && res.session && typeof res.session === "object" ? res.session : {};
+        stopHandoverPoll();
+        const seq = ++handoverSeq;
+        handoverPollErrors = 0;
+        state.handoverPollError = null;
+        state.handoverCancelling = false;
+        state.handoverContext = {
+          order: rev.order,
+          invite: rev.invite,
+          noidDisplay: rev.noidDisplay,
+          quoteDisplay: rev.quoteDisplay,
+          asset: rev.asset,
+          chain: rev.chain,
+        };
+        state.handoverSession = normalizeHandoverSession(
+          {
+            offer_id: rev.offerId,
+            role: "alice",
+            chain_family: rev.chain === "sol" ? "sol" : "evm",
+            state: "waiting_maker",
+            ...rawSession,
+          },
+          null,
+        );
+        state.handoverReview = null;
+        render();
+        if (!isHandoverTerminal(state.handoverSession)) {
+          scheduleHandoverPoll(seq);
+        }
+        return { ok: true, session: state.handoverSession };
+      } catch (e) {
+        const msg = safeText((e && e.message) || "Could not start automatic handshake.", 240);
+        rev.busy = false;
+        rev.submitError = msg;
+        render();
+        return { ok: false, error: msg };
+      }
+    }
+
+    async function cancelHandover() {
+      const session = state.handoverSession;
+      if (!session || !session.offer_id || state.handoverCancelling) {
+        stopHandoverPoll();
+        return { ok: false, error: "No active handshake session." };
+      }
+      stopHandoverPoll();
+      handoverSeq += 1;
+      state.handoverCancelling = true;
+      state.handoverPollError = null;
+      render();
+      try {
+        const res = await apiRequest("/api/orderbook/handover/cancel", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ offer_id: session.offer_id }),
+        });
+        const nextRaw =
+          res && res.session && typeof res.session === "object"
+            ? res.session
+            : { ...session, state: "cancelled", step_label: "Cancelled", verified: false };
+        state.handoverSession = normalizeHandoverSession(nextRaw, session);
+        stopHandoverPoll();
+        return { ok: true, session: state.handoverSession };
+      } catch (e) {
+        const msg = safeText((e && e.message) || "Could not cancel handshake.", 240);
+        state.handoverPollError = msg;
+        return { ok: false, error: msg };
+      } finally {
+        state.handoverCancelling = false;
+        stopHandoverPoll();
+        render();
+      }
+    }
+
+    async function openHandoverSwap() {
+      const session = state.handoverSession;
+      if (!session || !session.swap_id) return { ok: false, error: "Swap ID is not ready yet." };
+      stopHandoverPoll();
+      if (typeof o.onOpenSwap !== "function") {
+        state.noticeMsg = `Swap ${safeText(session.swap_id, 64)} is ready in Your swaps.`;
+        render();
+        return { ok: false, error: state.noticeMsg };
+      }
+      try {
+        const r = await o.onOpenSwap(session.swap_id, session.chain_family);
+        if (r && r.ok === false) {
+          state.error = safeText(r.error || "Could not open the swap.", 240);
+          render();
+        }
+        return r || { ok: true };
+      } catch {
+        state.error = "Could not open the swap.";
         render();
         return { ok: false, error: state.error };
       }
@@ -833,7 +1536,9 @@
           error:
             f.chain === "btc"
               ? `Only BTC is supported on Bitcoin, not ${f.asset}.`
-              : `BTC is only supported on chain "btc", not ${f.chain}.`,
+              : f.asset === "BTC"
+                ? `BTC is only supported on chain "btc", not ${f.chain}.`
+                : `${f.asset} is not supported on ${CHAIN_LABELS[f.chain] || f.chain}.`,
         };
       }
       if (isUsdtDisallowed(f.chain, f.network, f.asset)) {
@@ -842,12 +1547,19 @@
           error: `USDT is mainnet-only and cannot be posted on ${f.chain}/${f.network}.`,
         };
       }
+      const allowedNetAssets = rawAssetsFor(f.chain, f.network);
+      if (!allowedNetAssets.includes(String(f.asset || "").toUpperCase())) {
+        return {
+          ok: false,
+          error: `${f.asset} is not supported on ${f.chain}/${f.network}.`,
+        };
+      }
       const noidRes = decimalToBaseUnits(f.noid_amount, ASSET_DECIMALS.NOID);
       if (!noidRes.ok) {
         return { ok: false, error: `NOID amount: ${noidRes.error}` };
       }
-      const quoteDecimals = ASSET_DECIMALS[f.asset];
-      if (quoteDecimals === undefined) {
+      const quoteDecimals = quoteDecimalsFor(f.chain, f.asset);
+      if (quoteDecimals === null) {
         return { ok: false, error: "Unsupported quote asset selected." };
       }
       const quoteRes = decimalToBaseUnits(f.quote_amount, quoteDecimals);
@@ -867,7 +1579,9 @@
               ? "Your Solana address (Base58) is required."
               : f.chain === "btc"
                 ? "Your Bitcoin compressed pubkey (02/03...) or Bech32 address (tb1...) is required."
-                : "Your Ethereum address (0x...) is required.",
+                : f.chain === "eth"
+                  ? "Your Ethereum address (0x...) is required."
+                  : `Your ${CHAIN_LABELS[f.chain] || "EVM"} address (0x...) is required.`,
         };
       }
       const noteText = safeText(f.note, 120);
@@ -1073,6 +1787,10 @@
     }
 
     function close() {
+      stopHandoverPoll();
+      handoverSeq += 1;
+      reviewSeq += 1;
+      state.handoverReview = null;
       state.open = false;
       root.hidden = true;
       clearNode(root);
@@ -1174,7 +1892,7 @@
           const qChain = safeText(q.chain, 16);
           const qNet = safeText(q.network, 16);
           const qAsset = safeText(q.asset, 16).toUpperCase();
-          const qDec = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, qAsset) ? ASSET_DECIMALS[qAsset] : null;
+          const qDec = quoteDecimalsFor(qChain, qAsset);
           const qNoidDisplay =
             q.noid_display || q.noid_amount
               ? safeText(q.noid_display || q.noid_amount, 48)
@@ -1292,30 +2010,32 @@
       const sellCount = snap.asks.length;
       const totalCount = buyCount + sellCount;
 
-      const makeTab = (id, label, count) =>
+      const makeTab = (id, label, count, subtext) =>
         el(
           "button",
           {
             type: "button",
             role: "tab",
-            class: "ob-tab",
+            class: "ob-tab" + (subtext ? " has-sub" : ""),
             "data-ob-tab": id,
             "aria-selected": state.tab === id ? "true" : "false",
+            title: subtext || label,
             onclick: () => {
               state.tab = id;
               render();
             },
           },
-          el("span", { text: label }),
-          el("span", { class: "ob-tab-count", text: String(count) }),
+          el("span", { class: "ob-tab-top" }, el("span", { class: "ob-tab-label", text: label }), el("span", { class: "ob-tab-count", text: String(count) })),
+          subtext ? el("span", { class: "ob-tab-sub", text: subtext }) : null,
         );
 
+      // Taker-perspective tabs: bids (`buy-noid`, maker wants NOID) = taker sells NOID; asks (`sell-noid`, maker sells NOID) = taker buys NOID.
       const tabs = el(
         "div",
         { class: "ob-tabs", role: "tablist", "aria-label": "Offer sides" },
         makeTab("all", "All", totalCount),
-        makeTab("buy-noid", "Buy NOID", buyCount),
-        makeTab("sell-noid", "Sell NOID", sellCount),
+        makeTab("buy-noid", "Sell NOID", buyCount, "Swap your NOID for ETH / USDC / SOL"),
+        makeTab("sell-noid", "Buy NOID", sellCount, "Swap ETH / USDC / SOL for NOID"),
       );
 
       const networkOptions = filterNetworkOptionsFor(state.filters.chain);
@@ -1330,6 +2050,7 @@
           [
             ["", "All"],
             ["eth", "Ethereum"],
+            ...(evmL2UiEnabled() ? EVM_L2_CHAINS.map((c) => [c, CHAIN_LABELS[c]]) : []),
             ["sol", "Solana"],
             ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
           ],
@@ -1399,8 +2120,8 @@
         items.push(["Gap", Number.isFinite(Number(snap.spread_bps)) ? `${(Number(snap.spread_bps) / 100).toFixed(2)}%` : `${snap.spread_bps} bps`]);
       }
       if (snap.totals) {
-        if (snap.totals.bid_noid_display) items.push(["Buying", `${safeText(snap.totals.bid_noid_display, 32)} NOID`]);
-        if (snap.totals.ask_noid_display) items.push(["Selling", `${safeText(snap.totals.ask_noid_display, 32)} NOID`]);
+        if (snap.totals.bid_noid_display) items.push(["Sell NOID offers", `${safeText(snap.totals.bid_noid_display, 32)} NOID`]);
+        if (snap.totals.ask_noid_display) items.push(["Buy NOID offers", `${safeText(snap.totals.ask_noid_display, 32)} NOID`]);
       }
       if (snap.crossed) {
         items.push(["Book", "Crossed"]);
@@ -1448,10 +2169,9 @@
       const chain = safeText(order.chain || "", 16);
       const network = safeText(order.network || "", 16);
       const asset = safeText(order.asset || "", 16).toUpperCase();
-      const freezeNotice = Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_LABEL, asset)
-        ? ISSUER_FREEZE_LABEL[asset]
-        : null;
-      const quoteDecimals = Object.prototype.hasOwnProperty.call(ASSET_DECIMALS, asset) ? ASSET_DECIMALS[asset] : null;
+      const freezeNotice = issuerFreezeLabelFor(chain, asset);
+      const freezeDetail = issuerFreezeDetailFor(chain, asset);
+      const quoteDecimals = quoteDecimalsFor(chain, asset);
       const noidDisplay =
         order.noid_display || order.noid_amount
           ? safeText(order.noid_display || order.noid_amount, 48)
@@ -1482,6 +2202,8 @@
           ? { ...order, side: expectedSide }
           : order;
       const canTakeBtc = buildBtcHandoffPayload(rowOrder) !== null;
+      const handoverCap = validHandover(rowOrder);
+      const showHandoverBadge = isBuy && chain.toLowerCase() !== "btc" && !isBtcRow(rowOrder) && Boolean(handoverCap);
 
       // Test networks are hidden in the release: the row names the chain and the coin only ("Ethereum · USDC").
       const pairParts = [chain ? (CHAIN_LABELS[chain] || chain) : null, testNetworksHidden() ? null : network || null, asset || null]
@@ -1495,7 +2217,14 @@
           "div",
           { class: "ob-cell-pair" },
           el("span", { class: `ob-badge asset-${assetClass(asset)}`, text: pairParts || "—" }),
-          freezeNotice ? el("span", { class: "ob-freeze-chip", text: freezeNotice, title: ISSUER_FREEZE_DETAIL[asset] }) : null,
+          showHandoverBadge
+            ? el("span", {
+                class: "ob-badge handover",
+                text: "Auto-handover",
+                title: "Supports automatic encrypted file handover over fixed relays",
+              })
+            : null,
+          freezeNotice ? el("span", { class: "ob-freeze-chip", text: freezeNotice, title: freezeDetail || freezeNotice }) : null,
           order.off_market === true ? el("span", { class: "ob-badge warn", text: "Off-market" }) : null,
           order.partial_fill === true ? el("span", { class: "ob-badge", text: "Partial" }) : null,
         ),
@@ -1518,17 +2247,21 @@
         );
       }
       const openOffer = order.status === undefined || order.status === null || order.status === "open";
-      if (inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
+      if (isBuy && inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
+        const hasAmounts = noidDisplay !== "—" && quoteDisplay !== "—" && Boolean(asset);
+        const takeLabel = hasAmounts
+          ? `Sell ${noidDisplay} NOID → Get ${quoteDisplay} ${asset}`
+          : "Sell NOID";
         actionButtons.push(
           el(
             "button",
             {
               type: "button",
-              class: "btn primary sm",
+              class: "btn primary sm ob-take-cta",
               dataset: { obAction: "take-offer" },
-              onclick: () => takeOffer(rowOrder, inviteCode),
+              onclick: () => (handoverCap ? openHandoverReview(rowOrder, inviteCode) : takeOffer(rowOrder, inviteCode)),
             },
-            "Take this offer",
+            takeLabel,
           ),
         );
       }
@@ -1560,7 +2293,7 @@
         el(
           "td",
           {},
-          el("span", { class: `ob-badge ${isBuy ? "buy" : "sell"}`, text: isBuy ? "Buy NOID" : "Sell NOID" }),
+          el("span", { class: `ob-badge ${isBuy ? "sell" : "buy"}`, text: isBuy ? "Sell NOID" : "Buy NOID" }),
         ),
         pairCell,
         el(
@@ -1600,12 +2333,12 @@
       );
     }
 
-    function renderSideTable(sideKey, title, rows, totalDisplay) {
+    function renderSideTable(sideKey, title, rows, totalDisplay, subtext) {
       const isBuy = sideKey === "buy-noid";
       const header = el(
         "div",
-        { class: `ob-side-head ${isBuy ? "buy" : "sell"}` },
-        el("h3", { text: `${title} (${rows.length})` }),
+        { class: `ob-side-head ${isBuy ? "sell" : "buy"}` },
+        el("div", { class: "ob-side-title-wrap" }, el("h3", { text: `${title} (${rows.length})` }), subtext ? el("p", { class: "ob-side-sub", text: subtext }) : null),
         totalDisplay ? el("span", { class: "ob-side-total", text: `${safeText(totalDisplay, 32)} NOID` }) : null,
       );
 
@@ -1673,7 +2406,8 @@
       const solLocked = isSolMainnet(f.chain, f.network);
       const btcLocked = isBtcMainnet(f.chain, f.network) && !BTC_MAINNET_ENABLED;
       const mainnetLocked = solLocked || btcLocked;
-      const quoteDecimals = ASSET_DECIMALS[f.asset] || 6;
+      const qDecResolved = quoteDecimalsFor(f.chain, f.asset);
+      const quoteDecimals = qDecResolved !== null ? qDecResolved : 6;
 
       const makeFieldSelect = (id, label, options, value, onChange) => {
         const sel = el(
@@ -1722,25 +2456,34 @@
       if (state.preview && state.preview.data) {
         const pv = state.preview.data;
         const warnings = Array.isArray(pv.warnings) ? pv.warnings.map((w) => safeText(w, 240)).filter(Boolean) : [];
-        const freezeWarning =
-          warnings.length === 0 && Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, pv.asset)
-            ? [ISSUER_FREEZE_DETAIL[pv.asset]]
-            : warnings;
+        const fallbackFreeze = issuerFreezeDetailFor(pv.chain, pv.asset);
+        const freezeWarning = warnings.length === 0 && fallbackFreeze ? [fallbackFreeze] : warnings;
 
         const dl = el(
           "dl",
           { class: "ob-preview-kv" },
           el("div", {}, el("dt", { text: "Side" }), el("dd", { text: pv.side === "buy-noid" ? "Buy NOID" : "Sell NOID" })),
           el("div", {}, el("dt", { text: "Pair" }), el("dd", { text: `${safeText(pv.chain, 16)}/${safeText(pv.network, 16)} · ${safeText(pv.asset, 16)}` })),
-          el("div", {}, el("dt", { text: "NOID amount" }), el("dd", { text: `${safeText(pv.noid_amount, 32)} NOID (${safeText(pv.noid_micro, 32)} micro)` })),
-          el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} amount` }), el("dd", { text: `${safeText(pv.quote_amount, 32)} ${safeText(pv.asset, 16)} (${safeText(pv.quote_units, 32)} base)` })),
+          el("div", {}, el("dt", { text: "NOID amount" }), el("dd", { text: `${safeText(pv.noid_amount, 32)} NOID` })),
+          el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} amount` }), el("dd", { text: `${safeText(pv.quote_amount, 32)} ${safeText(pv.asset, 16)}` })),
           el("div", {}, el("dt", { text: "Price" }), el("dd", { text: `${safeText(pv.price_per_noid, 48)} ${safeText(pv.asset, 16)}/NOID` })),
-          el("div", {}, el("dt", { text: "Confirmation digest" }), el("dd", { text: safeText(pv.digest, 64) })),
+        );
+        const techDetails = el(
+          "details",
+          { class: "ob-tech-details" },
+          el("summary", { text: "Technical offer details" }),
           el(
-            "div",
-            {},
-            el("dt", { text: "PoW difficulty" }),
-            el("dd", { text: `${Number.isInteger(pv.pow_bits) ? pv.pow_bits : 18} leading zero bits` }),
+            "dl",
+            { class: "ob-preview-kv ob-preview-tech" },
+            el("div", {}, el("dt", { text: "NOID base units" }), el("dd", { text: `${safeText(pv.noid_micro, 32)} micro` })),
+            el("div", {}, el("dt", { text: `${safeText(pv.asset, 16)} base units` }), el("dd", { text: `${safeText(pv.quote_units, 32)} base` })),
+            el("div", {}, el("dt", { text: "Confirmation digest" }), el("dd", { text: safeText(pv.digest, 64) })),
+            el(
+              "div",
+              {},
+              el("dt", { text: "PoW difficulty" }),
+              el("dd", { text: `${Number.isInteger(pv.pow_bits) ? pv.pow_bits : 18} leading zero bits` }),
+            ),
           ),
         );
 
@@ -1749,6 +2492,7 @@
           { id: "ob-preview-box", class: "ob-preview", "aria-label": "Order preview" },
           el("h4", { text: "Preview verified — confirm to publish" }),
           dl,
+          techDetails,
           freezeWarning.map((w) => el("p", { class: "ob-notice", role: "note", text: w })),
           el(
             "div",
@@ -1809,6 +2553,7 @@
           "Chain",
           [
             ["eth", "Ethereum"],
+            ...(evmL2UiEnabled() ? EVM_L2_CHAINS.map((c) => [c, CHAIN_LABELS[c]]) : []),
             ["sol", "Solana"],
             ...(btcUiEnabled() ? [["btc", "Bitcoin"]] : []),
           ],
@@ -1858,7 +2603,7 @@
           "ob-post-quote",
           `${f.asset} amount`,
           f.quote_amount,
-          f.asset === "ETH" || f.asset === "BTC" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
+          f.asset === "ETH" || f.asset === "BTC" || f.asset === "BNB" ? "e.g. 0.001" : f.asset === "SOL" ? "e.g. 0.01" : "e.g. 5",
           f.asset === "BTC"
             ? "Up to 8 decimal places."
             : `Up to ${quoteDecimals} decimal places.`,
@@ -1884,14 +2629,18 @@
             ? "Your Solana address"
             : f.chain === "btc"
               ? "Your Bitcoin pubkey or Bech32 address"
-              : "Your Ethereum address",
+              : f.chain === "eth"
+                ? "Your Ethereum address"
+                : `Your ${CHAIN_LABELS[f.chain] || "EVM"} address`,
           f.maker_quote_addr,
           f.chain === "sol" ? "Base58 pubkey" : f.chain === "btc" ? "02... or tb1..." : "0x...",
           f.chain === "sol"
             ? "Public Solana Ed25519 address (never a secret)."
             : f.chain === "btc"
               ? "66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address (tb1.../bcrt1...; never a secret)."
-              : "Your Ethereum address. It is public; it is never a secret.",
+              : f.chain === "eth"
+                ? "Your Ethereum address. It is public; it is never a secret."
+                : `Your ${CHAIN_LABELS[f.chain] || "EVM"} (0x...) address. It is public; it is never a secret.`,
           (v) => {
             f.maker_quote_addr = v;
           },
@@ -1924,11 +2673,11 @@
               text: "Bitcoin Mainnet is disabled (fail-closed: BTC_MAINNET_ENABLED = false). Posting on btc/mainnet is disabled.",
             })
           : null,
-        Object.prototype.hasOwnProperty.call(ISSUER_FREEZE_DETAIL, f.asset) && !mainnetLocked
+        issuerFreezeDetailFor(f.chain, f.asset) && !mainnetLocked
           ? el("p", {
               class: "ob-notice ob-span-2",
               role: "note",
-              text: ISSUER_FREEZE_DETAIL[f.asset],
+              text: issuerFreezeDetailFor(f.chain, f.asset),
             })
           : null,
         state.formError
@@ -2026,12 +2775,339 @@
       );
     }
 
+    function renderGroupedAddr(rawAddr) {
+      const s = safeText(rawAddr, 128);
+      if (!s) return el("span", { text: "—" });
+      const groups = s.match(/.{1,4}/g) || [s];
+      return el(
+        "span",
+        { class: "ob-addr-grouped", title: s },
+        groups.map((g) => el("span", { class: "ob-addr-g", text: g })),
+      );
+    }
+
+    function renderHandoverReview() {
+      const rev = state.handoverReview;
+      if (!rev) return null;
+      const chainLabel = CHAIN_LABELS[rev.chain] || rev.chain || "—";
+      const netPart = testNetworksHidden() ? null : rev.network || null;
+      const chainText = [chainLabel, netPart, rev.asset || null].filter(Boolean).join(" · ");
+      const assetCls = assetClass(rev.asset);
+      const isSol = rev.chain === "sol";
+      const confirmBlocked =
+        rev.loading || rev.busy || !rev.verified || Boolean(rev.parseError) || Boolean(rev.mismatch) || rev.mainnetBlocked === true;
+
+      const kvRows = [
+        el(
+          "div",
+          {},
+          el("dt", { text: "Chain & asset" }),
+          el(
+            "dd",
+            {},
+            el("span", { class: `ob-badge asset-${assetCls}`, text: chainText }),
+            rev.verified
+              ? el("span", {
+                  class: "ob-badge live",
+                  text: isSol ? "Verified program" : "Verified contract",
+                })
+              : null,
+          ),
+        ),
+        el(
+          "div",
+          {},
+          el("dt", { text: isSol ? "Verified program" : "Verified contract" }),
+          el(
+            "dd",
+            {},
+            rev.programOrContract
+              ? renderGroupedAddr(rev.programOrContract)
+              : el("span", { text: rev.loading ? "Verifying invitation…" : "Verified by swap engine on start" }),
+          ),
+        ),
+        el(
+          "div",
+          {},
+          el("dt", { text: "Counterparty Parano1d (bob_noid)" }),
+          el("dd", {}, renderGroupedAddr(rev.bobNoid)),
+        ),
+        el(
+          "div",
+          {},
+          el("dt", { text: isSol ? "Counterparty Solana (bob_sender)" : `Counterparty ${CHAIN_LABELS[rev.chain] || "EVM"} (bob_sender)` }),
+          el("dd", {}, renderGroupedAddr(rev.bobSender)),
+        ),
+      ];
+
+      let solPayoutField = null;
+      if (rev.orderIsSol) {
+        const solInp = el("input", {
+          id: "ob-handover-sol-payout",
+          type: "text",
+          class: "ob-handover-input",
+          value: rev.solPayout || "",
+          placeholder: "Your Solana payout address (Base58)",
+          autocomplete: "off",
+          spellcheck: "false",
+          disabled: rev.busy ? true : null,
+        });
+        solInp.value = rev.solPayout || "";
+        const syncSolPayout = () => {
+          rev.solPayout = solInp.value;
+        };
+        solInp.addEventListener("input", syncSolPayout);
+        solInp.addEventListener("change", syncSolPayout);
+        solPayoutField = el(
+          "div",
+          { class: "ob-field ob-handover-payout-field" },
+          el("label", { for: "ob-handover-sol-payout", text: "Solana payout address (optional)" }),
+          solInp,
+          el("span", {
+            class: "ob-field-hint",
+            text: "Where your SOL/USDC will be received (saved in Settings or entered here).",
+          }),
+        );
+      }
+
+      return el(
+        "section",
+        {
+          id: "ob-handover-review",
+          class: "ob-handover-review",
+          role: "region",
+          "aria-label": "Confirm Automatic Handshake",
+        },
+        el(
+          "div",
+          { class: "ob-handover-head" },
+          el("h3", { text: "Confirm Automatic Handshake" }),
+          el("span", { class: "ob-badge handover", text: "Auto-handover" }),
+        ),
+        el(
+          "p",
+          { class: "ob-handover-direction" },
+          "You sell ",
+          el("strong", { class: "ob-cell-mono" }, rev.noidDisplay, " ", coinMark("noid"), el("span", { class: "ob-c-noid", text: "NOID" })),
+          " → You receive ",
+          el("strong", { class: "ob-cell-mono" }, rev.quoteDisplay, " ", coinMark(assetCls), el("span", { class: `ob-c-${assetCls}`, text: rev.asset || "" })),
+        ),
+        el("dl", { class: "ob-preview-kv" }, kvRows),
+        solPayoutField,
+        rev.freezeWarning ? el("p", { class: "ob-notice", role: "note", text: rev.freezeWarning }) : null,
+        el("p", {
+          class: "ob-handover-note",
+          text: "Encrypted handshake exchanges swap files automatically over fixed relays — no coins move until you approve.",
+        }),
+        rev.mainnetBlocked
+          ? el("p", {
+              class: "ob-alert",
+              role: "alert",
+              text: "Solana Mainnet is blocked in this build until a program ID is pinned.",
+            })
+          : null,
+        rev.parseError ? el("p", { class: "ob-alert", role: "alert", text: rev.parseError }) : null,
+        rev.mismatch ? el("p", { class: "ob-alert", role: "alert", text: rev.mismatch }) : null,
+        rev.submitError ? el("p", { class: "ob-alert", role: "alert", text: rev.submitError }) : null,
+        el(
+          "div",
+          { class: "ob-form-actions" },
+          el(
+            "button",
+            {
+              id: "ob-handover-confirm-btn",
+              type: "button",
+              class: "btn primary sm",
+              disabled: confirmBlocked ? true : null,
+              onclick: () => confirmHandoverTake(),
+            },
+            rev.busy ? "Starting handshake…" : rev.loading ? "Verifying invite…" : "Confirm & Start Handshake",
+          ),
+          el(
+            "button",
+            {
+              id: "ob-handover-manual-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: rev.busy ? true : null,
+              onclick: () => {
+                const targetOrder = rev.order;
+                const targetInvite = rev.invite;
+                reviewSeq += 1;
+                state.handoverReview = null;
+                render();
+                return takeOffer(targetOrder, targetInvite);
+              },
+            },
+            "Use manual file mode instead",
+          ),
+          el(
+            "button",
+            {
+              id: "ob-handover-review-cancel-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: rev.busy ? true : null,
+              onclick: () => {
+                reviewSeq += 1;
+                state.handoverReview = null;
+                render();
+              },
+            },
+            "Cancel",
+          ),
+        ),
+      );
+    }
+
+    function renderHandoverCard() {
+      const session = state.handoverSession;
+      if (!session) return null;
+      const tone = handoverStateTone(session);
+      const terminal = isHandoverTerminal(session);
+      const stepText = handoverStepLabel(session);
+      const groupedCheckLine = session.verified === true && session.check_line ? formatCheckLine(session.check_line) : "";
+      const ctx = state.handoverContext;
+      const badgeCls =
+        tone === "verified" ? "live" : tone === "failed" ? "danger" : tone === "cancelled" ? "dry-run" : "handover";
+      const badgeText =
+        tone === "verified"
+          ? "Check line verified ✓"
+          : tone === "failed"
+            ? "Failed"
+            : tone === "cancelled"
+              ? "Cancelled"
+              : "In progress";
+      const cardCls = `ob-handover-card is-${tone}`;
+
+      const actions = [];
+      if (session.verified === true && session.swap_id) {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-open-swap-btn",
+              type: "button",
+              class: "btn primary sm",
+              onclick: () => openHandoverSwap(),
+            },
+            "Open swap →",
+          ),
+        );
+      }
+      if (!terminal) {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-cancel-btn",
+              type: "button",
+              class: "btn ghost sm",
+              disabled: state.handoverCancelling ? true : null,
+              onclick: () => cancelHandover(),
+            },
+            state.handoverCancelling ? "Cancelling…" : "Cancel handshake",
+          ),
+        );
+      }
+      if (terminal && tone !== "verified" && ctx && ctx.order && ctx.invite && typeof o.onTakeOffer === "function") {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-fallback-manual-btn",
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => {
+                const targetOrder = ctx.order;
+                const targetInvite = ctx.invite;
+                stopHandoverPoll();
+                state.handoverSession = null;
+                state.handoverContext = null;
+                render();
+                return takeOffer(targetOrder, targetInvite);
+              },
+            },
+            "Use manual file mode instead",
+          ),
+        );
+      }
+      if (terminal) {
+        actions.push(
+          el(
+            "button",
+            {
+              id: "ob-handover-dismiss-btn",
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => {
+                stopHandoverPoll();
+                state.handoverSession = null;
+                state.handoverContext = null;
+                state.handoverPollError = null;
+                render();
+              },
+            },
+            "Dismiss",
+          ),
+        );
+      }
+
+      return el(
+        "section",
+        {
+          id: "ob-handover-card",
+          class: cardCls,
+          role: "region",
+          "aria-label": "Automatic handshake progress",
+        },
+        el(
+          "div",
+          { class: "ob-handover-head" },
+          el("h3", { text: "Automatic Handshake" }),
+          el("span", { class: `ob-badge ${badgeCls}`, text: badgeText }),
+          ctx && ctx.noidDisplay && ctx.quoteDisplay && ctx.asset
+            ? el("span", {
+                class: "ob-handover-pair",
+                text: `${ctx.noidDisplay} NOID → ${ctx.quoteDisplay} ${ctx.asset}`,
+              })
+            : null,
+        ),
+        el("p", { id: "ob-handover-state", class: "ob-handover-step", role: "status", text: stepText }),
+        groupedCheckLine
+          ? el(
+              "div",
+              { class: "ob-handover-verified-box", role: "status" },
+              el("span", { class: "ob-handover-checkline-label", text: "Verified 16-digit Check Line" }),
+              el("code", { id: "ob-handover-checkline", class: "ob-handover-checkline", text: groupedCheckLine }),
+              el("span", {
+                class: "ob-handover-checkline-sub",
+                text: "Cryptographically matched against the maker's signed swap terms.",
+              }),
+            )
+          : null,
+        session.error ? el("p", { class: "ob-alert", role: "alert", text: session.error }) : null,
+        state.handoverPollError ? el("p", { class: "ob-notice", role: "note", text: state.handoverPollError }) : null,
+        actions.length > 0 ? el("div", { class: "ob-form-actions" }, actions) : null,
+        !terminal
+          ? el("p", {
+              class: "ob-handover-note",
+              text: "Cancelling stops only file exchange; any swap already started stays safe.",
+            })
+          : null,
+      );
+    }
+
     function render() {
       syncToggleButton();
       if (!state.open) return;
       if (!btcUiEnabled()) {
         if (state.filters.chain === "btc") state.filters.chain = "";
         if (state.form.chain === "btc") state.form.chain = "eth";
+      }
+      if (!evmL2UiEnabled()) {
+        if (EVM_L2_CHAINS.includes(state.filters.chain)) state.filters.chain = "";
+        if (EVM_L2_CHAINS.includes(state.form.chain)) state.form.chain = "eth";
       }
       clearNode(root);
       const snap = state.snapshot;
@@ -2069,16 +3145,6 @@
             },
             typeof o.onPostOffer === "function" ? "Post an offer" : state.drawerOpen ? "Hide post form" : "Post offer",
           ),
-          el(
-            "button",
-            {
-              id: "ob-close",
-              type: "button",
-              class: "btn ghost sm",
-              onclick: () => close(),
-            },
-            "Close",
-          ),
         ),
       );
 
@@ -2090,17 +3156,19 @@
         showBuy
           ? renderSideTable(
               "buy-noid",
-              "Buy NOID",
+              "Sell NOID",
               snap.bids,
               snap.totals ? snap.totals.bid_noid_display : null,
+              "Swap your NOID for ETH / USDC / SOL",
             )
           : null,
         showSell
           ? renderSideTable(
               "sell-noid",
-              "Sell NOID",
+              "Buy NOID",
               snap.asks,
               snap.totals ? snap.totals.ask_noid_display : null,
+              "Swap ETH / USDC / SOL for NOID",
             )
           : null,
       );
@@ -2121,6 +3189,8 @@
         state.error ? el("p", { id: "ob-error", class: "ob-alert", role: "alert", text: state.error }) : null,
         state.statusMsg ? el("p", { id: "ob-status", class: "ob-status-ok", role: "status", text: state.statusMsg }) : null,
         state.noticeMsg ? el("p", { id: "ob-notice", class: "ob-notice", role: "note", text: state.noticeMsg }) : null,
+        renderHandoverReview(),
+        renderHandoverCard(),
         renderSummaryStrip(snap),
         warningsBox,
         renderPostDrawer(),
@@ -2155,6 +3225,12 @@
       withdrawOrder,
       takeBtcQuote,
       takeOffer,
+      openHandoverReview,
+      confirmHandoverTake,
+      cancelHandover,
+      pollHandoverStatus,
+      stopHandoverPoll,
+      openHandoverSwap,
       postViaSwap,
     };
   }
@@ -2174,6 +3250,7 @@
       coinGlyph: H.coinGlyph, // the page's coin marks; without them the screen reads as before
       onTakeOffer: typeof H.onTakeOffer === "function" ? H.onTakeOffer : undefined, // set only in the program, where New swap exists
       onPostOffer: typeof H.onPostOffer === "function" ? H.onPostOffer : undefined, // set only in the program: an offer is posted from a prepared swap
+      onOpenSwap: typeof H.onOpenSwap === "function" ? H.onOpenSwap : undefined, // opens EVM or Solana swap after automatic handover completes
       getToken: () => (H.state && H.state.token ? String(H.state.token) : ""),
       getDefaultAddresses: () => {
         const out = {};
@@ -2190,10 +3267,19 @@
   return {
     ASSET_DECIMALS,
     BTC_MAINNET_ENABLED,
+    CHAIN_LABELS,
     CHAIN_NETWORKS,
+    ALL_NETWORKS,
+    ALL_ASSETS,
     NETWORK_ASSETS,
     ISSUER_FREEZE_LABEL,
+    quoteDecimalsFor,
+    issuerFreezeLabelFor,
+    issuerFreezeDetailFor,
     safeText,
+    validHandover,
+    formatCheckLine,
+    resolveHandoverOfferId,
     formatBaseUnits,
     decimalToBaseUnits,
     formatExpiry,

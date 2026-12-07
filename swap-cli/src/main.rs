@@ -55,15 +55,15 @@ const USAGE: &str = "usage:
   swap-cli new-alice --out FILE --alice o1.. --bob o1.. --amount MICRONOID --fee-estimate MICRONOID
                      --h-create HEIGHT --eth-contract 0x.. --eth-chain-id N (--eth-amount-wei N | --eth-amount-units N)
                      --eth-receiver 0x.. --eth-sender 0x.. [--variant raw|stock]
-                     [--eth-asset eth|usdt|usdc] [--eth-token 0x..]
-                     [--eth-code-hash 0x..] [--profile production|rehearsal|sepolia] [--contract-version 1|2]
+                     [--eth-asset eth|pol|bnb|usdt|usdc] [--eth-token 0x..]
+                     [--eth-code-hash 0x..] [--profile production|rehearsal|sepolia|base|base-sepolia|optimism|optimism-sepolia|arbitrum|arbitrum-sepolia|polygon|polygon-amoy|bsc|bsc-testnet] [--contract-version 1|2]
                      [--floor-seen MICRONOID] [--passphrase-env VAR] [--registry FILE] [--eth-lock-kind sha256|poseidon]
                      (the bundle printed on stdout carries a `bundle_check`; hand it to Bob as a file and compare the `bundle check:` line on stderr on both machines; the line `bundle digest: <64 hex>` after it is the whole digest, for a program)
-                     (--eth-asset: eth (default, 18 decimals, --eth-amount-wei; or --eth-amount-units when --eth-asset eth is explicit) or an allowlisted 6-decimal ERC-20 stablecoin
-                      usdt|usdc (--eth-lock-kind poseidon, --variant raw, --eth-amount-units required, --eth-amount-wei refused; --eth-token defaults
-                      to the profile's allowlisted token address and must match if given, refused for eth))
-                     (--eth-lock-kind: the Ethereum lock. sha256 (default) = HTLC.sol keyed on SHA-256(s), native ETH only, Bob needs the equivalence proof; poseidon =
-                      HTLCPoseidonV2.sol (ETH) or HTLCPoseidonERC20.sol (USDT/USDC) keyed on A = Addr(s), the raw variant only, NO equivalence proof, the lock word is the NOID claim authority;
+                     (--eth-asset: native chain asset eth|pol|bnb (18 decimals, --eth-amount-wei; or --eth-amount-units when --eth-asset is explicit) or an allowlisted ERC-20 stablecoin
+                      usdt|usdc (6 decimals on ETH/L2/Polygon, 18 decimals on BSC; --eth-lock-kind poseidon, --variant raw, --eth-amount-units required, --eth-amount-wei refused;
+                      --eth-token defaults to the profile's allowlisted token address and must match if given, refused for native assets))
+                     (--eth-lock-kind: the Ethereum lock. sha256 (default) = HTLC.sol keyed on SHA-256(s), native assets only, Bob needs the equivalence proof; poseidon =
+                      HTLCPoseidonV2.sol (native ETH/POL/BNB) or HTLCPoseidonERC20.sol / HTLCPoseidonERC20V2.sol (USDT/USDC) keyed on A = Addr(s), the raw variant only, NO equivalence proof, the lock word is the NOID claim authority;
                       the bundle carries a non-default kind and Bob must ask for the same)
                      (--eth-code-hash is optional: the keccak256 of the HTLC runtime code is compiled into this tool; an ETH spend is refused
                       unless the contract on chain has exactly that code; a given value must equal it, no value pins another contract)
@@ -72,11 +72,11 @@ const USAGE: &str = "usage:
                       1 % of the amount; default 1; the bundle carries a non-default version and Bob must ask for the same;
                       --floor-seen = the highest relay floor you saw in the last 24 h, v2 only, ignored with a note for v1)
                      (rehearsal: short windows, at most 20 NOID, 0.01 ETH, 25 USDT/USDC, Ethereum chain 31337 only; sepolia: the same caps, chain 11155111 only,
-                      windows long enough for the real Sepolia finality; the bundle carries the profile)
+                      windows long enough for the real Sepolia finality; multi-EVM profiles pin their canonical chain IDs, finality/confirmation floors, and token allowlists; the bundle carries the profile)
   swap-cli new-bob --bundle FILE --out FILE --bob o1.. --amount MICRONOID --eth-chain-id N --eth-contract 0x..
-                   (--eth-amount-wei N | --eth-amount-units N) --eth-sender 0x.. [--eth-asset eth|usdt|usdc] [--eth-token 0x..]
+                   (--eth-amount-wei N | --eth-amount-units N) --eth-sender 0x.. [--eth-asset eth|pol|bnb|usdt|usdc] [--eth-token 0x..]
                    [--eth-code-hash 0x..] [--variant raw|stock]
-                   [--profile production|rehearsal|sepolia] [--contract-version 1|2] [--pinned-image-id HEX] [--eth-lock-kind sha256|poseidon]
+                   [--profile production|rehearsal|sepolia|base|base-sepolia|optimism|optimism-sepolia|arbitrum|arbitrum-sepolia|polygon|polygon-amoy|bsc|bsc-testnet] [--contract-version 1|2] [--pinned-image-id HEX] [--eth-lock-kind sha256|poseidon]
                    --receipt FILE --equiv-prove BIN [--registry FILE] [--allow-unchecked-bundle]
                    (new-bob verifies the bundle's `bundle_check` before anything else; a bundle without one is refused unless --allow-unchecked-bundle, for bundles made before the check existed)
                    (--eth-lock-kind poseidon: NO --receipt, --equiv-prove, --equiv-*, --pinned-image-id (refused); the tool runs the client R self-test
@@ -117,7 +117,7 @@ const USAGE: &str = "usage:
                  [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS]
                  (Bob only; dry run unless --submit; --submit needs a live --noid-rpc)
   swap-cli alice-params FILE [--definition-out FILE] [--params-out FILE] [--check-object FILE]
-  swap-cli gates --d HEIGHT --h-now HEIGHT --t-now UNIX [--h-final HEIGHT] [--profile production|rehearsal|sepolia]
+  swap-cli gates --d HEIGHT --h-now HEIGHT --t-now UNIX [--h-final HEIGHT] [--profile production|rehearsal|sepolia|base|base-sepolia|optimism|optimism-sepolia|arbitrum|arbitrum-sepolia|polygon|polygon-amoy|bsc|bsc-testnet]
   swap-cli wallet new --out WALLETFILE [--passphrase-env VAR]
                 (the NOID swap wallet, piece 2a: a fresh throwaway wallet for ONE swap. `new` makes the wallet (a random 32-byte master secret, sealed with the
                  passphrase) and prints its address; hand the file to `new-alice --wallet WALLETFILE [--payout o1..]`, which seals the secret into the swap file and
@@ -150,11 +150,20 @@ const USAGE: &str = "usage:
                  FRESH stock-wallet data folder with `parano1d --import-wallet-secret`; the first address that wallet shows is the swap wallet's.)
   swap-cli sol gates [--profile sol-mainnet|sol-devnet|sol-rehearsal]
   swap-cli sol new-alice --out FILE --bundle BUNDLE --profile ... --asset sol|usdt|usdc --sol-amount-units N
-                         --program-id PK --alice-receiver PK --bob-sender PK --alice-noid ADDR --bob-noid ADDR
+                         --program-id PK --alice-receiver PK --bob-sender PK [--alice-noid ADDR] --bob-noid ADDR
                          --amount-micronoid N --fee-estimate N --h-create N [--timelock N]
+                         [--wallet WALLETFILE --payout ADDR] [--sol-key KEYFILE]
                          [--passphrase-file FILE | --passphrase-env VAR]
   swap-cli sol new-bob --bundle BUNDLE --out FILE [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol bundle FILE [--json]
   swap-cli sol solkey new|address|emit --swap FILE [--pubkey PK] [--seed-stdin] [--passphrase-file FILE | --passphrase-env VAR]
+  swap-cli sol wallet address --swap FILE [--json]
+  swap-cli sol wallet balance --swap FILE --noid-rpc URL [--noid-rpc-2 URL] [--noid-rpc2-is-remote] [--single-node-ok]
+                              [--passphrase-file FILE | --passphrase-env VAR] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--allow-plain-http] [--json]
+  swap-cli sol wallet fund|recover|sweep --swap FILE --noid-rpc URL [--noid-rpc-2 URL] [--noid-rpc2-is-remote] [--submit-rpc URL]...
+                                         [--single-node-ok] [--dry-run | --submit] [--passphrase-file FILE | --passphrase-env VAR]
+                                         [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--allow-plain-http] [--json]
+  swap-cli sol wallet export --swap FILE --i-understand-this-is-the-key [--passphrase-file FILE | --passphrase-env VAR] [--json]
   swap-cli sol secret --swap FILE [--passphrase-file FILE | --passphrase-env VAR]
   swap-cli sol intent set|clear --swap FILE [--kind lock_sol|reveal_sol|refund_sol|close_sol --lock-id HEX --escrow-pda PK --timelock N --signature SIG]
   swap-cli sol tick --swap FILE (--noid-fixture FILE | --noid-rpc URL [--noid-rpc-2 URL])
@@ -213,6 +222,7 @@ const BOOL_FLAGS: &[&str] = &[
     "seed-stdin",
     "write",
     "force",
+    "json",
 ];
 
 fn main() {
@@ -323,6 +333,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "ignore-rotation-guard",
     "import-wallet-secret",
     "intent-out",
+    "json",
     "key",
     "key-stdin",
     "kind",
@@ -1098,7 +1109,7 @@ fn tick(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "lock_kind": file.public.params.eth.lock_kind,
         "bob_sender": format!("0x{}", hex::encode(file.public.params.eth.bob_sender)),
     });
-    if file.public.params.eth.asset.is_erc20() {
+    if !file.public.params.eth.asset.is_eth() {
         swap_terms_eth["asset"] = serde_json::json!(file.public.params.eth.asset.as_str());
         if let Some(tok) = file.public.params.eth.token {
             swap_terms_eth["token"] = serde_json::json!(format!("0x{}", hex::encode(tok)));
@@ -1441,15 +1452,18 @@ fn required_u64(flags: &HashMap<String, Vec<String>>, key: &str, why: &str) -> R
 }
 
 /// REVIEW-3 F1: `--eth-code-hash` is optional. Omitted -> the code hash compiled into this build
-/// for `(kind, asset)`; given -> it must equal that constant, else refused (no override, no escape flag).
-fn eth_code_hash_flag(flags: &HashMap<String, Vec<String>>, kind: LockKind, asset: EthAsset) -> Res<[u8; 32]> {
-    let pin = swap_cli::params::code_hash_for_asset(kind, asset)?;
+/// for `(profile, kind, asset)`; given -> it must equal that constant, else refused (no override, no escape flag).
+fn eth_code_hash_flag(flags: &HashMap<String, Vec<String>>, profile: ProfileName, kind: LockKind, asset: EthAsset) -> Res<[u8; 32]> {
+    let pin = swap_cli::params::code_hash_for_profile_asset(profile, kind, asset)?;
     let Some(text) = flags.get("eth-code-hash").and_then(|v| v.first()) else {
         return Ok(pin);
     };
     let given = parse_hex32(text).map_err(|e| format!("--eth-code-hash: {e}"))?;
     if given != pin {
-        return Err(format!("--eth-code-hash: {}", swap_cli::swapfile::other_contract_message_for(kind, asset, "the given value", &given)));
+        return Err(format!(
+            "--eth-code-hash: {}",
+            swap_cli::swapfile::other_contract_message_for_profile(profile, kind, asset, "the given value", &given)
+        ));
     }
     Ok(given)
 }
@@ -1462,22 +1476,26 @@ fn parse_lock_kind(flags: &HashMap<String, Vec<String>>) -> Res<LockKind> {
     }
 }
 
-/// `--eth-asset eth|usdt|usdc`; `eth` (native ETH) when absent.
-fn parse_eth_asset(flags: &HashMap<String, Vec<String>>) -> Res<EthAsset> {
+/// `--eth-asset eth|pol|bnb|usdt|usdc`; defaults to the profile's native asset (`eth`, `pol`, or `bnb`) when absent.
+fn parse_eth_asset(flags: &HashMap<String, Vec<String>>, profile: ProfileName) -> Res<EthAsset> {
     match flags.get("eth-asset").and_then(|v| v.first()) {
-        None => Ok(EthAsset::Eth),
+        None => Ok(profile.native_asset()),
         Some(v) => v.parse::<EthAsset>().map_err(|e| format!("--eth-asset: {e}")),
     }
 }
 
-/// `--eth-token 0x..`: refused for native ETH; defaults to `allowed_token_address(profile, asset)` for `usdt|usdc`
-/// and refuses any mismatched address.
+/// `--eth-token 0x..`: refused for native assets (`eth|pol|bnb`); defaults to `allowed_token_address(profile, asset)`
+/// for `usdt|usdc` and refuses any mismatched address.
 fn parse_eth_token(flags: &HashMap<String, Vec<String>>, profile: ProfileName, asset: EthAsset) -> Res<Option<[u8; 20]>> {
     let given = flags.get("eth-token").and_then(|v| v.first());
     match asset {
-        EthAsset::Eth => {
+        EthAsset::Eth | EthAsset::Pol | EthAsset::Bnb => {
+            asset.validate_for_profile(profile)?;
             if given.is_some() {
-                return Err("--eth-token cannot be used with --eth-asset eth (native ETH has no token contract)".into());
+                return Err(format!(
+                    "--eth-token cannot be used with --eth-asset {asset} (native {} has no token contract)",
+                    asset.ticker()
+                ));
             }
             Ok(None)
         }
@@ -1503,29 +1521,30 @@ fn parse_eth_token(flags: &HashMap<String, Vec<String>>, profile: ProfileName, a
     }
 }
 
-/// Ethereum-side amount in base units (`10^-18` wei for ETH, `10^-6` micro-units for USDT/USDC).
-/// Refuses passing both `--eth-amount-wei` and `--eth-amount-units`, refuses `--eth-amount-wei`
-/// for ERC-20 assets so 18-decimal wei can never be passed for 6-decimal USDT/USDC, and refuses
-/// `--eth-amount-units` unless `--eth-asset` was explicitly passed so forgetting `--eth-asset usdt`
-/// cannot silently create a native ETH swap in wei.
-fn parse_eth_amount(flags: &HashMap<String, Vec<String>>, asset: EthAsset) -> Res<u128> {
+/// Ethereum-side amount in base units (`10^-18` wei for native ETH/POL/BNB, `10^-6` for USDT/USDC on ETH/L2/Polygon,
+/// `10^-18` for Binance-Peg USDT/USDC on BSC). Refuses passing both `--eth-amount-wei` and `--eth-amount-units`,
+/// refuses `--eth-amount-wei` for ERC-20 assets, and refuses `--eth-amount-units` unless `--eth-asset` was explicitly
+/// passed so forgetting `--eth-asset usdt` cannot silently create a native swap in wei.
+fn parse_eth_amount(flags: &HashMap<String, Vec<String>>, profile: ProfileName, asset: EthAsset) -> Res<u128> {
     let wei = flags.get("eth-amount-wei").and_then(|v| v.first());
     let units = flags.get("eth-amount-units").and_then(|v| v.first());
     if wei.is_some() && units.is_some() {
         return Err("give either --eth-amount-wei or --eth-amount-units, not both".into());
     }
     if units.is_some() && !flags.contains_key("eth-asset") {
-        return Err("--eth-amount-units requires an explicit --eth-asset (eth|usdt|usdc) so forgetting --eth-asset cannot silently create a native ETH swap in wei".into());
+        return Err("--eth-amount-units requires an explicit --eth-asset (eth|pol|bnb|usdt|usdc) so forgetting --eth-asset cannot silently create a native swap in wei".into());
     }
     if asset.is_erc20() {
+        let dec = asset.decimals_for_profile(profile);
         if wei.is_some() {
             return Err(format!(
-                "--eth-amount-wei is for native ETH (18 decimals) only; for --eth-asset {asset} (6 decimals) pass --eth-amount-units instead"
+                "--eth-amount-wei is for native assets (18 decimals) only; for --eth-asset {asset} ({dec} decimals on {profile}) pass --eth-amount-units instead"
             ));
         }
         let text = units.ok_or_else(|| {
+            let one = 10u128.pow(u32::from(dec));
             format!(
-                "missing --eth-amount-units: the {} amount in 6-decimal base units (e.g. 1000000 = 1 {})\n{USAGE}",
+                "missing --eth-amount-units: the {} amount in {dec}-decimal base units (e.g. {one} = 1 {})\n{USAGE}",
                 asset.ticker(),
                 asset.ticker()
             )
@@ -1608,13 +1627,13 @@ fn new_alice(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let bob = Address::parse(flag(flags, "bob")?).map_err(|e| format!("--bob: {e}"))?;
     let profile = parse_profile(flags)?;
     let lock_kind = parse_lock_kind(flags)?;
-    let eth_asset = parse_eth_asset(flags)?;
+    let eth_asset = parse_eth_asset(flags, profile)?;
     if lock_kind == LockKind::Poseidon && variant != Variant::Raw {
         return Err(format!("--eth-lock-kind poseidon: {}", swap_cli::swapfile::poseidon_raw_only_message()));
     }
-    let eth_code_hash = eth_code_hash_flag(flags, lock_kind, eth_asset)?;
+    let eth_code_hash = eth_code_hash_flag(flags, profile, lock_kind, eth_asset)?;
     let eth_token = parse_eth_token(flags, profile, eth_asset)?;
-    let eth_amount = parse_eth_amount(flags, eth_asset)?;
+    let eth_amount = parse_eth_amount(flags, profile, eth_asset)?;
     let eth = EthParams {
         chain_id: required_u64(flags, "eth-chain-id", CHAIN_ID_WHY)?,
         contract: addr20(flag(flags, "eth-contract")?)?,
@@ -1683,9 +1702,14 @@ fn new_alice(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     if file.public.params.eth.lock_kind == LockKind::Poseidon {
         if file.public.params.eth.asset.is_erc20() {
             let asset = file.public.params.eth.asset;
+            let contract_name = if file.public.params.profile.uses_erc20_v2() {
+                "HTLCPoseidonERC20V2"
+            } else {
+                "HTLCPoseidonERC20"
+            };
             let tok = file.public.params.eth.token.map(|t| format!("0x{}", hex::encode(t))).unwrap_or_default();
             eprintln!(
-                "ethereum lock kind poseidon, ERC-20 asset {asset} (HTLCPoseidonERC20, token {tok}): the Ethereum lock word is your NOID address A = Addr(s); Bob needs NO equivalence proof; tell Bob to pass --eth-lock-kind poseidon --eth-asset {asset}"
+                "ethereum lock kind poseidon, ERC-20 asset {asset} ({contract_name}, token {tok}): the Ethereum lock word is your NOID address A = Addr(s); Bob needs NO equivalence proof; tell Bob to pass --eth-lock-kind poseidon --eth-asset {asset}"
             );
         } else {
             eprintln!(
@@ -1715,10 +1739,10 @@ fn new_bob(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let eth_chain_id = required_u64(flags, "eth-chain-id", CHAIN_ID_WHY)?;
     let eth_contract = addr20(flag(flags, "eth-contract")?)?;
     let lock_kind = parse_lock_kind(flags)?;
-    let eth_asset = parse_eth_asset(flags)?;
+    let eth_asset = parse_eth_asset(flags, profile)?;
     let eth_token = parse_eth_token(flags, profile, eth_asset)?;
-    let eth_code_hash = eth_code_hash_flag(flags, lock_kind, eth_asset)?;
-    let eth_amount_wei = parse_eth_amount(flags, eth_asset)?;
+    let eth_code_hash = eth_code_hash_flag(flags, profile, lock_kind, eth_asset)?;
+    let eth_amount_wei = parse_eth_amount(flags, profile, eth_asset)?;
     let bob_sender = addr20(flag(flags, "eth-sender")?)?;
     // The Ethereum swap key (piece 2b, amendment K: Bob's file may hold a sealed secret): opened now, and refused unless its address is --eth-sender.
     let eth_key = eth_key_flags(flags, "eth-sender")?;
@@ -1961,7 +1985,7 @@ fn summary_json(file: &SwapFile) -> Res<String> {
         v["eth_lock_word"] = serde_json::json!(format!("0x{}", hex::encode(file.public.hashlock)));
         v["client_r_selftest"] = serde_json::json!(file.client_r_selftest);
     }
-    if p.eth.asset.is_erc20() {
+    if !p.eth.asset.is_eth() {
         v["asset"] = serde_json::json!(p.eth.asset.as_str());
         if let Some(tok) = p.eth.token {
             v["token"] = serde_json::json!(format!("0x{}", hex::encode(tok)));
@@ -2140,7 +2164,7 @@ fn gates(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "rotation_guard_next_call": format!("{:?}", g.rotation_guard(h_now + 1)),
         "i5": g.check_i5(h_now.min(d), d).map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()),
     });
-    if !profile.is_production() {
+    if !profile.is_default() {
         // Production output is unchanged; any other profile says so and shows its D_offset.
         v["profile"] = serde_json::json!(profile.as_str());
         v["d_offset"] = serde_json::json!(g.d_offset);
@@ -2451,7 +2475,9 @@ fn sol_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<(
         "gates" => sol_gates_cmd(flags),
         "new-alice" => sol_new_alice_cmd(flags),
         "new-bob" => sol_new_bob_cmd(flags),
+        "bundle" => sol_bundle_cmd(&positional[1..], flags),
         "solkey" => sol_solkey_cmd(&positional[1..], flags),
+        "wallet" => sol_wallet_cmd(&positional[1..], flags),
         "secret" => sol_secret_cmd(&positional[1..], flags),
         "intent" => sol_intent_cmd(&positional[1..], flags),
         "selftest" | "self-test" => sol_selftest_cmd(flags),
@@ -2528,6 +2554,8 @@ fn sol_new_alice_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
             "fast-kdf",
             "registry",
             "sol-key",
+            "wallet",
+            "payout",
         ],
     )?;
     let out = PathBuf::from(flag(flags, "out")?);
@@ -2538,6 +2566,17 @@ fn sol_new_alice_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     if bundle_path.exists() {
         return Err(format!("{} already exists; never overwrite a Solana bundle file", bundle_path.display()));
     }
+    let has_wallet = flags.contains_key("wallet");
+    let has_payout = flags.contains_key("payout");
+    if has_wallet && !has_payout {
+        return Err("--wallet requires --payout ADDR (your Parano1d address for sweeping leftover or refunded NOID)".into());
+    }
+    if !has_wallet && has_payout {
+        return Err("--payout requires --wallet WALLETFILE".into());
+    }
+    let wallet_path = if has_wallet { Some(flag(flags, "wallet")?) } else { None };
+    let payout_str = if has_payout { Some(flag(flags, "payout")?) } else { None };
+
     let profile: swap_cli::sol_params::SolProfileName =
         flag(flags, "profile")?.parse().map_err(|e: String| format!("--profile: {e}"))?;
     let asset: swap_cli::sol_params::SolAsset =
@@ -2551,14 +2590,38 @@ fn sol_new_alice_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     } else {
         None
     };
-    let alice_noid = Address::parse(flag(flags, "alice-noid")?).map_err(|e| format!("--alice-noid: {e}"))?;
+
+    let pass = sol_passphrase(flags)?;
+    let kdf = kdf_params(flags)?;
+    let wallet_key = match wallet_path {
+        Some(wp) => Some(
+            WalletFile::load(Path::new(wp))
+                .and_then(|w| w.open(&pass))
+                .map_err(|e| format!("--wallet {wp}: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let alice_noid = match (&wallet_key, flags.contains_key("alice-noid")) {
+        (Some(wk), true) => {
+            let given = Address::parse(flag(flags, "alice-noid")?).map_err(|e| format!("--alice-noid: {e}"))?;
+            if given != wk.address() {
+                return Err(format!(
+                    "--alice-noid {} does not match --wallet address {}",
+                    given.to_bech32(),
+                    wk.address().to_bech32()
+                ));
+            }
+            given
+        }
+        (Some(wk), false) => wk.address(),
+        (None, _) => Address::parse(flag(flags, "alice-noid")?).map_err(|e| format!("--alice-noid: {e}"))?,
+    };
     let bob_noid = Address::parse(flag(flags, "bob-noid")?).map_err(|e| format!("--bob-noid: {e}"))?;
     let amount_micronoid = flag_u64(flags, "amount-micronoid")?;
     let fee_estimate = flag_u64(flags, "fee-estimate")?;
     let h_create = flag_u64(flags, "h-create")?;
 
-    let pass = sol_passphrase(flags)?;
-    let kdf = kdf_params(flags)?;
     let secret = Secret::generate().map_err(|e| e.to_string())?;
 
     let public = swap_cli::sol_swapfile::SolSwapPublic::build_alice(
@@ -2595,6 +2658,15 @@ fn sol_new_alice_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         file.attach_sol_key(&key, &pass, &kdf).map_err(|e| e.to_string())?;
     }
 
+    // Track 4A: optionally attach a managed Parano1d swap wallet (`--wallet WALLETFILE --payout ADDR`).
+    if let (Some(wk), Some(payout)) = (&wallet_key, payout_str) {
+        file.attach_noid_wallet(wk, payout, &pass, &kdf)
+            .map_err(|e| format!("--wallet: {e}"))?;
+    }
+    drop(wallet_key);
+    drop(secret);
+    drop(pass);
+
     // HIGH-9 (T9): record hashlock in registry BEFORE writing the swap file!
     register_hashlock(flags, &out, &public.hashlock, "alice")?;
 
@@ -2621,6 +2693,9 @@ fn sol_new_alice_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "hashlock": format!("0x{}", hex::encode(public.hashlock)),
         "public_digest": format!("0x{}", hex::encode(public.digest())),
         "sol_key_attached": file.sol_key.is_some(),
+        "noid_wallet_attached": file.wallet.is_some(),
+        "noid_wallet_address": file.wallet.as_ref().map(|w| w.address.as_str()),
+        "noid_payout": file.wallet.as_ref().and_then(|w| w.payout.as_deref()),
     }))
 }
 
@@ -2766,6 +2841,149 @@ fn sol_new_bob_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
     }))
 }
 
+const MAX_SOL_BUNDLE_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(serde::Deserialize)]
+struct SolBundleFileProbe {
+    #[serde(default)]
+    public: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    chain: Option<String>,
+}
+
+/// Read ONLY the verified public section (`SolSwapPublic`) from a Solana swap file (`.sol.json`)
+/// or standalone bundle file (`.bundle.json`).
+///
+/// Read-only, requires NO passphrase, never decrypts secrets, zeroizes raw read bytes, and
+/// sanitizes parse errors so secret fields can never leak into stderr.
+fn read_sol_public_bounded(path: &Path) -> Res<swap_cli::sol_swapfile::SolSwapPublic> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_SOL_BUNDLE_FILE_BYTES {
+        return Err(format!(
+            "{}: file exceeds maximum allowed {MAX_SOL_BUNDLE_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    f.take(MAX_SOL_BUNDLE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_SOL_BUNDLE_FILE_BYTES {
+        return Err(format!(
+            "{}: file exceeds maximum allowed {MAX_SOL_BUNDLE_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+
+    let probe: SolBundleFileProbe = serde_json::from_slice(&raw).map_err(|_| {
+        format!(
+            "{}: invalid JSON (expected a Solana swap file or bundle object; content not shown)",
+            path.display()
+        )
+    })?;
+
+    if probe.public.is_some() {
+        match probe.chain.as_deref() {
+            Some(c) if c == swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN => {}
+            Some(_) => {
+                return Err(format!(
+                    "{}: not a Solana swap file (expected chain {:?})",
+                    path.display(),
+                    swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{}: missing chain field (expected a Solana swap file with chain {:?})",
+                    path.display(),
+                    swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN
+                ));
+            }
+        }
+        let file: swap_cli::sol_swapfile::SolSwapFile = serde_json::from_slice(&raw).map_err(|_| {
+            format!(
+                "{}: malformed Solana swap file JSON (duplicate keys or invalid fields; content not shown)",
+                path.display()
+            )
+        })?;
+        file.validate().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(file.public.clone())
+    } else {
+        let public: swap_cli::sol_swapfile::SolSwapPublic =
+            serde_json::from_slice(&raw).map_err(|_| {
+                format!(
+                    "{}: malformed Solana bundle JSON (duplicate keys or invalid fields; content not shown)",
+                    path.display()
+                )
+            })?;
+        public
+            .verify_terms()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(public)
+    }
+}
+
+fn sol_bundle_format(public: &swap_cli::sol_swapfile::SolSwapPublic, as_json: bool) -> Res<String> {
+    let digest_hex = hex::encode(public.digest());
+    let check_hex = &digest_hex[..16];
+    let opening_hex_len = public.opening_hex.chars().count();
+    if as_json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "chain": swap_cli::sol_swapfile::SOL_SWAPFILE_CHAIN,
+            "bundle_digest": digest_hex,
+            "bundle_check": check_hex,
+            "opening_hex_len": opening_hex_len,
+            "public": public,
+        }))
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(format!(
+            "bundle check: {check_hex} (opening_hex {opening_hex_len} characters)\nbundle digest: {digest_hex}"
+        ))
+    }
+}
+
+fn sol_bundle_target<'a>(
+    positional: &'a [String],
+    flags: &'a HashMap<String, Vec<String>>,
+) -> Res<&'a str> {
+    check_allowed_flags("sol bundle", flags, &["swap", "bundle", "json"])?;
+    if positional.len() > 1 {
+        return Err("`swap-cli sol bundle` accepts exactly one file path".into());
+    }
+    let mut sources: Vec<&'a str> = Vec::new();
+    if let Some(p) = positional.first() {
+        sources.push(p.as_str());
+    }
+    for flag_name in ["swap", "bundle"] {
+        if let Some(vals) = flags.get(flag_name) {
+            if vals.len() != 1 || vals[0] == "true" {
+                return Err(format!("--{flag_name} requires exactly one file path"));
+            }
+            sources.push(vals[0].as_str());
+        }
+    }
+    match sources.as_slice() {
+        [only] => Ok(*only),
+        [] => Err("`swap-cli sol bundle` requires a Solana swap file or bundle file path".into()),
+        _ => Err("`swap-cli sol bundle` accepts exactly one file path (positional, --swap, or --bundle)".into()),
+    }
+}
+
+fn sol_bundle_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    let target = sol_bundle_target(positional, flags)?;
+    let public = read_sol_public_bounded(Path::new(target))?;
+    let as_json = flags.contains_key("json");
+    let out = sol_bundle_format(&public, as_json)?;
+    println!("{out}");
+    Ok(())
+}
+
 fn sol_solkey_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
     use std::io::{IsTerminal as _, Write as _};
     let sub = positional.first().ok_or(USAGE)?.as_str();
@@ -2886,6 +3104,540 @@ fn sol_solkey_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -
         }
         _ => Err(USAGE.into()),
     }
+}
+
+fn sol_wallet_swap_path(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<PathBuf> {
+    if positional.len() > 2 {
+        return Err(format!("unexpected extra positional argument\n{USAGE}"));
+    }
+    let from_flag = if flags.contains_key("swap") {
+        Some(flag(flags, "swap")?)
+    } else {
+        None
+    };
+    match (from_flag, positional.get(1)) {
+        (Some(_), Some(_)) => Err("give --swap FILE or positional FILE, not both".into()),
+        (Some(p), None) => Ok(PathBuf::from(p)),
+        (None, Some(p)) => Ok(PathBuf::from(p)),
+        (None, None) => Err(format!("missing --swap\n{USAGE}")),
+    }
+}
+
+fn load_alice_sol_swap(path: &Path) -> Res<swap_cli::sol_swapfile::SolSwapFile> {
+    let file = swap_cli::sol_swapfile::SolSwapFile::load(path).map_err(|e| e.to_string())?;
+    if file.role != Role::Alice {
+        return Err("`sol wallet` belongs to Alice's Solana swap file only".into());
+    }
+    if file.wallet.is_none() {
+        return Err(
+            "this Solana swap file has no embedded Parano1d swap wallet (it was created without `sol new-alice --wallet --payout`)"
+                .into(),
+        );
+    }
+    Ok(file)
+}
+
+struct SolWalletRpcs {
+    rpc1: Box<dyn JsonRpc>,
+    rpc2: Option<Box<dyn JsonRpc>>,
+    submit_nodes: Vec<(String, Box<dyn IntentSubmitter>)>,
+    all_urls: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// Open and enforce Solana profile RPC rules for `sol wallet <balance|fund|recover|sweep>`:
+/// - `sol-mainnet` requires dual distinct Parano1d RPCs (`--noid-rpc` + `--noid-rpc-2`) and
+///   forbids `--single-node-ok` and `--allow-plain-http` (loopback `http://127.0.0.1` / `http://[::1]`
+///   is permitted without `--allow-plain-http`, matching `sol tick` and ETH production).
+/// - `sol-devnet` requires dual distinct Parano1d RPCs unless `--single-node-ok` is passed.
+/// - `sol-rehearsal` accepts 1 or 2 Parano1d RPCs.
+fn sol_wallet_open_rpcs(
+    file: &swap_cli::sol_swapfile::SolSwapFile,
+    flags: &HashMap<String, Vec<String>>,
+    submit: bool,
+) -> Res<SolWalletRpcs> {
+    let profile = file.public.sol.profile;
+    let gates = profile.gates();
+    let single_node_ok = flags.contains_key("single-node-ok");
+
+    if profile == swap_cli::sol_params::SolProfileName::SolMainnet {
+        if single_node_ok {
+            return Err(
+                "sol-mainnet forbids --single-node-ok: two independent Parano1d RPCs (--noid-rpc and --noid-rpc-2) are mandatory on mainnet"
+                    .into(),
+            );
+        }
+        if flags.contains_key("allow-plain-http") {
+            return Err(
+                "sol-mainnet forbids --allow-plain-http: use https:// for remote Parano1d RPCs (local loopback http://127.0.0.1 or http://[::1] is allowed without --allow-plain-http)"
+                    .into(),
+            );
+        }
+    }
+
+    let noid_rpcs = collect_sol_pair_urls(flags, "noid-rpc", "noid-rpc-2")?;
+    if noid_rpcs.is_empty() {
+        return Err("missing --noid-rpc URL".into());
+    }
+    if profile == swap_cli::sol_params::SolProfileName::SolMainnet && noid_rpcs.len() < 2 {
+        return Err(
+            "sol-mainnet requires two independent Parano1d RPCs (--noid-rpc and --noid-rpc-2)"
+                .into(),
+        );
+    }
+    if gates.requires_second_node && !single_node_ok && noid_rpcs.len() < 2 {
+        return Err(format!(
+            "{profile} requires two independent Parano1d RPCs (--noid-rpc and --noid-rpc-2), or pass --single-node-ok"
+        ));
+    }
+
+    let extra_submit_rpcs = flags.get("submit-rpc").cloned().unwrap_or_default();
+    let mut all_urls = Vec::with_capacity(noid_rpcs.len() + extra_submit_rpcs.len());
+    all_urls.extend(noid_rpcs.iter().cloned());
+    all_urls.extend(extra_submit_rpcs.iter().cloned());
+
+    let net = net(flags)?;
+    let explicit_transport = flags.contains_key("transport");
+
+    let mut notes = Vec::new();
+    if let Some(note) =
+        sol_check_distinct_endpoints("noid", &noid_rpcs, flags.contains_key("noid-rpc2-is-remote"))?
+    {
+        notes.push(note);
+    }
+
+    let (rpc1, _) = sol_open_url(&net, explicit_transport, &noid_rpcs[0])?;
+    let rpc2 = match noid_rpcs.get(1) {
+        Some(u2) => Some(sol_open_url(&net, explicit_transport, u2)?.0),
+        None => None,
+    };
+
+    let mut submit_nodes: Vec<(String, Box<dyn IntentSubmitter>)> = Vec::new();
+    let mut seen_submit = std::collections::HashSet::new();
+    seen_submit.insert(endpoint_dedup_key(&noid_rpcs[0]));
+    for u in &extra_submit_rpcs {
+        let (sub_rpc, _) = sol_open_url(&net, explicit_transport, u)?;
+        if submit && seen_submit.insert(endpoint_dedup_key(u)) {
+            submit_nodes.push((redact(u), Box::new(RpcSubmitter(sub_rpc))));
+        }
+    }
+    if submit {
+        let (primary_sub_rpc, _) = sol_open_url(&net, explicit_transport, &noid_rpcs[0])?;
+        submit_nodes.insert(0, (redact(&noid_rpcs[0]), Box::new(RpcSubmitter(primary_sub_rpc))));
+    }
+
+    Ok(SolWalletRpcs {
+        rpc1,
+        rpc2,
+        submit_nodes,
+        all_urls,
+        notes,
+    })
+}
+
+fn sol_wallet_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    let sub = positional.first().ok_or(USAGE)?.as_str();
+    match sub {
+        "address" => sol_wallet_address(positional, flags),
+        "balance" => sol_wallet_balance(positional, flags),
+        "fund" => sol_wallet_step(positional, flags, WalletStep::Fund),
+        "recover" => sol_wallet_step(positional, flags, WalletStep::Recover),
+        "sweep" => sol_wallet_step(positional, flags, WalletStep::Sweep),
+        "export" => sol_wallet_export(positional, flags),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn sol_wallet_address(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags("sol wallet address", flags, &["swap", "json"])?;
+    let swap_path = sol_wallet_swap_path(positional, flags)?;
+    let file = load_alice_sol_swap(&swap_path)?;
+    let w = file.wallet.as_ref().ok_or("no wallet")?;
+    print_json(&serde_json::json!({
+        "address": w.address,
+        "payout": w.payout,
+        "contract_root": file.public.contract_root,
+        "alice_noid": file.public.alice_noid,
+        "phase": file.phase.as_str(),
+        "profile": file.public.sol.profile.as_str(),
+    }))
+}
+
+fn sol_wallet_pending_record_flags(
+    noid_funded_slot: Option<(u32, u64)>,
+    tip: u64,
+    contract_slot_open: bool,
+    fund_rec: Option<&swap_cli::wallet::persist::SendRecord>,
+    fund_unspent: bool,
+    recover_rec: Option<&swap_cli::wallet::persist::SendRecord>,
+    recover_unspent: bool,
+    sweep_rec: Option<&swap_cli::wallet::persist::SendRecord>,
+    sweep_unspent: bool,
+) -> (bool, bool, bool) {
+    let fund_pending = fund_rec.is_some_and(|r| {
+        (noid_funded_slot.is_none() && !(fund_unspent && tip >= r.final_after_tip()))
+            || (fund_unspent && tip < r.final_after_tip())
+    });
+    let recover_pending = recover_rec
+        .is_some_and(|r| recover_unspent || contract_slot_open || tip < r.final_after_tip());
+    let sweep_pending = sweep_rec.is_some_and(|r| sweep_unspent || tip < r.final_after_tip());
+    (fund_pending, recover_pending, sweep_pending)
+}
+
+fn sol_wallet_balance(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    let val = sol_wallet_balance_json(positional, flags)?;
+    print_json(&val)
+}
+
+fn sol_wallet_balance_json(
+    positional: &[String],
+    flags: &HashMap<String, Vec<String>>,
+) -> Res<serde_json::Value> {
+    check_allowed_flags(
+        "sol wallet balance",
+        flags,
+        &[
+            "swap",
+            "noid-rpc",
+            "noid-rpc-2",
+            "noid-rpc2-is-remote",
+            "single-node-ok",
+            "passphrase-file",
+            "passphrase-env",
+            "transport",
+            "curl-path",
+            "rpc-timeout",
+            "allow-plain-http",
+            "json",
+        ],
+    )?;
+    let swap_path = sol_wallet_swap_path(positional, flags)?;
+    let file = load_alice_sol_swap(&swap_path)?;
+    let w = file.wallet.as_ref().ok_or("no wallet")?;
+
+    let wallet_addr = if flags.contains_key("passphrase-file") || flags.contains_key("passphrase-env") {
+        let pass = sol_passphrase(flags)?;
+        let key = file.decrypt_noid_wallet(&pass).map_err(|e| e.to_string())?;
+        let addr = key.address();
+        drop(key);
+        drop(pass);
+        addr
+    } else {
+        Address::parse(&w.address).map_err(|e| format!("wallet.address: {e}"))?
+    };
+
+    let rpcs = sol_wallet_open_rpcs(&file, flags, false)?;
+    let b = flow::balance_for_address(&file, &wallet_addr, &*rpcs.rpc1)
+        .map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?;
+
+    let second_node_tip = if let Some(rpc2) = rpcs.rpc2.as_deref() {
+        let tip2 = swap_cli::wallet::chain::NodeReads::new(rpc2)
+            .tip()
+            .map_err(|e| format!("second Parano1d RPC (--noid-rpc-2): {}", scrub_urls(&e.to_string(), &rpcs.all_urls)))?;
+        if b.tip.abs_diff(tip2) > 2 {
+            return Err(format!(
+                "dual-RPC Parano1d tip height disagreement: --noid-rpc={} vs --noid-rpc-2={tip2} (diff > 2)",
+                b.tip
+            ));
+        }
+        Some(tip2)
+    } else {
+        None
+    };
+
+    let reads1 = swap_cli::wallet::chain::NodeReads::new(&*rpcs.rpc1);
+    let digest = file.public.digest();
+    let fund_rec = swap_cli::wallet::persist::SendRecord::load(
+        &swap_cli::wallet::persist::record_path(&swap_path, swap_cli::wallet::persist::SendKind::Fund),
+        &digest,
+    )
+    .map_err(|e| e.to_string())?;
+    let recover_rec = swap_cli::wallet::persist::SendRecord::load(
+        &swap_cli::wallet::persist::record_path(&swap_path, swap_cli::wallet::persist::SendKind::Recover),
+        &digest,
+    )
+    .map_err(|e| e.to_string())?;
+    let sweep_rec = swap_cli::wallet::persist::SendRecord::load(
+        &swap_cli::wallet::persist::record_path(&swap_path, swap_cli::wallet::persist::SendKind::Sweep),
+        &digest,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let tracked_slot = file
+        .noid_funded_slot
+        .map(|(s, _)| s)
+        .or_else(|| fund_rec.as_ref().and_then(|r| r.output_slot));
+    let (instances, _) = reads1
+        .root_instances_for_slot(&file.public.opening_hex, tracked_slot)
+        .map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?;
+
+    let contract_slot_open = match file.noid_funded_slot {
+        Some((slot, cid)) => instances.iter().any(|i| i.slot_index == slot && i.creation_id == cid),
+        None => !instances.is_empty(),
+    };
+
+    let view_for_records = if fund_rec.is_some() || sweep_rec.is_some() {
+        Some(
+            reads1
+                .slots_by_owner(&wallet_addr)
+                .map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?,
+        )
+    } else {
+        None
+    };
+
+    let summarize_send_rec = |rec: &swap_cli::wallet::persist::SendRecord, unspent: bool| {
+        serde_json::json!({
+            "txid": rec.txid,
+            "target": rec.target,
+            "amount_micronoid": rec.amount,
+            "fee_micronoid": rec.fee,
+            "child_height": rec.child_height,
+            "anchor_height": rec.anchor_height,
+            "last_valid_height": rec.last_valid_height(),
+            "final_after_tip": rec.final_after_tip(),
+            "all_inputs_unspent": unspent,
+        })
+    };
+
+    let fund_unspent = fund_rec.as_ref().is_some_and(|r| {
+        view_for_records
+            .as_ref()
+            .is_some_and(|v| swap_cli::wallet::persist::all_unspent(r, &v.plain))
+    });
+    let recover_unspent = recover_rec
+        .as_ref()
+        .is_some_and(|r| swap_cli::wallet::persist::instance_unspent(r, &instances));
+    let sweep_unspent = sweep_rec.as_ref().is_some_and(|r| {
+        view_for_records
+            .as_ref()
+            .is_some_and(|v| swap_cli::wallet::persist::all_unspent(r, &v.plain))
+    });
+
+    let fund_json = fund_rec.as_ref().map(|r| summarize_send_rec(r, fund_unspent));
+    let recover_json = recover_rec.as_ref().map(|r| summarize_send_rec(r, recover_unspent));
+    let sweep_json = sweep_rec.as_ref().map(|r| summarize_send_rec(r, sweep_unspent));
+
+    let (fund_pending, recover_pending, sweep_pending) = sol_wallet_pending_record_flags(
+        file.noid_funded_slot,
+        b.tip,
+        contract_slot_open,
+        fund_rec.as_ref(),
+        fund_unspent,
+        recover_rec.as_ref(),
+        recover_unspent,
+        sweep_rec.as_ref(),
+        sweep_unspent,
+    );
+
+    let deposit_first_seen_tip = if b.covers {
+        flow::peek_deposit_first_seen(&swap_path)
+    } else {
+        None
+    };
+    let deposit_confirmations = deposit_first_seen_tip
+        .map(|first| b.tip.saturating_sub(first))
+        .unwrap_or(0);
+    let deposit_confirmed = b.covers
+        && deposit_first_seen_tip.is_some()
+        && deposit_confirmations >= flow::DEPOSIT_CONFIRMATIONS;
+
+    Ok(serde_json::json!({
+        "address": b.address,
+        "payout": w.payout,
+        "contract_root": file.public.contract_root,
+        "profile": file.public.sol.profile.as_str(),
+        "phase": file.phase.as_str(),
+        "tip": b.tip,
+        "second_node_tip": second_node_tip,
+        "plain_micronoid": b.plain_total,
+        "plain_coins": b.plain_coins,
+        "native_asset_carriers_not_counted": b.carriers,
+        "swap_amount_micronoid": b.amount,
+        "funding_fee_reserve_micronoid": b.fee_reserve,
+        "needed_micronoid": b.need,
+        "deposit_covers": b.covers,
+        "deposit_confirmations_required": flow::DEPOSIT_CONFIRMATIONS,
+        "deposit_first_seen_tip": deposit_first_seen_tip,
+        "deposit_confirmations": deposit_confirmations,
+        "deposit_confirmed": deposit_confirmed,
+        "contract_instances": instances.len(),
+        "contract_funded": !instances.is_empty(),
+        "contract_slot_open": contract_slot_open,
+        "has_pending_record": fund_pending || recover_pending || sweep_pending,
+        "pending_records": {
+            "fund": fund_json,
+            "recover": recover_json,
+            "sweep": sweep_json,
+        },
+        "warnings": rpcs.notes,
+    }))
+}
+
+fn sol_wallet_step(
+    positional: &[String],
+    flags: &HashMap<String, Vec<String>>,
+    step: WalletStep,
+) -> Res<()> {
+    let cmd_name = match step {
+        WalletStep::Fund => "sol wallet fund",
+        WalletStep::Recover => "sol wallet recover",
+        WalletStep::Sweep => "sol wallet sweep",
+    };
+    check_allowed_flags(
+        cmd_name,
+        flags,
+        &[
+            "swap",
+            "noid-rpc",
+            "noid-rpc-2",
+            "noid-rpc2-is-remote",
+            "submit-rpc",
+            "single-node-ok",
+            "submit",
+            "dry-run",
+            "passphrase-file",
+            "passphrase-env",
+            "transport",
+            "curl-path",
+            "rpc-timeout",
+            "allow-plain-http",
+            "json",
+        ],
+    )?;
+
+    let submit = flags.contains_key("submit");
+    if submit && flags.contains_key("dry-run") {
+        return Err("--submit and --dry-run say opposite things; give one (no flag at all is a dry run)".into());
+    }
+    let swap_path = sol_wallet_swap_path(positional, flags)?;
+    let _lock = if submit { Some(lock_swap_file(&swap_path)?) } else { None };
+    let file = load_alice_sol_swap(&swap_path)?;
+    let rpcs = sol_wallet_open_rpcs(&file, flags, submit)?;
+
+    let pass = sol_passphrase(flags)?;
+    let key = file.decrypt_noid_wallet(&pass).map_err(|e| e.to_string())?;
+    drop(pass);
+
+    let now = now_unix();
+    let reads1 = swap_cli::wallet::chain::NodeReads::new(&*rpcs.rpc1);
+    let tip1 = reads1.tip().map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?;
+
+    // Primary tip header freshness (`MAX_NOID_TIP_LAG_S`) enforced fail-closed across Fund, Recover,
+    // and Sweep so `Next::Rebuild` on a stale single-node `--noid-rpc` is always blocked cleanly.
+    if let Some(why) = swap_cli::engine::noid_tip_time_blocker(reads1.tip_time(tip1), now) {
+        return Err(format!("Parano1d RPC (--noid-rpc): {why}"));
+    }
+
+    // Dual-node consensus & freshness check when `--noid-rpc-2` is configured (mandatory on `sol-mainnet`).
+    if let Some(rpc2) = rpcs.rpc2.as_deref() {
+        let reads2 = swap_cli::wallet::chain::NodeReads::new(rpc2);
+        let tip2 = reads2
+            .tip()
+            .map_err(|e| format!("second Parano1d RPC (--noid-rpc-2): {}", scrub_urls(&e.to_string(), &rpcs.all_urls)))?;
+        if tip1.abs_diff(tip2) > 2 {
+            return Err(format!(
+                "dual-RPC Parano1d tip height disagreement: --noid-rpc={tip1} vs --noid-rpc-2={tip2} (diff > 2)"
+            ));
+        }
+        let anchor1 = reads1
+            .epoch_anchor()
+            .map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?;
+        let anchor2 = reads2
+            .epoch_anchor()
+            .map_err(|e| format!("second Parano1d RPC (--noid-rpc-2): {}", scrub_urls(&e.to_string(), &rpcs.all_urls)))?;
+        if anchor1 != anchor2 {
+            return Err(
+                "dual-RPC Parano1d epoch_anchor disagreement between --noid-rpc and --noid-rpc-2"
+                    .into(),
+            );
+        }
+        if let Some(why) = swap_cli::engine::noid_tip_time_blocker(reads2.tip_time(tip2), now) {
+            return Err(format!("second Parano1d RPC (--noid-rpc-2): {why}"));
+        }
+    }
+
+    if submit {
+        eprintln!(
+            "SUBMITTING from the Solana swap's Parano1d wallet to {} node(s): {}",
+            rpcs.submit_nodes.len(),
+            rpcs.submit_nodes
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    let refs: Vec<(&str, &dyn IntentSubmitter)> = rpcs
+        .submit_nodes
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_ref()))
+        .collect();
+    let env = FlowEnv {
+        swap_path: &swap_path,
+        file: &file,
+        key: &key,
+        rpc: &*rpcs.rpc1,
+        nodes: &refs,
+        submit,
+        now,
+    };
+    let mut report = match step {
+        WalletStep::Fund => flow::fund(&env),
+        WalletStep::Recover => {
+            let fee = flow::recovery_fee(&file, &reads1)
+                .map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?;
+            flow::recover(&env, fee)
+        }
+        WalletStep::Sweep => flow::sweep(&env),
+    }
+    .map_err(|e| scrub_urls(&e.to_string(), &rpcs.all_urls))?;
+    drop(key);
+
+    report.notes.extend(rpcs.notes);
+    print_json(&report.to_json())?;
+    match report.outcome {
+        Outcome::MaybeSent => Err(
+            "the transaction MAY HAVE BEEN SENT: do not build another; run the same command again to send the same bytes"
+                .into(),
+        ),
+        Outcome::NotSent => Err("the transaction was not sent".into()),
+        _ => Ok(()),
+    }
+}
+
+fn sol_wallet_export(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
+    check_allowed_flags(
+        "sol wallet export",
+        flags,
+        &[
+            "swap",
+            "i-understand-this-is-the-key",
+            "passphrase-file",
+            "passphrase-env",
+            "json",
+        ],
+    )?;
+    if !flags.contains_key("i-understand-this-is-the-key") {
+        return Err("`sol wallet export` prints the Parano1d wallet's master secret: whoever holds it can spend what is in the wallet. Add --i-understand-this-is-the-key to print it once, on stdout, and keep it off screens, logs and shared files".into());
+    }
+    let swap_path = sol_wallet_swap_path(positional, flags)?;
+    let file = load_alice_sol_swap(&swap_path)?;
+    let pass = sol_passphrase(flags)?;
+    let e = flow::export(&file, &pass).map_err(|e| e.to_string())?;
+    drop(pass);
+    eprintln!("WARNING: the next lines hold the Parano1d wallet's master secret. Whoever has it can spend the wallet. Write it down offline; do not paste it anywhere.");
+    eprintln!(
+        "To use the wallet without this tool: start a FRESH stock-wallet data folder and run `parano1d --import-wallet-secret` with the master secret; the first address the wallet shows is {}. The opening below is what a contract call needs (`contract call` takes the opening from the object file); keep it with the secret.",
+        e.address
+    );
+    print_json(&serde_json::json!({
+        "address": e.address,
+        "payout": file.wallet.as_ref().and_then(|w| w.payout.as_deref()),
+        "master_secret": e.master_secret_hex.as_str(),
+        "contract_opening_hex": e.opening_hex,
+    }))
 }
 
 fn sol_secret_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<()> {
@@ -4671,11 +5423,11 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
             (summary, intent_hex)
         }
         Role::Alice => {
-            let wallet_path = required(
-                flags,
-                "wallet",
-                "Alice's Parano1d refund requires --wallet WALLETFILE holding her NOID recovery wallet",
-            )?;
+            let wallet_path = if flags.contains_key("wallet") {
+                Some(flag(flags, "wallet")?)
+            } else {
+                None
+            };
             if let Some(to_str) = flags.get("to").and_then(|v| v.first()) {
                 let to_addr = Address::parse(to_str).map_err(|e| format!("--to: {e}"))?;
                 if to_addr != opening.recovery_recipient {
@@ -4688,9 +5440,20 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
             }
 
             let pass = sol_passphrase(flags)?;
-            let key = WalletFile::load(Path::new(wallet_path))
-                .and_then(|w| w.open(&pass))
-                .map_err(|e| format!("--wallet {wallet_path}: {e}"))?;
+            let key = match wallet_path {
+                Some(wp) => WalletFile::load(Path::new(wp))
+                    .and_then(|w| w.open(&pass))
+                    .map_err(|e| format!("--wallet {wp}: {e}"))?,
+                None if file.wallet.is_some() => file
+                    .decrypt_noid_wallet(&pass)
+                    .map_err(|e| format!("embedded Parano1d swap wallet: {e}"))?,
+                None => {
+                    return Err(
+                        "Alice's Parano1d refund requires --wallet WALLETFILE (this Solana swap file has no embedded Parano1d swap wallet)"
+                            .into(),
+                    );
+                }
+            };
             drop(pass);
             if key.address() != opening.recovery_authority {
                 return Err(format!(
@@ -5273,5 +6036,1043 @@ mod tests {
         assert!(parse_sol_genesis_hash_override(&bad, SolProfileName::SolDevnet)
             .unwrap_err()
             .contains("--sol-genesis-hash: invalid Base58"));
+    }
+
+    #[test]
+    fn sol_bundle_reads_swapfile_and_bundle_deterministically_with_zero_secret_leakage() {
+        use swap_cli::secret::Secret;
+        use swap_cli::sol_params::{SolAsset, SolProfileName};
+        use swap_cli::sol_swapfile::{SolSwapFile, SolSwapPublic};
+        use swap_cli::solkey::{parse_seed, pubkey_b58, SolKey};
+        use swap_cli::swapfile::{KdfParams, Passphrase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let alice_path = dir.path().join("alice.sol.json");
+        let bob_path = dir.path().join("bob.sol.json");
+        let bundle_path = dir.path().join("alice.bundle.json");
+
+        let claim_secret_bytes = [0x42u8; 32];
+        let claim_secret_hex = hex::encode(claim_secret_bytes);
+        let sol_seed_hex = "55".repeat(32);
+        let pass_str = "super-secret-passphrase-never-leaked-99";
+        let secret = Secret::from_bytes(claim_secret_bytes);
+        let pass = Passphrase::new(pass_str);
+        let kdf = KdfParams::fast_for_tests();
+
+        let public = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Usdc,
+            5_000_000,
+            &pubkey_b58(&[0x11; 32]),
+            &pubkey_b58(&[0x22; 32]),
+            &pubkey_b58(&[0x33; 32]),
+            Some(1_750_003_600),
+            &htlc_harness::addr([0xaa; 32]),
+            &htlc_harness::addr([0xbb; 32]),
+            10_000_000,
+            10_000,
+            params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let expected_digest = hex::encode(public.digest());
+        assert_eq!(expected_digest.len(), 64);
+        assert!(expected_digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let mut alice = SolSwapFile::new_alice(public.clone(), &secret, &pass, &kdf, 1_750_000_000).unwrap();
+        let alice_key = SolKey::new(parse_seed(&sol_seed_hex).unwrap(), [0x22u8; 32]).unwrap();
+        alice.attach_sol_key(&alice_key, &pass, &kdf).unwrap();
+        let sealed_ct = alice.sealed_secret.as_ref().unwrap().ciphertext.clone();
+        let solkey_ct = alice.sol_key.as_ref().unwrap().sealed.ciphertext.clone();
+        alice.save_new(&alice_path).unwrap();
+
+        let mut bob = SolSwapFile::new_bob(public.clone(), None, 1_750_000_010).unwrap();
+        bob.record_revealed_secret(&claim_secret_bytes).unwrap();
+        bob.save_new(&bob_path).unwrap();
+
+        std::fs::write(&bundle_path, serde_json::to_vec_pretty(&public).unwrap()).unwrap();
+
+        // All three inputs (Alice swap file, Bob swap file, standalone bundle) produce identical canonical digest & check line.
+        let expected_plain = format!(
+            "bundle check: {} (opening_hex {} characters)\nbundle digest: {}",
+            &expected_digest[..16],
+            public.opening_hex.chars().count(),
+            expected_digest
+        );
+        for p in [&alice_path, &bob_path, &bundle_path] {
+            let loaded = read_sol_public_bounded(p).unwrap();
+            assert_eq!(loaded, public);
+            let plain = sol_bundle_format(&loaded, false).unwrap();
+            assert_eq!(plain, expected_plain);
+
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].starts_with(&format!("bundle check: {} ", &expected_digest[..16])));
+            assert_eq!(lines[1], format!("bundle digest: {expected_digest}"));
+
+            let json_text = sol_bundle_format(&loaded, true).unwrap();
+            let j: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+            assert_eq!(j["chain"], "solana");
+            assert_eq!(j["bundle_digest"], expected_digest);
+            assert_eq!(j["bundle_check"], &expected_digest[..16]);
+            assert_eq!(j["opening_hex_len"], public.opening_hex.chars().count() as u64);
+
+            // Zero secret/ciphertext/passphrase leakage in plain or JSON output.
+            for out in [&plain, &json_text] {
+                assert!(!out.contains(&claim_secret_hex), "claim secret leaked");
+                assert!(!out.contains(&sol_seed_hex), "sol key seed leaked");
+                assert!(!out.contains(&sealed_ct), "sealed_secret ciphertext leaked");
+                assert!(!out.contains(&solkey_ct), "sol_key ciphertext leaked");
+                assert!(!out.contains(pass_str), "passphrase leaked");
+                assert!(!out.contains("sealed_secret"), "sealed_secret key leaked");
+                assert!(!out.contains("revealed_secret_hex"), "revealed_secret_hex key leaked");
+            }
+        }
+
+        // End-to-end `run()` CLI dispatch succeeds with NO passphrase env var for positional, --swap, --bundle, and --json.
+        let s = |x: &str| x.to_string();
+        let a_str = alice_path.to_str().unwrap();
+        let b_str = bundle_path.to_str().unwrap();
+        run(&[s("sol"), s("bundle"), s(a_str)]).unwrap();
+        run(&[s("sol"), s("bundle"), s(b_str)]).unwrap();
+        run(&[s("sol"), s("bundle"), s("--swap"), s(a_str)]).unwrap();
+        run(&[s("sol"), s("bundle"), s("--bundle"), s(b_str), s("--json")]).unwrap();
+    }
+
+    #[test]
+    fn sol_bundle_fails_closed_on_malformed_tampered_missing_and_detects_term_changes() {
+        use swap_cli::secret::Secret;
+        use swap_cli::sol_params::{SolAsset, SolProfileName};
+        use swap_cli::sol_swapfile::{SolSwapFile, SolSwapPublic};
+        use swap_cli::solkey::pubkey_b58;
+        use swap_cli::swapfile::{KdfParams, Passphrase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.sol.json");
+        assert!(read_sol_public_bounded(&missing).is_err());
+
+        // Directory is refused.
+        assert!(read_sol_public_bounded(dir.path()).unwrap_err().contains("not a regular file"));
+
+        // Malformed JSON containing a canary secret fails closed and NEVER leaks the canary.
+        let canary = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef";
+        let malformed = dir.path().join("malformed.sol.json");
+        std::fs::write(&malformed, format!("{{\"sealed_secret\":\"{canary}\", broken")).unwrap();
+        let err = read_sol_public_bounded(&malformed).unwrap_err();
+        assert!(err.contains("invalid JSON"), "{err}");
+        assert!(!err.contains(canary), "secret canary leaked in parse error: {err}");
+
+        // Non-object JSON fails closed.
+        let arr_path = dir.path().join("array.json");
+        std::fs::write(&arr_path, "[1, 2, 3]").unwrap();
+        assert!(read_sol_public_bounded(&arr_path).is_err());
+
+        // Malformed swapfile with wrong typed secret field fails closed without leaking secret canary.
+        let bad_swap = dir.path().join("bad-swap.sol.json");
+        std::fs::write(
+            &bad_swap,
+            format!("{{\"version\":1,\"chain\":\"solana\",\"role\":\"alice\",\"public\":{{}},\"revealed_secret_hex\":\"{canary}\"}}"),
+        )
+        .unwrap();
+        let err = read_sol_public_bounded(&bad_swap).unwrap_err();
+        assert!(!err.contains(canary), "secret canary leaked in swapfile error: {err}");
+
+        // Non-Solana swap file (`chain: "ethereum"`) fails closed.
+        let eth_like = dir.path().join("eth-like.json");
+        std::fs::write(&eth_like, r#"{"version":1,"chain":"ethereum","public":{}}"#).unwrap();
+        assert!(read_sol_public_bounded(&eth_like)
+            .unwrap_err()
+            .contains("not a Solana swap file"));
+
+        // Build a valid Solana bundle & swap file to test tampering.
+        let secret = Secret::from_bytes([0x43u8; 32]);
+        let public = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &pubkey_b58(&[0x11; 32]),
+            &pubkey_b58(&[0x22; 32]),
+            &pubkey_b58(&[0x33; 32]),
+            None,
+            &htlc_harness::addr([0xaa; 32]),
+            &htlc_harness::addr([0xbb; 32]),
+            10_000_000,
+            10_000,
+            params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let orig_digest = hex::encode(public.digest());
+
+        // 1) Tampered hashlock / opening breaks `verify_terms()` -> fails closed!
+        let mut bad_hl = public.clone();
+        bad_hl.hashlock[0] ^= 0x01;
+        let bad_hl_path = dir.path().join("bad-hl.bundle.json");
+        std::fs::write(&bad_hl_path, serde_json::to_vec_pretty(&bad_hl).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_hl_path).is_err());
+
+        // 2) Tampered deadline_height or opening_hex without rebuilding opening breaks `verify_terms()` -> fails closed!
+        let mut bad_deadline = public.clone();
+        bad_deadline.deadline_height += 1;
+        let bad_deadline_path = dir.path().join("bad-deadline.bundle.json");
+        std::fs::write(&bad_deadline_path, serde_json::to_vec_pretty(&bad_deadline).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_deadline_path).is_err());
+
+        let mut bad_opening = public.clone();
+        bad_opening.opening_hex.replace_range(0..2, if bad_opening.opening_hex.starts_with("ff") { "00" } else { "ff" });
+        let bad_opening_path = dir.path().join("bad-opening.bundle.json");
+        std::fs::write(&bad_opening_path, serde_json::to_vec_pretty(&bad_opening).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_opening_path).is_err());
+
+        // 3) Duplicate JSON key in bundle fails closed!
+        let orig_bundle_text = serde_json::to_string_pretty(&public).unwrap();
+        let dup_key_text = orig_bundle_text.replacen('{', "{\"amount_micronoid\": 1,", 1);
+        let dup_path = dir.path().join("dup.bundle.json");
+        std::fs::write(&dup_path, &dup_key_text).unwrap();
+        assert!(read_sol_public_bounded(&dup_path).is_err());
+
+        // 4) Valid term changes (`sol.amount_units` +1 or `amount_micronoid` +1) MUST change the digest and check line!
+        for (tag, altered) in [
+            ("sol-amt", {
+                let mut p = public.clone();
+                p.sol.amount_units += 1;
+                p
+            }),
+            ("noid-amt", {
+                let mut p = public.clone();
+                p.amount_micronoid += 1;
+                p
+            }),
+        ] {
+            let altered_path = dir.path().join(format!("altered-{tag}.bundle.json"));
+            std::fs::write(&altered_path, serde_json::to_vec_pretty(&altered).unwrap()).unwrap();
+            let loaded_altered = read_sol_public_bounded(&altered_path).unwrap();
+            let altered_digest = hex::encode(loaded_altered.digest());
+            assert_ne!(altered_digest, orig_digest, "{tag}: digest must change");
+            assert_ne!(&altered_digest[..16], &orig_digest[..16], "{tag}: check prefix must change");
+            let altered_out = sol_bundle_format(&loaded_altered, false).unwrap();
+            assert!(altered_out.contains(&format!("bundle digest: {altered_digest}")));
+            assert!(altered_out.contains(&format!("bundle check: {} ", &altered_digest[..16])));
+        }
+        let altered_path = dir.path().join("altered-sol-amt.bundle.json");
+
+        // 5) Tampered swapfile with invalid chain/terms fails closed without leaking secret.
+        let pass = Passphrase::new("pw-test-bundle-123456");
+        let mut alice = SolSwapFile::new_alice(
+            public,
+            &secret,
+            &pass,
+            &KdfParams::fast_for_tests(),
+            1_750_000_000,
+        )
+        .unwrap();
+        alice.public.sol.mint = pubkey_b58(&[0x99; 32]);
+        let bad_mint_swap = dir.path().join("bad-mint.sol.json");
+        std::fs::write(&bad_mint_swap, serde_json::to_vec_pretty(&alice).unwrap()).unwrap();
+        assert!(read_sol_public_bounded(&bad_mint_swap).is_err());
+
+        // 6) CLI flag discipline: disallowed flags & ambiguous targets fail closed.
+        let s = |x: &str| x.to_string();
+        let p = altered_path.to_str().unwrap();
+        assert!(run(&[s("sol"), s("bundle")]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s(p)]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s("--swap"), s(p)]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s("--passphrase-env"), s("SWAP_PASSPHRASE")]).is_err());
+        assert!(run(&[s("sol"), s("bundle"), s(p), s("--write")]).is_err());
+    }
+
+    fn write_passphrase_file(dir: &Path, name: &str, text: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        p.to_str().unwrap().to_string()
+    }
+
+    /// Tiny local loopback JSON-RPC HTTP server for testing `sol wallet` CLI end-to-end
+    /// (including `sol-mainnet` dual-node rules, agreement, and disagreement).
+    fn spawn_mock_noid_http_server(
+        tip: u64,
+        tip_time: u64,
+        anchor: [u8; 32],
+        wallet_addr: String,
+        wallet_coins: Vec<(u32, u64, u64)>,
+        contract_root: String,
+        contract_instances: Vec<(u32, u64, u64)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let anchor_hex = hex::encode(anchor);
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if header_end.is_none() {
+                                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            header_end = Some(pos + 4);
+                                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                            for line in hdr.lines() {
+                                                if let Some(v) = line
+                                                    .to_ascii_lowercase()
+                                                    .strip_prefix("content-length:")
+                                                {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(he) = header_end {
+                                        if buf.len() >= he + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let body = header_end
+                            .map(|he| &buf[he..buf.len().min(he + content_len)])
+                            .unwrap_or(&[]);
+                        let req: serde_json::Value =
+                            serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                        let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or(serde_json::json!([]));
+                        let result = match method {
+                            "paranoid_blockCount" => serde_json::json!(tip),
+                            "paranoid_getBlockHeader" => serde_json::json!({ "timestamp": tip_time }),
+                            "paranoid_getEpochAnchor" => serde_json::json!(anchor_hex),
+                            "paranoid_estimateFeeDetailed" => {
+                                let n_out = params.get(1).and_then(|v| v.as_u64()).unwrap_or(1);
+                                let fee = if n_out >= 2 { 12_000u64 } else { 10_000u64 };
+                                serde_json::json!({ "fee_micronoid": fee })
+                            }
+                            "paranoid_getSlotHintsSalted" => {
+                                let count = params.get(0).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                                let hints: Vec<u32> = (700..700 + count).collect();
+                                serde_json::json!(hints)
+                            }
+                            "paranoid_getSlotsByOwner" => {
+                                let owner = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                                let slots: Vec<serde_json::Value> = if owner == wallet_addr {
+                                    wallet_coins
+                                        .iter()
+                                        .map(|(s, v, cid)| {
+                                            serde_json::json!({
+                                                "slot_index": s,
+                                                "value": v,
+                                                "creation_id": cid,
+                                                "owner": wallet_addr,
+                                                "empty": false,
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    vec![]
+                                };
+                                serde_json::json!(slots)
+                            }
+                            "paranoid_getObjectInstances" => {
+                                let slots: Vec<serde_json::Value> = contract_instances
+                                    .iter()
+                                    .map(|(s, v, cid)| {
+                                        serde_json::json!({
+                                            "slot_index": s,
+                                            "value": v,
+                                            "creation_id": cid,
+                                            "owner": contract_root,
+                                            "empty": false,
+                                        })
+                                    })
+                                    .collect();
+                                serde_json::json!({
+                                    "height": tip,
+                                    "slots": slots,
+                                    "next_slot": serde_json::Value::Null,
+                                })
+                            }
+                            "paranoid_getObjectStatus" => {
+                                let req_slot = params.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                let slot_val = contract_instances
+                                    .iter()
+                                    .find(|(s, _, _)| *s == req_slot)
+                                    .map(|(s, v, cid)| {
+                                        serde_json::json!({
+                                            "slot_index": s,
+                                            "value": v,
+                                            "creation_id": cid,
+                                            "owner": contract_root,
+                                            "empty": false,
+                                        })
+                                    });
+                                serde_json::json!({
+                                    "matches_opening": slot_val.is_some(),
+                                    "active_authority": wallet_addr,
+                                    "tip_height": tip,
+                                    "slot": slot_val,
+                                })
+                            }
+                            "paranoid_getMempoolStats" => {
+                                serde_json::json!({ "fee_floor": 1000 })
+                            }
+                            "paranoid_getMempoolInfo" => {
+                                serde_json::json!({ "txs": [] })
+                            }
+                            "paranoid_getPendingObjectCalls" => serde_json::json!([]),
+                            "paranoid_submitTxIntent" => {
+                                let intent_hex = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                                let bytes = hex::decode(intent_hex).unwrap_or_default();
+                                let txid = if let Ok(p) = noid_tx::PagedSpendIntent::from_bytes(&bytes) {
+                                    noid_tx::hash_paged_spend(&p.pages).unwrap()
+                                } else {
+                                    let obj = noid_tx::experimental_object::ObjectIntent::from_bytes(&bytes).unwrap();
+                                    noid_tx::hash_paged_spend(&obj.spend.pages).unwrap()
+                                };
+                                serde_json::json!(hex::encode(txid.0))
+                            }
+                            _ => serde_json::Value::Null,
+                        };
+                        let resp_body = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result,
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), stop, handle)
+    }
+
+    #[test]
+    fn sol_new_alice_wallet_sol_claim_embedded_and_sol_wallet_cli_profile_rules() {
+        use swap_cli::sol_swapfile::{SolPhase, SolSwapFile};
+        use swap_cli::solkey::pubkey_b58;
+        use swap_cli::wallet::key::WalletFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = |x: &str| x.to_string();
+        let pass_file = write_passphrase_file(dir.path(), "pass.txt", "sol-cli-wallet-passphrase-12345\n");
+        let pass = Passphrase::new("sol-cli-wallet-passphrase-12345");
+        let kdf = KdfParams::fast_for_tests();
+
+        // Create standalone WalletFile
+        let wallet_key = WalletKey::from_secret(Secret::from_bytes([0x6au8; 32]));
+        let wallet_file_path = dir.path().join("alice.wallet.json");
+        WalletFile::create(&wallet_key, &pass, &kdf)
+            .unwrap()
+            .save_new(&wallet_file_path)
+            .unwrap();
+        let wf = wallet_file_path.to_str().unwrap();
+
+        let bob_noid = swap_cli::htlc_harness::addr([0xbb; 32]).to_bech32();
+        let payout_noid = swap_cli::htlc_harness::addr([0xcc; 32]).to_bech32();
+        let prog_dev = pubkey_b58(&[0x11; 32]);
+        let prog_main = pubkey_b58(&swap_cli::sol_params::SOL_MAINNET.pinned_program_id.unwrap());
+        let alice_sol = pubkey_b58(&[0x22; 32]);
+        let bob_sol = pubkey_b58(&[0x33; 32]);
+        let h_create = ((params::TRIAL_START_HEIGHT / params::B_EPOCH) + 3) * params::B_EPOCH + 20;
+        let h_str = h_create.to_string();
+        let reg = dir.path().join("registry.json");
+        let reg_str = reg.to_str().unwrap();
+
+        // 1. Pairing rules on `sol new-alice`: --wallet without --payout and --payout without --wallet MUST fail
+        let bad_out = dir.path().join("bad.sol.json");
+        let bad_bundle = dir.path().join("bad.bundle.json");
+        let err = run(&[
+            s("sol"), s("new-alice"),
+            s("--out"), s(bad_out.to_str().unwrap()),
+            s("--bundle"), s(bad_bundle.to_str().unwrap()),
+            s("--profile"), s("sol-devnet"),
+            s("--asset"), s("sol"),
+            s("--sol-amount-units"), s("5000000"),
+            s("--program-id"), s(&prog_dev),
+            s("--alice-receiver"), s(&alice_sol),
+            s("--bob-sender"), s(&bob_sol),
+            s("--bob-noid"), s(&bob_noid),
+            s("--amount-micronoid"), s("10000000"),
+            s("--fee-estimate"), s("10000"),
+            s("--h-create"), s(&h_str),
+            s("--wallet"), s(wf),
+            s("--passphrase-file"), s(&pass_file),
+            s("--fast-kdf"),
+            s("--registry"), s(reg_str),
+        ])
+        .unwrap_err();
+        assert!(err.contains("--wallet requires --payout"), "{err}");
+
+        let err = run(&[
+            s("sol"), s("new-alice"),
+            s("--out"), s(bad_out.to_str().unwrap()),
+            s("--bundle"), s(bad_bundle.to_str().unwrap()),
+            s("--profile"), s("sol-devnet"),
+            s("--asset"), s("sol"),
+            s("--sol-amount-units"), s("5000000"),
+            s("--program-id"), s(&prog_dev),
+            s("--alice-receiver"), s(&alice_sol),
+            s("--bob-sender"), s(&bob_sol),
+            s("--alice-noid"), s(&wallet_key.address().to_bech32()),
+            s("--bob-noid"), s(&bob_noid),
+            s("--amount-micronoid"), s("10000000"),
+            s("--fee-estimate"), s("10000"),
+            s("--h-create"), s(&h_str),
+            s("--payout"), s(&payout_noid),
+            s("--passphrase-file"), s(&pass_file),
+            s("--fast-kdf"),
+            s("--registry"), s(reg_str),
+        ])
+        .unwrap_err();
+        assert!(err.contains("--payout requires --wallet"), "{err}");
+
+        // 2. Create Alice sol-devnet swap WITH `--wallet` + `--payout` (omitting `--alice-noid` auto-fills wallet address!)
+        let dev_swap = dir.path().join("alice-dev.sol.json");
+        let dev_bundle = dir.path().join("alice-dev.bundle.json");
+        run(&[
+            s("sol"), s("new-alice"),
+            s("--out"), s(dev_swap.to_str().unwrap()),
+            s("--bundle"), s(dev_bundle.to_str().unwrap()),
+            s("--profile"), s("sol-devnet"),
+            s("--asset"), s("sol"),
+            s("--sol-amount-units"), s("5000000"),
+            s("--program-id"), s(&prog_dev),
+            s("--alice-receiver"), s(&alice_sol),
+            s("--bob-sender"), s(&bob_sol),
+            s("--bob-noid"), s(&bob_noid),
+            s("--amount-micronoid"), s("10000000"),
+            s("--fee-estimate"), s("10000"),
+            s("--h-create"), s(&h_str),
+            s("--wallet"), s(wf),
+            s("--payout"), s(&payout_noid),
+            s("--passphrase-file"), s(&pass_file),
+            s("--fast-kdf"),
+            s("--registry"), s(reg_str),
+        ])
+        .unwrap();
+
+        let loaded_dev = SolSwapFile::load(&dev_swap).unwrap();
+        assert_eq!(loaded_dev.public.alice_noid, wallet_key.address().to_bech32());
+        assert_eq!(
+            loaded_dev.wallet.as_ref().unwrap().payout.as_deref(),
+            Some(payout_noid.as_str())
+        );
+        assert_eq!(
+            loaded_dev.decrypt_noid_wallet(&pass).unwrap().master().bytes(),
+            wallet_key.master().bytes()
+        );
+
+        // 3. `sol wallet address` & `sol wallet export`
+        let dev_s = dev_swap.to_str().unwrap();
+        run(&[s("sol"), s("wallet"), s("address"), s("--swap"), s(dev_s), s("--json")]).unwrap();
+        assert!(run(&[
+            s("sol"), s("wallet"), s("export"),
+            s("--swap"), s(dev_s),
+            s("--passphrase-file"), s(&pass_file),
+        ])
+        .is_err());
+        run(&[
+            s("sol"), s("wallet"), s("export"),
+            s("--swap"), s(dev_s),
+            s("--i-understand-this-is-the-key"),
+            s("--passphrase-file"), s(&pass_file),
+            s("--json"),
+        ])
+        .unwrap();
+
+        // 4. `sol claim` (Alice branch) using embedded wallet WITHOUT `--wallet` flag!
+        let mut refund_swap = loaded_dev.clone();
+        refund_swap.phase = SolPhase::NoidFunded;
+        refund_swap.noid_funded_slot = Some((19, 1234));
+        let refund_path = dir.path().join("alice-refund.sol.json");
+        refund_swap.save_new(&refund_path).unwrap();
+        let d = refund_swap.public.deadline_height;
+        let mut rec_tip = d - 1;
+        while matches!(
+            refund_swap.public.sol.profile.gates().rotation_guard(rec_tip + 1),
+            swap_cli::params::RotationGuard::WaitForBoundary { .. }
+        ) {
+            rec_tip += 1;
+        }
+        let (srv_rec_url, srv_rec_stop, srv_rec_h) = spawn_mock_noid_http_server(
+            rec_tip,
+            now_unix().saturating_sub(10),
+            [0x5au8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            refund_swap.public.contract_root.clone(),
+            vec![(19, refund_swap.public.amount_micronoid, 1234)],
+        );
+        // `sol claim` Alice dry-run WITHOUT `--wallet` decrypts embedded wallet & proves refund!
+        run(&[
+            s("sol"), s("claim"),
+            s("--swap"), s(refund_path.to_str().unwrap()),
+            s("--noid-rpc"), s(&srv_rec_url),
+            s("--passphrase-file"), s(&pass_file),
+        ])
+        .unwrap();
+        // `sol wallet recover` dry-run with `--single-node-ok` on devnet
+        run(&[
+            s("sol"), s("wallet"), s("recover"),
+            s("--swap"), s(refund_path.to_str().unwrap()),
+            s("--noid-rpc"), s(&srv_rec_url),
+            s("--single-node-ok"),
+            s("--passphrase-file"), s(&pass_file),
+            s("--json"),
+        ])
+        .unwrap();
+        srv_rec_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv_rec_h.join();
+
+        // 5. `sol-mainnet` strict profile rules on `sol wallet`:
+        let main_swap = dir.path().join("alice-main.sol.json");
+        let main_bundle = dir.path().join("alice-main.bundle.json");
+        run(&[
+            s("sol"), s("new-alice"),
+            s("--out"), s(main_swap.to_str().unwrap()),
+            s("--bundle"), s(main_bundle.to_str().unwrap()),
+            s("--profile"), s("sol-mainnet"),
+            s("--asset"), s("sol"),
+            s("--sol-amount-units"), s("5000000"),
+            s("--program-id"), s(&prog_main),
+            s("--alice-receiver"), s(&alice_sol),
+            s("--bob-sender"), s(&bob_sol),
+            s("--bob-noid"), s(&bob_noid),
+            s("--amount-micronoid"), s("10000000"),
+            s("--fee-estimate"), s("10000"),
+            s("--h-create"), s(&h_str),
+            s("--wallet"), s(wf),
+            s("--payout"), s(&payout_noid),
+            s("--passphrase-file"), s(&pass_file),
+            s("--fast-kdf"),
+            s("--registry"), s(reg_str),
+        ])
+        .unwrap();
+        let main_s = main_swap.to_str().unwrap();
+        let loaded_main = SolSwapFile::load(&main_swap).unwrap();
+
+        // Mainnet refuses single node
+        let err = run(&[
+            s("sol"), s("wallet"), s("balance"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s("http://127.0.0.1:19991"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("sol-mainnet requires two independent Parano1d RPCs"), "{err}");
+
+        // Mainnet forbids --single-node-ok
+        let err = run(&[
+            s("sol"), s("wallet"), s("balance"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s("http://127.0.0.1:19991"),
+            s("--single-node-ok"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("sol-mainnet forbids --single-node-ok"), "{err}");
+
+        // Mainnet forbids --allow-plain-http
+        let err = run(&[
+            s("sol"), s("wallet"), s("balance"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s("http://10.0.0.1:9601"),
+            s("--noid-rpc-2"), s("http://10.0.0.2:9601"),
+            s("--allow-plain-http"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("sol-mainnet forbids --allow-plain-http"), "{err}");
+
+        // Mainnet refuses remote plain http:// without --allow-plain-http
+        let err = run(&[
+            s("sol"), s("wallet"), s("balance"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s("http://10.0.0.1:9601"),
+            s("--noid-rpc-2"), s("http://10.0.0.2:9601"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("plain HTTP to a non-loopback host"), "{err}");
+
+        // 6. Live loopback dual-RPC tests on `sol-mainnet`: agreement succeeds for balance + fund dry-run; disagreement fails closed!
+        let now_s = now_unix().saturating_sub(10);
+        let (u1, s1, h1) = spawn_mock_noid_http_server(
+            h_create,
+            now_s,
+            [0x77u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            loaded_main.public.contract_root.clone(),
+            vec![],
+        );
+        let (u2_ok, s2_ok, h2_ok) = spawn_mock_noid_http_server(
+            h_create + 1,
+            now_s,
+            [0x77u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            loaded_main.public.contract_root.clone(),
+            vec![],
+        );
+        let (u2_bad, s2_bad, h2_bad) = spawn_mock_noid_http_server(
+            h_create + 10,
+            now_s,
+            [0x77u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            loaded_main.public.contract_root.clone(),
+            vec![],
+        );
+
+        // Dual loopback `sol-mainnet` balance (passphrase-free) + fund (dry-run) succeed!
+        run(&[
+            s("sol"), s("wallet"), s("balance"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s(&u1),
+            s("--noid-rpc-2"), s(&u2_ok),
+            s("--json"),
+        ])
+        .unwrap();
+        run(&[
+            s("sol"), s("wallet"), s("fund"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s(&u1),
+            s("--noid-rpc-2"), s(&u2_ok),
+            s("--passphrase-file"), s(&pass_file),
+            s("--json"),
+        ])
+        .unwrap();
+
+        // Dual-RPC tip height disagreement (> 2 blocks) fails closed!
+        let err = run(&[
+            s("sol"), s("wallet"), s("balance"),
+            s("--swap"), s(main_s),
+            s("--noid-rpc"), s(&u1),
+            s("--noid-rpc-2"), s(&u2_bad),
+        ])
+        .unwrap_err();
+        assert!(err.contains("dual-RPC Parano1d tip height disagreement"), "{err}");
+
+        s1.store(true, std::sync::atomic::Ordering::Relaxed);
+        s2_ok.store(true, std::sync::atomic::Ordering::Relaxed);
+        s2_bad.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h1.join();
+        let _ = h2_ok.join();
+        let _ = h2_bad.join();
+    }
+
+    #[test]
+    fn sol_wallet_balance_has_pending_record_reflects_in_flight_vs_settled_records_and_stale_fund_blocks() {
+        use swap_cli::sol_swapfile::{SolPhase, SolSwapFile};
+        use swap_cli::solkey::pubkey_b58;
+        use swap_cli::wallet::key::WalletFile;
+        use swap_cli::wallet::persist::{record_path, SendKind, SendRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = |x: &str| x.to_string();
+        let pass_file = write_passphrase_file(dir.path(), "pass.txt", "sol-pending-record-passphrase-12345\n");
+        let pass = Passphrase::new("sol-pending-record-passphrase-12345");
+        let kdf = KdfParams::fast_for_tests();
+
+        let wallet_key = WalletKey::from_secret(Secret::from_bytes([0x6bu8; 32]));
+        let wallet_file_path = dir.path().join("alice.wallet.json");
+        WalletFile::create(&wallet_key, &pass, &kdf)
+            .unwrap()
+            .save_new(&wallet_file_path)
+            .unwrap();
+
+        let bob_noid = swap_cli::htlc_harness::addr([0xbb; 32]).to_bech32();
+        let payout_noid = swap_cli::htlc_harness::addr([0xcc; 32]).to_bech32();
+        let prog_dev = pubkey_b58(&[0x11; 32]);
+        let alice_sol = pubkey_b58(&[0x22; 32]);
+        let bob_sol = pubkey_b58(&[0x33; 32]);
+        let h_create = ((params::TRIAL_START_HEIGHT / params::B_EPOCH) + 3) * params::B_EPOCH + 20;
+        let h_str = h_create.to_string();
+        let reg = dir.path().join("registry.json");
+
+        let swap_path = dir.path().join("alice-pending.sol.json");
+        let bundle_path = dir.path().join("alice-pending.bundle.json");
+        run(&[
+            s("sol"), s("new-alice"),
+            s("--out"), s(swap_path.to_str().unwrap()),
+            s("--bundle"), s(bundle_path.to_str().unwrap()),
+            s("--profile"), s("sol-devnet"),
+            s("--asset"), s("sol"),
+            s("--sol-amount-units"), s("5000000"),
+            s("--program-id"), s(&prog_dev),
+            s("--alice-receiver"), s(&alice_sol),
+            s("--bob-sender"), s(&bob_sol),
+            s("--bob-noid"), s(&bob_noid),
+            s("--amount-micronoid"), s("10000000"),
+            s("--fee-estimate"), s("10000"),
+            s("--h-create"), s(&h_str),
+            s("--wallet"), s(wallet_file_path.to_str().unwrap()),
+            s("--payout"), s(&payout_noid),
+            s("--passphrase-file"), s(&pass_file),
+            s("--fast-kdf"),
+            s("--registry"), s(reg.to_str().unwrap()),
+        ])
+        .unwrap();
+
+        let mut file = SolSwapFile::load(&swap_path).unwrap();
+        let swap_s = swap_path.to_str().unwrap();
+        let now_fresh = now_unix().saturating_sub(10);
+
+        let query_balance = |rpc_url: &str| -> serde_json::Value {
+            let mut flags = HashMap::new();
+            flags.insert("swap".to_string(), vec![swap_s.to_string()]);
+            flags.insert("noid-rpc".to_string(), vec![rpc_url.to_string()]);
+            flags.insert("single-node-ok".to_string(), vec![]);
+            flags.insert("json".to_string(), vec![]);
+            sol_wallet_balance_json(&[], &flags).unwrap()
+        };
+
+        // 1. Fresh swap with no SendRecords -> has_pending_record == false.
+        let (u_init, stop_init, h_init) = spawn_mock_noid_http_server(
+            h_create,
+            now_fresh,
+            [0x44u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        let b_init = query_balance(&u_init);
+        assert_eq!(b_init["has_pending_record"], serde_json::json!(false));
+
+        // First `sol wallet fund --submit` records `.wallet-deposit.json` at `h_create`.
+        run(&[
+            s("sol"), s("wallet"), s("fund"),
+            s("--swap"), s(swap_s),
+            s("--noid-rpc"), s(&u_init),
+            s("--single-node-ok"),
+            s("--submit"),
+            s("--passphrase-file"), s(&pass_file),
+        ])
+        .unwrap();
+        stop_init.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_init.join();
+
+        // Advance past DEPOSIT_CONFIRMATIONS and submit funding to create `.wallet-fund.json`.
+        let (u_fund, stop_fund, h_fund) = spawn_mock_noid_http_server(
+            h_create + flow::DEPOSIT_CONFIRMATIONS,
+            now_fresh,
+            [0x44u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        run(&[
+            s("sol"), s("wallet"), s("fund"),
+            s("--swap"), s(swap_s),
+            s("--noid-rpc"), s(&u_fund),
+            s("--single-node-ok"),
+            s("--submit"),
+            s("--passphrase-file"), s(&pass_file),
+        ])
+        .unwrap();
+        let fund_rec = SendRecord::load(&record_path(&swap_path, SendKind::Fund), &file.public.digest())
+            .unwrap()
+            .expect(".wallet-fund.json must exist");
+
+        // 2. Active in-flight `.wallet-fund.json` -> has_pending_record == true!
+        let b_inflight = query_balance(&u_fund);
+        assert_eq!(
+            b_inflight["has_pending_record"],
+            serde_json::json!(true),
+            "in-flight wallet-fund.json must report has_pending_record=true"
+        );
+        stop_fund.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_fund.join();
+
+        // 3. MEDIUM-2: Stale single-node `--noid-rpc` MUST fail closed on `sol wallet fund`
+        // even when `.wallet-fund.json` exists and is past `last_valid_height` (`Next::Rebuild`).
+        let stale_ts = now_unix().saturating_sub(swap_cli::sol_engine::MAX_NOID_TIP_LAG_S + 120);
+        let (u_stale, stop_stale, h_stale) = spawn_mock_noid_http_server(
+            fund_rec.last_valid_height() + 1,
+            stale_ts,
+            [0x45u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(10, 12_000_000, 100)],
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        let stale_err = run(&[
+            s("sol"), s("wallet"), s("fund"),
+            s("--swap"), s(swap_s),
+            s("--noid-rpc"), s(&u_stale),
+            s("--single-node-ok"),
+            s("--passphrase-file"), s(&pass_file),
+        ])
+        .unwrap_err();
+        assert!(
+            stale_err.contains("Parano1d RPC (--noid-rpc):"),
+            "expected fail-closed stale tip error on sol wallet fund, got: {stale_err}"
+        );
+        stop_stale.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_stale.join();
+
+        // 4. Settled/refunded swap whose `.wallet-fund.json` still exists on disk (inputs spent,
+        // `noid_funded_slot` recorded, tip >= `final_after_tip`) -> has_pending_record == false!
+        file.phase = SolPhase::Settled;
+        file.noid_funded_slot = Some((700, 1234));
+        file.save(&swap_path).unwrap();
+
+        let post_fund_tip = fund_rec.final_after_tip();
+        let (u_settled, stop_settled, h_settled) = spawn_mock_noid_http_server(
+            post_fund_tip,
+            now_fresh,
+            [0x46u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(701, 1_988_000, 101)], // change coin only; original funding input (10, _, 100) is spent!
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        let b_settled = query_balance(&u_settled);
+        assert_eq!(
+            b_settled["has_pending_record"],
+            serde_json::json!(false),
+            "settled swap with spent wallet-fund.json past final_after_tip must report has_pending_record=false"
+        );
+
+        // 5. Submit sweep on the settled change coin -> active `.wallet-sweep.json` reports has_pending_record == true!
+        let mut sweep_tip = post_fund_tip;
+        while matches!(
+            file.public.sol.profile.gates().rotation_guard(sweep_tip + 1),
+            swap_cli::params::RotationGuard::WaitForBoundary { .. }
+        ) {
+            sweep_tip += 1;
+        }
+        stop_settled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_settled.join();
+
+        let (u_sweep, stop_sweep, h_sweep) = spawn_mock_noid_http_server(
+            sweep_tip,
+            now_fresh,
+            [0x47u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![(701, 1_988_000, 101)],
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        run(&[
+            s("sol"), s("wallet"), s("sweep"),
+            s("--swap"), s(swap_s),
+            s("--noid-rpc"), s(&u_sweep),
+            s("--single-node-ok"),
+            s("--submit"),
+            s("--passphrase-file"), s(&pass_file),
+        ])
+        .unwrap();
+        let sweep_rec = SendRecord::load(&record_path(&swap_path, SendKind::Sweep), &file.public.digest())
+            .unwrap()
+            .expect(".wallet-sweep.json must exist");
+
+        // While sweep inputs are still unspent -> has_pending_record == true.
+        let b_sweep_unspent = query_balance(&u_sweep);
+        assert_eq!(
+            b_sweep_unspent["has_pending_record"],
+            serde_json::json!(true),
+            "in-flight wallet-sweep.json must report has_pending_record=true"
+        );
+        stop_sweep.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_sweep.join();
+
+        // Sweep inputs spent, but tip < sweep_rec.final_after_tip() -> still waiting for finality (true).
+        let (u_sweep_wait, stop_sweep_wait, h_sweep_wait) = spawn_mock_noid_http_server(
+            sweep_rec.final_after_tip() - 1,
+            now_fresh,
+            [0x48u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![],
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        let b_sweep_wait = query_balance(&u_sweep_wait);
+        assert_eq!(
+            b_sweep_wait["has_pending_record"],
+            serde_json::json!(true),
+            "spent wallet-sweep.json before final_after_tip must still report has_pending_record=true"
+        );
+        stop_sweep_wait.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_sweep_wait.join();
+
+        // Sweep inputs spent AND tip >= sweep_rec.final_after_tip() -> has_pending_record == false!
+        let (u_sweep_done, stop_sweep_done, h_sweep_done) = spawn_mock_noid_http_server(
+            sweep_rec.final_after_tip(),
+            now_fresh,
+            [0x49u8; 32],
+            wallet_key.address().to_bech32(),
+            vec![],
+            file.public.contract_root.clone(),
+            vec![],
+        );
+        let b_sweep_done = query_balance(&u_sweep_done);
+        assert_eq!(
+            b_sweep_done["has_pending_record"],
+            serde_json::json!(false),
+            "spent wallet-sweep.json at/past final_after_tip must report has_pending_record=false"
+        );
+        stop_sweep_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h_sweep_done.join();
+
+        // 6. Direct matrix checks on `sol_wallet_pending_record_flags` for recover & fund edge cases.
+        let mut fake_recover = fund_rec.clone();
+        fake_recover.kind = SendKind::Recover;
+        // Recover with instance still open -> true (even past final_after_tip).
+        assert_eq!(
+            sol_wallet_pending_record_flags(Some((700, 1234)), fake_recover.final_after_tip() + 5, true, None, false, Some(&fake_recover), true, None, false),
+            (false, true, false)
+        );
+        // Recover with instance closed, before final_after_tip -> true.
+        assert_eq!(
+            sol_wallet_pending_record_flags(Some((700, 1234)), fake_recover.final_after_tip() - 1, false, None, false, Some(&fake_recover), false, None, false),
+            (false, true, false)
+        );
+        // Recover with instance closed, at/past final_after_tip -> false.
+        assert_eq!(
+            sol_wallet_pending_record_flags(Some((700, 1234)), fake_recover.final_after_tip(), false, None, false, Some(&fake_recover), false, None, false),
+            (false, false, false)
+        );
+        // Aborted/unrecorded fund expired with inputs still unspent past final_after_tip -> false.
+        assert_eq!(
+            sol_wallet_pending_record_flags(None, fund_rec.final_after_tip(), false, Some(&fund_rec), true, None, false, None, false),
+            (false, false, false)
+        );
+        // Externally funded slot with local fund record still unspent inside validity window -> true.
+        assert_eq!(
+            sol_wallet_pending_record_flags(Some((700, 1234)), fund_rec.final_after_tip() - 1, false, Some(&fund_rec), true, None, false, None, false),
+            (true, false, false)
+        );
     }
 }

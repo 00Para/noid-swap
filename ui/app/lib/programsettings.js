@@ -18,12 +18,49 @@ const fs = require("fs");
 const path = require("path");
 const { urlProblem, sameNodeUrl } = require("./runsettings");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
+const { decodePubkey, isOnEd25519Curve, isReservedSolanaPubkey } = require("./sol-invitation");
 const { PROGRAM_PROFILES: PROFILES, PROFILES: TEST_PROFILES } = require("./swapform");
 
+/** Canonical 32-byte Base58 non-zero non-reserved on-curve Ed25519 Solana payout address check (zero external deps). Returns error text or null. */
+function solAddressProblem(v) {
+  if (typeof v !== "string" || v.length < 32 || v.length > 44) return "a canonical 32-byte Base58 Solana address";
+  let bytes;
+  try {
+    bytes = decodePubkey(v);
+  } catch {
+    return "not a valid canonical 32-byte Base58 Solana address";
+  }
+  let nz = 0;
+  for (let i = 0; i < 32; i++) nz |= bytes[i];
+  if (nz === 0) return "the all-zero Solana address is refused";
+  if (isReservedSolanaPubkey(v)) return "a reserved Solana program, sysvar, or mint address is refused";
+  if (!isOnEd25519Curve(bytes)) return "an off-curve Solana address (PDA) cannot be used as a payout address";
+  return null;
+}
+
 const FILE = "settings.json";
+const CORE_ETH_PROFILES = Object.freeze(["sepolia", "rehearsal", "production"]);
+const EXTRA_ETH_PROFILES = Object.freeze(Object.keys(PROFILES).filter((k) => !CORE_ETH_PROFILES.includes(k)));
 // What each mainnet endpoint sees (shown beside the setting): this machine's IP address, the swap key's address, the contract, the lock id, the timing and, at the sweep, the payout address.
 const PRODUCTION_ETH_RPC = "https://ethereum-rpc.publicnode.com";
 const PRODUCTION_ETH_RPC2 = "https://rpc.mevblocker.io";
+// Live-tested distinct zero-key public HTTPS RPC pairs for the 5 deployed Multi-EVM mainnets (verified HTTP 200 eth_chainId + latest + finalized + eth_getCode).
+const EXTRA_ETH_MAINNET_RPCS = Object.freeze({
+  base: Object.freeze({ rpc: "https://mainnet.base.org", rpc2: "https://base-rpc.publicnode.com" }),
+  optimism: Object.freeze({ rpc: "https://mainnet.optimism.io", rpc2: "https://optimism-rpc.publicnode.com" }),
+  arbitrum: Object.freeze({ rpc: "https://arb1.arbitrum.io/rpc", rpc2: "https://arbitrum-one-rpc.publicnode.com" }),
+  polygon: Object.freeze({ rpc: "https://polygon.drpc.org", rpc2: "https://polygon-bor-rpc.publicnode.com" }),
+  bsc: Object.freeze({ rpc: "https://bsc-dataseed.binance.org", rpc2: "https://bsc-rpc.publicnode.com" }),
+});
+const LEGACY_POLYGON_SWAPPED_RPC = "https://polygon-bor-rpc.publicnode.com";
+const LEGACY_POLYGON_SWAPPED_RPC2 = "https://polygon.drpc.org";
+function defaultEthProfile(prof) {
+  if (Object.prototype.hasOwnProperty.call(EXTRA_ETH_MAINNET_RPCS, prof)) {
+    const d = EXTRA_ETH_MAINNET_RPCS[prof];
+    return { rpc: d.rpc, rpc2: d.rpc2 };
+  }
+  return { rpc: null, rpc2: null };
+}
 const MAINNET_NODES_NOTE = "Each of the two mainnet endpoints sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address.";
 const MAX_BYTES = 64 * 1024;
 const MAX_DEPTH = 8;
@@ -39,6 +76,8 @@ class ProgramSettingsError extends Error {
 
 /** The settings a fresh installation has (no settings.json). */
 function defaults() {
+  const extraEth = {};
+  for (const prof of EXTRA_ETH_PROFILES) extraEth[prof] = defaultEthProfile(prof);
   return {
     v: 1,
     noid_rpc: "http://127.0.0.1:9601",
@@ -49,6 +88,7 @@ function defaults() {
       rehearsal: { rpc: "http://127.0.0.1:8545", rpc2: null },
       // Ethereum mainnet (decision D4): two public endpoints from two operators, so the second-node rule holds without a single-node switch
       production: { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 },
+      ...extraEth,
     },
     eth_rpc2_remote: false,
     rpc_timeout_s: 60,
@@ -56,6 +96,7 @@ function defaults() {
     noid_payout: null,
     eth_payout: null,
     eth_payout_profile: null,
+    sol_payout: null,
     bob_noid: null,
     board: { relays: [], lead_blocks: 60, fund_k: null, reserve_wei: null, allow_public: false, allow_local_test: false, min_pow_bits: 0, profile: "sepolia", contract_version: "1", pinned_htlc: {} },
     update_check: "ask",
@@ -154,9 +195,10 @@ function validate(o) {
     if (!(k in errs)) errs[k] = why;
   };
   if (!plain(o)) return { "": "the settings are not an object" };
-  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "bob_noid", "board", "update_check", "limits_read_version"];
+  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version"];
+  const optional = new Set(["sol_payout"]);
   for (const k of Object.keys(o)) if (!allowed.includes(k)) bad(k, "not a setting of this version");
-  for (const k of allowed) if (!Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
+  for (const k of allowed) if (!optional.has(k) && !Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
   if (Object.keys(errs).length) return errs;
   if (o.v !== 1) bad("v", "must be 1");
   const url = (k, v, { nullable, httpsOnly = false, loopback = false }) => {
@@ -175,7 +217,7 @@ function validate(o) {
   if (!plain(o.eth)) bad("eth", "an object with sepolia, rehearsal and production");
   else {
     for (const k of Object.keys(o.eth)) if (!Object.prototype.hasOwnProperty.call(PROFILES, k)) bad(`eth.${k}`, "not a profile");
-    for (const prof of Object.keys(PROFILES)) {
+    for (const prof of CORE_ETH_PROFILES) {
       const e = o.eth[prof];
       if (!plain(e)) {
         bad(`eth.${prof}`, "an object with rpc and rpc2");
@@ -186,6 +228,20 @@ function validate(o) {
       url(`eth.${prof}.rpc2`, e.rpc2 === undefined ? null : e.rpc2, { nullable: true });
       if (sameNodeUrl(e.rpc, e.rpc2)) bad(`eth.${prof}.rpc2`, "must be a different node from rpc");
     }
+    for (const prof of EXTRA_ETH_PROFILES) {
+      if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) continue;
+      const e = o.eth[prof];
+      if (!plain(e)) {
+        bad(`eth.${prof}`, "an object with rpc and rpc2");
+        continue;
+      }
+      for (const k of Object.keys(e)) if (k !== "rpc" && k !== "rpc2") bad(`eth.${prof}.${k}`, "not a setting of this version");
+      if (!Object.prototype.hasOwnProperty.call(e, "rpc")) bad(`eth.${prof}.rpc`, "missing");
+      else url(`eth.${prof}.rpc`, e.rpc, { nullable: true });
+      if (!Object.prototype.hasOwnProperty.call(e, "rpc2")) bad(`eth.${prof}.rpc2`, "missing");
+      else url(`eth.${prof}.rpc2`, e.rpc2, { nullable: true });
+      if (e.rpc !== null && sameNodeUrl(e.rpc, e.rpc2)) bad(`eth.${prof}.rpc2`, "must be a different node from rpc");
+    }
     if (o.eth_rpc2_remote === true && !Object.values(o.eth).some((e) => plain(e) && e.rpc2)) bad("eth_rpc2_remote", "true only with a second node");
   }
   if (!isInt(o.rpc_timeout_s) || o.rpc_timeout_s < 1 || o.rpc_timeout_s > 600) bad("rpc_timeout_s", "a whole number from 1 to 600");
@@ -193,11 +249,12 @@ function validate(o) {
   const addr = (k, v, kind) => {
     if (v === null) return;
     if (typeof v !== "string") return bad(k, "text or null expected");
-    const why = kind === "eth" ? ethAddressProblem(v) : noidAddressProblem(v);
+    const why = kind === "eth" ? ethAddressProblem(v) : kind === "sol" ? solAddressProblem(v) : noidAddressProblem(v);
     if (why) bad(k, why);
   };
   addr("noid_payout", o.noid_payout, "noid");
   addr("eth_payout", o.eth_payout, "eth");
+  if (Object.prototype.hasOwnProperty.call(o, "sol_payout")) addr("sol_payout", o.sol_payout, "sol");
   addr("bob_noid", o.bob_noid, "noid");
   // the network the saved Ethereum address was used on (R23-1): null is "not known", which on Ethereum mainnet means the address is never filled in by itself
   if (o.eth_payout_profile !== null && !(typeof o.eth_payout_profile === "string" && Object.prototype.hasOwnProperty.call(PROFILES, o.eth_payout_profile))) bad("eth_payout_profile", `one of ${Object.keys(PROFILES).join(", ")}, or null`);
@@ -234,7 +291,32 @@ function parseValid(text) {
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "limits_read_version")) o.limits_read_version = null;
   // a settings.json written before R23-1 has no `eth_payout_profile`: the network of the saved address is not known
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "eth_payout_profile")) o.eth_payout_profile = null;
+  // a settings.json written before v0.5.0 Track 3 has no `sol_payout`: null means not saved yet
+  if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "sol_payout")) o.sol_payout = null;
   if (plain(o) && plain(o.eth) && !Object.prototype.hasOwnProperty.call(o.eth, "production")) o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
+  if (plain(o) && plain(o.eth)) {
+    for (const prof of EXTRA_ETH_PROFILES) {
+      if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) {
+        o.eth[prof] = defaultEthProfile(prof);
+      } else if (
+        Object.prototype.hasOwnProperty.call(EXTRA_ETH_MAINNET_RPCS, prof) &&
+        plain(o.eth[prof]) &&
+        o.eth[prof].rpc === null &&
+        o.eth[prof].rpc2 === null
+      ) {
+        // Legacy pre-pinning settings.json stored { rpc: null, rpc2: null } for undeployed EVM mainnets: backfill live-tested dual public HTTPS defaults.
+        o.eth[prof] = defaultEthProfile(prof);
+      } else if (
+        prof === "polygon" &&
+        plain(o.eth.polygon) &&
+        o.eth.polygon.rpc === LEGACY_POLYGON_SWAPPED_RPC &&
+        o.eth.polygon.rpc2 === LEGACY_POLYGON_SWAPPED_RPC2
+      ) {
+        // Auto-migrate pre-fix Polygon default pair (publicnode primary -> drpc primary) while never touching custom user RPCs.
+        o.eth.polygon = defaultEthProfile("polygon");
+      }
+    }
+  }
   const errs = validate(o);
   const keys = Object.keys(errs);
   if (keys.length) throw new ProgramSettingsError(`settings.json is refused: ${keys.slice(0, 4).map((k) => `${k || "settings"}: ${errs[k]}`).join("; ")}${keys.length > 4 ? `; and ${keys.length - 4} more` : ""}`, keys.map((k) => ({ key: k, why: errs[k] })));
@@ -389,4 +471,4 @@ function merge(stored, patch) {
   return out;
 }
 
-module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };
+module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, EXTRA_ETH_MAINNET_RPCS, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, solAddressProblem, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };

@@ -21,6 +21,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
 const secrets = require("./secrets");
@@ -36,8 +37,27 @@ const DEVNET_SUGGESTED_PROGRAM_ID = "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aH
 const SOL_PROFILES = Object.freeze(["sol-devnet", "sol-rehearsal", "sol-mainnet"]);
 const SOL_ASSETS = Object.freeze(["sol", "usdc", "usdt"]);
 const SOL_HTLC_ACTIONS = Object.freeze(["lock", "claim", "refund", "close"]);
-const SOL_ALL_ACTIONS = Object.freeze(["lock", "claim", "refund", "close", "claim_noid"]);
-const SOL_CONFIRM_KINDS = Object.freeze(["lock", "claim", "refund", "refund_close", "close", "claim_noid", "refund_noid"]);
+const SOL_ALL_ACTIONS = Object.freeze([
+  "lock",
+  "claim",
+  "refund",
+  "close",
+  "claim_noid",
+  "fund_noid",
+  "refund_noid",
+  "sweep_noid",
+]);
+const SOL_CONFIRM_KINDS = Object.freeze([
+  "lock",
+  "claim",
+  "refund",
+  "refund_close",
+  "close",
+  "claim_noid",
+  "fund_noid",
+  "refund_noid",
+  "sweep_noid",
+]);
 const SOL_INTENT_KINDS = Object.freeze(["lock_sol", "reveal_sol", "refund_sol", "close_sol"]);
 const ACTION_TO_INTENT_KIND = Object.freeze({
   lock: "lock_sol",
@@ -66,6 +86,8 @@ const SOL_NOID_BLOCK_S = 30;
 const AT_STAKE_MONTHS = Object.freeze(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
 
 const SWAP_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sol\.json$/;
+/** The sealed key file of a posted offer, inside its own folder. Never deleted or replaced by the program. */
+const OFFER_KEY_FILE = "sol-key.json";
 const SWAP_ID_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEX32_RE = /^(?:0x)?([0-9a-fA-F]{64})$/;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,29})$/;
@@ -73,6 +95,7 @@ const POS_UINT_RE = /^[1-9][0-9]{0,29}$/;
 const DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 
 const MAX_SWAP_FILE_BYTES = 1048576;
+const MAX_SOL_SWAPS = 250;
 const MAX_CHILD_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_SECRET_FILE_BYTES = 512;
 const DEFAULT_FEE_ESTIMATE_MICRONOID = "10000";
@@ -728,13 +751,41 @@ function expectedConfirmText(swap, actionKind) {
   if (!SOL_CONFIRM_KINDS.includes(kind)) {
     throw solError(`Unknown Solana action kind "${stripControlChars(actionKind)}"`, { status: 400 });
   }
+  if (kind === "sweep_noid") {
+    const payout =
+      (swap && typeof swap.noidPayout === "string" && swap.noidPayout.trim()) ||
+      (swap && swap.wallet && typeof swap.wallet.payout === "string" && swap.wallet.payout.trim()) ||
+      "";
+    if (payout.length < 16) {
+      throw solError("Swap NOID payout address is required for sweep_noid confirmation", { status: 400 });
+    }
+    const shortTo = `${payout.slice(0, 6)}...${payout.slice(-6)}`;
+    return `SWEEP NOID TO ${shortTo} ON ${confirmClusterLabel(swap)}`;
+  }
   const norm = normalizeConfirmSwap(swap);
-  if (kind === "claim_noid" || kind === "refund_noid") {
+  if (kind === "claim_noid" || kind === "fund_noid" || kind === "refund_noid") {
     const noidHuman = formatUnits(norm.noidMicro, 6);
     return `SEND ${kind.toUpperCase()} ${noidHuman} NOID ON ${norm.clusterLabel}`;
   }
   const solHuman = formatUnits(norm.solUnits, norm.decimals);
   return `SEND ${kind.toUpperCase()} ${solHuman} ${norm.assetUpper} ON ${norm.clusterLabel}`;
+}
+
+/**
+ * Deterministic confirmation text required before broadcasting a Solana sweep (`send: true`).
+ * Format: `SWEEP <ASSET> TO <FIRST6>...<LAST6> ON <CLUSTER>` (binds asset, destination, and cluster).
+ */
+function expectedSweepConfirmText(swap, { asset, to }) {
+  const a = String(asset || "sol").trim().toLowerCase();
+  if (!SOL_ASSETS.includes(a)) {
+    throw solError(`Unsupported sweep asset "${stripControlChars(asset)}"`, { status: 400 });
+  }
+  const dest = typeof to === "string" ? to.trim() : "";
+  if (dest.length < 16) {
+    throw solError("Destination Solana address is required for sweep confirmation", { status: 400 });
+  }
+  const shortTo = `${dest.slice(0, 6)}...${dest.slice(-6)}`;
+  return `SWEEP ${a.toUpperCase()} TO ${shortTo} ON ${confirmClusterLabel(swap)}`;
 }
 
 /**
@@ -789,11 +840,19 @@ function sanitizePendingIntent(raw) {
   };
 }
 
-function buildFundNoidInfo(pub, noidAmount, maxFeeNoid) {
+function buildFundNoidInfo(pub, noidAmount, maxFeeNoid, walletMeta = null) {
   const contractRoot = stripControlChars(pub.contract_root);
   const amountMicronoid = String(pub.amount_micronoid);
   const maxFeeMicronoid = String(pub.max_fee_micronoid);
+  const managed = Boolean(walletMeta && walletMeta.hasNoidWallet === true && walletMeta.noidWalletAddress);
   return {
+    managed,
+    ...(managed
+      ? {
+          depositAddress: walletMeta.noidWalletAddress,
+          payout: walletMeta.noidPayout || null,
+        }
+      : {}),
     contractRoot,
     amountMicronoid,
     amountNoid: noidAmount,
@@ -801,25 +860,86 @@ function buildFundNoidInfo(pub, noidAmount, maxFeeNoid) {
     maxFeeNoid,
     lockByHeight: pub.lock_by_height,
     deadlineHeight: pub.deadline_height,
-    instruction: `Fund Parano1d contract ${contractRoot} with exact amount ${noidAmount} NOID (${amountMicronoid} micro-NOID) before lock-by height ${pub.lock_by_height}.`,
+    instruction: managed
+      ? `Deposit NOID to your swap wallet (${walletMeta.noidWalletAddress}), then fund the contract (${contractRoot}) with exact amount ${noidAmount} NOID (${amountMicronoid} micro-NOID) before lock-by height ${pub.lock_by_height}.`
+      : `Fund Parano1d contract ${contractRoot} with exact amount ${noidAmount} NOID (${amountMicronoid} micro-NOID) before lock-by height ${pub.lock_by_height}.`,
   };
 }
 
-function deriveNextAction(summary) {
-  const { role, phase, noidFundedFinal, clientRSelftestPassed, observedLockId, pendingIntent, hasRevealedSecret, fundNoid, solAmount, symbol, noidAmount } = summary;
+function deriveNextAction(summary, opts = {}) {
+  const {
+    role,
+    phase,
+    noidFundedFinal,
+    clientRSelftestPassed,
+    observedLockId,
+    pendingIntent,
+    hasRevealedSecret,
+    hasNoidWallet,
+    noidWalletAddress,
+    noidPayout,
+    deadlineHeight,
+    fundNoid,
+    solAmount,
+    symbol,
+    noidAmount,
+  } = summary;
+  const noidTip = Number.isSafeInteger(opts.noidTip)
+    ? opts.noidTip
+    : Number.isSafeInteger(summary.noidTip)
+      ? summary.noidTip
+      : null;
+  const refundReady =
+    opts.refundReady === true ||
+    opts.pastDeadline === true ||
+    opts.tickAction === "refund_noid" ||
+    summary.refundReady === true ||
+    summary.pastDeadline === true ||
+    summary.tickAction === "refund_noid" ||
+    (noidTip !== null && Number.isSafeInteger(deadlineHeight) && noidTip + 1 >= deadlineHeight);
+
   if (SOL_TERMINAL_PHASES.has(phase)) {
     if (phase === "refunded" && role === "bob" && observedLockId) {
       return {
         kind: "close",
-        label: "Close Solana escrow PDA",
-        detail: "Refund confirmed; close the Solana escrow PDA to reclaim rent.",
+        label: "Close Solana escrow account",
+        detail: "Your refund is confirmed. Close the Solana escrow account to reclaim your SOL rent deposit.",
         requiresSendConfirm: true,
       };
     }
-    return { kind: "done", label: `Swap ${phase}`, detail: `Swap is in terminal phase "${phase}".` };
+    if (
+      (phase === "settled" || phase === "refunded" || phase === "aborted") &&
+      role === "alice" &&
+      hasNoidWallet === true &&
+      typeof noidPayout === "string" &&
+      noidPayout.length > 0
+    ) {
+      return {
+        kind: "sweep_noid",
+        label: "Sweep remaining NOID to payout address",
+        detail: `This swap is ${phase}. Sweep any remaining NOID from your managed swap wallet to ${noidPayout}.`,
+        payout: noidPayout,
+        requiresSendConfirm: true,
+      };
+    }
+    const doneDetail = phase === "settled"
+      ? "This swap is complete."
+      : phase === "refunded"
+        ? "This swap ended with a refund."
+        : `This swap has ended (${phase}).`;
+    return { kind: "done", label: `Swap ${phase}`, detail: doneDetail };
   }
   if (role === "alice") {
     if (phase === "created") {
+      if (hasNoidWallet === true) {
+        return {
+          kind: "fund_noid",
+          label: "Deposit NOID to your swap wallet, then fund the contract",
+          detail: `Deposit at least ${noidAmount} NOID (plus a small funding fee) to ${noidWalletAddress}, then fund the swap contract (${fundNoid.contractRoot}).`,
+          requiresSendConfirm: true,
+          fundNoid,
+        };
+      }
       return {
         kind: "fund_noid",
         label: `Fund ${noidAmount} NOID`,
@@ -827,13 +947,25 @@ function deriveNextAction(summary) {
         fundNoid,
       };
     }
+    if (refundReady && (phase === "noid_funded" || phase === "sol_locked" || phase === "sol_claimed")) {
+      const managedWallet = hasNoidWallet === true;
+      return {
+        kind: "refund_noid",
+        label: "Refund NOID from swap contract",
+        detail: managedWallet
+          ? `Deadline height ${deadlineHeight} has been reached. Refund ${noidAmount} NOID from the swap contract back to your managed swap wallet.`
+          : `Deadline height ${deadlineHeight} has been reached. Refund ${noidAmount} NOID from the swap contract using your configured Parano1d wallet.`,
+        aliceRefundNoWallet: !managedWallet,
+        requiresSendConfirm: true,
+      };
+    }
     if (phase === "noid_funded") {
       return {
         kind: "wait",
-        label: noidFundedFinal ? "Waiting for the other person's Solana lock" : "Waiting for NOID funding finality",
+        label: noidFundedFinal ? "Waiting for counterparty's Solana lock" : "Waiting for NOID funding finality",
         detail: noidFundedFinal
-          ? "NOID funding is final; the other person must lock on Solana before the lock-by height."
-          : "NOID funding seen; waiting for 18-block finality before the other person locks.",
+          ? "Your NOID funding is final. Waiting for the counterparty to lock funds on Solana before the lock-by deadline."
+          : "Your NOID funding was seen on Parano1d. Waiting for 18 blocks of finality before the counterparty locks on Solana.",
       };
     }
     if (phase === "sol_locked") {
@@ -841,45 +973,61 @@ function deriveNextAction(summary) {
         kind: "claim",
         label: `Reveal secret & claim ${solAmount} ${symbol}`,
         detail: pendingIntent && pendingIntent.kind === "reveal_sol"
-          ? `Reveal intent recorded for lock ${pendingIntent.lockIdHex}; run claim dry-run or send.`
-          : `Run Tick --write to track chain state, then dry-run claim for ${solAmount} ${symbol}; Send records reveal_sol pending_intent via swap-cli sol intent set before broadcast (or manage intent explicitly).`,
+          ? `Claim safety record saved for lock ${pendingIntent.lockIdHex}. Preview the claim or send it now to receive ${solAmount} ${symbol}.`
+          : `Refresh swap status, then preview claiming ${solAmount} ${symbol}. Sending automatically saves a safety intent record before broadcasting on Solana.`,
         requiresSendConfirm: true,
       };
     }
     if (phase === "sol_claimed") {
       return {
         kind: "wait",
-        label: "Solana claimed; awaiting NOID close",
-        detail: "Secret revealed on Solana. The other person can now claim the NOID before the deadline, or you can refund after the deadline with --wallet.",
+        label: "Solana claimed — waiting for NOID close",
+        detail: "You revealed the secret and claimed on Solana. The counterparty can now claim the NOID before the deadline, or you can refund it from your Parano1d wallet after the deadline.",
       };
     }
   } else {
     if (phase === "created") {
       return clientRSelftestPassed
-        ? { kind: "wait", label: "Waiting for the other person's NOID funding", detail: "Client-R self-test passed. Run Tick once they have funded Parano1d." }
-        : { kind: "selftest", label: "Run Client-R self-test", detail: "Run swap-cli sol selftest before locking Solana funds." };
+        ? {
+            kind: "wait",
+            label: "Waiting for counterparty's NOID funding",
+            detail: "Security self-check passed. Check for updates once the counterparty has funded Parano1d.",
+          }
+        : {
+            kind: "selftest",
+            label: "Run security self-check",
+            detail: "Run a quick local proof self-check before locking any funds on Solana.",
+          };
     }
     if (phase === "noid_funded") {
       if (!clientRSelftestPassed) {
-        return { kind: "selftest", label: "Run Client-R self-test", detail: "Client-R self-test is required before you can lock Solana." };
+        return {
+          kind: "selftest",
+          label: "Run security self-check",
+          detail: "Complete the quick local proof self-check before locking your funds on Solana.",
+        };
       }
       if (!noidFundedFinal) {
-        return { kind: "wait", label: "Waiting for 18-block NOID finality", detail: "NOID funding observed; wait for 18 blocks before locking Solana." };
+        return {
+          kind: "wait",
+          label: "Waiting for 18-block NOID finality",
+          detail: "Counterparty's NOID funding was seen on Parano1d. Wait for 18 blocks of finality before locking on Solana.",
+        };
       }
       return {
         kind: "lock",
         label: `Lock ${solAmount} ${symbol}`,
         detail: pendingIntent && pendingIntent.kind === "lock_sol"
-          ? `Lock intent recorded (${pendingIntent.lockIdHex}); run lock dry-run or send.`
-          : `Run Tick --write to track chain state, then dry-run lock for ${solAmount} ${symbol}; Send records lock_sol pending_intent via swap-cli sol intent set before broadcast (or manage intent explicitly).`,
+          ? `Lock safety record saved (${pendingIntent.lockIdHex}). Preview the lock or send it now to lock ${solAmount} ${symbol}.`
+          : `Refresh swap status, then preview locking ${solAmount} ${symbol}. Sending automatically saves a safety intent record before broadcasting on Solana.`,
         requiresSendConfirm: true,
       };
     }
     if (phase === "sol_locked") {
       return {
         kind: "wait",
-        label: "Solana locked; waiting for the other person to reveal",
-        detail: "Wait for the other person to reveal their secret on Solana (or refund after the timelock expires).",
+        label: "Solana locked — waiting for counterparty to claim",
+        detail: "Your funds are locked on Solana. Waiting for the counterparty to reveal the secret and claim (or you can refund after the timelock expires).",
       };
     }
     if (phase === "sol_claimed") {
@@ -887,13 +1035,17 @@ function deriveNextAction(summary) {
         ? {
             kind: "claim_noid",
             label: `Claim ${noidAmount} NOID`,
-            detail: `Secret learned from Solana; run claim_noid dry-run then submit to claim ${noidAmount} NOID.`,
+            detail: `Secret recovered from Solana. Preview and submit the Parano1d claim now to receive ${noidAmount} NOID.`,
             requiresSendConfirm: true,
           }
-        : { kind: "tick", label: "Run Tick to extract revealed secret", detail: "Solana claim seen; run Tick with --write to verify and record revealed secret." };
+        : {
+            kind: "tick",
+            label: "Extract revealed secret",
+            detail: "The counterparty claimed on Solana. Refresh and save swap state now to verify and record the revealed secret.",
+          };
     }
   }
-  return { kind: "wait", label: `Phase: ${phase}`, detail: "Run Tick to refresh swap state." };
+  return { kind: "wait", label: `Status: ${phase}`, detail: "Refresh swap status to check for on-chain updates." };
 }
 
 /**
@@ -969,7 +1121,18 @@ function readSolSwapPublic(filePath, opts = {}) {
   const solAmount = formatUnits(solUnits, decimals);
   const noidAmount = formatUnits(noidMicro, 6);
   const maxFeeNoid = formatUnits(maxFeeMicro, 6);
-  const fundNoid = buildFundNoidInfo(pub, noidAmount, maxFeeNoid);
+  const rawWallet = raw.wallet && typeof raw.wallet === "object" && !Array.isArray(raw.wallet) ? raw.wallet : null;
+  const hasNoidWallet = Boolean(rawWallet && typeof rawWallet.address === "string" && rawWallet.address.length > 0);
+  const noidWalletAddress = hasNoidWallet ? stripControlChars(rawWallet.address) : null;
+  const noidPayout =
+    hasNoidWallet && typeof rawWallet.payout === "string" && rawWallet.payout.length > 0
+      ? stripControlChars(rawWallet.payout)
+      : null;
+  const fundNoid = buildFundNoidInfo(pub, noidAmount, maxFeeNoid, {
+    hasNoidWallet,
+    noidWalletAddress,
+    noidPayout,
+  });
 
   const summary = {
     id: stripControlChars(id),
@@ -1025,13 +1188,16 @@ function readSolSwapPublic(filePath, opts = {}) {
     solKeyPubkey: raw.sol_key && typeof raw.sol_key === "object" && typeof raw.sol_key.pubkey === "string"
       ? stripControlChars(raw.sol_key.pubkey)
       : null,
+    hasNoidWallet,
+    noidWalletAddress,
+    noidPayout,
     freezeWarning: issuerFreezeWarning(assetUpper),
     stablecoinIssuerFreezeRisk: assetLower !== "sol",
     mainnetBlocked: meta.profile === "sol-mainnet" && solInvitation.SOL_PINNED_PROGRAMS.mainnet === null,
     fundNoid,
   };
 
-  summary.nextAction = deriveNextAction(summary);
+  summary.nextAction = deriveNextAction(summary, opts);
   summary.expectedConfirms = {
     lock: expectedConfirmText(summary, "lock"),
     claim: expectedConfirmText(summary, "claim"),
@@ -1039,7 +1205,9 @@ function readSolSwapPublic(filePath, opts = {}) {
     refund_close: expectedConfirmText(summary, "refund_close"),
     close: expectedConfirmText(summary, "close"),
     claim_noid: expectedConfirmText(summary, "claim_noid"),
+    fund_noid: expectedConfirmText(summary, "fund_noid"),
     refund_noid: expectedConfirmText(summary, "refund_noid"),
+    ...(hasNoidWallet && noidPayout ? { sweep_noid: expectedConfirmText(summary, "sweep_noid") } : {}),
   };
 
   const redacted = secrets.redactDeep(summary);
@@ -1060,16 +1228,34 @@ function listSolSwaps(solDir, config = {}) {
   const realDir = assertPlainDirectory(solDir, "solDir", fsMod);
   const entries = fsMod.readdirSync(realDir).sort();
   const swaps = [];
+  let scanned = 0;
   for (const name of entries) {
     if (!SWAP_FILENAME_RE.test(name) || name.includes("..")) continue;
-    let contained;
+    if (++scanned > MAX_SOL_SWAPS) break;
+    const candidate = path.join(realDir, name);
+    if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) {
+      continue;
+    }
+    let st;
     try {
-      contained = containSolSwapPath(realDir, name, { mustExist: true, fs: fsMod });
+      st = fsMod.lstatSync(candidate);
     } catch {
       continue;
     }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SWAP_FILE_BYTES) {
+      continue;
+    }
+    let realTarget;
     try {
-      swaps.push(readSolSwapPublic(contained, { fs: fsMod }));
+      realTarget = fsMod.realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) {
+      continue;
+    }
+    try {
+      swaps.push(readSolSwapPublic(realTarget, { fs: fsMod }));
     } catch (e) {
       swaps.push({
         id: name.slice(0, -".sol.json".length),
@@ -1697,6 +1883,63 @@ function validateSolPartyPubkey(pubkey, fieldName, policy) {
  * Generate an optional throwaway Solana keypair via `live.js keygen --stdout`,
  * seal it via `swap-cli sol solkey new --seed-stdin`, and create Alice or Bob's `.sol.json`.
  */
+/**
+ * Makes one Solana key with `live.js keygen --stdout` and seals it into OUTFILE with `swap-cli sol solkey new --out` under PASSPHRASE
+ * (the passphrase goes by environment, the seed by stdin, never by argument). Returns the address. The seed is wiped from memory after the pipe.
+ */
+async function sealFreshSolKey({ outFile, cwd, passphrase, policy, deps, tools }) {
+  const kgRes = await execTool(tools.nodePath, [tools.liveJsPath, "keygen", "--stdout"], { toolKind: "liveJs", cwd }, deps);
+  let kgJson;
+  let kgBuf;
+  try {
+    kgJson = parseJsonToolOutput(kgRes, "live.js keygen");
+    if (!kgJson || typeof kgJson.address !== "string" || typeof kgJson.seedHex !== "string") {
+      throw solError("live.js keygen returned unexpected shape", { status: 500 });
+    }
+    const pubkey = validateSolPartyPubkey(kgJson.address, "generated Solana pubkey", policy);
+    kgBuf = Buffer.from(JSON.stringify({ address: kgJson.address, seedHex: kgJson.seedHex }) + "\n", "utf8");
+    kgJson.seedHex = "";
+    const skArgs = ["sol", "solkey", "new", "--out", outFile, "--pubkey", pubkey, "--seed-stdin", "--passphrase-env", "SWAP_PASSPHRASE"];
+    if (deps.fastKdf === true) skArgs.push("--fast-kdf");
+    const skRes = await execTool(tools.swapCliPath, skArgs, { toolKind: "swapCli", passphrase, noidSwapHome: deps.noidSwapHome, cwd, stdinBuf: kgBuf }, deps);
+    parseJsonToolOutput(skRes, "swap-cli sol solkey new", { secrets: [passphrase] });
+    return pubkey;
+  } finally {
+    if (kgBuf) kgBuf.fill(0);
+    if (kgJson && typeof kgJson === "object") kgJson.seedHex = "";
+  }
+}
+
+/**
+ * The seller's key for a posted Solana offer (0.4.1): a fresh key sealed into OFFERDIR/sol-key.json under the vault passphrase of the swap name SWAPID, the name
+ * the swap made from this offer will have, so that `new-bob --sol-key` opens it with the one passphrase it uses for the swap too. Mainnet only (the offer is).
+ * Nothing is deleted here: if the seal fails after the key file may exist, the folder stays as it is. Returns { pubkey, keyFile }.
+ */
+async function makeOfferKey(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const solDir = params.solDir || deps.solDir;
+  const offerDir = params.offerDir;
+  const swapId = normalizeSwapFilename(params.swapId).slice(0, -".sol.json".length);
+  if (typeof offerDir !== "string" || !path.isAbsolute(offerDir)) throw solError("offerDir must be an absolute folder", { status: 400 });
+  assertPlainDirectory(offerDir, "offerDir", fsMod);
+  const pinned = solInvitation.SOL_PINNED_PROGRAMS.mainnet;
+  if (typeof pinned !== "string") throw solError("Solana mainnet is not available in this release", { status: 409, code: "MAINNET_NOT_DEPLOYED" });
+  const policy = resolveSolPolicy({ profile: "sol-mainnet", asset: "sol", programId: pinned });
+  assertMainnetFailClosed(policy.profile);
+  if (typeof deps.beforeCreate === "function") {
+    await deps.beforeCreate({ swapId, role: "bob", profile: policy.profile, asset: policy.asset, needsPassphrase: true });
+  }
+  if (typeof deps.ensureSolDir === "function") {
+    await deps.ensureSolDir(solDir, { swapId, role: "bob", needsPassphrase: true });
+  }
+  const keyFile = path.join(offerDir, OFFER_KEY_FILE);
+  if (fsMod.existsSync(keyFile)) throw solError("This offer already has a key; it is never replaced", { status: 409 });
+  const passphrase = await resolvePassphrase(deps, { swapId, swapPath: keyFile, role: "bob", action: "offer-key" });
+  const pubkey = await sealFreshSolKey({ outFile: keyFile, cwd: offerDir, passphrase, policy, deps, tools });
+  return { pubkey, keyFile };
+}
+
 async function keygenAndCreateSwap(params, deps = {}) {
   const fsMod = deps.fs || fs;
   const tools = resolveToolPaths(deps);
@@ -1736,7 +1979,43 @@ async function keygenAndCreateSwap(params, deps = {}) {
   }
 
   const generateSolKey = Boolean(params.generateSolKey);
-  const needsPassphrase = role === "alice" || generateSolKey;
+  const generateNoidWallet = params.generateNoidWallet === true;
+  const hasNoidPayout = params.noidPayout !== undefined && params.noidPayout !== null && params.noidPayout !== "";
+  if (role !== "alice" && (generateNoidWallet || hasNoidPayout)) {
+    throw solError("Managed Parano1d swap wallet (generate_noid_wallet / noid_payout) is only supported for Alice", {
+      status: 400,
+    });
+  }
+  if (!generateNoidWallet && hasNoidPayout) {
+    throw solError("noid_payout requires generate_noid_wallet=true", { status: 400 });
+  }
+  let validatedNoidPayout = null;
+  if (generateNoidWallet) {
+    validatedNoidPayout = assertValidNoidAddress(params.noidPayout, "noid_payout");
+    const checkedBobNoid = assertValidNoidAddress(params.bobNoid, "bob_noid");
+    if (validatedNoidPayout === checkedBobNoid) {
+      throw solError("noid_payout must be distinct from bob_noid", { status: 400 });
+    }
+  }
+  // A swap made from a posted offer: the key file the offer folder holds (see makeOfferKey). Only Bob's, never with a second key, and only a plain file of its own.
+  let offerKey = null;
+  if (params.offerKey !== undefined && params.offerKey !== null) {
+    if (role !== "bob") throw solError("An offer's key belongs to the person who gives SOL or USDC", { status: 400 });
+    if (generateSolKey) throw solError("A swap made from an offer uses the offer's key; it cannot also make a new one", { status: 400 });
+    const ok = params.offerKey;
+    if (typeof ok !== "object" || typeof ok.keyFile !== "string" || !path.isAbsolute(ok.keyFile) || path.basename(ok.keyFile) !== OFFER_KEY_FILE || typeof ok.pubkey !== "string") {
+      throw solError("The offer's key is not usable", { status: 400 });
+    }
+    let kst;
+    try {
+      kst = fsMod.lstatSync(ok.keyFile);
+    } catch {
+      throw solError("The offer's key file is missing; the swap was not made", { status: 409 });
+    }
+    if (!kst.isFile() || kst.isSymbolicLink()) throw solError("The offer's key file is not a plain file; the swap was not made", { status: 409 });
+    offerKey = { keyFile: ok.keyFile, pubkey: validateSolPartyPubkey(ok.pubkey, "offer key", policy) };
+  }
+  const needsPassphrase = role === "alice" || generateSolKey || offerKey !== null;
 
   if (typeof deps.beforeCreate === "function") {
     await deps.beforeCreate({ swapId: stem, role, profile: policy.profile, asset: policy.asset, needsPassphrase });
@@ -1762,69 +2041,48 @@ async function keygenAndCreateSwap(params, deps = {}) {
 
   let tmpSecDir = null;
   let tmpSolKeyFile = null;
+  let tmpNoidWalletFile = null;
   let tmpBundleFile = null;
   let generatedPubkey = null;
 
   try {
     if (generateSolKey) {
-      const kgRes = await execTool(
-        tools.nodePath,
-        [tools.liveJsPath, "keygen", "--stdout"],
-        { toolKind: "liveJs", cwd: realDir },
-        deps
-      );
-      let kgJson;
-      let kgBuf;
-      try {
-        kgJson = parseJsonToolOutput(kgRes, "live.js keygen");
-        if (!kgJson || typeof kgJson.address !== "string" || typeof kgJson.seedHex !== "string") {
-          throw solError("live.js keygen returned unexpected shape", { status: 500 });
-        }
-        generatedPubkey = validateSolPartyPubkey(kgJson.address, "generated Solana pubkey", policy);
-
-        tmpSecDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "noid-sol-create-"));
-        if (typeof fsMod.chmodSync === "function") fsMod.chmodSync(tmpSecDir, 0o700);
-        tmpSolKeyFile = path.join(tmpSecDir, "solkey.json");
-
-        kgBuf = Buffer.from(JSON.stringify({ address: kgJson.address, seedHex: kgJson.seedHex }) + "\n", "utf8");
-        kgJson.seedHex = "";
-
-        const skArgs = [
-          "sol",
-          "solkey",
-          "new",
-          "--out",
-          tmpSolKeyFile,
-          "--pubkey",
-          generatedPubkey,
-          "--seed-stdin",
-          "--passphrase-env",
-          "SWAP_PASSPHRASE",
-        ];
-        if (deps.fastKdf === true) skArgs.push("--fast-kdf");
-
-        const skRes = await execTool(
-          tools.swapCliPath,
-          skArgs,
-          {
-            toolKind: "swapCli",
-            passphrase,
-            noidSwapHome: deps.noidSwapHome,
-            cwd: realDir,
-            stdinBuf: kgBuf,
-          },
-          deps
-        );
-        parseJsonToolOutput(skRes, "swap-cli sol solkey new", { secrets: [passphrase] });
-      } finally {
-        if (kgBuf) kgBuf.fill(0);
-        if (kgJson && typeof kgJson === "object") kgJson.seedHex = "";
-      }
+      tmpSecDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "noid-sol-create-"));
+      if (typeof fsMod.chmodSync === "function") fsMod.chmodSync(tmpSecDir, 0o700);
+      tmpSolKeyFile = path.join(tmpSecDir, "solkey.json");
+      generatedPubkey = await sealFreshSolKey({ outFile: tmpSolKeyFile, cwd: realDir, passphrase, policy, deps, tools });
+    } else if (offerKey) {
+      // Bob's swap from a posted offer: the key was made and sealed when the offer was prepared (makeOfferKey), under the passphrase of this swap's name.
+      // It is read by `new-bob --sol-key` and never written, moved or deleted here: it stays in its offer folder.
+      generatedPubkey = offerKey.pubkey;
     }
 
     if (role === "alice") {
-      const aliceNoid = assertValidNoidAddress(params.aliceNoid, "alice_noid");
       const bobNoid = assertValidNoidAddress(params.bobNoid, "bob_noid");
+      const aliceNoid = generateNoidWallet ? null : assertValidNoidAddress(params.aliceNoid, "alice_noid");
+      if (generateNoidWallet) {
+        if (!tmpSecDir) {
+          tmpSecDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "noid-sol-create-"));
+          if (typeof fsMod.chmodSync === "function") fsMod.chmodSync(tmpSecDir, 0o700);
+        }
+        tmpNoidWalletFile = path.join(tmpSecDir, "noid-wallet.json");
+        const wnArgs = ["wallet", "new", "--out", tmpNoidWalletFile, "--passphrase-env", "SWAP_PASSPHRASE"];
+        if (deps.fastKdf === true) wnArgs.push("--fast-kdf");
+        const wnRes = await execTool(
+          tools.swapCliPath,
+          wnArgs,
+          { toolKind: "swapCli", passphrase, noidSwapHome: deps.noidSwapHome, cwd: realDir },
+          deps
+        );
+        const wnOut = parseJsonToolOutput(wnRes, "swap-cli wallet new", { secrets: [passphrase] });
+        if (!wnOut || typeof wnOut.address !== "string") {
+          throw solError("swap-cli wallet new returned unexpected shape", { status: 500 });
+        }
+        const genNoidAddr = assertValidNoidAddress(wnOut.address, "generated NOID wallet address");
+        if (genNoidAddr === validatedNoidPayout || genNoidAddr === bobNoid) {
+          throw solError("Generated NOID wallet address collided with payout or counterparty address", { status: 500 });
+        }
+      }
       const aliceReceiverRaw = generatedPubkey || params.aliceReceiver;
       if (generatedPubkey && params.aliceReceiver && params.aliceReceiver !== generatedPubkey) {
         throw solError("alice_receiver disagrees with generated Solana keypair", { status: 400 });
@@ -1890,8 +2148,6 @@ async function keygenAndCreateSwap(params, deps = {}) {
         aliceReceiver,
         "--bob-sender",
         bobSender,
-        "--alice-noid",
-        aliceNoid,
         "--bob-noid",
         bobNoid,
         "--amount-micronoid",
@@ -1903,6 +2159,11 @@ async function keygenAndCreateSwap(params, deps = {}) {
         "--passphrase-env",
         "SWAP_PASSPHRASE",
       ];
+      if (generateNoidWallet) {
+        args.push("--wallet", tmpNoidWalletFile, "--payout", validatedNoidPayout);
+      } else {
+        args.push("--alice-noid", aliceNoid);
+      }
       if (timelockStr !== null) args.push("--timelock", timelockStr);
       if (tmpSolKeyFile) args.push("--sol-key", tmpSolKeyFile);
       if (deps.fastKdf === true) args.push("--fast-kdf");
@@ -1985,8 +2246,8 @@ async function keygenAndCreateSwap(params, deps = {}) {
     ];
     if (aliceReceiver) args.push("--alice-receiver", aliceReceiver);
     if (timelockStr !== null) args.push("--timelock", timelockStr);
-    if (tmpSolKeyFile) {
-      args.push("--sol-key", tmpSolKeyFile, "--passphrase-env", "SWAP_PASSPHRASE");
+    if (tmpSolKeyFile || offerKey) {
+      args.push("--sol-key", offerKey ? offerKey.keyFile : tmpSolKeyFile, "--passphrase-env", "SWAP_PASSPHRASE");
       if (deps.fastKdf === true) args.push("--fast-kdf");
     }
 
@@ -2000,8 +2261,11 @@ async function keygenAndCreateSwap(params, deps = {}) {
     const swap = readSolSwapPublic(swapPath, { fs: fsMod });
     return { ok: true, swap, cli: secrets.redactDeep(cliOut) };
   } finally {
+    if (tmpNoidWalletFile) {
+      secureWipeAndCleanupSecretFile(tmpNoidWalletFile, null, null, fsMod);
+    }
     for (const f of [tmpSolKeyFile, tmpBundleFile]) {
-      if (f) {
+      if (f && !(offerKey && f === offerKey.keyFile)) { // an offer's key file is never removed here
         try { if (fsMod.existsSync(f)) fsMod.unlinkSync(f); } catch { /* ignore */ }
       }
     }
@@ -2310,7 +2574,11 @@ async function runSolTick(params, deps = {}) {
   return {
     ok: true,
     tick: cleanTick,
-    swap: readSolSwapPublic(swapPath, { fs: fsMod }),
+    swap: readSolSwapPublic(swapPath, {
+      fs: fsMod,
+      ...(cleanTick && cleanTick.action && cleanTick.action.kind === "refund_noid" ? { refundReady: true } : {}),
+      ...(cleanTick && Number.isSafeInteger(cleanTick.noid_tip) ? { noidTip: cleanTick.noid_tip } : {}),
+    }),
   };
 }
 
@@ -2360,6 +2628,379 @@ async function runSolStatus(params, deps = {}) {
     swap,
     freezeWarning: swap.freezeWarning,
     stablecoinIssuerFreezeRisk: swap.stablecoinIssuerFreezeRisk,
+  };
+}
+
+async function runSolBalance(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+
+  const address =
+    swap.hasSolKey && swap.solKeyPubkey
+      ? swap.solKeyPubkey
+      : swap.role === "alice"
+        ? swap.aliceReceiver
+        : swap.bobSender;
+  if (typeof address !== "string" || !address) {
+    throw solError(`Swap "${swap.id}" has no Solana address to check`, { status: 400 });
+  }
+  try {
+    solInvitation.decodePubkey(address);
+  } catch (e) {
+    throw solError(`Invalid swap Solana address: ${e.message}`, { status: 400 });
+  }
+
+  const requestedAsset =
+    params.asset !== undefined && params.asset !== null && params.asset !== ""
+      ? resolveSolPolicy({ profile: swap.profile, asset: params.asset, programId: swap.programId }).asset
+      : swap.asset;
+
+  const { args: rpcArgs, urls } = buildLiveRpcFlags({
+    profile: swap.profile,
+    rpc: params.rpc,
+    rpc2: params.rpc2,
+    allowSingleRpc: params.allowSingleRpc,
+    allowPlainHttp: params.allowPlainHttp,
+    genesisHash: params.genesisHash,
+    commitment: params.commitment,
+  });
+
+  const args = [tools.liveJsPath, "balance", "--address", address, "--asset", requestedAsset, ...rpcArgs];
+
+  const res = await execTool(tools.nodePath, args, { toolKind: "liveJs", cwd: path.dirname(swapPath) }, deps);
+  const parsed = parseJsonToolOutput(res, "live.js balance", { urls });
+  if (Array.isArray(parsed.warnings)) {
+    parsed.warnings = parsed.warnings.map((w) => scrubUrlCreds(w, { urls }));
+  }
+  const cleanBalance = secrets.redactDeep(parsed);
+  if (secrets.hasSecretField(cleanBalance)) {
+    throw solError("Internal guard: secret field leaked from balance output", { status: 500 });
+  }
+  return {
+    ok: true,
+    id: swap.id,
+    address,
+    asset: requestedAsset,
+    balance: cleanBalance,
+  };
+}
+
+const MAX_U64 = (1n << 64n) - 1n;
+
+function depositPlanFail(error, code, status = 400, scrubOpts = {}) {
+  const cleanMsg = scrubUrlCreds(String(error || "Deposit plan failed"), scrubOpts);
+  const out = {
+    ok: false,
+    error: cleanMsg,
+    code: typeof code === "string" && code ? code : "DEPOSIT_PLAN_FAILED",
+  };
+  Object.defineProperty(out, "status", { value: status, enumerable: false });
+  return out;
+}
+
+function normalizeDepositPlan(raw, swap, urls) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw solError("live.js deposit-plan returned unexpected shape", { status: 500, code: "INVALID_OUTPUT" });
+  }
+  const asset = String(raw.asset || swap.asset || "sol").trim().toLowerCase();
+  const isNative = asset === "sol";
+  const decimals = Number.isInteger(raw.decimals) ? raw.decimals : isNative ? 9 : 6;
+  const pickUint = (v) => {
+    const s = String(v ?? "0").trim();
+    return UINT_RE.test(s) ? s : "0";
+  };
+
+  const solReq = pickUint(raw.sol_required_lamports);
+  const solBal = pickUint(raw.sol_balance_lamports);
+  const solShort = pickUint(raw.sol_shortfall_lamports);
+  const tokReq = isNative ? "0" : pickUint(raw.token_required_units);
+  const tokBal = isNative ? "0" : pickUint(raw.token_balance_units);
+  const tokShort = isNative ? "0" : pickUint(raw.token_shortfall_units);
+
+  const fallbackAddr =
+    swap.hasSolKey && swap.solKeyPubkey
+      ? swap.solKeyPubkey
+      : swap.role === "alice"
+        ? swap.aliceReceiver
+        : swap.bobSender;
+
+  const warnings = Array.isArray(raw.warnings)
+    ? raw.warnings.map((w) => scrubUrlCreds(w, { urls }))
+    : [];
+
+  const breakdown = Array.isArray(raw.breakdown)
+    ? raw.breakdown
+        .filter((b) => b && typeof b === "object")
+        .map((b) => {
+          const lamports = pickUint(b.lamports);
+          return {
+            label: stripControlChars(String(b.label || "")),
+            lamports,
+            sol: formatUnits(lamports, 9),
+          };
+        })
+    : [];
+
+  const copy = { ...raw };
+  if (copy.swap && typeof copy.swap === "object") {
+    const { file: _omitFile, ...safeSwapSummary } = copy.swap;
+    void _omitFile;
+    copy.swap = safeSwapSummary;
+  }
+
+  const enriched = {
+    ...copy,
+    ok: true,
+    command: "deposit-plan",
+    ready: Boolean(raw.ready),
+    role: typeof raw.role === "string" && raw.role ? raw.role : swap.role,
+    asset,
+    symbol: typeof raw.symbol === "string" && raw.symbol ? raw.symbol : asset.toUpperCase(),
+    decimals,
+    is_native: isNative,
+    cluster: typeof raw.cluster === "string" && raw.cluster ? raw.cluster : profileMeta(swap.profile).cluster,
+    deposit_address: typeof raw.deposit_address === "string" && raw.deposit_address ? raw.deposit_address : fallbackAddr,
+    sol_required_lamports: solReq,
+    sol_required_sol: formatUnits(solReq, 9),
+    sol_balance_lamports: solBal,
+    sol_balance_sol: formatUnits(solBal, 9),
+    sol_shortfall_lamports: solShort,
+    sol_shortfall_sol: formatUnits(solShort, 9),
+    token_required_units: tokReq,
+    token_required_display: isNative ? "0" : formatUnits(tokReq, decimals),
+    token_balance_units: tokBal,
+    token_balance_display: isNative ? "0" : formatUnits(tokBal, decimals),
+    token_shortfall_units: tokShort,
+    token_shortfall_display: isNative ? "0" : formatUnits(tokShort, decimals),
+    breakdown,
+    checked_at: typeof raw.checked_at === "string" && raw.checked_at ? raw.checked_at : new Date().toISOString(),
+    warnings,
+  };
+
+  const cleanPlan = secrets.redactDeep(enriched);
+  if (secrets.hasSecretField(cleanPlan)) {
+    throw solError("Internal guard: secret field leaked from deposit-plan output", {
+      status: 500,
+      code: "SECRET_LEAK_GUARD",
+    });
+  }
+  return cleanPlan;
+}
+
+/**
+ * Execute `sol/scripts/live.js deposit-plan` (strictly read-only, zero key stdin piping).
+ * Validates swap id/containment, enforces mainnet dual-RPC & HTTPS rules, passes exact
+ * `live.js deposit-plan` flags, normalizes BigInt + human display fields, and returns
+ * `{ ok: true, plan }` or `{ ok: false, error, code }` (with non-enumerable `.status`).
+ */
+async function runSolDepositPlan(params, deps = {}) {
+  const p = params && typeof params === "object" ? params : {};
+  const effectiveDeps = {
+    ...(deps && typeof deps === "object" ? deps : {}),
+    ...(p.liveJsPath !== undefined ? { liveJsPath: p.liveJsPath } : {}),
+    ...(p.nodeBin !== undefined ? { nodePath: p.nodeBin } : {}),
+    ...(p.nodePath !== undefined ? { nodePath: p.nodePath } : {}),
+    ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
+    ...(p.fs !== undefined ? { fs: p.fs } : {}),
+    ...(p.execFile !== undefined ? { execFile: p.execFile } : {}),
+    ...(p.spawn !== undefined ? { spawn: p.spawn } : {}),
+  };
+
+  const rpcInput = p.solRpc !== undefined ? p.solRpc : p.rpc;
+  const rpc2Input = p.solRpc2 !== undefined ? p.solRpc2 : p.rpc2;
+  const rawCandidateUrls = [
+    ...(Array.isArray(rpcInput) ? rpcInput : [rpcInput]),
+    rpc2Input,
+  ].filter((u) => typeof u === "string" && u.length > 0);
+  let urls = [...rawCandidateUrls];
+
+  try {
+    const fsMod = effectiveDeps.fs || fs;
+    const tools = resolveToolPaths(effectiveDeps);
+    const swapPath = containSolSwapPath(p.solDir || effectiveDeps.solDir, p.id, { mustExist: true, fs: fsMod });
+    const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+    assertMainnetFailClosed(swap.profile);
+
+    const mainnet = isMainnetLike(swap.profile);
+    if (mainnet && p.allowPlainHttp === true) {
+      return depositPlanFail("sol-mainnet forbids --allow-plain-http for Solana", "INVALID_RPC", 400, { urls });
+    }
+    if (mainnet && p.allowSingleRpc === true) {
+      return depositPlanFail("sol-mainnet forbids --allow-single-rpc for Solana", "INVALID_RPC", 400, { urls });
+    }
+
+    const hasRpcInput =
+      (Array.isArray(rpcInput) && rpcInput.some((u) => typeof u === "string" && u.length > 0)) ||
+      (typeof rpcInput === "string" && rpcInput.length > 0);
+    const hasRpc2Input = typeof rpc2Input === "string" && rpc2Input.length > 0;
+    const useMainnetDefaults = mainnet && !hasRpcInput && !hasRpc2Input;
+
+    let rpcFlags;
+    try {
+      rpcFlags = buildLiveRpcFlags({
+        profile: swap.profile,
+        rpc: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[0] : rpcInput,
+        rpc2: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[1] : rpc2Input,
+        allowSingleRpc: p.allowSingleRpc,
+        allowPlainHttp: p.allowPlainHttp,
+        genesisHash: p.genesisHash,
+        commitment: p.commitment,
+      });
+    } catch (e) {
+      return depositPlanFail(
+        (e && e.message) || "Invalid Solana RPC configuration",
+        (e && e.code) || "INVALID_RPC",
+        (e && e.status) || 400,
+        { urls }
+      );
+    }
+    urls = Array.from(new Set([...rawCandidateUrls, ...rpcFlags.urls]));
+    if (mainnet && rpcFlags.urls.some((u) => u.toLowerCase().startsWith("http://"))) {
+      return depositPlanFail(
+        "sol-mainnet requires https:// Solana RPC endpoints (plain http:// refused)",
+        "INVALID_RPC",
+        400,
+        { urls }
+      );
+    }
+
+    const args = [tools.liveJsPath, "deposit-plan", "--swap", swapPath, ...rpcFlags.args];
+    if (!mainnet && p.allowPlainHttp === true) {
+      args.push("--allow-plain-http");
+    }
+
+    let maxFeeVal = null;
+    if (p.maxPriorityFee !== undefined && p.maxPriorityFee !== null && p.maxPriorityFee !== "") {
+      const s = String(p.maxPriorityFee).trim();
+      if (!UINT_RE.test(s) || BigInt(s) > MAX_U64) {
+        return depositPlanFail("max_priority_fee must be a valid non-negative integer", "INVALID_FEE", 400, { urls });
+      }
+      maxFeeVal = BigInt(s);
+      args.push("--max-priority-fee", s);
+    }
+    if (p.priorityFee !== undefined && p.priorityFee !== null && p.priorityFee !== "") {
+      const s = String(p.priorityFee).trim();
+      if (!UINT_RE.test(s) || BigInt(s) > MAX_U64) {
+        return depositPlanFail("priority_fee must be a valid non-negative integer", "INVALID_FEE", 400, { urls });
+      }
+      const feeVal = BigInt(s);
+      if (maxFeeVal !== null && feeVal > maxFeeVal) {
+        return depositPlanFail("priority_fee must not exceed max_priority_fee", "INVALID_FEE", 400, { urls });
+      }
+      args.push("--priority-fee", s);
+    }
+
+    const res = await execTool(
+      tools.nodePath,
+      args,
+      { toolKind: "liveJs", cwd: path.dirname(swapPath), timeoutMs: effectiveDeps.timeoutMs },
+      effectiveDeps
+    );
+    const parsed = parseJsonToolOutput(res, "live.js deposit-plan", { urls });
+    const plan = normalizeDepositPlan(parsed, swap, urls);
+    return { ok: true, plan };
+  } catch (e) {
+    const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    const code =
+      (e && typeof e.code === "string" && e.code) ||
+      (status === 404
+        ? "SWAP_NOT_FOUND"
+        : status === 504
+          ? "TIMEOUT"
+          : status === 409
+            ? "CONFLICT"
+            : status === 500
+              ? "EXEC_FAILED"
+              : "DEPOSIT_PLAN_FAILED");
+    return depositPlanFail((e && e.message) || "live.js deposit-plan failed", code, status, { urls });
+  }
+}
+
+const MAX_BUNDLE_FILE_BYTES = 65536;
+
+/**
+ * Read Alice's public `<stem>.bundle.json` inside `solDir` for handoff to Bob.
+ * Strictly validates containment, refuses symlinks/non-regular files/> 64 KiB,
+ * parses JSON, and rejects any file carrying secret/sealed fields.
+ */
+function readSolBundle(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  if (swap.role !== "alice") {
+    throw solError("Only Alice's swap has a public .bundle.json file for a partner", { status: 400 });
+  }
+  const realDir = path.dirname(swapPath);
+  const stem = path.basename(swapPath, ".sol.json");
+  const bundlePath = containSiblingFile(realDir, stem, ".bundle.json", fsMod);
+
+  let st;
+  try {
+    st = fsMod.lstatSync(bundlePath);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      throw solError(`Bundle file not found: ${stem}.bundle.json`, { status: 404 });
+    }
+    throw solError(`Unable to inspect bundle file: ${stem}.bundle.json`, { status: 400 });
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw solError("Refusing symlink or non-regular bundle file", { status: 400 });
+  }
+  if (st.size < 1 || st.size > MAX_BUNDLE_FILE_BYTES) {
+    throw solError("Bundle file exceeds maximum allowed size (64 KiB) or is empty", { status: 400 });
+  }
+  const realBundle = fsMod.realpathSync(bundlePath);
+  if (path.dirname(realBundle) !== realDir) {
+    throw solError("Resolved bundle path escapes solDir", { status: 400 });
+  }
+
+  const rawText = fsMod.readFileSync(realBundle, "utf8");
+  if (Buffer.byteLength(rawText, "utf8") < 1 || Buffer.byteLength(rawText, "utf8") > MAX_BUNDLE_FILE_BYTES) {
+    throw solError("Bundle file exceeds maximum allowed size (64 KiB) or is empty", { status: 400 });
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw solError(`Invalid JSON in bundle file ${stem}.bundle.json`, { status: 400 });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw solError("Bundle file root must be a JSON object", { status: 400 });
+  }
+  if (parsed.opening_hex !== undefined && (typeof parsed.opening_hex !== "string" || !/^[0-9a-fA-F]+$/.test(parsed.opening_hex))) {
+    throw solError("Bundle opening_hex must be a hex string", { status: 400 });
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "sol_key")) {
+    throw solError("Refusing bundle file containing sol_key", { status: 400 });
+  }
+  // `opening_hex` is the public Parano1d contract opening required by `swap-cli sol new-bob`;
+  // every other field at every depth must be strictly secret-free under `secrets.hasSecretField`.
+  const { opening_hex: _pubOpening, ...restForSecretCheck } = parsed;
+  void _pubOpening;
+  if (secrets.hasSecretField(restForSecretCheck)) {
+    throw solError("Refusing bundle file containing secret or sealed fields", { status: 400 });
+  }
+  if (parsed.hashlock !== undefined && parsed.hashlock !== swap.hashlock) {
+    throw solError("Bundle hashlock does not match swap file", { status: 400 });
+  }
+  if (parsed.contract_root !== undefined && parsed.contract_root !== swap.contractRoot) {
+    throw solError("Bundle contract_root does not match swap file", { status: 400 });
+  }
+  const cleanRest = secrets.redactDeep(restForSecretCheck);
+  if (secrets.hasSecretField(cleanRest)) {
+    throw solError("Internal guard: secret field detected in bundle export", { status: 500 });
+  }
+  const safeBundle = parsed.opening_hex !== undefined ? { ...cleanRest, opening_hex: parsed.opening_hex } : cleanRest;
+  const bundleText = JSON.stringify(safeBundle, null, 2);
+  return {
+    ok: true,
+    id: swap.id,
+    filename: `${stem}.bundle.json`,
+    bundleText,
   };
 }
 
@@ -2469,28 +3110,33 @@ async function runSolClaimNoid(params, deps = {}) {
 
   let passphrase;
   if (swap.role === "alice") {
-    const walletPath = params.walletPath || deps.walletPath;
-    if (typeof walletPath !== "string" || walletPath.trim() === "" || walletPath.includes("\0")) {
-      throw solError("A NOID refund needs a wallet path set on the server", { status: 400 });
-    }
-    const resolvedWallet = path.resolve(walletPath);
-    let wst;
-    try {
-      wst = fsMod.lstatSync(resolvedWallet);
-    } catch (e) {
-      if (e && e.code === "ENOENT") {
-        throw solError("Configured Parano1d wallet file was not found", { status: 404 });
+    if (swap.hasNoidWallet === true) {
+      passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: confirmKind });
+      args.push("--passphrase-env", "SWAP_PASSPHRASE");
+    } else {
+      const walletPath = params.walletPath || deps.walletPath;
+      if (typeof walletPath !== "string" || walletPath.trim() === "" || walletPath.includes("\0")) {
+        throw solError("A NOID refund needs a wallet path set on the server", { status: 400 });
       }
-      throw solError("Configured Parano1d wallet file cannot be inspected", { status: 400 });
+      const resolvedWallet = path.resolve(walletPath);
+      let wst;
+      try {
+        wst = fsMod.lstatSync(resolvedWallet);
+      } catch (e) {
+        if (e && e.code === "ENOENT") {
+          throw solError("Configured Parano1d wallet file was not found", { status: 404 });
+        }
+        throw solError("Configured Parano1d wallet file cannot be inspected", { status: 400 });
+      }
+      if (wst.isSymbolicLink() || !wst.isFile()) {
+        throw solError("Refusing symlink or non-regular wallet file", { status: 400 });
+      }
+      if (process.platform !== "win32" && typeof wst.mode === "number" && (wst.mode & 0o077) !== 0) {
+        throw solError("Refusing wallet file with group/world permissions (must be mode 0600)", { status: 400 });
+      }
+      passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: confirmKind });
+      args.push("--wallet", resolvedWallet, "--passphrase-env", "SWAP_PASSPHRASE");
     }
-    if (wst.isSymbolicLink() || !wst.isFile()) {
-      throw solError("Refusing symlink or non-regular wallet file", { status: 400 });
-    }
-    if (process.platform !== "win32" && typeof wst.mode === "number" && (wst.mode & 0o077) !== 0) {
-      throw solError("Refusing wallet file with group/world permissions (must be mode 0600)", { status: 400 });
-    }
-    passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: confirmKind });
-    args.push("--wallet", resolvedWallet, "--passphrase-env", "SWAP_PASSPHRASE");
   }
 
   if (send) args.push("--submit");
@@ -2555,6 +3201,345 @@ async function runSolClaimNoid(params, deps = {}) {
     result: cleanResult,
     swap,
   };
+}
+
+// ------------------------------------------------------------------ Managed Parano1d Swap-Wallet Operations (Track 4C)
+
+function buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs = false } = {}) {
+  const mainnet = isMainnetLike(swap.profile);
+  const rehearsal = isRehearsalLike(swap.profile);
+  if (mainnet && params.allowPlainHttp === true) {
+    throw solError("sol-mainnet forbids --allow-plain-http for Parano1d", { status: 400 });
+  }
+  if (mainnet && params.allowSingleRpc === true) {
+    throw solError("sol-mainnet forbids --single-node-ok for Parano1d", { status: 400 });
+  }
+  const effectiveAllowPlain = mainnet ? false : params.allowPlainHttp === true;
+  const noidRpcList = validateRpcList({
+    profile: swap.profile,
+    rpc: params.noidRpc,
+    rpc2: params.noidRpc2,
+    allowSingleRpc: mainnet ? false : params.allowSingleRpc,
+    allowPlainHttp: effectiveAllowPlain,
+    label: "Parano1d",
+  });
+  if (noidRpcList.urls.length === 0) {
+    throw solError("noid_rpc is required for Solana Parano1d swap wallet operations", { status: 400 });
+  }
+  const args = ["--noid-rpc", noidRpcList.urls[0]];
+  const allUrls = [...noidRpcList.urls];
+  if (noidRpcList.urls[1]) {
+    args.push("--noid-rpc-2", noidRpcList.urls[1]);
+  }
+  if (params.noidRpc2IsRemote === true) {
+    args.push("--noid-rpc2-is-remote");
+  }
+  const needsSingleNode = noidRpcList.urls.length < 2;
+  if (mainnet && needsSingleNode) {
+    throw solError("sol-mainnet requires 2 distinct Parano1d RPC URLs", { status: 400 });
+  }
+  if (!mainnet && !rehearsal && needsSingleNode && params.allowSingleRpc !== true) {
+    throw solError(`${swap.profile} requires 2 distinct Parano1d RPC URLs unless allowSingleRpc is explicitly enabled`, {
+      status: 400,
+    });
+  }
+  if (!mainnet && needsSingleNode) {
+    args.push("--single-node-ok");
+  }
+  if (includeSubmitRpcs && Array.isArray(params.submitRpcs)) {
+    for (const sr of params.submitRpcs) {
+      const clean = validateOneRpcUrl(sr, effectiveAllowPlain, { mainnet });
+      allUrls.push(clean);
+      args.push("--submit-rpc", clean);
+    }
+  }
+  if (allUrls.some((u) => u.toLowerCase().startsWith("https://"))) {
+    args.push("--transport", "curl");
+    if (tools.curlPath) args.push("--curl-path", tools.curlPath);
+  }
+  if (effectiveAllowPlain && !mainnet) {
+    args.push("--allow-plain-http");
+  }
+  return { args, allUrls };
+}
+
+/**
+ * Read-only, passphrase-free balance check for Alice's embedded Parano1d swap wallet:
+ * runs `swap-cli sol wallet balance --swap <file> --noid-rpc ... --json`, enforces
+ * `sol-mainnet` dual-RPC / no-plain-http / no-single-node rules, and enriches exact
+ * BigInt `shortfall_micronoid` + decimal `plain_noid`, `needed_noid`, `shortfall_noid`.
+ */
+async function runSolNoidWalletBalance(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+  if (swap.role !== "alice") {
+    throw solError("Managed Parano1d swap wallet balance is only available for Alice's swap", { status: 400 });
+  }
+  if (!swap.hasNoidWallet) {
+    throw solError(`Swap "${swap.id}" has no embedded Parano1d swap wallet`, { status: 409 });
+  }
+
+  const { args: rpcArgs, allUrls } = buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs: false });
+  const args = ["sol", "wallet", "balance", "--swap", swapPath, ...rpcArgs, "--json"];
+
+  const res = await execTool(
+    tools.swapCliPath,
+    args,
+    {
+      toolKind: "swapCli",
+      noidSwapHome: deps.noidSwapHome,
+      cwd: path.dirname(swapPath),
+    },
+    deps
+  );
+  const parsed = parseJsonToolOutput(res, "swap-cli sol wallet balance", { urls: allUrls });
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw solError("swap-cli sol wallet balance returned unexpected shape", { status: 500 });
+  }
+
+  const parseUintField = (v, label) => {
+    const s = typeof v === "bigint" ? v.toString() : String(v ?? "0").trim();
+    if (!UINT_RE.test(s)) {
+      throw solError(`swap-cli sol wallet balance returned invalid ${label}`, { status: 500 });
+    }
+    return BigInt(s);
+  };
+  const plainMicro = parseUintField(parsed.plain_micronoid, "plain_micronoid");
+  const neededMicro = parseUintField(parsed.needed_micronoid, "needed_micronoid");
+  const shortfallMicro = neededMicro > plainMicro ? neededMicro - plainMicro : 0n;
+
+  if (Array.isArray(parsed.warnings)) {
+    parsed.warnings = parsed.warnings.map((w) => scrubUrlCreds(w, { urls: allUrls }));
+  }
+
+  const enriched = {
+    ...parsed,
+    shortfall_micronoid: shortfallMicro.toString(),
+    plain_noid: formatUnits(plainMicro, 6),
+    needed_noid: formatUnits(neededMicro, 6),
+    shortfall_noid: formatUnits(shortfallMicro, 6),
+  };
+
+  const cleanBalance = secrets.redactDeep(enriched);
+  if (secrets.hasSecretField(cleanBalance)) {
+    throw solError("Internal guard: secret field leaked from sol wallet balance output", { status: 500 });
+  }
+  return {
+    ok: true,
+    id: swap.id,
+    balance: cleanBalance,
+    swap,
+  };
+}
+
+async function runSolWalletStep({ step, actionName, params, deps = {}, preCheck = null }) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapPath = containSolSwapPath(params.solDir || deps.solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+  if (swap.role !== "alice") {
+    throw solError(`Action "${actionName}" is only available for Alice's swap`, { status: 400 });
+  }
+  if (!swap.hasNoidWallet) {
+    throw solError(`Swap "${swap.id}" has no embedded Parano1d swap wallet`, { status: 409 });
+  }
+  if (step === "sweep") {
+    if (typeof swap.noidPayout !== "string" || swap.noidPayout.length < 16) {
+      throw solError(`Swap "${swap.id}" has no pinned Parano1d payout address for sweep_noid`, { status: 409 });
+    }
+    assertValidNoidAddress(swap.noidPayout, "noid_payout");
+  }
+
+  const send = params.send === true;
+  const expectedConfirm = expectedConfirmText(swap, actionName);
+  if (send) {
+    const vc = verifyTypedConfirm(swap, actionName, params.typedConfirm);
+    if (!vc.ok) {
+      throw solError(vc.why, { status: 400, code: "CONFIRM_REQUIRED", expectedConfirm: vc.expected });
+    }
+  }
+
+  const { args: rpcArgs, allUrls } = buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs: true });
+
+  if (send && typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(path.dirname(swapPath), { swapId: swap.id, action: actionName, send });
+  }
+
+  if (typeof preCheck === "function") {
+    await preCheck({ swap, swapPath, tools, deps });
+  }
+
+  const passphrase = await resolvePassphrase(deps, {
+    swapId: swap.id,
+    swapPath,
+    role: swap.role,
+    action: actionName,
+  });
+
+  const args = [
+    "sol",
+    "wallet",
+    step,
+    "--swap",
+    swapPath,
+    ...rpcArgs,
+    "--passphrase-env",
+    "SWAP_PASSPHRASE",
+    send ? "--submit" : "--dry-run",
+    "--json",
+  ];
+
+  const res = await execTool(
+    tools.swapCliPath,
+    args,
+    {
+      toolKind: "swapCli",
+      passphrase,
+      noidSwapHome: deps.noidSwapHome,
+      cwd: path.dirname(swapPath),
+    },
+    deps
+  );
+
+  const scrubOpts = { urls: allUrls, secrets: [passphrase] };
+  const label = `swap-cli sol wallet ${step}`;
+
+  if (res.error) {
+    throw solError(`${label} could not be started: ${scrubUrlCreds(res.error.message || res.error, scrubOpts)}`, {
+      status: 500,
+      maybeSent: false,
+    });
+  }
+  if (res.timedOut) {
+    throw solError(`${label} timed out`, {
+      status: 504,
+      maybeSent: send,
+    });
+  }
+
+  let parsedOut = null;
+  try {
+    const trimmed = String(res.stdout || "").trim();
+    if (trimmed.length > 0) parsedOut = JSON.parse(trimmed);
+  } catch {
+    parsedOut = null;
+  }
+
+  if (parsedOut && typeof parsedOut === "object" && !Array.isArray(parsedOut)) {
+    if (Array.isArray(parsedOut.notes)) {
+      parsedOut.notes = parsedOut.notes.map((n) => scrubUrlCreds(n, scrubOpts));
+    }
+    if (Array.isArray(parsedOut.warnings)) {
+      parsedOut.warnings = parsedOut.warnings.map((w) => scrubUrlCreds(w, scrubOpts));
+    }
+  }
+
+  const isMaybeSentOutcome =
+    Boolean(parsedOut && typeof parsedOut === "object" && (parsedOut.outcome === "maybe_sent" || parsedOut.maybe_sent === true));
+
+  if (isMaybeSentOutcome) {
+    const detail = scrubUrlCreds(
+      (parsedOut && parsedOut.summary) || res.stderr || `${label} broadcast outcome is uncertain (maybe_sent)`,
+      scrubOpts
+    );
+    throw solError(`${label} outcome uncertain (maybe_sent): ${detail}`, {
+      status: 504,
+      code: "MAYBE_SENT",
+      maybeSent: true,
+    });
+  }
+
+  if (res.code !== 0) {
+    const detail = scrubUrlCreds(res.stderr || res.stdout || `exit ${res.code}`, scrubOpts);
+    throw solError(`${label} failed (exit ${res.code}): ${detail}`, {
+      status: 400,
+      maybeSent: false,
+    });
+  }
+
+  if (!parsedOut || typeof parsedOut !== "object" || Array.isArray(parsedOut)) {
+    throw solError(`${label} produced invalid JSON output`, { status: 500 });
+  }
+
+  const cleanResult = secrets.redactDeep(parsedOut);
+  if (secrets.hasSecretField(cleanResult)) {
+    throw solError(`Internal guard: secret field leaked from ${label} output`, { status: 500 });
+  }
+
+  const outcome = typeof cleanResult.outcome === "string" ? cleanResult.outcome : null;
+  return {
+    ok: true,
+    action: actionName,
+    confirmKind: actionName,
+    dryRun: !send,
+    sent: outcome === "sent" || outcome === "done",
+    maybeSent: false,
+    outcome,
+    ...(step === "sweep" ? { payout: swap.noidPayout } : {}),
+    expectedConfirm,
+    result: cleanResult,
+    swap: readSolSwapPublic(swapPath, { fs: fsMod }),
+  };
+}
+
+/**
+ * Fund the Parano1d swap contract from Alice's embedded Parano1d swap wallet
+ * (`swap-cli sol wallet fund --swap <file> ... [--dry-run|--submit] --json`).
+ */
+async function runSolFundNoid(params, deps = {}) {
+  return runSolWalletStep({ step: "fund", actionName: "fund_noid", params, deps });
+}
+
+/**
+ * Recover NOID from the Parano1d swap contract after deadline D into Alice's embedded
+ * swap wallet (`swap-cli sol wallet recover --swap <file> ... [--dry-run|--submit] --json`).
+ */
+async function runSolRecoverNoid(params, deps = {}) {
+  return runSolWalletStep({ step: "recover", actionName: "refund_noid", params, deps });
+}
+
+/**
+ * Sweep leftover/refunded NOID from Alice's embedded swap wallet to her AAD-pinned
+ * `noidPayout` address. Fail-closed: FIRST runs `swap-cli sol wallet address --swap <file> --json`
+ * and verifies `addr.payout === swap.noidPayout` and `addr.address === swap.noidWalletAddress`.
+ */
+async function runSolSweepNoid(params, deps = {}) {
+  return runSolWalletStep({
+    step: "sweep",
+    actionName: "sweep_noid",
+    params,
+    deps,
+    preCheck: async ({ swap, swapPath, tools, deps: innerDeps }) => {
+      const addrRes = await execTool(
+        tools.swapCliPath,
+        ["sol", "wallet", "address", "--swap", swapPath, "--json"],
+        {
+          toolKind: "swapCli",
+          noidSwapHome: innerDeps.noidSwapHome,
+          cwd: path.dirname(swapPath),
+        },
+        innerDeps
+      );
+      const addrInfo = parseJsonToolOutput(addrRes, "swap-cli sol wallet address");
+      if (
+        !addrInfo ||
+        typeof addrInfo !== "object" ||
+        typeof addrInfo.payout !== "string" ||
+        addrInfo.payout !== swap.noidPayout ||
+        typeof addrInfo.address !== "string" ||
+        addrInfo.address !== swap.noidWalletAddress
+      ) {
+        throw solError(
+          "Refusing sweep_noid: CLI wallet address/payout disagrees with swap file's pinned payout address",
+          { status: 409, code: "PAYOUT_MISMATCH", maybeSent: false }
+        );
+      }
+    },
+  });
 }
 
 /**
@@ -2960,11 +3945,14 @@ function checkKeyPipedResults({ emitRes, liveRes, action, send, scrubOpts }) {
     });
   }
   if (emitRes && emitRes.code !== 0 && (!liveRes || liveRes.code !== 0 || liveRes.error || liveRes.timedOut)) {
-    const errDetail = scrubUrlCreds(emitRes.stderr || (liveRes && liveRes.stderr) || "key emit failed", scrubOpts);
-    throw solError(`Failed to emit Solana swap key: ${errDetail}`, {
-      status: 400,
-      maybeSent: false,
-    });
+    const isBrokenPipe = typeof emitRes.stderr === "string" && /broken pipe|epipe/i.test(emitRes.stderr);
+    if (!isBrokenPipe || !(liveRes && liveRes.stderr && liveRes.stderr.trim())) {
+      const errDetail = scrubUrlCreds(emitRes.stderr || (liveRes && liveRes.stderr) || "key emit failed", scrubOpts);
+      throw solError(`Failed to emit Solana swap key: ${errDetail}`, {
+        status: 400,
+        maybeSent: false,
+      });
+    }
   }
   if (liveRes && liveRes.timedOut) {
     throw solError(`live.js ${action} timed out`, {
@@ -3331,8 +4319,744 @@ function getCapabilities(solDir, deps = {}) {
     solDirConfigured: Boolean(solDir),
     passphraseReady: Boolean(passphraseStatus.ready),
     passphraseStatus,
+    noidWalletConfigured: Boolean(deps.walletPath),
     programMode: Boolean(deps.programMode),
   };
+}
+
+/**
+ * Sweep SOL or allowlisted SPL token (USDC/USDT) out of a swap file's sealed Solana key
+ * to a user-provided destination Solana address via `swap-cli sol solkey emit` piped into
+ * `live.js sweep --key-stdin` (raw key bytes never touch disk or JS strings).
+ * Defaults to dry-run (`send !== true`); `send: true` requires exact `expectedSweepConfirmText`.
+ */
+async function runSolSweep(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const solDir = params.solDir || deps.solDir;
+  const swapPath = containSolSwapPath(solDir, params.id, { mustExist: true, fs: fsMod });
+  const swap = readSolSwapPublic(swapPath, { fs: fsMod });
+  assertMainnetFailClosed(swap.profile);
+
+  if (!swap.hasSolKey) {
+    throw solError(`Swap file "${swap.id}" has no sealed Solana key to sweep`, { status: 409 });
+  }
+
+  const asset = String(params.asset || "sol").trim().toLowerCase();
+  if (!SOL_ASSETS.includes(asset)) {
+    throw solError(`Unsupported sweep asset "${stripControlChars(params.asset)}" (expected sol, usdc, or usdt)`, { status: 400 });
+  }
+  const policy = resolveSolPolicy({ profile: swap.profile, asset, programId: swap.programId });
+  const to = validateSolPartyPubkey(params.to, "to", policy);
+  if (swap.solKeyPubkey && to === swap.solKeyPubkey) {
+    throw solError("Destination Solana address must be different from the swap's own Solana address", { status: 400 });
+  }
+
+  const send = params.send === true;
+  const expectedConfirm = expectedSweepConfirmText(swap, { asset, to });
+  if (send) {
+    const typed = typeof params.typedConfirm === "string" ? params.typedConfirm.trim() : "";
+    if (typed !== expectedConfirm) {
+      throw solError(`Typed confirmation mismatch. Expected exact text: ${expectedConfirm}`, {
+        status: 400,
+        code: "CONFIRM_REQUIRED",
+        expectedConfirm,
+      });
+    }
+  }
+
+  const { args: rpcArgs, urls } = buildLiveRpcFlags({
+    profile: swap.profile,
+    rpc: params.rpc,
+    rpc2: params.rpc2,
+    allowSingleRpc: params.allowSingleRpc,
+    allowPlainHttp: params.allowPlainHttp,
+    genesisHash: params.genesisHash,
+    commitment: params.commitment,
+  });
+
+  const liveArgs = ["sweep", "--to", to, "--asset", asset, "--key-stdin", ...rpcArgs];
+  if (!isMainnetLike(swap.profile) && (params.allowPlainHttp === true || urls.some((u) => u.toLowerCase().startsWith("http://")))) {
+    liveArgs.push("--allow-plain-http");
+  }
+  if (params.closeAta === false) liveArgs.push("--no-close-ata");
+  if (params.forceSolWithTokens === true) liveArgs.push("--force-sol-with-tokens");
+  if (params.maxPriorityFee !== undefined && params.maxPriorityFee !== null) {
+    const s = String(params.maxPriorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("max_priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--max-priority-fee", s);
+  }
+  if (params.priorityFee !== undefined && params.priorityFee !== null) {
+    const s = String(params.priorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--priority-fee", s);
+  }
+  if (send) liveArgs.push("--send");
+
+  if (typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(path.dirname(swapPath), { swapId: swap.id, action: "sweep", send });
+  }
+
+  const passphrase = await resolvePassphrase(deps, { swapId: swap.id, swapPath, role: swap.role, action: "sweep" });
+  const scrubOpts = { urls, secrets: [passphrase] };
+
+  const { emitRes, liveRes } = await runKeyPipedLiveCommand({
+    tools,
+    swapPath,
+    passphrase,
+    liveArgs,
+    noidSwapHome: deps.noidSwapHome,
+    deps,
+  });
+
+  checkKeyPipedResults({ emitRes, liveRes, action: "sweep", send, scrubOpts });
+  const parsed = parseJsonToolOutput(liveRes, "live.js sweep", scrubOpts);
+
+  return {
+    ok: true,
+    id: swap.id,
+    action: "sweep",
+    asset,
+    to,
+    dryRun: !send,
+    send,
+    expectedConfirm,
+    result: secrets.redactDeep(parsed),
+    swap: readSolSwapPublic(swapPath, { fs: fsMod }),
+  };
+}
+
+/**
+ * Rescue-sweep SOL or allowlisted SPL token (USDC/USDT) out of a standalone sealed Solana key
+ * file (`sol-key.json`) using `swap-cli sol solkey emit --swap <keyFile>` piped into
+ * `live.js sweep --key-stdin`, with passphrase derived for `swapId` (e.g. `offer-<id12>`).
+ * Defaults to dry-run (`send !== true`); `send: true` requires exact `expectedSweepConfirmText`.
+ */
+async function runSolKeyFileSweep(params, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const keyFile = params.keyFile;
+  if (
+    typeof keyFile !== "string" ||
+    !path.isAbsolute(keyFile) ||
+    keyFile.includes("\0") ||
+    path.basename(keyFile) !== OFFER_KEY_FILE
+  ) {
+    throw solError("Key file must be an absolute path to a sealed Solana key file", { status: 400 });
+  }
+  const keyDir = assertPlainDirectory(path.dirname(keyFile), "keyDir", fsMod);
+  const candidate = path.join(keyDir, OFFER_KEY_FILE);
+  let st;
+  try {
+    st = fsMod.lstatSync(candidate);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      throw solError("Sealed Solana key file not found", { status: 404 });
+    }
+    throw solError("Unable to inspect sealed Solana key file", { status: 400 });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size < 1 || st.size > 65536) {
+    throw solError("Refusing symlink, non-regular, empty, or oversized Solana key file", { status: 400 });
+  }
+  const realKeyFile = fsMod.realpathSync(candidate);
+  if (path.dirname(realKeyFile) !== keyDir) {
+    throw solError("Resolved Solana key file escapes its directory", { status: 400 });
+  }
+
+  const swapId = normalizeSwapFilename(params.swapId).slice(0, -".sol.json".length);
+  const profile = params.profile || "sol-mainnet";
+  const meta = profileMeta(profile);
+  assertMainnetFailClosed(meta.profile);
+
+  const asset = String(params.asset || "sol").trim().toLowerCase();
+  if (!SOL_ASSETS.includes(asset)) {
+    throw solError(`Unsupported sweep asset "${stripControlChars(params.asset)}" (expected sol, usdc, or usdt)`, { status: 400 });
+  }
+  const programId = params.programId || solInvitation.SOL_PINNED_PROGRAMS[meta.network];
+  const policy = resolveSolPolicy({ profile: meta.profile, asset, programId });
+  const pubkey = params.pubkey ? validateSolPartyPubkey(params.pubkey, "pubkey", policy) : null;
+  const to = validateSolPartyPubkey(params.to, "to", policy);
+  if (pubkey && to === pubkey) {
+    throw solError("Destination Solana address must be different from the key's own Solana address", { status: 400 });
+  }
+
+  const send = params.send === true;
+  const expectedConfirm = expectedSweepConfirmText({ profile: meta.profile, asset }, { asset, to });
+  if (send) {
+    const typed = typeof params.typedConfirm === "string" ? params.typedConfirm.trim() : "";
+    if (typed !== expectedConfirm) {
+      throw solError(`Typed confirmation mismatch. Expected exact text: ${expectedConfirm}`, {
+        status: 400,
+        code: "CONFIRM_REQUIRED",
+        expectedConfirm,
+      });
+    }
+  }
+
+  const useMainnetDefaults =
+    isMainnetLike(meta.profile) &&
+    (params.rpc === undefined || params.rpc === null || params.rpc === "") &&
+    (params.rpc2 === undefined || params.rpc2 === null || params.rpc2 === "");
+  const { args: rpcArgs, urls } = buildLiveRpcFlags({
+    profile: meta.profile,
+    rpc: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[0] : params.rpc,
+    rpc2: useMainnetDefaults ? SOL_MAINNET_DEFAULT_RPCS[1] : params.rpc2,
+    allowSingleRpc: params.allowSingleRpc,
+    allowPlainHttp: params.allowPlainHttp,
+    genesisHash: params.genesisHash,
+    commitment: params.commitment,
+  });
+
+  const liveArgs = ["sweep", "--to", to, "--asset", asset, "--key-stdin", ...rpcArgs];
+  if (!isMainnetLike(meta.profile) && (params.allowPlainHttp === true || urls.some((u) => u.toLowerCase().startsWith("http://")))) {
+    liveArgs.push("--allow-plain-http");
+  }
+  if (params.closeAta === false) liveArgs.push("--no-close-ata");
+  if (params.forceSolWithTokens === true) liveArgs.push("--force-sol-with-tokens");
+  if (params.maxPriorityFee !== undefined && params.maxPriorityFee !== null) {
+    const s = String(params.maxPriorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("max_priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--max-priority-fee", s);
+  }
+  if (params.priorityFee !== undefined && params.priorityFee !== null) {
+    const s = String(params.priorityFee).trim();
+    if (!UINT_RE.test(s) || BigInt(s) > 10_000_000n) {
+      throw solError("priority_fee must be an integer between 0 and 10000000", { status: 400 });
+    }
+    liveArgs.push("--priority-fee", s);
+  }
+  if (send) liveArgs.push("--send");
+
+  if (typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(keyDir, { swapId, action: "offer_sweep", send });
+  }
+
+  const passphrase = await resolvePassphrase(deps, { swapId, swapPath: realKeyFile, role: "bob", action: "offer_sweep" });
+  const scrubOpts = { urls, secrets: [passphrase] };
+
+  const { emitRes, liveRes } = await runKeyPipedLiveCommand({
+    tools,
+    swapPath: realKeyFile,
+    passphrase,
+    liveArgs,
+    noidSwapHome: deps.noidSwapHome,
+    deps,
+  });
+
+  checkKeyPipedResults({ emitRes, liveRes, action: "sweep", send, scrubOpts });
+  const parsed = parseJsonToolOutput(liveRes, "live.js sweep", scrubOpts);
+
+  return {
+    ok: true,
+    swapId,
+    pubkey,
+    action: "sweep",
+    asset,
+    to,
+    dryRun: !send,
+    send,
+    expectedConfirm,
+    result: secrets.redactDeep(parsed),
+  };
+}
+
+// ------------------------------------------------------------------ Handover Digest, Sign/Verify & Gate Helpers (Track 3C)
+
+const SOL_HANDOVER_PREFIX = "no1d-swap-sol-v1 ";
+const SOL_HANDOVER_DOMAIN_ADDRESSES = "no1d-swap-sol-v1 addresses";
+const SOL_HANDOVER_DOMAIN_CHECKED = "no1d-swap-sol-v1 checked";
+const SOL_HANDOVER_MAX_BYTES = 512;
+const SOL_HANDOVER_HEX64_RE = /^[0-9a-f]{64}$/;
+const SOL_HANDOVER_SIG_RE = /^0x[0-9a-f]{128}$/;
+const SOL_BOARD_FRESH_S = 120;
+const SOL_BOARD_REVOKABLE = new Set(["fund_noid", "lock_sol"]);
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+
+function isCanonicalEd25519Sig64(sig64) {
+  if (!Buffer.isBuffer(sig64) || sig64.length !== 64) return false;
+  let s = 0n;
+  for (let i = 63; i >= 32; i--) {
+    s = (s << 8n) | BigInt(sig64[i]);
+  }
+  return s < ED25519_L;
+}
+
+/**
+ * Domain-locked validation for Solana handover signing messages BEFORE touching any key or passphrase.
+ * Accepts ONLY canonical `no1d-swap-sol-v1 addresses` (5 lines) or `no1d-swap-sol-v1 checked` (4 lines).
+ */
+function validateSolHandoverMessageText(message) {
+  if (typeof message !== "string") {
+    throw solError('Refusing handover message: expected a UTF-8 string starting with "no1d-swap-sol-v1 "', {
+      status: 400,
+      code: "INVALID_HANDOVER_MESSAGE",
+    });
+  }
+  if (!message.startsWith(SOL_HANDOVER_PREFIX)) {
+    throw solError('Refusing handover message: message must start with "no1d-swap-sol-v1 "', {
+      status: 400,
+      code: "INVALID_HANDOVER_MESSAGE",
+    });
+  }
+  const bytes = Buffer.from(message, "utf8");
+  if (bytes.length === 0 || bytes.length > SOL_HANDOVER_MAX_BYTES) {
+    throw solError(`Refusing handover message: length ${bytes.length} outside 1..${SOL_HANDOVER_MAX_BYTES} bytes`, {
+      status: 400,
+      code: "INVALID_HANDOVER_MESSAGE",
+    });
+  }
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b !== 0x0a && (b < 0x20 || b > 0x7e)) {
+      throw solError("Refusing handover message: only printable ASCII and LF are permitted", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+  }
+  const lines = message.split("\n");
+  if (lines[0] === SOL_HANDOVER_DOMAIN_ADDRESSES) {
+    if (lines.length !== 5) {
+      throw solError("Refusing handover addresses message: expected exactly 5 lines", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    const [, offer, take, bobNoid, bobSender] = lines;
+    if (!SOL_HANDOVER_HEX64_RE.test(offer) || !SOL_HANDOVER_HEX64_RE.test(take)) {
+      throw solError("Refusing handover addresses message: offer and take must be 64 lower-case hex", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    const decNoid = decodeBech32m(bobNoid, "o", 32);
+    if (!decNoid.ok || decNoid.bytes.every((b) => b === 0)) {
+      throw solError("Refusing handover addresses message: invalid bob_noid address", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    if (bobSender.trim() !== bobSender) {
+      throw solError("Refusing handover addresses message: bob_sender has whitespace", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    let pkBytes;
+    try {
+      pkBytes = solInvitation.decodePubkey(bobSender);
+    } catch {
+      throw solError("Refusing handover addresses message: invalid bob_sender Base58 pubkey", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    if (pkBytes.every((b) => b === 0) || solInvitation.isReservedSolanaPubkey(bobSender) || !solInvitation.isOnEd25519Curve(pkBytes)) {
+      throw solError("Refusing handover addresses message: bob_sender is reserved or off-curve", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    return { purpose: "addresses", offer, take, bobNoid, bobSender, bytes };
+  }
+  if (lines[0] === SOL_HANDOVER_DOMAIN_CHECKED) {
+    if (lines.length !== 4) {
+      throw solError("Refusing handover checked message: expected exactly 4 lines", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    const [, offer, take, digest] = lines;
+    if (!SOL_HANDOVER_HEX64_RE.test(offer) || !SOL_HANDOVER_HEX64_RE.test(take) || !SOL_HANDOVER_HEX64_RE.test(digest)) {
+      throw solError("Refusing handover checked message: offer, take, and digest must be 64 lower-case hex", {
+        status: 400,
+        code: "INVALID_HANDOVER_MESSAGE",
+      });
+    }
+    return { purpose: "checked", offer, take, digest, bytes };
+  }
+  throw solError(`Refusing handover message: unsupported domain header (expected "${SOL_HANDOVER_DOMAIN_ADDRESSES}" or "${SOL_HANDOVER_DOMAIN_CHECKED}")`, {
+    status: 400,
+    code: "INVALID_HANDOVER_MESSAGE",
+  });
+}
+
+function verifySolHandoverEd25519Direct(message, signer, signature) {
+  try {
+    validateSolHandoverMessageText(message);
+  } catch (e) {
+    return { ok: false, valid: false, error: (e && e.message) || "invalid handover message" };
+  }
+  if (typeof signer !== "string" || signer.length === 0 || signer.trim() !== signer) {
+    return { ok: false, valid: false, error: "invalid signer: must be a canonical Base58 Solana pubkey" };
+  }
+  let pubBytes;
+  try {
+    pubBytes = solInvitation.decodePubkey(signer);
+  } catch {
+    return { ok: false, valid: false, error: "invalid signer: must be a canonical Base58 32-byte Solana pubkey" };
+  }
+  if (pubBytes.every((b) => b === 0) || solInvitation.isReservedSolanaPubkey(signer) || !solInvitation.isOnEd25519Curve(pubBytes)) {
+    return { ok: false, valid: false, error: "invalid signer: reserved or off-curve Solana pubkey refused" };
+  }
+  if (typeof signature !== "string" || !SOL_HANDOVER_SIG_RE.test(signature)) {
+    return { ok: false, valid: false, error: "invalid signature: must be 0x followed by 128 lower-case hex characters" };
+  }
+  const sig64 = Buffer.from(signature.slice(2), "hex");
+  if (!isCanonicalEd25519Sig64(sig64)) {
+    return { ok: false, valid: false, error: "invalid signature: non-canonical Ed25519 signature scalar" };
+  }
+  try {
+    const keyObj = crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, pubBytes]), format: "der", type: "spki" });
+    const verified = crypto.verify(null, Buffer.from(message, "utf8"), keyObj, sig64) === true;
+    if (!verified) {
+      return { ok: false, valid: false, error: "Ed25519 signature verification failed" };
+    }
+    return { ok: true, valid: true, signer };
+  } catch {
+    return { ok: false, valid: false, error: "Ed25519 signature verification failed" };
+  }
+}
+
+function containRegularPlainFile(filePath, label, fsMod = fs, maxBytes = MAX_SWAP_FILE_BYTES) {
+  if (typeof filePath !== "string" || !path.isAbsolute(filePath) || filePath.includes("\0")) {
+    throw solError(`${label} must be an absolute path without null bytes`, { status: 400 });
+  }
+  const realDir = assertPlainDirectory(path.dirname(filePath), `${label} dir`, fsMod);
+  const base = path.basename(filePath);
+  if (!base || base === "." || base === ".." || base.includes("/") || base.includes("\\")) {
+    throw solError(`${label} has an invalid filename`, { status: 400 });
+  }
+  const candidate = path.join(realDir, base);
+  if (path.dirname(candidate) !== realDir) {
+    throw solError(`${label} escapes its parent directory`, { status: 400 });
+  }
+  let st;
+  try {
+    st = fsMod.lstatSync(candidate);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      throw solError(`${label} not found`, { status: 404 });
+    }
+    throw solError(`Unable to inspect ${label}`, { status: 400 });
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size < 1 || st.size > maxBytes) {
+    throw solError(`Refusing symlink, non-regular, empty, or oversized ${label}`, { status: 400 });
+  }
+  const realTarget = fsMod.realpathSync(candidate);
+  if (path.dirname(realTarget) !== realDir) {
+    throw solError(`Resolved ${label} escapes its parent directory`, { status: 400 });
+  }
+  return realTarget;
+}
+
+/**
+ * Read-only, passphrase-free Solana bundle digest computation via `swap-cli sol bundle <file> --json`.
+ * Refuses symlinks and oversized/escaped files; returns `{ ok: true, bundle_digest, bundle_check, opening_hex_len }`.
+ */
+async function runSolBundleDigest(params = {}, deps = {}) {
+  const fsMod = deps.fs || fs;
+  const tools = resolveToolPaths(deps);
+  const swapCliPath = params.swapCliBin || tools.swapCliPath;
+  const solDir = params.solDir || deps.solDir;
+
+  let targetPath;
+  if (params.id !== undefined && params.id !== null) {
+    const rawId = String(params.id);
+    if (params.bundle === true || rawId.endsWith(".bundle.json")) {
+      const realDir = assertPlainDirectory(solDir, "solDir", fsMod);
+      const stem = rawId.endsWith(".bundle.json") ? rawId.slice(0, -".bundle.json".length) : rawId;
+      const candidate = containSiblingFile(realDir, stem, ".bundle.json", fsMod);
+      targetPath = containRegularPlainFile(candidate, "Solana bundle file", fsMod, MAX_SWAP_FILE_BYTES);
+    } else {
+      targetPath = containSolSwapPath(solDir, rawId, { mustExist: true, fs: fsMod });
+    }
+  } else if (typeof params.filePath === "string" && params.filePath.length > 0) {
+    targetPath = containRegularPlainFile(params.filePath, "Solana bundle/swap file", fsMod, MAX_SWAP_FILE_BYTES);
+  } else {
+    throw solError("runSolBundleDigest requires either id (with solDir) or filePath", { status: 400 });
+  }
+
+  const res = await execTool(
+    swapCliPath,
+    ["sol", "bundle", targetPath, "--json"],
+    {
+      toolKind: "swapCli",
+      noidSwapHome: deps.noidSwapHome,
+      cwd: path.dirname(targetPath),
+      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    },
+    deps
+  );
+  const parsed = parseJsonToolOutput(res, "swap-cli sol bundle");
+  const bundleDigest = parsed && typeof parsed.bundle_digest === "string" ? parsed.bundle_digest : null;
+  const bundleCheck = parsed && typeof parsed.bundle_check === "string" ? parsed.bundle_check : null;
+  const openingHexLen = parsed && Number.isSafeInteger(parsed.opening_hex_len) ? parsed.opening_hex_len : null;
+  if (
+    !bundleDigest ||
+    !SOL_HANDOVER_HEX64_RE.test(bundleDigest) ||
+    !bundleCheck ||
+    !/^[0-9a-f]{16}$/.test(bundleCheck) ||
+    bundleCheck !== bundleDigest.slice(0, 16) ||
+    openingHexLen === null ||
+    openingHexLen <= 0
+  ) {
+    throw solError("swap-cli sol bundle returned malformed digest metadata", { status: 500 });
+  }
+  return {
+    ok: true,
+    bundle_digest: bundleDigest,
+    bundle_check: bundleCheck,
+    opening_hex_len: openingHexLen,
+  };
+}
+
+/**
+ * Domain-locked Solana Ed25519 handover message signing via zero-disk pipe:
+ * `swap-cli sol solkey emit` -> `sol/scripts/live.js sign-message --keypair-stdin --message <msg>`.
+ * Strictly validates `message` starts with `"no1d-swap-sol-v1 "` and matches canonical handover
+ * tuple format BEFORE touching any key or passphrase.
+ */
+async function runSolSignMessage(params = {}, deps = {}) {
+  const fsMod = deps.fs || fs;
+  // Domain lock BEFORE touching any key file, folder guard, or passphrase!
+  validateSolHandoverMessageText(params.message);
+
+  const baseTools = resolveToolPaths(deps);
+  const tools = {
+    ...baseTools,
+    swapCliPath: params.swapCliBin || baseTools.swapCliPath,
+    liveJsPath: params.liveJsPath || baseTools.liveJsPath,
+    nodePath: params.nodeBin || baseTools.nodePath,
+  };
+
+  let targetPath;
+  let swapId;
+  if (typeof params.keyFilePath === "string" && params.keyFilePath.length > 0) {
+    targetPath = containRegularPlainFile(params.keyFilePath, "sealed Solana key file", fsMod, MAX_SWAP_FILE_BYTES);
+    swapId = params.id ? normalizeSwapFilename(params.id).slice(0, -".sol.json".length) : path.basename(targetPath);
+  } else {
+    const solDir = params.solDir || deps.solDir;
+    targetPath = containSolSwapPath(solDir, params.id, { mustExist: true, fs: fsMod });
+    const swap = readSolSwapPublic(targetPath, { fs: fsMod });
+    if (!swap.hasSolKey) {
+      throw solError(`Swap file "${swap.id}" has no sealed Solana key for signing`, { status: 409 });
+    }
+    swapId = swap.id;
+  }
+
+  if (typeof deps.checkFolderGuard === "function") {
+    await deps.checkFolderGuard(path.dirname(targetPath), { swapId, action: "sign_message" });
+  }
+
+  let passphrase;
+  if (typeof params.passphrase === "string") {
+    if (params.passphrase.length < 12 || params.passphrase.includes("\0")) {
+      throw solError("Passphrase must be at least 12 characters without null bytes", {
+        status: 409,
+        code: "PASSPHRASE_UNAVAILABLE",
+      });
+    }
+    passphrase = params.passphrase;
+  } else {
+    passphrase = await resolvePassphrase(deps, { swapId, swapPath: targetPath, role: "bob", action: "sign_message" });
+  }
+
+  const scrubOpts = { secrets: [passphrase] };
+  const { emitRes, liveRes } = await runKeyPipedLiveCommand({
+    tools,
+    swapPath: targetPath,
+    passphrase,
+    liveArgs: ["sign-message", "--keypair-stdin", "--message", params.message],
+    noidSwapHome: deps.noidSwapHome,
+    ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    deps,
+  });
+
+  checkKeyPipedResults({ emitRes, liveRes, action: "sign-message", send: false, scrubOpts });
+  const parsed = parseJsonToolOutput(liveRes, "live.js sign-message", scrubOpts);
+  if (
+    !parsed ||
+    parsed.ok !== true ||
+    typeof parsed.signer !== "string" ||
+    typeof parsed.signature !== "string" ||
+    !SOL_HANDOVER_SIG_RE.test(parsed.signature)
+  ) {
+    throw solError("live.js sign-message returned unexpected shape", { status: 500 });
+  }
+
+  const selfCheck = verifySolHandoverEd25519Direct(params.message, parsed.signer, parsed.signature);
+  if (!selfCheck.ok || !selfCheck.valid) {
+    throw solError(`live.js sign-message output failed offline verification: ${selfCheck.error || "invalid"}`, {
+      status: 500,
+    });
+  }
+
+  return {
+    ok: true,
+    signer: parsed.signer,
+    signature: parsed.signature,
+  };
+}
+
+/**
+ * Read-only, key-free Ed25519 handover message verification.
+ * Uses pure-JS `verifyHandoverMessage` from `sol/scripts/live.js` directly in-process for fast
+ * deterministic verification by default, or invokes `live.js verify-message` when `useSubprocess`
+ * or custom `spawn`/`execFile` test hooks are supplied.
+ */
+async function runSolVerifyMessage(params = {}, deps = {}) {
+  if (!params || typeof params !== "object") {
+    return { ok: false, valid: false, error: "verification parameters are required" };
+  }
+  const { signer, signature, message, liveJsPath, nodeBin, timeoutMs, useSubprocess } = params;
+  if (typeof message !== "string" || typeof signer !== "string" || typeof signature !== "string") {
+    return { ok: false, valid: false, error: "signer, signature, and message must be strings" };
+  }
+
+  const shouldSpawn = useSubprocess === true || typeof deps.spawn === "function" || typeof deps.execFile === "function";
+  if (shouldSpawn) {
+    const baseTools = resolveToolPaths(deps);
+    const nodeExec = nodeBin || baseTools.nodePath;
+    const liveScript = liveJsPath || baseTools.liveJsPath;
+    const res = await execTool(
+      nodeExec,
+      [liveScript, "verify-message", "--signer", signer, "--signature", signature, "--message", message],
+      {
+        toolKind: "liveJs",
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
+      deps
+    );
+    if (res.error) {
+      return { ok: false, valid: false, error: scrubUrlCreds(res.error.message || res.error) };
+    }
+    if (res.timedOut) {
+      return { ok: false, valid: false, error: "live.js verify-message timed out" };
+    }
+    try {
+      const parsed = JSON.parse(String(res.stdout || "").trim());
+      if (parsed && parsed.ok === true && parsed.valid === true && typeof parsed.signer === "string") {
+        return { ok: true, valid: true, signer: parsed.signer };
+      }
+      return {
+        ok: false,
+        valid: false,
+        error: scrubUrlCreds((parsed && parsed.error) || res.stderr || "signature verification failed"),
+      };
+    } catch {
+      return {
+        ok: false,
+        valid: false,
+        error: scrubUrlCreds(res.stderr || "live.js verify-message produced invalid JSON"),
+      };
+    }
+  }
+
+  try {
+    const resolvedLive = liveJsPath || deps.liveJsPath || path.join(REPO_ROOT, "sol", "scripts", "live.js");
+    const liveMod = require(resolvedLive);
+    if (liveMod && typeof liveMod.verifyHandoverMessage === "function") {
+      return liveMod.verifyHandoverMessage(message, signer, signature);
+    }
+  } catch {
+    // Fall back to direct Node crypto Ed25519 verification with identical domain/scalar checks.
+  }
+  return verifySolHandoverEd25519Direct(message, signer, signature);
+}
+
+/**
+ * Mirrors `gate.js:boardReasons()` for Solana handover swaps.
+ * Refuses coins-in spends (`fund_noid`, `lock_sol`) unless `handover.sig_verified === true`,
+ * `handover.checked_digest === bundleDigest`, `handover.files_changed !== true`, and the handover
+ * was not stopped before this step started (Amendment F: never blocks claim/refund/close/sweeps).
+ *
+ * @param {{ swap?: object, handover?: object|null, bundleDigest?: string|null, spendKind?: string, nowS?: number }} ctx
+ * @returns {Array<{ code: string, text: string }>}
+ */
+function solBoardReasons({ swap, handover, bundleDigest, spendKind, nowS } = {}) {
+  const reasons = [];
+  const no = (code, text) => reasons.push({ code, text });
+
+  let kind = spendKind;
+  if (kind === "lock") kind = "lock_sol";
+  if (kind === undefined || kind === null) {
+    kind = swap && swap.role === "bob" ? "lock_sol" : "fund_noid";
+  }
+  // Amendment F: handover rules gate ONLY coins-in steps (`fund_noid`, `lock_sol`), never exits or sweeps.
+  if (!SOL_BOARD_REVOKABLE.has(kind)) {
+    return reasons;
+  }
+
+  if (!handover || typeof handover !== "object" || Array.isArray(handover)) {
+    no("handover_check_missing", "Solana handover check record is missing: verified counterparty check is required before funding or locking.");
+    return reasons;
+  }
+
+  const started = handover.started && typeof handover.started === "object" ? handover.started : null;
+  if (Boolean(handover.stopped) && !(started && started[kind] === true)) {
+    no("board_stopped", "The handover stopped for this swap before this step started: unstarted funding or lock is refused (watch and recovery continue).");
+  }
+
+  if (handover.files_changed === true) {
+    no("handover_digest_stale", "A Solana swap or bundle file changed after the handover digest was checked.");
+  }
+
+  const chk = handover.check && typeof handover.check === "object" ? handover.check : null;
+  const sigVerified =
+    handover.sig_verified === true ||
+    handover.sigVerified === true ||
+    (chk !== null && (chk.sig_verified === true || chk.sigVerified === true));
+  if (!sigVerified) {
+    no("handover_check_sender", "Bob's Ed25519 handover signature has not been verified.");
+  }
+
+  const swapBobSender = swap && typeof swap.bobSender === "string" && swap.bobSender ? swap.bobSender : null;
+  const handoverSigner =
+    typeof handover.bob_sender === "string" && handover.bob_sender
+      ? handover.bob_sender
+      : typeof handover.bobSender === "string" && handover.bobSender
+        ? handover.bobSender
+        : typeof handover.signer === "string" && handover.signer
+          ? handover.signer
+          : chk && typeof chk.bob_sender === "string" && chk.bob_sender
+            ? chk.bob_sender
+            : chk && typeof chk.bobSender === "string" && chk.bobSender
+              ? chk.bobSender
+              : null;
+  if (swapBobSender && (!handoverSigner || handoverSigner !== swapBobSender)) {
+    no("handover_check_sender", "Handover signature signer is missing or does not match the swap's bob_sender Solana key.");
+  }
+
+  const checkedDigest =
+    typeof handover.checked_digest === "string"
+      ? handover.checked_digest
+      : chk && typeof chk.digest === "string"
+        ? chk.digest
+        : null;
+  if (typeof bundleDigest !== "string" || !SOL_HANDOVER_HEX64_RE.test(bundleDigest)) {
+    no("handover_digest_missing", "Local Solana bundle digest is missing or invalid.");
+  } else if (!checkedDigest || !SOL_HANDOVER_HEX64_RE.test(checkedDigest)) {
+    no("handover_check_missing", "Verified handover checked_digest is missing.");
+  } else if (checkedDigest !== bundleDigest) {
+    no("handover_digest_mismatch", "Handover checked_digest does not match the swap file's bundle digest.");
+  }
+
+  if (Number.isFinite(handover.at_ms) && Number.isFinite(nowS)) {
+    const age = nowS - Math.floor(handover.at_ms / 1000);
+    if (!Number.isFinite(age) || age > SOL_BOARD_FRESH_S || age < -10) {
+      no("handover_digest_stale", `Handover check record is ${Number.isFinite(age) ? age + " s old" : "of unknown age"}; it must be younger than ${SOL_BOARD_FRESH_S} s.`);
+    }
+  }
+
+  return reasons;
 }
 
 function createSolOps(deps = {}) {
@@ -3346,11 +5070,15 @@ function createSolOps(deps = {}) {
     scrubUrlCreds,
     stripControlChars,
     readSolSwapPublic: (filePath) => readSolSwapPublic(filePath, { fs: deps.fs }),
+    readSolBundle: (params) => readSolBundle(withSolDir(params), deps),
     parseDecimalToUnits,
     formatUnits,
     issuerFreezeWarning,
     expectedConfirmText,
+    expectedSolConfirmPhrase: expectedConfirmText,
+    expectedSweepConfirmText,
     verifyTypedConfirm,
+    deriveNextAction,
     parseSolInvitationInput,
     buildAndEncodeSolInvitation,
     listSolSwaps: (config) => listSolSwaps(solDir, { fs: deps.fs, ...(config || {}) }),
@@ -3361,20 +5089,34 @@ function createSolOps(deps = {}) {
       return readSolSwapPublic(p, { fs: deps.fs });
     },
     keygenAndCreateSwap: (params) => keygenAndCreateSwap(withSolDir(params), deps),
+    makeOfferKey: (params) => makeOfferKey(withSolDir(params), deps),
     runSolIntentSet: (params) => runSolIntentSet(withSolDir(params), deps),
     runSolIntentClear: (params) => runSolIntentClear(withSolDir(params), deps),
     runSolSelftest: (params) => runSolSelftest(withSolDir(params), deps),
     runSolTick: (params) => runSolTick(withSolDir(params), deps),
     runSolStatus: (params) => runSolStatus(withSolDir(params), deps),
+    runSolBalance: (params) => runSolBalance(withSolDir(params), deps),
+    runSolDepositPlan: (params) => runSolDepositPlan(withSolDir(params), deps),
     runSolCheckProgram: (params) => runSolCheckProgram(params, deps),
     runSolClaimNoid: (params) => runSolClaimNoid(withSolDir(params), deps),
+    runSolNoidWalletBalance: (params) => runSolNoidWalletBalance(withSolDir(params), deps),
+    runSolFundNoid: (params) => runSolFundNoid(withSolDir(params), deps),
+    runSolRecoverNoid: (params) => runSolRecoverNoid(withSolDir(params), deps),
+    runSolSweepNoid: (params) => runSolSweepNoid(withSolDir(params), deps),
     runSolHtlcAction: (params) => runSolHtlcAction(withSolDir(params), deps),
+    runSolSweep: (params) => runSolSweep(withSolDir(params), deps),
+    runSolKeyFileSweep: (params) => runSolKeyFileSweep(params, deps),
+    runSolBundleDigest: (params) => runSolBundleDigest(withSolDir(params), deps),
+    runSolSignMessage: (params) => runSolSignMessage(withSolDir(params), deps),
+    runSolVerifyMessage: (params) => runSolVerifyMessage(params, deps),
+    solBoardReasons,
   };
 }
 
 module.exports = {
   // Constants
   DEVNET_SUGGESTED_PROGRAM_ID,
+  SOL_MAINNET_DEFAULT_RPCS,
   SOL_PROFILES,
   SOL_ASSETS,
   SOL_HTLC_ACTIONS,
@@ -3390,6 +5132,7 @@ module.exports = {
   scrubUrlCreds,
   stripControlChars,
   readSolSwapPublic,
+  readSolBundle,
   parseDecimalToUnits,
   formatUnits,
   issuerFreezeWarning,
@@ -3399,26 +5142,45 @@ module.exports = {
 
   // Confirmations
   expectedConfirmText,
+  expectedSolConfirmPhrase: expectedConfirmText,
+  expectedSweepConfirmText,
   verifyTypedConfirm,
+  deriveNextAction,
 
   // Invitations
   parseSolInvitationInput,
   buildAndEncodeSolInvitation,
 
   // Discovery & runners
+  MAX_SOL_SWAPS,
   listSolSwaps,
   solSwapToAtStake,
   listSolAtStake,
   getCapabilities,
   keygenAndCreateSwap,
+  makeOfferKey,
+  OFFER_KEY_FILE,
   runSolIntentSet,
   runSolIntentClear,
   runSolSelftest,
   runSolTick,
   runSolStatus,
+  runSolBalance,
+  runSolDepositPlan,
   runSolCheckProgram,
   runSolClaimNoid,
+  runSolNoidWalletBalance,
+  runSolFundNoid,
+  runSolRecoverNoid,
+  runSolSweepNoid,
   runSolHtlcAction,
+  runSolSweep,
+  runSolKeyFileSweep,
+  runSolBundleDigest,
+  runSolSignMessage,
+  runSolVerifyMessage,
+  solBoardReasons,
+  validateSolHandoverMessageText,
 
   // Process helpers (exported for unit tests)
   runSpawnCaptured,
