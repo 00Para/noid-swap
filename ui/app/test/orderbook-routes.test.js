@@ -1549,17 +1549,19 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
   assert.equal(parsedBtc.data.quotes[2].network, "regtest");
   assert.equal(parsedBtc.data.quotes[2].quote_display, "0.5");
 
-  // Reject btc/mainnet fail-closed (MAINNET_DISABLED)
+  // v0.6.0: btc/mainnet maker quote accepted with bc1... address and mainnet caps
   const mainDoc = makeMakerQuotesDoc({
-    quotes: [{ ...btcQuoteBase, network: "mainnet", btc_address: undefined }],
+    quotes: [{ ...btcQuoteBase, network: "mainnet", btc_address: BTC_MAINNET_ADDR }],
   });
-  delete mainDoc.quotes[0].btc_address;
-  assert.equal(obView.parseMakerQuotesJson(JSON.stringify(mainDoc)).code, "MAINNET_DISABLED");
+  const parsedMainDoc = obView.parseMakerQuotesJson(JSON.stringify(mainDoc));
+  assert.equal(parsedMainDoc.ok, true, parsedMainDoc.reason);
+  assert.equal(parsedMainDoc.data.quotes[0].network, "mainnet");
+  assert.equal(parsedMainDoc.data.quotes[0].btc_address, BTC_MAINNET_ADDR);
 
-  // Reject bc1... mainnet btc_address on signet (MAINNET_DISABLED)
+  // Reject bc1... mainnet btc_address on signet (WRONG_NETWORK_ADDRESS)
   assert.equal(
     obView.parseMakerQuotesJson(JSON.stringify(makeMakerQuotesDoc({ quotes: [{ ...btcQuoteBase, btc_address: BTC_MAINNET_ADDR }] }))).code,
-    "MAINNET_DISABLED",
+    "WRONG_NETWORK_ADDRESS",
   );
   // Reject wrong network bcrt1... on signet
   assert.equal(
@@ -1613,8 +1615,8 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
     "OVER_CAP",
   );
 
-  // buildOrderbookView fail-closed filters any injected btc/mainnet orders and suppresses spread/totals
-  const forgedMainnetSnap = {
+  // buildOrderbookView renders valid btc/mainnet orders in v0.6.0
+  const mainSnap = {
     chain: "btc",
     network: "mainnet",
     asset: "BTC",
@@ -1644,16 +1646,13 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
     totalAskNoidMicro: 0n,
     midPriceScaled: 10_000n,
     spreadBps: 0,
-    crossed: true,
+    crossed: false,
   };
-  const mainView = obView.buildOrderbookView(forgedMainnetSnap, { now: NOW });
-  assert.equal(mainView.sides.bids.length, 0);
-  assert.equal(mainView.totals.bid_noid_micro, "0");
-  assert.equal(mainView.mid_price_scaled, null);
-  assert.equal(mainView.crossed, false);
-  assert.ok(mainView.warnings.some((w) => /Bitcoin Mainnet.*disabled/i.test(w)));
+  const mainView = obView.buildOrderbookView(mainSnap, { now: NOW });
+  assert.equal(mainView.sides.bids.length, 1);
+  assert.equal(mainView.totals.bid_noid_micro, "10000000");
 
-  // normalizeMakerSnapshot drops btc/mainnet quotes, bad btc_pubkey/btc_address, and btc fields on non-btc!
+  // normalizeMakerSnapshot keeps valid btc/signet & btc/mainnet quotes, drops mismatched bc1 on signet, bad btc_pubkey, and btc fields on non-btc!
   const mixedNorm = obRoutes.normalizeMakerSnapshot(
     {
       version: 1,
@@ -1665,7 +1664,7 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
       withdraw_quote_ids: [],
       quotes: [
         btcQuoteBase,
-        { ...btcQuoteBase, quote_id: "q-bad-main", network: "mainnet", btc_address: undefined },
+        { ...btcQuoteBase, quote_id: "q-ok-main", network: "mainnet", btc_address: BTC_MAINNET_ADDR },
         { ...btcQuoteBase, quote_id: "q-bad-bc1", btc_address: BTC_MAINNET_ADDR },
         { ...btcQuoteBase, quote_id: "q-bad-pk", btc_pubkey: BTC_OFF_CURVE },
         { ...makeMakerQuotesDoc().quotes[0], quote_id: "q-bad-eth-btc", btc_pubkey: BTC_PUB_G },
@@ -1675,12 +1674,12 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
   );
   assert.deepEqual(
     mixedNorm.quotes.map((q) => q.quote_id),
-    ["q-btc-buy-0"],
+    ["q-btc-buy-0", "q-ok-main"],
   );
   assert.equal(mixedNorm.quotes[0].btc_pubkey, BTC_PUB_G);
   assert.equal(mixedNorm.quotes[0].btc_address, BTC_SIGNET_ADDR);
 
-  // Route-level fail-closed checks on GET /api/orderbook/snapshot and POST /api/orderbook/{preview,post}
+  // Route-level checks on GET /api/orderbook/snapshot and POST /api/orderbook/preview for btc/mainnet
   const routes = obRoutes.createOrderbookRoutes({ now: () => NOW, minPowBits: 4, powBits: 4 });
   for (const qs of [
     "chain=btc&network=mainnet&asset=BTC",
@@ -1688,8 +1687,8 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
     "network=mainnet&asset=BTC",
   ]) {
     const r = await routes.handleGet("/api/orderbook/snapshot", new URLSearchParams(qs));
-    assert.equal(r.status, 409, qs);
-    assert.equal(r.body.code, "MAINNET_DISABLED", qs);
+    assert.equal(r.status, 200, qs);
+    assert.equal(r.body.ok, true, qs);
   }
   for (const qs of [
     "chain=btc&network=signet&asset=ETH",
@@ -1718,8 +1717,9 @@ test("12. [Step 4B] Bitcoin (btc/signet & btc/regtest) 8-dec view DTO, maker quo
     maker_noid: BOB_NOID,
     maker_quote_addr: BTC_PUB_G,
   });
-  assert.equal(pvMain.status, 409);
-  assert.equal(pvMain.body.code, "MAINNET_DISABLED");
+  assert.equal(pvMain.status, 200);
+  assert.equal(pvMain.body.ok, true);
+  assert.equal(pvMain.body.preview.network, "mainnet");
 });
 
 // ------------------------------------------------------------------ 13. Step 4B: Real `swap-cli maker tick --quotes-out` BTC Snapshot -> orderbook-view -> HTTP /api/orderbook/snapshot
@@ -1992,10 +1992,11 @@ test("13. [Step 4B] Real swap-cli maker tick --quotes-out BTC Signet JSON ingest
     assert.equal(snap.body.maker.quotes[0].btc_pubkey, BTC_PUB_G);
     assert.equal(snap.body.maker.quotes[0].btc_address, BTC_SIGNET_ADDR);
 
-    // btc/mainnet MUST return 409 MAINNET_DISABLED over HTTP!
+    // btc/mainnet returns 200 OK over HTTP in v0.6.0
     const mainSnap = await api("GET", "/api/orderbook/snapshot?chain=btc&network=mainnet&asset=BTC");
-    assert.equal(mainSnap.status, 409);
-    assert.equal(mainSnap.body.code, "MAINNET_DISABLED");
+    assert.equal(mainSnap.status, 200);
+    assert.equal(mainSnap.body.ok, true);
+    assert.equal(mainSnap.body.view.pair.network, "mainnet");
   } finally {
     await env.cleanup();
     fs.rmSync(workDir, { recursive: true, force: true });

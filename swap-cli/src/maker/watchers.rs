@@ -15,7 +15,7 @@
 //!   `PINNED_ETH_MAINNET_ERC20_HTLC_ADDR` + `HTLC_POSEIDON_ERC20_CODE_HASH` for `v0.3.0` ERC-20
 //!   `USDT`/`USDC`; ETH Sepolia defaults to `DEFAULT_ETH_SEPOLIA_HTLC_ADDR` and
 //!   `DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR`; SOL BPF Loader Upgradeable immutability +
-//!   `SOL_MAINNET.pinned_program_id`; BTC fail-closed `BTC_MAINNET_ENABLED = false` and `/signet/` URL guard).
+//!   `SOL_MAINNET.pinned_program_id`; BTC `BTC_MAINNET_ENABLED` gate, `/signet/` Signet URL guard, and mainnet non-mainnet path refusal).
 //!
 //! Every emitted issue string is scrubbed against `raw_urls` via [`scrub_sensitive_urls`] so
 //! RPC/explorer paths, API keys, and query parameters never leak into stdout, stderr, or persisted state.
@@ -1098,6 +1098,8 @@ pub fn validate_btc_esplora_url_basic(label: &str, raw: &str) -> Result<String, 
 /// - Enforces [`validate_btc_esplora_url_basic`] (HTTPS-only non-loopback, no credentials/queries/fragments/traversal).
 /// - On `BtcSignet`, requires an exact `/signet/` (or trailing `/signet`) path segment so mainnet/testnet
 ///   explorers are strictly refused.
+/// - On `BtcMainnet`, refuses any path segment matching `signet`, `testnet`, `testnet3`, `testnet4`, `regtest`,
+///   `liquid`, or `liquidtestnet` (case-insensitive), matching `btc/src/esplora.js`.
 pub fn validate_btc_esplora_url(chain: MakerChain, label: &str, raw: &str) -> Result<String, String> {
     let redacted = redact_url(raw.trim());
     let Some(btc_profile) = chain.btc_profile() else {
@@ -1120,6 +1122,18 @@ pub fn validate_btc_esplora_url(chain: MakerChain, label: &str, raw: &str) -> Re
     if chain == MakerChain::BtcSignet && !segments.contains(&"signet") {
         return Err(format!(
             "{redacted}: {label} is not a Signet Esplora endpoint (URL path must contain \"/signet/\"; mainnet/testnet explorers are refused)"
+        ));
+    }
+    if chain == MakerChain::BtcMainnet
+        && segments.iter().any(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "signet" | "testnet" | "testnet3" | "testnet4" | "regtest" | "liquid" | "liquidtestnet"
+            )
+        })
+    {
+        return Err(format!(
+            "{redacted}: {label} is not a Mainnet Esplora endpoint (URL path names signet/testnet/testnet3/testnet4/regtest/liquid/liquidtestnet; refusing)"
         ));
     }
     Ok(normalized)
@@ -1175,8 +1189,8 @@ fn poll_btc_explorer(
 /// fail-closed [`ChainHealth`] attestation.
 ///
 /// Enforces:
-/// - `BTC_MAINNET_ENABLED` fail-closed guard on `btc-mainnet`,
-/// - Exact block-0 genesis hash verification (`BTC_SIGNET_GENESIS` on `btc-signet`),
+/// - `BTC_MAINNET_ENABLED` activation guard on `btc-mainnet`,
+/// - Exact block-0 genesis hash verification (`BTC_MAINNET_GENESIS` on `btc-mainnet`, `BTC_SIGNET_GENESIS` on `btc-signet`),
 /// - Dual-explorer requirement whenever `require_dual || chain.is_mainnet()` (and always fails
 ///   closed if a configured second explorer returns an error),
 /// - Tip height skew `<= gates.max_tip_skew` (`2` blocks),
@@ -1525,14 +1539,53 @@ mod tests {
         .unwrap_err();
         assert!(query.contains("query") && !query.contains("LEAKME88"), "{query}");
 
-        // btc-mainnet always fails closed while BTC_MAINNET_ENABLED = false
-        let main_err = validate_btc_esplora_url(
+        // btc-mainnet accepts canonical mainnet Esplora bases and refuses non-mainnet path segments
+        assert_eq!(
+            validate_btc_esplora_url(
+                MakerChain::BtcMainnet,
+                "--btc-api",
+                "https://mempool.space/api/",
+            )
+            .unwrap(),
+            "https://mempool.space/api"
+        );
+        assert_eq!(
+            validate_btc_esplora_url(
+                MakerChain::BtcMainnet,
+                "--btc-api-2",
+                "https://blockstream.info/api",
+            )
+            .unwrap(),
+            "https://blockstream.info/api"
+        );
+        for bad_mainnet in [
+            "https://mempool.space/signet/api",
+            "https://mempool.space/SIGNET/api",
+            "https://mempool.space/testnet/api",
+            "https://mempool.space/testnet3/api",
+            "https://mempool.space/Testnet3/api",
+            "https://mempool.space/testnet4/api",
+            "https://mempool.space/regtest/api",
+            "https://blockstream.info/liquid/api",
+            "https://blockstream.info/liquidtestnet/api",
+            "https://blockstream.info/LiquidTestnet/api",
+            "https://example.org/api/Liquid",
+        ] {
+            let err = validate_btc_esplora_url(MakerChain::BtcMainnet, "--btc-api", bad_mainnet)
+                .unwrap_err();
+            assert!(
+                err.contains("not a Mainnet Esplora endpoint"),
+                "{bad_mainnet}: {err}"
+            );
+        }
+        // Mainnet still enforces HTTPS-only non-loopback
+        let plain_main = validate_btc_esplora_url(
             MakerChain::BtcMainnet,
             "--btc-api",
-            "https://mempool.space/api",
+            "http://mempool.space/api",
         )
         .unwrap_err();
-        assert!(main_err.contains("FAIL-CLOSED"), "{main_err}");
+        assert!(plain_main.contains("https://"), "{plain_main}");
     }
 
     #[test]
@@ -1673,8 +1726,8 @@ mod tests {
         let joined = ch_sec_err.issues.join(" ");
         assert!(!joined.contains("SECRET55") && !joined.contains("MY_KEY_123456"), "{joined}");
 
-        // 9. btc-mainnet ALWAYS fails closed in poll_btc_chain_health!
-        let ch_main = poll_btc_chain_health(
+        // 9. btc-mainnet (v0.6.0): refuses signet genesis, accepts dual healthy mainnet explorers, and refuses single-node mainnet!
+        let ch_main_wrong_gen = poll_btc_chain_health(
             MakerChain::BtcMainnet,
             &e1,
             Some(&e2),
@@ -1682,9 +1735,36 @@ mod tests {
             true,
             &[],
         );
-        assert!(!ch_main.dual_rpc_ok);
-        assert!(!ch_main.program_immutable_ok);
-        assert!(ch_main.issues.iter().any(|i| i.contains("FAIL-CLOSED")));
+        assert!(!ch_main_wrong_gen.dual_rpc_ok);
+        assert!(!ch_main_wrong_gen.program_immutable_ok);
+        assert!(ch_main_wrong_gen.issues.iter().any(|i| i.contains("genesis hash")));
+
+        let mut m1 = e1.clone();
+        m1.genesis = BTC_MAINNET_GENESIS.to_string();
+        let mut m2 = e2.clone();
+        m2.genesis = BTC_MAINNET_GENESIS.to_string();
+        let ch_main_ok = poll_btc_chain_health(
+            MakerChain::BtcMainnet,
+            &m1,
+            Some(&m2),
+            NOW,
+            true,
+            &[],
+        );
+        assert!(ch_main_ok.dual_rpc_ok, "{:?}", ch_main_ok.issues);
+        assert!(ch_main_ok.program_immutable_ok, "{:?}", ch_main_ok.issues);
+        assert!(ch_main_ok.issues.is_empty(), "{:?}", ch_main_ok.issues);
+
+        let ch_main_single = poll_btc_chain_health(
+            MakerChain::BtcMainnet,
+            &m1,
+            None,
+            NOW,
+            false,
+            &[],
+        );
+        assert!(!ch_main_single.dual_rpc_ok);
+        assert!(!ch_main_single.program_immutable_ok);
     }
 
     #[test]

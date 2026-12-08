@@ -5,11 +5,14 @@
 (() => {
   "use strict";
 
-  const DEFAULT_PRIMARY_EXPLORER = "https://mempool.space/signet/api";
-  const DEFAULT_FALLBACK_EXPLORER = "https://blockstream.info/signet/api";
-  const DEFAULT_MAX_FEE_RATE = "50";
+  const SIGNET_PRIMARY_EXPLORER = "https://mempool.space/signet/api";
+  const SIGNET_FALLBACK_EXPLORER = "https://blockstream.info/signet/api";
+  const MAINNET_PRIMARY_EXPLORER = "https://mempool.space/api";
+  const MAINNET_FALLBACK_EXPLORER = "https://blockstream.info/api";
+  const SIGNET_DEFAULT_MAX_FEE_RATE = "50";
+  const MAINNET_DEFAULT_MAX_FEE_RATE = "200";
   const PINNED_EQUIV_IMAGE_ID = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
-  const DEFAULT_PROFILES = ["btc-signet", "btc-regtest", "btc-mainnet"];
+  const DEFAULT_PROFILES = ["btc-mainnet", "btc-signet", "btc-regtest"];
   const HTLC_ACTIONS = [
     { id: "lock", label: "Lock BTC (Bob)", expectedKey: "lock" },
     { id: "claim", label: "Claim BTC (Alice reveal)", expectedKey: "claim" },
@@ -19,6 +22,20 @@
 
   let H = {};
   let rootEl = null;
+
+  const release = () =>
+    (typeof window !== "undefined" && window.NoidRelease) ||
+    (typeof globalThis !== "undefined" && globalThis.NoidRelease) ||
+    {};
+  const btcUiEnabled = () => release().BTC_UI_ENABLED === true;
+  const startOnMainnet = () => release().BTC_START_ON_MAINNET === true;
+  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true;
+  const profilesShown = () =>
+    testNetworksHidden()
+      ? DEFAULT_PROFILES.filter((p) => p === "btc-mainnet" || p === ui.config.profile)
+      : DEFAULT_PROFILES;
+
+  const initMainnet = startOnMainnet();
 
   const ui = {
     open: false,
@@ -33,17 +50,17 @@
     lastKeygen: null, // { keyFile, pubkey, address, network }
     lastCreatedBundle: null, // { swapId, bundleFile, bundleJson }
     notice: null, // { kind: "ok"|"warn"|"danger", text: string }
-    log: { kind: "", text: "Ready. Open a Bitcoin swap, check Signet tip, or paste a no1dinv1:... v4 code." },
+    log: { kind: "", text: "Ready. Open a Bitcoin swap, check Bitcoin tip, or paste a no1dinv1:... v4 code." },
     config: {
-      profile: "btc-signet",
-      apiUrl: DEFAULT_PRIMARY_EXPLORER,
-      apiFallbackUrl: DEFAULT_FALLBACK_EXPLORER,
+      profile: initMainnet ? "btc-mainnet" : "btc-signet",
+      apiUrl: initMainnet ? MAINNET_PRIMARY_EXPLORER : SIGNET_PRIMARY_EXPLORER,
+      apiFallbackUrl: initMainnet ? MAINNET_FALLBACK_EXPLORER : SIGNET_FALLBACK_EXPLORER,
       requireDual: true,
-      maxFeeRate: DEFAULT_MAX_FEE_RATE,
+      maxFeeRate: initMainnet ? MAINNET_DEFAULT_MAX_FEE_RATE : SIGNET_DEFAULT_MAX_FEE_RATE,
       noidRpc: "",
       noidRpc2: "",
       btcRpc: "",
-      allowSingleNode: true,
+      allowSingleNode: !initMainnet,
       allowPlainHttp: false,
     },
     keygenForm: {
@@ -81,7 +98,7 @@
       btcTo: "",
       noidTo: "",
       feeRate: "",
-      maxFeeRate: DEFAULT_MAX_FEE_RATE,
+      maxFeeRate: initMainnet ? MAINNET_DEFAULT_MAX_FEE_RATE : SIGNET_DEFAULT_MAX_FEE_RATE,
       lockOutpoint: "",
       replace: false,
       replaceTxid: "",
@@ -209,16 +226,26 @@
 
   function applyProfileChange(nextProfile) {
     ui.config.profile = nextProfile;
-    if (nextProfile === "btc-signet") {
-      if (!ui.config.apiUrl.trim()) ui.config.apiUrl = DEFAULT_PRIMARY_EXPLORER;
-      if (!ui.config.apiFallbackUrl.trim()) ui.config.apiFallbackUrl = DEFAULT_FALLBACK_EXPLORER;
-      ui.config.requireDual = true;
-    } else if (nextProfile === "btc-regtest") {
-      ui.config.requireDual = false;
-    } else if (nextProfile === "btc-mainnet") {
+    const curApi = ui.config.apiUrl.trim();
+    const curFallback = ui.config.apiFallbackUrl.trim();
+    const curMaxFee = ui.config.maxFeeRate.trim();
+    const curOpMaxFee = ui.opForm.maxFeeRate.trim();
+    if (nextProfile === "btc-mainnet") {
+      if (!curApi || curApi === SIGNET_PRIMARY_EXPLORER) ui.config.apiUrl = MAINNET_PRIMARY_EXPLORER;
+      if (!curFallback || curFallback === SIGNET_FALLBACK_EXPLORER) ui.config.apiFallbackUrl = MAINNET_FALLBACK_EXPLORER;
+      if (!curMaxFee || curMaxFee === SIGNET_DEFAULT_MAX_FEE_RATE) ui.config.maxFeeRate = MAINNET_DEFAULT_MAX_FEE_RATE;
+      if (!curOpMaxFee || curOpMaxFee === SIGNET_DEFAULT_MAX_FEE_RATE) ui.opForm.maxFeeRate = MAINNET_DEFAULT_MAX_FEE_RATE;
       ui.config.requireDual = true;
       ui.config.allowSingleNode = false;
       ui.config.allowPlainHttp = false;
+    } else if (nextProfile === "btc-signet") {
+      if (!curApi || curApi === MAINNET_PRIMARY_EXPLORER) ui.config.apiUrl = SIGNET_PRIMARY_EXPLORER;
+      if (!curFallback || curFallback === MAINNET_FALLBACK_EXPLORER) ui.config.apiFallbackUrl = SIGNET_FALLBACK_EXPLORER;
+      if (!curMaxFee || curMaxFee === MAINNET_DEFAULT_MAX_FEE_RATE) ui.config.maxFeeRate = SIGNET_DEFAULT_MAX_FEE_RATE;
+      if (!curOpMaxFee || curOpMaxFee === MAINNET_DEFAULT_MAX_FEE_RATE) ui.opForm.maxFeeRate = SIGNET_DEFAULT_MAX_FEE_RATE;
+      ui.config.requireDual = true;
+    } else if (nextProfile === "btc-regtest") {
+      ui.config.requireDual = false;
     }
   }
 
@@ -382,11 +409,14 @@
       ui.loadedOnce = true;
       ui.swaps = Array.isArray(cap.swaps) ? cap.swaps : [];
 
-      if (cap.defaultPrimaryExplorer && !ui.config.apiUrl) {
-        ui.config.apiUrl = cap.defaultPrimaryExplorer;
+      const isMainnetProf = ui.config.profile === "btc-mainnet";
+      const defPrimary = isMainnetProf ? cap.mainnetPrimaryExplorer || MAINNET_PRIMARY_EXPLORER : cap.defaultPrimaryExplorer || SIGNET_PRIMARY_EXPLORER;
+      const defFallback = isMainnetProf ? cap.mainnetFallbackExplorer || MAINNET_FALLBACK_EXPLORER : cap.defaultFallbackExplorer || SIGNET_FALLBACK_EXPLORER;
+      if (defPrimary && !ui.config.apiUrl) {
+        ui.config.apiUrl = defPrimary;
       }
-      if (cap.defaultFallbackExplorer && ui.config.apiFallbackUrl === undefined) {
-        ui.config.apiFallbackUrl = cap.defaultFallbackExplorer;
+      if (defFallback && ui.config.apiFallbackUrl === undefined) {
+        ui.config.apiFallbackUrl = defFallback;
       }
 
       if (ui.selectedSwapId) {
@@ -433,22 +463,35 @@
     }
   }
 
-  function explorerFields() {
+  function explorerFields(profileOverride) {
+    const prof = profileOverride || ui.config.profile;
     const primary = ui.config.apiUrl.trim();
     const fallback = ui.config.apiFallbackUrl.trim();
     return {
       apiUrl: primary || undefined,
       apiFallbackUrl: fallback ? fallback : null,
-      requireDual: ui.config.profile === "btc-signet" ? Boolean(ui.config.requireDual) : false,
+      requireDual:
+        prof === "btc-mainnet"
+          ? true
+          : prof === "btc-signet"
+            ? Boolean(ui.config.requireDual)
+            : false,
     };
+  }
+
+  function profileNetworkLabel(profile) {
+    if (profile === "btc-mainnet") return "Mainnet";
+    if (profile === "btc-regtest") return "Regtest";
+    return "Signet";
   }
 
   async function onCheckTip() {
     if (isMainnetBlocked()) {
-      setNotice("danger", "Mainnet is fail-closed: Signet tip check is disabled on btc-mainnet.");
+      setNotice("danger", "Mainnet is fail-closed: tip check is disabled on btc-mainnet.");
       render();
       return;
     }
+    const netLabel = profileNetworkLabel(ui.config.profile);
     await runBusy(async () => {
       const res = await apiJson("POST", "/api/btc/tip", {
         profile: ui.config.profile,
@@ -456,7 +499,7 @@
       });
       ui.lastTip = (res && res.tip) || res;
       const tipHeight = ui.lastTip && ui.lastTip.tipHeight !== undefined ? ui.lastTip.tipHeight : null;
-      setNotice("ok", tipHeight !== null ? `Signet tip verified at height ${tipHeight}.` : "Signet tip verified.");
+      setNotice("ok", tipHeight !== null ? `${netLabel} tip verified at height ${tipHeight}.` : `${netLabel} tip verified.`);
       setLog("ok", res);
     });
   }
@@ -473,6 +516,7 @@
       render();
       return;
     }
+    const netLabel = profileNetworkLabel(ui.config.profile);
     await runBusy(async () => {
       const res = await apiJson("POST", "/api/btc/keygen", {
         profile: ui.config.profile,
@@ -496,7 +540,7 @@
       if (res.address && !ui.opForm.btcTo.trim()) {
         ui.opForm.btcTo = res.address;
       }
-      setNotice("ok", `Generated 0600 Signet signer file ${res.keyFile} and filled pubkey (WIF stays on disk only).`);
+      setNotice("ok", `Generated 0600 ${netLabel} signer file ${res.keyFile} and filled pubkey (WIF stays on disk only).`);
       setLog("ok", res);
     });
   }
@@ -759,7 +803,7 @@
     await runBusy(async () => {
       const body = {
         id: swap.id,
-        ...explorerFields(),
+        ...explorerFields(swap.profile),
         lock: ui.opForm.lockOutpoint.trim() || undefined,
       };
       const res = await apiJson("POST", "/api/btc/swaps/status", body);
@@ -829,7 +873,8 @@
         return;
       }
       if ((backendAction === "claim" || backendAction === "refund") && !ui.opForm.btcTo.trim()) {
-        setNotice("warn", `Enter a Signet tb1... payout address (--to) for ${actionLabel}.`);
+        const prefixHint = swap.profile === "btc-mainnet" ? "Mainnet bc1..." : "Signet tb1...";
+        setNotice("warn", `Enter a ${prefixHint} payout address (--to) for ${actionLabel}.`);
         render();
         return;
       }
@@ -863,7 +908,7 @@
           body.to = ui.opForm.btcTo.trim();
           if (ui.opForm.lockOutpoint.trim()) body.lock = ui.opForm.lockOutpoint.trim();
         }
-        Object.assign(body, explorerFields());
+        Object.assign(body, explorerFields(swap.profile));
         if (ui.opForm.feeRate.trim()) body.feeRate = ui.opForm.feeRate.trim();
         const effectiveMaxFee = ui.opForm.maxFeeRate.trim() || ui.config.maxFeeRate.trim();
         if (effectiveMaxFee) body.maxFeeRate = effectiveMaxFee;
@@ -894,7 +939,7 @@
           makeEl("div", { class: "btc-banner-title", text: "MAINNET FAIL-CLOSED: LIVE BITCOIN MAINNET SWAPS BLOCKED" }),
           makeEl("div", {
             class: "btc-banner-body",
-            text: "BTC_MAINNET_ENABLED is false: btc-mainnet refuses fail-closed until equiv/zkvm is upgraded past GHSA-g6qg-9j8p-7j87 and live regtest/signet verification completes. Mainnet invitations, keygen, tip checks, swap creation, tick, status, and broadcasts are blocked.",
+            text: "BTC_MAINNET_ENABLED is false on this server: btc-mainnet refuses fail-closed. Mainnet invitations, keygen, tip checks, swap creation, tick, status, and broadcasts are blocked.",
           })
         )
       );
@@ -947,6 +992,11 @@
 
   function renderConfigCard() {
     const mainnetSelected = ui.config.profile === "btc-mainnet";
+    const netLabel = profileNetworkLabel(ui.config.profile);
+    const primaryPh = mainnetSelected ? MAINNET_PRIMARY_EXPLORER : SIGNET_PRIMARY_EXPLORER;
+    const fallbackPh = mainnetSelected ? MAINNET_FALLBACK_EXPLORER : SIGNET_FALLBACK_EXPLORER;
+    const feePh = mainnetSelected ? MAINNET_DEFAULT_MAX_FEE_RATE : SIGNET_DEFAULT_MAX_FEE_RATE;
+    const backendMainnetBlocked = Boolean(ui.capabilities && ui.capabilities.mainnetBlocked === true);
     const profileSel = makeEl(
       "select",
       {
@@ -958,13 +1008,15 @@
           render();
         },
       },
-      ...DEFAULT_PROFILES.map((p) => {
+      ...profilesShown().map((p) => {
         const label =
           p === "btc-signet"
             ? "Signet (btc-signet)"
             : p === "btc-regtest"
               ? "Regtest (btc-regtest)"
-              : "Mainnet (btc-mainnet — fail-closed)";
+              : backendMainnetBlocked
+                ? "Mainnet (btc-mainnet — fail-closed)"
+                : "Mainnet (btc-mainnet)";
         return makeEl("option", { value: p, selected: ui.config.profile === p ? true : null, text: label });
       })
     );
@@ -976,7 +1028,7 @@
       type: "text",
       name: "btc_api_url",
       value: ui.config.apiUrl,
-      placeholder: DEFAULT_PRIMARY_EXPLORER,
+      placeholder: primaryPh,
       oninput: (ev) => {
         ui.config.apiUrl = ev.target.value;
       },
@@ -989,7 +1041,7 @@
       type: "text",
       name: "btc_api_fallback_url",
       value: ui.config.apiFallbackUrl,
-      placeholder: DEFAULT_FALLBACK_EXPLORER,
+      placeholder: fallbackPh,
       oninput: (ev) => {
         ui.config.apiFallbackUrl = ev.target.value;
       },
@@ -1002,7 +1054,7 @@
       type: "text",
       name: "btc_max_fee_rate",
       value: ui.config.maxFeeRate,
-      placeholder: "50",
+      placeholder: feePh,
       oninput: (ev) => {
         ui.config.maxFeeRate = ev.target.value;
         ui.opForm.maxFeeRate = ev.target.value;
@@ -1088,7 +1140,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onCheckTip(),
-      text: "Check Signet Tip",
+      text: `Check ${netLabel} Tip`,
     });
 
     const wifFileInput = makeEl("input", {
@@ -1110,14 +1162,15 @@
       class: "btn ghost sm",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onGenerateWif(),
-      text: "Generate Signet WIF File",
+      text: `Generate ${netLabel} WIF File`,
     });
 
+    const keygenNetLabel = ui.lastKeygen ? profileNetworkLabel(ui.lastKeygen.network === "mainnet" ? "btc-mainnet" : ui.lastKeygen.network === "regtest" ? "btc-regtest" : "btc-signet") : netLabel;
     const keygenSummary = ui.lastKeygen
       ? makeEl(
           "div",
           { id: "btc-keygen-result", class: "btc-code-box" },
-          makeEl("div", { class: "btc-kv-k", text: `Created 0600 Signet signer file: ${ui.lastKeygen.keyFile} (WIF stays on disk only)` }),
+          makeEl("div", { class: "btc-kv-k", text: `Created 0600 ${keygenNetLabel} signer file: ${ui.lastKeygen.keyFile} (WIF stays on disk only)` }),
           makeEl("div", { class: "btc-code-text", text: `Pubkey: ${ui.lastKeygen.pubkey} | Address: ${ui.lastKeygen.address}` })
         )
       : null;
@@ -1128,21 +1181,26 @@
       makeEl(
         "div",
         { class: "btc-card-head" },
-        makeEl("h3", { text: "Profile, Dual-Explorer Verification & Signet WIF" }),
+        makeEl("h3", { text: `Profile, Dual-Explorer Verification & ${netLabel} WIF` }),
         tipBtn
       ),
       makeEl(
         "div",
         { class: "btc-form-grid" },
         makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-profile-select", text: "Bitcoin Profile" }), profileSel),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-url", text: "Primary Signet Explorer (apiUrl)" }), apiUrlInput),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-fallback-url", text: "Fallback Signet Explorer (apiFallbackUrl)" }), apiFallbackInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-url", text: `Primary ${netLabel} Explorer (apiUrl)` }), apiUrlInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-fallback-url", text: `Fallback ${netLabel} Explorer (apiFallbackUrl)` }), apiFallbackInput),
         makeEl(
           "div",
           { class: "btc-field" },
           makeEl("label", { for: "btc-max-fee-rate", text: "Max Fee Rate (--max-fee-rate sat/vB)" }),
           maxFeeInput,
-          makeEl("span", { class: "btc-hint", text: "Default 50 sat/vB. Set --max-fee-rate 5 if Blockstream Signet fee estimates spike." })
+          makeEl("span", {
+            class: "btc-hint",
+            text: mainnetSelected
+              ? "Default 200 sat/vB on Mainnet (50 sat/vB on Signet)."
+              : "Default 50 sat/vB on Signet (200 sat/vB on Mainnet). Lower if testnet fee estimates spike.",
+          })
         ),
         makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-noid-rpc", text: "Parano1d (NOID) Primary RPC" }), noidRpcInput),
         makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-noid-rpc-secondary", text: "Parano1d Secondary RPC" }), noidRpc2Input),
@@ -1151,14 +1209,14 @@
       makeEl(
         "div",
         { class: "btc-check-row" },
-        makeEl("label", { class: "btc-check" }, requireDualChk, "Signet: --require-dual (2 independent explorers)"),
+        makeEl("label", { class: "btc-check" }, requireDualChk, "Mainnet/Signet: --require-dual (2 independent explorers; mandatory on Mainnet)"),
         makeEl("label", { class: "btc-check" }, singleNodeChk, "Signet/Regtest: --single-node-ok (disabled on Mainnet)"),
         makeEl("label", { class: "btc-check" }, plainHttpChk, "Signet/Regtest: --allow-plain-http (non-loopback HTTP RPC)")
       ),
       makeEl(
         "div",
         { class: "btc-keygen-row" },
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-wif-name", text: "New 0600 Signet .wif Signer Filename (inside btcDir)" }), wifFileInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-wif-name", text: `New 0600 ${netLabel} .wif Signer Filename (inside btcDir)` }), wifFileInput),
         keygenBtn
       ),
       keygenSummary
@@ -1314,7 +1372,7 @@
       makeEl(
         "div",
         { class: "btc-form-grid" },
-        mkField("btc-create-id", "btc_swap_id", "Swap ID", "signet-btc-1", "id"),
+        mkField("btc-create-id", "btc_swap_id", "Swap ID", ui.config.profile === "btc-mainnet" ? "mainnet-btc-1" : "signet-btc-1", "id"),
         makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-create-role", text: "Role" }), roleSel),
         mkField("btc-create-noid-amt", "btc_noid_amount", "NOID amount", "10", "noidAmount"),
         mkField("btc-create-btc-amt", "btc_btc_amount", "BTC amount", "0.001", "btcAmount"),
@@ -1673,13 +1731,14 @@
     });
     signerInp.value = ui.opForm.signerFile;
 
+    const swapIsMainnet = swap.profile === "btc-mainnet";
     const btcToInp = makeEl("input", {
       id: "btc-op-btc-to",
       class: "btc-input",
       type: "text",
       name: "btc_payout_to",
       value: ui.opForm.btcTo,
-      placeholder: "tb1... Signet payout address",
+      placeholder: swapIsMainnet ? "bc1... Mainnet payout address" : "tb1... Signet payout address",
       oninput: (ev) => {
         ui.opForm.btcTo = ev.target.value;
       },
@@ -1718,7 +1777,7 @@
       type: "text",
       name: "btc_op_max_fee_rate",
       value: ui.opForm.maxFeeRate,
-      placeholder: "50 (use 5 if Signet spikes)",
+      placeholder: swapIsMainnet ? "200 (sat/vB)" : "50 (sat/vB)",
       oninput: (ev) => {
         ui.opForm.maxFeeRate = ev.target.value;
       },
@@ -1873,7 +1932,7 @@
           ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-signer-file", text: "Signer .wif Filename (inside btcDir)" }), signerInp)
           : null,
         needsBtcTo
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-btc-to", text: "Signet BTC Payout Address (tb1...)" }), btcToInp)
+          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-btc-to", text: swapIsMainnet ? "Mainnet BTC Payout Address (bc1...)" : "Signet BTC Payout Address (tb1...)" }), btcToInp)
           : null,
         isClaimNoid
           ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-noid-to", text: "Parano1d NOID Payout Address Override (optional o1...)" }), noidToInp)
@@ -1958,7 +2017,7 @@
         makeEl("h2", { class: "btc-title" }, "Bitcoin Atomic Swaps ", makeEl("span", { class: "btc-pill asset-btc", text: "P2WSH HTLC" })),
         makeEl("p", {
           class: "btc-subtitle",
-          text: "Bridge-free NOID <-> BTC P2WSH HTLC atomic swaps with RISC Zero SHA-256 <-> Poseidon2b equivalence proof verification. Mainnet remains fail-closed.",
+          text: "Bridge-free NOID <-> BTC P2WSH HTLC atomic swaps with RISC Zero SHA-256 <-> Poseidon2b equivalence proof verification.",
         })
       ),
       makeEl("div", { class: "btc-head-tools" }, passPill, refreshBtn, closeBtn)
@@ -1974,11 +2033,6 @@
     const shell = makeEl("div", { class: "btc-shell" }, head, renderBanners(), bodyGrid);
     rootEl.textContent = "";
     rootEl.appendChild(shell);
-  }
-
-  function btcUiEnabled() {
-    // Release scope (release-scope.js): v0.4.0 hides Bitcoin. Missing flag = hidden (fail-closed).
-    return Boolean(window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true);
   }
 
   function hideBtcSurface() {
@@ -2001,6 +2055,9 @@
       hideBtcSurface();
       return;
     }
+    if (!ui.loadedOnce) {
+      applyProfileChange(startOnMainnet() ? "btc-mainnet" : "btc-signet");
+    }
     const btn = byId("btc-toggle");
     if (btn && !btn.dataset.btcWired) {
       btn.dataset.btcWired = "1";
@@ -2015,6 +2072,34 @@
     render();
     if (!ui.loadedOnce && !ui.loading) {
       await refresh();
+    }
+    return getState();
+  }
+
+  async function openSwap(id) {
+    if (!btcUiEnabled()) return getState();
+    const targetId = typeof id === "string" ? id.trim() : "";
+    ui.open = true;
+    if (targetId) {
+      ui.selectedSwapId = targetId;
+      const existing = ui.swaps.find((s) => s && s.id === targetId && !s.error);
+      if (existing) {
+        ui.selectedSwap = existing;
+        syncReplaceTxidForSwap(existing, true);
+      }
+    }
+    render();
+    if (!ui.loadedOnce && !ui.loading) {
+      await refresh();
+    }
+    if (targetId) {
+      ui.selectedSwapId = targetId;
+      try {
+        await loadSwapDetail(targetId);
+      } catch {
+        // Ignore detail fetch error; fallback to list entry if present.
+      }
+      render();
     }
     return getState();
   }
@@ -2086,6 +2171,7 @@
     init,
     toggle,
     open,
+    openSwap,
     close,
     openWithInvite,
     refresh,

@@ -1,10 +1,10 @@
 'use strict';
 /*
- * Minimal Esplora-style REST client for Bitcoin SIGNET, with a fallback host.
+ * Minimal Esplora-style REST client for Bitcoin (SIGNET default, MAINNET via `network: 'mainnet'`), with a fallback host.
  * No local node: everything goes through a public block explorer API.
  *
- *   primary   https://mempool.space/signet/api
- *   fallback  https://blockstream.info/signet/api
+ *   signet    primary https://mempool.space/signet/api  fallback https://blockstream.info/signet/api
+ *   mainnet   primary https://mempool.space/api         fallback https://blockstream.info/api
  *
  * Endpoints used (both hosts speak the same Esplora dialect for all of them):
  *   GET  /blocks/tip/height            -> "329433"                       (text)
@@ -21,10 +21,10 @@
  *
  * CHAIN GUARD: on signet (the default) every base URL must contain "/signet/". A mainnet base
  * (https://mempool.space/api, https://blockstream.info/api) or any other network is refused at construction
- * time. Mainnet is FAIL-CLOSED: createClient({ network: 'mainnet' }) throws MAINNET_DISABLED while
- * BTC_MAINNET_ENABLED = false (src/network.js) unless the caller passes the explicit boolean
- * `allowMainnetForTest: true` (never read from the environment). A mainnet client's base must NOT contain
- * /signet/, /testnet/, /testnet4/, /regtest/ or /liquid/, and its chain check always demands two verified hosts.
+ * time. Mainnet (`network: 'mainnet'`) is controlled by BTC_MAINNET_ENABLED in src/network.js (true as of
+ * v0.6.0; if flipped false, createClient throws MAINNET_DISABLED unless the caller passes the explicit boolean
+ * `allowMainnetForTest: true`, never read from the environment). A mainnet client's base must NOT contain
+ * /signet/, /testnet/, /testnet3/, /testnet4/, /regtest/, /liquid/ or /liquidtestnet/, and its chain check always demands two verified hosts.
  *
  * Fallback policy: single-host requests retry on the fallback host only for
  * transport errors and 5xx responses. A 4xx (not found, rejected tx) is a real
@@ -103,9 +103,9 @@ function isLoopbackHost(hostname) {
 /**
  * Validate an API base URL for `networkName` ('signet' by default, or 'mainnet') and return it normalized (no trailing
  * slash). Refuses a non-string, a non-http(s) URL, plain http to a non-loopback host, a query string, a fragment,
- * backslashes, `..` segments and percent-encoded dots/slashes (traversal tricks). Every message carries redactUrl(base):
+ * backslashes, `..` segments and any percent-encoded character (`%`) in the path. Every message carries redactUrl(base):
  * credentials never appear in an error. signet: the path must contain /signet/. mainnet: the path must NOT name
- * signet, testnet, testnet4, regtest or liquid. Pure validation: it does not decide whether mainnet is enabled.
+ * signet, testnet, testnet3, testnet4, regtest, liquid or liquidtestnet. Pure validation: it does not decide whether mainnet is enabled.
  */
 function assertApiBase(base, networkName = 'signet', what = 'API base URL') {
   if (networkName !== 'signet' && networkName !== 'mainnet') {
@@ -131,21 +131,25 @@ function assertApiBase(base, networkName = 'signet', what = 'API base URL') {
   if (u.hash) {
     throw new Error(`${what} "${safe}" must not contain a URL fragment`);
   }
-  if (/%2e|%2f|%5c/i.test(base) || base.includes('\\') || /(^|\/)\.\.(\/|$)/.test(base.split('?')[0].split('#')[0].replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, ''))) {
-    throw new Error(`${what} "${safe}" must not contain backslashes, ".." segments or percent-encoded dots or slashes`);
+  if (
+    u.pathname.includes('%') ||
+    /%2e|%2f|%5c/i.test(base) ||
+    base.includes('\\') ||
+    /(^|\/)\.\.(\/|$)/.test(base.split('?')[0].split('#')[0].replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, ''))
+  ) {
+    throw new Error(`${what} "${safe}" must not contain backslashes, ".." segments or percent-encoded characters in the path`);
   }
   const normPath = u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
   if (networkName === 'signet') {
     if (!/\/signet(\/|$)/.test(normPath)) {
       throw new Error(
         `${what} "${safe}" is not a signet endpoint (its path must contain "/signet/"). ` +
-          'This tool is signet-only: a mainnet explorer (e.g. https://mempool.space/api) would let real BTC be spent, ' +
-          'which is forbidden before milestone M4 (external review).'
+          'A mainnet explorer (e.g. https://mempool.space/api) is refused on a signet run; pass --network mainnet for mainnet.'
       );
     }
-  } else if (/\/(signet|testnet|testnet4|regtest|liquid)(\/|$)/i.test(normPath)) {
+  } else if (/\/(signet|testnet|testnet3|testnet4|regtest|liquid|liquidtestnet)(\/|$)/i.test(normPath)) {
     throw new Error(
-      `${what} "${safe}" is not a mainnet endpoint (its path names signet, testnet, testnet4, regtest or liquid); refusing`
+      `${what} "${safe}" is not a mainnet endpoint (its path names signet, testnet, testnet3, testnet4, regtest, liquid or liquidtestnet); refusing`
     );
   }
   u.pathname = normPath;
@@ -324,9 +328,10 @@ function isClaimWitnessAt(tx, vin) {
 function hostIdentity(base) {
   const u = new URL(base);
   if (!isLoopbackHost(u.hostname)) {
-    // For non-loopback hosts, deduplicate by origin (scheme + host + port) so two paths
-    // on the same server cannot satisfy --require-dual.
-    return u.origin.toLowerCase();
+    // For non-loopback hosts, deduplicate by normalized hostname (lowercased, trailing DNS
+    // dots stripped, ignoring port and path; matching swap-cli/src/maker/cli.rs) so two paths,
+    // ports, or FQDN trailing-dot forms on the same server cannot satisfy --require-dual.
+    return u.hostname.toLowerCase().replace(/\.+$/, '');
   }
   const normPath = u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
   return `${u.origin.toLowerCase()}${normPath}`;
@@ -1301,7 +1306,7 @@ function createClient(opts = {}) {
             network === 'mainnet'
               ? `API host ${safeHost} reports genesis ${t}, not the mainnet genesis ${want}: it is not Bitcoin mainnet. Refusing to use it.`
               : `API host ${safeHost} reports genesis ${t}, not the signet genesis ${want}: it is not Bitcoin signet. ` +
-                  'This tool is signet-only; refusing to use it.',
+                  'Refusing to use it on a signet run.',
             { url: safeHost }
           );
         }

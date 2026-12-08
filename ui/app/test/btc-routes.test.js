@@ -521,7 +521,7 @@ test("beforeEncode pause hook blocks /api/btc/invitation/encode and all Mainnet 
   assert.equal(resPaused.status, 409);
   assert.equal(resPaused.json.code, "PAUSED");
 
-  // Mainnet 409 MAINNET_DISABLED across parse, encode, tip, keygen, create, action
+  // Mainnet requests succeed when BTC_MAINNET_ENABLED=true across parse, encode, tip, keygen, create, action
   const routes = btcRoutes.createBtcRoutes({ btcOps: makeMockOps() });
 
   const mainRawJson = JSON.stringify({
@@ -580,9 +580,22 @@ test("beforeEncode pause hook blocks /api/btc/invitation/encode and all Mainnet 
   ]) {
     const res = makeFakeRes();
     await routes.handlePost({}, res, route, body);
-    assert.equal(res.status, 409, `${route} must return 409 on mainnet`);
-    assert.equal(res.json.code, "MAINNET_DISABLED", `${route} must return code MAINNET_DISABLED`);
+    assert.equal(res.status, 200, `${route} must succeed on mainnet in v0.6.0`);
+    assert.equal(res.json.ok, true);
   }
+
+  // Fail-closed regression: if a backend ops instance reports 409 MAINNET_DISABLED, routes propagate 409 cleanly
+  const blockedOps = {
+    ...makeMockOps(),
+    runBtcTip: async () => {
+      throw Object.assign(new Error("btc-mainnet is disabled"), { status: 409, code: "MAINNET_DISABLED" });
+    },
+  };
+  const blockedRoutes = btcRoutes.createBtcRoutes({ btcOps: blockedOps });
+  const resBlocked = makeFakeRes();
+  await blockedRoutes.handlePost({}, resBlocked, "/api/btc/tip", { profile: "btc-mainnet" });
+  assert.equal(resBlocked.status, 409);
+  assert.equal(resBlocked.json.code, "MAINNET_DISABLED");
 
   // Non-/api/btc/ routes are ignored (returns false); unknown /api/btc/* returns 404; bad URI encoding -> 400
   const resIgnore = makeFakeRes();
@@ -643,4 +656,65 @@ test("M-3: allowReceiptBase64 === false rejects receipt_base64/receiptBase64 on 
     receipt_file: "alice.receipt.bin",
   });
   assert.equal(resOk.status, 200);
+});
+
+test("Audit 6B MEDIUM-3: /api/btc/swaps/create accepts noid_rpc_2 / noidRpc2 and forwards to createBtcSwap", async () => {
+  const ops = makeMockOps();
+  const routes = btcRoutes.createBtcRoutes({ btcOps: ops });
+
+  const resSnake = makeFakeRes();
+  await routes.handlePost({}, resSnake, "/api/btc/swaps/create", {
+    id: "m3-snake",
+    role: "alice",
+    profile: "btc-mainnet",
+    alice_btc_pubkey: PUB_G,
+    bob_btc_pubkey: PUB_2G,
+    alice_noid: ALICE_NOID,
+    bob_noid: BOB_NOID,
+    amount_micronoid: "10000000",
+    sats: "100000",
+    locktime: "900000",
+    noid_rpc: "https://n1.example.com",
+    noid_rpc_2: "https://n2.example.com",
+  });
+  assert.equal(resSnake.status, 200);
+  assert.equal(ops.calls[0].p.noidRpc, "https://n1.example.com");
+  assert.equal(ops.calls[0].p.noidRpc2, "https://n2.example.com");
+
+  const resCamel = makeFakeRes();
+  await routes.handlePost({}, resCamel, "/api/btc/swaps/create", {
+    id: "m3-camel",
+    role: "alice",
+    profile: "btc-mainnet",
+    aliceBtcPubkey: PUB_G,
+    bobBtcPubkey: PUB_2G,
+    aliceNoid: ALICE_NOID,
+    bobNoid: BOB_NOID,
+    amountMicronoid: "10000000",
+    sats: "100000",
+    locktime: "900000",
+    noidRpc: "https://n1.example.com",
+    noidRpc2: "https://n2.example.com",
+  });
+  assert.equal(resCamel.status, 200);
+  assert.equal(ops.calls[1].p.noidRpc2, "https://n2.example.com");
+
+  // Conflicting snake + camel aliases refused with 400
+  const resConflict = makeFakeRes();
+  await routes.handlePost({}, resConflict, "/api/btc/swaps/create", {
+    id: "m3-conflict",
+    role: "alice",
+    profile: "btc-mainnet",
+    alice_btc_pubkey: PUB_G,
+    bob_btc_pubkey: PUB_2G,
+    alice_noid: ALICE_NOID,
+    bob_noid: BOB_NOID,
+    amount_micronoid: "10000000",
+    sats: "100000",
+    locktime: "900000",
+    noid_rpc: "https://n1.example.com",
+    noid_rpc_2: "https://n2.example.com",
+    noidRpc2: "https://n3.example.com",
+  });
+  assert.equal(resConflict.status, 400);
 });

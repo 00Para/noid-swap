@@ -1929,8 +1929,8 @@ const BTC_REGTEST_P2WSH = "bcrt1qd4h97gj94r5tm8ye9zuyfqnnr0n24nqkljjpnha7az5yunw
 const BTC_MAINNET_P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
 test("16. [Step 4B] Bitcoin (btc/signet & btc/regtest) round-trip, 8-dec BigInt math, optional btc_pubkey/btc_address, v4 invite cross-check & poster lifecycle", async () => {
-  // Frozen null-prototype CHAIN_SPECS.btc + BTC_MAINNET_ENABLED === false
-  assert.equal(ob.BTC_MAINNET_ENABLED, false);
+  // Frozen null-prototype CHAIN_SPECS.btc + BTC_MAINNET_ENABLED === true (v0.6.0)
+  assert.equal(ob.BTC_MAINNET_ENABLED, true);
   const btcNets = ob.CHAIN_SPECS.btc.networks;
   assert.equal(Object.getPrototypeOf(btcNets), null);
   assert.equal(Object.isFrozen(btcNets), true);
@@ -2197,17 +2197,15 @@ test("17. [Step 4B] Bitcoin Mainnet fail-closed, cross-chain asset refusal, btc_
     maker_quote_addr: BTC_PUB_G,
   };
 
-  // 17a. Bitcoin Mainnet ALWAYS fails closed with MAINNET_DISABLED even with bypass options!
-  for (const bypass of [{}, { allowMainnet: true, mainnetEnabled: true, force: true }]) {
-    const specRes = ob.resolveOrderSpec("btc", "mainnet", "BTC", bypass);
-    assert.equal(specRes.ok, false);
-    assert.equal(specRes.code, "MAINNET_DISABLED");
-    assert.throws(
-      () => ob.previewOrder({ ...btcBase, network: "mainnet" }, bypass),
-      (e) => e instanceof ob.OrderbookError && e.status === 409 && e.code === "MAINNET_DISABLED",
-    );
-  }
-  // Raw signed Nostr event for btc/mainnet (open AND closed tombstone) is rejected fail-closed!
+  // 17a. v0.6.0: Bitcoin Mainnet is enabled with strict caps & bc1... validation (min 10,000 sats, max 25,000,000 sats)
+  const specRes = ob.resolveOrderSpec("btc", "mainnet", "BTC");
+  assert.equal(specRes.ok, true);
+  assert.equal(specRes.assetSpec.decimals, 8);
+  const mainPv = ob.previewOrder({ ...btcBase, network: "mainnet", btc_address: BTC_MAINNET_P2WPKH });
+  assert.equal(mainPv.chain, "btc");
+  assert.equal(mainPv.network, "mainnet");
+  assert.equal(mainPv.btc_address, BTC_MAINNET_P2WPKH);
+  // Raw signed Nostr event for btc/mainnet (open AND closed tombstone) parses cleanly!
   for (const status of ["open", "closed"]) {
     const rawMainEv = buildSignedRaw(
       sk,
@@ -2238,8 +2236,7 @@ test("17. [Step 4B] Bitcoin Mainnet fail-closed, cross-chain asset refusal, btc_
       4,
     );
     const parsed = ob.parseOrderEvent(rawMainEv, { now: NOW, minPowBits: 4 });
-    assert.equal(parsed.ok, false);
-    assert.match(parsed.reason, /Bitcoin Mainnet.*disabled/i);
+    assert.equal(parsed.ok, true, `btc/mainnet ${status}: ${parsed.reason}`);
   }
 
   // 17b. Reject non-BTC assets on btc, and reject BTC on eth/sol!
@@ -2328,14 +2325,14 @@ test("17. [Step 4B] Bitcoin Mainnet fail-closed, cross-chain asset refusal, btc_
     (e) => e instanceof ob.OrderbookError && e.code === "BTC_PUBKEY_MISMATCH",
   );
 
-  // Mainnet bc1... address rejected fail-closed with MAINNET_DISABLED (both in btc_address and maker_quote_addr)!
+  // Mainnet bc1... address on signet is rejected as WRONG_NETWORK_ADDRESS (both in btc_address and maker_quote_addr)!
   assert.throws(
     () => ob.previewOrder({ ...btcBase, btc_address: BTC_MAINNET_P2WPKH }),
-    (e) => e instanceof ob.OrderbookError && e.status === 409 && e.code === "MAINNET_DISABLED",
+    (e) => e instanceof ob.OrderbookError && e.code === "WRONG_NETWORK_ADDRESS",
   );
   assert.throws(
     () => ob.previewOrder({ ...btcBase, maker_quote_addr: BTC_MAINNET_P2WPKH }),
-    (e) => e instanceof ob.OrderbookError && e.status === 409 && e.code === "MAINNET_DISABLED",
+    (e) => e instanceof ob.OrderbookError && e.code === "WRONG_NETWORK_ADDRESS",
   );
   // Wrong network, uppercase Bech32, mixed case, legacy, bad checksum
   assert.throws(

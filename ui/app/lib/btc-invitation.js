@@ -4,13 +4,13 @@
  *
  * Self-contained zero-dependency module (ONLY `node:crypto` and `./bech32`) with exact
  * cryptographic, cap, locktime, and address parity against:
- *   - `swap-cli/src/btc_params.rs` (`BTC_MAINNET_ENABLED = false`, `BTC_MAINNET`, `BTC_SIGNET`, `BTC_REGTEST`)
+ *   - `swap-cli/src/btc_params.rs` (`BTC_MAINNET_ENABLED = true`, `BTC_MAINNET`, `BTC_SIGNET`, `BTC_REGTEST`)
  *   - `swap-cli/src/btckey.rs` (compressed 33-byte secp256k1 pubkey curve check, BIP-173 Bech32 P2WSH/P2WPKH)
  *   - `ui/app/lib/invitation.js` (`no1dinv1:` prefix + 4-byte SHA-256 checksum framing)
  *
  * Untrusted input is treated fail-closed throughout:
- *   - `BTC_MAINNET_ENABLED = false`: `mainnet` / `btc-mainnet` is ALWAYS rejected with
- *     `code: "MAINNET_DISABLED"` and cannot be bypassed by caller options.
+ *   - `BTC_MAINNET_ENABLED = true`: `mainnet` / `btc-mainnet` is enabled with strict mainnet caps
+ *     and Bech32 `bc1...` validation (while remaining fail-closed if `BTC_MAINNET_ENABLED` is ever flipped false).
  *   - Strict size limit (2048 B), BOM refusal, canonical base64url + 4-byte SHA-256 checksum,
  *     strict JSON token scan rejecting duplicate keys, prototype-pollution keys, forbidden secret
  *     fields, unknown/cross-version keys, off-curve secp256k1 pubkeys, and invalid Bech32/Bech32m addresses.
@@ -85,10 +85,10 @@ const MAX_U64 = (1n << 64n) - 1n;
 // ------------------------------------------------------------------ Pinned Bitcoin Constants (swap-cli/src/btc_params.rs parity)
 
 /**
- * Mainnet fail-closed guard mirroring `swap-cli/src/btc_params.rs::BTC_MAINNET_ENABLED`.
- * `mainnet` / `btc-mainnet` is unconditionally rejected with `code: "MAINNET_DISABLED"`.
+ * Mainnet activation guard mirroring `swap-cli/src/btc_params.rs::BTC_MAINNET_ENABLED`.
+ * Enabled for v0.6.0 Bitcoin Mainnet; fails closed with `code: "MAINNET_DISABLED"` if ever set to `false`.
  */
-const BTC_MAINNET_ENABLED = false;
+const BTC_MAINNET_ENABLED = true;
 
 const BTC_P2WSH_DUST_SATS = 330n;
 const BTC_MAX_LOCKTIME_HEIGHT = 499_999_999;
@@ -460,8 +460,8 @@ function decodeBtcBech32Address(addr) {
 }
 
 /**
- * Validate a Bitcoin Bech32/Bech32m address against a required network (`"signet"` or `"regtest"`).
- * Always fails closed on Mainnet (`bc1...`) while `BTC_MAINNET_ENABLED === false`.
+ * Validate a Bitcoin Bech32/Bech32m address against a required network (`"mainnet"`, `"signet"`, or `"regtest"`).
+ * Fails closed on Mainnet (`bc1...`) if `BTC_MAINNET_ENABLED === false`.
  *
  * @param {unknown} addr
  * @param {"signet" | "regtest" | "mainnet"} [expectedNetwork]
@@ -796,7 +796,7 @@ function isMainnetNetworkValue(val) {
 /**
  * Validate a parsed v: 4 Bitcoin invitation object and derive canonical JSON, canonical
  * `no1dinv1:` code, and normalized display fields.
- * Caller `opts` can NEVER bypass `BTC_MAINNET_ENABLED === false`.
+ * Caller `opts` can NEVER bypass `BTC_MAINNET_ENABLED` when set to `false`.
  */
 function validateBtcInvitationObject(o, _opts) {
   const fail = (code, why) => ({ ok: false, code, why });
@@ -855,7 +855,7 @@ function validateBtcInvitationObject(o, _opts) {
   }
 
   if (typeof o.network !== "string" || !Object.prototype.hasOwnProperty.call(BTC_NETWORK_SPECS, o.network)) {
-    return fail("INVALID_NETWORK", "Invitation network must be signet or regtest (mainnet is disabled).");
+    return fail("INVALID_NETWORK", "Invitation network must be mainnet, signet, or regtest.");
   }
   const netSpec = BTC_NETWORK_SPECS[o.network];
   if (netSpec.network === "mainnet" && !BTC_MAINNET_ENABLED) {

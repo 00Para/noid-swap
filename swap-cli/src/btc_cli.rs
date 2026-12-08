@@ -57,13 +57,13 @@ type Res<T> = Result<T, String>;
 
 const BTC_USAGE: &str = "usage:
   swap-cli btc gates [--profile btc-mainnet|btc-signet|btc-regtest]
-  swap-cli btc new-alice --out FILE --bundle BUNDLE --profile btc-signet|btc-regtest --sats N
+  swap-cli btc new-alice --out FILE --bundle BUNDLE --profile btc-mainnet|btc-signet|btc-regtest --sats N
                          --alice-btc-pubkey HEX --bob-btc-pubkey HEX --alice-noid ADDR --bob-noid ADDR
                          --amount-micronoid N --fee-estimate N --h-create N --locktime N
                          [--variant raw|stock] [--contract-version 1|2]
                          [--passphrase-file FILE | --passphrase-env VAR] [--registry FILE]
                          [--wallet FILE] [--payout ADDR] [--btc-key FILE]
-  swap-cli btc new-bob --bundle BUNDLE --out FILE --profile btc-signet|btc-regtest --sats N
+  swap-cli btc new-bob --bundle BUNDLE --out FILE --profile btc-mainnet|btc-signet|btc-regtest --sats N
                        --amount-micronoid N --bob-noid ADDR --alice-btc-pubkey HEX
                        --bob-btc-pubkey HEX --locktime N
                        [--receipt FILE --equiv-prove BIN] [--skip-equiv-check-regtest-only]

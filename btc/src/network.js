@@ -11,15 +11,16 @@
  * process-wide with the BTC_NETWORK environment variable. Mainnet is never
  * selected implicitly.
  *
- * Live (Esplora) tooling: `signet` is the default and `mainnet` is FAIL-CLOSED behind BTC_MAINNET_ENABLED. The flag is a
- * source constant, mirroring swap-cli/src/btc_params.rs and ui/app/lib/btc-invitation.js; it is NEVER read from the
- * environment or a CLI flag. Only a programmatic caller that passes `allowMainnetForTest: true` explicitly (the tests'
- * mock-mainnet hosts) gets past it; scripts/live.js `main()` never does.
+ * Live (Esplora) tooling: `signet` is the default and `mainnet` is explicit (`--network mainnet` or
+ * `BTC_NETWORK=mainnet`), gated by BTC_MAINNET_ENABLED (true as of v0.6.0). The flag is a source constant,
+ * mirroring swap-cli/src/btc_params.rs and ui/app/lib/btc-invitation.js; it is NEVER read from the environment
+ * or a CLI flag. If switched back to false, only a programmatic caller that passes `allowMainnetForTest: true`
+ * explicitly gets past it; scripts/live.js `main()` never does.
  */
 const bitcoin = require('bitcoinjs-lib');
 
-/** Bitcoin mainnet is DISABLED until the owner flips this for v0.5.0 (swap-cli/src/btc_params.rs and ui/app/lib/btc-invitation.js carry the same pin). */
-const BTC_MAINNET_ENABLED = false;
+/** Bitcoin mainnet is ENABLED for v0.6.0 (swap-cli/src/btc_params.rs and ui/app/lib/btc-invitation.js carry the same pin). */
+const BTC_MAINNET_ENABLED = true;
 
 // Pinned genesis hashes (swap-cli/src/btc_params.rs).
 const BTC_MAINNET_GENESIS = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f';
@@ -87,9 +88,10 @@ function resolveNetwork(network) {
 }
 
 /**
- * The networks the live Esplora tooling serves are exactly `signet` and `mainnet`. `mainnet` is refused (an Error that
- * contains MAINNET_DISABLED and "BTC_MAINNET_ENABLED = false", with code 'MAINNET_DISABLED') while BTC_MAINNET_ENABLED is
- * false, unless the caller passes the explicit boolean `allowMainnetForTest: true`. Returns the canonical name.
+ * The networks the live Esplora tooling serves are exactly `signet` and `mainnet`. When BTC_MAINNET_ENABLED is true
+ * (v0.6.0+), both are allowed; if BTC_MAINNET_ENABLED is switched back to false, `mainnet` is refused (an Error that
+ * contains MAINNET_DISABLED and "BTC_MAINNET_ENABLED = false", with code 'MAINNET_DISABLED') unless the caller passes
+ * the explicit boolean `allowMainnetForTest: true`. Returns the canonical name.
  */
 function assertNetworkAllowed(networkName, { allowMainnetForTest = false } = {}) {
   const name = typeof networkName === 'string' ? networkName.trim().toLowerCase() : networkName;

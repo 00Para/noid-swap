@@ -1,35 +1,38 @@
 #!/usr/bin/env node
 /*
- * Live-run tooling for the Bitcoin side of a NOID <-> BTC swap. SIGNET by default; MAINNET is FAIL-CLOSED.
+ * Live-run tooling for the Bitcoin side of a NOID <-> BTC swap. SIGNET by default; MAINNET via `--network mainnet` or `BTC_NETWORK=mainnet` (v0.6.0+).
  *
  *   node scripts/live.js <command> [flags]        (run from btc/)
  *
  * Commands: keygen, address, balance, tip, lock, status, claim, refund,
- * sweep, broadcast, watch. See "Live run (signet)" in btc/README.md.
+ * sweep, broadcast, watch. See "Live run (signet & mainnet)" in btc/README.md.
  *
  * No local node: reads and broadcasts go through a public explorer REST API
- * (src/esplora.js; primary mempool.space/signet, fallback blockstream.info/signet).
+ * (src/esplora.js; signet: mempool.space/signet + blockstream.info/signet; mainnet: mempool.space + blockstream.info).
  *
- * Environment:  BTC_API_URL            primary API base (must contain "/signet/")
- *               BTC_API_FALLBACK_URL   fallback API base (same rule; "" disables)
+ * Environment:  BTC_NETWORK            optional network selector: signet|testnet or mainnet|bitcoin (must agree with --network if both are set)
+ *               BTC_API_URL            primary API base (must match selected network)
+ *               BTC_API_FALLBACK_URL   fallback API base (same rule; "" disables on signet, refused on mainnet where dual verified hosts are mandatory)
  *
- * Mainnet (src/network.js BTC_MAINNET_ENABLED = false): the command line NEVER runs on mainnet. `--network mainnet` and
- * BTC_NETWORK=mainnet exit non-zero with MAINNET_DISABLED, and no flag or environment variable can bypass that. The exported
- * command functions take the network from ctx.network / args.network (default signet); only a programmatic caller that sets
- * ctx.allowMainnetForTest === true (the tests' mock mainnet hosts) gets past the switch. On mainnet every command demands two
- * verified explorers, lock sats are within [10_000, 25_000_000], claim needs --min-confirmations >= 3 and refuses
- * --ignore-cutoff and --allow-unconfirmed, keys are 0x80 WIFs and addresses bc1... only.
+ * Mainnet (src/network.js BTC_MAINNET_ENABLED = true as of v0.6.0): signet stays the default and mainnet is NEVER
+ * selected implicitly; pass `--network mainnet` or `BTC_NETWORK=mainnet`. If BTC_MAINNET_ENABLED is switched back to
+ * false, mainnet fails closed with MAINNET_DISABLED unless a programmatic caller sets ctx.allowMainnetForTest === true.
+ * On mainnet every command demands two verified explorers (`requireDual` forced), pinned mainnet genesis, lock sats
+ * within [10_000, 25_000_000], claim `--min-confirmations >= 3` with `--ignore-cutoff` and `--allow-unconfirmed`
+ * refused, default `--max-fee-rate 200`, `0x80` WIF keys and `bc1...` addresses only (cross-network keys, addresses,
+ * endpoints, and swap files are refused both ways).
  *
  * Safety:
  *   - Chain guard everywhere: keys (WIF version byte, 0600 mode on POSIX),
- *     addresses (bech32 HRP "tb", BIP-173 single-case) and API bases (path
- *     contains "/signet/") must all be signet. Mainnet is refused with an
- *     explicit error. BTC_NETWORK other than signet/testnet is refused with an explicit error.
- *   - The chain itself is checked, not only the URL: before any request each API host must report the public signet
- *     genesis as block 0 (client.verifyChain). A host that cannot be verified is dropped; a host on another chain
- *     (mainnet, testnet) is a hard error. When >= 2 verified hosts are configured (or --require-dual is passed), tip
- *     height skew, tip header timestamp freshness (F5), raw funding tx hex, confirmation depth, and outspend are
- *     corroborated across ALL verified hosts.
+ *     addresses (bech32 HRP "tb" on signet / "bc" on mainnet, BIP-173 single-case) and API bases
+ *     must match the selected network. Cross-network inputs and unsupported networks are refused with an
+ *     explicit error. BTC_NETWORK other than signet|testnet|mainnet|bitcoin (or conflicting with --network) is refused.
+ *   - The chain itself is checked, not only the URL: before any request each API host must report the pinned genesis
+ *     hash for the selected network (public signet genesis on signet; mainnet genesis on mainnet) as block 0
+ *     (client.verifyChain). A host that cannot be verified is dropped; a host on another chain is a hard error.
+ *     On mainnet two distinct verified hosts are always mandatory (`requireDual` forced); when >= 2 verified hosts
+ *     are configured (or --require-dual is passed), tip height skew, tip header timestamp freshness (F5), raw
+ *     funding tx hex, confirmation depth, and outspend are corroborated across ALL verified hosts.
  *   - lock / claim / refund / sweep / broadcast are DRY RUNS by default: they build,
  *     sign, self-check and print the hex, but send nothing. Add --send to
  *     broadcast. Double-lock is guarded via --lock-record (or ${swap}.lock-sent)
@@ -41,20 +44,22 @@
  *     that reason `broadcast` refuses a claim hex given on argv: use --hex-file
  *     or stdin.) `status` / `watch` print a revealed preimage only with
  *     --print-secret, and never write it to a file.
- *   - The signing key must be the role's key in the script (claim: Alice, refund and lock: Bob); an uncompressed or
- *     mainnet key is refused.
+ *   - The signing key must be the role's key in the script (claim: Alice, refund and lock: Bob); uncompressed keys
+ *     and wrong-network keys (e.g. mainnet keys on signet, signet/testnet keys on mainnet) are refused.
  *   - Fee ladder (claim, refund, sweep): the fee rate must be >= the explorer's estimate for a 2-block target (fail-closed
- *     on empty/invalid estimates), clamped to [1, --max-fee-rate] (default 50 on signet, configurable 1..2000), also in
+ *     on empty/invalid estimates), clamped to [1, --max-fee-rate] (default 50 on signet / 200 on mainnet, configurable 1..2000), also in
  *     a dry run. `--replace` re-sends the SAME spend (same input, same payout script, same locktime) at a higher fee:
  *     the pending spend is found through the explorer, must signal RBF, and the new fee must raise the fee by at least
  *     the BIP-125 increment (1 sat/vB of the new size) and the rate by 1 sat/vB. An initial claim is refused past
- *     T_b - 6 unless --ignore-cutoff; `claim --replace` of a verified pending claim is allowed past T_b - 6 with a
+ *     T_b - 6 unless --ignore-cutoff (signet only; refused on mainnet); `claim --replace` of a verified pending claim is allowed past T_b - 6 with a
  *     warning because the secret is already public in the mempool. At tip >= T_b, `refund` with a conflicting
  *     unconfirmed claim in the mempool builds a competing RBF refund and surfaces the detected preimage hash.
- *   - Alice's claim needs the funding to have >= 3 confirmations (design 3.3 step 9'), unless --min-confirmations lowers it.
- *   - Tied to the swap file (--swap FILE, the JSON file of swap-cli; read-only, the sealed secret is never touched):
- *     the hashlock, the role (lock/refund: bob, claim: alice) and a not-finished phase must agree. See SAFETY.md for what
- *     the file does NOT carry yet (no Bitcoin terms).
+ *   - Alice's claim needs the funding to have >= 3 confirmations (design 3.3 step 9'), unless --min-confirmations lowers it (signet only; mainnet enforces >= 3).
+ *   - Tied to the swap file (--swap FILE, read-only; sealed secrets are never read or logged): for `BtcSwapFile`
+ *     (`chain === "btc"`, produced by `swap-cli btc`), validates network/profile parity, recomputes `redeem_script_hex`
+ *     and `p2wsh_address`, and binds hashlock, pubkeys, locktime, sats, role, phase, `equiv_verified`,
+ *     `noid_funded_final`, and `pending_intent`. Legacy NOID<->ETH swap files (`chain !== "btc"`) remain read-only
+ *     compatible on signet only (with a warning, since they carry no Bitcoin terms) and are strictly refused on mainnet.
  *
  * This file is also a module: every command is an async function
  * (ctx, args) -> object, where ctx = { client, network, stdin?, sleep?, log? }
@@ -220,8 +225,7 @@ function assertSignetAddress(name, addr) {
   const raw = addr.trim();
   if (/^(bc1|[13])/i.test(raw)) {
     throw new UserError(
-      `${name} "${raw}" is a Bitcoin MAINNET address. This tool is signet-only: real BTC must never be used before ` +
-        'milestone M4 (external review), and a mainnet address here would send or lock real money.'
+      `${name} "${raw}" is a Bitcoin MAINNET address, but this run is on signet (tb1...). Pass --network mainnet to operate on mainnet.`
     );
   }
   if (/^bcrt1/i.test(raw)) throw new UserError(`${name} "${raw}" is a regtest address; signet (tb1...) only`);
@@ -828,7 +832,8 @@ function outpointArgs(args) {
  * Supports BOTH:
  * - New `BtcSwapFile` (`chain === "btc"`): full cryptographic verification of network, profile, role,
  *   phase, hashlock, pubkeys, locktime, sats, P2WSH redeem_script_hex, p2wsh_address, outpoint, and pending_intent.
- * - Legacy NOID<->ETH swap files: preserves existing 7-key summary shape (hashlock, role, phase).
+ * - Legacy NOID<->ETH swap files: preserves existing 7-key summary shape (hashlock, role, phase) on signet only;
+ *   unconditionally refused on Bitcoin mainnet.
  */
 function readSwapFile(file, opts = {}) {
   const abs = path.resolve(String(file));
@@ -849,6 +854,14 @@ function readSwapFile(file, opts = {}) {
     throw new UserError(`--swap: ${abs} has no public.hashlock / phase; is it a swap-cli swap file?`);
   }
 
+  // The network this read is for (signet by default; mainnet when requested and BTC_MAINNET_ENABLED is true).
+  const expectedNetwork = String(opts.network || NETWORK_NAME).trim().toLowerCase();
+  try {
+    assertNetworkAllowed(expectedNetwork, { allowMainnetForTest: opts.allowMainnetForTest === true });
+  } catch (e) {
+    throw new UserError(`--swap: ${abs}: ${e.message}`);
+  }
+
   // ---- New BtcSwapFile (`chain === "btc"`)
   if (j.chain === 'btc') {
     if (j.version !== SWAP_FILE_VERSION) {
@@ -866,16 +879,9 @@ function readSwapFile(file, opts = {}) {
     }
     const profile = typeof pub.profile === 'string' ? pub.profile.trim().toLowerCase() : '';
     const fileNetwork = typeof pub.network === 'string' ? pub.network.trim().toLowerCase() : '';
-    // The network this read is for (signet by default). Mainnet is fail-closed: refused unless the caller passes allowMainnetForTest.
-    const expectedNetwork = String(opts.network || NETWORK_NAME).trim().toLowerCase();
-    try {
-      assertNetworkAllowed(expectedNetwork, { allowMainnetForTest: opts.allowMainnetForTest === true });
-    } catch (e) {
-      throw new UserError(`--swap: ${abs}: ${e.message}`);
-    }
     if ((profile === 'btc-mainnet' || fileNetwork === 'mainnet') && expectedNetwork !== 'mainnet') {
       throw new UserError(
-        `--swap: ${abs} targets Bitcoin MAINNET (${profile || fileNetwork}); mainnet is disabled (fail-closed) and this run is on ${expectedNetwork}`
+        `--swap: ${abs} targets Bitcoin MAINNET (${profile || fileNetwork}), but this run is on ${expectedNetwork}; pass --network mainnet to use a mainnet swap file`
       );
     }
     // MEDIUM-6: Whitelist exact (profile, network) pairs so unknown or mismatched profiles are refused.
@@ -991,7 +997,12 @@ function readSwapFile(file, opts = {}) {
     };
   }
 
-  // ---- Legacy NOID<->ETH swap file (preserves exact 7-key shape for compatibility)
+  // ---- Legacy NOID<->ETH swap file (preserves exact 7-key shape for compatibility on signet only)
+  if (expectedNetwork === 'mainnet') {
+    throw new UserError(
+      `--swap: ${abs} is not a BTC swap file (chain !== "btc"); legacy NOID<->ETH swap files are refused on Bitcoin mainnet`
+    );
+  }
   if (!j.public || j.public.hashlock === undefined || !j.phase) {
     throw new UserError(`--swap: ${abs} has no public.hashlock / phase; is it a swap-cli swap file?`);
   }
@@ -2628,7 +2639,7 @@ async function spendHtlc(ctx, args0, kind) {
 const claim = (ctx, args) => spendHtlc(ctx, args, 'claim');
 const refund = (ctx, args) => spendHtlc(ctx, args, 'refund');
 
-/** Sweep all confirmed economic P2WPKH UTXOs of a signet key to a destination address. Dry run unless --send. */
+/** Sweep all confirmed economic P2WPKH UTXOs of a key (signet or mainnet) to a destination address. Dry run unless --send. */
 async function sweep(ctx, args) {
   const net = commandNet(ctx, args);
   const client = await requireClient(ctx, args, net);
@@ -2870,7 +2881,7 @@ const SECRET_FLAG_RE = /^(secret|secret-hex|preimage|s|x|wif|privkey|private-key
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!command || !hasOwn(SPECS, command)) {
-    throw new UserError(`usage: node scripts/live.js <${Object.keys(SPECS).join('|')}> [flags]   (signet; mainnet is disabled)`);
+    throw new UserError(`usage: node scripts/live.js <${Object.keys(SPECS).join('|')}> [flags]   (default: signet; pass --network mainnet for Bitcoin mainnet)`);
   }
   const spec = SPECS[command];
   const args = Object.create(null);
@@ -2927,27 +2938,27 @@ function stdoutStat() {
 const jsonOut = (obj) => JSON.stringify(obj, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
 
 async function main(argv) {
-  // Mainnet is fail-closed in the command line: NO flag and NO environment variable can enable it (BTC_MAINNET_ENABLED is a
-  // source constant in src/network.js and this function never passes allowMainnetForTest). The environment is judged first,
-  // whatever the command or flags say, so BTC_NETWORK=mainnet cannot be masked by --network signet.
+  // Network selection: signet is the default; mainnet is explicit (--network mainnet or BTC_NETWORK=mainnet) and
+  // controlled by the source constant BTC_MAINNET_ENABLED in src/network.js (main() never passes allowMainnetForTest).
   const envNetwork = process.env.BTC_NETWORK;
+  let envNorm;
   if (envNetwork !== undefined && envNetwork !== '') {
     const e = envNetwork.trim().toLowerCase();
-    if (e === 'mainnet' || e === 'bitcoin') {
-      try {
-        assertNetworkAllowed('mainnet', { allowMainnetForTest: false });
-      } catch (err) {
-        throw new UserError(`BTC_NETWORK=${envNetwork}: ${err.message}`);
-      }
-    }
-    if (!/^(signet|testnet)$/.test(e)) {
-      throw new UserError(`BTC_NETWORK=${envNetwork} is not signet; this tool runs on signet (unset it)`);
-    }
+    if (e === 'mainnet' || e === 'bitcoin') envNorm = 'mainnet';
+    else if (e === 'signet' || e === 'testnet') envNorm = 'signet';
+    else throw new UserError(`BTC_NETWORK=${envNetwork} must be signet or mainnet`);
   }
   const { command, args } = parseArgs(argv);
+  if (envNorm !== undefined && args.network !== undefined) {
+    const argNorm = String(args.network).trim().toLowerCase();
+    if (argNorm !== envNorm) {
+      throw new UserError(`BTC_NETWORK=${envNetwork} (${envNorm}) disagrees with --network ${args.network}`);
+    }
+  }
+  const requested = args.network !== undefined ? args.network : envNorm !== undefined ? envNorm : NETWORK_NAME;
   let networkName;
   try {
-    networkName = assertNetworkAllowed(args.network !== undefined ? args.network : NETWORK_NAME, { allowMainnetForTest: false });
+    networkName = assertNetworkAllowed(requested, { allowMainnetForTest: false });
   } catch (err) {
     throw new UserError(err.message);
   }

@@ -39,7 +39,7 @@ test("strict zero-dependency rule: btc-invitation.js requires ONLY ./bech32 and 
 });
 
 test("profile constants and caps mirror swap-cli/src/btc_params.rs exactly", () => {
-  assert.equal(btcInv.BTC_MAINNET_ENABLED, false);
+  assert.equal(btcInv.BTC_MAINNET_ENABLED, true);
   assert.equal(btcInv.BTC_P2WSH_DUST_SATS, 330n);
   assert.equal(btcInv.BTC_MAX_LOCKTIME_HEIGHT, 499_999_999);
   assert.equal(btcInv.MIN_NOID_MICRO, 10_000n);
@@ -160,10 +160,16 @@ test("Bitcoin Bech32/Bech32m and Parano1d o1... address validation", () => {
     "WRONG_NETWORK_ADDRESS"
   );
 
-  // Mainnet address ALWAYS refused fail-closed with MAINNET_DISABLED
-  const mainAddr = btcInv.validateBtcAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
-  assert.equal(mainAddr.ok, false);
-  assert.equal(mainAddr.code, "MAINNET_DISABLED");
+  // Mainnet Bech32 P2WPKH/P2WSH/P2TR addresses accepted now that BTC_MAINNET_ENABLED = true,
+  // while cross-network validation still rejects bc1... when signet is expected.
+  const mainAddr = btcInv.validateBtcAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "mainnet");
+  assert.equal(mainAddr.ok, true);
+  assert.equal(mainAddr.network, "mainnet");
+  assert.equal(mainAddr.kind, "p2wpkh");
+  assert.equal(
+    btcInv.validateBtcAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "signet").code,
+    "WRONG_NETWORK_ADDRESS"
+  );
 
   // Wrong network, mixed case, bad checksum, legacy addresses refused
   assert.equal(btcInv.validateBtcAddress("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "regtest").ok, false);
@@ -219,40 +225,50 @@ test("v4 Bitcoin invitation round-trip on signet and regtest (contract_version 1
   assert.equal(bigInv.noid_micronoid, "15000000");
 });
 
-test("Mainnet fail-closed: mainnet / btc-mainnet ALWAYS rejected with MAINNET_DISABLED even with bypass opts", () => {
-  const bypassOpts = { allowMainnet: true, mainnetEnabled: true, force: true };
+test("v0.6.0 Mainnet v4 invitation round-trip and mainnet cap enforcement (min 10,000 sats, max 0.25 BTC, max 500 NOID)", () => {
+  const inv = btcInv.buildBtcInvitation(
+    sampleParams({ network: "mainnet", contract_version: 1, btc_sats: "100000", noid_micronoid: "10000000" })
+  );
+  assert.equal(inv.network, "mainnet");
+  const code = btcInv.encodeBtcInvite(inv);
+  const dec = btcInv.decodeBtcInvite(code);
+  assert.equal(dec.ok, true);
+  assert.equal(dec.fields.profile, "btc-mainnet");
+  assert.equal(dec.fields.network, "mainnet");
+  assert.equal(dec.fields.btc_sats, "100000");
 
-  for (const net of ["mainnet", "btc-mainnet"]) {
-    assert.throws(
-      () => btcInv.buildBtcInvitation(sampleParams({ network: net }), bypassOpts),
-      (err) => err && err.code === "MAINNET_DISABLED"
-    );
+  const raw = JSON.stringify({
+    kind: "no1d-swap-invitation",
+    v: 4,
+    chain: "bitcoin",
+    network: "mainnet",
+    contract_version: 1,
+    noid_micronoid: "10000000",
+    btc_sats: "100000",
+    bob_noid: BOB_NOID,
+    bob_btc_pubkey: PUB_2G,
+  });
+  const framed = frameRawJson(raw);
+  assert.equal(btcInv.parseBtcInvitationJson(raw).ok, true);
+  assert.equal(btcInv.decodeBtcInvite(framed).ok, true);
+  assert.equal(btcInv.parseBtcInvite(framed).ok, true);
 
-    const raw = JSON.stringify({
-      kind: "no1d-swap-invitation",
-      v: 4,
-      chain: "bitcoin",
-      network: net,
-      contract_version: 1,
-      noid_micronoid: "10000000",
-      btc_sats: "100000",
-      bob_noid: BOB_NOID,
-      bob_btc_pubkey: PUB_2G,
-    });
-    const framed = frameRawJson(raw);
+  // Non-canonical profile string "btc-mainnet" in JSON network field is rejected with INVALID_NETWORK
+  assert.throws(
+    () => btcInv.buildBtcInvitation(sampleParams({ network: "btc-mainnet" })),
+    (err) => err && err.code === "INVALID_NETWORK"
+  );
 
-    const rJson = btcInv.parseBtcInvitationJson(raw, bypassOpts);
-    assert.equal(rJson.ok, false);
-    assert.equal(rJson.code, "MAINNET_DISABLED");
-
-    const rCode = btcInv.decodeBtcInvite(framed, bypassOpts);
-    assert.equal(rCode.ok, false);
-    assert.equal(rCode.code, "MAINNET_DISABLED");
-
-    const rAny = btcInv.parseBtcInvite(framed, bypassOpts);
-    assert.equal(rAny.ok, false);
-    assert.equal(rAny.code, "MAINNET_DISABLED");
-  }
+  // Mainnet caps: below min (9,999 sats) or above max (25,000,001 sats or 500,000,001 micro-NOID) refused
+  assert.throws(() =>
+    btcInv.buildBtcInvitation(sampleParams({ network: "mainnet", btc_sats: "9999", noid_micronoid: "10000000" }))
+  );
+  assert.throws(() =>
+    btcInv.buildBtcInvitation(sampleParams({ network: "mainnet", btc_sats: "25000001", noid_micronoid: "10000000" }))
+  );
+  assert.throws(() =>
+    btcInv.buildBtcInvitation(sampleParams({ network: "mainnet", btc_sats: "100000", noid_micronoid: "500000001" }))
+  );
 });
 
 test("caps, dust floors, and invalid field rejection", () => {

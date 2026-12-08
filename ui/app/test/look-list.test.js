@@ -44,12 +44,17 @@ test("a row without give and get (an older answer, a folder that cannot be read)
 });
 
 test("a half that is not a coin and a figure is not drawn: the row falls back to the label", async () => {
-  for (const bad of [{ text: "5", coin: "btc" }, { text: "<b>", coin: "noid" }, { text: "", coin: "eth" }, { text: 5, coin: "noid" }, null, "5 NOID"]) {
+  for (const bad of [{ text: "5", coin: "doge" }, { text: "<b>", coin: "noid" }, { text: "", coin: "eth" }, { text: 5, coin: "noid" }, null, "5 NOID"]) {
     const pg = await page({ swaps: [F.summary({ active: true, phase: "created", give: bad, get: { text: "0.001", coin: "eth" } })] });
     const row = rowsOf(pg)[0];
     assert.equal(row.querySelector(".pg-pair"), null, JSON.stringify(bad));
     assert.ok(row.querySelector("strong"), JSON.stringify(bad));
   }
+  const pgBtc = await page({ swaps: [F.summary({ active: true, phase: "created", give: { text: "5", coin: "btc" }, get: { text: "100", coin: "noid" } })] });
+  const btcPair = rowsOf(pgBtc)[0].querySelector(".pg-pair");
+  assert.ok(btcPair, "btc is a known coin and draws a valid .pg-pair");
+  const btcAmts = btcPair.all((n) => n.tag === "span" && has(n, "amt"));
+  assert.deepEqual(btcAmts.map((a) => [a.querySelector(".num").textContent, a.querySelector(".tic").textContent]), [["5", "BTC"], ["100", "NOID"]]);
 });
 
 test("state words, the until line and the chips of a row: the words are a span (not a chip), at most the three chips of today", async () => {

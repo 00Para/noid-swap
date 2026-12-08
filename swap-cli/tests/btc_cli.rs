@@ -182,14 +182,14 @@ fn write_btc_fixture(path: &Path, snap: &BtcNodeSnapshot) {
 }
 
 #[test]
-fn btc_gates_cli_and_mainnet_fail_closed() {
-    assert!(!BTC_MAINNET_ENABLED);
+fn btc_gates_cli_and_mainnet_v060_activation() {
+    assert!(BTC_MAINNET_ENABLED);
     assert!(BTC_MAINNET.validate().is_ok());
     assert!(BTC_SIGNET.validate().is_ok());
     assert!(BTC_REGTEST.validate().is_ok());
-    assert!(ensure_profile_enabled(BtcProfileName::BtcMainnet).is_err());
+    assert!(ensure_profile_enabled(BtcProfileName::BtcMainnet).is_ok());
 
-    // `btc gates --profile btc-mainnet` prints exact slow-BTC/tau_fast_s constants & mainnet_enabled=false
+    // `btc gates --profile btc-mainnet` prints exact slow-BTC/tau_fast_s constants & mainnet_enabled=true
     let (ok, stdout, stderr) = run_cli(&["btc", "gates", "--profile", "btc-mainnet"], &[], None);
     assert!(ok, "stderr: {stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
@@ -200,8 +200,8 @@ fn btc_gates_cli_and_mainnet_fail_closed() {
     assert_eq!(v["rhs_i1"], 2_011);
     assert_eq!(v["alice_cutoff_blocks"], 6);
     assert_eq!(v["min_confirmations"], 3);
-    assert_eq!(v["mainnet_enabled"], false);
-    assert_eq!(v["profile_enabled"], false);
+    assert_eq!(v["mainnet_enabled"], true);
+    assert_eq!(v["profile_enabled"], true);
     assert_eq!(
         v["genesis_hash"],
         "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
@@ -222,19 +222,24 @@ fn btc_gates_cli_and_mainnet_fail_closed() {
     assert_eq!(vr["rhs_i1"], 141);
     assert_eq!(vr["requires_second_node"], false);
 
-    // `btc new-alice --profile btc-mainnet` MUST FAIL CLOSED!
+    // `btc new-alice --profile btc-mainnet` succeeds within [10_000, 25_000_000] sats and emits bc1q P2WSH
     let dir = tempfile::tempdir().unwrap();
     let cast = htlc_harness::Cast::new();
     let pass_file = dir.path().join("pass.txt");
+    let reg_file = dir.path().join("registry.json");
     write_pass_file(&pass_file, "strong-passphrase-12345\n");
-    let (ok_m, _, err_m) = run_cli(
+    let main_swap = dir.path().join("m.swap.json");
+    let main_bundle = dir.path().join("m.bundle.json");
+    let (ok_m, out_m, err_m) = run_cli(
         &[
             "btc",
             "new-alice",
             "--out",
-            dir.path().join("m.swap.json").to_str().unwrap(),
+            main_swap.to_str().unwrap(),
             "--bundle",
-            dir.path().join("m.bundle.json").to_str().unwrap(),
+            main_bundle.to_str().unwrap(),
+            "--registry",
+            reg_file.to_str().unwrap(),
             "--profile",
             "btc-mainnet",
             "--sats",
@@ -262,8 +267,57 @@ fn btc_gates_cli_and_mainnet_fail_closed() {
         &[],
         None,
     );
-    assert!(!ok_m);
-    assert!(err_m.contains("btc-mainnet is disabled"), "{err_m}");
+    assert!(ok_m, "stderr: {err_m}");
+    let vm: Value = serde_json::from_str(&out_m).unwrap();
+    assert_eq!(vm["profile"], "btc-mainnet");
+    assert_eq!(vm["network"], "mainnet");
+    assert!(
+        vm["p2wsh_address"].as_str().unwrap_or("").starts_with("bc1q"),
+        "expected bc1q address: {vm}"
+    );
+
+    // Mainnet sats caps are strictly enforced: < 10_000 and > 25_000_000 refused
+    for (tag, bad_sats) in [("low", "9999"), ("high", "25000001")] {
+        let (ok_bad, _, err_bad) = run_cli(
+            &[
+                "btc",
+                "new-alice",
+                "--out",
+                dir.path().join(format!("m-{tag}.swap.json")).to_str().unwrap(),
+                "--bundle",
+                dir.path().join(format!("m-{tag}.bundle.json")).to_str().unwrap(),
+                "--registry",
+                reg_file.to_str().unwrap(),
+                "--profile",
+                "btc-mainnet",
+                "--sats",
+                bad_sats,
+                "--alice-btc-pubkey",
+                PUB_G,
+                "--bob-btc-pubkey",
+                PUB_2G,
+                "--alice-noid",
+                &cast.alice.to_bech32(),
+                "--bob-noid",
+                &cast.bob.to_bech32(),
+                "--amount-micronoid",
+                "10000000",
+                "--fee-estimate",
+                "5800",
+                "--h-create",
+                "300000",
+                "--locktime",
+                "900000",
+                "--passphrase-file",
+                pass_file.to_str().unwrap(),
+                "--fast-kdf",
+            ],
+            &[],
+            None,
+        );
+        assert!(!ok_bad, "btc-mainnet must reject sats={bad_sats}");
+        assert!(!err_bad.is_empty());
+    }
 }
 
 #[test]

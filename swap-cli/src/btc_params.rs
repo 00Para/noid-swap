@@ -5,10 +5,11 @@
 //! nominal, `1,200 s` slow-block budget). Every calculation in this module uses exact integer arithmetic
 //! (zero IEEE-754 floating-point math for satoshis, micro-NOID, or timing budgets).
 //!
-//! # Mainnet Fail-Closed Guard
-//! [`BTC_MAINNET_ENABLED`] is `false`. Until `equiv/zkvm` is upgraded past `GHSA-g6qg-9j8p-7j87` and
-//! end-to-end live regtest/signet verification completes, every state-changing or signing command
-//! (`new-alice`, `new-bob`, `tick`, `claim`) refuses `btc-mainnet` unconditionally.
+//! # Mainnet Activation Guard
+//! [`BTC_MAINNET_ENABLED`] is `true` (v0.6.0, following the `risc0-zkvm 3.1.0` upgrade + 2-machine
+//! reproducible Docker `EQUIV_IMAGE_ID` verification + real Bitcoin Core `v32.1.0` regtest + live
+//! public Signet dual-Esplora soaks). If flipped back to `false`, every state-changing or signing
+//! command (`new-alice`, `new-bob`, `tick`, `claim`) refuses `btc-mainnet` unconditionally.
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,9 +21,9 @@ use crate::params::{
     TAU_NOM_S, TRIAL_START_HEIGHT, V2_1_ACTIVATION_HEIGHT,
 };
 
-/// Mainnet fail-closed guard: `btc-mainnet` is refused by `new-alice`, `new-bob`, `tick`, and `claim`
-/// until `equiv/zkvm` is upgraded past `GHSA-g6qg-9j8p-7j87` and live regtest/signet verification completes.
-pub const BTC_MAINNET_ENABLED: bool = false;
+/// Mainnet activation flag (v0.6.0: `true`, matching `btc/src/network.js` and `ui/app/lib/btc-invitation.js`).
+/// If flipped back to `false`, `btc-mainnet` fails closed across `new-alice`, `new-bob`, `tick`, `claim`, and `maker`.
+pub const BTC_MAINNET_ENABLED: bool = true;
 
 /// Bitcoin nominal block interval (seconds).
 pub const BTC_NOMINAL_BLOCK_S: u64 = 600;
@@ -240,7 +241,7 @@ pub struct BtcGates {
     pub rhs_i1: u64,
 }
 
-/// Bitcoin mainnet profile (fail-closed while [`BTC_MAINNET_ENABLED`] is `false`).
+/// Bitcoin mainnet profile (enabled in v0.6.0 via [`BTC_MAINNET_ENABLED`]; fails closed if switched to `false`).
 ///
 /// Aligned with `docs/protocol-design.md` §4.1 & §4.4: `N_btc = t_b_offset_blocks = 24` (~4 h nominal),
 /// `k_refund = 5` (29 BTC blocks total at slow `1,200 s` = `34,800 s`, strictly more conservative than
@@ -757,7 +758,7 @@ mod tests {
         }
 
         // Exact pinned constants (aligned with docs/protocol-design.md §4.1 & §4.4 and slow-BTC / tau_fast_s (I1))
-        assert!(!BTC_MAINNET_ENABLED);
+        assert!(BTC_MAINNET_ENABLED);
         assert_eq!(BTC_MAINNET.d_offset, 2_150);
         assert_eq!(BTC_MAINNET.t_b_offset_blocks, 24);
         assert_eq!(BTC_MAINNET.k_refund, 5);
@@ -822,13 +823,17 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_fails_closed() {
-        assert_eq!(
-            ensure_profile_enabled(BtcProfileName::BtcMainnet),
-            Err(BtcGateError::MainnetDisabled)
-        );
+    fn all_profiles_enabled_with_mainnet_v060_guardrails() {
+        assert!(BTC_MAINNET_ENABLED);
+        assert!(ensure_profile_enabled(BtcProfileName::BtcMainnet).is_ok());
         assert!(ensure_profile_enabled(BtcProfileName::BtcSignet).is_ok());
         assert!(ensure_profile_enabled(BtcProfileName::BtcRegtest).is_ok());
+        // Mainnet guardrails remain strictly pinned
+        assert!(BTC_MAINNET.requires_second_node);
+        assert_eq!(BTC_MAINNET.min_confirmations, 3);
+        assert_eq!(BTC_MAINNET.min_lock_sats, 10_000);
+        assert_eq!(BTC_MAINNET.max_lock_sats, 25_000_000);
+        assert_eq!(BTC_MAINNET.max_noid_micro, 500_000_000);
     }
 
     #[test]

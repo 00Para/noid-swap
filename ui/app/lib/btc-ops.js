@@ -3,8 +3,8 @@
  * Bitcoin (`BTC`) swap operations & CLI/live.js orchestration backend.
  *
  * Strictly zero-secret-leakage and fail-closed:
- *   - `BTC_MAINNET_ENABLED = false`: `btc-mainnet` / `mainnet` ALWAYS fails closed with
- *     `409 MAINNET_DISABLED` across EVERY operation (cannot be bypassed by caller options).
+ *   - `BTC_MAINNET_ENABLED = true`: `btc-mainnet` / `mainnet` is enabled for v0.6.0 with strict
+ *     dual-explorer & dual-node enforcement (and fails closed with `409 MAINNET_DISABLED` if ever disabled).
  *   - Swap files (`*.btc.json`), sibling files (`*.bundle.json`), and WIF key files (`*.wif`)
  *     are strictly contained inside `realpath(btcDir)` with `lstatSync` symlink refusal,
  *     1 MiB swap file cap, and strict POSIX `0600` mode enforcement on WIF and wallet files.
@@ -34,11 +34,14 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 // Pinned RISC Zero equivalence guest image id (`swap-cli/src/params.rs::EQUIV_IMAGE_ID`).
 const EQUIV_IMAGE_ID_HEX = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
 
-// Default Signet Esplora endpoints and fee rate policy (`btc/src/esplora.js` parity).
+// Default Esplora endpoints and fee rate policy (`btc/src/esplora.js` parity).
 const DEFAULT_PRIMARY_EXPLORER = "https://mempool.space/signet/api";
 const DEFAULT_FALLBACK_EXPLORER = "https://blockstream.info/signet/api";
+const MAINNET_PRIMARY_EXPLORER = "https://mempool.space/api";
+const MAINNET_FALLBACK_EXPLORER = "https://blockstream.info/api";
 const MIN_FEE_RATE = 1;
 const DEFAULT_MAX_FEE_RATE = 50;
+const MAINNET_DEFAULT_MAX_FEE_RATE = 200;
 const MAX_FEE_RATE = 2000;
 
 const BTC_MAINNET_ENABLED = btcInvitation.BTC_MAINNET_ENABLED;
@@ -121,7 +124,7 @@ const PROFILE_META = Object.freeze({
     confirmLabel: "MAINNET",
     requiresDualNode: true,
     allowSingleNodeOverride: false,
-    liveJsSupported: false,
+    liveJsSupported: true,
   }),
 });
 
@@ -616,31 +619,55 @@ function isLoopbackHost(hostname) {
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
 
+function normalizeMappedIpv4Host(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/\.+$/, "");
+  const mHex = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(h);
+  if (mHex) {
+    const hi = parseInt(mHex[1], 16);
+    const lo = parseInt(mHex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  const mDot = /^\[::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]$/.exec(h);
+  if (mDot) return mDot[1];
+  return h;
+}
+
 function explorerHostIdentity(rawUrl) {
   const u = new URL(rawUrl);
-  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const host = normalizeMappedIpv4Host(u.hostname);
   if (!isLoopbackHost(host)) {
-    // Match btc/src/esplora.js::hostIdentity: non-loopback deduplicated by origin so two paths on
-    // the same host cannot satisfy --require-dual.
-    return u.origin.toLowerCase();
+    // Non-loopback deduplicated strictly by normalized host (stripping trailing DNS dots,
+    // normalizing IPv4-mapped IPv6, ignoring port and path — matching rpcDistinctKey) so two
+    // ports, paths, or host aliases on the same host cannot satisfy --require-dual.
+    return host;
   }
   const normPath = u.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  return `${u.origin.toLowerCase()}${normPath}`;
+  const portPart = u.port ? `:${u.port}` : "";
+  return `${u.protocol.toLowerCase()}//${host}${portPart}${normPath}`;
 }
 
 /**
- * Validate a Bitcoin Signet Esplora base URL matching `btc/src/esplora.js::assertSignetBase`.
+ * Validate a Bitcoin Esplora base URL for `"signet"` or `"mainnet"` (`btc/src/esplora.js` parity).
  * Enforces:
- *   - http(s) URL, no embedded userinfo, no query string, no fragment
+ *   - http(s) URL, no embedded userinfo, no trailing-dot hostname, no query string, no fragment,
+ *     no path traversal, no backslashes, no percent-encoded characters (`%`) in path
  *   - HTTPS required for non-loopback hosts
- *   - normalized path contains `/signet/` (or ends with `/signet`)
+ *   - On `"signet"`: normalized path contains `/signet/` (or ends with `/signet`)
+ *   - On `"mainnet"`: refuses testnet/signet/regtest/liquid/mutinynet path and hostname markers (`code: "NON_MAINNET_EXPLORER"`)
  */
-function validateSignetExplorerUrl(raw, label = "BTC API URL") {
+function validateBtcExplorerUrl(raw, network = "signet", label = "BTC API URL") {
+  const normNet = String(network || "signet").trim().toLowerCase().replace(/^btc-/, "");
+  if (normNet !== "signet" && normNet !== "mainnet") {
+    throw btcError(`Unsupported explorer network "${stripControlChars(network)}"`, { status: 400 });
+  }
   if (typeof raw !== "string") {
     throw btcError(`${label} must be a string`, { status: 400 });
   }
   if (/[\x00-\x1f\x7f]/.test(raw) || raw.trim() !== raw || raw.length === 0) {
     throw btcError(`${label} must not be empty or contain whitespace/control characters`, { status: 400 });
+  }
+  if (/(?:^|\/)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|$)/i.test(raw) || raw.includes("\\")) {
+    throw btcError(`${label} must not contain path traversal segments`, { status: 400 });
   }
   let u;
   try {
@@ -654,6 +681,9 @@ function validateSignetExplorerUrl(raw, label = "BTC API URL") {
   if (u.username || u.password) {
     throw btcError(`${label} must not embed username/password credentials`, { status: 400 });
   }
+  if (u.hostname.endsWith(".")) {
+    throw btcError(`${label} hostname must not have a trailing dot`, { status: 400 });
+  }
   if (u.protocol === "http:" && !isLoopbackHost(u.hostname)) {
     throw btcError(`${label} must use https:// for non-loopback host ${u.host}`, { status: 400 });
   }
@@ -663,37 +693,74 @@ function validateSignetExplorerUrl(raw, label = "BTC API URL") {
   if (u.hash) {
     throw btcError(`${label} must not contain a URL fragment`, { status: 400 });
   }
+  if (u.pathname.includes("%") || raw.includes("\\")) {
+    throw btcError(`${label} must not contain percent-encoded characters or backslashes in the path`, { status: 400 });
+  }
   const normPath = u.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  if (!/\/signet(\/|$)/.test(normPath)) {
-    throw btcError(
-      `${label} is not a Signet explorer endpoint (path must contain "/signet/"; mainnet explorers are refused)`,
-      { status: 400, code: "NON_SIGNET_EXPLORER" }
-    );
+  if (normNet === "mainnet") {
+    if (
+      /\/(signet|testnet|testnet3|testnet4|regtest|liquid|liquidtestnet)(\/|$)/i.test(normPath) ||
+      /(?:^|\.)(signet|testnet|testnet3|testnet4|regtest|liquid|liquidtestnet|mutinynet)(?:\.|$)/i.test(u.hostname)
+    ) {
+      throw btcError(
+        `${label} appears to be a non-mainnet explorer endpoint (refusing signet/testnet/regtest/liquid/mutinynet endpoint on mainnet)`,
+        { status: 400, code: "NON_MAINNET_EXPLORER" }
+      );
+    }
+  } else {
+    if (!/\/signet(\/|$)/.test(normPath)) {
+      throw btcError(
+        `${label} is not a Signet explorer endpoint (path must contain "/signet/"; mainnet explorers are refused)`,
+        { status: 400, code: "NON_SIGNET_EXPLORER" }
+      );
+    }
   }
   u.pathname = normPath;
   return u.toString().replace(/\/+$/, "");
 }
 
 /**
- * Validate primary + optional fallback Signet explorer URLs and `--require-dual`.
+ * Validate a Bitcoin Signet Esplora base URL matching `btc/src/esplora.js::assertSignetBase`.
  */
-function validateBtcExplorers({ apiUrl, apiFallbackUrl, requireDual = false } = {}) {
-  const primaryRaw = apiUrl === undefined || apiUrl === null || apiUrl === "" ? DEFAULT_PRIMARY_EXPLORER : apiUrl;
-  const primary = validateSignetExplorerUrl(primaryRaw, "api_url");
+function validateSignetExplorerUrl(raw, label = "BTC API URL") {
+  return validateBtcExplorerUrl(raw, "signet", label);
+}
+
+/**
+ * Validate primary + optional fallback Bitcoin explorer URLs and `--require-dual`.
+ * On `"mainnet"` (`profile: "btc-mainnet"` or `network: "mainnet"`), ALWAYS forces `requireDual: true`
+ * and requires two distinct validated mainnet explorer hosts.
+ */
+function validateBtcExplorers({ apiUrl, apiFallbackUrl, requireDual = false, network, profile } = {}) {
+  const netRaw =
+    network !== undefined && network !== null && network !== ""
+      ? String(network)
+      : profile !== undefined && profile !== null && profile !== ""
+        ? String(profile)
+        : "signet";
+  const normNet = netRaw.trim().toLowerCase().replace(/^btc-/, "");
+  const isMainnet = normNet === "mainnet";
+  const effectiveNet = isMainnet ? "mainnet" : "signet";
+  const defaultPrimary = isMainnet ? MAINNET_PRIMARY_EXPLORER : DEFAULT_PRIMARY_EXPLORER;
+  const defaultFallback = isMainnet ? MAINNET_FALLBACK_EXPLORER : DEFAULT_FALLBACK_EXPLORER;
+  const effectiveRequireDual = isMainnet ? true : requireDual === true;
+
+  const primaryRaw = apiUrl === undefined || apiUrl === null || apiUrl === "" ? defaultPrimary : apiUrl;
+  const primary = validateBtcExplorerUrl(primaryRaw, effectiveNet, "api_url");
 
   let fallback = null;
   if (apiFallbackUrl === undefined) {
-    fallback = validateSignetExplorerUrl(DEFAULT_FALLBACK_EXPLORER, "api_fallback_url");
-    // If caller supplied DEFAULT_FALLBACK_EXPLORER as their primary and omitted fallback, avoid self-collision.
+    fallback = validateBtcExplorerUrl(defaultFallback, effectiveNet, "api_fallback_url");
+    // If caller supplied defaultFallback as their primary and omitted fallback, avoid self-collision.
     if (explorerHostIdentity(primary) === explorerHostIdentity(fallback)) {
-      if (explorerHostIdentity(primary) !== explorerHostIdentity(DEFAULT_PRIMARY_EXPLORER)) {
-        fallback = DEFAULT_PRIMARY_EXPLORER;
+      if (explorerHostIdentity(primary) !== explorerHostIdentity(defaultPrimary)) {
+        fallback = defaultPrimary;
       } else {
         fallback = null;
       }
     }
   } else if (apiFallbackUrl !== null && apiFallbackUrl !== "") {
-    fallback = validateSignetExplorerUrl(apiFallbackUrl, "api_fallback_url");
+    fallback = validateBtcExplorerUrl(apiFallbackUrl, effectiveNet, "api_fallback_url");
     if (explorerHostIdentity(primary) === explorerHostIdentity(fallback)) {
       throw btcError(
         `api_url and api_fallback_url must use distinct explorer hosts (both resolve to ${redactOneUrl(primary)})`,
@@ -702,8 +769,13 @@ function validateBtcExplorers({ apiUrl, apiFallbackUrl, requireDual = false } = 
     }
   }
 
-  if (requireDual === true && !fallback) {
-    throw btcError("--require-dual requires 2 distinct verified Signet explorer URLs", { status: 400 });
+  if (effectiveRequireDual && !fallback) {
+    throw btcError(
+      isMainnet
+        ? "btc-mainnet requires 2 distinct verified Mainnet explorer URLs (--require-dual cannot be disabled)"
+        : "--require-dual requires 2 distinct verified Signet explorer URLs",
+      { status: 400 }
+    );
   }
 
   const urls = fallback ? [primary, fallback] : [primary];
@@ -711,12 +783,15 @@ function validateBtcExplorers({ apiUrl, apiFallbackUrl, requireDual = false } = 
     primary,
     fallback,
     urls,
-    requireDual: requireDual === true,
+    requireDual: effectiveRequireDual,
   };
 }
 
-function validateFeeRateOptions({ feeRate, maxFeeRate } = {}) {
-  let maxCap = DEFAULT_MAX_FEE_RATE;
+function validateFeeRateOptions({ feeRate, maxFeeRate, network, profile } = {}) {
+  const isMainnet =
+    (typeof network === "string" && network.trim().toLowerCase().replace(/^btc-/, "") === "mainnet") ||
+    (typeof profile === "string" && profile.trim().toLowerCase() === "btc-mainnet");
+  let maxCap = isMainnet ? MAINNET_DEFAULT_MAX_FEE_RATE : DEFAULT_MAX_FEE_RATE;
   if (maxFeeRate !== undefined && maxFeeRate !== null && maxFeeRate !== "") {
     const s = String(maxFeeRate).trim();
     if (!POS_UINT_RE.test(s)) {
@@ -747,7 +822,7 @@ function validateFeeRateOptions({ feeRate, maxFeeRate } = {}) {
 
 function rpcDistinctKey(rawUrl) {
   const u = new URL(rawUrl);
-  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const host = normalizeMappedIpv4Host(u.hostname);
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
   if (isLoopbackHost(host)) return `loopback:${port}`;
   return host;
@@ -786,6 +861,14 @@ function validateOneRpcUrl(raw, allowPlainHttp, opts = {}) {
 function validateRpcPair({ profile, rpc, rpc2, allowSingleNode = false, allowPlainHttp = false, label = "Parano1d" }) {
   const meta = profileMeta(profile);
   const mainnet = meta.profile === "btc-mainnet";
+  if (mainnet && allowPlainHttp === true) {
+    throw btcError("btc-mainnet forbids --allow-plain-http", { status: 400 });
+  }
+  if (allowSingleNode === true && !meta.allowSingleNodeOverride) {
+    throw btcError(`${meta.profile} forbids single-node override (2 distinct ${label} RPC URLs required)`, {
+      status: 400,
+    });
+  }
   const effectiveAllowPlain = mainnet ? false : allowPlainHttp === true;
 
   const urls = [];
@@ -810,9 +893,12 @@ function validateRpcPair({ profile, rpc, rpc2, allowSingleNode = false, allowPla
   if (urls.length === 0) {
     throw btcError(`${label} RPC URL is required`, { status: 400 });
   }
-  if (meta.requiresDualNode && urls.length < 2 && allowSingleNode !== true) {
+  const singleNodeAllowed = allowSingleNode === true && meta.allowSingleNodeOverride;
+  if (meta.requiresDualNode && urls.length < 2 && !singleNodeAllowed) {
     throw btcError(
-      `${meta.profile} requires 2 distinct ${label} RPC URLs unless allow_single_node is explicitly enabled`,
+      meta.allowSingleNodeOverride
+        ? `${meta.profile} requires 2 distinct ${label} RPC URLs unless allow_single_node is explicitly enabled`
+        : `${meta.profile} requires 2 distinct ${label} RPC URLs (single-node override is forbidden on mainnet)`,
       { status: 400 }
     );
   }
@@ -1419,7 +1505,7 @@ function resolveProfileAndNetwork(params) {
   }
   assertBtcMainnetFailClosed(network);
   if (!network || !Object.prototype.hasOwnProperty.call(btcInvitation.BTC_NETWORK_SPECS, network)) {
-    throw btcError("Invalid or missing profile/network (expected btc-signet or btc-regtest)", { status: 400 });
+    throw btcError("Invalid or missing profile/network (expected btc-mainnet, btc-signet, or btc-regtest)", { status: 400 });
   }
   return {
     network,
@@ -1455,7 +1541,7 @@ function resolveUnitString({ units, decimal, decimals, label }) {
 
 /**
  * Build and encode a canonical `no1dinv1:` v4 Bitcoin invitation.
- * Fails closed (`409 MAINNET_DISABLED`) if `profile === "btc-mainnet"` or `network === "mainnet"`.
+ * Supports `btc-mainnet`, `btc-signet`, and `btc-regtest` (fails closed with `409 MAINNET_DISABLED` if `BTC_MAINNET_ENABLED` is disabled).
  */
 function buildAndEncodeBtcInvitation(params) {
   if (!params || typeof params !== "object" || Array.isArray(params)) {
@@ -2072,7 +2158,7 @@ function secureWipeAndCleanupSecretFile(secretFile, tmpDir, existingFd, fsMod = 
 // ------------------------------------------------------------------ Tip & WIF Keygen
 
 /**
- * Query Signet Bitcoin tip height and dual-explorer freshness via `btc/scripts/live.js tip`.
+ * Query Bitcoin tip height and dual-explorer freshness via `btc/scripts/live.js tip`.
  */
 async function runBtcTip(params = {}, deps = {}) {
   const tools = resolveToolPaths(deps);
@@ -2080,16 +2166,18 @@ async function runBtcTip(params = {}, deps = {}) {
   assertBtcMainnetFailClosed(profile);
   const meta = profileMeta(profile);
   if (!meta.liveJsSupported) {
-    throw btcError(`btc/scripts/live.js tip only supports btc-signet (got ${meta.profile})`, { status: 400 });
+    throw btcError(`btc/scripts/live.js tip only supports btc-signet and btc-mainnet (got ${meta.profile})`, { status: 400 });
   }
 
   const explorers = validateBtcExplorers({
     apiUrl: params.apiUrl,
     apiFallbackUrl: params.apiFallbackUrl,
-    requireDual: params.requireDual === true,
+    requireDual: meta.network === "mainnet" ? true : params.requireDual === true,
+    network: meta.network,
+    profile: meta.profile,
   });
 
-  const args = [tools.liveJsPath, "tip"];
+  const args = [tools.liveJsPath, "tip", "--network", meta.network];
   if (explorers.requireDual) args.push("--require-dual");
 
   const res = await execTool(
@@ -2110,11 +2198,11 @@ async function runBtcTip(params = {}, deps = {}) {
   if (secrets.hasSecretField(cleanTip)) {
     throw btcError("Internal guard: secret field leaked from tip output", { status: 500 });
   }
-  return { ok: true, tip: cleanTip };
+  return { ok: true, network: meta.network, tip: cleanTip };
 }
 
 /**
- * Generate an atomic `0600` Signet WIF key file strictly inside `btcDir` via `btc/scripts/live.js keygen`.
+ * Generate an atomic `0600` Bitcoin WIF key file strictly inside `btcDir` via `btc/scripts/live.js keygen`.
  * NEVER returns WIF bytes or absolute filesystem paths — ONLY `{ ok: true, network, address, pubkey, keyFile: basename }`.
  */
 async function keygenBtcWif(params = {}, deps = {}) {
@@ -2124,7 +2212,7 @@ async function keygenBtcWif(params = {}, deps = {}) {
   assertBtcMainnetFailClosed(profile);
   const meta = profileMeta(profile);
   if (!meta.liveJsSupported) {
-    throw btcError(`btc/scripts/live.js keygen only supports btc-signet (got ${meta.profile})`, { status: 400 });
+    throw btcError(`btc/scripts/live.js keygen only supports btc-signet and btc-mainnet (got ${meta.profile})`, { status: 400 });
   }
 
   const btcDir = params.btcDir || deps.btcDir;
@@ -2150,20 +2238,20 @@ async function keygenBtcWif(params = {}, deps = {}) {
 
   const res = await execTool(
     tools.nodePath,
-    [tools.liveJsPath, "keygen", "--out", wifPath],
+    [tools.liveJsPath, "keygen", "--network", meta.network, "--out", wifPath],
     { toolKind: "liveJs", cwd: realDir },
     deps
   );
   const rawOut = parseJsonToolOutput(res, "live.js keygen");
 
-  // Validate returned pubkey & Signet address; NEVER pass through any WIF/key material.
+  // Validate returned pubkey & address against meta.network; NEVER pass through any WIF/key material.
   const pkCheck = btcInvitation.validateCompressedPubkey(rawOut.pubkey);
   if (!pkCheck.ok) {
     throw btcError(`live.js keygen returned invalid pubkey: ${pkCheck.reason}`, { status: 500 });
   }
-  const addrCheck = btcInvitation.validateBtcAddress(rawOut.address, "signet");
+  const addrCheck = btcInvitation.validateBtcAddress(rawOut.address, meta.network);
   if (!addrCheck.ok) {
-    throw btcError(`live.js keygen returned invalid Signet address: ${addrCheck.reason}`, { status: 500 });
+    throw btcError(`live.js keygen returned invalid ${meta.network} address: ${addrCheck.reason}`, { status: 500 });
   }
 
   // Verify newly written WIF file permissions if present on disk (0600 on POSIX, non-symlink).
@@ -2173,7 +2261,7 @@ async function keygenBtcWif(params = {}, deps = {}) {
 
   const out = {
     ok: true,
-    network: "signet",
+    network: meta.network,
     address: addrCheck.address,
     pubkey: pkCheck.hex,
     keyFile: path.basename(wifPath),
@@ -2472,24 +2560,69 @@ async function createBtcSwap(params, deps = {}) {
       }
 
       let hCreateRaw = params.hCreate;
-      if ((hCreateRaw === undefined || hCreateRaw === null || hCreateRaw === "") && params.noidRpc) {
-        const cleanNoidRpc = validateOneRpcUrl(params.noidRpc, params.allowPlainHttp === true, {
-          profile: meta.profile,
-        });
-        const client = new HttpJsonRpc(cleanNoidRpc, "noid", { fetch: deps.fetch });
-        try {
-          const tip = await client.call("paranoid_blockCount", []);
-          if (!Number.isSafeInteger(tip) || tip <= 0) {
-            throw new Error("invalid tip height from Parano1d RPC");
+      if ((hCreateRaw === undefined || hCreateRaw === null || hCreateRaw === "") && (params.noidRpc || params.noidRpc2)) {
+        const isMainnet = meta.profile === "btc-mainnet";
+        const useDual = isMainnet || Boolean(params.noidRpc2) || (Array.isArray(params.noidRpc) && params.noidRpc.length > 1);
+        if (useDual) {
+          const pair = validateRpcPair({
+            profile: meta.profile,
+            rpc: params.noidRpc,
+            rpc2: params.noidRpc2,
+            allowSingleNode: false,
+            allowPlainHttp: params.allowPlainHttp === true,
+            label: "Parano1d",
+          });
+          if (pair.urls.length < 2) {
+            throw btcError(`${meta.profile} requires 2 distinct Parano1d RPC URLs to auto-fetch h_create`, {
+              status: 400,
+            });
           }
-          hCreateRaw = String(tip);
-        } catch (e) {
-          throw btcError(
-            `Failed to query Parano1d tip height for h_create: ${scrubUrlCreds((e && e.message) || e, {
-              urls: [cleanNoidRpc],
-            })}`,
-            { status: 502 }
-          );
+          const clients = pair.urls.map((u) => new HttpJsonRpc(u, "noid", { fetch: deps.fetch }));
+          let tips;
+          try {
+            tips = await Promise.all(
+              clients.map(async (client) => {
+                const tip = await client.call("paranoid_blockCount", []);
+                if (!Number.isSafeInteger(tip) || tip <= 0) {
+                  throw new Error("invalid tip height from Parano1d RPC");
+                }
+                return tip;
+              })
+            );
+          } catch (e) {
+            throw btcError(
+              `Failed to query Parano1d tip height for h_create: ${scrubUrlCreds((e && e.message) || e, {
+                urls: pair.urls,
+              })}`,
+              { status: 502 }
+            );
+          }
+          if (Math.abs(tips[0] - tips[1]) > 2) {
+            throw btcError(
+              `Parano1d RPC tip heights diverge by more than 2 blocks (${tips[0]} vs ${tips[1]}); refusing to auto-fill h_create`,
+              { status: 502, code: "RPC_TIP_DIVERGENCE" }
+            );
+          }
+          hCreateRaw = String(Math.min(tips[0], tips[1]));
+        } else {
+          const cleanNoidRpc = validateOneRpcUrl(params.noidRpc, params.allowPlainHttp === true, {
+            profile: meta.profile,
+          });
+          const client = new HttpJsonRpc(cleanNoidRpc, "noid", { fetch: deps.fetch });
+          try {
+            const tip = await client.call("paranoid_blockCount", []);
+            if (!Number.isSafeInteger(tip) || tip <= 0) {
+              throw new Error("invalid tip height from Parano1d RPC");
+            }
+            hCreateRaw = String(tip);
+          } catch (e) {
+            throw btcError(
+              `Failed to query Parano1d tip height for h_create: ${scrubUrlCreds((e && e.message) || e, {
+                urls: [cleanNoidRpc],
+              })}`,
+              { status: 502 }
+            );
+          }
         }
       }
       const hCreate = String(hCreateRaw ?? "").trim();
@@ -2884,8 +3017,15 @@ async function runBtcTick(params, deps = {}) {
 
   const write = params.write === true;
   const meta = profileMeta(swap.profile);
+  const isMainnet = meta.profile === "btc-mainnet";
   const allowSingleNode = params.allowSingleNode === true || params.singleNodeOk === true;
   const allowPlainHttp = params.allowPlainHttp === true;
+  if (isMainnet && allowSingleNode) {
+    throw btcError("btc-mainnet forbids single-node override (--single-node-ok)", { status: 400 });
+  }
+  if (isMainnet && allowPlainHttp) {
+    throw btcError("btc-mainnet forbids --allow-plain-http", { status: 400 });
+  }
 
   if (write && typeof deps.checkFolderGuard === "function") {
     await deps.checkFolderGuard(path.dirname(swapPath), { swapId: swap.id, action: "tick_write" });
@@ -2964,7 +3104,7 @@ async function runBtcTick(params, deps = {}) {
     if (Array.isArray(params.btcEsplora) && params.btcEsplora.length > 2) {
       throw btcError("At most 2 Bitcoin Esplora URLs are supported", { status: 400 });
     }
-    if (meta.profile === "btc-signet") {
+    if (meta.profile === "btc-signet" || meta.profile === "btc-mainnet") {
       const e1 = Array.isArray(params.btcEsplora) ? params.btcEsplora[0] : params.btcEsplora;
       const e2 =
         params.btcEsplora2 !== undefined
@@ -2975,7 +3115,9 @@ async function runBtcTick(params, deps = {}) {
       const validated = validateBtcExplorers({
         apiUrl: e1,
         apiFallbackUrl: e2,
-        requireDual: !allowSingleNode,
+        requireDual: isMainnet ? true : !allowSingleNode,
+        network: meta.network,
+        profile: meta.profile,
       });
       esploraUrls = validated.urls;
     } else {
@@ -2996,19 +3138,21 @@ async function runBtcTick(params, deps = {}) {
   }
 
   const needsSingleNode = noidCount < 2 || btcCount < 2;
-  if (meta.requiresDualNode && needsSingleNode && !allowSingleNode) {
+  if (meta.requiresDualNode && needsSingleNode && !(allowSingleNode && meta.allowSingleNodeOverride)) {
     throw btcError(
-      `${meta.profile} requires 2 distinct nodes per chain unless allow_single_node is explicitly enabled`,
+      meta.allowSingleNodeOverride
+        ? `${meta.profile} requires 2 distinct nodes per chain unless allow_single_node is explicitly enabled`
+        : `${meta.profile} requires 2 distinct nodes per chain (single-node override is forbidden on mainnet)`,
       { status: 400 }
     );
   }
-  if (needsSingleNode) args.push("--single-node-ok");
+  if (needsSingleNode && !isMainnet) args.push("--single-node-ok");
 
   if (allUrls.some((u) => u.toLowerCase().startsWith("https://"))) {
     args.push("--transport", "curl");
     if (tools.curlPath) args.push("--curl-path", tools.curlPath);
   }
-  if (allowPlainHttp) args.push("--allow-plain-http");
+  if (allowPlainHttp && !isMainnet) args.push("--allow-plain-http");
 
   if (params.spendTxid !== undefined && params.spendTxid !== null && params.spendTxid !== "") {
     const m = HEX32_RE.exec(String(params.spendTxid).trim());
@@ -3099,16 +3243,18 @@ async function runBtcStatus(params, deps = {}) {
   assertBtcMainnetFailClosed(swap.profile);
   const meta = profileMeta(swap.profile);
   if (!meta.liveJsSupported) {
-    throw btcError(`btc/scripts/live.js status only supports btc-signet (got ${meta.profile})`, { status: 400 });
+    throw btcError(`btc/scripts/live.js status only supports btc-signet and btc-mainnet (got ${meta.profile})`, { status: 400 });
   }
 
   const explorers = validateBtcExplorers({
     apiUrl: params.apiUrl,
     apiFallbackUrl: params.apiFallbackUrl,
-    requireDual: params.requireDual === true,
+    requireDual: meta.network === "mainnet" ? true : params.requireDual === true,
+    network: meta.network,
+    profile: meta.profile,
   });
 
-  const args = [tools.liveJsPath, "status", "--swap", swapPath];
+  const args = [tools.liveJsPath, "status", "--network", meta.network, "--swap", swapPath];
   const explicitLock = parseOutpointParam({ lock: params.lock, txid: params.txid, vout: params.vout });
   if (explicitLock) {
     args.push("--lock", explicitLock);
@@ -3143,6 +3289,7 @@ async function runBtcStatus(params, deps = {}) {
   }
   return {
     ok: true,
+    network: meta.network,
     status: cleanStatus,
     swap,
   };
@@ -3173,8 +3320,15 @@ async function runBtcClaimNoid(params, deps = {}) {
   }
 
   const meta = profileMeta(swap.profile);
+  const isMainnet = meta.profile === "btc-mainnet";
   const allowSingleNode = params.allowSingleNode === true || params.singleNodeOk === true;
   const allowPlainHttp = params.allowPlainHttp === true;
+  if (isMainnet && allowSingleNode) {
+    throw btcError("btc-mainnet forbids single-node override (--single-node-ok)", { status: 400 });
+  }
+  if (isMainnet && allowPlainHttp) {
+    throw btcError("btc-mainnet forbids --allow-plain-http", { status: 400 });
+  }
   const args = ["btc", "claim", "--swap", swapPath];
   const allUrls = [];
 
@@ -3185,6 +3339,8 @@ async function runBtcClaimNoid(params, deps = {}) {
     args.push("--noid-fixture", path.resolve(String(params.noidFixture)));
     if (params.noidFixture2) {
       args.push("--noid-fixture-2", path.resolve(String(params.noidFixture2)));
+    } else if (isMainnet) {
+      throw btcError("btc-mainnet requires 2 distinct Parano1d sources", { status: 400 });
     } else if (meta.requiresDualNode || allowSingleNode) {
       args.push("--single-node-ok");
     }
@@ -3199,7 +3355,7 @@ async function runBtcClaimNoid(params, deps = {}) {
     });
     args.push("--noid-rpc", noidList.urls[0]);
     if (noidList.urls[1]) args.push("--noid-rpc-2", noidList.urls[1]);
-    if (noidList.singleNode) args.push("--single-node-ok");
+    if (noidList.singleNode && !isMainnet) args.push("--single-node-ok");
     allUrls.push(...noidList.urls);
 
     if (Array.isArray(params.submitRpcs)) {
@@ -3213,7 +3369,7 @@ async function runBtcClaimNoid(params, deps = {}) {
       args.push("--transport", "curl");
       if (tools.curlPath) args.push("--curl-path", tools.curlPath);
     }
-    if (allowPlainHttp) args.push("--allow-plain-http");
+    if (allowPlainHttp && !isMainnet) args.push("--allow-plain-http");
   }
 
   if (params.fee !== undefined && params.fee !== null && params.fee !== "") {
@@ -3376,13 +3532,32 @@ async function runBtcHtlcAction(params, deps = {}) {
   const swap = readBtcSwapPublic(swapPath, { fs: fsMod });
   assertBtcMainnetFailClosed(swap.profile);
   const meta = profileMeta(swap.profile);
+  const isMainnet = meta.network === "mainnet";
   if (!meta.liveJsSupported) {
-    throw btcError(`btc/scripts/live.js ${action} only supports btc-signet (got ${meta.profile})`, { status: 400 });
+    throw btcError(`btc/scripts/live.js ${action} only supports btc-signet and btc-mainnet (got ${meta.profile})`, { status: 400 });
   }
 
   const expectedRole = action === "claim" ? "alice" : "bob";
   if (swap.role !== expectedRole) {
     throw btcError(`Action "${action}" requires a "${expectedRole}" swap file, got "${swap.role}"`, { status: 400 });
+  }
+
+  // Defense-in-depth Mainnet safety guards before spawning live.js.
+  if (isMainnet) {
+    if (params.allowNoIntent === true) {
+      throw btcError("btc-mainnet forbids --allow-no-intent (post-broadcast RBF handles replacement automatically)", {
+        status: 400,
+      });
+    }
+    if (action === "claim" && params.allowUnconfirmed === true) {
+      throw btcError("btc-mainnet forbids --allow-unconfirmed on claim", { status: 400 });
+    }
+    if (action === "claim" && params.ignoreCutoff === true) {
+      throw btcError("btc-mainnet forbids --ignore-cutoff on claim", { status: 400 });
+    }
+    if (action === "lock" && params.allowSmallLock === true) {
+      throw btcError("btc-mainnet forbids --allow-small-lock on lock", { status: 400 });
+    }
   }
 
   const send = params.send === true;
@@ -3398,9 +3573,9 @@ async function runBtcHtlcAction(params, deps = {}) {
 
   let toAddress = null;
   if (action === "claim" || action === "refund") {
-    const toCheck = btcInvitation.validateBtcAddress(params.to, "signet");
+    const toCheck = btcInvitation.validateBtcAddress(params.to, meta.network);
     if (!toCheck.ok) {
-      throw btcError(`Invalid --to Signet address: ${toCheck.reason}`, {
+      throw btcError(`Invalid --to ${meta.network} address: ${toCheck.reason}`, {
         status: toCheck.code === "MAINNET_DISABLED" ? 409 : 400,
         code: toCheck.code,
       });
@@ -3413,12 +3588,21 @@ async function runBtcHtlcAction(params, deps = {}) {
   const explorers = validateBtcExplorers({
     apiUrl: params.apiUrl,
     apiFallbackUrl: params.apiFallbackUrl,
-    requireDual: params.requireDual === true,
+    requireDual: isMainnet ? true : params.requireDual === true,
+    network: meta.network,
+    profile: meta.profile,
   });
-  const fees = validateFeeRateOptions({ feeRate: params.feeRate, maxFeeRate: params.maxFeeRate });
+  const fees = validateFeeRateOptions({
+    feeRate: params.feeRate,
+    maxFeeRate: params.maxFeeRate,
+    network: meta.network,
+    profile: meta.profile,
+  });
 
   const baseLiveArgs = [
     action,
+    "--network",
+    meta.network,
     "--swap",
     swapPath,
     "--key-file",
@@ -3449,6 +3633,9 @@ async function runBtcHtlcAction(params, deps = {}) {
         const mc = Number(String(params.minConfirmations).trim());
         if (!Number.isSafeInteger(mc) || mc < 1 || mc > 100) {
           throw btcError("min_confirmations must be an integer in 1..100", { status: 400 });
+        }
+        if (isMainnet && mc < 3) {
+          throw btcError("btc-mainnet requires min_confirmations >= 3 on claim", { status: 400 });
         }
         baseLiveArgs.push("--min-confirmations", String(mc));
       }
@@ -3598,6 +3785,7 @@ async function runBtcHtlcAction(params, deps = {}) {
 
     return {
       ok: true,
+      network: meta.network,
       action,
       confirmKind: action,
       dryRun: !send,
@@ -3654,6 +3842,9 @@ function getCapabilities(btcDir, deps = {}) {
       maxLockSats: netSpec.maxLockSats.toString(),
       minLockBtc: btcInvitation.formatSatsToBtc(netSpec.minLockSats),
       maxLockBtc: btcInvitation.formatSatsToBtc(netSpec.maxLockSats),
+      defaultPrimaryExplorer: p === "btc-mainnet" ? MAINNET_PRIMARY_EXPLORER : p === "btc-signet" ? DEFAULT_PRIMARY_EXPLORER : null,
+      defaultFallbackExplorer: p === "btc-mainnet" ? MAINNET_FALLBACK_EXPLORER : p === "btc-signet" ? DEFAULT_FALLBACK_EXPLORER : null,
+      defaultMaxFeeRate: p === "btc-mainnet" ? MAINNET_DEFAULT_MAX_FEE_RATE : DEFAULT_MAX_FEE_RATE,
       minNoid: formatUnits(netSpec.minNoidMicro, 6),
       maxNoid: formatUnits(netSpec.maxNoidMicro, 6),
     };
@@ -3705,8 +3896,11 @@ function getCapabilities(btcDir, deps = {}) {
     equivImageId: EQUIV_IMAGE_ID_HEX,
     defaultPrimaryExplorer: DEFAULT_PRIMARY_EXPLORER,
     defaultFallbackExplorer: DEFAULT_FALLBACK_EXPLORER,
+    mainnetPrimaryExplorer: MAINNET_PRIMARY_EXPLORER,
+    mainnetFallbackExplorer: MAINNET_FALLBACK_EXPLORER,
     minFeeRate: MIN_FEE_RATE,
     defaultMaxFeeRate: DEFAULT_MAX_FEE_RATE,
+    mainnetDefaultMaxFeeRate: MAINNET_DEFAULT_MAX_FEE_RATE,
     maxFeeRate: MAX_FEE_RATE,
     profiles,
     tools: {
@@ -3734,7 +3928,10 @@ function createBtcOps(deps = {}) {
     BTC_PROFILES,
     DEFAULT_PRIMARY_EXPLORER,
     DEFAULT_FALLBACK_EXPLORER,
+    MAINNET_PRIMARY_EXPLORER,
+    MAINNET_FALLBACK_EXPLORER,
     DEFAULT_MAX_FEE_RATE,
+    MAINNET_DEFAULT_MAX_FEE_RATE,
     containBtcSwapPath: (idOrFile, opts) => containBtcSwapPath(btcDir, idOrFile, { fs: deps.fs, ...(opts || {}) }),
     containSiblingFile: (stem, suffix) => containSiblingFile(assertPlainDirectory(btcDir, "btcDir", deps.fs || fs), stem, suffix, deps.fs || fs),
     containWifKeyPath: (keyFile, opts) => containWifKeyPath(btcDir, keyFile, { fs: deps.fs, ...(opts || {}) }),
@@ -3772,8 +3969,11 @@ module.exports = {
   EQUIV_IMAGE_ID_HEX,
   DEFAULT_PRIMARY_EXPLORER,
   DEFAULT_FALLBACK_EXPLORER,
+  MAINNET_PRIMARY_EXPLORER,
+  MAINNET_FALLBACK_EXPLORER,
   MIN_FEE_RATE,
   DEFAULT_MAX_FEE_RATE,
+  MAINNET_DEFAULT_MAX_FEE_RATE,
   MAX_FEE_RATE,
   DEFAULT_FEE_ESTIMATE_MICRONOID,
   BTC_PROFILES,
@@ -3795,6 +3995,7 @@ module.exports = {
   parseDecimalToUnits,
   formatUnits,
   assertBtcMainnetFailClosed,
+  validateBtcExplorerUrl,
   validateSignetExplorerUrl,
   validateBtcExplorers,
   validateFeeRateOptions,

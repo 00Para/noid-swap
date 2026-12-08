@@ -34,9 +34,9 @@
     BTC: 8,
   });
 
-  const BTC_MAINNET_ENABLED = false;
+  const BTC_MAINNET_ENABLED = true;
 
-  // Release scope (release-scope.js): v0.4.0 hides Bitcoin from the Orderbook. Missing flag = hidden (fail-closed).
+  // Release scope (release-scope.js): Bitcoin is enabled in v0.6.0 when BTC_UI_ENABLED === true. Missing flag = hidden (fail-closed).
   function btcUiEnabled() {
     const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
     return Boolean(r && r.NoidRelease && r.NoidRelease.BTC_UI_ENABLED === true);
@@ -120,7 +120,7 @@
     polygon: Object.freeze(["mainnet", "amoy"]),
     bsc: Object.freeze(["mainnet", "testnet"]),
     sol: Object.freeze(["mainnet", "devnet", "localnet"]),
-    btc: Object.freeze(["signet", "regtest", "mainnet"]),
+    btc: Object.freeze(["mainnet", "signet", "regtest"]),
   });
 
   const ALL_NETWORKS = Object.freeze(["mainnet", "sepolia", "amoy", "testnet", "devnet", "localnet", "signet", "regtest"]);
@@ -148,6 +148,7 @@
   });
 
   const BTC_PUBKEY_HEX_RE = /^(?:02|03)[0-9a-f]{64}$/;
+  const BTC_MAINNET_BECH32_RE = /^bc1[0-9a-z]{8,87}$/;
   const BTC_SIGNET_BECH32_RE = /^tb1[0-9a-z]{8,86}$/;
   const BTC_REGTEST_BECH32_RE = /^bcrt1[0-9a-z]{8,85}$/;
 
@@ -578,9 +579,9 @@
     if (chain === "btc") {
       return [
         ["", "All"],
+        ["mainnet", BTC_MAINNET_ENABLED ? "BTC (Mainnet)" : "BTC (Mainnet — disabled)", !BTC_MAINNET_ENABLED],
         ["signet", "BTC (Signet)"],
         ["regtest", "BTC (Regtest)"],
-        ["mainnet", "BTC (Mainnet — disabled)", !BTC_MAINNET_ENABLED],
       ];
     }
     if (chain === "sol") {
@@ -694,9 +695,14 @@
     const asset = safeText(order.asset || "", 16).toUpperCase();
     if (chain !== "btc" || asset !== "BTC") return null;
     if (network === "mainnet" && !BTC_MAINNET_ENABLED) return null;
-    if (network !== "signet" && network !== "regtest") return null;
+    if (network !== "mainnet" && network !== "signet" && network !== "regtest") return null;
 
-    const profile = network === "regtest" ? "btc-regtest" : "btc-signet";
+    const profile =
+      network === "mainnet"
+        ? "btc-mainnet"
+        : network === "regtest"
+          ? "btc-regtest"
+          : "btc-signet";
     const noidMicroRaw = order.noid_micro !== undefined && order.noid_micro !== null ? String(order.noid_micro).trim() : "";
     const satsRaw = order.quote_units !== undefined && order.quote_units !== null ? String(order.quote_units).trim() : "";
     if (!POSITIVE_INT_RE.test(noidMicroRaw) || !POSITIVE_INT_RE.test(satsRaw)) return null;
@@ -724,7 +730,12 @@
     );
     const btcPubkey = BTC_PUBKEY_HEX_RE.test(rawPub) ? rawPub : "";
 
-    const addrRe = network === "regtest" ? BTC_REGTEST_BECH32_RE : BTC_SIGNET_BECH32_RE;
+    const addrRe =
+      network === "mainnet"
+        ? BTC_MAINNET_BECH32_RE
+        : network === "regtest"
+          ? BTC_REGTEST_BECH32_RE
+          : BTC_SIGNET_BECH32_RE;
     const rawAddr = safeText(
       order.btc_address ||
         (typeof order.maker_quote_addr === "string" && addrRe.test(order.maker_quote_addr.trim())
@@ -1595,7 +1606,7 @@
             f.chain === "sol"
               ? "Your Solana address (Base58) is required."
               : f.chain === "btc"
-                ? "Your Bitcoin compressed pubkey (02/03...) or Bech32 address (tb1...) is required."
+                ? "Your Bitcoin compressed pubkey (02/03...) or Bech32 address (bc1... or tb1...) is required."
                 : f.chain === "eth"
                   ? "Your Ethereum address (0x...) is required."
                   : `Your ${CHAIN_LABELS[f.chain] || "EVM"} address (0x...) is required.`,
@@ -2670,11 +2681,11 @@
                 ? "Your Ethereum address"
                 : `Your ${CHAIN_LABELS[f.chain] || "EVM"} address`,
           f.maker_quote_addr,
-          f.chain === "sol" ? "Base58 pubkey" : f.chain === "btc" ? "02... or tb1..." : "0x...",
+          f.chain === "sol" ? "Base58 pubkey" : f.chain === "btc" ? "02... or bc1... / tb1..." : "0x...",
           f.chain === "sol"
             ? "Public Solana Ed25519 address (never a secret)."
             : f.chain === "btc"
-              ? "66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address (tb1.../bcrt1...; never a secret)."
+              ? "66-char lowercase compressed secp256k1 pubkey or canonical lowercase Bech32/Bech32m address (bc1.../tb1.../bcrt1...; never a secret)."
               : f.chain === "eth"
                 ? "Your Ethereum address. It is public; it is never a secret."
                 : `Your ${CHAIN_LABELS[f.chain] || "EVM"} (0x...) address. It is public; it is never a secret.`,

@@ -62,7 +62,7 @@ test("the two coin glyphs are solid 20-unit svgs (a disc and its cuts) that diff
   assert.deepEqual(cuts.eth, ["M6.5 7h7", "M7.5 10h5", "M6.5 13h7"]);
   assert.notDeepEqual(cuts.noid, cuts.eth);
   assert.equal(A.coinGlyph("noid", "sm").className, "coin solid noid sm");
-  for (const bad of ["", "btc", "NOID", null, undefined]) assert.equal(A.coinGlyph(bad), null, String(bad));
+  for (const bad of ["", "doge", "NOID", null, undefined]) assert.equal(A.coinGlyph(bad), null, String(bad));
 });
 
 test("the SOL mark is a solid disc with three tilted bars, different in shape from NOID, ETH, USDT and USDC", async () => {
@@ -107,7 +107,7 @@ test("POL and BNB coin glyphs are solid 20-unit svgs with distinct cuts from all
       assert.equal(child.attrs.style, undefined, `${c} child: no inline style`);
     }
   }
-  const all = ["noid", "eth", "usdt", "usdc", "pol", "bnb", "sol"];
+  const all = ["noid", "eth", "usdt", "usdc", "pol", "bnb", "sol", "btc"];
   for (let i = 0; i < all.length; i++) {
     for (let j = i + 1; j < all.length; j++) {
       assert.notEqual(cut(all[i]), cut(all[j]), `${all[i]} differs from ${all[j]}`);
@@ -115,7 +115,7 @@ test("POL and BNB coin glyphs are solid 20-unit svgs with distinct cuts from all
   }
 });
 
-test("chainGlyph renders CSP-safe inline SVGs for all 7 live chains and aliases, and operator.js exposes chainGlyph in H helpers", async () => {
+test("chainGlyph renders CSP-safe inline SVGs for all 8 live chains and aliases, and operator.js exposes chainGlyph in H helpers", async () => {
   const receivedHelpers = {};
   const pg = await loadPage({
     fetch: async (url) => (url.startsWith("/api/program") ? { status: 200, body: F.prog({ swaps: [] }) } : { status: 404, body: {} }),
@@ -134,7 +134,7 @@ test("chainGlyph renders CSP-safe inline SVGs for all 7 live chains and aliases,
   });
   const A = pg.window.NoidActions;
   assert.equal(typeof A.chainGlyph, "function");
-  assert.deepEqual([...A.CHAIN_NAMES].sort(), ["arbitrum", "base", "bsc", "eth", "optimism", "polygon", "sol"]);
+  assert.deepEqual([...A.CHAIN_NAMES].sort(), ["arbitrum", "base", "bsc", "btc", "eth", "optimism", "polygon", "sol"]);
   const cases = [
     ["eth", "eth"],
     ["ethereum", "eth"],
@@ -147,6 +147,11 @@ test("chainGlyph renders CSP-safe inline SVGs for all 7 live chains and aliases,
     ["bsc", "bsc"],
     ["sol", "sol"],
     ["solana", "sol"],
+    ["btc", "btc"],
+    ["bitcoin", "btc"],
+    ["btc-mainnet", "btc"],
+    ["btc-signet", "btc"],
+    ["btc-regtest", "btc"],
   ];
   for (const [input, canonical] of cases) {
     const svg = A.chainGlyph(input, "sm");
@@ -177,7 +182,7 @@ test("chainGlyph renders CSP-safe inline SVGs for all 7 live chains and aliases,
   const path = require("path");
   const opCss = fs.readFileSync(path.join(__dirname, "..", "operator.css"), "utf8");
   const launchCss = fs.readFileSync(path.join(__dirname, "..", "launch.css"), "utf8");
-  for (const tok of ["--pol: #8247e5", "--bnb: #f0b90b", "svg.coin.solid.pol", "svg.coin.solid.bnb", "svg.chain-glyph", ".pg-chain-badge.chain-eth", ".pg-chain-badge.chain-base", ".pg-chain-badge.chain-optimism", ".pg-chain-badge.chain-arbitrum", ".pg-chain-badge.chain-polygon", ".pg-chain-badge.chain-bsc", ".pg-chain-badge.chain-sol"]) {
+  for (const tok of ["--pol: #8247e5", "--bnb: #f0b90b", "--btc: #f7931a", "svg.coin.solid.pol", "svg.coin.solid.bnb", "svg.coin.solid.btc", "svg.chain-glyph", ".pg-chain-badge.chain-eth", ".pg-chain-badge.chain-base", ".pg-chain-badge.chain-optimism", ".pg-chain-badge.chain-arbitrum", ".pg-chain-badge.chain-polygon", ".pg-chain-badge.chain-bsc", ".pg-chain-badge.chain-sol", ".pg-chain-badge.chain-btc"]) {
     assert.ok(opCss.includes(tok), `operator.css must define ${tok}`);
   }
   for (const tok of ["svg.coin.solid.pol", "svg.coin.solid.bnb", "svg.chain-glyph"]) {

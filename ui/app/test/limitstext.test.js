@@ -48,7 +48,7 @@ test("the rows: the heading order of the spec, the caps from the program's figur
   assert.equal(by("time").text, "About 50 minutes when both sides are online. If the swap stops, NOID can stay locked about 6 h 45 min and ETH about 2 h 20 min before they come back.");
   assert.equal(
     by("track").text,
-    `On Ethereum mainnet so far: ${LT.TRACK.settled} settled, ${LT.TRACK.refunded} refunded (${LT.TRACK.note}). Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain (where USDT/USDC are Binance-Peg custodied tokens), and Solana (SOL/USDC) are early-mainnet deployments with limited live history. As of ${LT.TRACK.as_of}.`,
+    `On Ethereum mainnet so far: ${LT.TRACK.settled} settled, ${LT.TRACK.refunded} refunded (${LT.TRACK.note}). Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain (where USDT/USDC are Binance-Peg custodied tokens), Solana (SOL/USDC), and Bitcoin Mainnet (BTC P2WSH HTLC) are early-mainnet deployments with limited live history. As of ${LT.TRACK.as_of}.`,
   );
   assert.equal(by("lose").items.length, 3);
 });
@@ -74,9 +74,9 @@ test("a row whose figure is not known is left out (the caps), and the track reco
   assert.match(trackText, /Solana \(SOL\/USDC\)/);
 });
 
-test("v0.5.0 Multi-EVM limits: BSC USDT/USDC surface Binance-Peg custodian risk and Polygon/BSC native assets use chain timing", () => {
-  assert.equal(LT.TRACK.version, "0.5.1");
-  assert.equal(LT.TRACK.as_of, "2026-12-06");
+test("v0.6.0 Multi-EVM & Bitcoin limits: BSC USDT/USDC surface Binance-Peg custodian risk and Polygon/BSC native assets use chain timing", () => {
+  assert.equal(LT.TRACK.version, "0.6.0");
+  assert.equal(LT.TRACK.as_of, "2026-12-08");
   const bscUsdt = LT.rows({ profile: "bsc", asset: "USDT", max_noid: 20000, max_token: 2500 });
   const holds = bscUsdt.rows.find((r) => r.id === "holds");
   const admin = bscUsdt.rows.find((r) => r.id === "admin");

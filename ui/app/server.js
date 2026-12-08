@@ -3301,8 +3301,160 @@ function programSolSwaps(program, solDeps) {
   }
 }
 
+const BTC_SWAP_CACHE_MAX = 512;
+const BTC_SWAP_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.btc\.json$/;
+const BTC_MAX_SCANNED_FILES = 256;
+const BTC_MAX_FILE_BYTES = 1024 * 1024;
+const BTC_AT_STAKE_PHASES = new Set(["noid_funded", "btc_locked", "btc_claimed"]);
+const btcSwapFileCache = new Map(); // realTarget -> { mtimeMs, size, ctimeMs, ino, updatedAt, entry }
+
+function cacheBtcSwapEntry(filePath, record) {
+  if (btcSwapFileCache.has(filePath)) btcSwapFileCache.delete(filePath);
+  else if (btcSwapFileCache.size >= BTC_SWAP_CACHE_MAX) {
+    const oldest = btcSwapFileCache.keys().next().value;
+    if (oldest !== undefined) btcSwapFileCache.delete(oldest);
+  }
+  btcSwapFileCache.set(filePath, record);
+}
+
+/** Sanitized Bitcoin swap summaries for GET /api/program: strictly non-secret fields (no addresses, pubkeys, keys, RPC URLs or paths). Fails safely to []. */
+function programBtcSwaps(program, btcDeps) {
+  try {
+    const baseDataDir = (program && program.dataDir) || (program && program.runsDir ? path.dirname(program.runsDir) : null);
+    const btcDir = (btcDeps && typeof btcDeps.btcDir === "string" && btcDeps.btcDir) || (baseDataDir ? path.join(baseDataDir, "btc") : null);
+    const fsMod = (btcDeps && btcDeps.fs) || fs;
+    if (!btcDir) return [];
+    const resolvedDir = path.resolve(btcDir);
+    let dirSt;
+    try {
+      dirSt = fsMod.lstatSync(resolvedDir);
+    } catch {
+      return [];
+    }
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+    const realDir = fsMod.realpathSync(resolvedDir);
+    const entries = fsMod.readdirSync(realDir).sort();
+    const useCache = fsMod === fs;
+    const items = [];
+    let scanned = 0;
+    for (const name of entries) {
+      if (!BTC_SWAP_FILE_RE.test(name) || name.includes("..")) continue;
+      if (++scanned > BTC_MAX_SCANNED_FILES) break;
+      const candidate = path.join(realDir, name);
+      if (!candidate.startsWith(realDir + path.sep) || path.dirname(candidate) !== realDir) continue;
+      let st;
+      try {
+        st = fsMod.lstatSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size > BTC_MAX_FILE_BYTES) continue;
+      let realTarget;
+      try {
+        realTarget = fsMod.realpathSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) continue;
+
+      const cached = useCache ? btcSwapFileCache.get(realTarget) : null;
+      if (
+        cached &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.size === st.size &&
+        cached.ctimeMs === st.ctimeMs &&
+        cached.ino === st.ino
+      ) {
+        btcSwapFileCache.delete(realTarget);
+        btcSwapFileCache.set(realTarget, cached);
+        if (cached.entry) items.push({ updatedAt: cached.updatedAt, entry: { ...cached.entry } });
+        continue;
+      }
+
+      let s;
+      try {
+        s = btcOps.readBtcSwapPublic(realTarget, { fs: fsMod });
+      } catch {
+        if (useCache) {
+          cacheBtcSwapEntry(realTarget, {
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            ctimeMs: st.ctimeMs,
+            ino: st.ino,
+            updatedAt: 0,
+            entry: null,
+          });
+        }
+        continue;
+      }
+
+      let entry = null;
+      let updatedAt = null;
+      if (s && typeof s === "object" && !s.error && typeof s.id === "string" && s.id) {
+        const role = s.role === "alice" || s.role === "bob" ? s.role : null;
+        if (role) {
+          const profile = typeof s.profile === "string" && s.profile ? s.profile : "btc-signet";
+          const network = typeof s.network === "string" && s.network ? s.network : profile === "btc-mainnet" ? "mainnet" : "signet";
+          const mainnet = profile === "btc-mainnet" || network === "mainnet";
+          const phase = typeof s.phase === "string" && s.phase ? s.phase : "unknown";
+          const active = s.isTerminal !== true;
+          const atStake = BTC_AT_STAKE_PHASES.has(phase);
+          const nextKind = s.nextAction && typeof s.nextAction.kind === "string" ? s.nextAction.kind : "";
+          const needsYou = active && nextKind !== "" && nextKind !== "wait" && nextKind !== "done";
+          const amountNoid = typeof s.noidAmount === "string" && /^[0-9][0-9.]{0,38}$/.test(s.noidAmount) ? s.noidAmount : null;
+          const amountBtc = typeof s.btcAmount === "string" && /^[0-9][0-9.]{0,38}$/.test(s.btcAmount) ? s.btcAmount : null;
+          const displayName =
+            role === "alice"
+              ? `You sell ${amountNoid || "?"} NOID for ${amountBtc || "?"} BTC`
+              : `You sell ${amountBtc || "?"} BTC for ${amountNoid || "?"} NOID`;
+          const rawSummary =
+            s.nextAction && typeof s.nextAction.label === "string"
+              ? s.nextAction.label
+              : active
+                ? `Bitcoin ${phase.replace(/_/g, " ")}`
+                : `Ended (${phase.replace(/_/g, " ")})`;
+          const summary = btcOps.stripControlChars(btcOps.scrubUrlCreds(rawSummary)).slice(0, 160) || phase;
+          updatedAt = Number.isFinite(st.mtimeMs) ? Math.floor(st.mtimeMs / 1000) : null;
+          entry = {
+            id: s.id,
+            name: displayName,
+            chain: "bitcoin",
+            asset: "BTC",
+            role,
+            phase,
+            profile,
+            network,
+            mainnet,
+            at_stake: atStake,
+            needs_you: needsYou,
+            summary,
+            updated_at: updatedAt,
+            amount_noid: amountNoid,
+            amount_btc: amountBtc,
+          };
+        }
+      }
+      if (useCache) {
+        cacheBtcSwapEntry(realTarget, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          ctimeMs: st.ctimeMs,
+          ino: st.ino,
+          updatedAt: updatedAt || 0,
+          entry,
+        });
+      }
+      if (entry) items.push({ updatedAt: updatedAt || 0, entry: { ...entry } });
+    }
+    items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.entry.id).localeCompare(String(b.entry.id)));
+    return items.map((it) => it.entry);
+  } catch {
+    return [];
+  }
+}
+
 /** The answer of GET /api/program (spec I9). Nothing secret: no key, no address, no node URL. */
-function programPayload(program, swapSet, solDeps) {
+function programPayload(program, swapSet, solDeps, btcDeps) {
   swapSet.scanIfStale();
   const vault = program.vault;
   let ready = { ok: false, why: "the vault cannot be read" };
@@ -3342,6 +3494,7 @@ function programPayload(program, swapSet, solDeps) {
     new_swap_allowed: { ok: !!(allowed && allowed.ok), why: allowed && allowed.ok ? null : (allowed && allowed.why) || null },
     swaps,
     sol_swaps: programSolSwaps(program, solDeps),
+    btc_swaps: programBtcSwaps(program, btcDeps),
     board: { enabled: !!(ps && ps.board.relays.length >= 2), slot: slot ? slot.id : null },
     update,
     form: { profiles: formProfileView(ps), roles: ["alice", "bob"], assets: [...ASSETS] },
@@ -5898,7 +6051,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
     send,
     offerKeys: solOffers || null,
   });
-  const btcHandler = btcRoutes.createBtcRoutes({ ...createProgramBtcDeps(program, btcOpts), allowReceiptBase64: false, authToken: null, send });
+  const btcDeps = createProgramBtcDeps(program, btcOpts);
+  const btcHandler = btcRoutes.createBtcRoutes({ ...btcDeps, allowReceiptBase64: false, authToken: null, send });
   const restoreHandoffBox = handoffBox || { current: null, inFlight: false };
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
@@ -6148,7 +6302,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             /* the ask is a convenience */
           }
         }
-        return send(res, 200, programPayload(program, swapSet, solDeps));
+        return send(res, 200, programPayload(program, swapSet, solDeps, btcDeps));
       }
       if (p === "/api/practice") return send(res, 200, practice.get(practiceHost, practiceNow()));
       if (p === "/api/market") {

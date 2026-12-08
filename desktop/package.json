@@ -1,8 +1,8 @@
 {
   "name": "no1d-swap",
   "productName": "No1d Swap",
-  "version": "0.5.1",
-  "description": "No1d Swap: a desktop program for bridge-free atomic swaps between Parano1d (NOID) and Ethereum, Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain, and Solana within fixed limits.",
+  "version": "0.6.0",
+  "description": "No1d Swap: a desktop program for bridge-free atomic swaps between Parano1d (NOID) and Ethereum, Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain, Solana, and Bitcoin within fixed limits.",
   "private": true,
   "main": "main.js",
   "license": "MIT",

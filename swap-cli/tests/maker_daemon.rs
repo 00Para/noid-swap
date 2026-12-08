@@ -5636,7 +5636,7 @@ fn stage4a_btc_signet_init_preflight_tick_quotes_out_status_and_halt() {
     assert!(ok_pf, "btc-signet preflight failed: {err_pf}");
     let pf_v: Value = serde_json::from_str(&out_pf).unwrap();
     assert_eq!(pf_v["ok"], true);
-    assert_eq!(pf_v["btc_mainnet_enabled"], false);
+    assert_eq!(pf_v["btc_mainnet_enabled"], true);
     assert_eq!(pf_v["enabled_markets"], json!(["btc-signet/btc"]));
     assert_eq!(pf_v["btc_pubkey"], BTC_PUB_G);
     assert_eq!(pf_v["btc_address"], signet_addr);
@@ -5795,17 +5795,16 @@ fn stage4a_btc_signet_init_preflight_tick_quotes_out_status_and_halt() {
 }
 
 #[test]
-fn stage4a_btc_mainnet_fail_closed_across_all_entrypoints() {
-    assert!(!BTC_MAINNET_ENABLED, "BTC_MAINNET_ENABLED MUST remain false");
+fn stage4a_btc_mainnet_v060_activation_and_guardrails() {
+    assert!(BTC_MAINNET_ENABLED, "BTC_MAINNET_ENABLED MUST be true in v0.6.0");
 
     let dir = TempDir::new().unwrap();
     let cfg_path = dir.path().join("btc-mainnet.json");
+    let bad_cfg_path = dir.path().join("btc-mainnet-single.json");
     let state_path = dir.path().join("btc-mainnet-state.json");
     let quotes_path = dir.path().join("btc-mainnet-quotes.json");
-    let price_path = dir.path().join("prices.json");
-    let noid_path = dir.path().join("noid.json");
 
-    // 1. CLI `maker init --chain btc-mainnet` refuses fail-closed!
+    // 1. CLI `maker init --chain btc-mainnet` succeeds and pins require_dual_rpc = true
     let (ok_init, _, err_init) = run_cli(&[
         "maker",
         "init",
@@ -5820,51 +5819,50 @@ fn stage4a_btc_mainnet_fail_closed_across_all_entrypoints() {
         "--chain",
         "btc-mainnet",
     ]);
-    assert!(!ok_init);
-    assert!(
-        err_init.contains("FAIL-CLOSED") && err_init.contains("BTC_MAINNET_ENABLED"),
-        "{err_init}"
-    );
-    assert!(!cfg_path.exists());
+    assert!(ok_init, "maker init btc-mainnet failed: {err_init}");
+    assert!(cfg_path.exists());
+    let loaded_cfg = MakerConfig::load(&cfg_path).unwrap();
+    assert_eq!(loaded_cfg.markets[0].chain, MakerChain::BtcMainnet);
+    assert!(loaded_cfg.risk.require_dual_rpc);
 
-    // 2. Hand-crafted btc-mainnet config fails config.validate() AND MakerEngine::tick (even with --live)!
-    let mut bad_cfg = sample_config(MakerChain::BtcSignet, MakerAsset::Btc);
-    bad_cfg.markets[0].chain = MakerChain::BtcMainnet;
-    bad_cfg.risk.require_dual_rpc = true;
-    let val_err = bad_cfg.validate().unwrap_err();
-    assert!(val_err.contains("FAIL-CLOSED") && val_err.contains("BTC_MAINNET_ENABLED"), "{val_err}");
+    // 2. Single-node btc-mainnet config MUST fail config.validate() AND MakerEngine::tick!
+    let mut single_cfg = loaded_cfg.clone();
+    single_cfg.risk.require_dual_rpc = false;
+    assert!(single_cfg.validate().is_err());
 
-    let params = sample_config(MakerChain::BtcSignet, MakerAsset::Btc)
-        .validate()
-        .unwrap();
+    let params = loaded_cfg.validate().unwrap();
     let mut st = MakerState::new(&params, 11_000_000_000).unwrap();
-    let rep_live = MakerEngine::tick(
-        &bad_cfg,
+    let rep_single = MakerEngine::tick(
+        &single_cfg,
         &mut st,
         &healthy_tick_inputs(MakerChain::BtcMainnet, 300_500),
         LiveAuthorization::full_live(),
     );
-    assert!(rep_live.halted);
-    assert!(!rep_live.live_authorized);
-    assert_eq!(rep_live.mode, MakerMode::DryRun);
-    assert!(rep_live.simulated);
-    assert!(rep_live.planned_quotes.is_empty());
-    assert!(rep_live
-        .halt_reasons
-        .iter()
-        .any(|r| r.contains("BTC_MAINNET_ENABLED")));
+    assert!(rep_single.halted);
+    assert!(!rep_single.live_authorized);
+    assert_eq!(rep_single.mode, MakerMode::DryRun);
+    assert!(rep_single.planned_quotes.is_empty());
 
-    // 3. Direct write_quotes_snapshot refuses a BtcMainnet quote!
+    // Valid dual-node btc-mainnet config ticks cleanly
+    let rep_ok = MakerEngine::tick(
+        &loaded_cfg,
+        &mut st,
+        &healthy_tick_inputs(MakerChain::BtcMainnet, 300_500),
+        LiveAuthorization::dry_run(),
+    );
+    assert!(!rep_ok.halted, "{:?}", rep_ok.halt_reasons);
+
+    // 3. write_quotes_snapshot accepts a BtcMainnet quote when BTC_MAINNET_ENABLED = true
     let mut main_rep = empty_tick_report(MakerMode::DryRun, false);
     main_rep.planned_quotes = vec![sample_quote_level(MakerChain::BtcMainnet, MakerAsset::Btc, 0)];
-    let q_err = write_quotes_snapshot(&quotes_path, &main_rep, NOW_UNIX).unwrap_err();
-    assert!(q_err.contains("FAIL-CLOSED") && q_err.contains("BTC_MAINNET_ENABLED"), "{q_err}");
+    write_quotes_snapshot(&quotes_path, &main_rep, NOW_UNIX).unwrap();
+    assert!(quotes_path.exists());
 
-    // 4. Direct poll_btc_chain_health refuses BtcMainnet!
-    struct DummyBtc;
+    // 4. poll_btc_chain_health on BtcMainnet: dual + pinned mainnet genesis passes; single-node or signet genesis fails closed!
+    struct DummyBtc(&'static str);
     impl BtcEsploraSource for DummyBtc {
         fn block_hash_at(&self, _: u64) -> Result<String, String> {
-            Ok(BTC_MAINNET_GENESIS.to_string())
+            Ok(self.0.to_string())
         }
         fn tip_height(&self) -> Result<u64, String> {
             Ok(900_000)
@@ -5876,64 +5874,44 @@ fn stage4a_btc_mainnet_fail_closed_across_all_entrypoints() {
             Ok((900_000, NOW_UNIX - 30))
         }
     }
-    let ch_main = poll_btc_chain_health(
+    let ch_ok = poll_btc_chain_health(
         MakerChain::BtcMainnet,
-        &DummyBtc,
-        Some(&DummyBtc),
+        &DummyBtc(BTC_MAINNET_GENESIS),
+        Some(&DummyBtc(BTC_MAINNET_GENESIS)),
         NOW_UNIX,
         true,
         &[],
     );
-    assert!(!ch_main.dual_rpc_ok && !ch_main.program_immutable_ok);
-    assert!(ch_main.issues.iter().any(|i| i.contains("FAIL-CLOSED")));
+    assert!(ch_ok.dual_rpc_ok && ch_ok.program_immutable_ok, "{:?}", ch_ok.issues);
 
-    // 5. Write tampered btc-mainnet config JSON to disk -> check, preflight, tick, run, status, halt ALL refuse!
-    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&bad_cfg).unwrap()).unwrap();
-    st.save(&state_path).unwrap();
-    write_btc_price_fixture(&price_path, NOW_UNIX - 5, "1.0", "1.01", "100000", "100100");
-    write_noid_fixture(&noid_path, 300_500, &"aa".repeat(32), true, 4);
+    let ch_single = poll_btc_chain_health(
+        MakerChain::BtcMainnet,
+        &DummyBtc(BTC_MAINNET_GENESIS),
+        None,
+        NOW_UNIX,
+        false,
+        &[],
+    );
+    assert!(!ch_single.dual_rpc_ok, "mainnet must require dual explorers even when require_dual=false");
 
+    let ch_wrong_gen = poll_btc_chain_health(
+        MakerChain::BtcMainnet,
+        &DummyBtc(BTC_SIGNET_GENESIS),
+        Some(&DummyBtc(BTC_MAINNET_GENESIS)),
+        NOW_UNIX,
+        true,
+        &[],
+    );
+    assert!(!ch_wrong_gen.dual_rpc_ok || !ch_wrong_gen.program_immutable_ok);
+    assert!(ch_wrong_gen.issues.iter().any(|i| i.contains("genesis")));
+
+    // 5. CLI `maker check` accepts valid dual-node btc-mainnet config and refuses single-node btc-mainnet config
     let (ok_chk, _, err_chk) = run_cli(&["maker", "check", "--config", cfg_path.to_str().unwrap()]);
-    assert!(!ok_chk && err_chk.contains("BTC_MAINNET_ENABLED"), "{err_chk}");
+    assert!(ok_chk, "{err_chk}");
 
-    let (ok_pf, _, err_pf) = run_cli(&["maker", "preflight", "--config", cfg_path.to_str().unwrap()]);
-    assert!(!ok_pf && err_pf.contains("BTC_MAINNET_ENABLED"), "{err_pf}");
-
-    let (ok_tk, _, err_tk) = run_cli(&[
-        "maker",
-        "tick",
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--state",
-        state_path.to_str().unwrap(),
-        "--price-fixture",
-        price_path.to_str().unwrap(),
-        "--noid-fixture",
-        noid_path.to_str().unwrap(),
-        "--now",
-        &NOW_UNIX.to_string(),
-    ]);
-    assert!(!ok_tk && err_tk.contains("BTC_MAINNET_ENABLED"), "{err_tk}");
-
-    let (ok_st, _, err_st) = run_cli(&[
-        "maker",
-        "status",
-        "--state",
-        state_path.to_str().unwrap(),
-        "--config",
-        cfg_path.to_str().unwrap(),
-    ]);
-    assert!(!ok_st && err_st.contains("BTC_MAINNET_ENABLED"), "{err_st}");
-
-    let (ok_hlt, _, err_hlt) = run_cli(&[
-        "maker",
-        "halt",
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--state",
-        state_path.to_str().unwrap(),
-    ]);
-    assert!(!ok_hlt && err_hlt.contains("BTC_MAINNET_ENABLED"), "{err_hlt}");
+    std::fs::write(&bad_cfg_path, serde_json::to_vec_pretty(&single_cfg).unwrap()).unwrap();
+    let (ok_bad, _, _) = run_cli(&["maker", "check", "--config", bad_cfg_path.to_str().unwrap()]);
+    assert!(!ok_bad, "maker check must refuse single-node btc-mainnet config");
 }
 
 #[test]

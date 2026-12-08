@@ -359,90 +359,222 @@ test("explorer URL /signet/ guard, HTTPS non-loopback, dual distinct hosts, and 
 
 // ------------------------------------------------------------------ 5. Mainnet fail-closed across ALL operations
 
-test("Mainnet fail-closed (409 MAINNET_DISABLED) across EVERY btc-ops operation", async () => {
+test("v0.6.0 Mainnet activation & security guards: dual explorers/RPCs mandatory, single-node/plain-http/unsafe HTLC flags refused, --network mainnet passed", async () => {
   const dir = mkTmp();
   writeSwap(dir, "main-alice", { profile: "btc-mainnet", role: "alice", phase: "btc_locked" });
   writeSwap(dir, "main-bob", { profile: "btc-mainnet", role: "bob", phase: "noid_funded" });
   writeWif(dir, "main.wif", 0o600);
-  const receipt = path.join(dir, "r.bin");
-  fs.writeFileSync(receipt, Buffer.from("receipt-bytes"));
+  const MAINNET_P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
-  let spawned = false;
+  assert.equal(btcOps.BTC_MAINNET_ENABLED, true);
+  assert.equal(btcOps.MAINNET_PRIMARY_EXPLORER, "https://mempool.space/api");
+  assert.equal(btcOps.MAINNET_FALLBACK_EXPLORER, "https://blockstream.info/api");
+  assert.equal(btcOps.MAINNET_DEFAULT_MAX_FEE_RATE, 200);
+
+  // Mainnet explorer validation: refuses non-mainnet paths, plain HTTP non-loopback, traversal, creds, query, fragment
+  assert.equal(btcOps.validateBtcExplorerUrl("https://mempool.space/api/", "mainnet"), "https://mempool.space/api");
+  for (const badNet of [
+    "https://mempool.space/signet/api",
+    "https://mempool.space/testnet/api",
+    "https://mempool.space/testnet4/api",
+    "https://mempool.space/regtest/api",
+    "https://blockstream.info/liquid/api",
+  ]) {
+    assert.throws(
+      () => btcOps.validateBtcExplorerUrl(badNet, "mainnet"),
+      (e) => e && e.status === 400 && e.code === "NON_MAINNET_EXPLORER",
+      badNet
+    );
+  }
+  assert.throws(() => btcOps.validateBtcExplorerUrl("http://mempool.space/api", "mainnet"), /https:\/\//);
+  assert.throws(() => btcOps.validateBtcExplorerUrl("https://mempool.space/api/../signet", "mainnet"), /traversal/i);
+
+  // Mainnet validateBtcExplorers ALWAYS forces requireDual=true & distinct explorers
+  const mExp = btcOps.validateBtcExplorers({ network: "mainnet", requireDual: false });
+  assert.equal(mExp.primary, "https://mempool.space/api");
+  assert.equal(mExp.fallback, "https://blockstream.info/api");
+  assert.equal(mExp.requireDual, true);
+  assert.throws(
+    () => btcOps.validateBtcExplorers({ network: "mainnet", apiUrl: "https://mempool.space/api", apiFallbackUrl: null }),
+    (e) => e && e.status === 400
+  );
+
+  // Mainnet default maxFeeRate is 200 vs Signet 50
+  assert.deepEqual(btcOps.validateFeeRateOptions({ network: "mainnet" }), { feeRate: null, maxFeeRate: 200 });
+  assert.deepEqual(btcOps.validateFeeRateOptions({ profile: "btc-signet" }), { feeRate: null, maxFeeRate: 50 });
+
+  // validateRpcPair strictly refuses allowSingleNode & allowPlainHttp on btc-mainnet
+  assert.throws(
+    () => btcOps.validateRpcPair({ profile: "btc-mainnet", rpc: "https://n1.example.com", allowSingleNode: true }),
+    (e) => e && e.status === 400
+  );
+  assert.throws(
+    () =>
+      btcOps.validateRpcPair({
+        profile: "btc-mainnet",
+        rpc: "https://n1.example.com",
+        rpc2: "https://n2.example.com",
+        allowPlainHttp: true,
+      }),
+    (e) => e && e.status === 400
+  );
+
+  // Capabilities report mainnetEnabled=true, mainnetBlocked=false, liveJsSupported=true
+  const cap = btcOps.getCapabilities(dir, {});
+  assert.equal(cap.mainnetEnabled, true);
+  assert.equal(cap.mainnetBlocked, false);
+  assert.equal(cap.profiles["btc-mainnet"].mainnetBlocked, false);
+  assert.equal(cap.profiles["btc-mainnet"].liveJsSupported, true);
+  assert.equal(cap.mainnetPrimaryExplorer, "https://mempool.space/api");
+  assert.equal(cap.mainnetFallbackExplorer, "https://blockstream.info/api");
+  assert.equal(cap.mainnetDefaultMaxFeeRate, 200);
+
+  const calls = [];
   const deps = {
     btcDir: dir,
     passphrase: FAKE_PASS,
-    spawn: () => {
-      spawned = true;
-      throw new Error("must never spawn on mainnet");
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+    spawn: (bin, args, opts) => {
+      calls.push({ bin, args, env: { ...(opts.env || {}) } });
+      if (args.includes("tip")) return makeFakeChild({ stdout: JSON.stringify({ network: "mainnet", tipHeight: 900000 }) });
+      if (args.includes("keygen")) {
+        return makeFakeChild({ stdout: JSON.stringify({ network: "mainnet", address: MAINNET_P2WPKH, pubkey: PUB_2G }) });
+      }
+      if (args.includes("status")) return makeFakeChild({ stdout: JSON.stringify({ network: "mainnet", funded: true }) });
+      if (args[0] === "btc" && args[1] === "tick") return makeFakeChild({ stdout: JSON.stringify({ phase_after: "noid_funded" }) });
+      if (args[0] === "btc" && args[1] === "claim") return makeFakeChild({ stdout: JSON.stringify({ submitted: false }) });
+      return makeFakeChild({ stdout: JSON.stringify({ dryRun: true, sent: false, txid: "aa".repeat(32) }) });
     },
   };
 
-  const expectMainnetDisabled = async (fn) => {
-    await assert.rejects(
-      async () => fn(),
-      (err) => err && err.status === 409 && err.code === "MAINNET_DISABLED"
-    );
-  };
+  // Tip passes --network mainnet + --require-dual and mainnet explorers
+  const tipRes = await btcOps.runBtcTip({ profile: "btc-mainnet", requireDual: false }, deps);
+  assert.equal(tipRes.ok, true);
+  assert.equal(tipRes.network, "mainnet");
+  assert.ok(calls[0].args.includes("--network") && calls[0].args[calls[0].args.indexOf("--network") + 1] === "mainnet");
+  assert.ok(calls[0].args.includes("--require-dual"));
+  assert.equal(calls[0].env.BTC_API_URL, "https://mempool.space/api");
+  assert.equal(calls[0].env.BTC_API_FALLBACK_URL, "https://blockstream.info/api");
 
-  await expectMainnetDisabled(() =>
-    btcOps.buildAndEncodeBtcInvitation({
-      profile: "btc-mainnet",
-      noid_micronoid: "10000000",
-      btc_sats: "100000",
-      bob_noid: BOB_NOID,
-      bob_btc_pubkey: PUB_2G,
-    })
+  // Keygen passes --network mainnet and validates bc1... address
+  calls.length = 0;
+  const kgRes = await btcOps.keygenBtcWif({ btcDir: dir, profile: "btc-mainnet", name: "m.wif" }, deps);
+  assert.equal(kgRes.ok, true);
+  assert.equal(kgRes.network, "mainnet");
+  assert.equal(kgRes.address, MAINNET_P2WPKH);
+  assert.ok(calls[0].args.includes("--network") && calls[0].args[calls[0].args.indexOf("--network") + 1] === "mainnet");
+
+  // runBtcTick routes btc-mainnet through validateBtcExplorers (2 mainnet explorers), refuses single-node / plain-http
+  calls.length = 0;
+  await assert.rejects(
+    () =>
+      btcOps.runBtcTick(
+        { btcDir: dir, id: "main-bob", noidRpc: "https://n1.example.com", allowSingleNode: true },
+        deps
+      ),
+    (e) => e && e.status === 400
   );
-  await expectMainnetDisabled(() => btcOps.runBtcTip({ profile: "btc-mainnet" }, deps));
-  await expectMainnetDisabled(() => btcOps.keygenBtcWif({ btcDir: dir, profile: "btc-mainnet", name: "m.wif" }, deps));
-  await expectMainnetDisabled(() =>
-    btcOps.createBtcSwap(
-      {
-        btcDir: dir,
-        id: "new-main",
-        role: "alice",
-        profile: "btc-mainnet",
-        aliceBtcPubkey: PUB_G,
-        bobBtcPubkey: PUB_2G,
-        aliceNoid: ALICE_NOID,
-        bobNoid: BOB_NOID,
-        amountMicronoid: "10000000",
-        sats: "100000",
-        hCreate: "300000",
-        locktime: "900000",
-      },
-      deps
-    )
+  await assert.rejects(
+    () =>
+      btcOps.runBtcTick(
+        {
+          btcDir: dir,
+          id: "main-bob",
+          noidRpc: "https://n1.example.com",
+          noidRpc2: "https://n2.example.com",
+          allowPlainHttp: true,
+        },
+        deps
+      ),
+    (e) => e && e.status === 400
   );
-  await expectMainnetDisabled(() =>
-    btcOps.runBtcVerifyEquiv({ btcDir: dir, id: "main-bob", receiptFile: "r.bin" }, deps)
+  await btcOps.runBtcTick(
+    {
+      btcDir: dir,
+      id: "main-bob",
+      noidRpc: "https://n1.example.com",
+      noidRpc2: "https://n2.example.com",
+    },
+    deps
   );
-  await expectMainnetDisabled(() =>
-    btcOps.runBtcIntentSet({ btcDir: dir, id: "main-bob", kind: "lock_btc" }, deps)
+  assert.equal(calls.length, 1);
+  assert.ok(!calls[0].args.includes("--single-node-ok"));
+  assert.ok(!calls[0].args.includes("--allow-plain-http"));
+  assert.equal(calls[0].args[calls[0].args.indexOf("--btc-esplora") + 1], "https://mempool.space/api");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--btc-esplora-2") + 1], "https://blockstream.info/api");
+
+  // runBtcClaimNoid refuses single-node and plain-http on mainnet
+  await assert.rejects(
+    () =>
+      btcOps.runBtcClaimNoid(
+        { btcDir: dir, id: "main-bob", noidRpc: "https://n1.example.com", allowSingleNode: true },
+        deps
+      ),
+    (e) => e && e.status === 400
   );
-  await expectMainnetDisabled(() => btcOps.runBtcIntentClear({ btcDir: dir, id: "main-bob" }, deps));
-  await expectMainnetDisabled(() =>
-    btcOps.runBtcTick(
-      {
-        btcDir: dir,
-        id: "main-bob",
-        noidRpc: "https://n1.example.com",
-        noidRpc2: "https://n2.example.com",
-      },
-      deps
-    )
+  await assert.rejects(
+    () =>
+      btcOps.runBtcClaimNoid(
+        {
+          btcDir: dir,
+          id: "main-bob",
+          noidRpc: "https://n1.example.com",
+          noidRpc2: "https://n2.example.com",
+          allowPlainHttp: true,
+        },
+        deps
+      ),
+    (e) => e && e.status === 400
   );
-  await expectMainnetDisabled(() => btcOps.runBtcStatus({ btcDir: dir, id: "main-bob" }, deps));
-  await expectMainnetDisabled(() =>
-    btcOps.runBtcHtlcAction({ btcDir: dir, id: "main-bob", action: "lock", keyFile: "main.wif" }, deps)
+
+  // Defense-in-depth on mainnet in runBtcHtlcAction before spawning live.js
+  calls.length = 0;
+  await assert.rejects(
+    () => btcOps.runBtcHtlcAction({ btcDir: dir, id: "main-bob", action: "lock", keyFile: "main.wif", allowSmallLock: true }, deps),
+    (e) => e && e.status === 400
   );
-  await expectMainnetDisabled(() =>
-    btcOps.runBtcHtlcAction({ btcDir: dir, id: "main-alice", action: "claim", keyFile: "main.wif", to: SIGNET_P2WPKH }, deps)
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        { btcDir: dir, id: "main-alice", action: "claim", keyFile: "main.wif", to: MAINNET_P2WPKH, allowUnconfirmed: true },
+        deps
+      ),
+    (e) => e && e.status === 400
   );
-  await expectMainnetDisabled(() =>
-    btcOps.runBtcClaimNoid({ btcDir: dir, id: "main-bob", noidRpc: "https://n1.example.com", noidRpc2: "https://n2.example.com" }, deps)
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        { btcDir: dir, id: "main-alice", action: "claim", keyFile: "main.wif", to: MAINNET_P2WPKH, ignoreCutoff: true },
+        deps
+      ),
+    (e) => e && e.status === 400
   );
-  assert.equal(spawned, false, "no child process may ever be spawned for btc-mainnet");
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        { btcDir: dir, id: "main-alice", action: "claim", keyFile: "main.wif", to: MAINNET_P2WPKH, minConfirmations: 2 },
+        deps
+      ),
+    (e) => e && e.status === 400
+  );
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        { btcDir: dir, id: "main-alice", action: "claim", keyFile: "main.wif", to: SIGNET_P2WPKH },
+        deps
+      ),
+    (e) => e && e.status === 400 && e.code === "WRONG_NETWORK_ADDRESS"
+  );
+  assert.equal(calls.length, 0, "rejected mainnet HTLC calls must never spawn live.js");
+
+  // Valid mainnet lock dry-run spawns with --network mainnet, --require-dual, --max-fee-rate 200
+  const lockDry = await btcOps.runBtcHtlcAction({ btcDir: dir, id: "main-bob", action: "lock", keyFile: "main.wif" }, deps);
+  assert.equal(lockDry.ok, true);
+  assert.equal(lockDry.network, "mainnet");
+  assert.ok(calls[0].args.includes("--network") && calls[0].args[calls[0].args.indexOf("--network") + 1] === "mainnet");
+  assert.ok(calls[0].args.includes("--require-dual"));
+  assert.equal(calls[0].args[calls[0].args.indexOf("--max-fee-rate") + 1], "200");
 });
 
 // ------------------------------------------------------------------ 6. Real PassThrough stdin wipe & timeout escalation
@@ -1676,4 +1808,281 @@ test("createBtcSwap (Bob) never leaks absolute local paths when new-bob rejects 
   );
   assert.equal(fs.existsSync(seen.receipt), false, "temp receipt is cleaned up");
   assert.equal(fs.existsSync(seen.bundle), false, "temp bundle is cleaned up");
+});
+
+// ------------------------------------------------------------------ 14. Audit 6B regressions (HIGH-1, MEDIUM-1, MEDIUM-2, MEDIUM-3)
+
+test("Audit 6B HIGH-1 & MEDIUM-1: explorerHostIdentity dedup, trailing-dot refusal, percent/backslash refusal, and mainnet host/path guards", () => {
+  // HIGH-1: trailing-dot hostnames refused with 400
+  for (const dotted of [
+    "https://mempool.space./api",
+    "https://mempool.space../api",
+    "https://mempool.space./signet/api",
+  ]) {
+    const net = dotted.includes("/signet/") ? "signet" : "mainnet";
+    assert.throws(
+      () => btcOps.validateBtcExplorerUrl(dotted, net),
+      (e) => e && e.status === 400 && /trailing dot/i.test(e.message),
+      dotted
+    );
+  }
+
+  // HIGH-1: non-loopback same-host different-port and IPv4-mapped IPv6 dedup refused in validateBtcExplorers
+  assert.throws(
+    () =>
+      btcOps.validateBtcExplorers({
+        network: "mainnet",
+        apiUrl: "https://mempool.space/api",
+        apiFallbackUrl: "https://mempool.space:8443/api",
+      }),
+    (e) => e && e.status === 400 && /distinct explorer hosts/i.test(e.message)
+  );
+  assert.throws(
+    () =>
+      btcOps.validateBtcExplorers({
+        network: "mainnet",
+        apiUrl: "https://192.0.2.10/api",
+        apiFallbackUrl: "https://[::ffff:192.0.2.10]/api",
+      }),
+    (e) => e && e.status === 400 && /distinct explorer hosts/i.test(e.message)
+  );
+  assert.throws(
+    () =>
+      btcOps.validateBtcExplorers({
+        network: "signet",
+        apiUrl: "https://mempool.space/signet/api",
+        apiFallbackUrl: "https://mempool.space:8443/signet/api",
+        requireDual: true,
+      }),
+    (e) => e && e.status === 400 && /distinct explorer hosts/i.test(e.message)
+  );
+
+  // HIGH-1: loopback multi-port mock servers stay distinct
+  const loopSignet = btcOps.validateBtcExplorers({
+    network: "signet",
+    apiUrl: "http://127.0.0.1:8080/signet/api",
+    apiFallbackUrl: "http://127.0.0.1:8081/signet/api",
+    requireDual: true,
+  });
+  assert.equal(loopSignet.primary, "http://127.0.0.1:8080/signet/api");
+  assert.equal(loopSignet.fallback, "http://127.0.0.1:8081/signet/api");
+  const loopMain = btcOps.validateBtcExplorers({
+    network: "mainnet",
+    apiUrl: "http://127.0.0.1:9080/api",
+    apiFallbackUrl: "http://127.0.0.1:9081/api",
+  });
+  assert.equal(loopMain.primary, "http://127.0.0.1:9080/api");
+  assert.equal(loopMain.fallback, "http://127.0.0.1:9081/api");
+
+  // MEDIUM-1: any `%` in pathname and backslashes refused (400)
+  for (const encoded of [
+    "https://mempool.space/%73ignet/api",
+    "https://mempool.space/api%2ftest",
+    "https://mempool.space/signet/%20api",
+    "https://mempool.space/api\\signet",
+  ]) {
+    const net = encoded.includes("/signet/") ? "signet" : "mainnet";
+    assert.throws(
+      () => btcOps.validateBtcExplorerUrl(encoded, net),
+      (e) => e && e.status === 400,
+      encoded
+    );
+  }
+
+  // MEDIUM-1: non-mainnet path segments and hostname labels refused on mainnet with NON_MAINNET_EXPLORER
+  for (const nonMain of [
+    "https://signet.mempool.space/api",
+    "https://mutinynet.com/api",
+    "https://esplora.mutinynet.com/api",
+    "https://testnet.blockstream.info/api",
+    "https://mempool.space/testnet3/api",
+    "https://blockstream.info/liquidtestnet/api",
+  ]) {
+    assert.throws(
+      () => btcOps.validateBtcExplorerUrl(nonMain, "mainnet"),
+      (e) => e && e.status === 400 && e.code === "NON_MAINNET_EXPLORER",
+      nonMain
+    );
+  }
+});
+
+test("Audit 6B MEDIUM-2: runBtcHtlcAction refuses allowNoIntent=true on btc-mainnet for lock, claim, and refund", async () => {
+  const dir = mkTmp("noid-btc-6b-m2-");
+  const MAINNET_P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  writeSwap(dir, "main-bob", { role: "bob", profile: "btc-mainnet", phase: "noid_funded" });
+  writeSwap(dir, "main-alice", {
+    role: "alice",
+    profile: "btc-mainnet",
+    phase: "btc_locked",
+    observed_funding_txid: "aa".repeat(32),
+    observed_funding_vout: 0,
+  });
+  writeWif(dir, "main.wif", 0o600);
+
+  let spawned = 0;
+  const deps = {
+    btcDir: dir,
+    passphrase: FAKE_PASS,
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+    spawn: () => {
+      spawned += 1;
+      return makeFakeChild({ stdout: "{}" });
+    },
+  };
+
+  for (const req of [
+    { btcDir: dir, id: "main-bob", action: "lock", keyFile: "main.wif", allowNoIntent: true },
+    { btcDir: dir, id: "main-alice", action: "claim", keyFile: "main.wif", to: MAINNET_P2WPKH, allowNoIntent: true },
+    { btcDir: dir, id: "main-bob", action: "refund", keyFile: "main.wif", to: MAINNET_P2WPKH, allowNoIntent: true },
+  ]) {
+    await assert.rejects(
+      () => btcOps.runBtcHtlcAction(req, deps),
+      (e) => e && e.status === 400 && /forbids --allow-no-intent/i.test(e.message),
+      req.action
+    );
+  }
+  assert.equal(spawned, 0, "allowNoIntent=true on btc-mainnet must refuse before spawning");
+});
+
+test("Audit 6B MEDIUM-3: createBtcSwap without h_create on btc-mainnet requires dual corroborated noidRpc + noidRpc2", async () => {
+  const dir = mkTmp("noid-btc-6b-m3-");
+  const baseParams = {
+    btcDir: dir,
+    role: "alice",
+    profile: "btc-mainnet",
+    aliceBtcPubkey: PUB_G,
+    bobBtcPubkey: PUB_2G,
+    aliceNoid: ALICE_NOID,
+    bobNoid: BOB_NOID,
+    amountMicronoid: "10000000",
+    sats: "100000",
+    locktime: "900000",
+  };
+
+  const makeMockFetch = (tipsByUrl) => async (url) => {
+    const tip = tipsByUrl[url];
+    if (tip === undefined) throw new Error(`unexpected fetch url ${url}`);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: tip }),
+    };
+  };
+
+  // 1) Single-node noidRpc without noidRpc2 is refused (400) on btc-mainnet
+  await assert.rejects(
+    () =>
+      btcOps.createBtcSwap(
+        { ...baseParams, id: "m3-single", noidRpc: "https://n1.example.com" },
+        {
+          btcDir: dir,
+          passphrase: FAKE_PASS,
+          swapCliPath: "/fake/swap-cli",
+          fetch: makeMockFetch({ "https://n1.example.com": 300_000 }),
+        }
+      ),
+    (e) => e && e.status === 400 && /2 distinct Parano1d RPC/i.test(e.message)
+  );
+
+  // 2) Same-host different-port pair is refused (400)
+  await assert.rejects(
+    () =>
+      btcOps.createBtcSwap(
+        {
+          ...baseParams,
+          id: "m3-samehost",
+          noidRpc: "https://n1.example.com:8443",
+          noidRpc2: "https://n1.example.com:9443",
+        },
+        {
+          btcDir: dir,
+          passphrase: FAKE_PASS,
+          swapCliPath: "/fake/swap-cli",
+          fetch: makeMockFetch({}),
+        }
+      ),
+    (e) => e && e.status === 400 && /distinct/i.test(e.message)
+  );
+
+  // 3) Divergent tips (|tip1 - tip2| > 2) refused (502 RPC_TIP_DIVERGENCE)
+  await assert.rejects(
+    () =>
+      btcOps.createBtcSwap(
+        {
+          ...baseParams,
+          id: "m3-diverge",
+          noidRpc: "https://n1.example.com",
+          noidRpc2: "https://n2.example.com",
+        },
+        {
+          btcDir: dir,
+          passphrase: FAKE_PASS,
+          swapCliPath: "/fake/swap-cli",
+          fetch: makeMockFetch({
+            "https://n1.example.com": 300_000,
+            "https://n2.example.com": 300_005,
+          }),
+        }
+      ),
+    (e) => e && e.status === 502 && e.code === "RPC_TIP_DIVERGENCE"
+  );
+
+  // 4) Corroborated tips within 2 blocks pass conservative Math.min(tip1, tip2) as --h-create
+  let seenMainArgs = null;
+  const okMain = await btcOps.createBtcSwap(
+    {
+      ...baseParams,
+      id: "m3-ok-main",
+      noidRpc: "https://n1.example.com",
+      noidRpc2: "https://n2.example.com",
+    },
+    {
+      btcDir: dir,
+      passphrase: FAKE_PASS,
+      swapCliPath: "/fake/swap-cli",
+      fetch: makeMockFetch({
+        "https://n1.example.com": 300_002,
+        "https://n2.example.com": 300_000,
+      }),
+      spawn: (_bin, args) => {
+        seenMainArgs = args;
+        const outPath = args[args.indexOf("--out") + 1];
+        const bundlePath = args[args.indexOf("--bundle") + 1];
+        fs.writeFileSync(outPath, JSON.stringify(makeBtcSwapJson({ role: "alice", profile: "btc-mainnet" })));
+        fs.writeFileSync(bundlePath, JSON.stringify({ sats: 100_000 }));
+        return makeFakeChild({ stdout: JSON.stringify({ ok: true }) });
+      },
+    }
+  );
+  assert.equal(okMain.ok, true);
+  assert.equal(seenMainArgs[seenMainArgs.indexOf("--h-create") + 1], "300000");
+
+  // 5) Non-mainnet (btc-signet) keeps single-node convenience when noidRpc2 is omitted
+  let seenSignetArgs = null;
+  const okSignet = await btcOps.createBtcSwap(
+    {
+      ...baseParams,
+      id: "m3-ok-signet",
+      profile: "btc-signet",
+      locktime: "250000",
+      noidRpc: "http://127.0.0.1:9601",
+    },
+    {
+      btcDir: dir,
+      passphrase: FAKE_PASS,
+      swapCliPath: "/fake/swap-cli",
+      fetch: makeMockFetch({ "http://127.0.0.1:9601": 310_000 }),
+      spawn: (_bin, args) => {
+        seenSignetArgs = args;
+        const outPath = args[args.indexOf("--out") + 1];
+        const bundlePath = args[args.indexOf("--bundle") + 1];
+        fs.writeFileSync(outPath, JSON.stringify(makeBtcSwapJson({ role: "alice", profile: "btc-signet" })));
+        fs.writeFileSync(bundlePath, JSON.stringify({ sats: 100_000 }));
+        return makeFakeChild({ stdout: JSON.stringify({ ok: true }) });
+      },
+    }
+  );
+  assert.equal(okSignet.ok, true);
+  assert.equal(seenSignetArgs[seenSignetArgs.indexOf("--h-create") + 1], "310000");
 });

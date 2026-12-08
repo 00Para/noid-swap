@@ -846,15 +846,16 @@ test("program mode: /api/invitation/parse routes ETH v1, ERC-20 v2, BTC v4 & BTC
   assert.equal(btcRes.body.canonicalCode, btcBuilt.canonicalCode);
   assert.equal(btcRes.body.mainnetBlocked, false);
 
-  // BTC v4 Mainnet code & JSON -> 409 MAINNET_DISABLED
+  // BTC v4 Mainnet code & JSON -> 200 OK now that BTC_MAINNET_ENABLED = true
   const mainV4 = makeMainnetV4Code();
   for (const input of [mainV4.code, mainV4.rawJson]) {
     const mRes = await api("POST", "/api/invitation/parse", { code: input });
-    assert.equal(mRes.status, 409);
-    assert.equal(mRes.body.ok, false);
-    assert.equal(mRes.body.code, "MAINNET_DISABLED");
+    assert.equal(mRes.status, 200);
+    assert.equal(mRes.body.ok, true);
     assert.equal(mRes.body.chain, "bitcoin");
-    assert.equal(mRes.body.mainnetBlocked, true);
+    assert.equal(mRes.body.network, "mainnet");
+    assert.equal(mRes.body.profile, "btc-mainnet");
+    assert.equal(mRes.body.mainnetBlocked, false);
   }
 
   const encodeBody = {
@@ -1258,13 +1259,13 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
   assert.equal(page.byId("pg-btc-toggle").getAttribute("aria-expanded"), "true");
   assert.ok(page.calls.some((c) => c.url === "/api/btc/state" && c.headers["x-swap-token"] === token));
 
-  // Verify Signet defaults: profile btc-signet, mempool/blockstream URLs, --require-dual checked, maxFeeRate=50 & spike hint
+  // Verify Signet defaults: profile btc-signet, mempool/blockstream URLs, --require-dual checked, maxFeeRate=50
   assert.equal(page.byId("btc-profile-select").value, "btc-signet");
   assert.equal(page.byId("btc-api-url").value, btcOps.DEFAULT_PRIMARY_EXPLORER);
   assert.equal(page.byId("btc-api-fallback-url").value, btcOps.DEFAULT_FALLBACK_EXPLORER);
   assert.equal(page.byId("btc-require-dual").checked, true);
   assert.equal(page.byId("btc-max-fee-rate").value, "50");
-  assert.match(textOf(page.byId("btc-root")), /--max-fee-rate 5/);
+  assert.match(textOf(page.byId("btc-root")), /Default 50 sat\/vB/);
 
   // Check Signet Tip
   await page.byId("btc-tip-btn").click();
@@ -1423,29 +1424,47 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
   assert.equal(page.byId("btc-create-btc-amt").value, "0.001");
   assert.equal(page.byId("btc-create-bob-noid").value, BOB_NOID);
 
-  // Mainnet fail-closed banner & disabled buttons (both via profile dropdown and active Mainnet swap)
+  // Mainnet profile active in v0.6.0: switches explorers to mainnet, maxFeeRate to 200, locks dual-node & single-node/plain-http off
   page.byId("btc-profile-select").value = "btc-mainnet";
   await page.byId("btc-profile-select").fire("change");
-  assert.ok(page.byId("btc-mainnet-banner"), "Mainnet fail-closed banner must appear");
+  assert.equal(page.byId("btc-mainnet-banner"), null, "no fail-closed banner when backend reports mainnetBlocked=false");
+  assert.equal(page.byId("btc-api-url").value, btcOps.MAINNET_PRIMARY_EXPLORER);
+  assert.equal(page.byId("btc-api-fallback-url").value, btcOps.MAINNET_FALLBACK_EXPLORER);
+  assert.equal(page.byId("btc-max-fee-rate").value, "200");
+  assert.equal(page.byId("btc-require-dual").checked, true);
+  assert.equal(page.byId("btc-require-dual").disabled, true);
+  assert.equal(page.byId("btc-tip-btn").disabled, false);
+  assert.equal(page.byId("btc-keygen-btn").disabled, false);
+  assert.equal(page.byId("btc-inv-encode-btn").disabled, false);
+  assert.equal(page.byId("btc-create-submit").disabled, false);
+  assert.equal(page.byId("btc-allow-single-node").disabled, true);
+  assert.equal(page.byId("btc-allow-plain-http").disabled, true);
+
+  // Defensive fail-closed regression: if backend reports mainnetBlocked=true, banner appears and buttons disable
+  capPayload.mainnetBlocked = true;
+  await page.byId("btc-refresh-btn").click();
+  await page.flush();
+  assert.ok(page.byId("btc-mainnet-banner"), "Mainnet fail-closed banner must appear when backend reports mainnetBlocked=true");
   assert.equal(page.byId("btc-tip-btn").disabled, true);
   assert.equal(page.byId("btc-keygen-btn").disabled, true);
   assert.equal(page.byId("btc-inv-encode-btn").disabled, true);
   assert.equal(page.byId("btc-create-submit").disabled, true);
   assert.equal(page.byId("btc-allow-single-node").disabled, true);
 
-  // Switch profile back to signet, then select Mainnet swap -> banner stays up & inspector ops disabled
+  // Switch profile back to signet, then select Mainnet swap while mainnetBlocked=true -> banner stays up & inspector ops disabled
   page.byId("btc-profile-select").value = "btc-signet";
   await page.byId("btc-profile-select").fire("change");
   const listBtns2 = page.byId("btc-swap-list").all((n) => n.tag === "button");
   await listBtns2[2].click(); // dom-main
   await page.flush();
-  assert.ok(page.byId("btc-mainnet-banner"), "Mainnet banner must appear for active Mainnet swap");
+  assert.ok(page.byId("btc-mainnet-banner"), "Mainnet banner must appear for active Mainnet swap when mainnetBlocked=true");
   assert.equal(page.byId("btc-verify-equiv-btn").disabled, true);
   assert.equal(page.byId("btc-tick-read-btn").disabled, true);
   assert.equal(page.byId("btc-tick-write-btn").disabled, true);
   assert.equal(page.byId("btc-status-btn").disabled, true);
   assert.equal(page.byId("btc-action-dryrun-btn").disabled, true);
   assert.equal(page.byId("btc-action-send-btn").disabled, true);
+  capPayload.mainnetBlocked = false;
 });
 
 test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidTo split, M-5 Clear Pending Intent, M-6 onEncodeV4 Bob role, M-8 sealed wallet, L-1 plain-http label, L-5 Copy Bundle JSON", async (t) => {
@@ -1647,12 +1666,17 @@ test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidT
   assert.equal(page.byId("btc-alice-refund-wallet-banner"), null);
   assert.equal(page.byId("btc-action-dryrun-btn").disabled, false);
 
-  // M-5 on Mainnet swap: #btc-clear-intent-btn must be disabled on blocked Mainnet
+  // M-5 on Mainnet swap: enabled when mainnetBlocked=false, and fail-closed disabled when backend reports mainnetBlocked=true
   const listBtnsMain = page.byId("btc-swap-list").all((n) => n.tag === "button");
   await listBtnsMain[2].click(); // main-intent
   await page.flush();
   assert.ok(page.byId("btc-pending-intent-card"));
-  assert.equal(page.byId("btc-clear-intent-btn").disabled, true, "M-5: clear intent button must be disabled on blocked Mainnet");
+  assert.equal(page.byId("btc-clear-intent-btn").disabled, false, "M-5: clear intent button enabled on active Mainnet");
+  page.window.NoidBtcPanel.getState().capabilities.mainnetBlocked = true;
+  await listBtnsMain[2].click();
+  await page.flush();
+  assert.equal(page.byId("btc-clear-intent-btn").disabled, true, "M-5: clear intent button must be disabled when mainnetBlocked=true");
+  page.window.NoidBtcPanel.getState().capabilities.mainnetBlocked = false;
 
   // M-6: Bob selects role="bob" and builds v4 code (onEncodeV4) -> role MUST stay "bob"!
   page.byId("btc-create-role").value = "bob";
@@ -1697,27 +1721,49 @@ test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidT
   assert.equal(copied[copied.length - 1], sampleBundleJson, "L-5: clicking #btc-copy-bundle-btn must copy Alice's public bundleJson");
 });
 
-// ------------------------------------------------------------------ v0.4.0 release scope: Bitcoin is hidden
+// ------------------------------------------------------------------ v0.6.0 release scope & fail-closed hidden Bitcoin UI regression
 
-test("v0.4.0 release scope: Bitcoin is hidden (tab, Program Mode button, panel, v4 invite handoff); the Bitcoin code, backend and every mainnet gate stay as they are", async () => {
+test("v0.6.0 release scope: Bitcoin Mainnet enabled by default (BTC_UI_ENABLED & BTC_START_ON_MAINNET), and BTC_UI_ENABLED=false fail-closed regression hides Bitcoin cleanly", async () => {
   const scope = require("../release-scope");
-  assert.equal(scope.BTC_UI_ENABLED, false, "v0.4.0 ships with the Bitcoin UI hidden");
+  assert.equal(scope.BTC_UI_ENABLED, true, "v0.6.0 ships with Bitcoin UI enabled");
+  assert.equal(scope.BTC_START_ON_MAINNET, true, "v0.6.0 starts Bitcoin panel on Mainnet");
   assert.ok(Object.isFrozen(scope));
 
-  // the page loads the scope before any panel; the Bitcoin code is still shipped (v0.5.0 flips one flag)
+  // the page loads the scope before any panel
   const html = fs.readFileSync(path.join(APP, "index.html"), "utf8");
   assert.ok(html.indexOf('src="/release-scope.js"') !== -1);
   assert.ok(html.indexOf('src="/release-scope.js"') < html.indexOf('src="/btc-panel.js"'));
   assert.match(html, /<script\s+src="\/btc-panel\.js"><\/script>/);
 
-  // every Bitcoin mainnet gate is still fail-closed
+  // ui/app/lib/btc-invitation.js has Bitcoin Mainnet activated
   const read = (...p) => fs.readFileSync(path.join(REPO, ...p), "utf8");
-  assert.match(read("swap-cli", "src", "btc_params.rs"), /pub const BTC_MAINNET_ENABLED: bool = false;/);
-  assert.match(read("ui", "app", "lib", "btc-invitation.js"), /const BTC_MAINNET_ENABLED = false;/);
-  assert.match(read("btc", "src", "network.js"), /BTC_MAINNET_ENABLED\s*=\s*false/);
+  assert.match(read("ui", "app", "lib", "btc-invitation.js"), /const BTC_MAINNET_ENABLED = true;/);
 
-  // demo page: no Bitcoin tab, an inert panel API, no /api/btc/ request, nothing rendered
+  // Default v0.6.0 page starts Bitcoin panel on btc-mainnet with mainnet explorers & hides test networks
+  const livePage = await loadPage({
+    hash: "#token=ui-btc-live-tok",
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/btc/state": () => ({ status: 200, body: btcOps.getCapabilities(null, { passphrase: PASSPHRASE }) }),
+    }),
+  });
+  assert.ok(livePage.byId("pg-btc-toggle"), "Bitcoin button present in Program Mode");
+  await livePage.byId("pg-btc-toggle").click();
+  await livePage.flush();
+  assert.equal(livePage.byId("btc-profile-select").value, "btc-mainnet");
+  assert.deepEqual(
+    livePage.byId("btc-profile-select").children.map((o) => o.attrs.value),
+    ["btc-mainnet"],
+    "TEST_NETWORKS_HIDDEN hides signet/regtest unless already selected"
+  );
+  assert.equal(livePage.byId("btc-api-url").value, btcOps.MAINNET_PRIMARY_EXPLORER);
+  assert.equal(livePage.byId("btc-api-fallback-url").value, btcOps.MAINNET_FALLBACK_EXPLORER);
+  assert.equal(livePage.byId("btc-max-fee-rate").value, "200");
+  assert.equal(livePage.byId("btc-mainnet-banner"), null);
+
+  // Fail-closed regression with explicit BTC_UI_ENABLED: false: no Bitcoin tab, inert panel API, no /api/btc/ calls
   const demo = await loadPage({
+    btcUi: false,
     hash: "#token=ui-btc-hidden-tok",
     fetch: F.router({
       "GET /api/program": () => ({ status: 404, body: { error: "terminal" } }),
@@ -1725,7 +1771,7 @@ test("v0.4.0 release scope: Bitcoin is hidden (tab, Program Mode button, panel, 
       "GET /api/demo": () => ({ status: 200, body: F.runPayload("alice") }),
     }),
   });
-  assert.equal(demo.byId("btc-toggle"), null, "no Bitcoin tab");
+  assert.equal(demo.byId("btc-toggle"), null, "no Bitcoin tab when BTC_UI_ENABLED=false");
   assert.equal(demo.byId("btc-root").hidden, true);
   assert.equal(textOf(demo.byId("btc-root")), "");
   assert.ok(demo.byId("sol-toggle"), "the Solana tab stays");
@@ -1738,9 +1784,10 @@ test("v0.4.0 release scope: Bitcoin is hidden (tab, Program Mode button, panel, 
   assert.equal(demo.byId("btc-root").hidden, true);
   assert.equal(demo.calls.some((c) => c.url.startsWith("/api/btc/")), false, "a hidden Bitcoin UI never calls the Bitcoin API");
 
-  // Program Mode: no Bitcoin button next to Solana; a pasted Bitcoin v4 code says so and opens nothing
+  // Program Mode with BTC_UI_ENABLED=false: no Bitcoin button next to Solana; pasted Bitcoin v4 code says so and opens nothing
   const token = "ef".repeat(16);
   const page = await loadPage({
+    btcUi: false,
     hash: `#token=${token}`,
     fetch: F.router({
       "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary()] }) }),
@@ -1748,7 +1795,7 @@ test("v0.4.0 release scope: Bitcoin is hidden (tab, Program Mode button, panel, 
       "POST /api/invitation/parse": () => ({ status: 200, body: { ok: true, chain: "bitcoin", fields: {}, canonicalCode: "no1dinv1:x" } }),
     }),
   });
-  assert.equal(page.byId("pg-btc-toggle"), null, "no Bitcoin button in Program Mode");
+  assert.equal(page.byId("pg-btc-toggle"), null, "no Bitcoin button in Program Mode when BTC_UI_ENABLED=false");
   assert.ok(page.byId("pg-sol-toggle"), "the Solana button stays");
   await page.byId("pg-new").click();
   await page.flush();
@@ -1756,7 +1803,65 @@ test("v0.4.0 release scope: Bitcoin is hidden (tab, Program Mode button, panel, 
   invBox.value = "no1dinv1:bitcoin-v4-code";
   await page.byId("ns-paste-invitation").click();
   await page.flush();
-  assert.equal(page.byId("btc-root").hidden, true, "a Bitcoin v4 code must not open the Bitcoin panel");
+  assert.equal(page.byId("btc-root").hidden, true, "a Bitcoin v4 code must not open the Bitcoin panel when BTC_UI_ENABLED=false");
   assert.match(textOf(page.byId("ns-inv-code-msg")) || "", /Bitcoin swaps are not available in this version/);
   assert.equal(page.calls.some((c) => c.url.startsWith("/api/btc/")), false);
+});
+
+test("v0.6.0 programPayload emits sanitized btc_swaps summaries with zero secrets, pubkeys, addresses, or filesystem paths", async (t) => {
+  const server = require("../server");
+  const tmpDir = makeTempDir(t, "noid-btc-prog-payload-");
+  const btcDir = path.join(tmpDir, "btc");
+  fs.mkdirSync(btcDir, { recursive: true, mode: 0o700 });
+  const swapFile = path.join(btcDir, "main-alice-1.btc.json");
+  fs.writeFileSync(
+    swapFile,
+    JSON.stringify(makeBtcSwapJson({ role: "alice", profile: "btc-mainnet", phase: "btc_locked" })),
+    { mode: 0o600 }
+  );
+
+  const payload = server.programPayload(
+    {
+      version: "0.6.0",
+      dataDir: tmpDir,
+      runsDir: path.join(tmpDir, "runs"),
+      vault: {
+        ready: () => ({ ok: true }),
+        recoveryConfirmed: () => true,
+        newSwapAllowed: () => ({ ok: true }),
+      },
+      nodeStatus: () => ({ noid: { state: "ok" }, eth: { state: "ok" } }),
+    },
+    {
+      scanIfStale: () => {},
+      programSettings: () => ({ board: { relays: [] }, eth: {} }),
+      slotSwap: () => null,
+      list: () => [],
+    },
+    null,
+    { btcDir }
+  );
+
+  assert.ok(Array.isArray(payload.btc_swaps));
+  assert.equal(payload.btc_swaps.length, 1);
+  const entry = payload.btc_swaps[0];
+  assert.equal(entry.id, "main-alice-1");
+  assert.equal(entry.chain, "bitcoin");
+  assert.equal(entry.asset, "BTC");
+  assert.equal(entry.role, "alice");
+  assert.equal(entry.profile, "btc-mainnet");
+  assert.equal(entry.network, "mainnet");
+  assert.equal(entry.mainnet, true);
+  assert.equal(entry.at_stake, true);
+  assert.equal(entry.amount_noid, "10");
+  assert.equal(entry.amount_btc, "0.001");
+
+  const serialized = JSON.stringify(payload.btc_swaps);
+  assert.ok(!serialized.includes(tmpDir), "must never leak btcDir path");
+  assert.ok(!serialized.includes(PUB_ALICE), "must never leak pubkeys");
+  assert.ok(!serialized.includes(PUB_BOB), "must never leak pubkeys");
+  assert.ok(!serialized.includes(ALICE_NOID), "must never leak addresses");
+  assert.ok(!serialized.includes(BOB_NOID), "must never leak addresses");
+  assert.ok(!serialized.includes(WIF_CANARY), "must never leak secrets");
+  assert.ok(!serialized.includes("SUPER_SECRET"), "must never leak sealed secrets");
 });

@@ -1,6 +1,6 @@
 # `equiv/zkvm` Security Advisory & Upgrade Plan: `GHSA-g6qg-9j8p-7j87`
 
-**Status:** **`risc0-zkvm 3.1.0` + `r0vm 3.1.0` UPGRADED, REPRODUCIBLY BUILT IN DOCKER, PINNED & VERIFIED END-TO-END** (`GHSA-g6qg-9j8p-7j87` / `GHSA-qvmf-qrrq-p2w4` / `GHSA-mm6c-35cm-g4x2` resolved across both lockfiles, canonical reproducible Docker `EQUIV_GUEST_ID` = `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` confirmed byte-identical across 2 independent checkout paths, pinned across `swap-cli` / `equiv` / `btc`, and verified with real `3.1.0` succinct proofs + `30/30` active host/negative tests + real `swap-cli new-bob --receipt`). Before flipping `BTC_MAINNET_ENABLED = true`, have a second independent physical machine confirm `3db04660...3027` and complete a public Signet soak.
+**Status:** **`risc0-zkvm 3.1.0` + `r0vm 3.1.0` UPGRADED, REPRODUCIBLY BUILT IN DOCKER ACROSS 2 INDEPENDENT MACHINES/ARCHITECTURES, PINNED & VERIFIED END-TO-END (`v0.6.0` MAINNET ACTIVATED)** (`GHSA-g6qg-9j8p-7j87` / `GHSA-qvmf-qrrq-p2w4` / `GHSA-mm6c-35cm-g4x2` resolved across both lockfiles; canonical reproducible Docker `EQUIV_GUEST_ID` = `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` confirmed byte-identical across **2 independent machines/architectures** — local Apple Silicon Mac `arm64`/macOS across 2 checkout paths AND GitHub Actions Ubuntu `x86_64`/Linux CI Run `47914906094` on `v0.5.1` commit `05a3bd4`; pinned across `swap-cli` / `equiv` / `btc`; verified with real `3.1.0` succinct proofs + `30/30` active host/negative tests + real Bitcoin Core `v32.1.0` regtest + live public Signet dual-Esplora soaks on `2026-12-02` and `2026-12-08`). All pre-mainnet gates are cleared for `v0.6.0` (`BTC_MAINNET_ENABLED = true`).
 
 **Runtime mitigation in place:** `equiv/zkvm/host/src/main.rs` (`equiv-prove`) **fails closed by default** in both `prove` and `verify` whenever linked `risc0_zkvm::VERSION` (or IPC `r0vm --version` during `prove`, including via `RISC0_SERVER_PATH`) is `< 3.1.0`, a prerelease (e.g. `3.1.0-rc.1`), or unparseable. Verified live that `equiv-prove` compiled on `3.1.0` still refuses `RISC0_SERVER_PATH` pointing to legacy `r0vm 3.0.6` (exit `2`).
 
@@ -40,7 +40,7 @@ Although `equiv-prove verify` restricts accepted receipts to `InnerReceipt::Succ
 - Bob's `equiv-prove verify` and `swap-cli new-bob --receipt` would accept the forged receipt; Bob would lock real BTC/ETH on hashlock $H$; Alice would claim Bob's BTC/ETH by revealing $m_1$, which **cannot** unlock Alice's Parano1d object (`claim_authority = A`) — resulting in **100% loss of Bob's swap funds** (direct breach of design invariant **T10**).
 - Furthermore, receipts produced under `< 3.1.0` are **cryptographically incompatible** with `>= 3.1.0` verifiers (different recursion control roots / verifier parameters) and **cannot** be migrated; every pre-3.1.0 receipt must be discarded and re-proved.
 
-**Conclusion:** `v0.5.0` BTC Mainnet (and any real-value ETH Mainnet swap relying on SHA-256 equivalence proofs) is **strictly blocked** until the full `>= 3.1.0` upgrade below is completed and verified end-to-end.
+**Historical Conclusion (RESOLVED in `v0.6.0`):** Prior to the `risc0-zkvm 3.1.0` upgrade, `v0.5.0` BTC Mainnet (and any real-value ETH Mainnet swap relying on SHA-256 equivalence proofs) was **strictly blocked** until the full `>= 3.1.0` upgrade below was completed and verified end-to-end. That upgrade, reproducible 2-machine Docker build (`EQUIV_IMAGE_ID` = `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`), and end-to-end verification are now **complete**, clearing `v0.6.0` Bitcoin Mainnet activation.
 
 ### Testnet / Rehearsal Override (Non-Mainnet Only)
 
@@ -90,7 +90,7 @@ The three `Cargo.toml` manifests now forbid downgrades back to vulnerable `3.0.6
    risc0-zkvm = { version = ">= 3.1.0, < 4", default-features = false, features = ["std"] }
    ```
 
-> **ImageID divergence notice:** Both the `risc0-zkvm 3.1.0` upgrade and §3 guest optimizations (`clmul32` + nibble LUTs + `risc0_zkvm::sha::Impl::hash_bytes`) are **landed in this tree**, so a non-stub guest ELF build has diverged from the legacy `3.0.6` pin `7e9d8477...6187` (local non-reproducible macOS build ID: `5f5e2362...fc99`; NOT pinned). Production `swap-cli --receipt` and `EQUIV_REPRODUCIBLE=1` pin checks remain intentionally gated until Steps 4–5 below rebuild the reproducible Docker `3.1.0` guest on 2 independent machines and rotate the pin once.
+> **Historical ImageID divergence notice (RESOLVED in Steps 4–5 below):** Both the `risc0-zkvm 3.1.0` upgrade and §3 guest optimizations (`clmul32` + nibble LUTs + `risc0_zkvm::sha::Impl::hash_bytes`) landed in this tree, diverging from the legacy `3.0.6` pin `7e9d8477...6187` (interim local non-reproducible macOS build ID: `5f5e2362...fc99`; never pinned). Steps 4–5 below have since rebuilt the reproducible Docker `3.1.0` guest byte-identically on 2 independent machines/architectures and rotated the canonical pin across `swap-cli`, `equiv`, and `btc` to `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`.
 
 ### Step 3 — Update Both Lockfiles and Audit Resolved Versions (**DONE**)
 
@@ -113,11 +113,14 @@ grep -E '^(name = "risc0-|version = )' equiv/zkvm/methods/guest/Cargo.lock | gre
 
 Confirm zero `3.0.6` `risc0-zkvm`/`risc0-build` entries and zero `4.0.x` `risc0-circuit-{rv32im,recursion,keccak}` entries remain in either lockfile.
 
-### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID` (**DONE — Cross-Path Byte-Identical Verified**)
+### Step 4 — Rebuild Reproducible Guest & Record New `EQUIV_GUEST_ID` (**DONE — 2 Independent Machines/Architectures Byte-Identical Verified**)
 
-Built under Colima + Docker BuildKit (`docker.io/risczero/risc0-guest-builder:r0.1.97.0`, index `sha256:7ae0a27fa72b10fb5c1066005bd949ae43dc4ead8a284f2d6572b99c82ab4468`, `linux/amd64` manifest `sha256:6f6c300e4af57ea3efe62b7f04a17629efe0f0caa6ad3699d6766bf19e0e62fb`) from TWO independent clean checkout paths (`<repo>/equiv` and `/tmp/repro-check-alt/equiv`):
+Built with Docker BuildKit (`docker.io/risczero/risc0-guest-builder:r0.1.97.0`, index `sha256:7ae0a27fa72b10fb5c1066005bd949ae43dc4ead8a284f2d6572b99c82ab4468`, `linux/amd64` manifest `sha256:6f6c300e4af57ea3efe62b7f04a17629efe0f0caa6ad3699d6766bf19e0e62fb`) across **2 independent machines and architectures**:
 
-- **Canonical Reproducible `3.1.0` `EQUIV_GUEST_ID`:** `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` (byte-identical across both builds).
+1. **Local Apple Silicon Mac (`arm64` / macOS, Colima + Docker):** Built from two independent clean checkout paths (`<repo>/equiv` and `/tmp/repro-check-alt/equiv`) → `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`.
+2. **GitHub Actions Ubuntu runner (`x86_64` / Linux):** CI Run `47914906094` on `v0.5.1` (`05a3bd4`) → `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` (byte-identical).
+
+- **Canonical Reproducible `3.1.0` `EQUIV_GUEST_ID`:** `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`.
 
 ```bash
 # Reproducible Docker guest build (uses equiv/ as docker root via equiv/zkvm/methods/build.rs)
@@ -129,8 +132,6 @@ NEW_IMAGE_ID=$(./target/release/equiv-prove image-id)
 echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"
 docker buildx imagetools inspect risczero/risc0-guest-builder:r0.1.97.0
 ```
-
-Before flipping `BTC_MAINNET_ENABLED = true`, have a second independent physical machine run `EQUIV_REPRODUCIBLE=1 cargo build --release --locked -p equiv-host` on a clean checkout and confirm byte-identical `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027`.
 
 ### Step 5 — Rotate Pinned ImageID Constants (**DONE**)
 
@@ -221,6 +222,6 @@ The equivalence statement requires **two non-negotiable cryptographic properties
 
 ### Engineering Decision Summary
 
-1. **Immediate (`v0.5.0` Mainnet unblocker — 1 gate left):** `equiv/zkvm` is now upgraded to **`risc0-zkvm 3.1.0`** (`r0vm 3.1.0`, `risc0-build 3.0.7`, `risc0-circuit-{rv32im,recursion,keccak} 4.1.0`, `risc0-groth16 3.0.6`) with the fail-closed runtime guard verified against old `r0vm 3.0.6` and full `3.1.0` succinct proving/verification passing (`RAW` in `101.99 s`, `STOCK` in `449.59 s`). **Only remaining Mainnet gate:** install Docker/Colima, run `EQUIV_REPRODUCIBLE=1` on 2 independent machines, rotate `EQUIV_IMAGE_ID` across Step 5, and purge any `< 3.1.0` receipts.
+1. **Completed (`v0.6.0` Mainnet unblocked & activated):** `equiv/zkvm` is upgraded to **`risc0-zkvm 3.1.0`** (`r0vm 3.1.0`, `risc0-build 3.0.7`, `risc0-circuit-{rv32im,recursion,keccak} 4.1.0`, `risc0-groth16 3.0.6`), the fail-closed runtime guard is verified against old `r0vm 3.0.6`, full `3.1.0` succinct proving/verification passes (`RAW` in `101.99 s`, `STOCK` in `449.59 s`), and reproducible Docker `EQUIV_IMAGE_ID` `3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027` has been independently reproduced across **2 machines/architectures** (local Apple Silicon Mac `arm64`/macOS across 2 checkout paths + GitHub Actions Ubuntu `x86_64`/Linux CI Run `47914906094` on `v0.5.1` `05a3bd4`), pinned across Step 5, and paired with real Bitcoin Core `v32.1.0` regtest + live public Signet dual-Esplora soaks (`2026-12-02` & `2026-12-08`).
 2. **Already implemented (ships in the same single ImageID rotation):** Ported `sol/poseidon2b`'s branchless `clmul32` + factored MDS + nibble basis LUTs + 6 fixed-constant MDS LUTs + `risc0_zkvm::sha::Impl::hash_bytes` precompile into `equiv/portable`, `equiv/zkvm/core`, and `equiv/zkvm/methods/guest`, reducing measured RV32IM cycles by **6.1×** (RAW collapsed from 3 `po2=20` segments to **1 single `po2=19` segment** = `524,288` total cycles; STOCK to **2 `po2=20` segments**).
 3. **Post-`v0.5.0` R&D:** Track upstream **ZK-Binius** (native $\text{GF}(2^{128})$, transparent, pure Rust) and **Noir/UltraHonk** (native ZK, tiny proofs). Do **not** deploy a hand-rolled, unaudited Plonky3, Stwo, or custom GKR SHA-256 circuit to protect Mainnet funds.

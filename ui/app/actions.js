@@ -43,8 +43,9 @@
     pol: Object.freeze(["M8.3 7.6L6 8.9v2.2l2.3 1.3 2.2-1.3", "M11.7 12.4L14 11.1V8.9l-2.3-1.3-2.2 1.3"]),
     bnb: Object.freeze(["M7.5 8.5L10 6l2.5 2.5", "M7.5 11.5L10 14l2.5-2.5", "M10 8.8L11.2 10 10 11.2 8.8 10z", "M5.8 10l.8-.8.8.8-.8.8z", "M12.6 10l.8-.8.8.8-.8.8z"]),
     sol: Object.freeze(["M6.4 7.9l7.2-1.7", "M6.4 11l7.2-1.7", "M6.4 14.1l7.2-1.7"]),
+    btc: Object.freeze(["M8.5 5.6v8.8", "M10.8 5.6v8.8", "M7.2 7.2h4.2a1.7 1.7 0 0 1 0 3.4H7.2", "M7.2 10.6h4.6a1.8 1.8 0 0 1 0 3.6H7.2"]),
   });
-  /** Inline multi-path vector marks for all 7 live mainnets on a 20x20 grid (CSP-safe: SVG presentation attributes only, zero inline style=). */
+  /** Inline multi-path vector marks for all 8 live mainnets on a 20x20 grid (CSP-safe: SVG presentation attributes only, zero inline style=). */
   const CHAIN_GLYPH_DATA = Object.freeze({
     eth: Object.freeze([
       ["circle", { cx: 10, cy: 10, r: 9.5, fill: "#627eea" }],
@@ -86,6 +87,11 @@
       ["path", { d: "M4.9 9.3h8.2l1.3 1.5H6.2z", fill: "#52b4df" }],
       ["path", { d: "M6.2 11.4h8.2l-1.3 1.5H4.9z", fill: "#9945ff" }],
     ]),
+    btc: Object.freeze([
+      ["circle", { cx: 10, cy: 10, r: 9.5, fill: "#f7931a" }],
+      ["path", { d: "M8.8 5.2v9.6M11 5.2v9.6", fill: "none", stroke: "#ffffff", "stroke-width": "1.35", "stroke-linecap": "round" }],
+      ["path", { d: "M7.2 6.8h4.1a1.7 1.7 0 0 1 0 3.4H7.2m0 0h4.5a1.8 1.8 0 0 1 0 3.6H7.2", fill: "none", stroke: "#ffffff", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round" }],
+    ]),
   });
   const CHAIN_GLYPH_ALIAS = Object.freeze({
     eth: "eth",
@@ -109,6 +115,11 @@
     bnb: "bsc",
     sol: "sol",
     solana: "sol",
+    btc: "btc",
+    bitcoin: "btc",
+    "btc-mainnet": "btc",
+    "btc-signet": "btc",
+    "btc-regtest": "btc",
   });
   const SVG_NS = "http://www.w3.org/2000/svg";
   // an icon is decoration: a document that cannot make svg elements (a minimal test document) simply gets none
@@ -125,7 +136,7 @@
     for (const [tag, attrs] of ICON_DATA[name]) svg.appendChild(svgNode(tag, attrs));
     return svg;
   }
-  /** The glyph of a coin ("noid", "eth", "usdt", "usdc", "pol", "bnb" or "sol"), or null. */
+  /** The glyph of a coin ("noid", "eth", "usdt", "usdc", "pol", "bnb", "sol" or "btc"), or null. */
   function coinGlyph(coin, extra) {
     if (typeof coin !== "string" || !Object.prototype.hasOwnProperty.call(COIN_DATA, coin) || !canDraw()) return null;
     const svg = svgNode("svg", { class: `coin solid ${coin}${extra ? " " + extra : ""}`, viewBox: "0 0 20 20", "aria-hidden": "true", focusable: "false" });
@@ -133,7 +144,7 @@
     for (const d of COIN_DATA[coin]) svg.appendChild(svgNode("path", { class: "cut", d }));
     return svg;
   }
-  /** The inline SVG mark of a live chain ("eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol", or profile alias), or null. */
+  /** The inline SVG mark of a live chain ("eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol", "btc", or profile alias), or null. */
   function chainGlyph(chain, extra) {
     if (typeof chain !== "string" || !canDraw()) return null;
     const raw = chain.trim().toLowerCase();
@@ -203,7 +214,7 @@
   };
   const coinClassOf = (c) => {
     const u = typeof c === "string" ? c.trim().toUpperCase() : "";
-    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : u === "POL" ? "pol" : u === "BNB" ? "bnb" : u === "SOL" ? "sol" : "eth";
+    return u === "NOID" ? "noid" : u === "USDT" ? "usdt" : u === "USDC" ? "usdc" : u === "POL" ? "pol" : u === "BNB" ? "bnb" : u === "SOL" ? "sol" : u === "BTC" ? "btc" : "eth";
   };
 
   function currentSummaryOf(payload) {

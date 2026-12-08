@@ -41,12 +41,14 @@ test("top bar: the network and the two node states keep their chips; the swaps b
   const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary({ active: true })] }) }) }) });
   const bar = page.byId("pg-bar");
   const chips = bar.all((n) => has(n, "chip"));
-  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Ethereum test network", "Parano1d: connected", "Ethereum: connected", "Solana"]);
+  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Ethereum test network", "Parano1d: connected", "Ethereum: connected", "Solana", "Bitcoin"]);
   assert.ok(has(chips[0], "quiet"), "the network is the quiet chip the stylesheet draws as a tag");
   assert.ok(has(chips[1], "ok") && has(chips[2], "ok"));
-  assert.ok(has(chips[1], "chain-noid") && has(chips[2], "chain-eth") && has(chips[3], "chain-sol"), "each chain's chip carries its chain, for its colour");
+  assert.ok(has(chips[1], "chain-noid") && has(chips[2], "chain-eth") && has(chips[3], "chain-sol") && has(chips[4], "chain-btc"), "each chain's chip carries its chain, for its colour");
   assert.equal(chips[3].tag, "button", "Solana is a button in the same row as the other chains");
   assert.equal(chips[3].attrs.id, "pg-sol-toggle");
+  assert.equal(chips[4].tag, "button", "Bitcoin is a button in the same row as the other chains");
+  assert.equal(chips[4].attrs.id, "pg-btc-toggle");
   assert.equal(bar.all((n) => n.attrs.id === "pg-sol-toggle").length, 1);
   assert.equal(bar.querySelector(".pg-tools").all((n) => n.attrs.id === "pg-sol-toggle").length, 0, "Solana is no longer among the tools beside Offers");
   const swaps = bar.querySelector(".pg-swaps-btn");
@@ -59,7 +61,21 @@ test("top bar: with no open swap there is no network chip (it describes open swa
   const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [F.summary({ active: false })] }) }) }) });
   const bar = page.byId("pg-bar");
   const chips = bar.all((n) => has(n, "chip"));
-  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected", "Solana"]);
+  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected", "Solana", "Bitcoin"]);
+});
+
+test("top bar: active Bitcoin mainnet swap renders #pg-btc-mainnet-tag (and ended or signet swaps do not)", async () => {
+  const activeMain = { id: "btc-m1", chain: "bitcoin", role: "alice", phase: "btc_locked", profile: "btc-mainnet", network: "mainnet", mainnet: true };
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], btc_swaps: [activeMain] }) }) }) });
+  const tag = page.byId("pg-bar").all((n) => n.attrs.id === "pg-btc-mainnet-tag")[0];
+  assert.ok(tag, "#pg-btc-mainnet-tag is rendered when an active BTC mainnet swap is present");
+  assert.ok(has(tag, "tag") && has(tag, "real"), tag.className);
+  assert.equal(textOf(tag).trim(), "Bitcoin mainnet: real funds");
+
+  const endedMain = { ...activeMain, phase: "settled" };
+  const signetSwap = { id: "btc-s1", chain: "bitcoin", role: "alice", phase: "btc_locked", profile: "btc-signet", network: "signet", mainnet: false };
+  const pageNone = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], btc_swaps: [endedMain, signetSwap] }) }) }) });
+  assert.equal(pageNone.byId("pg-bar").all((n) => n.attrs.id === "pg-btc-mainnet-tag").length, 0);
 });
 
 test("top bar: degraded non-L1 EVM profile surfaces specific chain chip without misblaming Ethereum, updates mainnet tag when only non-L1 mainnets are open, and reacts in signature()", async () => {

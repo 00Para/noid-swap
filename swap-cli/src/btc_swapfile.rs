@@ -2,7 +2,7 @@
 //!
 //! Security properties:
 //! - Strict `validate()` runs on creation, `load()`, and `save()`, refusing `btc-mainnet` while
-//!   `BTC_MAINNET_ENABLED == false`, verifying secp256k1 compressed pubkeys (`alice != bob`),
+//!   `BTC_MAINNET_ENABLED` activation guard (enabled in v0.6.0), verifying secp256k1 compressed pubkeys (`alice != bob`),
 //!   rebuilding BOTH the Bitcoin P2WSH redeem script + BIP-173 address AND the 699-byte Parano1d
 //!   `ObjectOpening` byte-for-byte, enforcing amount caps and `(I1)..(I5)` gates, and validating
 //!   `pending_intent` against role and phase.
@@ -1215,10 +1215,10 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_refused_and_signet_roundtrips_with_0600_and_symlink_refusal() {
+    fn mainnet_builds_with_guardrails_and_signet_roundtrips_with_0600_and_symlink_refusal() {
         let cast = htlc_harness::Cast::new();
         let secret = Secret::from_bytes(htlc_harness::seq_bytes(0x42));
-        let err = BtcSwapPublic::build(BtcSwapBuildArgs {
+        let main_pub = BtcSwapPublic::build(BtcSwapBuildArgs {
             secret: &secret,
             profile: BtcProfileName::BtcMainnet,
             variant: Variant::Raw,
@@ -1233,9 +1233,37 @@ mod tests {
             alice_btc_pubkey: parse_pubkey(PUB_G).unwrap(),
             bob_btc_pubkey: parse_pubkey(PUB_2G).unwrap(),
         })
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("btc-mainnet is disabled"), "{err}");
+        .expect("btc-mainnet build succeeds when BTC_MAINNET_ENABLED = true");
+        assert_eq!(main_pub.profile, BtcProfileName::BtcMainnet);
+        assert_eq!(main_pub.network, BtcNetwork::Mainnet);
+        assert!(
+            main_pub.p2wsh_address.starts_with("bc1q"),
+            "expected mainnet bc1q address, got {}",
+            main_pub.p2wsh_address
+        );
+
+        // Mainnet caps are strictly enforced: < 10_000 sats and > 25_000_000 sats refused
+        for bad_sats in [9_999u64, 25_000_001u64] {
+            assert!(
+                BtcSwapPublic::build(BtcSwapBuildArgs {
+                    secret: &secret,
+                    profile: BtcProfileName::BtcMainnet,
+                    variant: Variant::Raw,
+                    contract_version: ContractVersion::V1,
+                    alice_noid: &cast.alice,
+                    bob_noid: &cast.bob,
+                    amount_micronoid: 10_000_000,
+                    fee_estimate_1_1: 5_800,
+                    h_create: 300_000,
+                    sats: bad_sats,
+                    locktime: 900_000,
+                    alice_btc_pubkey: parse_pubkey(PUB_G).unwrap(),
+                    bob_btc_pubkey: parse_pubkey(PUB_2G).unwrap(),
+                })
+                .is_err(),
+                "mainnet must reject sats={bad_sats}"
+            );
+        }
 
         let (file, secret) = sample_alice(BtcProfileName::BtcSignet);
         let dir = tempfile::tempdir().unwrap();

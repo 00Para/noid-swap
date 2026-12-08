@@ -64,6 +64,8 @@
     if (hasPol && o.pol_usd !== null && !posNum(o.pol_usd, MAX_USD)) return { ok: false, why: "bad_pol" };
     const hasBnb = Object.prototype.hasOwnProperty.call(o, "bnb_usd");
     if (hasBnb && o.bnb_usd !== null && !posNum(o.bnb_usd, MAX_USD)) return { ok: false, why: "bad_bnb" };
+    const hasBtc = Object.prototype.hasOwnProperty.call(o, "btc_usd");
+    if (hasBtc && o.btc_usd !== null && !posNum(o.btc_usd, MAX_USD)) return { ok: false, why: "bad_btc" };
     const hasNoid = o.noid_usd !== null;
     let venue = null;
     if (o.noid_usd_venue === null) {
@@ -86,6 +88,7 @@
     const ref = { eth_usd: o.eth_usd, noid_usd: o.noid_usd, venue, volume, generated_ms: generated, noid_ts_ms: noidTs, noid_stale: o.noid_price_stale === true };
     if (hasPol) ref.pol_usd = o.pol_usd;
     if (hasBnb) ref.bnb_usd = o.bnb_usd;
+    if (hasBtc) ref.btc_usd = o.btc_usd;
     return { ok: true, ref };
   }
 
@@ -113,11 +116,11 @@
   function view(ref, nowMs, swapRate, opts = {}) {
     const now = Number.isFinite(nowMs) ? nowMs : Date.now();
     const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
-    const asset = rawAsset === "USDT" || rawAsset === "USDC" || rawAsset === "POL" || rawAsset === "BNB" ? rawAsset : "ETH";
+    const asset = rawAsset === "USDT" || rawAsset === "USDC" || rawAsset === "POL" || rawAsset === "BNB" || rawAsset === "BTC" ? rawAsset : "ETH";
     const isStable = asset === "USDT" || asset === "USDC";
     const none = (reason) => ({ state: "unavailable", grey: true, far: false, ref_line: reason ? `No market price to compare with right now (${reason}).` : "No market price to compare with right now.", swap_line: null, pct: null, reason: reason || null });
     if (!ref || typeof ref !== "object") return none(null);
-    const quoteUsd = asset === "POL" ? ref.pol_usd : asset === "BNB" ? ref.bnb_usd : ref.eth_usd;
+    const quoteUsd = asset === "POL" ? ref.pol_usd : asset === "BNB" ? ref.bnb_usd : asset === "BTC" ? ref.btc_usd : ref.eth_usd;
     if (!isStable && !posNum(quoteUsd, MAX_USD)) return none(`no ${asset} price yet`);
     if (!posNum(ref.noid_usd, MAX_USD)) return none("no NOID price yet");
     const age = Math.max(Math.max(0, now - ref.generated_ms), ref.noid_ts_ms === null ? 0 : Math.max(0, now - ref.noid_ts_ms));

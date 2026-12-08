@@ -1156,9 +1156,9 @@ mod tests {
     }
 
     #[test]
-    fn btc_mainnet_fails_closed_and_cross_chain_assets_rejected() {
-        assert!(!BTC_MAINNET_ENABLED, "BTC_MAINNET_ENABLED must remain false");
-        let err = MakerConfig::default_single_market(
+    fn btc_mainnet_enabled_with_dual_rpc_guard_and_cross_chain_assets_rejected() {
+        assert!(BTC_MAINNET_ENABLED, "BTC_MAINNET_ENABLED must be true in v0.6.0");
+        let main_cfg = MakerConfig::default_single_market(
             MakerChain::BtcMainnet,
             MakerAsset::Btc,
             SPEND_HEX.to_string(),
@@ -1174,21 +1174,14 @@ mod tests {
             26_500,
             100_000_000,
         )
-        .unwrap_err();
-        assert!(
-            err.contains("FAIL-CLOSED") && err.contains("BTC_MAINNET_ENABLED"),
-            "{err}"
-        );
+        .expect("btc-mainnet default config validates with dual-node mandatory");
+        assert!(main_cfg.risk.require_dual_rpc);
+        assert!(main_cfg.validate().is_ok());
 
-        // Even a disabled btc-mainnet market fails closed in config.validate()!
-        let mut disabled_mainnet = sample_btc_signet_cfg();
-        disabled_mainnet.markets[0].chain = MakerChain::BtcMainnet;
-        disabled_mainnet.markets[0].enabled = false;
-        disabled_mainnet.risk.require_dual_rpc = true;
-        assert!(disabled_mainnet
-            .validate()
-            .unwrap_err()
-            .contains("BTC_MAINNET_ENABLED"));
+        // Single-node btc-mainnet MUST fail closed (require_dual_rpc is mandatory on mainnet)!
+        let mut single_node_mainnet = main_cfg.clone();
+        single_node_mainnet.risk.require_dual_rpc = false;
+        assert!(single_node_mainnet.validate().is_err());
 
         // Non-BTC assets rejected on BTC chains.
         for bad_asset in [
@@ -1228,9 +1221,27 @@ mod tests {
         cfg.btc_address = Some(signet_p2wsh);
         assert!(cfg.validate().is_ok());
 
-        // Reject mainnet bc1... address while BTC_MAINNET_ENABLED = false
-        cfg.btc_address = Some(mainnet_p2wpkh);
-        assert!(cfg.validate().unwrap_err().contains("FAIL-CLOSED"));
+        // Cross-network guard: reject mainnet bc1... address on a btc-signet market
+        cfg.btc_address = Some(mainnet_p2wpkh.clone());
+        let cross_err = cfg.validate().unwrap_err();
+        assert!(
+            cross_err.contains("does not match configured Bitcoin chain btc-signet"),
+            "{cross_err}"
+        );
+
+        // On a btc-mainnet market: accept bc1... and reject tb1...
+        let mut main_cfg = sample_btc_signet_cfg();
+        main_cfg.markets[0].chain = MakerChain::BtcMainnet;
+        main_cfg.risk.require_dual_rpc = true;
+        main_cfg.btc_pubkey = Some(PUB_G.to_string());
+        main_cfg.btc_address = Some(mainnet_p2wpkh);
+        assert!(main_cfg.validate().is_ok());
+        main_cfg.btc_address = Some(signet_p2wpkh.clone());
+        let cross_main_err = main_cfg.validate().unwrap_err();
+        assert!(
+            cross_main_err.contains("does not match configured Bitcoin chain btc-mainnet"),
+            "{cross_main_err}"
+        );
 
         // Reject regtest bcrt1... address
         cfg.btc_address = Some(regtest_p2wpkh);

@@ -843,7 +843,7 @@ test("autopilot.js & viewmodel.js support 18-dec tokenPlain and explicit Binance
   assert.ok(v.alarms.some((a) => a.id === "bsc-custodian-risk"));
 });
 
-test("steps/common.js passes --mainnet for all 6 mainnet EVM profiles and release-scope.js enables EVM_L2_UI_ENABLED while keeping BTC/SOL_USDT/testnets gated", () => {
+test("steps/common.js passes --mainnet for all 6 mainnet EVM profiles and release-scope.js enables 8-chain v0.6.0 scope while keeping SOL_USDT/testnets gated", () => {
   for (const prof of ALL_MAINNETS) {
     const flags = commonSteps.feeFlags({ profile: prof, gas_price_gwei: "5", priority_fee_gwei: null });
     assert.deepEqual(flags, ["--mainnet", "--max-fee-gwei", "5"], `${prof} feeFlags passes --mainnet`);
@@ -856,7 +856,8 @@ test("steps/common.js passes --mainnet for all 6 mainnet EVM profiles and releas
   }
 
   assert.equal(releaseScope.EVM_L2_UI_ENABLED, true);
-  assert.equal(releaseScope.BTC_UI_ENABLED, false);
+  assert.equal(releaseScope.BTC_UI_ENABLED, true);
+  assert.equal(releaseScope.BTC_START_ON_MAINNET, true);
   assert.equal(releaseScope.SOL_USDT_UI_ENABLED, false);
   assert.equal(releaseScope.TEST_NETWORKS_HIDDEN, true);
   assert.equal(Object.isFrozen(releaseScope), true);
@@ -1317,14 +1318,14 @@ test("v0.5.1 UI: 7-chain visual selector bar in New swap & Post an offer switche
     }),
   });
 
-  // 1. + New swap renders all 7 chain cards with inline SVG chain logos
+  // 1. + New swap renders all 8 chain cards with inline SVG chain logos
   await page.byId("pg-new").click();
   await page.flush();
   const root = page.byId("pg-root");
   const g = (id) => root.all((n) => n.attrs.id === id)[0];
   const bar = g("ns-chain-bar");
   assert.ok(bar, "#ns-chain-bar present in New swap");
-  const expectedIds = ["ns-chain-production", "ns-chain-base", "ns-chain-optimism", "ns-chain-arbitrum", "ns-chain-polygon", "ns-chain-bsc", "ns-chain-sol"];
+  const expectedIds = ["ns-chain-production", "ns-chain-base", "ns-chain-optimism", "ns-chain-arbitrum", "ns-chain-polygon", "ns-chain-bsc", "ns-chain-sol", "ns-chain-btc"];
   assert.deepEqual(
     bar.all((n) => n.className.split(/\s+/).includes("ns-chain-btn")).map((n) => n.attrs.id),
     expectedIds,
@@ -1354,13 +1355,13 @@ test("v0.5.1 UI: 7-chain visual selector bar in New swap & Post an offer switche
   assert.equal(g("ns-contract").value, PINNED_MULTI_ERC20);
   assert.equal(g("ns-eth_amount").dataset.decimals, "18");
 
-  // 4. Post an offer also renders all 7 chain cards, and clicking Solana opens Solana offer screen
+  // 4. Post an offer also renders all 8 chain cards, and clicking Solana opens Solana offer screen
   await page.byId("pg-bar").querySelector(".pg-swaps-btn").click();
   await page.flush();
   await page.byId("pg-post-offer").click();
   await page.flush();
   assert.ok(g("ns-chain-bar"), "#ns-chain-bar present in Post an offer");
-  assert.equal(g("ns-chain-bar").all((n) => n.className.split(/\s+/).includes("ns-chain-btn")).length, 7);
+  assert.equal(g("ns-chain-bar").all((n) => n.className.split(/\s+/).includes("ns-chain-btn")).length, 8);
   await g("ns-chain-sol").click();
   await page.flush();
   assert.equal(page.byId("sol-root").hidden, false, "Solana card opens Solana panel");

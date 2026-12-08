@@ -12,8 +12,8 @@
   else root.NoidLimits = factory(root.NoidLaunch);
 })(typeof self !== "undefined" ? self : this, function (L) {
   const TRACK = Object.freeze({
-    version: "0.5.1",
-    as_of: "2026-12-06",
+    version: "0.6.0",
+    as_of: "2026-12-08",
     settled: 1,
     refunded: 0,
     note: "both sides run by the developer, with the terminal tools, before this program",
@@ -119,7 +119,7 @@
     const mq = isErc20 ? numText(f.max_token !== undefined ? f.max_token : f.max_eth) : numText(f.max_eth);
     if (mn !== null && mq !== null) out.push({ id: "caps", heading: "Limits per swap", verdict: null, text: `At most ${mn} NOID and ${mq} ${asset} per swap. The program refuses more.`, items: null });
     out.push({ id: "time", heading: "Time", verdict: null, text: `About ${usual} minutes when both sides are online. If the swap stops, NOID can stay locked ${aliceBack} and ${asset} ${bobBack} before they come back.`, items: null });
-    out.push({ id: "track", heading: "Track record", verdict: null, text: `On Ethereum mainnet so far: ${track.settled} settled, ${track.refunded} refunded (${track.note}). Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain (where USDT/USDC are Binance-Peg custodied tokens), and Solana (SOL/USDC) are early-mainnet deployments with limited live history. As of ${track.as_of}.`, items: null });
+    out.push({ id: "track", heading: "Track record", verdict: null, text: `On Ethereum mainnet so far: ${track.settled} settled, ${track.refunded} refunded (${track.note}). Base, Optimism, Arbitrum One, Polygon PoS, BNB Smart Chain (where USDT/USDC are Binance-Peg custodied tokens), Solana (SOL/USDC), and Bitcoin Mainnet (BTC P2WSH HTLC) are early-mainnet deployments with limited live history. As of ${track.as_of}.`, items: null });
     return { heading: HEADING, rows: out };
   }
 

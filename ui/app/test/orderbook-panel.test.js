@@ -1065,10 +1065,10 @@ function btcUiOn() {
 
 test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt math, filter & drawer locks, satoshi DOM rendering & NoidBtcPanel handoff", async (t) => {
   t.after(btcUiOn());
-  // Exact 8-decimal satoshi BigInt precision (zero float math)
+  // Exact 8-decimal satoshi BigInt precision (zero float math) + v0.6.0 Bitcoin Mainnet enabled
   assert.equal(Panel.ASSET_DECIMALS.BTC, 8);
-  assert.equal(Panel.BTC_MAINNET_ENABLED, false);
-  assert.deepEqual(Panel.CHAIN_NETWORKS.btc, ["signet", "regtest", "mainnet"]);
+  assert.equal(Panel.BTC_MAINNET_ENABLED, true);
+  assert.deepEqual(Panel.CHAIN_NETWORKS.btc, ["mainnet", "signet", "regtest"]);
   assert.deepEqual(Panel.NETWORK_ASSETS["btc:signet"], ["BTC"]);
   assert.deepEqual(Panel.NETWORK_ASSETS["btc:regtest"], ["BTC"]);
   assert.deepEqual(Panel.NETWORK_ASSETS["btc:mainnet"], ["BTC"]);
@@ -1152,19 +1152,34 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
     assert.equal(Panel.buildBtcHandoffPayload(badOrder), null, `expected null for ${JSON.stringify(badOrder)}`);
   }
 
-  // Mainnet handoff MUST return null (fail-closed)
-  assert.equal(
-    Panel.buildBtcHandoffPayload({
-      side: "buy-noid",
-      chain: "btc",
-      network: "mainnet",
-      asset: "BTC",
-      noid_micro: "10000000",
-      quote_units: "100000",
-      btc_pubkey: BTC_PUB_G,
-    }),
-    null,
-  );
+  // Mainnet handoff succeeds in v0.6.0, maps to btc-mainnet, and validates bc1... address!
+  const mainHandoff = Panel.buildBtcHandoffPayload({
+    side: "buy-noid",
+    chain: "btc",
+    network: "mainnet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_MAINNET_ADDR,
+  });
+  assert.ok(mainHandoff);
+  assert.equal(mainHandoff.profile, "btc-mainnet");
+  assert.equal(mainHandoff.network, "mainnet");
+  assert.equal(mainHandoff.btc_address, BTC_MAINNET_ADDR);
+  assert.equal(mainHandoff.fields.btc_address, BTC_MAINNET_ADDR);
+  // Smuggled tb1... address on mainnet is stripped from handoff payload
+  const strippedTb1OnMain = Panel.buildBtcHandoffPayload({
+    side: "buy-noid",
+    chain: "btc",
+    network: "mainnet",
+    asset: "BTC",
+    noid_micro: "10000000",
+    quote_units: "100000",
+    btc_pubkey: BTC_PUB_G,
+    btc_address: BTC_SIGNET_ADDR,
+  });
+  assert.equal(strippedTb1OnMain.btc_address, undefined);
   // Smuggled bc1... address on signet is stripped from handoff payload
   const strippedBc1 = Panel.buildBtcHandoffPayload({
     side: "buy-noid",
@@ -1218,7 +1233,7 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
             expires_in_s: 600,
             note: "signet btc desk",
           },
-          // Injected hostile btc/mainnet order MUST be filtered fail-closed by normalizeSnapshotPayload!
+          // Mainnet board order renders alongside Signet order when TEST_NETWORKS_HIDDEN is off
           {
             id: "f".repeat(64),
             d: "9".repeat(32),
@@ -1233,9 +1248,11 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
             price_display: "0.0001",
             maker_noid: BOB_NOID,
             maker_quote_addr: BTC_PUB_G,
+            btc_pubkey: BTC_PUB_G,
+            btc_address: BTC_MAINNET_ADDR,
             source: "board",
             expires_in_s: 600,
-            note: "SHOULD_NEVER_RENDER_MAINNET",
+            note: "mainnet btc desk",
           },
         ],
         asks: [],
@@ -1261,9 +1278,8 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
           btc_pubkey: BTC_PUB_G,
           btc_address: BTC_SIGNET_ADDR,
         },
-        // Injected hostile btc/mainnet maker quote MUST be excluded from activeCount and table!
         {
-          quote_id: "q-maker-btc-mainnet-evil",
+          quote_id: "q-maker-btc-mainnet-0",
           side: "sell-noid",
           chain: "btc",
           network: "mainnet",
@@ -1272,6 +1288,8 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
           quote_units: "50000",
           noid_display: "10",
           quote_display: "0.0005",
+          btc_pubkey: BTC_PUB_G,
+          btc_address: BTC_MAINNET_ADDR,
         },
       ],
       withdraw_quote_ids: [],
@@ -1292,10 +1310,10 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
 
   await panel.refresh();
 
-  // Verify hostile btc/mainnet board & maker quotes were stripped fail-closed!
+  // Verify both Signet and Mainnet BTC board & maker quotes render in v0.6.0!
   const renderedText = squash(textOf(root));
-  assert.doesNotMatch(renderedText, /SHOULD_NEVER_RENDER_MAINNET/);
-  assert.match(renderedText, /Active quotes: 1/);
+  assert.match(renderedText, /mainnet btc desk/);
+  assert.match(renderedText, /Active quotes: 2/);
   assert.match(renderedText, /Bitcoin \/ signet \/ BTC/);
   assert.match(renderedText, /0\.001 BTC/);
   assert.match(renderedText, /\(100000 sats\)/);
@@ -1303,12 +1321,13 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
   assert.match(renderedText, /\(10071 sats\)/);
   assert.ok(root.querySelectorAll(".ob-badge.asset-btc").length >= 2, "BTC chain pill rendered");
 
-  // Click Start swap on board BTC quote + maker BTC quote -> hands off cleanly with exact two-sided roles!
+  // Click Start swap on Signet & Mainnet BTC rows -> hands off cleanly with exact two-sided roles!
   const takeButtons = root.all((n) => n.tag === "button" && n.dataset && n.dataset.obAction === "take-btc");
-  assert.equal(takeButtons.length, 2, "expected Start swap button on both board BTC row and maker BTC row");
-  await takeButtons[0].click(); // maker sell-noid row comes first in DOM -> taker_role: "bob", maker in alice_*!
-  await takeButtons[1].click(); // board buy-noid row comes second in DOM -> taker_role: "alice", maker in bob_*!
-  assert.equal(handoffs.length, 2);
+  assert.equal(takeButtons.length, 4, "expected Start swap button on both board BTC rows and both maker BTC rows");
+  await takeButtons[0].click(); // maker signet sell-noid row -> taker_role: "bob", maker in alice_*!
+  await takeButtons[1].click(); // maker mainnet sell-noid row -> profile: "btc-mainnet"
+  await takeButtons[2].click(); // board signet buy-noid row -> taker_role: "alice", maker in bob_*!
+  assert.equal(handoffs.length, 3);
   assert.equal(handoffs[0].profile, "btc-signet");
   assert.equal(handoffs[0].side, "sell-noid");
   assert.equal(handoffs[0].taker_role, "bob");
@@ -1317,13 +1336,15 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
   assert.equal(handoffs[0].fields.alice_btc_pubkey, BTC_PUB_G);
   assert.equal(handoffs[0].fields.bob_btc_pubkey, undefined);
   assert.equal(handoffs[0].bob_pubkey, undefined);
-  assert.equal(handoffs[1].profile, "btc-signet");
-  assert.equal(handoffs[1].side, "buy-noid");
-  assert.equal(handoffs[1].taker_role, "alice");
-  assert.equal(handoffs[1].btc_amount, "0.001");
-  assert.equal(handoffs[1].fields.bob_noid, BOB_NOID);
-  assert.equal(handoffs[1].fields.bob_btc_pubkey, BTC_PUB_G);
-  assert.equal(handoffs[1].fields.alice_btc_pubkey, undefined);
+  assert.equal(handoffs[1].profile, "btc-mainnet");
+  assert.equal(handoffs[1].btc_address, BTC_MAINNET_ADDR);
+  assert.equal(handoffs[2].profile, "btc-signet");
+  assert.equal(handoffs[2].side, "buy-noid");
+  assert.equal(handoffs[2].taker_role, "alice");
+  assert.equal(handoffs[2].btc_amount, "0.001");
+  assert.equal(handoffs[2].fields.bob_noid, BOB_NOID);
+  assert.equal(handoffs[2].fields.bob_btc_pubkey, BTC_PUB_G);
+  assert.equal(handoffs[2].fields.alice_btc_pubkey, undefined);
 
   // MEDIUM-3: Maker banner MUST hide fullQuotes and render ZERO Start swap buttons when halted OR stale!
   for (const flags of [
@@ -1354,7 +1375,7 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
   // Restore healthy snapshot for subsequent filter/drawer checks
   panel.setSnapshot(btcSnapshot);
 
-  // Filter bar: selecting Bitcoin exposes BTC (Signet) + visibly disabled BTC (Mainnet — disabled) + BTC-only asset!
+  // Filter bar: selecting Bitcoin exposes enabled BTC (Mainnet) + BTC (Signet) + BTC-only asset!
   const chainSel = root.querySelector("#ob-filter-chain");
   chainSel.value = "btc";
   await chainSel.fire("change");
@@ -1363,8 +1384,8 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
   const mainOpt = netOpts.find((o) => o.value === "mainnet");
   assert.ok(signetOpt && signetOpt.disabled === false);
   assert.match(squash(textOf(signetOpt)), /BTC \(Signet\)/);
-  assert.ok(mainOpt && mainOpt.disabled === true, "BTC (Mainnet) option must be visibly disabled");
-  assert.match(squash(textOf(mainOpt)), /BTC \(Mainnet.*disabled\)/i);
+  assert.ok(mainOpt && mainOpt.disabled === false, "BTC (Mainnet) option is enabled in v0.6.0");
+  assert.equal(squash(textOf(mainOpt)), "BTC (Mainnet)");
 
   const assetOpts = root.querySelector("#ob-filter-asset").children.map((o) => o.value);
   assert.deepEqual(assetOpts, ["", "BTC"]);
@@ -1375,12 +1396,12 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
   await root.querySelector("#ob-filter-asset").fire("change");
   assert.equal(fetched[fetched.length - 1], "/api/orderbook/snapshot?chain=btc&network=signet&asset=BTC");
 
-  // Post Offer drawer: selecting Bitcoin defaults to signet/BTC; switching to mainnet locks posting fail-closed!
+  // Post Offer drawer: selecting Bitcoin defaults to mainnet/BTC with preview enabled!
   await root.querySelector("#ob-post-toggle").click();
   const postChain = root.querySelector("#ob-post-chain");
   postChain.value = "btc";
   await postChain.fire("change");
-  assert.equal(panel.state.form.network, "signet");
+  assert.equal(panel.state.form.network, "mainnet");
   assert.equal(panel.state.form.asset, "BTC");
   assert.equal(root.querySelector("#ob-btc-mainnet-lock"), null);
   assert.equal(root.querySelector("#ob-preview-btn").disabled, false);
@@ -1394,26 +1415,46 @@ test("11. [Step 4B] Bitcoin (BTC Signet + fail-closed BTC Mainnet): 8-dec BigInt
     assert.equal(forbiddenSecretName.test(name), false, `secret-like input name: ${name}`);
   }
 
-  // Switch drawer network to mainnet -> fail-closed alert + disabled button + previewOffer refuses without fetch!
-  const prevFetchCount = fetched.length;
+  // Switching drawer network to signet also works cleanly
   const postNet = root.querySelector("#ob-post-network");
-  postNet.value = "mainnet";
+  postNet.value = "signet";
   await postNet.fire("change");
-  const btcLock = root.querySelector("#ob-btc-mainnet-lock");
-  assert.ok(btcLock && btcLock.getAttribute("role") === "alert");
-  assert.match(squash(textOf(btcLock)), /Bitcoin Mainnet is disabled/i);
-  assert.equal(root.querySelector("#ob-preview-btn").disabled, true);
-  const blockedPreview = await panel.previewOffer();
-  assert.equal(blockedPreview.ok, false);
-  assert.match(blockedPreview.error, /Bitcoin Mainnet is disabled/i);
-  assert.equal(fetched.length, prevFetchCount, "blocked btc/mainnet preview must not hit network");
+  assert.equal(root.querySelector("#ob-btc-mainnet-lock"), null);
+  assert.equal(root.querySelector("#ob-preview-btn").disabled, false);
 });
 
-test("11b. [v0.4.0 release scope] Bitcoin is hidden from the Orderbook: no Bitcoin chain, network or asset choice, BTC board rows and maker quotes are neither rendered nor counted, and a stale btc filter resets", async () => {
-  // the page loads the real release-scope.js (Bitcoin hidden) before the panel
+test("11b. [v0.6.0 release scope & BTC_UI_ENABLED=false fail-closed regression] v0.6.0 shows all 8 chains including Bitcoin; explicit BTC_UI_ENABLED=false hides Bitcoin completely and resets stale btc filter", async () => {
   const prev = globalThis.NoidRelease;
-  globalThis.NoidRelease = require("../release-scope");
+  const realScope = require("../release-scope");
   try {
+    // 1. Default v0.6.0 release-scope.js exposes all 8 chains including Bitcoin
+    assert.equal(realScope.BTC_UI_ENABLED, true);
+    assert.equal(realScope.BTC_START_ON_MAINNET, true);
+    globalThis.NoidRelease = realScope;
+    {
+      const docLive = makeDoc();
+      const rootLive = docLive.createElement("section");
+      rootLive.setAttribute("id", "ob-root");
+      const pLive = Panel.createPanel({
+        doc: docLive,
+        root: rootLive,
+        token: "deadbeef12345678",
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, view: { pair: null, totals: {}, warnings: [], sides: { bids: [], asks: [] } } }),
+        }),
+      });
+      await pLive.refresh();
+      assert.deepEqual(
+        rootLive.querySelector("#ob-filter-chain").children.map((o) => o.value),
+        ["", "eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol", "btc"],
+      );
+      assert.equal(rootLive.querySelector("#ob-filter-asset").children.map((o) => o.value).includes("BTC"), true);
+    }
+
+    // 2. Explicit fail-closed regression: BTC_UI_ENABLED: false hides Bitcoin completely
+    globalThis.NoidRelease = Object.freeze({ ...realScope, BTC_UI_ENABLED: false });
     assert.equal(globalThis.NoidRelease.BTC_UI_ENABLED, false);
     const doc = makeDoc();
     const root = doc.createElement("section");

@@ -29,7 +29,7 @@
   const roleWords = (role, asset, profile) => {
     if (role === "bob") {
       const a = typeof asset === "string" ? asset.trim().toUpperCase() : "";
-      if (isErc20Asset(a) || a === "SOL" || a === "POL" || a === "BNB" || a === "ETH") return `You sell ${a}`;
+      if (isErc20Asset(a) || a === "SOL" || a === "BTC" || a === "POL" || a === "BNB" || a === "ETH") return `You sell ${a}`;
       if (typeof profile === "string" && Object.prototype.hasOwnProperty.call(PROFILE_NATIVE_ASSET, profile)) return `You sell ${PROFILE_NATIVE_ASSET[profile]}`;
     }
     return ROLE_WORDS[role] || "Role not known";
@@ -108,6 +108,8 @@
    * When a live node level (`"ok"`, `"danger"`, `"attn"`) is provided it colours the status dot; otherwise it stays muted (`"idle"`).
    */
   const solPanelApi = () => (typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel || null : null);
+  const btcPanelApi = () => (typeof window !== "undefined" ? window.NoidBtcPanel || null : null);
+  const btcUiEnabled = () => !!(typeof window !== "undefined" && window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true);
   const chainButton = (id, name, chain, title, onclick, panel, level) => {
     const lv = level === "ok" || level === "danger" || level === "attn" ? level : "idle";
     const mark = chainMark(chain, "sm");
@@ -128,8 +130,25 @@
   };
   const hasSolMainnetActive = (prog) => Array.isArray(prog && prog.sol_swaps) && prog.sol_swaps.some((s) => isSolSwapActive(s) && s.mainnet === true);
 
+  const BTC_ENDED_STATES = new Set(["settled", "refunded", "aborted", "lost", "done"]);
+  const isBtcSwapActive = (s) => {
+    if (!s || typeof s !== "object") return false;
+    const st = typeof s.phase === "string" ? s.phase.toLowerCase() : typeof s.state === "string" ? s.state.toLowerCase() : "";
+    return !BTC_ENDED_STATES.has(st);
+  };
+  const btcSwapNeedsYou = (s) => {
+    if (!isBtcSwapActive(s)) return false;
+    if (typeof s.needs_you === "boolean") return s.needs_you;
+    const sum = typeof s.summary === "string" ? s.summary.toLowerCase() : "";
+    return /\b(fund|lock|claim|refund|verify|reveal|action|sign|approve)\b/.test(sum) && !/\bwait/.test(sum);
+  };
+  const hasBtcMainnetActive = (prog) =>
+    Array.isArray(prog && prog.btc_swaps) &&
+    prog.btc_swaps.some((s) => isBtcSwapActive(s) && (s.mainnet === true || s.network === "mainnet" || s.profile === "btc-mainnet"));
+
   const activeCount = (swaps) => (Array.isArray(swaps) ? swaps.filter((s) => s && s.active === true).length : 0);
   const activeSolCount = (solSwaps) => (Array.isArray(solSwaps) ? solSwaps.filter(isSolSwapActive).length : 0);
+  const activeBtcCount = (btcSwaps) => (Array.isArray(btcSwaps) ? btcSwaps.filter(isBtcSwapActive).length : 0);
 
   /** The vault facts the page shows as banners (from /api/program only). */
   function vaultNotes(prog) {
@@ -177,7 +196,8 @@
       : null;
     const chimeMuted = !!(H && typeof H.chimeMuted === "function" && H.chimeMuted());
     const solMainnetActive = hasSolMainnetActive(prog);
-    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, sol_mainnet: solMainnetActive, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
+    const btcMainnetActive = hasBtcMainnetActive(prog);
+    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, btc_swaps: prog.btc_swaps || null, sol_mainnet: solMainnetActive, btc_mainnet: btcMainnetActive, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
   }
 
   // the "Limits and risks" screen is a state of the list screen: the page's screen switch (operator.js) knows "list", "new", "settings" and "swap", so the menu item sets this flag and asks for the list
@@ -238,6 +258,7 @@
     polygon: "Polygon PoS",
     bsc: "BNB Smart Chain",
     sol: "Solana",
+    btc: "Bitcoin",
   });
   const CHAIN_PILL_LABEL = Object.freeze({
     eth: "Ethereum",
@@ -247,6 +268,7 @@
     polygon: "Polygon",
     bsc: "BNB Chain",
     sol: "Solana",
+    btc: "Bitcoin",
   });
   const MAINNET_CHAIN_CARDS = Object.freeze([
     { chain: "eth", profile: "production", name: "Ethereum", assets: "ETH · USDT · USDC" },
@@ -256,6 +278,7 @@
     { chain: "polygon", profile: "polygon", name: "Polygon", assets: "POL · USDC · USDT" },
     { chain: "bsc", profile: "bsc", name: "BNB Chain", assets: "BNB · USDT · USDC" },
     { chain: "sol", profile: "sol", name: "Solana", assets: "SOL · USDC" },
+    { chain: "btc", profile: "btc", name: "Bitcoin", assets: "BTC" },
   ]);
   const EVM_PROFILE_BADGE = Object.freeze({
     base: "Base",
@@ -270,8 +293,10 @@
     "bsc-testnet": "BSC Testnet",
   });
   const isSolSwapItem = (s) => !!(s && (s._chain === "sol" || s.chain === "solana"));
+  const isBtcSwapItem = (s) => !!(s && (s._chain === "btc" || s.chain === "bitcoin"));
   const swapChainKey = (s) => {
     if (isSolSwapItem(s)) return "sol";
+    if (isBtcSwapItem(s)) return "btc";
     if (s && typeof s.profile === "string" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_CHAIN_KEY, s.profile)) {
       return EVM_PROFILE_CHAIN_KEY[s.profile];
     }
@@ -299,7 +324,8 @@
     const rawSwaps = Array.isArray(prog && prog.swaps) ? prog.swaps : [];
     const ethActive = activeCount(rawSwaps);
     const solActive = activeSolCount(prog && prog.sol_swaps);
-    const n = ethActive + solActive;
+    const btcActive = activeBtcCount(prog && prog.btc_swaps);
+    const n = ethActive + solActive + btcActive;
     const openMainnetSwaps = rawSwaps.filter((s) => s && s.network === "mainnet" && (s.active === true || !s.phase));
     const hasL1MainnetOpen = openMainnetSwaps.some((s) => !s.profile || s.profile === "production");
     const hasNonL1MainnetOpen = openMainnetSwaps.some((s) => typeof s.profile === "string" && s.profile !== "production" && MAINNET_PROFILE_SET.has(s.profile));
@@ -312,6 +338,7 @@
     const net = prog && prog.network === "mainnet" ? el("span", { class: "tag real", text: mainnetTagText }) : prog && prog.network === "test" ? (ethActive > 0 ? H.chip("quiet", testNetChipText) : null) : H.chip("danger", "Network not recognised");
     const solMainnetActive = hasSolMainnetActive(prog);
     const solMainnetTag = solMainnetActive ? el("span", { class: "tag real", id: "pg-sol-mainnet-tag", text: "Solana mainnet: real funds" }) : null;
+    const btcMainnetTag = btcUiEnabled() && hasBtcMainnetActive(prog) ? el("span", { class: "tag real", id: "pg-btc-mainnet-tag", text: "Bitcoin mainnet: real funds" }) : null;
     // on mainnet the one Ethereum chip carries the worse of the two reads (the program's own endpoints and the mainnet ones); only a session on a test network keeps the mainnet endpoints' chip, named for what it is.
     // When a specific non-L1 EVM profile (Base, Optimism, Arbitrum, Polygon, BSC) is degraded while Ethereum L1 is healthy/idle, surface that specific chain chip instead of misblaming Ethereum.
     const RANK = { quiet: 0, ok: 1, attn: 2, danger: 3 };
@@ -444,12 +471,13 @@
         { class: "pg-status", "aria-label": "Network and nodes" },
         net,
         solMainnetTag,
+        btcMainnetTag,
         barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }, "noid"),
         barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }, "eth"),
         ...degradedExtra.map((d) => barChip(d.label, d.words, hasSwapOnChain(d.chain) ? { chain: d.chain, onclick: showChain(d.chain) } : null, d.chain)),
         mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet, null, "eth") : null,
         chainButton("pg-sol-toggle", "Solana", "sol", solTitle, () => { closePanels("sol"); const sp = solPanelApi(); if (sp && typeof sp.toggle === "function") sp.toggle(); else if (sp && typeof sp.open === "function") sp.open(); }, solPanel, nodes.solana.level),
-        window.NoidRelease && window.NoidRelease.BTC_UI_ENABLED === true ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { if (window.NoidBtcPanel) window.NoidBtcPanel.toggle(); }, window.NoidBtcPanel) : null
+        btcUiEnabled() ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { closePanels("btc"); const bp = btcPanelApi(); if (bp && typeof bp.toggle === "function") bp.toggle(); else if (bp && typeof bp.open === "function") bp.open(); }, btcPanelApi()) : null
       ),
       el("div", { class: "pg-tools" }, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), chimeBtn, menu)
     );
@@ -463,17 +491,19 @@
 
   const ic = (name, extra) => (H.icon ? H.icon(name, extra) : null);
   const glyph = (coin) => (H.coinGlyph ? H.coinGlyph(coin, "sm") : null);
-  const COIN_TIC = Object.freeze({ noid: "NOID", eth: "ETH", pol: "POL", bnb: "BNB", usdt: "USDT", usdc: "USDC", sol: "SOL" });
+  const COIN_TIC = Object.freeze({ noid: "NOID", eth: "ETH", pol: "POL", bnb: "BNB", usdt: "USDT", usdc: "USDC", sol: "SOL", btc: "BTC" });
   /** One half of the pair of a row: the coin glyph's partner, the figure in mono and the ticker in the coin's colour. `half` is { text, coin } from the summary; anything else is not drawn. */
   const validHalf = (x) => !!(x && typeof x === "object" && Object.prototype.hasOwnProperty.call(COIN_TIC, x.coin) && typeof x.text === "string" && /^[0-9][0-9.]{0,38}$/.test(x.text));
   const amountOf = (half) => H.el("span", { class: `amt ${half.coin}` }, H.el("span", { class: "num", text: half.text }), H.el("span", { class: "tic", text: COIN_TIC[half.coin] || "ETH" }));
   // a swap that ended but still needs the person (a sweep that stopped) is not under the "Ended" divider: it stays with the swaps that need attention
   const isEnded = (s) => !s.active && !!s.phase && !s.needs_you;
-  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", pol: "eth", bnb: "eth", usdt: "eth", usdc: "eth", sol: "sol" });
+  const CHAIN_OF_COIN = Object.freeze({ noid: "noid", eth: "eth", pol: "eth", bnb: "eth", usdt: "eth", usdc: "eth", sol: "sol", btc: "btc" });
   /** True when the swap has a leg on that chain. A swap whose legs the page cannot read is never hidden by a filter. */
   const onChain = (s, chain) => {
     if (chain === "sol") return isSolSwapItem(s);
     if (isSolSwapItem(s)) return chain === "noid";
+    if (chain === "btc") return isBtcSwapItem(s);
+    if (isBtcSwapItem(s)) return chain === "noid";
     if (chain === "noid") return !(validHalf(s.give) && validHalf(s.get)) || s.give.coin === "noid" || s.get.coin === "noid";
     const key = swapChainKey(s);
     if (chain === "eth") {
@@ -515,10 +545,44 @@
     };
   }
 
+  function normalizeBtcEntry(s) {
+    const active = isBtcSwapActive(s);
+    const needs = btcSwapNeedsYou(s);
+    const role = s.role === "bob" ? "bob" : "alice";
+    const amtNoidRaw = s.amount_noid !== undefined ? s.amount_noid : s.noidAmount;
+    const amtBtcRaw = s.amount_btc !== undefined ? s.amount_btc : s.amount_other !== undefined ? s.amount_other : s.btcAmount;
+    const amtNoid = typeof amtNoidRaw === "string" && /^[0-9][0-9.]{0,38}$/.test(amtNoidRaw) ? amtNoidRaw : null;
+    const amtBtc = typeof amtBtcRaw === "string" && /^[0-9][0-9.]{0,38}$/.test(amtBtcRaw) ? amtBtcRaw : null;
+    const give = amtNoid && amtBtc ? (role === "alice" ? { text: amtNoid, coin: "noid" } : { text: amtBtc, coin: "btc" }) : null;
+    const get = amtNoid && amtBtc ? (role === "alice" ? { text: amtBtc, coin: "btc" } : { text: amtNoid, coin: "noid" }) : null;
+    const phase = typeof s.phase === "string" && s.phase ? s.phase : typeof s.state === "string" && s.state ? s.state : "unknown";
+    const isMainnet = s.mainnet === true || s.network === "mainnet" || s.profile === "btc-mainnet";
+    return {
+      _chain: "btc",
+      id: String(s.id || ""),
+      swap: `btc:${String(s.id || "")}`,
+      chain: "bitcoin",
+      asset: "BTC",
+      role,
+      label: typeof s.name === "string" && s.name ? s.name : "Bitcoin BTC swap",
+      phase,
+      summary: typeof s.summary === "string" && s.summary ? s.summary : null,
+      profile: typeof s.profile === "string" && s.profile ? s.profile : isMainnet ? "btc-mainnet" : "btc-signet",
+      network: isMainnet ? "mainnet" : "test",
+      active,
+      needs_you: needs,
+      in_contract: s.at_stake === true,
+      created_at: Number(s.updated_at) || 0,
+      give,
+      get,
+    };
+  }
+
   function unifiedSwaps(prog) {
     const eth = Array.isArray(prog && prog.swaps) ? prog.swaps : [];
     const sol = Array.isArray(prog && prog.sol_swaps) ? prog.sol_swaps.filter((s) => s && typeof s === "object" && typeof s.id === "string" && s.id).map(normalizeSolEntry) : [];
-    return sortSwaps(eth.concat(sol));
+    const btc = Array.isArray(prog && prog.btc_swaps) ? prog.btc_swaps.filter((s) => s && typeof s === "object" && typeof s.id === "string" && s.id).map(normalizeBtcEntry) : [];
+    return sortSwaps(eth.concat(sol, btc));
   }
 
   function openSolSwap(id) {
@@ -528,32 +592,43 @@
     if (typeof api.open === "function") return api.open();
   }
 
+  function openBtcSwap(id) {
+    const api = btcPanelApi();
+    if (!api) return;
+    if (typeof api.openSwap === "function") return api.openSwap(id);
+    if (typeof api.open === "function") return api.open();
+  }
+
   function swapRow(s, h) {
     const el = H.el;
     const isSol = isSolSwapItem(s);
+    const isBtc = isBtcSwapItem(s);
     const chips = [];
     if (s.network === "mainnet") chips.push(el("span", { class: "tag real", text: "Mainnet" }));
-    if (!isSol && isErc20Asset(s.asset)) chips.push(el("span", { class: `tag pill-${s.asset.toLowerCase()}`, text: `${s.asset} ERC-20` }));
+    if (!isSol && !isBtc && isErc20Asset(s.asset)) chips.push(el("span", { class: `tag pill-${s.asset.toLowerCase()}`, text: `${s.asset} ERC-20` }));
     if (isSol && s.asset && s.asset !== "SOL") chips.push(el("span", { class: `tag pill-${s.asset.toLowerCase()}`, text: `${s.asset} SPL` }));
     if (s.needs_you) chips.push(H.chip("accent", "Needs you"));
     if (s.in_contract) chips.push(H.chip("warn", "Coins are in the contract"));
     if (s.refused) chips.push(H.chip("warn", "Read only"));
     else if (isEnded(s)) chips.push(H.chip(s.phase === "done" || s.phase === "settled" ? "ok" : "quiet", "Ended"));
-    const evmBadgeText = !isSol && typeof s.profile === "string" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_BADGE, s.profile) ? EVM_PROFILE_BADGE[s.profile] : "Ethereum";
+    const evmBadgeText = !isSol && !isBtc && typeof s.profile === "string" && Object.prototype.hasOwnProperty.call(EVM_PROFILE_BADGE, s.profile) ? EVM_PROFILE_BADGE[s.profile] : "Ethereum";
     const rowChainKey = swapChainKey(s);
-    const chainBadge = el("span", { class: `pg-chain-badge chain-${rowChainKey}` }, chainMark(rowChainKey, "sm"), isSol ? "Solana" : evmBadgeText);
+    const chainBadge = el("span", { class: `pg-chain-badge chain-${rowChainKey}` }, chainMark(rowChainKey, "sm"), isSol ? "Solana" : isBtc ? "Bitcoin" : evmBadgeText);
     const roleMeta = el("span", { class: "pg-row-sub" }, el("span", { class: "pg-role", text: roleWords(s.role, s.asset, s.profile) }), chainBadge);
     // the label is also the swap's name for a screen reader: with the pair drawn (which is hidden from one) it stays as a word that only a screen reader sees
     const main = validHalf(s.give) && validHalf(s.get)
       ? el("span", { class: "pg-row-main" }, el("span", { class: "sr-only", text: s.label || "A swap" }), el("span", { class: "pg-pair", "aria-hidden": "true" }, glyph(s.give.coin), amountOf(s.give), ic("arrowR"), glyph(s.get.coin), amountOf(s.get)), roleMeta)
       : el("span", { class: "pg-row-main" }, el("strong", { class: "pg-label", text: s.label || "A swap" }), roleMeta);
-    const stateText = isSol ? s.summary || s.phase.replace(/_/g, " ") : s.unstarted === true && !s.active ? "Ended before it started" : phaseWord(s.role, s.phase);
+    const stateText = isSol || isBtc ? s.summary || s.phase.replace(/_/g, " ") : s.unstarted === true && !s.active ? "Ended before it started" : phaseWord(s.role, s.phase);
     return el(
       "li",
-      { class: "pg-swap" + (isSol ? " pg-swap-sol" : "") + (s.needs_you ? " needs" : "") + (isEnded(s) ? " ended" : ""), dataset: { chain: isSol ? "solana" : "ethereum", ...(isSol ? { solSwap: s.id } : {}) } },
+      {
+        class: "pg-swap" + (isSol ? " pg-swap-sol" : isBtc ? " pg-swap-btc" : "") + (s.needs_you ? " needs" : "") + (isEnded(s) ? " ended" : ""),
+        dataset: { chain: isSol ? "solana" : isBtc ? "bitcoin" : "ethereum", ...(isSol ? { solSwap: s.id } : isBtc ? { btcSwap: s.id } : {}) },
+      },
       el(
         "button",
-        { type: "button", class: "pg-row", onclick: () => (isSol ? openSolSwap(s.id) : h.openSwap(s.swap)) },
+        { type: "button", class: "pg-row", onclick: () => (isSol ? openSolSwap(s.id) : isBtc ? openBtcSwap(s.id) : h.openSwap(s.swap)) },
         main,
         el("span", { class: "pg-row-state" }, s.refused ? null : el("span", { text: stateText }), s.until_text ? el("span", { class: "pg-until", text: s.until_text }) : null),
         el("span", { class: "pg-row-chips" }, ...chips),
@@ -754,7 +829,8 @@
       pill("pg-pill-all", null, "All"),
       pill("pg-pill-eth", "eth", "Ethereum"),
       ...extraChainsShown.map((ck) => pill(`pg-pill-${ck}`, ck, CHAIN_PILL_LABEL[ck] || CHAIN_NAME[ck])),
-      pill("pg-pill-sol", "sol", "Solana")
+      pill("pg-pill-sol", "sol", "Solana"),
+      btcUiEnabled() ? pill("pg-pill-btc", "btc", "Bitcoin") : null
     );
     root.appendChild(
       el(
@@ -796,8 +872,14 @@
         if (typeof sp.openWithAsset === "function") sp.openWithAsset("sol");
         else if (typeof sp.open === "function") sp.open();
       };
+      const openBtcFromList = () => {
+        if (!ns.ok || noKey || !btcUiEnabled()) return;
+        const bp = btcPanelApi();
+        if (!bp) return;
+        if (typeof bp.open === "function") bp.open();
+      };
       const emptyCards = hasMultiEvm
-        ? MAINNET_CHAIN_CARDS.filter((c) => c.chain === "sol" || Boolean(formProfiles && formProfiles[c.profile]))
+        ? MAINNET_CHAIN_CARDS.filter((c) => c.chain === "sol" || (c.chain === "btc" && btcUiEnabled()) || Boolean(formProfiles && formProfiles[c.profile]))
         : [];
       const emptyChains = emptyCards.length
         ? el(
@@ -805,7 +887,14 @@
             { class: "pg-chain-strip", id: "pg-empty-chains", role: "group", "aria-label": "Start a swap by network" },
             ...emptyCards.map((c) => {
               const isSol = c.chain === "sol";
-              const disabled = isSol ? (ns.ok && !noKey && solPanelApi() ? null : true) : ns.ok && !noKey ? null : true;
+              const isBtc = c.chain === "btc";
+              const disabled = isSol
+                ? (ns.ok && !noKey && solPanelApi() ? null : true)
+                : isBtc
+                  ? (ns.ok && !noKey && btcUiEnabled() && btcPanelApi() ? null : true)
+                  : ns.ok && !noKey
+                    ? null
+                    : true;
               return el(
                 "button",
                 {
@@ -815,6 +904,7 @@
                   disabled,
                   onclick: () => {
                     if (isSol) openSolFromList();
+                    else if (isBtc) openBtcFromList();
                     else h.go("new", { profile: c.profile });
                   },
                 },
@@ -860,16 +950,18 @@
       root.appendChild(ul);
       if (!shown.length) {
         const isExtraL2 = EXTRA_EVM_MAINNET_KEYS.includes(chainFilter);
-        const isSevenChain = chainFilter === "eth" || chainFilter === "sol" || isExtraL2;
+        const isEightChain = chainFilter === "eth" || chainFilter === "sol" || (chainFilter === "btc" && btcUiEnabled()) || isExtraL2;
         const canStartFiltered =
           chainFilter === "sol"
             ? Boolean(ns.ok && !noKey && solPanelApi())
-            : isExtraL2
-              ? Boolean(ns.ok && !noKey && evmL2UiEnabled() && formProfiles && formProfiles[chainFilter])
-              : chainFilter === "eth"
-                ? Boolean(ns.ok && !noKey)
-                : false;
-        if (isSevenChain && canStartFiltered) {
+            : chainFilter === "btc"
+              ? Boolean(ns.ok && !noKey && btcUiEnabled() && btcPanelApi())
+              : isExtraL2
+                ? Boolean(ns.ok && !noKey && evmL2UiEnabled() && formProfiles && formProfiles[chainFilter])
+                : chainFilter === "eth"
+                  ? Boolean(ns.ok && !noKey)
+                  : false;
+        if (isEightChain && canStartFiltered) {
           const ctaName = CHAIN_PILL_LABEL[chainFilter] || CHAIN_NAME[chainFilter];
           root.appendChild(
             el(
@@ -896,6 +988,10 @@
                         if (!sp) return;
                         if (typeof sp.openWithAsset === "function") sp.openWithAsset("sol");
                         else if (typeof sp.open === "function") sp.open();
+                      } else if (chainFilter === "btc") {
+                        const bp = btcPanelApi();
+                        if (!bp) return;
+                        if (typeof bp.open === "function") bp.open();
                       } else {
                         h.go("new", { profile: chainFilter === "eth" ? "production" : chainFilter });
                       }
@@ -2200,6 +2296,7 @@
     // "Swap NOID with": one row of coins, each with its mark and its chain. The Ethereum coins set the form's asset; the Solana coins open
     // the Solana panel on that coin (a Solana swap has its own panel and its own file), so a person never hunts for a separate button.
     const solPanel = () => (typeof window !== "undefined" && window.NoidSolPanel && typeof window.NoidSolPanel.openWithAsset === "function" ? window.NoidSolPanel : null);
+    const btcPanel = () => (btcUiEnabled() && typeof window !== "undefined" && window.NoidBtcPanel && typeof window.NoidBtcPanel.open === "function" ? window.NoidBtcPanel : null);
     const chainBtns = [];
     let chainSec = null;
     if (hasExtraMainnets) {
@@ -2219,6 +2316,25 @@
               },
             },
             chainMark("sol", "md"),
+            el("span", { class: "ns-chain-meta" }, el("span", { class: "ns-chain-name", text: c.name }), el("span", { class: "ns-chain-assets", text: c.assets }))
+          );
+          chainBar.appendChild(btn);
+          continue;
+        }
+        if (c.chain === "btc") {
+          if (!btcPanel()) continue;
+          const btn = el(
+            "button",
+            {
+              id: "ns-chain-btc",
+              type: "button",
+              class: "ns-chain-btn chain-btc",
+              onclick: async () => {
+                if (h && h.cancel) h.cancel();
+                await btcPanel().open();
+              },
+            },
+            chainMark("btc", "md"),
             el("span", { class: "ns-chain-meta" }, el("span", { class: "ns-chain-name", text: c.name }), el("span", { class: "ns-chain-assets", text: c.assets }))
           );
           chainBar.appendChild(btn);

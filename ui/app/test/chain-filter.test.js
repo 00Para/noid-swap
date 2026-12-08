@@ -24,16 +24,17 @@ async function bar(swaps) {
   return { page, rows, line, press };
 }
 
-test("the Parano1d and Ethereum chips are buttons that keep their status, Solana still opens its screen, and no chip is called Mainnet", async () => {
+test("the Parano1d and Ethereum chips are buttons that keep their status, Solana and Bitcoin open their screens, and no chip is called Mainnet", async () => {
   const { page } = await bar([eth(SW(1))]);
   const b = page.byId("pg-bar");
   const chips = b.all((n) => has(n, "chip") && !has(n, "quiet"));
-  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected", "Solana"]);
-  assert.deepEqual(chips.map((c) => c.tag), ["button", "button", "button"]);
+  assert.deepEqual(chips.map((c) => textOf(c).trim()), ["Parano1d: connected", "Ethereum: connected", "Solana", "Bitcoin"]);
+  assert.deepEqual(chips.map((c) => c.tag), ["button", "button", "button", "button"]);
   assert.ok(has(chips[0], "ok") && has(chips[1], "ok"), "the status dot still follows the node");
   assert.equal(chips[0].attrs["aria-pressed"], "false");
   assert.equal(chips[1].attrs.id, "pg-chain-eth");
   assert.equal(chips[2].attrs["aria-pressed"], undefined, "Solana opens a screen, it is not a filter");
+  assert.equal(chips[3].attrs["aria-pressed"], undefined, "Bitcoin opens a screen, it is not a filter");
 });
 
 test("Ethereum: the swaps with an Ethereum-side leg stay, one with none goes, the line says how many and offers Show all swaps", async () => {
@@ -96,8 +97,8 @@ test("dynamic per-chain filter pills appear for non-L1 EVM profiles, render chai
   const l1Only = await bar([eth(SW(1), { profile: "production" })]);
   assert.deepEqual(
     l1Only.page.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id),
-    ["pg-pill-all", "pg-pill-eth", "pg-pill-sol"],
-    "L1-only swaps keep default All | Ethereum | Solana pills",
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-sol", "pg-pill-btc"],
+    "L1-only swaps show All | Ethereum | Solana | Bitcoin pills when BTC_UI_ENABLED=true",
   );
 
   const swaps = [
@@ -108,7 +109,7 @@ test("dynamic per-chain filter pills appear for non-L1 EVM profiles, render chai
   ];
   const multi = await bar(swaps);
   const pillIds = multi.page.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id);
-  assert.deepEqual(pillIds, ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-polygon", "pg-pill-bsc", "pg-pill-sol"]);
+  assert.deepEqual(pillIds, ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-polygon", "pg-pill-bsc", "pg-pill-sol", "pg-pill-btc"]);
   assert.ok(multi.page.byId("pg-pill-polygon").querySelector("svg.chain-glyph.chain-polygon"), "Polygon filter pill renders chain glyph");
   const baseBadge = multi.page.byId("pg-root").querySelector(".pg-chain-badge.chain-base");
   const polyBadge = multi.page.byId("pg-root").querySelector(".pg-chain-badge.chain-polygon");
@@ -155,23 +156,23 @@ test("v0.5.1: Your swaps shows all 7 chain filter pills + empty 7-chain launch g
     }),
   });
 
-  // 1. All 7 chain filter pills + All render immediately even with 0 swaps, each with inline SVG glyph
+  // 1. All 8 chain filter pills + All render immediately even with 0 swaps, each with inline SVG glyph
   const pills = emptyPage.byId("pg-root").all((n) => has(n, "pg-chain-pill"));
   assert.deepEqual(
     pills.map((n) => n.attrs.id),
-    ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-optimism", "pg-pill-arbitrum", "pg-pill-polygon", "pg-pill-bsc", "pg-pill-sol"],
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-optimism", "pg-pill-arbitrum", "pg-pill-polygon", "pg-pill-bsc", "pg-pill-sol", "pg-pill-btc"],
   );
   assert.equal(textOf(emptyPage.byId("pg-pill-bsc")).trim(), "BNB Chain");
-  for (const ck of ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]) {
+  for (const ck of ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol", "btc"]) {
     assert.ok(emptyPage.byId(`pg-pill-${ck}`).querySelector(`svg.chain-glyph.chain-${ck}`), `${ck} pill renders inline SVG glyph`);
   }
 
-  // 2. Empty state renders 7-chain interactive launch grid (#pg-empty-chains) and clicking Base pre-selects base in + New swap
+  // 2. Empty state renders 8-chain interactive launch grid (#pg-empty-chains) and clicking Base pre-selects base in + New swap
   const chainStrip = emptyPage.byId("pg-empty-chains");
   assert.ok(chainStrip, "#pg-empty-chains rendered in empty state");
   const chainBtns = chainStrip.all((n) => has(n, "pg-empty-chain-btn"));
-  assert.equal(chainBtns.length, 7);
-  for (const ck of ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol"]) {
+  assert.equal(chainBtns.length, 8);
+  for (const ck of ["eth", "base", "optimism", "arbitrum", "polygon", "bsc", "sol", "btc"]) {
     const btn = emptyPage.byId(`pg-empty-chain-${ck}`);
     assert.ok(btn && btn.querySelector(`svg.chain-glyph.chain-${ck}.md`), `${ck} empty launch card has md SVG glyph`);
   }
@@ -228,7 +229,7 @@ test("v0.5.1 audit (HIGH-2, MED-2, LOW-3, B.4): fail-closed Solana/L2 CTAs, part
     },
   };
 
-  // 1. MED-2: Partial profiles (production + base only) renders ONLY All/Ethereum/Base/Solana pills and Ethereum/Base/Solana empty cards
+  // 1. MED-2: Partial profiles (production + base only) renders ONLY All/Ethereum/Base/Solana/Bitcoin pills and Ethereum/Base/Solana/Bitcoin empty cards
   const partialPage = await loadPage({
     fetch: F.router({
       "GET /api/program": () => ({ status: 200, body: F.prog({ network: "mainnet", swaps: [], sol_swaps: [], form: partialForm }) }),
@@ -236,13 +237,13 @@ test("v0.5.1 audit (HIGH-2, MED-2, LOW-3, B.4): fail-closed Solana/L2 CTAs, part
   });
   assert.deepEqual(
     partialPage.byId("pg-root").all((n) => has(n, "pg-chain-pill")).map((n) => n.attrs.id),
-    ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-sol"],
-    "partial profiles only show backed L2 filter pills",
+    ["pg-pill-all", "pg-pill-eth", "pg-pill-base", "pg-pill-sol", "pg-pill-btc"],
+    "partial profiles only show backed L2 filter pills plus Solana and Bitcoin",
   );
   assert.deepEqual(
     partialPage.byId("pg-empty-chains").all((n) => has(n, "pg-empty-chain-btn")).map((n) => n.attrs.id),
-    ["pg-empty-chain-eth", "pg-empty-chain-base", "pg-empty-chain-sol"],
-    "partial profiles only render backed empty launch cards",
+    ["pg-empty-chain-eth", "pg-empty-chain-base", "pg-empty-chain-sol", "pg-empty-chain-btc"],
+    "partial profiles only render backed empty launch cards plus Solana and Bitcoin",
   );
   // Top bar uses compact "Mainnet: real funds" when Multi-EVM profiles exist
   const barTag = partialPage.byId("pg-bar").all((n) => has(n, "tag") && has(n, "real"))[0];
@@ -346,4 +347,99 @@ test("v0.5.1 audit (HIGH-2, MED-2, LOW-3, B.4): fail-closed Solana/L2 CTAs, part
   solEmptyFilter.window.No1dSol = { getState: () => ({ open: false }), openWithAsset: (a) => filterSolCalls.push(["openWithAsset", a]), open: () => filterSolCalls.push(["open"]) };
   await solEmptyFilter.byId("pg-filter-start").click();
   assert.deepEqual(filterSolCalls, [["openWithAsset", "sol"]]);
+});
+
+test("v0.6.0 8-chain Bitcoin integration: unified btc_swaps list, topBar active count, pg-pill-btc filter, openSwap handoff, and marketref btc_usd/BTC support", async () => {
+  const marketref = require("../lib/marketref");
+  const nowMs = Date.parse("2026-12-08T12:00:00Z");
+  const parsedOk = marketref.parse(
+    {
+      v: 1,
+      generated_at: "2026-12-08T11:55:00Z",
+      eth_usd: 3500,
+      btc_usd: 100000,
+      noid_usd: 0.5,
+      noid_usd_venue: "Exchange",
+      noid_volume_24h_usd: 50000,
+      noid_price_ts: "2026-12-08T11:55:00Z",
+      noid_price_stale: false,
+    },
+    nowMs,
+  );
+  assert.equal(parsedOk.ok, true);
+  assert.equal(parsedOk.ref.btc_usd, 100000);
+  const btcView = marketref.view(parsedOk.ref, nowMs, 200000, { asset: "BTC" });
+  assert.equal(btcView.state, "ok");
+  assert.match(btcView.ref_line, /1 BTC ≈ 200,000 NOID/);
+  assert.equal(
+    marketref.parse(
+      {
+        v: 1,
+        generated_at: "2026-12-08T11:55:00Z",
+        eth_usd: 3500,
+        btc_usd: -5,
+        noid_usd: 0.5,
+        noid_usd_venue: "Exchange",
+        noid_volume_24h_usd: 50000,
+        noid_price_ts: "2026-12-08T11:55:00Z",
+        noid_price_stale: false,
+      },
+      nowMs,
+    ).why,
+    "bad_btc",
+  );
+
+  const btcCalls = [];
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({
+        status: 200,
+        body: F.prog({
+          swaps: [eth(SW(1), { profile: "production" })],
+          sol_swaps: [],
+          btc_swaps: [
+            {
+              id: "main-btc-1",
+              name: "You sell 10 NOID for 0.001 BTC",
+              chain: "bitcoin",
+              asset: "BTC",
+              role: "alice",
+              phase: "btc_locked",
+              profile: "btc-mainnet",
+              network: "mainnet",
+              mainnet: true,
+              at_stake: true,
+              needs_you: true,
+              summary: "Claim 0.001 BTC",
+              updated_at: 1765195200,
+              amount_noid: "10",
+              amount_btc: "0.001",
+            },
+          ],
+        }),
+      }),
+    }),
+  });
+  page.window.NoidBtcPanel = {
+    getState: () => ({ open: false }),
+    open: () => btcCalls.push(["open"]),
+    openSwap: (id) => btcCalls.push(["openSwap", id]),
+  };
+
+  // Top bar counts both active ETH + active BTC swap (2 active)
+  assert.equal(textOf(page.byId("pg-bar").querySelector(".pg-count")).trim(), "2 active");
+
+  // Unified list renders .pg-swap-btc row with Bitcoin badge and filters cleanly via #pg-pill-btc
+  assert.equal(page.byId("pg-root").all((n) => has(n, "pg-swap")).length, 2);
+  const btcRow = page.byId("pg-root").querySelector(".pg-swap-btc");
+  assert.ok(btcRow, ".pg-swap-btc rendered");
+  assert.ok(btcRow.querySelector(".pg-chain-badge.chain-btc"), "Bitcoin row badge rendered");
+  await page.byId("pg-pill-btc").click();
+  await page.flush();
+  assert.equal(page.byId("pg-root").all((n) => has(n, "pg-swap")).length, 1);
+  assert.match(textOf(page.byId("pg-filter")), /Your swaps on Bitcoin\s*1 of 2/);
+
+  // Clicking the BTC swap row opens it via NoidBtcPanel.openSwap("main-btc-1")
+  await page.byId("pg-root").querySelector(".pg-swap-btc").querySelector(".pg-row").click();
+  assert.deepEqual(btcCalls, [["openSwap", "main-btc-1"]]);
 });

@@ -1011,9 +1011,8 @@ test('audit MEDIUM-3, LOW-1, LOW-2, LOW-4, INFO-1, INFO-2: URL parser/redaction/
   assert.equal(cancelled, true);
 });
 
-// ================================================================ Milestone 3: Bitcoin MAINNET in the Esplora client (fail-closed)
-// Mainnet is behind BTC_MAINNET_ENABLED = false (src/network.js). Every test below that builds a mainnet client passes the
-// explicit boolean allowMainnetForTest: true; nothing here touches a network (mock fetch only).
+// ================================================================ Milestone 3 / v0.6.0: Bitcoin MAINNET in the Esplora client
+// Mainnet is enabled via BTC_MAINNET_ENABLED = true (src/network.js); nothing here touches a real network (mock fetch only).
 
 const netmod = require('../src/network');
 
@@ -1060,10 +1059,10 @@ async function withEnv(vars, fn) {
   }
 }
 
-test('M3 network.js: BTC_MAINNET_ENABLED is false, genesis hashes and profiles match swap-cli/src/btc_params.rs, profiles are frozen', () => {
-  assert.equal(netmod.BTC_MAINNET_ENABLED, false);
+test('M3 network.js: BTC_MAINNET_ENABLED is true (v0.6.0), genesis hashes and profiles match swap-cli/src/btc_params.rs, profiles are frozen', () => {
+  assert.equal(netmod.BTC_MAINNET_ENABLED, true);
   const rust = fs.readFileSync(path.join(__dirname, '..', '..', 'swap-cli', 'src', 'btc_params.rs'), 'utf8');
-  assert.match(rust, /pub const BTC_MAINNET_ENABLED: bool = false;/);
+  assert.match(rust, /pub const BTC_MAINNET_ENABLED: bool = true;/);
   assert.equal(netmod.BTC_MAINNET_GENESIS, '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f');
   assert.equal(netmod.BTC_SIGNET_GENESIS, '00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6');
   assert.equal(netmod.BTC_REGTEST_GENESIS, '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206');
@@ -1114,42 +1113,46 @@ test('M3 network.js: BTC_MAINNET_ENABLED is false, genesis hashes and profiles m
   assert.deepEqual(netmod.NETWORK_NAMES, ['testnet', 'signet', 'testnet4', 'regtest', 'mainnet', 'bitcoin']);
 });
 
-test('M3 assertNetworkAllowed: signet and mainnet only; mainnet is refused unless the explicit boolean allowMainnetForTest is true', () => {
+test('M3 assertNetworkAllowed: signet and mainnet only (BTC_MAINNET_ENABLED = true in v0.6.0); all other names refused', () => {
   assert.equal(netmod.assertNetworkAllowed('signet'), 'signet');
   assert.equal(netmod.assertNetworkAllowed(' Signet '), 'signet');
-  const refuse = (...a) => assert.throws(() => netmod.assertNetworkAllowed(...a), (e) => e.code === 'MAINNET_DISABLED' && /MAINNET_DISABLED/.test(e.message) && /BTC_MAINNET_ENABLED = false/.test(e.message));
-  refuse('mainnet');
-  refuse('MAINNET');
-  refuse('mainnet', {});
-  refuse('mainnet', { allowMainnetForTest: false });
-  // only the exact boolean true: truthy look-alikes do not count
-  for (const v of ['true', 1, 'yes', {}, [], null, undefined, 0]) refuse('mainnet', { allowMainnetForTest: v });
+  assert.equal(netmod.assertNetworkAllowed('mainnet'), 'mainnet');
+  assert.equal(netmod.assertNetworkAllowed('MAINNET'), 'mainnet');
+  assert.equal(netmod.assertNetworkAllowed(' mainnet ', { allowMainnetForTest: false }), 'mainnet');
   assert.equal(netmod.assertNetworkAllowed('mainnet', { allowMainnetForTest: true }), 'mainnet');
   // anything else is not a live-tooling network (no alias slips through as mainnet, and none as signet)
   for (const bad of ['testnet', 'testnet4', 'regtest', 'bitcoin', 'liquid', '', 'sig net', null, undefined === 1, 7, {}]) {
+    assert.throws(() => netmod.assertNetworkAllowed(bad), /unsupported network/, String(bad));
     assert.throws(() => netmod.assertNetworkAllowed(bad, { allowMainnetForTest: true }), /unsupported network/, String(bad));
   }
-  // the environment never enables mainnet
-  return withEnv({ BTC_MAINNET_ENABLED: '1', BTC_ALLOW_MAINNET_FOR_TEST: '1', ALLOW_MAINNET_FOR_TEST: 'true', BTC_NETWORK: 'mainnet' }, () => {
-    refuse('mainnet');
-    refuse('mainnet', {});
-  });
 });
 
-test('M3 createClient: mainnet is fail-closed, the switch is an explicit programmatic boolean (never the environment)', async () => {
+test('M3 createClient: mainnet enabled (v0.6.0) with strict URL/genesis guards; signet stays default even if BTC_NETWORK=mainnet', async () => {
   const f = async () => ({ ok: true, status: 200, text: async () => '' });
-  assert.throws(() => esplora.createClient({ network: 'mainnet', fetch: f }), /MAINNET_DISABLED.*BTC_MAINNET_ENABLED = false/s);
-  assert.throws(() => esplora.createClient({ network: 'MAINNET', fetch: f }), /MAINNET_DISABLED/);
-  for (const v of ['true', 1, {}, 'yes']) {
-    assert.throws(() => esplora.createClient({ network: 'mainnet', allowMainnetForTest: v, fetch: f }), /MAINNET_DISABLED/, String(v));
-  }
-  await withEnv({ BTC_MAINNET_ENABLED: '1', BTC_ALLOW_MAINNET_FOR_TEST: '1', BTC_NETWORK: 'mainnet', BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, () => {
-    assert.throws(() => esplora.createClient({ network: 'mainnet', fetch: f }), /MAINNET_DISABLED/);
-    // BTC_NETWORK does not select the network of a client either: signet stays the default
+  await withEnv({ BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined, BTC_NETWORK: 'mainnet' }, () => {
+    // BTC_NETWORK does not implicitly select mainnet on createClient: signet stays the default
     assert.equal(esplora.createClient({ fetch: f }).network, 'signet');
+    // Explicit network: 'mainnet' succeeds without allowMainnetForTest and uses pinned mainnet hosts & genesis
+    const mc = esplora.createClient({ network: 'mainnet', fetch: f });
+    assert.equal(mc.network, 'mainnet');
+    assert.equal(mc.expectedGenesis, esplora.MAINNET_GENESIS);
+    assert.equal(mc.base, 'https://mempool.space/api');
+    assert.equal(mc.fallback, 'https://blockstream.info/api');
+    assert.deepEqual(mc.hosts, ['https://mempool.space/api', 'https://blockstream.info/api']);
+    assert.equal(esplora.createClient({ network: 'MAINNET', fetch: f }).network, 'mainnet');
+    // Non-mainnet bases are strictly refused on a mainnet client
+    for (const badBase of [
+      'https://mempool.space/signet/api',
+      'https://mempool.space/testnet/api',
+      'https://mempool.space/testnet4/api',
+      'https://mempool.space/regtest/api',
+      'https://blockstream.info/liquid/api',
+    ]) {
+      assert.throws(() => esplora.createClient({ network: 'mainnet', base: badBase, fetch: f }), /not a mainnet endpoint/, badBase);
+    }
   });
   for (const bad of ['testnet', 'regtest', 'bitcoin', 'liquid']) {
-    assert.throws(() => esplora.createClient({ network: bad, allowMainnetForTest: true, fetch: f }), /unsupported network/, bad);
+    assert.throws(() => esplora.createClient({ network: bad, fetch: f }), /unsupported network/, bad);
   }
   // signet is untouched: defaults, shape and the signet-only guard
   await withEnv({ BTC_API_URL: undefined, BTC_API_FALLBACK_URL: undefined }, () => {
@@ -1358,4 +1361,87 @@ test('M3 mainnet client: bc1 addresses only (signet clients keep tb1 only), the 
     assert.equal(tipInfo.dualVerified, true);
     assert.equal(tipInfo.hosts.length, 2);
   });
+});
+
+test('Audit 6A LOW-1, LOW-2, INFO-1: reject any % in pathname, dedup non-loopback by normalized hostname (trailing dot + port), block testnet3 & liquidtestnet', async () => {
+  // LOW-1: ANY percent-encoding in u.pathname is rejected on both mainnet and signet
+  for (const badMainnet of [
+    'https://mempool.space/%73ignet/api',
+    'https://mempool.space/%53IGNET/api',
+    'https://mempool.space/api/%20',
+    'https://mempool.space/api/%25',
+  ]) {
+    assert.throws(() => esplora.assertApiBase(badMainnet, 'mainnet'), /percent-encoded/, badMainnet);
+  }
+  for (const badSignet of [
+    'https://mempool.space/signet/%61pi',
+    'https://mempool.space/%73ignet/api',
+    'https://mempool.space/signet/api/%20',
+  ]) {
+    assert.throws(() => esplora.assertApiBase(badSignet, 'signet'), /percent-encoded/, badSignet);
+  }
+
+  // INFO-1: testnet3 and liquidtestnet refused on mainnet (case-insensitive)
+  for (const badChain of [
+    'https://mempool.space/testnet3/api',
+    'https://mempool.space/Testnet3/api',
+    'https://mempool.space/api/testnet3',
+    'https://blockstream.info/liquidtestnet/api',
+    'https://blockstream.info/LiquidTestnet/api',
+    'https://blockstream.info/api/liquidtestnet',
+  ]) {
+    assert.throws(() => esplora.assertApiBase(badChain, 'mainnet'), /not a mainnet endpoint/, badChain);
+    assert.throws(() => esplora.createClient({ ...MN, base: badChain, fetch: async () => {} }), /not a mainnet endpoint/, badChain);
+  }
+
+  // LOW-2: trailing DNS dots and different ports on the same non-loopback hostname collapse to 1 host
+  // and fail the mandatory dual-host check on mainnet
+  const genFetch = async (url) => {
+    if (url.endsWith('/block-height/0')) return { ok: true, status: 200, text: async () => esplora.MAINNET_GENESIS };
+    return { ok: false, status: 404, text: async () => 'nf' };
+  };
+  const trailingDot = esplora.createClient({
+    ...MN,
+    base: 'https://mempool.space/api',
+    fallback: 'https://mempool.space./api',
+    fetch: genFetch,
+  });
+  assert.equal(trailingDot.hosts.length, 1, 'trailing DNS dot must deduplicate with non-dotted hostname');
+  await assert.rejects(() => trailingDot.verifyChain(), /dual-explorer corroboration required, but only 1 mainnet host\(s\) verified/);
+
+  const multiPort = esplora.createClient({
+    ...MN,
+    base: 'https://mempool.space:443/api',
+    fallback: 'https://mempool.space:8443/api',
+    fetch: genFetch,
+  });
+  assert.equal(multiPort.hosts.length, 1, 'different ports on same non-loopback host must deduplicate to 1 host');
+  await assert.rejects(() => multiPort.verifyChain(), /dual-explorer corroboration required, but only 1 mainnet host\(s\) verified/);
+
+  const mixedCaseDotPort = esplora.createClient({
+    ...MN,
+    base: 'https://MEMPOOL.SPACE:8443/api',
+    fallback: 'https://mempool.space./v2/api',
+    fetch: genFetch,
+  });
+  assert.equal(mixedCaseDotPort.hosts.length, 1);
+
+  // Loopback keeps protocol//host[:port]path dedup so local multi-port/multi-path tests keep working
+  const loopbackPorts = esplora.createClient({
+    ...MN,
+    base: 'http://127.0.0.1:3001/api',
+    fallback: 'http://127.0.0.1:3002/api',
+    fetch: genFetch,
+  });
+  assert.equal(loopbackPorts.hosts.length, 2, 'loopback multi-port remains 2 distinct hosts');
+  const rLoop = await loopbackPorts.verifyChain();
+  assert.equal(rLoop.verified.length, 2);
+
+  const loopbackPaths = esplora.createClient({
+    ...MN,
+    base: 'http://localhost:3001/a/api',
+    fallback: 'http://localhost:3001/b/api',
+    fetch: genFetch,
+  });
+  assert.equal(loopbackPaths.hosts.length, 2, 'loopback distinct paths remain 2 distinct hosts');
 });

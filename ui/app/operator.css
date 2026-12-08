@@ -25,6 +25,7 @@
   --pol: #8247e5; --pol-bg: #171029; --pol-rule: #4c2d87;
   --bnb: #f0b90b; --bnb-bg: #241d07; --bnb-rule: #785d08;
   --sol: #b59bff; --sol-bg: #17122b; --sol-rule: #463a7a;
+  --btc: #f7931a; --btc-bg: #261808; --btc-rule: #7a480d;
   --sans: "Inter", system-ui, "Segoe UI", sans-serif;
   --display: "Space Grotesk", var(--sans);
   --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
@@ -58,6 +59,7 @@ summary { cursor: pointer; }
 .c-pol { color: var(--pol); }
 .c-bnb { color: var(--bnb); }
 .c-sol { color: var(--sol); }
+.c-btc { color: var(--btc); }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .skip { position: absolute; left: -999px; top: 0; z-index: 10; background: var(--text); color: var(--bg); padding: var(--s2) var(--s3); border-radius: var(--r-btn); }
 .skip:focus { left: var(--s2); top: var(--s2); }
@@ -1241,20 +1243,24 @@ svg.coin.solid.usdc { color: var(--usdc); }
 svg.coin.solid.pol { color: var(--pol); }
 svg.coin.solid.bnb { color: var(--bnb); }
 svg.coin.solid.sol { color: var(--sol); }
+svg.coin.solid.btc { color: var(--btc); }
 .coin.usdt { stroke: var(--usdt); }
 .coin.usdc { stroke: var(--usdc); }
 .coin.pol { stroke: var(--pol); }
 .coin.bnb { stroke: var(--bnb); }
 .coin.sol { stroke: var(--sol); }
+.coin.btc { stroke: var(--btc); }
 .coin-usdt { color: var(--usdt); }
 .coin-usdc { color: var(--usdc); }
 .coin-pol { color: var(--pol); }
 .coin-bnb { color: var(--bnb); }
+.coin-btc { color: var(--btc); }
 .pill-usdt, .tag.pill-usdt { color: var(--usdt); background: var(--usdt-bg); border-color: var(--usdt-rule); font-weight: 600; }
 .pill-usdc, .tag.pill-usdc { color: var(--usdc); background: var(--usdc-bg); border-color: var(--usdc-rule); font-weight: 600; }
 .pill-pol, .tag.pill-pol { color: var(--pol); background: var(--pol-bg); border-color: var(--pol-rule); font-weight: 600; }
 .pill-bnb, .tag.pill-bnb { color: var(--bnb); background: var(--bnb-bg); border-color: var(--bnb-rule); font-weight: 600; }
 .pill-sol, .tag.pill-sol { color: var(--sol); background: var(--sol-bg); border-color: var(--sol-rule); font-weight: 600; }
+.pill-btc, .tag.pill-btc { color: var(--btc); background: var(--btc-bg); border-color: var(--btc-rule); font-weight: 600; }
 .chip.usdt { color: var(--usdt); }
 .chip.usdt::before { background: var(--usdt); }
 .chip.usdc { color: var(--usdc); }
@@ -1276,6 +1282,7 @@ span.amt.usdc .tic { color: var(--usdc); }
 span.amt.pol .tic { color: var(--pol); }
 span.amt.bnb .tic { color: var(--bnb); }
 span.amt.sol .tic { color: var(--sol); }
+span.amt.btc .tic { color: var(--btc); }
 .convert .side.usdt .tic { color: var(--usdt); }
 .convert .side.usdc .tic { color: var(--usdc); }
 .convert .side.pol .tic { color: var(--pol); }
@@ -1289,18 +1296,21 @@ span.amt.sol .tic { color: var(--sol); }
 .tk-leg.pol .tic { color: var(--pol); }
 .tk-leg.bnb .tic { color: var(--bnb); }
 .tk-leg.sol .tic { color: var(--sol); }
+.tk-leg.btc .tic { color: var(--btc); }
 .tk-leg.usdt .lockline { --c: var(--usdt); }
 .tk-leg.usdc .lockline { --c: var(--usdc); }
 .tk-leg.pol .lockline { --c: var(--pol); }
 .tk-leg.bnb .lockline { --c: var(--bnb); }
 .tk-leg.sol .lockline { --c: var(--sol); }
+.tk-leg.btc .lockline { --c: var(--btc); }
 .tk-trust.erc20 { color: var(--quiet); border-top-color: var(--due-rule); }
-.sc-head .c-usdt, .sc-head .c-usdc, .sc-head .c-pol, .sc-head .c-bnb, .sc-head .c-sol, .sc-status .c-usdt, .sc-status .c-usdc, .sc-status .c-pol, .sc-status .c-bnb, .sc-status .c-sol { color: inherit; }
+.sc-head .c-usdt, .sc-head .c-usdc, .sc-head .c-pol, .sc-head .c-bnb, .sc-head .c-sol, .sc-head .c-btc, .sc-status .c-usdt, .sc-status .c-usdc, .sc-status .c-pol, .sc-status .c-bnb, .sc-status .c-sol, .sc-status .c-btc { color: inherit; }
 .pic-svg text.name.c-usdt { fill: var(--usdt); }
 .pic-svg text.name.c-usdc { fill: var(--usdc); }
 .pic-svg text.name.c-pol { fill: var(--pol); }
 .pic-svg text.name.c-bnb { fill: var(--bnb); }
 .pic-svg text.name.c-sol { fill: var(--sol); }
+.pic-svg text.name.c-btc { fill: var(--btc); }
 .ns .convert .amt-usdt .tic { color: var(--usdt); }
 .ns .convert .amt-usdc .tic { color: var(--usdc); }
 .ns .convert .amt-pol .tic { color: var(--pol); }
@@ -1371,6 +1381,7 @@ body.program:has(main > :is(#ob-root, #sol-root, #btc-root):not([hidden])) #pg-s
 .pg-chain-pill.chain-polygon.is-active { color: #bc96ff; background: color-mix(in srgb, var(--pol) 18%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pol) 55%, var(--rule-2)); }
 .pg-chain-pill.chain-bsc.is-active { color: var(--bnb); background: color-mix(in srgb, var(--bnb) 14%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bnb) 50%, var(--rule-2)); }
 .pg-chain-pill.chain-sol.is-active { color: var(--sol); background: color-mix(in srgb, var(--sol) 16%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sol) 50%, var(--rule-2)); }
+.pg-chain-pill.chain-btc.is-active { color: var(--btc); background: color-mix(in srgb, var(--btc) 16%, var(--raise)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--btc) 50%, var(--rule-2)); }
 .pg-chain-pill:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 
 .pg-row-sub { display: inline-flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
@@ -1385,6 +1396,7 @@ svg.chain-glyph.md { width: 22px; height: 22px; }
 .pg-chain-badge.chain-polygon { color: #b68cff; border-color: color-mix(in srgb, var(--pol) 55%, var(--rule-2)); }
 .pg-chain-badge.chain-bsc { color: var(--bnb); border-color: color-mix(in srgb, var(--bnb) 50%, var(--rule-2)); }
 .pg-chain-badge.chain-sol { color: var(--sol); border-color: color-mix(in srgb, var(--sol) 45%, var(--rule-2)); }
+.pg-chain-badge.chain-btc { color: var(--btc); border-color: color-mix(in srgb, var(--btc) 45%, var(--rule-2)); }
 
 .pg-chain-strip { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s2); margin-top: var(--s2); }
 @media (max-width: 759px) { .pg-chain-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -1398,6 +1410,7 @@ svg.chain-glyph.md { width: 22px; height: 22px; }
 .pg-empty-chain-btn.chain-polygon:hover:not([disabled]) { border-color: color-mix(in srgb, #a675ff 70%, var(--rule-2)); background: color-mix(in srgb, var(--pol) 14%, var(--bg)); }
 .pg-empty-chain-btn.chain-bsc:hover:not([disabled]) { border-color: color-mix(in srgb, var(--bnb) 65%, var(--rule-2)); background: color-mix(in srgb, var(--bnb) 10%, var(--bg)); }
 .pg-empty-chain-btn.chain-sol:hover:not([disabled]) { border-color: color-mix(in srgb, var(--sol) 65%, var(--rule-2)); background: color-mix(in srgb, var(--sol) 12%, var(--bg)); }
+.pg-empty-chain-btn.chain-btc:hover:not([disabled]) { border-color: color-mix(in srgb, var(--btc) 65%, var(--rule-2)); background: color-mix(in srgb, var(--btc) 12%, var(--bg)); }
 .pg-empty-chain-btn[disabled] { opacity: .55; cursor: not-allowed; }
 .pg-empty-chain-meta { display: grid; gap: 2px; min-width: 0; }
 .pg-empty-chain-name { font: 600 13.5px/1.2 var(--display); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1410,7 +1423,7 @@ svg.chain-glyph.md { width: 22px; height: 22px; }
 .pg-filter-empty-head p { margin: 0; color: var(--text); font-size: 14.5px; }
 .pg-filter-empty-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 
-/* v0.5.1 first-class 7-chain visual selector bar in New swap & Post an offer */
+/* v0.6.0 first-class 8-chain visual selector bar in New swap & Post an offer */
 .ns-chains-sec { padding-top: 0; border-top: 0; gap: var(--s3); }
 .ns-chains { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: var(--s2); }
 .ns-chain-btn { display: flex; align-items: center; gap: var(--s2); min-width: 0; min-height: 54px; padding: 9px 11px; border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--panel); color: var(--text); text-align: left; cursor: pointer; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease); }
@@ -1428,6 +1441,7 @@ svg.chain-glyph.md { width: 22px; height: 22px; }
 .ns-chain-btn.chain-polygon[aria-pressed="true"] { border-color: #a675ff; background: color-mix(in srgb, var(--pol) 16%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, #a675ff 50%, transparent); }
 .ns-chain-btn.chain-bsc[aria-pressed="true"] { border-color: var(--bnb); background: color-mix(in srgb, var(--bnb) 12%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bnb) 45%, transparent); }
 .ns-chain-btn.chain-sol[aria-pressed="true"] { border-color: var(--sol); background: color-mix(in srgb, var(--sol) 14%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sol) 45%, transparent); }
+.ns-chain-btn.chain-btc[aria-pressed="true"] { border-color: var(--btc); background: color-mix(in srgb, var(--btc) 14%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--btc) 45%, transparent); }
 
 .btn.pg-chime-btn { width: 32px; min-height: 32px; padding: 0; }
 .pg-chime-btn.is-muted { color: var(--faint); opacity: .75; }

@@ -213,11 +213,11 @@ test("overlapping checks share one run", async () => {
   assert.equal(n, 1);
 });
 
-test("mainnet opening (2026-11-20): production is chain 1 in the node check, and the version is 0.5.1", () => {
+test("mainnet opening (2026-12-08): production is chain 1 in the node check, and the version is 0.6.0", () => {
   const nc = require("../lib/nodecheck");
   assert.equal(nc.CHAIN_IDS.production, 1);
   assert.equal(nc.CHAIN_IDS.sepolia, 11155111);
-  assert.equal(require("../package.json").version, "0.5.1");
+  assert.equal(require("../package.json").version, "0.6.0");
 });
 
 // ---------------------------------------------------------------- the base fee (launch spec 5.1)
