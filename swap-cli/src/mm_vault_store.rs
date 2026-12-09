@@ -50,8 +50,10 @@ use crate::maker::MIN_NOID_DUST_MICRO;
 use crate::params::{self, B_EPOCH, NOID_FINALITY_DEPTH};
 use crate::parano1d_ext::{
     parent_dir, sync_dir, validate_canonical_lower_bounded_hex,
-    validate_canonical_lower_fixed_hex, UNIX_O_NOFOLLOW, UNIX_O_NONBLOCK,
+    validate_canonical_lower_fixed_hex,
 };
+#[cfg(unix)]
+use crate::parano1d_ext::{UNIX_O_NOFOLLOW, UNIX_O_NONBLOCK};
 
 /// Canonical schema identifier for persisted MM vault shard state files.
 pub const MM_VAULT_STATE_SCHEMA: &str = "no1d-mm-vault-state-v1";
@@ -680,7 +682,9 @@ fn read_hardened_vault_file(path: &Path, max_bytes: usize) -> Result<Zeroizing<V
                 ));
             }
         }
-        if fmeta.nlink() != 1 {
+        // Allow nlink == 0 when a concurrent atomic save() rename unlinks this inode between
+        // open() and fstat(); strictly refuse hardlinked files (nlink > 1).
+        if fmeta.nlink() > 1 {
             return Err(format!(
                 "{}: refusing hardlinked vault state file (nlink={}, expected 1)",
                 path.display(),
