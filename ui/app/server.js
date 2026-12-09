@@ -111,6 +111,8 @@ const STATIC = {
   "/board.js": ["board.js", "text/javascript; charset=utf-8"],
   "/boardview.js": ["lib/boardview.js", "text/javascript; charset=utf-8"],
   "/board.css": ["board.css", "text/css; charset=utf-8"],
+  // the shareable offer card (pure; the panel reads a pasted card into a read-only review with it)
+  "/offercard.js": ["lib/offercard.js", "text/javascript; charset=utf-8"],
   // the two-sided orderbook panel (Stage 3B): browser UI & scoped dark stylesheet
   "/orderbook-panel.js": ["orderbook-panel.js", "text/javascript; charset=utf-8"],
   "/release-scope.js": ["release-scope.js", "text/javascript; charset=utf-8"],

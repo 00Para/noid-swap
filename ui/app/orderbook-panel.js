@@ -11,6 +11,9 @@
  *   - All decimal-to-base-unit conversions use exact BigInt integer arithmetic (zero float math).
  *   - Every API call sends cache: "no-store" and the per-session x-swap-token header.
  *   - Never reads, stores, or displays any private key, secret, or swap file.
+ *   - Offer cards (lib/offercard.js, `window.NoidOfferCard`, optional): "Copy card" only writes the card text of a listed offer to the
+ *     clipboard; "Offer card" reads a pasted card into a read-only review (`state.card`) that holds no function and starts nothing. Reading
+ *     a card makes no request, does not touch the post form, and never reaches take, preview, confirm, withdraw, signing or locking.
  */
 (function (root, factory) {
   const api = factory();
@@ -835,6 +838,13 @@
     const getDefaultAddresses = typeof o.getDefaultAddresses === "function" ? o.getDefaultAddresses : () => ({});
     const toast = typeof o.toast === "function" ? o.toast : () => {};
     const clipboard = o.clipboard || (typeof navigator !== "undefined" && navigator.clipboard ? navigator.clipboard : null);
+    // the shareable offer card: optional (the page loads lib/offercard.js before this file); without it no card control is drawn
+    const offerCard =
+      o.offerCard && typeof o.offerCard.formatOfferCard === "function" && typeof o.offerCard.previewOfferCard === "function"
+        ? o.offerCard
+        : typeof globalThis !== "undefined" && globalThis.NoidOfferCard && typeof globalThis.NoidOfferCard.previewOfferCard === "function"
+          ? globalThis.NoidOfferCard
+          : null;
     const handoverPollMs =
       typeof o.handoverPollMs === "number" && Number.isFinite(o.handoverPollMs) && o.handoverPollMs >= 10
         ? Math.floor(o.handoverPollMs)
@@ -865,6 +875,7 @@
         note: "",
       },
       formError: null,
+      card: { open: false, draft: "", result: null }, // the read-only card review: { ok:true, review } | { ok:false, reason }; nothing else reads it
       preview: null, // { data, requestOrder }
       posted: [], // session posted orders: [{ order_id, pub, status, side, chain, network, asset, noid_display, quote_display }]
       handoverReview: null, // explicit pre-handshake terms confirmation state (never auto-starts!)
@@ -1480,13 +1491,11 @@
       return json;
     }
 
-    async function copyInvite(inviteCode, btn) {
-      const clean = safeText(inviteCode, 2048);
-      if (!clean) return false;
+    async function writeClipboard(text) {
       let ok = false;
       try {
         if (clipboard && typeof clipboard.writeText === "function") {
-          await clipboard.writeText(clean);
+          await clipboard.writeText(text);
           ok = true;
         }
       } catch {
@@ -1494,7 +1503,7 @@
       }
       if (!ok && doc && typeof doc.execCommand === "function" && doc.body) {
         const ta = el("textarea", { class: "sr-only", "aria-hidden": "true" });
-        ta.value = clean;
+        ta.value = text;
         doc.body.appendChild(ta);
         if (typeof ta.select === "function") ta.select();
         try {
@@ -1504,6 +1513,46 @@
         }
         ta.remove();
       }
+      return ok;
+    }
+
+    /** "Copy card": the shareable text of one listed offer goes to the clipboard. Nothing is sent anywhere and nothing is started. */
+    async function copyCard(order, btn) {
+      if (!offerCard) return false;
+      const made = offerCard.formatOfferCard(order);
+      let ok = false;
+      if (made.ok) ok = await writeClipboard(made.text);
+      if (btn) {
+        btn.textContent = made.ok ? (ok ? "Copied" : "Copy failed") : "Card unavailable";
+        if (typeof setTimeout === "function") {
+          setTimeout(() => {
+            btn.textContent = "Copy card";
+          }, 1500);
+        }
+      }
+      if (ok) toast("Offer card copied");
+      return ok;
+    }
+
+    /** "Review card": read the pasted text into the read-only review. It makes no request and touches no other state. */
+    function reviewCard() {
+      if (!offerCard) return null;
+      const r = offerCard.previewOfferCard(state.card.draft);
+      state.card.result = r.ok ? { ok: true, review: r.review } : { ok: false, reason: safeText(r.reason, 200) };
+      render();
+      return state.card.result;
+    }
+
+    function clearCard() {
+      state.card.draft = "";
+      state.card.result = null;
+      render();
+    }
+
+    async function copyInvite(inviteCode, btn) {
+      const clean = safeText(inviteCode, 2048);
+      if (!clean) return false;
+      const ok = await writeClipboard(clean);
       if (btn) {
         btn.textContent = ok ? "Copied" : "Copy failed";
         if (typeof setTimeout === "function") {
@@ -2318,6 +2367,17 @@
         cpBtn.addEventListener("click", () => copyInvite(inviteCode, cpBtn));
         actionButtons.push(cpBtn);
       }
+      if (offerCard && offerCard.formatOfferCard(rowOrder).ok) {
+        const cardBtn = el("button", {
+          type: "button",
+          class: "btn ghost sm",
+          text: "Copy card",
+          title: "Copy a shareable text card of this offer (public terms only)",
+          dataset: { obAction: "copy-card" },
+        });
+        cardBtn.addEventListener("click", () => copyCard(rowOrder, cardBtn));
+        actionButtons.push(cardBtn);
+      }
       if (canWithdraw && orderId) {
         const ownedEntry = findSessionPosted(order);
         const retryLabel = ownedEntry && ownedEntry.status === "withdraw-pending" ? "Retry withdraw" : "Withdraw";
@@ -2771,6 +2831,80 @@
         ),
         form,
         previewBox,
+      );
+    }
+
+    /** The read-only offer card block: a paste box, "Review card" and "Clear", and what the card says as plain text. No action is drawn here. */
+    function renderCardImport() {
+      if (!offerCard) return null;
+      const c = state.card;
+      const toggle = el(
+        "button",
+        {
+          id: "ob-card-toggle",
+          type: "button",
+          class: "btn ghost sm",
+          "aria-expanded": c.open ? "true" : "false",
+          onclick: () => {
+            c.open = !c.open;
+            render();
+          },
+        },
+        c.open ? "Hide offer card" : "Offer card",
+      );
+      if (!c.open) return el("div", { class: "ob-form-actions" }, toggle);
+
+      const input = el("textarea", {
+        id: "ob-card-input",
+        rows: "5",
+        maxlength: "4096",
+        autocomplete: "off",
+        spellcheck: "false",
+        placeholder: "Paste an offer card or its link",
+        "aria-describedby": "ob-card-hint",
+      });
+      input.value = c.draft;
+      input.addEventListener("input", () => {
+        c.draft = String(input.value);
+      });
+
+      let result = null;
+      if (c.result && c.result.ok) {
+        const rv = c.result.review;
+        result = el(
+          "div",
+          { id: "ob-card-review", class: "ob-cardreview", role: "status", "aria-label": "Offer card review" },
+          el("h4", { text: safeText(rv.title, 80) }),
+          el("p", { class: "ob-cardreview-summary", text: safeText(rv.summary, 200) }),
+          el(
+            "dl",
+            { class: "ob-preview-kv" },
+            rv.lines.map((ln) => el("div", {}, el("dt", { text: safeText(ln.k, 40) }), el("dd", { text: safeText(ln.v, 120) }))),
+          ),
+          rv.warnings.map((w) => el("p", { class: "ob-notice", role: "note", text: safeText(w, 240) })),
+          el("p", { class: "ob-field-hint", text: safeText(rv.notice, 240) }),
+        );
+      } else if (c.result) {
+        result = el("p", { id: "ob-card-error", class: "ob-alert", role: "alert", text: c.result.reason });
+      }
+
+      return el(
+        "div",
+        { id: "ob-card-box", class: "ob-drawer" },
+        el("div", { class: "ob-drawer-head" }, el("h3", { text: "Offer card" }), toggle),
+        el("p", {
+          id: "ob-card-hint",
+          class: "ob-field-hint",
+          text: "Paste a shared offer card or its link to read it here. Reading a card starts nothing: no swap, no signature, no lock. A card is unsigned text, so take an offer from the board only.",
+        }),
+        el("div", { class: "ob-field" }, el("label", { for: "ob-card-input", text: "Offer card or link" }), input),
+        el(
+          "div",
+          { class: "ob-form-actions" },
+          el("button", { id: "ob-card-review-btn", type: "button", class: "btn primary sm", onclick: () => reviewCard() }, "Review card"),
+          el("button", { id: "ob-card-clear-btn", type: "button", class: "btn ghost sm", onclick: () => clearCard() }, "Clear"),
+        ),
+        result,
       );
     }
 
@@ -3242,6 +3376,7 @@
         renderSummaryStrip(snap),
         warningsBox,
         renderPostDrawer(),
+        renderCardImport(),
         grid,
         renderPostedSection(),
       ];
@@ -3280,6 +3415,9 @@
       stopHandoverPoll,
       openHandoverSwap,
       postViaSwap,
+      copyCard,
+      reviewCard,
+      clearCard,
     };
   }
 

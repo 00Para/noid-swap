@@ -282,7 +282,7 @@ async function loadPage(opts = {}) {
   vm.runInContext(fs.readFileSync(path.join(APP, "release-scope.js"), "utf8"), sandbox, { filename: "release-scope.js" });
   if (opts.btcUi === true) sandbox.NoidRelease = Object.freeze({ BTC_UI_ENABLED: true });
   else if (opts.btcUi === false) sandbox.NoidRelease = Object.freeze({ ...sandbox.NoidRelease, BTC_UI_ENABLED: false });
-  for (const f of ["lib/phases.js", "lib/enginetext.js", "lib/viewmodel.js", "lib/launchfacts.js", "lib/marketref.js", "lib/limitstext.js", "lib/needtext.js", "actions.js", "program.js", "stagecard.js", "practice.js", "lib/boardview.js", "board.js", "lib/programwords.js", "orderbook-panel.js", "sol-panel.js", "btc-panel.js", "operator.js"]) vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
+  for (const f of ["lib/phases.js", "lib/enginetext.js", "lib/viewmodel.js", "lib/launchfacts.js", "lib/marketref.js", "lib/limitstext.js", "lib/needtext.js", "actions.js", "program.js", "stagecard.js", "practice.js", "lib/boardview.js", "board.js", "lib/programwords.js", "lib/offercard.js", "orderbook-panel.js", "sol-panel.js", "btc-panel.js", "operator.js"]) vm.runInContext(fs.readFileSync(path.join(APP, f), "utf8"), sandbox, { filename: f });
   // a test's hook between the scripts and the page's boot (which waits for its first answer): it may wrap a module's init to catch the helpers operator.js hands over
   if (typeof opts.patch === "function") opts.patch(sandbox);
   const flush = async (n = 30) => {
