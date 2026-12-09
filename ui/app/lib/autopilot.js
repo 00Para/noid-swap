@@ -40,6 +40,7 @@ const { producerScreen, SHARE_UNKNOWN_SENTENCE } = require("./producerscreen");
 const { lateK } = require("./launchfacts");
 const { readRestoredMarker, writeRestoredMarker } = require("./restore");
 const RG = require("./restoregate");
+const NR = require("./noidremote");
 const PRODUCER_ACK_PERMILLE = 650; // the ceiling the approval's statement carries to swap-cli (steps/common.js passes it)
 
 const ROLES = ["alice", "bob"];
@@ -91,6 +92,8 @@ const STATEMENTS = {
   producer_share_ack: "I read the producer warning. {SHARE} If the miner behind Alice holds most of the blocks, no time window protects my ETH and she can take both sides. I accept that risk for this swap.",
   // Restored swap: confirms the old computer is off or its autopilot is off before running on this computer
   one_computer: RG.ONE_COMPUTER_TEXT,
+  // A swap whose run.json names two public Parano1d nodes (the opt-in "Two public HTTPS nodes" mode), required for BOTH roles; the text is noidremote.js's one disclosure
+  remote_noid_nodes: NR.REMOTE_STATEMENT,
   // ERC-20 stablecoin swaps (USDT / USDC), required for BOTH Alice and Bob: distinguishes the admin-free HTLC swap contract from issuer control & peg risk
   stablecoin_issuer_risk: "I understand that while the swap HTLC contracts have no admin key, {ISSUER} holds freeze, blacklist and upgrade keys on {ASSET} and can freeze addresses mid-swap, and {ASSET} can lose its $1 peg.",
 };
@@ -118,6 +121,7 @@ const requiredStatements = (role, wallet = false, board = false, program = false
     list = ["stay_on", "no_manual_steps"];
   }
   if (isErc20) list = [...list, "stablecoin_issuer_risk"];
+  if (opts && opts.remoteNoid === true) list = [...list, "remote_noid_nodes"];
   return restored ? [...list, "one_computer"] : list;
 };
 
@@ -889,7 +893,7 @@ class Autopilot {
     if (!typedMatches(spend, run.terms, typed)) this.refuse(role, 422, "typed", `The typed amount does not match (type ${exp.text}).`);
     const asset = this.assetOf(run);
     const profile = this.profileOf(run);
-    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset });
+    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset, remoteNoid: this.remoteNoidRun() });
     const missing = reqStmts.filter((k) => statements[k] !== true);
     if (missing.length) {
       this.note(role, "refused: statements");
@@ -953,6 +957,17 @@ class Autopilot {
   loadNeedsMerge(role) {
     const have = new Set(this.needs[role].map((e) => e.spend));
     for (const e of this.rebuildFromAudit(role)) if (!have.has(e.spend)) this.needs[role].push(e);
+  }
+
+  /** True when this swap's run.json reads the Parano1d chain through public https:// nodes (the opt-in remote mode): the approval then also asks the disclosure. Never throws. */
+  remoteNoidRun() {
+    try {
+      if (!this.programMode()) return false;
+      const l = this.actions.settingsSource.load();
+      return !!(l.ok && NR.isRemoteNoidUrl(l.settings.noid_rpc));
+    } catch {
+      return false;
+    }
   }
 
   /** run.json's settings when this swap is a mainnet EVM swap in program mode, else null. */
@@ -1420,7 +1435,7 @@ class Autopilot {
           needs_you: ap.exists || this.needs[role].length ? this.needViews(role, !!ap.in_force) : [],
           funding_statements_valid_until: role === "alice" && !wallet && this.fundingStatementsValid(nowMs) ? Math.floor((this.fundingStatements.at_ms + FUNDING_WINDOW_MS) / 1000) : null,
           expected_typed: exp ? exp.text : null,
-          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run) }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
+          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run), remoteNoid: this.remoteNoidRun() }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
           ...(role === "bob" && this.programMode() ? { late_claim: this.lateClaim() } : {}),
           ...(role === "bob" && this.mainnetSettings() !== null && run ? { producer_screen: (({ ok, why, share_text, known, level, warning }) => ({ ok, why: why || null, share_text: share_text || null, known: known === true, level: level || null, warning: warning || null }))(this.bobScreen(run, nowMs)) } : {}),
           // a restored copy whose own coins are already in: the page asks for no deposit (rehearsal F4); false for every swap that was not restored

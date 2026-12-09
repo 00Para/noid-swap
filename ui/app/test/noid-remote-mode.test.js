@@ -1,0 +1,509 @@
+"use strict";
+// Remote Parano1d mode ("Two public HTTPS nodes"): the settings, run.json's create-time rules, the swap form's 8-chain fail-closed caps,
+// the swap-cli argv, the approval statement, and a static guard that no secret can be sent to a Parano1d node. Offline.
+// The node check is desktop/test/nodecheck-remote.test.js.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const NR = require("../lib/noidremote");
+const PS = require("../lib/programsettings");
+const rs = require("../lib/runsettings");
+const common = require("../lib/steps/common");
+const AP = require("../lib/autopilot");
+const { SwapSet } = require("../lib/swapset");
+const { makeSettings, BOB_NOID, ETH_PAYOUT, CONTRACT } = require("./steps-fixtures/settings");
+const {
+  assetSpecFor,
+  feeDefaultsFor,
+  PRODUCTION_FEE_DEFAULTS,
+  PINNED_CONTRACT,
+  PINNED_ERC20_CONTRACT,
+  PROGRAM_PROFILES,
+} = require("../lib/swapform");
+
+const R1 = "https://noid-aaa.example.com/v1/SECRETKEY-ONE";
+const R2 = "https://noid-bbb.example.org:8443/v1/SECRETKEY-TWO?token=SECRETQUERY";
+const LEAKS = ["noid-aaa", "noid-bbb", "example.com", "example.org", "SECRETKEY", "SECRETQUERY"];
+const noLeak = (x, extra = []) => {
+  const text = typeof x === "string" ? x : JSON.stringify(x);
+  for (const l of [...LEAKS, ...extra]) assert.ok(!text.includes(l), `${l} must not appear in ${text}`);
+};
+
+const remote = (over = {}) => ({ ...PS.defaults(), noid_mode: "remote", noid_remote_rpc: R1, noid_remote_rpc2: R2, noid_remote_ack: true, ...over });
+const problemKeys = (settings) => Object.keys(PS.validate(settings));
+
+// ---------------------------------------------------------------- the settings
+
+test("default: local node, no remote address, nothing ticked; effectiveNoid is exactly what was stored (unchanged)", () => {
+  const d = PS.defaults();
+  assert.equal(d.noid_mode, "local");
+  assert.deepEqual([d.noid_remote_rpc, d.noid_remote_rpc2, d.noid_remote_ack], [null, null, false]);
+  assert.deepEqual(PS.validate(d), {});
+  assert.deepEqual(PS.effectiveNoid(d), { noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, remote: false });
+  // no verified third-party public Parano1d node is suggested anywhere: the two remote inputs start empty
+  assert.equal(JSON.stringify(d).match(/https:\/\/[^"]*/g).every((u) => !/noid|parano/i.test(u)), true);
+});
+
+test("a settings.json written before remote mode (none of its four keys) loads as the local node", () => {
+  const old = PS.defaults();
+  for (const k of ["noid_mode", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack"]) delete old[k];
+  const loaded = PS.parseValid(JSON.stringify(old));
+  assert.equal(loaded.noid_mode, "local");
+  assert.equal(loaded.noid_remote_rpc, null);
+  assert.equal(loaded.noid_remote_ack, false);
+  assert.equal(PS.effectiveNoid(loaded).remote, false);
+});
+
+test("remote mode needs two https nodes on two host names and the ticked notice; a single node is refused with no bypass key", () => {
+  assert.deepEqual(PS.validate(remote()), {});
+  assert.ok(problemKeys(remote({ noid_remote_rpc2: null })).includes("noid_remote_rpc2"), "one node");
+  assert.ok(problemKeys(remote({ noid_remote_rpc: null, noid_remote_rpc2: null })).includes("noid_remote_rpc"), "no node");
+  assert.ok(problemKeys(remote({ noid_remote_rpc2: "https://NOID-AAA.example.com:9000/other" })).includes("noid_remote_rpc2"), "same host");
+  assert.ok(problemKeys(remote({ noid_remote_rpc2: "https://noid-aaa.example.com./x" })).includes("noid_remote_rpc2"), "same host, trailing dot");
+  assert.ok(problemKeys(remote({ noid_remote_ack: false })).includes("noid_remote_ack"), "notice not ticked");
+  // a single-node switch is not a setting of this version
+  assert.ok(problemKeys({ ...remote(), single_node_ok: true }).includes("single_node_ok"));
+  assert.ok(problemKeys({ ...remote(), noid_remote_single_ok: true }).includes("noid_remote_single_ok"));
+  // the same pair is fine while the mode is local (stored, never used); a half-set pair is only checked in remote mode
+  assert.deepEqual(PS.validate({ ...remote(), noid_mode: "local", noid_remote_ack: false }), {});
+  assert.deepEqual(PS.validate({ ...remote({ noid_remote_rpc2: null }), noid_mode: "local" }), {});
+  assert.ok(problemKeys({ ...remote(), noid_mode: "both" }).includes("noid_mode"));
+});
+
+test("plain http://, credentials, IP literals, local names, fragments are refused in either remote slot; the local node address stays loopback http only", () => {
+  const bad = [
+    "http://noid-bbb.example.org",
+    "https://user:SECRETKEY@noid-bbb.example.org",
+    "https://SECRETKEY@noid-bbb.example.org",
+    "https://127.0.0.1:9601",
+    "https://[::1]:9601",
+    "https://10.0.0.5",
+    "https://localhost",
+    "https://box.local",
+    "https://noid-bbb.example.org/x#SECRETKEY",
+    "https://noid-bbb.example.org:0",
+    "https://noid-bbb.example.org/ spaced",
+    "wss://noid-bbb.example.org",
+    "noid-bbb.example.org",
+  ];
+  for (const u of bad) {
+    for (const [slot, other] of [["noid_remote_rpc", { noid_remote_rpc2: R2 }], ["noid_remote_rpc2", { noid_remote_rpc: R1 }]]) {
+      // in local mode too: the stored addresses must always be well formed
+      for (const mode of ["remote", "local"]) {
+        const s = { ...remote(other), noid_mode: mode, [slot]: u };
+        const errs = PS.validate(s);
+        assert.ok(slot in errs, `${mode} ${slot} ${u.replace(/SECRETKEY/g, "…")}`);
+        noLeak(JSON.stringify(errs), ["noid-bbb", "SECRETKEY"].filter(() => false));
+        assert.ok(!JSON.stringify(errs).includes("SECRETKEY"), "no key text in a message");
+      }
+    }
+  }
+  // the local node address is still loopback http only, in either mode
+  for (const mode of ["local", "remote"]) {
+    assert.ok(problemKeys({ ...remote(), noid_mode: mode, noid_rpc: "https://noid-ccc.example.net" }).includes("noid_rpc"));
+    assert.ok(problemKeys({ ...remote(), noid_mode: mode, noid_rpc: "http://example.net:9601" }).includes("noid_rpc"));
+  }
+  // and the thrown message names the key and the rule, never the address
+  try {
+    PS.parseValid(JSON.stringify({ ...remote({ noid_remote_rpc2: "http://noid-bbb.example.org/SECRETKEY" }) }));
+    assert.fail("must throw");
+  } catch (e) {
+    assert.ok(e instanceof PS.ProgramSettingsError);
+    noLeak(e.message, ["SECRETKEY"]);
+    noLeak(JSON.stringify(e.problems));
+  }
+});
+
+test("the page sees the remote addresses redacted (host only), and sending the shown text back keeps the stored address", () => {
+  const stored = remote();
+  const v = PS.view(stored);
+  assert.equal(v.noid_remote_rpc, "https://noid-aaa.example.com/…");
+  assert.equal(v.noid_remote_rpc2, "https://noid-bbb.example.org:8443/…");
+  assert.ok(!JSON.stringify(v).includes("SECRETKEY") && !JSON.stringify(v).includes("SECRETQUERY"));
+  assert.equal(v.noid_mode, "remote");
+  assert.equal(v.noid_remote_ack, true);
+  // saving what the page showed keeps the secret paths; a typed address replaces; empty clears
+  const merged = PS.merge(stored, { noid_remote_rpc: v.noid_remote_rpc, noid_remote_rpc2: v.noid_remote_rpc2, noid_mode: "remote" });
+  assert.equal(merged.noid_remote_rpc, R1);
+  assert.equal(merged.noid_remote_rpc2, R2);
+  assert.equal(PS.merge(stored, { noid_remote_rpc2: "https://noid-ddd.example.net/k" }).noid_remote_rpc2, "https://noid-ddd.example.net/k");
+  assert.equal(PS.merge(stored, { noid_remote_rpc2: null }).noid_remote_rpc2, null);
+  assert.ok(problemKeys(PS.merge(stored, { noid_remote_rpc2: null })).includes("noid_remote_rpc2"), "clearing node 2 in remote mode leaves a refused setup");
+});
+
+test("effectiveNoid: remote mode gives the two public nodes declared remote; a broken remote setup gives null, never a fall back to the local node", () => {
+  assert.deepEqual(PS.effectiveNoid(remote()), { noid_rpc: R1, noid_rpc2: R2, noid_rpc2_remote: true, remote: true });
+  for (const bad of [remote({ noid_remote_rpc2: null }), remote({ noid_remote_ack: false }), remote({ noid_remote_rpc2: R1 }), remote({ noid_remote_rpc: "http://a.example.com" })]) {
+    assert.equal(PS.effectiveNoid(bad), null);
+  }
+});
+
+// ---------------------------------------------------------------- 8-chain fail-closed REMOTE_CAPS
+
+test("REMOTE_CAPS covers every supported asset across all 8 chains and fails closed (0n) on unknown assets or unexpected decimals", () => {
+  assert.equal(NR.capFor("NOID"), 2_000_000_000n);
+  assert.equal(NR.capFor("noid"), 2_000_000_000n);
+  assert.equal(NR.capFor("ETH"), 10n ** 17n);
+  assert.equal(NR.capFor("eth"), 10n ** 17n);
+  assert.equal(NR.capFor("POL"), 500n * 10n ** 18n);
+  assert.equal(NR.capFor("BNB"), 4n * 10n ** 17n);
+  assert.equal(NR.capFor("SOL"), 1_500_000_000n);
+  assert.equal(NR.capFor("BTC"), 500_000n);
+  assert.equal(NR.capFor("USDC"), 250_000_000n);
+  assert.equal(NR.capFor("USDT"), 250_000_000n);
+  assert.equal(NR.capFor("erc20"), 250_000_000n);
+  assert.equal(NR.capFor("USDC", { decimals: 18 }), 250n * 10n ** 18n);
+  assert.equal(NR.capFor("USDT", { decimals: 18 }), 250n * 10n ** 18n);
+  assert.equal(NR.capFor("USDC", { profile: "bsc" }), 250n * 10n ** 18n);
+  assert.equal(NR.capFor("USDT", { chain: "bsc" }), 250n * 10n ** 18n);
+  // fail closed on unknown assets, prototype keys, empty/non-strings, and unexpected decimal precisions
+  for (const bad of ["DAI", "MATIC", "AVAX", "WBTC", "__proto__", "constructor", "prototype", "toString", "", "   ", null, undefined, 42, {}]) {
+    assert.equal(NR.capFor(bad), null, String(bad));
+    assert.equal(NR.capped(10n ** 18n, bad), 0n, `capped must fail closed to 0n for ${String(bad)}`);
+  }
+  assert.equal(NR.capFor("USDC", { decimals: 8 }), null);
+  assert.equal(NR.capped(2_500_000_000n, "USDC", { decimals: 8 }), 0n);
+  assert.equal(NR.capFor("ETH", { decimals: 6 }), null);
+  assert.equal(NR.capped(10n ** 18n, "ETH", { decimals: 6 }), 0n);
+  assert.equal(NR.capFor("BTC", { decimals: 6 }), null);
+  assert.equal(NR.capFor("SOL", { decimals: 18 }), null);
+  assert.equal(NR.capped(-1n, "ETH"), 0n);
+  assert.equal(NR.capped(100, "ETH"), 0n);
+  // lower cap always wins (e.g. Solana/BTC mainnet NOID 500 NOID < 2,000 NOID remote cap; testnet caps < remote caps)
+  assert.equal(NR.capped(500_000_000n, "NOID"), 500_000_000n);
+  assert.equal(NR.capped(25_000_000_000n, "SOL"), 1_500_000_000n);
+  assert.equal(NR.capped(500_000_000n, "SOL"), 500_000_000n);
+  assert.equal(NR.capped(25_000_000n, "BTC"), 500_000n);
+  assert.equal(NR.capped(500_000n, "BTC"), 500_000n);
+  assert.equal(NR.capped(5_000n * 10n ** 18n, "POL"), 500n * 10n ** 18n);
+  assert.equal(NR.capped(50n * 10n ** 18n, "POL"), 50n * 10n ** 18n);
+  assert.equal(NR.capped(5n * 10n ** 18n, "BNB"), 4n * 10n ** 17n);
+  assert.equal(NR.capped(5n * 10n ** 16n, "BNB"), 5n * 10n ** 16n);
+});
+
+// ---------------------------------------------------------------- run.json (a new swap)
+
+// a new swap's run.json: the tool makes Alice's own addresses, so a created file has them null
+const mk = (over) => makeSettings({ alice_noid: null, alice_eth: null, ...over });
+const base = (over) => mk({ noid_rpc: R1, noid_rpc2: R2, noid_rpc2_remote: true, ...over });
+const newProblems = (o) => rs.validate(o, { create: true });
+
+test("run.json, new swap with public Parano1d nodes: one node, the same host, a missing remote flag and single_node_ok are each refused; the pair is accepted", () => {
+  assert.deepEqual(newProblems(base()), []);
+  const keys = (o) => newProblems(o).map((p) => p.split(":")[0]);
+  assert.ok(keys(base({ noid_rpc2: null, noid_rpc2_remote: false })).includes("noid_rpc2"), "single remote node");
+  assert.ok(keys(base({ noid_rpc2: "https://noid-aaa.example.com:9443/y" })).includes("noid_rpc2"), "same host name");
+  assert.ok(keys(base({ noid_rpc2_remote: false })).includes("noid_rpc2_remote"));
+  assert.ok(keys(base({ single_node_ok: true })).includes("single_node_ok"));
+  assert.ok(keys(base({ noid_rpc2: "http://noid-bbb.example.org" })).length > 0, "plain http second node");
+  assert.ok(keys(base({ noid_rpc: "https://user:pw@noid-aaa.example.com" })).includes("noid_rpc"), "credentials");
+  assert.ok(keys(base({ noid_rpc: "https://203.0.113.9" })).includes("noid_rpc"), "an IP literal is not a named public operator");
+  for (const o of [base({ noid_rpc2: null, noid_rpc2_remote: false }), base({ noid_rpc: "https://user:pw@noid-aaa.example.com" })]) noLeak(newProblems(o).join("; "), ["pw@"]);
+  // the same file only being LOADED is not re-judged (a tighter load would block a refund or a sweep)
+  assert.deepEqual(rs.validate(base({ noid_rpc2: null, noid_rpc2_remote: false }), { create: false }), []);
+  // the default local node needs nothing of this
+  assert.deepEqual(newProblems(mk()), []);
+  assert.deepEqual(newProblems(mk({ noid_rpc: "http://localhost:9601" })), []);
+});
+
+test("run.json caps with public Parano1d nodes: Ethereum, Base, Optimism, Arbitrum, Polygon (POL), BSC (BNB + 18-dec USDT/USDC); local mode keeps full caps", () => {
+  const mainnetObj = (profile, over = {}) => {
+    const prof = PROGRAM_PROFILES[profile];
+    const fees = feeDefaultsFor(profile);
+    return base({
+      profile,
+      chain_id: prof.chain,
+      contract: PINNED_CONTRACT[profile],
+      eth_rpc2: "https://eth-two.example.net",
+      gas_price_gwei: fees.gas_price_gwei,
+      priority_fee_gwei: fees.priority_fee_gwei,
+      role: "bob",
+      bob_eth: null,
+      ...over,
+    });
+  };
+  const capProblems = (o) => newProblems(o).filter((p) => /^amount_|^eth_token_amount/.test(p));
+
+  // Ethereum mainnet (ETH, NOID, USDT)
+  assert.deepEqual(capProblems(mainnetObj("production", { amount_micronoid: "2000000000", amount_wei: "100000000000000000" })), []);
+  assert.match(capProblems(mainnetObj("production", { amount_micronoid: "2000000001" }))[0], /^amount_micronoid: over the cap for swaps through public Parano1d nodes/);
+  assert.match(capProblems(mainnetObj("production", { amount_wei: "100000000000000001" }))[0], /^amount_wei: over the cap for swaps through public Parano1d nodes/);
+
+  // Base, Optimism, Arbitrum (0.1 ETH remote cap)
+  for (const profile of ["base", "optimism", "arbitrum"]) {
+    assert.deepEqual(capProblems(mainnetObj(profile, { amount_micronoid: "2000000000", amount_wei: "100000000000000000" })), [], profile);
+    assert.match(capProblems(mainnetObj(profile, { amount_wei: "100000000000000001" }))[0], /over the cap for swaps through public Parano1d nodes/, profile);
+  }
+
+  // Polygon PoS (500 POL remote cap)
+  assert.deepEqual(capProblems(mainnetObj("polygon", { amount_micronoid: "2000000000", amount_wei: (500n * 10n ** 18n).toString() })), []);
+  assert.match(capProblems(mainnetObj("polygon", { amount_wei: (500n * 10n ** 18n + 1n).toString() }))[0], /over the cap for swaps through public Parano1d nodes/);
+
+  // BNB Smart Chain (0.4 BNB remote cap + 250 18-decimal USDT/USDC remote cap)
+  assert.deepEqual(capProblems(mainnetObj("bsc", { amount_micronoid: "2000000000", amount_wei: (4n * 10n ** 17n).toString() })), []);
+  assert.match(capProblems(mainnetObj("bsc", { amount_wei: (4n * 10n ** 17n + 1n).toString() }))[0], /over the cap for swaps through public Parano1d nodes/);
+  const bscUsdt = assetSpecFor("bsc", "USDT");
+  const bscV2 = (units) => ({
+    ...mainnetObj("bsc", { amount_wei: "0", contract: PINNED_ERC20_CONTRACT.bsc }),
+    v: 2,
+    eth_asset: "USDT",
+    eth_token: bscUsdt.token,
+    eth_token_amount: units,
+  });
+  assert.deepEqual(capProblems(bscV2((250n * 10n ** 18n).toString())), []);
+  assert.match(capProblems(bscV2((250n * 10n ** 18n + 1n).toString()))[0], /over the cap for swaps through public Parano1d nodes/);
+
+  // Local mode keeps the full mainnet caps
+  const local = (over) => ({
+    ...mk({
+      profile: "production",
+      chain_id: 1,
+      contract: PINNED_CONTRACT.production,
+      eth_rpc2: "https://eth-two.example.net",
+      gas_price_gwei: PRODUCTION_FEE_DEFAULTS.gas_price_gwei,
+      priority_fee_gwei: PRODUCTION_FEE_DEFAULTS.priority_fee_gwei,
+      role: "bob",
+      bob_eth: null,
+      ...over,
+    }),
+  });
+  assert.deepEqual(capProblems(local({ amount_micronoid: "20000000000", amount_wei: "1000000000000000000" })), []);
+
+  // Ethereum 6-decimal ERC-20 swap (version 2): 250 USDT is the remote limit
+  const spec = assetSpecFor("production", "USDT");
+  const v2 = (units, over = {}) => {
+    const o = mainnetObj("production", { amount_wei: "0", contract: PINNED_ERC20_CONTRACT.production, ...over });
+    return { ...o, v: 2, eth_asset: "USDT", eth_token: spec.token, eth_token_amount: units };
+  };
+  assert.ok(!newProblems(v2("250000000")).some((p) => /^eth_token_amount/.test(p)));
+  assert.match(newProblems(v2("250000001")).find((p) => /^eth_token_amount/.test(p)), /over the cap for swaps through public Parano1d nodes/);
+
+  // a test network's own, lower caps still apply (the lower of the two)
+  assert.match(capProblems(base({ amount_micronoid: "20000001" }))[0], /amount_micronoid/);
+
+  // loading is never capped by the remote rule
+  assert.deepEqual(rs.validate(mainnetObj("production", { amount_micronoid: "5000000000", amount_wei: "500000000000000000" }), { create: false }).filter((p) => /^amount_/.test(p)), []);
+});
+
+// ---------------------------------------------------------------- the swap form
+
+const formSet = Object.create(SwapSet.prototype);
+const bobForm = (over = {}) => {
+  const profile = over.profile || "production";
+  const isErc20 = over.eth_asset === "USDT" || over.eth_asset === "USDC";
+  const defaultContract = isErc20 ? (PINNED_ERC20_CONTRACT[profile] || CONTRACT) : (PINNED_CONTRACT[profile] || CONTRACT);
+  return {
+    role: "bob",
+    profile,
+    contract_version: "1",
+    single_node_ok: false,
+    noid_amount: "10",
+    ...(isErc20 ? { token_amount: "10" } : { eth_amount: "0.01" }),
+    contract: defaultContract,
+    eth_payout: ETH_PAYOUT,
+    bob_noid: BOB_NOID,
+    ...over,
+  };
+};
+
+test("the swap form in remote mode copies the two public nodes into the new run.json, declared remote, never single_node_ok", () => {
+  const ok = formSet.validateForm(bobForm(), remote());
+  assert.equal(ok.ok, true, JSON.stringify(ok.errors));
+  assert.equal(ok.runFields.noid_rpc, R1);
+  assert.equal(ok.runFields.noid_rpc2, R2);
+  assert.equal(ok.runFields.noid_rpc2_remote, true);
+  assert.equal(ok.runFields.single_node_ok, false);
+  // the run.json the program would write is valid and ends up with exactly those nodes
+  const s = rs.newSettings(ok.runFields);
+  assert.deepEqual([s.noid_rpc, s.noid_rpc2, s.noid_rpc2_remote], [R1, R2, true]);
+  // test network: single_node_ok true is refused in remote mode (it is a choice there in local mode)
+  const sep = formSet.validateForm(bobForm({ profile: "sepolia", single_node_ok: true, noid_amount: "5", eth_amount: "0.001" }), remote());
+  assert.equal(sep.ok, false);
+  assert.ok("single_node_ok" in sep.errors);
+  const sepLocal = formSet.validateForm(bobForm({ profile: "sepolia", single_node_ok: true, noid_amount: "5", eth_amount: "0.001" }), PS.defaults());
+  assert.equal(sepLocal.ok, true);
+  assert.equal(sepLocal.runFields.single_node_ok, true);
+  assert.equal(sepLocal.runFields.noid_rpc, "http://127.0.0.1:9601", "default local behaviour unchanged");
+  assert.equal(sepLocal.runFields.noid_rpc2, null);
+});
+
+test("the swap form in remote mode refuses a broken remote setup (no quiet fall back) and enforces remote caps across all 6 EVM mainnets; local mode keeps full caps", () => {
+  for (const bad of [remote({ noid_remote_rpc2: null }), remote({ noid_remote_ack: false })]) {
+    const r = formSet.validateForm(bobForm(), bad);
+    assert.equal(r.ok, false);
+    assert.match(r.errors.profile, /remote Parano1d nodes are not set up correctly/);
+  }
+  const noid = formSet.validateForm(bobForm({ noid_amount: "2000.000001" }), remote());
+  assert.equal(noid.ok, false);
+  assert.match(noid.errors.noid_amount, /at most 2,000 NOID while you use public Parano1d nodes/);
+  assert.equal(formSet.validateForm(bobForm({ noid_amount: "2000" }), remote()).ok, true);
+
+  const eth = formSet.validateForm(bobForm({ eth_amount: "0.100001" }), remote());
+  assert.match(eth.errors.eth_amount, /at most 0\.1 ETH while you use public Parano1d nodes/);
+  assert.equal(formSet.validateForm(bobForm({ eth_amount: "0.1" }), remote()).ok, true);
+
+  // Polygon PoS: 500 POL cap
+  assert.equal(formSet.validateForm(bobForm({ profile: "polygon", eth_amount: "500" }), remote()).ok, true);
+  const polOver = formSet.validateForm(bobForm({ profile: "polygon", eth_amount: "500.000001" }), remote());
+  assert.equal(polOver.ok, false);
+  assert.match(polOver.errors.eth_amount, /at most 500 POL while you use public Parano1d nodes/);
+
+  // BNB Smart Chain: 0.4 BNB cap and 250 18-decimal USDT cap
+  assert.equal(formSet.validateForm(bobForm({ profile: "bsc", eth_amount: "0.4" }), remote()).ok, true);
+  const bnbOver = formSet.validateForm(bobForm({ profile: "bsc", eth_amount: "0.400001" }), remote());
+  assert.equal(bnbOver.ok, false);
+  assert.match(bnbOver.errors.eth_amount, /at most 0\.4 BNB while you use public Parano1d nodes/);
+  assert.equal(formSet.validateForm(bobForm({ profile: "bsc", eth_asset: "USDT", token_amount: "250" }), remote()).ok, true);
+  const bscUsdtOver = formSet.validateForm(bobForm({ profile: "bsc", eth_asset: "USDT", token_amount: "250.000001" }), remote());
+  assert.equal(bscUsdtOver.ok, false);
+  assert.match(bscUsdtOver.errors.token_amount, /at most 250 USDT while you use public Parano1d nodes/);
+
+  // Base, Optimism, Arbitrum: 0.1 ETH and 250 USDC caps
+  for (const profile of ["base", "optimism", "arbitrum"]) {
+    assert.equal(formSet.validateForm(bobForm({ profile, eth_amount: "0.1" }), remote()).ok, true, profile);
+    assert.equal(formSet.validateForm(bobForm({ profile, eth_amount: "0.100001" }), remote()).ok, false, profile);
+    assert.equal(formSet.validateForm(bobForm({ profile, eth_asset: "USDC", token_amount: "250" }), remote()).ok, true, `${profile} USDC`);
+    assert.equal(formSet.validateForm(bobForm({ profile, eth_asset: "USDC", token_amount: "250.000001" }), remote()).ok, false, `${profile} USDC over`);
+  }
+
+  // local mode: the form adds no remote cap, and holds the mainnet caps (20,000 NOID, 1 ETH) as before
+  const big = formSet.validateForm(bobForm({ noid_amount: "20000", eth_amount: "1" }), PS.defaults());
+  assert.equal(big.ok, true, JSON.stringify(big.errors));
+  assert.doesNotThrow(() => rs.newSettings(big.runFields));
+  const over = formSet.validateForm(bobForm({ noid_amount: "20000.000001" }), PS.defaults());
+  assert.equal(over.ok, false);
+  assert.match(over.errors.noid_amount, /over the cap of the production profile/);
+});
+
+test("runJsonBase: local mode is byte-for-byte what it was; remote mode refuses a broken setup", () => {
+  const ps = PS.defaults();
+  const b = formSet.runJsonBase(ps, "sepolia");
+  assert.deepEqual([b.noid_rpc, b.noid_rpc2, b.noid_rpc2_remote], ["http://127.0.0.1:9601", null, false]);
+  const withTwo = { ...ps, noid_rpc2: "http://127.0.0.1:9602", noid_rpc2_remote: true };
+  const b2 = formSet.runJsonBase(withTwo, "sepolia");
+  assert.deepEqual([b2.noid_rpc, b2.noid_rpc2, b2.noid_rpc2_remote], ["http://127.0.0.1:9601", "http://127.0.0.1:9602", true]);
+  assert.throws(() => formSet.runJsonBase(remote({ noid_remote_rpc2: null }), "sepolia"));
+  const r = formSet.runJsonBase(remote(), "sepolia");
+  assert.deepEqual([r.noid_rpc, r.noid_rpc2, r.noid_rpc2_remote, r.single_node_ok], [R1, R2, true, false]);
+});
+
+// ---------------------------------------------------------------- swap-cli argv
+
+test("argv: a remote run passes --transport curl, both nodes as --noid-rpc, --noid-rpc2-is-remote and never --single-node-ok", () => {
+  const ctx = { settings: base({ eth_rpc2: "https://eth-two.example.net", single_node_ok: false }), tools: { curl: "/usr/bin/curl" } };
+  const f = common.nodeFlags(ctx);
+  assert.deepEqual(f.slice(0, 4), ["--transport", "curl", "--noid-rpc", R1]);
+  const noidAt = f.reduce((a, x, i) => (x === "--noid-rpc" ? [...a, i] : a), []);
+  assert.equal(noidAt.length, 2);
+  assert.deepEqual(noidAt.map((i) => f[i + 1]), [R1, R2]);
+  assert.ok(f.includes("--noid-rpc2-is-remote"));
+  assert.ok(!f.includes("--single-node-ok"));
+  assert.ok(!f.includes("--allow-plain-http"));
+  assert.deepEqual(f.slice(f.indexOf("--curl-path")), ["--curl-path", "/usr/bin/curl"]);
+  // the wallet commands use curl too (https is refused by the default transport)
+  const w = common.walletNoidFlags(ctx);
+  assert.deepEqual(w.slice(0, 4), ["--transport", "curl", "--noid-rpc", R1]);
+  // the default local run is unchanged: one loopback node, no remote flag
+  const local = common.nodeFlags({ settings: makeSettings(), tools: {} });
+  assert.deepEqual(local.slice(0, 4), ["--transport", "curl", "--noid-rpc", "http://127.0.0.1:9601"]);
+  assert.equal(local.filter((x) => x === "--noid-rpc").length, 1);
+  assert.ok(!local.includes("--noid-rpc2-is-remote"));
+  // no secret is a flag value: the only passphrase-ish flags name an environment variable, and none is in these lists
+  for (const x of [...f, ...w]) assert.ok(!/pass|secret|seed|mnemonic|key/i.test(x) || x === R1 || x === R2 || x === "--curl-path" || x === "/usr/bin/curl" || /^https:/.test(x), x);
+});
+
+test("the swap-cli curl transport disables .curlrc (-q), follows no redirect, restricts protocols to http/https, and swap-cli redacts addresses in its messages (static check of the Rust source)", () => {
+  const exec = fs.readFileSync(path.join(__dirname, "../../../swap-cli/src/watch/exec.rs"), "utf8");
+  assert.match(exec, /"-q"/);
+  assert.match(exec, /"--proto",\s*"=http,https"/);
+  assert.match(exec, /"--proto-redir",\s*"=http,https"/);
+  assert.match(exec, /"--data-binary",\s*"@-"/);
+  assert.doesNotMatch(exec.replace(/\/\/.*$/gm, ""), /"-L"|"--location"/, "curl must never be told to follow redirects");
+  const main = fs.readFileSync(path.join(__dirname, "../../../swap-cli/src/main.rs"), "utf8");
+  assert.match(main, /fn scrub_urls/);
+  assert.match(main, /fn check_plain_http/);
+});
+
+// ---------------------------------------------------------------- the approval statement
+
+test("approval: a swap through public nodes adds one disclosure statement for both roles; the default list is unchanged", () => {
+  for (const role of ["alice", "bob"]) {
+    for (const wallet of [true, false]) {
+      const plain = AP.requiredStatements(role, wallet, false, true, false, {});
+      const withRemote = AP.requiredStatements(role, wallet, false, true, false, { remoteNoid: true });
+      assert.deepEqual(withRemote, [...plain, "remote_noid_nodes"]);
+      assert.deepEqual(AP.requiredStatements(role, wallet, false, true, false, { remoteNoid: false }), plain);
+    }
+  }
+  const text = AP.statementText("remote_noid_nodes", null, {});
+  assert.match(text, /two public nodes, not my own/);
+  assert.match(text, /see my IP address/);
+  assert.match(text, /work together they can lie about the chain/);
+  assert.match(text, /local Parano1d node is safer/);
+  assert.equal(text, NR.REMOTE_STATEMENT);
+  // with the stablecoin and the restore statements, the order stays: base, issuer risk, remote notice, one computer
+  assert.deepEqual(AP.requiredStatements("bob", true, false, true, false, { asset: "USDT", remoteNoid: true, restored: true }).slice(-3), ["stablecoin_issuer_risk", "remote_noid_nodes", "one_computer"]);
+});
+
+// ---------------------------------------------------------------- no secret reaches a Parano1d node
+
+test("static guard: swap-cli's Parano1d JSON-RPC calls are read-only queries plus locally proved submitTxIntent; wallet-scoped methods live only in the receipts tool, which the program never starts", () => {
+  const src = path.join(__dirname, "../../../swap-cli/src");
+  const READ_ONLY = new Set([
+    "paranoid_blockCount", "paranoid_estimateFeeDetailed", "paranoid_getBlockHash", "paranoid_getBlockHeader", "paranoid_getChainInfo", "paranoid_getContractProtocol",
+    "paranoid_getEpochAnchor", "paranoid_getMempoolEntry", "paranoid_getMempoolInfo", "paranoid_getMempoolStats", "paranoid_getNodeStatus", "paranoid_getObjectInstances",
+    "paranoid_getObjectStatus", "paranoid_getPeerCount", "paranoid_getPendingObjectCalls", "paranoid_getSlotHints", "paranoid_getSlotHintsSalted", "paranoid_getSlotsByOwner", "paranoid_getTx",
+  ]);
+  const SUBMIT = "paranoid_submitTxIntent";
+  const RECEIPTS_ONLY = /^paranoid_(wallet[A-Za-z]*|exportObjectReceipt|verifyObjectReceipt)$/;
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : e.name.endsWith(".rs") ? [path.join(d, e.name)] : []));
+  const found = new Map();
+  for (const f of walk(src)) {
+    const rel = path.relative(src, f);
+    for (const m of fs.readFileSync(f, "utf8").matchAll(/"(paranoid_[A-Za-z0-9]+)"/g)) {
+      if (!found.has(m[1])) found.set(m[1], new Set());
+      found.get(m[1]).add(rel);
+    }
+  }
+  assert.ok(found.size >= 15, "the scan found the methods");
+  for (const [method, files] of found) {
+    if (READ_ONLY.has(method) || method === SUBMIT) continue;
+    assert.ok(RECEIPTS_ONLY.test(method), `unexpected Parano1d method ${method} in ${[...files].join(", ")}`);
+    assert.deepEqual([...files], ["parano1d_ext/receipts.rs"], `${method} (a wallet-scoped or receipt method) may only be used by the receipts tool`);
+  }
+  // the program's UI/steps never start the receipts tool
+  const lib = path.join(__dirname, "../lib");
+  for (const f of [...walk2(lib)]) {
+    const text = fs.readFileSync(f, "utf8");
+    assert.doesNotMatch(text, /["'`]receipts["'`]\s*[,)\]]|ext receipts|object-receipt|watch-object|import-object-receipt/i, `${path.relative(lib, f)} must not start the receipts tool`);
+  }
+  // submitTxIntent takes one hex string: the already-proved transaction (client/mod.rs), nothing else
+  const client = fs.readFileSync(path.join(src, "client/mod.rs"), "utf8");
+  assert.match(client, /call\("paranoid_submitTxIntent",\s*serde_json::json!\(\[intent_hex\]\)\)/);
+});
+
+function* walk2(d) {
+  for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+    const p = path.join(d, e.name);
+    if (e.isDirectory()) yield* walk2(p);
+    else if (e.name.endsWith(".js")) yield p;
+  }
+}
+
+test("the shared rules module: every refusal message names a rule and never the address", () => {
+  const inputs = ["http://noid-zzz.example.com/SECRETKEY", "https://user:SECRETKEY@noid-zzz.example.com", "https://noid-zzz.example.com/x#SECRETKEY", "https://127.0.0.1/SECRETKEY", "https://SECRETKEY"];
+  for (const u of inputs) {
+    const why = NR.remoteUrlProblem(u);
+    assert.equal(typeof why, "string");
+    assert.ok(!why.includes("SECRETKEY") && !why.includes("noid-zzz"), why);
+    const pair = NR.pairProblem(u, R2);
+    assert.ok(!JSON.stringify(pair).includes("SECRETKEY"));
+  }
+  assert.equal(NR.isRemoteNoidUrl("http://127.0.0.1:9601"), false);
+  assert.equal(NR.isRemoteNoidUrl("https://127.0.0.1:9601"), false, "a local TLS front is left as it was");
+  assert.equal(NR.isRemoteNoidUrl(R1), true);
+  assert.equal(NR.capped(20_000_000_000n, "noid"), 2_000_000_000n);
+  assert.equal(NR.capped(1_000n, "noid"), 1_000n, "the lower cap wins");
+});

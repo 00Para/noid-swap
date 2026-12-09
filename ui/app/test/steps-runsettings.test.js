@@ -152,8 +152,10 @@ test("validate: null only where the table allows; the payouts and the roles' own
 
 test("validate: node URLs accepted and refused", () => {
   const good = ["http://127.0.0.1:9601", "http://localhost:9601", "http://[::1]:9601", "http://localhost", "https://rpc.example.org", "https://rpc.example.org:8545/v3/abc123?x=1", "http://127.0.0.1/rpc"];
+  // an https:// Parano1d node is a public (remote) node: a NEW swap needs the pair, declared remote (ui/app/test/noid-remote-mode.test.js has the full rules)
+  const pair = (u) => (/^https:/.test(u) ? { noid_rpc2: "https://second.example.net", noid_rpc2_remote: true } : {});
   for (const u of good) {
-    assert.deepEqual(validateNew(withKey(alice(), "noid_rpc", u)), [], u);
+    assert.deepEqual(validateNew({ ...withKey(alice(), "noid_rpc", u), ...pair(u) }), [], u);
     assert.deepEqual(validateNew(withKey(alice(), "eth_rpc", u)), [], u);
   }
   const bad = [

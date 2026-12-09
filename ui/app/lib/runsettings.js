@@ -38,6 +38,7 @@ const {
 } = require("./swapform");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
 const { PRODUCTION_TEXT } = require("./viewmodel");
+const NR = require("./noidremote");
 
 const FILE = "run.json";
 const MAX_BYTES = 64 * 1024;
@@ -295,13 +296,17 @@ function validate(obj, { create = false } = {}) {
   if (o.lock_kind !== "poseidon") p("lock_kind", "must be poseidon");
   if (o.variant !== "raw") p("variant", "must be raw");
   if (o.contract_version !== 1 && o.contract_version !== 2) p("contract_version", "1 or 2");
-  const amount = (k, cap, label) => {
+  // Remote Parano1d nodes (a NEW swap whose noid_rpc is a public https:// node): the per-swap caps of noidremote.js, the lower of the profile's and the remote one.
+  // Fails closed (0n) on unknown assets or unexpected decimals. Never checked when a file is only loaded (a tighter load would block a refund or a sweep).
+  const remoteNoid = create && NR.isRemoteNoidUrl(o.noid_rpc);
+  const amount = (k, cap, label, assetKey, capOpts) => {
     if (typeof o[k] !== "string" || !AMOUNT.test(o[k])) return p(k, "a decimal whole number as text, more than zero");
     const n = BigInt(o[k]);
+    if (prof && remoteNoid && n > NR.capped(cap, assetKey, capOpts)) return p(k, `over the cap for swaps through public Parano1d nodes (${label}); run your own Parano1d node for the full limit`);
     if (prof && n > cap) p(k, `over the cap of the ${o.profile} profile (${label})`);
     else if (!prof && n > 10n ** 19n) p(k, "too large");
   };
-  amount("amount_micronoid", prof ? prof.max_noid_micro : 0n, "micro-NOID");
+  amount("amount_micronoid", prof ? prof.max_noid_micro : 0n, "micro-NOID", "NOID", { decimals: 6 });
   if (isV2) {
     if (o.amount_wei !== "0") p("amount_wei", "must be \"0\" for an ERC-20 swap");
     if (typeof o.eth_asset !== "string" || !ERC20_ASSETS.includes(o.eth_asset)) p("eth_asset", `one of ${ERC20_ASSETS.join(", ")}`);
@@ -309,9 +314,16 @@ function validate(obj, { create = false } = {}) {
     if (prof && ERC20_ASSETS.includes(o.eth_asset) && !spec) p("eth_asset", `${o.eth_asset} is not supported on ${o.profile}`);
     if (typeof o.eth_token !== "string" || !ETH_ADDR.test(o.eth_token) || ethAddressProblem(o.eth_token) || /^0x0{40}$/i.test(o.eth_token)) p("eth_token", "must be an EIP-55 allowlisted ERC-20 token address");
     else if (spec && spec.token !== null && o.eth_token !== spec.token) p("eth_token", "must be the allowlisted EIP-55 token address for this asset and profile");
-    amount("eth_token_amount", spec ? spec.maxBaseUnits : 0n, spec ? `${spec.symbol} base units` : "token base units");
+    amount(
+      "eth_token_amount",
+      spec ? spec.maxBaseUnits : 0n,
+      spec ? `${spec.symbol} base units` : "token base units",
+      spec ? spec.asset : o.eth_asset,
+      spec ? { decimals: spec.decimals, profile: o.profile } : { profile: o.profile },
+    );
   } else {
-    amount("amount_wei", prof ? prof.max_eth_wei : 0n, "wei");
+    const nativeAsset = prof ? prof.native_asset : null;
+    amount("amount_wei", prof ? prof.max_eth_wei : 0n, "wei", nativeAsset, { decimals: 18, profile: o.profile });
   }
 
   addr("alice_noid", { nullable: true });
@@ -356,6 +368,13 @@ function validate(obj, { create = false } = {}) {
   if (o.eth_rpc2_remote === true && o.eth_rpc2 === null) p("eth_rpc2_remote", "true only with a second node (eth_rpc2)");
   if (sameNodeUrl(o.noid_rpc2, o.noid_rpc)) p("noid_rpc2", "must be a different node from noid_rpc");
   if (sameNodeUrl(o.eth_rpc2, o.eth_rpc)) p("eth_rpc2", "must be a different node from eth_rpc");
+  // Remote Parano1d mode (an explicit opt-in, a NEW swap only): TWO public https:// nodes on two different host names, declared remote, and no single-node switch. A single remote node never starts a swap.
+  if (create && NR.isRemoteNoidUrl(o.noid_rpc)) {
+    const pair = NR.pairProblem(o.noid_rpc, o.noid_rpc2);
+    if (pair) p(pair.key === "first" ? "noid_rpc" : "noid_rpc2", pair.why);
+    if (o.noid_rpc2_remote !== true) p("noid_rpc2_remote", "must be true with public Parano1d nodes");
+    if (o.single_node_ok !== false) p("single_node_ok", "must be false with public Parano1d nodes: they need two nodes, never one");
+  }
   whole("rpc_timeout_s", 1, 600);
 
   for (const k of ["gas_price_gwei", "priority_fee_gwei"]) {

@@ -4,6 +4,14 @@
  *
  * Parano1d: `paranoid_blockCount` (the tip height) and `paranoid_getBlockHeader [height]` (the same two methods swap-cli's watcher
  * calls; the header carries `hash` and `timestamp`). `noid_rpc` must be loopback.
+ *
+ * Remote Parano1d mode (an explicit opt-in: `noid_mode: "remote"` and the notice ticked in the settings; the default is the local node above and then NOTHING is ever sent to
+ * a public Parano1d node, even when addresses are stored). TWO public https:// nodes on two different host names (`noidremote.js`; no single-node switch) are each asked the same
+ * read-only questions (`paranoid_getNodeStatus` for `synced === true`, `paranoid_blockCount`, `paranoid_getBlockHeader` for the tip, the pinned checkpoint and the age), and then
+ * they must AGREE: tips at most NOID_SKEW_MAX blocks apart and the same block hash at the lower tip. Nothing but heights goes out (never a key, a passphrase or an address). A pair
+ * that fails the rules, a missing checkpoint or an unticked notice send nothing and read `remote_config`. `status().noid.remote = { agreement, skew, nodes: [{state}, {state}] }`.
+ * No URL, host or error text ever goes into the status.
+ *
  * Ethereum: `eth_chainId` and `eth_getBlockByNumber ["latest", false]` on every configured endpoint of the profiles in use.
  *
  * The same latest-block read also gives Ethereum's base fee: `eth.fees[profile] = { base_fee_wei, block, at, profile }` for each profile read and
@@ -20,6 +28,8 @@
  * `post(url, body, {timeoutMs}) -> Promise<object>` returns the parsed JSON-RPC answer (`{result}` or `{error}`) and throws on a
  * transport failure; an error with `kind === "refused"` means the connection was refused. `httpPost` below is the real one.
  */
+
+const NR = require("../../ui/app/lib/noidremote");
 
 const CHAIN_IDS = Object.freeze({
   sepolia: 11155111,
@@ -40,6 +50,7 @@ const MAINNET_PROFILES = Object.freeze(["production", "base", "optimism", "arbit
 const MAINNET_PROFILE_SET = new Set(MAINNET_PROFILES);
 const LEGACY_GAS_PROFILES = new Set(["bsc", "bsc-testnet"]);
 const NOID_BEHIND_S = 600;
+const NOID_SKEW_MAX = 2; // remote mode: the two public nodes' tips may differ by at most this many blocks (and must carry the same block hash at the lower height)
 const ETH_BEHIND_S = 120;
 const REQUEST_TIMEOUT_MS = 8000;
 const MAINNET_WANTED_MS = 10 * 60 * 1000; // how long a page's ask for the production fee keeps the mainnet endpoints in the check
@@ -235,6 +246,95 @@ async function checkNoid({ post, now, noidRpc, checkpoint }) {
     out.state = e && e.kind === "refused" ? "not_running" : "error";
     return out;
   }
+}
+
+const normHash = (h) => (h && typeof h === "object" && typeof h.hash === "string" && /^(?:0x)?[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase().replace(/^0x/, "") : null);
+
+/** One public node of the remote pair: synced, the pinned checkpoint, a fresh tip. Never throws; no URL in the answer. */
+async function checkRemoteNode({ post, now, url, checkpoint }) {
+  const out = { state: "error", tip: null, hash: null, chain_checked: false };
+  try {
+    const st = await rpc(post, url, "paranoid_getNodeStatus", []);
+    if (!st || typeof st !== "object" || typeof st.synced !== "boolean") return out;
+    const tip = num(await rpc(post, url, "paranoid_blockCount", []));
+    if (tip === null) return out;
+    out.tip = tip;
+    const header = await rpc(post, url, "paranoid_getBlockHeader", [tip]);
+    const ts = header && typeof header === "object" ? num(header.timestamp) : null;
+    out.hash = normHash(header);
+    if (ts === null || out.hash === null) return out;
+    if (tip < checkpoint.height) {
+      out.state = "behind";
+      return out;
+    }
+    const cp = normHash(await rpc(post, url, "paranoid_getBlockHeader", [checkpoint.height]));
+    if (cp === null) return out;
+    if (cp !== checkpoint.hash.toLowerCase().replace(/^0x/, "")) {
+      out.state = "wrong_chain";
+      return out;
+    }
+    out.chain_checked = true;
+    if (st.synced !== true || Math.floor(now() / 1000) - ts > NOID_BEHIND_S) {
+      out.state = "behind";
+      return out;
+    }
+    out.state = "ok";
+    return out;
+  } catch {
+    return out; // a refused connection, a redirect, a transport failure or a bad answer: the node cannot be trusted this round
+  }
+}
+
+const REMOTE_RANK = ["ok", "behind", "disagree", "wrong_chain", "error"];
+
+/** The pair check of remote Parano1d mode; see the header. Sends nothing when the setup breaks a rule. */
+async function checkNoidRemote({ post, now, settings, checkpoint }) {
+  const none = { state: "remote_config", tip: null, chain_checked: false, checked_at: null, mode: "remote", remote: { agreement: "unknown", skew: null, nodes: [{ state: "error" }, { state: "error" }] } };
+  const s = settings || {};
+  if (s.noid_remote_ack !== true) return none;
+  if (NR.pairProblem(s.noid_remote_rpc, s.noid_remote_rpc2)) return none;
+  if (!checkpoint || !Number.isSafeInteger(checkpoint.height) || typeof checkpoint.hash !== "string") return none; // no pinned checkpoint: a remote node's chain cannot be verified
+  // defence in depth: whatever `post` is, it is never handed anything but an https:// address in this mode
+  const httpsPost = (url, body, o) => {
+    if (!/^https:\/\//i.test(url)) throw Object.assign(new Error("not https"), { kind: "remote" });
+    return post(url, body, o);
+  };
+  const urls = [s.noid_remote_rpc, s.noid_remote_rpc2];
+  const nodes = await Promise.all(urls.map((url) => checkRemoteNode({ post: httpsPost, now, url, checkpoint })));
+  const out = { state: "error", tip: null, chain_checked: nodes.every((n) => n.chain_checked), checked_at: null, mode: "remote", remote: { agreement: "unknown", skew: null, nodes: nodes.map((n) => ({ state: n.state })) } };
+  const worst = nodes.map((n) => n.state).reduce((a, b) => (REMOTE_RANK.indexOf(b) > REMOTE_RANK.indexOf(a) ? b : a), "ok");
+  if (worst !== "ok") {
+    out.state = worst;
+    if (nodes[0].tip !== null && nodes[1].tip !== null) out.remote.skew = Math.abs(nodes[0].tip - nodes[1].tip);
+    return out;
+  }
+  const [a, b] = nodes;
+  out.remote.skew = Math.abs(a.tip - b.tip);
+  if (out.remote.skew > NOID_SKEW_MAX) {
+    out.state = "disagree";
+    out.remote.agreement = "disagree";
+    return out;
+  }
+  // the same block at the lower tip: the node that is ahead is asked for that height (the other one already told its tip's hash)
+  const h = Math.min(a.tip, b.tip);
+  try {
+    let hashA = a.hash;
+    let hashB = b.hash;
+    if (a.tip !== h) hashA = normHash(await rpc(httpsPost, urls[0], "paranoid_getBlockHeader", [h]));
+    if (b.tip !== h) hashB = normHash(await rpc(httpsPost, urls[1], "paranoid_getBlockHeader", [h]));
+    if (hashA === null || hashB === null) return out; // state "error"
+    if (hashA !== hashB) {
+      out.state = "disagree";
+      out.remote.agreement = "disagree";
+      return out;
+    }
+  } catch {
+    return out; // "error", agreement unknown
+  }
+  out.state = "ok";
+  out.tip = h;
+  out.remote.agreement = "agree";
+  return out;
 }
 
 const HEX_QTY = /^0x[0-9a-fA-F]{1,32}$/;
@@ -561,6 +661,7 @@ function createNodeCheck({
   };
   const wantedMainnetUntil = new Map(); // profile -> expiry ms for page-requested mainnet fees
   let okSinceStart = false;
+  let okMode = null;
   const lastFees = {}; // profile -> { base_fee_wei, block, at, profile }: the last good read, kept with its own time
   let timer = null;
   let running = null;
@@ -617,11 +718,18 @@ function createNodeCheck({
     const configuredProfiles = profiles();
     const wantedProfiles = configuredProfiles.filter((p) => !MAINNET_PROFILE_SET.has(p) || activeMainnets.has(p));
     const solanaActive = resolveSolanaActive();
+    const remoteMode = s.noid_mode === "remote";
     const [noid, eth, solana] = await Promise.all([
-      checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
+      remoteMode ? checkNoidRemote({ post, now, settings: s, checkpoint }) : checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
       checkEth({ post, now, settings: s, profiles: wantedProfiles }),
       checkSolana({ post, now, settings: s, solanaActive, useMainnet }),
     ]);
+    // "answered since the program started" is earned per mode: a local node that answered earlier says nothing about two public nodes that now disagree, and the other way round
+    const mode = remoteMode ? "remote" : "local";
+    if (okMode !== mode) {
+      okMode = mode;
+      okSinceStart = false;
+    }
     if (noid.state === "ok") okSinceStart = true;
     for (const [profile, f] of Object.entries(eth.fees || {})) lastFees[profile] = { base_fee_wei: f.base_fee_wei, block: f.block, at: t, profile };
     // the profile the page shows: Ethereum mainnet when it has been read, else the first read one in the order of the profiles
@@ -641,7 +749,7 @@ function createNodeCheck({
       ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null }
       : { state: "idle" };
     status = {
-      noid: { state: noid.state, tip: noid.tip, chain_checked: noid.chain_checked, ok_since_start: okSinceStart, checked_at: t },
+      noid: { state: noid.state, tip: noid.tip, chain_checked: noid.chain_checked, ok_since_start: okSinceStart, checked_at: t, ...(noid.mode === "remote" ? { mode: "remote", remote: noid.remote } : {}) },
       eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: productionStatus, profiles: ethProfiles },
       solana,
     };
@@ -742,6 +850,7 @@ module.exports = {
   CHECKPOINT,
   CHAIN_IDS,
   NOID_BEHIND_S,
+  NOID_SKEW_MAX,
   ETH_BEHIND_S,
   SOL_MAINNET_GENESIS,
   SOL_DEVNET_GENESIS,

@@ -36,10 +36,12 @@
   };
 
   // I4: the node status is states and numbers only; the page shows a fixed phrase per state and never a URL, a host or an error text
-  const NOID_WORDS = { ok: "connected", not_running: "not running: start the Parano1d wallet app", wrong_chain: "not the expected chain", behind: "behind: still catching up", error: "cannot be checked" };
+  const NOID_WORDS = { ok: "connected", not_running: "not running: start the Parano1d wallet app", wrong_chain: "not the expected chain", behind: "behind: still catching up", error: "cannot be checked", remote_config: "not set up: two different public https:// nodes and the ticked notice are needed", disagree: "the two public nodes disagree: nothing is trusted" };
+  // remote mode ("Two public HTTPS nodes"): the same fixed phrases, per node; never an address or an error text
+  const REMOTE_NODE_WORDS = { ok: "connected", behind: "behind", wrong_chain: "not the expected chain", error: "cannot be checked" };
   const ETH_WORDS = { ok: "connected", idle: "not checked", unreachable: "not reachable", wrong_chain: "not the expected network", behind: "behind: still catching up", error: "cannot be checked" };
   const SOL_WORDS = { ok: "connected", down: "not reachable", off: "not checked" };
-  const LEVEL = { ok: "ok", idle: "quiet", off: "quiet", down: "danger", behind: "attn", error: "attn", not_running: "danger", unreachable: "danger", wrong_chain: "danger" };
+  const LEVEL = { ok: "ok", idle: "quiet", off: "quiet", down: "danger", behind: "attn", error: "attn", not_running: "danger", unreachable: "danger", wrong_chain: "danger", remote_config: "danger", disagree: "danger" };
 
   /** `{ noid: {word, level}, eth: {word, level}, solana: {state, word, level} }` from a NodeStatus; anything not in the fixed tables reads as "cannot be checked". */
   function nodeWords(node) {
@@ -50,6 +52,15 @@
       if (words === NOID_WORDS && st === "ok" && obj && obj.chain_checked === false) {
         out.word += " (the chain is not verified yet)";
         out.level = "attn";
+      }
+      // remote mode: both nodes' agreement in words (the chip's name says "public nodes"); a node that is not fine is named by its place, never by its address
+      if (words === NOID_WORDS && obj && obj.mode === "remote") {
+        out.remote = true;
+        if (st === "ok") out.word = "connected: both public nodes agree";
+        else if (obj.remote && Array.isArray(obj.remote.nodes) && obj.remote.nodes.length === 2 && st !== "remote_config" && st !== "disagree") {
+          const nw = (n) => (n && typeof n.state === "string" && Object.prototype.hasOwnProperty.call(REMOTE_NODE_WORDS, n.state) ? REMOTE_NODE_WORDS[n.state] : "cannot be checked");
+          out.word += ` (first node: ${nw(obj.remote.nodes[0])}, second node: ${nw(obj.remote.nodes[1])})`;
+        }
       }
       return out;
     };
@@ -167,7 +178,7 @@
     const n = prog.node;
     const node = n
       ? {
-          noid: n.noid ? { state: n.noid.state, chain_checked: n.noid.chain_checked } : null,
+          noid: n.noid ? { state: n.noid.state, chain_checked: n.noid.chain_checked, mode: n.noid.mode || null, remote: n.noid.remote || null } : null,
           eth: n.eth
             ? {
                 state: n.eth.state,
@@ -472,7 +483,7 @@
         net,
         solMainnetTag,
         btcMainnetTag,
-        barChip("Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }, "noid"),
+        barChip(nodes.noid.remote ? "Parano1d (public nodes)" : "Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }, "noid"),
         barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }, "eth"),
         ...degradedExtra.map((d) => barChip(d.label, d.words, hasSwapOnChain(d.chain) ? { chain: d.chain, onclick: showChain(d.chain) } : null, d.chain)),
         mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet, null, "eth") : null,
@@ -696,7 +707,7 @@
     const steps = el(
       "ol",
       { id: "pg-guide-list" },
-      li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip("Parano1d", noid)),
+      li("The Parano1d wallet app is open on this computer and in sync. ", nodeChip(noid.remote ? "Parano1d (public nodes)" : "Parano1d", noid), " No local node? Two public Parano1d nodes work too: set them up in Settings (smaller swap limits)."),
       li(
         hasMultiEvmGuide
           ? "An EVM wallet (Ethereum, Base, Optimism, Arbitrum One, Polygon PoS, or BNB Smart Chain) and its 0x address. The ETH, POL, BNB, USDT, or USDC you get, or what is left, goes there. Use your own wallet, not an exchange."
@@ -2443,6 +2454,8 @@
       singleFold,
       optional,
       limitsFold,
+      // remote Parano1d mode ("Two public HTTPS nodes"): the disclosure and the smaller limits, shown on the form itself (the approval asks the person to confirm it again)
+      S.noid_mode === "remote" ? el("div", { id: "ns-remote-note" }, safetyBox("warn", "Public Parano1d nodes", "You are reading the Parano1d chain through two public nodes, not your own. Both see this computer's IP address and your swap's queries, and if the two work together they can lie about the chain. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, and 250 USDT or USDC. A local Parano1d node is safer and has the full limits.")) : null,
       general,
       warnsBox,
       el("div", { class: "form-end" }, go, el("p", { class: "plain", text: offerMode ? OFFER_END : "Every value is checked by the program before anything is made. A new swap sends nothing to any chain; coins move only after you approve and deposit." }))
@@ -2461,10 +2474,14 @@
   const T = (path, label, hint, extra) => ({ path, label, hint, kind: "text", ...extra });
   /** The fields of settings.json (never `v`, never a secret). `alert_url` is write-only (below). */
   const SETTINGS_FIELDS = [
-    { group: "Parano1d node", line: "This machine only: the node of the Parano1d wallet app.", one: true },
-    T(["noid_rpc"], "Parano1d node address", "An http://127.0.0.1:… address."),
+    { group: "Parano1d node", line: "Local node (recommended): the node of the Parano1d wallet app on this machine. Or, with no local sync, two public https:// nodes.", one: true },
+    { path: ["noid_mode"], label: "Where the program reads the Parano1d chain", kind: "select", options: [["local", "Local node (recommended)"], ["remote", "Two public HTTPS nodes (no local sync required)"]] },
+    T(["noid_rpc"], "Local Parano1d node address", "An http://127.0.0.1:… address. Used in the Local node mode."),
     T(["noid_rpc2"], "Second Parano1d node (optional)", "A second opinion on the chain.", { nullable: true }),
     { path: ["noid_rpc2_remote"], label: "The second Parano1d node is on another machine", kind: "check" },
+    T(["noid_remote_rpc"], "Public Parano1d node 1 (https://)", "Only for the mode Two public HTTPS nodes. No address is suggested: enter two public nodes of two different operators that you trust not to work together.", { nullable: true }),
+    T(["noid_remote_rpc2"], "Public Parano1d node 2 (https://)", "A different host name from node 1. Both are needed: one public node is refused. The addresses are never shown in full again after you save them.", { nullable: true }),
+    { path: ["noid_remote_ack"], label: "I understand: two public nodes see this computer's IP address and my swap queries, and if the two work together they can lie about the Parano1d chain. A local node is safer. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, and 250 USDT or USDC while I use public nodes.", kind: "check" },
     { group: "Ethereum node (mainnet)", line: "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address.", one: true },
     T(["eth", "production", "rpc"], "Mainnet node", "An https:// address."),
     T(["eth", "production", "rpc2"], "Mainnet, second node (needed for a swap)", "A different operator from the first.", { nullable: true }),

@@ -21,6 +21,7 @@ const crypto = require("crypto");
 
 const runsettings = require("./runsettings");
 const programsettings = require("./programsettings");
+const NR = require("./noidremote");
 const { AuditLog } = require("./audit");
 const { RunLock } = require("./runlock");
 const { ActionRunner } = require("./actions");
@@ -411,7 +412,8 @@ class SwapSet {
         allow_public: b.allow_public,
         allow_local_test: b.allow_local_test,
         min_pow_bits: b.min_pow_bits,
-        noid_rpc: ps.noid_rpc,
+        // the board reads the tip from a node on this machine only; with remote Parano1d nodes it has none (the board is test-only and local-node-only)
+        noid_rpc: ps.noid_mode === "remote" ? undefined : ps.noid_rpc,
       };
       let sealer = null;
       try {
@@ -438,10 +440,13 @@ class SwapSet {
   runJsonBase(ps, profile) {
     const eth = ps.eth[profile];
     if (!eth || !eth.rpc) throw new Error("no settings for this profile");
+    // Remote Parano1d mode (an explicit opt-in): the two public https:// nodes; a remote setup that fails its rules makes no swap (never a quiet fall back to the local node)
+    const noid = programsettings.effectiveNoid(ps);
+    if (!noid) throw new Error("the remote Parano1d nodes are not set up correctly");
     return {
-      noid_rpc: ps.noid_rpc,
-      noid_rpc2: ps.noid_rpc2,
-      noid_rpc2_remote: ps.noid_rpc2_remote,
+      noid_rpc: noid.noid_rpc,
+      noid_rpc2: noid.noid_rpc2,
+      noid_rpc2_remote: noid.noid_rpc2_remote,
       eth_rpc: eth.rpc,
       eth_rpc2: eth.rpc2,
       eth_rpc2_remote: ps.eth_rpc2_remote && eth.rpc2 !== null,
@@ -1311,6 +1316,7 @@ class SwapSet {
     let wei = null;
     let tokenUnits = null;
     let ethToken = null;
+    let rawTokAmtField = "token_amount";
     if (isErc20) {
       wei = "0";
       const extraEth = str("eth_amount");
@@ -1320,6 +1326,7 @@ class SwapSet {
       }
       const amtField = rawTokAmt !== null && rawTokAmt !== "" ? "token_amount" : extraEth !== null && extraEth !== "" ? "eth_amount" : "token_amount";
       const amtStr = rawTokAmt !== null && rawTokAmt !== "" ? rawTokAmt : extraEth;
+      rawTokAmtField = amtField;
       const dec = assetSpec ? assetSpec.decimals : 6;
       const tokRe = dec > 6 ? ETH_DEC : TOKEN_DEC;
       if (amtStr === null || amtStr === "") {
@@ -1446,12 +1453,33 @@ class SwapSet {
       else if (minTipGwei !== null && decimalToInt(tip, 9) < minTipGwei * 10n ** 9n) errors.priority_fee_gwei = "at least " + minTipGwei + " gwei on " + profile;
       else if (decimalToInt(tip, 9) > decimalToInt(gas, 9)) errors.priority_fee_gwei = "the tip cannot be above the fee cap";
     }
+    // Remote Parano1d nodes (two public https:// nodes): no single-node switch, and the per-swap caps of noidremote.js across all assets/chains (the lower of the profile's and the remote cap; fails closed on unknown assets)
+    const remoteNoid = ps.noid_mode === "remote";
+    if (remoteNoid) {
+      if (raw.single_node_ok === true) errors.single_node_ok = "not with public Parano1d nodes: they are two nodes of their own, and no single-node switch exists in this mode";
+      if (micro !== null && !errors.noid_amount && BigInt(micro) > NR.capped(profSpec ? profSpec.max_noid_micro : 0n, "NOID", { decimals: 6 })) {
+        errors.noid_amount = `at most ${NR.REMOTE_CAPS.text.noid} while you use public Parano1d nodes (run your own Parano1d node for the full limit)`;
+      }
+      if (!isErc20 && wei !== null && !errors.eth_amount) {
+        const nativeCap = NR.capped(profSpec ? profSpec.max_eth_wei : 0n, ethAsset, { decimals: 18, profile });
+        if (BigInt(wei) > nativeCap) {
+          const capLabel = NR.capTextFor(ethAsset) || ethAsset;
+          errors.eth_amount = `at most ${capLabel} while you use public Parano1d nodes (run your own Parano1d node for the full limit)`;
+        }
+      }
+      if (isErc20 && tokenUnits !== null && !errors.token_amount && !errors.eth_amount) {
+        const tokCap = NR.capped(assetSpec ? assetSpec.maxBaseUnits : 0n, ethAsset, { decimals: assetSpec ? assetSpec.decimals : undefined, profile });
+        if (BigInt(tokenUnits) > tokCap) {
+          errors[rawTokAmtField] = `at most ${NR.REMOTE_CAPS.text.erc20} ${ethAsset} while you use public Parano1d nodes (run your own Parano1d node for the full limit)`;
+        }
+      }
+    }
     if (Object.keys(errors).length) return { ok: false, errors };
     let base;
     try {
       base = this.runJsonBase(ps, profile);
     } catch {
-      return { ok: false, errors: { profile: "no node settings for this profile: set them in the settings" } };
+      return { ok: false, errors: { profile: remoteNoid ? "the remote Parano1d nodes are not set up correctly: fix them in the settings" : "no node settings for this profile: set them in the settings" } };
     }
     const D = runsettings.DEFAULTS;
     const runFields = {
@@ -1472,7 +1500,7 @@ class SwapSet {
       bob_eth: role === "alice" ? bobEth : null,
       noid_payout: noidPayout,
       eth_payout: ethPayout,
-      single_node_ok: mainnet ? false : raw.single_node_ok === true,
+      single_node_ok: mainnet || remoteNoid ? false : raw.single_node_ok === true,
       gas_price_gwei: gas,
       priority_fee_gwei: tip,
       deploy_block: deployBlock,

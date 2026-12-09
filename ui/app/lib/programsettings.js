@@ -20,6 +20,7 @@ const { urlProblem, sameNodeUrl } = require("./runsettings");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
 const { decodePubkey, isOnEd25519Curve, isReservedSolanaPubkey } = require("./sol-invitation");
 const { PROGRAM_PROFILES: PROFILES, PROFILES: TEST_PROFILES } = require("./swapform");
+const NR = require("./noidremote");
 
 /** Canonical 32-byte Base58 non-zero non-reserved on-curve Ed25519 Solana payout address check (zero external deps). Returns error text or null. */
 function solAddressProblem(v) {
@@ -98,6 +99,12 @@ function defaults() {
     noid_rpc: "http://127.0.0.1:9601",
     noid_rpc2: null,
     noid_rpc2_remote: false,
+    // Parano1d source: "local" (the node of the Parano1d wallet app on this machine: the recommended default) or "remote" (an explicit opt-in: two independent public https:// nodes, no local sync;
+    // the strict rules are noidremote.js's). The remote addresses are kept while the mode is local and never asked then. `noid_remote_ack` is the person's tick of the disclosure.
+    noid_mode: "local",
+    noid_remote_rpc: null,
+    noid_remote_rpc2: null,
+    noid_remote_ack: false,
     eth: {
       sepolia: { rpc: "https://ethereum-sepolia-rpc.publicnode.com", rpc2: null },
       rehearsal: { rpc: "http://127.0.0.1:8545", rpc2: null },
@@ -210,7 +217,7 @@ function validate(o) {
     if (!(k in errs)) errs[k] = why;
   };
   if (!plain(o)) return { "": "the settings are not an object" };
-  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version"];
+  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "noid_mode", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version"];
   const optional = new Set(["sol_payout"]);
   for (const k of Object.keys(o)) if (!allowed.includes(k)) bad(k, "not a setting of this version");
   for (const k of allowed) if (!optional.has(k) && !Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
@@ -229,6 +236,19 @@ function validate(o) {
   if (typeof o.noid_rpc2_remote !== "boolean") bad("noid_rpc2_remote", "true or false");
   else if (o.noid_rpc2_remote && o.noid_rpc2 === null) bad("noid_rpc2_remote", "true only with a second node");
   if (typeof o.eth_rpc2_remote !== "boolean") bad("eth_rpc2_remote", "true or false");
+  // Remote Parano1d mode (explicit opt-in). The stored addresses must always be well formed (so a later switch cannot meet a bad one); the mode needs the whole set.
+  if (o.noid_mode !== "local" && o.noid_mode !== "remote") bad("noid_mode", "local or remote");
+  for (const k of ["noid_remote_rpc", "noid_remote_rpc2"]) {
+    if (o[k] === null) continue;
+    const why = NR.remoteUrlProblem(o[k]);
+    if (why) bad(k, why);
+  }
+  if (typeof o.noid_remote_ack !== "boolean") bad("noid_remote_ack", "true or false");
+  if (o.noid_mode === "remote") {
+    const pair = NR.pairProblem(o.noid_remote_rpc, o.noid_remote_rpc2);
+    if (pair) bad(pair.key === "first" ? "noid_remote_rpc" : "noid_remote_rpc2", pair.why);
+    if (o.noid_remote_ack !== true) bad("noid_remote_ack", "tick the notice: two public nodes see your IP address and your swap queries, and if they work together they can lie about the chain");
+  }
   if (!plain(o.eth)) bad("eth", "an object with sepolia, rehearsal and production");
   else {
     for (const k of Object.keys(o.eth)) if (!Object.prototype.hasOwnProperty.call(PROFILES, k)) bad(`eth.${k}`, "not a profile");
@@ -308,6 +328,11 @@ function parseValid(text) {
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "eth_payout_profile")) o.eth_payout_profile = null;
   // a settings.json written before v0.5.0 Track 3 has no `sol_payout`: null means not saved yet
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "sol_payout")) o.sol_payout = null;
+  // a settings.json written before remote Parano1d mode has none of its keys: it means the local node, as before
+  if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "noid_mode")) o.noid_mode = "local";
+  if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "noid_remote_rpc")) o.noid_remote_rpc = null;
+  if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "noid_remote_rpc2")) o.noid_remote_rpc2 = null;
+  if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "noid_remote_ack")) o.noid_remote_ack = false;
   if (plain(o) && plain(o.eth) && !Object.prototype.hasOwnProperty.call(o.eth, "production")) o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
   if (plain(o) && plain(o.eth)) {
     for (const prof of EXTRA_ETH_PROFILES) {
@@ -443,7 +468,7 @@ function redactUrl(u) {
 function view(s) {
   const eth = {};
   for (const p of Object.keys(s.eth)) eth[p] = { rpc: redactUrl(s.eth[p].rpc), rpc2: redactUrl(s.eth[p].rpc2) };
-  return { ...JSON.parse(JSON.stringify(s)), noid_rpc: redactUrl(s.noid_rpc), noid_rpc2: redactUrl(s.noid_rpc2), eth, alert_url: s.alert_url ? "set" : null };
+  return { ...JSON.parse(JSON.stringify(s)), noid_rpc: redactUrl(s.noid_rpc), noid_rpc2: redactUrl(s.noid_rpc2), noid_remote_rpc: redactUrl(s.noid_remote_rpc), noid_remote_rpc2: redactUrl(s.noid_remote_rpc2), eth, alert_url: s.alert_url ? "set" : null };
 }
 
 /**
@@ -475,7 +500,7 @@ function merge(stored, patch) {
         for (const f of Object.keys(p.eth[prof])) out.eth[prof][f] = f === "rpc" || f === "rpc2" ? keepUrl(out.eth[prof][f], p.eth[prof][f]) : p.eth[prof][f];
       }
     } else if (k === "board" && plain(p.board)) out.board = { ...out.board, ...p.board };
-    else if (k === "noid_rpc" || k === "noid_rpc2") out[k] = keepUrl(out[k], p[k]);
+    else if (k === "noid_rpc" || k === "noid_rpc2" || k === "noid_remote_rpc" || k === "noid_remote_rpc2") out[k] = keepUrl(out[k], p[k]);
     else if (k === "alert_url") out.alert_url = p.alert_url === "set" ? out.alert_url : p.alert_url;
     else if (k === "eth_payout_profile") continue; // set only with the address it belongs to (below, and by the swap that remembers it), never by the page
     else out[k] = p[k];
@@ -485,4 +510,15 @@ function merge(stored, patch) {
   return out;
 }
 
-module.exports = { PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, EXTRA_ETH_MAINNET_RPCS, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, solAddressProblem, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };
+/**
+ * The Parano1d node settings a NEW swap copies into its run.json. Local mode (the default, and any settings written before remote mode): `noid_rpc`, `noid_rpc2` and `noid_rpc2_remote`
+ * exactly as stored. Remote mode: the two public https:// nodes, declared remote (the single-node switch never applies; see swapset.validateForm). A remote setup that fails the pair
+ * rule yields null: the caller refuses, it never falls back to the local node (or to one remote node) behind the person's back.
+ */
+function effectiveNoid(s) {
+  if (!s || s.noid_mode !== "remote") return { noid_rpc: s.noid_rpc, noid_rpc2: s.noid_rpc2, noid_rpc2_remote: s.noid_rpc2_remote, remote: false };
+  if (NR.pairProblem(s.noid_remote_rpc, s.noid_remote_rpc2) || s.noid_remote_ack !== true) return null;
+  return { noid_rpc: s.noid_remote_rpc, noid_rpc2: s.noid_remote_rpc2, noid_rpc2_remote: true, remote: true };
+}
+
+module.exports = { effectiveNoid, REMOTE_NODES_NOTE: NR.REMOTE_NODES_NOTE, PRODUCTION_ETH_RPC, PRODUCTION_ETH_RPC2, EXTRA_ETH_MAINNET_RPCS, MAINNET_NODES_NOTE, FILE, ProgramSettingsError, solAddressProblem, defaults, validate, parseValid, strictParse, load, loadSafe, save, view, merge, redactUrl };
