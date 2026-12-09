@@ -1,0 +1,51 @@
+{
+  "stateDir": "/var/lib/no1d-maker/state",
+  "sessionsDir": "/var/lib/no1d-maker/sessions",
+  "quotesFile": "/var/lib/no1d-maker/quotes/quotes.json",
+  "vaultPath": "/var/lib/no1d-maker/vault/mm-vault.json",
+  "preset": "standard",
+  "pollMs": 5000,
+  "allowProduction": false,
+  "allowStaleReclaim": true,
+  "autoSweepEth": false,
+  "addresses": {
+    "makerNoid": "REPLACE_WITH_YOUR_NOID_PAYOUT_ADDRESS",
+    "quoteAddresses": {
+      "eth:sepolia": "REPLACE_WITH_YOUR_SEPOLIA_ETH_ADDRESS"
+    }
+  },
+  "limits": {
+    "maxSwapNoidMicro": "10000000",
+    "maxSwapQuoteUnitsByAsset": { "ETH": "50000000000000000" },
+    "maxHourlyNoidOutflowMicro": "20000000",
+    "maxDailyNoidOutflowMicro": "50000000",
+    "maxHourlyQuoteOutflowByAsset": { "ETH": "100000000000000000" },
+    "maxDailyQuoteOutflowByAsset": { "ETH": "250000000000000000" },
+    "maxConcurrentSwaps": 2,
+    "maxConsecutiveErrors": 3
+  },
+  "takerGuardConfig": {
+    "maxInFlight": 1,
+    "maxTakers": 1000
+  },
+  "buyCapConfig": {
+    "maxSingleBuyNoidMicro": "10000000",
+    "maxDailyBuyNoidMicro": "30000000",
+    "windowS": 86400
+  },
+  "cli": {
+    "swapCliBin": "/usr/local/bin/swap-cli",
+    "transport": "curl",
+    "curlPath": "/usr/bin/curl",
+    "rpcTimeoutS": 20,
+    "noidRpc": "https://noid-rpc-a.example.invalid",
+    "noidRpc2": "https://noid-rpc-b.example.invalid",
+    "ethRpc": "https://sepolia-rpc-a.example.invalid",
+    "ethRpc2": "https://sepolia-rpc-b.example.invalid",
+    "requireDualNode": true,
+    "passphraseEnvName": "SWAP_PASSPHRASE",
+    "ethKeyFile": "/etc/no1d-maker/eth.key",
+    "ethMaxFeeGwei": "50",
+    "ethPriorityFeeGwei": "2"
+  }
+}

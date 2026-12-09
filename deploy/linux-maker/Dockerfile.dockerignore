@@ -1,0 +1,47 @@
+# Allowlist for `docker build -f deploy/linux-maker/Dockerfile .` (BuildKit reads this file next to the Dockerfile).
+# Everything is excluded first; only the sources the maker image needs are let back in; secret-looking files are
+# excluded again at the end, so a stray key, swap file or passphrase can never end up in a layer.
+**
+
+# swap-cli and its path dependencies
+!swap-cli/Cargo.toml
+!swap-cli/Cargo.lock
+!swap-cli/src
+!parano1d/harness/Cargo.toml
+!parano1d/harness/src
+!parano1d/contracts
+!vendor/parano1d
+!sol/htlc/Cargo.toml
+!sol/htlc/src
+!sol/poseidon2b/Cargo.toml
+!sol/poseidon2b/src
+!equiv/portable/Cargo.toml
+!equiv/portable/src
+
+# maker-executor-cli.js and the scripts it runs
+!ui/app/lib
+!ui/app/vendor
+!eth/scripts
+!eth/package.json
+!eth/package-lock.json
+!eth/hardhat.config.js
+!eth/contracts
+!sol/scripts
+!sol/src
+
+# Never, whatever the allowlist above matched
+**/.git
+**/target
+**/node_modules
+**/keys
+**/*.key
+**/*.wif
+**/*.enc.json
+**/*.swap.json*
+**/*.receipt
+**/*.log
+**/.env
+**/.env.*
+**/passphrase*
+**/env.local.sh
+**/.DS_Store

@@ -1,0 +1,68 @@
+[Unit]
+Description=No1d Swap self-custodial maker executor (dry-run until --live is added)
+After=network-online.target
+Wants=network-online.target
+# The config is a 0600 file owned by the service user; fail the start loudly (not silently skip) when it is missing.
+AssertFileNotEmpty=/etc/no1d-maker/maker-config.json
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=no1d-maker
+Group=no1d-maker
+UMask=0077
+
+# Secrets: SWAP_PASSPHRASE and NO1D_MAKER_NOSTR_SECRET_FILE live in this root-owned 0600 file.
+# No "-" prefix on purpose: a missing file must fail the start, not run without secrets.
+EnvironmentFile=/etc/no1d-maker/maker.env
+Environment=NODE_ENV=production
+
+WorkingDirectory=/var/lib/no1d-maker
+StateDirectory=no1d-maker
+StateDirectoryMode=0700
+
+# DRY-RUN by default. Go live only after the soak, with a drop-in that repeats ExecStart= with --live appended
+# (see docs/maker-linux.md): `systemctl edit no1d-maker`.
+ExecStart=/usr/bin/node /opt/no1d-maker/ui/app/lib/maker-executor-cli.js --config /etc/no1d-maker/maker-config.json
+
+# Non-zero exit (halt, bad config, crash) restarts after 10 s, at most 5 times per 10 minutes. SIGTERM makes the
+# executor finish its cycle, (live) withdraw its quotes and release the lock; 60 s is its budget before SIGKILL.
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+# Sandbox
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/no1d-maker
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# Deliberately NOT set: ProcSubset=pid. It hides /proc/sys/kernel/random/boot_id, which the executor reads to tell a
+# reboot from a live lock holder under allowStaleReclaim (readLinuxBootId).
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# Deliberately NOT set: MemoryDenyWriteExecute=yes (Node's JIT needs writable+executable pages).
+# No core dumps: a core file would contain key material.
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

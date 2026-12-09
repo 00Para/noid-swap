@@ -1,0 +1,80 @@
+[Unit]
+Description=No1d Swap maker quote producer (writes the quotes file the executor reads; simulated until --live is added)
+After=network-online.target
+Wants=network-online.target
+# Ordering only: the executor tolerates a missing quotes file, so it is not bound to this unit.
+Before=no1d-maker.service
+# The maker config is public-key material but is still kept service-user-only; fail the start loudly when it is missing.
+AssertFileNotEmpty=/etc/no1d-maker/quoter.json
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=no1d-maker
+Group=no1d-maker
+UMask=0077
+
+# URLs (a price-feed URL may carry an API key) live in this root-owned 0600 file and are expanded by systemd as
+# ${NO1D_...}; none is written into the unit. No "-" prefix on purpose: a missing file must fail the start.
+EnvironmentFile=/etc/no1d-maker/quoter.env
+
+WorkingDirectory=/var/lib/no1d-maker
+StateDirectory=no1d-maker
+StateDirectoryMode=0700
+
+# Quote producer, SIMULATED quotes by default (the executor accepts them only in dry-run). To go live, together with the
+# executor's --live and after the Sepolia soak, set in quoter.env (see docs/maker-linux.md):
+#   NO1D_QUOTER_EXTRA_ARGS=--live --i-understand-live-maker
+# ($NO1D_QUOTER_EXTRA_ARGS is deliberately the unbraced form: systemd splits it into words, and an unset variable expands to nothing.)
+# Create /etc/no1d-maker/quoter.json first with `swap-cli maker init`; --write persists the budget state.
+ExecStart=/usr/local/bin/swap-cli maker run \
+    --config /etc/no1d-maker/quoter.json \
+    --state /var/lib/no1d-maker/quoter-state.json \
+    --write \
+    --quotes-out /var/lib/no1d-maker/quotes/quotes.json \
+    --price-url ${NO1D_PRICE_URL} \
+    --noid-rpc ${NO1D_NOID_RPC} --noid-rpc-2 ${NO1D_NOID_RPC_2} \
+    --eth-rpc ${NO1D_ETH_RPC} --eth-rpc-2 ${NO1D_ETH_RPC_2} \
+    --transport curl --curl-path /usr/bin/curl \
+    --interval-secs 30 \
+    $NO1D_QUOTER_EXTRA_ARGS
+
+# A crash restarts it after 10 s. A CLEAN exit does NOT: `swap-cli maker run` exits 0 on purpose when the kill-switch file
+# appears or after max_consecutive_errors, having written a halted snapshot (the executor then withdraws its quotes).
+# That is a stop for an operator to look at, not to paper over with Restart=always.
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+# Sandbox
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/no1d-maker
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# A Rust binary plus curl needs no writable+executable pages (unlike the Node executor).
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
