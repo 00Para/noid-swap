@@ -36,8 +36,8 @@ use super::config::{
     validate_btc_address, validate_btc_pubkey, MakerAsset, MakerChain, MakerConfig, MakerMode,
 };
 use super::daemon::{
-    format_active_swap_checks, ChainHealth, LiveAuthorization, MakerEngine, MakerTickInputs,
-    MakerTickReport,
+    format_active_swap_checks, inspect_shard_pool, ChainHealth, LiveAuthorization, MakerEngine,
+    MakerTickInputs, MakerTickReport,
 };
 use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed, QuoteLevel};
 use super::state::MakerState;
@@ -751,7 +751,20 @@ fn cmd_check(args: &[String]) -> Res<()> {
         .map(|m| format!("{}/{}", m.chain, m.asset))
         .collect();
 
-    print_json(&json!({
+    let shard_pool = if !config.mm_vault_shards.is_empty() {
+        let pool = inspect_shard_pool(&config.mm_vault_shards, config.mm_vault.start_height);
+        if !pool.is_valid() {
+            return Err(format!(
+                "mm_vault_shards validation failed: {}",
+                pool.errors.join("; ")
+            ));
+        }
+        Some(pool)
+    } else {
+        None
+    };
+
+    let mut out = json!({
         "ok": true,
         "config_path": cfg_path.display().to_string(),
         "mode": config.mode.as_str(),
@@ -760,7 +773,11 @@ fn cmd_check(args: &[String]) -> Res<()> {
         "kill_switch_active": config.kill_switch_file_present(),
         "mm_vault_root_address": compiled.root_address().to_bech32(),
         "mm_vault_rpc_definition": compiled.rpc_definition_json(),
-    }))
+    });
+    if let (Some(obj), Some(pool)) = (out.as_object_mut(), shard_pool) {
+        obj.insert("mm_vault_shard_pool".into(), json!(pool));
+    }
+    print_json(&out)
 }
 
 // ---------------------------------------------------------------- maker preflight
@@ -1001,6 +1018,19 @@ fn cmd_preflight(args: &[String]) -> Res<()> {
         }
     }
 
+    let shard_pool = if !config.mm_vault_shards.is_empty() {
+        let pool = inspect_shard_pool(
+            &config.mm_vault_shards,
+            noid_tip_opt.unwrap_or(config.mm_vault.start_height),
+        );
+        if !pool.is_valid() {
+            preflight_issues.extend(pool.errors.clone());
+        }
+        Some(pool)
+    } else {
+        None
+    };
+
     if !preflight_issues.is_empty() {
         return Err(scrub_sensitive_urls(
             &format!("maker preflight failed: {}", preflight_issues.join("; ")),
@@ -1028,6 +1058,9 @@ fn cmd_preflight(args: &[String]) -> Res<()> {
     if let Some(obj) = out.as_object_mut() {
         if let Some(tip) = noid_tip_opt {
             obj.insert("noid_tip".into(), json!(tip));
+        }
+        if let Some(pool) = shard_pool {
+            obj.insert("mm_vault_shard_pool".into(), json!(pool));
         }
         if let Some(pk) = &config.btc_pubkey {
             obj.insert("btc_pubkey".into(), json!(pk));
@@ -2439,6 +2472,13 @@ fn cmd_status(args: &[String]) -> Res<()> {
             }
             if let Some(addr) = &config.btc_address {
                 obj.insert("btc_address".into(), json!(addr));
+            }
+            if !config.mm_vault_shards.is_empty() {
+                let pool = inspect_shard_pool(
+                    &config.mm_vault_shards,
+                    state.vault_state.last_noid_tip,
+                );
+                obj.insert("mm_vault_shard_pool".into(), json!(pool));
             }
         }
     }

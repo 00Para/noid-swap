@@ -29,10 +29,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::engine::MAX_NOID_TIP_LAG_S;
 use crate::params::TRIAL_START_HEIGHT;
 use crate::watch::{JsonRpc, RpcError};
 
-use super::normalize_fixed_hex;
+use super::{normalize_fixed_hex, system_now_unix};
+
+/// Maximum permitted future timestamp skew for a tip block header (seconds, 2 hours).
+pub const MAX_PREFLIGHT_FUTURE_TIP_SKEW_SECS: u64 = 7_200;
 
 /// Expected Parano1d contract ABI version (`vendor/parano1d/docs/contracts/api.md`).
 pub const EXPECTED_CONTRACT_ABI: u16 = 3;
@@ -185,6 +189,15 @@ impl Default for PreflightOptions {
     }
 }
 
+#[derive(Deserialize)]
+struct TipBlockHeaderWire {
+    timestamp: u64,
+    #[serde(default)]
+    height: Option<u64>,
+    #[serde(default)]
+    hash: Option<String>,
+}
+
 /// Result of [`evaluate_preflight`]. `ok == true` if and only if `reasons` is empty.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
@@ -196,6 +209,8 @@ pub struct PreflightReport {
     pub peer_count: u64,
     pub node_status: NodeStatusInfo,
     pub chain_info: ChainInfoSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_header_timestamp: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_occupancy: Option<StateOccupancyInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,12 +251,27 @@ fn call_optional_telemetry<T: DeserializeOwned>(
 /// Fails closed (`ok = false` with plain-English `reasons`) on any missing capability, ABI
 /// mismatch, protocol geometry inconsistency, pre-v2.1 maturity height (unless `allow_pre_v2_1`),
 /// testnet or isolated-mining node, inactive contract activation height, insufficient connected or
-/// dispatchable peers / unhealthy P2P (unless `allow_zero_peers`), unsynced node status, or
-/// inconsistent chain info. Missing required RPC methods (`paranoid_getNodeStatus`,
-/// `paranoid_getChainInfo`, etc.), malformed JSON, or transport failures return `Err(RpcError)`.
+/// dispatchable peers / unhealthy P2P (unless `allow_zero_peers`), unsynced node status, stale tip
+/// block header timestamp (whenever `paranoid_getBlockHeader` is available), or inconsistent chain
+/// info. Missing required RPC methods (`paranoid_getNodeStatus`, `paranoid_getChainInfo`, etc.),
+/// malformed JSON, or transport failures return `Err(RpcError)`.
 pub fn evaluate_preflight(
     rpc: &dyn JsonRpc,
     opts: &PreflightOptions,
+) -> Result<PreflightReport, RpcError> {
+    evaluate_preflight_with_freshness(rpc, opts, false, None)
+}
+
+/// Evaluate Parano1d contract protocol readiness, node health, and tip block header timestamp
+/// freshness (`paranoid_getBlockHeader(chain_info.height)`).
+///
+/// When `require_fresh_tip == true`, a missing/null `paranoid_getBlockHeader` response also fails
+/// closed (`ok = false`), preventing a frozen or eclipsed node from bypassing F5 freshness checks.
+pub fn evaluate_preflight_with_freshness(
+    rpc: &dyn JsonRpc,
+    opts: &PreflightOptions,
+    require_fresh_tip: bool,
+    now_unix: Option<u64>,
 ) -> Result<PreflightReport, RpcError> {
     // All four core methods are REQUIRED — fail closed on -32601, Fixture, Transport, or Decode.
     let protocol: ContractProtocolInfo = decode(
@@ -432,8 +462,77 @@ pub fn evaluate_preflight(
         ));
     }
 
-    if let Err(e) = normalize_fixed_hex("chain_info.best_hash", &chain_info.best_hash, 32) {
-        reasons.push(format!("invalid chain_info.best_hash: {e}"));
+    let norm_best_hash = match normalize_fixed_hex("chain_info.best_hash", &chain_info.best_hash, 32)
+    {
+        Ok(h) => Some(h),
+        Err(e) => {
+            reasons.push(format!("invalid chain_info.best_hash: {e}"));
+            None
+        }
+    };
+
+    // 5. Tip block header timestamp freshness (F5 / C-8): query `paranoid_getBlockHeader(chain_info.height)`.
+    let mut tip_header_timestamp: Option<u64> = None;
+    match rpc.call("paranoid_getBlockHeader", json!([chain_info.height])) {
+        Ok(v) if v.is_null() => {
+            if require_fresh_tip {
+                reasons.push(format!(
+                    "paranoid_getBlockHeader({}) returned null; cannot verify tip block timestamp freshness (F5)",
+                    chain_info.height
+                ));
+            }
+        }
+        Ok(v) => {
+            let hdr: TipBlockHeaderWire = decode("paranoid_getBlockHeader", v)?;
+            if let Some(h) = hdr.height {
+                if h != chain_info.height {
+                    reasons.push(format!(
+                        "paranoid_getBlockHeader({}) returned mismatched height {h}",
+                        chain_info.height
+                    ));
+                }
+            }
+            if let (Some(raw_hash), Some(best_hash)) = (hdr.hash.as_deref(), norm_best_hash.as_deref()) {
+                match normalize_fixed_hex("tip_header.hash", raw_hash, 32) {
+                    Ok(hdr_hash) if hdr_hash != best_hash => {
+                        reasons.push(format!(
+                            "paranoid_getBlockHeader({}) hash {hdr_hash} does not match chain_info.best_hash {best_hash}",
+                            chain_info.height
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => reasons.push(format!("invalid tip header hash: {e}")),
+                }
+            }
+            tip_header_timestamp = Some(hdr.timestamp);
+            let now = now_unix.unwrap_or_else(system_now_unix);
+            let lag = now.saturating_sub(hdr.timestamp);
+            if hdr.timestamp == 0 {
+                reasons.push(
+                    "tip block header timestamp is 0; node clock/header freshness invalid (F5)"
+                        .to_string(),
+                );
+            } else if lag > MAX_NOID_TIP_LAG_S {
+                reasons.push(format!(
+                    "tip block header timestamp {} trails wall clock {} by {lag} s (limit {MAX_NOID_TIP_LAG_S} s): node lags (F5)",
+                    hdr.timestamp, now
+                ));
+            } else if hdr.timestamp > now.saturating_add(MAX_PREFLIGHT_FUTURE_TIP_SKEW_SECS) {
+                reasons.push(format!(
+                    "tip block header timestamp {} is more than {MAX_PREFLIGHT_FUTURE_TIP_SKEW_SECS} s ahead of wall clock {} (F5)",
+                    hdr.timestamp, now
+                ));
+            }
+        }
+        Err(e) if is_optional_telemetry_absent(&e) => {
+            if require_fresh_tip {
+                reasons.push(
+                    "paranoid_getBlockHeader unavailable; cannot verify tip block timestamp freshness (F5)"
+                        .to_string(),
+                );
+            }
+        }
+        Err(e) => return Err(e),
     }
 
     let mut state_occupancy = None;
@@ -501,6 +600,7 @@ pub fn evaluate_preflight(
         peer_count,
         node_status,
         chain_info,
+        tip_header_timestamp,
         state_occupancy,
         fee_telemetry,
         mempool_telemetry,

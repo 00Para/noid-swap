@@ -890,6 +890,10 @@ pub fn build_continuing_noop(
 
 /// Construct and generate a real `noid_gkr` authorization proof (selecting V3/V4 via
 /// [`auth_version_at`]) for a continuing spend call authorized by the hot `spending_key`.
+///
+/// Accepts `&mut [u8; 32]` and wipes the caller's secret buffer in place via volatile writes
+/// before proving (and scrubs the internal copy on drop) so no unzeroized copy remains on the
+/// caller's stack.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_continuing_spend(
     opening: &ObjectOpening,
@@ -901,10 +905,10 @@ pub fn prove_continuing_spend(
     fee: u64,
     epoch_anchor: [u8; 32],
     height: u64,
-    mut spending_secret: [u8; 32],
+    spending_secret: &mut [u8; 32],
     next_creation_id: u64,
 ) -> Result<ProvenContinuingSpend, MmVaultCallError> {
-    let secret = WipedSecret::take(&mut spending_secret);
+    let secret = WipedSecret::take(spending_secret);
     let (page, successor, checked) = build_continuing_spend_checked(
         opening,
         input,
@@ -983,6 +987,10 @@ pub fn build_recovery_close(
 /// Construct and generate a real `noid_gkr` authorization proof (selecting V3/V4 via
 /// [`auth_version_at`]) for a terminal recovery close authorized by the cold `recovery_key`
 /// at `height >= recover_at`.
+///
+/// Accepts `&mut [u8; 32]` and wipes the caller's secret buffer in place via volatile writes
+/// before proving (and scrubs the internal copy on drop) so no unzeroized copy remains on the
+/// caller's stack.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_recovery_close(
     opening: &ObjectOpening,
@@ -991,9 +999,9 @@ pub fn prove_recovery_close(
     fee: u64,
     epoch_anchor: [u8; 32],
     height: u64,
-    mut recovery_secret: [u8; 32],
+    recovery_secret: &mut [u8; 32],
 ) -> Result<ProvenRecoveryClose, MmVaultCallError> {
-    let secret = WipedSecret::take(&mut recovery_secret);
+    let secret = WipedSecret::take(recovery_secret);
     let (page, checked) =
         build_recovery_close_checked(opening, input, output_slot, fee, epoch_anchor, height)?;
     let version = auth_version_at(height);

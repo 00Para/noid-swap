@@ -36,11 +36,27 @@ use zeroize::Zeroizing;
 ))]
 pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x0100;
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub(crate) const UNIX_O_NONBLOCK: i32 = 0x0004;
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
 pub(crate) const UNIX_O_NOFOLLOW: i32 = 0o400000;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
+pub(crate) const UNIX_O_NONBLOCK: i32 = 0o4000;
 
 #[cfg(all(
     unix,
@@ -58,6 +74,32 @@ pub(crate) const UNIX_O_NOFOLLOW: i32 = 0o100000;
     ))
 ))]
 pub(crate) const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        )
+    ))
+))]
+pub(crate) const UNIX_O_NONBLOCK: i32 = 0;
+
+#[cfg(unix)]
+pub(crate) fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` has no preconditions, never fails, and returns `uid_t` (`u32`).
+    unsafe { geteuid() }
+}
 
 /// Current Unix timestamp in seconds.
 pub(crate) fn system_now_unix() -> u64 {
@@ -194,17 +236,41 @@ pub(crate) fn normalize_bounded_hex(
     Ok(stripped.to_ascii_lowercase())
 }
 
-fn open_regular_file_checked(
+fn open_regular_file_checked_io(
     path: &Path,
     require_secret_0600: bool,
-) -> Result<(std::fs::File, std::fs::Metadata), String> {
-    let lmeta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-        return Err(format!(
-            "{}: refusing symlink or non-regular file",
-            path.display()
-        ));
+) -> Result<Option<(std::fs::File, std::fs::Metadata)>, String> {
+    #[cfg(unix)]
+    let fallback_lmeta = if UNIX_O_NOFOLLOW == 0 {
+        let lmeta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(format!(
+                "{}: refusing symlink or non-regular file",
+                path.display()
+            ));
+        }
+        Some(lmeta)
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
+    {
+        let lmeta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(format!(
+                "{}: refusing symlink or non-regular file",
+                path.display()
+            ));
+        }
     }
 
     let mut opts = std::fs::OpenOptions::new();
@@ -212,11 +278,23 @@ fn open_regular_file_checked(
     #[cfg(unix)]
     if UNIX_O_NOFOLLOW != 0 {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(UNIX_O_NOFOLLOW);
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            if std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+            {
+                return Err(format!(
+                    "{}: refusing symlink or non-regular file",
+                    path.display()
+                ));
+            }
+            return Err(format!("{}: {e}", path.display()));
+        }
+    };
     let fmeta = file
         .metadata()
         .map_err(|e| format!("{}: stat opened file: {e}", path.display()))?;
@@ -229,11 +307,13 @@ fn open_regular_file_checked(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(format!(
-                "{}: file changed concurrently while opening (refusing TOCTOU race)",
-                path.display()
-            ));
+        if let Some(lmeta) = fallback_lmeta {
+            if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                return Err(format!(
+                    "{}: file changed concurrently while opening (refusing TOCTOU race)",
+                    path.display()
+                ));
+            }
         }
         if require_secret_0600 {
             if fmeta.nlink() != 1 {
@@ -241,6 +321,14 @@ fn open_regular_file_checked(
                     "{}: refusing hardlinked secret file (nlink={}, expected 1)",
                     path.display(),
                     fmeta.nlink()
+                ));
+            }
+            let euid = current_euid();
+            if fmeta.uid() != euid {
+                return Err(format!(
+                    "{}: secret file owner uid {} does not match current euid {euid}",
+                    path.display(),
+                    fmeta.uid()
                 ));
             }
             let mode = fmeta.permissions().mode() & 0o777;
@@ -256,41 +344,25 @@ fn open_regular_file_checked(
     #[cfg(not(unix))]
     let _ = require_secret_0600;
 
-    Ok((file, fmeta))
+    Ok(Some((file, fmeta)))
 }
 
-/// Read a regular (non-symlink, non-FIFO, non-directory) file into memory with a strict upper bound.
-/// Buffers are zeroized automatically if an oversize or read error occurs.
-pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let (file, fmeta) = open_regular_file_checked(path, false)?;
-    if fmeta.len() > max_bytes as u64 {
-        return Err(format!(
-            "{}: file size {} bytes exceeds limit of {max_bytes} bytes",
-            path.display(),
-            fmeta.len()
-        ));
-    }
-    let mut buf = Zeroizing::new(Vec::new());
-    let cap = (max_bytes as u64).saturating_add(1);
-    file.take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if buf.len() > max_bytes {
-        return Err(format!(
-            "{}: file exceeds limit of {max_bytes} bytes",
-            path.display()
-        ));
-    }
-    Ok(std::mem::take(&mut *buf))
-}
-
-/// Read a secret file (`0600` or stricter, `nlink == 1`, non-symlink regular file) with a strict
-/// upper bound into a `Zeroizing<Vec<u8>>` buffer (automatically wiped on drop or oversize error).
-pub(crate) fn read_secret_file_0600(
+fn open_regular_file_checked(
     path: &Path,
+    require_secret_0600: bool,
+) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    match open_regular_file_checked_io(path, require_secret_0600)? {
+        Some(found) => Ok(found),
+        None => Err(format!("{}: file not found", path.display())),
+    }
+}
+
+fn read_checked_file_bounded(
+    path: &Path,
+    file: std::fs::File,
+    fmeta: std::fs::Metadata,
     max_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let (file, fmeta) = open_regular_file_checked(path, true)?;
     if fmeta.len() > max_bytes as u64 {
         return Err(format!(
             "{}: file size {} bytes exceeds limit of {max_bytes} bytes",
@@ -310,6 +382,36 @@ pub(crate) fn read_secret_file_0600(
         ));
     }
     Ok(buf)
+}
+
+/// Read a regular (non-symlink, non-FIFO, non-directory) file into memory with a strict upper bound.
+/// Buffers are zeroized automatically if an oversize or read error occurs.
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let (file, fmeta) = open_regular_file_checked(path, false)?;
+    let mut buf = read_checked_file_bounded(path, file, fmeta, max_bytes)?;
+    Ok(std::mem::take(&mut *buf))
+}
+
+/// Read a secret file (`0600` or stricter, `uid == geteuid()`, `nlink == 1`, non-symlink regular
+/// file) with a strict upper bound into a `Zeroizing<Vec<u8>>` buffer (automatically wiped on drop
+/// or oversize error).
+pub(crate) fn read_secret_file_0600(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (file, fmeta) = open_regular_file_checked(path, true)?;
+    read_checked_file_bounded(path, file, fmeta, max_bytes)
+}
+
+/// Like [`read_secret_file_0600`], returning `Ok(None)` when `path` does not exist.
+pub(crate) fn read_secret_file_0600_if_exists(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    match open_regular_file_checked_io(path, true)? {
+        Some((file, fmeta)) => read_checked_file_bounded(path, file, fmeta, max_bytes).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Create a directory (and parents if needed) with mode `0o700` on Unix, rejecting symlinks,

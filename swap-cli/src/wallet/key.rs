@@ -65,6 +65,8 @@ pub struct WalletFile {
 }
 
 pub const WALLET_FILE_VERSION: u32 = 1;
+/// Maximum permitted standalone wallet file size (64 KiB).
+pub const MAX_WALLET_FILE_BYTES: usize = 64 * 1024;
 /// The label of a standalone wallet file (not the swap file's wallet label: the blobs are not interchangeable).
 const WALLET_FILE_LABEL: &[u8] = b"noid-swap/wallet-file/v1";
 
@@ -111,7 +113,8 @@ impl WalletFile {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, WalletError> {
-        let bytes = std::fs::read(path).map_err(|e| WalletError::Refused(format!("{}: {e}", path.display())))?;
+        let bytes = crate::parano1d_ext::read_secret_file_0600(path, MAX_WALLET_FILE_BYTES)
+            .map_err(WalletError::Refused)?;
         serde_json::from_slice(&bytes).map_err(|e| WalletError::Refused(format!("{}: not a wallet file: {e}", path.display())))
     }
 }

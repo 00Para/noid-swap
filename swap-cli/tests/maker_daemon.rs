@@ -106,6 +106,7 @@ fn sample_config(chain: MakerChain, asset: MakerAsset) -> MakerConfig {
         max_consecutive_errors: 5,
         btc_pubkey: None,
         btc_address: None,
+        mm_vault_shards: Vec::new(),
     };
     cfg.validate().expect("sample_config valid");
     cfg
@@ -208,7 +209,13 @@ fn write_noid_fixture_with_headers(
             "result": {
                 "height": h,
                 "hash": hash,
-                "timestamp": NOW_UNIX - 10
+                // The preflight judges the tip header against the REAL wall clock (not `--now`), so the fixture's header time
+                // is the real clock too; a hard-coded date would age out of the freshness window and fail every later run.
+                "timestamp": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(NOW_UNIX)
+                    .saturating_sub(10)
             }
         }));
     }

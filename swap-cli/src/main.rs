@@ -180,6 +180,7 @@ const USAGE: &str = "usage:
   swap-cli proof-pool status|add|pop-check|prune [...]                     (encrypted pre-proved equivalence proof pool with T9 anti-reuse; run with -h for flags)
   swap-cli noid-mempool-diag [...]                                         (secondary non-authoritative contract mempool propagation diagnostic; run with -h for flags)
   swap-cli maker init|check|preflight|tick|run|status|halt [...]           (headless automated market maker daemon; dry-run by default; run with -h for flags)
+  swap-cli mm-vault create|fund|sync|status|fund-htlc|recover [...]        (capped period_budget_wallet MM vault lifecycle; run with -h for flags)
   swap-cli btc gates|new-alice|new-bob|verify-equiv|btckey|secret|intent|tick|claim [...] (Bitcoin <-> NOID swaps; run with -h for flags)
   --transport tcp   built-in http:// client (default; no TLS)
   --transport curl  spawn curl (default /mnt/c/Windows/System32/curl.exe in WSL, else `curl`); also https://
@@ -215,6 +216,12 @@ const BOOL_FLAGS: &[&str] = &[
     "allow-plain-http",
     "i-checked-the-wallet",
     "allow-unchecked-bundle",
+    "allow-low-occupancy-fee",
+    "allow-hot-htlc-refund",
+    "allow-zero-peers",
+    "allow-testnet",
+    "allow-pre-v2-1",
+    "retry-pending",
     "noid-rpc2-is-remote",
     "eth-rpc2-is-remote",
     "sol-rpc2-is-remote",
@@ -245,6 +252,9 @@ fn run(args: &[String]) -> Res<()> {
     if cmd == "maker" {
         return swap_cli::maker::cli::run_maker_cmd(&args[1..]);
     }
+    if cmd == "mm-vault" {
+        return swap_cli::mm_vault_cli::run_mm_vault_cmd(&args[1..]);
+    }
     if cmd == "btc" {
         return swap_cli::btc_cli::run(&args[1..]);
     }
@@ -274,10 +284,16 @@ const KNOWN_FLAGS: &[&str] = &[
     "accept-producer-concentration",
     "acknowledge-producer-share",
     "alice",
+    "alice-bundle",
     "alice-noid",
     "alice-receiver",
+    "allow-hot-htlc-refund",
+    "allow-low-occupancy-fee",
     "allow-plain-http",
+    "allow-pre-v2-1",
+    "allow-testnet",
     "allow-unchecked-bundle",
+    "allow-zero-peers",
     "amount",
     "amount-micronoid",
     "apply",
@@ -285,6 +301,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "bob",
     "bob-noid",
     "bob-sender",
+    "budget-micronoid",
     "bundle",
     "call-height",
     "cancel",
@@ -319,6 +336,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "eth-sender",
     "eth-token",
     "expect",
+    "expected-claim-fee-micronoid",
     "fast-kdf",
     "fee",
     "fee-estimate",
@@ -338,6 +356,10 @@ const KNOWN_FLAGS: &[&str] = &[
     "key-stdin",
     "kind",
     "lock-id",
+    "lock-timeout-secs",
+    "max-fee-micronoid",
+    "max-payout-micronoid",
+    "min-retained-micronoid",
     "noid",
     "noid-fixture",
     "noid-rpc",
@@ -350,7 +372,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "passphrase-env",
     "passphrase-file",
     "payout",
+    "payout-recipient",
     "pending-tx",
+    "period-blocks",
     "pinned-image-id",
     "profile",
     "program-id",
@@ -360,7 +384,11 @@ const KNOWN_FLAGS: &[&str] = &[
     "record",
     "record-eth",
     "record-noid",
+    "recover-at",
+    "recovery-key",
+    "recovery-wallet",
     "registry",
+    "retry-pending",
     "reveal-tx",
     "role",
     "rpc-timeout",
@@ -378,6 +406,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "sol-rpc",
     "sol-rpc-2",
     "sol-rpc2-is-remote",
+    "spending-key",
+    "spending-wallet",
+    "start-height",
     "stdout",
     "submit",
     "submit-rpc",
@@ -387,6 +418,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "to",
     "transport",
     "variant",
+    "vault",
+    "vault-id",
     "vault-pda",
     "wallet",
     "write",

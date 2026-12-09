@@ -491,6 +491,7 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
         ),
         Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
     ));
+    let mut hot_err_buf = c.hot_secret;
     assert!(matches!(
         prove_continuing_spend(
             &raw_allowance,
@@ -502,11 +503,12 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
             CALL_FEE,
             EPOCH_ANCHOR,
             START_HEIGHT,
-            c.hot_secret,
+            &mut hot_err_buf,
             11,
         ),
         Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
     ));
+    assert_eq!(hot_err_buf, [0u8; 32], "spending secret must be wiped in place even on error");
     assert!(matches!(
         build_recovery_close(
             &raw_allowance,
@@ -518,6 +520,7 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
         ),
         Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
     ));
+    let mut cold_err_buf = c.cold_secret;
     assert!(matches!(
         prove_recovery_close(
             &raw_allowance,
@@ -526,12 +529,14 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
             MIN_CLOSE_FEE,
             EPOCH_ANCHOR,
             RECOVER_AT,
-            c.cold_secret,
+            &mut cold_err_buf,
         ),
         Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
     ));
+    assert_eq!(cold_err_buf, [0u8; 32], "recovery secret must be wiped in place even on error");
 
     // Also test verify_mm_vault_call rejects non-vault opening even with a valid proof on raw_allowance!
+    let mut hot_ok_buf = c.hot_secret;
     let valid_spend = prove_continuing_spend(
         opening,
         coin,
@@ -542,10 +547,11 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
         CALL_FEE,
         EPOCH_ANCHOR,
         START_HEIGHT,
-        c.hot_secret,
+        &mut hot_ok_buf,
         11,
     )
     .unwrap();
+    assert_eq!(hot_ok_buf, [0u8; 32], "spending secret must be wiped in place on success");
     assert!(matches!(
         verify_mm_vault_call(&valid_spend.page, &raw_allowance, START_HEIGHT, &valid_spend.bundle),
         Err(MmVaultCallError::Guard(MmVaultGuardError::OpeningError(_)))
@@ -645,6 +651,7 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
         ..c.flexible_params()
     })
     .unwrap();
+    let mut v3_hot = c.hot_secret;
     let v3_spend = prove_continuing_spend(
         pre_vault.opening(),
         coin,
@@ -655,10 +662,11 @@ fn builders_provers_and_verifiers_enforce_opening_guard_zero_payout_zero_sweep_a
         CALL_FEE,
         EPOCH_ANCHOR,
         pre_v21_height,
-        c.hot_secret,
+        &mut v3_hot,
         11,
     )
     .expect("pre-v2.1 height proves with V3");
+    assert_eq!(v3_hot, [0u8; 32]);
     verify_mm_vault_call(
         &v3_spend.page,
         pre_vault.opening(),
@@ -808,6 +816,7 @@ fn hot_spend_before_start_height_is_rejected() {
 
     // Prove a valid spend at `start_height` and verify that the exact same page + real V4 proof
     // is rejected by `check_call`, `prove_v`, and `verify_mm_vault_call` at `start_height - 1`.
+    let mut valid_hot = c.hot_secret;
     let valid = prove_continuing_spend(
         opening,
         coin,
@@ -818,10 +827,11 @@ fn hot_spend_before_start_height_is_rejected() {
         CALL_FEE,
         EPOCH_ANCHOR,
         START_HEIGHT,
-        c.hot_secret,
+        &mut valid_hot,
         11,
     )
     .expect("spend at start_height proves");
+    assert_eq!(valid_hot, [0u8; 32]);
     verify_mm_vault_call(&valid.page, opening, START_HEIGHT, &valid.bundle)
         .expect("spend at start_height verifies");
 
@@ -858,6 +868,7 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
 
     // Call 1 at start_height: payout 300,000 to HTLC A + fee 10,000 = 310,000 debit.
     // Remaining budget: 500,000 - 310,000 = 190,000; next_boundary remains START_HEIGHT + 100.
+    let mut s1_hot = c.hot_secret;
     let spend1 = prove_continuing_spend(
         &opening0,
         coin0,
@@ -868,10 +879,11 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
         CALL_FEE,
         EPOCH_ANCHOR,
         START_HEIGHT,
-        c.hot_secret,
+        &mut s1_hot,
         11,
     )
     .expect("first continuing spend proves with hot key");
+    assert_eq!(s1_hot, [0u8; 32]);
 
     let checked1 = verify_mm_vault_call(&spend1.page, &opening0, START_HEIGHT, &spend1.bundle)
         .expect("real V4 proof verifies");
@@ -944,6 +956,7 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
     );
 
     // Exact remaining budget (180,000 payout to a DIFFERENT HTLC B + 10,000 fee = 190,000) succeeds!
+    let mut s2_hot = c.hot_secret;
     let spend2 = prove_continuing_spend(
         &spend1.successor,
         spend1.next_input,
@@ -954,10 +967,11 @@ fn hot_continuing_spend_proves_advances_state_and_enforces_fee_inclusive_budget(
         CALL_FEE,
         EPOCH_ANCHOR,
         START_HEIGHT + 50,
-        c.hot_secret,
+        &mut s2_hot,
         12,
     )
     .expect("exact remaining budget spend proves");
+    assert_eq!(s2_hot, [0u8; 32]);
     verify_mm_vault_call(&spend2.page, &spend1.successor, START_HEIGHT + 50, &spend2.bundle)
         .expect("second spend V4 proof verifies");
     assert_eq!(spend2.next_state, [0, START_HEIGHT + PERIOD_BLOCKS]);
@@ -1151,6 +1165,7 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
     // recipient == fixed_payee) proves and verifies with a real V4 proof!
     let exact_balance = MIN_RETAINED + MAX_PAYOUT + VAULT_MAX_FEE;
     let exact_coin = initial_input(exact_balance);
+    let mut ok_hot = c.hot_secret;
     let ok = prove_continuing_spend(
         opening,
         exact_coin,
@@ -1161,10 +1176,11 @@ fn hot_key_cannot_violate_reserve_max_payout_max_fee_or_fixed_recipient() {
         VAULT_MAX_FEE,
         EPOCH_ANCHOR,
         h,
-        c.hot_secret,
+        &mut ok_hot,
         11,
     )
     .expect("exact boundary fixed-recipient spend proves");
+    assert_eq!(ok_hot, [0u8; 32]);
     verify_mm_vault_call(&ok.page, opening, h, &ok.bundle)
         .expect("exact boundary fixed-recipient spend verifies");
     assert_eq!(ok.page.body.outputs[0].amount, MIN_RETAINED);
@@ -1237,6 +1253,7 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
 
     // Period 2 reset at EXACT boundary:
     let boundary_h = START_HEIGHT + PERIOD_BLOCKS;
+    let mut r1_hot = c.hot_secret;
     let reset1 = prove_continuing_spend(
         &opening1,
         coin1,
@@ -1247,10 +1264,11 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
         CALL_FEE,
         EPOCH_ANCHOR,
         boundary_h,
-        c.hot_secret,
+        &mut r1_hot,
         12,
     )
     .expect("period reset at exact boundary proves");
+    assert_eq!(r1_hot, [0u8; 32]);
     verify_mm_vault_call(&reset1.page, &opening1, boundary_h, &reset1.bundle)
         .expect("period reset V4 proof verifies");
     assert_eq!(reset1.next_state, [140_000, boundary_h + PERIOD_BLOCKS]);
@@ -1269,6 +1287,7 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
 
     // Period 3 reset AFTER an idle gap (gap_h >> old boundary):
     let gap_h = START_HEIGHT + 437;
+    let mut rg_hot = c.hot_secret;
     let reset_gap = prove_continuing_spend(
         &reset1.successor,
         reset1.next_input,
@@ -1279,10 +1298,11 @@ fn period_reset_at_or_after_boundary_resets_budget_and_advances_boundary() {
         CALL_FEE,
         EPOCH_ANCHOR,
         gap_h,
-        c.hot_secret,
+        &mut rg_hot,
         13,
     )
     .expect("post-gap reset proves");
+    assert_eq!(rg_hot, [0u8; 32]);
     verify_mm_vault_call(&reset_gap.page, &reset1.successor, gap_h, &reset_gap.bundle)
         .expect("post-gap reset V4 proof verifies");
     assert_eq!(reset_gap.next_state, [90_000, gap_h + PERIOD_BLOCKS]);
@@ -1364,6 +1384,7 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
     }
 
     // Cold recovery AT recover_at succeeds with real V4 proof and sweeps full balance - fee!
+    let mut rec_cold = c.cold_secret;
     let recovery = prove_recovery_close(
         &opening2,
         coin2,
@@ -1371,9 +1392,10 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
         MIN_CLOSE_FEE,
         EPOCH_ANCHOR,
         RECOVER_AT,
-        c.cold_secret,
+        &mut rec_cold,
     )
     .expect("cold recovery at recover_at proves");
+    assert_eq!(rec_cold, [0u8; 32]);
 
     let checked = verify_mm_vault_call(&recovery.page, &opening2, RECOVER_AT, &recovery.bundle)
         .expect("cold recovery V4 proof verifies");
@@ -1408,6 +1430,7 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
 
     // Cold recovery AFTER recover_at also succeeds with real V4 proof.
     let late_h = RECOVER_AT + 50_000;
+    let mut late_cold = c.cold_secret;
     let late_recovery = prove_recovery_close(
         &opening2,
         coin2,
@@ -1415,9 +1438,10 @@ fn cold_recovery_close_rejected_before_recover_at_and_sweeps_full_balance_at_rec
         VAULT_MAX_FEE,
         EPOCH_ANCHOR,
         late_h,
-        c.cold_secret,
+        &mut late_cold,
     )
     .expect("cold recovery after recover_at proves");
+    assert_eq!(late_cold, [0u8; 32]);
     verify_mm_vault_call(&late_recovery.page, &opening2, late_h, &late_recovery.bundle)
         .expect("cold recovery after recover_at verifies");
     assert_eq!(late_recovery.swept_amount, coin2.amount - VAULT_MAX_FEE);

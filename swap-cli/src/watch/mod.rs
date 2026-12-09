@@ -32,8 +32,15 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcError {
-    /// Could not reach the node (never produced offline).
+    /// Could not reach the node, or the exchange broke at an unknown point (never produced offline).
+    /// For a write call the outcome is UNKNOWN: bytes may have reached the node.
     Transport(String),
+    /// The call provably failed BEFORE any byte of the request left this process: bad URL, name
+    /// resolution failure, connection refused / connect timeout, the HTTP client could not even
+    /// start, or curl exit 6 / 7. This is the ONLY variant that proves a write call was not sent;
+    /// it must never be produced after a `write` to a socket or after a child process was handed the
+    /// request body and ran to a later failure. Displays like `Transport` ("transport: ...").
+    NotSent(String),
     /// The node answered with a JSON-RPC error object.
     Remote { code: i64, message: String },
     /// The fixture has no (matching) recorded response for this call.
@@ -45,7 +52,7 @@ pub enum RpcError {
 impl fmt::Display for RpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RpcError::Transport(e) => write!(f, "transport: {e}"),
+            RpcError::Transport(e) | RpcError::NotSent(e) => write!(f, "transport: {e}"),
             RpcError::Remote { code, message } => write!(f, "rpc error {code}: {message}"),
             RpcError::Fixture(e) => write!(f, "fixture: {e}"),
             RpcError::Decode(e) => write!(f, "decode: {e}"),

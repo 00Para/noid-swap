@@ -14,8 +14,9 @@
 //! forever.
 //!
 //! Error mapping: unreachable / reset / timeout / bad HTTP framing / HTTP status
-//! other than 200 is `RpcError::Transport` (a message starting `transport: connect`
-//! means nothing was sent); a JSON-RPC `error` object is `RpcError::Remote`, also
+//! other than 200 is `RpcError::Transport`; only a failure before the first request byte is
+//! written (bad url, cannot resolve, connect refused/timed out) is `RpcError::NotSent`, the one
+//! variant that proves nothing was sent; a JSON-RPC `error` object is `RpcError::Remote`, also
 //! when a server carries it on a non-200 status; an unparsable body is `Decode`.
 
 use std::io::{ErrorKind, Read, Write};
@@ -112,7 +113,7 @@ impl HttpUrl {
 
     fn parse_inner(url: &str, allow_https: bool) -> Result<Self, RpcError> {
         let safe = redact_url_for_error(url);
-        let bad = |why: &str| RpcError::Transport(format!("unsupported url {safe:?}: {why}"));
+        let bad = |why: &str| RpcError::NotSent(format!("unsupported url {safe:?}: {why}"));
         if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(bad("url contains control bytes"));
         }
@@ -331,7 +332,7 @@ impl HttpJsonRpc {
     pub fn with_bearer(mut self, token: impl Into<String>) -> Result<Self, RpcError> {
         let token = token.into();
         if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x7f) {
-            return Err(RpcError::Transport("bearer token contains forbidden control bytes".into()));
+            return Err(RpcError::NotSent("bearer token contains forbidden control bytes".into()));
         }
         self.bearer = Some(token);
         Ok(self)
@@ -345,7 +346,7 @@ impl HttpJsonRpc {
         let authority = self.url.authority();
         let addrs: Vec<SocketAddr> = (self.url.host.as_str(), self.url.port)
             .to_socket_addrs()
-            .map_err(|e| RpcError::Transport(format!("connect {authority}: cannot resolve: {e}")))?
+            .map_err(|e| RpcError::NotSent(format!("connect {authority}: cannot resolve: {e}")))?
             .collect();
         let mut last = format!("connect {authority}: no address");
         for addr in addrs {
@@ -359,7 +360,8 @@ impl HttpJsonRpc {
                 Err(e) => last = format!("connect {authority} ({addr}): {e}"),
             }
         }
-        Err(RpcError::Transport(last))
+        // Every path above fails strictly before `write_all`: nothing was sent.
+        Err(RpcError::NotSent(last))
     }
 }
 
@@ -956,6 +958,22 @@ mod tests {
         };
         let e = HttpJsonRpc::new(&format!("http://127.0.0.1:{port}")).unwrap().call("m", json!([])).unwrap_err();
         assert!(e.to_string().starts_with("transport: connect "), "{e}");
+        // N-1: that is the TYPED pre-write failure, the only one that proves nothing was sent.
+        assert!(matches!(e, RpcError::NotSent(_)), "{e:?}");
+        // ...and a bad URL is typed the same way.
+        assert!(matches!(HttpJsonRpc::new("ftp://x"), Err(RpcError::NotSent(_))));
+    }
+
+    /// N-1: a server that READS the whole request and then drops the connection with no answer is a failure AFTER `write_all`:
+    /// "connection closed before any reply" is `Transport`, never `NotSent` (it starts with "connect" but proves nothing).
+    #[test]
+    fn a_connection_closed_after_the_request_was_written_is_transport_never_not_sent() {
+        let (url, h) = serve(|_s| { /* the handler read the request; dropping the stream closes it with no reply */ });
+        let e = HttpJsonRpc::new(&url).unwrap().call("paranoid_submitTxIntent", json!(["00"])).unwrap_err();
+        h.join().unwrap();
+        assert!(matches!(&e, RpcError::Transport(m) if m.contains("before any reply") || m.contains("reset") || m.contains("closed")), "{e:?}");
+        assert!(!matches!(e, RpcError::NotSent(_)));
+        assert!(!crate::wallet::persist::is_provably_local_pre_transmission_error(&e));
     }
 
     #[test]

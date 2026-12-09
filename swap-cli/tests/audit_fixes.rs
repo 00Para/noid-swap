@@ -410,10 +410,10 @@ fn curl_reads_no_curlrc_speaks_only_http_and_never_takes_the_url_as_an_option() 
     let pos = |a: &str| args.iter().position(|x| x == a).unwrap_or_else(|| panic!("{a} missing: {args:?}"));
     assert_eq!(args[pos("--proto") + 1], "=http,https");
     assert_eq!(args[pos("--proto-redir") + 1], "=http,https");
-    // `--` is the last option and the URL comes right after it, last: a URL that starts with `-` is still a URL.
-    assert_eq!(args[args.len() - 2], "--");
-    assert_eq!(args.last().map(String::as_str), Some("-K/tmp/evil"));
-    assert_eq!(args.iter().filter(|a| *a == "-K/tmp/evil").count(), 1);
+    // [H-8] `-K -` passes both URL and body over stdin so URL never appears in argv (/proc/<pid>/cmdline)
+    // and a URL starting with `-` can never be parsed as a CLI option.
+    assert_eq!(args[pos("-K") + 1], "-");
+    assert!(!args.iter().any(|a| a.contains("-K/tmp/evil")), "URL must never appear in argv: {args:?}");
 }
 
 // ---- a closed instance under a flood above the page cap is a usable partial read

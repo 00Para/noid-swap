@@ -38,6 +38,8 @@ pub mod engine;
 pub mod equiv;
 pub mod ethkey;
 pub mod maker;
+pub mod mm_vault_cli;
+pub mod mm_vault_store;
 pub mod params;
 pub mod parano1d_ext;
 pub mod producer_gate;

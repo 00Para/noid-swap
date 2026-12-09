@@ -49,6 +49,9 @@ pub const MAX_TIER_USD_CENTS: u64 = 5_000_000;
 /// Maximum number of tiers permitted in one market ladder.
 pub const MAX_MARKET_TIERS: usize = 32;
 
+/// Maximum number of independent `mm-vault.json` shard files allowed in `MakerConfig::mm_vault_shards`.
+pub const MAX_MM_VAULT_SHARDS: usize = 64;
+
 /// Default quote expiry lifetime in seconds (`5 minutes`).
 pub const DEFAULT_QUOTE_TTL_SECS: u64 = 300;
 
@@ -872,6 +875,11 @@ pub struct MakerConfig {
     /// Optional Bitcoin SegWit Bech32/Bech32m address (`tb1...` on Signet) for BTC metadata/payouts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub btc_address: Option<String>,
+    /// Optional paths to independent `mm-vault.json` shard state files (`no1d-mm-vault-state-v1`).
+    /// Backward-compatible when omitted/empty; when non-empty, `MakerEngine::tick` bounds
+    /// `sell-noid` concurrency by idle shard count and aggregates sell capacity across idle shards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mm_vault_shards: Vec<PathBuf>,
 }
 
 impl MakerConfig {
@@ -922,6 +930,7 @@ impl MakerConfig {
             max_consecutive_errors: DEFAULT_MAX_CONSECUTIVE_ERRORS,
             btc_pubkey: None,
             btc_address: None,
+            mm_vault_shards: Vec::new(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1000,6 +1009,35 @@ impl MakerConfig {
                             bp.network()
                         ));
                     }
+                }
+            }
+        }
+
+        if self.mm_vault_shards.len() > MAX_MM_VAULT_SHARDS {
+            return Err(format!(
+                "mm_vault_shards length {} exceeds maximum {MAX_MM_VAULT_SHARDS}",
+                self.mm_vault_shards.len()
+            ));
+        }
+        let mut seen_shards = BTreeSet::new();
+        let mut seen_canonical_shards = BTreeSet::new();
+        for (idx, shard_path) in self.mm_vault_shards.iter().enumerate() {
+            if shard_path.as_os_str().is_empty() {
+                return Err(format!("mm_vault_shards[{idx}] must not be empty"));
+            }
+            if !seen_shards.insert(shard_path.clone()) {
+                return Err(format!(
+                    "duplicate mm_vault_shards path: {}",
+                    shard_path.display()
+                ));
+            }
+            if let Ok(canon) = std::fs::canonicalize(shard_path) {
+                if !seen_canonical_shards.insert(canon.clone()) {
+                    return Err(format!(
+                        "duplicate canonical mm_vault_shards path: {} ({})",
+                        shard_path.display(),
+                        canon.display()
+                    ));
                 }
             }
         }

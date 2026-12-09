@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{MakerAsset, MakerChain, MakerConfig, MakerMode};
 use super::pricing::{
-    compute_quote_ladder_detailed, validate_price_breakers, LadderContext, QuoteLevel,
+    compute_quote_ladder_detailed, validate_price_breakers, LadderContext, QuoteLevel, QuoteSide,
     ReferencePrices,
 };
 use super::state::{ActiveQuoteRecord, MakerState};
 use super::MIN_NOID_DUST_MICRO;
+
+pub use crate::mm_vault_store::{inspect_shard_pool, ShardPoolSummary, ShardStatus};
 
 /// Per-chain health attestation supplied to [`MakerEngine::tick`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,9 +161,12 @@ impl MakerEngine {
         if let Err(e) = state.observe_noid_tip(inputs.noid_tip) {
             halt_reasons.push(e);
         }
-        let vault_remaining_budget_micronoid =
+        let mut vault_remaining_budget_micronoid =
             state.remaining_vault_budget_at(inputs.noid_tip, &mm_vault_params);
-        let vault_balance_micronoid = state.vault_state.vault_balance_micronoid;
+        let mut vault_balance_micronoid = state.vault_state.vault_balance_micronoid;
+        let mut inventory_noid_micro = vault_balance_micronoid;
+        let mut ladder_vault_remaining_budget = vault_remaining_budget_micronoid;
+        let mut ladder_vault_balance = vault_balance_micronoid;
 
         // 2. Live authorization flag consistency check.
         if auth.live_flag && !auth.understood_live_maker_flag {
@@ -188,19 +193,80 @@ impl MakerEngine {
             );
         }
 
-        // 4. `mm_vault` active height window (`start_height <= noid_tip < recover_at`).
+        // 4. `mm_vault` active height window (`start_height <= noid_tip < recover_at`)
+        //    and optional multi-vault shard pool concurrency/capacity aggregation.
         let mut disable_sell_noid = false;
-        if inputs.noid_tip >= mm_vault_params.recover_at {
-            halt_reasons.push(format!(
-                "mm_vault recovery height reached (noid_tip={} >= recover_at={}): vault is in cold recovery phase",
-                inputs.noid_tip, mm_vault_params.recover_at
-            ));
-        } else if inputs.noid_tip < mm_vault_params.start_height {
-            disable_sell_noid = true;
-            warnings.push(format!(
-                "mm_vault not yet active (noid_tip={} < start_height={}): sell-noid quotes halted",
-                inputs.noid_tip, mm_vault_params.start_height
-            ));
+        if config.mm_vault_shards.is_empty() {
+            if inputs.noid_tip >= mm_vault_params.recover_at {
+                halt_reasons.push(format!(
+                    "mm_vault recovery height reached (noid_tip={} >= recover_at={}): vault is in cold recovery phase",
+                    inputs.noid_tip, mm_vault_params.recover_at
+                ));
+            } else if inputs.noid_tip < mm_vault_params.start_height {
+                disable_sell_noid = true;
+                warnings.push(format!(
+                    "mm_vault not yet active (noid_tip={} < start_height={}): sell-noid quotes halted",
+                    inputs.noid_tip, mm_vault_params.start_height
+                ));
+            }
+        } else {
+            let pool = inspect_shard_pool(&config.mm_vault_shards, inputs.noid_tip);
+            if !pool.is_valid() {
+                halt_reasons.extend(pool.errors);
+                vault_remaining_budget_micronoid = 0;
+                vault_balance_micronoid = 0;
+                ladder_vault_remaining_budget = 0;
+                ladder_vault_balance = 0;
+            } else {
+                vault_remaining_budget_micronoid = pool.total_idle_remaining_budget_micronoid;
+                vault_balance_micronoid = pool.total_idle_balance_micronoid;
+                inventory_noid_micro = pool.total_balance_micronoid;
+
+                let open_sell_swaps = state
+                    .open_swaps
+                    .iter()
+                    .filter(|s| s.side == QuoteSide::SellNoid)
+                    .count();
+                // Conservative heterogeneous-shard sizing (M2): assume open sell swaps could
+                // consume the largest idle shards, so cap the next single sell quote by
+                // `idle_shard_sell_capacities[open_sell_swaps]`.
+                let conservative_single_cap = pool
+                    .idle_shard_sell_capacities
+                    .get(open_sell_swaps)
+                    .copied()
+                    .unwrap_or(0);
+
+                if pool.active_window_shards == 0 {
+                    disable_sell_noid = true;
+                    warnings.push(format!(
+                        "mm_vault shard pool has 0 shards in active height window at tip {} (total={}): sell-noid quotes paused",
+                        inputs.noid_tip, pool.total_shards
+                    ));
+                } else if pool.idle_shards == 0 {
+                    disable_sell_noid = true;
+                    warnings.push(format!(
+                        "mm_vault shard pool has 0 idle sell-capable shards (busy={}, inactive_or_depleted={}, total={}): sell-noid quotes paused",
+                        pool.busy_shards, pool.inactive_or_depleted_shards, pool.total_shards
+                    ));
+                } else if open_sell_swaps >= pool.idle_shards {
+                    disable_sell_noid = true;
+                    warnings.push(format!(
+                        "mm_vault shard pool sell-noid concurrency cap reached (open_sell_swaps={open_sell_swaps} >= idle_shards={}, busy={}): sell-noid quotes paused",
+                        pool.idle_shards, pool.busy_shards
+                    ));
+                }
+
+                if conservative_single_cap == 0 {
+                    ladder_vault_remaining_budget = 0;
+                    ladder_vault_balance = 0;
+                } else {
+                    let fee = config.mm_vault.expected_claim_fee_micronoid;
+                    ladder_vault_remaining_budget = conservative_single_cap.saturating_add(fee);
+                    ladder_vault_balance = conservative_single_cap
+                        .saturating_add(config.mm_vault.min_retained_micronoid)
+                        .saturating_add(fee);
+                }
+            }
         }
 
         // 5. Parano1d preflight gate.
@@ -385,10 +451,10 @@ impl MakerEngine {
                     last_eth_mid_e8: state.last_eth_mid_e8,
                     last_sol_mid_e8: state.last_sol_mid_e8,
                     last_btc_mid_e8: state.last_btc_mid_e8,
-                    current_noid_inventory_micro: vault_balance_micronoid,
+                    current_noid_inventory_micro: inventory_noid_micro,
                     current_open_noid_micro: open_noid_micro,
-                    vault_remaining_budget_micronoid,
-                    vault_balance_micronoid,
+                    vault_remaining_budget_micronoid: ladder_vault_remaining_budget,
+                    vault_balance_micronoid: ladder_vault_balance,
                     disabled_chains: &disabled_chains,
                     disable_sell_noid,
                 };

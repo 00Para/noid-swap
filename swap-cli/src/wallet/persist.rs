@@ -31,6 +31,8 @@ use crate::swapfile::atomic_write;
 use crate::watch::{hexbytes, NoidInstance, RpcError};
 
 pub const RECORD_VERSION: u32 = 1;
+/// Maximum permitted persisted send record file size (4 MiB).
+pub const MAX_SEND_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
 /// What the recorded transaction is for. One record file per kind and swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,12 +231,13 @@ impl SendRecord {
         atomic_write(path, &text).map_err(|e| WalletError::Persist(e.to_string()))
     }
 
-    /// Read a record, if there is one, and check it against `swap_digest`.
+    /// Read a record, if there is one, enforcing bounded `O_NOFOLLOW` + regular-file + Unix
+    /// `0600`/`uid == euid`/`nlink == 1` hardening, and check it against `swap_digest`.
     pub fn load(path: &std::path::Path, swap_digest: &[u8; 32]) -> Result<Option<Self>, WalletError> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(WalletError::Persist(format!("{}: {e}", path.display()))),
+        let Some(bytes) = crate::parano1d_ext::read_secret_file_0600_if_exists(path, MAX_SEND_RECORD_BYTES)
+            .map_err(WalletError::Persist)?
+        else {
+            return Ok(None);
         };
         let rec: SendRecord = serde_json::from_slice(&bytes).map_err(|e| WalletError::Persist(format!("{}: {e}", path.display())))?;
         rec.check(swap_digest)?;
@@ -300,6 +303,10 @@ pub struct SubmitReport {
     pub rejected: Vec<(String, String)>,
     /// Nodes whose answer is unknown: a timeout or a broken connection after the bytes may have left, or an answer that could not be read.
     pub unknown: Vec<(String, String)>,
+    /// True ONLY when at least one submit endpoint was attempted and EVERY endpoint failed with a
+    /// provably pre-transmission local transport error (`connect...` or `unsupported url...`, never
+    /// timeout, decode error, or `RpcError::Remote`).
+    pub all_local_pre_transmission: bool,
 }
 
 /// The verdict of a submit.
@@ -324,6 +331,12 @@ impl SubmitReport {
         }
     }
 
+    /// True ONLY when every attempted submit endpoint failed with a provably pre-transmission local
+    /// transport error (safe to roll back pre-persisted `pending_tx` without risking double-spend).
+    pub fn all_local_pre_transmission_errors(&self) -> bool {
+        self.all_local_pre_transmission && self.verdict() == SubmitVerdict::NotSent
+    }
+
     /// One line for a person; says "may have been sent" whenever that is possible.
     pub fn describe(&self) -> String {
         match self.verdict() {
@@ -343,28 +356,48 @@ impl SubmitReport {
     }
 }
 
-/// A transport failure that proves nothing left this machine: the connection could not be opened, or the address was unusable.
+/// True ONLY for the typed [`RpcError::NotSent`], which the transports raise strictly BEFORE the first request byte is
+/// handed to the OS (bad URL, name resolution, connect refused/timed out, curl exit 6/7, a program that cannot start).
+/// It is decided by the error's TYPE, never by its message text: `Transport("connection closed before any reply")`
+/// (a reset AFTER `write_all`) can never match. NEVER true for timeouts, post-write disconnects, decode errors or
+/// remote RPC errors.
+pub fn is_provably_local_pre_transmission_error(e: &RpcError) -> bool {
+    matches!(e, RpcError::NotSent(_))
+}
+
+/// A failure that means the transaction was not admitted: either provably local pre-transmission
+/// failure or an explicit remote RPC rejection.
 fn surely_not_sent(e: &RpcError) -> bool {
-    match e {
-        RpcError::Transport(m) => m.starts_with("connect") || m.starts_with("unsupported url"),
-        RpcError::Remote { .. } | RpcError::Fixture(_) => true,
-        RpcError::Decode(_) => false,
-    }
+    is_provably_local_pre_transmission_error(e) || matches!(e, RpcError::Remote { .. } | RpcError::Fixture(_))
 }
 
 /// Submit `intent_hex` to every node. Never panics; a failure never hides a possible send.
 pub fn submit_bytes(txid_hex: &str, intent_hex: &str, nodes: &[(&str, &dyn IntentSubmitter)]) -> SubmitReport {
-    let mut report = SubmitReport { txid_hex: txid_hex.to_string(), accepted: Vec::new(), already_pending: Vec::new(), rejected: Vec::new(), unknown: Vec::new() };
+    let mut report = SubmitReport {
+        txid_hex: txid_hex.to_string(),
+        accepted: Vec::new(),
+        already_pending: Vec::new(),
+        rejected: Vec::new(),
+        unknown: Vec::new(),
+        all_local_pre_transmission: false,
+    };
+    let mut local_pre_tx_count = 0usize;
     for (name, node) in nodes {
         match node.submit_tx_intent(intent_hex) {
             Ok(id) if id.trim().trim_start_matches("0x").eq_ignore_ascii_case(txid_hex) => report.accepted.push(name.to_string()),
             // A node that answers with another id has taken something: whatever it is, it is not ours, but it may be in its pool.
             Ok(id) => report.unknown.push((name.to_string(), format!("answered the transaction id {id}, ours is {txid_hex}"))),
             Err(RpcError::Remote { message, .. }) if message.to_ascii_lowercase().contains("already admitted") => report.already_pending.push(name.to_string()),
-            Err(e) if surely_not_sent(&e) => report.rejected.push((name.to_string(), e.to_string())),
+            Err(e) if surely_not_sent(&e) => {
+                if is_provably_local_pre_transmission_error(&e) {
+                    local_pre_tx_count += 1;
+                }
+                report.rejected.push((name.to_string(), e.to_string()));
+            }
             Err(e) => report.unknown.push((name.to_string(), e.to_string())),
         }
     }
+    report.all_local_pre_transmission = !nodes.is_empty() && local_pre_tx_count == nodes.len();
     report
 }
 
@@ -452,7 +485,7 @@ mod tests {
         assert_eq!(verdict(vec![Ok(id.clone())]).verdict(), SubmitVerdict::Sent);
         assert_eq!(verdict(vec![remote("already admitted: TxBodyHash(..)")]).verdict(), SubmitVerdict::Sent);
         assert_eq!(verdict(vec![remote("consensus: BadEpochAnchor")]).verdict(), SubmitVerdict::NotSent);
-        assert_eq!(verdict(vec![Err(RpcError::Transport("connect 127.0.0.1:1: refused".into()))]).verdict(), SubmitVerdict::NotSent);
+        assert_eq!(verdict(vec![Err(RpcError::NotSent("connect 127.0.0.1:1: refused".into()))]).verdict(), SubmitVerdict::NotSent);
         // a timeout after the bytes were written: it may have been sent
         let timeout = Err(RpcError::Transport("timed out waiting for the reply".into()));
         assert_eq!(verdict(vec![timeout.clone()]).verdict(), SubmitVerdict::MaybeSent);
@@ -464,6 +497,36 @@ mod tests {
         assert_eq!(verdict(vec![timeout, Ok(id)]).verdict(), SubmitVerdict::Sent);
         let text = verdict(vec![Err(RpcError::Transport("timed out waiting for the reply".into()))]).describe();
         assert!(text.contains("MAY HAVE BEEN SENT") && !text.contains("NOT sent"));
+    }
+
+    /// N-1 regression: a connection reset AFTER `write_all` reads "connection closed before any reply". The old
+    /// `starts_with("connect")` heuristic matched it ("connection" starts with "connect") and rolled the pre-persisted
+    /// `pending_tx` back while the node may already hold the bytes. Now it is `MaybeSent` and never "all local pre-transmission".
+    #[test]
+    fn a_post_write_reset_is_maybe_sent_and_never_a_provable_local_pre_transmission_error() {
+        for text in [
+            "connection closed before any reply",
+            "connection closed inside the reply headers",
+            "connect-looking text that came after a write",
+            "unsupported url looking text that came after a write",
+            "read: Connection reset by peer (os error 54)",
+        ] {
+            let e = RpcError::Transport(text.into());
+            assert!(!is_provably_local_pre_transmission_error(&e), "{text}");
+            let r = verdict(vec![Err(e)]);
+            assert_eq!(r.verdict(), SubmitVerdict::MaybeSent, "{text}");
+            assert!(!r.all_local_pre_transmission_errors(), "{text}");
+            assert!(r.describe().contains("MAY HAVE BEEN SENT"), "{text}");
+        }
+        // only the typed variant counts, and only when EVERY endpoint failed that way
+        let not_sent = || Err(RpcError::NotSent("connect 127.0.0.1:1: refused".into()));
+        let both = verdict(vec![not_sent(), not_sent()]);
+        assert!(both.all_local_pre_transmission_errors() && both.verdict() == SubmitVerdict::NotSent);
+        let mixed = verdict(vec![not_sent(), Err(RpcError::Transport("connection closed before any reply".into()))]);
+        assert_eq!(mixed.verdict(), SubmitVerdict::MaybeSent);
+        assert!(!mixed.all_local_pre_transmission_errors());
+        let with_remote = verdict(vec![not_sent(), Err(RpcError::Remote { code: -32000, message: "full".into() })]);
+        assert!(!with_remote.all_local_pre_transmission_errors(), "a remote refusal is a rejection, not a local pre-transmission failure");
     }
 
     #[test]

@@ -115,13 +115,13 @@ impl ExecJsonRpc {
     /// Rejects control bytes in `url` before spawning `curl` so config injection is impossible.
     fn build_stdin_config(&self, request: &[u8]) -> Result<Vec<u8>, RpcError> {
         if self.url.is_empty() || self.url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(RpcError::Transport(format!(
-                "connect: unsupported url {:?}: url is empty or contains whitespace/control bytes",
+            return Err(RpcError::NotSent(format!(
+                "unsupported url {:?}: url is empty or contains whitespace/control bytes",
                 super::http::redact_url_for_error(&self.url)
             )));
         }
         let body = std::str::from_utf8(request)
-            .map_err(|e| RpcError::Transport(format!("connect: unsupported request body: {e}")))?;
+            .map_err(|e| RpcError::NotSent(format!("unsupported request body: {e}")))?;
         let mut cfg = String::with_capacity(self.url.len() + body.len() + 32);
         cfg.push_str("url = \"");
         escape_curl_config_str(&self.url, &mut cfg);
@@ -140,7 +140,7 @@ impl ExecJsonRpc {
         crate::child_env::apply(&mut command);
         command.args(self.args()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn_with_etxtbsy_retry(&mut command)
-            .map_err(|e| RpcError::Transport(format!("connect: cannot start {:?}: {e}", self.program)))?;
+            .map_err(|e| RpcError::NotSent(format!("connect: cannot start {:?}: {e}", self.program)))?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
@@ -239,17 +239,19 @@ impl JsonRpc for ExecJsonRpc {
                 if let Some(remote) = classify_http_remote(http_status, &out, &err_text, id) {
                     return Err(remote);
                 }
-                let label = match other {
-                    Some(6) | Some(7) => "connect ".to_string(),
-                    _ => String::new(),
-                };
+                // curl exit 6 (cannot resolve) and 7 (cannot connect) are the ONLY exits that prove the request
+                // body never left this machine: they become the typed `NotSent`. Everything else (timeout 28,
+                // recv/send errors 52/55/56, HTTP failures 22, a signal) may have followed a write: `Transport`.
+                let not_sent = matches!(other, Some(6) | Some(7));
                 let status = other.map_or("a signal".to_string(), |c| format!("exit code {c}"));
-                Err(RpcError::Transport(format!(
-                    "{label}{} failed with {status}{}{}",
+                let msg = format!(
+                    "{}{} failed with {status}{}{}",
+                    if not_sent { "connect " } else { "" },
                     self.program,
                     if err_text.is_empty() { String::new() } else { format!(": {err_text}") },
                     if out.is_empty() { String::new() } else { format!(" (body: {})", snippet(&out)) },
-                )))
+                );
+                Err(if not_sent { RpcError::NotSent(msg) } else { RpcError::Transport(msg) })
             }
         }
     }
@@ -531,6 +533,29 @@ mod tests {
         // The program cannot even be started.
         let e = ExecJsonRpc::new("http://x", Some("/nonexistent/curl")).call("m", json!([])).unwrap_err().to_string();
         assert!(e.starts_with("transport: connect: cannot start"), "{e}");
+    }
+
+    /// N-1: only curl exit 6/7 and a program that cannot start are the typed `NotSent`; every later failure is `Transport`.
+    #[test]
+    fn only_curl_exit_6_and_7_and_a_failed_spawn_are_the_typed_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, code) in [("c6", 6), ("c7", 7)] {
+            let prog = fake(dir.path(), name, &format!("echo 'curl: ({code}) cannot connect' >&2; exit {code}"));
+            let e = ExecJsonRpc::new("http://x", Some(&prog)).call("m", json!([])).unwrap_err();
+            assert!(matches!(e, RpcError::NotSent(_)), "exit {code}: {e:?}");
+        }
+        // timeout (28), send error (55), recv error (56), empty reply (52), http failure (22): the body may have left.
+        for (name, code) in [("c28", 28), ("c52", 52), ("c55", 55), ("c56", 56), ("c22", 22)] {
+            let prog = fake(dir.path(), name, &format!("echo 'curl: ({code}) later failure' >&2; exit {code}"));
+            let e = ExecJsonRpc::new("http://x", Some(&prog)).call("m", json!([])).unwrap_err();
+            assert!(matches!(e, RpcError::Transport(_)), "exit {code}: {e:?}");
+        }
+        let e = ExecJsonRpc::new("http://x", Some("/nonexistent/curl")).call("m", json!([])).unwrap_err();
+        assert!(matches!(e, RpcError::NotSent(_)), "{e:?}");
+        // a program that was started, read the body and then exited 0 with no output is NOT provably unsent.
+        let prog = fake(dir.path(), "empty", "exit 0");
+        let e = ExecJsonRpc::new("http://x", Some(&prog)).call("m", json!([])).unwrap_err();
+        assert!(matches!(e, RpcError::Transport(_)), "{e:?}");
     }
 
     #[test]
