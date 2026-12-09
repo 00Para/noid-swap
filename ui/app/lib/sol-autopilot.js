@@ -28,6 +28,7 @@ const crypto = require("node:crypto");
 const solOps = require("./sol-ops");
 const solInvitation = require("./sol-invitation");
 const secrets = require("./secrets");
+const NR = require("./noidremote");
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const DEFAULT_LIVE_JS_PATH = path.join(REPO_ROOT, "sol", "scripts", "live.js");
@@ -52,6 +53,7 @@ const SOL_STATEMENTS = Object.freeze({
     "No step of this swap is sent by hand outside No1d Swap while Solana autopilot is on.",
   spl_freeze_risk:
     "I understand that while the Solana escrow program has no admin key, the token issuer holds freeze authority on {ASSET} and can freeze token accounts mid-swap.",
+  remote_noid_nodes: NR.REMOTE_STATEMENT,
 });
 
 // ------------------------------------------------------------------ Helpers
@@ -576,8 +578,9 @@ function computeSolTermsDigest(swap, opts = {}) {
 /**
  * Required confirmation statements before arming Solana autopilot for a swap.
  * Returns `[{ id, text }]`.
+ * When `opts.remoteNoid === true`, appends the `remote_noid_nodes` disclosure statement.
  */
-function requiredSolStatements(swap) {
+function requiredSolStatements(swap, opts = {}) {
   const rawAsset =
     swap && typeof swap.asset === "string"
       ? swap.asset
@@ -593,6 +596,12 @@ function requiredSolStatements(swap) {
     list.push({
       id: "spl_freeze_risk",
       text: SOL_STATEMENTS.spl_freeze_risk.replace(/\{ASSET\}/g, assetUpper),
+    });
+  }
+  if (opts && opts.remoteNoid === true) {
+    list.push({
+      id: "remote_noid_nodes",
+      text: SOL_STATEMENTS.remote_noid_nodes,
     });
   }
   return list;
@@ -881,6 +890,7 @@ function createSolAutopilot(opts = {}) {
         };
 
   const getRpcConfigFn = typeof opts.getRpcConfig === "function" ? opts.getRpcConfig : () => null;
+  const isRemoteNoidFn = typeof opts.isRemoteNoid === "function" ? opts.isRemoteNoid : null;
   const runTickFn = typeof opts.runTick === "function" ? opts.runTick : null;
   const runSelftestFn = typeof opts.runSelftest === "function" ? opts.runSelftest : null;
   const runDepositPlanFn = typeof opts.runDepositPlan === "function" ? opts.runDepositPlan : null;
@@ -1018,6 +1028,26 @@ function createSolAutopilot(opts = {}) {
     return true;
   }
 
+  function isRemoteNoidActive(swap, override = false) {
+    if (override === true) return true;
+    if (isRemoteNoidFn) {
+      try {
+        if (isRemoteNoidFn(swap) === true) return true;
+      } catch {
+        /* fall through to rpcCfg check */
+      }
+    }
+    if (swap) {
+      try {
+        const rpcCfg = getRpcConfigFn(swap);
+        if (rpcCfg && typeof rpcCfg === "object" && rpcCfg.remoteNoid === true) return true;
+      } catch {
+        /* fail-closed handled elsewhere */
+      }
+    }
+    return false;
+  }
+
   function validateRecordFresh(swap, record) {
     if (!record || typeof record !== "object") {
       return { valid: false, reason: "Approval record missing" };
@@ -1055,6 +1085,14 @@ function createSolAutopilot(opts = {}) {
         validateSweepTo(record.sweep_to, swap);
       } catch (e) {
         return { valid: false, reason: `Pinned sweep destination invalid: ${e.message}` };
+      }
+    }
+    if (isRemoteNoidActive(swap, false)) {
+      if (!Array.isArray(record.statements) || !record.statements.includes("remote_noid_nodes")) {
+        return {
+          valid: false,
+          reason: "Remote Parano1d mode requires confirming the remote_noid_nodes disclosure statement — autopilot invalidated",
+        };
       }
     }
     return { valid: true, reason: null, digest, liveJsHash };
@@ -1121,7 +1159,7 @@ function createSolAutopilot(opts = {}) {
 
   // ------------------------------------------------------------------ Public API: Approval Management
 
-  function arm({ swapId, statements, typedAmount, autoSweep = false, sweepTo = null } = {}) {
+  function arm({ swapId, statements, typedAmount, autoSweep = false, sweepTo = null, remoteNoid = false } = {}) {
     const id = validateSwapId(swapId);
     const swap = safeReadSwap(id);
     if (!swap) {
@@ -1139,7 +1177,8 @@ function createSolAutopilot(opts = {}) {
       });
     }
 
-    const reqStmts = requiredSolStatements(swap);
+    const remoteActive = isRemoteNoidActive(swap, remoteNoid === true);
+    const reqStmts = requiredSolStatements(swap, { remoteNoid: remoteActive });
     const stmtCheck = statementsConfirmed(reqStmts, statements);
     if (!stmtCheck.ok) {
       throw apError(
@@ -1220,7 +1259,7 @@ function createSolAutopilot(opts = {}) {
     rt.last_error = null;
     rt.invalid_reason = null;
 
-    return status(id);
+    return status(id, { remoteNoid: remoteActive });
   }
 
   function disarm(swapId, reason = "user") {
@@ -1290,12 +1329,13 @@ function createSolAutopilot(opts = {}) {
     return status(id);
   }
 
-  function status(swapId) {
+  function status(swapId, statusOpts = {}) {
     const id = validateSwapId(swapId);
     const swap = safeReadSwap(id);
     const rt = getRuntime(id);
     const fileRes = readApprovalFile(solDir, id, fsMod);
-    const reqStmts = swap ? requiredSolStatements(swap) : [];
+    const remoteActive = isRemoteNoidActive(swap, statusOpts && statusOpts.remoteNoid === true);
+    const reqStmts = swap ? requiredSolStatements(swap, { remoteNoid: remoteActive }) : [];
     const exp = swap ? expectedSolTypedAmount(swap) : null;
 
     let armed = false;

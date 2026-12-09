@@ -2866,3 +2866,443 @@ test("20. [M-2] Live-order handover capability evicts oldest PoW-16 orphan cap w
   assert.deepEqual(book.getOrder(offer2.pubkey, d2).handover, { v: 1, pub: hpub2 });
   assert.equal(book.getOrder(offer3.pubkey, d3).handover, null);
 });
+
+
+// ------------------------------------------------------------------ 21-22. [Workstream A] ETH v2 ERC-20 Invites (Orderbook v2 + Legacy web-v1)
+
+function encodeRawNo1dInv(obj) {
+  const payload = Buffer.from(JSON.stringify(obj), "utf8");
+  const csum = crypto.createHash("sha256").update(payload).digest().subarray(0, 4);
+  return "no1dinv1:" + Buffer.concat([payload, csum]).toString("base64url");
+}
+
+test("21. [Workstream A] classifyEthInviteFields + valid v2 USDT/USDC invites on Mainnet & Sepolia (orderbook-v2 & legacy web-v1)", () => {
+  const PIN_ERC20_MAINNET = ob.CHAIN_SPECS.eth.networks.mainnet.pinnedErc20Contract;
+  const PIN_ERC20_SEPOLIA = ob.CHAIN_SPECS.eth.networks.sepolia.pinnedErc20Contract;
+  const TOKENS = {
+    mainnet: {
+      USDT: ob.CHAIN_SPECS.eth.networks.mainnet.assets.USDT.tokenAddress,
+      USDC: ob.CHAIN_SPECS.eth.networks.mainnet.assets.USDC.tokenAddress,
+    },
+    sepolia: {
+      USDT: ob.CHAIN_SPECS.eth.networks.sepolia.assets.USDT.tokenAddress,
+      USDC: ob.CHAIN_SPECS.eth.networks.sepolia.assets.USDC.tokenAddress,
+    },
+  };
+
+  // 21a. Direct unit tests for classifyEthInviteFields (positive + fail-closed malformed without throwing)
+  const v1Ok = ob.classifyEthInviteFields({
+    profile: "sepolia",
+    contract_version: "2",
+    noid_amount: "10",
+    eth_amount: "0.001",
+    contract: SEPOLIA_CONTRACT,
+    bob_noid: BOB_NOID,
+    bob_eth: ETH_BOB_CHECK,
+  });
+  assert.deepEqual(v1Ok, {
+    ok: true,
+    v: 1,
+    asset: "ETH",
+    decimals: 18,
+    amountDec: "0.001",
+    token: null,
+    isErc20: false,
+  });
+
+  const v2Ok = ob.classifyEthInviteFields({
+    profile: "production",
+    eth_asset: "USDT",
+    eth_token: TOKENS.mainnet.USDT,
+    contract_version: "1",
+    noid_amount: "100",
+    token_amount: "5.25",
+    contract: PIN_ERC20_MAINNET,
+    bob_noid: BOB_NOID,
+    bob_eth: ETH_BOB_CHECK,
+  });
+  assert.deepEqual(v2Ok, {
+    ok: true,
+    v: 2,
+    asset: "USDT",
+    decimals: 6,
+    amountDec: "5.25",
+    token: TOKENS.mainnet.USDT,
+    isErc20: true,
+  });
+
+  for (const badFields of [
+    null,
+    undefined,
+    [],
+    {},
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_amount: 123, contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "USDT", eth_token: TOKENS.sepolia.USDT, contract: PIN_ERC20_SEPOLIA, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "USDT", token_amount: "5", contract: PIN_ERC20_SEPOLIA, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "DAI", eth_token: TOKENS.sepolia.USDT, token_amount: "5", contract: PIN_ERC20_SEPOLIA, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "USDC", eth_token: TOKENS.sepolia.USDC, token_amount: "5.1234567", contract: PIN_ERC20_SEPOLIA, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "USDC", eth_token: TOKENS.sepolia.USDC, token_amount: "5", eth_amount: "0.001", contract: PIN_ERC20_SEPOLIA, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "not-a-num", eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "", eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: null, eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: false, eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: 0, eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "0", eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "0.000000", eth_amount: "0.001", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_amount: "0", contract: SEPOLIA_CONTRACT, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+    { profile: "sepolia", contract_version: "1", noid_amount: "10", eth_asset: "USDT", eth_token: TOKENS.sepolia.USDT, token_amount: "0.000000", contract: PIN_ERC20_SEPOLIA, bob_noid: BOB_NOID, bob_eth: ETH_BOB_CHECK },
+  ]) {
+    const r = ob.classifyEthInviteFields(badFields);
+    assert.equal(r.ok, false);
+    assert.equal(r.code, "INVITE_MALFORMED");
+  }
+
+  // 21b. Valid v2 USDT & USDC invites on mainnet (cv=1) & sepolia (cv=1 and cv=2) in BOTH orderbook-v2 and legacy web-v1
+  const cases = [
+    { network: "mainnet", profile: "production", asset: "USDT", cv: 1, noid: "100000000", quote: "5250000", contract: PIN_ERC20_MAINNET },
+    { network: "mainnet", profile: "production", asset: "USDC", cv: 1, noid: "250000000", quote: "12500000", contract: PIN_ERC20_MAINNET },
+    { network: "sepolia", profile: "sepolia", asset: "USDT", cv: 1, noid: "10000000", quote: "2500000", contract: PIN_ERC20_SEPOLIA },
+    { network: "sepolia", profile: "sepolia", asset: "USDC", cv: 2, noid: "15000000", quote: "3750000", contract: PIN_ERC20_SEPOLIA },
+  ];
+
+  for (const c of cases) {
+    const token = TOKENS[c.network][c.asset];
+    const code = inv.encodeCode(
+      {
+        role: "bob",
+        profile: c.profile,
+        v: 2,
+        eth_asset: c.asset,
+        eth_token: token,
+        contract: c.contract,
+        contract_version: c.cv,
+        amount_micronoid: c.noid,
+        eth_token_amount: c.quote,
+        bob_noid: BOB_NOID,
+      },
+      ETH_BOB_CHECK,
+    );
+
+    const skV2 = note.generateSecretKey();
+    const evV2 = ob.buildOrderEvent({
+      secret: skV2,
+      side: "buy-noid",
+      chain: "eth",
+      network: c.network,
+      asset: c.asset,
+      noid_micro: c.noid,
+      quote_units: c.quote,
+      maker_noid: BOB_NOID,
+      maker_quote_addr: ETH_BOB_CHECK,
+      contract_version: c.cv,
+      invite: code,
+      now: NOW,
+      powBits: 4,
+    });
+    const parsedV2 = ob.parseAnyBoardEvent(evV2, { now: NOW, minPowBits: 4 });
+    assert.equal(parsedV2.ok, true, `v2 ${c.network}/${c.asset}: ${parsedV2.reason}`);
+    assert.equal(parsedV2.order.asset, c.asset);
+    assert.equal(parsedV2.order.asset_decimals, 6);
+    assert.equal(parsedV2.order.quote_units, BigInt(c.quote));
+    assert.equal(parsedV2.order.noid_micro, BigInt(c.noid));
+    assert.equal(parsedV2.order.invite, code);
+
+    const skLegacy = note.generateSecretKey();
+    const legacyEv = op.buildEvent({
+      secret: skLegacy,
+      d: ob.newOrderId(),
+      status: "open",
+      code,
+      note: `legacy ${c.network} ${c.asset}`,
+      now: NOW,
+      expiresAt: NOW + 3600,
+      powBits: 4,
+    });
+    const parsedLegacy = ob.parseAnyBoardEvent(legacyEv, { now: NOW, minPowBits: 4 });
+    assert.equal(parsedLegacy.ok, true, `legacy ${c.network}/${c.asset}: ${parsedLegacy.reason}`);
+    assert.equal(parsedLegacy.order.legacy, true);
+    assert.equal(parsedLegacy.order.side, "buy-noid");
+    assert.equal(parsedLegacy.order.chain, "eth");
+    assert.equal(parsedLegacy.order.network, c.network);
+    assert.equal(parsedLegacy.order.asset, c.asset);
+    assert.equal(parsedLegacy.order.asset_decimals, 6);
+    assert.equal(parsedLegacy.order.contract_version, c.cv);
+    assert.equal(parsedLegacy.order.noid_micro, BigInt(c.noid));
+    assert.equal(parsedLegacy.order.quote_units, BigInt(c.quote));
+    assert.equal(parsedLegacy.order.maker_noid, BOB_NOID);
+    assert.equal(parsedLegacy.order.maker_quote_addr, ETH_BOB_CHECK);
+
+    const askEv = ob.buildOrderEvent({
+      secret: note.generateSecretKey(),
+      side: "sell-noid",
+      chain: "eth",
+      network: c.network,
+      asset: c.asset,
+      noid_micro: c.noid,
+      quote_units: String(BigInt(c.quote) + 1_000_000n),
+      maker_noid: ALICE_NOID,
+      maker_quote_addr: ETH_ALICE_CHECK,
+      contract_version: c.cv,
+      now: NOW,
+      powBits: 4,
+    });
+    const snap = ob.aggregateOrderbook([legacyEv, askEv], {
+      chain: "eth",
+      network: c.network,
+      asset: c.asset,
+      now: NOW,
+      minPowBits: 4,
+    });
+    assert.equal(snap.bids.length, 1);
+    assert.equal(snap.bids[0].legacy, true);
+    assert.equal(snap.bids[0].asset, c.asset);
+    assert.equal(snap.asks.length, 1);
+    assert.equal(snap.crossed, false);
+  }
+});
+
+test("22. [Workstream A] Cross-asset mismatch (no BigInt throw!), unpinned Sepolia/Mainnet ERC-20 contract & wrong token refusal", () => {
+  const PIN_ERC20_MAINNET = ob.CHAIN_SPECS.eth.networks.mainnet.pinnedErc20Contract;
+  const PIN_ERC20_SEPOLIA = ob.CHAIN_SPECS.eth.networks.sepolia.pinnedErc20Contract;
+  const MAINNET_USDT = ob.CHAIN_SPECS.eth.networks.mainnet.assets.USDT.tokenAddress;
+  const SEPOLIA_USDT = ob.CHAIN_SPECS.eth.networks.sepolia.assets.USDT.tokenAddress;
+  const SEPOLIA_USDC = ob.CHAIN_SPECS.eth.networks.sepolia.assets.USDC.tokenAddress;
+  const ROGUE_CONTRACT = "0x3333333333333333333333333333333333333333";
+
+  const sepoliaUsdtCode = inv.encodeCode(
+    {
+      role: "bob",
+      profile: "sepolia",
+      v: 2,
+      eth_asset: "USDT",
+      eth_token: SEPOLIA_USDT,
+      contract: PIN_ERC20_SEPOLIA,
+      contract_version: 2,
+      amount_micronoid: "10000000",
+      eth_token_amount: "2000000",
+      bob_noid: BOB_NOID,
+    },
+    ETH_BOB_CHECK,
+  );
+
+  const sepoliaEthCode = inv.encodeCode(
+    makeSettings({
+      role: "bob",
+      contract: SEPOLIA_CONTRACT,
+      contract_version: 2,
+      amount_micronoid: "10000000",
+      amount_wei: "1000000000000000",
+      alice_noid: null,
+      alice_eth: null,
+      bob_eth: null,
+    }),
+    ETH_BOB_CHECK,
+  );
+
+  const crossV2OnEth = ob.crossCheckOrderInvite(sepoliaUsdtCode, {
+    side: "buy-noid",
+    chain: "eth",
+    network: "sepolia",
+    asset: "ETH",
+    contract_version: 2,
+    noid_micro: 10_000_000n,
+    quote_units: 1_000_000_000_000_000n,
+    maker_noid: BOB_NOID,
+    maker_quote_addr: ETH_BOB_CHECK,
+  });
+  assert.equal(crossV2OnEth.ok, false);
+  assert.equal(crossV2OnEth.code, "INVITE_ASSET_MISMATCH");
+
+  assert.throws(
+    () => ob.previewOrder(makeOrderParams({ asset: "ETH", invite: sepoliaUsdtCode })),
+    (e) => e instanceof ob.OrderbookError && e.code === "INVITE_ASSET_MISMATCH",
+  );
+
+  assert.throws(
+    () =>
+      ob.previewOrder(
+        makeOrderParams({
+          asset: "USDC",
+          quote_units: "2000000",
+          invite: sepoliaUsdtCode,
+        }),
+      ),
+    (e) => e instanceof ob.OrderbookError && e.code === "INVITE_ASSET_MISMATCH",
+  );
+
+  for (const targetAsset of ["USDT", "USDC"]) {
+    const r = ob.crossCheckOrderInvite(sepoliaEthCode, {
+      side: "buy-noid",
+      chain: "eth",
+      network: "sepolia",
+      asset: targetAsset,
+      contract_version: 2,
+      noid_micro: 10_000_000n,
+      quote_units: 2_000_000n,
+      maker_noid: BOB_NOID,
+      maker_quote_addr: ETH_BOB_CHECK,
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, "INVITE_ASSET_MISMATCH");
+  }
+
+  const rogueSepoliaCode = inv.encodeCode(
+    {
+      role: "bob",
+      profile: "sepolia",
+      v: 2,
+      eth_asset: "USDT",
+      eth_token: SEPOLIA_USDT,
+      contract: ROGUE_CONTRACT,
+      contract_version: 2,
+      amount_micronoid: "10000000",
+      eth_token_amount: "2000000",
+      bob_noid: BOB_NOID,
+    },
+    ETH_BOB_CHECK,
+  );
+  assert.equal(inv.parseCode(rogueSepoliaCode).ok, true, "precondition: invitation.js does not pin Sepolia ERC-20 contract");
+
+  assert.throws(
+    () =>
+      ob.previewOrder(
+        makeOrderParams({
+          network: "sepolia",
+          asset: "USDT",
+          quote_units: "2000000",
+          contract_version: 2,
+          invite: rogueSepoliaCode,
+        }),
+      ),
+    (e) => e instanceof ob.OrderbookError && e.code === "INVITE_UNPINNED",
+  );
+
+  const sk = note.generateSecretKey();
+  const rogueLegacyEv = op.buildEvent({
+    secret: sk,
+    d: ob.newOrderId(),
+    status: "open",
+    code: rogueSepoliaCode,
+    now: NOW,
+    expiresAt: NOW + 3600,
+    powBits: 4,
+  });
+  const rogueLegacyRes = ob.parseLegacyOfferEvent(rogueLegacyEv, { now: NOW, minPowBits: 4 });
+  assert.equal(rogueLegacyRes.ok, false);
+  assert.match(rogueLegacyRes.reason, /pinned ERC-20 HTLC contract/i);
+
+  const rogueMainnetContractCode = encodeRawNo1dInv({
+    kind: "no1d-swap-invitation",
+    v: 2,
+    network: "mainnet",
+    asset: "USDT",
+    token: MAINNET_USDT,
+    contract: ROGUE_CONTRACT,
+    contract_version: 1,
+    noid_micronoid: "100000000",
+    token_amount: "5000000",
+    bob_noid: BOB_NOID,
+    bob_eth: ETH_BOB_CHECK,
+  });
+  const wrongTokenSepoliaCode = encodeRawNo1dInv({
+    kind: "no1d-swap-invitation",
+    v: 2,
+    network: "sepolia",
+    asset: "USDT",
+    token: SEPOLIA_USDC,
+    contract: PIN_ERC20_SEPOLIA,
+    contract_version: 2,
+    noid_micronoid: "10000000",
+    token_amount: "2000000",
+    bob_noid: BOB_NOID,
+    bob_eth: ETH_BOB_CHECK,
+  });
+  const mainnetCv2Code = encodeRawNo1dInv({
+    kind: "no1d-swap-invitation",
+    v: 2,
+    network: "mainnet",
+    asset: "USDT",
+    token: MAINNET_USDT,
+    contract: PIN_ERC20_MAINNET,
+    contract_version: 2,
+    noid_micronoid: "100000000",
+    token_amount: "5000000",
+    bob_noid: BOB_NOID,
+    bob_eth: ETH_BOB_CHECK,
+  });
+  const nativeContractOnErc20Code = encodeRawNo1dInv({
+    kind: "no1d-swap-invitation",
+    v: 2,
+    network: "sepolia",
+    asset: "USDT",
+    token: SEPOLIA_USDT,
+    contract: SEPOLIA_CONTRACT,
+    contract_version: 2,
+    noid_micronoid: "10000000",
+    token_amount: "2000000",
+    bob_noid: BOB_NOID,
+    bob_eth: ETH_BOB_CHECK,
+  });
+
+  for (const [label, network, cv, noid, quote, badCode] of [
+    ["rogue mainnet ERC-20 contract", "mainnet", 1, "100000000", "5000000", rogueMainnetContractCode],
+    ["wrong token address", "sepolia", 2, "10000000", "2000000", wrongTokenSepoliaCode],
+    ["mainnet cv=2", "mainnet", 2, "100000000", "5000000", mainnetCv2Code],
+    ["native contract on ERC-20", "sepolia", 2, "10000000", "2000000", nativeContractOnErc20Code],
+  ]) {
+    assert.throws(
+      () =>
+        ob.previewOrder(
+          makeOrderParams({
+            network,
+            asset: "USDT",
+            contract_version: cv,
+            noid_micro: noid,
+            quote_units: quote,
+            invite: badCode,
+          }),
+        ),
+      (e) => e instanceof ob.OrderbookError,
+      `orderbook-v2 must reject ${label}`,
+    );
+
+    const legacyBad = op.buildEvent({
+      secret: sk,
+      d: ob.newOrderId(),
+      status: "open",
+      code: badCode,
+      now: NOW,
+      expiresAt: NOW + 3600,
+      powBits: 4,
+    });
+    assert.equal(ob.parseLegacyOfferEvent(legacyBad, { now: NOW, minPowBits: 4 }).ok, false, `legacy web-v1 must reject ${label}`);
+  }
+
+  assert.throws(
+    () =>
+      ob.previewOrder(
+        makeOrderParams({
+          side: "sell-noid",
+          asset: "USDT",
+          quote_units: "2000000",
+          invite: sepoliaUsdtCode,
+        }),
+      ),
+    (e) => e instanceof ob.OrderbookError && e.code === "INVITE_SIDE_MISMATCH",
+  );
+
+  for (const badOrder of [
+    null,
+    undefined,
+    [],
+    "not-an-object",
+    { side: "buy-noid", chain: "eth", network: "sepolia", asset: "USDT", noid_micro: "not-a-bigint", quote_units: "2000000", maker_noid: BOB_NOID, maker_quote_addr: ETH_BOB_CHECK },
+    { side: "buy-noid", chain: "eth", network: "sepolia", asset: "USDT", noid_micro: "10000000", quote_units: undefined, maker_noid: BOB_NOID, maker_quote_addr: ETH_BOB_CHECK },
+    { side: "buy-noid", chain: "eth", network: "sepolia", asset: "USDT", noid_micro: "10000000", quote_units: "2000000", maker_noid: BOB_NOID, maker_quote_addr: null },
+  ]) {
+    const res = ob.crossCheckOrderInvite(sepoliaUsdtCode, badOrder);
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "INVALID_ORDER");
+  }
+});

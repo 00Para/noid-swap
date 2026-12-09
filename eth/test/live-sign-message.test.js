@@ -16,6 +16,7 @@ const { live } = require("./helpers/live-module");
 
 const SCRIPT = path.join(__dirname, "..", "scripts", "live.js");
 const DOMAIN = "no1d-swap-v1 ";
+const DOMAIN_V2 = "no1d-swap-v2 ";
 const hexOf = (text) => "0x" + Buffer.from(text, "utf8").toString("hex");
 const newKey = () => "0x" + crypto.randomBytes(32).toString("hex");
 
@@ -167,14 +168,17 @@ describe("live.js sign-message and verify-message (piece 3, P3.1)", function () 
     expect(ok.code, ok.err).to.equal(0);
   });
 
-  it("the domain rule: a message that does not start with `no1d-swap-v1 ` is not signed (exit status 1, nothing printed)", async () => {
+  it("the domain rule: a message that does not start with `no1d-swap-v1 ` or `no1d-swap-v2 ` is not signed (exit status 1, nothing printed)", async () => {
     const key = newKey();
     const refused = [
       hexOf("hello"),
       hexOf("no1d-swap-v1"), // the text without its space
+      hexOf("no1d-swap-v2"), // v2 without its space
       hexOf("No1d-swap-v1 x"),
+      hexOf("No1d-swap-v2 x"),
       hexOf(" no1d-swap-v1 x"),
-      hexOf("no1d-swap-v2 x"),
+      hexOf(" no1d-swap-v2 x"),
+      hexOf("no1d-swap-v3 x"),
       "0x19" + Buffer.from("Ethereum Signed Message:\n5hello").toString("hex"), // already an EIP-191 text
       "0x" + crypto.randomBytes(32).toString("hex"), // a 32-byte value that could be a hash
       "0xf86c0a8502540be40082520894" + "11".repeat(20) + "88", // the start of an RLP-encoded transaction
@@ -186,13 +190,48 @@ describe("live.js sign-message and verify-message (piece 3, P3.1)", function () 
       expect(r.err).to.match(/must start with the ASCII text "no1d-swap-v1 "/).and.match(/nothing was signed/);
       noKey(key, r.out, r.err);
     }
-    // exactly the prefix alone is allowed (a tuple with nothing after it is the caller's own choice)
+    // exactly either prefix alone is allowed (a tuple with nothing after it is the caller's own choice)
     const bare = await sign(key, hexOf(DOMAIN));
     expect(bare.code, bare.err).to.equal(0);
+    const bareV2 = await sign(key, hexOf(DOMAIN_V2));
+    expect(bareV2.code, bareV2.err).to.equal(0);
     // the library function refuses the same
     const w = new ethers.Wallet(key);
     await expect(live.signMessage(null, w, { messageHex: hexOf("hello") })).to.be.rejectedWith(/must start with the ASCII text/);
+    await expect(live.signMessage(null, w, { messageHex: hexOf("no1d-swap-v3 x") })).to.be.rejectedWith(/must start with the ASCII text/);
     expect(live.MESSAGE_DOMAIN).to.equal(DOMAIN);
+    expect(live.MESSAGE_DOMAINS).to.deep.equal([DOMAIN, DOMAIN_V2]);
+  });
+
+  it("signs and verifies handover-v2 (`no1d-swap-v2 `) tuples via CLI and library", async () => {
+    const key = newKey();
+    const w = new ethers.Wallet(key);
+    const v2Text = [
+      "no1d-swap-v2 addresses",
+      "aa".repeat(16),
+      "bb".repeat(32),
+      "eth:mainnet:USDT",
+      "100000000:5000000",
+      "o1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3k2y7z",
+      w.address,
+    ].join("\n");
+    const v2Hex = hexOf(v2Text);
+
+    const cliSign = await sign(key, v2Hex);
+    expect(cliSign.code, cliSign.err).to.equal(0);
+    const parsed = JSON.parse(cliSign.out);
+    expect(parsed.address).to.equal(w.address);
+    expect(parsed.signature).to.match(/^0x[0-9a-f]{130}$/);
+    noKey(key, cliSign.out, cliSign.err);
+
+    const cliVerify = await verify(w.address, v2Hex, parsed.signature);
+    expect(cliVerify.code, cliVerify.err).to.equal(0);
+    expect(JSON.parse(cliVerify.out)).to.deep.equal({ valid: true, recovered: w.address });
+
+    const libSign = await live.signMessage(null, w, { messageHex: v2Hex });
+    expect(libSign).to.deep.equal(parsed);
+    const libVerify = await live.verifyMessage(null, null, { address: w.address, messageHex: v2Hex, signature: libSign.signature });
+    expect(libVerify).to.deep.equal({ valid: true, recovered: w.address });
   });
 
   it("--message-hex takes whole bytes only: text, an odd length, an empty message, no 0x and an over-long message are refused", async () => {

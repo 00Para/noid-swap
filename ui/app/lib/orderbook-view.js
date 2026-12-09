@@ -969,6 +969,22 @@ function parseMakerQuotesFile(filePath, opts = {}) {
     if (!st.isFile()) {
       return { ok: false, code: "NOT_A_FILE", reason: "Maker quotes path is not a regular file." };
     }
+    if (process.platform !== "win32") {
+      if (typeof process.geteuid === "function" && typeof st.uid === "number" && st.uid !== process.geteuid()) {
+        return {
+          ok: false,
+          code: "INSECURE_OWNERSHIP",
+          reason: "Maker quotes file must be owned by the current user.",
+        };
+      }
+      if (typeof st.nlink === "number" && st.nlink !== 1) {
+        return {
+          ok: false,
+          code: "HARDLINK_REFUSED",
+          reason: "Maker quotes file must have link count 1.",
+        };
+      }
+    }
     if (st.size > MAX_MAKER_QUOTES_BYTES) {
       return {
         ok: false,
@@ -997,6 +1013,13 @@ function parseMakerQuotesFile(filePath, opts = {}) {
     const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
     if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
       return { ok: false, code: "BOM", reason: "Maker quotes file must not start with a UTF-8 BOM." };
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      return {
+        ok: false,
+        code: "INSECURE_PERMISSIONS",
+        reason: "Maker quotes file must be owner-only (mode 0600).",
+      };
     }
     let text;
     try {

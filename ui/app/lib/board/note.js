@@ -60,7 +60,10 @@ function secretBytes(k) {
   } else if (k instanceof Uint8Array && k.length === 32) b = Buffer.from(k);
   else fail("bad_key", "a secret key is 32 bytes");
   const v = BigInt("0x" + b.toString("hex"));
-  if (v <= 0n || v >= N) fail("bad_key", "secret key out of range");
+  if (v <= 0n || v >= N) {
+    b.fill(0);
+    fail("bad_key", "secret key out of range");
+  }
   return b;
 }
 
@@ -75,7 +78,12 @@ function generateSecretKey() {
 
 /** The x-only public key (64 hex) of a secret key. */
 function getPublicKey(secret) {
-  return toHex(schnorr.getPublicKey(secretBytes(secret)));
+  const sk = secretBytes(secret);
+  try {
+    return toHex(schnorr.getPublicKey(sk));
+  } finally {
+    sk.fill(0);
+  }
 }
 
 // ---- serialization (NIP-01)
@@ -132,15 +140,19 @@ const NOTE_KEYS = ["id", "pubkey", "created_at", "kind", "tags", "content", "sig
  */
 function finalizeEvent(template, secret, { auxRand } = {}) {
   const sk = secretBytes(secret);
-  const pubkey = toHex(schnorr.getPublicKey(sk));
-  for (const k of Object.keys(template || {})) if (!["created_at", "kind", "tags", "content", "pubkey"].includes(k)) fail("bad_note", `unexpected property ${k} in a template`);
-  if (template.pubkey !== undefined && template.pubkey !== pubkey) fail("bad_note", "the template names another pubkey than the key");
-  const ev = { pubkey, created_at: template.created_at, kind: template.kind, tags: template.tags, content: template.content };
-  const why = shapeProblem(ev, { strings: true });
-  if (why) fail("bad_note", why);
-  const id = idOf(ev);
-  const sig = toHex(schnorr.sign(Buffer.from(id, "hex"), sk, auxRand === undefined ? crypto.randomBytes(32) : auxRand));
-  return { id, pubkey, created_at: ev.created_at, kind: ev.kind, tags: ev.tags, content: ev.content, sig };
+  try {
+    const pubkey = toHex(schnorr.getPublicKey(sk));
+    for (const k of Object.keys(template || {})) if (!["created_at", "kind", "tags", "content", "pubkey"].includes(k)) fail("bad_note", `unexpected property ${k} in a template`);
+    if (template.pubkey !== undefined && template.pubkey !== pubkey) fail("bad_note", "the template names another pubkey than the key");
+    const ev = { pubkey, created_at: template.created_at, kind: template.kind, tags: template.tags, content: template.content };
+    const why = shapeProblem(ev, { strings: true });
+    if (why) fail("bad_note", why);
+    const id = idOf(ev);
+    const sig = toHex(schnorr.sign(Buffer.from(id, "hex"), sk, auxRand === undefined ? crypto.randomBytes(32) : auxRand));
+    return { id, pubkey, created_at: ev.created_at, kind: ev.kind, tags: ev.tags, content: ev.content, sig };
+  } finally {
+    sk.fill(0);
+  }
 }
 
 /** An unsigned note with its id (a "rumor", NIP-59). */

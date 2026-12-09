@@ -8,6 +8,8 @@
   const DEFAULT_DEVNET_PROGRAM_ID = "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU";
   const DEFAULT_PROFILES = ["sol-devnet", "sol-rehearsal", "sol-mainnet"];
   const DEFAULT_ASSETS = ["sol", "usdc", "usdt"];
+  const REMOTE_NOID_STATEMENT =
+    "I understand that this swap reads the Parano1d chain through two public nodes, not my own. Both see my IP address and my swap's queries, and if the two work together they can lie about the chain. A local Parano1d node is safer.";
   const HTLC_ACTIONS = [
     { id: "lock", label: "Lock SOL/SPL", expectedKey: "lock" },
     { id: "claim", label: "Claim SOL/SPL", expectedKey: "claim" },
@@ -74,6 +76,7 @@
       rpc2: "",
       noidRpc: "",
       noidRpc2: "",
+      noidMode: "local",
       noidRpc2IsRemote: false,
       solRpc2IsRemote: false,
       allowSingleRpc: true,
@@ -598,6 +601,7 @@
       if (!s || typeof s !== "object") return;
       if (s.noid_mode === "remote") {
         // Remote Parano1d mode: never silently fall back to local 127.0.0.1:9601.
+        ui.config.noidMode = "remote";
         ui.config.remoteNoidAck = s.noid_remote_ack === true;
         if (s.noid_remote_ack === true) {
           if (!ui.config.noidRpc.trim() && typeof s.noid_remote_rpc === "string" && s.noid_remote_rpc.trim() && !s.noid_remote_rpc.includes("…")) {
@@ -609,6 +613,7 @@
         }
         ui.config.noidRpc2IsRemote = true;
       } else {
+        ui.config.noidMode = "local";
         ui.config.remoteNoidAck = false;
         if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
           ui.config.noidRpc = s.noid_rpc.trim();
@@ -1156,11 +1161,33 @@
     });
   }
 
+  function isRemoteNoidUrlUi(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return false;
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol === "https:") return true;
+      if (u.protocol === "http:") {
+        const h = (u.hostname || "").toLowerCase();
+        return h !== "127.0.0.1" && h !== "localhost" && h !== "::1" && h !== "[::1]";
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function effectiveAutopilotStatements(ap) {
+    const base = ap && Array.isArray(ap.statements_required) ? ap.statements_required : [];
+    const remoteActive = ui.config.noidMode === "remote" || isRemoteNoidUrlUi(ui.config.noidRpc);
+    if (!remoteActive || base.some((s) => s && s.id === "remote_noid_nodes")) return base;
+    return [...base, { id: "remote_noid_nodes", text: REMOTE_NOID_STATEMENT }];
+  }
+
   function canArmAutopilot(swap, ap) {
     if (!swap || !ap || isSwapTerminal(swap)) return false;
     if (ui.busy || isSwapMainnetBlocked(swap)) return false;
     if (ui.autopilotForm.swapId !== swap.id) return false;
-    const reqStmts = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+    const reqStmts = effectiveAutopilotStatements(ap);
     for (const st of reqStmts) {
       if (!st || !st.id || ui.autopilotForm.statements[st.id] !== true) return false;
     }
@@ -1193,7 +1220,7 @@
       return;
     }
     const reqSwapId = swap.id;
-    const reqStmts = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+    const reqStmts = effectiveAutopilotStatements(ap);
     const statements = {};
     for (const st of reqStmts) {
       if (st && st.id && ui.autopilotForm.statements[st.id] === true) statements[st.id] = true;
@@ -3209,7 +3236,7 @@
           })
         );
         if (!isSwapTerminal(swap)) {
-          const reqStmts = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+          const reqStmts = effectiveAutopilotStatements(ap);
           const stmtNodes = reqStmts.map((st) => {
             const cb = makeEl("input", {
               id: `sol-ap-stmt-${st.id}`,

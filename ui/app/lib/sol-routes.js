@@ -688,7 +688,9 @@ function createSolRoutes(opts = {}) {
           body: { ok: false, error: "Solana autopilot is not enabled in this session." },
         };
       }
-      const autopilot = opts.solAutopilot.status(decoded);
+      const isRemote = Boolean(resolveProgramRemoteNoid());
+      const rawAutopilot = opts.solAutopilot.status(decoded, { remoteNoid: isRemote });
+      const autopilot = attachRemoteStatementIfNeeded(rawAutopilot, isRemote);
       return {
         status: 200,
         body: { ok: true, autopilot },
@@ -764,6 +766,16 @@ function createSolRoutes(opts = {}) {
     if (Array.isArray(statements)) return statements.includes("remote_noid_nodes");
     if (statements && typeof statements === "object") return statements.remote_noid_nodes === true;
     return false;
+  }
+
+  function attachRemoteStatementIfNeeded(ap, isRemote) {
+    if (!isRemote || !ap || typeof ap !== "object") return ap;
+    const base = Array.isArray(ap.statements_required) ? ap.statements_required : [];
+    if (base.some((s) => s && s.id === "remote_noid_nodes")) return ap;
+    return {
+      ...ap,
+      statements_required: [...base, { id: "remote_noid_nodes", text: NR.REMOTE_STATEMENT }],
+    };
   }
 
   /** Bob's swap file from one of his own posted offers (0.4.1): the name, the terms, the Solana address and the sealed key all come from the offer's folder. */
@@ -1180,13 +1192,15 @@ function createSolRoutes(opts = {}) {
           }
         }
 
-        const autopilot = opts.solAutopilot.arm({
+        const rawAutopilot = opts.solAutopilot.arm({
           swapId: id,
           statements,
           typedAmount,
           autoSweep,
           sweepTo,
+          remoteNoid: isRemoteArm,
         });
+        const autopilot = attachRemoteStatementIfNeeded(rawAutopilot, isRemoteArm);
 
         if (hasAnyRpcHint && typeof opts.setSolRpcConfig === "function") {
           opts.setSolRpcConfig(id, {

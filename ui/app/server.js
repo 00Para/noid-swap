@@ -5191,6 +5191,7 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
       solRpc2IsRemote,
       allowSingleRpc,
       allowPlainHttp,
+      remoteNoid: Boolean((effPsNoid && effPsNoid.remote) || (typeof noidRpc === "string" && NR.isRemoteNoidUrl(noidRpc))),
       mainnetBlocked: Boolean(swap.mainnetBlocked),
       noidWalletConfigured: Boolean(solDeps && solDeps.walletPath),
     };
@@ -5203,6 +5204,11 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
     now,
     intervalMs: intervalMs !== undefined ? intervalMs : solDeps.solAutopilotIntervalMs,
     tickCooldownMs: tickCooldownMs !== undefined ? tickCooldownMs : solDeps.solAutopilotTickCooldownMs,
+    isRemoteNoid: () => {
+      const cur = readProgramSettings();
+      const eff = cur ? programsettings.effectiveNoid(cur) : null;
+      return Boolean(eff && eff.remote);
+    },
     listSwaps: () => {
       try {
         return solOpsInst.listSolSwaps().swaps;

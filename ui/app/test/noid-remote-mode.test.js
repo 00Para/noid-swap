@@ -1043,3 +1043,148 @@ test("NEW-LOW-1 regression: server.readRemoteNoidTipPair streams responses and c
   assert.equal(readsAfterCap, 0);
   assert.ok(totalReads < 40, "must abort streaming before draining the full 2.5 MiB payload");
 });
+
+
+test("Track 3B UX polish: sol-autopilot + sol-routes + sol-panel expose and enforce remote_noid_nodes in statements_required when remote Parano1d mode is active", async () => {
+  const solAutopilotMod = require("../lib/sol-autopilot");
+  const solRoutesMod = require("../lib/sol-routes");
+
+  // 1. requiredSolStatements appends remote_noid_nodes iff remoteNoid === true
+  const solSwap = {
+    id: "sol-remote-ap",
+    role: "bob",
+    profile: "sol-mainnet",
+    asset: "sol",
+    phase: "noid_funded",
+    isTerminal: false,
+    mainnetBlocked: false,
+    hasSolKey: true,
+    programId: "11111111111111111111111111111111",
+    mint: "11111111111111111111111111111111",
+    hashlock: "aa".repeat(32),
+    contractRoot: "bb".repeat(32),
+    timelock: 1_800_000_000,
+    amountMicronoid: "100000000", // 100 NOID (<= 500 NOID cap)
+    solAmountUnits: "500000000", // 0.5 SOL (<= 1.5 SOL cap)
+    aliceNoid: "pn1qalice",
+    bobNoid: "pn1qbob",
+    aliceReceiver: "11111111111111111111111111111111",
+    bobSender: "11111111111111111111111111111111",
+  };
+
+  const localStmts = solAutopilotMod.requiredSolStatements(solSwap, { remoteNoid: false });
+  assert.equal(localStmts.some((s) => s.id === "remote_noid_nodes"), false);
+
+  const remoteStmts = solAutopilotMod.requiredSolStatements(solSwap, { remoteNoid: true });
+  assert.equal(remoteStmts.length, localStmts.length + 1);
+  assert.deepEqual(remoteStmts[remoteStmts.length - 1], {
+    id: "remote_noid_nodes",
+    text: NR.REMOTE_STATEMENT,
+  });
+
+  const usdcRemoteStmts = solAutopilotMod.requiredSolStatements({ ...solSwap, asset: "usdc" }, { remoteNoid: true });
+  assert.deepEqual(
+    usdcRemoteStmts.map((s) => s.id),
+    ["stay_on", "no_manual_steps", "spl_freeze_risk", "remote_noid_nodes"]
+  );
+
+  // 2. Real createSolAutopilot instance + sol-routes GET/POST flow
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-sol-ap-remote-"));
+  try {
+    const solDir = path.join(tmpDir, "sol");
+    fs.mkdirSync(solDir, { mode: 0o700 });
+    const liveJsPath = path.join(tmpDir, "live.js");
+    fs.writeFileSync(liveJsPath, "// fake sol live.js for test\n", { mode: 0o600 });
+
+    let remoteActive = false;
+    const ap = solAutopilotMod.createSolAutopilot({
+      solDir,
+      liveJsPath,
+      readSwap: () => solSwap,
+      isRemoteNoid: () => remoteActive,
+    });
+
+    const routeHandler = solRoutesMod.createSolRoutes({
+      solDir,
+      solOps: { getSwap: () => solSwap },
+      solAutopilot: ap,
+      authToken: null,
+      getProgramSettings: () =>
+        remoteActive
+          ? { noid_mode: "remote", noid_remote_ack: true, noid_remote_rpc: R1, noid_remote_rpc2: R2 }
+          : { noid_mode: "local", noid_rpc: "http://127.0.0.1:9601", noid_rpc2: "" },
+    });
+
+    const invokeGet = async (pathname) => {
+      let status = 0;
+      let raw = "";
+      const res = {
+        writeHead(code) { status = code; },
+        end(chunk) { if (chunk) raw += String(chunk); },
+      };
+      await routeHandler.handleGet({ method: "GET", url: pathname, headers: { host: "127.0.0.1:3847" } }, res, pathname);
+      return { status, body: JSON.parse(raw) };
+    };
+
+    const invokePost = async (pathname, payload) => {
+      let status = 0;
+      let raw = "";
+      const res = {
+        writeHead(code) { status = code; },
+        end(chunk) { if (chunk) raw += String(chunk); },
+      };
+      const req = {
+        method: "POST",
+        url: pathname,
+        headers: { host: "127.0.0.1:3847", origin: "http://127.0.0.1:3847", "content-type": "application/json" },
+      };
+      await routeHandler.handlePost(req, res, pathname, payload);
+      return { status, body: JSON.parse(raw) };
+    };
+
+    // (a) Local mode GET status omits remote_noid_nodes
+    const localGet = await invokeGet("/api/sol/swaps/sol-remote-ap/autopilot");
+    assert.equal(localGet.status, 200);
+    assert.equal(localGet.body.autopilot.statements_required.some((s) => s.id === "remote_noid_nodes"), false);
+
+    // Arm in local mode without remote_noid_nodes succeeds
+    const localArm = await invokePost("/api/sol/swaps/autopilot/arm", {
+      id: "sol-remote-ap",
+      statements: { stay_on: true, no_manual_steps: true },
+      typed_amount: "0.5 SOL",
+    });
+    assert.equal(localArm.status, 200);
+    assert.equal(localArm.body.autopilot.armed, true);
+
+    // (b) Switching to remote mode invalidates the local-mode approval (missing remote_noid_nodes)
+    // AND GET status exposes remote_noid_nodes in statements_required so the UI renders the checkbox!
+    remoteActive = true;
+    const remoteGet = await invokeGet("/api/sol/swaps/sol-remote-ap/autopilot");
+    assert.equal(remoteGet.status, 200);
+    assert.equal(remoteGet.body.autopilot.armed, false, "local approval lacking remote_noid_nodes must be invalidated in remote mode");
+    assert.equal(remoteGet.body.autopilot.valid, false);
+    assert.match(remoteGet.body.autopilot.invalid_reason, /remote_noid_nodes/);
+    const remoteReq = remoteGet.body.autopilot.statements_required;
+    assert.ok(remoteReq.some((s) => s.id === "remote_noid_nodes" && s.text === NR.REMOTE_STATEMENT));
+
+    // (c) Re-arming in remote mode with every required checkbox (including remote_noid_nodes) succeeds!
+    const checked = {};
+    for (const st of remoteReq) checked[st.id] = true;
+    const remoteArm = await invokePost("/api/sol/swaps/autopilot/arm", {
+      id: "sol-remote-ap",
+      statements: checked,
+      typed_amount: "0.5 SOL",
+    });
+    assert.equal(remoteArm.status, 200);
+    assert.equal(remoteArm.body.autopilot.armed, true);
+    assert.equal(remoteArm.body.autopilot.valid, true);
+    assert.ok(remoteArm.body.autopilot.statements_required.some((s) => s.id === "remote_noid_nodes"));
+
+    // (d) sol-panel.js exposes effectiveAutopilotStatements & REMOTE_NOID_STATEMENT fallback
+    const solPanelSrc = fs.readFileSync(path.join(__dirname, "../sol-panel.js"), "utf8");
+    assert.match(solPanelSrc, /function effectiveAutopilotStatements\(ap\)/);
+    assert.match(solPanelSrc, /id:\s*"remote_noid_nodes"/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

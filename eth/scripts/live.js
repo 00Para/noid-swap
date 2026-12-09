@@ -192,7 +192,7 @@
  *                    and recomputes the address: `address --key-stdin [--expect ADDRESS]` prints the address of the key on stdin, and refuses when --expect differs.
  *   sign-message --key-stdin|--key-file F --message-hex 0x..   signs one EIP-191 personal message (the bytes given as 0x-hex, nothing else is accepted) with the key and prints
  *                    JSON {address, signature} (the signature: 65 bytes, 0x + 130 hex, v 27 or 28). Offline: no node, no network. Exactly one of the two key flags. DOMAIN RULE: the
- *                    tool refuses (exit status 1, nothing signed) unless the message bytes start with the ASCII text `no1d-swap-v1 ` (the handover's tuples do), so a signature of
+ *                    tool refuses (exit status 1, nothing signed) unless the message bytes start with the ASCII text `no1d-swap-v1 ` or `no1d-swap-v2 ` (the handover's tuples do), so a signature of
  *                    this command can never be read as another protocol's message, and the EIP-191 prefix (the byte 0x19 first) keeps it from being a valid Ethereum transaction.
  *                    At most 2,048 bytes. The key is registered as a secret (scrubbed from every message) and is never printed.
  *   verify-message --address ADDR --message-hex 0x.. --signature 0x..   read-only, offline, no key: recovers the signer of the EIP-191 message and prints JSON {valid, recovered};
@@ -4033,8 +4033,9 @@ async function keyAddress(_provider, signer, args) {
   return { address: a, matchesExpected: expected === null ? null : true };
 }
 
-/** The ASCII text every message of sign-message must start with (the handover's tuples, piece 3). */
+/** The ASCII domain prefixes that sign-message accepts (the handover v1 and v2 tuples only). */
 const MESSAGE_DOMAIN = "no1d-swap-v1 ";
+const MESSAGE_DOMAINS = Object.freeze(["no1d-swap-v1 ", "no1d-swap-v2 "]);
 const MESSAGE_MAX_BYTES = 2048;
 
 /** A message given as 0x-hex bytes; anything else (text, an odd length, an empty message, too long) is refused. */
@@ -4045,14 +4046,19 @@ function messageBytes(v) {
   return bytes;
 }
 
-/** sign-message: an EIP-191 personal-message signature by the key, only over a message that starts with the domain text. Offline. */
+/** sign-message: an EIP-191 personal-message signature by the key, only over a message that starts with an allowlisted domain prefix. Offline. */
 async function signMessage(_provider, signer, args) {
   requireSigner(signer);
   const bytes = messageBytes(need(args, "messageHex", "message-hex"));
   registerSecret(signer.privateKey);
-  const head = Buffer.from(MESSAGE_DOMAIN, "ascii");
-  if (bytes.length < head.length || !Buffer.from(bytes.subarray(0, head.length)).equals(head)) {
-    throw new UserError(`refusing to sign: the message must start with the ASCII text "${MESSAGE_DOMAIN}" (this command signs the handover's tuples only); nothing was signed`);
+  const matched = MESSAGE_DOMAINS.some((prefix) => {
+    const head = Buffer.from(prefix, "ascii");
+    return bytes.length >= head.length && Buffer.from(bytes.subarray(0, head.length)).equals(head);
+  });
+  if (!matched) {
+    throw new UserError(
+      `refusing to sign: the message must start with the ASCII text "no1d-swap-v1 " or "no1d-swap-v2 " (this command signs the handover's tuples only); nothing was signed`,
+    );
   }
   return { address: await signer.getAddress(), signature: await signer.signMessage(bytes) };
 }
@@ -6612,7 +6618,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  keygen, keygenStdout, balance, keyAddress, signMessage, verifyMessage, MESSAGE_DOMAIN, deploy, lock, claim, refund, send, sweep, reserve, status,
+  keygen, keygenStdout, balance, keyAddress, signMessage, verifyMessage, MESSAGE_DOMAIN, MESSAGE_DOMAINS, deploy, lock, claim, refund, send, sweep, reserve, status,
   loadSigner, checkKeyFileMode, receiverCodeVerdict, readReceiverCode, signerFromKeyText, readKeyStdin, LOCK_GAS_RESERVE, REFUND_GAS_RESERVE, TRANSFER_GAS, SWEEP_GAS_CAP, sweepGasLimit, RESERVE_FLOOR_WEI, lockedEventsFor, withMargin, computeLockIdLocal, computeLockIdErc20Local, parseArgs, UserError, explain, ALLOWED_CHAIN_IDS, MAINNET_WARNING,
   getLogsChunked, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, DEFAULT_MARGIN_S, PROFILE_MAX_ETH_WEI, PROFILE_MAX_ERC20_UNITS,
   appendRevealFee, readRevealFees, revealFeesPath, readRevealSidecar, readRevealSidecarOf, leftoverSidecarTmpFiles, writeRevealSidecar, revealSidecarPath, REVEAL_SIDECAR_SUFFIX, claimLockPath, CLAIM_LOCK_SUFFIX, execute, makeProvider, sendGuard,
