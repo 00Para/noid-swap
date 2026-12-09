@@ -1189,7 +1189,6 @@ test("Track 3B UX polish: sol-autopilot + sol-routes + sol-panel expose and enfo
   }
 });
 
-
 test("Track 3B Audit [MEDIUM-1 + LOW-4]: sol-autopilot/server/sol-routes enforce remote_noid_nodes & REMOTE_CAPS on implicit remote noidRpc & cached hints, and sol-panel isRemoteNoidUrlUi excludes loopback https", async () => {
   const solAutopilotMod = require("../lib/sol-autopilot");
   const solRoutesMod = require("../lib/sol-routes");
@@ -1315,4 +1314,30 @@ test("Track 3B Audit [MEDIUM-1 + LOW-4]: sol-autopilot/server/sol-routes enforce
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("PUBLIC_PRESET (rpc1 + rpc2) passes pairProblem, keeps defaults local, and settings preset never auto-ticks ack", () => {
+  assert.ok(NR.PUBLIC_PRESET && typeof NR.PUBLIC_PRESET.first === "string" && typeof NR.PUBLIC_PRESET.second === "string");
+  assert.equal(NR.PUBLIC_PRESET.first, "https://rpc1.no1dwallet.tech");
+  assert.equal(NR.PUBLIC_PRESET.second, "https://rpc2.no1dwallet.tech");
+  assert.equal(NR.pairProblem(NR.PUBLIC_PRESET.first, NR.PUBLIC_PRESET.second), null);
+  assert.equal(NR.isRemoteNoidUrl(NR.PUBLIC_PRESET.first), true);
+  assert.equal(NR.isRemoteNoidUrl(NR.PUBLIC_PRESET.second), true);
+
+  // Defaults stay local and unpopulated (zero automatic remote contact)
+  const d = PS.defaults();
+  assert.equal(d.noid_mode, "local");
+  assert.equal(d.noid_remote_rpc, null);
+  assert.equal(d.noid_remote_rpc2, null);
+  assert.equal(d.noid_remote_ack, false);
+
+  // Settings UI preset button exists, fills rpc1/rpc2 + remote mode, and never auto-ticks noid_remote_ack
+  const progSrc = fs.readFileSync(path.join(__dirname, "../program.js"), "utf8");
+  assert.match(progSrc, /id: `\$\{F\}-fill-public-noid`/);
+  assert.match(progSrc, /https:\/\/rpc1\.no1dwallet\.tech/);
+  assert.match(progSrc, /https:\/\/rpc2\.no1dwallet\.tech/);
+  assert.match(progSrc, /00-operated nodes on separate European providers/);
+  const btnBlock = progSrc.slice(progSrc.indexOf("fill-public-noid"), progSrc.indexOf("public-noid-preset")).replace(/\/\/.*$/gm, "");
+  assert.ok(!btnBlock.includes("noid_remote_ack"), "preset click handler must never auto-tick noid_remote_ack");
+  assert.ok(!btnBlock.includes("submit("), "preset click handler must never auto-save settings");
 });

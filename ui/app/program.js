@@ -2479,8 +2479,8 @@
     T(["noid_rpc"], "Local Parano1d node address", "An http://127.0.0.1:… address. Used in the Local node mode."),
     T(["noid_rpc2"], "Second Parano1d node (optional)", "A second opinion on the chain.", { nullable: true }),
     { path: ["noid_rpc2_remote"], label: "The second Parano1d node is on another machine", kind: "check" },
-    T(["noid_remote_rpc"], "Public Parano1d node 1 (https://)", "Only for the mode Two public HTTPS nodes. No address is suggested: enter two public nodes of two different operators that you trust not to work together.", { nullable: true }),
-    T(["noid_remote_rpc2"], "Public Parano1d node 2 (https://)", "A different host name from node 1. Both are needed: one public node is refused. The addresses are never shown in full again after you save them.", { nullable: true }),
+    T(["noid_remote_rpc"], "Public Parano1d node 1 (https://)", "Only for the mode Two public HTTPS nodes. Enter two public nodes of two different operators, or use the 1-click No1d public nodes preset above.", { nullable: true }),
+    T(["noid_remote_rpc2"], "Public Parano1d node 2 (https://)", "A different host name from node 1. Both are needed: one public node is refused. Any path or query API key is never shown in full again after you save.", { nullable: true }),
     { path: ["noid_remote_ack"], label: "I understand: two public nodes see this computer's IP address and my swap queries, and if the two work together they can lie about the Parano1d chain. A local node is safer. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, 1.5 SOL, 0.005 BTC, and 250 USDT or USDC (or the profile's lower limit) while I use public nodes.", kind: "check" },
     { group: "Ethereum node (mainnet)", line: "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address.", one: true },
     T(["eth", "production", "rpc"], "Mainnet node", "An https:// address."),
@@ -2572,6 +2572,24 @@
       for (const k of [spec.path.join("."), key, spec.path.length === 1 ? spec.path[0] : null]) if (k) by[k] = f;
       ctl.push({ spec, control, f, advanced: sect.advanced === true, multichain: sect.multichain === true });
       sect.grid.appendChild(f.box);
+      if (key === "noid_mode") {
+        const presetBtn = el("button", { type: "button", class: "btn sm", id: `${F}-fill-public-noid` }, "Use No1d public nodes (rpc1 + rpc2)");
+        const presetNote = el("p", {
+          class: "hint",
+          text: "Fills https://rpc1.no1dwallet.tech and https://rpc2.no1dwallet.tech (two 00-operated nodes on separate European providers — uptime redundancy, not independent-operator trust). You can replace either URL with another operator's node anytime; tick the notice below and save.",
+        });
+        presetBtn.addEventListener("click", () => {
+          const modeCtl = ctl.find((c) => c.spec.path.join("_") === "noid_mode");
+          const r1Ctl = ctl.find((c) => c.spec.path.join("_") === "noid_remote_rpc");
+          const r2Ctl = ctl.find((c) => c.spec.path.join("_") === "noid_remote_rpc2");
+          if (modeCtl) modeCtl.control.value = "remote";
+          if (r1Ctl) r1Ctl.control.value = "https://rpc1.no1dwallet.tech";
+          if (r2Ctl) r2Ctl.control.value = "https://rpc2.no1dwallet.tech";
+          // Never auto-tick noid_remote_ack or auto-save: user must explicitly read, tick, and click Save settings.
+          note.textContent = "No1d public nodes filled (rpc1 + rpc2). Tick the notice below and click Save settings to connect.";
+        });
+        sect.grid.appendChild(el("div", { class: "field", id: `${F}-public-noid-preset` }, presetBtn, presetNote));
+      }
     }
     // the alert address: write-only
     const alertSet = typeof S.alert_url === "string" ? S.alert_url.length > 0 : S.alert_url === true;

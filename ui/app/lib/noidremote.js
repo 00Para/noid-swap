@@ -66,6 +66,12 @@ const REMOTE_NODES_NOTE =
 const REMOTE_STATEMENT =
   "I understand that this swap reads the Parano1d chain through two public nodes, not my own. Both see my IP address and my swap's queries, and if the two work together they can lie about the chain. A local Parano1d node is safer.";
 
+/** Optional 1-click public Parano1d HTTPS preset for zero-sync onboarding (both 00-operated on separate European providers; uptime redundancy, not independent-operator trust). */
+const PUBLIC_PRESET = Object.freeze({
+  first: "https://rpc1.no1dwallet.tech",
+  second: "https://rpc2.no1dwallet.tech",
+});
+
 const PRIVATE_SUFFIX = /\.(?:localhost|local|localdomain|internal|intranet|lan|home|home\.arpa|corp|private)$/;
 
 /** The host name of an https address as the URL parser reads it, lower case, no trailing dot; null for anything that is not a parseable address. */
@@ -186,4 +192,4 @@ function capped(profileCap, kind, opts) {
   return c < profileCap ? c : profileCap;
 }
 
-module.exports = { MAX_URL, REMOTE_CAPS, REMOTE_NODES_NOTE, REMOTE_STATEMENT, hostKey, remoteUrlProblem, isRemoteNoidUrl, pairProblem, capFor, capTextFor, capped };
+module.exports = { MAX_URL, REMOTE_CAPS, REMOTE_NODES_NOTE, REMOTE_STATEMENT, PUBLIC_PRESET, hostKey, remoteUrlProblem, isRemoteNoidUrl, pairProblem, capFor, capTextFor, capped };
