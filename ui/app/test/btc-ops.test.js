@@ -2014,6 +2014,7 @@ test("Audit 6B MEDIUM-3: createBtcSwap without h_create on btc-mainnet requires 
           id: "m3-diverge",
           noidRpc: "https://n1.example.com",
           noidRpc2: "https://n2.example.com",
+          remoteNoidAck: true,
         },
         {
           btcDir: dir,
@@ -2036,6 +2037,7 @@ test("Audit 6B MEDIUM-3: createBtcSwap without h_create on btc-mainnet requires 
       id: "m3-ok-main",
       noidRpc: "https://n1.example.com",
       noidRpc2: "https://n2.example.com",
+      remoteNoidAck: true,
     },
     {
       btcDir: dir,

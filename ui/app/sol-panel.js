@@ -596,14 +596,27 @@
       const r = await apiJson("GET", "/api/settings");
       const s = r && r.settings;
       if (!s || typeof s !== "object") return;
-      if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
-        ui.config.noidRpc = s.noid_rpc.trim();
-      }
-      if (!ui.config.noidRpc2.trim() && typeof s.noid_rpc2 === "string" && s.noid_rpc2.trim()) {
-        ui.config.noidRpc2 = s.noid_rpc2.trim();
-      }
-      if (s.noid_rpc2_remote === true) {
+      if (s.noid_mode === "remote") {
+        // Remote Parano1d mode: never silently fall back to local 127.0.0.1:9601.
+        if (s.noid_remote_ack === true) {
+          if (!ui.config.noidRpc.trim() && typeof s.noid_remote_rpc === "string" && s.noid_remote_rpc.trim() && !s.noid_remote_rpc.includes("…")) {
+            ui.config.noidRpc = s.noid_remote_rpc.trim();
+          }
+          if (!ui.config.noidRpc2.trim() && typeof s.noid_remote_rpc2 === "string" && s.noid_remote_rpc2.trim() && !s.noid_remote_rpc2.includes("…")) {
+            ui.config.noidRpc2 = s.noid_remote_rpc2.trim();
+          }
+        }
         ui.config.noidRpc2IsRemote = true;
+      } else {
+        if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
+          ui.config.noidRpc = s.noid_rpc.trim();
+        }
+        if (!ui.config.noidRpc2.trim() && typeof s.noid_rpc2 === "string" && s.noid_rpc2.trim()) {
+          ui.config.noidRpc2 = s.noid_rpc2.trim();
+        }
+        if (s.noid_rpc2_remote === true) {
+          ui.config.noidRpc2IsRemote = true;
+        }
       }
       if (!ui.noidPayoutPrefilled) {
         ui.noidPayoutPrefilled = true;

@@ -19,6 +19,7 @@ const fs = require("fs");
 const path = require("path");
 const childProcess = require("child_process");
 const runsettings = require("./runsettings");
+const NR = require("./noidremote");
 const { MAINNET_PROFILES } = require("./swapform");
 const BS = require("./backupset");
 
@@ -158,21 +159,35 @@ function defaultVerifySwap(program) {
   };
 }
 
-/** Validates optional Parano1d node address overrides (mainnet Bob requires a loopback Parano1d node). */
+/** Validates optional Parano1d node address overrides (strict URL rules, mainnet Bob loopback rule, and fail-closed dual remote pair check). */
 function applyNodeOverrides(runObj, overrides) {
   if (!overrides || typeof overrides !== "object") return { ok: true, runObj };
   const next = { ...runObj };
   for (const field of ["noid_rpc", "noid_rpc2"]) {
     if (overrides[field] === undefined || overrides[field] === null || overrides[field] === "") continue;
-    const val = String(overrides[field]).trim();
-    if (!/^https?:\/\/[^\s]+$/i.test(val)) {
-      return { ok: false, why: "That node address is not valid: it must start with http:// or https://." };
+    if (typeof overrides[field] !== "string") {
+      return { ok: false, why: "That node address is not valid: text expected." };
+    }
+    const val = overrides[field].trim();
+    const prob = runsettings.urlProblem(val, { anyHttp: false });
+    if (prob) {
+      return { ok: false, why: `That node address is not valid: ${prob}.` };
     }
     // Mainnet Bob requires a local loopback Parano1d node (runsettings / nodecheck rule).
     if (MAINNET_PROFILES.has(next.profile) && next.role === "bob" && field === "noid_rpc" && !runsettings.isLoopbackUrl(val)) {
       return { ok: false, why: "On mainnet, when you sell EVM coins, USDT or USDC, your Parano1d node must be on this computer (127.0.0.1 or [::1])." };
     }
     next[field] = val;
+  }
+  if (NR.isRemoteNoidUrl(next.noid_rpc)) {
+    const pairProb = NR.pairProblem(next.noid_rpc, next.noid_rpc2);
+    if (pairProb) {
+      return { ok: false, why: `Remote Parano1d node override refused (${pairProb.key}): ${pairProb.why}.` };
+    }
+    next.noid_rpc2_remote = true;
+    next.single_node_ok = false;
+  } else if (next.noid_rpc && next.noid_rpc2 && runsettings.sameNodeUrl(next.noid_rpc, next.noid_rpc2)) {
+    return { ok: false, why: "The second Parano1d node must be different from the first." };
   }
   return { ok: true, runObj: next };
 }

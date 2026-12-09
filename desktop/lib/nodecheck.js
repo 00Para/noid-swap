@@ -195,9 +195,15 @@ function hasProductionRun(runsDir, fsApi) {
 }
 
 function num(v) {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
-  if (typeof v === "string" && /^0x[0-9a-fA-F]+$/.test(v)) return Number(BigInt(v));
+  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? v : null;
+  if (typeof v === "string" && /^\d{1,16}$/.test(v)) {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  if (typeof v === "string" && /^0x[0-9a-fA-F]{1,14}$/.test(v)) {
+    const n = Number(BigInt(v));
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
   return null;
 }
 
@@ -274,7 +280,8 @@ async function checkRemoteNode({ post, now, url, checkpoint }) {
       return out;
     }
     out.chain_checked = true;
-    if (st.synced !== true || Math.floor(now() / 1000) - ts > NOID_BEHIND_S) {
+    const nowS = Math.floor(now() / 1000);
+    if (st.synced !== true || nowS - ts > NOID_BEHIND_S || ts - nowS > NOID_BEHIND_S) {
       out.state = "behind";
       return out;
     }
@@ -661,10 +668,34 @@ function createNodeCheck({
   };
   const wantedMainnetUntil = new Map(); // profile -> expiry ms for page-requested mainnet fees
   let okSinceStart = false;
-  let okMode = null;
+  let okKey = null;
+  let generation = 0;
   const lastFees = {}; // profile -> { base_fee_wei, block, at, profile }: the last good read, kept with its own time
   let timer = null;
   let running = null;
+
+  /** Non-leaked endpoint fingerprint for Parano1d settings (kept strictly in closure memory, never placed in status). */
+  function noidFingerprint(s) {
+    if (s && s.noid_mode === "remote") {
+      const r1 = typeof s.noid_remote_rpc === "string" ? s.noid_remote_rpc : "";
+      const r2 = typeof s.noid_remote_rpc2 === "string" ? s.noid_remote_rpc2 : "";
+      const ack = s.noid_remote_ack === true ? "1" : "0";
+      return `remote:${r1}\0${r2}\0${ack}`;
+    }
+    return `local:${s && typeof s.noid_rpc === "string" ? s.noid_rpc : ""}`;
+  }
+
+  function pendingNoidStatus(s) {
+    const isRemote = s && s.noid_mode === "remote";
+    return {
+      state: "error",
+      tip: null,
+      chain_checked: false,
+      ok_since_start: false,
+      checked_at: null,
+      ...(isRemote ? { mode: "remote", remote: { agreement: "unknown", skew: null, nodes: [{ state: "error" }, { state: "error" }] } } : {}),
+    };
+  }
 
   function resolveSolanaActive() {
     if (typeof solanaWanted === "function") {
@@ -719,18 +750,47 @@ function createNodeCheck({
     const wantedProfiles = configuredProfiles.filter((p) => !MAINNET_PROFILE_SET.has(p) || activeMainnets.has(p));
     const solanaActive = resolveSolanaActive();
     const remoteMode = s.noid_mode === "remote";
+    const genBefore = generation;
+    const fpBefore = noidFingerprint(s);
     const [noid, eth, solana] = await Promise.all([
       remoteMode ? checkNoidRemote({ post, now, settings: s, checkpoint }) : checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
       checkEth({ post, now, settings: s, profiles: wantedProfiles }),
       checkSolana({ post, now, settings: s, solanaActive, useMainnet }),
     ]);
-    // "answered since the program started" is earned per mode: a local node that answered earlier says nothing about two public nodes that now disagree, and the other way round
-    const mode = remoteMode ? "remote" : "local";
-    if (okMode !== mode) {
-      okMode = mode;
-      okSinceStart = false;
+    // Discard stale results if invalidate()/recheck() fired mid-flight.
+    if (generation !== genBefore) {
+      return status;
     }
-    if (noid.state === "ok") okSinceStart = true;
+    let sAfter;
+    try {
+      sAfter = unwrapSettings(settings());
+    } catch {
+      sAfter = {};
+    }
+    const fpAfter = noidFingerprint(sAfter);
+    const noidChangedMidFlight = fpAfter !== fpBefore;
+    let nextNoid;
+    if (noidChangedMidFlight) {
+      // Settings changed while the poll was in flight: discard the stale Parano1d result and reset ok_since_start.
+      okKey = null;
+      okSinceStart = false;
+      nextNoid = pendingNoidStatus(sAfter);
+    } else {
+      // "answered since the program started" is earned per mode and endpoint pair: a local node or an old remote pair says nothing about a new pair
+      if (okKey !== fpBefore) {
+        okKey = fpBefore;
+        okSinceStart = false;
+      }
+      if (noid.state === "ok") okSinceStart = true;
+      nextNoid = {
+        state: noid.state,
+        tip: noid.tip,
+        chain_checked: noid.chain_checked,
+        ok_since_start: okSinceStart,
+        checked_at: t,
+        ...(noid.mode === "remote" ? { mode: "remote", remote: noid.remote } : {}),
+      };
+    }
     for (const [profile, f] of Object.entries(eth.fees || {})) lastFees[profile] = { base_fee_wei: f.base_fee_wei, block: f.block, at: t, profile };
     // the profile the page shows: Ethereum mainnet when it has been read, else the first read one in the order of the profiles
     const order = ["production", ...configuredProfiles, "sepolia", "rehearsal"];
@@ -749,7 +809,7 @@ function createNodeCheck({
       ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null }
       : { state: "idle" };
     status = {
-      noid: { state: noid.state, tip: noid.tip, chain_checked: noid.chain_checked, ok_since_start: okSinceStart, checked_at: t, ...(noid.mode === "remote" ? { mode: "remote", remote: noid.remote } : {}) },
+      noid: nextNoid,
       eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: productionStatus, profiles: ethProfiles },
       solana,
     };
@@ -757,8 +817,35 @@ function createNodeCheck({
   }
 
   function checkOnce() {
-    if (!running) running = runOnce().finally(() => { running = null; });
+    if (!running) {
+      const p = runOnce().finally(() => {
+        if (running === p) running = null;
+      });
+      running = p;
+    }
     return running;
+  }
+
+  function invalidate() {
+    generation += 1;
+    okSinceStart = false;
+    okKey = null;
+    let cur;
+    try {
+      cur = unwrapSettings(settings());
+    } catch {
+      cur = {};
+    }
+    status = {
+      ...status,
+      noid: pendingNoidStatus(cur),
+    };
+    running = null;
+  }
+
+  function recheck() {
+    invalidate();
+    return checkOnce();
   }
 
   if (autoStart) {
@@ -770,6 +857,8 @@ function createNodeCheck({
   return {
     status: () => JSON.parse(JSON.stringify(status)),
     checkOnce,
+    invalidate,
+    recheck,
     /** The page asked for a mainnet profile's fee (defaults to "production" when omitted): only that profile's endpoints are polled for ten minutes. The first ask after an idle spell starts a check at once. */
     wantMainnet(profile) {
       const target = profile === undefined || profile === null || profile === "" ? "production" : profile;

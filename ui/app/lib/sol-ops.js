@@ -26,6 +26,7 @@ const childProcess = require("node:child_process");
 
 const secrets = require("./secrets");
 const solInvitation = require("./sol-invitation");
+const NR = require("./noidremote");
 const { decodeBech32m } = require("./bech32");
 const { HttpJsonRpc } = require("./rpc");
 
@@ -625,7 +626,11 @@ function validateOneRpcUrl(raw, allowPlainHttp, opts = {}) {
  * - Devnet requires 2 distinct RPC URLs unless `allowSingleRpc === true` is explicitly requested.
  * - Rehearsal (`localnet`) permits a single local RPC URL.
  */
-function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlainHttp = false, label = "Solana" }) {
+function hasRemoteNoidUrl(urls) {
+  return Array.isArray(urls) && urls.some((u) => NR.isRemoteNoidUrl(u));
+}
+
+function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlainHttp = false, label = "Solana", remoteNoid = false }) {
   if (profile !== undefined && profile !== null) assertKnownRpcProfile(profile);
   const mainnet = isMainnetLike(profile);
   const rehearsal = isRehearsalLike(profile);
@@ -648,6 +653,20 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
   }
   if (urls.length > 2) {
     throw solError(`At most 2 ${label} RPC URLs are supported`, { status: 400 });
+  }
+  const isRemoteNoid = label === "Parano1d" && (remoteNoid === true || hasRemoteNoidUrl(urls));
+  if (isRemoteNoid) {
+    if (allowSingleRpc === true) {
+      throw solError("Remote Parano1d mode forbids --allow-single-rpc (2 distinct public https:// Parano1d RPC URLs required)", { status: 400 });
+    }
+    const prob = NR.pairProblem(urls[0], urls[1]);
+    if (prob) {
+      throw solError(
+        `Remote Parano1d mode requires at least 2 distinct public https:// Parano1d RPC URLs (${prob.key}: ${prob.why})`,
+        { status: 400 }
+      );
+    }
+    return { urls, allowSingleRpc: false, remoteNoid: true };
   }
   if (urls.length === 2 && rpcDistinctKey(urls[0]) === rpcDistinctKey(urls[1])) {
     throw solError(`${label} RPC endpoints must be distinct (got ${redactOneUrl(urls[0])})`, { status: 400 });
@@ -1970,6 +1989,60 @@ async function keygenAndCreateSwap(params, deps = {}) {
     label: "sol_amount_units",
   });
 
+  // Collect any Parano1d RPC inputs and enforce fail-closed remote Parano1d mode rules (pair, ack, and REMOTE_CAPS on both sides).
+  const rawNoidUrls = [];
+  if (Array.isArray(params.noidRpc)) {
+    for (const item of params.noidRpc) {
+      if (typeof item === "string" && item.trim()) rawNoidUrls.push(item.trim());
+    }
+  } else if (typeof params.noidRpc === "string" && params.noidRpc.trim()) {
+    rawNoidUrls.push(params.noidRpc.trim());
+  }
+  if (typeof params.noidRpc2 === "string" && params.noidRpc2.trim()) {
+    rawNoidUrls.push(params.noidRpc2.trim());
+  }
+  const isRemoteNoid = params.remoteNoid === true || hasRemoteNoidUrl(rawNoidUrls);
+  if (isRemoteNoid) {
+    const pairProb = NR.pairProblem(rawNoidUrls[0], rawNoidUrls[1]);
+    if (pairProb) {
+      throw solError(
+        `Remote Parano1d mode requires 2 distinct public https:// Parano1d RPC URLs (${pairProb.key}: ${pairProb.why})`,
+        { status: 400 }
+      );
+    }
+    const remoteAck =
+      params.remoteNoidAck === true ||
+      params.noidRemoteAck === true ||
+      (Array.isArray(params.statements) && params.statements.includes("remote_noid_nodes"));
+    if (!remoteAck) {
+      throw solError(
+        "Remote Parano1d mode requires explicit remote_noid_nodes acknowledgment before creating a Solana swap",
+        { status: 400, code: "REMOTE_NOID_ACK_REQUIRED" }
+      );
+    }
+    const noidBig = BigInt(amountMicronoid);
+    const maxNoidRemote = NR.capped(policy.networkSpec.maxNoidMicro, "NOID", { decimals: 6 });
+    if (maxNoidRemote === 0n || noidBig > maxNoidRemote) {
+      const capLabel = NR.capTextFor("NOID") || "the remote cap";
+      throw solError(
+        `amount_micronoid ${amountMicronoid} exceeds the remote Parano1d mode cap (${capLabel}; max ${maxNoidRemote} micro-NOID)`,
+        { status: 400, code: "REMOTE_CAP_EXCEEDED" }
+      );
+    }
+    const solAmtBig = BigInt(solAmountUnits);
+    const maxAssetRemote = NR.capped(policy.assetSpec.maxBaseUnits, policy.symbol, {
+      decimals: policy.assetSpec.decimals,
+      chain: "sol",
+    });
+    if (maxAssetRemote === 0n || solAmtBig > maxAssetRemote) {
+      const capLabel = NR.capTextFor(policy.symbol) || "the remote cap";
+      throw solError(
+        `sol_amount_units ${solAmountUnits} exceeds the remote Parano1d mode cap for ${policy.symbol} (${capLabel}; max ${maxAssetRemote} base units)`,
+        { status: 400, code: "REMOTE_CAP_EXCEEDED" }
+      );
+    }
+  }
+
   let timelockStr = null;
   if (params.timelock !== undefined && params.timelock !== null && params.timelock !== "") {
     timelockStr = String(params.timelock).trim();
@@ -2099,24 +2172,67 @@ async function keygenAndCreateSwap(params, deps = {}) {
         throw solError("fee_estimate must be a non-negative integer", { status: 400 });
       }
       let hCreateRaw = params.hCreate;
-      if ((hCreateRaw === undefined || hCreateRaw === null || hCreateRaw === "") && params.noidRpc) {
+      if ((hCreateRaw === undefined || hCreateRaw === null || hCreateRaw === "") && rawNoidUrls.length > 0) {
         const mainnet = isMainnetLike(policy.profile);
         if (mainnet && params.allowPlainHttp === true) {
           throw solError("sol-mainnet forbids --allow-plain-http", { status: 400 });
         }
-        const cleanNoidRpc = validateOneRpcUrl(params.noidRpc, mainnet ? false : params.allowPlainHttp, { mainnet });
-        const client = new HttpJsonRpc(cleanNoidRpc, "noid", { fetch: deps.fetch });
-        try {
-          const tip = await client.call("paranoid_blockCount", []);
-          if (!Number.isSafeInteger(tip) || tip <= 0) {
-            throw new Error("invalid tip height from Parano1d RPC");
+        const useDual = isRemoteNoid || mainnet || rawNoidUrls.length > 1;
+        if (useDual) {
+          const pair = validateRpcList({
+            profile: policy.profile,
+            rpc: params.noidRpc,
+            rpc2: params.noidRpc2,
+            allowSingleRpc: false,
+            allowPlainHttp: mainnet ? false : params.allowPlainHttp === true,
+            label: "Parano1d",
+            remoteNoid: isRemoteNoid,
+          });
+          if (pair.urls.length < 2) {
+            throw solError(`${policy.profile} requires 2 distinct Parano1d RPC URLs to auto-fetch h_create`, {
+              status: 400,
+            });
           }
-          hCreateRaw = String(tip);
-        } catch (e) {
-          throw solError(
-            `Failed to query Parano1d tip height for h_create: ${scrubUrlCreds((e && e.message) || e, { urls: [cleanNoidRpc] })}`,
-            { status: 502 }
-          );
+          const clients = pair.urls.map((u) => new HttpJsonRpc(u, "noid", { fetch: deps.fetch }));
+          let tips;
+          try {
+            tips = await Promise.all(
+              clients.map(async (client) => {
+                const tip = await client.call("paranoid_blockCount", []);
+                if (!Number.isSafeInteger(tip) || tip <= 0) {
+                  throw new Error("invalid tip height from Parano1d RPC");
+                }
+                return tip;
+              })
+            );
+          } catch (e) {
+            throw solError(
+              `Failed to query Parano1d tip height for h_create: ${scrubUrlCreds((e && e.message) || e, { urls: pair.urls })}`,
+              { status: 502 }
+            );
+          }
+          if (Math.abs(tips[0] - tips[1]) > 2) {
+            throw solError(
+              `Parano1d RPC tip heights diverge by more than 2 blocks (${tips[0]} vs ${tips[1]}); refusing to auto-fill h_create`,
+              { status: 502, code: "RPC_TIP_DIVERGENCE" }
+            );
+          }
+          hCreateRaw = String(Math.min(tips[0], tips[1]));
+        } else {
+          const cleanNoidRpc = validateOneRpcUrl(rawNoidUrls[0], params.allowPlainHttp === true, { mainnet: false });
+          const client = new HttpJsonRpc(cleanNoidRpc, "noid", { fetch: deps.fetch });
+          try {
+            const tip = await client.call("paranoid_blockCount", []);
+            if (!Number.isSafeInteger(tip) || tip <= 0) {
+              throw new Error("invalid tip height from Parano1d RPC");
+            }
+            hCreateRaw = String(tip);
+          } catch (e) {
+            throw solError(
+              `Failed to query Parano1d tip height for h_create: ${scrubUrlCreds((e && e.message) || e, { urls: [cleanNoidRpc] })}`,
+              { status: 502 }
+            );
+          }
         }
       }
       const hCreate = String(hCreateRaw ?? "").trim();

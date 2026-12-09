@@ -16,17 +16,21 @@
 const fs = require("fs");
 const path = require("path");
 const C = require("./common");
+const NR = require("../noidremote");
 const { lexists, jsonField, refuseOtherRoleFile } = require("./setup");
 const { pyStr } = require("./tick");
 
 const CHECK_RE = /^bundle check:/;
+const MAX_TIP_SKEW = 2;
+const MAX_FEE_ESTIMATE_MICRONOID = 1_000_000_000; // 1,000 NOID hard sanity ceiling (fail closed against poisoned RPC fee estimates)
 
-/** One JSON-RPC call to the Parano1d node in-process (the helper used curl -m 10 and python3). Returns { ok, result }. */
-async function nodeRpc(ctx, method, params) {
+/** One JSON-RPC call to a Parano1d node in-process (the helper used curl -m 10 and python3). Returns { ok, result }. */
+async function nodeRpc(ctx, method, params, urlOverride = null) {
   const post = ctx.rpcPost || C.defaultRpcPost;
+  const targetUrl = typeof urlOverride === "string" && urlOverride ? urlOverride : ctx.settings.noid_rpc;
   let text;
   try {
-    text = await post(ctx.settings.noid_rpc, JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), 10000);
+    text = await post(targetUrl, JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), 10000);
   } catch {
     return { ok: false };
   }
@@ -88,12 +92,48 @@ function prepare(ctx) {
     if (payout) throw new C.Refusal(2, payout);
     const P = C.parties(s, wa.addrs);
 
-    // the tip and the fee estimate
-    const tipR = await nodeRpc(ctx, "paranoid_blockCount", []);
-    const tip = tipR.ok ? wholeOf(tipR.result) : null;
-    if (tip === null) throw new C.Refusal(5, "node not answering at noid_rpc (or its answer is not a block count). Nothing was written");
-    const feeR = await nodeRpc(ctx, "paranoid_estimateFee", [1, 1]);
+    // the tip and the fee estimate (dual-node cross-check whenever noid_rpc2 is set; mandatory for remote Parano1d URLs)
+    const remoteNoid = NR.isRemoteNoidUrl(s.noid_rpc);
+    const hasSecondNoid = typeof s.noid_rpc2 === "string" && s.noid_rpc2.trim() !== "";
+    if (remoteNoid) {
+      const pairProb = NR.pairProblem(s.noid_rpc, s.noid_rpc2);
+      if (pairProb) {
+        throw new C.Refusal(2, `remote Parano1d mode requires two valid public https:// nodes (${pairProb.key}: ${pairProb.why}). Nothing was written`);
+      }
+    }
+    let tip;
+    if (hasSecondNoid) {
+      const [tipR1, tipR2] = await Promise.all([
+        nodeRpc(ctx, "paranoid_blockCount", [], s.noid_rpc),
+        nodeRpc(ctx, "paranoid_blockCount", [], s.noid_rpc2),
+      ]);
+      const tip1 = tipR1.ok ? wholeOf(tipR1.result) : null;
+      const tip2 = tipR2.ok ? wholeOf(tipR2.result) : null;
+      if (tip1 === null || tip2 === null) {
+        throw new C.Refusal(5, "one of the two Parano1d nodes did not answer with a usable block count. Nothing was written");
+      }
+      if (Math.abs(tip1 - tip2) > MAX_TIP_SKEW) {
+        throw new C.Refusal(5, `the two Parano1d nodes disagree on the tip height (${tip1} vs ${tip2}, max skew ${MAX_TIP_SKEW}). Nothing was written`);
+      }
+      tip = Math.min(tip1, tip2);
+    } else {
+      const tipR = await nodeRpc(ctx, "paranoid_blockCount", [], s.noid_rpc);
+      tip = tipR.ok ? wholeOf(tipR.result) : null;
+      if (tip === null) throw new C.Refusal(5, "node not answering at noid_rpc (or its answer is not a block count). Nothing was written");
+    }
+    const feeR = await nodeRpc(ctx, "paranoid_estimateFee", [1, 1], s.noid_rpc);
     let fee = feeR.ok ? wholeOf(feeR.result) : null;
+    if (fee !== null && fee > MAX_FEE_ESTIMATE_MICRONOID) {
+      throw new C.Refusal(5, `Parano1d node returned an excessive fee_estimate (${fee} micro-NOID > ceiling ${MAX_FEE_ESTIMATE_MICRONOID}). Nothing was written`);
+    }
+    if (hasSecondNoid) {
+      const feeR2 = await nodeRpc(ctx, "paranoid_estimateFee", [1, 1], s.noid_rpc2);
+      const fee2 = feeR2.ok ? wholeOf(feeR2.result) : null;
+      if (fee2 !== null && fee2 > MAX_FEE_ESTIMATE_MICRONOID) {
+        throw new C.Refusal(5, `second Parano1d node returned an excessive fee_estimate (${fee2} micro-NOID > ceiling ${MAX_FEE_ESTIMATE_MICRONOID}). Nothing was written`);
+      }
+      if (fee2 !== null && (fee === null || fee2 > fee)) fee = fee2;
+    }
     if (fee === null || fee < 5800) fee = 5800;
     const hc = tip + s.hc_lead;
     out.say(`tip ${tip}, fee estimate ${fee}, planned h_create ${hc}`);
@@ -197,4 +237,4 @@ function prepare(ctx) {
   });
 }
 
-module.exports = { prepare, nodeRpc };
+module.exports = { prepare, nodeRpc, MAX_TIP_SKEW, MAX_FEE_ESTIMATE_MICRONOID };

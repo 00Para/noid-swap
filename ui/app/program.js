@@ -2455,7 +2455,7 @@
       optional,
       limitsFold,
       // remote Parano1d mode ("Two public HTTPS nodes"): the disclosure and the smaller limits, shown on the form itself (the approval asks the person to confirm it again)
-      S.noid_mode === "remote" ? el("div", { id: "ns-remote-note" }, safetyBox("warn", "Public Parano1d nodes", "You are reading the Parano1d chain through two public nodes, not your own. Both see this computer's IP address and your swap's queries, and if the two work together they can lie about the chain. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, and 250 USDT or USDC. A local Parano1d node is safer and has the full limits.")) : null,
+      S.noid_mode === "remote" ? el("div", { id: "ns-remote-note" }, safetyBox("warn", "Public Parano1d nodes", "You are reading the Parano1d chain through two public nodes, not your own. Both see this computer's IP address and your swap's queries, and if the two work together they can lie about the chain. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, 1.5 SOL, 0.005 BTC, and 250 USDT or USDC (or the profile's lower limit). A local Parano1d node is safer and has the full limits.")) : null,
       general,
       warnsBox,
       el("div", { class: "form-end" }, go, el("p", { class: "plain", text: offerMode ? OFFER_END : "Every value is checked by the program before anything is made. A new swap sends nothing to any chain; coins move only after you approve and deposit." }))
@@ -2481,7 +2481,7 @@
     { path: ["noid_rpc2_remote"], label: "The second Parano1d node is on another machine", kind: "check" },
     T(["noid_remote_rpc"], "Public Parano1d node 1 (https://)", "Only for the mode Two public HTTPS nodes. No address is suggested: enter two public nodes of two different operators that you trust not to work together.", { nullable: true }),
     T(["noid_remote_rpc2"], "Public Parano1d node 2 (https://)", "A different host name from node 1. Both are needed: one public node is refused. The addresses are never shown in full again after you save them.", { nullable: true }),
-    { path: ["noid_remote_ack"], label: "I understand: two public nodes see this computer's IP address and my swap queries, and if the two work together they can lie about the Parano1d chain. A local node is safer. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, and 250 USDT or USDC while I use public nodes.", kind: "check" },
+    { path: ["noid_remote_ack"], label: "I understand: two public nodes see this computer's IP address and my swap queries, and if the two work together they can lie about the Parano1d chain. A local node is safer. Swaps are limited to 2,000 NOID, 0.1 ETH, 500 POL, 0.4 BNB, 1.5 SOL, 0.005 BTC, and 250 USDT or USDC (or the profile's lower limit) while I use public nodes.", kind: "check" },
     { group: "Ethereum node (mainnet)", line: "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address.", one: true },
     T(["eth", "production", "rpc"], "Mainnet node", "An https:// address."),
     T(["eth", "production", "rpc2"], "Mainnet, second node (needed for a swap)", "A different operator from the first.", { nullable: true }),

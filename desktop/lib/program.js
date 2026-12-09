@@ -734,6 +734,25 @@ function createProgram(o) {
     folderGuardFresh: (dir) => folderGuard(dir, { fresh: true }),
     makeOwnerOnlyDir: (dir) => o.makeOwnerOnlyDir(dir),
     nodeStatus: () => o.nodeCheck.status(),
+    invalidateNodeCheck: () => {
+      try {
+        if (typeof o.nodeCheck.invalidate === "function") o.nodeCheck.invalidate();
+      } catch {
+        /* ignore */
+      }
+    },
+    recheckNodes: () => {
+      try {
+        if (typeof o.nodeCheck.recheck === "function") {
+          const p = o.nodeCheck.recheck();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } else if (typeof o.nodeCheck.invalidate === "function") {
+          o.nodeCheck.invalidate();
+        }
+      } catch {
+        /* ignore */
+      }
+    },
     // L4: the page asked for the production fee (the new-swap form is set to mainnet): the node check asks the mainnet endpoints for ten minutes. Never throws; a check without it ignores the ask.
     wantMainnetFee: () => {
       try {

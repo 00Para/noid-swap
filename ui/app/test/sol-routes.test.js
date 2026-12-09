@@ -467,7 +467,7 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
 
   // 8. POST /api/sol/swaps/tick
   const tk = await reqJson(app, "POST", "/api/sol/swaps/tick", {
-    body: { id: "bob1", noid_rpc: "https://noid.dev.example", sol_rpc: "https://api.devnet.solana.com", allow_single_rpc: true },
+    body: { id: "bob1", noid_rpc: "http://127.0.0.1:9601", sol_rpc: "https://api.devnet.solana.com", allow_single_rpc: true },
   });
   assert.equal(tk.status, 200);
   assert.equal(tk.body.ok, true);
@@ -510,7 +510,7 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
   assert.equal(actSend.body.sent, true);
 
   const actClaimNoidDry = await reqJson(app, "POST", "/api/sol/swaps/action", {
-    body: { id: "bob1", action: "claim_noid", noid_rpc: "https://noid.dev.example", allow_single_rpc: true },
+    body: { id: "bob1", action: "claim_noid", noid_rpc: "http://127.0.0.1:9601", allow_single_rpc: true },
   });
   assert.equal(actClaimNoidDry.status, 200);
   assert.equal(actClaimNoidDry.body.dryRun, true);
@@ -578,7 +578,7 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
       action: "claim_noid",
       send: true,
       typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET",
-      noid_rpc: "https://noid.dev.example",
+      noid_rpc: "http://127.0.0.1:9601",
       allow_single_rpc: true,
     },
   });
@@ -591,7 +591,7 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
       action: "claim_noid",
       send: true,
       typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET",
-      noid_rpc: "https://noid.dev.example",
+      noid_rpc: "http://127.0.0.1:9601",
       allow_single_rpc: true,
     },
   });
@@ -624,7 +624,7 @@ test("M-5: POST /api/sol/swaps/action propagates maybeSent: true on uncertain so
       action: "claim_noid",
       send: true,
       typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET",
-      noid_rpc: "https://noid.dev.example",
+      noid_rpc: "http://127.0.0.1:9601",
       allow_single_rpc: true,
     },
   });

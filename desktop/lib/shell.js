@@ -482,6 +482,8 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
         const p = typeof profile === "string" && profile ? profile : wantProfileStore.getStore();
         return nodeCheck.wantMainnet(p || undefined);
       },
+      invalidate: () => nodeCheck.invalidate(),
+      recheck: () => nodeCheck.recheck(),
     };
     const program = createProgram({
       version,

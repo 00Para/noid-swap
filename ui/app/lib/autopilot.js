@@ -693,6 +693,7 @@ class Autopilot {
     // every input is hashed again right before an automatic spend: no cache (program mode); the terminal hash has no cache to bypass
     const ap = this.approvalState(spend.role, run, { fresh: true });
     if (!ap.in_force || !ap.file || ap.file.role !== spend.role) return null;
+    if (this.remoteNoidRun() && !(Array.isArray(ap.file.statements) && ap.file.statements.includes("remote_noid_nodes"))) return null;
     if (this.blocking(spend.role, spend.id)) return null;
     // a wallet run's funding needs no funding statements of the 300 s window; its one statement (Bob's check line) is part of the approval itself
     const aliceCheck = Array.isArray(ap.file.statements) && ap.file.statements.includes("alice_check_matches");

@@ -288,3 +288,35 @@ test("a throwing clock is a FAIL row, never a crash or a leak; main resolves to 
   });
   assert.equal(code, 1);
 });
+
+test("H2 regression: oversized/unsafe numeric values and far-future header timestamps fail closed", async () => {
+  const badTips = [
+    ["400-digit decimal", "9".repeat(400)],
+    ["300-hex-digit", "0x" + "f".repeat(300)],
+    ["20-digit unsafe integer", "90071992547409930000"],
+    ["negative number", -5],
+    ["non-integer float", 300000.25],
+  ];
+  for (const [label, badVal] of badTips) {
+    const r = await run(["--noid-rpc", A, "--noid-rpc", B], { [A]: node({ paranoid_blockCount: badVal }), [B]: node() });
+    assert.equal(r.code, 1, `${label} tip must fail`);
+    assert.match(rowOf(r.stdout, "tip", "noid-aaa.example.com"), /malformed response.*FAIL$/);
+    noLeak(r.stdout, r.stderr);
+  }
+  const badTs = await run(["--noid-rpc", A, "--noid-rpc", B], {
+    [A]: node({ paranoid_getBlockHeader: (p) => ({ height: p[0], hash: p[0] === CHECKPOINT.height ? CHECKPOINT.hash : hashAt(p[0]), timestamp: "9".repeat(400) }) }),
+    [B]: node(),
+  });
+  assert.equal(badTs.code, 1);
+  assert.match(rowOf(badTs.stdout, "tip", "noid-aaa.example.com"), /malformed response.*FAIL$/);
+
+  // Far-future timestamp (> NOID_BEHIND_S ahead of clock) must fail freshness check
+  const future = await run(["--noid-rpc", A, "--noid-rpc", B], { [A]: node({ age: -(NOID_BEHIND_S + 1) }), [B]: node() });
+  assert.equal(future.code, 1);
+  assert.match(rowOf(future.stdout, "freshness", "noid-aaa.example.com"), /in the future.*FAIL$/);
+  noLeak(future.stdout, future.stderr);
+
+  // Exactly NOID_BEHIND_S in the future still passes
+  const edge = await run(["--noid-rpc", A, "--noid-rpc", B], { [A]: node({ age: -NOID_BEHIND_S }), [B]: node() });
+  assert.equal(edge.code, 0);
+});

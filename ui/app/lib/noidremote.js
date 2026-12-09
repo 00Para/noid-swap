@@ -15,6 +15,7 @@
  */
 
 const MAX_URL = 2048;
+const URL_CHARS = /^[A-Za-z0-9\-._~:/?@&=+%[\]]+$/;
 
 const BSC_PROFILES = new Set(["bsc", "bsc-testnet"]);
 
@@ -96,8 +97,9 @@ function remoteUrlProblem(s) {
   if (typeof s !== "string") return "text expected";
   if (s.length === 0 || s.length > MAX_URL) return `1 to ${MAX_URL} characters`;
   if (/[\x00-\x20\x7f-\uffff\\]/.test(s)) return "no whitespace, control, non-ASCII or backslash characters";
+  if (!URL_CHARS.test(s)) return "contains a character that is not allowed in a node address";
   if (/^http:/i.test(s)) return "an https:// address: public Parano1d nodes are never reached over plain http://";
-  const m = /^https:\/\/([^/?#]*)([^#]*)$/i.exec(s);
+  const m = /^https:\/\/([^/?#]*)([^#]*)$/.exec(s);
   if (!m) return "an https:// address";
   const authority = m[1];
   if (authority.includes("@")) return "no user name or password part";
@@ -144,12 +146,20 @@ function capFor(kind, opts = {}) {
   const o = opts && typeof opts === "object" ? opts : {};
   const hasDec = o.decimals !== undefined && o.decimals !== null;
   if (k === "ERC20" || k === "USDC" || k === "USDT") {
+    const hasProfile = typeof o.profile === "string" && o.profile.trim() !== "";
+    const hasChain = typeof o.chain === "string" && o.chain.trim() !== "";
+    const profileIsBsc = hasProfile ? BSC_PROFILES.has(o.profile.trim()) : null;
+    const chainIsBsc = hasChain ? o.chain.trim().toLowerCase() === "bsc" : null;
+    const nonBscExplicit = profileIsBsc === false || chainIsBsc === false;
+    const isBsc = !nonBscExplicit && (profileIsBsc === true || chainIsBsc === true);
     if (hasDec) {
       if (o.decimals === 6) return REMOTE_CAPS.erc20_base_units;
-      if (o.decimals === 18) return REMOTE_CAPS.erc20_base_units_18;
+      if (o.decimals === 18) {
+        if (nonBscExplicit) return null;
+        return REMOTE_CAPS.erc20_base_units_18;
+      }
       return null;
     }
-    const isBsc = (typeof o.profile === "string" && BSC_PROFILES.has(o.profile)) || (typeof o.chain === "string" && o.chain.trim().toLowerCase() === "bsc");
     return isBsc ? REMOTE_CAPS.erc20_base_units_18 : REMOTE_CAPS.erc20_base_units;
   }
   const spec = REMOTE_ASSETS[k];

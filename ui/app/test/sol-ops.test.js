@@ -784,7 +784,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
   );
 
   const tk = await solOps.runSolTick(
-    { solDir: root, id: "bob-ops", noidRpc: "https://noid.dev.example?token=NOIDTOK", solRpc: "https://rpc.devnet.example?api-key=SECRETX", allowSingleRpc: true },
+    { solDir: root, id: "bob-ops", noidRpc: "http://127.0.0.1:9601?token=NOIDTOK", solRpc: "https://rpc.devnet.example?api-key=SECRETX", allowSingleRpc: true },
     deps
   );
   assert.equal(tk.ok, true);
@@ -818,7 +818,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
 
   // Claim NOID defaults to dry-run; Bob uses SEND CLAIM_NOID, Alice uses SEND REFUND_NOID (H-3)
   const cnDry = await solOps.runSolClaimNoid(
-    { solDir: root, id: "bob-ops", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+    { solDir: root, id: "bob-ops", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
     deps
   );
   assert.equal(cnDry.dryRun, true);
@@ -829,7 +829,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
   await assert.rejects(
     () =>
       solOps.runSolClaimNoid(
-        { solDir: root, id: "alice-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+        { solDir: root, id: "alice-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
         deps
       ),
     (e) => e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === "SEND REFUND_NOID 10 NOID ON DEVNET"
@@ -841,7 +841,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
       id: "alice-ops",
       send: true,
       typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET",
-      noidRpc: "https://noid.dev.example",
+      noidRpc: "http://127.0.0.1:9601",
       allowSingleRpc: true,
     },
     deps
@@ -853,13 +853,13 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
   await assert.rejects(
     () =>
       solOps.runSolClaimNoid(
-        { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+        { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND REFUND_NOID 10 NOID ON DEVNET", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
         deps
       ),
     (e) => e.code === "CONFIRM_REQUIRED" && e.expectedConfirm === "SEND CLAIM_NOID 10 NOID ON DEVNET"
   );
   const bobClaimSend = await solOps.runSolClaimNoid(
-    { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+    { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
     deps
   );
   assert.equal(bobClaimSend.sent, true);
@@ -869,7 +869,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
   await assert.rejects(
     () =>
       solOps.runSolClaimNoid(
-        { solDir: root, id: "alice-ops", noidRpc: "https://noid.dev.example", allowSingleRpc: true, walletPath: secretWalletPath },
+        { solDir: root, id: "alice-ops", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true, walletPath: secretWalletPath },
         deps
       ),
     (e) => {
@@ -886,7 +886,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
     await assert.rejects(
       () =>
         solOps.runSolClaimNoid(
-          { solDir: root, id: "alice-ops", noidRpc: "https://noid.dev.example", allowSingleRpc: true, walletPath: looseWallet },
+          { solDir: root, id: "alice-ops", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true, walletPath: looseWallet },
           deps
         ),
       (e) => e.status === 400 && /0600|permissions/i.test(e.message)
@@ -898,7 +898,7 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
   await assert.rejects(
     () =>
       solOps.runSolClaimNoid(
-        { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "https://noid.dev.example", allowSingleRpc: true },
+        { solDir: root, id: "bob-ops", send: true, typedConfirm: "SEND CLAIM_NOID 10 NOID ON DEVNET", noidRpc: "http://127.0.0.1:9601", allowSingleRpc: true },
         deps
       ),
     (e) => e.maybeSent === true && e.status === 400

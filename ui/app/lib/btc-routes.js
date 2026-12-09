@@ -164,6 +164,10 @@ const ROUTE_ALLOWLISTS = Object.freeze({
     "noidRpc",
     "noid_rpc_2",
     "noidRpc2",
+    "remote_noid",
+    "remoteNoid",
+    "remote_noid_ack",
+    "remoteNoidAck",
     "allow_plain_http",
     "allowPlainHttp",
   ]),
@@ -623,6 +627,8 @@ function createBtcRoutes(opts = {}) {
           payout: optString(body.payout, "payout"),
           noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
           noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+          remoteNoid: optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid"),
+          remoteNoidAck: optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack"),
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
         });
         return { status: 200, body: res };

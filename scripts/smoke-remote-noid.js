@@ -112,9 +112,15 @@ function validateUrls(urls) {
 // ---- the node questions (mirroring nodecheck.js: `rpc`, `num`, `normHash`, `checkRemoteNode`, `checkNoidRemote`) ----
 
 function num(v) {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
-  if (typeof v === "string" && /^0x[0-9a-fA-F]+$/.test(v)) return Number(BigInt(v));
+  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? v : null;
+  if (typeof v === "string" && /^\d{1,16}$/.test(v)) {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  if (typeof v === "string" && /^0x[0-9a-fA-F]{1,14}$/.test(v)) {
+    const n = Number(BigInt(v));
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
   return null;
 }
 
@@ -205,6 +211,9 @@ async function inspectNode({ post, now, url, timeoutMs, checkpoint }) {
   out.rows.push(
     await row("freshness", async () => {
       const age = Math.floor(now() / 1000) - ts;
+      if (age < -NC.NOID_BEHIND_S) {
+        return { ok: false, value: `tip block ${-age}s in the future (max ${NC.NOID_BEHIND_S}s)` };
+      }
       return { ok: !(age > NC.NOID_BEHIND_S), value: `tip block ${age}s old (max ${NC.NOID_BEHIND_S}s)` };
     })
   );

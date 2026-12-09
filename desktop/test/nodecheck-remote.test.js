@@ -292,3 +292,101 @@ test("ok_since_start is earned per mode: a good local node does not vouch for tw
   mode = "local";
   assert.equal((await c.checkOnce()).noid.ok_since_start, true, "local answers again");
 });
+
+test("H2 regression: num() rejects oversized/unsafe integers and checkRemoteNode rejects far-future timestamps", async () => {
+  const overflowCases = [
+    ["400-digit decimal tip", { paranoid_blockCount: "9".repeat(400) }],
+    ["300-hex-digit tip", { paranoid_blockCount: "0x" + "f".repeat(300) }],
+    ["20-digit unsafe decimal tip", { paranoid_blockCount: "90071992547409930000" }],
+    ["negative number tip", { paranoid_blockCount: -1 }],
+    ["float tip", { paranoid_blockCount: 300000.5 }],
+    ["400-digit decimal timestamp", { paranoid_getBlockHeader: (p) => ({ height: p[0], hash: p[0] === CHECKPOINT.height ? CHECKPOINT.hash : hashAt(p[0]), timestamp: "9".repeat(400) }) }],
+    ["300-hex-digit timestamp", { paranoid_getBlockHeader: (p) => ({ height: p[0], hash: p[0] === CHECKPOINT.height ? CHECKPOINT.hash : hashAt(p[0]), timestamp: "0x" + "f".repeat(300) }) }],
+  ];
+  for (const [label, override] of overflowCases) {
+    const r = await run({ handlers: { [R1]: { ...node(), ...override }, [R2]: node() } });
+    assert.equal(r.status.noid.state, "error", `${label} must fail closed as error`);
+    assert.equal(r.status.noid.remote.nodes[0].state, "error", `${label} node 0 must be error`);
+    assert.equal(r.status.noid.tip, null, `${label} tip must be null`);
+  }
+  // Far-future timestamp (> NOID_BEHIND_S ahead of clock) must be marked "behind"
+  const future = await run({
+    handlers: {
+      [R1]: { ...node(), paranoid_getBlockHeader: (p) => ({ height: p[0], hash: p[0] === CHECKPOINT.height ? CHECKPOINT.hash : hashAt(p[0]), timestamp: NOW_S + 601 }) },
+      [R2]: node(),
+    },
+  });
+  assert.equal(future.status.noid.state, "behind");
+  assert.equal(future.status.noid.remote.nodes[0].state, "behind");
+  // Exactly NOID_BEHIND_S in the future is still tolerated
+  const edge = await run({
+    handlers: {
+      [R1]: { ...node(), paranoid_getBlockHeader: (p) => ({ height: p[0], hash: p[0] === CHECKPOINT.height ? CHECKPOINT.hash : hashAt(p[0]), timestamp: NOW_S + 600 }) },
+      [R2]: node(),
+    },
+  });
+  assert.equal(edge.status.noid.state, "ok");
+});
+
+test("M1 regression: remote pair swap resets ok_since_start, mid-flight settings change discards stale poll, and invalidate()/recheck() reset immediately", async () => {
+  const R3 = "https://noid-ccc.example.net/v1/SECRETKEY-THREE";
+  const R4 = "https://noid-ddd.example.io/v1/SECRETKEY-FOUR";
+  let cur = { noid_rpc: LOCAL, noid_mode: "remote", noid_remote_rpc: R1, noid_remote_rpc2: R2, noid_remote_ack: true, eth: {} };
+  let releaseR1 = null;
+  let blockR1 = false;
+  const handlers = {
+    [LOCAL]: { paranoid_blockCount: 300000, paranoid_getBlockHeader: (p) => ({ height: p[0], hash: p[0] === CHECKPOINT.height ? CHECKPOINT.hash : hashAt(p[0]), timestamp: NOW_S - 20 }) },
+    [R1]: node(),
+    [R2]: node(),
+    [R3]: node({ tip: 300000 }),
+    [R4]: node({ tip: 300010 }), // disagrees with R3
+  };
+  const basePost = fakePost(handlers, []);
+  const post = async (url, body, opts) => {
+    if (blockR1 && url === R1 && body.method === "paranoid_getNodeStatus") {
+      await new Promise((res) => { releaseR1 = res; });
+    }
+    return basePost(url, body, opts);
+  };
+  const c = createNodeCheck({ post, now: () => NOW, settings: () => cur, checkpoint: CHECKPOINT, autoStart: false });
+
+  // 1) Pair (R1, R2) succeeds -> ok_since_start = true, no URL leaked in status
+  const s1 = await c.checkOnce();
+  assert.equal(s1.noid.state, "ok");
+  assert.equal(s1.noid.ok_since_start, true);
+  assert.ok(!JSON.stringify(s1).includes("SECRETKEY"));
+
+  // 2) Swap to a different remote pair (R3, R4) that disagrees -> ok_since_start MUST reset to false
+  cur = { ...cur, noid_remote_rpc: R3, noid_remote_rpc2: R4 };
+  const s2 = await c.checkOnce();
+  assert.equal(s2.noid.state, "disagree");
+  assert.equal(s2.noid.ok_since_start, false, "old pair (R1, R2) must not vouch for new pair (R3, R4)");
+  assert.ok(!JSON.stringify(s2).includes("SECRETKEY"));
+
+  // 3) Back to (R1, R2), pause poll mid-flight, switch settings to (R3, R4) before poll resolves -> stale ok discarded!
+  cur = { ...cur, noid_remote_rpc: R1, noid_remote_rpc2: R2 };
+  blockR1 = true;
+  const inflight = c.checkOnce();
+  while (!releaseR1) await new Promise((r) => setTimeout(r, 2));
+  // Mutate settings while (R1, R2) poll is still in flight
+  cur = { ...cur, noid_remote_rpc: R3, noid_remote_rpc2: R4 };
+  blockR1 = false;
+  releaseR1();
+  const sRace = await inflight;
+  assert.equal(sRace.noid.ok_since_start, false, "stale in-flight result must be discarded when settings changed mid-flight");
+  assert.notEqual(sRace.noid.state, "ok");
+
+  // 4) Earn ok_since_start on (R1, R2), then call invalidate() -> immediate reset to false + pending error state
+  cur = { ...cur, noid_remote_rpc: R1, noid_remote_rpc2: R2 };
+  assert.equal((await c.checkOnce()).noid.ok_since_start, true);
+  c.invalidate();
+  const afterInv = c.status();
+  assert.equal(afterInv.noid.ok_since_start, false);
+  assert.equal(afterInv.noid.state, "error");
+  assert.equal(afterInv.noid.tip, null);
+
+  // 5) recheck() invalidates and runs a fresh poll
+  const afterRecheck = await c.recheck();
+  assert.equal(afterRecheck.noid.state, "ok");
+  assert.equal(afterRecheck.noid.ok_since_start, true);
+});

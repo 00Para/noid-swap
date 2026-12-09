@@ -888,3 +888,25 @@ test("the module loads and works in a bare context with no require, Buffer, proc
   assert.equal(Object.isFrozen(P), true);
   assert.deepEqual(Object.keys(P).sort(), Object.keys(C).sort());
 });
+
+test("L3 regression: textMatches normalizes multi-space labels, rejects non-ASCII space separators, and refuses forged Offer hash when payload omits id", () => {
+  // 1) Doubled spaces inside label must still be matched and refused on value mismatch
+  assert.equal(code(parse(GOOD.text.replace("NOID amount: 10 NOID", "NOID  amount: 9999 NOID"))), "text-mismatch");
+  assert.equal(code(parse(GOOD.text.replace("Quote amount: 0.005 ETH", "Quote   amount: 0.999 ETH"))), "text-mismatch");
+  assert.equal(code(parse(GOOD.text.replace("Offer ID:", "Offer  ID:").replace(D, "f".repeat(32)))), "text-mismatch");
+  assert.equal(code(parse(GOOD.text.replace("Offer hash:", "Offer  hash:").replace(H, "e".repeat(64)))), "text-mismatch");
+
+  // 2) Non-ASCII Unicode space separators (Zs except U+0020) are rejected with control-chars anywhere in card text
+  for (const sp of ["\u00a0", "\u1680", "\u2000", "\u2002", "\u200a", "\u202f", "\u205f", "\u3000"]) {
+    assert.equal(code(parse(GOOD.text.replace("NOID amount:", `NOID${sp}amount:`))), "control-chars", JSON.stringify(sp));
+    assert.equal(code(parse(`${sp}${GOOD.text}`)), "control-chars", JSON.stringify(sp));
+  }
+
+  // 3) Forged "Offer hash:" line when payload has no id must be refused as text-mismatch
+  const noIdCard = fmt(offer({ id: null }));
+  assert.equal(noIdCard.ok, true);
+  assert.ok(!noIdCard.text.includes("Offer hash:"));
+  assert.equal(parse(noIdCard.text).ok, true);
+  assert.equal(code(parse(`${noIdCard.text}\nOffer hash: ${"a".repeat(64)}`)), "text-mismatch");
+  assert.equal(code(parse(`${noIdCard.text}\nOffer  hash: ${"a".repeat(64)}`)), "text-mismatch");
+});

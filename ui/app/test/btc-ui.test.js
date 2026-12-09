@@ -1087,11 +1087,11 @@ test("Program Mode wires makeOwnerOnlyDir, swapCliPath, curlPath, nodePath, ELEC
   const newBobCall = spawnCalls.find((c) => c.args[0] === "btc" && c.args[1] === "new-bob");
   assert.equal(newBobCall.bin, customSwapCli);
 
-  // Tick over https uses program.tools.curl
+  // Tick over https uses program.tools.curl (dual remote Parano1d endpoints required by remote mode)
   const tk = await api("POST", "/api/btc/swaps/tick", {
     id: "pkg-bob-1",
-    noid_rpc: "https://noid.signet.example",
-    allow_single_node: true,
+    noid_rpc: "https://noid1.signet.example",
+    noid_rpc_2: "https://noid2.signet.example",
   });
   assert.equal(tk.status, 200, JSON.stringify(tk.body));
   const tkCall = spawnCalls.find((c) => c.args[0] === "btc" && c.args[1] === "tick");

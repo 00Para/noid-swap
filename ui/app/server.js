@@ -58,6 +58,7 @@ const { Autopilot, STEP_MS } = require("./lib/autopilot");
 const { programWords } = require("./lib/programwords");
 const { BoardHost } = require("./lib/board/host");
 const { SwapSet, ID_RE: SWAP_ID_RE, barNetwork } = require("./lib/swapset");
+const NR = require("./lib/noidremote");
 const practice = require("./lib/practice");
 const offerpost = require("./lib/offerpost");
 const soloffer = require("./lib/soloffer");
@@ -975,6 +976,41 @@ async function readLoopbackNoidTip(rpcUrl, { fetchImpl = fetch } = {}) {
   throw new Error("Parano1d node did not return a usable block height");
 }
 
+async function readRemoteNoidTipPair(rpc1, rpc2, { fetchImpl = fetch } = {}) {
+  const prob = NR.pairProblem(rpc1, rpc2);
+  if (prob) {
+    throw new Error(`Remote Parano1d mode requires two distinct public https:// nodes (${prob.key}: ${prob.why})`);
+  }
+  const queryOne = async (url) => {
+    const res = await fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "paranoid_blockCount", params: [] }),
+      signal: AbortSignal.timeout(10000),
+      redirect: "error",
+    });
+    if (!res.ok) throw new Error(`Remote Parano1d RPC HTTP ${res.status}`);
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > HANDOVER_TIP_MAX_BYTES) throw new Error("Remote Parano1d RPC reply too large");
+    const j = JSON.parse(text);
+    if (!j || j.error) throw new Error("Remote Parano1d RPC returned an error");
+    const r = j.result;
+    const tip =
+      typeof r === "number"
+        ? r
+        : typeof r === "string" && /^[0-9]{1,15}$/.test(r)
+          ? Number(r)
+          : null;
+    if (!Number.isSafeInteger(tip) || tip <= 0) throw new Error("Remote Parano1d RPC returned an invalid tip height");
+    return tip;
+  };
+  const [tip1, tip2] = await Promise.all([queryOne(rpc1), queryOne(rpc2)]);
+  if (Math.abs(tip1 - tip2) > 2) {
+    throw new Error(`Remote Parano1d nodes disagree on tip height (${tip1} vs ${tip2}, max skew 2)`);
+  }
+  return Math.min(tip1, tip2);
+}
+
 function readProgramSettingsEffective(program) {
   if (!program) return null;
   if (typeof program.dataDir === "string" && program.dataDir) {
@@ -1367,7 +1403,12 @@ function createProgramHandoverCallbacks({
       return tip;
     }
     const settings = readProgramSettingsEffective(program);
-    const rpcUrl = settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : null;
+    const eff = settings ? programsettings.effectiveNoid(settings) : null;
+    if (settings && settings.noid_mode === "remote") {
+      if (!eff) throw new Error("Remote Parano1d mode is not configured (two distinct public https:// nodes and acknowledgment required)");
+      return readRemoteNoidTipPair(eff.noid_rpc, eff.noid_rpc2);
+    }
+    const rpcUrl = eff && typeof eff.noid_rpc === "string" ? eff.noid_rpc : settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : null;
     if (!rpcUrl) throw new Error("noid_rpc is not configured");
     return readLoopbackNoidTip(rpcUrl);
   }
@@ -1637,7 +1678,13 @@ function createProgramHandoverCallbacks({
         hCreate = null;
       }
       const settings = readProgramSettingsEffective(program);
-      const noidRpc = settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : undefined;
+      const effNoid = settings ? programsettings.effectiveNoid(settings) : null;
+      if (settings && settings.noid_mode === "remote" && !effNoid) {
+        throw new Error("Remote Parano1d mode is not configured (two distinct public https:// nodes and acknowledgment required)");
+      }
+      const isRemoteNoid = Boolean(effNoid && effNoid.remote === true);
+      const noidRpc = effNoid && typeof effNoid.noid_rpc === "string" ? effNoid.noid_rpc : settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : undefined;
+      const noidRpc2 = effNoid && typeof effNoid.noid_rpc2 === "string" ? effNoid.noid_rpc2 : undefined;
 
       await opsInst.keygenAndCreateSwap({
         id: swapName,
@@ -1653,7 +1700,19 @@ function createProgramHandoverCallbacks({
           : { aliceNoid: own.noidPayout }),
         amountMicronoid: inv.noid_micronoid,
         solAmountUnits: inv.sol_amount_units,
-        ...(hCreate !== null ? { hCreate: String(hCreate) } : noidRpc ? { noidRpc } : {}),
+        ...(isRemoteNoid
+          ? {
+              ...(hCreate !== null ? { hCreate: String(hCreate) } : {}),
+              noidRpc,
+              noidRpc2,
+              remoteNoid: true,
+              remoteNoidAck: true,
+            }
+          : hCreate !== null
+            ? { hCreate: String(hCreate) }
+            : noidRpc
+              ? { noidRpc, ...(noidRpc2 ? { noidRpc2 } : {}) }
+              : {}),
       });
 
       const digRes = await opsInst.runSolBundleDigest({ id: swapName });
@@ -5057,7 +5116,8 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
 
     const hintNoid = hint ? normalizeRpcScalarPair(hint.noidRpc, hint.noidRpc2) : { hasAny: false, rpc: null, rpc2: null };
     const profNoid = profHint ? normalizeRpcScalarPair(profHint.noidRpc, profHint.noidRpc2) : { hasAny: false, rpc: null, rpc2: null };
-    const psNoid = ps ? normalizeRpcScalarPair(ps.noid_rpc, ps.noid_rpc2) : { hasAny: false, rpc: null, rpc2: null };
+    const effPsNoid = ps ? programsettings.effectiveNoid(ps) : null;
+    const psNoid = effPsNoid ? normalizeRpcScalarPair(effPsNoid.noid_rpc, effPsNoid.noid_rpc2) : { hasAny: false, rpc: null, rpc2: null };
     let noidRpc;
     let noidRpc2;
     if (hintNoid.hasAny) {
@@ -5076,7 +5136,7 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
         ? Boolean(hint.noidRpc2IsRemote)
         : profHint && profHint.noidRpc2IsRemote !== undefined
           ? Boolean(profHint.noidRpc2IsRemote)
-          : Boolean(ps && ps.noid_rpc2_remote);
+          : Boolean(effPsNoid && effPsNoid.noid_rpc2_remote);
     const solRpc2IsRemote =
       hint && hint.solRpc2IsRemote !== undefined
         ? Boolean(hint.solRpc2IsRemote)
@@ -6116,6 +6176,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const errs = programsettings.validate(merged);
             if (Object.keys(errs).length) return send(res, 422, { ok: false, errors: errs });
             programsettings.save(program.dataDir, merged);
+            const noidKeys = ["noid_mode", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack"];
+            const noidChanged = noidKeys.some((k) => cur.settings[k] !== merged[k]);
+            if (noidChanged) {
+              if (typeof program.recheckNodes === "function") program.recheckNodes();
+              else if (typeof program.invalidateNodeCheck === "function") program.invalidateNodeCheck();
+            }
             return send(res, 200, { ok: true, settings: programsettings.view(merged) });
           }
           if (p === "/api/clipboard/verify") {

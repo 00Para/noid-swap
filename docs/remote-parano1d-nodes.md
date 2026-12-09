@@ -37,7 +37,7 @@ A new swap copies the pair into its `run.json` as `noid_rpc`, `noid_rpc2`, `noid
 --transport curl --noid-rpc <node 1> ... --noid-rpc <node 2> --noid-rpc2-is-remote
 ```
 
-swap-cli's curl transport (`swap-cli/src/watch/exec.rs`) disables `.curlrc` (`-q`), follows no redirect, limits the protocols to `http` and `https`, and sends the JSON-RPC body on stdin (`--data-binary @-`); swap-cli prints addresses as `scheme://host:port` only. Note: on v0.6.1 `exec.rs` still passes the RPC URL after `--` on `curl`'s command line (not `-K -` stdin config), so avoid putting sensitive API keys in remote URLs on shared multi-user hosts until the Rust `-K -` hardening is ported. The wallet commands (balance, fund, sweep) use the first node with the same transport.
+swap-cli's curl transport (`swap-cli/src/watch/exec.rs`) disables `.curlrc` (`-q`), follows no redirect, limits the protocols to `http` and `https`, passes both the RPC URL and the JSON-RPC body on stdin (`-K -`) so URLs/API keys never appear in `argv` / `/proc/<pid>/cmdline`, rejects control bytes in URLs before spawning `curl`, and scrubs sensitive URLs from `curl` stderr and error messages (`scheme://host:port` only). The wallet commands (balance, fund, sweep) use the first node with the same transport.
 
 ## Smoke CLI
 
@@ -51,8 +51,8 @@ node scripts/smoke-remote-noid.js --noid-rpc https://node-a.example.com/KEY --no
 
 - Two public nodes are only as independent as their operators. They can see your IP address and the addresses you query; if they collude, they can show you a false chain. The pinned checkpoint, the freshness check and the two-node agreement catch a node that is stale, on another chain or wrong alone; they do not catch two nodes that lie together.
 - The per-swap caps are the program's choice, not a protocol limit. Change `REMOTE_CAPS` in `noidremote.js` to move them. Unknown assets or unexpected decimals always fail closed (`0n`).
-- Restoring a mainnet Bob with a hand-typed Parano1d address override still requires a loopback address (`lib/restore.js`); a restored swap keeps the nodes in its own `run.json`.
-- The board (test only) and the SOL and BTC panels are unchanged: the board reads the tip from a local node only, and the panels take their addresses from their own forms.
+- Restoring a mainnet Bob with a hand-typed Parano1d address override still requires a loopback address (`lib/restore.js`); any remote Parano1d override is validated via `runsettings.urlProblem` + `noidremote.pairProblem` (dual public HTTPS pair, `noid_rpc2_remote = true`, `single_node_ok = false`).
+- Solana (`sol-ops.js`, `sol-panel.js`), Bitcoin (`btc-ops.js`, `btc-panel.js`), and orderbook handover (`server.js`) all honor `programsettings.effectiveNoid(ps)`, enforce `REMOTE_CAPS`, require `remote_noid_nodes` acknowledgment, enforce `pairProblem`, and cross-check dual-node `h_create` (`|tip1 - tip2| <= 2`, `Math.min(tip1, tip2)`) whenever remote Parano1d mode is active.
 
 ## Tests
 

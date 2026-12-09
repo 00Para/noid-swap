@@ -367,7 +367,7 @@ test("standalone server.js enforces read-only (M-2), demo/mock solDir isolation,
   }
   const roTickDry = await dispatchNodeHandler(roHandler, "POST", "/api/sol/swaps/tick", {
     token: roToken,
-    body: { id: "ro-bob", write: false, noidRpc: "https://n.example", solRpc: "https://s.example", allowSingleRpc: true },
+    body: { id: "ro-bob", write: false, noidRpc: "http://127.0.0.1:9601", solRpc: "https://s.example", allowSingleRpc: true },
   });
   assert.equal(roTickDry.status, 200, "read-only tick (write:false) stays allowed");
   process.env.SWAP_PASSPHRASE = PASSPHRASE;
@@ -802,12 +802,13 @@ test("H-6: Program Mode wires makeOwnerOnlyDir, curlPath, nodePath, and unpacked
   assert.equal(bobCreated.status, 200, JSON.stringify(bobCreated.body));
   assert.ok(ownerDirs.some((d) => path.resolve(d) === path.resolve(path.join(env.dataDir, "sol"))));
 
-  // Tick over https uses program.tools.curl
+  // Tick over https uses program.tools.curl (dual remote Parano1d endpoints required by remote mode)
   const tk = await api("POST", "/api/sol/swaps/tick", {
     id: "pkg-bob-1",
-    noidRpc: "https://noid.dev.example",
+    noidRpc: "https://noid1.dev.example",
+    noidRpc2: "https://noid2.dev.example",
     solRpc: "https://api.devnet.solana.com",
-    allowSingleRpc: true,
+    solRpc2: "https://solana-devnet.example",
   });
   assert.equal(tk.status, 200, JSON.stringify(tk.body));
   const tkCall = execCalls.find((c) => c.args[0] === "sol" && c.args[1] === "tick");
@@ -1533,7 +1534,7 @@ test("Program Mode wires Solana swaps into SwapSet.atStake() and fires emitStake
   const tickLocked = await api("POST", "/api/sol/swaps/tick", {
     id: "stake-bob-1",
     write: true,
-    noidRpc: "https://n.example",
+    noidRpc: "http://127.0.0.1:9601",
     solRpc: "https://s.example",
     allowSingleRpc: true,
   });
@@ -1547,7 +1548,7 @@ test("Program Mode wires Solana swaps into SwapSet.atStake() and fires emitStake
   const tickSettled = await api("POST", "/api/sol/swaps/tick", {
     id: "stake-bob-1",
     write: true,
-    noidRpc: "https://n.example",
+    noidRpc: "http://127.0.0.1:9601",
     solRpc: "https://s.example",
     allowSingleRpc: true,
   });

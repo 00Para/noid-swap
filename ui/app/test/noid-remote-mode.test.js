@@ -5,15 +5,22 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
+const { EventEmitter } = require("node:events");
 
 const NR = require("../lib/noidremote");
 const PS = require("../lib/programsettings");
 const rs = require("../lib/runsettings");
 const common = require("../lib/steps/common");
+const prepareStep = require("../lib/steps/prepare");
+const restoreLib = require("../lib/restore");
+const solOps = require("../lib/sol-ops");
+const btcOps = require("../lib/btc-ops");
 const AP = require("../lib/autopilot");
 const { SwapSet } = require("../lib/swapset");
-const { makeSettings, BOB_NOID, ETH_PAYOUT, CONTRACT } = require("./steps-fixtures/settings");
+const { makeSettings, ALICE_NOID, BOB_NOID, NOID_PAYOUT, ETH_PAYOUT, ALICE_ETH, CONTRACT } = require("./steps-fixtures/settings");
+const { makeHarness } = require("./steps-fixtures/harness");
 const {
   assetSpecFor,
   feeDefaultsFor,
@@ -414,12 +421,14 @@ test("argv: a remote run passes --transport curl, both nodes as --noid-rpc, --no
   for (const x of [...f, ...w]) assert.ok(!/pass|secret|seed|mnemonic|key/i.test(x) || x === R1 || x === R2 || x === "--curl-path" || x === "/usr/bin/curl" || /^https:/.test(x), x);
 });
 
-test("the swap-cli curl transport disables .curlrc (-q), follows no redirect, restricts protocols to http/https, and swap-cli redacts addresses in its messages (static check of the Rust source)", () => {
+test("the swap-cli curl transport disables .curlrc (-q), follows no redirect, restricts protocols to http/https, passes URL/body via -K - stdin config, and redacts addresses in stderr/messages (static check of the Rust source)", () => {
   const exec = fs.readFileSync(path.join(__dirname, "../../../swap-cli/src/watch/exec.rs"), "utf8");
   assert.match(exec, /"-q"/);
   assert.match(exec, /"--proto",\s*"=http,https"/);
   assert.match(exec, /"--proto-redir",\s*"=http,https"/);
-  assert.match(exec, /"--data-binary",\s*"@-"/);
+  assert.match(exec, /"-K",\s*"-"/);
+  assert.match(exec, /scrub_sensitive_urls/);
+  assert.match(exec, /redact_url_for_error/);
   assert.doesNotMatch(exec.replace(/\/\/.*$/gm, ""), /"-L"|"--location"/, "curl must never be told to follow redirects");
   const main = fs.readFileSync(path.join(__dirname, "../../../swap-cli/src/main.rs"), "utf8");
   assert.match(main, /fn scrub_urls/);
@@ -506,4 +515,312 @@ test("the shared rules module: every refusal message names a rule and never the 
   assert.equal(NR.isRemoteNoidUrl(R1), true);
   assert.equal(NR.capped(20_000_000_000n, "noid"), 2_000_000_000n);
   assert.equal(NR.capped(1_000n, "noid"), 1_000n, "the lower cap wins");
+});
+
+// ---------------------------------------------------------------- audit regression tests (H1, M2, M3, L1, L2, Info)
+
+test("M3 & Info regression: strict lowercase https://, URL_CHARS allowlist, and capFor() rejects 18-decimal USDC/USDT on non-BSC profiles/chains", () => {
+  // Uppercase HTTPS:// must be rejected by remoteUrlProblem & pairProblem, yet still detected by isRemoteNoidUrl so remote restrictions trigger
+  assert.equal(NR.isRemoteNoidUrl("HTTPS://noid-aaa.example.com"), true);
+  assert.equal(typeof NR.remoteUrlProblem("HTTPS://noid-aaa.example.com"), "string");
+  assert.equal(typeof NR.remoteUrlProblem("Https://noid-aaa.example.com"), "string");
+  assert.ok(NR.pairProblem("HTTPS://noid-aaa.example.com", R2) !== null);
+
+  // Shell / HTML metacharacters must be rejected by URL_CHARS allowlist
+  for (const ch of ['"', "'", "<", ">", "`", "$", ";", "|", "{", "}"]) {
+    const u = `https://noid-aaa.example.com/v1/key${ch}x`;
+    assert.equal(typeof NR.remoteUrlProblem(u), "string", `metachar ${JSON.stringify(ch)} must be refused`);
+    assert.ok(NR.pairProblem(u, R2) !== null, `pairProblem must refuse metachar ${JSON.stringify(ch)}`);
+  }
+
+  // Info polish: 18-decimal USDC/USDT only allowed on BSC (or when profile/chain omitted)
+  assert.equal(NR.capFor("USDC", { decimals: 18, profile: "production" }), null);
+  assert.equal(NR.capFor("USDT", { decimals: 18, profile: "polygon" }), null);
+  assert.equal(NR.capFor("USDC", { decimals: 18, chain: "eth" }), null);
+  assert.equal(NR.capFor("USDT", { decimals: 18, chain: "sol" }), null);
+  assert.equal(NR.capFor("USDC", { decimals: 18, profile: "bsc", chain: "eth" }), null);
+  assert.equal(NR.capFor("USDC", { decimals: 18, profile: "bsc" }), 250n * 10n ** 18n);
+  assert.equal(NR.capFor("USDT", { decimals: 18, chain: "bsc" }), 250n * 10n ** 18n);
+  assert.equal(NR.capped(2_500n * 10n ** 18n, "USDC", { decimals: 18, profile: "production" }), 0n);
+});
+
+test("L1 regression: autopilot.authorize() refuses remote-mode spend if approval file lacks remote_noid_nodes statement", () => {
+  const actionsMock = {
+    programMode: true,
+    runFolder: () => os.tmpdir(),
+    walletRun: () => ({ use_swap_wallet: false }),
+    settingsSource: { load: () => ({ ok: true, settings: base() }) },
+    audit: { append() {} },
+  };
+  const ap = new AP.Autopilot(actionsMock, { now: () => 1_700_000_000_000 });
+  assert.equal(ap.remoteNoidRun(), true);
+  // Stub approvalState to simulate a tampered/legacy approval file missing "remote_noid_nodes"
+  ap.approvalState = () => ({
+    in_force: true,
+    hash: "a".repeat(64),
+    file: { role: "alice", statements: ["alice_no_close_before_expiry"] },
+  });
+  const spend = { role: "alice", id: "claim", kind: "claim_eth", replace: false };
+  assert.equal(ap.authorize(ap.token, spend, {}, 1_700_000_000_000), null, "missing remote_noid_nodes statement must be refused");
+
+  // With remote_noid_nodes present, authorize() succeeds
+  ap.approvalState = () => ({
+    in_force: true,
+    hash: "b".repeat(64),
+    file: { role: "alice", statements: ["alice_no_close_before_expiry", "remote_noid_nodes"] },
+  });
+  const ok = ap.authorize(ap.token, spend, {}, 1_700_000_000_000);
+  assert.ok(ok && ok.approval === "bbbbbbbbbbbb");
+});
+
+test("L2 regression: restore.applyNodeOverrides enforces urlProblem and fail-closed dual remote pair rules", () => {
+  const aliceRun = { profile: "production", role: "alice", noid_rpc: "http://127.0.0.1:9601", noid_rpc2: null, noid_rpc2_remote: false, single_node_ok: true };
+  // Bad URLs refused
+  for (const bad of [
+    "http://remote.example.com:9601",
+    "https://user:pass@noid-aaa.example.com",
+    "https://noid-aaa.example.com/v1#frag",
+    "https://noid-aaa.example.com/v1;rm",
+  ]) {
+    const r = restoreLib.applyNodeOverrides(aliceRun, { noid_rpc: bad });
+    assert.equal(r.ok, false, `bad override ${bad} must be refused`);
+  }
+  // Single remote override without second node refused
+  const single = restoreLib.applyNodeOverrides(aliceRun, { noid_rpc: R1 });
+  assert.equal(single.ok, false);
+  // Same-host remote pair refused
+  const sameHost = restoreLib.applyNodeOverrides(aliceRun, { noid_rpc: "https://noid-aaa.example.com:8443", noid_rpc2: "https://noid-aaa.example.com:9443" });
+  assert.equal(sameHost.ok, false);
+  // Valid dual public HTTPS remote override sets noid_rpc2_remote=true and single_node_ok=false
+  const dual = restoreLib.applyNodeOverrides(aliceRun, { noid_rpc: R1, noid_rpc2: R2 });
+  assert.equal(dual.ok, true, dual.why);
+  assert.equal(dual.runObj.noid_rpc, R1);
+  assert.equal(dual.runObj.noid_rpc2, R2);
+  assert.equal(dual.runObj.noid_rpc2_remote, true);
+  assert.equal(dual.runObj.single_node_ok, false);
+});
+
+test("M2 regression: steps/prepare.js enforces dual-node h_create cross-check, refuses single remote node, refuses tip skew > 2, and caps fee_estimate", async () => {
+  const mkPrepHarness = (settingsOver) => {
+    const h = makeHarness({
+      settings: {
+        role: "alice",
+        lock_kind: "poseidon",
+        variant: "raw",
+        noid_payout: NOID_PAYOUT,
+        eth_payout: ETH_PAYOUT,
+        bob_noid: BOB_NOID,
+        hc_lead: 50,
+        ...settingsOver,
+      },
+    });
+    h.write("wallet-addresses.txt", `ROLE=alice\nALICE_NOID=${ALICE_NOID}\nALICE_ETH=${ALICE_ETH}\n`);
+    h.write("wallet-setup/noid-wallet.json", '{"sealed":"w"}\n');
+    h.write("wallet-setup/eth-key.json", '{"sealed":"k"}\n');
+    h.scenario({
+      swapCli: {
+        "new-alice": {
+          stdout: `${JSON.stringify({ hashlock: `0x${"de".repeat(32)}`, claim_authority: `0x${"ab".repeat(32)}`, contract_root: `0x${"cd".repeat(32)}`, params: { profile: "sepolia", deadline_height: 300500, max_fee_micronoid: 7500, eth: { chain_id: 11155111, lock_kind: "poseidon" } } })}\n`,
+          stderr: "bundle check: 0123456789abcdef ok\n",
+        },
+        "wallet address": { stdout: JSON.stringify({ address: ALICE_NOID, payout: NOID_PAYOUT }) },
+        "ethkey address": { stdout: JSON.stringify({ address: ALICE_ETH, payout: ETH_PAYOUT, role: "alice" }) },
+        status: { stdout: JSON.stringify({ phase: "created", profile: "sepolia", h_create: 300050, lock_by_height: 300100, deadline_height: 300500 }) },
+      },
+    });
+    return h;
+  };
+
+  // 1) Remote noid_rpc without noid_rpc2 fails closed (exit 2) before any RPC call
+  const h1 = mkPrepHarness({ noid_rpc: R1, noid_rpc2: null });
+  try {
+    let calls = 0;
+    const r1 = await prepareStep.prepare({
+      ...h1.ctx,
+      rpcPost: async () => {
+        calls += 1;
+        return JSON.stringify({ jsonrpc: "2.0", id: 1, result: 300000 });
+      },
+    });
+    assert.equal(r1.code, 2, r1.stdout + r1.stderr);
+    assert.equal(calls, 0);
+  } finally {
+    h1.cleanup();
+  }
+
+  // 2) Dual-node tip skew > 2 fails closed (exit 5)
+  const h2 = mkPrepHarness({ noid_rpc: R1, noid_rpc2: R2, noid_rpc2_remote: true });
+  try {
+    const r2 = await prepareStep.prepare({
+      ...h2.ctx,
+      rpcPost: async (url, body) => {
+        const m = JSON.parse(body).method;
+        if (m === "paranoid_blockCount") return JSON.stringify({ jsonrpc: "2.0", id: 1, result: url === R1 ? 300000 : 300005 });
+        return JSON.stringify({ jsonrpc: "2.0", id: 1, result: 6000 });
+      },
+    });
+    assert.equal(r2.code, 5, r2.stdout + r2.stderr);
+    assert.match(r2.stderr, /disagree on the tip height/);
+  } finally {
+    h2.cleanup();
+  }
+
+  // 3) Excessive fee_estimate (> MAX_FEE_ESTIMATE_MICRONOID) fails closed (exit 5)
+  const h3 = mkPrepHarness({ noid_rpc: R1, noid_rpc2: R2, noid_rpc2_remote: true });
+  try {
+    const r3 = await prepareStep.prepare({
+      ...h3.ctx,
+      rpcPost: async (_url, body) => {
+        const m = JSON.parse(body).method;
+        if (m === "paranoid_blockCount") return JSON.stringify({ jsonrpc: "2.0", id: 1, result: 300000 });
+        return JSON.stringify({ jsonrpc: "2.0", id: 1, result: prepareStep.MAX_FEE_ESTIMATE_MICRONOID + 1 });
+      },
+    });
+    assert.equal(r3.code, 5, r3.stdout + r3.stderr);
+    assert.match(r3.stderr, /excessive fee_estimate/);
+  } finally {
+    h3.cleanup();
+  }
+
+  // 4) Dual-node agreement within 2 blocks uses Math.min(tip1, tip2) + hc_lead
+  const h4 = mkPrepHarness({ noid_rpc: R1, noid_rpc2: R2, noid_rpc2_remote: true, hc_lead: 50 });
+  try {
+    const r4 = await prepareStep.prepare({
+      ...h4.ctx,
+      rpcPost: async (url, body) => {
+        const m = JSON.parse(body).method;
+        if (m === "paranoid_blockCount") return JSON.stringify({ jsonrpc: "2.0", id: 1, result: url === R1 ? 300002 : 300000 });
+        return JSON.stringify({ jsonrpc: "2.0", id: 1, result: 7500 });
+      },
+    });
+    assert.equal(r4.code, 0, r4.stdout + r4.stderr);
+    const newAlice = h4.calls("swapCli").find((c) => c.argv[0] === "new-alice");
+    assert.ok(newAlice);
+    assert.equal(newAlice.argv[newAlice.argv.indexOf("--h-create") + 1], "300050", "must use Math.min(300002, 300000) + 50");
+    assert.equal(newAlice.argv[newAlice.argv.indexOf("--fee-estimate") + 1], "7500");
+  } finally {
+    h4.cleanup();
+  }
+});
+
+test("H1 regression: sol-ops enforces NR.pairProblem, remote_noid_nodes ack, REMOTE_CAPS (1.5 SOL, 250 USDC, 500 NOID), and dual-node h_create", async () => {
+  // validateRpcList rejects single remote Parano1d URL even with allowSingleRpc=true, IP literals, and .local
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-devnet", rpc: R1, allowSingleRpc: true, label: "Parano1d" }),
+    (e) => e && e.status === 400 && /Remote Parano1d mode forbids --allow-single-rpc/i.test(e.message),
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://8.8.8.8", rpc2: R2, label: "Parano1d" }),
+    (e) => e && e.status === 400 && /IP address/i.test(e.message),
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: "https://node.local", rpc2: R2, label: "Parano1d" }),
+    (e) => e && e.status === 400 && /local network/i.test(e.message),
+  );
+  assert.deepEqual(
+    solOps.validateRpcList({ profile: "sol-mainnet", rpc: R1, rpc2: R2, label: "Parano1d" }).urls,
+    [R1, R2],
+  );
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-h1-"));
+  const ALICE_SOL = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+  const BOB_SOL = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+  const baseSol = {
+    solDir: dir,
+    role: "alice",
+    profile: "sol-mainnet",
+    asset: "sol",
+    programId: "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW",
+    aliceReceiver: ALICE_SOL,
+    bobSender: BOB_SOL,
+    aliceNoid: ALICE_NOID,
+    bobNoid: BOB_NOID,
+    amountMicronoid: "100000000", // 100 NOID (<= 500 NOID profile cap)
+    solAmountUnits: "1500000000", // 1.5 SOL (at remote cap)
+    noidRpc: R1,
+    noidRpc2: R2,
+  };
+  const makeFetch = (tips) => async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: tips[url] }),
+  });
+
+  // Missing remoteNoidAck refused
+  await assert.rejects(
+    () => solOps.keygenAndCreateSwap({ ...baseSol, id: "no-ack", hCreate: "300000" }, { solDir: dir, passphrase: "test-passphrase-123456" }),
+    (e) => e && e.status === 400 && e.code === "REMOTE_NOID_ACK_REQUIRED",
+  );
+  // Exceeding 1.5 SOL remote cap refused (even though mainnet profile allows 25 SOL)
+  await assert.rejects(
+    () => solOps.keygenAndCreateSwap({ ...baseSol, id: "over-sol", solAmountUnits: "1500000001", hCreate: "300000", remoteNoidAck: true }, { solDir: dir, passphrase: "test-passphrase-123456" }),
+    (e) => e && e.status === 400 && e.code === "REMOTE_CAP_EXCEEDED",
+  );
+  // Exceeding 250 USDC remote cap refused (even though mainnet profile allows 2,500 USDC)
+  await assert.rejects(
+    () => solOps.keygenAndCreateSwap({ ...baseSol, id: "over-usdc", asset: "usdc", solAmountUnits: "250000001", hCreate: "300000", remoteNoidAck: true }, { solDir: dir, passphrase: "test-passphrase-123456" }),
+    (e) => e && e.status === 400 && e.code === "REMOTE_CAP_EXCEEDED",
+  );
+  // Single remote URL refused
+  await assert.rejects(
+    () => solOps.keygenAndCreateSwap({ ...baseSol, id: "single-remote", noidRpc2: undefined, remoteNoidAck: true }, { solDir: dir, passphrase: "test-passphrase-123456" }),
+    (e) => e && e.status === 400 && /2 distinct public https:\/\//i.test(e.message),
+  );
+  // Dual-node h_create tip skew > 2 refused
+  await assert.rejects(
+    () => solOps.keygenAndCreateSwap(
+      { ...baseSol, id: "skew-hcreate", remoteNoidAck: true },
+      { solDir: dir, passphrase: "test-passphrase-123456", swapCliPath: "/fake/swap-cli", fetch: makeFetch({ [R1]: 300000, [R2]: 300005 }) },
+    ),
+    (e) => e && e.status === 502 && e.code === "RPC_TIP_DIVERGENCE",
+  );
+});
+
+test("H1 regression: btc-ops enforces NR.pairProblem, remote_noid_nodes ack, and REMOTE_CAPS (0.005 BTC, 500 NOID)", async () => {
+  // validateRpcPair rejects single remote Parano1d URL even on btc-signet with allowSingleNode=true, IP literals, and .local
+  assert.throws(
+    () => btcOps.validateRpcPair({ profile: "btc-signet", rpc: R1, allowSingleNode: true, label: "Parano1d" }),
+    (e) => e && e.status === 400 && /Remote Parano1d mode forbids single-node/i.test(e.message),
+  );
+  assert.throws(
+    () => btcOps.validateRpcPair({ profile: "btc-mainnet", rpc: "https://8.8.8.8", rpc2: R2, label: "Parano1d" }),
+    (e) => e && e.status === 400 && /IP address/i.test(e.message),
+  );
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-btc-h1-"));
+  const PUB_G = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+  const PUB_2G = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+  const baseBtc = {
+    btcDir: dir,
+    role: "alice",
+    profile: "btc-mainnet",
+    aliceBtcPubkey: PUB_G,
+    bobBtcPubkey: PUB_2G,
+    aliceNoid: ALICE_NOID,
+    bobNoid: BOB_NOID,
+    amountMicronoid: "100000000", // 100 NOID
+    sats: "500000", // 0.005 BTC (at remote cap)
+    locktime: "900000",
+    hCreate: "300000",
+    noidRpc: R1,
+    noidRpc2: R2,
+  };
+
+  // Missing remoteNoidAck refused
+  await assert.rejects(
+    () => btcOps.createBtcSwap({ ...baseBtc, id: "btc-no-ack" }, { btcDir: dir, passphrase: "test-passphrase-123456" }),
+    (e) => e && e.status === 400 && e.code === "REMOTE_NOID_ACK_REQUIRED",
+  );
+  // Exceeding 0.005 BTC (500,000 sats) remote cap refused (even though btc-mainnet profile allows 0.25 BTC = 25,000,000 sats)
+  await assert.rejects(
+    () => btcOps.createBtcSwap({ ...baseBtc, id: "btc-over-cap", sats: "500001", remoteNoidAck: true }, { btcDir: dir, passphrase: "test-passphrase-123456" }),
+    (e) => e && e.status === 400 && e.code === "REMOTE_CAP_EXCEEDED",
+  );
+});
+
+test("H1 UI copy parity: program.js remote-mode notice and settings ack cover all 8 chains (ETH, POL, BNB, SOL, BTC, USDT/USDC)", () => {
+  const progSrc = fs.readFileSync(path.join(__dirname, "../program.js"), "utf8");
+  for (const snippet of ["2,000 NOID", "0.1 ETH", "500 POL", "0.4 BNB", "1.5 SOL", "0.005 BTC", "250 USDT or USDC"]) {
+    assert.ok(progSrc.includes(snippet), `program.js must include ${snippet}`);
+  }
 });

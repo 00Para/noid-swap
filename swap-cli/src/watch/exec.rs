@@ -9,10 +9,12 @@
 //! socket itself.
 //!
 //! The program is run as
-//! `PROGRAM -s -S --fail-with-body -m <secs> -X POST <url> -H "content-type: application/json" --data-binary @-`
-//! (`@-` means "the body is on stdin"). A non-zero exit, empty output, output that is
+//! `PROGRAM -q -s -S --fail-with-body --proto =http,https --proto-redir =http,https --globoff -m <secs> -X POST -H "content-type: application/json" -K -`
+//! with both `url = "..."` and `data-raw = "..."` passed via standard input (`-K -`), so RPC URLs
+//! (including any API-key path segments or credentials) never appear in `argv` / `/proc/<pid>/cmdline`.
+//! A non-zero exit, empty output, output that is
 //! not JSON, and a JSON-RPC `error` object all become an `RpcError`; the program's
-//! stderr text is included in the message. A hard watchdog (timeout + 5 s) kills a
+//! stderr text (with the RPC URL scrubbed) is included in the message. A hard watchdog (timeout + 5 s) kills a
 //! program that hangs.
 //!
 //! Error mapping: exit codes 6 (cannot resolve) and 7 (cannot connect) mean the request was
@@ -78,8 +80,11 @@ impl ExecJsonRpc {
 
     /// The argument list after the program name.
     ///
-    /// Outside audit (2026-11-23): `-q` comes first, so curl reads no `.curlrc` (one could add `-k`, `-L` or a proxy); only `http` and `https`
-    /// are allowed, for the request and for any redirect; and `--` ends the options, so the URL is never read as one.
+    /// Outside audit (2026-11-23) + LOW-4 hardening: `-q` comes first, so curl reads no `.curlrc`
+    /// (one could add `-k`, `-L` or a proxy); only `http` and `https` are allowed, for the request
+    /// and for any redirect; and `-K -` reads both `url = "..."` and `data-raw = "..."` from stdin
+    /// so the RPC URL never appears in `argv` / `/proc/<pid>/cmdline` and can never be parsed as a
+    /// command-line option.
     pub fn args(&self) -> Vec<String> {
         let secs = self.timeout.as_secs().max(1);
         [
@@ -98,19 +103,38 @@ impl ExecJsonRpc {
             "POST",
             "-H",
             "content-type: application/json",
-            "--data-binary",
-            "@-",
-            "--",
-            &self.url,
+            "-K",
+            "-",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect()
     }
 
+    /// Encode the `curl -K -` stdin config containing `url` and `data-raw`.
+    /// Rejects control bytes in `url` before spawning `curl` so config injection is impossible.
+    fn build_stdin_config(&self, request: &[u8]) -> Result<Vec<u8>, RpcError> {
+        if self.url.is_empty() || self.url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(RpcError::Transport(format!(
+                "connect: unsupported url {:?}: url is empty or contains whitespace/control bytes",
+                super::http::redact_url_for_error(&self.url)
+            )));
+        }
+        let body = std::str::from_utf8(request)
+            .map_err(|e| RpcError::Transport(format!("connect: unsupported request body: {e}")))?;
+        let mut cfg = String::with_capacity(self.url.len() + body.len() + 32);
+        cfg.push_str("url = \"");
+        escape_curl_config_str(&self.url, &mut cfg);
+        cfg.push_str("\"\ndata-raw = \"");
+        escape_curl_config_str(body, &mut cfg);
+        cfg.push_str("\"\n");
+        Ok(cfg.into_bytes())
+    }
+
     fn run(&self, request: Vec<u8>) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), RpcError> {
         const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
         const MAX_STDERR_BYTES: usize = 64 * 1024;
+        let stdin_config = self.build_stdin_config(&request)?;
         // REVIEW-3 F4: only the allow-listed environment reaches curl (never SWAP_PASSPHRASE or RISC0_DEV_MODE).
         let mut command = Command::new(&self.program);
         crate::child_env::apply(&mut command);
@@ -120,9 +144,9 @@ impl ExecJsonRpc {
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        // Write the request and drain both outputs on their own threads with strict byte caps.
+        // Write the `-K -` config (url + JSON body) and drain both outputs on their own threads with strict byte caps.
         let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(&request); // a program that exits early closes the pipe; its exit code tells why
+            let _ = stdin.write_all(&stdin_config); // a program that exits early closes the pipe; its exit code tells why
         });
         let (tx_out, rx_out) = mpsc::channel();
         let (tx_err, rx_err) = mpsc::channel();
@@ -159,6 +183,19 @@ impl ExecJsonRpc {
     }
 }
 
+fn escape_curl_config_str(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+}
+
 /// `Command::spawn`, retried a few times when the program file is "busy" (`ETXTBSY`, "Text file busy"): the
 /// executable is still held open for writing by another process. It happens in this crate's own test suite, where one
 /// test thread writes a fake `curl` script while another forks a child that briefly inherits the open descriptor (the
@@ -181,7 +218,8 @@ impl JsonRpc for ExecJsonRpc {
     fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (code, out, err) = self.run(rpc_request(id, method, &params))?;
-        let err_text = String::from_utf8_lossy(&err).trim().to_string();
+        let raw_err_text = String::from_utf8_lossy(&err).trim().to_string();
+        let err_text = crate::maker::cli::scrub_sensitive_urls(&raw_err_text, &[&self.url]);
         match code {
             Some(0) => {
                 if out.iter().all(u8::is_ascii_whitespace) {
@@ -225,7 +263,8 @@ impl JsonRpc for ExecJsonRpc {
         let first = self.next_id.fetch_add(params.len() as u64, Ordering::Relaxed);
         let ids: Vec<u64> = (0..params.len() as u64).map(|i| first + i).collect();
         let (code, out, err) = self.run(rpc_batch_request(&ids, method, params))?;
-        let err_text = String::from_utf8_lossy(&err).trim().to_string();
+        let raw_err_text = String::from_utf8_lossy(&err).trim().to_string();
+        let err_text = crate::maker::cli::scrub_sensitive_urls(&raw_err_text, &[&self.url]);
         match code {
             Some(0) if !out.iter().all(u8::is_ascii_whitespace) => parse_rpc_batch_response(&out, &ids),
             Some(0) => Err(RpcError::Transport(format!("{} produced no output for a batch", self.program))),
@@ -350,16 +389,33 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    fn parse_config_stdin(raw: &str) -> (String, Value) {
+        let mut url = None;
+        let mut body = None;
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("url = \"") {
+                let inner = rest.strip_suffix('"').expect("closing quote on url");
+                url = Some(serde_json::from_str::<String>(&format!("\"{inner}\"")).unwrap());
+            } else if let Some(rest) = line.strip_prefix("data-raw = \"") {
+                let inner = rest.strip_suffix('"').expect("closing quote on data-raw");
+                let decoded = serde_json::from_str::<String>(&format!("\"{inner}\"")).unwrap();
+                body = Some(serde_json::from_str::<Value>(&decoded).unwrap());
+            }
+        }
+        (url.expect("url line in curl config"), body.expect("data-raw line in curl config"))
+    }
+
     #[test]
     fn echoes_a_canned_result_and_passes_the_documented_arguments() {
         let dir = tempfile::tempdir().unwrap();
         let prog = fake(dir.path(), "ok", r#"echo '{"jsonrpc":"2.0","id":1,"result":280476}'"#);
-        let rpc = ExecJsonRpc::new("http://127.0.0.1:9601", Some(&prog)).with_timeout(Duration::from_secs(12));
+        let secret_url = "https://rpc.example.com/v2/SUPER_SECRET_API_KEY_999";
+        let rpc = ExecJsonRpc::new(secret_url, Some(&prog)).with_timeout(Duration::from_secs(12));
         assert_eq!(rpc.call("paranoid_blockCount", json!([])).unwrap(), json!(280476));
         let args = std::fs::read_to_string(dir.path().join("ok.args")).unwrap();
-        let args: Vec<&str> = args.lines().collect();
+        let args_lines: Vec<&str> = args.lines().collect();
         assert_eq!(
-            args,
+            args_lines,
             [
                 "-q",
                 "-s",
@@ -376,14 +432,46 @@ mod tests {
                 "POST",
                 "-H",
                 "content-type: application/json",
-                "--data-binary",
-                "@-",
-                "--",
-                "http://127.0.0.1:9601",
+                "-K",
+                "-",
             ]
         );
-        let stdin: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("ok.stdin")).unwrap()).unwrap();
+        // LOW-4: URL and API keys must NEVER appear in argv (/proc/<pid>/cmdline).
+        assert!(!args.contains("SUPER_SECRET_API_KEY_999"), "{args}");
+        assert!(!args.contains("rpc.example.com"), "{args}");
+        let (cfg_url, stdin) = parse_config_stdin(&std::fs::read_to_string(dir.path().join("ok.stdin")).unwrap());
+        assert_eq!(cfg_url, secret_url);
         assert_eq!(stdin, json!({"jsonrpc": "2.0", "id": 1, "method": "paranoid_blockCount", "params": []}));
+    }
+
+    #[test]
+    fn curl_stderr_urls_are_scrubbed_and_control_byte_urls_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_url = "https://user:TOPSECRET@rpc.example.com/v1/MY_SECRET_TOKEN?api_key=LEAK99";
+        let prog = fake(
+            dir.path(),
+            "leak",
+            &format!("echo 'curl: (22) failed on {secret_url}' >&2; exit 22"),
+        );
+        let err = ExecJsonRpc::new(secret_url, Some(&prog)).call("m", json!([])).unwrap_err().to_string();
+        assert!(!err.contains("TOPSECRET"), "{err}");
+        assert!(!err.contains("MY_SECRET_TOKEN"), "{err}");
+        assert!(!err.contains("LEAK99"), "{err}");
+
+        // Batch errors must also scrub sensitive URLs from stderr.
+        let batch_err = ExecJsonRpc::new(secret_url, Some(&prog))
+            .call_batch("m", &[json!([1]), json!([2])])
+            .unwrap_err()
+            .to_string();
+        assert!(!batch_err.contains("TOPSECRET"), "{batch_err}");
+        assert!(!batch_err.contains("MY_SECRET_TOKEN"), "{batch_err}");
+        assert!(!batch_err.contains("LEAK99"), "{batch_err}");
+
+        // Newline / control-byte injection into `-K -` config MUST be rejected before spawning curl.
+        let bad_url = "https://rpc.example.com/\nproxy = http://evil.example";
+        let inj_err = ExecJsonRpc::new(bad_url, Some(&prog)).call("m", json!([])).unwrap_err().to_string();
+        assert!(inj_err.contains("unsupported url"), "{inj_err}");
+        assert!(!inj_err.contains("evil.example"), "{inj_err}");
     }
 
     #[test]
@@ -480,7 +568,8 @@ mod tests {
         let rpc = ExecJsonRpc::new("http://x", Some(&prog));
         let out = rpc.call_batch("paranoid_getBlockHeader", &[json!([5]), json!([6])]).unwrap();
         assert_eq!(out, vec![Ok(json!("a")), Ok(json!("b"))]);
-        let stdin: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("batch.stdin")).unwrap()).unwrap();
+        let (cfg_url, stdin) = parse_config_stdin(&std::fs::read_to_string(dir.path().join("batch.stdin")).unwrap());
+        assert_eq!(cfg_url, "http://x");
         assert_eq!(
             stdin,
             json!([{"jsonrpc": "2.0", "id": 1, "method": "paranoid_getBlockHeader", "params": [5]}, {"jsonrpc": "2.0", "id": 2, "method": "paranoid_getBlockHeader", "params": [6]}])

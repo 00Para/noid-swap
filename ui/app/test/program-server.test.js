@@ -416,6 +416,40 @@ test("settings: GET shows them with node addresses cut and the alert URL as 'set
   }
 });
 
+test("M1 regression: POST /api/settings invokes program.recheckNodes() whenever Parano1d settings change (and not on unrelated edits)", async () => {
+  const env = makeEnv();
+  let recheckCalls = 0;
+  env.program.recheckNodes = () => {
+    recheckCalls += 1;
+  };
+  try {
+    const { api } = await env.start();
+    // Unrelated edit does not trigger Parano1d recheck
+    let r = await api("POST", "/api/settings", { rpc_timeout_s: 45 });
+    assert.equal(r.status, 200);
+    assert.equal(recheckCalls, 0);
+
+    // Switching to remote Parano1d mode triggers recheckNodes()
+    r = await api("POST", "/api/settings", {
+      noid_mode: "remote",
+      noid_remote_rpc: "https://noid-a.example.com/v1/KEY1",
+      noid_remote_rpc2: "https://noid-b.example.org/v1/KEY2",
+      noid_remote_ack: true,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(recheckCalls, 1);
+
+    // Swapping remote node 2 triggers recheckNodes() again
+    r = await api("POST", "/api/settings", {
+      noid_remote_rpc2: "https://noid-c.example.net/v1/KEY3",
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(recheckCalls, 2);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test("settings: a key that names an object's prototype is refused anywhere in a body, nothing is saved and no object of the server changes", async () => {
   const env = makeEnv();
   try {
