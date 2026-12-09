@@ -2088,3 +2088,106 @@ test("Audit 6B MEDIUM-3: createBtcSwap without h_create on btc-mainnet requires 
   assert.equal(okSignet.ok, true);
   assert.equal(seenSignetArgs[seenSignetArgs.indexOf("--h-create") + 1], "310000");
 });
+
+test("NEW-HIGH-1 regression: local-primary + remote-second-opinion Parano1d mode succeeds on BTC create/tick/claim, while rejecting IP/same-host secondary", async () => {
+  const dir = mkTmp("noid-btc-local-backup-");
+  const LOCAL_NOID = "http://127.0.0.1:9601";
+  const BACKUP_NOID = "https://backup.example.org";
+
+  // Rejects https://127.0.0.1:9601 (same loopback host:port) and https://10.0.0.1:9601 (IP literal) as secondary
+  assert.throws(
+    () => btcOps.validateRpcPair({ profile: "btc-mainnet", rpc: LOCAL_NOID, rpc2: "https://127.0.0.1:9601", label: "Parano1d" }),
+    (e) => e && e.status === 400 && /distinct/i.test(e.message)
+  );
+  assert.throws(
+    () => btcOps.validateRpcPair({ profile: "btc-mainnet", rpc: LOCAL_NOID, rpc2: "https://10.0.0.1:9601", label: "Parano1d" }),
+    (e) => e && e.status === 400 && /IP address/i.test(e.message)
+  );
+
+  // Accepts local primary + valid public HTTPS secondary without triggering remoteNoid=true
+  const checked = btcOps.validateRpcPair({ profile: "btc-mainnet", rpc: LOCAL_NOID, rpc2: BACKUP_NOID, label: "Parano1d" });
+  assert.deepEqual(checked.urls, [LOCAL_NOID, BACKUP_NOID]);
+  assert.equal(checked.remoteNoid, false);
+  assert.equal(checked.noidRpc2IsRemote, true);
+
+  // Create above REMOTE_CAPS (0.02 BTC = 2,000,000 sats > 0.005 BTC) succeeds with local primary + remote secondary & NO remoteNoidAck!
+  const mockFetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: url === LOCAL_NOID ? 300001 : 300000 }),
+  });
+  const created = await btcOps.createBtcSwap(
+    {
+      btcDir: dir,
+      id: "local-plus-backup-btc",
+      role: "alice",
+      profile: "btc-mainnet",
+      aliceBtcPubkey: PUB_G,
+      bobBtcPubkey: PUB_2G,
+      aliceNoid: ALICE_NOID,
+      bobNoid: BOB_NOID,
+      amountMicronoid: "100000000",
+      sats: "2000000", // 0.02 BTC (> 0.005 BTC remote cap, allowed because primary is local!)
+      locktime: "900000",
+      noidRpc: LOCAL_NOID,
+      noidRpc2: BACKUP_NOID,
+    },
+    {
+      btcDir: dir,
+      passphrase: FAKE_PASS,
+      swapCliPath: "/fake/swap-cli",
+      fetch: mockFetch,
+      spawn: (_bin, args) => {
+        const outPath = args[args.indexOf("--out") + 1];
+        const bundlePath = args[args.indexOf("--bundle") + 1];
+        fs.writeFileSync(
+          outPath,
+          JSON.stringify(makeBtcSwapJson({ role: "alice", profile: "btc-mainnet", sats: "2000000" }))
+        );
+        fs.writeFileSync(bundlePath, JSON.stringify({ sats: 2_000_000 }));
+        return makeFakeChild({ stdout: JSON.stringify({ ok: true }) });
+      },
+    }
+  );
+  assert.equal(created.ok, true);
+
+  // Tick with local primary + remote secondary succeeds on the 0.02 BTC swap
+  const tickRes = await btcOps.runBtcTick(
+    {
+      btcDir: dir,
+      id: "local-plus-backup-btc",
+      noidRpc: LOCAL_NOID,
+      noidRpc2: BACKUP_NOID,
+      btcEsplora: "https://mempool.space/api",
+      btcEsplora2: "https://blockstream.info/api",
+    },
+    {
+      btcDir: dir,
+      passphrase: FAKE_PASS,
+      swapCliPath: "/fake/swap-cli",
+      spawn: () => makeFakeChild({ stdout: JSON.stringify({ ok: true, phase: "created" }) }),
+    }
+  );
+  assert.equal(tickRes.ok, true);
+
+  // Claim (dry-run refund_noid for Alice) with local primary + remote secondary succeeds
+  const walletFile = path.join(dir, "alice-btc-local.wallet");
+  fs.writeFileSync(walletFile, "{}", { mode: 0o600 });
+  const claimRes = await btcOps.runBtcClaimNoid(
+    {
+      btcDir: dir,
+      id: "local-plus-backup-btc",
+      send: false,
+      noidRpc: LOCAL_NOID,
+      noidRpc2: BACKUP_NOID,
+      walletPath: walletFile,
+    },
+    {
+      btcDir: dir,
+      passphrase: FAKE_PASS,
+      swapCliPath: "/fake/swap-cli",
+      spawn: () => makeFakeChild({ stdout: JSON.stringify({ ok: true, submitted: false }) }),
+    }
+  );
+  assert.equal(claimRes.ok, true);
+});

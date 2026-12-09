@@ -859,6 +859,52 @@ function validateOneRpcUrl(raw, allowPlainHttp, opts = {}) {
   return raw;
 }
 
+function isPrimaryRemoteNoid(urls) {
+  return Array.isArray(urls) && urls.length > 0 && NR.isRemoteNoidUrl(urls[0]);
+}
+
+function isBtcSwapPreLock(swap) {
+  if (!swap || typeof swap !== "object") return false;
+  if (swap.role === "alice") return swap.phase === "created";
+  return swap.phase === "created" || swap.phase === "noid_funded";
+}
+
+function assertBtcSwapWithinRemoteCaps(swap) {
+  if (!swap || typeof swap !== "object") return;
+  const meta = profileMeta(swap.profile);
+  const netSpec = btcInvitation.BTC_NETWORK_SPECS[meta.network];
+  if (!netSpec) {
+    throw btcError("Refusing remote Parano1d execution: unknown Bitcoin network for remote cap check", {
+      status: 400,
+      code: "REMOTE_CAP_EXCEEDED",
+    });
+  }
+  const noidStr = String(swap.amountMicronoid ?? "").trim();
+  const satsStr = String(swap.sats ?? "").trim();
+  if (!POS_UINT_RE.test(noidStr) || !POS_UINT_RE.test(satsStr)) {
+    throw btcError("Refusing remote Parano1d execution: missing swap amounts for remote cap check", {
+      status: 400,
+      code: "REMOTE_CAP_EXCEEDED",
+    });
+  }
+  const maxNoidRemote = NR.capped(netSpec.maxNoidMicro, "NOID", { decimals: 6 });
+  if (maxNoidRemote === 0n || BigInt(noidStr) > maxNoidRemote) {
+    const capLabel = NR.capTextFor("NOID") || "the remote cap";
+    throw btcError(
+      `Swap amount ${noidStr} micro-NOID exceeds the remote Parano1d mode cap (${capLabel}; max ${maxNoidRemote} micro-NOID)`,
+      { status: 400, code: "REMOTE_CAP_EXCEEDED" }
+    );
+  }
+  const maxBtcRemote = NR.capped(netSpec.maxLockSats, "BTC", { decimals: 8 });
+  if (maxBtcRemote === 0n || BigInt(satsStr) > maxBtcRemote) {
+    const capLabel = NR.capTextFor("BTC") || "the remote cap";
+    throw btcError(
+      `Swap amount ${satsStr} sats exceeds the remote Parano1d mode cap for BTC (${capLabel}; max ${maxBtcRemote} sats)`,
+      { status: 400, code: "REMOTE_CAP_EXCEEDED" }
+    );
+  }
+}
+
 function validateRpcPair({ profile, rpc, rpc2, allowSingleNode = false, allowPlainHttp = false, label = "Parano1d", remoteNoid = false }) {
   const meta = profileMeta(profile);
   const mainnet = meta.profile === "btc-mainnet";
@@ -888,7 +934,7 @@ function validateRpcPair({ profile, rpc, rpc2, allowSingleNode = false, allowPla
   if (urls.length > 2) {
     throw btcError(`At most 2 ${label} RPC URLs are supported`, { status: 400 });
   }
-  const isRemoteNoid = label === "Parano1d" && (remoteNoid === true || urls.some((u) => NR.isRemoteNoidUrl(u)));
+  const isRemoteNoid = label === "Parano1d" && (remoteNoid === true || isPrimaryRemoteNoid(urls));
   if (isRemoteNoid) {
     if (allowSingleNode === true) {
       throw btcError("Remote Parano1d mode forbids single-node override (2 distinct Parano1d RPC URLs required)", {
@@ -906,7 +952,15 @@ function validateRpcPair({ profile, rpc, rpc2, allowSingleNode = false, allowPla
       urls,
       singleNode: false,
       remoteNoid: true,
+      noidRpc2IsRemote: true,
     };
+  }
+  const secondaryRemoteNoid = label === "Parano1d" && urls.length === 2 && NR.isRemoteNoidUrl(urls[1]);
+  if (secondaryRemoteNoid) {
+    const secProb = NR.remoteUrlProblem(urls[1]);
+    if (secProb) {
+      throw btcError(`Second Parano1d RPC URL rejected: ${secProb}`, { status: 400 });
+    }
   }
   if (urls.length === 2 && rpcDistinctKey(urls[0]) === rpcDistinctKey(urls[1])) {
     throw btcError(`${label} RPC endpoints must be distinct (got ${redactOneUrl(urls[0])})`, { status: 400 });
@@ -926,6 +980,8 @@ function validateRpcPair({ profile, rpc, rpc2, allowSingleNode = false, allowPla
   return {
     urls,
     singleNode: urls.length < 2,
+    remoteNoid: false,
+    noidRpc2IsRemote: secondaryRemoteNoid,
   };
 }
 
@@ -2527,7 +2583,13 @@ async function createBtcSwap(params, deps = {}) {
   if (typeof params.noidRpc2 === "string" && params.noidRpc2.trim()) {
     rawNoidUrls.push(params.noidRpc2.trim());
   }
-  const isRemoteNoid = params.remoteNoid === true || rawNoidUrls.some((u) => NR.isRemoteNoidUrl(u));
+  const isRemoteNoid = params.remoteNoid === true || isPrimaryRemoteNoid(rawNoidUrls);
+  if (!isRemoteNoid && rawNoidUrls.length === 2 && NR.isRemoteNoidUrl(rawNoidUrls[1])) {
+    const secProb = NR.remoteUrlProblem(rawNoidUrls[1]);
+    if (secProb) {
+      throw btcError(`Second Parano1d RPC URL rejected: ${secProb}`, { status: 400 });
+    }
+  }
   if (isRemoteNoid) {
     const pairProb = NR.pairProblem(rawNoidUrls[0], rawNoidUrls[1]);
     if (pairProb) {
@@ -3124,6 +3186,9 @@ async function runBtcTick(params, deps = {}) {
       allowPlainHttp,
       label: "Parano1d",
     });
+    if (noidList.remoteNoid === true && isBtcSwapPreLock(swap)) {
+      assertBtcSwapWithinRemoteCaps(swap);
+    }
     noidCount = noidList.urls.length;
     args.push("--noid-rpc", noidList.urls[0]);
     if (noidList.urls[1]) args.push("--noid-rpc-2", noidList.urls[1]);
@@ -3612,6 +3677,12 @@ async function runBtcHtlcAction(params, deps = {}) {
   if (swap.role !== expectedRole) {
     throw btcError(`Action "${action}" requires a "${expectedRole}" swap file, got "${swap.role}"`, { status: 400 });
   }
+  if (action === "lock") {
+    const primaryNoidParam = Array.isArray(params.noidRpc) ? params.noidRpc[0] : params.noidRpc;
+    if (params.remoteNoid === true || (typeof primaryNoidParam === "string" && NR.isRemoteNoidUrl(primaryNoidParam))) {
+      assertBtcSwapWithinRemoteCaps(swap);
+    }
+  }
 
   // Defense-in-depth Mainnet safety guards before spawning live.js.
   if (isMainnet) {
@@ -4095,6 +4166,8 @@ module.exports = {
   runBtcHtlcAction,
 
   // Process helpers (exported for unit tests)
+  isBtcSwapPreLock,
+  assertBtcSwapWithinRemoteCaps,
   buildChildEnv,
   runSpawnCaptured,
   ACTIVE_TEMP_SECRET_FILES,

@@ -626,8 +626,53 @@ function validateOneRpcUrl(raw, allowPlainHttp, opts = {}) {
  * - Devnet requires 2 distinct RPC URLs unless `allowSingleRpc === true` is explicitly requested.
  * - Rehearsal (`localnet`) permits a single local RPC URL.
  */
-function hasRemoteNoidUrl(urls) {
-  return Array.isArray(urls) && urls.some((u) => NR.isRemoteNoidUrl(u));
+function isPrimaryRemoteNoid(urls) {
+  return Array.isArray(urls) && urls.length > 0 && NR.isRemoteNoidUrl(urls[0]);
+}
+
+function isSolSwapPreLock(swap) {
+  if (!swap || typeof swap !== "object") return false;
+  if (swap.role === "alice") return swap.phase === "created";
+  return swap.phase === "created" || swap.phase === "noid_funded";
+}
+
+function assertSolSwapWithinRemoteCaps(swap) {
+  if (!swap || typeof swap !== "object") return;
+  const meta = profileMeta(swap.profile);
+  const netSpec = solInvitation.SOL_NETWORK_SPECS[meta.network];
+  const assetUpper = normalizeAssetName(swap.asset).toUpperCase();
+  const netAssets = solInvitation.SOL_ASSET_SPECS[meta.network];
+  const assetSpec = netAssets && Object.prototype.hasOwnProperty.call(netAssets, assetUpper) ? netAssets[assetUpper] : null;
+  if (!netSpec || !assetSpec) {
+    throw solError("Refusing remote Parano1d execution: unknown Solana network or asset for remote cap check", {
+      status: 400,
+      code: "REMOTE_CAP_EXCEEDED",
+    });
+  }
+  const noidStr = String(swap.amountMicronoid ?? "").trim();
+  const solStr = String(swap.solAmountUnits ?? "").trim();
+  if (!POS_UINT_RE.test(noidStr) || !POS_UINT_RE.test(solStr)) {
+    throw solError("Refusing remote Parano1d execution: missing swap amounts for remote cap check", {
+      status: 400,
+      code: "REMOTE_CAP_EXCEEDED",
+    });
+  }
+  const maxNoidRemote = NR.capped(netSpec.maxNoidMicro, "NOID", { decimals: 6 });
+  if (maxNoidRemote === 0n || BigInt(noidStr) > maxNoidRemote) {
+    const capLabel = NR.capTextFor("NOID") || "the remote cap";
+    throw solError(
+      `Swap amount ${noidStr} micro-NOID exceeds the remote Parano1d mode cap (${capLabel}; max ${maxNoidRemote} micro-NOID)`,
+      { status: 400, code: "REMOTE_CAP_EXCEEDED" }
+    );
+  }
+  const maxAssetRemote = NR.capped(assetSpec.maxBaseUnits, assetUpper, { decimals: assetSpec.decimals, chain: "sol" });
+  if (maxAssetRemote === 0n || BigInt(solStr) > maxAssetRemote) {
+    const capLabel = NR.capTextFor(assetUpper) || "the remote cap";
+    throw solError(
+      `Swap amount ${solStr} ${assetUpper} base units exceeds the remote Parano1d mode cap for ${assetUpper} (${capLabel}; max ${maxAssetRemote} base units)`,
+      { status: 400, code: "REMOTE_CAP_EXCEEDED" }
+    );
+  }
 }
 
 function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlainHttp = false, label = "Solana", remoteNoid = false }) {
@@ -654,8 +699,8 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
   if (urls.length > 2) {
     throw solError(`At most 2 ${label} RPC URLs are supported`, { status: 400 });
   }
-  const isRemoteNoid = label === "Parano1d" && (remoteNoid === true || hasRemoteNoidUrl(urls));
-  if (isRemoteNoid) {
+  const primaryRemoteNoid = label === "Parano1d" && (remoteNoid === true || isPrimaryRemoteNoid(urls));
+  if (primaryRemoteNoid) {
     if (allowSingleRpc === true) {
       throw solError("Remote Parano1d mode forbids --allow-single-rpc (2 distinct public https:// Parano1d RPC URLs required)", { status: 400 });
     }
@@ -666,7 +711,14 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
         { status: 400 }
       );
     }
-    return { urls, allowSingleRpc: false, remoteNoid: true };
+    return { urls, allowSingleRpc: false, remoteNoid: true, noidRpc2IsRemote: true };
+  }
+  const secondaryRemoteNoid = label === "Parano1d" && urls.length === 2 && NR.isRemoteNoidUrl(urls[1]);
+  if (secondaryRemoteNoid) {
+    const secProb = NR.remoteUrlProblem(urls[1]);
+    if (secProb) {
+      throw solError(`Second Parano1d RPC URL rejected: ${secProb}`, { status: 400 });
+    }
   }
   if (urls.length === 2 && rpcDistinctKey(urls[0]) === rpcDistinctKey(urls[1])) {
     throw solError(`${label} RPC endpoints must be distinct (got ${redactOneUrl(urls[0])})`, { status: 400 });
@@ -678,7 +730,7 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
     if (urls.length < 2) {
       throw solError(`sol-mainnet requires at least 2 distinct ${label} RPC URLs`, { status: 400 });
     }
-    return { urls, allowSingleRpc: false };
+    return { urls, allowSingleRpc: false, remoteNoid: false, noidRpc2IsRemote: secondaryRemoteNoid };
   }
   if (rehearsal) {
     if (urls.length < 1) {
@@ -691,6 +743,8 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
     return {
       urls,
       allowSingleRpc: allowSingleRpc === true || urls.length === 1,
+      remoteNoid: false,
+      noidRpc2IsRemote: secondaryRemoteNoid,
     };
   }
   if (allowSingleRpc !== true && urls.length < 2) {
@@ -702,6 +756,8 @@ function validateRpcList({ profile, rpc, rpc2, allowSingleRpc = false, allowPlai
   return {
     urls,
     allowSingleRpc: allowSingleRpc === true,
+    remoteNoid: false,
+    noidRpc2IsRemote: secondaryRemoteNoid,
   };
 }
 
@@ -2001,7 +2057,13 @@ async function keygenAndCreateSwap(params, deps = {}) {
   if (typeof params.noidRpc2 === "string" && params.noidRpc2.trim()) {
     rawNoidUrls.push(params.noidRpc2.trim());
   }
-  const isRemoteNoid = params.remoteNoid === true || hasRemoteNoidUrl(rawNoidUrls);
+  const isRemoteNoid = params.remoteNoid === true || isPrimaryRemoteNoid(rawNoidUrls);
+  if (!isRemoteNoid && rawNoidUrls.length === 2 && NR.isRemoteNoidUrl(rawNoidUrls[1])) {
+    const secProb = NR.remoteUrlProblem(rawNoidUrls[1]);
+    if (secProb) {
+      throw solError(`Second Parano1d RPC URL rejected: ${secProb}`, { status: 400 });
+    }
+  }
   if (isRemoteNoid) {
     const pairProb = NR.pairProblem(rawNoidUrls[0], rawNoidUrls[1]);
     if (pairProb) {
@@ -2596,10 +2658,15 @@ async function runSolTick(params, deps = {}) {
     if (noidRpcList.urls.length === 0) {
       throw solError("noid_rpc is required for sol tick", { status: 400 });
     }
+    if (noidRpcList.remoteNoid === true && isSolSwapPreLock(swap)) {
+      assertSolSwapWithinRemoteCaps(swap);
+    }
     noidCount = noidRpcList.urls.length;
     args.push("--noid-rpc", noidRpcList.urls[0]);
     if (noidRpcList.urls[1]) args.push("--noid-rpc-2", noidRpcList.urls[1]);
-    if (params.noidRpc2IsRemote === true) args.push("--noid-rpc2-is-remote");
+    if (params.noidRpc2IsRemote === true || noidRpcList.remoteNoid === true || noidRpcList.noidRpc2IsRemote === true) {
+      args.push("--noid-rpc2-is-remote");
+    }
     allUrls.push(...noidRpcList.urls);
   }
 
@@ -3198,7 +3265,9 @@ async function runSolClaimNoid(params, deps = {}) {
     }
     args.push("--noid-rpc", noidRpcList.urls[0]);
     if (noidRpcList.urls[1]) args.push("--noid-rpc-2", noidRpcList.urls[1]);
-    if (params.noidRpc2IsRemote === true) args.push("--noid-rpc2-is-remote");
+    if (params.noidRpc2IsRemote === true || noidRpcList.remoteNoid === true || noidRpcList.noidRpc2IsRemote === true) {
+      args.push("--noid-rpc2-is-remote");
+    }
     allUrls.push(...noidRpcList.urls);
     if (Array.isArray(params.submitRpcs)) {
       for (const sr of params.submitRpcs) {
@@ -3347,7 +3416,7 @@ function buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs = false 
   if (noidRpcList.urls[1]) {
     args.push("--noid-rpc-2", noidRpcList.urls[1]);
   }
-  if (params.noidRpc2IsRemote === true) {
+  if (params.noidRpc2IsRemote === true || noidRpcList.remoteNoid === true || noidRpcList.noidRpc2IsRemote === true) {
     args.push("--noid-rpc2-is-remote");
   }
   const needsSingleNode = noidRpcList.urls.length < 2;
@@ -3376,7 +3445,7 @@ function buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs = false 
   if (effectiveAllowPlain && !mainnet) {
     args.push("--allow-plain-http");
   }
-  return { args, allUrls };
+  return { args, allUrls, remoteNoid: noidRpcList.remoteNoid === true };
 }
 
 /**
@@ -3479,7 +3548,10 @@ async function runSolWalletStep({ step, actionName, params, deps = {}, preCheck 
     }
   }
 
-  const { args: rpcArgs, allUrls } = buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs: true });
+  const { args: rpcArgs, allUrls, remoteNoid } = buildSolWalletRpcArgs(swap, params, tools, { includeSubmitRpcs: true });
+  if (step === "fund" && remoteNoid) {
+    assertSolSwapWithinRemoteCaps(swap);
+  }
 
   if (send && typeof deps.checkFolderGuard === "function") {
     await deps.checkFolderGuard(path.dirname(swapPath), { swapId: swap.id, action: actionName, send });
@@ -4154,6 +4226,10 @@ async function runSolHtlcAction(params, deps = {}) {
   }
 
   if (action === "lock") {
+    const primaryNoidParam = Array.isArray(params.noidRpc) ? params.noidRpc[0] : params.noidRpc;
+    if (params.remoteNoid === true || (typeof primaryNoidParam === "string" && NR.isRemoteNoidUrl(primaryNoidParam))) {
+      assertSolSwapWithinRemoteCaps(swap);
+    }
     if (params.timelock !== undefined && params.timelock !== null) {
       if (!POS_UINT_RE.test(String(params.timelock))) throw solError("timelock must be positive integer", { status: 400 });
       baseLiveArgs.push("--timelock", String(params.timelock));
@@ -5299,6 +5375,8 @@ module.exports = {
   validateSolHandoverMessageText,
 
   // Process helpers (exported for unit tests)
+  isSolSwapPreLock,
+  assertSolSwapWithinRemoteCaps,
   runSpawnCaptured,
   ACTIVE_TEMP_SECRET_FILES,
 

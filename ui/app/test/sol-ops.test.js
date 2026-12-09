@@ -2524,3 +2524,160 @@ test("Track 4C: managed Parano1d swap wallet creation, zero-secret projection, d
   assert.equal(claimRes.ok, true);
   assert.equal(claimRes.confirmKind, "refund_noid");
 });
+
+test("NEW-HIGH-1 regression: local-primary + remote-second-opinion Parano1d mode succeeds on create/tick/claim with --noid-rpc2-is-remote, while rejecting IP/same-host secondary", async (t) => {
+  const root = makeTempSolDir(t);
+  const LOCAL_NOID = "http://127.0.0.1:9601";
+  const BACKUP_NOID = "https://backup.example.org";
+
+  // Rejects https://127.0.0.1:9601 (same loopback host:port) and https://10.0.0.1:9601 (IP literal) as secondary
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: LOCAL_NOID, rpc2: "https://127.0.0.1:9601", label: "Parano1d" }),
+    (e) => e && e.status === 400 && /distinct/i.test(e.message)
+  );
+  assert.throws(
+    () => solOps.validateRpcList({ profile: "sol-mainnet", rpc: LOCAL_NOID, rpc2: "https://10.0.0.1:9601", label: "Parano1d" }),
+    (e) => e && e.status === 400 && /IP address/i.test(e.message)
+  );
+
+  // Accepts local primary + valid public HTTPS secondary without marking remoteNoid=true
+  const checked = solOps.validateRpcList({ profile: "sol-mainnet", rpc: LOCAL_NOID, rpc2: BACKUP_NOID, label: "Parano1d" });
+  assert.deepEqual(checked.urls, [LOCAL_NOID, BACKUP_NOID]);
+  assert.equal(checked.remoteNoid, false);
+  assert.equal(checked.noidRpc2IsRemote, true);
+
+  // Create above REMOTE_CAPS (5 SOL > 1.5 SOL) succeeds with local primary + remote secondary & NO remoteNoidAck!
+  const mockFetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: url === LOCAL_NOID ? 300001 : 300000 }),
+  });
+  const created = await solOps.keygenAndCreateSwap(
+    {
+      solDir: root,
+      id: "local-plus-backup",
+      role: "alice",
+      profile: "sol-mainnet",
+      asset: "sol",
+      programId: "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW",
+      aliceReceiver: TEST_ALICE_SOL,
+      bobSender: TEST_BOB_SOL,
+      aliceNoid: ALICE_NOID,
+      bobNoid: BOB_NOID,
+      amountMicronoid: "100000000",
+      solAmountUnits: "5000000000", // 5 SOL (> 1.5 SOL remote cap, allowed because primary is local!)
+      noidRpc: LOCAL_NOID,
+      noidRpc2: BACKUP_NOID,
+    },
+    {
+      solDir: root,
+      passphrase: PASSPHRASE,
+      swapCliPath: "/fake/swap-cli",
+      fetch: mockFetch,
+      execFile: (_bin, args, _opts, cb) => {
+        const outPath = args[args.indexOf("--out") + 1];
+        const bundlePath = args[args.indexOf("--bundle") + 1];
+        fs.writeFileSync(
+          outPath,
+          JSON.stringify(
+            makeSolSwapJson({
+              role: "alice",
+              profile: "sol-mainnet",
+              asset: "sol",
+              program_id: "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW",
+              sol_amount_units: "5000000000",
+            })
+          )
+        );
+        fs.writeFileSync(bundlePath, JSON.stringify({ ok: true }));
+        cb(null, JSON.stringify({ ok: true }), "");
+      },
+    }
+  );
+  assert.equal(created.ok, true);
+
+  // Tick with local primary + remote secondary succeeds on the 5 SOL swap AND passes --noid-rpc2-is-remote
+  const seenArgv = [];
+  const tickRes = await solOps.runSolTick(
+    {
+      solDir: root,
+      id: "local-plus-backup",
+      noidRpc: LOCAL_NOID,
+      noidRpc2: BACKUP_NOID,
+      solRpc: "https://sol-a.example.com",
+      solRpc2: "https://sol-b.example.org",
+    },
+    {
+      solDir: root,
+      passphrase: PASSPHRASE,
+      execFile: (_bin, args, _opts, cb) => {
+        seenArgv.push(args);
+        cb(null, JSON.stringify({ ok: true, phase: "created" }), "");
+      },
+    }
+  );
+  assert.equal(tickRes.ok, true);
+  assert.equal(seenArgv[0].includes("--noid-rpc2-is-remote"), true, "tick must pass --noid-rpc2-is-remote");
+
+  // Claim with local primary + remote secondary also succeeds AND passes --noid-rpc2-is-remote
+  const walletFile = path.join(root, "alice-local.wallet");
+  fs.writeFileSync(walletFile, "{}", { mode: 0o600 });
+  const claimRes = await solOps.runSolClaimNoid(
+    {
+      solDir: root,
+      id: "local-plus-backup",
+      send: false,
+      noidRpc: LOCAL_NOID,
+      noidRpc2: BACKUP_NOID,
+      walletPath: walletFile,
+    },
+    {
+      solDir: root,
+      passphrase: PASSPHRASE,
+      execFile: (_bin, args, _opts, cb) => {
+        seenArgv.push(args);
+        cb(null, JSON.stringify({ ok: true, submitted: false }), "");
+      },
+    }
+  );
+  assert.equal(claimRes.ok, true);
+  assert.equal(seenArgv[1].includes("--noid-rpc2-is-remote"), true, "claim must pass --noid-rpc2-is-remote");
+
+  // Defense-in-depth NEW-HIGH-2: executing this 5 SOL swap with primary-remote Parano1d RPCs is refused while pre-lock ("created"),
+  // but allowed once post-lock ("sol_locked") so funds are never stranded!
+  await assert.rejects(
+    () =>
+      solOps.runSolTick(
+        {
+          solDir: root,
+          id: "local-plus-backup",
+          noidRpc: "https://noid-a.example.com",
+          noidRpc2: "https://noid-b.example.org",
+          solRpc: "https://sol-a.example.com",
+          solRpc2: "https://sol-b.example.org",
+        },
+        { solDir: root, passphrase: PASSPHRASE }
+      ),
+    (e) => e && e.status === 400 && e.code === "REMOTE_CAP_EXCEEDED"
+  );
+  const swapFile = path.join(root, "local-plus-backup.sol.json");
+  const rawSwap = JSON.parse(fs.readFileSync(swapFile, "utf8"));
+  rawSwap.phase = "sol_locked";
+  fs.writeFileSync(swapFile, JSON.stringify(rawSwap));
+  const postLockTick = await solOps.runSolTick(
+    {
+      solDir: root,
+      id: "local-plus-backup",
+      noidRpc: "https://noid-a.example.com",
+      noidRpc2: "https://noid-b.example.org",
+      solRpc: "https://sol-a.example.com",
+      solRpc2: "https://sol-b.example.org",
+    },
+    {
+      solDir: root,
+      passphrase: PASSPHRASE,
+      execFile: (_bin, _args, _opts, cb) => cb(null, JSON.stringify({ ok: true, phase: "sol_locked" }), ""),
+    }
+  );
+  assert.equal(postLockTick.ok, true);
+});

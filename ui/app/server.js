@@ -976,6 +976,41 @@ async function readLoopbackNoidTip(rpcUrl, { fetchImpl = fetch } = {}) {
   throw new Error("Parano1d node did not return a usable block height");
 }
 
+async function readTextLimited(res, maxBytes, tooLargeMsg = "Remote Parano1d RPC reply too large") {
+  if (res && res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.length;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* ignore cancel error */
+          }
+          throw new Error(tooLargeMsg);
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* ignore */
+      }
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error(tooLargeMsg);
+  return text;
+}
+
 async function readRemoteNoidTipPair(rpc1, rpc2, { fetchImpl = fetch } = {}) {
   const prob = NR.pairProblem(rpc1, rpc2);
   if (prob) {
@@ -990,8 +1025,7 @@ async function readRemoteNoidTipPair(rpc1, rpc2, { fetchImpl = fetch } = {}) {
       redirect: "error",
     });
     if (!res.ok) throw new Error(`Remote Parano1d RPC HTTP ${res.status}`);
-    const text = await res.text();
-    if (Buffer.byteLength(text, "utf8") > HANDOVER_TIP_MAX_BYTES) throw new Error("Remote Parano1d RPC reply too large");
+    const text = await readTextLimited(res, HANDOVER_TIP_MAX_BYTES, "Remote Parano1d RPC reply too large");
     const j = JSON.parse(text);
     if (!j || j.error) throw new Error("Remote Parano1d RPC returned an error");
     const r = j.result;
@@ -6106,6 +6140,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
     setSolRpcConfig,
     onSolRpcHint,
     backupSolSwap,
+    getProgramSettings: () => readProgramSettingsEffective(program),
     readSolHandover:
       solDeps.readSolHandover ||
       ((id) => readSolHandoverPill(solDeps.solDir, id, solDeps.fs)),
@@ -6114,7 +6149,13 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
     offerKeys: solOffers || null,
   });
   const btcDeps = createProgramBtcDeps(program, btcOpts);
-  const btcHandler = btcRoutes.createBtcRoutes({ ...btcDeps, allowReceiptBase64: false, authToken: null, send });
+  const btcHandler = btcRoutes.createBtcRoutes({
+    ...btcDeps,
+    getProgramSettings: () => readProgramSettingsEffective(program),
+    allowReceiptBase64: false,
+    authToken: null,
+    send,
+  });
   const restoreHandoffBox = handoffBox || { current: null, inFlight: false };
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
@@ -6875,6 +6916,8 @@ module.exports = {
   CSP_SCHEME,
   createProgramHandoverCallbacks,
   sanitizeHandoverSession,
+  readRemoteNoidTipPair,
+  readTextLimited,
 };
 
 if (require.main === module) main();

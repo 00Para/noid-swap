@@ -16,6 +16,7 @@
 
 const crypto = require("node:crypto");
 const btcOpsModule = require("./btc-ops");
+const programsettings = require("./programsettings");
 
 const DEFAULT_CSP =
   "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
@@ -483,6 +484,30 @@ function createBtcRoutes(opts = {}) {
   const sendFn = typeof opts.send === "function" ? opts.send : defaultSend(opts.csp || DEFAULT_CSP);
   const scrub = typeof ops.scrubUrlCreds === "function" ? ops.scrubUrlCreds : btcOpsModule.scrubUrlCreds;
 
+  function resolveProgramRemoteNoid() {
+    if (typeof opts.getProgramSettings !== "function") return null;
+    let ps;
+    try {
+      ps = opts.getProgramSettings();
+    } catch {
+      return null;
+    }
+    if (!ps || typeof ps !== "object" || ps.noid_mode !== "remote") return null;
+    const eff = programsettings.effectiveNoid(ps);
+    if (!eff) {
+      throw httpError(
+        409,
+        "Remote Parano1d mode is enabled in Settings, but two distinct public https:// nodes and acknowledgment are not configured."
+      );
+    }
+    return {
+      remoteNoid: true,
+      remoteNoidAck: ps.noid_remote_ack === true,
+      noidRpc: eff.noid_rpc,
+      noidRpc2: eff.noid_rpc2,
+    };
+  }
+
   async function dispatchGet(pathname) {
     if (pathname === "/api/btc/state") {
       return { status: 200, body: ops.getCapabilities() };
@@ -599,6 +624,11 @@ function createBtcRoutes(opts = {}) {
             "In Program Mode, place the receipt inside the Bitcoin swap folder and pass receipt_file instead of receipt_base64."
           );
         }
+        const progRemote = resolveProgramRemoteNoid();
+        const bodyNoidRpc = optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+        const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+        const bodyRemoteNoid = optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid");
+        const bodyRemoteNoidAck = optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack");
         const res = await ops.createBtcSwap({
           id: reqString(body.id, "id"),
           role: reqString(body.role, "role"),
@@ -625,10 +655,10 @@ function createBtcRoutes(opts = {}) {
             "skip_equiv_check_regtest_only"
           ),
           payout: optString(body.payout, "payout"),
-          noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-          remoteNoid: optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid"),
-          remoteNoidAck: optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack"),
+          noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+          noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+          remoteNoid: progRemote ? true : bodyRemoteNoid,
+          remoteNoidAck: progRemote ? progRemote.remoteNoidAck : bodyRemoteNoidAck,
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
         });
         return { status: 200, body: res };
@@ -674,6 +704,9 @@ function createBtcRoutes(opts = {}) {
       }
 
       case "/api/btc/swaps/tick": {
+        const progRemote = resolveProgramRemoteNoid();
+        const bodyNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+        const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
         const allowSingleNode = optBool(
           pickAliasMulti(body, ["allow_single_node", "allowSingleNode", "single_node_ok", "singleNodeOk"]),
           "allow_single_node"
@@ -681,8 +714,8 @@ function createBtcRoutes(opts = {}) {
         const res = await ops.runBtcTick({
           id: reqString(body.id, "id"),
           write: optBool(body.write, "write"),
-          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+          noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+          noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
           btcEsplora: optRpcInput(pickAlias(body, "btc_esplora", "btcEsplora"), "btc_esplora"),
           btcEsplora2: optNullableString(pickAlias(body, "btc_esplora_2", "btcEsplora2"), "btc_esplora_2"),
           btcRpc: optRpcInput(pickAlias(body, "btc_rpc", "btcRpc"), "btc_rpc"),
@@ -736,6 +769,9 @@ function createBtcRoutes(opts = {}) {
         }
 
         if (action === "claim_noid") {
+          const progRemote = resolveProgramRemoteNoid();
+          const bodyNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+          const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
           const allowSingleNode = optBool(
             pickAliasMulti(body, ["allow_single_node", "allowSingleNode", "single_node_ok", "singleNodeOk"]),
             "allow_single_node"
@@ -744,8 +780,8 @@ function createBtcRoutes(opts = {}) {
             id,
             send,
             typedConfirm,
-            noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-            noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
+            noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+            noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
             submitRpcs: optStringArray(pickAlias(body, "submit_rpcs", "submitRpcs"), "submit_rpcs"),
             allowSingleNode,
             allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
@@ -759,11 +795,14 @@ function createBtcRoutes(opts = {}) {
           return { status: 200, body: res };
         }
 
+        const progRemoteHtlc = action === "lock" ? resolveProgramRemoteNoid() : null;
         const res = await ops.runBtcHtlcAction({
           id,
           action,
           send,
           typedConfirm,
+          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          ...(progRemoteHtlc ? { remoteNoid: true } : {}),
           keyFile: reqString(pickAlias(body, "key_file", "keyFile"), "key_file"),
           to: optString(body.to, "to"),
           apiUrl: optString(pickAlias(body, "api_url", "apiUrl"), "api_url"),

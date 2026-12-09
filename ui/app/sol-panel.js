@@ -598,6 +598,7 @@
       if (!s || typeof s !== "object") return;
       if (s.noid_mode === "remote") {
         // Remote Parano1d mode: never silently fall back to local 127.0.0.1:9601.
+        ui.config.remoteNoidAck = s.noid_remote_ack === true;
         if (s.noid_remote_ack === true) {
           if (!ui.config.noidRpc.trim() && typeof s.noid_remote_rpc === "string" && s.noid_remote_rpc.trim() && !s.noid_remote_rpc.includes("…")) {
             ui.config.noidRpc = s.noid_remote_rpc.trim();
@@ -608,6 +609,7 @@
         }
         ui.config.noidRpc2IsRemote = true;
       } else {
+        ui.config.remoteNoidAck = false;
         if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
           ui.config.noidRpc = s.noid_rpc.trim();
         }
@@ -861,6 +863,8 @@
         bundle: isBob ? parsedBundle : undefined,
         generateSolKey: genKey,
         noidRpc: ui.config.noidRpc.trim() || undefined,
+        noidRpc2: ui.config.noidRpc2.trim() || undefined,
+        ...(ui.config.remoteNoidAck === true ? { remoteNoidAck: true } : {}),
         allowPlainHttp: ui.config.profile !== "sol-mainnet" ? Boolean(ui.config.allowPlainHttp) : false,
       };
       if (genNoidWallet) {
@@ -4443,7 +4447,17 @@
       render();
       return;
     }
-    const r = await offerRun(st, () => apiJson("POST", "/api/sol/swaps/create", { offer: id, role: "bob", bundle: text }));
+    const offerNoid1 = ui.config.noidRpc.trim();
+    const offerNoid2 = ui.config.noidRpc2.trim();
+    const offerCreateBody = {
+      offer: id,
+      role: "bob",
+      bundle: text,
+      ...(offerNoid1 && /^https:\/\//i.test(offerNoid1) ? { noidRpc: offerNoid1 } : {}),
+      ...(offerNoid2 && /^https:\/\//i.test(offerNoid2) ? { noidRpc2: offerNoid2 } : {}),
+      ...(ui.config.remoteNoidAck === true ? { remoteNoidAck: true } : {}),
+    };
+    const r = await offerRun(st, () => apiJson("POST", "/api/sol/swaps/create", offerCreateBody));
     if (r && r.swap && r.swap.id) {
       st.bundle = "";
       offerUi.on = false;

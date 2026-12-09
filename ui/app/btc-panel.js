@@ -519,6 +519,7 @@
       if (!s || typeof s !== "object") return;
       if (s.noid_mode === "remote") {
         // Remote Parano1d mode: never silently fall back to local 127.0.0.1:9601.
+        ui.config.remoteNoidAck = s.noid_remote_ack === true;
         if (s.noid_remote_ack === true) {
           if (!ui.config.noidRpc.trim() && typeof s.noid_remote_rpc === "string" && s.noid_remote_rpc.trim() && !s.noid_remote_rpc.includes("…")) {
             ui.config.noidRpc = s.noid_remote_rpc.trim();
@@ -528,6 +529,7 @@
           }
         }
       } else {
+        ui.config.remoteNoidAck = false;
         if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
           ui.config.noidRpc = s.noid_rpc.trim();
         }
@@ -897,7 +899,9 @@
         locktime: locktimeStr,
         bundle: isBob ? parsedBundle : undefined,
         receiptFile: isBob ? (cf.receiptFile.trim() || undefined) : undefined,
-        noidRpc: isAlice ? (ui.config.noidRpc.trim() || undefined) : undefined,
+        noidRpc: ui.config.noidRpc.trim() || undefined,
+        noidRpc2: ui.config.noidRpc2.trim() || undefined,
+        ...(ui.config.remoteNoidAck === true ? { remoteNoidAck: true } : {}),
         allowPlainHttp: isAlice && ui.config.profile !== "btc-mainnet" ? Boolean(ui.config.allowPlainHttp) : undefined,
       };
       const res = await apiJson("POST", "/api/btc/swaps/create", body);

@@ -14,6 +14,8 @@
 
 const crypto = require("node:crypto");
 const solOpsModule = require("./sol-ops");
+const programsettings = require("./programsettings");
+const NR = require("./noidremote");
 
 const DEFAULT_CSP =
   "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
@@ -733,6 +735,37 @@ function createSolRoutes(opts = {}) {
     "noid_amount", "noidAmount", "sol_amount_units", "solAmountUnits", "sol_amount", "solAmount", "fee_estimate", "feeEstimate", "h_create", "hCreate", "generate_sol_key", "generateSolKey",
     "generate_noid_wallet", "generateNoidWallet", "noid_payout", "noidPayout",
   ];
+  function resolveProgramRemoteNoid() {
+    if (typeof opts.getProgramSettings !== "function") return null;
+    let ps;
+    try {
+      ps = opts.getProgramSettings();
+    } catch {
+      return null;
+    }
+    if (!ps || typeof ps !== "object" || ps.noid_mode !== "remote") return null;
+    const eff = programsettings.effectiveNoid(ps);
+    if (!eff) {
+      throw httpError(
+        409,
+        "Remote Parano1d mode is enabled in Settings, but two distinct public https:// nodes and acknowledgment are not configured."
+      );
+    }
+    return {
+      remoteNoid: true,
+      remoteNoidAck: ps.noid_remote_ack === true,
+      noidRpc: eff.noid_rpc,
+      noidRpc2: eff.noid_rpc2,
+      noidRpc2IsRemote: true,
+    };
+  }
+
+  function hasRemoteStatementConfirmed(statements) {
+    if (Array.isArray(statements)) return statements.includes("remote_noid_nodes");
+    if (statements && typeof statements === "object") return statements.remote_noid_nodes === true;
+    return false;
+  }
+
   /** Bob's swap file from one of his own posted offers (0.4.1): the name, the terms, the Solana address and the sealed key all come from the offer's folder. */
   async function createFromOffer(body, bundleVal) {
     const offers = opts.offerKeys;
@@ -740,7 +773,12 @@ function createSolRoutes(opts = {}) {
     const offerId = reqString(body.offer, "offer");
     if (reqString(body.role, "role") !== "bob") throw httpError(400, "A swap made from an offer is Bob's: the person who gives SOL or USDC.");
     for (const k of OFFER_OWN_FIELDS) if (body[k] !== undefined) throw httpError(400, `A swap made from an offer takes its ${k} from the offer.`);
+    const progRemote = resolveProgramRemoteNoid();
     const k = offers.keyFor(offerId);
+    const bodyNoidRpc = optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+    const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+    const bodyRemoteNoid = optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid");
+    const bodyRemoteNoidAck = optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack");
     return ops.keygenAndCreateSwap({
       id: k.swapId,
       role: "bob",
@@ -756,10 +794,10 @@ function createSolRoutes(opts = {}) {
       offerKey: { keyFile: k.keyFile, pubkey: k.pubkey },
       bundle: bundleVal,
       bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
-      noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-      noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-      remoteNoid: optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid"),
-      remoteNoidAck: optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack"),
+      noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+      noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+      remoteNoid: progRemote ? true : bodyRemoteNoid,
+      remoteNoidAck: progRemote ? progRemote.remoteNoidAck : bodyRemoteNoidAck,
       allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
     });
   }
@@ -837,6 +875,11 @@ function createSolRoutes(opts = {}) {
           throw httpError(400, "bundle must be a JSON object or JSON string");
         }
         if (body.offer !== undefined) return { status: 200, body: await createFromOffer(body, bundleVal) };
+        const progRemote = resolveProgramRemoteNoid();
+        const bodyNoidRpc = optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+        const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+        const bodyRemoteNoid = optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid");
+        const bodyRemoteNoidAck = optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack");
         const res = await ops.keygenAndCreateSwap({
           id: reqString(body.id, "id"),
           role: reqString(body.role, "role"),
@@ -859,10 +902,10 @@ function createSolRoutes(opts = {}) {
           noidPayout: optString(pickAlias(body, "noid_payout", "noidPayout"), "noid_payout"),
           bundle: bundleVal,
           bundleId: optString(pickAlias(body, "bundle_id", "bundleId"), "bundle_id"),
-          noidRpc: optString(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-          remoteNoid: optBool(pickAlias(body, "remote_noid", "remoteNoid"), "remote_noid"),
-          remoteNoidAck: optBool(pickAlias(body, "remote_noid_ack", "remoteNoidAck"), "remote_noid_ack"),
+          noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+          noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+          remoteNoid: progRemote ? true : bodyRemoteNoid,
+          remoteNoidAck: progRemote ? progRemote.remoteNoidAck : bodyRemoteNoidAck,
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
         });
         return { status: 200, body: res };
@@ -918,12 +961,16 @@ function createSolRoutes(opts = {}) {
       }
 
       case "/api/sol/swaps/tick": {
+        const progRemote = resolveProgramRemoteNoid();
+        const bodyNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+        const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+        const bodyNoidRpc2IsRemote = optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote");
         const tickParams = {
           id: reqString(body.id, "id"),
           write: optBool(body.write, "write"),
-          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-          noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+          noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+          noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+          noidRpc2IsRemote: bodyNoidRpc2IsRemote ?? (progRemote ? true : undefined),
           solRpc: optRpcInput(pickAlias(body, "sol_rpc", "solRpc"), "sol_rpc"),
           solRpc2: optString(pickAlias(body, "sol_rpc_2", "solRpc2"), "sol_rpc_2"),
           solRpc2IsRemote: optBool(pickAlias(body, "sol_rpc2_is_remote", "solRpc2IsRemote"), "sol_rpc2_is_remote"),
@@ -974,11 +1021,15 @@ function createSolRoutes(opts = {}) {
       }
 
       case "/api/sol/swaps/noid-balance": {
+        const progRemote = resolveProgramRemoteNoid();
+        const bodyNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+        const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+        const bodyNoidRpc2IsRemote = optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote");
         const res = await ops.runSolNoidWalletBalance({
           id: reqString(body.id, "id"),
-          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-          noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-          noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+          noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+          noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+          noidRpc2IsRemote: bodyNoidRpc2IsRemote ?? (progRemote ? true : undefined),
           allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
         });
@@ -1078,7 +1129,10 @@ function createSolRoutes(opts = {}) {
           allowSingleRpc !== undefined ||
           allowPlainHttp !== undefined;
 
-        if (hasAnyRpcHint) {
+        const progRemote = resolveProgramRemoteNoid();
+        const isRemoteArm = Boolean(progRemote) || (typeof noidRpc === "string" && NR.isRemoteNoidUrl(noidRpc));
+
+        if (hasAnyRpcHint || isRemoteArm) {
           const swap = ops.getSwap(id);
           if (swap.profile === "sol-mainnet") {
             if (allowSingleRpc === true) {
@@ -1110,6 +1164,19 @@ function createSolRoutes(opts = {}) {
               allowPlainHttp: allowPlainHttp === true,
               label: "Parano1d",
             });
+          }
+          if (isRemoteArm) {
+            if (!hasRemoteStatementConfirmed(statements)) {
+              throw httpError(
+                422,
+                "Remote Parano1d mode requires confirming the remote_noid_nodes disclosure statement before arming autopilot.",
+                { code: "REMOTE_NOID_ACK_REQUIRED" }
+              );
+            }
+            // Enforce remote caps before arming any pre-lock swap (in-flight post-lock swaps may still be armed for recovery).
+            if (solOpsModule.isSolSwapPreLock(swap)) {
+              solOpsModule.assertSolSwapWithinRemoteCaps(swap);
+            }
           }
         }
 
@@ -1219,13 +1286,17 @@ function createSolRoutes(opts = {}) {
         }
 
         if (action === "claim_noid") {
+          const progRemote = resolveProgramRemoteNoid();
+          const bodyNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+          const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+          const bodyNoidRpc2IsRemote = optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote");
           const claimParams = {
             id,
             send,
             typedConfirm,
-            noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-            noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-            noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+            noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+            noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+            noidRpc2IsRemote: bodyNoidRpc2IsRemote ?? (progRemote ? true : undefined),
             submitRpcs: optStringArray(pickAlias(body, "submit_rpcs", "submitRpcs"), "submit_rpcs"),
             allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
             allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
@@ -1240,13 +1311,17 @@ function createSolRoutes(opts = {}) {
         }
 
         if (action === "fund_noid" || action === "refund_noid" || action === "sweep_noid") {
+          const progRemote = resolveProgramRemoteNoid();
+          const bodyNoidRpc = optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc");
+          const bodyNoidRpc2 = optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2");
+          const bodyNoidRpc2IsRemote = optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote");
           const walletParams = {
             id,
             send,
             typedConfirm,
-            noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
-            noidRpc2: optString(pickAlias(body, "noid_rpc_2", "noidRpc2"), "noid_rpc_2"),
-            noidRpc2IsRemote: optBool(pickAlias(body, "noid_rpc2_is_remote", "noidRpc2IsRemote"), "noid_rpc2_is_remote"),
+            noidRpc: bodyNoidRpc || (progRemote ? progRemote.noidRpc : undefined),
+            noidRpc2: bodyNoidRpc2 || (!bodyNoidRpc && progRemote ? progRemote.noidRpc2 : undefined),
+            noidRpc2IsRemote: bodyNoidRpc2IsRemote ?? (progRemote ? true : undefined),
             submitRpcs: optStringArray(pickAlias(body, "submit_rpcs", "submitRpcs"), "submit_rpcs"),
             allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
             allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
@@ -1275,6 +1350,7 @@ function createSolRoutes(opts = {}) {
           });
         }
 
+        const progRemoteHtlc = action === "lock" ? resolveProgramRemoteNoid() : null;
         const htlcParams = {
           id,
           action,
@@ -1282,6 +1358,8 @@ function createSolRoutes(opts = {}) {
           typedConfirm,
           rpc: optRpcInput(body.rpc, "rpc"),
           rpc2: optString(body.rpc2, "rpc2"),
+          noidRpc: optRpcInput(pickAlias(body, "noid_rpc", "noidRpc"), "noid_rpc"),
+          ...(progRemoteHtlc ? { remoteNoid: true } : {}),
           allowSingleRpc: optBool(pickAlias(body, "allow_single_rpc", "allowSingleRpc"), "allow_single_rpc"),
           allowPlainHttp: optBool(pickAlias(body, "allow_plain_http", "allowPlainHttp"), "allow_plain_http"),
           commitment: optString(body.commitment, "commitment"),

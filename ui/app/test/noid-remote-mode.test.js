@@ -16,7 +16,10 @@ const common = require("../lib/steps/common");
 const prepareStep = require("../lib/steps/prepare");
 const restoreLib = require("../lib/restore");
 const solOps = require("../lib/sol-ops");
+const solRoutes = require("../lib/sol-routes");
 const btcOps = require("../lib/btc-ops");
+const btcRoutes = require("../lib/btc-routes");
+const serverMod = require("../server");
 const AP = require("../lib/autopilot");
 const { SwapSet } = require("../lib/swapset");
 const { makeSettings, ALICE_NOID, BOB_NOID, NOID_PAYOUT, ETH_PAYOUT, ALICE_ETH, CONTRACT } = require("./steps-fixtures/settings");
@@ -823,4 +826,220 @@ test("H1 UI copy parity: program.js remote-mode notice and settings ack cover al
   for (const snippet of ["2,000 NOID", "0.1 ETH", "500 POL", "0.4 BNB", "1.5 SOL", "0.005 BTC", "250 USDT or USDC"]) {
     assert.ok(progSrc.includes(snippet), `program.js must include ${snippet}`);
   }
+});
+
+test("NEW-HIGH-2 regression: Program Mode sol-routes & btc-routes enforce server-side remote authority on Bob, explicit-hCreate, API-keyed URLs, and autopilot/arm", async () => {
+  const dispatchRoute = async (handler, pathname, body) => {
+    const req = { method: "POST", url: pathname, headers: { host: "127.0.0.1:8787", origin: "http://127.0.0.1:8787", "content-type": "application/json" } };
+    let status = 0;
+    let payload = "";
+    const res = {
+      writeHead(code) { status = code; },
+      end(chunk) { payload = String(chunk || ""); },
+    };
+    await handler.handlePost(req, res, pathname, body);
+    return { status, body: JSON.parse(payload) };
+  };
+
+  // (a) Broken/unacked remote settings fail closed (409) even when Bob omits noidRpc
+  const brokenSettings = () => ({ ...PS.defaults(), noid_mode: "remote", noid_remote_rpc: R1, noid_remote_rpc2: R2, noid_remote_ack: false });
+  const solBroken = solRoutes.createSolRoutes({
+    solOps: { keygenAndCreateSwap: async () => { throw new Error("must not reach ops"); } },
+    getProgramSettings: brokenSettings,
+    authToken: null,
+  });
+  const rSolBroken = await dispatchRoute(solBroken, "/api/sol/swaps/create", {
+    id: "bob-broken",
+    role: "bob",
+    profile: "sol-mainnet",
+    asset: "sol",
+    bob_noid: BOB_NOID,
+    noid_amount: "10",
+    sol_amount: "0.5",
+  });
+  assert.equal(rSolBroken.status, 409);
+  noLeak(rSolBroken.body);
+
+  const btcBroken = btcRoutes.createBtcRoutes({
+    btcOps: { createBtcSwap: async () => { throw new Error("must not reach ops"); } },
+    getProgramSettings: brokenSettings,
+    authToken: null,
+  });
+  const rBtcBroken = await dispatchRoute(btcBroken, "/api/btc/swaps/create", {
+    id: "btc-broken",
+    role: "bob",
+    profile: "btc-mainnet",
+    alice_btc_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    bob_btc_pubkey: "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    bob_noid: BOB_NOID,
+    noid_amount: "10",
+    btc_amount: "0.001",
+    locktime: "900000",
+  });
+  assert.equal(rBtcBroken.status, 409);
+  noLeak(rBtcBroken.body);
+
+  // (b) Valid API-keyed remote settings inject R1/R2 server-side on Bob & explicit-hCreate Alice, enforce REMOTE_CAPS, and never leak API keys to browser
+  const validRemoteSettings = () => remote();
+  const solCaptured = [];
+  const solDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-sol-h2-"));
+  const solRealOps = solOps.createSolOps({ solDir, passphrase: "test-passphrase-123456" });
+  const solHandler = solRoutes.createSolRoutes({
+    solOps: {
+      ...solRealOps,
+      keygenAndCreateSwap: async (p) => {
+        solCaptured.push(p);
+        // Delegate to real validation up through cap checks; if caps pass, return clean mock swap
+        if (BigInt(p.solAmountUnits || (p.solAmount === "5" ? "5000000000" : "1000000000")) > 1_500_000_000n) {
+          return solRealOps.keygenAndCreateSwap(p);
+        }
+        return { ok: true, swap: { id: p.id, profile: p.profile, asset: p.asset, role: p.role } };
+      },
+    },
+    getProgramSettings: validRemoteSettings,
+    authToken: null,
+  });
+
+  // Bob omitting noidRpc + above 1.5 SOL cap (5 SOL) -> 400 REMOTE_CAP_EXCEEDED
+  const rSolBobOver = await dispatchRoute(solHandler, "/api/sol/swaps/create", {
+    id: "sol-bob-over",
+    role: "bob",
+    profile: "sol-mainnet",
+    asset: "sol",
+    program_id: "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW",
+    bob_noid: BOB_NOID,
+    noid_amount: "10",
+    sol_amount: "5",
+  });
+  assert.equal(rSolBobOver.status, 400, JSON.stringify(rSolBobOver.body));
+  assert.equal(rSolBobOver.body.code, "REMOTE_CAP_EXCEEDED");
+  noLeak(rSolBobOver.body);
+
+  // Alice with explicit h_create and NO noidRpc in body -> injects R1/R2 cleanly, succeeds within cap, leaks zero API keys
+  const rSolAliceOk = await dispatchRoute(solHandler, "/api/sol/swaps/create", {
+    id: "sol-alice-ok",
+    role: "alice",
+    profile: "sol-mainnet",
+    asset: "sol",
+    program_id: "28uXQfRZ6XRRMDbet4XCPKvikuigLwxyz4uKLNucL1TW",
+    bob_noid: BOB_NOID,
+    noid_amount: "10",
+    sol_amount: "1",
+    h_create: "300000",
+  });
+  assert.equal(rSolAliceOk.status, 200, JSON.stringify(rSolAliceOk.body));
+  assert.equal(solCaptured[solCaptured.length - 1].noidRpc, R1);
+  assert.equal(solCaptured[solCaptured.length - 1].noidRpc2, R2);
+  assert.equal(solCaptured[solCaptured.length - 1].remoteNoid, true);
+  assert.equal(solCaptured[solCaptured.length - 1].remoteNoidAck, true);
+  noLeak(rSolAliceOk.body);
+
+  // BTC Bob omitting noidRpc + above 0.005 BTC cap (0.02 BTC) -> 400 REMOTE_CAP_EXCEEDED
+  const btcDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-btc-h2-"));
+  const btcRealOps = btcOps.createBtcOps({ btcDir, passphrase: "test-passphrase-123456" });
+  const btcHandler = btcRoutes.createBtcRoutes({
+    btcOps: btcRealOps,
+    getProgramSettings: validRemoteSettings,
+    authToken: null,
+  });
+  const rBtcBobOver = await dispatchRoute(btcHandler, "/api/btc/swaps/create", {
+    id: "btc-bob-over",
+    role: "bob",
+    profile: "btc-mainnet",
+    alice_btc_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    bob_btc_pubkey: "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    bob_noid: BOB_NOID,
+    noid_amount: "10",
+    btc_amount: "0.02",
+    locktime: "900000",
+  });
+  assert.equal(rBtcBobOver.status, 400, JSON.stringify(rBtcBobOver.body));
+  assert.equal(rBtcBobOver.body.code, "REMOTE_CAP_EXCEEDED");
+  noLeak(rBtcBobOver.body);
+
+  // (c) /api/sol/swaps/autopilot/arm refuses unacked remote arm (422) and above-cap pre-lock swap (400), but allows post-lock recovery arming
+  let curSwap = { id: "s-over", role: "bob", profile: "sol-mainnet", asset: "sol", phase: "noid_funded", amountMicronoid: "100000000", solAmountUnits: "5000000000" };
+  let armedCalls = 0;
+  const solArmHandler = solRoutes.createSolRoutes({
+    solOps: { getSwap: () => curSwap },
+    solAutopilot: { arm: () => { armedCalls += 1; return { armed: true }; } },
+    getProgramSettings: validRemoteSettings,
+    authToken: null,
+  });
+  // Missing remote_noid_nodes statement -> 422
+  const rArmNoStmt = await dispatchRoute(solArmHandler, "/api/sol/swaps/autopilot/arm", {
+    id: "s-over",
+    statements: ["sol_non_custodial"],
+    typed_amount: "5 SOL",
+  });
+  assert.equal(rArmNoStmt.status, 422);
+  assert.equal(rArmNoStmt.body.code, "REMOTE_NOID_ACK_REQUIRED");
+  assert.equal(armedCalls, 0);
+
+  // With remote_noid_nodes statement, pre-lock above-cap swap -> 400 REMOTE_CAP_EXCEEDED
+  const rArmOverCap = await dispatchRoute(solArmHandler, "/api/sol/swaps/autopilot/arm", {
+    id: "s-over",
+    statements: ["sol_non_custodial", "remote_noid_nodes"],
+    typed_amount: "5 SOL",
+  });
+  assert.equal(rArmOverCap.status, 400);
+  assert.equal(rArmOverCap.body.code, "REMOTE_CAP_EXCEEDED");
+  assert.equal(armedCalls, 0);
+
+  // Post-lock (sol_locked) above-cap swap with remote_noid_nodes confirmed -> allowed so funds are never stranded!
+  curSwap = { ...curSwap, phase: "sol_locked" };
+  const rArmPostLock = await dispatchRoute(solArmHandler, "/api/sol/swaps/autopilot/arm", {
+    id: "s-over",
+    statements: ["sol_non_custodial", "remote_noid_nodes"],
+    typed_amount: "5 SOL",
+  });
+  assert.equal(rArmPostLock.status, 200);
+  assert.equal(armedCalls, 1);
+
+  // (d) UI panels forward noidRpc2 and remoteNoidAck in create payloads
+  const solPanelSrc = fs.readFileSync(path.join(__dirname, "../sol-panel.js"), "utf8");
+  assert.match(solPanelSrc, /noidRpc2:\s*ui\.config\.noidRpc2\.trim\(\)/);
+  assert.match(solPanelSrc, /offerCreateBody/);
+  const btcPanelSrc = fs.readFileSync(path.join(__dirname, "../btc-panel.js"), "utf8");
+  assert.match(btcPanelSrc, /noidRpc2:\s*ui\.config\.noidRpc2\.trim\(\)/);
+});
+
+test("NEW-LOW-1 regression: server.readRemoteNoidTipPair streams responses and cancels immediately above 1 MiB cap", async () => {
+  let readsAfterCap = 0;
+  let totalReads = 0;
+  let cancelled = false;
+  const oversizedFetch = async () => {
+    let chunksLeft = 40; // 40 * 64 KiB = 2.5 MiB > 1 MiB HANDOVER_TIP_MAX_BYTES cap
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (cancelled) readsAfterCap += 1;
+              totalReads += 1;
+              if (chunksLeft <= 0) return { done: true, value: undefined };
+              chunksLeft -= 1;
+              return { done: false, value: new Uint8Array(64 * 1024).fill(0x20) };
+            },
+            async cancel() {
+              cancelled = true;
+            },
+            releaseLock() {},
+          };
+        },
+      },
+      async text() {
+        throw new Error("must not call res.text() when res.body.getReader() is present");
+      },
+    };
+  };
+  await assert.rejects(
+    () => serverMod.readRemoteNoidTipPair(R1, R2, { fetchImpl: oversizedFetch }),
+    /Remote Parano1d RPC reply too large/
+  );
+  assert.equal(cancelled, true, "stream reader must be cancelled as soon as cap is exceeded");
+  assert.equal(readsAfterCap, 0);
+  assert.ok(totalReads < 40, "must abort streaming before draining the full 2.5 MiB payload");
 });
