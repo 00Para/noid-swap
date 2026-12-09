@@ -11,7 +11,18 @@
  * and atomic state files under `os.tmpdir()`.
  */
 
-const test = require("node:test");
+const rawTest = require("node:test");
+const UNIX_DAEMON_SKIP = process.platform === "win32"
+  ? "MakerExecutor daemon requires POSIX 0600/0700 permissions (tested on Linux and macOS CI)"
+  : false;
+const test = UNIX_DAEMON_SKIP
+  ? (name, optsOrFn, maybeFn) =>
+      rawTest(
+        name,
+        { ...(typeof optsOrFn === "object" && optsOrFn ? optsOrFn : {}), skip: UNIX_DAEMON_SKIP },
+        typeof optsOrFn === "function" ? optsOrFn : maybeFn,
+      )
+  : rawTest;
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");

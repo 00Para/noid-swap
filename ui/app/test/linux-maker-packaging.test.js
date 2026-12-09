@@ -163,8 +163,11 @@ function assertSharedHardening(S) {
 }
 
 // ------------------------------------------------------------------ 1. config template
+const UNIX_DAEMON_SKIP = process.platform === "win32"
+  ? "MakerExecutor daemon requires POSIX 0600/0700 permissions (tested on Linux and macOS CI)"
+  : false;
 
-test("1a. maker-config.example.json passes the strict nested allowlist (loadConfigFile) and is safe by default", () => {
+test("1a. maker-config.example.json passes the strict nested allowlist (loadConfigFile) and is safe by default", { skip: UNIX_DAEMON_SKIP }, () => {
   const dir = makeTempDir();
   try {
     const cfg = cli.loadConfigFile(writeConfig(dir, "maker-config.json", read(FILES.config)));
@@ -215,7 +218,7 @@ test("1a. maker-config.example.json passes the strict nested allowlist (loadConf
   }
 });
 
-test("1b. the allowlist is really strict: a typo or extra nested key in the template is refused", () => {
+test("1b. the allowlist is really strict: a typo or extra nested key in the template is refused", { skip: UNIX_DAEMON_SKIP }, () => {
   const dir = makeTempDir();
   try {
     const mutate = (fn) => {
@@ -244,7 +247,7 @@ test("1b. the allowlist is really strict: a typo or extra nested key in the temp
   }
 });
 
-test("1c. the documented mainnet override block passes the allowlist and the merged mainnet config stays capped", () => {
+test("1c. the documented mainnet override block passes the allowlist and the merged mainnet config stays capped", { skip: UNIX_DAEMON_SKIP }, () => {
   const dir = makeTempDir();
   try {
     const overrides = cli.loadConfigFile(writeConfig(dir, "mainnet.json", mainnetOverrides()));
@@ -272,7 +275,7 @@ test("1c. the documented mainnet override block passes the allowlist and the mer
   }
 });
 
-test("1d. the template starts in dry-run via runCli: Sepolia quote accepted, mainnet quote refused, --live fails closed", async () => {
+test("1d. the template starts in dry-run via runCli: Sepolia quote accepted, mainnet quote refused, --live fails closed", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   try {
     // Only the absolute paths are redirected into the temp dir; every other byte is the template's.

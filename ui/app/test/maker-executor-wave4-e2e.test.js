@@ -53,6 +53,10 @@ const TEST_PASS = "e2e-wave4-passphrase-00";
 const START_HEIGHT = 300_000;
 const BASE_TIP = 300_100;
 
+const UNIX_DAEMON_SKIP = process.platform === "win32"
+  ? "MakerExecutor daemon requires POSIX 0600/0700 permissions (tested on Linux and macOS CI)"
+  : false;
+
 assert.equal(fs.existsSync(SWAP_CLI_BIN), true, "build swap-cli first (cargo build --offline)");
 
 const makeTempDir = (prefix = "no1d-w4-") => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -218,7 +222,7 @@ const LIMITS = { maxSwapNoidMicro: "10000000", maxHourlyNoidOutflowMicro: "30000
 
 // ------------------------------------------------------------------ W4-1
 
-test("W4-1. two consecutive LIVE vault swaps over real HTTP (swap #1 on tcp, swap #2 on curl) with 18-conf mm-vault sync finalisation", async () => {
+test("W4-1. two consecutive LIVE vault swaps over real HTTP (swap #1 on tcp, swap #2 on curl) with 18-conf mm-vault sync finalisation", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   const mock = new MockParano1d({ tip: BASE_TIP });
   await mock.start();
@@ -546,7 +550,7 @@ async function newAliceRehearsal(dir, tag, { aliceNoid, bobNoid, aliceEth, bobEt
   return { swap_file: swapFile, bundle_file: bundleFile, bundle_text: out.stdout.trim(), hashlock: bundle.hashlock, contract_root: bundle.contract_root, bundle };
 }
 
-test("W4-4. crash/restart between `tick --apply` and the send: the held fund_noid intent is reconciled (adopt -> cancel -> fresh live funding), never funded twice", async () => {
+test("W4-4. crash/restart between `tick --apply` and the send: the held fund_noid intent is reconciled (adopt -> cancel -> fresh live funding), never funded twice", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   const mock = new MockParano1d({ tip: BASE_TIP });
   await mock.start();
@@ -668,7 +672,7 @@ async function newBobRehearsal(dir, tag, bundleFile, { bobNoid, bobEth, contract
   return swapFile;
 }
 
-test("W4-5. FULL sell-noid settlement on real Hardhat + real HTTP: live vault fund-htlc -> Bob's real lock (lockCounter) -> Alice's real reveal (revealCounter) -> settled", async () => {
+test("W4-5. FULL sell-noid settlement on real Hardhat + real HTTP: live vault fund-htlc -> Bob's real lock (lockCounter) -> Alice's real reveal (revealCounter) -> settled", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   const mock = new MockParano1d({ tip: BASE_TIP });
   await mock.start();
@@ -765,7 +769,7 @@ test("W4-5. FULL sell-noid settlement on real Hardhat + real HTTP: live vault fu
 
 // ------------------------------------------------------------------ W4-6
 
-test("W4-6. FULL buy-noid settlement on real Hardhat + real HTTP: Bob's executor locks (lockCounter), the taker reveals, Bob claims the NOID (claimNoid) -> settled", async () => {
+test("W4-6. FULL buy-noid settlement on real Hardhat + real HTTP: Bob's executor locks (lockCounter), the taker reveals, Bob claims the NOID (claimNoid) -> settled", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   const mock = new MockParano1d({ tip: BASE_TIP });
   await mock.start();
@@ -884,7 +888,7 @@ test("W4-6. FULL buy-noid settlement on real Hardhat + real HTTP: Bob's executor
 
 // ------------------------------------------------------------------ W4-7
 
-test("W4-7. a STUCK reveal (no block mined) is replaced by the executor's automated `revealCounter --replace` fee-bump loop with an escalated fee, then mines", async () => {
+test("W4-7. a STUCK reveal (no block mined) is replaced by the executor's automated `revealCounter --replace` fee-bump loop with an escalated fee, then mines", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   const mock = new MockParano1d({ tip: BASE_TIP });
   await mock.start();
@@ -979,7 +983,7 @@ test("W4-7. a STUCK reveal (no block mined) is replaced by the executor's automa
 
 // ------------------------------------------------------------------ W4-8
 
-test("W4-8. a reveal that is MINED but REVERTED (lock expired) exits 3: the executor records it with `swap-cli tick --apply --reveal-tx` and marks the secret public", async () => {
+test("W4-8. a reveal that is MINED but REVERTED (lock expired) exits 3: the executor records it with `swap-cli tick --apply --reveal-tx` and marks the secret public", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   const mock = new MockParano1d({ tip: BASE_TIP });
   await mock.start();

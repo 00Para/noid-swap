@@ -354,6 +354,10 @@ function makeRelayMock() {
   };
 }
 
+const UNIX_DAEMON_SKIP = process.platform === "win32"
+  ? "MakerExecutor daemon requires POSIX 0600/0700 permissions (tested on Linux and macOS CI)"
+  : false;
+
 // Verify compiled swap-cli binary and eth/scripts/live.js exist before running tests.
 assert.equal(fs.existsSync(SWAP_CLI_BIN), true, "compiled debug swap-cli binary must exist");
 assert.equal(fs.existsSync(ETH_LIVE_SCRIPT), true, "eth/scripts/live.js must exist");
@@ -366,7 +370,9 @@ test("E2E-1. Real eth/scripts/live.js keygen + address + sign-message verified b
     const keyFile = path.join(dir, "maker.eth.key");
     runSyncChecked(process.execPath, [ETH_LIVE_SCRIPT, "keygen", "--out", keyFile]);
     const st = fs.lstatSync(keyFile);
-    assert.equal(st.mode & 0o777, 0o600, "keygen must create 0600 keyfile");
+    if (process.platform !== "win32") {
+      assert.equal(st.mode & 0o777, 0o600, "keygen must create 0600 keyfile");
+    }
 
     const adapters = createCliAdapters({
       swapCliBin: SWAP_CLI_BIN,
@@ -682,7 +688,7 @@ test("E2E-2. Real swap-cli mm-vault create + sync + status + fund-htlc --dry-run
 
 // ------------------------------------------------------------------ 3. Real MakerExecutor + prepareAlice + joinBob + Pre-File 6 Ticks (0 Errors)
 
-test("E2E-3. Real MakerExecutor + createCliAdapters: pre-file 6 consecutive ticks (0 errors, no halt), real new-alice bundle -> HandoverV2.onPrepared -> real new-bob join", async () => {
+test("E2E-3. Real MakerExecutor + createCliAdapters: pre-file 6 consecutive ticks (0 errors, no halt), real new-alice bundle -> HandoverV2.onPrepared -> real new-bob join", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   try {
     const makerSk = N.generateSecretKey();
@@ -1185,7 +1191,7 @@ test("E2E-4 & E2E-5. Real swap-cli tick JSON + deriveEthLockApproval matching et
 
 // ------------------------------------------------------------------ 6. 2 Consecutive Swaps Through REAL mm-vault Fixtures
 
-test("E2E-6. Two consecutive swaps through REAL mm-vault fixtures: busy_pending_tx defers swap #2, then 18-conf canonical mmVaultSync clears busy_pending_tx and swap #2 succeeds cleanly", async () => {
+test("E2E-6. Two consecutive swaps through REAL mm-vault fixtures: busy_pending_tx defers swap #2, then 18-conf canonical mmVaultSync clears busy_pending_tx and swap #2 succeeds cleanly", { skip: UNIX_DAEMON_SKIP }, async () => {
   const dir = makeTempDir();
   try {
     const spendWallet = path.join(dir, "spend.wallet.json");

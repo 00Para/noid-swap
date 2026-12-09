@@ -473,7 +473,7 @@ test("static guard: swap-cli's Parano1d JSON-RPC calls are read-only queries plu
   const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : e.name.endsWith(".rs") ? [path.join(d, e.name)] : []));
   const found = new Map();
   for (const f of walk(src)) {
-    const rel = path.relative(src, f);
+    const rel = path.relative(src, f).split(path.sep).join("/");
     for (const m of fs.readFileSync(f, "utf8").matchAll(/"(paranoid_[A-Za-z0-9]+)"/g)) {
       if (!found.has(m[1])) found.set(m[1], new Set());
       found.get(m[1]).add(rel);
