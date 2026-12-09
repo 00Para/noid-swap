@@ -876,7 +876,7 @@
         if (!ns.ok || noKey || !btcUiEnabled()) return;
         const bp = btcPanelApi();
         if (!bp) return;
-        if (typeof bp.open === "function") bp.open();
+        if (typeof bp.open === "function") bp.open({ tab: "new" });
       };
       const emptyCards = hasMultiEvm
         ? MAINNET_CHAIN_CARDS.filter((c) => c.chain === "sol" || (c.chain === "btc" && btcUiEnabled()) || Boolean(formProfiles && formProfiles[c.profile]))
@@ -991,7 +991,7 @@
                       } else if (chainFilter === "btc") {
                         const bp = btcPanelApi();
                         if (!bp) return;
-                        if (typeof bp.open === "function") bp.open();
+                        if (typeof bp.open === "function") bp.open({ tab: "new" });
                       } else {
                         h.go("new", { profile: chainFilter === "eth" ? "production" : chainFilter });
                       }
@@ -2331,7 +2331,7 @@
               class: "ns-chain-btn chain-btc",
               onclick: async () => {
                 if (h && h.cancel) h.cancel();
-                await btcPanel().open();
+                await btcPanel().open({ tab: "new" });
               },
             },
             chainMark("btc", "md"),

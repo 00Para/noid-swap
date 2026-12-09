@@ -1,4 +1,7 @@
-/* noid-swap Bitcoin P2WSH HTLC atomic swap panel (window.NoidBtcPanel).
+/* noid-swap Bitcoin atomic swap panel (window.NoidBtcPanel).
+ * Single-focus consumer UI (Active swaps / New Bitcoin swap / Settings & network)
+ * matching the plain-English Solana & EVM experience, with all advanced controls tucked
+ * into collapsed folds and every protocol/security invariant preserved fail-closed.
  * Renders exclusively inside #btc-root via DOM APIs (createElement + textContent + addEventListener).
  * Strictly CSP-compliant: zero HTML strings, zero inline styling or handlers, zero credential persistence.
  */
@@ -11,13 +14,18 @@
   const MAINNET_FALLBACK_EXPLORER = "https://blockstream.info/api";
   const SIGNET_DEFAULT_MAX_FEE_RATE = "50";
   const MAINNET_DEFAULT_MAX_FEE_RATE = "200";
+  const LOCKTIME_OFFSETS = {
+    "btc-mainnet": 24,
+    "btc-signet": 18,
+    "btc-regtest": 12,
+  };
   const PINNED_EQUIV_IMAGE_ID = "3db04660b47ca7edb887ad08561640db73aa936ab527d2ba5fd967bac1233027";
   const DEFAULT_PROFILES = ["btc-mainnet", "btc-signet", "btc-regtest"];
   const HTLC_ACTIONS = [
-    { id: "lock", label: "Lock BTC (Bob)", expectedKey: "lock" },
-    { id: "claim", label: "Claim BTC (Alice reveal)", expectedKey: "claim" },
-    { id: "refund", label: "Refund BTC (Bob after CLTV)", expectedKey: "refund" },
-    { id: "claim_noid", label: "Claim NOID (Parano1d)", expectedKey: "claim_noid" },
+    { id: "lock", label: "Lock BTC (Bob)", consumerLabel: "Lock Bitcoin", expectedKey: "lock" },
+    { id: "claim", label: "Claim BTC (Alice reveal)", consumerLabel: "Claim Bitcoin", expectedKey: "claim" },
+    { id: "refund", label: "Refund BTC (Bob after CLTV)", consumerLabel: "Refund Bitcoin", expectedKey: "refund" },
+    { id: "claim_noid", label: "Claim NOID (Parano1d)", consumerLabel: "Claim NOID", expectedKey: "claim_noid" },
   ];
 
   let H = {};
@@ -42,6 +50,9 @@
     loading: false,
     busy: false,
     loadedOnce: false,
+    activeTab: "swaps", // "swaps" | "new" | "settings"
+    tabChosenByUser: false,
+    noidPayoutPrefilled: false,
     capabilities: null,
     swaps: [],
     selectedSwapId: null,
@@ -50,7 +61,14 @@
     lastKeygen: null, // { keyFile, pubkey, address, network }
     lastCreatedBundle: null, // { swapId, bundleFile, bundleJson }
     notice: null, // { kind: "ok"|"warn"|"danger", text: string }
-    log: { kind: "", text: "Ready. Open a Bitcoin swap, check Bitcoin tip, or paste a no1dinv1:... v4 code." },
+    log: { kind: "", text: "Ready." },
+    qrOpen: {},
+    folds: {
+      advanced: false,
+      createAdvanced: false,
+      invitePaste: false,
+      inviteShare: false,
+    },
     config: {
       profile: initMainnet ? "btc-mainnet" : "btc-signet",
       apiUrl: initMainnet ? MAINNET_PRIMARY_EXPLORER : SIGNET_PRIMARY_EXPLORER,
@@ -94,6 +112,7 @@
     },
     opForm: {
       action: "lock",
+      actionSwapId: null,
       signerFile: "",
       btcTo: "",
       noidTo: "",
@@ -120,6 +139,7 @@
       else if (k === "text") node.textContent = String(v);
       else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
       else if (k === "checked") node.checked = true;
+      else if (k === "open") node.open = true;
       else if (k === "disabled") {
         node.disabled = true;
         node.setAttribute("disabled", "");
@@ -217,11 +237,96 @@
     ui.log = { kind: kind || "", text };
   }
 
+  function setTab(tabId, userInitiated = true) {
+    if (tabId !== "swaps" && tabId !== "new" && tabId !== "settings") return;
+    ui.activeTab = tabId;
+    if (userInitiated) ui.tabChosenByUser = true;
+    render();
+  }
+
   function syncToggleButtons() {
     for (const id of ["btc-toggle", "pg-btc-toggle"]) {
       const btn = byId(id);
       if (btn) btn.setAttribute("aria-expanded", ui.open ? "true" : "false");
     }
+  }
+
+  function profileNetworkLabel(profile) {
+    if (profile === "btc-mainnet") return "Mainnet";
+    if (profile === "btc-regtest") return "Regtest";
+    return "Signet";
+  }
+
+  function rolePlainLabel(role) {
+    return role === "bob" ? "Buying NOID with BTC" : "Selling NOID for BTC";
+  }
+
+  function phasePlainLabel(phase, role) {
+    switch (phase) {
+      case "created":
+        return role === "alice" ? "Waiting for NOID deposit" : "Waiting for seller's proof & NOID";
+      case "noid_funded":
+        return role === "bob" ? "NOID locked — ready to lock BTC" : "NOID locked — waiting for BTC";
+      case "btc_locked":
+        return role === "alice" ? "BTC locked — ready to claim" : "BTC locked — waiting for claim";
+      case "btc_claimed":
+        return role === "bob" ? "BTC claimed — ready to claim NOID" : "BTC claimed";
+      case "settled":
+      case "done":
+      case "completed":
+        return "Complete";
+      case "refunded":
+        return "Refunded";
+      case "aborted":
+        return "Cancelled";
+      default:
+        return phase ? String(phase) : "In progress";
+    }
+  }
+
+  function swapStepIndex(swap) {
+    if (!swap) return 0;
+    const p = String(swap.phase || "");
+    if (p === "settled" || p === "done" || p === "completed" || p === "refunded" || swap.isTerminal) return 4;
+    if (p === "btc_claimed") return 3;
+    if (p === "btc_locked") return 3;
+    if (p === "noid_funded") return 2;
+    if (swap.role === "bob" && swap.equivStatus && swap.equivStatus.validForProfile) return 1;
+    return 1;
+  }
+
+  function recommendedActionForSwap(swap) {
+    if (!swap) return "lock";
+    const nextKind = swap.nextAction && typeof swap.nextAction.kind === "string" ? swap.nextAction.kind : "";
+    if (nextKind === "lock" || nextKind === "lock_btc") return "lock";
+    if (nextKind === "claim" || nextKind === "claim_btc") return "claim";
+    if (nextKind === "refund" || nextKind === "refund_btc") return "refund";
+    if (nextKind === "claim_noid" || nextKind === "refund_noid") return "claim_noid";
+    const p = String(swap.phase || "");
+    if (swap.role === "bob") {
+      if (p === "btc_claimed") return "claim_noid";
+      if (p === "btc_locked") return "refund";
+      return "lock";
+    }
+    if (p === "btc_locked") return "claim";
+    return "claim";
+  }
+
+  function syncActionForSwap(swap, force = false) {
+    if (!swap || !swap.id) return;
+    if (force || ui.opForm.actionSwapId !== swap.id) {
+      ui.opForm.action = recommendedActionForSwap(swap);
+      ui.opForm.actionSwapId = swap.id;
+    }
+  }
+
+  function generateAutoSwapId(profile) {
+    const netShort = profile === "btc-mainnet" ? "btc" : profile === "btc-regtest" ? "regtest-btc" : "signet-btc";
+    const stamp = new Date().toISOString().slice(2, 10).replace(/-/g, "");
+    const rand = Math.floor(Math.random() * 0xffff)
+      .toString(16)
+      .padStart(4, "0");
+    return `${netShort}-${stamp}-${rand}`;
   }
 
   function applyProfileChange(nextProfile) {
@@ -261,6 +366,44 @@
       setNotice("warn", `Clipboard write unavailable for ${label || "value"}. Select and copy manually.`);
     }
     render();
+  }
+
+  /** CSP-safe inline SVG QR toggle box via window.No1dQr.renderSvgElement; gracefully no-ops when absent. */
+  function renderQrControl(idSuffix, value, caption, swapId) {
+    const qrApi =
+      typeof window !== "undefined" &&
+      window.No1dQr &&
+      typeof window.No1dQr.renderSvgElement === "function"
+        ? window.No1dQr
+        : null;
+    if (!qrApi || !value) return null;
+    let svgEl = null;
+    try {
+      svgEl = qrApi.renderSvgElement(String(value), caption ? { ariaLabel: caption } : undefined);
+    } catch {
+      return null;
+    }
+    if (!svgEl || typeof svgEl !== "object") return null;
+    const qrScope = swapId || (ui.selectedSwap && ui.selectedSwap.id) || ui.selectedSwapId || "";
+    const qrKey = `${qrScope}:${idSuffix}`;
+    return makeEl(
+      "details",
+      {
+        id: `btc-qr-${idSuffix}`,
+        class: "btc-qr-fold",
+        open: ui.qrOpen[qrKey] ? true : null,
+        ontoggle: (ev) => {
+          ui.qrOpen[qrKey] = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Show QR code" }),
+      makeEl(
+        "div",
+        { class: "btc-qr-box" },
+        svgEl,
+        caption ? makeEl("span", { class: "btc-qr-caption", text: caption }) : null
+      )
+    );
   }
 
   function syncReplaceTxidForSwap(swap, force = false) {
@@ -310,8 +453,6 @@
       ui.createForm.aliceNoid = aliceNoid ? String(aliceNoid) : "";
       ui.createForm.aliceBtcPubkey = alicePubkey ? String(alicePubkey) : "";
       if (switchedFromAlice) {
-        // Clear any stale counterparty Bob fields left over from a prior Alice-side invite/handoff
-        // unless explicitly supplied by the incoming payload.
         const explicitBobNoid = f.bob_noid || f.bobNoid || "";
         const explicitBobPubkey = f.bob_btc_pubkey || f.bobBtcPubkey || payload.bob_pubkey || "";
         ui.createForm.bobNoid = explicitBobNoid ? String(explicitBobNoid) : "";
@@ -322,14 +463,14 @@
       if (amtBtc) ui.encodeForm.btcAmount = String(amtBtc);
 
       const summaryParts = [
-        profile,
-        "Taker: Bob",
+        profileNetworkLabel(profile),
+        "Buying NOID",
         amtNoid ? `${amtNoid} NOID` : null,
         amtBtc ? `${amtBtc} BTC` : null,
         f.implied_noid_per_btc ? `${f.implied_noid_per_btc} NOID/BTC` : null,
-        alicePubkey ? `Alice ${shortHexId(alicePubkey)}` : null,
+        alicePubkey ? `Seller ${shortHexId(alicePubkey)}` : null,
       ].filter(Boolean);
-      ui.v4Box.summary = summaryParts.join(" | ");
+      ui.v4Box.summary = summaryParts.join(" · ");
       return;
     }
 
@@ -346,9 +487,6 @@
         ui.createForm.aliceNoid = explicitAliceNoid ? String(explicitAliceNoid) : "";
         ui.createForm.aliceBtcPubkey = explicitAlicePubkey ? String(explicitAlicePubkey) : "";
       }
-      // Unconditionally replace counterparty Bob fields so partial buy-noid quotes (e.g. maker
-      // quotes with btc_pubkey only, or Bech32-only quotes with bob_noid only) never retain
-      // stale Bob identifiers from a prior session or previous counterparty.
       ui.createForm.bobNoid = bobNoid ? String(bobNoid) : "";
       ui.createForm.bobBtcPubkey = bobPubkey ? String(bobPubkey) : "";
     } else {
@@ -364,13 +502,40 @@
     if (bobPubkey) ui.encodeForm.bobBtcPubkey = String(bobPubkey);
 
     const summaryParts = [
-      profile,
+      profileNetworkLabel(profile),
       amtNoid ? `${amtNoid} NOID` : null,
       amtBtc ? `${amtBtc} BTC` : null,
       f.implied_noid_per_btc ? `${f.implied_noid_per_btc} NOID/BTC` : null,
-      bobPubkey ? `Bob ${shortHexId(bobPubkey)}` : null,
+      bobPubkey ? `Buyer ${shortHexId(bobPubkey)}` : null,
     ].filter(Boolean);
-    ui.v4Box.summary = summaryParts.join(" | ");
+    ui.v4Box.summary = summaryParts.join(" · ");
+  }
+
+  async function prefillFromSettings() {
+    if (ui.config.noidRpc.trim() && ui.config.noidRpc2.trim() && ui.noidPayoutPrefilled) return;
+    try {
+      const r = await apiJson("GET", "/api/settings");
+      const s = r && r.settings;
+      if (!s || typeof s !== "object") return;
+      if (!ui.config.noidRpc.trim() && typeof s.noid_rpc === "string" && s.noid_rpc.trim()) {
+        ui.config.noidRpc = s.noid_rpc.trim();
+      }
+      if (!ui.config.noidRpc2.trim() && typeof s.noid_rpc2 === "string" && s.noid_rpc2.trim()) {
+        ui.config.noidRpc2 = s.noid_rpc2.trim();
+      }
+      if (!ui.noidPayoutPrefilled) {
+        ui.noidPayoutPrefilled = true;
+        if (typeof s.noid_payout === "string" && s.noid_payout.trim()) {
+          if (ui.createForm.role === "alice" && !ui.createForm.aliceNoid.trim()) {
+            ui.createForm.aliceNoid = s.noid_payout.trim();
+          } else if (ui.createForm.role === "bob" && !ui.createForm.bobNoid.trim()) {
+            ui.createForm.bobNoid = s.noid_payout.trim();
+          }
+        }
+      }
+    } catch {
+      /* standalone mode or test router without /api/settings */
+    }
   }
 
   async function loadSwapDetail(id) {
@@ -384,6 +549,7 @@
     if (detail && detail.swap) {
       ui.selectedSwap = detail.swap;
       syncReplaceTxidForSwap(detail.swap, false);
+      syncActionForSwap(detail.swap, false);
       ui.swaps = ui.swaps.map((s) => (s && s.id === detail.swap.id ? detail.swap : s));
     }
   }
@@ -392,6 +558,7 @@
     if (!updated || !updated.id) return;
     ui.selectedSwap = updated;
     syncReplaceTxidForSwap(updated, false);
+    syncActionForSwap(updated, false);
     const idx = ui.swaps.findIndex((s) => s && s.id === updated.id);
     if (idx >= 0) {
       ui.swaps = ui.swaps.map((s) => (s && s.id === updated.id ? updated : s));
@@ -404,7 +571,7 @@
     ui.loading = true;
     render();
     try {
-      const cap = await apiJson("GET", "/api/btc/state");
+      const [cap] = await Promise.all([apiJson("GET", "/api/btc/state"), prefillFromSettings()]);
       ui.capabilities = cap;
       ui.loadedOnce = true;
       ui.swaps = Array.isArray(cap.swaps) ? cap.swaps : [];
@@ -424,6 +591,7 @@
         if (still) {
           ui.selectedSwap = still;
           syncReplaceTxidForSwap(still, false);
+          syncActionForSwap(still, false);
         } else {
           ui.selectedSwapId = null;
           ui.selectedSwap = null;
@@ -436,7 +604,11 @@
           ui.selectedSwapId = firstValid.id;
           ui.selectedSwap = firstValid;
           syncReplaceTxidForSwap(firstValid, true);
+          syncActionForSwap(firstValid, true);
         }
+      }
+      if (!ui.tabChosenByUser) {
+        ui.activeTab = ui.swaps.length > 0 ? "swaps" : "new";
       }
     } catch (e) {
       setNotice("danger", e && e.message ? e.message : "Could not load Bitcoin state.");
@@ -479,12 +651,6 @@
     };
   }
 
-  function profileNetworkLabel(profile) {
-    if (profile === "btc-mainnet") return "Mainnet";
-    if (profile === "btc-regtest") return "Regtest";
-    return "Signet";
-  }
-
   async function onCheckTip() {
     if (isMainnetBlocked()) {
       setNotice("danger", "Mainnet is fail-closed: tip check is disabled on btc-mainnet.");
@@ -499,20 +665,45 @@
       });
       ui.lastTip = (res && res.tip) || res;
       const tipHeight = ui.lastTip && ui.lastTip.tipHeight !== undefined ? ui.lastTip.tipHeight : null;
+      if (tipHeight !== null && !ui.createForm.locktime.trim()) {
+        const offset = LOCKTIME_OFFSETS[ui.config.profile] || 24;
+        ui.createForm.locktime = String(Number(tipHeight) + offset);
+      }
       setNotice("ok", tipHeight !== null ? `${netLabel} tip verified at height ${tipHeight}.` : `${netLabel} tip verified.`);
       setLog("ok", res);
     });
   }
 
-  async function onGenerateWif() {
+  function applyKeygenResult(res) {
+    ui.lastKeygen = {
+      keyFile: res.keyFile,
+      pubkey: res.pubkey,
+      address: res.address,
+      network: res.network,
+    };
+    if (res.keyFile) ui.opForm.signerFile = res.keyFile;
+    if (res.pubkey) {
+      if (ui.createForm.role === "bob") {
+        ui.createForm.bobBtcPubkey = res.pubkey;
+        ui.encodeForm.bobBtcPubkey = res.pubkey;
+      } else {
+        ui.createForm.aliceBtcPubkey = res.pubkey;
+      }
+    }
+    if (res.address && !ui.opForm.btcTo.trim()) {
+      ui.opForm.btcTo = res.address;
+    }
+  }
+
+  async function onGenerateWif(customName) {
     if (isMainnetBlocked()) {
-      setNotice("danger", "Mainnet is fail-closed: WIF generation is disabled on btc-mainnet.");
+      setNotice("danger", "Mainnet is fail-closed: Bitcoin key generation is disabled on btc-mainnet.");
       render();
       return;
     }
-    const name = ui.keygenForm.fileName.trim();
+    const name = (typeof customName === "string" ? customName : ui.keygenForm.fileName).trim();
     if (!name) {
-      setNotice("warn", "Enter a .wif filename (e.g. bob.wif or alice.wif) to generate inside btcDir.");
+      setNotice("warn", "Enter a Bitcoin key filename (e.g. bob.wif or alice.wif) to generate.");
       render();
       return;
     }
@@ -522,25 +713,8 @@
         profile: ui.config.profile,
         name,
       });
-      ui.lastKeygen = {
-        keyFile: res.keyFile,
-        pubkey: res.pubkey,
-        address: res.address,
-        network: res.network,
-      };
-      if (res.keyFile) ui.opForm.signerFile = res.keyFile;
-      if (res.pubkey) {
-        if (ui.createForm.role === "bob") {
-          ui.createForm.bobBtcPubkey = res.pubkey;
-          ui.encodeForm.bobBtcPubkey = res.pubkey;
-        } else {
-          ui.createForm.aliceBtcPubkey = res.pubkey;
-        }
-      }
-      if (res.address && !ui.opForm.btcTo.trim()) {
-        ui.opForm.btcTo = res.address;
-      }
-      setNotice("ok", `Generated 0600 ${netLabel} signer file ${res.keyFile} and filled pubkey (WIF stays on disk only).`);
+      applyKeygenResult(res);
+      setNotice("ok", `Created your ${netLabel} swap key (${res.keyFile}) on this computer.`);
       setLog("ok", res);
     });
   }
@@ -548,32 +722,32 @@
   async function onParseV4() {
     const code = ui.v4Input.trim();
     if (!code) {
-      setNotice("warn", "Paste a no1dinv1:... v4 code or JSON text first.");
+      setNotice("warn", "Paste an invitation code first.");
       render();
       return;
     }
     await runBusy(async () => {
       const res = await apiJson("POST", "/api/btc/invitation/parse", { code });
       fillFromInvitePayload(res, { setAliceRole: true });
-      setNotice("ok", "Parsed Bitcoin v4 code and populated swap creation fields.");
+      setNotice("ok", "Invitation loaded into the form below.");
       setLog("ok", res);
     });
   }
 
   async function onEncodeV4() {
     if (isMainnetBlocked()) {
-      setNotice("danger", "Mainnet is fail-closed: cannot encode btc-mainnet v4 codes.");
+      setNotice("danger", "Mainnet is fail-closed: cannot build btc-mainnet invitation codes.");
       render();
       return;
     }
     const ef = ui.encodeForm;
     if (!ef.bobNoid.trim() || !ef.bobBtcPubkey.trim()) {
-      setNotice("warn", "Bob NOID address and Bob compressed 33-byte BTC pubkey are required to build a v4 code.");
+      setNotice("warn", "Your NOID address and Bitcoin public key are required to build an invitation code.");
       render();
       return;
     }
     if (!ef.noidAmount.trim() || !ef.btcAmount.trim()) {
-      setNotice("warn", "Both NOID amount and BTC amount are required to build a v4 code.");
+      setNotice("warn", "Both NOID amount and BTC amount are required to build an invitation code.");
       render();
       return;
     }
@@ -596,8 +770,8 @@
           copied = false;
         }
       }
-      if (copied && typeof H.toast === "function") H.toast("Bitcoin v4 code copied");
-      setNotice("ok", copied ? "Built and copied canonical Bitcoin v4 code." : "Built canonical Bitcoin v4 code.");
+      if (copied && typeof H.toast === "function") H.toast("Invitation code copied");
+      setNotice("ok", copied ? "Built and copied your Bitcoin invitation code." : "Built your Bitcoin invitation code.");
       setLog("ok", res);
     });
   }
@@ -612,37 +786,23 @@
     const isAlice = cf.role === "alice";
     const isBob = cf.role === "bob";
 
-    if (!cf.id.trim()) {
-      setNotice("warn", "Enter a swap id (letters, digits, '.', '_' or '-', max 64 chars).");
-      render();
-      return;
-    }
     if (!cf.noidAmount.trim() || !cf.btcAmount.trim()) {
-      setNotice("warn", "Both NOID amount and BTC amount are required.");
+      setNotice("warn", "Enter both the NOID amount and the BTC amount.");
       render();
       return;
     }
     if (!cf.bobNoid.trim()) {
-      setNotice("warn", "Bob NOID address is required.");
+      setNotice("warn", isBob ? "Enter your Parano1d (NOID) address." : "Enter the other person's Parano1d (NOID) address.");
       render();
       return;
     }
     if (isAlice && !cf.aliceNoid.trim()) {
-      setNotice("warn", "Alice NOID address is required when creating an Alice swap.");
-      render();
-      return;
-    }
-    if (!cf.aliceBtcPubkey.trim() || !cf.bobBtcPubkey.trim()) {
-      setNotice("warn", "Both Alice and Bob compressed 33-byte BTC pubkeys (66 hex chars) are required.");
-      render();
-      return;
-    }
-    if (!cf.locktime.trim()) {
-      setNotice("warn", "Bitcoin CLTV block-height locktime (e.g. tip + 24) is required.");
+      setNotice("warn", "Enter your Parano1d (NOID) address.");
       render();
       return;
     }
 
+    // Check counterparty bundle first for Bob so missing bundle fails fast without extra network calls.
     let parsedBundle;
     if (isBob) {
       if (!cf.bundleText.trim()) {
@@ -653,25 +813,76 @@
       try {
         parsedBundle = JSON.parse(cf.bundleText.trim());
       } catch {
-        setNotice("danger", "Bundle text must be valid JSON.");
+        setNotice("danger", "Swap file text must be valid JSON.");
         render();
         return;
       }
     }
 
+    // Counterparty BTC pubkey is always required from the other person.
+    const counterpartyPubkey = isAlice ? cf.bobBtcPubkey.trim() : cf.aliceBtcPubkey.trim();
+    if (!counterpartyPubkey) {
+      setNotice("warn", "Enter the other person's Bitcoin swap key (66-character public key).");
+      render();
+      return;
+    }
+
     await runBusy(async () => {
+      // Auto-generate swap ID if left blank.
+      let swapId = cf.id.trim();
+      if (!swapId) {
+        swapId = generateAutoSwapId(ui.config.profile);
+        ui.createForm.id = swapId;
+      }
+
+      // Auto-create the user's own Bitcoin swap key if left blank.
+      let alicePub = cf.aliceBtcPubkey.trim();
+      let bobPub = cf.bobBtcPubkey.trim();
+      const needsOwnKey = isAlice ? !alicePub : !bobPub;
+      if (needsOwnKey) {
+        const autoKeyName = `${swapId}-${cf.role}.wif`;
+        const kg = await apiJson("POST", "/api/btc/keygen", {
+          profile: ui.config.profile,
+          name: autoKeyName,
+        });
+        applyKeygenResult(kg);
+        alicePub = ui.createForm.aliceBtcPubkey.trim();
+        bobPub = ui.createForm.bobBtcPubkey.trim();
+      }
+      if (!alicePub || !bobPub) {
+        throw new Error("Both Bitcoin swap keys are required.");
+      }
+
+      // Auto-fetch Bitcoin block height and compute a safe refund timeout (+24 blocks) if blank.
+      let locktimeStr = cf.locktime.trim();
+      if (!locktimeStr) {
+        const tipRes = await apiJson("POST", "/api/btc/tip", {
+          profile: ui.config.profile,
+          ...explorerFields(),
+        });
+        const tipObj = (tipRes && tipRes.tip) || tipRes;
+        const tipHeight = tipObj && tipObj.tipHeight !== undefined ? Number(tipObj.tipHeight) : NaN;
+        if (!Number.isFinite(tipHeight) || tipHeight <= 0) {
+          throw new Error("Could not read current Bitcoin block height to set the swap timer. Open Advanced swap options to enter a block height.");
+        }
+        ui.lastTip = tipObj;
+        const offset = LOCKTIME_OFFSETS[ui.config.profile] || 24;
+        locktimeStr = String(Math.floor(tipHeight) + offset);
+        ui.createForm.locktime = locktimeStr;
+      }
+
       const body = {
-        id: cf.id.trim(),
+        id: swapId,
         role: cf.role,
         profile: ui.config.profile,
         noidAmount: cf.noidAmount.trim(),
         btcAmount: cf.btcAmount.trim(),
         aliceNoid: isAlice ? cf.aliceNoid.trim() : undefined,
         bobNoid: cf.bobNoid.trim(),
-        aliceBtcPubkey: cf.aliceBtcPubkey.trim(),
-        bobBtcPubkey: cf.bobBtcPubkey.trim(),
+        aliceBtcPubkey: alicePub,
+        bobBtcPubkey: bobPub,
         hCreate: isAlice ? (cf.hCreate.trim() || undefined) : undefined,
-        locktime: cf.locktime.trim(),
+        locktime: locktimeStr,
         bundle: isBob ? parsedBundle : undefined,
         receiptFile: isBob ? (cf.receiptFile.trim() || undefined) : undefined,
         noidRpc: isAlice ? (ui.config.noidRpc.trim() || undefined) : undefined,
@@ -692,8 +903,11 @@
         ui.selectedSwapId = res.swap.id;
         ui.selectedSwap = res.swap;
         syncReplaceTxidForSwap(res.swap, true);
+        syncActionForSwap(res.swap, true);
       }
-      setNotice("ok", `Created Bitcoin swap ${res && res.swap ? res.swap.id : body.id}.`);
+      ui.activeTab = "swaps";
+      ui.tabChosenByUser = true;
+      setNotice("ok", `Bitcoin swap ${res && res.swap ? res.swap.id : body.id} created.`);
       setLog("ok", res);
       const cap = await apiJson("GET", "/api/btc/state");
       ui.capabilities = cap;
@@ -704,6 +918,7 @@
         if (latest) {
           ui.selectedSwap = latest;
           syncReplaceTxidForSwap(latest, false);
+          syncActionForSwap(latest, false);
         }
       }
     });
@@ -727,7 +942,7 @@
       } else {
         await loadSwapDetail(swap.id);
       }
-      setNotice("ok", `Cleared pending intent for ${swap.id}.`);
+      setNotice("ok", `Cleared pending transaction marker for ${swap.id}.`);
       setLog("ok", res);
     });
   }
@@ -736,13 +951,13 @@
     const swap = ui.selectedSwap;
     if (!swap) return;
     if (isSwapMainnetBlocked(swap)) {
-      setNotice("danger", "Mainnet is fail-closed: equivalence verification is disabled on btc-mainnet.");
+      setNotice("danger", "Mainnet is fail-closed: proof verification is disabled on btc-mainnet.");
       render();
       return;
     }
     const rf = ui.opForm.receiptFile.trim();
     if (!rf) {
-      setNotice("warn", "Enter a RISC Zero equivalence receipt filename inside btcDir (e.g. alice.receipt.bin).");
+      setNotice("warn", "Enter the proof file name from the seller (e.g. alice.receipt.bin).");
       render();
       return;
     }
@@ -752,7 +967,7 @@
         receiptFile: rf,
       });
       if (res && res.swap) updateSwapInList(res.swap);
-      setNotice("ok", `Verified equivalence proof receipt for ${swap.id} against pinned image ID.`);
+      setNotice("ok", `Verified the seller's swap proof for ${swap.id}.`);
       setLog("ok", res);
     });
   }
@@ -761,12 +976,12 @@
     const swap = ui.selectedSwap;
     if (!swap) return;
     if (isSwapMainnetBlocked(swap)) {
-      setNotice("danger", "Mainnet is fail-closed: Tick is disabled on btc-mainnet.");
+      setNotice("danger", "Mainnet is fail-closed: progress check is disabled on btc-mainnet.");
       render();
       return;
     }
     if (!ui.config.noidRpc.trim()) {
-      setNotice("warn", "Parano1d NOID RPC URL is required to run Tick.");
+      setNotice("warn", "Parano1d node address is required to refresh full progress. Open Settings & network to set it.");
       render();
       return;
     }
@@ -787,7 +1002,7 @@
       }
       const res = await apiJson("POST", "/api/btc/swaps/tick", body);
       if (res && res.swap) updateSwapInList(res.swap);
-      setNotice("ok", `Tick (${write ? "--write" : "read-only"}) completed for ${swap.id}.`);
+      setNotice("ok", `Updated progress for ${swap.id}.`);
       setLog("ok", res);
     });
   }
@@ -796,7 +1011,7 @@
     const swap = ui.selectedSwap;
     if (!swap) return;
     if (isSwapMainnetBlocked(swap)) {
-      setNotice("danger", "Mainnet is fail-closed: Live Status is disabled on btc-mainnet.");
+      setNotice("danger", "Mainnet is fail-closed: Bitcoin check is disabled on btc-mainnet.");
       render();
       return;
     }
@@ -808,9 +1023,16 @@
       };
       const res = await apiJson("POST", "/api/btc/swaps/status", body);
       if (res && res.swap) updateSwapInList(res.swap);
-      setNotice("ok", `Fetched live Bitcoin HTLC status for ${swap.id}.`);
+      setNotice("ok", `Checked live Bitcoin status for ${swap.id}.`);
       setLog("ok", res);
     });
+  }
+
+  async function onSmartRefreshProgress() {
+    if (ui.config.noidRpc.trim()) {
+      return onTick(true);
+    }
+    return onLiveStatus();
   }
 
   function currentActionSpec() {
@@ -822,6 +1044,13 @@
       return "Refund NOID (Alice external wallet)";
     }
     return spec ? spec.label : "";
+  }
+
+  function consumerActionLabelForSwap(spec, swap) {
+    if (spec && spec.id === "claim_noid" && swap && swap.role === "alice") {
+      return "Refund NOID";
+    }
+    return spec ? spec.consumerLabel || spec.label : "Continue";
   }
 
   function expectedConfirmForActive() {
@@ -839,7 +1068,7 @@
     const swap = ui.selectedSwap;
     if (!swap) return;
     if (isSwapMainnetBlocked(swap)) {
-      setNotice("danger", "Mainnet is fail-closed: cannot execute Mainnet Bitcoin HTLC actions.");
+      setNotice("danger", "Mainnet is fail-closed: cannot execute Mainnet Bitcoin swap actions.");
       render();
       return;
     }
@@ -856,32 +1085,32 @@
       ) {
         setNotice(
           "warn",
-          "Alice's Parano1d refund requires either a sealed swap wallet or a server-configured --wallet-path (otherwise run swap-cli btc claim --wallet ... externally)."
+          "Refunding NOID requires your swap's built-in wallet or a connected Parano1d wallet file."
         );
         render();
         return;
       }
       if (!ui.config.noidRpc.trim()) {
-        setNotice("warn", `Parano1d NOID RPC URL is required for ${actionLabel}.`);
+        setNotice("warn", `Connect your Parano1d node in Settings & network before running ${consumerActionLabelForSwap(spec, swap)}.`);
         render();
         return;
       }
     } else {
       if (!ui.opForm.signerFile.trim()) {
-        setNotice("warn", "Enter the 0600 .wif signer filename inside btcDir before running lock/claim/refund.");
+        setNotice("warn", "Prepare or select your Bitcoin swap key first (click Prepare Bitcoin key or open Advanced).");
         render();
         return;
       }
       if ((backendAction === "claim" || backendAction === "refund") && !ui.opForm.btcTo.trim()) {
-        const prefixHint = swap.profile === "btc-mainnet" ? "Mainnet bc1..." : "Signet tb1...";
-        setNotice("warn", `Enter a ${prefixHint} payout address (--to) for ${actionLabel}.`);
+        const prefixHint = swap.profile === "btc-mainnet" ? "bc1..." : "tb1...";
+        setNotice("warn", `Enter your Bitcoin payout address (${prefixHint}) first.`);
         render();
         return;
       }
     }
 
     if (send && (!expected || ui.opForm.typedConfirm.trim() !== expected)) {
-      setNotice("danger", `Typed confirmation must match "${expected}" exactly before live send.`);
+      setNotice("danger", `Type "${expected}" exactly to unlock sending.`);
       render();
       return;
     }
@@ -936,10 +1165,10 @@
         makeEl(
           "div",
           { id: "btc-mainnet-banner", class: "btc-banner danger", role: "alert" },
-          makeEl("div", { class: "btc-banner-title", text: "MAINNET FAIL-CLOSED: LIVE BITCOIN MAINNET SWAPS BLOCKED" }),
+          makeEl("div", { class: "btc-banner-title", text: "Bitcoin Mainnet is disabled on this server" }),
           makeEl("div", {
             class: "btc-banner-body",
-            text: "BTC_MAINNET_ENABLED is false on this server: btc-mainnet refuses fail-closed. Mainnet invitations, keygen, tip checks, swap creation, tick, status, and broadcasts are blocked.",
+            text: "This build has Bitcoin Mainnet turned off fail-closed. Creating, checking, or broadcasting live Bitcoin swaps is blocked.",
           })
         )
       );
@@ -950,10 +1179,10 @@
         makeEl(
           "div",
           { id: "btc-dir-banner", class: "btc-banner warn" },
-          makeEl("div", { class: "btc-banner-title", text: "Bitcoin Swap Directory Not Configured" }),
+          makeEl("div", { class: "btc-banner-title", text: "Bitcoin swap folder not configured" }),
           makeEl("div", {
             class: "btc-banner-body",
-            text: "Start standalone server with --btc-dir DIR (or --run DIR) to persist .btc.json swaps and 0600 .wif signer files on disk. Code parsing and encoding work now.",
+            text: "Start the app with a data folder configured so Bitcoin swaps and keys can be saved on this computer.",
           })
         )
       );
@@ -964,10 +1193,10 @@
         makeEl(
           "div",
           { id: "btc-pass-banner", class: "btc-banner warn" },
-          makeEl("div", { class: "btc-banner-title", text: "Server Signing Store Locked / Unavailable" }),
+          makeEl("div", { class: "btc-banner-title", text: "Wallet lock unavailable" }),
           makeEl("div", {
             class: "btc-banner-body",
-            text: `${ui.capabilities.passphraseStatus.reason || "Server signing store unavailable."} Read-only parse, tip, status, and non-sealing checks remain available.`,
+            text: `${ui.capabilities.passphraseStatus.reason || "Unlock your recovery vault to sign swaps."} Read-only checks remain available.`,
           })
         )
       );
@@ -990,6 +1219,34 @@
     return makeEl("div", { class: "btc-banners" }, ...list);
   }
 
+  function renderSubNav() {
+    const tabs = [
+      { id: "swaps", label: "Active swaps", count: ui.swaps.length },
+      { id: "new", label: "New Bitcoin swap" },
+      { id: "settings", label: "Settings & network" },
+    ];
+    return makeEl(
+      "nav",
+      { id: "btc-subnav", class: "btc-subnav", role: "tablist", "aria-label": "Bitcoin sections" },
+      ...tabs.map((t) =>
+        makeEl(
+          "button",
+          {
+            id: `btc-tab-${t.id}`,
+            type: "button",
+            role: "tab",
+            class: "btc-tab",
+            "aria-selected": ui.activeTab === t.id ? "true" : "false",
+            onclick: () => setTab(t.id, true),
+          },
+          t.label,
+          typeof t.count === "number" ? makeEl("span", { class: "btc-tab-count", text: String(t.count) }) : null
+        )
+      )
+    );
+  }
+
+  /* ---- Tab 3: Settings & network (all developer/RPC/key config cleanly tucked away) ---- */
   function renderConfigCard() {
     const mainnetSelected = ui.config.profile === "btc-mainnet";
     const netLabel = profileNetworkLabel(ui.config.profile);
@@ -997,6 +1254,7 @@
     const fallbackPh = mainnetSelected ? MAINNET_FALLBACK_EXPLORER : SIGNET_FALLBACK_EXPLORER;
     const feePh = mainnetSelected ? MAINNET_DEFAULT_MAX_FEE_RATE : SIGNET_DEFAULT_MAX_FEE_RATE;
     const backendMainnetBlocked = Boolean(ui.capabilities && ui.capabilities.mainnetBlocked === true);
+
     const profileSel = makeEl(
       "select",
       {
@@ -1011,12 +1269,12 @@
       ...profilesShown().map((p) => {
         const label =
           p === "btc-signet"
-            ? "Signet (btc-signet)"
+            ? "Signet (test network)"
             : p === "btc-regtest"
-              ? "Regtest (btc-regtest)"
+              ? "Regtest (local test)"
               : backendMainnetBlocked
-                ? "Mainnet (btc-mainnet — fail-closed)"
-                : "Mainnet (btc-mainnet)";
+                ? "Bitcoin Mainnet (disabled)"
+                : "Bitcoin Mainnet (real BTC)";
         return makeEl("option", { value: p, selected: ui.config.profile === p ? true : null, text: label });
       })
     );
@@ -1068,7 +1326,7 @@
       type: "text",
       name: "btc_noid_rpc",
       value: ui.config.noidRpc,
-      placeholder: "http://127.0.0.1:18443 or https://...",
+      placeholder: "http://127.0.0.1:18443",
       oninput: (ev) => {
         ui.config.noidRpc = ev.target.value;
       },
@@ -1081,7 +1339,7 @@
       type: "text",
       name: "btc_noid_rpc_2",
       value: ui.config.noidRpc2,
-      placeholder: "Optional secondary Parano1d RPC URL",
+      placeholder: "Optional backup Parano1d node",
       oninput: (ev) => {
         ui.config.noidRpc2 = ev.target.value;
       },
@@ -1094,7 +1352,7 @@
       type: "text",
       name: "btc_rpc",
       value: ui.config.btcRpc,
-      placeholder: "Optional Regtest bitcoind RPC URL",
+      placeholder: "Optional local bitcoind RPC (Regtest)",
       oninput: (ev) => {
         ui.config.btcRpc = ev.target.value;
       },
@@ -1140,7 +1398,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onCheckTip(),
-      text: `Check ${netLabel} Tip`,
+      text: `Check Bitcoin block height`,
     });
 
     const wifFileInput = makeEl("input", {
@@ -1162,7 +1420,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onGenerateWif(),
-      text: `Generate ${netLabel} WIF File`,
+      text: `Generate ${netLabel} key file`,
     });
 
     const keygenNetLabel = ui.lastKeygen ? profileNetworkLabel(ui.lastKeygen.network === "mainnet" ? "btc-mainnet" : ui.lastKeygen.network === "regtest" ? "btc-regtest" : "btc-signet") : netLabel;
@@ -1170,8 +1428,8 @@
       ? makeEl(
           "div",
           { id: "btc-keygen-result", class: "btc-code-box" },
-          makeEl("div", { class: "btc-kv-k", text: `Created 0600 ${keygenNetLabel} signer file: ${ui.lastKeygen.keyFile} (WIF stays on disk only)` }),
-          makeEl("div", { class: "btc-code-text", text: `Pubkey: ${ui.lastKeygen.pubkey} | Address: ${ui.lastKeygen.address}` })
+          makeEl("div", { class: "btc-kv-k", text: `Saved ${keygenNetLabel} swap key on disk: ${ui.lastKeygen.keyFile} (private key never shown)` }),
+          makeEl("div", { class: "btc-code-text", text: `Public key: ${ui.lastKeygen.pubkey} | Address: ${ui.lastKeygen.address}` })
         )
       : null;
 
@@ -1181,19 +1439,23 @@
       makeEl(
         "div",
         { class: "btc-card-head" },
-        makeEl("h3", { text: `Profile, Dual-Explorer Verification & ${netLabel} WIF` }),
+        makeEl("h3", { text: "Bitcoin network & node connections" }),
         tipBtn
       ),
+      makeEl("p", {
+        class: "btc-hint",
+        text: "No1d Swap checks two independent Bitcoin explorers on Mainnet automatically. You only need to edit these settings if you run your own node or want a custom fee cap.",
+      }),
       makeEl(
         "div",
         { class: "btc-form-grid" },
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-profile-select", text: "Bitcoin Profile" }), profileSel),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-url", text: `Primary ${netLabel} Explorer (apiUrl)` }), apiUrlInput),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-fallback-url", text: `Fallback ${netLabel} Explorer (apiFallbackUrl)` }), apiFallbackInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-profile-select", text: "Bitcoin network" }), profileSel),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-url", text: `Primary ${netLabel} explorer` }), apiUrlInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-api-fallback-url", text: `Second ${netLabel} explorer` }), apiFallbackInput),
         makeEl(
           "div",
           { class: "btc-field" },
-          makeEl("label", { for: "btc-max-fee-rate", text: "Max Fee Rate (--max-fee-rate sat/vB)" }),
+          makeEl("label", { for: "btc-max-fee-rate", text: "Max miner fee cap (sat/vB)" }),
           maxFeeInput,
           makeEl("span", {
             class: "btc-hint",
@@ -1202,33 +1464,112 @@
               : "Default 50 sat/vB on Signet (200 sat/vB on Mainnet). Lower if testnet fee estimates spike.",
           })
         ),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-noid-rpc", text: "Parano1d (NOID) Primary RPC" }), noidRpcInput),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-noid-rpc-secondary", text: "Parano1d Secondary RPC" }), noidRpc2Input),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-rpc-primary", text: "Bitcoin RPC (Regtest optional)" }), btcRpcInput)
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-noid-rpc", text: "Parano1d (NOID) node" }), noidRpcInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-noid-rpc-secondary", text: "Second Parano1d node" }), noidRpc2Input),
+        !mainnetSelected
+          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-rpc-primary", text: "Local bitcoind RPC (Regtest)" }), btcRpcInput)
+          : makeEl("div", { class: "btc-field", hidden: true }, makeEl("label", { for: "btc-rpc-primary", text: "Local bitcoind RPC (Regtest)" }), btcRpcInput)
       ),
       makeEl(
         "div",
         { class: "btc-check-row" },
-        makeEl("label", { class: "btc-check" }, requireDualChk, "Mainnet/Signet: --require-dual (2 independent explorers; mandatory on Mainnet)"),
-        makeEl("label", { class: "btc-check" }, singleNodeChk, "Signet/Regtest: --single-node-ok (disabled on Mainnet)"),
+        makeEl("label", { class: "btc-check" }, requireDualChk, "Require 2 independent Bitcoin explorers (always on for Mainnet)"),
+        makeEl("label", { class: "btc-check" }, singleNodeChk, "Testnet only: allow single Parano1d node"),
         makeEl("label", { class: "btc-check" }, plainHttpChk, "Signet/Regtest: --allow-plain-http (non-loopback HTTP RPC)")
       ),
       makeEl(
         "div",
         { class: "btc-keygen-row" },
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-wif-name", text: `New 0600 ${netLabel} .wif Signer Filename (inside btcDir)` }), wifFileInput),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-wif-name", text: "Manual Bitcoin swap key filename (optional — auto-created when starting a swap)" }), wifFileInput),
         keygenBtn
       ),
       keygenSummary
     );
   }
 
-  function renderInvitationCard() {
+  /* ---- Tab 2: New Bitcoin swap (clean consumer form + collapsed invite & advanced folds) ---- */
+  function renderNewSwapTab() {
+    const cf = ui.createForm;
+    const isAlice = cf.role === "alice";
+    const isBob = cf.role === "bob";
+    const netLabel = profileNetworkLabel(ui.config.profile);
+
+    // Hidden native select synced with segmented buttons so tests & accessibility stay 100% compatible.
+    const roleSel = makeEl(
+      "select",
+      {
+        id: "btc-create-role",
+        class: "btc-select",
+        name: "btc_create_role",
+        onchange: (ev) => {
+          ui.createForm.role = ev.target.value;
+          ui.keygenForm.fileName = ev.target.value === "alice" ? "alice.wif" : "bob.wif";
+          render();
+        },
+      },
+      makeEl("option", { value: "alice", selected: isAlice ? true : null, text: "Sell NOID -> get BTC" }),
+      makeEl("option", { value: "bob", selected: isBob ? true : null, text: "Buy NOID -> give BTC" })
+    );
+    roleSel.value = cf.role;
+
+    const roleSeg = makeEl(
+      "div",
+      { class: "btc-seg", role: "group", "aria-label": "Choose your side" },
+      makeEl("button", {
+        id: "btc-role-sell-noid",
+        type: "button",
+        class: "btc-seg-btn",
+        "aria-pressed": isAlice ? "true" : "false",
+        onclick: () => {
+          ui.createForm.role = "alice";
+          ui.keygenForm.fileName = "alice.wif";
+          render();
+        },
+        text: "Sell NOID → Get BTC",
+      }),
+      makeEl("button", {
+        id: "btc-role-buy-noid",
+        type: "button",
+        class: "btc-seg-btn",
+        "aria-pressed": isBob ? "true" : "false",
+        onclick: () => {
+          ui.createForm.role = "bob";
+          ui.keygenForm.fileName = "bob.wif";
+          render();
+        },
+        text: "Buy NOID ← Give BTC",
+      })
+    );
+
+    const mkField = (id, name, label, placeholder, key, opts = {}) => {
+      const inp = makeEl("input", {
+        id,
+        class: "btc-input",
+        type: "text",
+        name,
+        placeholder,
+        value: cf[key],
+        disabled: opts.disabled ? true : null,
+        oninput: (ev) => {
+          ui.createForm[key] = ev.target.value;
+        },
+      });
+      inp.value = cf[key];
+      return makeEl(
+        "div",
+        { class: opts.full ? "btc-field full" : "btc-field", hidden: opts.hidden ? true : null },
+        makeEl("label", { for: id, text: label }),
+        inp,
+        opts.hint ? makeEl("span", { class: "btc-hint", text: opts.hint }) : null
+      );
+    };
+
+    // Invite paste bar (compact collapsible fold)
     const codeArea = makeEl("textarea", {
       id: "btc-v4-code",
       class: "btc-textarea",
       name: "btc_v4_code",
-      placeholder: "Paste no1dinv1:... v4 code or JSON",
+      placeholder: "Paste a no1dinv1:... invitation code from the other person",
       oninput: (ev) => {
         ui.v4Input = ev.target.value;
       },
@@ -1241,9 +1582,143 @@
       class: "btn ghost sm",
       disabled: ui.busy ? true : null,
       onclick: () => onParseV4(),
-      text: "Parse v4 Code",
+      text: "Load invitation code",
     });
 
+    const copyCanonicalBtn = makeEl("button", {
+      id: "btc-inv-copy-btn",
+      type: "button",
+      class: "btn ghost sm",
+      onclick: () => copyString(ui.v4Box.code, "Bitcoin invitation code"),
+      text: "Copy code",
+    });
+
+    const canonicalBox = makeEl(
+      "div",
+      { id: "btc-inv-canonical-box", class: "btc-code-box", hidden: ui.v4Box.code ? null : true },
+      makeEl("div", { class: "btc-kv-k", text: ui.v4Box.summary ? `Invitation loaded (${ui.v4Box.summary})` : "Invitation code" }),
+      makeEl("div", { id: "btc-inv-canonical-text", class: "btc-code-text", text: ui.v4Box.code }),
+      makeEl("div", { class: "btc-btn-row" }, copyCanonicalBtn)
+    );
+
+    const invitePasteFold = makeEl(
+      "details",
+      {
+        id: "btc-invite-paste-fold",
+        class: "btc-fold",
+        open: ui.folds.invitePaste || Boolean(ui.v4Box.code) ? true : null,
+        ontoggle: (ev) => {
+          ui.folds.invitePaste = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Have an invitation code from the other person?" }),
+      makeEl(
+        "div",
+        { class: "btc-fold-body" },
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-v4-code", text: "Paste invitation code" }), codeArea),
+        makeEl("div", { class: "btc-btn-row" }, parseBtn),
+        canonicalBox
+      )
+    );
+
+    // Bundle JSON area (shown cleanly on main card ONLY when buying NOID; disabled & tucked in Advanced when selling)
+    const bundleArea = makeEl("textarea", {
+      id: "btc-create-bundle-json",
+      class: "btc-textarea",
+      name: "btc_bundle_json",
+      disabled: isAlice ? true : null,
+      placeholder: isBob
+        ? "Paste the swap file (.bundle.json) the seller sent you"
+        : "Not needed when you are selling NOID",
+      oninput: (ev) => {
+        ui.createForm.bundleText = ev.target.value;
+      },
+    });
+    bundleArea.value = cf.bundleText;
+
+    const bundleField = makeEl(
+      "div",
+      { class: "btc-field full", hidden: isAlice ? true : null },
+      makeEl("label", {
+        for: "btc-create-bundle-json",
+        text: "Seller's swap file (paste JSON)",
+      }),
+      bundleArea
+    );
+
+    // Live implied rate preview
+    const nVal = Number(cf.noidAmount);
+    const bVal = Number(cf.btcAmount);
+    const rateHint =
+      Number.isFinite(nVal) && nVal > 0 && Number.isFinite(bVal) && bVal > 0
+        ? `Rate: ${(nVal / bVal).toLocaleString("en-US", { maximumFractionDigits: 2 })} NOID per BTC`
+        : "Your swap ID, Bitcoin key, and refund timer are set up automatically when you click Start.";
+
+    const createBtn = makeEl("button", {
+      id: "btc-create-submit",
+      type: "button",
+      class: "btc-btn-primary",
+      disabled: ui.busy || isMainnetBlocked() ? true : null,
+      onclick: () => onCreateSwap(),
+      text: isAlice ? "Start swap (Sell NOID for BTC)" : "Start swap (Buy NOID with BTC)",
+    });
+
+    // Core clean fields for the chosen role
+    const mainFields = isAlice
+      ? [
+          mkField("btc-create-noid-amt", "btc_noid_amount", "You give (NOID)", "e.g. 100", "noidAmount"),
+          mkField("btc-create-btc-amt", "btc_btc_amount", "You get (BTC)", "e.g. 0.001", "btcAmount"),
+          mkField("btc-create-alice-noid", "btc_alice_noid", "Your Parano1d address (for refund)", "o1...", "aliceNoid"),
+          mkField("btc-create-bob-noid", "btc_bob_noid", "Other person's Parano1d address", "o1...", "bobNoid"),
+          mkField("btc-create-bob-pubkey", "btc_bob_pubkey", "Other person's Bitcoin pubkey", "66-hex compressed pubkey (02.../03...)", "bobBtcPubkey", { full: true }),
+        ]
+      : [
+          mkField("btc-create-btc-amt", "btc_btc_amount", "You give (BTC)", "e.g. 0.001", "btcAmount"),
+          mkField("btc-create-noid-amt", "btc_noid_amount", "You get (NOID)", "e.g. 100", "noidAmount"),
+          mkField("btc-create-bob-noid", "btc_bob_noid", "Your Parano1d address (to receive NOID)", "o1...", "bobNoid"),
+          mkField("btc-create-alice-pubkey", "btc_alice_pubkey", "Other person's Bitcoin pubkey", "66-hex compressed pubkey (02.../03...)", "aliceBtcPubkey"),
+          bundleField,
+        ];
+
+    // Advanced create options (collapsed by default — holds ID, own pubkey, h_create, locktime, receiptFile, role select)
+    const ownPubkeyField = isAlice
+      ? mkField("btc-create-alice-pubkey", "btc_alice_pubkey", "Your Bitcoin swap public key (auto-created if blank)", "Leave blank to create automatically", "aliceBtcPubkey")
+      : mkField("btc-create-bob-pubkey", "btc_bob_pubkey", "Your Bitcoin swap public key (auto-created if blank)", "Leave blank to create automatically", "bobBtcPubkey");
+
+    const hiddenAliceNoidForBob = isBob
+      ? mkField("btc-create-alice-noid", "btc_alice_noid", "Seller NOID address (from swap file)", "Derived from swap file", "aliceNoid", { disabled: true })
+      : null;
+
+    const createAdvancedFold = makeEl(
+      "details",
+      {
+        id: "btc-create-advanced-fold",
+        class: "btc-fold",
+        open: ui.folds.createAdvanced ? true : null,
+        ontoggle: (ev) => {
+          ui.folds.createAdvanced = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Advanced swap options (optional)" }),
+      makeEl(
+        "div",
+        { class: "btc-fold-body" },
+        makeEl(
+          "div",
+          { class: "btc-form-grid" },
+          mkField("btc-create-id", "btc_swap_id", "Custom swap ID (auto-generated if blank)", ui.config.profile === "btc-mainnet" ? "btc-1" : "signet-btc-1", "id"),
+          makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-create-role", text: "Role" }), roleSel),
+          ownPubkeyField,
+          hiddenAliceNoidForBob,
+          mkField("btc-create-locktime", "btc_locktime", "Bitcoin refund block height (auto tip + 24 if blank)", "Auto-fetched from Bitcoin if blank", "locktime"),
+          mkField("btc-create-hcreate", "btc_h_create", "Parano1d start height (optional)", "Auto-read from Parano1d if blank", "hCreate", { disabled: isBob }),
+          mkField("btc-create-receipt-file", "btc_create_receipt_file", "Seller's proof file (optional, can add after creating)", "e.g. alice.receipt.bin", "receiptFile", { disabled: isAlice })
+        ),
+        isAlice ? bundleField : null
+      )
+    );
+
+    // Shareable invitation encoder fold (collapsed by default)
     const mkEncInput = (id, name, label, placeholder, key) => {
       const inp = makeEl("input", {
         id,
@@ -1263,236 +1738,153 @@
     const encodeBtn = makeEl("button", {
       id: "btc-inv-encode-btn",
       type: "button",
-      class: "btc-btn-primary",
+      class: "btn ghost sm",
       disabled: ui.busy || isMainnetBlocked() ? true : null,
       onclick: () => onEncodeV4(),
-      text: "Build & Copy v4 Code",
+      text: "Build & copy invitation code",
     });
 
-    const copyCanonicalBtn = makeEl("button", {
-      id: "btc-inv-copy-btn",
-      type: "button",
-      class: "btn ghost sm",
-      onclick: () => copyString(ui.v4Box.code, "Bitcoin v4 code"),
-      text: "Copy Code",
-    });
-
-    const canonicalBox = makeEl(
-      "div",
-      { id: "btc-inv-canonical-box", class: "btc-code-box", hidden: ui.v4Box.code ? null : true },
-      makeEl("div", { class: "btc-kv-k", text: ui.v4Box.summary ? `Canonical v4 code (${ui.v4Box.summary})` : "Canonical v4 code" }),
-      makeEl("div", { id: "btc-inv-canonical-text", class: "btc-code-text", text: ui.v4Box.code }),
-      makeEl("div", { class: "btc-btn-row" }, copyCanonicalBtn)
-    );
-
-    return makeEl(
-      "section",
-      { class: "btc-card" },
-      makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: "Bitcoin v4 Exchange Code (no1dinv1:)" }), parseBtn),
-      makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-v4-code", text: "Paste v4 code or JSON" }), codeArea),
-      canonicalBox,
-      makeEl(
-        "div",
-        { class: "btc-form-grid" },
-        mkEncInput("btc-enc-bob-noid", "btc_enc_bob_noid", "Bob NOID address (for v4 code)", "o1... Parano1d address", "bobNoid"),
-        mkEncInput("btc-enc-bob-pubkey", "btc_enc_bob_pubkey", "Bob compressed BTC pubkey (33 bytes)", "66-hex compressed pubkey (02.../03...)", "bobBtcPubkey"),
-        mkEncInput("btc-enc-noid-amt", "btc_enc_noid_amt", "NOID amount (required)", "e.g. 10", "noidAmount"),
-        mkEncInput("btc-enc-btc-amt", "btc_enc_btc_amt", "BTC amount (required)", "e.g. 0.001", "btcAmount")
-      ),
-      makeEl("div", { class: "btc-btn-row" }, encodeBtn)
-    );
-  }
-
-  function renderCreateCard() {
-    const cf = ui.createForm;
-    const isAlice = cf.role === "alice";
-    const isBob = cf.role === "bob";
-
-    const roleSel = makeEl(
-      "select",
+    const inviteShareFold = makeEl(
+      "details",
       {
-        id: "btc-create-role",
-        class: "btc-select",
-        name: "btc_create_role",
-        onchange: (ev) => {
-          ui.createForm.role = ev.target.value;
-          ui.keygenForm.fileName = ev.target.value === "alice" ? "alice.wif" : "bob.wif";
-          render();
+        id: "btc-invite-share-fold",
+        class: "btc-fold",
+        open: ui.folds.inviteShare ? true : null,
+        ontoggle: (ev) => {
+          ui.folds.inviteShare = Boolean(ev && ev.target && ev.target.open);
         },
       },
-      makeEl("option", { value: "alice", selected: isAlice ? true : null, text: "Alice (locks NOID, claims BTC)" }),
-      makeEl("option", { value: "bob", selected: isBob ? true : null, text: "Bob (locks BTC, claims NOID)" })
+      makeEl("summary", { text: "Create a shareable Bitcoin invitation code" }),
+      makeEl(
+        "div",
+        { class: "btc-fold-body" },
+        makeEl("p", {
+          class: "btc-hint",
+          text: "If you are buying NOID with BTC, build an invitation code so the seller can load your terms in one paste.",
+        }),
+        makeEl(
+          "div",
+          { class: "btc-form-grid" },
+          mkEncInput("btc-enc-bob-noid", "btc_enc_bob_noid", "Your Parano1d (NOID) address", "o1...", "bobNoid"),
+          mkEncInput("btc-enc-bob-pubkey", "btc_enc_bob_pubkey", "Your Bitcoin swap pubkey", "66-hex compressed pubkey (02.../03...)", "bobBtcPubkey"),
+          mkEncInput("btc-enc-noid-amt", "btc_enc_noid_amt", "NOID amount", "e.g. 100", "noidAmount"),
+          mkEncInput("btc-enc-btc-amt", "btc_enc_btc_amt", "BTC amount", "e.g. 0.001", "btcAmount")
+        ),
+        makeEl("div", { class: "btc-btn-row" }, encodeBtn)
+      )
     );
-    roleSel.value = cf.role;
-
-    const mkField = (id, name, label, placeholder, key, opts = {}) => {
-      const inp = makeEl("input", {
-        id,
-        class: "btc-input",
-        type: "text",
-        name,
-        placeholder,
-        value: cf[key],
-        disabled: opts.disabled ? true : null,
-        oninput: (ev) => {
-          ui.createForm[key] = ev.target.value;
-        },
-      });
-      inp.value = cf[key];
-      return makeEl("div", { class: opts.full ? "btc-field full" : "btc-field" }, makeEl("label", { for: id, text: label }), inp);
-    };
-
-    const bundleArea = makeEl("textarea", {
-      id: "btc-create-bundle-json",
-      class: "btc-textarea",
-      name: "btc_bundle_json",
-      disabled: isAlice ? true : null,
-      placeholder: isBob
-        ? "Paste Alice's .bundle.json content (required for Bob)"
-        : "Bob only (not used when creating an Alice swap)",
-      oninput: (ev) => {
-        ui.createForm.bundleText = ev.target.value;
-      },
-    });
-    bundleArea.value = cf.bundleText;
-
-    const createBtn = makeEl("button", {
-      id: "btc-create-submit",
-      type: "button",
-      class: "btc-btn-primary",
-      disabled: ui.busy || isMainnetBlocked() ? true : null,
-      onclick: () => onCreateSwap(),
-      text: "Create Bitcoin Swap",
-    });
 
     return makeEl(
-      "section",
-      { class: "btc-card" },
-      makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: "Create Bitcoin Swap (.btc.json)" })),
+      "div",
+      { class: "btc-tabpanel" },
+      invitePasteFold,
       makeEl(
-        "div",
-        { class: "btc-form-grid" },
-        mkField("btc-create-id", "btc_swap_id", "Swap ID", ui.config.profile === "btc-mainnet" ? "mainnet-btc-1" : "signet-btc-1", "id"),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-create-role", text: "Role" }), roleSel),
-        mkField("btc-create-noid-amt", "btc_noid_amount", "NOID amount", "10", "noidAmount"),
-        mkField("btc-create-btc-amt", "btc_btc_amount", "BTC amount", "0.001", "btcAmount"),
-        mkField(
-          "btc-create-alice-noid",
-          "btc_alice_noid",
-          isAlice ? "Alice NOID address (required)" : "Alice NOID address (from bundle)",
-          isAlice ? "Required for Alice" : "Derived from bundle for Bob",
-          "aliceNoid",
-          { disabled: isBob }
+        "section",
+        { class: "btc-card" },
+        makeEl(
+          "div",
+          { class: "btc-card-head" },
+          makeEl("h3", { text: `Start a Bitcoin swap (${netLabel})` }),
+          makeEl("span", { class: "btc-pill asset-btc", text: netLabel })
         ),
-        mkField("btc-create-bob-noid", "btc_bob_noid", "Bob NOID address", "o1... Bob NOID address", "bobNoid"),
-        mkField("btc-create-alice-pubkey", "btc_alice_pubkey", "Alice compressed BTC pubkey (33 bytes)", "66-hex compressed pubkey (02.../03...)", "aliceBtcPubkey"),
-        mkField("btc-create-bob-pubkey", "btc_bob_pubkey", "Bob compressed BTC pubkey (33 bytes)", "66-hex compressed pubkey (02.../03...)", "bobBtcPubkey"),
-        mkField("btc-create-hcreate", "btc_h_create", "h_create tip height (optional)", "Auto-queries NOID RPC if blank", "hCreate", { disabled: isBob }),
-        mkField("btc-create-locktime", "btc_locktime", "CLTV block-height locktime", "Bitcoin CLTV block height (e.g. 330100)", "locktime"),
-        mkField(
-          "btc-create-receipt-file",
-          "btc_create_receipt_file",
-          "Optional equiv receipt filename (Bob only)",
-          "e.g. alice.receipt.bin inside btcDir",
-          "receiptFile",
-          { disabled: isAlice }
-        )
+        roleSeg,
+        makeEl("div", { class: "btc-form-grid" }, ...mainFields),
+        makeEl("p", { class: "btc-hint", text: rateHint }),
+        makeEl("div", { class: "btc-btn-row" }, createBtn)
       ),
-      makeEl(
-        "div",
-        { class: "btc-field full" },
-        makeEl("label", {
-          for: "btc-create-bundle-json",
-          text: isBob ? "Counterparty Bundle JSON (required for Bob)" : "Counterparty Bundle JSON (Bob only)",
-        }),
-        bundleArea
-      ),
-      makeEl("p", {
-        class: "btc-hint",
-        text: `Bob must verify Alice's RISC Zero SHA-256 <-> Poseidon2b equivalence receipt (pinned image ID ${shortHexId(PINNED_EQUIV_IMAGE_ID)}) either here or via Verify Equiv Receipt before locking BTC.`,
-      }),
-      makeEl("div", { class: "btc-btn-row" }, createBtn),
-      ui.lastCreatedBundle && ui.lastCreatedBundle.bundleJson
-        ? makeEl(
-            "div",
-            { id: "btc-created-bundle-box", class: "btc-code-box" },
-            makeEl("div", {
-              class: "btc-kv-k",
-              text: `Alice Counterparty Bundle JSON (${ui.lastCreatedBundle.bundleFile || `${ui.lastCreatedBundle.swapId}.bundle.json`}) — hand to Bob`,
-            }),
-            makeEl("pre", { id: "btc-created-bundle-text", class: "btc-code-text", text: ui.lastCreatedBundle.bundleJson }),
-            makeEl(
-              "div",
-              { class: "btc-btn-row" },
-              makeEl("button", {
-                id: "btc-copy-bundle-btn",
-                type: "button",
-                class: "btn ghost sm",
-                onclick: () => copyString(ui.lastCreatedBundle.bundleJson, "Counterparty Bundle JSON"),
-                text: "Copy Bundle JSON",
-              })
-            )
-          )
-        : null
+      createAdvancedFold,
+      inviteShareFold
     );
   }
 
+  /* ---- Tab 1: Active swaps (clean list + focused consumer card + collapsed Advanced fold) ---- */
   function renderSwapListCard() {
     const items = [];
     if (!ui.swaps.length) {
-      items.push(makeEl("p", { class: "btc-hint", text: ui.loading ? "Loading Bitcoin swaps..." : "No .btc.json swaps in the configured Bitcoin directory yet." }));
-    } else {
-      for (const sw of ui.swaps) {
-        if (!sw || typeof sw !== "object") continue;
-        if (sw.error) {
-          items.push(makeEl("div", { class: "btc-banner danger" }, makeEl("div", { class: "btc-banner-body", text: `${sw.id || sw.file}: ${sw.error}` })));
-          continue;
-        }
-        const selected = ui.selectedSwapId === sw.id;
-        const eqOk = Boolean(sw.equivStatus && sw.equivStatus.validForProfile);
-        items.push(
-          makeEl(
-            "button",
-            {
-              type: "button",
-              class: selected ? "btc-swap-item selected" : "btc-swap-item",
-              onclick: () => {
-                ui.selectedSwapId = sw.id;
-                ui.selectedSwap = sw;
-                ui.opForm.typedConfirm = "";
-                syncReplaceTxidForSwap(sw, true);
-                loadSwapDetail(sw.id).then(() => render()).catch(() => render());
-                render();
-              },
-            },
-            makeEl(
-              "div",
-              { class: "btc-swap-item-top" },
-              makeEl("span", { class: "btc-swap-id", text: sw.id }),
-              makeEl(
-                "div",
-                { class: "btc-btn-row" },
-                makeEl("span", { class: "btc-pill", text: sw.role }),
-                makeEl("span", { class: "btc-pill asset-btc", text: "BTC" }),
-                makeEl("span", { class: eqOk ? "btc-pill ok" : "btc-pill warn", text: eqOk ? "Equiv OK" : "Equiv Unverified" }),
-                makeEl("span", { class: sw.isTerminal ? "btc-pill ok" : "btc-pill warn", text: sw.phase })
-              )
-            ),
-            makeEl(
-              "div",
-              { class: "btc-swap-meta" },
-              makeEl("span", { text: `${sw.noidAmount} NOID <-> ${sw.btcAmount} BTC` }),
-              makeEl("span", { text: sw.profile })
-            )
-          )
-        );
+      return makeEl(
+        "section",
+        { class: "btc-card" },
+        makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: "No Bitcoin swaps yet" })),
+        makeEl("p", {
+          class: "btc-hint",
+          text: ui.loading
+            ? "Loading your Bitcoin swaps..."
+            : "Start a new direct NOID ↔ BTC swap — zero bridges, zero custody, zero protocol fees.",
+        }),
+        makeEl(
+          "div",
+          { id: "btc-swap-list", class: "btc-swap-list" },
+          makeEl("button", {
+            id: "btc-empty-new-btn",
+            type: "button",
+            class: "btc-btn-primary",
+            onclick: () => setTab("new", true),
+            text: "+ Start a Bitcoin swap",
+          })
+        )
+      );
+    }
+
+    for (const sw of ui.swaps) {
+      if (!sw || typeof sw !== "object") continue;
+      if (sw.error) {
+        items.push(makeEl("div", { class: "btc-banner danger" }, makeEl("div", { class: "btc-banner-body", text: `${sw.id || sw.file}: ${sw.error}` })));
+        continue;
       }
+      const selected = ui.selectedSwapId === sw.id;
+      const give = sw.role === "bob" ? `${sw.btcAmount} BTC` : `${sw.noidAmount} NOID`;
+      const get = sw.role === "bob" ? `${sw.noidAmount} NOID` : `${sw.btcAmount} BTC`;
+      items.push(
+        makeEl(
+          "button",
+          {
+            type: "button",
+            class: selected ? "btc-swap-item selected" : "btc-swap-item",
+            onclick: () => {
+              ui.selectedSwapId = sw.id;
+              ui.selectedSwap = sw;
+              ui.opForm.typedConfirm = "";
+              syncReplaceTxidForSwap(sw, true);
+              syncActionForSwap(sw, true);
+              loadSwapDetail(sw.id).then(() => render()).catch(() => render());
+              render();
+            },
+          },
+          makeEl(
+            "div",
+            { class: "btc-swap-item-top" },
+            makeEl("span", { class: "btc-swap-id", text: `${give} → ${get}` }),
+            makeEl(
+              "div",
+              { class: "btc-btn-row" },
+              makeEl("span", { class: "btc-pill asset-btc", text: profileNetworkLabel(sw.profile) }),
+              makeEl("span", { class: sw.isTerminal ? "btc-pill ok" : "btc-pill warn", text: phasePlainLabel(sw.phase, sw.role) })
+            )
+          ),
+          makeEl(
+            "div",
+            { class: "btc-swap-meta" },
+            makeEl("span", { text: rolePlainLabel(sw.role) }),
+            makeEl("span", { text: sw.id })
+          )
+        )
+      );
     }
 
     return makeEl(
       "section",
       { class: "btc-card" },
-      makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: `Bitcoin Swaps (${ui.swaps.length})` })),
+      makeEl(
+        "div",
+        { class: "btc-card-head" },
+        makeEl("h3", { text: `Your Bitcoin swaps (${ui.swaps.length})` }),
+        makeEl("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => setTab("new", true),
+          text: "+ New swap",
+        })
+      ),
       makeEl("div", { id: "btc-swap-list", class: "btc-swap-list" }, ...items)
     );
   }
@@ -1507,10 +1899,10 @@
 
     const boxCls = verifiedPinned ? "btc-equiv-box ok" : skippedRegtest ? "btc-equiv-box warn" : "btc-equiv-box danger";
     const statusText = verifiedPinned
-      ? `Verified & pinned to ${pinnedShort} (receipt SHA-256: ${shortHexId(eq.receiptSha256 || "")})`
+      ? `Swap math verified on your machine (pinned proof ${pinnedShort}).`
       : skippedRegtest
-        ? `Regtest skip recorded (not valid on Signet/Mainnet; pinned image ID ${pinnedShort})`
-        : `Unverified — Bob must verify Alice's RISC Zero receipt against pinned image ID ${pinnedShort} before locking BTC.`;
+        ? `Local test mode skip recorded (not valid on live networks).`
+        : `Before locking Bitcoin, load the proof file from the seller so your app can verify both sides match.`;
 
     const receiptInp = makeEl("input", {
       id: "btc-receipt-file",
@@ -1532,7 +1924,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) || swap.role !== "bob" || Boolean(eq && eq.verified) ? true : null,
       onclick: () => onVerifyEquiv(),
-      text: "Verify Equiv Receipt",
+      text: "Verify proof file",
     });
 
     return makeEl(
@@ -1541,20 +1933,27 @@
       makeEl(
         "div",
         { class: "btc-swap-item-top" },
-        makeEl("div", { class: "btc-banner-title", text: "SHA-256 <-> Poseidon2b Equivalence Attestation" }),
+        makeEl("div", { class: "btc-banner-title", text: "Swap proof check" }),
         makeEl("span", {
           id: "btc-equiv-badge",
           class: validForProfile ? (verifiedPinned ? "btc-pill ok" : "btc-pill warn") : "btc-pill danger",
-          text: verifiedPinned ? `Verified (${pinnedShort})` : skippedRegtest ? "Regtest Skipped" : "Unverified",
+          text: verifiedPinned ? `Verified (${pinnedShort})` : skippedRegtest ? "Testnet skipped" : "Unverified",
         })
       ),
       makeEl("div", { class: "btc-banner-body", text: statusText }),
-      makeEl(
-        "div",
-        { class: "btc-keygen-row" },
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-receipt-file", text: "Equiv Receipt Filename (inside btcDir)" }), receiptInp),
-        verifyBtn
-      )
+      swap.role === "bob" && !verifiedPinned
+        ? makeEl(
+            "div",
+            { class: "btc-keygen-row" },
+            makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-receipt-file", text: "Seller's proof filename" }), receiptInp),
+            verifyBtn
+          )
+        : makeEl(
+            "div",
+            { class: "btc-keygen-row", hidden: true },
+            makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-receipt-file", text: "Seller's proof filename" }), receiptInp),
+            verifyBtn
+          )
     );
   }
 
@@ -1573,16 +1972,14 @@
       makeEl("div", {
         class: "btc-banner-title",
         text: isAliceInitial
-          ? "Action Needed (Alice): External FundNoid Required"
-          : "Alice External Parano1d FundNoid Reference",
+          ? `Deposit ${amountNoid} NOID to lock your side`
+          : "Your Parano1d deposit address",
       }),
       makeEl("p", {
         class: "btc-hint",
-        text:
-          fn.instruction ||
-          "Alice must fund the Parano1d HTLC externally using the exact contract_root and amount_micronoid below, then run Tick (--write) to record 18-block finality.",
+        text: "Send the exact amount below from your Parano1d wallet, then click Refresh progress once confirmed.",
       }),
-      makeEl("div", { class: "btc-kv-k", text: "contract_root (Parano1d o1... address)" }),
+      makeEl("div", { class: "btc-kv-k", text: "Parano1d deposit address" }),
       makeEl(
         "div",
         { class: "btc-copy-row" },
@@ -1591,11 +1988,11 @@
           id: "btc-copy-fundnoid-root",
           type: "button",
           class: "btn ghost sm",
-          onclick: () => copyString(contractRoot, "contract_root"),
+          onclick: () => copyString(contractRoot, "Parano1d deposit address"),
           text: "Copy",
         })
       ),
-      makeEl("div", { class: "btc-kv-k", text: `amount_micronoid (${amountNoid} NOID${maxFeeNoid ? `; max fee ${maxFeeNoid} NOID` : ""})` }),
+      makeEl("div", { class: "btc-kv-k", text: `Exact amount: ${amountNoid} NOID${maxFeeNoid ? ` (max network fee ${maxFeeNoid} NOID)` : ""} — microNOID:` }),
       makeEl(
         "div",
         { class: "btc-copy-row" },
@@ -1604,10 +2001,11 @@
           id: "btc-copy-fundnoid-amount",
           type: "button",
           class: "btn ghost sm",
-          onclick: () => copyString(amountMicro, "amount_micronoid"),
+          onclick: () => copyString(amountMicro, "NOID amount"),
           text: "Copy",
         })
-      )
+      ),
+      renderQrControl("noid-root", contractRoot, "Parano1d deposit address", swap.id)
     );
   }
 
@@ -1620,16 +2018,16 @@
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onClearIntent(),
-      text: "Clear Pending Intent",
+      text: "Clear marker",
     });
-    const detail = pi.note ? `Kind: ${pi.kind} (${pi.note})` : `Kind: ${pi.kind}`;
+    const detail = pi.note ? `Pending step: ${pi.kind} (${pi.note})` : `Pending step: ${pi.kind}`;
     return makeEl(
       "div",
       { id: "btc-pending-intent-card", class: "btc-banner warn", role: "alert" },
       makeEl(
         "div",
         { class: "btc-swap-item-top" },
-        makeEl("div", { class: "btc-banner-title", text: `Pending Intent Active: ${pi.kind}` }),
+        makeEl("div", { class: "btc-banner-title", text: `Transaction in progress: ${pi.kind}` }),
         clearBtn
       ),
       makeEl("div", {
@@ -1639,18 +2037,92 @@
     );
   }
 
+  function renderStepper(swap) {
+    const step = swapStepIndex(swap);
+    const steps = [
+      { n: 1, label: "Setup" },
+      { n: 2, label: "Lock NOID" },
+      { n: 3, label: "Lock BTC" },
+      { n: 4, label: "Claim & done" },
+    ];
+    const progressEl = makeEl("progress", {
+      id: "btc-step-progress",
+      class: step >= 4 ? "btc-progress done" : "btc-progress",
+      value: String(Math.min(4, step)),
+      max: "4",
+    });
+    return makeEl(
+      "div",
+      { id: "btc-stepper-wrap", class: "btc-progress-wrap" },
+      makeEl(
+        "div",
+        { class: "btc-stepper" },
+        ...steps.map((s) => {
+          const cls = step > s.n || step >= 4 ? "btc-step done" : step === s.n ? "btc-step current" : "btc-step";
+          return makeEl(
+            "div",
+            { class: cls },
+            makeEl("span", { class: "btc-step-num", text: step > s.n || step >= 4 ? `✓ Step ${s.n}` : `Step ${s.n}` }),
+            makeEl("span", { class: "btc-step-label", text: s.label })
+          );
+        })
+      ),
+      progressEl
+    );
+  }
+
   function renderInspectorCard() {
     const swap = ui.selectedSwap;
     if (!swap) {
       return makeEl(
         "section",
         { id: "btc-inspector", class: "btc-card" },
-        makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: "Active Bitcoin Swap Inspector" })),
-        makeEl("p", { class: "btc-hint", text: "Select or create a Bitcoin swap to inspect P2WSH HTLC details, equivalence proof status, external FundNoid instructions, local Tick/Status, and guarded HTLC actions." })
+        makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: "Select a Bitcoin swap" })),
+        makeEl("p", { class: "btc-hint", text: "Pick a swap above or start a new Bitcoin swap." })
       );
     }
 
     const kv = (k, v) => makeEl("div", { class: "btc-kv-item" }, makeEl("span", { class: "btc-kv-k", text: k }), makeEl("span", { class: "btc-kv-v", text: v || "—" }));
+
+    const giveText = swap.role === "bob" ? `${swap.btcAmount} BTC` : `${swap.noidAmount} NOID`;
+    const getText = swap.role === "bob" ? `${swap.noidAmount} NOID` : `${swap.btcAmount} BTC`;
+    const netLabel = profileNetworkLabel(swap.profile);
+
+    const smartRefreshBtn = makeEl("button", {
+      id: "btc-consumer-refresh-btn",
+      type: "button",
+      class: "btn ghost sm",
+      disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+      onclick: () => onSmartRefreshProgress(),
+      text: "Refresh progress",
+    });
+
+    const heroBar = makeEl(
+      "div",
+      { class: "btc-hero" },
+      makeEl(
+        "div",
+        null,
+        makeEl(
+          "div",
+          { class: "btc-hero-amounts" },
+          makeEl("span", { text: giveText }),
+          makeEl("span", { class: "btc-hero-arrow", text: "→" }),
+          makeEl("span", { text: getText })
+        ),
+        makeEl("div", {
+          class: "btc-hero-rate",
+          text: `${rolePlainLabel(swap.role)}${swap.impliedNoidPerBtc ? ` · ${swap.impliedNoidPerBtc} NOID / BTC` : ""}`,
+        })
+      ),
+      makeEl(
+        "div",
+        { class: "btc-btn-row" },
+        makeEl("span", { class: "btc-pill asset-btc", text: `Bitcoin ${netLabel}` }),
+        makeEl("span", { class: swap.isTerminal ? "btc-pill ok" : "btc-pill warn", text: phasePlainLabel(swap.phase, swap.role) }),
+        smartRefreshBtn
+      )
+    );
 
     const nextBox = swap.nextAction
       ? makeEl(
@@ -1661,8 +2133,59 @@
         )
       : null;
 
+    // Shareable bundle card shown cleanly right on Alice's active swap if just created
+    const createdBundleBox =
+      ui.lastCreatedBundle && ui.lastCreatedBundle.bundleJson && ui.lastCreatedBundle.swapId === swap.id
+        ? makeEl(
+            "div",
+            { id: "btc-created-bundle-box", class: "btc-code-box" },
+            makeEl("div", {
+              class: "btc-banner-title",
+              text: "Share this swap file with the other person",
+            }),
+            makeEl("p", {
+              class: "btc-hint",
+              text: `Send this public swap file (${ui.lastCreatedBundle.bundleFile || `${ui.lastCreatedBundle.swapId}.bundle.json`}) to the buyer so they can join the swap. It contains no private keys.`,
+            }),
+            makeEl("pre", { id: "btc-created-bundle-text", class: "btc-code-text", text: ui.lastCreatedBundle.bundleJson }),
+            makeEl(
+              "div",
+              { class: "btc-btn-row" },
+              makeEl("button", {
+                id: "btc-copy-bundle-btn",
+                type: "button",
+                class: "btn ghost sm",
+                onclick: () => copyString(ui.lastCreatedBundle.bundleJson, "Swap file"),
+                text: "Copy swap file",
+              })
+            )
+          )
+        : null;
+
+    // Bitcoin deposit QR card for the swap's P2WSH lock address (helpful when Bob locks or either party checks)
+    const btcDepositQr = swap.p2wshAddress
+      ? makeEl(
+          "div",
+          { class: "btc-code-box" },
+          makeEl("div", { class: "btc-kv-k", text: "Bitcoin swap lock address" }),
+          makeEl(
+            "div",
+            { class: "btc-copy-row" },
+            makeEl("div", { id: "btc-p2wsh-addr", class: "btc-mono-val", text: swap.p2wshAddress }),
+            makeEl("button", {
+              type: "button",
+              class: "btn ghost sm",
+              onclick: () => copyString(swap.p2wshAddress, "Bitcoin swap address"),
+              text: "Copy",
+            })
+          ),
+          renderQrControl("p2wsh", swap.p2wshAddress, "Bitcoin swap lock address", swap.id)
+        )
+      : null;
+
     const pendingIntentBox = renderPendingIntentBox(swap);
 
+    // Advanced manual tick/status buttons
     const tickReadBtn = makeEl("button", {
       id: "btc-tick-read-btn",
       type: "button",
@@ -1738,7 +2261,7 @@
       type: "text",
       name: "btc_payout_to",
       value: ui.opForm.btcTo,
-      placeholder: swapIsMainnet ? "bc1... Mainnet payout address" : "tb1... Signet payout address",
+      placeholder: swapIsMainnet ? "Your bc1... Bitcoin address" : "Your tb1... Signet Bitcoin address",
       oninput: (ev) => {
         ui.opForm.btcTo = ev.target.value;
       },
@@ -1751,7 +2274,7 @@
       type: "text",
       name: "noid_payout_to",
       value: ui.opForm.noidTo,
-      placeholder: "Optional o1... Parano1d payout address override",
+      placeholder: "Optional o1... Parano1d address override",
       oninput: (ev) => {
         ui.opForm.noidTo = ev.target.value;
       },
@@ -1764,7 +2287,7 @@
       type: "text",
       name: "btc_op_fee_rate",
       value: ui.opForm.feeRate,
-      placeholder: "Optional sat/vB",
+      placeholder: "Automatic (or enter sat/vB)",
       oninput: (ev) => {
         ui.opForm.feeRate = ev.target.value;
       },
@@ -1803,7 +2326,7 @@
       type: "text",
       name: "op_replace_txid",
       value: ui.opForm.replaceTxid,
-      placeholder: "64-hex pending funding txid (optional)",
+      placeholder: "Pending funding txid (optional)",
       oninput: (ev) => {
         ui.opForm.replaceTxid = ev.target.value;
       },
@@ -1824,13 +2347,16 @@
       },
     });
 
+    const activeSpec = currentActionSpec();
+    const consumerActLabel = consumerActionLabelForSwap(activeSpec, swap);
+
     const dryRunBtn = makeEl("button", {
       id: "btc-action-dryrun-btn",
       type: "button",
       class: "btn ghost sm",
       disabled: ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNeedsWallet ? true : null,
       onclick: () => onHtlcAction(false),
-      text: "Dry-Run (send: false)",
+      text: `Check first (${consumerActLabel})`,
     });
 
     const expected = expectedConfirmForActive();
@@ -1842,7 +2368,7 @@
       class: "btc-btn-danger",
       disabled: ui.busy || isSwapMainnetBlocked(swap) || aliceRefundNeedsWallet || !confirmMatched ? true : null,
       onclick: () => onHtlcAction(true),
-      text: "Live Send (send: true)",
+      text: `Confirm & ${consumerActLabel}`,
     });
 
     const confirmInp = makeEl("input", {
@@ -1851,7 +2377,7 @@
       type: "text",
       name: "btc_live_confirm",
       value: ui.opForm.typedConfirm,
-      placeholder: "Type exact confirmation phrase above to unlock send",
+      placeholder: "Type the exact confirmation phrase above",
       oninput: (ev) => {
         ui.opForm.typedConfirm = ev.target.value;
         const matchedNow = Boolean(expected) && ui.opForm.typedConfirm.trim() === expected;
@@ -1870,108 +2396,144 @@
       ? makeEl(
           "div",
           { id: "btc-alice-refund-wallet-banner", class: "btc-banner warn", role: "alert" },
-          makeEl("div", { class: "btc-banner-title", text: "External Parano1d Wallet Required for Alice Refund NOID" }),
+          makeEl("div", { class: "btc-banner-title", text: "Parano1d wallet required to refund NOID" }),
           makeEl("div", {
             class: "btc-banner-body",
-            text: "Alice's Parano1d refund requires either a sealed swap wallet or a server-configured --wallet-path. Run external swap-cli btc claim --wallet <path> (or restart standalone server with --wallet-path) to refund NOID after deadline.",
+            text: "Refunding NOID after the deadline requires either a built-in swap wallet or a connected Parano1d wallet file.",
           })
         )
       : null;
 
-    const claimNoidNote = isClaimNoid
-      ? makeEl("p", {
-          class: "btc-hint",
-          text:
-            swap.role === "alice"
-              ? "Refund NOID submits a post-deadline recovery close to Parano1d RPC (requires server --wallet-path or sealed wallet)."
-              : "Claim NOID submits Bob's claim to Parano1d RPC using the revealed swap preimage learned from Bitcoin.",
-        })
-      : null;
+    // Inline helper if a BTC spend is selected and user hasn't picked/created a swap key yet
+    const quickPrepareKeyBtn =
+      !isClaimNoid && !ui.opForm.signerFile.trim()
+        ? makeEl("button", {
+            id: "btc-quick-keygen-btn",
+            type: "button",
+            class: "btn ghost sm",
+            disabled: ui.busy || isSwapMainnetBlocked(swap) ? true : null,
+            onclick: () => onGenerateWif(`${swap.id}-${swap.role}.wif`),
+            text: "Prepare Bitcoin swap key",
+          })
+        : null;
 
-    return makeEl(
-      "section",
-      { id: "btc-inspector", class: "btc-card" },
+    // Clean consumer action card (only the current step + payout address if needed + Check first + typed Confirm & Send)
+    const actionBox = makeEl(
+      "div",
+      { class: "btc-action-box" },
       makeEl(
         "div",
-        { class: "btc-card-head" },
-        makeEl("h3", { text: `Active Swap: ${swap.id}` }),
-        makeEl(
-          "div",
-          { class: "btc-btn-row" },
-          makeEl("span", { class: "btc-pill", text: swap.role }),
-          makeEl("span", { class: "btc-pill asset-btc", text: "BTC" }),
-          makeEl("span", { class: swap.isTerminal ? "btc-pill ok" : "btc-pill warn", text: swap.phase })
-        )
+        { class: "btc-swap-item-top" },
+        makeEl("h4", { text: `Action: ${consumerActLabel}` }),
+        quickPrepareKeyBtn
       ),
-      nextBox,
-      pendingIntentBox,
-      makeEl(
-        "div",
-        { class: "btc-kv" },
-        kv("Profile / Network", `${swap.profile} (${swap.network})`),
-        kv("NOID Amount", `${swap.noidAmount} NOID (${swap.amountMicronoid} micro)`),
-        kv("BTC Amount", `${swap.btcAmount} BTC (${swap.sats} sats)`),
-        kv("Implied Rate", swap.impliedNoidPerBtc ? `${swap.impliedNoidPerBtc} NOID / BTC` : "—"),
-        kv("P2WSH HTLC Address", swap.p2wshAddress),
-        kv("CLTV Locktime (height)", swap.locktime != null ? String(swap.locktime) : "—"),
-        kv("Alice BTC Pubkey", swap.aliceBtcPubkey),
-        kv("Bob BTC Pubkey", swap.bobBtcPubkey),
-        kv("Alice NOID", swap.aliceNoid),
-        kv("Bob NOID", swap.bobNoid),
-        kv("Observed BTC Outpoint", swap.observedOutpoint || "None"),
-        kv("Pending Intent", swap.pendingIntent ? `${swap.pendingIntent.kind}${swap.pendingIntent.note ? ` (${swap.pendingIntent.note})` : ""}` : "None")
-      ),
-      renderEquivBox(swap),
-      renderFundNoidBox(swap),
-      makeEl("div", { class: "btc-btn-row" }, tickReadBtn, tickWriteBtn, statusBtn),
-      makeEl(
-        "div",
-        { class: "btc-form-grid" },
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-action-kind", text: "HTLC Operation" }), actionSel),
-        !isClaimNoid
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-signer-file", text: "Signer .wif Filename (inside btcDir)" }), signerInp)
-          : null,
-        needsBtcTo
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-btc-to", text: swapIsMainnet ? "Mainnet BTC Payout Address (bc1...)" : "Signet BTC Payout Address (tb1...)" }), btcToInp)
-          : null,
-        isClaimNoid
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-noid-to", text: "Parano1d NOID Payout Address Override (optional o1...)" }), noidToInp)
-          : null,
-        !isClaimNoid
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-fee-rate", text: "Fee Rate Override (sat/vB)" }), feeRateInp)
-          : null,
-        !isClaimNoid
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-max-fee-rate", text: "Max Fee Rate Cap (sat/vB)" }), maxFeeRateInp)
-          : null,
-        ui.opForm.action === "claim" || ui.opForm.action === "refund"
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-lock-outpoint", text: "Lock Outpoint Override (TXID:VOUT)" }), lockOutpointInp)
-          : null,
-        ui.opForm.action === "lock" && ui.opForm.replace
-          ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-replace-txid", text: "Funding Txid (--txid)" }), replaceTxidInp)
-          : null
-      ),
-      !isClaimNoid ? makeEl("label", { class: "btc-check" }, replaceChk, "RBF fee bump (--replace)") : null,
+      needsBtcTo
+        ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-btc-to", text: "Your Bitcoin address (where you receive BTC)" }), btcToInp)
+        : null,
       aliceWalletBanner,
-      claimNoidNote,
       makeEl("div", { class: "btc-btn-row" }, dryRunBtn),
       makeEl(
         "div",
         { class: "btc-send-guard" },
-        makeEl("div", { class: "btc-kv-k", text: "Required typed confirmation to unlock Live Send (send: true)" }),
+        makeEl("div", { class: "btc-kv-k", text: "Safety check — type this exact phrase to broadcast:" }),
         makeEl("div", { id: "btc-expected-confirm", class: "btc-confirm-expected", text: expected || "Unavailable" }),
-        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-live-confirm-text", text: "Type exact confirmation phrase above" }), confirmInp),
+        makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-live-confirm-text", text: "Confirmation phrase" }), confirmInp),
         makeEl("div", { class: "btc-btn-row" }, sendBtn)
       )
     );
-  }
 
-  function renderLogCard() {
-    const cls = ui.log.kind === "ok" ? "btc-log ok" : ui.log.kind === "err" ? "btc-log err" : "btc-log";
+    // Decide which boxes belong front-and-center right now vs tucked inside Advanced
+    const eqValid = Boolean(swap.equivStatus && swap.equivStatus.validForProfile);
+    const showEquivInMain = swap.role === "bob" && !eqValid && !swap.isTerminal;
+    const showFundNoidInMain = swap.role === "alice" && swap.phase === "created" && Boolean(swap.fundNoid);
+    const nextKindNow = swap.nextAction && typeof swap.nextAction.kind === "string" ? swap.nextAction.kind : "";
+    const isActionDueNow =
+      !swap.isTerminal &&
+      (nextKindNow === "lock" ||
+        nextKindNow === "claim" ||
+        nextKindNow === "refund" ||
+        nextKindNow === "claim_noid" ||
+        nextKindNow === "refund_noid" ||
+        (swap.role === "alice" && swap.phase === "btc_locked") ||
+        (swap.role === "bob" && swap.phase === "noid_funded" && eqValid && swap.noidFundedFinal) ||
+        (swap.role === "bob" && swap.phase === "btc_claimed" && swap.hasRevealedSecret));
+    const showActionInMain = isActionDueNow;
+
+    // Collapsed Advanced details & developer tools fold (all nerd controls + raw log hidden by default)
+    const logCls = ui.log.kind === "ok" ? "btc-log ok" : ui.log.kind === "err" ? "btc-log err" : "btc-log";
+    const advancedFold = makeEl(
+      "details",
+      {
+        id: "btc-advanced-fold",
+        class: "btc-fold",
+        open: ui.folds.advanced ? true : null,
+        ontoggle: (ev) => {
+          ui.folds.advanced = Boolean(ev && ev.target && ev.target.open);
+        },
+      },
+      makeEl("summary", { text: "Advanced tools, fee overrides & technical log" }),
+      makeEl(
+        "div",
+        { class: "btc-fold-body" },
+        !showEquivInMain ? renderEquivBox(swap) : null,
+        !showFundNoidInMain ? renderFundNoidBox(swap) : null,
+        makeEl("div", { class: "btc-btn-row" }, tickReadBtn, tickWriteBtn, statusBtn),
+        makeEl(
+          "div",
+          { class: "btc-form-grid" },
+          makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-action-kind", text: "Switch action manually" }), actionSel),
+          !isClaimNoid
+            ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-signer-file", text: "Bitcoin key file" }), signerInp)
+            : null,
+          isClaimNoid
+            ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-noid-to", text: "Parano1d payout override (optional o1...)" }), noidToInp)
+            : null,
+          !isClaimNoid
+            ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-fee-rate", text: "Fee rate override (sat/vB)" }), feeRateInp)
+            : null,
+          !isClaimNoid
+            ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-max-fee-rate", text: "Max fee cap (sat/vB)" }), maxFeeRateInp)
+            : null,
+          ui.opForm.action === "claim" || ui.opForm.action === "refund"
+            ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-lock-outpoint", text: "Lock outpoint override (txid:vout)" }), lockOutpointInp)
+            : null,
+          ui.opForm.action === "lock" && ui.opForm.replace
+            ? makeEl("div", { class: "btc-field" }, makeEl("label", { for: "btc-op-replace-txid", text: "Pending funding txid (for fee bump)" }), replaceTxidInp)
+            : null
+        ),
+        !isClaimNoid ? makeEl("label", { class: "btc-check" }, replaceChk, "Speed up pending Bitcoin tx (RBF fee bump)") : null,
+        !showActionInMain ? actionBox : null,
+        makeEl(
+          "div",
+          { class: "btc-kv" },
+          kv("Swap ID", swap.id),
+          kv("Network", `${swap.profile} (${swap.network})`),
+          kv("Amounts", `${swap.noidAmount} NOID / ${swap.btcAmount} BTC (${swap.sats} sats)`),
+          kv("Refund block height", swap.locktime != null ? String(swap.locktime) : "—"),
+          kv("Observed BTC tx", swap.observedOutpoint || "None yet"),
+          kv("Seller BTC key", swap.aliceBtcPubkey),
+          kv("Buyer BTC key", swap.bobBtcPubkey),
+          kv("Seller NOID", swap.aliceNoid),
+          kv("Buyer NOID", swap.bobNoid)
+        ),
+        makeEl("div", { class: "btc-kv-k", text: "Sanitized technical output" }),
+        makeEl("pre", { id: "btc-log", class: logCls, text: ui.log.text })
+      )
+    );
+
     return makeEl(
       "section",
-      { class: "btc-card" },
-      makeEl("div", { class: "btc-card-head" }, makeEl("h3", { text: "Sanitized Bitcoin Output & Log" })),
-      makeEl("pre", { id: "btc-log", class: cls, text: ui.log.text })
+      { id: "btc-inspector", class: "btc-card" },
+      heroBar,
+      renderStepper(swap),
+      nextBox,
+      pendingIntentBox,
+      createdBundleBox,
+      showFundNoidInMain ? renderFundNoidBox(swap) : null,
+      showEquivInMain ? renderEquivBox(swap) : null,
+      btcDepositQr,
+      showActionInMain ? actionBox : null,
+      advancedFold
     );
   }
 
@@ -1982,12 +2544,13 @@
     syncToggleButtons();
     if (!ui.open) return;
 
+    const netLabel = profileNetworkLabel(ui.config.profile);
     const passReady = Boolean(ui.capabilities && ui.capabilities.passphraseReady);
     const passPill = ui.capabilities
       ? makeEl("span", {
           id: "btc-pass-pill",
           class: passReady ? "btc-pill ok" : "btc-pill warn",
-          text: passReady ? "Signing Store Ready" : "Locked",
+          text: passReady ? "Ready" : "Locked",
         })
       : makeEl("span", { id: "btc-pass-pill", class: "btc-pill", text: ui.loading ? "Loading..." : "Offline" });
 
@@ -1997,16 +2560,25 @@
       class: "btn ghost sm",
       disabled: ui.loading || ui.busy ? true : null,
       onclick: () => refresh(),
-      text: "Refresh Bitcoin",
+      text: "Refresh",
     });
 
     const closeBtn = makeEl("button", {
       id: "btc-close-btn",
       type: "button",
-      class: "btn ghost sm",
+      class: "pg-back",
+      "aria-label": "Back to your swaps",
       onclick: () => close(),
-      text: "Close",
+      text: "← Your swaps",
     });
+
+    const noidGlyph = H && typeof H.coinGlyph === "function" ? H.coinGlyph("noid", "sm") : null;
+    const btcGlyph =
+      (H && typeof H.chainGlyph === "function" ? H.chainGlyph("btc", "sm") : null) ||
+      (typeof window !== "undefined" && window.NoidActions && typeof window.NoidActions.chainGlyph === "function"
+        ? window.NoidActions.chainGlyph("btc", "sm")
+        : null) ||
+      (H && typeof H.coinGlyph === "function" ? H.coinGlyph("btc", "sm") : null);
 
     const head = makeEl(
       "header",
@@ -2014,23 +2586,45 @@
       makeEl(
         "div",
         { class: "btc-title-wrap" },
-        makeEl("h2", { class: "btc-title" }, "Bitcoin Atomic Swaps ", makeEl("span", { class: "btc-pill asset-btc", text: "P2WSH HTLC" })),
+        closeBtn,
+        makeEl("h2", { class: "btc-title" }, noidGlyph, btcGlyph, " Swap NOID for Bitcoin ", makeEl("span", { class: "btc-pill asset-btc", text: netLabel })),
         makeEl("p", {
           class: "btc-subtitle",
-          text: "Bridge-free NOID <-> BTC P2WSH HTLC atomic swaps with RISC Zero SHA-256 <-> Poseidon2b equivalence proof verification.",
+          text: "Swap NOID for BTC directly. There is no bridge, and nobody holds your coins.",
         })
       ),
-      makeEl("div", { class: "btc-head-tools" }, passPill, refreshBtn, closeBtn)
+      makeEl("div", { class: "btc-head-tools" }, passPill, refreshBtn)
     );
 
-    const bodyGrid = makeEl(
+    const swapsPanel = makeEl(
       "div",
-      { class: "btc-grid" },
-      makeEl("div", { class: "btc-col" }, renderConfigCard(), renderInvitationCard(), renderCreateCard()),
-      makeEl("div", { class: "btc-col" }, renderSwapListCard(), renderInspectorCard(), renderLogCard())
+      { id: "btc-panel-swaps", class: "btc-tabpanel", role: "tabpanel", hidden: ui.activeTab !== "swaps" ? true : null },
+      renderSwapListCard(),
+      ui.selectedSwap ? renderInspectorCard() : null
     );
 
-    const shell = makeEl("div", { class: "btc-shell" }, head, renderBanners(), bodyGrid);
+    const newPanel = makeEl(
+      "div",
+      { id: "btc-panel-new", class: "btc-tabpanel", role: "tabpanel", hidden: ui.activeTab !== "new" ? true : null },
+      renderNewSwapTab()
+    );
+
+    const settingsPanel = makeEl(
+      "div",
+      { id: "btc-panel-settings", class: "btc-tabpanel", role: "tabpanel", hidden: ui.activeTab !== "settings" ? true : null },
+      renderConfigCard()
+    );
+
+    const shell = makeEl(
+      "div",
+      { class: "btc-shell" },
+      head,
+      renderSubNav(),
+      renderBanners(),
+      swapsPanel,
+      newPanel,
+      settingsPanel
+    );
     rootEl.textContent = "";
     rootEl.appendChild(shell);
   }
@@ -2066,9 +2660,13 @@
     syncToggleButtons();
   }
 
-  async function open() {
+  async function open(opts = {}) {
     if (!btcUiEnabled()) return getState();
     ui.open = true;
+    if (opts && (opts.tab === "swaps" || opts.tab === "new" || opts.tab === "settings")) {
+      ui.activeTab = opts.tab;
+      ui.tabChosenByUser = true;
+    }
     render();
     if (!ui.loadedOnce && !ui.loading) {
       await refresh();
@@ -2080,12 +2678,15 @@
     if (!btcUiEnabled()) return getState();
     const targetId = typeof id === "string" ? id.trim() : "";
     ui.open = true;
+    ui.activeTab = "swaps";
+    ui.tabChosenByUser = true;
     if (targetId) {
       ui.selectedSwapId = targetId;
       const existing = ui.swaps.find((s) => s && s.id === targetId && !s.error);
       if (existing) {
         ui.selectedSwap = existing;
         syncReplaceTxidForSwap(existing, true);
+        syncActionForSwap(existing, true);
       }
     }
     render();
@@ -2126,11 +2727,13 @@
         (payload.taker_role === "bob" || (payload.fields && payload.fields.taker_role === "bob")),
     );
     fillFromInvitePayload(payload, { setAliceRole: !isBobTaker });
+    ui.activeTab = "new";
+    ui.tabChosenByUser = true;
     setNotice(
       "ok",
       isBobTaker
-        ? "Loaded Bitcoin sell-NOID quote into Create Swap form as Bob (paste Alice's bundle JSON to proceed)."
-        : "Loaded Bitcoin v4 code into Create Swap form.",
+        ? "Loaded Bitcoin offer — paste the seller's swap file below to begin."
+        : "Loaded Bitcoin invitation into the swap form below.",
     );
     setLog("ok", payload);
     ui.open = true;
@@ -2147,6 +2750,7 @@
       loading: ui.loading,
       busy: ui.busy,
       loadedOnce: ui.loadedOnce,
+      activeTab: ui.activeTab,
       capabilities: ui.capabilities,
       swaps: ui.swaps,
       selectedSwapId: ui.selectedSwapId,

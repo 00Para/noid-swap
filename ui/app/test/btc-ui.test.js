@@ -1865,3 +1865,117 @@ test("v0.6.0 programPayload emits sanitized btc_swaps summaries with zero secret
   assert.ok(!serialized.includes(WIF_CANARY), "must never leak secrets");
   assert.ok(!serialized.includes("SUPER_SECRET"), "must never leak sealed secrets");
 });
+
+test("v0.6.1 consumer BTC UI: single-focus tabs, auto-ID/auto-keygen/auto-locktime, stepper, inline SVG QR, collapsed Advanced folds, and settings prefill", async (t) => {
+  const tmpDir = makeTempDir(t, "noid-btc-consumer-ui-");
+  const alicePath = path.join(tmpDir, "alice-auto.btc.json");
+  fs.writeFileSync(alicePath, JSON.stringify(makeBtcSwapJson({ role: "alice", profile: "btc-mainnet", phase: "created" })), "utf8");
+  const aliceSwap = btcOps.readBtcSwapPublic(alicePath);
+
+  const calls = [];
+  const capPayload = {
+    ...btcOps.getCapabilities(null, { passphrase: PASSPHRASE }),
+    btcDirConfigured: true,
+    walletConfigured: false,
+    swaps: [],
+    count: 0,
+  };
+
+  const realQr = require("../lib/qr");
+  const qrRendered = [];
+  const page = await loadPage({
+    hash: "#token=btc-v061-tok",
+    patch: (sandbox) => {
+      sandbox.No1dQr = {
+        renderSvgElement: (val, opts) => {
+          qrRendered.push(val);
+          assert.ok(realQr.encodeMatrix(String(val)).size >= 21);
+          const svg = sandbox.document.createElement("svg");
+          svg.setAttribute("class", "qr-svg");
+          svg.setAttribute("role", "img");
+          if (opts && opts.ariaLabel) svg.setAttribute("aria-label", opts.ariaLabel);
+          svg.setAttribute("data-qr-value", val);
+          return svg;
+        },
+      };
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/settings": () => ({
+        status: 200,
+        body: { ok: true, settings: { v: 1, noid_rpc: "http://127.0.0.1:18443", noid_payout: ALICE_NOID } },
+      }),
+      "GET /api/btc/state": () => ({ status: 200, body: capPayload }),
+      "POST /api/btc/keygen": (_u, body) => {
+        calls.push(["keygen", body]);
+        return {
+          status: 200,
+          body: { ok: true, network: "mainnet", address: "bc1qtestmainnetaddr000000000000000000000", pubkey: PUB_ALICE, keyFile: body.name },
+        };
+      },
+      "POST /api/btc/tip": (_u, body) => {
+        calls.push(["tip", body]);
+        return { status: 200, body: { ok: true, tip: { tipHeight: 900000, dualVerified: true } } };
+      },
+      "POST /api/btc/swaps/create": (_u, body) => {
+        calls.push(["create", body]);
+        capPayload.swaps = [aliceSwap];
+        capPayload.count = 1;
+        return { status: 200, body: { ok: true, swap: aliceSwap, bundleFile: `${body.id}.bundle.json`, bundleJson: "{\"v\":1}" } };
+      },
+    }),
+  });
+
+  // Open panel when 0 swaps exist -> defaults cleanly to "New Bitcoin swap" tab & prefills NOID RPC + payout from /api/settings
+  await page.window.NoidBtcPanel.open();
+  await page.flush();
+  assert.equal(page.window.NoidBtcPanel.getState().activeTab, "new");
+  assert.equal(page.byId("btc-panel-new").hidden, false);
+  assert.equal(page.byId("btc-panel-swaps").hidden, true);
+  assert.equal(page.byId("btc-panel-settings").hidden, true);
+  assert.equal(page.byId("btc-create-alice-noid").value, ALICE_NOID, "must prefill NOID address from /api/settings");
+  assert.equal(page.byId("btc-noid-rpc").value, "http://127.0.0.1:18443", "must prefill NOID RPC from /api/settings");
+  assert.equal(Boolean(page.byId("btc-create-advanced-fold").open), false, "Advanced create fold must start collapsed");
+  assert.equal(Boolean(page.byId("btc-invite-share-fold").open), false, "Share invite fold must start collapsed");
+
+  // Fill ONLY plain-English fields (leave swap ID, own pubkey, and locktime completely blank!)
+  page.byId("btc-create-noid-amt").value = "10";
+  await page.byId("btc-create-noid-amt").fire("input");
+  page.byId("btc-create-btc-amt").value = "0.001";
+  await page.byId("btc-create-btc-amt").fire("input");
+  page.byId("btc-create-bob-noid").value = BOB_NOID;
+  await page.byId("btc-create-bob-noid").fire("input");
+  page.byId("btc-create-bob-pubkey").value = PUB_BOB;
+  await page.byId("btc-create-bob-pubkey").fire("input");
+
+  await page.byId("btc-create-submit").click();
+  await page.flush();
+
+  const kgCall = calls.find((c) => c[0] === "keygen");
+  const tipCall = calls.find((c) => c[0] === "tip");
+  const createCall = calls.find((c) => c[0] === "create");
+  assert.ok(kgCall, "must auto-generate Bitcoin swap key when own pubkey is blank");
+  assert.ok(tipCall, "must auto-fetch Bitcoin tip when locktime is blank");
+  assert.ok(createCall, "must submit swap creation after auto-setup");
+  assert.match(createCall[1].id, /^btc-\d{6}-[0-9a-f]{4}$/, "must auto-generate valid swap ID");
+  assert.equal(createCall[1].aliceBtcPubkey, PUB_ALICE, "must populate auto-generated pubkey");
+  assert.equal(createCall[1].locktime, "900024", "must auto-compute locktime as tipHeight + 24");
+
+  // After create, panel switches automatically to Active swaps with stepper, inline QR, and collapsed Advanced fold
+  assert.equal(page.window.NoidBtcPanel.getState().activeTab, "swaps");
+  assert.equal(page.byId("btc-panel-swaps").hidden, false);
+  assert.equal(page.byId("btc-panel-new").hidden, true);
+  assert.ok(page.byId("btc-stepper-wrap"), "active swap must render 4-step visual stepper");
+  assert.ok(page.byId("btc-step-progress"), "active swap must render <progress> bar");
+  assert.ok(page.byId("btc-qr-p2wsh"), "active swap must render inline SVG QR control for Bitcoin lock address");
+  assert.ok(page.byId("btc-qr-noid-root"), "Alice swap must render inline SVG QR control for Parano1d deposit address");
+  assert.equal(Boolean(page.byId("btc-advanced-fold").open), false, "Advanced tools & raw log fold must start collapsed");
+  assert.ok(page.byId("btc-consumer-refresh-btn"), "active swap must render single Refresh progress button");
+
+  // Tab navigation works cleanly
+  await page.byId("btc-tab-settings").click();
+  assert.equal(page.byId("btc-panel-settings").hidden, false);
+  assert.equal(page.byId("btc-panel-swaps").hidden, true);
+  await page.byId("btc-tab-swaps").click();
+  assert.equal(page.byId("btc-panel-swaps").hidden, false);
+});
