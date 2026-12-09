@@ -378,13 +378,93 @@ pub fn verify_successor_log_intact(vault_path: &Path) -> Result<(), String> {
         appended to or ignored: inspect the file beside the vault, restore it from a backup (or, if it is only a torn last line you have \
         confirmed is not a transaction that landed, repair it by hand and keep a copy), then retry";
     let path = successor_log_path(vault_path);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("stat {}: {e}", path.display())),
+
+    #[cfg(unix)]
+    let fallback_lmeta = if UNIX_O_NOFOLLOW == 0 {
+        let lmeta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("stat {}: {e}", path.display())),
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(format!("{}: refusing a symlink or non-regular successor log", path.display()));
+        }
+        Some(lmeta)
+    } else {
+        None
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+
+    #[cfg(not(unix))]
+    {
+        let lmeta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("stat {}: {e}", path.display())),
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(format!("{}: refusing a symlink or non-regular successor log", path.display()));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+            {
+                return Err(format!("{}: refusing a symlink or non-regular successor log", path.display()));
+            }
+            return Err(format!("open {}: {e}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!("{}: refusing a symlink or non-regular successor log", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if let Some(lmeta) = fallback_lmeta {
+            if meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
+                return Err(format!(
+                    "{}: successor log changed concurrently while opening (refusing TOCTOU race)",
+                    path.display()
+                ));
+            }
+        }
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "{}: refusing hardlinked successor log (nlink={}, expected 1)",
+                path.display(),
+                meta.nlink()
+            ));
+        }
+        let euid = current_euid();
+        if meta.uid() != euid {
+            return Err(format!(
+                "{}: successor log owner uid {} does not match current euid {euid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{}: successor log permissions {:04o} are too permissive (expected 0600; no group/other access)",
+                path.display(),
+                mode
+            ));
+        }
     }
     if meta.len() > MAX_SUCCESSOR_LOG_BYTES {
         return Err(format!(
@@ -393,7 +473,17 @@ pub fn verify_successor_log_intact(vault_path: &Path) -> Result<(), String> {
             meta.len()
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    let cap = MAX_SUCCESSOR_LOG_BYTES.saturating_add(1);
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_SUCCESSOR_LOG_BYTES {
+        return Err(format!(
+            "successor log {} exceeds the {MAX_SUCCESSOR_LOG_BYTES} byte limit; archive it beside the vault and retry",
+            path.display()
+        ));
+    }
     if bytes.is_empty() {
         return Ok(());
     }

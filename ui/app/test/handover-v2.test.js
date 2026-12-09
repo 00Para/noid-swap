@@ -3602,3 +3602,32 @@ test("24. [M-1, M-5, LOW-1, LOW-2, LOW-3, LOW-6] Bundle fields, secret-key guard
   assert.match(noteSrc, /function getPublicKey[\s\S]*finally\s*\{\s*sk\.fill\(0\);/);
   assert.match(noteSrc, /function finalizeEvent[\s\S]*finally\s*\{\s*sk\.fill\(0\);/);
 });
+
+
+test("25. [Track 3B Audit LOW-3] isProductionNetwork derives strictly from CHAIN_SPECS[chain].networks[network].isMainnet across all 8 chains & 18 networks", () => {
+  const ob = require("../lib/orderbook");
+  for (const [chain, chainSpec] of Object.entries(ob.CHAIN_SPECS)) {
+    for (const [network, netSpec] of Object.entries(chainSpec.networks)) {
+      assert.equal(typeof netSpec.isMainnet, "boolean", `${chain}/${network} must expose boolean isMainnet`);
+      assert.equal(
+        HV2.isProductionNetwork(chain, network),
+        netSpec.isMainnet,
+        `isProductionNetwork(${chain}, ${network}) must match CHAIN_SPECS.isMainnet`,
+      );
+    }
+  }
+  assert.equal(HV2.isProductionNetwork("eth", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("base", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("optimism", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("arbitrum", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("polygon", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("bsc", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("sol", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("btc", "mainnet"), true);
+  assert.equal(HV2.isProductionNetwork("eth", "sepolia"), false);
+  assert.equal(HV2.isProductionNetwork("sol", "devnet"), false);
+  assert.equal(HV2.isProductionNetwork("btc", "signet"), false);
+  assert.equal(HV2.isProductionNetwork("unknown", "mainnet"), false);
+  assert.equal(HV2.isProductionNetwork("__proto__", "mainnet"), false);
+  assert.equal(HV2.isProductionNetwork("eth", "constructor"), false);
+});

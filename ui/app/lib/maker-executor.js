@@ -872,6 +872,9 @@ function createCliAdapters(opts = {}) {
   const adapters = {
     // N-7: the executor treats a fund-htlc answer without a `submit.verdict` as "not sent" only for the real CLI adapters.
     realCli: true,
+    // Fail-closed chain execution scope for real CLI adapters: only Ethereum (`eth`) has complete,
+    // chaos-tested CLI execution adapters (`sol` and `btc` are refused before quote publication or take acceptance).
+    supportedChains: Object.freeze(["eth"]),
 
     async mmVaultSync({ vaultPath = vaultPathDefault, dryRun } = {}) {
       const vp = requireNonEmptyStr(vaultPath, "vaultPath");
@@ -2134,6 +2137,11 @@ class MakerExecutor extends EventEmitter {
     this.addresses = isPlainObject(opts.addresses) ? { ...opts.addresses } : {};
     this.relay = opts.relay || null;
     this.adapters = opts.adapters || {};
+    this.supportedChains = Array.isArray(this.adapters && this.adapters.supportedChains)
+      ? new Set(this.adapters.supportedChains)
+      : this.adapters && this.adapters.realCli === true
+        ? new Set(["eth"])
+        : null;
     this.ethVerify = typeof opts.ethVerify === "function" ? opts.ethVerify : null;
 
     // TakerGuard & BuyCapTracker config.
@@ -3323,9 +3331,14 @@ class MakerExecutor extends EventEmitter {
       const entry = this.state.quoteMap[qid];
       if (entry.status !== "open") continue;
       const presetBlocked = this.preset === "miner-auto-sell" && entry.side !== "sell-noid";
-      if (!snapshotIds.has(qid) || entry.expires_at <= ts || presetBlocked) {
+      const chainUnsupported = Boolean(this.supportedChains && !this.supportedChains.has(entry.chain));
+      if (!snapshotIds.has(qid) || entry.expires_at <= ts || presetBlocked || chainUnsupported) {
         try {
-          const w = await this._withdrawQuote(qid, ts, presetBlocked ? "preset_disallowed" : "superseded");
+          const w = await this._withdrawQuote(
+            qid,
+            ts,
+            chainUnsupported ? "unsupported_chain" : presetBlocked ? "preset_disallowed" : "superseded",
+          );
           if (w) withdrawn.push(w);
         } catch (e) {
           this.emit("withdraw-error", { quote_id: qid, reason: e ? e.message : "withdraw failed" });
@@ -3342,6 +3355,11 @@ class MakerExecutor extends EventEmitter {
     for (const q of doc.quotes) {
       if (this.preset === "miner-auto-sell" && q.side !== "sell-noid") {
         skipped.push({ quote_id: q.quote_id, reason: "preset_miner_auto_sell" });
+        continue;
+      }
+
+      if (this.supportedChains && !this.supportedChains.has(q.chain)) {
+        skipped.push({ quote_id: q.quote_id, reason: "UNSUPPORTED_EXECUTOR_CHAIN" });
         continue;
       }
 
@@ -3779,6 +3797,10 @@ class MakerExecutor extends EventEmitter {
         ...(entry.btc_pubkey ? { btc_pubkey: entry.btc_pubkey } : {}),
         ...(entry.btc_address ? { btc_address: entry.btc_address } : {}),
       };
+
+      if (this.supportedChains && !this.supportedChains.has(entry.chain)) {
+        return { kind: "decline", reason: "closed", quoteId };
+      }
 
       const gate = HV2.validateProductionGate(orderObj, {
         allowProduction: this.allowProduction,

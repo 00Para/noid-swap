@@ -5113,6 +5113,10 @@ function createServerSolAutopilot({ solDeps, solOpsInst, program = null, now, in
         solRpc2: solN.rpc2,
         noidRpc: noidN.rpc,
         noidRpc2: noidN.rpc2,
+        remoteNoid: Boolean(
+          custom.remoteNoid === true ||
+            (typeof noidN.rpc === "string" && NR.isRemoteNoidUrl(noidN.rpc))
+        ),
       };
     }
     if (!swap || typeof swap !== "object") return null;

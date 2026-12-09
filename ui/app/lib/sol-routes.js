@@ -1142,7 +1142,27 @@ function createSolRoutes(opts = {}) {
           allowPlainHttp !== undefined;
 
         const progRemote = resolveProgramRemoteNoid();
-        const isRemoteArm = Boolean(progRemote) || (typeof noidRpc === "string" && NR.isRemoteNoidUrl(noidRpc));
+        let cachedRemote = false;
+        if (!progRemote && !(typeof noidRpc === "string" && NR.isRemoteNoidUrl(noidRpc)) && typeof opts.solAutopilot.status === "function") {
+          try {
+            const preStatus = opts.solAutopilot.status(id);
+            if (
+              preStatus &&
+              typeof preStatus === "object" &&
+              (preStatus.remote_noid === true ||
+                (Array.isArray(preStatus.statements_required) &&
+                  preStatus.statements_required.some((s) => s && s.id === "remote_noid_nodes")))
+            ) {
+              cachedRemote = true;
+            }
+          } catch {
+            /* let ops.getSwap / solAutopilot.arm report missing/invalid swap errors */
+          }
+        }
+        const isRemoteArm =
+          Boolean(progRemote) ||
+          (typeof noidRpc === "string" && NR.isRemoteNoidUrl(noidRpc)) ||
+          cachedRemote;
 
         if (hasAnyRpcHint || isRemoteArm) {
           const swap = ops.getSwap(id);

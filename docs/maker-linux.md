@@ -13,6 +13,7 @@ Runs the 24/7 self-custodial maker on a VPS: `maker-executor-cli.js` (the execut
 > [!IMPORTANT]
 > Everything here is **dry-run until `--live` is on the command line**. `allowSimulatedQuotesInLive` is not configurable, and
 > `--live` refuses to start without both outflow caps and a Nostr key. Do not skip the stages below.
+> Real-CLI `MakerExecutor` execution is currently fail-closed gated to Ethereum (`eth`: ETH, USDT, USDC) — `sol` and `btc` quotes are skipped (`UNSUPPORTED_EXECUTOR_CHAIN`) and takes declined (`closed`) until their CLI adapters are completed and chaos-tested.
 
 ## 1. Install on the VPS (systemd route)
 
@@ -87,6 +88,7 @@ It starts with **simulated** quotes, which the executor accepts only in dry-run.
 in `quoter.env`, at the same time as the executor's `--live`. `maker run` exits **0** on purpose when the kill-switch file appears or after
 `max_consecutive_errors`, after writing a halted snapshot, so `Restart=on-failure` does not bring it back: look at why, then `systemctl start` it.
 The unit's `ExecStart` is derived from `swap-cli maker --help`; it is validated here only statically.
+Note that `no1d-maker-quotes.service` passes `--price-url`, `--noid-rpc`, and `--eth-rpc` in `swap-cli maker run` `argv`. If any of those URLs embed API keys or provider tokens, run on a dedicated single-tenant VPS or mount `/proc` with `hidepid=2` so other local users cannot inspect `/proc/<pid>/cmdline`.
 
 ## 3. Stage 1: dry-run check
 

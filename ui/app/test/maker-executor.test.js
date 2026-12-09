@@ -4693,3 +4693,152 @@ test("deriveEthLockApproval: a tick shaped exactly like swap-cli's (ERC-20 swap 
   assert.throws(() => deriveEthLockApproval(mk({ ...base, lock_kind: "sha256", asset: "usdt", token })), /needs lock_kind poseidon/);
   assert.throws(() => deriveEthLockApproval(mk({ ...base, lock_kind: "poseidon_erc20" })), /usdt or usdc/);
 });
+
+
+// ------------------------------------------------------------------ Track 3B Audit Regression: CRITICAL-1 + HIGH-1
+
+test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedChains=['eth']) skips sol/btc quotes in syncQuotes and declines sol/btc takes in handleGiftwrap even with allowProduction=true", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    let clock = BASE_NOW;
+    let fundHtlcCalls = 0;
+
+    // 1. Verify createCliAdapters exposes supportedChains: ["eth"] (frozen) and realCli: true
+    const realCliAdapters = createCliAdapters({
+      live: false,
+      swapCliBin: "/bin/false",
+      ethLiveScript: "/bin/false",
+      noidRpc: "http://127.0.0.1:9601",
+      ethRpc: "http://127.0.0.1:8545",
+      singleNodeOk: true,
+    });
+    assert.equal(realCliAdapters.realCli, true);
+    assert.deepEqual(realCliAdapters.supportedChains, ["eth"]);
+    assert.equal(Object.isFrozen(realCliAdapters.supportedChains), true);
+
+    const solAddr = makeSolKeypair("audit-sol-main").address;
+    const btcPub = "02" + "11".repeat(32);
+
+    const solMainQuote = makeQuoteItem({
+      quote_id: "sol-sol-sell-t0-audit00001",
+      side: "sell-noid",
+      chain: "sol",
+      network: "mainnet",
+      asset: "SOL",
+      contract_version: 2,
+      noid_micro: "1000000",
+      quote_units: "100000000",
+      maker_noid: MAKER_NOID,
+      maker_quote_addr: solAddr,
+    });
+    const btcMainQuote = makeQuoteItem({
+      quote_id: "btc-btc-sell-t0-audit00001",
+      side: "sell-noid",
+      chain: "btc",
+      network: "mainnet",
+      asset: "BTC",
+      contract_version: 2,
+      noid_micro: "1000000",
+      quote_units: "100000",
+      maker_noid: MAKER_NOID,
+      maker_quote_addr: btcPub,
+      btc_pubkey: btcPub,
+    });
+
+    const spyAdapters = {
+      ...makeLiveAdapters(),
+      realCli: true,
+      supportedChains: Object.freeze(["eth"]),
+      async fundHtlc() {
+        fundHtlcCalls += 1;
+        throw new Error("fundHtlc must NEVER be called for unsupported sol/btc chains");
+      },
+    };
+
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      allowProduction: true,
+      addresses: {
+        makerNoid: MAKER_NOID,
+        quoteAddresses: { eth: MAKER_ETH.address, sol: solAddr, btc: btcPub },
+      },
+      limits: DEFAULT_LIVE_LIMITS,
+      readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [solMainQuote, btcMainQuote] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      adapters: spyAdapters,
+    });
+
+    assert.deepEqual([...exec.supportedChains], ["eth"]);
+
+    await exec.start(clock);
+
+    // 2. syncQuotes MUST skip both sol/mainnet and btc/mainnet with UNSUPPORTED_EXECUTOR_CHAIN and publish ZERO Nostr events!
+    const pollRes = await exec.pollQuotes(clock);
+    assert.equal(pollRes.published.length, 0, "must publish zero sol/btc quotes");
+    assert.equal(relay.all.length, 0, "zero Nostr events published");
+    assert.deepEqual(
+      pollRes.skipped.map((s) => [s.quote_id, s.reason]),
+      [
+        ["sol-sol-sell-t0-audit00001", "UNSUPPORTED_EXECUTOR_CHAIN"],
+        ["btc-btc-sell-t0-audit00001", "UNSUPPORTED_EXECUTOR_CHAIN"],
+      ],
+    );
+
+    // 3. Even if a stale/injected open sol/mainnet or btc/mainnet quote exists in quoteMap,
+    //    handleGiftwrap MUST decline ("closed") with zero active swaps created and zero fundHtlc calls!
+    for (const [chain, network, asset, addr] of [
+      ["sol", "mainnet", "SOL", solAddr],
+      ["btc", "mainnet", "BTC", btcPub],
+    ]) {
+      const injectedD = ob.newOrderId();
+      const qid = `${chain}-${asset.toLowerCase()}-sell-t0-injected01`;
+      exec.state.quoteMap[qid] = {
+        d: injectedD,
+        side: "sell-noid",
+        chain,
+        network,
+        asset,
+        contract_version: 2,
+        noid_micro: "1000000",
+        quote_units: "100000",
+        maker_noid: MAKER_NOID,
+        maker_quote_addr: addr,
+        expires_at: clock + 3600,
+        created_at: clock,
+        last_created_at: clock,
+        event_ids: [],
+        status: "open",
+      };
+      const takerSk = N.generateSecretKey();
+      const { wrap } = makeSignedTakeWrap({
+        takerSk,
+        makerPub: exec.makerPub,
+        orderD: injectedD,
+        chain,
+        network,
+        asset,
+        fillNoidMicro: "1000000",
+        quoteUnits: "100000",
+        now: clock + 5,
+      });
+      const res = await exec.handleGiftwrap(wrap, clock + 5);
+      assert.equal(res.declined, "closed", `${chain}/${network} take must be declined fail-closed`);
+    }
+
+    assert.equal(Object.keys(exec.state.activeSwaps).length, 0, "zero active swaps created for sol/btc");
+    assert.equal(fundHtlcCalls, 0, "zero fundHtlc calls for sol/btc");
+
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});

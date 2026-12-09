@@ -30,9 +30,11 @@
  *   - Short commitment window (`valid_until_ts`, default 120s, max 300s) enforced on both
  *     `tick(at)` and incoming pre-check messages.
  *   - Fail-closed production gate: mainnet requires `allowProduction: true` AND pinned
- *     contract/program match (`SOL_PINNED_PROGRAMS.mainnet === null` => refused on sol/mainnet;
- *     `BTC_MAINNET_ENABLED === false` => refused on btc/mainnet; `buy-noid` production makers
- *     require explicit T21 single-swap + daily rolling caps).
+ *     contract/program match (`sol/mainnet` is pinned via `SOL_PINNED_PROGRAMS.mainnet` and
+ *     `btc/mainnet` is enabled via `BTC_MAINNET_ENABLED` in v0.6.1 at the protocol level,
+ *     while `MakerExecutor` real-CLI currently gates execution to `eth` until SOL/BTC CLI
+ *     adapters are completed & chaos-tested; `buy-noid` production makers require explicit
+ *     T21 single-swap + daily rolling caps).
  *   - Amendment F: stopping the board NEVER ends a swap or disables watching/recovery/sweeps
  *     (`endsSwap: false, keepWatching: true, keepRecovery: true`).
  */
@@ -543,7 +545,17 @@ function safeSessionDir(baseDir, swapId) {
 // ------------------------------------------------------------------ Production & Pin Safety Gate
 
 function isProductionNetwork(chain, network) {
-  return network === "mainnet" && (chain === "eth" || chain === "sol" || chain === "btc");
+  return Boolean(
+    CHAIN_SPECS &&
+    typeof chain === "string" &&
+    typeof network === "string" &&
+    Object.prototype.hasOwnProperty.call(CHAIN_SPECS, chain) &&
+    CHAIN_SPECS[chain] &&
+    CHAIN_SPECS[chain].networks &&
+    Object.prototype.hasOwnProperty.call(CHAIN_SPECS[chain].networks, network) &&
+    CHAIN_SPECS[chain].networks[network] &&
+    CHAIN_SPECS[chain].networks[network].isMainnet === true,
+  );
 }
 
 function validateProductionGate(order, cfg = {}) {

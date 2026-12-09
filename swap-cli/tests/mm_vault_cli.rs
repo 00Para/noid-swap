@@ -3557,3 +3557,47 @@ fn n5_sync_rereads_the_tip_when_a_block_lands_between_blockcount_and_gettx() {
     );
     assert!(report.tip_height >= incl, "tip re-read: {}", report.tip_height);
 }
+
+
+#[cfg(unix)]
+#[test]
+fn track3b_low1_verify_successor_log_intact_hardens_open_symlink_hardlink_and_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use swap_cli::mm_vault_store::verify_successor_log_intact;
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("low1-vault.json");
+    let log_path = successor_log_path(&vault_path);
+
+    // 1. Missing successor log is allowed.
+    assert!(verify_successor_log_intact(&vault_path).is_ok());
+
+    // 2. Valid owner-only (0600) empty successor log is accepted.
+    std::fs::write(&log_path, b"").unwrap();
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(verify_successor_log_intact(&vault_path).is_ok());
+
+    // 3. Group/world-readable (0640 / 0644) successor log is refused fail-closed.
+    for bad_mode in [0o640, 0o644, 0o660] {
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        let err = verify_successor_log_intact(&vault_path).unwrap_err();
+        assert!(err.contains("too permissive"), "mode {bad_mode:o}: {err}");
+    }
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 4. Hardlinked successor log (nlink == 2) is refused fail-closed.
+    let hardlink_path = dir.path().join("hardlink.jsonl");
+    std::fs::hard_link(&log_path, &hardlink_path).unwrap();
+    let err = verify_successor_log_intact(&vault_path).unwrap_err();
+    assert!(err.contains("hardlinked"), "{err}");
+    std::fs::remove_file(&hardlink_path).unwrap();
+
+    // 5. Symlinked successor log is refused fail-closed (via O_NOFOLLOW).
+    std::fs::remove_file(&log_path).unwrap();
+    let target = dir.path().join("target.jsonl");
+    std::fs::write(&target, b"").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, &log_path).unwrap();
+    let err = verify_successor_log_intact(&vault_path).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+}

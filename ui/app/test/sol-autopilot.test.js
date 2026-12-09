@@ -115,9 +115,9 @@ function defaultRpcCfg(overrides = {}) {
   };
 }
 
-function allStatementsFor(swap) {
+function allStatementsFor(swap, opts) {
   const out = {};
-  for (const s of requiredSolStatements(swap)) out[s.id] = true;
+  for (const s of requiredSolStatements(swap, opts)) out[s.id] = true;
   return out;
 }
 
@@ -822,7 +822,7 @@ test("08. mainnetBlocked: true and unmet mainnet dual-RPC rules refuse ALL spend
 
     ap.arm({
       swapId: "main-bob",
-      statements: allStatementsFor(swap),
+      statements: allStatementsFor(swap, { remoteNoid: true }),
       typedAmount: "0.5 SOL",
     });
 

@@ -1040,7 +1040,14 @@ function createSolAutopilot(opts = {}) {
     if (swap) {
       try {
         const rpcCfg = getRpcConfigFn(swap);
-        if (rpcCfg && typeof rpcCfg === "object" && rpcCfg.remoteNoid === true) return true;
+        if (
+          rpcCfg &&
+          typeof rpcCfg === "object" &&
+          (rpcCfg.remoteNoid === true ||
+            (typeof rpcCfg.noidRpc === "string" && NR.isRemoteNoidUrl(rpcCfg.noidRpc)))
+        ) {
+          return true;
+        }
       } catch {
         /* fail-closed handled elsewhere */
       }

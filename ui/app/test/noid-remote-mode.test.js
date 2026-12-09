@@ -1188,3 +1188,131 @@ test("Track 3B UX polish: sol-autopilot + sol-routes + sol-panel expose and enfo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+
+test("Track 3B Audit [MEDIUM-1 + LOW-4]: sol-autopilot/server/sol-routes enforce remote_noid_nodes & REMOTE_CAPS on implicit remote noidRpc & cached hints, and sol-panel isRemoteNoidUrlUi excludes loopback https", async () => {
+  const solAutopilotMod = require("../lib/sol-autopilot");
+  const solRoutesMod = require("../lib/sol-routes");
+
+  const overCapSolSwap = {
+    id: "sol-cached-hint-over",
+    role: "bob",
+    profile: "sol-mainnet",
+    asset: "sol",
+    phase: "created",
+    isTerminal: false,
+    mainnetBlocked: false,
+    hasSolKey: true,
+    programId: "11111111111111111111111111111111",
+    mint: "11111111111111111111111111111111",
+    hashlock: "cc".repeat(32),
+    contractRoot: "dd".repeat(32),
+    timelock: 1_800_000_000,
+    amountMicronoid: "100000000", // 100 NOID
+    solAmountUnits: "5000000000", // 5.0 SOL (> 1.5 SOL remote cap!)
+    aliceNoid: "pn1qalice",
+    bobNoid: "pn1qbob",
+    aliceReceiver: "11111111111111111111111111111111",
+    bobSender: "11111111111111111111111111111111",
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-sol-m1-"));
+  try {
+    const solDir = path.join(tmpDir, "sol");
+    fs.mkdirSync(solDir, { mode: 0o700 });
+    const liveJsPath = path.join(tmpDir, "live.js");
+    fs.writeFileSync(liveJsPath, "// fake sol live.js for M1 test\n", { mode: 0o600 });
+
+    // 1. Standalone sol-autopilot with getRpcConfig returning a remote noidRpc (WITHOUT remoteNoid: true)
+    //    MUST detect remote mode via NR.isRemoteNoidUrl(rpcCfg.noidRpc)!
+    let rpcHint = { noidRpc: "http://127.0.0.1:9601", noidRpc2: null };
+    const ap = solAutopilotMod.createSolAutopilot({
+      solDir,
+      liveJsPath,
+      readSwap: () => overCapSolSwap,
+      getRpcConfig: () => rpcHint,
+    });
+
+    // Local loopback -> no remote_noid_nodes
+    assert.equal(ap.status("sol-cached-hint-over").statements_required.some((s) => s.id === "remote_noid_nodes"), false);
+    // Switch cached hint to remote public https:// URL (without setting remoteNoid: true)
+    rpcHint = { noidRpc: R1, noidRpc2: R2 };
+    assert.equal(ap.status("sol-cached-hint-over").statements_required.some((s) => s.id === "remote_noid_nodes"), true);
+    assert.throws(
+      () => ap.arm({ swapId: "sol-cached-hint-over", statements: { stay_on: true, no_manual_steps: true }, typedAmount: "5 SOL" }),
+      (e) => e.code === "STATEMENTS_REQUIRED",
+      "standalone sol-autopilot.arm must require remote_noid_nodes when getRpcConfig returns a remote noidRpc",
+    );
+
+    // 2. sol-routes POST /api/sol/swaps/autopilot/arm with local program settings and NO noid_rpc in POST body,
+    //    relying ONLY on cached remote hint visible via opts.solAutopilot.status(id), MUST enforce BOTH
+    //    REMOTE_NOID_ACK_REQUIRED (422) AND REMOTE_CAP_EXCEEDED (400)!
+    const routeHandler = solRoutesMod.createSolRoutes({
+      solDir,
+      solOps: { getSwap: () => overCapSolSwap },
+      solAutopilot: ap,
+      authToken: null,
+      getProgramSettings: () => ({ noid_mode: "local", noid_rpc: "http://127.0.0.1:9601", noid_rpc2: "" }),
+    });
+    const postArm = async (payload) => {
+      let status = 0;
+      let raw = "";
+      const res = {
+        writeHead(code) { status = code; },
+        end(chunk) { if (chunk) raw += String(chunk); },
+      };
+      const req = {
+        method: "POST",
+        url: "/api/sol/swaps/autopilot/arm",
+        headers: { host: "127.0.0.1:3847", origin: "http://127.0.0.1:3847", "content-type": "application/json" },
+      };
+      await routeHandler.handlePost(req, res, "/api/sol/swaps/autopilot/arm", payload);
+      return { status, body: JSON.parse(raw) };
+    };
+
+    const rNoAck = await postArm({
+      id: "sol-cached-hint-over",
+      statements: { stay_on: true, no_manual_steps: true },
+      typed_amount: "5 SOL",
+    });
+    assert.equal(rNoAck.status, 422);
+    assert.equal(rNoAck.body.code, "REMOTE_NOID_ACK_REQUIRED");
+
+    const rOverCap = await postArm({
+      id: "sol-cached-hint-over",
+      statements: { stay_on: true, no_manual_steps: true, remote_noid_nodes: true },
+      typed_amount: "5 SOL",
+    });
+    assert.equal(rOverCap.status, 400);
+    assert.equal(rOverCap.body.code, "REMOTE_CAP_EXCEEDED");
+
+    // 3. server.js custom getRpcConfig branch attaches remoteNoid: true for remote noidRpc
+    const serverSrc = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
+    assert.match(serverSrc, /custom\.remoteNoid === true \|\|\s*\(typeof noidN\.rpc === "string" && NR\.isRemoteNoidUrl\(noidN\.rpc\)\)/);
+
+    // 4. [LOW-4] sol-panel.js isRemoteNoidUrlUi aligns with noidremote.js:115 (never classifies loopback https as remote)
+    const solPanelSrc = fs.readFileSync(path.join(__dirname, "../sol-panel.js"), "utf8");
+    const mFn = solPanelSrc.match(/function isRemoteNoidUrlUi\(raw\)\s*\{[\s\S]*?\n  \}/);
+    assert.ok(mFn, "isRemoteNoidUrlUi must exist in sol-panel.js");
+    const isRemoteNoidUrlUi = new Function(`${mFn[0]}; return isRemoteNoidUrlUi;`)();
+    for (const localUrl of [
+      "https://127.0.0.1:9601",
+      "https://[::1]:9601",
+      "https://localhost:9601",
+      "https://sub.localhost:9601",
+      "http://127.0.0.1:9601",
+      "http://example.com:9601",
+      "",
+      "not-a-url",
+    ]) {
+      assert.equal(isRemoteNoidUrlUi(localUrl), false, `must not classify ${localUrl} as remote`);
+      assert.equal(isRemoteNoidUrlUi(localUrl), NR.isRemoteNoidUrl(localUrl), `parity with NR.isRemoteNoidUrl(${localUrl})`);
+    }
+    for (const remoteUrl of [R1, R2, "https://node-a.example.com:9601/rpc"]) {
+      assert.equal(isRemoteNoidUrlUi(remoteUrl), true, `must classify ${remoteUrl} as remote`);
+      assert.equal(isRemoteNoidUrlUi(remoteUrl), NR.isRemoteNoidUrl(remoteUrl), `parity with NR.isRemoteNoidUrl(${remoteUrl})`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

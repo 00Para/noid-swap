@@ -1162,15 +1162,13 @@
   }
 
   function isRemoteNoidUrlUi(raw) {
-    if (typeof raw !== "string" || !raw.trim()) return false;
+    if (typeof raw !== "string" || !/^https:\/\//i.test(raw.trim())) return false;
     try {
       const u = new URL(raw.trim());
-      if (u.protocol === "https:") return true;
-      if (u.protocol === "http:") {
-        const h = (u.hostname || "").toLowerCase();
-        return h !== "127.0.0.1" && h !== "localhost" && h !== "::1" && h !== "[::1]";
-      }
-      return false;
+      if (u.protocol !== "https:") return false;
+      const h = (u.hostname || "").toLowerCase().replace(/\.$/, "");
+      if (!h) return false;
+      return !(h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost"));
     } catch {
       return false;
     }
