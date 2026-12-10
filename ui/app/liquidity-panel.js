@@ -24,6 +24,7 @@
     unavailable: null,
     notice: null,
     form: { network: "sepolia", assets: ["ETH"], budgetNoid: "", perSwapCapNoid: "", spreadPct: "0.75", coldRecoveryAddress: "", priceUrl: "" },
+    fundAmount: "",
     formLoaded: false,
     check: null, // { ok, hash, errors }
   };
@@ -151,6 +152,7 @@
       return null;
     } finally {
       ui.busy = false;
+      ui.addresses = null; // a check, a confirmation or a deposit can change them
       await refresh({ full: true });
     }
   }
@@ -185,7 +187,8 @@
   }
 
   const status = () => ui.status || {};
-  const hash = () => status().configHash || null;
+  // clear-halt and mark-handled bind to the CONFIRMED settings (also while the engine only watches active swaps after a restart)
+  const hash = () => status().liveHash || null;
 
   // ------------------------------------------------------------------------------------------------ rendering
 
@@ -265,13 +268,51 @@
   function fundingCard() {
     const a = ui.addresses || {};
     const d = status().draft;
+    const canFund = !!a.vaultRoot && !a.vaultFunded && !!a.hotWallet;
     return el(
       "section",
       { class: "lp-card", "aria-labelledby": "lp-h-fund" },
       el("h3", { id: "lp-h-fund", text: "Funding" }),
-      addressRow("NOID hot wallet (fund the mm_vault from here)", a.hotWallet, "The engine sells NOID from the on-chain mm_vault this wallet controls."),
-      addressRow("Ethereum hot address (gas for claims and refunds)", a.ethHotWallet, "Keep a little ETH here for Ethereum fees."),
-      addressRow("Cold recovery address", d ? d.coldRecoveryAddress : null, "Anything stuck in the vault can only be swept back here."),
+      el(
+        "ol",
+        { class: "lp-steps" },
+        el("li", { text: "Send the NOID you want to sell to the hot wallet below." }),
+        el("li", { text: "Move it into the liquidity vault with “Fund the vault…”: the vault, not the hot wallet, is what pays takers, at most the budget per period." }),
+        el("li", { text: "Keep a little ETH on the Ethereum hot address for claim and refund fees." }),
+      ),
+      addressRow("NOID hot wallet", a.hotWallet, a.hotWallet ? "Step 1: send NOID here." : "Made by the first settings check."),
+      addressRow("Liquidity vault (on chain)", a.vaultRoot, a.vaultRoot ? (a.vaultFunded ? "Funded: the vault has moved past its first deposit." : "Made by the first Go live. Do not send here directly: use “Fund the vault…”.") : "Made by the first Go live."),
+      canFund
+        ? el(
+            "div",
+            { class: "lp-row" },
+            el(
+              "label",
+              { class: "lp-field", for: "lp-fund-amount" },
+              el("span", { text: "NOID to move into the vault" }),
+              el("input", {
+                id: "lp-fund-amount",
+                type: "text",
+                inputmode: "decimal",
+                autocomplete: "off",
+                value: ui.fundAmount,
+                placeholder: d ? d.budgetNoid : "250",
+                oninput: (e) => {
+                  ui.fundAmount = e.target.value;
+                },
+              }),
+            ),
+            el("button", {
+              type: "button",
+              class: "btn",
+              disabled: ui.busy ? true : null,
+              onclick: () => act(() => api("POST", "/api/maker/fund-vault", { amountNoid: String(ui.fundAmount).trim() }), "The vault deposit was sent. It counts once the Parano1d nodes see it."),
+              text: "Fund the vault…",
+            }),
+          )
+        : null,
+      addressRow("Ethereum hot address (fees)", a.ethHotWallet, "Step 3: a little ETH for Ethereum fees."),
+      addressRow("Cold recovery address", d ? d.coldRecoveryAddress : null, "Anything left in the vault can only be swept back here."),
       el("p", { class: "lp-note", text: status().budgetNote || "" }),
     );
   }
@@ -478,8 +519,7 @@
     if (!full && regions && !ui.unavailable && rootEl.contains(regions.live)) {
       fill(regions.live, [statusLine(), banners(), controlsCard(), swapsCard()]);
       fill(regions.actions, settingsActions());
-      fill(regions.funding, fundingCard());
-      return;
+      return; // the funding card changes only after an action (a full redraw)
     }
     const head = el(
       "header",

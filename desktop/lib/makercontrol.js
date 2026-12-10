@@ -131,6 +131,11 @@ function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
+/** The settings fingerprint the confirmation binds: the config bytes AND the price feed the producer reads (it is not in the config). */
+function bindHash(configBytes, priceUrl) {
+  return crypto.createHash("sha256").update(configBytes).update("\0price_url=").update(String(priceUrl || "")).digest("hex");
+}
+
 /**
  * deps: {
  *   dataDir, tools (program.tools), vault (makerSecrets), dialog ({ confirm({ title, message, detail, confirmLabel }) -> boolean }),
@@ -169,6 +174,19 @@ function createMakerControl(depsIn) {
   let intentionalStop = false;
   let restarts = 0;
   let hostExitWaiters = [];
+
+  // after a restart the form shows the confirmed settings (public fields only); they must be checked again before anything goes live
+  try {
+    if (fs.existsSync(paths.ui)) {
+      const pub = JSON.parse(fs.readFileSync(paths.ui, "utf8"));
+      if (pub && Object.prototype.hasOwnProperty.call(P1_NETWORKS, pub.network)) {
+        liveDraft = pub;
+        draft = { ...pub };
+      }
+    }
+  } catch {
+    /* a damaged file: an empty form */
+  }
 
   const ensureDirs = () => {
     for (const d of [paths.root, paths.state, paths.vault, paths.quotes, paths.sessions]) {
@@ -309,11 +327,7 @@ function createMakerControl(depsIn) {
         ],
         {},
       );
-      try {
-        fs.rmSync(paths.draftRustState, { force: true }); // init's scratch state: the live engine keeps its own
-      } catch {
-        /* nothing to remove */
-      }
+      // init's fresh state stays beside the draft: the first promotion makes it the live engine's, which is never overwritten after
       draft = d;
       if (!init || init.code !== 0) {
         configHash = null;
@@ -347,7 +361,7 @@ function createMakerControl(depsIn) {
         holdIfEdited();
         return { ok: false, errors: checkErrors };
       }
-      configHash = sha256Hex(bytes);
+      configHash = bindHash(bytes, d.priceUrl);
       checkErrors = [];
       holdIfEdited();
       return { ok: true, hash: configHash, ethAddress: ethAddress(), hotAddress: hot };
@@ -364,9 +378,19 @@ function createMakerControl(depsIn) {
   const configStillArmed = () => {
     if (!armedHash) return false;
     try {
-      return sha256Hex(fs.readFileSync(paths.config)) === armedHash;
+      return !!liveDraft && bindHash(fs.readFileSync(paths.config), liveDraft.priceUrl) === armedHash;
     } catch {
       return false;
+    }
+  };
+
+  /** The fingerprint of the confirmed (live) settings, armed or not: clear-halt and mark-handled bind to it, also after a relaunch. */
+  const liveHash = () => {
+    if (!liveDraft) return null;
+    try {
+      return bindHash(fs.readFileSync(paths.config), liveDraft.priceUrl);
+    } catch {
+      return null;
     }
   };
 
@@ -416,12 +440,7 @@ function createMakerControl(depsIn) {
     const noid = deps.noid();
     const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(liveDraft ? liveDraft.network : null) : null) || {};
     const relays = typeof deps.relays === "function" ? deps.relays() : [];
-    const child = deps.spawn(deps.execPath, [deps.hostScript], {
-      env: minimalEnv(platform, { ELECTRON_RUN_AS_NODE: "1" }),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    host = { child, startedAt: now() };
+    // the secrets first: a locked vault throws here, before any child exists
     const sec = deps.vault.makerSecrets();
     let line = null;
     try {
@@ -429,6 +448,7 @@ function createMakerControl(depsIn) {
         {
           makerDir: paths.root,
           live: true,
+          recoveryOnly,
           remoteNoid: noid.remote === true,
           relays,
           vaultPath: paths.mmVault,
@@ -442,10 +462,20 @@ function createMakerControl(depsIn) {
         },
         sec,
       );
-      child.stdin.write(line);
     } finally {
       makerkeys.zeroSecrets(sec);
-      if (line) line.fill(0);
+    }
+    let child;
+    try {
+      child = deps.spawn(deps.execPath, [deps.hostScript], {
+        env: minimalEnv(platform, { ELECTRON_RUN_AS_NODE: "1" }),
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      host = { child, startedAt: now() };
+      child.stdin.write(line);
+    } finally {
+      line.fill(0);
     }
     let buf = "";
     child.stdout.on("data", (c) => {
@@ -530,6 +560,8 @@ function createMakerControl(depsIn) {
     if (noid.secondary) args.push("--noid-rpc-2", noid.secondary);
     if (eth.primary) args.push("--eth-rpc", eth.primary);
     if (eth.secondary) args.push("--eth-rpc-2", eth.secondary);
+    // swap-cli's own TCP transport speaks plain http to loopback nodes only: any https address (feed, nodes) goes through curl
+    if ([liveDraft && liveDraft.priceUrl, noid.primary, noid.secondary, eth.primary, eth.secondary].some((u) => typeof u === "string" && /^https:/i.test(u))) args.push("--transport", "curl");
     const child = deps.spawn(swapCli(), args, { env: minimalEnv(platform, {}), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     producer = { child };
     child.on("exit", () => {
@@ -585,22 +617,27 @@ function createMakerControl(depsIn) {
         }
       };
       const before = readDraft();
-      if (!before || sha256Hex(before) !== hash) throw new MakerControlError("the settings file changed: check them again", 409);
+      if (!before || bindHash(before, draft.priceUrl) !== hash) throw new MakerControlError("the settings file changed: check them again", 409);
       const d = draft;
       const ok = confirm(
         `Go live: sell NOID for ${d.assets.join(", ")} on Ethereum ${d.network}?`,
         hash,
-        `Budget ${microText(d.budgetMicro)} NOID, at most ${microText(d.capMicro)} NOID per swap, spread ${(d.spreadBps / 100).toFixed(2)} %.\nThe program keeps running while a swap is active.`,
+        `Budget ${microText(d.budgetMicro)} NOID, at most ${microText(d.capMicro)} NOID per swap, spread ${(d.spreadBps / 100).toFixed(2)} %.\nPrices from ${hostOf(d.priceUrl)}.\nThe program keeps running while a swap is active.`,
       );
       if (!ok) return { ok: false, cancelled: true };
       const bytes = readDraft(); // the dialog is modal and synchronous: re-hash what is promoted
-      if (!bytes || sha256Hex(bytes) !== hash || hash !== configHash) throw new MakerControlError("the settings changed while the dialog was open: check them again", 409);
+      if (!bytes || bindHash(bytes, d.priceUrl) !== hash || draft !== d || hash !== configHash) throw new MakerControlError("the settings changed while the dialog was open: check them again", 409);
       if (unsafeNow()) throw new MakerControlError("New swaps are paused in this version by a signed security notice.", 409);
       const hot = await hotAddress({ create: false });
       if (!hot) throw new MakerControlError("the hot wallet is missing: check the settings again", 409);
       if (!fs.existsSync(paths.mmVault)) await makeVault(JSON.parse(bytes.toString("utf8")), hot, d);
       // a running engine read the previous config at start: restart it on the new one (recovery-first)
       if ((host || producer) && armedHash !== hash) await stopChildren();
+      if (!fs.existsSync(paths.rustState)) {
+        // the producer's own state (open swaps, used hashlocks): made once, from the first confirmed settings' init
+        if (!fs.existsSync(paths.draftRustState)) throw new MakerControlError("the settings check left no engine state: check them again", 409);
+        writeOwnerOnly(fs, paths.rustState, fs.readFileSync(paths.draftRustState), platform);
+      }
       writeOwnerOnly(fs, paths.config, bytes, platform);
       const pub = { network: d.network, assets: d.assets, budgetMicro: d.budgetMicro, capMicro: d.capMicro, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress, priceUrl: d.priceUrl };
       writeOwnerOnly(fs, paths.ui, Buffer.from(JSON.stringify(pub) + "\n", "utf8"), platform);
@@ -650,14 +687,21 @@ function createMakerControl(depsIn) {
     recoveryOnly = true;
     restarts = 0;
     pauses.add(PAUSE.relaunch);
-    startHost();
+    try {
+      startHost();
+    } catch {
+      recoveryOnly = false; // e.g. a locked vault: nothing was started
+      lastError = "the liquidity engine could not start to watch your active swaps; open Provide Liquidity";
+      return false;
+    }
     onChange(atStake());
     return true;
   }
 
   async function clearHalt(hash) {
-    if (hash !== armedHash || !configStillArmed()) throw new MakerControlError("live mode is not armed for these settings", 409);
+    if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
     if (!confirm("Clear the halt and let the engine quote again?", hash, "Only do this once you know why it halted.")) return { ok: false, cancelled: true };
+    const wasRecoveryOnly = recoveryOnly && host !== null;
     if (host) await stopChildren();
     const r = await deps.run(deps.execPath, [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--clear-halt", "--json"], {
       env: { ELECTRON_RUN_AS_NODE: "1" },
@@ -666,6 +710,9 @@ function createMakerControl(depsIn) {
       restarts = 0;
       startHost(); // recovery-first; quoting resumes once it has ticked clean
       if (!producer) startProducer();
+    } else if (wasRecoveryOnly) {
+      recoveryOnly = true;
+      startHost();
     }
     onChange(atStake());
     return { ok: !!r && r.code === 0 };
@@ -673,9 +720,10 @@ function createMakerControl(depsIn) {
 
   async function acknowledgeParked(swapId, hash) {
     if (typeof swapId !== "string" || !/^[0-9a-f]{12,64}$/.test(swapId)) throw new MakerControlError("swap id invalid");
-    if (hash !== armedHash || !configStillArmed()) throw new MakerControlError("live mode is not armed for these settings", 409);
+    if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
     if (!confirm("Mark this parked swap as handled?", hash, "Only after the cold recovery address has swept its NOID back.")) return { ok: false, cancelled: true };
     const wasRunning = host !== null;
+    const wasRecoveryOnly = recoveryOnly;
     if (wasRunning) await stopChildren();
     const r = await deps.run(
       deps.execPath,
@@ -685,8 +733,54 @@ function createMakerControl(depsIn) {
     if (wasRunning && armedHash !== null && configStillArmed()) {
       startHost();
       if (!producer) startProducer();
+    } else if (wasRunning && wasRecoveryOnly) {
+      recoveryOnly = true;
+      startHost();
     }
+    onChange(atStake());
     return { ok: !!r && r.code === 0 };
+  }
+
+  /** The vault file's public state: its id, the address that takes the first deposit, and whether it has moved past it. */
+  const vaultPublic = () => {
+    if (!fs.existsSync(paths.mmVault)) return null;
+    try {
+      const v = JSON.parse(fs.readFileSync(paths.mmVault, "utf8"));
+      const initial = typeof v.initial_root_address === "string" ? v.initial_root_address : null;
+      const current = typeof v.current_root_address === "string" ? v.current_root_address : initial;
+      return { vaultId: typeof v.vault_id === "string" ? v.vault_id : null, initialRoot: initial, currentRoot: current, advanced: !!initial && current !== initial };
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * "Fund the vault": moves NOID the person sent to the hot wallet into the vault's first opening (`mm-vault fund`), behind the main
+   * process's own confirmation. swap-cli refuses once the vault has moved past its first opening, and checks both Parano1d nodes.
+   */
+  async function fundVault(amountNoid) {
+    const micro = noidToMicro(amountNoid, "amount");
+    if (BigInt(micro) <= 0n) throw new MakerControlError("amount: more than 0 NOID");
+    const vp = vaultParams();
+    const pub = vaultPublic();
+    if (!vp || !pub || !fs.existsSync(paths.spendingWallet)) throw new MakerControlError("there is no vault yet: confirm Go live once first", 409);
+    if (pub.advanced) throw new MakerControlError("the vault has moved past its first deposit; this version cannot add to it", 409);
+    const noid = deps.noid();
+    if (!noid.primary || !noid.secondary) throw new MakerControlError("two Parano1d nodes are needed to move NOID", 503);
+    const ok = confirm(
+      `Move ${microText(micro)} NOID from the hot wallet into the liquidity vault?`,
+      sha256Hex(Buffer.from(`${pub.vaultId}|${pub.initialRoot}|${micro}`)),
+      `The vault pays takers at most ${microText(String(vp.budget_micronoid))} NOID per period and ${microText(String(vp.max_payout_micronoid))} NOID per swap.\nWhat is left can be swept only to the cold address ${vp.recovery_key_hex}, from height ${vp.recover_at}.`,
+    );
+    if (!ok) return { ok: false, cancelled: true };
+    const args = [
+      "mm-vault", "fund", "--vault", paths.mmVault, "--wallet", paths.spendingWallet, "--amount-micronoid", micro,
+      "--noid-rpc", noid.primary, "--noid-rpc-2", noid.secondary, "--require-dual-node", "--passphrase-stdin", "--json",
+    ];
+    if ([noid.primary, noid.secondary].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
+    const r = await withVaultPass((pass) => deps.run(swapCli(), args, { stdin: pass }));
+    if (!r || r.code !== 0) throw new MakerControlError(`the vault was not funded: ${firstLine(r && r.stderr) || "swap-cli refused"}`, 502);
+    return { ok: true };
   }
 
   function pauseNewOffers() {
@@ -778,6 +872,7 @@ function createMakerControl(depsIn) {
       armed: armedHash !== null && armedHash === configHash,
       liveConfig: liveDraft ? { network: liveDraft.network, assets: liveDraft.assets, budgetNoid: microText(liveDraft.budgetMicro), perSwapCapNoid: microText(liveDraft.capMicro), spreadBps: liveDraft.spreadBps } : null,
       editedWhileLive: armedHash !== null && configHash !== armedHash,
+      liveHash: liveHash(),
       recoveryOnly,
       live,
       engineRunning: host !== null,
@@ -802,7 +897,8 @@ function createMakerControl(depsIn) {
   /** Public addresses for the page. A read: the hot wallet is made by the first settings check, never here. */
   async function addresses() {
     const hot = await hotAddress({ create: false });
-    return { hotWallet: hot, ethHotWallet: ethAddress() };
+    const v = vaultPublic();
+    return { hotWallet: hot, ethHotWallet: ethAddress(), vaultRoot: v ? v.currentRoot : null, vaultFunded: v ? v.advanced : false };
   }
 
   return {
@@ -819,6 +915,7 @@ function createMakerControl(depsIn) {
     attachPower,
     checkUnsafe,
     addresses,
+    fundVault,
     resumeOnLaunch,
     stop: stopChildren,
   };
@@ -838,6 +935,14 @@ function outflowLimits(d, concurrent) {
     maxHourlyNoidOutflowMicro: perHour.toString(),
     maxDailyNoidOutflowMicro: budget.toString(),
   };
+}
+
+function hostOf(u) {
+  try {
+    return new URL(u).host;
+  } catch {
+    return "?";
+  }
 }
 
 function microText(micro) {

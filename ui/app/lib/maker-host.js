@@ -173,6 +173,7 @@ function executorOptions(fields) {
     addresses: fields.addresses && typeof fields.addresses === "object" ? fields.addresses : {},
     takerGuardConfig: fields.takerGuardConfig,
     allowProduction: fields.allowProduction === true,
+    recoveryOnly: fields.recoveryOnly === true,
     cycleMs: Number.isSafeInteger(fields.cycleMs) && fields.cycleMs >= 250 && fields.cycleMs <= 300_000 ? fields.cycleMs : DEFAULT_CYCLE_MS,
   };
 }
@@ -310,8 +311,9 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
       ethKeyStdin: () => hexBuffer(s.eth, true),
       passphraseStdin: () => hexBuffer(s.vaultPass, false),
     });
-    if (o.live && Pool && o.relays.length < 2) throw new HostError("RELAYS", "at least two relays are needed to quote");
-    if (o.live && Pool) pool = new Pool({ urls: o.relays, fetchInfo: null });
+    // recovery-only (after a relaunch, no new offers): active swaps are watched whatever the relays; quoting needs two
+    if (o.live && Pool && o.relays.length < 2 && !o.recoveryOnly) throw new HostError("RELAYS", "at least two relays are needed to quote");
+    if (o.live && Pool && o.relays.length >= 2) pool = new Pool({ urls: o.relays, fetchInfo: null });
     const nostrCopy = Buffer.from(s.nostr);
     try {
       executor = new ME({

@@ -71,3 +71,4 @@ body.program.on-swap .lp-root { grid-column: 1 / -1; }
 .lp-addr-value { font: 12px var(--mono); overflow-wrap: anywhere; }
 
 .lp-list { margin: 0; padding-left: var(--s4); display: grid; gap: 4px; font-size: 13px; }
+.lp-steps { margin: 0 0 var(--s2); padding-left: 1.2em; display: grid; gap: 4px; font-size: 13px; }

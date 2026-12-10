@@ -166,7 +166,8 @@ test("a settings check writes the DRAFT only; the vault period starts at the nod
   const p = r.ctl.paths;
   assert.ok(fs.existsSync(p.draftConfig));
   assert.equal(fs.existsSync(p.config), false, "the live config is written only by a confirmation");
-  assert.equal(fs.existsSync(p.draftRustState), false, "init's scratch state is removed");
+  assert.ok(fs.existsSync(p.draftRustState), "init's fresh state waits beside the draft");
+  assert.equal(fs.existsSync(p.rustState), false, "the engine's own state is made by the first confirmation only");
   const init = r.runs.find((a) => a[1] === "init");
   assert.equal(r.argOf(init, "--start-height"), String(TIP));
   assert.equal(r.argOf(init, "--recover-at"), String(TIP + 2880 * 7));
@@ -210,6 +211,8 @@ test("go live: confirmed in main, re-hashed after the dialog, then promoted; the
   assert.equal(host.child.lines[0], "<init>");
   assert.equal(r.argOf(producer.args, "--price-url"), good.priceUrl);
   assert.equal(r.argOf(producer.args, "--config"), p.config);
+  assert.equal(r.argOf(producer.args, "--transport"), "curl", "an https feed or node goes through curl");
+  assert.ok(fs.existsSync(p.rustState), "the first confirmation makes the engine's state");
   const st = r.ctl.status();
   assert.equal(st.armed, true);
   assert.equal(st.live, true);
@@ -286,4 +289,82 @@ test("the executor's outflow limits: a day pays out at most the budget, an hour 
   assert.equal(mc.outflowLimits(d, 1).maxHourlyNoidOutflowMicro, "12500000");
   const big = mc.validateDraft({ ...good, perSwapCapNoid: "200" });
   assert.equal(mc.outflowLimits(big, 4).maxHourlyNoidOutflowMicro, "250000000", "never above the daily budget");
+});
+
+test("the price feed is part of the fingerprint: the same settings with another feed need their own confirmation", async (t) => {
+  const r = rig(t);
+  const a = await r.ctl.setDraft(draft);
+  const b = await r.ctl.setDraft({ ...draft, priceUrl: "https://other.example/p.json" });
+  assert.notEqual(a.hash, b.hash);
+  await assert.rejects(r.ctl.requestLive(a.hash), /settings changed/);
+  await r.ctl.requestLive(b.hash);
+  assert.match(r.dialog.seen.at(-1).detail, /Prices from other\.example/);
+  const producer = r.spawns.find((s) => s.bin === "swap-cli");
+  assert.equal(r.argOf(producer.args, "--price-url"), "https://other.example/p.json");
+  // live on b; a draft with feed a holds new offers even though the config bytes are the same
+  const back = await r.ctl.setDraft(draft);
+  assert.equal(back.hash, a.hash);
+  assert.ok(r.ctl.status().paused.includes("settings_changed"));
+});
+
+test("the engine's own state is made once and never overwritten by a later confirmation", async (t) => {
+  const r = rig(t);
+  const first = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(first.hash);
+  fs.writeFileSync(r.ctl.paths.rustState, '{"open_swaps":["kept"]}');
+  const second = await r.ctl.setDraft({ ...draft, spreadBps: 120 });
+  await r.ctl.requestLive(second.hash);
+  assert.equal(fs.readFileSync(r.ctl.paths.rustState, "utf8"), '{"open_swaps":["kept"]}');
+});
+
+test("fund the vault: confirmed in main, from the hot wallet into the vault's first opening, passphrase on stdin, two nodes", async (t) => {
+  const r = rig(t);
+  await assert.rejects(r.ctl.fundVault("10"), /no vault yet/);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const v = JSON.parse(fs.readFileSync(r.ctl.paths.mmVault, "utf8"));
+  v.vault_id = "maker-sepolia";
+  v.initial_root_address = v.current_root_address = "o1" + "r".repeat(58);
+  fs.writeFileSync(r.ctl.paths.mmVault, JSON.stringify(v));
+  assert.equal((await r.ctl.addresses()).vaultRoot, "o1" + "r".repeat(58));
+  await assert.rejects(r.ctl.fundVault("0"), /more than 0/);
+  r.dialog.answers.push(false);
+  assert.deepEqual(await r.ctl.fundVault("40"), { ok: false, cancelled: true });
+  assert.equal(r.runs.some((a) => a[1] === "fund"), false);
+  assert.deepEqual(await r.ctl.fundVault("40"), { ok: true });
+  const fund = r.runs.find((a) => a[0] === "mm-vault" && a[1] === "fund");
+  assert.equal(r.argOf(fund, "--amount-micronoid"), "40000000");
+  assert.equal(r.argOf(fund, "--wallet"), r.ctl.paths.spendingWallet);
+  assert.ok(fund.includes("--passphrase-stdin") && fund.includes("--require-dual-node"));
+  assert.match(r.dialog.seen.at(-1).message, /Move 40 NOID/);
+  assert.match(r.dialog.seen.at(-1).detail, new RegExp(COLD));
+  // once the vault has moved past its first opening, this version does not add to it
+  v.current_root_address = "o1" + "s".repeat(58);
+  fs.writeFileSync(r.ctl.paths.mmVault, JSON.stringify(v));
+  await assert.rejects(r.ctl.fundVault("1"), /moved past its first deposit/);
+  const one = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: null, remote: false }), dataDir: r.dataDir });
+  v.current_root_address = v.initial_root_address;
+  fs.writeFileSync(r.ctl.paths.mmVault, JSON.stringify(v));
+  await assert.rejects(one.ctl.fundVault("1"), /two Parano1d nodes/);
+});
+
+test("after a restart the form shows the confirmed settings, and parked swaps can be handled while the host is recovery-only", async (t) => {
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  fs.writeFileSync(r.ctl.paths.executorState, "{}");
+  await r.ctl.stop();
+  const r2 = rig(t, { dataDir: r.dataDir });
+  const st = r2.ctl.status();
+  assert.equal(st.draft.spreadBps, 80);
+  assert.equal(st.draft.priceUrl, good.priceUrl);
+  assert.equal(st.configHash, null, "shown, not checked: Go live needs a new check");
+  assert.equal(st.liveHash, hash);
+  r2.ctl.resumeOnLaunch();
+  await assert.rejects(r2.ctl.acknowledgeParked("ab".repeat(8), "00".repeat(32)), /not the confirmed settings/);
+  const out = await r2.ctl.acknowledgeParked("ab".repeat(8), hash);
+  assert.equal(out.ok, true);
+  assert.ok(r2.runs.some((a) => a.includes("--ack-attention")));
+  assert.equal(r2.spawns.filter((s) => s.bin === "electron").length, 2, "the recovery-only host is started again after the ack");
+  assert.equal(r2.ctl.status().recoveryOnly, true);
 });

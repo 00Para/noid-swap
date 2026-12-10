@@ -103,7 +103,7 @@ test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; 
   assert.ok(page.calls.some((c) => c.url === "/api/maker/status" && c.headers["x-swap-token"]));
   const root = page.byId("lp-root");
   assert.match(textOf(root), /Remote nodes: at most 2,000 NOID per swap/);
-  assert.doesNotMatch(textOf(root), /Go live/);
+  assert.equal(root.all((n) => n.tag === "button" && /Go live/.test(textOf(n))).length, 0, "no Go live button before a check");
 
   const type = async (id, v) => {
     const n = page.byId(id);
@@ -139,4 +139,56 @@ test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; 
   assert.deepEqual(posts.at(-1), ["live", { hash: HASH }]);
   assert.match(textOf(root), /Offering/);
   assert.ok(byText("Pause new offers") && byText("Drain active swaps"));
+});
+
+test("program page: the funding card offers Fund the vault (amount posted as typed) only while the vault takes its first deposit", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const LIVE = "d4".repeat(32);
+  let addrs = { hotWallet: "o1" + "q".repeat(58), ethHotWallet: "0x" + "12".repeat(20), vaultRoot: "o1" + "r".repeat(58), vaultFunded: false };
+  const posts = [];
+  const status = { draft: null, configHash: null, liveHash: LIVE, armed: true, live: true, engineRunning: true, quoting: true, paused: [], halted: true, haltReasons: ["price jump"], activeSwaps: [], needsYou: [{ swap_id: "ab".repeat(8), reason: "parked", parked: true }], budgetNote: "" };
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: addrs }),
+      "POST /api/maker/fund-vault": (_u, body) => {
+        posts.push(["fund", body]);
+        addrs = { ...addrs, vaultFunded: true };
+        return { status: 200, body: { ok: true } };
+      },
+      "POST /api/maker/ack": (_u, body) => {
+        posts.push(["ack", body]);
+        return { status: 200, body: { ok: true } };
+      },
+      "POST /api/maker/clear-halt": (_u, body) => {
+        posts.push(["clear", body]);
+        return { status: 200, body: { ok: true } };
+      },
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+  const root = page.byId("lp-root");
+  const byText = (t) => root.all((n) => n.tag === "button" && textOf(n).trim() === t)[0];
+  assert.match(textOf(root), /Liquidity vault/);
+  const amt = page.byId("lp-fund-amount");
+  amt.value = "40";
+  await amt.fire("input");
+  await page.intervals.find((i) => i.ms === 5000).f();
+  await page.flush();
+  assert.equal(page.byId("lp-fund-amount"), amt, "a poll keeps the amount field");
+  await byText("Fund the vault…").click();
+  await page.flush();
+  assert.deepEqual(posts[0], ["fund", { amountNoid: "40" }]);
+  assert.equal(byText("Fund the vault…"), undefined, "a funded vault is not offered again");
+  assert.match(textOf(root), /Funded/);
+  // halt and parked swaps bind to the confirmed settings' fingerprint
+  await byText("Mark handled…").click();
+  await page.flush();
+  await byText("Clear the halt…").click();
+  await page.flush();
+  assert.deepEqual(posts.slice(1), [["ack", { swap: "ab".repeat(8), hash: LIVE }], ["clear", { hash: LIVE }]]);
 });
