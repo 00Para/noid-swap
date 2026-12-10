@@ -22,6 +22,7 @@
 const nodePath = require("node:path");
 const nodeFs = require("node:fs");
 const crypto = require("node:crypto");
+const childProcess = require("node:child_process");
 
 const makerkeys = require("./makerkeys");
 
@@ -38,6 +39,7 @@ const RESTART_DELAY_MS = 3000;
 class MakerControlError extends Error {
   constructor(message, status = 400) {
     super(message);
+    this.name = "MakerControlError";
     this.status = status;
   }
 }
@@ -102,11 +104,16 @@ function sha256Hex(buf) {
  *   relays () -> [wss urls], updateStatus () -> { unsafeForNewSwaps }, makeDirs (dir) -> void (owner-only), fs, now, onChange (list), platform
  * }
  */
-function createMakerControl(deps) {
+function createMakerControl(depsIn) {
+  const platform = depsIn.platform || process.platform;
+  const deps = {
+    spawn: (bin, args, o) => childProcess.spawn(bin, args, o),
+    ...depsIn,
+  };
+  if (typeof deps.run !== "function") deps.run = (bin, args, o) => runProcess(deps.spawn, platform, bin, args, o || {});
   const fs = deps.fs || nodeFs;
   const paths = makerPaths(deps.dataDir);
   const now = deps.now || (() => Date.now());
-  const platform = deps.platform || process.platform;
   const onChange = typeof deps.onChange === "function" ? deps.onChange : () => {};
 
   let draft = null; // the normalized draft behind the current config
@@ -297,7 +304,7 @@ function createMakerControl(deps) {
   function startHost() {
     intentionalStop = false;
     const noid = deps.noid();
-    const eth = typeof deps.ethRpc === "function" ? deps.ethRpc() : {};
+    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(draft ? draft.network : null) : null) || {};
     const relays = typeof deps.relays === "function" ? deps.relays() : [];
     const child = deps.spawn(deps.execPath, [deps.hostScript], {
       env: minimalEnv(platform, { ELECTRON_RUN_AS_NODE: "1" }),
@@ -394,7 +401,7 @@ function createMakerControl(deps) {
 
   function startProducer() {
     const noid = deps.noid();
-    const eth = typeof deps.ethRpc === "function" ? deps.ethRpc() : {};
+    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(draft ? draft.network : null) : null) || {};
     const args = [
       "maker", "run", "--config", paths.config, "--state", paths.rustState, "--quotes-out", paths.quotesFile,
       "--write", "--live", "--i-understand-live-maker", "--interval-secs", "30",
@@ -637,6 +644,46 @@ function writeOwnerOnly(fs, file, bytes, platform) {
   fs.writeFileSync(tmp, bytes, { mode: 0o600 });
   if (platform !== "win32") fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, file);
+}
+
+const RUN_TIMEOUT_MS = 120000;
+const RUN_MAX_OUT = 1 << 20;
+/** Runs a tool to completion: { code, stdout, stderr }. `stdin` (a Buffer) is written and the pipe closed; the caller zero-fills it. */
+function runProcess(spawn, platform, bin, args, o) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, args, { env: minimalEnv(platform, o.env || {}), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    } catch (e) {
+      resolve({ code: -1, stdout: "", stderr: String((e && e.message) || "spawn failed") });
+      return;
+    }
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c) => {
+      if (out.length < RUN_MAX_OUT) out += c.toString("utf8");
+    });
+    child.stderr.on("data", (c) => {
+      if (err.length < RUN_MAX_OUT) err += c.toString("utf8");
+    });
+    const t = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* gone */
+      }
+    }, RUN_TIMEOUT_MS);
+    child.on("error", (e) => {
+      clearTimeout(t);
+      resolve({ code: -1, stdout: out, stderr: String((e && e.message) || "spawn failed") });
+    });
+    child.on("close", (code) => {
+      clearTimeout(t);
+      resolve({ code: code === null ? -1 : code, stdout: out, stderr: err });
+    });
+    if (Buffer.isBuffer(o.stdin)) child.stdin.end(o.stdin);
+    else child.stdin.end();
+  });
 }
 
 const ENV_KEYS = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir"];

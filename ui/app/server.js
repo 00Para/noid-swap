@@ -73,6 +73,7 @@ const programsettings = require("./lib/programsettings");
 const runsettings = require("./lib/runsettings");
 const { applyNodeOverrides } = require("./lib/restore");
 const newSwapNotice = require("./lib/newswapnotice");
+const makerRoutesLib = require("./lib/maker-routes");
 const payoutHistory = require("./lib/payouthistory");
 const Launch = require("./lib/launchfacts");
 const marketfetch = require("./lib/marketfetch");
@@ -3140,6 +3141,7 @@ const PROGRAM_BODY_MAX = {
   ...ORDERBOOK_HANDOVER_BODY_MAX,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
+  ...makerRoutesLib.MAKER_BODY_MAX,
 };
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
 const releaseScope = require("./release-scope");
@@ -6175,6 +6177,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
     send,
   });
   const restoreHandoffBox = handoffBox || { current: null, inFlight: false };
+  // v0.8.0 P1 "Provide Liquidity": program.maker is made by the shell in main (desktop/lib/makercontrol.js); drafts and requests only
+  const makerRoutes = makerRoutesLib.createMakerRoutes({ getMaker: () => (program.maker && typeof program.maker.status === "function" ? program.maker : null), unsafe: () => newSwapNotice.read(program) });
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
     if (practice.isPracticeId(id)) {
@@ -6214,6 +6218,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
+        if (p.startsWith("/api/maker/")) {
+          const r = makerRoutes.post(p, body);
+          if (!r) return send(res, 404, { error: "not found" });
+          const out = await r;
+          return send(res, out.status, out.body);
+        }
         try {
           if (p === "/api/practice/start") return send(res, 200, practice.start(practiceHost, body, practiceNow()));
           if (p === "/api/practice/act") return send(res, 200, practice.act(practiceHost, body, practiceNow()));
@@ -6430,6 +6440,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
       if (p.startsWith("/api/") && crossSiteRead(req, SCHEME_ORIGIN)) return send(res, 403, { error: "cross-site read refused" });
       if (p.startsWith("/api/") && !tokenOk(server, req)) return send(res, 401, { error: "missing or wrong token" });
 
+      if (p.startsWith("/api/maker/")) {
+        const r = makerRoutes.get(p);
+        if (!r) return send(res, 404, { error: "not found" });
+        const out = await r;
+        return send(res, out.status, out.body);
+      }
       if (PROGRAM_STATIC[p]) {
         const [file, type] = PROGRAM_STATIC[p];
         return send(res, 200, fs.readFileSync(path.join(APP_DIR, file)), type);
@@ -6537,12 +6553,20 @@ async function startProgramServer(program, deps = {}) {
     }
     return solOps.listSolAtStake(programSolDeps.solDir, opts);
   };
+  // v0.8.0 P1: the active maker swaps count as at stake (quit confirmation, keep-awake, tray)
+  const makerAtStake = () => {
+    try {
+      return program.maker && typeof program.maker.atStake === "function" ? program.maker.atStake() || [] : [];
+    } catch {
+      return [];
+    }
+  };
   const swapSetDeps = {
     ...deps,
     extraAtStake:
       typeof deps.extraAtStake === "function"
-        ? () => [...solAtStake(), ...(deps.extraAtStake() || [])]
-        : solAtStake,
+        ? () => [...solAtStake(), ...makerAtStake(), ...(deps.extraAtStake() || [])]
+        : () => [...solAtStake(), ...makerAtStake()],
   };
   const handoffBox = { current: null, inFlight: false };
   const programForSwapSet = new Proxy(program, {

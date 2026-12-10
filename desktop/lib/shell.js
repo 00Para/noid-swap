@@ -136,6 +136,7 @@ const LAZY = {
   vault: () => require("./vault"),
   migrate: () => require("./migrate"),
   programsettings: () => require("../../ui/app/lib/programsettings"),
+  makercontrol: () => require("./makercontrol"),
   server: () => require("../../ui/app/server"),
 };
 
@@ -572,6 +573,53 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       readClipboard: electron.clipboard && typeof electron.clipboard.readText === "function" ? () => electron.clipboard.readText() : undefined,
     });
 
+    // v0.8.0 P1 "Provide Liquidity" (Ethereum L1 sell-noid): owned here, in main. Never in the self-test, which starts no engine.
+    if (!cmd.selfTest) {
+      const makerSettings = () => {
+        const l = programsettings.loadSafe(dataDir);
+        return l && l.settings ? l.settings : programsettings.defaults();
+      };
+      const makerWindow = () => (windowCtl && !windowCtl.isDestroyed() ? windowCtl.window : null);
+      program.maker = mod("makercontrol").createMakerControl({
+        dataDir,
+        tools: program.tools,
+        vault,
+        execPath: proc.execPath,
+        hostScript: path.join(rootDir, "ui", "app", "lib", "maker-host.js"),
+        platform,
+        dialog: {
+          // the confirmation is the main process's own dialog: the page cannot answer it
+          confirm: (o) => {
+            const options = { type: "question", buttons: [o.confirmLabel || "Confirm", "Cancel"], defaultId: 1, cancelId: 1, title: o.title, message: o.message, detail: o.detail, noLink: true };
+            const parent = makerWindow();
+            return (parent ? dialog.showMessageBoxSync(parent, options) : dialog.showMessageBoxSync(options)) === 0;
+          },
+        },
+        noid: () => {
+          const e = programsettings.effectiveNoid(makerSettings());
+          return e ? { primary: e.noid_rpc || null, secondary: e.noid_rpc2 || null, remote: e.remote === true } : { primary: null, secondary: null, remote: true };
+        },
+        ethRpc: (network) => {
+          const eth = makerSettings().eth || {};
+          const e = eth[network === "mainnet" ? "production" : "sepolia"] || {};
+          return { primary: e.rpc || null, secondary: e.rpc2 || null };
+        },
+        relays: () => {
+          const b = makerSettings().board;
+          return b && Array.isArray(b.relays) ? b.relays.filter((u) => typeof u === "string" && u.startsWith("wss://")) : [];
+        },
+        updateStatus: updateChecker ? () => updateChecker.status() : undefined,
+        makeDirs: (d) => {
+          if (platform === "win32") {
+            mod("winacl").makeOwnerOnlyDir(d); // throws when it cannot be done or checked
+          } else {
+            fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+            fs.chmodSync(d, 0o700);
+          }
+        },
+      });
+    }
+
     t("server");
     server = await mod("server").startProgramServer(program);
     if (!server || server.scheme !== scheme.SCHEME || typeof server.handler !== "function" || typeof server.mark !== "function") {
@@ -673,6 +721,13 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
     };
     windowCtl.window.on("session-end", onSystemShutdown);
     if (electron.powerMonitor && typeof electron.powerMonitor.on === "function") electron.powerMonitor.on("shutdown", onSystemShutdown);
+    if (program.maker) {
+      // I7: sleep, a locked screen or battery power withdraw the offers at once; waking is recovery-first
+      program.maker.attachPower(electron.powerMonitor);
+      const unsafeTimer = setInterval(() => program.maker.checkUnsafe(), 60000);
+      if (typeof unsafeTimer.unref === "function") unsafeTimer.unref();
+      program.maker.checkUnsafe();
+    }
     buildApplicationMenu({
       electron,
       isPackaged,
@@ -700,7 +755,11 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
           app.exit(0);
         }
       };
-      Promise.race([Promise.resolve().then(() => server.stop()), new Promise((r) => setTimeout(r, 8000).unref())]).then(done, done);
+      const stopAll = async () => {
+        if (program.maker) await program.maker.stop();
+        await server.stop();
+      };
+      Promise.race([Promise.resolve().then(stopAll), new Promise((r) => setTimeout(r, 8000).unref())]).then(done, done);
     });
 
     t("crash");
