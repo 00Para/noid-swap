@@ -12,6 +12,8 @@
   let H = {};
   let rootEl = null;
   let timer = null;
+  // the shell is built once per opening; a poll redraws the status parts only, never the settings form (no lost typing or focus)
+  let regions = null; // { live, actions, funding }
 
   const ui = {
     open: false,
@@ -21,7 +23,7 @@
     addresses: null,
     unavailable: null,
     notice: null,
-    form: { network: "sepolia", assets: ["ETH"], budgetNoid: "", perSwapCapNoid: "", spreadPct: "0.75", coldRecoveryAddress: "" },
+    form: { network: "sepolia", assets: ["ETH"], budgetNoid: "", perSwapCapNoid: "", spreadPct: "0.75", coldRecoveryAddress: "", priceUrl: "" },
     formLoaded: false,
     check: null, // { ok, hash, errors }
   };
@@ -98,7 +100,7 @@
     return m < 90 ? `about ${m} min` : `about ${Math.round(m / 60)} h`;
   }
 
-  async function refresh() {
+  async function refresh({ full = false } = {}) {
     if (ui.loading) return;
     ui.loading = true;
     try {
@@ -113,8 +115,10 @@
           perSwapCapNoid: d.perSwapCapNoid,
           spreadPct: (d.spreadBps / 100).toFixed(2),
           coldRecoveryAddress: d.coldRecoveryAddress,
+          priceUrl: d.priceUrl || "",
         };
         ui.formLoaded = true;
+        ui.formDirty = true; // the form's values changed: draw it again once
       }
       if (!ui.addresses) {
         try {
@@ -127,7 +131,8 @@
       ui.unavailable = e && e.status === 404 ? "Provide Liquidity is available in the No1d Swap desktop program only." : (e && e.message) || "not reachable";
     } finally {
       ui.loading = false;
-      render();
+      render({ full: full || ui.formDirty === true });
+      ui.formDirty = false;
     }
   }
 
@@ -135,7 +140,7 @@
     if (ui.busy) return;
     ui.busy = true;
     ui.notice = null;
-    render();
+    render({ full: false });
     try {
       const out = await fn();
       if (out && out.cancelled) ui.notice = { kind: "warn", text: "Cancelled in the confirmation window." };
@@ -146,7 +151,7 @@
       return null;
     } finally {
       ui.busy = false;
-      await refresh();
+      await refresh({ full: true });
     }
   }
 
@@ -161,6 +166,7 @@
       perSwapCapNoid: String(f.perSwapCapNoid).trim(),
       spreadBps: bps === null ? -1 : bps,
       coldRecoveryAddress: String(f.coldRecoveryAddress).trim(),
+      priceUrl: String(f.priceUrl).trim(),
     };
   }
 
@@ -172,6 +178,12 @@
       return out;
     }, null);
 
+  /** An edit makes the last check stale: "Go live" goes away at once (the form itself is not redrawn). */
+  function invalidateCheck() {
+    ui.check = null;
+    if (regions) fill(regions.actions, settingsActions());
+  }
+
   const status = () => ui.status || {};
   const hash = () => status().configHash || null;
 
@@ -181,7 +193,10 @@
     const s = status();
     let label = "Off";
     let cls = "lp-pill";
-    if (s.live && s.quoting) {
+    if (s.recoveryOnly) {
+      label = "Watching active swaps";
+      cls = "lp-pill warn";
+    } else if (s.live && s.quoting) {
       label = "Offering";
       cls = "lp-pill ok";
     } else if (s.live && s.draining) {
@@ -205,6 +220,8 @@
           battery: "on battery power",
           unsafe_notice: "a signed security notice",
           resuming: "resuming",
+          settings_changed: "the settings changed and are not confirmed yet",
+          relaunch: "the program restarted: confirm Go live again to offer",
         }[p] || p,
       );
     }
@@ -230,6 +247,7 @@
     if (s.unsafeNotice) out.push(el("p", { class: "lp-banner bad", text: "New swaps are paused in this version by a signed security notice. Active swaps go on." }));
     if (s.halted) out.push(el("p", { class: "lp-banner bad", text: `Halted: ${(s.haltReasons || []).slice(-2).join("; ") || "see the needs-you list"}` }));
     if (s.lastError) out.push(el("p", { class: "lp-banner warn", text: s.lastError }));
+    if (s.editedWhileLive) out.push(el("p", { class: "lp-banner warn", text: "Your changes are not live: new offers are held until you check and confirm them. The engine keeps the confirmed settings for active swaps." }));
     return out;
   }
 
@@ -239,7 +257,7 @@
       { class: "lp-addr" },
       el("div", { class: "lp-addr-label", text: label }),
       el("code", { class: "lp-addr-value", text: value || "…" }),
-      value && typeof H.copyButton === "function" ? H.copyButton(value) : null,
+      value && typeof H.copyButton === "function" ? H.copyButton(value, label) : null,
       hint ? el("div", { class: "lp-muted", text: hint }) : null,
     );
   }
@@ -273,7 +291,7 @@
         placeholder: attrs.placeholder || null,
         oninput: (e) => {
           ui.form[key] = e.target.value;
-          ui.check = null;
+          invalidateCheck();
         },
       }),
     );
@@ -293,7 +311,7 @@
             if (e.target.checked) set.add(a);
             else set.delete(a);
             ui.form.assets = ASSETS.filter((x) => set.has(x));
-            ui.check = null;
+            invalidateCheck();
           },
         }),
         ` ${a}`,
@@ -305,13 +323,12 @@
         id: "lp-network",
         onchange: (e) => {
           ui.form.network = e.target.value;
-          ui.check = null;
+          invalidateCheck();
         },
       },
       el("option", { value: "sepolia", selected: ui.form.network === "sepolia" ? true : null, text: "Ethereum Sepolia (test)" }),
       el("option", { value: "mainnet", selected: ui.form.network === "mainnet" ? true : null, text: "Ethereum mainnet" }),
     );
-    const checked = ui.check && ui.check.ok;
     return el(
       "section",
       { class: "lp-card", "aria-labelledby": "lp-h-set" },
@@ -323,7 +340,17 @@
       input("lp-cap", "Per-swap cap (NOID)", "perSwapCapNoid", { inputmode: "decimal", placeholder: "25" }),
       input("lp-spread", "Spread (% above the market price)", "spreadPct", { inputmode: "decimal", placeholder: "0.75" }),
       input("lp-cold", "Cold recovery address (Parano1d)", "coldRecoveryAddress", { placeholder: "o1…" }),
+      input("lp-price", "Price feed (https address of the NOID price JSON)", "priceUrl", { placeholder: "https://…" }),
       s.remote ? el("p", { class: "lp-note", text: "Remote nodes: a swap above the remote cap is never offered, whatever the per-swap cap says." }) : null,
+      regions.actions,
+    );
+  }
+
+  /** The buttons and verdicts under the form: redrawn on every poll (they follow the engine), unlike the inputs above them. */
+  function settingsActions() {
+    const s = status();
+    const checked = ui.check && ui.check.ok && ui.check.hash === s.configHash;
+    return [
       el(
         "div",
         { class: "lp-row" },
@@ -334,14 +361,14 @@
               class: "btn primary",
               disabled: ui.busy || s.unsafeNotice ? true : null,
               onclick: () => act(() => api("POST", "/api/maker/live", { hash: ui.check.hash }), "Live. The engine recovers any active swap first, then offers."),
-              text: "Go live…",
+              text: s.editedWhileLive ? "Confirm the changes…" : "Go live…",
             })
           : null,
       ),
       ui.check && !ui.check.ok ? el("p", { class: "lp-banner bad", text: (ui.check.errors || []).join("; ") || "refused" }) : null,
       checked ? el("p", { class: "lp-muted", text: `Checked. Settings fingerprint ${ui.check.hash.slice(0, 16)}: the confirmation window shows the same.` }) : null,
-      s.armed ? el("p", { class: "lp-muted", text: "Changing anything here turns live mode off until you confirm again." }) : null,
-    );
+      s.armed ? el("p", { class: "lp-muted", text: "Changing anything here holds new offers until you confirm again." }) : null,
+    ];
   }
 
   function controlsCard() {
@@ -424,15 +451,36 @@
     );
   }
 
-  function render() {
+  const fill = (node, kids) => {
+    node.textContent = "";
+    for (const k of [kids].flat(Infinity)) if (k) node.appendChild(k);
+  };
+
+  function setExpanded() {
+    for (const id of ["lp-toggle", "pg-lp-toggle"]) {
+      const b = byId(id);
+      if (b) b.setAttribute("aria-expanded", ui.open ? "true" : "false");
+    }
+  }
+
+  /** `full`: build the whole panel (on opening and after an action); otherwise redraw the status parts and keep the form as typed. */
+  function render({ full = true } = {}) {
     if (!rootEl) rootEl = byId("lp-root");
     if (!rootEl) return;
     rootEl.hidden = !ui.open;
     if (ui.open) rootEl.removeAttribute("hidden");
     else rootEl.setAttribute("hidden", "");
-    const btn = byId("lp-toggle");
-    if (btn) btn.setAttribute("aria-expanded", ui.open ? "true" : "false");
-    if (!ui.open) return;
+    setExpanded();
+    if (!ui.open) {
+      regions = null;
+      return;
+    }
+    if (!full && regions && !ui.unavailable && rootEl.contains(regions.live)) {
+      fill(regions.live, [statusLine(), banners(), controlsCard(), swapsCard()]);
+      fill(regions.actions, settingsActions());
+      fill(regions.funding, fundingCard());
+      return;
+    }
     const head = el(
       "header",
       { class: "lp-head" },
@@ -440,11 +488,17 @@
       el("h2", { class: "lp-title", text: "Provide Liquidity" }),
       el("p", { class: "lp-muted", text: "Sell NOID on Ethereum for ETH, USDC or USDT, automatically, within the limits you set." }),
     );
-    const body = ui.unavailable
-      ? [el("p", { class: "lp-banner warn", text: ui.unavailable })]
-      : [statusLine(), banners(), controlsCard(), swapsCard(), settingsCard(), fundingCard()];
     rootEl.textContent = "";
-    rootEl.appendChild(el("div", { class: "lp-shell" }, head, body));
+    if (ui.unavailable) {
+      regions = null;
+      rootEl.appendChild(el("div", { class: "lp-shell" }, head, el("p", { class: "lp-banner warn", text: ui.unavailable })));
+      return;
+    }
+    regions = { live: el("div", { class: "lp-live" }), actions: el("div", { class: "lp-actions" }), funding: el("div", { class: "lp-funding" }) };
+    fill(regions.live, [statusLine(), banners(), controlsCard(), swapsCard()]);
+    fill(regions.actions, settingsActions());
+    fill(regions.funding, fundingCard());
+    rootEl.appendChild(el("div", { class: "lp-shell" }, head, regions.live, settingsCard(), regions.funding));
   }
 
   function startPolling() {
@@ -461,15 +515,15 @@
 
   async function open() {
     ui.open = true;
-    render();
+    render({ full: true });
     startPolling();
-    await refresh();
+    await refresh({ full: true });
   }
 
   function close() {
     ui.open = false;
     stopPolling();
-    render();
+    render({ full: true });
   }
 
   function toggle() {
@@ -486,5 +540,7 @@
     }
   }
 
-  window.NoidLiquidityPanel = { init, open, close, toggle, refresh, _pctToBps: pctToBps, _etaText: etaText };
+  const getState = () => ({ open: ui.open });
+
+  window.NoidLiquidityPanel = { init, open, close, toggle, refresh, getState, _pctToBps: pctToBps, _etaText: etaText };
 })();

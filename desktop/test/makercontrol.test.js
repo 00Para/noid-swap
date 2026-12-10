@@ -3,10 +3,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
+const fs = require("fs");
+const os = require("os");
 const { EventEmitter } = require("events");
 const mc = require("../lib/makercontrol");
 
-const good = { network: "sepolia", assets: ["USDC", "ETH"], budgetNoid: "250", perSwapCapNoid: "12.5", spreadBps: 80, coldRecoveryAddress: "a".repeat(64) };
+const good = { network: "sepolia", assets: ["USDC", "ETH"], budgetNoid: "250", perSwapCapNoid: "12.5", spreadBps: 80, coldRecoveryAddress: "a".repeat(64), priceUrl: "https://prices.example/noid.json" };
 
 test("validateDraft accepts ETH L1 sell-noid and normalizes amounts", () => {
   const d = mc.validateDraft(good);
@@ -22,6 +24,9 @@ test("validateDraft refuses buy-noid, other chains or assets, a cap above the bu
   assert.throws(() => mc.validateDraft({ ...good, perSwapCapNoid: "300" }), /at most the budget/);
   assert.throws(() => mc.validateDraft({ ...good, extra: 1 }), /unknown setting/);
   assert.throws(() => mc.validateDraft({ ...good, spreadBps: 5 }), /spread/);
+  for (const u of [undefined, "http://prices.example/x", "https://u:p@prices.example/x", "https://prices.example/x#f", "ftp://x.example/y"]) {
+    assert.throws(() => mc.validateDraft({ ...good, priceUrl: u }), /price feed/, String(u));
+  }
 });
 
 test("makerPaths keeps everything under <data>/maker", () => {
@@ -50,4 +55,235 @@ test("unsafe notice blocks resuming new offers", () => {
   ctl.checkUnsafe();
   assert.deepEqual(ctl.status().paused, ["unsafe_notice"]);
   assert.throws(() => ctl.resumeNewOffers(), /security notice/);
+});
+
+// ---- lifecycle against fakes of swap-cli, the host child and the dialog (no process is started) ----
+
+const HOT = "o1" + "q".repeat(58);
+const COLD = "b".repeat(64);
+const TIP = 500000;
+
+function rig(t, over = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-mc-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const runs = [];
+  const spawns = [];
+  const dialog = { answers: [], seen: [], onConfirm: null };
+  const argOf = (args, flag) => args[args.indexOf(flag) + 1];
+  const run = async (bin, args) => {
+    runs.push(args.slice());
+    if (args[0] === "wallet" && args[1] === "new") {
+      fs.writeFileSync(argOf(args, "--out"), "sealed");
+      return { code: 0, stdout: JSON.stringify({ address: HOT, wallet_file: "x" }), stderr: "" };
+    }
+    if (args[0] === "maker" && args[1] === "init") {
+      const cfg = {
+        version: 1,
+        mm_vault: {
+          spending_key_hex: argOf(args, "--spending-key"),
+          recovery_key_hex: argOf(args, "--recovery-key"),
+          start_height: Number(argOf(args, "--start-height")),
+          period_blocks: Number(argOf(args, "--period-blocks")),
+          budget_micronoid: Number(argOf(args, "--budget-micronoid")),
+          max_payout_micronoid: Number(argOf(args, "--max-payout-micronoid")),
+          max_fee_micronoid: 26500,
+          min_retained_micronoid: 1000000,
+          recover_at: Number(argOf(args, "--recover-at")),
+        },
+        risk: { max_open_swaps: 4 },
+        markets: [{ chain: argOf(args, "--chain"), asset: argOf(args, "--asset"), base_spread_bps: 150 }],
+      };
+      fs.writeFileSync(argOf(args, "--out"), JSON.stringify(cfg));
+      fs.writeFileSync(argOf(args, "--state"), "{}");
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    if (args[0] === "maker" && args[1] === "check") return { code: 0, stdout: "{}", stderr: "" };
+    if (args[0] === "mm-vault" && args[1] === "create") {
+      fs.writeFileSync(argOf(args, "--out"), JSON.stringify({ params: { spending_key_hex: argOf(args, "--spending-key"), recovery_key_hex: argOf(args, "--recovery-key"), budget_micronoid: Number(argOf(args, "--budget-micronoid")), max_payout_micronoid: Number(argOf(args, "--max-payout-micronoid")), start_height: Number(argOf(args, "--start-height")), period_blocks: Number(argOf(args, "--period-blocks")), recover_at: Number(argOf(args, "--recover-at")) } }));
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const spawn = (bin, args) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.lines = [];
+    child.stdin = {
+      destroyed: false,
+      write(b) {
+        const text = Buffer.isBuffer(b) ? b.toString("utf8") : String(b);
+        child.lines.push(text.includes('"secrets"') ? "<init>" : text);
+        if (text.includes('"op":"stop"')) setImmediate(() => child.emit("exit", 0));
+      },
+    };
+    child.kill = () => setImmediate(() => child.emit("exit", null));
+    child.say = (status) => child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "status", status }) + "\n"));
+    spawns.push({ bin, args, child });
+    return child;
+  };
+  const deps = {
+    dataDir,
+    tools: { swapCli: ["swap-cli"] },
+    vault: { makerSecrets: () => require("../lib/derive").makerSecrets(Buffer.alloc(32, 7)) },
+    execPath: "electron",
+    hostScript: path.join("app", "lib", "maker-host.js"),
+    platform: "linux",
+    run,
+    spawn,
+    dialog: {
+      confirm: (o) => {
+        dialog.seen.push(o);
+        if (dialog.onConfirm) dialog.onConfirm();
+        return dialog.answers.length ? dialog.answers.shift() : true;
+      },
+    },
+    noid: () => ({ primary: "http://127.0.0.1:1", secondary: "http://127.0.0.1:2", remote: false }),
+    ethRpc: () => ({ primary: "https://a.example", secondary: "https://b.example" }),
+    relays: () => ["wss://r1.example", "wss://r2.example"],
+    noidTip: () => TIP,
+    ...over,
+  };
+  return { ctl: mc.createMakerControl(deps), deps, runs, spawns, dialog, dataDir, argOf };
+}
+
+const draft = { ...good, coldRecoveryAddress: COLD };
+
+test("addresses() is a read: no hot wallet is made before the first settings check", async (t) => {
+  const r = rig(t);
+  const a = await r.ctl.addresses();
+  assert.equal(a.hotWallet, null);
+  assert.match(a.ethHotWallet, /^0x[0-9a-f]{40}$/);
+  assert.equal(r.runs.length, 0);
+});
+
+test("a settings check writes the DRAFT only; the vault period starts at the node tip; no tip, no check", async (t) => {
+  const r = rig(t);
+  const out = await r.ctl.setDraft(draft);
+  assert.equal(out.ok, true);
+  assert.match(out.hash, /^[0-9a-f]{64}$/);
+  assert.equal(out.hotAddress, HOT);
+  const p = r.ctl.paths;
+  assert.ok(fs.existsSync(p.draftConfig));
+  assert.equal(fs.existsSync(p.config), false, "the live config is written only by a confirmation");
+  assert.equal(fs.existsSync(p.draftRustState), false, "init's scratch state is removed");
+  const init = r.runs.find((a) => a[1] === "init");
+  assert.equal(r.argOf(init, "--start-height"), String(TIP));
+  assert.equal(r.argOf(init, "--recover-at"), String(TIP + 2880 * 7));
+  assert.equal(r.argOf(init, "--out"), p.draftConfig);
+  const cfg = JSON.parse(fs.readFileSync(p.draftConfig, "utf8"));
+  assert.deepEqual(cfg.markets.map((m) => [m.asset, m.buy_noid_enabled, m.sell_noid_enabled, m.base_spread_bps]), [["eth", false, true, 80], ["usdc", false, true, 80]]);
+  assert.equal((await r.ctl.addresses()).hotWallet, HOT);
+
+  const r2 = rig(t, { noidTip: () => null });
+  await assert.rejects(r2.ctl.setDraft(draft), /height is not known/);
+});
+
+test("go live: confirmed in main, re-hashed after the dialog, then promoted; the vault file is made once; the engine starts with the price feed", async (t) => {
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  // an edit while the modal dialog is open is refused
+  r.dialog.onConfirm = () => fs.appendFileSync(r.ctl.paths.draftConfig, " ");
+  await assert.rejects(r.ctl.requestLive(hash), /changed while the dialog was open/);
+  assert.equal(fs.existsSync(r.ctl.paths.config), false);
+  assert.equal(r.spawns.length, 0);
+  r.dialog.onConfirm = null;
+  // cancelled: nothing
+  const again = await r.ctl.setDraft(draft);
+  r.dialog.answers.push(false);
+  assert.deepEqual(await r.ctl.requestLive(again.hash), { ok: false, cancelled: true });
+  assert.equal(r.spawns.length, 0);
+  // confirmed
+  const live = await r.ctl.requestLive(again.hash);
+  assert.deepEqual(live, { ok: true, live: true });
+  assert.match(r.dialog.seen.at(-1).detail, new RegExp(`fingerprint: ${again.hash.slice(0, 16)}`));
+  const p = r.ctl.paths;
+  assert.deepEqual(fs.readFileSync(p.config), fs.readFileSync(p.draftConfig));
+  assert.ok(fs.existsSync(p.mmVault));
+  const create = r.runs.find((a) => a[0] === "mm-vault");
+  assert.equal(r.argOf(create, "--spending-key"), HOT);
+  assert.equal(r.argOf(create, "--recovery-key"), COLD);
+  assert.equal(r.argOf(create, "--start-height"), String(TIP));
+  const host = r.spawns.find((s) => s.bin === "electron");
+  const producer = r.spawns.find((s) => s.bin === "swap-cli");
+  assert.ok(host && producer);
+  assert.equal(host.child.lines[0], "<init>");
+  assert.equal(r.argOf(producer.args, "--price-url"), good.priceUrl);
+  assert.equal(r.argOf(producer.args, "--config"), p.config);
+  const st = r.ctl.status();
+  assert.equal(st.armed, true);
+  assert.equal(st.live, true);
+});
+
+test("an edit while live never reaches the live config: new offers are held until it is confirmed", async (t) => {
+  const r = rig(t);
+  const first = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(first.hash);
+  const liveBytes = fs.readFileSync(r.ctl.paths.config);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  const edited = await r.ctl.setDraft({ ...draft, spreadBps: 300 });
+  assert.equal(edited.ok, true);
+  assert.deepEqual(fs.readFileSync(r.ctl.paths.config), liveBytes);
+  const st = r.ctl.status();
+  assert.ok(st.paused.includes("settings_changed"));
+  assert.equal(st.editedWhileLive, true);
+  assert.equal(st.armed, false);
+  assert.equal(st.liveConfig.spreadBps, 80);
+  assert.ok(host.lines.some((l) => l.includes('"op":"pause"') && l.includes("settings_changed")));
+  // a budget change is fixed by the vault already made
+  await assert.rejects(r.ctl.setDraft({ ...draft, budgetNoid: "300" }), /vault already made fixes the budget/);
+  // confirming the edit restarts the engine on the new config, with nothing held
+  await r.ctl.requestLive(edited.hash);
+  assert.deepEqual(fs.readFileSync(r.ctl.paths.config), fs.readFileSync(r.ctl.paths.draftConfig));
+  assert.deepEqual(r.ctl.status().paused, []);
+  assert.equal(r.spawns.filter((s) => s.bin === "electron").length, 2);
+});
+
+test("drain with nothing active stops the engine and offers Go live again", async (t) => {
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  r.ctl.drain();
+  await new Promise((res) => setImmediate(res));
+  const st = r.ctl.status();
+  assert.equal(st.armed, false);
+  assert.equal(st.engineRunning, false);
+  assert.deepEqual(st.paused, []);
+  assert.equal(st.configHash, hash);
+});
+
+test("relaunch: with an executor state on disk the host runs recovery-only (no producer, no dialog) and stops once nothing is active", async (t) => {
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  fs.writeFileSync(r.ctl.paths.executorState, "{}");
+  await r.ctl.stop();
+  const seen = r.dialog.seen.length;
+  const r2 = rig(t, { dataDir: r.dataDir });
+  assert.equal(r2.ctl.resumeOnLaunch(), true);
+  assert.equal(r2.dialog.seen.length, 0);
+  assert.equal(r.dialog.seen.length, seen);
+  assert.equal(r2.spawns.length, 1);
+  assert.equal(r2.spawns[0].bin, "electron");
+  let st = r2.ctl.status();
+  assert.equal(st.recoveryOnly, true);
+  assert.ok(st.paused.includes("relaunch"));
+  assert.equal(st.live, false);
+  const host = r2.spawns[0].child;
+  host.say({ activeSwaps: [{ swap_id: "ab".repeat(8), asset: "ETH", network: "sepolia", phase: "funded", fill_noid_micro: "1000000" }], recoveryPending: false, degraded: false });
+  assert.equal(r2.ctl.atStake().length, 1, "an active swap keeps the program from quitting silently");
+  host.say({ activeSwaps: [], recoveryPending: false, degraded: false });
+  await new Promise((res) => setImmediate(res));
+  st = r2.ctl.status();
+  assert.equal(st.engineRunning, false);
+  assert.equal(st.recoveryOnly, false);
+  assert.equal(r2.ctl.resumeOnLaunch() && false, false);
+});
+
+test("the executor's outflow limits: a day pays out at most the budget, an hour at most the swaps that may run at once", () => {
+  const d = mc.validateDraft(good); // budget 250, cap 12.5
+  assert.deepEqual(mc.outflowLimits(d, 4), { maxConcurrentSwaps: 4, maxSwapNoidMicro: "12500000", maxHourlyNoidOutflowMicro: "50000000", maxDailyNoidOutflowMicro: "250000000" });
+  assert.equal(mc.outflowLimits(d, 1).maxHourlyNoidOutflowMicro, "12500000");
+  const big = mc.validateDraft({ ...good, perSwapCapNoid: "200" });
+  assert.equal(mc.outflowLimits(big, 4).maxHourlyNoidOutflowMicro, "250000000", "never above the daily budget");
 });

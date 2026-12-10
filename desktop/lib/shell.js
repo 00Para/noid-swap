@@ -609,6 +609,15 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
           return b && Array.isArray(b.relays) ? b.relays.filter((u) => typeof u === "string" && u.startsWith("wss://")) : [];
         },
         updateStatus: updateChecker ? () => updateChecker.status() : undefined,
+        // the vault's first period starts at the Parano1d tip the program last saw (the settings check refuses while it is unknown)
+        noidTip: () => {
+          try {
+            const ns = typeof program.nodeStatus === "function" ? program.nodeStatus() : null;
+            return ns && ns.noid && Number.isSafeInteger(ns.noid.tip) ? ns.noid.tip : null;
+          } catch {
+            return null;
+          }
+        },
         makeDirs: (d) => {
           if (platform === "win32") {
             mod("winacl").makeOwnerOnlyDir(d); // throws when it cannot be done or checked
@@ -727,6 +736,12 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       const unsafeTimer = setInterval(() => program.maker.checkUnsafe(), 60000);
       if (typeof unsafeTimer.unref === "function") unsafeTimer.unref();
       program.maker.checkUnsafe();
+      // after a quit or crash: active maker swaps are watched again at once, recovery-only (no new offers until "Go live" is confirmed)
+      try {
+        program.maker.resumeOnLaunch();
+      } catch {
+        /* the panel shows the engine as stopped */
+      }
     }
     buildApplicationMenu({
       electron,

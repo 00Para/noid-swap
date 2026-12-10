@@ -389,7 +389,7 @@
         const back = d.getElementById("ob-back-btn");
         if (back) back.click();
       }
-      for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null]]) {
+      for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null], ["lp", typeof window !== "undefined" ? window.NoidLiquidityPanel : null]]) {
         if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) P.close();
       }
     };
@@ -477,6 +477,10 @@
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
       el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen && !chainFilter ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
       el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
+      // v0.8.0 P1: the program's own liquidity engine (the operator strip, and its #lp-toggle, is hidden in program mode)
+      typeof window !== "undefined" && window.NoidLiquidityPanel
+        ? el("button", { id: "pg-lp-toggle", type: "button", class: "btn ghost sm pg-offers-btn", "aria-expanded": window.NoidLiquidityPanel.getState().open ? "true" : "false", onclick: () => { closePanels("lp"); window.NoidLiquidityPanel.toggle(); }, text: "Provide Liquidity" })
+        : null,
       el(
         "div",
         { class: "pg-status", "aria-label": "Network and nodes" },

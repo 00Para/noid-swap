@@ -78,7 +78,7 @@ const ORDERBOOK_KIND = 32871;
 const ORDERBOOK_TAG = "no1d-swap-orderbook-v2";
 const LEGACY_BOARD_TAG = "no1d-swap-web-v1";
 const HANDOVER_CAP_KIND = 32872;
-/** [v0.8.0 P1-5] kind 32872 notes processed per pubkey per minute, and how many pubkeys the budget remembers. */
+/** [v0.8.0 P1-5] the floor of kind 32872 notes processed per pubkey per minute (the default is twice the stored-caps limit), and how many pubkeys the budget remembers. */
 const DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN = 20;
 const CAP_NOTE_BUDGET_KEYS = 4096;
 const HANDOVER_CAP_TAG = "no1d-swap-handover-v1";
@@ -2806,7 +2806,8 @@ function createOrderbook(opts = {}) {
   const maxCapNotesPerPubkeyPerMin =
     typeof opts.maxCapNotesPerPubkeyPerMin === "number" && Number.isInteger(opts.maxCapNotesPerPubkeyPerMin) && opts.maxCapNotesPerPubkeyPerMin > 0
       ? opts.maxCapNotesPerPubkeyPerMin
-      : DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN;
+      : // a relay backfill of one maker's stored notes (up to maxCapsPerPubkey, from two relays) is never dropped
+        Math.max(DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN, 2 * maxCapsPerPubkey);
   const capNoteBudget = new Map(); // pubkey -> { start, count }, at most CAP_NOTE_BUDGET_KEYS entries
   const capNoteAllowed = (pubkey, now) => {
     if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) return true; // the parser refuses it anyway

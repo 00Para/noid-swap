@@ -28,7 +28,20 @@ const makerkeys = require("./makerkeys");
 
 const P1_NETWORKS = Object.freeze({ mainnet: "eth-mainnet", sepolia: "eth-sepolia" });
 const P1_ASSETS = Object.freeze(["ETH", "USDC", "USDT"]);
-const PAUSE = Object.freeze({ user: "user", drain: "drain", suspend: "suspend", locked: "locked", battery: "battery", unsafe: "unsafe_notice", resuming: "resuming" });
+const PAUSE = Object.freeze({
+  user: "user",
+  drain: "drain",
+  suspend: "suspend",
+  locked: "locked",
+  battery: "battery",
+  unsafe: "unsafe_notice",
+  resuming: "resuming",
+  edited: "settings_changed",
+  relaunch: "relaunch",
+});
+const DEFAULT_PERIOD_BLOCKS = 2880;
+/** The vault's recover_at is this many periods after its start (swap-cli recommends at most ~7 days of blocks). */
+const RECOVER_AFTER_PERIODS = 7;
 const NOID_RE = /^(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?$/;
 const NOID_ADDR_RE = /^(o1[0-9a-z]{20,90}|[0-9a-f]{64})$/;
 const STOP_GRACE_MS = 15000;
@@ -62,11 +75,16 @@ function makerPaths(dataDir) {
     vault: nodePath.join(root, "vault"),
     quotes: nodePath.join(root, "quotes"),
     sessions: nodePath.join(root, "sessions"),
-    config: nodePath.join(root, "state", "maker-config.json"),
+    config: nodePath.join(root, "state", "maker-config.json"), // the CONFIRMED config: only requestLive writes it
+    draftConfig: nodePath.join(root, "state", "maker-config.draft.json"), // drafts are checked here, never in the live file
+    draftRustState: nodePath.join(root, "state", "maker-state.draft.json"),
+    ui: nodePath.join(root, "state", "maker-ui.json"), // the confirmed draft's public fields (network, assets, price feed), for a relaunch
+    executorState: nodePath.join(root, "state", "maker-executor-state.json"),
     rustState: nodePath.join(root, "state", "maker-state.json"),
     ledger: nodePath.join(root, "state", "ledger.json"),
     quotesFile: nodePath.join(root, "quotes", "quotes.json"),
     spendingWallet: nodePath.join(root, "vault", "spending.wallet"),
+    hotAddress: nodePath.join(root, "vault", "hot-address.json"), // public: the address `wallet new` printed
     mmVault: nodePath.join(root, "vault", "mm-vault.json"),
   });
 }
@@ -77,7 +95,7 @@ function makerPaths(dataDir) {
  */
 function validateDraft(d) {
   if (!d || typeof d !== "object" || Array.isArray(d)) throw new MakerControlError("the draft must be an object");
-  const allowed = new Set(["network", "assets", "budgetNoid", "perSwapCapNoid", "spreadBps", "coldRecoveryAddress", "side"]);
+  const allowed = new Set(["network", "assets", "budgetNoid", "perSwapCapNoid", "spreadBps", "coldRecoveryAddress", "priceUrl", "side"]);
   for (const k of Object.keys(d)) if (!allowed.has(k)) throw new MakerControlError(`unknown setting ${String(k).slice(0, 40)}`);
   if (d.side !== undefined && d.side !== "sell-noid") throw new MakerControlError("this version provides liquidity by selling NOID only");
   if (!Object.prototype.hasOwnProperty.call(P1_NETWORKS, d.network)) throw new MakerControlError("network: Ethereum mainnet or Sepolia");
@@ -89,7 +107,24 @@ function validateDraft(d) {
   if (BigInt(cap) > BigInt(budget)) throw new MakerControlError("per-swap cap: at most the budget");
   if (!Number.isSafeInteger(d.spreadBps) || d.spreadBps < 10 || d.spreadBps > 2000) throw new MakerControlError("spread: 0.10 % to 20 % (10 to 2000 basis points)");
   if (typeof d.coldRecoveryAddress !== "string" || !NOID_ADDR_RE.test(d.coldRecoveryAddress)) throw new MakerControlError("cold recovery address: a Parano1d address (o1...)");
-  return { network: d.network, assets: assets.sort(), budgetMicro: budget, capMicro: cap, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress };
+  const priceUrl = priceUrlProblem(d.priceUrl);
+  if (priceUrl) throw new MakerControlError(`price feed: ${priceUrl}`);
+  return { network: d.network, assets: assets.sort(), budgetMicro: budget, capMicro: cap, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress, priceUrl: d.priceUrl };
+}
+
+/** The price feed `maker run --price-url` reads (SafeTrade or the structured price JSON): https only, no credentials, no fragment. */
+function priceUrlProblem(u) {
+  if (typeof u !== "string" || u.length < 12 || u.length > 300 || /[\s\x00-\x1f]/.test(u)) return "an https:// address is required";
+  let url;
+  try {
+    url = new URL(u);
+  } catch {
+    return "not an address";
+  }
+  if (url.protocol !== "https:") return "https:// only";
+  if (url.username || url.password) return "no user name or password in the address";
+  if (url.hash) return "no #fragment";
+  return null;
 }
 
 function sha256Hex(buf) {
@@ -116,8 +151,11 @@ function createMakerControl(depsIn) {
   const now = deps.now || (() => Date.now());
   const onChange = typeof deps.onChange === "function" ? deps.onChange : () => {};
 
-  let draft = null; // the normalized draft behind the current config
-  let configHash = null; // sha256 of the config bytes swap-cli checked
+  let draft = null; // the normalized draft behind the checked draft config
+  let configHash = null; // sha256 of the DRAFT config bytes swap-cli checked (what the next confirmation binds)
+  let liveDraft = null; // the confirmed draft (the live config's)
+  let serial = Promise.resolve(); // setDraft and requestLive run one at a time
+  let recoveryOnly = false; // relaunch: the host watches active swaps, no new offers
   let checkErrors = [];
   let armedHash = null; // live mode is armed for exactly this hash
   let host = null; // { child, status, lastStatusAt }
@@ -163,15 +201,31 @@ function createMakerControl(depsIn) {
     }
   };
 
-  /** The hot wallet (mm_vault spending key) is a swap-cli wallet file under <data>/maker/vault, sealed with maker-vault-pass. */
-  const hotAddress = async () => {
-    if (!fs.existsSync(paths.spendingWallet)) {
-      const r = await withVaultPass((pass) => deps.run(swapCli(), ["wallet", "new", "--out", paths.spendingWallet, "--passphrase-stdin"], { stdin: pass }));
-      if (!r || r.code !== 0) throw new MakerControlError("the hot wallet could not be made", 500);
+  /** The hot wallet (mm_vault spending key) is a swap-cli wallet file under <data>/maker/vault, sealed with maker-vault-pass. Its address
+   * is what `wallet new` prints; it is kept in vault/hot-address.json (public). `create: false` answers null when there is none yet. */
+  const hotAddress = async ({ create = true } = {}) => {
+    if (fs.existsSync(paths.hotAddress)) {
+      let a = null;
+      try {
+        a = JSON.parse(fs.readFileSync(paths.hotAddress, "utf8")).address;
+      } catch {
+        a = null;
+      }
+      if (typeof a === "string" && NOID_ADDR_RE.test(a) && fs.existsSync(paths.spendingWallet)) return a;
+      throw new MakerControlError("the hot wallet record is damaged", 500);
     }
-    const r = await deps.run(swapCli(), ["wallet", "address", paths.spendingWallet], {});
-    const addr = r && r.code === 0 ? String(r.stdout).trim().split(/\s+/).pop() : "";
-    if (!NOID_ADDR_RE.test(addr)) throw new MakerControlError("the hot wallet address could not be read", 500);
+    if (fs.existsSync(paths.spendingWallet)) throw new MakerControlError("the hot wallet has no address record", 500);
+    if (!create) return null;
+    const r = await withVaultPass((pass) => deps.run(swapCli(), ["wallet", "new", "--out", paths.spendingWallet, "--passphrase-stdin"], { stdin: pass }));
+    if (!r || r.code !== 0) throw new MakerControlError("the hot wallet could not be made", 500);
+    let addr = null;
+    try {
+      addr = JSON.parse(String(r.stdout)).address;
+    } catch {
+      addr = null;
+    }
+    if (typeof addr !== "string" || !NOID_ADDR_RE.test(addr)) throw new MakerControlError("the hot wallet address could not be read", 500);
+    writeOwnerOnly(fs, paths.hotAddress, Buffer.from(JSON.stringify({ address: addr }) + "\n", "utf8"), platform);
     return addr;
   };
 
@@ -185,70 +239,126 @@ function createMakerControl(depsIn) {
     }
   };
 
+  /** Live mode off (drain finished, restarts exhausted): "Go live" is offered again for the checked draft. */
   const disarm = (why) => {
-    if (armedHash !== null) {
-      armedHash = null;
-      lastError = why || null;
+    armedHash = null;
+    if (why) lastError = why;
+    for (const r of [PAUSE.drain, PAUSE.edited]) pauses.delete(r);
+  };
+
+  /** The vault's own parameters when it exists (they fix budget, cap, hot and cold keys), else null. */
+  const vaultParams = () => {
+    if (!fs.existsSync(paths.mmVault)) return null;
+    try {
+      const v = JSON.parse(fs.readFileSync(paths.mmVault, "utf8"));
+      return v && v.params && typeof v.params === "object" ? v.params : null;
+    } catch {
+      throw new MakerControlError("the vault file cannot be read", 500);
     }
   };
 
-  /** Turns the draft into the Rust config: `maker init` writes it, the markets are set for P1, `maker check` validates it. */
-  async function setDraft(raw) {
-    const d = validateDraft(raw);
-    ensureDirs();
-    const hot = await hotAddress();
-    if (hot === d.coldRecoveryAddress) throw new MakerControlError("the cold recovery address must not be the hot wallet");
-    const chain = P1_NETWORKS[d.network];
-    const init = await deps.run(
-      swapCli(),
-      [
-        "maker", "init", "--out", paths.config, "--state", paths.rustState,
-        "--spending-key", hot, "--recovery-key", d.coldRecoveryAddress,
-        "--chain", chain, "--asset", d.assets[0].toLowerCase(),
-        "--budget-micronoid", d.budgetMicro, "--max-payout-micronoid", d.capMicro,
-        "--require-dual-rpc", "--force",
-      ],
-      {},
-    );
-    if (!init || init.code !== 0) {
-      disarm("the settings changed");
-      configHash = null;
-      checkErrors = [firstLine(init && init.stderr) || "the settings were refused"];
+  const serialized = (fn) => {
+    const run = serial.then(fn, fn);
+    serial = run.catch(() => {});
+    return run;
+  };
+
+  /**
+   * Turns the draft into a CHECKED DRAFT config (state/maker-config.draft.json): `maker init` writes it, the markets are set for P1, `maker
+   * check` validates it. The live config is not touched: only a confirmation (requestLive) promotes a draft. While live, a draft that differs
+   * from the confirmed config holds new offers ("settings_changed") until it is confirmed: an edit disarms.
+   */
+  function setDraft(raw) {
+    return serialized(async () => {
+      const d = validateDraft(raw);
+      ensureDirs();
+      const hot = await hotAddress({ create: true });
+      if (hot === d.coldRecoveryAddress) throw new MakerControlError("the cold recovery address must not be the hot wallet");
+      const chain = P1_NETWORKS[d.network];
+      const vp = vaultParams();
+      let start;
+      let period = DEFAULT_PERIOD_BLOCKS;
+      let recoverAt;
+      if (vp) {
+        const fixed = [];
+        if (vp.spending_key_hex !== hot) fixed.push("hot wallet");
+        if (vp.recovery_key_hex !== d.coldRecoveryAddress) fixed.push(`cold recovery address (${vp.recovery_key_hex})`);
+        if (String(vp.budget_micronoid) !== d.budgetMicro) fixed.push(`budget (${microText(String(vp.budget_micronoid))} NOID)`);
+        if (String(vp.max_payout_micronoid) !== d.capMicro) fixed.push(`per-swap cap (${microText(String(vp.max_payout_micronoid))} NOID)`);
+        if (fixed.length) {
+          throw new MakerControlError(`the vault already made fixes the ${fixed.join(", ")}; changing them needs a new vault, which this version does not make while one exists`, 409);
+        }
+        start = vp.start_height;
+        period = vp.period_blocks;
+        recoverAt = vp.recover_at;
+      } else {
+        const tip = typeof deps.noidTip === "function" ? deps.noidTip() : null;
+        if (!Number.isSafeInteger(tip) || tip <= 0) throw new MakerControlError("the Parano1d node's height is not known yet: check the node settings and try again", 503);
+        start = tip;
+        recoverAt = tip + period * RECOVER_AFTER_PERIODS;
+      }
+      const init = await deps.run(
+        swapCli(),
+        [
+          "maker", "init", "--out", paths.draftConfig, "--state", paths.draftRustState,
+          "--spending-key", hot, "--recovery-key", d.coldRecoveryAddress,
+          "--chain", chain, "--asset", d.assets[0].toLowerCase(),
+          "--start-height", String(start), "--period-blocks", String(period), "--recover-at", String(recoverAt),
+          "--budget-micronoid", d.budgetMicro, "--max-payout-micronoid", d.capMicro,
+          "--require-dual-rpc", "--force",
+        ],
+        {},
+      );
+      try {
+        fs.rmSync(paths.draftRustState, { force: true }); // init's scratch state: the live engine keeps its own
+      } catch {
+        /* nothing to remove */
+      }
       draft = d;
-      return { ok: false, errors: checkErrors };
-    }
-    const cfg = JSON.parse(fs.readFileSync(paths.config, "utf8"));
-    const template = Array.isArray(cfg.markets) && cfg.markets[0] ? cfg.markets[0] : null;
-    if (!template) throw new MakerControlError("the config has no market", 500);
-    cfg.markets = d.assets.map((a) => ({
-      ...template,
-      chain,
-      asset: a.toLowerCase(),
-      enabled: true,
-      buy_noid_enabled: false, // P1: sell-noid only
-      sell_noid_enabled: true,
-      base_spread_bps: d.spreadBps,
-    }));
-    if (cfg.risk && typeof cfg.risk === "object") {
-      cfg.risk.max_single_swap_noid_micro = Number(d.capMicro);
-      cfg.risk.max_total_open_noid_micro = Number(d.budgetMicro);
-      cfg.risk.require_dual_rpc = true;
-    }
-    const bytes = Buffer.from(JSON.stringify(cfg, null, 2) + "\n", "utf8");
-    writeOwnerOnly(fs, paths.config, bytes, platform);
-    const check = await deps.run(swapCli(), ["maker", "check", "--config", paths.config], {});
-    const hash = sha256Hex(bytes);
-    if (hash !== configHash) disarm("the settings changed");
-    draft = d;
-    if (!check || check.code !== 0) {
-      configHash = null;
-      checkErrors = [firstLine(check && check.stderr) || "swap-cli maker check refused the settings"];
-      return { ok: false, errors: checkErrors };
-    }
-    configHash = hash;
-    checkErrors = [];
-    return { ok: true, hash, ethAddress: ethAddress(), hotAddress: hot };
+      if (!init || init.code !== 0) {
+        configHash = null;
+        checkErrors = [firstLine(init && init.stderr) || "the settings were refused"];
+        holdIfEdited();
+        return { ok: false, errors: checkErrors };
+      }
+      const cfg = JSON.parse(fs.readFileSync(paths.draftConfig, "utf8"));
+      const template = Array.isArray(cfg.markets) && cfg.markets[0] ? cfg.markets[0] : null;
+      if (!template) throw new MakerControlError("the config has no market", 500);
+      cfg.markets = d.assets.map((a) => ({
+        ...template,
+        chain,
+        asset: a.toLowerCase(),
+        enabled: true,
+        buy_noid_enabled: false, // P1: sell-noid only
+        sell_noid_enabled: true,
+        base_spread_bps: d.spreadBps,
+      }));
+      if (cfg.risk && typeof cfg.risk === "object") {
+        cfg.risk.max_single_swap_noid_micro = Number(d.capMicro);
+        cfg.risk.max_total_open_noid_micro = Number(d.budgetMicro);
+        cfg.risk.require_dual_rpc = true;
+      }
+      const bytes = Buffer.from(JSON.stringify(cfg, null, 2) + "\n", "utf8");
+      writeOwnerOnly(fs, paths.draftConfig, bytes, platform);
+      const check = await deps.run(swapCli(), ["maker", "check", "--config", paths.draftConfig], {});
+      if (!check || check.code !== 0) {
+        configHash = null;
+        checkErrors = [firstLine(check && check.stderr) || "swap-cli maker check refused the settings"];
+        holdIfEdited();
+        return { ok: false, errors: checkErrors };
+      }
+      configHash = sha256Hex(bytes);
+      checkErrors = [];
+      holdIfEdited();
+      return { ok: true, hash: configHash, ethAddress: ethAddress(), hotAddress: hot };
+    });
   }
+
+  /** An edit disarms: while live, a checked draft that is not the confirmed config holds new offers until it is confirmed. */
+  const holdIfEdited = () => {
+    if (armedHash === null) return;
+    setPause(PAUSE.edited, configHash !== armedHash);
+  };
 
   /** Re-reads the config file: if its bytes no longer hash to the armed hash, live mode is off (an edit from anywhere disarms). */
   const configStillArmed = () => {
@@ -304,7 +414,7 @@ function createMakerControl(depsIn) {
   function startHost() {
     intentionalStop = false;
     const noid = deps.noid();
-    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(draft ? draft.network : null) : null) || {};
+    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(liveDraft ? liveDraft.network : null) : null) || {};
     const relays = typeof deps.relays === "function" ? deps.relays() : [];
     const child = deps.spawn(deps.execPath, [deps.hostScript], {
       env: minimalEnv(platform, { ELECTRON_RUN_AS_NODE: "1" }),
@@ -326,8 +436,8 @@ function createMakerControl(depsIn) {
           tools: deps.tools,
           addresses: addressesCache || {},
           cli: { noidRpc: noid.primary, noidRpc2: noid.secondary, ethRpc: eth.primary || null, ethRpc2: eth.secondary || null, requireDualNode: true },
-          limits: { maxConcurrentSwaps: noid.remote ? 1 : 4, maxSwapNoidMicro: draft ? draft.capMicro : "0" },
-          allowProduction: draft && draft.network === "mainnet",
+          limits: outflowLimits(liveDraft, noid.remote ? 1 : 4),
+          allowProduction: !!liveDraft && liveDraft.network === "mainnet",
           pausedAtStart: [...pauses],
         },
         sec,
@@ -363,18 +473,21 @@ function createMakerControl(depsIn) {
       stopProducer();
       // SIGKILL-safe restart: the state file and the ledger are on disk, and the new host is recovery-first (executor.start).
       // Active swaps keep their claim/refund deadlines only if the engine runs, so an unexpected exit while armed restarts it.
-      if (!intentionalStop && armedHash !== null && configStillArmed() && restarts < MAX_RESTARTS) {
+      const wanted = (armedHash !== null && configStillArmed()) || recoveryOnly;
+      if (!intentionalStop && wanted && restarts < MAX_RESTARTS) {
         restarts += 1;
         lastError = "the liquidity engine stopped unexpectedly; it restarted recovery-first";
         const t = (deps.setTimeout || setTimeout)(() => {
-          if (!host && !intentionalStop && armedHash !== null) {
+          if (!host && !intentionalStop && ((armedHash !== null && configStillArmed()) || recoveryOnly)) {
             startHost();
-            if (!producer) startProducer();
+            if (!producer && !recoveryOnly) startProducer();
           }
         }, RESTART_DELAY_MS);
         if (t && typeof t.unref === "function") t.unref();
       } else if (!intentionalStop && code !== 0) {
-        lastError = "the liquidity engine stopped; open Provide Liquidity to start it again";
+        if (armedHash !== null) disarm("the liquidity engine kept stopping; check the settings and go live again");
+        else lastError = "the liquidity engine stopped; open Provide Liquidity to start it again";
+        recoveryOnly = false;
       }
       onChange(atStake());
     });
@@ -389,8 +502,14 @@ function createMakerControl(depsIn) {
         for (const r of resumeWaiting) setPause(r, false);
         resumeWaiting = new Set();
       }
-      if (drainStartedAt !== null && Array.isArray(msg.status.activeSwaps) && msg.status.activeSwaps.length === 0) {
+      const none = Array.isArray(msg.status.activeSwaps) && msg.status.activeSwaps.length === 0;
+      if (drainStartedAt !== null && none) {
         drainStartedAt = null;
+        disarm(null);
+        stopChildren();
+      } else if (recoveryOnly && none && msg.status.recoveryPending === false) {
+        recoveryOnly = false; // relaunch check done: nothing to watch
+        pauses.delete(PAUSE.relaunch);
         stopChildren();
       }
       onChange(atStake());
@@ -401,12 +520,12 @@ function createMakerControl(depsIn) {
 
   function startProducer() {
     const noid = deps.noid();
-    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(draft ? draft.network : null) : null) || {};
+    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(liveDraft ? liveDraft.network : null) : null) || {};
     const args = [
       "maker", "run", "--config", paths.config, "--state", paths.rustState, "--quotes-out", paths.quotesFile,
       "--write", "--live", "--i-understand-live-maker", "--interval-secs", "30",
     ];
-    if (typeof deps.priceUrl === "function" && deps.priceUrl()) args.push("--price-url", deps.priceUrl());
+    if (liveDraft && liveDraft.priceUrl) args.push("--price-url", liveDraft.priceUrl);
     if (noid.primary) args.push("--noid-rpc", noid.primary);
     if (noid.secondary) args.push("--noid-rpc-2", noid.secondary);
     if (eth.primary) args.push("--eth-rpc", eth.primary);
@@ -450,25 +569,90 @@ function createMakerControl(depsIn) {
     return exited;
   }
 
-  async function requestLive(hash) {
-    if (typeof hash !== "string" || hash !== configHash) throw new MakerControlError("the settings changed: check them again", 409);
-    if (unsafeNow()) throw new MakerControlError("New swaps are paused in this version by a signed security notice.", 409);
-    if (sha256Hex(fs.readFileSync(paths.config)) !== hash) throw new MakerControlError("the settings file changed: check them again", 409);
-    const d = draft;
-    const ok = confirm(
-      `Go live: sell NOID for ${d.assets.join(", ")} on Ethereum ${d.network}?`,
-      hash,
-      `Budget ${microText(d.budgetMicro)} NOID, at most ${microText(d.capMicro)} NOID per swap, spread ${(d.spreadBps / 100).toFixed(2)} %.\nThe program keeps running while a swap is active.`,
-    );
-    if (!ok) return { ok: false, cancelled: true };
-    addressesCache = { makerNoid: await hotAddress(), ethAddress: ethAddress() };
-    armedHash = hash;
-    lastError = null;
+  /**
+   * The confirmation (I6): bound to sha256 of the checked draft. The draft is re-read after the dialog returns; only then is it promoted to
+   * the live config (and the vault file made from it, once). Runs after any setDraft in flight.
+   */
+  function requestLive(hash) {
+    return serialized(async () => {
+      if (typeof hash !== "string" || hash !== configHash || !draft) throw new MakerControlError("the settings changed: check them again", 409);
+      if (unsafeNow()) throw new MakerControlError("New swaps are paused in this version by a signed security notice.", 409);
+      const readDraft = () => {
+        try {
+          return fs.readFileSync(paths.draftConfig);
+        } catch {
+          return null;
+        }
+      };
+      const before = readDraft();
+      if (!before || sha256Hex(before) !== hash) throw new MakerControlError("the settings file changed: check them again", 409);
+      const d = draft;
+      const ok = confirm(
+        `Go live: sell NOID for ${d.assets.join(", ")} on Ethereum ${d.network}?`,
+        hash,
+        `Budget ${microText(d.budgetMicro)} NOID, at most ${microText(d.capMicro)} NOID per swap, spread ${(d.spreadBps / 100).toFixed(2)} %.\nThe program keeps running while a swap is active.`,
+      );
+      if (!ok) return { ok: false, cancelled: true };
+      const bytes = readDraft(); // the dialog is modal and synchronous: re-hash what is promoted
+      if (!bytes || sha256Hex(bytes) !== hash || hash !== configHash) throw new MakerControlError("the settings changed while the dialog was open: check them again", 409);
+      if (unsafeNow()) throw new MakerControlError("New swaps are paused in this version by a signed security notice.", 409);
+      const hot = await hotAddress({ create: false });
+      if (!hot) throw new MakerControlError("the hot wallet is missing: check the settings again", 409);
+      if (!fs.existsSync(paths.mmVault)) await makeVault(JSON.parse(bytes.toString("utf8")), hot, d);
+      // a running engine read the previous config at start: restart it on the new one (recovery-first)
+      if ((host || producer) && armedHash !== hash) await stopChildren();
+      writeOwnerOnly(fs, paths.config, bytes, platform);
+      const pub = { network: d.network, assets: d.assets, budgetMicro: d.budgetMicro, capMicro: d.capMicro, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress, priceUrl: d.priceUrl };
+      writeOwnerOnly(fs, paths.ui, Buffer.from(JSON.stringify(pub) + "\n", "utf8"), platform);
+      liveDraft = d;
+      addressesCache = { makerNoid: hot, ethAddress: ethAddress() };
+      armedHash = hash;
+      recoveryOnly = false;
+      for (const r of [PAUSE.edited, PAUSE.relaunch, PAUSE.drain]) setPause(r, false);
+      drainStartedAt = null;
+      lastError = null;
+      restarts = 0;
+      if (!host) startHost();
+      if (!producer) startProducer();
+      onChange(atStake());
+      return { ok: true, live: true };
+    });
+  }
+
+  /** The vault file (offline: parameters only; the person funds its on-chain root from the funding card). Made once, from the confirmed config. */
+  async function makeVault(cfg, hot, d) {
+    const mv = cfg && cfg.mm_vault;
+    if (!mv || mv.spending_key_hex !== hot) throw new MakerControlError("the settings do not name the hot wallet: check them again", 409);
+    const args = [
+      "mm-vault", "create", "--out", paths.mmVault, "--vault-id", `maker-${d.network}`,
+      "--spending-key", hot, "--recovery-key", mv.recovery_key_hex,
+      "--start-height", String(mv.start_height), "--period-blocks", String(mv.period_blocks),
+      "--budget-micronoid", String(mv.budget_micronoid), "--max-payout-micronoid", String(mv.max_payout_micronoid),
+      "--max-fee-micronoid", String(mv.max_fee_micronoid), "--min-retained-micronoid", String(mv.min_retained_micronoid),
+      "--recover-at", String(mv.recover_at), "--json",
+    ];
+    const r = await deps.run(swapCli(), args, {});
+    if (!r || r.code !== 0) throw new MakerControlError(`the vault could not be made: ${firstLine(r && r.stderr) || "swap-cli refused"}`, 500);
+  }
+
+  /** After a quit or crash: the confirmed config and an executor state exist -> the host runs recovery-only (no new offers, no dialog). */
+  function resumeOnLaunch() {
+    if (host || armedHash !== null) return false;
+    if (!fs.existsSync(paths.executorState) || !fs.existsSync(paths.config) || !fs.existsSync(paths.ui)) return false;
+    try {
+      const pub = JSON.parse(fs.readFileSync(paths.ui, "utf8"));
+      if (!pub || !Object.prototype.hasOwnProperty.call(P1_NETWORKS, pub.network)) return false;
+      liveDraft = pub;
+      addressesCache = { makerNoid: fs.existsSync(paths.hotAddress) ? JSON.parse(fs.readFileSync(paths.hotAddress, "utf8")).address : null, ethAddress: ethAddress() };
+    } catch {
+      return false;
+    }
+    recoveryOnly = true;
     restarts = 0;
-    if (!host) startHost();
-    if (!producer) startProducer();
+    pauses.add(PAUSE.relaunch);
+    startHost();
     onChange(atStake());
-    return { ok: true, live: true };
+    return true;
   }
 
   async function clearHalt(hash) {
@@ -478,6 +662,12 @@ function createMakerControl(depsIn) {
     const r = await deps.run(deps.execPath, [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--clear-halt", "--json"], {
       env: { ELECTRON_RUN_AS_NODE: "1" },
     });
+    if (armedHash !== null && configStillArmed()) {
+      restarts = 0;
+      startHost(); // recovery-first; quoting resumes once it has ticked clean
+      if (!producer) startProducer();
+    }
+    onChange(atStake());
     return { ok: !!r && r.code === 0 };
   }
 
@@ -516,6 +706,7 @@ function createMakerControl(depsIn) {
     const active = activeSwaps();
     if (active.length === 0) {
       drainStartedAt = null;
+      disarm(null);
       stopChildren();
     }
     return { ...status(), drainEtaSeconds: active.length === 0 ? 0 : active.length * DEFAULT_AVG_SWAP_S };
@@ -579,11 +770,15 @@ function createMakerControl(depsIn) {
             perSwapCapNoid: microText(draft.capMicro),
             spreadBps: draft.spreadBps,
             coldRecoveryAddress: draft.coldRecoveryAddress,
+            priceUrl: draft.priceUrl,
           }
         : null,
       configHash,
       checkErrors,
       armed: armedHash !== null && armedHash === configHash,
+      liveConfig: liveDraft ? { network: liveDraft.network, assets: liveDraft.assets, budgetNoid: microText(liveDraft.budgetMicro), perSwapCapNoid: microText(liveDraft.capMicro), spreadBps: liveDraft.spreadBps } : null,
+      editedWhileLive: armedHash !== null && configHash !== armedHash,
+      recoveryOnly,
       live,
       engineRunning: host !== null,
       quoting: live && pauses.size === 0 && !hs.halted && !hs.recoveryPending,
@@ -606,7 +801,7 @@ function createMakerControl(depsIn) {
 
   /** Public addresses for the page. A read: the hot wallet is made by the first settings check, never here. */
   async function addresses() {
-    const hot = fs.existsSync(paths.spendingWallet) ? await hotAddress() : null;
+    const hot = await hotAddress({ create: false });
     return { hotWallet: hot, ethHotWallet: ethAddress() };
   }
 
@@ -624,7 +819,24 @@ function createMakerControl(depsIn) {
     attachPower,
     checkUnsafe,
     addresses,
+    resumeOnLaunch,
     stop: stopChildren,
+  };
+}
+
+/**
+ * The executor's hard limits (live mode refuses to start without the rolling NOID outflow caps): a day never pays out more than the
+ * budget (one vault period), an hour never more than the swaps that may run at once.
+ */
+function outflowLimits(d, concurrent) {
+  const cap = BigInt(d && d.capMicro ? d.capMicro : "0");
+  const budget = BigInt(d && d.budgetMicro ? d.budgetMicro : "0");
+  const perHour = cap * BigInt(concurrent) < budget ? cap * BigInt(concurrent) : budget;
+  return {
+    maxConcurrentSwaps: concurrent,
+    maxSwapNoidMicro: cap.toString(),
+    maxHourlyNoidOutflowMicro: perHour.toString(),
+    maxDailyNoidOutflowMicro: budget.toString(),
   };
 }
 
@@ -695,4 +907,4 @@ function minimalEnv(platform, extra) {
   return { ...out, ...extra };
 }
 
-module.exports = { createMakerControl, validateDraft, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, PAUSE };
+module.exports = { createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, PAUSE };

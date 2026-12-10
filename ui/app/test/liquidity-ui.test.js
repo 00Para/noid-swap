@@ -45,3 +45,98 @@ test("helpers: the spread in % becomes basis points within 0.10 % .. 20 %, and t
   assert.equal(P._etaText(45 * 60), "about 45 min");
   assert.equal(P._etaText(3 * 3600), "about 3 h");
 });
+
+test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; check -> Go live posts the checked hash; the edit hides Go live at once", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const HASH = "c3".repeat(32);
+  let status = {
+    scope: { chain: "Ethereum L1", side: "sell-noid", assets: ["ETH", "USDC", "USDT"] },
+    draft: null,
+    configHash: null,
+    checkErrors: [],
+    armed: false,
+    live: false,
+    engineRunning: false,
+    quoting: false,
+    paused: [],
+    remote: true,
+    remoteCaps: { noid: "2,000 NOID" },
+    halted: false,
+    haltReasons: [],
+    activeSwaps: [],
+    needsYou: [],
+    draining: false,
+    unsafeNotice: false,
+    lastError: null,
+    recoveryOnly: false,
+    editedWhileLive: false,
+    budgetNote: "Budget note.",
+  };
+  const posts = [];
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: null, ethHotWallet: "0x" + "12".repeat(20) } }),
+      "POST /api/maker/draft": (_u, body) => {
+        posts.push(["draft", body]);
+        status = { ...status, configHash: HASH, draft: { network: "sepolia", assets: ["ETH"], budgetNoid: "250", perSwapCapNoid: "25", spreadBps: 75, coldRecoveryAddress: "b".repeat(64), priceUrl: "https://p.example/n.json" } };
+        return { status: 200, body: { ok: true, hash: HASH } };
+      },
+      "POST /api/maker/live": (_u, body) => {
+        posts.push(["live", body]);
+        status = { ...status, armed: true, live: true, engineRunning: true, quoting: true };
+        return { status: 200, body: { ok: true, live: true } };
+      },
+    }),
+  });
+  await page.flush();
+  const btn = page.byId("pg-lp-toggle");
+  assert.ok(btn, "the program bar has its own Provide Liquidity button (the operator strip is hidden in program mode)");
+  assert.equal(page.byId("lp-root").hidden, true);
+  assert.equal(page.calls.some((c) => c.url.startsWith("/api/maker/")), false, "nothing is asked before the panel is opened");
+  await btn.click();
+  await page.flush();
+  assert.equal(page.byId("lp-root").hidden, false);
+  assert.equal(page.byId("pg-lp-toggle").getAttribute("aria-expanded"), "true");
+  assert.ok(page.calls.some((c) => c.url === "/api/maker/status" && c.headers["x-swap-token"]));
+  const root = page.byId("lp-root");
+  assert.match(textOf(root), /Remote nodes: at most 2,000 NOID per swap/);
+  assert.doesNotMatch(textOf(root), /Go live/);
+
+  const type = async (id, v) => {
+    const n = page.byId(id);
+    n.value = v;
+    await n.fire("input");
+  };
+  await type("lp-budget", "250");
+  await type("lp-cap", "25");
+  await type("lp-cold", "b".repeat(64));
+  await type("lp-price", "https://p.example/n.json");
+  const budgetNode = page.byId("lp-budget");
+  // a poll redraws the status, never the form
+  const poll = page.intervals.find((i) => i.ms === 5000);
+  assert.ok(poll, "the panel polls every 5 s while open");
+  await poll.f();
+  await page.flush();
+  assert.equal(page.byId("lp-budget"), budgetNode, "the input is the same node after a poll");
+  assert.equal(page.byId("lp-budget").value, "250");
+
+  const byText = (t) => root.all((n) => n.tag === "button" && textOf(n).trim() === t)[0];
+  await byText("Check settings").click();
+  await page.flush();
+  assert.deepEqual(posts[0], ["draft", { draft: { side: "sell-noid", network: "sepolia", assets: ["ETH"], budgetNoid: "250", perSwapCapNoid: "25", spreadBps: 75, coldRecoveryAddress: "b".repeat(64), priceUrl: "https://p.example/n.json" } }]);
+  assert.match(textOf(root), new RegExp(`fingerprint ${HASH.slice(0, 16)}`));
+  assert.ok(byText("Go live…"));
+  // an edit makes the check stale: Go live goes at once
+  await type("lp-spread", "1.5");
+  assert.equal(byText("Go live…"), undefined);
+  await byText("Check settings").click();
+  await page.flush();
+  await byText("Go live…").click();
+  await page.flush();
+  assert.deepEqual(posts.at(-1), ["live", { hash: HASH }]);
+  assert.match(textOf(root), /Offering/);
+  assert.ok(byText("Pause new offers") && byText("Drain active swaps"));
+});
