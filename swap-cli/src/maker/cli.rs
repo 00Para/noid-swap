@@ -441,6 +441,9 @@ struct ExportedQuoteItem {
     btc_pubkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     btc_address: Option<String>,
+    /// [v0.8.0 P1-5] gas (wei) set aside for this swap; the in-app executor passes it to `maker reserve --gas-wei`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gas_reserved_wei: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -528,6 +531,7 @@ fn quote_to_exported_item(
         expires_at: q.expires_at,
         btc_pubkey: item_btc_pubkey,
         btc_address: item_btc_address,
+        gas_reserved_wei: q.gas_reserved_wei.clone(),
     })
 }
 
@@ -1906,6 +1910,8 @@ fn gather_tick_inputs(
     };
 
     // 2. Counterparty chain health: offline fixture OR live dual-RPC/dual-explorer ETH/SOL/BTC watchers.
+    let mut eth_gas: Option<crate::maker::pricing::GasQuote> = None;
+    let mut eth_gas_issue: Option<String> = None;
     let chain_health = if let Some(path) = &src.chain_health_fixture {
         load_chain_health_fixture(path)?
     } else {
@@ -1939,6 +1945,12 @@ fn gather_tick_inputs(
                         &raw_eth_urls,
                     );
                     health_list.push(ch);
+                    // [v0.8.0 P1-5] the gas oracle, from the same two nodes
+                    let url_refs: Vec<&str> = raw_eth_urls.iter().map(String::as_str).collect();
+                    match crate::maker::watchers::poll_eth_gas_price(rpc1.as_ref(), rpc2.as_deref(), now_unix, &url_refs) {
+                        Ok(g) => eth_gas = Some(g),
+                        Err(e) => eth_gas_issue = Some(e),
+                    }
                 }
             } else if chain.is_sol() {
                 if let Some(sol_url1) = &src.sol_rpc {
@@ -2085,6 +2097,10 @@ fn gather_tick_inputs(
         )
     };
 
+    if let Some(issue) = eth_gas_issue {
+        // the gas breaker in the ladder then stops the Ethereum quotes (cost terms apply when live)
+        eprintln!("maker: gas oracle unavailable: {issue}");
+    }
     Ok(MakerTickInputs {
         now_unix,
         noid_tip,
@@ -2098,6 +2114,7 @@ fn gather_tick_inputs(
         price_result,
         kill_switch_active: false,
         proof_pool_ready_count: src.proof_pool_ready_count,
+        eth_gas,
     })
 }
 

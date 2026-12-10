@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{MakerAsset, MakerChain, MakerConfig, MakerMode};
 use super::pricing::{
+    GasQuote,
     compute_quote_ladder_detailed, validate_price_breakers, LadderContext, QuoteLevel, QuoteSide,
     ReferencePrices,
 };
@@ -68,6 +69,8 @@ pub struct MakerTickInputs {
     pub price_result: Result<ReferencePrices, String>,
     pub kill_switch_active: bool,
     pub proof_pool_ready_count: Option<usize>,
+    /// [v0.8.0 P1-5] The latest Ethereum gas price (both nodes' `eth_gasPrice`, the larger one), when an Ethereum node was asked.
+    pub eth_gas: Option<GasQuote>,
 }
 
 /// Structured, JSON-serializable decision report emitted by [`MakerEngine::tick`].
@@ -538,6 +541,9 @@ impl MakerEngine {
                     vault_balance_micronoid: ladder_vault_balance,
                     disabled_chains: &disabled_chains,
                     disable_sell_noid,
+                    eth_gas: inputs.eth_gas,
+                    // live quotes carry the option premium and the gas fee floor; a stale gas price then stops quoting
+                    cost_terms: auth.live_flag,
                 };
 
                 if let Err(breakers) = validate_price_breakers(&ctx) {

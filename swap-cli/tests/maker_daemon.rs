@@ -148,6 +148,8 @@ fn healthy_tick_inputs(chain: MakerChain, tip: u64) -> MakerTickInputs {
         price_result: Ok(sample_prices(NOW_UNIX - 10)),
         kill_switch_active: false,
         proof_pool_ready_count: Some(4),
+        // v0.8.0 P1-5: live Ethereum quoting needs a fresh gas price (1 gwei)
+        eth_gas: chain.is_eth().then_some(swap_cli::maker::pricing::GasQuote { gas_price_wei: 1_000_000_000, observed_at: NOW_UNIX - 5 }),
     }
 }
 
@@ -595,6 +597,8 @@ fn price_circuit_breakers_stale_future_spread_jump_and_depeg() {
             vault_balance_micronoid: 11_000_000_000,
             disabled_chains: &[],
             disable_sell_noid: false,
+            eth_gas: None,
+            cost_terms: false,
         };
         compute_quote_ladder(&ctx)
     };
@@ -659,6 +663,8 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         vault_balance_micronoid: 20_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let quotes = compute_quote_ladder(&ctx_neutral).unwrap();
     let buys: Vec<_> = quotes.iter().filter(|q| q.side == QuoteSide::BuyNoid).collect();
@@ -744,6 +750,8 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let sol_out = compute_quote_ladder_detailed(&sol_ctx).unwrap();
     assert!(sol_out.quotes.is_empty());
@@ -767,6 +775,8 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let sol_quotes = compute_quote_ladder(&sol_ctx_ok).unwrap();
     assert!(!sol_quotes.is_empty());
@@ -1436,6 +1446,8 @@ fn audit_medium3_safetrade_future_secondary_ticker_and_cross_ticker_skew() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let errs = validate_price_breakers(&ctx).unwrap_err();
     assert!(
@@ -1513,6 +1525,8 @@ fn audit_medium5_usdt_conversion_stablecoin_spread_and_live_peg_observability() 
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let errs = validate_price_breakers(&ctx).unwrap_err();
     assert!(
@@ -1576,6 +1590,8 @@ fn audit_medium6_inverted_and_zero_price_pair_rejected() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let errs = validate_price_breakers(&ctx).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("inverted")), "{errs:?}");
@@ -1653,6 +1669,8 @@ fn audit_medium9_eth_usdt_usdc_profile_quote_caps() {
         vault_balance_micronoid: 101_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let quotes = compute_quote_ladder(&ctx).unwrap();
     assert!(!quotes.is_empty());
@@ -2651,6 +2669,7 @@ fn stage3a_live_dual_rpc_end_to_end_noid_eth_sol_prices_and_quotes_out() {
         let ts = format!("0x{:x}", now.saturating_sub(15));
         MockHttpServer::spawn_rpc(move |method, params| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")), // 11155111 Sepolia
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => {
                 let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
                 match tag {
@@ -2811,6 +2830,7 @@ fn stage3a_eth_watcher_fail_closed_single_node_wrong_chain_fork_stale_and_bad_by
                         null_finalized: bool| {
         ScriptedRpc(move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!(chain_hex)),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => {
                 let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
                 match tag {
@@ -3444,6 +3464,7 @@ fn sample_quote_level(chain: MakerChain, asset: MakerAsset, idx: usize) -> Quote
         quote_units: 100_000_000_000_000_000,
         clamped: false,
         expires_at: NOW_UNIX + 300,
+        gas_reserved_wei: None,
     }
 }
 
@@ -3638,6 +3659,7 @@ fn stage3_audit_high4_live_dual_rpc_non_mainnet_and_failing_second_rpc() {
         let ts = format!("0x{:x}", NOW_UNIX - 20);
         move |method: &str, _params: &Value| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -3720,6 +3742,7 @@ fn stage3_audit_high4_live_dual_rpc_non_mainnet_and_failing_second_rpc() {
         let ts = format!("0x{:x}", now.saturating_sub(15));
         move |method, _| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -3845,6 +3868,7 @@ fn stage3_audit_high5_eth_mainnet_sepolia_pins_and_eth_live_immutability() {
         let seen = Arc::clone(&seen_main_addrs);
         move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!("0x1")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -3919,6 +3943,7 @@ fn stage3_audit_high5_eth_mainnet_sepolia_pins_and_eth_live_immutability() {
         let seen = Arc::clone(&seen_sep_addrs);
         move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -4393,6 +4418,7 @@ fn stage3_v030_erc20_dual_rpc_and_multitick_live_run_soak() {
         let fresh_ts = fresh_ts.clone();
         ScriptedRpc(move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!(chain_hex)),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -4715,6 +4741,7 @@ fn stage3_v030_erc20_dual_rpc_and_multitick_live_run_soak() {
         let h101 = format!("0x{}", "dd".repeat(32));
         MockHttpServer::spawn_rpc(move |method, params| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

@@ -1824,6 +1824,8 @@ fn audit_m2_multi_vault_shard_pool_heterogeneous_sizing_fixed_recipient_tip_edge
         price_result: Ok(prices),
         kill_switch_active: false,
         proof_pool_ready_count: Some(2),
+        // v0.8.0 P1-5: a fresh gas price (0.01 gwei); only live ticks read it
+        eth_gas: Some(swap_cli::maker::pricing::GasQuote { gas_price_wei: 10_000_000, observed_at: NOW_UNIX - 5 }),
     };
 
     // Even though template config.mm_vault.recover_at passed, active shards keep MakerEngine NOT halted!

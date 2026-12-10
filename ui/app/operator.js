@@ -2543,6 +2543,7 @@
     const solPanel = window.NoidSolPanel || window.No1dSol;
     if (solPanel && typeof solPanel.init === "function") solPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph, chainGlyph });
     if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
+    if (window.NoidLiquidityPanel) window.NoidLiquidityPanel.init({ getToken: () => state.token, toast, copyButton });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, chainGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
       const foot = $("foot-note");

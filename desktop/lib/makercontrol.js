@@ -604,9 +604,10 @@ function createMakerControl(depsIn) {
     };
   }
 
+  /** Public addresses for the page. A read: the hot wallet is made by the first settings check, never here. */
   async function addresses() {
-    ensureDirs();
-    return { hotWallet: await hotAddress(), ethHotWallet: ethAddress() };
+    const hot = fs.existsSync(paths.spendingWallet) ? await hotAddress() : null;
+    return { hotWallet: hot, ethHotWallet: ethAddress() };
   }
 
   return {

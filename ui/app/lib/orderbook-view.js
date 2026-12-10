@@ -60,6 +60,7 @@ const MAKER_QUOTE_KEYS = new Set([
   ...MAKER_QUOTE_REQUIRED_KEYS,
   "btc_pubkey",
   "btc_address",
+  "gas_reserved_wei", // v0.8.0 P1-5: gas (wei) set aside for the swap, carried into the maker reservation
 ]);
 
 const MAKER_MODES = new Set(["dry-run", "live"]);
@@ -881,6 +882,13 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
 
     const effPriceRes = parsePositiveIntOrString(q.eff_price_e8, `quotes[${idx}].eff_price_e8`);
     if (!effPriceRes.ok) return effPriceRes;
+    let gasReservedWei = null;
+    if (q.gas_reserved_wei !== undefined) {
+      if (typeof q.gas_reserved_wei !== "string" || !/^(0|[1-9][0-9]{0,29})$/.test(q.gas_reserved_wei) || q.chain !== "eth") {
+        return fail("INVALID_FIELD", `quotes[${idx}].gas_reserved_wei must be a decimal wei amount on an Ethereum quote.`);
+      }
+      gasReservedWei = q.gas_reserved_wei;
+    }
 
     if (typeof q.expires_at !== "number" || !Number.isSafeInteger(q.expires_at) || q.expires_at <= doc.generated_at) {
       return fail("INVALID_EXPIRY", `quotes[${idx}].expires_at must be an integer after generated_at.`);
@@ -927,6 +935,7 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
       ttl_secs: q.expires_at - doc.generated_at,
       ...(btcPubkey ? { btc_pubkey: btcPubkey } : {}),
       ...(btcAddress ? { btc_address: btcAddress } : {}),
+      ...(gasReservedWei !== null ? { gas_reserved_wei: gasReservedWei } : {}),
     });
   }
 

@@ -1165,7 +1165,27 @@ pub struct QuoteLevel {
     pub clamped: bool,
     /// Quote expiration Unix timestamp (seconds).
     pub expires_at: u64,
+    /// [v0.8.0 P1-5] Gas (wei) set aside for this swap's own Ethereum transactions, when the gas fee floor applied. Carried into the
+    /// reservation (`swap-cli maker reserve --gas-wei`), so the ledger tracks gas per swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_reserved_wei: Option<String>,
 }
+
+/// [v0.8.0 P1-5] An observed Ethereum gas price (the larger of the two nodes' `eth_gasPrice`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GasQuote {
+    pub gas_price_wei: u128,
+    pub observed_at: u64,
+}
+
+/// A gas price older than this stops quoting on the Ethereum markets (when the cost terms apply).
+pub const MAX_GAS_AGE_SECS: u64 = 120;
+/// Gas units set aside per maker swap on Ethereum: the claim (or the refund) plus a margin for a repriced resend.
+pub const MAKER_ETH_GAS_UNITS_PER_SWAP: u128 = 200_000;
+/// A tier whose gas would need more than this half-spread is not quoted (uneconomic at the current gas price).
+pub const MAX_GAS_FLOOR_BPS: u32 = 1_000;
+/// The option premium: the taker holds a free option for the lock window, so every live quote's half-spread carries this much more.
+pub const OPTION_PREMIUM_BPS: u32 = 25;
 
 /// Inputs required by [`compute_quote_ladder`] and [`validate_price_breakers`].
 #[derive(Clone, Debug)]
@@ -1183,6 +1203,42 @@ pub struct LadderContext<'a> {
     pub vault_balance_micronoid: u64,
     pub disabled_chains: &'a [MakerChain],
     pub disable_sell_noid: bool,
+    /// [v0.8.0 P1-5] The latest observed Ethereum gas price.
+    pub eth_gas: Option<GasQuote>,
+    /// [v0.8.0 P1-5] Live quoting: the option premium and the gas fee floor apply, and a missing or stale gas price stops quoting on the
+    /// Ethereum markets.
+    pub cost_terms: bool,
+}
+
+impl LadderContext<'_> {
+    fn eth_market_active(&self) -> bool {
+        self.config
+            .markets
+            .iter()
+            .any(|m| m.enabled && m.chain.is_eth() && !self.disabled_chains.contains(&m.chain))
+    }
+
+    /// The gas cost of one maker swap in USD (`1e8`), on the ask side of ETH/USD (the dearer one), or why it cannot be known.
+    fn eth_gas_usd_e8(&self) -> Result<(u128, u128), String> {
+        let g = self.eth_gas.ok_or_else(|| "no Ethereum gas price observed".to_string())?;
+        let eth = self.prices.eth_usd.ok_or_else(|| "no ETH/USD price for the gas fee floor".to_string())?;
+        let wei = g
+            .gas_price_wei
+            .checked_mul(MAKER_ETH_GAS_UNITS_PER_SWAP)
+            .ok_or_else(|| "gas cost overflow".to_string())?;
+        let usd_e8 = mul_div_u128(wei, eth.ask_e8, 1_000_000_000_000_000_000, true)?;
+        Ok((wei, usd_e8))
+    }
+}
+
+/// [v0.8.0 P1-5] The smallest half-spread (bps) whose revenue on `notional_usd_e8` covers `gas_usd_e8`, plus one basis point: the NOID
+/// amount is rounded down from the tier, so the real notional is a little under it and the revenue must still cover the gas.
+pub fn gas_floor_bps(gas_usd_e8: u128, notional_usd_e8: u128) -> Option<u32> {
+    if notional_usd_e8 == 0 {
+        return None;
+    }
+    let bps = mul_div_u128(gas_usd_e8, BPS_DENOM, notional_usd_e8, true).ok()?;
+    u32::try_from(bps.checked_add(1)?).ok()
 }
 
 /// Detailed ladder result including non-fatal suppression/clamping warnings.
@@ -1278,6 +1334,26 @@ pub fn validate_price_breakers(ctx: &LadderContext<'_>) -> Result<(), Vec<String
     }
     if let Err(e) = feed.usdc_usd.validate() {
         breakers.push(format!("invalid usdc_usd price book: {e}"));
+    }
+
+    // 0b. [v0.8.0 P1-5] A missing, zero, future or stale gas price stops quoting on the Ethereum markets while the cost terms apply.
+    if ctx.cost_terms && ctx.eth_market_active() {
+        match ctx.eth_gas {
+            None => breakers.push("gas oracle breaker tripped: no Ethereum gas price observed".to_string()),
+            Some(g) if g.gas_price_wei == 0 => breakers.push("gas oracle breaker tripped: zero gas price".to_string()),
+            Some(g) if g.observed_at > ctx.now_unix.saturating_add(MAX_FUTURE_PRICE_SKEW_SECS) => {
+                breakers.push(format!("gas oracle breaker tripped: gas observed_at={} is in the future", g.observed_at));
+            }
+            Some(g) if ctx.now_unix.saturating_sub(g.observed_at) > MAX_GAS_AGE_SECS => breakers.push(format!(
+                "stale gas oracle breaker tripped: gas price age {}s exceeds {MAX_GAS_AGE_SECS}s",
+                ctx.now_unix.saturating_sub(g.observed_at)
+            )),
+            Some(_) => {
+                if let Err(e) = ctx.eth_gas_usd_e8() {
+                    breakers.push(format!("gas oracle breaker tripped: {e}"));
+                }
+            }
+        }
     }
 
     // 1. Stale-price, future-timestamp (checking max_observed_at!), and cross-ticker skew breakers.
@@ -1639,6 +1715,19 @@ pub fn compute_quote_ladder_detailed(
         };
         let profile_max_quote = market.chain.profile_max_quote_units(market.asset);
         let min_quote_units = market.chain.min_quote_units(market.asset);
+        // [v0.8.0 P1-5] The cost terms: the option premium on every tier, and on Ethereum the gas fee floor.
+        let premium_bps = if ctx.cost_terms { OPTION_PREMIUM_BPS } else { 0 };
+        let gas = if ctx.cost_terms && market.chain.is_eth() {
+            match ctx.eth_gas_usd_e8() {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    warnings.push(format!("market {}/{}: {e}; refusing to quote", market.chain, market.asset));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
 
         for side in [QuoteSide::BuyNoid, QuoteSide::SellNoid] {
             if side == QuoteSide::BuyNoid && !market.buy_noid_enabled {
@@ -1673,9 +1762,26 @@ pub fn compute_quote_ladder_detailed(
             let mut last_emitted_noid: Option<u64> = None;
 
             for (tier_index, &tier_usd_cents) in market.tiers_usd_cents.iter().enumerate() {
-                let half_spread_bps = market
+                let mut half_spread_bps = market
                     .base_spread_bps
-                    .saturating_add((tier_index as u32).saturating_mul(market.tier_spread_step_bps));
+                    .saturating_add((tier_index as u32).saturating_mul(market.tier_spread_step_bps))
+                    .saturating_add(premium_bps);
+                if let Some((_, gas_usd_e8)) = gas {
+                    // tier notional in USD 1e8: cents * 1e6
+                    let notional_e8 = u128::from(tier_usd_cents).saturating_mul(PRICE_SCALE / USD_CENTS_SCALE);
+                    match gas_floor_bps(gas_usd_e8, notional_e8) {
+                        Some(floor) if floor <= MAX_GAS_FLOOR_BPS => half_spread_bps = half_spread_bps.max(floor),
+                        _ => {
+                            warnings.push(format!(
+                                "market {}/{} {} tier {tier_index}: gas would need more than {MAX_GAS_FLOOR_BPS} bps of spread; suppressed",
+                                market.chain,
+                                market.asset,
+                                side.as_str()
+                            ));
+                            continue;
+                        }
+                    }
+                }
 
                 let min_allowed_skew =
                     MIN_BID_MULT_BPS - (BPS_DENOM as i128) + i128::from(half_spread_bps);
@@ -1790,6 +1896,21 @@ pub fn compute_quote_ladder_detailed(
                     continue;
                 }
 
+                // [v0.8.0 P1-5] After clamping, the spread on the real notional must still pay the gas.
+                if let Some((_, gas_usd_e8)) = gas {
+                    let notional_e8 = mul_div_u128(u128::from(noid_micro), eff_price_e8, NOID_MICRO_SCALE, false).unwrap_or(0);
+                    let revenue_e8 = mul_div_u128(notional_e8, u128::from(half_spread_bps), BPS_DENOM, false).unwrap_or(0);
+                    if revenue_e8 < gas_usd_e8 {
+                        warnings.push(format!(
+                            "market {}/{} {} tier {tier_index}: the clamped quote's spread does not cover gas; suppressed",
+                            market.chain,
+                            market.asset,
+                            side.as_str()
+                        ));
+                        continue;
+                    }
+                }
+
                 if last_emitted_noid.is_some_and(|prev| noid_micro <= prev) {
                     continue;
                 }
@@ -1820,6 +1941,7 @@ pub fn compute_quote_ladder_detailed(
                     quote_units,
                     clamped,
                     expires_at,
+                    gas_reserved_wei: gas.map(|(wei, _)| wei.to_string()),
                 });
             }
         }
@@ -1860,6 +1982,128 @@ mod tests {
             100_000_000,
         )
         .unwrap()
+    }
+
+    fn eth_sepolia_cfg() -> MakerConfig {
+        let mut cfg = MakerConfig::default_single_market(
+            MakerChain::EthSepolia,
+            MakerAsset::Eth,
+            SPEND_HEX.to_string(),
+            RECOV_HEX.to_string(),
+            None,
+            300_000,
+            2_880,
+            100_000_000_000,
+            20_000_000_000,
+            26_500,
+            1_000_000,
+            300_000 + 2_880 * 30,
+            26_500,
+            100_000_000_000,
+        )
+        .unwrap();
+        cfg.markets[0].buy_noid_enabled = false;
+        cfg.markets[0].sell_noid_enabled = true;
+        cfg.markets[0].skew_bps_per_10pct = 0;
+        cfg.markets[0].base_spread_bps = 50;
+        cfg.markets[0].tier_spread_step_bps = 0;
+        cfg.markets[0].tiers_usd_cents = vec![1_000, 100_000]; // $10, $1,000
+        cfg
+    }
+
+    fn eth_prices() -> ReferencePrices {
+        ReferencePrices {
+            observed_at: NOW - 5,
+            max_observed_at: NOW - 5,
+            venue: "safetrade".to_string(),
+            noid_usd: PricePair::new(100_000_000, 100_000_000).unwrap(),          // $1.00
+            eth_usd: Some(PricePair::new(300_000_000_000, 300_000_000_000).unwrap()), // $3,000
+            sol_usd: None,
+            btc_usd: None,
+            usdt_usd: PricePair::usd_peg(),
+            usdc_usd: PricePair::usd_peg(),
+            usdt_usd_observed: true,
+            usdc_usd_observed: true,
+            usdt_quoted_without_usd_peg: false,
+        }
+    }
+
+    fn eth_ctx<'a>(cfg: &'a MakerConfig, prices: &'a ReferencePrices, gas: Option<GasQuote>, cost_terms: bool) -> LadderContext<'a> {
+        LadderContext {
+            config: cfg,
+            prices,
+            now_unix: NOW,
+            last_noid_mid_e8: None,
+            last_eth_mid_e8: None,
+            last_sol_mid_e8: None,
+            last_btc_mid_e8: None,
+            current_noid_inventory_micro: 100_000_000_000,
+            current_open_noid_micro: 0,
+            vault_remaining_budget_micronoid: 100_000_000_000,
+            vault_balance_micronoid: 101_000_000_000,
+            disabled_chains: &[],
+            disable_sell_noid: false,
+            eth_gas: gas,
+            cost_terms,
+        }
+    }
+
+    #[test]
+    fn v080_gas_floor_and_option_premium_raise_the_spread_and_suppress_uneconomic_tiers() {
+        let mut cfg = eth_sepolia_cfg();
+        cfg.markets[0].tiers_usd_cents = vec![1_000, 2_000]; // $10, $20 (the Sepolia cap is 0.01 ETH = $30: no clamping)
+        cfg.validate().unwrap();
+        let prices = eth_prices();
+        let tier = |o: &LadderOutput, c: u64| o.quotes.iter().find(|q| q.tier_usd_cents == c).cloned();
+        let gas = |gwei_tenths: u128| GasQuote { gas_price_wei: gwei_tenths * 100_000_000, observed_at: NOW - 10 };
+
+        let plain = compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, None, false)).unwrap();
+        assert!(plain.quotes.iter().all(|q| q.spread_bps == 50 && q.gas_reserved_wei.is_none()));
+
+        // 0.1 gwei * 200,000 = $0.06 of gas: floors 60 / 30 bps, under 50 + 25: the option premium applies
+        let out = compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, Some(gas(1)), true)).unwrap();
+        let ten = tier(&out, 1_000).unwrap_or_else(|| panic!("{:?} {:?}", out.quotes, out.warnings));
+        assert_eq!(ten.spread_bps, 75);
+        assert_eq!(tier(&out, 2_000).unwrap().spread_bps, 75);
+        assert_eq!(ten.gas_reserved_wei.as_deref(), Some("20000000000000"));
+        assert!(ten.noid_usd_price_e8 > tier(&plain, 1_000).unwrap().noid_usd_price_e8);
+
+        // 0.2 gwei = $0.12: the $10 floor (120 + 1 bps) beats 75
+        let out2 = compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, Some(gas(2)), true)).unwrap();
+        assert_eq!(tier(&out2, 1_000).unwrap_or_else(|| panic!("{:?} {:?}", out2.quotes, out2.warnings)).spread_bps, 121);
+        assert_eq!(tier(&out2, 2_000).unwrap().spread_bps, 75);
+
+        // 2 gwei = $1.20: $10 would need 1,200 bps (> 1,000): suppressed; $20 needs 600 + 1
+        let out3 = compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, Some(gas(20)), true)).unwrap();
+        assert!(tier(&out3, 1_000).is_none());
+        assert!(out3.warnings.iter().any(|w| w.contains("gas would need more than")), "{:?}", out3.warnings);
+        assert_eq!(tier(&out3, 2_000).unwrap_or_else(|| panic!("{:?} {:?}", out3.quotes, out3.warnings)).spread_bps, 601);
+    }
+
+    #[test]
+    fn v080_missing_zero_or_stale_gas_stops_ethereum_quoting_when_cost_terms_apply() {
+        let cfg = eth_sepolia_cfg();
+        let prices = eth_prices();
+        let err = compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, None, true)).unwrap_err();
+        assert!(err.iter().any(|b| b.contains("no Ethereum gas price")), "{err:?}");
+        let stale = GasQuote { gas_price_wei: 1_000_000_000, observed_at: NOW - MAX_GAS_AGE_SECS - 1 };
+        let err = compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, Some(stale), true)).unwrap_err();
+        assert!(err.iter().any(|b| b.contains("stale gas oracle")), "{err:?}");
+        let zero = GasQuote { gas_price_wei: 0, observed_at: NOW };
+        assert!(compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, Some(zero), true)).is_err());
+        let mut no_eth = eth_prices();
+        no_eth.eth_usd = None;
+        let fresh = GasQuote { gas_price_wei: 1_000_000_000, observed_at: NOW };
+        assert!(compute_quote_ladder_detailed(&eth_ctx(&cfg, &no_eth, Some(fresh), true)).is_err());
+        // without the cost terms (dry run) the gas oracle is not consulted
+        assert!(compute_quote_ladder_detailed(&eth_ctx(&cfg, &prices, None, false)).is_ok());
+    }
+
+    #[test]
+    fn v080_gas_floor_bps_rounds_up() {
+        assert_eq!(gas_floor_bps(600_000_000, 100_000_000_000), Some(61));
+        assert_eq!(gas_floor_bps(600_000_001, 100_000_000_000), Some(62));
+        assert_eq!(gas_floor_bps(1, 0), None);
     }
 
     #[test]
@@ -1928,6 +2172,8 @@ mod tests {
             vault_balance_micronoid: 101_000_000,
             disabled_chains: &[],
             disable_sell_noid: false,
+            eth_gas: None,
+            cost_terms: false,
         };
 
         let out = compute_quote_ladder_detailed(&ctx).unwrap();
@@ -2030,6 +2276,8 @@ mod tests {
                 vault_balance_micronoid: 101_000_000,
                 disabled_chains: &[],
                 disable_sell_noid: false,
+            eth_gas: None,
+            cost_terms: false,
             };
             validate_price_breakers(&ctx)
         };

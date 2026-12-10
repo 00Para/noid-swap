@@ -78,6 +78,9 @@ const ORDERBOOK_KIND = 32871;
 const ORDERBOOK_TAG = "no1d-swap-orderbook-v2";
 const LEGACY_BOARD_TAG = "no1d-swap-web-v1";
 const HANDOVER_CAP_KIND = 32872;
+/** [v0.8.0 P1-5] kind 32872 notes processed per pubkey per minute, and how many pubkeys the budget remembers. */
+const DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN = 20;
+const CAP_NOTE_BUDGET_KEYS = 4096;
 const HANDOVER_CAP_TAG = "no1d-swap-handover-v1";
 const HANDOVER_CAP_VERSION = "1";
 const HANDOVER_CAP_POW_BITS = 16;
@@ -2798,6 +2801,28 @@ function createOrderbook(opts = {}) {
     typeof opts.maxCapsPerPubkey === "number" && Number.isInteger(opts.maxCapsPerPubkey) && opts.maxCapsPerPubkey > 0
       ? opts.maxCapsPerPubkey
       : Math.min(maxHandoverCaps, Math.max(maxSlotsPerPubkey * 2, 48));
+  // [v0.8.0 P1-5] kind 32872 notes PROCESSED per pubkey per minute (signature and PoW checks are paid before the storage caps above
+  // apply, and a pubkey can replace its own note without limit): over budget, a note is dropped unparsed.
+  const maxCapNotesPerPubkeyPerMin =
+    typeof opts.maxCapNotesPerPubkeyPerMin === "number" && Number.isInteger(opts.maxCapNotesPerPubkeyPerMin) && opts.maxCapNotesPerPubkeyPerMin > 0
+      ? opts.maxCapNotesPerPubkeyPerMin
+      : DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN;
+  const capNoteBudget = new Map(); // pubkey -> { start, count }, at most CAP_NOTE_BUDGET_KEYS entries
+  const capNoteAllowed = (pubkey, now) => {
+    if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) return true; // the parser refuses it anyway
+    let b = capNoteBudget.get(pubkey);
+    if (!b || now - b.start >= 60) {
+      if (!b && capNoteBudget.size >= CAP_NOTE_BUDGET_KEYS) {
+        for (const [k, v] of capNoteBudget) if (now - v.start >= 60) capNoteBudget.delete(k);
+        if (capNoteBudget.size >= CAP_NOTE_BUDGET_KEYS) capNoteBudget.delete(capNoteBudget.keys().next().value);
+      }
+      b = { start: now, count: 0 };
+      capNoteBudget.delete(pubkey);
+      capNoteBudget.set(pubkey, b);
+    }
+    b.count += 1;
+    return b.count <= maxCapNotesPerPubkeyPerMin;
+  };
   const capMinPowBits =
     typeof opts.capMinPowBits === "number" && Number.isInteger(opts.capMinPowBits) && opts.capMinPowBits >= 0
       ? opts.capMinPowBits
@@ -3037,6 +3062,7 @@ function createOrderbook(opts = {}) {
     }
 
     if (ev.kind === HANDOVER_CAP_KIND) {
+      if (!capNoteAllowed(ev.pubkey, now)) return { ok: false, reason: "per-pubkey handover note rate exceeded" };
       const parsed = parseHandoverCapEvent(ev, { now, clockSkewS, minPowBits: capMinPowBits });
       if (!parsed.ok) return { ok: false, reason: parsed.reason };
       const cap = parsed.cap;

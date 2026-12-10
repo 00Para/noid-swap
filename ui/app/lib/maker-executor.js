@@ -78,6 +78,10 @@ const DEFAULT_TIMEOUTS_MS = Object.freeze({
 const DEFAULT_EXEC_MAX_BUFFER = 2 * 1024 * 1024;
 const MAX_DECLINED_TAKE_CACHE = 4096;
 const DEFAULT_MAX_IN_FLIGHT_WRAPS = 32;
+/** [v0.8.0 P1-5] Giftwraps taken in per minute (on top of the in-flight cap); over it, a wrap is dropped silently (no decline, no event). */
+const DEFAULT_MAX_WRAPS_PER_MINUTE = 60;
+/** [v0.8.0 P1-5] Live quoting needs at least this many relays configured, and stops while none of them is reachable. */
+const MIN_LIVE_RELAYS = 2;
 const DEFAULT_MAX_DECLINES_PER_MINUTE = HV2.MAX_DECLINES * 4;
 const PRESETS = Object.freeze(["standard", "miner-auto-sell"]);
 // N-4: with no swap in flight and no vault transaction pending, `mm-vault sync` is only a heartbeat.
@@ -2175,6 +2179,11 @@ class MakerExecutor extends EventEmitter {
       Number.isSafeInteger(opts.maxInFlightWraps) && opts.maxInFlightWraps >= 1 && opts.maxInFlightWraps <= 256
         ? opts.maxInFlightWraps
         : DEFAULT_MAX_IN_FLIGHT_WRAPS;
+    this.maxWrapsPerMinute =
+      Number.isSafeInteger(opts.maxWrapsPerMinute) && opts.maxWrapsPerMinute >= 1 && opts.maxWrapsPerMinute <= 6000
+        ? opts.maxWrapsPerMinute
+        : DEFAULT_MAX_WRAPS_PER_MINUTE;
+    this._wrapWindow = { start: 0, count: 0 };
     this.maxDeclinesPerMinute =
       Number.isSafeInteger(opts.maxDeclinesPerMinute) && opts.maxDeclinesPerMinute >= 1 && opts.maxDeclinesPerMinute <= 1000
         ? opts.maxDeclinesPerMinute
@@ -2691,6 +2700,8 @@ class MakerExecutor extends EventEmitter {
         if (typeof this.relay.on === "function") {
           this._relayEventHandler = (ev) => {
             if (!ev || ev.kind !== note.KINDS.WRAP) return;
+            // [P1-5] Wrap budget per minute: a flood is dropped silently, before any decryption work.
+            if (!this._takeWrapBudget(this.now())) return;
             // [H-4] Bounded in-flight wrap concurrency cap prevents event-burst starvation.
             if (this._inFlightWraps >= this.maxInFlightWraps) return;
             this._inFlightWraps += 1;
@@ -3461,6 +3472,13 @@ class MakerExecutor extends EventEmitter {
       return { ok: true, paused: [...this._newWorkBlocks].sort(), skippedPublish: "paused", published: [], withdrawn: [...withdrawn, ...w] };
     }
 
+    // [P1-5] Relays: live quoting needs at least two configured, and publishes nothing while none is reachable (a quote nobody can
+    // take is not offered; the quotes already out expire on their own).
+    const relayProblem = this._relayProblem();
+    if (relayProblem) {
+      return { ok: true, skippedPublish: relayProblem, published: [], withdrawn };
+    }
+
     // Active-swap-first recovery: withdraw any stale pre-crash open quotes and never publish new ones.
     if (this.recoveryPending) {
       for (const qid of Object.keys(this.state.quoteMap).sort()) {
@@ -3691,6 +3709,7 @@ class MakerExecutor extends EventEmitter {
           maker_quote_addr: makerQuoteAddr,
           ...(q.chain === "btc" && btcPubkey ? { btc_pubkey: btcPubkey } : {}),
           ...(q.chain === "btc" && btcAddress ? { btc_address: btcAddress } : {}),
+          ...(q.chain === "eth" && typeof q.gas_reserved_wei === "string" ? { gas_reserved_wei: q.gas_reserved_wei } : {}),
           tier_index: q.tier_index,
           expires_at: expiresAt,
           created_at: reusingOpenD ? existing.created_at : createdAt,
@@ -4128,6 +4147,8 @@ class MakerExecutor extends EventEmitter {
               fill_noid_micro: pf.fillNoidMicro.toString(),
               locked_quote_units: pf.quoteUnits.toString(),
             },
+            // [P1-5] the gas the quote set aside (Rust gas fee floor) is tracked per swap in the reservation
+            gasWei: typeof entry.gas_reserved_wei === "string" ? entry.gas_reserved_wei : null,
           });
         } catch (e) {
           this.emit("reservation-refused", { swap_id: msg.swap, quote_id: quoteId, reason: redactUrls(e && e.message ? e.message : "refused").slice(0, 300) });
@@ -4757,6 +4778,26 @@ class MakerExecutor extends EventEmitter {
       await this.driveHandover(swap, hv, fOut, now);
     }
     return { ok: true, txid: attr.txid, status: "submitted" };
+  }
+
+  /** [P1-5] Counts one incoming wrap against the per-minute budget; false when over it. */
+  _takeWrapBudget(ts) {
+    const w = this._wrapWindow;
+    if (!Number.isSafeInteger(ts) || ts - w.start >= 60 || ts < w.start) {
+      w.start = Number.isSafeInteger(ts) ? ts : 0;
+      w.count = 0;
+    }
+    w.count += 1;
+    return w.count <= this.maxWrapsPerMinute;
+  }
+
+  /** [P1-5] Why live quoting cannot publish through the relay pool now, or null. */
+  _relayProblem() {
+    if (!this.live || !this.relay) return null;
+    const configured = this.relay.relays instanceof Map ? this.relay.relays.size : null;
+    if (configured !== null && configured < MIN_LIVE_RELAYS) return "relays_too_few";
+    if (typeof this.relay.openCount === "function" && this.relay.openCount() === 0) return "relays_unreachable";
+    return null;
   }
 
   /** [P1] Pause new work for `reason` (idempotent). Open quotes are withdrawn at once; active swaps keep running. */

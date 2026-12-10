@@ -122,6 +122,9 @@ const STATIC = {
   "/sol-panel.js": ["sol-panel.js", "text/javascript; charset=utf-8"],
   "/sol.css": ["sol.css", "text/css; charset=utf-8"],
   "/btc-panel.js": ["btc-panel.js", "text/javascript; charset=utf-8"],
+  // v0.8.0 P1-6 "Provide Liquidity" (Ethereum L1 sell-noid): the panel and its stylesheet
+  "/liquidity-panel.js": ["liquidity-panel.js", "text/javascript; charset=utf-8"],
+  "/liquidity.css": ["liquidity.css", "text/css; charset=utf-8"],
   "/btc.css": ["btc.css", "text/css; charset=utf-8"],
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],

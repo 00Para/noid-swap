@@ -140,6 +140,7 @@ const QUOTE_ENTRY_KEYS = new Set([
   "maker_quote_addr",
   "btc_pubkey",
   "btc_address",
+  "gas_reserved_wei",
   "tier_index",
   "expires_at",
   "created_at",
@@ -1257,6 +1258,11 @@ function validateQuoteEntry(qid, entry) {
   if (entry.btc_pubkey !== undefined && entry.btc_pubkey !== null) {
     if (typeof entry.btc_pubkey !== "string" || !/^(?:02|03)[0-9a-f]{64}$/.test(entry.btc_pubkey)) {
       throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].btc_pubkey invalid`);
+    }
+  }
+  if (entry.gas_reserved_wei !== undefined) {
+    if (typeof entry.gas_reserved_wei !== "string" || !/^(0|[1-9][0-9]{0,29})$/.test(entry.gas_reserved_wei)) {
+      throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].gas_reserved_wei invalid`);
     }
   }
   if (entry.btc_address !== undefined && entry.btc_address !== null) {

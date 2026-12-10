@@ -129,6 +129,31 @@ fn parse_eth_hex_u64(label: &str, val: &Value) -> Result<u64, String> {
         .map_err(|e| format!("{label}: hex u64 overflow/parse error: {e}"))
 }
 
+/// [v0.8.0 P1-5] The maker's gas oracle: `eth_gasPrice` from the primary and (when given) the second node; the larger one is used, so a
+/// node that answers low cannot make the quotes cheaper. Any error refuses (the ladder's gas breaker then stops quoting on Ethereum).
+pub fn poll_eth_gas_price(
+    primary: &dyn JsonRpc,
+    second: Option<&dyn JsonRpc>,
+    now_unix: u64,
+    url_refs: &[&str],
+) -> Result<super::pricing::GasQuote, String> {
+    let one = |rpc: &dyn JsonRpc, label: &str| -> Result<u128, String> {
+        let v = rpc
+            .call("eth_gasPrice", json!([]))
+            .map_err(|e| scrub_sensitive_urls(&format!("{label} eth_gasPrice failed: {e}"), url_refs))?;
+        let wei = u128::from(parse_eth_hex_u64(&format!("{label}.eth_gasPrice"), &v)?);
+        if wei == 0 {
+            return Err(format!("{label}: eth_gasPrice answered 0"));
+        }
+        Ok(wei)
+    };
+    let mut wei = one(primary, "eth_primary")?;
+    if let Some(r2) = second {
+        wei = wei.max(one(r2, "eth_second")?);
+    }
+    Ok(super::pricing::GasQuote { gas_price_wei: wei, observed_at: now_unix })
+}
+
 fn parse_eth_block(label: &str, val: &Value) -> Result<(u64, String, u64), String> {
     let obj = val
         .as_object()

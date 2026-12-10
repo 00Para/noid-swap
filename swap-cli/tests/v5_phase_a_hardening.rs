@@ -409,6 +409,8 @@ fn healthy_maker_inputs(chains: &[MakerChain], tip: u64) -> MakerTickInputs {
         price_result: Ok(prices),
         kill_switch_active: false,
         proof_pool_ready_count: Some(4),
+        // v0.8.0 P1-5: live Ethereum quoting needs a fresh gas price (0.01 gwei here)
+        eth_gas: chains.iter().any(|c| c.is_eth()).then_some(swap_cli::maker::pricing::GasQuote { gas_price_wei: 10_000_000, observed_at: now }),
     }
 }
 
