@@ -164,6 +164,12 @@ describe("live.js (over Hardhat's in-process network)", function () {
       expect(c.txHash).to.match(/^0x[0-9a-f]{64}$/);
       expect(c.blockNumber).to.be.a("number");
       expect(await bal(bobAddr)).to.equal(before + amount);
+      // v0.8.0 P1-5: the lock and the claim each say what they paid for gas (the receipt's gasUsed x effective gas price)
+      const rc = await provider.getTransactionReceipt(c.txHash);
+      expect(c.gasCostWei).to.equal((rc.gasUsed * rc.gasPrice).toString());
+      const rl = await provider.getTransactionReceipt(l.txHash);
+      expect(l.gasCostWei).to.equal((rl.gasUsed * rl.gasPrice).toString());
+      expect(BigInt(c.gasCostWei) > 0n).to.equal(true);
 
       s = await live.status(provider, null, { ...tgt, contract: htlcAddr, lockId: l.lockId });
       expect(s.state).to.equal("claimed");
@@ -8057,5 +8063,18 @@ describe("rpc-proxy.js", function () {
     await expect(startProxy({ listen: "localhost:8546", upstream: "http://127.0.0.1:1" })).to.be.rejectedWith(/only 127\.0\.0\.1/);
     await expect(startProxy({ listen: "127.0.0.1:0", upstream: "ftp://127.0.0.1:1" })).to.be.rejectedWith(/http/);
     await expect(startProxy({ listen: "127.0.0.1:0", upstream: "not a url" })).to.be.rejectedWith(/not a valid URL/);
+  });
+});
+
+describe("live.js gas cost (v0.8.0 P1-5)", function () {
+  it("a receipt's fee is gasUsed x the effective gas price; a sum is null when any fee is unknown", function () {
+    expect(liveReal.receiptFeeWei({ gasUsed: 21000n, gasPrice: 3n })).to.equal("63000");
+    expect(liveReal.receiptFeeWei({ fee: 5n, gasUsed: 1n, gasPrice: 1n })).to.equal("5");
+    expect(liveReal.receiptFeeWei({ gasUsed: 2n, effectiveGasPrice: 7n })).to.equal("14");
+    expect(liveReal.receiptFeeWei(null)).to.equal(null);
+    expect(liveReal.receiptFeeWei({ gasUsed: 2n })).to.equal(null);
+    expect(liveReal.feesWei({ gasUsed: 1n, gasPrice: 2n }, null, { gasUsed: 3n, gasPrice: 4n })).to.equal("14");
+    expect(liveReal.feesWei({ gasUsed: 1n, gasPrice: 2n }, { status: 1 })).to.equal(null);
+    expect(new liveReal.RevertedTx("0x" + "ab".repeat(32), { status: 0, blockNumber: 9, gasUsed: 50000n, gasPrice: 2n }).feeWei).to.equal("100000");
   });
 });

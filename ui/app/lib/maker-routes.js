@@ -14,6 +14,8 @@
  *   POST /api/maker/clear-halt   { hash }
  *   POST /api/maker/ack          { swap, hash }
  *   POST /api/maker/fund-vault   { amountNoid }   -> the program's own confirmation window, then `mm-vault fund` from the hot wallet
+ *   POST /api/maker/renew-vault  {}               -> the program's own confirmation window, then the vault is retired (engine stopped,
+ *                                                    nothing active); the next settings check starts a new one
  */
 
 const MAKER_BODY_MAX = Object.freeze({
@@ -25,6 +27,7 @@ const MAKER_BODY_MAX = Object.freeze({
   "/api/maker/clear-halt": 512,
   "/api/maker/ack": 512,
   "/api/maker/fund-vault": 512,
+  "/api/maker/renew-vault": 512,
 });
 
 const NOTICE_TEXT = "New swaps are paused in this version by a signed security notice.";
@@ -88,6 +91,8 @@ function createMakerRoutes({ getMaker, unsafe }) {
           if (!a) return { status: 400, body: { error: "amountNoid: a NOID amount" } };
           return guarded((m) => m.fundVault(a));
         }
+        case "/api/maker/renew-vault":
+          return guarded((m) => m.renewVault());
         case "/api/maker/clear-halt": {
           const h = hashOf(body);
           if (!h) return Promise.resolve({ status: 400, body: { error: "hash: the settings fingerprint (64 hex characters)" } });

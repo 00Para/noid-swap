@@ -6517,3 +6517,35 @@ fn audit_medium2_and_low2_btc_dry_run_health_enforcement_and_required_block_id()
         "expected missing string `id` error: {err_mid}"
     );
 }
+
+/// v0.8.0 P1 deadline slack: `maker take-check` answers on stdout with exit 0, accept or refuse; other chains are refused.
+#[test]
+fn take_check_accepts_production_refuses_sepolia_and_other_chains() {
+    let tip = (htlc_harness::V2_1_ACTIVATION_HEIGHT + 100_000).to_string();
+    let now = NOW_UNIX.to_string();
+    let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", "eth-mainnet", "--noid-tip", &tip, "--now", &now]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], true, "{out}");
+    assert_eq!(v["window"]["reveal_cutoff_s"], 7_540);
+    assert_eq!(v["policy"]["deadline_slack_s"], 1_800);
+    assert_eq!(v["policy"]["lock_by_slack_blocks"], 60);
+
+    let (ok, out, _) = run_cli(&["maker", "take-check", "--chain", "eth-sepolia", "--noid-tip", &tip, "--now", &now]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["code"], "lock_by_slack");
+
+    for chain in ["sol-mainnet", "btc-signet"] {
+        let (ok, out, _) = run_cli(&["maker", "take-check", "--chain", chain, "--noid-tip", &tip]);
+        assert!(ok);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["ok"], false, "{chain}");
+        assert_eq!(v["code"], "unsupported_chain");
+    }
+    let (ok, _, _) = run_cli(&["maker", "take-check", "--chain", "eth-base", "--noid-tip", &tip]);
+    assert!(!ok, "an unknown chain name is a usage error");
+    let (ok, _, _) = run_cli(&["maker", "take-check", "--chain", "eth-mainnet"]);
+    assert!(!ok, "--noid-tip is required");
+}

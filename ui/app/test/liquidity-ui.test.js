@@ -192,3 +192,43 @@ test("program page: the funding card offers Fund the vault (amount posted as typ
   await page.flush();
   assert.deepEqual(posts.slice(1), [["ack", { swap: "ab".repeat(8), hash: LIVE }], ["clear", { hash: LIVE }]]);
 });
+
+test("program page: the vault's height window shows; Start a new vault is offered only once the engine is stopped with nothing active; the hard caps are stated (I4)", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const addrs = { hotWallet: "o1" + "q".repeat(58), ethHotWallet: "0x" + "12".repeat(20), vaultRoot: "o1" + "r".repeat(58), vaultFunded: true };
+  const posts = [];
+  let status = {
+    draft: null, configHash: null, liveHash: null, armed: true, live: true, engineRunning: true, quoting: true, paused: [], halted: false, haltReasons: [],
+    activeSwaps: [{ swap_id: "cd".repeat(8), asset: "ETH", network: "sepolia", phase: "locked", noid: "1" }], needsYou: [], budgetNote: "",
+    vault: { startHeight: 1000, recoverAt: 21160, tip: 21000, blocksLeft: 159, expired: false, endsSoon: true },
+  };
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: addrs }),
+      "POST /api/maker/renew-vault": (_u, body) => {
+        posts.push(body);
+        return { status: 200, body: { ok: true } };
+      },
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+  const root = page.byId("lp-root");
+  const byText = (t) => root.all((n) => n.tag === "button" && textOf(n).trim() === t)[0];
+  assert.match(textOf(root), /pays takers until height 21160 \(about 159 blocks from now\)\. It ends soon/);
+  assert.match(textOf(root), /only hard caps are the on-chain vault's period budget and what you deposit to the hot wallets/);
+  assert.match(textOf(root), /separate from your manual swap keys/);
+  assert.equal(byText("Start a new vault…"), undefined, "never while the engine runs or a swap is active");
+  assert.match(textOf(root), /drain active swaps first/);
+  status = { ...status, live: false, engineRunning: false, activeSwaps: [], vault: { ...status.vault, tip: 21160, blocksLeft: 0, expired: true } };
+  await page.intervals.find((i) => i.ms === 5000).f();
+  await page.flush();
+  assert.match(textOf(root), /reached its recovery height 21160/);
+  await byText("Start a new vault…").click();
+  await page.flush();
+  assert.deepEqual(posts, [{}]);
+});

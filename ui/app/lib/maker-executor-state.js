@@ -208,6 +208,8 @@ const SWAP_ENTRY_KEYS = new Set([
   // N-3: durable marker of a funding attempt that has started and is not yet confirmed or refused (crash-safe).
   "funding_attempt_kind",
   "funding_attempt_at",
+  // v0.8.0 P1-5: what this swap's own Ethereum transactions paid for gas so far (decimal wei), released with its reservation.
+  "gas_wei_spent",
 ]);
 
 const FUNDED_SWAP_KEYS = new Set(["recorded_at", "kind", "txid", "hashlock"]);
@@ -1423,6 +1425,9 @@ function validateSwapEntry(swapId, entry) {
     if (entry[nField] !== undefined && entry[nField] !== null) {
       assertNonNegSafeInt(entry[nField], `activeSwaps[${swapId}].${nField}`);
     }
+  }
+  if (entry.gas_wei_spent !== undefined && entry.gas_wei_spent !== null && (typeof entry.gas_wei_spent !== "string" || !/^(0|[1-9][0-9]{0,38})$/.test(entry.gas_wei_spent))) {
+    throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}].gas_wei_spent must be a decimal wei string`);
   }
   if (entry.funding_attempt_kind !== undefined && entry.funding_attempt_kind !== null && !FUNDING_KINDS.has(entry.funding_attempt_kind)) {
     throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}].funding_attempt_kind invalid`);

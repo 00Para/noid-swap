@@ -150,3 +150,17 @@ test("E3: a missing ledger file reads as no reservations", async () => {
   const a = createCliAdapters({ execFn, reservationLedger: "/l.json" });
   assert.deepEqual((await a.ledgerStatus()).reservations, []);
 });
+
+test("T_slack: take-check reads the Parano1d tip, then asks swap-cli about the market at that height", async () => {
+  const { calls, execFn } = recorder((bin, args) =>
+    args[0] === "noid-preflight"
+      ? { stdout: JSON.stringify({ protocol: { tip_height: 812345 } }) }
+      : { stdout: JSON.stringify({ ok: false, code: "deadline_slack", reason: "x" }) },
+  );
+  const a = createCliAdapters({ execFn, noidRpc: "https://rpc1.example.org" });
+  const out = await a.takeSlackCheck({ swap: { chain: "eth", network: "sepolia" } });
+  assert.deepEqual(out, { ok: false, code: "deadline_slack", reason: "x" });
+  assert.equal(calls[0].args[0], "noid-preflight");
+  assert.deepEqual(calls[1].args, ["maker", "take-check", "--chain", "eth-sepolia", "--noid-tip", "812345"]);
+  await assert.rejects(() => a.takeSlackCheck({ swap: { chain: "eth", network: "base" } }), (e) => e.code === "UNKNOWN_MARKET");
+});

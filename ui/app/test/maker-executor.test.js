@@ -4853,3 +4853,151 @@ test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedCha
     rmrf(dir);
   }
 });
+
+// ------------------------------------------------------------------ v0.8.0 P1: deadline slack (T_slack) and per-swap gas
+
+test("v0.8.0 T_slack: a take the slack check refuses, cannot answer, or a power pause holds is declined as closed; no halt, no reservation", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    const clock = BASE_NOW;
+    const q = makeQuoteItem({ quote_id: "eth-eth-sell-t0-slack0000001", noid_micro: "1000000", quote_units: "100000000000000", expires_at: BASE_NOW + 86_400 });
+    let answer = { ok: false, code: "deadline_slack", reason: "the reveal cutoff is 3400 s away" };
+    const reserved = [];
+    const slackCalls = [];
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: { maxSwapNoidMicro: "1500000", maxHourlyNoidOutflowMicro: "5000000", maxDailyNoidOutflowMicro: "5000000", maxConcurrentSwaps: 2, maxQuoteAgeS: 3600 },
+      readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [q] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      requireReservation: true,
+      requireTakeSlack: true,
+      adapters: makeLiveAdapters({
+        takeSlackCheck: async (a) => {
+          slackCalls.push(a.swap);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        reserveSwap: async (a) => {
+          reserved.push(a.swap.swap_id);
+          return { ok: true };
+        },
+        releaseSwap: async () => ({ ok: true }),
+      }),
+    });
+    const refused = [];
+    exec.on("take-slack-refused", (d) => refused.push(d));
+    await exec.start(clock);
+    const orderD = (await exec.pollQuotes(clock)).published[0].order_d;
+    const take = () => makeSignedTakeWrap({ takerSk: N.generateSecretKey(), makerPub: exec.makerPub, orderD, fillNoidMicro: "1000000", quoteUnits: "100000000000000", now: clock });
+
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.deepEqual(slackCalls[0], { chain: "eth", network: q.network });
+    assert.equal(refused.at(-1).code, "deadline_slack");
+    answer = new Error("node unreachable");
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.equal(refused.at(-1).code, "unchecked");
+    answer = { ok: false, code: "Bad Code!" };
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.equal(refused.at(-1).code, "unchecked", "an odd code is not passed on");
+    assert.deepEqual(reserved, [], "nothing is reserved for a refused take");
+    assert.equal(Boolean(exec.state.halted), false, "a refused take never trips the halt latch");
+
+    // battery / suspend / lock screen reach the executor as new-work pauses: declined closed before any check
+    answer = { ok: true, window: {} };
+    await exec.pauseNewWork("battery");
+    const before = slackCalls.length;
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.equal(slackCalls.length, before, "a paused maker does not even ask");
+    exec.resumeNewWork("battery");
+
+    // with the slack there (and the quote published again after the pause withdrew it), the take goes on to its reservation
+    const re = await exec.pollQuotes(clock);
+    const d2 = re.published.length ? re.published[0].order_d : orderD;
+    const t = makeSignedTakeWrap({ takerSk: N.generateSecretKey(), makerPub: exec.makerPub, orderD: d2, fillNoidMicro: "1000000", quoteUnits: "100000000000000", now: clock });
+    const res = await exec.handleGiftwrap(t.wrap, clock);
+    assert.equal(res.accepted, true, JSON.stringify(res));
+    assert.deepEqual(reserved, [t.swapId]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.0 P1-5: a swap's Ethereum gas is summed from live.js results and released with its reservation, after the sweep", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    const clock = BASE_NOW;
+    const q = makeQuoteItem({ quote_id: "eth-eth-sell-t0-gas000000001", noid_micro: "1000000", quote_units: "100000000000000", expires_at: BASE_NOW + 86_400 });
+    const released = [];
+    const order = [];
+    const exec = new MakerExecutor({
+      live: true,
+      autoSweepEth: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: { maxSwapNoidMicro: "1500000", maxHourlyNoidOutflowMicro: "5000000", maxDailyNoidOutflowMicro: "5000000", maxConcurrentSwaps: 2, maxQuoteAgeS: 3600 },
+      readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [q] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      requireReservation: true,
+      adapters: makeLiveAdapters({
+        reserveSwap: async () => ({ ok: true }),
+        releaseSwap: async (a) => {
+          order.push("release");
+          released.push({ id: a.swap.swap_id, outcome: a.outcome, gasWeiSpent: a.gasWeiSpent });
+          return { ok: true };
+        },
+        sweepCounter: async () => {
+          order.push("sweep");
+          return { txHash: "0x" + "cc".repeat(32), gasCostWei: "7" };
+        },
+        ledgerStatus: async () => ({ ok: true, reservations: [] }),
+      }),
+    });
+    await exec.start(clock);
+    const orderD = (await exec.pollQuotes(clock)).published[0].order_d;
+    const t = makeSignedTakeWrap({ takerSk: N.generateSecretKey(), makerPub: exec.makerPub, orderD, fillNoidMicro: "1000000", quoteUnits: "100000000000000", now: clock });
+    assert.equal((await exec.handleGiftwrap(t.wrap, clock)).accepted, true);
+    const swap = exec.state.activeSwaps[t.swapId];
+    exec._addGasSpent(swap, { gasCostWei: "21000000000000" }); // the claim
+    exec._addGasSpent(swap, { gasCostWei: "5" }); // a fee bump
+    for (const bad of [{ gasCostWei: "-1" }, { gasCostWei: "1e9" }, { gasCostWei: 12 }, { gasCostWei: "01" }, {}, null]) exec._addGasSpent(swap, bad);
+    assert.equal(swap.gas_wei_spent, "21000000000005");
+    // the state file schema takes it, and refuses anything but decimal wei
+    const st = require("../lib/maker-executor-state");
+    st.validateExecutorState(JSON.parse(JSON.stringify(exec.state)));
+    const broken = JSON.parse(JSON.stringify(exec.state));
+    broken.activeSwaps[t.swapId].gas_wei_spent = "0x10";
+    assert.throws(() => st.validateExecutorState(broken), /gas_wei_spent/);
+
+    swap.swap_file_ready = true;
+    await exec._finalizeSwapTerminal(swap, "settled", clock + 10);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(order, ["sweep", "release"], "released once its own transactions are done");
+    assert.deepEqual(released, [{ id: t.swapId, outcome: "settled", gasWeiSpent: "21000000000012" }]);
+
+    // reconcile after a restart passes what the swap record holds
+    exec.adapters.ledgerStatus = async () => ({ ok: true, reservations: [{ id: t.swapId, status: "open" }] });
+    const r = await exec.reconcileReservations();
+    assert.deepEqual(r.released, [{ id: t.swapId, outcome: "settled" }]);
+    assert.equal(released.at(-1).gasWeiSpent, "21000000000012");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

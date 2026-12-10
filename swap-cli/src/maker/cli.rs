@@ -110,7 +110,9 @@ const MAKER_USAGE: &str = "usage:
   swap-cli maker release --ledger FILE --id ID --outcome settled|refunded|aborted [--gas-wei-spent N]
                       [--now UNIX] [--lock-timeout-secs 1..=60]
   swap-cli maker ledger --ledger FILE [--check ID [--noid-micro N] [--quote-units N]]
-                      [--noid-rpc URL [--noid-rpc-2 URL]] [--now UNIX] [--lock-timeout-secs 1..=60]";
+                      [--noid-rpc URL [--noid-rpc-2 URL]] [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker take-check --chain eth-mainnet|eth-sepolia|eth-rehearsal --noid-tip HEIGHT [--now UNIX]
+                      (deadline slack: prints {\"ok\":true,...} or {\"ok\":false,\"code\":...}; exit 0 either way)";
 
 /// Entry point called by `swap-cli/src/main.rs` when the first command is `maker`.
 pub fn run_maker_cmd(args: &[String]) -> Res<()> {
@@ -131,6 +133,7 @@ pub fn run_maker_cmd(args: &[String]) -> Res<()> {
         "reserve" => cmd_reserve(&args[1..]),
         "release" => cmd_release(&args[1..]),
         "ledger" => cmd_ledger(&args[1..]),
+        "take-check" => cmd_take_check(&args[1..]),
         other => Err(format!("unknown maker subcommand {other:?}\n{MAKER_USAGE}")),
     }
 }
@@ -2552,6 +2555,25 @@ fn cmd_ledger(args: &[String]) -> Res<()> {
         Ok(json!({ "ok": true, "checked": check, "remote": remote, "ledger": l.summary(now), "reservations": l.reservations }))
     })?;
     print_json(&out)
+}
+
+/// v0.8.0 P1 deadline slack (`T_slack`): may a take be accepted at this Parano1d tip? A refusal is an answer (exit 0), not an error.
+fn cmd_take_check(args: &[String]) -> Res<()> {
+    let flags = parse_flags(args, &["chain", "noid-tip", "now"], &[])?;
+    let chain: MakerChain = req_flag(&flags, "chain")?.parse()?;
+    let tip = parse_u64_flag(&flags, "noid-tip")?.ok_or_else(|| "--noid-tip HEIGHT is required".to_string())?;
+    let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    let policy = crate::maker::slack::SlackPolicy::default();
+    let policy_json = json!({ "deadline_slack_s": policy.deadline_slack_s, "lock_by_slack_blocks": policy.lock_by_slack_blocks });
+    let Some(profile) = chain.eth_profile() else {
+        return print_json(&json!({
+            "ok": false, "code": "unsupported_chain", "reason": format!("{chain}: only Ethereum takes are judged in this release"), "policy": policy_json,
+        }));
+    };
+    match crate::maker::slack::check_take_slack(profile.gates(), tip, now, policy) {
+        Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "window": w, "policy": policy_json })),
+        Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "code": r.code, "reason": r.reason, "window": r.window, "policy": policy_json })),
+    }
 }
 
 // ---------------------------------------------------------------- maker status

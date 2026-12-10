@@ -26,6 +26,7 @@ function fakeMaker() {
     drain: () => ({ drainEtaSeconds: 0 }),
     clearHalt: async (h) => (calls.push(["clear", h]), { ok: true }),
     acknowledgeParked: async (s, h) => (calls.push(["ack", s, h]), { ok: true }),
+    renewVault: async () => (calls.push(["renew"]), { ok: true }),
   };
 }
 
@@ -72,4 +73,13 @@ test("a MakerControlError keeps its message and status; anything else answers a 
   const b = await r.post("/api/maker/live", { hash: H });
   assert.equal(b.status, 500);
   assert.ok(!b.body.error.includes("/"));
+});
+
+test("renew-vault reaches the maker (its own dialog decides) and has a small body cap", async () => {
+  const { MAKER_BODY_MAX } = require("../lib/maker-routes");
+  const m = fakeMaker();
+  const r = createMakerRoutes({ getMaker: () => m, unsafe: () => ({ unsafe: true, why: "notice" }) });
+  assert.equal((await r.post("/api/maker/renew-vault", {})).status, 200, "retiring a stopped vault adds no risk: the notice does not block it");
+  assert.deepEqual(m.calls.map((c) => c[0]), ["renew"]);
+  assert.equal(MAKER_BODY_MAX["/api/maker/renew-vault"], 512);
 });

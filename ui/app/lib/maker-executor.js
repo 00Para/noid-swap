@@ -1065,6 +1065,15 @@ function createCliAdapters(opts = {}) {
       return requireJsonObject(res, "maker ledger", ["ok", "ledger"]);
     },
 
+    /** v0.8.0 P1 deadline slack: may a take on this market be accepted now? `swap-cli maker take-check` at the Parano1d tip (the
+     * height the swap would be created at). Answers `{ ok: true, window }` or `{ ok: false, code, reason }`. */
+    async takeSlackCheck({ swap } = {}) {
+      const chain = makerChainName(requireNonEmptyStr(swap && swap.chain, "swap.chain"), requireNonEmptyStr(swap && swap.network, "swap.network"));
+      const tip = await adapters.readTip();
+      const res = await invoke(swapCliBin, ["maker", "take-check", "--chain", chain, "--noid-tip", String(tip)], { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker take-check", ["ok"]);
+    },
+
     async readTip() {
       const args = ["noid-preflight"];
       const urls = [];
@@ -2133,6 +2142,8 @@ class MakerExecutor extends EventEmitter {
     // sell-noid only, one swap at a time, and every new swap holds a Rust reservation (swap-cli maker reserve) before it is accepted.
     this.remoteNoid = opts.remoteNoid === true;
     this.requireReservation = opts.requireReservation === true || this.remoteNoid;
+    // [T_slack] every take is judged by `swap-cli maker take-check` first (the in-app maker sets it; a failed check declines as closed)
+    this.requireTakeSlack = opts.requireTakeSlack === true;
     // [P1 I6/I7/I10] Reasons new work is paused (power, lock screen, unsafeForNewSwaps, "Pause new offers"): while any is set no quote is
     // published (open ones are withdrawn) and every new take is declined as "closed". Active swaps, refunds and recoveries never stop.
     this._newWorkBlocks = new Set();
@@ -4133,6 +4144,25 @@ class MakerExecutor extends EventEmitter {
         return { kind: "hv-decline", out, reason, quoteId };
       }
 
+      // [T_slack] the swap this take would create must leave the deadline slack (`swap-cli maker take-check` at the Parano1d tip).
+      // A refusal, or a check that cannot be made, declines as closed: never a halt, never a breaker count.
+      if (this.requireTakeSlack) {
+        let slack = null;
+        try {
+          slack =
+            typeof this.adapters.takeSlackCheck === "function"
+              ? await this.adapters.takeSlackCheck({ swap: { chain: entry.chain, network: entry.network } })
+              : null;
+        } catch {
+          slack = null;
+        }
+        if (!slack || slack.ok !== true) {
+          const code = slack && typeof slack.code === "string" && /^[a-z_]{1,40}$/.test(slack.code) ? slack.code : "unchecked";
+          this.emit("take-slack-refused", { swap_id: msg.swap, quote_id: quoteId, code });
+          return { kind: "decline", reason: "closed", quoteId };
+        }
+      }
+
       // [E3] The Rust reservation ledger has the last word on exposure, concurrency and rolling outflow (and the remote caps).
       if (this.requireReservation) {
         if (typeof this.adapters.reserveSwap !== "function") return { kind: "decline", reason: "closed", quoteId };
@@ -4828,9 +4858,23 @@ class MakerExecutor extends EventEmitter {
   _releaseReservationBestEffort(swap, terminalPhase) {
     if (!this.requireReservation || typeof this.adapters.releaseSwap !== "function" || !swap || !swap.swap_id) return;
     const outcome = reservationOutcome(terminalPhase);
+    const gasWeiSpent = typeof swap.gas_wei_spent === "string" ? swap.gas_wei_spent : null;
     Promise.resolve()
-      .then(() => this.adapters.releaseSwap({ swap, outcome }))
+      .then(() => this.adapters.releaseSwap({ swap, outcome, gasWeiSpent }))
       .catch((e) => this.emit("reservation-release-error", { swap_id: swap.swap_id, reason: redactUrls(e && e.message ? e.message : "release failed").slice(0, 300) }));
+  }
+
+  /**
+   * v0.8.0 P1-5: adds what one of this swap's Ethereum transactions paid for gas (`gasCostWei` in an eth/scripts/live.js result) to
+   * `swap.gas_wei_spent`. A result without a known cost adds nothing.
+   */
+  _addGasSpent(swap, res) {
+    if (!swap || !res || typeof res !== "object") return;
+    const c = res.gasCostWei;
+    if (typeof c !== "string" || !/^(0|[1-9][0-9]{0,38})$/.test(c)) return;
+    const prev = typeof swap.gas_wei_spent === "string" ? BigInt(swap.gas_wei_spent) : 0n;
+    const sum = prev + BigInt(c);
+    if (sum.toString().length <= 39) swap.gas_wei_spent = sum.toString();
   }
 
   /**
@@ -4846,7 +4890,8 @@ class MakerExecutor extends EventEmitter {
       const swap = this.state.activeSwaps[r.id];
       if (swap && swap.terminal_phase === null) continue;
       const outcome = swap ? reservationOutcome(swap.terminal_phase) : "settled";
-      await this.adapters.releaseSwap({ swap: { swap_id: r.id }, outcome });
+      const gasWeiSpent = swap && typeof swap.gas_wei_spent === "string" ? swap.gas_wei_spent : null;
+      await this.adapters.releaseSwap({ swap: { swap_id: r.id }, outcome, gasWeiSpent });
       released.push({ id: r.id, outcome });
     }
     return { released };
@@ -4854,7 +4899,16 @@ class MakerExecutor extends EventEmitter {
 
   async _finalizeSwapTerminal(swap, terminalPhase, now) {
     swap.terminal_phase = terminalPhase;
-    this._releaseReservationBestEffort(swap, terminalPhase);
+    // the reservation is released once this swap's own transactions are done (the sweep below included), so the gas it reports is whole;
+    // a throw on the way releases it all the same (and reconcileReservations() releases anything still open at the next start)
+    try {
+      await this._finalizeSwapTerminalSteps(swap, terminalPhase, now);
+    } finally {
+      this._releaseReservationBestEffort(swap, terminalPhase);
+    }
+  }
+
+  async _finalizeSwapTerminalSteps(swap, terminalPhase, now) {
     swap.phase = terminalPhase;
     swap.pre_restart = false;
     swap.funding_pending_reconciliation = false;
@@ -4884,6 +4938,7 @@ class MakerExecutor extends EventEmitter {
     ) {
       try {
         const sweepRes = await this.enqueueEthTx(() => this.adapters.sweepCounter(swap));
+        this._addGasSpent(swap, sweepRes);
         swap.counter_swept = true;
         const sweepTx = sweepRes && (sweepRes.txHash || sweepRes.ethTxHash || sweepRes.tokenTxHash || null);
         if (typeof sweepTx === "string" && sweepTx.length > 0) swap.counter_sweep_txid = sweepTx;
@@ -5053,6 +5108,7 @@ class MakerExecutor extends EventEmitter {
             }
             throw err;
           }
+          if (swap.chain === "eth") this._addGasSpent(swap, res);
           const txid = res && (res.txid || res.txHash || res.signature);
           if (txid) {
             this._commitFunding(swap.swap_id, hashlock, "lock_counter", now, { txid });
@@ -5086,6 +5142,7 @@ class MakerExecutor extends EventEmitter {
         const invokeRev = () => this.adapters.revealCounter(swap, tickRes, now, revealOpts);
         try {
           const res = swap.chain === "eth" ? await this.enqueueEthTx(invokeRev) : await invokeRev();
+          if (swap.chain === "eth") this._addGasSpent(swap, res);
           if (res && typeof res === "object") {
             const txHash = res.txHash || res.sentTxHash || null;
             if (typeof txHash === "string" && HEX64_0X_RE.test(txHash)) {
@@ -5157,6 +5214,10 @@ class MakerExecutor extends EventEmitter {
       if (typeof this.adapters.refundCounter === "function") {
         const invokeRef = () => this.adapters.refundCounter(swap, tickRes, now);
         const res = swap.chain === "eth" ? await this.enqueueEthTx(invokeRef) : await invokeRef();
+        if (swap.chain === "eth") {
+          this._addGasSpent(swap, res);
+          this._persistState(now);
+        }
         return { dispatched: action, res };
       }
       return { dispatched: action };
@@ -5389,6 +5450,7 @@ class MakerExecutor extends EventEmitter {
       });
     try {
       const res = await this.enqueueEthTx(invoke);
+      this._addGasSpent(swap, res);
       const txHash = res && (res.txHash || res.sentTxHash);
       swap.reveal_bump_count = bumps + 1;
       swap.reveal_sent_at = now;

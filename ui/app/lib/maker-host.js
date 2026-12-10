@@ -335,13 +335,14 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
         adapters,
         remoteNoid: o.remoteNoid,
         requireReservation: true,
+        requireTakeSlack: true, // P1 deadline slack: every take is judged at the tip first
         allowSimulatedQuotesInLive: false,
       });
     } finally {
       nostrCopy.fill(0);
     }
     executor.on("error", (e) => send({ type: "error", where: "executor", message: String((e && e.message) || "error").slice(0, 200) }));
-    for (const ev of ["reservation-refused", "reservation-release-error", "new-work"]) {
+    for (const ev of ["reservation-refused", "reservation-release-error", "take-slack-refused", "new-work"]) {
       executor.on(ev, (d) => send({ type: "event", event: ev, detail: d }));
     }
     for (const r of Array.isArray(parsed.fields.pausedAtStart) ? parsed.fields.pausedAtStart : []) {

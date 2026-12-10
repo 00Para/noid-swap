@@ -98,6 +98,7 @@ function rig(t, over = {}) {
       return { code: 0, stdout: "{}", stderr: "" };
     }
     if (args[0] === "maker" && args[1] === "check") return { code: 0, stdout: "{}", stderr: "" };
+    if (args[0] === "maker" && args[1] === "take-check") return { code: 0, stdout: JSON.stringify(over.takeCheck ? over.takeCheck(args) : { ok: true }), stderr: "" };
     if (args[0] === "mm-vault" && args[1] === "create") {
       fs.writeFileSync(argOf(args, "--out"), JSON.stringify({ params: { spending_key_hex: argOf(args, "--spending-key"), recovery_key_hex: argOf(args, "--recovery-key"), budget_micronoid: Number(argOf(args, "--budget-micronoid")), max_payout_micronoid: Number(argOf(args, "--max-payout-micronoid")), start_height: Number(argOf(args, "--start-height")), period_blocks: Number(argOf(args, "--period-blocks")), recover_at: Number(argOf(args, "--recover-at")) } }));
       return { code: 0, stdout: "{}", stderr: "" };
@@ -263,6 +264,19 @@ test("after a wake, new offers wait for an acknowledged recovery pass, a Parano1
   assert.deepEqual(r.ctl.status().paused, []);
 });
 
+test("T_slack: a network whose swap windows cannot leave the deadline slack is refused at the settings check", async (t) => {
+  const seen = [];
+  const r = rig(t, { takeCheck: (args) => (seen.push(args.slice()), { ok: false, code: "lock_by_slack", reason: "the taker's lock-by height is 92 blocks away; 104 are needed" }) });
+  const out = await r.ctl.setDraft(draft);
+  assert.equal(out.ok, false);
+  assert.match(out.errors[0], /eth-sepolia would all be declined by the deadline slack rule: .*92 blocks/);
+  assert.deepEqual(seen[0], ["maker", "take-check", "--chain", "eth-sepolia", "--noid-tip", String(TIP)]);
+  assert.equal(r.ctl.status().configHash, null, "nothing to confirm");
+  await assert.rejects(r.ctl.requestLive("0".repeat(64)), /check|settings|fingerprint/i);
+  const ok = rig(t);
+  assert.equal((await ok.ctl.setDraft({ ...draft, network: "mainnet" })).ok, true);
+});
+
 test("an edit while live never reaches the live config: new offers are held until it is confirmed", async (t) => {
   const r = rig(t);
   const first = await r.ctl.setDraft(draft);
@@ -412,4 +426,157 @@ test("after a restart the form shows the confirmed settings, and parked swaps ca
   assert.ok(r2.runs.some((a) => a.includes("--ack-attention")));
   assert.equal(r2.spawns.filter((s) => s.bin === "electron").length, 2, "the recovery-only host is started again after the ack");
   assert.equal(r2.ctl.status().recoveryOnly, true);
+});
+
+test("start a new vault: refused while live or with a swap active; confirmed, the old vault and engine state are kept aside and the next check starts at the tip", async (t) => {
+  let tip = TIP;
+  const r = rig(t, { noidTip: () => tip });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const p = r.ctl.paths;
+  const v = JSON.parse(fs.readFileSync(p.mmVault, "utf8"));
+  v.vault_id = r.argOf(r.runs.find((a) => a[0] === "mm-vault" && a[1] === "create"), "--vault-id");
+  assert.equal(v.vault_id, `maker-sepolia-${TIP}`, "each vault has its own id");
+  v.initial_root_address = v.current_root_address = "o1" + "r".repeat(58);
+  v.current_balance_micronoid = 4500000;
+  v.pending_tx = null;
+  fs.writeFileSync(p.mmVault, JSON.stringify(v));
+  fs.writeFileSync(p.rustState, JSON.stringify({ version: 1, used_hashlocks: ["aa".repeat(32)], open_swaps: [], consecutive_errors: 2, last_halt_reason: null }));
+
+  // the vault's window is in the status
+  tip = TIP + 2880 * 7 - 10;
+  let st = r.ctl.status();
+  assert.deepEqual(st.vault, { startHeight: TIP, recoverAt: TIP + 2880 * 7, tip, blocksLeft: 9, expired: false, endsSoon: true });
+
+  await assert.rejects(r.ctl.renewVault(), /stop the engine first/);
+  r.ctl.drain();
+  await new Promise((res) => setImmediate(res));
+  assert.equal(r.ctl.status().engineRunning, false);
+
+  // a swap still active in the executor's state file (the executor's own empty state, with one swap record in it)
+  const es = require("../../ui/app/lib/maker-executor-state");
+  const exState = es.createEmptyExecutorState();
+  assert.deepEqual(exState.activeSwaps, {}, "the executor keeps its swaps under activeSwaps");
+  exState.activeSwaps["ab".repeat(8)] = { swap_id: "ab".repeat(8), terminal_phase: null };
+  fs.writeFileSync(p.executorState, JSON.stringify(exState));
+  await assert.rejects(r.ctl.renewVault(), /still active/);
+  fs.writeFileSync(p.executorState, "{not json");
+  await assert.rejects(r.ctl.renewVault(), /cannot be read/);
+  fs.writeFileSync(p.executorState, JSON.stringify({ schema: es.STATE_SCHEMA }));
+  await assert.rejects(r.ctl.renewVault(), /cannot be read/, "a state without activeSwaps is not trusted to be empty");
+  exState.activeSwaps["ab".repeat(8)].terminal_phase = "settled";
+  fs.writeFileSync(p.executorState, JSON.stringify(exState));
+  // a pending vault transaction
+  fs.writeFileSync(p.mmVault, JSON.stringify({ ...v, pending_tx: { kind: "fund" } }));
+  await assert.rejects(r.ctl.renewVault(), /pending/);
+  fs.writeFileSync(p.mmVault, JSON.stringify(v));
+  // swap-cli's files beside the vault
+  for (const sfx of [".successors.jsonl", ".vault-fund.json", ".lock"]) fs.writeFileSync(p.mmVault + sfx, sfx);
+
+  // cancelled: nothing moves
+  r.dialog.answers.push(false);
+  assert.deepEqual(await r.ctl.renewVault(), { ok: false, cancelled: true });
+  assert.ok(fs.existsSync(p.mmVault));
+  tip = TIP + 2880 * 7;
+  const out = await r.ctl.renewVault();
+  assert.equal(out.ok, true);
+  const d = r.dialog.seen.at(-1);
+  assert.match(d.message, new RegExp(`Retire vault maker-sepolia-${TIP}`));
+  assert.match(d.detail, /reached its recovery height/);
+  assert.match(d.detail, /4\.5 NOID/);
+  assert.match(d.detail, new RegExp(`only the cold address ${COLD}`));
+  assert.equal(fs.existsSync(p.mmVault), false);
+  assert.equal(fs.existsSync(p.rustState), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(p.mmVault)).filter((f) => f.startsWith("mm-vault.json")), [], "no sidecar is left for the new vault");
+  const kept = fs.readdirSync(p.vaultRetired).sort();
+  const vaultFile = kept.find((f) => /^maker-sepolia-\d+-\d+\.json$/.test(f));
+  assert.ok(vaultFile);
+  for (const sfx of [".successors.jsonl", ".vault-fund.json", ".lock"]) {
+    assert.equal(fs.readFileSync(path.join(p.vaultRetired, vaultFile + sfx), "utf8"), sfx, `${sfx} stays beside the retired vault`);
+  }
+  assert.ok(kept.some((f) => f.endsWith(".maker-state.json")));
+  assert.ok(kept.some((f) => f.endsWith(".maker-config.json")) && kept.some((f) => f.endsWith(".maker-ui.json")), "the confirmed settings named the old vault");
+  assert.equal(fs.existsSync(p.config), false);
+  st = r.ctl.status();
+  assert.equal(st.configHash, null);
+  assert.equal(st.vault, null);
+  assert.equal(st.liveConfig, null);
+  // a relaunch now has nothing to resume
+  const r2 = rig(t, { dataDir: r.dataDir });
+  assert.equal(r2.ctl.resumeOnLaunch(), false);
+  assert.equal(r2.spawns.length, 0);
+
+  // the next check starts a new vault at the tip, with new budget allowed; Go live carries the used hashlocks into the fresh engine state
+  const again = await r.ctl.setDraft({ ...draft, budgetNoid: "300" });
+  assert.equal(again.ok, true);
+  const init = r.runs.filter((a) => a[1] === "init").at(-1);
+  assert.equal(r.argOf(init, "--start-height"), String(tip));
+  assert.equal(r.argOf(init, "--recover-at"), String(tip + 2880 * 7));
+  fs.writeFileSync(p.draftRustState, JSON.stringify({ version: 1, used_hashlocks: ["bb".repeat(32)], open_swaps: [], consecutive_errors: 0 }));
+  await r.ctl.requestLive(again.hash);
+  const fresh = JSON.parse(fs.readFileSync(p.rustState, "utf8"));
+  assert.deepEqual(fresh.used_hashlocks, ["aa".repeat(32), "bb".repeat(32)], "no hashlock is ever used twice");
+  assert.equal(fresh.consecutive_errors, 0, "the error count is not carried: the halt latch is the executor's, and it stays");
+  assert.equal(fs.existsSync(p.rustStateCarry), false);
+  assert.equal(r.argOf(r.runs.filter((a) => a[0] === "mm-vault" && a[1] === "create").at(-1), "--vault-id"), `maker-sepolia-${tip}`);
+});
+
+test("unsafeForNewSwaps: the signed notice holds new offers while the engine keeps its active swaps (no stop, still at stake); Go live and resume are refused", async (t) => {
+  let notice = false;
+  const r = rig(t, { updateStatus: () => ({ unsafeForNewSwaps: notice }) });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  host.say({ activeSwaps: [{ swap_id: "ab".repeat(8), asset: "ETH", network: "sepolia", phase: "funded", fill_noid_micro: "1000000" }], recoveryPending: false, degraded: false });
+  notice = true;
+  r.ctl.checkUnsafe();
+  const st = r.ctl.status();
+  assert.ok(st.paused.includes("unsafe_notice"));
+  assert.equal(st.quoting, false, "no new offers");
+  assert.equal(st.engineRunning, true, "the engine keeps claiming and refunding");
+  assert.equal(st.activeSwaps.length, 1);
+  assert.equal(r.ctl.atStake().length, 1);
+  assert.ok(host.lines.some((l) => /"op":"pause","reason":"unsafe_notice"/.test(l)), "the host is told to pause new work only");
+  assert.equal(host.lines.some((l) => /"op":"stop"/.test(l)), false);
+  assert.throws(() => r.ctl.resumeNewOffers(), /security notice/);
+  await assert.rejects(r.ctl.requestLive(hash), /security notice/);
+  notice = false;
+  r.ctl.checkUnsafe();
+  assert.equal(r.ctl.status().paused.includes("unsafe_notice"), false);
+});
+
+test("extraAtStake: an active maker swap reaches the quit confirmation, keep-awake and the tray through SwapSet", async (t) => {
+  const { SwapSet } = require("../../ui/app/lib/swapset");
+  const { createFakeElectron } = require("./fake-electron");
+  const { createQuitGuard } = require("../lib/quit");
+  const { createKeepAwake } = require("../lib/keepawake");
+  const { tooltipFor } = require("../lib/tray");
+  const os = require("node:os");
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  host.say({ activeSwaps: [{ swap_id: "ab".repeat(8), asset: "ETH", network: "sepolia", phase: "funded", fill_noid_micro: "2500000" }], recoveryPending: false, degraded: false });
+  let emitted = null;
+  const set = new SwapSet({ program: { runsDir: os.tmpdir(), settings: () => ({ dir: os.tmpdir() }), atStakeChanged: (l) => (emitted = l) }, deps: { extraAtStake: () => r.ctl.atStake() } });
+  set.emitStake();
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].swap_id, `maker-${"ab".repeat(8)}`);
+  assert.equal(emitted[0].in_contract, true);
+  const electron = createFakeElectron({ messageBoxAnswers: [0] });
+  createQuitGuard({ electron, getList: () => emitted }).install();
+  electron.app.quit();
+  await new Promise((res) => setImmediate(res));
+  assert.equal(electron.dialog.boxes.length, 1, "quitting asks first");
+  assert.match(electron.dialog.boxes[0].detail, /You sell NOID: 2\.5 NOID/);
+  assert.equal(electron.app.exitCode, undefined);
+  const k = createKeepAwake({ powerSaveBlocker: electron.powerSaveBlocker });
+  k.update(emitted);
+  assert.equal(k.held(), true, "the computer is kept awake");
+  assert.match(tooltipFor(emitted), /1 active swap/);
+  host.say({ activeSwaps: [], recoveryPending: false, degraded: false });
+  set.emitStake();
+  assert.deepEqual(emitted, []);
+  k.update(emitted);
+  assert.equal(k.held(), false);
 });

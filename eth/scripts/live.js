@@ -372,7 +372,37 @@ class RevertedTx extends UserError {
     super(`transaction ${hash} failed (status ${receipt ? receipt.status : null})`);
     this.hash = hash;
     this.blockNumber = receipt ? receipt.blockNumber : null;
+    this.feeWei = receiptFeeWei(receipt); // a reverted transaction still paid for its gas
   }
+}
+
+/**
+ * v0.8.0 P1-5: what a mined transaction paid for its gas, in wei (`gasUsed` x the effective gas price), as a decimal string; null when the
+ * receipt does not say. On an L2 the separate L1 data fee is not in it (P1 is Ethereum L1 only).
+ */
+function receiptFeeWei(receipt) {
+  try {
+    if (!receipt) return null;
+    if (typeof receipt.fee === "bigint") return receipt.fee.toString();
+    const used = receipt.gasUsed;
+    const price = receipt.gasPrice !== undefined && receipt.gasPrice !== null ? receipt.gasPrice : receipt.effectiveGasPrice;
+    if (typeof used === "bigint" && typeof price === "bigint") return (used * price).toString();
+  } catch {
+    /* an odd receipt: unknown */
+  }
+  return null;
+}
+
+/** The sum of the fees of the given receipts (decimal string), or null when any of them is unknown. */
+function feesWei(...receipts) {
+  let total = 0n;
+  for (const r of receipts) {
+    if (r === null || r === undefined) continue;
+    const f = receiptFeeWei(r);
+    if (f === null) return null;
+    total += BigInt(f);
+  }
+  return total.toString();
 }
 
 const NO_SWAP_WARNING = "warning: no --swap FILE, the swap file's intent is not checked (REVIEW-3 F3)\n";
@@ -4263,6 +4293,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   let r;
   let approveTxHash = null;
   let approveResetTxHash = null;
+  const approveReceipts = []; // the approve(0) reset and approve receipts: their gas is part of what this lock cost
   let written = null; // the lock record this call made (a real lock with a swap file)
   let writtenUser = null; // the per-user lock record this call made (every real lock)
   // What both records say: the lock word, the lock id, the sender, the nonce of the transaction (read from the node when the signer does not put one in) and the signed
@@ -4453,6 +4484,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     if (needsReset) {
       resetRes = await execute(provider, signer, args, resetApproveTx, {}, { fees: fp.fees });
       approveResetTxHash = resetRes.receipt.hash;
+      approveReceipts.push(resetRes.receipt);
       const midAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr, resetRes.receipt.blockNumber);
       if (midAllowance !== 0n) {
         throw new UserError(
@@ -4464,6 +4496,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
       const approveFees = resetRes !== null ? { ...fp.fees, nonce: resetRes.resp.nonce + 1 } : fp.fees;
       approveRes = await execute(provider, signer, args, approveTx, {}, { fees: approveFees });
       approveTxHash = approveRes.receipt.hash;
+      approveReceipts.push(approveRes.receipt);
       const postAllowance = await erc20Allowance(provider, tokenAddr, sender, contractAddr, approveRes.receipt.blockNumber);
       if (postAllowance !== amount) {
         throw new UserError(
@@ -4651,6 +4684,7 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   return {
     lockId: eventLockId,
     txHash: r.receipt.hash,
+    gasCostWei: feesWei(...approveReceipts, r.receipt),
     ...(erc20 ? { approveTxHash, ...(approveResetTxHash !== null ? { approveResetTxHash } : {}) } : {}),
     blockNumber: r.receipt.blockNumber,
     blockTimestamp: bt.timestamp,
@@ -5305,6 +5339,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
         secretPublic: true,
         txHash: e.hash,
         blockNumber: e.blockNumber,
+        gasCostWei: e.feeWei,
         lockId,
         lockKind: kind,
         ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
@@ -5362,6 +5397,7 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   return {
     txHash: r.receipt.hash,
     blockNumber: r.receipt.blockNumber,
+    gasCostWei: receiptFeeWei(r.receipt),
     ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
     ...(sidecarWritten ? { revealSidecar: sidecarWritten.state, revealSidecarFile: sidecarWritten.file } : {}),
     ...(plan.revealSidecarTmpFiles ? { revealSidecarTmpFiles: plan.revealSidecarTmpFiles, revealSidecarTmpNote: plan.revealSidecarTmpNote } : {}),
@@ -5430,6 +5466,7 @@ async function refund(provider, signer, args0) {
   return {
     txHash: r.receipt.hash,
     blockNumber: r.receipt.blockNumber,
+    gasCostWei: receiptFeeWei(r.receipt),
     lockKind: kind,
     ...(erc20 ? { token: l.token, asset: lockAsset } : {}),
     ...fp.report,
@@ -5444,7 +5481,7 @@ async function send(provider, signer, args) {
   if (amount === 0n) throw new UserError("--amount-wei must be > 0");
   const r = await execute(provider, signer, args, { to, value: amount });
   if (r.dry) return r.out;
-  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, from: r.from, to, valueWei: amount.toString() };
+  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, gasCostWei: receiptFeeWei(r.receipt), from: r.from, to, valueWei: amount.toString() };
 }
 
 // ------------------------------------------------ reserve and sweep (swap wallet, piece 2b)
@@ -5892,6 +5929,7 @@ async function sweep(provider, signer, args0) {
       return {
         txHash: tr.receipt.hash,
         blockNumber: tr.receipt.blockNumber,
+        gasCostWei: receiptFeeWei(tr.receipt),
         from: tr.from,
         to,
         role: sw.role,
@@ -5921,6 +5959,7 @@ async function sweep(provider, signer, args0) {
     let tokenSweepResult = null;
     let tokenSweepNonce = null;
     let tokenSweepBlock = null;
+    let tokenSweepReceipt = null; // the ERC-20 sweep before the ETH one: its gas is part of what the sweep cost
     if (tokenBalance > 0n) {
       const tokenTx = { to: sw.token, data: ERC20_IFACE.encodeFunctionData("transfer", [to, tokenBalance]), value: 0n };
       const tokenGasEstimate = await estimateErc20SweepGas(provider, sw.token, me, to, tokenBalance, erc20SweepCap);
@@ -6035,6 +6074,7 @@ async function sweep(provider, signer, args0) {
       }
       tokenSweepNonce = tr.resp.nonce;
       tokenSweepBlock = tr.receipt.blockNumber;
+      tokenSweepReceipt = tr.receipt;
       tokenSweepResult = {
         skipped: false,
         txHash: tr.receipt.hash,
@@ -6161,6 +6201,7 @@ async function sweep(provider, signer, args0) {
       return {
         txHash: er.receipt.hash,
         blockNumber: er.receipt.blockNumber,
+        gasCostWei: feesWei(tokenSweepReceipt, er.receipt),
         from: er.from,
         to,
         valueWei: valueWei.toString(),
@@ -6219,7 +6260,7 @@ async function sweep(provider, signer, args0) {
   };
   const r = await execute(provider, signer, execArgs, { to, value: valueWei }, extra, { fees, fixedGas: gasLimit, opL1FeeWei: paddedL1FeeWei });
   if (r.dry) return r.out;
-  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, from: r.from, to, valueWei: valueWei.toString(), feeCapWei: feeRate.toString(), gasLimit: gasLimit.toString(), ...(l1Fee ? { l1DataFeeRawWei: l1Fee.rawL1FeeWei.toString(), l1DataFeePaddedWei: l1Fee.paddedL1FeeWei.toString() } : {}), balanceBeforeWei: balanceWei.toString(), role: sw.role, ...(feeCheck ? { feeCheck } : {}) };
+  return { txHash: r.receipt.hash, blockNumber: r.receipt.blockNumber, gasCostWei: receiptFeeWei(r.receipt), from: r.from, to, valueWei: valueWei.toString(), feeCapWei: feeRate.toString(), gasLimit: gasLimit.toString(), ...(l1Fee ? { l1DataFeeRawWei: l1Fee.rawL1FeeWei.toString(), l1DataFeePaddedWei: l1Fee.paddedL1FeeWei.toString() } : {}), balanceBeforeWei: balanceWei.toString(), role: sw.role, ...(feeCheck ? { feeCheck } : {}) };
 }
 
 /** Gas estimate for an ERC-20 `transfer(to, amount)` sweep, capped at `cap` (default `ERC20_SWEEP_GAS_CAP`). */
@@ -6629,7 +6670,7 @@ module.exports = {
   POSEIDON_CLAIM_GAS_LIMIT, POSEIDON_ERC20_CLAIM_GAS_LIMIT, SHA256_CLAIM_GAS_LIMIT, APPROVE_GAS_RESERVE, ERC20_SWEEP_GAS_CAP, ETH_SWEEP_GAS_RESERVE, ERC20_DECIMALS,
   ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, erc20NewLockGasLimit, erc20SweepGasLimit, readErc20BoolView, readErc20ClaimPreflight,
   isPoseidonKind, isErc20Kind, LOCK_KINDS,
-  RevertedTx, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, acceptedArtifactCodeHashes, kindOf, assertPoseidonClaimCalldata, htlcInterface,
+  RevertedTx, receiptFeeWei, feesWei, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, acceptedArtifactCodeHashes, kindOf, assertPoseidonClaimCalldata, htlcInterface,
   EVM_CHAINS, MAINNET_CHAIN_IDS, TESTNET_CHAIN_IDS, chainById, chainByProfile, isMainnetChain, isMainnetProfile, erc20DecimalsFor, formatErc20Units, requiredErc20SafetyViews,
   sweepGasCapFor, erc20SweepGasCapFor, defaultTipWeiFor, nativeSymbolFor, usesErc20V2,
   OP_GAS_PRICE_ORACLE_ADDR, ARB_NODE_INTERFACE_ADDR, ARB_DUMMY_SECRET, ARB_MAX_L1_GAS_COMPONENT,

@@ -254,6 +254,11 @@
     return out;
   }
 
+  /** I4: what actually bounds a loss if malware runs as the same user on this computer. */
+  const HARD_CAPS_TEXT =
+    "These maker keys are separate from your manual swap keys (they are derived for the maker only and kept in their own folder). " +
+    "Against malware running as your own user on this computer, the only hard caps are the on-chain vault's period budget and what you deposit to the hot wallets: deposit no more than you are ready to lose.";
+
   function addressRow(label, value, hint) {
     return el(
       "div",
@@ -314,6 +319,32 @@
       addressRow("Ethereum hot address (fees)", a.ethHotWallet, "Step 3: a little ETH for Ethereum fees."),
       addressRow("Cold recovery address", d ? d.coldRecoveryAddress : null, "Anything left in the vault can only be swept back here."),
       el("p", { class: "lp-note", text: status().budgetNote || "" }),
+      el("p", { class: "lp-note lp-hard-caps", text: HARD_CAPS_TEXT }),
+    );
+  }
+
+  /** The vault's height window and, once the engine is stopped with nothing active, "Start a new vault…". */
+  function vaultWindowRow() {
+    const st = status();
+    const v = st.vault;
+    if (!v) return null;
+    const line = v.expired
+      ? `The vault reached its recovery height ${v.recoverAt}: it no longer pays takers. Sweep what it holds with your cold wallet, then start a new vault.`
+      : `The vault pays takers until height ${v.recoverAt}${v.blocksLeft !== null ? ` (about ${v.blocksLeft} blocks from now)` : ""}.${v.endsSoon ? " It ends soon: plan a new vault." : ""}`;
+    const canRenew = !st.engineRunning && !st.live && (st.activeSwaps || []).length === 0;
+    return el(
+      "section",
+      { class: "lp-card lp-vault-window", "aria-label": "Liquidity vault window" },
+      el("p", { class: v.expired || v.endsSoon ? "lp-warn" : "lp-muted", text: line }),
+      canRenew
+        ? el("button", {
+            type: "button",
+            class: "btn btn-secondary",
+            disabled: ui.busy ? true : null,
+            onclick: () => act(() => api("POST", "/api/maker/renew-vault", {}), "The old vault was retired. Check the settings again to start a new one."),
+            text: "Start a new vault…",
+          })
+        : el("p", { class: "lp-muted", text: "To start a new vault, drain active swaps first." }),
     );
   }
 
@@ -517,7 +548,7 @@
       return;
     }
     if (!full && regions && !ui.unavailable && rootEl.contains(regions.live)) {
-      fill(regions.live, [statusLine(), banners(), controlsCard(), swapsCard()]);
+      fill(regions.live, [statusLine(), banners(), controlsCard(), vaultWindowRow(), swapsCard()]);
       fill(regions.actions, settingsActions());
       return; // the funding card changes only after an action (a full redraw)
     }
@@ -535,7 +566,7 @@
       return;
     }
     regions = { live: el("div", { class: "lp-live" }), actions: el("div", { class: "lp-actions" }), funding: el("div", { class: "lp-funding" }) };
-    fill(regions.live, [statusLine(), banners(), controlsCard(), swapsCard()]);
+    fill(regions.live, [statusLine(), banners(), controlsCard(), vaultWindowRow(), swapsCard()]);
     fill(regions.actions, settingsActions());
     fill(regions.funding, fundingCard());
     rootEl.appendChild(el("div", { class: "lp-shell" }, head, regions.live, settingsCard(), regions.funding));

@@ -23,6 +23,8 @@ body.program.on-swap .lp-root { grid-column: 1 / -1; }
 .lp-title { font: 600 18px var(--sans); }
 .lp-muted { color: var(--quiet); font-size: 13px; }
 .lp-note { color: var(--quiet); font-size: 12.5px; border-left: 2px solid var(--rule-2); padding-left: var(--s2); }
+.lp-warn { color: var(--due); font-size: 13px; }
+.lp-hard-caps { border-left-color: var(--due); }
 
 .lp-card {
   background: var(--bg);

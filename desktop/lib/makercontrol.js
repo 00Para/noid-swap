@@ -89,6 +89,8 @@ function makerPaths(dataDir) {
     spendingWallet: nodePath.join(root, "vault", "spending.wallet"),
     hotAddress: nodePath.join(root, "vault", "hot-address.json"), // public: the address `wallet new` printed
     mmVault: nodePath.join(root, "vault", "mm-vault.json"),
+    vaultRetired: nodePath.join(root, "vault", "retired"), // vaults replaced by "Start a new vault": kept for the cold key's sweep
+    rustStateCarry: nodePath.join(root, "state", "maker-state.carry.json"), // what a retired engine state hands to the next one
   });
 }
 
@@ -366,11 +368,40 @@ function createMakerControl(depsIn) {
         holdIfEdited();
         return { ok: false, errors: checkErrors };
       }
+      // T_slack: on a network whose swap windows cannot leave the deadline slack, every take would be declined; refuse it here
+      const slack = await takeSlackAtTip(chain);
+      if (!slack.ok) {
+        configHash = null;
+        checkErrors = [slack.message];
+        holdIfEdited();
+        return { ok: false, errors: checkErrors };
+      }
       configHash = bindHash(bytes, d.priceUrl);
       checkErrors = [];
       holdIfEdited();
       return { ok: true, hash: configHash, ethAddress: ethAddress(), hotAddress: hot };
     });
+  }
+
+  /** `swap-cli maker take-check` for `chain` at the Parano1d tip: `{ ok: true }` or `{ ok: false, message }` (a sentence for the panel). */
+  async function takeSlackAtTip(chain) {
+    let tip = null;
+    try {
+      tip = typeof deps.noidTip === "function" ? deps.noidTip() : null;
+    } catch {
+      tip = null;
+    }
+    if (!Number.isSafeInteger(tip) || tip <= 0) return { ok: false, message: "the Parano1d node's height is not known yet: check the node settings and try again" };
+    let out = null;
+    try {
+      const r = await deps.run(swapCli(), ["maker", "take-check", "--chain", chain, "--noid-tip", String(tip)], {});
+      out = r && r.code === 0 ? JSON.parse(String(r.stdout || "")) : null;
+    } catch {
+      out = null;
+    }
+    if (out && out.ok === true) return { ok: true };
+    const why = out && typeof out.reason === "string" ? out.reason.slice(0, 240) : "the deadline check could not be made";
+    return { ok: false, message: `Takes on ${chain} would all be declined by the deadline slack rule: ${why}` };
   }
 
   /** An edit disarms: while live, a checked draft that is not the confirmed config holds new offers until it is confirmed. */
@@ -683,7 +714,8 @@ function createMakerControl(depsIn) {
       if (!fs.existsSync(paths.rustState)) {
         // the producer's own state (open swaps, used hashlocks): made once, from the first confirmed settings' init
         if (!fs.existsSync(paths.draftRustState)) throw new MakerControlError("the settings check left no engine state: check them again", 409);
-        writeOwnerOnly(fs, paths.rustState, fs.readFileSync(paths.draftRustState), platform);
+        writeOwnerOnly(fs, paths.rustState, freshRustState(), platform);
+        if (fs.existsSync(paths.rustStateCarry)) fs.rmSync(paths.rustStateCarry, { force: true });
       }
       writeOwnerOnly(fs, paths.config, bytes, platform);
       const pub = { network: d.network, assets: d.assets, budgetMicro: d.budgetMicro, capMicro: d.capMicro, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress, priceUrl: d.priceUrl };
@@ -708,7 +740,7 @@ function createMakerControl(depsIn) {
     const mv = cfg && cfg.mm_vault;
     if (!mv || mv.spending_key_hex !== hot) throw new MakerControlError("the settings do not name the hot wallet: check them again", 409);
     const args = [
-      "mm-vault", "create", "--out", paths.mmVault, "--vault-id", `maker-${d.network}`,
+      "mm-vault", "create", "--out", paths.mmVault, "--vault-id", `maker-${d.network}-${mv.start_height}`,
       "--spending-key", hot, "--recovery-key", mv.recovery_key_hex,
       "--start-height", String(mv.start_height), "--period-blocks", String(mv.period_blocks),
       "--budget-micronoid", String(mv.budget_micronoid), "--max-payout-micronoid", String(mv.max_payout_micronoid),
@@ -722,7 +754,7 @@ function createMakerControl(depsIn) {
   /** After a quit or crash: the confirmed config and an executor state exist -> the host runs recovery-only (no new offers, no dialog). */
   function resumeOnLaunch() {
     if (host || armedHash !== null) return false;
-    if (!fs.existsSync(paths.executorState) || !fs.existsSync(paths.config) || !fs.existsSync(paths.ui)) return false;
+    if (!fs.existsSync(paths.executorState) || !fs.existsSync(paths.config) || !fs.existsSync(paths.ui) || !fs.existsSync(paths.mmVault)) return false;
     try {
       const pub = JSON.parse(fs.readFileSync(paths.ui, "utf8"));
       if (!pub || !Object.prototype.hasOwnProperty.call(P1_NETWORKS, pub.network)) return false;
@@ -786,6 +818,123 @@ function createMakerControl(depsIn) {
     }
     onChange(atStake());
     return { ok: !!r && r.code === 0 };
+  }
+
+  /**
+   * The engine state for a new vault: `maker init`'s fresh state for it, plus every hashlock a retired engine state ever used, so none is used
+   * twice. (The halt latch lives in the executor's own state file, which a renewal keeps.)
+   */
+  function freshRustState() {
+    const bytes = fs.readFileSync(paths.draftRustState);
+    if (!fs.existsSync(paths.rustStateCarry)) return bytes;
+    const st = JSON.parse(bytes.toString("utf8"));
+    const carry = JSON.parse(fs.readFileSync(paths.rustStateCarry, "utf8"));
+    const used = new Set(Array.isArray(st.used_hashlocks) ? st.used_hashlocks : []);
+    st.used_hashlocks = [...(Array.isArray(carry.used_hashlocks) ? carry.used_hashlocks : []).filter((h) => typeof h === "string" && !used.has(h)), ...used];
+    return Buffer.from(JSON.stringify(st, null, 2) + "\n", "utf8");
+  }
+
+  /** The vault's height window: it pays takers while `tip + 1 < recover_at`; from `recover_at` only the cold key can move what it holds. */
+  function vaultWindow() {
+    let vp = null;
+    try {
+      vp = vaultParams();
+    } catch {
+      vp = null;
+    }
+    if (!vp || !Number.isSafeInteger(vp.recover_at)) return null;
+    let tip = null;
+    try {
+      tip = typeof deps.noidTip === "function" ? deps.noidTip() : null;
+    } catch {
+      tip = null;
+    }
+    const known = Number.isSafeInteger(tip);
+    const blocksLeft = known ? Math.max(0, vp.recover_at - 1 - tip) : null;
+    const period = Number.isSafeInteger(vp.period_blocks) ? vp.period_blocks : DEFAULT_PERIOD_BLOCKS;
+    return {
+      startHeight: vp.start_height,
+      recoverAt: vp.recover_at,
+      tip: known ? tip : null,
+      blocksLeft,
+      expired: known ? tip + 1 >= vp.recover_at : null,
+      endsSoon: blocksLeft !== null && blocksLeft <= period,
+    };
+  }
+
+  /** Active swaps the executor's own state file still holds (null when it exists but cannot be read: then nothing may be retired). */
+  function activeSwapsOnDisk() {
+    if (!fs.existsSync(paths.executorState)) return 0;
+    try {
+      const st = JSON.parse(fs.readFileSync(paths.executorState, "utf8"));
+      const swaps = st && st.activeSwaps;
+      if (!swaps || typeof swaps !== "object" || Array.isArray(swaps)) return null; // not the executor's state: fail closed
+      return Object.values(swaps).filter((s) => !s || typeof s !== "object" || s.terminal_phase === null || s.terminal_phase === undefined).length;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * "Start a new vault": the vault reached (or nears) its recovery height, or the person wants new budget and keys. Only with the engine
+   * stopped and no swap active or pending. The old vault file is kept under vault/retired (the cold key's sweep needs it); its engine state
+   * is retired with it and hands its used hashlocks on to the next one. The next settings check starts a new vault at the tip.
+   */
+  async function renewVault() {
+    return serialized(async () => {
+      const vp = vaultParams();
+      const pub = vaultPublic();
+      if (!vp || !pub) throw new MakerControlError("there is no vault to replace", 409);
+      if (armedHash !== null || host || producer) throw new MakerControlError("stop the engine first (Drain active swaps), then start a new vault", 409);
+      const onDisk = activeSwapsOnDisk();
+      if (onDisk !== 0) throw new MakerControlError(onDisk === null ? "the engine's state cannot be read: nothing was changed" : "a swap is still active: let it finish first", 409);
+      let vaultFile = null;
+      let engine = null;
+      try {
+        vaultFile = JSON.parse(fs.readFileSync(paths.mmVault, "utf8"));
+        engine = fs.existsSync(paths.rustState) ? JSON.parse(fs.readFileSync(paths.rustState, "utf8")) : null;
+      } catch {
+        throw new MakerControlError("the vault or engine file cannot be read: nothing was changed", 500);
+      }
+      if (vaultFile.pending_tx) throw new MakerControlError("the vault has a transaction still pending: let it settle first", 409);
+      if (engine && Array.isArray(engine.open_swaps) && engine.open_swaps.length > 0) throw new MakerControlError("the engine still lists an open swap: let it finish first", 409);
+      const w = vaultWindow();
+      const left = Number.isSafeInteger(vaultFile.current_balance_micronoid) ? microText(String(vaultFile.current_balance_micronoid)) : "an unknown amount of";
+      const when = w && w.expired ? `It reached its recovery height ${vp.recover_at}.` : `It pays takers until height ${vp.recover_at}${w && w.blocksLeft !== null ? `, about ${w.blocksLeft} blocks from now` : ""}.`;
+      const ok = confirm(
+        `Retire vault ${pub.vaultId} and start a new one?`,
+        sha256Hex(Buffer.from(`${pub.vaultId}|${pub.currentRoot}|renew`)),
+        `${when}\nIt still holds ${left} NOID: from height ${vp.recover_at} only the cold address ${vp.recovery_key_hex} can sweep it, with your cold wallet. Its file is kept.\nThe new vault starts at the current height after the next settings check and Go live; fund it again from the hot wallet.`,
+      );
+      if (!ok) return { ok: false, cancelled: true };
+      if (armedHash !== null || host || producer || activeSwapsOnDisk() !== 0) throw new MakerControlError("the engine started while the dialog was open: nothing was changed", 409);
+      if (typeof deps.makeDirs === "function") deps.makeDirs(paths.vaultRetired);
+      else fs.mkdirSync(paths.vaultRetired, { recursive: true, mode: 0o700 });
+      const base = `${String(pub.vaultId).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}-${now()}`;
+      if (engine) {
+        const carry = { used_hashlocks: Array.isArray(engine.used_hashlocks) ? engine.used_hashlocks : [] };
+        writeOwnerOnly(fs, paths.rustStateCarry, Buffer.from(JSON.stringify(carry) + "\n", "utf8"), platform);
+        fs.renameSync(paths.rustState, nodePath.join(paths.vaultRetired, `${base}.maker-state.json`));
+      }
+      // the vault file and every file swap-cli keeps beside it (<vault>.successors.jsonl, .vault-fund.json and its archives, .lock) move
+      // together: the cold key's `mm-vault recover --vault <retired>.json` finds them beside it, and none is left for the new vault to trip on
+      const vaultDir = nodePath.dirname(paths.mmVault);
+      const vaultName = nodePath.basename(paths.mmVault);
+      const sidecars = fs.readdirSync(vaultDir).filter((f) => f.startsWith(`${vaultName}.`));
+      fs.renameSync(paths.mmVault, nodePath.join(paths.vaultRetired, `${base}.json`));
+      for (const f of sidecars) fs.renameSync(nodePath.join(vaultDir, f), nodePath.join(paths.vaultRetired, `${base}.json${f.slice(vaultName.length)}`));
+      // the confirmed settings named the old vault: a relaunch must not resume them (Go live with the new vault writes them again)
+      for (const [p, tag] of [[paths.config, "maker-config"], [paths.ui, "maker-ui"]]) {
+        if (fs.existsSync(p)) fs.renameSync(p, nodePath.join(paths.vaultRetired, `${base}.${tag}.json`));
+      }
+      liveDraft = null;
+      // the checked draft was made for the old vault (its heights, keys and budget): it must be checked again
+      configHash = null;
+      checkErrors = ["a new vault starts at the next settings check: check the settings again"];
+      lastError = null;
+      onChange(atStake());
+      return { ok: true, retired: `${base}.json` };
+    });
   }
 
   /** The vault file's public state: its id, the address that takes the first deposit, and whether it has moved past it. */
@@ -940,6 +1089,7 @@ function createMakerControl(depsIn) {
       openQuotes: hs.openQuotes || 0,
       activeSwaps: active.map((s) => ({ swap_id: s.swap_id, asset: s.asset, network: s.network, phase: s.phase, noid: microText(s.fill_noid_micro), needs_you: s.needs_you === true })),
       needsYou: active.filter((s) => s.needs_you).map((s) => ({ swap_id: s.swap_id, reason: s.reason || "needs a decision", parked: s.parked === true })),
+      vault: vaultWindow(),
       draining: drainStartedAt !== null,
       drainEtaSeconds: drainStartedAt !== null ? active.length * DEFAULT_AVG_SWAP_S : null,
       unsafeNotice: unsafeNow(),
@@ -971,6 +1121,7 @@ function createMakerControl(depsIn) {
     checkUnsafe,
     addresses,
     fundVault,
+    renewVault,
     resumeOnLaunch,
     stop: stopChildren,
   };
