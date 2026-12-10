@@ -957,7 +957,7 @@ function createMakerControl(depsIn) {
   function refuseInFlightDeposit() {
     if (fs.existsSync(fundRecordPath()) || isLink(fundRecordPath())) {
       throw new MakerControlError(
-        "a deposit into this vault has not been seen on chain yet: nothing was changed. Fund the vault again with the same amount to finish it, or wait for it to confirm and try again",
+        "a deposit into this vault has not been seen on chain yet: nothing was changed. Wait for it to confirm, then try again",
         409,
       );
     }

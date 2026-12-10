@@ -65,8 +65,11 @@ pub fn remote_quote_cap(asset: MakerAsset) -> u128 {
 fn url_host(url: &str) -> Option<String> {
     let parsed = crate::watch::http::HttpUrl::parse_web(url).ok()?;
     // `parse_web` also reads an unbracketed `http://::1:9999` (host `::1`): an IPv6 host counts only when it was written `[...]`
-    if parsed.host.contains(':') && !url.contains(&format!("[{}]", parsed.host)) {
-        return None;
+    if parsed.host.contains(':') {
+        let authority = url.trim().split_once("://").map_or("", |(_, rest)| rest);
+        if !authority.starts_with(&format!("[{}]", parsed.host)) {
+            return None;
+        }
     }
     let host = parsed.host.trim_start_matches('[').trim_end_matches(']');
     let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -275,6 +278,8 @@ mod tests {
             "http://localhost.evil.com",
             "http://127.0.0.1@evil.com/",
             "http://::1:9999",
+            "http://::1:9999/[::1]",
+            "http://::1:9999?x=[::1]",
             "127.0.0.1:9999",
             "",
             "garbage",

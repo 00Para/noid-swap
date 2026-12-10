@@ -127,12 +127,7 @@ pub fn check_take_slack(
 }
 
 /// The judgement itself. A mainnet profile is refused any policy but [`SlackPolicy::MAINNET`], so no code path can weaken it.
-fn judge(
-    g: &Gates,
-    h_now: u64,
-    now: u64,
-    policy: SlackPolicy,
-) -> Result<TakeWindow, SlackRefusal> {
+fn judge(g: &Gates, h_now: u64, now: u64, policy: SlackPolicy) -> Result<TakeWindow, SlackRefusal> {
     if g.name.is_mainnet() && policy != SlackPolicy::MAINNET {
         return Err(refuse(
             "policy_refused",
@@ -281,30 +276,56 @@ mod tests {
     #[test]
     fn each_ethereum_profile_passes_under_its_own_policy() {
         let s = check(&SEPOLIA).expect("sepolia leaves its own slack");
-        assert_eq!((s.lock_by_blocks, s.lock_by_blocks_needed), (92, 5 + 19 + 20 + 10));
-        assert_eq!((s.reveal_cutoff_s, s.reveal_cutoff_s_needed), (3_400, 3_360 + 30));
+        assert_eq!(
+            (s.lock_by_blocks, s.lock_by_blocks_needed),
+            (92, 5 + 19 + 20 + 10)
+        );
+        assert_eq!(
+            (s.reveal_cutoff_s, s.reveal_cutoff_s_needed),
+            (3_400, 3_360 + 30)
+        );
         let r = check(&REHEARSAL).expect("rehearsal leaves its own slack");
-        assert_eq!((r.lock_by_blocks, r.lock_by_blocks_needed), (59, 5 + 19 + 20 + 10));
-        assert_eq!((r.reveal_cutoff_s, r.reveal_cutoff_s_needed), (1_360, 480 + 300));
+        assert_eq!(
+            (r.lock_by_blocks, r.lock_by_blocks_needed),
+            (59, 5 + 19 + 20 + 10)
+        );
+        assert_eq!(
+            (r.reveal_cutoff_s, r.reveal_cutoff_s_needed),
+            (1_360, 480 + 300)
+        );
         // the room each test policy fits inside: one more second or block than the room refuses every take
         for (g, room_s, room_blocks) in [(&SEPOLIA, 40, 48), (&REHEARSAL, 880, 15)] {
             let own = SlackPolicy::for_profile(g.name);
-            assert!(own.deadline_slack_s < room_s && own.lock_by_slack_blocks < room_blocks, "{}", g.name);
+            assert!(
+                own.deadline_slack_s < room_s && own.lock_by_slack_blocks < room_blocks,
+                "{}",
+                g.name
+            );
             let at = SlackPolicy {
                 deadline_slack_s: room_s,
                 lock_by_slack_blocks: room_blocks,
             };
-            assert!(judge(g, tip(), NOW, at).is_ok(), "{}: exactly the room passes", g.name);
+            assert!(
+                judge(g, tip(), NOW, at).is_ok(),
+                "{}: exactly the room passes",
+                g.name
+            );
             let over_s = SlackPolicy {
                 deadline_slack_s: room_s + 1,
                 ..at
             };
-            assert_eq!(judge(g, tip(), NOW, over_s).unwrap_err().code, "deadline_slack");
+            assert_eq!(
+                judge(g, tip(), NOW, over_s).unwrap_err().code,
+                "deadline_slack"
+            );
             let over_b = SlackPolicy {
                 lock_by_slack_blocks: room_blocks + 1,
                 ..at
             };
-            assert_eq!(judge(g, tip(), NOW, over_b).unwrap_err().code, "lock_by_slack");
+            assert_eq!(
+                judge(g, tip(), NOW, over_b).unwrap_err().code,
+                "lock_by_slack"
+            );
         }
         // the owner's example of 300 s would refuse every Sepolia take
         let e = judge(
