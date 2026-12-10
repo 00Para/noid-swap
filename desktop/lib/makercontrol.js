@@ -1,0 +1,650 @@
+"use strict";
+/*
+ * "Provide Liquidity" (v0.8.0 P1, Ethereum L1 sell-noid only), owned by Electron main. Invariants I5, I6, I7, I10.
+ *
+ *   createMakerControl(deps) -> {
+ *     status(),                     public state for GET /api/maker/status (no secret, no path, no node address)
+ *     setDraft(draft),              a config DRAFT from the page -> the Rust config, `swap-cli maker check`, sha256; any edit disarms live mode
+ *     requestLive(hash),            main-process confirmation dialog bound to sha256(config); then the maker-host and quote producer start
+ *     pauseNewOffers(), resumeNewOffers(),  the person's own "Pause new offers" (active swaps go on)
+ *     drain(),                      pause new offers and stop once no swap is active ("Drain active swaps"), with an ETA
+ *     clearHalt(hash), acknowledgeParked(swapId, hash),  each behind a confirmation dialog bound to the same hash
+ *     atStake(),                    the active maker swaps for the quit confirmation, keep-awake and tray (server extraAtStake)
+ *     attachPower(powerMonitor),    suspend / lock screen / battery -> withdraw quotes and decline takes as "closed"; resume -> recovery first
+ *     stop()                        stop both children (graceful JSON stop, then kill)
+ *   }
+ *
+ * Files live under <data>/maker/{state,vault,quotes,sessions} only, owner-only; never in the manual run folders.
+ * Secrets: vault.makerSecrets() -> makerkeys.buildInitLine -> the host's stdin, then zero-filled. Never argv, env or the renderer.
+ * Every system call is injected (spawn, run, dialog, fs) so the tests start nothing real.
+ */
+
+const nodePath = require("node:path");
+const nodeFs = require("node:fs");
+const crypto = require("node:crypto");
+
+const makerkeys = require("./makerkeys");
+
+const P1_NETWORKS = Object.freeze({ mainnet: "eth-mainnet", sepolia: "eth-sepolia" });
+const P1_ASSETS = Object.freeze(["ETH", "USDC", "USDT"]);
+const PAUSE = Object.freeze({ user: "user", drain: "drain", suspend: "suspend", locked: "locked", battery: "battery", unsafe: "unsafe_notice", resuming: "resuming" });
+const NOID_RE = /^(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?$/;
+const NOID_ADDR_RE = /^(o1[0-9a-z]{20,90}|[0-9a-f]{64})$/;
+const STOP_GRACE_MS = 15000;
+const DEFAULT_AVG_SWAP_S = 45 * 60;
+const MAX_RESTARTS = 5;
+const RESTART_DELAY_MS = 3000;
+
+class MakerControlError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** "12.5" NOID -> "12500000" micro-NOID (string). */
+function noidToMicro(text, label) {
+  if (typeof text !== "string" || !NOID_RE.test(text)) throw new MakerControlError(`${label}: an amount of NOID like 250 or 12.5`);
+  const [w, f = ""] = text.split(".");
+  const v = BigInt(w) * 1_000_000n + BigInt((f + "000000").slice(0, 6));
+  if (v <= 0n) throw new MakerControlError(`${label}: more than 0 NOID`);
+  return v.toString();
+}
+
+/** The paths of the maker, all under <data>/maker. */
+function makerPaths(dataDir) {
+  const root = nodePath.join(dataDir, "maker");
+  return Object.freeze({
+    root,
+    state: nodePath.join(root, "state"),
+    vault: nodePath.join(root, "vault"),
+    quotes: nodePath.join(root, "quotes"),
+    sessions: nodePath.join(root, "sessions"),
+    config: nodePath.join(root, "state", "maker-config.json"),
+    rustState: nodePath.join(root, "state", "maker-state.json"),
+    ledger: nodePath.join(root, "state", "ledger.json"),
+    quotesFile: nodePath.join(root, "quotes", "quotes.json"),
+    spendingWallet: nodePath.join(root, "vault", "spending.wallet"),
+    mmVault: nodePath.join(root, "vault", "mm-vault.json"),
+  });
+}
+
+/**
+ * Validates a page draft. P1 scope: Ethereum L1, sell-noid, ETH / USDC / USDT. Returns the normalized draft.
+ * { network, assets[], budgetNoid, perSwapCapNoid, spreadBps, coldRecoveryAddress }
+ */
+function validateDraft(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) throw new MakerControlError("the draft must be an object");
+  const allowed = new Set(["network", "assets", "budgetNoid", "perSwapCapNoid", "spreadBps", "coldRecoveryAddress", "side"]);
+  for (const k of Object.keys(d)) if (!allowed.has(k)) throw new MakerControlError(`unknown setting ${String(k).slice(0, 40)}`);
+  if (d.side !== undefined && d.side !== "sell-noid") throw new MakerControlError("this version provides liquidity by selling NOID only");
+  if (!Object.prototype.hasOwnProperty.call(P1_NETWORKS, d.network)) throw new MakerControlError("network: Ethereum mainnet or Sepolia");
+  if (!Array.isArray(d.assets) || d.assets.length === 0 || d.assets.length > 3) throw new MakerControlError("assets: pick ETH, USDC and/or USDT");
+  const assets = [...new Set(d.assets)];
+  for (const a of assets) if (!P1_ASSETS.includes(a)) throw new MakerControlError("assets: ETH, USDC and USDT only (Ethereum L1)");
+  const budget = noidToMicro(d.budgetNoid, "budget");
+  const cap = noidToMicro(d.perSwapCapNoid, "per-swap cap");
+  if (BigInt(cap) > BigInt(budget)) throw new MakerControlError("per-swap cap: at most the budget");
+  if (!Number.isSafeInteger(d.spreadBps) || d.spreadBps < 10 || d.spreadBps > 2000) throw new MakerControlError("spread: 0.10 % to 20 % (10 to 2000 basis points)");
+  if (typeof d.coldRecoveryAddress !== "string" || !NOID_ADDR_RE.test(d.coldRecoveryAddress)) throw new MakerControlError("cold recovery address: a Parano1d address (o1...)");
+  return { network: d.network, assets: assets.sort(), budgetMicro: budget, capMicro: cap, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress };
+}
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+/**
+ * deps: {
+ *   dataDir, tools (program.tools), vault (makerSecrets), dialog ({ confirm({ title, message, detail, confirmLabel }) -> boolean }),
+ *   spawn (child_process.spawn-like), run (async (bin, args, { stdin }) -> { code, stdout, stderr }),
+ *   execPath, hostScript, noid () -> { primary, secondary, remote } (the program's Parano1d settings), ethRpc () -> { primary, secondary },
+ *   relays () -> [wss urls], updateStatus () -> { unsafeForNewSwaps }, makeDirs (dir) -> void (owner-only), fs, now, onChange (list), platform
+ * }
+ */
+function createMakerControl(deps) {
+  const fs = deps.fs || nodeFs;
+  const paths = makerPaths(deps.dataDir);
+  const now = deps.now || (() => Date.now());
+  const platform = deps.platform || process.platform;
+  const onChange = typeof deps.onChange === "function" ? deps.onChange : () => {};
+
+  let draft = null; // the normalized draft behind the current config
+  let configHash = null; // sha256 of the config bytes swap-cli checked
+  let checkErrors = [];
+  let armedHash = null; // live mode is armed for exactly this hash
+  let host = null; // { child, status, lastStatusAt }
+  let producer = null;
+  const pauses = new Set();
+  let drainStartedAt = null;
+  let lastHostStatus = null;
+  let lastError = null;
+  let resumeWaiting = new Set(); // reasons that lift once recovery-first has run
+  let addressesCache = null; // { makerNoid, ethAddress } (public)
+  let intentionalStop = false;
+  let restarts = 0;
+  let hostExitWaiters = [];
+
+  const ensureDirs = () => {
+    for (const d of [paths.root, paths.state, paths.vault, paths.quotes, paths.sessions]) {
+      if (typeof deps.makeDirs === "function") deps.makeDirs(d);
+      else {
+        fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+        if (platform !== "win32") fs.chmodSync(d, 0o700);
+      }
+    }
+  };
+
+  const swapCli = () => {
+    const b = deps.tools && Array.isArray(deps.tools.swapCli) ? deps.tools.swapCli[0] : null;
+    if (!b) throw new MakerControlError("swap-cli is not available", 503);
+    return b;
+  };
+
+  /** The vault passphrase as a fresh Buffer of 64 hex bytes (from maker-vault-pass), for one --passphrase-stdin call. */
+  const withVaultPass = async (fn) => {
+    const sec = deps.vault.makerSecrets();
+    let pass = null;
+    try {
+      pass = Buffer.alloc(65);
+      makerkeys.hexInto(pass, 0, sec.vaultPass);
+      pass[64] = 0x0a;
+      return await fn(pass);
+    } finally {
+      makerkeys.zeroSecrets(sec);
+      if (pass) pass.fill(0);
+    }
+  };
+
+  /** The hot wallet (mm_vault spending key) is a swap-cli wallet file under <data>/maker/vault, sealed with maker-vault-pass. */
+  const hotAddress = async () => {
+    if (!fs.existsSync(paths.spendingWallet)) {
+      const r = await withVaultPass((pass) => deps.run(swapCli(), ["wallet", "new", "--out", paths.spendingWallet, "--passphrase-stdin"], { stdin: pass }));
+      if (!r || r.code !== 0) throw new MakerControlError("the hot wallet could not be made", 500);
+    }
+    const r = await deps.run(swapCli(), ["wallet", "address", paths.spendingWallet], {});
+    const addr = r && r.code === 0 ? String(r.stdout).trim().split(/\s+/).pop() : "";
+    if (!NOID_ADDR_RE.test(addr)) throw new MakerControlError("the hot wallet address could not be read", 500);
+    return addr;
+  };
+
+  /** The Ethereum hot wallet address (maker-eth key): public, computed in main. */
+  const ethAddress = () => {
+    const sec = deps.vault.makerSecrets();
+    try {
+      return makerkeys.ethAddressOf(sec.eth);
+    } finally {
+      makerkeys.zeroSecrets(sec);
+    }
+  };
+
+  const disarm = (why) => {
+    if (armedHash !== null) {
+      armedHash = null;
+      lastError = why || null;
+    }
+  };
+
+  /** Turns the draft into the Rust config: `maker init` writes it, the markets are set for P1, `maker check` validates it. */
+  async function setDraft(raw) {
+    const d = validateDraft(raw);
+    ensureDirs();
+    const hot = await hotAddress();
+    if (hot === d.coldRecoveryAddress) throw new MakerControlError("the cold recovery address must not be the hot wallet");
+    const chain = P1_NETWORKS[d.network];
+    const init = await deps.run(
+      swapCli(),
+      [
+        "maker", "init", "--out", paths.config, "--state", paths.rustState,
+        "--spending-key", hot, "--recovery-key", d.coldRecoveryAddress,
+        "--chain", chain, "--asset", d.assets[0].toLowerCase(),
+        "--budget-micronoid", d.budgetMicro, "--max-payout-micronoid", d.capMicro,
+        "--require-dual-rpc", "--force",
+      ],
+      {},
+    );
+    if (!init || init.code !== 0) {
+      disarm("the settings changed");
+      configHash = null;
+      checkErrors = [firstLine(init && init.stderr) || "the settings were refused"];
+      draft = d;
+      return { ok: false, errors: checkErrors };
+    }
+    const cfg = JSON.parse(fs.readFileSync(paths.config, "utf8"));
+    const template = Array.isArray(cfg.markets) && cfg.markets[0] ? cfg.markets[0] : null;
+    if (!template) throw new MakerControlError("the config has no market", 500);
+    cfg.markets = d.assets.map((a) => ({
+      ...template,
+      chain,
+      asset: a.toLowerCase(),
+      enabled: true,
+      buy_noid_enabled: false, // P1: sell-noid only
+      sell_noid_enabled: true,
+      base_spread_bps: d.spreadBps,
+    }));
+    if (cfg.risk && typeof cfg.risk === "object") {
+      cfg.risk.max_single_swap_noid_micro = Number(d.capMicro);
+      cfg.risk.max_total_open_noid_micro = Number(d.budgetMicro);
+      cfg.risk.require_dual_rpc = true;
+    }
+    const bytes = Buffer.from(JSON.stringify(cfg, null, 2) + "\n", "utf8");
+    writeOwnerOnly(fs, paths.config, bytes, platform);
+    const check = await deps.run(swapCli(), ["maker", "check", "--config", paths.config], {});
+    const hash = sha256Hex(bytes);
+    if (hash !== configHash) disarm("the settings changed");
+    draft = d;
+    if (!check || check.code !== 0) {
+      configHash = null;
+      checkErrors = [firstLine(check && check.stderr) || "swap-cli maker check refused the settings"];
+      return { ok: false, errors: checkErrors };
+    }
+    configHash = hash;
+    checkErrors = [];
+    return { ok: true, hash, ethAddress: ethAddress(), hotAddress: hot };
+  }
+
+  /** Re-reads the config file: if its bytes no longer hash to the armed hash, live mode is off (an edit from anywhere disarms). */
+  const configStillArmed = () => {
+    if (!armedHash) return false;
+    try {
+      return sha256Hex(fs.readFileSync(paths.config)) === armedHash;
+    } catch {
+      return false;
+    }
+  };
+
+  const confirm = (what, hash, extra) => {
+    if (!deps.dialog || typeof deps.dialog.confirm !== "function") return false;
+    return deps.dialog.confirm({
+      title: "Provide Liquidity",
+      message: what,
+      detail: `${extra ? extra + "\n\n" : ""}Settings fingerprint: ${hash.slice(0, 16)}`,
+      confirmLabel: what.startsWith("Go live") ? "Go live" : "Confirm",
+    });
+  };
+
+  const unsafeNow = () => {
+    try {
+      const u = typeof deps.updateStatus === "function" ? deps.updateStatus() : null;
+      return !!u && u.unsafeForNewSwaps === true;
+    } catch {
+      return false;
+    }
+  };
+
+  const sendHost = (obj) => {
+    if (!host || !host.child || !host.child.stdin || host.child.stdin.destroyed) return false;
+    try {
+      host.child.stdin.write(JSON.stringify(obj) + "\n");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const setPause = (reason, on) => {
+    const had = pauses.has(reason);
+    if (on && !had) {
+      pauses.add(reason);
+      sendHost({ op: "pause", reason });
+    } else if (!on && had) {
+      pauses.delete(reason);
+      sendHost({ op: "resume", reason });
+    }
+    onChange(atStake());
+  };
+
+  function startHost() {
+    intentionalStop = false;
+    const noid = deps.noid();
+    const eth = typeof deps.ethRpc === "function" ? deps.ethRpc() : {};
+    const relays = typeof deps.relays === "function" ? deps.relays() : [];
+    const child = deps.spawn(deps.execPath, [deps.hostScript], {
+      env: minimalEnv(platform, { ELECTRON_RUN_AS_NODE: "1" }),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    host = { child, startedAt: now() };
+    const sec = deps.vault.makerSecrets();
+    let line = null;
+    try {
+      line = makerkeys.buildInitLine(
+        {
+          makerDir: paths.root,
+          live: true,
+          remoteNoid: noid.remote === true,
+          relays,
+          vaultPath: paths.mmVault,
+          spendingWallet: paths.spendingWallet,
+          tools: deps.tools,
+          addresses: addressesCache || {},
+          cli: { noidRpc: noid.primary, noidRpc2: noid.secondary, ethRpc: eth.primary || null, ethRpc2: eth.secondary || null, requireDualNode: true },
+          limits: { maxConcurrentSwaps: noid.remote ? 1 : 4, maxSwapNoidMicro: draft ? draft.capMicro : "0" },
+          allowProduction: draft && draft.network === "mainnet",
+          pausedAtStart: [...pauses],
+        },
+        sec,
+      );
+      child.stdin.write(line);
+    } finally {
+      makerkeys.zeroSecrets(sec);
+      if (line) line.fill(0);
+    }
+    let buf = "";
+    child.stdout.on("data", (c) => {
+      buf += c.toString("utf8");
+      if (buf.length > 1 << 20) buf = "";
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const l = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        let msg;
+        try {
+          msg = JSON.parse(l);
+        } catch {
+          continue;
+        }
+        onHostMessage(msg);
+      }
+    });
+    if (child.stderr) child.stderr.on("data", () => {});
+    child.on("exit", (code) => {
+      if (host && host.child === child) host = null;
+      const waiters = hostExitWaiters;
+      hostExitWaiters = [];
+      for (const w of waiters) w();
+      stopProducer();
+      // SIGKILL-safe restart: the state file and the ledger are on disk, and the new host is recovery-first (executor.start).
+      // Active swaps keep their claim/refund deadlines only if the engine runs, so an unexpected exit while armed restarts it.
+      if (!intentionalStop && armedHash !== null && configStillArmed() && restarts < MAX_RESTARTS) {
+        restarts += 1;
+        lastError = "the liquidity engine stopped unexpectedly; it restarted recovery-first";
+        const t = (deps.setTimeout || setTimeout)(() => {
+          if (!host && !intentionalStop && armedHash !== null) {
+            startHost();
+            if (!producer) startProducer();
+          }
+        }, RESTART_DELAY_MS);
+        if (t && typeof t.unref === "function") t.unref();
+      } else if (!intentionalStop && code !== 0) {
+        lastError = "the liquidity engine stopped; open Provide Liquidity to start it again";
+      }
+      onChange(atStake());
+    });
+  }
+
+  function onHostMessage(msg) {
+    if (!msg || typeof msg !== "object") return;
+    if ((msg.type === "status" || msg.type === "ready") && msg.status) {
+      lastHostStatus = msg.status;
+      // recovery-first after a resume: lift the held reasons once the host has ticked, is not recovering and not degraded
+      if (resumeWaiting.size > 0 && msg.status.recoveryPending === false && msg.status.degraded === false) {
+        for (const r of resumeWaiting) setPause(r, false);
+        resumeWaiting = new Set();
+      }
+      if (drainStartedAt !== null && Array.isArray(msg.status.activeSwaps) && msg.status.activeSwaps.length === 0) {
+        drainStartedAt = null;
+        stopChildren();
+      }
+      onChange(atStake());
+    } else if (msg.type === "error") {
+      lastError = String(msg.message || "error").slice(0, 200);
+    }
+  }
+
+  function startProducer() {
+    const noid = deps.noid();
+    const eth = typeof deps.ethRpc === "function" ? deps.ethRpc() : {};
+    const args = [
+      "maker", "run", "--config", paths.config, "--state", paths.rustState, "--quotes-out", paths.quotesFile,
+      "--write", "--live", "--i-understand-live-maker", "--interval-secs", "30",
+    ];
+    if (typeof deps.priceUrl === "function" && deps.priceUrl()) args.push("--price-url", deps.priceUrl());
+    if (noid.primary) args.push("--noid-rpc", noid.primary);
+    if (noid.secondary) args.push("--noid-rpc-2", noid.secondary);
+    if (eth.primary) args.push("--eth-rpc", eth.primary);
+    if (eth.secondary) args.push("--eth-rpc-2", eth.secondary);
+    const child = deps.spawn(swapCli(), args, { env: minimalEnv(platform, {}), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    producer = { child };
+    child.on("exit", () => {
+      if (producer && producer.child === child) producer = null;
+    });
+    if (child.stdout) child.stdout.on("data", () => {});
+    if (child.stderr) child.stderr.on("data", () => {});
+  }
+
+  function stopProducer() {
+    if (!producer) return;
+    const c = producer.child;
+    producer = null;
+    try {
+      c.kill(); // the producer holds no funds: its next start rebuilds the snapshot (Windows: TerminateProcess)
+    } catch {
+      /* gone */
+    }
+  }
+
+  /** Stops both children. Resolves once the host has exited (it holds the executor lock until then). */
+  function stopChildren() {
+    intentionalStop = true;
+    stopProducer();
+    if (!host) return Promise.resolve();
+    const c = host.child;
+    const exited = new Promise((r) => hostExitWaiters.push(r));
+    sendHost({ op: "stop" });
+    const t = setTimeout(() => {
+      try {
+        c.kill(platform === "win32" ? undefined : "SIGKILL"); // SIGKILL-safe: state and ledger are on disk; the next start is recovery-first
+      } catch {
+        /* gone */
+      }
+    }, STOP_GRACE_MS);
+    if (t && typeof t.unref === "function") t.unref();
+    return exited;
+  }
+
+  async function requestLive(hash) {
+    if (typeof hash !== "string" || hash !== configHash) throw new MakerControlError("the settings changed: check them again", 409);
+    if (unsafeNow()) throw new MakerControlError("New swaps are paused in this version by a signed security notice.", 409);
+    if (sha256Hex(fs.readFileSync(paths.config)) !== hash) throw new MakerControlError("the settings file changed: check them again", 409);
+    const d = draft;
+    const ok = confirm(
+      `Go live: sell NOID for ${d.assets.join(", ")} on Ethereum ${d.network}?`,
+      hash,
+      `Budget ${microText(d.budgetMicro)} NOID, at most ${microText(d.capMicro)} NOID per swap, spread ${(d.spreadBps / 100).toFixed(2)} %.\nThe program keeps running while a swap is active.`,
+    );
+    if (!ok) return { ok: false, cancelled: true };
+    addressesCache = { makerNoid: await hotAddress(), ethAddress: ethAddress() };
+    armedHash = hash;
+    lastError = null;
+    restarts = 0;
+    if (!host) startHost();
+    if (!producer) startProducer();
+    onChange(atStake());
+    return { ok: true, live: true };
+  }
+
+  async function clearHalt(hash) {
+    if (hash !== armedHash || !configStillArmed()) throw new MakerControlError("live mode is not armed for these settings", 409);
+    if (!confirm("Clear the halt and let the engine quote again?", hash, "Only do this once you know why it halted.")) return { ok: false, cancelled: true };
+    if (host) await stopChildren();
+    const r = await deps.run(deps.execPath, [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--clear-halt", "--json"], {
+      env: { ELECTRON_RUN_AS_NODE: "1" },
+    });
+    return { ok: !!r && r.code === 0 };
+  }
+
+  async function acknowledgeParked(swapId, hash) {
+    if (typeof swapId !== "string" || !/^[0-9a-f]{12,64}$/.test(swapId)) throw new MakerControlError("swap id invalid");
+    if (hash !== armedHash || !configStillArmed()) throw new MakerControlError("live mode is not armed for these settings", 409);
+    if (!confirm("Mark this parked swap as handled?", hash, "Only after the cold recovery address has swept its NOID back.")) return { ok: false, cancelled: true };
+    const wasRunning = host !== null;
+    if (wasRunning) await stopChildren();
+    const r = await deps.run(
+      deps.execPath,
+      [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--ack-attention", swapId, "--json"],
+      { env: { ELECTRON_RUN_AS_NODE: "1" } },
+    );
+    if (wasRunning && armedHash !== null && configStillArmed()) {
+      startHost();
+      if (!producer) startProducer();
+    }
+    return { ok: !!r && r.code === 0 };
+  }
+
+  function pauseNewOffers() {
+    setPause(PAUSE.user, true);
+    return status();
+  }
+
+  function resumeNewOffers() {
+    if (unsafeNow()) throw new MakerControlError("New swaps are paused in this version by a signed security notice.", 409);
+    setPause(PAUSE.user, false);
+    return status();
+  }
+
+  function drain() {
+    setPause(PAUSE.drain, true);
+    drainStartedAt = now();
+    const active = activeSwaps();
+    if (active.length === 0) {
+      drainStartedAt = null;
+      stopChildren();
+    }
+    return { ...status(), drainEtaSeconds: active.length === 0 ? 0 : active.length * DEFAULT_AVG_SWAP_S };
+  }
+
+  const activeSwaps = () => (lastHostStatus && Array.isArray(lastHostStatus.activeSwaps) ? lastHostStatus.activeSwaps : []);
+
+  /** Active maker swaps for the quit confirmation, keep-awake and the tray (SwapSet extraAtStake entries). */
+  function atStake() {
+    return activeSwaps().map((s) => ({
+      swap_id: `maker-${s.swap_id}`,
+      profile: s.network === "mainnet" ? "production" : s.network,
+      role: "maker",
+      asset: s.asset,
+      phase: s.phase,
+      active: true,
+      in_contract: true,
+      coins: { noid_micronoid: s.fill_noid_micro, eth_wei: null, asset: s.asset },
+      until_unix: null,
+      until_text: null,
+      needs_you: s.needs_you === true,
+    }));
+  }
+
+  /** Power events (I7): withdraw quotes and decline takes at once; on resume, recovery first, then quoting when nothing else holds it. */
+  function attachPower(pm) {
+    if (!pm || typeof pm.on !== "function") return;
+    const resumeAfterRecovery = (reason) => {
+      resumeWaiting.add(reason);
+      sendHost({ op: "recover" });
+    };
+    pm.on("suspend", () => setPause(PAUSE.suspend, true));
+    pm.on("resume", () => resumeAfterRecovery(PAUSE.suspend));
+    pm.on("lock-screen", () => setPause(PAUSE.locked, true));
+    pm.on("unlock-screen", () => resumeAfterRecovery(PAUSE.locked));
+    pm.on("on-battery", () => setPause(PAUSE.battery, true));
+    pm.on("on-ac", () => resumeAfterRecovery(PAUSE.battery));
+    try {
+      if (typeof pm.isOnBatteryPower === "function" && pm.isOnBatteryPower()) setPause(PAUSE.battery, true);
+    } catch {
+      /* unknown: no pause */
+    }
+  }
+
+  /** The signed "unsafe for new swaps" notice (I10 path): new quotes, live start and takes stop; active swaps never do. */
+  function checkUnsafe() {
+    setPause(PAUSE.unsafe, unsafeNow());
+  }
+
+  function status() {
+    const hs = lastHostStatus || {};
+    const active = activeSwaps();
+    const live = armedHash !== null && configStillArmed() && host !== null;
+    return {
+      scope: { chain: "Ethereum L1", side: "sell-noid", assets: P1_ASSETS },
+      draft: draft
+        ? {
+            network: draft.network,
+            assets: draft.assets,
+            budgetNoid: microText(draft.budgetMicro),
+            perSwapCapNoid: microText(draft.capMicro),
+            spreadBps: draft.spreadBps,
+            coldRecoveryAddress: draft.coldRecoveryAddress,
+          }
+        : null,
+      configHash,
+      checkErrors,
+      armed: armedHash !== null && armedHash === configHash,
+      live,
+      engineRunning: host !== null,
+      quoting: live && pauses.size === 0 && !hs.halted && !hs.recoveryPending,
+      paused: [...pauses].sort(),
+      remote: deps.noid ? deps.noid().remote === true : false,
+      remoteCaps: deps.noid && deps.noid().remote === true ? { noid: "2,000 NOID", eth: "0.1 ETH", usdc: "250 USDC", usdt: "250 USDT", concurrent: 1 } : null,
+      halted: hs.halted === true,
+      haltReasons: Array.isArray(hs.haltReasons) ? hs.haltReasons : [],
+      openQuotes: hs.openQuotes || 0,
+      activeSwaps: active.map((s) => ({ swap_id: s.swap_id, asset: s.asset, network: s.network, phase: s.phase, noid: microText(s.fill_noid_micro), needs_you: s.needs_you === true })),
+      needsYou: active.filter((s) => s.needs_you).map((s) => ({ swap_id: s.swap_id, reason: s.reason || "needs a decision", parked: s.parked === true })),
+      draining: drainStartedAt !== null,
+      drainEtaSeconds: drainStartedAt !== null ? active.length * DEFAULT_AVG_SWAP_S : null,
+      unsafeNotice: unsafeNow(),
+      lastError,
+      budgetNote:
+        "Budget = what you deposit to the hot wallet (for Ethereum fees) + the NOID you put in the on-chain mm_vault for each period. The engine never spends more than the vault's period budget.",
+    };
+  }
+
+  async function addresses() {
+    ensureDirs();
+    return { hotWallet: await hotAddress(), ethHotWallet: ethAddress() };
+  }
+
+  return {
+    paths,
+    status,
+    setDraft,
+    requestLive,
+    pauseNewOffers,
+    resumeNewOffers,
+    drain,
+    clearHalt,
+    acknowledgeParked,
+    atStake,
+    attachPower,
+    checkUnsafe,
+    addresses,
+    stop: stopChildren,
+  };
+}
+
+function microText(micro) {
+  const v = BigInt(micro || "0");
+  const w = v / 1_000_000n;
+  const f = (v % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
+  return f ? `${w}.${f}` : `${w}`;
+}
+
+function firstLine(text) {
+  const t = typeof text === "string" ? text.trim().split("\n")[0] : "";
+  return t.replace(/https?:\/\/\S+/g, "<address>").slice(0, 240);
+}
+
+function writeOwnerOnly(fs, file, bytes, platform) {
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+  if (platform !== "win32") fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+}
+
+const ENV_KEYS = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir"];
+/** A child environment from scratch: a short allowlist plus `extra`. Never a secret. */
+function minimalEnv(platform, extra) {
+  const out = {};
+  for (const k of ENV_KEYS) if (typeof process.env[k] === "string") out[k] = process.env[k];
+  return { ...out, ...extra };
+}
+
+module.exports = { createMakerControl, validateDraft, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, PAUSE };
