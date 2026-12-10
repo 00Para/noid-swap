@@ -6518,9 +6518,10 @@ fn audit_medium2_and_low2_btc_dry_run_health_enforcement_and_required_block_id()
     );
 }
 
-/// v0.8.0 P1 deadline slack: `maker take-check` answers on stdout with exit 0, accept or refuse; other chains are refused.
+/// v0.8.0 P1 deadline slack: `maker take-check` answers on stdout with exit 0, accept or refuse; other chains are refused. Each Ethereum
+/// profile is judged by its own slack (mainnet 1,800 s / 60 blocks; the test networks smaller), and no flag overrides it.
 #[test]
-fn take_check_accepts_production_refuses_sepolia_and_other_chains() {
+fn take_check_judges_each_profile_by_its_own_slack_and_refuses_other_chains() {
     let tip = (htlc_harness::V2_1_ACTIVATION_HEIGHT + 100_000).to_string();
     let now = NOW_UNIX.to_string();
     let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", "eth-mainnet", "--noid-tip", &tip, "--now", &now]);
@@ -6531,11 +6532,36 @@ fn take_check_accepts_production_refuses_sepolia_and_other_chains() {
     assert_eq!(v["policy"]["deadline_slack_s"], 1_800);
     assert_eq!(v["policy"]["lock_by_slack_blocks"], 60);
 
-    let (ok, out, _) = run_cli(&["maker", "take-check", "--chain", "eth-sepolia", "--noid-tip", &tip, "--now", &now]);
-    assert!(ok);
-    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
-    assert_eq!(v["ok"], false);
-    assert_eq!(v["code"], "lock_by_slack");
+    assert_eq!(v["profile"], "production");
+
+    for (chain, profile, slack_s, slack_blocks, cutoff_s) in
+        [("eth-sepolia", "sepolia", 30, 10, 3_400), ("eth-rehearsal", "rehearsal", 300, 10, 1_360)]
+    {
+        let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", chain, "--noid-tip", &tip, "--now", &now]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["ok"], true, "{out}");
+        assert_eq!(v["profile"], profile);
+        assert_eq!(v["policy"]["deadline_slack_s"], slack_s);
+        assert_eq!(v["policy"]["lock_by_slack_blocks"], slack_blocks);
+        assert_eq!(v["window"]["reveal_cutoff_s"], cutoff_s);
+    }
+
+    // no override: any slack flag is a usage error, on mainnet as on the test networks
+    for chain in ["eth-mainnet", "eth-sepolia"] {
+        for extra in [
+            ["--deadline-slack-s", "0"],
+            ["--lock-by-slack-blocks", "0"],
+            ["--slack-profile", "sepolia"],
+            ["--policy", "testnet"],
+        ] {
+            let mut a = vec!["maker", "take-check", "--chain", chain, "--noid-tip", &tip, "--now", &now];
+            a.extend(extra);
+            let (ok, out, _) = run_cli(&a);
+            assert!(!ok, "{chain} {extra:?} must be refused: {out}");
+            assert!(out.trim().is_empty(), "no answer on a refused override: {out}");
+        }
+    }
 
     for chain in ["sol-mainnet", "btc-signet"] {
         let (ok, out, _) = run_cli(&["maker", "take-check", "--chain", chain, "--noid-tip", &tip]);
@@ -6548,4 +6574,58 @@ fn take_check_accepts_production_refuses_sepolia_and_other_chains() {
     assert!(!ok, "an unknown chain name is a usage error");
     let (ok, _, _) = run_cli(&["maker", "take-check", "--chain", "eth-mainnet"]);
     assert!(!ok, "--noid-tip is required");
+}
+
+/// Audit H-1: `maker reserve` and `maker ledger --check` decide remote mode from the Parano1d URLs alone. A URL a naive host splitter reads
+/// as loopback (`https://evil.com\@127.0.0.1`, `http://[::1]evil.com`, userinfo) must count as remote, so the reservation gets the remote
+/// policy (sell-noid only, one swap, the remote caps) and is recorded `remote: true`.
+#[test]
+fn reserve_and_ledger_check_treat_parser_differential_urls_as_remote() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("maker-config.json");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&sample_config(MakerChain::EthSepolia, MakerAsset::Eth)).unwrap()).unwrap();
+    let cfg = cfg_path.to_str().unwrap().to_string();
+    let now = NOW_UNIX.to_string();
+    let reserve = |ledger: &str, id: &str, side: &str, url: &str| {
+        run_cli(&[
+            "maker", "reserve", "--config", &cfg, "--ledger", ledger, "--id", id, "--side", side, "--chain", "eth-sepolia", "--asset", "eth",
+            "--noid-micro", "1000000", "--quote-units", "1000000000000", "--noid-rpc", url, "--now", &now,
+        ])
+    };
+    let bypasses = [
+        "https://evil.com\\@127.0.0.1",
+        "http://[::1]evil.com",
+        "http://[::1]evil.com:9999",
+        "http://user:pw@127.0.0.1:9999",
+        "http://127.0.0.1:9999#x",
+    ];
+    for (i, url) in bypasses.iter().enumerate() {
+        let ledger = dir.path().join(format!("ledger-{i}.json"));
+        let ledger = ledger.to_str().unwrap();
+        // remote mode quotes sell-noid only: a buy-noid reservation is refused
+        let (ok, out, err) = reserve(ledger, "buy-1", "buy-noid", url);
+        assert!(!ok, "{url}: a buy-noid reservation must be refused in remote mode: {out}");
+        assert!(err.contains("remote"), "{url}: {err}");
+        // a sell-noid one is accepted and recorded as remote
+        let (ok, out, err) = reserve(ledger, "sell-1", "sell-noid", url);
+        assert!(ok, "{url}: {err}");
+        let (ok, out2, err) = run_cli(&["maker", "ledger", "--ledger", ledger, "--check", "sell-1", "--noid-rpc", url, "--now", &now]);
+        assert!(ok, "{url}: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out2).expect("json");
+        assert_eq!(v["remote"], true, "{url}: {out2}");
+        assert_eq!(v["reservations"][0]["remote"], true, "{url}: {out} {out2}");
+        // and a second open swap is refused (one at a time remotely)
+        let (ok, _, err) = reserve(ledger, "sell-2", "sell-noid", url);
+        assert!(!ok, "{url}: a second remote swap must be refused");
+        assert!(err.contains("remote"), "{url}: {err}");
+    }
+    // a real loopback endpoint stays local: both sides may reserve
+    let ledger = dir.path().join("ledger-local.json");
+    let ledger = ledger.to_str().unwrap();
+    let (ok, _, err) = reserve(ledger, "buy-1", "buy-noid", "http://127.0.0.1:9999");
+    assert!(ok, "{err}");
+    let (ok, out, err) = run_cli(&["maker", "ledger", "--ledger", ledger, "--noid-rpc", "http://[::1]:9999", "--now", &now]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["remote"], false, "{out}");
 }

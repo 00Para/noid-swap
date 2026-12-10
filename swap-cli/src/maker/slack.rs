@@ -16,28 +16,62 @@
 //!
 //! A take that fails any of them is declined as `closed` by the caller: never a halt, never a panic. Only Ethereum profiles are
 //! answered (P1); any other chain is refused.
+//!
+//! The slack depends on the profile and nothing else ([`SlackPolicy::for_profile`]): there is no flag, environment variable or
+//! parameter that changes it. Mainnet always uses [`MAKER_DEADLINE_SLACK_S`] / [`MAKER_LOCK_BY_SLACK_BLOCKS`]. The test networks
+//! (`sepolia`, `rehearsal`) have shorter swap windows, so they get their own, smaller numbers, chosen to fit inside the room their
+//! windows leave (constant per profile: the deadline and `T_max` both move with the tip and the clock):
+//!
+//! | profile    | room before the reveal cutoff | room above the lock-by minimum | slack            |
+//! |------------|-------------------------------|--------------------------------|------------------|
+//! | production | 2,140 s                       | 108 blocks                     | 1,800 s, 60 blocks |
+//! | sepolia    | 40 s                          | 48 blocks                      | 30 s, 10 blocks  |
+//! | rehearsal  | 880 s                         | 15 blocks                      | 300 s, 10 blocks |
 
 use serde::Serialize;
 
-use crate::params::Gates;
+use crate::params::{Gates, ProfileName};
 
 /// Seconds of slack required before the maker's reveal cutoff, above the profile's minimum reveal window `W_A_min`.
 pub const MAKER_DEADLINE_SLACK_S: u64 = 1_800;
 /// Parano1d blocks of slack required above the minimum lock-by margin (about 30 minutes at 30 s a block).
 pub const MAKER_LOCK_BY_SLACK_BLOCKS: u64 = 60;
+/// Test network only (`sepolia`): its reveal cutoff is 40 s above `W_A_min`, so the deadline slack must stay under that.
+pub const SEPOLIA_DEADLINE_SLACK_S: u64 = 30;
+/// Test network only (`sepolia`).
+pub const SEPOLIA_LOCK_BY_SLACK_BLOCKS: u64 = 10;
+/// Test network only (`rehearsal`, the local chain 31337).
+pub const REHEARSAL_DEADLINE_SLACK_S: u64 = 300;
+/// Test network only (`rehearsal`): its lock-by height is 15 blocks above the minimum, so the lock-by slack must stay under that.
+pub const REHEARSAL_LOCK_BY_SLACK_BLOCKS: u64 = 10;
 
-/// The slack a take must leave. [`SlackPolicy::default`] is the shipped policy; tests may pass other numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The slack a take must leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct SlackPolicy {
     pub deadline_slack_s: u64,
     pub lock_by_slack_blocks: u64,
 }
 
-impl Default for SlackPolicy {
-    fn default() -> Self {
-        SlackPolicy {
-            deadline_slack_s: MAKER_DEADLINE_SLACK_S,
-            lock_by_slack_blocks: MAKER_LOCK_BY_SLACK_BLOCKS,
+impl SlackPolicy {
+    /// The mainnet policy: the only one a mainnet profile is ever judged by.
+    pub const MAINNET: SlackPolicy = SlackPolicy {
+        deadline_slack_s: MAKER_DEADLINE_SLACK_S,
+        lock_by_slack_blocks: MAKER_LOCK_BY_SLACK_BLOCKS,
+    };
+
+    /// The policy of `profile`. Only the two Ethereum test networks have their own; every other profile (mainnet, and any profile
+    /// this release does not list) gets [`SlackPolicy::MAINNET`].
+    pub const fn for_profile(profile: ProfileName) -> SlackPolicy {
+        match profile {
+            ProfileName::Sepolia => SlackPolicy {
+                deadline_slack_s: SEPOLIA_DEADLINE_SLACK_S,
+                lock_by_slack_blocks: SEPOLIA_LOCK_BY_SLACK_BLOCKS,
+            },
+            ProfileName::Rehearsal => SlackPolicy {
+                deadline_slack_s: REHEARSAL_DEADLINE_SLACK_S,
+                lock_by_slack_blocks: REHEARSAL_LOCK_BY_SLACK_BLOCKS,
+            },
+            _ => SlackPolicy::MAINNET,
         }
     }
 }
@@ -81,13 +115,34 @@ fn refuse(code: &'static str, reason: String, window: Option<TakeWindow>) -> Sla
     }
 }
 
-/// Judges the swap a take would create at Parano1d height `h_now` and unix time `now`.
+/// Judges the swap a take would create at Parano1d height `h_now` and unix time `now`, with the profile's own slack
+/// ([`SlackPolicy::for_profile`]). Returns the policy it judged by with the answer.
 pub fn check_take_slack(
+    g: &Gates,
+    h_now: u64,
+    now: u64,
+) -> (SlackPolicy, Result<TakeWindow, SlackRefusal>) {
+    let policy = SlackPolicy::for_profile(g.name);
+    (policy, judge(g, h_now, now, policy))
+}
+
+/// The judgement itself. A mainnet profile is refused any policy but [`SlackPolicy::MAINNET`], so no code path can weaken it.
+fn judge(
     g: &Gates,
     h_now: u64,
     now: u64,
     policy: SlackPolicy,
 ) -> Result<TakeWindow, SlackRefusal> {
+    if g.name.is_mainnet() && policy != SlackPolicy::MAINNET {
+        return Err(refuse(
+            "policy_refused",
+            format!(
+                "{}: mainnet takes are judged only by the mainnet slack ({MAKER_DEADLINE_SLACK_S} s, {MAKER_LOCK_BY_SLACK_BLOCKS} blocks)",
+                g.name
+            ),
+            None,
+        ));
+    }
     let h_create = h_now;
     let d = g.alice_deadline_eth(h_create).map_err(|e| {
         refuse(
@@ -164,10 +219,15 @@ mod tests {
         TRIAL_START_HEIGHT + 100_000
     }
 
+    fn check(g: &Gates) -> Result<TakeWindow, SlackRefusal> {
+        let (policy, r) = check_take_slack(g, tip(), NOW);
+        assert_eq!(policy, SlackPolicy::for_profile(g.name));
+        r
+    }
+
     #[test]
     fn production_passes_with_its_margins() {
-        let w = check_take_slack(&PRODUCTION, tip(), NOW, SlackPolicy::default())
-            .expect("production leaves the slack");
+        let w = check(&PRODUCTION).expect("production leaves the slack");
         assert_eq!(w.d, tip() + 738);
         assert_eq!(w.lock_by_blocks, 197);
         assert_eq!(
@@ -180,9 +240,93 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_is_locked_to_the_mainnet_slack() {
+        assert_eq!(
+            SlackPolicy::MAINNET,
+            SlackPolicy {
+                deadline_slack_s: 1_800,
+                lock_by_slack_blocks: 60
+            }
+        );
+        for p in ProfileName::ALL {
+            if p.is_mainnet() {
+                assert_eq!(SlackPolicy::for_profile(*p), SlackPolicy::MAINNET, "{p}");
+            }
+        }
+        // profiles with no test policy of their own (the L2 test networks, P2+) also get the mainnet numbers
+        assert_eq!(
+            SlackPolicy::for_profile(ProfileName::BaseSepolia),
+            SlackPolicy::MAINNET
+        );
+        // a weaker policy, or a stronger one, or the test networks' own, is refused on a mainnet profile
+        for policy in [
+            SlackPolicy::for_profile(ProfileName::Sepolia),
+            SlackPolicy::for_profile(ProfileName::Rehearsal),
+            SlackPolicy {
+                deadline_slack_s: 0,
+                lock_by_slack_blocks: 0,
+            },
+            SlackPolicy {
+                deadline_slack_s: 1_801,
+                lock_by_slack_blocks: 60,
+            },
+        ] {
+            let e = judge(&PRODUCTION, tip(), NOW, policy).unwrap_err();
+            assert_eq!(e.code, "policy_refused", "{policy:?}");
+            assert!(e.window.is_none());
+        }
+        assert!(judge(&PRODUCTION, tip(), NOW, SlackPolicy::MAINNET).is_ok());
+    }
+
+    #[test]
+    fn each_ethereum_profile_passes_under_its_own_policy() {
+        let s = check(&SEPOLIA).expect("sepolia leaves its own slack");
+        assert_eq!((s.lock_by_blocks, s.lock_by_blocks_needed), (92, 5 + 19 + 20 + 10));
+        assert_eq!((s.reveal_cutoff_s, s.reveal_cutoff_s_needed), (3_400, 3_360 + 30));
+        let r = check(&REHEARSAL).expect("rehearsal leaves its own slack");
+        assert_eq!((r.lock_by_blocks, r.lock_by_blocks_needed), (59, 5 + 19 + 20 + 10));
+        assert_eq!((r.reveal_cutoff_s, r.reveal_cutoff_s_needed), (1_360, 480 + 300));
+        // the room each test policy fits inside: one more second or block than the room refuses every take
+        for (g, room_s, room_blocks) in [(&SEPOLIA, 40, 48), (&REHEARSAL, 880, 15)] {
+            let own = SlackPolicy::for_profile(g.name);
+            assert!(own.deadline_slack_s < room_s && own.lock_by_slack_blocks < room_blocks, "{}", g.name);
+            let at = SlackPolicy {
+                deadline_slack_s: room_s,
+                lock_by_slack_blocks: room_blocks,
+            };
+            assert!(judge(g, tip(), NOW, at).is_ok(), "{}: exactly the room passes", g.name);
+            let over_s = SlackPolicy {
+                deadline_slack_s: room_s + 1,
+                ..at
+            };
+            assert_eq!(judge(g, tip(), NOW, over_s).unwrap_err().code, "deadline_slack");
+            let over_b = SlackPolicy {
+                lock_by_slack_blocks: room_blocks + 1,
+                ..at
+            };
+            assert_eq!(judge(g, tip(), NOW, over_b).unwrap_err().code, "lock_by_slack");
+        }
+        // the owner's example of 300 s would refuse every Sepolia take
+        let e = judge(
+            &SEPOLIA,
+            tip(),
+            NOW,
+            SlackPolicy {
+                deadline_slack_s: 300,
+                lock_by_slack_blocks: 10,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "deadline_slack");
+        // and the mainnet numbers refuse both test networks
+        assert!(judge(&SEPOLIA, tip(), NOW, SlackPolicy::MAINNET).is_err());
+        assert!(judge(&REHEARSAL, tip(), NOW, SlackPolicy::MAINNET).is_err());
+    }
+
+    #[test]
     fn the_window_is_the_swap_file_s_and_t_reveal_is_the_upper_bound_the_taker_picks_under() {
         let h = tip();
-        let w = check_take_slack(&PRODUCTION, h, NOW, SlackPolicy::default()).unwrap();
+        let w = check(&PRODUCTION).unwrap();
         // the same D the swap file gets at creation (`swapfile.rs`: `alice_deadline_eth(h_create)`)
         assert_eq!(w.d, PRODUCTION.alice_deadline_eth(h).unwrap());
         assert_eq!(w.lock_by, PRODUCTION.bob_lock_by_min_window(w.d));
@@ -199,91 +343,16 @@ mod tests {
     }
 
     #[test]
-    fn sepolia_and_rehearsal_windows_are_too_short_for_the_shipped_slack() {
-        let e = check_take_slack(&SEPOLIA, tip(), NOW, SlackPolicy::default()).unwrap_err();
-        assert_eq!(e.code, "lock_by_slack");
-        let w = e.window.expect("window");
-        assert_eq!(
-            (w.lock_by_blocks, w.lock_by_blocks_needed),
-            (92, 5 + 19 + 20 + 60)
-        );
-        assert_eq!(
-            (w.reveal_cutoff_s, w.reveal_cutoff_s_needed),
-            (3_400, 3_360 + 1_800)
-        );
-        // with no lock-by slack, Sepolia still fails the deadline slack
-        let e2 = check_take_slack(
-            &SEPOLIA,
-            tip(),
-            NOW,
-            SlackPolicy {
-                lock_by_slack_blocks: 0,
-                ..SlackPolicy::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(e2.code, "deadline_slack");
-        assert!(check_take_slack(&REHEARSAL, tip(), NOW, SlackPolicy::default()).is_err());
-    }
-
-    #[test]
-    fn the_policy_is_a_parameter() {
-        let none = SlackPolicy {
-            deadline_slack_s: 0,
-            lock_by_slack_blocks: 0,
-        };
-        let w = check_take_slack(&SEPOLIA, tip(), NOW, none).expect("no slack asked");
-        assert_eq!(w.reveal_cutoff_s, 3_400);
-        // production with more slack than it has
-        let big = SlackPolicy {
-            deadline_slack_s: 2_141,
-            lock_by_slack_blocks: 0,
-        };
-        assert_eq!(
-            check_take_slack(&PRODUCTION, tip(), NOW, big)
-                .unwrap_err()
-                .code,
-            "deadline_slack"
-        );
-        let edge = SlackPolicy {
-            deadline_slack_s: 2_140,
-            lock_by_slack_blocks: 108,
-        };
-        assert!(
-            check_take_slack(&PRODUCTION, tip(), NOW, edge).is_ok(),
-            "exactly the margin passes"
-        );
-        let over = SlackPolicy {
-            deadline_slack_s: 0,
-            lock_by_slack_blocks: 109,
-        };
-        assert_eq!(
-            check_take_slack(&PRODUCTION, tip(), NOW, over)
-                .unwrap_err()
-                .code,
-            "lock_by_slack"
-        );
-    }
-
-    #[test]
     fn i5_refuses_a_window_over_an_authorization_boundary_and_before_the_trial_start() {
         let b = *AUTH_BOUNDARIES.last().expect("a boundary");
         // a creation height just below the boundary puts it inside [H_create, D + B_post]
-        let e = check_take_slack(
-            &PRODUCTION,
-            b.saturating_sub(5),
-            NOW,
-            SlackPolicy::default(),
-        )
-        .unwrap_err();
+        let e = check_take_slack(&PRODUCTION, b.saturating_sub(5), NOW)
+            .1
+            .unwrap_err();
         assert_eq!(e.code, "auth_boundary");
-        let e2 = check_take_slack(
-            &PRODUCTION,
-            TRIAL_START_HEIGHT - 1,
-            NOW,
-            SlackPolicy::default(),
-        )
-        .unwrap_err();
+        let e2 = check_take_slack(&PRODUCTION, TRIAL_START_HEIGHT - 1, NOW)
+            .1
+            .unwrap_err();
         assert_eq!(e2.code, "auth_boundary");
     }
 }

@@ -777,47 +777,54 @@ function createMakerControl(depsIn) {
     return true;
   }
 
+  /** Runs one at a time with setDraft, requestLive, renewVault and fundVault: a renewal cannot retire the settings it works under. */
   async function clearHalt(hash) {
-    if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
-    if (!confirm("Clear the halt and let the engine quote again?", hash, "Only do this once you know why it halted.")) return { ok: false, cancelled: true };
-    const wasRecoveryOnly = recoveryOnly && host !== null;
-    if (host) await stopChildren();
-    const r = await deps.run(deps.execPath, [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--clear-halt", "--json"], {
-      env: { ELECTRON_RUN_AS_NODE: "1" },
+    return serialized(async () => {
+      if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
+      if (!confirm("Clear the halt and let the engine quote again?", hash, "Only do this once you know why it halted.")) return { ok: false, cancelled: true };
+      if (hash !== liveHash()) throw new MakerControlError("the confirmed settings changed while the dialog was open: nothing was changed", 409);
+      const wasRecoveryOnly = recoveryOnly && host !== null;
+      if (host) await stopChildren();
+      const r = await deps.run(deps.execPath, [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--clear-halt", "--json"], {
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+      });
+      if (armedHash !== null && configStillArmed()) {
+        restarts = 0;
+        startHost(); // recovery-first; quoting resumes once it has ticked clean
+        if (!producer) startProducer();
+      } else if (wasRecoveryOnly) {
+        recoveryOnly = true;
+        startHost();
+      }
+      onChange(atStake());
+      return { ok: !!r && r.code === 0 };
     });
-    if (armedHash !== null && configStillArmed()) {
-      restarts = 0;
-      startHost(); // recovery-first; quoting resumes once it has ticked clean
-      if (!producer) startProducer();
-    } else if (wasRecoveryOnly) {
-      recoveryOnly = true;
-      startHost();
-    }
-    onChange(atStake());
-    return { ok: !!r && r.code === 0 };
   }
 
   async function acknowledgeParked(swapId, hash) {
     if (typeof swapId !== "string" || !/^[0-9a-f]{12,64}$/.test(swapId)) throw new MakerControlError("swap id invalid");
-    if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
-    if (!confirm("Mark this parked swap as handled?", hash, "Only after the cold recovery address has swept its NOID back.")) return { ok: false, cancelled: true };
-    const wasRunning = host !== null;
-    const wasRecoveryOnly = recoveryOnly;
-    if (wasRunning) await stopChildren();
-    const r = await deps.run(
-      deps.execPath,
-      [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--ack-attention", swapId, "--json"],
-      { env: { ELECTRON_RUN_AS_NODE: "1" } },
-    );
-    if (wasRunning && armedHash !== null && configStillArmed()) {
-      startHost();
-      if (!producer) startProducer();
-    } else if (wasRunning && wasRecoveryOnly) {
-      recoveryOnly = true;
-      startHost();
-    }
-    onChange(atStake());
-    return { ok: !!r && r.code === 0 };
+    return serialized(async () => {
+      if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
+      if (!confirm("Mark this parked swap as handled?", hash, "Only after the cold recovery address has swept its NOID back.")) return { ok: false, cancelled: true };
+      if (hash !== liveHash()) throw new MakerControlError("the confirmed settings changed while the dialog was open: nothing was changed", 409);
+      const wasRunning = host !== null;
+      const wasRecoveryOnly = recoveryOnly;
+      if (wasRunning) await stopChildren();
+      const r = await deps.run(
+        deps.execPath,
+        [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--ack-attention", swapId, "--json"],
+        { env: { ELECTRON_RUN_AS_NODE: "1" } },
+      );
+      if (wasRunning && armedHash !== null && configStillArmed()) {
+        startHost();
+        if (!producer) startProducer();
+      } else if (wasRunning && wasRecoveryOnly) {
+        recoveryOnly = true;
+        startHost();
+      }
+      onChange(atStake());
+      return { ok: !!r && r.code === 0 };
+    });
   }
 
   /**
@@ -888,6 +895,10 @@ function createMakerControl(depsIn) {
       if (armedHash !== null || host || producer) throw new MakerControlError("stop the engine first (Drain active swaps), then start a new vault", 409);
       const onDisk = activeSwapsOnDisk();
       if (onDisk !== 0) throw new MakerControlError(onDisk === null ? "the engine's state cannot be read: nothing was changed" : "a swap is still active: let it finish first", 409);
+      // a deposit `mm-vault fund` sent but nobody has seen on chain yet: its record is archived by the first sync that sees the vault funded.
+      // The engine (which syncs) is stopped here, so sync once; a record still there refuses (its NOID would be stranded in a retired vault).
+      if (fs.existsSync(fundRecordPath())) await syncVaultOnce();
+      refuseInFlightDeposit();
       let vaultFile = null;
       let engine = null;
       try {
@@ -898,6 +909,7 @@ function createMakerControl(depsIn) {
       }
       if (vaultFile.pending_tx) throw new MakerControlError("the vault has a transaction still pending: let it settle first", 409);
       if (engine && Array.isArray(engine.open_swaps) && engine.open_swaps.length > 0) throw new MakerControlError("the engine still lists an open swap: let it finish first", 409);
+      vaultFilesToMove(); // refuses before the dialog when a file beside the vault is not a plain file
       const w = vaultWindow();
       const left = Number.isSafeInteger(vaultFile.current_balance_micronoid) ? microText(String(vaultFile.current_balance_micronoid)) : "an unknown amount of";
       const when = w && w.expired ? `It reached its recovery height ${vp.recover_at}.` : `It pays takers until height ${vp.recover_at}${w && w.blocksLeft !== null ? `, about ${w.blocksLeft} blocks from now` : ""}.`;
@@ -907,7 +919,12 @@ function createMakerControl(depsIn) {
         `${when}\nIt still holds ${left} NOID: from height ${vp.recover_at} only the cold address ${vp.recovery_key_hex} can sweep it, with your cold wallet. Its file is kept.\nThe new vault starts at the current height after the next settings check and Go live; fund it again from the hot wallet.`,
       );
       if (!ok) return { ok: false, cancelled: true };
+      // everything is checked again before the first write: a refusal from here on still changes nothing
       if (armedHash !== null || host || producer || activeSwapsOnDisk() !== 0) throw new MakerControlError("the engine started while the dialog was open: nothing was changed", 409);
+      const pubNow = vaultPublic();
+      if (!pubNow || pubNow.vaultId !== pub.vaultId || pubNow.currentRoot !== pub.currentRoot) throw new MakerControlError("the vault changed while the dialog was open: nothing was changed", 409);
+      refuseInFlightDeposit();
+      const moves = vaultFilesToMove();
       if (typeof deps.makeDirs === "function") deps.makeDirs(paths.vaultRetired);
       else fs.mkdirSync(paths.vaultRetired, { recursive: true, mode: 0o700 });
       const base = `${String(pub.vaultId).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}-${now()}`;
@@ -916,13 +933,10 @@ function createMakerControl(depsIn) {
         writeOwnerOnly(fs, paths.rustStateCarry, Buffer.from(JSON.stringify(carry) + "\n", "utf8"), platform);
         fs.renameSync(paths.rustState, nodePath.join(paths.vaultRetired, `${base}.maker-state.json`));
       }
-      // the vault file and every file swap-cli keeps beside it (<vault>.successors.jsonl, .vault-fund.json and its archives, .lock) move
-      // together: the cold key's `mm-vault recover --vault <retired>.json` finds them beside it, and none is left for the new vault to trip on
-      const vaultDir = nodePath.dirname(paths.mmVault);
-      const vaultName = nodePath.basename(paths.mmVault);
-      const sidecars = fs.readdirSync(vaultDir).filter((f) => f.startsWith(`${vaultName}.`));
-      fs.renameSync(paths.mmVault, nodePath.join(paths.vaultRetired, `${base}.json`));
-      for (const f of sidecars) fs.renameSync(nodePath.join(vaultDir, f), nodePath.join(paths.vaultRetired, `${base}.json${f.slice(vaultName.length)}`));
+      // the vault file and every file swap-cli keeps beside it (<vault>.successors.jsonl, the archived .vault-fund.*.done.json records,
+      // .lock) move together: the cold key's `mm-vault recover --vault <retired>.json` finds them beside it, and none is left for the new
+      // vault to trip on
+      for (const { from, suffix } of moves) fs.renameSync(from, nodePath.join(paths.vaultRetired, `${base}.json${suffix}`));
       // the confirmed settings named the old vault: a relaunch must not resume them (Go live with the new vault writes them again)
       for (const [p, tag] of [[paths.config, "maker-config"], [paths.ui, "maker-ui"]]) {
         if (fs.existsSync(p)) fs.renameSync(p, nodePath.join(paths.vaultRetired, `${base}.${tag}.json`));
@@ -935,6 +949,65 @@ function createMakerControl(depsIn) {
       onChange(atStake());
       return { ok: true, retired: `${base}.json` };
     });
+  }
+
+  /** Where `swap-cli mm-vault fund` keeps the deposit it sent until a sync sees it on chain (then it is archived as `.vault-fund.*.done.json`). */
+  const fundRecordPath = () => `${paths.mmVault}.vault-fund.json`;
+
+  function refuseInFlightDeposit() {
+    if (fs.existsSync(fundRecordPath()) || isLink(fundRecordPath())) {
+      throw new MakerControlError(
+        "a deposit into this vault has not been seen on chain yet: nothing was changed. Fund the vault again with the same amount to finish it, or wait for it to confirm and try again",
+        409,
+      );
+    }
+  }
+
+  const isLink = (p) => {
+    try {
+      return fs.lstatSync(p).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+
+  /** The vault file and the files swap-cli keeps beside it, each a plain file (never a link): `[{ from, suffix }]`, the vault first. */
+  function vaultFilesToMove() {
+    const vaultDir = nodePath.dirname(paths.mmVault);
+    const vaultName = nodePath.basename(paths.mmVault);
+    const names = [vaultName, ...fs.readdirSync(vaultDir).filter((f) => f.startsWith(`${vaultName}.`)).sort()];
+    return names.map((f) => {
+      const from = nodePath.join(vaultDir, f);
+      let st = null;
+      try {
+        st = fs.lstatSync(from);
+      } catch {
+        st = null;
+      }
+      if (!st || st.isSymbolicLink() || !st.isFile()) throw new MakerControlError(`${f} beside the vault is not a plain file: nothing was changed`, 409);
+      return { from, suffix: f.slice(vaultName.length) };
+    });
+  }
+
+  /** One `mm-vault sync` (both Parano1d nodes) so a deposit already on chain gets its record archived. Failures are left to the refusal after it. */
+  async function syncVaultOnce() {
+    let noid = null;
+    try {
+      noid = deps.noid();
+    } catch {
+      noid = null;
+    }
+    if (!noid || !noid.primary || !noid.secondary) return;
+    const args = [
+      "mm-vault", "sync", "--vault", paths.mmVault, "--noid-rpc", noid.primary, "--noid-rpc-2", noid.secondary, "--require-dual-node",
+      "--lock-timeout-secs", "30", "--json",
+    ];
+    if ([noid.primary, noid.secondary].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
+    try {
+      await deps.run(swapCli(), args, {});
+    } catch {
+      /* the record decides */
+    }
   }
 
   /** The vault file's public state: its id, the address that takes the first deposit, and whether it has moved past it. */
@@ -957,26 +1030,36 @@ function createMakerControl(depsIn) {
   async function fundVault(amountNoid) {
     const micro = noidToMicro(amountNoid, "amount");
     if (BigInt(micro) <= 0n) throw new MakerControlError("amount: more than 0 NOID");
-    const vp = vaultParams();
-    const pub = vaultPublic();
-    if (!vp || !pub || !fs.existsSync(paths.spendingWallet)) throw new MakerControlError("there is no vault yet: confirm Go live once first", 409);
-    if (pub.advanced) throw new MakerControlError("the vault has moved past its first deposit; this version cannot add to it", 409);
-    const noid = deps.noid();
-    if (!noid.primary || !noid.secondary) throw new MakerControlError("two Parano1d nodes are needed to move NOID", 503);
-    const ok = confirm(
-      `Move ${microText(micro)} NOID from the hot wallet into the liquidity vault?`,
-      sha256Hex(Buffer.from(`${pub.vaultId}|${pub.initialRoot}|${micro}`)),
-      `The vault pays takers at most ${microText(String(vp.budget_micronoid))} NOID per period and ${microText(String(vp.max_payout_micronoid))} NOID per swap.\nWhat is left can be swept only to the cold address ${vp.recovery_key_hex}, from height ${vp.recover_at}.`,
-    );
-    if (!ok) return { ok: false, cancelled: true };
-    const args = [
-      "mm-vault", "fund", "--vault", paths.mmVault, "--wallet", paths.spendingWallet, "--amount-micronoid", micro,
-      "--noid-rpc", noid.primary, "--noid-rpc-2", noid.secondary, "--require-dual-node", "--passphrase-stdin", "--json",
-    ];
-    if ([noid.primary, noid.secondary].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
-    const r = await withVaultPass((pass) => deps.run(swapCli(), args, { stdin: pass }));
-    if (!r || r.code !== 0) throw new MakerControlError(`the vault was not funded: ${firstLine(r && r.stderr) || "swap-cli refused"}`, 502);
-    return { ok: true };
+    // one at a time with renewVault (and the settings check): the vault file cannot be retired while `mm-vault fund` writes beside it
+    return serialized(async () => {
+      const vp = vaultParams();
+      const pub = vaultPublic();
+      if (!vp || !pub || !fs.existsSync(paths.spendingWallet)) throw new MakerControlError("there is no vault yet: confirm Go live once first", 409);
+      if (pub.advanced) throw new MakerControlError("the vault has moved past its first deposit; this version cannot add to it", 409);
+      const noid = deps.noid();
+      if (!noid.primary || !noid.secondary) throw new MakerControlError("two Parano1d nodes are needed to move NOID", 503);
+      const ok = confirm(
+        `Move ${microText(micro)} NOID from the hot wallet into the liquidity vault?`,
+        sha256Hex(Buffer.from(`${pub.vaultId}|${pub.initialRoot}|${micro}`)),
+        `The vault pays takers at most ${microText(String(vp.budget_micronoid))} NOID per period and ${microText(String(vp.max_payout_micronoid))} NOID per swap.\nWhat is left can be swept only to the cold address ${vp.recovery_key_hex}, from height ${vp.recover_at}.`,
+      );
+      if (!ok) return { ok: false, cancelled: true };
+      // the dialog described this vault: it must still be the one on disk, still at its first opening
+      const vpNow = vaultParams();
+      const pubNow = vaultPublic();
+      if (!vpNow || !pubNow || !fs.existsSync(paths.spendingWallet) || pubNow.vaultId !== pub.vaultId || pubNow.initialRoot !== pub.initialRoot) {
+        throw new MakerControlError("the vault changed while the dialog was open: nothing was moved", 409);
+      }
+      if (pubNow.advanced) throw new MakerControlError("the vault has moved past its first deposit; this version cannot add to it", 409);
+      const args = [
+        "mm-vault", "fund", "--vault", paths.mmVault, "--wallet", paths.spendingWallet, "--amount-micronoid", micro,
+        "--noid-rpc", noid.primary, "--noid-rpc-2", noid.secondary, "--require-dual-node", "--passphrase-stdin", "--json",
+      ];
+      if ([noid.primary, noid.secondary].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
+      const r = await withVaultPass((pass) => deps.run(swapCli(), args, { stdin: pass }));
+      if (!r || r.code !== 0) throw new MakerControlError(`the vault was not funded: ${firstLine(r && r.stderr) || "swap-cli refused"}`, 502);
+      return { ok: true };
+    });
   }
 
   function pauseNewOffers() {
@@ -1036,11 +1119,17 @@ function createMakerControl(depsIn) {
       wake = { seq: recoverSeq, atMs: now(), noidTip: Number.isSafeInteger(tip) ? tip : null, sentAt: now() };
       sendHost({ op: "recover", seq: recoverSeq });
     };
-    pm.on("suspend", () => setPause(PAUSE.suspend, true));
+    // a reason that pauses again before its wake's recovery came back is no longer waiting on that recovery: a late status from it must
+    // not lift the new pause (the next resume starts a new wake)
+    const pauseNow = (reason) => {
+      if (resumeWaiting.delete(reason) && resumeWaiting.size === 0) wake = null;
+      setPause(reason, true);
+    };
+    pm.on("suspend", () => pauseNow(PAUSE.suspend));
     pm.on("resume", () => resumeAfterRecovery(PAUSE.suspend));
-    pm.on("lock-screen", () => setPause(PAUSE.locked, true));
+    pm.on("lock-screen", () => pauseNow(PAUSE.locked));
     pm.on("unlock-screen", () => resumeAfterRecovery(PAUSE.locked));
-    pm.on("on-battery", () => setPause(PAUSE.battery, true));
+    pm.on("on-battery", () => pauseNow(PAUSE.battery));
     pm.on("on-ac", () => resumeAfterRecovery(PAUSE.battery));
     try {
       if (typeof pm.isOnBatteryPower === "function" && pm.isOnBatteryPower()) setPause(PAUSE.battery, true);

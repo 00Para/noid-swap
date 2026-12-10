@@ -2558,21 +2558,23 @@ fn cmd_ledger(args: &[String]) -> Res<()> {
 }
 
 /// v0.8.0 P1 deadline slack (`T_slack`): may a take be accepted at this Parano1d tip? A refusal is an answer (exit 0), not an error.
+/// The slack is the chain profile's own ([`crate::maker::slack::SlackPolicy::for_profile`]); no flag changes it, and any other flag is
+/// a usage error (mainnet included: its 1,800 s / 60 blocks cannot be overridden).
 fn cmd_take_check(args: &[String]) -> Res<()> {
     let flags = parse_flags(args, &["chain", "noid-tip", "now"], &[])?;
     let chain: MakerChain = req_flag(&flags, "chain")?.parse()?;
     let tip = parse_u64_flag(&flags, "noid-tip")?.ok_or_else(|| "--noid-tip HEIGHT is required".to_string())?;
     let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
-    let policy = crate::maker::slack::SlackPolicy::default();
-    let policy_json = json!({ "deadline_slack_s": policy.deadline_slack_s, "lock_by_slack_blocks": policy.lock_by_slack_blocks });
     let Some(profile) = chain.eth_profile() else {
         return print_json(&json!({
-            "ok": false, "code": "unsupported_chain", "reason": format!("{chain}: only Ethereum takes are judged in this release"), "policy": policy_json,
+            "ok": false, "code": "unsupported_chain", "reason": format!("{chain}: only Ethereum takes are judged in this release"),
         }));
     };
-    match crate::maker::slack::check_take_slack(profile.gates(), tip, now, policy) {
-        Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "window": w, "policy": policy_json })),
-        Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "code": r.code, "reason": r.reason, "window": r.window, "policy": policy_json })),
+    let (policy, answer) = crate::maker::slack::check_take_slack(profile.gates(), tip, now);
+    let profile_name = profile.to_string();
+    match answer {
+        Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "profile": profile_name, "window": w, "policy": policy })),
+        Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "profile": profile_name, "code": r.code, "reason": r.reason, "window": r.window, "policy": policy })),
     }
 }
 

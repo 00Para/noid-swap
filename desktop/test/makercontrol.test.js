@@ -70,8 +70,13 @@ function rig(t, over = {}) {
   const spawns = [];
   const dialog = { answers: [], seen: [], onConfirm: null };
   const argOf = (args, flag) => args[args.indexOf(flag) + 1];
-  const run = async (bin, args) => {
+  const hooks = { run: null }; // a test may answer (or hold) a command first: return undefined to fall through
+  const run = async (bin, args, opts) => {
     runs.push(args.slice());
+    if (hooks.run) {
+      const hooked = await hooks.run(bin, args, opts);
+      if (hooked !== undefined) return hooked;
+    }
     if (args[0] === "wallet" && args[1] === "new") {
       fs.writeFileSync(argOf(args, "--out"), "sealed");
       return { code: 0, stdout: JSON.stringify({ address: HOT, wallet_file: "x" }), stderr: "" };
@@ -145,7 +150,7 @@ function rig(t, over = {}) {
     noidTip: () => TIP,
     ...over,
   };
-  return { ctl: mc.createMakerControl(deps), deps, runs, spawns, dialog, dataDir, argOf };
+  return { ctl: mc.createMakerControl(deps), deps, runs, spawns, dialog, dataDir, argOf, hooks };
 }
 
 const draft = { ...good, coldRecoveryAddress: COLD };
@@ -470,8 +475,8 @@ test("start a new vault: refused while live or with a swap active; confirmed, th
   fs.writeFileSync(p.mmVault, JSON.stringify({ ...v, pending_tx: { kind: "fund" } }));
   await assert.rejects(r.ctl.renewVault(), /pending/);
   fs.writeFileSync(p.mmVault, JSON.stringify(v));
-  // swap-cli's files beside the vault
-  for (const sfx of [".successors.jsonl", ".vault-fund.json", ".lock"]) fs.writeFileSync(p.mmVault + sfx, sfx);
+  // swap-cli's files beside the vault (a deposit record a sync has seen on chain is archived as .vault-fund.<txid>.done.json)
+  for (const sfx of [".successors.jsonl", ".vault-fund.abcd1234.done.json", ".lock"]) fs.writeFileSync(p.mmVault + sfx, sfx);
 
   // cancelled: nothing moves
   r.dialog.answers.push(false);
@@ -491,7 +496,7 @@ test("start a new vault: refused while live or with a swap active; confirmed, th
   const kept = fs.readdirSync(p.vaultRetired).sort();
   const vaultFile = kept.find((f) => /^maker-sepolia-\d+-\d+\.json$/.test(f));
   assert.ok(vaultFile);
-  for (const sfx of [".successors.jsonl", ".vault-fund.json", ".lock"]) {
+  for (const sfx of [".successors.jsonl", ".vault-fund.abcd1234.done.json", ".lock"]) {
     assert.equal(fs.readFileSync(path.join(p.vaultRetired, vaultFile + sfx), "utf8"), sfx, `${sfx} stays beside the retired vault`);
   }
   assert.ok(kept.some((f) => f.endsWith(".maker-state.json")));
@@ -579,4 +584,224 @@ test("extraAtStake: an active maker swap reaches the quit confirmation, keep-awa
   assert.deepEqual(emitted, []);
   k.update(emitted);
   assert.equal(k.held(), false);
+});
+
+// ---- audit round 2: renewal against in-flight work, and the wake race ----
+
+/** A live-confirmed rig, drained and stopped, with a vault at its first opening and an engine state: ready for renewVault. */
+async function stoppedWithVault(t, over = {}) {
+  const r = rig(t, over);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const p = r.ctl.paths;
+  const v = JSON.parse(fs.readFileSync(p.mmVault, "utf8"));
+  v.vault_id = `maker-sepolia-${TIP}`;
+  v.initial_root_address = v.current_root_address = "o1" + "r".repeat(58);
+  v.current_balance_micronoid = 0;
+  v.pending_tx = null;
+  fs.writeFileSync(p.mmVault, JSON.stringify(v));
+  fs.writeFileSync(p.rustState, JSON.stringify({ version: 1, used_hashlocks: ["aa".repeat(32)], open_swaps: [] }));
+  r.ctl.drain();
+  await new Promise((res) => setImmediate(res));
+  assert.equal(r.ctl.status().engineRunning, false);
+  const untouched = () => {
+    assert.ok(fs.existsSync(p.mmVault), "the vault file is where it was");
+    assert.ok(fs.existsSync(p.rustState), "the engine state is where it was");
+    assert.ok(fs.existsSync(p.config), "the confirmed settings are where they were");
+    assert.equal(fs.existsSync(p.rustStateCarry), false, "no carry file was written");
+    assert.equal(fs.existsSync(p.vaultRetired) && fs.readdirSync(p.vaultRetired).length > 0, false, "nothing was retired");
+  };
+  return { r, hash, p, v, untouched };
+}
+
+const tick = () => new Promise((res) => setImmediate(res));
+
+test("audit M-2: a renewal waits for a vault deposit in flight, and then refuses while its record is not seen on chain", async (t) => {
+  const { r, p, untouched } = await stoppedWithVault(t);
+  let release = null;
+  let syncs = 0;
+  let syncArchives = false;
+  r.hooks.run = async (bin, args) => {
+    if (args[0] === "mm-vault" && args[1] === "fund") {
+      fs.writeFileSync(p.mmVault + ".vault-fund.json", "{}"); // swap-cli writes its send record before it submits
+      await new Promise((res) => (release = res));
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    if (args[0] === "mm-vault" && args[1] === "sync") {
+      syncs += 1;
+      if (syncArchives) fs.renameSync(p.mmVault + ".vault-fund.json", p.mmVault + ".vault-fund.abcd1234.done.json");
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return undefined;
+  };
+  const funding = r.ctl.fundVault("40");
+  for (let i = 0; i < 5 && !release; i += 1) await tick();
+  assert.ok(release, "mm-vault fund is running");
+  const seen = r.dialog.seen.length;
+  const renewing = r.ctl.renewVault();
+  for (let i = 0; i < 5; i += 1) await tick();
+  assert.equal(r.dialog.seen.length, seen, "the renewal has not started while the deposit is being sent");
+  untouched();
+  release();
+  assert.deepEqual(await funding, { ok: true });
+  // the deposit's record is still there (no sync has seen it): one sync, then a refusal that changed nothing
+  await assert.rejects(renewing, (e) => e.status === 409 && /not been seen on chain/.test(e.message));
+  assert.equal(syncs, 1);
+  const sync = r.runs.find((a) => a[0] === "mm-vault" && a[1] === "sync");
+  assert.ok(sync.includes("--require-dual-node") && r.argOf(sync, "--vault") === p.mmVault);
+  assert.equal(r.dialog.seen.length, seen, "refused before the dialog");
+  untouched();
+  // once a sync sees it on chain the record is archived, and the archive moves with the vault
+  syncArchives = true;
+  const out = await r.ctl.renewVault();
+  assert.equal(out.ok, true);
+  assert.ok(fs.existsSync(path.join(p.vaultRetired, out.retired + ".vault-fund.abcd1234.done.json")));
+});
+
+test("audit M-2: a deposit record that appears while the renewal dialog is open refuses after it, before anything moves", async (t) => {
+  const { r, p, untouched } = await stoppedWithVault(t);
+  r.dialog.onConfirm = () => {
+    r.dialog.onConfirm = null;
+    fs.writeFileSync(p.mmVault + ".vault-fund.json", "{}");
+  };
+  await assert.rejects(r.ctl.renewVault(), (e) => e.status === 409 && /not been seen on chain/.test(e.message));
+  untouched();
+});
+
+test("audit M-2: a link or a directory beside the vault refuses the renewal before the dialog", async (t) => {
+  const { r, p, untouched } = await stoppedWithVault(t);
+  const outside = path.join(r.dataDir, "elsewhere.txt");
+  fs.writeFileSync(outside, "x");
+  fs.symlinkSync(outside, p.mmVault + ".successors.jsonl");
+  const seen = r.dialog.seen.length;
+  await assert.rejects(r.ctl.renewVault(), (e) => e.status === 409 && /not a plain file/.test(e.message));
+  fs.unlinkSync(p.mmVault + ".successors.jsonl");
+  fs.symlinkSync(outside, p.mmVault + ".vault-fund.json");
+  await assert.rejects(r.ctl.renewVault(), (e) => e.status === 409 && /not been seen on chain/.test(e.message), "a dangling or linked record still refuses");
+  fs.unlinkSync(p.mmVault + ".vault-fund.json");
+  fs.mkdirSync(p.mmVault + ".lock");
+  await assert.rejects(r.ctl.renewVault(), (e) => e.status === 409 && /not a plain file/.test(e.message));
+  assert.equal(r.dialog.seen.length, seen);
+  untouched();
+});
+
+test("audit M-1: fund, clear-halt and parked-ack asked while a renewal's dialog is open wait for it, then refuse against the retired settings", async (t) => {
+  const { r, hash } = await stoppedWithVault(t);
+  const before = r.dialog.seen.length;
+  const queued = [];
+  r.dialog.onConfirm = () => {
+    r.dialog.onConfirm = null;
+    queued.push(r.ctl.fundVault("1"), r.ctl.clearHalt(hash), r.ctl.acknowledgeParked("ab".repeat(8), hash));
+  };
+  const out = await r.ctl.renewVault();
+  assert.equal(out.ok, true);
+  const [fund, clear, ack] = await Promise.allSettled(queued);
+  assert.equal(fund.status, "rejected");
+  assert.match(fund.reason.message, /no vault yet/);
+  assert.equal(clear.status, "rejected");
+  assert.match(clear.reason.message, /not the confirmed settings/);
+  assert.equal(ack.status, "rejected");
+  assert.match(ack.reason.message, /not the confirmed settings/);
+  assert.equal(r.runs.some((a) => a[0] === "mm-vault" && a[1] === "fund"), false, "no deposit into a retired vault");
+  assert.equal(r.runs.some((a) => a.includes("--clear-halt") || a.includes("--ack-attention")), false);
+  assert.equal(r.dialog.seen.length, before + 1, "only the renewal's dialog was shown");
+});
+
+test("audit M-1: a renewal asked while clear-halt runs waits for it", async (t) => {
+  const { r, hash, untouched } = await stoppedWithVault(t);
+  let release = null;
+  r.hooks.run = async (bin, args) => {
+    if (args.includes("--clear-halt")) {
+      await new Promise((res) => (release = res));
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return undefined;
+  };
+  const before = r.dialog.seen.length;
+  const clearing = r.ctl.clearHalt(hash);
+  for (let i = 0; i < 5 && !release; i += 1) await tick();
+  assert.ok(release, "the clear-halt command is running");
+  const renewing = r.ctl.renewVault();
+  for (let i = 0; i < 5; i += 1) await tick();
+  untouched();
+  assert.equal(r.dialog.seen.length, before + 1, "only clear-halt's dialog so far");
+  release();
+  assert.deepEqual(await clearing, { ok: true });
+  assert.equal((await renewing).ok, true);
+});
+
+test("audit M-1: the fund dialog's vault must still be the vault after it closes", async (t) => {
+  const { r, p, v } = await stoppedWithVault(t);
+  r.dialog.onConfirm = () => {
+    r.dialog.onConfirm = null;
+    fs.writeFileSync(p.mmVault, JSON.stringify({ ...v, current_root_address: "o1" + "s".repeat(58) }));
+  };
+  await assert.rejects(r.ctl.fundVault("1"), /moved past its first deposit/);
+  r.dialog.onConfirm = () => {
+    r.dialog.onConfirm = null;
+    fs.writeFileSync(p.mmVault, JSON.stringify({ ...v, vault_id: "maker-sepolia-1" }));
+  };
+  fs.writeFileSync(p.mmVault, JSON.stringify(v));
+  await assert.rejects(r.ctl.fundVault("1"), (e) => e.status === 409 && /changed while the dialog was open/.test(e.message));
+  assert.equal(r.runs.some((a) => a[0] === "mm-vault" && a[1] === "fund"), false);
+});
+
+test("audit L-1: a pause that comes back before its wake's recovery finished is not lifted by that recovery's status", async (t) => {
+  let tip = TIP;
+  const r = rig(t, { noidTip: () => tip });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  const pm = new EventEmitter();
+  pm.isOnBatteryPower = () => false;
+  r.ctl.attachPower(pm);
+  const asks = () => host.lines.filter((l) => l.includes('"op":"recover"'));
+  const ok = { activeSwaps: [], recoveryPending: false, degraded: false };
+  const ticked = () => fs.writeFileSync(r.ctl.paths.quotesFile, JSON.stringify({ generated_at: Math.floor(Date.now() / 1000) + 1, quotes: [] }));
+  let seq = 0;
+  for (const [pause, wakeUp, reason] of [["suspend", "resume", "suspend"], ["lock-screen", "unlock-screen", "locked"], ["on-battery", "on-ac", "battery"]]) {
+    pm.emit(pause);
+    pm.emit(wakeUp);
+    seq += 1;
+    assert.match(asks().at(-1), new RegExp(`"seq":${seq}`));
+    // it pauses again before the recovery pass came back
+    pm.emit(pause);
+    assert.deepEqual(r.ctl.status().paused, [reason]);
+    // the first wake's recovery now reports, with everything else satisfied: the new pause holds
+    tip += 1;
+    ticked();
+    host.say({ ...ok, recoveredSeq: seq });
+    assert.deepEqual(r.ctl.status().paused, [reason], `${pause}: a stale recovery does not lift the new pause`);
+    // the next wake needs its own pass
+    pm.emit(wakeUp);
+    seq += 1;
+    tip += 1;
+    ticked();
+    host.say({ ...ok, recoveredSeq: seq - 1 });
+    assert.deepEqual(r.ctl.status().paused, [reason]);
+    host.say({ ...ok, recoveredSeq: seq });
+    assert.deepEqual(r.ctl.status().paused, [], `${wakeUp}: its own recovery lifts it`);
+  }
+});
+
+test("audit L-1: re-pausing one reason keeps the wake another reason still waits on", async (t) => {
+  let tip = TIP;
+  const r = rig(t, { noidTip: () => tip });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  const pm = new EventEmitter();
+  pm.isOnBatteryPower = () => false;
+  r.ctl.attachPower(pm);
+  pm.emit("lock-screen");
+  pm.emit("suspend");
+  pm.emit("resume");
+  pm.emit("unlock-screen"); // both wait on wake 2
+  pm.emit("suspend"); // suspend pauses again; locked still waits
+  tip += 1;
+  fs.writeFileSync(r.ctl.paths.quotesFile, JSON.stringify({ generated_at: Math.floor(Date.now() / 1000) + 1, quotes: [] }));
+  host.say({ activeSwaps: [], recoveryPending: false, degraded: false, recoveredSeq: 1 });
+  assert.deepEqual(r.ctl.status().paused.sort(), ["locked", "suspend"], "wake 2 has not been acknowledged");
+  host.say({ activeSwaps: [], recoveryPending: false, degraded: false, recoveredSeq: 2 });
+  assert.deepEqual(r.ctl.status().paused, ["suspend"], "locked lifts with its own wake; suspend stays paused");
 });

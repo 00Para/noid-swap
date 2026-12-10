@@ -59,22 +59,16 @@ pub fn remote_quote_cap(asset: MakerAsset) -> u128 {
     remote_cap(asset.symbol(), asset.decimals())
 }
 
-/// The lower-case host of `scheme://[userinfo@]host[:port][/...]`, or `None` when it cannot be read.
+/// The lower-case host of an `http://` or `https://` URL, read by the same strict parser the transports use
+/// ([`crate::watch::http::HttpUrl::parse_web`]: no credentials, no backslash, no junk after an `[ipv6]` literal), without IPv6 brackets
+/// or a trailing dot. `None` when that parser refuses the URL.
 fn url_host(url: &str) -> Option<String> {
-    let (_, rest) = url.trim().split_once("://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(stripped) = hostport.strip_prefix('[') {
-        &stripped[..stripped.find(']')?]
-    } else {
-        let h = hostport.split(':').next()?;
-        // A bare IPv6 literal without brackets is not a valid authority: refuse to read it.
-        if hostport.matches(':').count() > 1 {
-            return None;
-        }
-        h
-    };
+    let parsed = crate::watch::http::HttpUrl::parse_web(url).ok()?;
+    // `parse_web` also reads an unbracketed `http://::1:9999` (host `::1`): an IPv6 host counts only when it was written `[...]`
+    if parsed.host.contains(':') && !url.contains(&format!("[{}]", parsed.host)) {
+        return None;
+    }
+    let host = parsed.host.trim_start_matches('[').trim_end_matches(']');
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         None
@@ -90,7 +84,8 @@ fn is_loopback_host(h: &str) -> bool {
     h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// True for any Parano1d endpoint that is not on this machine. Unparseable addresses are remote (fail closed).
+/// True for any Parano1d endpoint that is not on this machine. An address the strict parser refuses (credentials, a backslash, a
+/// malformed host) is remote (fail closed): `maker reserve` and `maker ledger --check` decide the remote caps from this alone.
 pub fn is_remote_noid_url(url: &str) -> bool {
     url_host(url).is_none_or(|h| !is_loopback_host(&h))
 }
@@ -264,7 +259,8 @@ mod tests {
             "http://LOCALHOST.:9999",
             "http://node.localhost:1",
             "http://[::1]:9999/x",
-            "http://user:pw@127.0.0.1:9999",
+            "http://[::1]",
+            "HTTP://127.0.0.1",
         ] {
             assert!(!is_remote_noid_url(local), "{local}");
         }
@@ -282,6 +278,29 @@ mod tests {
             "127.0.0.1:9999",
             "",
             "garbage",
+            // audit H-1: parser differentials that read as loopback to a naive host splitter
+            "https://evil.com\\@127.0.0.1",
+            "https://evil.com\\@127.0.0.1:443/rpc",
+            "http://evil.com\\@localhost:9999",
+            "http://[::1]evil.com",
+            "http://[::1]evil.com:9999",
+            "http://[::1]:9999@evil.com",
+            // any userinfo is refused (and so remote), even when the host after it is loopback
+            "http://user:pw@127.0.0.1:9999",
+            "http://user@localhost:9999",
+            "http://127.0.0.1:9999@127.0.0.1",
+            // malformed
+            "http://",
+            "http://:9999",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://[::1",
+            "http://[not-ipv6]:9999",
+            "http://127.0.0.1:9999#frag",
+            "http://127.0.0.1 :9999",
+            "ftp://127.0.0.1:9999",
+            "ws://localhost:9999",
         ] {
             assert!(is_remote_noid_url(remote), "{remote}");
         }
