@@ -218,6 +218,51 @@ test("go live: confirmed in main, re-hashed after the dialog, then promoted; the
   assert.equal(st.live, true);
 });
 
+test("after a wake, new offers wait for an acknowledged recovery pass, a Parano1d tip past the wake's and a fresh producer tick", async (t) => {
+  let tip = TIP;
+  const r = rig(t, { noidTip: () => tip });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  const pm = new EventEmitter();
+  pm.isOnBatteryPower = () => false;
+  r.ctl.attachPower(pm);
+  assert.deepEqual(r.ctl.status().paused, []);
+  pm.emit("suspend");
+  assert.deepEqual(r.ctl.status().paused, ["suspend"]);
+  pm.emit("resume");
+  const asks = () => host.lines.filter((l) => l.includes('"op":"recover"'));
+  assert.equal(asks().length, 1);
+  assert.match(asks()[0], /"seq":1/);
+  const ok = { activeSwaps: [], recoveryPending: false, degraded: false };
+  // a status line written before the wake (no acknowledgement) never lifts it
+  host.say({ ...ok, recoveredSeq: 0 });
+  assert.deepEqual(r.ctl.status().paused, ["suspend"]);
+  // acknowledged, but the tip has not moved since the wake
+  host.say({ ...ok, recoveredSeq: 1 });
+  assert.deepEqual(r.ctl.status().paused, ["suspend"]);
+  // the tip moved, but the producer has not ticked since the wake
+  tip = TIP + 1;
+  host.say({ ...ok, recoveredSeq: 1 });
+  assert.deepEqual(r.ctl.status().paused, ["suspend"]);
+  // degraded still holds it
+  fs.writeFileSync(r.ctl.paths.quotesFile, JSON.stringify({ generated_at: Math.floor(Date.now() / 1000) + 1, quotes: [] }));
+  host.say({ ...ok, degraded: true, recoveredSeq: 1 });
+  assert.deepEqual(r.ctl.status().paused, ["suspend"]);
+  host.say({ ...ok, recoveredSeq: 1 });
+  assert.deepEqual(r.ctl.status().paused, []);
+  // a second wake needs its own acknowledgement: the first one does not count
+  pm.emit("lock-screen");
+  pm.emit("unlock-screen");
+  assert.match(asks().at(-1), /"seq":2/);
+  tip = TIP + 2;
+  fs.writeFileSync(r.ctl.paths.quotesFile, JSON.stringify({ generated_at: Math.floor(Date.now() / 1000) + 1, quotes: [] }));
+  host.say({ ...ok, recoveredSeq: 1 });
+  assert.deepEqual(r.ctl.status().paused, ["locked"]);
+  host.say({ ...ok, recoveredSeq: 2 });
+  assert.deepEqual(r.ctl.status().paused, []);
+});
+
 test("an edit while live never reaches the live config: new offers are held until it is confirmed", async (t) => {
   const r = rig(t);
   const first = await r.ctl.setDraft(draft);

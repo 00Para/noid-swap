@@ -48,6 +48,9 @@ const STOP_GRACE_MS = 15000;
 const DEFAULT_AVG_SWAP_S = 45 * 60;
 const MAX_RESTARTS = 5;
 const RESTART_DELAY_MS = 3000;
+/** After a wake, the recovery request is sent again at most this often until the host acknowledges it. */
+const RECOVER_RETRY_MS = 30_000;
+const QUOTES_READ_MAX = 1024 * 1024;
 
 class MakerControlError extends Error {
   constructor(message, status = 400) {
@@ -170,6 +173,8 @@ function createMakerControl(depsIn) {
   let lastHostStatus = null;
   let lastError = null;
   let resumeWaiting = new Set(); // reasons that lift once recovery-first has run
+  let recoverSeq = 0; // bumped at each wake; the host acknowledges a number only after an active-swap pass that began after it
+  let wake = null; // { seq, atMs, noidTip, sentAt }: what the latest wake still waits for
   let addressesCache = null; // { makerNoid, ethAddress } (public)
   let intentionalStop = false;
   let restarts = 0;
@@ -527,10 +532,19 @@ function createMakerControl(depsIn) {
     if (!msg || typeof msg !== "object") return;
     if ((msg.type === "status" || msg.type === "ready") && msg.status) {
       lastHostStatus = msg.status;
-      // recovery-first after a resume: lift the held reasons once the host has ticked, is not recovering and not degraded
-      if (resumeWaiting.size > 0 && msg.status.recoveryPending === false && msg.status.degraded === false) {
-        for (const r of resumeWaiting) setPause(r, false);
-        resumeWaiting = new Set();
+      // recovery-first after a wake: the held reasons lift only once recoveredSinceWake() holds
+      if (resumeWaiting.size > 0) {
+        if (recoveredSinceWake(msg.status)) {
+          for (const r of resumeWaiting) setPause(r, false);
+          resumeWaiting = new Set();
+          wake = null;
+        } else if (wake && !(Number.isSafeInteger(msg.status.recoveredSeq) && msg.status.recoveredSeq >= wake.seq)) {
+          // a new host (its count starts at 0) or a pass that failed: ask again, at most every RECOVER_RETRY_MS
+          if (msg.type === "ready" || now() - wake.sentAt >= RECOVER_RETRY_MS) {
+            wake.sentAt = now();
+            sendHost({ op: "recover", seq: wake.seq });
+          }
+        }
       }
       const none = Array.isArray(msg.status.activeSwaps) && msg.status.activeSwaps.length === 0;
       if (drainStartedAt !== null && none) {
@@ -583,6 +597,39 @@ function createMakerControl(depsIn) {
   }
 
   /** Stops both children. Resolves once the host has exited (it holds the executor lock until then). */
+  /** The quote producer's last snapshot was written at or after `atMs` (its tick checks both nodes' tips, gas and the price). */
+  function producerTickedSince(atMs) {
+    try {
+      const st = fs.lstatSync(paths.quotesFile);
+      if (!st.isFile() || st.size > QUOTES_READ_MAX) return false;
+      const snap = JSON.parse(fs.readFileSync(paths.quotesFile, "utf8"));
+      return !!snap && Number.isSafeInteger(snap.generated_at) && snap.generated_at * 1000 >= atMs;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Recovery-first after a wake (I7): the host acknowledged an active-swap pass that began after the wake, is not recovering and
+   * not degraded, the Parano1d tip has moved past the height seen at the wake, and the quote producer (when it runs) has ticked
+   * since. A status line written before the wake can never satisfy it.
+   */
+  function recoveredSinceWake(st) {
+    if (!wake) return true;
+    if (!st || !(Number.isSafeInteger(st.recoveredSeq) && st.recoveredSeq >= wake.seq)) return false;
+    if (st.recoveryPending !== false || st.degraded !== false) return false;
+    let tip = null;
+    try {
+      tip = typeof deps.noidTip === "function" ? deps.noidTip() : null;
+    } catch {
+      tip = null;
+    }
+    if (!Number.isSafeInteger(tip)) return false;
+    if (wake.noidTip !== null && tip <= wake.noidTip) return false;
+    if (producer && !producerTickedSince(wake.atMs)) return false;
+    return true;
+  }
+
   function stopChildren() {
     intentionalStop = true;
     stopProducer();
@@ -830,7 +877,15 @@ function createMakerControl(depsIn) {
     if (!pm || typeof pm.on !== "function") return;
     const resumeAfterRecovery = (reason) => {
       resumeWaiting.add(reason);
-      sendHost({ op: "recover" });
+      let tip = null;
+      try {
+        tip = typeof deps.noidTip === "function" ? deps.noidTip() : null;
+      } catch {
+        tip = null;
+      }
+      recoverSeq += 1;
+      wake = { seq: recoverSeq, atMs: now(), noidTip: Number.isSafeInteger(tip) ? tip : null, sentAt: now() };
+      sendHost({ op: "recover", seq: recoverSeq });
     };
     pm.on("suspend", () => setPause(PAUSE.suspend, true));
     pm.on("resume", () => resumeAfterRecovery(PAUSE.suspend));

@@ -8,7 +8,7 @@
  *   stdin, first line   {"op":"init", ...public fields..., "secrets":{"eth":"<64 hex>","sol":"..","btc":"..","nostr":"..","vaultPass":".."}}
  *                       (built byte by byte by desktop/lib/makerkeys.js buildInitLine; the secrets are decoded here straight from the bytes
  *                       into Buffers, never into JS strings, and the line buffer is zero-filled)
- *   stdin, then         {"op":"pause","reason":R} | {"op":"resume","reason":R} | {"op":"status"} | {"op":"recover"} | {"op":"stop"}
+ *   stdin, then         {"op":"pause","reason":R} | {"op":"resume","reason":R} | {"op":"status"} | {"op":"recover","seq":N} | {"op":"stop"}
  *   stdout              {"type":"ready"|"status"|"event"|"stopped"|"error", ...}  (public data only)
  *
  * Stop: {"op":"stop"} withdraws the quotes, stops the executor, zero-fills every key and exits 0. A SIGKILL (or Windows TerminateProcess)
@@ -202,6 +202,7 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
   let inFlight = null;
   let stopping = false;
   let initDone = false;
+  let recoveredSeq = 0; // the highest wake number whose active-swap pass (begun after the request) completed
   let resolveDone;
   const done = new Promise((r) => (resolveDone = r));
 
@@ -241,6 +242,7 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
       openQuotes: Object.values((executor.state && executor.state.quoteMap) || {}).filter((q) => q.status === "open").length,
       activeSwaps: active,
       degraded: Boolean(st.degraded),
+      recoveredSeq,
     };
   };
 
@@ -384,9 +386,11 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
       executor.resumeNewWork(msg.reason);
       send({ type: "status", status: status() });
     } else if (msg.op === "recover") {
-      // after a resume: active swaps first (a tick), then quoting may follow when no pause reason is left
+      // after a wake: active swaps first (a pass begun now), then main may lift its wake pauses; a failed pass acknowledges nothing
+      const seq = Number.isSafeInteger(msg.seq) && msg.seq > 0 ? msg.seq : null;
       try {
         await executor.tickActiveSwaps();
+        if (seq !== null && seq > recoveredSeq) recoveredSeq = seq;
       } catch (e) {
         send({ type: "error", where: "recover", message: String((e && e.message) || "recover failed").slice(0, 200) });
       }

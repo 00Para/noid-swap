@@ -48,6 +48,7 @@ function fakes() {
     }
     async tickActiveSwaps() {
       log.ticks++;
+      if (log.failTick) throw new Error("node unreachable");
     }
     async pollQuotes() {}
   }
@@ -118,6 +119,29 @@ test("init: keys decoded from bytes, piped as 0x-hex on demand, executor runs se
   assert.deepEqual(log.stopped, { withdrawQuotes: true });
   assert.equal(log.adapters.ethKeyStdin().toString("hex"), "3078" + "30".repeat(64), "keys are zero-filled on stop");
   assert.equal(lines[lines.length - 1].type, "stopped");
+});
+
+test("recover acknowledges a wake number only after an active-swap pass that completed; an older number never lowers it", async () => {
+  const { log, deps } = fakes();
+  const { input, lines, done } = run({ makerDir: MAKER_DIR, live: false, remoteNoid: false }, deps);
+  await until(() => lines.some((l) => l.type === "ready"));
+  assert.equal(lines.find((l) => l.type === "ready").status.recoveredSeq, 0);
+  const lastStatus = () => lines.filter((l) => l.type === "status").at(-1);
+  log.failTick = true;
+  input.write('{"op":"recover","seq":1}\n');
+  await until(() => lines.some((l) => l.type === "error" && l.where === "recover"));
+  await until(() => lastStatus() !== undefined);
+  assert.equal(lastStatus().status.recoveredSeq, 0, "a failed pass acknowledges nothing");
+  log.failTick = false;
+  input.write('{"op":"recover","seq":2}\n');
+  await until(() => lastStatus().status.recoveredSeq === 2);
+  input.write('{"op":"recover","seq":1}\n');
+  input.write('{"op":"recover"}\n');
+  input.write('{"op":"status"}\n');
+  await until(() => lines.filter((l) => l.type === "status").length >= 5);
+  assert.equal(lastStatus().status.recoveredSeq, 2);
+  input.write('{"op":"stop"}\n');
+  assert.equal((await done).code, 0);
 });
 
 test("stdin closing (main died) stops the host the same way", async () => {
