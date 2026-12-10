@@ -355,7 +355,7 @@ impl SwapPublic {
             Some(h) => return Err(SwapFileError::Invalid(other_contract_message_for_profile(profile, kind, eth.asset, "eth.code_hash", &h))),
         }
         let d = g.alice_deadline_eth(h_create).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
-        g.check_i5(h_create, d).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
+        g.check_i5_create(h_create, d).map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         // v1: `fee_estimate_1_1` is the live estimate; v2: the caller passes the larger of the estimate and the operator's
         // highest relay floor of the last 24 h (`params::floor_seen_for`), and the 5x rule applies.
         let max_fee = params::fee_cap_for(contract_version, fee_estimate_1_1, amount_micronoid)
@@ -392,6 +392,24 @@ impl SwapPublic {
         let bytes = hex::decode(&self.opening_hex)
             .map_err(|e| SwapFileError::Invalid(format!("opening_hex: {e}")))?;
         ObjectOpening::from_bytes(&bytes).map_err(|e| SwapFileError::Invalid(format!("opening: {e:?}")))
+    }
+
+    /// Return any non-fatal `(I5)` load warning when this swap's window spans a future
+    /// owner-authorization version boundary (`> V2_1_ACTIVATION_HEIGHT`), without refusing load.
+    pub fn check_i5_load_warning(&self) -> Result<Option<String>, SwapFileError> {
+        self.check_i5_load_warning_with_boundaries(params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::check_i5_load_warning`] accepting an explicit boundary list.
+    pub fn check_i5_load_warning_with_boundaries(
+        &self,
+        boundaries: &[u64],
+    ) -> Result<Option<String>, SwapFileError> {
+        let p = &self.params;
+        p.profile
+            .gates()
+            .check_i5_load_with_boundaries(p.h_create, p.deadline_height, boundaries)
+            .map_err(|e| SwapFileError::Invalid(e.to_string()))
     }
 
     /// Bob's pre-checks (design section 6.3 items 1-8) and Alice's self-check:
@@ -466,7 +484,9 @@ impl SwapPublic {
         if p.w_a_s != g.w_a_s {
             return Err(inv(format!("W_A {} is not the {} profile's value {}", p.w_a_s, g.name, g.w_a_s)));
         }
-        g.check_i5(p.h_create, p.deadline_height).map_err(|e| inv(e.to_string()))?;
+        let _ = g
+            .check_i5_load(p.h_create, p.deadline_height)
+            .map_err(|e| inv(e.to_string()))?;
         // Checked: a huge max_fee must not wrap around the 1 % rule (T1).
         let hundred_fees = p.max_fee_micronoid.checked_mul(100).ok_or_else(|| inv("max_fee overflows".into()))?;
         let budget = p.amount_micronoid.checked_mul(params::F_MAX_MAX_PERCENT_OF_V).ok_or_else(|| inv("amount overflows".into()))?;
@@ -1294,7 +1314,29 @@ impl SwapFile {
         equivalence: Option<&EquivalenceAttestation>,
         now: u64,
     ) -> Result<Self, SwapFileError> {
+        Self::new_bob_with_boundaries(public, terms, equivalence, now, params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::new_bob_with`] accepting an explicit owner-authorization
+    /// boundary list for `(I5)` creation gating on Bob's bundle import.
+    pub fn new_bob_with_boundaries(
+        public: SwapPublic,
+        terms: &BobTerms,
+        equivalence: Option<&EquivalenceAttestation>,
+        now: u64,
+        boundaries: &[u64],
+    ) -> Result<Self, SwapFileError> {
         public.check()?;
+        public
+            .params
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(
+                public.params.h_create,
+                public.params.deadline_height,
+                boundaries,
+            )
+            .map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         public.check_bob_terms(terms)?;
         match (public.params.eth.lock_kind, equivalence) {
             (LockKind::Sha256, Some(att)) => att.check(&public)?,

@@ -89,11 +89,48 @@ pub struct MakerTickReport {
     pub simulated: bool,
 }
 
+/// Evaluate the `(I5)` owner-authorization creation gate for a new maker quote/offer
+/// on `chain` at Parano1d height `h_create` against an explicit boundary list.
+pub fn check_maker_chain_i5_with_boundaries(
+    chain: MakerChain,
+    h_create: u64,
+    boundaries: &[u64],
+) -> Result<(), String> {
+    if let Some(eth_profile) = chain.eth_profile() {
+        let gates = eth_profile.gates();
+        let deadline = gates
+            .alice_deadline_eth(h_create)
+            .map_err(|e| e.to_string())?;
+        gates
+            .check_i5_create_with_boundaries(h_create, deadline, boundaries)
+            .map_err(|e| e.to_string())
+    } else if let Some(sol_profile) = chain.sol_profile() {
+        let gates = sol_profile.gates();
+        let deadline = gates.alice_deadline(h_create).map_err(|e| e.to_string())?;
+        gates
+            .check_i5_create_with_boundaries(h_create, deadline, boundaries)
+            .map_err(|e| e.to_string())
+    } else if let Some(btc_profile) = chain.btc_profile() {
+        let gates = btc_profile.gates();
+        let deadline = gates.alice_deadline(h_create).map_err(|e| e.to_string())?;
+        gates
+            .check_i5_create_with_boundaries(h_create, deadline, boundaries)
+            .map_err(|e| e.to_string())
+    } else {
+        Err(format!("unsupported maker chain {chain} for (I5) gate"))
+    }
+}
+
+/// Evaluate the `(I5)` owner-authorization creation gate against [`crate::params::AUTH_BOUNDARIES`].
+pub fn check_maker_chain_i5(chain: MakerChain, h_create: u64) -> Result<(), String> {
+    check_maker_chain_i5_with_boundaries(chain, h_create, crate::params::AUTH_BOUNDARIES)
+}
+
 /// Stateless market-making tick evaluator operating on `(MakerConfig, &mut MakerState, MakerTickInputs)`.
 pub struct MakerEngine;
 
 impl MakerEngine {
-    /// Execute one fail-closed maker tick.
+    /// Execute one fail-closed maker tick against [`crate::params::AUTH_BOUNDARIES`].
     ///
     /// Strict Live authorization guard: `report.mode == MakerMode::Live` (and `live_authorized == true`,
     /// `simulated == false`) requires ALL FOUR of:
@@ -106,6 +143,18 @@ impl MakerEngine {
         state: &mut MakerState,
         inputs: &MakerTickInputs,
         auth: LiveAuthorization,
+    ) -> MakerTickReport {
+        Self::tick_with_auth_boundaries(config, state, inputs, auth, crate::params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::tick`] accepting an explicit owner-authorization boundary list
+    /// for `(I5)` creation gating of new maker quotes/offers.
+    pub fn tick_with_auth_boundaries(
+        config: &MakerConfig,
+        state: &mut MakerState,
+        inputs: &MakerTickInputs,
+        auth: LiveAuthorization,
+        auth_boundaries: &[u64],
     ) -> MakerTickReport {
         let mut halt_reasons: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
@@ -307,8 +356,10 @@ impl MakerEngine {
         // 7. Per-chain health: duplicate rejection, missing attestation refusal (on mainnet,
         //    require_dual_rpc=true, or --live), dual-RPC F5, and mainnet program immutability.
         let enabled_chains = config.enabled_chains();
+        let mut health_disabled_chains: Vec<MakerChain> = Vec::new();
+        let mut health_disable_reasons: Vec<String> = Vec::new();
+        let mut i5_disable_reasons: Vec<String> = Vec::new();
         let mut disabled_chains: Vec<MakerChain> = Vec::new();
-        let mut chain_disable_reasons: Vec<String> = Vec::new();
         for &chain in &enabled_chains {
             let matching: Vec<&ChainHealth> = inputs
                 .chain_health
@@ -330,7 +381,7 @@ impl MakerEngine {
                         } else {
                             ch.issues.join("; ")
                         };
-                        chain_disable_reasons.push(format!(
+                        health_disable_reasons.push(format!(
                             "dual-RPC F5 consensus failed on {chain}: {detail}"
                         ));
                     }
@@ -343,11 +394,12 @@ impl MakerEngine {
                         } else {
                             ch.issues.join("; ")
                         };
-                        chain_disable_reasons.push(format!(
+                        health_disable_reasons.push(format!(
                             "program immutability check failed on {chain}: {detail}"
                         ));
                     }
                     if chain_bad {
+                        health_disabled_chains.push(chain);
                         disabled_chains.push(chain);
                     } else {
                         for issue in &ch.issues {
@@ -357,8 +409,9 @@ impl MakerEngine {
                 }
                 [] => {
                     if chain.is_mainnet() || config.risk.require_dual_rpc || auth.live_flag {
+                        health_disabled_chains.push(chain);
                         disabled_chains.push(chain);
-                        chain_disable_reasons.push(format!(
+                        health_disable_reasons.push(format!(
                             "missing required chain health attestation for {chain} (mainnet, require_dual_rpc, and --live require verified counterparty chain health)"
                         ));
                     } else {
@@ -368,18 +421,46 @@ impl MakerEngine {
                     }
                 }
                 many => {
+                    health_disabled_chains.push(chain);
                     disabled_chains.push(chain);
-                    chain_disable_reasons.push(format!(
+                    health_disable_reasons.push(format!(
                         "duplicate chain_health entries ({}) for {chain}: failing closed",
                         many.len()
                     ));
                 }
             }
+            // 7b. (I5) owner-authorization version boundary gate for new maker quotes/offers:
+            //     refuse publishing new quotes whose swap window [noid_tip, D + B_post] spans
+            //     any scheduled boundary in `auth_boundaries` (while keeping open swaps monitored).
+            if let Err(err) =
+                check_maker_chain_i5_with_boundaries(chain, inputs.noid_tip, auth_boundaries)
+            {
+                if !disabled_chains.contains(&chain) {
+                    disabled_chains.push(chain);
+                }
+                i5_disable_reasons.push(format!(
+                    "(I5) owner-authorization version boundary gate paused new quotes on {chain} at tip {}: {err}",
+                    inputs.noid_tip
+                ));
+            }
         }
-        if !enabled_chains.is_empty() && disabled_chains.len() == enabled_chains.len() {
-            halt_reasons.extend(chain_disable_reasons);
-        } else if !chain_disable_reasons.is_empty() {
-            warnings.extend(chain_disable_reasons);
+        // Distinguish real health failures from a scheduled all-chain (I5) blackout:
+        // - If all enabled chains are disabled AND at least one chain failed health, halt (error).
+        // - If all enabled chains are healthy and paused SOLELY by (I5), treat as a clean pause
+        //   (like step 11's capacity pause) so `maker run` withdraws quotes and keeps monitoring
+        //   open swaps without incrementing `consecutive_errors` across the multi-day blackout.
+        let all_chains_i5_paused = !enabled_chains.is_empty()
+            && disabled_chains.len() == enabled_chains.len()
+            && health_disabled_chains.is_empty();
+        if !enabled_chains.is_empty()
+            && disabled_chains.len() == enabled_chains.len()
+            && !health_disabled_chains.is_empty()
+        {
+            halt_reasons.extend(health_disable_reasons);
+            warnings.extend(i5_disable_reasons);
+        } else {
+            warnings.extend(health_disable_reasons);
+            warnings.extend(i5_disable_reasons);
         }
 
         // 8. T21 producer concentration & lying-node marker halt.
@@ -475,12 +556,15 @@ impl MakerEngine {
                     }
                     state.last_price_at = Some(prices.observed_at);
 
-                    // 11. Capacity gate (clean pause without hard halt when open swaps or open NOID is full).
+                    // 11. Scheduled (I5) blackout pause & capacity gate (clean pause without hard halt
+                    //     or consecutive_errors increment so `maker run` stays alive across the window).
                     let remaining_open_noid = config
                         .risk
                         .max_total_open_noid_micro
                         .saturating_sub(open_noid_micro);
-                    if open_swaps_count >= config.risk.max_open_swaps
+                    if all_chains_i5_paused {
+                        withdraw_quote_ids = collect_all_active_quote_ids(state);
+                    } else if open_swaps_count >= config.risk.max_open_swaps
                         || remaining_open_noid < MIN_NOID_DUST_MICRO
                     {
                         warnings.push(format!(

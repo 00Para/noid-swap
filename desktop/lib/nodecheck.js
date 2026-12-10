@@ -72,13 +72,17 @@ const SOL_TERMINAL_PHASES = new Set(["settled", "refunded", "aborted", "lost"]);
 const MAX_SOL_RPCS = 4;
 
 /**
- * The pinned Parano1d chain checkpoint { height, hash }: the block at height 279,370 (the v2.1 activation height), as
- * `paranoid_getBlockHeader` returns it. Read read-only from a mainnet node long after the block was final, where the header
- * at 279,371 names it as its previous block. A second node's read is still to be done (at the first two-machine run).
- * With it a node on another chain reports `wrong_chain`; with a null checkpoint a reachable, synced node reports `ok` and
- * `chain_checked: false`.
+ * The pinned Parano1d chain checkpoints [{ height, hash }, ...]: entry 0 is the block at height 279,370 (the v2.1 activation
+ * height), as `paranoid_getBlockHeader` returns it. Read read-only from a mainnet node long after the block was final, where
+ * the header at 279,371 names it as its previous block. Future post-fork checkpoints may be appended; any checkpoint with
+ * `height > tip` is skipped cleanly until the chain reaches that height, while every checkpoint with `height <= tip` must
+ * match its header hash or fail closed (`wrong_chain` / `error`).
+ * `CHECKPOINT` remains exported as `CHECKPOINTS[0]` for backwards compatibility.
  */
-const CHECKPOINT = Object.freeze({ height: 279370, hash: "a7768d60f66e1d62cab08351a0ec38b7bf6df5554129e59574d566b727a7c654" });
+const CHECKPOINTS = Object.freeze([
+  Object.freeze({ height: 279370, hash: "a7768d60f66e1d62cab08351a0ec38b7bf6df5554129e59574d566b727a7c654" }),
+]);
+const CHECKPOINT = CHECKPOINTS[0];
 
 /** The node's address must be written as one of this machine's own addresses; a name such as localhost is resolved through the hosts file and is not accepted. */
 function isLoopback(url) {
@@ -222,9 +226,60 @@ async function rpc(post, url, method, params) {
   return answer.result;
 }
 
-async function checkNoid({ post, now, noidRpc, checkpoint }) {
+const HEX64_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const normHash = (h) => (h && typeof h === "object" && typeof h.hash === "string" && HEX64_RE.test(h.hash) ? h.hash.toLowerCase().replace(/^0x/, "") : null);
+
+function isValidCheckpoint(cp) {
+  return !!cp && typeof cp === "object" && Number.isSafeInteger(cp.height) && cp.height >= 0 && typeof cp.hash === "string" && HEX64_RE.test(cp.hash);
+}
+
+/**
+ * Resolve the checkpoint list from `checkpoints` (array) or legacy single `checkpoint` option, defaulting to `CHECKPOINTS`.
+ * Returns an array of `{ height, hash }` (empty when explicitly disabled via `null` / `[]`), or `null` on malformed input (fail closed).
+ */
+function resolveCheckpoints(checkpoints, checkpoint) {
+  if (checkpoints !== undefined) {
+    if (checkpoints === null) return [];
+    if (!Array.isArray(checkpoints)) return null;
+    const out = [];
+    for (const cp of checkpoints) {
+      if (!isValidCheckpoint(cp)) return null;
+      out.push({ height: cp.height, hash: cp.hash.toLowerCase().replace(/^0x/, "") });
+    }
+    return out;
+  }
+  if (checkpoint !== undefined) {
+    if (checkpoint === null) return [];
+    if (!isValidCheckpoint(checkpoint)) return null;
+    return [{ height: checkpoint.height, hash: checkpoint.hash.toLowerCase().replace(/^0x/, "") }];
+  }
+  return CHECKPOINTS.map((cp) => ({ height: cp.height, hash: cp.hash.toLowerCase().replace(/^0x/, "") }));
+}
+
+/**
+ * Verify every configured checkpoint with `cp.height <= tip` against `paranoid_getBlockHeader([cp.height])`.
+ * Future checkpoints (`cp.height > tip`) are skipped cleanly. If checkpoints are configured and none is `<= tip`, reports `behind`.
+ */
+async function verifyCheckpoints({ post, url, tip, checkpointList }) {
+  if (checkpointList === null) return { ok: false, state: "error", chain_checked: false };
+  if (checkpointList.length === 0) return { ok: true, state: null, chain_checked: false };
+  let checked = 0;
+  for (const cp of checkpointList) {
+    if (cp.height > tip) continue;
+    const got = normHash(await rpc(post, url, "paranoid_getBlockHeader", [cp.height]));
+    if (got === null) return { ok: false, state: "error", chain_checked: false };
+    if (got !== cp.hash) return { ok: false, state: "wrong_chain", chain_checked: false };
+    checked += 1;
+  }
+  if (checked === 0) return { ok: false, state: "behind", chain_checked: false };
+  return { ok: true, state: null, chain_checked: true };
+}
+
+async function checkNoid({ post, now, noidRpc, checkpoints, checkpoint }) {
   const out = { state: "error", tip: null, chain_checked: false, checked_at: null };
   if (typeof noidRpc !== "string" || !isLoopback(noidRpc)) return out;
+  const checkpointList = resolveCheckpoints(checkpoints, checkpoint);
+  if (checkpointList === null) return out;
   try {
     const tip = num(await rpc(post, noidRpc, "paranoid_blockCount", []));
     if (tip === null) return out;
@@ -232,20 +287,13 @@ async function checkNoid({ post, now, noidRpc, checkpoint }) {
     const header = await rpc(post, noidRpc, "paranoid_getBlockHeader", [tip]);
     const ts = header && typeof header === "object" ? num(header.timestamp) : null;
     if (ts === null) return out;
-    if (checkpoint && Number.isSafeInteger(checkpoint.height) && typeof checkpoint.hash === "string") {
-      if (tip < checkpoint.height) {
-        out.state = "behind";
-        return out;
-      }
-      const h = await rpc(post, noidRpc, "paranoid_getBlockHeader", [checkpoint.height]);
-      const got = h && typeof h === "object" && typeof h.hash === "string" ? h.hash.toLowerCase().replace(/^0x/, "") : null;
-      if (got === null) return out;
-      if (got !== checkpoint.hash.toLowerCase().replace(/^0x/, "")) {
-        out.state = "wrong_chain";
-        return out;
-      }
-      out.chain_checked = true;
+    const cpRes = await verifyCheckpoints({ post, url: noidRpc, tip, checkpointList });
+    if (!cpRes.ok) {
+      out.state = cpRes.state;
+      out.chain_checked = false;
+      return out;
     }
+    out.chain_checked = cpRes.chain_checked;
     out.state = Math.floor(now() / 1000) - ts > NOID_BEHIND_S ? "behind" : "ok";
     return out;
   } catch (e) {
@@ -254,10 +302,8 @@ async function checkNoid({ post, now, noidRpc, checkpoint }) {
   }
 }
 
-const normHash = (h) => (h && typeof h === "object" && typeof h.hash === "string" && /^(?:0x)?[0-9a-fA-F]{64}$/.test(h.hash) ? h.hash.toLowerCase().replace(/^0x/, "") : null);
-
-/** One public node of the remote pair: synced, the pinned checkpoint, a fresh tip. Never throws; no URL in the answer. */
-async function checkRemoteNode({ post, now, url, checkpoint }) {
+/** One public node of the remote pair: synced, the pinned checkpoints, a fresh tip. Never throws; no URL in the answer. */
+async function checkRemoteNode({ post, now, url, checkpointList }) {
   const out = { state: "error", tip: null, hash: null, chain_checked: false };
   try {
     const st = await rpc(post, url, "paranoid_getNodeStatus", []);
@@ -269,17 +315,13 @@ async function checkRemoteNode({ post, now, url, checkpoint }) {
     const ts = header && typeof header === "object" ? num(header.timestamp) : null;
     out.hash = normHash(header);
     if (ts === null || out.hash === null) return out;
-    if (tip < checkpoint.height) {
-      out.state = "behind";
+    const cpRes = await verifyCheckpoints({ post, url, tip, checkpointList });
+    if (!cpRes.ok) {
+      out.state = cpRes.state;
+      out.chain_checked = false;
       return out;
     }
-    const cp = normHash(await rpc(post, url, "paranoid_getBlockHeader", [checkpoint.height]));
-    if (cp === null) return out;
-    if (cp !== checkpoint.hash.toLowerCase().replace(/^0x/, "")) {
-      out.state = "wrong_chain";
-      return out;
-    }
-    out.chain_checked = true;
+    out.chain_checked = cpRes.chain_checked;
     const nowS = Math.floor(now() / 1000);
     if (st.synced !== true || nowS - ts > NOID_BEHIND_S || ts - nowS > NOID_BEHIND_S) {
       out.state = "behind";
@@ -295,19 +337,20 @@ async function checkRemoteNode({ post, now, url, checkpoint }) {
 const REMOTE_RANK = ["ok", "behind", "disagree", "wrong_chain", "error"];
 
 /** The pair check of remote Parano1d mode; see the header. Sends nothing when the setup breaks a rule. */
-async function checkNoidRemote({ post, now, settings, checkpoint }) {
+async function checkNoidRemote({ post, now, settings, checkpoints, checkpoint }) {
   const none = { state: "remote_config", tip: null, chain_checked: false, checked_at: null, mode: "remote", remote: { agreement: "unknown", skew: null, nodes: [{ state: "error" }, { state: "error" }] } };
   const s = settings || {};
   if (s.noid_remote_ack !== true) return none;
   if (NR.pairProblem(s.noid_remote_rpc, s.noid_remote_rpc2)) return none;
-  if (!checkpoint || !Number.isSafeInteger(checkpoint.height) || typeof checkpoint.hash !== "string") return none; // no pinned checkpoint: a remote node's chain cannot be verified
+  const checkpointList = resolveCheckpoints(checkpoints, checkpoint);
+  if (!checkpointList || checkpointList.length === 0) return none; // no pinned checkpoint: a remote node's chain cannot be verified
   // defence in depth: whatever `post` is, it is never handed anything but an https:// address in this mode
   const httpsPost = (url, body, o) => {
     if (!/^https:\/\//i.test(url)) throw Object.assign(new Error("not https"), { kind: "remote" });
     return post(url, body, o);
   };
   const urls = [s.noid_remote_rpc, s.noid_remote_rpc2];
-  const nodes = await Promise.all(urls.map((url) => checkRemoteNode({ post: httpsPost, now, url, checkpoint })));
+  const nodes = await Promise.all(urls.map((url) => checkRemoteNode({ post: httpsPost, now, url, checkpointList })));
   const out = { state: "error", tip: null, chain_checked: nodes.every((n) => n.chain_checked), checked_at: null, mode: "remote", remote: { agreement: "unknown", skew: null, nodes: nodes.map((n) => ({ state: n.state })) } };
   const worst = nodes.map((n) => n.state).reduce((a, b) => (REMOTE_RANK.indexOf(b) > REMOTE_RANK.indexOf(a) ? b : a), "ok");
   if (worst !== "ok") {
@@ -642,7 +685,8 @@ async function checkSolana({ post, now, settings, solanaActive = null, useMainne
  * @param {() => object} o.settings         the program settings (or { settings })
  * @param {() => string[]} [o.profiles]     the profiles whose Ethereum endpoints to check (default: sepolia and production, Ethereum mainnet)
  * @param {number} [o.intervalMs]
- * @param {{height:number, hash:string}|null} [o.checkpoint]
+ * @param {Array<{height:number, hash:string}>|null} [o.checkpoints]  pinned Parano1d checkpoints (default: `CHECKPOINTS`)
+ * @param {{height:number, hash:string}|null} [o.checkpoint]          legacy single checkpoint fallback when `checkpoints` is omitted
  * @param {() => boolean} [o.mainnetWanted]  true while a run of the runs folder is a production run (default: always true, as before L4); the page's own ask is `wantMainnet()`
  * @param {boolean} [o.autoStart]           default true; the self-test turns it off and calls checkOnce()
  */
@@ -652,7 +696,8 @@ function createNodeCheck({
   settings,
   profiles = () => ["sepolia", ...MAINNET_PROFILES],
   intervalMs = 15000,
-  checkpoint = CHECKPOINT,
+  checkpoints,
+  checkpoint,
   mainnetWanted = () => true,
   solDir = null,
   solanaWanted = null,
@@ -753,7 +798,7 @@ function createNodeCheck({
     const genBefore = generation;
     const fpBefore = noidFingerprint(s);
     const [noid, eth, solana] = await Promise.all([
-      remoteMode ? checkNoidRemote({ post, now, settings: s, checkpoint }) : checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoint }),
+      remoteMode ? checkNoidRemote({ post, now, settings: s, checkpoints, checkpoint }) : checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoints, checkpoint }),
       checkEth({ post, now, settings: s, profiles: wantedProfiles }),
       checkSolana({ post, now, settings: s, solanaActive, useMainnet }),
     ]);
@@ -937,6 +982,7 @@ module.exports = {
   MAINNET_PROFILES,
   LEGACY_GAS_PROFILES,
   CHECKPOINT,
+  CHECKPOINTS,
   CHAIN_IDS,
   NOID_BEHIND_S,
   NOID_SKEW_MAX,

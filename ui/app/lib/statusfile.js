@@ -153,6 +153,7 @@ function parseBlock(lines) {
     notes: [],
     applied: null,
     phase: null,
+    i5: null,
     raw_lines: lines.length,
   };
   for (const line of lines.slice(1)) {
@@ -169,7 +170,10 @@ function parseBlock(lines) {
         view.action = v.action || null;
         view.reason = v.reason || null;
         view.action_details = v;
+        if (v.i5 !== undefined && view.i5 === null) view.i5 = v.i5;
       } else (view.other = view.other || []).push(t); // an ACTION that is not an object is not an action
+    } else if (t.startsWith("i5:")) {
+      view.i5 = pyLiteral(t.slice(3));
     } else if (t.startsWith("notes:")) {
       const v = pyLiteral(t.slice(6));
       view.notes = Array.isArray(v) ? v : [];

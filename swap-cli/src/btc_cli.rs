@@ -1429,6 +1429,13 @@ fn cmd_tick(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<
         other => serde_json::to_value(other).map_err(|e| e.to_string())?,
     };
 
+    let i5_load = file.public.check_i5_load_warning();
+    let mut notes = decision.notes;
+    if let Ok(Some(ref warning)) = i5_load {
+        notes.push(warning.clone());
+    }
+    let i5_json = params::i5_load_status_json(&i5_load);
+
     print_json(&json!({
         "now": now,
         "role": file.role.to_string(),
@@ -1445,7 +1452,8 @@ fn cmd_tick(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<
         "btc_confirmations": btc.conservative_confirmations(),
         "pending_intent": file.pending_intent,
         "written": write,
-        "notes": decision.notes,
+        "notes": notes,
+        "i5": i5_json,
     }))
 }
 
@@ -1577,6 +1585,11 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
         if let RotationGuard::WaitForBoundary { blocks } = gates.rotation_guard(call_height) {
             return Err(format!(
                 "T6 epoch rotation guard: {blocks} block(s) until Parano1d anchor rotates at child height {call_height}; wait for rotation or pass --ignore-rotation-guard"
+            ));
+        }
+        if let RotationGuard::WaitForBoundary { blocks } = gates.auth_boundary_guard(call_height) {
+            return Err(format!(
+                "H-guard: {blocks} block(s) until Parano1d owner-authorization version boundary at child height {call_height}; wait for activation or pass --ignore-rotation-guard"
             ));
         }
     }

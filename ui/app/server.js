@@ -266,6 +266,7 @@ class MockSources {
       s.status_file = m.status_text ? `mock:${s.id}` : null;
       if (m.fund_txid) s.fund_txid = m.fund_txid;
       if (m.close_txid) s.close_txid = m.close_txid;
+      if (m.i5 !== undefined) s.i5 = m.i5;
     }
   }
   elapsed() {
@@ -344,6 +345,7 @@ async function collectSwap(sources, cfg) {
       noid: { ok: false, stale: true, reason: "not polled: terms unavailable" },
       eth: { ok: false, stale: true, reason: "not polled: terms unavailable" },
       engine: { connected: false, reason: "not read: terms unavailable" },
+      i5: { state: "unknown", ok: null, detail: null, boundary: null, source: null },
       timers: {},
       steps: [],
       checks: [],
@@ -1584,6 +1586,12 @@ function createProgramHandoverCallbacks({
   }
 
   async function signMakerMessage(purpose, ctx = {}, textArg = undefined) {
+    if (purpose === "addresses" && program) {
+      const notice = newSwapNotice.read(program);
+      if (notice.unsafe) {
+        throw Object.assign(new Error(notice.why || "New swaps are paused in this version by a signed security notice."), { status: 409, code: "NEW_SWAP_PAUSED" });
+      }
+    }
     const text = typeof textArg === "string" ? textArg : typeof ctx.text === "string" ? ctx.text : null;
     if (typeof text !== "string" || !text) throw new Error("Signing text is required");
     const chainFamily = resolveChainFamily(ctx.chainFamily || ctx.chain_family || (text.startsWith("no1d-swap-sol-v1 ") ? "sol" : "evm"));
@@ -6349,6 +6357,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             return send(res, out.status, out.body);
           }
           if (orderbookRoutes && ORDERBOOK_POST_PATHS.has(p)) {
+            if (p === "/api/orderbook/post") {
+              const notice = newSwapNotice.read(program);
+              if (notice.unsafe) return send(res, 409, { ok: false, error: notice.why, code: "NEW_SWAP_PAUSED" });
+            }
             const out = await orderbookRoutes.handlePost(p, body);
             return send(res, out.status, out.body);
           }
@@ -6380,8 +6392,23 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           if (!swap) return;
           if (p === "/api/helper") return send(res, 403, { error: "the read-only helper runner is replaced by the actions (POST /api/action): one runner, one busy flag, one audit log" });
           if (!swap.runner) return send(res, 409, { error: swap.refused || "this folder is not open" });
+          if (p === "/api/board" && (body.op === "post" || body.op === "take")) {
+            const notice = newSwapNotice.read(program);
+            if (notice.unsafe) return send(res, 409, { error: notice.why });
+          }
           let startMeta;
           if (p === "/api/action" && body.id === "join") {
+            let hasBobSwap = false;
+            try {
+              fs.lstatSync(path.join(swap.dir, "bob", "bob.swap.json"));
+              hasBobSwap = true;
+            } catch {
+              hasBobSwap = false;
+            }
+            if (!hasBobSwap) {
+              const notice = newSwapNotice.read(program);
+              if (notice.unsafe) return send(res, 409, { error: notice.why });
+            }
             let file = null;
             try {
               file = typeof program.chooseBundleFile === "function" ? await program.chooseBundleFile(swap.id) : null;

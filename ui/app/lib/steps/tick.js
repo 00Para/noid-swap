@@ -90,6 +90,7 @@ function summaryLines(text) {
   for (const note of notes) if (typeof note === "string" && note.startsWith("ALERT:")) L.push(note);
   for (const note of notes) if (typeof note === "string" && note.startsWith("ALARM: the NOID claim is still pending")) L.push(note);
   L.push(p("intent:", pyDumps(v.intent).slice(0, 300)));
+  if (v.i5 !== undefined && v.i5 !== null) L.push(p("i5:", pyDumps(v.i5).slice(0, 600)));
   // an observe-only tick (the program's read loop) wrote facts and decided nothing: not "applied: True" (scripts/live/tick.sh never passes --observe-only, so its wording is unchanged)
   L.push(p("applied:", v.observe_only === true ? "observe-only" : v.events_applied_to_file, "phase_after:", v.phase_after));
   return L;

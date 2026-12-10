@@ -17,8 +17,9 @@ use sol_htlc::constants::{
 };
 
 use crate::params::{
-    blocks_until_rotation, I1Report, RotationGuard, B_EPOCH, B_FINAL, NOID_FINALITY_DEPTH,
-    TAU_FAST_S, TRIAL_START_HEIGHT, V2_1_ACTIVATION_HEIGHT,
+    auth_boundary_guard_with_blocks, blocks_until_rotation, I1Report, RotationGuard,
+    AUTH_BOUNDARIES, B_EPOCH, B_FINAL, NOID_FINALITY_DEPTH, TAU_FAST_S, TRIAL_START_HEIGHT,
+    V2_1_ACTIVATION_HEIGHT,
 };
 
 // ------------------------------------------------------------------ Pinned Solana constants
@@ -568,6 +569,18 @@ impl SolGates {
         }
     }
 
+    /// H-guard against an explicit boundary list: avoid proving in the last `rotation_guard_blocks`
+    /// blocks before an owner-authorization version boundary.
+    pub fn auth_boundary_guard_in(&self, child_height: u64, boundaries: &[u64]) -> RotationGuard {
+        auth_boundary_guard_with_blocks(child_height, self.rotation_guard_blocks(), boundaries)
+    }
+
+    /// H-guard against [`AUTH_BOUNDARIES`]: avoid proving in the last `rotation_guard_blocks`
+    /// blocks before an owner-authorization version boundary.
+    pub fn auth_boundary_guard(&self, child_height: u64) -> RotationGuard {
+        self.auth_boundary_guard_in(child_height, AUTH_BOUNDARIES)
+    }
+
     /// Checked right-hand side of `(I1)` for a Solana reveal window `w_a_s` (`MEDIUM-7`):
     /// `ceil((w_a_s + delta_detect_s + two_p_auth_s) / tau_fast_s) + B_post`.
     pub fn checked_rhs_i1(&self, w_a_s: u64) -> Result<u64, SolGateError> {
@@ -669,22 +682,101 @@ impl SolGates {
         min_sol_time >= timelock
     }
 
-    /// `(I5)` Parano1d owner-authorization version boundary check across `[H_create, D + B_post]`.
-    pub fn check_i5(&self, h_create: u64, deadline: u64) -> Result<(), SolGateError> {
+    /// `(I5)` creation gate against an explicit boundary list across `[H_create, D + B_post]`.
+    pub fn check_i5_create_with_boundaries(
+        &self,
+        h_create: u64,
+        deadline: u64,
+        boundaries: &[u64],
+    ) -> Result<(), SolGateError> {
         let end = deadline.checked_add(self.b_post()).ok_or(SolGateError::Overflow)?;
-        let boundary = V2_1_ACTIVATION_HEIGHT;
-        if h_create <= boundary && boundary <= end {
-            return Err(SolGateError::VersionBoundaryInWindow {
-                h_create,
-                deadline,
-                window_end: end,
-                boundary,
-            });
+        for &boundary in boundaries {
+            if h_create <= boundary && boundary <= end {
+                return Err(SolGateError::VersionBoundaryInWindow {
+                    h_create,
+                    deadline,
+                    window_end: end,
+                    boundary,
+                });
+            }
         }
         if h_create < TRIAL_START_HEIGHT {
             return Err(SolGateError::BeforeTrialStart { h_create, start: TRIAL_START_HEIGHT });
         }
         Ok(())
+    }
+
+    /// Backwards-compatible alias for [`Self::check_i5_create_with_boundaries`].
+    pub fn check_i5_with_boundaries(
+        &self,
+        h_create: u64,
+        deadline: u64,
+        boundaries: &[u64],
+    ) -> Result<(), SolGateError> {
+        self.check_i5_create_with_boundaries(h_create, deadline, boundaries)
+    }
+
+    /// `(I5)` creation gate against [`AUTH_BOUNDARIES`].
+    pub fn check_i5_create(&self, h_create: u64, deadline: u64) -> Result<(), SolGateError> {
+        self.check_i5_create_with_boundaries(h_create, deadline, AUTH_BOUNDARIES)
+    }
+
+    /// `(I5)` Parano1d owner-authorization version boundary check across `[H_create, D + B_post]`.
+    /// Delegates to [`Self::check_i5_create`].
+    pub fn check_i5(&self, h_create: u64, deadline: u64) -> Result<(), SolGateError> {
+        self.check_i5_create(h_create, deadline)
+    }
+
+    /// `(I5)` load gate against an explicit boundary list (prevents Trap R2):
+    /// hard-refuses `h_create < TRIAL_START_HEIGHT` and boundaries `<= V2_1_ACTIVATION_HEIGHT`,
+    /// while returning `Ok(Some(warning))` for any future boundary `b > V2_1_ACTIVATION_HEIGHT`.
+    pub fn check_i5_load_with_boundaries(
+        &self,
+        h_create: u64,
+        deadline: u64,
+        boundaries: &[u64],
+    ) -> Result<Option<String>, SolGateError> {
+        let end = deadline.checked_add(self.b_post()).ok_or(SolGateError::Overflow)?;
+        let mut crossed_future: Vec<u64> = Vec::new();
+        for &boundary in boundaries {
+            if h_create <= boundary && boundary <= end {
+                if boundary <= V2_1_ACTIVATION_HEIGHT {
+                    return Err(SolGateError::VersionBoundaryInWindow {
+                        h_create,
+                        deadline,
+                        window_end: end,
+                        boundary,
+                    });
+                }
+                crossed_future.push(boundary);
+            }
+        }
+        if h_create < TRIAL_START_HEIGHT {
+            return Err(SolGateError::BeforeTrialStart { h_create, start: TRIAL_START_HEIGHT });
+        }
+        if crossed_future.is_empty() {
+            Ok(None)
+        } else {
+            crossed_future.sort_unstable();
+            crossed_future.dedup();
+            let list = crossed_future
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(Some(format!(
+                "(I5 load warning) SOL swap window [{h_create}, {end}] (D={deadline}) spans future owner-authorization version boundary {list}; keeping swap loadable for claim/refund"
+            )))
+        }
+    }
+
+    /// `(I5)` load gate against [`AUTH_BOUNDARIES`].
+    pub fn check_i5_load(
+        &self,
+        h_create: u64,
+        deadline: u64,
+    ) -> Result<Option<String>, SolGateError> {
+        self.check_i5_load_with_boundaries(h_create, deadline, AUTH_BOUNDARIES)
     }
 
     /// Verify NOID amount is strictly positive and within profile cap.

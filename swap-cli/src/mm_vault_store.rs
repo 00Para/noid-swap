@@ -181,9 +181,21 @@ impl PendingVaultSend {
     ///   inside the successor opening's root address.
     /// - `FundHtlc` inside the current period (`call_height < state.accounting.next_boundary_height`):
     ///   `min(anchor_height + B_EPOCH, next_boundary_height - 1, recover_at - 1)`.
+    /// - In all cases, if `next_auth_boundary(call_height)` is `Some(b)`, clamped to `b - 1`
+    ///   because a proof built at `call_height` is invalid from height `b` onward.
     pub fn effective_last_valid_height(&self, state: &MmVaultState) -> u64 {
+        self.effective_last_valid_height_with_boundaries(state, crate::params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::effective_last_valid_height`] accepting an explicit
+    /// owner-authorization boundary list.
+    pub fn effective_last_valid_height_with_boundaries(
+        &self,
+        state: &MmVaultState,
+        boundaries: &[u64],
+    ) -> u64 {
         let epoch_end = self.anchor_height.saturating_add(B_EPOCH);
-        match self.kind {
+        let raw = match self.kind {
             VaultTxKind::Recover => epoch_end,
             VaultTxKind::FundHtlc => {
                 if self.call_height >= state.accounting.next_boundary_height {
@@ -194,12 +206,27 @@ impl PendingVaultSend {
                         .min(state.params.recover_at.saturating_sub(1))
                 }
             }
+        };
+        match crate::params::next_auth_boundary_in(self.call_height, boundaries) {
+            Some(b) => raw.min(b.saturating_sub(1)),
+            None => raw,
         }
     }
 
     /// Tip height from which any possible effect of this transaction is final (`effective_last_valid_height + 18`).
     pub fn effective_final_after_tip(&self, state: &MmVaultState) -> u64 {
         self.effective_last_valid_height(state)
+            .saturating_add(NOID_FINALITY_DEPTH)
+    }
+
+    /// Testable variant of [`Self::effective_final_after_tip`] accepting an explicit
+    /// owner-authorization boundary list.
+    pub fn effective_final_after_tip_with_boundaries(
+        &self,
+        state: &MmVaultState,
+        boundaries: &[u64],
+    ) -> u64 {
+        self.effective_last_valid_height_with_boundaries(state, boundaries)
             .saturating_add(NOID_FINALITY_DEPTH)
     }
 

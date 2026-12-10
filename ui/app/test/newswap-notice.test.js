@@ -168,3 +168,174 @@ test("GET /api/run carries the notice for the card; a note that fails the rules 
     await env.cleanup();
   }
 });
+
+test("V5 Phase A audit: every new-swap/offer/board/handover/SOL/BTC creation entry point refuses when unsafeForNewSwaps is true, while cancel/withdraw/existing-swap stay allowed", async () => {
+  const { createProgramHandoverCallbacks } = require("../server");
+  const programsettings = require("../lib/programsettings");
+  const { FakeNetwork } = require("./board-fake-relay");
+  const { CONTRACT } = require("./steps-fixtures/settings");
+  const env = makeEnv();
+  try {
+    const bob = env.addSwap({ role: "bob" });
+    const relays = ["wss://r1.relays.net", "wss://r2.relays.org"];
+    const net = new FakeNetwork();
+    for (const u of relays) net.add(u);
+    env.setProgramSettings({
+      ...programsettings.defaults(),
+      noid_payout: NOID_PAYOUT,
+      eth_payout: ETH_PAYOUT,
+      bob_noid: BOB_NOID,
+      board: { ...programsettings.defaults().board, relays, pinned_htlc: { 11155111: CONTRACT } },
+    });
+    env.vaultState.invite = "11".repeat(32);
+
+    let chooseCalls = 0;
+    env.program.chooseBundleFile = async () => {
+      chooseCalls += 1;
+      return "/tmp/fake.bundle.json";
+    };
+
+    const { api } = await env.start({
+      boardDeps: { WebSocket: net.WebSocket, fetchInfo: net.fetchInfo, readTip: async () => 1000 },
+    });
+
+    // Open a board slot BEFORE the pause arrives
+    const slotRes = await api("POST", "/api/board/slot", { role: "alice" });
+    assert.equal(slotRes.status, 200);
+    const slotId = slotRes.body.swap;
+
+    // Now activate the signed security pause notice!
+    flag(env);
+
+    // 1. Existing board slot: post & take MUST be refused (409), cancel MUST stay allowed (200)
+    const boardPost = await api("POST", "/api/board", { swap: slotId, op: "post", noid_micro: "1000000", wei: "1000000000000000" });
+    assert.equal(boardPost.status, 409);
+    assert.equal(boardPost.body.error, N.REASON);
+
+    const boardTake = await api("POST", "/api/board", { swap: slotId, op: "take", offer_id: "aa".repeat(32) });
+    assert.equal(boardTake.status, 409);
+    assert.equal(boardTake.body.error, N.REASON);
+
+    const boardCancel = await api("POST", "/api/board", { swap: slotId, op: "cancel" });
+    assert.notEqual(boardCancel.body.error, N.REASON, "board cancel must never be blocked by newSwapNotice");
+
+    // 2. EVM invitation/code + offerpost preview/post/republish + /api/swaps/:id/offer/post all refused (409)
+    for (const [p, body] of [
+      ["/api/invitation/code", { swap: bob.id }],
+      ["/api/offerpost/preview", { swap: bob.id }],
+      ["/api/offerpost/post", { swap: bob.id, digest: "0".repeat(64) }],
+      [`/api/swaps/${bob.id}/offer/post`, { digest: "0".repeat(64) }],
+      ["/api/offerpost/status", { swap: bob.id, status: "open" }],
+    ]) {
+      const r = await api("POST", p, body);
+      assert.equal(r.status, 409, `${p} must refuse with 409 when unsafeForNewSwaps is true`);
+      assert.equal(r.body.error, N.REASON, `${p} error text`);
+    }
+
+    // 3. Orderbook post refused (409), while status withdrawal is never blocked by the notice
+    const obPost = await api("POST", "/api/orderbook/post", {
+      side: "sell_noid",
+      chain: "eth",
+      network: "sepolia",
+      asset: "ETH",
+      noid_amount: "10",
+      quote_amount: "0.01",
+      confirm: "0".repeat(64),
+    });
+    assert.equal(obPost.status, 409);
+    assert.equal(obPost.body.error, N.REASON);
+
+    const obWithdraw = await api("POST", "/api/orderbook/status", { status: "withdrawn" });
+    assert.notEqual(obWithdraw.body.error, N.REASON, "orderbook withdrawal must not be blocked by newSwapNotice");
+
+    // 4. Orderbook handover take refused (403 NEW_SWAP_PAUSED), cancel is never blocked by the notice
+    const hoTake = await api("POST", "/api/orderbook/handover/take", {
+      offer_id: "bb".repeat(32),
+      invite: "no1dinv1:placeholder-invite-code",
+      chain: "eth",
+      handover_pub: "cc".repeat(32),
+      handover_v: 1,
+    });
+    assert.equal(hoTake.status, 403);
+    assert.equal(hoTake.body.code, "NEW_SWAP_PAUSED");
+
+    const hoCancel = await api("POST", "/api/orderbook/handover/cancel", { offer_id: "bb".repeat(32) });
+    assert.equal(hoCancel.status, 404, "cancel reaches normal handler, never blocked by notice");
+
+    // 5. Maker incoming handover callback signAddresses refuses when paused
+    const cbs = createProgramHandoverCallbacks({ program: env.program, swapSet: null });
+    await assert.rejects(
+      () => cbs.signAddresses({ chainFamily: "evm" }, "no1d-swap-evm-v1\n" + "a".repeat(64) + "\n" + "b".repeat(64)),
+      (err) => err && err.code === "NEW_SWAP_PAUSED" && err.message === N.REASON,
+    );
+
+    // 6. Solana new offer / encode / swap create refused (409)
+    const solPrep = await api("POST", "/api/sol/offer/prepare", { asset: "SOL", noid_amount: "10", amount: "0.1", bob_noid: BOB_NOID });
+    assert.equal(solPrep.status, 409);
+    assert.equal(solPrep.body.error, N.REASON);
+
+    const solEnc = await api("POST", "/api/sol/invitation/encode", {
+      profile: "sol-devnet",
+      asset: "SOL",
+      noid_amount: "10",
+      sol_amount: "0.1",
+      bob_noid: BOB_NOID,
+      bob_sol: "11111111111111111111111111111111",
+    });
+    assert.equal(solEnc.status, 409);
+    assert.equal(solEnc.body.error, N.REASON);
+
+    const solCreate = await api("POST", "/api/sol/swaps/create", {
+      id: "paused-sol",
+      role: "alice",
+      profile: "sol-devnet",
+      asset: "sol",
+      alice_receiver: "11111111111111111111111111111111",
+      bob_sender: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      alice_noid: NOID_PAYOUT,
+      bob_noid: BOB_NOID,
+      noid_amount: "1",
+      sol_amount: "0.1",
+    });
+    assert.equal(solCreate.status, 409);
+    assert.equal(solCreate.body.error, N.REASON);
+
+    // 7. Bitcoin encode / keygen / swap create refused (409)
+    const btcEnc = await api("POST", "/api/btc/invitation/encode", {
+      profile: "btc-signet",
+      noid_amount: "10",
+      btc_amount: "0.001",
+      bob_noid: BOB_NOID,
+      bob_btc_pubkey: "02" + "11".repeat(32),
+    });
+    assert.equal(btcEnc.status, 409);
+    assert.equal(btcEnc.body.error, N.REASON);
+
+    const btcKeygen = await api("POST", "/api/btc/keygen", { profile: "btc-signet", name: "paused-key" });
+    assert.equal(btcKeygen.status, 409);
+    assert.equal(btcKeygen.body.error, N.REASON);
+
+    const btcCreate = await api("POST", "/api/btc/swaps/create", {
+      id: "paused-btc",
+      role: "alice",
+      profile: "btc-signet",
+      alice_btc_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      bob_btc_pubkey: "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      alice_noid: NOID_PAYOUT,
+      bob_noid: BOB_NOID,
+      noid_amount: "1",
+      btc_amount: "0.001",
+      locktime: 200000,
+    });
+    assert.equal(btcCreate.status, 409);
+    assert.equal(btcCreate.body.error, N.REASON);
+
+    // 8. POST /api/action { id: "join" } before bob.swap.json exists refuses early without popping OS bundle dialog
+    const joinRes = await api("POST", "/api/action", { swap: bob.id, id: "join" });
+    assert.equal(joinRes.status, 409);
+    assert.equal(joinRes.body.error, N.REASON);
+    assert.equal(chooseCalls, 0, "paused join must refuse before invoking chooseBundleFile");
+  } finally {
+    await env.cleanup();
+  }
+});

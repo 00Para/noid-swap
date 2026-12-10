@@ -1452,7 +1452,7 @@ fn decide_bob(
                     learned_secret: Some(secret),
                 };
             }
-            // MEDIUM-8: T6 epoch-rotation guard when deadline - tip leaves room (`OnTarget`) to wait across boundary.
+            // MEDIUM-8: T6 epoch-rotation guard & H-guard when deadline - tip leaves room (`OnTarget`) to wait across boundary.
             if params::classify_claim_height(next_call_h, file.public.deadline_height)
                 == ClaimHeight::OnTarget
             {
@@ -1460,6 +1460,21 @@ fn decide_bob(
                 {
                     let reason = format!(
                         "Parano1d epoch anchor rotates in {blocks} block(s); waiting across rotation boundary before proving NOID claim (T6)"
+                    );
+                    warnings.push(reason.clone());
+                    return SolDecision {
+                        action: SolAction::Wait { reason },
+                        next_phase: SolPhase::SolClaimed,
+                        blockers,
+                        warnings,
+                        learned_secret: Some(secret),
+                    };
+                }
+                if let RotationGuard::WaitForBoundary { blocks } =
+                    gates.auth_boundary_guard(next_call_h)
+                {
+                    let reason = format!(
+                        "Parano1d owner-authorization version boundary activates in {blocks} block(s); waiting across version boundary before proving NOID claim (H-guard)"
                     );
                     warnings.push(reason.clone());
                     return SolDecision {

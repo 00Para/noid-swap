@@ -11,7 +11,7 @@
  * Validation is `ui/app/lib/noidremote.js` (`pairProblem`): exactly two https:// addresses, no userinfo, no fragment, no IP literal, no
  * machine-local or LAN name, two different host names. A bad command line sends NOTHING (exit 2).
  *
- * Checks (the thresholds are the ones of `desktop/lib/nodecheck.js`, imported, not copied: CHECKPOINT, NOID_BEHIND_S, NOID_SKEW_MAX):
+ * Checks (the thresholds are the ones of `desktop/lib/nodecheck.js`, imported, not copied: CHECKPOINTS, NOID_BEHIND_S, NOID_SKEW_MAX):
  *   per node  synced       paranoid_getNodeStatus says `synced: true`
  *             tip          the tip height and its header (hash, timestamp) are readable
  *             checkpoint   the tip is at or after the pinned checkpoint height AND the block at that height has the pinned hash
@@ -165,7 +165,7 @@ async function row(check, body) {
 const noTip = (check) => ({ check, value: "not evaluated: no tip", ok: false });
 
 /** One node: the four per-node checks. Never throws, never carries the address. */
-async function inspectNode({ post, now, url, timeoutMs, checkpoint }) {
+async function inspectNode({ post, now, url, timeoutMs, checkpoints }) {
   const out = { rows: [], tip: null, hash: null };
   const call = (method, params) => rpc(post, url, method, params, timeoutMs);
 
@@ -200,11 +200,24 @@ async function inspectNode({ post, now, url, timeoutMs, checkpoint }) {
 
   out.rows.push(
     await row("checkpoint", async () => {
-      if (out.tip < checkpoint.height) return { ok: false, value: `tip ${out.tip} is before checkpoint ${checkpoint.height}` };
-      const cp = normHash(await call("paranoid_getBlockHeader", [checkpoint.height]));
-      if (cp === null) throw failure("malformed response");
-      if (cp !== strip0x(checkpoint.hash)) return { ok: false, value: `block ${checkpoint.height} differs from the pinned hash (wrong chain)` };
-      return { ok: true, value: `block ${checkpoint.height} matches the pinned hash` };
+      const list = Array.isArray(checkpoints) ? checkpoints : [];
+      if (list.length === 0) return { ok: false, value: "no pinned checkpoints configured" };
+      const checked = [];
+      for (const cp of list) {
+        if (cp.height > out.tip) continue;
+        const got = normHash(await call("paranoid_getBlockHeader", [cp.height]));
+        if (got === null) throw failure("malformed response");
+        if (got !== strip0x(cp.hash)) return { ok: false, value: `block ${cp.height} differs from the pinned hash (wrong chain)` };
+        checked.push(cp.height);
+      }
+      if (checked.length === 0) {
+        const earliest = Math.min(...list.map((cp) => cp.height));
+        return { ok: false, value: `tip ${out.tip} is before checkpoint ${earliest}` };
+      }
+      return {
+        ok: true,
+        value: checked.length === 1 ? `block ${checked[0]} matches the pinned hash` : `blocks ${checked.join(", ")} match the pinned hashes`,
+      };
     })
   );
 
@@ -293,13 +306,13 @@ async function main(argv, deps = {}) {
   }
 
   const { urls, timeoutMs } = args;
-  const checkpoint = NC.CHECKPOINT;
+  const checkpoints = Array.isArray(deps.checkpoints) ? deps.checkpoints : NC.CHECKPOINTS;
   const hosts = urls.map((u) => NR.hostKey(u));
   const label = (i) => `${i + 1} ${hosts[i]}`;
 
   let rows;
   try {
-    const nodes = await Promise.all(urls.map((url) => inspectNode({ post, now, url, timeoutMs, checkpoint })));
+    const nodes = await Promise.all(urls.map((url) => inspectNode({ post, now, url, timeoutMs, checkpoints })));
     const pair = await inspectPair({ post, urls, nodes, timeoutMs });
     rows = [];
     for (const check of ["synced", "tip", "checkpoint", "freshness"]) {
@@ -315,10 +328,11 @@ async function main(argv, deps = {}) {
   }
 
   const pass = rows.every((r) => r.ok);
+  const cpSummary = checkpoints.map((cp) => `block ${cp.height}, hash ${strip0x(cp.hash).slice(0, 12)}...`).join("; ");
   out(
     [
       "Remote Parano1d smoke check (read-only; addresses are never printed)",
-      `checkpoint: block ${checkpoint.height}, hash ${strip0x(checkpoint.hash).slice(0, 12)}... (pinned in desktop/lib/nodecheck.js)`,
+      `checkpoint: ${cpSummary} (pinned in desktop/lib/nodecheck.js)`,
       "",
     ].join("\n") + "\n"
   );

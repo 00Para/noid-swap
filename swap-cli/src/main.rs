@@ -1148,6 +1148,12 @@ fn tick(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
             swap_terms_eth["token"] = serde_json::json!(format!("0x{}", hex::encode(tok)));
         }
     }
+    let i5_load = file.public.check_i5_load_warning();
+    let mut notes = decision.notes;
+    if let Ok(Some(ref warning)) = i5_load {
+        notes.push(warning.clone());
+    }
+    let i5_json = swap_cli::params::i5_load_status_json(&i5_load);
     let v = serde_json::json!({
         "now": now,
         "sources": obs.sources,
@@ -1156,7 +1162,8 @@ fn tick(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
         "events": decision.events,
         "closed_by": closed_json,
         "action": action_json,
-        "notes": decision.notes,
+        "notes": notes,
+        "i5": i5_json,
         // The screen as data (Bob, before his lock): never an address. `null` when the screen is not asked in this phase.
         "producer_screen": if swap_cli::engine::producer_scan_wanted(&file) {
             serde_json::to_value(swap_cli::producer_gate::report(file.public.params.profile.gates(), noid, now)).unwrap_or(serde_json::Value::Null)
@@ -4659,12 +4666,20 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
         sources_json["sol_second"] = serde_json::json!(s);
     }
 
+    let i5_load = file.public.check_i5_load_warning();
+    let mut warnings = decision.warnings;
+    if let Ok(Some(ref warning)) = i5_load {
+        warnings.push(warning.clone());
+    }
+    let i5_json = swap_cli::params::i5_load_status_json(&i5_load);
+
     print_json(&serde_json::json!({
         "role": file.role.to_string(),
         "action": action_json,
         "next_phase": decision.next_phase.as_str(),
         "blockers": decision.blockers,
-        "warnings": decision.warnings,
+        "warnings": warnings,
+        "i5": i5_json,
         "secret_learned": decision.learned_secret.is_some(),
         "written": write,
         "noid_tip": noid_obs.tip,
@@ -5394,6 +5409,25 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                     ));
                 }
             }
+            if let params::RotationGuard::WaitForBoundary { blocks } =
+                gates.auth_boundary_guard(call_height)
+            {
+                if !ignore_rotation_guard && height_class == params::ClaimHeight::OnTarget {
+                    return Err(format!(
+                        "H-guard: Parano1d owner-authorization version boundary activates in {blocks} block(s) (guard = {} blocks); wait across the version boundary before proving, or pass --ignore-rotation-guard",
+                        gates.rotation_guard_blocks()
+                    ));
+                }
+                if height_class != params::ClaimHeight::OnTarget {
+                    warnings.push(format!(
+                        "deadline imminent ({height_class:?}): bypassing H-guard ({blocks} block(s) until owner-authorization version boundary)"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "--ignore-rotation-guard: proving with {blocks} block(s) until owner-authorization version boundary"
+                    ));
+                }
+            }
             if height_class == params::ClaimHeight::LateButValid {
                 warnings.push(format!(
                     "late claim: call_height {call_height} is within {} blocks of deadline_height {} (LateButValid)",
@@ -5543,6 +5577,19 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 }
                 warnings.push(format!(
                     "--ignore-rotation-guard: proving refund with {blocks} block(s) until epoch anchor rotation"
+                ));
+            }
+            if let params::RotationGuard::WaitForBoundary { blocks } =
+                gates.auth_boundary_guard(call_height)
+            {
+                if !ignore_rotation_guard {
+                    return Err(format!(
+                        "H-guard: Parano1d owner-authorization version boundary activates in {blocks} block(s) (guard = {} blocks); wait across the version boundary before proving, or pass --ignore-rotation-guard",
+                        gates.rotation_guard_blocks()
+                    ));
+                }
+                warnings.push(format!(
+                    "--ignore-rotation-guard: proving refund with {blocks} block(s) until owner-authorization version boundary"
                 ));
             }
 

@@ -3499,9 +3499,16 @@ fn bob_claim_action(file: &SwapFile, preimage: &[u8; 32], noid: &NoidObservation
             RotationGuard::WaitForBoundary { blocks } => Action::Wait {
                 reason: format!("epoch anchor rotates in {blocks} block(s); proving after the boundary (T6)"),
             },
-            RotationGuard::ProveNow => {
-                Action::ClaimNoid { call_height: h, fee_micronoid: close_fee_for(params_.contract_version, noid, params_.max_fee_micronoid), preimage: *preimage }
-            }
+            RotationGuard::ProveNow => match g.auth_boundary_guard(h) {
+                RotationGuard::WaitForBoundary { blocks } => Action::Wait {
+                    reason: format!(
+                        "owner-authorization version boundary activates in {blocks} block(s); proving after the boundary (H-guard)"
+                    ),
+                },
+                RotationGuard::ProveNow => {
+                    Action::ClaimNoid { call_height: h, fee_micronoid: close_fee_for(params_.contract_version, noid, params_.max_fee_micronoid), preimage: *preimage }
+                }
+            },
         },
     }
 }

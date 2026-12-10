@@ -17,8 +17,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::params::{
-    self, blocks_until_rotation, RotationGuard, B_EPOCH, B_FINAL, NOID_FINALITY_DEPTH, TAU_FAST_S,
-    TAU_NOM_S, TRIAL_START_HEIGHT, V2_1_ACTIVATION_HEIGHT,
+    self, auth_boundary_guard_with_blocks, blocks_until_rotation, RotationGuard, AUTH_BOUNDARIES,
+    B_EPOCH, B_FINAL, NOID_FINALITY_DEPTH, TAU_FAST_S, TAU_NOM_S, TRIAL_START_HEIGHT,
+    V2_1_ACTIVATION_HEIGHT,
 };
 
 /// Mainnet activation flag (v0.6.0: `true`, matching `btc/src/network.js` and `ui/app/lib/btc-invitation.js`).
@@ -548,18 +549,24 @@ impl BtcGates {
         Ok(())
     }
 
-    /// `(I5)` No scheduled owner-authorization version boundary in `[h_create, d + b_post]`,
-    /// and `h_create >= TRIAL_START_HEIGHT` (`activation + 18`).
-    pub fn check_i5(&self, h_create: u64, d: u64) -> Result<(), BtcGateError> {
+    /// `(I5)` creation gate against an explicit boundary list: no scheduled owner-authorization
+    /// version boundary in `[h_create, d + b_post]`, and `h_create >= TRIAL_START_HEIGHT`.
+    pub fn check_i5_create_with_boundaries(
+        &self,
+        h_create: u64,
+        d: u64,
+        boundaries: &[u64],
+    ) -> Result<(), BtcGateError> {
         let end = d.checked_add(self.b_post()).ok_or(BtcGateError::Overflow)?;
-        let boundary = V2_1_ACTIVATION_HEIGHT;
-        if h_create <= boundary && boundary <= end {
-            return Err(BtcGateError::VersionBoundaryInWindow {
-                h_create,
-                d,
-                window_end: end,
-                boundary,
-            });
+        for &boundary in boundaries {
+            if h_create <= boundary && boundary <= end {
+                return Err(BtcGateError::VersionBoundaryInWindow {
+                    h_create,
+                    d,
+                    window_end: end,
+                    boundary,
+                });
+            }
         }
         if h_create < TRIAL_START_HEIGHT {
             return Err(BtcGateError::BeforeTrialStart {
@@ -570,6 +577,78 @@ impl BtcGates {
         Ok(())
     }
 
+    /// Backwards-compatible alias for [`Self::check_i5_create_with_boundaries`].
+    pub fn check_i5_with_boundaries(
+        &self,
+        h_create: u64,
+        d: u64,
+        boundaries: &[u64],
+    ) -> Result<(), BtcGateError> {
+        self.check_i5_create_with_boundaries(h_create, d, boundaries)
+    }
+
+    /// `(I5)` creation gate against [`AUTH_BOUNDARIES`].
+    pub fn check_i5_create(&self, h_create: u64, d: u64) -> Result<(), BtcGateError> {
+        self.check_i5_create_with_boundaries(h_create, d, AUTH_BOUNDARIES)
+    }
+
+    /// `(I5)` No scheduled owner-authorization version boundary in `[h_create, d + b_post]`,
+    /// and `h_create >= TRIAL_START_HEIGHT` (`activation + 18`). Delegates to [`Self::check_i5_create`].
+    pub fn check_i5(&self, h_create: u64, d: u64) -> Result<(), BtcGateError> {
+        self.check_i5_create(h_create, d)
+    }
+
+    /// `(I5)` load gate against an explicit boundary list (prevents Trap R2):
+    /// hard-refuses `h_create < TRIAL_START_HEIGHT` and boundaries `<= V2_1_ACTIVATION_HEIGHT`,
+    /// while returning `Ok(Some(warning))` for any future boundary `b > V2_1_ACTIVATION_HEIGHT`.
+    pub fn check_i5_load_with_boundaries(
+        &self,
+        h_create: u64,
+        d: u64,
+        boundaries: &[u64],
+    ) -> Result<Option<String>, BtcGateError> {
+        let end = d.checked_add(self.b_post()).ok_or(BtcGateError::Overflow)?;
+        let mut crossed_future: Vec<u64> = Vec::new();
+        for &boundary in boundaries {
+            if h_create <= boundary && boundary <= end {
+                if boundary <= V2_1_ACTIVATION_HEIGHT {
+                    return Err(BtcGateError::VersionBoundaryInWindow {
+                        h_create,
+                        d,
+                        window_end: end,
+                        boundary,
+                    });
+                }
+                crossed_future.push(boundary);
+            }
+        }
+        if h_create < TRIAL_START_HEIGHT {
+            return Err(BtcGateError::BeforeTrialStart {
+                h_create,
+                start: TRIAL_START_HEIGHT,
+            });
+        }
+        if crossed_future.is_empty() {
+            Ok(None)
+        } else {
+            crossed_future.sort_unstable();
+            crossed_future.dedup();
+            let list = crossed_future
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(Some(format!(
+                "(I5 load warning) BTC swap window [{h_create}, {end}] (D={d}) spans future owner-authorization version boundary {list}; keeping swap loadable for claim/refund"
+            )))
+        }
+    }
+
+    /// `(I5)` load gate against [`AUTH_BOUNDARIES`].
+    pub fn check_i5_load(&self, h_create: u64, d: u64) -> Result<Option<String>, BtcGateError> {
+        self.check_i5_load_with_boundaries(h_create, d, AUTH_BOUNDARIES)
+    }
+
     /// T6 epoch rotation guard for a Parano1d child height.
     pub fn rotation_guard(&self, child_height: u64) -> RotationGuard {
         let left = blocks_until_rotation(child_height);
@@ -578,6 +657,16 @@ impl BtcGates {
         } else {
             RotationGuard::ProveNow
         }
+    }
+
+    /// H-guard against an explicit boundary list for a Parano1d child height.
+    pub fn auth_boundary_guard_in(&self, child_height: u64, boundaries: &[u64]) -> RotationGuard {
+        auth_boundary_guard_with_blocks(child_height, self.rotation_guard_blocks(), boundaries)
+    }
+
+    /// H-guard against [`AUTH_BOUNDARIES`] for a Parano1d child height.
+    pub fn auth_boundary_guard(&self, child_height: u64) -> RotationGuard {
+        self.auth_boundary_guard_in(child_height, AUTH_BOUNDARIES)
     }
 
     /// Enforce satoshi and micro-NOID swap caps for this profile.

@@ -10,6 +10,7 @@ const {
   isSafeRpcUrl,
   activeMainnetProfiles,
   CHECKPOINT,
+  CHECKPOINTS,
   MAINNET_WANTED_MS,
   SOL_MAINNET_GENESIS,
   SOL_DEVNET_GENESIS,
@@ -909,4 +910,177 @@ test("M-1: shell.js forwards GET /api/program?want=mainnet-fee&profile=base per-
   } finally {
     e.cleanup();
   }
+});
+
+// ---------------------------------------------------------------- T12: V5 Phase A multi-checkpoint list & fork-readiness
+
+test("T12: CHECKPOINTS is a frozen list with CHECKPOINT === CHECKPOINTS[0] for backwards compatibility", () => {
+  assert.ok(Array.isArray(CHECKPOINTS));
+  assert.ok(Object.isFrozen(CHECKPOINTS));
+  assert.ok(CHECKPOINTS.length >= 1);
+  assert.strictEqual(CHECKPOINT, CHECKPOINTS[0]);
+  for (const cp of CHECKPOINTS) {
+    assert.ok(Object.isFrozen(cp));
+    assert.ok(Number.isSafeInteger(cp.height) && cp.height >= 0);
+    assert.match(cp.hash, /^[0-9a-f]{64}$/);
+  }
+});
+
+test("T12: multi-checkpoint list (local single-node): passes when all <= tip match, skips future checkpoints > tip, fails closed on mismatch or missing header", async () => {
+  const CP1 = { height: 279370, hash: "11".repeat(32) };
+  const CP2 = { height: 500000, hash: "22".repeat(32) };
+  const CP_FUTURE = { height: 700000, hash: "33".repeat(32) };
+  const makeHeader = (overrides = {}) => (p) => {
+    if (p[0] in overrides) return overrides[p[0]];
+    if (p[0] === CP1.height) return { height: p[0], hash: CP1.hash, timestamp: NOW_S - 20 };
+    if (p[0] === CP2.height) return { height: p[0], hash: CP2.hash, timestamp: NOW_S - 20 };
+    return { height: p[0], hash: "cd".repeat(32), timestamp: NOW_S - 20 };
+  };
+
+  // 1. All checkpoints <= tip pass
+  const logAll = [];
+  const sAll = await createNodeCheck({
+    post: fakePost({ [NOID]: { paranoid_blockCount: 500010, paranoid_getBlockHeader: makeHeader() }, [ETH1]: goodEth() }, logAll),
+    now: () => NOW,
+    settings: baseSettings,
+    checkpoints: [CP1, CP2],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sAll.noid.state, "ok");
+  assert.equal(sAll.noid.chain_checked, true);
+  assert.equal(sAll.noid.tip, 500010);
+  const queriedHeightsAll = logAll.filter((l) => l.url === NOID && l.method === "paranoid_getBlockHeader").map((l) => l.params[0]);
+  assert.ok(queriedHeightsAll.includes(CP1.height));
+  assert.ok(queriedHeightsAll.includes(CP2.height));
+
+  // 2. Future post-fork checkpoint (> tip) is skipped cleanly without querying its height
+  const logSkip = [];
+  const sSkip = await createNodeCheck({
+    post: fakePost({ [NOID]: { paranoid_blockCount: 500010, paranoid_getBlockHeader: makeHeader() }, [ETH1]: goodEth() }, logSkip),
+    now: () => NOW,
+    settings: baseSettings,
+    checkpoints: [CP1, CP2, CP_FUTURE],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sSkip.noid.state, "ok");
+  assert.equal(sSkip.noid.chain_checked, true);
+  const queriedHeightsSkip = logSkip.filter((l) => l.url === NOID && l.method === "paranoid_getBlockHeader").map((l) => l.params[0]);
+  assert.equal(queriedHeightsSkip.includes(CP_FUTURE.height), false, "checkpoint above tip must be skipped");
+
+  // 3. Post-H checkpoint at/below tip with wrong hash fails closed (wrong_chain)
+  for (const tip of [CP2.height, CP2.height + 5]) {
+    const sWrong = await createNodeCheck({
+      post: fakePost({
+        [NOID]: { paranoid_blockCount: tip, paranoid_getBlockHeader: makeHeader({ [CP2.height]: { height: CP2.height, hash: "ff".repeat(32), timestamp: NOW_S - 20 } }) },
+        [ETH1]: goodEth(),
+      }),
+      now: () => NOW,
+      settings: baseSettings,
+      checkpoints: [CP1, CP2],
+      autoStart: false,
+    }).checkOnce();
+    assert.equal(sWrong.noid.state, "wrong_chain", `wrong post-H hash at tip=${tip} must fail closed`);
+    assert.equal(sWrong.noid.chain_checked, false);
+  }
+
+  // 4. Missing or malformed header for a checkpoint <= tip fails closed (error)
+  const sMissing = await createNodeCheck({
+    post: fakePost({
+      [NOID]: { paranoid_blockCount: CP2.height + 5, paranoid_getBlockHeader: makeHeader({ [CP2.height]: null }) },
+      [ETH1]: goodEth(),
+    }),
+    now: () => NOW,
+    settings: baseSettings,
+    checkpoints: [CP1, CP2],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sMissing.noid.state, "error");
+  assert.equal(sMissing.noid.chain_checked, false);
+});
+
+test("T12: multi-checkpoint list (dual-RPC remote mode): future checkpoint skipped, wrong post-H hash fails closed, stalled node at H-1 triggers skew refusal, split hash triggers disagree", async () => {
+  const R1 = "https://noid-v5-a.example.com/rpc";
+  const R2 = "https://noid-v5-b.example.org/rpc";
+  const H = 500000;
+  const CP1 = { height: 279370, hash: CHECKPOINT.hash };
+  const CP2 = { height: H, hash: "22".repeat(32) };
+  const CP_FUTURE = { height: 700000, hash: "33".repeat(32) };
+  const remoteSettings = () => ({
+    noid_rpc: NOID,
+    noid_mode: "remote",
+    noid_remote_rpc: R1,
+    noid_remote_rpc2: R2,
+    noid_remote_ack: true,
+    eth: {},
+  });
+  const hashOf = (height) => height.toString(16).padStart(64, "0");
+  const mkRemote = ({ tip = H + 5, hashes = {}, synced = true } = {}) => ({
+    paranoid_getNodeStatus: { synced },
+    paranoid_blockCount: tip,
+    paranoid_getBlockHeader: (p) => {
+      if (p[0] in hashes) return hashes[p[0]];
+      const hash = p[0] === CP1.height ? CP1.hash : p[0] === CP2.height ? CP2.hash : hashOf(p[0]);
+      return { height: p[0], hash, timestamp: NOW_S - 15 };
+    },
+  });
+
+  // 1. Both nodes past H with matching CP1 & CP2 and future CP_FUTURE skipped -> ok
+  const logOk = [];
+  const sOk = await createNodeCheck({
+    post: fakePost({ [R1]: mkRemote({ tip: H + 5 }), [R2]: mkRemote({ tip: H + 5 }) }, logOk),
+    now: () => NOW,
+    settings: remoteSettings,
+    checkpoints: [CP1, CP2, CP_FUTURE],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sOk.noid.state, "ok");
+  assert.equal(sOk.noid.chain_checked, true);
+  assert.equal(sOk.noid.remote.agreement, "agree");
+  assert.equal(logOk.some((l) => l.method === "paranoid_getBlockHeader" && l.params[0] === CP_FUTURE.height), false);
+
+  // 2. Post-H checkpoint at/below tip with wrong hash on node 2 fails closed (wrong_chain)
+  const sWrong = await createNodeCheck({
+    post: fakePost({
+      [R1]: mkRemote({ tip: H + 1 }),
+      [R2]: mkRemote({ tip: H + 1, hashes: { [H]: { height: H, hash: "ee".repeat(32), timestamp: NOW_S - 15 } } }),
+    }),
+    now: () => NOW,
+    settings: remoteSettings,
+    checkpoints: [CP1, CP2],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sWrong.noid.state, "wrong_chain");
+  assert.equal(sWrong.noid.chain_checked, false);
+  assert.deepEqual(sWrong.noid.remote.nodes, [{ state: "ok" }, { state: "wrong_chain" }]);
+
+  // 3. Dual-RPC where one node is stalled at H-1 while the other advances past H+1 (skew = 3 > NOID_SKEW_MAX) -> skew refusal (disagree)
+  const sStalled = await createNodeCheck({
+    post: fakePost({
+      [R1]: mkRemote({ tip: H - 1 }),
+      [R2]: mkRemote({ tip: H + 2 }),
+    }),
+    now: () => NOW,
+    settings: remoteSettings,
+    checkpoints: [CP1, CP2],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sStalled.noid.state, "disagree");
+  assert.equal(sStalled.noid.remote.agreement, "disagree");
+  assert.equal(sStalled.noid.remote.skew, 3);
+  assert.equal(sStalled.noid.tip, null);
+
+  // 4. Different hash at same height H -> disagreement refusal (disagree)
+  const sFork = await createNodeCheck({
+    post: fakePost({
+      [R1]: mkRemote({ tip: H, hashes: { [H]: { height: H, hash: "aa".repeat(32), timestamp: NOW_S - 15 } } }),
+      [R2]: mkRemote({ tip: H, hashes: { [H]: { height: H, hash: "bb".repeat(32), timestamp: NOW_S - 15 } } }),
+    }),
+    now: () => NOW,
+    settings: remoteSettings,
+    checkpoints: [CP1],
+    autoStart: false,
+  }).checkOnce();
+  assert.equal(sFork.noid.state, "disagree");
+  assert.equal(sFork.noid.remote.agreement, "disagree");
+  assert.equal(sFork.noid.remote.skew, 0);
 });

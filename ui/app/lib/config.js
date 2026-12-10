@@ -106,6 +106,7 @@ function termsFrom(object, bundle) {
     contract_root: o.address || (bundle && bundle.contract_root) || null,
     opening_hex: o.opening_hex || (bundle && bundle.opening_hex) || null,
     code_id: o.code_id || null,
+    i5: (bundle && (bundle.i5 !== undefined ? bundle.i5 : p.i5 !== undefined ? p.i5 : undefined)) ?? (o.i5 !== undefined ? o.i5 : null),
     eth: {
       chain_id: eth.chain_id ?? null,
       contract: eth.contract ? String(eth.contract).toLowerCase() : null,

@@ -892,6 +892,33 @@ fn validate_rpc_tip(tip: u64, last_noid_tip: u64, warnings: &mut Vec<String>) ->
     Ok(())
 }
 
+/// Refuse resubmitting stored `pending_tx` bytes when the consensus owner-authorization version
+/// at `next_block` (`tip + 1`) differs from the version active at `pending.call_height`.
+pub fn check_pending_retry_auth_version(
+    pending: &PendingVaultSend,
+    next_block: u64,
+) -> Res<()> {
+    check_pending_retry_auth_version_with(pending, next_block, params::auth_version_at)
+}
+
+/// Testable variant of [`check_pending_retry_auth_version`] accepting a custom height-to-version
+/// mapping so tests can verify stale-version retry refusal across arbitrary future boundaries.
+pub fn check_pending_retry_auth_version_with(
+    pending: &PendingVaultSend,
+    next_block: u64,
+    version_at: impl Fn(u64) -> noid_tx::OwnerAuthorizationVersion,
+) -> Res<()> {
+    let built_v = version_at(pending.call_height);
+    let next_v = version_at(next_block);
+    if next_v != built_v {
+        return Err(format!(
+            "pending {:?} tx {} cannot be retried across owner-authorization version change: built at call_height={} ({built_v:?}), but next block {next_block} requires {next_v:?}; wait for finality and run `mm-vault sync`",
+            pending.kind, pending.txid, pending.call_height
+        ));
+    }
+    Ok(())
+}
+
 /// Parsed and verified HTLC target extracted from an `alice.bundle.json` (ETH, SOL, or BTC).
 struct VerifiedAliceBundle {
     opening: ObjectOpening,
@@ -903,6 +930,32 @@ struct VerifiedAliceBundle {
 fn load_and_verify_alice_bundle(
     path: &Path,
     allow_unchecked_bundle: bool,
+) -> Res<VerifiedAliceBundle> {
+    load_and_verify_alice_bundle_with_boundaries(
+        path,
+        allow_unchecked_bundle,
+        params::AUTH_BOUNDARIES,
+    )
+}
+
+/// Public verification hook for `mm-vault fund-htlc` Alice bundle checking against an explicit
+/// owner-authorization boundary list (`(I5)` creation gate).
+pub fn verify_alice_bundle_for_vault_with_boundaries(
+    path: &Path,
+    allow_unchecked_bundle: bool,
+    boundaries: &[u64],
+) -> Res<()> {
+    load_and_verify_alice_bundle_with_boundaries(path, allow_unchecked_bundle, boundaries)
+        .map(|_| ())
+}
+
+/// Testable helper verifying an Alice HTLC bundle for `mm-vault fund-htlc` and enforcing
+/// `(I5)` creation gating against `boundaries` so the vault never funds a new swap spanning
+/// a scheduled owner-authorization version boundary.
+fn load_and_verify_alice_bundle_with_boundaries(
+    path: &Path,
+    allow_unchecked_bundle: bool,
+    boundaries: &[u64],
 ) -> Res<VerifiedAliceBundle> {
     let raw = read_regular_file_bounded(path, MAX_BUNDLE_FILE_BYTES)?;
     let text = std::str::from_utf8(&raw)
@@ -919,6 +972,16 @@ fn load_and_verify_alice_bundle(
         public
             .check()
             .map_err(|e| format!("{}: invalid ETH alice bundle: {e}", path.display()))?;
+        public
+            .params
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(
+                public.params.h_create,
+                public.params.deadline_height,
+                boundaries,
+            )
+            .map_err(|e| format!("{}: ETH alice bundle refused by (I5) gate: {e}", path.display()))?;
         let opening = public
             .opening()
             .map_err(|e| format!("{}: invalid ETH opening: {e}", path.display()))?;
@@ -934,6 +997,11 @@ fn load_and_verify_alice_bundle(
         public
             .validate()
             .map_err(|e| format!("{}: invalid BTC alice bundle: {e}", path.display()))?;
+        public
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(public.h_create, public.deadline_height, boundaries)
+            .map_err(|e| format!("{}: BTC alice bundle refused by (I5) gate: {e}", path.display()))?;
         let opening = public
             .opening()
             .map_err(|e| format!("{}: invalid BTC opening: {e}", path.display()))?;
@@ -951,6 +1019,12 @@ fn load_and_verify_alice_bundle(
         public
             .verify_terms()
             .map_err(|e| format!("{}: invalid SOL alice bundle: {e}", path.display()))?;
+        public
+            .sol
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(public.h_create, public.deadline_height, boundaries)
+            .map_err(|e| format!("{}: SOL alice bundle refused by (I5) gate: {e}", path.display()))?;
         let opening = public
             .opening()
             .map_err(|e| format!("{}: invalid SOL opening: {e}", path.display()))?;
@@ -2370,6 +2444,7 @@ fn fund_htlc_core(
             check_second_node_f5(rpc, second, &req.preflight_opts, tip)?;
         }
         let next_block = tip.saturating_add(1);
+        check_pending_retry_auth_version(pending, next_block)?;
         let eff_last = pending.effective_last_valid_height(&state);
         if next_block >= mm_params.recover_at {
             return Err(format!(
@@ -2570,11 +2645,19 @@ fn fund_htlc_core(
             verified_bundle.lock_by_height
         ));
     }
-    // H-6: T6 epoch-rotation guard before starting a multi-second GKR proof.
+    // H-6: T6 epoch-rotation guard & H-guard before starting a multi-second GKR proof.
     let until_rotation = params::blocks_until_rotation(call_height);
     if until_rotation <= params::ROTATION_GUARD_BLOCKS {
         return Err(format!(
             "T6 epoch rotation guard: only {until_rotation} block(s) remaining in current 144-block epoch at call_height={call_height} (requires > {}); wait for epoch rotation before proving",
+            params::ROTATION_GUARD_BLOCKS
+        ));
+    }
+    if let params::RotationGuard::WaitForBoundary { blocks } =
+        params::auth_boundary_guard(call_height)
+    {
+        return Err(format!(
+            "H-guard: owner-authorization version boundary activates in {blocks} block(s) at call_height={call_height} (requires > {}); wait for boundary activation before proving",
             params::ROTATION_GUARD_BLOCKS
         ));
     }
@@ -2945,8 +3028,9 @@ pub fn recover_vault_checked(
                 mm_params.recover_at
             ));
         }
-        // H1: exact next-block window check (`tip + 1 > effective_last_valid_height`).
+        // H1: exact next-block window check (`tip + 1 > effective_last_valid_height`) + auth-version check.
         let next_block = tip.saturating_add(1);
+        check_pending_retry_auth_version(pending, next_block)?;
         let eff_last = pending.effective_last_valid_height(&state);
         if next_block > eff_last {
             return Err(format!(
@@ -3004,6 +3088,14 @@ pub fn recover_vault_checked(
     if until_rotation <= params::ROTATION_GUARD_BLOCKS {
         return Err(format!(
             "T6 epoch rotation guard: only {until_rotation} block(s) remaining in current 144-block epoch at call_height={call_height} (requires > {}); wait for epoch rotation before proving recovery",
+            params::ROTATION_GUARD_BLOCKS
+        ));
+    }
+    if let params::RotationGuard::WaitForBoundary { blocks } =
+        params::auth_boundary_guard(call_height)
+    {
+        return Err(format!(
+            "H-guard: owner-authorization version boundary activates in {blocks} block(s) at call_height={call_height} (requires > {}); wait for boundary activation before proving recovery",
             params::ROTATION_GUARD_BLOCKS
         ));
     }
