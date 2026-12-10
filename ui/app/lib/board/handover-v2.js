@@ -656,7 +656,7 @@ function validateProductionGate(order, cfg = {}) {
     }
   } else if (chain === "btc") {
     if (network === "mainnet" && !btcInv.BTC_MAINNET_ENABLED) {
-      return bad("MAINNET_DISABLED", "Bitcoin mainnet is disabled (BTC_MAINNET_ENABLED === false).");
+      return bad("MAINNET_DISABLED", "Bitcoin mainnet is switched off in this build (BTC_MAINNET_ENABLED).");
     }
   }
 

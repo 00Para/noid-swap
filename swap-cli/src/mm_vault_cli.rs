@@ -3422,8 +3422,30 @@ fn parse_lock_timeout(flags: &HashMap<String, Vec<String>>) -> Res<Duration> {
 fn read_passphrase(flags: &HashMap<String, Vec<String>>) -> Res<Passphrase> {
     let p_env = opt_flag(flags, "passphrase-env");
     let p_file = opt_flag(flags, "passphrase-file");
-    if p_env.is_some() && p_file.is_some() {
-        return Err("give at most one of --passphrase-env or --passphrase-file".to_string());
+    let p_stdin = flags.contains_key("passphrase-stdin");
+    if [p_env.is_some(), p_file.is_some(), p_stdin].iter().filter(|b| **b).count() > 1 {
+        return Err("give at most one of --passphrase-env, --passphrase-file or --passphrase-stdin".to_string());
+    }
+    // [v0.8.0 E7] The in-app maker pipes the vault passphrase on stdin: never argv, never the environment.
+    if p_stdin {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            return Err("--passphrase-stdin reads a pipe only; stdin is a terminal".to_string());
+        }
+        let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(128));
+        std::io::stdin()
+            .take(MAX_PASSPHRASE_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("--passphrase-stdin: {e}"))?;
+        if buf.len() > MAX_PASSPHRASE_FILE_BYTES {
+            return Err(format!("--passphrase-stdin: more than {MAX_PASSPHRASE_FILE_BYTES} bytes; refusing"));
+        }
+        let text = std::str::from_utf8(&buf).map_err(|_| "--passphrase-stdin: not valid UTF-8".to_string())?;
+        let first = text.split_once('\n').map_or(text, |(a, _)| a).trim_end_matches('\r');
+        if first.is_empty() {
+            return Err("--passphrase-stdin: empty passphrase".to_string());
+        }
+        return Ok(Passphrase::new(first));
     }
     if let Some(path_str) = p_file {
         let buf = read_secret_file_0600(Path::new(path_str), MAX_PASSPHRASE_FILE_BYTES)?;
@@ -3769,6 +3791,7 @@ fn cmd_fund(args: &[String]) -> Res<()> {
         ],
         &["submit-rpc"],
         &[
+            "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
             "allow-zero-peers",
@@ -4005,9 +4028,12 @@ fn cmd_fund_htlc(args: &[String]) -> Res<()> {
             "transport",
             "curl-path",
             "rpc-timeout",
+            "reservation-ledger",
+            "reservation",
         ],
         &["submit-rpc"],
         &[
+            "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
             "allow-hot-htlc-refund",
@@ -4048,6 +4074,42 @@ fn cmd_fund_htlc(args: &[String]) -> Res<()> {
                 "--retry-pending cannot be combined with --alice-bundle, --to, or --amount-micronoid"
                     .to_string(),
             );
+        }
+
+        // [v0.8.0 E3 / I2, I3, I9] The maker reservation re-check, right before NOID leaves the vault. Remote Parano1d mode (any non-loopback
+        // --noid-rpc) requires a reservation; a reservation needs the exact amount so it can be held against what was reserved.
+        if !retry_pending {
+            let remote = crate::maker::remote::remote_mode(&[opt_flag(&flags, "noid-rpc"), opt_flag(&flags, "noid-rpc-2")]);
+            match (opt_flag(&flags, "reservation-ledger"), opt_flag(&flags, "reservation")) {
+                (Some(lpath), Some(id)) => {
+                    let amount = amount_override.ok_or_else(|| {
+                        "--reservation needs --amount-micronoid so the amount is checked against the reservation".to_string()
+                    })?;
+                    let now = crate::parano1d_ext::system_now_unix();
+                    crate::maker::ledger::with_locked(
+                        Path::new(lpath),
+                        parse_lock_timeout(&flags)?,
+                        None,
+                        false,
+                        |l| {
+                            let r = l.recheck(id, Some(amount), None, remote, now)?;
+                            if r.side != crate::maker::pricing::QuoteSide::SellNoid {
+                                return Err(format!("reservation {id} is not a sell-noid reservation"));
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(|e| format!("reservation re-check refused fund-htlc: {e}"))?;
+                }
+                (None, None) if remote => {
+                    return Err(
+                        "remote Parano1d mode: fund-htlc needs --reservation-ledger FILE --reservation ID (a maker reservation) before NOID leaves the vault"
+                            .to_string(),
+                    );
+                }
+                (None, None) => {}
+                _ => return Err("give --reservation-ledger and --reservation together".to_string()),
+            }
         }
 
         let spending_key = match opt_flag(&flags, "spending-wallet") {
@@ -4152,6 +4214,7 @@ fn cmd_recover(args: &[String]) -> Res<()> {
         ],
         &["submit-rpc"],
         &[
+            "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
             "allow-zero-peers",

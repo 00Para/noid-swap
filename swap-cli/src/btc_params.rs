@@ -382,7 +382,7 @@ impl fmt::Display for BtcGateError {
         match self {
             BtcGateError::MainnetDisabled => write!(
                 f,
-                "btc-mainnet is disabled (BTC_MAINNET_ENABLED = false): refusing fail-closed until equiv/zkvm is upgraded past GHSA-g6qg-9j8p-7j87 and live regtest/signet verification completes"
+                "btc-mainnet refused: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
             ),
             BtcGateError::BadProfile(why) => write!(f, "BTC profile numbers are inconsistent: {why}"),
             BtcGateError::BobUnsafe { d, h_b, needed, available } => write!(

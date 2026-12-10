@@ -49,6 +49,8 @@ const {
   MAX_TERMINAL_SWAPS_RETAINED,
   CLOSED_QUOTE_RETENTION_S,
   normalizeHashlock,
+  marketProblem,
+  marketSpec,
   fsyncDirBestEffort,
   readBoundedNoFollow,
   acquireExecutorLock,
@@ -56,6 +58,10 @@ const {
   saveExecutorState,
 } = stateStore;
 
+// [E7] An argv placeholder the adapters put after --key-file when the key is piped on stdin; invoke() swaps it for --key-stdin.
+const KEY_STDIN_TOKEN = "\u0001key-stdin";
+// [E7] Likewise after --passphrase-env when the passphrase is piped: invoke() swaps the pair for --passphrase-stdin.
+const PASS_STDIN_TOKEN = "\u0001passphrase-stdin";
 const ROLLING_HOUR_S = 3600;
 const ROLLING_DAY_S = 86_400;
 const QUOTE_FUTURE_SKEW_S = 300;
@@ -595,22 +601,30 @@ function requireNonEmptyStr(val, name) {
   return val.trim();
 }
 
+// [E3] The reservation outcome of a terminal phase: NOID that came back (refunded / recovered) frees the rolling outflow; settled counts.
+function reservationOutcome(terminalPhase) {
+  if (terminalPhase === "settled") return "settled";
+  if (terminalPhase === "aborted") return "aborted";
+  return "refunded";
+}
+
+// [E2 / I1] swap-cli's MakerChain name of an allowlisted (chain, network); throws UNKNOWN_MARKET otherwise.
+function makerChainName(chain, network) {
+  marketSpec(chain, network);
+  return chain === "sol" && network === "localnet" ? "sol-rehearsal" : `${chain}-${network}`;
+}
+
+// [E2 / I1] Exhaustive: an unknown network throws (UNKNOWN_MARKET); nothing ever falls back to the rehearsal profile or chain id 31337.
 function ethProfileForNetwork(network) {
-  if (network === "mainnet") return "production";
-  if (network === "sepolia") return "sepolia";
-  return "rehearsal";
+  return marketSpec("eth", network).profile;
 }
 
 function solProfileForNetwork(network) {
-  if (network === "mainnet") return "sol-mainnet";
-  if (network === "devnet") return "sol-devnet";
-  return "sol-rehearsal";
+  return marketSpec("sol", network).profile;
 }
 
 function ethChainIdForNetwork(network) {
-  if (network === "mainnet") return 1;
-  if (network === "sepolia") return 11155111;
-  return 31337;
+  return marketSpec("eth", network).chainId;
 }
 
 function resolveAdapterTimeouts(opts = {}) {
@@ -673,10 +687,28 @@ function swapFileHasEmbeddedNoidWallet(swapFilePath) {
  */
 function createCliAdapters(opts = {}) {
   const liveDefault = opts.live === true;
-  const swapCliBin = opts.swapCliBin || "swap-cli";
-  const nodeBin = opts.nodeBin || process.execPath;
-  const ethLiveScript = opts.ethLiveScript || path.resolve(__dirname, "../../../eth/scripts/live.js");
-  const solLiveScript = opts.solLiveScript || path.resolve(__dirname, "../../../sol/scripts/live.js");
+  // [E6] The packaged program's tools (desktop/lib/program.js `tools`): resources/bin/swap-cli and the app's own executable running
+  // eth/sol live.js with ELECTRON_RUN_AS_NODE=1. Explicit swapCliBin / nodeBin / *LiveScript options still win (tests, headless Linux).
+  const tools = isPlainObject(opts.tools) ? opts.tools : null;
+  const toolPath = (k, i) => (tools && Array.isArray(tools[k]) && typeof tools[k][i] === "string" && tools[k][i] ? tools[k][i] : null);
+  const swapCliBin = opts.swapCliBin || toolPath("swapCli", 0) || "swap-cli";
+  const nodeBin = opts.nodeBin || toolPath("liveJs", 0) || process.execPath;
+  const ethLiveScript = opts.ethLiveScript || toolPath("liveJs", 1) || path.resolve(__dirname, "../../../eth/scripts/live.js");
+  const solLiveScript = opts.solLiveScript || toolPath("solLiveJs", 1) || path.resolve(__dirname, "../../../sol/scripts/live.js");
+  // live.js runs under the app's own executable when it is Electron: it needs ELECTRON_RUN_AS_NODE=1 (and swap-cli never gets it).
+  const nodeEnv =
+    (tools && isPlainObject(tools.liveJsEnv) && tools.liveJsEnv.ELECTRON_RUN_AS_NODE === "1") || opts.electronRunAsNode === true || Boolean(process.versions && process.versions.electron)
+      ? Object.freeze({ ELECTRON_RUN_AS_NODE: "1" })
+      : null;
+  // [E7] The in-app maker never writes the hot wallet key to disk: ethKeyStdin() returns a fresh Buffer "0x" + 64 hex, piped to
+  // live.js --key-stdin (with a claim's secret as the second line) and zero-filled once written. ethKeyFile stays for the headless maker.
+  const ethKeyStdin = typeof opts.ethKeyStdin === "function" ? opts.ethKeyStdin : null;
+  // [E7] passphraseStdin() returns a fresh Buffer holding the swap-cli / mm-vault passphrase (no newline); it is piped on stdin
+  // (--passphrase-stdin) and zero-filled once written, and never set in a child's environment.
+  const passphraseStdin = typeof opts.passphraseStdin === "function" ? opts.passphraseStdin : null;
+  // [E3] The Rust reservation ledger and the maker config `swap-cli maker reserve` checks against (in-app: <data>/maker/state/).
+  const reservationLedger = typeof opts.reservationLedger === "string" && opts.reservationLedger ? opts.reservationLedger : null;
+  const makerConfigPath = typeof opts.makerConfigPath === "string" && opts.makerConfigPath ? opts.makerConfigPath : null;
   const noidRpc = opts.noidRpc || null;
   const noidRpc2 = opts.noidRpc2 || null;
   const noidFixture = opts.noidFixture || null;
@@ -738,13 +770,50 @@ function createCliAdapters(opts = {}) {
         throw new ExecutorStateError("INVALID_ARGV", "subprocess argv must contain only non-null strings");
       }
     }
-    const mergedEnv =
-      extraEnv || envOverride ? { ...(extraEnv || {}), ...(envOverride || {}) } : undefined;
-    return execFn(bin, args, { env: mergedEnv, timeoutMs, stdinData });
+    const runEnv = bin === nodeBin && nodeEnv ? { ...(envOverride || {}), ...nodeEnv } : envOverride;
+    const mergedEnv = extraEnv || runEnv ? { ...(extraEnv || {}), ...(runEnv || {}) } : undefined;
+    const pi = args.indexOf(PASS_STDIN_TOKEN);
+    if (pi >= 0) {
+      if (!passphraseStdin || args[pi - 1] !== "--passphrase-env" || args.indexOf(PASS_STDIN_TOKEN, pi + 1) >= 0 || args.includes(KEY_STDIN_TOKEN) || (stdinData !== undefined && stdinData !== null)) {
+        throw new ExecutorStateError("INVALID_ARGV", "the passphrase can only be piped alone on stdin");
+      }
+      const pass = passphraseStdin();
+      if (!Buffer.isBuffer(pass) || pass.length < 12 || pass.length > 4096 || pass.includes(0x0a) || pass.includes(0x0d)) {
+        if (Buffer.isBuffer(pass)) pass.fill(0);
+        throw new ExecutorStateError("INVALID_PASSPHRASE", "the passphrase must be 12 to 4096 bytes on one line");
+      }
+      const piped = Buffer.concat([pass, Buffer.from("\n")]);
+      pass.fill(0);
+      const argv = [...args.slice(0, pi - 1), "--passphrase-stdin", ...args.slice(pi + 1)];
+      return Promise.resolve()
+        .then(() => execFn(bin, argv, { env: mergedEnv, timeoutMs, stdinData: piped }))
+        .finally(() => piped.fill(0));
+    }
+    const ki = args.indexOf(KEY_STDIN_TOKEN);
+    if (ki < 0) return execFn(bin, args, { env: mergedEnv, timeoutMs, stdinData });
+    // [E7] --key-file <token> -> --key-stdin, the key as stdin's first line (a claim's secret, if any, as the second).
+    if (!ethKeyStdin || bin !== nodeBin || args[ki - 1] !== "--key-file" || args.indexOf(KEY_STDIN_TOKEN, ki + 1) >= 0) {
+      throw new ExecutorStateError("INVALID_ARGV", "the hot wallet key can only be piped to live.js once");
+    }
+    const key = ethKeyStdin();
+    if (!Buffer.isBuffer(key) || key.length !== 66 || key[0] !== 0x30 || key[1] !== 0x78) {
+      if (Buffer.isBuffer(key)) key.fill(0);
+      throw new ExecutorStateError("INVALID_KEY", "the hot wallet key is not 0x and 64 hex characters");
+    }
+    const rest = stdinData === undefined || stdinData === null ? null : Buffer.isBuffer(stdinData) ? stdinData : Buffer.from(String(stdinData), "utf8");
+    const piped = Buffer.concat(rest ? [key, Buffer.from("\n"), rest] : [key, Buffer.from("\n")]);
+    key.fill(0);
+    const argv = [...args.slice(0, ki - 1), "--key-stdin", ...args.slice(ki + 1)];
+    return Promise.resolve()
+      .then(() => execFn(bin, argv, { env: mergedEnv, timeoutMs, stdinData: piped }))
+      .finally(() => piped.fill(0));
   };
+  const ethKeyRef = () => (ethKeyStdin ? KEY_STDIN_TOKEN : requireNonEmptyStr(ethKeyFile, "ethKeyFile"));
 
   // Pass ONLY the configured swap-cli passphrase env var, and ONLY to swap-cli commands that need it.
+  const passArg = () => (passphraseStdin ? PASS_STDIN_TOKEN : passphraseEnvName);
   const passphraseEnv = () => {
+    if (passphraseStdin) return undefined; // [E7] piped instead, never in the environment
     const val =
       (extraEnv && typeof extraEnv[passphraseEnvName] === "string" ? extraEnv[passphraseEnvName] : undefined) ??
       (typeof process.env[passphraseEnvName] === "string" ? process.env[passphraseEnvName] : undefined);
@@ -916,7 +985,13 @@ function createCliAdapters(opts = {}) {
         args.push("--submit-rpc", u);
         urls.push(u);
       }
-      args.push("--passphrase-env", passphraseEnvName);
+      // [E3] The reservation re-check inside mm-vault fund-htlc (mandatory there in remote Parano1d mode).
+      if (!retryPending && reservationLedger) {
+        const sid = requireNonEmptyStr(swap && swap.swap_id, "swap.swap_id");
+        const amt = requireNonEmptyStr(swap && swap.fill_noid_micro, "swap.fill_noid_micro");
+        args.push("--reservation-ledger", reservationLedger, "--reservation", sid, "--amount-micronoid", amt);
+      }
+      args.push("--passphrase-env", passArg());
       if (!isLive) args.push("--dry-run");
       // N-3: a refusal that happened BEFORE anything was persisted comes back as exit 0 + `status: "refused_before_persist"`.
       args.push("--json-refusals", "--lock-timeout-secs", String(vaultLockTimeoutSecs));
@@ -927,6 +1002,63 @@ function createCliAdapters(opts = {}) {
         timeoutMs: timeouts.prove,
       });
       return requireJsonObject(res, "mm-vault fund-htlc", FUND_HTLC_REQUIRED_KEYS);
+    },
+
+    /**
+     * [E3] `swap-cli maker reserve`: takes the reservation for a new maker swap before it is accepted. The NOID addresses go along so Rust
+     * decides remote mode itself. Refusal throws (the take is declined).
+     */
+    async reserveSwap({ swap, gasWei = null } = {}) {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      const cfg = requireNonEmptyStr(makerConfigPath, "makerConfigPath");
+      const chainId = makerChainName(swap && swap.chain, swap && swap.network);
+      const args = [
+        "maker", "reserve", "--config", cfg, "--ledger", lp,
+        "--id", requireNonEmptyStr(swap.swap_id, "swap.swap_id"),
+        "--side", requireNonEmptyStr(swap.side, "swap.side"),
+        "--chain", chainId,
+        "--asset", String(requireNonEmptyStr(swap.asset, "swap.asset")).toLowerCase(),
+        "--noid-micro", requireNonEmptyStr(swap.fill_noid_micro, "swap.fill_noid_micro"),
+        "--quote-units", requireNonEmptyStr(swap.locked_quote_units, "swap.locked_quote_units"),
+      ];
+      if (gasWei !== null && gasWei !== undefined) args.push("--gas-wei", String(gasWei));
+      if (noidRpc) args.push("--noid-rpc", requireNonEmptyStr(noidRpc, "noidRpc"));
+      if (noidRpc2) args.push("--noid-rpc-2", requireNonEmptyStr(noidRpc2, "noidRpc2"));
+      const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker reserve", ["ok", "ledger"]);
+    },
+
+    /** [E3] `swap-cli maker release`: closes a swap's reservation (settled / refunded / aborted) with the gas it spent. */
+    async releaseSwap({ swap, outcome, gasWeiSpent = null } = {}) {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      if (!["settled", "refunded", "aborted"].includes(outcome)) throw new ExecutorStateError("INVALID_ARGS", "release outcome invalid");
+      const args = ["maker", "release", "--ledger", lp, "--id", requireNonEmptyStr(swap && swap.swap_id, "swap.swap_id"), "--outcome", outcome];
+      if (gasWeiSpent !== null && gasWeiSpent !== undefined) args.push("--gas-wei-spent", String(gasWeiSpent));
+      const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker release", ["ok", "ledger"]);
+    },
+
+    /** [E3] `swap-cli maker ledger`: the reservations and aggregate exposure ({ reservations: [] } before the first reserve). */
+    async ledgerStatus() {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      try {
+        const res = await invoke(swapCliBin, ["maker", "ledger", "--ledger", lp], { timeoutMs: timeouts.read });
+        return requireJsonObject(res, "maker ledger", ["ok", "ledger", "reservations"]);
+      } catch (e) {
+        if (e && /no ledger file yet/.test(String(e.message))) return { ok: true, ledger: null, reservations: [] };
+        throw e;
+      }
+    },
+
+    /** [E3] `swap-cli maker ledger --check`: the re-check right before the counter-lock. Throws when refused. */
+    async ledgerCheck({ swap, quoteUnits = null } = {}) {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      const args = ["maker", "ledger", "--ledger", lp, "--check", requireNonEmptyStr(swap && swap.swap_id, "swap.swap_id")];
+      if (quoteUnits !== null && quoteUnits !== undefined) args.push("--quote-units", String(quoteUnits));
+      if (noidRpc) args.push("--noid-rpc", requireNonEmptyStr(noidRpc, "noidRpc"));
+      if (noidRpc2) args.push("--noid-rpc-2", requireNonEmptyStr(noidRpc2, "noidRpc2"));
+      const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker ledger", ["ok", "ledger"]);
     },
 
     async readTip() {
@@ -971,7 +1103,7 @@ function createCliAdapters(opts = {}) {
 
       let counterAddr = null;
       if (chain === "eth") {
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const args = [ethLiveScript, "address", "--key-file", kf];
         if (expectedCounter) args.push("--expect", expectedCounter);
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.read });
@@ -1016,7 +1148,7 @@ function createCliAdapters(opts = {}) {
       const text = requireNonEmptyStr(actionArgs.text, "signMessage.text");
 
       if (chain === "eth") {
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const messageHex = "0x" + Buffer.from(text, "utf8").toString("hex");
         const res = await invoke(
           nodeBin,
@@ -1050,7 +1182,7 @@ function createCliAdapters(opts = {}) {
       const chain = swap.chain;
       if (chain === "eth") {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
 
         // Post-joinBob: use `eth/scripts/live.js reserve --role bob --swap FILE` (handles exit code 3).
         if (swap.swap_file_ready && typeof swap.swap_file === "string" && swap.swap_file.length > 0) {
@@ -1183,7 +1315,7 @@ function createCliAdapters(opts = {}) {
           "--h-create",
           String(hCreateVal),
           "--passphrase-env",
-          passphraseEnvName,
+          passArg(),
         ];
         const res = await invoke(swapCliBin, args, { envOverride: passphraseEnv(), timeoutMs: timeouts.prove });
         const json = requireJsonObject(res, "sol new-alice");
@@ -1245,7 +1377,7 @@ function createCliAdapters(opts = {}) {
           "--contract-version",
           String(spec.netSpec.defaultContractVersion),
           "--passphrase-env",
-          passphraseEnvName,
+          passArg(),
         ];
         if (isErc20) {
           args.push(
@@ -1327,7 +1459,7 @@ function createCliAdapters(opts = {}) {
           "--bob-sender",
           bobSender,
           "--passphrase-env",
-          passphraseEnvName,
+          passArg(),
         ];
         const res = await invoke(swapCliBin, args, { envOverride: passphraseEnv(), timeoutMs: timeouts.prove });
         const json = requireJsonObject(res, "sol new-bob");
@@ -1491,7 +1623,7 @@ function createCliAdapters(opts = {}) {
      */
     async ethSignerPending() {
       const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-      const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+      const kf = ethKeyRef();
       const addrRes = await invoke(nodeBin, [ethLiveScript, "address", "--key-file", kf], { timeoutMs: timeouts.read });
       const addr = requireNonEmptyStr(requireJsonObject(addrRes, "eth live.js address", ["address"]).address, "eth address");
       const res = await invoke(nodeBin, [ethLiveScript, "balance", "--address", addr], {
@@ -1566,7 +1698,7 @@ function createCliAdapters(opts = {}) {
       }
       if (swap.chain === "eth") {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const approval =
           tickRes &&
           tickRes.approved_intent !== undefined &&
@@ -1628,7 +1760,7 @@ function createCliAdapters(opts = {}) {
         // Pipe swap secret via stdin (NEVER argv, NEVER temp file); zero buffer in finally.
         const secRes = await invoke(
           swapCliBin,
-          ["sol", "secret", "--swap", swapFile, "--passphrase-env", passphraseEnvName],
+          ["sol", "secret", "--swap", swapFile, "--passphrase-env", passArg()],
           { envOverride: passphraseEnv(), timeoutMs: timeouts.read },
         );
         const secretBuf = Buffer.from(secRes.stdout.trim() + "\n", "utf8");
@@ -1649,7 +1781,7 @@ function createCliAdapters(opts = {}) {
 
       if (swap.chain === "eth") {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const args = [
           ethLiveScript,
           "claim",
@@ -1683,7 +1815,7 @@ function createCliAdapters(opts = {}) {
         // Extract secret via `swap-cli secret` and pipe via stdin (`--secret-stdin`), NEVER on argv!
         const secRes = await invoke(
           swapCliBin,
-          ["secret", swapFile, "--passphrase-env", passphraseEnvName],
+          ["secret", swapFile, "--passphrase-env", passArg()],
           { envOverride: passphraseEnv(), timeoutMs: timeouts.read },
         );
         const secLine = (secRes.stdout || "").trim();
@@ -1757,7 +1889,7 @@ function createCliAdapters(opts = {}) {
           args.push("--submit-rpc", u);
           urls.push(u);
         }
-        args.push("--passphrase-env", passphraseEnvName);
+        args.push("--passphrase-env", passArg());
         appendTransportFlags(args, urls);
         const res = await invoke(swapCliBin, args, {
           envOverride: passphraseEnv(),
@@ -1840,7 +1972,7 @@ function createCliAdapters(opts = {}) {
           args.push("--submit-rpc", u);
           urls.push(u);
         }
-        args.push("--passphrase-env", passphraseEnvName);
+        args.push("--passphrase-env", passArg());
         appendTransportFlags(args, urls);
         const res = await invoke(swapCliBin, args, {
           envOverride: passphraseEnv(),
@@ -1869,7 +2001,7 @@ function createCliAdapters(opts = {}) {
         args.push("--submit-rpc", u);
         urls.push(u);
       }
-      args.push("--passphrase-env", passphraseEnvName);
+      args.push("--passphrase-env", passArg());
       appendTransportFlags(args, urls);
       const res = await invoke(swapCliBin, args, {
         envOverride: passphraseEnv(),
@@ -1892,7 +2024,7 @@ function createCliAdapters(opts = {}) {
       }
       if (swap.chain === "eth") {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const args = [
           ethLiveScript,
           "refund",
@@ -1932,7 +2064,7 @@ function createCliAdapters(opts = {}) {
         throw new ExecutorStateError("UNSUPPORTED_CHAIN", `sweepCounter CLI adapter only supports chain "eth"`);
       }
       const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-      const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+      const kf = ethKeyRef();
       const toAddr = requireNonEmptyStr(to || ethSweepToDefault, "ethSweepTo");
       const args = [
         ethLiveScript,
@@ -1993,6 +2125,13 @@ class MakerExecutor extends EventEmitter {
     this.pinnedPrograms = opts.pinnedPrograms || undefined;
     this.policyOpts = this.pinnedPrograms ? { pinnedPrograms: this.pinnedPrograms } : {};
     this.vaultPath = opts.vaultPath || null;
+    // [E3 / I2, I3, I9] Remote Parano1d mode (the host decides it from the node addresses with isRemoteNoidUrl, as swap-cli does):
+    // sell-noid only, one swap at a time, and every new swap holds a Rust reservation (swap-cli maker reserve) before it is accepted.
+    this.remoteNoid = opts.remoteNoid === true;
+    this.requireReservation = opts.requireReservation === true || this.remoteNoid;
+    // [P1 I6/I7/I10] Reasons new work is paused (power, lock screen, unsafeForNewSwaps, "Pause new offers"): while any is set no quote is
+    // published (open ones are withdrawn) and every new take is declined as "closed". Active swaps, refunds and recoveries never stop.
+    this._newWorkBlocks = new Set();
     const posIntOpt = (v, dflt, min, max) => (Number.isSafeInteger(v) && v >= min && v <= max ? v : dflt);
     this.vaultIdleSyncIntervalS = posIntOpt(opts.vaultIdleSyncIntervalS, DEFAULT_VAULT_IDLE_SYNC_INTERVAL_S, 0, 86_400);
     this.intentRedispatchGraceS = posIntOpt(opts.intentRedispatchGraceS, DEFAULT_INTENT_REDISPATCH_GRACE_S, 0, 86_400);
@@ -2096,6 +2235,7 @@ class MakerExecutor extends EventEmitter {
     if (!Number.isSafeInteger(this.maxConcurrentSwaps) || this.maxConcurrentSwaps < 1 || this.maxConcurrentSwaps > 64) {
       throw new ExecutorStateError("INVALID_CONFIG", "maxConcurrentSwaps must be an integer in 1..64");
     }
+    if (this.remoteNoid) this.maxConcurrentSwaps = 1;
 
     this.maxOpenQuotes =
       lim.maxOpenQuotes === undefined ? ob.DEFAULT_MAX_OPEN_PER_PUBKEY : lim.maxOpenQuotes;
@@ -2502,6 +2642,18 @@ class MakerExecutor extends EventEmitter {
           this._noteDegraded("vault_sync_startup", e, ts);
           if (this.listenerCount("error") > 0) {
             this.emit("error", new Error(`startup mm-vault sync failed; starting degraded: ${redactUrls(e && e.message ? e.message : "sync failed")}`));
+          }
+        }
+      }
+
+      // [E3] Release reservations whose swaps finished while the executor was down (a failed release is retried at the next start;
+      // until then the ledger counts the swap, which only ever errs on the safe side).
+      if (this.requireReservation) {
+        try {
+          await this.reconcileReservations();
+        } catch (e) {
+          if (this.listenerCount("error") > 0) {
+            this.emit("error", new Error(`reservation reconcile failed: ${redactUrls(e && e.message ? e.message : "failed")}`));
           }
         }
       }
@@ -3303,6 +3455,12 @@ class MakerExecutor extends EventEmitter {
       }
     }
 
+    // [P1] New work paused (power, lock screen, unsafeForNewSwaps, "Pause new offers"): withdraw every open quote, publish none.
+    if (this._newWorkBlocks.size > 0) {
+      const w = await this._withdrawAllQuotesUnlocked(ts, "paused");
+      return { ok: true, paused: [...this._newWorkBlocks].sort(), skippedPublish: "paused", published: [], withdrawn: [...withdrawn, ...w] };
+    }
+
     // Active-swap-first recovery: withdraw any stale pre-crash open quotes and never publish new ones.
     if (this.recoveryPending) {
       for (const qid of Object.keys(this.state.quoteMap).sort()) {
@@ -3355,6 +3513,16 @@ class MakerExecutor extends EventEmitter {
     for (const q of doc.quotes) {
       if (this.preset === "miner-auto-sell" && q.side !== "sell-noid") {
         skipped.push({ quote_id: q.quote_id, reason: "preset_miner_auto_sell" });
+        continue;
+      }
+      if (this.remoteNoid && q.side !== "sell-noid") {
+        skipped.push({ quote_id: q.quote_id, reason: "REMOTE_SELL_NOID_ONLY" });
+        continue;
+      }
+
+      // [E2 / I1] Exhaustive market allowlist: an unknown chain, network or asset is never published (and never mapped to a default).
+      if (marketProblem(q.chain, q.network, q.asset)) {
+        skipped.push({ quote_id: q.quote_id, reason: "UNKNOWN_MARKET" });
         continue;
       }
 
@@ -3781,6 +3949,12 @@ class MakerExecutor extends EventEmitter {
       if (this.preset === "miner-auto-sell" && (entry.side !== "sell-noid" || tb.side !== "sell-noid")) {
         return { kind: "decline", reason: "closed", quoteId };
       }
+      if (this.remoteNoid && (entry.side !== "sell-noid" || tb.side !== "sell-noid")) {
+        return { kind: "decline", reason: "closed", quoteId };
+      }
+      if (this._newWorkBlocks.size > 0) {
+        return { kind: "decline", reason: "closed", quoteId };
+      }
 
       const orderObj = {
         d: entry.d,
@@ -3938,6 +4112,27 @@ class MakerExecutor extends EventEmitter {
           if (parsed.ok) reason = parsed.msg.body.reason;
         }
         return { kind: "hv-decline", out, reason, quoteId };
+      }
+
+      // [E3] The Rust reservation ledger has the last word on exposure, concurrency and rolling outflow (and the remote caps).
+      if (this.requireReservation) {
+        if (typeof this.adapters.reserveSwap !== "function") return { kind: "decline", reason: "closed", quoteId };
+        try {
+          await this.adapters.reserveSwap({
+            swap: {
+              swap_id: msg.swap,
+              side: entry.side,
+              chain: entry.chain,
+              network: entry.network,
+              asset: entry.asset,
+              fill_noid_micro: pf.fillNoidMicro.toString(),
+              locked_quote_units: pf.quoteUnits.toString(),
+            },
+          });
+        } catch (e) {
+          this.emit("reservation-refused", { swap_id: msg.swap, quote_id: quoteId, reason: redactUrls(e && e.message ? e.message : "refused").slice(0, 300) });
+          return { kind: "decline", reason: "busy", quoteId };
+        }
       }
 
       // Only remember wrapId and persist state on ACCEPTED takes (zero fsyncSync on declined takes!).
@@ -4274,6 +4469,7 @@ class MakerExecutor extends EventEmitter {
           !swap.funding_attempt_kind
         ) {
           swap.terminal_phase = "aborted";
+          this._releaseReservationBestEffort(swap, "aborted");
           swap.pre_restart = false;
           swap.handover_snapshot = null;
           swap.order_snapshot = null;
@@ -4563,8 +4759,61 @@ class MakerExecutor extends EventEmitter {
     return { ok: true, txid: attr.txid, status: "submitted" };
   }
 
+  /** [P1] Pause new work for `reason` (idempotent). Open quotes are withdrawn at once; active swaps keep running. */
+  async pauseNewWork(reason, at) {
+    if (typeof reason !== "string" || !/^[a-z0-9_-]{1,40}$/.test(reason)) throw new ExecutorStateError("INVALID_ARGS", "pause reason invalid");
+    const fresh = !this._newWorkBlocks.has(reason);
+    this._newWorkBlocks.add(reason);
+    let withdrawn = [];
+    if (fresh && this.started && this.state) {
+      withdrawn = await this._withCycleLock(() => this._withdrawAllQuotesUnlocked(this.now(at), "paused"));
+    }
+    this.emit("new-work", { paused: true, reasons: [...this._newWorkBlocks].sort() });
+    return { paused: [...this._newWorkBlocks].sort(), withdrawn };
+  }
+
+  /** [P1] Lift one pause reason. Quoting resumes at the next snapshot only when no reason is left. */
+  resumeNewWork(reason) {
+    this._newWorkBlocks.delete(reason);
+    this.emit("new-work", { paused: this._newWorkBlocks.size > 0, reasons: [...this._newWorkBlocks].sort() });
+    return { paused: [...this._newWorkBlocks].sort() };
+  }
+
+  newWorkPausedReasons() {
+    return [...this._newWorkBlocks].sort();
+  }
+
+  /** [E3] Close a swap's reservation (best effort: _reconcileReservations retries anything left open). */
+  _releaseReservationBestEffort(swap, terminalPhase) {
+    if (!this.requireReservation || typeof this.adapters.releaseSwap !== "function" || !swap || !swap.swap_id) return;
+    const outcome = reservationOutcome(terminalPhase);
+    Promise.resolve()
+      .then(() => this.adapters.releaseSwap({ swap, outcome }))
+      .catch((e) => this.emit("reservation-release-error", { swap_id: swap.swap_id, reason: redactUrls(e && e.message ? e.message : "release failed").slice(0, 300) }));
+  }
+
+  /**
+   * [E3] Every open reservation whose swap is finished (or no longer known) is released. A swap the state no longer holds is released as
+   * "settled": its NOID still counts as outflow in the rolling window (the conservative choice).
+   */
+  async reconcileReservations() {
+    if (!this.requireReservation || typeof this.adapters.ledgerStatus !== "function" || typeof this.adapters.releaseSwap !== "function") return { released: [] };
+    const st = await this.adapters.ledgerStatus();
+    const released = [];
+    for (const r of Array.isArray(st && st.reservations) ? st.reservations : []) {
+      if (!r || r.status !== "open" || typeof r.id !== "string") continue;
+      const swap = this.state.activeSwaps[r.id];
+      if (swap && swap.terminal_phase === null) continue;
+      const outcome = swap ? reservationOutcome(swap.terminal_phase) : "settled";
+      await this.adapters.releaseSwap({ swap: { swap_id: r.id }, outcome });
+      released.push({ id: r.id, outcome });
+    }
+    return { released };
+  }
+
   async _finalizeSwapTerminal(swap, terminalPhase, now) {
     swap.terminal_phase = terminalPhase;
+    this._releaseReservationBestEffort(swap, terminalPhase);
     swap.phase = terminalPhase;
     swap.pre_restart = false;
     swap.funding_pending_reconciliation = false;
@@ -4735,6 +4984,11 @@ class MakerExecutor extends EventEmitter {
       }
       // N-3: validate only; the tombstone is committed when `live.js lock` reports a transaction hash.
       this._precheckFunding(swap.swap_id, hashlock, "lock_counter", now);
+      // [E3] Re-check the reservation right before the counter-lock (throws -> nothing is sent).
+      if (this.requireReservation) {
+        if (typeof this.adapters.ledgerCheck !== "function") throw new ExecutorStateError("RESERVATION_REFUSED", "no reservation ledger configured");
+        await this.adapters.ledgerCheck({ swap, quoteUnits: swap.locked_quote_units });
+      }
       if (typeof this.adapters.lockCounter === "function") {
         this._markNothingFundedFalse(swap.swap_id, now);
         this._beginFundingAttempt(swap, "lock_counter", now);

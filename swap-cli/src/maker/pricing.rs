@@ -1605,7 +1605,7 @@ pub fn compute_quote_ladder_detailed(
         }
         if market.chain == MakerChain::BtcMainnet && !BTC_MAINNET_ENABLED {
             return Err(vec![
-                "btc-mainnet market is FAIL-CLOSED: BTC_MAINNET_ENABLED = false".to_string(),
+                "btc-mainnet market refused: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)".to_string(),
             ]);
         }
         if market.asset == MakerAsset::Usdt && !ctx.prices.usdt_usd_observed {
@@ -1629,7 +1629,14 @@ pub fn compute_quote_ladder_detailed(
         };
 
         let skew_bps = compute_inventory_skew_bps(market, ctx.current_noid_inventory_micro);
-        let profile_max_noid = market.chain.profile_max_noid_micro().unwrap_or(u64::MAX);
+        // [E2 / I1] A profile without a NOID cap is refused, never treated as uncapped.
+        let Some(profile_max_noid) = market.chain.profile_max_noid_micro() else {
+            warnings.push(format!(
+                "market {}/{}: the profile has no NOID cap; refusing to quote",
+                market.chain, market.asset
+            ));
+            continue;
+        };
         let profile_max_quote = market.chain.profile_max_quote_units(market.asset);
         let min_quote_units = market.chain.min_quote_units(market.asset);
 

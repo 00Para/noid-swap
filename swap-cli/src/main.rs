@@ -203,6 +203,7 @@ const USAGE: &str = "usage:
 
 /// Flags that never take a value, so `claim --submit FILE` cannot swallow FILE.
 const BOOL_FLAGS: &[&str] = &[
+    "passphrase-stdin",
     "dry-run",
     "i-understand-this-is-the-key",
     "apply",
@@ -1616,6 +1617,27 @@ fn addr20(text: &str) -> Res<[u8; 20]> {
 }
 
 fn passphrase(flags: &HashMap<String, Vec<String>>) -> Res<Passphrase> {
+    // [v0.8.0 E7] --passphrase-stdin: the in-app maker pipes the swap passphrase (one line), never through the environment.
+    if flags.contains_key("passphrase-stdin") {
+        if flags.contains_key("passphrase-env") {
+            return Err("give at most one of --passphrase-env or --passphrase-stdin".into());
+        }
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            return Err("--passphrase-stdin reads a pipe only; stdin is a terminal".into());
+        }
+        let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(128));
+        std::io::stdin().take(4097).read_to_end(&mut buf).map_err(|e| format!("--passphrase-stdin: {e}"))?;
+        if buf.len() > 4096 {
+            return Err("--passphrase-stdin: more than 4096 bytes; refusing".into());
+        }
+        let text = std::str::from_utf8(&buf).map_err(|_| "--passphrase-stdin: not valid UTF-8".to_string())?;
+        let first = text.split_once('\n').map_or(text, |(a, _)| a).trim_end_matches('\r');
+        if first.len() < 12 {
+            return Err("passphrase must be at least 12 characters".into());
+        }
+        return Ok(Passphrase::new(first));
+    }
     let var = flag(flags, "passphrase-env").unwrap_or("SWAP_PASSPHRASE");
     let text = std::env::var(var).map_err(|_| format!("set the passphrase in the environment variable {var}"))?;
     if text.len() < 12 {

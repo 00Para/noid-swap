@@ -8,6 +8,7 @@
 //! - `swap-cli maker run`
 //! - `swap-cli maker status`
 //! - `swap-cli maker halt`
+//! - `swap-cli maker reserve | release | ledger` (the reservation ledger, [`super::ledger`])
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -39,6 +40,9 @@ use super::daemon::{
     format_active_swap_checks, inspect_shard_pool, ChainHealth, LiveAuthorization, MakerEngine,
     MakerTickInputs, MakerTickReport,
 };
+use super::ledger;
+use super::pricing::QuoteSide;
+use super::remote::{enforce_remote_on_report, remote_mode};
 use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed, QuoteLevel};
 use super::state::MakerState;
 use super::watchers::{
@@ -99,7 +103,14 @@ const MAKER_USAGE: &str = "usage:
                       [--interval-secs N] [--max-ticks K]
   swap-cli maker status --state STATE [--config FILE]
   swap-cli maker halt --config FILE [--state STATE] [--quotes-out FILE] [--kill-switch-file FILE]
-                      [--reason TEXT] [--now UNIX] [--lock-timeout-secs 1..=60]";
+                      [--reason TEXT] [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker reserve --config FILE --ledger FILE --id ID --side buy-noid|sell-noid --chain CHAIN --asset ASSET
+                      --noid-micro N --quote-units N [--gas-wei N]
+                      [--noid-rpc URL [--noid-rpc-2 URL]] [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker release --ledger FILE --id ID --outcome settled|refunded|aborted [--gas-wei-spent N]
+                      [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker ledger --ledger FILE [--check ID [--noid-micro N] [--quote-units N]]
+                      [--noid-rpc URL [--noid-rpc-2 URL]] [--now UNIX] [--lock-timeout-secs 1..=60]";
 
 /// Entry point called by `swap-cli/src/main.rs` when the first command is `maker`.
 pub fn run_maker_cmd(args: &[String]) -> Res<()> {
@@ -117,6 +128,9 @@ pub fn run_maker_cmd(args: &[String]) -> Res<()> {
         "run" => cmd_run(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "halt" => cmd_halt(&args[1..]),
+        "reserve" => cmd_reserve(&args[1..]),
+        "release" => cmd_release(&args[1..]),
+        "ledger" => cmd_ledger(&args[1..]),
         other => Err(format!("unknown maker subcommand {other:?}\n{MAKER_USAGE}")),
     }
 }
@@ -477,7 +491,7 @@ fn chain_to_orderbook_network(chain: MakerChain) -> Res<(&'static str, &'static 
         MakerChain::BtcMainnet => {
             if !BTC_MAINNET_ENABLED {
                 return Err(
-                    "--quotes-out refuses btc-mainnet (FAIL-CLOSED: BTC_MAINNET_ENABLED = false)"
+                    "--quotes-out refuses btc-mainnet: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
                         .to_string(),
                 );
             }
@@ -1357,6 +1371,11 @@ struct TickSources {
 }
 
 impl TickSources {
+    /// [E3] Remote Parano1d mode: any `--noid-rpc` / `--noid-rpc-2` host that is not loopback.
+    fn noid_remote(&self) -> bool {
+        remote_mode(&[self.noid_rpc.as_deref(), self.noid_rpc_2.as_deref()])
+    }
+
     fn sensitive_urls(&self) -> Vec<&str> {
         let mut urls = Vec::new();
         for opt in [
@@ -2226,7 +2245,11 @@ fn cmd_tick(args: &[String]) -> Res<()> {
             return Err(clean);
         }
     };
-    let report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+    let mut report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+    // [E3 / I2, I3, I9] Remote Parano1d mode is decided here from the node addresses (no opt-out flag).
+    if src.noid_remote() {
+        enforce_remote_on_report(&mut report, Some(&inputs), &mut state);
+    }
     persist_tick_outputs(&src, &config, &state, &report, inputs.now_unix)?;
     print_json(&report)
 }
@@ -2339,7 +2362,10 @@ fn cmd_run(args: &[String]) -> Res<()> {
             Ok(mut inputs) => {
                 let kill_before = config.kill_switch_file_present() || inputs.kill_switch_active;
                 inputs.kill_switch_active = kill_before;
-                let rep = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+                let mut rep = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+                if src.noid_remote() {
+                    enforce_remote_on_report(&mut rep, Some(&inputs), &mut state);
+                }
                 let kill = kill_before || (rep.halted && config.kill_switch_file_present());
                 (rep, inputs.now_unix, kill)
             }
@@ -2405,6 +2431,110 @@ fn cmd_run(args: &[String]) -> Res<()> {
         reports: recent_reports.into_iter().collect(),
     };
     print_json(&summary)
+}
+
+// ---------------------------------------------------------------- maker reserve | release | ledger (v0.8.0 E3)
+
+fn ledger_lock_timeout(flags: &HashMap<String, String>) -> Res<Duration> {
+    let secs = parse_u64_flag(flags, "lock-timeout-secs")?.unwrap_or(DEFAULT_LOCK_TIMEOUT_SECS);
+    if secs == 0 || secs > MAX_LOCK_TIMEOUT_SECS {
+        return Err(format!("--lock-timeout-secs must be 1..={MAX_LOCK_TIMEOUT_SECS}"));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn ledger_u128_flag(flags: &HashMap<String, String>, key: &str) -> Res<Option<u128>> {
+    opt_flag(flags, key).map(|v| ledger::parse_u128(v, &format!("--{key}"))).transpose()
+}
+
+/// [E3] Remote mode from the `--noid-rpc` / `--noid-rpc-2` addresses the caller reads the Parano1d chain through (no opt-out flag).
+fn ledger_remote(flags: &HashMap<String, String>) -> bool {
+    remote_mode(&[opt_flag(flags, "noid-rpc"), opt_flag(flags, "noid-rpc-2")])
+}
+
+fn cmd_reserve(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &["config", "ledger", "id", "side", "chain", "asset", "noid-micro", "quote-units", "gas-wei", "noid-rpc", "noid-rpc-2", "now", "lock-timeout-secs"],
+        &[],
+    )?;
+    let config = MakerConfig::load(Path::new(req_flag(&flags, "config")?))?;
+    config.validate()?;
+    let side = match req_flag(&flags, "side")? {
+        "buy-noid" => QuoteSide::BuyNoid,
+        "sell-noid" => QuoteSide::SellNoid,
+        other => return Err(format!("--side: unknown side {other:?} (expected buy-noid or sell-noid)")),
+    };
+    let chain = MakerChain::from_str(req_flag(&flags, "chain")?)?;
+    let asset = MakerAsset::from_str(req_flag(&flags, "asset")?)?;
+    let market = config
+        .markets
+        .iter()
+        .find(|m| m.chain == chain && m.asset == asset && m.enabled)
+        .ok_or_else(|| format!("no enabled market {chain}/{} in the config", asset.as_str()))?;
+    let side_on = match side {
+        QuoteSide::BuyNoid => market.buy_noid_enabled,
+        QuoteSide::SellNoid => market.sell_noid_enabled,
+    };
+    if !side_on {
+        return Err(format!("{} is not enabled for {chain}/{}", side.as_str(), asset.as_str()));
+    }
+    let req = ledger::ReserveRequest {
+        id: req_flag(&flags, "id")?.to_string(),
+        side,
+        chain,
+        asset,
+        noid_micro: parse_u64_flag(&flags, "noid-micro")?.ok_or("missing --noid-micro")?,
+        quote_units: ledger_u128_flag(&flags, "quote-units")?.ok_or("missing --quote-units")?,
+        gas_reserved: ledger_u128_flag(&flags, "gas-wei")?.unwrap_or(0),
+        remote: ledger_remote(&flags),
+        now: parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix),
+    };
+    let path = PathBuf::from(req_flag(&flags, "ledger")?);
+    let limits = ledger::LedgerLimits::from_config(&config);
+    let summary = ledger::with_locked(&path, ledger_lock_timeout(&flags)?, Some(limits), true, |l| {
+        l.reserve(&req)?;
+        Ok(l.summary(req.now))
+    })?;
+    print_json(&json!({ "ok": true, "reserved": req.id, "remote": req.remote, "ledger": summary }))
+}
+
+fn cmd_release(args: &[String]) -> Res<()> {
+    let flags = parse_flags(args, &["ledger", "id", "outcome", "gas-wei-spent", "now", "lock-timeout-secs"], &[])?;
+    let id = req_flag(&flags, "id")?.to_string();
+    let outcome = ledger::ReservationStatus::parse_outcome(req_flag(&flags, "outcome")?)?;
+    let spent = ledger_u128_flag(&flags, "gas-wei-spent")?.unwrap_or(0);
+    let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    let path = PathBuf::from(req_flag(&flags, "ledger")?);
+    let summary = ledger::with_locked(&path, ledger_lock_timeout(&flags)?, None, true, |l| {
+        l.release(&id, outcome, spent, now)?;
+        Ok(l.summary(now))
+    })?;
+    print_json(&json!({ "ok": true, "released": id, "ledger": summary }))
+}
+
+fn cmd_ledger(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &["ledger", "check", "noid-micro", "quote-units", "noid-rpc", "noid-rpc-2", "now", "lock-timeout-secs"],
+        &[],
+    )?;
+    let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    let path = PathBuf::from(req_flag(&flags, "ledger")?);
+    let check = opt_flag(&flags, "check").map(str::to_string);
+    let noid = parse_u64_flag(&flags, "noid-micro")?;
+    let quote = ledger_u128_flag(&flags, "quote-units")?;
+    if check.is_none() && (noid.is_some() || quote.is_some()) {
+        return Err("--noid-micro and --quote-units need --check ID".to_string());
+    }
+    let remote = ledger_remote(&flags);
+    let out = ledger::with_locked(&path, ledger_lock_timeout(&flags)?, None, false, |l| {
+        if let Some(id) = &check {
+            l.recheck(id, noid, quote, remote, now)?;
+        }
+        Ok(json!({ "ok": true, "checked": check, "remote": remote, "ledger": l.summary(now), "reservations": l.reservations }))
+    })?;
+    print_json(&out)
 }
 
 // ---------------------------------------------------------------- maker status

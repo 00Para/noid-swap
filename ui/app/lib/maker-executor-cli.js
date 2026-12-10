@@ -236,8 +236,16 @@ function readStrictOwnerFile(filePath, maxBytes, errCodes, label) {
       throw new CliArgError(errCodes.invalid, `${label} must have link count 1`);
     }
     assertFileUid(st, errCodes.perms, label);
-    if ((st.mode & 0o077) !== 0) {
+    // [E5] POSIX mode bits; on Windows the parent folder's access list (the file inherits it).
+    if (!require("./maker-executor-state").modeIsOwnerOnly(st)) {
       throw new CliArgError(errCodes.perms, `${label} must be owner-only (mode 0600; no group/world access)`);
+    }
+    if (process.platform === "win32") {
+      try {
+        require("./maker-executor-state").ensureSafeStateDir(require("path").dirname(require("path").resolve(filePath)), { createIfMissing: false });
+      } catch {
+        throw new CliArgError(errCodes.perms, `${label} must sit in an owner-only folder (Windows access list)`);
+      }
     }
     if (st.size === 0 || st.size > maxBytes) {
       throw new CliArgError(errCodes.invalid, `${label} size is out of bounds`);

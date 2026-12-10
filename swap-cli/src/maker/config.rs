@@ -806,7 +806,7 @@ impl MakerRiskLimits {
         let any_btc_mainnet = markets.iter().any(|m| m.chain == MakerChain::BtcMainnet);
         if any_btc_mainnet && !BTC_MAINNET_ENABLED {
             return Err(
-                "btc-mainnet market is FAIL-CLOSED: btc_params::BTC_MAINNET_ENABLED is false (refusing mainnet until equiv/zkvm is upgraded and live signet verification completes)"
+                "btc-mainnet market refused: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
                     .to_string(),
             );
         }
@@ -836,7 +836,7 @@ pub fn validate_btc_address(label: &str, raw: &str) -> Result<(BtcNetwork, Strin
         BtcNetwork::Mainnet => {
             if !BTC_MAINNET_ENABLED {
                 return Err(format!(
-                    "{label}: mainnet Bitcoin address (bc1...) is FAIL-CLOSED while BTC_MAINNET_ENABLED = false"
+                    "{label}: mainnet Bitcoin address (bc1...) refused: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
                 ));
             }
             Ok((network, raw.to_ascii_lowercase()))

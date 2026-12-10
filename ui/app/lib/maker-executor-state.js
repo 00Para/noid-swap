@@ -24,6 +24,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const HV2 = require("./board/handover-v2");
+const runlock = require("./runlock");
 
 const STATE_SCHEMA = "no1d-maker-executor-state-v1";
 const STATE_VERSION = 1;
@@ -53,6 +54,51 @@ const QUOTE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const SIDES = new Set(["buy-noid", "sell-noid"]);
 const CHAINS = new Set(["eth", "sol", "btc"]);
+
+/**
+ * [E2 / I1] The exhaustive market allowlist. It mirrors swap-cli's MakerChain (eth-mainnet, eth-sepolia, eth-rehearsal, sol-mainnet, sol-devnet,
+ * sol-rehearsal = "localnet", btc-signet, btc-mainnet) and MakerAsset per chain. Every lookup refuses anything not listed here: there is no
+ * fallback to a rehearsal profile or to chain id 31337.
+ */
+const MARKET_NETWORKS = Object.freeze({
+  eth: Object.freeze({
+    mainnet: Object.freeze({ profile: "production", chainId: 1 }),
+    sepolia: Object.freeze({ profile: "sepolia", chainId: 11155111 }),
+    rehearsal: Object.freeze({ profile: "rehearsal", chainId: 31337 }),
+  }),
+  sol: Object.freeze({
+    mainnet: Object.freeze({ profile: "sol-mainnet" }),
+    devnet: Object.freeze({ profile: "sol-devnet" }),
+    localnet: Object.freeze({ profile: "sol-rehearsal" }),
+  }),
+  btc: Object.freeze({
+    mainnet: Object.freeze({}),
+    signet: Object.freeze({}),
+  }),
+});
+const MARKET_ASSETS = Object.freeze({
+  eth: Object.freeze(["ETH", "USDC", "USDT"]),
+  sol: Object.freeze(["SOL", "USDC", "USDT"]),
+  btc: Object.freeze(["BTC"]),
+});
+
+const own = (o, k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(o, k);
+
+/** Problem text for a (chain, network, asset) triple, or null when it is on the allowlist. `asset` may be omitted (null/undefined) to check the network only. */
+function marketProblem(chain, network, asset) {
+  if (!own(MARKET_NETWORKS, chain)) return `unknown maker chain ${JSON.stringify(String(chain)).slice(0, 40)}`;
+  if (!own(MARKET_NETWORKS[chain], network)) return `unknown ${chain} network ${JSON.stringify(String(network)).slice(0, 40)}`;
+  if (asset === undefined || asset === null) return null;
+  if (typeof asset !== "string" || !MARKET_ASSETS[chain].includes(asset.toUpperCase())) return `unknown ${chain} asset ${JSON.stringify(String(asset)).slice(0, 40)}`;
+  return null;
+}
+
+/** Throws ExecutorStateError("UNKNOWN_MARKET") unless the triple is on the allowlist; returns the network's spec ({ profile, chainId } for eth). */
+function marketSpec(chain, network, asset) {
+  const why = marketProblem(chain, network, asset);
+  if (why) throw new ExecutorStateError("UNKNOWN_MARKET", why);
+  return MARKET_NETWORKS[chain][network];
+}
 const QUOTE_STATUSES = new Set(["open", "taken", "closed"]);
 const ROLES = new Set(["alice", "bob"]);
 const TERMINAL_PHASES = new Set(["settled", "refunded", "recovered", "aborted"]);
@@ -183,6 +229,44 @@ function isPlainObject(v) {
     !Array.isArray(v) &&
     Object.getPrototypeOf(v) === Object.prototype
   );
+}
+
+/*
+ * [E5] Owner-only on every platform. POSIX: no group or other mode bits (`(mode & 0o077) === 0`) and the owner's uid. Windows: mode bits mean
+ * nothing there, so the state folder's access list is checked instead (desktop/lib/winacl.js: the user, SYSTEM and Administrators only,
+ * inheritance off) and the files in it inherit that list. The platform and the access-list functions can be injected for tests.
+ */
+let platformOverride = null;
+let windowsAcl = null;
+function currentPlatform() {
+  return platformOverride || process.platform;
+}
+function winAcl() {
+  if (!windowsAcl) windowsAcl = require("../../../desktop/lib/winacl"); // Windows only: never loaded on Linux/macOS (headless packaging)
+  return windowsAcl;
+}
+/** For tests: `{ platform, acl: { checkOwnerOnly(dir) -> {ok, why}, makeOwnerOnlyDir(dir) } }`; call with no argument to reset. */
+function configurePlatformForTests({ platform = null, acl = null } = {}) {
+  platformOverride = platform;
+  windowsAcl = acl;
+}
+/** True when a stat's mode allows only its owner (always true on Windows, where the folder access list decides). */
+function modeIsOwnerOnly(st) {
+  if (currentPlatform() === "win32") return true;
+  return (st.mode & 0o077) === 0;
+}
+/** Windows: the folder's access list must be owner-only; throws INSECURE_PERMISSIONS otherwise. No-op elsewhere. */
+function assertWindowsOwnerOnlyDir(dir) {
+  if (currentPlatform() !== "win32") return;
+  let res;
+  try {
+    res = winAcl().checkOwnerOnly(dir);
+  } catch {
+    res = { ok: false, why: "the folder's access list could not be read" };
+  }
+  if (!res || res.ok !== true) {
+    throw new ExecutorStateError("INSECURE_PERMISSIONS", `stateDir must be owner-only (${(res && res.why) || "access list check failed"})`);
+  }
 }
 
 function assertOwnerUid(st, label) {
@@ -443,9 +527,10 @@ function ensureSafeStateDir(stateDir, { createIfMissing = true } = {}) {
       throw new ExecutorStateError("INVALID_STATE_DIR", "stateDir is not a directory");
     }
     assertOwnerUid(st, "stateDir");
-    if ((st.mode & 0o077) !== 0) {
+    if (!modeIsOwnerOnly(st)) {
       throw new ExecutorStateError("INSECURE_PERMISSIONS", "stateDir must be owner-only (mode 0700)");
     }
+    assertWindowsOwnerOnlyDir(resolved);
   } catch (e) {
     if (e instanceof ExecutorStateError) throw e;
     if (!e || e.code !== "ENOENT") {
@@ -455,6 +540,13 @@ function ensureSafeStateDir(stateDir, { createIfMissing = true } = {}) {
   if (!exists) {
     if (!createIfMissing) return { exists: false, dir: resolved };
     fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    if (currentPlatform() === "win32") {
+      try {
+        winAcl().makeOwnerOnlyDir(resolved);
+      } catch {
+        throw new ExecutorStateError("INSECURE_PERMISSIONS", "stateDir could not be made owner-only");
+      }
+    }
     const st = fs.lstatSync(resolved);
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new ExecutorStateError("SYMLINK_REFUSED", "stateDir must be a real directory");
@@ -466,9 +558,10 @@ function ensureSafeStateDir(stateDir, { createIfMissing = true } = {}) {
     }
     const stAfter = fs.lstatSync(resolved);
     assertOwnerUid(stAfter, "stateDir");
-    if ((stAfter.mode & 0o077) !== 0) {
+    if (!modeIsOwnerOnly(stAfter)) {
       throw new ExecutorStateError("INSECURE_PERMISSIONS", "stateDir must be owner-only (mode 0700)");
     }
+    assertWindowsOwnerOnlyDir(resolved);
   }
   return { exists: true, dir: resolved };
 }
@@ -490,7 +583,7 @@ function readBoundedNoFollowWithStat(
       throw new ExecutorStateError("HARDLINK_REFUSED", "file must have link count 1");
     }
     assertOwnerUid(st, "file");
-    if (checkStrictPerms && (st.mode & 0o077) !== 0) {
+    if (checkStrictPerms && !modeIsOwnerOnly(st)) {
       throw new ExecutorStateError("INSECURE_PERMISSIONS", "file must be owner-only (mode 0600)");
     }
     if (expectDev !== null && st.dev !== expectDev) {
@@ -596,10 +689,43 @@ function readLinuxPidStartTime(pid) {
 }
 
 /**
+ * [E4] The process start time on every platform: Linux keeps the bare `/proc/<pid>/stat` starttime (the form older lock files hold);
+ * macOS and Windows use runlock.js `procStart` (`ps -o lstart=` / the PowerShell creation time), and this process's own value is read once
+ * (`ownProcStart`). Returns null when it cannot be read: a holder whose start time is unreadable is kept as alive (fail closed).
+ */
+function readPidStartTime(pid) {
+  if (process.platform === "linux") return readLinuxPidStartTime(pid);
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  const v = pid === process.pid ? runlock.ownProcStart(pid) : runlock.procStart(pid);
+  return typeof v === "string" && v.length > 0 && v.length <= 256 ? v : null;
+}
+
+/**
+ * [E4] A boot identity: Linux `boot_id`; macOS `kern.bootsessionuuid`; null elsewhere (Windows: the creation time in the start time is
+ * enough to tell a reused pid after a reboot).
+ */
+let darwinBootId;
+function readBootId() {
+  if (process.platform === "linux") return readLinuxBootId();
+  if (process.platform !== "darwin") return null;
+  if (darwinBootId === undefined) {
+    darwinBootId = null;
+    try {
+      const r = require("node:child_process").spawnSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", timeout: 5000 });
+      const out = r && r.status === 0 ? String(r.stdout).trim() : "";
+      if (/^[0-9A-Fa-f-]{8,64}$/.test(out)) darwinBootId = out;
+    } catch {
+      darwinBootId = null;
+    }
+  }
+  return darwinBootId;
+}
+
+/**
  * [H-11] Determine whether a lock payload's holder process is still alive, accounting for
  * Linux `boot_id` changes across reboots and `/proc/<pid>/stat` `starttime` across PID reuse.
  */
-function isLockHolderAlive(payload, { bootIdFn = readLinuxBootId, pidStartTimeFn = readLinuxPidStartTime, isPidAliveFn = isPidAlive } = {}) {
+function isLockHolderAlive(payload, { bootIdFn = readBootId, pidStartTimeFn = readPidStartTime, isPidAliveFn = isPidAlive } = {}) {
   if (!isPlainObject(payload) || typeof payload.pid !== "number" || !Number.isSafeInteger(payload.pid) || payload.pid <= 0) {
     return false;
   }
@@ -700,7 +826,7 @@ function acquireReclaimLock(dir, acquiredAt, holderIdentity, livenessOpts) {
     throw new ExecutorStateError("LOCK_HELD", "reclaim lock is not a single-link regular file");
   }
   assertOwnerUid(rStat, "reclaim lock");
-  if ((rStat.mode & 0o077) !== 0) {
+  if (!modeIsOwnerOnly(rStat)) {
     throw new ExecutorStateError("INSECURE_PERMISSIONS", "reclaim lock must be mode 0600");
   }
 
@@ -783,7 +909,7 @@ function tryCleanupOrphanLockHardlink(dir, lockPath, st1, livenessOpts) {
         cst.isFile() &&
         cst.dev === st1.dev &&
         cst.ino === st1.ino &&
-        (cst.mode & 0o077) === 0
+        modeIsOwnerOnly(cst)
       ) {
         assertOwnerUid(cst, "orphan lock temp");
         matches.push({ path: candidate, stat: cst });
@@ -827,7 +953,7 @@ function tryCleanupOrphanLockHardlink(dir, lockPath, st1, livenessOpts) {
  * Refuses symlinks, non-owner/loose permissions, and live locks fail-closed.
  * Explicit stale-PID reclaim is serialized via a stale-reclaimable reclaim lock, verifies
  * `dev` + `ino` + `nlink === 1` (recovering crash-orphan `nlink === 2` temp links from dead
- * holders) + `uid === geteuid()` + `0600` + dead holder (`boot_id` + `pid_starttime` on Linux)
+ * holders) + `uid === geteuid()` + `0600` + dead holder (`boot_id` + `pid_starttime` on Linux, macOS and Windows: [E4])
  * immediately before unlink; `release()` verifies `dev`, `ino`, `pid`, and ownership `nonce`.
  */
 function acquireExecutorLock(stateDir, opts = {}) {
@@ -838,8 +964,8 @@ function acquireExecutorLock(stateDir, opts = {}) {
   if (!Number.isSafeInteger(acquiredAt) || acquiredAt < 0) {
     throw new ExecutorStateError("INVALID_TIME", "lock timestamp must be a non-negative safe integer");
   }
-  const bootIdFn = typeof opts.bootIdFn === "function" ? opts.bootIdFn : readLinuxBootId;
-  const pidStartTimeFn = typeof opts.pidStartTimeFn === "function" ? opts.pidStartTimeFn : readLinuxPidStartTime;
+  const bootIdFn = typeof opts.bootIdFn === "function" ? opts.bootIdFn : readBootId;
+  const pidStartTimeFn = typeof opts.pidStartTimeFn === "function" ? opts.pidStartTimeFn : readPidStartTime;
   const isPidAliveFn = typeof opts.isPidAliveFn === "function" ? opts.isPidAliveFn : isPidAlive;
   const livenessOpts = { bootIdFn, pidStartTimeFn, isPidAliveFn };
 
@@ -934,7 +1060,7 @@ function acquireExecutorLock(stateDir, opts = {}) {
       throw new ExecutorStateError("LOCK_HELD", "existing lockfile is not a single-link regular file");
     }
     assertOwnerUid(st, "lockfile");
-    if ((st.mode & 0o077) !== 0) {
+    if (!modeIsOwnerOnly(st)) {
       throw new ExecutorStateError("INSECURE_PERMISSIONS", "existing lockfile must be mode 0600");
     }
     if (opts.allowStaleReclaim !== true) {
@@ -959,7 +1085,7 @@ function acquireExecutorLock(stateDir, opts = {}) {
         throw new ExecutorStateError("LOCK_HELD", "existing lockfile is not a single-link regular file");
       }
       assertOwnerUid(st1, "lockfile");
-      if ((st1.mode & 0o077) !== 0) {
+      if (!modeIsOwnerOnly(st1)) {
         throw new ExecutorStateError("INSECURE_PERMISSIONS", "existing lockfile must be mode 0600");
       }
       // [H-11] Recover from crash between linkSync(tmp, lockPath) and unlinkSync(tmp).
@@ -1102,11 +1228,9 @@ function validateQuoteEntry(qid, entry) {
   }
   if (!SIDES.has(entry.side)) throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].side invalid`);
   if (!CHAINS.has(entry.chain)) throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].chain invalid`);
-  if (typeof entry.network !== "string" || entry.network.length === 0) {
-    throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].network invalid`);
-  }
-  if (typeof entry.asset !== "string" || entry.asset.length === 0) {
-    throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].asset invalid`);
+  {
+    const why = marketProblem(entry.chain, entry.network, entry.asset);
+    if (why) throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}]: ${why}`);
   }
   if (!Number.isInteger(entry.contract_version) || entry.contract_version < 1 || entry.contract_version > 2) {
     throw new ExecutorStateError("INVALID_SCHEMA", `quoteMap[${qid}].contract_version invalid`);
@@ -1189,11 +1313,9 @@ function validateSwapEntry(swapId, entry) {
   }
   if (!SIDES.has(entry.side)) throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}].side invalid`);
   if (!CHAINS.has(entry.chain)) throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}].chain invalid`);
-  if (typeof entry.network !== "string" || entry.network.length === 0) {
-    throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}].network invalid`);
-  }
-  if (typeof entry.asset !== "string" || entry.asset.length === 0) {
-    throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}].asset invalid`);
+  {
+    const why = marketProblem(entry.chain, entry.network, entry.asset);
+    if (why) throw new ExecutorStateError("INVALID_SCHEMA", `activeSwaps[${swapId}]: ${why}`);
   }
   assertPositiveIntStr(entry.fill_noid_micro, `activeSwaps[${swapId}].fill_noid_micro`);
   assertPositiveIntStr(entry.locked_quote_units, `activeSwaps[${swapId}].locked_quote_units`);
@@ -1589,6 +1711,10 @@ module.exports = {
   MAX_TERMINAL_SWAPS_RETAINED,
   CLOSED_QUOTE_RETENTION_S,
   ExecutorStateError,
+  MARKET_NETWORKS,
+  MARKET_ASSETS,
+  marketProblem,
+  marketSpec,
   normalizeHashlock,
   strictParseStateJson,
   fsyncDirBestEffort,
@@ -1597,6 +1723,10 @@ module.exports = {
   isPidAlive,
   readLinuxBootId,
   readLinuxPidStartTime,
+  readBootId,
+  readPidStartTime,
+  modeIsOwnerOnly,
+  configurePlatformForTests,
   isLockHolderAlive,
   acquireExecutorLock,
   createEmptyExecutorState,

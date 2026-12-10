@@ -506,8 +506,12 @@ pub fn poll_eth_chain_health_for_plan(
     };
 
     let gates = eth_profile.gates();
-    let expected_chain_ids = gates.eth_chain_ids.unwrap_or(&[]);
     let mut dual_issues: Vec<String> = Vec::new();
+    // [E2 / I1] A profile without a pinned chain id list is a health failure, never "any chain id".
+    let expected_chain_ids = gates.eth_chain_ids.unwrap_or(&[]);
+    if expected_chain_ids.is_empty() {
+        dual_issues.push(format!("{chain}: the profile pins no Ethereum chain id; refusing"));
+    }
     let mut immut_issues: Vec<String> = Vec::new();
 
     if !plan.check_native && !plan.check_erc20 {
@@ -1226,7 +1230,7 @@ pub fn poll_btc_chain_health(
             dual_rpc_ok: false,
             program_immutable_ok: false,
             issues: vec![
-                "btc-mainnet is FAIL-CLOSED: BTC_MAINNET_ENABLED = false (refusing mainnet health attestation)"
+                "btc-mainnet health attestation refused: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
                     .to_string(),
             ],
         };
