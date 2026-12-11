@@ -291,3 +291,5 @@ body.program.on-swap .lp-root { grid-column: 1 / -1; }
   .lp-stepper { margin-left: 0; }
 }
 .lp-infobar > span:nth-child(2) { flex: 1 1 320px; min-width: 0; }
+.lp-stepper-i.halted { color: var(--alarm); border-color: var(--alarm-rule); box-shadow: 0 0 0 3px var(--alarm-bg); }
+.lp-stepper-i.halted .lp-stepper-n { background: var(--alarm); border-color: var(--alarm); color: #1a0705; }

@@ -395,7 +395,10 @@ const TRANSIENT_READ_ERROR_RE =
   /\b(transport|timed out|timeout|connection (?:closed|reset|refused)|econn[a-z]*|etimedout|ehostunreach|enetunreach|eai_again|socket hang up|is in use by another swap-cli command|cannot resolve|failed to connect|temporarily unavailable|http 5\d\d|http 429|tip skew too large|is not synced|trails (?:the )?(?:wall )?clock|node lags)\b/i;
 
 /** Producer halt reasons that must stay a halt (a person clears them): the kill switch. Everything else the producer reports is a wait. */
-const STICKY_PRODUCER_REASON_RE = /kill[ _-]?switch/i;
+// A producer halt that names one of these is a safety event, never a pause that heals itself: a node or contract that lied once must not be
+// trusted again because its next answer looks fine. Kill switch, contract code hash / bytecode (I11), T21, wrong chain (testnet, isolated
+// mining, ABI), checkpoint, vault successor, corrupt or tampered records, broken invariants. Node lag, a stale price, a short read stay waits.
+const STICKY_PRODUCER_REASON_RE = /kill[ _-]?switch|code[ _-]?hash|bytecode|\bt21\b|wrong[ _-]?chain|testnet=true|isolated[ _-]?mining|abi version mismatch|checkpoint|successor|corrupt|tamper|invariant/i;
 function producerReasonsSticky(reasons) {
   return Array.isArray(reasons) && reasons.some((r) => typeof r === "string" && STICKY_PRODUCER_REASON_RE.test(r));
 }

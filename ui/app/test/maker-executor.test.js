@@ -595,6 +595,58 @@ test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli wr
   }
 });
 
+test("1e. Safety reasons from the producer (contract code hash / I11, T21, wrong chain, checkpoint, successor, corrupt records) stay a sticky halt; node lag stays a wait", async () => {
+  const sticky = [
+    "dual-RPC Ethereum HTLC bytecode hash disagreement: primary=0xaa vs second=0xbb",
+    "pinned HTLC_CODE_HASH (0x01) or HTLC_POSEIDON_V2_CODE_HASH (0x02) does not match",
+    "T21 producer disagreement marker tripped: quoting and new locks halted",
+    "remote Parano1d mode: parano1d preflight: node reports testnet=true (isolated test network); quoting halted (active swaps keep running)",
+    "remote Parano1d mode: preflight or checkpoint check failed; quoting halted (active swaps keep running)",
+    "vault successor opening does not match embedded receipt successor",
+    "corrupt open_swaps accounting: unexpected end of file",
+  ];
+  const waits = [
+    "remote Parano1d mode: parano1d preflight: tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s): node lags (F5); quoting halted (active swaps keep running)",
+    "price feed error: noid book stale",
+  ];
+  for (const reason of [...sticky, ...waits]) {
+    const dir = makeTempDir();
+    try {
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: N.generateSecretKey(),
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: [reason], quotes: [] }),
+        relay: makeRelayMock(),
+        ethVerify: verifyEthEip191,
+        adapters: makeLiveAdapters(),
+      });
+      await exec.start(BASE_NOW);
+      const r = await exec.pollQuotes(BASE_NOW);
+      if (sticky.includes(reason)) {
+        assert.equal(r.code, "SNAPSHOT_HALTED", reason);
+        assert.equal(exec.state.halted, true, `sticky: ${reason}`);
+        assert.equal(exec.waiting, null);
+        // the same reason gone on the next snapshot does NOT resume: a human clears the halt
+        await exec.pollQuotes(BASE_NOW + 1);
+        assert.equal(exec.state.halted, true, `still halted: ${reason}`);
+      } else {
+        assert.equal(r.code, "PRODUCER_PAUSED", reason);
+        assert.equal(exec.state.halted, false, `a wait: ${reason}`);
+      }
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
 // ------------------------------------------------------------------ 2. Full Mocked E2E sell-noid
 
 test("2. Full E2E sell-noid: publish -> take -> accept -> bob_addresses -> bundle -> checked -> fund-htlc (tombstone-first) -> reveal -> settle", async () => {

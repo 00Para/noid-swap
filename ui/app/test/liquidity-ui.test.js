@@ -185,7 +185,12 @@ test("program page: the funding card offers Fund the vault (amount posted as typ
   const root = page.byId("lp-root");
   const byText = (t) => root.all((n) => n.tag === "button" && textOf(n).trim() === t)[0];
   assert.match(textOf(root), /Liquidity vault/);
+  assert.match(textOf(root), /hot wallet Send here/, "the hot wallet's badge says what to do");
   assert.match(textOf(root), /Stopped for safety/);
+  const stepper = root.all((n) => (n.className || "").split(" ").includes("lp-stepper"))[0];
+  assert.ok(stepper, "the header shows the steps");
+  assert.match(textOf(stepper), /! Stopped/, "halted: step 3 is the stopped state");
+  assert.doesNotMatch(textOf(stepper), /✓\s*Live/, "halted: Live is never ticked");
   assert.match(textOf(root), /The NOID price moved too fast\. Your offers were withdrawn/);
   assert.match(textOf(root), /price jump/, "the raw reason stays under Details");
   const amt = page.byId("lp-fund-amount");

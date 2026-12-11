@@ -609,7 +609,11 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
             secondary = primary.replace(/\/+$/, "") === preset.first ? preset.second : preset.first;
             autoSecond = true;
           }
-          return { primary, secondary, remote: e.remote === true, autoSecond };
+          // remote exactly as swap-cli decides it (any endpoint off this machine, the automatic second one included): the 2,000 NOID and
+          // one-swap caps it then enforces are the ones the panel shows
+          const { noidUrlRemote } = require("./makercontrol");
+          const remote = e.remote === true || [primary, secondary].some((u) => u && noidUrlRemote(u));
+          return { primary, secondary, remote, autoSecond };
         },
         // the network's second Ethereum node: the one set, else a default (Sepolia has none in the settings' defaults)
         ethRpc: (network) => {
@@ -660,6 +664,7 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       // the stall recorder (logs/stalls.log): every console request is timed, and a blocked main process names the one in flight
       const stalls = cmd.selfTest ? null : mod("stallwatch").createStallWatch({ dataDir });
       program.stallLog = stalls ? stalls.file : null;
+      program.stalls = stalls;
       const wrappedHandler = (req, res) => {
         if (stalls && res && typeof res.end === "function") {
           const done = stalls.request(req && req.method, req && req.url);
@@ -713,13 +718,11 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
     // the page reports its own long tasks as "[stall] ..." console lines (operator.js); they go to the same log
     try {
       const wc = windowCtl.webContents;
-      if (program.stallLog && wc && typeof wc.on === "function") {
-        const sw = mod("stallwatch");
-        const pageStalls = sw.createStallWatch({ dataDir, intervalMs: 60 * 60 * 1000, thresholdMs: Number.MAX_SAFE_INTEGER });
+      if (program.stalls && wc && typeof wc.on === "function") {
         wc.on("console-message", (...args) => {
           const first = args[0];
           const msg = first && typeof first === "object" && typeof first.message === "string" ? first.message : args[2];
-          if (typeof msg === "string" && msg.startsWith("[stall] ")) pageStalls.pageLine(msg);
+          if (typeof msg === "string" && msg.startsWith("[stall] ")) program.stalls.pageLine(msg);
         });
       }
     } catch {

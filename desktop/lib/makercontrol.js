@@ -1446,4 +1446,30 @@ function minimalEnv(platform, extra) {
   return { ...out, ...extra };
 }
 
-module.exports = { createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, PAUSE };
+/**
+ * swap-cli's `is_remote_noid_url` (maker/remote.rs): an endpoint is remote unless its host is localhost, *.localhost or a loopback IP. An IPv6
+ * host counts only when written in brackets; an address that does not parse, or carries a user name or password, is remote (fail closed).
+ */
+function noidUrlRemote(url) {
+  if (typeof url !== "string" || !url.trim()) return true;
+  let u;
+  try {
+    u = new URL(url.trim());
+  } catch {
+    return true;
+  }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return true;
+  const authority = url.trim().split("://")[1] || "";
+  let host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (host.startsWith("[")) {
+    if (!authority.startsWith(host)) return true;
+    host = host.slice(1, -1);
+  }
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return false;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return false;
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return false;
+  return true;
+}
+
+module.exports = { noidUrlRemote, createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, PAUSE };

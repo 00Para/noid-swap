@@ -909,8 +909,9 @@ test("soak F7: saving new node settings restarts a running engine on them (recov
 });
 
 test("soak D3: the second node the program filled in is reported once, by host only", async (t) => {
-  const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: "https://rpc1.no1dwallet.tech", remote: false, autoSecond: true }) });
+  const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: "https://rpc1.no1dwallet.tech", remote: true, autoSecond: true }) });
   assert.equal(r.ctl.status().autoSecondNode, "rpc1.no1dwallet.tech");
+  assert.equal(r.ctl.status().remoteCaps.noid, "2,000 NOID", "the automatic public node makes the pair remote, as swap-cli enforces");
   const r2 = rig(t);
   assert.equal(r2.ctl.status().autoSecondNode, null);
 });
@@ -926,4 +927,10 @@ test("soak: settings and a vault confirmed by 0.8.0 (a price address in maker-ui
   assert.equal(hash, expect, "the 0.8.0 fingerprint formula is unchanged for a price address");
   const r2 = mc.createMakerControl({ ...r.deps });
   assert.equal(r2.status().draft.priceUrl, good.priceUrl, "a relaunch shows the confirmed price address");
+});
+
+test("soak audit: a Parano1d endpoint is remote exactly as swap-cli decides it (any host off this machine; brackets for IPv6; credentials or junk fail closed)", () => {
+  const { noidUrlRemote } = require("../lib/makercontrol");
+  for (const u of ["http://127.0.0.1:9332", "http://127.8.9.10:1/", "http://localhost:9332", "http://node.localhost:1", "http://[::1]:9332", "http://LOCALHOST.:9332"]) assert.equal(noidUrlRemote(u), false, u);
+  for (const u of ["https://rpc1.no1dwallet.tech", "https://rpc2.no1dwallet.tech/", "http://192.168.1.4:9332", "http://user:pw@127.0.0.1:9332", "not a url", "", null, "ftp://127.0.0.1"]) assert.equal(noidUrlRemote(u), true, String(u));
 });

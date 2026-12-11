@@ -303,22 +303,24 @@
     const a = ui.addresses || {};
     const offerDone = !!(ui.check && ui.check.ok && ui.check.hash === s.configHash) || !!s.armed;
     const fundDone = !!a.vaultFunded;
-    const liveDone = !!s.live;
+    // stopped for safety: step 3 is not "done", it is the one that needs the person (a halted state, never a tick)
+    const halted = !!(s.live && s.halted);
+    const liveDone = !!s.live && !halted;
     const steps = [
       ["1", "Offer", offerDone],
       ["2", "Fund", fundDone],
       ["3", "Live", liveDone],
     ];
-    const active = steps.findIndex(([, , d]) => !d);
+    const active = halted ? -1 : steps.findIndex(([, , d]) => !d);
     return el(
       "ol",
       { class: "lp-stepper", "aria-label": "Progress" },
       steps.map(([n, label, done], i) =>
         el(
           "li",
-          { class: `lp-stepper-i ${done ? "done" : i === active ? "active" : "pending"}`, "aria-current": i === active ? "step" : null },
-          el("span", { class: "lp-stepper-n", "aria-hidden": "true", text: done ? "✓" : n }),
-          el("span", { text: label }),
+          { class: `lp-stepper-i ${halted && i === 2 ? "halted" : done ? "done" : i === active ? "active" : "pending"}`, "aria-current": i === active || (halted && i === 2) ? "step" : null },
+          el("span", { class: "lp-stepper-n", "aria-hidden": "true", text: halted && i === 2 ? "!" : done ? "✓" : n }),
+          el("span", { text: halted && i === 2 ? "Stopped" : label }),
         ),
       ),
     );
@@ -471,7 +473,7 @@
       el(
         "div",
         { class: "lp-kvcard" },
-        addressRow(["NOID", " hot wallet"], a.hotWallet, a.hotWallet ? "Send the NOID to sell here first." : "Made by the first settings check.", "noid", a.hotWallet ? ["", "Step 1"] : ["pending", "Not made yet"]),
+        addressRow(["NOID", " hot wallet"], a.hotWallet, a.hotWallet ? "Send the NOID to sell here first." : "Made by the first settings check.", "noid", a.hotWallet ? ["", "Send here"] : ["pending", "Not made yet"]),
         addressRow("Liquidity vault", a.vaultRoot, vaultLine, "vault", !a.vaultRoot ? ["pending", "Made at go live"] : a.vaultFunded ? ["ok", "Funded"] : ["warn", "Waiting for deposit"]),
       canFund
         ? el(
