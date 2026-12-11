@@ -35,6 +35,30 @@ const { execFile } = require("node:child_process");
 
 const ob = require("./orderbook");
 const obView = require("./orderbook-view");
+
+/**
+ * The NOID HTLC contract version the engine quotes and swaps with on a network. Every mainnet uses v1: v2 (the fixed-fee close) has
+ * never run live (docs/htlc-v2-fixed-fee.md), the program refuses it on mainnet (runsettings.js, swapset.js) and `swap-cli new-bob`
+ * requires the bundle's version, so a v2 mainnet offer could not be taken in the app. A test network uses its default.
+ */
+function engineContractVersion(netSpec) {
+  if (!netSpec || typeof netSpec !== "object") throw new Error("engineContractVersion: a network spec is required");
+  const cv = netSpec.isMainnet === true ? 1 : netSpec.defaultContractVersion;
+  if (!Array.isArray(netSpec.contractVersions) || !netSpec.contractVersions.includes(cv)) {
+    throw new Error(`contract version ${cv} is not allowed on ${netSpec.chain}/${netSpec.network}`);
+  }
+  return cv;
+}
+
+/** The version a swap runs with: the engine's for its network, and it must equal the one its order was published with (fail closed). */
+function swapContractVersion(swap, netSpec) {
+  const cv = engineContractVersion(netSpec);
+  const snap = swap && swap.order_snapshot;
+  if (snap && snap.contract_version !== undefined && snap.contract_version !== null && Number(snap.contract_version) !== cv) {
+    throw new Error(`swap ${String(swap.swap_id || "").slice(0, 16)}: its order names contract version ${snap.contract_version}, the engine uses ${cv} on this network`);
+  }
+  return cv;
+}
 const HV2 = require("./board/handover-v2");
 const note = require("./board/note");
 const giftwrap = require("./board/giftwrap");
@@ -1397,7 +1421,7 @@ function createCliAdapters(opts = {}) {
           "--profile",
           profile,
           "--contract-version",
-          String(spec.netSpec.defaultContractVersion),
+          String(swapContractVersion(swap, spec.netSpec)),
           "--passphrase-env",
           passArg(),
         ];
@@ -1515,7 +1539,7 @@ function createCliAdapters(opts = {}) {
           "--profile",
           ethProfileForNetwork(swap.network),
           "--contract-version",
-          String(spec.netSpec.defaultContractVersion),
+          String(swapContractVersion(swap, spec.netSpec)),
         ];
         if (isErc20) {
           args.push(
@@ -2194,7 +2218,8 @@ class MakerExecutor extends EventEmitter {
       throw new ExecutorStateError("INVALID_CONFIG", "minWrapPowBits must be an integer in 0..40");
     }
     this.wrapBackdateS = opts.wrapBackdateS === undefined ? giftwrap.TWO_DAYS : opts.wrapBackdateS;
-    this.acceptValidS = opts.acceptValidS === undefined ? HV2.DEFAULT_ACCEPT_VALID_S : opts.acceptValidS;
+    // undefined: each order's network decides (HV2.acceptValidSForOrder: 600 s on Ethereum mainnet, 540 s on Sepolia)
+    this.acceptValidS = opts.acceptValidS === undefined ? undefined : opts.acceptValidS;
     this.hcLeadMax = opts.hcLeadMax === undefined ? 50 : opts.hcLeadMax;
     this.maxInFlightWraps =
       Number.isSafeInteger(opts.maxInFlightWraps) && opts.maxInFlightWraps >= 1 && opts.maxInFlightWraps <= 256
@@ -3706,7 +3731,7 @@ class MakerExecutor extends EventEmitter {
         continue;
       }
 
-      const contractVersion = gate.netSpec.defaultContractVersion;
+      const contractVersion = engineContractVersion(gate.netSpec);
 
       if (!this.live) {
         this._logDryRun("would_publish", {
@@ -5810,6 +5835,8 @@ function acknowledgeParkedSwap(stateDir, swapIdOrPrefix, opts = {}) {
 }
 
 module.exports = {
+  engineContractVersion,
+  swapContractVersion,
   acknowledgeParkedSwap,
   PRESETS,
   REQUIRED_LIVE_ADAPTERS,

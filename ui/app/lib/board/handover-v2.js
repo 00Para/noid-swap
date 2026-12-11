@@ -27,7 +27,7 @@
  *     BTC 02/03 parity malleability.
  *   - Fail-closed canonical `swap-cli` bundle validation (`SwapPublic` / `SolSwapPublic` /
  *     `BtcSwapPublic`) requiring every critical field for that chain & asset.
- *   - Short commitment window (`valid_until_ts`, default 120s, max 300s) enforced on both
+ *   - Short commitment window (`valid_until_ts`, per network: 600 s Ethereum mainnet, 540 s Sepolia, else 120 s; max 600 s) enforced on both
  *     `tick(at)` and incoming pre-check messages.
  *   - Fail-closed production gate: mainnet requires `allowProduction: true` AND pinned
  *     contract/program match (`sol/mainnet` is pinned via `SOL_PINNED_PROGRAMS.mainnet` and
@@ -88,7 +88,24 @@ const MAX_TAKE_POW_BITS = 32;
 
 const DEFAULT_ACCEPT_VALID_S = 120;
 const MIN_ACCEPT_VALID_S = 10;
-const MAX_ACCEPT_VALID_S = 300;
+const MAX_ACCEPT_VALID_S = 600;
+
+/**
+ * v0.8.0: the maker's commitment window (`valid_until_ts`) per network. Every phase before "checked" ends with it on both sides, so
+ * it is the whole time an in-app taker has, after the maker's accept, to join, fund his swap key and approve the lock, and the longest
+ * a take can hold a maker's slot. Bounded by the take-check: the window plus the maker's funding latency (60 s) and a margin (120 s)
+ * must fit in the room above its full slack at the planning-fast block time (20 s a block): mainnet 48 blocks = 960 s, Sepolia
+ * 38 blocks = 760 s (`swap-cli maker take-check`, v0.8.0 taker timing notes). Other networks keep the 120 s default.
+ */
+const ACCEPT_WINDOWS = Object.freeze({
+  eth: Object.freeze({ mainnet: 600, sepolia: 540 }),
+});
+
+/** The commitment window a maker gives on an order's network (seconds). */
+function acceptValidSForOrder(order) {
+  const byChain = order && Object.prototype.hasOwnProperty.call(ACCEPT_WINDOWS, order.chain) ? ACCEPT_WINDOWS[order.chain] : null;
+  return byChain && Object.prototype.hasOwnProperty.call(byChain, order.network) ? byChain[order.network] : DEFAULT_ACCEPT_VALID_S;
+}
 const ACCEPT_CLOCK_SKEW_S = 60;
 
 const ROLLING_DAY_S = 86_400;
@@ -2010,7 +2027,7 @@ class HandoverV2 {
     const minTakePowBits = cfg.minTakePowBits === undefined ? MIN_TAKE_POW_BITS : cfg.minTakePowBits;
     assertPowBits(minTakePowBits);
 
-    const acceptValidS = cfg.acceptValidS === undefined ? DEFAULT_ACCEPT_VALID_S : cfg.acceptValidS;
+    const acceptValidS = cfg.acceptValidS === undefined ? acceptValidSForOrder(cfg.order) : cfg.acceptValidS;
     if (!Number.isSafeInteger(acceptValidS) || acceptValidS < MIN_ACCEPT_VALID_S || acceptValidS > MAX_ACCEPT_VALID_S) {
       throw new Error(`acceptValidS must be an integer between ${MIN_ACCEPT_VALID_S} and ${MAX_ACCEPT_VALID_S}`);
     }
@@ -3435,6 +3452,8 @@ module.exports = {
   MIN_CONFIGURABLE_POW_BITS,
   MAX_TAKE_POW_BITS,
   DEFAULT_ACCEPT_VALID_S,
+  ACCEPT_WINDOWS,
+  acceptValidSForOrder,
   MIN_ACCEPT_VALID_S,
   MAX_ACCEPT_VALID_S,
   ROLLING_DAY_S,
