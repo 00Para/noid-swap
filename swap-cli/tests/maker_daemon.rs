@@ -6518,7 +6518,7 @@ fn audit_medium2_and_low2_btc_dry_run_health_enforcement_and_required_block_id()
     );
 }
 
-/// v0.8.0 P1 deadline slack: `maker take-check` answers on stdout with exit 0, accept or refuse; other chains are refused. Each Ethereum
+/// v0.8.0 P1 deadline slack: `maker take-check` answers on stdout with exit 0, accept or refuse; Solana by its own profile, Bitcoin refused. Each Ethereum
 /// profile is judged by its own slack (mainnet 1,800 s / 60 blocks; the test networks smaller), and no flag overrides it.
 #[test]
 fn take_check_judges_each_profile_by_its_own_slack_and_refuses_other_chains() {
@@ -6563,7 +6563,15 @@ fn take_check_judges_each_profile_by_its_own_slack_and_refuses_other_chains() {
         }
     }
 
-    for chain in ["sol-mainnet", "btc-signet"] {
+    // Solana is judged by its own profile's slack since the L2/Solana maker; Bitcoin is still refused
+    let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", "sol-mainnet", "--noid-tip", &tip, "--now", &now]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], true, "{out}");
+    assert_eq!(v["chain"], "sol-mainnet");
+    assert_eq!(v["profile"], "sol-mainnet");
+
+    for chain in ["btc-mainnet", "btc-signet"] {
         let (ok, out, _) = run_cli(&["maker", "take-check", "--chain", chain, "--noid-tip", &tip]);
         assert!(ok);
         let v: serde_json::Value = serde_json::from_str(&out).expect("json");
