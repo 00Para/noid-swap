@@ -5125,3 +5125,42 @@ test("v0.8.0 P1-5: a swap's Ethereum gas is summed from live.js results and rele
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("v0.8.0 L2: a live Base or Arbitrum quote (with its gas reservation) is published at the maker's Ethereum address, on its own chain", async () => {
+  for (const [chain, asset, units] of [["base", "USDC", "5000000"], ["arbitrum", "ETH", "100000000000000"]]) {
+    const dir = makeTempDir();
+    try {
+      const relay = makeRelayMock();
+      const clock = BASE_NOW;
+      const quote = { ...makeQuoteItem({ quote_id: `${chain}-sell-t0-l2test0001`, chain, network: "mainnet", asset, quote_units: units }), gas_reserved_wei: "20000000000000" };
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: N.generateSecretKey(),
+        now: () => clock,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        allowProduction: true,
+        addresses: { makerNoid: MAKER_NOID, ethAddress: MAKER_ETH.address },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [quote] }),
+        relay,
+        ethVerify: verifyEthEip191,
+        adapters: { ...makeLiveAdapters(), realCli: true, supportedChains: Object.freeze(["eth", "base", "arbitrum"]) },
+      });
+      await exec.start(clock);
+      const res = await exec.pollQuotes(clock);
+      assert.deepEqual(res.skipped, [], `${chain}: ${JSON.stringify(res)}`);
+      assert.equal(res.published.length, 1, chain);
+      const entry = Object.values(exec.state.quoteMap)[0];
+      assert.equal(entry.chain, chain);
+      assert.equal(entry.network, "mainnet");
+      assert.equal(entry.maker_quote_addr.toLowerCase(), MAKER_ETH.address.toLowerCase(), "the maker's one EVM address");
+      assert.equal(entry.gas_reserved_wei, "20000000000000");
+      await exec.stop();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

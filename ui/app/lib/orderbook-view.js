@@ -14,6 +14,8 @@
 
 const fs = require("node:fs");
 const ob = require("./orderbook");
+/** The maker chains whose quotes may carry a gas reservation (swap-cli's EVM maker chains). */
+const GAS_RESERVED_CHAINS = new Set(["eth", "base", "arbitrum"]);
 const solInv = require("./sol-invitation");
 
 const MAX_MAKER_QUOTES_BYTES = 512 * 1024;
@@ -884,8 +886,9 @@ function parseMakerQuotesJson(rawJson, opts = {}) {
     if (!effPriceRes.ok) return effPriceRes;
     let gasReservedWei = null;
     if (q.gas_reserved_wei !== undefined) {
-      if (typeof q.gas_reserved_wei !== "string" || !/^(0|[1-9][0-9]{0,29})$/.test(q.gas_reserved_wei) || q.chain !== "eth") {
-        return fail("INVALID_FIELD", `quotes[${idx}].gas_reserved_wei must be a decimal wei amount on an Ethereum quote.`);
+      // swap-cli reserves gas on every EVM maker chain (its is_eth(): Ethereum, Base, Arbitrum), never on Solana or Bitcoin
+      if (typeof q.gas_reserved_wei !== "string" || !/^(0|[1-9][0-9]{0,29})$/.test(q.gas_reserved_wei) || !GAS_RESERVED_CHAINS.has(q.chain)) {
+        return fail("INVALID_FIELD", `quotes[${idx}].gas_reserved_wei must be a decimal wei amount on an Ethereum, Base or Arbitrum quote.`);
       }
       gasReservedWei = q.gas_reserved_wei;
     }

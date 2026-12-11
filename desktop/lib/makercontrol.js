@@ -77,6 +77,20 @@ function pinnedIn(n) {
 const networkSpec = (network) => (typeof network === "string" && Object.prototype.hasOwnProperty.call(MAKER_NETWORKS, network) ? MAKER_NETWORKS[network] : null);
 /** The engine's (chain, network) for an active swap -> the draft network key, or null for a market not offered here. */
 const networkOfSwap = (code, net) => Object.keys(MAKER_NETWORKS).find((k) => MAKER_NETWORKS[k].code === (code || "eth") && MAKER_NETWORKS[k].net === net) || null;
+/**
+ * The Ethereum-type nodes the maker uses on a draft network: the program's own settings for that network's profile (eth.<profile>), never
+ * another network's. The second is the one set, else a default (Sepolia has none in the settings' defaults; an L2 test network has none at
+ * all). An unknown network has none. `ps` is ui/app/lib/programsettings (its default second nodes).
+ */
+function makerEthNodes(ethSettings, network, ps) {
+  const spec = networkSpec(network);
+  if (!spec) return { primary: null, secondary: null };
+  const eth = ethSettings && typeof ethSettings === "object" ? ethSettings : {};
+  const e = (Object.prototype.hasOwnProperty.call(eth, spec.profile) && eth[spec.profile]) || {};
+  const extra = ps && ps.EXTRA_ETH_MAINNET_RPCS && Object.prototype.hasOwnProperty.call(ps.EXTRA_ETH_MAINNET_RPCS, spec.profile) ? ps.EXTRA_ETH_MAINNET_RPCS[spec.profile].rpc2 : null;
+  const fallback2 = spec.profile === "production" ? (ps && ps.PRODUCTION_ETH_RPC2) || null : spec.profile === "sepolia" ? "https://sepolia.gateway.tenderly.co" : extra;
+  return { primary: e.rpc || null, secondary: e.rpc2 || (e.rpc ? fallback2 : null) };
+}
 function ethFeeSettings(network) {
   const spec = networkSpec(network);
   return spec && spec.mainnet && spec.fees ? { ...spec.fees } : {};
@@ -1278,10 +1292,11 @@ function createMakerControl(depsIn) {
     return n ? MAKER_NETWORKS[n].profile : s.network === "mainnet" ? "production" : s.network;
   };
 
-  /** The draft networks of the swaps still active: from the running engine, else from its saved state (after a quit, before it restarts). */
+  /** The draft networks of the swaps still active: from the running engine's last report, else (no engine running: after a quit, a crash or
+   * a drain) from its saved state, which a stopped engine no longer changes. */
   function activeNetworksNow() {
     let list = activeSwaps();
-    if (!lastHostStatus) {
+    if (!host || !lastHostStatus) {
       try {
         const st = fs.existsSync(paths.executorState) ? JSON.parse(fs.readFileSync(paths.executorState, "utf8")) : null;
         list = st && st.activeSwaps && typeof st.activeSwaps === "object" ? Object.values(st.activeSwaps).filter((s) => s && s.terminal_phase === null) : [];
@@ -1566,4 +1581,4 @@ function noidUrlRemote(url) {
   return true;
 }
 
-module.exports = { noidUrlRemote, createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, MAKER_NETWORKS, PAUSE };
+module.exports = { noidUrlRemote, createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, MAKER_NETWORKS, makerEthNodes, PAUSE };

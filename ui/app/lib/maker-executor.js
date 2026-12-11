@@ -3388,7 +3388,9 @@ class MakerExecutor extends EventEmitter {
       this.addresses.quoteAddresses && this.addresses.quoteAddresses[`${q.chain}:${q.network}`];
     const byChain =
       this.addresses.quoteAddresses && this.addresses.quoteAddresses[q.chain];
-    const makerQuoteAddr = byChainNet || byChain || this.addresses[`${q.chain}Address`] || null;
+    // the maker's Ethereum key is one address on every EVM chain: a Base or Arbitrum quote is paid to it unless an address is set for that chain
+    const evmAddr = isEvmChain(q.chain) ? this.addresses.ethAddress || (this.addresses.quoteAddresses && this.addresses.quoteAddresses.eth) || null : null;
+    const makerQuoteAddr = byChainNet || byChain || this.addresses[`${q.chain}Address`] || evmAddr || null;
     const btcPubkey = q.btc_pubkey || this.addresses.btcPubkey || null;
     const btcAddress = q.btc_address || this.addresses.btcAddress || null;
     return { makerNoid, makerQuoteAddr, btcPubkey, btcAddress };

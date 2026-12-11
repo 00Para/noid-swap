@@ -615,18 +615,8 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
           const remote = e.remote === true || [primary, secondary].some((u) => u && noidUrlRemote(u));
           return { primary, secondary, remote, autoSecond };
         },
-        // the network's own nodes (eth.<profile>: production, sepolia, base, arbitrum ...), never another network's: the second is the one
-        // set, else a default (Sepolia has none in the settings' defaults; an L2 test network has none at all). An unknown network has none.
-        ethRpc: (network) => {
-          const nets = mod("makercontrol").MAKER_NETWORKS;
-          if (typeof network !== "string" || !Object.prototype.hasOwnProperty.call(nets, network)) return { primary: null, secondary: null };
-          const spec = nets[network];
-          const eth = makerSettings().eth || {};
-          const e = (Object.prototype.hasOwnProperty.call(eth, spec.profile) && eth[spec.profile]) || {};
-          const extra = Object.prototype.hasOwnProperty.call(programsettings.EXTRA_ETH_MAINNET_RPCS, spec.profile) ? programsettings.EXTRA_ETH_MAINNET_RPCS[spec.profile].rpc2 : null;
-          const fallback2 = spec.profile === "production" ? programsettings.PRODUCTION_ETH_RPC2 : spec.profile === "sepolia" ? "https://sepolia.gateway.tenderly.co" : extra;
-          return { primary: e.rpc || null, secondary: e.rpc2 || (e.rpc ? fallback2 : null) };
-        },
+        // the network's own nodes (eth.<profile>), never another network's (makercontrol.makerEthNodes)
+        ethRpc: (network) => mod("makercontrol").makerEthNodes(makerSettings().eth, network, programsettings),
         // soak decision D6: no relays set means the three the Offers board itself reads and posts to
         relays: () => {
           const b = makerSettings().board;

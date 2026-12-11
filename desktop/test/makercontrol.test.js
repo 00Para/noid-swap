@@ -1038,3 +1038,32 @@ test("L2: going live on one network while a swap is still active on another is r
   host.child.say({ activeSwaps: [], recoveryPending: false, degraded: false });
   assert.deepEqual(await r.ctl.requestLive(next.hash), { ok: true, live: true });
 });
+
+test("L2: the maker's nodes are the network's own settings (eth.<profile>) with its default second node; an unknown network has none", () => {
+  const ps = require("../../ui/app/lib/programsettings");
+  const eth = ps.defaults().eth;
+  const nodes = (n, e = eth) => mc.makerEthNodes(e, n, ps);
+  assert.deepEqual(nodes("mainnet"), { primary: eth.production.rpc, secondary: eth.production.rpc2 });
+  assert.equal(nodes("sepolia").primary, eth.sepolia.rpc);
+  assert.deepEqual(nodes("base-mainnet"), { primary: eth.base.rpc, secondary: eth.base.rpc2 });
+  assert.deepEqual(nodes("arbitrum-mainnet"), { primary: eth.arbitrum.rpc, secondary: eth.arbitrum.rpc2 });
+  for (const n of ["base-sepolia", "arbitrum-sepolia", "optimism-mainnet", "base", null, "__proto__", "constructor"]) assert.deepEqual(nodes(n), { primary: null, secondary: null }, String(n));
+  // a Base node set without a second one gets Base's default second node, never Ethereum's or Sepolia's
+  assert.deepEqual(nodes("base-mainnet", { base: { rpc: "https://my-base.example", rpc2: null } }), { primary: "https://my-base.example", secondary: ps.EXTRA_ETH_MAINNET_RPCS.base.rpc2 });
+  assert.deepEqual(nodes("mainnet", { production: { rpc: "https://my-eth.example" } }), { primary: "https://my-eth.example", secondary: ps.PRODUCTION_ETH_RPC2 });
+});
+
+test("L2: with no engine running, the cross-network guard reads the engine's saved state (a stale report is not trusted)", async (t) => {
+  const r = rig(t);
+  const first = await r.ctl.setDraft({ ...draft, network: "mainnet" });
+  assert.deepEqual(await r.ctl.requestLive(first.hash), { ok: true, live: true });
+  r.spawns.find((s) => s.bin === "electron").child.say({ activeSwaps: [], recoveryPending: false, degraded: false });
+  await r.ctl.stop();
+  // the saved state still holds an Ethereum swap (the last report said none)
+  fs.writeFileSync(r.ctl.paths.executorState, JSON.stringify({ activeSwaps: { x: { chain: "eth", network: "mainnet", terminal_phase: null }, y: { chain: "eth", network: "sepolia", terminal_phase: "settled" } } }));
+  const next = await r.ctl.setDraft({ ...draft, network: "arbitrum-mainnet", assets: ["ETH"] });
+  assert.equal(next.ok, true);
+  await assert.rejects(() => r.ctl.requestLive(next.hash), /still active on Ethereum: let it finish/);
+  fs.writeFileSync(r.ctl.paths.executorState, JSON.stringify({ activeSwaps: { x: { chain: "eth", network: "mainnet", terminal_phase: "settled" } } }));
+  assert.deepEqual(await r.ctl.requestLive(next.hash), { ok: true, live: true });
+});
