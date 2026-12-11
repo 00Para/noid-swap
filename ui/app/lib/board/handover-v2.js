@@ -73,6 +73,12 @@ const ETH_CHAIN_IDS = Object.freeze({
   mainnet: 1,
   sepolia: 11155111,
 });
+/** The chain id an EVM bundle must name, by chain then network (a Base swap is never checked against Ethereum's ids). */
+const EVM_CHAIN_IDS = Object.freeze({
+  eth: ETH_CHAIN_IDS,
+  base: Object.freeze({ mainnet: 8453, sepolia: 84532 }),
+  arbitrum: Object.freeze({ mainnet: 42161, sepolia: 421614 }),
+});
 
 const MAX_CONTENT_CHARS = 60_000;
 const MAX_BUNDLE_CHARS = 40_000;
@@ -129,7 +135,10 @@ const DEFAULT_LIMITS = Object.freeze({
   checkedSlackS: 300,
 });
 
-const CHAINS = Object.freeze(["eth", "sol", "btc"]);
+const CHAINS = Object.freeze(["eth", "base", "arbitrum", "sol", "btc"]);
+/** The EVM chains: one address form, one signature form, one pinned-contract rule (each network its own pins). */
+const EVM_CHAINS = Object.freeze(["eth", "base", "arbitrum"]);
+const isEvm = (chain) => typeof chain === "string" && EVM_CHAINS.includes(chain);
 const SIDES = Object.freeze(["buy-noid", "sell-noid"]);
 const DECLINE_REASONS = Object.freeze([
   "busy",
@@ -370,7 +379,7 @@ function parsePositiveBigIntInput(val, name) {
 
 function eqCounterAddr(chain, a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
-  return chain === "eth" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  return isEvm(chain) ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function newSwapId() {
@@ -378,7 +387,7 @@ function newSwapId() {
 }
 
 function signingTargetOf(order, spec) {
-  if (order.chain === "eth") return spec.pinnedContract;
+  if (isEvm(order.chain)) return spec.pinnedContract;
   if (order.chain === "sol") return spec.pinnedProgram;
   if (order.chain === "btc") return BTC_SIGNING_TARGET;
   throw new Error(`unsupported chain "${String(order.chain)}"`);
@@ -600,14 +609,14 @@ function validateProductionGate(order, cfg = {}) {
   }
 
   let pinnedContract = null;
-  if (chain === "eth") {
+  if (isEvm(chain)) {
     if (asset === "USDT" || asset === "USDC") {
       pinnedContract = netSpec.pinnedErc20Contract;
       if (typeof pinnedContract !== "string" || !pinnedContract) {
-        return bad("UNPINNED_CONTRACT", `No pinned ERC-20 HTLC contract for eth/${network}.`);
+        return bad("UNPINNED_CONTRACT", `No pinned ERC-20 HTLC contract for ${chain}/${network}.`);
       }
       if (typeof assetSpec.tokenAddress !== "string" || !assetSpec.tokenAddress) {
-        return bad("UNPINNED_TOKEN", `No pinned token address for eth/${network}/${asset}.`);
+        return bad("UNPINNED_TOKEN", `No pinned token address for ${chain}/${network}/${asset}.`);
       }
       const orderTok = order.token;
       const cfgTok = cfg.token;
@@ -619,14 +628,14 @@ function validateProductionGate(order, cfg = {}) {
       for (const suppliedToken of [orderTok, cfgTok]) {
         if (suppliedToken !== undefined && suppliedToken !== null) {
           if (!eqCounterAddr("eth", suppliedToken, assetSpec.tokenAddress)) {
-            return bad("TOKEN_MISMATCH", `Token ${suppliedToken} does not match pinned ${asset} on eth/${network}.`);
+            return bad("TOKEN_MISMATCH", `Token ${suppliedToken} does not match pinned ${asset} on ${chain}/${network}.`);
           }
         }
       }
     } else {
       pinnedContract = netSpec.pinnedContract;
       if (typeof pinnedContract !== "string" || !pinnedContract) {
-        return bad("UNPINNED_CONTRACT", `No pinned native ETH HTLC contract for eth/${network}.`);
+        return bad("UNPINNED_CONTRACT", `No pinned native ETH HTLC contract for ${chain}/${network}.`);
       }
       if (
         (order.token !== undefined && order.token !== null) ||
@@ -647,7 +656,7 @@ function validateProductionGate(order, cfg = {}) {
         if (!eqCounterAddr("eth", suppliedContract, pinnedContract)) {
           return bad(
             "CONTRACT_MISMATCH",
-            `Contract ${suppliedContract} does not match pinned contract for eth/${network}/${asset}.`,
+            `Contract ${suppliedContract} does not match pinned contract for ${chain}/${network}/${asset}.`,
           );
         }
       }
@@ -983,7 +992,7 @@ function decodeSolSignature64(sig) {
 
 function sigSyntaxOk(chain, sig) {
   if (typeof sig !== "string") return false;
-  if (chain === "eth") {
+  if (isEvm(chain)) {
     if (!ETH_SIG_RE.test(sig)) return false;
     const v = parseInt(sig.slice(130), 16);
     return v === 27 || v === 28;
@@ -1055,7 +1064,7 @@ function verifyCounterpartySig({ chain, text, sig, address, btcPubkey = null, et
     if (typeof text !== "string" || !text.startsWith(SIGNING_DOMAIN_PREFIX)) return false;
     if (typeof sig !== "string") return false;
 
-    if (chain === "eth") {
+    if (isEvm(chain)) {
       const verifier = ethVerify === undefined || ethVerify === null ? defaultEthVerify : ethVerify;
       if (typeof verifier !== "function") return false;
       if (!sigSyntaxOk("eth", sig)) return false;
@@ -2951,7 +2960,7 @@ class HandoverV2 {
     const wantQuote = BigInt(s.lockedQuoteUnits);
     let hc;
 
-    if (order.chain === "eth") {
+    if (isEvm(order.chain)) {
       const params = bundle.params;
       if (!isPlainObject(params)) return fail("bundle", "ETH bundle missing params object");
       hc = params.h_create;
@@ -2970,14 +2979,15 @@ class HandoverV2 {
       }
       const eth = params.eth;
       if (!isPlainObject(eth)) return fail("bundle", "ETH bundle missing params.eth");
-      const expectedChainId = ETH_CHAIN_IDS[order.network];
+      const ids = EVM_CHAIN_IDS[order.chain];
+      const expectedChainId = ids && Object.prototype.hasOwnProperty.call(ids, order.network) ? ids[order.network] : null;
       if (!Number.isSafeInteger(eth.chain_id) || eth.chain_id !== expectedChainId) {
         return fail("terms", "ETH bundle eth.chain_id missing or mismatched");
       }
       if (typeof eth.bob_sender !== "string" || !eqCounterAddr("eth", eth.bob_sender, s.bob.counterAddr)) {
         return fail("bundle", "ETH bundle eth.bob_sender missing or mismatched");
       }
-      const aliceEthChk = validateQuoteAddress("eth", order.network, order.asset, eth.alice_receiver, this.specOpts);
+      const aliceEthChk = validateQuoteAddress(order.chain, order.network, order.asset, eth.alice_receiver, this.specOpts);
       if (
         !aliceEthChk.ok ||
         eqCounterAddr("eth", eth.alice_receiver, s.bob.counterAddr) ||

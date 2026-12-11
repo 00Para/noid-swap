@@ -6,7 +6,7 @@ const assert = require("node:assert/strict");
 const ST = require("../lib/maker-executor-state");
 
 test("every allowlisted market is accepted, with the swap-cli profile and chain id", () => {
-  assert.deepEqual(Object.keys(ST.MARKET_NETWORKS), ["eth", "sol", "btc"]);
+  assert.deepEqual(Object.keys(ST.MARKET_NETWORKS), ["eth", "base", "arbitrum", "sol", "btc"]);
   assert.deepEqual(ST.marketSpec("eth", "mainnet", "ETH"), { profile: "production", chainId: 1 });
   assert.deepEqual(ST.marketSpec("eth", "sepolia", "usdc"), { profile: "sepolia", chainId: 11155111 });
   assert.deepEqual(ST.marketSpec("eth", "rehearsal", "USDT"), { profile: "rehearsal", chainId: 31337 });
@@ -16,6 +16,18 @@ test("every allowlisted market is accepted, with the swap-cli profile and chain 
   assert.equal(ST.marketProblem("btc", "signet", "BTC"), null);
   assert.equal(ST.marketProblem("btc", "mainnet", "btc"), null);
   assert.equal(ST.marketProblem("eth", "mainnet"), null, "network-only check");
+  // v0.8.0 L2: Base and Arbitrum on their own profiles and chain ids; USDT on Arbitrum One only
+  for (const [c, n, profile, chainId, assets] of [
+    ["base", "mainnet", "base", 8453, ["ETH", "USDC"]],
+    ["base", "sepolia", "base-sepolia", 84532, ["ETH", "USDC"]],
+    ["arbitrum", "mainnet", "arbitrum", 42161, ["ETH", "USDC", "USDT"]],
+    ["arbitrum", "sepolia", "arbitrum-sepolia", 421614, ["ETH", "USDC"]],
+  ]) {
+    for (const a of assets) assert.deepEqual(ST.marketSpec(c, n, a.toLowerCase()), { profile, chainId, assets }, `${c}/${n}/${a}`);
+  }
+  assert.deepEqual([...ST.EVM_CHAINS], ["eth", "base", "arbitrum"]);
+  assert.equal(ST.isEvmChain("base"), true);
+  assert.equal(ST.isEvmChain("sol"), false);
 });
 
 test("unknown chains, networks and assets are refused, never mapped to a default", () => {
@@ -33,7 +45,13 @@ test("unknown chains, networks and assets are refused, never mapped to a default
     ["btc", "regtest", "BTC"],
     ["btc", "testnet", "BTC"],
     ["btc", "mainnet", "USDC"],
-    ["base", "mainnet", "ETH"],
+    ["base", "mainnet", "USDT"],
+    ["base", "sepolia", "USDT"],
+    ["arbitrum", "sepolia", "USDT"],
+    ["base", "rehearsal", "ETH"],
+    ["arbitrum", "devnet", "ETH"],
+    ["optimism", "mainnet", "ETH"],
+    ["base", "mainnet", "SOL"],
     ["", "mainnet", "ETH"],
     ["__proto__", "mainnet", "ETH"],
     ["eth", "__proto__", "ETH"],
@@ -55,9 +73,9 @@ test("the executor source has no rehearsal / 31337 fallback left", () => {
     assert.ok(i >= 0, name);
     return src.slice(i, src.indexOf("\n}\n", i));
   };
-  for (const f of ["ethProfileForNetwork", "solProfileForNetwork", "ethChainIdForNetwork"]) {
+  for (const f of ["evmMarketSpec", "ethProfileFor", "solProfileForNetwork", "ethChainIdFor"]) {
     const b = body(f);
-    assert.match(b, /marketSpec\(/, f);
+    assert.match(b, /[mM]arketSpec\(/, f);
     assert.doesNotMatch(b, /return "?(rehearsal|sol-rehearsal|31337)"?;/, f);
   }
 });
@@ -88,4 +106,31 @@ test("state load refuses an active swap or quote on an unknown market", () => {
     // any other schema complaint is fine for this test; the market itself must not be the problem
     assert.doesNotMatch(e.message, /unknown (eth|maker)/);
   }
+});
+
+test("v0.8.0 L2: a Base or Arbitrum swap's live.js commands name its own chain id, with the mainnet fee flags on mainnet only", async () => {
+  const { createCliAdapters } = require("../lib/maker-executor");
+  for (const [chain, network, chainId, mainnet] of [
+    ["base", "mainnet", "8453", true],
+    ["base", "sepolia", "84532", false],
+    ["arbitrum", "mainnet", "42161", true],
+    ["arbitrum", "sepolia", "421614", false],
+    ["eth", "mainnet", "1", true],
+  ]) {
+    const calls = [];
+    const execFn = async (bin, args) => {
+      calls.push(args);
+      return { stdout: "{}", stderr: "", json: {} };
+    };
+    const fees = mainnet ? { ethMaxFeeGwei: "2", ethPriorityFeeGwei: "0.01" } : {};
+    const a = createCliAdapters({ execFn, ethKeyFile: "/k", ethRpc: "http://127.0.0.1:8545", ethSweepTo: "0x" + "1".repeat(40), live: true, ...fees });
+    await a.sweepCounter({ chain, network, swap_file: "/s.json" }, {});
+    const args = calls[0];
+    assert.equal(args[args.indexOf("--chain-id") + 1], chainId, `${chain}/${network}`);
+    assert.equal(args.includes("--mainnet"), mainnet, `${chain}/${network}`);
+    if (mainnet) assert.equal(args[args.indexOf("--max-fee-gwei") + 1], "2");
+  }
+  const a = createCliAdapters({ execFn: async () => ({ stdout: "{}", stderr: "", json: {} }), ethKeyFile: "/k", ethRpc: "http://127.0.0.1:8545" });
+  await assert.rejects(() => a.sweepCounter({ chain: "optimism", network: "mainnet", swap_file: "/s.json" }, { to: "0x" + "1".repeat(40) }), (e) => e.code === "UNSUPPORTED_CHAIN");
+  await assert.rejects(() => a.sweepCounter({ chain: "base", network: "rehearsal", swap_file: "/s.json" }, { to: "0x" + "1".repeat(40) }), (e) => e.code === "UNKNOWN_MARKET");
 });

@@ -4840,7 +4840,7 @@ test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedCha
     let clock = BASE_NOW;
     let fundHtlcCalls = 0;
 
-    // 1. Verify createCliAdapters exposes supportedChains: ["eth"] (frozen) and realCli: true
+    // 1. Verify createCliAdapters exposes supportedChains: the EVM chains (frozen) and realCli: true
     const realCliAdapters = createCliAdapters({
       live: false,
       swapCliBin: "/bin/false",
@@ -4850,7 +4850,7 @@ test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedCha
       singleNodeOk: true,
     });
     assert.equal(realCliAdapters.realCli, true);
-    assert.deepEqual(realCliAdapters.supportedChains, ["eth"]);
+    assert.deepEqual(realCliAdapters.supportedChains, ["eth", "base", "arbitrum"]);
     assert.equal(Object.isFrozen(realCliAdapters.supportedChains), true);
 
     const solAddr = makeSolKeypair("audit-sol-main").address;

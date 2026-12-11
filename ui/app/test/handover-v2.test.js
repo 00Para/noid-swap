@@ -3631,3 +3631,21 @@ test("25. [Track 3B Audit LOW-3] isProductionNetwork derives strictly from CHAIN
   assert.equal(HV2.isProductionNetwork("__proto__", "mainnet"), false);
   assert.equal(HV2.isProductionNetwork("eth", "constructor"), false);
 });
+
+test("v0.8.0 L2 maker: Base and Arbitrum orders pass the production gate on their own pins; no pin, no unlisted asset, no other L2", () => {
+  for (const [chain, asset] of [["base", "ETH"], ["base", "USDC"], ["arbitrum", "ETH"], ["arbitrum", "USDC"], ["arbitrum", "USDT"]]) {
+    const net = ob.CHAIN_SPECS[chain].networks.mainnet;
+    const noOptIn = HV2.validateProductionGate({ chain, network: "mainnet", asset }, {});
+    assert.equal(noOptIn.code, "PRODUCTION_OPT_IN_REQUIRED", `${chain}/${asset}`);
+    const r = HV2.validateProductionGate({ chain, network: "mainnet", asset }, { allowProduction: true });
+    assert.equal(r.ok, true, `${chain}/${asset}: ${r.why}`);
+    assert.equal(r.pinnedContract, asset === "ETH" ? net.pinnedContract : net.pinnedErc20Contract);
+    // the Ethereum mainnet contract is not Base's or Arbitrum's: a rogue contract is refused by the chain's own pin
+    const rogue = HV2.validateProductionGate({ chain, network: "mainnet", asset, contract: "0x3333333333333333333333333333333333333333" }, { allowProduction: true });
+    assert.equal(rogue.code, "CONTRACT_MISMATCH");
+  }
+  assert.equal(HV2.validateProductionGate({ chain: "base", network: "mainnet", asset: "USDT" }, { allowProduction: true }).code, "UNSUPPORTED_ASSET");
+  // the L2 test networks have no pinned contract in this build: refused, never mapped to another network's
+  for (const chain of ["base", "arbitrum"]) assert.equal(HV2.validateProductionGate({ chain, network: "sepolia", asset: "ETH" }, {}).code, "UNPINNED_CONTRACT");
+  assert.equal(HV2.validateProductionGate({ chain: "optimism", network: "mainnet", asset: "ETH" }, { allowProduction: true }).code, "UNSUPPORTED_CHAIN");
+});

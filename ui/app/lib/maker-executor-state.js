@@ -53,18 +53,30 @@ const QUOTE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const SIDES = new Set(["buy-noid", "sell-noid"]);
-const CHAINS = new Set(["eth", "sol", "btc"]);
+const CHAINS = new Set(["eth", "base", "arbitrum", "sol", "btc"]);
+/** The EVM chains: an EVM swap is run by eth/scripts/live.js on its profile, whichever of them it is on. */
+const EVM_CHAINS = new Set(["eth", "base", "arbitrum"]);
+const isEvmChain = (chain) => typeof chain === "string" && EVM_CHAINS.has(chain);
 
 /**
- * [E2 / I1] The exhaustive market allowlist. It mirrors swap-cli's MakerChain (eth-mainnet, eth-sepolia, eth-rehearsal, sol-mainnet, sol-devnet,
- * sol-rehearsal = "localnet", btc-signet, btc-mainnet) and MakerAsset per chain. Every lookup refuses anything not listed here: there is no
- * fallback to a rehearsal profile or to chain id 31337.
+ * [E2 / I1] The exhaustive market allowlist. It mirrors swap-cli's MakerChain (eth-mainnet, eth-sepolia, eth-rehearsal, base-mainnet,
+ * base-sepolia, arbitrum-mainnet, arbitrum-sepolia, sol-mainnet, sol-devnet, sol-rehearsal = "localnet", btc-signet, btc-mainnet) and MakerAsset
+ * per chain; a network with its own `assets` narrows them (USDT has a pinned token on Arbitrum One only). Every lookup refuses anything not
+ * listed here: there is no fallback to a rehearsal profile or to chain id 31337.
  */
 const MARKET_NETWORKS = Object.freeze({
   eth: Object.freeze({
     mainnet: Object.freeze({ profile: "production", chainId: 1 }),
     sepolia: Object.freeze({ profile: "sepolia", chainId: 11155111 }),
     rehearsal: Object.freeze({ profile: "rehearsal", chainId: 31337 }),
+  }),
+  base: Object.freeze({
+    mainnet: Object.freeze({ profile: "base", chainId: 8453, assets: Object.freeze(["ETH", "USDC"]) }),
+    sepolia: Object.freeze({ profile: "base-sepolia", chainId: 84532, assets: Object.freeze(["ETH", "USDC"]) }),
+  }),
+  arbitrum: Object.freeze({
+    mainnet: Object.freeze({ profile: "arbitrum", chainId: 42161, assets: Object.freeze(["ETH", "USDC", "USDT"]) }),
+    sepolia: Object.freeze({ profile: "arbitrum-sepolia", chainId: 421614, assets: Object.freeze(["ETH", "USDC"]) }),
   }),
   sol: Object.freeze({
     mainnet: Object.freeze({ profile: "sol-mainnet" }),
@@ -78,6 +90,8 @@ const MARKET_NETWORKS = Object.freeze({
 });
 const MARKET_ASSETS = Object.freeze({
   eth: Object.freeze(["ETH", "USDC", "USDT"]),
+  base: Object.freeze(["ETH", "USDC"]),
+  arbitrum: Object.freeze(["ETH", "USDC", "USDT"]),
   sol: Object.freeze(["SOL", "USDC", "USDT"]),
   btc: Object.freeze(["BTC"]),
 });
@@ -89,7 +103,8 @@ function marketProblem(chain, network, asset) {
   if (!own(MARKET_NETWORKS, chain)) return `unknown maker chain ${JSON.stringify(String(chain)).slice(0, 40)}`;
   if (!own(MARKET_NETWORKS[chain], network)) return `unknown ${chain} network ${JSON.stringify(String(network)).slice(0, 40)}`;
   if (asset === undefined || asset === null) return null;
-  if (typeof asset !== "string" || !MARKET_ASSETS[chain].includes(asset.toUpperCase())) return `unknown ${chain} asset ${JSON.stringify(String(asset)).slice(0, 40)}`;
+  const assets = MARKET_NETWORKS[chain][network].assets || MARKET_ASSETS[chain];
+  if (typeof asset !== "string" || !assets.includes(asset.toUpperCase())) return `unknown ${chain} asset ${JSON.stringify(String(asset)).slice(0, 40)}`;
   return null;
 }
 
@@ -1724,6 +1739,8 @@ module.exports = {
   ExecutorStateError,
   MARKET_NETWORKS,
   MARKET_ASSETS,
+  EVM_CHAINS,
+  isEvmChain,
   marketProblem,
   marketSpec,
   normalizeHashlock,

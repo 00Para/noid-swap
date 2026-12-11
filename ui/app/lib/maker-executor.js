@@ -75,6 +75,7 @@ const {
   normalizeHashlock,
   marketProblem,
   marketSpec,
+  isEvmChain,
   fsyncDirBestEffort,
   readBoundedNoFollow,
   acquireExecutorLock,
@@ -651,17 +652,23 @@ function makerChainName(chain, network) {
   return chain === "sol" && network === "localnet" ? "sol-rehearsal" : `${chain}-${network}`;
 }
 
-// [E2 / I1] Exhaustive: an unknown network throws (UNKNOWN_MARKET); nothing ever falls back to the rehearsal profile or chain id 31337.
-function ethProfileForNetwork(network) {
-  return marketSpec("eth", network).profile;
+// [E2 / I1] Exhaustive: an unknown chain or network throws (UNKNOWN_MARKET); nothing ever falls back to the rehearsal profile or chain id
+// 31337, and an L2 swap is never given Ethereum's profile or chain id.
+function evmMarketSpec(chain, network) {
+  if (!isEvmChain(chain)) throw new ExecutorStateError("UNKNOWN_MARKET", `not an EVM maker chain: ${JSON.stringify(String(chain)).slice(0, 40)}`);
+  return marketSpec(chain, network);
+}
+
+function ethProfileFor(chain, network) {
+  return evmMarketSpec(chain, network).profile;
 }
 
 function solProfileForNetwork(network) {
   return marketSpec("sol", network).profile;
 }
 
-function ethChainIdForNetwork(network) {
-  return marketSpec("eth", network).chainId;
+function ethChainIdFor(chain, network) {
+  return evmMarketSpec(chain, network).chainId;
 }
 
 function resolveAdapterTimeouts(opts = {}) {
@@ -978,9 +985,9 @@ function createCliAdapters(opts = {}) {
   const adapters = {
     // N-7: the executor treats a fund-htlc answer without a `submit.verdict` as "not sent" only for the real CLI adapters.
     realCli: true,
-    // Fail-closed chain execution scope for real CLI adapters: only Ethereum (`eth`) has complete,
-    // chaos-tested CLI execution adapters (`sol` and `btc` are refused before quote publication or take acceptance).
-    supportedChains: Object.freeze(["eth"]),
+    // Fail-closed chain execution scope for real CLI adapters: the EVM chains (Ethereum, Base, Arbitrum: one live.js path, each on its own
+    // profile and chain id) have complete CLI execution adapters (`sol` and `btc` are refused before quote publication or take acceptance).
+    supportedChains: Object.freeze(["eth", "base", "arbitrum"]),
 
     async mmVaultSync({ vaultPath = vaultPathDefault, dryRun } = {}) {
       const vp = requireNonEmptyStr(vaultPath, "vaultPath");
@@ -1148,7 +1155,7 @@ function createCliAdapters(opts = {}) {
         null;
 
       let counterAddr = null;
-      if (chain === "eth") {
+      if (isEvmChain(chain)) {
         const kf = ethKeyRef();
         const args = [ethLiveScript, "address", "--key-file", kf];
         if (expectedCounter) args.push("--expect", expectedCounter);
@@ -1193,7 +1200,7 @@ function createCliAdapters(opts = {}) {
       const chain = actionArgs.chain || swap.chain;
       const text = requireNonEmptyStr(actionArgs.text, "signMessage.text");
 
-      if (chain === "eth") {
+      if (isEvmChain(chain)) {
         const kf = ethKeyRef();
         const messageHex = "0x" + Buffer.from(text, "utf8").toString("hex");
         const res = await invoke(
@@ -1226,7 +1233,7 @@ function createCliAdapters(opts = {}) {
 
     async checkBobReady(swap = {}) {
       const chain = swap.chain;
-      if (chain === "eth") {
+      if (isEvmChain(chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
         const kf = ethKeyRef();
 
@@ -1384,7 +1391,7 @@ function createCliAdapters(opts = {}) {
         };
       }
 
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const isErc20 = swap.asset === "USDT" || swap.asset === "USDC";
         const ethContract = requireNonEmptyStr(
           isErc20 ? spec.netSpec.pinnedErc20Contract : spec.netSpec.pinnedContract,
@@ -1394,8 +1401,8 @@ function createCliAdapters(opts = {}) {
           (actionArgs && actionArgs.alice_counter_addr) || orderSnap.maker_quote_addr || opts.ethAliceReceiver,
           "ethReceiver",
         );
-        const chainId = String(ethChainIdForNetwork(swap.network));
-        const profile = ethProfileForNetwork(swap.network);
+        const chainId = String(ethChainIdFor(swap.chain, swap.network));
+        const profile = ethProfileFor(swap.chain, swap.network);
         const args = [
           "new-alice",
           "--out",
@@ -1514,7 +1521,7 @@ function createCliAdapters(opts = {}) {
         return { exit_code: 0, digest, swap_file: outSwap };
       }
 
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const isErc20 = swap.asset === "USDT" || swap.asset === "USDC";
         const ethContract = requireNonEmptyStr(
           isErc20 ? spec.netSpec.pinnedErc20Contract : spec.netSpec.pinnedContract,
@@ -1531,13 +1538,13 @@ function createCliAdapters(opts = {}) {
           "--amount",
           amountMicro,
           "--eth-chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
           "--eth-contract",
           ethContract,
           "--eth-sender",
           bobSender,
           "--profile",
-          ethProfileForNetwork(swap.network),
+          ethProfileFor(swap.chain, swap.network),
           "--contract-version",
           String(swapContractVersion(swap, spec.netSpec)),
         ];
@@ -1605,7 +1612,7 @@ function createCliAdapters(opts = {}) {
         }
         appendTransportFlags(args, urls);
         if (isLive) args.push("--write");
-      } else if (swap.chain === "eth") {
+      } else if (isEvmChain(swap.chain)) {
         // Positional FILE (never `--swap`) for `swap-cli tick`.
         const flagsBuilt = buildEthObserveFlags(swap, nowArg, callOpts);
         args = ["tick", swapFile, ...flagsBuilt.args];
@@ -1616,7 +1623,7 @@ function createCliAdapters(opts = {}) {
       }
 
       const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
-      const json = requireJsonObject(res, "tickSwap", swap.chain === "eth" ? ETH_TICK_REQUIRED_KEYS : TICK_REQUIRED_KEYS);
+      const json = requireJsonObject(res, "tickSwap", isEvmChain(swap.chain) ? ETH_TICK_REQUIRED_KEYS : TICK_REQUIRED_KEYS);
       const out = { ...json };
       const normalizedPhase = out.phase ?? out.phase_after ?? out.next_phase ?? null;
       if (normalizedPhase !== null) out.phase = normalizedPhase;
@@ -1630,8 +1637,8 @@ function createCliAdapters(opts = {}) {
      */
     async cancelIntent(swap, nowArg, { walletChecked = false } = {}) {
       const swapFile = requireNonEmptyStr(swap && swap.swap_file, "swap_file");
-      if (!swap || swap.chain !== "eth") {
-        return { cancelled: false, refused: true, message: "intent --cancel is wired for chain eth only" };
+      if (!swap || !isEvmChain(swap.chain)) {
+        return { cancelled: false, refused: true, message: "intent --cancel is wired for the EVM chains only" };
       }
       const built = buildEthObserveFlags(swap, nowArg, { revealTx: null });
       const args = ["intent", swapFile, "--cancel", ...built.args];
@@ -1681,7 +1688,7 @@ function createCliAdapters(opts = {}) {
     },
 
     async prepareLockApproval(swap, tickRes = {}, nowArg) {
-      if (!swap || swap.chain !== "eth") return null;
+      if (!swap || !isEvmChain(swap.chain)) return null;
       // Preserve explicit pre-computed approvals (e.g. unit tests) when all three fields are valid.
       if (
         tickRes &&
@@ -1742,7 +1749,7 @@ function createCliAdapters(opts = {}) {
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.broadcast });
         return requireJsonObject(res, "sol live.js lock");
       }
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
         const kf = ethKeyRef();
         const approval =
@@ -1772,7 +1779,7 @@ function createCliAdapters(opts = {}) {
           "--key-file",
           kf,
           "--chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
           "--approved-intent",
           approval.approved_intent,
           "--approved-terms",
@@ -1825,7 +1832,7 @@ function createCliAdapters(opts = {}) {
         }
       }
 
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
         const kf = ethKeyRef();
         const args = [
@@ -1836,7 +1843,7 @@ function createCliAdapters(opts = {}) {
           "--key-file",
           kf,
           "--chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
         ];
         appendEthFeeFlags(args, swap.network, {
           includePriority: true,
@@ -1943,7 +1950,7 @@ function createCliAdapters(opts = {}) {
         });
         return requireJsonObject(res, "sol claim");
       }
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const args = ["claim", swapFile];
         if (noidFixture) {
           args.push("--noid-fixture", requireNonEmptyStr(noidFixture, "noidFixture"));
@@ -2068,7 +2075,7 @@ function createCliAdapters(opts = {}) {
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.broadcast });
         return requireJsonObject(res, "sol live.js refund");
       }
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
         const kf = ethKeyRef();
         const args = [
@@ -2079,7 +2086,7 @@ function createCliAdapters(opts = {}) {
           "--key-file",
           kf,
           "--chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
         ];
         appendEthFeeFlags(args, swap.network, { includePriority: true });
         if (!liveDefault) args.push("--dry-run");
@@ -2106,8 +2113,8 @@ function createCliAdapters(opts = {}) {
 
     async sweepCounter(swap, { to } = {}) {
       const swapFile = requireNonEmptyStr(swap && swap.swap_file, "swap_file");
-      if (swap.chain !== "eth") {
-        throw new ExecutorStateError("UNSUPPORTED_CHAIN", `sweepCounter CLI adapter only supports chain "eth"`);
+      if (!isEvmChain(swap.chain)) {
+        throw new ExecutorStateError("UNSUPPORTED_CHAIN", `sweepCounter CLI adapter only supports the EVM chains (eth, base, arbitrum)`);
       }
       const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
       const kf = ethKeyRef();
@@ -2122,7 +2129,7 @@ function createCliAdapters(opts = {}) {
         "--key-file",
         kf,
         "--chain-id",
-        String(ethChainIdForNetwork(swap.network)),
+        String(ethChainIdFor(swap.chain, swap.network)),
       ];
       appendEthFeeFlags(args, swap.network, { includePriority: true });
       if (!liveDefault) args.push("--dry-run");
@@ -2335,7 +2342,7 @@ class MakerExecutor extends EventEmitter {
     this.supportedChains = Array.isArray(this.adapters && this.adapters.supportedChains)
       ? new Set(this.adapters.supportedChains)
       : this.adapters && this.adapters.realCli === true
-        ? new Set(["eth"])
+        ? new Set(["eth", "base", "arbitrum"])
         : null;
     this.ethVerify = typeof opts.ethVerify === "function" ? opts.ethVerify : null;
 
@@ -2610,7 +2617,7 @@ class MakerExecutor extends EventEmitter {
       makerNoid: orderObj.maker_noid,
       makerCounterAddr: orderObj.maker_quote_addr,
       // When ethVerify is null/undefined, handover-v2 uses its built-in canonical defaultEthVerify.
-      ethVerify: orderObj.chain === "eth" && this.ethVerify ? this.ethVerify : undefined,
+      ethVerify: isEvmChain(orderObj.chain) && this.ethVerify ? this.ethVerify : undefined,
       allowProduction: this.allowProduction,
       pinnedPrograms: this.pinnedPrograms,
       hcLeadMax: isAlice ? undefined : this.hcLeadMax,
@@ -3799,7 +3806,7 @@ class MakerExecutor extends EventEmitter {
           maker_quote_addr: makerQuoteAddr,
           ...(q.chain === "btc" && btcPubkey ? { btc_pubkey: btcPubkey } : {}),
           ...(q.chain === "btc" && btcAddress ? { btc_address: btcAddress } : {}),
-          ...(q.chain === "eth" && typeof q.gas_reserved_wei === "string" ? { gas_reserved_wei: q.gas_reserved_wei } : {}),
+          ...(isEvmChain(q.chain) && typeof q.gas_reserved_wei === "string" ? { gas_reserved_wei: q.gas_reserved_wei } : {}),
           tier_index: q.tier_index,
           expires_at: expiresAt,
           created_at: reusingOpenD ? existing.created_at : createdAt,
@@ -4194,7 +4201,7 @@ class MakerExecutor extends EventEmitter {
       // [N-10] Pin the Ethereum log-scan start for THIS swap now (live tip minus a safe lookback), so `eth_getLogs`
       // never grows from genesis. A failed read leaves it unset (the configured default, if any, applies).
       let ethFromBlock = null;
-      if (entry.chain === "eth" && typeof this.adapters.readEthTip === "function") {
+      if (isEvmChain(entry.chain) && typeof this.adapters.readEthTip === "function") {
         try {
           const ethTip = await this.adapters.readEthTip();
           if (Number.isSafeInteger(ethTip) && ethTip >= 0) {
@@ -5010,7 +5017,7 @@ class MakerExecutor extends EventEmitter {
     if (
       this.live &&
       this.autoSweepEth &&
-      swap.chain === "eth" &&
+      isEvmChain(swap.chain) &&
       swap.swap_file_ready &&
       !swap.counter_swept &&
       typeof this.adapters.sweepCounter === "function"
@@ -5172,14 +5179,14 @@ class MakerExecutor extends EventEmitter {
           const invokeLock = () => this.adapters.lockCounter(swap, lockTickArg, now);
           let res;
           try {
-            res = swap.chain === "eth" ? await this.enqueueEthTx(invokeLock) : await invokeLock();
+            res = isEvmChain(swap.chain) ? await this.enqueueEthTx(invokeLock) : await invokeLock();
           } catch (err) {
             const sent = err && typeof err.sentTxHash === "string" && HEX64_0X_RE.test(err.sentTxHash) ? err.sentTxHash : null;
             if (sent) {
               // The transaction left the machine: book it (tombstone + hash) even though the receipt wait failed.
               this._commitFunding(swap.swap_id, hashlock, "lock_counter", now, { txid: sent });
               this._recordFundingTxid(swap.swap_id, hashlock, "lock_counter", sent, now);
-            } else if (swap.chain === "eth" && typeof this.adapters.cancelIntent === "function") {
+            } else if (isEvmChain(swap.chain) && typeof this.adapters.cancelIntent === "function") {
               // N-2: no hash, no tombstone: a definite pre-send failure. Drop the intent so the engine can decide again
               // (swap-cli refuses when the chain or a mempool shows the send, or when the intent is too young).
               const c = await this._cancelHeldIntentBestEffort(swap, "lock_eth", now);
@@ -5187,7 +5194,7 @@ class MakerExecutor extends EventEmitter {
             }
             throw err;
           }
-          if (swap.chain === "eth") this._addGasSpent(swap, res);
+          if (isEvmChain(swap.chain)) this._addGasSpent(swap, res);
           const txid = res && (res.txid || res.txHash || res.signature);
           if (txid) {
             this._commitFunding(swap.swap_id, hashlock, "lock_counter", now, { txid });
@@ -5220,8 +5227,8 @@ class MakerExecutor extends EventEmitter {
             : { live: this.live };
         const invokeRev = () => this.adapters.revealCounter(swap, tickRes, now, revealOpts);
         try {
-          const res = swap.chain === "eth" ? await this.enqueueEthTx(invokeRev) : await invokeRev();
-          if (swap.chain === "eth") this._addGasSpent(swap, res);
+          const res = isEvmChain(swap.chain) ? await this.enqueueEthTx(invokeRev) : await invokeRev();
+          if (isEvmChain(swap.chain)) this._addGasSpent(swap, res);
           if (res && typeof res === "object") {
             const txHash = res.txHash || res.sentTxHash || null;
             if (typeof txHash === "string" && HEX64_0X_RE.test(txHash)) {
@@ -5292,8 +5299,8 @@ class MakerExecutor extends EventEmitter {
       }
       if (typeof this.adapters.refundCounter === "function") {
         const invokeRef = () => this.adapters.refundCounter(swap, tickRes, now);
-        const res = swap.chain === "eth" ? await this.enqueueEthTx(invokeRef) : await invokeRef();
-        if (swap.chain === "eth") {
+        const res = isEvmChain(swap.chain) ? await this.enqueueEthTx(invokeRef) : await invokeRef();
+        if (isEvmChain(swap.chain)) {
           this._addGasSpent(swap, res);
           this._persistState(now);
         }
@@ -5445,7 +5452,7 @@ class MakerExecutor extends EventEmitter {
     }
 
     if (held.kind === "lock_eth") {
-      if (swap.chain !== "eth") return { dispatched: null };
+      if (!isEvmChain(swap.chain)) return { dispatched: null };
       if (swap.counter_lock_txid) return { dispatched: "held_lock_in_flight" };
       if (this._inFlightFunding.has(swap.swap_id) || swap.funding_quarantined) return { dispatched: null };
       if (!due) return { dispatched: null };
@@ -5487,7 +5494,7 @@ class MakerExecutor extends EventEmitter {
    * says. `live.js claim --replace` refuses a transaction that is already mined, which ends the loop on its own.
    */
   async _maybeBumpReveal(swap, tickRes, now) {
-    if (!this.live || swap.chain !== "eth" || swap.role !== "alice") return null;
+    if (!this.live || !isEvmChain(swap.chain) || swap.role !== "alice") return null;
     if (!swap.reveal_tx_hash || swap.reveal_reverted === true || swap.terminal_phase !== null) return null;
     if (typeof this.adapters.revealCounter !== "function") return null;
     const blk = tickRes && tickRes.intent;
