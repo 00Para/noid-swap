@@ -48,8 +48,7 @@ use super::state::MakerState;
 use super::watchers::{
     normalize_eth_address, poll_btc_chain_health, poll_eth_chain_health_for_plan,
     poll_sol_chain_health, validate_btc_esplora_url, validate_btc_esplora_url_basic,
-    BtcEsploraSource, EthHtlcCheckPlan, PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
-    PINNED_ETH_MAINNET_HTLC_ADDR,
+    BtcEsploraSource, EthHtlcCheckPlan,
 };
 use super::{MAX_NOID_DUAL_TIP_DIFF, MIN_NOID_DUST_MICRO};
 
@@ -490,6 +489,10 @@ fn chain_to_orderbook_network(chain: MakerChain) -> Res<(&'static str, &'static 
             "--quotes-out refuses eth-rehearsal (eth/localnet is not supported on the public orderbook)"
                 .to_string(),
         ),
+        MakerChain::BaseMainnet => Ok(("base", "mainnet")),
+        MakerChain::BaseSepolia => Ok(("base", "sepolia")),
+        MakerChain::ArbitrumMainnet => Ok(("arbitrum", "mainnet")),
+        MakerChain::ArbitrumSepolia => Ok(("arbitrum", "sepolia")),
         MakerChain::SolMainnet => Ok(("sol", "mainnet")),
         MakerChain::SolDevnet => Ok(("sol", "devnet")),
         MakerChain::SolRehearsal => Ok(("sol", "localnet")),
@@ -1864,27 +1867,31 @@ fn validate_sources_against_config(src: &TickSources, config: &MakerConfig) -> R
         }
     }
 
-    if let (Some(pinned), Some(given)) = (PINNED_ETH_MAINNET_HTLC_ADDR, &src.eth_htlc_addr) {
-        if enabled.contains(&MakerChain::EthMainnet) {
-            let p_norm = normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned)?;
-            if given != &p_norm {
-                return Err(format!(
-                    "--eth-htlc-addr {given} cannot override pinned eth-mainnet HTLC address {p_norm}"
-                ));
-            }
-        }
-    }
-
-    if let (Some(pinned), Some(given)) = (
-        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
-        &src.eth_erc20_htlc_addr,
-    ) {
-        if enabled.contains(&MakerChain::EthMainnet) {
-            let p_norm = normalize_eth_address("pinned_eth_mainnet_erc20_htlc_addr", pinned)?;
-            if given != &p_norm {
-                return Err(format!(
-                    "--eth-erc20-htlc-addr {given} cannot override pinned eth-mainnet ERC-20 HTLC address {p_norm}"
-                ));
+    for &chain in &enabled {
+        if let Some(eth_profile) = chain.eth_profile() {
+            if chain.is_mainnet() {
+                if let (Some(pinned), Some(given)) = (
+                    crate::params::pinned_htlc_address_str(eth_profile, crate::params::EthAsset::Eth),
+                    &src.eth_htlc_addr,
+                ) {
+                    let p_norm = normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned)?;
+                    if given != &p_norm {
+                        return Err(format!(
+                            "--eth-htlc-addr {given} cannot override pinned {chain} HTLC address {p_norm}"
+                        ));
+                    }
+                }
+                if let (Some(pinned), Some(given)) = (
+                    crate::params::pinned_htlc_address_str(eth_profile, crate::params::EthAsset::Usdc),
+                    &src.eth_erc20_htlc_addr,
+                ) {
+                    let p_norm = normalize_eth_address("pinned_eth_mainnet_erc20_htlc_addr", pinned)?;
+                    if given != &p_norm {
+                        return Err(format!(
+                            "--eth-erc20-htlc-addr {given} cannot override pinned {chain} ERC-20 HTLC address {p_norm}"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2580,17 +2587,25 @@ fn cmd_take_check(args: &[String]) -> Res<()> {
     let chain: MakerChain = req_flag(&flags, "chain")?.parse()?;
     let tip = parse_u64_flag(&flags, "noid-tip")?.ok_or_else(|| "--noid-tip HEIGHT is required".to_string())?;
     let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
-    let Some(profile) = chain.eth_profile() else {
-        return print_json(&json!({
-            "ok": false, "code": "unsupported_chain", "reason": format!("{chain}: only Ethereum takes are judged in this release"),
-        }));
-    };
-    let (policy, answer) = crate::maker::slack::check_take_slack(profile.gates(), tip, now);
-    let profile_name = profile.to_string();
-    match answer {
-        Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "profile": profile_name, "window": w, "policy": policy })),
-        Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "profile": profile_name, "code": r.code, "reason": r.reason, "window": r.window, "policy": policy })),
+    if let Some(profile) = chain.eth_profile() {
+        let (policy, answer) = crate::maker::slack::check_take_slack(profile.gates(), tip, now);
+        let profile_name = profile.to_string();
+        return match answer {
+            Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "profile": profile_name, "window": w, "policy": policy })),
+            Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "profile": profile_name, "code": r.code, "reason": r.reason, "window": r.window, "policy": policy })),
+        };
     }
+    if let Some(sol_profile) = chain.sol_profile() {
+        let (policy, answer) = crate::maker::slack::check_sol_take_slack(sol_profile.gates(), tip, now);
+        let profile_name = sol_profile.to_string();
+        return match answer {
+            Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "profile": profile_name, "window": w, "policy": policy })),
+            Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "profile": profile_name, "code": r.code, "reason": r.reason, "window": r.window, "policy": policy })),
+        };
+    }
+    print_json(&json!({
+        "ok": false, "code": "unsupported_chain", "reason": format!("{chain}: only Ethereum/L2 and Solana takes are judged in this release"),
+    }))
 }
 
 // ---------------------------------------------------------------- maker status

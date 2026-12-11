@@ -31,6 +31,7 @@
 use serde::Serialize;
 
 use crate::params::{Gates, ProfileName};
+use crate::sol_params::{SolGates, SolProfileName};
 
 /// Seconds of slack required before the maker's reveal cutoff, above the profile's minimum reveal window `W_A_min`.
 pub const MAKER_DEADLINE_SLACK_S: u64 = 1_800;
@@ -45,6 +46,15 @@ pub const REHEARSAL_DEADLINE_SLACK_S: u64 = 300;
 /// Test network only (`rehearsal`): its lock-by height is 15 blocks above the minimum, so the lock-by slack must stay under that.
 pub const REHEARSAL_LOCK_BY_SLACK_BLOCKS: u64 = 10;
 
+/// Solana mainnet lock-by slack (`SOL_MAINNET` leaves 53 blocks above `B_fund + B_final + B_bob`).
+pub const SOL_MAINNET_LOCK_BY_SLACK_BLOCKS: u64 = 30;
+/// Solana devnet slack (`SOL_DEVNET` leaves 960 s before reveal cutoff and 19 blocks above lock-by minimum).
+pub const SOL_DEVNET_DEADLINE_SLACK_S: u64 = 300;
+pub const SOL_DEVNET_LOCK_BY_SLACK_BLOCKS: u64 = 10;
+/// Solana rehearsal slack.
+pub const SOL_REHEARSAL_DEADLINE_SLACK_S: u64 = 60;
+pub const SOL_REHEARSAL_LOCK_BY_SLACK_BLOCKS: u64 = 5;
+
 /// The slack a take must leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct SlackPolicy {
@@ -53,13 +63,19 @@ pub struct SlackPolicy {
 }
 
 impl SlackPolicy {
-    /// The mainnet policy: the only one a mainnet profile is ever judged by.
+    /// The mainnet policy: the only one an Ethereum/L2 mainnet profile is ever judged by.
     pub const MAINNET: SlackPolicy = SlackPolicy {
         deadline_slack_s: MAKER_DEADLINE_SLACK_S,
         lock_by_slack_blocks: MAKER_LOCK_BY_SLACK_BLOCKS,
     };
 
-    /// The policy of `profile`. Only the two Ethereum test networks have their own; every other profile (mainnet, and any profile
+    /// The Solana mainnet policy (`1_800 s` reveal slack, `30 blocks` lock-by slack).
+    pub const SOL_MAINNET: SlackPolicy = SlackPolicy {
+        deadline_slack_s: MAKER_DEADLINE_SLACK_S,
+        lock_by_slack_blocks: SOL_MAINNET_LOCK_BY_SLACK_BLOCKS,
+    };
+
+    /// The policy of `profile`. Only the two Ethereum test networks have their own; every other profile (mainnet, L2s, and any profile
     /// this release does not list) gets [`SlackPolicy::MAINNET`].
     pub const fn for_profile(profile: ProfileName) -> SlackPolicy {
         match profile {
@@ -72,6 +88,21 @@ impl SlackPolicy {
                 lock_by_slack_blocks: REHEARSAL_LOCK_BY_SLACK_BLOCKS,
             },
             _ => SlackPolicy::MAINNET,
+        }
+    }
+
+    /// The policy of a Solana profile (`SolMainnet` always uses [`SlackPolicy::SOL_MAINNET`]).
+    pub const fn for_sol_profile(profile: SolProfileName) -> SlackPolicy {
+        match profile {
+            SolProfileName::SolDevnet => SlackPolicy {
+                deadline_slack_s: SOL_DEVNET_DEADLINE_SLACK_S,
+                lock_by_slack_blocks: SOL_DEVNET_LOCK_BY_SLACK_BLOCKS,
+            },
+            SolProfileName::SolRehearsal => SlackPolicy {
+                deadline_slack_s: SOL_REHEARSAL_DEADLINE_SLACK_S,
+                lock_by_slack_blocks: SOL_REHEARSAL_LOCK_BY_SLACK_BLOCKS,
+            },
+            SolProfileName::SolMainnet => SlackPolicy::SOL_MAINNET,
         }
     }
 }
@@ -165,6 +196,113 @@ fn judge(g: &Gates, h_now: u64, now: u64, policy: SlackPolicy) -> Result<TakeWin
         .t_max_eth(d, h_create, now)
         .map_err(|e| refuse("no_window", format!("no reveal window: {e}"), None))?;
     let reveal_cutoff = g.reveal_cutoff(t_reveal_max);
+    let reveal_cutoff_s = reveal_cutoff.saturating_sub(now);
+    let reveal_cutoff_s_needed = g.w_a_min_s.saturating_add(policy.deadline_slack_s);
+    let window = TakeWindow {
+        h_create,
+        d,
+        lock_by,
+        lock_by_blocks,
+        lock_by_blocks_needed,
+        now,
+        t_reveal_max,
+        reveal_cutoff,
+        reveal_cutoff_s,
+        reveal_cutoff_s_needed,
+    };
+    if lock_by_blocks < lock_by_blocks_needed {
+        return Err(refuse(
+            "lock_by_slack",
+            format!(
+                "the taker's lock-by height is {lock_by_blocks} blocks away; {lock_by_blocks_needed} are needed (B_fund + B_final + B_bob + {} blocks of slack)",
+                policy.lock_by_slack_blocks
+            ),
+            Some(window),
+        ));
+    }
+    if reveal_cutoff_s < reveal_cutoff_s_needed {
+        return Err(refuse(
+            "deadline_slack",
+            format!(
+                "the reveal cutoff is {reveal_cutoff_s} s away; {reveal_cutoff_s_needed} s are needed (W_A_min {} s + {} s of slack)",
+                g.w_a_min_s, policy.deadline_slack_s
+            ),
+            Some(window),
+        ));
+    }
+    Ok(window)
+}
+
+/// Judges the Solana swap a take would create at Parano1d height `h_now` and unix time `now`, with the profile's own slack
+/// ([`SlackPolicy::for_sol_profile`]).
+pub fn check_sol_take_slack(
+    g: &SolGates,
+    h_now: u64,
+    now: u64,
+) -> (SlackPolicy, Result<TakeWindow, SlackRefusal>) {
+    let policy = SlackPolicy::for_sol_profile(g.name);
+    (policy, judge_sol(g, h_now, now, policy))
+}
+
+fn judge_sol(
+    g: &SolGates,
+    h_now: u64,
+    now: u64,
+    policy: SlackPolicy,
+) -> Result<TakeWindow, SlackRefusal> {
+    if g.name == SolProfileName::SolMainnet && policy != SlackPolicy::SOL_MAINNET {
+        return Err(refuse(
+            "policy_refused",
+            format!(
+                "{}: mainnet takes are judged only by the Solana mainnet slack ({MAKER_DEADLINE_SLACK_S} s, {SOL_MAINNET_LOCK_BY_SLACK_BLOCKS} blocks)",
+                g.name
+            ),
+            None,
+        ));
+    }
+    let h_create = h_now;
+    let d = g.alice_deadline(h_create).map_err(|e| {
+        refuse(
+            "no_window",
+            format!("the deadline cannot be computed: {e}"),
+            None,
+        )
+    })?;
+    g.check_i5_create(h_create, d).map_err(|e| {
+        refuse(
+            "auth_boundary",
+            format!("(I5) the swap would straddle an authorization boundary: {e}"),
+            None,
+        )
+    })?;
+    let lock_by = g.lock_by_height(d, g.w_a_min_s);
+    let lock_by_blocks = lock_by.saturating_sub(h_create);
+    let lock_by_blocks_needed = g
+        .b_fund
+        .saturating_add(g.b_final)
+        .saturating_add(g.b_bob)
+        .saturating_add(policy.lock_by_slack_blocks);
+    let available_blocks = d.saturating_sub(h_create);
+    let b_post = g.b_post();
+    if available_blocks <= b_post {
+        return Err(refuse(
+            "no_window",
+            "no reveal window: deadline leaves no blocks after B_post".to_string(),
+            None,
+        ));
+    }
+    let budget_s = (available_blocks - b_post)
+        .saturating_mul(g.tau_fast_s)
+        .saturating_sub(g.delta_detect_s)
+        .saturating_sub(g.two_p_auth_s);
+    let t_reveal_max = now.checked_add(budget_s).ok_or_else(|| {
+        refuse(
+            "no_window",
+            "no reveal window: timestamp overflow".to_string(),
+            None,
+        )
+    })?;
+    let reveal_cutoff = t_reveal_max.saturating_sub(g.m_a_s);
     let reveal_cutoff_s = reveal_cutoff.saturating_sub(now);
     let reveal_cutoff_s_needed = g.w_a_min_s.saturating_add(policy.deadline_slack_s);
     let window = TakeWindow {
@@ -375,5 +513,29 @@ mod tests {
             .1
             .unwrap_err();
         assert_eq!(e2.code, "auth_boundary");
+    }
+
+    #[test]
+    fn l2_and_solana_profiles_pass_slack_and_mainnet_refuses_weakening() {
+        use crate::params::{ARBITRUM, ARBITRUM_SEPOLIA, BASE, BASE_SEPOLIA};
+        use crate::sol_params::{SOL_DEVNET, SOL_MAINNET, SOL_REHEARSAL};
+
+        for g in [&BASE, &BASE_SEPOLIA, &ARBITRUM, &ARBITRUM_SEPOLIA] {
+            let (pol, res) = check_take_slack(g, tip(), NOW);
+            assert_eq!(pol, SlackPolicy::MAINNET, "{} uses mainnet slack", g.name);
+            assert!(res.is_ok(), "{} should pass slack: {:?}", g.name, res);
+        }
+
+        let (sol_main_pol, sol_main_res) = check_sol_take_slack(&SOL_MAINNET, tip(), NOW);
+        assert_eq!(sol_main_pol, SlackPolicy::SOL_MAINNET);
+        assert!(sol_main_res.is_ok(), "SOL_MAINNET should pass: {:?}", sol_main_res);
+
+        let weak = SlackPolicy { deadline_slack_s: 60, lock_by_slack_blocks: 5 };
+        assert_eq!(judge_sol(&SOL_MAINNET, tip(), NOW, weak).unwrap_err().code, "policy_refused");
+
+        for g in [&SOL_DEVNET, &SOL_REHEARSAL] {
+            let (_, res) = check_sol_take_slack(g, tip(), NOW);
+            assert!(res.is_ok(), "{} should pass: {:?}", g.name, res);
+        }
     }
 }

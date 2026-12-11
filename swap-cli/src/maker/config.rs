@@ -211,6 +211,10 @@ pub enum MakerChain {
     EthMainnet,
     EthSepolia,
     EthRehearsal,
+    BaseMainnet,
+    BaseSepolia,
+    ArbitrumMainnet,
+    ArbitrumSepolia,
     SolMainnet,
     SolDevnet,
     SolRehearsal,
@@ -224,6 +228,10 @@ impl MakerChain {
             MakerChain::EthMainnet => "eth-mainnet",
             MakerChain::EthSepolia => "eth-sepolia",
             MakerChain::EthRehearsal => "eth-rehearsal",
+            MakerChain::BaseMainnet => "base-mainnet",
+            MakerChain::BaseSepolia => "base-sepolia",
+            MakerChain::ArbitrumMainnet => "arbitrum-mainnet",
+            MakerChain::ArbitrumSepolia => "arbitrum-sepolia",
             MakerChain::SolMainnet => "sol-mainnet",
             MakerChain::SolDevnet => "sol-devnet",
             MakerChain::SolRehearsal => "sol-rehearsal",
@@ -232,10 +240,12 @@ impl MakerChain {
         }
     }
 
-    /// Orderbook short chain code (`"eth"`, `"sol"`, or `"btc"`).
+    /// Orderbook short chain code (`"eth"`, `"base"`, `"arbitrum"`, `"sol"`, or `"btc"`).
     pub const fn chain_code(self) -> &'static str {
         match self {
             MakerChain::EthMainnet | MakerChain::EthSepolia | MakerChain::EthRehearsal => "eth",
+            MakerChain::BaseMainnet | MakerChain::BaseSepolia => "base",
+            MakerChain::ArbitrumMainnet | MakerChain::ArbitrumSepolia => "arbitrum",
             MakerChain::SolMainnet | MakerChain::SolDevnet | MakerChain::SolRehearsal => "sol",
             MakerChain::BtcSignet | MakerChain::BtcMainnet => "btc",
         }
@@ -244,8 +254,14 @@ impl MakerChain {
     /// Network identifier (`"mainnet"`, `"sepolia"`, `"rehearsal"`, `"devnet"`, `"localnet"`, or `"signet"`).
     pub const fn network(self) -> &'static str {
         match self {
-            MakerChain::EthMainnet | MakerChain::SolMainnet | MakerChain::BtcMainnet => "mainnet",
-            MakerChain::EthSepolia => "sepolia",
+            MakerChain::EthMainnet
+            | MakerChain::BaseMainnet
+            | MakerChain::ArbitrumMainnet
+            | MakerChain::SolMainnet
+            | MakerChain::BtcMainnet => "mainnet",
+            MakerChain::EthSepolia | MakerChain::BaseSepolia | MakerChain::ArbitrumSepolia => {
+                "sepolia"
+            }
             MakerChain::EthRehearsal => "rehearsal",
             MakerChain::SolDevnet => "devnet",
             MakerChain::SolRehearsal => "localnet",
@@ -256,14 +272,24 @@ impl MakerChain {
     pub const fn is_mainnet(self) -> bool {
         matches!(
             self,
-            MakerChain::EthMainnet | MakerChain::SolMainnet | MakerChain::BtcMainnet
+            MakerChain::EthMainnet
+                | MakerChain::BaseMainnet
+                | MakerChain::ArbitrumMainnet
+                | MakerChain::SolMainnet
+                | MakerChain::BtcMainnet
         )
     }
 
     pub const fn is_eth(self) -> bool {
         matches!(
             self,
-            MakerChain::EthMainnet | MakerChain::EthSepolia | MakerChain::EthRehearsal
+            MakerChain::EthMainnet
+                | MakerChain::EthSepolia
+                | MakerChain::EthRehearsal
+                | MakerChain::BaseMainnet
+                | MakerChain::BaseSepolia
+                | MakerChain::ArbitrumMainnet
+                | MakerChain::ArbitrumSepolia
         )
     }
 
@@ -293,6 +319,10 @@ impl MakerChain {
             MakerChain::EthMainnet => Some(ProfileName::Production),
             MakerChain::EthSepolia => Some(ProfileName::Sepolia),
             MakerChain::EthRehearsal => Some(ProfileName::Rehearsal),
+            MakerChain::BaseMainnet => Some(ProfileName::Base),
+            MakerChain::BaseSepolia => Some(ProfileName::BaseSepolia),
+            MakerChain::ArbitrumMainnet => Some(ProfileName::Arbitrum),
+            MakerChain::ArbitrumSepolia => Some(ProfileName::ArbitrumSepolia),
             _ => None,
         }
     }
@@ -425,13 +455,17 @@ impl FromStr for MakerChain {
             "eth-mainnet" => Ok(MakerChain::EthMainnet),
             "eth-sepolia" => Ok(MakerChain::EthSepolia),
             "eth-rehearsal" => Ok(MakerChain::EthRehearsal),
+            "base-mainnet" => Ok(MakerChain::BaseMainnet),
+            "base-sepolia" => Ok(MakerChain::BaseSepolia),
+            "arbitrum-mainnet" => Ok(MakerChain::ArbitrumMainnet),
+            "arbitrum-sepolia" => Ok(MakerChain::ArbitrumSepolia),
             "sol-mainnet" => Ok(MakerChain::SolMainnet),
             "sol-devnet" => Ok(MakerChain::SolDevnet),
             "sol-rehearsal" => Ok(MakerChain::SolRehearsal),
             "btc-signet" => Ok(MakerChain::BtcSignet),
             "btc-mainnet" => Ok(MakerChain::BtcMainnet),
             other => Err(format!(
-                "unknown maker chain {other:?} (expected eth-mainnet, eth-sepolia, eth-rehearsal, sol-mainnet, sol-devnet, sol-rehearsal, btc-signet, or btc-mainnet)"
+                "unknown maker chain {other:?} (expected eth-mainnet, eth-sepolia, eth-rehearsal, base-mainnet, base-sepolia, arbitrum-mainnet, arbitrum-sepolia, sol-mainnet, sol-devnet, sol-rehearsal, btc-signet, or btc-mainnet)"
             )),
         }
     }
@@ -1325,5 +1359,38 @@ mod tests {
         assert!(!json_str.contains("btc_address"));
         let roundtrip: MakerConfig = serde_json::from_str(&json_str).unwrap();
         assert_eq!(roundtrip, legacy_eth_cfg);
+    }
+
+    #[test]
+    fn l2_chains_base_and_arbitrum_allowlists_and_metadata() {
+        assert_eq!("base-mainnet".parse::<MakerChain>().unwrap(), MakerChain::BaseMainnet);
+        assert_eq!("base-sepolia".parse::<MakerChain>().unwrap(), MakerChain::BaseSepolia);
+        assert_eq!("arbitrum-mainnet".parse::<MakerChain>().unwrap(), MakerChain::ArbitrumMainnet);
+        assert_eq!("arbitrum-sepolia".parse::<MakerChain>().unwrap(), MakerChain::ArbitrumSepolia);
+
+        assert!(MakerChain::BaseMainnet.is_mainnet() && MakerChain::BaseMainnet.is_eth());
+        assert!(!MakerChain::BaseSepolia.is_mainnet() && MakerChain::BaseSepolia.is_eth());
+        assert!(MakerChain::ArbitrumMainnet.is_mainnet() && MakerChain::ArbitrumMainnet.is_eth());
+        assert!(!MakerChain::ArbitrumSepolia.is_mainnet() && MakerChain::ArbitrumSepolia.is_eth());
+
+        assert_eq!(MakerChain::BaseMainnet.chain_code(), "base");
+        assert_eq!(MakerChain::BaseMainnet.network(), "mainnet");
+        assert_eq!(MakerChain::BaseSepolia.network(), "sepolia");
+        assert_eq!(MakerChain::ArbitrumMainnet.chain_code(), "arbitrum");
+        assert_eq!(MakerChain::ArbitrumMainnet.network(), "mainnet");
+
+        // Base pins ETH + USDC only (no USDT).
+        assert!(MakerChain::BaseMainnet.validate_asset(MakerAsset::Eth).is_ok());
+        assert!(MakerChain::BaseMainnet.validate_asset(MakerAsset::Usdc).is_ok());
+        assert!(MakerChain::BaseMainnet.validate_asset(MakerAsset::Usdt).is_err());
+        assert!(MakerChain::BaseMainnet.validate_asset(MakerAsset::Sol).is_err());
+
+        // Arbitrum mainnet pins ETH + USDC + USDT; Arbitrum Sepolia pins ETH + USDC only.
+        assert!(MakerChain::ArbitrumMainnet.validate_asset(MakerAsset::Eth).is_ok());
+        assert!(MakerChain::ArbitrumMainnet.validate_asset(MakerAsset::Usdc).is_ok());
+        assert!(MakerChain::ArbitrumMainnet.validate_asset(MakerAsset::Usdt).is_ok());
+        assert!(MakerChain::ArbitrumSepolia.validate_asset(MakerAsset::Eth).is_ok());
+        assert!(MakerChain::ArbitrumSepolia.validate_asset(MakerAsset::Usdc).is_ok());
+        assert!(MakerChain::ArbitrumSepolia.validate_asset(MakerAsset::Usdt).is_err());
     }
 }

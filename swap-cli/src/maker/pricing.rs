@@ -1123,8 +1123,9 @@ impl PriceFeed for HttpPriceFeed {
 
 /// The SafeTrade NOID/USDT order book, as api.noidium.com republishes it (SafeTrade's own API refuses plain clients).
 pub const BUILTIN_NOID_BOOK_URL: &str = "https://api.noidium.com/v1/markets/safetrade/noidusdt/book?limit=1";
-/// Kraken's public ticker for ETH/USD, USDT/USD and USDC/USD.
-pub const BUILTIN_KRAKEN_TICKER_URL: &str = "https://api.kraken.com/0/public/Ticker?pair=XETHZUSD,USDTZUSD,USDCUSD";
+/// Kraken's public ticker for ETH/USD, SOL/USD, USDT/USD and USDC/USD.
+pub const BUILTIN_KRAKEN_TICKER_URL: &str =
+    "https://api.kraken.com/0/public/Ticker?pair=XETHZUSD,SOLUSD,USDTZUSD,USDCUSD";
 /// The NOID book's own timestamp may be at most this old (the engine's price age limit then applies on top).
 pub const BUILTIN_MAX_NOID_AGE_S: u64 = 120;
 /// A NOID book timestamp at most this far in the future is clock skew, not an error.
@@ -1265,6 +1266,10 @@ pub fn builtin_prices_from_bodies(book_body: &str, kraken_body: &str, now_unix: 
     if eth_bid >= eth_ask {
         return Err("Kraken XETHZUSD: the book is crossed".to_string());
     }
+    let (sol_bid, sol_ask) = kraken_pair(result, "SOLUSD")?;
+    if sol_bid >= sol_ask {
+        return Err("Kraken SOLUSD: the book is crossed".to_string());
+    }
     let (usdt_bid, usdt_ask) = kraken_pair(result, "USDTZUSD")?;
     let (usdc_bid, usdc_ask) = kraken_pair(result, "USDCUSD")?;
 
@@ -1276,6 +1281,7 @@ pub fn builtin_prices_from_bodies(book_body: &str, kraken_body: &str, now_unix: 
         "venue": "safetrade",
         "noid_usd": pair(noid_bid, noid_ask),
         "eth_usd": pair(eth_bid, eth_ask),
+        "sol_usd": pair(sol_bid, sol_ask),
         "usdt_usd": pair(usdt_bid, usdt_ask),
         "usdc_usd": pair(usdc_bid, usdc_ask),
     });
@@ -2472,7 +2478,7 @@ mod tests {
 
     // ---- built-in public price sources (soak decision D1)
 
-    const KRAKEN_OK: &str = r#"{"error":[],"result":{"XETHZUSD":{"a":["1411.42000","1","1.000"],"b":["1410.75000","1","1.000"]},"USDTZUSD":{"a":["0.99924000","1","1.000"],"b":["0.99923000","5","5.000"]},"USDCUSD":{"a":["0.99990000","1","1.000"],"b":["0.99980000","1","1.000"]}}}"#;
+    const KRAKEN_OK: &str = r#"{"error":[],"result":{"XETHZUSD":{"a":["1411.42000","1","1.000"],"b":["1410.75000","1","1.000"]},"SOLUSD":{"a":["145.20000","1","1.000"],"b":["145.05000","1","1.000"]},"USDTZUSD":{"a":["0.99924000","1","1.000"],"b":["0.99923000","5","5.000"]},"USDCUSD":{"a":["0.99990000","1","1.000"],"b":["0.99980000","1","1.000"]}}}"#;
 
     fn noid_book(ts: u64, bid: &str, ask: &str, stale: bool) -> String {
         format!(r#"{{"source":"SafeTrade","pair":"NOID/USDT","ts":{ts},"source_ts":{ts},"stale":{stale},"best_bid":{bid},"best_ask":{ask},"bids":[],"asks":[]}}"#)
@@ -2504,6 +2510,12 @@ mod tests {
         assert!(e(&noid_book(now, "0", "0.27", false), KRAKEN_OK).contains("NOID best bid"));
         assert!(e(&noid_book(now, "0.25", "0.27", false), r#"{"error":["EService:Unavailable"],"result":{}}"#).contains("error"));
         assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace("USDCUSD", "USDXUSD")).contains("USDCUSD"));
+        assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace("SOLUSD", "SOLXUSD")).contains("SOLUSD"));
+        assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace(r#""145.05000""#, r#""145.20000""#)).contains("SOLUSD"));
+        let ok = builtin_prices_from_bodies(&noid_book(now, "0.25", "0.27", false), KRAKEN_OK, now).unwrap();
+        let sol = ok.sol_usd.expect("builtin feed includes sol_usd");
+        assert_eq!(sol.bid_e8, 14_505_000_000);
+        assert_eq!(sol.ask_e8, 14_520_000_000);
         assert!(e("not json", KRAKEN_OK).contains("not JSON"));
         assert!(e(&noid_book(now, "0.25", "0.27", false).replace(r#""stale":false,"#, ""), KRAKEN_OK).contains("stale"));
     }

@@ -24,8 +24,11 @@ use serde_json::{json, Value};
 use sol_htlc::constants::NATIVE_SOL_MINT;
 
 use crate::btc_params::{ensure_profile_enabled, BTC_MAINNET_ENABLED};
-use crate::engine::{MAX_ETH_FINALIZED_DIFF, MAX_ETH_HEAD_LAG_S};
-use crate::params::{HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
+use crate::engine::MAX_ETH_HEAD_LAG_S;
+use crate::params::{
+    pinned_htlc_address_str, EthAsset, HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH,
+    HTLC_POSEIDON_ERC20_V2_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH,
+};
 use crate::parano1d_ext::{normalize_fixed_hex, redact_url};
 use crate::sol_params::{is_reserved_program_id, MAINNET_GENESIS_HASH, SOL_MAINNET};
 use crate::solkey::{parse_pubkey_strict, pubkey_b58};
@@ -86,16 +89,38 @@ pub fn is_pinned_eth_erc20_htlc_code_hash(code_hash: &[u8; 32]) -> bool {
     *code_hash == HTLC_POSEIDON_ERC20_CODE_HASH
 }
 
-/// Chain-specific native Ethereum HTLC bytecode pin check:
-/// - `EthMainnet`: strictly requires [`HTLC_POSEIDON_V2_CODE_HASH`].
-/// - `EthSepolia` / `EthRehearsal`: accepts [`HTLC_CODE_HASH`] or [`HTLC_POSEIDON_V2_CODE_HASH`].
+/// Chain-specific native Ethereum/L2 HTLC bytecode pin check:
+/// - Mainnets (`EthMainnet`, `BaseMainnet`, `ArbitrumMainnet`): strictly requires [`HTLC_POSEIDON_V2_CODE_HASH`].
+/// - Testnets (`EthSepolia`, `EthRehearsal`, `BaseSepolia`, `ArbitrumSepolia`): accepts [`HTLC_CODE_HASH`] or [`HTLC_POSEIDON_V2_CODE_HASH`].
 pub fn is_pinned_eth_htlc_code_hash_for_chain(chain: MakerChain, code_hash: &[u8; 32]) -> bool {
     match chain {
-        MakerChain::EthMainnet => *code_hash == HTLC_POSEIDON_V2_CODE_HASH,
-        MakerChain::EthSepolia | MakerChain::EthRehearsal => {
+        MakerChain::EthMainnet | MakerChain::BaseMainnet | MakerChain::ArbitrumMainnet => {
+            *code_hash == HTLC_POSEIDON_V2_CODE_HASH
+        }
+        MakerChain::EthSepolia
+        | MakerChain::EthRehearsal
+        | MakerChain::BaseSepolia
+        | MakerChain::ArbitrumSepolia => {
             *code_hash == HTLC_CODE_HASH || *code_hash == HTLC_POSEIDON_V2_CODE_HASH
         }
         _ => false,
+    }
+}
+
+/// Chain-specific ERC-20 HTLC bytecode pin check:
+/// - L2 profiles (`uses_erc20_v2()`): strictly requires [`HTLC_POSEIDON_ERC20_V2_CODE_HASH`].
+/// - Ethereum L1 / Sepolia / Rehearsal: strictly requires [`HTLC_POSEIDON_ERC20_CODE_HASH`].
+pub fn is_pinned_eth_erc20_htlc_code_hash_for_chain(
+    chain: MakerChain,
+    code_hash: &[u8; 32],
+) -> bool {
+    let Some(profile) = chain.eth_profile() else {
+        return false;
+    };
+    if profile.uses_erc20_v2() {
+        *code_hash == HTLC_POSEIDON_ERC20_V2_CODE_HASH
+    } else {
+        *code_hash == HTLC_POSEIDON_ERC20_CODE_HASH
     }
 }
 
@@ -335,8 +360,8 @@ fn resolve_eth_htlc_addr(
     dual_issues: &mut Vec<String>,
     immut_issues: &mut Vec<String>,
 ) -> Option<String> {
-    match (chain, mainnet_pin, caller_override) {
-        (MakerChain::EthMainnet, Some(pinned), Some(given)) => {
+    match (chain.is_mainnet(), chain, mainnet_pin, caller_override) {
+        (true, _, Some(pinned), Some(given)) => {
             match (
                 normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned),
                 normalize_eth_address(flag_name, given),
@@ -344,7 +369,7 @@ fn resolve_eth_htlc_addr(
                 (Ok(p), Ok(g)) if p == g => Some(p),
                 (Ok(p), Ok(g)) => {
                     dual_issues.push(format!(
-                        "{flag_name} {g} cannot override pinned eth-mainnet {contract_label} address {p}"
+                        "{flag_name} {g} cannot override pinned {chain} {contract_label} address {p}"
                     ));
                     None
                 }
@@ -354,7 +379,7 @@ fn resolve_eth_htlc_addr(
                 }
             }
         }
-        (MakerChain::EthMainnet, Some(pinned), None) => {
+        (true, _, Some(pinned), None) => {
             match normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -363,13 +388,13 @@ fn resolve_eth_htlc_addr(
                 }
             }
         }
-        (MakerChain::EthMainnet, None, None) => {
+        (true, _, None, None) => {
             immut_issues.push(format!(
-                "eth-mainnet requires a {contract_label} contract address to verify pinned bytecode hash"
+                "{chain} requires a {contract_label} contract address to verify pinned bytecode hash"
             ));
             None
         }
-        (MakerChain::EthSepolia, _, None) => {
+        (false, MakerChain::EthSepolia, _, None) => {
             match normalize_eth_address("default_eth_sepolia_htlc_addr", sepolia_default) {
                 Ok(d) => Some(d),
                 Err(e) => {
@@ -378,14 +403,14 @@ fn resolve_eth_htlc_addr(
                 }
             }
         }
-        (_, _, Some(given)) => match normalize_eth_address(flag_name, given) {
+        (_, _, _, Some(given)) => match normalize_eth_address(flag_name, given) {
             Ok(g) => Some(g),
             Err(e) => {
                 dual_issues.push(e);
                 None
             }
         },
-        (_, _, None) => None,
+        (_, _, _, None) => None,
     }
 }
 
@@ -546,10 +571,11 @@ pub fn poll_eth_chain_health_for_plan(
     }
 
     // Resolve and validate native ETH HTLC contract address when native ETH markets are enabled.
+    let native_pin = pinned_htlc_address_str(eth_profile, EthAsset::Eth);
     let effective_native_addr = if plan.check_native {
         resolve_eth_htlc_addr(
             chain,
-            PINNED_ETH_MAINNET_HTLC_ADDR,
+            native_pin,
             DEFAULT_ETH_SEPOLIA_HTLC_ADDR,
             plan.native_htlc_addr,
             "--eth-htlc-addr",
@@ -561,11 +587,12 @@ pub fn poll_eth_chain_health_for_plan(
         None
     };
 
-    // Resolve and validate v0.3.0 ERC-20 HTLC contract address when USDT/USDC markets are enabled.
+    // Resolve and validate ERC-20 HTLC contract address when USDT/USDC markets are enabled.
+    let erc20_pin = pinned_htlc_address_str(eth_profile, EthAsset::Usdc);
     let effective_erc20_addr = if plan.check_erc20 {
         resolve_eth_htlc_addr(
             chain,
-            PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
+            erc20_pin,
             DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR,
             plan.erc20_htlc_addr,
             "--eth-erc20-htlc-addr",
@@ -644,11 +671,12 @@ pub fn poll_eth_chain_health_for_plan(
     };
 
     // Dual-RPC finalized block skew + common-height fork hash verification.
+    let max_finalized_diff = gates.max_eth_finalized_diff_blocks;
     if let (Some(rpc2), Some(snap2)) = (second, &s2) {
         let diff = s1.block_number.abs_diff(snap2.block_number);
-        if diff > MAX_ETH_FINALIZED_DIFF {
+        if diff > max_finalized_diff {
             dual_issues.push(format!(
-                "dual-RPC Ethereum finalized block skew {diff} exceeds max {MAX_ETH_FINALIZED_DIFF} (primary={}, second={})",
+                "dual-RPC Ethereum finalized block skew {diff} exceeds max {max_finalized_diff} (primary={}, second={})",
                 s1.block_number, snap2.block_number
             ));
         } else if s1.block_number == snap2.block_number {
@@ -721,7 +749,7 @@ pub fn poll_eth_chain_health_for_plan(
     let native_ok = if !plan.check_native {
         true
     } else if effective_native_addr.is_some() {
-        let expected_hash_desc = if chain == MakerChain::EthMainnet {
+        let expected_hash_desc = if chain.is_mainnet() {
             format!(
                 "pinned HTLC_POSEIDON_V2_CODE_HASH (0x{})",
                 hex::encode(HTLC_POSEIDON_V2_CODE_HASH)
@@ -749,19 +777,26 @@ pub fn poll_eth_chain_health_for_plan(
         false
     };
 
-    // Pinned v0.3.0 ERC-20 HTLC bytecode hash check on BOTH nodes (when enabled).
+    // Pinned ERC-20 HTLC bytecode hash check on BOTH nodes (when enabled; V2 on L2s, V1 on L1/Sepolia).
     let erc20_ok = if !plan.check_erc20 {
         true
     } else if effective_erc20_addr.is_some() {
-        let expected_hash_desc = format!(
-            "pinned HTLC_POSEIDON_ERC20_CODE_HASH (0x{})",
-            hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH)
-        );
+        let expected_hash_desc = if eth_profile.uses_erc20_v2() {
+            format!(
+                "pinned HTLC_POSEIDON_ERC20_V2_CODE_HASH (0x{})",
+                hex::encode(HTLC_POSEIDON_ERC20_V2_CODE_HASH)
+            )
+        } else {
+            format!(
+                "pinned HTLC_POSEIDON_ERC20_CODE_HASH (0x{})",
+                hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH)
+            )
+        };
         verify_eth_htlc_bytecode(
             chain,
             "ERC-20 HTLC",
             &expected_hash_desc,
-            is_pinned_eth_erc20_htlc_code_hash,
+            |h| is_pinned_eth_erc20_htlc_code_hash_for_chain(chain, h),
             s1.erc20_code_checked,
             s2.as_ref().map(|snap2| snap2.erc20_code_checked),
             second.is_some(),
