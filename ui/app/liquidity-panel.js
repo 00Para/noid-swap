@@ -1,5 +1,5 @@
 /* noid-swap "Provide Liquidity" panel (window.NoidLiquidityPanel), v0.8.0 P1-6.
- * Ethereum L1 only, selling NOID for ETH, USDC or USDT. The page sends DRAFTS and requests: going live, clearing a halt and marking a
+ * Selling NOID for ETH, USDC or USDT on Ethereum, Base or Arbitrum. The page sends DRAFTS and requests: going live, clearing a halt and marking a
  * parked swap handled each open the program's own confirmation window (the main process), which this page cannot answer. No terminal,
  * no JSON to edit, no secret: the page only ever sees public addresses and amounts.
  * Renders inside #lp-root with DOM APIs only (createElement + textContent + addEventListener): no HTML strings, no inline style or handler.
@@ -248,6 +248,28 @@
   }
 
   const status = () => ui.status || {};
+
+  const FALLBACK_NETWORKS = [
+    { key: "mainnet", label: "Ethereum", code: "eth", mainnet: true, assets: ASSETS, available: true, nodes: true },
+    { key: "sepolia", label: "Ethereum Sepolia", code: "eth", mainnet: false, assets: ASSETS, available: true, nodes: true },
+  ];
+  /** The networks the program offers, each with its assets and whether its nodes are set. */
+  function networks() {
+    const sc = status().scope;
+    return sc && Array.isArray(sc.networks) && sc.networks.length ? sc.networks : FALLBACK_NETWORKS;
+  }
+  const networkOf = (key) => networks().find((n) => n.key === key) || null;
+  /** "Ethereum", "Ethereum Sepolia (test coins)", "Base", "Arbitrum" ... for the sentences. */
+  const networkWords = (key) => {
+    const n = networkOf(key);
+    if (!n) return "Ethereum";
+    return n.mainnet ? n.label : `${n.label} (test coins)`;
+  };
+  /** The assets the network allows, in the panel's order. */
+  const assetsOf = (key) => {
+    const n = networkOf(key);
+    return ASSETS.filter((a) => !n || !Array.isArray(n.assets) || n.assets.includes(a));
+  };
   // clear-halt and mark-handled bind to the CONFIRMED settings (also while the engine only watches active swaps after a restart)
   const hash = () => status().liveHash || null;
 
@@ -356,7 +378,7 @@
     } else if (s.live && s.quoting) {
       tone = "ok";
       title = "Live";
-      line = d ? ["Selling ", coinWord("NOID"), " for ", coinList(d.assets || [], "and"), ` on Ethereum${d.network === "mainnet" ? "" : " Sepolia (test coins)"}.`] : "Your offers are on the board.";
+      line = d ? ["Selling ", coinWord("NOID"), " for ", coinList(d.assets || [], "and"), ` on ${networkWords(d.network)}.`] : "Your offers are on the board.";
     } else if (s.live) {
       tone = "warn";
       title = "Starting";
@@ -469,7 +491,7 @@
       2,
       "Add funds",
       !!a.vaultFunded,
-      el("p", { class: "lp-muted", text: "Send the NOID you want to sell to the hot wallet, move it into the vault, and keep a little ETH for Ethereum fees." }),
+      el("p", { class: "lp-muted", text: `Send the NOID you want to sell to the hot wallet, move it into the vault, and keep a little ETH for ${(networkOf(d && d.network) || { label: "Ethereum" }).label.replace(/ Sepolia$/, "")} fees.` }),
       el(
         "div",
         { class: "lp-kvcard" },
@@ -575,7 +597,8 @@
 
   function settingsCard() {
     const s = status();
-    const chips = ASSETS.map((a) =>
+    const allowed = assetsOf(ui.form.network);
+    const chips = allowed.map((a) =>
       el(
         "label",
         { class: `lp-chip lp-chip-${a.toLowerCase()}${ui.form.assets.includes(a) ? " on" : ""}` },
@@ -586,7 +609,7 @@
             const set = new Set(ui.form.assets);
             if (e.target.checked) set.add(a);
             else set.delete(a);
-            ui.form.assets = ASSETS.filter((x) => set.has(x));
+            ui.form.assets = allowed.filter((x) => set.has(x));
             const chip = e.target.parentNode;
             if (chip && chip.classList) chip.classList.toggle("on", e.target.checked);
             invalidateCheck();
@@ -597,30 +620,37 @@
         el("span", { class: "lp-chip-tick", "aria-hidden": "true", text: "✓" }),
       ),
     );
-    // the network is a locked pill (nothing to type); with the test networks shown it is a two-way switch
-    const showSepolia = testNetworksShown() || ui.form.network === "sepolia";
-    const netPill = (value, label) =>
+    // the networks are pills (nothing to type): each mainnet this version offers, and a test network when the test networks are shown (or
+    // the settings already use it). One mainnet and no test network: a locked pill.
+    const shown = networks().filter((n) => n.available !== false && (n.mainnet || testNetworksShown() || ui.form.network === n.key));
+    const locked = shown.length < 2;
+    const netPill = (n) =>
       el(
         "button",
         {
           type: "button",
-          class: `lp-netpill${ui.form.network === value ? " on" : ""}`,
-          "aria-pressed": ui.form.network === value ? "true" : "false",
-          disabled: !showSepolia ? true : null,
+          class: `lp-netpill${ui.form.network === n.key ? " on" : ""}`,
+          "aria-pressed": ui.form.network === n.key ? "true" : "false",
+          disabled: locked ? true : null,
           onclick: () => {
-            if (ui.form.network === value) return;
-            ui.form.network = value;
+            if (ui.form.network === n.key) return;
+            ui.form.network = n.key;
+            const keep = assetsOf(n.key);
+            ui.form.assets = ui.form.assets.filter((a) => keep.includes(a));
+            if (!ui.form.assets.length) ui.form.assets = ["ETH"];
             invalidateCheck();
             render({ full: true });
           },
         },
         coinLogo("ETH", 16),
-        el("span", { text: label }),
+        el("span", { text: n.mainnet ? (locked && n.key === "mainnet" ? "Ethereum Mainnet" : n.label) : `${n.label.replace(/^Ethereum /, "")} (test)` }),
       );
+    const chosen = networkOf(ui.form.network);
     const net = el(
       "div",
-      { id: "lp-network", class: "lp-netpills", role: "group", "aria-label": "Network" },
-      !showSepolia ? netPill("mainnet", "Ethereum Mainnet") : [netPill("mainnet", "Mainnet"), netPill("sepolia", "Sepolia (test)")],
+      { class: "lp-field-wrap" },
+      el("div", { id: "lp-network", class: "lp-netpills", role: "group", "aria-label": "Network" }, shown.map(netPill)),
+      chosen && chosen.nodes === false ? el("span", { class: "lp-hint", text: `No ${chosen.label} node is set: add one in Settings, Advanced.` }) : null,
     );
     const priceFold = el(
       "details",
@@ -640,7 +670,7 @@
         el(
           "div",
           { class: "lp-summary" },
-          tile("Network", f.network === "mainnet" ? "Ethereum" : "Sepolia (test)"),
+          tile("Network", f.network === "mainnet" ? "Ethereum" : f.network === "sepolia" ? "Sepolia (test)" : networkWords(f.network)),
           tile("Paid in", el("span", { class: "lp-tile-coins" }, f.assets.map((a) => el("span", { class: "lp-tile-coin" }, coinLogo(a, 16), coinWord(a))))),
           tile("Per period", [String(f.budgetNoid), " ", coinWord("NOID")]),
           tile("Per swap", [String(f.perSwapCapNoid), " ", coinWord("NOID")]),
@@ -872,7 +902,7 @@
       { class: "lp-head" },
       el("button", { type: "button", class: "pg-back", "aria-label": "Back to your swaps", onclick: () => close(), text: "← Your swaps" }),
       el("h2", { class: "lp-title" }, el("img", { class: "lp-mark", src: "/mark.svg", alt: "", width: "26", height: "26" }), el("span", { text: "Provide Liquidity" })),
-      el("p", { class: "lp-sub" }, "Sell ", coinWord("NOID"), " on Ethereum for ", coinList(ASSETS), ", automatically, within the limits you set."),
+      el("p", { class: "lp-sub" }, "Sell ", coinWord("NOID"), " on Ethereum, Base or Arbitrum for ", coinList(ASSETS), ", automatically, within the limits you set."),
     );
     rootEl.textContent = "";
     if (ui.unavailable) {

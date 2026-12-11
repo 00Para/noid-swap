@@ -964,10 +964,77 @@ test("mainnet: the engine gets the fee cap live.js requires to claim (--mainnet 
       assert.ok(args.includes("--mainnet"), args.join(" "));
       assert.equal(args[args.indexOf("--max-fee-gwei") + 1], "30");
       assert.equal(args[args.indexOf("--priority-fee-gwei") + 1], "0.1");
-      assert.equal(fields.cli.ethFeeCeilingFactor, 3, "a replacement stays under live.js's 100 gwei mainnet cap");
+      assert.equal(fields.cli.ethFeeCeilingFactor, 3, "a replacement stays under the app's 100 gwei mainnet cap");
     } else {
       for (const k of ["ethMaxFeeGwei", "ethPriorityFeeGwei", "ethFeeCeilingFactor"]) assert.equal(k in fields.cli, false, k);
       for (const f of ["--mainnet", "--max-fee-gwei", "--priority-fee-gwei"]) assert.equal(args.includes(f), false, f);
     }
   }
+});
+
+test("L2: Base and Arbitrum mainnet run on their own MakerChain and nodes, with the fee cap live.js requires there; Arbitrum gets no tip", async (t) => {
+  const { createCliAdapters } = require("../../ui/app/lib/maker-executor");
+  for (const [network, chain, code, cap, tip] of [
+    ["base-mainnet", "base-mainnet", "base", "2", "0.01"],
+    ["arbitrum-mainnet", "arbitrum-mainnet", "arbitrum", "2", null],
+  ]) {
+    const asked = [];
+    const r = rig(t, { ethRpc: (n) => (asked.push(n), { primary: "https://a.example", secondary: "https://b.example" }) });
+    const checked = await r.ctl.setDraft({ ...draft, network, assets: ["ETH", "USDC"] });
+    assert.equal(checked.ok, true, JSON.stringify(checked));
+    const init = r.runs.find((a) => a[0] === "maker" && a[1] === "init");
+    assert.equal(r.argOf(init, "--chain"), chain);
+    const takeCheck = r.runs.find((a) => a[0] === "maker" && a[1] === "take-check");
+    assert.equal(r.argOf(takeCheck, "--chain"), chain);
+    const cfg = JSON.parse(fs.readFileSync(r.ctl.paths.draftConfig, "utf8"));
+    assert.deepEqual(cfg.markets.map((m) => m.chain), [chain, chain]);
+    assert.deepEqual(await r.ctl.requestLive(checked.hash), { ok: true, live: true });
+    assert.match(r.dialog.seen.at(-1).message, network === "base-mainnet" ? /on Base mainnet\?$/ : /on Arbitrum mainnet\?$/);
+    assert.ok(asked.length > 0 && asked.every((n) => n === network), `the nodes asked for: ${asked.join(", ")}`);
+    const fields = r.spawns.find((s) => s.bin === "electron").child.initFields;
+    assert.equal(fields.allowProduction, true);
+    assert.equal(fields.cli.ethMaxFeeGwei, cap);
+    assert.equal(fields.cli.ethFeeCeilingFactor, 3);
+    const calls = [];
+    const a = createCliAdapters({ ...fields.cli, ethKeyFile: "/k", execFn: async (bin, args) => (calls.push([...args]), { stdout: "{}", stderr: "", json: {} }) });
+    await a.revealCounter({ chain: code, network: "mainnet", swap_file: "/s.json" }, {}, 0, { live: false });
+    const claim = calls.find((c) => c.includes("claim"));
+    assert.ok(claim.includes("--mainnet"), claim.join(" "));
+    assert.equal(claim[claim.indexOf("--max-fee-gwei") + 1], cap);
+    if (tip) assert.equal(claim[claim.indexOf("--priority-fee-gwei") + 1], tip);
+    else assert.equal(claim.includes("--priority-fee-gwei"), false, "Arbitrum ignores tips");
+    // the quit confirmation and tray name the swap's own profile, never "production" for an L2 swap
+    r.spawns.find((s) => s.bin === "electron").child.say({ activeSwaps: [{ swap_id: "ab".repeat(16), chain: code, network: "mainnet", asset: "ETH", phase: "locked", fill_noid_micro: "1000000" }], recoveryPending: false, degraded: false });
+    assert.equal(r.ctl.atStake()[0].profile, code);
+    // a relaunch reads the confirmed L2 network back
+    assert.equal(mc.createMakerControl({ ...r.deps }).status().draft.network, network);
+  }
+});
+
+test("L2: per-network assets, the unpinned L2 test networks and a network without nodes are refused with a sentence", async (t) => {
+  assert.throws(() => mc.validateDraft({ ...good, network: "base-mainnet", assets: ["USDT"] }), /assets: ETH and USDC only \(Base\)/);
+  assert.deepEqual(mc.validateDraft({ ...good, network: "arbitrum-mainnet", assets: ["USDT", "ETH"] }).assets, ["ETH", "USDT"]);
+  for (const network of ["base-sepolia", "arbitrum-sepolia"]) assert.throws(() => mc.validateDraft({ ...good, network }), /not available in this version/);
+  for (const network of ["base", "optimism-mainnet", "eth-mainnet", "__proto__"]) assert.throws(() => mc.validateDraft({ ...good, network }), /network/, network);
+  const r = rig(t, { ethRpc: (n) => (n === "base-mainnet" ? { primary: null, secondary: null } : { primary: "https://a.example", secondary: "https://b.example" }) });
+  await assert.rejects(() => r.ctl.setDraft({ ...draft, network: "base-mainnet", assets: ["ETH"] }), /no Base node is set/);
+  const nets = r.ctl.status().scope.networks;
+  assert.deepEqual(nets.map((n) => n.key), ["mainnet", "sepolia", "base-mainnet", "base-sepolia", "arbitrum-mainnet", "arbitrum-sepolia"]);
+  assert.deepEqual(nets.filter((n) => n.available).map((n) => n.key), ["mainnet", "sepolia", "base-mainnet", "arbitrum-mainnet"]);
+  assert.equal(nets.find((n) => n.key === "base-mainnet").nodes, false);
+});
+
+test("L2: going live on one network while a swap is still active on another is refused (the engine is given one network's nodes)", async (t) => {
+  const r = rig(t);
+  const first = await r.ctl.setDraft({ ...draft, network: "mainnet" });
+  assert.deepEqual(await r.ctl.requestLive(first.hash), { ok: true, live: true });
+  const host = r.spawns.find((s) => s.bin === "electron");
+  host.child.say({ activeSwaps: [{ swap_id: "cd".repeat(16), chain: "eth", network: "mainnet", asset: "ETH", phase: "locked", fill_noid_micro: "1000000" }], recoveryPending: false, degraded: false });
+  const next = await r.ctl.setDraft({ ...draft, network: "base-mainnet", assets: ["ETH"] });
+  assert.equal(next.ok, true);
+  const seen = r.dialog.seen.length;
+  await assert.rejects(() => r.ctl.requestLive(next.hash), /still active on Ethereum: let it finish/);
+  assert.equal(r.dialog.seen.length, seen, "no dialog is shown");
+  host.child.say({ activeSwaps: [], recoveryPending: false, degraded: false });
+  assert.deepEqual(await r.ctl.requestLive(next.hash), { ok: true, live: true });
 });

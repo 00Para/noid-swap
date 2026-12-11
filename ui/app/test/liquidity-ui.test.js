@@ -280,3 +280,61 @@ test("program bar: Offers and Provide Liquidity each have their own grid cell (0
   assert.ok(wide);
   assert.equal(wide[1].trim().split(/\s+(?![^(]*\))/).length, templates[0].match(/"([^"]+)"/)[1].trim().split(/\s+/).length, "one column per named cell");
 });
+
+test("program page: the network pills list Ethereum, Base and Arbitrum; Base offers ETH and USDC only, says when its node is missing, and posts base-mainnet", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const net = (key, label, code, mainnet, assets, extra = {}) => ({ key, label, code, mainnet, assets, available: true, nodes: true, ...extra });
+  const status = {
+    scope: {
+      chain: "Ethereum L1",
+      side: "sell-noid",
+      assets: ["ETH", "USDC", "USDT"],
+      networks: [
+        net("mainnet", "Ethereum", "eth", true, ["ETH", "USDC", "USDT"]),
+        net("sepolia", "Ethereum Sepolia", "eth", false, ["ETH", "USDC", "USDT"]),
+        net("base-mainnet", "Base", "base", true, ["ETH", "USDC"], { nodes: false }),
+        net("base-sepolia", "Base Sepolia", "base", false, ["ETH", "USDC"], { available: false, nodes: false }),
+        net("arbitrum-mainnet", "Arbitrum", "arbitrum", true, ["ETH", "USDC", "USDT"]),
+        net("arbitrum-sepolia", "Arbitrum Sepolia", "arbitrum", false, ["ETH", "USDC"], { available: false, nodes: false }),
+      ],
+    },
+    draft: null, configHash: null, checkErrors: [], armed: false, live: false, engineRunning: false, quoting: false, paused: [], remote: false,
+    halted: false, haltReasons: [], activeSwaps: [], needsYou: [], draining: false, unsafeNotice: false, lastError: null, recoveryOnly: false, editedWhileLive: false, budgetNote: "",
+  };
+  const posts = [];
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: null, ethHotWallet: "0x" + "12".repeat(20) } }),
+      "POST /api/maker/draft": (_u, body) => (posts.push(body), { status: 200, body: { ok: false, errors: ["x"] } }),
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+  const root = page.byId("lp-root");
+  const pills = () => page.byId("lp-network").all((n) => n.tag === "button").map((n) => textOf(n).trim());
+  const shownByDefault = pills();
+  assert.deepEqual(shownByDefault.filter((p) => !/\(test\)$/.test(p)), ["Ethereum", "Base", "Arbitrum"], "every mainnet this version offers");
+  assert.equal(shownByDefault.some((p) => /^Base Sepolia|^Arbitrum Sepolia/.test(p)), false, "an L2 test network without a pinned contract is never offered");
+  const chips = () => root.all((n) => n.tag === "label" && /\blp-chip\b/.test(n.className || "")).map((n) => textOf(n).replace("✓", "").trim());
+  assert.deepEqual(chips(), ["ETH", "USDC", "USDT"]);
+  await page.byId("lp-network").all((n) => n.tag === "button" && textOf(n).trim() === "Base")[0].click();
+  await page.flush();
+  assert.deepEqual(chips(), ["ETH", "USDC"], "USDT has no pinned token on Base");
+  assert.match(textOf(root), /No Base node is set: add one in Settings, Advanced\./);
+  const type = async (id, v) => {
+    const n = page.byId(id);
+    n.value = v;
+    await n.fire("input");
+  };
+  await type("lp-budget", "250");
+  await type("lp-cap", "25");
+  await type("lp-cold", "b".repeat(64));
+  await root.all((n) => n.tag === "button" && textOf(n).trim() === "Check settings")[0].click();
+  await page.flush();
+  assert.equal(posts[0].draft.network, "base-mainnet");
+  assert.deepEqual(posts[0].draft.assets, ["ETH"]);
+});

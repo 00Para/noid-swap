@@ -1,6 +1,6 @@
 "use strict";
 /*
- * "Provide Liquidity" (v0.8.0 P1, Ethereum L1 sell-noid only), owned by Electron main. Invariants I5, I6, I7, I10.
+ * "Provide Liquidity" (v0.8.0, sell-noid on Ethereum, Base or Arbitrum), owned by Electron main. Invariants I5, I6, I7, I10.
  *
  *   createMakerControl(deps) -> {
  *     status(),                     public state for GET /api/maker/status (no secret, no path, no node address)
@@ -26,8 +26,6 @@ const childProcess = require("node:child_process");
 
 const makerkeys = require("./makerkeys");
 
-const P1_NETWORKS = Object.freeze({ mainnet: "eth-mainnet", sepolia: "eth-sepolia" });
-const P1_ASSETS = Object.freeze(["ETH", "USDC", "USDT"]);
 const PAUSE = Object.freeze({
   user: "user",
   drain: "drain",
@@ -40,15 +38,48 @@ const PAUSE = Object.freeze({
   relaunch: "relaunch",
 });
 /**
- * The fee settings eth/scripts/live.js needs to send on Ethereum mainnet (the claim of the taker's coins, the sweep): with --mainnet it
- * refuses to sign without a cap (--max-fee-gwei), and without --mainnet it refuses one, so they are passed on mainnet only. The cap is a
- * ceiling (a claim pays the base fee plus the tip); a claim refused for a low cap would miss its reveal window, so it leaves room for a busy
- * hour. The 0.1 gwei tip gets a claim into a busy block; a replacement raises cap and tip by 1.25x a step up to 3x (90 and 0.3 gwei),
- * under the app's own 100 gwei mainnet cap for a new swap (live.js sets none on Ethereum mainnet).
+ * The fee settings eth/scripts/live.js needs to send on a mainnet (the claim of the taker's coins, the sweep): with --mainnet it refuses to
+ * sign without a cap (--max-fee-gwei), and without --mainnet it refuses one, so they are passed on a mainnet only. The cap is a ceiling (a
+ * claim pays the base fee plus the tip); a claim refused for a low cap would miss its reveal window, so it leaves room for a busy hour. A
+ * replacement raises cap and tip by 1.25x a step up to 3x.
+ *  - Ethereum: the 0.1 gwei tip gets a claim into a busy block; 30 gwei rises to 90 (and the tip to 0.3), under the app's own 100 gwei
+ *    mainnet cap for a new swap (live.js sets none on Ethereum mainnet).
+ *  - Base and Arbitrum: base fees are hundredths of a gwei, so a 2 gwei cap (6 at most) is a wide margin and costs nothing unless the chain is
+ *    busy; Base takes a 0.01 gwei tip (0.03 at most), Arbitrum none (it ignores tips). Both under the app's 100 gwei cap and 2 gwei tip.
  */
 const MAINNET_ETH_FEES = Object.freeze({ ethMaxFeeGwei: "30", ethPriorityFeeGwei: "0.1", ethFeeCeilingFactor: 3 });
+const BASE_FEES = Object.freeze({ ethMaxFeeGwei: "2", ethPriorityFeeGwei: "0.01", ethFeeCeilingFactor: 3 });
+const ARBITRUM_FEES = Object.freeze({ ethMaxFeeGwei: "2", ethFeeCeilingFactor: 3 });
+
+/**
+ * The networks Provide Liquidity offers, keyed by the draft's `network`. "mainnet" and "sepolia" are Ethereum's, as maker-ui.json has always
+ * stored them. chain: swap-cli's MakerChain; code / net: the order book's chain and network (what the engine's swaps carry); profile: the
+ * program's Ethereum node settings (eth.<profile>) and live.js's profile; assets: what the pinned contracts and tokens allow there.
+ */
+const MAKER_NETWORKS = Object.freeze({
+  mainnet: Object.freeze({ chain: "eth-mainnet", code: "eth", net: "mainnet", profile: "production", label: "Ethereum", assets: Object.freeze(["ETH", "USDC", "USDT"]), mainnet: true, fees: MAINNET_ETH_FEES }),
+  sepolia: Object.freeze({ chain: "eth-sepolia", code: "eth", net: "sepolia", profile: "sepolia", label: "Ethereum Sepolia", assets: Object.freeze(["ETH", "USDC", "USDT"]), mainnet: false, fees: null }),
+  "base-mainnet": Object.freeze({ chain: "base-mainnet", code: "base", net: "mainnet", profile: "base", label: "Base", assets: Object.freeze(["ETH", "USDC"]), mainnet: true, fees: BASE_FEES }),
+  "base-sepolia": Object.freeze({ chain: "base-sepolia", code: "base", net: "sepolia", profile: "base-sepolia", label: "Base Sepolia", assets: Object.freeze(["ETH", "USDC"]), mainnet: false, fees: null }),
+  "arbitrum-mainnet": Object.freeze({ chain: "arbitrum-mainnet", code: "arbitrum", net: "mainnet", profile: "arbitrum", label: "Arbitrum", assets: Object.freeze(["ETH", "USDC", "USDT"]), mainnet: true, fees: ARBITRUM_FEES }),
+  "arbitrum-sepolia": Object.freeze({ chain: "arbitrum-sepolia", code: "arbitrum", net: "sepolia", profile: "arbitrum-sepolia", label: "Arbitrum Sepolia", assets: Object.freeze(["ETH", "USDC"]), mainnet: false, fees: null }),
+});
+/** Backward-compatible views of the table (draft network -> MakerChain, and every asset offered somewhere). */
+const P1_NETWORKS = Object.freeze(Object.fromEntries(Object.entries(MAKER_NETWORKS).map(([k, v]) => [k, v.chain])));
+const P1_ASSETS = Object.freeze(["ETH", "USDC", "USDT"]);
+/** Whether this build pins a swap contract there (the order book's spec): the L2 test networks have none yet, so they are not offered. */
+function pinnedIn(n) {
+  const ob = require("../../ui/app/lib/orderbook");
+  const c = ob.CHAIN_SPECS[n.code];
+  const net = c && c.networks ? c.networks[n.net] : null;
+  return !!(net && net.pinnedContract);
+}
+const networkSpec = (network) => (typeof network === "string" && Object.prototype.hasOwnProperty.call(MAKER_NETWORKS, network) ? MAKER_NETWORKS[network] : null);
+/** The engine's (chain, network) for an active swap -> the draft network key, or null for a market not offered here. */
+const networkOfSwap = (code, net) => Object.keys(MAKER_NETWORKS).find((k) => MAKER_NETWORKS[k].code === (code || "eth") && MAKER_NETWORKS[k].net === net) || null;
 function ethFeeSettings(network) {
-  return network === "mainnet" ? { ...MAINNET_ETH_FEES } : {};
+  const spec = networkSpec(network);
+  return spec && spec.mainnet && spec.fees ? { ...spec.fees } : {};
 }
 const DEFAULT_PERIOD_BLOCKS = 2880;
 /** The vault's recover_at is this many periods after its start (swap-cli recommends at most ~7 days of blocks). */
@@ -108,7 +139,7 @@ function makerPaths(dataDir) {
 }
 
 /**
- * Validates a page draft. P1 scope: Ethereum L1, sell-noid, ETH / USDC / USDT. Returns the normalized draft.
+ * Validates a page draft: sell-noid on a network of MAKER_NETWORKS, with the assets that network allows. Returns the normalized draft.
  * { network, assets[], budgetNoid, perSwapCapNoid, spreadBps, coldRecoveryAddress }
  */
 function validateDraft(d) {
@@ -116,10 +147,14 @@ function validateDraft(d) {
   const allowed = new Set(["network", "assets", "budgetNoid", "perSwapCapNoid", "spreadBps", "coldRecoveryAddress", "priceUrl", "side"]);
   for (const k of Object.keys(d)) if (!allowed.has(k)) throw new MakerControlError(`unknown setting ${String(k).slice(0, 40)}`);
   if (d.side !== undefined && d.side !== "sell-noid") throw new MakerControlError("this version provides liquidity by selling NOID only");
-  if (!Object.prototype.hasOwnProperty.call(P1_NETWORKS, d.network)) throw new MakerControlError("network: Ethereum mainnet or Sepolia");
-  if (!Array.isArray(d.assets) || d.assets.length === 0 || d.assets.length > 3) throw new MakerControlError("assets: pick ETH, USDC and/or USDT");
+  const spec = networkSpec(d.network);
+  if (!spec) throw new MakerControlError("network: Ethereum, Base or Arbitrum (mainnet, or a test network)");
+  if (!pinnedIn(spec)) throw new MakerControlError(`network: ${spec.label} is not available in this version (no swap contract is pinned there yet)`);
+  const list = (sep) => (spec.assets.length > 1 ? `${spec.assets.slice(0, -1).join(", ")} ${sep} ${spec.assets[spec.assets.length - 1]}` : spec.assets[0]);
+  if (!Array.isArray(d.assets) || d.assets.length === 0 || d.assets.length > 3) throw new MakerControlError(`assets: pick ${list("and/or")}`);
   const assets = [...new Set(d.assets)];
-  for (const a of assets) if (!P1_ASSETS.includes(a)) throw new MakerControlError("assets: ETH, USDC and USDT only (Ethereum L1)");
+  const where = spec.code === "eth" ? "Ethereum L1" : spec.label;
+  for (const a of assets) if (!spec.assets.includes(a)) throw new MakerControlError(`assets: ${list("and")} only (${where})`);
   const budget = noidToMicro(d.budgetNoid, "budget");
   const cap = noidToMicro(d.perSwapCapNoid, "per-swap cap");
   if (BigInt(cap) > BigInt(budget)) throw new MakerControlError("per-swap cap: at most the budget");
@@ -316,6 +351,9 @@ function createMakerControl(depsIn) {
   function setDraft(raw) {
     return serialized(async () => {
       const d = validateDraft(raw);
+      if (typeof deps.ethRpc === "function" && !nodesFor(d.network)) {
+        throw new MakerControlError(`no ${MAKER_NETWORKS[d.network].label} node is set: add one under Settings, Advanced (Ethereum nodes, ${MAKER_NETWORKS[d.network].profile})`, 409);
+      }
       ensureDirs();
       const hot = await hotAddress({ create: true });
       if (hot === d.coldRecoveryAddress) throw new MakerControlError("the cold recovery address must not be the hot wallet");
@@ -529,7 +567,7 @@ function createMakerControl(depsIn) {
           addresses: addressesCache || {},
           cli: { noidRpc: noid.primary, noidRpc2: noid.secondary, ethRpc: eth.primary || null, ethRpc2: eth.secondary || null, requireDualNode: true, ...ethFeeSettings(liveDraft ? liveDraft.network : null) },
           limits: outflowLimits(liveDraft, noid.remote ? 1 : 4),
-          allowProduction: !!liveDraft && liveDraft.network === "mainnet",
+          allowProduction: !!liveDraft && !!networkSpec(liveDraft.network) && networkSpec(liveDraft.network).mainnet === true,
           pausedAtStart: [...pauses],
         },
         sec,
@@ -825,8 +863,15 @@ function createMakerControl(depsIn) {
       const before = readDraft();
       if (!before || bindHash(before, draft.priceUrl) !== hash) throw new MakerControlError("the settings file changed: check them again", 409);
       const d = draft;
+      // the engine is given one network's nodes: an active swap elsewhere would be watched with the wrong ones, so it finishes first
+      const elsewhere = activeNetworksNow().filter((n) => n !== d.network);
+      if (elsewhere.length) {
+        throw new MakerControlError(`a swap is still active on ${elsewhere.map((n) => (networkSpec(n) ? networkSpec(n).label : n)).join(", ")}: let it finish (Drain active swaps) before going live on ${networkSpec(d.network).label}`, 409);
+      }
+      const spec = networkSpec(d.network);
+      const where = spec.code === "eth" ? `Ethereum ${d.network}` : spec.mainnet ? `${spec.label} mainnet` : `${spec.label} (a test network)`;
       const ok = confirm(
-        `Go live: sell NOID for ${d.assets.join(", ")} on Ethereum ${d.network}?`,
+        `Go live: sell NOID for ${d.assets.join(", ")} on ${where}?`,
         hash,
         `Budget ${microText(d.budgetMicro)} NOID, at most ${microText(d.capMicro)} NOID per swap, spread ${(d.spreadBps / 100).toFixed(2)} %.\nPrices from ${hostOf(d.priceUrl)}.\nThe program keeps running while a swap is active.`,
       );
@@ -1215,13 +1260,45 @@ function createMakerControl(depsIn) {
     return { ...status(), drainEtaSeconds: active.length === 0 ? 0 : active.length * DEFAULT_AVG_SWAP_S };
   }
 
+  /** Whether the program has an Ethereum-type node for this network (Settings: eth.<profile>). */
+  function nodesFor(network) {
+    try {
+      const e = typeof deps.ethRpc === "function" ? deps.ethRpc(network) : null;
+      return !!(e && e.primary);
+    } catch {
+      return false;
+    }
+  }
+
   const activeSwaps = () => (lastHostStatus && Array.isArray(lastHostStatus.activeSwaps) ? lastHostStatus.activeSwaps : []);
+
+  /** A maker swap's settings profile (production, sepolia, base, arbitrum-sepolia ...), from its own chain and network. */
+  const swapProfile = (s) => {
+    const n = networkOfSwap(s.chain, s.network);
+    return n ? MAKER_NETWORKS[n].profile : s.network === "mainnet" ? "production" : s.network;
+  };
+
+  /** The draft networks of the swaps still active: from the running engine, else from its saved state (after a quit, before it restarts). */
+  function activeNetworksNow() {
+    let list = activeSwaps();
+    if (!lastHostStatus) {
+      try {
+        const st = fs.existsSync(paths.executorState) ? JSON.parse(fs.readFileSync(paths.executorState, "utf8")) : null;
+        list = st && st.activeSwaps && typeof st.activeSwaps === "object" ? Object.values(st.activeSwaps).filter((s) => s && s.terminal_phase === null) : [];
+      } catch {
+        list = [];
+      }
+    }
+    const out = new Set();
+    for (const s of list) out.add(networkOfSwap(s.chain, s.network) || `${s.chain || "eth"}-${s.network}`);
+    return [...out];
+  }
 
   /** Active maker swaps for the quit confirmation, keep-awake and the tray (SwapSet extraAtStake entries). */
   function atStake() {
     return activeSwaps().map((s) => ({
       swap_id: `maker-${s.swap_id}`,
-      profile: s.network === "mainnet" ? "production" : s.network,
+      profile: swapProfile(s),
       role: "maker",
       asset: s.asset,
       phase: s.phase,
@@ -1278,7 +1355,13 @@ function createMakerControl(depsIn) {
     const active = activeSwaps();
     const live = armedHash !== null && configStillArmed() && host !== null;
     return {
-      scope: { chain: "Ethereum L1", side: "sell-noid", assets: P1_ASSETS },
+      scope: {
+        chain: draft && networkSpec(draft.network) && networkSpec(draft.network).code !== "eth" ? networkSpec(draft.network).label : "Ethereum L1",
+        side: "sell-noid",
+        assets: P1_ASSETS,
+        // what the panel may offer: each network with its assets, and whether the program has its nodes (an L2 test network has none by default)
+        networks: Object.entries(MAKER_NETWORKS).map(([key, n]) => ({ key, label: n.label, code: n.code, mainnet: n.mainnet, assets: n.assets, available: pinnedIn(n), nodes: nodesFor(key) })),
+      },
       draft: draft
         ? {
             network: draft.network,
@@ -1323,7 +1406,7 @@ function createMakerControl(depsIn) {
       unsafeNotice: unsafeNow(),
       lastError,
       budgetNote:
-        "Budget = what you deposit to the hot wallet (for Ethereum fees) + the NOID you put in the on-chain mm_vault for each period. The engine never spends more than the vault's period budget.",
+        `Budget = what you deposit to the hot wallet (for ${draft && networkSpec(draft.network) ? networkSpec(draft.network).label.replace(/ Sepolia$/, "") : "Ethereum"} fees) + the NOID you put in the on-chain mm_vault for each period. The engine never spends more than the vault's period budget.`,
     };
   }
 
@@ -1483,4 +1566,4 @@ function noidUrlRemote(url) {
   return true;
 }
 
-module.exports = { noidUrlRemote, createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, PAUSE };
+module.exports = { noidUrlRemote, createMakerControl, validateDraft, priceUrlProblem, outflowLimits, makerPaths, noidToMicro, microText, MakerControlError, P1_ASSETS, P1_NETWORKS, MAKER_NETWORKS, PAUSE };
