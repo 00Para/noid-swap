@@ -232,3 +232,32 @@ test("program page: the vault's height window shows; Start a new vault is offere
   await page.flush();
   assert.deepEqual(posts, [{}]);
 });
+
+test("program bar: Offers and Provide Liquidity each have their own grid cell (0.8.0 soak: both were drawn in the 'offers' cell, one over the other)", () => {
+  const css = fs.readFileSync(path.join(APP, "operator.css"), "utf8");
+  const src = fs.readFileSync(path.join(APP, "program.js"), "utf8");
+  const classOf = (id) => {
+    const m = src.match(new RegExp(`id: "${id}", type: "button", class: "([^"]+)"`));
+    assert.ok(m, `${id} is in the program bar`);
+    return m[1].split(/\s+/).filter((c) => c.startsWith("pg-"));
+  };
+  const areaOf = (cls) => {
+    const m = css.match(new RegExp(`\\.${cls} \\{ grid-area: ([a-z]+); \\}`));
+    return m ? m[1] : null;
+  };
+  const areas = (id) => classOf(id).map(areaOf).filter(Boolean);
+  const offers = areas("pg-ob-toggle");
+  const lp = areas("pg-lp-toggle");
+  assert.deepEqual(offers, ["offers"]);
+  assert.deepEqual(lp, ["liquidity"]);
+  const templates = [...css.matchAll(/\.pg-bar-in \{[^}]*grid-template-areas: ([^;]+);/g)].map((m) => m[1]);
+  assert.ok(templates.length >= 2, "the wide and the medium bar layouts");
+  for (const t of templates) {
+    const rows = [...t.matchAll(/"([^"]+)"/g)].map((m) => m[1].trim().split(/\s+/));
+    assert.ok(rows.every((r) => r.length === rows[0].length), `every row of ${t} has the same number of cells`);
+    assert.ok(rows[0].includes("offers") && rows[0].includes("liquidity"), `${t} places both buttons`);
+  }
+  const wide = css.match(/\.pg-bar-in \{ display: grid; grid-template-columns: ([^;]+);/);
+  assert.ok(wide);
+  assert.equal(wide[1].trim().split(/\s+(?![^(]*\))/).length, templates[0].match(/"([^"]+)"/)[1].trim().split(/\s+/).length, "one column per named cell");
+});

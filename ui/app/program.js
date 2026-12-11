@@ -479,7 +479,7 @@
       el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
       // v0.8.0 P1: the program's own liquidity engine (the operator strip, and its #lp-toggle, is hidden in program mode)
       typeof window !== "undefined" && window.NoidLiquidityPanel
-        ? el("button", { id: "pg-lp-toggle", type: "button", class: "btn ghost sm pg-offers-btn", "aria-expanded": window.NoidLiquidityPanel.getState().open ? "true" : "false", onclick: () => { closePanels("lp"); window.NoidLiquidityPanel.toggle(); }, text: "Provide Liquidity" })
+        ? el("button", { id: "pg-lp-toggle", type: "button", class: "btn ghost sm pg-lp-btn", "aria-expanded": window.NoidLiquidityPanel.getState().open ? "true" : "false", onclick: () => { closePanels("lp"); window.NoidLiquidityPanel.toggle(); }, text: "Provide Liquidity" })
         : null,
       el(
         "div",

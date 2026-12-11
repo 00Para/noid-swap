@@ -682,15 +682,16 @@ body.program .pg-bar > .wrap { max-width: 1180px; }
 .pg-bar-in { height: auto; min-height: 56px; flex-wrap: wrap; row-gap: 0; }
 .pg-status { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--s1); }
 @media (min-width: 560px) {
-  .pg-bar-in { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers status tools"; column-gap: var(--s3); }
+  .pg-bar-in { display: grid; grid-template-columns: auto auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers liquidity status tools"; column-gap: var(--s3); }
   .pg-offers-btn { grid-area: offers; }
+  .pg-lp-btn { grid-area: liquidity; }
   .pg-brand { grid-area: brand; }
   .pg-swaps-btn { grid-area: swaps; }
   .pg-status { grid-area: status; margin-left: 0; padding: var(--s2) 0; }
   .pg-tools { grid-area: tools; }
 }
 @media (min-width: 560px) and (max-width: 979px) {
-  .pg-bar-in { grid-template-areas: "brand swaps offers . tools" "status status status status status"; }
+  .pg-bar-in { grid-template-areas: "brand swaps offers liquidity . tools" "status status status status status status"; }
   .pg-status { padding: 0 0 var(--s3); }
 }
 body.program :is(h1, h2, h3, section, input, select, textarea, button, summary) { scroll-margin-top: 84px; }
