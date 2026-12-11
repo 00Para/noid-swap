@@ -39,6 +39,16 @@ const PAUSE = Object.freeze({
   edited: "settings_changed",
   relaunch: "relaunch",
 });
+/**
+ * The fee settings eth/scripts/live.js needs to send on Ethereum mainnet (the claim of the taker's coins, the sweep): with --mainnet it
+ * refuses to sign without a cap (--max-fee-gwei), and without --mainnet it refuses one, so they are passed on mainnet only. The cap is a
+ * ceiling (a claim pays the base fee plus the tip); a claim refused for a low cap would miss its reveal window, so it leaves room for a busy
+ * hour. A replacement raises cap and tip by 1.25x a step up to 3x (90 gwei), under live.js's own 100 gwei mainnet safety cap.
+ */
+const MAINNET_ETH_FEES = Object.freeze({ ethMaxFeeGwei: "30", ethPriorityFeeGwei: "0.05", ethFeeCeilingFactor: 3 });
+function ethFeeSettings(network) {
+  return network === "mainnet" ? { ...MAINNET_ETH_FEES } : {};
+}
 const DEFAULT_PERIOD_BLOCKS = 2880;
 /** The vault's recover_at is this many periods after its start (swap-cli recommends at most ~7 days of blocks). */
 const RECOVER_AFTER_PERIODS = 7;
@@ -516,7 +526,7 @@ function createMakerControl(depsIn) {
           spendingWallet: paths.spendingWallet,
           tools: deps.tools,
           addresses: addressesCache || {},
-          cli: { noidRpc: noid.primary, noidRpc2: noid.secondary, ethRpc: eth.primary || null, ethRpc2: eth.secondary || null, requireDualNode: true },
+          cli: { noidRpc: noid.primary, noidRpc2: noid.secondary, ethRpc: eth.primary || null, ethRpc2: eth.secondary || null, requireDualNode: true, ...ethFeeSettings(liveDraft ? liveDraft.network : null) },
           limits: outflowLimits(liveDraft, noid.remote ? 1 : 4),
           allowProduction: !!liveDraft && liveDraft.network === "mainnet",
           pausedAtStart: [...pauses],

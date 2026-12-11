@@ -124,6 +124,7 @@ function rig(t, over = {}) {
       write(b) {
         const text = Buffer.isBuffer(b) ? b.toString("utf8") : String(b);
         child.lines.push(text.includes('"secrets"') ? "<init>" : text);
+        if (text.includes('"secrets"')) child.initFields = JSON.parse(text.replace(/,"secrets":\{.*$/s, "}")); // public fields only
         if (text.includes('"op":"stop"')) setImmediate(() => child.emit("exit", 0));
       },
     };
@@ -933,4 +934,40 @@ test("soak audit: a Parano1d endpoint is remote exactly as swap-cli decides it (
   const { noidUrlRemote } = require("../lib/makercontrol");
   for (const u of ["http://127.0.0.1:9332", "http://127.8.9.10:1/", "http://localhost:9332", "http://node.localhost:1", "http://[::1]:9332", "http://LOCALHOST.:9332"]) assert.equal(noidUrlRemote(u), false, u);
   for (const u of ["https://rpc1.no1dwallet.tech", "https://rpc2.no1dwallet.tech/", "http://192.168.1.4:9332", "http://user:pw@127.0.0.1:9332", "not a url", "", null, "ftp://127.0.0.1"]) assert.equal(noidUrlRemote(u), true, String(u));
+});
+
+test("mainnet: the engine gets the fee cap live.js requires to claim (--mainnet --max-fee-gwei); a test network gets none, which live.js would refuse", async (t) => {
+  const { createCliAdapters } = require("../../ui/app/lib/maker-executor");
+  const claimArgs = async (cli, network) => {
+    const calls = [];
+    const execFn = async (bin, args) => {
+      calls.push([...args]);
+      return { stdout: "{}", stderr: "", json: {} };
+    };
+    const a = createCliAdapters({ ...cli, execFn, ethKeyFile: "/k" });
+    await a.revealCounter({ chain: "eth", network, swap_file: "/s.json" }, {}, 0, { live: false });
+    return calls.find((c) => c.includes("claim"));
+  };
+  for (const network of ["mainnet", "sepolia"]) {
+    const r = rig(t);
+    const checked = await r.ctl.setDraft({ ...draft, network });
+    assert.equal(checked.ok, true);
+    const { hash } = checked;
+    assert.deepEqual(await r.ctl.requestLive(hash), { ok: true, live: true });
+    const host = r.spawns.find((s) => s.bin === "electron");
+    const fields = host.child.initFields;
+    assert.ok(fields && fields.cli, "the init line's public fields");
+    assert.equal(JSON.stringify(fields).includes('"secrets"'), false);
+    const args = await claimArgs(fields.cli, network);
+    if (network === "mainnet") {
+      assert.equal(fields.allowProduction, true);
+      assert.ok(args.includes("--mainnet"), args.join(" "));
+      assert.equal(args[args.indexOf("--max-fee-gwei") + 1], "30");
+      assert.equal(args[args.indexOf("--priority-fee-gwei") + 1], "0.05");
+      assert.equal(fields.cli.ethFeeCeilingFactor, 3, "a replacement stays under live.js's 100 gwei mainnet cap");
+    } else {
+      for (const k of ["ethMaxFeeGwei", "ethPriorityFeeGwei", "ethFeeCeilingFactor"]) assert.equal(k in fields.cli, false, k);
+      for (const f of ["--mainnet", "--max-fee-gwei", "--priority-fee-gwei"]) assert.equal(args.includes(f), false, f);
+    }
+  }
 });
