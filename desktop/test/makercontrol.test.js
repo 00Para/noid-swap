@@ -963,7 +963,7 @@ test("mainnet: the engine gets the fee cap live.js requires to claim (--mainnet 
       assert.equal(fields.allowProduction, true);
       assert.ok(args.includes("--mainnet"), args.join(" "));
       assert.equal(args[args.indexOf("--max-fee-gwei") + 1], "30");
-      assert.equal(args[args.indexOf("--priority-fee-gwei") + 1], "0.05");
+      assert.equal(args[args.indexOf("--priority-fee-gwei") + 1], "0.1");
       assert.equal(fields.cli.ethFeeCeilingFactor, 3, "a replacement stays under live.js's 100 gwei mainnet cap");
     } else {
       for (const k of ["ethMaxFeeGwei", "ethPriorityFeeGwei", "ethFeeCeilingFactor"]) assert.equal(k in fields.cli, false, k);
