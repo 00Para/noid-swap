@@ -44,6 +44,14 @@ test("helpers: the spread in % becomes basis points within 0.10 % .. 20 %, and t
   assert.equal(P._etaText(0), "now");
   assert.equal(P._etaText(45 * 60), "about 45 min");
   assert.equal(P._etaText(3 * 3600), "about 3 h");
+  // soak D5: the engine's reasons in plain words (the raw text stays under Details)
+  const say = P._plainReason;
+  assert.equal(say("swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1 trails wall clock 2 by 332 s (limit 300 s): node lags (F5)"), "a Parano1d node is behind the chain");
+  assert.equal(say("live mode refused: enabled USDC market requires an explicitly observed usdc_usd price"), "prices are not available right now");
+  assert.equal(say("dual-RPC F5 consensus failed on eth-sepolia: eth_second eth_chainId failed"), "the Ethereum nodes did not answer or disagree");
+  assert.equal(say("kill switch file present on disk: quoting and new locks halted"), "the emergency stop is on");
+  assert.equal(say("SPREAD_INVERSION"), "two of your own prices crossed");
+  assert.equal(say("something new"), "a safety check failed");
 });
 
 test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; check -> Go live posts the checked hash; the edit hides Go live at once", async () => {
@@ -103,6 +111,9 @@ test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; 
   assert.ok(page.calls.some((c) => c.url === "/api/maker/status" && c.headers["x-swap-token"]));
   const root = page.byId("lp-root");
   assert.match(textOf(root), /Remote nodes: at most 2,000 NOID per swap/);
+  assert.match(textOf(root), /Not running/, "one status line in plain words");
+  assert.match(textOf(root), /Your offer/);
+  assert.match(textOf(root), /Add funds/);
   assert.equal(root.all((n) => n.tag === "button" && /Go live/.test(textOf(n))).length, 0, "no Go live button before a check");
 
   const type = async (id, v) => {
@@ -126,7 +137,7 @@ test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; 
   const byText = (t) => root.all((n) => n.tag === "button" && textOf(n).trim() === t)[0];
   await byText("Check settings").click();
   await page.flush();
-  assert.deepEqual(posts[0], ["draft", { draft: { side: "sell-noid", network: "sepolia", assets: ["ETH"], budgetNoid: "250", perSwapCapNoid: "25", spreadBps: 75, coldRecoveryAddress: "b".repeat(64), priceUrl: "https://p.example/n.json" } }]);
+  assert.deepEqual(posts[0], ["draft", { draft: { side: "sell-noid", network: "mainnet", assets: ["ETH"], budgetNoid: "250", perSwapCapNoid: "25", spreadBps: 75, coldRecoveryAddress: "b".repeat(64), priceUrl: "https://p.example/n.json" } }]);
   assert.match(textOf(root), new RegExp(`fingerprint ${HASH.slice(0, 16)}`));
   assert.ok(byText("Go live…"));
   // an edit makes the check stale: Go live goes at once
@@ -137,7 +148,7 @@ test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; 
   await byText("Go live…").click();
   await page.flush();
   assert.deepEqual(posts.at(-1), ["live", { hash: HASH }]);
-  assert.match(textOf(root), /Offering/);
+  assert.match(textOf(root), /Live Selling/);
   assert.ok(byText("Pause new offers") && byText("Drain active swaps"));
 });
 
@@ -174,6 +185,9 @@ test("program page: the funding card offers Fund the vault (amount posted as typ
   const root = page.byId("lp-root");
   const byText = (t) => root.all((n) => n.tag === "button" && textOf(n).trim() === t)[0];
   assert.match(textOf(root), /Liquidity vault/);
+  assert.match(textOf(root), /Stopped for safety/);
+  assert.match(textOf(root), /The NOID price moved too fast\. Your offers were withdrawn/);
+  assert.match(textOf(root), /price jump/, "the raw reason stays under Details");
   const amt = page.byId("lp-fund-amount");
   amt.value = "40";
   await amt.fire("input");
