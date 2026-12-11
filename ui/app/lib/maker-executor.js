@@ -3372,6 +3372,21 @@ class MakerExecutor extends EventEmitter {
 
     const doc = readRes.data;
 
+    // A producer that halted writes NO quotes and is labelled dry-run/simulated (swap-cli: `live_authorized` excludes a halted tick). That is
+    // the producer's own halt, with its own reasons, not simulated quotes: report it as SNAPSHOT_HALTED with those reasons (Sepolia soak:
+    // "Halted: SIMULATED_QUOTES_IN_LIVE" hid why). A snapshot that carries quotes while simulated still halts as SIMULATED_QUOTES_IN_LIVE.
+    if (this.live && doc.halted === true && Array.isArray(doc.quotes) && doc.quotes.length === 0) {
+      const haltRes = await this._haltUnlocked("SNAPSHOT_HALTED", ts, doc.halt_reasons);
+      return {
+        ok: false,
+        code: "SNAPSHOT_HALTED",
+        reason: "Upstream maker snapshot reported halted=true.",
+        halted: true,
+        withdrawn: haltRes.withdrawn,
+        published: [],
+      };
+    }
+
     // Live mode unconditionally halts & withdraws ALL open quotes on simulated / dry-run snapshots!
     if (this.live && (doc.simulated === true || doc.mode !== "live") && !this.allowSimulatedQuotesInLive) {
       const haltRes = await this._haltUnlocked("SIMULATED_QUOTES_IN_LIVE", ts);

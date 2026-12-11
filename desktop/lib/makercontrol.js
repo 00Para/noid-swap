@@ -514,6 +514,9 @@ function createMakerControl(depsIn) {
       line.fill(0);
     }
     let buf = "";
+    // why this child stopped: its last reported error, else the last line it wrote to stderr (kept for the panel, never logged)
+    let childError = null;
+    let errTail = "";
     child.stdout.on("data", (c) => {
       buf += c.toString("utf8");
       if (buf.length > 1 << 20) buf = "";
@@ -527,10 +530,16 @@ function createMakerControl(depsIn) {
         } catch {
           continue;
         }
+        if (msg && msg.type === "error" && msg.message) childError = String(msg.message).slice(0, 200);
         onHostMessage(msg);
       }
     });
-    if (child.stderr) child.stderr.on("data", () => {});
+    if (child.stderr) {
+      child.stderr.on("data", (c) => {
+        errTail = (errTail + c.toString("utf8")).slice(-4096);
+      });
+    }
+    const exitReason = () => childError || lastStderrLine(errTail);
     child.on("exit", (code) => {
       if (host && host.child === child) host = null;
       const waiters = hostExitWaiters;
@@ -542,7 +551,8 @@ function createMakerControl(depsIn) {
       const wanted = (armedHash !== null && configStillArmed()) || recoveryOnly;
       if (!intentionalStop && wanted && restarts < MAX_RESTARTS) {
         restarts += 1;
-        lastError = "the liquidity engine stopped unexpectedly; it restarted recovery-first";
+        const why = exitReason();
+        lastError = `the liquidity engine stopped unexpectedly${why ? ` (${why})` : ""}; it restarted recovery-first`;
         const t = (deps.setTimeout || setTimeout)(() => {
           if (!host && !intentionalStop && ((armedHash !== null && configStillArmed()) || recoveryOnly)) {
             startHost();
@@ -551,8 +561,10 @@ function createMakerControl(depsIn) {
         }, RESTART_DELAY_MS);
         if (t && typeof t.unref === "function") t.unref();
       } else if (!intentionalStop && code !== 0) {
-        if (armedHash !== null) disarm("the liquidity engine kept stopping; check the settings and go live again");
-        else lastError = "the liquidity engine stopped; open Provide Liquidity to start it again";
+        const why = exitReason();
+        const suffix = why ? ` (${why})` : "";
+        if (armedHash !== null) disarm(`the liquidity engine kept stopping${suffix}; check the settings and go live again`);
+        else lastError = `the liquidity engine stopped${suffix}; open Provide Liquidity to start it again`;
         recoveryOnly = false;
       }
       onChange(atStake());
@@ -563,6 +575,8 @@ function createMakerControl(depsIn) {
     if (!msg || typeof msg !== "object") return;
     if ((msg.type === "status" || msg.type === "ready") && msg.status) {
       lastHostStatus = msg.status;
+      // a host that came up is running now: an earlier notice about the engine stopping (or failing to start) is out of date
+      if (msg.type === "ready") lastError = null;
       // recovery-first after a wake: the held reasons lift only once recoveredSinceWake() holds
       if (resumeWaiting.size > 0) {
         if (recoveredSinceWake(msg.status)) {
@@ -1245,6 +1259,15 @@ function microText(micro) {
   const w = v / 1_000_000n;
   const f = (v % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
   return f ? `${w}.${f}` : `${w}`;
+}
+
+/** The last non-empty line of a child's stderr, one line, at most 200 characters (no control characters). */
+function lastStderrLine(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/[\x00-\x1f\x7f]/g, " ").trim())
+    .filter(Boolean);
+  return lines.length ? lines[lines.length - 1].slice(0, 200) : null;
 }
 
 function firstLine(text) {

@@ -805,3 +805,32 @@ test("audit L-1: re-pausing one reason keeps the wake another reason still waits
   host.say({ activeSwaps: [], recoveryPending: false, degraded: false, recoveredSeq: 2 });
   assert.deepEqual(r.ctl.status().paused, ["suspend"], "locked lifts with its own wake; suspend stays paused");
 });
+
+test("an engine that stops says why: its own error, else its last stderr line, stays in the restart notice (Sepolia soak: the reason was lost)", async (t) => {
+  const timers = [];
+  const r = rig(t, { setTimeout: (fn) => (timers.push(fn), { unref() {} }) });
+  const { hash } = await r.ctl.setDraft(draft);
+  assert.deepEqual(await r.ctl.requestLive(hash), { ok: true, live: true });
+  const hosts = () => r.spawns.filter((s) => s.bin === "electron");
+  // 1. the host reports its error on stdout, then exits
+  const first = hosts()[0].child;
+  first.stdout.emit("data", Buffer.from(JSON.stringify({ type: "error", where: "init", code: "RELAYS", message: "at least two relays are needed to quote" }) + "\n"));
+  first.emit("exit", 1);
+  assert.equal(r.ctl.status().lastError, "the liquidity engine stopped unexpectedly (at least two relays are needed to quote); it restarted recovery-first");
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  assert.equal(hosts().length, 2, "restarted");
+  // 2. a crash with no JSON error: the last stderr line, one line, no control characters
+  const second = hosts()[1].child;
+  second.stderr.emit("data", Buffer.from("node:internal/x:1\n    at foo (bar.js:1:1)\nTypeError: cannot read properties of undefined\u0007\n\n"));
+  second.emit("exit", 1);
+  assert.equal(r.ctl.status().lastError, "the liquidity engine stopped unexpectedly (TypeError: cannot read properties of undefined); it restarted recovery-first");
+  // 3. an exit that says nothing keeps the plain notice
+  timers.shift()();
+  hosts()[2].child.emit("exit", 1);
+  assert.equal(r.ctl.status().lastError, "the liquidity engine stopped unexpectedly; it restarted recovery-first");
+  // 4. once a restarted host reports ready, the notice is out of date and goes (Sepolia soak: it stayed after the cause was fixed)
+  timers.shift()();
+  hosts()[3].child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "ready", status: { activeSwaps: [], recoveredSeq: 0 } }) + "\n"));
+  assert.equal(r.ctl.status().lastError, null);
+});

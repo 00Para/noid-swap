@@ -542,6 +542,41 @@ test("1c. Live mode refuses simulated/dry-run quote snapshots fail-closed", asyn
   }
 });
 
+test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli writes it) halts as SNAPSHOT_HALTED with the producer's own reasons, not SIMULATED_QUOTES_IN_LIVE (Sepolia soak)", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => BASE_NOW,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: DEFAULT_LIVE_LIMITS,
+      readQuotes: () => makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: ["price feed error: noid book stale"], quotes: [] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      adapters: makeLiveAdapters(),
+    });
+
+    await exec.start(BASE_NOW);
+    const res = await exec.pollQuotes(BASE_NOW);
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "SNAPSHOT_HALTED");
+    assert.equal(exec.state.halted, true);
+    assert.ok(exec.state.haltReasons.includes("price feed error: noid book stale"), JSON.stringify(exec.state.haltReasons));
+    assert.ok(!exec.state.haltReasons.includes("SIMULATED_QUOTES_IN_LIVE"));
+    assert.equal(relay.all.length, 0);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
 // ------------------------------------------------------------------ 2. Full Mocked E2E sell-noid
 
 test("2. Full E2E sell-noid: publish -> take -> accept -> bob_addresses -> bundle -> checked -> fund-htlc (tombstone-first) -> reveal -> settle", async () => {
