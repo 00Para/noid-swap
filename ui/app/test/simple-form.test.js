@@ -394,7 +394,7 @@ test("settings: the groups in their order and the closed Advanced fold holding t
   const { root, g } = await settingsPage();
   // the groups are sections with a title and one line (no fieldset any more), each tied to its title
   const titles = root.all((n) => n.tag === "h2" && n.attrs.id && n.attrs.id.startsWith("st-sec-")).map((n) => textOf(n).trim());
-  assert.deepEqual(titles, ["Parano1d node", "Ethereum node (mainnet)", "Your addresses", "Updates", "Alerts", "Ethereum test node (Sepolia)", "Rehearsal chain", "Offer board"]);
+  assert.deepEqual(titles, ["Parano1d node", "Ethereum node (mainnet)", "Your addresses", "Updates", "Alerts", "Test networks", "Ethereum test node (Sepolia)", "Rehearsal chain", "Offer board"]);
   assert.equal(root.all((n) => n.tag === "fieldset" || n.tag === "legend").length, 0);
   for (const sec of root.all((n) => n.className.split(/\s+/).includes("set-sec"))) assert.ok(root.all((n) => n.attrs.id === sec.attrs["aria-labelledby"]).length === 1);
   assert.match(textOf(root), /They fill the form of a new swap./);

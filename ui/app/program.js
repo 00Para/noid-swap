@@ -2500,7 +2500,7 @@
     { path: ["update_check"], label: "Check for a new version", kind: "select", options: [["ask", "Ask me"], ["daily", "Once a day"], ["off", "Never"]] },
     // the closed fold "Advanced": the test networks and the offer board
     { group: "Test networks", line: "Practice with test coins that have no value. Off: Offers, New swap and Provide Liquidity show mainnet only.", advanced: true },
-    { path: ["show_test_networks"], label: "Show test networks (Sepolia and the others)", kind: "check" },
+    { path: ["show_test_networks"], label: "Show test networks (Sepolia and the others)", kind: "check", optional: true },
     { group: "Ethereum test node (Sepolia)", line: "Sepolia, the public test network.", advanced: true, one: true },
     T(["eth", "sepolia", "rpc"], "Sepolia node", "An https:// address."),
     T(["eth", "sepolia", "rpc2"], "Sepolia, second node (optional)", "", { nullable: true }),
@@ -2619,7 +2619,8 @@
           if (spec.kind === "int") v = t === "" ? (spec.nullable ? null : "") : /^\d+$/.test(t) ? Number(t) : t;
           else v = t === "" ? (spec.nullable ? null : "") : t;
         }
-        if ((spec.multichain || spec.optional) && getPath(S, spec.path) === undefined && v === null) continue;
+        // a key the loaded file lacks stays out while it is empty or unticked (an older program can still read the file)
+        if ((spec.multichain || spec.optional) && getPath(S, spec.path) === undefined && (v === null || (spec.kind === "check" && v === false))) continue;
         setPath(out, spec.path, v);
       }
       if (alertOff.checked) out.alert_url = null;
