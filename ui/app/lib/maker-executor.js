@@ -392,7 +392,13 @@ const ETH_TICK_REQUIRED_KEYS = Object.freeze(["action", "intent", "phase_after"]
 // Substrings of an error message that prove the failure was a transient READ problem (node unreachable, timeout,
 // a queued vault lock), never a decision of the engine or of the vault: these never feed the permanent breaker (N-4).
 const TRANSIENT_READ_ERROR_RE =
-  /\b(transport|timed out|timeout|connection (?:closed|reset|refused)|econn[a-z]*|etimedout|ehostunreach|enetunreach|eai_again|socket hang up|is in use by another swap-cli command|cannot resolve|failed to connect|temporarily unavailable|http 5\d\d|http 429|tip skew too large|is not synced)\b/i;
+  /\b(transport|timed out|timeout|connection (?:closed|reset|refused)|econn[a-z]*|etimedout|ehostunreach|enetunreach|eai_again|socket hang up|is in use by another swap-cli command|cannot resolve|failed to connect|temporarily unavailable|http 5\d\d|http 429|tip skew too large|is not synced|trails (?:the )?(?:wall )?clock|node lags)\b/i;
+
+/** Producer halt reasons that must stay a halt (a person clears them): the kill switch. Everything else the producer reports is a wait. */
+const STICKY_PRODUCER_REASON_RE = /kill[ _-]?switch/i;
+function producerReasonsSticky(reasons) {
+  return Array.isArray(reasons) && reasons.some((r) => typeof r === "string" && STICKY_PRODUCER_REASON_RE.test(r));
+}
 
 function isTransientReadError(err) {
   if (!err) return false;
@@ -2118,6 +2124,7 @@ class MakerExecutor extends EventEmitter {
 
     this.live = opts.live === true;
     this.mode = this.live ? "live" : "dry-run";
+    this.waiting = null; // D2: { code, reasons, since } while a transient upstream condition holds offers (not persisted: a restart re-reads)
     this.preset = opts.preset === undefined ? "standard" : opts.preset;
     if (!PRESETS.includes(this.preset)) {
       throw new ExecutorStateError("INVALID_CONFIG", `preset must be one of: ${PRESETS.join(", ")}`);
@@ -3209,6 +3216,24 @@ class MakerExecutor extends EventEmitter {
     return { halted: true, haltReasons: [...this.state.haltReasons], withdrawn };
   }
 
+  /**
+   * D2 (Sepolia soak): a transient upstream condition (the producer paused itself, its snapshot grew stale) withdraws every open quote
+   * like a halt but is NOT sticky: `this.waiting` says why, and the next healthy snapshot resumes offering with no click. Every poll while
+   * waiting retries the withdrawals until the relays accept them. Safety events (crossed quotes, simulated quotes, kill switch,
+   * settlement breakers) still halt.
+   */
+  async _waitResultUnlocked(code, ts, reasons, text) {
+    const list = [...(Array.isArray(reasons) ? reasons : [])]
+      .filter((r) => typeof r === "string" && r.length > 0)
+      .slice(0, MAX_HALT_REASONS)
+      .map((r) => ob.sanitizeDisplayText(redactUrls(r), 200));
+    const since = this.waiting && this.waiting.code === code ? this.waiting.since : ts;
+    this.waiting = { code, reasons: list, since };
+    const withdrawn = await this._withdrawAllQuotesUnlocked(ts, "waiting");
+    this.emit("waiting", { code, reasons: list, since, withdrawn });
+    return { ok: false, code, reason: text, waiting: true, halted: false, withdrawn, published: [] };
+  }
+
   async halt(reason, at, extraReasons = []) {
     this._ensureStarted();
     const ts = this.now(at);
@@ -3376,15 +3401,11 @@ class MakerExecutor extends EventEmitter {
     // the producer's own halt, with its own reasons, not simulated quotes: report it as SNAPSHOT_HALTED with those reasons (Sepolia soak:
     // "Halted: SIMULATED_QUOTES_IN_LIVE" hid why). A snapshot that carries quotes while simulated still halts as SIMULATED_QUOTES_IN_LIVE.
     if (this.live && doc.halted === true && Array.isArray(doc.quotes) && doc.quotes.length === 0) {
+      if (!producerReasonsSticky(doc.halt_reasons)) {
+        return this._waitResultUnlocked("PRODUCER_PAUSED", ts, doc.halt_reasons, "The quote producer paused itself; open quotes were withdrawn and offering resumes once it is healthy.");
+      }
       const haltRes = await this._haltUnlocked("SNAPSHOT_HALTED", ts, doc.halt_reasons);
-      return {
-        ok: false,
-        code: "SNAPSHOT_HALTED",
-        reason: "Upstream maker snapshot reported halted=true.",
-        halted: true,
-        withdrawn: haltRes.withdrawn,
-        published: [],
-      };
+      return { ok: false, code: "SNAPSHOT_HALTED", reason: "Upstream maker snapshot reported halted=true.", halted: true, withdrawn: haltRes.withdrawn, published: [] };
     }
 
     // Live mode unconditionally halts & withdraws ALL open quotes on simulated / dry-run snapshots!
@@ -3401,6 +3422,11 @@ class MakerExecutor extends EventEmitter {
     }
 
     // Stale price feed or future skew -> immediate halt + withdraw ALL published quotes!
+    // A snapshot that only grew old means the producer stopped or is restarting: wait (offers withdrawn) for a fresh one (soak decision D2).
+    // A snapshot from the future is a clock problem: that still halts.
+    if (this.live && ts - doc.generated_at > this.maxQuoteAgeS && doc.generated_at <= ts + QUOTE_FUTURE_SKEW_S) {
+      return this._waitResultUnlocked("SNAPSHOT_STALE", ts, [`the newest quote snapshot is ${ts - doc.generated_at} s old`], "The quote snapshot is stale; open quotes were withdrawn and offering resumes once a fresh one arrives.");
+    }
     if (ts - doc.generated_at > this.maxQuoteAgeS || doc.generated_at > ts + QUOTE_FUTURE_SKEW_S) {
       const haltRes = await this._haltUnlocked("STALE_PRICE_FEED", ts);
       return {
@@ -3416,7 +3442,10 @@ class MakerExecutor extends EventEmitter {
     // [M-2] Track latest verified snapshot timestamp for stale-price sniping protection on takes.
     this.lastQuoteGeneratedAt = doc.generated_at;
 
-    // Upstream maker snapshot halted -> immediate halt + withdraw ALL published quotes!
+    // Upstream maker snapshot halted: its own transient pause waits (D2); a kill switch or a halt carrying quotes stays a halt.
+    if (this.live && doc.halted === true && (!Array.isArray(doc.quotes) || doc.quotes.length === 0) && !producerReasonsSticky(doc.halt_reasons)) {
+      return this._waitResultUnlocked("PRODUCER_PAUSED", ts, doc.halt_reasons, "The quote producer paused itself; open quotes were withdrawn and offering resumes once it is healthy.");
+    }
     if (doc.halted === true) {
       const haltRes = await this._haltUnlocked("SNAPSHOT_HALTED", ts, doc.halt_reasons);
       return {
@@ -3464,6 +3493,13 @@ class MakerExecutor extends EventEmitter {
           published: [],
         };
       }
+    }
+
+    // A healthy snapshot ends a wait: offering resumes on this very poll.
+    if (this.waiting) {
+      const was = this.waiting;
+      this.waiting = null;
+      this.emit("resumed", { code: was.code, since: was.since, at: ts });
     }
 
     // While halted, retry withdrawing any un-closed quotes until all relays accept closure.

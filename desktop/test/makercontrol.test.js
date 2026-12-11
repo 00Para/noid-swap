@@ -24,9 +24,12 @@ test("validateDraft refuses buy-noid, other chains or assets, a cap above the bu
   assert.throws(() => mc.validateDraft({ ...good, perSwapCapNoid: "300" }), /at most the budget/);
   assert.throws(() => mc.validateDraft({ ...good, extra: 1 }), /unknown setting/);
   assert.throws(() => mc.validateDraft({ ...good, spreadBps: 5 }), /spread/);
-  for (const u of [undefined, "http://prices.example/x", "https://u:p@prices.example/x", "https://prices.example/x#f", "ftp://x.example/y"]) {
+  for (const u of ["http://prices.example/x", "https://u:p@prices.example/x", "https://prices.example/x#f", "ftp://x.example/y", "x", 7]) {
     assert.throws(() => mc.validateDraft({ ...good, priceUrl: u }), /price feed/, String(u));
   }
+  // soak decision D1: no address is the built-in public prices (swap-cli --price-builtin)
+  for (const u of [undefined, null, "", "   "]) assert.equal(mc.validateDraft({ ...good, priceUrl: u }).priceUrl, null, String(u));
+  assert.equal(mc.validateDraft({ ...good, priceUrl: " https://p.example/n.json " }).priceUrl, "https://p.example/n.json");
 });
 
 test("makerPaths keeps everything under <data>/maker", () => {
@@ -103,6 +106,7 @@ function rig(t, over = {}) {
       return { code: 0, stdout: "{}", stderr: "" };
     }
     if (args[0] === "maker" && args[1] === "check") return { code: 0, stdout: "{}", stderr: "" };
+    if (args[0] === "maker" && args[1] === "tick") return { code: 0, stdout: JSON.stringify(over.liveTick ? over.liveTick(args) : { mode: "live", halted: false, halt_reasons: [], planned_quotes: [] }), stderr: "" };
     if (args[0] === "maker" && args[1] === "take-check") return { code: 0, stdout: JSON.stringify(over.takeCheck ? over.takeCheck(args) : { ok: true }), stderr: "" };
     if (args[0] === "mm-vault" && args[1] === "create") {
       fs.writeFileSync(argOf(args, "--out"), JSON.stringify({ params: { spending_key_hex: argOf(args, "--spending-key"), recovery_key_hex: argOf(args, "--recovery-key"), budget_micronoid: Number(argOf(args, "--budget-micronoid")), max_payout_micronoid: Number(argOf(args, "--max-payout-micronoid")), start_height: Number(argOf(args, "--start-height")), period_blocks: Number(argOf(args, "--period-blocks")), recover_at: Number(argOf(args, "--recover-at")) } }));
@@ -833,4 +837,93 @@ test("an engine that stops says why: its own error, else its last stderr line, s
   timers.shift()();
   hosts()[3].child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "ready", status: { activeSwaps: [], recoveredSeq: 0 } }) + "\n"));
   assert.equal(r.ctl.status().lastError, null);
+});
+
+// ---- Sepolia soak fixes (v0.8.0): built-in prices, the live check, the producer's restart, node changes ----
+
+test("soak D1: no price address runs the built-in prices (swap-cli --price-builtin through curl); the Go live dialog names them", async (t) => {
+  const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: "http://127.0.0.1:2", remote: false }), ethRpc: () => ({ primary: "http://127.0.0.1:3", secondary: "http://127.0.0.1:4" }) });
+  const { ok, hash } = await r.ctl.setDraft({ ...draft, priceUrl: "" });
+  assert.equal(ok, true);
+  const tick = r.runs.find((a) => a[0] === "maker" && a[1] === "tick");
+  assert.ok(tick.includes("--price-builtin") && !tick.includes("--price-url"));
+  assert.equal(r.argOf(tick, "--transport"), "curl", "the built-in sources are https: curl even with loopback nodes");
+  assert.ok(!tick.includes("--write") && !tick.includes("--quotes-out"), "the check's tick writes nothing");
+  await r.ctl.requestLive(hash);
+  assert.match(r.dialog.seen.at(-1).detail, /Prices from the built-in public sources/);
+  const producer = r.spawns.find((s) => s.bin === "swap-cli");
+  assert.ok(producer.args.includes("--price-builtin") && !producer.args.includes("--price-url"));
+  assert.equal(r.argOf(producer.args, "--transport"), "curl");
+  assert.equal(r.ctl.status().priceSource, "built-in");
+});
+
+test("soak F8: Check settings runs one live-rules tick and refuses with the engine's own reasons (no fingerprint, no Go live)", async (t) => {
+  const r = rig(t, { liveTick: () => ({ mode: "dry-run", halted: true, halt_reasons: ["live mode refused: enabled USDC market requires an explicitly observed usdc_usd price"], planned_quotes: [] }) });
+  const out = await r.ctl.setDraft(draft);
+  assert.equal(out.ok, false);
+  assert.match(out.errors[0], /usdc_usd/);
+  assert.equal(r.ctl.status().configHash, null);
+  const r2 = rig(t);
+  r2.hooks.run = (_b, args) => (args[1] === "tick" ? { code: 2, stdout: "", stderr: "error: dual-RPC F5 consensus failed on eth-sepolia\nmore" } : undefined);
+  const out2 = await r2.ctl.setDraft(draft);
+  assert.deepEqual(out2, { ok: false, errors: ["error: dual-RPC F5 consensus failed on eth-sepolia"] });
+});
+
+test("soak: a quote producer that ends on its own starts again, slower each time, only while the engine still runs", async (t) => {
+  const timers = [];
+  const r = rig(t, { setTimeout: (fn, ms) => (timers.push({ fn, ms }), { unref() {} }) });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const producers = () => r.spawns.filter((s) => s.bin === "swap-cli");
+  assert.equal(producers().length, 1);
+  producers()[0].child.stderr.emit("data", Buffer.from("error: Parano1d preflight failed: node lags (F5)\n"));
+  producers()[0].child.emit("exit", 1);
+  assert.equal(timers.at(-1).ms, 15000);
+  assert.equal(r.ctl.status().producerLastExit, "error: Parano1d preflight failed: node lags (F5)");
+  timers.at(-1).fn();
+  assert.equal(producers().length, 2);
+  producers()[1].child.emit("exit", 1);
+  assert.equal(timers.at(-1).ms, 30000, "backs off");
+  // the engine was stopped meanwhile: the pending restart does nothing
+  await r.ctl.drain();
+  await new Promise((res) => setImmediate(res));
+  timers.at(-1).fn();
+  assert.equal(producers().length, 2);
+});
+
+test("soak F7: saving new node settings restarts a running engine on them (recovery-first); unchanged settings or a stopped engine do nothing", async (t) => {
+  let second = "http://127.0.0.1:2";
+  const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: second, remote: false }) });
+  assert.equal(await r.ctl.nodesChanged(), false, "nothing runs");
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const hosts = () => r.spawns.filter((s) => s.bin === "electron");
+  assert.equal(await r.ctl.nodesChanged(), false, "nothing changed");
+  assert.equal(hosts().length, 1);
+  second = "https://rpc1.no1dwallet.tech";
+  assert.equal(await r.ctl.nodesChanged(), true);
+  assert.equal(hosts().length, 2);
+  const producer = r.spawns.filter((s) => s.bin === "swap-cli").at(-1);
+  assert.equal(r.argOf(producer.args, "--noid-rpc-2"), "https://rpc1.no1dwallet.tech");
+  assert.equal(r.ctl.status().armed, true);
+});
+
+test("soak D3: the second node the program filled in is reported once, by host only", async (t) => {
+  const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: "https://rpc1.no1dwallet.tech", remote: false, autoSecond: true }) });
+  assert.equal(r.ctl.status().autoSecondNode, "rpc1.no1dwallet.tech");
+  const r2 = rig(t);
+  assert.equal(r2.ctl.status().autoSecondNode, null);
+});
+
+test("soak: settings and a vault confirmed by 0.8.0 (a price address in maker-ui.json) still load, with the same fingerprint formula", async (t) => {
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const ui = JSON.parse(fs.readFileSync(r.ctl.paths.ui, "utf8"));
+  assert.equal(ui.priceUrl, good.priceUrl);
+  const crypto = require("crypto");
+  const expect = crypto.createHash("sha256").update(fs.readFileSync(r.ctl.paths.config)).update("\0price_url=").update(good.priceUrl).digest("hex");
+  assert.equal(hash, expect, "the 0.8.0 fingerprint formula is unchanged for a price address");
+  const r2 = mc.createMakerControl({ ...r.deps });
+  assert.equal(r2.status().draft.priceUrl, good.priceUrl, "a relaunch shows the confirmed price address");
 });

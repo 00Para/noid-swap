@@ -88,7 +88,7 @@ const MAKER_USAGE: &str = "usage:
                            [--allow-zero-peers] [--allow-testnet] [--allow-pre-v2-1]
                            [--allow-plain-http] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS]
   swap-cli maker tick --config FILE --state STATE
-                      (--price-fixture FILE | --price-url URL)
+                      (--price-fixture FILE | --price-url URL | --price-builtin)
                       (--noid-fixture FILE [--noid-fixture-2 FILE] | --noid-rpc URL [--noid-rpc-2 URL])
                       [--eth-rpc URL [--eth-rpc-2 URL] [--eth-rpc2-is-remote] [--eth-htlc-addr 0x...] [--eth-erc20-htlc-addr 0x...]]
                       [--sol-rpc URL [--sol-rpc-2 URL] [--sol-rpc2-is-remote] [--sol-program-id BASE58] [--sol-genesis-hash BASE58]]
@@ -1350,6 +1350,8 @@ struct TickSources {
     quotes_out: Option<PathBuf>,
     price_fixture: Option<PathBuf>,
     price_url: Option<String>,
+    /// `--price-builtin`: the public sources built in (pricing::BuiltinPriceFeed), no address to give.
+    price_builtin: bool,
     noid_fixture: Option<PathBuf>,
     noid_fixture_2: Option<PathBuf>,
     noid_rpc: Option<String>,
@@ -1469,6 +1471,7 @@ const TICK_VALUE_FLAGS: &[&str] = &[
 ];
 
 const TICK_BOOL_FLAGS: &[&str] = &[
+    "price-builtin",
     "eth-rpc2-is-remote",
     "sol-rpc2-is-remote",
     "t21-marker-tripped",
@@ -1516,8 +1519,12 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
 
     let price_fixture = opt_flag(flags, "price-fixture").map(PathBuf::from);
     let price_url = opt_flag(flags, "price-url").map(str::to_string);
-    if price_fixture.is_some() == price_url.is_some() {
-        return Err("give exactly one of --price-fixture FILE or --price-url URL".to_string());
+    let price_builtin = flags.contains_key("price-builtin");
+    if [price_fixture.is_some(), price_url.is_some(), price_builtin].iter().filter(|&&b| b).count() != 1 {
+        return Err("give exactly one of --price-fixture FILE, --price-url URL or --price-builtin".to_string());
+    }
+    if price_builtin && !flags.get("transport").is_some_and(|t| t == "curl") {
+        return Err("--price-builtin reads https:// sources: it requires --transport curl".to_string());
     }
 
     let noid_fixture = opt_flag(flags, "noid-fixture").map(PathBuf::from);
@@ -1621,6 +1628,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     }
 
     let any_live_network = price_url.is_some()
+        || price_builtin
         || noid_rpc.is_some()
         || eth_rpc.is_some()
         || sol_rpc.is_some()
@@ -1740,6 +1748,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         quotes_out,
         price_fixture,
         price_url,
+        price_builtin,
         noid_fixture,
         noid_fixture_2,
         noid_rpc,
@@ -1893,6 +1902,12 @@ fn gather_tick_inputs(
 
     // 1. Price feed fetch (scrub any accidental URL echoes).
     let price_result = match (&src.price_fixture, &src.price_url) {
+        (None, None) if src.price_builtin => {
+            let price_timeout = src.net.timeout.min(Duration::from_secs(60));
+            crate::maker::pricing::BuiltinPriceFeed::new(src.net.use_curl, src.net.curl_path.clone(), price_timeout, now_unix)
+                .and_then(|feed| feed.fetch())
+                .map_err(|e| scrub_sensitive_urls(&e, &sensitive_urls))
+        }
         (Some(path), None) => FixturePriceFeed::from_file(path).fetch(),
         (None, Some(url)) => {
             let price_timeout = src.net.timeout.min(Duration::from_secs(60));

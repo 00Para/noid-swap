@@ -3597,6 +3597,7 @@ function programPayload(program, swapSet, solDeps, btcDeps) {
   return {
     version: program.version,
     network,
+    show_test_networks: showTestNetworks(program),
     node: programNodeStatus(program),
     vault: { ready: !!(ready && ready.ok), recovery_confirmed: confirmed, why: ready && ready.ok ? null : (ready && ready.why) || null },
     new_swap_allowed: { ok: !!(allowed && allowed.ok), why: allowed && allowed.ok ? null : (allowed && allowed.why) || null },
@@ -4709,6 +4710,16 @@ function rememberAddresses(program, swapSet, id) {
 }
 
 /** The market reference follows the update check's opt-out: with "Check for a new version" set to "Never" the program makes no read of the site's snapshot either. */
+/** Settings, Advanced, "Show test networks" (soak decision D4): a display choice the page reads with the program's state. */
+function showTestNetworks(program) {
+  try {
+    const r = programsettings.loadSafe(program.dataDir);
+    return r.ok === true && r.settings.show_test_networks === true;
+  } catch {
+    return false;
+  }
+}
+
 function marketAllowed(program) {
   try {
     const r = programsettings.loadSafe(program.dataDir);
@@ -6254,6 +6265,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
               if (typeof program.recheckNodes === "function") program.recheckNodes();
               else if (typeof program.invalidateNodeCheck === "function") program.invalidateNodeCheck();
             }
+            // a running liquidity engine read its nodes and relays at its start: it restarts on new ones (it compares them itself)
+            if (program.maker && typeof program.maker.nodesChanged === "function") program.maker.nodesChanged().catch(() => {});
             return send(res, 200, { ok: true, settings: programsettings.view(merged) });
           }
           if (p === "/api/clipboard/verify") {

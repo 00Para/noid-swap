@@ -61,7 +61,7 @@
   /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): offers, filter and post form are mainnet only. A page without the flag shows all. */
   function testNetworksHidden() {
     const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
-    return Boolean(r && r.NoidRelease && r.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+    return Boolean(r && r.NoidRelease && r.NoidRelease.TEST_NETWORKS_HIDDEN === true) && !(r && r.NoidShowTestNetworks === true);
   }
 
   function postNetworksFor(chain) {

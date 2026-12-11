@@ -123,6 +123,7 @@ function defaults() {
     board: { relays: [], lead_blocks: 60, fund_k: null, reserve_wei: null, allow_public: false, allow_local_test: false, min_pow_bits: 0, profile: "sepolia", contract_version: "1", pinned_htlc: {} },
     update_check: "ask",
     limits_read_version: null,
+    show_test_networks: false,
   };
 }
 
@@ -217,8 +218,8 @@ function validate(o) {
     if (!(k in errs)) errs[k] = why;
   };
   if (!plain(o)) return { "": "the settings are not an object" };
-  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "noid_mode", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version"];
-  const optional = new Set(["sol_payout"]);
+  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "noid_mode", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version", "show_test_networks"];
+  const optional = new Set(["sol_payout", "show_test_networks"]);
   for (const k of Object.keys(o)) if (!allowed.includes(k)) bad(k, "not a setting of this version");
   for (const k of allowed) if (!optional.has(k) && !Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
   if (Object.keys(errs).length) return errs;
@@ -296,6 +297,8 @@ function validate(o) {
   // R6: the program version whose "Limits and risks" card the person has read (page sequencing only: nothing checks it)
   if (o.limits_read_version !== null && (typeof o.limits_read_version !== "string" || !/^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$/.test(o.limits_read_version))) bad("limits_read_version", "a version like 0.1.5, or null");
   if (!UPDATE_CHECK.includes(o.update_check)) bad("update_check", `one of ${UPDATE_CHECK.join(", ")}`);
+  // v0.8.0 soak decision D4: the release shows mainnet only unless the person turns the test networks on (Settings, Advanced)
+  if (Object.prototype.hasOwnProperty.call(o, "show_test_networks") && typeof o.show_test_networks !== "boolean") bad("show_test_networks", "true or false");
   const b = o.board;
   if (!plain(b)) bad("board", "an object");
   else {

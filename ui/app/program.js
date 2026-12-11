@@ -227,7 +227,7 @@
   const errorText = (r) => (r.json && typeof r.json.error === "string" && r.json.error) || `HTTP ${r.status}`;
 
   // ------------------------------------------------------------------ the top bar
-  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true) && window.NoidShowTestNetworks !== true;
   const evmL2UiEnabled = () => !!(window.NoidRelease && window.NoidRelease.EVM_L2_UI_ENABLED === true);
   const MAINNET_PROFILE_SET = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
   const isMainnetProf = (p) => typeof p === "string" && MAINNET_PROFILE_SET.has(p);
@@ -2499,6 +2499,8 @@
     { group: "Updates", line: "The program never installs anything by itself." },
     { path: ["update_check"], label: "Check for a new version", kind: "select", options: [["ask", "Ask me"], ["daily", "Once a day"], ["off", "Never"]] },
     // the closed fold "Advanced": the test networks and the offer board
+    { group: "Test networks", line: "Practice with test coins that have no value. Off: Offers, New swap and Provide Liquidity show mainnet only.", advanced: true },
+    { path: ["show_test_networks"], label: "Show test networks (Sepolia and the others)", kind: "check" },
     { group: "Ethereum test node (Sepolia)", line: "Sepolia, the public test network.", advanced: true, one: true },
     T(["eth", "sepolia", "rpc"], "Sepolia node", "An https:// address."),
     T(["eth", "sepolia", "rpc2"], "Sepolia, second node (optional)", "", { nullable: true }),

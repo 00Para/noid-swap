@@ -48,6 +48,8 @@ const STOP_GRACE_MS = 15000;
 const DEFAULT_AVG_SWAP_S = 45 * 60;
 const MAX_RESTARTS = 5;
 const RESTART_DELAY_MS = 3000;
+const PRODUCER_RESTART_BASE_MS = 15000; // the quote producer: 15 s, 30 s, 1 min ... at most 5 min apart
+const PRODUCER_RESTART_MAX_MS = 5 * 60 * 1000;
 /** After a wake, the recovery request is sent again at most this often until the host acknowledges it. */
 const RECOVER_RETRY_MS = 30_000;
 const QUOTES_READ_MAX = 1024 * 1024;
@@ -112,9 +114,13 @@ function validateDraft(d) {
   if (BigInt(cap) > BigInt(budget)) throw new MakerControlError("per-swap cap: at most the budget");
   if (!Number.isSafeInteger(d.spreadBps) || d.spreadBps < 10 || d.spreadBps > 2000) throw new MakerControlError("spread: 0.10 % to 20 % (10 to 2000 basis points)");
   if (typeof d.coldRecoveryAddress !== "string" || !NOID_ADDR_RE.test(d.coldRecoveryAddress)) throw new MakerControlError("cold recovery address: a Parano1d address (o1...)");
-  const priceUrl = priceUrlProblem(d.priceUrl);
-  if (priceUrl) throw new MakerControlError(`price feed: ${priceUrl}`);
-  return { network: d.network, assets: assets.sort(), budgetMicro: budget, capMicro: cap, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress, priceUrl: d.priceUrl };
+  // soak decision D1: no address means the built-in public sources (swap-cli --price-builtin); an address is an override
+  const ownFeed = typeof d.priceUrl === "string" && d.priceUrl.trim() !== "" ? d.priceUrl.trim() : null;
+  if (ownFeed !== null) {
+    const priceUrl = priceUrlProblem(ownFeed);
+    if (priceUrl) throw new MakerControlError(`price feed: ${priceUrl}`);
+  } else if (d.priceUrl !== undefined && d.priceUrl !== null && typeof d.priceUrl !== "string") throw new MakerControlError("price feed: an https:// address, or empty for the built-in prices");
+  return { network: d.network, assets: assets.sort(), budgetMicro: budget, capMicro: cap, spreadBps: d.spreadBps, coldRecoveryAddress: d.coldRecoveryAddress, priceUrl: ownFeed };
 }
 
 /** The price feed `maker run --price-url` reads (SafeTrade or the structured price JSON): https only, no credentials, no fragment. */
@@ -170,6 +176,9 @@ function createMakerControl(depsIn) {
   let armedHash = null; // live mode is armed for exactly this hash
   let host = null; // { child, status, lastStatusAt }
   let producer = null;
+  let runningNodesKey = null; // nodesKey() when the running host started
+  let producerRestarts = 0; // since the last confirmed Go live
+  let producerLastExit = null; // the last line the producer printed before it ended on its own
   const pauses = new Set();
   let drainStartedAt = null;
   let lastHostStatus = null;
@@ -376,6 +385,13 @@ function createMakerControl(depsIn) {
         holdIfEdited();
         return { ok: false, errors: checkErrors };
       }
+      const live = await liveTickCheck(d);
+      if (!live.ok) {
+        configHash = null;
+        checkErrors = live.errors;
+        holdIfEdited();
+        return { ok: false, errors: checkErrors };
+      }
       configHash = bindHash(bytes, d.priceUrl);
       checkErrors = [];
       holdIfEdited();
@@ -471,8 +487,17 @@ function createMakerControl(depsIn) {
     onChange(atStake());
   };
 
+  /** What the running engine read at its start: the nodes and relays. A change in the program's settings restarts it (nodesChanged). */
+  function nodesKey() {
+    const noid = deps.noid() || {};
+    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(liveDraft ? liveDraft.network : null) : null) || {};
+    const relays = typeof deps.relays === "function" ? deps.relays() : [];
+    return JSON.stringify([noid.primary || null, noid.secondary || null, noid.remote === true, eth.primary || null, eth.secondary || null, relays]);
+  }
+
   function startHost() {
     intentionalStop = false;
+    runningNodesKey = nodesKey();
     const noid = deps.noid();
     const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(liveDraft ? liveDraft.network : null) : null) || {};
     const relays = typeof deps.relays === "function" ? deps.relays() : [];
@@ -607,27 +632,78 @@ function createMakerControl(depsIn) {
     }
   }
 
-  function startProducer() {
+  /** The price and node flags `maker run` (and the settings check's one live tick) read, for the draft `d`. */
+  function sourceArgs(d) {
     const noid = deps.noid();
-    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(liveDraft ? liveDraft.network : null) : null) || {};
-    const args = [
-      "maker", "run", "--config", paths.config, "--state", paths.rustState, "--quotes-out", paths.quotesFile,
-      "--write", "--live", "--i-understand-live-maker", "--interval-secs", "30",
-    ];
-    if (liveDraft && liveDraft.priceUrl) args.push("--price-url", liveDraft.priceUrl);
+    const eth = (typeof deps.ethRpc === "function" ? deps.ethRpc(d ? d.network : null) : null) || {};
+    const args = [];
+    if (d && d.priceUrl) args.push("--price-url", d.priceUrl);
+    else args.push("--price-builtin");
     if (noid.primary) args.push("--noid-rpc", noid.primary);
     if (noid.secondary) args.push("--noid-rpc-2", noid.secondary);
     if (eth.primary) args.push("--eth-rpc", eth.primary);
     if (eth.secondary) args.push("--eth-rpc-2", eth.secondary);
-    // swap-cli's own TCP transport speaks plain http to loopback nodes only: any https address (feed, nodes) goes through curl
-    if ([liveDraft && liveDraft.priceUrl, noid.primary, noid.secondary, eth.primary, eth.secondary].some((u) => typeof u === "string" && /^https:/i.test(u))) args.push("--transport", "curl");
+    // swap-cli's own TCP transport speaks plain http to loopback nodes only: any https address (feed, nodes, the built-in sources) goes through curl
+    if (!(d && d.priceUrl) || [d && d.priceUrl, noid.primary, noid.secondary, eth.primary, eth.secondary].some((u) => typeof u === "string" && /^https:/i.test(u))) args.push("--transport", "curl");
+    return args;
+  }
+
+  /**
+   * One live-rules tick of the checked draft, written nowhere (no --write, no --quotes-out): what the producer would say after Go live
+   * (both nodes, both Ethereum nodes, the price, the live-only rules such as an observed USDC price). Sepolia soak: Check settings passed
+   * and the engine refused later. `{ ok: true }` or `{ ok: false, errors }`.
+   */
+  async function liveTickCheck(d) {
+    let r;
+    try {
+      r = await deps.run(swapCli(), ["maker", "tick", "--config", paths.draftConfig, "--state", paths.draftRustState, "--live", "--i-understand-live-maker", ...sourceArgs(d), "--rpc-timeout", "20"], {});
+    } catch (e) {
+      return { ok: false, errors: [`the live check could not run: ${String((e && e.message) || e).slice(0, 160)}`] };
+    }
+    let rep = null;
+    try {
+      rep = r && r.code === 0 ? JSON.parse(String(r.stdout || "")) : null;
+    } catch {
+      rep = null;
+    }
+    if (!rep) return { ok: false, errors: [firstLine(r && r.stderr) || "the live check failed"] };
+    if (rep.halted === true || rep.mode !== "live") {
+      const why = (Array.isArray(rep.halt_reasons) ? rep.halt_reasons : []).filter((x) => typeof x === "string" && x).map((x) => x.slice(0, 240));
+      return { ok: false, errors: why.length ? why.slice(0, 4) : ["the engine would not go live with these settings"] };
+    }
+    return { ok: true };
+  }
+
+  function startProducer() {
+    const args = [
+      "maker", "run", "--config", paths.config, "--state", paths.rustState, "--quotes-out", paths.quotesFile,
+      "--write", "--live", "--i-understand-live-maker", "--interval-secs", "30",
+      ...sourceArgs(liveDraft),
+    ];
     const child = deps.spawn(swapCli(), args, { env: minimalEnv(platform, {}), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     producer = { child };
+    let errTail = "";
     child.on("exit", () => {
-      if (producer && producer.child === child) producer = null;
+      if (!producer || producer.child !== child) return; // stopped on purpose (stopProducer cleared it first)
+      producer = null;
+      // `maker run` ends itself after its own run of consecutive errors (a lagging node, an unreachable price feed). Its snapshot then
+      // grows stale and the engine withdraws every offer and waits; start it again, slower each time, while the engine still runs
+      // (Sepolia soak: nothing restarted it, so the offers never came back).
+      producerRestarts += 1;
+      const why = lastStderrLine(errTail);
+      if (why) producerLastExit = why;
+      const delay = Math.min(PRODUCER_RESTART_MAX_MS, PRODUCER_RESTART_BASE_MS * 2 ** Math.min(producerRestarts - 1, 6));
+      const t = (deps.setTimeout || setTimeout)(() => {
+        if (!producer && host && !recoveryOnly && armedHash !== null && configStillArmed()) startProducer();
+      }, delay);
+      if (t && typeof t.unref === "function") t.unref();
+      onChange(atStake());
     });
     if (child.stdout) child.stdout.on("data", () => {});
-    if (child.stderr) child.stderr.on("data", () => {});
+    if (child.stderr)
+      child.stderr.on("data", (d) => {
+        errTail = (errTail + String(d)).slice(-4096);
+      });
   }
 
   function stopProducer() {
@@ -694,6 +770,33 @@ function createMakerControl(depsIn) {
   }
 
   /**
+   * The program's node or relay settings were saved. A running engine read the old ones at its start (Sepolia soak: a second node added in
+   * Settings never reached it): restart it on the new ones, recovery-first, as an unexpected exit would. Nothing happens while it is stopped
+   * or when nothing it reads changed. Runs after any setDraft or Go live in flight.
+   */
+  function nodesChanged() {
+    const run = serial.then(async () => {
+      if (!host || runningNodesKey === null || nodesKey() === runningNodesKey) return false;
+      const wasRecoveryOnly = recoveryOnly;
+      await stopChildren();
+      if (!(armedHash !== null && configStillArmed()) && !wasRecoveryOnly) return false;
+      recoveryOnly = wasRecoveryOnly;
+      lastError = null;
+      restarts = 0;
+      producerRestarts = 0;
+      startHost();
+      if (!producer && !recoveryOnly) startProducer();
+      onChange(atStake());
+      return true;
+    });
+    serial = run.catch(() => {});
+    return run.catch((e) => {
+      lastError = `the liquidity engine did not restart on the new node settings (${String((e && e.message) || e).slice(0, 160)})`;
+      return false;
+    });
+  }
+
+  /**
    * The confirmation (I6): bound to sha256 of the checked draft. The draft is re-read after the dialog returns; only then is it promoted to
    * the live config (and the vault file made from it, once). Runs after any setDraft in flight.
    */
@@ -742,6 +845,8 @@ function createMakerControl(depsIn) {
       drainStartedAt = null;
       lastError = null;
       restarts = 0;
+      producerRestarts = 0;
+      producerLastExit = null;
       if (!host) startHost();
       if (!producer) startProducer();
       onChange(atStake());
@@ -1183,9 +1288,18 @@ function createMakerControl(depsIn) {
       recoveryOnly,
       live,
       engineRunning: host !== null,
-      quoting: live && pauses.size === 0 && !hs.halted && !hs.recoveryPending,
+      quoting: live && pauses.size === 0 && !hs.halted && !hs.recoveryPending && !hs.waiting,
+      waiting: hs.waiting && typeof hs.waiting === "object" ? { code: String(hs.waiting.code || "").slice(0, 40), reasons: Array.isArray(hs.waiting.reasons) ? hs.waiting.reasons.slice(0, 4).map((r) => String(r).slice(0, 200)) : [] } : null,
       paused: [...pauses].sort(),
       remote: deps.noid ? deps.noid().remote === true : false,
+      // D3: the second Parano1d node the program filled in (the No1d public node); the panel says once that it sees the IP address
+      autoSecondNode: (() => {
+        const n = deps.noid ? deps.noid() : null;
+        return n && n.autoSecond === true && n.secondary ? hostOf(n.secondary) : null;
+      })(),
+      priceSource: draft ? (draft.priceUrl ? hostOf(draft.priceUrl) : "built-in") : null,
+      producerRestarts,
+      producerLastExit,
       remoteCaps: deps.noid && deps.noid().remote === true ? { noid: "2,000 NOID", eth: "0.1 ETH", usdc: "250 USDC", usdt: "250 USDT", concurrent: 1 } : null,
       halted: hs.halted === true,
       haltReasons: Array.isArray(hs.haltReasons) ? hs.haltReasons : [],
@@ -1212,6 +1326,7 @@ function createMakerControl(depsIn) {
   return {
     paths,
     status,
+    nodesChanged,
     setDraft,
     requestLive,
     pauseNewOffers,
@@ -1247,6 +1362,7 @@ function outflowLimits(d, concurrent) {
 }
 
 function hostOf(u) {
+  if (u === null || u === undefined || u === "") return "the built-in public sources (SafeTrade NOID/USDT via api.noidium.com, and Kraken)";
   try {
     return new URL(u).host;
   } catch {

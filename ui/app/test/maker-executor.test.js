@@ -542,7 +542,7 @@ test("1c. Live mode refuses simulated/dry-run quote snapshots fail-closed", asyn
   }
 });
 
-test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli writes it) halts as SNAPSHOT_HALTED with the producer's own reasons, not SIMULATED_QUOTES_IN_LIVE (Sepolia soak)", async () => {
+test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli writes it) WAITS with the producer's own reasons (soak D2), is never SIMULATED_QUOTES_IN_LIVE, and resumes by itself on a healthy snapshot; a kill switch still halts", async () => {
   const dir = makeTempDir();
   try {
     const makerSk = N.generateSecretKey();
@@ -557,20 +557,38 @@ test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli wr
       wrapBackdateS: 0,
       addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
       limits: DEFAULT_LIVE_LIMITS,
-      readQuotes: () => makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: ["price feed error: noid book stale"], quotes: [] }),
+      readQuotes: () => snap,
       relay,
       ethVerify: verifyEthEip191,
       adapters: makeLiveAdapters(),
     });
+    let snap = makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: ["price feed error: noid book stale"], quotes: [] });
+    const events = [];
+    exec.on("waiting", (e) => events.push(["waiting", e.code]));
+    exec.on("resumed", (e) => events.push(["resumed", e.code]));
 
     await exec.start(BASE_NOW);
     const res = await exec.pollQuotes(BASE_NOW);
     assert.equal(res.ok, false);
-    assert.equal(res.code, "SNAPSHOT_HALTED");
-    assert.equal(exec.state.halted, true);
-    assert.ok(exec.state.haltReasons.includes("price feed error: noid book stale"), JSON.stringify(exec.state.haltReasons));
-    assert.ok(!exec.state.haltReasons.includes("SIMULATED_QUOTES_IN_LIVE"));
+    assert.equal(res.code, "PRODUCER_PAUSED");
+    assert.equal(res.waiting, true);
+    assert.equal(exec.state.halted, false, "a producer's own pause is not a sticky halt");
+    assert.deepEqual(exec.waiting.reasons, ["price feed error: noid book stale"]);
     assert.equal(relay.all.length, 0);
+    // healthy again: offering resumes on the next poll with no click
+    snap = makeQuoteSnapshot({ quotes: [makeQuoteItem({ quote_id: "eth-eth-sell-t0-resume000001" })] });
+    const back = await exec.pollQuotes(BASE_NOW + 1);
+    assert.equal(exec.waiting, null);
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(exec.state.quoteMap["eth-eth-sell-t0-resume000001"].status, "open");
+    assert.deepEqual(events, [["waiting", "PRODUCER_PAUSED"], ["resumed", "PRODUCER_PAUSED"]]);
+    // a kill switch the producer reports stays a halt with its reasons
+    snap = makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: ["kill switch file present on disk: quoting and new locks halted"], quotes: [] });
+    const k = await exec.pollQuotes(BASE_NOW + 2);
+    assert.equal(k.code, "SNAPSHOT_HALTED");
+    assert.equal(exec.state.halted, true);
+    assert.equal(exec.state.quoteMap["eth-eth-sell-t0-resume000001"].status, "closed");
+    assert.ok(!exec.state.haltReasons.includes("SIMULATED_QUOTES_IN_LIVE"));
     await exec.stop();
   } finally {
     rmrf(dir);
@@ -1623,10 +1641,20 @@ test("6b. Consecutive errors, stale price feed, and snapshot halted=true each ha
       clock += 120;
       const staleRes = await exec.pollQuotes(clock);
       assert.equal(staleRes.ok, false);
-      assert.equal(staleRes.code, "STALE_PRICE_FEED");
-      assert.equal(exec.state.halted, true);
+      assert.equal(staleRes.code, "SNAPSHOT_STALE", "an old snapshot (the producer stopped) withdraws and waits (soak D2)");
+      assert.equal(exec.state.halted, false);
       assert.equal(exec.state.quoteMap[q.quote_id].status, "closed");
       assert.equal(relay.deletes.length, 1);
+      // a fresh snapshot resumes
+      snapTs = clock;
+      const fresh = await exec.pollQuotes(clock);
+      assert.equal(fresh.ok, true);
+      assert.equal(exec.waiting, null);
+      // a snapshot from the future is a clock problem: that still halts
+      snapTs = clock + 400;
+      const skew = await exec.pollQuotes(clock);
+      assert.equal(skew.code, "STALE_PRICE_FEED");
+      assert.equal(exec.state.halted, true);
 
       await exec.stop();
     } finally {
@@ -1668,9 +1696,9 @@ test("6b. Consecutive errors, stale price feed, and snapshot halted=true each ha
       clock += 5;
       const haltRes = await exec.pollQuotes(clock);
       assert.equal(haltRes.ok, false);
-      assert.equal(haltRes.code, "SNAPSHOT_HALTED");
-      assert.equal(exec.state.halted, true);
-      assert.ok(exec.state.haltReasons.includes("price_divergence"));
+      assert.equal(haltRes.code, "PRODUCER_PAUSED", "the producer's own halt waits (soak D2)");
+      assert.equal(exec.state.halted, false);
+      assert.deepEqual(exec.waiting.reasons, ["price_divergence"]);
       assert.equal(exec.state.quoteMap[q.quote_id].status, "closed");
       assert.equal(relay.deletes.length, 1);
 
@@ -4159,6 +4187,8 @@ test("N-4. one vault mutex, idle throttle, clean-idle breaker reset, transient e
           await new Promise((r) => setTimeout(r, 15));
           active -= 1;
           if (failMode === "transient") throw new Error("mm-vault sync failed: transport: timed out waiting for the reply");
+          // Sepolia soak: a lagging node is transient too (it was a sticky CONSECUTIVE_ERRORS halt)
+          if (failMode === "lag") throw new Error("swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1796996807 trails wall clock 1796997139 by 332 s (limit 300 s): node lags (F5)");
           if (failMode === "hard") throw new Error("engine refused: state file is inconsistent");
           return fullVaultStatus();
         },
@@ -4192,6 +4222,13 @@ test("N-4. one vault mutex, idle throttle, clean-idle breaker reset, transient e
     assert.equal(exec.state.consecutiveSettlementErrors, 0);
     assert.equal(exec.state.halted, false);
     assert.ok(exec.status().degraded);
+    failMode = "lag";
+    for (let i = 0; i < 6; i++) {
+      clock.t += 1;
+      await exec.tickActiveSwaps(clock.t);
+    }
+    assert.equal(exec.state.consecutiveSettlementErrors, 0, "node lag never feeds the breaker");
+    assert.equal(exec.state.halted, false);
 
     // recovery: a clean sync clears the degraded state; the idle heartbeat is throttled to one per 45 s
     failMode = null;

@@ -654,6 +654,7 @@
     if (myPoll !== pollSeq || navAtStart !== navSeq) return;
     if (progR.ok) {
       state.program = progR.v;
+      window.NoidShowTestNetworks = !!(progR.v && progR.v.show_test_networks === true);
       state.error = null;
       observeProgramChime(state.program);
     } else {
@@ -2449,6 +2450,7 @@
       const prog = await getJson("/api/program");
       if (prog && typeof prog === "object" && Array.isArray(prog.swaps)) {
         state.program = prog;
+        window.NoidShowTestNetworks = prog.show_test_networks === true;
         observeProgramChime(state.program);
       }
     } catch {
@@ -2549,6 +2551,16 @@
       const foot = $("foot-note");
       if (foot && state.program) foot.textContent = PROGRAM_NOTE;
       else if (foot && op.actions_enabled) foot.textContent = "Actions mode: this page can run the fixed helpers of scripts/live through WSL. Anything that sends to a chain needs a fresh dry run, the engine's tick naming that step and a typed confirmation, and every action is written to the audit log. It still never opens a *.swap.json, a key file or a passphrase, and never shows the secret or a transaction opening.";
+    }
+    // the stall recorder: a page task of 200 ms or more is reported as a "[stall] " console line, which the program writes to logs/stalls.log
+    try {
+      if (typeof PerformanceObserver === "function" && (PerformanceObserver.supportedEntryTypes || []).includes("longtask")) {
+        new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) if (e.duration >= 200) console.warn(`[stall] page task ${Math.round(e.duration)} ms on ${state.screen || "?"}${state.mode ? ` (${state.mode})` : ""}`);
+        }).observe({ type: "longtask", buffered: false });
+      }
+    } catch {
+      /* a diagnostic only */
     }
     await load();
     setInterval(() => {

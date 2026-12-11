@@ -1100,16 +1100,186 @@ impl HttpPriceFeed {
     }
 }
 
+impl HttpPriceFeed {
+    /// The response body as text (bounded like every price fetch), without parsing it.
+    pub fn fetch_body(&self) -> Result<String, String> {
+        if self.use_curl {
+            self.fetch_via_curl()
+        } else {
+            self.fetch_via_tcp()
+        }
+    }
+}
+
 impl PriceFeed for HttpPriceFeed {
     fn fetch(&self) -> Result<ReferencePrices, String> {
-        let body = if self.use_curl {
-            self.fetch_via_curl()?
-        } else {
-            self.fetch_via_tcp()?
-        };
+        let body = self.fetch_body()?;
         parse_safetrade_prices_json(&body)
             .map_err(|e| format!("{}: {e}", self.redacted_url()))
     }
+}
+
+// ---------------------------------------------------------------- built-in public price sources (v0.8.0 soak decision D1)
+
+/// The SafeTrade NOID/USDT order book, as api.noidium.com republishes it (SafeTrade's own API refuses plain clients).
+pub const BUILTIN_NOID_BOOK_URL: &str = "https://api.noidium.com/v1/markets/safetrade/noidusdt/book?limit=1";
+/// Kraken's public ticker for ETH/USD, USDT/USD and USDC/USD.
+pub const BUILTIN_KRAKEN_TICKER_URL: &str = "https://api.kraken.com/0/public/Ticker?pair=XETHZUSD,USDTZUSD,USDCUSD";
+/// The NOID book's own timestamp may be at most this old (the engine's price age limit then applies on top).
+pub const BUILTIN_MAX_NOID_AGE_S: u64 = 120;
+/// A NOID book timestamp at most this far in the future is clock skew, not an error.
+pub const BUILTIN_FUTURE_SKEW_S: u64 = 30;
+
+/// `--price-builtin`: no address to find or host. NOID from the SafeTrade NOID/USDT book (via api.noidium.com) converted to USD with
+/// Kraken's USDT/USD; ETH, USDT and USDC from Kraken. Bids round down and asks up. Any stale, missing or crossed source is an error,
+/// so the engine quotes nothing rather than an old price. The result goes through the same strict structured-price parser as a
+/// `--price-url` feed.
+pub struct BuiltinPriceFeed {
+    book: HttpPriceFeed,
+    kraken: HttpPriceFeed,
+    now_unix: u64,
+}
+
+impl BuiltinPriceFeed {
+    pub fn new(use_curl: bool, curl_path: Option<String>, timeout: Duration, now_unix: u64) -> Result<Self, String> {
+        Ok(Self {
+            book: HttpPriceFeed::new(BUILTIN_NOID_BOOK_URL, use_curl, curl_path.clone(), timeout, false)?,
+            kraken: HttpPriceFeed::new(BUILTIN_KRAKEN_TICKER_URL, use_curl, curl_path, timeout, false)?,
+            now_unix,
+        })
+    }
+}
+
+impl PriceFeed for BuiltinPriceFeed {
+    fn fetch(&self) -> Result<ReferencePrices, String> {
+        let book = self.book.fetch_body().map_err(|e| format!("built-in NOID price (api.noidium.com): {e}"))?;
+        let kraken = self.kraken.fetch_body().map_err(|e| format!("built-in ETH/USDT/USDC prices (api.kraken.com): {e}"))?;
+        builtin_prices_from_bodies(&book, &kraken, self.now_unix)
+    }
+}
+
+/// A JSON number or numeric string as a plain decimal (`0.27902635`, `"1411.42000"`); never an exponent.
+fn builtin_decimal(v: Option<&Value>, what: &str) -> Result<String, String> {
+    let raw = match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f.is_finite() && f > 0.0 => format!("{f}"),
+            _ => return Err(format!("{what}: not a positive number")),
+        },
+        _ => return Err(format!("{what}: missing")),
+    };
+    let ok = !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && raw.bytes().filter(|&b| b == b'.').count() <= 1
+        && raw.bytes().any(|b| b.is_ascii_digit() && b != b'0');
+    if !ok || raw.len() > 40 {
+        return Err(format!("{what}: not a plain positive decimal ({raw:?})"));
+    }
+    Ok(raw)
+}
+
+/// `raw` (a plain decimal) in 1e8 fixed point, rounded down or up past the 8th decimal.
+fn builtin_e8(raw: &str, round_up: bool, what: &str) -> Result<u128, String> {
+    let (int_part, frac_part) = raw.split_once('.').unwrap_or((raw, ""));
+    let int_part = if int_part.is_empty() { "0" } else { int_part };
+    let int_digits = int_part.trim_start_matches('0');
+    if int_digits.len() > 12 {
+        return Err(format!("{what}: {raw} is out of range"));
+    }
+    let int_v: u128 = if int_digits.is_empty() { 0 } else { int_digits.parse().map_err(|_| format!("{what}: {raw}"))? };
+    let mut frac8 = String::with_capacity(8);
+    for (i, c) in frac_part.chars().enumerate() {
+        if i < 8 {
+            frac8.push(c);
+        }
+    }
+    while frac8.len() < 8 {
+        frac8.push('0');
+    }
+    let frac_v: u128 = frac8.parse().map_err(|_| format!("{what}: {raw}"))?;
+    let rest_nonzero = frac_part.chars().skip(8).any(|c| c != '0');
+    let mut v = int_v * 100_000_000 + frac_v;
+    if round_up && rest_nonzero {
+        v += 1;
+    }
+    if v == 0 {
+        return Err(format!("{what}: {raw} rounds to zero"));
+    }
+    Ok(v)
+}
+
+fn e8_text(v: u128) -> String {
+    format!("{}.{:08}", v / 100_000_000, v % 100_000_000)
+}
+
+fn kraken_pair(result: &Map<String, Value>, key: &str) -> Result<(u128, u128), String> {
+    let t = result.get(key).and_then(Value::as_object).ok_or_else(|| format!("Kraken has no {key} ticker"))?;
+    let first = |side: &str| -> Option<&Value> { t.get(side).and_then(Value::as_array).and_then(|a| a.first()) };
+    let bid = builtin_e8(&builtin_decimal(first("b"), &format!("Kraken {key} bid"))?, false, key)?;
+    let ask = builtin_e8(&builtin_decimal(first("a"), &format!("Kraken {key} ask"))?, true, key)?;
+    if bid > ask {
+        return Err(format!("Kraken {key}: the bid is above the ask"));
+    }
+    Ok((bid, ask))
+}
+
+/// The built-in feed's pure half: the two response bodies and the clock in, the strictly parsed prices out.
+pub fn builtin_prices_from_bodies(book_body: &str, kraken_body: &str, now_unix: u64) -> Result<ReferencePrices, String> {
+    for (name, body) in [("NOID book", book_body), ("Kraken ticker", kraken_body)] {
+        if body.len() > MAX_PRICE_BODY_BYTES {
+            return Err(format!("built-in {name}: the answer is too large"));
+        }
+    }
+    let book: Value = serde_json::from_str(book_body).map_err(|e| format!("built-in NOID book: not JSON ({e})"))?;
+    let book = book.as_object().ok_or_else(|| "built-in NOID book: not a JSON object".to_string())?;
+    if book.get("stale") != Some(&Value::Bool(false)) {
+        return Err("built-in NOID price: the SafeTrade book is marked stale".to_string());
+    }
+    let ts = book
+        .get("source_ts")
+        .or_else(|| book.get("ts"))
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0)
+        .ok_or_else(|| "built-in NOID price: the book has no timestamp".to_string())?;
+    if ts > now_unix.saturating_add(BUILTIN_FUTURE_SKEW_S) {
+        return Err(format!("built-in NOID price: the book's time {ts} is ahead of this computer's clock {now_unix}"));
+    }
+    let age = now_unix.saturating_sub(ts);
+    if age > BUILTIN_MAX_NOID_AGE_S {
+        return Err(format!("built-in NOID price: the SafeTrade book is {age} s old (limit {BUILTIN_MAX_NOID_AGE_S} s)"));
+    }
+    let noid_bid_usdt = builtin_e8(&builtin_decimal(book.get("best_bid"), "NOID best bid")?, false, "NOID best bid")?;
+    let noid_ask_usdt = builtin_e8(&builtin_decimal(book.get("best_ask"), "NOID best ask")?, true, "NOID best ask")?;
+    if noid_bid_usdt >= noid_ask_usdt {
+        return Err("built-in NOID price: the SafeTrade book is crossed or empty".to_string());
+    }
+
+    let kr: Value = serde_json::from_str(kraken_body).map_err(|e| format!("built-in Kraken ticker: not JSON ({e})"))?;
+    let kr = kr.as_object().ok_or_else(|| "built-in Kraken ticker: not a JSON object".to_string())?;
+    match kr.get("error").and_then(Value::as_array) {
+        Some(errs) if errs.is_empty() => {}
+        _ => return Err("built-in Kraken ticker: Kraken answered an error".to_string()),
+    }
+    let result = kr.get("result").and_then(Value::as_object).ok_or_else(|| "built-in Kraken ticker: no result".to_string())?;
+    let (eth_bid, eth_ask) = kraken_pair(result, "XETHZUSD")?;
+    if eth_bid >= eth_ask {
+        return Err("Kraken XETHZUSD: the book is crossed".to_string());
+    }
+    let (usdt_bid, usdt_ask) = kraken_pair(result, "USDTZUSD")?;
+    let (usdc_bid, usdc_ask) = kraken_pair(result, "USDCUSD")?;
+
+    let noid_bid = mul_div_u128(noid_bid_usdt, usdt_bid, 100_000_000, false)?;
+    let noid_ask = mul_div_u128(noid_ask_usdt, usdt_ask, 100_000_000, true)?;
+    let pair = |b: u128, a: u128| serde_json::json!({ "bid": e8_text(b), "ask": e8_text(a) });
+    let doc = serde_json::json!({
+        "observed_at": ts.min(now_unix),
+        "venue": "safetrade",
+        "noid_usd": pair(noid_bid, noid_ask),
+        "eth_usd": pair(eth_bid, eth_ask),
+        "usdt_usd": pair(usdt_bid, usdt_ask),
+        "usdc_usd": pair(usdc_bid, usdc_ask),
+    });
+    parse_safetrade_prices_json(&doc.to_string()).map_err(|e| format!("built-in prices: {e}"))
 }
 
 fn scrub_price_err(stderr: &str, raw_url: &str, redacted: &str) -> String {
@@ -2298,5 +2468,54 @@ mod tests {
         assert!(jump_errs
             .iter()
             .any(|e| e.contains("flash-jump") && e.contains("btc_usd")));
+    }
+
+    // ---- built-in public price sources (soak decision D1)
+
+    const KRAKEN_OK: &str = r#"{"error":[],"result":{"XETHZUSD":{"a":["1411.42000","1","1.000"],"b":["1410.75000","1","1.000"]},"USDTZUSD":{"a":["0.99924000","1","1.000"],"b":["0.99923000","5","5.000"]},"USDCUSD":{"a":["0.99990000","1","1.000"],"b":["0.99980000","1","1.000"]}}}"#;
+
+    fn noid_book(ts: u64, bid: &str, ask: &str, stale: bool) -> String {
+        format!(r#"{{"source":"SafeTrade","pair":"NOID/USDT","ts":{ts},"source_ts":{ts},"stale":{stale},"best_bid":{bid},"best_ask":{ask},"bids":[],"asks":[]}}"#)
+    }
+
+    #[test]
+    fn builtin_prices_convert_noid_with_usdt_and_round_outward() {
+        let now = 1_797_001_242;
+        let p = builtin_prices_from_bodies(&noid_book(now - 8, "0.25996", "0.27902635", false), KRAKEN_OK, now).unwrap();
+        assert_eq!(p.venue, "safetrade");
+        assert_eq!(p.observed_at, now - 8);
+        // 0.25996 * 0.99923 = 0.2597598... rounded down; 0.27902635 * 0.99924 = 0.27881428... rounded up
+        assert_eq!(p.noid_usd.bid_e8, 25_975_983);
+        assert_eq!(p.noid_usd.ask_e8, 27_881_429);
+        assert_eq!(p.eth_usd.unwrap().bid_e8, 141_075_000_000);
+        assert_eq!(p.eth_usd.unwrap().ask_e8, 141_142_000_000);
+        assert!(p.usdt_usd_observed && p.usdc_usd_observed, "live mode needs both stablecoin prices observed");
+        assert_eq!(p.usdc_usd.bid_e8, 99_980_000);
+    }
+
+    #[test]
+    fn builtin_prices_refuse_stale_old_future_crossed_and_kraken_errors() {
+        let now = 1_797_001_242;
+        let e = |b: &str, k: &str| builtin_prices_from_bodies(b, k, now).unwrap_err();
+        assert!(e(&noid_book(now, "0.25", "0.27", true), KRAKEN_OK).contains("stale"));
+        assert!(e(&noid_book(now - 121, "0.25", "0.27", false), KRAKEN_OK).contains("121 s old"));
+        assert!(e(&noid_book(now + 31, "0.25", "0.27", false), KRAKEN_OK).contains("ahead"));
+        assert!(e(&noid_book(now, "0.27", "0.27", false), KRAKEN_OK).contains("crossed"));
+        assert!(e(&noid_book(now, "0", "0.27", false), KRAKEN_OK).contains("NOID best bid"));
+        assert!(e(&noid_book(now, "0.25", "0.27", false), r#"{"error":["EService:Unavailable"],"result":{}}"#).contains("error"));
+        assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace("USDCUSD", "USDXUSD")).contains("USDCUSD"));
+        assert!(e("not json", KRAKEN_OK).contains("not JSON"));
+        assert!(e(&noid_book(now, "0.25", "0.27", false).replace(r#""stale":false,"#, ""), KRAKEN_OK).contains("stale"));
+    }
+
+    #[test]
+    fn builtin_decimal_rounding_past_eight_places() {
+        assert_eq!(builtin_e8("0.123456789", false, "x").unwrap(), 12_345_678);
+        assert_eq!(builtin_e8("0.123456789", true, "x").unwrap(), 12_345_679);
+        assert_eq!(builtin_e8("0.12345678000", true, "x").unwrap(), 12_345_678);
+        assert_eq!(builtin_e8("12", false, "x").unwrap(), 1_200_000_000);
+        assert!(builtin_e8("0.000000001", false, "x").is_err());
+        assert!(builtin_decimal(Some(&serde_json::json!("1e5")), "x").is_err());
+        assert!(builtin_decimal(Some(&serde_json::json!(-1.5)), "x").is_err());
     }
 }

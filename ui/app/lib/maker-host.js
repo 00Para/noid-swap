@@ -236,6 +236,7 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
       live: executor.live === true,
       halted: Boolean(executor.state && executor.state.halted),
       haltReasons: executor.state && Array.isArray(executor.state.haltReasons) ? executor.state.haltReasons.slice(-8) : [],
+      waiting: executor.waiting ? { code: String(executor.waiting.code), reasons: (executor.waiting.reasons || []).slice(0, 4), since: executor.waiting.since } : null,
       recoveryPending: executor.recoveryPending === true,
       paused: typeof executor.newWorkPausedReasons === "function" ? executor.newWorkPausedReasons() : [],
       remoteNoid: executor.remoteNoid === true,

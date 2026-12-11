@@ -132,6 +132,7 @@ function updateAnswerWords(r) {
 
 const LAZY = {
   datadirs: () => require("./datadirs"),
+  stallwatch: () => require("./stallwatch"),
   winacl: () => require("./winacl"),
   vault: () => require("./vault"),
   migrate: () => require("./migrate"),
@@ -595,18 +596,33 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
             return (parent ? dialog.showMessageBoxSync(parent, options) : dialog.showMessageBoxSync(options)) === 0;
           },
         },
+        // Soak decision D3: Provide Liquidity always checks the chain against two Parano1d nodes. With only a local node set, the No1d public
+        // node is the second opinion (the panel says so once: it sees this computer's IP address and what is asked).
         noid: () => {
           const e = programsettings.effectiveNoid(makerSettings());
-          return e ? { primary: e.noid_rpc || null, secondary: e.noid_rpc2 || null, remote: e.remote === true } : { primary: null, secondary: null, remote: true };
+          if (!e) return { primary: null, secondary: null, remote: true, autoSecond: false };
+          const primary = e.noid_rpc || null;
+          let secondary = e.noid_rpc2 || null;
+          let autoSecond = false;
+          if (primary && !secondary && e.remote !== true) {
+            const preset = require("../../ui/app/lib/noidremote").PUBLIC_PRESET;
+            secondary = primary.replace(/\/+$/, "") === preset.first ? preset.second : preset.first;
+            autoSecond = true;
+          }
+          return { primary, secondary, remote: e.remote === true, autoSecond };
         },
+        // the network's second Ethereum node: the one set, else a default (Sepolia has none in the settings' defaults)
         ethRpc: (network) => {
           const eth = makerSettings().eth || {};
           const e = eth[network === "mainnet" ? "production" : "sepolia"] || {};
-          return { primary: e.rpc || null, secondary: e.rpc2 || null };
+          const fallback2 = network === "mainnet" ? programsettings.PRODUCTION_ETH_RPC2 : "https://sepolia.gateway.tenderly.co";
+          return { primary: e.rpc || null, secondary: e.rpc2 || (e.rpc ? fallback2 : null) };
         },
+        // soak decision D6: no relays set means the three the Offers board itself reads and posts to
         relays: () => {
           const b = makerSettings().board;
-          return b && Array.isArray(b.relays) ? b.relays.filter((u) => typeof u === "string" && u.startsWith("wss://")) : [];
+          const set = b && Array.isArray(b.relays) ? b.relays.filter((u) => typeof u === "string" && u.startsWith("wss://")) : [];
+          return set.length ? set : require("../../ui/app/lib/offerpost").RELAYS.slice();
         },
         updateStatus: updateChecker ? () => updateChecker.status() : undefined,
         // the vault's first period starts at the Parano1d tip the program last saw (the settings check refuses while it is unknown)
@@ -641,7 +657,22 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
     }
     let adapter;
     try {
+      // the stall recorder (logs/stalls.log): every console request is timed, and a blocked main process names the one in flight
+      const stalls = cmd.selfTest ? null : mod("stallwatch").createStallWatch({ dataDir });
+      program.stallLog = stalls ? stalls.file : null;
       const wrappedHandler = (req, res) => {
+        if (stalls && res && typeof res.end === "function") {
+          const done = stalls.request(req && req.method, req && req.url);
+          const end = res.end;
+          res.end = function (...a) {
+            try {
+              done();
+            } catch {
+              /* timing only */
+            }
+            return end.apply(this, a);
+          };
+        }
         let reqProfile = null;
         if (req && req.method === "GET" && typeof req.url === "string" && req.url.startsWith("/api/program?")) {
           try {
@@ -679,6 +710,21 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       shouldHide: () => !stopping && stakeList.some((s) => s && s.active === true),
       onHiddenToTray: () => notifier.trayNotice(),
     });
+    // the page reports its own long tasks as "[stall] ..." console lines (operator.js); they go to the same log
+    try {
+      const wc = windowCtl.webContents;
+      if (program.stallLog && wc && typeof wc.on === "function") {
+        const sw = mod("stallwatch");
+        const pageStalls = sw.createStallWatch({ dataDir, intervalMs: 60 * 60 * 1000, thresholdMs: Number.MAX_SAFE_INTEGER });
+        wc.on("console-message", (...args) => {
+          const first = args[0];
+          const msg = first && typeof first === "object" && typeof first.message === "string" ? first.message : args[2];
+          if (typeof msg === "string" && msg.startsWith("[stall] ")) pageStalls.pageLine(msg);
+        });
+      }
+    } catch {
+      /* the recorder is a diagnostic only */
+    }
 
     if (cmd.selfTest) {
       await selftest.runSelfTest({

@@ -47,7 +47,7 @@
   const usdtOffered = () => release().SOL_USDT_UI_ENABLED === true;
   const startOnMainnet = () => release().SOL_START_ON_MAINNET === true;
   /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): only mainnet is offered, plus the network a page is already on, so a build without an approved mainnet program is not stranded. A page without the flag offers all. */
-  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true;
+  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true && !(typeof window !== "undefined" && window.NoidShowTestNetworks === true);
   const profilesShown = () => (testNetworksHidden() ? DEFAULT_PROFILES.filter((p) => p === "sol-mainnet" || p === ui.config.profile) : DEFAULT_PROFILES);
 
   const ui = {

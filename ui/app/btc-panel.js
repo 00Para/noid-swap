@@ -37,7 +37,7 @@
     {};
   const btcUiEnabled = () => release().BTC_UI_ENABLED === true;
   const startOnMainnet = () => release().BTC_START_ON_MAINNET === true;
-  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true;
+  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true && !(typeof window !== "undefined" && window.NoidShowTestNetworks === true);
   const profilesShown = () =>
     testNetworksHidden()
       ? DEFAULT_PROFILES.filter((p) => p === "btc-mainnet" || p === ui.config.profile)
