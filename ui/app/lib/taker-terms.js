@@ -20,7 +20,7 @@ const crypto = require("crypto");
 const ob = require("./orderbook");
 const HV2 = require("./board/handover-v2");
 const NR = require("./noidremote");
-const { PROGRAM_PROFILES, assetSpecFor, feeDefaultsFor, intToDecimal, nativeAssetOf, isMainnetProfile } = require("./swapform");
+const { PROGRAM_PROFILES, assetSpecFor, intToDecimal, nativeAssetOf, isMainnetProfile } = require("./swapform");
 const { ethAddressProblem, noidAddressProblem } = require("./walletrun");
 
 const TERMS_VERSION = 1;
@@ -28,6 +28,18 @@ const TERMS_VERSION = 1;
 const TAKER_CHAINS = Object.freeze([...HV2.EVM_CHAINS]);
 /** An offer that ends sooner than this is not taken: mining, sending and the maker's answer need the time. */
 const MIN_TIME_LEFT_S = 120;
+/**
+ * The fee cap and tip (gwei) of a taker's Bob swap on mainnet, by program profile (the owner's decision, 2026-12-11; EIP-1559 charges base fee + tip,
+ * never the cap). Ethereum matches the maker engine (30 / 0.1); Base and Arbitrum take 2 / 0.01 (live.js refuses a tip of 0, and Arbitrum does not
+ * charge the tip, so its figure is Base's). LIMITS (live.js, pinned by test TT12): a typed tip must be at least a tenth of the latest base fee and the
+ * cap at least twice it, so the lock is refused (before anything is sent) above a 1 gwei base fee on Ethereum and above 0.1 gwei on Base and Arbitrum.
+ * A 1 gwei tip is never refused by that floor (it is at most min(cap, 1 gwei)). The New swap form keeps its own defaults (swapform.feeDefaultsFor).
+ */
+const TAKER_FEES = Object.freeze({
+  production: Object.freeze({ gas_price_gwei: "30", priority_fee_gwei: "0.1" }),
+  base: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
+  arbitrum: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
+});
 const HC_LEAD = 50; // runsettings DEFAULTS.hc_lead: the new-swap form's own default
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,39})$/;
@@ -204,7 +216,8 @@ function bindTakerTerms(ev, input, opts = {}) {
   const mainnet = isMainnetProfile(bind.profile);
   if (opts.singleNodeOk !== undefined && typeof opts.singleNodeOk !== "boolean") return refuse("BAD_INPUT", "singleNodeOk must be true or false");
   const singleNodeOk = !mainnet && noidMode !== "remote" && opts.singleNodeOk === true;
-  const fees = mainnet ? feeDefaultsFor(bind.profile) : null;
+  if (mainnet && !Object.prototype.hasOwnProperty.call(TAKER_FEES, bind.profile)) return refuse("TABLES_DISAGREE", "this network has no taker fee settings");
+  const fees = mainnet ? TAKER_FEES[bind.profile] : null;
   const fillStr = fill.toString();
   const quoteStr = quote.toString();
   const decimals = spec.assetSpec.decimals;
@@ -354,6 +367,7 @@ module.exports = {
   TERMS_VERSION,
   TAKER_CHAINS,
   MIN_TIME_LEFT_S,
+  TAKER_FEES,
   readOffer,
   fillRangeOf,
   _profileBinding: profileBinding,

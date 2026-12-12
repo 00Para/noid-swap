@@ -367,3 +367,48 @@ test("TT11: the module stays pure: no file, network, clock or child process", ()
   for (const bad of [/require\(["'](?:node:)?(?:fs|net|http|https|child_process|os)["']\)/, /Date\.now\(/, /process\.env/]) assert.equal(bad.test(src), false, String(bad));
   assert.ok(os.tmpdir());
 });
+
+test("TT12: a taker's mainnet Bob swap carries the taker fee table (not the New swap form's defaults), and live.js takes each cap and tip at a normal base fee", async () => {
+  const live = require("../../../eth/scripts/live.js");
+  const { ethers } = require(require.resolve("ethers", { paths: [require("node:path").dirname(require.resolve("../../../eth/scripts/live.js"))] }));
+  const { feeDefaultsFor } = require("../lib/swapform");
+  assert.deepEqual(JSON.parse(JSON.stringify(TT.TAKER_FEES)), {
+    production: { gas_price_gwei: "30", priority_fee_gwei: "0.1" },
+    base: { gas_price_gwei: "2", priority_fee_gwei: "0.01" },
+    arbitrum: { gas_price_gwei: "2", priority_fee_gwei: "0.01" },
+  });
+  assert.ok(Object.isFrozen(TT.TAKER_FEES) && Object.values(TT.TAKER_FEES).every(Object.isFrozen));
+  // the New swap form's own defaults are untouched
+  assert.deepEqual(feeDefaultsFor("production"), { gas_price_gwei: "1", priority_fee_gwei: "0.05" });
+  const typicalBase = { production: "0.5", base: "0.05", arbitrum: "0.05" };
+  for (const [chain, profile] of [["eth", "production"], ["base", "base"], ["arbitrum", "arbitrum"]]) {
+    const r = TT.bindTakerTerms(offer({ chain }), input(), { now: NOW + 5, noidMode: "local" });
+    assert.equal(r.ok, true, `${chain}: ${r.why}`);
+    assert.equal(r.terms.profile, profile);
+    assert.deepEqual({ ...r.terms.fees }, { ...TT.TAKER_FEES[profile] }, chain);
+    assert.equal(r.terms.form.gas_price_gwei, TT.TAKER_FEES[profile].gas_price_gwei, chain);
+    assert.equal(r.terms.form.priority_fee_gwei, TT.TAKER_FEES[profile].priority_fee_gwei, chain);
+    // the lock tool's own flag and fee checks, on a fake node at a normal base fee
+    const f = TT.TAKER_FEES[profile];
+    const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: f.gas_price_gwei, priorityFeeGwei: f.priority_fee_gwei }, r.terms.chain_id);
+    const prov = { getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits(typicalBase[profile], "gwei") }) };
+    await live.checkFeeCap(prov, fees, 2n, true, "lock", ethers.parseUnits(f.priority_fee_gwei, "gwei"), r.terms.chain_id);
+    // the limits the comment states: the last base fee the lock takes, and the first it refuses (tenth-of-base-fee tip floor)
+    const lockAt = (bf) =>
+      live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits(bf, "gwei") }) }, fees, 2n, true, "lock", ethers.parseUnits(f.priority_fee_gwei, "gwei"), r.terms.chain_id);
+    const [okAt, refusedAt] = profile === "production" ? ["1", "1.01"] : ["0.1", "0.11"];
+    await lockAt(okAt);
+    await assert.rejects(lockAt(refusedAt), /below a tenth of the latest base fee/, `${profile} at ${refusedAt} gwei`);
+  }
+  // a 1 gwei tip under the Ethereum cap is never refused by the floor
+  {
+    const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: "30", priorityFeeGwei: "1" }, 1);
+    await live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits("15", "gwei") }) }, fees, 2n, true, "lock", ethers.parseUnits("1", "gwei"), 1);
+  }
+  // a tip of 0 is refused by the lock tool, which is why Arbitrum's table entry is not 0
+  assert.throws(() => live.feeOverrides({ mainnet: true, maxFeeGwei: "2", priorityFeeGwei: "0" }, 42161), /must be > 0/);
+  // test networks carry no fee settings (the form's test-network rules apply)
+  const s = TT.bindTakerTerms(offer({ network: "sepolia" }), input(), { now: NOW + 5, noidMode: "local", singleNodeOk: true });
+  assert.equal(s.ok, true, s.why);
+  assert.equal(s.terms.fees, null);
+});
