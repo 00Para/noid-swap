@@ -77,7 +77,7 @@ const NEEDS_RECOVERY_CODE = /^(?:wallet-setup-|dry-fund$|send-fund$|dry-lock$|se
 
 /** Does this entry start a child that can send or sign? Such an entry is never given a signal and never abandoned. */
 function isSender(e) {
-  return !!e && (e.group === "spend" || /^board-sign-/.test(e.id));
+  return !!e && (e.group === "spend" || /^(?:board|taker)-sign-/.test(e.id));
 }
 
 /**
@@ -148,6 +148,11 @@ function resolve(id, x = {}) {
       return { name: "boardSign", call: (s, c) => s.boardSign(c, "addresses") };
     case "board-sign-checked":
       return { name: "boardSign", call: (s, c) => s.boardSign(c, "checked") };
+    // the in-app v2 taker's two signed answers (lib/board/taker-v2.js): the program's executor runs them; no action table holds them, so no page can
+    case "taker-sign-addresses":
+      return { name: "takerSign", call: (s, c) => s.takerSign(c, "addresses") };
+    case "taker-sign-checked":
+      return { name: "takerSign", call: (s, c) => s.takerSign(c, "checked") };
     case "board-verify-addresses":
       return { name: "boardVerify", call: (s, c) => s.boardVerify(c, "addresses") };
     case "board-verify-checked":

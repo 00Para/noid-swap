@@ -46,7 +46,7 @@ function makeStubSteps() {
   const calls = [];
   const results = {};
   const watches = [];
-  const names = ["setup", "prepare", "join", "walletSetup", "tick", "walletStatus", "boardDigest", "boardVerify", "boardBalance", "lock", "reveal", "claim", "refundEth", "walletFund", "walletRecover", "walletSweep", "boardSign"];
+  const names = ["setup", "prepare", "join", "walletSetup", "tick", "walletStatus", "boardDigest", "boardVerify", "boardBalance", "lock", "reveal", "claim", "refundEth", "walletFund", "walletRecover", "walletSweep", "boardSign", "takerSign"];
   const steps = { calls, results, watches };
   for (const name of names) {
     steps[name] = async (ctx, ...args) => {

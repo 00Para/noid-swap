@@ -39,6 +39,7 @@ const { readRun } = require("./runfolder");
 const { BoardHost, microToDec, weiToDec } = require("./board/host");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
 const newSwapNotice = require("./newswapnotice");
+const takerOrigin = require("./board/taker-origin");
 const payoutHistory = require("./payouthistory");
 const { createSettlement } = require("./settlement");
 const { unstarted, candidate } = require("./unstarted");
@@ -1206,8 +1207,20 @@ class SwapSet {
   /**
    * The new-swap form (spec 5.A.7). Returns the swap id. A form with errors throws a 422 error carrying `errors` ({ field: text }); the vault must allow a new swap (409).
    * No Bob term has a default: every term is a field of the form (or of the offer he approved: the board's own path), never the bundle.
+   * `opts.origin` (the in-app v2 taker only, never a page's request): the take that makes this Bob folder (lib/board/taker-origin.js), written as taker-v2.json in
+   * the same step as run.json, so the folder of a take is found again after a crash.
    */
-  create(fields) {
+  create(fields, opts = {}) {
+    let origin = null;
+    if (opts && opts.origin !== undefined && opts.origin !== null) {
+      try {
+        origin = takerOrigin.normalizeOrigin(opts.origin);
+      } catch {
+        throw bad(422, "the take's origin is not valid");
+      }
+      if (!fields || fields.role !== "bob") throw bad(422, "a take's origin belongs to a Bob swap only");
+      if (this.findByTakeId(origin.take_id)) throw bad(409, "this take already has its swap folder");
+    }
     let nsa;
     try {
       nsa = this.program.vault.newSwapAllowed();
@@ -1245,6 +1258,7 @@ class SwapSet {
       runsettings.write(dir, settings, { create: true });
       writeNew(path.join(dir, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`);
       writeNew(path.join(dir, "vault-check.json"), `${JSON.stringify({ v: 1, check: key })}\n`);
+      if (origin) writeNew(path.join(dir, takerOrigin.FILE), `${JSON.stringify(origin)}\n`);
     } catch {
       this.removeNew(dir);
       throw bad(500, "the swap's folder could not be made");
@@ -1256,6 +1270,21 @@ class SwapSet {
     }
     // L5 (fix round 2): the payout history is written when the swap is done (noteSettled), not here: an address typed wrong in a swap that was abandoned must not read "used before"
     return id;
+  }
+
+  /** The origin of a swap made by the in-app v2 taker (taker-v2.json, strictly read), or null. */
+  originOf(swap) {
+    return swap && typeof swap.dir === "string" ? takerOrigin.readOrigin(swap.dir) : null;
+  }
+
+  /** The swap whose folder a v2 take made, or null. */
+  findByTakeId(takeId) {
+    if (typeof takeId !== "string" || !/^[0-9a-f]{64}$/.test(takeId)) return null;
+    for (const swap of this.swaps.values()) {
+      const o = this.originOf(swap);
+      if (o && o.take_id === takeId) return swap;
+    }
+    return null;
   }
 
   /** The form's fields to run.json's, or { ok:false, errors }. The page's own limits are the schema's; this only turns the form's text into the schema's values. */

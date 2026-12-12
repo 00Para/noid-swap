@@ -118,6 +118,11 @@ const RELAYS = Object.freeze([
 
 const SIDES = Object.freeze(["buy-noid", "sell-noid"]);
 const STATUSES = Object.freeze(["open", "taken", "closed"]);
+/** A plain, frozen copy of a Nostr event's five signed fields and its id/sig (nothing else a relay may have added). */
+function frozenEventCopy(ev) {
+  const tags = Array.isArray(ev.tags) ? ev.tags.map((t) => Object.freeze(Array.isArray(t) ? t.map(String) : [])) : [];
+  return Object.freeze({ id: ev.id, pubkey: ev.pubkey, created_at: ev.created_at, kind: ev.kind, tags: Object.freeze(tags), content: ev.content, sig: ev.sig });
+}
 
 // Pinned ERC-20 token addresses for Ethereum USDT / USDC (aligned with swapform.js & params.rs).
 const ETH_MAINNET_USDT_ADDR = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
@@ -2851,17 +2856,24 @@ function createOrderbook(opts = {}) {
   const handoverCaps = new Map();
   const pubkeyCapCounts = new Map();
 
-  function setSlot(slotKey, order) {
+  // The signed event each slot's order was parsed from (a frozen copy), kept apart from the orders so that no snapshot or view ever carries it: the in-app
+  // taker binds its terms to the very event it signs its take against (getOrderEvent).
+  const rawEvents = new Map();
+
+  function setSlot(slotKey, order, ev) {
     if (!slots.has(slotKey)) {
       pubkeySlotCounts.set(order.pubkey, (pubkeySlotCounts.get(order.pubkey) || 0) + 1);
     }
     slots.set(slotKey, order);
+    if (ev && typeof ev === "object" && ev.id === order.id) rawEvents.set(slotKey, frozenEventCopy(ev));
+    else rawEvents.delete(slotKey);
   }
 
   function deleteSlot(slotKey) {
     const existing = slots.get(slotKey);
     if (!existing) return false;
     slots.delete(slotKey);
+    rawEvents.delete(slotKey);
     const n = (pubkeySlotCounts.get(existing.pubkey) || 1) - 1;
     if (n <= 0) pubkeySlotCounts.delete(existing.pubkey);
     else pubkeySlotCounts.set(existing.pubkey, n);
@@ -3028,7 +3040,7 @@ function createOrderbook(opts = {}) {
       if (existing) {
         // Replacement of an existing slot (including open -> taken/closed tombstones) never grows memory.
         if (isNewerAddressable(order, existing)) {
-          setSlot(slotKey, order);
+          setSlot(slotKey, order, ev);
           return {
             ok: true,
             kind: ORDERBOOK_KIND,
@@ -3052,7 +3064,7 @@ function createOrderbook(opts = {}) {
       if (slots.size >= maxSlots) {
         return { ok: false, reason: "orderbook slot capacity reached" };
       }
-      setSlot(slotKey, order);
+      setSlot(slotKey, order, ev);
       return {
         ok: true,
         kind: ORDERBOOK_KIND,
@@ -3311,6 +3323,17 @@ function createOrderbook(opts = {}) {
     ingestMany,
     prune,
     snapshot,
+    /**
+     * The signed event of slot (pubkey, d) when it is still that slot's current, open order with this event id: a copy, or null. Anything older, replaced,
+     * taken, closed or deleted gives null, so a take is never bound to an offer the maker has moved on from.
+     */
+    getOrderEvent: (pubkey, d, eventId) => {
+      const key = `${pubkey}:${d}`;
+      const order = slots.get(key);
+      const ev = rawEvents.get(key);
+      if (!order || !ev || order.status !== "open" || order.id !== eventId || ev.id !== eventId) return null;
+      return JSON.parse(JSON.stringify(ev));
+    },
     getOrder: (pubkey, d, nowArg) => {
       const order = slots.get(`${pubkey}:${d}`) || null;
       if (!order) return null;
