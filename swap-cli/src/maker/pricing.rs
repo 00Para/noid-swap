@@ -1123,8 +1123,11 @@ impl PriceFeed for HttpPriceFeed {
 
 /// The SafeTrade NOID/USDT order book, as api.noidium.com republishes it (SafeTrade's own API refuses plain clients).
 pub const BUILTIN_NOID_BOOK_URL: &str = "https://api.noidium.com/v1/markets/safetrade/noidusdt/book?limit=1";
-/// Kraken's public ticker for ETH/USD, SOL/USD, USDT/USD and USDC/USD.
-pub const BUILTIN_KRAKEN_TICKER_URL: &str =
+/// Kraken's public ticker for ETH/USD, USDT/USD and USDC/USD: what an Ethereum, Base or Arbitrum maker needs.
+pub const BUILTIN_KRAKEN_TICKER_URL: &str = "https://api.kraken.com/0/public/Ticker?pair=XETHZUSD,USDTZUSD,USDCUSD";
+/// The same with SOL/USD, asked only when a SOL market is enabled (v0.8.0 audit P2-7): Kraken refuses the whole request when one pair
+/// is unknown, so a missing, renamed or crossed SOLUSD must never stop a maker that quotes no SOL.
+pub const BUILTIN_KRAKEN_TICKER_URL_WITH_SOL: &str =
     "https://api.kraken.com/0/public/Ticker?pair=XETHZUSD,SOLUSD,USDTZUSD,USDCUSD";
 /// The NOID book's own timestamp may be at most this old (the engine's price age limit then applies on top).
 pub const BUILTIN_MAX_NOID_AGE_S: u64 = 120;
@@ -1139,14 +1142,18 @@ pub struct BuiltinPriceFeed {
     book: HttpPriceFeed,
     kraken: HttpPriceFeed,
     now_unix: u64,
+    with_sol: bool,
 }
 
 impl BuiltinPriceFeed {
-    pub fn new(use_curl: bool, curl_path: Option<String>, timeout: Duration, now_unix: u64) -> Result<Self, String> {
+    /// `with_sol`: a SOL market is enabled, so SOL/USD is asked for and required (fail closed); otherwise it is not asked for at all.
+    pub fn new(use_curl: bool, curl_path: Option<String>, timeout: Duration, now_unix: u64, with_sol: bool) -> Result<Self, String> {
+        let kraken_url = if with_sol { BUILTIN_KRAKEN_TICKER_URL_WITH_SOL } else { BUILTIN_KRAKEN_TICKER_URL };
         Ok(Self {
             book: HttpPriceFeed::new(BUILTIN_NOID_BOOK_URL, use_curl, curl_path.clone(), timeout, false)?,
-            kraken: HttpPriceFeed::new(BUILTIN_KRAKEN_TICKER_URL, use_curl, curl_path, timeout, false)?,
+            kraken: HttpPriceFeed::new(kraken_url, use_curl, curl_path, timeout, false)?,
             now_unix,
+            with_sol,
         })
     }
 }
@@ -1154,8 +1161,9 @@ impl BuiltinPriceFeed {
 impl PriceFeed for BuiltinPriceFeed {
     fn fetch(&self) -> Result<ReferencePrices, String> {
         let book = self.book.fetch_body().map_err(|e| format!("built-in NOID price (api.noidium.com): {e}"))?;
-        let kraken = self.kraken.fetch_body().map_err(|e| format!("built-in ETH/USDT/USDC prices (api.kraken.com): {e}"))?;
-        builtin_prices_from_bodies(&book, &kraken, self.now_unix)
+        let what = if self.with_sol { "ETH/SOL/USDT/USDC" } else { "ETH/USDT/USDC" };
+        let kraken = self.kraken.fetch_body().map_err(|e| format!("built-in {what} prices (api.kraken.com): {e}"))?;
+        builtin_prices_from_bodies(&book, &kraken, self.now_unix, self.with_sol)
     }
 }
 
@@ -1224,8 +1232,9 @@ fn kraken_pair(result: &Map<String, Value>, key: &str) -> Result<(u128, u128), S
     Ok((bid, ask))
 }
 
-/// The built-in feed's pure half: the two response bodies and the clock in, the strictly parsed prices out.
-pub fn builtin_prices_from_bodies(book_body: &str, kraken_body: &str, now_unix: u64) -> Result<ReferencePrices, String> {
+/// The built-in feed's pure half: the two response bodies and the clock in, the strictly parsed prices out. `with_sol`: SOLUSD is
+/// required (missing or crossed is an error); without it SOLUSD is not read, even when Kraken sends it, and `sol_usd` is `None`.
+pub fn builtin_prices_from_bodies(book_body: &str, kraken_body: &str, now_unix: u64, with_sol: bool) -> Result<ReferencePrices, String> {
     for (name, body) in [("NOID book", book_body), ("Kraken ticker", kraken_body)] {
         if body.len() > MAX_PRICE_BODY_BYTES {
             return Err(format!("built-in {name}: the answer is too large"));
@@ -1266,25 +1275,32 @@ pub fn builtin_prices_from_bodies(book_body: &str, kraken_body: &str, now_unix: 
     if eth_bid >= eth_ask {
         return Err("Kraken XETHZUSD: the book is crossed".to_string());
     }
-    let (sol_bid, sol_ask) = kraken_pair(result, "SOLUSD")?;
-    if sol_bid >= sol_ask {
-        return Err("Kraken SOLUSD: the book is crossed".to_string());
-    }
+    let sol = if with_sol {
+        let (sol_bid, sol_ask) = kraken_pair(result, "SOLUSD")?;
+        if sol_bid >= sol_ask {
+            return Err("Kraken SOLUSD: the book is crossed".to_string());
+        }
+        Some((sol_bid, sol_ask))
+    } else {
+        None
+    };
     let (usdt_bid, usdt_ask) = kraken_pair(result, "USDTZUSD")?;
     let (usdc_bid, usdc_ask) = kraken_pair(result, "USDCUSD")?;
 
     let noid_bid = mul_div_u128(noid_bid_usdt, usdt_bid, 100_000_000, false)?;
     let noid_ask = mul_div_u128(noid_ask_usdt, usdt_ask, 100_000_000, true)?;
     let pair = |b: u128, a: u128| serde_json::json!({ "bid": e8_text(b), "ask": e8_text(a) });
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "observed_at": ts.min(now_unix),
         "venue": "safetrade",
         "noid_usd": pair(noid_bid, noid_ask),
         "eth_usd": pair(eth_bid, eth_ask),
-        "sol_usd": pair(sol_bid, sol_ask),
         "usdt_usd": pair(usdt_bid, usdt_ask),
         "usdc_usd": pair(usdc_bid, usdc_ask),
     });
+    if let Some((sol_bid, sol_ask)) = sol {
+        doc["sol_usd"] = pair(sol_bid, sol_ask);
+    }
     parse_safetrade_prices_json(&doc.to_string()).map_err(|e| format!("built-in prices: {e}"))
 }
 
@@ -2487,7 +2503,7 @@ mod tests {
     #[test]
     fn builtin_prices_convert_noid_with_usdt_and_round_outward() {
         let now = 1_797_001_242;
-        let p = builtin_prices_from_bodies(&noid_book(now - 8, "0.25996", "0.27902635", false), KRAKEN_OK, now).unwrap();
+        let p = builtin_prices_from_bodies(&noid_book(now - 8, "0.25996", "0.27902635", false), KRAKEN_OK, now, true).unwrap();
         assert_eq!(p.venue, "safetrade");
         assert_eq!(p.observed_at, now - 8);
         // 0.25996 * 0.99923 = 0.2597598... rounded down; 0.27902635 * 0.99924 = 0.27881428... rounded up
@@ -2502,7 +2518,7 @@ mod tests {
     #[test]
     fn builtin_prices_refuse_stale_old_future_crossed_and_kraken_errors() {
         let now = 1_797_001_242;
-        let e = |b: &str, k: &str| builtin_prices_from_bodies(b, k, now).unwrap_err();
+        let e = |b: &str, k: &str| builtin_prices_from_bodies(b, k, now, true).unwrap_err();
         assert!(e(&noid_book(now, "0.25", "0.27", true), KRAKEN_OK).contains("stale"));
         assert!(e(&noid_book(now - 121, "0.25", "0.27", false), KRAKEN_OK).contains("121 s old"));
         assert!(e(&noid_book(now + 31, "0.25", "0.27", false), KRAKEN_OK).contains("ahead"));
@@ -2512,12 +2528,36 @@ mod tests {
         assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace("USDCUSD", "USDXUSD")).contains("USDCUSD"));
         assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace("SOLUSD", "SOLXUSD")).contains("SOLUSD"));
         assert!(e(&noid_book(now, "0.25", "0.27", false), &KRAKEN_OK.replace(r#""145.05000""#, r#""145.20000""#)).contains("SOLUSD"));
-        let ok = builtin_prices_from_bodies(&noid_book(now, "0.25", "0.27", false), KRAKEN_OK, now).unwrap();
+        let ok = builtin_prices_from_bodies(&noid_book(now, "0.25", "0.27", false), KRAKEN_OK, now, true).unwrap();
         let sol = ok.sol_usd.expect("builtin feed includes sol_usd");
         assert_eq!(sol.bid_e8, 14_505_000_000);
         assert_eq!(sol.ask_e8, 14_520_000_000);
         assert!(e("not json", KRAKEN_OK).contains("not JSON"));
         assert!(e(&noid_book(now, "0.25", "0.27", false).replace(r#""stale":false,"#, ""), KRAKEN_OK).contains("stale"));
+    }
+
+    #[test]
+    fn builtin_prices_without_a_sol_market_never_read_solusd() {
+        // v0.8.0 audit P2-7: an Ethereum, Base or Arbitrum maker asks Kraken for no SOLUSD and never fails over it
+        assert!(!BUILTIN_KRAKEN_TICKER_URL.contains("SOLUSD"));
+        assert!(BUILTIN_KRAKEN_TICKER_URL_WITH_SOL.contains("SOLUSD"));
+        assert_eq!(BUILTIN_KRAKEN_TICKER_URL_WITH_SOL.replace("SOLUSD,", ""), BUILTIN_KRAKEN_TICKER_URL);
+        let now = 1_797_001_242;
+        let book = noid_book(now, "0.25", "0.27", false);
+        let no_sol = KRAKEN_OK.replace(r#""SOLUSD":{"a":["145.20000","1","1.000"],"b":["145.05000","1","1.000"]},"#, "");
+        assert!(!no_sol.contains("SOLUSD"));
+        let crossed = KRAKEN_OK.replace(r#""145.05000""#, r#""145.30000""#);
+        for body in [KRAKEN_OK, no_sol.as_str(), crossed.as_str()] {
+            let p = builtin_prices_from_bodies(&book, body, now, false).unwrap();
+            assert!(p.sol_usd.is_none(), "SOL is not read without a SOL market");
+            assert_eq!(p.eth_usd.unwrap().bid_e8, 141_075_000_000);
+            assert!(p.usdt_usd_observed && p.usdc_usd_observed);
+        }
+        // with a SOL market, a missing or crossed SOLUSD still stops the feed (fail closed)
+        assert!(builtin_prices_from_bodies(&book, &no_sol, now, true).unwrap_err().contains("SOLUSD"));
+        assert!(builtin_prices_from_bodies(&book, &crossed, now, true).unwrap_err().contains("SOLUSD"));
+        // the other pairs are still required either way
+        assert!(builtin_prices_from_bodies(&book, &KRAKEN_OK.replace("XETHZUSD", "XETHXUSD"), now, false).unwrap_err().contains("XETHZUSD"));
     }
 
     #[test]

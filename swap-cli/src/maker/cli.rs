@@ -1911,7 +1911,9 @@ fn gather_tick_inputs(
     let price_result = match (&src.price_fixture, &src.price_url) {
         (None, None) if src.price_builtin => {
             let price_timeout = src.net.timeout.min(Duration::from_secs(60));
-            crate::maker::pricing::BuiltinPriceFeed::new(src.net.use_curl, src.net.curl_path.clone(), price_timeout, now_unix)
+            // v0.8.0 audit P2-7: SOL/USD only when a SOL market is enabled (then it is required)
+            let with_sol = config.markets.iter().any(|m| m.enabled && m.asset == MakerAsset::Sol);
+            crate::maker::pricing::BuiltinPriceFeed::new(src.net.use_curl, src.net.curl_path.clone(), price_timeout, now_unix, with_sol)
                 .and_then(|feed| feed.fetch())
                 .map_err(|e| scrub_sensitive_urls(&e, &sensitive_urls))
         }
