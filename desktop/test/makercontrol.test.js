@@ -864,6 +864,34 @@ test("F5 + halt alert: the engine's node lag reaches the panel status; a new hal
   assert.deepEqual(alerts, ["maker_halted", "maker_halted"]);
 });
 
+test("panel: an error the running engine reported is shown with its time and goes once the engine is healthy again a minute later; never while it still halts, waits or lags; an engine-stopped notice stays", async (t) => {
+  let ms = 1_797_000_000_000;
+  const r = rig(t, { now: () => ms });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  const ok = { activeSwaps: [], recoveryPending: false, degraded: false, halted: false, haltReasons: [], waiting: null, nodeLag: null };
+  const err = "startup mm-vault sync failed; starting degraded: swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s";
+  host.stdout.emit("data", Buffer.from(JSON.stringify({ type: "error", where: "executor", message: err }) + "\n"));
+  assert.equal(r.ctl.status().lastError, err.slice(0, 200));
+  assert.equal(r.ctl.status().lastErrorAt, ms);
+  ms += 10_000;
+  host.say(ok);
+  assert.equal(r.ctl.status().lastError, err.slice(0, 200), "still news 10 s later");
+  ms += 60_000;
+  host.say({ ...ok, nodeLag: { since: 1797041783, reason: "node lags (F5)" } });
+  host.say({ ...ok, waiting: { code: "NODE_LAG", reasons: [] } });
+  host.say({ ...ok, halted: true, haltReasons: ["NODE_LAG_PERSISTENT"] });
+  assert.ok(r.ctl.status().lastError, "kept while the engine still lags, waits or is halted");
+  host.say(ok);
+  assert.equal(r.ctl.status().lastError, null, "healthy a minute later: the notice is over");
+  assert.equal(r.ctl.status().lastErrorAt, null);
+  // the program's own notice that the engine stopped is not cleared by a status
+  host.emit("exit", 1);
+  const stopped = r.ctl.status().lastError;
+  assert.match(String(stopped), /the liquidity engine stopped/);
+});
+
 test("soak D1: no price address runs the built-in prices (swap-cli --price-builtin through curl); the Go live dialog names them", async (t) => {
   const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: "http://127.0.0.1:2", remote: false }), ethRpc: () => ({ primary: "http://127.0.0.1:3", secondary: "http://127.0.0.1:4" }) });
   const { ok, hash } = await r.ctl.setDraft({ ...draft, priceUrl: "" });

@@ -338,3 +338,87 @@ test("program page: the network pills list Ethereum, Base and Arbitrum; Base off
   assert.equal(posts[0].draft.network, "base-mainnet");
   assert.deepEqual(posts[0].draft.assets, ["ETH"]);
 });
+
+test("errorView: the owner's banner (a CLI error repeated, unix times, cut at 200 characters) becomes one plain sentence and deduplicated technical lines", () => {
+  const sandbox = { window: {}, document: { getElementById: () => null }, setInterval, clearInterval };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(APP, "liquidity-panel.js"), "utf8"), sandbox);
+  const V = sandbox.window.NoidLiquidityPanel._errorView;
+  const one = "swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)";
+  const raw = `${one}; ${one}; ${one}`.slice(0, 200);
+  const v = V(raw);
+  assert.equal(v.text, "A Parano1d node is behind the chain. Offers wait for the next NOID block and come back by themselves.");
+  assert.equal(v.details.length, 1, "the repeats and the cut repeat are one line");
+  assert.doesNotMatch(v.details[0], /swap-cli failed|^error:|1797041783|1797042146/);
+  assert.match(v.details[0], /^Parano1d preflight failed \(refusing sync\): tip block header timestamp \d\d:\d\d:\d\d trails wall clock \d\d:\d\d:\d\d by 363 s/);
+  const st = V(`startup mm-vault sync failed; starting degraded: ${one}`);
+  assert.match(st.text, /^At start the liquidity vault could not be checked: a Parano1d node is behind the chain\. The engine started with offers held and retries by itself\.$/);
+  assert.equal(V("NODE_LAG_PERSISTENT; A node has lagged for too long.").text, "A Parano1d node stayed behind the chain for 30 minutes.");
+  assert.equal(V("ALERT swap 0123456789ab still needs an operator: x").text, "A swap needs your attention: see Active swaps.");
+  assert.equal(V("weird thing").text, "Something went wrong. The details below say what failed.");
+  assert.deepEqual([...V("weird thing").details], ["weird thing"]);
+});
+
+test("program page: one consistent state at a time: halted shows Stopped for safety with Clear the halt only (no Pause, no green 'Halt cleared.' beside it), clean banners with folded details; the NOID-block wait; resumed", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const HASH = "c3".repeat(32);
+  const one = "swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)";
+  const base = {
+    scope: { chain: "Ethereum L1", side: "sell-noid", assets: ["ETH", "USDC", "USDT"] },
+    draft: { side: "sell-noid", network: "mainnet", assets: ["ETH"], budgetNoid: "100", perSwapCapNoid: "10", spreadBps: 75, coldRecoveryAddress: "b".repeat(64), priceUrl: "" },
+    liveConfig: { network: "mainnet", assets: ["ETH"], budgetNoid: "100", perSwapCapNoid: "10", spreadBps: 75 },
+    configHash: HASH, liveHash: HASH, checkErrors: [], armed: true, live: true, engineRunning: true, quoting: false, paused: [], remote: false,
+    halted: false, haltReasons: [], activeSwaps: [], needsYou: [], draining: false, unsafeNotice: false, lastError: null, recoveryOnly: false, editedWhileLive: false, budgetNote: "",
+    waiting: null, nodeLag: null,
+  };
+  let status = { ...base, halted: true, haltReasons: ["CONSECUTIVE_ERRORS", `${one}; ${one}; ${one}`.slice(0, 200)], lastError: `${one}; ${one}`.slice(0, 200), lastErrorAt: 1797042146000 };
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: null, ethHotWallet: "0x" + "12".repeat(20), vaultFunded: true } }),
+      "POST /api/maker/clear-halt": () => ({ status: 200, body: { ok: true } }),
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+  const root = page.byId("lp-root");
+  const buttons = () => root.all((n) => n.tag === "button").map((n) => textOf(n).trim());
+  const heroTitle = () => textOf(root.all((n) => /\blp-hero-title\b/.test(n.className || ""))[0]).trim();
+  const bannerTexts = () => root.all((n) => String(n.className || "").split(/\s+/).includes("lp-banner")).map((n) => textOf(n));
+  assert.equal(heroTitle(), "Stopped for safety");
+  assert.ok(buttons().includes("Clear the halt…"));
+  assert.equal(buttons().some((b) => /Pause new offers|Resume new offers/.test(b)), false, "no Pause or Resume while halted");
+  assert.doesNotMatch(textOf(root), /swap-cli failed|1797041783/, "no raw CLI text or unix time outside the folded details");
+  assert.equal(bannerTexts().length, 0, "the halt's own line says why: the same lag is not a second banner");
+  assert.match(textOf(root), /Halt reasons.*CONSECUTIVE_ERRORS; Parano1d preflight failed \(refusing sync\): tip block header timestamp \d\d:\d\d:\d\d/, "Details: each reason once, times as clock times");
+  // Clear the halt: the engine halts again at once (the soak): the green notice is not drawn beside the new halt
+  await root.all((n) => n.tag === "button" && textOf(n).trim() === "Clear the halt…")[0].click();
+  await page.flush();
+  assert.equal(heroTitle(), "Stopped for safety");
+  assert.equal(bannerTexts().some((t) => /Halt cleared/.test(t)), false);
+  // the engine waits on a lagging node: one title, Pause offered, no duplicate red banner for the same lag
+  status = { ...base, waiting: { code: "NODE_LAG", reasons: ["node lags (F5)"] }, nodeLag: { since: Math.floor(Date.now() / 1000) - 7 * 60, reason: one }, lastError: one, lastErrorAt: Date.now() };
+  const poll = async () => {
+    await page.intervals.find((i) => i.ms === 5000).f();
+    await page.flush();
+  };
+  await poll();
+  assert.equal(heroTitle(), "Waiting for the next NOID block");
+  assert.match(textOf(root), /\(for 7 min now\)/);
+  assert.match(textOf(root), /If it lasts 30 minutes, the engine stops for safety and tells you\./);
+  assert.ok(buttons().includes("Pause new offers"));
+  assert.deepEqual(bannerTexts(), ["Halt cleared."], "the click's result shows once it is true; the lag is said by the status line only (no second banner)");
+  // live again; another problem the engine reported: one plain sentence with its time, the technical line folded away
+  status = { ...base, quoting: true, lastError: "reservation reconcile failed: swap-cli failed: error: vault read refused at 1797042146", lastErrorAt: Date.now() };
+  await poll();
+  assert.equal(heroTitle(), "Live");
+  assert.deepEqual(bannerTexts().filter((t) => t !== "Halt cleared.").map((t) => t.split("Technical details")[0].replace(/\(at \d\d:\d\d\)/, "(at HH:MM)").trim()), ["The liquidity vault could not be read. (at HH:MM)"]);
+  const tech = root.all((n) => n.tag === "details" && /\blp-tech\b/.test(n.className || ""));
+  assert.equal(tech.length, 1, "the technical line is folded away");
+  assert.equal(textOf(tech[0].all((n) => n.tag === "summary")[0]).trim(), "Technical details");
+  assert.match(textOf(tech[0]), /reservation reconcile failed: swap-cli failed: error: vault read refused at \d\d:\d\d:\d\d|vault read refused at \d\d:\d\d:\d\d/);
+  assert.doesNotMatch(textOf(tech[0]), /1797042146/);
+});

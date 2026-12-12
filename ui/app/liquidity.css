@@ -53,6 +53,10 @@ body.program.on-swap .lp-root { grid-column: 1 / -1; }
 .lp-banner.ok { border-color: var(--safe); color: var(--safe); }
 .lp-banner.warn { border-color: var(--due); color: var(--due); }
 .lp-banner.bad { border-color: var(--alarm); color: var(--alarm); }
+.lp-banner-text { margin: 0; }
+.lp-tech { margin-top: var(--s2); }
+.lp-tech summary { cursor: pointer; font-size: 12px; opacity: 0.85; }
+.lp-tech ul { margin: var(--s2) 0 0; padding-left: var(--s3); font-family: var(--mono); font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
 
 .lp-field { display: grid; gap: 4px; font-size: 13px; }
 .lp-field input, .lp-field select {

@@ -110,6 +110,8 @@ const PRODUCER_RESTART_BASE_MS = 15000; // the quote producer: 15 s, 30 s, 1 min
 const PRODUCER_RESTART_MAX_MS = 5 * 60 * 1000;
 /** After a wake, the recovery request is sent again at most this often until the host acknowledges it. */
 const RECOVER_RETRY_MS = 30_000;
+// an error the running engine reported (not "the engine stopped") is news until the engine reports itself healthy again this long after it
+const HOST_ERROR_HOLD_MS = 60_000;
 const QUOTES_READ_MAX = 1024 * 1024;
 
 class MakerControlError extends Error {
@@ -245,6 +247,14 @@ function createMakerControl(depsIn) {
   let drainStartedAt = null;
   let lastHostStatus = null;
   let lastError = null;
+  let lastErrorAt = null; // ms, when lastError was set
+  let lastErrorFromHost = false; // reported by the running engine (it clears itself once the engine is healthy again)
+  /** The one notice the panel shows about the engine (null clears it). */
+  const setLastError = (text, fromHost = false) => {
+    lastError = text;
+    lastErrorAt = text === null ? null : now();
+    lastErrorFromHost = text !== null && fromHost === true;
+  };
   let resumeWaiting = new Set(); // reasons that lift once recovery-first has run
   let recoverSeq = 0; // bumped at each wake; the host acknowledges a number only after an active-swap pass that began after it
   let wake = null; // { seq, atMs, noidTip, sentAt }: what the latest wake still waits for
@@ -338,7 +348,7 @@ function createMakerControl(depsIn) {
   /** Live mode off (drain finished, restarts exhausted): "Go live" is offered again for the checked draft. */
   const disarm = (why) => {
     armedHash = null;
-    if (why) lastError = why;
+    if (why) setLastError(why);
     for (const r of [PAUSE.drain, PAUSE.edited]) pauses.delete(r);
   };
 
@@ -642,7 +652,7 @@ function createMakerControl(depsIn) {
       if (!intentionalStop && wanted && restarts < MAX_RESTARTS) {
         restarts += 1;
         const why = exitReason();
-        lastError = `the liquidity engine stopped unexpectedly${why ? ` (${why})` : ""}; it restarted recovery-first`;
+        setLastError(`the liquidity engine stopped unexpectedly${why ? ` (${why})` : ""}; it restarted recovery-first`);
         const t = (deps.setTimeout || setTimeout)(() => {
           if (!host && !intentionalStop && ((armedHash !== null && configStillArmed()) || recoveryOnly)) {
             startHost();
@@ -654,7 +664,7 @@ function createMakerControl(depsIn) {
         const why = exitReason();
         const suffix = why ? ` (${why})` : "";
         if (armedHash !== null) disarm(`the liquidity engine kept stopping${suffix}; check the settings and go live again`);
-        else lastError = `the liquidity engine stopped${suffix}; open Provide Liquidity to start it again`;
+        else setLastError(`the liquidity engine stopped${suffix}; open Provide Liquidity to start it again`);
         recoveryOnly = false;
       }
       onChange(atStake());
@@ -675,7 +685,9 @@ function createMakerControl(depsIn) {
         }
       }
       // a host that came up is running now: an earlier notice about the engine stopping (or failing to start) is out of date
-      if (msg.type === "ready") lastError = null;
+      if (msg.type === "ready") setLastError(null);
+      // an error the engine reported is over once it reports itself healthy (no halt, no wait, no lagging node) a while later
+      else if (lastErrorFromHost && msg.status.halted !== true && !msg.status.waiting && !msg.status.nodeLag && now() - lastErrorAt >= HOST_ERROR_HOLD_MS) setLastError(null);
       // recovery-first after a wake: the held reasons lift only once recoveredSinceWake() holds
       if (resumeWaiting.size > 0) {
         if (recoveredSinceWake(msg.status)) {
@@ -702,7 +714,7 @@ function createMakerControl(depsIn) {
       }
       onChange(atStake());
     } else if (msg.type === "error") {
-      lastError = String(msg.message || "error").slice(0, 200);
+      setLastError(String(msg.message || "error").slice(0, 200), true);
     }
   }
 
@@ -855,7 +867,7 @@ function createMakerControl(depsIn) {
       await stopChildren();
       if (!(armedHash !== null && configStillArmed()) && !wasRecoveryOnly) return false;
       recoveryOnly = wasRecoveryOnly;
-      lastError = null;
+      setLastError(null);
       restarts = 0;
       producerRestarts = 0;
       startHost();
@@ -865,7 +877,7 @@ function createMakerControl(depsIn) {
     });
     serial = run.catch(() => {});
     return run.catch((e) => {
-      lastError = `the liquidity engine did not restart on the new node settings (${String((e && e.message) || e).slice(0, 160)})`;
+      setLastError(`the liquidity engine did not restart on the new node settings (${String((e && e.message) || e).slice(0, 160)})`);
       return false;
     });
   }
@@ -924,7 +936,7 @@ function createMakerControl(depsIn) {
       recoveryOnly = false;
       for (const r of [PAUSE.edited, PAUSE.relaunch, PAUSE.drain]) setPause(r, false);
       drainStartedAt = null;
-      lastError = null;
+      setLastError(null);
       restarts = 0;
       producerRestarts = 0;
       producerLastExit = null;
@@ -970,7 +982,7 @@ function createMakerControl(depsIn) {
       startHost();
     } catch {
       recoveryOnly = false; // e.g. a locked vault: nothing was started
-      lastError = "the liquidity engine could not start to watch your active swaps; open Provide Liquidity";
+      setLastError("the liquidity engine could not start to watch your active swaps; open Provide Liquidity");
       return false;
     }
     onChange(atStake());
@@ -1145,7 +1157,7 @@ function createMakerControl(depsIn) {
       // the checked draft was made for the old vault (its heights, keys and budget): it must be checked again
       configHash = null;
       checkErrors = ["a new vault starts at the next settings check: check the settings again"];
-      lastError = null;
+      setLastError(null);
       onChange(atStake());
       return { ok: true, retired: `${base}.json` };
     });
@@ -1433,6 +1445,7 @@ function createMakerControl(depsIn) {
       drainEtaSeconds: drainStartedAt !== null ? active.length * DEFAULT_AVG_SWAP_S : null,
       unsafeNotice: unsafeNow(),
       lastError,
+      lastErrorAt,
       budgetNote:
         `Budget = what you deposit to the hot wallet (for ${draft && networkSpec(draft.network) ? networkSpec(draft.network).label.replace(/ Sepolia$/, "") : "Ethereum"} fees) + the NOID you put in the on-chain mm_vault for each period. The engine never spends more than the vault's period budget.`,
     };

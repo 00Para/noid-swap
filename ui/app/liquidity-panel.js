@@ -9,6 +9,7 @@
 
   const POLL_MS = 5000;
   const NOTICE_MS = 20000;
+  const NOTICE_BAD_MS = 60000; // a refusal stays a little longer, then the status line says what holds now
   const ASSETS = ["ETH", "USDC", "USDT"];
   let H = {};
   let rootEl = null;
@@ -209,7 +210,7 @@
       if (ui.notice) ui.notice.at = Date.now();
       return out;
     } catch (e) {
-      ui.notice = { kind: "bad", text: (e && e.message) || "refused" };
+      ui.notice = { kind: "bad", raw: (e && e.message) || "refused", at: Date.now() };
       return null;
     } finally {
       ui.busy = false;
@@ -293,6 +294,7 @@
   function plainReason(raw) {
     const t = String(raw || "");
     const rules = [
+      [/NODE_LAG_PERSISTENT|lagged for too long/i, "a Parano1d node stayed behind the chain for 30 minutes"],
       [/kill[ _-]?switch/i, "the emergency stop is on"],
       [/SPREAD_INVERSION|crossed self-quotes/i, "two of your own prices crossed"],
       [/SIMULATED_QUOTES_IN_LIVE/i, "the price engine sent practice prices while live"],
@@ -308,6 +310,52 @@
     ];
     for (const [re, text] of rules) if (re.test(t)) return text;
     return "a safety check failed";
+  }
+
+  const LAG_RE = /node lags|trails (?:the )?(?:wall )?clock|is not synced|tip skew|NODE_LAG\b/i;
+  /** F5: offers wait for a fresh NOID block (the engine's node-lag wait, or the price engine paused on a lagging node). */
+  const lagWait = (s) => !!(s.nodeLag || (s.waiting && [s.waiting.code, ...(s.waiting.reasons || [])].some((r) => LAG_RE.test(String(r || "")))));
+
+  const pad2 = (n) => String(n).padStart(2, "0");
+  /** A unix time (s) as the local HH:MM:SS (the engine's messages carry raw timestamps). */
+  function clockOf(sec) {
+    const d = new Date(sec * 1000);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+
+  /**
+   * An engine or program message made readable: { text, details }. text: one sentence in plain words; details: the technical lines, each once
+   * (the engine joins reasons with "; " and repeats them; the program cuts a message at 200 characters, so a cut repeat is dropped too), without
+   * the "swap-cli failed: error:" prefixes, a unix time shown as a clock time. The page shows text and folds the details away.
+   */
+  function errorView(raw) {
+    const t = String(raw || "").replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+    const details = [];
+    for (let part of t.split(/;\s+|\s+\|\s+/)) {
+      part = part.replace(/^(?:(?:swap-cli failed|error|Error)\s*:\s*)+/, "").replace(/\b1[6-9]\d{8}\b/g, (x) => clockOf(Number(x))).trim();
+      if (!part) continue;
+      const low = part.toLowerCase();
+      if (details.some((d) => d.toLowerCase().startsWith(low) || d.toLowerCase() === low)) continue;
+      for (let i = details.length - 1; i >= 0; i--) if (low.startsWith(details[i].toLowerCase())) details.splice(i, 1);
+      details.push(part.length > 240 ? `${part.slice(0, 239)}…` : part);
+    }
+    const plain = plainReason(t);
+    let text = `${cap1(plain)}.`;
+    if (/^startup mm-vault sync failed/i.test(t)) text = `At start the liquidity vault could not be checked: ${plain}. The engine started with offers held and retries by itself.`;
+    else if (LAG_RE.test(t)) text = `${cap1(plain)}. Offers wait for the next NOID block and come back by themselves.`;
+    else if (/^ALERT\b/.test(t)) text = "A swap needs your attention: see Active swaps.";
+    else if (plain === "a safety check failed") text = /refused|not allowed|forbidden|409|403/i.test(t) ? "The program refused this." : "Something went wrong. The details below say what failed.";
+    return { text, details: details.length === 1 && details[0] === text ? [] : details };
+  }
+
+  /** A banner: the plain sentence, then (folded) the technical lines. */
+  function messageBanner(kind, view, when) {
+    return el(
+      "div",
+      { class: `lp-banner ${kind}`, role: kind === "bad" ? "alert" : "status" },
+      el("p", { class: "lp-banner-text", text: when ? `${view.text} (${when})` : view.text }),
+      view.details.length ? el("details", { class: "lp-tech" }, el("summary", { text: "Technical details" }), el("ul", {}, view.details.map((d) => el("li", { text: d })))) : null,
+    );
   }
 
   /** The most telling reason (a code like SNAPSHOT_HALTED says less than the message beside it), in plain words. */
@@ -326,7 +374,7 @@
     const offerDone = !!(ui.check && ui.check.ok && ui.check.hash === s.configHash) || !!s.armed;
     const fundDone = !!a.vaultFunded;
     // stopped for safety: step 3 is not "done", it is the one that needs the person (a halted state, never a tick)
-    const halted = !!(s.live && s.halted);
+    const halted = !!s.halted;
     const liveDone = !!s.live && !halted;
     const steps = [
       ["1", "Offer", offerDone],
@@ -367,6 +415,20 @@
       tone = "warn";
       title = "Draining";
       line = `No new offers. It stops when the active swaps end (${etaText(s.drainEtaSeconds)}).`;
+    } else if (s.live && paused.includes("user")) {
+      tone = "warn";
+      title = "Paused";
+      line = `New offers held: ${paused.map((p) => PAUSE_TEXT[p] || p).join(", ")}. Active swaps go on.`;
+    } else if (s.live && lagWait(s)) {
+      // F5: a wait, not a halt: offers come back when a fresh block lands; only 30 minutes of unbroken lag stops the engine
+      tone = "warn";
+      title = "Waiting for the next NOID block";
+      const since = s.nodeLag && Number.isSafeInteger(s.nodeLag.since) ? s.nodeLag.since : null;
+      const mins = since !== null ? Math.max(1, Math.round((Date.now() / 1000 - since) / 60)) : null;
+      line =
+        `The newest NOID block your node knows is more than 5 minutes old${mins !== null ? ` (for ${mins} min now)` : ""}. ` +
+        "Blocks come about every 30 seconds, but gaps of several minutes happen. Offers come back by themselves when a fresh block lands; active swaps are still watched. " +
+        "If it lasts 30 minutes, the engine stops for safety and tells you.";
     } else if (s.live && paused.length) {
       tone = "warn";
       title = "Paused";
@@ -385,12 +447,15 @@
       line = "Checking the chain before offering.";
     }
     const ctl = [];
+    // one set of buttons per state: no Pause or Resume while stopped for safety, finishing after a restart or draining (nothing new is offered then)
     if (s.engineRunning || s.armed) {
       const userPaused = paused.includes("user");
-      ctl.push(
+      if (!s.halted && !s.recoveryOnly && !s.draining) ctl.push(
         userPaused
           ? el("button", { type: "button", class: "btn sm lp-cta", disabled: ui.busy || s.unsafeNotice ? true : null, onclick: () => act(() => api("POST", "/api/maker/resume", {}), "New offers resumed."), text: "Resume new offers" })
           : el("button", { type: "button", class: "btn sm lp-outline", disabled: ui.busy ? true : null, onclick: () => act(() => api("POST", "/api/maker/pause", {}), "New offers paused. Active swaps go on."), text: "Pause new offers" }),
+      );
+      ctl.push(
         el("button", {
           type: "button",
           class: "btn ghost sm lp-subtle",
@@ -439,13 +504,27 @@
     const out = [];
     // a notice that the engine has since overtaken (a halt cleared, then a new halt) is not shown beside it
     // the result of a click is news for a little while only (Sepolia soak: "Halt cleared." stayed beside a new halt): the status line says what holds now
-    if (ui.notice && ui.notice.kind !== "bad" && Number.isFinite(ui.notice.at) && Date.now() - ui.notice.at > NOTICE_MS) ui.notice = null;
-    if (ui.notice && !(ui.notice.text === "Halt cleared." && s.halted)) out.push(el("p", { class: `lp-banner ${ui.notice.kind}`, role: "status", text: ui.notice.text }));
+    if (ui.notice && Number.isFinite(ui.notice.at) && Date.now() - ui.notice.at > (ui.notice.kind === "bad" ? NOTICE_BAD_MS : NOTICE_MS)) ui.notice = null;
+    // a click's result is shown only while it is still true (never a green "Halt cleared." beside a new halt, nor "resumed" while still paused)
+    if (ui.notice && ui.notice.text && !(NOTICE_HOLDS[ui.notice.text] && !NOTICE_HOLDS[ui.notice.text](s))) out.push(el("p", { class: `lp-banner ${ui.notice.kind}`, role: "status", text: ui.notice.text }));
+    if (ui.notice && ui.notice.raw) out.push(messageBanner("bad", errorView(ui.notice.raw), null));
     if (s.unsafeNotice) out.push(el("p", { class: "lp-banner bad", text: "New swaps are paused in this version by a signed security notice. Active swaps go on." }));
-    if (s.lastError) out.push(el("p", { class: "lp-banner warn", text: s.lastError }));
+    if (s.lastError) {
+      const v = errorView(s.lastError);
+      // the status line already says it (a halt or the NOID-block wait for the same reason): no second banner
+      const said = (s.halted && plainReason(s.lastError) === bestReason(s.haltReasons)) || (lagWait(s) && LAG_RE.test(s.lastError));
+      if (!said) out.push(messageBanner("warn", v, Number.isSafeInteger(s.lastErrorAt) ? `at ${clockOf(Math.floor(s.lastErrorAt / 1000)).slice(0, 5)}` : null));
+    }
     if (s.editedWhileLive) out.push(el("p", { class: "lp-banner warn", text: "Your changes are not live yet: new offers are held until you check and confirm them. Active swaps keep the confirmed settings." }));
     return out;
   }
+
+  /** Which click results are still true for a status (the others are dropped). */
+  const NOTICE_HOLDS = {
+    "Halt cleared.": (s) => !s.halted,
+    "New offers resumed.": (s) => !(s.paused || []).includes("user"),
+    "New offers paused. Active swaps go on.": (s) => (s.paused || []).includes("user"),
+  };
 
   /** I4: what actually bounds a loss if malware runs as the same user on this computer. */
   const HARD_CAPS_TEXT =
@@ -841,8 +920,9 @@
     const add = (k, v) => {
       if (v !== null && v !== undefined && v !== "") rows.push(el("dt", { text: k }), el("dd", { text: String(v) }));
     };
-    if (s.halted) add("Halt reasons", (s.haltReasons || []).join("; "));
-    if (s.waiting) add("Waiting on", [s.waiting.code, ...(s.waiting.reasons || [])].join("; "));
+    if (s.halted) add("Halt reasons", errorView((s.haltReasons || []).join("; ")).details.join("; "));
+    if (s.waiting) add("Waiting on", errorView([s.waiting.code, ...(s.waiting.reasons || [])].join("; ")).details.join("; "));
+    if (s.nodeLag) add("NOID node behind since", `${clockOf(s.nodeLag.since)}${s.nodeLag.reason ? ` (${errorView(s.nodeLag.reason).details.join("; ")})` : ""}`);
     add("Prices", s.priceSource === "built-in" ? "built-in: SafeTrade NOID/USDT (via api.noidium.com) and Kraken" : s.priceSource);
     if (s.producerRestarts) add("Price engine restarts", `${s.producerRestarts}${s.producerLastExit ? ` (last: ${s.producerLastExit})` : ""}`);
     if (Number.isSafeInteger(s.openQuotes)) add("Open offers", s.openQuotes);
@@ -960,5 +1040,5 @@
 
   const getState = () => ({ open: ui.open });
 
-  window.NoidLiquidityPanel = { init, open, close, toggle, refresh, getState, _pctToBps: pctToBps, _etaText: etaText, _plainReason: plainReason };
+  window.NoidLiquidityPanel = { init, open, close, toggle, refresh, getState, _pctToBps: pctToBps, _etaText: etaText, _plainReason: plainReason, _errorView: errorView };
 })();
