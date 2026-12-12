@@ -79,8 +79,8 @@
     return t.replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/g, " ").replace(/\s+/g, " ").trim().slice(0, max || 240);
   }
 
-  /** Whole base units -> a decimal string with at most `maxFrac` fraction digits (exact, BigInt). */
-  function units(raw, decimals, maxFrac) {
+  /** Whole base units -> a decimal string with at most `maxFrac` fraction digits (exact, BigInt); `group`: 1,000 like the board's rows. */
+  function units(raw, decimals, maxFrac, group) {
     if (typeof raw !== "string" || !/^[0-9]{1,40}$/.test(raw) || !Number.isInteger(decimals)) return null;
     const v = BigInt(raw);
     const base = 10n ** BigInt(decimals);
@@ -88,7 +88,8 @@
     let frac = (v % base).toString().padStart(decimals, "0");
     const keep = Math.min(decimals, Number.isInteger(maxFrac) ? maxFrac : decimals);
     frac = frac.slice(0, keep).replace(/0+$/, "");
-    return frac ? `${whole}.${frac}` : `${whole}`;
+    const w = group === true ? whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",") : whole.toString();
+    return frac ? `${w}.${frac}` : w;
   }
 
   function networkWords(chain, network) {
@@ -128,8 +129,8 @@
     if (!t || !t.order) return null;
     const asset = plainText(t.order.asset, 8).toUpperCase();
     const dec = Number.isInteger(t.asset_decimals) ? t.asset_decimals : ownGet(DECIMALS, asset);
-    const pay = units(t.quote_units, dec, 8);
-    const get = units(t.fill_noid_micro, 6, 6);
+    const pay = units(t.quote_units, dec, 8, true);
+    const get = units(t.fill_noid_micro, 6, 6, true);
     const net = networkWords(t.order.chain, t.order.network);
     const erc20 = t.is_erc20 === true || asset !== "ETH";
     const price = row && typeof row.price_display === "string" && row.price_display ? plainText(row.price_display, 64) : null;
@@ -139,7 +140,7 @@
       ["Network", net],
     ];
     if (price) rows.push(["Price", price]);
-    if (r.range && r.range.min && r.range.max && r.range.min !== r.range.max) rows.push(["Amount you can take", `${units(r.range.min, 6, 6)} to ${units(r.range.max, 6, 6)} NOID`]);
+    if (r.range && r.range.min && r.range.max && r.range.min !== r.range.max) rows.push(["Amount you can take", `${units(r.range.min, 6, 6, true)} to ${units(r.range.max, 6, 6, true)} NOID`]);
     const feeCoin = "ETH";
     if (t.fees) rows.push(["Network fee settings", `at most ${plainText(t.fees.gas_price_gwei, 12)} gwei per gas${t.fees.priority_fee_gwei ? `, tip ${plainText(t.fees.priority_fee_gwei, 12)} gwei` : ""}, paid in ${feeCoin} from your swap key`]);
     else rows.push(["Network fee", `paid in ${feeCoin} from your swap key`]);

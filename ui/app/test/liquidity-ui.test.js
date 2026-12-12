@@ -388,7 +388,12 @@ test("program page: one consistent state at a time: halted shows Stopped for saf
   const buttons = () => root.all((n) => n.tag === "button").map((n) => textOf(n).trim());
   const heroTitle = () => textOf(root.all((n) => /\blp-hero-title\b/.test(n.className || ""))[0]).trim();
   const bannerTexts = () => root.all((n) => String(n.className || "").split(/\s+/).includes("lp-banner")).map((n) => textOf(n));
+  const step3 = () => {
+    const li = root.all((n) => n.tag === "li" && /\blp-stepper-i\b/.test(n.className || ""))[2];
+    return `${String(li.className).replace("lp-stepper-i", "").trim()}:${textOf(li).replace(/\s+/g, "")}`;
+  };
   assert.equal(heroTitle(), "Stopped for safety");
+  assert.equal(step3(), "halted:!Stopped");
   assert.ok(buttons().includes("Clear the halt…"));
   assert.equal(buttons().some((b) => /Pause new offers|Resume new offers/.test(b)), false, "no Pause or Resume while halted");
   assert.doesNotMatch(textOf(root), /swap-cli failed|1797041783/, "no raw CLI text or unix time outside the folded details");
@@ -407,6 +412,7 @@ test("program page: one consistent state at a time: halted shows Stopped for saf
   };
   await poll();
   assert.equal(heroTitle(), "Waiting for the next NOID block");
+  assert.equal(step3(), "held:…Waiting", "the stepper says the same as the hero: no green Live tick beside the wait");
   assert.match(textOf(root), /\(for 7 min now\)/);
   assert.match(textOf(root), /If it lasts 30 minutes, the engine stops for safety and tells you\./);
   assert.ok(buttons().includes("Pause new offers"));
@@ -415,6 +421,7 @@ test("program page: one consistent state at a time: halted shows Stopped for saf
   status = { ...base, quoting: true, lastError: "reservation reconcile failed: swap-cli failed: error: vault read refused at 1797042146", lastErrorAt: Date.now() };
   await poll();
   assert.equal(heroTitle(), "Live");
+  assert.equal(step3(), "done:✓Live");
   assert.deepEqual(bannerTexts().filter((t) => t !== "Halt cleared.").map((t) => t.split("Technical details")[0].replace(/\(at \d\d:\d\d\)/, "(at HH:MM)").trim()), ["The liquidity vault could not be read. (at HH:MM)"]);
   const tech = root.all((n) => n.tag === "details" && /\blp-tech\b/.test(n.className || ""));
   assert.equal(tech.length, 1, "the technical line is folded away");

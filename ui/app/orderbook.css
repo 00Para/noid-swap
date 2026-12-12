@@ -1039,7 +1039,7 @@
 .ob-take-fillrow label { color: var(--quiet); font-size: 12.5px; }
 .ob-take-fill { width: 12em; }
 .ob-take-order h4 { margin: 0 0 var(--s2); font-size: 13px; color: var(--text); }
-.ob-take-order ol { margin: 0; padding-left: 1.4em; display: grid; gap: var(--s1); color: var(--quiet); font-size: 12.5px; line-height: 1.5; }
+.ob-take-order ol { margin: 0; padding-left: 1.4em; list-style: decimal; display: grid; gap: var(--s1); color: var(--quiet); font-size: 12.5px; line-height: 1.5; }
 .ob-take-confirm { display: grid; grid-template-columns: auto 1fr; gap: var(--s2); align-items: start; padding: var(--s3); border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; cursor: pointer; }
 .ob-take-confirm input { margin-top: 3px; }
 .ob-take-wait { margin: 0; color: var(--quiet); }

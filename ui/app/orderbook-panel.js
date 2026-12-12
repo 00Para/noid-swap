@@ -1549,6 +1549,11 @@
         if (seq !== takeSeq || state.take !== t) return;
         t.busy = false;
         t.refusal = TV.refusal(e);
+        // the reviewed terms no longer hold (or the offer is gone): no second Take with them, only a new review
+        if (["TERMS_CHANGED", "OFFER_GONE", "OFFER_EXPIRING", "OFFER_CLOSED", "LIVE_TAKE_EXISTS"].includes(t.refusal.code)) {
+          t.stale = true;
+          t.confirmed = false;
+        }
         render();
       }
     }
@@ -1582,6 +1587,7 @@
     async function pollTake() {
       const t = state.take;
       if (!t || !t.view || !t.view.take_id) return;
+      const before = JSON.stringify([t.view, t.pollError || null]);
       try {
         const r = await apiRequest("/api/orderbook/v2/takes");
         const v = r && Array.isArray(r.takes) ? r.takes.find((x) => x && x.take_id === t.view.take_id) : null;
@@ -1592,7 +1598,8 @@
         if (state.take !== t) return;
         t.pollError = "The program did not answer; the take goes on in the program. Retrying…";
       }
-      render();
+      // redrawn only when the take changed (a redraw every poll would take the keyboard focus away)
+      if (JSON.stringify([t.view, t.pollError || null]) !== before) render();
     }
 
     async function cancelTake() {
@@ -3558,7 +3565,7 @@
           if (t.fillError) kids.push(el("p", { class: "ob-alert", role: "alert", text: t.fillError }));
         }
         kids.push(el("div", { class: "ob-take-order" }, el("h4", { text: "How it goes" }), el("ol", {}, m.order.map((x) => el("li", { text: x.replace(/^\d\.\s*/, "") })))));
-        const box = el("input", { id: "ob-take-confirm", type: "checkbox", disabled: t.busy ? true : null });
+        const box = el("input", { id: "ob-take-confirm", type: "checkbox", disabled: t.busy || t.stale ? true : null });
         box.checked = t.confirmed === true;
         box.addEventListener("change", () => {
           t.confirmed = box.checked === true;
@@ -3571,7 +3578,7 @@
         kids.push(el("p", { class: "ob-alert", role: "alert", text: t.refusal.text }));
       }
       const actions = [];
-      if (t.model && !t.loading) {
+      if (t.model && !t.loading && !t.stale) {
         actions.push(el("button", { id: "ob-take-go", type: "button", class: "btn primary sm", disabled: !(t.confirmed && !t.busy) ? true : null, onclick: () => confirmTake() }, t.busy ? "Sending the take…" : "Take the offer"));
       }
       if (t.refusal && !t.loading) actions.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => openTakeReview(t.row, t.fill), text: t.refusal.code === "TERMS_CHANGED" ? "Review again" : "Try again" }));

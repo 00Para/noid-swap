@@ -375,22 +375,27 @@
     const fundDone = !!a.vaultFunded;
     // stopped for safety: step 3 is not "done", it is the one that needs the person (a halted state, never a tick)
     const halted = !!s.halted;
-    const liveDone = !!s.live && !halted;
+    // live but not offering (draining, paused, waiting for a NOID block, starting): step 3 says so in the hero's own word, never a green tick beside it
+    const paused = s.paused || [];
+    const held = !halted && !!s.live && !s.recoveryOnly
+      ? s.draining ? "Draining" : paused.includes("user") ? "Paused" : lagWait(s) ? "Waiting" : paused.length ? "Paused" : s.waiting ? "Waiting" : !s.quoting ? "Starting" : null
+      : null;
+    const liveDone = !!s.live && !halted && !held;
     const steps = [
       ["1", "Offer", offerDone],
       ["2", "Fund", fundDone],
       ["3", "Live", liveDone],
     ];
-    const active = halted ? -1 : steps.findIndex(([, , d]) => !d);
+    const active = halted || held ? -1 : steps.findIndex(([, , d]) => !d);
     return el(
       "ol",
       { class: "lp-stepper", "aria-label": "Progress" },
       steps.map(([n, label, done], i) =>
         el(
           "li",
-          { class: `lp-stepper-i ${halted && i === 2 ? "halted" : done ? "done" : i === active ? "active" : "pending"}`, "aria-current": i === active || (halted && i === 2) ? "step" : null },
-          el("span", { class: "lp-stepper-n", "aria-hidden": "true", text: halted && i === 2 ? "!" : done ? "✓" : n }),
-          el("span", { text: halted && i === 2 ? "Stopped" : label }),
+          { class: `lp-stepper-i ${halted && i === 2 ? "halted" : held && i === 2 ? "held" : done ? "done" : i === active ? "active" : "pending"}`, "aria-current": i === active || ((halted || held) && i === 2) ? "step" : null },
+          el("span", { class: "lp-stepper-n", "aria-hidden": "true", text: halted && i === 2 ? "!" : held && i === 2 ? "…" : done ? "✓" : n }),
+          el("span", { text: halted && i === 2 ? "Stopped" : held && i === 2 ? held : label }),
         ),
       ),
     );

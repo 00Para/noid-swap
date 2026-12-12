@@ -182,6 +182,8 @@ test("the take as it runs: proof of work, the provider's answer, the set-up, you
   await W.run(1000);
   assert.equal(W.root.querySelector(".ob-take-countdown"), cd, "the same node: only its text changed");
   assert.equal(cd.textContent, "Time left to approve: 0:55");
+  await W.run(2000);
+  assert.equal(W.root.querySelector(".ob-take-countdown"), cd, "a poll with no change redraws nothing");
   assert.match(cd.className, /is-short/);
   // the deposit and the approval are in: the provider locks first
   W.R.takes = [takeView({ phase: "checked_sent", run_id: RUN, deposit_covered: true, approval_in_force: true })];
@@ -219,6 +221,8 @@ test("cancel while nothing is locked; refusals in plain words with a way on (the
   await W.settle();
   assert.match(squash(textOf(W.dialog())), /The offer changed since you reviewed it \(price, amount or time\)\. Review it again\./);
   assert.ok(W.btn("Review again"));
+  assert.equal(W.root.querySelector("#ob-take-go"), null, "no second Take with terms that no longer hold");
+  assert.equal(W.root.querySelector("#ob-take-confirm").checked, false);
   // a take that is sent and cancelled while nothing is locked
   W.R.takeAnswer = () => ({ status: 200, body: { ok: true, take: takeView({ phase: "sent" }) } });
   await W.btn("Review again").click();
@@ -256,4 +260,21 @@ test("a take in progress comes back after the board was closed: the strip shows 
   assert.match(squash(textOf(W.root.querySelector(".ob-take-state"))), /put the USDC and a little ETH for the fee on the swap's key and approve the lock\. Your USDC is locked only after/);
   assert.equal(squash(textOf(W.root.querySelector(".ob-take-countdown"))), "Time left to approve: 5:00");
   assert.ok(W.btn("Hide (the take goes on)"));
+});
+
+test("the review groups thousands like the board's rows (1,000 NOID, not 1000)", () => {
+  const TV = require("../lib/takeview");
+  const m = TV.reviewModel(
+    {
+      ok: true,
+      terms_hash: "c3".repeat(32),
+      range: { min: "100000000", max: "1250000000" },
+      terms: { order: { chain: "base", network: "mainnet", asset: "USDC" }, fill_noid_micro: "1250000000", quote_units: "1500000000", asset_decimals: 6, is_erc20: true, mainnet: true, fees: { gas_price_gwei: "2", priority_fee_gwei: "0.01" }, accept_valid_s: 600 },
+    },
+    { chain: "base", asset: "USDC", price_display: "0.12 USDC/NOID", pubkey: "3f".repeat(32) },
+  );
+  const text = JSON.stringify(m);
+  assert.match(text, /1,500 USDC/);
+  assert.match(text, /1,250 NOID/);
+  assert.match(text, /100 to 1,250 NOID/);
 });
