@@ -36,6 +36,7 @@ const { TOOL_KEYS, stepCodeHash } = require("./toolhash");
 const { ALL_SPENDS: SPEND_TABLE, factsReady, expectedAmount, typedMatches, sweepReady, revealMaybePending, ENDED_PHASES, LINE_MATCH_MISSING, TICK_FRESH_S } = require("./gate");
 const E = require("./enginetext");
 const FS = require("./firststeps");
+const takerOrigin = require("./board/taker-origin");
 const { producerScreen, SHARE_UNKNOWN_SENTENCE } = require("./producerscreen");
 const { lateK } = require("./launchfacts");
 const { readRestoredMarker, writeRestoredMarker } = require("./restore");
@@ -107,8 +108,11 @@ const requiredStatements = (role, wallet = false, board = false, program = false
   const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
   const isErc20 = rawAsset === "USDT" || rawAsset === "USDC";
   let list;
+  // a v2 take (opts.take): the program itself checked the joined bundle against the one the maker signed for the offer (lib/board/taker-v2-program.js
+  // recordProgramCheck): there is no person on the other side to compare digits with, so Bob is not asked to say he did
+  const aliceCheck = opts && opts.take === true ? [] : ["alice_check_matches"];
   if (role === "bob" && mainnet && program && wallet && !board && coinsIn) {
-    list = ["stay_on", "no_manual_steps", "alice_check_matches", "producer_share_ack"];
+    list = ["stay_on", "no_manual_steps", ...aliceCheck, "producer_share_ack"];
   } else if (role === "alice") {
     list = wallet
       ? board
@@ -116,7 +120,7 @@ const requiredStatements = (role, wallet = false, board = false, program = false
         : ["stay_on", "no_manual_steps", "bob_check_matches"]
       : ["stay_on", "no_manual_steps", "no_pending_funding", "bob_check_matches"];
   } else if (program && wallet && !board) {
-    list = ["stay_on", "no_manual_steps", "alice_check_matches"];
+    list = ["stay_on", "no_manual_steps", ...aliceCheck];
   } else {
     list = ["stay_on", "no_manual_steps"];
   }
@@ -243,6 +247,12 @@ class Autopilot {
   // ------------------------------------------------------------------ the approval file
   runDir() {
     return this.actions.runFolder();
+  }
+
+  /** A swap folder made by a v2 take (its origin file): the program checks the maker's bundle itself (see requiredStatements). */
+  takeRun() {
+    const dir = this.runDir();
+    return !!(dir && takerOrigin.readOrigin(dir));
   }
 
   /** `{exists, value, error}`: the approval file of a role as it is on disk now. */
@@ -894,7 +904,7 @@ class Autopilot {
     if (!typedMatches(spend, run.terms, typed)) this.refuse(role, 422, "typed", `The typed amount does not match (type ${exp.text}).`);
     const asset = this.assetOf(run);
     const profile = this.profileOf(run);
-    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset, remoteNoid: this.remoteNoidRun() });
+    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset, remoteNoid: this.remoteNoidRun(), take: this.takeRun() });
     const missing = reqStmts.filter((k) => statements[k] !== true);
     if (missing.length) {
       this.note(role, "refused: statements");
@@ -1436,7 +1446,7 @@ class Autopilot {
           needs_you: ap.exists || this.needs[role].length ? this.needViews(role, !!ap.in_force) : [],
           funding_statements_valid_until: role === "alice" && !wallet && this.fundingStatementsValid(nowMs) ? Math.floor((this.fundingStatements.at_ms + FUNDING_WINDOW_MS) / 1000) : null,
           expected_typed: exp ? exp.text : null,
-          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run), remoteNoid: this.remoteNoidRun() }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
+          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run), remoteNoid: this.remoteNoidRun(), take: this.takeRun() }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
           ...(role === "bob" && this.programMode() ? { late_claim: this.lateClaim() } : {}),
           ...(role === "bob" && this.mainnetSettings() !== null && run ? { producer_screen: (({ ok, why, share_text, known, level, warning }) => ({ ok, why: why || null, share_text: share_text || null, known: known === true, level: level || null, warning: warning || null }))(this.bobScreen(run, nowMs)) } : {}),
           // a restored copy whose own coins are already in: the page asks for no deposit (rehearsal F4); false for every swap that was not restored

@@ -9,6 +9,7 @@ const { makeEnv, until } = require("./program-harness");
 const { SwapSet } = require("../lib/swapset");
 const { readLineMatch, lineMatchFor, confirmLineMatch, MATCH_FILE, CHECK_FILE } = require("../lib/firststeps");
 const { evaluateSpend, SPENDS, LINE_MATCH_MISSING } = require("../lib/gate");
+const { requiredStatements } = require("../lib/autopilot");
 const runsettings = require("../lib/runsettings");
 const F = require("./actions-fixtures");
 const { WNA, WTX, statusText } = require("./wallet-harness");
@@ -321,3 +322,43 @@ test("confirmLineMatch writes once (wx): a second write for the same folder is a
     await env.cleanup();
   }
 });
+
+test("a v2 take's folder (taker-v2.json): no digits to compare: the confirm route refuses with why, the payload says the program checks it, Bob's statements drop Alice's line; the lock still waits for the program's record", async () => {
+  const env = makeEnv();
+  try {
+    const sw = prepared(env, "bob");
+    const origin = {
+      v: 1,
+      kind: "taker_v2",
+      take_id: "71".repeat(32),
+      order: { pubkey: "a1".repeat(32), d: "d1".repeat(16), id: "e1".repeat(32) },
+      sign: { order_d: "d1".repeat(16), swap: "5a".repeat(32), maker: "a1".repeat(32), taker: "7a".repeat(32), side: "sell-noid", chain: "eth", network: "sepolia", asset: "ETH", target: "0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", fill_noid_micro: "5000000", locked_quote_units: "1000000000000000" },
+    };
+    assert.equal(require("../lib/board/taker-origin").originProblem(origin), null);
+    fs.writeFileSync(path.join(sw.dir, "taker-v2.json"), `${JSON.stringify(origin)}\n`);
+    const { srv, api } = await env.start();
+    const swap = srv.swapSet.get(sw.id);
+    const r = await post(api, sw, { matches: true, hex: HEX });
+    assert.equal(r.status, 409);
+    assert.match(r.body.error, /offer you took: the program checks the maker's signed bundle by itself; there are no digits to compare/);
+    assert.equal(fs.existsSync(path.join(sw.dir, MATCH_FILE)), false);
+    assert.equal(notes(swap).length, 0);
+    const payload = (await api("GET", `/api/run?swap=${sw.id}`)).body.actions;
+    assert.equal(payload.by_program, true);
+    assert.equal(payload.line_match, null);
+    // the gate: the lock waits for the record (the program writes it when it signs checked); no statement about Alice's line is asked
+    const ctx = swap.runner.programGateCtx({ kind: "lock_eth", role: "bob" });
+    assert.equal(ctx.lineMatchRequired, true);
+    assert.equal(ctx.lineMatch, false);
+    assert.equal(ctx.aliceCheckRequired, false);
+    confirmLineMatch(sw.dir, "bob", HEX, Date.now());
+    assert.equal(swap.runner.programGateCtx({ kind: "lock_eth", role: "bob" }).lineMatch, true);
+    assert.equal(swap.autopilot.takeRun(), true);
+    assert.deepEqual(requiredStatements("bob", true, false, true, false, { take: true }), ["stay_on", "no_manual_steps"]);
+    assert.deepEqual(requiredStatements("bob", true, false, true, true, { take: true }), ["stay_on", "no_manual_steps", "producer_share_ack"], "mainnet: the producer warning stays");
+    assert.deepEqual(requiredStatements("bob", true, false, true, true), ["stay_on", "no_manual_steps", "alice_check_matches", "producer_share_ack"], "not a take: unchanged");
+  } finally {
+    await env.cleanup();
+  }
+});
+

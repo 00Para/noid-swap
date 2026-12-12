@@ -414,10 +414,12 @@ async function ownerApproves(W, runId) {
   await W.chain.fund(addr, "0xDE0B6B3A7640000"); // 1 ETH to the swap key (the owner's deposit)
   const bk = await W.api("POST", "/api/backup/save", { swap: runId });
   assert.ok(bk.status === 200 || bk.status === 409, `backup: ${JSON.stringify(bk.body)}`);
-  const cl = await drive(W, () => require("../lib/firststeps").readCheckLine(sw.dir), "the check line from the join", 60_000);
-  const cf = await W.api("POST", "/api/checkline/confirm", { swap: runId, hex: cl.hex, matches: true });
-  assert.equal(cf.status, 200, `check line: ${JSON.stringify(cf.body)}`);
-  const ap = await W.api("POST", "/api/autopilot", { swap: runId, role: "bob", on: true, typed: "0.0005 ETH", statements: ALL_STATEMENTS });
+  // no digits to compare on a take: the program recorded its own check of the maker's bundle at the join; the manual confirm is refused
+  const lm = await drive(W, () => require("../lib/firststeps").lineMatchFor(sw.dir, "bob"), "the program's own check of the maker's bundle", 60_000);
+  assert.ok(lm.hex);
+  const cf = await W.api("POST", "/api/checkline/confirm", { swap: runId, hex: lm.hex, matches: true });
+  assert.equal(cf.status, 409);
+  const ap = await W.api("POST", "/api/autopilot", { swap: runId, role: "bob", on: true, typed: "0.0005 ETH", statements: { ...ALL_STATEMENTS, alice_check_matches: false } }); // a take: no statement about Alice's line is asked
   assert.equal(ap.status, 200, `approval: ${JSON.stringify(ap.body)}`);
   return addr;
 }

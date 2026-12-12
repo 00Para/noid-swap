@@ -372,7 +372,7 @@
     for (const [id, s] of Object.entries(a.spends || {})) {
       spends[id] = s.relevant ? { e: s.eligible, r: (s.reasons || []).map((x) => x.code), d: s.dry ? [s.dry.hash, s.dry.ok, s.dry.all_ok, s.dry.at, (s.dry.rows || []).map((r) => r.ok)] : null, t: s.expected_typed, c: s.command, tx: s.replace_tx, n: (s.notices || []).map((x) => x.text), sn: s.statements_needed || null } : 0;
     }
-    return JSON.stringify([a.production && a.production.text, a.busy && a.busy.id, (a.jobs || []).map((j) => [j.job, j.state, j.ok, j.finished_at]), a.watch && [a.watch.started_here, a.watch.some_loop_running, a.watch.pid, a.watch.mode], a.first_steps, a.check_line, a.line_match, spends, a.funding, (a.audit && a.audit.tail ? a.audit.tail.map((r) => r.seq) : []), a.audit && a.audit.chain && a.audit.chain.ok, autopilotSignature(a), a.form && [a.form.env_local, a.form.run_number], a.lock && [a.lock.held, a.lock.folder_missing], a.join, walletSignature(a), ui.msg, ui.formMsg, !!H.state.token, ui.sending, ui.folded]);
+    return JSON.stringify([a.production && a.production.text, a.busy && a.busy.id, (a.jobs || []).map((j) => [j.job, j.state, j.ok, j.finished_at]), a.watch && [a.watch.started_here, a.watch.some_loop_running, a.watch.pid, a.watch.mode], a.first_steps, a.check_line, a.line_match, a.by_program, spends, a.funding, (a.audit && a.audit.tail ? a.audit.tail.map((r) => r.seq) : []), a.audit && a.audit.chain && a.audit.chain.ok, autopilotSignature(a), a.form && [a.form.env_local, a.form.run_number], a.lock && [a.lock.held, a.lock.folder_missing], a.join, walletSignature(a), ui.msg, ui.formMsg, !!H.state.token, ui.sending, ui.folded]);
   }
 
   /** What is drawn of the wallet part of a payload, without the ages, poll timestamps and clocks that change every poll. */
@@ -2933,6 +2933,7 @@
     const a = payload && payload.actions;
     const role = view && view.role;
     if (!a || (role !== "alice" && role !== "bob")) return null;
+    if (a.by_program === true) return programCheckBlock(a, opts);
     const other = "the other person";
     const cl = checkLineOf(a, role);
     const box = H.el("section", { class: "spend-box funding-guide check-line-box sc-part", "aria-label": "Your check line" }, partTitle(opts && opts.n, "Compare the check lines", H.chip("quiet", `with ${other}`)));
@@ -2979,6 +2980,28 @@
     box.appendChild(H.el("div", { class: "row" }, go));
     if (ui.cl.error) box.appendChild(H.el("p", { class: "attn", role: "alert", text: ui.cl.error }));
     if (!H.state.token) box.appendChild(keyNote());
+    return box;
+  }
+
+  /**
+   * A swap from an offer the person took (v2): there is no person on the other side to read digits to. The program checked that the contract Bob
+   * joined is the one the liquidity provider signed for that offer (the same bundle digest) and recorded it when it confirmed the contract. The
+   * person's own confirmation before money moves stays the autopilot's approval below.
+   */
+  function programCheckBlock(a, opts) {
+    const box = H.el("section", { class: "spend-box funding-guide check-line-box sc-part", "aria-label": "Contract check" }, partTitle(opts && opts.n, "Contract check", H.chip("quiet", "done by the program")));
+    box.appendChild(
+      H.el("p", {
+        class: "plain",
+        text: "This swap comes from an offer you took. Your program checks that the contract you joined is exactly the one the liquidity provider signed for that offer (the same bundle digest), so there are no digits to compare with anyone.",
+      }),
+    );
+    const lm = a.line_match;
+    if (lm && typeof lm.hex === "string") {
+      box.appendChild(H.chip("ok", `Checked at ${typeof lm.at === "number" ? hhmm(lm.at) : "--:--"}: it is the contract of the offer you took.`));
+    } else {
+      box.appendChild(H.el("p", { class: "plain", text: "Checking: the program records this as soon as your own check of the contract gives the same digest as the one the liquidity provider sent. Nothing can be locked before that." }));
+    }
     return box;
   }
 

@@ -144,7 +144,7 @@ function world() {
 
 /** The program's own steps, faked: they count their calls; `gate[name]` (a promise) holds a step at its risky point. */
 function fakeProgram(o = {}) {
-  const P = { runs: new Map(), created: 0, joins: 0, joined: new Map(), bundles: new Map(), settings: new Map(), outcomes: new Map(), revoked: [], signed: [], gate: {}, args: [] };
+  const P = { recorded: [], early: [], runs: new Map(), created: 0, joins: 0, joined: new Map(), bundles: new Map(), settings: new Map(), outcomes: new Map(), revoked: [], signed: [], gate: {}, args: [] };
   P.ready = { depositCovered: false, approvalInForce: false, nothingFunded: true };
   const hold = async (name) => {
     if (P.gate[name]) await P.gate[name];
@@ -197,6 +197,12 @@ function fakeProgram(o = {}) {
       P.joined.set(runId, d); // swap-cli new-bob has made the swap file
       if (!o.joinLate) await hold("join"); // ... and the answer is lost on a crash here
       return { exit_code: 0, digest: d };
+    },
+    recordCheck: async (runId, digest) => {
+      // only after the hand-over matched Bob's join digest with the maker's bundle message
+      if (digest !== P.joined.get(runId)) P.early.push([runId, digest]); // never before Bob's join printed that very digest
+      P.recorded.push([runId, digest]);
+      return true;
     },
     readiness: async () => ({ ...P.ready }),
     outcome: async (runId) => P.outcomes.get(runId) || null,
@@ -316,6 +322,8 @@ test("TM1: a whole take on Ethereum mainnet: take -> accept -> signed addresses 
 
   await waitPhase(m, id, "funding");
   assert.deepEqual(M.received.slice(0, 2), ["take", "bob_addresses"]);
+  await until(() => P.recorded.length === 1, WAIT, "the program's own record of the bundle check, after the digests matched");
+  assert.deepEqual(P.early, [], "recorded only after the join digest matched the maker's");
   assert.equal(P.created, 1);
   assert.equal(P.joins, 1);
   const rec = recOf(m, id);
@@ -497,9 +505,40 @@ test("TM7: restart in the join after swap-cli made the swap but before its answe
   const m2 = await W.manager(P);
   await waitPhase(m2, id, "funding");
   assert.equal(P.joins, 1, "one join (the folder's own join was found)");
+  await until(() => P.recorded.length >= 1, WAIT, "the check recorded after the restart too");
+  assert.deepEqual(P.early, [], "never recorded while the join was still running (the bundle was in, its digest not yet matched)");
   P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
   await waitPhase(m2, id, "checked_sent");
   await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+});
+
+test("TM7c: the program's own record of the bundle check waits for the join's digest to match the maker's: nothing while the join runs, once after", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram({ joinLate: true });
+  const release = P.gateUntil("join");
+  const m = await W.manager(P);
+  await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await until(() => P.joins === 1, WAIT, "join running");
+  for (let i = 0; i < 5; i++) {
+    m.step();
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.equal(recOf(m, id).hv2.phase, "joining");
+  assert.deepEqual(P.recorded, [], "the maker's bundle is in, but no digest matched yet");
+  release();
+  await waitPhase(m, id, "funding");
+  await until(() => P.recorded.length === 1, WAIT, "recorded after the match");
+  assert.deepEqual(P.early, []);
+  for (let i = 0; i < 3; i++) {
+    await new Promise((res) => setTimeout(res, 20));
+    m.step();
+  }
+  await new Promise((res) => setTimeout(res, 50));
+  assert.equal(P.recorded.length, 1, "once");
 });
 
 test("TM8: restart while signing \"checked\": it is signed again from the saved state and sent once", { timeout: 60_000 }, async (t) => {

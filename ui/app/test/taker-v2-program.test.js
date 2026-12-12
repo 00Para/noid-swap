@@ -10,6 +10,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const firststeps = require("../lib/firststeps");
 const { createTakerV2Program, digestOf } = require("../lib/board/taker-v2-program");
 
 const RUN = "ab".repeat(16);
@@ -118,6 +119,28 @@ test("TS-PC3: a signature is given out only when the folder's text is the hand-o
   await assert.rejects(cb.signMessage(RUN, "other", text), { code: "BAD_PURPOSE" });
   take.answers["taker-sign-addresses"] = { code: 1, stdout: "" };
   await assert.rejects(cb.signMessage(RUN, "addresses", text), { code: "SIGN_FAILED" });
+});
+
+test("TS-PC3b: recordCheck records the program's own check (line match + an audit line naming the digest) only when the check line is the first 16 digits of the matched digest; once", async (t) => {
+  const { cb, take } = setup(t);
+  const audit = [];
+  take.audit = { append: (l) => audit.push(l) };
+  const DIG = "b4271c7f3ea51fe7" + "0c".repeat(24);
+  writeSwap(take);
+  fs.writeFileSync(path.join(take.dir, "join-new-bob.out"), `bundle check: ${DIG.slice(0, 16)} ok\nbundle digest: ${DIG}\n`);
+  // a digest whose first 16 digits are not the join's check line: no record
+  assert.equal(await cb.recordCheck(RUN, "9".repeat(64)), false);
+  assert.equal(await cb.recordCheck(RUN, "not hex"), false);
+  assert.equal(firststeps.readLineMatch(take.dir), null);
+  assert.equal(audit.length, 0);
+  // the join's own line for this digest: recorded once
+  assert.equal(await cb.recordCheck(RUN, DIG), true);
+  assert.equal(await cb.recordCheck(RUN, DIG), true);
+  assert.deepEqual(firststeps.lineMatchFor(take.dir, "bob"), { hex: DIG.slice(0, 16), at: 1_800_000_000 });
+  assert.equal(audit.length, 1, "one audit line");
+  assert.equal(audit[0].action, "check-line");
+  assert.match(audit[0].result, /checked by the program/);
+  assert.equal(audit[0].detail, `${DIG.slice(0, 16)}; bundle digest ${DIG}`);
 });
 
 test("TS-PC4: nothing_funded is true only on a clean reading; outcome maps Bob's ended phases and ends a take that never joined only when nothing was funded", async (t) => {

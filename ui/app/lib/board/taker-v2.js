@@ -69,8 +69,10 @@ const DEFAULTS = Object.freeze({
   minSendLeftS: 60, // an offer that ends sooner than this is not taken (checked again just before the take is sent)
   wrapPowBits: 0, // the engine's own default for incoming wraps (maker-executor minWrapPowBits)
 });
-const CALLBACKS = Object.freeze(["prepareRun", "readRun", "walletSetup", "signMessage", "readTip", "joinedDigest", "writeBundle", "join", "readiness", "outcome", "revokeUnstarted"]);
+const CALLBACKS = Object.freeze(["prepareRun", "readRun", "walletSetup", "signMessage", "readTip", "joinedDigest", "writeBundle", "join", "recordCheck", "readiness", "outcome", "revokeUnstarted"]);
 const MAX_SEEN_WRAPS = 1024;
+/** The hand-over phases reached only after Bob's join digest equalled the maker's bundle message digest. */
+const CHECK_RECORD_PHASES = new Set(["await_ready", "bob_signing_checked", "checked_sent", "watching"]);
 const MAX_INBOX = 32;
 const MAX_RELAYS = 8;
 const RUN_ID_RE = /^[0-9a-f]{32}$/;
@@ -246,6 +248,23 @@ class TakerV2Manager {
         if (tries >= this.o.outboxMaxTries) continue;
         if (at - (e.lastTry.get(m.seq) || 0) >= this.o.outboxRetryS) this._publish(e, m.seq);
       }
+      // the program's own record of the bundle check: only once the hand-over matched Bob's join digest with the maker's (await_ready and on)
+      if (!e.checkRecorded && !hv.s.stopped && CHECK_RECORD_PHASES.has(hv.s.phase) && hv.s.bundle && e.rec.run_id !== null) {
+        const digest = hv.s.bundle.digest;
+        const runId = e.rec.run_id;
+        if (!e.inflight.has("record_check")) {
+          e.inflight.add("record_check");
+          Promise.resolve()
+            .then(() => this.cb.recordCheck(runId, digest))
+            .then(
+              (done) => {
+                if (done === true) e.checkRecorded = true;
+              },
+              () => {},
+            )
+            .then(() => e.inflight.delete("record_check"));
+        }
+      }
       if (!hv.s.stopped && hv.s.phase === "await_ready" && at - e.lastReady >= this.o.readyPollS) {
         e.lastReady = at;
         this._helper(e, "readiness", () => this.cb.readiness(e.rec.run_id), (h, r) => this._readinessFacts(h, r));
@@ -299,6 +318,7 @@ class TakerV2Manager {
       advancing: false,
       stopHandled: false,
       cancelRequested: false,
+      checkRecorded: false,
       closed: false,
       error: null,
     };

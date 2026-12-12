@@ -20,6 +20,7 @@ const TT = require("../taker-terms");
 const invitation = require("../invitation");
 const { parseWalletStatus } = require("../walletrun");
 const takerOrigin = require("./taker-origin");
+const firststeps = require("../firststeps");
 
 const RUN_ID_RE = /^[0-9a-f]{32}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -185,6 +186,29 @@ function createTakerV2Program(o = {}) {
     return sig;
   }
 
+  /**
+   * A v2 take has no person on the other side to read digits to. The manager calls this once the hand-over has matched the digest Bob's own join
+   * printed (the join checked the bundle against his own terms) with the digest in the maker's bundle message (sealed to this take's key and
+   * checked against the offer he took). That match is the check the check line stands for, so the program records it itself: line-match.json for
+   * the current check line, which must be the first 16 digits of that digest, and an audit line naming the digest. The person's own confirmation
+   * before money moves (the approval, the typed amount) is unchanged. Without a record the approval and the lock wait (both require it).
+   * @returns {Promise<boolean>} whether the record is there now
+   */
+  async function recordCheck(runId, digest) {
+    const swap = own(runId);
+    if (typeof digest !== "string" || !HEX64_RE.test(digest)) return false;
+    firststeps.writeCheckLine(swap.dir, "bob", nowMs());
+    const cl = firststeps.readCheckLine(swap.dir);
+    if (!cl || cl.hex !== digest.slice(0, 16)) return false;
+    if (firststeps.lineMatchFor(swap.dir, "bob")) return true;
+    if (swap.audit && typeof swap.audit.append === "function") {
+      swap.audit.append({ action: "check-line", role: "bob", phase: "note", result: "checked by the program: Bob's join and the maker's bundle message give the same digest", detail: `${cl.hex}; bundle digest ${digest}` });
+    }
+    if (firststeps.readLineMatch(swap.dir)) fs.unlinkSync(path.join(swap.dir, firststeps.MATCH_FILE)); // a record of another line counts as none
+    firststeps.confirmLineMatch(swap.dir, "bob", cl.hex, nowMs());
+    return true;
+  }
+
   async function readTip() {
     const tip = await o.readTip();
     if (!Number.isSafeInteger(tip) || tip < 0) fail("NO_TIP", "the Parano1d tip is not known");
@@ -346,6 +370,7 @@ function createTakerV2Program(o = {}) {
     joinedDigest,
     writeBundle,
     join,
+    recordCheck,
     readiness,
     outcome,
     revokeUnstarted,

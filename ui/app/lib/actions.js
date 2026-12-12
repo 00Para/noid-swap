@@ -34,6 +34,7 @@ const { productionReason, programNetworkReason } = require("./production");
 const { boardRun: boardRunOf } = require("./board/runmode");
 const { STEP_OF, TERMINAL_ONLY } = require("./stepexec");
 const firststeps = require("./firststeps");
+const takerOrigin = require("./board/taker-origin");
 const { readBobKeyAddress } = require("./invitation");
 const { decimalToInt, isMainnetProfile } = require("./swapform");
 const { feeBoundsFor } = require("./runsettings");
@@ -620,8 +621,10 @@ class ActionRunner {
     }
     return {
       lineMatchRequired: true,
+      // a v2 take: the record is the program's own check of the maker's signed bundle (taker-v2-program recordProgramCheck), and no statement about
+      // Alice's line is asked (there is no person to compare digits with)
       lineMatch: !!firststeps.lineMatchFor(dir, spend.role),
-      aliceCheckRequired: spend.kind === "lock_eth",
+      aliceCheckRequired: spend.kind === "lock_eth" && !(dir && takerOrigin.readOrigin(dir)),
       backupRequired,
       hasBackup,
       restored,
@@ -1226,7 +1229,9 @@ class ActionRunner {
     const cl = firststeps.readCheckLine(dir);
     const role = this.curRole();
     const lm = cl && (role === "alice" || role === "bob") ? firststeps.lineMatchFor(dir, role) : null;
-    return { check_line: cl ? { hex: cl.hex, from: cl.from } : null, line_match: lm };
+    // a v2 take: no digits to compare with a person; the page says the program checked the bundle the maker signed (by_program)
+    const take = !!(dir && takerOrigin.readOrigin(dir));
+    return { check_line: cl ? { hex: cl.hex, from: cl.from } : null, line_match: lm, by_program: take };
   }
 
   /**
@@ -1240,6 +1245,7 @@ class ActionRunner {
     this.assertNotProduction("check-line");
     if (this.boardRun().on) throw Object.assign(new Error("A board run compares the full digest by itself."), { status: 409 });
     const dir = this.runFolder();
+    if (dir && takerOrigin.readOrigin(dir)) throw Object.assign(new Error("This swap came from an offer you took: the program checks the maker's signed bundle by itself; there are no digits to compare."), { status: 409 });
     const role = this.curRole();
     const cl = firststeps.readCheckLine(dir);
     if (!cl || (role !== "alice" && role !== "bob")) throw Object.assign(new Error("There is no check line yet."), { status: 409 });
