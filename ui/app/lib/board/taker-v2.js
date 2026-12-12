@@ -63,6 +63,10 @@ const RUN_ID_RE = /^[0-9a-f]{32}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const WSS_RE = /^wss:\/\/[A-Za-z0-9.-]{1,200}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~\/-]{0,40})?$/;
 const OUTCOMES = new Set(HV2.DONE_PHASES);
+const MAX_RETRY_INBOX = 8;
+const RUN_READ_TRIES = 3;
+/** One join per run folder in this process, across manager restarts (a vault lock and unlock): a second caller waits for the first. */
+const JOINS = new Map();
 
 /** The record's phase for a live hand-over phase (the protocol's own phases stay in the snapshot). */
 const LIVE_PHASE = Object.freeze({
@@ -209,7 +213,19 @@ class TakerV2Manager {
         continue;
       }
       const hv = e.hv;
-      if (!hv.s.stopped && !hv.s.finished) this._enqueue(e, () => this._apply(e, (h) => h.tick(this.now())));
+      if (e.retryInbox.length) {
+        const msgs = e.retryInbox.splice(0);
+        this._enqueue(e, () => {
+          for (const m of msgs) this._receive(e, m);
+        });
+      }
+      if (hv.s.stopped || hv.s.finished) {
+        if (!e.ending) this._enqueue(e, () => this._afterEnd(e));
+      } else this._enqueue(e, () => this._apply(e, (h) => h.tick(this.now())));
+      if (e.redoLocal) {
+        e.redoLocal = false;
+        this._enqueue(e, () => this._actions(e, e.hv.pendingLocalActions()));
+      }
       for (const m of e.rec.outbox) {
         if (m.sent_at !== null) continue;
         const tries = e.tries.get(m.seq) || m.tries;
@@ -254,6 +270,11 @@ class TakerV2Manager {
       sub: null,
       seen: new Set(),
       inbox: 0,
+      retryInbox: [],
+      redoLocal: false,
+      published: new Set(), // seqs a relay took (before the record says so)
+      ending: false,
+      flushed: false,
       queue: Promise.resolve(),
       inflight: new Set(),
       publishing: new Set(),
@@ -338,7 +359,7 @@ class TakerV2Manager {
     e.error = null;
     for (const it of items) this._publish(e, it.seq);
     if (out) this._actions(e, out.actions);
-    if (e.hv && (e.hv.s.stopped || e.hv.s.finished)) this._enqueue(e, () => this._afterEnd(e));
+    if (e.hv && (e.hv.s.stopped || e.hv.s.finished) && !e.ending) this._enqueue(e, () => this._afterEnd(e));
     this._changed(e);
     return true;
   }
@@ -413,9 +434,10 @@ class TakerV2Manager {
       this._save(e, { run_id: r.run_id, relays: this.relays });
     }
     if (e.cancelRequested) return this._endUnsent(e, "cancelled_here");
-    // 2. its run.json is the terms
-    if (!(await this._runMatches(e))) return this._endUnsent(e, "run_mismatch");
-    if (e.closed) return undefined;
+    // 2. its run.json is the terms (a read that fails is tried again later; a run.json that differs ends the take)
+    const run = await this._runMatches(e);
+    if (e.closed || run === "error") return undefined;
+    if (run !== "match") return this._endUnsent(e, "run_mismatch");
     // 3. time left on the offer
     if (Number(e.rec.terms.order.expiration) - this.now() < this.o.minSendLeftS) return this._endUnsent(e, "offer_expiring");
     // 4. the proof of work (the first nonce from 0: a restart finds the same one)
@@ -441,13 +463,20 @@ class TakerV2Manager {
     return undefined;
   }
 
+  /** "match", "mismatch", or "error" (run.json could not be read, after a few tries). */
   async _runMatches(e) {
-    try {
-      const settings = await this.cb.readRun(e.rec.run_id);
-      return TT.runMatchesTerms(e.rec.terms, settings).ok === true;
-    } catch {
-      return false;
+    for (let i = 0; i < RUN_READ_TRIES; i++) {
+      if (e.closed) return "error";
+      let settings;
+      try {
+        settings = await this.cb.readRun(e.rec.run_id);
+      } catch {
+        await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+        continue;
+      }
+      return TT.runMatchesTerms(e.rec.terms, settings).ok === true ? "match" : "mismatch";
     }
+    return "error";
   }
 
   _powInput(rec) {
@@ -490,6 +519,7 @@ class TakerV2Manager {
       } catch {
         /* the swap screen still shows the folder */
       }
+      if (e.closed || e.rec.end !== null) return;
     }
     e.rec = this.store.end(e.id, reason);
     this._changed(e);
@@ -540,16 +570,35 @@ class TakerV2Manager {
   }
 
   /** The join, at most once per folder: a join already made there is reported, never made again. */
+  /** Returns null when this manager was stopped meanwhile (its result is never used). */
   async _join(e) {
     const runId = e.rec.run_id;
-    const done = await this.cb.joinedDigest(runId);
-    if (typeof done === "string" && HEX64_RE.test(done)) return { exit_code: 0, digest: done };
-    if (!(await this._runMatches(e))) return { failed: true };
-    const bundle = e.hv && e.hv.s.bundle ? e.hv.s.bundle.text : null;
-    if (typeof bundle !== "string") return { failed: true };
-    await this.cb.writeBundle(runId, bundle);
-    const r = await this.cb.join(runId);
-    return r && Number.isInteger(r.exit_code) ? { exit_code: r.exit_code, ...(typeof r.digest === "string" ? { digest: r.digest } : {}) } : { failed: true };
+    for (;;) {
+      const running = JOINS.get(runId);
+      if (running) await Promise.race([running.catch(() => {}), new Promise((r) => setTimeout(r, 500))]); // a stuck join elsewhere: its folder says when it is made
+      if (e.closed) return null;
+      const done = await this.cb.joinedDigest(runId);
+      if (e.closed) return null;
+      if (typeof done === "string" && HEX64_RE.test(done)) return { exit_code: 0, digest: done };
+      if (JOINS.has(runId)) continue;
+      const run = await this._runMatches(e);
+      if (e.closed) return null;
+      if (run !== "match") return { failed: true };
+      const bundle = e.hv && e.hv.s.bundle ? e.hv.s.bundle.text : null;
+      if (typeof bundle !== "string") return { failed: true };
+      await this.cb.writeBundle(runId, bundle);
+      if (e.closed) return null;
+      if (JOINS.has(runId)) continue;
+      const p = Promise.resolve().then(() => this.cb.join(runId));
+      JOINS.set(runId, p);
+      let r;
+      try {
+        r = await p;
+      } finally {
+        if (JOINS.get(runId) === p) JOINS.delete(runId);
+      }
+      return r && Number.isInteger(r.exit_code) ? { exit_code: r.exit_code, ...(typeof r.digest === "string" ? { digest: r.digest } : {}) } : { failed: true };
+    }
   }
 
   /** Runs a callback once at a time per name; its result is fed to the hand-over in the take's queue. A thrown callback is a failed step. */
@@ -566,7 +615,8 @@ class TakerV2Manager {
         this._enqueue(e, () => {
           e.inflight.delete(name);
           if (!e.hv || e.rec.end !== null) return;
-          this._apply(e, (hv) => apply(hv, res.ok ? res.r : null));
+          // a result whose save failed is lost: the step is run again on the next step() (each one is safe to repeat)
+          if (!this._apply(e, (hv) => apply(hv, res.ok ? res.r : null)) && e.error !== "MACHINE_ERROR") e.redoLocal = true;
         }),
       );
   }
@@ -604,6 +654,7 @@ class TakerV2Manager {
       e.publishing.delete(seq);
     }
     if (!res || !(res.accepted > 0)) return false;
+    e.published.add(seq);
     await this._enqueue(e, () => {
       if (e.rec.end !== null) return;
       const i = e.rec.outbox.findIndex((m) => m.seq === seq);
@@ -629,11 +680,17 @@ class TakerV2Manager {
       e.inbox++;
       this._enqueue(e, () => {
         e.inbox--;
-        this._apply(e, (hv) => hv.receive({ from: u.author, content: u.content, at: this.now() }));
+        this._receive(e, { from: u.author, content: u.content });
       });
     } catch {
       /* never throw out of the relay listener */
     }
+  }
+
+  /** Feeds one maker message; when its save fails it is kept and fed again on the next step (the relays will not send it again). */
+  _receive(e, m) {
+    if (this._apply(e, (hv) => hv.receive({ from: m.from, content: m.content, at: this.now() }))) return;
+    if (e.error !== "MACHINE_ERROR" && e.retryInbox.length < MAX_RETRY_INBOX) e.retryInbox.push(m);
   }
 
   // ------------------------------------------------------------------ the end of the hand-over
@@ -665,16 +722,30 @@ class TakerV2Manager {
 
   /** After a stop or a finish: the cancel goes out, unstarted spends are revoked, and the record ends unless money may be in the swap. */
   async _afterEnd(e) {
-    if (e.rec.end !== null || !e.hv) return;
+    if (e.rec.end !== null || !e.hv || e.ending) return;
+    e.ending = true;
+    try {
+      await this._afterEndSteps(e);
+    } finally {
+      e.ending = false;
+    }
+  }
+
+  async _afterEndSteps(e) {
     const hv = e.hv;
-    if (hv.s.stopped && !e.stopHandled) {
+    if (!e.flushed) {
+      // the cancel or done message: a few tries before the record ends (an ended record keeps no retries)
       for (let i = 0; i < this.o.stopPublishTries; i++) {
-        const unsent = e.rec.outbox.filter((m) => m.sent_at === null);
+        for (let w = 0; e.publishing.size > 0 && w < 100; w++) await new Promise((r) => setTimeout(r, 50)); // a publish under way finishes first
+        if (e.closed || e.rec.end !== null) return;
+        const unsent = e.rec.outbox.filter((m) => m.sent_at === null && !e.published.has(m.seq));
         if (unsent.length === 0) break;
         for (const m of unsent) {
           try {
             const r = await this.pool.publish(m.wrap);
+            if (e.closed || e.rec.end !== null) return;
             if (r && r.accepted > 0) {
+              e.published.add(m.seq);
               const outbox = e.rec.outbox.map((x) => (x.seq === m.seq ? { ...x, tries: x.tries + 1, sent_at: this.now() } : x));
               this._save(e, { outbox });
             }
@@ -683,11 +754,15 @@ class TakerV2Manager {
           }
         }
       }
+      e.flushed = true;
+    }
+    if (hv.s.stopped && !e.stopHandled) {
       try {
         await this.cb.revokeUnstarted(e.rec.run_id, { reason: stopCode(hv.s.stopped.reason), nothingFunded: hv.s.stopped.nothingFunded });
       } catch {
         /* the swap screen still offers the sweep */
       }
+      if (e.closed || e.rec.end !== null) return;
       e.stopHandled = true;
     }
     if (hv.s.stopped && hv.s.stopped.nothingFunded === true) {

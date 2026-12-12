@@ -99,6 +99,15 @@ function world() {
     const p = pool();
     await p.ready(2);
     const store = W.store();
+    const save = store.save.bind(store);
+    store.failOnce = null; // (next) => boolean: that save throws once, as a full disk would
+    store.save = (next) => {
+      if (store.failOnce && store.failOnce(next)) {
+        store.failOnce = null;
+        throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+      }
+      return save(next);
+    };
     const wrapped = {
       subscribe: (...a) => p.subscribe(...a),
       on: (...a) => p.on(...a),
@@ -176,8 +185,9 @@ function fakeProgram(o = {}) {
     join: async (runId) => {
       P.joins++;
       const d = sha256(P.bundles.get(runId));
+      if (o.joinLate) await hold("join"); // still running when the program restarts in the same process
       P.joined.set(runId, d); // swap-cli new-bob has made the swap file
-      await hold("join"); // ... and the answer is lost on a crash here
+      if (!o.joinLate) await hold("join"); // ... and the answer is lost on a crash here
       return { exit_code: 0, digest: d };
     },
     readiness: async () => ({ ...P.ready }),
@@ -185,6 +195,16 @@ function fakeProgram(o = {}) {
     revokeUnstarted: async (runId, info) => {
       P.revoked.push([runId, info]);
     },
+  };
+  P.gateUntil = (name) => {
+    let release;
+    P.gate[name] = new Promise((r) => {
+      release = r;
+    });
+    return () => {
+      delete P.gate[name];
+      release();
+    };
   };
   return P;
 }
@@ -271,11 +291,12 @@ test("TM1: a whole take on Ethereum mainnet: take -> accept -> signed addresses 
   const { ev, terms, hash } = bind(W);
   const P = fakeProgram();
   const order = [];
+  const unsaved = [];
   const spy = (wrap, store) => {
-    // persist, then send: the wrap being published is already in the saved record
+    // persist, then send: the wrap being published is already in the saved record (recorded, not thrown: publish errors are retried)
     const live = store.list().find((v) => v.end === null) || store.list()[0];
     const rec = store.get(live.take_id);
-    assert.ok(rec.outbox.some((m) => m.wrap.id === wrap.id), "published only after it was saved");
+    if (!rec.outbox.some((m) => m.wrap.id === wrap.id)) unsaved.push(wrap.id);
     order.push(wrap.id);
   };
   const m = await W.manager(P, { spy });
@@ -315,6 +336,8 @@ test("TM1: a whole take on Ethereum mainnet: take -> accept -> signed addresses 
   SECRET_SCAN(m.list(), rec);
   SECRET_SCAN(P.args, rec);
   assert.equal(new Set(order).size, order.length, "no wrap was published twice in a clean run");
+  assert.deepEqual(unsaved, [], "every wrap was saved before it was published");
+  assert.ok(order.length >= 4, "take, addresses, checked, done");
 });
 
 test("TM2: a declined take ends with its reason, revokes the unfunded folder and frees the offer", { timeout: 60_000 }, async (t) => {
@@ -651,4 +674,90 @@ test("TM14: the manager needs a store, a pool and every program callback", () =>
     assert.throws(() => new TV.TakerV2Manager({ store, pool, callbacks: cb }), (e) => e.code === "NO_CALLBACK", k);
   }
   assert.throws(() => new TV.TakerV2Manager({ store, pool, callbacks: P.callbacks, limits: { nope: 1 } }), (e) => e.code === "BAD_LIMIT");
+});
+
+test("TM15: the vault locks and unlocks in one process while the join is running: the new manager waits for it, never joins again", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram({ joinLate: true });
+  const release = P.gateUntil("join");
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await until(() => P.joins === 1, WAIT, "join running");
+  m1.stop(); // the vault locks: the old manager's join keeps running in this process
+  const m2 = await W.manager(P); // ... and unlocks
+  await new Promise((res) => setTimeout(res, 100));
+  assert.equal(P.joins, 1, "the new manager waits for the running join");
+  release();
+  await waitPhase(m2, id, "funding");
+  assert.equal(P.joins, 1, "one join");
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await waitPhase(m2, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+});
+
+test("TM16: cancel while Bob funds: the maker is told, nothing was funded, the unstarted spends are revoked, the record ends", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m, id, "funding");
+  const c = await m.cancel(id);
+  assert.equal(c.ok, true);
+  const v = await waitPhase(m, id, "ended");
+  assert.equal(v.end.reason, "cancelled_here");
+  await until(() => M.received.includes("cancel"), WAIT, "maker told");
+  assert.equal(M.hv.stopped !== null, true, "the maker's side stopped");
+  assert.deepEqual(P.revoked.map((x) => x[1].nothingFunded), [true]);
+  assert.equal(m.storeRef.canTake(makerPub, terms.order.d).ok, true);
+});
+
+test("TM17: a save that fails once (a full disk) is rolled back and the take goes on: a maker message and a local step's result are fed again", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  let hits = 0;
+  const failAt = (phase) => (next) => next.hv2 && next.hv2.phase === phase && ++hits > 0;
+  m.storeRef.failOnce = failAt("bob_setup"); // the save of the maker's accept
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await until(() => {
+    m.step();
+    return hits === 1 && m.storeRef.failOnce === null;
+  }, WAIT, "the accept's save failed");
+  m.storeRef.failOnce = failAt("bob_signing_addresses"); // the save of the wallet step's result
+  await waitPhase(m, id, "funding");
+  assert.equal(hits, 2, "both saves failed once");
+  assert.equal(M.received.filter((x) => x === "bob_addresses").length, 1);
+  assert.equal(P.joins, 1);
+  assert.equal(M.takeWraps.size, 1);
+});
+
+test("TM18: a run.json that cannot be read for a while is tried again, never taken for a mismatch", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const readRun = P.callbacks.readRun;
+  let fails = 4; // more than one round of tries
+  P.callbacks.readRun = async (runId) => {
+    if (fails-- > 0) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    return readRun(runId);
+  };
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  await waitPhase(m, r.take.take_id, "funding");
+  assert.ok(fails < 0);
+  assert.equal(M.takeWraps.size, 1);
 });
