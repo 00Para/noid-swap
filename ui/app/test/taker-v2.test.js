@@ -379,16 +379,25 @@ test("TM4: mining yields to the event loop (the program never freezes while the 
   const W = world();
   t.after(W.cleanup);
   const { ev, terms, hash } = bind(W);
-  const m = await W.manager(fakeProgram());
+  const CHUNK = 16;
+  const m = await W.manager(fakeProgram(), { limits: { powChunk: CHUNK } });
   await testMaker(W, terms);
-  let ticks = 0;
-  const iv = setInterval(() => ticks++, 1);
-  const r = m.take(ev, INPUT, { termsHash: hash });
-  await waitPhase(m, r.take.take_id, "mining", false);
-  const t0 = ticks;
-  await waitPhase(m, r.take.take_id, ["sent", "handing_over", "funding"], false);
-  clearInterval(iv);
-  assert.ok(ticks - t0 >= 5, `timers ran while mining (${ticks - t0})`);
+  // every slice of the search ends in a turn of the event loop: count the turns given while mining (other code may add some, never fewer)
+  let yields = 0;
+  const realSetImmediate = global.setImmediate;
+  global.setImmediate = (fn, ...a) => {
+    yields++;
+    return realSetImmediate(fn, ...a);
+  };
+  try {
+    const r = m.take(ev, INPUT, { termsHash: hash });
+    await waitPhase(m, r.take.take_id, ["sent", "handing_over", "funding"], false);
+    const nonce = Number(recOf(m, r.take.take_id).pow_nonce);
+    assert.ok(Number.isSafeInteger(nonce), "a decimal nonce");
+    assert.ok(yields >= Math.floor(nonce / CHUNK), `one turn per slice of ${CHUNK} tries: nonce ${nonce}, turns ${yields}`);
+  } finally {
+    global.setImmediate = realSetImmediate;
+  }
 });
 
 test("TM5: restart after the folder was made but before its run id was saved: the same folder is found, never a second one", { timeout: 60_000 }, async (t) => {
