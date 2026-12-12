@@ -1,0 +1,654 @@
+"use strict";
+// TakerV2Manager (lib/board/taker-v2.js): the program's side of a v2 take, run against a real RelayPool on the in-process fake relays (wss:// URLs), the
+// real sealed take store, and a test maker built on the real HandoverV2 maker machine (it verifies Bob's real EIP-191 signatures and the take's real
+// 18-bit proof of work). The program's own steps (run folder, wallet, join, readiness, outcome) are fakes that count their calls.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const N = require("../lib/board/note");
+const ob = require("../lib/orderbook");
+const HV2 = require("../lib/board/handover-v2");
+const TT = require("../lib/taker-terms");
+const S = require("../lib/board/taker-v2-store");
+const TV = require("../lib/board/taker-v2");
+const PS = require("../lib/programsettings");
+const rs = require("../lib/runsettings");
+const sealed = require("../../../desktop/lib/sealed");
+const { RelayPool } = require("../lib/board/relay");
+const { SwapSet } = require("../lib/swapset");
+const { keccak256 } = require("../lib/keccak");
+const { toChecksum } = require("../lib/walletrun");
+const { secp256k1 } = require("../vendor");
+const { FakeNetwork, until } = require("./board-fake-relay");
+const { noidAddress, ALICE_NOID, BOB_NOID } = require("./steps-fixtures/settings");
+
+const NOW = 1_800_000_000;
+const TIP = 280_000;
+const URLS = ["wss://relay-one.example.com", "wss://relay-two.example.org"];
+const MAKER_ETH = toChecksum("0x" + "11".repeat(20));
+const ALICE_SWAP_ETH = toChecksum("0x" + "33".repeat(20));
+const ALICE_SWAP_NOID = noidAddress(0xd4);
+const BOB_PAYOUT = toChecksum("0x" + "2a".repeat(20));
+const RUN_KEY = crypto.randomBytes(32);
+const formSet = Object.create(SwapSet.prototype);
+const sha256 = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
+const LIMITS = { readyPollS: 0, outcomePollS: 0, outboxRetryS: 1 };
+const WAIT = 20_000;
+
+// ---------------------------------------------------------------- keys and signatures
+
+function ethKey(label) {
+  const priv = crypto.createHash("sha256").update(`taker-v2-test:${label}`).digest();
+  const pub = secp256k1.getPublicKey(priv, false).slice(1);
+  return { priv, address: toChecksum("0x" + keccak256(pub).subarray(12).toString("hex")) };
+}
+function signEip191(text, priv) {
+  const msg = Buffer.from(text, "utf8");
+  const digest = keccak256(Buffer.concat([Buffer.from(`\x19Ethereum Signed Message:\n${msg.length}`, "ascii"), msg]));
+  const sig = secp256k1.sign(digest, priv, { lowS: true });
+  return "0x" + sig.r.toString(16).padStart(64, "0") + sig.s.toString(16).padStart(64, "0") + (27 + sig.recovery).toString(16);
+}
+const BOB_KEY = ethKey("bob-swap");
+
+// ---------------------------------------------------------------- the offer
+
+const makerSk = N.generateSecretKey();
+const makerPub = N.getPublicKey(makerSk);
+const events = new Map();
+function offer(d = "a1".repeat(16), o = {}) {
+  const k = d + JSON.stringify(o);
+  if (!events.has(k)) {
+    events.set(
+      k,
+      ob.buildOrderEvent({ secret: o.secret || makerSk, d, side: "sell-noid", chain: "eth", network: "mainnet", asset: "ETH", contract_version: 1, noid_micro: "10000000", quote_units: "5000000000000000", maker_noid: ALICE_NOID, maker_quote_addr: MAKER_ETH, now: NOW, expirySeconds: 3600, powBits: 18 }),
+    );
+  }
+  return events.get(k);
+}
+const INPUT = { bob_noid: BOB_NOID, eth_payout: BOB_PAYOUT };
+
+// ---------------------------------------------------------------- the world
+
+function world() {
+  const net = new FakeNetwork();
+  for (const u of URLS) net.add(u);
+  const clock = { t: NOW + 5 };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "no1d-taker-v2-"));
+  const pools = [];
+  const managers = [];
+  const pool = () => {
+    const p = new RelayPool({ urls: URLS, WebSocket: net.WebSocket, fetchInfo: null });
+    p.on("error", () => {});
+    p.start();
+    pools.push(p);
+    return p;
+  };
+  const sealer = {
+    seal: (plain, fileName) => Buffer.from(sealed.sealToText({ key: RUN_KEY, label: "board", runId: "0".repeat(32), fileName, plain }), "utf8"),
+    open: (blob, fileName) => sealed.open({ key: RUN_KEY, label: "board", runId: "0".repeat(32), fileName, envelope: blob }),
+  };
+  const W = { net, clock, dir, pools, managers, pool, sealer };
+  W.store = () => new S.TakerV2Store({ dir, sealer, now: () => clock.t });
+  /** A manager on its own pool and a fresh store read from disk (a restart of the program). `spy` sees every publish with the store's record at that moment. */
+  W.manager = async (program, { spy = null, limits = LIMITS, ownMakerKeys } = {}) => {
+    const p = pool();
+    await p.ready(2);
+    const store = W.store();
+    const wrapped = {
+      subscribe: (...a) => p.subscribe(...a),
+      on: (...a) => p.on(...a),
+      off: (...a) => p.off(...a),
+      publish: (ev, ...a) => {
+        if (spy) spy(ev, store);
+        return p.publish(ev, ...a);
+      },
+    };
+    const views = [];
+    const m = new TV.TakerV2Manager({
+      store,
+      pool: wrapped,
+      callbacks: { ...program.callbacks, onChange: (v) => views.push(v) },
+      now: () => clock.t,
+      relays: URLS,
+      limits,
+      ...(ownMakerKeys ? { ownMakerKeys } : {}),
+    });
+    m.views = views;
+    m.storeRef = store;
+    m.start();
+    managers.push(m);
+    return m;
+  };
+  W.cleanup = () => {
+    for (const m of managers) m.stop();
+    for (const p of pools) p.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  return W;
+}
+
+/** The program's own steps, faked: they count their calls; `gate[name]` (a promise) holds a step at its risky point. */
+function fakeProgram(o = {}) {
+  const P = { runs: new Map(), created: 0, joins: 0, joined: new Map(), bundles: new Map(), settings: new Map(), outcomes: new Map(), revoked: [], signed: [], gate: {}, args: [] };
+  P.ready = { depositCovered: false, approvalInForce: false, nothingFunded: true };
+  const hold = async (name) => {
+    if (P.gate[name]) await P.gate[name];
+  };
+  P.callbacks = {
+    prepareRun: async (a) => {
+      P.args.push(a);
+      if (!P.runs.has(a.take_id)) {
+        P.created++;
+        const runId = sha256("run:" + a.take_id).slice(0, 32);
+        P.runs.set(a.take_id, runId);
+        const v = formSet.validateForm(TT.formOf(a.terms), PS.defaults());
+        assert.equal(v.ok, true, JSON.stringify(v.errors));
+        P.settings.set(runId, { ...rs.newSettings(v.runFields), ...(o.runPatch || {}) });
+      }
+      await hold("prepareRun"); // the folder exists; the answer is lost on a crash here
+      return { run_id: P.runs.get(a.take_id) };
+    },
+    readRun: async (runId) => {
+      P.args.push(runId);
+      return P.settings.get(runId);
+    },
+    walletSetup: async (runId) => {
+      P.args.push(runId);
+      return { bob_counter_addr: BOB_KEY.address };
+    },
+    signMessage: async (runId, purpose, text) => {
+      P.args.push(runId, purpose, text);
+      P.signed.push(purpose);
+      await hold("sign_" + purpose);
+      return signEip191(text, BOB_KEY.priv);
+    },
+    readTip: async () => TIP,
+    joinedDigest: async (runId) => P.joined.get(runId) || null,
+    writeBundle: async (runId, text) => {
+      P.args.push(runId, text);
+      P.bundles.set(runId, text);
+    },
+    join: async (runId) => {
+      P.joins++;
+      const d = sha256(P.bundles.get(runId));
+      P.joined.set(runId, d); // swap-cli new-bob has made the swap file
+      await hold("join"); // ... and the answer is lost on a crash here
+      return { exit_code: 0, digest: d };
+    },
+    readiness: async () => ({ ...P.ready }),
+    outcome: async (runId) => P.outcomes.get(runId) || null,
+    revokeUnstarted: async (runId, info) => {
+      P.revoked.push([runId, info]);
+    },
+  };
+  return P;
+}
+
+/** The engine's side, on the real HandoverV2 maker machine over its own pool. `paused` queues incoming wraps. */
+async function testMaker(W, terms, o = {}) {
+  const p = W.pool();
+  await p.ready(2);
+  const M = { received: [], sent: [], takeWraps: new Set(), queue: [], paused: false, seen: new Set() };
+  M.hv = new HV2.HandoverV2({ maker: true, order: TT.handoverOrderOf(terms), ourKey: makerPub, own: { noidPayout: ALICE_NOID, counterPayout: MAKER_ETH }, allowProduction: true });
+  M.hv.start(W.clock.t);
+  if (o.closed) M.hv.offerClosed();
+  M.apply = async (out) => {
+    for (const s of out.send) {
+      const { wrap } = HV2.wrapMessageV2(s.content, makerSk, s.to, { now: W.clock.t });
+      M.sent.push(s.type);
+      await p.publish(wrap);
+    }
+    for (const a of out.actions) {
+      if (a.action === "wallet_setup" && a.args.role === "alice") {
+        setImmediate(() => M.apply(M.hv.helperResult("wallet_setup_alice", { alice_noid: ALICE_SWAP_NOID, alice_counter_addr: ALICE_SWAP_ETH }, W.clock.t)));
+      }
+      if (a.action === "prepare_alice") {
+        const g = a.args;
+        const bundle = {
+          hashlock: sha256("hashlock:" + g.swap_id),
+          params: { h_create: TIP + 10, alice_noid: g.alice_noid, bob_noid: g.bob_noid, amount_micronoid: g.fill_noid_micro, eth: { chain_id: 1, alice_receiver: g.alice_counter_addr, bob_sender: g.bob_counter_addr, contract: M.hv.spec.pinnedContract, amount_wei: g.locked_quote_units } },
+        };
+        const text = JSON.stringify(bundle);
+        M.bundleText = text;
+        setImmediate(() => M.apply(M.hv.helperResult("prepare_alice", { bundle_text: text, digest: sha256(text) }, W.clock.t)));
+      }
+    }
+  };
+  M.handle = (ev) => {
+    const u = HV2.unwrapMessageV2(ev, makerSk);
+    if (!u.ok) return;
+    M.received.push(u.msg.type);
+    if (u.msg.type === "take") M.takeWraps.add(ev.id);
+    return M.apply(M.hv.receive({ from: u.author, content: u.content, at: W.clock.t }));
+  };
+  p.on("event", (ev) => {
+    if (!ev || ev.kind !== N.KINDS.WRAP || M.seen.has(ev.id)) return;
+    M.seen.add(ev.id);
+    if (M.paused) M.queue.push(ev);
+    else M.handle(ev);
+  });
+  p.subscribe([{ kinds: [N.KINDS.WRAP], "#p": [makerPub], since: 0 }]);
+  M.resume = () => {
+    M.paused = false;
+    for (const ev of M.queue.splice(0)) M.handle(ev);
+  };
+  return M;
+}
+
+function bind(W, d) {
+  const ev = offer(d);
+  const r = TT.bindTakerTerms(ev, INPUT, { now: W.clock.t });
+  assert.equal(r.ok, true, r.why);
+  return { ev, terms: r.terms, hash: r.hash };
+}
+const recOf = (m, id) => m.storeRef.get(id);
+const waitPhase = (m, id, phase, step = true) =>
+  until(
+    () => {
+      if (step) m.step();
+      const v = m.status(id);
+      return v && (Array.isArray(phase) ? phase.includes(v.phase) : v.phase === phase) ? v : null;
+    },
+    WAIT,
+    `phase ${phase}`,
+  );
+const SECRET_SCAN = (obj, rec) => {
+  const s = JSON.stringify(obj);
+  assert.equal(s.includes(rec.taker_sk), false, "the take's messaging key never leaves");
+  assert.equal(/"taker_sk"|"wrap"|"sig":/.test(s), false);
+};
+
+// ---------------------------------------------------------------- tests
+
+test("TM1: a whole take on Ethereum mainnet: take -> accept -> signed addresses -> bundle -> one join -> funded check -> checked -> funded -> settled -> done", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const order = [];
+  const spy = (wrap, store) => {
+    // persist, then send: the wrap being published is already in the saved record
+    const live = store.list().find((v) => v.end === null) || store.list()[0];
+    const rec = store.get(live.take_id);
+    assert.ok(rec.outbox.some((m) => m.wrap.id === wrap.id), "published only after it was saved");
+    order.push(wrap.id);
+  };
+  const m = await W.manager(P, { spy });
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  assert.equal(r.ok, true, r.why);
+  const id = r.take.take_id;
+  SECRET_SCAN(r, recOf(m, id));
+
+  await waitPhase(m, id, "funding");
+  assert.deepEqual(M.received.slice(0, 2), ["take", "bob_addresses"]);
+  assert.equal(P.created, 1);
+  assert.equal(P.joins, 1);
+  const rec = recOf(m, id);
+  assert.equal(P.bundles.get(rec.run_id), M.bundleText, "the maker's bundle was written to the run folder");
+  assert.ok(HV2.verifyTakePow({ ...m._powInput(rec), pow_nonce: rec.pow_nonce }, HV2.MIN_TAKE_POW_BITS).ok, "the stored proof of work holds");
+
+  // the deposit arrives and the approval is armed: Bob signs "checked"
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await waitPhase(m, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked (real signature)");
+  assert.deepEqual(P.signed, ["addresses", "checked"]);
+
+  // the maker funds; the swap screen settles; the hand-over closes with "done"
+  await M.apply(M.hv.fact("funding_sent", { txid: "ab".repeat(32) }, W.clock.t));
+  await waitPhase(m, id, "settling");
+  P.outcomes.set(rec.run_id, "settled");
+  const done = await waitPhase(m, id, "done");
+  assert.deepEqual(done.end && done.end.reason, "settled");
+  await until(() => M.received.includes("done"), WAIT, "maker got done");
+  assert.equal(M.takeWraps.size, 1, "one take");
+  assert.equal(P.revoked.length, 0, "nothing revoked on a settled swap");
+
+  const phases = [...new Set(m.views.map((v) => v.phase))];
+  assert.deepEqual(phases, ["preparing", "mining", "sent", "handing_over", "funding", "checked_sent", "settling", "done"]);
+  for (const v of m.views) SECRET_SCAN(v, rec);
+  SECRET_SCAN(m.list(), rec);
+  SECRET_SCAN(P.args, rec);
+  assert.equal(new Set(order).size, order.length, "no wrap was published twice in a clean run");
+});
+
+test("TM2: a declined take ends with its reason, revokes the unfunded folder and frees the offer", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  await testMaker(W, terms, { closed: true });
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const v = await waitPhase(m, r.take.take_id, "ended");
+  assert.equal(v.end.reason, "declined_closed");
+  assert.equal(v.stop_code, "declined_closed");
+  assert.equal(P.revoked.length, 1);
+  assert.equal(P.revoked[0][1].nothingFunded, true);
+  assert.equal(m.storeRef.canTake(makerPub, terms.order.d).ok, true, "the offer is free again");
+});
+
+test("TM3: cancel while mining: nothing reaches the relays, the record ends cancelled_here, the folder is revoked", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P, { limits: { ...LIMITS, powChunk: 16 } });
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  await waitPhase(m, r.take.take_id, "mining", false);
+  const c = await m.cancel(r.take.take_id);
+  assert.equal(c.ok, true);
+  const v = await waitPhase(m, r.take.take_id, "ended");
+  assert.equal(v.end.reason, "cancelled_here");
+  assert.equal(recOf(m, r.take.take_id).outbox.length, 0);
+  await new Promise((res) => setTimeout(res, 100));
+  assert.equal(M.received.length, 0, "the maker never saw a take");
+  assert.equal(P.revoked.length, 1);
+});
+
+test("TM4: mining yields to the event loop (the program never freezes while the take's proof of work is found)", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const m = await W.manager(fakeProgram());
+  await testMaker(W, terms);
+  let ticks = 0;
+  const iv = setInterval(() => ticks++, 1);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  await waitPhase(m, r.take.take_id, "mining", false);
+  const t0 = ticks;
+  await waitPhase(m, r.take.take_id, ["sent", "handing_over", "funding"], false);
+  clearInterval(iv);
+  assert.ok(ticks - t0 >= 5, `timers ran while mining (${ticks - t0})`);
+});
+
+test("TM5: restart after the folder was made but before its run id was saved: the same folder is found, never a second one", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  P.gate.prepareRun = new Promise(() => {});
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await until(() => P.created === 1, WAIT, "folder made");
+  assert.equal(recOf(m1, id).run_id, null);
+  m1.stop(); // crash
+
+  delete P.gate.prepareRun;
+  const m2 = await W.manager(P);
+  await waitPhase(m2, id, "funding");
+  assert.equal(P.created, 1, "one folder");
+  assert.equal(M.takeWraps.size, 1, "one take");
+});
+
+test("TM6: restart after the take was sent and before the maker answered: no second take, the same swap and proof of work, the hand-over goes on", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  M.paused = true;
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m1, id, "sent");
+  await until(() => M.queue.length >= 1, WAIT, "take on the relays");
+  const before = recOf(m1, id);
+  m1.stop(); // crash
+
+  const m2 = await W.manager(P);
+  const after = recOf(m2, id);
+  assert.equal(after.pow_nonce, before.pow_nonce);
+  assert.equal(after.swap_id, before.swap_id);
+  assert.deepEqual(after.outbox.map((x) => x.wrap.id), before.outbox.map((x) => x.wrap.id), "the saved wrap, not a new one");
+  M.resume();
+  await waitPhase(m2, id, "funding");
+  assert.equal(M.takeWraps.size, 1, "the maker saw one take");
+  assert.equal(M.received.filter((x) => x === "take").length, 1);
+});
+
+test("TM6b: restart while no relay had taken the saved take: the restart itself publishes that very wrap, once", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  for (const u of URLS) W.net.relays.get(u).refuse = "blocked: rate-limited";
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m1, id, "sent", false);
+  await new Promise((res) => setTimeout(res, 100));
+  const saved = recOf(m1, id).outbox[0];
+  assert.equal(saved.sent_at, null, "no relay took it");
+  assert.equal(M.received.length, 0);
+  m1.stop(); // crash
+
+  for (const u of URLS) W.net.relays.get(u).refuse = null;
+  const m2 = await W.manager(P); // no step(): only the restart publishes
+  await until(() => M.takeWraps.size === 1, WAIT, "the take reached the maker");
+  assert.deepEqual([...M.takeWraps], [saved.wrap.id], "the saved wrap, same id");
+  await until(() => recOf(m2, id).outbox[0].sent_at !== null, WAIT, "marked sent");
+});
+
+test("TM7: restart in the join after swap-cli made the swap but before its answer: the join is never run twice", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  P.gate.join = new Promise(() => {});
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await until(() => P.joins === 1, WAIT, "join running");
+  assert.equal(recOf(m1, id).hv2.phase, "joining");
+  m1.stop(); // crash
+
+  delete P.gate.join;
+  const m2 = await W.manager(P);
+  await waitPhase(m2, id, "funding");
+  assert.equal(P.joins, 1, "one join (the folder's own join was found)");
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await waitPhase(m2, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+});
+
+test("TM8: restart while signing \"checked\": it is signed again from the saved state and sent once", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  P.gate.sign_checked = new Promise(() => {});
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m1, id, "funding");
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await until(() => {
+    m1.step();
+    return P.signed.includes("checked");
+  }, WAIT, "signing checked");
+  assert.equal(recOf(m1, id).hv2.phase, "bob_signing_checked");
+  m1.stop(); // crash
+
+  delete P.gate.sign_checked;
+  const m2 = await W.manager(P);
+  await waitPhase(m2, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+  await new Promise((res) => setTimeout(res, 100));
+  assert.equal(M.received.filter((x) => x === "checked").length, 1, "one checked");
+
+  // and a restart after "checked" sends nothing again and keeps the take live until the swap's outcome
+  m2.stop();
+  const m3 = await W.manager(P);
+  const v = m3.status(id);
+  assert.equal(v.end, null);
+  assert.equal(v.checked, true);
+  await new Promise((res) => setTimeout(res, 100));
+  assert.equal(M.received.filter((x) => x === "checked").length, 1);
+  P.outcomes.set(recOf(m3, id).run_id, "settled");
+  const done = await waitPhase(m3, id, "done");
+  assert.equal(done.end.reason, "settled");
+});
+
+test("TM8b: restart while signing the addresses: signed again from the saved state, the maker sees one set of addresses", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  P.gate.sign_addresses = new Promise(() => {});
+  const m1 = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m1.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await until(() => P.signed.includes("addresses"), WAIT, "signing the addresses");
+  assert.equal(recOf(m1, id).hv2.phase, "bob_signing_addresses");
+  m1.stop(); // crash
+
+  delete P.gate.sign_addresses;
+  const m2 = await W.manager(P);
+  await waitPhase(m2, id, "funding");
+  assert.equal(M.received.filter((x) => x === "bob_addresses").length, 1);
+  assert.equal(P.joins, 1);
+});
+
+test("TM9: stray wraps (a stranger, another swap id, a replay) never touch the record", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  M.paused = true;
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m, id, "sent");
+  await new Promise((res) => setTimeout(res, 50));
+  const rec = recOf(m, id);
+  const rev = rec.rev;
+  const relay = W.net.relays.get(URLS[0]);
+  const msg = (o) => HV2.serializeMessageV2({ swap: rec.swap_id, taker: rec.taker_pub, seq: 2, type: "decline", body: { reason: "busy" }, ...o });
+  const stranger = N.generateSecretKey();
+  relay.inject(HV2.wrapMessageV2(msg(), stranger, rec.taker_pub, { now: W.clock.t }).wrap); // not the maker
+  relay.inject(HV2.wrapMessageV2(msg({ swap: "ee".repeat(32) }), makerSk, rec.taker_pub, { now: W.clock.t }).wrap); // another swap
+  relay.inject({ ...rec.outbox[0].wrap }); // our own take, addressed to the maker
+  await new Promise((res) => setTimeout(res, 150));
+  m.step();
+  await new Promise((res) => setTimeout(res, 50));
+  assert.equal(recOf(m, id).rev, rev, "no save");
+  assert.equal(m.status(id).phase, "sent");
+});
+
+test("TM10: the commitment window runs out while Bob funds: the take stops (timeout), the maker is told, nothing was funded, the record ends", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  const f = await waitPhase(m, id, "funding");
+  assert.equal(f.valid_until_ts, W.clock.t + terms.accept_valid_s);
+  W.clock.t = f.valid_until_ts + 1;
+  const v = await waitPhase(m, id, "ended");
+  assert.equal(v.end.reason, "timeout");
+  await until(() => M.received.includes("cancel"), WAIT, "maker told");
+  assert.equal(P.revoked.length, 1);
+  assert.equal(P.revoked[0][1].nothingFunded, true);
+});
+
+test("TM11: a run.json that differs from the terms is never taken; a changed review, a second live take and one's own offer are refused", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const bad = fakeProgram({ runPatch: { eth_payout: toChecksum("0x" + "44".repeat(20)) } });
+  const m = await W.manager(bad);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const v = await waitPhase(m, r.take.take_id, "ended");
+  assert.equal(v.end.reason, "run_mismatch");
+  assert.equal(M.received.length, 0);
+
+  assert.equal(m.take(ev, INPUT, { termsHash: "00".repeat(32) }).code, "TERMS_CHANGED");
+  assert.equal(m.take(ev, { ...INPUT, eth_payout: toChecksum("0x" + "55".repeat(20)) }, { termsHash: hash }).code, "TERMS_CHANGED");
+  const P = fakeProgram();
+  P.gate.prepareRun = new Promise(() => {});
+  const m2 = await W.manager(P);
+  assert.equal(m2.take(ev, INPUT, { termsHash: hash }).ok, true);
+  assert.equal(m2.take(ev, INPUT, { termsHash: hash }).code, "LIVE_TAKE_EXISTS");
+  const m3 = await W.manager(fakeProgram(), { ownMakerKeys: () => [makerPub] });
+  assert.equal(m3.take(ev, INPUT, { termsHash: hash }).code, "OWN_OFFER");
+});
+
+test("TM12: a stop after \"checked\" keeps the take live (money may be in the swap) until the swap's outcome", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m, id, "funding");
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await waitPhase(m, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+  await M.apply(M.hv.cancel("other", W.clock.t)); // the maker walks away after checked
+  await until(() => {
+    m.step();
+    return m.status(id).stop_code === "maker_cancelled";
+  }, WAIT, "stopped");
+  const v = await waitPhase(m, id, "settling");
+  assert.equal(v.end, null, "not ended: the offer stays locked");
+  assert.notEqual(v.nothing_funded, true);
+  assert.equal(m.storeRef.canTake(makerPub, terms.order.d).code, "LIVE_TAKE_EXISTS");
+  assert.equal(P.revoked.length, 1, "unstarted spends revoked");
+  P.outcomes.set(recOf(m, id).run_id, "refunded");
+  const done = await waitPhase(m, id, "done");
+  assert.equal(done.end.reason, "refunded");
+});
+
+test("TM13: stopCode maps every hand-over stop to a fixed code", () => {
+  const cases = {
+    "the maker declined (busy)": "declined_busy",
+    "the maker declined (stale_price)": "declined_stale_price",
+    "the other side cancelled (timeout)": "maker_cancelled",
+    "cancelled here (user)": "cancelled_here",
+    "commitment window expired (valid_until_ts)": "timeout",
+    "time limit in taking": "timeout",
+    "join refused": "join_refused",
+    "join digest differs from bundle message digest": "join_refused",
+    "helper failed: wallet_setup_bob": "local_step_failed",
+    "h_create 5 is outside the accepted range around tip 9": "bundle_refused",
+    "ETH bundle eth.contract missing or does not match pinned HTLC contract": "bundle_refused",
+    "maker locked_quote_units disagrees with requested pro-rata quote": "bad_accept",
+    "accept maker_noid does not match order maker_noid": "bad_accept",
+    "anything else": "stopped",
+  };
+  for (const [reason, code] of Object.entries(cases)) assert.equal(TV.stopCode(reason), code, reason);
+});
+
+test("TM14: the manager needs a store, a pool and every program callback", () => {
+  const P = fakeProgram();
+  const pool = { subscribe() {}, publish() {}, on() {} };
+  const store = { create() {}, save() {}, list: () => [] };
+  assert.throws(() => new TV.TakerV2Manager({ pool, callbacks: P.callbacks }), (e) => e.code === "NO_STORE");
+  assert.throws(() => new TV.TakerV2Manager({ store, callbacks: P.callbacks }), (e) => e.code === "NO_POOL");
+  for (const k of Object.keys(P.callbacks)) {
+    const cb = { ...P.callbacks };
+    delete cb[k];
+    assert.throws(() => new TV.TakerV2Manager({ store, pool, callbacks: cb }), (e) => e.code === "NO_CALLBACK", k);
+  }
+  assert.throws(() => new TV.TakerV2Manager({ store, pool, callbacks: P.callbacks, limits: { nope: 1 } }), (e) => e.code === "BAD_LIMIT");
+});

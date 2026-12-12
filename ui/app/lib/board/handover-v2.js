@@ -2890,17 +2890,57 @@ class HandoverV2 {
 
     s.bob = { noid: this.cfg.own.bobNoid, counterAddr, btcPubkey: bobBtcPubkey };
     this.go("bob_signing_addresses", at);
-    this.act(out, "sign_message", {
-      purpose: "addresses",
-      chain: order.chain,
-      text: signingTextV2("addresses", {
+    this.act(out, "sign_message", this._bobSignArgs("addresses"));
+    return out;
+  }
+
+  /** The sign_message arguments of Bob's two signatures ("addresses", "checked"), from the state alone. */
+  _bobSignArgs(purpose) {
+    const s = this.s;
+    const extra =
+      purpose === "addresses"
+        ? { bob_noid: s.bob.noid, bob_counter_addr: s.bob.counterAddr }
+        : { bob_counter_addr: s.bob.counterAddr, digest: s.bundle.digest };
+    return {
+      purpose,
+      chain: this.cfg.order.chain,
+      text: signingTextV2(purpose, {
         ...this._signingContextBase(),
-        bob_noid: s.bob.noid,
-        bob_counter_addr: s.bob.counterAddr,
+        ...extra,
         ...(s.bob.btcPubkey ? { bob_btc_pubkey: s.bob.btcPubkey } : {}),
       }),
-    });
-    return out;
+    };
+  }
+
+  /**
+   * The local step Bob's current phase waits for, as the action that asked for it. A restart loses the helper that was running, and the machine never asks
+   * twice: the caller runs it again from this. Harmless to repeat: every helper result and fact is checked against the phase. Bob only; [] otherwise.
+   */
+  pendingLocalActions() {
+    const out = newOut();
+    const s = this.s;
+    if (s.stopped || s.finished || this.role !== "bob") return out.actions;
+    const order = this.cfg.order;
+    switch (s.phase) {
+      case "bob_setup":
+        this.act(out, "wallet_setup", { role: "bob", chain: order.chain, network: order.network, asset: order.asset, swap_id: s.swapId });
+        break;
+      case "bob_signing_addresses":
+        this.act(out, "sign_message", this._bobSignArgs("addresses"));
+        break;
+      case "bundle_wait_tip":
+        this.act(out, "read_tip", { swap_id: s.swapId });
+        break;
+      case "joining":
+        this.act(out, "join_bob", { swap_id: s.swapId });
+        break;
+      case "bob_signing_checked":
+        this.act(out, "sign_message", this._bobSignArgs("checked"));
+        break;
+      default:
+        break;
+    }
+    return out.actions;
   }
 
   onSigned(out, r, at) {
@@ -3190,21 +3230,11 @@ class HandoverV2 {
 
   maybeSignChecked(out, at) {
     const s = this.s;
-    const order = this.cfg.order;
     if (s.stopped || s.phase !== "await_ready") return;
     if (this._checkCommitmentExpired(out, at)) return;
     if (!(s.facts.bobDepositCovered && s.facts.bobApprovalInForce)) return;
     this.go("bob_signing_checked", at);
-    this.act(out, "sign_message", {
-      purpose: "checked",
-      chain: order.chain,
-      text: signingTextV2("checked", {
-        ...this._signingContextBase(),
-        bob_counter_addr: s.bob.counterAddr,
-        digest: s.bundle.digest,
-        ...(s.bob.btcPubkey ? { bob_btc_pubkey: s.bob.btcPubkey } : {}),
-      }),
-    });
+    this.act(out, "sign_message", this._bobSignArgs("checked"));
   }
 
   // ------------------------------------------------------------------ Alice Steps (NOID seller)
