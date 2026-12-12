@@ -30,16 +30,16 @@ const TAKER_CHAINS = Object.freeze([...HV2.EVM_CHAINS]);
 const MIN_TIME_LEFT_S = 120;
 /**
  * The fee cap and tip (gwei) of a taker's Bob swap on mainnet, by program profile (the owner's decisions, 2026-12-11; EIP-1559 charges base fee +
- * tip, never the cap). Ethereum 30 / 1, like the maker engine; Base and Arbitrum 2 / 0.01 (live.js refuses a tip of 0, and Arbitrum does not charge
- * the tip, so its figure is Base's). LIMITS (live.js, pinned by test TT12): a typed tip must be at least a tenth of the latest base fee, a floor
- * that is never above min(cap, 1 gwei), and a lock's cap must cover the base fee. So Bob's lock is refused (before anything is sent) only above a
- * 30 gwei base fee on Ethereum, and above 0.1 gwei on Base and Arbitrum (their tip floor). The New swap form keeps its own defaults
- * (swapform.feeDefaultsFor).
+ * tip, never the cap). Ethereum 30 / 1, like the maker engine; Base and Arbitrum 2 / 0.2 (v0.8.0 audit P2-2: 0.01 was refused by live.js's tip
+ * floor above a 0.1 gwei base fee; live.js refuses a tip of 0, and Arbitrum does not charge the tip, so its 0.2 costs nothing and its figure is
+ * Base's). LIMITS (live.js, pinned by test TT12): a typed tip must be at least a tenth of the latest base fee, a floor that is never above
+ * min(cap, 1 gwei), and a lock's cap must cover the base fee. So Bob's lock is refused (before anything is sent) only above a 30 gwei base fee on
+ * Ethereum and above 2 gwei on Base and Arbitrum: the cap, never the tip floor. The New swap form keeps its own defaults (swapform.feeDefaultsFor).
  */
 const TAKER_FEES = Object.freeze({
   production: Object.freeze({ gas_price_gwei: "30", priority_fee_gwei: "1" }),
   base: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.2" }),
-  arbitrum: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
+  arbitrum: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.2" }),
 });
 const HC_LEAD = 50; // runsettings DEFAULTS.hc_lead: the new-swap form's own default
 const HEX64_RE = /^[0-9a-f]{64}$/;

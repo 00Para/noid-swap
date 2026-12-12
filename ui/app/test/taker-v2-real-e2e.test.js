@@ -111,7 +111,7 @@ async function startForwarder(targetUrl) {
 /** A Hardhat node at `chainId` (a scratch config in a temp folder; Hardhat itself runs from eth/), with the pinned contract's code at the pin. */
 async function startChain(chainId, dir) {
   const cfg = path.join(dir, `hardhat.${chainId}.config.js`);
-  // an L2's base fee is near 0.01 gwei (Hardhat starts at 1 gwei; the taker's L2 tip is 0.2 gwei on Base and 0.01 on Arbitrum, and live.js wants a tip of at least base/10)
+  // an L2's base fee is near 0.01 gwei (Hardhat starts at 1 gwei; the taker's L2 tip is 0.2 gwei on Base and Arbitrum, and live.js wants a tip of at least base/10)
   const baseFee = PINS[chainId].gas ? ", initialBaseFeePerGas: 10000000" : "";
   fs.writeFileSync(cfg, `module.exports = { networks: { hardhat: { chainId: ${chainId}${baseFee} } }, solidity: "0.8.24" };\n`);
   const port = await freePort();
