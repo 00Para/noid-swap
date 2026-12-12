@@ -118,6 +118,8 @@ const STATIC = {
   "/board.css": ["board.css", "text/css; charset=utf-8"],
   // the shareable offer card (pure; the panel reads a pasted card into a read-only review with it)
   "/offercard.js": ["lib/offercard.js", "text/javascript; charset=utf-8"],
+  // v0.8.0: the words of a take of a liquidity provider's offer (pure; the board panel draws them)
+  "/takeview.js": ["lib/takeview.js", "text/javascript; charset=utf-8"],
   // the two-sided orderbook panel (Stage 3B): browser UI & scoped dark stylesheet
   "/orderbook-panel.js": ["orderbook-panel.js", "text/javascript; charset=utf-8"],
   "/release-scope.js": ["release-scope.js", "text/javascript; charset=utf-8"],
@@ -6818,6 +6820,8 @@ async function startProgramServer(program, deps = {}) {
       pinnedPrograms: deps.orderbookPinnedPrograms !== undefined ? deps.orderbookPinnedPrograms : obDeps.pinnedPrograms,
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
+      // the in-app taker is made below (it reads this book): asked lazily, per row
+      takeVerdict: (maker, d, id) => (takerService ? takerService.verdict(maker, d, id) : null),
     });
   let orderbookRelayFeed = null;
   const orderbookFeedBlocked = Boolean(

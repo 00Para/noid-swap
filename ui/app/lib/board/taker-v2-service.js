@@ -212,6 +212,24 @@ function createTakerV2Service(o) {
     return { input, opts };
   }
 
+  /**
+   * Whether the board shows Take on a row: the offer as the book holds it reads as a takeable engine offer (TT.readOffer: format, side, chain,
+   * time left, the production gate) and is not this program's own. { ok, code }; null when this program does not take offers at all.
+   */
+  function verdict(maker, d, eventId) {
+    if (!eligible) return null;
+    const ev = o.book && typeof o.book.getOrderEvent === "function" ? o.book.getOrderEvent(maker, d, eventId) : null;
+    if (!ev) return { ok: false, code: "OFFER_GONE" };
+    const read = TT.readOffer(ev, { now: Math.floor(nowMs() / 1000) });
+    if (!read.ok) return { ok: false, code: read.code };
+    try {
+      if (ownMakerKeys().includes(ev.pubkey)) return { ok: false, code: "OWN_OFFER" };
+    } catch {
+      /* the key store is locked: the review checks it again */
+    }
+    return { ok: true, code: null };
+  }
+
   function pauseRefusal() {
     if (isReadOnly()) return refuse(403, "READ_ONLY", "the actions mode is off (read-only)");
     const n = newSwapNotice.read(program);
@@ -345,6 +363,7 @@ function createTakerV2Service(o) {
     },
     handlePost,
     handleGet,
+    verdict,
     atStake,
     takeHolds,
     manager: () => (live ? live.mgr : null),

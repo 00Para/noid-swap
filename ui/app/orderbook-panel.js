@@ -11,6 +11,9 @@
  *   - All decimal-to-base-unit conversions use exact BigInt integer arithmetic (zero float math).
  *   - Every API call sends cache: "no-store" and the per-session x-swap-token header.
  *   - Never reads, stores, or displays any private key, secret, or swap file.
+ *   - Taking a liquidity provider's offer (v0.8.0, lib/takeview.js `window.NoidTakeView`, program only): Take shows only on rows the server
+ *     marked takeable (take_v2.ok). The page sends the offer's reference and, after the person ticks the confirmation, the reviewed terms'
+ *     hash: never an address, an amount of its own or a key. The take then runs in the program; the page only shows it and can cancel it.
  *   - Offer cards (lib/offercard.js, `window.NoidOfferCard`, optional): "Copy card" only writes the card text of a listed offer to the
  *     clipboard; "Offer card" reads a pasted card into a read-only review (`state.card`) that holds no function and starts nothing. Reading
  *     a card makes no request, does not touch the post form, and never reaches take, preview, confirm, withdraw, signing or locking.
@@ -850,6 +853,15 @@
         ? Math.floor(o.handoverPollMs)
         : HANDOVER_POLL_MS_DEFAULT;
     const setTimeoutFn = typeof o.setTimeoutFn === "function" ? o.setTimeoutFn : typeof setTimeout === "function" ? setTimeout : null;
+    // the take's words (lib/takeview.js): optional; without it no Take control is drawn
+    const TV =
+      o.takeView && typeof o.takeView.takeModel === "function"
+        ? o.takeView
+        : typeof globalThis !== "undefined" && globalThis.NoidTakeView && typeof globalThis.NoidTakeView.takeModel === "function"
+          ? globalThis.NoidTakeView
+          : null;
+    const nowS = typeof o.nowFn === "function" ? () => o.nowFn() : () => Math.floor(Date.now() / 1000);
+    const takePollMs = typeof o.takePollMs === "number" && Number.isFinite(o.takePollMs) && o.takePollMs >= 10 ? Math.floor(o.takePollMs) : 2000;
     const clearTimeoutFn = typeof o.clearTimeoutFn === "function" ? o.clearTimeoutFn : typeof clearTimeout === "function" ? clearTimeout : null;
 
     const state = {
@@ -883,6 +895,8 @@
       handoverContext: null, // { order, invite, noidDisplay, quoteDisplay, asset, chain } for manual fallback
       handoverCancelling: false,
       handoverPollError: null,
+      take: null, // the v2 take dialog: { row, mode: "review"|"live", loading, review, model, refusal, confirmed, busy, fill, fillError, view }
+      liveTakes: [], // takes in progress (from /api/orderbook/v2/takes), for the strip that brings the dialog back
     };
 
     let refreshSeq = 0;
@@ -890,6 +904,10 @@
     let handoverSeq = 0;
     let handoverPollTimer = null;
     let handoverPollErrors = 0;
+    let takeSeq = 0;
+    let takePollTimer = null;
+    let takeTickTimer = null;
+    let takeCountdownNode = null;
 
     function rehydrateActiveOrder(active) {
       if (!active || typeof active !== "object" || active.expired === true) return;
@@ -1461,6 +1479,188 @@
       }
     }
 
+    // ------------------------------------------------------------------ v0.8.0: taking a liquidity provider's offer
+
+    const offerRef = (row) => ({ maker: String(row.pubkey || ""), d: String(row.d || ""), event_id: String(row.id || "") });
+    const postJson = (url, body) => apiRequest(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+    function stopTakeTimers() {
+      if (takePollTimer !== null && clearTimeoutFn) clearTimeoutFn(takePollTimer);
+      if (takeTickTimer !== null && clearTimeoutFn) clearTimeoutFn(takeTickTimer);
+      takePollTimer = null;
+      takeTickTimer = null;
+    }
+
+    /** Opens the review of a row (or a new review of the same row, `fillRaw` a NOID amount the person typed). Nothing is taken here. */
+    async function openTakeReview(row, fillRaw) {
+      if (!TV || !row) return;
+      stopTakeTimers();
+      const seq = ++takeSeq;
+      let fill = null;
+      if (typeof fillRaw === "string" && fillRaw.trim()) {
+        try {
+          fill = decimalToBaseUnits(fillRaw.trim(), 6);
+        } catch {
+          fill = null;
+        }
+        if (fill === null) {
+          state.take = { ...(state.take || {}), row, mode: "review", fillError: "Type an amount of NOID, like 12.5.", confirmed: false };
+          render();
+          return;
+        }
+      }
+      state.take = { row, mode: "review", loading: true, review: null, model: null, refusal: null, confirmed: false, busy: false, fill: fillRaw || "", fillError: null, view: null };
+      render();
+      try {
+        const r = await postJson("/api/orderbook/v2/review", { ...offerRef(row), ...(fill !== null ? { fill_noid_micro: fill } : {}) });
+        if (seq !== takeSeq || !state.take) return;
+        state.take.review = r;
+        state.take.model = TV.reviewModel(r, row);
+        if (!state.take.model) state.take.refusal = { code: "BAD_REVIEW", text: "The program's review could not be read. Try again." };
+      } catch (e) {
+        if (seq !== takeSeq || !state.take) return;
+        state.take.refusal = TV.refusal(e);
+      }
+      state.take.loading = false;
+      render();
+      focusTake();
+    }
+
+    /** The person ticked the confirmation and pressed Take: the reviewed terms' hash goes with the offer's reference, nothing else. */
+    async function confirmTake() {
+      const t = state.take;
+      if (!TV || !t || t.mode !== "review" || !t.model || !t.model.hash || t.confirmed !== true || t.busy) return;
+      const seq = ++takeSeq;
+      t.busy = true;
+      t.refusal = null;
+      render();
+      try {
+        const body = { ...offerRef(t.row), terms_hash: t.model.hash };
+        if (t.review && t.review.terms && t.review.terms.whole_offer === false) body.fill_noid_micro = String(t.review.terms.fill_noid_micro);
+        const r = await postJson("/api/orderbook/v2/take", body);
+        if (seq !== takeSeq || state.take !== t) return;
+        t.mode = "live";
+        t.view = r && r.take ? r.take : null;
+        t.busy = false;
+        render();
+        scheduleTakePoll();
+        scheduleTakeTick();
+      } catch (e) {
+        if (seq !== takeSeq || state.take !== t) return;
+        t.busy = false;
+        t.refusal = TV.refusal(e);
+        render();
+      }
+    }
+
+    function scheduleTakePoll() {
+      if (!setTimeoutFn || takePollTimer !== null) return;
+      takePollTimer = setTimeoutFn(async () => {
+        takePollTimer = null;
+        await pollTake();
+        const t = state.take;
+        if (t && t.mode === "live" && t.view && !t.view.end) scheduleTakePoll();
+      }, takePollMs);
+    }
+
+    /** The live countdown: only its own text changes each second (no redraw of the board, no lost focus). */
+    function scheduleTakeTick() {
+      if (!setTimeoutFn || takeTickTimer !== null) return;
+      takeTickTimer = setTimeoutFn(() => {
+        takeTickTimer = null;
+        const t = state.take;
+        if (!t || t.mode !== "live" || !t.view || t.view.end) return;
+        const m = TV.takeModel(t.view, nowS());
+        if (takeCountdownNode && m && m.countdown) {
+          takeCountdownNode.textContent = m.countdown.text;
+          takeCountdownNode.className = `ob-take-countdown${m.countdown.left <= 60 ? " is-short" : ""}`;
+        }
+        scheduleTakeTick();
+      }, 1000);
+    }
+
+    async function pollTake() {
+      const t = state.take;
+      if (!t || !t.view || !t.view.take_id) return;
+      try {
+        const r = await apiRequest("/api/orderbook/v2/takes");
+        const v = r && Array.isArray(r.takes) ? r.takes.find((x) => x && x.take_id === t.view.take_id) : null;
+        if (state.take !== t) return;
+        if (v) t.view = v;
+        t.pollError = null;
+      } catch (e) {
+        if (state.take !== t) return;
+        t.pollError = "The program did not answer; the take goes on in the program. Retrying…";
+      }
+      render();
+    }
+
+    async function cancelTake() {
+      const t = state.take;
+      if (!t || !t.view || !t.view.take_id || t.busy) return;
+      t.busy = true;
+      render();
+      try {
+        const r = await postJson("/api/orderbook/v2/cancel", { take_id: t.view.take_id });
+        if (state.take === t && r && r.take) t.view = r.take;
+      } catch (e) {
+        if (state.take === t) t.refusal = TV.refusal(e);
+      }
+      if (state.take === t) t.busy = false;
+      render();
+      if (state.take === t && t.view && !t.view.end) scheduleTakePoll();
+    }
+
+    async function openTakeSwap() {
+      const t = state.take;
+      if (!t || !t.view || !t.view.run_id) return;
+      if (typeof o.onOpenSwap !== "function") {
+        state.noticeMsg = "The swap is in Your swaps.";
+        render();
+        return;
+      }
+      const r = await o.onOpenSwap(t.view.run_id, t.view.chain || "eth");
+      if (r && r.ok === false) {
+        t.refusal = { code: "OPEN", text: safeText(r.error || "Open the swap from Your swaps.", 200) };
+        render();
+      }
+    }
+
+    function closeTake() {
+      stopTakeTimers();
+      takeSeq += 1;
+      state.take = null;
+      takeCountdownNode = null;
+      render();
+      const back = root.querySelector ? root.querySelector("[data-ob-action=\"take-v2\"]") : null;
+      if (back && typeof back.focus === "function") back.focus();
+    }
+
+    function focusTake() {
+      const d = root.querySelector ? root.querySelector("#ob-take-dialog") : null;
+      if (d && typeof d.focus === "function") d.focus();
+    }
+
+    /** The takes in progress: a strip brings the dialog back after the board was closed or the page reloaded. */
+    async function loadLiveTakes() {
+      if (!TV) return;
+      try {
+        const r = await apiRequest("/api/orderbook/v2/takes");
+        state.liveTakes = r && Array.isArray(r.takes) ? r.takes.filter((x) => x && x.end === null) : [];
+      } catch {
+        state.liveTakes = [];
+      }
+    }
+
+    function showLiveTake(view) {
+      stopTakeTimers();
+      state.take = { row: null, mode: "live", view, refusal: null, busy: false };
+      render();
+      focusTake();
+      scheduleTakePoll();
+      scheduleTakeTick();
+    }
+
     async function apiRequest(url, init) {
       if (!fetchFn) {
         const err = new Error("Network fetch is unavailable in this environment.");
@@ -1566,6 +1766,7 @@
     }
 
     async function refresh(refreshOpts) {
+      if (TV && !(state.take && state.take.mode === "live")) loadLiveTakes().then(() => render(), () => {});
       const preserveAlert = Boolean(refreshOpts && refreshOpts.preserveAlert === true);
       const seq = ++refreshSeq;
       state.loading = true;
@@ -1868,6 +2069,11 @@
       handoverSeq += 1;
       reviewSeq += 1;
       state.handoverReview = null;
+      // a review is dropped; a take goes on in the program (the strip brings it back when the board opens again)
+      stopTakeTimers();
+      takeSeq += 1;
+      state.take = null;
+      takeCountdownNode = null;
       state.open = false;
       root.hidden = true;
       clearNode(root);
@@ -2344,6 +2550,22 @@
         );
       }
       const openOffer = order.status === undefined || order.status === null || order.status === "open";
+      // v0.8.0: a liquidity provider's offer the program can take (the server's own verdict on this very event)
+      if (!isBuy && TV && openOffer && !canWithdraw && TV.rowTakeable(rowOrder, { take: true })) {
+        actionButtons.push(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn primary sm ob-take-cta",
+              dataset: { obAction: "take-v2" },
+              disabled: state.take && state.take.mode === "live" && !(state.take.view && state.take.view.end) ? true : null,
+              onclick: () => openTakeReview(rowOrder),
+            },
+            noidDisplay !== "—" ? `Buy ${noidDisplay} NOID` : "Take",
+          ),
+        );
+      }
       if (isBuy && inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
         const hasAmounts = noidDisplay !== "—" && quoteDisplay !== "—" && Boolean(asset);
         const takeLabel = hasAmounts
@@ -3280,6 +3502,132 @@
       );
     }
 
+    function renderTakeStrip() {
+      if (!TV || state.take || !state.liveTakes.length) return null;
+      return el(
+        "div",
+        { class: "ob-take-strip", role: "status" },
+        state.liveTakes.slice(0, 3).map((v) => {
+          const m = TV.takeModel(v, nowS());
+          return el(
+            "div",
+            { class: "ob-take-strip-row" },
+            el("span", { class: "ob-take-strip-label", text: `Take in progress: ${m ? m.title : "running"}` }),
+            el("button", { type: "button", class: "btn ghost sm", onclick: () => showLiveTake(v), text: "Show" }),
+          );
+        }),
+      );
+    }
+
+    function takeHeader(title, sub) {
+      return el(
+        "div",
+        { class: "ob-take-head" },
+        el("div", {}, el("h3", { id: "ob-take-title", text: title }), sub ? el("p", { class: "ob-take-sub", text: sub }) : null),
+        el("button", { type: "button", class: "btn ghost sm ob-take-x", "aria-label": "Close", onclick: () => closeTake(), text: "×" }),
+      );
+    }
+
+    function renderTakeReview(t) {
+      const kids = [];
+      const row = t.row || {};
+      const provider = typeof row.pubkey === "string" && row.pubkey.length === 64 ? `${row.pubkey.slice(0, 8)}…${row.pubkey.slice(-6)}` : null;
+      kids.push(takeHeader("Take this offer", provider ? `From the liquidity provider ${provider}` : null));
+      if (t.loading) {
+        kids.push(el("p", { class: "ob-take-wait", role: "status", text: "Checking the offer against your settings…" }));
+      } else if (t.model) {
+        const m = t.model;
+        if (m.mainnet) kids.push(el("p", { class: "ob-take-real", text: "Real funds on mainnet." }));
+        kids.push(el("dl", { class: "ob-take-kv" }, m.rows.map(([k, v]) => el("div", {}, el("dt", { text: k }), el("dd", { text: v })))));
+        const r = t.review && t.review.range;
+        if (r && r.min && r.max && r.min !== r.max) {
+          const inp = el("input", { id: "ob-take-fill", type: "text", inputmode: "decimal", autocomplete: "off", spellcheck: "false", class: "ob-take-fill", value: t.fill || "", placeholder: `${TV.units(r.max, 6, 6)} (the whole offer)` });
+          inp.value = t.fill || "";
+          inp.addEventListener("input", () => {
+            t.fill = inp.value;
+          });
+          kids.push(
+            el(
+              "div",
+              { class: "ob-take-fillrow" },
+              el("label", { for: "ob-take-fill", text: "NOID to buy" }),
+              inp,
+              el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => openTakeReview(t.row, t.fill), text: "Check this amount" }),
+            ),
+          );
+          if (t.fillError) kids.push(el("p", { class: "ob-alert", role: "alert", text: t.fillError }));
+        }
+        kids.push(el("div", { class: "ob-take-order" }, el("h4", { text: "How it goes" }), el("ol", {}, m.order.map((x) => el("li", { text: x.replace(/^\d\.\s*/, "") })))));
+        const box = el("input", { id: "ob-take-confirm", type: "checkbox", disabled: t.busy ? true : null });
+        box.checked = t.confirmed === true;
+        box.addEventListener("change", () => {
+          t.confirmed = box.checked === true;
+          const go = root.querySelector ? root.querySelector("#ob-take-go") : null;
+          if (go) go.disabled = !(t.confirmed && !t.busy);
+        });
+        kids.push(el("label", { class: "ob-take-confirm", for: "ob-take-confirm" }, box, el("span", { text: m.confirm })));
+      }
+      if (t.refusal) {
+        kids.push(el("p", { class: "ob-alert", role: "alert", text: t.refusal.text }));
+      }
+      const actions = [];
+      if (t.model && !t.loading) {
+        actions.push(el("button", { id: "ob-take-go", type: "button", class: "btn primary sm", disabled: !(t.confirmed && !t.busy) ? true : null, onclick: () => confirmTake() }, t.busy ? "Sending the take…" : "Take the offer"));
+      }
+      if (t.refusal && !t.loading) actions.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => openTakeReview(t.row, t.fill), text: t.refusal.code === "TERMS_CHANGED" ? "Review again" : "Try again" }));
+      actions.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => closeTake(), text: "Cancel" }));
+      kids.push(el("div", { class: "ob-form-actions" }, actions));
+      return kids;
+    }
+
+    function renderTakeLive(t) {
+      const v = t.view || {};
+      const m = TV.takeModel(v, nowS()) || { tone: "busy", title: "Working", text: "", step: 0, actions: ["close"], countdown: null };
+      const kids = [takeHeader(m.ended ? "Your take" : "Your take is running", null)];
+      kids.push(
+        el(
+          "ol",
+          { class: "ob-take-steps", "aria-label": "Steps" },
+          TV.STEPS.map((label, i) => {
+            const done = m.step > i || (m.ended && m.reason === "settled");
+            const now = !done && m.step === i && !m.ended;
+            return el("li", { class: done ? "done" : now ? "now" : m.ended && i === m.step ? "stopped" : "todo", "aria-current": now ? "step" : null, text: label });
+          }),
+        ),
+      );
+      const status = el("div", { class: `ob-take-state tone-${m.tone}`, role: "status" }, el("strong", { text: m.title }), el("p", { text: m.text }));
+      kids.push(status);
+      if (m.countdown) {
+        takeCountdownNode = el("p", { class: `ob-take-countdown${m.countdown.left <= 60 ? " is-short" : ""}`, text: m.countdown.text });
+        kids.push(takeCountdownNode);
+      } else {
+        takeCountdownNode = null;
+      }
+      if (t.pollError) kids.push(el("p", { class: "ob-notice", role: "note", text: t.pollError }));
+      if (t.refusal) kids.push(el("p", { class: "ob-alert", role: "alert", text: t.refusal.text }));
+      const btns = [];
+      for (const a of m.actions) {
+        if (a === "open_swap") btns.push(el("button", { type: "button", class: "btn primary sm", onclick: () => openTakeSwap(), text: "Open the swap" }));
+        if (a === "cancel") btns.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => cancelTake(), text: t.busy ? "Cancelling…" : "Cancel the take" }));
+        if (a === "again" && t.row) btns.push(el("button", { type: "button", class: "btn ghost sm", onclick: () => openTakeReview(t.row), text: "Review the offer again" }));
+        if (a === "close") btns.push(el("button", { type: "button", class: "btn ghost sm", onclick: () => closeTake(), text: "Close" }));
+      }
+      if (!m.ended && !m.actions.includes("close")) btns.push(el("button", { type: "button", class: "btn ghost sm", onclick: () => closeTake(), text: "Hide (the take goes on)" }));
+      kids.push(el("div", { class: "ob-form-actions" }, btns));
+      return kids;
+    }
+
+    function renderTake() {
+      const t = state.take;
+      if (!TV || !t) return null;
+      const body = t.mode === "live" ? renderTakeLive(t) : renderTakeReview(t);
+      const dialog = el("section", { id: "ob-take-dialog", class: "ob-take-modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "ob-take-title", tabindex: "-1" }, body);
+      dialog.addEventListener("keydown", (ev) => {
+        if (ev && ev.key === "Escape" && !(t.busy)) closeTake();
+      });
+      return el("div", { class: "ob-take-backdrop" }, dialog);
+    }
+
     function render() {
       syncToggleButton();
       if (!state.open) return;
@@ -3371,6 +3719,7 @@
         state.error ? el("p", { id: "ob-error", class: "ob-alert", role: "alert", text: state.error }) : null,
         state.statusMsg ? el("p", { id: "ob-status", class: "ob-status-ok", role: "status", text: state.statusMsg }) : null,
         state.noticeMsg ? el("p", { id: "ob-notice", class: "ob-notice", role: "note", text: state.noticeMsg }) : null,
+        renderTakeStrip(),
         renderHandoverReview(),
         renderHandoverCard(),
         renderSummaryStrip(snap),
@@ -3383,6 +3732,8 @@
       for (const node of parts) {
         if (node) root.appendChild(node);
       }
+      const take = renderTake();
+      if (take) root.appendChild(take);
     }
 
     if (o.toggleBtn) {
@@ -3418,6 +3769,12 @@
       copyCard,
       reviewCard,
       clearCard,
+      openTakeReview,
+      confirmTake,
+      cancelTake,
+      pollTake,
+      closeTake,
+      showLiveTake,
     };
   }
 

@@ -519,6 +519,8 @@ function createOrderbookRoutes(opts = {}) {
   const makerQuotes = typeof opts.makerQuotes === "function" ? opts.makerQuotes : null;
   const assertLock = typeof opts.assertLock === "function" ? opts.assertLock : null;
   const auditLog = typeof opts.auditLog === "function" ? opts.auditLog : null;
+  // v0.8.0: whether the in-app taker can take a row ({ ok, code } or null): the board shows Take only where the review would accept the offer
+  const takeVerdict = typeof opts.takeVerdict === "function" ? opts.takeVerdict : null;
   const defaultDataDir = opts.defaultDataDir ?? null;
   const previewPowBits = opts.powBits !== undefined ? opts.powBits : ob.MIN_POW_BITS;
 
@@ -664,6 +666,18 @@ function createOrderbookRoutes(opts = {}) {
       });
 
       const view = buildOrderbookView(snap, { now: ts });
+      if (takeVerdict && view && view.sides) {
+        for (const row of [...(view.sides.bids || []), ...(view.sides.asks || [])]) {
+          if (!row || row.side !== "sell-noid" || row.has_invite) continue;
+          let v = null;
+          try {
+            v = takeVerdict(row.pubkey, row.d, row.id);
+          } catch {
+            v = null;
+          }
+          if (v && typeof v === "object") row.take_v2 = { ok: v.ok === true, code: typeof v.code === "string" ? v.code.slice(0, 40) : null };
+        }
+      }
       let maker = null;
       if (makerQuotes) {
         try {

@@ -147,6 +147,35 @@ test("TS-SV1: the routes take an offer reference and a fill only; addresses, mod
   delete W.env.program.readOnly;
 });
 
+test("TS-SV5: the board's snapshot marks each sell-NOID row the taker would accept (take_v2): an engine offer yes; a buy-NOID offer, the program's own engine offer and an offer about to end no", { timeout: 60_000 }, async (t) => {
+  const W = world(t);
+  await W.start();
+  const book = W.srv.orderbookRoutes.book;
+  const ev = K.offer();
+  assert.equal(book.ingest(ev).ok, true);
+  const buy = require("../lib/orderbook").buildOrderEvent({ secret: K.makerSk, d: "b2".repeat(16), side: "buy-noid", chain: "eth", network: "mainnet", asset: "ETH", contract_version: 1, noid_micro: "10000000", quote_units: "5000000000000000", maker_noid: K.ALICE_NOID, maker_quote_addr: K.MAKER_ETH, now: K.NOW, expirySeconds: 3600, powBits: 18 });
+  assert.equal(book.ingest(buy).ok, true);
+  const snap = async () => {
+    const r = await W.api("GET", "/api/orderbook/snapshot?chain=eth&network=mainnet&asset=ETH");
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const rows = [...r.body.view.sides.bids, ...r.body.view.sides.asks];
+    return (d) => rows.find((x) => x.d === d) || null;
+  };
+  let row = await snap();
+  assert.deepEqual(row(ev.tags.find((x) => x[0] === "d")[1]).take_v2, { ok: true, code: null });
+  assert.equal(row("b2".repeat(16)).take_v2, undefined, "a buy-NOID row has no Take");
+  // the program's own engine key
+  W.env.vault.makerSecrets = () => ({ nostr: Buffer.from(K.makerSk) });
+  row = await snap();
+  assert.deepEqual(row(ev.tags.find((x) => x[0] === "d")[1]).take_v2, { ok: false, code: "OWN_OFFER" });
+  delete W.env.vault.makerSecrets;
+  // close to its end: not takeable (the review would refuse it)
+  W.clock.t = K.NOW + 3600 - 60;
+  row = await snap();
+  const late = row(ev.tags.find((x) => x[0] === "d")[1]);
+  assert.ok(late === null || (late.take_v2 && late.take_v2.ok === false), JSON.stringify(late && late.take_v2));
+});
+
 test("TS-SV2: a take makes one swap folder at stake at once; its steps run through the executor; the page cannot join, set up or remove it; a restart after the join resumes with one folder, one take, one join", { timeout: 120_000 }, async (t) => {
   const W = world(t);
   const count = bobSteps(W);

@@ -1003,3 +1003,61 @@
   color: var(--text);
   overflow-wrap: anywhere;
 }
+
+/* v0.8.0: taking a liquidity provider's offer (the review, then the take as it runs) */
+.ob-take-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: var(--s4);
+  background: rgba(5, 7, 10, 0.72);
+}
+.ob-take-modal {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 2 * var(--s4));
+  overflow-y: auto;
+  padding: var(--s5);
+  background: var(--panel);
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-panel);
+  display: grid;
+  gap: var(--s3);
+}
+.ob-take-modal:focus { outline: none; }
+.ob-take-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
+.ob-take-head h3 { margin: 0; font-family: var(--display); font-size: 18px; color: var(--text); }
+.ob-take-sub { margin: var(--s1) 0 0; color: var(--quiet); font-size: 12.5px; font-family: var(--mono); }
+.ob-take-x { font-size: 18px; line-height: 1; padding: 2px 8px; }
+.ob-take-real { margin: 0; padding: var(--s2) var(--s3); border: 1px solid var(--due-rule); background: var(--due-bg); color: var(--due); border-radius: var(--r-ctl); font-size: 12.5px; }
+.ob-take-kv { margin: 0; display: grid; gap: var(--s2); }
+.ob-take-kv > div { display: grid; grid-template-columns: 11em 1fr; gap: var(--s3); align-items: baseline; }
+.ob-take-kv dt { color: var(--quiet); font-size: 12.5px; }
+.ob-take-kv dd { margin: 0; color: var(--text); font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+.ob-take-fillrow { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.ob-take-fillrow label { color: var(--quiet); font-size: 12.5px; }
+.ob-take-fill { width: 12em; }
+.ob-take-order h4 { margin: 0 0 var(--s2); font-size: 13px; color: var(--text); }
+.ob-take-order ol { margin: 0; padding-left: 1.4em; display: grid; gap: var(--s1); color: var(--quiet); font-size: 12.5px; line-height: 1.5; }
+.ob-take-confirm { display: grid; grid-template-columns: auto 1fr; gap: var(--s2); align-items: start; padding: var(--s3); border: 1px solid var(--rule-2); border-radius: var(--r-ctl); background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; cursor: pointer; }
+.ob-take-confirm input { margin-top: 3px; }
+.ob-take-wait { margin: 0; color: var(--quiet); }
+.ob-take-steps { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(5, 1fr); gap: var(--s1); }
+.ob-take-steps li { padding: var(--s2) var(--s1) 0; border-top: 3px solid var(--rule-2); color: var(--faint); font-size: 11.5px; text-align: center; }
+.ob-take-steps li.done { border-top-color: var(--safe); color: var(--quiet); }
+.ob-take-steps li.now { border-top-color: var(--due); color: var(--text); font-weight: 600; }
+.ob-take-steps li.stopped { border-top-color: var(--alarm); color: var(--quiet); }
+.ob-take-state { padding: var(--s3); border: 1px solid var(--rule-2); border-left-width: 4px; border-radius: var(--r-ctl); background: var(--bg); }
+.ob-take-state strong { display: block; color: var(--text); font-size: 14px; }
+.ob-take-state p { margin: var(--s1) 0 0; color: var(--quiet); font-size: 13px; line-height: 1.5; }
+.ob-take-state.tone-busy { border-left-color: var(--rule-2); }
+.ob-take-state.tone-you { border-left-color: var(--due); }
+.ob-take-state.tone-ok { border-left-color: var(--safe); }
+.ob-take-state.tone-warn { border-left-color: var(--due); }
+.ob-take-state.tone-bad { border-left-color: var(--alarm); }
+.ob-take-state.tone-neutral { border-left-color: var(--quiet); }
+.ob-take-countdown { margin: 0; font-family: var(--mono); font-size: 15px; color: var(--due); font-variant-numeric: tabular-nums; }
+.ob-take-countdown.is-short { color: var(--alarm); }
+.ob-take-strip { display: grid; gap: var(--s2); padding: var(--s2) var(--s3); border: 1px solid var(--due-rule); border-radius: var(--r-ctl); background: var(--due-bg); }
+.ob-take-strip-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); color: var(--text); font-size: 13px; }
