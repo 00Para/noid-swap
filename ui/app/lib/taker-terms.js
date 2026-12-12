@@ -29,14 +29,15 @@ const TAKER_CHAINS = Object.freeze([...HV2.EVM_CHAINS]);
 /** An offer that ends sooner than this is not taken: mining, sending and the maker's answer need the time. */
 const MIN_TIME_LEFT_S = 120;
 /**
- * The fee cap and tip (gwei) of a taker's Bob swap on mainnet, by program profile (the owner's decision, 2026-12-11; EIP-1559 charges base fee + tip,
- * never the cap). Ethereum matches the maker engine (30 / 0.1); Base and Arbitrum take 2 / 0.01 (live.js refuses a tip of 0, and Arbitrum does not
- * charge the tip, so its figure is Base's). LIMITS (live.js, pinned by test TT12): a typed tip must be at least a tenth of the latest base fee and the
- * cap at least twice it, so the lock is refused (before anything is sent) above a 1 gwei base fee on Ethereum and above 0.1 gwei on Base and Arbitrum.
- * A 1 gwei tip is never refused by that floor (it is at most min(cap, 1 gwei)). The New swap form keeps its own defaults (swapform.feeDefaultsFor).
+ * The fee cap and tip (gwei) of a taker's Bob swap on mainnet, by program profile (the owner's decisions, 2026-12-11; EIP-1559 charges base fee +
+ * tip, never the cap). Ethereum 30 / 1, like the maker engine; Base and Arbitrum 2 / 0.01 (live.js refuses a tip of 0, and Arbitrum does not charge
+ * the tip, so its figure is Base's). LIMITS (live.js, pinned by test TT12): a typed tip must be at least a tenth of the latest base fee, a floor
+ * that is never above min(cap, 1 gwei), and a lock's cap must cover the base fee. So Bob's lock is refused (before anything is sent) only above a
+ * 30 gwei base fee on Ethereum, and above 0.1 gwei on Base and Arbitrum (their tip floor). The New swap form keeps its own defaults
+ * (swapform.feeDefaultsFor).
  */
 const TAKER_FEES = Object.freeze({
-  production: Object.freeze({ gas_price_gwei: "30", priority_fee_gwei: "0.1" }),
+  production: Object.freeze({ gas_price_gwei: "30", priority_fee_gwei: "1" }),
   base: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
   arbitrum: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
 });

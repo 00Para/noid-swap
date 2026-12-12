@@ -309,7 +309,7 @@ test("TT8: a run.json that differs from the terms in ANY bound field is named (i
       eth_payout: other,
       noid_payout: BOB_NOID,
       gas_price_gwei: "90",
-      priority_fee_gwei: "1",
+      priority_fee_gwei: "2",
       single_node_ok: true,
       hc_lead: 51,
       ...(asset === "ETH" ? { amount_wei: "5000000000000001", eth_token: other } : { eth_token_amount: "5000001", eth_token: other, eth_asset: "USDT", amount_wei: "1" }),
@@ -373,7 +373,7 @@ test("TT12: a taker's mainnet Bob swap carries the taker fee table (not the New 
   const { ethers } = require(require.resolve("ethers", { paths: [require("node:path").dirname(require.resolve("../../../eth/scripts/live.js"))] }));
   const { feeDefaultsFor } = require("../lib/swapform");
   assert.deepEqual(JSON.parse(JSON.stringify(TT.TAKER_FEES)), {
-    production: { gas_price_gwei: "30", priority_fee_gwei: "0.1" },
+    production: { gas_price_gwei: "30", priority_fee_gwei: "1" },
     base: { gas_price_gwei: "2", priority_fee_gwei: "0.01" },
     arbitrum: { gas_price_gwei: "2", priority_fee_gwei: "0.01" },
   });
@@ -392,18 +392,17 @@ test("TT12: a taker's mainnet Bob swap carries the taker fee table (not the New 
     const f = TT.TAKER_FEES[profile];
     const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: f.gas_price_gwei, priorityFeeGwei: f.priority_fee_gwei }, r.terms.chain_id);
     const prov = { getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits(typicalBase[profile], "gwei") }) };
-    await live.checkFeeCap(prov, fees, 2n, true, "lock", ethers.parseUnits(f.priority_fee_gwei, "gwei"), r.terms.chain_id);
-    // the limits the comment states: the last base fee the lock takes, and the first it refuses (tenth-of-base-fee tip floor)
+    await live.checkFeeCap(prov, fees, 1n, true, "lock", ethers.parseUnits(f.priority_fee_gwei, "gwei"), r.terms.chain_id);
+    // the limits the comment states (a lock: cap >= 1 x base fee, as live.js feePlan checks it; tip >= base fee / 10, floor at most min(cap, 1 gwei))
     const lockAt = (bf) =>
-      live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits(bf, "gwei") }) }, fees, 2n, true, "lock", ethers.parseUnits(f.priority_fee_gwei, "gwei"), r.terms.chain_id);
-    const [okAt, refusedAt] = profile === "production" ? ["1", "1.01"] : ["0.1", "0.11"];
-    await lockAt(okAt);
-    await assert.rejects(lockAt(refusedAt), /below a tenth of the latest base fee/, `${profile} at ${refusedAt} gwei`);
-  }
-  // a 1 gwei tip under the Ethereum cap is never refused by the floor
-  {
-    const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: "30", priorityFeeGwei: "1" }, 1);
-    await live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits("15", "gwei") }) }, fees, 2n, true, "lock", ethers.parseUnits("1", "gwei"), 1);
+      live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits(bf, "gwei") }) }, fees, 1n, true, "lock", ethers.parseUnits(f.priority_fee_gwei, "gwei"), r.terms.chain_id);
+    if (profile === "production") {
+      for (const bf of ["0.5", "1.01", "10", "30"]) await lockAt(bf); // the 1 gwei tip clears the floor at any base fee
+      await assert.rejects(lockAt("30.01"), /fee cap/, "Ethereum: only the cap stops it");
+    } else {
+      await lockAt("0.1");
+      await assert.rejects(lockAt("0.11"), /below a tenth of the latest base fee/, `${profile} at 0.11 gwei`);
+    }
   }
   // a tip of 0 is refused by the lock tool, which is why Arbitrum's table entry is not 0
   assert.throws(() => live.feeOverrides({ mainnet: true, maxFeeGwei: "2", priorityFeeGwei: "0" }, 42161), /must be > 0/);
