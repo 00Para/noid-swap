@@ -196,6 +196,17 @@ function createTakerV2Service(o) {
     if (!read.ok) return { r: refuse(409, read.code, read.why) };
     const profile = read.spec && read.spec.netSpec ? read.spec.netSpec.profile : null;
     const ethCfg = profile && ps.eth && ps.eth[profile] ? ps.eth[profile] : null;
+    // real money: two Ethereum nodes from two operators, checked here, before the take, never later as a bare prepare_failed
+    if (read.spec.netSpec.isMainnet === true && !(ethCfg && ethCfg.rpc && ethCfg.rpc2)) {
+      const where = read.spec.netSpec.label || "this network";
+      return {
+        r: refuse(
+          409,
+          "NEEDS_TWO_ETH_NODES",
+          `A swap on ${where} checks every step against two RPC nodes run by two different operators. Add a second RPC node for ${where} in Settings, then review this offer again.`,
+        ),
+      };
+    }
     const input = { fill_noid_micro: body.fill_noid_micro === undefined ? null : body.fill_noid_micro, bob_noid: ps.bob_noid, eth_payout: ps.eth_payout, noid_payout: ps.noid_payout || null };
     const opts = { noidMode: ps.noid_mode === "remote" ? "remote" : "local", singleNodeOk: !(ethCfg && ethCfg.rpc2) };
     return { input, opts };

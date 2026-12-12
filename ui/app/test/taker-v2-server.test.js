@@ -302,7 +302,20 @@ test("TS-SV4: the Parano1d mode and the single-node rule come from the settings:
   const s2 = SETTINGS();
   s2.eth = { ...s2.eth, production: { ...s2.eth.production, rpc2: null } };
   W.env.setProgramSettings(s2);
+  // mainnet without a second Ethereum node: refused at review (and at take) with what to do, never a later bare prepare_failed
   const rv2 = await W.api("POST", "/api/orderbook/v2/review", ref(ev));
-  assert.equal(rv2.body.terms.noid_mode, "local");
-  assert.equal(rv2.body.terms.single_node_ok, false, "mainnet: never single-node, whatever the second node setting");
+  assert.equal(rv2.status, 409);
+  assert.equal(rv2.body.code, "NEEDS_TWO_ETH_NODES");
+  assert.match(rv2.body.error, /^A swap on Ethereum Mainnet checks every step against two RPC nodes .* Add a second RPC node for Ethereum Mainnet in Settings, then review this offer again\.$/);
+  const tk2 = await W.api("POST", "/api/orderbook/v2/take", { ...ref(ev), terms_hash: rv.body.terms_hash });
+  assert.equal(tk2.status, 409);
+  assert.equal(tk2.body.code, "NEEDS_TWO_ETH_NODES");
+  assert.equal(W.srv.takerService.manager() ? W.srv.takerService.manager().list().length : 0, 0, "no take was made");
+  // a second node set: reviewed again, never single-node on a mainnet
+  const s3 = SETTINGS();
+  W.env.setProgramSettings(s3);
+  const rv3 = await W.api("POST", "/api/orderbook/v2/review", ref(ev));
+  assert.equal(rv3.status, 200, JSON.stringify(rv3.body));
+  assert.equal(rv3.body.terms.noid_mode, "local");
+  assert.equal(rv3.body.terms.single_node_ok, false, "mainnet: never single-node, whatever the second node setting");
 });
