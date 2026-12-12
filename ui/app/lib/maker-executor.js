@@ -4317,6 +4317,7 @@ class MakerExecutor extends EventEmitter {
         board_stopped: false,
         board_released: false,
         unstarted_spends_revoked: false,
+        handover_checked: false,
         created_at: ts,
         updated_at: ts,
         pre_restart: false,
@@ -4584,6 +4585,10 @@ class MakerExecutor extends EventEmitter {
           }
         }
       } else if (action === "record_handover_check") {
+        if (swap.role === "alice" && swap.handover_checked !== true) {
+          swap.handover_checked = true;
+          this._persistState(now);
+        }
         if (swap.role === "alice" && !swap.funding_quarantined) {
           const hashlock = this._resolveSwapHashlock(swap, hv, null);
           try {
@@ -4663,6 +4668,22 @@ class MakerExecutor extends EventEmitter {
    * `reserveFundingOnce` validated but writes nothing; the tombstones and the outflow cap are burnt only when the vault
    * confirms a persisted `pending_tx` (see `_applyFreshFundHtlcResult`). A clean refusal releases everything and backs off.
    */
+  /**
+   * True while the maker's Alice swap has not had Bob's valid `checked`: its settlement tick and a fresh funding wait. swap-cli's tick
+   * (`--apply`) answers fund_noid, and records that intent, as soon as Alice's swap file exists, i.e. right after the bundle went out;
+   * acting on it would let anyone lock the vault's NOID until the refund height by taking an offer and walking away after the bundle.
+   * The record is `handover_checked` (false from the take, true at record_handover_check), else the hand-over's `checkedReached` (the
+   * live machine, else its persisted snapshot). A swap made by a take whose snapshot is gone stays gated (fail closed); only a record
+   * with neither the flag nor a snapshot (made outside handleGiftwrap: test seeds) is not gated.
+   */
+  _awaitingHandoverCheck(swap, hv) {
+    if (!swap || swap.role !== "alice" || swap.handover_checked === true) return false;
+    const live = hv || this._handovers.get(swap.swap_id) || null;
+    const snap = live ? live.snapshot() : swap.handover_snapshot;
+    if (snap && snap.checkedReached === true) return false;
+    return swap.handover_checked === false || !!snap;
+  }
+
   async _executeFreshFunding(swap, hv, hashlock, now) {
     // Clean-refusal back-off: a funding the vault refused before persisting anything is retried later, not every tick.
     if (Number.isSafeInteger(swap.funding_retry_after) && now < swap.funding_retry_after) {
@@ -4681,6 +4702,8 @@ class MakerExecutor extends EventEmitter {
       if (!adopted.known) return { dispatched: "fund_noid_unreconciled", txid: null };
       this._endFundingAttempt(swap, now); // the vault provably holds nothing of this swap: a fresh attempt is allowed
     }
+    // A fresh funding waits for Bob's signed `checked` (second line behind the tick gate; see _awaitingHandoverCheck).
+    if (this._awaitingHandoverCheck(swap, hv)) return { dispatched: "awaiting_handover_check", txid: null };
     // [C-5] Check mm-vault shard busy_pending_tx BEFORE funding.
     const shardBusy = await this._isVaultShardBusy(swap.vault_path);
     if (shardBusy.busy) {
@@ -5691,6 +5714,12 @@ class MakerExecutor extends EventEmitter {
               dispatched: null,
               skipped: "awaiting_swap_file",
             });
+            return;
+          }
+
+          // [v0.8.0] Alice's tick waits for Bob's signed `checked`: an applied tick in `created` records a fund_noid intent.
+          if (this._awaitingHandoverCheck(swap, hv)) {
+            results.push({ swap_id: swapId, phase: swap.phase, terminal_phase: null, dispatched: null, skipped: "awaiting_handover_check" });
             return;
           }
 

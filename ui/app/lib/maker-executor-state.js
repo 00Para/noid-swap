@@ -203,6 +203,8 @@ const SWAP_ENTRY_KEYS = new Set([
   "board_stopped",
   "board_released",
   "unstarted_spends_revoked",
+  // v0.8.0: false from the take until Bob's valid `checked` was recorded (record_handover_check); gates Alice's tick and funding
+  "handover_checked",
   "created_at",
   "updated_at",
   "pre_restart",
@@ -1417,6 +1419,7 @@ function validateSwapEntry(swapId, entry) {
     "board_stopped",
     "board_released",
     "unstarted_spends_revoked",
+    "handover_checked",
     "funding_quarantined",
     "funding_pending_reconciliation",
     "reveal_reverted",

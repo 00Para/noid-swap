@@ -862,6 +862,188 @@ test("2. Full E2E sell-noid: publish -> take -> accept -> bob_addresses -> bundl
   }
 });
 
+// ------------------------------------------------------------------ 2b / 2c. No tick, no funding before Bob's checked (found by the v0.8.0 taker real-binary E2E)
+
+/** A sell-noid take driven by a real taker HandoverV2 up to the maker's bundle: the maker's swap file exists, Bob has not joined. */
+async function upToBundle(dir, { reservation = false } = {}) {
+  const w = { clock: BASE_NOW, fundCalls: 0, ticks: 0, released: [], hashlockHex: "b2".repeat(32) };
+  const makerSk = N.generateSecretKey();
+  const takerSk = N.generateSecretKey();
+  const relay = makeRelayMock();
+  const quote = makeQuoteItem({ quote_id: "eth-eth-sell-t0-2b2b2b2b2b2b", side: "sell-noid", noid_micro: "2000000", quote_units: "200000000000000" });
+  const swapFile = path.join(dir, "alice.swap.json");
+  w.makeExec = () =>
+    new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => w.clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      vaultPath: path.join(dir, "mm-vault.json"),
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: { maxSwapNoidMicro: "5000000", maxHourlyNoidOutflowMicro: "10000000", maxDailyNoidOutflowMicro: "20000000" },
+      readQuotes: () => makeQuoteSnapshot({ now: w.clock, quotes: [quote] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      requireReservation: reservation,
+      adapters: makeLiveAdapters({
+        reserveSwap: async () => ({ ok: true }),
+        releaseSwap: async (a) => {
+          w.released.push({ id: a.swap.swap_id, outcome: a.outcome });
+          return { ok: true };
+        },
+        ledgerStatus: async () => ({ ok: true, reservations: [] }),
+        walletSetup: async () => ({ alice_noid: MAKER_NOID_SWAP, alice_counter_addr: MAKER_ETH_SWAP.address }),
+        prepareAlice: async (args) => {
+          const b = buildEthBundle({ hashlockHex: w.hashlockHex, hCreate: 1010, fillNoidMicro: args.fill_noid_micro, lockedQuoteUnits: args.locked_quote_units, bobNoid: args.bob_noid, bobEth: args.bob_counter_addr });
+          fs.writeFileSync(swapFile, "{}");
+          return { bundle_text: b.text, digest: b.digest, hashlock: b.hashlock, swap_file: swapFile };
+        },
+        fundHtlc: async () => {
+          w.fundCalls += 1;
+          return { ok: true, status: "submitted", txid: "f2".repeat(32), submit: { verdict: "sent" } };
+        },
+        // swap-cli's tick for Alice in `created` (applied: it records the intent): fund the NOID; it cannot know whether Bob checked
+        tickSwap: async () => {
+          w.ticks += 1;
+          return { phase: "created", action: "FundNoid" };
+        },
+      }),
+    });
+  w.exec = w.makeExec();
+  await w.exec.start(w.clock);
+  const orderD = (await w.exec.pollQuotes(w.clock)).published[0].order_d;
+  w.taker = new HV2.HandoverV2({
+    maker: false,
+    order: { d: orderD, pubkey: w.exec.makerPub, side: "sell-noid", chain: "eth", network: "sepolia", asset: "ETH", noid_micro: quote.noid_micro, quote_units: quote.quote_units, maker_noid: MAKER_NOID, maker_quote_addr: MAKER_ETH.address },
+    ourKey: N.getPublicKey(takerSk),
+    own: { bobNoid: TAKER_NOID },
+    hcLeadMax: 50,
+    minTakePowBits: 16,
+    sessionsDir: path.join(dir, "taker-sessions"),
+  });
+  w.taker.fact("nothing_funded", true, w.clock);
+  w.send = async (out) => {
+    for (const m of out.send) {
+      w.clock += 1;
+      const { wrap } = HV2.wrapMessageV2(m.content, takerSk, m.to, { now: w.clock, backdateS: 0 });
+      await w.exec.handleGiftwrap(wrap, w.clock);
+    }
+  };
+  let cursor = 0;
+  w.nextFromMaker = () => {
+    const u = HV2.unwrapMessageV2(relay.wraps[cursor++], takerSk);
+    assert.equal(u.ok, true);
+    w.clock += 1;
+    return w.taker.receive({ from: u.author, content: u.content, at: w.clock });
+  };
+  w.signAll = async (out) => {
+    for (const a of out.actions) {
+      if (a.action !== "sign_message") continue;
+      const o = w.taker.helperResult("sign_message", { purpose: a.args.purpose, signature: signEthEip191(a.args.text, TAKER_ETH.priv) }, w.clock);
+      await w.send(o);
+      await w.signAll(o);
+    }
+  };
+  await w.send(w.taker.start(w.clock));
+  w.swapId = w.taker.snapshot().swapId;
+  // accept -> Bob's addresses -> the maker prepares (its swap file is made) and sends the bundle
+  await w.send(w.nextFromMaker());
+  const oWallet = w.taker.helperResult("wallet_setup_bob", { bob_counter_addr: TAKER_ETH.address }, w.clock);
+  await w.send(oWallet);
+  await w.signAll(oWallet);
+  assert.equal(w.exec.state.activeSwaps[w.swapId].swap_file_ready, true, "the maker's swap file exists: the settlement tick would run");
+  assert.equal(relay.wraps.length, 2, "accept and bundle were sent");
+  return w;
+}
+
+test("2b. sell-noid: no applied tick and no funding before Bob's signed checked (also across a restart, and with the hand-over snapshot lost); after checked, exactly one funding", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const { swapId } = w;
+    for (let i = 0; i < 3; i++) {
+      w.clock += 5;
+      const r = await w.exec.tickActiveSwaps(w.clock);
+      assert.equal(r.ok, true);
+      assert.equal(r.results.find((x) => x.swap_id === swapId).skipped, "awaiting_handover_check");
+    }
+    assert.equal(w.ticks, 0, "no applied tick (it would record a fund_noid intent) before Bob's checked");
+    await w.exec.stop();
+    w.exec = w.makeExec();
+    await w.exec.start(w.clock);
+    w.clock += 5;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.fundCalls, 0, "no funding before Bob's checked, before or after a restart");
+    assert.equal(w.ticks, 0);
+    const sw = w.exec.state.activeSwaps[swapId];
+    assert.equal(sw.funding_intent_recorded, false);
+    assert.equal(sw.handover_checked, false);
+    // a lost snapshot fails closed: the funding gate alone (second line) still refuses
+    const machine = w.exec._handovers.get(swapId);
+    w.exec._handovers.delete(swapId);
+    try {
+      assert.equal(w.exec._awaitingHandoverCheck({ ...sw, handover_snapshot: null }, null), true, "flagged, no machine, no snapshot: gated");
+      const res = await w.exec._executeFreshFunding({ ...sw, handover_snapshot: null }, null, w.hashlockHex, w.clock);
+      assert.equal(res.dispatched, "awaiting_handover_check");
+      assert.equal(w.fundCalls, 0);
+    } finally {
+      w.exec._handovers.set(swapId, machine);
+    }
+
+    // Bob joins and checks: the maker funds once; later ticks do not fund again
+    const oBundle = w.nextFromMaker();
+    assert.ok(oBundle.actions.some((a) => a.action === "read_tip"));
+    const oTip = w.taker.fact("tip", 1000, w.clock);
+    await w.send(oTip);
+    assert.ok(oTip.actions.some((a) => a.action === "join_bob"));
+    await w.send(w.taker.helperResult("join_bob", { exit_code: 0, digest: sha256Hex(w.taker.snapshot().bundle.text) }, w.clock));
+    await w.send(w.taker.fact("bob_deposit_covered", true, w.clock));
+    const oReady = w.taker.fact("bob_approval_in_force", true, w.clock);
+    await w.send(oReady);
+    await w.signAll(oReady);
+    assert.equal(w.fundCalls, 1, "funded once Bob's checked arrived");
+    assert.equal(w.exec.state.activeSwaps[swapId].handover_checked, true);
+    for (let i = 0; i < 2; i++) {
+      w.clock += 5;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    assert.ok(w.ticks >= 1, "the settlement tick runs once checked");
+    assert.equal(w.fundCalls, 1, "exactly one funding");
+    assert.equal(w.exec.state.halted, false);
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2c. sell-noid: a taker who cancels after the bundle ends the swap aborted, its reservation released, nothing funded, no tick", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir, { reservation: true });
+    w.clock += 5;
+    await w.exec.tickActiveSwaps(w.clock);
+    await w.send(w.taker.cancel("user", w.clock));
+    for (let i = 0; i < 2; i++) {
+      w.clock += 5;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    await new Promise((r) => setImmediate(r));
+    const sw = w.exec.state.activeSwaps[w.swapId];
+    assert.equal(sw.terminal_phase, "aborted");
+    assert.equal(w.fundCalls, 0);
+    assert.equal(w.ticks, 0);
+    assert.deepEqual(w.released, [{ id: w.swapId, outcome: "aborted" }]);
+    assert.equal(w.exec.activeSwapCount(), 0);
+    assert.equal(w.exec.state.halted, false);
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
 // ------------------------------------------------------------------ 3. Full Mocked E2E buy-noid + ETH Nonce Serialization
 
 test("3. Full E2E buy-noid with serialized ETH nonce queue across concurrent counter-locks", async () => {
