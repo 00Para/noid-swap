@@ -817,3 +817,97 @@ test("TM18: a run.json that cannot be read for a while is tried again, never tak
   assert.ok(fails < 0);
   assert.equal(M.takeWraps.size, 1);
 });
+
+// ---------------------------------------------------------------- v0.8.0 audit P2-4: a swap folder whose taker-v2.json is gone never wedges a take
+
+const notATake = () => Object.assign(new Error("this swap folder was not made by a take"), { code: "NOT_A_TAKE" });
+
+test("TM19 (P2-4): before the take is sent, a folder that lost its taker-v2.json ends the take (origin_lost): nothing reaches the maker", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  P.callbacks.readRun = async () => {
+    throw notATake();
+  };
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const v = await waitPhase(m, r.take.take_id, "ended");
+  assert.equal(v.end.reason, "origin_lost");
+  assert.equal(M.takeWraps.size, 0, "no take was sent");
+  assert.equal(m.storeRef.canTake(makerPub, terms.order.d).ok, true, "the offer is free again");
+});
+
+test("TM20 (P2-4): sent, nothing funded, the folder lost its taker-v2.json: the hand-over is cancelled and the take ends (no silent wait)", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  let lost = false;
+  const readiness = P.callbacks.readiness;
+  P.callbacks.readiness = async (...a) => {
+    if (lost) throw notATake();
+    return readiness(...a);
+  };
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m, id, "funding");
+  lost = true;
+  const v = await waitPhase(m, id, "ended");
+  assert.equal(v.nothing_funded, true);
+  await until(() => M.received.includes("cancel"), WAIT, "the maker is told");
+  assert.equal(m.storeRef.canTake(makerPub, terms.order.d).ok, true);
+});
+
+test("TM21 (P2-4): after checked, the folder lost its taker-v2.json: the take stays live (money may be in the swap), says it needs the person, and still ends on the swap's outcome", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  let lost = false;
+  const outcome = P.callbacks.outcome;
+  const lostReads = [];
+  P.callbacks.outcome = async (runId, opts) => {
+    // as the program: a folder without its origin is refused, except the outcome's own read for a take whose origin is lost
+    if (lost && !(opts && opts.originLost === true)) throw notATake();
+    if (lost) lostReads.push(runId);
+    return outcome(runId);
+  };
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m, id, "funding");
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await waitPhase(m, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+  await M.apply(M.hv.fact("funding_sent", { txid: "ab".repeat(32) }, W.clock.t));
+  await waitPhase(m, id, "settling");
+  lost = true;
+  const v = await until(
+    () => {
+      m.step();
+      const s = m.status(id);
+      return s && s.error === "ORIGIN_LOST" ? s : null;
+    },
+    WAIT,
+    "the take says the folder needs the person",
+  );
+  assert.equal(v.end, null, "not ended");
+  assert.equal(v.phase, "settling");
+  assert.equal(m.storeRef.canTake(makerPub, terms.order.d).code, "LIVE_TAKE_EXISTS");
+  assert.ok(!M.received.includes("cancel"), "no cancel after checked");
+  // the page's words: needs you, Open swap, never "Retrying"
+  const TV2 = require("../lib/takeview");
+  const model = TV2.takeModel(v, W.clock.t);
+  assert.equal(model.title, "This swap needs you");
+  assert.deepEqual(model.actions, ["open_swap"]);
+  // the person finishes it on the swap screen: the outcome is still read (the folder as it is) and closes the take
+  P.outcomes.set(recOf(m, id).run_id, "refunded");
+  const done = await waitPhase(m, id, "done");
+  assert.equal(done.end.reason, "refunded");
+  assert.ok(lostReads.length >= 1 && lostReads.every((x) => x === recOf(m, id).run_id), "only the take's own run id is read without its origin");
+});

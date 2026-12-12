@@ -335,8 +335,18 @@ function createTakerV2Program(o = {}) {
     return { depositCovered, approvalInForce, nothingFunded };
   }
 
-  async function outcome(runId) {
-    const swap = own(runId);
+  /**
+   * outcome(runId, { originLost: true }): a read only, for a take whose folder lost its taker-v2.json after Bob checked (v0.8.0 audit P2-4): the run id is the
+   * take's own sealed record's, the folder is read as it is (open, no origin needed), so the take still ends when the person settles the swap on the swap screen.
+   * Every other callback keeps refusing that folder.
+   */
+  async function outcome(runId, opts = {}) {
+    let swap;
+    if (opts && opts.originLost === true) {
+      if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) fail("BAD_RUN", "not a run id");
+      swap = swapSet.get(runId);
+      if (!swap || !swap.executor) fail("NO_RUN", "the take's swap folder is not open");
+    } else swap = own(runId);
     const f = swapSet.facts(swap);
     if (f.role === "bob" && typeof f.phase === "string" && Object.prototype.hasOwnProperty.call(OUTCOME_OF_PHASE, f.phase)) return OUTCOME_OF_PHASE[f.phase];
     if (bobSwapFile(swap)) return f.unstarted === true ? "aborted" : null;

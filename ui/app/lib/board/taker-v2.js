@@ -471,6 +471,7 @@ class TakerV2Manager {
     // 2. its run.json is the terms (a read that fails is tried again later; a run.json that differs ends the take)
     const run = await this._runMatches(e);
     if (e.closed || run === "error") return undefined;
+    if (run === "origin_lost") return this._endUnsent(e, "origin_lost");
     if (run !== "match") return this._endUnsent(e, "run_mismatch");
     // 3. time left on the offer
     if (Number(e.rec.terms.order.expiration) - this.now() < this.o.minSendLeftS) return this._endUnsent(e, "offer_expiring");
@@ -497,14 +498,15 @@ class TakerV2Manager {
     return undefined;
   }
 
-  /** "match", "mismatch", or "error" (run.json could not be read, after a few tries). */
+  /** "match", "mismatch", "origin_lost" (the folder is open but its taker-v2.json is gone), or "error" (run.json could not be read, after a few tries). */
   async _runMatches(e) {
     for (let i = 0; i < RUN_READ_TRIES; i++) {
       if (e.closed) return "error";
       let settings;
       try {
         settings = await this.cb.readRun(e.rec.run_id);
-      } catch {
+      } catch (err) {
+        if (errCode(err) === "NOT_A_TAKE") return "origin_lost";
         await new Promise((r) => setTimeout(r, 200 * (i + 1)));
         continue;
       }
@@ -643,16 +645,37 @@ class TakerV2Manager {
       .then(run)
       .then(
         (r) => ({ ok: true, r }),
-        () => ({ ok: false, r: null }),
+        (err) => ({ ok: false, r: null, code: errCode(err) }),
       )
       .then((res) =>
         this._enqueue(e, () => {
           e.inflight.delete(name);
           if (!e.hv || e.rec.end !== null) return;
+          if (res.code === "NOT_A_TAKE") return this._originLost(e);
           // a result whose save failed is lost: the step is run again on the next step() (each one is safe to repeat)
           if (!this._apply(e, (hv) => apply(hv, res.ok ? res.r : null)) && e.error !== "MACHINE_ERROR") e.redoLocal = true;
         }),
       );
+  }
+
+  /**
+   * v0.8.0 audit P2-4: the take's swap folder is open but its taker-v2.json is gone (a folder made by a build that did not flush it, then a
+   * power loss), so every callback refuses it as not a take's. Never a silent wait: before the take is sent the take ends ("origin_lost"); sent
+   * with nothing funded, the hand-over is cancelled; once Bob checked (or money may be in the swap) the record stays, keep-awake stays on, and
+   * the take says it needs the person: the folder is an ordinary swap on the swap screen now, settled or refunded from there.
+   */
+  _originLost(e) {
+    if (e.closed || e.rec.end !== null || e.originLost) return undefined;
+    const hv = e.hv;
+    if (!hv) return this._endUnsent(e, "origin_lost");
+    const mayBeFunded = hv.s.checkedReached === true || hv.s.facts.nothingFunded !== true || (hv.s.stopped && hv.s.stopped.nothingFunded !== true);
+    if (!mayBeFunded && !hv.s.stopped) {
+      this._apply(e, (h) => h.cancel("helper", this.now()));
+      return undefined;
+    }
+    e.originLost = true;
+    this._changed(e);
+    return undefined;
   }
 
   _readinessFacts(hv, r) {
@@ -740,7 +763,7 @@ class TakerV2Manager {
     this._helper(
       e,
       "outcome",
-      () => this.cb.outcome(e.rec.run_id),
+      () => (e.originLost ? this.cb.outcome(e.rec.run_id, { originLost: true }) : this.cb.outcome(e.rec.run_id)),
       (hv, r) => {
         const empty = { send: [], actions: [], notes: [], stopped: null };
         if (typeof r !== "string" || !OUTCOMES.has(r)) return empty;
@@ -814,7 +837,7 @@ class TakerV2Manager {
   // ------------------------------------------------------------------ views
 
   _view(e) {
-    return this._viewOf(e.rec, e.hv, e.error);
+    return this._viewOf(e.rec, e.hv, e.originLost ? "ORIGIN_LOST" : e.error);
   }
 
   _viewOf(rec, hv, error) {

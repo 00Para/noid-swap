@@ -348,3 +348,61 @@ test("TS-SV4: the Parano1d mode and the single-node rule come from the settings:
   assert.equal(rv3.body.terms.noid_mode, "local");
   assert.equal(rv3.body.terms.single_node_ok, false, "mainnet: never single-node, whatever the second node setting");
 });
+
+test("TS-SV6 (v0.8.0 audit P2-4): a take's folder appears whole (taker-v2.json written before run.json, both flushed, then renamed into place); a crash mid-way leaves no swap folder; a half-made folder is removed at start", { timeout: 60_000 }, async (t) => {
+  const W = world(t);
+  const count = bobSteps(W);
+  const takerCallbacks = { readiness: async () => ({ depositCovered: false, approvalInForce: false, nothingFunded: true }), outcome: async () => null };
+  await W.start({ takerCallbacks });
+  const ev = K.offer();
+  W.srv.orderbookRoutes.book.ingest(ev);
+  const rv = await W.api("POST", "/api/orderbook/v2/review", ref(ev));
+  assert.equal(rv.status, 200, JSON.stringify(rv.body));
+  const tk = await W.api("POST", "/api/orderbook/v2/take", ref(ev, { terms_hash: rv.body.terms_hash }));
+  assert.equal(tk.status, 200, JSON.stringify(tk.body));
+  const takeId = tk.body.take.take_id;
+  const runId = await until(() => {
+    const v = W.srv.takerService.manager().status(takeId);
+    return (v && v.run_id) || null;
+  }, "the swap folder", WAIT);
+  const runs = () => fs.readdirSync(W.env.runsDir);
+  assert.equal(runs().some((n) => n.startsWith(".new-")), false, "no half-made folder is left");
+  const dir = path.join(W.env.runsDir, runId);
+  assert.equal(takerOrigin.readOrigin(dir).take_id, takeId);
+  assert.ok(fs.statSync(path.join(dir, "run.json")).isFile());
+
+  // the order inside create(): the origin is in the folder before run.json is, and both before the folder has its name
+  const rs = require("../lib/runsettings");
+  const realWrite = rs.write;
+  const origin = { ...takerOrigin.readOrigin(dir), take_id: "77".repeat(32) };
+  const terms = TT.bindTakerTerms(ev, { bob_noid: K.BOB_NOID, eth_payout: K.BOB_PAYOUT }, { now: W.clock.t }).terms;
+  const seen = [];
+  rs.write = (runDir, ...rest) => {
+    seen.push({ name: path.basename(runDir), origin: takerOrigin.readOrigin(runDir) !== null });
+    throw new Error("the process is killed here");
+  };
+  try {
+    assert.throws(() => W.srv.swapSet.create(TT.formOf(terms), { origin }), (e) => e && e.status === 500);
+  } finally {
+    rs.write = realWrite;
+  }
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].name, /^\.new-[0-9a-f]{32}$/, "run.json is written in the half-made folder");
+  assert.equal(seen[0].origin, true, "taker-v2.json is already there");
+  assert.equal(W.srv.swapSet.findByTakeId("77".repeat(32)), null, "no swap folder for that take");
+  assert.equal(runs().some((n) => n.startsWith(".new-")), false, "the half-made folder is removed");
+
+  // a crash that left one behind: the next start removes it; a name that is not a half-made swap folder is left alone
+  const left = path.join(W.env.runsDir, `.new-${"5e".repeat(16)}`);
+  fs.mkdirSync(left);
+  fs.writeFileSync(path.join(left, "run.json"), "{}\n");
+  const other = path.join(W.env.runsDir, ".new-notes");
+  fs.mkdirSync(other);
+  await W.stop();
+  W.env.choose.file = null;
+  await W.start({ takerCallbacks });
+  assert.equal(fs.existsSync(left), false, "the half-made folder is gone");
+  assert.equal(fs.existsSync(other), true, "anything else is kept");
+  assert.equal(W.srv.swapSet.findByTakeId(takeId).id, runId, "the take's own folder is found again");
+  assert.equal(count.join, 0);
+});

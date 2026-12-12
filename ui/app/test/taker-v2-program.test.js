@@ -76,6 +76,13 @@ test("TS-PC1: a folder no take made is refused by every callback; a bad run id t
     await assert.rejects(cb[name]("../x", ...args), { code: "BAD_RUN" }, name);
   }
   assert.equal(plain.executor.calls.length, 0, "no step ran");
+  // P2-4: a take whose folder lost its origin reads its outcome as it is (a read only); a bad run id is still refused
+  plain.facts = { ...plain.facts, phase: "refunded" };
+  assert.equal(await cb.outcome(plain.id, { originLost: true }), "refunded");
+  await assert.rejects(cb.outcome("../x", { originLost: true }), { code: "BAD_RUN" });
+  await assert.rejects(cb.outcome("0f".repeat(16), { originLost: true }), { code: "NO_RUN" });
+  await assert.rejects(cb.outcome(plain.id, { originLost: "yes" }), { code: "NOT_A_TAKE" }, "only the exact flag");
+  assert.equal(plain.executor.calls.length, 0, "still no step ran");
 });
 
 test("TS-PC2: one join per folder: concurrent callers share one run; exit 3 (the swap file exists) reports its digest, never a second join", async (t) => {

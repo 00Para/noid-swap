@@ -123,6 +123,38 @@ function writeNew(file, text) {
   fs.writeFileSync(file, text, { flag: "wx", mode: 0o600 });
 }
 
+/** writeNew, flushed to the disk before it returns (a new swap's files outlive a power loss). */
+function writeNewDurable(file, text) {
+  const fd = fs.openSync(file, "wx", 0o600);
+  try {
+    fs.writeSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Flushes a folder's entries (its new names) to the disk. Windows cannot open a folder for this (and makes renames durable itself), and
+ * some file systems refuse it: those are skipped; any other failure throws.
+ */
+function fsyncDir(dir) {
+  if (process.platform === "win32") return;
+  let fd = null;
+  try {
+    fd = fs.openSync(dir, "r");
+    fs.fsyncSync(fd);
+  } catch (e) {
+    if (!(e && ["EINVAL", "ENOTSUP", "EISDIR", "EPERM", "EBADF"].includes(e.code))) throw e;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+/** A new swap's folder while it is being made (".new-<id>"): the scan skips it (its name starts with "."), the startup scan removes it. */
+const NEW_DIR_PREFIX = ".new-";
+const NEW_DIR_RE = /^\.new-[0-9a-f]{32}$/;
+
 /** [x, y, z] of "x.y.z", or null. */
 function versionTuple(v) {
   const m = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(String(v));
@@ -217,6 +249,11 @@ class SwapSet {
       names = [];
     }
     for (const name of names.sort()) {
+      // a folder a crash left half made (nothing in it was ever used: the swap key is made only once the folder has its name)
+      if (isStartupScan && NEW_DIR_RE.test(name)) {
+        this.removeNew(path.join(this.program.runsDir, name));
+        continue;
+      }
       if (name.startsWith(".")) continue; // .ended and the like: never a swap
       if (name.startsWith(PRACTICE_PREFIX)) continue; // a practice swap lives in memory only (lib/practice.js): a folder of that name is never opened, listed or refused
       let startupSeeded = isStartupScan;
@@ -1210,6 +1247,9 @@ class SwapSet {
    * No Bob term has a default: every term is a field of the form (or of the offer he approved: the board's own path), never the bundle.
    * `opts.origin` (the in-app v2 taker only, never a page's request): the take that makes this Bob folder (lib/board/taker-origin.js), written as taker-v2.json in
    * the same step as run.json, so the folder of a take is found again after a crash.
+   * v0.8.0 audit P2-4: the folder is made whole under ".new-<id>" (taker-v2.json first, then run.json and the rest, each flushed, then the folder), and only then
+   * renamed to its id and the runs folder flushed. A crash or a power loss leaves either no swap folder (the take makes it again) or a whole one, never a folder
+   * without its origin that the ordinary steps would take for a plain swap.
    */
   create(fields, opts = {}) {
     let origin = null;
@@ -1253,16 +1293,28 @@ class SwapSet {
     }
     const id = settings.run_id;
     const dir = path.join(this.program.runsDir, id);
+    const building = path.join(this.program.runsDir, `${NEW_DIR_PREFIX}${id}`);
+    let renamed = false;
     try {
-      this.program.makeOwnerOnlyDir(dir);
-      fs.mkdirSync(path.join(dir, "pub"), { recursive: true, mode: 0o700 });
-      runsettings.write(dir, settings, { create: true });
-      writeNew(path.join(dir, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`);
-      writeNew(path.join(dir, "vault-check.json"), `${JSON.stringify({ v: 1, check: key })}\n`);
-      if (origin) writeNew(path.join(dir, takerOrigin.FILE), `${JSON.stringify(origin)}\n`);
+      if (fs.existsSync(dir)) throw new Error("the swap's folder already exists");
+      this.program.makeOwnerOnlyDir(building);
+      fs.mkdirSync(path.join(building, "pub"), { recursive: true, mode: 0o700 });
+      if (origin) writeNewDurable(path.join(building, takerOrigin.FILE), `${JSON.stringify(origin)}\n`);
+      runsettings.write(building, settings, { create: true }); // flushed by runsettings itself
+      writeNewDurable(path.join(building, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`);
+      writeNewDurable(path.join(building, "vault-check.json"), `${JSON.stringify({ v: 1, check: key })}\n`);
+      fsyncDir(path.join(building, "pub"));
+      fsyncDir(building);
+      if (fs.existsSync(dir)) throw new Error("the swap's folder already exists");
+      fs.renameSync(building, dir);
+      renamed = true;
+      fsyncDir(this.program.runsDir);
     } catch {
-      this.removeNew(dir);
-      throw bad(500, "the swap's folder could not be made");
+      // after the rename the folder is whole: only the runs folder's flush failed, and the swap is opened as made
+      if (!renamed) {
+        this.removeNew(building);
+        throw bad(500, "the swap's folder could not be made");
+      }
     }
     const r = this.open(id, { startupSeeded: false });
     if (!r.ok) {

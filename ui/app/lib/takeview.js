@@ -53,6 +53,7 @@
     local_step_failed: ["bad", "A step on this computer failed", "Your swap wallet or signature step did not finish. Nothing of yours was locked. Try again."],
     prepare_failed: ["bad", "The swap could not be set up", "This program could not make the swap folder. Check Settings (nodes and addresses) and try again."],
     run_mismatch: ["bad", "The swap could not be set up", "The swap folder does not match the reviewed terms. Nothing was sent. Try again."],
+    origin_lost: ["bad", "The swap could not be set up", "The swap folder was not saved completely (the computer stopped while it was written). Nothing was sent. Try again."],
     stopped: ["neutral", "The take stopped", "Nothing of yours was locked."],
   });
 
@@ -190,6 +191,18 @@
       if (!funded && step <= 2) a.push("cancel");
       return a;
     };
+    if (tk.error === "ORIGIN_LOST") {
+      // P2-4: the folder lost its take file after Bob checked: the program cannot finish it as a take; the swap screen can
+      return {
+        tone: "bad",
+        title: "This swap needs you",
+        text: "Its swap folder lost the file that marks it as this take (the computer stopped while it was written). Open it on the swap screen, where it goes on as an ordinary swap: check the contract line there yourself before any lock, then claim or refund from there.",
+        step,
+        countdown: null,
+        actions: hasRun ? ["open_swap"] : [],
+        ended: false,
+      };
+    }
     if (tk.error) {
       return {
         tone: "warn",
