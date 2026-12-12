@@ -963,8 +963,20 @@ test("mainnet: the engine gets the fee cap live.js requires to claim (--mainnet 
       assert.equal(fields.allowProduction, true);
       assert.ok(args.includes("--mainnet"), args.join(" "));
       assert.equal(args[args.indexOf("--max-fee-gwei") + 1], "30");
-      assert.equal(args[args.indexOf("--priority-fee-gwei") + 1], "0.1");
+      assert.equal(args[args.indexOf("--priority-fee-gwei") + 1], "1");
       assert.equal(fields.cli.ethFeeCeilingFactor, 3, "a replacement stays under the app's 100 gwei mainnet cap");
+      // live.js takes that claim at any base fee its cap covers (a claim needs the cap at twice the base fee): the 1 gwei tip clears the
+      // tip floor (a tenth of the base fee, never above 1 gwei), where 0.1 was refused above a 1 gwei base fee
+      const live = require("../../eth/scripts/live.js");
+      const GW = 1_000_000_000n;
+      const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: "30", priorityFeeGwei: "1" }, 1);
+      const claimAt = (bfGwei, tipWei) =>
+        live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: BigInt(bfGwei) * GW }) }, fees, 2n, true, "claim", tipWei, 1);
+      for (const bf of [1, 2, 15]) await claimAt(bf, GW);
+      await assert.rejects(claimAt(2, GW / 10n), /below a tenth of the latest base fee/, "the old 0.1 gwei tip");
+      // a fully raised replacement (3x: 90 gwei cap, 3 gwei tip) is still taken
+      const raised = live.feeOverrides({ mainnet: true, maxFeeGwei: "90", priorityFeeGwei: "3" }, 1);
+      await live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: 40n * GW }) }, raised, 2n, true, "claim", 3n * GW, 1);
     } else {
       for (const k of ["ethMaxFeeGwei", "ethPriorityFeeGwei", "ethFeeCeilingFactor"]) assert.equal(k in fields.cli, false, k);
       for (const f of ["--mainnet", "--max-fee-gwei", "--priority-fee-gwei"]) assert.equal(args.includes(f), false, f);
