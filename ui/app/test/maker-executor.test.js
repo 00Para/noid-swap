@@ -1296,6 +1296,40 @@ test("2f. P2-1: lagKindOf files every swap-cli lag message under its own node (w
   assert.deepEqual(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 1 } }, { chain: "eth", network: "rehearsal" }), { lag: null }, "a local chain makes no blocks while idle");
 });
 
+test("2g. P2-3 (v0.8.0 audit): a swap funded by a build from before the hand-over gate (no handover_checked, a snapshot short of checked) is still ticked, so it claims or refunds; an unfunded one stays gated", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const { swapId } = w;
+    const sw = w.exec.state.activeSwaps[swapId];
+    const hv = w.exec._handovers.get(swapId);
+    assert.notEqual(hv.snapshot().checkedReached, true, "Bob has not checked");
+    // each funding marker on its own ends the gate, with the flag absent (old builds) or false
+    const legacy = { ...sw };
+    delete legacy.handover_checked;
+    assert.equal(w.exec._awaitingHandoverCheck(legacy, hv), true, "no marker: gated (fail closed)");
+    for (const mark of [{ funding_intent_recorded: true }, { funded_txid: "f2".repeat(32) }, { funding_attempt_kind: "fund_htlc" }, { counter_lock_recorded: true }]) {
+      assert.equal(w.exec._awaitingHandoverCheck({ ...legacy, ...mark }, hv), false, JSON.stringify(mark));
+      assert.equal(w.exec._awaitingHandoverCheck({ ...sw, ...mark, handover_snapshot: null }, null), false, `${JSON.stringify(mark)}, snapshot lost`);
+    }
+    // end to end: the old build funded it (intent recorded and a txid) without the flag: the settlement tick runs
+    w.clock += 5;
+    let r = await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(r.results.find((x) => x.swap_id === swapId).skipped, "awaiting_handover_check");
+    delete sw.handover_checked;
+    sw.funding_intent_recorded = true;
+    sw.funded_txid = "f2".repeat(32);
+    w.clock += 5;
+    r = await w.exec.tickActiveSwaps(w.clock);
+    assert.notEqual(r.results.find((x) => x.swap_id === swapId).skipped, "awaiting_handover_check", JSON.stringify(r.results));
+    assert.ok(w.ticks >= 1, "the funded legacy swap is ticked");
+    assert.equal(w.fundCalls, 0, "and never funded again");
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
 test("2c. sell-noid: a taker who cancels after the bundle ends the swap aborted, its reservation released, nothing funded, no tick", async () => {
   const dir = makeTempDir();
   try {

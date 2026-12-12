@@ -4808,9 +4808,13 @@ class MakerExecutor extends EventEmitter {
    * The record is `handover_checked` (false from the take, true at record_handover_check), else the hand-over's `checkedReached` (the
    * live machine, else its persisted snapshot). A swap made by a take whose snapshot is gone stays gated (fail closed); only a record
    * with neither the flag nor a snapshot (made outside handleGiftwrap: test seeds) is not gated.
+   * v0.8.0 audit P2-3: a swap whose funding already went out or was attempted (an intent recorded, a funding txid, an attempt kind, a
+   * counter lock) is never gated: that is past what the gate guards, and only its tick claims or refunds it. A build from before the gate
+   * (53e4ff9) could fund with no `handover_checked` and a snapshot short of `checked`: gated, it would never be ticked again.
    */
   _awaitingHandoverCheck(swap, hv) {
     if (!swap || swap.role !== "alice" || swap.handover_checked === true) return false;
+    if (swap.funding_intent_recorded || swap.funded_txid || swap.funding_attempt_kind || swap.counter_lock_recorded) return false;
     const live = hv || this._handovers.get(swap.swap_id) || null;
     const snap = live ? live.snapshot() : swap.handover_snapshot;
     if (snap && snap.checkedReached === true) return false;
