@@ -111,6 +111,7 @@ function world() {
     };
     const wrapped = {
       subscribe: (...a) => p.subscribe(...a),
+      forget: (...a) => p.forget(...a),
       on: (...a) => p.on(...a),
       off: (...a) => p.off(...a),
       publish: (ev, ...a) => {
@@ -910,4 +911,68 @@ test("TM21 (P2-4): after checked, the folder lost its taker-v2.json: the take st
   const done = await waitPhase(m, id, "done");
   assert.equal(done.end.reason, "refunded");
   assert.ok(lostReads.length >= 1 && lostReads.every((x) => x === recOf(m, id).run_id), "only the take's own run id is read without its origin");
+});
+
+// ---------------------------------------------------------------- v0.8.0 audit P2-5: wraps for a take's key are opened at most 60 a minute
+
+test("TM22 (P2-5): a burst of strangers' wraps for the take's key opens at most 60 a minute; oversized, future and ancient wraps are never opened; the maker's message held back by the cap still arrives after the minute", { timeout: 60_000 }, async (t) => {
+  const W = world();
+  t.after(W.cleanup);
+  const { ev, terms, hash } = bind(W);
+  const P = fakeProgram();
+  const m = await W.manager(P);
+  const M = await testMaker(W, terms);
+  const r = m.take(ev, INPUT, { termsHash: hash });
+  const id = r.take.take_id;
+  await waitPhase(m, id, "funding");
+  P.ready = { depositCovered: true, approvalInForce: true, nothingFunded: true };
+  await waitPhase(m, id, "checked_sent");
+  await until(() => M.hv.phase === "checked", WAIT, "maker accepted checked");
+  const rec = recOf(m, id);
+  const takerSk = Buffer.from(rec.taker_sk, "hex");
+  // count the take's own openings (the maker's machine opens its own wraps with its own key)
+  const realUnwrap = HV2.unwrapMessageV2;
+  let opened = 0;
+  HV2.unwrapMessageV2 = (w, sk, ...rest) => {
+    if (Buffer.isBuffer(sk) && sk.equals(takerSk)) opened++;
+    return realUnwrap(w, sk, ...rest);
+  };
+  t.after(() => {
+    HV2.unwrapMessageV2 = realUnwrap;
+  });
+  const p = W.pool();
+  await p.ready(2);
+  const stranger = N.generateSecretKey();
+  const giftwrap = require("../lib/board/giftwrap");
+  const junk = (now) => giftwrap.wrap({ kind: 14, content: `noise ${Math.random()}` }, stranger, rec.taker_pub, { now, backdateS: 0 }).wrap;
+  // never opened: dated ahead, older than the backdate window before the take, too large
+  const ahead = junk(W.clock.t + 3600);
+  const ancient = junk(rec.created_at - 3 * 86400);
+  for (const w of [ahead, ancient]) await p.publish(w);
+  // 100 strangers' wraps at once
+  for (let i = 0; i < 100; i++) await p.publish(junk(W.clock.t));
+  // the maker's own messages earlier in this (test clock) minute count too: the take opens 60 wraps in the minute, no more
+  const entry = m.entries.get(id);
+  await until(() => entry.unwraps.n >= 60, WAIT, "the cap's worth of openings");
+  await new Promise((res) => setTimeout(res, 300));
+  assert.equal(entry.unwraps.n, 60, "at most 60 openings in the minute");
+  assert.ok(opened <= 60 && opened >= 50, `the burst's own openings (${opened})`);
+  assert.equal(entry.unwrapDropped, true, "the rest were held back, not marked seen");
+  // the maker's real message in the same minute: held back by the cap, not lost
+  await M.apply(M.hv.fact("funding_sent", { txid: "ab".repeat(32) }, W.clock.t));
+  const before = opened;
+  await new Promise((res) => setTimeout(res, 300));
+  m.step();
+  assert.equal(opened, before);
+  assert.notEqual(m.status(id).phase, "settling", "not opened yet");
+  // the minute is over: the subscription is renewed, the relays send it again, and it is opened (seen strangers' wraps are not reopened)
+  W.clock.t += 61;
+  await waitPhase(m, id, "settling");
+  assert.ok(opened <= before + 60, `at most one more minute's worth (${opened})`);
+  const after = opened;
+  const big = { ...junk(W.clock.t), content: "x".repeat(130000) };
+  m._onWrap(big);
+  m._onWrap(ahead);
+  m._onWrap(ancient);
+  assert.equal(opened, after, "never opened: too large, dated ahead, ancient");
 });

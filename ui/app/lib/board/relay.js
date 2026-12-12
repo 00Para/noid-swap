@@ -569,6 +569,15 @@ class RelayPool extends EventEmitter {
     }
   }
 
+  /**
+   * Forgets a note id, so the relays' answer to the next REQ delivers it again: for a reader that held a note back unopened (the v2 taker's
+   * cap on opening wraps, v0.8.0 audit P2-5). Its signature is checked again then.
+   */
+  forget(id) {
+    if (typeof id !== "string") return;
+    for (const r of this.relays.values()) r.seen.delete(id);
+  }
+
   hasSeen(id) {
     for (const other of this.relays.values()) if (other.seen.has(id)) return true;
     return false;

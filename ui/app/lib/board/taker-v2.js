@@ -74,6 +74,13 @@ const MAX_SEEN_WRAPS = 1024;
 /** The hand-over phases reached only after Bob's join digest equalled the maker's bundle message digest. */
 const CHECK_RECORD_PHASES = new Set(["await_ready", "bob_signing_checked", "checked_sent", "watching"]);
 const MAX_INBOX = 32;
+// v0.8.0 audit P2-5: anyone can send a wrap tagged with a take's key, and each costs a signature check and two decryptions before its author
+// is known. A take's wraps are checked for size and time first (cheap), then at most UNWRAPS_PER_MIN are opened a minute; one held back by
+// that cap (or by MAX_INBOX) is not marked seen, the pool forgets it (pool.forget), and the subscription is renewed once the minute is over,
+// so the relays send it again: held back, never lost, and nothing kept in memory.
+const UNWRAPS_PER_MIN = 60;
+const WRAP_FUTURE_SKEW_S = 600; // a wrap is backdated, never dated ahead (giftwrap.wrap): more than this ahead of our clock is not a maker's
+const WRAP_PAST_SLACK_S = 3600; // the maker's backdate window (giftwrap.TWO_DAYS) before the take was made, plus this
 const MAX_RELAYS = 8;
 const RUN_ID_RE = /^[0-9a-f]{32}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -235,6 +242,17 @@ class TakerV2Manager {
           for (const m of msgs) this._receive(e, m);
         });
       }
+      // P2-5: wraps were left unopened by the cap: once its minute is over, ask the relays again (the seen ones are skipped unopened)
+      if (e.unwrapDropped && at - e.unwraps.start >= 60 && e.sub) {
+        e.unwrapDropped = false;
+        try {
+          e.sub.close();
+        } catch {
+          /* closing */
+        }
+        e.sub = null;
+        this._subscribe(e);
+      }
       if (hv.s.stopped || hv.s.finished) {
         if (!e.ending) this._enqueue(e, () => this._afterEnd(e));
       } else this._enqueue(e, () => this._apply(e, (h) => h.tick(this.now())));
@@ -303,6 +321,8 @@ class TakerV2Manager {
       sub: null,
       seen: new Set(),
       inbox: 0,
+      unwraps: { start: 0, n: 0 }, // P2-5: decryptions in the current minute
+      unwrapDropped: false, // P2-5: a wrap was left unopened (the cap): renew the subscription when the minute is over
       retryInbox: [],
       redoLocal: false,
       published: new Set(), // seqs a relay took (before the record says so)
@@ -729,9 +749,23 @@ class TakerV2Manager {
       if (ps.length !== 1) return;
       const e = this.byPub.get(ps[0][1]);
       if (!e || e.closed || !e.hv || e.rec.end !== null || e.seen.has(ev.id)) return;
-      e.seen.add(ev.id);
-      if (e.seen.size > MAX_SEEN_WRAPS) e.seen.delete(e.seen.values().next().value);
-      if (e.inbox >= MAX_INBOX) return;
+      const seen = () => {
+        e.seen.add(ev.id);
+        if (e.seen.size > MAX_SEEN_WRAPS) e.seen.delete(e.seen.values().next().value);
+      };
+      // P2-5: the cheap checks first: no maker's wrap is this large, dated ahead, or older than the backdate window before the take
+      const now = this.now();
+      if (typeof ev.content !== "string" || ev.content.length > giftwrap.MAX_WRAP_CONTENT) return seen();
+      if (!Number.isSafeInteger(ev.created_at) || ev.created_at > now + WRAP_FUTURE_SKEW_S || ev.created_at < e.rec.created_at - giftwrap.TWO_DAYS - WRAP_PAST_SLACK_S) return seen();
+      // then the caps, before any signature check or decryption; a wrap they hold back is not marked seen
+      if (now - e.unwraps.start >= 60) e.unwraps = { start: now, n: 0 };
+      if (e.inbox >= MAX_INBOX || e.unwraps.n >= UNWRAPS_PER_MIN) {
+        e.unwrapDropped = true;
+        if (typeof this.pool.forget === "function") this.pool.forget(ev.id);
+        return undefined;
+      }
+      e.unwraps.n++;
+      seen();
       const u = HV2.unwrapMessageV2(ev, e.sk);
       if (!u.ok || u.author !== e.rec.terms.order.pubkey || u.msg.swap !== e.rec.swap_id || u.msg.taker !== e.rec.taker_pub) return;
       e.inbox++;
