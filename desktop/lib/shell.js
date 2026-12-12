@@ -587,6 +587,8 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
         vault,
         execPath: proc.execPath,
         hostScript: path.join(rootDir, "ui", "app", "lib", "maker-host.js"),
+        // a new halt of the engine: one fixed-text OS alert (notify.js rate-limits it)
+        alert: (kind) => notifier.notify(kind),
         platform,
         dialog: {
           // the confirmation is the main process's own dialog: the page cannot answer it

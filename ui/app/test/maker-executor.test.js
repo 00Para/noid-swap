@@ -595,6 +595,94 @@ test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli wr
   }
 });
 
+test("1f. F5 node lag (Sepolia soak): a lagging Parano1d node is a wait, never a breaker count: no new offers until a fresh block lands, then offers resume with no click; only 30 minutes of unbroken lag halts", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const relay = makeRelayMock();
+    let lag = false;
+    let n = 0;
+    const LAG = "swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)";
+    const exec = nExecutor(
+      dir,
+      {
+        mmVaultSync: async () => {
+          if (lag) throw new Error(LAG);
+          return fullVaultStatus();
+        },
+      },
+      clock,
+      {
+        relay,
+        vaultIdleSyncIntervalS: 0,
+        readQuotes: () => {
+          n += 1;
+          return makeQuoteSnapshot({ now: clock.t, quotes: [makeQuoteItem({ quote_id: `eth-eth-sell-t0-lag${String(n).padStart(8, "0")}`, valid_from: clock.t, expires_at: clock.t + 3600 })] });
+        },
+      },
+    );
+    exec.on("error", () => {});
+    exec.on("degraded", () => {});
+    const cleared = [];
+    exec.on("node-lag-cleared", () => cleared.push(clock.t));
+    await exec.start(clock.t);
+    const first = await exec.pollQuotes(clock.t);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const openNow = () => Object.values(exec.state.quoteMap).filter((q) => q.status === "open").length;
+    assert.equal(openNow(), 1);
+
+    // a 6-minute gap between blocks: the sync is refused; nothing counts towards the breaker; new offers are withdrawn and held
+    lag = true;
+    for (let i = 0; i < 6; i++) {
+      clock.t += 30;
+      await exec.tickActiveSwaps(clock.t);
+    }
+    assert.equal(exec.state.consecutiveSettlementErrors, 0);
+    assert.equal(exec.state.halted, false);
+    assert.equal(exec.nodeLag().since, BASE_NOW + 30);
+    assert.match(exec.nodeLag().reason, /node lags/);
+    const held = await exec.pollQuotes(clock.t);
+    assert.equal(held.code, "NODE_LAG");
+    assert.equal(held.waiting, true);
+    assert.equal(exec.waiting.code, "NODE_LAG");
+    assert.equal(openNow(), 0, "the offer was withdrawn");
+
+    // the next block lands: the sync is clean, the lag is over, and offers come back on the next poll with no click
+    lag = false;
+    clock.t += 30;
+    await exec.tickActiveSwaps(clock.t);
+    assert.equal(exec.nodeLag(), null);
+    assert.deepEqual(cleared, [clock.t]);
+    const back = await exec.pollQuotes(clock.t);
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(exec.waiting, null);
+    assert.equal(openNow(), 1);
+
+    // lag again, unbroken: a wait until 30 minutes, then a halt the person clears
+    lag = true;
+    clock.t += 60;
+    await exec.tickActiveSwaps(clock.t);
+    const from = exec.nodeLag().since;
+    assert.equal(from, clock.t);
+    while (clock.t + 60 < from + 1800) {
+      clock.t += 60;
+      await exec.tickActiveSwaps(clock.t);
+      const r = await exec.pollQuotes(clock.t);
+      assert.equal(r.code, "NODE_LAG", `still a wait at ${clock.t - from} s`);
+    }
+    assert.equal(exec.state.halted, false);
+    clock.t = from + 1800;
+    const h = await exec.pollQuotes(clock.t);
+    assert.equal(h.code, "NODE_LAG_PERSISTENT");
+    assert.equal(exec.state.halted, true);
+    assert.ok(exec.state.haltReasons.includes("NODE_LAG_PERSISTENT"));
+    assert.equal(exec.state.consecutiveSettlementErrors, 0);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
 test("1e. Safety reasons from the producer (contract code hash / I11, T21, wrong chain, checkpoint, successor, corrupt records) stay a sticky halt; node lag stays a wait", async () => {
   const sticky = [
     "dual-RPC Ethereum HTLC bytecode hash disagreement: primary=0xaa vs second=0xbb",
@@ -866,7 +954,7 @@ test("2. Full E2E sell-noid: publish -> take -> accept -> bob_addresses -> bundl
 
 /** A sell-noid take driven by a real taker HandoverV2 up to the maker's bundle: the maker's swap file exists, Bob has not joined. */
 async function upToBundle(dir, { reservation = false } = {}) {
-  const w = { clock: BASE_NOW, fundCalls: 0, ticks: 0, released: [], hashlockHex: "b2".repeat(32) };
+  const w = { clock: BASE_NOW, fundCalls: 0, fundTries: 0, fundLag: 0, ticks: 0, released: [], hashlockHex: "b2".repeat(32) };
   const makerSk = N.generateSecretKey();
   const takerSk = N.generateSecretKey();
   const relay = makeRelayMock();
@@ -902,6 +990,12 @@ async function upToBundle(dir, { reservation = false } = {}) {
           return { bundle_text: b.text, digest: b.digest, hashlock: b.hashlock, swap_file: swapFile };
         },
         fundHtlc: async () => {
+          w.fundTries += 1;
+          // F5: swap-cli refuses fund-htlc while the Parano1d node lags (nothing is sent)
+          if (w.fundLag > 0) {
+            w.fundLag -= 1;
+            throw new Error("swap-cli failed: error: Parano1d preflight failed (refusing fund-htlc): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)");
+          }
           w.fundCalls += 1;
           return { ok: true, status: "submitted", txid: "f2".repeat(32), submit: { verdict: "sent" } };
         },
@@ -1012,6 +1106,46 @@ test("2b. sell-noid: no applied tick and no funding before Bob's signed checked 
     }
     assert.ok(w.ticks >= 1, "the settlement tick runs once checked");
     assert.equal(w.fundCalls, 1, "exactly one funding");
+    assert.equal(w.exec.state.halted, false);
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2d. sell-noid, F5: fund-htlc refused on a lagging Parano1d node after Bob's check is a wait: no breaker count, no halt; the settlement tick funds exactly once when a fresh block lands", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const swapId = w.swapId;
+    w.fundLag = 1000;
+    const oBundle = w.nextFromMaker();
+    assert.ok(oBundle.actions.some((a) => a.action === "read_tip"));
+    await w.send(w.taker.fact("tip", 1000, w.clock));
+    await w.send(w.taker.helperResult("join_bob", { exit_code: 0, digest: sha256Hex(w.taker.snapshot().bundle.text) }, w.clock));
+    await w.send(w.taker.fact("bob_deposit_covered", true, w.clock));
+    const oReady = w.taker.fact("bob_approval_in_force", true, w.clock);
+    await w.send(oReady);
+    await w.signAll(oReady);
+    assert.ok(w.fundTries >= 1, "the funding was tried on Bob's check");
+    assert.equal(w.fundCalls, 0, "and refused: the node lags");
+    assert.equal(w.exec.state.activeSwaps[swapId].handover_checked, true);
+    assert.ok(w.exec.nodeLag(), "the lag is on record");
+    for (let i = 0; i < 2; i++) {
+      w.clock += 5;
+      const r = await w.exec.tickActiveSwaps(w.clock);
+      assert.ok(r.results.some((x) => x.swap_id === swapId && x.skipped === "node_lag"), JSON.stringify(r.results));
+    }
+    assert.equal(w.exec.state.consecutiveSettlementErrors, 0, "a lag never counts towards the breaker");
+    assert.equal(w.exec.state.halted, false);
+    // the next block: fund-htlc goes through, once
+    w.fundLag = 0;
+    for (let i = 0; i < 3; i++) {
+      w.clock += 5;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    assert.equal(w.fundCalls, 1, "funded exactly once");
+    assert.equal(Object.keys(w.exec.state.fundedSwapIds).length, 1);
     assert.equal(w.exec.state.halted, false);
     await w.exec.stop();
   } finally {

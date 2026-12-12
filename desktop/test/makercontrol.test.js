@@ -842,6 +842,28 @@ test("an engine that stops says why: its own error, else its last stderr line, s
 
 // ---- Sepolia soak fixes (v0.8.0): built-in prices, the live check, the producer's restart, node changes ----
 
+test("F5 + halt alert: the engine's node lag reaches the panel status; a new halt raises one fixed-text OS alert, not again while it stays halted", async (t) => {
+  const alerts = [];
+  const r = rig(t, { alert: (k) => alerts.push(k) });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+  const ok = { activeSwaps: [], recoveryPending: false, degraded: false, halted: false, haltReasons: [] };
+  host.say({ ...ok, nodeLag: { since: 1797041783, reason: "tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)" }, waiting: { code: "NODE_LAG", reasons: ["node lags (F5)"] } });
+  assert.deepEqual(r.ctl.status().nodeLag, { since: 1797041783, reason: "tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)" });
+  assert.equal(r.ctl.status().waiting.code, "NODE_LAG");
+  assert.equal(r.ctl.status().quoting, false);
+  assert.deepEqual(alerts, []);
+  host.say({ ...ok, nodeLag: null });
+  assert.equal(r.ctl.status().nodeLag, null);
+  host.say({ ...ok, halted: true, haltReasons: ["NODE_LAG_PERSISTENT"] });
+  host.say({ ...ok, halted: true, haltReasons: ["NODE_LAG_PERSISTENT"] });
+  assert.deepEqual(alerts, ["maker_halted"], "one alert per new halt");
+  host.say({ ...ok });
+  host.say({ ...ok, halted: true, haltReasons: ["CONSECUTIVE_ERRORS"] });
+  assert.deepEqual(alerts, ["maker_halted", "maker_halted"]);
+});
+
 test("soak D1: no price address runs the built-in prices (swap-cli --price-builtin through curl); the Go live dialog names them", async (t) => {
   const r = rig(t, { noid: () => ({ primary: "http://127.0.0.1:1", secondary: "http://127.0.0.1:2", remote: false }), ethRpc: () => ({ primary: "http://127.0.0.1:3", secondary: "http://127.0.0.1:4" }) });
   const { ok, hash } = await r.ctl.setDraft({ ...draft, priceUrl: "" });

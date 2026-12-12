@@ -664,7 +664,16 @@ function createMakerControl(depsIn) {
   function onHostMessage(msg) {
     if (!msg || typeof msg !== "object") return;
     if ((msg.type === "status" || msg.type === "ready") && msg.status) {
+      // a new halt is news the person must see even with the window closed: one fixed-text OS alert (no error text in it)
+      const wasHalted = !!(lastHostStatus && lastHostStatus.halted === true);
       lastHostStatus = msg.status;
+      if (msg.status.halted === true && !wasHalted && typeof deps.alert === "function") {
+        try {
+          deps.alert("maker_halted");
+        } catch {
+          /* an alert that cannot be shown changes nothing */
+        }
+      }
       // a host that came up is running now: an earlier notice about the engine stopping (or failing to start) is out of date
       if (msg.type === "ready") lastError = null;
       // recovery-first after a wake: the held reasons lift only once recoveredSinceWake() holds
@@ -1401,6 +1410,8 @@ function createMakerControl(depsIn) {
       engineRunning: host !== null,
       quoting: live && pauses.size === 0 && !hs.halted && !hs.recoveryPending && !hs.waiting,
       waiting: hs.waiting && typeof hs.waiting === "object" ? { code: String(hs.waiting.code || "").slice(0, 40), reasons: Array.isArray(hs.waiting.reasons) ? hs.waiting.reasons.slice(0, 4).map((r) => String(r).slice(0, 200)) : [] } : null,
+      // F5: a node's newest block is too old (since when, unix s): no new offers until a fresh block lands
+      nodeLag: hs.nodeLag && typeof hs.nodeLag === "object" && Number.isSafeInteger(hs.nodeLag.since) ? { since: hs.nodeLag.since, reason: String(hs.nodeLag.reason || "").slice(0, 200) } : null,
       paused: [...pauses].sort(),
       remote: deps.noid ? deps.noid().remote === true : false,
       // D3: the second Parano1d node the program filled in (the No1d public node); the panel says once that it sees the IP address

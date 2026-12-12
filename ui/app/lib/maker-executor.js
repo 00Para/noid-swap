@@ -93,6 +93,12 @@ const QUOTE_FUTURE_SKEW_S = 300;
 const DEFAULT_MAX_CONCURRENT_SWAPS = 4;
 const DEFAULT_MAX_QUOTE_AGE_S = 120;
 const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3;
+// F5 (Sepolia soak, 2026-12): a node whose newest block is older than swap-cli's limit (MAX_NOID_TIP_LAG_S = 300 s for Parano1d, the
+// Ethereum head limit) refuses the call. Parano1d mining leaves 6-minute gaps now and then (30 s target; 180 s and 363 s gaps seen), so a
+// lag is a WAIT: no new offers until a fresh block lands, funding and claims retry on later ticks, nothing counts towards the breaker.
+// Only a lag that lasts NODE_LAG_HALT_S without a break stops the engine (a halt the person clears, with an alert).
+const NODE_LAG_RE = /trails (?:the )?(?:wall )?clock|node lags|is not synced|tip skew too large/i;
+const DEFAULT_NODE_LAG_HALT_S = 1800;
 const DEFAULT_MAX_DRY_RUN_LOG = 500;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
 const DEFAULT_TIMEOUTS_MS = Object.freeze({
@@ -426,6 +432,11 @@ const TRANSIENT_READ_ERROR_RE =
 const STICKY_PRODUCER_REASON_RE = /kill[ _-]?switch|code[ _-]?hash|bytecode|\bt21\b|wrong[ _-]?chain|testnet=true|isolated[ _-]?mining|abi version mismatch|checkpoint|successor|corrupt|tamper|invariant/i;
 function producerReasonsSticky(reasons) {
   return Array.isArray(reasons) && reasons.some((r) => typeof r === "string" && STICKY_PRODUCER_REASON_RE.test(r));
+}
+
+function isNodeLagError(err) {
+  if (!err || err instanceof ExecutorStateError) return false;
+  return NODE_LAG_RE.test(String(err.message || err));
 }
 
 function isTransientReadError(err) {
@@ -2190,6 +2201,7 @@ class MakerExecutor extends EventEmitter {
     this._newWorkBlocks = new Set();
     const posIntOpt = (v, dflt, min, max) => (Number.isSafeInteger(v) && v >= min && v <= max ? v : dflt);
     this.vaultIdleSyncIntervalS = posIntOpt(opts.vaultIdleSyncIntervalS, DEFAULT_VAULT_IDLE_SYNC_INTERVAL_S, 0, 86_400);
+    this.nodeLagHaltS = posIntOpt(opts.nodeLagHaltS, DEFAULT_NODE_LAG_HALT_S, 60, 86_400);
     this.intentRedispatchGraceS = posIntOpt(opts.intentRedispatchGraceS, DEFAULT_INTENT_REDISPATCH_GRACE_S, 0, 86_400);
     this.intentRedispatchMax = posIntOpt(opts.intentRedispatchMax, DEFAULT_INTENT_REDISPATCH_MAX, 1, 100);
     this.revealBumpAfterS = posIntOpt(opts.revealBumpAfterS, DEFAULT_REVEAL_BUMP_AFTER_S, 0, 86_400);
@@ -2380,6 +2392,8 @@ class MakerExecutor extends EventEmitter {
     // N-4: transient read problems (node unreachable, queued vault lock) are tracked here, never in the permanent breaker.
     this.degraded = null;
     this._transientReadErrors = 0;
+    // F5: source ("engine" | "producer") -> { since, reason } while a node lags (not persisted: a restart starts the 30 minutes again).
+    this._nodeLags = new Map();
 
     // Serialized ETH nonce queue (prevents concurrent nonce collisions from a shared hot wallet).
     this._ethTxTail = Promise.resolve();
@@ -2437,6 +2451,34 @@ class MakerExecutor extends EventEmitter {
     const first = this.degraded === null;
     this.degraded = { subsystem, since: first ? now : this.degraded.since, last_at: now, reason, count: this._transientReadErrors };
     if (first) this.emit("degraded", { subsystem, reason });
+    if (isNodeLagError(err)) this._noteNodeLag("engine", reason, now);
+  }
+
+  /** F5: a node lags (see NODE_LAG_RE). The first sighting per source starts the clock; later ones keep it. */
+  _noteNodeLag(source, reason, now) {
+    const prev = this._nodeLags.get(source);
+    this._nodeLags.set(source, { since: prev ? prev.since : now, reason: String(reason || "").slice(0, 200) });
+  }
+
+  /** F5: a fresh block was seen by `source` (a clean sync, a healthy producer snapshot): its lag is over. */
+  _clearNodeLag(source) {
+    if (this._nodeLags.delete(source) && this._nodeLags.size === 0) this.emit("node-lag-cleared", {});
+  }
+
+  /** F5: the oldest lag still going on, else null: `{ since, reason }`. */
+  nodeLag() {
+    let out = null;
+    for (const v of this._nodeLags.values()) if (!out || v.since < out.since) out = { ...v };
+    return out;
+  }
+
+  /** F5: a lag that has lasted `nodeLagHaltS` without a break is no longer a gap between blocks: stop, and let the person look. */
+  async _haltOnPersistentLagUnlocked(ts) {
+    const lag = this.nodeLag();
+    if (!lag || this.state.halted === true || ts - lag.since < this.nodeLagHaltS) return false;
+    this._nodeLags.clear();
+    await this._haltUnlocked("NODE_LAG_PERSISTENT", ts, [lag.reason]);
+    return true;
   }
 
   _clearDegraded(subsystem) {
@@ -3262,6 +3304,13 @@ class MakerExecutor extends EventEmitter {
       .filter((r) => typeof r === "string" && r.length > 0)
       .slice(0, MAX_HALT_REASONS)
       .map((r) => ob.sanitizeDisplayText(redactUrls(r), 200));
+    // F5: the producer paused itself on a lagging node: the same clock as the engine's own lag
+    if (code === "PRODUCER_PAUSED") {
+      const lag = list.find((r) => NODE_LAG_RE.test(r));
+      if (lag) this._noteNodeLag("producer", lag, ts);
+      else this._clearNodeLag("producer");
+      if (await this._haltOnPersistentLagUnlocked(ts)) return { ok: false, code: "NODE_LAG_PERSISTENT", reason: lag, halted: true, published: [] };
+    }
     const since = this.waiting && this.waiting.code === code ? this.waiting.since : ts;
     this.waiting = { code, reasons: list, since };
     const withdrawn = await this._withdrawAllQuotesUnlocked(ts, "waiting");
@@ -3530,6 +3579,17 @@ class MakerExecutor extends EventEmitter {
           published: [],
         };
       }
+    }
+
+    // F5: the producer's snapshot is healthy, but the engine's own last read found a lagging node: no new offers until a fresh block
+    // lands (a clean sync on a later tick clears it); past NODE_LAG_HALT_S without a break, stop.
+    this._clearNodeLag("producer");
+    if (await this._haltOnPersistentLagUnlocked(ts)) {
+      return { ok: false, code: "NODE_LAG_PERSISTENT", reason: "A node has lagged for too long.", halted: true, withdrawn: [], published: [] };
+    }
+    const lag = this.state.halted === true ? null : this.nodeLag();
+    if (lag) {
+      return this._waitResultUnlocked("NODE_LAG", ts, [lag.reason], "A node's newest block is too old; offers resume once a fresh block lands.");
     }
 
     // A healthy snapshot ends a wait: offering resumes on this very poll.
@@ -4548,7 +4608,9 @@ class MakerExecutor extends EventEmitter {
           const nextOut = hv.fact("tip", tip, now);
           await this.driveHandover(swap, hv, nextOut, now);
         } catch (e) {
-          await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "read_tip failed", now);
+          // a read: a node that is down or lags is a wait (the hand-over asks again), never a settlement fault
+          if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now);
+          else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "read_tip failed", now);
         }
       } else if (action === "join_bob") {
         if (typeof this.adapters.joinBob !== "function") continue;
@@ -4581,7 +4643,8 @@ class MakerExecutor extends EventEmitter {
               await this.driveHandover(swap, hv, o2, now);
             }
           } catch (e) {
-            await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "checkBobReady failed", now);
+            if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now);
+            else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "checkBobReady failed", now);
           }
         }
       } else if (action === "record_handover_check") {
@@ -4597,7 +4660,9 @@ class MakerExecutor extends EventEmitter {
           } catch (e) {
             // Fail closed exactly as before: a refused reservation (DOUBLE_FUND_BLOCKED, MISSING_HASHLOCK, caps) propagates.
             if (e instanceof ExecutorStateError) throw e;
-            await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "fundHtlc failed", now);
+            // F5: fund-htlc refused on a lagging node: nothing was sent; the settlement tick funds it once a fresh block lands
+            if (isNodeLagError(e)) this._noteDegraded("funding", e, now);
+            else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "fundHtlc failed", now);
           }
         }
       } else if (action === "board_stop") {
@@ -5635,6 +5700,7 @@ class MakerExecutor extends EventEmitter {
         syncedCleanly = true;
         this._clearDegraded("vault_sync");
         this._clearDegraded("vault_sync_startup");
+        this._clearNodeLag("engine");
       } catch (e) {
         if (isTransientReadError(e)) {
           this._noteDegraded("vault_sync", e, ts);
@@ -5775,6 +5841,12 @@ class MakerExecutor extends EventEmitter {
             cycleErrors += 1;
             results.push({ swap_id: swapId, error: e.message, code: e.code, quarantined: true });
             await this._haltUnlocked(e.code, ts, [swapId]);
+            return;
+          }
+          // F5: an action (fund-htlc, a claim) refused because a node lags sent nothing: the next tick tries again
+          if (isNodeLagError(e)) {
+            this._noteDegraded("settlement", e, ts);
+            results.push({ swap_id: swapId, skipped: "node_lag", error: redactUrls(e.message || "") });
             return;
           }
           cycleErrors += 1;

@@ -14,6 +14,7 @@ const TEXTS = Object.freeze({
   counterparty_locked: "Counterparty locked on-chain — waiting for finality.",
   secret_revealed: "Secret revealed — claiming your funds now.",
   deadline_closing: "Swap deadline is getting close — check your swap now.",
+  maker_halted: "Provide Liquidity stopped for safety. Open it to see why.",
 });
 const TRAY_TEXT = "No1d Swap is still running in the tray because a swap is in progress. To quit, use Quit in the tray menu.";
 const CRASH_TEXT = "No1d Swap stopped after a second error. Open it again when you can.";

@@ -243,6 +243,8 @@ function runHost({ input = process.stdin, output = process.stdout, deps = {} } =
       openQuotes: Object.values((executor.state && executor.state.quoteMap) || {}).filter((q) => q.status === "open").length,
       activeSwaps: active,
       degraded: Boolean(st.degraded),
+      // F5: a node lags (since when, and swap-cli's words): the panel says "Waiting for the next NOID block"
+      nodeLag: typeof executor.nodeLag === "function" && executor.nodeLag() ? { since: executor.nodeLag().since, reason: executor.nodeLag().reason } : null,
       recoveredSeq,
     };
   };
