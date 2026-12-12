@@ -84,7 +84,7 @@ function createTakerV2Service(o) {
       return null;
     }
   };
-  /** This program's own maker key(s): an offer of its own engine is never taken. Throws when the key cannot be read. */
+  /** This program's own maker key(s): an offer of its own engine is never taken. Throws when the key cannot be read. The review and the take use this. */
   const ownMakerKeys = () => {
     if (!program.vault || typeof program.vault.makerSecrets !== "function") return [];
     const sec = program.vault.makerSecrets();
@@ -93,6 +93,27 @@ function createTakerV2Service(o) {
     } finally {
       for (const v of Object.values(sec || {})) if (Buffer.isBuffer(v)) v.fill(0);
     }
+  };
+  /**
+   * The same for the board's Take mark (verdict), which runs for every row on every refresh: the v0.8.0 audit's nit, each row derived all five
+   * maker secrets. The public key (never a secret) is kept for the installation's key check while the key store stays open: a lock drops it and
+   * the next open derives it again, another installation (a restore: a new key check) derives its own. The review still derives it fresh.
+   */
+  let ownKeyCache = null; // { check, keys }
+  const boardOwnMakerKeys = () => {
+    if (!program.vault || typeof program.vault.makerSecrets !== "function") return [];
+    if (typeof program.vault.ready !== "function" || typeof program.vault.keyCheck !== "function") return ownMakerKeys();
+    const r = program.vault.ready();
+    if (!r || r.ok !== true) {
+      ownKeyCache = null;
+      throw new Error("the key store is not open");
+    }
+    const check = program.vault.keyCheck();
+    if (typeof check !== "string" || !check) return ownMakerKeys();
+    if (ownKeyCache && ownKeyCache.check === check) return ownKeyCache.keys.slice();
+    const keys = ownMakerKeys();
+    ownKeyCache = { check, keys: keys.slice() };
+    return keys;
   };
 
   function stopLive() {
@@ -223,7 +244,7 @@ function createTakerV2Service(o) {
     const read = TT.readOffer(ev, { now: Math.floor(nowMs() / 1000) });
     if (!read.ok) return { ok: false, code: read.code };
     try {
-      if (ownMakerKeys().includes(ev.pubkey)) return { ok: false, code: "OWN_OFFER" };
+      if (boardOwnMakerKeys().includes(ev.pubkey)) return { ok: false, code: "OWN_OFFER" };
     } catch {
       /* the key store is locked: the review checks it again */
     }

@@ -406,3 +406,45 @@ test("TS-SV6 (v0.8.0 audit P2-4): a take's folder appears whole (taker-v2.json w
   assert.equal(W.srv.swapSet.findByTakeId(takeId).id, runId, "the take's own folder is found again");
   assert.equal(count.join, 0);
 });
+
+test("TS-SV7 (v0.8.0 audit nit): the board's Take check derives the maker secrets once per open key store, not per row: a lock drops the cached public key, another installation derives it again", () => {
+  const { createTakerV2Service } = require("../lib/board/taker-v2-service");
+  const N = require("../lib/board/note");
+  const ev = K.offer();
+  const d = ev.tags.find((x) => x[0] === "d")[1];
+  let derived = 0;
+  let open = true;
+  let check = "c1".repeat(16);
+  let nostr = Buffer.from(N.generateSecretKey());
+  const vault = {
+    ready: () => (open ? { ok: true, why: null } : { ok: false, why: "locked" }),
+    keyCheck: () => check,
+    makerSecrets: () => {
+      if (!open) throw new Error("locked");
+      derived++;
+      return { nostr: Buffer.from(nostr), eth: Buffer.alloc(32, 1), sol: Buffer.alloc(32, 2), btc: Buffer.alloc(32, 3), vaultPass: Buffer.alloc(32, 4) };
+    },
+  };
+  const svc = createTakerV2Service({
+    program: { vault },
+    swapSet: { programSettings: () => null, create: () => null, get: () => null, list: () => [] },
+    book: { getOrderEvent: () => ev },
+    readTip: async () => K.TIP,
+    deps: { now: () => (K.NOW + 5) * 1000 },
+  });
+  for (let i = 0; i < 50; i++) assert.deepEqual(svc.verdict(ev.pubkey, d, ev.id), { ok: true, code: null });
+  assert.equal(derived, 1, "one derivation for 50 rows");
+  // a lock: no cached answer is used, the row still shows (the review checks again); the next unlock derives once more
+  open = false;
+  assert.deepEqual(svc.verdict(ev.pubkey, d, ev.id), { ok: true, code: null });
+  open = true;
+  svc.verdict(ev.pubkey, d, ev.id);
+  svc.verdict(ev.pubkey, d, ev.id);
+  assert.equal(derived, 2);
+  // another installation (a restore): a new key check, a new key; this one's own offer is refused
+  check = "c2".repeat(16);
+  nostr = Buffer.from(K.makerSk);
+  assert.deepEqual(svc.verdict(ev.pubkey, d, ev.id), { ok: false, code: "OWN_OFFER" });
+  assert.deepEqual(svc.verdict(ev.pubkey, d, ev.id), { ok: false, code: "OWN_OFFER" });
+  assert.equal(derived, 3);
+});
