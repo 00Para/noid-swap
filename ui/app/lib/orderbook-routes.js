@@ -40,7 +40,7 @@ const RAW_PATH_RE = /(?:^|[\s(['":;])(?:\/[^\s)'"\]]{2,}|\\\\[^\s)'"\]]+|[A-Za-z
 const FORBIDDEN_PROTO_KEY_SET = new Set(["__proto__", "constructor", "prototype"]);
 
 const SNAPSHOT_QUERY_KEYS = new Set(["chain", "network", "asset", "warn_bps"]);
-const SNAPSHOT_CHAINS = new Set(["eth", "sol", "btc"]);
+const SNAPSHOT_CHAINS = new Set(["eth", "base", "arbitrum", "sol", "btc"]);
 const SNAPSHOT_NETWORKS = new Set(["mainnet", "sepolia", "devnet", "localnet", "signet", "regtest"]);
 const SNAPSHOT_ASSETS = new Set(["ETH", "USDT", "USDC", "SOL", "BTC"]);
 const INGEST_BODY_KEYS = new Set(["event", "events"]);

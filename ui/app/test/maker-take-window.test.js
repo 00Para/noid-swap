@@ -19,6 +19,7 @@ const SWAP_CLI_BIN = process.env.SWAP_CLI_BIN || path.join(process.env.CARGO_TAR
 const net = (chain, network) => ob.CHAIN_SPECS[chain].networks[network];
 
 test("D1: the engine quotes and swaps with NOID HTLC v1 on mainnet (v2 has never run live), the network default on Sepolia", () => {
+  for (const chain of ["base", "arbitrum"]) assert.equal(ME.engineContractVersion(net(chain, "mainnet")), 1, chain);
   assert.equal(ME.engineContractVersion(net("eth", "mainnet")), 1);
   assert.equal(net("eth", "mainnet").defaultContractVersion, 2, "the order book's default stays as it is; only the engine pins v1");
   assert.equal(ME.engineContractVersion(net("eth", "sepolia")), net("eth", "sepolia").defaultContractVersion);
@@ -37,9 +38,11 @@ test("D1: a swap whose order names another version than the engine's is refused 
   assert.equal((src.match(/defaultContractVersion/g) || []).length, 1, "only the helper reads the network default");
 });
 
-test("commitment window: 600 s on Ethereum mainnet, 540 s on Sepolia, 120 s elsewhere; the engine leaves it to the order's network", () => {
+test("commitment window: 600 s on Ethereum mainnet, Base and Arbitrum, 540 s on Ethereum Sepolia, 120 s elsewhere; the engine leaves it to the order's network", () => {
   assert.equal(HV2.acceptValidSForOrder({ chain: "eth", network: "mainnet" }), 600);
   assert.equal(HV2.acceptValidSForOrder({ chain: "eth", network: "sepolia" }), 540);
+  for (const chain of ["base", "arbitrum"]) for (const network of ["mainnet", "sepolia"]) assert.equal(HV2.acceptValidSForOrder({ chain, network }), 600, `${chain}/${network}`);
+  for (const chain of ["optimism", "polygon", "bsc"]) assert.equal(HV2.acceptValidSForOrder({ chain, network: "mainnet" }), HV2.DEFAULT_ACCEPT_VALID_S, chain);
   for (const o of [{ chain: "eth", network: "rehearsal" }, { chain: "sol", network: "mainnet" }, { chain: "btc", network: "mainnet" }, null, { chain: "__proto__", network: "mainnet" }]) {
     assert.equal(HV2.acceptValidSForOrder(o), HV2.DEFAULT_ACCEPT_VALID_S, JSON.stringify(o));
   }
@@ -62,11 +65,11 @@ test("commitment window fits the take-check's room above its full slack (real sw
   const TAU_FAST_S = 20; // swap-cli params.rs: Parano1d planning-fast block interval (every Ethereum profile)
   const FUNDING_LATENCY_S = 60;
   const MARGIN_S = 120;
-  for (const [chain, network] of [["eth-mainnet", "mainnet"], ["eth-sepolia", "sepolia"]]) {
+  for (const [chain, c, network] of [["eth-mainnet", "eth", "mainnet"], ["eth-sepolia", "eth", "sepolia"], ["base-mainnet", "base", "mainnet"], ["base-sepolia", "base", "sepolia"], ["arbitrum-mainnet", "arbitrum", "mainnet"], ["arbitrum-sepolia", "arbitrum", "sepolia"]]) {
     const out = JSON.parse(execFileSync(SWAP_CLI_BIN, ["maker", "take-check", "--chain", chain, "--noid-tip", "900000"], { encoding: "utf8" }));
     assert.equal(out.ok, true, chain);
     const spareBlocks = out.window.lock_by_blocks - out.window.lock_by_blocks_needed;
-    const window = HV2.acceptValidSForOrder({ chain: "eth", network });
+    const window = HV2.acceptValidSForOrder({ chain: c, network });
     assert.ok(window + FUNDING_LATENCY_S + MARGIN_S <= spareBlocks * TAU_FAST_S, `${chain}: ${window} + ${FUNDING_LATENCY_S + MARGIN_S} s must fit in ${spareBlocks} blocks x ${TAU_FAST_S} s`);
   }
 });

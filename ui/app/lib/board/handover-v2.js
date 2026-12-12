@@ -27,7 +27,7 @@
  *     BTC 02/03 parity malleability.
  *   - Fail-closed canonical `swap-cli` bundle validation (`SwapPublic` / `SolSwapPublic` /
  *     `BtcSwapPublic`) requiring every critical field for that chain & asset.
- *   - Short commitment window (`valid_until_ts`, per network: 600 s Ethereum mainnet, 540 s Sepolia, else 120 s; max 600 s) enforced on both
+ *   - Short commitment window (`valid_until_ts`, per network: 600 s Ethereum mainnet, Base and Arbitrum, 540 s Ethereum Sepolia, else 120 s; max 600 s) enforced on both
  *     `tick(at)` and incoming pre-check messages.
  *   - Fail-closed production gate: mainnet requires `allowProduction: true` AND pinned
  *     contract/program match (`sol/mainnet` is pinned via `SOL_PINNED_PROGRAMS.mainnet` and
@@ -105,6 +105,9 @@ const MAX_ACCEPT_VALID_S = 600;
  */
 const ACCEPT_WINDOWS = Object.freeze({
   eth: Object.freeze({ mainnet: 600, sepolia: 540 }),
+  // Base and Arbitrum run on the mainnet NOID gates on both networks (take-check: 48 blocks above the full slack)
+  base: Object.freeze({ mainnet: 600, sepolia: 600 }),
+  arbitrum: Object.freeze({ mainnet: 600, sepolia: 600 }),
 });
 
 /** The commitment window a maker gives on an order's network (seconds). */

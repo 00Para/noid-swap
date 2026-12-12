@@ -2147,3 +2147,21 @@ test("14. [MEDIUM-3] normalizeMakerSnapshot rejects synced secret keys, contradi
     "only in-range positive base-10 integer quotes may survive projectMakerQuote",
   );
 });
+
+test("v0.8.0 L2: Base and Arbitrum engine quotes reach the board snapshot as maker rows, and the board may be filtered by those chains", async () => {
+  const quotes = [
+    { quote_id: "base-sell-t0-snapshot01", side: "sell-noid", chain: "base", network: "mainnet", asset: "USDC", noid_micro: "10000000", quote_units: "5000000", expires_at: NOW + 300, gas_reserved_wei: "20000000000000" },
+    { quote_id: "arbitrum-sell-t0-snapshot1", side: "sell-noid", chain: "arbitrum", network: "mainnet", asset: "ETH", noid_micro: "10000000", quote_units: "1000000000000000", expires_at: NOW + 300, gas_reserved_wei: "20000000000000" },
+  ];
+  const snap = { version: 1, mode: "live", simulated: false, generated_at: NOW, halted: false, halt_reasons: [], withdraw_quote_ids: [], quotes };
+  const norm = obRoutes.normalizeMakerSnapshot(snap, { now: NOW + 1 });
+  assert.deepEqual(norm.quotes.map((q) => q.quote_id).sort(), quotes.map((q) => q.quote_id).sort(), JSON.stringify(norm));
+
+  const routes = obRoutes.createOrderbookRoutes({ now: () => NOW + 1, minPowBits: 4, powBits: 4, makerQuotes: async () => snap });
+  for (const [chain, asset, id] of [["base", "USDC", quotes[0].quote_id], ["arbitrum", "ETH", quotes[1].quote_id]]) {
+    const r = await routes.handleGet("/api/orderbook/snapshot", new URLSearchParams(`chain=${chain}&network=mainnet&asset=${asset}`));
+    assert.equal(r.status, 200, `${chain}: ${JSON.stringify(r.body)}`);
+    assert.ok(r.body.maker && r.body.maker.quotes.some((q) => q.quote_id === id && q.chain === chain), `${chain}: ${JSON.stringify(r.body.maker)}`);
+  }
+  assert.equal((await routes.handleGet("/api/orderbook/snapshot", new URLSearchParams("chain=dogecoin"))).status, 400);
+});
