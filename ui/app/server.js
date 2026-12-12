@@ -67,6 +67,9 @@ const { createOrderbookRoutes, ORDERBOOK_BODY_MAX, ORDERBOOK_POST_PATHS } = requ
 const { RelayPool } = require("./lib/board/relay");
 const { OrderbookHandoverManager, expectedBobFromInvite, resolveChainFamily } = require("./lib/board/orderbook-handover");
 const { KeyStore } = require("./lib/board/keys");
+const takerV2Service = require("./lib/board/taker-v2-service");
+/** Steps of a Bob run that a take in progress runs itself: the page cannot start them on that folder meanwhile. */
+const TAKE_OWNED_ACTIONS = new Set(["join", "wallet-setup-bob"]);
 const { readHandover: readBoardHandoverFile, writeHandover: writeBoardHandoverFile } = require("./lib/board/handoverfile");
 const { recordCloseTxid, RECORD_CLOSE_ID } = require("./lib/stepexec");
 const programsettings = require("./lib/programsettings");
@@ -3142,6 +3145,7 @@ const PROGRAM_BODY_MAX = {
   "/api/sol/offer/backup": 1024,
   ...ORDERBOOK_BODY_MAX,
   ...ORDERBOOK_HANDOVER_BODY_MAX,
+  ...takerV2Service.POST_PATHS,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
   ...makerRoutesLib.MAKER_BODY_MAX,
@@ -6354,6 +6358,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           if (p === "/api/swap/remove") {
             const swap = swapOf(body.swap, res);
             if (!swap) return;
+            if (handoverCtx && handoverCtx.taker && handoverCtx.taker.takeHolds(swap.id)) return send(res, 409, { error: "a take of a board offer is still running on this swap: cancel it on the board first" });
             const out = removeSwapRoute(swapSet, swap, body);
             return send(res, out.status, out.body);
           }
@@ -6380,6 +6385,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           }
           if (handoverCtx && handoverCtx.routes && ORDERBOOK_HANDOVER_POST_PATHS.has(p)) {
             const out = await handoverCtx.routes.handlePost(p, body);
+            return send(res, out.status, out.body);
+          }
+          if (handoverCtx && handoverCtx.taker && Object.prototype.hasOwnProperty.call(takerV2Service.POST_PATHS, p)) {
+            const out = await handoverCtx.taker.handlePost(p, body);
             return send(res, out.status, out.body);
           }
           if (orderbookRoutes && ORDERBOOK_POST_PATHS.has(p)) {
@@ -6418,6 +6427,9 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           if (!swap) return;
           if (p === "/api/helper") return send(res, 403, { error: "the read-only helper runner is replaced by the actions (POST /api/action): one runner, one busy flag, one audit log" });
           if (!swap.runner) return send(res, 409, { error: swap.refused || "this folder is not open" });
+          if (((p === "/api/action" && TAKE_OWNED_ACTIONS.has(body.id)) || p === "/api/board") && handoverCtx && handoverCtx.taker && handoverCtx.taker.takeHolds(swap.id)) {
+            return send(res, 409, { error: "a take of a board offer runs this step itself on this swap: wait for it, or cancel it on the board" });
+          }
           if (p === "/api/board" && (body.op === "post" || body.op === "take")) {
             const notice = newSwapNotice.read(program);
             if (notice.unsafe) return send(res, 409, { error: notice.why });
@@ -6496,6 +6508,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
       if (orderbookRoutes && p === "/api/orderbook/orders") {
         if (handoverCtx && typeof handoverCtx.ensureOrderbookFeed === "function") handoverCtx.ensureOrderbookFeed();
         const out = await buildOrdersResponse(orderbookRoutes, url.searchParams);
+        return send(res, out.status, out.body);
+      }
+      if (handoverCtx && handoverCtx.taker && p === "/api/orderbook/v2/takes") {
+        const out = handoverCtx.taker.handleGet(p);
         return send(res, out.status, out.body);
       }
       if (handoverCtx && handoverCtx.routes && p === "/api/orderbook/handover/status") {
@@ -6577,12 +6593,21 @@ async function startProgramServer(program, deps = {}) {
       return [];
     }
   };
+  // v0.8.0: a take in progress counts from the moment its swap folder exists (lib/board/taker-v2-service.js)
+  let takerService = null;
+  const takerAtStake = () => {
+    try {
+      return takerService ? takerService.atStake() : [];
+    } catch {
+      return [];
+    }
+  };
   const swapSetDeps = {
     ...deps,
     extraAtStake:
       typeof deps.extraAtStake === "function"
-        ? () => [...solAtStake(), ...makerAtStake(), ...(deps.extraAtStake() || [])]
-        : () => [...solAtStake(), ...makerAtStake()],
+        ? () => [...solAtStake(), ...makerAtStake(), ...takerAtStake(), ...(deps.extraAtStake() || [])]
+        : () => [...solAtStake(), ...makerAtStake(), ...takerAtStake()],
   };
   const handoffBox = { current: null, inFlight: false };
   const programForSwapSet = new Proxy(program, {
@@ -6909,6 +6934,17 @@ async function startProgramServer(program, deps = {}) {
       }
     },
   };
+  // v0.8.0: the in-app v2 taker. Relays, addresses, the Parano1d mode and the own maker key come from the program's settings and vault only.
+  takerService = takerV2Service.createTakerV2Service({
+    program,
+    swapSet,
+    book: orderbookRoutes ? orderbookRoutes.book : null,
+    readTip: () => defaultHandoverCallbacks.readTip({}),
+    isReadOnly: () => Boolean(program.readOnly === true || deps.handoverReadOnly === true || deps.readOnly === true),
+    eligible: Boolean(program.selfTest !== true && (deps.takerWebSocket || deps.takerLive === true || !deps.steps)),
+    deps,
+  });
+  handoverCtx.taker = takerService;
   const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, wiredProgramSolDeps, deps.btc || null, solOffers, handoffBox, handoverCtx);
   swapSet.scan();
   swapSet.emitStake();
@@ -6921,6 +6957,11 @@ async function startProgramServer(program, deps = {}) {
       reconcileClosedSolOfferHandovers(solOffers, handoverCtx);
       if (handoverManager && handoverManager.started && typeof handoverManager.step === "function") {
         handoverManager.step();
+      }
+      try {
+        takerService.step();
+      } catch {
+        /* the next tick tries again */
       }
     }, deps.timerMs || STEP_MS);
     timer.unref();
@@ -6942,6 +6983,7 @@ async function startProgramServer(program, deps = {}) {
         if (solAutopilot && typeof solAutopilot.stop === "function") solAutopilot.stop();
         if (orderbookRelayFeed) orderbookRelayFeed.stop();
         if (handoverManager && typeof handoverManager.stop === "function") handoverManager.stop();
+        takerService.stop();
         process.removeListener("exit", releaseOrderbookLock);
         releaseOrderbookLock();
         await swapSet.stopAll();
@@ -6963,6 +7005,7 @@ async function startProgramServer(program, deps = {}) {
       return orderbookRelayFeed;
     },
     getHandoverManager,
+    takerService,
     handler,
     mark,
     maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)),

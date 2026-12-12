@@ -14,6 +14,7 @@ const N = require("../lib/board/note");
 const ob = require("../lib/orderbook");
 const HV2 = require("../lib/board/handover-v2");
 const TT = require("../lib/taker-terms");
+const takerOrigin = require("../lib/board/taker-origin");
 const S = require("../lib/board/taker-v2-store");
 const TV = require("../lib/board/taker-v2");
 const PS = require("../lib/programsettings");
@@ -151,6 +152,10 @@ function fakeProgram(o = {}) {
   P.callbacks = {
     prepareRun: async (a) => {
       P.args.push(a);
+      // the folder's origin: valid, this take's, and the context of the texts the hand-over will ask to sign (checked in signMessage)
+      assert.equal(takerOrigin.originProblem(a.origin), null);
+      assert.equal(a.origin.take_id, a.take_id);
+      P.origin = a.origin;
       if (!P.runs.has(a.take_id)) {
         P.created++;
         const runId = sha256("run:" + a.take_id).slice(0, 32);
@@ -172,6 +177,9 @@ function fakeProgram(o = {}) {
     },
     signMessage: async (runId, purpose, text) => {
       P.args.push(runId, purpose, text);
+      // the steps/takersign.js text built from the origin is the hand-over's own: the five context lines are the same
+      const fromOrigin = HV2.signingTextV2("addresses", { ...P.origin.sign, bob_noid: P.settings.get(runId).bob_noid, bob_counter_addr: BOB_KEY.address });
+      assert.deepEqual(text.split("\n").slice(1, 6), fromOrigin.split("\n").slice(1, 6), "origin context = hand-over context");
       P.signed.push(purpose);
       await hold("sign_" + purpose);
       return signEip191(text, BOB_KEY.priv);

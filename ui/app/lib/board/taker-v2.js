@@ -25,7 +25,8 @@
  * SECRETS. The take's messaging key stays in the sealed record and this object. status(), list(), errors and every callback argument carry none.
  *
  * Callbacks (each may be async; run ids are the program's 32-hex run ids):
- *   prepareRun({ take_id, terms }) -> { run_id }   make (or find, for this take id) the Bob swap folder from terms.form, with its swap wallet
+ *   prepareRun({ take_id, terms, origin }) -> { run_id }   make (or find, for this take id) the Bob swap folder from terms.form; origin: the
+ *                                                  folder's taker-v2.json (lib/board/taker-origin.js: take id, order, the public signing context)
  *   readRun(run_id) -> run.json settings          for TT.runMatchesTerms, before the take and again before the join
  *   walletSetup(run_id) -> { bob_counter_addr }    the swap wallet's address (idempotent)
  *   signMessage(run_id, purpose, text) -> sig      EIP-191 by the swap wallet's key
@@ -44,6 +45,19 @@ const HV2 = require("./handover-v2");
 const giftwrap = require("./giftwrap");
 const TT = require("../taker-terms");
 const { TakerStoreError, publicView, handoverCfgOf } = require("./taker-v2-store");
+
+/** The run folder's origin for a take (lib/board/taker-origin.js): its id, the order, and the public context both signed texts are built from. */
+function takeOriginOf(rec) {
+  const hv = new HV2.HandoverV2(handoverCfgOf({ ...rec, pow_nonce: null }));
+  const sign = hv._signingContextBase();
+  return {
+    v: 1,
+    kind: "taker_v2",
+    take_id: rec.take_id,
+    order: { pubkey: rec.terms.order.pubkey, d: rec.terms.order.d, id: rec.terms.order.id },
+    sign: { ...sign, fill_noid_micro: String(sign.fill_noid_micro), locked_quote_units: String(sign.locked_quote_units) },
+  };
+}
 
 const DEFAULTS = Object.freeze({
   powChunk: 4096, // hashes per slice of the take's proof of work
@@ -425,7 +439,7 @@ class TakerV2Manager {
     if (e.rec.run_id === null) {
       let r = null;
       try {
-        r = await this.cb.prepareRun({ take_id: e.rec.take_id, terms: e.rec.terms });
+        r = await this.cb.prepareRun({ take_id: e.rec.take_id, terms: e.rec.terms, origin: takeOriginOf(e.rec) });
       } catch {
         r = null;
       }

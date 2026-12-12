@@ -36,3 +36,15 @@ test("keep-awake tolerates a bad list", () => {
   k.update([null, {}]);
   assert.equal(electron.powerSaveBlocker.started.length, 0);
 });
+
+test("keep-awake: a take in progress (keep_awake, not yet in a contract) holds the block; only true counts", () => {
+  const electron = createFakeElectron();
+  const k = createKeepAwake({ powerSaveBlocker: electron.powerSaveBlocker });
+  const psb = electron.powerSaveBlocker;
+  k.update([{ ...S(true, false), keep_awake: "yes" }, { ...S(true, false), keep_awake: 1 }]);
+  assert.equal(psb.started.length, 0, "only keep_awake === true");
+  k.update([{ ...S(true, false), keep_awake: true }]);
+  assert.equal(k.held(), true);
+  k.update([{ ...S(true, false), keep_awake: false }]);
+  assert.equal(k.held(), false);
+});
