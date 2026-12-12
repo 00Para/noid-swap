@@ -1022,16 +1022,18 @@ test("mainnet: the engine gets the fee cap live.js requires to claim (--mainnet 
       assert.equal(fields.cli.ethFeeCeilingFactor, 3, "a replacement stays under the app's 100 gwei mainnet cap");
       // live.js takes that claim at any base fee its cap covers (a claim needs the cap at twice the base fee): the 1 gwei tip clears the
       // tip floor (a tenth of the base fee, never above 1 gwei), where 0.1 was refused above a 1 gwei base fee
-      const live = require("../../eth/scripts/live.js");
-      const GW = 1_000_000_000n;
-      const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: "30", priorityFeeGwei: "1" }, 1);
-      const claimAt = (bfGwei, tipWei) =>
-        live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: BigInt(bfGwei) * GW }) }, fees, 2n, true, "claim", tipWei, 1);
-      for (const bf of [1, 2, 15]) await claimAt(bf, GW);
-      await assert.rejects(claimAt(2, GW / 10n), /below a tenth of the latest base fee/, "the old 0.1 gwei tip");
-      // a fully raised replacement (3x: 90 gwei cap, 3 gwei tip) is still taken
-      const raised = live.feeOverrides({ mainnet: true, maxFeeGwei: "90", priorityFeeGwei: "3" }, 1);
-      await live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: 40n * GW }) }, raised, 2n, true, "claim", 3n * GW, 1);
+      if (fs.existsSync(path.join(__dirname, "..", "..", "eth", "node_modules", "ethers", "package.json"))) {
+        const live = require("../../eth/scripts/live.js");
+        const GW = 1_000_000_000n;
+        const fees = live.feeOverrides({ mainnet: true, maxFeeGwei: "30", priorityFeeGwei: "1" }, 1);
+        const claimAt = (bfGwei, tipWei) =>
+          live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: BigInt(bfGwei) * GW }) }, fees, 2n, true, "claim", tipWei, 1);
+        for (const bf of [1, 2, 15]) await claimAt(bf, GW);
+        await assert.rejects(claimAt(2, GW / 10n), /below a tenth of the latest base fee/, "the old 0.1 gwei tip");
+        // a fully raised replacement (3x: 90 gwei cap, 3 gwei tip) is still taken
+        const raised = live.feeOverrides({ mainnet: true, maxFeeGwei: "90", priorityFeeGwei: "3" }, 1);
+        await live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: 40n * GW }) }, raised, 2n, true, "claim", 3n * GW, 1);
+      }
     } else {
       for (const k of ["ethMaxFeeGwei", "ethPriorityFeeGwei", "ethFeeCeilingFactor"]) assert.equal(k in fields.cli, false, k);
       for (const f of ["--mainnet", "--max-fee-gwei", "--priority-fee-gwei"]) assert.equal(args.includes(f), false, f);
@@ -1072,25 +1074,27 @@ test("L2: Base and Arbitrum mainnet run on their own MakerChain and nodes, with 
     else assert.equal(claim.includes("--priority-fee-gwei"), false, "Arbitrum ignores tips");
     // P2-2: live.js takes the maker's claim at every base fee its cap covers (a claim: cap >= 2 x base fee, so up to 1 gwei on Base), and
     // the fully raised replacement (3x) too; Arbitrum sends no tip flag, so no tip floor applies there
-    const live = require("../../eth/scripts/live.js");
-    const GW = 1_000_000_000n;
-    const chainId = code === "base" ? 8453 : 42161;
-    const tipWei = tip ? (BigInt(Math.round(Number(tip) * 1000)) * GW) / 1000n : null;
-    const claimAt = (bfMilli, capGwei, tWei) =>
-      live.checkFeeCap(
-        { getBlock: async () => ({ number: 1, baseFeePerGas: (BigInt(bfMilli) * GW) / 1000n }) },
-        live.feeOverrides({ mainnet: true, maxFeeGwei: capGwei, ...(tWei !== null ? { priorityFeeGwei: String(Number(tWei) / 1e9) } : {}) }, chainId),
-        2n,
-        true,
-        "claim",
-        tWei,
-        chainId,
-      );
-    for (const bf of [10, 100, 110, 500, 1000]) await claimAt(bf, cap, tipWei);
-    await assert.rejects(claimAt(1001, cap, tipWei), /fee cap/, `${code}: only the cap stops a claim`);
-    if (tip) {
-      await claimAt(3000, "6", tipWei * 3n);
-      await assert.rejects(claimAt(110, cap, GW / 100n), /below a tenth of the latest base fee/, "Base: the old 0.01 gwei tip");
+    if (fs.existsSync(path.join(__dirname, "..", "..", "eth", "node_modules", "ethers", "package.json"))) {
+      const live = require("../../eth/scripts/live.js");
+      const GW = 1_000_000_000n;
+      const chainId = code === "base" ? 8453 : 42161;
+      const tipWei = tip ? (BigInt(Math.round(Number(tip) * 1000)) * GW) / 1000n : null;
+      const claimAt = (bfMilli, capGwei, tWei) =>
+        live.checkFeeCap(
+          { getBlock: async () => ({ number: 1, baseFeePerGas: (BigInt(bfMilli) * GW) / 1000n }) },
+          live.feeOverrides({ mainnet: true, maxFeeGwei: capGwei, ...(tWei !== null ? { priorityFeeGwei: String(Number(tWei) / 1e9) } : {}) }, chainId),
+          2n,
+          true,
+          "claim",
+          tWei,
+          chainId,
+        );
+      for (const bf of [10, 100, 110, 500, 1000]) await claimAt(bf, cap, tipWei);
+      await assert.rejects(claimAt(1001, cap, tipWei), /fee cap/, `${code}: only the cap stops a claim`);
+      if (tip) {
+        await claimAt(3000, "6", tipWei * 3n);
+        await assert.rejects(claimAt(110, cap, GW / 100n), /below a tenth of the latest base fee/, "Base: the old 0.01 gwei tip");
+      }
     }
     // the quit confirmation and tray name the swap's own profile, never "production" for an L2 swap
     r.spawns.find((s) => s.bin === "electron").child.say({ activeSwaps: [{ swap_id: "ab".repeat(16), chain: code, network: "mainnet", asset: "ETH", phase: "locked", fill_noid_micro: "1000000" }], recoveryPending: false, degraded: false });
