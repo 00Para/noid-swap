@@ -47,10 +47,13 @@ const PAUSE = Object.freeze({
  *    base fee. 30 gwei rises to 90 (and the tip to 3), under the app's own 100 gwei mainnet cap for a new swap (live.js sets none on
  *    Ethereum mainnet, cap or tip).
  *  - Base and Arbitrum: base fees are hundredths of a gwei, so a 2 gwei cap (6 at most) is a wide margin and costs nothing unless the chain is
- *    busy; Base takes a 0.01 gwei tip (0.03 at most), Arbitrum none (it ignores tips). Both under the app's 100 gwei cap and 2 gwei tip.
+ *    busy; Arbitrum gets no tip (it ignores tips, and without the flag live.js checks no tip floor). Base takes a 0.2 gwei tip (0.6 at most):
+ *    live.js refuses a typed tip below a tenth of the latest base fee, and a claim needs the cap at twice the base fee, so 0.2 clears that
+ *    floor at every base fee the 2 gwei cap allows (v0.8.0 audit P2-2: 0.01 was refused above a 0.1 gwei base fee, in a Base fee spike,
+ *    when the claim matters most). 0.2 gwei on a claim's gas is cents. Both under the app's 100 gwei cap and 2 gwei tip.
  */
 const MAINNET_ETH_FEES = Object.freeze({ ethMaxFeeGwei: "30", ethPriorityFeeGwei: "1", ethFeeCeilingFactor: 3 });
-const BASE_FEES = Object.freeze({ ethMaxFeeGwei: "2", ethPriorityFeeGwei: "0.01", ethFeeCeilingFactor: 3 });
+const BASE_FEES = Object.freeze({ ethMaxFeeGwei: "2", ethPriorityFeeGwei: "0.2", ethFeeCeilingFactor: 3 });
 const ARBITRUM_FEES = Object.freeze({ ethMaxFeeGwei: "2", ethFeeCeilingFactor: 3 });
 
 /**

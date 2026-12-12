@@ -374,7 +374,7 @@ test("TT12: a taker's mainnet Bob swap carries the taker fee table (not the New 
   const { feeDefaultsFor } = require("../lib/swapform");
   assert.deepEqual(JSON.parse(JSON.stringify(TT.TAKER_FEES)), {
     production: { gas_price_gwei: "30", priority_fee_gwei: "1" },
-    base: { gas_price_gwei: "2", priority_fee_gwei: "0.01" },
+    base: { gas_price_gwei: "2", priority_fee_gwei: "0.2" },
     arbitrum: { gas_price_gwei: "2", priority_fee_gwei: "0.01" },
   });
   assert.ok(Object.isFrozen(TT.TAKER_FEES) && Object.values(TT.TAKER_FEES).every(Object.isFrozen));
@@ -399,6 +399,16 @@ test("TT12: a taker's mainnet Bob swap carries the taker fee table (not the New 
     if (profile === "production") {
       for (const bf of ["0.5", "1.01", "10", "30"]) await lockAt(bf); // the 1 gwei tip clears the floor at any base fee
       await assert.rejects(lockAt("30.01"), /fee cap/, "Ethereum: only the cap stops it");
+    } else if (profile === "base") {
+      // P2-2: Base's 0.2 gwei tip clears the floor at every base fee the 2 gwei cap allows (0.01 was refused above 0.1 gwei)
+      for (const bf of ["0.05", "0.1", "0.11", "1", "1.99", "2"]) await lockAt(bf);
+      await assert.rejects(lockAt("2.01"), /fee cap/, "Base: only the cap stops it");
+      const old = live.feeOverrides({ mainnet: true, maxFeeGwei: "2", priorityFeeGwei: "0.01" }, r.terms.chain_id);
+      await assert.rejects(
+        live.checkFeeCap({ getBlock: async () => ({ number: 1, baseFeePerGas: ethers.parseUnits("0.11", "gwei") }) }, old, 1n, true, "lock", ethers.parseUnits("0.01", "gwei"), r.terms.chain_id),
+        /below a tenth of the latest base fee/,
+        "the old 0.01 gwei tip",
+      );
     } else {
       await lockAt("0.1");
       await assert.rejects(lockAt("0.11"), /below a tenth of the latest base fee/, `${profile} at 0.11 gwei`);

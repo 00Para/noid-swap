@@ -38,7 +38,7 @@ const MIN_TIME_LEFT_S = 120;
  */
 const TAKER_FEES = Object.freeze({
   production: Object.freeze({ gas_price_gwei: "30", priority_fee_gwei: "1" }),
-  base: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
+  base: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.2" }),
   arbitrum: Object.freeze({ gas_price_gwei: "2", priority_fee_gwei: "0.01" }),
 });
 const HC_LEAD = 50; // runsettings DEFAULTS.hc_lead: the new-swap form's own default
