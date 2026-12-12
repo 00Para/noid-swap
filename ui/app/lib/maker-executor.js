@@ -97,7 +97,14 @@ const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3;
 // Ethereum head limit) refuses the call. Parano1d mining leaves 6-minute gaps now and then (30 s target; 180 s and 363 s gaps seen), so a
 // lag is a WAIT: no new offers until a fresh block lands, funding and claims retry on later ticks, nothing counts towards the breaker.
 // Only a lag that lasts NODE_LAG_HALT_S without a break stops the engine (a halt the person clears, with an alert).
-const NODE_LAG_RE = /trails (?:the )?(?:wall )?clock|node lags|is not synced|tip skew too large/i;
+// The quote producer says "stale Ethereum finalized block timestamp: lag ..." for its own Ethereum-type node (watchers.rs).
+const NODE_LAG_RE = /trails (?:the )?(?:wall )?clock|node lags|is not synced|tip skew too large|stale \w+ finalized block timestamp/i;
+// Which node a lag message is about: an Ethereum-type one (Ethereum, Base, Arbitrum; swap-cli calls them all "eth") when it carries one of
+// swap-cli's own Ethereum lag phrases (engine.rs eth_head_time_blocker / eth_lag_alarm, watchers.rs), else Parano1d. Phrases, not loose
+// words: a Parano1d message may name "--eth-rpc" or "eth-sepolia", and Bob's Ethereum alarm names "the NOID claim branch".
+const EVM_LAG_RE = /eth latest block time trails|ethereum node lags|stale \w+ finalized block timestamp|ethereum node: no head block time/i;
+// engine.rs MAX_ETH_HEAD_LAG_S: the head-time limit swap-cli applies to lock_eth and reveal_eth (and to Bob's watch).
+const MAX_EVM_HEAD_LAG_S = 600;
 const DEFAULT_NODE_LAG_HALT_S = 1800;
 const DEFAULT_MAX_DRY_RUN_LOG = 500;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
@@ -432,6 +439,40 @@ const TRANSIENT_READ_ERROR_RE =
 const STICKY_PRODUCER_REASON_RE = /kill[ _-]?switch|code[ _-]?hash|bytecode|\bt21\b|wrong[ _-]?chain|testnet=true|isolated[ _-]?mining|abi version mismatch|checkpoint|successor|corrupt|tamper|invariant/i;
 function producerReasonsSticky(reasons) {
   return Array.isArray(reasons) && reasons.some((r) => typeof r === "string" && STICKY_PRODUCER_REASON_RE.test(r));
+}
+
+/** F5: "evm" when a lag message is about an Ethereum-type node, else "noid". */
+function lagKindOf(text) {
+  return EVM_LAG_RE.test(String(text || "")) ? "evm" : "noid";
+}
+
+/**
+ * F5: what an EVM tick read of the Ethereum-type node(s) says about their head: `{ lag: reason | null }`, or null when the tick carries no
+ * observation to judge (then it neither starts nor ends a lag). Judged on every tick, whatever the phase: swap-cli only checks the head time
+ * where it is about to act (lock, reveal, Bob's watch), so a phase that does not check it would otherwise look like a clean read.
+ */
+function evmHeadLagOf(tickRes, swap) {
+  if (!swap || !isEvmChain(swap.chain)) return null;
+  if (swap.network === "rehearsal") return { lag: null }; // a local automine chain makes no blocks while idle (engine.rs: not under rehearsal)
+  const now = tickRes && tickRes.now;
+  const eth = tickRes && tickRes.eth;
+  if (!Number.isSafeInteger(now) || !isPlainObject(eth)) return null;
+  const nodes = [["first Ethereum node", eth]];
+  if (isPlainObject(eth.second)) nodes.push(["second Ethereum node", eth.second]);
+  for (const [label, o] of nodes) {
+    const ts = o.latest_timestamp;
+    if (!Number.isSafeInteger(ts) || ts <= 0) return { lag: `${label}: no head block time reported` };
+    const lag = now - ts;
+    if (lag > MAX_EVM_HEAD_LAG_S) return { lag: `${label}: eth latest block time trails the clock by ${lag} s (limit ${MAX_EVM_HEAD_LAG_S} s): the node lags (F5)` };
+  }
+  return { lag: null };
+}
+
+/** F5: the lag a tick's `wait` names ("... trails the clock ...: the node lags (F5)"), else null. */
+function tickLagReason(tickRes) {
+  const action = tickRes && tickRes.action;
+  const reason = isPlainObject(action) && typeof action.reason === "string" ? action.reason : "";
+  return reason && NODE_LAG_RE.test(reason) ? reason : null;
 }
 
 function isNodeLagError(err) {
@@ -2392,8 +2433,13 @@ class MakerExecutor extends EventEmitter {
     // N-4: transient read problems (node unreachable, queued vault lock) are tracked here, never in the permanent breaker.
     this.degraded = null;
     this._transientReadErrors = 0;
-    // F5: source ("engine" | "producer") -> { since, reason } while a node lags (not persisted: a restart starts the 30 minutes again).
+    // F5: key -> { since, reason } while a node lags (not persisted: a restart starts the 30 minutes again). Keys: "engine:noid" (the
+    // engine's Parano1d reads: the vault sync, fund-htlc, a tick), "engine:evm:<chain>" (a swap's Ethereum, Base or Arbitrum node),
+    // "producer:noid" and "producer:evm" (the price engine paused itself on that node).
     this._nodeLags = new Map();
+    // F5: during one settlement cycle, the lag keys seen and the keys read cleanly; a key is cleared at the end of the cycle only if it was
+    // read cleanly and not seen lagging in that same cycle (so the order of reads within a cycle never restarts a clock).
+    this._lagCycle = null;
 
     // Serialized ETH nonce queue (prevents concurrent nonce collisions from a shared hot wallet).
     this._ethTxTail = Promise.resolve();
@@ -2445,30 +2491,47 @@ class MakerExecutor extends EventEmitter {
   }
 
   /** N-4: note a transient read failure; never touches `consecutiveSettlementErrors`. */
-  _noteDegraded(subsystem, err, now) {
+  _noteDegraded(subsystem, err, now, chain = null) {
     this._transientReadErrors += 1;
     const reason = ob.sanitizeDisplayText(redactUrls(err && err.message ? err.message : String(err)), 200);
     const first = this.degraded === null;
     this.degraded = { subsystem, since: first ? now : this.degraded.since, last_at: now, reason, count: this._transientReadErrors };
     if (first) this.emit("degraded", { subsystem, reason });
-    if (isNodeLagError(err)) this._noteNodeLag("engine", reason, now);
+    if (isNodeLagError(err)) this._noteNodeLag(this._engineLagKey(reason, chain), reason, now);
   }
 
-  /** F5: a node lags (see NODE_LAG_RE). The first sighting per source starts the clock; later ones keep it. */
-  _noteNodeLag(source, reason, now) {
-    const prev = this._nodeLags.get(source);
-    this._nodeLags.set(source, { since: prev ? prev.since : now, reason: String(reason || "").slice(0, 200) });
+  /** F5: the engine's lag key for a message: "engine:noid", or "engine:evm:<chain>" (the swap's chain; Ethereum when unknown). */
+  _engineLagKey(text, chain) {
+    if (lagKindOf(text) === "noid") return "engine:noid";
+    return `engine:evm:${isEvmChain(chain) ? chain : "eth"}`;
   }
 
-  /** F5: a fresh block was seen by `source` (a clean sync, a healthy producer snapshot): its lag is over. */
-  _clearNodeLag(source) {
-    if (this._nodeLags.delete(source) && this._nodeLags.size === 0) this.emit("node-lag-cleared", {});
+  /** F5: a node lags (see NODE_LAG_RE). The first sighting per key starts the clock; later ones keep it. */
+  _noteNodeLag(key, reason, now) {
+    const prev = this._nodeLags.get(key);
+    this._nodeLags.set(key, { since: prev ? prev.since : now, reason: String(reason || "").slice(0, 200) });
+    if (this._lagCycle) this._lagCycle.noted.add(key);
   }
 
-  /** F5: the oldest lag still going on, else null: `{ since, reason }`. */
+  /** F5: a fresh block was seen on the node behind `key` (a clean sync, a clean tick, a healthy producer snapshot): its lag is over. */
+  _clearNodeLag(key) {
+    if (this._nodeLags.delete(key) && this._nodeLags.size === 0) this.emit("node-lag-cleared", {});
+  }
+
+  /** F5: a clean read of the node behind `key`. Inside a settlement cycle it clears at the cycle's end, unless the cycle saw it lag. */
+  _cleanNodeRead(key) {
+    if (this._lagCycle) this._lagCycle.clean.add(key);
+    else this._clearNodeLag(key);
+  }
+
+  /** F5: the oldest lag still going on, else null: `{ since, reason, kind: "noid" | "evm", chain }` (chain: "eth", "base", "arbitrum" or null). */
   nodeLag() {
     let out = null;
-    for (const v of this._nodeLags.values()) if (!out || v.since < out.since) out = { ...v };
+    for (const [key, v] of this._nodeLags) {
+      if (out && v.since >= out.since) continue;
+      const parts = key.split(":");
+      out = { since: v.since, reason: v.reason, kind: parts[1] === "evm" ? "evm" : "noid", chain: parts[1] === "evm" && parts[2] ? parts[2] : null };
+    }
     return out;
   }
 
@@ -3306,9 +3369,13 @@ class MakerExecutor extends EventEmitter {
       .map((r) => ob.sanitizeDisplayText(redactUrls(r), 200));
     // F5: the producer paused itself on a lagging node: the same clock as the engine's own lag
     if (code === "PRODUCER_PAUSED") {
-      const lag = list.find((r) => NODE_LAG_RE.test(r));
-      if (lag) this._noteNodeLag("producer", lag, ts);
-      else this._clearNodeLag("producer");
+      const lags = list.filter((r) => NODE_LAG_RE.test(r));
+      const lag = lags[0];
+      for (const kind of ["noid", "evm"]) {
+        const r = lags.find((x) => lagKindOf(x) === kind);
+        if (r) this._noteNodeLag(`producer:${kind}`, r, ts);
+        else this._clearNodeLag(`producer:${kind}`);
+      }
       if (await this._haltOnPersistentLagUnlocked(ts)) return { ok: false, code: "NODE_LAG_PERSISTENT", reason: lag, halted: true, published: [] };
     }
     const since = this.waiting && this.waiting.code === code ? this.waiting.since : ts;
@@ -3583,7 +3650,8 @@ class MakerExecutor extends EventEmitter {
 
     // F5: the producer's snapshot is healthy, but the engine's own last read found a lagging node: no new offers until a fresh block
     // lands (a clean sync on a later tick clears it); past NODE_LAG_HALT_S without a break, stop.
-    this._clearNodeLag("producer");
+    this._clearNodeLag("producer:noid");
+    this._clearNodeLag("producer:evm");
     if (await this._haltOnPersistentLagUnlocked(ts)) {
       return { ok: false, code: "NODE_LAG_PERSISTENT", reason: "A node has lagged for too long.", halted: true, withdrawn: [], published: [] };
     }
@@ -4609,7 +4677,7 @@ class MakerExecutor extends EventEmitter {
           await this.driveHandover(swap, hv, nextOut, now);
         } catch (e) {
           // a read: a node that is down or lags is a wait (the hand-over asks again), never a settlement fault
-          if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now);
+          if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now, swap.chain);
           else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "read_tip failed", now);
         }
       } else if (action === "join_bob") {
@@ -4643,7 +4711,7 @@ class MakerExecutor extends EventEmitter {
               await this.driveHandover(swap, hv, o2, now);
             }
           } catch (e) {
-            if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now);
+            if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now, swap.chain);
             else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "checkBobReady failed", now);
           }
         }
@@ -4661,7 +4729,7 @@ class MakerExecutor extends EventEmitter {
             // Fail closed exactly as before: a refused reservation (DOUBLE_FUND_BLOCKED, MISSING_HASHLOCK, caps) propagates.
             if (e instanceof ExecutorStateError) throw e;
             // F5: fund-htlc refused on a lagging node: nothing was sent; the settlement tick funds it once a fresh block lands
-            if (isNodeLagError(e)) this._noteDegraded("funding", e, now);
+            if (isNodeLagError(e)) this._noteDegraded("funding", e, now, swap.chain);
             else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "fundHtlc failed", now);
           }
         }
@@ -5677,6 +5745,29 @@ class MakerExecutor extends EventEmitter {
   }
 
   async _tickActiveSwapsUnlocked(ts) {
+    this._lagCycle = { noted: new Set(), clean: new Set(), evmTicked: new Set() };
+    let out;
+    try {
+      out = await this._tickActiveSwapsCycleUnlocked(ts);
+    } finally {
+      const c = this._lagCycle;
+      this._lagCycle = null;
+      for (const key of c.clean) if (!c.noted.has(key)) this._clearNodeLag(key);
+      // An Ethereum-type lag that nothing reads any more (its swap ended, was parked, or never reached the tick: a hand-over read that
+      // lagged once) would hold offers and reach the 30-minute halt with no node behind it: it ends when no swap of that chain was ticked
+      // and none saw it lag in this cycle. A real lag that holds offers is still the price engine's own (producer:evm).
+      for (const key of [...this._nodeLags.keys()]) {
+        if (!key.startsWith("engine:evm:") || c.noted.has(key)) continue;
+        if (!c.evmTicked.has(key.slice("engine:evm:".length))) this._clearNodeLag(key);
+      }
+    }
+    // F5: the 30-minute lag halt is checked here too, not only when the price engine polls: while draining (no producer) a node that stays
+    // behind still stops the engine and raises the alert. Active swaps keep being ticked after a halt.
+    if (this.live && (await this._haltOnPersistentLagUnlocked(ts))) out.nodeLagHalted = true;
+    return out;
+  }
+
+  async _tickActiveSwapsCycleUnlocked(ts) {
     const swapIds = Object.keys(this.state.activeSwaps).sort();
     const results = [];
     let cycleErrors = 0;
@@ -5700,7 +5791,8 @@ class MakerExecutor extends EventEmitter {
         syncedCleanly = true;
         this._clearDegraded("vault_sync");
         this._clearDegraded("vault_sync_startup");
-        this._clearNodeLag("engine");
+        // F5: the vault sync reads the Parano1d node only: it ends a Parano1d lag, never an Ethereum, Base or Arbitrum one
+        this._cleanNodeRead("engine:noid");
       } catch (e) {
         if (isTransientReadError(e)) {
           this._noteDegraded("vault_sync", e, ts);
@@ -5791,18 +5883,29 @@ class MakerExecutor extends EventEmitter {
 
           if (typeof this.adapters.tickSwap === "function") {
             let tickRes;
+            if (this._lagCycle && isEvmChain(swap.chain)) this._lagCycle.evmTicked.add(swap.chain);
             try {
               tickRes = await this.adapters.tickSwap(swap, ts, { live: this.live });
             } catch (te) {
               // N-4: a failed READ (node unreachable, timeout) skips this swap for this cycle; it is not a settlement fault.
               if (isTransientReadError(te)) {
-                this._noteDegraded("tick", te, ts);
+                this._noteDegraded("tick", te, ts, swap.chain);
                 results.push({ swap_id: swapId, skipped: "transient_read_error", error: redactUrls(te.message || "") });
                 return;
               }
               throw te;
             }
             this._clearDegraded("tick");
+            // F5: swap-cli's tick waits (it does not fail) when a node lags: "eth latest block time trails the clock ... the node lags".
+            // That wait is a lag on record; a tick of an EVM swap with no lag in its answer is a clean read of that chain's node.
+            const tickLag = tickLagReason(tickRes);
+            if (tickLag) this._noteNodeLag(this._engineLagKey(tickLag, swap.chain), ob.sanitizeDisplayText(redactUrls(tickLag), 200), ts);
+            const head = evmHeadLagOf(tickRes, swap);
+            if (head) {
+              const key = this._engineLagKey("eth latest block time trails", swap.chain);
+              if (head.lag) this._noteNodeLag(key, head.lag, ts);
+              else if (!(tickLag && lagKindOf(tickLag) === "evm")) this._cleanNodeRead(key);
+            }
             const nextPhase = tickRes && (tickRes.phase ?? tickRes.phase_after ?? tickRes.next_phase);
             if (typeof nextPhase === "string" && nextPhase.length > 0 && this.live) {
               swap.phase = nextPhase;
@@ -5845,7 +5948,7 @@ class MakerExecutor extends EventEmitter {
           }
           // F5: an action (fund-htlc, a claim) refused because a node lags sent nothing: the next tick tries again
           if (isNodeLagError(e)) {
-            this._noteDegraded("settlement", e, ts);
+            this._noteDegraded("settlement", e, ts, swap.chain);
             results.push({ swap_id: swapId, skipped: "node_lag", error: redactUrls(e.message || "") });
             return;
           }
@@ -5969,4 +6072,7 @@ module.exports = {
   execFileRaw,
   createCliAdapters,
   MakerExecutor,
+  // F5 / P2-1: which node a lag message is about, and what a tick's head times say (tests)
+  lagKindOf,
+  evmHeadLagOf,
 };

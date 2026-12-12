@@ -850,8 +850,13 @@ test("F5 + halt alert: the engine's node lag reaches the panel status; a new hal
   const host = r.spawns.find((s) => s.bin === "electron").child;
   const ok = { activeSwaps: [], recoveryPending: false, degraded: false, halted: false, haltReasons: [] };
   host.say({ ...ok, nodeLag: { since: 1797041783, reason: "tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)" }, waiting: { code: "NODE_LAG", reasons: ["node lags (F5)"] } });
-  assert.deepEqual(r.ctl.status().nodeLag, { since: 1797041783, reason: "tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)" });
+  assert.deepEqual(r.ctl.status().nodeLag, { since: 1797041783, reason: "tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)", kind: "noid", chain: null });
   assert.equal(r.ctl.status().waiting.code, "NODE_LAG");
+  // P2-1: which node lags reaches the panel (an EVM lag with its chain); an unknown chain or kind is not passed on as given
+  host.say({ ...ok, nodeLag: { since: 1797041783, reason: "eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)", kind: "evm", chain: "base" }, waiting: { code: "NODE_LAG", reasons: ["x"] } });
+  assert.deepEqual({ ...r.ctl.status().nodeLag, reason: "" }, { since: 1797041783, reason: "", kind: "evm", chain: "base" });
+  host.say({ ...ok, nodeLag: { since: 1797041783, reason: "x", kind: "<b>", chain: "evil" }, waiting: { code: "NODE_LAG", reasons: ["x"] } });
+  assert.deepEqual({ ...r.ctl.status().nodeLag }, { since: 1797041783, reason: "x", kind: "noid", chain: null });
   assert.equal(r.ctl.status().quoting, false);
   assert.deepEqual(alerts, []);
   host.say({ ...ok, nodeLag: null });

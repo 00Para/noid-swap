@@ -696,6 +696,8 @@ test("1e. Safety reasons from the producer (contract code hash / I11, T21, wrong
   const waits = [
     "remote Parano1d mode: parano1d preflight: tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s): node lags (F5); quoting halted (active swaps keep running)",
     "price feed error: noid book stale",
+    // P2-1: the producer's own words for its Ethereum-type node (watchers.rs): a lag of that node, not a price problem
+    "stale Ethereum finalized block timestamp: lag 700s exceeds max 600s (block_time=1, now=701)",
   ];
   for (const reason of [...sticky, ...waits]) {
     const dir = makeTempDir();
@@ -727,6 +729,10 @@ test("1e. Safety reasons from the producer (contract code hash / I11, T21, wrong
       } else {
         assert.equal(r.code, "PRODUCER_PAUSED", reason);
         assert.equal(exec.state.halted, false, `a wait: ${reason}`);
+        const lag = exec.nodeLag();
+        if (/node lags/.test(reason)) assert.equal(lag.kind, "noid", reason);
+        else if (/stale Ethereum finalized/.test(reason)) assert.deepEqual({ kind: lag.kind, chain: lag.chain }, { kind: "evm", chain: null }, reason);
+        else assert.equal(lag, null, reason);
       }
       await exec.stop();
     } finally {
@@ -1001,6 +1007,7 @@ async function upToBundle(dir, { reservation = false } = {}) {
         },
         // swap-cli's tick for Alice in `created` (applied: it records the intent): fund the NOID; it cannot know whether Bob checked
         tickSwap: async () => {
+          if (w.tickImpl) return w.tickImpl();
           w.ticks += 1;
           return { phase: "created", action: "FundNoid" };
         },
@@ -1151,6 +1158,142 @@ test("2d. sell-noid, F5: fund-htlc refused on a lagging Parano1d node after Bob'
   } finally {
     rmrf(dir);
   }
+});
+
+test("2e. P2-1 (v0.8.0 audit): an Ethereum node that lags is its own clock: clean NOID vault syncs never end it, a clean tick of that chain does; 30 unbroken minutes halt from the settlement tick (no price engine polling, as while draining)", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const swapId = w.swapId;
+    const oBundle = w.nextFromMaker();
+    assert.ok(oBundle.actions.some((a) => a.action === "read_tip"));
+    await w.send(w.taker.fact("tip", 1000, w.clock));
+    await w.send(w.taker.helperResult("join_bob", { exit_code: 0, digest: sha256Hex(w.taker.snapshot().bundle.text) }, w.clock));
+    await w.send(w.taker.fact("bob_deposit_covered", true, w.clock));
+    const oReady = w.taker.fact("bob_approval_in_force", true, w.clock);
+    await w.send(oReady);
+    await w.signAll(oReady);
+    assert.equal(w.fundCalls, 1, "funded on Bob's check");
+    let syncs = 0;
+    const realSync = w.exec.adapters.mmVaultSync;
+    w.exec.adapters.mmVaultSync = async (a) => {
+      syncs += 1;
+      return realSync(a);
+    };
+    const ETH_LAG = "eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)";
+    // swap-cli's tick JSON carries "now" and the Ethereum observation ("eth": latest_timestamp, and "second" with two nodes)
+    const lagTick = () => ({ phase: "funded", now: w.clock, eth: { latest_timestamp: w.clock - 700 }, action: { action: "wait", reason: ETH_LAG } });
+    const cleanTick = () => ({ phase: "funded", now: w.clock, eth: { latest_timestamp: w.clock - 12, second: { latest_timestamp: w.clock - 14 } }, action: { action: "wait", reason: "waiting for Bob's lock" } });
+    // a phase where swap-cli does not judge the head time (no lag in its words) is no clean read when the head is old
+    const quietLagTick = () => ({ phase: "funded", now: w.clock, eth: { latest_timestamp: w.clock - 12, second: { latest_timestamp: w.clock - 900 } }, action: { action: "wait", reason: "waiting for Bob's lock" } });
+    const cleared = [];
+    w.exec.on("node-lag-cleared", () => cleared.push(w.clock));
+
+    // a lag that no ticked swap reads any more (a hand-over read that lagged once) does not hold offers forever: it ends at the cycle's end
+    w.exec._noteNodeLag("engine:evm:base", "eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)", w.clock);
+    w.tickImpl = cleanTick;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag(), null, "no Base swap was ticked: the Base lag ended");
+    cleared.length = 0;
+
+    // the Ethereum node lags; every tick syncs the NOID vault cleanly, and that never ends the Ethereum lag
+    w.tickImpl = lagTick;
+    w.clock += 30;
+    const first = w.clock;
+    await w.exec.tickActiveSwaps(w.clock);
+    for (let i = 0; i < 5; i++) {
+      w.clock += 30;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    assert.ok(syncs >= 6, `the vault synced cleanly on every tick (${syncs})`);
+    assert.deepEqual({ ...w.exec.nodeLag(), reason: "" }, { since: first, reason: "", kind: "evm", chain: "eth" });
+    assert.deepEqual(cleared, []);
+    assert.equal(w.exec.state.consecutiveSettlementErrors, 0);
+    // swap-cli's words say nothing, but the second node's head is 900 s old: the lag goes on, its clock is not restarted
+    w.tickImpl = quietLagTick;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag().since, first);
+    assert.match(w.exec.nodeLag().reason, /second Ethereum node: eth latest block time trails the clock by 900 s/);
+
+    // a clean tick of the Ethereum swap: the lag is over
+    w.tickImpl = cleanTick;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag(), null);
+    assert.deepEqual(cleared, [w.clock]);
+
+    // a NOID lag and an Ethereum lag are kept apart: a clean NOID sync ends only the NOID one
+    w.tickImpl = lagTick;
+    w.exec.adapters.mmVaultSync = async () => {
+      throw new Error("swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)");
+    };
+    w.clock += 30;
+    const from = w.clock;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag().since, from);
+    w.exec.adapters.mmVaultSync = realSync;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.deepEqual({ ...w.exec.nodeLag(), reason: "" }, { since: from, reason: "", kind: "evm", chain: "eth" }, "the NOID lag ended, the Ethereum one goes on");
+
+    // unbroken: still a wait just before 30 minutes, then the settlement tick itself halts (with the Ethereum reason) and keeps ticking
+    while (w.clock + 60 < from + 1800) {
+      w.clock += 60;
+      const r = await w.exec.tickActiveSwaps(w.clock);
+      assert.notEqual(r.nodeLagHalted, true);
+    }
+    assert.equal(w.exec.state.halted, false);
+    w.clock = from + 1800;
+    const h = await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(h.nodeLagHalted, true);
+    assert.equal(w.exec.state.halted, true);
+    assert.ok(w.exec.state.haltReasons.includes("NODE_LAG_PERSISTENT"));
+    assert.ok(w.exec.state.haltReasons.some((r) => /eth latest block time trails the clock by 700 s/.test(r)), JSON.stringify(w.exec.state.haltReasons));
+    assert.equal(w.exec.state.consecutiveSettlementErrors, 0);
+    w.clock += 30;
+    const after = await w.exec.tickActiveSwaps(w.clock);
+    assert.ok(after.results.some((x) => x.swap_id === swapId), "the halted engine still ticks the active swap");
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2f. P2-1: lagKindOf files every swap-cli lag message under its own node (wrapped or not); evmHeadLagOf judges the tick's head times", () => {
+  const { lagKindOf, evmHeadLagOf } = require("../lib/maker-executor");
+  const noid = [
+    "Parano1d tip header time trails wall clock by 400s (limit 300s)", // sol_engine.rs
+    "second Parano1d RPC tip header time trails wall clock by 400s (limit 300s)",
+    "swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)", // preflight.rs
+    "F5 second Parano1d node is not synced (synced = false)", // mm_vault_cli.rs
+    "F5 dual-node tip skew too large: primary tip=10, secondary tip=20 (skew=10 > 2)",
+    "F5 second node tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s)",
+    "Parano1d tip header timestamp trails wall clock by 400s (limit 300s)", // main.rs
+    "second Parano1d RPC (--noid-rpc-2) tip header timestamp trails wall clock by 400s (limit 300s)",
+    "second Parano1d node is not synced (synced = false)", // maker/cli.rs
+    "noid tip header time trails the clock by 301 s (limit 300 s): the node lags (F5)", // engine.rs
+    "remote Parano1d mode: parano1d preflight: tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s): node lags (F5); quoting halted (active swaps keep running)",
+    "swap-cli tick --eth-rpc on eth-sepolia: Parano1d tip header timestamp trails wall clock by 400s (limit 300s)",
+  ];
+  const evm = [
+    "eth latest block time trails the clock by 601 s (limit 600 s): the node lags (F5)", // engine.rs
+    "the Ethereum node lags, so its answer proves nothing: first Ethereum node: eth latest block time trails the clock by 601 s (limit 600 s): the node lags (F5)",
+    "the Ethereum node lags, so its empty answer proves nothing about a lock of ours: second Ethereum node: no head block time reported",
+    "waiting for the secret (or T_reveal); ALARM, THE ETHEREUM NODE LAGS: first Ethereum node: eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5). Bob cannot see Alice's reveal through it, and the NOID claim branch closes at D 5",
+    "stale Ethereum finalized block timestamp: lag 700s exceeds max 600s (block_time=1, now=701)", // maker/watchers.rs
+    "swap-cli failed: error: stale Ethereum finalized block timestamp: lag 700s exceeds max 600s",
+  ];
+  for (const m of noid) assert.equal(lagKindOf(m), "noid", m);
+  for (const m of evm) assert.equal(lagKindOf(m), "evm", m);
+  const swap = { chain: "base", network: "mainnet" };
+  assert.equal(evmHeadLagOf({ action: "Wait" }, swap), null, "no observation: no judgement");
+  assert.equal(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 1000 - 12 } }, { chain: "sol", network: "mainnet" }), null);
+  assert.deepEqual(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 400 } }, swap), { lag: null }, "600 s is the limit, not a lag");
+  assert.match(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 399 } }, swap).lag, /^first Ethereum node: eth latest block time trails the clock by 601 s/);
+  assert.match(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 990, second: { latest_timestamp: 0 } } }, swap).lag, /^second Ethereum node: no head block time reported/);
+  assert.deepEqual(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 1 } }, { chain: "eth", network: "rehearsal" }), { lag: null }, "a local chain makes no blocks while idle");
 });
 
 test("2c. sell-noid: a taker who cancels after the bundle ends the swap aborted, its reservation released, nothing funded, no tick", async () => {

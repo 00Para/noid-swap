@@ -1423,7 +1423,16 @@ function createMakerControl(depsIn) {
       quoting: live && pauses.size === 0 && !hs.halted && !hs.recoveryPending && !hs.waiting,
       waiting: hs.waiting && typeof hs.waiting === "object" ? { code: String(hs.waiting.code || "").slice(0, 40), reasons: Array.isArray(hs.waiting.reasons) ? hs.waiting.reasons.slice(0, 4).map((r) => String(r).slice(0, 200)) : [] } : null,
       // F5: a node's newest block is too old (since when, unix s): no new offers until a fresh block lands
-      nodeLag: hs.nodeLag && typeof hs.nodeLag === "object" && Number.isSafeInteger(hs.nodeLag.since) ? { since: hs.nodeLag.since, reason: String(hs.nodeLag.reason || "").slice(0, 200) } : null,
+      nodeLag:
+        hs.nodeLag && typeof hs.nodeLag === "object" && Number.isSafeInteger(hs.nodeLag.since)
+          ? {
+              since: hs.nodeLag.since,
+              reason: String(hs.nodeLag.reason || "").slice(0, 200),
+              // F5: which node lags: "noid", or "evm" with the chain ("eth", "base", "arbitrum"; null when the price engine says it)
+              kind: hs.nodeLag.kind === "evm" ? "evm" : "noid",
+              chain: ["eth", "base", "arbitrum"].includes(hs.nodeLag.chain) ? hs.nodeLag.chain : null,
+            }
+          : null,
       paused: [...pauses].sort(),
       remote: deps.noid ? deps.noid().remote === true : false,
       // D3: the second Parano1d node the program filled in (the No1d public node); the panel says once that it sees the IP address

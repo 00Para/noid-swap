@@ -52,6 +52,14 @@ test("helpers: the spread in % becomes basis points within 0.10 % .. 20 %, and t
   assert.equal(say("kill switch file present on disk: quoting and new locks halted"), "the emergency stop is on");
   assert.equal(say("SPREAD_INVERSION"), "two of your own prices crossed");
   assert.equal(say("something new"), "a safety check failed");
+  // P2-1: an Ethereum-type node's lag is said as that node's, never as Parano1d's
+  assert.equal(say("eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)"), "the Ethereum node is behind its chain");
+  assert.equal(say("stale Ethereum finalized block timestamp: lag 700s exceeds max 600s (block_time=1, now=701)"), "the Ethereum node is behind its chain");
+  // Parano1d's own messages stay Parano1d's, whatever else they name (a flag, a network, Bob's NOID claim branch)
+  assert.equal(say("Parano1d tip header timestamp trails wall clock by 400s (limit 300s) (--eth-rpc set, eth-sepolia)"), "a Parano1d node is behind the chain");
+  assert.equal(say("F5 dual-node tip skew too large: primary tip=10, secondary tip=20 (skew=10 > 2)"), "a Parano1d node is behind the chain");
+  assert.equal(say("NODE_LAG_PERSISTENT; eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)"), "the Ethereum node stayed behind its chain for 30 minutes");
+  assert.equal(say("NODE_LAG_PERSISTENT; A node has lagged for too long."), "a Parano1d node stayed behind the chain for 30 minutes");
 });
 
 test("program page: #pg-lp-toggle opens the panel; a poll keeps what was typed; check -> Go live posts the checked hash; the edit hides Go live at once", async () => {
@@ -354,6 +362,7 @@ test("errorView: the owner's banner (a CLI error repeated, unix times, cut at 20
   const st = V(`startup mm-vault sync failed; starting degraded: ${one}`);
   assert.match(st.text, /^At start the liquidity vault could not be checked: a Parano1d node is behind the chain\. The engine started with offers held and retries by itself\.$/);
   assert.equal(V("NODE_LAG_PERSISTENT; A node has lagged for too long.").text, "A Parano1d node stayed behind the chain for 30 minutes.");
+  assert.equal(V("eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)").text, "The Ethereum node is behind its chain. Offers wait for the next Ethereum block and come back by themselves.");
   assert.equal(V("ALERT swap 0123456789ab still needs an operator: x").text, "A swap needs your attention: see Active swaps.");
   assert.equal(V("weird thing").text, "Something went wrong. The details below say what failed.");
   assert.deepEqual([...V("weird thing").details], ["weird thing"]);
@@ -417,6 +426,17 @@ test("program page: one consistent state at a time: halted shows Stopped for saf
   assert.match(textOf(root), /If it lasts 30 minutes, the engine stops for safety and tells you\./);
   assert.ok(buttons().includes("Pause new offers"));
   assert.deepEqual(bannerTexts(), ["Halt cleared."], "the click's result shows once it is true; the lag is said by the status line only (no second banner)");
+  // P2-1: the Base node lags (the engine says which): the wait names Base, not NOID, and so does Details
+  const baseLag = "eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)";
+  status = { ...base, liveConfig: { ...base.liveConfig, network: "base-mainnet" }, waiting: { code: "NODE_LAG", reasons: [baseLag] }, nodeLag: { since: Math.floor(Date.now() / 1000) - 3 * 60, reason: baseLag, kind: "evm", chain: "base" } };
+  await poll();
+  assert.equal(heroTitle(), "Waiting for the next Base block");
+  assert.match(textOf(root), /The newest Base block your Base node knows is too old \(for 3 min now\)/);
+  assert.doesNotMatch(textOf(root), /NOID block/);
+  // the price engine paused on its Ethereum node (no nodeLag kind from the engine): worded from its words and the live network
+  status = { ...base, waiting: { code: "PRODUCER_PAUSED", reasons: ["stale Ethereum finalized block timestamp: lag 700s exceeds max 600s"] }, nodeLag: null };
+  await poll();
+  assert.equal(heroTitle(), "Waiting for the next Ethereum block");
   // live again; another problem the engine reported: one plain sentence with its time, the technical line folded away
   status = { ...base, quoting: true, lastError: "reservation reconcile failed: swap-cli failed: error: vault read refused at 1797042146", lastErrorAt: Date.now() };
   await poll();

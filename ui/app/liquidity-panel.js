@@ -290,16 +290,39 @@
     relaunch: "the program restarted: go live again to offer",
   };
 
+  // F5: a lag message about an Ethereum-type node (Ethereum, Base, Arbitrum), not the Parano1d one: swap-cli's own Ethereum lag phrases, the
+  // executor's test (EVM_LAG_RE in maker-executor.js)
+  const EVM_LAG_RE = /eth latest block time trails|ethereum node lags|stale \w+ finalized block timestamp|ethereum node: no head block time/i;
+  const EVM_CHAIN_NAMES = { eth: "Ethereum", base: "Base", arbitrum: "Arbitrum" };
+  /** The Ethereum-type chain the engine runs on (swap-cli calls every one "eth"): "Base", "Arbitrum" or "Ethereum". */
+  function evmNameOf() {
+    const s = status();
+    const key = String((s.liveConfig && s.liveConfig.network) || (s.draft && s.draft.network) || "");
+    if (/^base-/.test(key)) return "Base";
+    if (/^arbitrum-/.test(key)) return "Arbitrum";
+    return "Ethereum";
+  }
+  /** F5: the node a lag is about, from the engine's nodeLag (kind, chain) or else its words: { evm, name } (name: "NOID", "Ethereum", "Base", "Arbitrum"). */
+  function lagNode(s) {
+    const lag = s.nodeLag && typeof s.nodeLag === "object" ? s.nodeLag : null;
+    const words = [lag && lag.reason, ...((s.waiting && s.waiting.reasons) || [])].filter((r) => LAG_RE.test(String(r || ""))).join("; ");
+    const evm = lag && (lag.kind === "evm" || lag.kind === "noid") ? lag.kind === "evm" : EVM_LAG_RE.test(words);
+    if (!evm) return { evm: false, name: "NOID" };
+    const own = lag && Object.prototype.hasOwnProperty.call(EVM_CHAIN_NAMES, lag.chain) ? EVM_CHAIN_NAMES[lag.chain] : null;
+    return { evm: true, name: own || evmNameOf() };
+  }
+
   /** An engine reason (a code, a node or price message) in plain words. The raw text stays under Details. */
   function plainReason(raw) {
     const t = String(raw || "");
+    const evmLag = EVM_LAG_RE.test(t);
     const rules = [
-      [/NODE_LAG_PERSISTENT|lagged for too long/i, "a Parano1d node stayed behind the chain for 30 minutes"],
+      [/NODE_LAG_PERSISTENT|lagged for too long/i, evmLag ? `the ${evmNameOf()} node stayed behind its chain for 30 minutes` : "a Parano1d node stayed behind the chain for 30 minutes"],
       [/kill[ _-]?switch/i, "the emergency stop is on"],
       [/SPREAD_INVERSION|crossed self-quotes/i, "two of your own prices crossed"],
       [/SIMULATED_QUOTES_IN_LIVE/i, "the price engine sent practice prices while live"],
       [/DOUBLE_FUND_BLOCKED|MISSING_HASHLOCK/i, "a swap was stopped before paying twice"],
-      [/node lags|trails (?:the )?(?:wall )?clock|is not synced|tip skew/i, "a Parano1d node is behind the chain"],
+      [/node lags|trails (?:the )?(?:wall )?clock|is not synced|tip skew|stale \w+ finalized block/i, evmLag ? `the ${evmNameOf()} node is behind its chain` : "a Parano1d node is behind the chain"],
       [/dual-RPC|eth_chainId|Ethereum node|eth latest block/i, "the Ethereum nodes did not answer or disagree"],
       [/ref(?:erence)? spread|max_ref_spread|spread .*(?:wide|exceeds|above)/i, "the NOID market is too thin right now (its buy and sell prices are far apart)"],
       [/flash-jump|price jump/i, "the NOID price moved too fast"],
@@ -312,8 +335,8 @@
     return "a safety check failed";
   }
 
-  const LAG_RE = /node lags|trails (?:the )?(?:wall )?clock|is not synced|tip skew|NODE_LAG\b/i;
-  /** F5: offers wait for a fresh NOID block (the engine's node-lag wait, or the price engine paused on a lagging node). */
+  const LAG_RE = /node lags|trails (?:the )?(?:wall )?clock|is not synced|tip skew|stale \w+ finalized block|NODE_LAG\b/i;
+  /** F5: offers wait for a fresh block (the engine's node-lag wait, or the price engine paused on a lagging node); lagNode says whose. */
   const lagWait = (s) => !!(s.nodeLag || (s.waiting && [s.waiting.code, ...(s.waiting.reasons || [])].some((r) => LAG_RE.test(String(r || "")))));
 
   const pad2 = (n) => String(n).padStart(2, "0");
@@ -342,7 +365,7 @@
     const plain = plainReason(t);
     let text = `${cap1(plain)}.`;
     if (/^startup mm-vault sync failed/i.test(t)) text = `At start the liquidity vault could not be checked: ${plain}. The engine started with offers held and retries by itself.`;
-    else if (LAG_RE.test(t)) text = `${cap1(plain)}. Offers wait for the next NOID block and come back by themselves.`;
+    else if (LAG_RE.test(t)) text = `${cap1(plain)}. Offers wait for the next ${EVM_LAG_RE.test(t) ? evmNameOf() : "NOID"} block and come back by themselves.`;
     else if (/^ALERT\b/.test(t)) text = "A swap needs your attention: see Active swaps.";
     else if (plain === "a safety check failed") text = /refused|not allowed|forbidden|409|403/i.test(t) ? "The program refused this." : "Something went wrong. The details below say what failed.";
     return { text, details: details.length === 1 && details[0] === text ? [] : details };
@@ -427,13 +450,17 @@
     } else if (s.live && lagWait(s)) {
       // F5: a wait, not a halt: offers come back when a fresh block lands; only 30 minutes of unbroken lag stops the engine
       tone = "warn";
-      title = "Waiting for the next NOID block";
+      const node = lagNode(s);
+      title = `Waiting for the next ${node.name} block`;
       const since = s.nodeLag && Number.isSafeInteger(s.nodeLag.since) ? s.nodeLag.since : null;
       const mins = since !== null ? Math.max(1, Math.round((Date.now() / 1000 - since) / 60)) : null;
-      line =
-        `The newest NOID block your node knows is more than 5 minutes old${mins !== null ? ` (for ${mins} min now)` : ""}. ` +
-        "Blocks come about every 30 seconds, but gaps of several minutes happen. Offers come back by themselves when a fresh block lands; active swaps are still watched. " +
-        "If it lasts 30 minutes, the engine stops for safety and tells you.";
+      line = node.evm
+        ? `The newest ${node.name} block your ${node.name} node knows is too old${mins !== null ? ` (for ${mins} min now)` : ""}: the node is behind or out of sync. ` +
+          "New offers wait and so do claims, which are tried again on every tick; active swaps are still watched. Offers come back by themselves when the node catches up. " +
+          "If it lasts 30 minutes, the engine stops for safety and tells you."
+        : `The newest NOID block your node knows is more than 5 minutes old${mins !== null ? ` (for ${mins} min now)` : ""}. ` +
+          "Blocks come about every 30 seconds, but gaps of several minutes happen. Offers come back by themselves when a fresh block lands; active swaps are still watched. " +
+          "If it lasts 30 minutes, the engine stops for safety and tells you.";
     } else if (s.live && paused.length) {
       tone = "warn";
       title = "Paused";
@@ -927,7 +954,7 @@
     };
     if (s.halted) add("Halt reasons", errorView((s.haltReasons || []).join("; ")).details.join("; "));
     if (s.waiting) add("Waiting on", errorView([s.waiting.code, ...(s.waiting.reasons || [])].join("; ")).details.join("; "));
-    if (s.nodeLag) add("NOID node behind since", `${clockOf(s.nodeLag.since)}${s.nodeLag.reason ? ` (${errorView(s.nodeLag.reason).details.join("; ")})` : ""}`);
+    if (s.nodeLag) add(`${lagNode(s).name} node behind since`, `${clockOf(s.nodeLag.since)}${s.nodeLag.reason ? ` (${errorView(s.nodeLag.reason).details.join("; ")})` : ""}`);
     add("Prices", s.priceSource === "built-in" ? "built-in: SafeTrade NOID/USDT (via api.noidium.com) and Kraken" : s.priceSource);
     if (s.producerRestarts) add("Price engine restarts", `${s.producerRestarts}${s.producerLastExit ? ` (last: ${s.producerLastExit})` : ""}`);
     if (Number.isSafeInteger(s.openQuotes)) add("Open offers", s.openQuotes);
