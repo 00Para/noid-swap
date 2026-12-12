@@ -6,7 +6,8 @@
  *     step()   called by the set's 3 s timer, after the wallet poll: starts AT MOST ONE thing, never throws
  *     view()   { running: "setup"|"wallet"|null, failed: "setup"|"wallet"|null, waiting: string|null } for the page
  *
- * What step() does, in this order (a swap that is not a board slot and has no swap file yet gets the chain; every swap gets the watch):
+ * What step() does, in this order (a swap that is neither a board slot nor a v2 take and has no swap file yet gets the chain; every swap gets the watch; a take's setup,
+ * wallet and join are the take's own, lib/board/taker-v2-program.js, so that one writer makes its swap key):
  *   1. nothing while an action runs, while run.json cannot be used, on a production run, or while the run lock is not ours;
  *   2. nothing (and `waiting` says why) until the program is ready for this swap (the key store is open, the folder is private, the node has answered);
  *   3. no swap file yet: Set up (the Ethereum log start), then the wallet setup. A failed step is not started again until the person clicks "Try again"; a start that
@@ -278,13 +279,14 @@ class FirstSteps {
    * @param {{runner:object, executor:object, dir:string, settingsSource:object, board?:boolean, now?:()=>number}} o
    *   board: this swap is a board slot (the board's host drives the setup, so no setup chain here)
    */
-  constructor({ runner, executor, dir, settingsSource, board = false, now } = {}) {
+  constructor({ runner, executor, dir, settingsSource, board = false, take = false, now } = {}) {
     if (!runner || !executor || !dir || !settingsSource) throw new Error("FirstSteps: runner, executor, dir and settingsSource are needed");
     this.runner = runner;
     this.executor = executor;
     this.dir = dir;
     this.settingsSource = settingsSource;
     this.board = board === true;
+    this.take = take === true;
     this.now = typeof now === "function" ? now : Date.now;
     this.waiting = null;
     this.fail = { setup: { n: 0, until: 0, msg: null }, wallet: { n: 0, until: 0, msg: null } }; // starts that threw: how many in a row, not before, why
@@ -378,7 +380,7 @@ class FirstSteps {
     }
     this.waiting = null;
     // 3. the setup chain
-    if (!this.board && !this.swapFile(role)) return this.chain(role, nowMs);
+    if (!this.board && !this.take && !this.swapFile(role)) return this.chain(role, nowMs);
     // 4. the check line
     if (!this.board) writeCheckLine(this.dir, role, nowMs);
     // 5. the watch

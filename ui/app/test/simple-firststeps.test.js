@@ -226,6 +226,38 @@ test("a start that throws is tried again after 60 s, then 120 s, and so on, neve
   }
 });
 
+test("no setup chain for a v2 take's folder (taker-v2.json: the take makes the swap key and joins); SwapSet gives its FirstSteps the take flag", async () => {
+  const env = makeEnv();
+  try {
+    makeFilesStubs(env);
+    const plain = env.addSwap({ role: "bob" });
+    const taken = env.addSwap({ role: "bob" });
+    const origin = {
+      v: 1,
+      kind: "taker_v2",
+      take_id: "71".repeat(32),
+      order: { pubkey: "a1".repeat(32), d: "d1".repeat(16), id: "e1".repeat(32) },
+      sign: { order_d: "d1".repeat(16), swap: "5a".repeat(32), maker: "a1".repeat(32), taker: "7a".repeat(32), side: "sell-noid", chain: "eth", network: "sepolia", asset: "ETH", target: "0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", fill_noid_micro: "5000000", locked_quote_units: "1000000000000000" },
+    };
+    assert.equal(require("../lib/board/taker-origin").originProblem(origin), null);
+    fs.writeFileSync(path.join(taken.dir, "taker-v2.json"), `${JSON.stringify(origin)}\n`);
+    let t = 1_800_000_000_000;
+    const set = mk(env, { now: () => t });
+    set.scan();
+    assert.equal(set.get(taken.id).firstSteps.take, true);
+    assert.equal(set.get(plain.id).firstSteps.take, false);
+    const s = set.get(taken.id);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(s.firstSteps.step(), false);
+      t += 10_000;
+    }
+    assert.deepEqual(names(env), []);
+    await set.stopAll();
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test("no setup chain for a board slot (its FirstSteps is given the board flag: the board host drives the setup)", async () => {
   const env = makeEnv();
   try {

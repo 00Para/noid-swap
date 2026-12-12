@@ -366,8 +366,9 @@ class SwapSet {
       return this.refuseFolder(name, `the folder cannot be opened (${String((e && e.message) || "error").slice(0, 120)})`, dir, seedOpt);
     }
     swap.autopilot = new Autopilot(swap.runner);
-    // the first steps that send nothing (the setup chain, the check line) and the watch under rule W: for every swap with a runner; a board slot's setup is the board host's own
-    swap.firstSteps = new FirstSteps({ runner: swap.runner, executor: swap.executor, dir, settingsSource: source, board: !!slot, now: this.now });
+    // the first steps that send nothing (the setup chain, the check line) and the watch under rule W: for every swap with a runner; a board slot's setup is the board host's own,
+    // a v2 take's (taker-v2.json, written before this open) the take's own (lib/board/taker-v2-program.js): one writer of the swap key and the join
+    swap.firstSteps = new FirstSteps({ runner: swap.runner, executor: swap.executor, dir, settingsSource: source, board: !!slot, take: !!takerOrigin.readOrigin(dir), now: this.now });
     swap.runner.firstSteps = swap.firstSteps;
     swap.board = null;
     swap.boardError = null;

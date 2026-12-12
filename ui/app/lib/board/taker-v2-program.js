@@ -28,6 +28,17 @@ const BUNDLE_FILE = path.join("board", "taker-bundle.json");
 const BUNDLE_MAX = 1048576;
 const STATUS_FRESH_MS = 120 * 1000;
 const STATUS_MIN_GAP_MS = 20 * 1000;
+const WALLET_TRIES = 3;
+const WALLET_RETRY_MS = 2000;
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const hasFile = (dir, name) => {
+  try {
+    const st = fs.lstatSync(path.join(dir, name));
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+};
 /** Bob's ended phases (lib/gate.js ENDED_PHASES.bob) -> the hand-over's outcome. */
 const OUTCOME_OF_PHASE = Object.freeze({ done: "settled", refunded: "refunded", aborted: "aborted" });
 
@@ -72,6 +83,7 @@ function createTakerV2Program(o = {}) {
   if (!swapSet || typeof swapSet.create !== "function" || typeof swapSet.get !== "function") throw new TakerProgramError("NO_SWAPSET", "a SwapSet is needed");
   if (typeof o.readTip !== "function") throw new TakerProgramError("NO_TIP", "readTip is needed");
   const nowMs = typeof o.now === "function" ? o.now : () => Date.now();
+  const walletRetryMs = Number.isInteger(o.walletRetryMs) && o.walletRetryMs >= 0 ? o.walletRetryMs : WALLET_RETRY_MS;
   const preparing = new Map(); // take id -> promise of { run_id }
   const joins = new Map(); // run id -> promise of the join's result
   const walletRuns = new Map(); // run id -> promise of the wallet setup
@@ -132,17 +144,30 @@ function createTakerV2Program(o = {}) {
     return s;
   }
 
+  /**
+   * The swap key's address: Set up (the Ethereum log start) when it is not done, then the wallet setup. A take's folder has no first-steps chain
+   * (lib/firststeps.js `take`), so these steps are run here only: one writer of the swap key. An address already on file is the answer (a restart).
+   * A step refused while the folder's runner holds another action is tried again, WALLET_TRIES times in all (counted, not timed: the clock may be a test's).
+   */
   async function walletSetup(runId) {
     const swap = own(runId);
     return once(walletRuns, runId, async () => {
-      let addr = invitation.readBobKeyAddress(swap.dir);
-      if (!addr) {
-        const r = await swap.executor.run({ id: "wallet-setup-bob", group: "setup", role: "bob" });
-        if (!r || r.code !== 0) fail("WALLET_SETUP", "the swap wallet could not be made");
-        addr = invitation.readBobKeyAddress(swap.dir);
+      let last = "none";
+      let setUp = hasFile(swap.dir, "eth-deploy-block.txt");
+      // at most: Set up, the wallet setup, and WALLET_TRIES - 1 more tries of a refused step
+      for (let pass = 0; pass <= WALLET_TRIES; pass += 1) {
+        const addr = invitation.readBobKeyAddress(swap.dir);
+        if (addr) return { bob_counter_addr: addr };
+        const id = setUp ? "wallet-setup-bob" : "setup";
+        const r = await swap.executor.run({ id, group: "setup", role: "bob" });
+        const ok = !!(r && r.code === 0);
+        last = `${setUp ? "wallet setup" : "setup"} exit ${r && Number.isInteger(r.code) ? r.code : "none"}`;
+        if (ok && id === "setup") setUp = true;
+        if (!ok && pass < WALLET_TRIES) await sleepMs(walletRetryMs);
       }
-      if (!addr) fail("WALLET_SETUP", "the swap wallet has no address");
-      return { bob_counter_addr: addr };
+      const addr = invitation.readBobKeyAddress(swap.dir);
+      if (addr) return { bob_counter_addr: addr };
+      fail("WALLET_SETUP", `the swap wallet could not be made (${last})`);
     });
   }
 

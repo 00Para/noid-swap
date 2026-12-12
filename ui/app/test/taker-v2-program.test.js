@@ -59,7 +59,7 @@ function setup(t, o = {}) {
     },
   };
   const clock = { ms: 1_800_000_000_000 };
-  const cb = createTakerV2Program({ swapSet, readTip: async () => o.tip ?? 280000, now: () => clock.ms });
+  const cb = createTakerV2Program({ swapSet, readTip: async () => o.tip ?? 280000, now: () => clock.ms, walletRetryMs: 0 });
   return { cb, take, plain, clock, swapSet };
 }
 const writeAddr = (s) => fs.writeFileSync(path.join(s.dir, "wallet-addresses.txt"), `ROLE=bob\nBOB_ETH=${ADDR}\n`);
@@ -176,4 +176,34 @@ test("TS-PC5: the bundle is written once; the same text again is a no-op; a diff
   fs.rmSync(path.join(take.dir, "board", "taker-bundle.json"));
   fs.symlinkSync(path.join(take.dir, "wallet-addresses.txt"), path.join(take.dir, "board", "taker-bundle.json"));
   await assert.rejects(cb.writeBundle(RUN, "two"), { code: "BAD_BUNDLE" });
+});
+
+test("TS-PC6: the swap key is made here only, once: Set up, then the wallet setup; a refused step is tried again a counted number of times; an address on file is the answer", async (t) => {
+  const { cb, take } = setup(t);
+  const deployBlock = () => fs.writeFileSync(path.join(take.dir, "eth-deploy-block.txt"), "123\n");
+  // a fresh folder: Set up, then the wallet setup; two callers share the one run
+  take.answers.setup = () => (deployBlock(), { code: 0, stdout: "" });
+  take.answers["wallet-setup-bob"] = () => (writeAddr(take), { code: 0, stdout: "" });
+  const [a, b] = await Promise.all([cb.walletSetup(RUN), cb.walletSetup(RUN)]);
+  assert.deepEqual(a, { bob_counter_addr: ADDR });
+  assert.deepEqual(b, a);
+  assert.deepEqual(take.executor.calls, ["setup", "wallet-setup-bob"]);
+  // a restart with the address on file runs nothing
+  take.executor.calls.length = 0;
+  assert.deepEqual(await cb.walletSetup(RUN), { bob_counter_addr: ADDR });
+  assert.deepEqual(take.executor.calls, []);
+  // a wallet setup refused once (the runner held another action) is tried again
+  fs.rmSync(path.join(take.dir, "wallet-addresses.txt"));
+  let refusals = 1;
+  take.answers["wallet-setup-bob"] = () => (refusals-- > 0 ? { code: 1, stdout: "busy" } : (writeAddr(take), { code: 0, stdout: "" }));
+  assert.deepEqual(await cb.walletSetup(RUN), { bob_counter_addr: ADDR });
+  assert.deepEqual(take.executor.calls, ["wallet-setup-bob", "wallet-setup-bob"], "Set up is not run again: its file is there");
+  // always refused (or an exit 0 that makes no address): a counted end, never a loop
+  for (const answer of [{ code: 2, stdout: "" }, { code: 0, stdout: "" }]) {
+    fs.rmSync(path.join(take.dir, "wallet-addresses.txt"), { force: true });
+    take.executor.calls.length = 0;
+    take.answers["wallet-setup-bob"] = answer;
+    await assert.rejects(cb.walletSetup(RUN), (e) => e.code === "WALLET_SETUP" && /wallet setup exit/.test(e.message));
+    assert.equal(take.executor.calls.length, 4, "the wallet setup and three more tries, no more");
+  }
 });
