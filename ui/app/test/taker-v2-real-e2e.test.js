@@ -3,8 +3,9 @@
  * v0.8.0 in-app taker, real-binary end to end. The REAL maker engine (MakerExecutor + createCliAdapters: real swap-cli, real live.js, a real
  * vault on the loopback Parano1d mock) publishes an offer over in-process relays; the program server (startProgramServer, the REAL steps of
  * lib/steps, the real SwapSet) takes it through its own routes: real wallet setup, real Bob signatures (steps/takersign.js), real join
- * (steps/join.js) in a SwapSet Bob folder, real NOID funding by the engine, Bob's real ETH lock by the swap's own autopilot, the engine's real
- * reveal and Bob's real NOID claim. Ethereum is a real Hardhat node at the network's own chain id with the pinned contract's code placed at
+ * (steps/join.js) in a SwapSet Bob folder, real NOID funding by the engine, and Bob's swap's own autopilot up to its real lock dry run. The
+ * lock send stops at live.js's account-home rule (it would write a lock record under the account's home): a real lock, the reveal and the
+ * claim are proven in the Sepolia soak, not here. Ethereum is a real Hardhat node at the network's own chain id with the pinned contract's code placed at
  * the pinned address (hardhat_setCode of the HTLCPoseidonV2 artifact). Every endpoint is 127.0.0.1; the relays are in-process.
  *
  * Restarts are in-process (the program server is stopped and started again on the same folders; a SIGKILL is not staged: the files are what
@@ -576,23 +577,4 @@ test("TE4 (Sepolia): the engine vanishes after Bob's check: nothing is funded; o
   assert.equal(end.end.reason, "aborted", JSON.stringify(W.trail));
   assert.equal(W.srv.swapSet.atStake().some((x) => x.swap_id === `${runId}:take` || (x.swap_id === runId && x.active === true)), false);
   assert.equal(Number(await W.chain.rpc("eth_getTransactionCount", [invitation.readBobKeyAddress(W.srv.swapSet.get(runId).dir), "latest"])), 0, "Bob sent nothing");
-});
-
-test("TE5 (Sepolia, opt-in: NOID_E2E_REAL_HOME=1): the whole swap settles: Bob locks, the engine reveals, Bob claims the NOID. Writes live.js's lock record under the account's home (~/.noid-swap/lock-sent)", { skip: SKIP || (process.env.NOID_E2E_REAL_HOME !== "1" && "writes a lock record under the account's home: opt-in with NOID_E2E_REAL_HOME=1"), timeout: 1_500_000 }, async (t) => {
-  const W = await world(t, 11155111);
-  W.env.program.home = os.userInfo().homedir;
-  await W.startProgram();
-  await takeTheOffer(W);
-  const v0 = await drive(W, (x) => x && (x.end || x.hv2_phase === "await_ready") && x, "the join");
-  const runId = v0.run_id;
-  await ownerApproves(W, runId);
-  await fundAndFinal(W, runId);
-  await drive(W, () => W.srv.swapSet.facts(W.srv.swapSet.get(runId)).in_contract === true, "Bob's ETH lock", 300_000);
-  await drive(W, () => W.mock.plainTxid && W.mock.submitted.length >= 2, "Bob's NOID claim", 300_000);
-  W.mock.confirmTx(W.mock.plainTxid, W.mock.tip + 1);
-  W.mock.tip += 3;
-  const end = await drive(W, (x) => x && x.end && x, "the take to end", 300_000);
-  assert.equal(end.end.reason, "settled", JSON.stringify(W.trail));
-  await drive(W, () => makerSwap(W).terminal_phase, "the engine's swap to end", 120_000);
-  assert.equal(makerSwap(W).terminal_phase, "settled");
 });
